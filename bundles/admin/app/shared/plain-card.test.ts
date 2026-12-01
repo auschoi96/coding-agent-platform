@@ -342,12 +342,12 @@ describe('plain-card: Release L4 cap_assistant admin-only vs developer-facing mo
         evals: ['update resources.jobs.cap_eval_canary'],
       },
       flags: [
-        'modify evals/harbor/envs/prod/suites/own-work.profile.yaml [verdict profile changed: its margin, kind, anchors and canaries decide verdicts] [This weakens the gate: margin 0.1 → 0.05] [This weakens the gate: kind capability → regression]',
+        "modify evals/harbor/envs/prod/suites/own-work.profile.yaml [verdict profile changed: its margin, kind, anchors and canaries decide verdicts] [This weakens the gate: margin 0.05 → 0.1] [This weakens the gate: kind capability → regression — Safe and Better can't be shown; regression suites only catch Worse and Broken]",
       ],
     });
     expect(weakened.gateWeakeningWarnings).toEqual([
-      'This weakens the gate: margin 0.1 → 0.05',
-      'This weakens the gate: kind capability → regression',
+      'This weakens the gate: margin 0.05 → 0.1',
+      "This weakens the gate: kind capability → regression — Safe and Better can't be shown; regression suites only catch Worse and Broken",
     ]);
     expect(weakened.expandRawByDefault).toBe(true);
 

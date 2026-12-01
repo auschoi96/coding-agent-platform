@@ -1965,6 +1965,23 @@ describe('GET /api/cc/draft/runs/:run OBO gate, Job scoping, and step parsing', 
       expect(blankSource.ok).toBe(false);
       if (!blankSource.ok) expect(blankSource.error).toMatch(/source/);
 
+      // $0 output_per_1m_usd refused
+      const zeroOutput = validateEditPricesDraftInput({
+        changeId: 'prices-zero-out',
+        editsJson: JSON.stringify([
+          {
+            op: 'set_price',
+            model: 'claude-sonnet-5-5',
+            input_per_1m_usd: 3,
+            output_per_1m_usd: 0,
+            kind: 'list',
+            source: 'contracted',
+          },
+        ]),
+      });
+      expect(zeroOutput.ok).toBe(false);
+      if (!zeroOutput.ok) expect(zeroOutput.error).toMatch(/output_per_1m_usd must be a positive number/);
+
       // P7: prepareEditPricesDraft refuses remove_price on absent model
       const encodedRecord = Buffer.from(
         JSON.stringify({ release: RELEASE_SHA, status: 'finished', inputs_digest: INPUTS_SHA }),
@@ -1989,7 +2006,21 @@ describe('GET /api/cc/draft/runs/:run OBO gate, Job scoping, and step parsing', 
         editsJson: JSON.stringify({ suite_name: 'own-work', profile: { margin: 1 } }),
       });
       expect(marginOne.ok).toBe(false);
-      if (!marginOne.ok) expect(marginOne.error).toMatch(/between 0 and 1/);
+      if (!marginOne.ok) expect(marginOne.error).toMatch(/between 0\.001 \(inclusive\) and 1 \(exclusive\)/);
+
+      const marginTiny = validateEditEvalSuiteDraftInput({
+        changeId: 'suite-bad-mtiny',
+        editsJson: JSON.stringify({ suite_name: 'own-work', profile: { margin: 0.0005 } }),
+      });
+      expect(marginTiny.ok).toBe(false);
+      if (!marginTiny.ok) expect(marginTiny.error).toMatch(/between 0\.001 \(inclusive\) and 1 \(exclusive\)/);
+
+      const badKind = validateEditEvalSuiteDraftInput({
+        changeId: 'suite-bad-kind',
+        editsJson: JSON.stringify({ suite_name: 'own-work', profile: { kind: 'smoke' } }),
+      });
+      expect(badKind.ok).toBe(false);
+      if (!badKind.ok) expect(badKind.error).toMatch(/profile\.kind must be 'capability' or 'regression'/);
 
       const marginZero = validateEditEvalSuiteDraftInput({
         changeId: 'suite-bad-m0',
@@ -2002,20 +2033,20 @@ describe('GET /api/cc/draft/runs/:run OBO gate, Job scoping, and step parsing', 
         JSON.stringify({ release: RELEASE_SHA, status: 'finished', inputs_digest: INPUTS_SHA }),
         'utf8'
       ).toString('base64');
-      const oldProfile = 'margin: 0.1\nkind: "capability"\n';
+      const oldProfile = 'margin: 0.05\nkind: "capability"\n';
 
-      const lowered = await prepareEditEvalSuiteDraft({
+      const raised = await prepareEditEvalSuiteDraft({
         catalog: 'cap_cat',
         target: 'prod',
         kitFolder: '/Workspace/kit',
         apiCall: () => Promise.resolve({ content: encodedRecord }),
         runSql: () => Promise.resolve([[oldProfile]]),
         changeId: 'suite-weaken-1',
-        payload: { suite_name: 'own-work', profile: { margin: 0.05, kind: 'regression' } },
+        payload: { suite_name: 'own-work', profile: { margin: 0.1, kind: 'regression' } },
       });
-      expect(lowered.gateWeakeningWarnings).toEqual([
-        'This weakens the gate: margin 0.1 → 0.05',
-        'This weakens the gate: kind capability → regression',
+      expect(raised.gateWeakeningWarnings).toEqual([
+        'This weakens the gate: margin 0.05 → 0.1',
+        "This weakens the gate: kind capability → regression — Safe and Better can't be shown; regression suites only catch Worse and Broken",
       ]);
 
       const tightened = await prepareEditEvalSuiteDraft({
@@ -2025,10 +2056,10 @@ describe('GET /api/cc/draft/runs/:run OBO gate, Job scoping, and step parsing', 
         apiCall: () => Promise.resolve({ content: encodedRecord }),
         runSql: () => Promise.resolve([[oldProfile]]),
         changeId: 'suite-tighten-1',
-        payload: { suite_name: 'own-work', profile: { margin: 0.15, kind: 'capability' } },
+        payload: { suite_name: 'own-work', profile: { margin: 0.02, kind: 'capability' } },
       });
       expect(tightened.gateWeakeningWarnings).toEqual([]);
-      expect(tightened.payload.profile?.margin).toBe(0.15);
+      expect(tightened.payload.profile?.margin).toBe(0.02);
     });
   });
 });

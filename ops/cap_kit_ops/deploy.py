@@ -468,7 +468,18 @@ def planned_change(a, kit: Path, record: dict | None, record_at: str | None, cat
     except changes.ChangeError as error:
         refuse(f"--change {a.change}: {error}")
     yaml_paths = sorted(path for path in new if path.endswith(".yaml") and changes.root_of(path, a.env) in ("config", "envs"))
-    files = {"the applied kit.yaml": applied[kit_path][1], **{path: new[path][1] for path in yaml_paths}}
+    old_yaml_paths = sorted(
+        path for path in applied
+        if path != kit_path
+        and path.endswith(".yaml")
+        and changes.root_of(path, a.env) in ("config", "envs")
+        and applied[path] != new.get(path)
+    )
+    files = {
+        "the applied kit.yaml": applied[kit_path][1],
+        **{f"the applied {path}": applied[path][1] for path in old_yaml_paths},
+        **{path: new[path][1] for path in yaml_paths},
+    }
     # Every file plain before Terraform reads any (an alias bomb would exhaust it); comment-only files are empty documents, which
     # yamldecode refuses and PyYAML reads as null.
     if plain := [f"{path}: {p}" for path, data in files.items() for p in changes.check_plain_yaml(data.decode("utf-8", "replace"))]:
@@ -477,7 +488,14 @@ def planned_change(a, kit: Path, record: dict | None, record_at: str | None, cat
              if all(not x.strip(" \t") or x.lstrip(" \t").startswith("#") for x in data.decode("utf-8", "replace").split("\n"))}
     docs = {**dict.fromkeys(empty), **parse_yaml({p: d for p, d in files.items() if p not in empty}, work, env, runner)}
     problems = [f"{path} isn't YAML Terraform reads" for path in yaml_paths if docs[path] == UNPARSABLE]
-    texts = {new[path][1].decode("utf-8"): docs[path] for path in yaml_paths if docs[path] != UNPARSABLE}
+    texts = {
+        **{
+            applied[path][1].decode("utf-8"): docs[f"the applied {path}"]
+            for path in old_yaml_paths
+            if docs[f"the applied {path}"] != UNPARSABLE
+        },
+        **{new[path][1].decode("utf-8"): docs[path] for path in yaml_paths if docs[path] != UNPARSABLE},
+    }
 
     def load_yaml(text: str):
         if text not in texts:

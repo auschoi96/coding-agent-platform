@@ -2504,17 +2504,23 @@ export function applyEditPricesAndDiff(opts: {
   const sortedDoc: Record<string, Record<string, unknown>> = {};
   for (const model of Object.keys(nextPrices).sort()) {
     const p = nextPrices[model];
+    if (!isPlainObject(p)) {
+      throw new InputEditError(`prices.yaml entry ${JSON.stringify(model)} must be a mapping`);
+    }
     if (p.kind !== 'list' && p.kind !== 'fitted') {
       throw new InputEditError(
         `prices.yaml entry ${JSON.stringify(model)} has missing or invalid kind; expected 'list' or 'fitted'`
       );
     }
+    if (typeof p.source !== 'string' || !p.source.trim()) {
+      throw new InputEditError(`prices.yaml entry ${JSON.stringify(model)} has missing or empty source`);
+    }
     sortedDoc[model] = {
-      input: p.input,
-      cache_read: p.cache_read,
-      output: p.output,
+      input: assertFiniteNum(p.input, `prices.yaml[${JSON.stringify(model)}].input`, true),
+      cache_read: assertFiniteNum(p.cache_read, `prices.yaml[${JSON.stringify(model)}].cache_read`, false),
+      output: assertFiniteNum(p.output, `prices.yaml[${JSON.stringify(model)}].output`, true),
       kind: p.kind,
-      source: p.source ?? '',
+      source: p.source,
     };
   }
   const renderedYaml = dumpPlainYaml(sortedDoc);
@@ -2560,6 +2566,7 @@ export const EVAL_TASK_ROOTS = ['evals/harbor/tasks/', 'evals/kit-tests/tasks/']
 export const EVAL_CODE_DIR = 'evals/harbor';
 export const MAX_SUITE_TASKS = 200;
 export const MAX_SUITE_DATASETS = 50;
+export const MIN_PROFILE_MARGIN = 0.001;
 
 const EDIT_EVAL_SUITE_ALLOWED_KEYS = new Set(['suite_name', 'suite', 'profile']);
 const EVAL_SUITE_KEYS = new Set(['tasks', 'datasets', 'environment']);
@@ -2832,13 +2839,13 @@ export function parseEditEvalSuiteJson(editsJson: string): { payload: EditEvalSu
 
     if (profileRaw.margin !== undefined && profileRaw.margin !== null) {
       const m = assertFiniteNum(profileRaw.margin, 'profile.margin', true);
-      if (!(m > 0 && m < 1)) {
-        throw new InputEditError('profile.margin must be between 0 and 1 (exclusive)');
+      if (!(m >= MIN_PROFILE_MARGIN && m < 1)) {
+        throw new InputEditError('profile.margin must be between 0.001 (inclusive) and 1 (exclusive)');
       }
       cleanProfile.margin = m;
     }
 
-    if (profileRaw.kind !== undefined && profileRaw.kind !== null) {
+    if ('kind' in profileRaw && profileRaw.kind !== undefined) {
       const k = profileRaw.kind;
       if (typeof k !== 'string' || !EVAL_PROFILE_KINDS.has(k)) {
         throw new InputEditError("profile.kind must be 'capability' or 'regression'");
@@ -2860,6 +2867,8 @@ export function parseEditEvalSuiteJson(editsJson: string): { payload: EditEvalSu
 }
 
 export const GATE_WEAKENING_PREFIX = 'This weakens the gate:';
+export const GATE_WEAKENING_REGRESSION_NOTE =
+  "Safe and Better can't be shown; regression suites only catch Worse and Broken";
 
 function formatGateNumber(val: number): string {
   const formatted = val.toFixed(12).replace(/\.?0+$/, '');
@@ -2893,11 +2902,11 @@ export function detectGateWeakeningWarnings(
   const warnings: string[] = [];
   if (oldMargin !== null && newMargin === null) {
     warnings.push(`${GATE_WEAKENING_PREFIX} margin ${formatGateNumber(oldMargin)} → none`);
-  } else if (oldMargin !== null && newMargin !== null && newMargin < oldMargin) {
+  } else if (oldMargin !== null && newMargin !== null && newMargin > oldMargin) {
     warnings.push(`${GATE_WEAKENING_PREFIX} margin ${formatGateNumber(oldMargin)} → ${formatGateNumber(newMargin)}`);
   }
   if (newKind === 'regression' && oldKind !== 'regression') {
-    warnings.push(`${GATE_WEAKENING_PREFIX} kind ${oldKind} → regression`);
+    warnings.push(`${GATE_WEAKENING_PREFIX} kind ${oldKind} → regression — ${GATE_WEAKENING_REGRESSION_NOTE}`);
   }
   return warnings;
 }

@@ -318,9 +318,9 @@ describe('I-6 edit_prices & I-7 edit_eval_suite confirm card escaping', () => {
       summary: "Update own-work eval profile 'own-work-1'",
       touchesAccess: false,
       gateWeakeningWarnings: [
-        'This weakens the gate: margin 0.1 → 0.05',
-        'This weakens the gate: margin 0.1 → none',
-        'This weakens the gate: kind capability → regression',
+        'This weakens the gate: margin 0.05 → 0.1',
+        'This weakens the gate: margin 0.05 → none',
+        "This weakens the gate: kind capability → regression — Safe and Better can't be shown; regression suites only catch Worse and Broken",
       ],
       params: { changeId: 'suite-weaken-1', suiteName: 'own-work-1' },
       diffLines: [
@@ -328,7 +328,7 @@ describe('I-6 edit_prices & I-7 edit_eval_suite confirm card escaping', () => {
           file: 'evals/harbor/envs/prod/suites/own-work-1.profile.yaml',
           path: 'own-work-1.profile.yaml',
           op: 'set',
-          oldValue: 'margin: 0.1\nkind: "capability"\n',
+          oldValue: 'margin: 0.05\nkind: "capability"\n',
           newValue: 'kind: "regression"\n',
           accessImpact: false,
         },
@@ -336,13 +336,16 @@ describe('I-6 edit_prices & I-7 edit_eval_suite confirm card escaping', () => {
       expiresAt: '2099-01-01T00:00:00.000Z',
     });
 
+    const normalizedWeakeningHtml = weakeningHtml.replace(/&#x27;/g, "'").replace(/&#39;/g, "'");
     expect(weakeningHtml).toContain('data-variant="destructive"');
     expect(weakeningHtml).toContain('border-destructive/50');
     expect(weakeningHtml).toContain('bg-destructive/10');
     expect(weakeningHtml).toContain('Weakens eval quality gate (3)');
-    expect(weakeningHtml).toContain('This weakens the gate: margin 0.1 → 0.05');
-    expect(weakeningHtml).toContain('This weakens the gate: margin 0.1 → none');
-    expect(weakeningHtml).toContain('This weakens the gate: kind capability → regression');
+    expect(normalizedWeakeningHtml).toContain('This weakens the gate: margin 0.05 → 0.1');
+    expect(normalizedWeakeningHtml).toContain('This weakens the gate: margin 0.05 → none');
+    expect(normalizedWeakeningHtml).toContain(
+      "This weakens the gate: kind capability → regression — Safe and Better can't be shown; regression suites only catch Worse and Broken"
+    );
 
     const tightenedHtml = renderCard({
       proposalToken: 'tok-suite-tighten',
@@ -357,7 +360,7 @@ describe('I-6 edit_prices & I-7 edit_eval_suite confirm card escaping', () => {
           path: 'own-work-1.profile.yaml',
           op: 'set',
           oldValue: 'margin: 0.1\n',
-          newValue: 'margin: 0.15\n',
+          newValue: 'margin: 0.05\n',
           accessImpact: false,
         },
       ],

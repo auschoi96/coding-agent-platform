@@ -352,7 +352,7 @@ def test_survivor_p5_p6_p7_p9_prices_bounds_and_absent_remove(tmp_path: Path) ->
 
 
 def test_survivor_p12_p13_t1_t7_margin_bounds_and_gate_weakening_warnings(tmp_path: Path) -> None:
-    """Explicit unit tests killing P12, P13, T1, T7 and verifying all 3 gate-weakening cases vs tightening."""
+    """Explicit unit tests killing P12, P13, T1, T7, margin >= 0.001 floor, and all 3 gate-weakening cases vs tightening."""
     # P13: lower bound <= 0 refused as non-positive (> 0).
     for non_pos in (0, 0.0, -0.01, -1):
         with pytest.raises(ValueError, match=r"profile\.margin must be a positive number \(> 0\)"):
@@ -360,28 +360,35 @@ def test_survivor_p12_p13_t1_t7_margin_bounds_and_gate_weakening_warnings(tmp_pa
                 json.dumps({"suite_name": "ok-suite", "profile": {"margin": non_pos}})
             )
 
+    # Margin floor < 0.001 refused so Python and TS float formatting can never diverge on tiny floats.
+    for tiny in (1e-9, 0.00001, 0.000999):
+        with pytest.raises(ValueError, match=r"between 0\.001 \(inclusive\) and 1 \(exclusive\)"):
+            draft_change._parse_edit_eval_suite_payload(
+                json.dumps({"suite_name": "ok-suite", "profile": {"margin": tiny}})
+            )
+
     # P12 & T1: upper bound >= 1 refused (exact boundary 1 / 1.0 tested).
     for ge_one in (1, 1.0, 1.0001, 2.0):
-        with pytest.raises(ValueError, match=r"between 0 and 1"):
+        with pytest.raises(ValueError, match=r"between 0\.001 \(inclusive\) and 1 \(exclusive\)"):
             draft_change._parse_edit_eval_suite_payload(
                 json.dumps({"suite_name": "ok-suite", "profile": {"margin": ge_one}})
             )
 
-    # T7: valid margin < 1 is preserved and never silently dropped.
-    for valid_m in (0.01, 0.1, 0.99):
+    # T7: valid margin in [0.001, 1) is preserved and never silently dropped.
+    for valid_m in (0.001, 0.01, 0.1, 0.99):
         parsed = draft_change._parse_edit_eval_suite_payload(
             json.dumps({"suite_name": "ok-suite", "profile": {"margin": valid_m}})
         )
         assert parsed["profile"] is not None
         assert parsed["profile"]["margin"] == valid_m
 
-    # Gate-weakening detection: lowering margin, removing margin, changing kind -> regression, vs tightening/raising margin.
+    # Gate-weakening detection: raising margin, removing margin, changing kind -> regression, vs tightening/lowering margin.
     releases_vol = tmp_path / "releases"
     inputs_vol = tmp_path / "inputs"
     changes_vol = tmp_path / "changes"
     changes_vol.mkdir()
     base_release = _make_release_zip(releases_vol)
-    old_profile_bytes = b'margin: 0.1\nkind: "capability"\nanchors:\n  - "cap-fix-median"\n'
+    old_profile_bytes = b'margin: 0.05\nkind: "capability"\nanchors:\n  - "cap-fix-median"\n'
     digest = _make_installed_inputs(
         inputs_vol,
         extra_files={f"evals/harbor/envs/{ENV}/suites/own-work.profile.yaml": old_profile_bytes},
@@ -411,33 +418,80 @@ def test_survivor_p12_p13_t1_t7_margin_bounds_and_gate_weakening_warnings(tmp_pa
         assert rep == rep_stdlib
         return res, rep
 
-    # (a) Lowering margin: 0.1 -> 0.05
-    res_lower, rep_lower = _draft_profile("weaken-lower", {"margin": 0.05, "kind": "capability"})
-    assert res_lower["gate_weakening_warnings"] == ["This weakens the gate: margin 0.1 → 0.05"]
-    assert any("[This weakens the gate: margin 0.1 → 0.05]" in line for line in rep_lower), rep_lower
+    # (a) Raising margin (looser gate): 0.05 -> 0.1
+    res_raise, rep_raise = _draft_profile("weaken-raise", {"margin": 0.1, "kind": "capability"})
+    assert res_raise["gate_weakening_warnings"] == ["This weakens the gate: margin 0.05 → 0.1"]
+    assert any("[This weakens the gate: margin 0.05 → 0.1]" in line for line in rep_raise), rep_raise
 
-    # (b) Removing margin: 0.1 -> none
+    # (b) Removing margin: 0.05 -> none
     res_remove, rep_remove = _draft_profile("weaken-remove", {"anchors": ["cap-fix-median"], "kind": "capability"})
-    assert res_remove["gate_weakening_warnings"] == ["This weakens the gate: margin 0.1 → none"]
-    assert any("[This weakens the gate: margin 0.1 → none]" in line for line in rep_remove), rep_remove
+    assert res_remove["gate_weakening_warnings"] == ["This weakens the gate: margin 0.05 → none"]
+    assert any("[This weakens the gate: margin 0.05 → none]" in line for line in rep_remove), rep_remove
 
     # (c) Changing kind to regression: capability -> regression
-    res_reg, rep_reg = _draft_profile("weaken-regression", {"margin": 0.1, "kind": "regression"})
-    assert res_reg["gate_weakening_warnings"] == ["This weakens the gate: kind capability → regression"]
-    assert any("[This weakens the gate: kind capability → regression]" in line for line in rep_reg), rep_reg
+    expected_reg_warn = (
+        "This weakens the gate: kind capability → regression — "
+        "Safe and Better can't be shown; regression suites only catch Worse and Broken"
+    )
+    res_reg, rep_reg = _draft_profile("weaken-regression", {"margin": 0.05, "kind": "regression"})
+    assert res_reg["gate_weakening_warnings"] == [expected_reg_warn]
+    assert any(f"[{expected_reg_warn}]" in line for line in rep_reg), rep_reg
 
-    # Non-weakening: raising margin 0.1 -> 0.15 MUST NOT emit "This weakens the gate"
-    res_raise, rep_raise = _draft_profile("tighten-raise", {"margin": 0.15, "kind": "capability"})
-    assert res_raise["gate_weakening_warnings"] == []
-    assert all("This weakens the gate" not in line for line in rep_raise), rep_raise
+    # Non-weakening: lowering margin 0.05 -> 0.02 (tighter gate) MUST NOT emit "This weakens the gate"
+    res_lower, rep_lower = _draft_profile("tighten-lower", {"margin": 0.02, "kind": "capability"})
+    assert res_lower["gate_weakening_warnings"] == []
+    assert all("This weakens the gate" not in line for line in rep_lower), rep_lower
+
+
+def test_edit_prices_legacy_malformed_entries_raise_value_error_not_key_error(tmp_path: Path) -> None:
+    """Legacy/malformed existing prices.yaml entries missing required keys raise ValueError (never KeyError/TypeError)."""
+    releases_vol = tmp_path / "releases"
+    base_release = _make_release_zip(releases_vol)
+
+    for idx, bad_existing in enumerate([
+        b'legacy-model:\n  input: 3.0\n  cache_read: 0.3\n  output: 15.0\n  source: "old"\n',  # missing kind
+        b'legacy-model:\n  input: 3.0\n  output: 15.0\n  kind: "list"\n  source: "old"\n',     # missing cache_read
+        b'legacy-model:\n  input: 3.0\n  cache_read: 0.3\n  kind: "list"\n  source: "old"\n',  # missing output
+        b'legacy-model: "not-a-dict"\n',                                                        # non-mapping entry
+        b'legacy-model:\n  input: 3.0\n  cache_read: 0.3\n  output: 0.0\n  kind: "list"\n  source: "old"\n',  # $0 output
+    ]):
+        sub = tmp_path / f"case-{idx}"
+        inputs_vol = sub / "inputs"
+        changes_vol = sub / "changes"
+        changes_vol.mkdir(parents=True)
+        digest = _make_installed_inputs(inputs_vol, extra_files={f"evals/harbor/envs/{ENV}/prices.yaml": bad_existing})
+        with pytest.raises(ValueError, match=r"prices\.yaml"):
+            draft_change.draft_change(
+                action="edit_prices",
+                env=ENV,
+                change_id=f"legacy-bad-{idx}",
+                base_release=base_release,
+                installed_digest=digest,
+                edits_json=json.dumps([
+                    {
+                        "op": "set_price",
+                        "model": "claude-sonnet-5-5",
+                        "input_per_1m_usd": 3.0,
+                        "output_per_1m_usd": 15.0,
+                        "kind": "list",
+                        "source": "contracted",
+                    }
+                ]),
+                releases_volume=releases_vol,
+                inputs_volume=inputs_vol,
+                changes_volume=changes_vol,
+            )
 
 
 @pytest.mark.parametrize(
     "bad_payload,msg_re",
     [
         ("[]", r"non-empty JSON array"),
-        (json.dumps([{"op": "set_price", "model": "m1", "input_per_1m_usd": 0, "output_per_1m_usd": 1, "kind": "list", "source": "x"}]), r"positive"),
-        (json.dumps([{"op": "set_price", "model": "m1", "input_per_1m_usd": -1, "output_per_1m_usd": 1, "kind": "list", "source": "x"}]), r"positive"),
+        (json.dumps([{"op": "set_price", "model": "m1", "input_per_1m_usd": 0, "output_per_1m_usd": 1, "kind": "list", "source": "x"}]), r"input_per_1m_usd must be a positive number"),
+        (json.dumps([{"op": "set_price", "model": "m1", "input_per_1m_usd": -1, "output_per_1m_usd": 1, "kind": "list", "source": "x"}]), r"input_per_1m_usd must be a positive number"),
+        (json.dumps([{"op": "set_price", "model": "m1", "input_per_1m_usd": 3.0, "output_per_1m_usd": 0, "kind": "list", "source": "x"}]), r"output_per_1m_usd must be a positive number"),
+        (json.dumps([{"op": "set_price", "model": "m1", "input_per_1m_usd": 3.0, "output_per_1m_usd": 0.0, "kind": "list", "source": "x"}]), r"output_per_1m_usd must be a positive number"),
+        (json.dumps([{"op": "set_price", "model": "m1", "input_per_1m_usd": 3.0, "output_per_1m_usd": -1.5, "kind": "list", "source": "x"}]), r"output_per_1m_usd must be a positive number"),
         (json.dumps([{"op": "set_price", "model": "m1", "input_per_1m_usd": 1, "output_per_1m_usd": 1, "cache_read_per_1m_usd": -0.1, "kind": "list", "source": "x"}]), r"non-negative"),
         (json.dumps([{"op": "set_price", "model": "m1", "input_per_1m_usd": True, "output_per_1m_usd": 1, "kind": "list", "source": "x"}]), r"finite number"),
         (json.dumps([{"op": "set_price", "model": "m1", "input_per_1m_usd": "1.0", "output_per_1m_usd": 1, "kind": "list", "source": "x"}]), r"finite number"),
@@ -467,7 +521,13 @@ def test_edit_prices_rejects_invalid_and_invisible_inputs(bad_payload: str, msg_
         (json.dumps({"suite_name": "ok-suite", "suite": {"tasks": [{"path": "tasks/cap-fix-median", "name": "org/pkg"}]}}), r"exactly one"),
         (json.dumps({"suite_name": "ok-suite", "suite": {"tasks": [{"name": "org/pkg\u200b"}]}}), r"U\+200B"),
         (json.dumps({"suite_name": "ok-suite", "profile": {"work_types": {"unassigned": {"weight": 1, "tasks": ["a"]}}}}), r"reserved"),
-        (json.dumps({"suite_name": "ok-suite", "profile": {"margin": 1.5}}), r"between 0 and 1"),
+        (json.dumps({"suite_name": "ok-suite", "profile": {"margin": 1.5}}), r"between 0\.001 \(inclusive\) and 1 \(exclusive\)"),
+        (json.dumps({"suite_name": "ok-suite", "profile": {"margin": 0.0001}}), r"between 0\.001 \(inclusive\) and 1 \(exclusive\)"),
+        (json.dumps({"suite_name": "ok-suite", "profile": {"kind": "smoke"}}), r"profile\.kind must be 'capability' or 'regression'"),
+        (json.dumps({"suite_name": "ok-suite", "profile": {"kind": "invalid"}}), r"profile\.kind must be 'capability' or 'regression'"),
+        (json.dumps({"suite_name": "ok-suite", "profile": {"kind": ""}}), r"profile\.kind must be 'capability' or 'regression'"),
+        (json.dumps({"suite_name": "ok-suite", "profile": {"kind": 123}}), r"profile\.kind must be 'capability' or 'regression'"),
+        (json.dumps({"suite_name": "ok-suite", "profile": {"kind": None}}), r"profile\.kind must be 'capability' or 'regression'"),
         (json.dumps({"suite_name": "ok-suite", "profile": {"anchors": ["a\x85b"]}}), r"U\+0085"),
         (json.dumps({"suite_name": "ok-suite", "profile": {"anchors": ["a\ue000b"]}}), r"U\+E000"),
     ],
@@ -493,3 +553,5 @@ def test_python_ts_parity_for_prices_and_suites() -> None:
         assert py_re.pattern == ts_pattern, f"{name} mismatch: py={py_re.pattern!r} ts={ts_pattern!r}"
 
     assert "EVAL_TASK_ROOTS = ['evals/harbor/tasks/', 'evals/kit-tests/tasks/']" in ts_src
+    assert f"MIN_PROFILE_MARGIN = {draft_change.MIN_PROFILE_MARGIN};" in ts_src
+    assert draft_change.GATE_WEAKENING_REGRESSION_NOTE in ts_src

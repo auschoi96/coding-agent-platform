@@ -2491,16 +2491,18 @@ def test_edit_prices_and_eval_suite_kind_required_gate_weakening_and_bounds() ->
         )
     with pytest.raises(ValueError, match=r"profile\.margin must be a positive number \(> 0\)"):
         draft_change._parse_edit_eval_suite_payload(json.dumps({"suite_name": "s1", "profile": {"margin": 0}}))
-    with pytest.raises(ValueError, match=r"between 0 and 1"):
+    with pytest.raises(ValueError, match=r"between 0\.001 \(inclusive\) and 1 \(exclusive\)"):
+        draft_change._parse_edit_eval_suite_payload(json.dumps({"suite_name": "s1", "profile": {"margin": 0.0005}}))
+    with pytest.raises(ValueError, match=r"between 0\.001 \(inclusive\) and 1 \(exclusive\)"):
         draft_change._parse_edit_eval_suite_payload(json.dumps({"suite_name": "s1", "profile": {"margin": 1.0}}))
 
-    assert draft_change.detect_gate_weakening_warnings({"margin": 0.1}, {"margin": 0.05}) == [
-        "This weakens the gate: margin 0.1 → 0.05"
+    assert draft_change.detect_gate_weakening_warnings({"margin": 0.05}, {"margin": 0.1}) == [
+        "This weakens the gate: margin 0.05 → 0.1"
     ]
-    assert draft_change.detect_gate_weakening_warnings({"margin": 0.1}, {}) == [
-        "This weakens the gate: margin 0.1 → none"
+    assert draft_change.detect_gate_weakening_warnings({"margin": 0.05}, {}) == [
+        "This weakens the gate: margin 0.05 → none"
     ]
     assert draft_change.detect_gate_weakening_warnings({"margin": 0.1}, {"margin": 0.1, "kind": "regression"}) == [
-        "This weakens the gate: kind capability → regression"
+        "This weakens the gate: kind capability → regression — Safe and Better can't be shown; regression suites only catch Worse and Broken"
     ]
-    assert draft_change.detect_gate_weakening_warnings({"margin": 0.1}, {"margin": 0.2}) == []
+    assert draft_change.detect_gate_weakening_warnings({"margin": 0.1}, {"margin": 0.05}) == []

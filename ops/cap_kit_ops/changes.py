@@ -618,6 +618,7 @@ def _remote(doc) -> list[str]:
 
 UPGRADE_ONLY = "upgrade only: no input changes"
 GATE_WEAKENING_PREFIX = "This weakens the gate:"
+GATE_WEAKENING_REGRESSION_NOTE = "Safe and Better can't be shown; regression suites only catch Worse and Broken"
 
 
 def _format_gate_num(val: float) -> str:
@@ -651,6 +652,94 @@ def _strip_yaml_comment(raw: str) -> str:
     return raw
 
 
+def _unquote_yaml_scalar(token: str) -> str | None:
+    """Unquote a YAML scalar token (double-quoted via JSON escapes, single-quoted via '' escapes, or plain with no stray quotes)."""
+    s = token.strip()
+    if not s:
+        return None
+    if s[0] == '"':
+        if len(s) < 2 or s[-1] != '"':
+            return None
+        escaped = False
+        for idx in range(1, len(s) - 1):
+            ch = s[idx]
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                return None
+        if escaped:
+            return None
+        try:
+            val = json.loads(s)
+            return val if isinstance(val, str) else None
+        except ValueError:
+            return None
+    if s[0] == "'":
+        if len(s) < 2 or s[-1] != "'":
+            return None
+        inner = s[1:-1]
+        idx = 0
+        while idx < len(inner):
+            if inner[idx] == "'":
+                if idx + 1 < len(inner) and inner[idx + 1] == "'":
+                    idx += 2
+                    continue
+                return None
+            idx += 1
+        return inner.replace("''", "'")
+    if '"' in s or "'" in s:
+        return None
+    return s
+
+
+def _split_yaml_key_value(clean: str) -> tuple[str, str] | None:
+    """Split a top-level YAML `key: value` line, supporting unquoted, single-quoted, and double-quoted keys."""
+    if clean[0] == '"':
+        escaped = False
+        end_idx = -1
+        for idx in range(1, len(clean)):
+            ch = clean[idx]
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                end_idx = idx
+                break
+        if end_idx < 0:
+            return None
+        tail = clean[end_idx + 1 :].lstrip(" \t")
+        if not tail.startswith(":"):
+            return None
+        k = _unquote_yaml_scalar(clean[: end_idx + 1])
+        return (k, tail[1:].strip()) if k is not None else None
+    if clean[0] == "'":
+        idx = 1
+        end_idx = -1
+        while idx < len(clean):
+            if clean[idx] == "'":
+                if idx + 1 < len(clean) and clean[idx + 1] == "'":
+                    idx += 2
+                    continue
+                end_idx = idx
+                break
+            idx += 1
+        if end_idx < 0:
+            return None
+        tail = clean[end_idx + 1 :].lstrip(" \t")
+        if not tail.startswith(":"):
+            return None
+        k = _unquote_yaml_scalar(clean[: end_idx + 1])
+        return (k, tail[1:].strip()) if k is not None else None
+    key, sep, rest = clean.partition(":")
+    if not sep:
+        return None
+    k = _unquote_yaml_scalar(key)
+    return (k, rest.strip()) if k is not None else None
+
+
 def _parse_profile_gate_fields(data: bytes | None, load_yaml=None) -> dict | None:
     """Extract top-level `margin` and `kind` from a plain `.profile.yaml` (stdlib-safe when `load_yaml` is None)."""
     if data is None:
@@ -674,11 +763,10 @@ def _parse_profile_gate_fields(data: bytes | None, load_yaml=None) -> dict | Non
             return {}
         if clean[0] in (" ", "\t", "-"):
             continue
-        key, sep, rest = clean.partition(":")
-        if not sep:
+        kv = _split_yaml_key_value(clean)
+        if kv is None:
             continue
-        k = key.strip()
-        v = rest.strip()
+        k, v = kv
         if not v:
             continue
         if k == "margin":
@@ -689,20 +777,14 @@ def _parse_profile_gate_fields(data: bytes | None, load_yaml=None) -> dict | Non
             except ValueError:
                 pass
         elif k == "kind":
-            if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
-                try:
-                    out["kind"] = json.loads(v)
-                except ValueError:
-                    out["kind"] = v[1:-1]
-            elif len(v) >= 2 and v[0] == "'" and v[-1] == "'":
-                out["kind"] = v[1:-1].replace("''", "'")
-            else:
-                out["kind"] = v
+            unquoted_v = _unquote_yaml_scalar(v)
+            if unquoted_v is not None:
+                out["kind"] = unquoted_v
     return out
 
 
 def profile_gate_weakening_flags(old_bytes: bytes | None, cur_bytes: bytes | None, load_yaml=None) -> list[str]:
-    """Flag profile edits that weaken quality gating (`gate.py:43`): lowering/removing `margin` or setting `kind: regression`."""
+    """Flag profile edits that weaken quality gating (`gate.py:43`): raising/removing `margin` or setting `kind: regression`."""
     old_doc = _parse_profile_gate_fields(old_bytes, load_yaml) or {}
     cur_doc = _parse_profile_gate_fields(cur_bytes, load_yaml)
 
@@ -733,10 +815,10 @@ def profile_gate_weakening_flags(old_bytes: bytes | None, cur_bytes: bytes | Non
     flags: list[str] = []
     if old_margin is not None and new_margin is None:
         flags.append(f"{GATE_WEAKENING_PREFIX} margin {_format_gate_num(old_margin)} → none")
-    elif old_margin is not None and new_margin is not None and new_margin < old_margin:
+    elif old_margin is not None and new_margin is not None and new_margin > old_margin:
         flags.append(f"{GATE_WEAKENING_PREFIX} margin {_format_gate_num(old_margin)} → {_format_gate_num(new_margin)}")
     if new_kind == "regression" and old_kind != "regression":
-        flags.append(f"{GATE_WEAKENING_PREFIX} kind {old_kind} → regression")
+        flags.append(f"{GATE_WEAKENING_PREFIX} kind {old_kind} → regression — {GATE_WEAKENING_REGRESSION_NOTE}")
     return flags
 
 

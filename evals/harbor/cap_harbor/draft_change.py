@@ -177,6 +177,7 @@ EVAL_PROFILE_KEYS = frozenset({
 })
 EVAL_WORK_TYPE_KEYS = frozenset({"weight", "tasks"})
 EVAL_PROFILE_KINDS = frozenset({"capability", "regression"})
+MIN_PROFILE_MARGIN = 0.001
 EVAL_TASK_ROOTS = ("evals/harbor/tasks/", "evals/kit-tests/tasks/")
 EVAL_CODE_DIR = "evals/harbor"
 MAX_SUITE_TASKS = 200
@@ -1740,16 +1741,33 @@ def _run_edit_prices(
                     raise ValueError(f"cannot remove_price: {model!r} is not in prices.yaml")
                 del doc[model]
 
-        sorted_doc = {
-            k: {
-                "input": doc[k]["input"],
-                "cache_read": doc[k]["cache_read"],
-                "output": doc[k]["output"],
-                "kind": doc[k]["kind"],
-                "source": doc[k]["source"],
+        sorted_doc: dict[str, dict[str, Any]] = {}
+        for k in sorted(doc):
+            if not isinstance(k, str):
+                raise ValueError(f"installed prices.yaml has non-string model key {k!r}")
+            entry = doc[k]
+            if not isinstance(entry, dict):
+                raise ValueError(f"installed prices.yaml entry {k!r} must be a mapping")
+            missing_keys = [
+                req for req in ("input", "cache_read", "output", "kind", "source") if req not in entry
+            ]
+            if missing_keys:
+                raise ValueError(
+                    f"installed prices.yaml entry {k!r} is missing required keys: {', '.join(missing_keys)}"
+                )
+            entry_kind = entry["kind"]
+            if not isinstance(entry_kind, str) or entry_kind not in PRICE_KINDS:
+                raise ValueError(f"installed prices.yaml entry {k!r} has invalid kind {entry_kind!r}")
+            entry_source = entry["source"]
+            if not isinstance(entry_source, str) or not entry_source.strip():
+                raise ValueError(f"installed prices.yaml entry {k!r} has empty or invalid source")
+            sorted_doc[k] = {
+                "input": _check_finite_number(entry["input"], f"prices.yaml[{k!r}].input", positive=True),
+                "cache_read": _check_finite_number(entry["cache_read"], f"prices.yaml[{k!r}].cache_read", positive=False),
+                "output": _check_finite_number(entry["output"], f"prices.yaml[{k!r}].output", positive=True),
+                "kind": entry_kind,
+                "source": entry_source,
             }
-            for k in sorted(doc)
-        }
         rendered = dump_plain_yaml(sorted_doc) if sorted_doc else "{}\n"
         if problems := plain_yaml.problems(rendered):
             raise ValueError(f"rendered prices.yaml is not plain YAML: {'; '.join(problems)}")
@@ -1925,11 +1943,11 @@ def _parse_edit_eval_suite_payload(edits_json: str) -> dict[str, Any]:
 
         if "margin" in profile_raw and profile_raw["margin"] is not None:
             m = _check_finite_number(profile_raw["margin"], "profile.margin", positive=True)
-            if not (0.0 < m < 1.0):
-                raise ValueError("profile.margin must be between 0 and 1 (exclusive)")
+            if not (MIN_PROFILE_MARGIN <= m < 1.0):
+                raise ValueError("profile.margin must be between 0.001 (inclusive) and 1 (exclusive)")
             clean_profile["margin"] = m
 
-        if "kind" in profile_raw and profile_raw["kind"] is not None:
+        if "kind" in profile_raw:
             k = profile_raw["kind"]
             if not isinstance(k, str) or k not in EVAL_PROFILE_KINDS:
                 raise ValueError("profile.kind must be 'capability' or 'regression'")
@@ -1943,6 +1961,7 @@ def _parse_edit_eval_suite_payload(edits_json: str) -> dict[str, Any]:
 
 
 GATE_WEAKENING_PREFIX = "This weakens the gate:"
+GATE_WEAKENING_REGRESSION_NOTE = "Safe and Better can't be shown; regression suites only catch Worse and Broken"
 
 
 def _format_gate_number(val: float) -> str:
@@ -1954,7 +1973,7 @@ def detect_gate_weakening_warnings(
     old_profile: dict[str, Any] | None,
     new_profile: dict[str, Any] | None,
 ) -> list[str]:
-    """Detect profile edits that skip or loosen quality gating in gate.py:43."""
+    """Detect profile edits that skip or loosen quality gating in gate.py:43 (raising/removing margin or setting kind to regression)."""
     old_doc = old_profile if isinstance(old_profile, dict) else {}
     raw_old_margin = old_doc.get("margin")
     old_margin = (
@@ -1981,12 +2000,12 @@ def detect_gate_weakening_warnings(
     warnings: list[str] = []
     if old_margin is not None and new_margin is None:
         warnings.append(f"{GATE_WEAKENING_PREFIX} margin {_format_gate_number(old_margin)} → none")
-    elif old_margin is not None and new_margin is not None and new_margin < old_margin:
+    elif old_margin is not None and new_margin is not None and new_margin > old_margin:
         warnings.append(
             f"{GATE_WEAKENING_PREFIX} margin {_format_gate_number(old_margin)} → {_format_gate_number(new_margin)}"
         )
     if new_kind == "regression" and old_kind != "regression":
-        warnings.append(f"{GATE_WEAKENING_PREFIX} kind {old_kind} → regression")
+        warnings.append(f"{GATE_WEAKENING_PREFIX} kind {old_kind} → regression — {GATE_WEAKENING_REGRESSION_NOTE}")
     return warnings
 
 
@@ -2027,7 +2046,10 @@ def _run_edit_eval_suite(
             profile_path = _check_contained(suites_dir, suites_dir / f"{suite_name}.profile.yaml", "profile_path")
             old_profile: dict[str, Any] | None = None
             if profile_path.is_file():
-                loaded_old = yaml.safe_load(profile_path.read_text(encoding="utf-8"))
+                old_raw_text = profile_path.read_text(encoding="utf-8")
+                if problems := plain_yaml.problems(old_raw_text):
+                    raise ValueError(f"installed {profile_path.name} is not plain YAML: {'; '.join(problems)}")
+                loaded_old = yaml.safe_load(old_raw_text)
                 if isinstance(loaded_old, dict):
                     old_profile = loaded_old
             gate_weakening_warnings = detect_gate_weakening_warnings(old_profile, payload["profile"])

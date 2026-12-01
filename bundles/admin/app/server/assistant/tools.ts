@@ -1792,7 +1792,9 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
   const proposeDraftEditEvalSuite = tool(
     'propose_draft_edit_eval_suite',
     'Propose drafting a change set that creates or updates an own-work eval suite (evals/harbor/envs/<env>/suites/<name>.yaml) ' +
-      'and/or its gate profile (<name>.profile.yaml). Requires human click-to-confirm; never touches repo suites or accepted.yaml.',
+      'and/or its gate profile (<name>.profile.yaml). Raising or removing profile.margin or setting profile.kind to regression ' +
+      'weakens the quality gate and is flagged in red; lowering margin tightens the gate. ' +
+      'Requires human click-to-confirm; never touches repo suites or accepted.yaml.',
     {
       changeId: z.string().min(1).max(64),
       suiteName: z.string().min(1).max(64),
@@ -1832,7 +1834,7 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
           canaries: z.array(z.string().min(1).max(256)).optional(),
           max_context_increase: z.number().nonnegative().optional(),
           max_initial_context_increase: z.number().nonnegative().optional(),
-          margin: z.number().positive().lt(1).optional(),
+          margin: z.number().min(0.001).lt(1).optional(),
           kind: z.enum(['capability', 'regression']).optional(),
         })
         .optional(),

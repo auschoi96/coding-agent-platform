@@ -2037,7 +2037,7 @@ describe('I-6 read_eval_prices & propose_draft_edit_prices + I-7 list_eval_suite
     expect(suiteProp.gateWeakeningWarnings).toBeUndefined();
     expect(suiteProp.diffLines).toHaveLength(2);
 
-    // Gate weakening on propose_draft_edit_eval_suite attaches gateWeakeningWarnings; raising margin does not.
+    // Gate weakening on propose_draft_edit_eval_suite attaches gateWeakeningWarnings; lowering margin (tighter) does not.
     const digest = 'c'.repeat(64);
     const appliedRec = Buffer.from(
       JSON.stringify({ release: 'a'.repeat(64), status: 'finished', inputs_digest: digest })
@@ -2048,7 +2048,7 @@ describe('I-6 read_eval_prices & propose_draft_edit_prices + I-7 list_eval_suite
       ),
       runSql: vi.fn((stmt: string) =>
         stmt.includes('own-work-1.profile.yaml')
-          ? Promise.resolve([['margin: 0.1\nkind: "capability"\n']])
+          ? Promise.resolve([['margin: 0.05\nkind: "capability"\n']])
           : Promise.resolve([])
       ),
     });
@@ -2057,13 +2057,13 @@ describe('I-6 read_eval_prices & propose_draft_edit_prices + I-7 list_eval_suite
     const weakenRes = await callTool(weakenTools, 'propose_draft_edit_eval_suite', {
       changeId: 'suite-weaken-prop',
       suiteName: 'own-work-1',
-      profile: { margin: 0.05, kind: 'regression' },
+      profile: { margin: 0.1, kind: 'regression' },
     });
     expect(weakenRes.isError).toBeUndefined();
     const weakenProp = unwrapUntrusted(weakenRes, 'propose_draft_edit_eval_suite').proposal as PendingDraftProposal;
     expect(weakenProp.gateWeakeningWarnings).toEqual([
-      'This weakens the gate: margin 0.1 → 0.05',
-      'This weakens the gate: kind capability → regression',
+      'This weakens the gate: margin 0.05 → 0.1',
+      "This weakens the gate: kind capability → regression — Safe and Better can't be shown; regression suites only catch Worse and Broken",
     ]);
 
     const removeMarginRes = await callTool(weakenTools, 'propose_draft_edit_eval_suite', {
@@ -2074,16 +2074,16 @@ describe('I-6 read_eval_prices & propose_draft_edit_prices + I-7 list_eval_suite
     expect(removeMarginRes.isError).toBeUndefined();
     const removeMarginProp = unwrapUntrusted(removeMarginRes, 'propose_draft_edit_eval_suite')
       .proposal as PendingDraftProposal;
-    expect(removeMarginProp.gateWeakeningWarnings).toEqual(['This weakens the gate: margin 0.1 → none']);
+    expect(removeMarginProp.gateWeakeningWarnings).toEqual(['This weakens the gate: margin 0.05 → none']);
 
-    const raiseRes = await callTool(weakenTools, 'propose_draft_edit_eval_suite', {
-      changeId: 'suite-raise-margin',
+    const tightenRes = await callTool(weakenTools, 'propose_draft_edit_eval_suite', {
+      changeId: 'suite-tighten-margin',
       suiteName: 'own-work-1',
-      profile: { margin: 0.2, kind: 'capability' },
+      profile: { margin: 0.02, kind: 'capability' },
     });
-    expect(raiseRes.isError).toBeUndefined();
-    const raiseProp = unwrapUntrusted(raiseRes, 'propose_draft_edit_eval_suite').proposal as PendingDraftProposal;
-    expect(raiseProp.gateWeakeningWarnings).toBeUndefined();
+    expect(tightenRes.isError).toBeUndefined();
+    const tightenProp = unwrapUntrusted(tightenRes, 'propose_draft_edit_eval_suite').proposal as PendingDraftProposal;
+    expect(tightenProp.gateWeakeningWarnings).toBeUndefined();
 
     // V-7: Subagents can read prices & suites, but NEVER propose drafts
     for (const sa of Object.values(ASSISTANT_SUBAGENTS)) {

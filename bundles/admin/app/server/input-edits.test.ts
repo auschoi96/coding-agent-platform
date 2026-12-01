@@ -758,7 +758,24 @@ describe('edit_prices (I-6) & edit_eval_suite (I-7) validation and diff', () => 
           { op: 'set_price', model: 'm1', input_per_1m_usd: 0, output_per_1m_usd: 1, kind: 'list', source: 'x' },
         ])
       )
-    ).toThrow(/positive/);
+    ).toThrow(/input_per_1m_usd must be a positive number \(> 0\)/);
+    // $0 or negative OUTPUT price is refused (unpriced = unknown, never $0).
+    for (const nonPosOut of [0, -0.01, -1]) {
+      expect(() =>
+        parseEditPricesJson(
+          JSON.stringify([
+            {
+              op: 'set_price',
+              model: 'm1',
+              input_per_1m_usd: 3.0,
+              output_per_1m_usd: nonPosOut,
+              kind: 'list',
+              source: 'x',
+            },
+          ])
+        )
+      ).toThrow(/output_per_1m_usd must be a positive number \(> 0\)/);
+    }
     expect(() =>
       parseEditPricesJson(
         JSON.stringify([
@@ -912,6 +929,26 @@ describe('edit_prices (I-6) & edit_eval_suite (I-7) validation and diff', () => 
         editsJson: '[]',
       })
     ).toThrow(/not in prices\.yaml/);
+    expect(() =>
+      applyEditPricesAndDiff({
+        target: 'prod',
+        currentPrices: {
+          legacy: { input: 3, cache_read: 0, output: 0, kind: 'list', source: 'old' },
+        },
+        ops: [
+          {
+            op: 'set_price',
+            model: 'm1',
+            input_per_1m_usd: 1,
+            output_per_1m_usd: 2,
+            cache_read_per_1m_usd: 0,
+            kind: 'list',
+            source: 'x',
+          },
+        ],
+        editsJson: '[]',
+      })
+    ).toThrow(/prices\.yaml\["legacy"\]\.output must be a positive number/);
   });
 
   it('fresh install, no data: edit_eval_suite creates suite & profile YAML cleanly, preserves/bounds margin (P12/P13/T1/T7), and detects gate-weakening edits', () => {
@@ -956,31 +993,49 @@ describe('edit_prices (I-6) & edit_eval_suite (I-7) validation and diff', () => 
       ).toThrow(/must be a positive number \(> 0\)/);
     }
 
+    // Margin floor < 0.001 refused so Python and TS float formatting never diverge on tiny floats; 0.001 accepted.
+    for (const tiny of [1e-9, 0.00001, 0.000999]) {
+      expect(() =>
+        parseEditEvalSuiteJson(JSON.stringify({ suite_name: 'ok-suite', profile: { margin: tiny } }))
+      ).toThrow(/between 0\.001 \(inclusive\) and 1 \(exclusive\)/);
+    }
+    expect(
+      parseEditEvalSuiteJson(JSON.stringify({ suite_name: 'ok-suite', profile: { margin: 0.001 } })).payload.profile
+        ?.margin
+    ).toBe(0.001);
+
     // P12 & T1: margin >= 1 refused (exact boundary 1 tested); < 1 accepted.
     for (const geOne of [1, 1.0, 1.0001, 1.5]) {
       expect(() =>
         parseEditEvalSuiteJson(JSON.stringify({ suite_name: 'ok-suite', profile: { margin: geOne } }))
-      ).toThrow(/between 0 and 1/);
+      ).toThrow(/between 0\.001 \(inclusive\) and 1 \(exclusive\)/);
     }
     expect(
       parseEditEvalSuiteJson(JSON.stringify({ suite_name: 'ok-suite', profile: { margin: 0.99 } })).payload.profile
         ?.margin
     ).toBe(0.99);
 
-    // Gate-weakening detection: (a) lowering margin, (b) removing margin, (c) kind -> regression, vs tightening/raising margin.
-    const oldProfileYaml = 'margin: 0.1\nkind: "capability"\n';
+    // Invalid profile.kind values refused against allowlist ('capability' | 'regression').
+    for (const badProfileKind of ['smoke', 'invalid', '', 123, true, null]) {
+      expect(() =>
+        parseEditEvalSuiteJson(JSON.stringify({ suite_name: 'ok-suite', profile: { kind: badProfileKind } }))
+      ).toThrow(/profile\.kind must be 'capability' or 'regression'/);
+    }
 
-    const lowered = parseEditEvalSuiteJson(
-      JSON.stringify({ suite_name: 'own-work-smoke', profile: { margin: 0.05, kind: 'capability' } })
+    // Gate-weakening detection: (a) raising margin (looser), (b) removing margin, (c) kind -> regression, vs tightening/lowering margin.
+    const oldProfileYaml = 'margin: 0.05\nkind: "capability"\n';
+
+    const raised = parseEditEvalSuiteJson(
+      JSON.stringify({ suite_name: 'own-work-smoke', profile: { margin: 0.1, kind: 'capability' } })
     );
-    const loweredDiff = applyEditEvalSuiteAndDiff({
+    const raisedDiff = applyEditEvalSuiteAndDiff({
       target: 'prod',
       oldSuiteYaml: null,
       oldProfileYaml,
-      payload: lowered.payload,
-      editsJson: lowered.editsJson,
+      payload: raised.payload,
+      editsJson: raised.editsJson,
     });
-    expect(loweredDiff.gateWeakeningWarnings).toEqual(['This weakens the gate: margin 0.1 → 0.05']);
+    expect(raisedDiff.gateWeakeningWarnings).toEqual(['This weakens the gate: margin 0.05 → 0.1']);
 
     const removed = parseEditEvalSuiteJson(
       JSON.stringify({ suite_name: 'own-work-smoke', profile: { anchors: ['cap-fix-median'], kind: 'capability' } })
@@ -992,10 +1047,10 @@ describe('edit_prices (I-6) & edit_eval_suite (I-7) validation and diff', () => 
       payload: removed.payload,
       editsJson: removed.editsJson,
     });
-    expect(removedDiff.gateWeakeningWarnings).toEqual(['This weakens the gate: margin 0.1 → none']);
+    expect(removedDiff.gateWeakeningWarnings).toEqual(['This weakens the gate: margin 0.05 → none']);
 
     const regression = parseEditEvalSuiteJson(
-      JSON.stringify({ suite_name: 'own-work-smoke', profile: { margin: 0.1, kind: 'regression' } })
+      JSON.stringify({ suite_name: 'own-work-smoke', profile: { margin: 0.05, kind: 'regression' } })
     );
     const regressionDiff = applyEditEvalSuiteAndDiff({
       target: 'prod',
@@ -1004,20 +1059,22 @@ describe('edit_prices (I-6) & edit_eval_suite (I-7) validation and diff', () => 
       payload: regression.payload,
       editsJson: regression.editsJson,
     });
-    expect(regressionDiff.gateWeakeningWarnings).toEqual(['This weakens the gate: kind capability → regression']);
+    expect(regressionDiff.gateWeakeningWarnings).toEqual([
+      "This weakens the gate: kind capability → regression — Safe and Better can't be shown; regression suites only catch Worse and Broken",
+    ]);
 
-    // Tightening/raising margin (0.1 -> 0.15) MUST NOT emit "This weakens the gate".
-    const raised = parseEditEvalSuiteJson(
-      JSON.stringify({ suite_name: 'own-work-smoke', profile: { margin: 0.15, kind: 'capability' } })
+    // Tightening/lowering margin (0.05 -> 0.02) MUST NOT emit "This weakens the gate".
+    const lowered = parseEditEvalSuiteJson(
+      JSON.stringify({ suite_name: 'own-work-smoke', profile: { margin: 0.02, kind: 'capability' } })
     );
-    const raisedDiff = applyEditEvalSuiteAndDiff({
+    const loweredDiff = applyEditEvalSuiteAndDiff({
       target: 'prod',
       oldSuiteYaml: null,
       oldProfileYaml,
-      payload: raised.payload,
-      editsJson: raised.editsJson,
+      payload: lowered.payload,
+      editsJson: lowered.editsJson,
     });
-    expect(raisedDiff.gateWeakeningWarnings).toEqual([]);
+    expect(loweredDiff.gateWeakeningWarnings).toEqual([]);
     expect(detectGateWeakeningWarnings({ kind: 'regression' }, { kind: 'capability', margin: 0.1 })).toEqual([]);
 
     expect(() =>

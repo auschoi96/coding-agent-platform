@@ -163,8 +163,8 @@ describe('QuickEditDraftDialog', () => {
       summary: "Update own-work eval profile 'own-work'",
       touchesAccess: false,
       gateWeakeningWarnings: [
-        'This weakens the gate: margin 0.1 → 0.05',
-        'This weakens the gate: kind capability → regression',
+        'This weakens the gate: margin 0.05 → 0.1',
+        "This weakens the gate: kind capability → regression — Safe and Better can't be shown; regression suites only catch Worse and Broken",
       ],
       params: { changeId: 'chg-suite-weaken', suiteName: 'own-work' },
       diffLines: [
@@ -172,8 +172,8 @@ describe('QuickEditDraftDialog', () => {
           file: 'evals/harbor/envs/prod/suites/own-work.profile.yaml',
           path: 'own-work.profile.yaml',
           op: 'set',
-          oldValue: 'margin: 0.1\n',
-          newValue: 'margin: 0.05\nkind: "regression"\n',
+          oldValue: 'margin: 0.05\n',
+          newValue: 'margin: 0.1\nkind: "regression"\n',
           accessImpact: false,
         },
       ],
@@ -194,8 +194,11 @@ describe('QuickEditDraftDialog', () => {
       </MemoryRouter>
     );
 
-    expect(html).toContain('Weakens eval quality gate (2)');
-    expect(html).toContain('This weakens the gate: margin 0.1 → 0.05');
-    expect(html).toContain('This weakens the gate: kind capability → regression');
+    const normalized = html.replace(/&#x27;/g, "'").replace(/&#39;/g, "'");
+    expect(normalized).toContain('Weakens eval quality gate (2)');
+    expect(normalized).toContain('This weakens the gate: margin 0.05 → 0.1');
+    expect(normalized).toContain(
+      "This weakens the gate: kind capability → regression — Safe and Better can't be shown; regression suites only catch Worse and Broken"
+    );
   });
 });
