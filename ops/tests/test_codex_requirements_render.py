@@ -179,6 +179,8 @@ def _run_install_sh_with_fake_cli(
     node_bin = shutil.which("node")
     npm_bin = shutil.which("npm")
     if not node_bin or not npm_bin:
+        if os.environ.get("CI"):
+            pytest.fail("node and npm are required in CI to run clients/install.sh")
         pytest.skip("node and npm are required to run clients/install.sh")
 
     fake_home = tmp_path / "home"
@@ -206,6 +208,25 @@ def _run_install_sh_with_fake_cli(
         per_env_file.write_text("   \n\t\n", encoding="utf-8")
     elif per_env_behavior == "missing_invariants":
         per_env_file.write_text('allow_remote_control = false\n[feedback]\nenabled = false\n', encoding="utf-8")
+    elif per_env_behavior == "missing_hooks_only":
+        per_env_file.write_text(
+            'allowed_approval_policies = ["untrusted", "on-request"]\n'
+            'allowed_sandbox_modes = ["read-only", "workspace-write"]\n',
+            encoding="utf-8",
+        )
+    elif per_env_behavior == "missing_approval_policies":
+        per_env_file.write_text(
+            'allowed_sandbox_modes = ["read-only", "workspace-write"]\n'
+            'allow_managed_hooks_only = true\n',
+            encoding="utf-8",
+        )
+    elif per_env_behavior == "danger_full_access":
+        per_env_file.write_text(
+            'allowed_approval_policies = ["untrusted", "on-request"]\n'
+            'allowed_sandbox_modes = ["read-only", "workspace-write", "danger-full-access"]\n'
+            'allow_managed_hooks_only = true\n',
+            encoding="utf-8",
+        )
 
     fake_db = fake_bin / "databricks"
     fake_db.write_text(
@@ -244,7 +265,7 @@ if [ "$1" = "fs" ] && [ "$2" = "cat" ]; then
       ;;
     */policies/codex/dev/requirements.toml)
       case "{per_env_behavior}" in
-        valid|empty|whitespace|missing_invariants)
+        valid|empty|whitespace|missing_invariants|missing_hooks_only|missing_approval_policies|danger_full_access)
           cat "{per_env_file}"
           exit 0
           ;;
@@ -258,6 +279,18 @@ if [ "$1" = "fs" ] && [ "$2" = "cat" ]; then
           ;;
         permission_denied)
           echo "Error: 403 PERMISSION_DENIED" >&2
+          exit 1
+          ;;
+        dns_no_such_host)
+          echo "Error: dial tcp: lookup example.cloud.databricks.com: no such host" >&2
+          exit 1
+          ;;
+        user_does_not_exist)
+          echo "Error: User does not exist or is not authorized" >&2
+          exit 1
+          ;;
+        request_id_with_404)
+          echo "Error: PERMISSION_DENIED: request id 7a404b1c" >&2
           exit 1
           ;;
       esac
@@ -343,7 +376,7 @@ def test_install_sh_404_not_found_falls_back_cleanly(tmp_path: Path) -> None:
     assert any("policies/codex/standard/requirements.toml" in c for c in calls_upd)
 
 
-@pytest.mark.parametrize("behavior", ["empty", "whitespace", "missing_invariants"])
+@pytest.mark.parametrize("behavior", ["empty", "whitespace", "missing_invariants", "missing_hooks_only", "missing_approval_policies", "danger_full_access"])
 def test_install_sh_refuses_empty_or_corrupt_per_env_without_fallback(tmp_path: Path, behavior: str) -> None:
     res, calls = _run_install_sh_with_fake_cli(tmp_path, per_env_behavior=behavior)
     out = res.stdout + res.stderr
@@ -352,12 +385,26 @@ def test_install_sh_refuses_empty_or_corrupt_per_env_without_fallback(tmp_path: 
     assert not any("policies/codex/standard/requirements.toml" in c for c in calls)
 
 
-def test_install_sh_permission_denied_fails_hard_without_fallback(tmp_path: Path) -> None:
-    res, calls = _run_install_sh_with_fake_cli(tmp_path, per_env_behavior="permission_denied")
+@pytest.mark.parametrize(
+    "behavior",
+    ["permission_denied", "dns_no_such_host", "user_does_not_exist", "request_id_with_404"],
+)
+def test_install_sh_non_missing_errors_never_fall_back_to_standard(tmp_path: Path, behavior: str) -> None:
+    # Transient DNS, auth, or hex request-id errors containing '404' must never fall back to static standard/requirements.toml
+    # (which could re-allow an MCP server that was killed in the per-environment requirements.toml).
+    res, calls = _run_install_sh_with_fake_cli(tmp_path / "install", per_env_behavior=behavior)
     out = res.stdout + res.stderr
     assert res.returncode != 0
     assert "can't read" in out
     assert not any("policies/codex/standard/requirements.toml" in c for c in calls)
+
+    res_upd, calls_upd = _run_install_sh_with_fake_cli(
+        tmp_path / "update",
+        per_env_behavior=behavior,
+        extra_args=["--update"],
+    )
+    assert res_upd.returncode == 0
+    assert not any("policies/codex/standard/requirements.toml" in c for c in calls_upd)
 
 
 def _mcp_step_script() -> str:
@@ -440,6 +487,18 @@ def test_config_check_checks_per_env_requirements_both_ways(tmp_path: Path) -> N
     assert "::warning" in res_warn.stdout
     assert "MDM machines will not get this server until the package is rebuilt from policies/codex/dev/requirements.toml" in res_warn.stdout
     assert "cat-cap_gateway-my_sql" in res_warn.stdout
+
+    # Reverse MDM drift warning (kills E22): server removed from config/per-env but still in static standard/requirements.toml!
+    res_removed = _setup_case(
+        tmp_path / "removed",
+        cfg_servers=[],
+        req_servers=[],
+        std_servers=["system-ai-genie_one_mcp"],
+    )
+    assert res_removed.returncode == 0, res_removed.stdout + res_removed.stderr
+    assert "::warning" in res_removed.stdout
+    assert "MDM machines still allow this removed server until the package is rebuilt from policies/codex/dev/requirements.toml" in res_removed.stdout
+    assert "system-ai-genie_one_mcp" in res_removed.stdout
 
 
 def test_clients_tf_excludes_codex_from_trial_published() -> None:

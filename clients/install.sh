@@ -494,8 +494,13 @@ verify_codex_requirements() {
   if [ ! -s "$f" ] || ! grep -q '[^[:space:]]' "$f"; then
     die "refusing empty Codex requirements.toml from $label"
   fi
-  if ! grep -q -E '^allowed_sandbox_modes[[:space:]]*=' "$f" || ! grep -q -E '^allow_managed_hooks_only[[:space:]]*=' "$f"; then
-    die "refusing Codex requirements.toml from $label: missing required security invariants (allowed_sandbox_modes, allow_managed_hooks_only)"
+  if ! grep -q -E '^allowed_sandbox_modes[[:space:]]*=' "$f" \
+     || ! grep -q -E '^allowed_approval_policies[[:space:]]*=' "$f" \
+     || ! grep -q -E '^allow_managed_hooks_only[[:space:]]*=' "$f"; then
+    die "refusing Codex requirements.toml from $label: missing required security invariants (allowed_sandbox_modes, allowed_approval_policies, allow_managed_hooks_only)"
+  fi
+  if grep -E '^allowed_sandbox_modes[[:space:]]*=' "$f" | grep -q 'danger-full-access'; then
+    die "refusing Codex requirements.toml from $label: allowed_sandbox_modes must not allow danger-full-access"
   fi
 }
 plan_policies() {
@@ -522,7 +527,7 @@ plan_policies() {
     local req_src="policies/codex/$ENV_NAME/requirements.toml"
     if "${DB[@]}" fs cat "dbfs:$VOLUME/$req_src" > "$STAGE/codex/requirements.toml" 2>"$STAGE/err"; then
       :
-    elif grep -q -i -E 'not.*exist|no such|not found|404' "$STAGE/err"; then
+    elif grep -q -E 'RESOURCE_DOES_NOT_EXIST|[Nn]o such file or directory|(^|[^0-9A-Za-z])404([^0-9A-Za-z]|$)|NOT_FOUND' "$STAGE/err"; then
       req_src="policies/codex/standard/requirements.toml"
       fetch "$req_src" "$STAGE/codex/requirements.toml"
     else

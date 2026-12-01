@@ -189,7 +189,7 @@ jobs:
               case " $wanted " in *" $name "*) ;; *) fail "$codex_req" "$env: $name is allowed in requirements.toml but not in $cfg" ;; esac
             done
             for name in $(sed -n 's/^\[mcp_servers\.\([^].]*\)\.identity\]$/\1/p' policies/codex/standard/requirements.toml); do
-              case " $wanted " in *" $name "*) ;; *) echo "::warning file=policies/codex/standard/requirements.toml::$env: $name differs from policies/codex/$env/requirements.toml — MDM machines will not get this server until the package is rebuilt from policies/codex/$env/requirements.toml" ;; esac
+              case " $wanted " in *" $name "*) ;; *) echo "::warning file=policies/codex/standard/requirements.toml::$env: $name is still allowed in policies/codex/standard/requirements.toml but not in $cfg — MDM machines still allow this removed server until the package is rebuilt from policies/codex/$env/requirements.toml" ;; esac
             done
             for fqn in $(jq -r '.skills.names[]?' "$cfg"); do
               id=${fqn##*.}
