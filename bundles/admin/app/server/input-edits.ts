@@ -67,6 +67,7 @@ export const IMMUTABLE_KIT_KEYS: ReadonlySet<string> = new Set([
 // Exact match to ops/cap_kit_ops/changes.py:BUNDLE_IMMUTABLE
 export const BUNDLE_IMMUTABLE_KEYS: ReadonlySet<string> = new Set([
   'catalog',
+  'workspace_id',
   'kit_folder',
   'ci_application_id',
   'probe_application_id',

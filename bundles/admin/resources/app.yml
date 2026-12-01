@@ -47,6 +47,8 @@ resources:
             value: ${var.probe_application_id}
           - name: CAP_EVAL_APP_ID
             value: ${var.eval_application_id}
+          - name: CAP_WORKSPACE_ID
+            value: ${var.workspace_id}
           - name: DISABLE_APPKIT_INTERNAL_TELEMETRY
             value: "true"
           - name: CAP_ALLOW_EVAL_LAUNCH

@@ -1,4 +1,5 @@
 catalog: "prod_catalog"
+workspace_id: "1"
 workspace_host: "https://prod.example.com"
 kit_folder: "/Workspace/Users/prod-ci"
 warehouse_id: "wh-prod"
