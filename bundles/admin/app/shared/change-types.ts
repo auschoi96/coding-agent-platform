@@ -1,4 +1,5 @@
-// What the change-set routes (server/changes.ts, M7) send the pages. Only keys, actions, IDs, hashes and user names: never a value.
+// What the change-set routes (server/changes.ts, M7 + Finding 0) send the pages: plan envelopes, summaries, approvals,
+// and OBO-verified verbatim text files for approval-time inspection (binary files and tampered hashes refused).
 
 export interface StageCard {
   counts: Record<string, number>;
@@ -51,6 +52,7 @@ export interface PlanView {
   approveBy: number | null;
   envelopeSha: string | null;
   flags: string[];
+  remoteDrift?: string[];
   stages: Record<string, StageCard> | null;
   envelopeStages?: Record<string, string[]> | null;
   approvers: string[] | null;
@@ -117,4 +119,28 @@ export interface WorkspaceStatusResponse {
   approvals: WorkspaceApprovalRow[];
   approvalsError?: string | null;
   approvalsNextAction?: string | null;
+}
+
+export type ChangeFileOp = 'add' | 'modify' | 'delete';
+
+export interface ChangeSetFileView {
+  path: string;
+  op: ChangeFileOp;
+  mode: string | null;
+  sizeBytes: number | null;
+  sha256: string | null;
+  verified: boolean;
+  integrityMismatch: boolean;
+  binary: boolean;
+  truncated: boolean;
+  refusedReason: string | null;
+  content: string | null;
+  invisibleChars?: string[];
+}
+
+export interface ChangeSetFilesResponse {
+  changeId: string;
+  totalBytes: number;
+  truncatedFileList: boolean;
+  files: ChangeSetFileView[];
 }

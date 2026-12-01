@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Link, useParams } from 'react-router';
 import { Badge, Button } from '@databricks/appkit-ui/react';
 import { ArrowLeft, ChevronDown } from 'lucide-react';
 import { ExternalLink, Failed, Loading, PageHeader, Panel, StatusBadge, Stepper } from '@/components/ui';
 import { useJson } from '@/lib/kit';
 import { ago, utc } from '@/lib/format';
-import type { ChangeDetail, RunResult, StageCard } from '@/lib/types';
+import type { ChangeDetail, ChangeFileOp, ChangeSetFilesResponse, RunResult, StageCard } from '@/lib/types';
 import { STATUS, isTransientHttpStatus, runIssues, short, shouldKeepRunVisible } from '@/lib/changes';
 import { changeSetSteps } from '@/lib/steps';
 import { cn } from '@/lib/utils';
@@ -194,11 +194,71 @@ function RunWatch({ id, run, onEnd }: { id: string; run: number; onEnd: (result:
   );
 }
 
+const FILE_OP_TONE: Record<ChangeFileOp, 'good' | 'neutral' | 'bad'> = {
+  add: 'good',
+  modify: 'neutral',
+  delete: 'bad',
+};
+
+const INVISIBLE_DISPLAY_CHAR_RE = /^[\p{Cf}\p{Co}\u{E0000}-\u{E007F}]$/u;
+
+export function detectInvisibleUnicode(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const ch of raw) {
+    if (INVISIBLE_DISPLAY_CHAR_RE.test(ch)) {
+      const code = `U+${ch.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}`;
+      if (!seen.has(code)) {
+        seen.add(code);
+        out.push(code);
+      }
+    }
+  }
+  return out;
+}
+
+export function renderWithVisibleUnicode(raw: string): ReactNode {
+  const nodes: ReactNode[] = [];
+  let plain = '';
+  let idx = 0;
+  let hasSpecial = false;
+  for (const ch of raw) {
+    if (INVISIBLE_DISPLAY_CHAR_RE.test(ch)) {
+      hasSpecial = true;
+      if (plain) {
+        nodes.push(plain);
+        plain = '';
+      }
+      const hex = ch.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0');
+      nodes.push(
+        <span
+          key={`u-${idx}`}
+          data-invisible-unicode={`U+${hex}`}
+          className="mx-0.5 inline-block rounded border border-destructive/60 bg-destructive/15 px-1 font-mono font-semibold text-destructive"
+        >
+          {`<U+${hex}>`}
+        </span>
+      );
+    } else {
+      plain += ch;
+    }
+    idx += 1;
+  }
+  if (!hasSpecial) return raw;
+  if (plain) nodes.push(plain);
+  return nodes;
+}
+
 export function ChangeSetPage() {
   const id = useParams().id ?? '';
   const [n, setN] = useState(0);
   const { data, loading, error, nextAction } = useJson<ChangeDetail>(
     `/api/cc/change-sets/${encodeURIComponent(id)}?n=${n}`
+  );
+  const filesState = useJson<ChangeSetFilesResponse>(
+    n === 0
+      ? `/api/cc/changes/${encodeURIComponent(id)}/files`
+      : `/api/cc/changes/${encodeURIComponent(id)}/files?n=${n}`
   );
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<{ error: string; nextAction: string | null } | null>(null);
@@ -213,9 +273,10 @@ export function ChangeSetPage() {
             cardStages: data.plan.stages,
             envelopeStages: data.plan.envelopeStages,
             flags: data.plan.flags,
+            remoteDrift: data.plan.remoteDrift,
           })
         : null,
-    [data?.plan?.stages, data?.plan?.envelopeStages, data?.plan?.flags]
+    [data?.plan?.stages, data?.plan?.envelopeStages, data?.plan?.flags, data?.plan?.remoteDrift]
   );
 
   if (error) {
@@ -315,7 +376,7 @@ export function ChangeSetPage() {
           <Panel
             title="What it changes"
             description={change.note || undefined}
-            source="the plan run's change step: cap-deploy's diff of the applied inputs and the change set (keys, never values)"
+            source="the plan run's change step: cap-deploy's diff of the applied inputs and the change set (changed settings named; secret values redacted; full file text below)"
             action={
               <Badge variant="secondary" className="font-mono text-[11px]">
                 {short(change.base.inputs)} → {short(change.tree.inputs)}
@@ -330,7 +391,7 @@ export function ChangeSetPage() {
                 <ul className="list-disc pl-5 space-y-1">
                   {plan.flags.map((f) => (
                     <li key={f} className="break-words">
-                      {f}
+                      {renderWithVisibleUnicode(f)}
                     </li>
                   ))}
                 </ul>
@@ -338,6 +399,121 @@ export function ChangeSetPage() {
                 <div className="text-muted-foreground">Plan it to see what it changes.</div>
               )}
             </div>
+          </Panel>
+
+          <Panel
+            title="Files in this change set"
+            description="Every file listed in change.json, read verbatim as you and verified against its SHA-256 before display."
+            source="cap_ops/changes, read as you (OBO) and checked against change.json"
+            action={
+              filesState.data ? (
+                <Badge variant="secondary" className="font-mono text-[11px]">
+                  {filesState.data.files.length} {filesState.data.files.length === 1 ? 'file' : 'files'}
+                </Badge>
+              ) : undefined
+            }
+          >
+            {filesState.error ? (
+              <Failed error={filesState.error} nextAction={filesState.nextAction} />
+            ) : filesState.loading || !filesState.data ? (
+              <Loading rows={2} />
+            ) : filesState.data.files.length === 0 ? (
+              <div className="text-sm text-muted-foreground">
+                No input files in this change set (release upgrade only).
+              </div>
+            ) : (
+              <div className="space-y-3 text-sm">
+                {filesState.data.truncatedFileList && (
+                  <div className="rounded-md border border-warning/40 bg-warning/15 px-3 py-2 text-xs text-warning-foreground">
+                    This change set lists more than 50 files; only the first 50 files are loaded below.
+                  </div>
+                )}
+                {filesState.data.files.map((file) => {
+                  const hasMismatch = file.integrityMismatch || (!file.verified && file.op !== 'delete');
+                  const invisibleCodes =
+                    file.invisibleChars && file.invisibleChars.length > 0
+                      ? file.invisibleChars
+                      : file.content
+                        ? detectInvisibleUnicode(file.content)
+                        : [];
+                  return (
+                    <div key={file.path} className="rounded-md border border-border/80 bg-card/60 p-3 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2 min-w-0">
+                          <StatusBadge tone={FILE_OP_TONE[file.op]}>{file.op}</StatusBadge>
+                          <span className="font-mono text-xs font-medium break-all text-foreground">{file.path}</span>
+                          {file.mode === '100755' && (
+                            <Badge variant="outline" className="font-mono text-[11px]">
+                              executable 100755
+                            </Badge>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          <span className="font-mono text-xs text-muted-foreground">
+                            {file.op === 'delete'
+                              ? 'deleted'
+                              : file.sizeBytes !== null
+                                ? `${file.sizeBytes} bytes`
+                                : 'size unavailable'}
+                          </span>
+                          {invisibleCodes.length > 0 && (
+                            <StatusBadge tone="bad">invisible Unicode ({invisibleCodes.join(', ')})</StatusBadge>
+                          )}
+                          {file.op !== 'delete' &&
+                            (hasMismatch ? (
+                              <StatusBadge tone="bad">
+                                SHA-256 mismatch{file.sha256 ? ` (${short(file.sha256)})` : ''}
+                              </StatusBadge>
+                            ) : file.verified && file.sha256 ? (
+                              <StatusBadge tone="good">sha256 {short(file.sha256)} verified</StatusBadge>
+                            ) : (
+                              <StatusBadge tone="warn">unverified</StatusBadge>
+                            ))}
+                        </div>
+                      </div>
+
+                      {hasMismatch && (
+                        <div className="rounded-md border border-destructive/50 bg-destructive/10 px-3 py-2 text-xs text-destructive font-medium break-words">
+                          Integrity mismatch — refusing to display tampered file.{' '}
+                          {file.refusedReason ?? 'File SHA-256 does not match change.json.'}
+                        </div>
+                      )}
+
+                      {!hasMismatch && invisibleCodes.length > 0 && (
+                        <div className="rounded-md border border-destructive/50 bg-destructive/10 px-3 py-2 text-xs text-destructive font-medium break-words">
+                          Invisible, format, tag, or private-use Unicode detected ({invisibleCodes.join(', ')}) — shown
+                          inline below as &lt;U+XXXX&gt; so hidden text cannot conceal instructions.
+                        </div>
+                      )}
+
+                      {!hasMismatch && file.binary && (
+                        <div className="rounded-md border border-warning/40 bg-warning/15 px-3 py-2 text-xs text-warning-foreground break-words">
+                          Binary file refused: {file.refusedReason ?? 'Binary content cannot be displayed as text.'}
+                        </div>
+                      )}
+
+                      {!hasMismatch && !file.binary && file.truncated && (
+                        <div className="rounded-md border border-warning/40 bg-warning/15 px-3 py-2 text-xs text-warning-foreground break-words">
+                          Size limit reached: {file.refusedReason ?? 'File exceeds verbatim display size cap.'}
+                        </div>
+                      )}
+
+                      {!hasMismatch && !file.binary && !file.truncated && file.refusedReason && (
+                        <div className="rounded-md border border-warning/40 bg-warning/15 px-3 py-2 text-xs text-warning-foreground break-words">
+                          {file.refusedReason}
+                        </div>
+                      )}
+
+                      {!hasMismatch && !file.binary && file.verified && file.content !== null && (
+                        <pre className="max-h-96 overflow-auto rounded border border-border/60 bg-muted/40 p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap break-words text-foreground">
+                          {renderWithVisibleUnicode(file.content)}
+                        </pre>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </Panel>
 
           <Panel
@@ -385,6 +561,24 @@ export function ChangeSetPage() {
                         </li>
                       ))}
                     </ul>
+                  </div>
+                )}
+
+                {planSummary.remoteDriftWarnings.length > 0 && (
+                  <div className="rounded-md border border-destructive/50 bg-destructive/10 px-3.5 py-2.5 space-y-1.5">
+                    <div className="text-xs font-semibold uppercase tracking-wide text-destructive">
+                      This undoes a change made outside the kit ({planSummary.remoteDriftWarnings.length})
+                    </div>
+                    <ul className="list-disc pl-5 space-y-0.5 text-xs text-destructive break-words font-mono">
+                      {planSummary.remoteDriftWarnings.map((warning) => (
+                        <li key={warning}>{warning}</li>
+                      ))}
+                    </ul>
+                    <div className="text-xs text-foreground">
+                      Applying this plan overwrites live workspace edits back to the kit&apos;s configuration. If an
+                      earlier approved apply stopped at a bundle stage (&quot;beyond the approved envelope&quot;), a
+                      remote edit after that plan is why a fresh plan and approval are required.
+                    </div>
                   </div>
                 )}
 

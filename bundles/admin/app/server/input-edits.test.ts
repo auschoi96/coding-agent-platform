@@ -245,6 +245,42 @@ describe('Plain YAML parser, comment detector, and strict JSON parser', () => {
     expect(() => parsePlainKitYaml('\ufeffcatalog: "a"\n')).toThrow(/forbidden character/i);
   });
 
+  it('parsePlainKitYaml and parseJsonStrict refuse all Cf (including ZWNJ), Co (all planes), and Tag characters with line and U+XXXX', () => {
+    const plainYamlCases = JSON.parse(
+      fs.readFileSync(path.join(REPO_ROOT, 'evals/harbor/tests/fixtures/plain-yaml-cases.json'), 'utf8')
+    ) as { both_refuse: string[] };
+    const invisibleFixtures = plainYamlCases.both_refuse.filter(
+      (entry) =>
+        entry.includes('200b') ||
+        entry.includes('200c') ||
+        entry.includes('202e') ||
+        entry.includes('e0041') ||
+        entry.includes('f0000') ||
+        entry.includes('\u200b') ||
+        entry.includes('\u200c') ||
+        entry.includes('\u202e') ||
+        entry.includes('\ue000') ||
+        entry.includes('\u{F0000}')
+    );
+    expect(invisibleFixtures.length).toBeGreaterThanOrEqual(10);
+    for (const badYaml of invisibleFixtures) {
+      expect(() => parsePlainKitYaml(badYaml)).toThrow(/U\+[0-9A-F]{4,5}/);
+    }
+
+    expect(() => parsePlainKitYaml('catalog: "ok"\nlabel: "می\u200cخواهم"\n')).toThrow(/line 2.*U\+200C/);
+    expect(() => parsePlainKitYaml('catalog: "ok"\nlabel: "می\\u200cخواهم"\n')).toThrow(/line 2.*U\+200C/);
+    expect(() => parsePlainKitYaml('label: "bidi\\u202eoverride"\n')).toThrow(/line 1.*U\+202E/);
+    expect(() => parsePlainKitYaml('label: "tag\\U000e0041char"\n')).toThrow(/line 1.*U\+E0041/);
+    expect(() => parsePlainKitYaml('label: "pua\u{F0000}supp"\n')).toThrow(/line 1.*U\+F0000/);
+    expect(() => parsePlainKitYaml('label: می\u200cخواهم\n')).toThrow(/line 1.*U\+200C/);
+    expect(() => parsePlainKitYaml('catalog: "ok" # hidden \u202e comment\n')).toThrow(/line 1.*U\+202E/);
+
+    expect(() => parseJsonStrict('{\n  "killed_model_services": ["svc\u202e"]\n}', 'kill-switch.json')).toThrow(
+      /line 2.*U\+202E/
+    );
+    expect(() => parseJsonStrict('{"note": "می\\u200cخواهم"}', 'coding-agent-config.json')).toThrow(/line 1.*U\+200C/);
+  });
+
   it('parseJsonStrict refuses duplicate keys and prototype keys', () => {
     expect(() => parseJsonStrict('{"a": 1, "a": 2}', 'test')).toThrow(/duplicate JSON key/i);
     expect(() => parseJsonStrict('{"__proto__": {}}', 'test')).toThrow(/forbidden key/i);

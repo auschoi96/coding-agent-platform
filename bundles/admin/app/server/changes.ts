@@ -8,6 +8,7 @@
 // It decides nothing a run doesn't check again: the plan run printed the release's own verdict on its envelope (the card), and
 // cap-deploy's apply reads the approval, its author and its envelope again as cap-ci. change-binding.ts holds the binding the Approve
 // button carries: the plan run and envelope hash shown, re-read before the insert.
+import { createHash } from 'node:crypto';
 import type { Application, Request, Response } from 'express';
 import {
   bindingProblem,
@@ -36,8 +37,11 @@ import { errorMessage, type KitEnv } from './kit';
 import type {
   ApprovalView,
   ChangeDetail,
+  ChangeFileOp,
   ChangeList,
   ChangeRef,
+  ChangeSetFilesResponse,
+  ChangeSetFileView,
   ChangeSummary,
   PlanView,
   RecordView,
@@ -48,13 +52,109 @@ import type {
 type Json = Record<string, unknown>;
 type Method = 'GET' | 'POST';
 
+export const MAX_CHANGE_FILE_BYTES = 64 * 1024; // 64 KiB per-file verbatim display cap
+export const MAX_CHANGE_TOTAL_BYTES = 256 * 1024; // 256 KiB total verbatim payload cap
+export const MAX_CHANGE_FILES = 50; // max files read per change set
+
 const isObj = (v: unknown): v is Json => typeof v === 'object' && v !== null && !Array.isArray(v);
 const text = (v: unknown): string => (typeof v === 'string' ? v : typeof v === 'number' ? String(v) : '');
 const SHA = /^[0-9a-f]{64}$/;
 const RUN_ID = /^[0-9]{1,30}$/;
+const SEGMENT_RE = /^[A-Za-z0-9._@+-]+$/;
+const FILE_MODES = new Set(['100644', '100755']);
+const FILE_OPS = new Set<ChangeFileOp>(['add', 'modify', 'delete']);
+const UTF8_STRICT = new TextDecoder('utf-8', { fatal: true });
+const INVISIBLE_DISPLAY_CHAR_RE = /^[\p{Cf}\p{Co}\u{E0000}-\u{E007F}]$/u;
+
+export function scanInvisibleUnicode(rawText: string): string[] {
+  const seen = new Set<string>();
+  const codes: string[] = [];
+  for (const ch of rawText) {
+    if (INVISIBLE_DISPLAY_CHAR_RE.test(ch)) {
+      const code = `U+${ch.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}`;
+      if (!seen.has(code)) {
+        seen.add(code);
+        codes.push(code);
+      }
+    }
+  }
+  return codes;
+}
 const TABLE = 'cap_obs.change_approvals_v1';
 const RECENT = 50; // the Job's runs read for each page: plan runs older than this many runs are planned again
 const ACTIVE = ['QUEUED', 'PENDING', 'RUNNING', 'BLOCKED', 'TERMINATING', 'WAITING'];
+
+interface ManifestFileSpec {
+  path: string;
+  op: ChangeFileOp;
+  mode: string | null;
+  sha256: string | null;
+}
+
+export function isSafeChangeFilePath(rawPath: string): boolean {
+  if (!rawPath || rawPath.length > 512) return false;
+  if (rawPath.startsWith('/') || rawPath.endsWith('/') || rawPath.includes('\\') || rawPath.includes('\0')) {
+    return false;
+  }
+  const parts = rawPath.split('/');
+  for (const part of parts) {
+    if (!part || !SEGMENT_RE.test(part)) return false;
+    if (part === '.' || part === '..' || part.startsWith('-') || part.toLowerCase() === '.git') return false;
+  }
+  return true;
+}
+
+function parseChangeManifestFiles(id: string, rawText: string, env: string): ManifestFileSpec[] {
+  changeOf(id, rawText, env);
+  const body: unknown = JSON.parse(rawText);
+  if (!isObj(body)) {
+    throw new Error(`change.json isn't a mapping`);
+  }
+  if ('format' in body && body.format !== 1) {
+    throw new Error(`change.json format ${String(body.format)} isn't supported`);
+  }
+  if (!Array.isArray(body.files)) {
+    throw new Error('change.json lists no files array');
+  }
+  const seen = new Set<string>();
+  const specs: ManifestFileSpec[] = [];
+  for (let i = 0; i < body.files.length; i++) {
+    const entry: unknown = body.files[i];
+    if (!isObj(entry)) {
+      throw new Error(`change.json files[${i}] isn't a mapping`);
+    }
+    const op = entry.op;
+    if (typeof op !== 'string' || !FILE_OPS.has(op as ChangeFileOp)) {
+      throw new Error(`change.json files[${i}]: op must be add, modify or delete`);
+    }
+    const typedOp = op as ChangeFileOp;
+    const path = entry.path;
+    if (typeof path !== 'string' || !isSafeChangeFilePath(path)) {
+      throw new Error(`change.json files[${i}]: invalid or unsafe file path`);
+    }
+    if (seen.has(path)) {
+      throw new Error(`change.json files[${i}]: ${path} is listed twice`);
+    }
+    seen.add(path);
+    if (typedOp === 'delete') {
+      if (entry.mode !== undefined || entry.sha256 !== undefined) {
+        throw new Error(`change.json files[${i}]: delete entry carries unexpected mode or sha256`);
+      }
+      specs.push({ path, op: 'delete', mode: null, sha256: null });
+      continue;
+    }
+    const mode = entry.mode;
+    if (typeof mode !== 'string' || !FILE_MODES.has(mode)) {
+      throw new Error(`change.json files[${i}]: unsupported or symlink file mode ${String(mode)}`);
+    }
+    const sha256 = entry.sha256;
+    if (typeof sha256 !== 'string' || !SHA.test(sha256)) {
+      throw new Error(`change.json files[${i}]: sha256 must be a lowercase 64-character hex SHA-256`);
+    }
+    specs.push({ path, op: typedOp, mode, sha256 });
+  }
+  return specs;
+}
 
 class Refused extends Error {
   constructor(
@@ -348,6 +448,18 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
     });
     const b = planned?.bound;
     const steps = b && b.ok ? b.steps : [];
+    const changeFlags = steps
+      .filter((s) => s.step === 'change')
+      .flatMap((s) => (Array.isArray(s.diff) ? s.diff.map(String) : []));
+    const remoteDrift = Array.from(
+      new Set([
+        ...(b && b.ok && Array.isArray(b.card.remote_drift) ? b.card.remote_drift : []),
+        ...steps.flatMap((s) =>
+          Array.isArray(s.remote_drift) ? s.remote_drift.filter((x): x is string => typeof x === 'string') : []
+        ),
+        ...changeFlags.filter((line) => line.includes('This undoes a change made outside the kit')),
+      ])
+    );
     const plan: PlanView | null = lastPlan && {
       run: lastPlan.run,
       url: lastPlan.url,
@@ -356,7 +468,8 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
       endedAt: b && b.ok ? b.endedMs : null,
       approveBy: b && b.ok ? b.endedMs + b.card.approve_hours * 3600 * 1000 : null,
       envelopeSha: b && b.ok ? b.envelope.sha256 : null,
-      flags: steps.filter((s) => s.step === 'change').flatMap((s) => (Array.isArray(s.diff) ? s.diff.map(String) : [])),
+      flags: changeFlags,
+      ...(remoteDrift.length > 0 ? { remoteDrift } : {}),
       stages: b && b.ok ? b.card.stages : null,
       envelopeStages: b && b.ok ? b.envelope.stages : null,
       approvers: b && b.ok ? b.card.approvers : null,
@@ -533,6 +646,363 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
       return detail(req, id);
     })
   );
+
+  // Strictly OBO-only (asUser): reads change.json and each listed non-deleted file under cap_ops/changes/<id>/files/
+  // as the signed-in approver, verifying SHA-256 against change.json, refusing binary/NUL/invalid-UTF-8 files, and
+  // enforcing per-file (64 KiB), total (256 KiB), and file-count (50) caps. Zero service-principal calls.
+  const readChangeFilesHandler = (req: Request, res: Response) =>
+    send(res, async (): Promise<ChangeSetFilesResponse> => {
+      const id = String(req.params.id ?? '');
+      if (!isValidChangeId(id)) {
+        const why = `${id} isn't a change set's id`;
+        throw new Refused(why, 400, nextActionForReason(why));
+      }
+      return asUser(req, async (): Promise<ChangeSetFilesResponse> => {
+        const me = await user();
+        if (!me) {
+          const why = "your user identity couldn't be read: sign in again";
+          throw new Refused(why, 403, nextActionForReason(why));
+        }
+        let manifestRows: string[][];
+        try {
+          manifestRows = await sql(
+            env.warehouse,
+            `SELECT value FROM read_files('${changesDir}/${id}/change.json', format => 'text', wholeText => true)`
+          );
+        } catch (e) {
+          const kind = classifyDatabricksError(e);
+          if (kind === 'not_found') {
+            throw new Refused(
+              `no drafted change set ${id} in ${changesDir}`,
+              404,
+              `Ask the kit-admin agent to draft ${id} into ${changesDir}/${id}/change.json, or return to All change sets.`
+            );
+          }
+          if (kind === 'permission_denied') {
+            throw new Refused(
+              errorMessage(e),
+              403,
+              nextActionForPermission(e, {
+                catalog: env.catalog,
+                kitFolder: env.kitFolder,
+                resource: 'cap_ops/changes',
+              })
+            );
+          }
+          throw e;
+        }
+        const [manifestRow] = manifestRows;
+        if (!manifestRow) {
+          throw new Refused(
+            `no drafted change set ${id} in ${changesDir}`,
+            404,
+            `Ask the kit-admin agent to draft ${id} into ${changesDir}/${id}/change.json, or return to All change sets.`
+          );
+        }
+        let specs: ManifestFileSpec[];
+        try {
+          specs = parseChangeManifestFiles(id, String(manifestRow[0]), env.target);
+        } catch (e) {
+          throw new Refused(
+            errorMessage(e),
+            400,
+            `Inspect ${changesDir}/${id}/change.json and ask the kit-admin agent to redraft a valid change set for ${env.target}.`
+          );
+        }
+
+        const outFiles: ChangeSetFileView[] = [];
+        let totalBytes = 0;
+        let readCount = 0;
+        let truncatedFileList = false;
+
+        for (const spec of specs) {
+          if (spec.op === 'delete') {
+            outFiles.push({
+              path: spec.path,
+              op: 'delete',
+              mode: null,
+              sizeBytes: null,
+              sha256: null,
+              verified: true,
+              integrityMismatch: false,
+              binary: false,
+              truncated: false,
+              refusedReason: null,
+              content: null,
+            });
+            continue;
+          }
+
+          const listedSha = spec.sha256!;
+          if (readCount >= MAX_CHANGE_FILES) {
+            truncatedFileList = true;
+            outFiles.push({
+              path: spec.path,
+              op: spec.op,
+              mode: spec.mode,
+              sizeBytes: null,
+              sha256: listedSha,
+              verified: false,
+              integrityMismatch: false,
+              binary: false,
+              truncated: true,
+              refusedReason: `Skipped: change set exceeds the ${MAX_CHANGE_FILES}-file display limit.`,
+              content: null,
+            });
+            continue;
+          }
+          readCount += 1;
+
+          const expectedSuffix = `${changesDir}/${id}/files/${spec.path}`;
+          let fileRows: string[][];
+          try {
+            fileRows = await sql(
+              env.warehouse,
+              `SELECT _metadata.file_path, CAST(length AS STRING), sha2(content, 256), ` +
+                `CASE WHEN length <= ${MAX_CHANGE_FILE_BYTES} THEN base64(content) ELSE NULL END ` +
+                `FROM read_files('${expectedSuffix}', format => 'binaryFile') LIMIT 1`
+            );
+          } catch (e) {
+            const kind = classifyDatabricksError(e);
+            if (kind === 'permission_denied') {
+              throw new Refused(
+                errorMessage(e),
+                403,
+                nextActionForPermission(e, {
+                  catalog: env.catalog,
+                  kitFolder: env.kitFolder,
+                  resource: 'cap_ops/changes',
+                })
+              );
+            }
+            if (kind === 'not_found') {
+              outFiles.push({
+                path: spec.path,
+                op: spec.op,
+                mode: spec.mode,
+                sizeBytes: null,
+                sha256: listedSha,
+                verified: false,
+                integrityMismatch: true,
+                binary: false,
+                truncated: false,
+                refusedReason: 'File listed in change.json is missing from the change set volume.',
+                content: null,
+              });
+              continue;
+            }
+            throw e;
+          }
+
+          const [fRow] = fileRows;
+          if (!fRow) {
+            outFiles.push({
+              path: spec.path,
+              op: spec.op,
+              mode: spec.mode,
+              sizeBytes: null,
+              sha256: listedSha,
+              verified: false,
+              integrityMismatch: true,
+              binary: false,
+              truncated: false,
+              refusedReason: 'File listed in change.json is missing from the change set volume.',
+              content: null,
+            });
+            continue;
+          }
+
+          const resolvedMetaPath = String(fRow[0] ?? '').replace(/^dbfs:/i, '');
+          if (resolvedMetaPath && resolvedMetaPath !== expectedSuffix) {
+            outFiles.push({
+              path: spec.path,
+              op: spec.op,
+              mode: spec.mode,
+              sizeBytes: null,
+              sha256: listedSha,
+              verified: false,
+              integrityMismatch: true,
+              binary: false,
+              truncated: false,
+              refusedReason: 'Resolved file path did not match change.json (symlink or path redirect refused).',
+              content: null,
+            });
+            continue;
+          }
+
+          const sizeBytes = Number(fRow[1]);
+          const sqlSha = String(fRow[2] ?? '').toLowerCase();
+          const b64 = fRow[3];
+
+          if (!Number.isInteger(sizeBytes) || sizeBytes < 0) {
+            outFiles.push({
+              path: spec.path,
+              op: spec.op,
+              mode: spec.mode,
+              sizeBytes: null,
+              sha256: listedSha,
+              verified: false,
+              integrityMismatch: true,
+              binary: false,
+              truncated: false,
+              refusedReason: 'Unreadable file byte length returned by volume read.',
+              content: null,
+            });
+            continue;
+          }
+
+          if (sizeBytes > MAX_CHANGE_FILE_BYTES) {
+            if (sqlSha !== listedSha) {
+              outFiles.push({
+                path: spec.path,
+                op: spec.op,
+                mode: spec.mode,
+                sizeBytes,
+                sha256: listedSha,
+                verified: false,
+                integrityMismatch: true,
+                binary: false,
+                truncated: false,
+                refusedReason: 'SHA-256 mismatch against change.json: refusing to display tampered file.',
+                content: null,
+              });
+              continue;
+            }
+            outFiles.push({
+              path: spec.path,
+              op: spec.op,
+              mode: spec.mode,
+              sizeBytes,
+              sha256: listedSha,
+              verified: true,
+              integrityMismatch: false,
+              binary: false,
+              truncated: true,
+              refusedReason: `File exceeds the 64 KiB (${MAX_CHANGE_FILE_BYTES} bytes) per-file display limit.`,
+              content: null,
+            });
+            continue;
+          }
+
+          if (b64 === null || b64 === undefined) {
+            outFiles.push({
+              path: spec.path,
+              op: spec.op,
+              mode: spec.mode,
+              sizeBytes,
+              sha256: listedSha,
+              verified: false,
+              integrityMismatch: true,
+              binary: false,
+              truncated: false,
+              refusedReason: 'Missing file content payload from volume read.',
+              content: null,
+            });
+            continue;
+          }
+
+          const rawBuf = Buffer.from(String(b64), 'base64');
+          const computedSha = createHash('sha256').update(rawBuf).digest('hex');
+          if (rawBuf.byteLength !== sizeBytes || computedSha !== listedSha || (sqlSha !== '' && sqlSha !== listedSha)) {
+            outFiles.push({
+              path: spec.path,
+              op: spec.op,
+              mode: spec.mode,
+              sizeBytes: rawBuf.byteLength,
+              sha256: listedSha,
+              verified: false,
+              integrityMismatch: true,
+              binary: false,
+              truncated: false,
+              refusedReason: 'SHA-256 mismatch against change.json: refusing to display tampered file.',
+              content: null,
+            });
+            continue;
+          }
+
+          if (rawBuf.includes(0x00)) {
+            outFiles.push({
+              path: spec.path,
+              op: spec.op,
+              mode: spec.mode,
+              sizeBytes,
+              sha256: listedSha,
+              verified: true,
+              integrityMismatch: false,
+              binary: true,
+              truncated: false,
+              refusedReason: 'Binary file refused (contains NUL byte).',
+              content: null,
+            });
+            continue;
+          }
+
+          let decodedText: string;
+          try {
+            decodedText = UTF8_STRICT.decode(rawBuf);
+          } catch {
+            outFiles.push({
+              path: spec.path,
+              op: spec.op,
+              mode: spec.mode,
+              sizeBytes,
+              sha256: listedSha,
+              verified: true,
+              integrityMismatch: false,
+              binary: true,
+              truncated: false,
+              refusedReason: 'Binary file refused (invalid UTF-8 encoding).',
+              content: null,
+            });
+            continue;
+          }
+
+          if (totalBytes + sizeBytes > MAX_CHANGE_TOTAL_BYTES) {
+            outFiles.push({
+              path: spec.path,
+              op: spec.op,
+              mode: spec.mode,
+              sizeBytes,
+              sha256: listedSha,
+              verified: true,
+              integrityMismatch: false,
+              binary: false,
+              truncated: true,
+              refusedReason: `Omitted: displaying this file would exceed the 256 KiB (${MAX_CHANGE_TOTAL_BYTES} bytes) total response limit.`,
+              content: null,
+            });
+            continue;
+          }
+
+          totalBytes += sizeBytes;
+          const invisibleChars = scanInvisibleUnicode(decodedText);
+          outFiles.push({
+            path: spec.path,
+            op: spec.op,
+            mode: spec.mode,
+            sizeBytes,
+            sha256: listedSha,
+            verified: true,
+            integrityMismatch: false,
+            binary: false,
+            truncated: false,
+            refusedReason: null,
+            content: decodedText,
+            ...(invisibleChars.length > 0 ? { invisibleChars } : {}),
+          });
+        }
+
+        return {
+          changeId: id,
+          totalBytes,
+          truncatedFileList,
+          files: outFiles,
+        };
+      });
+    });
+
+  app.get('/api/cc/changes/:id/files', readChangeFilesHandler);
+  app.get('/api/cc/change-sets/:id/files', readChangeFilesHandler);
 
   app.post('/api/cc/change-sets/:id/plan', (req, res) =>
     send(res, async () => {

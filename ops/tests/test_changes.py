@@ -601,6 +601,7 @@ def test_the_diff_flags_what_an_approver_mustnt_miss(changes):
     new["evals/harbor/tasks/acme/fix-1/task.toml"] = ("100644", b'[metadata]\nkit_repo = true\n[verifier]\ntimeout_sec = 90\n')
     new["evals/harbor/tasks/acme/fix-1/tests/test_x.py"] = ("100644", b"assert 1\n")
     new["skills/notes/v2/notes/SKILL.md"] = ("100644", b"# notes\n")
+    notes_sha = hashlib.sha256(b"# notes\n").hexdigest()
     lines = changes.report(old, new, ENV)
     assert lines == [
         f"modify config/{ENV}/client.json [developer client pins changed: the versions developer machines install]",
@@ -612,7 +613,9 @@ def test_the_diff_flags_what_an_approver_mustnt_miss(changes):
         "modify evals/harbor/tasks/acme/fix-1/task.toml [integrity scope changed: kit_repo = true narrows kit_data_access for this "
         "task] [grader changed: the task's [verifier], [environment] or steps]",
         "add evals/harbor/tasks/acme/fix-1/tests/test_x.py [grader changed: the task's tests]",
-        "add skills/notes/v2/notes/SKILL.md [skill changed: developers' agents run it once it's published]",
+        f"add skills/notes/v2/notes/SKILL.md [skill changed: developers' agents run it once it's published] "
+        f"[file skills/notes/v2/notes/SKILL.md: 8 bytes, sha256={notes_sha}] "
+        "[excerpt: # notes] [full verbatim text is shown in 'Files in this change set' on the approval page]",
     ]
     assert changes.report(old, old, ENV) == []
 

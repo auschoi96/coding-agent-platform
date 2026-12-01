@@ -25,6 +25,7 @@ import posixpath
 import re
 import shutil
 import sys
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -55,7 +56,9 @@ ACCESS_KEYS = ("terraform.eval_job_deployers", "terraform.obs_readers", "terrafo
                "terraform.trace_readers", "terraform.trace_writers", "terraform.model_service_users", "terraform.secret_recorders",
                "terraform.grant_policies", "terraform.trace_table", "terraform.trace_row_filter_function", "terraform.admin_app_name",
                "terraform.extra_model_services", "terraform.developer_owned_model_services", "bundles.admin.admin_user",
+               "bundles.admin.allow_eval_launch", "bundles.admin.eval_daily_usd_cap", "bundles.admin.max_launch_usd",
                "bundles.evals.session_reviewers", "bundles.evals.integrity_reviewers")
+SPEND_KEYS = ("bundles.admin.allow_eval_launch", "bundles.admin.eval_daily_usd_cap", "bundles.admin.max_launch_usd")
 # What the review queues' reviewers see, said in the flag so an approver knows what they grant (the owner's ask; session_review.py and
 # review.py).
 ACCESS_SEES = {
@@ -89,7 +92,61 @@ PLAIN_NUMBER = re.compile(r"-?(0|[1-9][0-9]*)([.][0-9]+)?")
 NUMBERISH = re.compile(r"[-+]?[.]?[0-9]")
 # Every C0 control but tab and newline, DEL, NEL, the Unicode line and paragraph separators, and a byte-order mark: PyYAML breaks lines
 # on \r, NEL and the separators where Terraform doesn't, and reads a BOM's key differently (the verifier, #247).
+# Two-tier invisible-Unicode rule (Co-owner + M17, 2026-12-01; kept in step with evals/harbor/cap_harbor/plain_yaml.py and
+# bundles/admin/app/server/input-edits.ts via evals/harbor/tests/fixtures/plain-yaml-cases.json):
+# 1. YAML config values (kit.yaml, envs/) refuse ALL Unicode Format (Cf, including ZWJ/ZWNJ/bidi), Private-Use (Co, all planes),
+#    and Tag (U+E0000..U+E007F) characters, both raw and backslash-escaped in double-quoted scalars, naming 1-based line and U+XXXX.
+# 2. Skill text (checked in cap-deploy) refuses Tag, bidi, and Co while allowing other Cf (e.g. ZWNJ/ZWJ), and approval surfaces
+#    (report() below and ChangeSet.tsx) visibly escape EVERY Cf/Co/Tag character as <U+XXXX> with an explicit warning.
 YAML_BAD_CHARS = re.compile("[\x00-\x08\x0b-\x1f\x7f\x85\u2028\u2029\ufeff]")
+HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
+
+def _is_invisible_unicode(ch: str) -> bool:
+    """Format (Cf), private-use (Co, BMP + supplementary planes), and Unicode Tag block (U+E0000..U+E007F) characters."""
+    cp = ord(ch)
+    return unicodedata.category(ch) in ("Cf", "Co") or (0xE0000 <= cp <= 0xE007F)
+
+
+def _escaped_invisible_codepoints(qtext: str) -> list[int]:
+    """Code points from \\xXX, \\uXXXX (including UTF-16 surrogate pairs) and \\UXXXXXXXX escapes that decode to Cf/Co/Tag."""
+    found: list[int] = []
+    idx = 0
+    while idx < len(qtext):
+        if qtext[idx] != "\\":
+            idx += 1
+            continue
+        esc = qtext[idx + 1:idx + 2]
+        width = {"x": 2, "u": 4, "U": 8}.get(esc, 0)
+        if width and len(qtext) >= idx + 2 + width and all(c in HEX_DIGITS for c in qtext[idx + 2:idx + 2 + width]):
+            cp = int(qtext[idx + 2:idx + 2 + width], 16)
+            step = 2 + width
+            if esc == "u" and 0xD800 <= cp <= 0xDBFF and qtext[idx + 6:idx + 8] == "\\u" \
+                    and len(qtext) >= idx + 12 and all(c in HEX_DIGITS for c in qtext[idx + 8:idx + 12]):
+                lo = int(qtext[idx + 8:idx + 12], 16)
+                if 0xDC00 <= lo <= 0xDFFF:
+                    cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
+                    step = 12
+            if 0 <= cp <= 0x10FFFF and not (0xD800 <= cp <= 0xDFFF) and _is_invisible_unicode(chr(cp)):
+                found.append(cp)
+            idx += step
+            continue
+        idx += 2
+    return found
+
+
+def check_config_invisible_unicode(text: str) -> list[str]:
+    """Refuse every Cf, Co (all planes) and Tag (U+E0000..U+E007F) character (raw or backslash-escaped) in JSON config files."""
+    for pos, ch in enumerate(text):
+        if _is_invisible_unicode(ch):
+            return [f"line {text.count(chr(10), 0, pos) + 1}: character U+{ord(ch):04X} (an invisible format, tag or private-use "
+                    "character), which hides text from approvers: leave it out"]
+    problems: list[str] = []
+    for n, line in enumerate(text.split("\n"), 1):
+        for cp in _escaped_invisible_codepoints(line):
+            problems.append(f"line {n}: character U+{cp:04X} (an invisible format, tag or private-use character), "
+                            "which hides text from approvers: leave it out")
+    return problems
 YAML_NOT_TEXT_KEY = re.compile(r"(?i)true|false|null|~")  # keys PyYAML reads as a boolean or null, Terraform as text
 BLOCK_PARENT = re.compile(r"(?:[ ]*-(?:[ ]+|$))*[ ]*")  # a line's indent past any sequence entries: the column its key starts at
 YAML_PROPERTY = re.compile(r"[&*!][^\s,\[\]{}]*")  # an anchor, alias or tag, up to flow punctuation
@@ -455,7 +512,12 @@ def check_plain_yaml(text: str) -> list[str]:
     if bad:
         return [f"line {text.count(chr(10), 0, bad.start()) + 1}: character U+{ord(bad.group()):04X} (a control character, a byte-order "
                 "mark or a line break other than \\n), which the two parsers split or read differently: leave it out"]
+    for pos, ch in enumerate(text):
+        if _is_invisible_unicode(ch):
+            return [f"line {text.count(chr(10), 0, pos) + 1}: character U+{ord(ch):04X} (an invisible format, tag or private-use "
+                    "character), which hides text from approvers: leave it out"]
     problems, quote, block, depth = [], None, None, 0  # an open quoted scalar's quote; a block scalar's key column; flow nesting
+    qline, qtext = 1, ""  # starting line and accumulated text of an open quoted scalar
     for n, line in enumerate(text.split("\n"), 1):
         indent = len(line) - len(line.lstrip(" "))
         if block is not None:
@@ -469,7 +531,9 @@ def check_plain_yaml(text: str) -> list[str]:
             problems.append(f"line {n}: a document marker ({line[:3]}): one document a file, with no marker")
             continue
         plain, tokens, j = "", [], 0
-        qtext, quoted = "", None  # the quoted scalar being read; the last one closed, while only blanks follow it
+        if quote is None:
+            qtext = ""
+        quoted = None  # the last quoted scalar closed, while only blanks follow it
 
         def end(key: bool = False):
             if plain.strip():
@@ -489,6 +553,9 @@ def check_plain_yaml(text: str) -> list[str]:
                 continue
             if quote == '"':
                 if c == '"':
+                    for cp in _escaped_invisible_codepoints(qtext):
+                        problems.append(f"line {qline}: character U+{cp:04X} (an invisible format, tag or private-use character), "
+                                        "which hides text from approvers: leave it out")
                     quote, quoted = None, qtext
                 else:
                     qtext += line[j:j + 2] if c == "\\" else c
@@ -501,7 +568,7 @@ def check_plain_yaml(text: str) -> list[str]:
                 break
             at_start = not plain.strip()
             if at_start and c in "'\"":
-                quote, qtext = c, ""
+                quote, qtext, qline = c, "", n
             elif at_start and c in "&*!":
                 what = {"&": "an anchor", "*": "an alias", "!": "a tag"}[c]
                 problems.append(f"line {n}: {what} ({YAML_PROPERTY.match(line, j).group()}): write the value out, quoted if it's text")
@@ -561,6 +628,8 @@ def check_inputs(new: Tree, env: str, release_paths: set[str], load_yaml, eval_s
         parts = path.split("/")
         if root_of(path, env) in ("config", "envs") and path.endswith(".yaml"):
             problems += [f"{path}: {p}" for p in check_plain_yaml(data.decode("utf-8"))]
+        elif root_of(path, env) == "config" and path.endswith(".json"):
+            problems += [f"{path}: {p}" for p in check_config_invisible_unicode(data.decode("utf-8"))]
         kind = _own_suite(parts[4:]) if root_of(path, env) == "envs" else None
         if kind:
             try:
@@ -617,16 +686,939 @@ def _remote(doc) -> list[str]:
 
 
 UPGRADE_ONLY = "upgrade only: no input changes"
+SKILL_FULL_TEXT_NOTE = "full verbatim text is shown in 'Files in this change set' on the approval page"
+MODEL_SERVICES_FILE = re.compile(r"bundles/core/resources/model_services[^/]*\.yml")
+INLINE_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
+SECRET_KEY_HINT = re.compile(r"(?i)(?:secret|token|password|passwd|api_key|apikey|authorization|cookie|credential|private_key|header)")
+
+
+def _escape_invisible(text: str) -> str:
+    """Render every Unicode Cf, Co, and Tag (U+E0000..U+E007F) character visibly as <U+XXXX> on approval surfaces."""
+    if not any(_is_invisible_unicode(ch) for ch in text):
+        return text
+    return "".join(f"<U+{ord(ch):04X}>" if _is_invisible_unicode(ch) else ch for ch in text)
+
+
+def _invisible_summary(data: bytes) -> tuple[list[str], list[int]]:
+    """Unique U+XXXX codes and 1-based line numbers for any Cf/Co/Tag characters in a UTF-8 file."""
+    if b"\x00" in data:
+        return [], []
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return [], []
+    codes: list[str] = []
+    seen_codes: set[str] = set()
+    line_nums: list[int] = []
+    for line_no, raw_line in enumerate(text.split("\n"), 1):
+        line_hit = False
+        for ch in raw_line:
+            if _is_invisible_unicode(ch):
+                code = f"U+{ord(ch):04X}"
+                if code not in seen_codes:
+                    seen_codes.add(code)
+                    codes.append(code)
+                line_hit = True
+        if line_hit:
+            line_nums.append(line_no)
+    return codes, line_nums
+
+
+def _clean_inline(value: object, limit: int = 160) -> str:
+    """Plain one-line text for report() flags: Cf/Co/Tag escaped as <U+XXXX>, control chars stripped, brackets softened."""
+    if value is None:
+        raw = "none"
+    elif isinstance(value, bool):
+        raw = "true" if value else "false"
+    else:
+        raw = str(value)
+    cleaned = INLINE_CONTROL.sub(" ", _escape_invisible(raw)).replace("[", "(").replace("]", ")").strip()
+    if not cleaned:
+        return "empty" if isinstance(value, str) else "none"
+    return cleaned[:limit] + ("..." if len(cleaned) > limit else "")
+
+
+def _strip_yaml_comment(line: str) -> str:
+    quote: str | None = None
+    i = 0
+    while i < len(line):
+        c = line[i]
+        if quote == "'":
+            if c == "'" and line[i + 1:i + 2] == "'":
+                i += 2
+                continue
+            if c == "'":
+                quote = None
+        elif quote == '"':
+            if c == "\\":
+                i += 2
+                continue
+            if c == '"':
+                quote = None
+        else:
+            if c in "'\"":
+                quote = c
+            elif c == "#" and (i == 0 or line[i - 1] in " \t"):
+                return line[:i].rstrip(" \t")
+        i += 1
+    return line.rstrip(" \t")
+
+
+def _split_yaml_kv(stripped: str) -> tuple[str, str] | None:
+    if not stripped or stripped == "-" or stripped.startswith(("- ", "-\t")):
+        return None
+    quote: str | None = None
+    depth = 0
+    i = 0
+    while i < len(stripped):
+        c = stripped[i]
+        if quote == "'":
+            if c == "'" and stripped[i + 1:i + 2] == "'":
+                i += 2
+                continue
+            if c == "'":
+                quote = None
+        elif quote == '"':
+            if c == "\\":
+                i += 2
+                continue
+            if c == '"':
+                quote = None
+        else:
+            if c in "'\"":
+                quote = c
+            elif c in "[{":
+                depth += 1
+            elif c in "]}":
+                depth = max(depth - 1, 0)
+            elif depth == 0 and c == ":" and stripped[i + 1:i + 2] in ("", " ", "\t"):
+                key_raw = stripped[:i].strip()
+                if not key_raw:
+                    return None
+                key_val = _parse_yaml_scalar(key_raw)
+                return str(key_val if key_val is not None else key_raw), stripped[i + 1:].strip()
+        i += 1
+    return None
+
+
+def _split_flow_items(inner: str) -> list[str]:
+    if not inner.strip():
+        return []
+    items, cur, quote, depth, i = [], [], None, 0, 0
+    while i < len(inner):
+        c = inner[i]
+        if quote == "'":
+            if c == "'" and inner[i + 1:i + 2] == "'":
+                cur.append("''")
+                i += 2
+                continue
+            if c == "'":
+                quote = None
+            cur.append(c)
+        elif quote == '"':
+            if c == "\\":
+                cur.append(inner[i:i + 2])
+                i += 2
+                continue
+            if c == '"':
+                quote = None
+            cur.append(c)
+        else:
+            if c in "'\"":
+                quote = c
+                cur.append(c)
+            elif c in "[{":
+                depth += 1
+                cur.append(c)
+            elif c in "]}":
+                depth = max(depth - 1, 0)
+                cur.append(c)
+            elif depth == 0 and c == ",":
+                part = "".join(cur).strip()
+                if part:
+                    items.append(part)
+                cur = []
+            else:
+                cur.append(c)
+        i += 1
+    tail = "".join(cur).strip()
+    if tail:
+        items.append(tail)
+    return items
+
+
+def _parse_yaml_scalar(raw: str) -> object:
+    s = raw.strip()
+    if not s or s.lower() in ("null", "~"):
+        return None
+    if s.lower() == "true":
+        return True
+    if s.lower() == "false":
+        return False
+    if len(s) >= 2 and s[0] == "'" and s[-1] == "'":
+        return s[1:-1].replace("''", "'")
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        try:
+            return json.loads(s)
+        except json.JSONDecodeError:
+            return s[1:-1]
+    if s.startswith("[") and s.endswith("]"):
+        return [_parse_yaml_scalar(item) for item in _split_flow_items(s[1:-1])]
+    if s.startswith("{") and s.endswith("}"):
+        out = {}
+        for item in _split_flow_items(s[1:-1]):
+            kv = _split_yaml_kv(item)
+            if kv is None and ":" in item:
+                k, v = item.split(":", 1)
+                kv = (str(_parse_yaml_scalar(k.strip())), v.strip())
+            if kv is None:
+                raise ValueError("malformed flow mapping")
+            out[kv[0]] = _parse_yaml_scalar(kv[1])
+        return out
+    if PLAIN_NUMBER.fullmatch(s):
+        return float(s) if "." in s else int(s)
+    return s
+
+
+def _fold_block_scalar(header: str, block_lines: list[str], parent_indent: int) -> str:
+    style = header[0]
+    chomp = "-" if "-" in header else "+" if "+" in header else "clip"
+    non_empty = [len(ln) - len(ln.lstrip(" ")) for ln in block_lines if ln.strip(" ")]
+    if not non_empty:
+        return ""
+    content_indent = max(min(non_empty), parent_indent + 1)
+    trimmed = [ln[content_indent:] if len(ln) >= content_indent else "" for ln in block_lines]
+    if style == "|":
+        body = "\n".join(trimmed)
+    else:
+        chunks: list[str] = []
+        para: list[str] = []
+        for ln in trimmed:
+            if not ln.strip(" "):
+                if para:
+                    chunks.append(" ".join(para))
+                    para = []
+                chunks.append("")
+            elif ln.startswith(" "):
+                if para:
+                    chunks.append(" ".join(para))
+                    para = []
+                chunks.append(ln)
+            else:
+                para.append(ln)
+        if para:
+            chunks.append(" ".join(para))
+        body = "\n".join(chunks)
+    stripped = body.rstrip("\n")
+    if chomp == "-":
+        return stripped
+    if chomp == "+":
+        return body + "\n"
+    return (stripped + "\n") if stripped else ""
+
+
+def _parse_plain_yaml(text: str) -> object:
+    """Safe stdlib reader for plain YAML (checked first with check_plain_yaml so anchors, aliases, tags and control chars are refused)."""
+    if len(text) > FILE_MAX or check_plain_yaml(text):
+        raise ValueError("non-plain YAML")
+    raw_lines = list(text.split("\n"))
+    n = len(raw_lines)
+
+    def next_significant(idx: int) -> int:
+        while idx < n:
+            if _strip_yaml_comment(raw_lines[idx]).strip(" "):
+                return idx
+            idx += 1
+        return n
+
+    def collect_block_scalar(start_idx: int, parent_indent: int, header: str) -> tuple[str, int]:
+        collected: list[str] = []
+        cur = start_idx
+        while cur < n:
+            ln = raw_lines[cur]
+            if not ln.strip(" "):
+                collected.append("")
+                cur += 1
+                continue
+            ind = len(ln) - len(ln.lstrip(" "))
+            if ind <= parent_indent:
+                break
+            collected.append(ln)
+            cur += 1
+        return _fold_block_scalar(header, collected, parent_indent), cur
+
+    def parse_sequence(idx: int, seq_indent: int) -> tuple[list[object], int]:
+        items: list[object] = []
+        cur = idx
+        while True:
+            cur = next_significant(cur)
+            if cur >= n:
+                break
+            ln = raw_lines[cur]
+            ind = len(ln) - len(ln.lstrip(" "))
+            if ind != seq_indent:
+                break
+            stripped = _strip_yaml_comment(ln[ind:])
+            if not (stripped == "-" or stripped.startswith(("- ", "-\t"))):
+                break
+            after_raw = ln[ind + 1:]
+            after_clean = _strip_yaml_comment(after_raw).strip()
+            if not after_clean:
+                item, cur = parse_node(cur + 1, seq_indent + 1)
+                items.append(item)
+            elif after_clean in ("|", "|-", "|+", ">", ">-", ">+"):
+                val, cur = collect_block_scalar(cur + 1, seq_indent, after_clean)
+                items.append(val)
+            elif after_clean == "-" or after_clean.startswith(("- ", "-\t")) or _split_yaml_kv(after_clean) is not None:
+                lead = len(after_raw) - len(after_raw.lstrip(" \t"))
+                item_col = seq_indent + 1 + max(lead, 1)
+                orig_cur = cur
+                saved = raw_lines[orig_cur]
+                raw_lines[orig_cur] = (" " * item_col) + after_raw.lstrip(" \t")
+                try:
+                    item, cur = parse_node(orig_cur, seq_indent + 1)
+                finally:
+                    raw_lines[orig_cur] = saved
+                items.append(item)
+            else:
+                items.append(_parse_yaml_scalar(after_clean))
+                cur += 1
+        return items, cur
+
+    def parse_node(idx: int, min_indent: int) -> tuple[object, int]:
+        cur = next_significant(idx)
+        if cur >= n:
+            return None, cur
+        ln = raw_lines[cur]
+        base = len(ln) - len(ln.lstrip(" "))
+        if base < min_indent:
+            return None, cur
+        stripped = _strip_yaml_comment(ln[base:])
+        if stripped == "-" or stripped.startswith(("- ", "-\t")):
+            return parse_sequence(cur, base)
+        kv = _split_yaml_kv(stripped)
+        if kv is None:
+            return _parse_yaml_scalar(stripped), cur + 1
+        mapping: dict[str, object] = {}
+        while True:
+            cur = next_significant(cur)
+            if cur >= n:
+                break
+            ln = raw_lines[cur]
+            ind = len(ln) - len(ln.lstrip(" "))
+            if ind < base:
+                break
+            if ind > base:
+                raise ValueError(f"unexpected indent at line {cur + 1}")
+            st = _strip_yaml_comment(ln[ind:])
+            if st == "-" or st.startswith(("- ", "-\t")):
+                break
+            entry = _split_yaml_kv(st)
+            if entry is None:
+                raise ValueError(f"expected mapping entry at line {cur + 1}")
+            key, val_str = entry
+            if not val_str:
+                peek = next_significant(cur + 1)
+                if peek < n:
+                    p_ln = raw_lines[peek]
+                    p_ind = len(p_ln) - len(p_ln.lstrip(" "))
+                    p_st = _strip_yaml_comment(p_ln[p_ind:])
+                    if p_ind > base:
+                        val, cur = parse_node(peek, base + 1)
+                    elif p_ind == base and (p_st == "-" or p_st.startswith(("- ", "-\t"))):
+                        val, cur = parse_sequence(peek, base)
+                    else:
+                        val, cur = None, peek
+                else:
+                    val, cur = None, n
+                mapping[key] = val
+            elif val_str in ("|", "|-", "|+", ">", ">-", ">+"):
+                val, cur = collect_block_scalar(cur + 1, base, val_str)
+                mapping[key] = val
+            else:
+                mapping[key] = _parse_yaml_scalar(val_str)
+                cur += 1
+        return mapping, cur
+
+    doc, end_idx = parse_node(0, 0)
+    if next_significant(end_idx) < n:
+        raise ValueError("trailing YAML content")
+    return doc
+
+
+def _load_plain_yaml_doc(data: bytes | None, load_yaml=None) -> tuple[bool, dict]:
+    if data is None:
+        return True, {}
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return False, {}
+    if check_plain_yaml(text):
+        return False, {}
+    doc = None
+    if load_yaml is not None:
+        try:
+            doc = load_yaml(text)
+        except Exception:
+            doc = None
+    if doc is None:
+        try:
+            doc = _parse_plain_yaml(text)
+        except ValueError:
+            return False, {}
+    if doc is None:
+        return True, {}
+    return (True, doc) if isinstance(doc, dict) else (False, {})
+
+
+def _extract_provider_host(cfg: dict) -> str:
+    for key in ("base_url", "endpoint", "host", "azure_endpoint", "aws_region", "region", "project_id"):
+        if cfg.get(key):
+            return _clean_inline(cfg[key], 100)
+    for sub in cfg.values():
+        if isinstance(sub, dict):
+            for key in ("base_url", "endpoint", "host", "azure_endpoint", "aws_region", "region", "project_id"):
+                if sub.get(key):
+                    return _clean_inline(sub[key], 100)
+    return "provider-default"
+
+
+def _collect_model_services(doc: dict) -> tuple[dict[tuple[str, str], dict], dict[str, tuple[str, dict]]]:
+    services: dict[tuple[str, str], dict] = {}
+    providers: dict[str, tuple[str, dict]] = {}
+
+    def scan_resources(scope: str, res: object) -> None:
+        if not isinstance(res, dict):
+            return
+        ms = res.get("model_services")
+        if isinstance(ms, dict):
+            for name, body in sorted(ms.items(), key=lambda kv: str(kv[0])):
+                if isinstance(body, dict):
+                    services[(scope, str(name))] = body
+        mp = res.get("model_provider_services")
+        if isinstance(mp, dict):
+            for name, body in sorted(mp.items(), key=lambda kv: str(kv[0])):
+                if isinstance(body, dict):
+                    providers[str(name)] = (scope, body)
+
+    scan_resources("resources", doc.get("resources"))
+    targets = doc.get("targets")
+    if isinstance(targets, dict):
+        for t_name, t_body in sorted(targets.items(), key=lambda kv: str(kv[0])):
+            if isinstance(t_body, dict):
+                scan_resources(f"targets.{t_name}", t_body.get("resources"))
+    return services, providers
+
+
+def _describe_destination(dest: object, providers: dict[str, tuple[str, dict]]) -> tuple[str, bool]:
+    if not isinstance(dest, dict):
+        return "invalid_destination", False
+    dtype = _clean_inline(dest.get("destination_type") or "unspecified_type", 80)
+    ppt = dest.get("pay_per_token_config")
+    if isinstance(ppt, dict) and ppt.get("model"):
+        raw_model = str(ppt["model"])
+        bare = raw_model.removeprefix("models/")
+        is_sys = dest.get("destination_type") == "DESTINATION_TYPE_PAY_PER_TOKEN_FOUNDATION_MODEL" and bare.startswith("system.ai.")
+        return f"{dtype}:{_clean_inline(raw_model, 100)}", is_sys
+    ext = dest.get("external_model_config")
+    if isinstance(ext, dict):
+        prov_ref = str(ext.get("model_provider_service") or "")
+        prov_short = prov_ref.split(".")[-1].removeprefix("model-provider-services/") if prov_ref else ""
+        target = ext.get("target") or ext.get("model") or "unspecified"
+        ptype = ext.get("provider_type") or dest.get("provider_type")
+        host = ext.get("base_url") or ext.get("host") or dest.get("base_url") or dest.get("host")
+        if prov_short in providers:
+            _, pbody = providers[prov_short]
+            pcfg = pbody.get("config") if isinstance(pbody.get("config"), dict) else pbody
+            ptype = ptype or (pcfg.get("provider_type") if isinstance(pcfg, dict) else None)
+            host = host or (_extract_provider_host(pcfg) if isinstance(pcfg, dict) else None)
+        extra = f",provider_type={_clean_inline(ptype, 60)},host={_clean_inline(host or 'provider-default', 100)}" if (ptype or host) else ""
+        return f"{dtype}:provider={_clean_inline(prov_ref or 'unspecified', 100)},target={_clean_inline(target, 80)}{extra}", False
+    pt = dest.get("provisioned_throughput_config")
+    if isinstance(pt, dict):
+        ep = pt.get("endpoint_name") or pt.get("model") or pt.get("serving_endpoint") or "unspecified"
+        return f"{dtype}:{_clean_inline(ep, 100)}", False
+    model = dest.get("model") or dest.get("endpoint") or dest.get("name")
+    ptype = dest.get("provider_type")
+    host = dest.get("base_url") or dest.get("host")
+    if ptype or host:
+        return f"{dtype}:provider_type={_clean_inline(ptype or 'unspecified', 60)},host={_clean_inline(host or 'unspecified', 100)}", False
+    if model is not None:
+        raw_model = str(model)
+        bare = raw_model.removeprefix("models/")
+        is_sys = dest.get("destination_type") == "DESTINATION_TYPE_PAY_PER_TOKEN_FOUNDATION_MODEL" and bare.startswith("system.ai.")
+        return f"{dtype}:{_clean_inline(raw_model, 100)}", is_sys
+    return f"{dtype}:unspecified", False
+
+
+def _describe_rate_limits(rate_limits: object) -> str:
+    if rate_limits is None or rate_limits == []:
+        return "default"
+    if not isinstance(rate_limits, list):
+        return _clean_inline(rate_limits, 80)
+    parts: list[str] = []
+    for entry in rate_limits:
+        if not isinstance(entry, dict):
+            parts.append(_clean_inline(entry, 60))
+            continue
+        key = _clean_inline(str(entry.get("key") or "unspecified").removeprefix("RATE_LIMIT_KEY_"), 60)
+        principal = entry.get("principal")
+        who = f"{key}({_clean_inline(principal, 60)})" if principal else key
+        period = _clean_inline(str(entry.get("renewal_period") or "unspecified").removeprefix("RATE_LIMIT_RENEWAL_PERIOD_"), 40)
+        amounts: list[str] = []
+        if entry.get("requests") is not None:
+            amounts.append(f"{_clean_inline(entry['requests'], 40)} req")
+        if entry.get("tokens") is not None:
+            amounts.append(f"{_clean_inline(entry['tokens'], 40)} tok")
+        amt = "+".join(amounts) or "unspecified"
+        parts.append(f"{who}={amt}/{period}")
+    return ", ".join(parts) if parts else "default"
+
+
+def _report_model_services_flags(old: tuple[str, bytes] | None, cur: tuple[str, bytes] | None, load_yaml=None) -> list[str]:
+    flags = ["model services changed: the gateway model services and routing developers' agents call"]
+    ok_old, old_doc = _load_plain_yaml_doc(old[1] if old else None, load_yaml)
+    ok_cur, cur_doc = _load_plain_yaml_doc(cur[1] if cur else None, load_yaml)
+    if not ok_cur or not ok_old:
+        flags.append("model services YAML isn't plain or parseable here: inspect verbatim file on the approval page")
+        return flags
+    old_svcs, old_provs = _collect_model_services(old_doc)
+    cur_svcs, cur_provs = _collect_model_services(cur_doc)
+    for prov_name, (scope, pbody) in sorted(cur_provs.items()):
+        pcfg = pbody.get("config") if isinstance(pbody.get("config"), dict) else pbody
+        ptype = pcfg.get("provider_type") if isinstance(pcfg, dict) else None
+        host = _extract_provider_host(pcfg) if isinstance(pcfg, dict) else "provider-default"
+        flags.append(
+            f"model_provider_service {_clean_inline(prov_name, 60)} ({scope}): "
+            f"provider_type={_clean_inline(ptype or 'unspecified', 60)}, host={host}"
+        )
+        flags.append(f"non-system.ai provider {_clean_inline(prov_name, 60)}: external provider ({_clean_inline(ptype or 'unspecified', 60)}, host={host})")
+    for prov_name in sorted(set(old_provs) - set(cur_provs)):
+        scope, _ = old_provs[prov_name]
+        flags.append(f"model_provider_service removed: {_clean_inline(prov_name, 60)} ({scope})")
+    for (scope, svc_name), sbody in sorted(cur_svcs.items()):
+        cfg = sbody.get("config") if isinstance(sbody.get("config"), dict) else {}
+        routing = cfg.get("routing") if isinstance(cfg.get("routing"), dict) else {}
+        raw_dests = routing.get("destinations") if isinstance(routing.get("destinations"), list) else []
+        fb_obj = routing.get("fallback") if isinstance(routing.get("fallback"), dict) else {}
+        raw_fb = fb_obj.get("destinations") if isinstance(fb_obj.get("destinations"), list) else []
+        prim = [_describe_destination(d, cur_provs) for d in raw_dests]
+        fall = [_describe_destination(d, cur_provs) for d in raw_fb]
+        prim_str = ", ".join(desc for desc, _ in prim) if prim else "none"
+        fall_str = ", ".join(desc for desc, _ in fall) if fall else "none"
+        rl_str = _describe_rate_limits(cfg.get("rate_limits"))
+        flags.append(
+            f"model_service {_clean_inline(svc_name, 60)} ({scope}): "
+            f"destinations=({prim_str}); fallback=({fall_str}); rate_limits=({rl_str})"
+        )
+        non_sys = [desc for desc, is_sys in (*prim, *fall) if not is_sys]
+        if not prim:
+            flags.append(f"non-system.ai destination in {_clean_inline(svc_name, 60)}: no primary destination configured")
+        elif non_sys:
+            flags.append(f"non-system.ai destination in {_clean_inline(svc_name, 60)}: {', '.join(non_sys)}")
+    for scope, svc_name in sorted(set(old_svcs) - set(cur_svcs)):
+        flags.append(f"model_service removed: {_clean_inline(svc_name, 60)} ({scope})")
+    return flags
+
+
+def _skill_excerpt(data: bytes) -> str:
+    if b"\x00" in data:
+        return "<binary file (contains NUL byte)>"
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return "<binary file (invalid UTF-8)>"
+    excerpt_lines: list[str] = []
+    for raw_line in text.splitlines():
+        cleaned = INLINE_CONTROL.sub(" ", _escape_invisible(raw_line)).replace("[", "(").replace("]", ")").strip()
+        if cleaned:
+            excerpt_lines.append(cleaned[:120] + ("..." if len(cleaned) > 120 else ""))
+            if len(excerpt_lines) == 3:
+                break
+    if not excerpt_lines:
+        return "<empty>"
+    joined = " | ".join(excerpt_lines)
+    return joined[:220] + ("..." if len(joined) > 220 else "")
+
+
+def _report_skill_flags(path: str, old: tuple[str, bytes] | None, cur: tuple[str, bytes] | None) -> list[str]:
+    flags = ["skill changed: developers' agents run it once it's published"]
+    if cur is not None:
+        data = cur[1]
+        sha = hashlib.sha256(data).hexdigest()
+        flags.append(f"file {path}: {len(data)} bytes, sha256={sha}")
+        flags.append(f"excerpt: {_skill_excerpt(data)}")
+        flags.append(SKILL_FULL_TEXT_NOTE)
+    elif old is not None:
+        data = old[1]
+        sha = hashlib.sha256(data).hexdigest()
+        flags.append(f"deleted file {path}: {len(data)} bytes, sha256={sha}")
+        flags.append(SKILL_FULL_TEXT_NOTE)
+    return flags
+
+
+def _json_dict(entry: tuple[str, bytes] | None) -> tuple[bool, dict]:
+    if entry is None:
+        return True, {}
+    try:
+        parsed = json.loads(entry[1].decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return False, {}
+    return (True, parsed) if isinstance(parsed, dict) else (False, {})
+
+
+def _format_safe_value(value: object, redact_secrets: bool = False) -> str:
+    if isinstance(value, dict):
+        parts = []
+        for k in sorted(value, key=str):
+            ks = _clean_inline(k, 60)
+            if redact_secrets and SECRET_KEY_HINT.search(str(k)):
+                parts.append(f"{ks}=<redacted>")
+            else:
+                parts.append(f"{ks}={_format_safe_value(value[k], redact_secrets=redact_secrets)}")
+        return "{" + ", ".join(parts) + "}"
+    if isinstance(value, list):
+        return "(" + ", ".join(_format_safe_value(x, redact_secrets=redact_secrets) for x in value[:10]) + (
+            ", ..." if len(value) > 10 else "") + ")"
+    return _clean_inline(value, 80)
+
+
+def _format_mapping_diff(old_val: object, new_val: object, *, redact_secrets: bool = False) -> str:
+    o = old_val if isinstance(old_val, dict) else {}
+    n = new_val if isinstance(new_val, dict) else {}
+    if not isinstance(old_val, dict) and not isinstance(new_val, dict):
+        return f"{_format_safe_value(old_val, redact_secrets)} -> {_format_safe_value(new_val, redact_secrets)}"
+    parts: list[str] = []
+    for k in sorted(set(o) | set(n), key=str):
+        if o.get(k) == n.get(k) and (k in o) == (k in n):
+            continue
+        ks = _clean_inline(k, 60)
+        if redact_secrets and SECRET_KEY_HINT.search(str(k)):
+            state = "added" if k not in o else "removed" if k not in n else "updated"
+            parts.append(f"{ks} ({state}, value redacted)")
+        elif k not in o:
+            parts.append(f"{ks}=added {_format_safe_value(n[k], redact_secrets)}")
+        elif k not in n:
+            parts.append(f"{ks}=removed (was {_format_safe_value(o[k], redact_secrets)})")
+        else:
+            parts.append(f"{ks}: {_format_safe_value(o[k], redact_secrets)} -> {_format_safe_value(n[k], redact_secrets)}")
+    return "; ".join(parts) if parts else "unchanged"
+
+
+def _report_coding_agent_config_flags(old: tuple[str, bytes] | None, cur: tuple[str, bytes] | None) -> list[str]:
+    flags = ["developer config changed: the models, MCP servers and skills developers' agents get"]
+    ok_old, o = _json_dict(old)
+    ok_cur, n = _json_dict(cur)
+    if not (ok_old and ok_cur):
+        return flags
+    if o.get("default_agent") != n.get("default_agent"):
+        flags.append(f"default_agent: {_clean_inline(o.get('default_agent'), 80)} -> {_clean_inline(n.get('default_agent'), 80)}")
+
+    old_agents = {str(e["agent"]): e for e in (o.get("enabled_agents") or [])
+                  if isinstance(e, dict) and isinstance(e.get("agent"), str)}
+    new_agents = {str(e["agent"]): e for e in (n.get("enabled_agents") or [])
+                  if isinstance(e, dict) and isinstance(e.get("agent"), str)}
+    if added_harnesses := sorted(set(new_agents) - set(old_agents)):
+        flags.append("enabled_agents added: " + ", ".join(_clean_inline(a, 60) for a in added_harnesses))
+    if removed_harnesses := sorted(set(old_agents) - set(new_agents)):
+        flags.append("enabled_agents removed: " + ", ".join(_clean_inline(a, 60) for a in removed_harnesses))
+
+    for agent in sorted(set(old_agents) | set(new_agents)):
+        if agent in removed_harnesses:
+            continue
+        oc = (old_agents.get(agent) or {}).get("config")
+        nc = (new_agents.get(agent) or {}).get("config")
+        oc_d = oc if isinstance(oc, dict) else {}
+        nc_d = nc if isinstance(nc, dict) else {}
+        a_label = _clean_inline(agent, 60)
+
+        om = oc_d.get("models") if isinstance(oc_d.get("models"), dict) else {}
+        nm = nc_d.get("models") if isinstance(nc_d.get("models"), dict) else {}
+        oms = [str(x) for x in (om.get("model_services") or [])] if isinstance(om.get("model_services"), list) else []
+        nms = [str(x) for x in (nm.get("model_services") or [])] if isinstance(nm.get("model_services"), list) else []
+        if oms != nms:
+            ms_added = [_clean_inline(x, 80) for x in nms if x not in oms]
+            ms_removed = [_clean_inline(x, 80) for x in oms if x not in nms]
+            ms_now = [_clean_inline(x, 80) for x in nms]
+            flags.append(
+                f"{a_label} models.model_services: added=({', '.join(ms_added) or 'none'}), "
+                f"removed=({', '.join(ms_removed) or 'none'}), now=({', '.join(ms_now) or 'none'})"
+            )
+        other_om = {k: v for k, v in om.items() if k != "model_services"}
+        other_nm = {k: v for k, v in nm.items() if k != "model_services"}
+        if other_om != other_nm:
+            flags.append(f"{a_label} models: {_format_mapping_diff(other_om, other_nm)}")
+
+        odm = oc_d.get("default_models") if isinstance(oc_d.get("default_models"), dict) else {}
+        ndm = nc_d.get("default_models") if isinstance(nc_d.get("default_models"), dict) else {}
+        if odm != ndm:
+            flags.append(f"{a_label} default_models: {_format_mapping_diff(odm, ndm)}")
+
+        if oc_d.get("smart_routing") != nc_d.get("smart_routing"):
+            flags.append(f"{a_label} smart_routing: {_format_mapping_diff(oc_d.get('smart_routing'), nc_d.get('smart_routing'))}")
+        if oc_d.get("tracing") != nc_d.get("tracing"):
+            flags.append(f"{a_label} tracing: {_format_mapping_diff(oc_d.get('tracing'), nc_d.get('tracing'))}")
+        if oc_d.get("agent_native_settings") != nc_d.get("agent_native_settings"):
+            flags.append(
+                f"{a_label} agent_native_settings: "
+                f"{_format_mapping_diff(oc_d.get('agent_native_settings'), nc_d.get('agent_native_settings'), redact_secrets=True)}"
+            )
+        if oc_d.get("http_headers") != nc_d.get("http_headers"):
+            oh = oc_d.get("http_headers") if isinstance(oc_d.get("http_headers"), dict) else {}
+            nh = nc_d.get("http_headers") if isinstance(nc_d.get("http_headers"), dict) else {}
+            h_added = [_clean_inline(k, 60) for k in sorted(nh, key=str) if k not in oh]
+            h_removed = [_clean_inline(k, 60) for k in sorted(oh, key=str) if k not in nh]
+            h_updated = [_clean_inline(k, 60) for k in sorted(nh, key=str) if k in oh and oh[k] != nh[k]]
+            flags.append(
+                f"{a_label} http_headers (header names only, values redacted): "
+                f"added=({', '.join(h_added) or 'none'}), removed=({', '.join(h_removed) or 'none'}), "
+                f"updated=({', '.join(h_updated) or 'none'})"
+            )
+        known_agent_keys = {"models", "default_models", "smart_routing", "tracing", "agent_native_settings", "http_headers"}
+        for extra_k in sorted((set(oc_d) | set(nc_d)) - known_agent_keys, key=str):
+            if oc_d.get(extra_k) != nc_d.get(extra_k):
+                flags.append(f"{a_label} {_clean_inline(extra_k, 60)}: (changed, value redacted)")
+
+    old_mcp_obj = o.get("mcp_servers") if isinstance(o.get("mcp_servers"), dict) else {}
+    new_mcp_obj = n.get("mcp_servers") if isinstance(n.get("mcp_servers"), dict) else {}
+    old_mcp = [str(x) for x in (old_mcp_obj.get("names") or [])] if isinstance(old_mcp_obj.get("names"), list) else []
+    new_mcp = [str(x) for x in (new_mcp_obj.get("names") or [])] if isinstance(new_mcp_obj.get("names"), list) else []
+    if old_mcp != new_mcp:
+        mcp_added = [_clean_inline(x, 80) for x in new_mcp if x not in old_mcp]
+        mcp_removed = [_clean_inline(x, 80) for x in old_mcp if x not in new_mcp]
+        flags.append(f"mcp_servers.names: added=({', '.join(mcp_added) or 'none'}), removed=({', '.join(mcp_removed) or 'none'})")
+
+    old_sk_obj = o.get("skills") if isinstance(o.get("skills"), dict) else {}
+    new_sk_obj = n.get("skills") if isinstance(n.get("skills"), dict) else {}
+    old_sk = [str(x) for x in (old_sk_obj.get("names") or [])] if isinstance(old_sk_obj.get("names"), list) else []
+    new_sk = [str(x) for x in (new_sk_obj.get("names") or [])] if isinstance(new_sk_obj.get("names"), list) else []
+    if old_sk != new_sk:
+        sk_added = [_clean_inline(x, 80) for x in new_sk if x not in old_sk]
+        sk_removed = [_clean_inline(x, 80) for x in old_sk if x not in new_sk]
+        flags.append(f"skills.names: added=({', '.join(sk_added) or 'none'}), removed=({', '.join(sk_removed) or 'none'})")
+
+    if o.get("smart_defaults") != n.get("smart_defaults"):
+        osd = o.get("smart_defaults") if isinstance(o.get("smart_defaults"), dict) else None
+        nsd = n.get("smart_defaults") if isinstance(n.get("smart_defaults"), dict) else None
+        if nsd is None:
+            old_bid = _clean_inline((osd or {}).get("budget_id"), 80)
+            flags.append(f"smart_defaults: removed (was budget_id={old_bid})")
+        else:
+            new_bid = _clean_inline(nsd.get("budget_id"), 80)
+            old_bid = _clean_inline(osd.get("budget_id"), 80) if osd else None
+            bid_str = f"{old_bid} -> {new_bid}" if (osd is not None and old_bid != new_bid) else new_bid
+            raw_tiers = nsd.get("tiers") if isinstance(nsd.get("tiers"), list) else []
+            tier_strs = []
+            for tier in raw_tiers:
+                if isinstance(tier, dict):
+                    pct = _clean_inline(tier.get("spending_percentage"), 40)
+                    rec_agent = _clean_inline(tier.get("recommended_agent"), 60)
+                    rec_model = _clean_inline(tier.get("recommended_model"), 80)
+                    tier_strs.append(f"spending_percentage={pct} -> agent={rec_agent}, model={rec_model}")
+            flags.append(f"smart_defaults: budget_id={bid_str}; tiers=({'; '.join(tier_strs) or 'none'})")
+
+    known_top = {"default_agent", "enabled_agents", "mcp_servers", "skills", "smart_defaults"}
+    for extra_top in sorted((set(o) | set(n)) - known_top, key=str):
+        if o.get(extra_top) != n.get(extra_top):
+            flags.append(f"top-level {_clean_inline(extra_top, 60)}: (changed, value redacted)")
+    return flags
+
+
+def _report_kill_switch_flags(old: tuple[str, bytes] | None, cur: tuple[str, bytes] | None) -> list[str]:
+    flags = ["kill switch changed"]
+    ok_old, o = _json_dict(old)
+    ok_cur, n = _json_dict(cur)
+    if not (ok_old and ok_cur):
+        return flags
+    oks = [str(x) for x in (o.get("killed_model_services") or [])] if isinstance(o.get("killed_model_services"), list) else []
+    nks = [str(x) for x in (n.get("killed_model_services") or [])] if isinstance(n.get("killed_model_services"), list) else []
+    if oks != nks:
+        killed = [_clean_inline(x, 80) for x in nks if x not in oks]
+        restored = [_clean_inline(x, 80) for x in oks if x not in nks]
+        active = [_clean_inline(x, 80) for x in nks]
+        flags.append(
+            f"killed_model_services: killed=({', '.join(killed) or 'none'}), "
+            f"restored=({', '.join(restored) or 'none'}), active=({', '.join(active) or 'none'})"
+        )
+    return flags
+
+
+def _report_spend_permission(flat_new: dict) -> str:
+    raw_allow = flat_new.get("bundles.admin.allow_eval_launch")
+    enabled = raw_allow is True or (isinstance(raw_allow, str) and raw_allow.strip().lower() == "true")
+    raw_max = flat_new.get("bundles.admin.max_launch_usd")
+    raw_daily = flat_new.get("bundles.admin.eval_daily_usd_cap")
+    max_usd = _clean_inline(raw_max if raw_max is not None else "25.00", 40).lstrip("$")
+    daily_usd = _clean_inline(raw_daily if raw_daily is not None else "30.00", 40).lstrip("$")
+    state_note = "allow_eval_launch enabled" if enabled else "allow_eval_launch disabled"
+    return f"spend permission: the app may start paid eval runs up to ${max_usd} a launch and ${daily_usd} a day ({state_note})"
+
+
+REMOTE_DRIFT_TEXT = "This undoes a change made outside the kit"
+DRIFT_EXACT_SENSITIVE_SEGMENTS = frozenset({
+    "comment", "description", "env", "spark_env_vars", "environment",
+    "headers", "http_headers", "provider_secret", "plaintext", "oauth",
+})
+DRIFT_SAFE_TOKEN_SEGMENTS = frozenset({
+    "pay_per_token_config", "tokens", "max_tokens", "max_output_tokens",
+})
+DRIFT_SENSITIVE_SUBSTRINGS = (
+    "secret", "token", "password", "passwd", "api_key", "apikey",
+    "authorization", "cookie", "credential", "private_key", "header",
+)
+DRIFT_TOKEN_VALUE = re.compile(
+    r"(?i)^(?:dapi[0-9a-f]{8,}|sk-[A-Za-z0-9_-]{8,}|AKIA[0-9A-Z]{8,}|gh[pousr]_[A-Za-z0-9_]{8,}|"
+    r"xox[baprs]-[A-Za-z0-9-]{8,}|eyJ[A-Za-z0-9_-]{10,}\.|bearer\s+)"
+)
+DRIFT_SAFE_SCALAR = re.compile(r"[A-Za-z0-9._:${}/@-]{1,120}")
+
+
+def _is_sensitive_drift_field(field_path: str) -> bool:
+    for raw_seg in field_path.lower().replace("[", ".").split("."):
+        seg = raw_seg.rstrip("]")
+        if not seg or seg in DRIFT_SAFE_TOKEN_SEGMENTS:
+            continue
+        if seg in DRIFT_EXACT_SENSITIVE_SEGMENTS:
+            return True
+        if any(sub in seg for sub in DRIFT_SENSITIVE_SUBSTRINGS):
+            return True
+    return False
+
+
+def _extract_drift_dest(item: object) -> str:
+    if isinstance(item, str):
+        return "<redacted>" if DRIFT_TOKEN_VALUE.search(item.strip()) else _clean_inline(item, 100)
+    if not isinstance(item, dict):
+        return "<structured>"
+    ppt = item.get("pay_per_token_config")
+    if isinstance(ppt, dict) and isinstance(ppt.get("model"), str):
+        return _clean_inline(ppt["model"], 100)
+    ext = item.get("external_model_config")
+    if isinstance(ext, dict):
+        prov = _clean_inline(ext.get("model_provider_service") or "unspecified", 80)
+        tgt = _clean_inline(ext.get("target") or ext.get("model") or "unspecified", 80)
+        return f"provider={prov},target={tgt}"
+    pt = item.get("provisioned_throughput_config")
+    if isinstance(pt, dict):
+        ep = pt.get("endpoint_name") or pt.get("model") or pt.get("serving_endpoint")
+        if ep is not None:
+            return _clean_inline(ep, 100)
+    if isinstance(item.get("model"), str):
+        return _clean_inline(item["model"], 100)
+    if isinstance(item.get("name"), str):
+        return _clean_inline(item["name"], 80)
+    return "<structured>"
+
+
+def _format_drift_value(resource_key: str, field_path: str, val: object) -> str:
+    """Safe display of live vs repo values on a remote-drifted bundle field: model routing names destination models; secrets are never printed."""
+    if _is_sensitive_drift_field(field_path):
+        return "<redacted>"
+    if val is None:
+        return "none"
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, (int, float)):
+        return _clean_inline(val, 60)
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return "empty"
+        if DRIFT_TOKEN_VALUE.search(s) or not DRIFT_SAFE_SCALAR.fullmatch(s):
+            return "<redacted>"
+        return _clean_inline(s, 100)
+    is_model_routing = resource_key.startswith("resources.model_services.") and (
+        "routing" in field_path or "destinations" in field_path or "fallback" in field_path or field_path.endswith("model")
+    )
+    if is_model_routing:
+        if isinstance(val, list):
+            parts = [_extract_drift_dest(x) for x in val[:10]]
+            return "(" + (", ".join(parts) or "none") + ")"
+        if isinstance(val, dict):
+            if "destinations" in val or "fallback" in val:
+                prim = val.get("destinations") if isinstance(val.get("destinations"), list) else []
+                fb_obj = val.get("fallback") if isinstance(val.get("fallback"), dict) else {}
+                fb = fb_obj.get("destinations") if isinstance(fb_obj.get("destinations"), list) else []
+                prim_txt = ", ".join(_extract_drift_dest(x) for x in prim[:10]) or "none"
+                if fb:
+                    fb_txt = ", ".join(_extract_drift_dest(x) for x in fb[:10])
+                    return f"destinations=({prim_txt}), fallback=({fb_txt})"
+                return f"destinations=({prim_txt})"
+            return _extract_drift_dest(val)
+    return "<redacted>"
+
+
+def report_bundle_plan_drift(bundle: str, plan_doc: dict | str | None) -> list[str]:
+    """Remote-only / live-drifted bundle plan changes (`databricks/cli` `bundle/deployplan/plan.go` & `bundle/direct/bundle_plan.go:441-455` @v1.26.0).
+
+    When a resource has an actionable field change whose `remote` value differs from `new` (and differs from saved `old` when present, or is
+    explicitly marked `remote: true` / `reason: "remote"`), returns a plain-language warning naming the resource, field, live value and repo
+    value while redacting secrets and free-text comments."""
+    if plan_doc is None:
+        return []
+    if isinstance(plan_doc, str):
+        try:
+            doc = json.loads(plan_doc)
+        except json.JSONDecodeError:
+            return []
+    else:
+        doc = plan_doc
+    if not isinstance(doc, dict):
+        return []
+    plan = doc.get("plan")
+    if not isinstance(plan, dict):
+        return []
+    warnings: list[str] = []
+    b_clean = _clean_inline(bundle, 40)
+    for resource_key, entry in sorted(plan.items(), key=lambda kv: str(kv[0])):
+        if not isinstance(entry, dict) or entry.get("action") in (None, "", "skip"):
+            continue
+        field_changes = entry.get("changes")
+        if not isinstance(field_changes, dict):
+            continue
+        r_key = str(resource_key)
+        r_clean = _clean_inline(r_key, 100)
+        for field_path, desc in sorted(field_changes.items(), key=lambda kv: str(kv[0])):
+            if not isinstance(desc, dict) or desc.get("action") in (None, "", "skip"):
+                continue
+            f_path = str(field_path)
+            is_drift = False
+            live_val: object = None
+            repo_val: object = desc.get("new")
+            if desc.get("remote") is True or desc.get("reason") == "remote":
+                is_drift = True
+                live_val = desc["remote_value"] if "remote_value" in desc else desc.get("old")
+            elif "remote" in desc and not isinstance(desc["remote"], bool):
+                rem = desc["remote"]
+                has_old = "old" in desc and desc.get("old") is not None
+                if rem != repo_val and (not has_old or rem != desc.get("old")):
+                    is_drift = True
+                    live_val = rem
+            if not is_drift:
+                continue
+            f_clean = _clean_inline(f_path, 120)
+            live_str = _format_drift_value(r_key, f_path, live_val)
+            repo_str = _format_drift_value(r_key, f_path, repo_val)
+            warnings.append(
+                f"{REMOTE_DRIFT_TEXT}: {b_clean} {r_clean} field {f_clean} "
+                f"(live: {live_str} -> repo: {repo_str}). "
+                "If an earlier approved apply stopped with 'beyond the approved envelope', a live change outside the kit added this update."
+            )
+    return warnings
 
 
 def report(applied: Tree, new: Tree, env: str, kit_yaml: tuple[dict, dict] | None = None, load_yaml=None,
-           releases: tuple[str, str] | None = None) -> list[str]:
+           releases: tuple[str, str] | None = None, bundle_plans: dict[str, dict | str] | None = None) -> list[str]:
     """The diff an approver reads: each changed path with its op, and a flag for each change they mustn't miss. kit_yaml is the old
     and new kit.yaml, parsed (cap-deploy's, through Terraform), so its changed keys are named; load_yaml (yaml.safe_load) lets a
     changed own-work suite list what Harbor would download for it. releases (the base's and the tree's): a change of no input on
-    another release reads UPGRADE_ONLY."""
+    another release reads UPGRADE_ONLY. bundle_plans (optional bundle -> `bundle plan -o json` dict/str) appends remote-drift revert lines."""
+    drift_lines: list[str] = []
+    if bundle_plans:
+        for b_name, b_plan in sorted(bundle_plans.items(), key=lambda kv: str(kv[0])):
+            drift_lines.extend(report_bundle_plan_drift(str(b_name), b_plan))
     if applied == new and releases and releases[0] != releases[1]:
-        return [UPGRADE_ONLY]
+        return [UPGRADE_ONLY, *drift_lines]
     lines = []
     for path in sorted(set(applied) | set(new)):
         old, cur = applied.get(path), new.get(path)
@@ -641,14 +1633,18 @@ def report(applied: Tree, new: Tree, env: str, kit_yaml: tuple[dict, dict] | Non
             changed = sorted(k for k in set(o) | set(n) if o.get(k) != n.get(k))
             if access := [k for k in changed if k in ACCESS_KEYS]:
                 flags.append("access changed: " + ", ".join(k + (f" ({ACCESS_SEES[k]})" if k in ACCESS_SEES else "") for k in access))
+            if any(k in SPEND_KEYS for k in changed):
+                flags.append(_report_spend_permission(n))
             if rest := [k for k in changed if k not in ACCESS_KEYS]:
                 flags.append(f"environment values changed: {', '.join(rest)}")
         elif path == f"config/{env}/coding-agent-config.json":
-            flags.append("developer config changed: the models, MCP servers and skills developers' agents get")
+            flags += _report_coding_agent_config_flags(old, cur)
         elif path == f"config/{env}/client.json":
             flags.append("developer client pins changed: the versions developer machines install")
         elif path == f"config/{env}/kill-switch.json":
-            flags.append("kill switch changed")
+            flags += _report_kill_switch_flags(old, cur)
+        elif MODEL_SERVICES_FILE.fullmatch(path):
+            flags += _report_model_services_flags(old, cur, load_yaml)
         elif path == f"evals/harbor/envs/{env}/prices.yaml":
             flags.append("prices changed")
         elif path == f"evals/harbor/envs/{env}/accepted.yaml":
@@ -665,7 +1661,7 @@ def report(applied: Tree, new: Tree, env: str, kit_yaml: tuple[dict, dict] | Non
                 flags.append("downloads from Harbor's registry what the change set doesn't hold, so its task.toml isn't checked here: "
                              + ", ".join(remote))
         elif path.startswith("skills/"):
-            flags.append("skill changed: developers' agents run it once it's published")
+            flags += _report_skill_flags(path, old, cur)
         elif path.startswith("evals/harbor/tasks/"):
             parts = path.split("/")
             if parts[-1] == "task.toml":
@@ -680,7 +1676,15 @@ def report(applied: Tree, new: Tree, env: str, kit_yaml: tuple[dict, dict] | Non
                 flags.append("grader changed: the task's tests")
             elif "environment" in parts[4:-1]:
                 flags.append("grader changed: the task's environment, where a separate verifier also runs")
+        if cur is not None:
+            inv_codes, inv_lines = _invisible_summary(cur[1])
+            if inv_codes:
+                flags.append(
+                    f"warning: invisible/format/tag/private-use Unicode ({', '.join(inv_codes[:8])}) "
+                    f"on line {', '.join(map(str, inv_lines[:8]))} — shown as <U+XXXX> on the approval page"
+                )
         lines.append(f"{op} {path}" + "".join(f" [{f}]" for f in flags))
+    lines.extend(drift_lines)
     return lines
 
 
@@ -760,6 +1764,11 @@ def draft(installed: Path, edited: Path, out: Path, *, env: str, change_id: str,
              for problem in check_plain_yaml(data.decode("utf-8", "replace"))]
     if plain:
         raise ChangeError("YAML that isn't plain (quote every value): " + "; ".join(plain[:5]))
+    json_inv = [f"{path}: {problem}" for path, (_, data) in sorted(new.items())
+                if path.endswith(".json") and root_of(path, env) == "config"
+                for problem in check_config_invisible_unicode(data.decode("utf-8", "replace"))]
+    if json_inv:
+        raise ChangeError("config JSON holds invisible Unicode: " + "; ".join(json_inv[:5]))
     body = {"format": FORMAT, "id": change_id, "env": env, "base": {"release": base_release, "inputs": digest(old)},
             "tree": {"release": tree_release, "inputs": digest(new)}, "files": files, **({"note": note} if note else {})}
     partial = out.with_name(out.name + ".partial")

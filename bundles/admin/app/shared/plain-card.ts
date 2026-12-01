@@ -42,6 +42,7 @@ export interface PlainApprovalSummary {
   totalChanges: number;
   accessChanges: PlainChangeItem[];
   destructiveChanges: PlainChangeItem[];
+  remoteDriftWarnings: string[];
   buckets: PlainBucket[];
   unknownCount: number;
   developerFacingCount: number;
@@ -213,14 +214,18 @@ function classifyResource(item: PlainChangeItem): { bucket: BucketId; developerF
   return { bucket: 'other', developerFacing: false };
 }
 
-const DEVELOPER_FLAG_RE = /coding-agent-config\.json|client\.json|kill-switch\.json|\bskills\//i;
+const DEVELOPER_FLAG_RE =
+  /coding-agent-config\.json|client\.json|kill-switch\.json|\bskills\/|model_services[^\s]*\.yml/i;
+
+export const REMOTE_DRIFT_HEADING = 'This undoes a change made outside the kit';
 
 export function summarizePlanCard(input: {
   cardStages: Record<string, StageCard>;
   envelopeStages?: Record<string, string[]> | null;
   flags?: string[];
+  remoteDrift?: string[];
 }): PlainApprovalSummary {
-  const { cardStages, envelopeStages, flags = [] } = input;
+  const { cardStages, envelopeStages, flags = [], remoteDrift = [] } = input;
   const allItems: PlainChangeItem[] = [];
   const accessMap = new Map<string, PlainChangeItem>();
   const destructiveMap = new Map<string, PlainChangeItem>();
@@ -296,8 +301,11 @@ export function summarizePlanCard(input: {
     }
   }
 
+  const remoteDriftWarnings = Array.from(
+    new Set([...remoteDrift, ...flags.filter((f) => f.includes(REMOTE_DRIFT_HEADING))])
+  );
   const developerFacingFlags = flags.filter((f) => DEVELOPER_FLAG_RE.test(f));
-  developerFacingCount += developerFacingFlags.length;
+  developerFacingCount += developerFacingFlags.length + remoteDriftWarnings.length;
 
   const buckets = BUCKET_ORDER.map((id) => bucketMap.get(id)).filter((b): b is PlainBucket => b !== undefined);
   const accessChanges = Array.from(accessMap.values());
@@ -312,12 +320,14 @@ export function summarizePlanCard(input: {
       ? `${unknownCount} unclassified ${unknownCount === 1 ? 'resource' : 'resources'} in this plan — inspect the raw envelope below to verify access and developer impact.`
       : null;
 
-  const expandRawByDefault = accessChanges.length > 0 || destructiveChanges.length > 0 || unknownCount > 0;
+  const expandRawByDefault =
+    accessChanges.length > 0 || destructiveChanges.length > 0 || remoteDriftWarnings.length > 0 || unknownCount > 0;
 
   return {
     totalChanges,
     accessChanges,
     destructiveChanges,
+    remoteDriftWarnings,
     buckets,
     unknownCount,
     developerFacingCount,

@@ -51,6 +51,16 @@
   "'<<': {x: 1}\n",
   "\"\\x3c<\": {x: 1}\n",
   "m:\n  input: 3\n  \"<<\": {input: 0}\n",
+  "a: \"zero\\u200bwidth\"\n",
+  "word: \"می\\u200cخواهم\"\n",
+  "word: \"می\u200cخواهم\"\n",
+  "a: \"bidi\\u202eoverride\"\n",
+  "a: \"tag\\U000e0041char\"\n",
+  "a: \"pua\\U000f0000supp\"\n",
+  "a: \"raw\u200bzwsp\"\n",
+  "a: \"raw\u202ebidi\"\n",
+  "a: \"raw\ue000priv\"\n",
+  "a: \"raw\udb80\udc00supp\"\n",
   "a: &a [x, x, x, x, x, x, x, x, x]\nb: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a]\nc: &c [*b, *b, *b, *b, *b, *b, *b, *b, *b]\nd: &d [*c, *c, *c, *c, *c, *c, *c, *c, *c]\ne: &e [*d, *d, *d, *d, *d, *d, *d, *d, *d]\nf: &f [*e, *e, *e, *e, *e, *e, *e, *e, *e]\ng: &g [*f, *f, *f, *f, *f, *f, *f, *f, *f]\nh: [*g, *g, *g, *g, *g, *g, *g, *g, *g]\n"
  ],
  "both_pass": [
