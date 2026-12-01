@@ -1046,3 +1046,16 @@ def test_a_command_center_group_the_workspace_cant_see_stops_apply_and_drift_che
             deploy_run(w.kit, w.kit_tools, *argv, runner=runner, client=client, work_root=w.tmp_path / "w")
     assert "no workspace group has that name" in capsys.readouterr().out
     assert not [c for c in runner.calls if c["cmd"][:2] == ["databricks", "bundle"]] and applied_tf(runner) == []
+
+
+def test_an_apply_that_only_resumes_the_command_centers_code_checks_the_group_first(world, capsys):
+    """The resume branch deploys admin_code before any stage: the group check (in checked_values) runs before it."""
+    w = world(base_release=OLD)
+    assert w.run(runner=w.runner(fail=("admin", "run")))[0] == 1  # the code step failed: owed
+    capsys.readouterr()
+    runner = w.runner()
+    for b in ("core", "admin"):
+        runner.values["vars"][b]["command_center_group"] = "nobody-here"
+    with pytest.raises(SystemExit):
+        w.run(runner=runner, api=lambda api: setattr(api, "workspace_groups", []))
+    assert "no workspace group has that name" in capsys.readouterr().out and ran_app(runner) == []

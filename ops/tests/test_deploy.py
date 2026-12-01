@@ -2671,10 +2671,53 @@ def test_groups_that_cant_be_read_stop_the_run_by_class(kit, tools, tmp_path, ca
     assert "can't be read as cap-ci (PermissionDenied)" in out and "LEAKED-TEXT" not in out
 
 
-def test_a_name_a_filter_cant_hold_is_refused(kit, tools, tmp_path, capsys):
+@pytest.mark.parametrize("name", ['a" or "1', "\\", "   ", ""], ids=["quote", "backslash", "blank", "empty"])
+def test_a_name_a_filter_cant_hold_is_refused(kit, tools, tmp_path, capsys, name):
     with pytest.raises(SystemExit):
-        cc_run(kit, tools, tmp_path, 'a" or "1', [])
+        cc_run(kit, tools, tmp_path, name, [])
     assert "isn't a group name a filter can hold" in capsys.readouterr().out
+
+
+def test_any_error_reading_the_groups_is_refused_by_its_class(kit, tools, tmp_path, capsys):
+    with pytest.raises(SystemExit):
+        cc_run(kit, tools, tmp_path, "platform-admins", ValueError("a response that isn't JSON, LEAKED-TEXT"))
+    out = capsys.readouterr().out
+    assert "can't be read as cap-ci (ValueError)" in out and "LEAKED-TEXT" not in out
+
+
+def test_both_bundles_values_are_checked(kit, tools, tmp_path, capsys):
+    """bundle-vars gives core and admin the one shared value; the check reads both anyway, so neither can carry a group it didn't see."""
+    v = values(kit["commit"])
+    v["vars"]["admin"]["command_center_group"] = "nobody-here"  # core keeps the default
+    client = Client()
+    client.api_client.workspace_groups = []
+    with pytest.raises(SystemExit):
+        deploy_run(kit, tools, runner=Runner(v), client=client, work_root=tmp_path)
+    assert "command_center_group 'nobody-here': no workspace group has that name" in capsys.readouterr().out
+
+
+def test_a_bootstrap_checks_the_group_before_any_stage(kit, tools, tmp_path, capsys):
+    v = boot_values(kit["commit"])
+    for b in ("core", "admin"):
+        v["vars"][b]["command_center_group"] = "nobody-here"
+    client = Client()
+    client.api_client.workspace_groups = []
+    runner = Runner(v)
+    with pytest.raises(SystemExit):
+        deploy_run(kit, tools, "--mode", "bootstrap", "--stages", "core", runner=runner, client=client, work_root=tmp_path)
+    assert "no workspace group has that name" in capsys.readouterr().out
+    assert not [c for c in runner.calls if c["cmd"][:2] == ["databricks", "bundle"]] and client.workspace.writes == []
+
+
+@pytest.mark.parametrize("new, says", [
+    ({"command_center_group": " Users "}, '"users" is every workspace user'),
+    ({"bundles": {"admin": {"command_center_group": "platform-admins"}}}, "bundles.admin.command_center_group: set it once at kit.yaml's top level"),
+])
+def test_a_draft_is_refused_early_for_users_or_a_per_bundle_group(kit, new, says):
+    import cap_kit_ops.changes as changes
+
+    assert any(says in p for p in changes.check_kit_yaml({}, new))
+    assert changes.check_kit_yaml({}, {"command_center_group": "platform-admins"}) == []
 
 
 def test_core_and_admin_each_give_the_group_exactly_one_can_use_entry_and_default_to_admins():

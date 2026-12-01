@@ -1695,8 +1695,6 @@ def command_center_group_check(client, group: str | None) -> None:
     can see, the way the notebook finds admins (workspace SCIM by displayName), exactly one. core and admin name it in CAN_USE entries,
     and a deploy naming a group the workspace can't see fails partway, so a plan with one never reaches an approver. An account group
     shows here only once it's assigned to the workspace. Read as cap-ci, a workspace admin."""
-    from databricks.sdk.errors import DatabricksError
-
     if group is None or group == "admins":
         return
     if not group.strip() or '"' in group or "\\" in group:
@@ -1704,7 +1702,7 @@ def command_center_group_check(client, group: str | None) -> None:
     try:
         found = (client.api_client.do("GET", "/api/2.0/preview/scim/v2/Groups",
                                       query={"filter": f'displayName eq "{group}"', "attributes": "id,displayName"}) or {}).get("Resources") or []
-    except DatabricksError as error:  # the class only
+    except Exception as error:  # the class only, whatever it is (approval_of's rule): an error's text can carry a response body
         refuse(f"the workspace's groups can't be read as cap-ci ({type(error).__name__}), so command_center_group {group!r} can't be checked")
     found = [g for g in found if g.get("displayName") == group]
     if len(found) != 1:
@@ -1978,6 +1976,9 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
                 refuse(f"cap-deploy runs as the environment's cap-ci ({ci}, kit.yaml ci_client_id); this run's identity is {identity}")
             if host_of(host) != host_of(values["host"]):
                 refuse(f"this run's workspace is {host}, and config/{a.env}/kit.yaml's workspace_host is {values['host']}")
+            if a.mode in ("plan", "bootstrap", "apply", "drift-check"):  # before any stage, and before an apply's resume of admin_code
+                for group in dict.fromkeys(values["vars"].get(b, {}).get("command_center_group") for b in ("core", "admin")):
+                    command_center_group_check(client, group)  # core's and admin's: bundle-vars gives both the one shared value
             return values, ci
 
         # Which inputs are installed is the record's to say (PR-2b-3a-2): with an inputs_digest, the applied ones in cap_ops.inputs, never
@@ -2049,8 +2050,6 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
         if a.mode == "remove" and (target == "dev" or a.env == "dev"):
             refuse("--mode remove never runs on the kit's own dev environment (target dev): it removes an adopter's install")
         say("values", target=target, bundles={b: sorted(v) for b, v in values["vars"].items()})
-        if a.mode in ("plan", "bootstrap", "apply", "drift-check"):  # before any stage: core and admin grant it CAN_USE
-            command_center_group_check(client, values["vars"].get("core", {}).get("command_center_group"))
         if a.mode == "remove":
             if record is not None and record["environment"] != a.env:
                 refuse(f"{record_at} records environment {record['environment']}'s install, and this run is --env {a.env}: remove mode "

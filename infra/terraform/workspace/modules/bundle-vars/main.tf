@@ -166,7 +166,9 @@ locals {
     ]]),
     flatten([for b, m in local.own : [for k, why in local.reserved : "bundles.${b}.${k}: ${why}" if can(keys(m)) && contains(keys(m), k)]]),
     var.kit_commit == null || can(regex("^[0-9a-f]{40}$", var.kit_commit)) ? [] : ["kit_commit \"${var.kit_commit}\": a full 40-character commit SHA"],
-    try(lower(tostring(local.kit.command_center_group)), "") == "users" ? [
+    [for b, m in local.own : "bundles.${b}.command_center_group: set it once at kit.yaml's top level, where the users and group checks read it"
+    if can(keys(m)) && contains(keys(m), "command_center_group")],
+    try(lower(trimspace(tostring(local.kit.command_center_group))), "") == "users" ? [
     "command_center_group: \"users\" is every workspace user: it would give them all CAN_USE on cap-evals and open the command center to everyone. Name a group of the people who run the kit"] : [],
     contains(keys(try(local.declared.evals, {})), "kit_commit") && var.kit_commit == null && !local.checkout ? [
     "bundles/evals needs kit_commit: ${var.repo} has no .git (a release), so pass the release's commit to this module (-var kit_commit=<sha>), whose vars give it to the bundle as BUNDLE_VAR_kit_commit"] : [],

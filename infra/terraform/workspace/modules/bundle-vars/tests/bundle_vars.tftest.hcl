@@ -476,3 +476,45 @@ run "command_center_group_users_is_refused" {
     error_message = "users, every workspace user, is refused: ${join("; ", output.problems)}"
   }
 }
+
+run "command_center_group_users_with_spaces_or_capitals_is_refused" {
+  command = plan
+  variables {
+    config_file      = "tests/fixtures/config-empty.json"
+    kill_switch_file = "tests/fixtures/kill-switch-empty.json"
+    environment      = "prod"
+    kit_file         = "tests/fixtures/kit-prod-cc-spaced-users.yaml"
+  }
+  assert {
+    condition     = anytrue([for p in output.problems : strcontains(p, "\"users\" is every workspace user")])
+    error_message = "\" users \" is users: ${join("; ", output.problems)}"
+  }
+}
+
+run "command_center_group_users_in_capitals_is_refused" {
+  command = plan
+  variables {
+    config_file      = "tests/fixtures/config-empty.json"
+    kill_switch_file = "tests/fixtures/kill-switch-empty.json"
+    environment      = "prod"
+    kit_file         = "tests/fixtures/kit-prod-cc-upper-users.yaml"
+  }
+  assert {
+    condition     = anytrue([for p in output.problems : strcontains(p, "\"users\" is every workspace user")])
+    error_message = "USERS is users: ${join("; ", output.problems)}"
+  }
+}
+
+run "command_center_group_per_bundle_is_refused" {
+  command = plan
+  variables {
+    config_file      = "tests/fixtures/config-empty.json"
+    kill_switch_file = "tests/fixtures/kill-switch-empty.json"
+    environment      = "prod"
+    kit_file         = "tests/fixtures/kit-prod-cc-per-bundle.yaml"
+  }
+  assert {
+    condition     = anytrue([for p in output.problems : strcontains(p, "bundles.admin.command_center_group: set it once at kit.yaml's top level")])
+    error_message = "A per-bundle value would skip the top-level checks: ${join("; ", output.problems)}"
+  }
+}

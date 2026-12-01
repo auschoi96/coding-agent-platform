@@ -24,8 +24,9 @@ and `Benchmarks`). The Evals page renders the M16 7-rung verdict ladder (`Safe`,
 
 The app's service principal runs no queries and has no warehouse permission (an app resource would add it to the warehouse's
 permissions, which `bundles/core` manages). Its route exists because an app's user token can't reach the Unity Catalog APIs: `unity-catalog` isn't a valid app
-scope (M11 spike, 2026-11-11). Anyone who can open the app sees what that route returns, so only admins get `CAN_USE`
-(variable `admin_user`; workspace admins can open it anyway). To trigger benchmark intake and generation Jobs (`cap_benchmark_intake` and `cap_benchmark_generate`), the app's service principal belongs to the workspace group `cap-benchmark-runners-${var.environment}`, which holds `CAN_MANAGE_RUN` strictly on those two Jobs.
+scope (M11 spike, 2026-11-11). Anyone who can open the app sees what that route returns, so `CAN_USE` goes only to `admin_user`, to
+`kit.yaml`'s `command_center_group` (a workspace group; default `admins`) and to workspace admins, who can open it anyway. The group can open
+the command center, read and draft; starting benchmark Jobs and launches needs an approver (direct membership of `cap-approvers-<workspace_id>-<env>`). To trigger benchmark intake and generation Jobs (`cap_benchmark_intake` and `cap_benchmark_generate`), the app's service principal belongs to the workspace group `cap-benchmark-runners-${var.environment}`, which holds `CAN_MANAGE_RUN` strictly on those two Jobs.
 
 ## Change sets: plan, approve and apply (M7)
 
