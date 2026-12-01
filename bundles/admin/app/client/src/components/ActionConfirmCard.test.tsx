@@ -133,4 +133,16 @@ describe('ActionConfirmCard', () => {
     const segHtml = renderToStaticMarkup(<VisibleUnicodeText text={sneaky} />);
     expect(segHtml).toContain('&lt;U+200B&gt;');
   });
+
+  it('escapes all Default_Ignorable_Code_Point chars (CGJ U+034F, VS16 U+FE0F, U+E0100, Hangul fillers U+3164/U+FFA0) visibly in red', () => {
+    const ignorable = `a\u034fb\ufe0fc\u{e0100}d\u3164e\uffa0f`;
+    const html = renderToStaticMarkup(<VisibleUnicodeText text={ignorable} />);
+    expect(html).toContain('data-invisible-unicode="true"');
+    expect(html).toContain('text-red-600');
+    expect(html).toContain('&lt;U+034F&gt;');
+    expect(html).toContain('&lt;U+FE0F&gt;');
+    expect(html).toContain('&lt;U+E0100&gt;');
+    expect(html).toContain('&lt;U+3164&gt;');
+    expect(html).toContain('&lt;U+FFA0&gt;');
+  });
 });

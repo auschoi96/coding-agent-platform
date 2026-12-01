@@ -98,14 +98,16 @@ export interface UnicodeSegment {
   codePointHex?: string;
 }
 
+const DEFAULT_IGNORABLE_RE = /^\p{Default_Ignorable_Code_Point}$/u;
 const FORMAT_CF_RE = /^\p{Cf}$/u;
 const PRIVATE_USE_CO_RE = /^\p{Co}$/u;
 
 export function isInvisibleOrPrivateUnicode(codePoint: number): boolean {
-  // Tag block U+E0000..U+E007F
+  // Tag block U+E0000..U+E007F plus all Default_Ignorable_Code_Point (CGJ U+034F, VS16 U+FE0F,
+  // variation selectors U+E0100..U+E01EF, Hangul fillers U+3164/U+FFA0, Cf) and Private-Use (Co).
   if (codePoint >= 0xe0000 && codePoint <= 0xe007f) return true;
   const ch = String.fromCodePoint(codePoint);
-  return FORMAT_CF_RE.test(ch) || PRIVATE_USE_CO_RE.test(ch);
+  return DEFAULT_IGNORABLE_RE.test(ch) || FORMAT_CF_RE.test(ch) || PRIVATE_USE_CO_RE.test(ch);
 }
 
 export function formatCodePointTag(codePoint: number): string {
