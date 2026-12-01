@@ -883,7 +883,9 @@ export async function prepareAddModelServiceDraft(opts: {
     touchesAccess: evaluated.touchesAccess,
     kitYamlHasComments:
       snapshot.kitYamlHasComments &&
-      (evaluated.payload.add_to_extra_model_services || Boolean(evaluated.payload.model_label)),
+      (evaluated.payload.add_to_extra_model_services ||
+        Boolean(evaluated.payload.model_label) ||
+        Boolean(evaluated.payload.pilot_principals?.length)),
     warnings: evaluated.warnings,
     baseRelease: snapshot.baseRelease,
     installedDigest: snapshot.installedDigest,
@@ -3140,6 +3142,9 @@ export function registerDraftRoutes(
             service_name: body.serviceName,
             primary_model: body.primaryModel,
             ...(body.fallbackModel !== undefined ? { fallback_model: body.fallbackModel } : {}),
+            ...(body.acknowledgedFallbackCompatibility !== undefined
+              ? { acknowledged_fallback_compatibility: body.acknowledgedFallbackCompatibility }
+              : {}),
             ...(body.comment !== undefined ? { comment: body.comment } : {}),
             ...(body.addToExtraModelServices !== undefined
               ? { add_to_extra_model_services: body.addToExtraModelServices }
@@ -3147,6 +3152,7 @@ export function registerDraftRoutes(
             ...(body.addToClaudeModels !== undefined ? { add_to_claude_models: body.addToClaudeModels } : {}),
             ...(body.addToCodexModels !== undefined ? { add_to_codex_models: body.addToCodexModels } : {}),
             ...(body.modelLabel !== undefined ? { model_label: body.modelLabel } : {}),
+            ...(body.pilotPrincipals !== undefined ? { pilot_principals: body.pilotPrincipals } : {}),
           },
           note: body.note,
         });

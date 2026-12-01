@@ -131,15 +131,157 @@ def test_refuses_external_provider_and_permissions_and_var_injection(model_servi
     }
     assert any("external" in p.lower() for p in model_services_overlay.check_overlay(ext_doc, ENV))
 
-    # 2. permissions key refused (must be grants)
+    # 2. permissions / grants keys forbidden (access comes strictly from Terraform)
     perm_doc = yaml.safe_load(yaml.safe_dump(base_doc))
     perm_doc["targets"]["kit"]["resources"]["model_services"]["coding_opus"]["permissions"] = []
-    assert any("permissions" in p for p in model_services_overlay.check_overlay(perm_doc, ENV))
+    assert any("permissions" in p and "forbidden" in p for p in model_services_overlay.check_overlay(perm_doc, ENV))
 
     # 3. Arbitrary ${var.secret_token} injection refused
     var_doc = yaml.safe_load(yaml.safe_dump(base_doc))
     var_doc["targets"]["kit"]["resources"]["model_services"]["coding_opus"]["comment"] = "leak ${var.secret_token}"
     assert any("disallowed variable" in p for p in model_services_overlay.check_overlay(var_doc, ENV))
+
+
+def test_release_never_ships_non_dev_model_services_overlay() -> None:
+    """Location pin: repo/release never ships model_services_<env>.yml (only model_services_dev.yml for dev)."""
+    shipped = sorted(p.name for p in (REPO / "bundles" / "core" / "resources").glob("model_services_*.yml"))
+    assert shipped == ["model_services_dev.yml"]
+
+
+def test_base_services_pinned_against_model_services_yml(model_services_overlay) -> None:
+    """Pin BASE_SERVICES directly against bundles/core/resources/model_services.yml's actual keys."""
+    base_doc = yaml.safe_load((REPO / "bundles" / "core" / "resources" / "model_services.yml").read_text())
+    actual_keys = frozenset(base_doc["resources"]["model_services"].keys())
+    assert model_services_overlay.BASE_SERVICES == actual_keys
+
+
+def test_refuses_grants_and_non_prevent_destroy_lifecycle(changes, model_services_overlay) -> None:
+    """Blocking #1: grants are forbidden everywhere; lifecycle is restricted strictly to prevent_destroy: true."""
+    rendered = model_services_overlay.render_model_services_overlay(
+        ENV,
+        {"coding_opus": {"primary_model": "system.ai.databricks-claude-opus-5-5"}},
+    )
+    overlay_path = f"bundles/core/resources/model_services_{ENV}.yml"
+
+    grants_doc = yaml.safe_load(rendered)
+    grants_doc["targets"]["kit"]["resources"]["model_services"]["coding_opus"]["grants"] = [
+        {"principal": "account users", "privileges": ["EXECUTE", "MANAGE"]}
+    ]
+    assert any("grants" in p and "forbidden" in p for p in model_services_overlay.check_overlay(grants_doc, ENV))
+    grants_yml = yaml.safe_dump(grants_doc, sort_keys=False)
+    problems = changes.check_inputs({**_base_inputs(), overlay_path: ("100644", grants_yml.encode("utf-8"))}, ENV, set(), yaml.safe_load)
+    assert any("grants" in p and "forbidden" in p for p in problems)
+
+    for bad_lc in (
+        {"create_before_destroy": True},
+        {"prevent_destroy": False},
+        {"prevent_destroy": True, "ignore_changes": ["comment"]},
+    ):
+        lc_doc = yaml.safe_load(rendered)
+        lc_doc["targets"]["kit"]["resources"]["model_services"]["coding_opus"]["lifecycle"] = bad_lc
+        assert any("lifecycle" in p for p in model_services_overlay.check_overlay(lc_doc, ENV))
+        lc_yml = yaml.safe_dump(lc_doc, sort_keys=False)
+        lc_probs = changes.check_inputs({**_base_inputs(), overlay_path: ("100644", lc_yml.encode("utf-8"))}, ENV, set(), yaml.safe_load)
+        assert any("lifecycle" in p for p in lc_probs)
+
+    ok_lc_doc = yaml.safe_load(rendered)
+    ok_lc_doc["targets"]["kit"]["resources"]["model_services"]["coding_opus"]["lifecycle"] = {"prevent_destroy": True}
+    assert model_services_overlay.check_overlay(ok_lc_doc, ENV) == []
+
+
+def test_explicit_co_owner_items_e7_e8_e10_e11_e13_e15_e16(changes, model_services_overlay) -> None:
+    """Explicitly test E7, E8, E10, E11, E13, E15, E16."""
+    rendered = model_services_overlay.render_model_services_overlay(
+        ENV,
+        {"coding_opus": {"primary_model": "system.ai.databricks-claude-opus-5-5"}},
+    )
+    overlay_path = f"bundles/core/resources/model_services_{ENV}.yml"
+
+    # E7: destination_type must be DESTINATION_TYPE_PAY_PER_TOKEN_FOUNDATION_MODEL
+    e7_doc = yaml.safe_load(rendered)
+    e7_doc["targets"]["kit"]["resources"]["model_services"]["coding_opus"]["config"]["routing"]["destinations"][0][
+        "destination_type"
+    ] = "DESTINATION_TYPE_CUSTOM_MODEL"
+    assert any("destination_type" in p for p in model_services_overlay.check_overlay(e7_doc, ENV))
+
+    # E8: system.ai model regex (refuse outside models/system.ai.* or bad chars)
+    for bad_model in ("models/openai/gpt-5", "models/system.ai.bad model!", "system.ai.databricks-claude-opus-5-5"):
+        e8_doc = yaml.safe_load(rendered)
+        e8_doc["targets"]["kit"]["resources"]["model_services"]["coding_opus"]["config"]["routing"]["destinations"][0][
+            "pay_per_token_config"
+        ]["model"] = bad_model
+        assert any("pay_per_token_config.model" in p for p in model_services_overlay.check_overlay(e8_doc, ENV))
+
+    # E10: model_service_id must equal YAML key
+    e10_doc = yaml.safe_load(rendered)
+    e10_doc["targets"]["kit"]["resources"]["model_services"]["coding_opus"]["model_service_id"] = "other_name"
+    assert any("model_service_id" in p for p in model_services_overlay.check_overlay(e10_doc, ENV))
+
+    # E11: rate-limit key allowlist
+    e11_doc = yaml.safe_load(rendered)
+    e11_doc["targets"]["kit"]["resources"]["model_services"]["coding_opus"]["config"]["rate_limits"][0]["key"] = (
+        "RATE_LIMIT_KEY_ENDPOINT"
+    )
+    assert any("allowlisted rate limit key" in p for p in model_services_overlay.check_overlay(e11_doc, ENV))
+
+    # E13: check_inputs calls check_overlay (deploy-time enforcement)
+    e13_yml = yaml.safe_dump(e10_doc, sort_keys=False)
+    e13_probs = changes.check_inputs({**_base_inputs(), overlay_path: ("100644", e13_yml.encode("utf-8"))}, ENV, set(), yaml.safe_load)
+    assert any("model_service_id" in p for p in e13_probs)
+
+    # E15 / E16: duplicate keys in YAML & duplicate rate_limits refused
+    dup_yml = rendered + "      model_services:\n        other: \"x\"\n"
+    dup_probs = changes.check_inputs({**_base_inputs(), overlay_path: ("100644", dup_yml.encode("utf-8"))}, ENV, set(), yaml.safe_load)
+    assert any("duplicate key" in p for p in dup_probs)
+
+    e16_doc = yaml.safe_load(rendered)
+    e16_doc["targets"]["kit"]["resources"]["model_services"]["coding_opus"]["config"]["rate_limits"].append(
+        dict(e16_doc["targets"]["kit"]["resources"]["model_services"]["coding_opus"]["config"]["rate_limits"][0])
+    )
+    assert any("duplicate RATE_LIMIT_KEY_USER_DEFAULT" in p for p in model_services_overlay.check_overlay(e16_doc, ENV))
+
+
+@pytest.mark.parametrize(
+    "embed_model",
+    [
+        "system.ai.databricks-bge-large-en",
+        "system.ai.databricks-gte-large-en",
+        "system.ai.databricks-qwen3-embedding-0-6b",
+        "system.ai.my-embed-model",
+    ],
+)
+def test_refuses_embedding_models(model_services_overlay, embed_model: str) -> None:
+    with pytest.raises(ValueError, match="embedding"):
+        model_services_overlay.render_model_services_overlay(ENV, {"coding_embed": {"primary_model": embed_model}})
+    doc = yaml.safe_load(
+        model_services_overlay.render_model_services_overlay(
+            ENV, {"coding_opus": {"primary_model": "system.ai.databricks-claude-opus-5-5"}}
+        )
+    )
+    doc["targets"]["kit"]["resources"]["model_services"]["coding_opus"]["config"]["routing"]["destinations"][0][
+        "pay_per_token_config"
+    ]["model"] = f"models/{embed_model}"
+    assert any("embedding" in p for p in model_services_overlay.check_overlay(doc, ENV))
+
+
+def test_rate_limits_pinned_against_base_model_services_yml(model_services_overlay) -> None:
+    core_bundle = yaml.safe_load((REPO / "bundles" / "core" / "databricks.yml").read_text())
+    user_default = core_bundle["variables"]["user_requests_per_minute"]["default"]
+    probe_default = core_bundle["variables"]["probe_requests_per_minute"]["default"]
+    assert 1 <= user_default <= model_services_overlay.MAX_USER_REQUESTS_PER_MINUTE
+    assert 1 <= probe_default <= model_services_overlay.MAX_SP_REQUESTS_PER_MINUTE
+
+    rendered = model_services_overlay.render_model_services_overlay(
+        ENV, {"coding_opus": {"primary_model": "system.ai.databricks-claude-opus-5-5"}}
+    )
+    for bad_req in (0, -5, model_services_overlay.MAX_USER_REQUESTS_PER_MINUTE + 1):
+        doc = yaml.safe_load(rendered)
+        doc["targets"]["kit"]["resources"]["model_services"]["coding_opus"]["config"]["rate_limits"][0]["requests"] = bad_req
+        assert any("requests" in p for p in model_services_overlay.check_overlay(doc, ENV))
+    for bad_sp in (0, -1, model_services_overlay.MAX_SP_REQUESTS_PER_MINUTE + 1):
+        doc = yaml.safe_load(rendered)
+        doc["targets"]["kit"]["resources"]["model_services"]["coding_opus"]["config"]["rate_limits"][1]["requests"] = bad_sp
+        assert any("requests" in p for p in model_services_overlay.check_overlay(doc, ENV))
 
 
 def test_plain_yaml_checks_yml_in_overlay_root(changes) -> None:

@@ -785,6 +785,23 @@ def test_every_yaml_input_is_held_to_the_rule(changes):
         assert f"{path}: line 1: an anchor (&a): write the value out, quoted if it's text" in problems, (path, problems)
 
 
+def test_check_inputs_short_circuits_before_load_yaml_on_plain_yaml_failure(changes):
+    def explode(_text: str):
+        raise AssertionError("load_yaml must not be called when check_plain_yaml fails")
+
+    for path in (SUITE, f"bundles/core/resources/model_services_{ENV}.yml"):
+        tree = tree_with(**{path: b"x: &a 1\n"})
+        problems = changes.check_inputs(tree, ENV, RELEASE, explode)
+        assert any("anchor" in p for p in problems), (path, problems)
+
+
+def test_plain_yaml_refuses_duplicate_keys(changes):
+    assert any("duplicate key 'a'" in p for p in changes.check_plain_yaml("a: 1\na: 2\n"))
+    assert any("duplicate key 'x'" in p for p in changes.check_plain_yaml("top:\n  x: 1\n  x: 2\n"))
+    assert any("duplicate key 'k'" in p for p in changes.check_plain_yaml("m: {k: 1, k: 2}\n"))
+    assert changes.check_plain_yaml("items:\n  - key: a\n    val: 1\n  - key: b\n    val: 2\n") == []
+
+
 def test_the_shared_cases_agree_with_the_binding_check(changes):
     """evals/harbor/tests/fixtures/plain-yaml-cases.json, which cap_harbor/plain_yaml.py's tests read too (PR-10c): every case both
     must refuse, this scan refuses, and every plain one it passes. binding_refuses are the binding check's alone (the scan's bound)."""

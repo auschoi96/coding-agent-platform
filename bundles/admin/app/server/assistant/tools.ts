@@ -1904,17 +1904,19 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
 
   const proposeDraftAddModelService = tool(
     'propose_draft_add_model_service',
-    'Propose drafting a change set that adds a new pay-per-token system.ai.* org model service via bundles/core/resources/model_services_<env>.yml (never dev, never overrides base services) and optionally adds it to terraform.extra_model_services, model_labels, and Claude/Codex model_services.',
+    'Propose drafting a change set that adds a new pay-per-token system.ai.* org model service via bundles/core/resources/model_services_<env>.yml (never dev, never overrides base services) and optionally adds it to terraform.extra_model_services, terraform.pilot_model_service_users, model_labels, and Claude/Codex model_services (config listing defaults to false).',
     {
       changeId: z.string().min(1).max(64),
       serviceName: z.string().min(2).max(63),
       primaryModel: z.string().min(1).max(128),
       fallbackModel: z.string().max(128).optional(),
+      acknowledgedFallbackCompatibility: z.boolean().optional(),
       comment: z.string().max(500).optional(),
       addToExtraModelServices: z.boolean().optional(),
       addToClaudeModels: z.boolean().optional(),
       addToCodexModels: z.boolean().optional(),
       modelLabel: z.string().max(128).optional(),
+      pilotPrincipals: z.array(z.string().min(1).max(256)).max(100).optional(),
       note: z.string().max(500).optional(),
     },
     async (args) => {
@@ -1931,6 +1933,9 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
             service_name: args.serviceName,
             primary_model: args.primaryModel,
             ...(args.fallbackModel !== undefined ? { fallback_model: args.fallbackModel } : {}),
+            ...(args.acknowledgedFallbackCompatibility !== undefined
+              ? { acknowledged_fallback_compatibility: args.acknowledgedFallbackCompatibility }
+              : {}),
             ...(args.comment !== undefined ? { comment: args.comment } : {}),
             ...(args.addToExtraModelServices !== undefined
               ? { add_to_extra_model_services: args.addToExtraModelServices }
@@ -1938,6 +1943,7 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
             ...(args.addToClaudeModels !== undefined ? { add_to_claude_models: args.addToClaudeModels } : {}),
             ...(args.addToCodexModels !== undefined ? { add_to_codex_models: args.addToCodexModels } : {}),
             ...(args.modelLabel !== undefined ? { model_label: args.modelLabel } : {}),
+            ...(args.pilotPrincipals !== undefined ? { pilot_principals: args.pilotPrincipals } : {}),
           },
           note: args.note,
         });

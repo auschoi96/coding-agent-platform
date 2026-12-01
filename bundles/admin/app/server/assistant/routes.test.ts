@@ -1153,6 +1153,7 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
         serviceName: 'coding_opus',
         primaryModel: 'system.ai.databricks-claude-opus-5-5',
         fallbackModel: 'system.ai.databricks-claude-sonnet-5-5',
+        acknowledgedFallbackCompatibility: true,
         note: 'Add Opus 5.5',
       },
     };

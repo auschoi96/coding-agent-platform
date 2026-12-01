@@ -61,6 +61,7 @@ def walk(node, found: list[str]) -> None:
     import yaml
 
     if isinstance(node, yaml.MappingNode):
+        seen_keys: set[str] = set()
         for key, value in node.value:
             where = f"line {key.start_mark.line + 1}"
             if not isinstance(key, yaml.ScalarNode):
@@ -71,6 +72,10 @@ def walk(node, found: list[str]) -> None:
                 found.append(f"{where}: the key {key.value!r} unquoted, which PyYAML reads as {key.tag.removeprefix(TAG)} and Terraform as "
                              "text: quote it")
             else:
+                if key.value in seen_keys:
+                    found.append(f"{where}: duplicate key {key.value!r}")
+                else:
+                    seen_keys.add(key.value)
                 scalar(key, found)
             walk(value, found)
     elif isinstance(node, yaml.SequenceNode):

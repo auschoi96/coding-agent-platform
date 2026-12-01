@@ -758,6 +758,7 @@ describe('applySetHarnessModelsAndDiff (L1a parity)', () => {
         service_name: 'coding_opus_v2',
         primary_model: 'system.ai.databricks-claude-opus-5-5',
         fallback_model: 'system.ai.databricks-claude-sonnet-5-5',
+        acknowledged_fallback_compatibility: true,
         add_to_extra_model_services: true,
         add_to_claude_models: true,
       },
@@ -773,6 +774,7 @@ describe('applySetHarnessModelsAndDiff (L1a parity)', () => {
           d.path === 'enabled_agents[CODING_AGENT_CLAUDE_CODE].config.models.model_services'
       )
     ).toBe(true);
+    expect(res.warnings).toContain('Every developer gets this model.');
     expect(res.warnings.some((w) => w.includes('adaptive thinking'))).toBe(true);
     expect(res.warnings.some((w) => w.includes('installer with sudo'))).toBe(true);
 
@@ -805,6 +807,64 @@ describe('applySetHarnessModelsAndDiff (L1a parity)', () => {
     expect(() =>
       buildAddModelServiceOps(snap, { service_name: 'coding_opus', primary_model: 'openai/gpt-5' }, 'prod')
     ).toThrow(/system\.ai\./);
+  });
+
+  it('buildAddModelServiceOps supports pilot_principals, defaults config listing off, requires strict Rule #204 ack, and refuses embeddings', () => {
+    const snap = makeSnapshot();
+    const pilotRes = buildAddModelServiceOps(
+      snap,
+      {
+        service_name: 'coding_opus_v2',
+        primary_model: 'system.ai.databricks-claude-opus-5-5',
+        pilot_principals: ['austin@example.com'],
+      },
+      'prod'
+    );
+    expect(pilotRes.payload.add_to_claude_models).toBe(false);
+    expect(pilotRes.payload.add_to_codex_models).toBe(false);
+    expect(pilotRes.diffLines.some((d) => d.file === 'coding-agent-config.json')).toBe(false);
+    expect(
+      pilotRes.diffLines.some(
+        (d) => d.file === 'kit.yaml' && d.path === 'terraform.pilot_model_service_users.coding_opus_v2'
+      )
+    ).toBe(true);
+    expect(pilotRes.warnings).not.toContain('Every developer gets this model.');
+
+    expect(() =>
+      buildAddModelServiceOps(
+        snap,
+        {
+          service_name: 'coding_opus_v2',
+          primary_model: 'system.ai.databricks-claude-opus-5-5',
+          pilot_principals: ['austin@example.com'],
+          add_to_claude_models: true,
+        },
+        'prod'
+      )
+    ).toThrow(/pilot_principals cannot be combined/);
+
+    for (const badAck of [undefined, false, 'true', 1]) {
+      expect(() =>
+        buildAddModelServiceOps(
+          snap,
+          {
+            service_name: 'coding_opus_v2',
+            primary_model: 'system.ai.databricks-claude-opus-5-5',
+            fallback_model: 'system.ai.databricks-claude-sonnet-5-5',
+            ...(badAck !== undefined ? { acknowledged_fallback_compatibility: badAck } : {}),
+          },
+          'prod'
+        )
+      ).toThrow(/acknowledged_fallback_compatibility/);
+    }
+
+    expect(() =>
+      buildAddModelServiceOps(
+        snap,
+        { service_name: 'coding_embed', primary_model: 'system.ai.databricks-bge-large-en' },
+        'prod'
+      )
+    ).toThrow(/embedding/);
   });
 });
 

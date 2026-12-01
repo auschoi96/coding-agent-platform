@@ -838,6 +838,7 @@ async function invokeAllAssistantTools(tools: AssistantToolsList, setSource: (s:
       serviceName: 'coding_opus',
       primaryModel: 'system.ai.databricks-claude-opus-5-5',
       fallbackModel: 'system.ai.databricks-claude-sonnet-5-5',
+      acknowledgedFallbackCompatibility: true,
       note: 'Schema contract check',
     },
   };

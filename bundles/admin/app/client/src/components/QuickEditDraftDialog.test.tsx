@@ -179,6 +179,32 @@ describe('QuickEditDraftDialog', () => {
       fqn: 'system.ai.genie_one_mcp',
     });
     expect('editsJson' in mcpPayload).toBe(false);
+
+    const addPilotPayload = buildQuickPreviewPayload({
+      kind: 'add_model_service',
+      changeId: 'chg-add-pilot',
+      note: '',
+      service: '',
+      addPrincipalsText: '',
+      removePrincipals: [],
+      manualRemoveText: '',
+      agent: '',
+      modelServicesText: '',
+      defaultModelsText: '',
+      serviceName: 'coding_opus',
+      primaryModel: 'system.ai.databricks-claude-opus-5-5',
+      pilotPrincipalsText: 'austin@example.com',
+    });
+    expect(addPilotPayload).toEqual({
+      kind: 'add_model_service',
+      changeId: 'chg-add-pilot',
+      serviceName: 'coding_opus',
+      primaryModel: 'system.ai.databricks-claude-opus-5-5',
+      pilotPrincipals: ['austin@example.com'],
+      addToExtraModelServices: true,
+      addToClaudeModels: false,
+      addToCodexModels: false,
+    });
   });
 
   it('renders RED safety-control card for MCP kill, 3 warnings + dashed form for MCP add, and untested + tracing metastore note', () => {

@@ -313,6 +313,7 @@ def dump_plain_yaml(doc: Any) -> str:
     """Deterministically serialize `doc` as plain YAML: every str value double-quoted, ints/floats/bools plain, no aliases."""
     import yaml
 
+
     _check_finite_values(doc, "kit.yaml")
 
     class _PlainYamlDumper(yaml.SafeDumper):
@@ -619,9 +620,17 @@ def _collect_available_skills(release_paths: Iterable[str], edited_dir: Path) ->
     return found
 
 
-def _load_anchored_model_services(release_dir: Path, env: str) -> dict[str, str]:
-    """Return `{service_short_name: backing_model_name}` from verified `bundles/core/resources/model_services*.yml`."""
+def _load_anchored_model_services(
+    release_dir: Path,
+    env: str,
+    *,
+    installed_dir: Path | None = None,
+) -> dict[str, str]:
+    """Return `{service_short_name: backing_model_name}` from verified `bundles/core/resources/model_services*.yml`
+    plus any validated installed overlay `bundles/core/resources/model_services_<env>.yml`."""
     import yaml
+
+    from cap_harbor import plain_yaml
 
     res_dir = release_dir / "bundles" / "core" / "resources"
     files = sorted(
@@ -646,6 +655,28 @@ def _load_anchored_model_services(release_dir: Path, env: str) -> dict[str, str]
             for key, val in target_svcs.items():
                 if isinstance(val, dict):
                     service_defs[str(key)] = val
+
+    if installed_dir is not None and env and env != "dev":
+        overlay_rel = f"bundles/core/resources/model_services_{env}.yml"
+        overlay_path = installed_dir / overlay_rel
+        if overlay_path.is_file():
+            if overlay_path.is_symlink():
+                raise ValueError(f"{overlay_rel} must not be a symlink")
+            raw_overlay = overlay_path.read_text(encoding="utf-8")
+            rel_changes = _load_verified_changes_module(release_dir)
+            if plain_probs := rel_changes.check_plain_yaml(raw_overlay):
+                raise ValueError(f"{overlay_rel}: " + "; ".join(plain_probs))
+            if py_probs := plain_yaml.problems(raw_overlay):
+                raise ValueError(f"{overlay_rel}: " + "; ".join(py_probs))
+            overlay_doc = yaml.safe_load(raw_overlay)
+            rel_overlay = _load_verified_overlay_module(release_dir)
+            if overlay_probs := rel_overlay.check_overlay(overlay_doc, env):
+                raise ValueError(f"{overlay_rel}: " + "; ".join(overlay_probs))
+            kit_svcs = (((overlay_doc.get("targets") or {}).get("kit") or {}).get("resources") or {}).get("model_services") or {}
+            if isinstance(kit_svcs, dict):
+                for key, val in kit_svcs.items():
+                    if isinstance(val, dict):
+                        service_defs[str(key)] = val
 
     services: dict[str, str] = {}
     for key, s in service_defs.items():
@@ -781,6 +812,7 @@ def _run_promote_baseline(
     _ensure_harbor_path()
     import gate
     import yaml
+
     from cap_harbor import plain_yaml
 
     with tempfile.TemporaryDirectory(prefix="cap-promote-") as tmp:
@@ -1311,6 +1343,7 @@ def _validate_kill_switch_doc(
 def _read_plain_kit_yaml(kit_path: Path, rel_changes: types.ModuleType) -> tuple[str, dict[str, Any]]:
     _ensure_harbor_path()
     import yaml
+
     from cap_harbor import plain_yaml
 
     raw = kit_path.read_text(encoding="utf-8")
@@ -1338,6 +1371,7 @@ def _run_edit_inputs(
 ) -> dict[str, Any]:
     _ensure_harbor_path()
     import yaml
+
     from cap_harbor import plain_yaml
 
     rel_changes = _load_verified_changes_module(release)
@@ -1403,7 +1437,7 @@ def _run_edit_inputs(
         if not _strict_equal(old_trace_table, new_trace_table):
             raise ValueError("kit.yaml terraform.trace_table cannot be edited via edit_inputs (never auto-filled)")
 
-        # If extra_model_services changed, verify against anchored bundles/core and refuse cap_assistant.
+        # If extra_model_services or pilot_model_service_users changed, verify against anchored bundles/core + installed overlay and refuse cap_assistant.
         old_extra = (old_kit.get("terraform") or {}).get("extra_model_services") if isinstance(old_kit.get("terraform"), dict) else None
         new_extra = (new_kit.get("terraform") or {}).get("extra_model_services") if isinstance(new_kit.get("terraform"), dict) else None
         defined_services: dict[str, str] | None = None
@@ -1413,17 +1447,30 @@ def _run_edit_inputs(
                     raise ValueError("terraform.extra_model_services must not contain duplicate entries")
                 if "cap_assistant" in new_extra:
                     raise ValueError("cap_assistant is admin-only and cannot be added to terraform.extra_model_services")
-                defined_services = _load_anchored_model_services(release, env)
+                defined_services = _load_anchored_model_services(release, env, installed_dir=installed)
                 for svc in new_extra:
                     if svc not in defined_services:
                         raise ValueError(
                             f"terraform.extra_model_services lists {svc!r}, which is not defined in bundles/core"
                         )
 
+        old_pilot = (old_kit.get("terraform") or {}).get("pilot_model_service_users") if isinstance(old_kit.get("terraform"), dict) else None
+        new_pilot = (new_kit.get("terraform") or {}).get("pilot_model_service_users") if isinstance(new_kit.get("terraform"), dict) else None
+        if not _strict_equal(old_pilot, new_pilot) and isinstance(new_pilot, dict):
+            if defined_services is None:
+                defined_services = _load_anchored_model_services(release, env, installed_dir=installed)
+            for svc in new_pilot:
+                if svc == "cap_assistant":
+                    raise ValueError("cap_assistant is admin-only and cannot be added to terraform.pilot_model_service_users")
+                if svc not in defined_services:
+                    raise ValueError(
+                        f"terraform.pilot_model_service_users lists {svc!r}, which is not defined in bundles/core"
+                    )
+
         if ks_touched:
             assert new_ks is not None
             if defined_services is None:
-                defined_services = _load_anchored_model_services(release, env)
+                defined_services = _load_anchored_model_services(release, env, installed_dir=installed)
             rel_cac = _load_verified_coding_agent_config_module(release)
             _validate_kill_switch_doc(
                 new_ks,
@@ -1635,6 +1682,7 @@ def _run_set_harness_models(
     _ensure_harbor_path()
     import yaml
 
+
     rel_changes = _load_verified_changes_module(release)
     rel_cac = _load_verified_coding_agent_config_module(release)
     listing = (installed / "INPUTS").read_bytes() if (installed / "INPUTS").is_file() else None
@@ -1646,7 +1694,7 @@ def _run_set_harness_models(
             f"installed inputs digest mismatch: expected {installed_digest[:12]}, got {rel_changes.digest(old_tree)[:12]}"
         )
 
-    defined_services = _load_anchored_model_services(release, env)
+    defined_services = _load_anchored_model_services(release, env, installed_dir=installed)
     release_paths = rel_changes.release_paths_of(release)
 
     with tempfile.TemporaryDirectory(prefix="cap-set-harness-models-") as tmp:
@@ -2181,6 +2229,8 @@ def _parse_add_model_service_payload(edits_json: str, env: str) -> dict[str, Any
         "add_to_claude_models",
         "add_to_codex_models",
         "model_label",
+        "pilot_principals",
+        "acknowledged_fallback_compatibility",
     }
     if extra := sorted(set(raw) - allowed):
         raise ValueError(f"edits_json for add_model_service has unknown keys: {', '.join(extra)}")
@@ -2194,14 +2244,25 @@ def _parse_add_model_service_payload(edits_json: str, env: str) -> dict[str, Any
     if svc in KIT_DEFAULT_MODEL_SERVICES or svc in ADMIN_ONLY_MODEL_SERVICES:
         raise ValueError(f"cannot override base service {svc!r} (new services only)")
 
+    embedding_re = re.compile(r"(?i)(?:^|[._-])(?:bge|gte|embed|embedding|embeddings|rerank|reranker)(?:[._-]|$)")
+
     primary = raw["primary_model"]
     if not isinstance(primary, str) or not re.fullmatch(r"^system\.ai\.[a-zA-Z0-9._-]+$", primary):
         raise ValueError(f"invalid primary_model {primary!r}: must be a pay-per-token system.ai.* model")
+    if embedding_re.search(primary.removeprefix("system.ai.")):
+        raise ValueError(f"invalid primary_model {primary!r}: embedding/rerank models are not supported by coding harnesses")
 
     fallback = raw.get("fallback_model")
     if fallback is not None and fallback != "":
         if not isinstance(fallback, str) or not re.fullmatch(r"^system\.ai\.[a-zA-Z0-9._-]+$", fallback):
             raise ValueError(f"invalid fallback_model {fallback!r}: must be a pay-per-token system.ai.* model")
+        if embedding_re.search(fallback.removeprefix("system.ai.")):
+            raise ValueError(f"invalid fallback_model {fallback!r}: embedding/rerank models are not supported by coding harnesses")
+        ack = raw.get("acknowledged_fallback_compatibility")
+        if type(ack) is not bool or ack is not True:
+            raise ValueError(
+                "edits_json.acknowledged_fallback_compatibility must be boolean true when fallback_model is set (Rule #204)"
+            )
     else:
         fallback = None
 
@@ -2221,15 +2282,41 @@ def _parse_add_model_service_payload(edits_json: str, env: str) -> dict[str, Any
             raise ValueError(f"edits_json.{key} must be a boolean")
         return val
 
+    add_to_extra = _bool_opt("add_to_extra_model_services", True)
+    add_to_claude = _bool_opt("add_to_claude_models", False)
+    add_to_codex = _bool_opt("add_to_codex_models", False)
+
+    pilot_principals: list[str] = []
+    if "pilot_principals" in raw and raw["pilot_principals"] is not None:
+        pp_raw = raw["pilot_principals"]
+        if not isinstance(pp_raw, list):
+            raise ValueError("edits_json.pilot_principals must be a list of strings")
+        for idx, item in enumerate(pp_raw):
+            _check_non_blank_str(item, f"edits_json.pilot_principals[{idx}]")
+            if item not in pilot_principals:
+                pilot_principals.append(item)
+
+    if pilot_principals:
+        if add_to_claude or add_to_codex:
+            raise ValueError(
+                "pilot_principals cannot be combined with add_to_claude_models or add_to_codex_models "
+                "(Terraform refuses piloted services in coding-agent-config.json; pilot users select them by name)"
+            )
+        if not add_to_extra:
+            raise ValueError(
+                "pilot_principals requires add_to_extra_model_services=true so Terraform creates the service grants"
+            )
+
     return {
         "service_name": svc,
         "primary_model": primary,
         "fallback_model": fallback,
         "comment": comment,
-        "add_to_extra_model_services": _bool_opt("add_to_extra_model_services", True),
-        "add_to_claude_models": _bool_opt("add_to_claude_models", True),
-        "add_to_codex_models": _bool_opt("add_to_codex_models", False),
+        "add_to_extra_model_services": add_to_extra,
+        "add_to_claude_models": add_to_claude,
+        "add_to_codex_models": add_to_codex,
         "model_label": model_label,
+        "pilot_principals": pilot_principals,
     }
 
 
@@ -2247,10 +2334,12 @@ def _run_add_model_service(
 ) -> dict[str, Any]:
     import yaml
 
+    from cap_harbor import plain_yaml
+
     rel_changes = _load_verified_changes_module(release)
     rel_overlay = _load_verified_overlay_module(release)
     release_paths = rel_changes.release_paths_of(release)
-    defined_services = _load_anchored_model_services(release, env)
+    defined_services = _load_anchored_model_services(release, env, installed_dir=installed)
     listing = (installed / "INPUTS").read_bytes() if (installed / "INPUTS").is_file() else None
 
     svc_name = payload["service_name"]
@@ -2272,9 +2361,13 @@ def _run_add_model_service(
         overlay_path = edited / overlay_rel
         existing_services: dict[str, dict[str, Any]] = {}
         if overlay_path.is_file():
+            from cap_harbor import plain_yaml
+
             raw_overlay = overlay_path.read_text(encoding="utf-8")
             if plain_probs := rel_changes.check_plain_yaml(raw_overlay):
                 raise ValueError(f"{overlay_rel}: " + "; ".join(plain_probs))
+            if py_probs := plain_yaml.problems(raw_overlay):
+                raise ValueError(f"{overlay_rel}: " + "; ".join(py_probs))
             existing_doc = yaml.safe_load(raw_overlay)
             if overlay_probs := rel_overlay.check_overlay(existing_doc, env):
                 raise ValueError(f"{overlay_rel}: " + "; ".join(overlay_probs))
@@ -2318,6 +2411,18 @@ def _run_add_model_service(
             if svc_name not in extra_list:
                 extra_list.append(svc_name)
             tf_section["extra_model_services"] = extra_list
+
+        if payload["pilot_principals"]:
+            tf_section = new_kit.setdefault("terraform", {})
+            if not isinstance(tf_section, dict):
+                raise ValueError("kit.yaml terraform must be a mapping")
+            pilot_map = tf_section.get("pilot_model_service_users")
+            if pilot_map is None:
+                pilot_map = {}
+            if not isinstance(pilot_map, dict):
+                raise ValueError("kit.yaml terraform.pilot_model_service_users must be a mapping")
+            pilot_map[svc_name] = list(payload["pilot_principals"])
+            tf_section["pilot_model_service_users"] = pilot_map
 
         if payload["model_label"]:
             labels_section = new_kit.get("model_labels")
@@ -2402,6 +2507,8 @@ def _run_add_model_service(
             note=note,
         )
         warnings: list[str] = []
+        if not payload["pilot_principals"] and payload["add_to_extra_model_services"]:
+            warnings.append("Every developer gets this model.")
         if payload["fallback_model"]:
             warnings.append(rel_overlay.RULE_204_FALLBACK_WARNING)
         warnings.append(rel_overlay.GAP_71_INSTALLER_NOTICE)

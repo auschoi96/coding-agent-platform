@@ -475,6 +475,8 @@ def check_plain_yaml(text: str) -> list[str]:
         return [f"line {text.count(chr(10), 0, bad.start()) + 1}: character U+{ord(bad.group()):04X} (a control character, a byte-order "
                 "mark or a line break other than \\n), which the two parsers split or read differently: leave it out"]
     problems, quote, block, depth = [], None, None, 0  # an open quoted scalar's quote; a block scalar's key column; flow nesting
+    block_maps: list[tuple[int, set[str]]] = []  # (key_col, seen_keys) for active block mappings
+    flow_stack: list[tuple[str, set[str]]] = []  # ('{' or '[', seen_keys) for active flow collections
     for n, line in enumerate(text.split("\n"), 1):
         indent = len(line) - len(line.lstrip(" "))
         if block is not None:
@@ -487,8 +489,16 @@ def check_plain_yaml(text: str) -> list[str]:
         if quote is None and line[:3] in ("---", "...") and line[3:4] in ("", " ", "\t"):
             problems.append(f"line {n}: a document marker ({line[:3]}): one document a file, with no marker")
             continue
+        if quote is None and depth == 0 and line.strip() and not line.lstrip(" ").startswith("#"):
+            while block_maps and block_maps[-1][0] > indent:
+                block_maps.pop()
+            if line.lstrip(" ").startswith("-") and (len(line.lstrip(" ")) == 1 or line.lstrip(" ")[1] in (" ", "\t")):
+                # A sequence item starts a fresh inner mapping; pop any mapping at or deeper than the '-' item's content.
+                while block_maps and block_maps[-1][0] > indent:
+                    block_maps.pop()
         plain, tokens, j = "", [], 0
         qtext, quoted = "", None  # the quoted scalar being read; the last one closed, while only blanks follow it
+        key_start_col: int | None = None
 
         def end(key: bool = False):
             if plain.strip():
@@ -520,6 +530,8 @@ def check_plain_yaml(text: str) -> list[str]:
                 break
             at_start = not plain.strip()
             if at_start and c in "'\"":
+                if key_start_col is None:
+                    key_start_col = j
                 quote, qtext = c, ""
             elif at_start and c in "&*!":
                 what = {"&": "an anchor", "*": "an alias", "!": "a tag"}[c]
@@ -533,12 +545,18 @@ def check_plain_yaml(text: str) -> list[str]:
             elif c in "[{":
                 end()
                 plain, depth = "", depth + 1
+                key_start_col = None
+                flow_stack.append((c, set()))
             elif c in "]}":
                 end()
                 plain, depth = "", max(depth - 1, 0)
+                key_start_col = None
+                if flow_stack:
+                    flow_stack.pop()
             elif c == ",":
                 end()
                 plain = ""
+                key_start_col = None
             elif c == ":" and (line[j + 1:j + 2] in ("", " ", "\t") or depth):  # in flow, any colon ends a key: stricter than both
                 if plain.strip() == "<<":
                     problems.append(f"line {n}: a merge key (<<): write the keys out")
@@ -546,11 +564,35 @@ def check_plain_yaml(text: str) -> list[str]:
                     # Terraform merges a quoted or escaped "<<" key (it overrides the keys before it); PyYAML keeps it as text
                     problems.append(f"line {n}: a quoted key holding << or an escape (Terraform merges a quoted <<): write the key "
                                     "plainly")
+                k_name = plain.strip() if plain.strip() else (was_quoted if was_quoted is not None else "")
+                if k_name:
+                    if depth > 0:
+                        if flow_stack and flow_stack[-1][0] == "{":
+                            if k_name in flow_stack[-1][1]:
+                                problems.append(f"line {n}: duplicate key {k_name!r}")
+                            else:
+                                flow_stack[-1][1].add(k_name)
+                    elif key_start_col is not None:
+                        while block_maps and block_maps[-1][0] > key_start_col:
+                            block_maps.pop()
+                        if block_maps and block_maps[-1][0] == key_start_col:
+                            if k_name in block_maps[-1][1]:
+                                problems.append(f"line {n}: duplicate key {k_name!r}")
+                            else:
+                                block_maps[-1][1].add(k_name)
+                        else:
+                            block_maps.append((key_start_col, {k_name}))
                 end(key=True)
                 plain = ""
+                key_start_col = None
             elif c == "-" and at_start and line[j + 1:j + 2] in ("", " ", "\t"):
-                pass  # a sequence entry
+                if depth == 0:
+                    while block_maps and block_maps[-1][0] > j:
+                        block_maps.pop()
+                key_start_col = None
             else:
+                if key_start_col is None and c not in " \t":
+                    key_start_col = j
                 plain += c
             j += 1
         end()
@@ -580,7 +622,10 @@ def check_inputs(new: Tree, env: str, release_paths: set[str], load_yaml, eval_s
         parts = path.split("/")
         root = root_of(path, env)
         if root in ("config", "envs", "bundles") and (path.endswith(".yaml") or path.endswith(".yml")):
-            problems += [f"{path}: {p}" for p in check_plain_yaml(data.decode("utf-8"))]
+            plain_problems = check_plain_yaml(data.decode("utf-8"))
+            if plain_problems:
+                problems += [f"{path}: {p}" for p in plain_problems]
+                continue
         kind = _own_suite(parts[4:]) if root == "envs" else None
         if kind:
             try:

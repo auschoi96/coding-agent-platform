@@ -15,10 +15,18 @@ SYSTEM_AI_MODEL_RE = re.compile(r"^system\.ai\.[a-zA-Z0-9._-]+$")
 DABS_SYSTEM_AI_MODEL_RE = re.compile(r"^models/system\.ai\.[a-zA-Z0-9._-]+$")
 ENV_NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
 
-ALLOWED_SERVICE_KEYS = frozenset({"model_service_id", "parent", "comment", "config", "lifecycle", "grants"})
+ALLOWED_SERVICE_KEYS = frozenset({"model_service_id", "parent", "comment", "config", "lifecycle"})
 REQUIRED_SERVICE_KEYS = frozenset({"model_service_id", "parent", "config"})
 EXPECTED_PARENT = "schemas/${resources.schemas.cap_gateway.id}"
 DESTINATION_TYPE = "DESTINATION_TYPE_PAY_PER_TOKEN_FOUNDATION_MODEL"
+EMBEDDING_MODEL_RE = re.compile(r"(?i)(?:^|[._-])(?:bge|gte|embed|embedding|embeddings|rerank|reranker)(?:[._-]|$)")
+MAX_USER_REQUESTS_PER_MINUTE = 1000
+MAX_SP_REQUESTS_PER_MINUTE = 300
+
+
+def is_embedding_model(model: str) -> bool:
+    short = model.removeprefix("models/").removeprefix("system.ai.")
+    return bool(EMBEDDING_MODEL_RE.search(short))
 
 ALLOWED_DABS_VARS = frozenset({
     "resources.schemas.cap_gateway.id",
@@ -120,6 +128,10 @@ def _check_destination(dest: Any, where: str) -> list[str]:
             problems.append(
                 f"{where}.pay_per_token_config.model {model!r} must match {DABS_SYSTEM_AI_MODEL_RE.pattern}"
             )
+        elif is_embedding_model(model):
+            problems.append(
+                f"{where}.pay_per_token_config.model {model!r} is an embedding/rerank model (not supported by coding harnesses)"
+            )
     return problems
 
 
@@ -128,7 +140,7 @@ def _check_rate_limits(rate_limits: Any, where: str) -> list[str]:
         return [f"{where} must be a list with at least user default and service principal rate limits"]
     problems: list[str] = []
     has_user_default = False
-    has_sp = False
+    seen_sps: set[str] = set()
     for idx, entry in enumerate(rate_limits):
         loc = f"{where}[{idx}]"
         if not isinstance(entry, dict):
@@ -136,6 +148,9 @@ def _check_rate_limits(rate_limits: Any, where: str) -> list[str]:
             continue
         key = entry.get("key")
         if key == "RATE_LIMIT_KEY_USER_DEFAULT":
+            if has_user_default:
+                problems.append(f"{loc}: duplicate RATE_LIMIT_KEY_USER_DEFAULT entry")
+                continue
             expected_keys = {"key", "renewal_period", "requests"}
             if set(entry) != expected_keys:
                 problems.append(f"{loc} must have exact keys {sorted(expected_keys)}")
@@ -143,27 +158,35 @@ def _check_rate_limits(rate_limits: Any, where: str) -> list[str]:
             if entry.get("renewal_period") != "RATE_LIMIT_RENEWAL_PERIOD_MINUTE":
                 problems.append(f"{loc}.renewal_period must be 'RATE_LIMIT_RENEWAL_PERIOD_MINUTE'")
             req = entry.get("requests")
-            if not (req in ALLOWED_USER_REQUESTS or (type(req) is int and req > 0)):
-                problems.append(f"{loc}.requests {req!r} must be a positive integer or '${{var.user_requests_per_minute}}'")
+            if not (req in ALLOWED_USER_REQUESTS or (type(req) is int and 1 <= req <= MAX_USER_REQUESTS_PER_MINUTE)):
+                problems.append(
+                    f"{loc}.requests {req!r} must be an integer in 1..{MAX_USER_REQUESTS_PER_MINUTE} or '${{var.user_requests_per_minute}}'"
+                )
             has_user_default = True
         elif key == "RATE_LIMIT_KEY_SERVICE_PRINCIPAL":
             expected_keys = {"key", "principal", "renewal_period", "requests"}
             if set(entry) != expected_keys:
                 problems.append(f"{loc} must have exact keys {sorted(expected_keys)}")
                 continue
-            if entry.get("principal") not in ALLOWED_SP_PRINCIPALS:
-                problems.append(f"{loc}.principal {entry.get('principal')!r} must be an allowlisted SP variable")
+            principal = entry.get("principal")
+            if principal not in ALLOWED_SP_PRINCIPALS:
+                problems.append(f"{loc}.principal {principal!r} must be an allowlisted SP variable")
+            elif principal in seen_sps:
+                problems.append(f"{loc}: duplicate RATE_LIMIT_KEY_SERVICE_PRINCIPAL entry for {principal!r}")
+            else:
+                seen_sps.add(principal)
             if entry.get("renewal_period") != "RATE_LIMIT_RENEWAL_PERIOD_MINUTE":
                 problems.append(f"{loc}.renewal_period must be 'RATE_LIMIT_RENEWAL_PERIOD_MINUTE'")
             req = entry.get("requests")
-            if not (req in ALLOWED_SP_REQUESTS or (type(req) is int and req > 0)):
-                problems.append(f"{loc}.requests {req!r} must be a positive integer or '${{var.probe_requests_per_minute}}'")
-            has_sp = True
+            if not (req in ALLOWED_SP_REQUESTS or (type(req) is int and 1 <= req <= MAX_SP_REQUESTS_PER_MINUTE)):
+                problems.append(
+                    f"{loc}.requests {req!r} must be an integer in 1..{MAX_SP_REQUESTS_PER_MINUTE} or '${{var.probe_requests_per_minute}}'"
+                )
         else:
             problems.append(f"{loc}.key {key!r} is not an allowlisted rate limit key")
     if not has_user_default:
         problems.append(f"{where} is missing RATE_LIMIT_KEY_USER_DEFAULT")
-    if not has_sp:
+    if not seen_sps:
         problems.append(f"{where} is missing RATE_LIMIT_KEY_SERVICE_PRINCIPAL")
     return problems
 
@@ -201,9 +224,13 @@ def check_overlay(doc: Any, env: str) -> list[str]:
             problems.append(f"{loc} must be a mapping")
             continue
         extra_keys = sorted(set(svc_def) - ALLOWED_SERVICE_KEYS)
-        if "permissions" in extra_keys:
-            problems.append(f"{loc}: uses 'permissions', which is invalid in DABs model_services; use 'grants'")
-            extra_keys = [k for k in extra_keys if k != "permissions"]
+        for forbidden_grant_key in ("grants", "permissions"):
+            if forbidden_grant_key in extra_keys:
+                problems.append(
+                    f"{loc}: '{forbidden_grant_key}' is forbidden in model_services overlay "
+                    "(access comes strictly from Terraform model_service_users / pilot_model_service_users)"
+                )
+                extra_keys = [k for k in extra_keys if k != forbidden_grant_key]
         if extra_keys:
             problems.append(f"{loc} has unknown keys: {', '.join(extra_keys)}")
         missing_keys = sorted(REQUIRED_SERVICE_KEYS - set(svc_def))
@@ -215,10 +242,12 @@ def check_overlay(doc: Any, env: str) -> list[str]:
             problems.append(f"{loc}.model_service_id must equal {svc_key!r}")
         if "comment" in svc_def and not isinstance(svc_def["comment"], str):
             problems.append(f"{loc}.comment must be a string")
-        if "lifecycle" in svc_def and not isinstance(svc_def["lifecycle"], dict):
-            problems.append(f"{loc}.lifecycle must be a mapping")
-        if "grants" in svc_def and not isinstance(svc_def["grants"], list):
-            problems.append(f"{loc}.grants must be a list")
+        if "lifecycle" in svc_def:
+            lc = svc_def["lifecycle"]
+            if not isinstance(lc, dict):
+                problems.append(f"{loc}.lifecycle must be a mapping")
+            elif lc and (set(lc) != {"prevent_destroy"} or type(lc["prevent_destroy"]) is not bool or lc["prevent_destroy"] is not True):
+                problems.append(f"{loc}.lifecycle may only set prevent_destroy: true (or be empty)")
 
         cfg = svc_def.get("config")
         if not isinstance(cfg, dict):
@@ -373,10 +402,14 @@ def render_model_services_overlay(env: str, services: dict[str, dict[str, Any]])
         primary = spec.get("primary_model")
         if not isinstance(primary, str) or not SYSTEM_AI_MODEL_RE.fullmatch(primary):
             raise ValueError(f"{svc_key}: primary_model {primary!r} must match {SYSTEM_AI_MODEL_RE.pattern}")
+        if is_embedding_model(primary):
+            raise ValueError(f"{svc_key}: primary_model {primary!r} is an embedding/rerank model (not supported)")
         fallback = spec.get("fallback_model")
         if fallback is not None and fallback != "":
             if not isinstance(fallback, str) or not SYSTEM_AI_MODEL_RE.fullmatch(fallback):
                 raise ValueError(f"{svc_key}: fallback_model {fallback!r} must match {SYSTEM_AI_MODEL_RE.pattern}")
+            if is_embedding_model(fallback):
+                raise ValueError(f"{svc_key}: fallback_model {fallback!r} is an embedding/rerank model (not supported)")
         else:
             fallback = None
         comment = spec.get("comment")

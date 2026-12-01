@@ -189,10 +189,12 @@ export function QuickEditDraftDialog({
   const [serviceName, setServiceName] = useState('');
   const [primaryModel, setPrimaryModel] = useState('');
   const [fallbackModel, setFallbackModel] = useState('');
+  const [acknowledgedFallbackCompatibility, setAcknowledgedFallbackCompatibility] = useState(false);
   const [modelComment, setModelComment] = useState('');
   const [modelLabel, setModelLabel] = useState('');
+  const [pilotPrincipalsText, setPilotPrincipalsText] = useState('');
   const [addToExtraModelServices, setAddToExtraModelServices] = useState(true);
-  const [addToClaudeModels, setAddToClaudeModels] = useState(true);
+  const [addToClaudeModels, setAddToClaudeModels] = useState(false);
   const [addToCodexModels, setAddToCodexModels] = useState(false);
 
   const [context, setContext] = useState<QuickEditContext | null>(null);
@@ -218,10 +220,12 @@ export function QuickEditDraftDialog({
     setServiceName('');
     setPrimaryModel('');
     setFallbackModel('');
+    setAcknowledgedFallbackCompatibility(false);
     setModelComment('');
     setModelLabel('');
+    setPilotPrincipalsText('');
     setAddToExtraModelServices(true);
-    setAddToClaudeModels(true);
+    setAddToClaudeModels(false);
     setAddToCodexModels(false);
     setDefaultModelsText(
       initial.defaultModels
@@ -353,8 +357,10 @@ export function QuickEditDraftDialog({
         serviceName,
         primaryModel,
         fallbackModel,
+        acknowledgedFallbackCompatibility,
         comment: modelComment,
         modelLabel,
+        pilotPrincipalsText,
         addToExtraModelServices,
         addToClaudeModels,
         addToCodexModels,
@@ -487,13 +493,22 @@ export function QuickEditDraftDialog({
             )}
 
             {proposal.warnings &&
-              proposal.warnings.map((w) => (
-                <Alert key={w} className="border-warning/50 bg-warning/10 py-2">
-                  <AlertTriangle className="size-4 text-warning-foreground" />
-                  <AlertTitle className="text-xs font-semibold">Notice</AlertTitle>
-                  <AlertDescription className="text-[11px]">{w}</AlertDescription>
-                </Alert>
-              ))}
+              proposal.warnings.map((w) => {
+                const isEveryDev = w.includes('Every developer gets this model.');
+                return (
+                  <Alert
+                    key={w}
+                    variant={isEveryDev ? 'destructive' : 'default'}
+                    className={isEveryDev ? 'py-2' : 'border-warning/50 bg-warning/10 py-2'}
+                  >
+                    <AlertTriangle className={isEveryDev ? 'size-4' : 'size-4 text-warning-foreground'} />
+                    <AlertTitle className="text-xs font-semibold">
+                      {isEveryDev ? 'Org-wide access' : 'Notice'}
+                    </AlertTitle>
+                    <AlertDescription className="text-[11px]">{w}</AlertDescription>
+                  </Alert>
+                );
+              })}
 
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/70 bg-muted/25 px-3 py-2">
               <span className="text-foreground font-medium">{proposal.summary}</span>
@@ -935,6 +950,48 @@ export function QuickEditDraftDialog({
                     className="font-mono text-xs"
                   />
                 </div>
+                {fallbackModel.trim() !== '' && (
+                  <label className="flex items-start gap-2 rounded border border-warning/50 bg-warning/10 p-2 text-[11px]">
+                    <input
+                      id="quick-ack-fallback"
+                      type="checkbox"
+                      checked={acknowledgedFallbackCompatibility}
+                      onChange={(e) => setAcknowledgedFallbackCompatibility(e.target.checked)}
+                      className="mt-0.5"
+                    />
+                    <span>
+                      I acknowledge Rule #204: primary and fallback accept the same client parameters (including
+                      adaptive thinking).
+                    </span>
+                  </label>
+                )}
+                <div className="space-y-1.5">
+                  <Label htmlFor="quick-pilot-principals">
+                    Pilot principals (optional, comma or newline separated)
+                  </Label>
+                  <Textarea
+                    id="quick-pilot-principals"
+                    rows={2}
+                    value={pilotPrincipalsText}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setPilotPrincipalsText(val);
+                      if (val.trim()) {
+                        setAddToClaudeModels(false);
+                        setAddToCodexModels(false);
+                      }
+                    }}
+                    placeholder="austin@example.com"
+                    className="font-mono text-xs"
+                  />
+                </div>
+                {!pilotPrincipalsText.trim() && addToExtraModelServices && (
+                  <Alert variant="destructive" className="py-2">
+                    <AlertTriangle className="size-4" />
+                    <AlertTitle className="text-xs font-semibold">Org-wide access</AlertTitle>
+                    <AlertDescription className="text-[11px]">Every developer gets this model.</AlertDescription>
+                  </Alert>
+                )}
                 <div className="space-y-1.5">
                   <Label htmlFor="quick-model-comment">Comment (optional)</Label>
                   <Input
@@ -950,6 +1007,7 @@ export function QuickEditDraftDialog({
                     <input
                       type="checkbox"
                       checked={addToExtraModelServices}
+                      disabled={pilotPrincipalsText.trim() !== ''}
                       onChange={(e) => setAddToExtraModelServices(e.target.checked)}
                     />
                     <span>Add to extra_model_services</span>
@@ -957,7 +1015,8 @@ export function QuickEditDraftDialog({
                   <label className="flex items-center gap-1.5">
                     <input
                       type="checkbox"
-                      checked={addToClaudeModels}
+                      checked={pilotPrincipalsText.trim() !== '' ? false : addToClaudeModels}
+                      disabled={pilotPrincipalsText.trim() !== ''}
                       onChange={(e) => setAddToClaudeModels(e.target.checked)}
                     />
                     <span>Add to Claude Code</span>
@@ -965,7 +1024,8 @@ export function QuickEditDraftDialog({
                   <label className="flex items-center gap-1.5">
                     <input
                       type="checkbox"
-                      checked={addToCodexModels}
+                      checked={pilotPrincipalsText.trim() !== '' ? false : addToCodexModels}
+                      disabled={pilotPrincipalsText.trim() !== ''}
                       onChange={(e) => setAddToCodexModels(e.target.checked)}
                     />
                     <span>Add to Codex</span>

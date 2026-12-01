@@ -55,8 +55,10 @@ export function buildQuickPreviewPayload(opts: {
   serviceName?: string;
   primaryModel?: string;
   fallbackModel?: string;
+  acknowledgedFallbackCompatibility?: boolean;
   comment?: string;
   modelLabel?: string;
+  pilotPrincipalsText?: string;
   addToExtraModelServices?: boolean;
   addToClaudeModels?: boolean;
   addToCodexModels?: boolean;
@@ -95,12 +97,21 @@ export function buildQuickPreviewPayload(opts: {
   } else if (opts.kind === 'add_model_service') {
     payload.serviceName = (opts.serviceName ?? '').trim();
     payload.primaryModel = (opts.primaryModel ?? '').trim();
-    if (opts.fallbackModel?.trim()) payload.fallbackModel = opts.fallbackModel.trim();
+    if (opts.fallbackModel?.trim()) {
+      payload.fallbackModel = opts.fallbackModel.trim();
+      if (opts.acknowledgedFallbackCompatibility !== undefined) {
+        payload.acknowledgedFallbackCompatibility = opts.acknowledgedFallbackCompatibility;
+      }
+    }
     if (opts.comment?.trim()) payload.comment = opts.comment.trim();
     if (opts.modelLabel?.trim()) payload.modelLabel = opts.modelLabel.trim();
+    const pilotPrincipals = opts.pilotPrincipalsText ? parseListInput(opts.pilotPrincipalsText) : [];
+    if (pilotPrincipals.length > 0) {
+      payload.pilotPrincipals = pilotPrincipals;
+    }
     payload.addToExtraModelServices = opts.addToExtraModelServices ?? true;
-    payload.addToClaudeModels = opts.addToClaudeModels ?? true;
-    payload.addToCodexModels = opts.addToCodexModels ?? false;
+    payload.addToClaudeModels = pilotPrincipals.length > 0 ? false : (opts.addToClaudeModels ?? false);
+    payload.addToCodexModels = pilotPrincipals.length > 0 ? false : (opts.addToCodexModels ?? false);
   }
   return payload;
 }

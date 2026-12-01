@@ -123,6 +123,8 @@ export const OVERLAY_BASE_SERVICES: ReadonlySet<string> = new Set([
 ]);
 export const OVERLAY_SERVICE_KEY_RE = /^[a-z][a-z0-9_]{1,62}$/;
 export const SYSTEM_AI_MODEL_RE = /^system\.ai\.[a-zA-Z0-9._-]+$/;
+export const EMBEDDING_MODEL_RE = /(?:^|[._-])(?:bge|gte|embed|embedding|embeddings|rerank|reranker)(?:[._-]|$)/i;
+export const ALL_DEVELOPERS_MODEL_WARNING = 'Every developer gets this model.';
 export const RULE_204_FALLBACK_WARNING =
   'Every fallback must accept every client parameter the primary gets, including adaptive thinking — verify on system.ai before relying on it.';
 export const GAP_71_INSTALLER_NOTICE =
@@ -279,11 +281,13 @@ export interface AddModelServicePayload {
   service_name: string;
   primary_model: string;
   fallback_model?: string;
+  acknowledged_fallback_compatibility?: boolean;
   comment?: string;
   add_to_extra_model_services: boolean;
   add_to_claude_models: boolean;
   add_to_codex_models: boolean;
   model_label?: string;
+  pilot_principals?: string[];
 }
 
 export interface EvaluatedAddModelService {
@@ -3428,11 +3432,13 @@ export function validateAddModelServicePayload(
     'service_name',
     'primary_model',
     'fallback_model',
+    'acknowledged_fallback_compatibility',
     'comment',
     'add_to_extra_model_services',
     'add_to_claude_models',
     'add_to_codex_models',
     'model_label',
+    'pilot_principals',
   ]);
   const extra = presentKeys.filter((k) => !allowed.has(k)).sort();
   if (extra.length > 0) {
@@ -3460,15 +3466,32 @@ export function validateAddModelServicePayload(
       `invalid primary_model ${JSON.stringify(primaryModel)}: must be a pay-per-token system.ai.* model`
     );
   }
+  if (EMBEDDING_MODEL_RE.test(primaryModel.replace(/^system\.ai\./, ''))) {
+    throw new InputEditError(
+      `invalid primary_model ${JSON.stringify(primaryModel)}: embedding/rerank models are not supported by coding harnesses`
+    );
+  }
 
   let fallbackModel: string | undefined = undefined;
+  let acknowledgedFallback = false;
   if (raw.fallback_model !== undefined && raw.fallback_model !== null && raw.fallback_model !== '') {
     if (typeof raw.fallback_model !== 'string' || !SYSTEM_AI_MODEL_RE.test(raw.fallback_model)) {
       throw new InputEditError(
         `invalid fallback_model ${JSON.stringify(raw.fallback_model)}: must be a pay-per-token system.ai.* model`
       );
     }
+    if (EMBEDDING_MODEL_RE.test(raw.fallback_model.replace(/^system\.ai\./, ''))) {
+      throw new InputEditError(
+        `invalid fallback_model ${JSON.stringify(raw.fallback_model)}: embedding/rerank models are not supported by coding harnesses`
+      );
+    }
+    if (raw.acknowledged_fallback_compatibility !== true) {
+      throw new InputEditError(
+        'edits_json.acknowledged_fallback_compatibility must be boolean true when fallback_model is set (Rule #204)'
+      );
+    }
     fallbackModel = raw.fallback_model;
+    acknowledgedFallback = true;
   }
 
   let comment: string | undefined = undefined;
@@ -3493,15 +3516,49 @@ export function validateAddModelServicePayload(
     return val;
   };
 
+  const addToExtra = boolOpt('add_to_extra_model_services', true);
+  const addToClaude = boolOpt('add_to_claude_models', false);
+  const addToCodex = boolOpt('add_to_codex_models', false);
+
+  const pilotPrincipals: string[] = [];
+  if (raw.pilot_principals !== undefined && raw.pilot_principals !== null) {
+    if (!Array.isArray(raw.pilot_principals)) {
+      throw new InputEditError('edits_json.pilot_principals must be a list of strings');
+    }
+    for (let i = 0; i < raw.pilot_principals.length; i += 1) {
+      const principal = checkNonBlankStr(raw.pilot_principals[i], `edits_json.pilot_principals[${i}]`);
+      if (!pilotPrincipals.includes(principal)) {
+        pilotPrincipals.push(principal);
+      }
+    }
+  }
+
+  if (pilotPrincipals.length > 0) {
+    if (addToClaude || addToCodex) {
+      throw new InputEditError(
+        'pilot_principals cannot be combined with add_to_claude_models or add_to_codex_models ' +
+          '(Terraform refuses piloted services in coding-agent-config.json; pilot users select them by name)'
+      );
+    }
+    if (!addToExtra) {
+      throw new InputEditError(
+        'pilot_principals requires add_to_extra_model_services=true so Terraform creates the service grants'
+      );
+    }
+  }
+
   const payload: AddModelServicePayload = {
     service_name: serviceName,
     primary_model: primaryModel,
-    ...(fallbackModel !== undefined ? { fallback_model: fallbackModel } : {}),
+    ...(fallbackModel !== undefined
+      ? { fallback_model: fallbackModel, acknowledged_fallback_compatibility: acknowledgedFallback }
+      : {}),
     ...(comment !== undefined ? { comment } : {}),
-    add_to_extra_model_services: boolOpt('add_to_extra_model_services', true),
-    add_to_claude_models: boolOpt('add_to_claude_models', true),
-    add_to_codex_models: boolOpt('add_to_codex_models', false),
+    add_to_extra_model_services: addToExtra,
+    add_to_claude_models: addToClaude,
+    add_to_codex_models: addToCodex,
     ...(modelLabel !== undefined ? { model_label: modelLabel } : {}),
+    ...(pilotPrincipals.length > 0 ? { pilot_principals: pilotPrincipals } : {}),
   };
 
   const editsJson = JSON.stringify(payload);
@@ -3566,6 +3623,19 @@ export function buildAddModelServiceOps(
     });
   }
 
+  if (payload.pilot_principals && payload.pilot_principals.length > 0) {
+    touchesAccess = true;
+    const existingPilot = isPlainObject(tf.pilot_model_service_users) ? tf.pilot_model_service_users : {};
+    diffLines.push({
+      file: 'kit.yaml',
+      path: `terraform.pilot_model_service_users.${payload.service_name}`,
+      op: 'set',
+      oldValue: existingPilot[payload.service_name] ?? null,
+      newValue: payload.pilot_principals,
+      accessImpact: true,
+    });
+  }
+
   if (payload.model_label) {
     const existingLabels = isPlainObject(snapshot.kitDoc.model_labels) ? snapshot.kitDoc.model_labels : {};
     diffLines.push({
@@ -3616,6 +3686,9 @@ export function buildAddModelServiceOps(
   }
 
   const warnings: string[] = [];
+  if ((!payload.pilot_principals || payload.pilot_principals.length === 0) && payload.add_to_extra_model_services) {
+    warnings.push(ALL_DEVELOPERS_MODEL_WARNING);
+  }
   if (payload.fallback_model) {
     warnings.push(RULE_204_FALLBACK_WARNING);
   }
