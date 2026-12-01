@@ -396,6 +396,10 @@ class Workspace:
             self.deploy_jobs[body["job_id"]]["settings"] = {**json.loads(json.dumps(body["new_settings"])), "format": "MULTI_TASK"}
             self.writes.append(("job reset", body["job_id"]))
             return {}
+        if path == "/api/2.2/jobs/update":  # remove's pause of the nightly drift check: new_settings' top-level fields replace the Job's
+            self.deploy_jobs[body["job_id"]]["settings"].update(json.loads(json.dumps(body["new_settings"])))
+            self.writes.append(("job update", body["job_id"]))
+            return {}
         if path == "/api/2.2/jobs/runs/list":
             if query.get("active_only") != "true":  # every run, newest first (PR-4b-4's "the Job's latest run")
                 return {"runs": [{"run_id": i} for i in sorted(self.job_runs, reverse=True)][:int(query.get("limit", 25))]}
@@ -2619,9 +2623,11 @@ def test_install_makes_the_deploy_job_from_the_stored_release(ws, kit):
         "--mode", "{{job.parameters.mode}}", "--dry-run={{job.parameters.dry_run}}", "--discard-history={{job.parameters.discard_history}}",
         "--job-run", "{{job.run_id}}", "--config", f"{releases}/config/prod", "--change-id={{job.parameters.change}}",
         "--plan-run={{job.parameters.plan_run}}", "--approvers-group", next(iter(ws.account_groups))]}
-    # PR-2a-7: Job parameters pick the mode, bootstrap by default, so a run-now never overrides the argv cap-deploy checks. PR-2b-3b adds
+    # PR-2a-7: Job parameters pick the mode (drift-check by default), so a run-now never overrides the argv cap-deploy checks. PR-2b-3b adds
     # the change and the plan run (empty by default), and binds the approvers group as a literal, which a run-now can't swap.
-    assert settings["parameters"] == [{"name": "mode", "default": "bootstrap"}, {"name": "dry_run", "default": "false"},
+    # The nightly drift check: shipped paused at 03:30 UTC, and the mode's default is drift-check, since a scheduled run takes the defaults
+    assert settings["schedule"] == {"quartz_cron_expression": "0 30 3 * * ?", "timezone_id": "UTC", "pause_status": "PAUSED"}
+    assert settings["parameters"] == [{"name": "mode", "default": "drift-check"}, {"name": "dry_run", "default": "false"},
                                       {"name": "discard_history", "default": "false"}, {"name": "change", "default": ""},
                                       {"name": "plan_run", "default": ""}]
     assert wheel == f"cap_kit_ops-0.1.0+{kit['commit'][:12]}-py3-none-any.whl"
@@ -3196,6 +3202,70 @@ RECORD = "/.cap-deploy/install.json"
 def test_install_starts_its_run_as_a_bootstrap_explicitly(ws, kit):
     installed_job(ws, kit)
     assert ws.run_now_params == [bootstrap.BOOTSTRAP_RUN]
+
+
+# ---- the nightly drift check: the Job's schedule, shipped paused, and its mode default ----
+
+def test_a_reset_keeps_the_admins_choice_for_the_nightly_check(ws, kit):
+    installed_job(ws, kit)
+    ws.deploy_jobs[1000]["settings"]["schedule"]["pause_status"] = "UNPAUSED"  # resumed on the Job's page
+    out, results = run(ws, mode="install", release=kit["anchor"], source=notebook(kit), confirm="yes", warehouse="wh1",
+                       trace_table=INSTALL_TRACE)
+    assert ws.deploy_jobs[1000]["settings"]["schedule"]["pause_status"] == "UNPAUSED"
+    assert "nightly drift check is on, daily at 03:30 UTC" in next(r["detail"] for r in out["rows"] if r["step"] == "deploy job")
+
+
+def test_a_job_from_before_the_check_gets_it_paused(ws, kit):
+    installed_job(ws, kit)
+    del ws.deploy_jobs[1000]["settings"]["schedule"]  # a Job an earlier release made
+    out, _ = run(ws, mode="install", release=kit["anchor"], source=notebook(kit), confirm="yes", warehouse="wh1", trace_table=INSTALL_TRACE)
+    assert ws.deploy_jobs[1000]["settings"]["schedule"]["pause_status"] == "PAUSED"
+    assert "nightly drift check is off (paused)" in next(r["detail"] for r in out["rows"] if r["step"] == "deploy job")
+
+
+def test_install_queues_behind_a_drift_check_instead_of_watching_it(ws, kit):
+    """A drift check only plans: install must start its own bootstrap run (which queues behind it), never take the check for itself."""
+    installed_job(ws, kit)
+    params = [{"name": "mode", "default": "drift-check"}]  # a scheduled run takes the defaults
+    ws.active_runs = [{"run_id": 4000, "job_id": 1000, "start_time": 1, "status": {"state": "RUNNING"}, "job_parameters": params}]
+    before = len(ws.run_now_params)
+    out, results = run(ws, mode="install", release=kit["anchor"], source=notebook(kit), warehouse="wh1", trace_table=INSTALL_TRACE)
+    assert ws.run_now_params[before:] == [bootstrap.BOOTSTRAP_RUN] and out["deploy_run"] != 4000
+    assert any(r["step"] == "deploy run" and "nightly drift check" in r["detail"] for r in out["rows"])
+
+
+def test_the_removal_pauses_the_nightly_check_before_its_run(ws, kit):
+    installed_for_removal(ws, kit)
+    ws.deploy_jobs[1000]["settings"]["schedule"]["pause_status"] = "UNPAUSED"
+    out, _ = remove_run(ws, kit)
+    assert ws.deploy_jobs[1000]["settings"]["schedule"]["pause_status"] == "UNPAUSED"  # a dry run removes nothing, and pauses nothing
+    out, results = remove_run(ws, kit, the_word(out))
+    assert ws.deploy_jobs[1000]["settings"]["schedule"]["pause_status"] == "PAUSED" and results["nightly check"] == "DONE"
+    writes = [w[0] for w in ws.writes]
+    assert writes.index("job update") < len(writes) - 1 - writes[::-1].index("run now")  # paused before the removal's run
+
+
+def test_every_run_the_notebook_starts_names_its_mode():
+    """The Job's mode defaults to drift-check (the schedule's), so a run started without a mode would only plan: every start_run passes
+    one of these, and each names a mode that isn't drift-check."""
+    import inspect
+
+    source = inspect.getsource(bootstrap)
+    calls = re.findall(r"start_run\(client, job_id, ([^,]+),", source)
+    allowed = {"BOOTSTRAP_RUN", "REMOVE_GO", "REMOVE_DRY", "plan_run_params(change_id)", "apply_run_params(change_id", "dict(TABLE_RUN)"}
+    assert calls and {c.strip() for c in calls} <= allowed, calls
+    for params in (bootstrap.BOOTSTRAP_RUN, bootstrap.REMOVE_GO, bootstrap.REMOVE_DRY, bootstrap.plan_run_params("c"),
+                   bootstrap.apply_run_params("c", "1"), bootstrap.TABLE_RUN):
+        assert params.get("mode") in ("bootstrap", "remove", "plan", "apply", "approvals-table"), params
+
+
+def test_no_doc_starts_cap_deploy_without_a_mode():
+    """The docs' and the kit-admin skill's commands: a run-now of cap-deploy-<env> must name its mode, or it runs the drift check."""
+    paths = [REPO / "README.md", *sorted((REPO / "docs").glob("*.md")), *sorted((REPO / ".agents/skills/kit-admin").glob("*.md"))]
+    for path in paths:
+        for n, line in enumerate(path.read_text().splitlines(), 1):
+            if "cap-deploy" in line and "run-now" in line:
+                assert '"mode"' in line or "mode:" in line, f"{path.name}:{n}: a run-now of cap-deploy without a mode"
 
 
 def test_remove_runs_a_dry_run_first_and_gives_a_word_naming_it(ws, kit):

@@ -2403,6 +2403,18 @@ def test_a_removal_names_a_run_queued_while_it_ran(kit, tools, tmp_path, capsys)
     assert refused is None and rc == 0 and step["runs"] == [6161] and "bootstrap afresh" in step["reason"]
 
 
+def test_a_drift_check_queued_while_a_removal_ran_isnt_named_as_a_bootstrap(kit, tools, tmp_path, capsys):
+    """The Job's default mode is drift-check (its schedule's): a queued one only plans, so the removal doesn't warn it will install."""
+    args = ["--env", "prod", "--mode", "remove", "--discard-history", "--config", "CFG"]
+    check = [{"name": "mode", "default": "drift-check"}]
+    rc, _, _, refused = write_run(kit, tools, tmp_path, args, lambda j, c: j.active.extend(
+        [[{"run_id": RUN, "status": {"state": "RUNNING"}}, {"run_id": 6161, "status": {"state": "QUEUED"}, "job_parameters": check},
+          {"run_id": 6262, "status": {"state": "QUEUED"}}]]))  # 6262's parameters aren't listed: runs/get has none, so it's named
+    out = capsys.readouterr().out
+    step = next(json.loads(line) for line in out.splitlines() if line.startswith('{"step": "queued_after"'))
+    assert refused is None and rc == 0 and step["runs"] == [6262]
+
+
 def test_a_failed_read_after_a_removal_is_reported_and_the_removal_stands(kit, tools, tmp_path, capsys):
     args = ["--env", "prod", "--mode", "remove", "--discard-history", "--config", "CFG"]
 
@@ -2455,7 +2467,7 @@ def ci_rows(client) -> list[tuple]:
 
 def ci_shared(client) -> dict:
     [body] = client.api_client.statements
-    return {x["name"]: x["value"] for x in body["parameters"] if x["name"] in ("tbl", "run", "ref", "sha", "url")}
+    return {x["name"]: x["value"] for x in body["parameters"] if x["name"] in ("tbl", "run", "ref", "sha", "url", "wf", "ev")}
 
 
 def test_a_bootstrap_writes_one_row_per_stage_in_one_statement_with_each_stages_plan_counts(kit, tools, tmp_path, capsys):
@@ -2465,12 +2477,12 @@ def test_a_bootstrap_writes_one_row_per_stage_in_one_statement_with_each_stages_
     assert ci_rows(client) == [("core", "success", "2", "0", "0"), ("admin", "success", "2", "0", "0"), ("terraform", "success", "3", "0", "0"),
                                ("telemetry", "success", "2", "0", "0"), ("evals", "success", "3", "0", "0")]
     assert ci_shared(client) == {"tbl": "`c`.cap_obs.ci_runs", "run": str(RUN), "ref": f"release {kit['anchor'][:12]}", "sha": kit["commit"],
-                                 "url": f"{HOST}/jobs/{JOB}/runs/{RUN}"}
+                                 "url": f"{HOST}/jobs/{JOB}/runs/{RUN}", "wf": "cap-deploy", "ev": "workflow_dispatch"}
     [body] = client.api_client.statements
     assert body["warehouse_id"] == "wh1" and {x["type"] for x in body["parameters"]} == {"STRING"}
     assert body["statement"].startswith(
         "INSERT INTO IDENTIFIER(:tbl) (recorded_at, workflow, job, run_id, run_attempt, event, ref, commit_sha, conclusion, plan_add, "
-        "plan_change, plan_delete, url) SELECT current_timestamp(), 'cap-deploy', :job0, :run, 1, 'workflow_dispatch', :ref, :sha, :con0, ")
+        "plan_change, plan_delete, url) SELECT current_timestamp(), :wf, :job0, :run, 1, :ev, :ref, :sha, :con0, ")
     assert body["statement"].count("UNION ALL") == 4 and len(client.api_client.statements) == 1
     [said] = steps(capsys.readouterr().out, "ci_run")
     assert said["ok"] is True and said["written"] is True and said["rows"] == 5 and said["stages"] == STAGE_NAMES
@@ -2530,7 +2542,7 @@ def test_a_row_holds_the_stage_and_its_conclusion_never_error_text_a_token_or_a_
     assert not any(token in sent for token in [*client.minted, *runner.credentials])
     values_ = {x["name"]: x["value"] for x in body["parameters"]}
     allowed = {f"job{n}" for n in range(4)} | {f"con{n}" for n in range(4)} | {f"{k}{n}" for k in ("add", "change", "del") for n in range(4)}
-    assert set(values_) == allowed | {"tbl", "run", "ref", "sha", "url"}  # nothing else, the Job's parameters included
+    assert set(values_) == allowed | {"tbl", "run", "ref", "sha", "url", "wf", "ev"}  # nothing else, the Job's parameters included
     assert {v for k, v in values_.items() if k.startswith(("job", "con"))} <= {*STAGE_NAMES, "success", "failure"}
     assert all(re.fullmatch(r"\d*", v) for k, v in values_.items() if k.startswith(("add", "change", "del")))
 
@@ -2566,7 +2578,7 @@ def test_without_a_kit_warehouse_the_rows_are_skipped_and_the_run_goes_on(kit, t
 
 
 def test_a_plan_a_removal_and_a_run_that_started_no_stage_write_no_rows(kit, tools, tmp_path):
-    assert kit["deploy"].CI_RUN_MODES == ("bootstrap", "apply")
+    assert kit["deploy"].CI_RUN_MODES == ("bootstrap", "apply", "drift-check")  # drift-check: test_deploy_apply.py's drift tests
     v = admin_values(kit["commit"])
     v["warehouse"] = "wh1"
     _, _, client = deploy_run(kit, tools, "--mode", "plan", runner=Runner(v), work_root=tmp_path)

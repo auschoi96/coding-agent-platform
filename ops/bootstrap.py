@@ -177,6 +177,9 @@ RECOVERY_WIDGETS = ("account", "adopt", "change", "plan_run")  # the recovery no
 # is now the app's: kit.yaml's model_service_users, by a config change set, with the admin as the first render's default).
 LEGACY_WIDGETS = ("account", "adopt", "developers", "change", "plan_run")
 SDK_PIN = "databricks-sdk==0.168.0"  # the %pip cell's, which cap-deploy's Job installs too (a test keeps them equal)
+# The nightly drift check (cap-deploy's drift-check mode): the Job's schedule, shipped paused. Resuming it is the admin's choice, on the
+# Job's page (Schedules & Triggers) or with jobs update; every reset here keeps that choice, and a removal pauses it.
+DRIFT_CRON = "0 30 3 * * ?"  # 03:30 UTC daily
 DEPLOY_JOB_TIMEOUT = 3600  # s, queue time included: each stage's first deploy took at most 255 s on the scratch workspace (PR-4b-1)
 WATCH_MARGIN = 900  # s the watch outlasts the Job's own timeout, so a run the Job times out is seen to end
 SHOWN_CHANGES = 5  # a step's change keys shown, the rest counted
@@ -1628,14 +1631,18 @@ def intake(client, me, write: bool, widgets: dict, volumes: Path, own_source, to
                               result.get("trial_secret"), rows)
 
 
-def deploy_job(catalog: str, anchor: str, env: str, ci_app: str, zip_name: str, wheel_name: str, approvers: str) -> dict:
+def deploy_job(catalog: str, anchor: str, env: str, ci_app: str, zip_name: str, wheel_name: str, approvers: str,
+               pause_status: str) -> dict:
     """The cap-deploy Job's settings (Jobs API 2.2), from the stored release: cap-deploy's wheel from releases/<anchor>/ on serverless
     environment 4 (Python 3.12, which the wheel needs), run as cap-ci in bootstrap mode with the environment's inputs from
     releases/config/<env>/. One run at a time, the rest queued: two deploys at once could interleave their saved plans (gap 79).
     cap-deploy's write modes run only as a run of this Job (PR-2a-7): the task passes its own run ID, and Job parameters pick the mode
     (a run-now with job_parameters {"mode": "remove", "dry_run": "true", "discard_history": "true"} lists what a removal would delete),
     so the argv a run gets is always this spec's. PR-2b-3b adds the change and the approved plan run as parameters (empty by default),
-    and the approvers group's SCIM ID as a literal, which cap-deploy binds (JOB_BOUND): a run-now can't swap it."""
+    and the approvers group's SCIM ID as a literal, which cap-deploy binds (JOB_BOUND): a run-now can't swap it. The nightly drift check:
+    a schedule (DRIFT_CRON, UTC) in pause_status (reset_job's to choose: no default here), and the mode parameter's default drift-check,
+    since a scheduled run takes the defaults:
+    every run this notebook or the command center starts passes its mode, so a run without one only plans."""
     if not SCIM_ID.fullmatch(approvers or ""):
         raise Stop("cap-deploy's Job needs the approvers group's ID: run install (or the recovery notebook's prepare), which makes the group")
     releases = f"/Volumes/{catalog}/{SCHEMA}/{VOLUME}"
@@ -1645,7 +1652,8 @@ def deploy_job(catalog: str, anchor: str, env: str, ci_app: str, zip_name: str, 
         "run_as": {"service_principal_name": ci_app},
         "max_concurrent_runs": 1,
         "queue": {"enabled": True},
-        "parameters": [{"name": "mode", "default": "bootstrap"}, {"name": "dry_run", "default": "false"},
+        "schedule": {"quartz_cron_expression": DRIFT_CRON, "timezone_id": "UTC", "pause_status": pause_status},
+        "parameters": [{"name": "mode", "default": "drift-check"}, {"name": "dry_run", "default": "false"},
                        {"name": "discard_history", "default": "false"}, {"name": "change", "default": ""},
                        {"name": "plan_run", "default": ""}],
         "timeout_seconds": DEPLOY_JOB_TIMEOUT,
@@ -1789,9 +1797,14 @@ def reset_job(client, me, catalog: str, env: str, rows: list, result: dict) -> i
     if not (ci_app and zip_name and wheel_name and result.get("release")):
         raise Stop("install needs the checked release, its two stored copies and cap-ci's identity: run install again")
     approvers = str((((result.get("identities") or {}).get("approvers_group")) or {}).get("id") or "")
-    spec = deploy_job(catalog, result["release"], env, ci_app, zip_name, wheel_name, approvers)
-    name = spec["name"]
+    name = f"cap-deploy-{env}"
     found = jobs_named(client, name)
+    # the admin's choice for the nightly drift check, kept across a reset: UNPAUSED stays so, and anything else (none yet) is PAUSED
+    # (read from jobs/get: jobs/list's settings aren't promised to carry the schedule)
+    kept = ((((client.api_client.do("GET", "/api/2.2/jobs/get", query={"job_id": found[0]["job_id"]}) or {}).get("settings") or {})
+             .get("schedule") or {}).get("pause_status") if len(found) == 1 else None)
+    spec = deploy_job(catalog, result["release"], env, ci_app, zip_name, wheel_name, approvers,
+                      "UNPAUSED" if kept == "UNPAUSED" else "PAUSED")
     if len(found) > 1:
         raise Stop(f"{len(found)} Jobs are named {name}: delete the ones this notebook didn't make, then run install again")
     if found:
@@ -1810,7 +1823,9 @@ def reset_job(client, me, catalog: str, env: str, rows: list, result: dict) -> i
     if not holds(settings, spec):
         raise Stop(f"{name} (job {job_id}) doesn't read back as this release's spec: run install again")
     result["deploy_job"] = {"job_id": job_id, "name": name}
-    step(rows, "deploy job", "DONE", f"{name}: {done}; runs cap-deploy {zip_name} as cap-ci ({ci_app}), bootstrap mode, one run at a time")
+    nightly = "on, daily at 03:30 UTC" if spec["schedule"]["pause_status"] == "UNPAUSED" else "off (paused)"
+    step(rows, "deploy job", "DONE", f"{name}: {done}; runs cap-deploy {zip_name} as cap-ci ({ci_app}), one run at a time; its nightly "
+         f"drift check is {nightly}")
     direct = job_direct(client, job_id)
     mine = f"{me.user_name}: IS_OWNER"
     cc = None
@@ -1950,14 +1965,20 @@ def watch_run(client, run_id: int, rows: list, mode: str, clock, sleep) -> tuple
 def start_and_watch(client, job_id: int, rows: list, result: dict, clock, sleep) -> bool:
     """install, part two (PR-4b-2): start the Job, unless a run of it is already going, which is watched instead (a second run would
     plan and deploy the same release again), then wait for it to end and show cap-deploy's steps. True if the run succeeded. A removal
-    going, or queued, isn't the install: install stops rather than watching it (PR-2a-7)."""
-    active = active_runs_of(client, job_id)
-    for run in active:
+    going, or queued, isn't the install: install stops rather than watching it (PR-2a-7). Nor is the nightly drift check, which only
+    plans: install starts its own run, which queues behind it (the Job runs one at a time)."""
+    active = []
+    for run in active_runs_of(client, job_id):
         given = run_params(client, run)
         if given.get("mode") == "remove":
             what = "listing what a removal would delete (a dry run)" if given.get("dry_run") == "true" else "removing this install"
             raise Stop(f"run {run['run_id']} of job {job_id} is {what} ({run_state(run)[0]}): wait for it to end, then run install "
                        "again" + ("" if given.get("dry_run") == "true" else ", which installs afresh"))
+        if given.get("mode") == "drift-check":
+            step(rows, "deploy run", "INFO", f"run {run['run_id']} is the nightly drift check ({run_state(run)[0]}), which only plans: "
+                 "this install's run queues behind it")
+            continue
+        active.append(run)
     if active:
         run_id = active[0]["run_id"]
         step(rows, "deploy run", "INFO", f"run {run_id} is already {run_state(active[0])[0]}: watching it, not starting another")
@@ -2044,6 +2065,7 @@ def remove(client, me, env: str, inbox: Path, typed: str, rows: list, result: di
     why_not = dry_run_ok(client, job_id, int(named[1]), rel, now) if named else "no word"
     without_command_center(client, me, job_id, env, rows)  # never given back: a removal's last run is a person's
     if named and not why_not:
+        pause_drift_check(client, job_id, rows)  # the Job outlives the removal: its nightly check has nothing left to check
         run_id = start_run(client, job_id, REMOVE_GO, rows, f"the removal of release {rel[:12]}, after dry run {named[1]}")
         return removed(client, run_id, record_at, env, rows, result, clock, sleep)
     if typed:
@@ -2058,6 +2080,20 @@ def remove(client, me, env: str, inbox: Path, typed: str, rows: list, result: di
     step(rows, "remove", "TODO", f"run {run_id} listed what removing release {rel[:12]} deletes (above): core's schemas with every table "
          f"in them, the eval history included. Nothing was deleted. To remove it, type `{word}` in confirm and run remove again",
          "Run remove without the word whenever you only want the list: each run makes a new dry run, and retires the last word.")
+
+
+def pause_drift_check(client, job_id: int, rows: list) -> None:
+    """The Job's schedule, the nightly drift check, set PAUSED and read back (remove's step before its run)."""
+    settings = (client.api_client.do("GET", "/api/2.2/jobs/get", query={"job_id": job_id}) or {}).get("settings") or {}
+    schedule = settings.get("schedule")
+    if not schedule or schedule.get("pause_status") == "PAUSED":
+        step(rows, "nightly check", "OK", "off (paused)" if schedule else "none on this Job")
+        return
+    client.api_client.do("POST", "/api/2.2/jobs/update", body={"job_id": job_id, "new_settings": {"schedule": {**schedule, "pause_status": "PAUSED"}}})
+    after = (((client.api_client.do("GET", "/api/2.2/jobs/get", query={"job_id": job_id}) or {}).get("settings") or {}).get("schedule") or {})
+    if after.get("pause_status") != "PAUSED":
+        raise Stop(f"job {job_id}'s nightly drift check doesn't read back as paused: pause it on the Job's page, then run the recovery notebook's remove again")
+    step(rows, "nightly check", "DONE", "paused: the Job outlives the removal, and its check has nothing left to check")
 
 
 def latest_run_id(client, job_id: int) -> int | None:
