@@ -1206,7 +1206,7 @@ export function validateRollbackAgentList(opts: {
       }
       if (currentKilledServicesSet.has(shortSvc)) {
         throw new DraftRefused(
-          `invalid rollback config: ${entry.agent} references '${shortSvc}', which is currently killed in kill-switch.json`,
+          `invalid rollback config: ${entry.agent} references model service '${shortSvc}' which is currently killed in kill-switch.json`,
           400,
           `Restore '${shortSvc}' in kill-switch.json before rolling back a config that routes traffic to it.`
         );
@@ -1380,29 +1380,51 @@ export async function prepareRollbackPartDraft(opts: {
   // Refusal #4: Per-part extraction, diffing, and live-schema re-validation.
   if (payload.part_kind === 'model_service') {
     const svc = payload.part_name ?? '';
-    if (currentKilledServicesSet.has(svc)) {
-      throw new DraftRefused(
-        `cannot roll back model_service ${JSON.stringify(svc)} while it is killed in current kill-switch.json`,
-        400,
-        `Restore '${svc}' from kill-switch.json first, or roll back kill_switch.`
-      );
-    }
-    if (!currentDefinedServices.has(svc)) {
-      throw new DraftRefused(
-        `cannot roll back model_service ${JSON.stringify(svc)}: '${svc}' is not in current terraform.extra_model_services (removed service)`,
-        400,
-        `Re-add '${svc}' via "Add model service" or terraform.extra_model_services before rolling back its routing.`
-      );
-    }
+    const [tgtKsText, tgtCfgText] = await Promise.all([
+      readOptionalSnapshotFileObo(
+        opts.runSql,
+        opts.catalog,
+        opts.target,
+        payload.target_digest,
+        `config/${opts.target}/kill-switch.json`
+      ),
+      readOptionalSnapshotFileObo(
+        opts.runSql,
+        opts.catalog,
+        opts.target,
+        payload.target_digest,
+        `config/${opts.target}/coding-agent-config.json`
+      ),
+    ]);
 
-    const tgtCfgText = await readOptionalSnapshotFileObo(
-      opts.runSql,
-      opts.catalog,
-      opts.target,
-      payload.target_digest,
-      `config/${opts.target}/coding-agent-config.json`
-    );
+    // 1. Restore kill-switch membership for `svc` from target kill-switch.json
+    const curKilled = currentKilledServices(currentSnapshot.killSwitchDoc);
+    let nextKilled = [...curKilled];
+    if (tgtKsText !== null) {
+      const tgtKs = parseJsonStrict(tgtKsText, 'historical kill-switch.json');
+      if (isObj(tgtKs) && Array.isArray(tgtKs.killed_model_services)) {
+        const histKilled = tgtKs.killed_model_services.filter((x): x is string => typeof x === 'string');
+        if (histKilled.includes(svc) && !curKilled.includes(svc)) {
+          nextKilled.push(svc);
+        } else if (!histKilled.includes(svc) && curKilled.includes(svc)) {
+          nextKilled = nextKilled.filter((s) => s !== svc);
+        }
+      }
+    }
+    if (!strictEqual(curKilled, nextKilled)) {
+      touchesAccess = true;
+      diffLines.push({
+        file: 'kill-switch.json',
+        path: 'killed_model_services',
+        op: 'set',
+        oldValue: curKilled,
+        newValue: nextKilled,
+        accessImpact: true,
+      });
+    }
+    const nextKilledServicesSet = new Set<string>(nextKilled);
 
+    // 2. Restore terraform.extra_model_services and model_labels.<svc> in kit.yaml
     const curTf = isObj(currentSnapshot.kitDoc.terraform) ? currentSnapshot.kitDoc.terraform : {};
     const tgtTf = isObj(targetKitDoc.terraform) ? targetKitDoc.terraform : {};
     const curExtra = Array.isArray(curTf.extra_model_services)
@@ -1428,6 +1450,7 @@ export async function prepareRollbackPartDraft(opts: {
         accessImpact: true,
       });
     }
+    const nextGrantedServices = new Set<string>([...KIT_DEFAULT_MODEL_SERVICES, ...nextExtra]);
 
     const curLabels = isObj(currentSnapshot.kitDoc.model_labels) ? currentSnapshot.kitDoc.model_labels : {};
     const tgtLabels = isObj(targetKitDoc.model_labels) ? targetKitDoc.model_labels : {};
@@ -1445,55 +1468,69 @@ export async function prepareRollbackPartDraft(opts: {
       });
     }
 
+    // 3. Restore `<catalog>.cap_gateway.<svc>` presence in enabled_agents model_services and validate against resulting state
+    const curAgents = Array.isArray(currentSnapshot.codingAgentConfigDoc?.enabled_agents)
+      ? currentSnapshot.codingAgentConfigDoc.enabled_agents
+      : [];
+    const mergedAgents = structuredClone(curAgents) as Array<Record<string, unknown>>;
+    let tgtCfgDoc: Record<string, unknown> | null = null;
     if (tgtCfgText !== null && currentSnapshot.codingAgentConfigDoc) {
-      const tgtCfg = parseJsonStrict(tgtCfgText, 'historical coding-agent-config.json');
-      if (isObj(tgtCfg) && Array.isArray(tgtCfg.enabled_agents)) {
-        const fq = `${currentCatalog}.cap_gateway.${svc}`;
-        const curAgents = Array.isArray(currentSnapshot.codingAgentConfigDoc.enabled_agents)
-          ? currentSnapshot.codingAgentConfigDoc.enabled_agents
-          : [];
-        const mergedAgents = structuredClone(curAgents) as Array<Record<string, unknown>>;
-        for (const curAgent of mergedAgents) {
-          if (!isObj(curAgent) || typeof curAgent.agent !== 'string') continue;
-          const tgtAgent = tgtCfg.enabled_agents.find((a: unknown) => isObj(a) && a.agent === curAgent.agent) as
-            | Record<string, unknown>
-            | undefined;
-          if (!tgtAgent) continue;
-          const curCfg = isObj(curAgent.config) ? curAgent.config : {};
-          const tgtAgentCfg = isObj(tgtAgent.config) ? tgtAgent.config : {};
-          const curModels =
-            isObj(curCfg.models) && Array.isArray(curCfg.models.model_services)
-              ? (curCfg.models.model_services as string[])
-              : [];
-          const tgtModels =
-            isObj(tgtAgentCfg.models) && Array.isArray(tgtAgentCfg.models.model_services)
-              ? (tgtAgentCfg.models.model_services as string[])
-              : [];
-          const hadInTgt = tgtModels.includes(fq);
-          const hasInCur = curModels.includes(fq);
-          let nextModels = [...curModels];
-          if (hadInTgt && !hasInCur) nextModels.push(fq);
-          else if (!hadInTgt && hasInCur) nextModels = nextModels.filter((m) => m !== fq);
-          if (!strictEqual(curModels, nextModels)) {
-            if (isObj(curCfg.models)) curCfg.models.model_services = nextModels;
-            diffLines.push({
-              file: 'coding-agent-config.json',
-              path: `enabled_agents[${curAgent.agent}].config.models.model_services`,
-              op: 'set',
-              oldValue: curModels,
-              newValue: nextModels,
-              accessImpact: false,
-            });
+      const parsedTgtCfg = parseJsonStrict(tgtCfgText, 'historical coding-agent-config.json');
+      if (isObj(parsedTgtCfg)) {
+        tgtCfgDoc = parsedTgtCfg;
+        if (Array.isArray(parsedTgtCfg.enabled_agents)) {
+          const fq = `${currentCatalog}.cap_gateway.${svc}`;
+          for (const curAgent of mergedAgents) {
+            if (!isObj(curAgent) || typeof curAgent.agent !== 'string') continue;
+            const tgtAgent = parsedTgtCfg.enabled_agents.find(
+              (a: unknown) => isObj(a) && a.agent === curAgent.agent
+            ) as Record<string, unknown> | undefined;
+            if (!tgtAgent) continue;
+            const curCfg = isObj(curAgent.config) ? curAgent.config : {};
+            const tgtAgentCfg = isObj(tgtAgent.config) ? tgtAgent.config : {};
+            const curModels =
+              isObj(curCfg.models) && Array.isArray(curCfg.models.model_services)
+                ? (curCfg.models.model_services as string[])
+                : [];
+            const tgtModels =
+              isObj(tgtAgentCfg.models) && Array.isArray(tgtAgentCfg.models.model_services)
+                ? (tgtAgentCfg.models.model_services as string[])
+                : [];
+            const hadInTgt = tgtModels.includes(fq);
+            const hasInCur = curModels.includes(fq);
+            let nextModels = [...curModels];
+            if (hadInTgt && !hasInCur) nextModels.push(fq);
+            else if (!hadInTgt && hasInCur) nextModels = nextModels.filter((m) => m !== fq);
+            if (!strictEqual(curModels, nextModels)) {
+              if (isObj(curCfg.models)) curCfg.models.model_services = nextModels;
+              diffLines.push({
+                file: 'coding-agent-config.json',
+                path: `enabled_agents[${curAgent.agent}].config.models.model_services`,
+                op: 'set',
+                oldValue: curModels,
+                newValue: nextModels,
+                accessImpact: false,
+              });
+            }
           }
         }
-        const allowedSystemAiRefs = collectApprovedRollbackSystemAiRefs({
-          currentCfg: currentSnapshot.codingAgentConfigDoc,
-          targetCfg: tgtCfg,
-          partKind: 'model_service',
-          partName: svc,
-        });
-        validateAgentListAgainstCurrent(mergedAgents, 'merged coding-agent-config.json', allowedSystemAiRefs);
       }
+    }
+    if (currentSnapshot.codingAgentConfigDoc && mergedAgents.length > 0) {
+      const allowedSystemAiRefs = collectApprovedRollbackSystemAiRefs({
+        currentCfg: currentSnapshot.codingAgentConfigDoc,
+        targetCfg: tgtCfgDoc,
+        partKind: 'model_service',
+        partName: svc,
+      });
+      validateRollbackAgentList({
+        agentsRaw: mergedAgents,
+        whereLabel: 'merged coding-agent-config.json',
+        currentCatalog,
+        currentGrantedServices: nextGrantedServices,
+        currentKilledServicesSet: nextKilledServicesSet,
+        allowedSystemAiRefs,
+      });
     }
   } else if (payload.part_kind === 'mcp_servers') {
     const tgtCfgText = await readOptionalSnapshotFileObo(

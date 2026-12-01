@@ -637,20 +637,20 @@ describe('Item (9) server/parts.ts — Repo contract, LIVE-vs-repo drift, parity
       })
     ).rejects.toThrow(/missing or unreadable/);
 
-    // Refusal 4a: Restoring a model_service that is currently killed in kill-switch.json
+    // Refusal 4a: Rolling back model_service when target killed a service that is still routed refuses identically to Python
     await expect(
       prepareRollbackPartDraft({
         catalog: ENV.catalog,
         target: ENV.target,
         kitFolder: ENV.kitFolder,
         apiCall,
-        runSql: makeRollbackSql({ killed: ['coding_fast'] }),
+        runSql: makeRollbackSql({ historicalKillSwitch: ['coding_default'] }),
         changeId: 'chg-rb-killed',
-        payload: { target_digest: EARLIER_DIGEST, part_kind: 'model_service', part_name: 'coding_fast' },
+        payload: { target_digest: EARLIER_DIGEST, part_kind: 'model_service', part_name: 'coding_default' },
       })
-    ).rejects.toThrow(/killed in current kill-switch\.json/);
+    ).rejects.toThrow(/references model service 'coding_default' which is currently killed in kill-switch\.json/);
 
-    // Refusal 4b: Restoring a model_service removed from current terraform.extra_model_services
+    // Refusal 4b: Restoring a model_service absent from both current and historical snapshots is refused as a no-op
     await expect(
       prepareRollbackPartDraft({
         catalog: ENV.catalog,
@@ -661,7 +661,7 @@ describe('Item (9) server/parts.ts — Repo contract, LIVE-vs-repo drift, parity
         changeId: 'chg-rb-removed-svc',
         payload: { target_digest: EARLIER_DIGEST, part_kind: 'model_service', part_name: 'coding_removed' },
       })
-    ).rejects.toThrow(/not in current terraform\.extra_model_services/);
+    ).rejects.toThrow(/nothing to draft/);
 
     // Refusal 5: Unknown part_kind and path traversal in digest/part_name
     await expect(
@@ -1840,6 +1840,187 @@ describe('Item (9) server/parts.ts — Repo contract, LIVE-vs-repo drift, parity
         'coding-agent-config.json:enabled_agents[CODING_AGENT_CLAUDE_CODE].config.models.model_services',
       ]);
       expect(prep.warnings).toContain(MODEL_SERVICE_ROLLBACK_ROUTING_NOTE);
+    });
+
+    it('v4 Blocking #1 + A2: shared rollback-model-service-parity.json fixture matches Python _run_rollback_part 100%', async () => {
+      interface ParitySnapshotState {
+        extra_model_services: string[];
+        model_labels: Record<string, string>;
+        killed_model_services: string[];
+        agent_model_services: string[];
+        overlay_model?: string;
+      }
+      interface ParityCase {
+        id: string;
+        part_name: string;
+        current: ParitySnapshotState;
+        target: ParitySnapshotState;
+        expected:
+          | {
+              ok: true;
+              touched_files: string[];
+              touches_access: boolean;
+              kill_switch_diff: { oldValue: string[]; newValue: string[]; accessImpact: boolean } | null;
+              extra_model_services_diff: { oldValue: string[]; newValue: string[]; accessImpact: boolean } | null;
+            }
+          | {
+              ok: false;
+              error_contains: string;
+            };
+      }
+      interface ParityFixture {
+        catalog: string;
+        env: string;
+        cases: ParityCase[];
+      }
+
+      const fixtureRaw = fs.readFileSync(
+        path.join(REPO_ROOT, 'evals/harbor/tests/fixtures/rollback-model-service-parity.json'),
+        'utf8'
+      );
+      const fixture = JSON.parse(fixtureRaw) as ParityFixture;
+
+      const buildKitYaml = (state: ParitySnapshotState): string => {
+        const labelLines = Object.entries(state.model_labels).map(([k, v]) => `  ${k}: ${JSON.stringify(v)}`);
+        return [
+          `catalog: ${JSON.stringify(fixture.catalog)}`,
+          'workspace_host: "https://test.cloud.databricks.com"',
+          'workspace_id: "1234567890"',
+          'account_id: "00000000-0000-0000-0000-000000000001"',
+          'warehouse_id: "wh11111111111111"',
+          'kit_folder: "/Workspace/Users/ci-sp"',
+          'model_labels:',
+          ...labelLines,
+          'ci_client_id: "00000000-0000-0000-0000-000000000010"',
+          'probe_client_id: "00000000-0000-0000-0000-000000000011"',
+          'eval_client_id: "00000000-0000-0000-0000-000000000012"',
+          'trial_client_id: "00000000-0000-0000-0000-000000000013"',
+          'bundles:',
+          '  evals:',
+          `    eval_suite: "envs/${fixture.env}/suites/own-work.yaml"`,
+          'terraform:',
+          '  eval_job_deployers: ["users/admin@example.com"]',
+          '  obs_readers: ["admin@example.com"]',
+          '  eval_readers: ["admin@example.com"]',
+          '  model_service_users: ["admin@example.com"]',
+          `  extra_model_services: ${JSON.stringify(state.extra_model_services)}`,
+          `  trace_table: "${fixture.catalog}.default.unity_gateway_otel_spans"`,
+          '  trace_view_days: 30',
+          '',
+        ].join('\n');
+      };
+
+      const buildCfgJson = (state: ParitySnapshotState): string =>
+        JSON.stringify({
+          default_agent: 'CODING_AGENT_CLAUDE_CODE',
+          enabled_agents: [
+            {
+              agent: 'CODING_AGENT_CLAUDE_CODE',
+              config: {
+                models: { model_services: state.agent_model_services },
+                default_models: { default_model: `${fixture.catalog}.cap_gateway.coding_default` },
+              },
+            },
+          ],
+        });
+
+      const apiCall: ApiCall = vi.fn(() =>
+        Promise.resolve(
+          b64Json({
+            environment: fixture.env,
+            release: RELEASE_SHA,
+            status: 'finished',
+            inputs_digest: CURRENT_DIGEST,
+          })
+        )
+      );
+
+      for (const tc of fixture.cases) {
+        const runSql: SqlRunner = vi.fn((stmt: string, params?: Record<string, string>) => {
+          if (stmt.includes('SELECT current_user()')) return Promise.resolve([['admin@example.com']]);
+          if (params?.tbl?.includes('change_approvals_v1') && params?.digest) {
+            return Promise.resolve(params.digest === EARLIER_DIGEST ? [['1']] : []);
+          }
+          const pickState = stmt.includes(CURRENT_DIGEST)
+            ? tc.current
+            : stmt.includes(EARLIER_DIGEST)
+              ? tc.target
+              : null;
+          if (pickState) {
+            if (stmt.includes('/kit.yaml')) return Promise.resolve([[buildKitYaml(pickState)]]);
+            if (stmt.includes('/kill-switch.json')) {
+              return Promise.resolve([[JSON.stringify({ killed_model_services: pickState.killed_model_services })]]);
+            }
+            if (stmt.includes('/coding-agent-config.json')) {
+              return Promise.resolve([[buildCfgJson(pickState)]]);
+            }
+            if (stmt.includes(`/model_services_${fixture.env}.yml`) && pickState.overlay_model) {
+              return Promise.resolve([
+                [
+                  `targets:\n  kit:\n    resources:\n      model_services:\n        coding_default:\n          config:\n            routing:\n              destinations:\n                - name: model\n                  pay_per_token_config:\n                    model: ${pickState.overlay_model}\n`,
+                ],
+              ]);
+            }
+          }
+          return Promise.resolve([]);
+        });
+
+        const call = prepareRollbackPartDraft({
+          catalog: fixture.catalog,
+          target: fixture.env,
+          kitFolder: ENV.kitFolder,
+          apiCall,
+          runSql,
+          changeId: `chg-parity-${tc.id}`.replace(/_/g, '-'),
+          payload: { target_digest: EARLIER_DIGEST, part_kind: 'model_service', part_name: tc.part_name },
+        });
+
+        if (!tc.expected.ok) {
+          await expect(call, `parity case ${tc.id} should refuse`).rejects.toThrow(tc.expected.error_contains);
+        } else {
+          const prep = await call;
+          const touched = Array.from(new Set(prep.diffLines.map((d) => d.file))).sort();
+          expect(touched, `parity case ${tc.id} touched_files`).toEqual(tc.expected.touched_files);
+          expect(prep.touchesAccess, `parity case ${tc.id} touchesAccess`).toBe(tc.expected.touches_access);
+          expect(
+            prep.diffLines.some((d) => d.file.includes('model_services_')),
+            `parity case ${tc.id} zero overlay diffs`
+          ).toBe(false);
+          expect(prep.warnings, `parity case ${tc.id} routing warning`).toContain(MODEL_SERVICE_ROLLBACK_ROUTING_NOTE);
+
+          const ksDiff = prep.diffLines.find(
+            (d) => d.file === 'kill-switch.json' && d.path === 'killed_model_services'
+          );
+          if (tc.expected.kill_switch_diff === null) {
+            expect(ksDiff, `parity case ${tc.id} kill_switch_diff`).toBeUndefined();
+          } else {
+            expect(ksDiff, `parity case ${tc.id} kill_switch_diff`).toEqual({
+              file: 'kill-switch.json',
+              path: 'killed_model_services',
+              op: 'set',
+              oldValue: tc.expected.kill_switch_diff.oldValue,
+              newValue: tc.expected.kill_switch_diff.newValue,
+              accessImpact: tc.expected.kill_switch_diff.accessImpact,
+            });
+          }
+
+          const extraDiff = prep.diffLines.find(
+            (d) => d.file === 'kit.yaml' && d.path === 'terraform.extra_model_services'
+          );
+          if (tc.expected.extra_model_services_diff === null) {
+            expect(extraDiff, `parity case ${tc.id} extra_model_services_diff`).toBeUndefined();
+          } else {
+            expect(extraDiff, `parity case ${tc.id} extra_model_services_diff`).toEqual({
+              file: 'kit.yaml',
+              path: 'terraform.extra_model_services',
+              op: 'set',
+              oldValue: tc.expected.extra_model_services_diff.oldValue,
+              newValue: tc.expected.extra_model_services_diff.newValue,
+              accessImpact: tc.expected.extra_model_services_diff.accessImpact,
+            });
+          }
+        }
+      }
     });
 
     it('M14: TS agent-model NEW unapproved system.ai model refusal on rollback contains "introduces unapproved"', () => {

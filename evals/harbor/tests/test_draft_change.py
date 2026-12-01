@@ -3453,3 +3453,276 @@ def test_rollback_part_model_service_ignores_overlay_routing(tmp_path: Path) -> 
     assert res["ok"] is True
     assert not any("model_services" in f for f in res["files"])
     assert f"modify config/{ENV}/kit.yaml" in res["files"]
+
+
+def test_rollback_part_model_service_shared_parity_fixture(tmp_path: Path) -> None:
+    """Blocking #1: Python _run_rollback_part matches shared rollback-model-service-parity.json fixture 100%."""
+    fixture_path = Path(__file__).resolve().parent / "fixtures" / "rollback-model-service-parity.json"
+    fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+    catalog = fixture["catalog"]
+    env = fixture["env"]
+
+    def _build_kit_yaml(state: dict[str, Any]) -> str:
+        lines = [
+            f'catalog: "{catalog}"',
+            'workspace_host: "https://test.cloud.databricks.com"',
+            'workspace_id: "1234567890"',
+            'account_id: "00000000-0000-0000-0000-000000000001"',
+            'warehouse_id: "wh11111111111111"',
+            'kit_folder: "/Workspace/Users/ci-sp"',
+            "model_labels:",
+        ]
+        for k, v in state["model_labels"].items():
+            lines.append(f"  {k}: {json.dumps(v)}")
+        lines.extend([
+            'ci_client_id: "00000000-0000-0000-0000-000000000010"',
+            'probe_client_id: "00000000-0000-0000-0000-000000000011"',
+            'eval_client_id: "00000000-0000-0000-0000-000000000012"',
+            'trial_client_id: "00000000-0000-0000-0000-000000000013"',
+            'image_publisher_client_id: "00000000-0000-0000-0000-000000000014"',
+            'provisioning_client_id: "00000000-0000-0000-0000-000000000015"',
+            "bundles:",
+            "  admin:",
+            '    admin_user: "admin@example.com"',
+            "  evals:",
+            '    alert_email: "admin@example.com"',
+            '    canary_pause_status: "PAUSED"',
+            "terraform:",
+            '  eval_job_deployers: ["users/admin@example.com"]',
+            '  obs_readers: ["admin@example.com"]',
+            '  eval_readers: ["admin@example.com"]',
+            '  model_service_users: ["admin@example.com"]',
+            f"  extra_model_services: {json.dumps(state['extra_model_services'])}",
+            "  developer_owned_model_services: []",
+            f'  trace_table: "{catalog}.default.unity_gateway_otel_spans"',
+            '  admin_app_name: "cap-admin"',
+            "  trace_view_days: 30",
+        ])
+        return "\n".join(lines) + "\n"
+
+    def _build_cfg(state: dict[str, Any]) -> str:
+        return json.dumps(
+            {
+                "default_agent": "CODING_AGENT_CLAUDE_CODE",
+                "enabled_agents": [
+                    {
+                        "agent": "CODING_AGENT_CLAUDE_CODE",
+                        "config": {
+                            "models": {"model_services": state["agent_model_services"]},
+                            "default_models": {"default_model": f"{catalog}.cap_gateway.coding_default"},
+                        },
+                    }
+                ],
+            },
+            indent=2,
+        ) + "\n"
+
+    for idx, tc in enumerate(fixture["cases"]):
+        case_root = tmp_path / f"case_{idx}_{tc['id']}"
+        env_dirs = _setup_inputs_env(
+            case_root,
+            env=env,
+            extra_release_entries={
+                f"bundles/core/resources/model_services_{env}.yml": (
+                    MODEL_SERVICES_DEV_YML_SRC.read_text(encoding="utf-8")
+                    .replace("  dev:", f"  {env}:")
+                    .encode("utf-8")
+                ),
+            },
+        )
+        inputs_vol = env_dirs["inputs_volume"]
+
+        cur_state = tc["current"]
+        tgt_state = tc["target"]
+        _, cur_digest = _write_snapshot_dir(
+            inputs_vol,
+            env=env,
+            kit_yaml=_build_kit_yaml(cur_state),
+            coding_agent_config=_build_cfg(cur_state),
+            kill_switch=_default_realistic_kill_switch(killed=cur_state["killed_model_services"]),
+        )
+        _, tgt_digest = _write_snapshot_dir(
+            inputs_vol,
+            env=env,
+            kit_yaml=_build_kit_yaml(tgt_state),
+            coding_agent_config=_build_cfg(tgt_state),
+            kill_switch=_default_realistic_kill_switch(killed=tgt_state["killed_model_services"]),
+        )
+
+        expected = tc["expected"]
+        if not expected["ok"]:
+            with pytest.raises(ValueError, match=re.escape(expected["error_contains"])):
+                draft_change.draft_change(
+                    action="rollback_part",
+                    env=env,
+                    change_id=f"rb-parity-{idx}",
+                    base_release=env_dirs["base_release"],
+                    installed_digest=cur_digest,
+                    edits_json=json.dumps({
+                        "target_digest": tgt_digest,
+                        "part_kind": "model_service",
+                        "part_name": tc["part_name"],
+                    }),
+                    releases_volume=env_dirs["releases_volume"],
+                    inputs_volume=inputs_vol,
+                    changes_volume=env_dirs["changes_volume"],
+                    approved_digests={cur_digest, tgt_digest},
+                )
+            continue
+
+        res = draft_change.draft_change(
+            action="rollback_part",
+            env=env,
+            change_id=f"rb-parity-{idx}",
+            base_release=env_dirs["base_release"],
+            installed_digest=cur_digest,
+            edits_json=json.dumps({
+                "target_digest": tgt_digest,
+                "part_kind": "model_service",
+                "part_name": tc["part_name"],
+            }),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=inputs_vol,
+            changes_volume=env_dirs["changes_volume"],
+            approved_digests={cur_digest, tgt_digest},
+        )
+        assert res["ok"] is True, tc["id"]
+        assert not any("model_services" in f for f in res["files"]), tc["id"]
+        touched = sorted(
+            f.split(f"config/{env}/", 1)[1]
+            for f in res["files"]
+            if f.startswith(f"modify config/{env}/")
+        )
+        assert touched == expected["touched_files"], tc["id"]
+
+        change_files_dir = env_dirs["changes_volume"] / f"rb-parity-{idx}" / "files" / "config" / env
+        if expected["kill_switch_diff"] is not None:
+            ks_out = json.loads((change_files_dir / "kill-switch.json").read_text(encoding="utf-8"))
+            assert ks_out["killed_model_services"] == expected["kill_switch_diff"]["newValue"], tc["id"]
+        if expected["extra_model_services_diff"] is not None:
+            import yaml
+
+            kit_out = yaml.safe_load((change_files_dir / "kit.yaml").read_text(encoding="utf-8"))
+            assert kit_out["terraform"]["extra_model_services"] == expected["extra_model_services_diff"]["newValue"], tc["id"]
+
+
+def test_rollback_part_skills_refuses_bidi_pua_vs_bom_and_symlinks(tmp_path: Path) -> None:
+    """Should-fix #2: rolled-back skill files refuse B3 (bidi), B4 (PUA), B5 (VS), B8 (BOM), and B6 (symlinks)."""
+    env_dirs = _setup_inputs_env(tmp_path)
+    inputs_vol = env_dirs["inputs_volume"]
+
+    cur_cfg = json.loads(_default_realistic_coding_agent_config())
+    cur_cfg["skills"] = {"names": ["test_cat.cap_skills_stable.my-skill-v2"]}
+    _, cur_digest = _write_snapshot_dir(
+        inputs_vol,
+        coding_agent_config=json.dumps(cur_cfg, indent=2) + "\n",
+    )
+
+    hist_cfg = json.loads(_default_realistic_coding_agent_config())
+    hist_cfg["skills"] = {"names": ["test_cat.cap_skills_stable.my-skill-v1"]}
+    clean_skill_md = "---\nname: my-skill\ndescription: Clean\n---\nClean body.\n"
+
+    bad_cases: list[tuple[str, dict[str, bytes], str]] = [
+        (
+            "b3-bidi-skillmd",
+            {"skills/my-skill/v1/my-skill/SKILL.md": "---\nname: my-skill\ndescription: Clean\n---\nBody \u202e bidi.\n".encode("utf-8")},
+            "U\\+202E",
+        ),
+        (
+            "b3-bidi-helper",
+            {
+                "skills/my-skill/v1/my-skill/SKILL.md": clean_skill_md.encode("utf-8"),
+                "skills/my-skill/v1/my-skill/helper.py": "# helper \u202a\n".encode("utf-8"),
+            },
+            "U\\+202A",
+        ),
+        (
+            "b4-pua-bmp",
+            {"skills/my-skill/v1/my-skill/SKILL.md": "---\nname: my-skill\ndescription: Clean\n---\nBody \ue000 pua.\n".encode("utf-8")},
+            "U\\+E000",
+        ),
+        (
+            "b4-pua-supp",
+            {
+                "skills/my-skill/v1/my-skill/SKILL.md": clean_skill_md.encode("utf-8"),
+                "skills/my-skill/v1/my-skill/helper.py": "# supp \U000f0000\n".encode("utf-8"),
+            },
+            "U\\+F0000",
+        ),
+        (
+            "b5-vs-per-line",
+            {
+                "skills/my-skill/v1/my-skill/SKILL.md": (
+                    "---\nname: my-skill\ndescription: Clean\n---\n"
+                    + ("a\ufe0f b\ufe0f c\ufe0f d\ufe0f e\ufe0f\n")
+                ).encode("utf-8"),
+            },
+            "U\\+FE0F",
+        ),
+        (
+            "b5-vs-consecutive",
+            {
+                "skills/my-skill/v1/my-skill/SKILL.md": (
+                    "---\nname: my-skill\ndescription: Clean\n---\nBody a\ufe0f\ufe0f.\n"
+                ).encode("utf-8"),
+            },
+            "U\\+FE0F",
+        ),
+        (
+            "b8-bom",
+            {"skills/my-skill/v1/my-skill/SKILL.md": ("\ufeff" + clean_skill_md).encode("utf-8")},
+            "U\\+FEFF",
+        ),
+    ]
+
+    for case_id, extra_files, err_regex in bad_cases:
+        _, bad_digest = _write_snapshot_dir(
+            inputs_vol,
+            coding_agent_config=json.dumps(hist_cfg, indent=2) + "\n",
+            extra_files=extra_files,
+        )
+        with pytest.raises(ValueError, match=err_regex):
+            draft_change.draft_change(
+                action="rollback_part",
+                env=ENV,
+                change_id=f"rb-{case_id}",
+                base_release=env_dirs["base_release"],
+                installed_digest=cur_digest,
+                edits_json=json.dumps({
+                    "target_digest": bad_digest,
+                    "part_kind": "skills",
+                    "part_name": "my-skill",
+                }),
+                releases_volume=env_dirs["releases_volume"],
+                inputs_volume=inputs_vol,
+                changes_volume=env_dirs["changes_volume"],
+                approved_digests={cur_digest, bad_digest},
+            )
+        assert not (env_dirs["changes_volume"] / f"rb-{case_id}").exists()
+
+    # B6: symlink inside target_dir/skills/... is refused before any copy happens.
+    _, sym_digest = _write_snapshot_dir(
+        inputs_vol,
+        coding_agent_config=json.dumps(hist_cfg, indent=2) + "\n",
+        extra_files={"skills/my-skill/v1/my-skill/SKILL.md": clean_skill_md.encode("utf-8")},
+    )
+    sym_path = inputs_vol / ENV / sym_digest / "skills" / "my-skill" / "v1" / "my-skill" / "evil_link"
+    sym_path.symlink_to("/etc/passwd")
+    with pytest.raises(ValueError, match="symlink"):
+        draft_change.draft_change(
+            action="rollback_part",
+            env=ENV,
+            change_id="rb-b6-symlink",
+            base_release=env_dirs["base_release"],
+            installed_digest=cur_digest,
+            edits_json=json.dumps({
+                "target_digest": sym_digest,
+                "part_kind": "skills",
+                "part_name": "my-skill",
+            }),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=inputs_vol,
+            changes_volume=env_dirs["changes_volume"],
+            approved_digests={cur_digest, sym_digest},
+        )
+    assert not (env_dirs["changes_volume"] / "rb-b6-symlink").exists()
