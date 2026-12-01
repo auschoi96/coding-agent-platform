@@ -2287,7 +2287,9 @@ def _run_offer_system_ai_model(
             _check_str_list(raw_existing_services, f"enabled_agents[{agent}].config.models.model_services")
             existing_services = list(raw_existing_services)
 
-        new_model_services = [*existing_services] if model in existing_services else [*existing_services, model]
+        if model in existing_services:
+            raise ValueError(f"{model!r} is already listed; nothing to draft")
+        new_model_services = [*existing_services, model]
         if len(new_model_services) > MAX_EDITS_OPS:
             raise ValueError(
                 f"enabled_agents[{agent}].config.models.model_services has {len(new_model_services)} entries; max is {MAX_EDITS_OPS}"

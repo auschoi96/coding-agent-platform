@@ -4205,3 +4205,89 @@ def test_offer_system_ai_model_pt7_post_offer_lifecycle_and_change_md_parity(tmp
             inputs_volume=env_post["inputs_volume"],
             changes_volume=env_post["changes_volume"],
         )
+
+
+def test_offer_system_ai_model_foldin_second_offer_allowed_and_already_listed_refused(
+    tmp_path: Path,
+) -> None:
+    """Wave V Step 4 fold-ins: second offer for a different model adds exactly one more entry;
+    already-listed model refuses with 'already listed; nothing to draft' (TS parity)."""
+    import copy
+
+    first_sysai = "system.ai.databricks-claude-sonnet-4-5"
+    second_sysai = "system.ai.databricks-claude-opus-4-6"
+    cfg_with_first = {
+        "default_agent": "CODING_AGENT_CLAUDE_CODE",
+        "enabled_agents": [
+            {
+                "agent": "CODING_AGENT_CLAUDE_CODE",
+                "config": {
+                    "models": {
+                        "model_services": [
+                            "test_cat.cap_gateway.coding_default",
+                            first_sysai,
+                        ]
+                    },
+                    "default_models": {"default_model": "test_cat.cap_gateway.coding_default"},
+                },
+            },
+            {
+                "agent": "CODING_AGENT_CODEX",
+                "config": {
+                    "models": {"model_services": ["test_cat.cap_gateway.coding_codex"]},
+                    "default_models": {},
+                },
+            },
+        ],
+    }
+    env_dirs = _setup_cac_env(tmp_path / "offer_foldin", coding_agent_config=json.dumps(cfg_with_first, indent=2) + "\n")
+
+    # 1. Already-listed model -> refused with exact TS parity wording
+    with pytest.raises(ValueError, match="already listed; nothing to draft"):
+        draft_change.draft_change(
+            action="offer_system_ai_model",
+            env=ENV,
+            change_id="offer-already-listed-refused",
+            base_release=env_dirs["base_release"],
+            installed_digest=env_dirs["installed_digest"],
+            edits_json=json.dumps({
+                "agent": "CODING_AGENT_CLAUDE_CODE",
+                "model": first_sysai,
+                "acknowledged_risks": True,
+            }),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+        )
+
+    # 2. Second offer for a DIFFERENT model -> allowed and adds strictly ONE more entry
+    res = draft_change.draft_change(
+        action="offer_system_ai_model",
+        env=ENV,
+        change_id="offer-second-model-allowed",
+        base_release=env_dirs["base_release"],
+        installed_digest=env_dirs["installed_digest"],
+        edits_json=json.dumps({
+            "agent": "CODING_AGENT_CLAUDE_CODE",
+            "model": second_sysai,
+            "acknowledged_risks": True,
+        }),
+        releases_volume=env_dirs["releases_volume"],
+        inputs_volume=env_dirs["inputs_volume"],
+        changes_volume=env_dirs["changes_volume"],
+    )
+    assert res["ok"] is True
+    written_cfg = json.loads(
+        (
+            env_dirs["changes_volume"]
+            / "offer-second-model-allowed"
+            / "files"
+            / "config"
+            / ENV
+            / "coding-agent-config.json"
+        ).read_text(encoding="utf-8")
+    )
+    expected_cfg = copy.deepcopy(cfg_with_first)
+    expected_cfg["enabled_agents"][0]["config"]["models"]["model_services"].append(second_sysai)
+    assert written_cfg == expected_cfg
+    assert len(written_cfg["enabled_agents"][0]["config"]["models"]["model_services"]) == 3

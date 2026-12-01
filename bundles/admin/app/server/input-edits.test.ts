@@ -1443,4 +1443,45 @@ describe('Tier 2 offer_system_ai_model validation, diffing & refusal preservatio
       ])
     ).toThrow(/must be an org service/);
   });
+
+  it('allows a second offer for a different system.ai model and adds strictly one more entry (refuses already-listed)', () => {
+    const first = 'system.ai.databricks-claude-sonnet-4-5';
+    const second = 'system.ai.databricks-claude-opus-4-6';
+    const snapWithFirst = {
+      ...baseSnap,
+      codingAgentConfigDoc: {
+        default_agent: 'CODING_AGENT_CLAUDE_CODE',
+        enabled_agents: [
+          {
+            agent: 'CODING_AGENT_CLAUDE_CODE',
+            config: {
+              models: { model_services: ['cap_cat.cap_gateway.coding_default', first] },
+              default_models: { default_model: 'cap_cat.cap_gateway.coding_default' },
+            },
+          },
+        ],
+      },
+    };
+
+    expect(() =>
+      applyOfferSystemAiModelAndDiff(snapWithFirst, {
+        agent: 'CODING_AGENT_CLAUDE_CODE',
+        model: first,
+        acknowledged_risks: true,
+      })
+    ).toThrow(/nothing to draft/i);
+
+    const res = applyOfferSystemAiModelAndDiff(snapWithFirst, {
+      agent: 'CODING_AGENT_CLAUDE_CODE',
+      model: second,
+      acknowledged_risks: true,
+    });
+    expect(res.diffLines).toHaveLength(1);
+    expect(res.diffLines[0]?.newValue).toEqual(['cap_cat.cap_gateway.coding_default', first, second]);
+    const agents = res.newCodingAgentConfigDoc.enabled_agents as Array<{
+      agent: string;
+      config: { models: { model_services: string[] } };
+    }>;
+    expect(agents[0]?.config.models.model_services).toEqual(['cap_cat.cap_gateway.coding_default', first, second]);
+  });
 });
