@@ -754,7 +754,7 @@ def test_refuses_already_finalized_skill_when_on_disk_content_differs_requiring_
         assert all(c[0] in {"get_skill", "list_directory_contents", "download"} for c in reg.calls)
         assert reg.skills[f"skills/{fqn}"].etag == "etag-finalized"
 
-    # Also refuse if finalized skill exists in UC metadata but /Skills/... directory is missing/empty
+    # Also refuse if finalized skill exists in UC metadata but /Skills/... directory is missing/unreadable
     empty_reg = FakeSkillRegistry()
     empty_reg.skills[f"skills/{fqn}"] = SimpleNamespace(
         name=f"skills/{fqn}", etag="etag-empty", finalize_time="2026-11-30T12:00:00Z"
@@ -769,8 +769,25 @@ def test_refuses_already_finalized_skill_when_on_disk_content_differs_requiring_
             "skills/team-style/v1/team-style/refs/checklist.md": VALID_EXTRA_MD,
         },
     )
-    with pytest.raises(sp.SkillPublishError, match="publish a new version"):
+    with pytest.raises(sp.SkillPublishError, match="can't read the published version; refusing"):
+        sp.plan_skills(client_empty, same_root, ENV, "c")
+    with pytest.raises(sp.SkillPublishError, match="can't read the published version; refusing"):
         sp.publish_skills(client_empty, same_root, ENV, "c", approved_envelope=approved)
+
+    # Also refuse with "can't read the published version; refusing" when list_directory_contents raises a read error
+    err_reg = FakeSkillRegistry()
+    err_reg.skills[f"skills/{fqn}"] = SimpleNamespace(
+        name=f"skills/{fqn}", etag="etag-err", finalize_time="2026-11-30T12:00:00Z"
+    )
+    client_err = SimpleNamespace()
+    err_reg.attach(client_err)
+
+    def _broken_list(_path: str):
+        raise InternalError("transient storage read error")
+
+    client_err.files.list_directory_contents = _broken_list
+    with pytest.raises(sp.SkillPublishError, match="can't read the published version; refusing"):
+        sp.publish_skills(client_err, same_root, ENV, "c", approved_envelope=approved)
 
 
 def test_cleans_up_shell_created_by_this_run_when_upload_or_finalize_fails(kit, sp, tmp_path):
@@ -1419,7 +1436,8 @@ def test_sdk_files_api_list_and_download_hit_fs_skills_paths_without_rewriting()
 
 
 def test_skill_docs_explain_no_unpublish_and_rollback():
-    """Co-Owner 13:53Z #4: skill docs state clearly that published skill versions cannot be unpublished and how to roll back."""
+    """Co-Owner 13:53Z #4 + 17:52Z #4: skill docs state clearly that published skill versions cannot be unpublished,
+    how to roll back, and how per-file manifest SHA-256s differ from the bundle content digest."""
     repo = Path(__file__).resolve().parents[2]
     for rel in ("skills/README.md", ".agents/skills/kit-admin/change.md", "docs/admin-playbook.md"):
         text = re.sub(r"\s+", " ", (repo / rel).read_text(encoding="utf-8").lower())
@@ -1427,6 +1445,215 @@ def test_skill_docs_explain_no_unpublish_and_rollback():
         assert "coding-agent-config.json" in text, rel
         assert "earlier version" in text, rel
         assert "v<n+1>" in text, rel
+
+    readme = re.sub(r"\s+", " ", (repo / "skills/README.md").read_text(encoding="utf-8").lower())
+    assert "files_manifest" in readme
+    assert "per-file" in readme
+    assert "bundle content digest" in readme
+    assert "differs from" in readme
+
+
+def test_escape_skill_invisible_text_matches_shared_display_escape_fixture_and_all_extra_cf(kit_changes, sp):
+    """Co-Owner 17:52Z Fix #2 & #3: escape_skill_invisible_text escapes EVERY character in
+    Default_Ignorable_Code_Point ∪ Cf ∪ Co ∪ Cc against shared display-escape-cases.json PLUS
+    U+061C, U+2061..U+2064, U+206A..U+206F, U+FFF9..U+FFFB, and U+180E."""
+    changes = kit_changes["changes"]
+    repo = Path(__file__).resolve().parents[2]
+    fixture = json.loads((repo / "evals/harbor/tests/fixtures/display-escape-cases.json").read_text(encoding="utf-8"))
+
+    for case in fixture["multiline_cases"]:
+        raw = case["input"]
+        assert changes.skill_invisible_codes(raw) == case["expected_codes"], case["name"]
+        assert changes.escape_skill_invisible_text(raw, multiline=True) == case["expected_escaped"], case["name"]
+        assert sp.escape_skill_invisible_text(raw, multiline=True) == case["expected_escaped"], case["name"]
+
+    for case in fixture["inline_cases"]:
+        assert changes.escape_skill_invisible_text(case["input"], inline=True) == case["expected"], case["name"]
+        assert sp.escape_skill_invisible_text(case["input"], inline=True) == case["expected"], case["name"]
+
+    extra_cf_codepoints = [
+        0x061C,  # Arabic Letter Mark
+        0x2061, 0x2062, 0x2063, 0x2064,  # Invisible math operators
+        0x206A, 0x206B, 0x206C, 0x206D, 0x206E, 0x206F,  # Deprecated format characters
+        0xFFF9, 0xFFFA, 0xFFFB,  # Interlinear annotations
+        0x180E,  # Mongolian vowel separator
+    ]
+    for cp in extra_cf_codepoints:
+        ch = chr(cp)
+        expected = f"<U+{cp:04X}>"
+        assert changes.is_skill_invisible_char(ch) is True, expected
+        assert changes.skill_invisible_codes(f"pre{ch}post\n") == [f"U+{cp:04X}"]
+        assert changes.escape_skill_invisible_text(f"pre{ch}post\n") == f"pre{expected}post\n"
+        assert sp.escape_skill_invisible_text(f"pre\t{ch}\npost", inline=True) == f"pre {expected} post"
+
+
+def test_unified_skill_text_rule_matches_shared_skill_text_fixture_and_escapes_in_report_and_publish(
+    kit_changes, sp, tools, tmp_path, monkeypatch, capsys
+):
+    """Co-Owner 17:52Z Fix #1, #2, #3 (kills mutant E1):
+    - Every refused case in evals/harbor/tests/fixtures/skill-text-cases.json is rejected by skills_publish with exact
+      expected_codepoint and 1-based expected_line.
+    - Every allowed case in evals/harbor/tests/fixtures/skill-text-cases.json passes validation AND has every invisible
+      character visibly escaped as <U+XXXX> in BOTH changes.report() (approval text) AND skills_publish output
+      (format_published_skill / publish_skills lines_out / cap-deploy skills_publish step)."""
+    kit = kit_changes
+    changes = kit["changes"]
+    repo = Path(__file__).resolve().parents[2]
+    fixture = json.loads((repo / "evals/harbor/tests/fixtures/skill-text-cases.json").read_text(encoding="utf-8"))
+    assert len(fixture["allowed"]) >= 11
+    assert len(fixture["refused"]) >= 40
+
+    base_tree = {f"config/{ENV}/{n}": ("100644", b"{}\n") for n in changes.REQUIRED}
+
+    for idx, case in enumerate(fixture["allowed"]):
+        cid = case["id"]
+        sname = case["skill_name"]
+        fqn = f"c.cap_skills_stable.{sname}-v1"
+        raw_bytes = case["text"].encode("utf-8")
+        rel_skill = f"skills/{sname}/v1/{sname}/SKILL.md"
+
+        root = _make_kit_tree(tmp_path / f"allow_{idx}_{cid}", skill_fqns=[fqn], files={rel_skill: raw_bytes})
+        bundle = sp.validate_skill_source_dir(root, sname, "v1")
+        assert bundle.name == sname
+
+        # 1. Approval diff text (changes.report) escapes every invisible char as <U+XXXX> with zero raw invisible chars
+        cfg_bytes = json.dumps({"skills": {"names": [fqn]}}).encode("utf-8")
+        new_tree = {
+            **base_tree,
+            f"config/{ENV}/coding-agent-config.json": ("100644", cfg_bytes),
+            rel_skill: ("100644", raw_bytes),
+        }
+        diff_lines = changes.report(base_tree, new_tree, ENV, kit_yaml=({"catalog": "c"}, {"catalog": "c"}))
+        diff_joined = "\n".join(diff_lines)
+
+        # 2. Publish output (skills_publish.publish_skills lines_out & format_published_skill) also escapes every invisible char
+        reg = FakeSkillRegistry()
+        client = SimpleNamespace()
+        reg.attach(client)
+        approved = _approved_envelope(kit, [(f"skills.{fqn}", "create")])
+        pub_digests: dict[str, str] = {}
+        pub_lines: list[str] = []
+        published, skipped = sp.publish_skills(
+            client, root, ENV, "c", approved_envelope=approved, digests_out=pub_digests, lines_out=pub_lines
+        )
+        assert published == [fqn] and skipped == []
+        assert len(pub_lines) == 1
+        pub_line = pub_lines[0]
+        assert pub_line == sp.format_published_skill(fqn, bundle.content_sha256, bundle.files)
+
+        expected_codes = case["expected_invisible"]
+        assert changes.skill_invisible_codes(case["text"]) == expected_codes, cid
+        for code in expected_codes:
+            cp = int(code[2:], 16)
+            raw_ch = chr(cp)
+            escaped_tok = f"<{code}>"
+            assert raw_ch not in diff_joined, f"{cid}: raw {code} leaked unescaped into changes.report()"
+            assert raw_ch not in pub_line, f"{cid}: raw {code} leaked unescaped into publish_skills output"
+            assert escaped_tok in diff_joined, f"{cid}: {escaped_tok} missing from changes.report(): {diff_lines}"
+            assert escaped_tok in pub_line, f"{cid}: {escaped_tok} missing from publish_skills output: {pub_line}"
+        if not expected_codes:
+            assert "invisible Unicode" not in diff_joined, cid
+            assert "invisible Unicode" not in pub_line, cid
+
+    for idx, case in enumerate(fixture["refused"]):
+        cid = case["id"]
+        sname = case["skill_name"]
+        fqn = f"c.cap_skills_stable.{sname}-v1"
+        raw_bytes = case["text"].encode("utf-8")
+        rel_skill = f"skills/{sname}/v1/{sname}/SKILL.md"
+
+        # Direct _find_forbidden_skill_char parity check
+        found = sp._find_forbidden_skill_char(case["text"], allow_newlines_and_tabs=True)
+        assert found == (case["expected_codepoint"], case["expected_line"]), f"{cid}: got {found}"
+
+        # End-to-end validation refusal check
+        root = _make_kit_tree(tmp_path / f"refuse_{idx}_{cid}", skill_fqns=[fqn], files={rel_skill: raw_bytes})
+        with pytest.raises(sp.SkillPublishError) as exc_info:
+            sp.validate_skill_source_dir(root, sname, "v1")
+        msg = str(exc_info.value)
+        assert case["expected_codepoint"] in msg, f"{cid}: expected {case['expected_codepoint']} in {msg!r}"
+        assert f"line {case['expected_line']}:" in msg, f"{cid}: expected line {case['expected_line']} in {msg!r}"
+
+    # Verify end-to-end cap-deploy --mode apply skills_publish step lines also escape sneaky Cf (e.g. U+061C & U+2061)
+    sneaky_fqn = "c.cap_skills_stable.sneaky-cf-v1"
+    sneaky_md = (
+        "---\n"
+        "name: sneaky-cf\n"
+        'description: "Sneaky Cf visibility proof"\n'
+        "---\n\n"
+        "# Check\n\n"
+        "Arabic mark\u061cand math\u2061and annotation\ufff9and mvs\u180ehere.\n"
+    ).encode("utf-8")
+    cfg_dir = applied(tmp_path / "sneaky_cfg")
+    chg_folder = draft(kit, "chg-sneaky-1")
+    cfg_bytes = (json.dumps({"skills": {"names": [sneaky_fqn]}}, indent=2) + "\n").encode("utf-8")
+    body = change_set(
+        kit,
+        chg_folder,
+        cfg_dir,
+        {
+            f"config/{ENV}/coding-agent-config.json": cfg_bytes,
+            "skills/sneaky-cf/v1/sneaky-cf/SKILL.md": sneaky_md,
+        },
+    )
+    approved_pairs = {
+        "core": [],
+        "admin": [],
+        "terraform": [("restful_resource.coding_agent_config", "update"), (f"skills.{sneaky_fqn}", "create")],
+        "telemetry": [],
+        "evals": [],
+    }
+    signed_step = kit["deploy"].envelope.envelope(
+        kit["anchor"],
+        (body["base"]["release"], body["base"]["inputs"]),
+        (body["tree"]["release"], body["tree"]["inputs"]),
+        approved_pairs,
+    )
+    argv_apply = [
+        "--env", ENV, "--config", str(cfg_dir), "--mode", "apply",
+        "--change-id", "chg-sneaky-1", "--plan-run", str(PLAN_RUN),
+        "--approvers-group", GROUP, "--job-run", str(RUN),
+    ]
+    parsed_a = kit["deploy"].parse(["--release-zip", str(kit["zip"]), "--release", kit["anchor"], "--env", "dev", *argv_apply])
+    jobs = Jobs(parsed_a)
+    jobs.runs[PLAN_RUN] = {
+        "run_id": PLAN_RUN,
+        "job_id": JOB,
+        "status": {"state": "TERMINATED", "termination_details": {"code": "SUCCESS"}},
+        "job_parameters": [{"name": "mode", "value": "plan"}, {"name": "change", "value": "chg-sneaky-1"}],
+        "tasks": [{"run_id": PLAN_TASK}],
+    }
+    start_line = {"step": "start", "t": 0.1, "release": kit["anchor"], "env": ENV, "mode": "plan"}
+    jobs.outputs[PLAN_TASK] = {
+        "logs": "\n".join([json.dumps(start_line), json.dumps({"step": "envelope", "t": 9, **signed_step})])
+    }
+    monkeypatch.setattr(kit["deploy"].approvals, "check", lambda *a, **kw: ({**APPROVED, "change_id": "chg-sneaky-1"}, []))
+    apply_client = Client(workspace=Workspace({RECORD_AT: record(kit, environment=ENV, status="finished", finished_at="2026-12-01T00:00:00Z")}))
+    apply_client.api_client.jobs = jobs
+    reg_sneaky = FakeSkillRegistry()
+    reg_sneaky.attach(apply_client)
+    plan_show = {
+        "resource_changes": [{"address": "restful_resource.coding_agent_config", "change": {"actions": ["update"]}}],
+        "planned_values": {"outputs": {"catalog_users": {"sensitive": False, "value": []}}},
+    }
+    (tmp_path / "w_sneaky").mkdir()
+    capsys.readouterr()
+    rc_sneaky, _, _ = deploy_run(
+        kit,
+        tools,
+        *argv_apply,
+        runner=Seeing(apply_values(kit["commit"]), app=APP, show=plan_show, tf_plans=[2, 0], applies=[0]),
+        client=apply_client,
+        work_root=tmp_path / "w_sneaky",
+    )
+    apply_out = capsys.readouterr().out
+    assert rc_sneaky == 0, apply_out
+    [pub_step] = steps(apply_out, "skills_publish")
+    [pub_summary_line] = pub_step["lines"]
+    for tok in ("<U+061C>", "<U+2061>", "<U+FFF9>", "<U+180E>"):
+        assert tok in pub_summary_line, pub_summary_line
+    for raw_ch in ("\u061c", "\u2061", "\ufff9", "\u180e"):
+        assert raw_ch not in pub_summary_line
 
 
 def test_fresh_install_no_data_no_skills_configured_makes_zero_uc_calls(kit_changes, sp, tools, tmp_path, monkeypatch, capsys):

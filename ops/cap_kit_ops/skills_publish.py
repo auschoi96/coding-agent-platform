@@ -29,7 +29,6 @@ import json
 import os
 import re
 import stat
-import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -40,8 +39,6 @@ SKILL_SCHEMAS = frozenset({"cap_skills_stable", "cap_skills_beta"})
 SKILL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 SKILL_VERSION_RE = re.compile(r"^v[1-9][0-9]*$")
 SKILL_FILE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-SKILL_CONTROL_CHARS_RE = re.compile("[\x00-\x08\x0b-\x1f\x7f\x85\u2028\u2029]")
-SKILL_DESC_BAD_CHARS_RE = re.compile("[\x00-\x1f\x7f\x85\u2028\u2029\ufeff]")
 
 MAX_SKILL_FILE_BYTES = 256 * 1024
 MAX_SKILL_TOTAL_BYTES = 2 * 1024 * 1024
@@ -54,6 +51,7 @@ ENVELOPE_PREFIX = "skills."
 
 ALLOWED_SKILL_INVISIBLE_CHARS = changes.ALLOWED_SKILL_INVISIBLE_CHARS
 escape_skill_invisible_text = changes.escape_skill_invisible_text
+is_skill_invisible_char = changes.is_skill_invisible_char
 skill_content_sha256 = changes.skill_content_sha256
 _COMMENT_SHA256_RE = re.compile(r"\bsha256:([0-9a-f]{64})\b")
 
@@ -86,9 +84,20 @@ class PlannedSkillPublish:
         return self.bundle.content_sha256
 
 
-def format_published_skill(fqn: str, content_sha256: str) -> str:
-    """Human-readable publish summary line naming the skill FQN and its deterministic SHA-256 content digest."""
-    return f"published {envelope_key(fqn)} (sha256:{content_sha256})"
+def format_published_skill(
+    fqn: str,
+    content_sha256: str,
+    files: list[tuple[str, bytes]] | tuple[tuple[str, bytes], ...] | None = None,
+) -> str:
+    """Human-readable publish summary line naming the skill FQN, its deterministic SHA-256 content digest,
+    and any `<U+XXXX>` escaped invisible-Unicode warning."""
+    safe_fqn = escape_skill_invisible_text(fqn, inline=True)
+    base = f"published {envelope_key(safe_fqn)} (sha256:{content_sha256})"
+    if files:
+        inv_flag = changes.skill_invisible_flag(files, include_path=True)
+        if inv_flag:
+            return f"{base} [{inv_flag}]"
+    return base
 
 
 def envelope_key(fqn: str) -> str:
@@ -102,7 +111,7 @@ def envelope_pairs(planned: list[PlannedSkillPublish]) -> list[tuple[str, str]]:
 def parse_skill_fqn(fqn: object, expected_catalog: str) -> tuple[str, str, str, str, str]:
     """Validate `<catalog>.<cap_skills_stable|cap_skills_beta>.<name>-v<N>` and return
     `(catalog, schema, skill_id, name, version_tag)`."""
-    if type(fqn) is not str or not fqn or fqn.strip() != fqn or SKILL_DESC_BAD_CHARS_RE.search(fqn):
+    if type(fqn) is not str or not fqn or fqn.strip() != fqn or _find_forbidden_skill_char(fqn, allow_newlines_and_tabs=False) is not None:
         raise SkillPublishError(f"coding-agent-config.json skills.names entry {fqn!r} must be a non-empty plain string")
     parts = fqn.split(".")
     if len(parts) != 3 or any(not p or len(p) > 255 for p in parts):
@@ -267,39 +276,81 @@ def _validate_rel_segments(rel_posix: str, where: str, *, max_depth: int) -> Non
             raise SkillPublishError(f"{where}: invalid path segment {seg!r} in {rel_posix!r}")
 
 
-def _is_forbidden_skill_invisible_char(ch: str, cp: int) -> bool:
-    """Two-tier invisible-character rule (Co-owner + M17, 2026-12-01):
-    - YAML config files refuse all Cf/Co/Tag characters (enforced in changes.check_plain_yaml).
-    - Skill text (`SKILL.md` and companion files) REFUSES:
-      * Unicode Tag characters (`U+E0000..U+E007F`),
-      * Bidi embedding/override/isolate controls (`U+202A..U+202E`, `U+2066..U+2069`),
-      * Private-Use characters across all planes (`unicodedata.category(ch) == "Co"`), and
-      * Byte-order mark (`U+FEFF`),
-      while ALLOWING other `Cf` characters needed in natural-language text and emoji
-      (`U+200C` ZWNJ, `U+200D` ZWJ, `U+200E` LRM, `U+200F` RLM, `U+200B` ZWSP, `U+2060` WJ, `U+00AD` SHY),
-      which approval surfaces escape visibly in red."""
-    if cp == 0xFEFF:
-        return True
-    if 0xE0000 <= cp <= 0xE007F:
-        return True
-    if (0x202A <= cp <= 0x202E) or (0x2066 <= cp <= 0x2069):
-        return True
-    return unicodedata.category(ch) == "Co"
-
-
 def _is_variation_selector(cp: int) -> bool:
     return (
-        (0xFE00 <= cp <= 0xFE0F)
-        or (0xE0100 <= cp <= 0xE01EF)
-        or (0x180B <= cp <= 0x180D)
+        0xFE00 <= cp <= 0xFE0F
+        or 0xE0100 <= cp <= 0xE01EF
+        or 0x180B <= cp <= 0x180D
         or cp == 0x180F
     )
 
 
+def _is_forbidden_skill_invisible_char(ch: str, cp: int | None = None) -> bool:
+    """Single-codepoint skill-text refusal predicate (ignoring context-sensitive VS runs; tab/LF allowed in multiline):
+    REFUSE C0 (`<= 0x001F` except `0x09`/`0x0A`), DEL (`0x007F`), C1 (`0x0080..0x009F`), `U+2028`, `U+2029`,
+    BOM (`U+FEFF`), bidi (`U+202A..U+202E`, `U+2066..U+2069`), Unicode Tags (`U+E0000..U+E007F`), and `Co`
+    (`U+E000..U+F8FF`, `U+F0000..U+FFFFD`, `U+100000..U+10FFFD`)."""
+    if cp is None:
+        cp = ord(ch)
+    if cp in (0x09, 0x0A):
+        return False
+    return (
+        cp <= 0x001F
+        or cp == 0x007F
+        or 0x0080 <= cp <= 0x009F
+        or cp in (0x2028, 0x2029, 0xFEFF)
+        or 0x202A <= cp <= 0x202E
+        or 0x2066 <= cp <= 0x2069
+        or 0xE0000 <= cp <= 0xE007F
+        or 0xE000 <= cp <= 0xF8FF
+        or 0xF0000 <= cp <= 0xFFFFD
+        or 0x100000 <= cp <= 0x10FFFD
+    )
+
+
+def _find_forbidden_skill_char(text: str, *, allow_newlines_and_tabs: bool = True) -> tuple[str, int] | None:
+    """Return `(U+XXXX, 1_based_line)` for the first forbidden control/invisible/PUA char or VS run, or `None`.
+
+    Unified skill-text invisible-character rule (identical to `evals/harbor/cap_harbor/draft_change.py:_find_forbidden_skill_char`):
+    - REFUSE: C0 controls (`<= 0x001F`, except tab `0x09` and LF `0x0A` when allowed), DEL (`0x007F`),
+      C1 (`0x0080..0x009F`, incl. NEL `U+0085`), `U+2028`, `U+2029`, BOM (`U+FEFF`), bidi embedding/override
+      (`U+202A..U+202E`) and bidi isolates (`U+2066..U+2069`), Unicode Tags (`U+E0000..U+E007F`), Private-Use `Co`
+      (`U+E000..U+F8FF`, `U+F0000..U+FFFFD`, `U+100000..U+10FFFD`), and variation-selector runs (`>= 2` consecutive
+      or `> 4` per line across `U+FE00..U+FE0F`, `U+E0100..U+E01EF`, `U+180B..U+180D`, `U+180F`).
+    - ALLOW: All other `Cf` / `Default_Ignorable` characters (`ZWJ` `U+200D`, `ZWNJ` `U+200C`, `LRM` `U+200E`,
+      `RLM` `U+200F`, `ZWSP` `U+200B`, `WJ` `U+2060`, `SHY` `U+00AD`, `U+061C`, `U+2061..U+2064`, `U+206A..U+206F`,
+      `U+FFF9..U+FFFB`, `U+180E`, single `VS16` `U+FE0F`, `CGJ` `U+034F`, Hangul fillers `U+3164`/`U+FFA0`/`U+1160`),
+      which approval and publish surfaces escape visibly as `<U+XXXX>`.
+    """
+    line = 1
+    consecutive_vs = 0
+    line_vs_count = 0
+    for ch in text:
+        cp = ord(ch)
+        if cp == 0x0A:
+            if not allow_newlines_and_tabs:
+                return f"U+{cp:04X}", line
+            line += 1
+            consecutive_vs = 0
+            line_vs_count = 0
+            continue
+        if cp == 0x09 and allow_newlines_and_tabs:
+            consecutive_vs = 0
+            continue
+        if cp == 0x09 or _is_forbidden_skill_invisible_char(ch, cp):
+            return f"U+{cp:04X}", line
+        if _is_variation_selector(cp):
+            consecutive_vs += 1
+            line_vs_count += 1
+            if consecutive_vs >= 2 or line_vs_count > 4:
+                return f"U+{cp:04X}", line
+        else:
+            consecutive_vs = 0
+    return None
+
+
 def validate_skill_text_bytes(raw_bytes: bytes, label: str) -> str:
-    """Validate that `raw_bytes` is non-empty, bounded, UTF-8 text without NUL, binary, BOM, CR, control chars,
-    forbidden invisible Unicode (Tag `U+E0000..U+E007F`, bidi `U+202A..U+202E`/`U+2066..U+2069`, or `Co`),
-    or variation-selector smuggling runs (`>= 2` consecutive or `> 4` per line)."""
+    """Validate that `raw_bytes` is non-empty, bounded, UTF-8 text passing `_find_forbidden_skill_char`."""
     if len(raw_bytes) == 0:
         raise SkillPublishError(f"{label}: skill file cannot be empty")
     if len(raw_bytes) > MAX_SKILL_FILE_BYTES:
@@ -312,39 +363,24 @@ def validate_skill_text_bytes(raw_bytes: bytes, label: str) -> str:
         text = raw_bytes.decode("utf-8", errors="strict")
     except UnicodeDecodeError:
         raise SkillPublishError(f"{label}: binary or non-UTF-8 content is forbidden in skill files") from None
-    ctrl = SKILL_CONTROL_CHARS_RE.search(text)
-    if ctrl:
-        line_no = text.count("\n", 0, ctrl.start()) + 1
-        cp = ord(ctrl.group())
-        raise SkillPublishError(
-            f"{label} line {line_no}: CR/CRLF and control characters other than \\n and \\t (U+{cp:04X}) "
-            "are forbidden in skill files"
-        )
-    line_no = 1
-    consec_vs = 0
-    line_vs = 0
-    for ch in text:
-        if ch == "\n":
-            line_no += 1
-            consec_vs = 0
-            line_vs = 0
-            continue
-        cp = ord(ch)
-        if _is_forbidden_skill_invisible_char(ch, cp):
+    bad_char = _find_forbidden_skill_char(text, allow_newlines_and_tabs=True)
+    if bad_char is not None:
+        codepoint, line_no = bad_char
+        cp = int(codepoint[2:], 16)
+        if cp <= 0x001F or cp == 0x007F or 0x0080 <= cp <= 0x009F or cp in (0x2028, 0x2029):
             raise SkillPublishError(
-                f"{label} line {line_no}: forbidden Unicode character U+{cp:04X} "
-                "(BOM, bidi override/isolate, Tag, or Private-Use Co) in skill file"
+                f"{label} line {line_no}: CR/CRLF and control characters other than \\n and \\t ({codepoint}) "
+                "are forbidden in skill files"
             )
         if _is_variation_selector(cp):
-            consec_vs += 1
-            line_vs += 1
-            if consec_vs >= 2 or line_vs > 4:
-                raise SkillPublishError(
-                    f"{label} line {line_no}: forbidden variation-selector run at U+{cp:04X} "
-                    "(at most 1 consecutive and 4 per line allowed) in skill file"
-                )
-        else:
-            consec_vs = 0
+            raise SkillPublishError(
+                f"{label} line {line_no}: forbidden variation-selector run at {codepoint} "
+                "(at most 1 consecutive and 4 per line allowed) in skill file"
+            )
+        raise SkillPublishError(
+            f"{label} line {line_no}: forbidden Unicode character {codepoint} "
+            "(BOM, bidi override/isolate, Tag, or Private-Use Co) in skill file"
+        )
     if not text.strip():
         raise SkillPublishError(f"{label}: skill file cannot be whitespace-only")
     return text
@@ -469,8 +505,12 @@ def validate_skill_frontmatter(text: str, *, expected_name: str, label: str = "S
     fm_desc = mapping["description"].strip()
     if not fm_desc:
         raise SkillPublishError(f"{label} frontmatter description cannot be empty")
-    if SKILL_DESC_BAD_CHARS_RE.search(fm_desc):
-        raise SkillPublishError(f"{label} frontmatter description must be single-line plain text")
+    bad_desc = _find_forbidden_skill_char(fm_desc, allow_newlines_and_tabs=False)
+    if bad_desc is not None:
+        codepoint, _ = bad_desc
+        raise SkillPublishError(
+            f"{label} frontmatter description must be single-line plain text (forbidden character {codepoint})"
+        )
     if len(fm_desc) > MAX_SKILL_DESCRIPTION_CHARS:
         raise SkillPublishError(
             f"{label} frontmatter description ({len(fm_desc)} chars) exceeds maximum of "
@@ -712,7 +752,8 @@ def _read_published_skill_files(
             if _is_not_found(exc) and not rel_dir:
                 return False
             raise SkillPublishError(
-                f"Unity Catalog skill files under {dir_path} can't be listed ({type(exc).__name__})"
+                f"Unity Catalog skill skills/{fqn} is already finalized, and cap-deploy can't read the published version; "
+                f"refusing ({dir_path} can't be listed: {type(exc).__name__})"
             ) from None
         for entry in sorted(entries, key=lambda e: (getattr(e, "name", None) or getattr(e, "path", None) or "")):
             raw_name = getattr(entry, "name", None)
@@ -749,7 +790,8 @@ def _read_published_skill_files(
                 if _is_not_found(exc):
                     return False
                 raise SkillPublishError(
-                    f"Unity Catalog skill file {file_path} can't be read ({type(exc).__name__})"
+                    f"Unity Catalog skill skills/{fqn} is already finalized, and cap-deploy can't read the published version; "
+                    f"refusing ({file_path} can't be read: {type(exc).__name__})"
                 ) from None
             if len(data) > MAX_SKILL_FILE_BYTES:
                 return False
@@ -773,19 +815,25 @@ def _verify_finalized_skill_matches_bundle(
     skill_id: str,
     bundle: ValidatedSkillBundle,
 ) -> None:
-    """Verify an already-finalized UC skill matches on-disk `bundle` byte-for-byte; refuse with 'publish a new version' if not."""
+    """Verify an already-finalized UC skill matches on-disk `bundle` byte-for-byte; refuse if unreadable or modified."""
     published_files = _read_published_skill_files(client, fqn, catalog, schema, skill_id)
-    published_sha = skill_content_sha256(published_files) if published_files is not None else None
+    if not published_files:
+        raise SkillPublishError(
+            f"Unity Catalog skill skills/{fqn} is already finalized, and cap-deploy can't read the published version; "
+            f"refusing to assume it matches {bundle.source_dir} (sha256:{bundle.content_sha256}). "
+            f"Verify storage permissions on /Skills/{catalog}/{schema}/{skill_id} or publish a new version "
+            f"(copy {bundle.source_dir} to the next v<N+1> folder and update coding-agent-config.json)"
+        )
+    published_sha = skill_content_sha256(published_files)
     comment_text = getattr(existing, "comment", None) or ""
     comment_match = _COMMENT_SHA256_RE.search(comment_text) if isinstance(comment_text, str) else None
     comment_sha = comment_match.group(1) if comment_match else None
     if (
-        published_files is None
-        or published_files != bundle.files
+        published_files != bundle.files
         or published_sha != bundle.content_sha256
         or (comment_sha is not None and comment_sha != bundle.content_sha256)
     ):
-        shown_pub = published_sha or comment_sha or "missing"
+        shown_pub = published_sha or comment_sha
         raise SkillPublishError(
             f"Unity Catalog skill skills/{fqn} is already finalized with different content "
             f"(published sha256:{shown_pub}, on-disk {bundle.source_dir} sha256:{bundle.content_sha256}); "
@@ -836,6 +884,7 @@ def publish_skills(
     *,
     approved_envelope: dict | None,
     digests_out: dict[str, str] | None = None,
+    lines_out: list[str] | None = None,
 ) -> tuple[list[str], list[str]]:
     """Publish unfinalized skills referenced by `coding-agent-config.json` `skills.names` to Unity Catalog.
 
@@ -945,5 +994,7 @@ def publish_skills(
             ) from None
 
         published.append(fqn)
+        if lines_out is not None:
+            lines_out.append(format_published_skill(fqn, bundle.content_sha256, bundle.files))
 
     return published, already_published

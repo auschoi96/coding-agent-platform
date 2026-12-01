@@ -621,10 +621,13 @@ UPGRADE_ONLY = "upgrade only: no input changes"
 SKILL_REPORT_SCHEMAS = ("cap_skills_stable", "cap_skills_beta")
 SKILL_REPORT_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 SKILL_REPORT_VER = re.compile(r"v[1-9][0-9]*")
-SKILL_INLINE_CTRL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
-# Allowed invisible characters in skill text ("allowed but visible" on approval surfaces: Co-owner rule).
+SKILL_INLINE_WHITESPACE = re.compile(r"[\t\r\n]+")
+# Named examples of allowed Cf characters in skill text (the unified rule allows non-bidi/non-Tag/non-BOM Cf & Default_Ignorable
+# characters while escaping EVERY Default_Ignorable/Cf/Co/Cc character visibly as <U+XXXX> on approval and publish surfaces).
 ALLOWED_SKILL_INVISIBLE_CHARS = {
     0x00AD: "SHY",   # Soft Hyphen
+    0x061C: "ALM",   # Arabic Letter Mark
+    0x180E: "MVS",   # Mongolian Vowel Separator
     0x200B: "ZWSP",  # Zero Width Space
     0x200C: "ZWNJ",  # Zero Width Non-Joiner
     0x200D: "ZWJ",   # Zero Width Joiner
@@ -662,29 +665,61 @@ def skill_content_sha256(files: list[tuple[str, bytes]] | tuple[tuple[str, bytes
     return h.hexdigest()
 
 
-def is_skill_invisible_char(ch: str) -> bool:
-    """True for any invisible/format/tag/private-use/variation-selector character that approval text must escape as `<U+XXXX>`."""
-    cp = ord(ch)
-    if cp in ALLOWED_SKILL_INVISIBLE_CHARS:
-        return True
-    if 0xE0000 <= cp <= 0xE007F:
-        return True
-    if (0xFE00 <= cp <= 0xFE0F) or (0xE0100 <= cp <= 0xE01EF) or (0x180B <= cp <= 0x180D) or cp == 0x180F:
-        return True
-    if cp in (0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x3164, 0xFFA0):
-        return True
-    return unicodedata.category(ch) in ("Cf", "Co")
+def _is_default_ignorable_codepoint(cp: int) -> bool:
+    """Unicode Default_Ignorable_Code_Point ranges."""
+    return (
+        cp in (0x00AD, 0x034F, 0x061C, 0x3164, 0xFEFF, 0xFFA0)
+        or 0x115F <= cp <= 0x1160
+        or 0x17B4 <= cp <= 0x17B5
+        or 0x180B <= cp <= 0x180F
+        or 0x200B <= cp <= 0x200F
+        or 0x202A <= cp <= 0x202E
+        or 0x2060 <= cp <= 0x206F
+        or 0xFE00 <= cp <= 0xFE0F
+        or 0xFFF0 <= cp <= 0xFFF8
+        or 0x1BCA0 <= cp <= 0x1BCA3
+        or 0x1D173 <= cp <= 0x1D17A
+        or 0xE0000 <= cp <= 0xE0FFF
+    )
 
 
-def escape_skill_invisible_text(text: str) -> str:
-    """Escape every invisible Unicode character (`ZWJ`, `ZWNJ`, `LRM`, `RLM`, `ZWSP`, `WJ`, `SHY`, etc.) as `<U+XXXX>`."""
-    if not any(is_skill_invisible_char(ch) for ch in text):
+def is_skill_invisible_char(ch: str, *, multiline: bool = True) -> bool:
+    """True for every character in `Default_Ignorable_Code_Point ∪ Cf ∪ Co ∪ Cc` (preserving `\\t`, `\\n`, `\\r` when `multiline=True`)."""
+    if multiline and ch in ("\t", "\n", "\r"):
+        return False
+    return unicodedata.category(ch) in ("Cc", "Cf", "Co") or _is_default_ignorable_codepoint(ord(ch))
+
+
+def skill_invisible_codes(text: str) -> list[str]:
+    """Unique `U+XXXX` codepoints (in order of first appearance) for all invisible characters in `text` (preserving `\\t`/`\\n`/`\\r`)."""
+    codes: list[str] = []
+    seen: set[str] = set()
+    for ch in text:
+        if is_skill_invisible_char(ch, multiline=True):
+            code = f"U+{ord(ch):04X}"
+            if code not in seen:
+                seen.add(code)
+                codes.append(code)
+    return codes
+
+
+def escape_skill_invisible_text(text: str, *, multiline: bool = True, inline: bool = False) -> str:
+    """Escape every character in `Default_Ignorable_Code_Point ∪ Cf ∪ Co ∪ Cc` as `<U+XXXX>`.
+
+    - `multiline=True` (default): preserves normal multiline `\\n`, `\\r`, `\\t` and escapes all other invisible/control characters.
+    - `inline=True`: collapses `\\t`, `\\r`, `\\n` runs to single spaces, escapes every remaining `Default_Ignorable ∪ Cf ∪ Co ∪ Cc`
+      character as `<U+XXXX>`, and softens `[`/`]` to `(`/`)` for single-line report flags.
+    """
+    if inline:
+        collapsed = SKILL_INLINE_WHITESPACE.sub(" ", text)
+        return escape_skill_invisible_text(collapsed, multiline=False).replace("[", "(").replace("]", ")").strip()
+    if not any(is_skill_invisible_char(ch, multiline=multiline) for ch in text):
         return text
-    return "".join(f"<U+{ord(ch):04X}>" if is_skill_invisible_char(ch) else ch for ch in text)
+    return "".join(f"<U+{ord(ch):04X}>" if is_skill_invisible_char(ch, multiline=multiline) else ch for ch in text)
 
 
-def _skill_invisible_flag(files: list[tuple[str, bytes]], *, include_path: bool) -> str | None:
-    """Flag and escape (`<U+XXXX>`) any invisible Unicode characters present in skill text so approvers see them."""
+def skill_invisible_flag(files: list[tuple[str, bytes]] | tuple[tuple[str, bytes], ...], *, include_path: bool) -> str | None:
+    """Flag and escape (`<U+XXXX>`) any invisible Unicode or control characters present in skill text so approvers see them."""
     codes: list[str] = []
     seen_codes: set[str] = set()
     previews: list[str] = []
@@ -696,7 +731,7 @@ def _skill_invisible_flag(files: list[tuple[str, bytes]], *, include_path: bool)
         except UnicodeDecodeError:
             continue
         for line_no, raw_line in enumerate(text.split("\n"), 1):
-            line_codes = [f"<U+{ord(ch):04X}>" for ch in raw_line if is_skill_invisible_char(ch)]
+            line_codes = [f"<U+{ord(ch):04X}>" for ch in raw_line if is_skill_invisible_char(ch, multiline=True)]
             if not line_codes:
                 continue
             for code in line_codes:
@@ -704,7 +739,7 @@ def _skill_invisible_flag(files: list[tuple[str, bytes]], *, include_path: bool)
                     seen_codes.add(code)
                     codes.append(code)
             if len(previews) < 8:
-                cleaned = SKILL_INLINE_CTRL.sub(" ", escape_skill_invisible_text(raw_line)).replace("[", "(").replace("]", ")").strip()
+                cleaned = escape_skill_invisible_text(raw_line, inline=True)
                 if len(cleaned) > 160:
                     first_idx = cleaned.find("<U+")
                     start = max(0, first_idx - 40) if first_idx >= 0 else 0
@@ -715,6 +750,9 @@ def _skill_invisible_flag(files: list[tuple[str, bytes]], *, include_path: bool)
     if not codes:
         return None
     return f"invisible Unicode ({', '.join(codes)}): {'; '.join(previews)}"
+
+
+_skill_invisible_flag = skill_invisible_flag
 
 
 def _configured_skill_names(tree: Tree, env: str) -> list[str]:

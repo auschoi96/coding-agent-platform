@@ -17,6 +17,13 @@ skills/<name>/v<N>/<name>/SKILL.md
   bundles before Terraform updates `coding-agent-config.json`, recording a deterministic SHA-256 content digest over sorted
   `(rel_path, bytes)`. Publishing to Unity Catalog is blocked on Default Storage (gap 41), and skills don't reach machines on the MDM
   path (gap 62).
+- **Per-file manifest SHA-256s vs. bundle content digest.** Skill drafting and change sets record **per-file SHA-256s**
+  (`sha256(file_bytes)` for each individual file in `files_manifest`, `change.json` `files[].sha256`, and `INPUTS`/`MANIFEST`), which
+  verify each staged or overlaid file's raw bytes on its own. Unity Catalog skill publishing and approval summaries (`publish skills.<fqn>`,
+  `published skills.<fqn>`, and `Skill.comment`) record a **bundle content digest** (`sha256:<hex>` computed over all normalized bundle
+  files in sorted POSIX `rel_path` order framed as `<rel_path>\0<byte_len>\0<raw_bytes>`), which commits to the whole skill version's
+  relative paths, file boundaries, and contents together — so even for a single-file `SKILL.md` bundle, the bundle `sha256:<hex>`
+  intentionally differs from the raw per-file `sha256(SKILL.md)`.
 - **No unpublish, and how to roll back.** Published Unity Catalog skill versions cannot be unpublished or overwritten in place: once a
   version `<name>-v<N>` is finalized, `cap-deploy` verifies its SHA-256 content digest against the published files and refuses any
   in-place content edit (`publish a new version`). Rolling back means either pointing `config/<env>/coding-agent-config.json`

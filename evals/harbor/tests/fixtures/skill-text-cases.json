@@ -1,0 +1,449 @@
+{
+  "description": "Shared skill-text Unicode validation cases for cap-deploy (ops/cap_kit_ops/skills_publish.py) and Harbor/Command Center skill drafting (evals/harbor/cap_harbor/draft_change.py). Refuses C0 (except tab/LF), DEL, C1, U+2028/U+2029, BOM, bidi overrides/isolates, Unicode Tags, Private-Use Co across all planes, and variation-selector runs (>= 2 consecutive or > 4 per line). Allows all other Cf and Default_Ignorable characters, which approval and publish surfaces escape as <U+XXXX>.",
+  "allowed": [
+    {
+      "id": "plain_tabs_and_lf",
+      "description": "Ordinary ASCII text with tab (U+0009) and LF (U+000A)",
+      "skill_name": "team-style",
+      "text": "---\nname: team-style\ndescription: \"Skill fixture test case\"\n---\n\n# Style\n\ncol1\tcol2\nline2\n",
+      "expected_invisible": []
+    },
+    {
+      "id": "zwj_emoji_200d",
+      "description": "Compound emoji with ZWJ (U+200D)",
+      "skill_name": "team-style",
+      "text": "---\nname: team-style\ndescription: \"Skill fixture test case\"\n---\n\n# Team\n\nBuilt for \ud83d\udc69\u200d\ud83d\udcbb engineers.\n",
+      "expected_invisible": [
+        "U+200D"
+      ]
+    },
+    {
+      "id": "persian_zwnj_200c",
+      "description": "Persian text with ZWNJ (U+200C)",
+      "skill_name": "team-style",
+      "text": "---\nname: team-style\ndescription: \"Skill fixture test case\"\n---\n\n# Guide\n\n\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645\n",
+      "expected_invisible": [
+        "U+200C"
+      ]
+    },
+    {
+      "id": "lrm_rlm_zwsp_wj_shy",
+      "description": "LRM (U+200E), RLM (U+200F), ZWSP (U+200B), WJ (U+2060), and SHY (U+00AD)",
+      "skill_name": "team-style",
+      "text": "---\nname: team-style\ndescription: \"Skill fixture test case\"\n---\n\n# Marks\n\na\u200eb\u200fc\u200bd\u2060e\u00adf\n",
+      "expected_invisible": [
+        "U+200E",
+        "U+200F",
+        "U+200B",
+        "U+2060",
+        "U+00AD"
+      ]
+    },
+    {
+      "id": "arabic_letter_mark_061c",
+      "description": "Arabic Letter Mark (U+061C)",
+      "skill_name": "team-style",
+      "text": "---\nname: team-style\ndescription: \"Skill fixture test case\"\n---\n\n# ALM\n\ntoken\u061cvalue\n",
+      "expected_invisible": [
+        "U+061C"
+      ]
+    },
+    {
+      "id": "invisible_math_operators_2061_2064",
+      "description": "Invisible math operators (U+2061..U+2064)",
+      "skill_name": "team-style",
+      "text": "---\nname: team-style\ndescription: \"Skill fixture test case\"\n---\n\n# Math\n\nf\u2061x\u2062y\u2063z\u2064w\n",
+      "expected_invisible": [
+        "U+2061",
+        "U+2062",
+        "U+2063",
+        "U+2064"
+      ]
+    },
+    {
+      "id": "deprecated_format_206a_206f",
+      "description": "Deprecated format characters (U+206A..U+206F)",
+      "skill_name": "team-style",
+      "text": "---\nname: team-style\ndescription: \"Skill fixture test case\"\n---\n\n# Legacy Cf\n\na\u206ab\u206bc\u206cd\u206de\u206ef\u206fg\n",
+      "expected_invisible": [
+        "U+206A",
+        "U+206B",
+        "U+206C",
+        "U+206D",
+        "U+206E",
+        "U+206F"
+      ]
+    },
+    {
+      "id": "interlinear_annotations_fff9_fffb",
+      "description": "Interlinear annotation characters (U+FFF9..U+FFFB)",
+      "skill_name": "team-style",
+      "text": "---\nname: team-style\ndescription: \"Skill fixture test case\"\n---\n\n# Ruby\n\n\ufff9base\ufffagloss\ufffb\n",
+      "expected_invisible": [
+        "U+FFF9",
+        "U+FFFA",
+        "U+FFFB"
+      ]
+    },
+    {
+      "id": "mongolian_vowel_separator_180e",
+      "description": "Mongolian vowel separator (U+180E)",
+      "skill_name": "team-style",
+      "text": "---\nname: team-style\ndescription: \"Skill fixture test case\"\n---\n\n# MVS\n\nword\u180esuffix\n",
+      "expected_invisible": [
+        "U+180E"
+      ]
+    },
+    {
+      "id": "single_vs16_and_four_per_line",
+      "description": "Single VS16 (U+FE0F) and up to 4 non-consecutive VS16 on one line",
+      "skill_name": "team-style",
+      "text": "---\nname: team-style\ndescription: \"Skill fixture test case\"\n---\n\n# Emoji\n\n\u2764\ufe0f \u2600\ufe0f \u2601\ufe0f \u2728\ufe0f\nNext \u2764\ufe0f line.\n",
+      "expected_invisible": [
+        "U+FE0F"
+      ]
+    },
+    {
+      "id": "cgj_and_hangul_fillers",
+      "description": "CGJ (U+034F) and Hangul fillers (U+3164, U+FFA0, U+1160)",
+      "skill_name": "team-style",
+      "text": "---\nname: team-style\ndescription: \"Skill fixture test case\"\n---\n\n# Ignorables\n\na\u034fb\u3164c\uffa0d\u1160e\n",
+      "expected_invisible": [
+        "U+034F",
+        "U+3164",
+        "U+FFA0",
+        "U+1160"
+      ]
+    }
+  ],
+  "refused": [
+    {
+      "id": "c0_soh_0001",
+      "description": "C0 SOH (U+0001) on line 6",
+      "skill_name": "team-style",
+      "text": "---\nname: team-style\ndescription: \"Skill fixture test case\"\n---\n\nbad\u0001char\n",
+      "expected_codepoint": "U+0001",
+      "expected_line": 6
+    },
+    {
+      "id": "c0_bel_0007",
+      "description": "C0 BEL (U+0007) on line 6",
+      "skill_name": "team-style",
+      "text": "---\nname: team-style\ndescription: \"Skill fixture test case\"\n---\n\nbell\u0007here\n",
+      "expected_codepoint": "U+0007",
+      "expected_line": 6
+    },
+    {
+      "id": "c0_bs_0008",
+      "description": "C0 BS (U+0008) on line 6",
+      "skill_name": "team-style",
+      "text": "---\nname: team-style\ndescription: \"Skill fixture test case\"\n---\n\nback\bspace\n",
+      "expected_codepoint": "U+0008",
+      "expected_line": 6
+    },
+    {
+      "id": "c0_vt_000b",
+      "description": "C0 VT (U+000B) on line 6",
+      "skill_name": "team-style",
+      "text": "---\nname: team-style\ndescription: \"Skill fixture test case\"\n---\n\nvert\u000btab\n",
+      "expected_codepoint": "U+000B",
+      "expected_line": 6
+    },
+    {
+      "id": "c0_ff_000c",
+      "description": "C0 FF (U+000C) on line 6",
+      "skill_name": "team-style",
+      "text": "---\nname: team-style\ndescription: \"Skill fixture test case\"\n---\n\nform\ffeed\n",
+      "expected_codepoint": "U+000C",
+      "expected_line": 6
+    },
+    {
+      "id": "c0_cr_000d",
+      "description": "Carriage return CR (U+000D) on line 2",
+      "skill_name": "team-style",
+      "text": "---\nname: team-style\r\ndescription: \"CR\"\n---\n\n# Body\n",
+      "expected_codepoint": "U+000D",
+      "expected_line": 2
+    },
+    {
+      "id": "c0_esc_001b",
+      "description": "C0 ESC (U+001B) on line 7",
+      "skill_name": "team-style",
+      "text": "---\nname: team-style\ndescription: \"Skill fixture test case\"\n---\n\n# Header\nansi\u001b[31mred\n",
+      "expected_codepoint": "U+001B",
+      "expected_line": 7
+    },
+    {
+      "id": "c0_us_001f",
+      "description": "C0 US (U+001F) on line 6",
+      "skill_name": "team-style",
+      "text": "---\nname: team-style\ndescription: \"Skill fixture test case\"\n---\n\nunit\u001fsep\n",
+      "expected_codepoint": "U+001F",
+      "expected_line": 6
+    },
+    {
+      "id": "del_007f",
+      "description": "DEL (U+007F) on line 6",
+      "skill_name": "team-style",
+      "text": "---\nname: team-style\ndescription: \"Skill fixture test case\"\n---\n\ndel\u007fchar\n",
+      "expected_codepoint": "U+007F",
+      "expected_line": 6
+    },
+    {
+      "id": "c1_pad_0080",
+      "description": "C1 PAD (U+0080) on line 6",
+      "skill_name": "team-style",
+      "text": "---\nname: team-style\ndescription: \"Skill fixture test case\"\n---\n\nc1\u0080start\n",
+      "expected_codepoint": "U+0080",
+      "expected_line": 6
+    },
+    {
+      "id": "c1_nel_0085",
+      "description": "C1 NEL (U+0085) on line 6",
+      "skill_name": "team-style",
+      "text": "---\nname: team-style\ndescription: \"Skill fixture test case\"\n---\n\nline\u0085next\n",
+      "expected_codepoint": "U+0085",
+      "expected_line": 6
+    },
+    {
+      "id": "c1_csi_009b",
+      "description": "C1 CSI (U+009B) on line 7",
+      "skill_name": "team-style",
+      "text": "---\nname: team-style\ndescription: \"Skill fixture test case\"\n---\n\n# Header\ncsi\u009b31m\n",
+      "expected_codepoint": "U+009B",
+      "expected_line": 7
+    },
+    {
+      "id": "c1_apc_009f",
+      "description": "C1 APC (U+009F) on line 6",
+      "skill_name": "team-style",
+      "text": "---\nname: team-style\ndescription: \"Skill fixture test case\"\n---\n\nc1\u009fend\n",
+      "expected_codepoint": "U+009F",
+      "expected_line": 6
+    },
+    {
+      "id": "line_separator_2028",
+      "description": "Unicode line separator (U+2028) on line 6",
+      "skill_name": "team-style",
+      "text": "---\nname: team-style\ndescription: \"Skill fixture test case\"\n---\n\nline\u2028sep\n",
+      "expected_codepoint": "U+2028",
+      "expected_line": 6
+    },
+    {
+      "id": "paragraph_separator_2029",
+      "description": "Unicode paragraph separator (U+2029) on line 6",
+      "skill_name": "team-style",
+      "text": "---\nname: team-style\ndescription: \"Skill fixture test case\"\n---\n\npara\u2029sep\n",
+      "expected_codepoint": "U+2029",
+      "expected_line": 6
+    },
+    {
+      "id": "bom_feff_line1",
+      "description": "BOM (U+FEFF) at start of file on line 1",
+      "skill_name": "team-style",
+      "text": "\ufeff---\nname: team-style\ndescription: \"Skill fixture test case\"\n---\n\n# Body\n",
+      "expected_codepoint": "U+FEFF",
+      "expected_line": 1
+    },
+    {
+      "id": "bom_feff_mid_file",
+      "description": "BOM / ZWNBSP (U+FEFF) in markdown body on line 7",
+      "skill_name": "team-style",
+      "text": "---\nname: team-style\ndescription: \"Skill fixture test case\"\n---\n\n# Body\nmid\ufeffbom\n",
+      "expected_codepoint": "U+FEFF",
+      "expected_line": 7
+    },
+    {
+      "id": "bidi_lre_202a",
+      "description": "Bidi LRE (U+202A) on line 6",
+      "skill_name": "team-style",
+      "text": "---\nname: team-style\ndescription: \"Skill fixture test case\"\n---\n\nbidi\u202alre\n",
+      "expected_codepoint": "U+202A",
+      "expected_line": 6
+    },
+    {
+      "id": "bidi_rle_202b",
+      "description": "Bidi RLE (U+202B) on line 6",
+      "skill_name": "team-style",
+      "text": "---\nname: team-style\ndescription: \"Skill fixture test case\"\n---\n\nbidi\u202brle\n",
+      "expected_codepoint": "U+202B",
+      "expected_line": 6
+    },
+    {
+      "id": "bidi_pdf_202c",
+      "description": "Bidi PDF (U+202C) on line 6",
+      "skill_name": "team-style",
+      "text": "---\nname: team-style\ndescription: \"Skill fixture test case\"\n---\n\nbidi\u202cpdf\n",
+      "expected_codepoint": "U+202C",
+      "expected_line": 6
+    },
+    {
+      "id": "bidi_lro_202d",
+      "description": "Bidi LRO (U+202D) on line 6",
+      "skill_name": "team-style",
+      "text": "---\nname: team-style\ndescription: \"Skill fixture test case\"\n---\n\nbidi\u202dlro\n",
+      "expected_codepoint": "U+202D",
+      "expected_line": 6
+    },
+    {
+      "id": "bidi_rlo_202e",
+      "description": "Bidi RLO (U+202E) on line 6",
+      "skill_name": "team-style",
+      "text": "---\nname: team-style\ndescription: \"Skill fixture test case\"\n---\n\nbidi\u202erlo\n",
+      "expected_codepoint": "U+202E",
+      "expected_line": 6
+    },
+    {
+      "id": "bidi_lri_2066",
+      "description": "Bidi isolate LRI (U+2066) on line 7",
+      "skill_name": "team-style",
+      "text": "---\nname: team-style\ndescription: \"Skill fixture test case\"\n---\n\n# Header\nisolate\u2066lri\n",
+      "expected_codepoint": "U+2066",
+      "expected_line": 7
+    },
+    {
+      "id": "bidi_rli_2067",
+      "description": "Bidi isolate RLI (U+2067) on line 7",
+      "skill_name": "team-style",
+      "text": "---\nname: team-style\ndescription: \"Skill fixture test case\"\n---\n\n# Header\nisolate\u2067rli\n",
+      "expected_codepoint": "U+2067",
+      "expected_line": 7
+    },
+    {
+      "id": "bidi_fsi_2068",
+      "description": "Bidi isolate FSI (U+2068) on line 7",
+      "skill_name": "team-style",
+      "text": "---\nname: team-style\ndescription: \"Skill fixture test case\"\n---\n\n# Header\nisolate\u2068fsi\n",
+      "expected_codepoint": "U+2068",
+      "expected_line": 7
+    },
+    {
+      "id": "bidi_pdi_2069",
+      "description": "Bidi isolate PDI (U+2069) on line 7",
+      "skill_name": "team-style",
+      "text": "---\nname: team-style\ndescription: \"Skill fixture test case\"\n---\n\n# Header\nisolate\u2069pdi\n",
+      "expected_codepoint": "U+2069",
+      "expected_line": 7
+    },
+    {
+      "id": "tag_e0000",
+      "description": "Unicode Tag block start (U+E0000) on line 6",
+      "skill_name": "team-style",
+      "text": "---\nname: team-style\ndescription: \"Skill fixture test case\"\n---\n\ntag\udb40\udc00start\n",
+      "expected_codepoint": "U+E0000",
+      "expected_line": 6
+    },
+    {
+      "id": "tag_lang_e0001",
+      "description": "Unicode Language Tag (U+E0001) on line 7",
+      "skill_name": "team-style",
+      "text": "---\nname: team-style\ndescription: \"Skill fixture test case\"\n---\n\n# Header\ntag\udb40\udc01lang\n",
+      "expected_codepoint": "U+E0001",
+      "expected_line": 7
+    },
+    {
+      "id": "tag_ascii_a_e0041",
+      "description": "Unicode Tag Latin Capital Letter A (U+E0041) on line 7",
+      "skill_name": "team-style",
+      "text": "---\nname: team-style\ndescription: \"Skill fixture test case\"\n---\n\n# Header\nhidden\udb40\udc41tag\n",
+      "expected_codepoint": "U+E0041",
+      "expected_line": 7
+    },
+    {
+      "id": "tag_cancel_e007f",
+      "description": "Unicode Cancel Tag (U+E007F) on line 6",
+      "skill_name": "team-style",
+      "text": "---\nname: team-style\ndescription: \"Skill fixture test case\"\n---\n\ntag\udb40\udc7fend\n",
+      "expected_codepoint": "U+E007F",
+      "expected_line": 6
+    },
+    {
+      "id": "pua_bmp_e000",
+      "description": "BMP Private-Use start (U+E000) on line 6",
+      "skill_name": "team-style",
+      "text": "---\nname: team-style\ndescription: \"Skill fixture test case\"\n---\n\npua\ue000bmp\n",
+      "expected_codepoint": "U+E000",
+      "expected_line": 6
+    },
+    {
+      "id": "pua_bmp_f8ff",
+      "description": "BMP Private-Use end (U+F8FF) on line 6",
+      "skill_name": "team-style",
+      "text": "---\nname: team-style\ndescription: \"Skill fixture test case\"\n---\n\npua\uf8ffend\n",
+      "expected_codepoint": "U+F8FF",
+      "expected_line": 6
+    },
+    {
+      "id": "pua_plane15_f0000",
+      "description": "Supplementary Private Use Area-A start (U+F0000) on line 7",
+      "skill_name": "team-style",
+      "text": "---\nname: team-style\ndescription: \"Skill fixture test case\"\n---\n\n# Header\npua\udb80\udc00supp\n",
+      "expected_codepoint": "U+F0000",
+      "expected_line": 7
+    },
+    {
+      "id": "pua_plane15_ffffd",
+      "description": "Supplementary Private Use Area-A end (U+FFFFD) on line 7",
+      "skill_name": "team-style",
+      "text": "---\nname: team-style\ndescription: \"Skill fixture test case\"\n---\n\n# Header\npua\udbbf\udffdsupp\n",
+      "expected_codepoint": "U+FFFFD",
+      "expected_line": 7
+    },
+    {
+      "id": "pua_plane16_100000",
+      "description": "Supplementary Private Use Area-B start (U+100000) on line 6",
+      "skill_name": "team-style",
+      "text": "---\nname: team-style\ndescription: \"Skill fixture test case\"\n---\n\npua\udbc0\udc00b\n",
+      "expected_codepoint": "U+100000",
+      "expected_line": 6
+    },
+    {
+      "id": "pua_plane16_10fffd",
+      "description": "Supplementary Private Use Area-B end (U+10FFFD) on line 6",
+      "skill_name": "team-style",
+      "text": "---\nname: team-style\ndescription: \"Skill fixture test case\"\n---\n\npua\udbff\udffdb\n",
+      "expected_codepoint": "U+10FFFD",
+      "expected_line": 6
+    },
+    {
+      "id": "vs_consec_bmp_fe0f",
+      "description": "Consecutive BMP variation selectors (U+FE0F U+FE0F) on line 6",
+      "skill_name": "team-style",
+      "text": "---\nname: team-style\ndescription: \"Skill fixture test case\"\n---\n\na\ufe0f\ufe0f\n",
+      "expected_codepoint": "U+FE0F",
+      "expected_line": 6
+    },
+    {
+      "id": "vs_consec_supp_e0100_e0101",
+      "description": "Consecutive supplementary variation selectors (U+E0100 U+E0101) on line 7",
+      "skill_name": "team-style",
+      "text": "---\nname: team-style\ndescription: \"Skill fixture test case\"\n---\n\n# Header\na\udb40\udd00\udb40\udd01\n",
+      "expected_codepoint": "U+E0101",
+      "expected_line": 7
+    },
+    {
+      "id": "vs_consec_mongolian_180b_180c",
+      "description": "Consecutive Mongolian variation selectors (U+180B U+180C) on line 6",
+      "skill_name": "team-style",
+      "text": "---\nname: team-style\ndescription: \"Skill fixture test case\"\n---\n\na\u180b\u180c\n",
+      "expected_codepoint": "U+180C",
+      "expected_line": 6
+    },
+    {
+      "id": "vs_consec_mongolian_180f",
+      "description": "Consecutive Mongolian FVS4 (U+180F U+180F) on line 6",
+      "skill_name": "team-style",
+      "text": "---\nname: team-style\ndescription: \"Skill fixture test case\"\n---\n\na\u180f\u180f\n",
+      "expected_codepoint": "U+180F",
+      "expected_line": 6
+    },
+    {
+      "id": "vs_exceeds_four_per_line",
+      "description": "More than 4 variation selectors on line 6",
+      "skill_name": "team-style",
+      "text": "---\nname: team-style\ndescription: \"Skill fixture test case\"\n---\n\na\ufe0f b\ufe0f c\ufe0f d\ufe0f e\ufe0f\n",
+      "expected_codepoint": "U+FE0F",
+      "expected_line": 6
+    }
+  ]
+}

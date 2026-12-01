@@ -1185,6 +1185,7 @@ def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bin
             idx = ran.index(tally) if tally in ran else len(ran)
             ran.insert(idx, skills_tally)
         publish_skill_digests: dict[str, str] = {}
+        publish_skill_lines: list[str] = []
         try:
             published_skills, skipped_skills = skills_publish.publish_skills(
                 client,
@@ -1193,6 +1194,7 @@ def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bin
                 catalog,
                 approved_envelope=approved,
                 digests_out=publish_skill_digests,
+                lines_out=publish_skill_lines,
             )
         except skills_publish.SkillPublishError as error:
             fail_skills(str(error))
@@ -1209,7 +1211,8 @@ def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bin
                 published=published_skills,
                 already_published=skipped_skills,
                 digests=publish_skill_digests,
-                lines=[skills_publish.format_published_skill(fqn, publish_skill_digests[fqn]) for fqn in published_skills],
+                lines=publish_skill_lines
+                or [skills_publish.format_published_skill(fqn, publish_skill_digests[fqn]) for fqn in published_skills],
             )
     creates = {address for address, kind in changes.items() if kind == "create"}
     if (creates or replaced or forgets) and record_at and not mark_terraform_apply(client, record_at, release):
