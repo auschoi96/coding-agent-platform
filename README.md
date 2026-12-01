@@ -1,16 +1,36 @@
 # Coding-Agent Platform Kit
 
-A reusable template that gives an enterprise the coding-agent experience Databricks gives its own engineers through Isaac, for any harness, governed end to end on Databricks.
+A ready-made, governed setup for coding agents on Databricks. Developers keep using the coding agents they like (Claude Code, Codex and
+others). Every request goes through your Databricks workspace, to the models you chose, with limits, usage records and tests that you
+control, and every change to the setup is a proposal that a person approves.
 
 ![Architecture](docs/architecture.png)
 
 ## Start here
-- **Admins — workspace-first install (primary path, recommended):** Install the kit from the Databricks workspace alone — no laptop terminal, no local Terraform, and no person ever sees a secret (proved in clean room 4a on 2026-11-27: **17.6 min** from the notebook's import to the live Unity Gateway config — previews already on from an earlier run, about 7 min of it a non-kit detour — with all seven human actions done by **22.9 min**, `docs/evidence/m17-cleanroom-4a.md`).
-  1. Check `docs/prerequisites.md` (workspace previews, unified trace table, kit catalog).
-  2. Download a kit release (`cap-kit-<sha12>.zip` and `cap-kit-<sha12>.manifest.sha256`).
-  3. Import `ops/bootstrap.py` from the release into Databricks on serverless, to its own path, set **mode** to `install`, set `catalog`, and **Run all**: it creates `<catalog>.cap_ops.releases` (with `inputs` and `changes` beside it, for change sets) and asks for the release. Upload `cap-kit-<sha12>.zip` to the `releases` volume in Catalog Explorer, enter the published SHA-256 anchor in **`release`**, type `warehouse` and `trace_table`, and **Run all** again. The notebook does only the steps that need a workspace, metastore or account admin: it verifies the zip against the anchor, runs the 16 pre-flight checks, creates `cap-ci`, `cap-probe`, `cap-eval` and `cap-trial` plus `cap-trial`'s UC secret, makes the approvers account group `cap-approvers-<workspace_id>-<env>` with you as its first member, and renders `releases/config/<env>/`, stopping for the confirm word wherever it asks.
-  4. In the same run, once every check passes, it creates and runs `cap-deploy-<env>` as `cap-ci` across `core`, `admin`, Terraform, `telemetry`, and `evals`, records secret expiry, and writes ready-to-share developer onboarding pages to `releases/developers/`. Upgrades later: mode `upgrade` with the new release's anchor, then approve and apply in cap-admin. The recovery modes (`prepare`, `reopen`, `remove`, `approve`, `apply`, `approvals-table`, `repin`) are in `ops/recovery.py`.
-  5. Open the Command Center (`cap-admin`) and consent once, then share the rendered developer page.
+- **New to the kit?** Read [`docs/start-here.md`](docs/start-here.md) first. It says what the kit is, what you get, what you need before
+  you start, your first three steps, and what each of its words means. It takes about 10 minutes.
+- **Admins** install from inside Databricks, with no terminal: [`docs/start-here.md`](docs/start-here.md) walks you through it. Teams
+  that manage everything from a Git repository and CI use [`docs/prerequisites.md`](docs/prerequisites.md) and
+  [`docs/quickstart.md`](docs/quickstart.md).
+- **Developers** start their coding agent with one command: [`docs/developers.md`](docs/developers.md). Read
+  [`docs/developer-machine.md`](docs/developer-machine.md) first if the machine already has another coding-agent setup.
+
+## Technical reference
+**You don't need this part to get started:** [`docs/start-here.md`](docs/start-here.md) has what you need. The sections below are the
+detail for people who want it: what the install creates and runs, the scope of what's built, and the components. They are exact, and
+the pages above point here.
+
+A reusable template that gives an enterprise the coding-agent experience Databricks gives its own engineers through Isaac, for any harness, governed end to end on Databricks.
+
+### The install and the day-2 loop, in technical detail
+- **Admins — workspace-first install (primary path, recommended):** the walkthrough, with what you'll see at each step, is in [`docs/start-here.md`](docs/start-here.md). The install needs no laptop terminal and no local Terraform, and no person ever sees a secret. Measured on a fresh test workspace: **17.6 min** from the notebook's import to the live Unity Gateway config, previews already on from an earlier run (about 7 min of it a non-kit detour), with all seven human actions done by **22.9 min** (`docs/evidence/m17-cleanroom-4a.md`). What it creates and runs, from `ops/bootstrap.py` (the notebook does only the steps that need a workspace, metastore or account admin):
+  - The release store `<catalog>.cap_ops.releases` (with `inputs` and `changes` beside it, for change sets), which only the admin writes. The notebook asks for the release zip there, verifies it against the published SHA-256 anchor typed in **`release`**, and runs the 16 pre-flight checks (`docs/prerequisites.md`).
+  - The kit's four service principals `cap-ci`, `cap-probe`, `cap-eval` and `cap-trial`, plus `cap-trial`'s UC secret.
+  - The approvers account group `cap-approvers-<workspace_id>-<env>`, with the installing admin as its first member.
+  - The environment's inputs, rendered to `releases/config/<env>/`, stopping for the confirm word wherever it asks.
+  - The Job `cap-deploy-<env>`, run as `cap-ci` across `core`, `admin`, Terraform, `telemetry`, and `evals`, once every check passes. It records secret expiry and writes ready-to-share developer onboarding pages to `releases/developers/`.
+  - The Command Center app (`cap-admin`), which the admin opens and consents to once, then shares the rendered developer page.
+  - Modes: `check` (reads only), `install` and `upgrade` in `ops/bootstrap.py`. Upgrades use mode `upgrade` with the new release's anchor, then approve and apply in cap-admin. The recovery modes (`prepare`, `reopen`, `remove`, `approve`, `apply`, `approvals-table`, `repin`) are in `ops/recovery.py`.
   - **Day-2 changes in workspace mode:** Day-2 changes (config, models, prices, custom tasks, accepted runs) use governed change sets: draft the change with the `kit-admin` skill or `changes.py`, then plan, approve, and apply directly in the `cap-admin` Command Center (`Change sets` page) with human OBO Delta approvals (or in the bootstrap notebook). Upgrades to new releases follow the same path: run mode `upgrade` with the new release's anchor in the bootstrap notebook (it stores the release, drafts the upgrade, resets the deployment Job and plans it), then approve and apply in the Command Center (the Job reset needs the notebook, so upgrades start there). A checkout install promotes an accepted run with a pull request to `evals/harbor/envs/<env>/accepted.yaml`.
 - **Admins — terminal / Git CI install (second path):** For teams managing environments through a Git clone and CI (`.github/workflows/`), follow `docs/prerequisites.md` and `docs/quickstart.md`, or open this repository in Claude Code or Codex and ask the `kit-admin` skill (`.agents/skills/kit-admin`) to guide the install. `docs/admin-playbook.md` covers day-2 operations and change rollouts, `docs/gaps.md` lists current limitations, and `docs/evidence/` holds the proof behind every claim.
 - **Developers** use the harnesses through `ug` and don't need this repository. On machines with MDM, the admin's MDM installs `ug`, the harnesses and the kit's files. Without MDM, a developer runs one command from the rendered developer page (`releases/developers/developers-<env>.md` in workspace mode, or `docs/developers.md` via `docs/quickstart.md` step 8), and `docs/developer-machine.md` lists everything the kit changes on their machine.

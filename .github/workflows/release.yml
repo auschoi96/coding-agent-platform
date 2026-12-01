@@ -36,6 +36,11 @@ jobs:
         run: |
           git merge-base --is-ancestor HEAD origin/main \
             || { echo "::error::$GITHUB_REF_NAME isn't a commit on main: a release is built from reviewed code only"; exit 1; }
+      # The docs' plain layer carries a marked placeholder until it's filled (ops/tests/test_docs_plain_layer.py): a release can't ship it.
+      - name: The plain layer has no unfilled placeholder
+        if: github.ref_type == 'tag'
+        run: |
+          ! grep -n '\[PLACEHOLDER' docs/start-here.md README.md || { echo "::error::Fill the marked placeholder in the docs before tagging a release"; exit 1; }
       - name: Write the release
         id: write
         run: |

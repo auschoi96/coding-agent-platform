@@ -2,6 +2,8 @@
 # MAGIC %md
 # MAGIC # Coding-agent platform kit: recovery
 # MAGIC
+# MAGIC **New to the kit? Read `docs/start-here.md` in the release zip first.** This notebook is for when the bootstrap notebook's rows name it.
+# MAGIC
 # MAGIC The bootstrap notebook's other modes, for when one of its rows names them. Import it from the same release as the bootstrap
 # MAGIC notebook (`ops/recovery.py` in `cap-kit-<sha12>.zip`), to its own path, and run it as a workspace admin on serverless.
 # MAGIC
