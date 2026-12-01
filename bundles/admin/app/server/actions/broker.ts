@@ -658,78 +658,166 @@ export function buildParamsSummary(
 }
 
 const GLOB_CHAR_RE = /[*?[\]]/;
+const YAML_NON_PLAIN_RE = /(?:^|\s)(?:![A-Za-z0-9_!-]|&[A-Za-z0-9_-]+|\*[A-Za-z0-9_-]+)|^<<\s*:/;
+
+function stripYamlInlineComment(rawLine: string): string {
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < rawLine.length; i++) {
+    const ch = rawLine[i];
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+    } else if (ch === '"' && !inSingle && rawLine[i - 1] !== '\\') {
+      inDouble = !inDouble;
+    } else if (ch === '#' && !inSingle && !inDouble) {
+      if (i === 0 || rawLine[i - 1] === ' ' || rawLine[i - 1] === '\t') {
+        return rawLine.slice(0, i).trimEnd();
+      }
+    }
+  }
+  return rawLine.trimEnd();
+}
 
 export function countSuiteTasksFromYaml(yamlText: string): number | null {
   const lines = yamlText.split(/\r?\n/);
   let inDatasets = false;
   let datasetsIndent = -1;
+  let datasetsItemIndent: number | null = null;
   let datasetItemCount = 0;
   let datasetItemHasTaskNames = false;
 
   let inTaskNames = false;
   let taskNamesIndent = -1;
+  let taskNamesItemIndent: number | null = null;
   let taskNamesCount = 0;
 
   let inTasks = false;
   let tasksIndent = -1;
+  let tasksItemIndent: number | null = null;
   let tasksCount = 0;
+  let pendingEmptyTaskItem = false;
 
   for (const rawLine of lines) {
-    const trimmed = rawLine.trim();
-    if (!trimmed || trimmed.startsWith('#')) continue;
-    const indent = rawLine.length - rawLine.trimStart().length;
+    const cleaned = stripYamlInlineComment(rawLine);
+    const trimmed = cleaned.trim();
+    if (!trimmed) continue;
+    if (trimmed === '---' || trimmed === '...' || YAML_NON_PLAIN_RE.test(trimmed)) {
+      return null;
+    }
+    const indent = cleaned.length - cleaned.trimStart().length;
+    const isListItem = trimmed === '-' || trimmed.startsWith('- ');
 
-    if (inTaskNames && indent <= taskNamesIndent) {
+    if (inTaskNames && (indent < taskNamesIndent || (indent === taskNamesIndent && !isListItem))) {
       inTaskNames = false;
+      taskNamesItemIndent = null;
     }
-    if (inTasks && indent <= tasksIndent) {
+    if (inTasks && (indent < tasksIndent || (indent === tasksIndent && !isListItem))) {
+      if (pendingEmptyTaskItem) return null;
       inTasks = false;
+      tasksItemIndent = null;
     }
-    if (inDatasets && indent <= datasetsIndent) {
+    if (inDatasets && (indent < datasetsIndent || (indent === datasetsIndent && !isListItem))) {
       if (datasetItemCount > 0 && !datasetItemHasTaskNames) return null;
       inDatasets = false;
+      datasetsItemIndent = null;
     }
 
-    if (/^datasets\s*:\s*$/.test(trimmed)) {
+    const datasetsMatch = /^datasets\s*:(.*)$/.exec(trimmed);
+    if (datasetsMatch) {
+      if (datasetsMatch[1].trim() !== '') return null;
       inDatasets = true;
       datasetsIndent = indent;
+      datasetsItemIndent = null;
       datasetItemCount = 0;
       datasetItemHasTaskNames = false;
       continue;
     }
 
-    if (inDatasets && !inTaskNames && indent > datasetsIndent && trimmed.startsWith('- ')) {
-      if (datasetItemCount > 0 && !datasetItemHasTaskNames) return null;
-      datasetItemCount += 1;
-      datasetItemHasTaskNames = false;
+    if (inDatasets && !inTaskNames && indent >= datasetsIndent && isListItem) {
+      if (datasetsItemIndent === null) {
+        datasetsItemIndent = indent;
+      } else if (indent < datasetsItemIndent) {
+        return null;
+      }
+      if (indent === datasetsItemIndent) {
+        if (datasetItemCount > 0 && !datasetItemHasTaskNames) return null;
+        datasetItemCount += 1;
+        datasetItemHasTaskNames = false;
+      }
     }
 
-    if (/^task_names\s*:\s*$/.test(trimmed)) {
+    const taskNamesMatch = /^task_names\s*:(.*)$/.exec(trimmed);
+    if (taskNamesMatch) {
+      if (taskNamesMatch[1].trim() !== '') return null;
       inTaskNames = true;
       taskNamesIndent = indent;
+      taskNamesItemIndent = null;
       continue;
     }
-    if (inTaskNames && indent > taskNamesIndent && trimmed.startsWith('- ')) {
-      const itemVal = trimmed.slice(2).trim();
-      if (!itemVal || GLOB_CHAR_RE.test(itemVal)) return null;
+    if (inTaskNames && indent >= taskNamesIndent && isListItem) {
+      if (taskNamesItemIndent === null) {
+        taskNamesItemIndent = indent;
+      } else if (indent !== taskNamesItemIndent) {
+        return null;
+      }
+      const itemVal = trimmed === '-' ? '' : trimmed.slice(2).trim();
+      if (!itemVal || itemVal.startsWith('[') || itemVal.startsWith('{') || GLOB_CHAR_RE.test(itemVal)) {
+        return null;
+      }
+      if (itemVal === '|' || itemVal === '>') return null;
       datasetItemHasTaskNames = true;
       taskNamesCount += 1;
       continue;
     }
 
-    if (/^tasks\s*:\s*$/.test(trimmed)) {
+    const tasksMatch = /^tasks\s*:(.*)$/.exec(trimmed);
+    if (tasksMatch) {
+      if (tasksMatch[1].trim() !== '') return null;
       inTasks = true;
       tasksIndent = indent;
+      tasksItemIndent = null;
+      pendingEmptyTaskItem = false;
       continue;
     }
-    if (inTasks && indent > tasksIndent && /^-\s+path\s*:/.test(trimmed)) {
-      const pathVal = trimmed.replace(/^-\s+path\s*:\s*/, '').trim();
-      if (!pathVal || GLOB_CHAR_RE.test(pathVal)) return null;
-      tasksCount += 1;
-      continue;
+    if (inTasks && indent >= tasksIndent) {
+      if (isListItem) {
+        if (tasksItemIndent === null) {
+          tasksItemIndent = indent;
+        } else if (indent < tasksItemIndent) {
+          return null;
+        }
+        if (indent === tasksItemIndent) {
+          if (pendingEmptyTaskItem) return null;
+          const afterDash = trimmed === '-' ? '' : trimmed.slice(2).trim();
+          if (afterDash.startsWith('[') || afterDash.startsWith('{')) return null;
+          if (afterDash === '|' || afterDash === '>' || afterDash.endsWith(' |') || afterDash.endsWith(' >')) {
+            return null;
+          }
+          if (afterDash && GLOB_CHAR_RE.test(afterDash)) return null;
+          if (/^path\s*:\s*$/.test(afterDash)) return null;
+          pendingEmptyTaskItem = afterDash === '';
+          tasksCount += 1;
+          continue;
+        }
+        // Nested list item inside a task entry
+        pendingEmptyTaskItem = false;
+        if (GLOB_CHAR_RE.test(trimmed)) return null;
+        continue;
+      }
+      if (tasksItemIndent !== null && indent > tasksItemIndent) {
+        pendingEmptyTaskItem = false;
+        if (trimmed.endsWith(' |') || trimmed.endsWith(' >')) return null;
+        if (GLOB_CHAR_RE.test(trimmed)) return null;
+        if (/^path\s*:\s*$/.test(trimmed)) return null;
+        continue;
+      }
+      return null;
     }
   }
 
+  if (pendingEmptyTaskItem) {
+    return null;
+  }
   if (inDatasets && datasetItemCount > 0 && !datasetItemHasTaskNames) {
     return null;
   }
@@ -823,7 +911,7 @@ async function verifyApproverObo(
     throw new ActionRefused(
       "The approver check couldn't run (workspace ID is missing or invalid).",
       503,
-      'Ensure DATABRICKS_WORKSPACE_ID is configured in the app environment.'
+      'Ensure CAP_WORKSPACE_ID (kit.yaml workspace_id) is configured in the app environment.'
     );
   }
   const envName = targetEnv.trim();

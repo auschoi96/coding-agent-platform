@@ -5,6 +5,7 @@ import type { Application, Request, Response } from 'express';
 import { describe, expect, it, vi } from 'vitest';
 import type { ApiCall, AsUser, SqlRunner } from '../install-record';
 import type { AppActionsEnv, KitEnv } from '../kit';
+import { ALLOWED_APP_ACTIONS } from '../../shared/action-types';
 import {
   buildJobParameters,
   buildParamsSummary,
@@ -453,7 +454,7 @@ describe('App Actions Broker (launch_eval_run)', () => {
     expect(card.estimated_cost_usd).toBeNull();
     expect(card.requires_unknown_cost_ack).toBe(true);
     expect(card.unknown_cost_warning).toBe(
-      'Cost unknown: counted as $15. With the daily cap that allows 2 launches per 24 hours; a launch that fails to start still counts; the real cost can be higher.'
+      "Cost unknown: counted as $15. With the daily cap that allows 2 launches per 24 hours; a launch that fails to start still counts (refusals before the 'started' row are free); the real cost can be higher."
     );
 
     // Mutant U2: truthy non-boolean values ("true", 1, {}) must all be rejected!
@@ -639,13 +640,29 @@ describe('App Actions Broker (launch_eval_run)', () => {
     expect(String(resHuman.body.error)).toContain('service_principal_name');
   });
 
-  it('SHOULD-FIX #6: refuses fail-closed when workspaceId is missing', async () => {
-    const hMissingWs = startHarness({
-      env: { ...TEST_ENV, workspaceId: undefined },
-    });
-    const res = await hMissingWs.request('POST', '/api/cc/actions/prepare', validLaunchBody());
-    expect(res.status).toBe(503);
-    expect(String(res.body.error)).toContain("The approver check couldn't run");
+  it('SHOULD-FIX #6 + V12: refuses fail-closed (503) when workspaceId is missing or empty on both prepare and confirm', async () => {
+    for (const badWsId of [undefined, '']) {
+      const store = new ActionConfirmStore();
+      const hGood = startHarness({ confirmStore: store });
+      const prepGood = await hGood.request('POST', '/api/cc/actions/prepare', validLaunchBody());
+      expect(prepGood.status).toBe(200);
+
+      const hMissingWs = startHarness({
+        env: { ...TEST_ENV, workspaceId: badWsId },
+        confirmStore: store,
+      });
+      const resPrep = await hMissingWs.request('POST', '/api/cc/actions/prepare', validLaunchBody());
+      expect(resPrep.status).toBe(503);
+      expect(String(resPrep.body.error)).toContain("The approver check couldn't run");
+      expect(String(resPrep.body.nextAction)).toContain('CAP_WORKSPACE_ID');
+      expect(String(resPrep.body.nextAction)).not.toContain('DATABRICKS_WORKSPACE_ID');
+
+      const resConf = await hMissingWs.request('POST', '/api/cc/actions/confirm', {
+        confirm_token: prepGood.body.confirm_token,
+      });
+      expect(resConf.status).toBe(503);
+      expect(String(resConf.body.error)).toContain("The approver check couldn't run");
+    }
   });
 
   it('SHOULD-FIX #7: params_summary excludes free-text reason/target_part and error_code uses fixed enum only', async () => {
@@ -759,7 +776,9 @@ describe('App Actions Broker (launch_eval_run)', () => {
           });
         }
         if (apiPath.includes('workspace/export')) {
-          return Promise.resolve(encodeJsonB64({ release: 'a'.repeat(64), inputs_digest: '' }));
+          return Promise.resolve(
+            encodeJsonB64({ release: 'a'.repeat(64), status: 'applied', inputs_digest: 'b'.repeat(64) })
+          );
         }
         if (apiPath.includes('runs/list')) return Promise.resolve({ runs: [] });
         if (apiPath.includes('run-now')) return Promise.resolve({ run_id: 42 });
@@ -1002,5 +1021,268 @@ describe('App Actions Broker (launch_eval_run)', () => {
       confirm_token: pToggle.body.confirm_token,
     });
     expect(cToggle.status).toBe(403);
+  });
+
+  it('v4: fixes countSuiteTasksFromYaml (flush tasks, non-path-first items, all repo suites, fail-closed) and kills all 8 Co-Owner survivors', async () => {
+    // 1. Flush tasks: list (indent === keyIndent) after indented datasets: block (10 + 2 = 12) + Y4 sum
+    const flushAfterIndentedDatasets = [
+      'datasets:',
+      '  - name: terminal-bench',
+      '    task_names:',
+      '      - t1',
+      '      - t2',
+      '      - t3',
+      '      - t4',
+      '      - t5',
+      '      - t6',
+      '      - t7',
+      '      - t8',
+      '      - t9',
+      '      - t10',
+      'tasks:',
+      '- path: tasks/custom-1',
+      '- path: tasks/custom-2',
+    ].join('\n');
+    expect(countSuiteTasksFromYaml(flushAfterIndentedDatasets)).toBe(12);
+
+    // 2. Task entry whose first key is NOT path (e.g. - name: foo\n  path: bar) -> counts 3 of 3
+    const nonPathFirstTasks = [
+      'tasks:',
+      '  - path: tasks/one',
+      '  - name: two',
+      '    path: tasks/two',
+      '  - git_url: https://example.invalid/repo.git',
+      '    path: tasks/three',
+    ].join('\n');
+    expect(countSuiteTasksFromYaml(nonPathFirstTasks)).toBe(3);
+
+    // 3. Every real suite and own-work suite YAML file in the repo
+    const expectedRealCounts: Record<string, number> = {
+      'evals/harbor/suites/calibrated.yaml': 10,
+      'evals/harbor/suites/smoke.yaml': 1,
+    };
+    const suiteDir = path.join(REPO_ROOT, 'evals/harbor/suites');
+    const discoveredSuites = fs
+      .readdirSync(suiteDir)
+      .filter((f) => f.endsWith('.yaml') && !f.endsWith('.profile.yaml'))
+      .map((f) => `evals/harbor/suites/${f}`);
+    const envsDir = path.join(REPO_ROOT, 'envs');
+    if (fs.existsSync(envsDir)) {
+      for (const envName of fs.readdirSync(envsDir)) {
+        const envSuites = path.join(envsDir, envName, 'suites');
+        if (fs.existsSync(envSuites)) {
+          for (const f of fs.readdirSync(envSuites)) {
+            if (f.endsWith('.yaml') && !f.endsWith('.profile.yaml')) {
+              discoveredSuites.push(`envs/${envName}/suites/${f}`);
+            }
+          }
+        }
+      }
+    }
+    expect(discoveredSuites.sort()).toEqual(Object.keys(expectedRealCounts).sort());
+    for (const rel of discoveredSuites) {
+      expect(countSuiteTasksFromYaml(fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8'))).toBe(expectedRealCounts[rel]);
+    }
+
+    // 4. Y2: whole-dataset entry in the MIDDLE of a multi-dataset list -> null
+    expect(
+      countSuiteTasksFromYaml(
+        [
+          'datasets:',
+          '  - name: tb1',
+          '    task_names:',
+          '      - regex-log',
+          '  - name: full-bench',
+          '    version: "1.0"',
+          '  - name: tb2',
+          '    task_names:',
+          '      - prove-plus-comm',
+        ].join('\n')
+      )
+    ).toBeNull();
+
+    // 5. Y4: suite with BOTH tasks: AND datasets: with task_names: sums them
+    expect(
+      countSuiteTasksFromYaml(
+        [
+          'datasets:',
+          '  - name: tb1',
+          '    task_names:',
+          '      - regex-log',
+          '      - prove-plus-comm',
+          'tasks:',
+          '  - name: extra',
+          '    path: tasks/extra',
+          '  - path: tasks/extra2',
+        ].join('\n')
+      )
+    ).toBe(4);
+
+    // Fail-closed on non-plain YAML, flow collections, empty task items, and globs on 2nd line
+    for (const badYaml of [
+      'tasks: []',
+      'tasks: [tasks/a]',
+      'tasks:\n  - ',
+      'tasks:\n  - name: x\n    path: tasks/x-*',
+      'tasks:\n  - &anchor\n    path: tasks/a',
+      '---\ntasks:\n  - path: tasks/a',
+    ]) {
+      expect(countSuiteTasksFromYaml(badYaml)).toBeNull();
+    }
+
+    // 6. P4: ALLOWED_APP_ACTIONS exact enum
+    expect(ALLOWED_APP_ACTIONS).toEqual(['launch_eval_run']);
+
+    // 7. G1b: approver revoked between prepare and confirm -> 403 and 0 run-now calls
+    let isMember = 'true';
+    const { app: g1bApp, routes: g1bRoutes } = createFakeApp();
+    registerActionRoutes(g1bApp, async (_req, fn) => fn(), TEST_ENV, {
+      actionsEnv: ENABLED_ACTIONS_ENV,
+      confirmStore: new ActionConfirmStore(),
+      oboRunSql: (sql) => {
+        if (/current_user/i.test(sql)) return Promise.resolve([['approver@example.com']]);
+        if (/is_account_group_member/i.test(sql)) return Promise.resolve([[isMember]]);
+        if (/FROM/i.test(sql)) return Promise.resolve([['0']]);
+        return Promise.resolve([]);
+      },
+      spApiCall: (_m, apiPath) => {
+        if (apiPath.includes('jobs/list')) {
+          return Promise.resolve({ jobs: [{ job_id: 11111, settings: { name: 'cap-harbor-regression' } }] });
+        }
+        if (apiPath.includes('jobs/get')) {
+          return Promise.resolve({
+            job_id: 11111,
+            settings: { name: 'cap-harbor-regression', run_as: { service_principal_name: EVAL_APP_ID } },
+          });
+        }
+        if (apiPath.includes('workspace/export')) {
+          return Promise.resolve(
+            encodeJsonB64({ release: 'a'.repeat(64), status: 'applied', inputs_digest: 'b'.repeat(64) })
+          );
+        }
+        if (apiPath.includes('runs/list')) return Promise.resolve({ runs: [] });
+        if (apiPath.includes('run-now')) throw new Error('run-now must NOT be called when G1b revokes approver');
+        return Promise.resolve({});
+      },
+    });
+    const pG1b = await invokeRoute(g1bRoutes, 'POST', '/api/cc/actions/prepare', validLaunchBody());
+    expect(pG1b.status).toBe(200);
+    isMember = 'false';
+    const cG1b = await invokeRoute(g1bRoutes, 'POST', '/api/cc/actions/confirm', {
+      confirm_token: pG1b.body.confirm_token,
+      acknowledge_unknown_cost: true,
+    });
+    expect(cG1b.status).toBe(403);
+    expect(String(cG1b.body.error)).toContain('not a member of the approvers group');
+
+    // 8. L1b: lock released after failed confirm so a subsequent valid confirm succeeds
+    let shouldFailRunNow = true;
+    const { app: l1bApp, routes: l1bRoutes } = createFakeApp();
+    registerActionRoutes(l1bApp, async (_req, fn) => fn(), TEST_ENV, {
+      actionsEnv: ENABLED_ACTIONS_ENV,
+      confirmStore: new ActionConfirmStore(),
+      oboRunSql: (sql) => {
+        if (/current_user/i.test(sql)) return Promise.resolve([['approver@example.com']]);
+        if (/is_account_group_member/i.test(sql)) return Promise.resolve([['true']]);
+        if (/FROM/i.test(sql)) return Promise.resolve([['0']]);
+        return Promise.resolve([]);
+      },
+      spApiCall: (_m, apiPath) => {
+        if (apiPath.includes('jobs/list')) {
+          return Promise.resolve({ jobs: [{ job_id: 11111, settings: { name: 'cap-harbor-regression' } }] });
+        }
+        if (apiPath.includes('jobs/get')) {
+          return Promise.resolve({
+            job_id: 11111,
+            settings: { name: 'cap-harbor-regression', run_as: { service_principal_name: EVAL_APP_ID } },
+          });
+        }
+        if (apiPath.includes('workspace/export')) {
+          return Promise.resolve(
+            encodeJsonB64({ release: 'a'.repeat(64), status: 'applied', inputs_digest: 'b'.repeat(64) })
+          );
+        }
+        if (apiPath.includes('runs/list')) return Promise.resolve({ runs: [] });
+        if (apiPath.includes('run-now')) {
+          if (shouldFailRunNow) return Promise.reject(new Error('transient jobs/run-now error'));
+          return Promise.resolve({ run_id: 555666 });
+        }
+        return Promise.resolve({});
+      },
+    });
+    const pL1b1 = await invokeRoute(l1bRoutes, 'POST', '/api/cc/actions/prepare', validLaunchBody());
+    const pL1b2 = await invokeRoute(l1bRoutes, 'POST', '/api/cc/actions/prepare', validLaunchBody());
+    const cL1b1 = await invokeRoute(l1bRoutes, 'POST', '/api/cc/actions/confirm', {
+      confirm_token: pL1b1.body.confirm_token,
+      acknowledge_unknown_cost: true,
+    });
+    expect(cL1b1.status).toBe(502);
+    shouldFailRunNow = false;
+    const cL1b2 = await invokeRoute(l1bRoutes, 'POST', '/api/cc/actions/confirm', {
+      confirm_token: pL1b2.body.confirm_token,
+      acknowledge_unknown_cost: true,
+    });
+    expect(cL1b2.status).toBe(200);
+    expect(cL1b2.body.run_id).toBe('555666');
+
+    // 9. N2: candidate arm with system.ai.databricks-<m> destination uses lookupPrice normalization (exact > 0, not unknown)
+    const { app: n2App, routes: n2Routes } = createFakeApp();
+    registerActionRoutes(n2App, async (_req, fn) => fn(), TEST_ENV, {
+      actionsEnv: ENABLED_ACTIONS_ENV,
+      confirmStore: new ActionConfirmStore(),
+      oboRunSql: (sql) => {
+        if (/current_user/i.test(sql)) return Promise.resolve([['approver@example.com']]);
+        if (/is_account_group_member/i.test(sql)) return Promise.resolve([['true']]);
+        if (/read_files\(/i.test(sql) && sql.includes('prices.yaml')) return Promise.resolve([[DEFAULT_PRICES_YAML]]);
+        if (/FROM/i.test(sql)) return Promise.resolve([['0']]);
+        return Promise.resolve([]);
+      },
+      spApiCall: (_m, apiPath) => {
+        if (apiPath.includes('workspace/export')) {
+          return Promise.resolve(
+            encodeJsonB64({ release: 'a'.repeat(64), status: 'applied', inputs_digest: 'b'.repeat(64) })
+          );
+        }
+        if (apiPath.startsWith('/api/2.1/unity-catalog/model-services/')) {
+          const dest = apiPath.includes('coding_codex')
+            ? 'system.ai.databricks-gpt-6-1-sol'
+            : 'models/claude-sonnet-5-5';
+          return Promise.resolve({ config: { routing: { destinations: [{ name: dest }] } } });
+        }
+        if (apiPath.includes('jobs/list')) {
+          return Promise.resolve({ jobs: [{ job_id: 11111, settings: { name: 'cap-harbor-regression' } }] });
+        }
+        if (apiPath.includes('jobs/get')) {
+          return Promise.resolve({
+            job_id: 11111,
+            settings: { name: 'cap-harbor-regression', run_as: { service_principal_name: EVAL_APP_ID } },
+          });
+        }
+        if (apiPath.includes('runs/list')) return Promise.resolve({ runs: [] });
+        return Promise.resolve({});
+      },
+    });
+    const prepN2 = await invokeRoute(
+      n2Routes,
+      'POST',
+      '/api/cc/actions/prepare',
+      validLaunchBody({
+        attempts: 5,
+        arms: [{ name: 'codex', model: 'openai/test_cat.cap_gateway.coding_codex' }],
+      })
+    );
+    expect(prepN2.status).toBe(200);
+    const cardN2 = prepN2.body.card as Record<string, unknown>;
+    expect(cardN2.requires_unknown_cost_ack).toBe(false);
+    // current ($4.3851) + candidate system.ai.databricks-gpt-6-1-sol ($3.9852) = $8.37
+    expect(cardN2.estimated_cost_usd).toBe(8.37);
+
+    // 10. G7: non-boolean results from is_account_group_member return 503 "couldn't run", NOT 403
+    for (const nonBool of ['maybe', 123, {}]) {
+      const hG7 = startHarness({ isAccountGroupMemberRaw: nonBool });
+      const resG7 = await hG7.request('POST', '/api/cc/actions/prepare', validLaunchBody());
+      expect(resG7.status).toBe(503);
+      expect(String(resG7.body.error)).toContain("The approver check couldn't run");
+    }
   });
 });

@@ -117,10 +117,32 @@ describe('ActionConfirmCard', () => {
       />
     );
     expect(html).toContain(
-      'Cost unknown: counted as $15. With the daily cap that allows 2 launches per 24 hours; a launch that fails to start still counts; the real cost can be higher.'
+      'Cost unknown: counted as $15. With the daily cap that allows 2 launches per 24 hours; a launch that fails to start still counts (refusals before the &#x27;started&#x27; row are free); the real cost can be higher.'
     );
     expect(html).not.toContain('against today&#x27;s limit');
     expect(html).toContain('disabled=""');
+  });
+
+  it('W1: pins exact unknown-cost card text at $25 / $30 including free refusals note rendered strictly once', () => {
+    const warning = formatUnknownCostWarning(25, 30);
+    expect(warning).toBe(
+      "Cost unknown: counted as $25. With the daily cap that allows 1 launch per 24 hours; a launch that fails to start still counts (refusals before the 'started' row are free); the real cost can be higher."
+    );
+    const html = renderToStaticMarkup(
+      <ActionConfirmCard
+        prepared={makePrepared({
+          estimated_cost_usd: null,
+          requires_unknown_cost_ack: true,
+          max_launch_usd: 25,
+          daily_cap_usd: 30,
+          unknown_cost_warning: warning,
+        })}
+      />
+    );
+    const expectedHtml =
+      'Cost unknown: counted as $25. With the daily cap that allows 1 launch per 24 hours; a launch that fails to start still counts (refusals before the &#x27;started&#x27; row are free); the real cost can be higher.';
+    expect(html).toContain(expectedHtml);
+    expect(html.split('refusals before the &#x27;started&#x27; row are free').length - 1).toBe(1);
   });
 
   it('escapes Cf/Co/Tag invisible Unicode characters (including U+FFF9) visibly as red <U+XXXX> with warning badge', () => {
