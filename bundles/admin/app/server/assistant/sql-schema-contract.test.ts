@@ -960,6 +960,7 @@ describe('Assistant SQL & Volume Schema Contract (parsed live from Terraform, bu
     expect(tfSchemas.get('cap_obs.change_approvals_v1')?.has('envelope_sha256')).toBe(true);
     expect(tfSchemas.get('cap_obs.secret_expiry')?.has('expire_time')).toBe(true);
     expect(tfSchemas.get('cap_obs.gateway_requests')?.has('event_date')).toBe(true);
+    expect(tfSchemas.get('cap_obs.gateway_requests')?.has('agent_version')).toBe(true);
     expect(tfSchemas.get('cap_obs.gateway_requests')?.has('latency_ms')).toBe(true);
     expect(tfSchemas.get('cap_obs.agent_sessions')?.has('session_date')).toBe(true);
     expect(tfSchemas.get('cap_obs.agent_sessions')?.has('touched_credentials')).toBe(true);
