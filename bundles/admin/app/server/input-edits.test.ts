@@ -46,7 +46,7 @@ function parsePythonIntConstant(pySource: string, name: string): number {
 }
 
 function parsePythonStringCollection(pySource: string, name: string): string[] {
-  const assignRe = new RegExp(`^${name}\\s*=\\s*(?:frozenset\\(\\s*\\{|\\(|\\{)`, 'm');
+  const assignRe = new RegExp(`^${name}(?:\\s*:[^=]+)?\\s*=\\s*(?:frozenset\\(\\s*\\{|\\(|\\{)`, 'm');
   const match = assignRe.exec(pySource);
   if (!match) {
     throw new Error(`Python collection constant ${name} not found`);
@@ -368,6 +368,10 @@ describe('Contract parity against ops/cap_kit_ops/changes.py and evals/harbor/ca
   it('matches IMMUTABLE, BUNDLE_IMMUTABLE, ACCESS_KEYS in changes.py and caps/files/update_mask in draft_change.py byte-for-byte', () => {
     const changesPy = fs.readFileSync(CHANGES_PY_PATH, 'utf8');
     const draftChangePy = fs.readFileSync(DRAFT_CHANGE_PY_PATH, 'utf8');
+    const codingAgentConfigPy = fs.readFileSync(
+      path.resolve(REPO_ROOT, 'ops', 'cap_kit_ops', 'coding_agent_config.py'),
+      'utf8'
+    );
 
     const pyImmutable = parsePythonStringCollection(changesPy, 'IMMUTABLE');
     const pyBundleImmutable = parsePythonStringCollection(changesPy, 'BUNDLE_IMMUTABLE');
@@ -382,9 +386,9 @@ describe('Contract parity against ops/cap_kit_ops/changes.py and evals/harbor/ca
     const pyMaxDepth = parsePythonIntConstant(draftChangePy, 'MAX_PATH_DEPTH');
     const pyAllowedFiles = parsePythonStringCollection(draftChangePy, 'EDIT_INPUTS_FILES');
     const pyAllowedOps = parsePythonStringCollection(draftChangePy, 'EDIT_INPUTS_OPS');
-    const pyUpdateMaskKeys = parsePythonStringCollection(draftChangePy, 'CODING_AGENT_UPDATE_MASK_KEYS');
-    const pyDefaultModelServices = parsePythonStringCollection(draftChangePy, 'KIT_DEFAULT_MODEL_SERVICES');
-    const pyAdminOnlyServices = parsePythonStringCollection(draftChangePy, 'ADMIN_ONLY_MODEL_SERVICES');
+    const pyUpdateMaskKeys = parsePythonStringCollection(codingAgentConfigPy, 'CODING_AGENT_UPDATE_MASK_KEYS');
+    const pyDefaultModelServices = parsePythonStringCollection(codingAgentConfigPy, 'KIT_DEFAULT_MODEL_SERVICES');
+    const pyAdminOnlyServices = parsePythonStringCollection(codingAgentConfigPy, 'ADMIN_ONLY_MODEL_SERVICES');
 
     expect(MAX_EDITS_BYTES).toBe(8192);
     expect(MAX_EDITS_BYTES).toBe(pyMaxBytes);
@@ -753,10 +757,19 @@ describe('applyEditCodingAgentConfigAndDiff (Family B)', () => {
       applyEditCodingAgentConfigAndDiff(snap, [
         {
           op: 'set_mcp_servers',
-          names: ['a.b.c-d', 'a.b-c.d'],
+          names: ['a.b-c.d'],
         },
       ])
     ).toThrow(/must be <catalog>\.<schema>\.<name>/i);
+
+    expect(() =>
+      applyEditCodingAgentConfigAndDiff(snap, [
+        {
+          op: 'set_mcp_servers',
+          names: ['a.b.c-d', 'a.b.c.d'],
+        },
+      ])
+    ).toThrow(/collides/i);
 
     // 4. Skills (<catalog>.<schema>.<name>-v<N>)
     const skillAdd = applyEditCodingAgentConfigAndDiff(snap, [
@@ -818,5 +831,28 @@ describe('applyEditCodingAgentConfigAndDiff (Family B)', () => {
 
     // 6. parseEditCodingAgentConfigJson rejects unknown ops & non-object payload
     expect(() => parseEditCodingAgentConfigJson('{"ops": [{"op": "unknown_op"}]}')).toThrow(/unsupported op/);
+
+    // 7. Aligned relaxed rules: unity_catalog_location, optional default_agent, and system.ai.* in smart_defaults
+    const snapRelaxed = makeSnapshot({
+      codingAgentConfigDoc: {
+        enabled_agents: snap.codingAgentConfigDoc!.enabled_agents,
+        mcp_servers: { unity_catalog_location: 'cap_cat.cap_mcp.bundle' },
+        skills: { unity_catalog_location: 'cap_cat.cap_skills.bundle' },
+      },
+    });
+    const sdSystemAi = applyEditCodingAgentConfigAndDiff(snapRelaxed, [
+      {
+        op: 'set_smart_defaults',
+        budget_id: 'budget-123',
+        tiers: [
+          {
+            spending_percentage: 0.5,
+            recommended_agent: 'CODING_AGENT_CLAUDE_CODE',
+            recommended_model: 'system.ai.databricks-claude-sonnet-4-5',
+          },
+        ],
+      },
+    ]);
+    expect(sdSystemAi.diffLines[0].path).toBe('smart_defaults');
   });
 });

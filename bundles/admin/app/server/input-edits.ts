@@ -2752,47 +2752,72 @@ function validateResultingCodingAgentConfig(
     }
   }
 
-  const defaultAgent = cfg.default_agent;
-  if (typeof defaultAgent !== 'string' || !ALLOWED_CODING_AGENTS.has(defaultAgent)) {
-    throw new InputEditError(
-      `default_agent ${JSON.stringify(defaultAgent)} must be one of ${[...ALLOWED_CODING_AGENTS].sort().join(', ')}`
-    );
-  }
-  if (!enabledNames.has(defaultAgent)) {
-    throw new InputEditError(`default_agent ${JSON.stringify(defaultAgent)} must appear in enabled_agents`);
+  if ('default_agent' in cfg && cfg.default_agent !== undefined) {
+    const defaultAgent = cfg.default_agent;
+    if (typeof defaultAgent !== 'string' || !ALLOWED_CODING_AGENTS.has(defaultAgent)) {
+      throw new InputEditError(
+        `default_agent ${JSON.stringify(defaultAgent)} must be one of ${[...ALLOWED_CODING_AGENTS].sort().join(', ')}`
+      );
+    }
+    if (!enabledNames.has(defaultAgent)) {
+      throw new InputEditError(`default_agent ${JSON.stringify(defaultAgent)} must appear in enabled_agents`);
+    }
   }
 
   if ('mcp_servers' in cfg && cfg.mcp_servers !== undefined) {
     if (!isPlainObject(cfg.mcp_servers)) {
       throw new InputEditError('mcp_servers must be a JSON object');
     }
-    const extraMcp = Object.keys(cfg.mcp_servers).filter((k) => k !== 'names');
+    const extraMcp = Object.keys(cfg.mcp_servers).filter((k) => k !== 'names' && k !== 'unity_catalog_location');
     if (extraMcp.length > 0) {
       throw new InputEditError(`mcp_servers has unknown keys: ${extraMcp.join(', ')}`);
     }
-    const names = cfg.mcp_servers.names;
-    if (!Array.isArray(names)) {
-      throw new InputEditError('mcp_servers.names must be a list');
+    const hasNames = 'names' in cfg.mcp_servers && cfg.mcp_servers.names !== undefined;
+    const hasUcLoc =
+      'unity_catalog_location' in cfg.mcp_servers && cfg.mcp_servers.unity_catalog_location !== undefined;
+    if (!hasNames && !hasUcLoc) {
+      throw new InputEditError("mcp_servers must set 'names' or 'unity_catalog_location'");
     }
-    const seenFqns = new Set<string>();
-    const seenDashed = new Map<string, string>();
-    for (let i = 0; i < names.length; i++) {
-      const fqn: unknown = names[i];
-      if (typeof fqn !== 'string' || !MCP_SERVER_FQN_RE.test(fqn)) {
-        throw new InputEditError(`mcp_servers.names[${i}] (${JSON.stringify(fqn)}) must be <catalog>.<schema>.<name>`);
+    if (hasNames && hasUcLoc) {
+      throw new InputEditError("mcp_servers cannot set both 'names' and 'unity_catalog_location'");
+    }
+    if (hasUcLoc) {
+      const ucLoc = cfg.mcp_servers.unity_catalog_location;
+      if (typeof ucLoc !== 'string' || !ucLoc.trim() || hasControlChars(ucLoc)) {
+        throw new InputEditError('mcp_servers.unity_catalog_location must be a non-empty plain string');
       }
-      if (seenFqns.has(fqn)) {
-        throw new InputEditError(`mcp_servers.names has duplicate entry ${JSON.stringify(fqn)}`);
+    } else {
+      const names = cfg.mcp_servers.names;
+      if (!Array.isArray(names)) {
+        throw new InputEditError('mcp_servers.names must be a list');
       }
-      seenFqns.add(fqn);
-      const dashed = fqn.replace(/\./g, '-');
-      const existing = seenDashed.get(dashed);
-      if (existing) {
-        throw new InputEditError(
-          `mcp_servers.names ${JSON.stringify(fqn)} collides with ${JSON.stringify(existing)} once dots become dashes (${JSON.stringify(dashed)})`
-        );
+      const seenFqns = new Set<string>();
+      const seenDashed = new Map<string, string>();
+      for (let i = 0; i < names.length; i++) {
+        const fqn: unknown = names[i];
+        if (typeof fqn !== 'string') {
+          throw new InputEditError(
+            `mcp_servers.names[${i}] (${JSON.stringify(fqn)}) must be <catalog>.<schema>.<name>`
+          );
+        }
+        if (seenFqns.has(fqn)) {
+          throw new InputEditError(`mcp_servers.names has duplicate entry ${JSON.stringify(fqn)}`);
+        }
+        seenFqns.add(fqn);
+        const dashed = fqn.replace(/\./g, '-');
+        const existing = seenDashed.get(dashed);
+        if (existing) {
+          throw new InputEditError(
+            `mcp_servers.names ${JSON.stringify(fqn)} collides with ${JSON.stringify(existing)} once dots become dashes (${JSON.stringify(dashed)})`
+          );
+        }
+        seenDashed.set(dashed, fqn);
+        if (!MCP_SERVER_FQN_RE.test(fqn)) {
+          throw new InputEditError(
+            `mcp_servers.names[${i}] (${JSON.stringify(fqn)}) must be <catalog>.<schema>.<name>`
+          );
+        }
       }
-      seenDashed.set(dashed, fqn);
     }
   }
 
@@ -2800,24 +2825,39 @@ function validateResultingCodingAgentConfig(
     if (!isPlainObject(cfg.skills)) {
       throw new InputEditError('skills must be a JSON object');
     }
-    const extraSkill = Object.keys(cfg.skills).filter((k) => k !== 'names');
+    const extraSkill = Object.keys(cfg.skills).filter((k) => k !== 'names' && k !== 'unity_catalog_location');
     if (extraSkill.length > 0) {
       throw new InputEditError(`skills has unknown keys: ${extraSkill.join(', ')}`);
     }
-    const snames = cfg.skills.names;
-    if (!Array.isArray(snames)) {
-      throw new InputEditError('skills.names must be a list');
+    const hasNames = 'names' in cfg.skills && cfg.skills.names !== undefined;
+    const hasUcLoc = 'unity_catalog_location' in cfg.skills && cfg.skills.unity_catalog_location !== undefined;
+    if (!hasNames && !hasUcLoc) {
+      throw new InputEditError("skills must set 'names' or 'unity_catalog_location'");
     }
-    const seenSkills = new Set<string>();
-    for (let i = 0; i < snames.length; i++) {
-      const fqn: unknown = snames[i];
-      if (typeof fqn !== 'string' || !SKILL_FQN_RE.test(fqn)) {
-        throw new InputEditError(`skill ${JSON.stringify(fqn)} isn't named <catalog>.<schema>.<name>-v<N>`);
+    if (hasNames && hasUcLoc) {
+      throw new InputEditError("skills cannot set both 'names' and 'unity_catalog_location'");
+    }
+    if (hasUcLoc) {
+      const ucLoc = cfg.skills.unity_catalog_location;
+      if (typeof ucLoc !== 'string' || !ucLoc.trim() || hasControlChars(ucLoc)) {
+        throw new InputEditError('skills.unity_catalog_location must be a non-empty plain string');
       }
-      if (seenSkills.has(fqn)) {
-        throw new InputEditError(`skills.names has duplicate entry ${JSON.stringify(fqn)}`);
+    } else {
+      const snames = cfg.skills.names;
+      if (!Array.isArray(snames)) {
+        throw new InputEditError('skills.names must be a list');
       }
-      seenSkills.add(fqn);
+      const seenSkills = new Set<string>();
+      for (let i = 0; i < snames.length; i++) {
+        const fqn: unknown = snames[i];
+        if (typeof fqn !== 'string' || !SKILL_FQN_RE.test(fqn)) {
+          throw new InputEditError(`skill ${JSON.stringify(fqn)} isn't named <catalog>.<schema>.<name>-v<N>`);
+        }
+        if (seenSkills.has(fqn)) {
+          throw new InputEditError(`skills.names has duplicate entry ${JSON.stringify(fqn)}`);
+        }
+        seenSkills.add(fqn);
+      }
     }
   }
 
@@ -2866,7 +2906,14 @@ function validateResultingCodingAgentConfig(
       const recModel = tier.recommended_model;
       validateCodingAgentModelRef(recModel, `${twhere}.recommended_model`, catalog, grantedServices, true);
       const staticModels = agentStaticModels.get(recAgent);
-      if (staticModels && typeof recModel === 'string' && !staticModels.has(recModel)) {
+      const baseRecModel = typeof recModel === 'string' && recModel.endsWith('[1m]') ? recModel.slice(0, -4) : recModel;
+      if (
+        staticModels &&
+        typeof recModel === 'string' &&
+        typeof baseRecModel === 'string' &&
+        !baseRecModel.startsWith('system.ai.') &&
+        !staticModels.has(recModel)
+      ) {
         throw new InputEditError(
           `${twhere}.recommended_model (${JSON.stringify(recModel)}) is not in ${recAgent}'s model_services`
         );
