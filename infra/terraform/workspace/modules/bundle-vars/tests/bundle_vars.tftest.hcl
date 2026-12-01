@@ -518,3 +518,31 @@ run "command_center_group_per_bundle_is_refused" {
     error_message = "A per-bundle value would skip the top-level checks: ${join("; ", output.problems)}"
   }
 }
+
+run "command_center_group_per_bundle_in_core_is_refused_too" {
+  command = plan
+  variables {
+    config_file      = "tests/fixtures/config-empty.json"
+    kill_switch_file = "tests/fixtures/kill-switch-empty.json"
+    environment      = "prod"
+    kit_file         = "tests/fixtures/kit-prod-cc-per-bundle-core.yaml"
+  }
+  assert {
+    condition     = anytrue([for p in output.problems : strcontains(p, "bundles.core.command_center_group: set it once at kit.yaml's top level")])
+    error_message = "Any bundle's own value is refused, core's too: ${join("; ", output.problems)}"
+  }
+}
+
+run "command_center_group_account_users_is_refused" {
+  command = plan
+  variables {
+    config_file      = "tests/fixtures/config-empty.json"
+    kill_switch_file = "tests/fixtures/kill-switch-empty.json"
+    environment      = "prod"
+    kit_file         = "tests/fixtures/kit-prod-cc-account-users.yaml"
+  }
+  assert {
+    condition     = anytrue([for p in output.problems : strcontains(p, "\"account users\" is every user in the account")])
+    error_message = "account users is refused, whatever its case: ${join("; ", output.problems)}"
+  }
+}

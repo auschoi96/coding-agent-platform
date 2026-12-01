@@ -341,6 +341,9 @@ def check_kit_yaml(old: dict, new: dict) -> list[str]:
         if "command_center_group" in n:  # bundle-vars refuses it too (a per-bundle value would skip the group checks)
             problems.append(f"kit.yaml bundles.{b}.command_center_group: set it once at kit.yaml's top level, where the users and group checks read it")
     group = new.get("command_center_group") if isinstance(new, dict) else None
+    if isinstance(group, str) and group.strip().lower() == "account users":
+        problems.append("kit.yaml command_center_group: \"account users\" is every user in the account: it would open the command center to "
+                        "everyone. Name a group of the people who run the kit")
     if isinstance(group, str) and group.strip().lower() == "users":  # bundle-vars' own refusal, earlier: a draft never gets it
         problems.append("kit.yaml command_center_group: \"users\" is every workspace user: it would give them all CAN_USE on cap-evals and open "
                         "the command center to everyone. Name a group of the people who run the kit")

@@ -32,8 +32,8 @@ variables:
     default: admins
   admin_user:
     description: >-
-      A user who may open the command center (CAN_USE); workspace admins can open it anyway. For a group, add an entry with group_name
-      to the app's permissions in resources/app.yml.
+      A user who may open the command center (CAN_USE); workspace admins can open it anyway. For a group, set command_center_group at
+      the top of config/<env>/kit.yaml (checked, and refused for users), never an entry added to resources/app.yml by hand.
 
 targets:
   dev:

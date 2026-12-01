@@ -2693,7 +2693,7 @@ def test_both_bundles_values_are_checked(kit, tools, tmp_path, capsys):
     client.api_client.workspace_groups = []
     with pytest.raises(SystemExit):
         deploy_run(kit, tools, runner=Runner(v), client=client, work_root=tmp_path)
-    assert "command_center_group 'nobody-here': no workspace group has that name" in capsys.readouterr().out
+    assert "command_center_group 'nobody-here' (from the installed kit.yaml): no workspace group has that name" in capsys.readouterr().out
 
 
 def test_a_bootstrap_checks_the_group_before_any_stage(kit, tools, tmp_path, capsys):
@@ -2711,7 +2711,9 @@ def test_a_bootstrap_checks_the_group_before_any_stage(kit, tools, tmp_path, cap
 
 @pytest.mark.parametrize("new, says", [
     ({"command_center_group": " Users "}, '"users" is every workspace user'),
+    ({"command_center_group": "Account Users"}, '"account users" is every user in the account'),
     ({"bundles": {"admin": {"command_center_group": "platform-admins"}}}, "bundles.admin.command_center_group: set it once at kit.yaml's top level"),
+    ({"bundles": {"core": {"command_center_group": "platform-admins"}}}, "bundles.core.command_center_group: set it once at kit.yaml's top level"),
 ])
 def test_a_draft_is_refused_early_for_users_or_a_per_bundle_group(kit, new, says):
     import cap_kit_ops.changes as changes

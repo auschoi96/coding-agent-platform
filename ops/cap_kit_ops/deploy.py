@@ -1690,7 +1690,7 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
     return a
 
 
-def command_center_group_check(client, group: str | None) -> None:
+def command_center_group_check(client, group: str | None, after: str = "") -> None:
     """kit.yaml's command_center_group, when it names one (the bundles' default, admins, needs no check): a workspace group the workspace
     can see, the way the notebook finds admins (workspace SCIM by displayName), exactly one. core and admin name it in CAN_USE entries,
     and a deploy naming a group the workspace can't see fails partway, so a plan with one never reaches an approver. An account group
@@ -1706,10 +1706,18 @@ def command_center_group_check(client, group: str | None) -> None:
         refuse(f"the workspace's groups can't be read as cap-ci ({type(error).__name__}), so command_center_group {group!r} can't be checked")
     found = [g for g in found if g.get("displayName") == group]
     if len(found) != 1:
-        refuse(f"command_center_group {group!r}: " + ("no workspace group has that name" if not found else f"{len(found)} groups have that name")
-               + ". core and admin give it CAN_USE on cap-evals and the command center, so it must be one group the workspace can see; "
-               "an account group must be assigned to the workspace first")
+        where = "the change's kit.yaml" if after else "the installed kit.yaml"
+        refuse(f"command_center_group {group!r} (from {where}): " + ("no workspace group has that name" if not found else
+               f"{len(found)} groups have that name") + ". core and admin give it CAN_USE on cap-evals and the command center, so it must be "
+               "one group the workspace can see (an account group must be assigned to the workspace first). Recreate or assign that group, "
+               "or draft a change set whose kit.yaml names an existing one")
     say("command_center_group", ok=True, group=group)
+
+
+def command_center_groups_check(client, values: dict, after: str = "") -> None:
+    """core's and admin's command_center_group: bundle-vars gives both the one shared value, and both are read anyway."""
+    for group in dict.fromkeys(values["vars"].get(b, {}).get("command_center_group") for b in ("core", "admin")):
+        command_center_group_check(client, group, after)
 
 
 def job_spec_values(settings: dict) -> dict[str, str]:
@@ -1967,7 +1975,7 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
         home.mkdir()
         say("tools", **fetch_tools(bindir, tools or json.loads((HERE / "tools.json").read_text(encoding="utf-8")), downloader))
 
-        def checked_values(after: str, values: dict | None = None) -> tuple[dict, str]:
+        def checked_values(after: str, values: dict | None = None, group_check: bool = True) -> tuple[dict, str]:
             values = values or module_values(kit, a.env, commit, clean_env(bindir, home, host), runner)
             if values["problems"]:
                 refuse(f"config/{a.env}/kit.yaml{after}: " + "; ".join(values["problems"]))
@@ -1976,9 +1984,8 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
                 refuse(f"cap-deploy runs as the environment's cap-ci ({ci}, kit.yaml ci_client_id); this run's identity is {identity}")
             if host_of(host) != host_of(values["host"]):
                 refuse(f"this run's workspace is {host}, and config/{a.env}/kit.yaml's workspace_host is {values['host']}")
-            if a.mode in ("plan", "bootstrap", "apply", "drift-check"):  # before any stage, and before an apply's resume of admin_code
-                for group in dict.fromkeys(values["vars"].get(b, {}).get("command_center_group") for b in ("core", "admin")):
-                    command_center_group_check(client, group)  # core's and admin's: bundle-vars gives both the one shared value
+            if group_check and a.mode in ("plan", "bootstrap", "apply", "drift-check"):  # before any stage
+                command_center_groups_check(client, values, after)
             return values, ci
 
         # Which inputs are installed is the record's to say (PR-2b-3a-2): with an inputs_digest, the applied ones in cap_ops.inputs, never
@@ -2010,7 +2017,7 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
                        "an apply wrote")
             say("applied_inputs", inputs_digest=digest, files=len(installed), source=str(VOLUMES / catalog / OPS_SCHEMA / INPUTS_VOLUME
                                                                                          / a.env / digest))
-        values, ci = checked_values("", located)
+        values, ci = checked_values("", located, group_check=a.change is None and a.change_id is None)  # a change's own kit.yaml is checked
         warehouse = values.get("warehouse")  # the installed kit.yaml's: a change never picks the warehouse its own approval is read on
         if a.change_id is not None:  # the Job's form: the drafts' path built from a checked id (PR-2b-3a)
             if not catalog:
@@ -2022,6 +2029,7 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
                        + ("none" if record is None else f"{record['environment']}'s, {record['status']}"))
             if a.mode == "apply" and record.get(APPLIED_CHANGE) == a.change_id and record["release"] == a.release:
                 if ADMIN_CODE in record and record[ADMIN_CODE] is None:  # its upgrade applied, and the command center's code is owed
+                    command_center_groups_check(client, values)  # this resume deploys the app the installed kit.yaml names
                     say("resume", applied_change=a.change_id, release=a.release, owed="admin_code",
                         reason="the record names this change applied, with the command center's code from its release not yet deployed: "
                                "only that step runs, under the approval that applied it (nothing is planned or read again)")
