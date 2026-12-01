@@ -405,7 +405,7 @@ def test_kit_yaml_keys_that_name_the_install_cant_change(changes, key):
     assert changes.check_kit_yaml(old, {**old, "warehouse_id": "w2", "bundles": {}}) == []  # everything else may
 
 
-@pytest.mark.parametrize("key", ["catalog", "kit_folder", "ci_application_id", "probe_application_id", "eval_application_id",
+@pytest.mark.parametrize("key", ["catalog", "workspace_id", "kit_folder", "ci_application_id", "probe_application_id", "eval_application_id",
                                  "trial_application_id", "trial_secret", "environment", "kit_commit"])
 def test_a_bundle_override_of_an_identity_or_derived_key_is_refused(changes, key):
     """Set, changed or removed under bundles.<b>: each is refused, like modules/bundle-vars' reserved keys (defense in depth)."""

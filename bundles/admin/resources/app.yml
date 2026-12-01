@@ -45,8 +45,18 @@ resources:
             value: ${var.environment}
           - name: CAP_PROBE_APP_ID
             value: ${var.probe_application_id}
+          - name: CAP_EVAL_APP_ID
+            value: ${var.eval_application_id}
+          - name: CAP_WORKSPACE_ID
+            value: ${var.workspace_id}
           - name: DISABLE_APPKIT_INTERNAL_TELEMETRY
             value: "true"
+          - name: CAP_ALLOW_EVAL_LAUNCH
+            value: ${var.allow_eval_launch}
+          - name: CAP_EVAL_DAILY_USD_CAP
+            value: ${var.eval_daily_usd_cap}
+          - name: CAP_MAX_LAUNCH_USD
+            value: ${var.max_launch_usd}
       permissions:
         - level: CAN_USE
           user_name: ${var.admin_user}

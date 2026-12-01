@@ -103,6 +103,8 @@ KIT_TF_OPTIONAL = frozenset({
     "grant_policies",
     "admin_app_name",
     "secret_recorders",
+    "pilot_model_service_users",
+    "beta_skill_users",
 })
 KIT_TF_STRINGS = frozenset({
     "trace_table",
@@ -121,6 +123,7 @@ KIT_TF_LISTS = frozenset({
     "trace_readers",
     "transcript_readers",
     "secret_recorders",
+    "beta_skill_users",
 })
 KIT_POLICY_REQUIRED = frozenset({"schema", "for_securable_type", "to_principals", "when_condition"})
 KIT_POLICY_STRINGS = frozenset({"schema", "for_securable_type", "when_condition", "comment"})
@@ -132,6 +135,9 @@ SERVICE_SHORT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 BUNDLE_VAR_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 POLICY_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 CODEX_BACKING_RE = re.compile(r"^[a-z0-9-]+$")
+PLAIN_DECIMAL_RE = re.compile(r"^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)$")
+EVAL_SPEND_CAP_KEYS = frozenset({"eval_daily_usd_cap", "max_launch_usd"})
+MAX_EVAL_SPEND_CAP_USD = 1000.0
 MODEL_SERVICES_MEMBER_RE = re.compile(r"^bundles/core/resources/model_services[^/]*\.yml$")
 CODEX_MODEL_TEMPLATE_PREFIX = "infra/terraform/workspace/modules/client-files/templates/codex-models/"
 CODEX_MODEL_TEMPLATE_SUFFIX = ".json.tftpl"
@@ -909,6 +915,22 @@ def _validate_kit_yaml_op(doc: dict[str, Any], op_entry: dict[str, Any]) -> tupl
             if op != "set":
                 raise ValueError(f"kit.yaml {dot_path}: op {op!r} is only valid on lists")
             _check_non_blank_str(op_entry["value"], f"kit.yaml {dot_path}")
+            if bundle == "admin" and var_name == "allow_eval_launch":
+                if op_entry["value"] not in ("true", "false"):
+                    raise ValueError(
+                        f'kit.yaml bundles.admin.allow_eval_launch must be "true" or "false", got {op_entry["value"]!r}'
+                    )
+            elif bundle == "admin" and var_name in EVAL_SPEND_CAP_KEYS:
+                raw_cap = op_entry["value"]
+                if not PLAIN_DECIMAL_RE.fullmatch(raw_cap):
+                    raise ValueError(
+                        f"kit.yaml bundles.admin.{var_name} must be a positive finite decimal number <= {MAX_EVAL_SPEND_CAP_USD:g}, got {raw_cap!r}"
+                    )
+                cap_val = float(raw_cap)
+                if not (0.0 < cap_val <= MAX_EVAL_SPEND_CAP_USD):
+                    raise ValueError(
+                        f"kit.yaml bundles.admin.{var_name} must be > 0 and <= {MAX_EVAL_SPEND_CAP_USD:g}, got {raw_cap!r}"
+                    )
             return True, False
         raise ValueError(f"kit.yaml {dot_path}: bundle variable values are strings, not nested objects")
 
@@ -1001,6 +1023,31 @@ def _validate_kit_yaml_op(doc: dict[str, Any], op_entry: dict[str, Any]) -> tupl
                 _check_non_blank_str(op_entry["value"], f"kit.yaml {dot_path}")
                 return attr == "comment", False
             raise ValueError(f"kit.yaml {dot_path}: unsupported grant_policies path depth")
+        if tf_key == "pilot_model_service_users":
+            if len(path) == 2:
+                if op == "delete":
+                    return False, False
+                if op != "set":
+                    raise ValueError("kit.yaml terraform.pilot_model_service_users: only 'set' or 'delete' is allowed on a mapping")
+                val = op_entry["value"]
+                if _type_tag(val) != "dict":
+                    raise ValueError(f"kit.yaml terraform.pilot_model_service_users must be a mapping, got {_type_tag(val)}")
+                for svc, principals in val.items():
+                    _check_non_blank_str(svc, "kit.yaml terraform.pilot_model_service_users key")
+                    _check_str_list(principals, f"kit.yaml terraform.pilot_model_service_users.{svc}")
+                return True, False
+            if len(path) == 3:
+                _check_non_blank_str(path[2], f"kit.yaml {dot_path} service name")
+                if op == "delete":
+                    return False, False
+                if op == "set":
+                    _check_str_list(op_entry["value"], f"kit.yaml {dot_path}")
+                    return True, False
+                if op == "add_unique":
+                    _check_non_blank_str(op_entry["value"], f"kit.yaml {dot_path} element")
+                    return False, True
+                return False, False
+            raise ValueError(f"kit.yaml {dot_path}: unsupported pilot_model_service_users path depth")
 
     raise ValueError(f"kit.yaml {dot_path}: unknown key {top!r}")
 

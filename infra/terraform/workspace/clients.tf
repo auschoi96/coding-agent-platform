@@ -11,6 +11,7 @@ module "client_files" {
   environment = var.environment
   repo        = local.repo
   kit_file    = var.kit_file
+  config_file = var.coding_agent_config_file
 }
 
 locals {

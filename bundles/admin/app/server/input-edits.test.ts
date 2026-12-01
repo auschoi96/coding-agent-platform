@@ -697,4 +697,43 @@ describe('applySetHarnessModelsAndDiff (L1a parity)', () => {
 
     expect(new InputEditError('x').status).toBe(400);
   });
+
+  it('enforces exact parity bounds on bundles.admin spend controls (allow_eval_launch, eval_daily_usd_cap, max_launch_usd)', () => {
+    const snap = makeSnapshot();
+    const draftPy = fs.readFileSync(
+      path.resolve(process.cwd(), '../../../evals/harbor/cap_harbor/draft_change.py'),
+      'utf8'
+    );
+    expect(draftPy).toContain('MAX_EVAL_SPEND_CAP_USD = 1000.0');
+
+    for (const validFlag of ['true', 'false']) {
+      expect(() =>
+        applyEditInputsAndDiff(snap, [
+          { file: 'kit.yaml', op: 'set', path: ['bundles', 'admin', 'allow_eval_launch'], value: validFlag },
+        ])
+      ).not.toThrow();
+    }
+    for (const badFlag of ['yes', 'TRUE', '1', '0', 'on']) {
+      expect(() =>
+        applyEditInputsAndDiff(snap, [
+          { file: 'kit.yaml', op: 'set', path: ['bundles', 'admin', 'allow_eval_launch'], value: badFlag },
+        ])
+      ).toThrow(/allow_eval_launch must be "true" or "false"/);
+    }
+
+    for (const key of ['eval_daily_usd_cap', 'max_launch_usd']) {
+      for (const okVal of ['0.01', '25.00', '30.00', '1000', '1000.00']) {
+        expect(() =>
+          applyEditInputsAndDiff(snap, [{ file: 'kit.yaml', op: 'set', path: ['bundles', 'admin', key], value: okVal }])
+        ).not.toThrow();
+      }
+      for (const badVal of ['0', '0.00', '-5', '1000.01', 'NaN', 'Infinity', '1e2', 'abc']) {
+        expect(() =>
+          applyEditInputsAndDiff(snap, [
+            { file: 'kit.yaml', op: 'set', path: ['bundles', 'admin', key], value: badVal },
+          ])
+        ).toThrow(/must be/);
+      }
+    }
+  });
 });

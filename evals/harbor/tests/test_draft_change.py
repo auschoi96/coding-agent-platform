@@ -1968,7 +1968,7 @@ def test_kit_yaml_schema_matches_terraform_kit_tf_and_bundle_vars_drift_check() 
     # Every terraform.* key must be accounted for by strings, lists, or dedicated int/mapping handlers.
     tf_all = draft_change.KIT_TF_REQUIRED | draft_change.KIT_TF_OPTIONAL
     tf_special = tf_all - (draft_change.KIT_TF_STRINGS | draft_change.KIT_TF_LISTS)
-    assert tf_special == frozenset({"trace_view_days", "grant_policies"})
+    assert tf_special == frozenset({"trace_view_days", "grant_policies", "pilot_model_service_users"})
 
     # Bundle names must stay in step with modules/bundle-vars/main.tf.
     assert _parse_hcl_str_list(bundle_vars_text, "bundle_names") == draft_change.KIT_BUNDLES
@@ -2473,3 +2473,28 @@ def test_set_harness_models_kit_yaml_readback_tripwire(
             changes_volume=env_val["changes_volume"],
         )
     assert list(env_val["changes_volume"].iterdir()) == []
+
+
+def test_bundles_admin_spend_control_bounds() -> None:
+    """Parity test: allow_eval_launch must be 'true'/'false', spend caps > 0 and <= 1000."""
+    doc: dict[str, Any] = {"bundles": {"admin": {}}}
+    for ok_flag in ("true", "false"):
+        draft_change._validate_kit_yaml_op(
+            doc, {"file": "kit.yaml", "op": "set", "path": ["bundles", "admin", "allow_eval_launch"], "value": ok_flag}
+        )
+    for bad_flag in ("yes", "TRUE", "1", "0", "on"):
+        with pytest.raises(ValueError, match='allow_eval_launch must be "true" or "false"'):
+            draft_change._validate_kit_yaml_op(
+                doc, {"file": "kit.yaml", "op": "set", "path": ["bundles", "admin", "allow_eval_launch"], "value": bad_flag}
+            )
+    for key in ("eval_daily_usd_cap", "max_launch_usd"):
+        for ok_val in ("0.01", "25.00", "30.00", "1000", "1000.00"):
+            draft_change._validate_kit_yaml_op(
+                doc, {"file": "kit.yaml", "op": "set", "path": ["bundles", "admin", key], "value": ok_val}
+            )
+        for bad_val in ("0", "0.00", "-5", "1000.01", "NaN", "Infinity", "1e2", "abc"):
+            with pytest.raises(ValueError, match="must be"):
+                draft_change._validate_kit_yaml_op(
+                    doc, {"file": "kit.yaml", "op": "set", "path": ["bundles", "admin", key], "value": bad_val}
+                )
+

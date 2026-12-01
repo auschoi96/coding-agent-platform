@@ -1,0 +1,19 @@
+{
+  "default_agent": "CODING_AGENT_CLAUDE_CODE",
+  "enabled_agents": [
+    {
+      "agent": "CODING_AGENT_CLAUDE_CODE",
+      "config": {
+        "models": {
+          "model_services": [
+            "cat.cap_gateway.coding_default",
+            "cat.cap_gateway.coding_opus"
+          ]
+        },
+        "default_models": {
+          "default_model": "cat.cap_gateway.coding_default"
+        }
+      }
+    }
+  ]
+}

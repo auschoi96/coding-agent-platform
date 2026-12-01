@@ -62,6 +62,7 @@ locals {
   # creates) resolves by name at deploy time and takes no value from here.
   shared_keys = {
     catalog              = "catalog"
+    workspace_id         = "workspace_id"
     kit_folder           = "kit_folder"
     warehouse_id         = "warehouse_id"
     ci_application_id    = "ci_client_id"
@@ -92,6 +93,7 @@ locals {
     kit_commit                = "set by the deploy (the checkout's or the release's commit), not in kit.yaml"
     trial_secret              = "derived from the catalog (<catalog>.cap_secrets.cap_trial_oauth), not in kit.yaml"
     catalog                   = local.identity
+    workspace_id              = local.identity
     kit_folder                = local.identity
     ci_application_id         = local.identity
     probe_application_id      = local.identity

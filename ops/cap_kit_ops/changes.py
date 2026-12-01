@@ -46,13 +46,14 @@ IMMUTABLE = ("catalog", "workspace_host", "workspace_id", "account_id", "kit_fol
 # bundles.<bundle>.<key> overrides a shared key for one bundle (modules/bundle-vars), so these can't move there either: an override of
 # eval_application_id would make the eval Jobs run as another SP (the verifier, #242). environment, kit_commit and trial_secret are
 # derived, never kit.yaml's.
-BUNDLE_IMMUTABLE = ("catalog", "kit_folder", "ci_application_id", "probe_application_id", "eval_application_id",
+BUNDLE_IMMUTABLE = ("catalog", "workspace_id", "kit_folder", "ci_application_id", "probe_application_id", "eval_application_id",
                     "trial_application_id", "trial_secret", "environment", "kit_commit")
 # kit.yaml keys that decide who can read or call what: the approver's diff calls them out. admin_app_name gives that app's SP the
 # catalog and cap_gateway (command_center.tf); the model-service lists decide who gets EXECUTE (main.tf); admin_user gets CAN_USE on the
 # command center (bundles/admin).
 ACCESS_KEYS = ("terraform.eval_job_deployers", "terraform.obs_readers", "terraform.eval_readers", "terraform.transcript_readers",
-               "terraform.trace_readers", "terraform.trace_writers", "terraform.model_service_users", "terraform.secret_recorders",
+               "terraform.trace_readers", "terraform.trace_writers", "terraform.model_service_users", "terraform.pilot_model_service_users",
+               "terraform.beta_skill_users", "terraform.secret_recorders",
                "terraform.grant_policies", "terraform.trace_table", "terraform.trace_row_filter_function", "terraform.admin_app_name",
                "terraform.extra_model_services", "terraform.developer_owned_model_services", "bundles.admin.admin_user",
                "bundles.evals.session_reviewers", "bundles.evals.integrity_reviewers")

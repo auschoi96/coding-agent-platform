@@ -596,3 +596,304 @@ run "kill_switch_file_is_for_tests_only" {
   }
   expect_failures = [var.kill_switch_file]
 }
+
+# ---- Release L: app_actions_v1, admin_app_skills_*, pilot_model_service_users, beta_skill_users ----
+
+run "app_actions_v1_and_zero_extra_pilot_grants_on_minimal" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/good-minimal.yaml"
+  }
+  assert {
+    condition = databricks_sql_table.app_actions.schema_name == "cap_obs" && databricks_sql_table.app_actions.name == "app_actions_v1" && databricks_sql_table.app_actions.properties == tomap({
+      "delta.appendOnly"               = "true"
+      "delta.enableRowTracking"        = "true"
+      "delta.autoOptimize.autoCompact" = "false"
+      "delta.logRetentionDuration"     = "interval 3650 days"
+    }) && databricks_grant.app_actions.principal == local.approvers_group && databricks_grant.app_actions.privileges == toset(["SELECT", "MODIFY"])
+    error_message = "app_actions_v1 must be append-only, row-tracked, not auto-compacted, 3650-day log retention, and granted SELECT+MODIFY to local.approvers_group."
+  }
+  assert {
+    condition = databricks_sql_table.app_actions.name == "app_actions_v1" && alltrue(flatten([
+      for m in regexall("(?m)^resource\\s+\"databricks_sql_table\"\\s+\"app_actions\"\\s*\\{([\\s\\S]*?)^\\}", file("command_center.tf")) : [
+        can(regex("(?s)prevent_destroy\\s*=\\s*true", m[0])),
+        can(regex("(?s)ignore_changes\\s*=\\s*all", m[0])),
+      ]
+    ])) && length(regexall("(?m)^resource\\s+\"databricks_sql_table\"\\s+\"app_actions\"\\s*\\{", file("command_center.tf"))) == 1
+    error_message = "databricks_sql_table.app_actions must have prevent_destroy = true and ignore_changes = all."
+  }
+  assert {
+    condition     = length(local.pilot_principals) == 0 && length(databricks_grant.gateway_users) == 1 && length(databricks_grant.skill_readers) == 4 && length(databricks_grant.model_service_users) == 3
+    error_message = "Minimal kit.yaml without pilot_model_service_users or beta_skill_users must produce zero extra pilot grants."
+  }
+}
+
+run "admin_app_skills_grants_stay_read_only_and_never_touch_cap_obs" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/good-full.yaml"
+  }
+  assert {
+    condition = (
+      length(databricks_grant.admin_app_skills_beta) == 1 &&
+      databricks_grant.admin_app_skills_beta[0].schema == "cat.cap_skills_beta" &&
+      databricks_grant.admin_app_skills_beta[0].privileges == toset(["USE_SCHEMA", "READ_METADATA"]) &&
+      length(databricks_grant.admin_app_skills_stable) == 1 &&
+      databricks_grant.admin_app_skills_stable[0].schema == "cat.cap_skills_stable" &&
+      databricks_grant.admin_app_skills_stable[0].privileges == toset(["USE_SCHEMA", "READ_METADATA"])
+    )
+    error_message = "admin_app_skills_beta and admin_app_skills_stable must grant only USE_SCHEMA and READ_METADATA (never READ_VOLUME/WRITE_VOLUME/MODIFY)."
+  }
+  assert {
+    condition = local.admin_app_sp != null && length(flatten([
+      for f in fileset(".", "*.tf") : [
+        for m in regexall("(?m)^resource\\s+\"databricks_grant\"\\s+\"([^\"]+)\"\\s*\\{([\\s\\S]*?)^\\}", file(f)) :
+        m[0]
+        if strcontains(m[1], "admin_app_sp") && (strcontains(m[1], "cap_obs") || strcontains(m[1], "app_actions") || strcontains(m[1], "change_approvals"))
+      ]
+    ])) == 0
+    error_message = "admin_app_sp must have ZERO grants on cap_obs or app_actions/change_approvals."
+  }
+}
+
+run "pilot_model_service_users_and_beta_skill_users_grant_cleanly" {
+  command = plan
+  variables {
+    kit_file                 = "tests/fixtures/good-pilot-and-beta.yaml"
+    coding_agent_config_file = "tests/fixtures/coding-agent-config-no-pilot.json"
+  }
+  assert {
+    condition = (
+      contains(keys(databricks_grant.model_service_users), "pilot-codex@example.com|coding_codex") &&
+      !contains(keys(databricks_grant.model_service_users), "pilot-codex@example.com|coding_default") &&
+      !contains(keys(databricks_grant.model_service_users), "pilot-codex@example.com|coding_fast") &&
+      contains(keys(databricks_grant.gateway_users), "pilot-codex@example.com") &&
+      contains(output.catalog_users, "pilot-codex@example.com") &&
+      contains(output.catalog_users, "pilot-beta@example.com")
+    )
+    error_message = "pilot_model_service_users must grant EXECUTE only on the named service, USE_SCHEMA on cap_gateway, and include pilot principals + beta_skill_users in catalog_users."
+  }
+  assert {
+    condition = (
+      contains(keys(databricks_grant.skill_readers), "pilot-beta@example.com|cap_skills_beta") &&
+      contains(keys(databricks_grant.skill_readers), "${local.kit.probe_client_id}|cap_skills_beta") &&
+      !contains(keys(databricks_grant.skill_readers), "developers|cap_skills_beta") &&
+      contains(keys(databricks_grant.skill_readers), "developers|cap_skills_stable") &&
+      !contains(keys(databricks_grant.skill_readers), "pilot-beta@example.com|cap_skills_stable")
+    )
+    error_message = "When beta_skill_users is non-empty, cap_skills_beta goes only to beta_skill_users + probe while cap_skills_stable stays model_service_users + probe."
+  }
+}
+
+run "pilot_model_service_users_respects_kill_switch" {
+  command = plan
+  variables {
+    kit_file                 = "tests/fixtures/good-pilot-and-beta.yaml"
+    kill_switch_file         = "tests/fixtures/kill-switch-codex.json"
+    coding_agent_config_file = "tests/fixtures/coding-agent-config-no-pilot.json"
+  }
+  assert {
+    condition     = !contains(keys(databricks_grant.model_service_users), "pilot-codex@example.com|coding_codex")
+    error_message = "Killing coding_codex must drop pilot_model_service_users EXECUTE grants on coding_codex."
+  }
+}
+
+run "pilot_unknown_service_is_refused" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-pilot-unknown-service.yaml"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "pilot_not_list_is_refused" {
+  command = plan
+  variables {
+    kit_file                 = "tests/fixtures/bad-pilot-not-list.yaml"
+    coding_agent_config_file = "tests/fixtures/coding-agent-config-no-pilot.json"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "beta_skills_not_list_is_refused" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-beta-skills-not-list.yaml"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "pilot_model_service_users_restricts_service_to_pilot_principals_only" {
+  command = plan
+  variables {
+    kit_file                 = "tests/fixtures/good-pilot-exclusive.yaml"
+    coding_agent_config_file = "tests/fixtures/coding-agent-config-no-pilot.json"
+  }
+  assert {
+    condition = (
+      contains(keys(databricks_grant.model_service_users), "pilot-opus@example.com|coding_opus") &&
+      !contains(keys(databricks_grant.model_service_users), "developers|coding_opus") &&
+      contains(keys(databricks_grant.model_service_users), "developers|coding_default") &&
+      contains(keys(databricks_grant.model_service_users), "developers|coding_fast") &&
+      contains(keys(databricks_grant.model_service_users), "developers|coding_codex") &&
+      !contains(keys(databricks_grant.model_service_users), "pilot-opus@example.com|coding_default")
+    )
+    error_message = "A pilot-keyed service must grant EXECUTE ONLY to its pilot_model_service_users principals (never to model_service_users unless explicitly listed)."
+  }
+}
+
+run "pilot_developer_owned_service_is_refused" {
+  command = plan
+  variables {
+    kit_file                 = "tests/fixtures/bad-pilot-developer-owned.yaml"
+    coding_agent_config_file = "tests/fixtures/coding-agent-config-no-pilot.json"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "admin_app_sp_in_skill_readers_is_refused" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-admin-app-sp-skill-reader.yaml"
+  }
+  override_data {
+    target = data.databricks_app.admin[0]
+    values = {
+      app = {
+        service_principal_client_id = "admin-app-sp-id"
+      }
+    }
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "admin_app_sp_in_pilot_model_service_users_is_refused" {
+  command = plan
+  variables {
+    kit_file                 = "tests/fixtures/bad-admin-app-sp-pilot-user.yaml"
+    coding_agent_config_file = "tests/fixtures/coding-agent-config-no-pilot.json"
+  }
+  override_data {
+    target = data.databricks_app.admin[0]
+    values = {
+      app = {
+        service_principal_client_id = "admin-app-sp-id"
+      }
+    }
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "admin_app_sp_in_model_service_users_with_beta_skill_users_set_is_refused" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-admin-app-sp-model-user-with-beta.yaml"
+  }
+  override_data {
+    target = data.databricks_app.admin[0]
+    values = {
+      app = {
+        service_principal_client_id = "admin-app-sp-id"
+      }
+    }
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "coding_agent_config_file_is_for_tests_only" {
+  command = plan
+  variables {
+    kit_file                 = "tests/fixtures/good-minimal.yaml"
+    coding_agent_config_file = "../../../config/dev/coding-agent-config.json"
+  }
+  expect_failures = [var.coding_agent_config_file]
+}
+
+run "coding_agent_config_file_cannot_climb_out_of_fixtures" {
+  command = plan
+  variables {
+    kit_file                 = "tests/fixtures/good-minimal.yaml"
+    coding_agent_config_file = "tests/fixtures/../../../../config/dev/coding-agent-config.json"
+  }
+  expect_failures = [var.coding_agent_config_file]
+}
+
+run "piloted_service_omitted_from_coding_agent_config_plans" {
+  command = plan
+  variables {
+    kit_file                 = "tests/fixtures/good-pilot-exclusive.yaml"
+    coding_agent_config_file = "tests/fixtures/coding-agent-config-no-pilot.json"
+  }
+  assert {
+    condition     = length(local.piloted_in_coding_agent_config) == 0 && restful_resource.coding_agent_config.body.default_agent == "CODING_AGENT_CLAUDE_CODE"
+    error_message = "A piloted model service omitted from coding-agent-config.json must plan cleanly using the shared local.coding_agent_config."
+  }
+}
+
+run "piloted_service_in_coding_agent_config_model_services_is_refused" {
+  command = plan
+  variables {
+    kit_file                 = "tests/fixtures/good-pilot-exclusive.yaml"
+    coding_agent_config_file = "tests/fixtures/bad-coding-agent-config-pilot-model-services.json"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "piloted_service_in_coding_agent_config_default_models_is_refused" {
+  command = plan
+  variables {
+    kit_file                 = "tests/fixtures/good-pilot-exclusive.yaml"
+    coding_agent_config_file = "tests/fixtures/bad-coding-agent-config-pilot-default-models.json"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "piloted_service_in_coding_agent_config_smart_defaults_is_refused" {
+  command = plan
+  variables {
+    kit_file                 = "tests/fixtures/good-pilot-exclusive.yaml"
+    coding_agent_config_file = "tests/fixtures/bad-coding-agent-config-pilot-smart-defaults.json"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "piloted_service_with_1m_suffix_in_coding_agent_config_is_refused" {
+  command = plan
+  variables {
+    kit_file                 = "tests/fixtures/good-pilot-exclusive.yaml"
+    coding_agent_config_file = "tests/fixtures/bad-coding-agent-config-pilot-1m.json"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "benchmark_runners_group_holds_only_admin_app_sp" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/good-full.yaml"
+  }
+  assert {
+    condition = (
+      length(databricks_group_member.admin_app_benchmark_runner) == 1 &&
+      databricks_group_member.admin_app_benchmark_runner[0].member_id == data.databricks_service_principal.admin_app[0].id &&
+      toset(flatten([
+        for f in fileset(".", "*.tf") : [
+          for m in regexall("(?m)^resource\\s+\"databricks_group_member\"\\s+\"([^\"]+)\"\\s*\\{([\\s\\S]*?)^\\}", file(f)) :
+          m[0]
+          if strcontains(m[1], "benchmark_runners")
+        ]
+      ])) == toset(["admin_app_benchmark_runner"])
+    )
+    error_message = "cap-benchmark-runners-<env> must hold ONLY admin_app_sp (admin_app_benchmark_runner) because eval Jobs trust callers in that group."
+  }
+}
+
+run "benchmark_runners_group_is_empty_without_admin_app" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/good-minimal.yaml"
+  }
+  assert {
+    condition     = length(databricks_group_member.admin_app_benchmark_runner) == 0
+    error_message = "When admin_app_name is unset, cap-benchmark-runners-<env> must have zero members."
+  }
+}

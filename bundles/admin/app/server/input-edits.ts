@@ -45,6 +45,9 @@ export const DEFAULT_MODEL_KEY_RE = /^[a-z][a-z0-9_]*$/;
 export const SERVICE_SHORT_NAME_RE = /^[a-z0-9][a-z0-9_-]*$/;
 export const BUNDLE_VAR_NAME_RE = /^[a-z][a-z0-9_]*$/;
 export const POLICY_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+export const PLAIN_DECIMAL_RE = /^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)$/;
+export const MAX_EVAL_SPEND_CAP_USD = 1000;
+const EVAL_SPEND_CAP_KEYS: ReadonlySet<string> = new Set(['eval_daily_usd_cap', 'max_launch_usd']);
 
 // Exact match to ops/cap_kit_ops/changes.py:IMMUTABLE
 export const IMMUTABLE_KIT_KEYS: ReadonlySet<string> = new Set([
@@ -64,6 +67,7 @@ export const IMMUTABLE_KIT_KEYS: ReadonlySet<string> = new Set([
 // Exact match to ops/cap_kit_ops/changes.py:BUNDLE_IMMUTABLE
 export const BUNDLE_IMMUTABLE_KEYS: ReadonlySet<string> = new Set([
   'catalog',
+  'workspace_id',
   'kit_folder',
   'ci_application_id',
   'probe_application_id',
@@ -83,6 +87,8 @@ export const ACCESS_KEYS: ReadonlySet<string> = new Set([
   'terraform.trace_readers',
   'terraform.trace_writers',
   'terraform.model_service_users',
+  'terraform.pilot_model_service_users',
+  'terraform.beta_skill_users',
   'terraform.secret_recorders',
   'terraform.grant_policies',
   'terraform.trace_table',
@@ -145,6 +151,8 @@ const KIT_TF_OPTIONAL: ReadonlySet<string> = new Set([
   'grant_policies',
   'admin_app_name',
   'secret_recorders',
+  'pilot_model_service_users',
+  'beta_skill_users',
 ]);
 const KIT_TF_STRINGS: ReadonlySet<string> = new Set([
   'trace_table',
@@ -163,6 +171,7 @@ const KIT_TF_LISTS: ReadonlySet<string> = new Set([
   'trace_readers',
   'transcript_readers',
   'secret_recorders',
+  'beta_skill_users',
 ]);
 const KIT_POLICY_REQUIRED: ReadonlySet<string> = new Set([
   'schema',
@@ -1511,6 +1520,26 @@ function validateKitYamlOp(opEntry: EditInputsOp): { allowCreateLeaf: boolean; a
         throw new InputEditError(`kit.yaml ${dotPath}: op ${JSON.stringify(op)} is only valid on lists`);
       }
       checkNonBlankStr(opEntry.value, `kit.yaml ${dotPath}`);
+      if (bundle === 'admin' && varName === 'allow_eval_launch') {
+        if (opEntry.value !== 'true' && opEntry.value !== 'false') {
+          throw new InputEditError(
+            `kit.yaml bundles.admin.allow_eval_launch must be "true" or "false", got ${JSON.stringify(opEntry.value)}`
+          );
+        }
+      } else if (bundle === 'admin' && EVAL_SPEND_CAP_KEYS.has(varName)) {
+        const rawCap = opEntry.value as string;
+        if (!PLAIN_DECIMAL_RE.test(rawCap)) {
+          throw new InputEditError(
+            `kit.yaml bundles.admin.${varName} must be a positive finite decimal number <= ${MAX_EVAL_SPEND_CAP_USD}, got ${JSON.stringify(rawCap)}`
+          );
+        }
+        const capVal = Number(rawCap);
+        if (!Number.isFinite(capVal) || capVal <= 0 || capVal > MAX_EVAL_SPEND_CAP_USD) {
+          throw new InputEditError(
+            `kit.yaml bundles.admin.${varName} must be > 0 and <= ${MAX_EVAL_SPEND_CAP_USD}, got ${JSON.stringify(rawCap)}`
+          );
+        }
+      }
       return { allowCreateLeaf: true, allowCreateList: false };
     }
     throw new InputEditError(`kit.yaml ${dotPath}: bundle variable values are strings, not nested objects`);
@@ -1636,6 +1665,40 @@ function validateKitYamlOp(opEntry: EditInputsOp): { allowCreateLeaf: boolean; a
         return { allowCreateLeaf: attr === 'comment', allowCreateList: false };
       }
       throw new InputEditError(`kit.yaml ${dotPath}: unsupported grant_policies path depth`);
+    }
+    if (tfKey === 'pilot_model_service_users') {
+      if (path.length === 2) {
+        if (op === 'delete') return { allowCreateLeaf: false, allowCreateList: false };
+        if (op !== 'set') {
+          throw new InputEditError(
+            "kit.yaml terraform.pilot_model_service_users: only 'set' or 'delete' is allowed on a mapping"
+          );
+        }
+        if (!isPlainObject(opEntry.value)) {
+          throw new InputEditError(
+            `kit.yaml terraform.pilot_model_service_users must be a mapping, got ${typeTag(opEntry.value)}`
+          );
+        }
+        for (const [svc, principals] of Object.entries(opEntry.value)) {
+          checkNonBlankStr(svc, `kit.yaml terraform.pilot_model_service_users key`);
+          checkStrList(principals, `kit.yaml terraform.pilot_model_service_users.${svc}`);
+        }
+        return { allowCreateLeaf: true, allowCreateList: false };
+      }
+      if (path.length === 3) {
+        checkNonBlankStr(path[2], `kit.yaml ${dotPath} service name`);
+        if (op === 'delete') return { allowCreateLeaf: false, allowCreateList: false };
+        if (op === 'set') {
+          checkStrList(opEntry.value, `kit.yaml ${dotPath}`);
+          return { allowCreateLeaf: true, allowCreateList: false };
+        }
+        if (op === 'add_unique') {
+          checkNonBlankStr(opEntry.value, `kit.yaml ${dotPath} element`);
+          return { allowCreateLeaf: false, allowCreateList: true };
+        }
+        return { allowCreateLeaf: false, allowCreateList: false };
+      }
+      throw new InputEditError(`kit.yaml ${dotPath}: unsupported pilot_model_service_users path depth`);
     }
   }
 

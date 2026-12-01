@@ -57,3 +57,14 @@ variable "kill_switch_file" {
     error_message = "kill_switch_file is for this module's tests only (a file under tests/fixtures/); an environment's kill switch is config/<environment>/kill-switch.json."
   }
 }
+
+variable "coding_agent_config_file" {
+  description = "Tests only (tests/*.tftest.hcl): read this file instead of config/<environment>/coding-agent-config.json. Leave null."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.coding_agent_config_file == null || (startswith(coalesce(var.coding_agent_config_file, "-"), "tests/fixtures/") && !strcontains(coalesce(var.coding_agent_config_file, "-"), ".."))
+    error_message = "coding_agent_config_file is for this module's tests only (a file under tests/fixtures/); an environment's coding-agent config is config/<environment>/coding-agent-config.json."
+  }
+}

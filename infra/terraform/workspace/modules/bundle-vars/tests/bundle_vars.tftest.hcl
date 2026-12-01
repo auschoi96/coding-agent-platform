@@ -29,8 +29,10 @@ run "dev_gets_the_values_its_targets_had" {
         admin_user           = "austin.choi@databricks.com"
         catalog              = "austin_choi_coding_agent_sandbox"
         environment          = "dev"
+        eval_application_id  = "6928a414-d702-4592-8a7a-d52d0b5cbae7"
         kit_folder           = "/Workspace/Users/78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2"
         probe_application_id = "d9b79295-978f-42ea-b193-67709b4e42b8"
+        workspace_id         = "7474652437380126"
       }
       core = {
         catalog              = "austin_choi_coding_agent_sandbox"
@@ -424,8 +426,47 @@ run "identity_and_derived_keys_cant_be_set_per_bundle" {
     condition = (output.vars.evals.eval_application_id == "eval-id" && output.vars.evals.ci_application_id == "ci-id"
       && output.vars.evals.catalog == "prod_catalog" && output.vars.evals.kit_folder == "/Workspace/Users/prod-ci"
       && output.vars.evals.trial_application_id == "trial-id" && output.vars.evals.trial_secret == "prod_catalog.cap_secrets.cap_trial_oauth"
-      && !contains(keys(output.vars.evals), "kit_commit") && output.vars.admin.probe_application_id == "probe-id"
-    && output.vars.admin.environment == "prod")
+      && !contains(keys(output.vars.evals), "kit_commit") && output.vars.admin.probe_application_id == "probe-id" && output.vars.admin.eval_application_id == "eval-id"
+    && output.vars.admin.environment == "prod" && output.vars.admin.workspace_id == "1")
     error_message = "No override reaches a bundle's values: they stay the shared keys' and the derived ones."
+  }
+}
+
+run "admin_spend_control_vars_work_with_defaults_and_overrides" {
+  command = plan
+  variables {
+    config_file      = "tests/fixtures/config-empty.json"
+    kill_switch_file = "tests/fixtures/kill-switch-empty.json"
+    environment      = "prod"
+    kit_file         = "tests/fixtures/kit-prod.yaml"
+  }
+  assert {
+    condition = (
+      length(output.problems) == 0 &&
+      !contains(keys(output.vars.admin), "allow_eval_launch") &&
+      !contains(keys(output.vars.admin), "eval_daily_usd_cap") &&
+      !contains(keys(output.vars.admin), "max_launch_usd") &&
+      yamldecode(file("../../../../../bundles/admin/databricks.yml")).variables.allow_eval_launch.default == "false"
+    )
+    error_message = "bundles/admin spend-control vars with defaults should produce zero problems, omit defaults when unset in kit.yaml, and default allow_eval_launch to \"false\"."
+  }
+}
+
+run "admin_spend_control_vars_accept_explicit_overrides" {
+  command = plan
+  variables {
+    config_file      = "tests/fixtures/config-empty.json"
+    kill_switch_file = "tests/fixtures/kill-switch-empty.json"
+    environment      = "prod"
+    kit_file         = "tests/fixtures/kit-prod-spend.yaml"
+  }
+  assert {
+    condition = (
+      length(output.problems) == 0 &&
+      output.vars.admin.allow_eval_launch == "true" &&
+      output.vars.admin.eval_daily_usd_cap == "50.00" &&
+      output.vars.admin.max_launch_usd == "15.00"
+    )
+    error_message = "bundles/admin spend-control vars should pass through explicit overrides from kit.yaml."
   }
 }

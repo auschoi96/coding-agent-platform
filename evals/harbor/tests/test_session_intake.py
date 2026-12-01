@@ -1095,18 +1095,27 @@ def test_s6a_benchmark_jobs_and_terraform_group_permissions_contract():
     jobs = yaml.safe_load((REPO_ROOT / "bundles" / "evals" / "resources" / "jobs.yml").read_text(encoding="utf-8"))["resources"]["jobs"]
     on_change = yaml.safe_load((REPO_ROOT / "bundles" / "evals" / "resources" / "on_change.yml").read_text(encoding="utf-8"))["resources"]["jobs"]
     expected_perms = [{"level": "CAN_MANAGE_RUN", "group_name": "cap-benchmark-runners-${var.environment}"}]
-    # Only cap_benchmark_intake and cap_benchmark_generate grant CAN_MANAGE_RUN to cap-benchmark-runners. cap-ci's CAN_MANAGE and
-    # cap-eval's CAN_VIEW come from the bundle's top-level permissions, which every Job gets: a Job that repeated one would make
+    # Exact 5-job per-Job permission contract (Austin 2026-12-01 02:48Z reversed S6a strictly for cap_harbor_regression and
+    # cap_harbor_codex, gated by bundles.admin.allow_eval_launch + cap_obs.app_actions_v1 + spend ceilings). Every other Job
+    # (cap_evals_on_change, retention jobs, anything new) MUST carry no per-Job permissions. cap-ci's CAN_MANAGE and cap-eval's
+    # CAN_VIEW come from the bundle's top-level permissions, which every Job gets: a Job that repeated one would make
     # `bundle validate --strict` fail ("'jobs' already has permissions set for ...", release D's plan run).
     top = yaml.safe_load((REPO_ROOT / "bundles" / "evals" / "databricks.yml").read_text(encoding="utf-8"))["permissions"]
     assert {"level": "CAN_MANAGE", "service_principal_name": "${var.ci_application_id}"} in top
     assert {"level": "CAN_VIEW", "service_principal_name": "${var.eval_application_id}"} in top
     principals = lambda entries: {(k, v) for e in entries for k, v in e.items() if k != "level"}  # noqa: E731
-    for key in ("cap_benchmark_intake", "cap_benchmark_generate", "cap_draft_change"):
+    allowed_runner_jobs = (
+        "cap_benchmark_intake",
+        "cap_benchmark_generate",
+        "cap_draft_change",
+        "cap_harbor_regression",
+        "cap_harbor_codex",
+    )
+    for key in allowed_runner_jobs:
         assert jobs[key].get("permissions") == expected_perms, key
         assert not principals(jobs[key]["permissions"]) & principals(top), f"{key} repeats a top-level permission's principal"
     for key, spec in {**jobs, **on_change}.items():
-        if key not in ("cap_benchmark_intake", "cap_benchmark_generate", "cap_draft_change"):
+        if key not in allowed_runner_jobs:
             assert "permissions" not in spec, f"unexpected per-Job permissions on {key}"
 
     intake = jobs["cap_benchmark_intake"]
