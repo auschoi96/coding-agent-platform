@@ -63,7 +63,6 @@ A reusable template that gives an enterprise the coding-agent experience Databri
 
 ## Not built yet
 - Cloud sessions and automations (the Isaac Web counterpart on Databricks Sandbox hosts; gaps 42 to 44).
-- Gateway OTLP traces: the Unity Gateway trace path has never been turned on in the kit's tests; Claude Code traces come from the opt-in MLflow tracing tier.
 - Publishing skills to Unity Catalog in the kit's own workspace (gap 41), and skills on MDM machines (gap 62).
 - The full list, with what the kit does in the meantime: `docs/gaps.md`.
 
