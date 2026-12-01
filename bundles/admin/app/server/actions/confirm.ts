@@ -12,9 +12,12 @@ import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypt
 import {
   ALLOWED_APP_ACTIONS,
   ALLOWED_EVAL_JOB_KEYS,
+  ALLOWED_REASONING_EFFORTS,
   type AppActionName,
+  type EvalArmSpec,
   type EvalJobKey,
   type LaunchEvalRunInput,
+  type ReasoningEffort,
 } from '../../shared/action-types';
 
 export const ACTION_CONFIRM_TTL_MS = 10 * 60 * 1000;
@@ -26,6 +29,27 @@ export const ACTION_CONFIRM_INVALID_ERROR = 'Invalid action confirmation token';
 const MAX_CONSUMED_TOKENS = 10_000;
 const VALID_ACTIONS: ReadonlySet<string> = new Set(ALLOWED_APP_ACTIONS);
 const VALID_JOB_KEYS: ReadonlySet<string> = new Set(ALLOWED_EVAL_JOB_KEYS);
+const VALID_EFFORTS: ReadonlySet<string> = new Set(ALLOWED_REASONING_EFFORTS);
+const ARM_KEYS = new Set(['name', 'model', 'skills', 'mcp_servers', 'variant']);
+
+function parseArmSpecs(rawArms: unknown): EvalArmSpec[] | null {
+  if (!Array.isArray(rawArms) || rawArms.length > 1) return null;
+  const out: EvalArmSpec[] = [];
+  for (const item of rawArms) {
+    if (!isPlainObject(item) || typeof item.name !== 'string' || !item.name) return null;
+    for (const k of Object.keys(item)) {
+      if (!ARM_KEYS.has(k)) return null;
+      if (typeof item[k] !== 'string') return null;
+    }
+    const spec: EvalArmSpec = { name: item.name };
+    if (typeof item.model === 'string') spec.model = item.model;
+    if (typeof item.skills === 'string') spec.skills = item.skills;
+    if (typeof item.mcp_servers === 'string') spec.mcp_servers = item.mcp_servers;
+    if (typeof item.variant === 'string') spec.variant = item.variant;
+    out.push(spec);
+  }
+  return out;
+}
 
 export interface SignActionConfirmInput {
   clicked_by: string;
@@ -82,15 +106,20 @@ function parseSignedPayload(raw: unknown): SignedActionConfirmPayload | null {
   if (!isPlainObject(raw.validated_params)) return null;
 
   const vp = raw.validated_params;
+  const parsedArms = parseArmSpecs(vp.arms);
   if (
     typeof vp.job_key !== 'string' ||
     !VALID_JOB_KEYS.has(vp.job_key) ||
     typeof vp.suite !== 'string' ||
-    !Array.isArray(vp.arms) ||
-    vp.arms.length !== 1 ||
-    typeof vp.arms[0] !== 'string' ||
+    parsedArms === null ||
     typeof vp.attempts !== 'number' ||
     typeof vp.n_concurrent !== 'number'
+  ) {
+    return null;
+  }
+  if (
+    vp.reasoning_effort !== undefined &&
+    (typeof vp.reasoning_effort !== 'string' || !VALID_EFFORTS.has(vp.reasoning_effort))
   ) {
     return null;
   }
@@ -109,10 +138,14 @@ function parseSignedPayload(raw: unknown): SignedActionConfirmPayload | null {
     validated_params: {
       job_key: vp.job_key as EvalJobKey,
       suite: vp.suite,
-      arms: [vp.arms[0]],
+      arms: parsedArms,
       attempts: vp.attempts,
       n_concurrent: vp.n_concurrent,
-      estimated_cost_usd: raw.estimated_cost_usd,
+      ...(typeof vp.model === 'string' ? { model: vp.model } : {}),
+      ...(typeof vp.skills === 'string' ? { skills: vp.skills } : {}),
+      ...(typeof vp.mcp_servers === 'string' ? { mcp_servers: vp.mcp_servers } : {}),
+      ...(typeof vp.variant === 'string' ? { variant: vp.variant } : {}),
+      ...(typeof vp.reasoning_effort === 'string' ? { reasoning_effort: vp.reasoning_effort as ReasoningEffort } : {}),
       ...(typeof vp.reason === 'string' ? { reason: vp.reason } : {}),
       ...(typeof vp.target_part === 'string' ? { target_part: vp.target_part } : {}),
     },

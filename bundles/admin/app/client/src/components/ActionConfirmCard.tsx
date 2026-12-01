@@ -16,7 +16,9 @@ import {
 import { AlertTriangle, CheckCircle2, Play, ShieldAlert } from 'lucide-react';
 import {
   APP_ACTIONS_AUDIT_NOTICE,
+  SPEND_COUNTING_NOTE,
   UNKNOWN_COST_WARNING,
+  formatUnknownCostLimitNote,
   hasInvisibleUnicode,
   segmentInvisibleUnicode,
   type ConfirmActionResponse,
@@ -115,7 +117,10 @@ export function ActionConfirmCard({ prepared, onConfirmed, onCancel }: ActionCon
             <span className="text-muted-foreground">Suite:</span> <code className="text-xs">{card.suite}</code>
           </div>
           <div>
-            <span className="text-muted-foreground">Arm:</span> <code className="text-xs">{card.arms[0]}</code>
+            <span className="text-muted-foreground">Arms:</span>{' '}
+            <code className="text-xs">
+              {card.arms.length === 0 ? 'current' : `current + ${card.arms.map((a) => a.name).join(', ')}`}
+            </code>
           </div>
           <div>
             <span className="text-muted-foreground">Attempts:</span> {card.attempts}
@@ -126,7 +131,9 @@ export function ActionConfirmCard({ prepared, onConfirmed, onCancel }: ActionCon
           <div>
             <span className="text-muted-foreground">Estimated cost:</span>{' '}
             {card.estimated_cost_usd === null ? (
-              <span className="font-medium text-amber-600">unknown</span>
+              <span className="font-medium text-amber-600">
+                unknown ({formatUnknownCostLimitNote(card.max_launch_usd)})
+              </span>
             ) : (
               <span>${card.estimated_cost_usd.toFixed(2)}</span>
             )}
@@ -134,6 +141,9 @@ export function ActionConfirmCard({ prepared, onConfirmed, onCancel }: ActionCon
           <div>
             <span className="text-muted-foreground">24h spend:</span> ${card.daily_spent_usd.toFixed(2)} / $
             {card.daily_cap_usd.toFixed(2)}
+          </div>
+          <div className="col-span-2 text-xs text-muted-foreground">
+            <span>{card.cost_basis_note}</span> · <span>{card.spend_counting_note || SPEND_COUNTING_NOTE}</span>
           </div>
           {card.target_part && (
             <div className="col-span-2">
@@ -162,7 +172,9 @@ export function ActionConfirmCard({ prepared, onConfirmed, onCancel }: ActionCon
             <AlertTriangle className="h-4 w-4" />
             <AlertTitle>Unknown cost</AlertTitle>
             <AlertDescription className="space-y-2">
-              <p>{card.unknown_cost_warning ?? UNKNOWN_COST_WARNING}</p>
+              <p>
+                {card.unknown_cost_warning ?? UNKNOWN_COST_WARNING} ({formatUnknownCostLimitNote(card.max_launch_usd)}).
+              </p>
               <div className="flex items-center gap-2 pt-1">
                 <Checkbox
                   id="ack-unknown-cost"

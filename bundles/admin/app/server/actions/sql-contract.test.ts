@@ -77,10 +77,29 @@ describe('app_actions_v1 SQL schema contract', () => {
       }),
       confirmStore: new ActionConfirmStore(),
       spApiCall: (_m, p) => {
+        if (p.includes('jobs/list')) {
+          return Promise.resolve({
+            jobs: [{ job_id: 123, settings: { name: 'cap-harbor-regression' } }],
+          });
+        }
+        if (p.includes('jobs/get')) {
+          return Promise.resolve({
+            job_id: 123,
+            settings: {
+              name: 'cap-harbor-regression',
+              run_as: { service_principal_name: '11111111-2222-3333-4444-555555555555' },
+            },
+          });
+        }
+        if (p.includes('model-services')) {
+          return Promise.resolve({
+            config: { routing: { destinations: [{ name: 'models/claude-sonnet-5-5' }] } },
+          });
+        }
         if (p.includes('workspace/export')) {
           return Promise.resolve({
             content: Buffer.from(
-              JSON.stringify({ state: { 'resources.jobs.cap_harbor_regression': { __id__: '123' } } }),
+              JSON.stringify({ release: 'a'.repeat(64), status: 'applied', inputs_digest: '' }),
               'utf8'
             ).toString('base64'),
           });
@@ -102,14 +121,16 @@ describe('app_actions_v1 SQL schema contract', () => {
       action_name: 'launch_eval_run',
       params: {
         job_key: 'cap_harbor_regression',
-        suite: 'evals/suites/calibrated.yaml',
-        arms: ['coding_default'],
+        suite: 'suites/calibrated.yaml',
+        arms: [],
         attempts: 1,
         n_concurrent: 1,
-        estimated_cost_usd: 1.0,
       },
     });
-    await broker.confirmLaunchEval(oboSql, { confirm_token: prep.confirm_token });
+    await broker.confirmLaunchEval(oboSql, {
+      confirm_token: prep.confirm_token,
+      acknowledge_unknown_cost: true,
+    });
 
     const insertSql = capturedSql.find((s) => /INSERT\s+INTO\s+IDENTIFIER\(:tbl\)/i.test(s));
     expect(insertSql).toBeDefined();

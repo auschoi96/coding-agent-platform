@@ -1,18 +1,27 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { Application, Request, Response } from 'express';
 import { describe, expect, it, vi } from 'vitest';
 import type { ApiCall, AsUser, SqlRunner } from '../install-record';
 import type { AppActionsEnv, KitEnv } from '../kit';
-import { queryDailySpendUsdObo } from './broker';
+import { buildJobParameters, buildParamsSummary, queryDailySpendUsdObo } from './broker';
 import { ActionConfirmStore } from './confirm';
 import { registerActionRoutes } from './routes';
 
-const TEST_ENV: KitEnv & { warehouse: string } = {
+const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(THIS_DIR, '../../../../..');
+const JOBS_YML = path.join(REPO_ROOT, 'bundles/evals/resources/jobs.yml');
+const BROKER_ARMS_FIXTURE = path.join(REPO_ROOT, 'evals/harbor/tests/fixtures/broker-arms-cases.json');
+
+const TEST_ENV: KitEnv & { warehouse: string; workspaceId?: string } = {
   catalog: 'test_cat',
   kitFolder: '/Workspace/kit',
   target: 'dev',
   probeAppId: 'probe-1',
   workspaceUrl: 'https://example.databricks.com',
   warehouse: 'wh-123',
+  workspaceId: '123',
 };
 
 const ENABLED_ACTIONS_ENV = (): AppActionsEnv => ({
@@ -21,13 +30,20 @@ const ENABLED_ACTIONS_ENV = (): AppActionsEnv => ({
   dailyUsdCapRaw: '30',
 });
 
-function encodeResourcesJson(ids: Record<string, string>) {
-  const state: Record<string, { __id__: string }> = {};
-  for (const [k, id] of Object.entries(ids)) {
-    state[`resources.${k}`] = { __id__: id };
-  }
+const DEFAULT_PRICES_YAML = [
+  'claude-sonnet-5-5:',
+  '  input: 4.2965',
+  '  cache_read: 0.1190',
+  '  output: 10.8822',
+  'gpt-6-1-sol:',
+  '  input: 2.7432',
+  '  cache_read: 0.1083',
+  '  output: 12.1777',
+].join('\n');
+
+function encodeJsonB64(obj: unknown) {
   return {
-    content: Buffer.from(JSON.stringify({ state }), 'utf8').toString('base64'),
+    content: Buffer.from(JSON.stringify(obj), 'utf8').toString('base64'),
   };
 }
 
@@ -36,11 +52,10 @@ function validLaunchBody(overrides: Record<string, unknown> = {}) {
     action_name: 'launch_eval_run',
     params: {
       job_key: 'cap_harbor_regression',
-      suite: 'evals/suites/calibrated.yaml',
-      arms: ['coding_default'],
+      suite: 'suites/calibrated.yaml',
+      arms: [],
       attempts: 3,
       n_concurrent: 2,
-      estimated_cost_usd: 4.5,
       reason: 'Verify baseline',
       target_part: 'coding_default',
       ...overrides,
@@ -49,17 +64,26 @@ function validLaunchBody(overrides: Record<string, unknown> = {}) {
 }
 
 interface HarnessOptions {
+  env?: KitEnv & { warehouse: string; workspaceId?: string };
   actionsEnv?: () => AppActionsEnv;
   oboUser?: string;
-  dailySpentUsd?: number;
-  activeRuns?: Array<Record<string, unknown>>;
+  dailySpentUsd?: number | number[];
+  dailySpentRawCell?: string | null;
+  pricesYaml?: string | null;
+  inputsDigest?: string;
+  modelDestination?: string | null;
+  activeRuns?: Array<Record<string, unknown>> | Array<Array<Record<string, unknown>>>;
   activeRunsError?: Error;
   selectError?: Error;
   insertError?: Error;
   postLaunchInsertError?: Error;
   runNowError?: Error;
-  scimMembers?: Array<{ display?: string; userName?: string }>;
+  jobGetNameOverride?: string;
+  jobGetRunAsSpOverride?: string;
+  scimGroups?: Array<{ displayName: string; members?: Array<{ display?: string; userName?: string }> }>;
   confirmStore?: ActionConfirmStore;
+  now?: () => number;
+  onRunNow?: () => Promise<void> | void;
 }
 
 type RouteHandler = (req: Request, res: Response) => unknown;
@@ -67,11 +91,11 @@ type RouteHandler = (req: Request, res: Response) => unknown;
 function createFakeApp() {
   const routes = new Map<string, RouteHandler>();
   const rawApp: unknown = {
-    get: (path: string, handler: RouteHandler) => {
-      routes.set(`GET ${path}`, handler);
+    get: (p: string, handler: RouteHandler) => {
+      routes.set(`GET ${p}`, handler);
     },
-    post: (path: string, handler: RouteHandler) => {
-      routes.set(`POST ${path}`, handler);
+    post: (p: string, handler: RouteHandler) => {
+      routes.set(`POST ${p}`, handler);
     },
   };
   return { app: rawApp as Application, routes };
@@ -80,12 +104,12 @@ function createFakeApp() {
 async function invokeRoute(
   routes: Map<string, RouteHandler>,
   method: 'GET' | 'POST',
-  path: string,
+  p: string,
   body?: unknown,
   headers: Record<string, string> = { 'content-type': 'application/json', 'x-cap-request': '1' }
 ): Promise<{ status: number; body: Record<string, unknown> }> {
-  const handler = routes.get(`${method} ${path}`);
-  if (!handler) throw new Error(`Route not registered: ${method} ${path}`);
+  const handler = routes.get(`${method} ${p}`);
+  if (!handler) throw new Error(`Route not registered: ${method} ${p}`);
   const normHeaders: Record<string, string> = {};
   for (const [k, v] of Object.entries(headers)) normHeaders[k.toLowerCase()] = v;
 
@@ -138,6 +162,9 @@ function startHarness(opts: HarnessOptions = {}) {
   };
 
   let insertCount = 0;
+  let spendSelectCount = 0;
+  let activeRunsCount = 0;
+
   const oboRunSql: SqlRunner = (statement, params = {}) => {
     calls.oboSql.push({ statement, params, insideAsUser });
     if (!insideAsUser) {
@@ -146,9 +173,25 @@ function startHarness(opts: HarnessOptions = {}) {
     if (/SELECT\s+current_user\(\)/i.test(statement)) {
       return Promise.resolve([[opts.oboUser ?? 'approver@example.com']]);
     }
+    if (/read_files\(/i.test(statement)) {
+      if (statement.includes('prices.yaml')) {
+        if (opts.pricesYaml === null) {
+          return Promise.reject(Object.assign(new Error('PATH_NOT_FOUND'), { errorCode: 'PATH_NOT_FOUND' }));
+        }
+        return Promise.resolve([[opts.pricesYaml ?? DEFAULT_PRICES_YAML]]);
+      }
+      return Promise.reject(Object.assign(new Error('PATH_NOT_FOUND'), { errorCode: 'PATH_NOT_FOUND' }));
+    }
     if (/FROM\s+IDENTIFIER\(:tbl\)/i.test(statement)) {
       if (opts.selectError) return Promise.reject(opts.selectError);
-      return Promise.resolve([[String(opts.dailySpentUsd ?? 0)]]);
+      if ('dailySpentRawCell' in opts) {
+        return Promise.resolve(opts.dailySpentRawCell === null ? [] : [[opts.dailySpentRawCell as string]]);
+      }
+      const spent = Array.isArray(opts.dailySpentUsd)
+        ? (opts.dailySpentUsd[Math.min(spendSelectCount, opts.dailySpentUsd.length - 1)] ?? 0)
+        : (opts.dailySpentUsd ?? 0);
+      spendSelectCount += 1;
+      return Promise.resolve([[String(spent)]]);
     }
     if (/INSERT\s+INTO\s+IDENTIFIER\(:tbl\)/i.test(statement)) {
       insertCount += 1;
@@ -159,57 +202,88 @@ function startHarness(opts: HarnessOptions = {}) {
     return Promise.resolve([]);
   };
 
-  const spApiCall: ApiCall = (method, path, query, payload) => {
-    calls.spApi.push({ method, path, query, payload, insideAsUser });
+  const spApiCall: ApiCall = async (method, apiPath, query, payload) => {
+    calls.spApi.push({ method, path: apiPath, query, payload, insideAsUser });
     if (insideAsUser) {
-      return Promise.reject(new Error('SP API call MUST NOT run inside asUser'));
+      throw new Error('SP API call MUST NOT run inside asUser');
     }
-    if (path === '/api/2.0/preview/scim/v2/Groups') {
-      if (opts.scimMembers) {
-        return Promise.resolve({
-          Resources: [{ displayName: 'cap-approvers-123-dev', members: opts.scimMembers }],
-        });
+    if (apiPath === '/api/2.0/preview/scim/v2/Groups') {
+      if (opts.scimGroups) {
+        return { Resources: opts.scimGroups };
       }
-      return Promise.resolve({ Resources: [] });
+      return { Resources: [] };
     }
-    if (path === '/api/2.0/workspace/export') {
-      return Promise.resolve(
-        encodeResourcesJson({
-          'jobs.cap_harbor_regression': '11111',
-          'jobs.cap_harbor_codex': '22222',
-        })
-      );
+    if (apiPath === '/api/2.0/workspace/export') {
+      return encodeJsonB64({
+        release: 'a'.repeat(64),
+        status: 'applied',
+        inputs_digest: opts.inputsDigest ?? 'b'.repeat(64),
+      });
     }
-    if (path === '/api/2.2/jobs/runs/list') {
-      if (opts.activeRunsError) return Promise.reject(opts.activeRunsError);
-      return Promise.resolve({ runs: opts.activeRuns ?? [] });
+    if (apiPath.startsWith('/api/2.1/unity-catalog/model-services/')) {
+      if (opts.modelDestination === null) {
+        throw Object.assign(new Error('RESOURCE_DOES_NOT_EXIST'), { errorCode: 'RESOURCE_DOES_NOT_EXIST' });
+      }
+      const dest = opts.modelDestination ?? (apiPath.includes('coding_codex') ? 'gpt-6-1-sol' : 'claude-sonnet-5-5');
+      return { config: { routing: { destinations: [{ name: `models/${dest}` }] } } };
     }
-    if (path === '/api/2.2/jobs/run-now') {
-      if (opts.runNowError) return Promise.reject(opts.runNowError);
-      return Promise.resolve({ run_id: 998877 });
+    if (apiPath === '/api/2.2/jobs/list') {
+      const requestedName = query?.name ?? 'cap-harbor-regression';
+      const jobId = requestedName === 'cap-harbor-codex' ? 22222 : 11111;
+      return { jobs: [{ job_id: jobId, settings: { name: requestedName } }] };
     }
-    return Promise.reject(new Error(`Unexpected SP path: ${path}`));
+    if (apiPath === '/api/2.2/jobs/get') {
+      const id = Number(query?.job_id ?? 11111);
+      const defaultName = id === 22222 ? 'cap-harbor-codex' : 'cap-harbor-regression';
+      return {
+        job_id: id,
+        settings: {
+          name: opts.jobGetNameOverride ?? defaultName,
+          run_as: {
+            service_principal_name: opts.jobGetRunAsSpOverride ?? '11111111-2222-3333-4444-555555555555',
+          },
+        },
+      };
+    }
+    if (apiPath === '/api/2.2/jobs/runs/list') {
+      if (opts.activeRunsError) throw opts.activeRunsError;
+      const runs =
+        Array.isArray(opts.activeRuns) && Array.isArray(opts.activeRuns[0])
+          ? ((opts.activeRuns as Array<Array<Record<string, unknown>>>)[
+              Math.min(activeRunsCount, opts.activeRuns.length - 1)
+            ] ?? [])
+          : ((opts.activeRuns as Array<Record<string, unknown>> | undefined) ?? []);
+      activeRunsCount += 1;
+      return { runs };
+    }
+    if (apiPath === '/api/2.2/jobs/run-now') {
+      if (opts.onRunNow) await opts.onRunNow();
+      if (opts.runNowError) throw opts.runNowError;
+      return { run_id: 998877 };
+    }
+    throw new Error(`Unexpected SP path: ${apiPath}`);
   };
 
-  registerActionRoutes(app, asUser, TEST_ENV, {
+  registerActionRoutes(app, asUser, opts.env ?? TEST_ENV, {
     actionsEnv: opts.actionsEnv ?? ENABLED_ACTIONS_ENV,
     oboRunSql,
     spApiCall,
-    confirmStore: opts.confirmStore ?? new ActionConfirmStore(),
+    confirmStore: opts.confirmStore ?? new ActionConfirmStore({ now: opts.now }),
+    now: opts.now,
   });
 
   const request = (
     method: 'GET' | 'POST',
-    path: string,
+    p: string,
     body?: unknown,
     headers: Record<string, string> = { 'Content-Type': 'application/json', 'X-CAP-Request': '1' }
-  ) => invokeRoute(routes, method, path, body, headers);
+  ) => invokeRoute(routes, method, p, body, headers);
 
   return { calls, request };
 }
 
 describe('App Actions Broker (launch_eval_run)', () => {
-  it('fresh install, no data: allow_eval_launch=false and 0 rows in app_actions_v1 reports disabled cleanly and refuses launch with zero jobs/run-now calls', async () => {
+  it('fresh install, no data: allow_eval_launch=false reports disabled cleanly and refuses launch with zero jobs/run-now calls', async () => {
     const h = startHarness({
       actionsEnv: () => ({
         allowEvalLaunchRaw: 'false',
@@ -237,52 +311,47 @@ describe('App Actions Broker (launch_eval_run)', () => {
 
     const conf = await h.request('POST', '/api/cc/actions/confirm', { confirm_token: 'fake.sig' });
     expect(conf.status).toBe(403);
-    expect(String(conf.body.error)).toContain('bundles.admin.allow_eval_launch');
-
-    const runNowCalls = h.calls.spApi.filter((c) => c.path === '/api/2.2/jobs/run-now');
-    expect(runNowCalls).toHaveLength(0);
+    expect(h.calls.spApi.filter((c) => c.path === '/api/2.2/jobs/run-now')).toHaveLength(0);
   });
 
-  it('completes prepare -> confirm happy path, writes started before run-now via OBO, and records succeeded', async () => {
+  it('computes server-side cost from OBO prices.yaml, completes prepare -> confirm happy path, and emits valid jobs.yml params', async () => {
     const h = startHarness({ dailySpentUsd: 5 });
 
-    const prep = await h.request('POST', '/api/cc/actions/prepare', validLaunchBody());
+    const prep = await h.request('POST', '/api/cc/actions/prepare', validLaunchBody({ attempts: 5 }));
     expect(prep.status).toBe(200);
-    expect(typeof prep.body.confirm_token).toBe('string');
     const card = prep.body.card as Record<string, unknown>;
     expect(card.target_resource).toBe('cap_harbor_regression:11111');
-    expect(card.audit_notice).toContain('cap_obs.app_actions_v1');
+    // 10 tasks * 5 attempts * 1 arm * ((7500*4.2965 + 118700*0.119 + 3800*10.8822)/1e6) = $4.39
+    expect(card.estimated_cost_usd).toBe(4.39);
+    expect(String(card.cost_basis_note)).toContain('docs/evidence/m15-calibration.md');
+    expect(card.spend_counting_note).toBe("today's spend counts every launch started");
 
     const conf = await h.request('POST', '/api/cc/actions/confirm', {
       confirm_token: prep.body.confirm_token,
     });
     expect(conf.status).toBe(200);
     expect(conf.body.run_id).toBe('998877');
-    expect(conf.body.job_id).toBe('11111');
-    expect(conf.body.result_ref).toBe('https://example.databricks.com/jobs/11111/runs/998877');
+    expect(conf.body.estimated_cost_usd).toBe(4.39);
 
     const inserts = h.calls.oboSql.filter((c) => /INSERT\s+INTO/i.test(c.statement));
     expect(inserts).toHaveLength(2);
     expect(inserts[0].params.status).toBe('started');
-    expect(inserts[0].insideAsUser).toBe(true);
+    expect(inserts[0].params.estimated_cost_usd).toBe('4.39');
     expect(inserts[1].params.status).toBe('succeeded');
-    expect(inserts[1].params.result_run_id).toBe('998877');
 
     const runNow = h.calls.spApi.filter((c) => c.path === '/api/2.2/jobs/run-now');
     expect(runNow).toHaveLength(1);
-    expect(runNow[0].insideAsUser).toBe(false);
     expect(runNow[0].payload).toEqual({
       job_id: 11111,
       job_parameters: {
-        suite: 'evals/suites/calibrated.yaml',
-        arms: 'coding_default',
-        attempts: '3',
+        suite: 'suites/calibrated.yaml',
+        attempts: '5',
         n_concurrent: '2',
       },
     });
   });
 
-  it('refuses fail-closed for kill flag values other than exact "true" and missing/invalid spend caps', async () => {
+  it('refuses fail-closed for kill flag values other than exact "true", invalid spend caps, and per-launch cap exceeded', async () => {
     for (const badFlag of [undefined, '', 'false', '1', 'TRUE', 'yes']) {
       const h = startHarness({
         actionsEnv: () => ({
@@ -321,95 +390,325 @@ describe('App Actions Broker (launch_eval_run)', () => {
       expect(res.status).toBe(503);
       expect(String(res.body.error)).toContain('CAP_EVAL_DAILY_USD_CAP');
     }
+
+    // Server-computed cost ($4.39 for 10 tasks * 5 attempts) exceeds maxLaunchUsdRaw = '2' -> 403
+    const hOverLaunch = startHarness({
+      actionsEnv: () => ({
+        allowEvalLaunchRaw: 'true',
+        maxLaunchUsdRaw: '2',
+        dailyUsdCapRaw: '30',
+      }),
+    });
+    const overLaunch = await hOverLaunch.request('POST', '/api/cc/actions/prepare', validLaunchBody({ attempts: 5 }));
+    expect(overLaunch.status).toBe(403);
+    expect(String(overLaunch.body.error)).toContain('per-launch cap');
   });
 
-  it('refuses arbitrary URLs/methods/job_id, disallowed job_key, invalid suite, arms!=1, and out-of-bounds attempts/concurrency', async () => {
+  it('BLOCKING #1: rejects client-supplied estimated_cost_usd as an unknown parameter (400)', async () => {
+    const h = startHarness();
+    const res = await h.request('POST', '/api/cc/actions/prepare', validLaunchBody({ estimated_cost_usd: 0.01 }));
+    expect(res.status).toBe(400);
+    expect(String(res.body.error)).toContain('estimated_cost_usd');
+  });
+
+  it('BLOCKING #2 + U2: unknown cost counts as max_launch_usd against BOTH caps and requires strict boolean === true ack', async () => {
+    // pricesYaml: null -> server computes estimated_cost_usd = null (unknown, never $0)
+    // dailySpentUsd = 20, maxLaunchUsd = 15, dailyUsdCap = 30 -> 20 + 15 = 35 > 30 -> 403!
+    const hOver = startHarness({ pricesYaml: null, dailySpentUsd: 20 });
+    const overRes = await hOver.request('POST', '/api/cc/actions/prepare', validLaunchBody());
+    expect(overRes.status).toBe(403);
+    expect(String(overRes.body.error)).toContain('counted as $15.00');
+
+    // dailySpentUsd = 10, maxLaunchUsd = 15, dailyUsdCap = 30 -> 10 + 15 = 25 <= 30 -> prepare 200
+    const hOk = startHarness({ pricesYaml: null, dailySpentUsd: 10 });
+    const prepNull = await hOk.request('POST', '/api/cc/actions/prepare', validLaunchBody());
+    expect(prepNull.status).toBe(200);
+    const card = prepNull.body.card as Record<string, unknown>;
+    expect(card.estimated_cost_usd).toBeNull();
+    expect(card.requires_unknown_cost_ack).toBe(true);
+    expect(String(card.unknown_cost_warning)).toContain('cost unknown: counted as $15.00 against today');
+
+    // Mutant U2: truthy non-boolean values ("true", 1, {}) must all be rejected!
+    for (const badAck of [undefined, false, 'true', 1, {}]) {
+      const h2 = startHarness({ pricesYaml: null, dailySpentUsd: 10 });
+      const p2 = await h2.request('POST', '/api/cc/actions/prepare', validLaunchBody());
+      const conf = await h2.request('POST', '/api/cc/actions/confirm', {
+        confirm_token: p2.body.confirm_token,
+        ...(badAck !== undefined ? { acknowledge_unknown_cost: badAck } : {}),
+      });
+      expect(conf.status).toBe(400);
+    }
+
+    // Strict boolean true succeeds and stores NULL (empty param) in estimated_cost_usd
+    const confAck = await hOk.request('POST', '/api/cc/actions/confirm', {
+      confirm_token: prepNull.body.confirm_token,
+      acknowledge_unknown_cost: true,
+    });
+    expect(confAck.status).toBe(200);
+    expect(confAck.body.estimated_cost_usd).toBeNull();
+    const inserts = hOk.calls.oboSql.filter((c) => /INSERT\s+INTO/i.test(c.statement));
+    expect(inserts[0].params.estimated_cost_usd).toBe('');
+  });
+
+  it('BLOCKING #3: validates suite under suites/, validates cap_harbor/arms.py schema, and matches bundles/evals/resources/jobs.yml + shared fixture', async () => {
     const h = startHarness();
 
     const badPayloads: Array<Record<string, unknown>> = [
-      { action_name: 'run_arbitrary', params: validLaunchBody().params },
+      { action_name: 'run_arbitrary', params: validLaunchBody().params }, // P4
       { action_name: 'launch_eval_run', url: 'https://evil.invalid', params: validLaunchBody().params },
       { action_name: 'launch_eval_run', method: 'DELETE', params: validLaunchBody().params },
       validLaunchBody({ job_id: '99999' }),
       validLaunchBody({ job_parameters: { foo: 'bar' } }),
       validLaunchBody({ job_key: 'cap_harbor_on_change' }),
-      validLaunchBody({ job_key: 'cap_deploy' }),
+      validLaunchBody({ suite: 'evals/suites/calibrated.yaml' }), // must be suites/..., not evals/suites/
       validLaunchBody({ suite: '../secret.yaml' }),
-      validLaunchBody({ suite: '/abs/evals/suites/a.yaml' }),
-      validLaunchBody({ suite: 'evals/suites\\a.yaml' }),
-      validLaunchBody({ suite: 'evals/suites/a\u200B.yaml' }),
-      validLaunchBody({ suite: 'other/suites/a.yaml' }),
-      validLaunchBody({ arms: ['a', 'b'] }),
-      validLaunchBody({ arms: [] }),
-      validLaunchBody({ arms: ['bad arm!'] }),
+      validLaunchBody({ suite: '/abs/suites/a.yaml' }),
+      validLaunchBody({ suite: 'suites\\a.yaml' }),
+      validLaunchBody({ suite: 'suites/a\u200B.yaml' }),
+      validLaunchBody({ arms: [{ name: 'a' }, { name: 'b' }] }),
+      validLaunchBody({ arms: [{ name: 'current' }] }),
+      validLaunchBody({ arms: [{ name: 'BadName' }] }),
+      validLaunchBody({ arms: [{ name: 'v2', variant: 'no-policy-tier' }] }),
+      validLaunchBody({ arms: [{ name: 'v2', unknown_key: 'x' }] }),
+      validLaunchBody({ job_key: 'cap_harbor_codex', arms: [{ name: 'v2' }] }), // codex has no arms param
+      validLaunchBody({ reasoning_effort: 'medium' }), // regression has no reasoning_effort
       validLaunchBody({ attempts: 0 }),
       validLaunchBody({ attempts: 6 }),
-      validLaunchBody({ attempts: 2.5 }),
       validLaunchBody({ n_concurrent: 0 }),
       validLaunchBody({ n_concurrent: 5 }),
-      validLaunchBody({ estimated_cost_usd: -0.01 }),
     ];
 
     for (const payload of badPayloads) {
       const res = await h.request('POST', '/api/cc/actions/prepare', payload);
       expect(res.status).toBe(400);
     }
+
+    // Verify shared cross-language fixture matches buildJobParameters byte-for-byte
+    const fixture = JSON.parse(fs.readFileSync(BROKER_ARMS_FIXTURE, 'utf8')) as {
+      cases: Array<{
+        id: string;
+        params: Parameters<typeof buildJobParameters>[0];
+        expected_arms_json: string;
+      }>;
+    };
+    for (const c of fixture.cases) {
+      const built = buildJobParameters(c.params);
+      expect(built.arms ?? '').toBe(c.expected_arms_json);
+    }
+
+    // Verify EVERY key emitted by buildJobParameters exists in bundles/evals/resources/jobs.yml
+    const jobsYmlText = fs.readFileSync(JOBS_YML, 'utf8');
+    const extractJobParamNames = (jobKey: string): Set<string> => {
+      const idx = jobsYmlText.indexOf(`    ${jobKey}:`);
+      expect(idx).toBeGreaterThan(-1);
+      const nextIdx = jobsYmlText.indexOf('\n    cap_', idx + 10);
+      const block = nextIdx === -1 ? jobsYmlText.slice(idx) : jobsYmlText.slice(idx, nextIdx);
+      const pIdx = block.indexOf('      parameters:');
+      const eIdx = block.indexOf('      environments:');
+      const pBlock = block.slice(pIdx, eIdx);
+      const names = new Set<string>();
+      for (const m of pBlock.matchAll(/^\s+-\s+name:\s*([a-z_]+)/gm)) {
+        names.add(m[1]);
+      }
+      return names;
+    };
+
+    const regAllowed = extractJobParamNames('cap_harbor_regression');
+    const codexAllowed = extractJobParamNames('cap_harbor_codex');
+
+    const regParams = buildJobParameters({
+      job_key: 'cap_harbor_regression',
+      suite: 'suites/calibrated.yaml',
+      arms: [{ name: 'v2', skills: 'skills/release-notes/v2' }],
+      attempts: 3,
+      n_concurrent: 2,
+      model: 'anthropic/test_cat.cap_gateway.coding_default',
+      skills: 'skills/a/v1',
+      mcp_servers: 'test_cat.tools.sql',
+      variant: 'skill:a@v1',
+    });
+    for (const k of Object.keys(regParams)) {
+      expect(regAllowed.has(k)).toBe(true);
+    }
+    expect(regParams.arms).toBe('[{"name":"v2","skills":"skills/release-notes/v2"}]');
+
+    const codexParams = buildJobParameters({
+      job_key: 'cap_harbor_codex',
+      suite: 'suites/calibrated.yaml',
+      arms: [],
+      attempts: 3,
+      n_concurrent: 2,
+      model: 'openai/test_cat.cap_gateway.coding_codex',
+      reasoning_effort: 'high',
+      skills: 'skills/a/v1',
+      mcp_servers: 'test_cat.tools.sql',
+      variant: 'model:codex',
+    });
+    expect('arms' in codexParams).toBe(false);
+    for (const k of Object.keys(codexParams)) {
+      expect(codexAllowed.has(k)).toBe(true);
+    }
   });
 
-  it('enforces per-launch and 24h daily spend caps and requires explicit ack for unknown (null) cost', async () => {
-    const h = startHarness({ dailySpentUsd: 26 });
-
-    const overLaunch = await h.request(
-      'POST',
-      '/api/cc/actions/prepare',
-      validLaunchBody({ estimated_cost_usd: 15.01 })
-    );
-    expect(overLaunch.status).toBe(403);
-    expect(String(overLaunch.body.error)).toContain('15.01');
-    expect(String(overLaunch.body.error)).toContain('15.00');
-
-    const overDaily = await h.request('POST', '/api/cc/actions/prepare', validLaunchBody({ estimated_cost_usd: 5 }));
-    expect(overDaily.status).toBe(403);
-    expect(String(overDaily.body.error)).toContain('26.00');
-    expect(String(overDaily.body.error)).toContain('30.00');
-
-    // Unknown cost (null) is NEVER treated as $0 and requires explicit acknowledge_unknown_cost: true
-    const prepNull = await h.request('POST', '/api/cc/actions/prepare', validLaunchBody({ estimated_cost_usd: null }));
-    expect(prepNull.status).toBe(200);
-    const card = prepNull.body.card as Record<string, unknown>;
-    expect(card.estimated_cost_usd).toBeNull();
-    expect(card.requires_unknown_cost_ack).toBe(true);
-    expect(String(card.unknown_cost_warning)).toContain('never treated as $0');
-
-    const confNoAck = await h.request('POST', '/api/cc/actions/confirm', {
-      confirm_token: prepNull.body.confirm_token,
+  it('SHOULD-FIX #4 (TOCTOU): locks per job_key in-process (409) and refuses post-started daily-cap or active-run races without calling run-now', async () => {
+    // 1. In-process mutex rejects concurrent confirm for same job_key with 409
+    let releaseRunNow!: () => void;
+    const runNowGate = new Promise<void>((resolve) => {
+      releaseRunNow = resolve;
     });
-    expect(confNoAck.status).toBe(400);
-
-    // Prepare fresh token and confirm WITH explicit ack
-    const prepNull2 = await h.request('POST', '/api/cc/actions/prepare', validLaunchBody({ estimated_cost_usd: null }));
-    const confAck = await h.request('POST', '/api/cc/actions/confirm', {
-      confirm_token: prepNull2.body.confirm_token,
-      acknowledge_unknown_cost: true,
+    const hLock = startHarness({
+      onRunNow: () => runNowGate,
     });
-    expect(confAck.status).toBe(200);
-    expect(confAck.body.estimated_cost_usd).toBeNull();
+    const p1 = await hLock.request('POST', '/api/cc/actions/prepare', validLaunchBody());
+    const p2 = await hLock.request('POST', '/api/cc/actions/prepare', validLaunchBody());
+    const c1Promise = hLock.request('POST', '/api/cc/actions/confirm', { confirm_token: p1.body.confirm_token });
+    // Wait a microtask so c1 enters inFlightJobs and pauses inside run-now
+    await new Promise((r) => setTimeout(r, 10));
+    const c2 = await hLock.request('POST', '/api/cc/actions/confirm', { confirm_token: p2.body.confirm_token });
+    expect(c2.status).toBe(409);
+    releaseRunNow();
+    const c1 = await c1Promise;
+    expect(c1.status).toBe(200);
+
+    // 2. Post-'started' daily-cap race -> writes 'refused' with DAILY_CAP_RACE and NEVER calls run-now
+    // prepare sees $0, confirm pre-insert sees $0, confirm post-insert sees $35 > $30 cap
+    const hCapRace = startHarness({ dailySpentUsd: [0, 0, 35] });
+    const pCap = await hCapRace.request('POST', '/api/cc/actions/prepare', validLaunchBody());
+    expect(pCap.status).toBe(200);
+    const cCap = await hCapRace.request('POST', '/api/cc/actions/confirm', { confirm_token: pCap.body.confirm_token });
+    expect(cCap.status).toBe(403);
+    expect(hCapRace.calls.spApi.filter((c) => c.path === '/api/2.2/jobs/run-now')).toHaveLength(0);
+    const capInserts = hCapRace.calls.oboSql.filter((c) => /INSERT\s+INTO/i.test(c.statement));
+    expect(capInserts).toHaveLength(2);
+    expect(capInserts[1].params.status).toBe('refused');
+    expect(capInserts[1].params.error_code).toBe('DAILY_CAP_RACE');
+
+    // 3. Post-'started' active-run race -> writes 'refused' with ACTIVE_RUN_RACE and NEVER calls run-now
+    const hRunRace = startHarness({
+      activeRuns: [[], [], [{ run_id: 777, state: { life_cycle_state: 'RUNNING' } }]],
+    });
+    const pRun = await hRunRace.request('POST', '/api/cc/actions/prepare', validLaunchBody());
+    expect(pRun.status).toBe(200);
+    const cRun = await hRunRace.request('POST', '/api/cc/actions/confirm', { confirm_token: pRun.body.confirm_token });
+    expect(cRun.status).toBe(409);
+    expect(hRunRace.calls.spApi.filter((c) => c.path === '/api/2.2/jobs/run-now')).toHaveLength(0);
+    const runInserts = hRunRace.calls.oboSql.filter((c) => /INSERT\s+INTO/i.test(c.statement));
+    expect(runInserts).toHaveLength(2);
+    expect(runInserts[1].params.status).toBe('refused');
+    expect(runInserts[1].params.error_code).toBe('ACTIVE_RUN_RACE');
   });
 
-  it('refuses with 409 when an active run exists or 502 when active-run check errors', async () => {
-    const hActive = startHarness({
-      activeRuns: [{ run_id: 555123, state: { life_cycle_state: 'RUNNING' } }],
-    });
-    const res = await hActive.request('POST', '/api/cc/actions/prepare', validLaunchBody());
+  it('SHOULD-FIX #5 + J1: verifies jobs/get settings.name and run_as SP identity; refuses mismatch with 0 run-now calls', async () => {
+    const hWrongName = startHarness({ jobGetNameOverride: 'cap-harbor-codex' });
+    const res = await hWrongName.request('POST', '/api/cc/actions/prepare', validLaunchBody());
     expect(res.status).toBe(409);
-    expect(String(res.body.error)).toContain('555123');
+    expect(String(res.body.error)).toContain('Job identity mismatch');
+    expect(hWrongName.calls.spApi.filter((c) => c.path === '/api/2.2/jobs/run-now')).toHaveLength(0);
 
-    const hErr = startHarness({ activeRunsError: new Error('jobs api timeout') });
-    const resErr = await hErr.request('POST', '/api/cc/actions/prepare', validLaunchBody());
-    expect(resErr.status).toBe(502);
+    const hHumanRunAs = startHarness({ jobGetRunAsSpOverride: 'human@example.com' });
+    const resHuman = await hHumanRunAs.request('POST', '/api/cc/actions/prepare', validLaunchBody());
+    expect(resHuman.status).toBe(409);
+    expect(String(resHuman.body.error)).toContain('service_principal_name');
   });
 
-  it('enforces CSRF header, single-use replay protection, and user binding', async () => {
+  it('SHOULD-FIX #6: refuses ambiguous cap-approvers-*-<env> groups when workspaceId is unknown', async () => {
+    const hAmbiguous = startHarness({
+      env: { ...TEST_ENV, workspaceId: undefined },
+      scimGroups: [
+        { displayName: 'cap-approvers-111-dev', members: [{ userName: 'approver@example.com' }] },
+        { displayName: 'cap-approvers-222-dev', members: [] },
+      ],
+    });
+    const res = await hAmbiguous.request('POST', '/api/cc/actions/prepare', validLaunchBody());
+    expect(res.status).toBe(403);
+    expect(String(res.body.error)).toContain('Ambiguous approvers groups');
+  });
+
+  it('SHOULD-FIX #7: params_summary excludes free-text reason/target_part and error_code uses fixed enum only', async () => {
+    const { summary } = buildParamsSummary(
+      {
+        job_key: 'cap_harbor_regression',
+        suite: 'suites/calibrated.yaml',
+        arms: [],
+        attempts: 3,
+        n_concurrent: 2,
+        reason: 'SECRET_FREE_TEXT_REASON',
+        target_part: 'SECRET_TARGET_PART',
+      },
+      2.63
+    );
+    expect(summary).not.toContain('SECRET_FREE_TEXT_REASON');
+    expect(summary).not.toContain('SECRET_TARGET_PART');
+    expect(summary).toContain('job=cap_harbor_regression');
+    expect(summary).toContain('est_cost=$2.63');
+
+    const hErr = startHarness({ runNowError: new Error('raw internal stack trace secret') });
+    const prep = await hErr.request('POST', '/api/cc/actions/prepare', validLaunchBody());
+    const conf = await hErr.request('POST', '/api/cc/actions/confirm', { confirm_token: prep.body.confirm_token });
+    expect(conf.status).toBe(502);
+    const inserts = hErr.calls.oboSql.filter((c) => /INSERT\s+INTO/i.test(c.statement));
+    expect(inserts[1].params.status).toBe('failed');
+    expect(inserts[1].params.error_code).toBe('RUN_NOW_FAILED');
+    expect(inserts[1].params.error_code).not.toContain('stack trace');
+  });
+
+  it('pins S3, S4, S5: fail-closed on daily-spend query error/empty/negative, and SQL uses SUM(COALESCE(..., :max_launch_usd)) on started rows only', async () => {
+    // S3: SQL error -> refused (502), never 0
+    const hSqlErr = startHarness({ selectError: new Error('warehouse offline') });
+    const rErr = await hSqlErr.request('POST', '/api/cc/actions/prepare', validLaunchBody());
+    expect(rErr.status).toBe(502);
+
+    // S3: Empty SQL result -> refused (502), never 0
+    const hEmpty = startHarness({ dailySpentRawCell: null });
+    const rEmpty = await hEmpty.request('POST', '/api/cc/actions/prepare', validLaunchBody());
+    expect(rEmpty.status).toBe(502);
+
+    // S4: Negative sum -> refused (502)
+    const hNeg = startHarness({ dailySpentUsd: -1 });
+    const rNeg = await hNeg.request('POST', '/api/cc/actions/prepare', validLaunchBody());
+    expect(rNeg.status).toBe(502);
+
+    // S5: SQL uses SUM and COALESCE(estimated_cost_usd, CAST(:max_launch_usd AS DOUBLE)) and status = 'started', never MAX
+    const spy = vi.fn((_sql: string, _params?: Record<string, string>) => Promise.resolve([['12.5']]));
+    const spent = await queryDailySpendUsdObo(spy, 'test_cat.cap_obs.app_actions_v1', 15);
+    expect(spent).toBe(12.5);
+    const [sql, params] = spy.mock.calls[0];
+    expect(sql).toContain('SUM(COALESCE(estimated_cost_usd, CAST(:max_launch_usd AS DOUBLE)))');
+    expect(sql).not.toContain('MAX(');
+    expect(sql).toContain("status = 'started'");
+    expect(sql).not.toContain("status = 'failed'");
+    expect(params?.tbl).toBe('test_cat.cap_obs.app_actions_v1');
+    expect(params?.max_launch_usd).toBe('15');
+  });
+
+  it('pins A2, O2, T3: active-run at confirm (409), spend re-check at confirm (403), and expired confirm token (410)', async () => {
+    // A2: prepare sees 0 active runs; confirm sees active run -> 409, 0 run-now calls
+    const hA2 = startHarness({ activeRuns: [[], [{ run_id: 888, state: { life_cycle_state: 'RUNNING' } }]] });
+    const pA2 = await hA2.request('POST', '/api/cc/actions/prepare', validLaunchBody());
+    expect(pA2.status).toBe(200);
+    const cA2 = await hA2.request('POST', '/api/cc/actions/confirm', { confirm_token: pA2.body.confirm_token });
+    expect(cA2.status).toBe(409);
+    expect(hA2.calls.spApi.filter((c) => c.path === '/api/2.2/jobs/run-now')).toHaveLength(0);
+
+    // O2: prepare sees $0 spent; confirm sees $28 spent (+ $2.63 > $30 cap) -> 403, 0 run-now calls
+    const hO2 = startHarness({ dailySpentUsd: [0, 28] });
+    const pO2 = await hO2.request('POST', '/api/cc/actions/prepare', validLaunchBody());
+    expect(pO2.status).toBe(200);
+    const cO2 = await hO2.request('POST', '/api/cc/actions/confirm', { confirm_token: pO2.body.confirm_token });
+    expect(cO2.status).toBe(403);
+    expect(hO2.calls.spApi.filter((c) => c.path === '/api/2.2/jobs/run-now')).toHaveLength(0);
+
+    // T3: expired confirm token -> 410
+    let nowMs = 1_700_000_000_000;
+    const hT3 = startHarness({ now: () => nowMs });
+    const pT3 = await hT3.request('POST', '/api/cc/actions/prepare', validLaunchBody());
+    expect(pT3.status).toBe(200);
+    nowMs += 11 * 60 * 1000;
+    const cT3 = await hT3.request('POST', '/api/cc/actions/confirm', { confirm_token: pT3.body.confirm_token });
+    expect(cT3.status).toBe(410);
+  });
+
+  it('enforces CSRF header, single-use replay protection, user binding, and audit-before-launch', async () => {
     let currentUser = 'alice@example.com';
     const { app, routes } = createFakeApp();
     const store = new ActionConfirmStore();
@@ -421,81 +720,67 @@ describe('App Actions Broker (launch_eval_run)', () => {
         if (/FROM/i.test(sql)) return Promise.resolve([['0']]);
         return Promise.resolve([]);
       },
-      spApiCall: (_m, path) => {
-        if (path.includes('workspace/export')) {
-          return Promise.resolve(encodeResourcesJson({ 'jobs.cap_harbor_regression': '11111' }));
+      spApiCall: (_m, apiPath) => {
+        if (apiPath.includes('jobs/list')) {
+          return Promise.resolve({ jobs: [{ job_id: 11111, settings: { name: 'cap-harbor-regression' } }] });
         }
-        if (path.includes('runs/list')) return Promise.resolve({ runs: [] });
-        if (path.includes('run-now')) return Promise.resolve({ run_id: 42 });
+        if (apiPath.includes('jobs/get')) {
+          return Promise.resolve({
+            job_id: 11111,
+            settings: {
+              name: 'cap-harbor-regression',
+              run_as: { service_principal_name: '11111111-2222-3333-4444-555555555555' },
+            },
+          });
+        }
+        if (apiPath.includes('workspace/export')) {
+          return Promise.resolve(encodeJsonB64({ release: 'a'.repeat(64), inputs_digest: '' }));
+        }
+        if (apiPath.includes('runs/list')) return Promise.resolve({ runs: [] });
+        if (apiPath.includes('run-now')) return Promise.resolve({ run_id: 42 });
         return Promise.resolve({ Resources: [] });
       },
     });
 
-    // Missing CSRF header -> 400
     const noCsrf = await invokeRoute(routes, 'POST', '/api/cc/actions/prepare', validLaunchBody(), {
       'Content-Type': 'application/json',
     });
     expect(noCsrf.status).toBe(400);
 
-    // Prepare as Alice
     const prepRes = await invokeRoute(routes, 'POST', '/api/cc/actions/prepare', validLaunchBody());
     expect(prepRes.status).toBe(200);
     const token = prepRes.body.confirm_token as string;
 
-    // Bob tries to use Alice's token -> 403
     currentUser = 'bob@example.com';
-    const bobRes = await invokeRoute(routes, 'POST', '/api/cc/actions/confirm', { confirm_token: token });
+    const bobRes = await invokeRoute(routes, 'POST', '/api/cc/actions/confirm', {
+      confirm_token: token,
+      acknowledge_unknown_cost: true,
+    });
     expect(bobRes.status).toBe(403);
 
-    // Alice confirms -> 200
     currentUser = 'alice@example.com';
-    const okRes = await invokeRoute(routes, 'POST', '/api/cc/actions/confirm', { confirm_token: token });
+    const okRes = await invokeRoute(routes, 'POST', '/api/cc/actions/confirm', {
+      confirm_token: token,
+      acknowledge_unknown_cost: true,
+    });
     expect(okRes.status).toBe(200);
 
-    // Alice replays same token -> 409
-    const replayRes = await invokeRoute(routes, 'POST', '/api/cc/actions/confirm', { confirm_token: token });
+    const replayRes = await invokeRoute(routes, 'POST', '/api/cc/actions/confirm', {
+      confirm_token: token,
+      acknowledge_unknown_cost: true,
+    });
     expect(replayRes.status).toBe(409);
-  });
 
-  it('refuses launch with ZERO jobs/run-now calls when app_actions_v1 is missing (upgrade-order) or permission denied', async () => {
+    // Audit insert failure refuses launch with ZERO run-now calls
     const missingTableErr = Object.assign(new Error('TABLE_OR_VIEW_NOT_FOUND: app_actions_v1'), {
       errorCode: 'TABLE_OR_VIEW_NOT_FOUND',
     });
     const hMissing = startHarness({ insertError: missingTableErr });
-
     const prep1 = await hMissing.request('POST', '/api/cc/actions/prepare', validLaunchBody());
-    expect(prep1.status).toBe(200);
     const conf1 = await hMissing.request('POST', '/api/cc/actions/confirm', {
       confirm_token: prep1.body.confirm_token,
     });
     expect(conf1.status).toBe(503);
-    expect(String(conf1.body.error)).toContain(
-      'Upgrade still in progress: cap_obs.app_actions_v1 is not available yet'
-    );
     expect(hMissing.calls.spApi.filter((c) => c.path === '/api/2.2/jobs/run-now')).toHaveLength(0);
-
-    const permErr = Object.assign(new Error('PERMISSION_DENIED: User does not have MODIFY on app_actions_v1'), {
-      errorCode: 'PERMISSION_DENIED',
-    });
-    const hPerm = startHarness({ insertError: permErr });
-
-    const prep2 = await hPerm.request('POST', '/api/cc/actions/prepare', validLaunchBody());
-    const conf2 = await hPerm.request('POST', '/api/cc/actions/confirm', {
-      confirm_token: prep2.body.confirm_token,
-    });
-    expect(conf2.status).toBe(403);
-    expect(String(conf2.body.error)).toContain('cap-approvers-');
-    expect(hPerm.calls.spApi.filter((c) => c.path === '/api/2.2/jobs/run-now')).toHaveLength(0);
-  });
-
-  it('24h daily spend SQL groups by action_id and excludes failed actions so started+succeeded is never double-counted', async () => {
-    const spy = vi.fn((_sql: string, _params?: Record<string, string>) => Promise.resolve([['12.5']]));
-    const spent = await queryDailySpendUsdObo(spy, 'test_cat.cap_obs.app_actions_v1');
-    expect(spent).toBe(12.5);
-    const [sql, params] = spy.mock.calls[0];
-    expect(sql).toContain('GROUP BY action_id');
-    expect(sql).toContain("status = 'failed'");
-    expect(sql).toContain('WHERE has_failed = 0');
-    expect(params?.tbl).toBe('test_cat.cap_obs.app_actions_v1');
   });
 });

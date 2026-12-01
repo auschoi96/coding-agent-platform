@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import {
   APP_ACTIONS_AUDIT_NOTICE,
+  SPEND_COUNTING_NOTE,
   UNKNOWN_COST_WARNING,
   type PrepareActionResponse,
 } from '../../../shared/action-types';
@@ -65,17 +66,20 @@ function makePrepared(overrides: Partial<PrepareActionResponse['card']> = {}): P
       action_name: 'launch_eval_run',
       job_key: 'cap_harbor_regression',
       target_resource: 'cap_harbor_regression:12345',
-      suite: 'evals/suites/calibrated.yaml',
-      arms: ['coding_default'],
+      suite: 'suites/calibrated.yaml',
+      arms: [{ name: 'v2', skills: 'skills/release-notes/v2' }],
       attempts: 3,
       n_concurrent: 2,
       estimated_cost_usd: 4.5,
+      cost_basis_note:
+        'Estimated from prices.yaml × calibrated per-trial tokens (docs/evidence/m15-calibration.md): 10 tasks × 3 attempts × 2 arms',
+      spend_counting_note: SPEND_COUNTING_NOTE,
       requires_unknown_cost_ack: false,
       unknown_cost_warning: null,
       reason: 'Verify sonnet baseline',
       target_part: 'coding_default',
       params_sha256: 'a'.repeat(64),
-      params_summary: 'job=cap_harbor_regression suite=evals/suites/calibrated.yaml',
+      params_summary: 'job=cap_harbor_regression suite=suites/calibrated.yaml',
       clicked_by: 'approver@example.com',
       audit_notice: APP_ACTIONS_AUDIT_NOTICE,
       daily_spent_usd: 5.0,
@@ -92,9 +96,11 @@ describe('ActionConfirmCard', () => {
   it('renders audit notice, spend summary, and enables confirm when cost is known', () => {
     const html = renderToStaticMarkup(<ActionConfirmCard prepared={makePrepared()} />);
     expect(html).toContain(APP_ACTIONS_AUDIT_NOTICE);
-    expect(html).toContain('evals/suites/calibrated.yaml');
+    expect(html).toContain('suites/calibrated.yaml');
     expect(html).toContain('$4.50');
     expect(html).toContain('$5.00 / $30.00');
+    expect(html).toContain('today&#x27;s spend counts every launch started');
+    expect(html).toContain('docs/evidence/m15-calibration.md');
     expect(html).not.toContain('Invisible Unicode detected');
     expect(html).not.toContain('disabled=""');
   });
@@ -110,6 +116,7 @@ describe('ActionConfirmCard', () => {
       />
     );
     expect(html).toContain(UNKNOWN_COST_WARNING);
+    expect(html).toContain('cost unknown: counted as $15.00 against today&#x27;s limit');
     expect(html).toContain('disabled=""');
   });
 

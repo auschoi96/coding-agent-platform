@@ -7,25 +7,54 @@ export type AppActionName = (typeof ALLOWED_APP_ACTIONS)[number];
 export const ALLOWED_EVAL_JOB_KEYS = ['cap_harbor_regression', 'cap_harbor_codex'] as const;
 export type EvalJobKey = (typeof ALLOWED_EVAL_JOB_KEYS)[number];
 
+export const ALLOWED_REASONING_EFFORTS = ['low', 'medium', 'high'] as const;
+export type ReasoningEffort = (typeof ALLOWED_REASONING_EFFORTS)[number];
+
+export type AppActionErrorCode =
+  | 'RUN_NOW_FAILED'
+  | 'MISSING_RUN_ID'
+  | 'DAILY_CAP_RACE'
+  | 'ACTIVE_RUN_RACE'
+  | 'ACTIVE_RUN_CHECK_FAILED'
+  | 'JOB_IDENTITY_MISMATCH';
+
 export const MAX_EVAL_ATTEMPTS = 5;
 export const MAX_EVAL_CONCURRENT = 4;
 export const MAX_EVAL_SPEND_CAP_USD = 1000;
 export const MAX_SUITE_PATH_CHARS = 200;
 export const MAX_REASON_CHARS = 160;
-export const MAX_ARM_NAME_CHARS = 63;
+export const MAX_ARM_NAME_CHARS = 40;
 
 export const APP_ACTIONS_AUDIT_NOTICE =
   'Recorded in cap_obs.app_actions_v1 under your identity; everyone in obs_readers can see who clicked what.';
 
+export const SPEND_COUNTING_NOTE = "today's spend counts every launch started";
+
 export const UNKNOWN_COST_WARNING = 'Estimated cost is unknown — unpriced models are never treated as $0';
+
+export function formatUnknownCostLimitNote(maxLaunchUsd: number): string {
+  return `cost unknown: counted as $${maxLaunchUsd.toFixed(2)} against today's limit`;
+}
+
+export interface EvalArmSpec {
+  name: string;
+  model?: string;
+  skills?: string;
+  mcp_servers?: string;
+  variant?: string;
+}
 
 export interface LaunchEvalRunInput {
   job_key: EvalJobKey;
   suite: string;
-  arms: [string];
+  arms: EvalArmSpec[];
   attempts: number;
   n_concurrent: number;
-  estimated_cost_usd: number | null;
+  model?: string;
+  skills?: string;
+  mcp_servers?: string;
+  variant?: string;
+  reasoning_effort?: ReasoningEffort;
   reason?: string;
   target_part?: string;
 }
@@ -40,10 +69,12 @@ export interface ActionConfirmCardData {
   job_key: EvalJobKey;
   target_resource: string;
   suite: string;
-  arms: [string];
+  arms: EvalArmSpec[];
   attempts: number;
   n_concurrent: number;
   estimated_cost_usd: number | null;
+  cost_basis_note: string;
+  spend_counting_note: string;
   requires_unknown_cost_ack: boolean;
   unknown_cost_warning: string | null;
   reason: string | null;
