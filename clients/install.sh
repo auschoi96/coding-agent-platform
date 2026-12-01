@@ -494,21 +494,47 @@ verify_codex_requirements() {
   if [ ! -s "$f" ] || ! grep -q '[^[:space:]]' "$f"; then
     die "refusing empty Codex requirements.toml from $label"
   fi
-  if ! grep -q -E '^allowed_sandbox_modes[[:space:]]*=' "$f" \
-     || ! grep -q -E '^allowed_approval_policies[[:space:]]*=' "$f" \
-     || ! grep -q -E '^allow_managed_hooks_only[[:space:]]*=[[:space:]]*true([[:space:]]*(#.*)?)?$' "$f"; then
-    die "refusing Codex requirements.toml from $label: missing required security invariants (allowed_sandbox_modes, allowed_approval_policies, allow_managed_hooks_only = true)"
-  fi
-  if grep -E '^allowed_sandbox_modes[[:space:]]*=' "$f" | grep -q 'danger-full-access'; then
-    die "refusing Codex requirements.toml from $label: allowed_sandbox_modes must not allow danger-full-access"
-  fi
   if ! awk '
-    /^\[feedback\][[:space:]]*(#.*)?$/ { in_fb=1; next }
-    /^\[/ { in_fb=0; next }
-    in_fb && /^enabled[[:space:]]*=[[:space:]]*false([[:space:]]*(#.*)?)?$/ { ok=1 }
-    END { exit (ok ? 0 : 1) }
+    BEGIN { in_top=1; in_fb=0; sb=0; sb_danger=0; ap=0; hk=0; hk_true=0; fb_hdr=0; fb_en=0; fb_en_false=0; bad=0 }
+    { sub(/\r$/, "") }
+    /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+    /^\[/ {
+      in_top=0
+      if ($0 ~ /^\[feedback\][[:space:]]*(#.*)?$/) {
+        fb_hdr++
+        in_fb=1
+      } else {
+        if ($0 ~ /^\[feedback\./) { bad=1 }
+        in_fb=0
+      }
+      next
+    }
+    /^feedback\./ || /^[[:space:]]+feedback\./ { bad=1 }
+    in_top {
+      if ($0 ~ /^allowed_sandbox_modes[[:space:]]*=/) {
+        sb++
+        if ($0 ~ /danger-full-access/) { sb_danger=1 }
+      } else if ($0 ~ /^allowed_approval_policies[[:space:]]*=/) {
+        ap++
+      } else if ($0 ~ /^allow_managed_hooks_only[[:space:]]*=/) {
+        hk++
+        if ($0 ~ /^allow_managed_hooks_only[[:space:]]*=[[:space:]]*true([[:space:]]*(#.*)?)?$/) { hk_true++ }
+      }
+      next
+    }
+    in_fb {
+      if ($0 ~ /^enabled[[:space:]]*=/) {
+        fb_en++
+        if ($0 ~ /^enabled[[:space:]]*=[[:space:]]*false([[:space:]]*(#.*)?)?$/) { fb_en_false++ }
+      }
+    }
+    END {
+      if (bad || sb != 1 || sb_danger || ap != 1 || hk != 1 || hk_true != 1 || fb_hdr != 1 || fb_en != 1 || fb_en_false != 1) {
+        exit 1
+      }
+    }
   ' "$f"; then
-    die "refusing Codex requirements.toml from $label: missing required [feedback] enabled = false"
+    die "refusing Codex requirements.toml from $label: invalid or missing required top-level invariants (allowed_sandbox_modes without danger-full-access, allowed_approval_policies, allow_managed_hooks_only = true) or [feedback] enabled = false"
   fi
 }
 plan_policies() {
