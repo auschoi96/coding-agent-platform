@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
 import type { PendingDraftProposal } from '../../shared/assistant-types';
 import {
   ASSISTANT_ALL_TOOL_NAMES,
@@ -1270,6 +1271,34 @@ describe('PR-8 Assistant Tools Catalog & Subagents', () => {
     expect(okProp.touchesAccess).toBe(true);
     expect(okProp.kitYamlHasComments).toBe(true);
     expect(okProp.diffLines?.map((l) => l.op)).toEqual(['add_unique', 'remove']);
+    expect(JSON.parse(okRun.proposals[0]?.editsJson ?? 'null')).toEqual([
+      {
+        file: 'kit.yaml',
+        op: 'add_unique',
+        path: ['terraform', 'model_service_users'],
+        value: 'bob@example.com',
+      },
+      {
+        file: 'kit.yaml',
+        op: 'remove',
+        path: ['terraform', 'model_service_users'],
+        value: 'old-group',
+      },
+    ]);
+
+    // S4: >50 principals rejected by both zod schema and handler with 0 SCIM calls
+    const usersTools = createAssistantTools(okRun.deps);
+    const usersTool = usersTools.find((t) => t.name === 'propose_draft_set_model_service_users')!;
+    const schema = z.object(usersTool.inputSchema as z.ZodRawShape);
+    const tooMany = Array.from({ length: 51 }, (_, i) => `u${i}@example.com`);
+    expect(schema.safeParse({ changeId: 'users-cap', add: tooMany }).success).toBe(false);
+    expect(schema.safeParse({ changeId: 'users-cap', remove: tooMany }).success).toBe(false);
+    expect(schema.safeParse({ changeId: 'users-cap', users: tooMany }).success).toBe(false);
+    const capRes = await callTool(usersTools, 'propose_draft_set_model_service_users', {
+      changeId: 'users-cap',
+      add: tooMany,
+    });
+    expect(capRes.isError).toBe(true);
   });
 
   it('propose_draft_set_harness_models enforces cap_assistant exclusion, granted services, default_models subset, and update_mask', async () => {
@@ -1360,5 +1389,10 @@ describe('PR-8 Assistant Tools Catalog & Subagents', () => {
     expect(okProp.action).toBe('set_harness_models');
     expect(okProp.touchesAccess).toBe(false);
     expect(okProp.diffLines).toHaveLength(2);
+    expect(JSON.parse(okRun.proposals[0]?.editsJson ?? 'null')).toEqual({
+      agent: 'CODING_AGENT_CLAUDE_CODE',
+      model_services: ['test_cat.cap_gateway.coding_default', 'test_cat.cap_gateway.coding_fast'],
+      default_models: { default_model: 'test_cat.cap_gateway.coding_fast' },
+    });
   });
 });

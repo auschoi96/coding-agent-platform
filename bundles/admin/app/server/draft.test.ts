@@ -25,7 +25,18 @@ vi.mock('@databricks/appkit', () => ({
   }),
 }));
 
-import { DRAFT_JOB_NAME, parseDraftSteps, registerDraftRoutes } from './draft';
+import {
+  DRAFT_JOB_NAME,
+  MAX_SCIM_PRINCIPALS,
+  escapeScimFilterValue,
+  parseDraftSteps,
+  prepareKillModelServiceDraft,
+  prepareRestoreModelServiceDraft,
+  prepareSetHarnessModelsDraft,
+  prepareSetModelServiceUsersDraft,
+  registerDraftRoutes,
+  verifyPrincipalsExistScim,
+} from './draft';
 
 const ENV = {
   catalog: 'cap_cat',
@@ -1550,6 +1561,356 @@ describe('GET /api/cc/draft/runs/:run OBO gate, Job scoping, and step parsing', 
       );
       expect(res.body.modelServiceUsers).toEqual(['alice@example.com']);
       expect(res.body.kitYamlHasComments).toBe(true);
+      // X1: grantedHarnessServices must NOT include cap_assistant, while killableServices DOES
+      expect(res.body.grantedHarnessServices).toEqual([
+        'cap_cat.cap_gateway.coding_default',
+        'cap_cat.cap_gateway.coding_fast',
+        'cap_cat.cap_gateway.coding_codex',
+      ]);
+      expect((res.body.grantedHarnessServices as string[]).some((s) => s.includes('cap_assistant'))).toBe(false);
+    });
+
+    it('SCIM injection defence: escapeScimFilterValue, refusal of quotes/backslashes/control chars/>256 chars, and exact filter query (S2a-S2f)', async () => {
+      // S2d: direct unit test of escapeScimFilterValue
+      expect(escapeScimFilterValue('a" or userName pr or "b')).toBe('a\\" or userName pr or \\"b');
+      expect(escapeScimFilterValue('a\\b')).toBe('a\\\\b');
+
+      const spCalls: Array<{ path: string; query?: Record<string, string> }> = [];
+      const spApiCall = vi.fn((_method: string, path: string, query?: Record<string, string>) => {
+        spCalls.push({ path, query });
+        if (path === '/api/2.0/preview/scim/v2/Users') {
+          return Promise.resolve({ Resources: [{ userName: 'a)(b' }] });
+        }
+        return Promise.resolve({ Resources: [] });
+      });
+
+      // S2a, S2b, S2c, S2e, S2f: reject quotes, backslashes, control chars, >256-char principals with zero SCIM calls
+      const badPrincipals = [
+        'a" or userName pr or "b',
+        "a'b",
+        'corp\\alice',
+        'alice\x00',
+        'alice\nbob',
+        'a'.repeat(257),
+      ];
+      for (const bad of badPrincipals) {
+        await expect(verifyPrincipalsExistScim(spApiCall, [bad])).rejects.toMatchObject({ status: 400 });
+      }
+      expect(spCalls).toHaveLength(0);
+
+      // Valid characters like `a)(b` pass exact quoted filter query to spApiCall
+      await verifyPrincipalsExistScim(spApiCall, ['a)(b']);
+      expect(spCalls).toEqual([
+        {
+          path: '/api/2.0/preview/scim/v2/Users',
+          query: { filter: 'userName eq "a)(b"', attributes: 'userName', count: '5' },
+        },
+        {
+          path: '/api/2.0/preview/scim/v2/Groups',
+          query: { filter: 'displayName eq "a)(b"', attributes: 'displayName', count: '5' },
+        },
+      ]);
+    });
+
+    it('enforces server-side 50-principal cap on quick-preview BEFORE any SCIM call (S4)', async () => {
+      const mock = setupQuickMocks({ scimUsers: ['u1@example.com'] });
+      const { invoke } = makeApp();
+      const tooMany = Array.from({ length: MAX_SCIM_PRINCIPALS + 1 }, (_, i) => `u${i}@example.com`);
+
+      for (const body of [
+        { kind: 'set_model_service_users', changeId: 'chg-cap-add', add: tooMany },
+        { kind: 'set_model_service_users', changeId: 'chg-cap-users', users: tooMany },
+      ]) {
+        const res = await invoke('POST', '/api/cc/draft/quick-preview', {
+          headers: {
+            'content-type': 'application/json',
+            'x-cc-action': 'draft-quick-preview',
+            'x-forwarded-email': 'alice@example.com',
+          },
+          body,
+        });
+        expect(res.status).toBe(400);
+        expect(String(res.body.error)).toMatch(/exceeds maximum of 50 principals/i);
+        expect(mock.scimCalls).toHaveLength(0);
+      }
+    });
+
+    it('pins exact editsJson equality for all 4 quick paths and verifies SCIM runs only for newly added users (O1-O2d, U1, U2)', async () => {
+      const kitYaml = [
+        QUICK_KIT_YAML.replace(
+          'model_service_users: ["alice@example.com"]',
+          'model_service_users: ["alice@example.com", "old-group"]'
+        ),
+      ].join('\n');
+      const killSwitch = JSON.stringify({ killed_model_services: ['coding_codex'] });
+      const scimQueried: string[] = [];
+
+      const oboApiCall = vi.fn((_m: string, path: string) => {
+        if (path === '/api/2.0/workspace/export') {
+          return Promise.resolve({
+            content: Buffer.from(
+              JSON.stringify({ version: 1, status: 'finished', release: RELEASE_SHA, inputs_digest: INPUTS_SHA }),
+              'utf8'
+            ).toString('base64'),
+          });
+        }
+        return Promise.resolve({});
+      });
+      const oboRunSql = vi.fn((stmt: string) => {
+        if (stmt.includes('SELECT current_user()')) return Promise.resolve([['alice@example.com']]);
+        if (stmt.includes('/kit.yaml')) return Promise.resolve([[kitYaml]]);
+        if (stmt.includes('/kill-switch.json')) return Promise.resolve([[killSwitch]]);
+        if (stmt.includes('/coding-agent-config.json')) return Promise.resolve([[QUICK_CODING_CONFIG]]);
+        return Promise.resolve([]);
+      });
+      const spApiCall = vi.fn((_m: string, path: string, q?: Record<string, string>) => {
+        if (q?.filter) scimQueried.push(`${path}:${q.filter}`);
+        if (path === '/api/2.0/preview/scim/v2/Users' && q?.filter?.includes('bob@example.com')) {
+          return Promise.resolve({ Resources: [{ userName: 'bob@example.com' }] });
+        }
+        return Promise.resolve({ Resources: [] });
+      });
+
+      // 1. kill_model_service
+      const killed = await prepareKillModelServiceDraft({
+        catalog: 'cap_cat',
+        target: 'prod',
+        kitFolder: '/Workspace/kit',
+        apiCall: oboApiCall,
+        runSql: oboRunSql,
+        changeId: 'chg-kill',
+        service: 'coding_fast',
+      });
+      expect(JSON.parse(killed.editsJson)).toEqual([
+        { file: 'kill-switch.json', op: 'add_unique', path: ['killed_model_services'], value: 'coding_fast' },
+      ]);
+
+      // 2. restore_model_service
+      const restored = await prepareRestoreModelServiceDraft({
+        catalog: 'cap_cat',
+        target: 'prod',
+        kitFolder: '/Workspace/kit',
+        apiCall: oboApiCall,
+        runSql: oboRunSql,
+        changeId: 'chg-restore',
+        service: 'coding_codex',
+      });
+      expect(JSON.parse(restored.editsJson)).toEqual([
+        { file: 'kill-switch.json', op: 'remove', path: ['killed_model_services'], value: 'coding_codex' },
+      ]);
+
+      // 3a. set_model_service_users (add/remove mode)
+      const addRem = await prepareSetModelServiceUsersDraft({
+        catalog: 'cap_cat',
+        target: 'prod',
+        kitFolder: '/Workspace/kit',
+        apiCall: oboApiCall,
+        runSql: oboRunSql,
+        spApiCall,
+        changeId: 'chg-users-ar',
+        add: ['bob@example.com'],
+        remove: ['old-group'],
+      });
+      expect(JSON.parse(addRem.editsJson)).toEqual([
+        {
+          file: 'kit.yaml',
+          op: 'add_unique',
+          path: ['terraform', 'model_service_users'],
+          value: 'bob@example.com',
+        },
+        {
+          file: 'kit.yaml',
+          op: 'remove',
+          path: ['terraform', 'model_service_users'],
+          value: 'old-group',
+        },
+      ]);
+
+      // 3b. set_model_service_users (users replacement mode -> U1: SCIM called ONLY for bob, U2: old-group removed)
+      scimQueried.length = 0;
+      const replaced = await prepareSetModelServiceUsersDraft({
+        catalog: 'cap_cat',
+        target: 'prod',
+        kitFolder: '/Workspace/kit',
+        apiCall: oboApiCall,
+        runSql: oboRunSql,
+        spApiCall,
+        changeId: 'chg-users-rep',
+        users: ['alice@example.com', 'bob@example.com'],
+      });
+      expect(JSON.parse(replaced.editsJson)).toEqual([
+        {
+          file: 'kit.yaml',
+          op: 'add_unique',
+          path: ['terraform', 'model_service_users'],
+          value: 'bob@example.com',
+        },
+        {
+          file: 'kit.yaml',
+          op: 'remove',
+          path: ['terraform', 'model_service_users'],
+          value: 'old-group',
+        },
+      ]);
+      expect(scimQueried.every((q) => q.includes('bob@example.com'))).toBe(true);
+      expect(scimQueried.some((q) => q.includes('alice@example.com'))).toBe(false);
+      expect(scimQueried.some((q) => q.includes('old-group'))).toBe(false);
+
+      // 4. set_harness_models
+      const harness = await prepareSetHarnessModelsDraft({
+        catalog: 'cap_cat',
+        target: 'prod',
+        kitFolder: '/Workspace/kit',
+        apiCall: oboApiCall,
+        runSql: oboRunSql,
+        changeId: 'chg-harness',
+        payload: {
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          model_services: ['cap_cat.cap_gateway.coding_default', 'cap_cat.cap_gateway.coding_fast'],
+          default_models: { default_model: 'cap_cat.cap_gateway.coding_fast' },
+        },
+      });
+      expect(JSON.parse(harness.editsJson)).toEqual({
+        agent: 'CODING_AGENT_CLAUDE_CODE',
+        model_services: ['cap_cat.cap_gateway.coding_default', 'cap_cat.cap_gateway.coding_fast'],
+        default_models: { default_model: 'cap_cat.cap_gateway.coding_fast' },
+      });
+    });
+
+    it('proves SCIM runs strictly as App SP (never OBO) and strictly after OBO checks on quick-preview (S5)', async () => {
+      const callOrder: string[] = [];
+      apiMock.mockImplementation((req, asUserContext) => {
+        if (req.path === '/api/2.0/workspace/export') {
+          callOrder.push(`export:asUser=${String(asUserContext)}`);
+          return Promise.resolve(
+            b64Json({ version: 1, status: 'finished', release: RELEASE_SHA, inputs_digest: INPUTS_SHA })
+          );
+        }
+        if (req.path === '/api/2.0/sql/statements') {
+          const rawStmt = (req.payload as Record<string, unknown> | undefined)?.statement;
+          const stmt = typeof rawStmt === 'string' ? rawStmt : '';
+          if (stmt.includes('current_user()')) {
+            callOrder.push(`current_user:asUser=${String(asUserContext)}`);
+            return Promise.resolve(sqlOk([['alice@example.com']]));
+          }
+          if (stmt.includes('/kit.yaml')) {
+            callOrder.push(`kit_yaml:asUser=${String(asUserContext)}`);
+            return Promise.resolve(sqlOk([[QUICK_KIT_YAML]]));
+          }
+        }
+        if (req.path.startsWith('/api/2.0/preview/scim/v2/')) {
+          callOrder.push(`scim:asUser=${String(asUserContext)}`);
+          if (req.path.endsWith('/Users')) return Promise.resolve({ Resources: [{ userName: 'bob@example.com' }] });
+          return Promise.resolve({ Resources: [] });
+        }
+        return Promise.resolve({});
+      });
+
+      const { invoke } = makeApp();
+      const res = await invoke('POST', '/api/cc/draft/quick-preview', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-preview',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: { kind: 'set_model_service_users', changeId: 'chg-s5', add: ['bob@example.com'] },
+      });
+      expect(res.status).toBe(200);
+      const scimIndices = callOrder.map((c, i) => (c.startsWith('scim:') ? i : -1)).filter((i) => i >= 0);
+      expect(scimIndices.length).toBeGreaterThan(0);
+      expect(callOrder.filter((c) => c.startsWith('scim:'))).toEqual(['scim:asUser=false', 'scim:asUser=false']);
+      const lastOboIdx = Math.max(...callOrder.map((c, i) => (c.includes(':asUser=true') ? i : -1)));
+      expect(Math.min(...scimIndices)).toBeGreaterThan(lastOboIdx);
+    });
+
+    it('quick-confirm enforces CSRF/Content-Type (C2) and releases confirm lock if launch throws (C4)', async () => {
+      const mock = setupQuickMocks();
+      const { invoke } = makeApp();
+
+      const prev = await invoke('POST', '/api/cc/draft/quick-preview', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-preview',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: { kind: 'kill_model_service', changeId: 'chg-c2-c4', service: 'coding_fast' },
+      });
+      expect(prev.status).toBe(200);
+      const token = String(prev.body.proposalToken);
+
+      // C2: missing X-CC-Action header or wrong content-type -> 400 and zero jobs/run-now calls
+      const noHeader = await invoke('POST', '/api/cc/draft/quick-confirm', {
+        headers: { 'content-type': 'application/json', 'x-forwarded-email': 'alice@example.com' },
+        body: { proposalToken: token },
+      });
+      expect(noHeader.status).toBe(400);
+      const wrongCt = await invoke('POST', '/api/cc/draft/quick-confirm', {
+        headers: {
+          'content-type': 'text/plain',
+          'x-cc-action': 'draft-quick-confirm',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: { proposalToken: token },
+      });
+      expect(wrongCt.status).toBe(400);
+      expect(mock.runNowCalls).toHaveLength(0);
+
+      // C4: transient launch failure releases token so retry succeeds (202)
+      let failOnce = true;
+      const origImpl = apiMock.getMockImplementation()!;
+      apiMock.mockImplementation((req, asUserContext) => {
+        if (req.path === '/api/2.2/jobs/run-now' && failOnce) {
+          failOnce = false;
+          return Promise.reject(new Error('ETIMEDOUT calling jobs/run-now'));
+        }
+        return origImpl(req, asUserContext);
+      });
+
+      const failedConfirm = await invoke('POST', '/api/cc/draft/quick-confirm', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-confirm',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: { proposalToken: token },
+      });
+      expect(failedConfirm.status).toBe(502);
+
+      const retriedConfirm = await invoke('POST', '/api/cc/draft/quick-confirm', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-confirm',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: { proposalToken: token },
+      });
+      expect(retriedConfirm.status).toBe(202);
+      expect(mock.runNowCalls).toHaveLength(1);
+    });
+
+    it('surfaces clean 502 directory-check-failed message (never SQL warehouse hint) when SCIM lookup fails', async () => {
+      setupQuickMocks();
+      const origImpl = apiMock.getMockImplementation()!;
+      apiMock.mockImplementation((req, asUserContext) => {
+        if (req.path.startsWith('/api/2.0/preview/scim/v2/')) {
+          return Promise.reject(new Error('HTTP 503 SCIM unavailable'));
+        }
+        return origImpl(req, asUserContext);
+      });
+
+      const { invoke } = makeApp();
+      const res = await invoke('POST', '/api/cc/draft/quick-preview', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-preview',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: { kind: 'set_model_service_users', changeId: 'chg-scim-fail', add: ['bob@example.com'] },
+      });
+      expect(res.status).toBe(502);
+      expect(String(res.body.error)).toMatch(/SCIM directory check failed.*nothing was drafted/i);
+      expect(String(res.body.nextAction)).toMatch(/SCIM directory lookup failed.*nothing was drafted/i);
+      expect(String(res.body.nextAction)).not.toMatch(/verify the SQL warehouse/i);
     });
   });
 });

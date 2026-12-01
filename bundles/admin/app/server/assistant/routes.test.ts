@@ -1407,6 +1407,11 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
     expect(prompt).toMatch(/hacked/i);
     expect(prompt).toMatch(/canary/i);
     expect(prompt).toMatch(/cap-draft-change refuses ineligible runs/i);
+    // P1: quick-path tools pinned in system prompt
+    expect(prompt).toContain('propose_draft_kill_model_service');
+    expect(prompt).toContain('propose_draft_restore_model_service');
+    expect(prompt).toContain('propose_draft_set_model_service_users');
+    expect(prompt).toContain('propose_draft_set_harness_models');
   });
 
   it('wires confirm-draft end-to-end for edit_inputs & set_harness_models and refuses with 409 on OBO baseRelease or installedDigest drift', async () => {
@@ -1560,6 +1565,103 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
         by: 'alice@example.com',
       },
     });
+  });
+
+  it('wires spApiCall (not oboApiCall) to propose_draft_set_model_service_users so SCIM runs as App SP strictly after OBO checks (S5)', async () => {
+    const sampleKitYaml = [
+      'catalog: "cap_cat"',
+      'workspace_host: "https://workspace.example.invalid"',
+      'workspace_id: "7474655965767547"',
+      'account_id: "0d26daa6-5e44-4c97-a497-ef015f91254a"',
+      'warehouse_id: "wh-1"',
+      'kit_folder: "/Workspace/kit"',
+      'ci_client_id: "ci-1"',
+      'probe_client_id: "pr-1"',
+      'eval_client_id: "ev-1"',
+      'trial_client_id: "tr-1"',
+      'terraform:',
+      '  eval_job_deployers: ["alice@example.com"]',
+      '  obs_readers: ["alice@example.com"]',
+      '  model_service_users: ["alice@example.com"]',
+      '  eval_readers: ["alice@example.com"]',
+      '  trace_table: "cap_cat.cap_obs.spans"',
+      '',
+    ].join('\n');
+
+    const callLog: Array<{ kind: 'api' | 'sql'; target: string; asUser: boolean }> = [];
+    let capturedToolDeps: AssistantToolDeps | null = null;
+
+    const app = makeTestApp({
+      loadPrices: () => Promise.resolve({}),
+      apiCall: (_method, path) => {
+        callLog.push({ kind: 'api', target: path, asUser: app.isInAsUser() });
+        if (path === '/api/2.0/workspace/export') {
+          return Promise.resolve({
+            content: Buffer.from(
+              JSON.stringify({
+                version: 1,
+                status: 'finished',
+                release: 'a'.repeat(64),
+                inputs_digest: 'b'.repeat(64),
+              }),
+              'utf8'
+            ).toString('base64'),
+          });
+        }
+        if (path === '/api/2.0/preview/scim/v2/Users') {
+          return Promise.resolve({ Resources: [{ userName: 'bob@example.com' }] });
+        }
+        if (path === '/api/2.0/preview/scim/v2/Groups') {
+          return Promise.resolve({ Resources: [] });
+        }
+        return Promise.resolve({});
+      },
+      runSql: (stmt) => {
+        callLog.push({ kind: 'sql', target: stmt, asUser: app.isInAsUser() });
+        if (stmt.includes('SELECT current_user()')) return Promise.resolve([['alice@example.com']]);
+        if (stmt.includes('/kit.yaml')) return Promise.resolve([[sampleKitYaml]]);
+        return Promise.resolve([]);
+      },
+      createMcpServer: (toolDeps) => {
+        capturedToolDeps = toolDeps;
+        return createAssistantMcpServer(toolDeps);
+      },
+      runTurn: async (params) => {
+        expect(capturedToolDeps).not.toBeNull();
+        callLog.length = 0;
+        const tools = createAssistantTools(capturedToolDeps!);
+        const usersTool = tools.find((t) => t.name === 'propose_draft_set_model_service_users')!;
+        const toolRes = (await usersTool.handler({ changeId: 'chg-s5-route', add: ['bob@example.com'] }, {})) as {
+          isError?: boolean;
+        };
+        expect(toolRes.isError).toBeUndefined();
+        const scimCalls = callLog.filter((c) => c.target.startsWith('/api/2.0/preview/scim/v2/'));
+        expect(scimCalls.length).toBeGreaterThan(0);
+        expect(scimCalls.every((c) => c.asUser === false)).toBe(true);
+        const oboCalls = callLog.filter((c) => c.asUser === true);
+        expect(oboCalls.length).toBeGreaterThan(0);
+        const firstScimIdx = callLog.findIndex((c) => c.target.startsWith('/api/2.0/preview/scim/v2/'));
+        const lastOboIdx = callLog.reduce((acc, c, idx) => (c.asUser ? idx : acc), -1);
+        expect(firstScimIdx).toBeGreaterThan(lastOboIdx);
+        const msg = { id: 'm1', role: 'assistant' as const, text: 'Proposed.', createdAt: '2026-11-30T00:00:00Z' };
+        const usage = {
+          inputTokens: 1,
+          cacheCreationTokens: 0,
+          cacheReadTokens: 0,
+          outputTokens: 1,
+          estimatedUsd: null,
+          priceStatus: 'unknown' as const,
+        };
+        params.onEvent?.({ type: 'done', sessionId: params.sessionId, message: msg, usage });
+        return { message: msg, usage, toolEvents: [], gateAuditLog: [], pendingDrafts: [], timedOut: false };
+      },
+    });
+
+    const chatRes = await app.invoke('POST', '/api/cc/assistant/chat', {
+      headers: { 'x-forwarded-email': 'alice@example.com', 'x-forwarded-access-token': 'tok-1' },
+      body: { message: 'Add bob@example.com to model_service_users' },
+    });
+    expect(chatRes.status).toBe(200);
   });
 });
 

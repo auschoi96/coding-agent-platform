@@ -128,14 +128,56 @@ function extractApiError(raw: unknown, fallback: string): { error: string; nextA
   return { error: fallback, nextAction: null };
 }
 
+export const QUICK_EDIT_ACCESS_WARNING =
+  'This edit changes model access grants and will appear as an access change on the approval card.';
+
+export function buildQuickPreviewPayload(opts: {
+  kind: QuickEditKind;
+  changeId: string;
+  note: string;
+  service: string;
+  addPrincipalsText: string;
+  removePrincipals: string[];
+  manualRemoveText: string;
+  agent: string;
+  modelServicesText: string;
+  defaultModelsText: string;
+}): Record<string, unknown> {
+  const payload: Record<string, unknown> = {
+    kind: opts.kind,
+    changeId: opts.changeId.trim(),
+    ...(opts.note.trim() ? { note: opts.note.trim() } : {}),
+  };
+  if (opts.kind === 'kill_model_service' || opts.kind === 'restore_model_service') {
+    payload.service = opts.service.trim();
+  } else if (opts.kind === 'set_model_service_users') {
+    const add = parseListInput(opts.addPrincipalsText);
+    const remove = [...new Set([...opts.removePrincipals, ...parseListInput(opts.manualRemoveText)])];
+    if (add.length > 0) payload.add = add;
+    if (remove.length > 0) payload.remove = remove;
+  } else if (opts.kind === 'set_harness_models') {
+    payload.agent = opts.agent.trim();
+    payload.modelServices = parseListInput(opts.modelServicesText);
+    const dm = parseDefaultModelsInput(opts.defaultModelsText);
+    if (dm) payload.defaultModels = dm;
+  }
+  return payload;
+}
+
+export function buildQuickConfirmPayload(proposalToken: string): { proposalToken: string } {
+  return { proposalToken };
+}
+
 export function QuickEditDraftDialog({
   open,
   onOpenChange,
   initial,
+  initialProposal = null,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   initial: QuickEditInitialState | null;
+  initialProposal?: PendingDraftProposal | null;
 }) {
   const [kind, setKind] = useState<QuickEditKind>('kill_model_service');
   const [changeId, setChangeId] = useState('');
@@ -154,7 +196,7 @@ export function QuickEditDraftDialog({
   const [previewLoading, setPreviewLoading] = useState(false);
   const [confirmLoading, setConfirmLoading] = useState(false);
   const [error, setError] = useState<{ message: string; nextAction: string | null } | null>(null);
-  const [proposal, setProposal] = useState<PendingDraftProposal | null>(null);
+  const [proposal, setProposal] = useState<PendingDraftProposal | null>(initialProposal);
   const [confirmed, setConfirmed] = useState<QuickConfirmResponse | null>(null);
 
   useEffect(() => {
@@ -236,24 +278,18 @@ export function QuickEditDraftDialog({
     setError(null);
     setPreviewLoading(true);
     try {
-      const payload: Record<string, unknown> = {
+      const payload = buildQuickPreviewPayload({
         kind,
-        changeId: changeId.trim(),
-        ...(note.trim() ? { note: note.trim() } : {}),
-      };
-      if (kind === 'kill_model_service' || kind === 'restore_model_service') {
-        payload.service = service.trim();
-      } else if (kind === 'set_model_service_users') {
-        const add = parseListInput(addPrincipalsText);
-        const remove = [...new Set([...removePrincipals, ...parseListInput(manualRemoveText)])];
-        if (add.length > 0) payload.add = add;
-        if (remove.length > 0) payload.remove = remove;
-      } else if (kind === 'set_harness_models') {
-        payload.agent = agent.trim();
-        payload.modelServices = parseListInput(modelServicesText);
-        const dm = parseDefaultModelsInput(defaultModelsText);
-        if (dm) payload.defaultModels = dm;
-      }
+        changeId,
+        note,
+        service,
+        addPrincipalsText,
+        removePrincipals,
+        manualRemoveText,
+        agent,
+        modelServicesText,
+        defaultModelsText,
+      });
 
       const res = await fetch('/api/cc/draft/quick-preview', {
         method: 'POST',
@@ -288,7 +324,7 @@ export function QuickEditDraftDialog({
           'Content-Type': 'application/json',
           'X-CC-Action': 'draft-quick-confirm',
         },
-        body: JSON.stringify({ proposalToken: proposal.proposalToken }),
+        body: JSON.stringify(buildQuickConfirmPayload(proposal.proposalToken)),
       });
       const raw: unknown = await res.json().catch(() => null);
       if (!res.ok) {
@@ -337,10 +373,7 @@ export function QuickEditDraftDialog({
               <Alert variant="destructive" className="py-2">
                 <ShieldAlert className="size-4" />
                 <AlertTitle className="text-xs font-semibold">Access-impacting change</AlertTitle>
-                <AlertDescription className="text-[11px]">
-                  This edit modifies workspace access settings or model kill-switch rules. Review the red access banner
-                  on the plain-language approval card before approving.
-                </AlertDescription>
+                <AlertDescription className="text-[11px]">{QUICK_EDIT_ACCESS_WARNING}</AlertDescription>
               </Alert>
             )}
 

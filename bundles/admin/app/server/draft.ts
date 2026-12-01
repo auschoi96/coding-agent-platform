@@ -645,6 +645,7 @@ export async function prepareSetHarnessModelsDraft(opts: {
 // ---- L1c Typed Quick-Path Preparers & App-SP SCIM Existence Check ----
 
 const MAX_SCIM_PRINCIPAL_LEN = 256;
+export const MAX_SCIM_PRINCIPALS = 50;
 
 function hasForbiddenScimChars(value: string): boolean {
   for (let i = 0; i < value.length; i++) {
@@ -702,6 +703,13 @@ function validatePrincipalList(raw: unknown, label: string): string[] {
       'Provide a list of user/group names.'
     );
   }
+  if (raw.length > MAX_SCIM_PRINCIPALS) {
+    throw new DraftRefused(
+      `${label} exceeds maximum of ${MAX_SCIM_PRINCIPALS} principals (got ${raw.length})`,
+      400,
+      `Specify at most ${MAX_SCIM_PRINCIPALS} principals per change set and retry.`
+    );
+  }
   const out: string[] = [];
   const seen = new Set<string>();
   for (let i = 0; i < raw.length; i++) {
@@ -723,18 +731,32 @@ export async function verifyPrincipalsExistScim(spApiCall: ApiCall, principals: 
   for (const rawPrincipal of principals) {
     const principal = validateScimPrincipal(rawPrincipal, 'principal');
     const escaped = escapeScimFilterValue(principal);
-    const [usersRaw, groupsRaw] = await Promise.all([
-      spApiCall('GET', '/api/2.0/preview/scim/v2/Users', {
-        filter: `userName eq "${escaped}"`,
-        attributes: 'userName',
-        count: '5',
-      }),
-      spApiCall('GET', '/api/2.0/preview/scim/v2/Groups', {
-        filter: `displayName eq "${escaped}"`,
-        attributes: 'displayName',
-        count: '5',
-      }),
-    ]);
+    let usersRaw: unknown;
+    let groupsRaw: unknown;
+    try {
+      [usersRaw, groupsRaw] = await Promise.all([
+        spApiCall('GET', '/api/2.0/preview/scim/v2/Users', {
+          filter: `userName eq "${escaped}"`,
+          attributes: 'userName',
+          count: '5',
+        }),
+        spApiCall('GET', '/api/2.0/preview/scim/v2/Groups', {
+          filter: `displayName eq "${escaped}"`,
+          attributes: 'displayName',
+          count: '5',
+        }),
+      ]);
+    } catch (e) {
+      if (e instanceof DraftRefused) throw e;
+      const status = classifyDatabricksError(e) === 'permission_denied' ? 403 : 502;
+      throw new DraftRefused(
+        `workspace SCIM directory check failed (${errorMessage(e)}); nothing was drafted`,
+        status,
+        status === 403
+          ? "Verify the app's service principal can read workspace SCIM Users/Groups, then retry."
+          : 'Retry in a few seconds; the workspace SCIM directory lookup failed and nothing was drafted.'
+      );
+    }
 
     const userResources = isObj(usersRaw) && Array.isArray(usersRaw.Resources) ? usersRaw.Resources : [];
     const groupResources = isObj(groupsRaw) && Array.isArray(groupsRaw.Resources) ? groupsRaw.Resources : [];
