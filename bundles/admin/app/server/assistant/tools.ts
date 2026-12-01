@@ -261,6 +261,7 @@ export function validateHttpsUrl(raw: string | undefined): string | null {
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== 'https:') return null;
+    if (parsed.username !== '' || parsed.password !== '') return null;
     return parsed.toString();
   } catch {
     return null;
@@ -320,11 +321,9 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
         const installResult = await readInstallRecord(deps.apiCall, deps.kitFolder, deps.catalog);
         const record = installResult.ok ? installResult.record : null;
         const installedRelease = record?.release ?? null;
-        const installedCommit = null as string | null;
         const installed = {
           ok: installResult.ok,
           release: installedRelease,
-          commit: installedCommit,
           inputsDigest: record?.inputsDigest ?? null,
           deployedAt: record?.appliedAt ?? null,
           appliedChange: record?.appliedChange ?? null,
@@ -424,18 +423,24 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
         const validWorkspaceHost = validateHttpsUrl(deps.workspaceHost);
         const origin = validWorkspaceHost ? new URL(validWorkspaceHost).origin : null;
         const catalogExplorerReleasesUrl = origin
-          ? `${origin}/explore/data/volumes/${deps.catalog}/cap_ops/releases`
+          ? `${origin}/explore/data/volumes/${encodeURIComponent(deps.catalog)}/cap_ops/releases`
           : null;
-        const commitForBootstrap =
-          installedCommit && /^[0-9a-f]{7,40}$/i.test(installedCommit) ? installedCommit.toLowerCase() : null;
-        const bootstrapNotebookName = commitForBootstrap
-          ? `cap-bootstrap-${commitForBootstrap.slice(0, 12)}`
-          : 'cap-bootstrap-<commit12>';
-        const cleanKitFolder = deps.kitFolder.trim().replace(/\/+$/, '');
-        const bootstrapNotebookUrl =
-          origin && cleanKitFolder.startsWith('/')
-            ? `${origin}/#workspace${cleanKitFolder}/${bootstrapNotebookName}`
-            : null;
+        const newestZipFilename = newestUploadedZip?.filename ?? newestStoredRelease?.filename ?? null;
+        const zip12Match = newestZipFilename ? /^cap-kit-([0-9a-f]{12})\.zip$/i.exec(newestZipFilename) : null;
+        const bootstrapNotebookName = zip12Match ? `cap-bootstrap-${zip12Match[1].toLowerCase()}` : null;
+        const trimmedKitFolder = deps.kitFolder.trim();
+        let bootstrapNotebookUrl: string | null = null;
+        if (origin && bootstrapNotebookName && trimmedKitFolder.startsWith('/')) {
+          const withoutWorkspace = trimmedKitFolder.replace(/^\/Workspace(?:\/|$)/, '/');
+          const segments = withoutWorkspace
+            .split('/')
+            .map((s) => s.trim())
+            .filter((s) => s.length > 0);
+          if (segments.length > 0) {
+            const encodedFolder = segments.map((s) => encodeURIComponent(s)).join('/');
+            bootstrapNotebookUrl = `${origin}/#workspace/${encodedFolder}/${encodeURIComponent(bootstrapNotebookName)}`;
+          }
+        }
         const changeSetsPath = '/change-sets';
 
         // Step E — Deterministic 5-step upgrade checklist
@@ -461,7 +466,9 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
           {
             step: 4,
             title: 'Run the bootstrap notebook in upgrade mode',
-            detail: `Import ops/bootstrap.py from that zip or open the existing ${bootstrapNotebookName}${bootstrapNotebookUrl ? ` (${bootstrapNotebookUrl})` : ''}, set mode = upgrade, and paste the release page's anchor.`,
+            detail: bootstrapNotebookName
+              ? `Import ops/bootstrap.py from that zip or open the existing ${bootstrapNotebookName}${bootstrapNotebookUrl ? ` (${bootstrapNotebookUrl})` : ''}, set mode = upgrade, and paste the release page's anchor.`
+              : "Import ops/bootstrap.py from that zip or open the existing bootstrap notebook (named after the zip's 12-character commit), set mode = upgrade, and paste the release page's anchor.",
           },
           {
             step: 5,
