@@ -24,6 +24,8 @@ vi.mock('@databricks/appkit', () => ({
 
 import {
   classifyDatabricksError,
+  nextActionForPermission,
+  readDeployJobSchedule,
   readInstallRecord,
   readRecentApprovals,
   registerWorkspaceStatus,
@@ -201,6 +203,19 @@ describe('GET /api/cc/workspace-status', () => {
         }
         return Promise.resolve(sqlOk([['chg-7', 'prod', 'c'.repeat(64), 'plan run 42', '3']]));
       }
+      if (req.path === '/api/2.2/jobs/list') {
+        return Promise.resolve({
+          jobs: [{ job_id: 77, settings: { name: 'cap-deploy-prod', tags: { cap_kit: 'bootstrap' } } }],
+        });
+      }
+      if (req.path === '/api/2.2/jobs/get') {
+        return Promise.resolve({
+          job_id: 77,
+          settings: {
+            schedule: { quartz_cron_expression: '0 30 3 * * ?', timezone_id: 'UTC', pause_status: 'PAUSED' },
+          },
+        });
+      }
       return Promise.reject(new Error(`unexpected call: ${req.path}`));
     });
 
@@ -214,14 +229,26 @@ describe('GET /api/cc/workspace-status', () => {
       appliedChange: 'chg-7',
     });
     expect(res.body.approvals).toHaveLength(1);
+    expect(res.body.driftCheckSchedule).toEqual({
+      state: 'paused',
+      jobId: 77,
+      cron: '0 30 3 * * ?',
+      timezone: 'UTC',
+      error: null,
+    });
     expect(seenContexts.length).toBeGreaterThan(0);
-    expect(seenContexts.every(Boolean)).toBe(true); // 100% OBO
+    // OBO calls (workspace/export, sql/statements) run 100% inside asUser; SP calls (jobs/list, jobs/get) run outside asUser after OBO gate
+    expect(seenContexts.slice(0, -2).every(Boolean)).toBe(true);
+    expect(seenContexts.slice(-2)).toEqual([false, false]);
   });
 
   it('returns ci mode cleanly when install.json and change_approvals_v1 do not exist', async () => {
     apiMock.mockImplementation((req) => {
       if (req.path === '/api/2.0/workspace/export') {
         return Promise.reject(new Error('RESOURCE_DOES_NOT_EXIST: missing'));
+      }
+      if (req.path === '/api/2.2/jobs/list') {
+        return Promise.resolve({ jobs: [] });
       }
       return Promise.reject(new Error('TABLE_OR_VIEW_NOT_FOUND: missing'));
     });
@@ -231,17 +258,27 @@ describe('GET /api/cc/workspace-status', () => {
     expect(res.body.mode).toBe('ci');
     expect(res.body.record).toBeNull();
     expect(res.body.approvals).toEqual([]);
+    expect(res.body.driftCheckSchedule).toEqual({
+      state: 'no_job',
+      jobId: null,
+      cron: null,
+      timezone: null,
+      error: null,
+    });
   });
 
-  it('returns 403 with actionable nextAction when both install.json and approvals table deny permission', async () => {
-    apiMock.mockImplementation(() =>
-      Promise.reject(Object.assign(new Error('PERMISSION_DENIED: forbidden'), { statusCode: 403 }))
-    );
+  it('returns 403 with actionable nextAction when both install.json and approvals table deny permission (and never calls SP jobs API)', async () => {
+    const calledPaths: string[] = [];
+    apiMock.mockImplementation((req) => {
+      calledPaths.push(req.path);
+      return Promise.reject(Object.assign(new Error('PERMISSION_DENIED: forbidden'), { statusCode: 403 }));
+    });
     const invoke = makeWorkspaceStatusApp();
     const res = await invoke();
     expect(res.status).toBe(403);
     expect(String(res.body.error)).toMatch(/permission denied/i);
     expect(String(res.body.nextAction)).toMatch(/CAN_READ/);
+    expect(calledPaths.some((p) => p.includes('/jobs/'))).toBe(false);
   });
 
   it('returns partial data plus actionable recordNextAction when install.json is denied but approvals are readable', async () => {
@@ -261,5 +298,101 @@ describe('GET /api/cc/workspace-status', () => {
     expect(res.body.mode).toBe('unknown');
     expect(String(res.body.recordError)).toMatch(/permission denied/i);
     expect(String(res.body.recordNextAction)).toMatch(/CAN_READ/);
+  });
+
+  it('includes honest no-membership-claim upgrade hint for cap_ops.inputs 403 without release letters or gap numbers', () => {
+    const hint = nextActionForPermission(new Error('PERMISSION_DENIED: READ_VOLUME on cap_ops.inputs'), {
+      catalog: 'cap_cat',
+      kitFolder: '/Workspace/Users/sp/kit',
+    });
+    expect(hint).toContain('READ_VOLUME on cap_cat.cap_ops.inputs');
+    expect(hint).toContain(
+      "If your install predates this release, a workspace admin runs the notebook's upgrade once."
+    );
+    expect(hint).not.toMatch(/already in the approvers group/i);
+    expect(hint).not.toMatch(/Release [A-Z]\b|\bgap\s+\d+/i);
+  });
+
+  it('omits upgrade hint on cap_ops.changes 403 and other non-inputs 403s (I3: only cap_ops.inputs gets the hint)', () => {
+    const changesHint = nextActionForPermission(new Error('PERMISSION_DENIED: READ_VOLUME on cap_ops.changes'), {
+      catalog: 'cap_cat',
+      kitFolder: '/Workspace/Users/sp/kit',
+    });
+    expect(changesHint).toContain('READ_VOLUME on cap_cat.cap_ops.changes');
+    expect(changesHint).not.toMatch(/predates this release|upgrade/i);
+
+    const changesResourceHint = nextActionForPermission(new Error('PERMISSION_DENIED: READ_VOLUME'), {
+      catalog: 'cap_cat',
+      kitFolder: '/Workspace/Users/sp/kit',
+      resource: 'cap_ops/changes',
+    });
+    expect(changesResourceHint).toContain('READ_VOLUME on cap_cat.cap_ops.changes');
+    expect(changesResourceHint).not.toMatch(/predates this release|upgrade/i);
+
+    const installHint = nextActionForPermission(new Error('PERMISSION_DENIED: install.json'), {
+      catalog: 'cap_cat',
+      kitFolder: '/Workspace/Users/sp/kit',
+      resource: 'install.json',
+    });
+    expect(installHint).not.toMatch(/predates this release|upgrade/i);
+  });
+
+  it('readDeployJobSchedule reads PAUSED, UNPAUSED, no schedule (not_set_up), no job, strict exact job name, and fails closed to unknown', async () => {
+    const paused = await readDeployJobSchedule((_m, p) => {
+      if (p === '/api/2.2/jobs/list') {
+        return Promise.resolve({
+          jobs: [{ job_id: 11, settings: { name: 'cap-deploy-prod', tags: { cap_kit: 'bootstrap' } } }],
+        });
+      }
+      return Promise.resolve({
+        settings: { schedule: { quartz_cron_expression: '0 30 3 * * ?', timezone_id: 'UTC', pause_status: 'PAUSED' } },
+      });
+    }, 'prod');
+    expect(paused).toEqual({ state: 'paused', jobId: 11, cron: '0 30 3 * * ?', timezone: 'UTC', error: null });
+
+    const unpaused = await readDeployJobSchedule((_m, p) => {
+      if (p === '/api/2.2/jobs/list') {
+        return Promise.resolve({
+          jobs: [{ job_id: 11, settings: { name: 'cap-deploy-prod', tags: { cap_kit: 'bootstrap' } } }],
+        });
+      }
+      return Promise.resolve({
+        settings: {
+          schedule: { quartz_cron_expression: '0 30 3 * * ?', timezone_id: 'UTC', pause_status: 'UNPAUSED' },
+        },
+      });
+    }, 'prod');
+    expect(unpaused).toEqual({ state: 'unpaused', jobId: 11, cron: '0 30 3 * * ?', timezone: 'UTC', error: null });
+
+    const notSetUp = await readDeployJobSchedule((_m, p) => {
+      if (p === '/api/2.2/jobs/list') {
+        return Promise.resolve({
+          jobs: [{ job_id: 11, settings: { name: 'cap-deploy-prod', tags: { cap_kit: 'bootstrap' } } }],
+        });
+      }
+      return Promise.resolve({ settings: { name: 'cap-deploy-prod' } });
+    }, 'prod');
+    expect(notSetUp).toEqual({ state: 'not_set_up', jobId: 11, cron: null, timezone: null, error: null });
+
+    const noJob = await readDeployJobSchedule(() => Promise.resolve({ jobs: [] }), 'prod');
+    expect(noJob).toEqual({ state: 'no_job', jobId: null, cron: null, timezone: null, error: null });
+
+    // Substring match returned by jobs/list?name=cap-deploy-prod (e.g. cap-deploy-prod-copy) is strictly ignored without calling jobs/get
+    const decoyCalls: string[] = [];
+    const decoyIgnored = await readDeployJobSchedule((_m, p) => {
+      decoyCalls.push(p);
+      if (p === '/api/2.2/jobs/list') {
+        return Promise.resolve({
+          jobs: [{ job_id: 99, settings: { name: 'cap-deploy-prod-copy', tags: { cap_kit: 'bootstrap' } } }],
+        });
+      }
+      return Promise.reject(new Error('jobs/get must not be called for non-exact job names'));
+    }, 'prod');
+    expect(decoyIgnored).toEqual({ state: 'no_job', jobId: null, cron: null, timezone: null, error: null });
+    expect(decoyCalls).toEqual(['/api/2.2/jobs/list']);
+
+    const denied = await readDeployJobSchedule(() => Promise.reject(new Error('PERMISSION_DENIED')), 'prod');
+    expect(denied.state).toBe('unknown');
+    expect(denied.error).toContain('PERMISSION_DENIED');
   });
 });

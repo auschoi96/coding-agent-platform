@@ -154,6 +154,58 @@ function stripSqlCommentsAndLiterals(sql: string): string {
   return out;
 }
 
+function stripSqlComments(sql: string): string {
+  let out = '';
+  let i = 0;
+  while (i < sql.length) {
+    if (sql[i] === '-' && sql[i + 1] === '-') {
+      while (i < sql.length && sql[i] !== '\n') {
+        out += ' ';
+        i++;
+      }
+      continue;
+    }
+    if (sql[i] === '/' && sql[i + 1] === '*') {
+      out += '  ';
+      i += 2;
+      while (i < sql.length && !(sql[i] === '*' && sql[i + 1] === '/')) {
+        out += sql[i] === '\n' ? '\n' : ' ';
+        i++;
+      }
+      if (i < sql.length) {
+        out += '  ';
+        i += 2;
+      }
+      continue;
+    }
+    if (sql[i] === "'") {
+      out += sql[i++];
+      while (i < sql.length) {
+        if (sql[i] === "'" && sql[i + 1] === "'") {
+          out += "''";
+          i += 2;
+          continue;
+        }
+        if (sql[i] === '\\' && i + 1 < sql.length) {
+          out += sql.slice(i, i + 2);
+          i += 2;
+          continue;
+        }
+        out += sql[i];
+        if (sql[i] === "'") {
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    out += sql[i];
+    i++;
+  }
+  return out;
+}
+
 function splitTopLevel(input: string, delimiter: string): string[] {
   const parts: string[] = [];
   let depth = 0;
@@ -743,5 +795,51 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     expect(sql).toMatch(/slice\s*\(\s*array_sort\s*\(/i);
     expect(sql).toMatch(/RLIKE/i);
     expect(sql).not.toMatch(/\b(requester|user_email|transcript|prompt|reply|arguments|response)\b/i);
+  });
+
+  it('pins V-3 gateway tracing contract: sessions_7d uses cap_obs.agent_sessions and Fleet UI has no stale disabled copy', () => {
+    const sessionsSql = fs.readFileSync(path.join(QUERIES_DIR, 'sessions_7d.obo.sql'), 'utf8');
+    expect(sessionsSql).toMatch(/FROM\s+IDENTIFIER\s*\(\s*:catalog\s*\|\|\s*'\.cap_obs\.agent_sessions'\s*\)/i);
+
+    const fleetTsx = fs.readFileSync(path.resolve(QUERIES_DIR, '../../client/src/pages/Fleet.tsx'), 'utf8');
+    expect(fleetTsx).toContain('cap_obs.agent_sessions (from the unified trace table joined to gateway usage)');
+    expect(fleetTsx).not.toMatch(/not available in dev|tracing is disabled/i);
+  });
+
+  it('pins drift-check query separation: latest_deploys and ci_runs exclude cap-deploy-plan while drift_check_latest and drift_check_history select it', () => {
+    const latestDeploysSql = stripSqlComments(
+      fs.readFileSync(path.join(QUERIES_DIR, 'latest_deploys.obo.sql'), 'utf8')
+    );
+    expect(latestDeploysSql).toMatch(
+      /\bWHERE\s+event\s+IN\s*\(\s*'push'\s*,\s*'workflow_dispatch'\s*\)\s+AND\s+workflow\s*<>\s*'cap-deploy-plan'/i
+    );
+
+    const ciRunsSql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'ci_runs.obo.sql'), 'utf8'));
+    expect(ciRunsSql).toMatch(/\bWHERE\s+workflow\s*<>\s*'cap-deploy-plan'/i);
+    expect(ciRunsSql).toMatch(/\bORDER\s+BY\s+recorded_at\s+DESC\s+LIMIT\s+60\b/i);
+
+    const driftSql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'drift_check_latest.obo.sql'), 'utf8'));
+    expect(driftSql).toMatch(/\bWHERE\s+workflow\s*=\s*'cap-deploy-plan'/i);
+
+    const driftHistoryRaw = fs.readFileSync(path.join(QUERIES_DIR, 'drift_check_history.obo.sql'), 'utf8');
+    const driftHistorySql = stripSqlComments(driftHistoryRaw);
+    expect(driftHistorySql).toMatch(/\bWHERE\s+workflow\s*=\s*'cap-deploy-plan'/i);
+    expect(driftHistorySql).toMatch(/\bORDER\s+BY\s+recorded_at\s+DESC\s+LIMIT\s+60\b/i);
+
+    // Pin drift_check_history outer SELECT columns against analytics.d.ts
+    const { columns, hasWildcard } = extractSelectOutputColumns(driftHistoryRaw, schemas);
+    expect(hasWildcard).toBe(false);
+    const analyticsDts = fs.readFileSync(path.resolve(QUERIES_DIR, '../../shared/appkit-types/analytics.d.ts'), 'utf8');
+    const blockMatch = analyticsDts.match(/drift_check_history:\s*\{[\s\S]*?result:\s*Array<\{([\s\S]*?)\}>;/);
+    expect(blockMatch).not.toBeNull();
+    const dtsCols = [...blockMatch![1].matchAll(/^\s*([a-zA-Z_][a-zA-Z0-9_]*):/gm)].map((m) => m[1]).sort();
+    expect([...columns].sort()).toEqual(dtsCols);
+
+    // Regression pin for V1: SQL comments containing workflow = 'cap-deploy-plan' or workflow <> 'cap-deploy-plan' must not mask a mutated WHERE clause
+    const commentedOnly = stripSqlComments(
+      "-- Latest drift-check plan (workflow = 'cap-deploy-plan' / workflow <> 'cap-deploy-plan')\n/* workflow = 'cap-deploy-plan' */\nSELECT * FROM t WHERE 1 = 1"
+    );
+    expect(commentedOnly).not.toMatch(/\bWHERE\s+workflow\s*=\s*'cap-deploy-plan'/i);
+    expect(commentedOnly).not.toMatch(/\bWHERE\s+workflow\s*<>\s*'cap-deploy-plan'/i);
   });
 });

@@ -34,6 +34,7 @@ import { runParams, runState } from './change-binding';
 import {
   classifyDatabricksError,
   databricksRequest,
+  INPUTS_UPGRADE_HINT,
   installRecordPath,
   readInstallRecord,
   type ApiCall,
@@ -193,7 +194,7 @@ export async function loadPricesAsUser(opts: {
         installBaseRelease: record.installBaseRelease,
         installInputsDigest: record.installInputsDigest,
         note: null,
-        warning: `Permission denied reading prices.yaml: your account needs READ_VOLUME on ${opts.catalog}.cap_ops.inputs`,
+        warning: `Permission denied reading prices.yaml: your account needs READ_VOLUME on ${opts.catalog}.cap_ops.inputs. ${INPUTS_UPGRADE_HINT}`,
       };
     }
     if (kind === 'not_found') {
