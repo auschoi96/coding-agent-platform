@@ -18,9 +18,11 @@ import {
   applyEditCodingAgentConfigAndDiff,
   applyEditInputsAndDiff,
   applySetHarnessModelsAndDiff,
+  buildAddModelServiceOps,
   detectYamlComments,
   installedInputFilePath,
   isAccessImpactingPath,
+  parseAddModelServiceJson,
   parseEditCodingAgentConfigJson,
   parseEditInputsJson,
   parseJsonStrict,
@@ -746,6 +748,63 @@ describe('applySetHarnessModelsAndDiff (L1a parity)', () => {
         ).toThrow(/must be/);
       }
     }
+  });
+
+  it('buildAddModelServiceOps builds coding_opus ops, Rule #204 + Gap 71 warnings, and refuses dev/base/external', () => {
+    const snap = makeSnapshot();
+    const res = buildAddModelServiceOps(
+      snap,
+      {
+        service_name: 'coding_opus_v2',
+        primary_model: 'system.ai.databricks-claude-opus-5-5',
+        fallback_model: 'system.ai.databricks-claude-sonnet-5-5',
+        add_to_extra_model_services: true,
+        add_to_claude_models: true,
+      },
+      'prod'
+    );
+    expect(res.touchesAccess).toBe(true);
+    expect(res.diffLines.some((d) => d.file === 'bundles/core/resources/model_services_prod.yml')).toBe(true);
+    expect(res.diffLines.some((d) => d.file === 'kit.yaml' && d.path === 'terraform.extra_model_services')).toBe(true);
+    expect(
+      res.diffLines.some(
+        (d) =>
+          d.file === 'coding-agent-config.json' &&
+          d.path === 'enabled_agents[CODING_AGENT_CLAUDE_CODE].config.models.model_services'
+      )
+    ).toBe(true);
+    expect(res.warnings.some((w) => w.includes('adaptive thinking'))).toBe(true);
+    expect(res.warnings.some((w) => w.includes('installer with sudo'))).toBe(true);
+
+    // Parity with parseAddModelServiceJson
+    const parsed = parseAddModelServiceJson(res.editsJson, 'prod');
+    expect(parsed.payload).toEqual(res.payload);
+
+    // Refuses dev, base services, external models
+    expect(() =>
+      buildAddModelServiceOps(
+        snap,
+        { service_name: 'coding_opus', primary_model: 'system.ai.databricks-claude-opus-5-5' },
+        'dev'
+      )
+    ).toThrow(/env='dev'/);
+    expect(() =>
+      buildAddModelServiceOps(
+        snap,
+        { service_name: 'coding_default', primary_model: 'system.ai.databricks-claude-opus-5-5' },
+        'prod'
+      )
+    ).toThrow(/cannot override base service/);
+    expect(() =>
+      buildAddModelServiceOps(
+        snap,
+        { service_name: 'cap_assistant', primary_model: 'system.ai.databricks-claude-opus-5-5' },
+        'prod'
+      )
+    ).toThrow(/cannot override base service/);
+    expect(() =>
+      buildAddModelServiceOps(snap, { service_name: 'coding_opus', primary_model: 'openai/gpt-5' }, 'prod')
+    ).toThrow(/system\.ai\./);
   });
 });
 

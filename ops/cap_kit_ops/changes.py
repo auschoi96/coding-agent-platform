@@ -103,9 +103,25 @@ class ChangeError(ValueError):
 Tree = dict[str, tuple[str, bytes]]  # path -> (git mode, bytes)
 
 
+def _load_overlay_validator():
+    try:
+        from . import model_services_overlay
+        return model_services_overlay
+    except ImportError:
+        import importlib.util
+
+        path = Path(__file__).resolve().with_name("model_services_overlay.py")
+        spec = importlib.util.spec_from_file_location("model_services_overlay", path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"cannot load {path}") from None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+
 def root_of(path: str, env: str) -> str | None:
-    """Which allowlisted root a path is under (config, envs, tasks or skills), or None. Plain relative segments only: no `.`, `..`, a
-    leading `-` (read as a flag by a tool), or a `.git` folder."""
+    """Which allowlisted root a path is under (config, envs, tasks, skills or bundles), or None. Plain relative segments only: no `.`,
+    `..`, a leading `-` (read as a flag by a tool), or a `.git` folder."""
     parts = path.split("/")
     if path.startswith("/") or any(not SEGMENT.fullmatch(p) or p in (".", "..") or p.startswith("-") or p.lower() == ".git"
                                    for p in parts):
@@ -118,6 +134,8 @@ def root_of(path: str, env: str) -> str | None:
         return "tasks"
     if parts[0] == "skills" and len(parts) >= 4 and NAME.fullmatch(parts[1]) and SKILL_VERSION.fullmatch(parts[2]):
         return "skills"
+    if env and env != "dev" and NAME.fullmatch(env) and parts == ["bundles", "core", "resources", f"model_services_{env}.yml"]:
+        return "bundles"
     return None
 
 
@@ -254,11 +272,11 @@ def load_change(folder: Path, env: str) -> Change:
             raise ChangeError(f"{path} changed while it was read")
         if hashlib.sha256(data).hexdigest() != f["sha256"]:
             raise ChangeError(f"files/{path} isn't the file change.json lists (its SHA-256 differs)")
-        if root_of(path, env) in ("config", "envs"):
+        if root_of(path, env) in ("config", "envs", "bundles"):
             try:
                 data.decode("utf-8")
             except UnicodeDecodeError:
-                raise ChangeError(f"{path} isn't UTF-8 text, which every file under config/ and envs/ is") from None
+                raise ChangeError(f"{path} isn't UTF-8 text, which every file under config/, envs/ and bundles/ is") from None
         changes.append(FileChange(path, op, f["mode"], data))
     listed = {c.path for c in changes if c.op != "delete"}
     if files_dir.is_symlink():  # rglob would follow the folder it starts from (the verifier, #247)
@@ -560,9 +578,10 @@ def check_inputs(new: Tree, env: str, release_paths: set[str], load_yaml, eval_s
     problems, overlay = [], set(new)
     for path, (_, data) in sorted(new.items()):
         parts = path.split("/")
-        if root_of(path, env) in ("config", "envs") and path.endswith(".yaml"):
+        root = root_of(path, env)
+        if root in ("config", "envs", "bundles") and (path.endswith(".yaml") or path.endswith(".yml")):
             problems += [f"{path}: {p}" for p in check_plain_yaml(data.decode("utf-8"))]
-        kind = _own_suite(parts[4:]) if root_of(path, env) == "envs" else None
+        kind = _own_suite(parts[4:]) if root == "envs" else None
         if kind:
             try:
                 doc = load_yaml(data.decode("utf-8"))
@@ -571,7 +590,14 @@ def check_inputs(new: Tree, env: str, release_paths: set[str], load_yaml, eval_s
                 continue
             found = check_suite(doc, overlay, release_paths) if kind == "suite" else check_profile(doc)
             problems += [f"{path}: {p}" for p in found]
-        elif root_of(path, env) == "tasks" and parts[-1] == "task.toml":
+        elif root == "bundles":
+            try:
+                doc = load_yaml(data.decode("utf-8"))
+            except Exception as error:
+                problems.append(f"{path} isn't YAML ({type(error).__name__})")
+                continue
+            problems += [f"{path}: {p}" for p in _load_overlay_validator().check_overlay(doc, env)]
+        elif root == "tasks" and parts[-1] == "task.toml":
             problems += [f"{path}: {p}" for p in check_task_toml(data)]
     if eval_suite is not None:
         problems += check_eval_suite(eval_suite, env, overlay, release_paths)
@@ -665,6 +691,16 @@ def report(applied: Tree, new: Tree, env: str, kit_yaml: tuple[dict, dict] | Non
             if remote:
                 flags.append("downloads from Harbor's registry what the change set doesn't hold, so its task.toml isn't checked here: "
                              + ", ".join(remote))
+        elif root_of(path, env) == "bundles":
+            flags.append("org model service overlay changed")
+            if load_yaml and cur:
+                try:
+                    mod = _load_overlay_validator()
+                    for svc, primary, fallback in mod.summarize_overlay(load_yaml(cur[1].decode("utf-8"))):
+                        desc = f"{svc} (primary {primary}" + (f", fallback {fallback})" if fallback else ")")
+                        flags.append(desc)
+                except Exception:
+                    pass
         elif path.startswith("skills/"):
             flags.append("skill changed: developers' agents run it once it's published")
         elif path.startswith("evals/harbor/tasks/"):
@@ -757,7 +793,7 @@ def draft(installed: Path, edited: Path, out: Path, *, env: str, change_id: str,
     if not files and tree_release == base_release:  # the same inputs on another release is an upgrade alone, and drafts
         raise ChangeError(f"{edited} is the installed inputs unchanged: there's nothing to draft")
     plain = [f"{path}: {problem}" for path, (_, data) in sorted(new.items())  # cap-deploy's own first check of the overlaid YAML
-             if path.endswith(".yaml") and root_of(path, env) in ("config", "envs")
+             if (path.endswith(".yaml") or path.endswith(".yml")) and root_of(path, env) in ("config", "envs", "bundles")
              for problem in check_plain_yaml(data.decode("utf-8", "replace"))]
     if plain:
         raise ChangeError("YAML that isn't plain (quote every value): " + "; ".join(plain[:5]))

@@ -198,6 +198,8 @@ def input_root(path: str, env: str) -> str | None:
         return "tasks"
     if parts[0] == "skills" and len(parts) >= 4 and INPUT_NAME.fullmatch(parts[1]) and INPUT_SKILL_VERSION.fullmatch(parts[2]):
         return "skills"
+    if env and env != "dev" and INPUT_NAME.fullmatch(env) and parts == ["bundles", "core", "resources", f"model_services_{env}.yml"]:
+        return "bundles"
     return None
 
 

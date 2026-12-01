@@ -833,6 +833,13 @@ async function invokeAllAssistantTools(tools: AssistantToolsList, setSource: (s:
       ],
       note: 'Schema contract check',
     },
+    propose_draft_add_model_service: {
+      changeId: 'chg-add-svc-1',
+      serviceName: 'coding_opus',
+      primaryModel: 'system.ai.databricks-claude-opus-5-5',
+      fallbackModel: 'system.ai.databricks-claude-sonnet-5-5',
+      note: 'Schema contract check',
+    },
   };
 
   expect(tools.map((t) => `mcp__cap-kit__${t.name}`)).toEqual([...ASSISTANT_ALL_TOOL_NAMES]);

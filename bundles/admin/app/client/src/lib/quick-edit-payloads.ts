@@ -6,7 +6,8 @@ export type QuickEditKind =
   | 'set_harnesses'
   | 'set_harness_settings'
   | 'add_mcp_server'
-  | 'remove_mcp_server';
+  | 'remove_mcp_server'
+  | 'add_model_service';
 
 function parseListInput(raw: string): string[] {
   return raw
@@ -51,6 +52,14 @@ export function buildQuickPreviewPayload(opts: {
   settingClear?: boolean;
   settingValueText?: string;
   mcpFqn?: string;
+  serviceName?: string;
+  primaryModel?: string;
+  fallbackModel?: string;
+  comment?: string;
+  modelLabel?: string;
+  addToExtraModelServices?: boolean;
+  addToClaudeModels?: boolean;
+  addToCodexModels?: boolean;
 }): Record<string, unknown> {
   const payload: Record<string, unknown> = {
     kind: opts.kind,
@@ -83,6 +92,15 @@ export function buildQuickPreviewPayload(opts: {
     }
   } else if (opts.kind === 'add_mcp_server' || opts.kind === 'remove_mcp_server') {
     payload.fqn = (opts.mcpFqn ?? '').trim();
+  } else if (opts.kind === 'add_model_service') {
+    payload.serviceName = (opts.serviceName ?? '').trim();
+    payload.primaryModel = (opts.primaryModel ?? '').trim();
+    if (opts.fallbackModel?.trim()) payload.fallbackModel = opts.fallbackModel.trim();
+    if (opts.comment?.trim()) payload.comment = opts.comment.trim();
+    if (opts.modelLabel?.trim()) payload.modelLabel = opts.modelLabel.trim();
+    payload.addToExtraModelServices = opts.addToExtraModelServices ?? true;
+    payload.addToClaudeModels = opts.addToClaudeModels ?? true;
+    payload.addToCodexModels = opts.addToCodexModels ?? false;
   }
   return payload;
 }

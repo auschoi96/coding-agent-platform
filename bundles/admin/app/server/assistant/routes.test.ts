@@ -1148,6 +1148,13 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
         ],
         note: 'Set smart defaults',
       },
+      propose_draft_add_model_service: {
+        changeId: 'add-opus-1',
+        serviceName: 'coding_opus',
+        primaryModel: 'system.ai.databricks-claude-opus-5-5',
+        fallbackModel: 'system.ai.databricks-claude-sonnet-5-5',
+        note: 'Add Opus 5.5',
+      },
     };
 
     for (const prefixedName of ASSISTANT_DRAFT_TOOL_NAMES) {

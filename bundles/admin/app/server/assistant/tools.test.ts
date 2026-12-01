@@ -352,7 +352,7 @@ describe('PR-8 Assistant Tools Catalog & Subagents', () => {
     expect(ASSISTANT_READ_TOOL_NAMES).toContain('mcp__cap-kit__get_admin_recipe_guide');
     expect(ASSISTANT_READ_TOOL_NAMES).toContain('mcp__cap-kit__check_viewer_readiness');
     expect(ASSISTANT_READ_TOOL_NAMES).toContain('mcp__cap-kit__list_mcp_services');
-    expect(ASSISTANT_DRAFT_TOOL_NAMES).toHaveLength(13);
+    expect(ASSISTANT_DRAFT_TOOL_NAMES).toHaveLength(14);
     expect(ASSISTANT_DRAFT_TOOL_NAMES).not.toContain('mcp__cap-kit__get_release_status');
     expect(ASSISTANT_DRAFT_TOOL_NAMES).not.toContain('mcp__cap-kit__get_admin_recipe_guide');
     expect(ASSISTANT_DRAFT_TOOL_NAMES).not.toContain('mcp__cap-kit__check_viewer_readiness');
@@ -361,6 +361,7 @@ describe('PR-8 Assistant Tools Catalog & Subagents', () => {
     expect(ASSISTANT_DRAFT_TOOL_NAMES).toContain('mcp__cap-kit__propose_draft_restore_model_service');
     expect(ASSISTANT_DRAFT_TOOL_NAMES).toContain('mcp__cap-kit__propose_draft_set_model_service_users');
     expect(ASSISTANT_DRAFT_TOOL_NAMES).toContain('mcp__cap-kit__propose_draft_set_harness_models');
+    expect(ASSISTANT_DRAFT_TOOL_NAMES).toContain('mcp__cap-kit__propose_draft_add_model_service');
     expect(ASSISTANT_READ_TOOL_NAMES).not.toContain('mcp__cap-kit__propose_draft_edit_inputs');
     expect(prefixedNames).not.toContain('mcp__cap-kit__propose_draft_model_service_users');
 

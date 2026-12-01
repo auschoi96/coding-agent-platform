@@ -27,11 +27,17 @@ const VALID_ACTIONS: ReadonlySet<string> = new Set<AssistantDraftAction>([
   'edit_inputs',
   'set_harness_models',
   'edit_coding_agent_config',
+  'add_model_service',
 ]);
 const VALID_EDIT_OPS: ReadonlySet<string> = new Set<InputEditOpName>(['set', 'delete', 'add_unique', 'remove']);
 
 function isInputEditAction(action: AssistantDraftAction): boolean {
-  return action === 'edit_inputs' || action === 'set_harness_models' || action === 'edit_coding_agent_config';
+  return (
+    action === 'edit_inputs' ||
+    action === 'set_harness_models' ||
+    action === 'edit_coding_agent_config' ||
+    action === 'add_model_service'
+  );
 }
 
 export interface SignDraftProposalInput {

@@ -163,15 +163,25 @@ function Services({ onOpenQuickEdit }: { onOpenQuickEdit: (init: QuickEditInitia
       description={PAGE_PLAIN_COPY.models.servicesSubtitle}
       source="Unity Catalog model-services and effective-permissions APIs, as the app's service principal (read-only grants)"
       action={
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          onClick={() => onOpenQuickEdit({ kind: 'set_model_service_users' })}
-        >
-          <Users className="size-3.5 mr-1.5" />
-          Edit model access
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => onOpenQuickEdit({ kind: 'add_model_service' })}
+          >
+            Add model service
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => onOpenQuickEdit({ kind: 'set_model_service_users' })}
+          >
+            <Users className="size-3.5 mr-1.5" />
+            Edit model access
+          </Button>
+        </div>
       }
       flush
     >

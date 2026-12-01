@@ -12,7 +12,8 @@ export type AssistantDraftAction =
   | 'promote_baseline'
   | 'edit_inputs'
   | 'set_harness_models'
-  | 'edit_coding_agent_config';
+  | 'edit_coding_agent_config'
+  | 'add_model_service';
 
 export type InputEditOpName = 'set' | 'delete' | 'add_unique' | 'remove';
 
@@ -54,6 +55,7 @@ export interface PendingDraftProposal {
   params: Record<string, unknown>;
   diffLines?: InputEditDiffLine[];
   kitYamlHasComments?: boolean;
+  warnings?: string[];
   installedDigest?: string;
   baseRelease?: string;
   expiresAt: string;

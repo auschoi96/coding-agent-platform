@@ -26,11 +26,14 @@ import {
   applyEditCodingAgentConfigAndDiff,
   applyEditInputsAndDiff,
   applySetHarnessModelsAndDiff,
+  buildAddModelServiceOps,
   findForbiddenUnicodeChar,
+  parseAddModelServiceJson,
   parseEditCodingAgentConfigJson,
   parseEditInputsJson,
   parseSetHarnessModelsJson,
   readInstalledInputsObo,
+  type AddModelServicePayload,
   type EditCodingAgentConfigOp,
   type EditInputsFile,
   type EditInputsOp,
@@ -245,6 +248,27 @@ export interface ValidatedEditCodingAgentConfigInput {
   expectedBaseRelease?: string;
 }
 
+export interface ValidatedAddModelServiceInput {
+  changeId: string;
+  editsJson: string;
+  note: string;
+  expectedInstalledDigest?: string;
+  expectedBaseRelease?: string;
+}
+
+export interface PreparedAddModelServiceDraft {
+  changeId: string;
+  payload: AddModelServicePayload;
+  editsJson: string;
+  diffLines: InputEditDiffLine[];
+  touchesAccess: boolean;
+  kitYamlHasComments: boolean;
+  warnings: string[];
+  baseRelease: string;
+  installedDigest: string;
+  note: string;
+  summary: string;
+}
 export interface PreparedEditInputsDraft {
   changeId: string;
   ops: EditInputsOp[];
@@ -731,6 +755,136 @@ export async function prepareSetHarnessModelsDraft(opts: {
     diffLines: evaluated.diffLines,
     touchesAccess: evaluated.touchesAccess,
     kitYamlHasComments: false,
+    baseRelease: snapshot.baseRelease,
+    installedDigest: snapshot.installedDigest,
+    note: noteRes.value,
+    summary,
+  };
+}
+
+export function validateAddModelServiceDraftInput(
+  body: Json,
+  env?: string
+): DraftValidationResult<ValidatedAddModelServiceInput> {
+  const changeIdErr = validateChangeIdField(body.changeId);
+  if (changeIdErr) {
+    return {
+      ok: false,
+      error: changeIdErr,
+      nextAction: "Enter a valid Change ID (letters, digits, '.', '_' or '-', starting with a letter/digit, no '..').",
+    };
+  }
+  if (typeof body.editsJson !== 'string' || !body.editsJson.trim()) {
+    return {
+      ok: false,
+      error: 'editsJson is required and must be a JSON object for add_model_service',
+      nextAction: 'Specify service_name and primary_model before drafting.',
+    };
+  }
+  let parsed: { editsJson: string };
+  try {
+    parsed = parseAddModelServiceJson(body.editsJson, env);
+  } catch (e) {
+    return {
+      ok: false,
+      error: errorMessage(e),
+      nextAction: 'Provide a valid service_name and system.ai.* model(s) and retry.',
+    };
+  }
+  const noteRes = sanitizeAuditText(body.note, 'note', false);
+  if (!noteRes.ok) {
+    return {
+      ok: false,
+      error: noteRes.error,
+      nextAction: `Keep the note under ${MAX_AUDIT_TEXT} characters and retry.`,
+    };
+  }
+  const expectedInstalledDigest =
+    typeof body.expectedInstalledDigest === 'string' && body.expectedInstalledDigest.trim()
+      ? body.expectedInstalledDigest.trim()
+      : undefined;
+  const expectedBaseRelease =
+    typeof body.expectedBaseRelease === 'string' && body.expectedBaseRelease.trim()
+      ? body.expectedBaseRelease.trim()
+      : undefined;
+
+  return {
+    ok: true,
+    value: {
+      changeId: body.changeId as string,
+      editsJson: parsed.editsJson,
+      note: noteRes.value,
+      expectedInstalledDigest,
+      expectedBaseRelease,
+    },
+  };
+}
+
+export async function prepareAddModelServiceDraft(opts: {
+  catalog: string;
+  target: string;
+  kitFolder: string;
+  apiCall: ApiCall;
+  runSql: SqlRunner;
+  changeId: unknown;
+  payload: unknown;
+  note?: unknown;
+}): Promise<PreparedAddModelServiceDraft> {
+  const changeIdErr = validateChangeIdField(opts.changeId);
+  if (changeIdErr) {
+    throw new DraftRefused(
+      changeIdErr,
+      400,
+      "Enter a valid Change ID (letters, digits, '.', '_' or '-', starting with a letter/digit, no '..')."
+    );
+  }
+  const noteRes = sanitizeAuditText(opts.note, 'note', false);
+  if (!noteRes.ok) {
+    throw new DraftRefused(noteRes.error, 400, `Keep the note under ${MAX_AUDIT_TEXT} characters and retry.`);
+  }
+
+  let snapshot;
+  try {
+    snapshot = await readInstalledInputsObo({
+      catalog: opts.catalog,
+      target: opts.target,
+      kitFolder: opts.kitFolder,
+      apiCall: opts.apiCall,
+      runSql: opts.runSql,
+      includeKillSwitch: false,
+      includeCodingAgentConfig: true,
+    });
+  } catch (e) {
+    if (e instanceof InputEditError) {
+      throw new DraftRefused(e.message, e.status, e.nextAction);
+    }
+    throw e;
+  }
+
+  let evaluated;
+  try {
+    evaluated = buildAddModelServiceOps(snapshot, opts.payload, opts.target);
+  } catch (e) {
+    if (e instanceof InputEditError) {
+      throw new DraftRefused(e.message, e.status, e.nextAction);
+    }
+    throw e;
+  }
+
+  const changeId = opts.changeId as string;
+  const fallbackNote = evaluated.payload.fallback_model ? ` (fallback ${evaluated.payload.fallback_model})` : '';
+  const summary = `Add org model service '${evaluated.payload.service_name}' (${evaluated.payload.primary_model}${fallbackNote}) in change set '${changeId}'`;
+
+  return {
+    changeId,
+    payload: evaluated.payload,
+    editsJson: evaluated.editsJson,
+    diffLines: evaluated.diffLines,
+    touchesAccess: evaluated.touchesAccess,
+    kitYamlHasComments:
+      snapshot.kitYamlHasComments &&
+      (evaluated.payload.add_to_extra_model_services || Boolean(evaluated.payload.model_label)),
+    warnings: evaluated.warnings,
     baseRelease: snapshot.baseRelease,
     installedDigest: snapshot.installedDigest,
     note: noteRes.value,
@@ -1277,7 +1431,6 @@ export async function listMcpServicesObo(opts: {
   }
   return { services };
 }
-
 // ---- L1c Typed Quick-Path Preparers & App-SP SCIM Existence Check ----
 
 const MAX_SCIM_PRINCIPAL_LEN = 256;
@@ -2429,6 +2582,48 @@ export function createDraftLauncher(env: KitEnv & { warehouse: string }, deps: D
     };
   };
 
+  const launchAddModelService = async (
+    req: Request,
+    asUser: AsUser,
+    v: ValidatedAddModelServiceInput
+  ): Promise<LaunchedDraftRun> => {
+    assertReady();
+    if (Buffer.byteLength(v.editsJson, 'utf8') > MAX_EDITS_BYTES) {
+      throw new DraftRefused(
+        `edits_json exceeds maximum allowed size of ${MAX_EDITS_BYTES} bytes`,
+        400,
+        'Keep the model service payload within 8 KB and retry.'
+      );
+    }
+
+    const { me, install } = await asUser(req, async () => {
+      const who = await readCurrentUserObo();
+      const rec = await readRequiredInstallRecordObo();
+      assertInputsDigestAndNoDrift(rec, v.expectedInstalledDigest, v.expectedBaseRelease);
+      return { me: who, install: rec };
+    });
+
+    const jobId = await findDraftJobId();
+    const started = await launchDraftJob(jobId, {
+      action: 'add_model_service',
+      change_id: v.changeId,
+      base_release: install.baseRelease,
+      installed_digest: install.installedDigest,
+      edits_json: v.editsJson,
+      note: v.note,
+      by: me,
+    });
+
+    return {
+      runId: started.run,
+      jobId,
+      url: started.url,
+      changeId: v.changeId,
+      action: 'add_model_service',
+      changeUrl: `/change-sets/${encodeURIComponent(v.changeId)}`,
+    };
+  };
+
   return {
     ready,
     assertReady,
@@ -2440,6 +2635,7 @@ export function createDraftLauncher(env: KitEnv & { warehouse: string }, deps: D
     launchEditInputs,
     launchSetHarnessModels,
     launchEditCodingAgentConfig,
+    launchAddModelService,
   };
 }
 
@@ -2455,7 +2651,8 @@ export type QuickDraftKind =
   | 'add_mcp_server'
   | 'remove_mcp_server'
   | 'set_skills_config'
-  | 'set_smart_defaults';
+  | 'set_smart_defaults'
+  | 'add_model_service';
 
 export interface DraftRoutesDeps {
   draftConfirmStore?: DraftConfirmStore;
@@ -2609,6 +2806,7 @@ export function registerDraftRoutes(
         'remove_mcp_server',
         'set_skills_config',
         'set_smart_defaults',
+        'add_model_service',
       ]);
       if (!validKinds.has(kind)) {
         throw new DraftRefused(
@@ -2930,6 +3128,52 @@ export function registerDraftRoutes(
         });
       }
 
+      if (kind === 'add_model_service') {
+        const prepared = await prepareAddModelServiceDraft({
+          catalog: env.catalog,
+          target: env.target,
+          kitFolder: env.kitFolder,
+          apiCall: oboApiCall,
+          runSql: oboRunSql,
+          changeId: body.changeId,
+          payload: {
+            service_name: body.serviceName,
+            primary_model: body.primaryModel,
+            ...(body.fallbackModel !== undefined ? { fallback_model: body.fallbackModel } : {}),
+            ...(body.comment !== undefined ? { comment: body.comment } : {}),
+            ...(body.addToExtraModelServices !== undefined
+              ? { add_to_extra_model_services: body.addToExtraModelServices }
+              : {}),
+            ...(body.addToClaudeModels !== undefined ? { add_to_claude_models: body.addToClaudeModels } : {}),
+            ...(body.addToCodexModels !== undefined ? { add_to_codex_models: body.addToCodexModels } : {}),
+            ...(body.modelLabel !== undefined ? { model_label: body.modelLabel } : {}),
+          },
+          note: body.note,
+        });
+        const signed = draftConfirmStore.signDraftProposal({
+          userId,
+          sessionId: QUICK_UI_SESSION_ID,
+          action: 'add_model_service',
+          displayAction: 'add_model_service',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          params: {
+            changeId: prepared.changeId,
+            serviceName: prepared.payload.service_name,
+            primaryModel: prepared.payload.primary_model,
+            ...(prepared.payload.fallback_model ? { fallbackModel: prepared.payload.fallback_model } : {}),
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+        });
+        return { ...signed, warnings: prepared.warnings };
+      }
+
       const prepared = await prepareSetHarnessModelsDraft({
         catalog: env.catalog,
         target: env.target,
@@ -3046,6 +3290,21 @@ export function registerDraftRoutes(
           throw new DraftRefused(checked.error, 400, checked.nextAction);
         }
         launched = await launcher.launchEditCodingAgentConfig(req, asUser, checked.value);
+      } else if (proposal.action === 'add_model_service') {
+        const checked = validateAddModelServiceDraftInput(
+          {
+            changeId: proposal.changeId,
+            editsJson: proposal.editsJson,
+            note: typeof proposal.params.note === 'string' ? proposal.params.note : '',
+            expectedInstalledDigest: proposal.installedDigest,
+            expectedBaseRelease: proposal.baseRelease,
+          },
+          env.target
+        );
+        if (!checked.ok) {
+          throw new DraftRefused(checked.error, 400, checked.nextAction);
+        }
+        launched = await launcher.launchAddModelService(req, asUser, checked.value);
       } else {
         throw new DraftRefused(
           `unsupported quick-confirm action ${JSON.stringify(proposal.action)}`,

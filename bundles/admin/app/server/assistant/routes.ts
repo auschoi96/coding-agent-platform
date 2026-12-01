@@ -32,6 +32,7 @@ import {
   hasPathMeta,
   validateAdoptInput,
   validateEditCodingAgentConfigDraftInput,
+  validateAddModelServiceDraftInput,
   validateEditInputsDraftInput,
   validatePromoteBaselineInput,
   validateSetHarnessModelsDraftInput,
@@ -833,6 +834,21 @@ export function registerAssistantRoutes(
           throw new DraftRefused(checked.error, 400, checked.nextAction);
         }
         launched = await draftLauncher.launchEditCodingAgentConfig(req, asUser, checked.value);
+      } else if (proposal.action === 'add_model_service') {
+        const checked = validateAddModelServiceDraftInput(
+          {
+            changeId: proposal.changeId,
+            editsJson: proposal.editsJson,
+            note: typeof proposal.params.note === 'string' ? proposal.params.note : '',
+            expectedInstalledDigest: proposal.installedDigest,
+            expectedBaseRelease: proposal.baseRelease,
+          },
+          env.target
+        );
+        if (!checked.ok) {
+          throw new DraftRefused(checked.error, 400, checked.nextAction);
+        }
+        launched = await draftLauncher.launchAddModelService(req, asUser, checked.value);
       } else {
         const checked = validateSetHarnessModelsDraftInput({
           changeId: proposal.changeId,

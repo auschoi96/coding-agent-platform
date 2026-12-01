@@ -32,6 +32,7 @@ import {
   prepareSetHarnessModelsDraft,
   prepareSetHarnessSettingsDraft,
   prepareSetHarnessesDraft,
+  prepareAddModelServiceDraft,
   prepareSetModelServiceUsersDraft,
   prepareSetSkillsConfigDraft,
   prepareSetSmartDefaultsDraft,
@@ -99,6 +100,7 @@ export const ASSISTANT_DRAFT_TOOL_NAMES = [
   'mcp__cap-kit__propose_draft_remove_mcp_server',
   'mcp__cap-kit__propose_draft_set_skills_config',
   'mcp__cap-kit__propose_draft_set_smart_defaults',
+  'mcp__cap-kit__propose_draft_add_model_service',
 ] as const;
 
 export const ASSISTANT_ALL_TOOL_NAMES = [...ASSISTANT_READ_TOOL_NAMES, ...ASSISTANT_DRAFT_TOOL_NAMES] as const;
@@ -1900,6 +1902,75 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
     { annotations: draftOnly }
   );
 
+  const proposeDraftAddModelService = tool(
+    'propose_draft_add_model_service',
+    'Propose drafting a change set that adds a new pay-per-token system.ai.* org model service via bundles/core/resources/model_services_<env>.yml (never dev, never overrides base services) and optionally adds it to terraform.extra_model_services, model_labels, and Claude/Codex model_services.',
+    {
+      changeId: z.string().min(1).max(64),
+      serviceName: z.string().min(2).max(63),
+      primaryModel: z.string().min(1).max(128),
+      fallbackModel: z.string().max(128).optional(),
+      comment: z.string().max(500).optional(),
+      addToExtraModelServices: z.boolean().optional(),
+      addToClaudeModels: z.boolean().optional(),
+      addToCodexModels: z.boolean().optional(),
+      modelLabel: z.string().max(128).optional(),
+      note: z.string().max(500).optional(),
+    },
+    async (args) => {
+      try {
+        assertCatalog(deps.catalog);
+        const prepared = await prepareAddModelServiceDraft({
+          catalog: deps.catalog,
+          target: deps.target,
+          kitFolder: deps.kitFolder,
+          apiCall: deps.apiCall,
+          runSql: deps.runSql,
+          changeId: args.changeId,
+          payload: {
+            service_name: args.serviceName,
+            primary_model: args.primaryModel,
+            ...(args.fallbackModel !== undefined ? { fallback_model: args.fallbackModel } : {}),
+            ...(args.comment !== undefined ? { comment: args.comment } : {}),
+            ...(args.addToExtraModelServices !== undefined
+              ? { add_to_extra_model_services: args.addToExtraModelServices }
+              : {}),
+            ...(args.addToClaudeModels !== undefined ? { add_to_claude_models: args.addToClaudeModels } : {}),
+            ...(args.addToCodexModels !== undefined ? { add_to_codex_models: args.addToCodexModels } : {}),
+            ...(args.modelLabel !== undefined ? { model_label: args.modelLabel } : {}),
+          },
+          note: args.note,
+        });
+        const proposal = await deps.proposeDraft({
+          action: 'add_model_service',
+          displayAction: 'add_model_service',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          params: {
+            changeId: prepared.changeId,
+            serviceName: prepared.payload.service_name,
+            primaryModel: prepared.payload.primary_model,
+            ...(prepared.payload.fallback_model ? { fallbackModel: prepared.payload.fallback_model } : {}),
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+        });
+        return toolOk(wrap, 'propose_draft_add_model_service', {
+          proposal: { ...proposal, warnings: prepared.warnings },
+          warnings: prepared.warnings,
+        });
+      } catch (e) {
+        return toolErr(wrap, 'propose_draft_add_model_service', e);
+      }
+    },
+    { annotations: draftOnly }
+  );
+
   // Unused SHA256_RE check kept referenced if needed for future change validation
   void SHA256_RE;
 
@@ -1931,6 +2002,7 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
     proposeDraftRemoveMcpServer,
     proposeDraftSetSkillsConfig,
     proposeDraftSetSmartDefaults,
+    proposeDraftAddModelService,
   ];
 }
 

@@ -117,6 +117,16 @@ export const KIT_DEFAULT_MODEL_SERVICES: ReadonlySet<string> = new Set([
   'coding_codex',
 ]);
 export const ADMIN_ONLY_MODEL_SERVICES: ReadonlySet<string> = new Set(['cap_assistant']);
+export const OVERLAY_BASE_SERVICES: ReadonlySet<string> = new Set([
+  ...KIT_DEFAULT_MODEL_SERVICES,
+  ...ADMIN_ONLY_MODEL_SERVICES,
+]);
+export const OVERLAY_SERVICE_KEY_RE = /^[a-z][a-z0-9_]{1,62}$/;
+export const SYSTEM_AI_MODEL_RE = /^system\.ai\.[a-zA-Z0-9._-]+$/;
+export const RULE_204_FALLBACK_WARNING =
+  'Every fallback must accept every client parameter the primary gets, including adaptive thinking — verify on system.ai before relying on it.';
+export const GAP_71_INSTALLER_NOTICE =
+  'Developers will need to re-run the installer with sudo to pick up the updated routing file.';
 
 // Exact match to ops/cap_kit_ops/coding_agent_config.py & evals/harbor/cap_harbor/draft_change.py
 export const ALLOWED_CODING_AGENTS: ReadonlySet<string> = new Set(['CODING_AGENT_CLAUDE_CODE', 'CODING_AGENT_CODEX']);
@@ -263,6 +273,25 @@ export interface SetHarnessModelsPayload {
   agent: string;
   model_services: string[];
   default_models?: Record<string, string>;
+}
+
+export interface AddModelServicePayload {
+  service_name: string;
+  primary_model: string;
+  fallback_model?: string;
+  comment?: string;
+  add_to_extra_model_services: boolean;
+  add_to_claude_models: boolean;
+  add_to_codex_models: boolean;
+  model_label?: string;
+}
+
+export interface EvaluatedAddModelService {
+  payload: AddModelServicePayload;
+  editsJson: string;
+  diffLines: InputEditDiffLine[];
+  touchesAccess: boolean;
+  warnings: string[];
 }
 
 export interface InstalledInputsSnapshot {
@@ -3376,5 +3405,227 @@ export function applyEditCodingAgentConfigAndDiff(
     diffLines,
     touchesAccess: false,
     newCodingAgentConfigDoc: newCfg,
+  };
+}
+
+// ---- add_model_service validation & diff (matching L1a/Narrow Ext 1) ----
+
+export function validateAddModelServicePayload(
+  raw: unknown,
+  env?: string
+): {
+  payload: AddModelServicePayload;
+  editsJson: string;
+} {
+  if (env === 'dev') {
+    throw new InputEditError("add_model_service is not allowed for env='dev' (use model_services_dev.yml in repo)");
+  }
+  if (!isPlainObject(raw)) {
+    throw new InputEditError('edits_json for add_model_service must be a JSON object');
+  }
+  const presentKeys = Object.keys(raw).filter((k) => raw[k] !== undefined);
+  const allowed = new Set([
+    'service_name',
+    'primary_model',
+    'fallback_model',
+    'comment',
+    'add_to_extra_model_services',
+    'add_to_claude_models',
+    'add_to_codex_models',
+    'model_label',
+  ]);
+  const extra = presentKeys.filter((k) => !allowed.has(k)).sort();
+  if (extra.length > 0) {
+    throw new InputEditError(`edits_json for add_model_service has unknown keys: ${extra.join(', ')}`);
+  }
+  for (const req of ['service_name', 'primary_model']) {
+    if (!presentKeys.includes(req)) {
+      throw new InputEditError(`edits_json for add_model_service is missing required key ${JSON.stringify(req)}`);
+    }
+  }
+
+  const serviceName = raw.service_name;
+  if (typeof serviceName !== 'string' || !OVERLAY_SERVICE_KEY_RE.test(serviceName)) {
+    throw new InputEditError(
+      `invalid service_name ${JSON.stringify(serviceName)}: must match ${OVERLAY_SERVICE_KEY_RE.source}`
+    );
+  }
+  if (OVERLAY_BASE_SERVICES.has(serviceName)) {
+    throw new InputEditError(`cannot override base service ${JSON.stringify(serviceName)} (new services only)`);
+  }
+
+  const primaryModel = raw.primary_model;
+  if (typeof primaryModel !== 'string' || !SYSTEM_AI_MODEL_RE.test(primaryModel)) {
+    throw new InputEditError(
+      `invalid primary_model ${JSON.stringify(primaryModel)}: must be a pay-per-token system.ai.* model`
+    );
+  }
+
+  let fallbackModel: string | undefined = undefined;
+  if (raw.fallback_model !== undefined && raw.fallback_model !== null && raw.fallback_model !== '') {
+    if (typeof raw.fallback_model !== 'string' || !SYSTEM_AI_MODEL_RE.test(raw.fallback_model)) {
+      throw new InputEditError(
+        `invalid fallback_model ${JSON.stringify(raw.fallback_model)}: must be a pay-per-token system.ai.* model`
+      );
+    }
+    fallbackModel = raw.fallback_model;
+  }
+
+  let comment: string | undefined = undefined;
+  if (raw.comment !== undefined && raw.comment !== null && raw.comment !== '') {
+    if (typeof raw.comment !== 'string' || hasControlChars(raw.comment)) {
+      throw new InputEditError('edits_json.comment must be a plain string without control characters');
+    }
+    comment = raw.comment.trim();
+  }
+
+  let modelLabel: string | undefined = undefined;
+  if (raw.model_label !== undefined && raw.model_label !== null && raw.model_label !== '') {
+    modelLabel = checkNonBlankStr(raw.model_label, 'edits_json.model_label');
+  }
+
+  const boolOpt = (key: string, defaultVal: boolean): boolean => {
+    const val = raw[key];
+    if (val === undefined || val === null) return defaultVal;
+    if (typeof val !== 'boolean') {
+      throw new InputEditError(`edits_json.${key} must be a boolean`);
+    }
+    return val;
+  };
+
+  const payload: AddModelServicePayload = {
+    service_name: serviceName,
+    primary_model: primaryModel,
+    ...(fallbackModel !== undefined ? { fallback_model: fallbackModel } : {}),
+    ...(comment !== undefined ? { comment } : {}),
+    add_to_extra_model_services: boolOpt('add_to_extra_model_services', true),
+    add_to_claude_models: boolOpt('add_to_claude_models', true),
+    add_to_codex_models: boolOpt('add_to_codex_models', false),
+    ...(modelLabel !== undefined ? { model_label: modelLabel } : {}),
+  };
+
+  const editsJson = JSON.stringify(payload);
+  checkEditsJsonSize(editsJson);
+  return { payload, editsJson };
+}
+
+export function parseAddModelServiceJson(
+  editsJson: string,
+  env?: string
+): {
+  payload: AddModelServicePayload;
+  editsJson: string;
+} {
+  checkEditsJsonSize(editsJson);
+  const parsed = parseJsonStrict(editsJson, 'edits_json');
+  return validateAddModelServicePayload(parsed, env);
+}
+
+export function buildAddModelServiceOps(
+  snapshot: Pick<InstalledInputsSnapshot, 'kitDoc' | 'codingAgentConfigDoc'>,
+  rawPayload: unknown,
+  env: string
+): EvaluatedAddModelService {
+  const { payload, editsJson } = validateAddModelServicePayload(rawPayload, env);
+
+  const catalog = snapshot.kitDoc.catalog;
+  if (typeof catalog !== 'string' || !catalog.trim()) {
+    throw new InputEditError('installed kit.yaml is missing a valid catalog', 409);
+  }
+
+  const tf = isPlainObject(snapshot.kitDoc.terraform) ? snapshot.kitDoc.terraform : {};
+  const existingExtra = Array.isArray(tf.extra_model_services)
+    ? tf.extra_model_services.filter((x): x is string => typeof x === 'string')
+    : [];
+
+  const overlayPath = `bundles/core/resources/model_services_${env}.yml`;
+  const diffLines: InputEditDiffLine[] = [
+    {
+      file: overlayPath,
+      path: `targets.kit.resources.model_services.${payload.service_name}`,
+      op: 'set',
+      oldValue: null,
+      newValue: {
+        primary_model: payload.primary_model,
+        ...(payload.fallback_model ? { fallback_model: payload.fallback_model } : {}),
+      },
+      accessImpact: false,
+    },
+  ];
+
+  let touchesAccess = false;
+  if (payload.add_to_extra_model_services && !existingExtra.includes(payload.service_name)) {
+    touchesAccess = true;
+    diffLines.push({
+      file: 'kit.yaml',
+      path: 'terraform.extra_model_services',
+      op: 'add_unique',
+      oldValue: existingExtra,
+      newValue: [...existingExtra, payload.service_name],
+      accessImpact: true,
+    });
+  }
+
+  if (payload.model_label) {
+    const existingLabels = isPlainObject(snapshot.kitDoc.model_labels) ? snapshot.kitDoc.model_labels : {};
+    diffLines.push({
+      file: 'kit.yaml',
+      path: `model_labels.${payload.service_name}`,
+      op: 'set',
+      oldValue: existingLabels[payload.service_name] ?? null,
+      newValue: payload.model_label,
+      accessImpact: false,
+    });
+  }
+
+  const fqService = `${catalog}.cap_gateway.${payload.service_name}`;
+  if (payload.add_to_claude_models || payload.add_to_codex_models) {
+    if (!snapshot.codingAgentConfigDoc) {
+      throw new InputEditError('installed inputs missing coding-agent-config.json', 409);
+    }
+    const enabledAgents: unknown[] = Array.isArray(snapshot.codingAgentConfigDoc.enabled_agents)
+      ? snapshot.codingAgentConfigDoc.enabled_agents
+      : [];
+    const targetAgents: string[] = [];
+    if (payload.add_to_claude_models) targetAgents.push('CODING_AGENT_CLAUDE_CODE');
+    if (payload.add_to_codex_models) targetAgents.push('CODING_AGENT_CODEX');
+
+    for (const targetAgent of targetAgents) {
+      const entry = enabledAgents.find((e) => isPlainObject(e) && e.agent === targetAgent);
+      if (!isPlainObject(entry)) {
+        throw new InputEditError(
+          `expected enabled_agents entry for ${JSON.stringify(targetAgent)} in coding-agent-config.json`
+        );
+      }
+      const cfg = isPlainObject(entry.config) ? entry.config : {};
+      const models = isPlainObject(cfg.models) ? cfg.models : {};
+      const current = Array.isArray(models.model_services)
+        ? models.model_services.filter((x): x is string => typeof x === 'string')
+        : [];
+      if (!current.includes(fqService)) {
+        diffLines.push({
+          file: 'coding-agent-config.json',
+          path: `enabled_agents[${targetAgent}].config.models.model_services`,
+          op: 'add_unique',
+          oldValue: current,
+          newValue: [...current, fqService],
+          accessImpact: false,
+        });
+      }
+    }
+  }
+
+  const warnings: string[] = [];
+  if (payload.fallback_model) {
+    warnings.push(RULE_204_FALLBACK_WARNING);
+  }
+  warnings.push(GAP_71_INSTALLER_NOTICE);
+
+  return {
+    payload,
+    editsJson,
+    diffLines,
+    touchesAccess,
+    warnings,
   };
 }

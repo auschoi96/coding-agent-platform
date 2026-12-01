@@ -468,7 +468,8 @@ def planned_change(a, kit: Path, record: dict | None, record_at: str | None, cat
         new = changes.apply_change(applied, record["release"], change, a.release, release_paths, env=a.env)
     except changes.ChangeError as error:
         refuse(f"--change {a.change}: {error}")
-    yaml_paths = sorted(path for path in new if path.endswith(".yaml") and changes.root_of(path, a.env) in ("config", "envs"))
+    yaml_paths = sorted(path for path in new if (path.endswith(".yaml") or path.endswith(".yml"))
+                        and changes.root_of(path, a.env) in ("config", "envs", "bundles"))
     files = {"the applied kit.yaml": applied[kit_path][1], **{path: new[path][1] for path in yaml_paths}}
     # Every file plain before Terraform reads any (an alias bomb would exhaust it); comment-only files are empty documents, which
     # yamldecode refuses and PyYAML reads as null.

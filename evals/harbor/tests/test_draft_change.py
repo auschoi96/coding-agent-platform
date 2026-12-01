@@ -36,11 +36,13 @@ def _make_release_zip(releases_vol: Path, *, extra_paths: list[str] | None = Non
     """Create a valid release zip under `<releases_vol>/<base_release>/cap-kit-test.zip` and return `base_release`."""
     changes_bytes = CHANGES_PY_SRC.read_bytes()
     cac_bytes = CODING_AGENT_CONFIG_PY_SRC.read_bytes()
+    overlay_bytes = (REPO_ROOT / "ops" / "cap_kit_ops" / "model_services_overlay.py").read_bytes()
     commit_bytes = f"{COMMIT_SHA}\n".encode("utf-8")
     entries: list[tuple[str, str, bytes]] = [
         ("COMMIT", "100644", commit_bytes),
         ("ops/cap_kit_ops/changes.py", "100644", changes_bytes),
         ("ops/cap_kit_ops/coding_agent_config.py", "100644", cac_bytes),
+        ("ops/cap_kit_ops/model_services_overlay.py", "100644", overlay_bytes),
     ]
     for rel in extra_paths or []:
         entries.append((rel, "100644", b"# placeholder\n"))
@@ -1035,6 +1037,7 @@ def test_anchored_refuses_duplicate_manifest_lines_and_suffix_only_path(tmp_path
 
 MODEL_SERVICES_YML_SRC = REPO_ROOT / "bundles" / "core" / "resources" / "model_services.yml"
 MODEL_SERVICES_DEV_YML_SRC = REPO_ROOT / "bundles" / "core" / "resources" / "model_services_dev.yml"
+MODEL_SERVICES_OVERLAY_PY_SRC = REPO_ROOT / "ops" / "cap_kit_ops" / "model_services_overlay.py"
 CODEX_GPT_TPL_REL = (
     "infra/terraform/workspace/modules/client-files/templates/codex-models/databricks-gpt-6-1-sol.json.tftpl"
 )
@@ -1153,6 +1156,7 @@ def _make_full_release_zip(
         "COMMIT": f"{COMMIT_SHA}\n".encode("utf-8"),
         "ops/cap_kit_ops/changes.py": CHANGES_PY_SRC.read_bytes(),
         "ops/cap_kit_ops/coding_agent_config.py": CODING_AGENT_CONFIG_PY_SRC.read_bytes(),
+        "ops/cap_kit_ops/model_services_overlay.py": MODEL_SERVICES_OVERLAY_PY_SRC.read_bytes(),
         "bundles/core/resources/model_services.yml": MODEL_SERVICES_YML_SRC.read_bytes(),
         "bundles/core/resources/model_services_dev.yml": MODEL_SERVICES_DEV_YML_SRC.read_bytes(),
         "evals/harbor/suites/calibrated.yaml": b"tasks: []\n",
@@ -3680,3 +3684,90 @@ def test_family_a_foldin_n2_set_harness_models_action_and_n5_existing_smart_defa
         ).read_text(encoding="utf-8")
     )
     assert written_cfg["smart_defaults"]["tiers"][0]["recommended_model"] == existing_sysai
+
+
+# ==============================================================================
+# Narrow Ext 1: add_model_service tests (Austin's coding_opus fixture + refusals)
+# ==============================================================================
+
+
+def test_add_model_service_coding_opus_end_to_end(tmp_path: Path) -> None:
+    """Austin's exact coding_opus fixture: overlay YAML, extra_model_services, Claude model_services, Rule #204 + Gap 71."""
+    kit_no_extra = _default_realistic_kit_yaml().replace('extra_model_services: ["coding_opus"]', "extra_model_services: []")
+    cfg_no_opus = json.loads(_default_realistic_coding_agent_config())
+    for entry in cfg_no_opus["enabled_agents"]:
+        if entry["agent"] == "CODING_AGENT_CLAUDE_CODE":
+            entry["config"]["models"]["model_services"] = [
+                m for m in entry["config"]["models"]["model_services"] if not m.endswith(".coding_opus")
+            ]
+    env_data = _setup_inputs_env(
+        tmp_path, env="prod", kit_yaml=kit_no_extra, coding_agent_config=json.dumps(cfg_no_opus, indent=2) + "\n"
+    )
+    payload = json.dumps(
+        {
+            "service_name": "coding_opus",
+            "primary_model": "system.ai.databricks-claude-opus-5-5",
+            "fallback_model": "system.ai.databricks-claude-sonnet-5-5",
+            "comment": "Opt-in Opus 5.5 service",
+            "add_to_extra_model_services": True,
+            "add_to_claude_models": True,
+            "add_to_codex_models": False,
+            "model_label": "Opus 5.5",
+        }
+    )
+    res = draft_change.draft_change(
+        action="add_model_service",
+        env="prod",
+        change_id="add-coding-opus",
+        base_release=env_data["base_release"],
+        installed_digest=env_data["installed_digest"],
+        edits_json=payload,
+        note="Add coding_opus",
+        by="admin@example.com",
+        releases_volume=env_data["releases_volume"],
+        inputs_volume=env_data["inputs_volume"],
+        changes_volume=env_data["changes_volume"],
+    )
+    assert res["ok"] is True
+    assert res["action"] == "add_model_service"
+    assert any("adaptive thinking" in w for w in res.get("warnings", []))
+    assert any("installer with sudo" in w for w in res.get("warnings", []))
+
+    change_dir = env_data["changes_volume"] / "add-coding-opus"
+    overlay_file = change_dir / "files" / "bundles" / "core" / "resources" / "model_services_prod.yml"
+    assert overlay_file.is_file()
+    overlay_doc = yaml.safe_load(overlay_file.read_text(encoding="utf-8"))
+    svc = overlay_doc["targets"]["kit"]["resources"]["model_services"]["coding_opus"]
+    assert svc["model_service_id"] == "coding_opus"
+    assert svc["config"]["routing"]["destinations"][0]["pay_per_token_config"]["model"] == "models/system.ai.databricks-claude-opus-5-5"
+    assert svc["config"]["routing"]["fallback"]["destinations"][0]["pay_per_token_config"]["model"] == "models/system.ai.databricks-claude-sonnet-5-5"
+
+    kit_doc = yaml.safe_load((change_dir / "files" / "config" / "prod" / "kit.yaml").read_text(encoding="utf-8"))
+    assert "coding_opus" in kit_doc["terraform"]["extra_model_services"]
+    assert kit_doc["model_labels"]["coding_opus"] == "Opus 5.5"
+
+    cfg_doc = json.loads((change_dir / "files" / "config" / "prod" / "coding-agent-config.json").read_text(encoding="utf-8"))
+    claude_entry = next(e for e in cfg_doc["enabled_agents"] if e["agent"] == "CODING_AGENT_CLAUDE_CODE")
+    assert "test_cat.cap_gateway.coding_opus" in claude_entry["config"]["models"]["model_services"]
+
+
+def test_add_model_service_refuses_dev_base_and_external(tmp_path: Path) -> None:
+    env_data = _setup_inputs_env(tmp_path, env="prod")
+    for bad_env, svc, model, match in [
+        ("dev", "coding_opus", "system.ai.databricks-claude-opus-5-5", "not allowed for env='dev'"),
+        ("prod", "coding_default", "system.ai.databricks-claude-opus-5-5", "cannot override base service"),
+        ("prod", "cap_assistant", "system.ai.databricks-claude-opus-5-5", "cannot override base service"),
+        ("prod", "coding_opus", "openai/gpt-5", "system.ai."),
+    ]:
+        with pytest.raises(ValueError, match=match):
+            draft_change.draft_change(
+                action="add_model_service",
+                env=bad_env,
+                change_id="bad-add-svc",
+                base_release=env_data["base_release"],
+                installed_digest=env_data["installed_digest"],
+                edits_json=json.dumps({"service_name": svc, "primary_model": model}),
+                releases_volume=env_data["releases_volume"],
+                inputs_volume=env_data["inputs_volume"],
+                changes_volume=env_data["changes_volume"],
+            )

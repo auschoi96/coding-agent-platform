@@ -96,7 +96,9 @@ function defaultChangeId(kind: QuickEditKind): string {
                 ? 'add-mcp'
                 : kind === 'remove_mcp_server'
                   ? 'kill-mcp'
-                  : 'harness-models';
+                  : kind === 'add_model_service'
+                    ? 'add-model'
+                    : 'harness-models';
   const now = new Date();
   const pad = (n: number) => String(n).padStart(2, '0');
   const stamp = `${now.getUTCFullYear()}${pad(now.getUTCMonth() + 1)}${pad(now.getUTCDate())}-${pad(now.getUTCHours())}${pad(now.getUTCMinutes())}${pad(now.getUTCSeconds())}`;
@@ -121,6 +123,8 @@ function dialogTitleForKind(kind: QuickEditKind): string {
       return 'Add MCP server';
     case 'remove_mcp_server':
       return 'Kill MCP server';
+    case 'add_model_service':
+      return 'Add model service';
   }
 }
 
@@ -182,6 +186,14 @@ export function QuickEditDraftDialog({
   const [mcpFqn, setMcpFqn] = useState(initial?.mcpFqn ?? '');
   const [mcpServicesMenu, setMcpServicesMenu] = useState<McpServiceOption[]>(initialMcpServices);
   const [mcpServicesWarning, setMcpServicesWarning] = useState<string | null>(initialMcpServicesWarning);
+  const [serviceName, setServiceName] = useState('');
+  const [primaryModel, setPrimaryModel] = useState('');
+  const [fallbackModel, setFallbackModel] = useState('');
+  const [modelComment, setModelComment] = useState('');
+  const [modelLabel, setModelLabel] = useState('');
+  const [addToExtraModelServices, setAddToExtraModelServices] = useState(true);
+  const [addToClaudeModels, setAddToClaudeModels] = useState(true);
+  const [addToCodexModels, setAddToCodexModels] = useState(false);
 
   const [context, setContext] = useState<QuickEditContext | null>(null);
   const [contextLoading, setContextLoading] = useState(false);
@@ -203,6 +215,14 @@ export function QuickEditDraftDialog({
     setManualRemoveText('');
     setAgent(initial.agent ?? '');
     setModelServicesText((initial.modelServices ?? []).join('\n'));
+    setServiceName('');
+    setPrimaryModel('');
+    setFallbackModel('');
+    setModelComment('');
+    setModelLabel('');
+    setAddToExtraModelServices(true);
+    setAddToClaudeModels(true);
+    setAddToCodexModels(false);
     setDefaultModelsText(
       initial.defaultModels
         ? Object.entries(initial.defaultModels)
@@ -330,6 +350,14 @@ export function QuickEditDraftDialog({
         settingClear,
         settingValueText,
         mcpFqn,
+        serviceName,
+        primaryModel,
+        fallbackModel,
+        comment: modelComment,
+        modelLabel,
+        addToExtraModelServices,
+        addToClaudeModels,
+        addToCodexModels,
       });
 
       const res = await fetch('/api/cc/draft/quick-preview', {
@@ -457,6 +485,15 @@ export function QuickEditDraftDialog({
                 <AlertDescription className="text-[11px]">{KIT_YAML_COMMENTS_DROP_NOTICE}</AlertDescription>
               </Alert>
             )}
+
+            {proposal.warnings &&
+              proposal.warnings.map((w) => (
+                <Alert key={w} className="border-warning/50 bg-warning/10 py-2">
+                  <AlertTriangle className="size-4 text-warning-foreground" />
+                  <AlertTitle className="text-xs font-semibold">Notice</AlertTitle>
+                  <AlertDescription className="text-[11px]">{w}</AlertDescription>
+                </Alert>
+              ))}
 
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/70 bg-muted/25 px-3 py-2">
               <span className="text-foreground font-medium">{proposal.summary}</span>
@@ -850,6 +887,89 @@ export function QuickEditDraftDialog({
                       <code className="font-mono">[mcp_servers.{mcpFqn.trim().replace(/\./g, '-')}.identity]</code>
                     </p>
                   )}
+                </div>
+              </div>
+            )}
+
+            {kind === 'add_model_service' && (
+              <div className="space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="space-y-1.5">
+                    <Label htmlFor="quick-new-service-name">Service name</Label>
+                    <Input
+                      id="quick-new-service-name"
+                      value={serviceName}
+                      onChange={(e) => setServiceName(e.target.value)}
+                      placeholder="coding_opus"
+                      className="font-mono text-xs"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="quick-new-model-label">Picker label (optional)</Label>
+                    <Input
+                      id="quick-new-model-label"
+                      value={modelLabel}
+                      onChange={(e) => setModelLabel(e.target.value)}
+                      placeholder="Opus 5.5"
+                      className="text-xs"
+                    />
+                  </div>
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="quick-primary-model">Primary model (system.ai.*)</Label>
+                  <Input
+                    id="quick-primary-model"
+                    value={primaryModel}
+                    onChange={(e) => setPrimaryModel(e.target.value)}
+                    placeholder="system.ai.databricks-claude-opus-5-5"
+                    className="font-mono text-xs"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="quick-fallback-model">Fallback model (optional, system.ai.*)</Label>
+                  <Input
+                    id="quick-fallback-model"
+                    value={fallbackModel}
+                    onChange={(e) => setFallbackModel(e.target.value)}
+                    placeholder="system.ai.databricks-claude-sonnet-5-5"
+                    className="font-mono text-xs"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="quick-model-comment">Comment (optional)</Label>
+                  <Input
+                    id="quick-model-comment"
+                    value={modelComment}
+                    onChange={(e) => setModelComment(e.target.value)}
+                    placeholder="Opt-in Opus 5.5 service"
+                    className="text-xs"
+                  />
+                </div>
+                <div className="flex flex-wrap gap-4 text-xs">
+                  <label className="flex items-center gap-1.5">
+                    <input
+                      type="checkbox"
+                      checked={addToExtraModelServices}
+                      onChange={(e) => setAddToExtraModelServices(e.target.checked)}
+                    />
+                    <span>Add to extra_model_services</span>
+                  </label>
+                  <label className="flex items-center gap-1.5">
+                    <input
+                      type="checkbox"
+                      checked={addToClaudeModels}
+                      onChange={(e) => setAddToClaudeModels(e.target.checked)}
+                    />
+                    <span>Add to Claude Code</span>
+                  </label>
+                  <label className="flex items-center gap-1.5">
+                    <input
+                      type="checkbox"
+                      checked={addToCodexModels}
+                      onChange={(e) => setAddToCodexModels(e.target.checked)}
+                    />
+                    <span>Add to Codex</span>
+                  </label>
                 </div>
               </div>
             )}
