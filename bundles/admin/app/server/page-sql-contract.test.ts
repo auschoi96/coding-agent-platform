@@ -835,11 +835,15 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     const dtsCols = [...blockMatch![1].matchAll(/^\s*([a-zA-Z_][a-zA-Z0-9_]*):/gm)].map((m) => m[1]).sort();
     expect([...columns].sort()).toEqual(dtsCols);
 
-    // Regression pin for V1: SQL comments containing workflow = 'cap-deploy-plan' or workflow <> 'cap-deploy-plan' must not mask a mutated WHERE clause
-    const commentedOnly = stripSqlComments(
-      "-- Latest drift-check plan (workflow = 'cap-deploy-plan' / workflow <> 'cap-deploy-plan')\n/* workflow = 'cap-deploy-plan' */\nSELECT * FROM t WHERE 1 = 1"
+    // Regression pin for V1 & S7: stripping comments removes commented-out WHERE predicates while preserving real WHERE clauses
+    const commentedWhere = stripSqlComments("-- WHERE workflow = 'cap-deploy-plan'\nSELECT 1");
+    expect(commentedWhere).not.toMatch(/\bWHERE\s+workflow\s*=\s*'cap-deploy-plan'/i);
+    expect(commentedWhere).not.toMatch(/workflow\s*=\s*'cap-deploy-plan'/i);
+    const blockCommentedWhere = stripSqlComments("/* WHERE workflow <> 'cap-deploy-plan' */\nSELECT 1");
+    expect(blockCommentedWhere).not.toMatch(/workflow\s*<>\s*'cap-deploy-plan'/i);
+    const realWhere = stripSqlComments(
+      "-- Latest drift-check plan\nSELECT * FROM t WHERE workflow = 'cap-deploy-plan'"
     );
-    expect(commentedOnly).not.toMatch(/\bWHERE\s+workflow\s*=\s*'cap-deploy-plan'/i);
-    expect(commentedOnly).not.toMatch(/\bWHERE\s+workflow\s*<>\s*'cap-deploy-plan'/i);
+    expect(realWhere).toMatch(/\bWHERE\s+workflow\s*=\s*'cap-deploy-plan'/i);
   });
 });
