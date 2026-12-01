@@ -134,6 +134,15 @@ function extractApiError(raw: unknown, fallback: string): { error: string; nextA
   return { error: fallback, nextAction: null };
 }
 
+export function parseMcpServicesResponse(res: unknown): { services: McpServiceOption[]; warning: string | null } {
+  if (!res || typeof res !== 'object') return { services: [], warning: null };
+  const rec = res as { services?: unknown; truncated?: unknown; warning?: unknown };
+  const services = Array.isArray(rec.services) ? (rec.services as McpServiceOption[]) : [];
+  const warning =
+    rec.truncated === true && typeof rec.warning === 'string' && rec.warning.trim() ? rec.warning.trim() : null;
+  return { services, warning };
+}
+
 export const QUICK_EDIT_ACCESS_WARNING =
   'This edit changes model access grants and will appear as an access change on the approval card.';
 
@@ -142,11 +151,15 @@ export function QuickEditDraftDialog({
   onOpenChange,
   initial,
   initialProposal = null,
+  initialMcpServices = [],
+  initialMcpServicesWarning = null,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   initial: QuickEditInitialState | null;
   initialProposal?: PendingDraftProposal | null;
+  initialMcpServices?: McpServiceOption[];
+  initialMcpServicesWarning?: string | null;
 }) {
   const [kind, setKind] = useState<QuickEditKind>(initial?.kind ?? 'kill_model_service');
   const [changeId, setChangeId] = useState('');
@@ -167,7 +180,8 @@ export function QuickEditDraftDialog({
   const [settingClear, setSettingClear] = useState(false);
   const [settingValueText, setSettingValueText] = useState('{}');
   const [mcpFqn, setMcpFqn] = useState(initial?.mcpFqn ?? '');
-  const [mcpServicesMenu, setMcpServicesMenu] = useState<McpServiceOption[]>([]);
+  const [mcpServicesMenu, setMcpServicesMenu] = useState<McpServiceOption[]>(initialMcpServices);
+  const [mcpServicesWarning, setMcpServicesWarning] = useState<string | null>(initialMcpServicesWarning);
 
   const [context, setContext] = useState<QuickEditContext | null>(null);
   const [contextLoading, setContextLoading] = useState(false);
@@ -201,6 +215,7 @@ export function QuickEditDraftDialog({
     setSettingValueText('{}');
     setMcpFqn(initial.mcpFqn ?? '');
     setMcpServicesMenu([]);
+    setMcpServicesWarning(null);
     setProposal(initialProposal ?? null);
     setConfirmed(null);
     setError(null);
@@ -209,10 +224,18 @@ export function QuickEditDraftDialog({
     setContextLoading(true);
     if (initial.kind === 'add_mcp_server') {
       fetch('/api/cc/mcp-services')
-        .then(async (r) => (r.ok ? ((await r.json()) as { services?: McpServiceOption[] }) : null))
+        .then(async (r) =>
+          r.ok
+            ? ((await r.json()) as { services?: McpServiceOption[]; truncated?: boolean; warning?: string | null })
+            : null
+        )
         .then((res) => {
-          if (!cancelled && res && Array.isArray(res.services)) {
-            setMcpServicesMenu(res.services);
+          if (!cancelled && res) {
+            const parsed = parseMcpServicesResponse(res);
+            if (Array.isArray(res.services)) {
+              setMcpServicesMenu(parsed.services);
+              setMcpServicesWarning(parsed.warning);
+            }
           }
         })
         .catch(() => {
@@ -806,6 +829,11 @@ export function QuickEditDraftDialog({
                       </SelectContent>
                     </Select>
                   </div>
+                )}
+                {mcpServicesWarning && (
+                  <p className="text-[11px] text-amber-700 dark:text-amber-400" role="status">
+                    {mcpServicesWarning}
+                  </p>
                 )}
                 <div className="space-y-1.5">
                   <Label htmlFor="quick-mcp-fqn">MCP server FQN (&lt;catalog&gt;.&lt;schema&gt;.&lt;name&gt;)</Label>

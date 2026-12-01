@@ -2103,4 +2103,23 @@ describe('Release L2 get_release_status (read-only upgrade guide)', () => {
     expect(killDraft.isSafetyControl).toBe(true);
     void fs;
   });
+
+  it('Z1: zod schema on propose_draft_add_mcp_server and propose_draft_remove_mcp_server accepts 255-char fqn and rejects 256-char fqn', () => {
+    const { deps } = makeDeps();
+    const tools = createAssistantTools(deps);
+    const addTool = tools.find((t) => t.name === 'propose_draft_add_mcp_server')!;
+    const removeTool = tools.find((t) => t.name === 'propose_draft_remove_mcp_server')!;
+    const addSchema = z.object(addTool.inputSchema as z.ZodRawShape);
+    const removeSchema = z.object(removeTool.inputSchema as z.ZodRawShape);
+
+    const fqn255 = `a.b.${'c'.repeat(251)}`;
+    const fqn256 = `a.b.${'c'.repeat(252)}`;
+    expect(fqn255.length).toBe(255);
+    expect(fqn256.length).toBe(256);
+
+    expect(addSchema.safeParse({ changeId: 'chg-z1', fqn: fqn255 }).success).toBe(true);
+    expect(addSchema.safeParse({ changeId: 'chg-z1', fqn: fqn256 }).success).toBe(false);
+    expect(removeSchema.safeParse({ changeId: 'chg-z1', fqn: fqn255 }).success).toBe(true);
+    expect(removeSchema.safeParse({ changeId: 'chg-z1', fqn: fqn256 }).success).toBe(false);
+  });
 });

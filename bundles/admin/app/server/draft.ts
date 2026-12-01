@@ -26,6 +26,7 @@ import {
   applyEditCodingAgentConfigAndDiff,
   applyEditInputsAndDiff,
   applySetHarnessModelsAndDiff,
+  findForbiddenUnicodeChar,
   parseEditCodingAgentConfigJson,
   parseEditInputsJson,
   parseSetHarnessModelsJson,
@@ -108,14 +109,13 @@ export function sanitizeAuditText(
     return { ok: false, error: `${label} must be a string` };
   }
   let out = '';
-  for (let i = 0; i < raw.length; i++) {
-    const code = raw.charCodeAt(i);
-    if (code === 0x09 || code === 0x0a || code === 0x0d) {
+  for (const ch of raw) {
+    if (ch === '\t' || ch === '\n' || ch === '\r') {
       out += ' ';
-    } else if (code <= 0x1f || code === 0x7f || code === 0x85 || code === 0x2028 || code === 0x2029) {
-      // Strip control and line-separator characters from audit text.
+    } else if (findForbiddenUnicodeChar(ch) !== null) {
+      // Strip all Cc, Cf, Co, U+2028, U+2029, and Tag (U+E0000-U+E007F) characters from audit text.
     } else {
-      out += raw[i];
+      out += ch;
     }
   }
   const cleaned = out.trim();

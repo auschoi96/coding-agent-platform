@@ -234,9 +234,11 @@ describe('escapeInvisibleChars Cf coverage (U+FFF9)', () => {
 });
 
 describe('Family B v4 card pins (U5, U6, U7, B8)', () => {
-  it('U5 + U6/U7: escapes Hangul filler U+3164 and invisible chars in formatDiffValue and rendered diff rows', () => {
+  it('U5 + U6/U7: escapes Hangul filler U+3164, C1 CSI U+009B, and invisible chars in formatDiffValue and rendered diff rows', () => {
     expect(escapeInvisibleChars('a\u3164b')).toBe('a<U+3164>b');
+    expect(escapeInvisibleChars('a\u009bb')).toBe('a<U+009B>b');
     expect(formatDiffValue('val\u202e\u3164\ufff9', 'new')).toContain('<U+202E><U+3164><U+FFF9>');
+    expect(formatDiffValue({ note: 'a\u3164b' }, 'new')).toContain('<U+3164>');
     const html = renderCard({
       proposalToken: 'tok-v4',
       action: 'edit_coding_agent_config',

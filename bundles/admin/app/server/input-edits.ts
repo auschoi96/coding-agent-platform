@@ -303,7 +303,7 @@ export class InputEditError extends Error {
 
 const FORBIDDEN_UNICODE_CHAR_RE = /[\p{Cc}\p{Cf}\p{Co}]/u;
 
-function findForbiddenUnicodeChar(value: string): string | null {
+export function findForbiddenUnicodeChar(value: string): string | null {
   for (const ch of value) {
     const cp = ch.codePointAt(0);
     if (cp === undefined) continue;
@@ -2758,7 +2758,9 @@ function validateResultingCodingAgentConfig(
           );
         }
         const allowExistingDm =
-          typeof v === 'string' && allowedSystemAi.has(`agent:${agent}:default_models:${k}|${v.trim()}`);
+          typeof v === 'string' &&
+          (allowedSystemAi.has(`agent:${agent}:default_models:${k}|${v.trim()}`) ||
+            allowedSystemAi.has(`agent:${agent}:model_services|${v.trim()}`));
         validateCodingAgentModelRef(
           v,
           `${where}.config.default_models.${k}`,

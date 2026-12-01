@@ -47,7 +47,7 @@ vi.mock('@databricks/appkit-ui/react', () => {
   };
 });
 
-import { QUICK_EDIT_ACCESS_WARNING, QuickEditDraftDialog } from './QuickEditDraftDialog';
+import { QUICK_EDIT_ACCESS_WARNING, QuickEditDraftDialog, parseMcpServicesResponse } from './QuickEditDraftDialog';
 import { buildQuickConfirmPayload, buildQuickPreviewPayload } from '@/lib/quick-edit-payloads';
 
 describe('QuickEditDraftDialog', () => {
@@ -257,6 +257,9 @@ describe('Family B v4 dialog pins (K1, U9)', () => {
       .replace(/&lt;/g, '<')
       .replace(/&gt;/g, '>');
     expect(htmlKill).toContain(MCP_KILL_MDM_CAVEAT);
+    expect(htmlKill).toContain(
+      'MDM machines keep allowing this server until the package is rebuilt from policies/codex/<env>/requirements.toml.'
+    );
 
     const warnHtml = renderToStaticMarkup(
       <MemoryRouter>
@@ -281,5 +284,31 @@ describe('Family B v4 dialog pins (K1, U9)', () => {
     );
     expect(warnHtml).toContain('border-destructive');
     expect(warnHtml).toContain('Hidden&lt;U+202E&gt;&lt;U+3164&gt;&lt;U+FFF9&gt;warning');
+  });
+
+  it('displays truncation warning when /api/cc/mcp-services returns truncated: true', () => {
+    const parsed = parseMcpServicesResponse({
+      services: [{ name: 'cat.cap_mcp.docs', dashedName: 'cat-cap_mcp-docs', connectionType: 'HTTP' }],
+      truncated: true,
+      warning: 'Showing the first 200 MCP services; enter a full FQN manually if yours is missing.',
+    });
+    expect(parsed.warning).toBe('Showing the first 200 MCP services; enter a full FQN manually if yours is missing.');
+    expect(parseMcpServicesResponse({ services: [], truncated: false, warning: 'ignored' }).warning).toBeNull();
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <QuickEditDraftDialog
+          open
+          onOpenChange={vi.fn()}
+          initial={{ kind: 'add_mcp_server' }}
+          initialMcpServices={parsed.services}
+          initialMcpServicesWarning={parsed.warning}
+        />
+      </MemoryRouter>
+    )
+      .replace(/&#x27;|&#39;/g, "'")
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>');
+    expect(html).toContain('Showing the first 200 MCP services; enter a full FQN manually if yours is missing.');
   });
 });

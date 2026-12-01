@@ -977,7 +977,9 @@ describe('shared 32-case config invisible-Unicode parity fixture (Family A/B v4)
       allowed: Array<{ id: string; value: string }>;
       refused: Array<{ id: string; value: string; codepoint: string }>;
     };
-    expect(data.allowed.length + data.refused.length).toBe(34);
+    expect(data.allowed.length).toBe(8);
+    expect(data.refused.length).toBe(31);
+    expect(data.allowed.length + data.refused.length).toBe(39);
     const snap = {
       installedDigest: 'a'.repeat(64),
       baseRelease: 'b'.repeat(64),
@@ -1082,14 +1084,28 @@ describe('Family B v5: C1 controls and NEW-only system.ai refusal parity', () =>
       })
     ).toThrow(/must be an org service/);
 
+    // Promoting an ALREADY-OFFERED system.ai model in Claude's model_services to default_models is allowed
+    const promoted = _applyCacDiff32(baseSnapshotWithExistingSystemAi, {
+      ops: [
+        {
+          op: 'set_harness_models',
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          model_services: ['cat.cap_gateway.coding_default', 'system.ai.databricks-claude-sonnet-5-5'],
+          default_models: { default_model: 'system.ai.databricks-claude-sonnet-5-5' },
+        },
+      ],
+    });
+    expect(promoted.diffLines.length).toBeGreaterThan(0);
+
+    // Adding a NEW system.ai model (not in oldCfg) to default_models is still refused
     expect(() =>
       _applyCacDiff32(baseSnapshotWithExistingSystemAi, {
         ops: [
           {
             op: 'set_harness_models',
             agent: 'CODING_AGENT_CLAUDE_CODE',
-            model_services: ['cat.cap_gateway.coding_default', 'system.ai.databricks-claude-sonnet-5-5'],
-            default_models: { default_model: 'system.ai.databricks-claude-sonnet-5-5' },
+            model_services: ['cat.cap_gateway.coding_default', 'system.ai.databricks-claude-opus-9'],
+            default_models: { default_model: 'system.ai.databricks-claude-opus-9' },
           },
         ],
       })

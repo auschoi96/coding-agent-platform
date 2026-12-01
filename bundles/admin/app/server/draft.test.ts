@@ -2031,6 +2031,8 @@ describe('GET /api/cc/draft/runs/:run OBO gate, Job scoping, and step parsing', 
   });
 });
 
+import { readFileSync as _readFixtureSyncV5 } from 'node:fs';
+import { resolve as _resolvePathV5 } from 'node:path';
 import {
   MCP_ADD_WARNINGS as _MCP_ADD_WARNINGS_V4,
   MCP_KILL_MDM_CAVEAT as _MCP_KILL_MDM_CAVEAT_V4,
@@ -2040,6 +2042,7 @@ import {
   prepareAddMcpServerDraft as _prepAddMcpV4,
   prepareSetHarnessesDraft as _prepEnableV4,
   prepareRemoveMcpServerDraft as _prepRemoveMcpV4,
+  sanitizeAuditText as _sanitizeAuditTextV5,
 } from './draft';
 
 describe('Family B v4 review pins (K1, B15, B16, P2)', () => {
@@ -2087,9 +2090,12 @@ describe('Family B v4 review pins (K1, B15, B16, P2)', () => {
     });
     expect(prepared.isSafetyControl).toBe(true);
     expect(prepared.warnings).toContain(_MCP_KILL_MDM_CAVEAT_V4);
+    expect(prepared.warnings).toContain(
+      'MDM machines keep allowing this server until the package is rebuilt from policies/codex/<env>/requirements.toml.'
+    );
   });
 
-  it('B16: MCP add draft warnings equal exact MCP_ADD_WARNINGS (including final period)', async () => {
+  it('B16 + B4c: MCP add draft warnings equal exact MCP_ADD_WARNINGS and literal MDM caveat (including final period)', async () => {
     const prepared = await _prepAddMcpV4({
       catalog: 'cat',
       target: 'prod',
@@ -2103,7 +2109,38 @@ describe('Family B v4 review pins (K1, B15, B16, P2)', () => {
       'MCP server: cat.cap_mcp.docs_server (Codex requirements.toml form: cat-cap_mcp-docs_server).',
       ..._MCP_ADD_WARNINGS_V4,
     ]);
+    expect(prepared.warnings).toContain(
+      'MDM machines will not get this server until the package is rebuilt from policies/codex/<env>/requirements.toml.'
+    );
     expect(_MCP_ADD_WARNINGS_V4[_MCP_ADD_WARNINGS_V4.length - 1].endsWith('.')).toBe(true);
+  });
+
+  it('sanitizeAuditText matches Python _sanitize_audit_text across all 39 shared Unicode fixture cases', () => {
+    const fixturePath = _resolvePathV5(
+      process.cwd(),
+      '../../../evals/harbor/tests/fixtures/config-invisible-unicode-cases.json'
+    );
+    const data = JSON.parse(_readFixtureSyncV5(fixturePath, 'utf8')) as {
+      allowed: Array<{ id: string; value: string }>;
+      refused: Array<{ id: string; value: string; codepoint: string }>;
+    };
+    expect(data.allowed.length + data.refused.length).toBe(39);
+    for (const c of data.allowed) {
+      const res = _sanitizeAuditTextV5(c.value, 'note');
+      expect(res.ok).toBe(true);
+      if (res.ok) expect(res.value).toBe(c.value.trim());
+    }
+    const wsCases = new Set(['c0_tab', 'c0_lf', 'c0_cr']);
+    for (const c of data.refused) {
+      const res = _sanitizeAuditTextV5(c.value, 'note');
+      expect(res.ok).toBe(true);
+      if (res.ok) {
+        if (wsCases.has(c.id)) expect(res.value).toBe('a b');
+        else if (c.id === 'cf_zwnj') expect(res.value).toBe('میخواهم');
+        else if (c.id === 'cf_bom') expect(res.value).toBe('abc');
+        else expect(res.value).toBe('ab');
+      }
+    }
   });
 
   it('B15: enabling Claude Code harness defaults to cat.cap_gateway.coding_default', async () => {
