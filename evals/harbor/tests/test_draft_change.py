@@ -1463,6 +1463,34 @@ def test_edit_inputs_hard_refuses_trace_table(tmp_path: Path, op_entry: dict[str
     assert list(env_dirs["changes_volume"].iterdir()) == []
 
 
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        ["alerts", "a\u200bb"],
+        ["terraform", "a\u009bb"],
+        ["model_labels", "a\U000e0041b"],
+    ],
+)
+def test_edit_inputs_refuses_forbidden_unicode_in_path_u8(
+    tmp_path: Path, bad_path: list[str]
+) -> None:
+    env_dirs = _setup_inputs_env(tmp_path)
+    op_entry = {"file": "kit.yaml", "op": "set", "path": bad_path, "value": "ok"}
+    with pytest.raises(ValueError, match="non-empty plain string key"):
+        draft_change.draft_change(
+            action="edit_inputs",
+            env=ENV,
+            change_id="edit-bad-unicode",
+            base_release=env_dirs["base_release"],
+            installed_digest=env_dirs["installed_digest"],
+            edits_json=json.dumps([op_entry]),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+        )
+    assert list(env_dirs["changes_volume"].iterdir()) == []
+
+
 def test_edit_inputs_and_deploy_plan_validator_parity_on_all_immutable_and_bundle_immutable_keys(
     tmp_path: Path,
 ) -> None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import importlib.util
+import json
 from pathlib import Path
 from typing import Any
 
@@ -570,3 +571,105 @@ def test_config_invisible_unicode_32_cases_and_mcp_remove_mdm_warning() -> None:
     )
     assert errs == []
     assert any("MDM machines keep allowing this server until the package is rebuilt" in w for w in warnings)
+
+
+def test_main_emits_github_warning_on_added_and_removed_codex_mcp_with_zero_exit(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    (tmp_path / "config" / "dev").mkdir(parents=True)
+    (tmp_path / "bundles" / "core").mkdir(parents=True)
+    (tmp_path / "policies" / "codex" / "standard").mkdir(parents=True)
+
+    (tmp_path / "config" / "dev" / "kit.yaml").write_text('catalog: "cat"\n', encoding="utf-8")
+    (tmp_path / "bundles" / "core" / "databricks.yml").write_text(
+        "resources:\n"
+        "  model_services:\n"
+        "    coding_codex:\n"
+        "      model_service_id: coding_codex\n"
+        "    cap_assistant:\n"
+        "      model_service_id: cap_assistant\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "policies" / "codex" / "standard" / "requirements.toml").write_text(
+        '[mcp_servers.system-ai-old_mcp.identity]\ncommand = "ug"\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "config" / "dev" / "coding-agent-config.json").write_text(
+        json.dumps({
+            "default_agent": "CODING_AGENT_CODEX",
+            "enabled_agents": [
+                {
+                    "agent": "CODING_AGENT_CODEX",
+                    "config": {
+                        "models": {"model_services": ["cat.cap_gateway.coding_codex"]},
+                        "default_models": {"default_model": "cat.cap_gateway.coding_codex"},
+                    },
+                }
+            ],
+            "mcp_servers": {"names": ["system.ai.new_mcp"]},
+        }),
+        encoding="utf-8",
+    )
+
+    rc = cac.main(["--repo", str(tmp_path), "--env", "dev"])
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert "::warning file=config/dev/coding-agent-config.json::" in captured.err
+    assert "MDM machines will not get this server until the package is rebuilt" in captured.err
+    assert "MDM machines keep allowing this server until the package is rebuilt" in captured.err
+
+
+def test_omitted_mcp_servers_emits_remove_warning_k2() -> None:
+    warnings: list[str] = []
+    cfg_omitted = {
+        "default_agent": "CODING_AGENT_CODEX",
+        "enabled_agents": [
+            {
+                "agent": "CODING_AGENT_CODEX",
+                "config": {
+                    "models": {"model_services": ["cat.cap_gateway.coding_codex"]},
+                    "default_models": {"default_model": "cat.cap_gateway.coding_codex"},
+                },
+            }
+        ],
+    }
+    errs = cac.validate_coding_agent_config(
+        cfg_omitted,
+        env="prod",
+        catalog="cat",
+        extra_model_services=[],
+        defined_model_services=["coding_codex", "cap_assistant"],
+        codex_requirements_text='[mcp_servers.system-ai-genie_one_mcp.identity]\ncommand = "ug"\n',
+        warnings=warnings,
+    )
+    assert errs == []
+    assert any("MDM machines keep allowing this server until the package is rebuilt" in w for w in warnings)
+
+
+def test_uc_location_mcp_servers_suppresses_remove_warning_k3() -> None:
+    warnings: list[str] = []
+    cfg_uc = {
+        "default_agent": "CODING_AGENT_CODEX",
+        "enabled_agents": [
+            {
+                "agent": "CODING_AGENT_CODEX",
+                "config": {
+                    "models": {"model_services": ["cat.cap_gateway.coding_codex"]},
+                    "default_models": {"default_model": "cat.cap_gateway.coding_codex"},
+                },
+            }
+        ],
+        "mcp_servers": {"unity_catalog_location": "cat.cap_mcp"},
+    }
+    errs = cac.validate_coding_agent_config(
+        cfg_uc,
+        env="prod",
+        catalog="cat",
+        extra_model_services=[],
+        defined_model_services=["coding_codex", "cap_assistant"],
+        codex_requirements_text='[mcp_servers.system-ai-genie_one_mcp.identity]\ncommand = "ug"\n',
+        warnings=warnings,
+    )
+    assert errs == []
+    assert not any("MDM machines keep allowing this server until the package is rebuilt" in w for w in warnings)
