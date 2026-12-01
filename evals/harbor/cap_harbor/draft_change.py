@@ -58,17 +58,6 @@ MAX_PATH_DEPTH = 8
 EDIT_INPUTS_FILES = ("kit.yaml", "kill-switch.json")
 EDIT_INPUTS_OPS = ("set", "delete", "add_unique", "remove")
 
-# Derived from infra/terraform/workspace/coding_agent_config.tf:41 update_mask.
-CODING_AGENT_UPDATE_MASK_KEYS = frozenset({
-    "default_agent",
-    "enabled_agents",
-    "mcp_servers",
-    "skills",
-    "smart_defaults",
-})
-KIT_DEFAULT_MODEL_SERVICES = frozenset({"coding_default", "coding_fast", "coding_codex"})
-ADMIN_ONLY_MODEL_SERVICES = frozenset({"cap_assistant"})
-
 # Derived from infra/terraform/workspace/kit.tf:26-41.
 KIT_TOP_REQUIRED = frozenset({
     "catalog",
@@ -437,7 +426,13 @@ def _anchored(zf: zipfile.ZipFile, manifest: bytes, member: str) -> bytes:
     return data
 
 
-def _extract_verified_release(releases_volume: Path, base_release: str, dest: Path) -> Path:
+def _extract_verified_release(
+    releases_volume: Path,
+    base_release: str,
+    dest: Path,
+    *,
+    require_coding_agent_config: bool = False,
+) -> Path:
     """Verify `sha256(MANIFEST) == base_release`, `ops/cap_kit_ops/changes.py`, and anchored model_services*.yml before extracting."""
     release_dir = _check_contained(releases_volume, releases_volume / base_release, "release_dir")
     if not release_dir.is_dir():
@@ -447,11 +442,9 @@ def _extract_verified_release(releases_volume: Path, base_release: str, dest: Pa
         raise ValueError(f"expected exactly 1 cap-kit-*.zip in {release_dir}, found {len(zips)}")
     zip_path = _check_contained(release_dir, zips[0], "release_zip")
 
-    required_members = (
-        "MANIFEST",
-        "ops/cap_kit_ops/changes.py",
-        "ops/cap_kit_ops/coding_agent_config.py",
-    )
+    required_members: tuple[str, ...] = ("MANIFEST", "ops/cap_kit_ops/changes.py")
+    if require_coding_agent_config:
+        required_members = required_members + ("ops/cap_kit_ops/coding_agent_config.py",)
     anchored_files: dict[str, bytes] = {}
     with zipfile.ZipFile(zip_path, "r") as zf:
         infos = {info.filename: info for info in zf.infolist()}
@@ -469,19 +462,25 @@ def _extract_verified_release(releases_volume: Path, base_release: str, dest: Pa
                 f"release MANIFEST SHA-256 mismatch: expected {base_release}, got {actual_sha}"
             )
         anchored_files["ops/cap_kit_ops/changes.py"] = _anchored(zf, manifest_bytes, "ops/cap_kit_ops/changes.py")
-        anchored_files["ops/cap_kit_ops/coding_agent_config.py"] = _anchored(
-            zf, manifest_bytes, "ops/cap_kit_ops/coding_agent_config.py"
-        )
+        if require_coding_agent_config:
+            anchored_files["ops/cap_kit_ops/coding_agent_config.py"] = _anchored(
+                zf, manifest_bytes, "ops/cap_kit_ops/coding_agent_config.py"
+            )
 
         # Also verify and stage every anchored bundles/core/resources/model_services*.yml
-        # and (if listed in MANIFEST) policies/codex/standard/requirements.toml.
+        # and (if listed in MANIFEST) policies/codex/standard/requirements.toml
+        # (plus ops/cap_kit_ops/coding_agent_config.py when optional).
         optional_anchored: list[str] = []
         for line in manifest_bytes.decode("utf-8", errors="replace").splitlines():
             fields = line.split(" ", 2)
             if len(fields) != 3:
                 continue
             member_name = fields[2]
-            if MODEL_SERVICES_MEMBER_RE.fullmatch(member_name) or member_name == CODEX_REQUIREMENTS_MEMBER:
+            if (
+                MODEL_SERVICES_MEMBER_RE.fullmatch(member_name)
+                or member_name == CODEX_REQUIREMENTS_MEMBER
+                or (not require_coding_agent_config and member_name == "ops/cap_kit_ops/coding_agent_config.py")
+            ):
                 if member_name not in optional_anchored:
                     optional_anchored.append(member_name)
         for member in sorted(optional_anchored):
@@ -1183,10 +1182,12 @@ def _apply_document_op(
 def _validate_kill_switch_doc(
     ks_doc: Any,
     *,
+    env: str,
     kit_doc: dict[str, Any],
     defined_services: dict[str, str],
+    rel_cac: types.ModuleType,
 ) -> None:
-    """Validate `kill-switch.json` against anchored `bundles/core` services and edited `kit.yaml`."""
+    """Validate `kill-switch.json` against anchored `bundles/core` services and edited `kit.yaml` via `coding_agent_config`."""
     if _type_tag(ks_doc) != "dict" or set(ks_doc.keys()) != {"killed_model_services"}:
         raise ValueError("kill-switch.json must be a JSON object with only key 'killed_model_services'")
     killed = ks_doc["killed_model_services"]
@@ -1194,17 +1195,15 @@ def _validate_kill_switch_doc(
     if len(killed) != len(set(killed)):
         raise ValueError("kill-switch.json killed_model_services must not contain duplicate entries")
 
-    extra = set((kit_doc.get("terraform") or {}).get("extra_model_services") or [])
-    killable = (KIT_DEFAULT_MODEL_SERVICES | ADMIN_ONLY_MODEL_SERVICES | extra)
-    for svc in killed:
-        if svc not in defined_services:
-            raise ValueError(
-                f"kill-switch.json lists {svc!r}, which is not a defined model service in bundles/core"
-            )
-        if svc not in killable:
-            raise ValueError(
-                f"kill-switch.json lists {svc!r}, which is not in kit services, cap_assistant, or extra_model_services"
-            )
+    extra = list((kit_doc.get("terraform") or {}).get("extra_model_services") or [])
+    errors = rel_cac.validate_kill_switch_services(
+        killed,
+        env=env,
+        extra_model_services=extra,
+        defined_model_services=set(defined_services.keys()),
+    )
+    if errors:
+        raise ValueError("; ".join(errors))
 
 
 def _read_plain_kit_yaml(kit_path: Path, rel_changes: types.ModuleType) -> tuple[str, dict[str, Any]]:
@@ -1323,7 +1322,14 @@ def _run_edit_inputs(
             assert new_ks is not None
             if defined_services is None:
                 defined_services = _load_anchored_model_services(release, env)
-            _validate_kill_switch_doc(new_ks, kit_doc=new_kit, defined_services=defined_services)
+            rel_cac = _load_verified_coding_agent_config_module(release)
+            _validate_kill_switch_doc(
+                new_ks,
+                env=env,
+                kit_doc=new_kit,
+                defined_services=defined_services,
+                rel_cac=rel_cac,
+            )
 
         # Only re-serialize a file when its parsed content actually changed so a duplicate add_unique
         # no-op never strips comments or bytes and cleanly falls through to "nothing to draft".
@@ -1370,15 +1376,6 @@ def _run_edit_inputs(
         )
 
 
-def _check_not_cap_assistant(model: str, where: str) -> None:
-    base = model[:-4] if model.endswith("[1m]") else model
-    short = base.split(".")[-1]
-    if base == "cap_assistant" or base.endswith(".cap_gateway.cap_assistant") or short == "cap_assistant":
-        raise ValueError(
-            f"{where}: {model!r} references admin-only cap_assistant, which is forbidden in coding-agent-config.json"
-        )
-
-
 def _parse_set_harness_models_payload(edits_json: str) -> dict[str, Any]:
     """Parse and structurally validate `edits_json` for `action='set_harness_models'`."""
     _check_edits_json_size(edits_json)
@@ -1406,8 +1403,6 @@ def _parse_set_harness_models_payload(edits_json: str) -> dict[str, Any]:
         raise ValueError(f"edits_json.model_services has {len(model_services)} entries; max is {MAX_EDITS_OPS}")
     if len(model_services) != len(set(model_services)):
         raise ValueError("edits_json.model_services must not contain duplicate entries")
-    for idx, model in enumerate(model_services):
-        _check_not_cap_assistant(model, f"edits_json.model_services[{idx}]")
 
     default_models: dict[str, str] | None = None
     if "default_models" in parsed:
@@ -1418,7 +1413,6 @@ def _parse_set_harness_models_payload(edits_json: str) -> dict[str, Any]:
             if not isinstance(k, str) or not DEFAULT_MODEL_KEY_RE.fullmatch(k):
                 raise ValueError(f"invalid default_models key {k!r}")
             _check_non_blank_str(v, f"edits_json.default_models.{k}")
-            _check_not_cap_assistant(v, f"edits_json.default_models.{k}")
         default_models = dm
 
     return {
@@ -1474,17 +1468,11 @@ def _run_set_harness_models(
             raise ValueError("installed kit.yaml is missing a valid catalog")
         tf_section = old_kit.get("terraform") if isinstance(old_kit.get("terraform"), dict) else {}
         extra_services = set(tf_section.get("extra_model_services") or [])
-        granted_services = KIT_DEFAULT_MODEL_SERVICES | extra_services
 
         old_cfg_text = cfg_path.read_text(encoding="utf-8")
         old_cfg = _json_loads_strict(old_cfg_text, f"config/{env}/coding-agent-config.json")
         if not isinstance(old_cfg, dict):
             raise ValueError(f"config/{env}/coding-agent-config.json must be a JSON object")
-        if bad_top := sorted(set(old_cfg.keys()) - CODING_AGENT_UPDATE_MASK_KEYS):
-            raise ValueError(
-                f"coding-agent-config.json contains keys outside update_mask ({sorted(CODING_AGENT_UPDATE_MASK_KEYS)}): "
-                f"{', '.join(bad_top)}"
-            )
 
         new_cfg = copy.deepcopy(old_cfg)
         enabled_agents = new_cfg.get("enabled_agents")
@@ -1518,75 +1506,9 @@ def _run_set_harness_models(
             existing_defaults = agent_config.get("default_models")
             new_default_models = dict(existing_defaults) if isinstance(existing_defaults, dict) else {}
 
-        # Validate every model service and default model against catalog, anchored bundles/core, grants, and Codex templates.
-        expected_prefix = f"{catalog}.cap_gateway."
-        for where_label, model in (
-            [(f"model_services[{i}]", m) for i, m in enumerate(new_model_services)]
-            + [(f"default_models.{k}", v) for k, v in new_default_models.items()]
-        ):
-            if not isinstance(model, str):
-                raise ValueError(f"{where_label} must be a string")
-            _check_not_cap_assistant(model, where_label)
-            if ".cap_gateway." not in model:
-                raise ValueError(
-                    f"{where_label}: {model!r} must be an org model service '{catalog}.cap_gateway.<service>'"
-                )
-            if not model.startswith(expected_prefix):
-                raise ValueError(
-                    f"{where_label}: {model!r} is not in installed catalog {catalog!r}"
-                )
-            svc_short = model[len(expected_prefix):]
-            if not svc_short or "." in svc_short:
-                raise ValueError(f"{where_label}: invalid org model service name {model!r}")
-            if svc_short not in defined_services:
-                raise ValueError(
-                    f"{where_label}: {model!r} is not a defined model service in bundles/core for {env}"
-                )
-            if svc_short not in granted_services:
-                raise ValueError(
-                    f"{where_label}: {model!r} is not in granted org services ({sorted(granted_services)})"
-                )
-            if agent == "CODING_AGENT_CODEX":
-                backing = defined_services.get(svc_short, "")
-                template_path = f"{CODEX_MODEL_TEMPLATE_PREFIX}{backing}{CODEX_MODEL_TEMPLATE_SUFFIX}"
-                if not backing or template_path not in release_paths:
-                    raise ValueError(
-                        f"{where_label}: Codex model service {svc_short!r} "
-                        f"(backed by {backing or 'unknown model'}) has no codex-models template in release MANIFEST"
-                    )
-
-        # Every default_models.* value must be in this agent's models.model_services.
-        model_set = set(new_model_services)
-        for k, v in new_default_models.items():
-            if v not in model_set:
-                raise ValueError(
-                    f"default_models.{k} ({v!r}) is not in {agent}'s model_services ({new_model_services!r})"
-                )
-
         models_section["model_services"] = new_model_services
         if payload["default_models"] is not None:
             agent_config["default_models"] = new_default_models
-
-        # Defense in depth: confirm top-level update_mask keys and zero cap_assistant references across the entire config.
-        if bad_top := sorted(set(new_cfg.keys()) - CODING_AGENT_UPDATE_MASK_KEYS):
-            raise ValueError(f"coding-agent-config.json contains keys outside update_mask: {', '.join(bad_top)}")
-        for entry in new_cfg.get("enabled_agents") or []:
-            if not isinstance(entry, dict):
-                continue
-            ec = entry.get("config") or {}
-            if not isinstance(ec, dict):
-                continue
-            for m in (ec.get("models") or {}).get("model_services") or []:
-                if isinstance(m, str):
-                    _check_not_cap_assistant(m, f"enabled_agents[{entry.get('agent')}].models.model_services")
-            for k, v in (ec.get("default_models") or {}).items():
-                if isinstance(v, str):
-                    _check_not_cap_assistant(v, f"enabled_agents[{entry.get('agent')}].default_models.{k}")
-        smart = new_cfg.get("smart_defaults")
-        if isinstance(smart, dict):
-            for idx, tier in enumerate(smart.get("tiers") or []):
-                if isinstance(tier, dict) and isinstance(tier.get("recommended_model"), str):
-                    _check_not_cap_assistant(tier["recommended_model"], f"smart_defaults.tiers[{idx}].recommended_model")
 
         cac_errors = rel_cac.validate_coding_agent_config(
             new_cfg,
@@ -1599,6 +1521,22 @@ def _run_set_harness_models(
         )
         if cac_errors:
             raise ValueError("; ".join(cac_errors))
+
+        if agent == "CODING_AGENT_CODEX":
+            expected_prefix = f"{catalog}.cap_gateway."
+            for where_label, model in (
+                [(f"model_services[{i}]", m) for i, m in enumerate(new_model_services)]
+                + [(f"default_models.{k}", v) for k, v in new_default_models.items()]
+            ):
+                if isinstance(model, str) and model.startswith(expected_prefix):
+                    svc_short = model[len(expected_prefix):]
+                    backing = defined_services.get(svc_short, "")
+                    template_path = f"{CODEX_MODEL_TEMPLATE_PREFIX}{backing}{CODEX_MODEL_TEMPLATE_SUFFIX}"
+                    if not backing or template_path not in release_paths:
+                        raise ValueError(
+                            f"{where_label}: Codex model service {svc_short!r} "
+                            f"(backed by {backing or 'unknown model'}) has no codex-models template in release MANIFEST"
+                        )
 
         # Only overwrite when changed so unchanged edits cleanly refuse as "nothing to draft".
         if not _strict_equal(new_cfg, old_cfg):
@@ -2089,7 +2027,12 @@ def draft_change(
 
     with tempfile.TemporaryDirectory(prefix="cap-draft-change-") as tmp:
         tmp_path = Path(tmp)
-        release_dir = _extract_verified_release(releases_volume, base_release, tmp_path / "release")
+        release_dir = _extract_verified_release(
+            releases_volume,
+            base_release,
+            tmp_path / "release",
+            require_coding_agent_config=action in ("edit_coding_agent_config", "set_harness_models"),
+        )
         installed_dir = _resolve_installed_dir(
             releases_volume=releases_volume,
             inputs_volume=inputs_volume,

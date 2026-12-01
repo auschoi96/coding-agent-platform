@@ -255,3 +255,161 @@ def test_cli_validates_real_repo_dev(capsys: pytest.CaptureFixture[str]) -> None
     rc = cac.main(["--repo", str(REPO), "--env", "dev"])
     assert rc == 0
     assert "dev: coding-agent-config.json validated cleanly" in capsys.readouterr().out
+
+
+def test_missing_cap_assistant_in_bundles_core_fails(tmp_path: Path) -> None:
+    import json
+
+    errs = _validate(_valid_cfg(), defined_model_services={"coding_default", "coding_fast", "coding_codex", "coding_opus"})
+    assert any("cap_assistant" in e for e in errs)
+
+    # Repo-level test: renaming cap_assistant in bundles/core/resources/model_services.yml must fail validate_repo_env.
+    (tmp_path / "config" / "dev").mkdir(parents=True)
+    (tmp_path / "bundles" / "core" / "resources").mkdir(parents=True)
+    (tmp_path / "config" / "dev" / "coding-agent-config.json").write_text(
+        json.dumps(_valid_cfg()), encoding="utf-8"
+    )
+    (tmp_path / "config" / "dev" / "kit.yaml").write_text(
+        'catalog: "test_cat"\nterraform:\n  extra_model_services:\n    - "coding_opus"\n',
+        encoding="utf-8",
+    )
+    ms_text = (REPO / "bundles" / "core" / "resources" / "model_services.yml").read_text(encoding="utf-8")
+    (tmp_path / "bundles" / "core" / "resources" / "model_services.yml").write_text(
+        ms_text.replace("cap_assistant", "cap_assistant_renamed"), encoding="utf-8"
+    )
+    ms_dev = REPO / "bundles" / "core" / "resources" / "model_services_dev.yml"
+    if ms_dev.is_file():
+        (tmp_path / "bundles" / "core" / "resources" / "model_services_dev.yml").write_text(
+            ms_dev.read_text(encoding="utf-8"), encoding="utf-8"
+        )
+    repo_errs = cac.validate_repo_env(tmp_path, "dev")
+    assert any("cap_assistant" in e for e in repo_errs)
+
+
+def test_source_drift_pins_v1_through_v5() -> None:
+    import re
+
+    # V1: coding_agent_config.tf update_mask
+    tf_text = (REPO / "infra" / "terraform" / "workspace" / "coding_agent_config.tf").read_text(encoding="utf-8")
+    matches = re.findall(r'update_mask\s*=\s*\[\s*"([^"]+)"\s*\]', tf_text)
+    assert len(matches) == 1
+    tf_fields = frozenset(f.strip() for f in matches[0].split(",") if f.strip())
+    assert cac.CODING_AGENT_UPDATE_MASK_KEYS == tf_fields
+
+    # V2: allowed coding agents
+    assert cac.ALLOWED_CODING_AGENTS == frozenset({"CODING_AGENT_CLAUDE_CODE", "CODING_AGENT_CODEX"})
+
+    # V3: allowed harness config keys
+    assert cac.ALLOWED_HARNESS_CONFIG_KEYS == frozenset({
+        "models",
+        "default_models",
+        "http_headers",
+        "smart_routing",
+        "tracing",
+        "agent_native_settings",
+    })
+
+    # V4: Claude & Codex default_models keys
+    assert cac.CLAUDE_DEFAULT_MODEL_KEYS == frozenset({
+        "default_model",
+        "default_opus_model",
+        "default_sonnet_model",
+        "default_haiku_model",
+    })
+    assert cac.CODEX_DEFAULT_MODEL_KEYS == frozenset({"default_model"})
+
+    # V5: KIT_DEFAULT_MODEL_SERVICES matches bundles/core/resources/model_services.yml minus ADMIN_ONLY_MODEL_SERVICES
+    ms_doc = cac._load_yaml_file(REPO / "bundles" / "core" / "resources" / "model_services.yml")
+    svc_map = ms_doc["resources"]["model_services"]
+    svc_names = frozenset(str(v.get("model_service_id") or k) for k, v in svc_map.items())
+    assert cac.ADMIN_ONLY_MODEL_SERVICES == frozenset({"cap_assistant"})
+    assert cac.KIT_DEFAULT_MODEL_SERVICES == svc_names - cac.ADMIN_ONLY_MODEL_SERVICES
+    # extra_model_services undefined in bundles/core fails
+    assert any("doesn't create" in e for e in _validate(_valid_cfg(), extra_model_services=["not_defined_in_core"]))
+
+
+def test_relaxed_rules_uc_location_optional_default_agent_and_system_ai_smart_defaults() -> None:
+    # (a) unity_catalog_location accepted for both mcp_servers and skills
+    cfg = _valid_cfg()
+    cfg["mcp_servers"] = {"unity_catalog_location": "test_cat.cap_mcp.default"}
+    cfg["skills"] = {"unity_catalog_location": "test_cat.cap_skills.default"}
+    assert _validate(cfg) == []
+
+    # Invalid unity_catalog_location or combining both still refused
+    bad_uc = copy.deepcopy(cfg)
+    bad_uc["mcp_servers"] = {"unity_catalog_location": ""}
+    assert any("unity_catalog_location" in e for e in _validate(bad_uc))
+    bad_both = copy.deepcopy(cfg)
+    bad_both["skills"] = {"names": ["test_cat.cap_skills.release-notes-v2"], "unity_catalog_location": "x.y.z"}
+    assert any("cannot set both" in e for e in _validate(bad_both))
+
+    # (b) smart_defaults tier recommending system.ai.* not in agent's model_services is allowed
+    cfg_sd = _valid_cfg()
+    cfg_sd["smart_defaults"] = {
+        "budget_id": "budget-1",
+        "tiers": [
+            {
+                "spending_percentage": 0.5,
+                "recommended_agent": "CODING_AGENT_CLAUDE_CODE",
+                "recommended_model": "system.ai.databricks-claude-sonnet-4-5",
+            }
+        ],
+    }
+    assert _validate(cfg_sd) == []
+
+    # Non-system.ai unknown org service and cap_assistant still refused in smart_defaults
+    bad_sd_org = copy.deepcopy(cfg_sd)
+    bad_sd_org["smart_defaults"]["tiers"][0]["recommended_model"] = "test_cat.cap_gateway.unknown_svc"
+    assert any("bundles/core" in e for e in _validate(bad_sd_org))
+
+    # (c) default_agent key is optional
+    cfg_no_default = _valid_cfg()
+    del cfg_no_default["default_agent"]
+    assert _validate(cfg_no_default) == []
+
+
+def test_v13_mcp_servers_dashed_name_collision_refused() -> None:
+    cfg = _valid_cfg()
+    cfg["enabled_agents"] = [cfg["enabled_agents"][0]]
+    cfg["mcp_servers"] = {"names": ["a.b.c-d", "a.b.c.d"]}
+    errs = _validate(cfg, codex_requirements_text=None)
+    assert any("collides" in e and "a-b-c-d" in e for e in errs)
+
+
+def test_stdlib_yaml_fallback_emits_warning_and_matches_pyyaml(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import builtins
+    import shutil
+
+    kit_path = REPO / "config" / "dev" / "kit.yaml"
+    pyyaml_kit: Any = None
+    pyyaml_defined: set[str] | None = None
+    if importlib.util.find_spec("yaml") is not None:
+        import yaml
+
+        pyyaml_kit = yaml.safe_load(kit_path.read_text(encoding="utf-8"))
+        pyyaml_defined = cac._collect_defined_model_services(REPO, "dev")
+
+    real_import = builtins.__import__
+
+    def _no_yaml_import(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "yaml":
+            raise ImportError("blocked yaml for stdlib fallback test")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _no_yaml_import)
+    monkeypatch.setattr(shutil, "which", lambda _cmd: None)
+
+    fallback_kit = cac._load_yaml_file(kit_path)
+    captured = capsys.readouterr()
+    assert "minimal stdlib YAML fallback" in captured.err
+    assert isinstance(fallback_kit, dict)
+    if pyyaml_kit is not None:
+        assert fallback_kit == pyyaml_kit
+
+    fallback_defined = cac._collect_defined_model_services(REPO, "dev")
+    assert "cap_assistant" in fallback_defined
+    if pyyaml_defined is not None:
+        assert fallback_defined == pyyaml_defined
+    assert cac.validate_repo_env(REPO, "dev") == []

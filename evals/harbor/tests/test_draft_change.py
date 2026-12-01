@@ -1591,7 +1591,7 @@ def test_edit_inputs_refuses_missing_delete_unchanged_set_noop_add_unique_and_ty
         _run([{"file": "kit.yaml", "op": "set", "path": ["bundles", "evals", "eval_suite"], "value": "./suites/calibrated.yaml"}], "bad-suite")
 
     # Invalid kill-switch service (typo / undefined) -> refused
-    with pytest.raises(ValueError, match="not a defined model service"):
+    with pytest.raises(ValueError, match="kills nothing"):
         _run([{"file": "kill-switch.json", "op": "add_unique", "path": ["killed_model_services"], "value": "typo_svc"}], "ks-typo")
 
     # cap_assistant in extra_model_services -> refused
@@ -1800,7 +1800,7 @@ def test_set_harness_models_refuses_cap_assistant_unknown_ungranted_defaults_cod
             )
 
     # 2. Unknown org service (not in anchored bundles/core/resources/model_services*.yml)
-    with pytest.raises(ValueError, match="not a defined model service"):
+    with pytest.raises(ValueError, match="isn't a model service bundles/core creates"):
         _run(
             {
                 "agent": "CODING_AGENT_CLAUDE_CODE",
@@ -1811,7 +1811,7 @@ def test_set_harness_models_refuses_cap_assistant_unknown_ungranted_defaults_cod
         )
 
     # 3. Wrong catalog
-    with pytest.raises(ValueError, match="not in installed catalog"):
+    with pytest.raises(ValueError, match="isn't in this environment's catalog"):
         _run(
             {
                 "agent": "CODING_AGENT_CLAUDE_CODE",
@@ -1824,7 +1824,7 @@ def test_set_harness_models_refuses_cap_assistant_unknown_ungranted_defaults_cod
     # 4. Defined in bundles/core (coding_opus) but NOT in extra_model_services -> refused
     no_extra_kit = _default_realistic_kit_yaml().replace('extra_model_services: ["coding_opus"]', "extra_model_services: []")
     env_no_extra = _setup_inputs_env(tmp_path / "no_extra", kit_yaml=no_extra_kit)
-    with pytest.raises(ValueError, match="not in granted org services"):
+    with pytest.raises(ValueError, match="gets no EXECUTE grants"):
         _run(
             {
                 "agent": "CODING_AGENT_CLAUDE_CODE",
@@ -1946,13 +1946,39 @@ def _parse_hcl_str_list(tf_text: str, local_name: str) -> frozenset[str]:
     return frozenset(items)
 
 
+def _load_repo_coding_agent_config_module() -> Any:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("test_repo_coding_agent_config", CODING_AGENT_CONFIG_PY_SRC)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def test_coding_agent_update_mask_matches_terraform_drift_check() -> None:
-    """Fix 1 (kills M18): CODING_AGENT_UPDATE_MASK_KEYS stays in exact step with coding_agent_config.tf update_mask."""
+    """Fix 1 (kills M18/V1-V4): ops/cap_kit_ops/coding_agent_config.py constants stay in step with Terraform & schema."""
+    cac = _load_repo_coding_agent_config_module()
     tf_text = CODING_AGENT_CONFIG_TF.read_text(encoding="utf-8")
     matches = re.findall(r'update_mask\s*=\s*\[\s*"([^"]+)"\s*\]', tf_text)
     assert len(matches) == 1, f"expected 1 update_mask declaration in coding_agent_config.tf, found {matches}"
     tf_fields = frozenset(field.strip() for field in matches[0].split(",") if field.strip())
-    assert tf_fields == draft_change.CODING_AGENT_UPDATE_MASK_KEYS
+    assert tf_fields == cac.CODING_AGENT_UPDATE_MASK_KEYS
+    assert cac.ALLOWED_CODING_AGENTS == frozenset({"CODING_AGENT_CLAUDE_CODE", "CODING_AGENT_CODEX"})
+    assert cac.ALLOWED_HARNESS_CONFIG_KEYS == frozenset({
+        "models",
+        "default_models",
+        "http_headers",
+        "smart_routing",
+        "tracing",
+        "agent_native_settings",
+    })
+    assert cac.CLAUDE_DEFAULT_MODEL_KEYS == frozenset({
+        "default_model",
+        "default_opus_model",
+        "default_sonnet_model",
+        "default_haiku_model",
+    })
 
 
 def test_kit_yaml_schema_matches_terraform_kit_tf_and_bundle_vars_drift_check() -> None:
@@ -1989,13 +2015,14 @@ def test_kit_yaml_schema_matches_terraform_kit_tf_and_bundle_vars_drift_check() 
 
 
 def test_kit_default_model_services_matches_model_services_yml() -> None:
-    """Fix 8: KIT_DEFAULT_MODEL_SERVICES equals bundles/core/resources/model_services.yml service names minus cap_assistant."""
+    """Fix 8 (V5): KIT_DEFAULT_MODEL_SERVICES equals bundles/core/resources/model_services.yml service names minus cap_assistant."""
+    cac = _load_repo_coding_agent_config_module()
     doc = yaml.safe_load(MODEL_SERVICES_YML_SRC.read_text(encoding="utf-8"))
     svc_map = doc["resources"]["model_services"]
     service_names = frozenset(str(val.get("model_service_id") or key) for key, val in svc_map.items())
     assert "cap_assistant" in service_names
-    assert draft_change.ADMIN_ONLY_MODEL_SERVICES == frozenset({"cap_assistant"})
-    assert draft_change.KIT_DEFAULT_MODEL_SERVICES == service_names - draft_change.ADMIN_ONLY_MODEL_SERVICES
+    assert cac.ADMIN_ONLY_MODEL_SERVICES == frozenset({"cap_assistant"})
+    assert cac.KIT_DEFAULT_MODEL_SERVICES == service_names - cac.ADMIN_ONLY_MODEL_SERVICES
 
 
 def test_edit_inputs_refuses_anchor_alias_kit_yaml_before_yaml_safe_load(
@@ -2773,3 +2800,189 @@ def test_edit_coding_agent_config_refusals_and_manifest_tampering(tmp_path: Path
                 changes_volume=t_env["changes_volume"],
             )
         assert not (t_env["changes_volume"] / "cac-tampered").exists()
+
+
+def _repack_release_zip_with_cac(
+    releases_volume: Path,
+    old_release: str,
+    new_cac_bytes: bytes | None,
+) -> str:
+    """Repackage the release zip with modified (or removed) `ops/cap_kit_ops/coding_agent_config.py` and recompute MANIFEST."""
+    old_zip = releases_volume / old_release / "cap-kit-test.zip"
+    with zipfile.ZipFile(old_zip, "r") as zin:
+        items = {name: zin.read(name) for name in zin.namelist() if name != "MANIFEST"}
+    if new_cac_bytes is None:
+        items.pop("ops/cap_kit_ops/coding_agent_config.py", None)
+    else:
+        items["ops/cap_kit_ops/coding_agent_config.py"] = new_cac_bytes
+    manifest_lines = [
+        f"100644 {hashlib.sha256(data).hexdigest()} {name}"
+        for name, data in sorted(items.items())
+    ]
+    manifest_bytes = ("\n".join(manifest_lines) + "\n").encode("utf-8")
+    new_release = hashlib.sha256(manifest_bytes).hexdigest()
+    new_dir = releases_volume / new_release
+    new_dir.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(new_dir / "cap-kit-test.zip", "w") as zout:
+        zout.writestr("MANIFEST", manifest_bytes)
+        for name, data in sorted(items.items()):
+            zout.writestr(name, data)
+    return new_release
+
+
+def test_set_harness_models_calls_verified_release_validator_j3(tmp_path: Path) -> None:
+    """J3: _run_set_harness_models delegates validation to verified release's coding_agent_config.validate_coding_agent_config."""
+    env_dirs = _setup_inputs_env(tmp_path)
+    sentinel_src = CODING_AGENT_CONFIG_PY_SRC.read_text(encoding="utf-8") + (
+        "\n_orig_validate = validate_coding_agent_config\n"
+        "def validate_coding_agent_config(*args, **kwargs):\n"
+        "    return ['sentinel-j3-validator-invoked']\n"
+    )
+    new_release = _repack_release_zip_with_cac(
+        env_dirs["releases_volume"], env_dirs["base_release"], sentinel_src.encode("utf-8")
+    )
+    with pytest.raises(ValueError, match="sentinel-j3-validator-invoked"):
+        draft_change.draft_change(
+            action="set_harness_models",
+            env=ENV,
+            change_id="j3-sentinel",
+            base_release=new_release,
+            installed_digest=env_dirs["installed_digest"],
+            edits_json=json.dumps({
+                "agent": "CODING_AGENT_CLAUDE_CODE",
+                "model_services": ["test_cat.cap_gateway.coding_default"],
+                "default_models": {"default_model": "test_cat.cap_gateway.coding_default"},
+            }),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+        )
+
+
+def test_edit_inputs_validates_kill_switch_through_module_j6(tmp_path: Path) -> None:
+    """J6: Job edit_inputs path validates kill-switch.json service names through verified coding_agent_config module."""
+    env_dirs = _setup_inputs_env(tmp_path / "unknown")
+    with pytest.raises(ValueError, match="kills nothing"):
+        draft_change.draft_change(
+            action="edit_inputs",
+            env=ENV,
+            change_id="j6-unknown-ks",
+            base_release=env_dirs["base_release"],
+            installed_digest=env_dirs["installed_digest"],
+            edits_json=json.dumps([
+                {"file": "kill-switch.json", "op": "add_unique", "path": ["killed_model_services"], "value": "bogus_svc"}
+            ]),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+        )
+
+    env_s = _setup_inputs_env(tmp_path / "sentinel")
+    sentinel_src = CODING_AGENT_CONFIG_PY_SRC.read_text(encoding="utf-8") + (
+        "\ndef validate_kill_switch_services(*args, **kwargs):\n"
+        "    return ['sentinel-j6-kill-switch-invoked']\n"
+    )
+    new_release = _repack_release_zip_with_cac(
+        env_s["releases_volume"], env_s["base_release"], sentinel_src.encode("utf-8")
+    )
+    with pytest.raises(ValueError, match="sentinel-j6-kill-switch-invoked"):
+        draft_change.draft_change(
+            action="edit_inputs",
+            env=ENV,
+            change_id="j6-sentinel-ks",
+            base_release=new_release,
+            installed_digest=env_s["installed_digest"],
+            edits_json=json.dumps([
+                {"file": "kill-switch.json", "op": "add_unique", "path": ["killed_model_services"], "value": "coding_fast"}
+            ]),
+            releases_volume=env_s["releases_volume"],
+            inputs_volume=env_s["inputs_volume"],
+            changes_volume=env_s["changes_volume"],
+        )
+
+
+def test_edit_coding_agent_config_validates_skills_against_inputs_and_manifest_j7(tmp_path: Path) -> None:
+    """J7: Job path validates skills.names against skills in edited/applied inputs tree + release MANIFEST."""
+    env_dirs = _setup_cac_env(
+        tmp_path,
+        input_skills=["skills/local-helper/v1/local-helper/SKILL.md"],
+    )
+
+    res = draft_change.draft_change(
+        action="edit_coding_agent_config",
+        env=ENV,
+        change_id="j7-local-skill",
+        base_release=env_dirs["base_release"],
+        installed_digest=env_dirs["installed_digest"],
+        edits_json=json.dumps({
+            "ops": [{"op": "add_skill", "name": "test_cat.cap_skills.local-helper-v1"}]
+        }),
+        releases_volume=env_dirs["releases_volume"],
+        inputs_volume=env_dirs["inputs_volume"],
+        changes_volume=env_dirs["changes_volume"],
+    )
+    assert res["id"] == "j7-local-skill"
+
+    # Skill missing from both applied inputs tree and release MANIFEST is refused.
+    with pytest.raises(ValueError, match="SKILL.md"):
+        draft_change.draft_change(
+            action="edit_coding_agent_config",
+            env=ENV,
+            change_id="j7-missing-skill",
+            base_release=env_dirs["base_release"],
+            installed_digest=env_dirs["installed_digest"],
+            edits_json=json.dumps({
+                "ops": [{"op": "add_skill", "name": "test_cat.cap_skills.absent-skill-v1"}]
+            }),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+        )
+
+
+def test_adopt_and_promote_baseline_succeed_without_coding_agent_config_in_manifest(tmp_path: Path) -> None:
+    """Action-scoped extraction: adopt and promote_baseline succeed when MANIFEST omits coding_agent_config.py."""
+    env_dirs = _setup_env(tmp_path)
+    old_release = _repack_release_zip_with_cac(env_dirs["releases_volume"], env_dirs["base_release"], None)
+
+    adopt_res = draft_change.draft_change(
+        action="adopt",
+        env=ENV,
+        change_id="adopt-no-cac",
+        base_release=old_release,
+        installed_digest=env_dirs["installed_digest"],
+        releases_volume=env_dirs["releases_volume"],
+        inputs_volume=env_dirs["inputs_volume"],
+        changes_volume=env_dirs["changes_volume"],
+        sessions_volume=env_dirs["sessions_volume"],
+        primary_example_id="ex-1",
+        gen_id="gen-1",
+        task_repo="custom",
+        task_slug="sample-task-no-cac",
+        suite_name="own-work",
+        work_type="bugfix",
+        margin="0.10",
+        note="Adopt without coding_agent_config.py",
+    )
+    assert adopt_res["action"] == "adopt"
+
+    def _clean_validator(_run_ids: set[str]) -> None:
+        return None
+
+    promote_res = draft_change.draft_change(
+        action="promote_baseline",
+        env=ENV,
+        change_id="promote-no-cac",
+        base_release=old_release,
+        installed_digest=env_dirs["installed_digest"],
+        releases_volume=env_dirs["releases_volume"],
+        inputs_volume=env_dirs["inputs_volume"],
+        changes_volume=env_dirs["changes_volume"],
+        run_id="job-12345",
+        accepted_on="2026-11-30",
+        reason="Passed all gates",
+        by="admin@example.com",
+        note="Promote without coding_agent_config.py",
+        baseline_validator=_clean_validator,
+    )
+    assert promote_res["action"] == "promote_baseline"

@@ -3,6 +3,9 @@
 Stdlib-only, Python 3.10+ compatible. Used by:
 - `.github/workflows/config-check.yml` (via `python3 ops/cap_kit_ops/coding_agent_config.py --repo . --env <env>`)
 - `evals/harbor/cap_harbor/draft_change.py` (loaded from the MANIFEST-verified installed release zip)
+
+Note: `policies/codex/standard/requirements.toml` MCP identity checks apply only when
+`CODING_AGENT_CODEX` is enabled (a deliberate relaxation vs the old unconditional grep).
 """
 
 from __future__ import annotations
@@ -232,6 +235,30 @@ def _normalize_available_skills(
     return pairs, paths
 
 
+def validate_kill_switch_services(
+    kill_switch_services: Iterable[str],
+    *,
+    env: str,
+    extra_model_services: Iterable[str],
+    defined_model_services: Iterable[str],
+) -> list[str]:
+    """Validate `kill-switch.json` service names against `bundles/core` and granted services."""
+    errors: list[str] = []
+    extra_set = {str(s) for s in extra_model_services}
+    defined_set = {str(s) for s in defined_model_services}
+    killable = set(KIT_DEFAULT_MODEL_SERVICES) | extra_set | ADMIN_ONLY_MODEL_SERVICES
+    for short in kill_switch_services:
+        if short not in killable:
+            errors.append(
+                f"{env}: the kill switch lists {short!r}, which isn't one of this environment's org services, so it kills nothing"
+            )
+        elif short not in defined_set:
+            errors.append(
+                f"{env}: the kill switch lists {short!r}, which is not a defined model service in bundles/core for target {env}"
+            )
+    return errors
+
+
 def validate_coding_agent_config(
     cfg: Any,
     *,
@@ -258,6 +285,13 @@ def validate_coding_agent_config(
     defined_set = {str(s) for s in defined_model_services}
     granted_services = set(KIT_DEFAULT_MODEL_SERVICES) | extra_set
 
+    # Check admin-only services (e.g. cap_assistant) are still created by bundles/core for this target.
+    for admin_svc in sorted(ADMIN_ONLY_MODEL_SERVICES):
+        if admin_svc not in defined_set:
+            errors.append(
+                f"{env}: {admin_svc!r} isn't a model service bundles/core creates for target {env}"
+            )
+
     # Check extra_model_services against defined_model_services.
     for short in sorted(extra_set):
         if short not in defined_set:
@@ -267,12 +301,14 @@ def validate_coding_agent_config(
 
     # Check kill-switch services if provided (cap_assistant is allowed in kill-switch.json).
     if kill_switch_services is not None:
-        killable = granted_services | ADMIN_ONLY_MODEL_SERVICES
-        for short in kill_switch_services:
-            if short not in killable:
-                errors.append(
-                    f"{env}: the kill switch lists {short!r}, which isn't one of this environment's org services, so it kills nothing"
-                )
+        errors.extend(
+            validate_kill_switch_services(
+                kill_switch_services,
+                env=env,
+                extra_model_services=extra_set,
+                defined_model_services=defined_set,
+            )
+        )
 
     # Validate enabled_agents.
     enabled_agents_raw = cfg.get("enabled_agents")
@@ -433,12 +469,13 @@ def validate_coding_agent_config(
                             f"exceeds {MAX_AGENT_NATIVE_SETTINGS_BYTES} bytes"
                         )
 
-    # Validate default_agent.
-    default_agent = cfg.get("default_agent")
-    if not isinstance(default_agent, str) or default_agent not in ALLOWED_CODING_AGENTS:
-        errors.append(f"{env}: default_agent {default_agent!r} must be one of {sorted(ALLOWED_CODING_AGENTS)}")
-    elif default_agent not in enabled_agent_names:
-        errors.append(f"{env}: default_agent {default_agent!r} must appear in enabled_agents")
+    # Validate default_agent (optional; if present, must be allowed and enabled).
+    if "default_agent" in cfg:
+        default_agent = cfg.get("default_agent")
+        if not isinstance(default_agent, str) or default_agent not in ALLOWED_CODING_AGENTS:
+            errors.append(f"{env}: default_agent {default_agent!r} must be one of {sorted(ALLOWED_CODING_AGENTS)}")
+        elif default_agent not in enabled_agent_names:
+            errors.append(f"{env}: default_agent {default_agent!r} must appear in enabled_agents")
 
     # Validate mcp_servers.
     if "mcp_servers" in cfg:
@@ -446,43 +483,55 @@ def validate_coding_agent_config(
         if not isinstance(mcp, dict):
             errors.append(f"{env}: mcp_servers must be a JSON object")
         else:
-            if extra_mcp_keys := sorted(set(mcp.keys()) - {"names"}):
+            if extra_mcp_keys := sorted(set(mcp.keys()) - {"names", "unity_catalog_location"}):
                 errors.append(f"{env}: mcp_servers has unknown keys: {', '.join(extra_mcp_keys)}")
-            names = mcp.get("names")
-            if not isinstance(names, list):
-                errors.append(f"{env}: mcp_servers.names must be a list")
+            if "unity_catalog_location" in mcp:
+                if "names" in mcp:
+                    errors.append(f"{env}: mcp_servers cannot set both 'names' and 'unity_catalog_location'")
+                uc_loc = mcp.get("unity_catalog_location")
+                if not isinstance(uc_loc, str) or not uc_loc.strip() or _has_control_chars(uc_loc):
+                    errors.append(f"{env}: mcp_servers.unity_catalog_location must be a non-empty plain string")
             else:
-                seen_fqns: set[str] = set()
-                seen_dashed: dict[str, str] = {}
-                req_lines = (
-                    {line.strip() for line in codex_requirements_text.splitlines()}
-                    if codex_requirements_text is not None
-                    else None
-                )
-                for idx, fqn in enumerate(names):
-                    if not isinstance(fqn, str) or not MCP_SERVER_FQN_RE.fullmatch(fqn):
-                        errors.append(
-                            f"{env}: mcp_servers.names[{idx}] ({fqn!r}) must be <catalog>.<schema>.<name>"
-                        )
-                        continue
-                    if fqn in seen_fqns:
-                        errors.append(f"{env}: mcp_servers.names has duplicate entry {fqn!r}")
-                        continue
-                    seen_fqns.add(fqn)
-                    dashed = fqn.replace(".", "-")
-                    if dashed in seen_dashed:
-                        errors.append(
-                            f"{env}: mcp_servers.names {fqn!r} collides with {seen_dashed[dashed]!r} "
-                            f"once dots become dashes ({dashed!r})"
-                        )
-                    else:
-                        seen_dashed[dashed] = fqn
-                    if req_lines is not None and "CODING_AGENT_CODEX" in enabled_agent_names:
-                        header = f"[mcp_servers.{dashed}.identity]"
-                        if header not in req_lines:
+                names = mcp.get("names")
+                if not isinstance(names, list):
+                    errors.append(f"{env}: mcp_servers.names must be a list")
+                else:
+                    seen_fqns: set[str] = set()
+                    seen_dashed: dict[str, str] = {}
+                    req_lines = (
+                        {line.strip() for line in codex_requirements_text.splitlines()}
+                        if codex_requirements_text is not None
+                        else None
+                    )
+                    for idx, fqn in enumerate(names):
+                        if not isinstance(fqn, str):
                             errors.append(
-                                f"{env}: MCP server {fqn} is missing {header} in policies/codex/standard/requirements.toml"
+                                f"{env}: mcp_servers.names[{idx}] ({fqn!r}) must be <catalog>.<schema>.<name>"
                             )
+                            continue
+                        if fqn in seen_fqns:
+                            errors.append(f"{env}: mcp_servers.names has duplicate entry {fqn!r}")
+                            continue
+                        seen_fqns.add(fqn)
+                        dashed = fqn.replace(".", "-")
+                        if dashed in seen_dashed:
+                            errors.append(
+                                f"{env}: mcp_servers.names {fqn!r} collides with {seen_dashed[dashed]!r} "
+                                f"once dots become dashes ({dashed!r})"
+                            )
+                        else:
+                            seen_dashed[dashed] = fqn
+                        if not MCP_SERVER_FQN_RE.fullmatch(fqn):
+                            errors.append(
+                                f"{env}: mcp_servers.names[{idx}] ({fqn!r}) must be <catalog>.<schema>.<name>"
+                            )
+                            continue
+                        if req_lines is not None and "CODING_AGENT_CODEX" in enabled_agent_names:
+                            header = f"[mcp_servers.{dashed}.identity]"
+                            if header not in req_lines:
+                                errors.append(
+                                    f"{env}: MCP server {fqn} is missing {header} in policies/codex/standard/requirements.toml"
+                                )
 
     # Validate skills.
     if "skills" in cfg:
@@ -490,35 +539,42 @@ def validate_coding_agent_config(
         if not isinstance(skills_obj, dict):
             errors.append(f"{env}: skills must be a JSON object")
         else:
-            if extra_skill_keys := sorted(set(skills_obj.keys()) - {"names"}):
+            if extra_skill_keys := sorted(set(skills_obj.keys()) - {"names", "unity_catalog_location"}):
                 errors.append(f"{env}: skills has unknown keys: {', '.join(extra_skill_keys)}")
-            snames = skills_obj.get("names")
-            if not isinstance(snames, list):
-                errors.append(f"{env}: skills.names must be a list")
+            if "unity_catalog_location" in skills_obj:
+                if "names" in skills_obj:
+                    errors.append(f"{env}: skills cannot set both 'names' and 'unity_catalog_location'")
+                uc_loc = skills_obj.get("unity_catalog_location")
+                if not isinstance(uc_loc, str) or not uc_loc.strip() or _has_control_chars(uc_loc):
+                    errors.append(f"{env}: skills.unity_catalog_location must be a non-empty plain string")
             else:
-                avail = _normalize_available_skills(available_skills)
-                seen_skills: set[str] = set()
-                for idx, fqn in enumerate(snames):
-                    if not isinstance(fqn, str):
-                        errors.append(f"{env}: skills.names[{idx}] must be a string")
-                        continue
-                    m = SKILL_FQN_RE.fullmatch(fqn)
-                    if not m:
-                        errors.append(
-                            f"{env}: skill {fqn!r} isn't named <catalog>.<schema>.<name>-v<N> (skills/README.md)"
-                        )
-                        continue
-                    if fqn in seen_skills:
-                        errors.append(f"{env}: skills.names has duplicate entry {fqn!r}")
-                        continue
-                    seen_skills.add(fqn)
-                    if avail is not None:
-                        avail_pairs, avail_paths = avail
-                        skill_name, ver_str = m.group(1), m.group(2)
-                        ver_int = int(ver_str)
-                        expected_rel = f"skills/{skill_name}/v{ver_int}/{skill_name}/SKILL.md"
-                        if (skill_name, ver_int) not in avail_pairs and expected_rel not in avail_paths:
-                            errors.append(f"{env}: skill {fqn} has no {expected_rel}")
+                snames = skills_obj.get("names")
+                if not isinstance(snames, list):
+                    errors.append(f"{env}: skills.names must be a list")
+                else:
+                    avail = _normalize_available_skills(available_skills)
+                    seen_skills: set[str] = set()
+                    for idx, fqn in enumerate(snames):
+                        if not isinstance(fqn, str):
+                            errors.append(f"{env}: skills.names[{idx}] must be a string")
+                            continue
+                        m = SKILL_FQN_RE.fullmatch(fqn)
+                        if not m:
+                            errors.append(
+                                f"{env}: skill {fqn!r} isn't named <catalog>.<schema>.<name>-v<N> (skills/README.md)"
+                            )
+                            continue
+                        if fqn in seen_skills:
+                            errors.append(f"{env}: skills.names has duplicate entry {fqn!r}")
+                            continue
+                        seen_skills.add(fqn)
+                        if avail is not None:
+                            avail_pairs, avail_paths = avail
+                            skill_name, ver_str = m.group(1), m.group(2)
+                            ver_int = int(ver_str)
+                            expected_rel = f"skills/{skill_name}/v{ver_int}/{skill_name}/SKILL.md"
+                            if (skill_name, ver_int) not in avail_pairs and expected_rel not in avail_paths:
+                                errors.append(f"{env}: skill {fqn} has no {expected_rel}")
 
     # Validate smart_defaults.
     if "smart_defaults" in cfg:
@@ -577,6 +633,7 @@ def validate_coding_agent_config(
                         and rec_agent in agent_static_models
                         and agent_static_models[rec_agent] is not None
                         and isinstance(rec_model, str)
+                        and not rec_model.startswith("system.ai.")
                         and rec_model not in agent_static_models[rec_agent]  # type: ignore[operator]
                     ):
                         errors.append(
@@ -606,6 +663,10 @@ def _load_yaml_file(path: Path) -> Any:
             return json.loads(proc.stdout)
 
     # Minimal stdlib fallback for plain kit.yaml / bundles/core YAML when neither PyYAML nor yq is installed.
+    print(
+        f"warning: PyYAML and yq unavailable; using minimal stdlib YAML fallback for {path}",
+        file=sys.stderr,
+    )
     return _minimal_yaml_parse(path.read_text(encoding="utf-8"))
 
 
