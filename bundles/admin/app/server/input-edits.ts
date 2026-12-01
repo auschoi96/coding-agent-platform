@@ -301,7 +301,7 @@ export class InputEditError extends Error {
 
 // ---- Character & type helpers ----
 
-const FORBIDDEN_UNICODE_CHAR_RE = /[\p{Cf}\p{Co}]/u;
+const FORBIDDEN_UNICODE_CHAR_RE = /[\p{Cc}\p{Cf}\p{Co}]/u;
 
 function findForbiddenUnicodeChar(value: string): string | null {
   for (const ch of value) {
@@ -309,8 +309,7 @@ function findForbiddenUnicodeChar(value: string): string | null {
     if (cp === undefined) continue;
     if (
       cp <= 0x1f ||
-      cp === 0x7f ||
-      cp === 0x85 ||
+      (cp >= 0x7f && cp <= 0x9f) ||
       cp === 0x2028 ||
       cp === 0x2029 ||
       (cp >= 0xe0000 && cp <= 0xe007f) ||
@@ -2618,11 +2617,57 @@ function findEnabledAgentIdx(cfg: Record<string, unknown>, agent: string): numbe
   return matches.length === 1 ? matches[0] : null;
 }
 
+function collectDirectSystemAiEntries(cfg: Record<string, unknown> | undefined): Set<string> {
+  const found = new Set<string>();
+  if (!cfg) return found;
+  const enabled = Array.isArray(cfg.enabled_agents) ? cfg.enabled_agents : [];
+  for (const entry of enabled) {
+    if (!isPlainObject(entry)) continue;
+    const agent = typeof entry.agent === 'string' && entry.agent ? entry.agent : '<unknown>';
+    const ec = entry.config;
+    if (!isPlainObject(ec)) continue;
+    const modelsObj = isPlainObject(ec.models) ? ec.models : null;
+    if (modelsObj && Array.isArray(modelsObj.model_services)) {
+      for (const m of modelsObj.model_services) {
+        if (typeof m === 'string' && m.trim().startsWith('system.ai.')) {
+          found.add(`agent:${agent}:model_services|${m.trim()}`);
+        }
+      }
+    }
+    const defaults = isPlainObject(ec.default_models) ? ec.default_models : null;
+    if (defaults) {
+      for (const [dk, dv] of Object.entries(defaults)) {
+        if (typeof dv === 'string' && dv.trim().startsWith('system.ai.')) {
+          found.add(`agent:${agent}:default_models:${dk}|${dv.trim()}`);
+        }
+      }
+    }
+  }
+  if (isPlainObject(cfg.smart_defaults) && Array.isArray(cfg.smart_defaults.tiers)) {
+    for (const tier of cfg.smart_defaults.tiers) {
+      if (!isPlainObject(tier)) continue;
+      const recAgent =
+        typeof tier.recommended_agent === 'string' && tier.recommended_agent ? tier.recommended_agent : '<unknown>';
+      const recModel = tier.recommended_model;
+      if (typeof recModel === 'string' && recModel.trim().startsWith('system.ai.')) {
+        found.add(`smart_defaults:${recAgent}:recommended_model|${recModel.trim()}`);
+      }
+    }
+  }
+  return found;
+}
+
 function validateResultingCodingAgentConfig(
   cfg: Record<string, unknown>,
   catalog: string,
-  grantedServices: ReadonlySet<string>
+  grantedServices: ReadonlySet<string>,
+  oldCfg?: Record<string, unknown>,
+  extraAllowedSystemAiSlots?: ReadonlySet<string>
 ): void {
+  const allowedSystemAi = collectDirectSystemAiEntries(oldCfg);
+  if (extraAllowedSystemAiSlots) {
+    for (const slot of extraAllowedSystemAiSlots) allowedSystemAi.add(slot);
+  }
   const badTop = Object.keys(cfg)
     .filter((k) => !CODING_AGENT_UPDATE_MASK_KEYS.has(k))
     .sort();
@@ -2679,12 +2724,14 @@ function validateResultingCodingAgentConfig(
         const seenMs = new Set<string>();
         for (let mIdx = 0; mIdx < ms.length; mIdx++) {
           const m: unknown = ms[mIdx];
+          const allowExistingMs =
+            typeof m === 'string' && allowedSystemAi.has(`agent:${agent}:model_services|${m.trim()}`);
           validateCodingAgentModelRef(
             m,
             `${where}.config.models.model_services[${mIdx}]`,
             catalog,
             grantedServices,
-            true
+            allowExistingMs
           );
           if (typeof m === 'string') {
             if (seenMs.has(m)) {
@@ -2710,7 +2757,15 @@ function validateResultingCodingAgentConfig(
             `${where}.config.default_models has invalid key ${JSON.stringify(k)} for ${agent} (allowed: ${[...allowedDmKeys].sort().join(', ')})`
           );
         }
-        validateCodingAgentModelRef(v, `${where}.config.default_models.${k}`, catalog, grantedServices, true);
+        const allowExistingDm =
+          typeof v === 'string' && allowedSystemAi.has(`agent:${agent}:default_models:${k}|${v.trim()}`);
+        validateCodingAgentModelRef(
+          v,
+          `${where}.config.default_models.${k}`,
+          catalog,
+          grantedServices,
+          allowExistingDm
+        );
         if (staticModelsSet !== null && typeof v === 'string' && !staticModelsSet.has(v)) {
           throw new InputEditError(
             `${where}.config.default_models.${k} (${JSON.stringify(v)}) is not in ${agent}'s model_services`
@@ -2947,7 +3002,10 @@ function validateResultingCodingAgentConfig(
         throw new InputEditError(`${twhere}.recommended_agent ${JSON.stringify(recAgent)} is not in enabled_agents`);
       }
       const recModel = tier.recommended_model;
-      validateCodingAgentModelRef(recModel, `${twhere}.recommended_model`, catalog, grantedServices, true);
+      const allowExistingSd =
+        typeof recModel === 'string' &&
+        allowedSystemAi.has(`smart_defaults:${recAgent}:recommended_model|${recModel.trim()}`);
+      validateCodingAgentModelRef(recModel, `${twhere}.recommended_model`, catalog, grantedServices, allowExistingSd);
       const staticModels = agentStaticModels.get(recAgent);
       const baseRecModel = typeof recModel === 'string' && recModel.endsWith('[1m]') ? recModel.slice(0, -4) : recModel;
       if (
@@ -3236,7 +3294,7 @@ export function applyEditCodingAgentConfigAndDiff(
     }
   }
 
-  validateResultingCodingAgentConfig(newCfg, catalog, grantedServices);
+  validateResultingCodingAgentConfig(newCfg, catalog, grantedServices, oldCfg);
 
   if (strictEqual(oldCfg, newCfg) || diffLines.length === 0) {
     throw new InputEditError(
