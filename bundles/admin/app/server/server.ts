@@ -17,6 +17,7 @@ import { registerChanges } from './changes';
 import { registerWorkspaceStatus } from './install-record';
 import { registerBenchmarks } from './benchmarks';
 import { registerDraftRoutes } from './draft';
+import { registerViewerReadiness } from './viewer-readiness';
 import { DraftConfirmStore } from './assistant/draft-confirm';
 import { registerAssistantRoutes } from './assistant/routes';
 import { registerGettingStarted } from './getting-started';
@@ -117,6 +118,7 @@ createApp({
       registerWorkspaceStatus(app, asUser, { ...env, warehouse }); // Clean Room 4a: workspace-mode deploy visibility
       registerBenchmarks(app, asUser, { ...env, warehouse }); // S6b: benchmark wizard
       registerDraftRoutes(app, asUser, { ...env, warehouse }, { draftConfirmStore }); // Option A + L1c: cap-draft-change
+      registerViewerReadiness(app, asUser, { ...env, warehouse }, { spApiCall: (_m, path, query) => get(path, query) }); // Ext 3: read-only viewer readiness check
       registerAssistantRoutes(app, asUser, { ...env, warehouse }, { draftConfirmStore, spGet: get }); // M17 Phase 2: In-App Kit Assistant
       registerGettingStarted(app, asUser, { ...env, warehouse }); // M2: First-Time Experience checklist
     });
