@@ -116,10 +116,19 @@ class Permissions:
         self.schema_pages = [[{"principal": "admin@example.invalid", "privileges": [
             {"privilege": "ALL_PRIVILEGES", "inherited_from_type": "CATALOG", "inherited_from_name": "c"}]}]]
         self.schema_reads: list[tuple[str, dict]] = []
+        # The Statement API record_ci_runs writes cap_obs.ci_runs through (II-7): each body kept in `statements`, apart from `calls`; the
+        # reply is a dict, or an exception to raise. Never a real table: nothing here reaches a workspace.
+        self.statements: list[dict] = []
+        self.statement_reply: dict | Exception = {"status": {"state": "SUCCEEDED"}}
 
     def do(self, method, path, query=None, body=None):
         if path.startswith("/api/2.2/jobs/") or path.startswith("/api/2.0/permissions/jobs/"):
             return self.jobs.do(method, path, query, body)
+        if method == "POST" and path == "/api/2.0/sql/statements":
+            self.statements.append(body)
+            if isinstance(self.statement_reply, Exception):
+                raise self.statement_reply
+            return self.statement_reply
         if method == "GET" and path.startswith("/api/2.1/unity-catalog/tables/") and path.endswith(".cap_obs.change_approvals_v1"):
             from databricks.sdk.errors import NotFound
 
@@ -2408,3 +2417,165 @@ def test_a_failed_read_after_a_removal_is_reported_and_the_removal_stands(kit, t
     out = capsys.readouterr().out
     step = next(json.loads(line) for line in out.splitlines() if line.startswith('{"step": "queued_after"'))
     assert refused is None and rc == 0 and step["ok"] is False and "(ValueError)" in step["reason"] and "isn't JSON" not in out
+
+
+# ---- II-7: the run's rows in cap_obs.ci_runs, for the command center's Latest deploys card ----
+
+STAGE_NAMES = ["core", "admin", "terraform", "telemetry", "evals"]
+CI_CORE = {"resources.schemas.s": "create", "resources.jobs.j": "create", "resources.volumes.v": "skip"}
+CI_TELEMETRY = {"resources.dashboards.t0": "create", "resources.alerts.freshness": "create"}
+CI_EVALS = {"resources.jobs.cap_harbor_regression": "create", "resources.dashboards.evals": "create", "resources.jobs.x": "create"}
+
+
+def skipped(plan):
+    return bundle_plan_json({k: "skip" for k in plan})
+
+
+def ci_runner(kit, warehouse="wh1", telemetry=None, **kw):
+    """A bootstrap of every stage with something to create in each (2 in core, 2 in admin, Terraform's 3, 2 in telemetry, 3 in evals),
+    and a kit warehouse in the values: the rows need one. `telemetry` replaces telemetry's plans."""
+    v = admin_values(kit["commit"])
+    if warehouse:
+        v["warehouse"] = warehouse
+    plans = {"core": [bundle_plan_json(CI_CORE), skipped(CI_CORE)], "admin": [bundle_plan_json(ADMIN), skipped(ADMIN)],
+             "telemetry": telemetry or [bundle_plan_json(CI_TELEMETRY), skipped(CI_TELEMETRY)],
+             "evals": [bundle_plan_json(CI_EVALS), skipped(CI_EVALS)]}
+    kw = {"shows": [FIRST], "tf_plans": [2, 0], **kw}
+    return Runner(v, plans=plans, **kw)
+
+
+def ci_rows(client) -> list[tuple]:
+    """The rows the run's one statement wrote: (stage, conclusion, add, change, delete), in order."""
+    if not client.api_client.statements:
+        return []
+    [body] = client.api_client.statements
+    p = {x["name"]: x["value"] for x in body["parameters"]}
+    return [(p[f"job{n}"], p[f"con{n}"], p[f"add{n}"], p[f"change{n}"], p[f"del{n}"]) for n in range(sum(k.startswith("job") for k in p))]
+
+
+def ci_shared(client) -> dict:
+    [body] = client.api_client.statements
+    return {x["name"]: x["value"] for x in body["parameters"] if x["name"] in ("tbl", "run", "ref", "sha", "url")}
+
+
+def test_a_bootstrap_writes_one_row_per_stage_in_one_statement_with_each_stages_plan_counts(kit, tools, tmp_path, capsys):
+    rc, _, client = deploy_run(kit, tools, "--mode", "bootstrap", runner=ci_runner(kit), work_root=tmp_path)
+
+    assert rc == 0
+    assert ci_rows(client) == [("core", "success", "2", "0", "0"), ("admin", "success", "2", "0", "0"), ("terraform", "success", "3", "0", "0"),
+                               ("telemetry", "success", "2", "0", "0"), ("evals", "success", "3", "0", "0")]
+    assert ci_shared(client) == {"tbl": "`c`.cap_obs.ci_runs", "run": str(RUN), "ref": f"release {kit['anchor'][:12]}", "sha": kit["commit"],
+                                 "url": f"{HOST}/jobs/{JOB}/runs/{RUN}"}
+    [body] = client.api_client.statements
+    assert body["warehouse_id"] == "wh1" and {x["type"] for x in body["parameters"]} == {"STRING"}
+    assert body["statement"].startswith(
+        "INSERT INTO IDENTIFIER(:tbl) (recorded_at, workflow, job, run_id, run_attempt, event, ref, commit_sha, conclusion, plan_add, "
+        "plan_change, plan_delete, url) SELECT current_timestamp(), 'cap-deploy', :job0, :run, 1, 'workflow_dispatch', :ref, :sha, :con0, ")
+    assert body["statement"].count("UNION ALL") == 4 and len(client.api_client.statements) == 1
+    [said] = steps(capsys.readouterr().out, "ci_run")
+    assert said["ok"] is True and said["written"] is True and said["rows"] == 5 and said["stages"] == STAGE_NAMES
+
+
+@pytest.mark.parametrize("counts, numbers", [
+    ({"create": 2, "skip": 5}, (2, 0, 0)),
+    ({"update": 1, "update_id": 1, "resize": 1}, (0, 3, 0)),
+    ({"delete": 2}, (0, 0, 2)),
+    ({"recreate": 1}, (1, 0, 1)),  # a bundle's recreate and Terraform's replace are each an add and a delete
+    ({"replace": 2, "read": 4}, (2, 0, 2)),
+    ({"forget": 1, "forget_and_create": 1}, (1, 0, 0)),  # a forget is neither
+    ({}, (0, 0, 0)),
+])
+def test_plan_actions_are_counted_as_terraforms_summary_counts_them(kit, counts, numbers):
+    assert kit["deploy"].plan_numbers(counts) == dict(zip(("add", "change", "delete"), numbers))
+
+
+def test_a_stage_that_refuses_is_a_failure_row_and_the_stages_after_it_have_none(kit, tools, tmp_path):
+    runner = ci_runner(kit, telemetry=[bundle_plan_json({"resources.dashboards.t0": "update"})])  # a bootstrap only creates: a refusal
+    client = Client()
+    with pytest.raises(SystemExit):
+        deploy_run(kit, tools, "--mode", "bootstrap", runner=runner, client=client, work_root=tmp_path)
+
+    assert ci_rows(client) == [("core", "success", "2", "0", "0"), ("admin", "success", "2", "0", "0"), ("terraform", "success", "3", "0", "0"),
+                               ("telemetry", "failure", "0", "1", "0")]  # its plan's one update, read before the refusal; evals never started
+
+
+def test_a_stage_that_fails_is_a_failure_row_with_the_counts_its_plan_showed(kit, tools, tmp_path):
+    again = bundle_plan_json(CI_TELEMETRY)  # the re-plan still has creates: the stage fails
+    rc, _, client = deploy_run(kit, tools, "--mode", "bootstrap", runner=ci_runner(kit, telemetry=[again, again]), work_root=tmp_path)
+
+    assert rc == 1
+    assert ci_rows(client)[-1] == ("telemetry", "failure", "2", "0", "0") and [r[0] for r in ci_rows(client)] == STAGE_NAMES[:4]
+
+
+@pytest.mark.parametrize("runner_kw, why", [({"fail": ("core", "validate")}, "core failed, before Terraform's stage"),
+                                            ({"tf_plan_rc": 1, "tf_plans": None, "shows": None}, "Terraform's stage failed")])
+def test_a_bootstrap_whose_terraform_stage_didnt_end_well_writes_nothing(kit, tools, tmp_path, capsys, runner_kw, why):
+    rc, _, client = deploy_run(kit, tools, "--mode", "bootstrap", runner=ci_runner(kit, **runner_kw), work_root=tmp_path)
+
+    assert rc == 1, why
+    assert client.api_client.statements == []  # cap_obs.ci_runs is Terraform's table: there's none to write yet
+    [said] = steps(capsys.readouterr().out, "ci_run")
+    assert said["ok"] is True and said["written"] is False and "Terraform" in said["reason"]
+
+
+def test_a_row_holds_the_stage_and_its_conclusion_never_error_text_a_token_or_a_parameter(kit, tools, tmp_path):
+    runner = ci_runner(kit, fail=("telemetry", "plan"), stderr="LEAKED-ERROR-TEXT")  # the CLI fails, printing a token and a message
+    client = Client()
+    rc, _, client = deploy_run(kit, tools, "--mode", "bootstrap", runner=runner, client=client, work_root=tmp_path)
+
+    assert rc == 1 and ci_rows(client)[-1][:2] == ("telemetry", "failure")
+    [body] = client.api_client.statements
+    sent = json.dumps(body)
+    assert "LEAKED-ERROR-TEXT" not in sent and "Bearer" not in sent and "something broke" not in sent
+    assert not any(token in sent for token in [*client.minted, *runner.credentials])
+    values_ = {x["name"]: x["value"] for x in body["parameters"]}
+    allowed = {f"job{n}" for n in range(4)} | {f"con{n}" for n in range(4)} | {f"{k}{n}" for k in ("add", "change", "del") for n in range(4)}
+    assert set(values_) == allowed | {"tbl", "run", "ref", "sha", "url"}  # nothing else, the Job's parameters included
+    assert {v for k, v in values_.items() if k.startswith(("job", "con"))} <= {*STAGE_NAMES, "success", "failure"}
+    assert all(re.fullmatch(r"\d*", v) for k, v in values_.items() if k.startswith(("add", "change", "del")))
+
+
+def test_a_write_that_doesnt_land_is_a_warning_and_the_runs_result_stands(kit, tools, tmp_path, capsys):
+    client = Client()
+    client.api_client.statement_reply = ValueError("a response body with LEAKED-BODY-TEXT")
+    rc, _, _ = deploy_run(kit, tools, "--mode", "bootstrap", runner=ci_runner(kit), client=client, work_root=tmp_path)
+
+    out = capsys.readouterr().out
+    assert rc == 0 and steps(out, "done")[-1]["ok"] is True
+    [said] = steps(out, "ci_run")
+    assert said["ok"] is True and said["written"] is False and "(ValueError)" in said["warning"]  # ok: the notebook grades ok:false as FIX
+    assert "LEAKED-BODY-TEXT" not in out
+
+
+def test_a_statement_that_ends_failed_names_its_state_only(kit, tools, tmp_path, capsys):
+    client = Client()
+    client.api_client.statement_reply = {"status": {"state": "FAILED", "error": {"message": "LEAKED-STATEMENT-TEXT"}}}
+    rc, _, _ = deploy_run(kit, tools, "--mode", "bootstrap", runner=ci_runner(kit), client=client, work_root=tmp_path)
+
+    out = capsys.readouterr().out
+    [said] = steps(out, "ci_run")
+    assert rc == 0 and said["written"] is False and "ended FAILED" in said["warning"] and "LEAKED-STATEMENT-TEXT" not in out
+
+
+def test_without_a_kit_warehouse_the_rows_are_skipped_and_the_run_goes_on(kit, tools, tmp_path, capsys):
+    rc, _, client = deploy_run(kit, tools, "--mode", "bootstrap", runner=ci_runner(kit, warehouse=None), work_root=tmp_path)
+
+    assert rc == 0 and client.api_client.statements == []
+    [said] = steps(capsys.readouterr().out, "ci_run")
+    assert said["ok"] is True and said["written"] is False and "warehouse" in said["warning"]
+
+
+def test_a_plan_a_removal_and_a_run_that_started_no_stage_write_no_rows(kit, tools, tmp_path):
+    assert kit["deploy"].CI_RUN_MODES == ("bootstrap", "apply")
+    v = admin_values(kit["commit"])
+    v["warehouse"] = "wh1"
+    _, _, client = deploy_run(kit, tools, "--mode", "plan", runner=Runner(v), work_root=tmp_path)
+    assert client.api_client.statements == []
+    runner = remover(kit, state=IN_STATE, shows=[DESTROY], tf_plans=[2])
+    runner.values["warehouse"] = "wh1"
+    rc, _, client = removal(kit, tools, tmp_path, runner=runner)
+    assert rc == 0 and client.api_client.statements == []
+    with pytest.raises(SystemExit):  # refused before any stage: a release that isn't this wheel's
+        client = Client()
+        deploy_run(kit, tools, "--mode", "bootstrap", runner=ci_runner(kit), client=client, work_root=tmp_path, release="0" * 64)
+    assert client.api_client.statements == []

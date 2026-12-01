@@ -562,7 +562,7 @@ def bundle_plan(out: str, what: str) -> tuple[dict[str, int], list[str]]:
 
 
 def bundle_stage(bundle: str, mode: str, kit: Path, target: str, variables: dict, client, host: str, bindir: Path, home: Path, work: Path,
-                 runner, planned: dict | None = None, approved: dict | None = None, upgrade: bool = False) -> str:
+                 runner, planned: dict | None = None, approved: dict | None = None, upgrade: bool = False, tally: dict | None = None) -> str:
     """One bundle, validated and planned; in bootstrap mode also deployed and re-planned. Returns the failed step, or "".
 
     Bootstrap mode, after the plan:
@@ -602,6 +602,8 @@ def bundle_stage(bundle: str, mode: str, kit: Path, target: str, variables: dict
     if rc:
         return f"{bundle}_plan"
     counts, changes = bundle_plan(out, f"{bundle}'s plan")
+    if tally is not None:  # the run's ci_runs row for this stage (record_ci_runs): what its first plan showed
+        tally.update(plan_numbers(counts))
     destructive = [c for c in changes if c.split(" ", 1)[0] in BUNDLE_DESTRUCTIVE]
     say(f"{bundle}_plan", ok=True, plan=counts, changes=changes, destructive=destructive)
     if mode == "plan":
@@ -834,10 +836,22 @@ def change_counts(changes: dict[str, str | None]) -> tuple[dict[str, int], list[
     return counts, sorted(f"{kind} {address}" for address, kind in changes.items() if kind in DESTRUCTIVE)
 
 
+# A plan's actions as Terraform's summary counts them, which the CI recorder's rows use too: a replace (Terraform) or recreate (a bundle)
+# is one add and one delete, and a forget is neither.
+PLAN_ADDS = {"create", "recreate", "replace", "forget_and_create"}
+PLAN_CHANGES = {"update", "update_id", "resize"}
+PLAN_DELETES = {"delete", "recreate", "replace"}
+
+
+def plan_numbers(counts: dict[str, int]) -> dict[str, int]:
+    return {"add": sum(n for kind, n in counts.items() if kind in PLAN_ADDS), "change": sum(n for kind, n in counts.items() if kind in PLAN_CHANGES),
+            "delete": sum(n for kind, n in counts.items() if kind in PLAN_DELETES)}
+
+
 def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bindir: Path, home: Path, work: Path, runner,
                     mode: str = "plan", dry_run: bool = False, record_at: str | None = None, release: str | None = None,
                     record: dict | None = None, catalog: str | None = None, planned_pairs: dict | None = None,
-                    approved: dict | None = None, approvers: str | None = None) -> bool:
+                    approved: dict | None = None, approvers: str | None = None, tally: dict | None = None) -> bool:
     """infra/terraform/workspace against the environment's state: init, plan -out, show -json. In bootstrap mode it goes on:
     - **the plan may only create** (or read a data source, or leave a resource alone): the state is a new environment's, so an update,
       delete, replace or forget means it isn't. They're refused before the apply, by address;
@@ -1084,6 +1098,8 @@ def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bin
     changes = show("summary", plan_file)
     if changes is None:
         return False
+    if tally is not None:  # the run's ci_runs row for this stage (record_ci_runs): what its plan showed
+        tally.update(plan_numbers(change_counts(changes)[0]))
     users = planned_catalog_users(planned["summary"]) if mode != "approvals-table" else [approvers]
     if not catalog:
         refuse("the kit catalog can't be read from bundles/core's variables, so USE_CATALOG on it can't be checked")
@@ -1795,6 +1811,46 @@ def approvals_table(a, kit: Path, ci: str, client, host: str, bindir: Path, home
     return 0
 
 
+# The command center's Latest deploys card (II-7): one cap_obs.ci_runs row per stage a bootstrap or apply run started, written the way
+# .github/actions/record-ci-run writes CI's (one Statement API INSERT with named parameters), as event workflow_dispatch so
+# latest_deploys.obo.sql shows the last of each. A plan, a dry run, a removal and approvals-table write none.
+CI_RUN_MODES = ("bootstrap", "apply")
+CI_RUNS_COLUMNS = "recorded_at, workflow, job, run_id, run_attempt, event, ref, commit_sha, conclusion, plan_add, plan_change, plan_delete, url"
+CI_RUNS_ROW = ("SELECT current_timestamp(), 'cap-deploy', :job{n}, :run, 1, 'workflow_dispatch', :ref, :sha, :con{n}, "
+               "CAST(NULLIF(:add{n}, '') AS INT), CAST(NULLIF(:change{n}, '') AS INT), CAST(NULLIF(:del{n}, '') AS INT), :url")
+
+
+def record_ci_runs(client, mode: str, catalog: str | None, warehouse: str | None, release: str, commit: str, host: str, job_id: int | None,
+                   job_run: str | None, ran: list[dict]) -> None:
+    """The run's rows in cap_obs.ci_runs, in one statement, so the stages appear together or not at all. Never a stop: the run's own result
+    stands, and a write that doesn't land is a step saying so. It says `ok: true` with `written: false`, never `ok: false`, because the
+    notebook shows an `ok: false` step as FIX and ends an install's summary NEEDS YOU, and a feed row is nothing an admin can fix.
+    A row holds the stage, its conclusion and its plan's counts, the Job run's id and URL, and the release and its commit: no error text,
+    token, host secret or run parameter. A bootstrap writes only once its Terraform stage has ended well, since that stage makes the table."""
+    if mode == "bootstrap" and not any(s["stage"] == "terraform" and s["conclusion"] == "success" for s in ran):
+        say("ci_run", ok=True, written=False, reason="cap_obs.ci_runs is Terraform's table and its stage hasn't ended well: no rows")
+        return
+    try:
+        if not catalog or not approvals.CATALOG.fullmatch(catalog) or not warehouse:
+            say("ci_run", ok=True, written=False, warning="the catalog or kit.yaml's warehouse_id isn't a usable value: no rows")
+            return
+        table = f"`{catalog}`.cap_obs.ci_runs"
+        params = {"tbl": table, "run": str(job_run or ""), "ref": f"release {release[:12]}", "sha": commit,
+                  "url": f"{host.rstrip('/')}/jobs/{job_id}/runs/{job_run}" if job_id and job_run else ""}
+        for n, stage in enumerate(ran):
+            params.update({f"job{n}": stage["stage"], f"con{n}": stage["conclusion"]})
+            params.update({f"{key}{n}": "" if stage.get(name) is None else str(stage[name])
+                           for key, name in (("add", "add"), ("change", "change"), ("del", "delete"))})
+        statement = (f"INSERT INTO IDENTIFIER(:tbl) ({CI_RUNS_COLUMNS}) "
+                     + " UNION ALL ".join(CI_RUNS_ROW.format(n=n) for n in range(len(ran))))
+        approvals.sql(client, warehouse, statement, params)
+    except Exception as error:  # a statement's state (approvals.sql says no more), or an SDK error's class: its text can carry a body
+        why = str(error) if isinstance(error, RuntimeError) else type(error).__name__
+        say("ci_run", ok=True, written=False, warning=f"the ci_runs rows weren't written ({why}): the run's result stands")
+        return
+    say("ci_run", ok=True, written=True, rows=len(ran), stages=[s["stage"] for s in ran])
+
+
 def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=download, tools: dict | None = None,
          work_root: Path | None = None, built_for: str | None = None) -> int:
     a = parse(argv)
@@ -1853,6 +1909,7 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
     say("start", release=a.release, env=a.env, mode=a.mode, stages=[s for s in STAGES if s in stages], identity=identity,
         dry_run=a.dry_run, discard_history=a.discard_history, job_run=a.job_run)
     job_id = job_run_check(client, a) if a.mode in WRITE_MODES else None
+    ran: list[dict] = []  # each stage started: its name, conclusion and plan counts, for record_ci_runs
 
     work = Path(tempfile.mkdtemp(prefix="cap-deploy-", dir=work_root)).resolve()
     try:
@@ -1996,22 +2053,26 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
         # --change in plan mode: each stage's pairs, for the envelope (PR-2b-2)
         planned: dict | None = {} if a.change is not None and a.mode == "plan" else None
         for bundle in stages_run:
+            stage = {"stage": bundle, "conclusion": "failure"}  # until it ends well: a refusal or a crash inside it leaves it so
+            ran.append(stage)
             if bundle == "terraform":
                 if not terraform_stage(kit, a.env, ci, client, host, bindir, home, work, runner, a.mode, record_at=record_at,
-                                       release=a.release, catalog=catalog, planned_pairs=planned, approved=approved):
+                                       release=a.release, catalog=catalog, planned_pairs=planned, approved=approved, tally=stage):
                     say("done", ok=False, failed="terraform")
                     return 1
                 if a.mode == "bootstrap" and not pin_table(client, record_at, a.release, catalog):  # PR-2b-3a: the table apply trusts
                     say("done", ok=False, failed="install_record")  # the record changed under this run (pin_table says how)
                     return 1
+                stage["conclusion"] = "success"
                 continue
             failed = bundle_stage(bundle, a.mode, kit, target, values["vars"].get(bundle, {}), client, host, bindir, home, work, runner,
-                                  planned, approved, upgrade=a.mode == "apply" and change.tree[0] != change.base[0])
+                                  planned, approved, upgrade=a.mode == "apply" and change.tree[0] != change.base[0], tally=stage)
             if not failed and a.mode == "bootstrap" and bundle == "admin":
                 failed = app_ready(client, host, bindir, home, kit, values["vars"].get("admin", {}), runner)
             if failed:
                 say("done", ok=False, failed=failed)
                 return 1
+            stage["conclusion"] = "success"
         if record_at and stages_run == STAGES and not finish_record(client, record_at, a.release):
             say("done", ok=False, failed="install_record")
             return 1
@@ -2028,6 +2089,9 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
             # last, after the record: what's applied stays applied, and a failure here fails the run with the step still owed
             if owed and not admin_code(client, host, bindir, home, kit, target, values["vars"].get("admin", {}), runner, apply_at,
                                        a.release, a.change_id):
+                for stage in ran:  # the app may still run the previous release's code, so its stage didn't end well
+                    if stage["stage"] == "admin":
+                        stage["conclusion"] = "failure"
                 say("done", ok=False, failed="admin_code", applied=True)
                 return 1
         if planned is not None:
@@ -2040,4 +2104,6 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
         say("done", ok=True, commit=commit, target=target)
         return 0
     finally:
+        if ran and a.mode in CI_RUN_MODES and not a.dry_run:  # a stage started, so the values are read: their catalog and warehouse
+            record_ci_runs(client, a.mode, catalog, warehouse, a.release, commit, host, job_id, a.job_run, ran)
         shutil.rmtree(work, ignore_errors=True)

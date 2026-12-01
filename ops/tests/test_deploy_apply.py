@@ -857,3 +857,60 @@ def test_the_compute_state_isnt_gated_on(world, capsys):
     runner.app = {**APP, "compute_status": {"state": "STOPPED"}}
     rc, _, _ = w.run(runner=runner)
     assert rc == 0 and steps(capsys.readouterr().out, "admin_code")[0]["ok"] is True
+
+
+# ---- II-7: an apply's rows in cap_obs.ci_runs, one per stage it started ----
+
+def ci_rows(client) -> list[tuple]:
+    if not client.api_client.statements:
+        return []
+    [body] = client.api_client.statements
+    p = {x["name"]: x["value"] for x in body["parameters"]}
+    return [(p[f"job{n}"], p[f"con{n}"], p[f"add{n}"], p[f"change{n}"], p[f"del{n}"]) for n in range(sum(k.startswith("job") for k in p))]
+
+
+def test_an_apply_writes_a_row_per_stage_with_the_counts_its_plans_showed(world):
+    w = world()
+    rc, _, client = w.run()
+
+    assert rc == 0
+    assert ci_rows(client) == [("core", "success", "0", "1", "0"), ("admin", "success", "0", "0", "0"), ("terraform", "success", "1", "0", "0"),
+                               ("telemetry", "success", "0", "0", "0"), ("evals", "success", "0", "0", "0")]
+    [body] = client.api_client.statements
+    shared = {x["name"]: x["value"] for x in body["parameters"] if x["name"] in ("tbl", "run", "ref", "sha", "url")}
+    assert shared == {"tbl": "`c`.cap_obs.ci_runs", "run": str(RUN), "ref": f"release {w.kit['anchor'][:12]}", "sha": w.kit["commit"],
+                      "url": f"https://fe-sandbox-harness-deployment-admin-test.cloud.databricks.com/jobs/{JOB}/runs/{RUN}"}
+    assert body["warehouse_id"] == "wh1" and "'workflow_dispatch'" in body["statement"]
+
+
+def test_an_apply_stopped_inside_a_stage_leaves_that_stage_a_failure_and_none_after_it(world):
+    w = world()
+    runner = w.runner(core=[bundle_plan_json({**CORE, "resources.volumes.v": "delete"})])
+    client = Client(workspace=w.workspace)
+    client.api_client.jobs = w.jobs
+    (w.tmp_path / "w").mkdir(exist_ok=True)
+    with pytest.raises(SystemExit):
+        deploy_run(w.kit, w.kit_tools, *w.argv, runner=runner, client=client, work_root=w.tmp_path / "w")
+
+    assert ci_rows(client) == [("core", "failure", "0", "1", "1")]  # what its plan showed, and no stage after it
+
+
+def test_an_upgrade_whose_command_center_code_didnt_deploy_marks_the_admin_stage_a_failure(world):
+    w = world(base_release=OLD)
+    rc, _, client = w.run(runner=w.runner(fail=("admin", "run")))
+
+    assert rc == 1
+    assert [(stage, conclusion) for stage, conclusion, *_ in ci_rows(client)] == [
+        ("core", "success"), ("admin", "failure"), ("terraform", "success"), ("telemetry", "success"), ("evals", "success")]
+
+
+def test_an_apply_that_does_nothing_again_writes_no_rows(world):
+    rc, _, client = world(record_over={"applied_change": ID, "applied_at": "2026-11-28T10:00:00Z"}).run()
+    assert rc == 0 and client.api_client.statements == []
+
+
+def test_an_apply_that_only_resumes_the_command_centers_code_writes_no_rows(world):
+    w = world(base_release=OLD)
+    assert w.run(runner=w.runner(fail=("admin", "run")))[0] == 1
+    rc, _, client = w.run()  # the same run again: only the step that was owed
+    assert rc == 0 and client.api_client.statements == []

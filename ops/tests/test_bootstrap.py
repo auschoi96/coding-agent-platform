@@ -2903,6 +2903,15 @@ def test_a_failed_step_is_a_fix_row_and_an_older_run_state_is_read(ws, kit):
     assert bootstrap.deploy_steps('not json\n["a list"]\n{"no": "step"}\n{"step": "done"}') == [{"step": "done"}]
 
 
+def test_a_ci_run_step_that_wasnt_written_is_an_ok_row_so_a_feed_row_never_turns_an_install_into_needs_you():
+    """cap-deploy's cap_obs.ci_runs write is best effort (II-7): its warning says ok true, written false. An ok false step is a FIX
+    row, and the install's summary would end NEEDS YOU for a feed row nothing an admin does can fix."""
+    step = {"step": "ci_run", "t": 1, "ok": True, "written": False, "warning": "the ci_runs rows weren't written (RuntimeError)"}
+    result, detail = bootstrap.step_row(step)
+    assert result == "OK" and "weren't written" in detail
+    assert bootstrap.summary([{"step": "deploy ci_run", "result": result, "detail": detail, "fix": ""}], {"mode": "install"})["status"] == "DONE"
+
+
 # reopen (PR-4b-3): re-point a started install's record to the release typed here, keeping what it named.
 
 OLD = "a" * 64  # the release an install started with and stopped partway

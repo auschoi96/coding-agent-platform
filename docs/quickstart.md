@@ -747,7 +747,7 @@ echo "latest oracle run per suite (suite, run, trials, reward 1, no reward, star
   ```bash
   databricks grants update schema system.lakeflow --json "{\"changes\": [{\"principal\": \"$KIT_ADMIN_EMAIL\", \"add\": [\"USE_SCHEMA\", \"SELECT\"]}]}"
   ```
-  The deploy history and secret expiry panels fill in once CI runs (`cap_obs.ci_runs`) and you record a secret (section 9). Who else may
+  The deploy history panel fills in with every install and apply the kit runs itself (one row per stage, in `cap_obs.ci_runs`), and with your CI's runs if you use CI; the secret expiry panel fills in once you record a secret (section 9). Who else may
   open the app: `admin_user` under `bundles.admin` in `config/$KIT_ENV/kit.yaml`, plus workspace admins; add a group under the app's `permissions` in
   `bundles/admin/resources/app.yml`. `bundles/core` manages `cap-evals`'s permissions, so a grant made in the UI or the API disappears at the next core deploy: add other viewers under the warehouse's `permissions` in `bundles/core/resources/sql_warehouses.yml` and deploy core.
 - **Sharing:** admins see both dashboards. Other readers need the dashboards shared with them, plus `CAN USE` on the warehouse each one
