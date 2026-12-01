@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sys
 import zipfile
 from pathlib import Path
@@ -580,7 +581,9 @@ def test_jobs_yml_cap_draft_change_zero_secrets_contract() -> None:
             assert bad not in str(arg).lower(), f"forbidden secret-like task arg: {arg}"
 
     # Every job parameter must be passed via --<kebab-name>={{job.parameters.<name>}}
+    assert "edits_json" in param_names
     wheel_args = set(wheel_task["parameters"])
+    assert "--edits-json={{job.parameters.edits_json}}" in wheel_args
     for pname in param_names:
         expected_flag = f"--{pname.replace('_', '-')}={{{{job.parameters.{pname}}}}}"
         assert expected_flag in wheel_args, f"missing {expected_flag} in python_wheel_task.parameters"
@@ -1011,3 +1014,1462 @@ def test_anchored_refuses_duplicate_manifest_lines_and_suffix_only_path(tmp_path
     with pytest.raises(ValueError, match="SHA-256 does not match MANIFEST"):
         draft_change._extract_verified_release(suffix_vol, suffix_release, suffix_dest)
     assert not suffix_dest.exists()
+
+
+# ==============================================================================
+# Release L1a: edit_inputs & set_harness_models tests
+# ==============================================================================
+
+MODEL_SERVICES_YML_SRC = REPO_ROOT / "bundles" / "core" / "resources" / "model_services.yml"
+MODEL_SERVICES_DEV_YML_SRC = REPO_ROOT / "bundles" / "core" / "resources" / "model_services_dev.yml"
+CODEX_GPT_TPL_REL = (
+    "infra/terraform/workspace/modules/client-files/templates/codex-models/databricks-gpt-6-1-sol.json.tftpl"
+)
+
+
+def _load_ops_changes_module() -> Any:
+    """Import repo's `ops/cap_kit_ops/changes.py` for parity and report tests."""
+    import types
+
+    source = CHANGES_PY_SRC.read_bytes()
+    name = "test_ops_changes_parity"
+    mod = types.ModuleType(name)
+    sys.modules[name] = mod
+    try:
+        exec(compile(source, str(CHANGES_PY_SRC), "exec"), mod.__dict__)
+    finally:
+        sys.modules.pop(name, None)
+    return mod
+
+
+def _default_realistic_kit_yaml() -> str:
+    return (
+        "# Environment kit configuration (comments should survive no-op refusals)\n"
+        'catalog: "test_cat"\n'
+        'workspace_host: "https://test.cloud.databricks.com"\n'
+        'workspace_id: "1234567890"\n'
+        'account_id: "00000000-0000-0000-0000-000000000001"\n'
+        'warehouse_id: "wh11111111111111"\n'
+        'kit_folder: "/Workspace/Users/ci-sp"\n'
+        "model_labels:\n"
+        '  coding_default: "Coding default"\n'
+        '  coding_fast: "Coding fast"\n'
+        '  coding_opus: "Coding opus"\n'
+        '  coding_codex: "Coding codex"\n'
+        'ci_client_id: "00000000-0000-0000-0000-000000000010"\n'
+        'probe_client_id: "00000000-0000-0000-0000-000000000011"\n'
+        'eval_client_id: "00000000-0000-0000-0000-000000000012"\n'
+        'trial_client_id: "00000000-0000-0000-0000-000000000013"\n'
+        'image_publisher_client_id: "00000000-0000-0000-0000-000000000014"\n'
+        'provisioning_client_id: "00000000-0000-0000-0000-000000000015"\n'
+        "bundles:\n"
+        "  admin:\n"
+        '    admin_user: "admin@example.com"\n'
+        "  evals:\n"
+        '    alert_email: "admin@example.com"\n'
+        '    canary_pause_status: "PAUSED"\n'
+        "terraform:\n"
+        '  eval_job_deployers: ["users/admin@example.com"]\n'
+        '  obs_readers: ["admin@example.com"]\n'
+        '  eval_readers: ["admin@example.com"]\n'
+        '  model_service_users: ["admin@example.com"]\n'
+        '  extra_model_services: ["coding_opus"]\n'
+        "  developer_owned_model_services: []\n"
+        '  trace_table: "test_cat.default.unity_gateway_otel_spans"\n'
+        '  admin_app_name: "cap-admin"\n'
+        "  trace_view_days: 30\n"
+    )
+
+
+def _default_realistic_coding_agent_config(*, indent: int = 2, trailing_nl: bool = True) -> str:
+    doc = {
+        "default_agent": "CODING_AGENT_CLAUDE_CODE",
+        "enabled_agents": [
+            {
+                "agent": "CODING_AGENT_CLAUDE_CODE",
+                "config": {
+                    "models": {
+                        "model_services": [
+                            "test_cat.cap_gateway.coding_default",
+                            "test_cat.cap_gateway.coding_fast",
+                            "test_cat.cap_gateway.coding_opus",
+                        ]
+                    },
+                    "default_models": {
+                        "default_model": "test_cat.cap_gateway.coding_default",
+                        "default_opus_model": "test_cat.cap_gateway.coding_opus",
+                        "default_sonnet_model": "test_cat.cap_gateway.coding_default",
+                        "default_haiku_model": "test_cat.cap_gateway.coding_fast",
+                    },
+                },
+            },
+            {
+                "agent": "CODING_AGENT_CODEX",
+                "config": {
+                    "models": {
+                        "model_services": [
+                            "test_cat.cap_gateway.coding_codex",
+                        ]
+                    },
+                    "default_models": {
+                        "default_model": "test_cat.cap_gateway.coding_codex",
+                    },
+                },
+            },
+        ],
+        "mcp_servers": {
+            "names": ["system.ai.genie_one_mcp"],
+        },
+    }
+    return json.dumps(doc, indent=indent, sort_keys=False) + ("\n" if trailing_nl else "")
+
+
+def _default_realistic_kill_switch(*, killed: list[str] | None = None, indent: int = 2, trailing_nl: bool = True) -> str:
+    doc = {"killed_model_services": list(killed or [])}
+    return json.dumps(doc, indent=indent, sort_keys=False) + ("\n" if trailing_nl else "")
+
+
+def _make_full_release_zip(
+    releases_vol: Path,
+    *,
+    extra_entries: dict[str, bytes] | None = None,
+    include_codex_template: bool = True,
+) -> str:
+    """Create a realistic anchored release zip with changes.py, model_services*.yml, suite, and codex template."""
+    entries: dict[str, bytes] = {
+        "COMMIT": f"{COMMIT_SHA}\n".encode("utf-8"),
+        "ops/cap_kit_ops/changes.py": CHANGES_PY_SRC.read_bytes(),
+        "bundles/core/resources/model_services.yml": MODEL_SERVICES_YML_SRC.read_bytes(),
+        "bundles/core/resources/model_services_dev.yml": MODEL_SERVICES_DEV_YML_SRC.read_bytes(),
+        "evals/harbor/suites/calibrated.yaml": b"tasks: []\n",
+    }
+    if include_codex_template:
+        entries[CODEX_GPT_TPL_REL] = b'{"slug": "${slug}"}\n'
+    if extra_entries:
+        entries.update(extra_entries)
+
+    manifest_lines = [f"100644 {_sha256(entries[p])} {p}\n" for p in sorted(entries)]
+    manifest_bytes = "".join(manifest_lines).encode("utf-8")
+    base_release = _sha256(manifest_bytes)
+
+    rel_dir = releases_vol / base_release
+    rel_dir.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(rel_dir / "cap-kit-test.zip", "w") as zf:
+        zf.writestr("MANIFEST", manifest_bytes)
+        for path in sorted(entries):
+            zf.writestr(path, entries[path])
+    return base_release
+
+
+def _setup_inputs_env(
+    tmp_path: Path,
+    *,
+    env: str = ENV,
+    kit_yaml: str | None = None,
+    coding_agent_config: str | None = None,
+    kill_switch: str | None = None,
+    extra_release_entries: dict[str, bytes] | None = None,
+    include_codex_template: bool = True,
+) -> dict[str, Any]:
+    releases_vol = tmp_path / "releases"
+    inputs_vol = tmp_path / "inputs"
+    changes_vol = tmp_path / "changes"
+    for d in (releases_vol, inputs_vol, changes_vol):
+        d.mkdir(parents=True, exist_ok=True)
+
+    base_release = _make_full_release_zip(
+        releases_vol,
+        extra_entries=extra_release_entries,
+        include_codex_template=include_codex_template,
+    )
+
+    files: dict[str, bytes] = {
+        f"config/{env}/kit.yaml": (kit_yaml if kit_yaml is not None else _default_realistic_kit_yaml()).encode("utf-8"),
+        f"config/{env}/coding-agent-config.json": (
+            coding_agent_config if coding_agent_config is not None else _default_realistic_coding_agent_config()
+        ).encode("utf-8"),
+        f"config/{env}/kill-switch.json": (
+            kill_switch if kill_switch is not None else _default_realistic_kill_switch()
+        ).encode("utf-8"),
+        f"config/{env}/client.json": b'{"claude_code": "2.1.312", "codex": "0.166.0"}\n',
+    }
+    manifest_bytes = "".join(f"100644 {_sha256(files[p])} {p}\n" for p in sorted(files)).encode("utf-8")
+    digest = _sha256(manifest_bytes)
+    installed_dir = inputs_vol / env / digest
+    for rel, data in files.items():
+        p = installed_dir / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+    (installed_dir / "INPUTS").write_bytes(manifest_bytes)
+
+    return {
+        "releases_volume": releases_vol,
+        "inputs_volume": inputs_vol,
+        "changes_volume": changes_vol,
+        "base_release": base_release,
+        "installed_digest": digest,
+        "installed_dir": installed_dir,
+    }
+
+
+def test_edit_inputs_all_ops_kit_yaml_and_kill_switch_and_cli_return(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Exercise set, delete, add_unique, and remove (by value) across kit.yaml and kill-switch.json."""
+    env_dirs = _setup_inputs_env(
+        tmp_path,
+        kill_switch=_default_realistic_kill_switch(killed=["coding_fast"], indent=4, trailing_nl=False),
+    )
+    ops = [
+        {"file": "kit.yaml", "op": "set", "path": ["warehouse_id"], "value": "wh22222222222222"},
+        {"file": "kit.yaml", "op": "set", "path": ["terraform", "trace_view_days"], "value": 45},
+        {"file": "kit.yaml", "op": "set", "path": ["bundles", "evals", "canary_pause_status"], "value": "UNPAUSED"},
+        {"file": "kit.yaml", "op": "add_unique", "path": ["terraform", "model_service_users"], "value": "bob@example.com"},
+        {"file": "kit.yaml", "op": "add_unique", "path": ["terraform", "trace_readers"], "value": "auditor@example.com"},
+        {"file": "kit.yaml", "op": "remove", "path": ["terraform", "model_service_users"], "value": "admin@example.com"},
+        {"file": "kit.yaml", "op": "delete", "path": ["terraform", "admin_app_name"]},
+        {"file": "kit.yaml", "op": "delete", "path": ["model_labels", "coding_opus"]},
+        {"file": "kill-switch.json", "op": "remove", "path": ["killed_model_services"], "value": "coding_fast"},
+        {"file": "kill-switch.json", "op": "add_unique", "path": ["killed_model_services"], "value": "cap_assistant"},
+    ]
+    argv = [
+        "--env", ENV,
+        "--releases-volume", str(env_dirs["releases_volume"]),
+        "--inputs-volume", str(env_dirs["inputs_volume"]),
+        "--changes-volume", str(env_dirs["changes_volume"]),
+        "--action", "edit_inputs",
+        "--change-id", "edit-all-ops-1",
+        "--base-release", env_dirs["base_release"],
+        "--installed-digest", env_dirs["installed_digest"],
+        "--edits-json", json.dumps(ops),
+        "--note", "Multi-op input edit",
+        "--by", "admin@example.com",
+    ]
+    ret = draft_change.main(argv)
+    assert ret is None
+    payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert payload["step"] == "draft"
+    assert payload["ok"] is True
+    assert payload["action"] == "edit_inputs"
+    assert payload["change_url"] == "/change-sets/edit-all-ops-1"
+    assert sorted(payload["files"]) == [
+        f"modify config/{ENV}/kill-switch.json",
+        f"modify config/{ENV}/kit.yaml",
+    ]
+
+    draft_files = env_dirs["changes_volume"] / "edit-all-ops-1" / "files" / "config" / ENV
+    kit_text = (draft_files / "kit.yaml").read_text(encoding="utf-8")
+    ops_changes = _load_ops_changes_module()
+    assert ops_changes.check_plain_yaml(kit_text) == []
+    assert plain_yaml.problems(kit_text) == []
+    parsed_kit = yaml.safe_load(kit_text)
+    assert parsed_kit["warehouse_id"] == "wh22222222222222"
+    assert parsed_kit["terraform"]["trace_view_days"] == 45
+    assert type(parsed_kit["terraform"]["trace_view_days"]) is int
+    assert parsed_kit["bundles"]["evals"]["canary_pause_status"] == "UNPAUSED"
+    assert parsed_kit["terraform"]["model_service_users"] == ["bob@example.com"]
+    assert parsed_kit["terraform"]["trace_readers"] == ["auditor@example.com"]
+    assert "admin_app_name" not in parsed_kit["terraform"]
+    assert "coding_opus" not in parsed_kit["model_labels"]
+
+    # Verify kill-switch.json preserved 4-space indent, key order, and no trailing newline!
+    ks_text = (draft_files / "kill-switch.json").read_text(encoding="utf-8")
+    assert not ks_text.endswith("\n")
+    assert '    "killed_model_services"' in ks_text
+    assert json.loads(ks_text) == {"killed_model_services": ["cap_assistant"]}
+
+    # Verify validated `by` is folded into change.json["note"]!
+    change_meta = json.loads((env_dirs["changes_volume"] / "edit-all-ops-1" / "change.json").read_text(encoding="utf-8"))
+    assert change_meta["note"] == "by admin@example.com: Multi-op input edit"
+
+
+def test_remove_op_by_match_key_and_strict_bool_int() -> None:
+    """Verify remove by `match` on a list of objects (including bool vs int distinction and missing match refusal)."""
+    doc: dict[str, Any] = {
+        "items": [
+            {"id": "a", "count": 1, "enabled": True},
+            {"id": "b", "count": 1, "enabled": False},
+            {"id": "c", "count": 2, "enabled": True},
+        ]
+    }
+    # Strict type separation: {"count": True} must NOT match count=1!
+    with pytest.raises(ValueError, match="no entry matching"):
+        draft_change._apply_document_op(doc, {"op": "remove", "path": ["items"], "match": {"count": True}})
+
+    # Multi-key match removes exactly {"id": "a", "count": 1, "enabled": True}
+    changed = draft_change._apply_document_op(
+        doc, {"op": "remove", "path": ["items"], "match": {"count": 1, "enabled": True}},
+    )
+    assert changed is True
+    assert [item["id"] for item in doc["items"]] == ["b", "c"]
+
+    # Removing an already-removed entry fails closed
+    with pytest.raises(ValueError, match="no entry matching"):
+        draft_change._apply_document_op(doc, {"op": "remove", "path": ["items"], "match": {"id": "a"}})
+
+
+def test_dump_plain_yaml_quotes_all_strings_no_aliases_and_round_trips() -> None:
+    """dump_plain_yaml quotes YAML_BOOLISH/NUMBERISH strings, keeps ints/bools plain, disables aliases, and round-trips."""
+    ops_changes = _load_ops_changes_module()
+    shared_list = ["yes", "no", "on", "off", "0123", "1e5", "0x1f", "2026-11-30"]
+    doc = {
+        "catalog": "yes",
+        "num_str": "0123",
+        "sci_str": "1e5",
+        "plain_int": 30,
+        "plain_float": 0.25,
+        "plain_bool": True,
+        "first_list": shared_list,
+        "second_list": shared_list,
+    }
+    rendered = draft_change.dump_plain_yaml(doc)
+    assert "&id" not in rendered and "*id" not in rendered
+    assert '"yes"' in rendered
+    assert '"0123"' in rendered
+    assert '"1e5"' in rendered
+    assert "plain_int: 30" in rendered
+    assert "plain_bool: true" in rendered
+    assert ops_changes.check_plain_yaml(rendered) == []
+    assert plain_yaml.problems(rendered) == []
+    reparsed = yaml.safe_load(rendered)
+    assert draft_change._strict_equal(reparsed, doc)
+
+
+@pytest.mark.parametrize(
+    ("bad_file", "match_re"),
+    [
+        ("client.json", "client\\.json is not editable"),
+        ("coding-agent-config.json", "set_harness_models"),
+        ("accepted.yaml", "invalid file"),
+        ("../kit.yaml", "invalid file"),
+        ("identities.json", "invalid file"),
+    ],
+)
+def test_edit_inputs_refuses_disallowed_files(tmp_path: Path, bad_file: str, match_re: str) -> None:
+    env_dirs = _setup_inputs_env(tmp_path)
+    ops = [{"file": bad_file, "op": "set", "path": ["foo"], "value": "bar"}]
+    with pytest.raises(ValueError, match=match_re):
+        draft_change.draft_change(
+            action="edit_inputs",
+            env=ENV,
+            change_id="edit-bad-file",
+            base_release=env_dirs["base_release"],
+            installed_digest=env_dirs["installed_digest"],
+            edits_json=json.dumps(ops),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+        )
+    assert list(env_dirs["changes_volume"].iterdir()) == []
+
+
+def test_edit_inputs_and_set_harness_models_enforce_8kb_and_50_ops_limits(tmp_path: Path) -> None:
+    env_dirs = _setup_inputs_env(tmp_path)
+
+    # > 8192 bytes refused for edit_inputs
+    big_ops = [{"file": "kit.yaml", "op": "set", "path": ["warehouse_id"], "value": "x" * 9000}]
+    with pytest.raises(ValueError, match="8192"):
+        draft_change.draft_change(
+            action="edit_inputs",
+            env=ENV,
+            change_id="edit-too-big",
+            base_release=env_dirs["base_release"],
+            installed_digest=env_dirs["installed_digest"],
+            edits_json=json.dumps(big_ops),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+        )
+
+    # > 8192 bytes refused for set_harness_models
+    big_harness = {
+        "agent": "CODING_AGENT_CLAUDE_CODE",
+        "model_services": ["test_cat.cap_gateway." + "a" * 8200],
+    }
+    with pytest.raises(ValueError, match="8192"):
+        draft_change.draft_change(
+            action="set_harness_models",
+            env=ENV,
+            change_id="harness-too-big",
+            base_release=env_dirs["base_release"],
+            installed_digest=env_dirs["installed_digest"],
+            edits_json=json.dumps(big_harness),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+        )
+
+    # > 50 ops refused for edit_inputs
+    too_many_ops = [
+        {"file": "kit.yaml", "op": "add_unique", "path": ["terraform", "model_service_users"], "value": f"u{i}@e.com"}
+        for i in range(51)
+    ]
+    assert len(json.dumps(too_many_ops).encode("utf-8")) <= 8192
+    with pytest.raises(ValueError, match="50"):
+        draft_change.draft_change(
+            action="edit_inputs",
+            env=ENV,
+            change_id="edit-too-many-ops",
+            base_release=env_dirs["base_release"],
+            installed_digest=env_dirs["installed_digest"],
+            edits_json=json.dumps(too_many_ops),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+        )
+    assert list(env_dirs["changes_volume"].iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "op_entry",
+    [
+        {"file": "kit.yaml", "op": "set", "path": ["terraform", "trace_table"], "value": "test_cat.s.t"},
+        {"file": "kit.yaml", "op": "delete", "path": ["terraform", "trace_table"]},
+        {"file": "kit.yaml", "op": "add_unique", "path": ["terraform", "trace_table"], "value": "x"},
+        {"file": "kit.yaml", "op": "remove", "path": ["terraform", "trace_table"], "value": "x"},
+    ],
+)
+def test_edit_inputs_hard_refuses_trace_table(tmp_path: Path, op_entry: dict[str, Any]) -> None:
+    env_dirs = _setup_inputs_env(tmp_path)
+    with pytest.raises(ValueError, match="trace_table"):
+        draft_change.draft_change(
+            action="edit_inputs",
+            env=ENV,
+            change_id="edit-trace-table",
+            base_release=env_dirs["base_release"],
+            installed_digest=env_dirs["installed_digest"],
+            edits_json=json.dumps([op_entry]),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+        )
+    assert list(env_dirs["changes_volume"].iterdir()) == []
+
+
+def test_edit_inputs_and_deploy_plan_validator_parity_on_all_immutable_and_bundle_immutable_keys(
+    tmp_path: Path,
+) -> None:
+    """Parity test: draft_change.py and deploy.py's changes.check_kit_yaml refuse the exact same IMMUTABLE & BUNDLE_IMMUTABLE edits."""
+    ops_changes = _load_ops_changes_module()
+    env_dirs = _setup_inputs_env(tmp_path)
+    old_kit = yaml.safe_load(_default_realistic_kit_yaml())
+
+    # 1. Every single IMMUTABLE key
+    for key in ops_changes.IMMUTABLE:
+        mutated = yaml.safe_load(_default_realistic_kit_yaml())
+        mutated[key] = "mutated-value-xyz"
+        plan_problems = ops_changes.check_kit_yaml(old_kit, mutated)
+        assert plan_problems, f"expected check_kit_yaml to refuse {key}"
+
+        ops = [{"file": "kit.yaml", "op": "set", "path": [key], "value": "mutated-value-xyz"}]
+        with pytest.raises(ValueError) as exc_info:
+            draft_change.draft_change(
+                action="edit_inputs",
+                env=ENV,
+                change_id=f"imm-{key}",
+                base_release=env_dirs["base_release"],
+                installed_digest=env_dirs["installed_digest"],
+                edits_json=json.dumps(ops),
+                releases_volume=env_dirs["releases_volume"],
+                inputs_volume=env_dirs["inputs_volume"],
+                changes_volume=env_dirs["changes_volume"],
+            )
+        assert plan_problems[0] in str(exc_info.value)
+
+    # 2. Every single BUNDLE_IMMUTABLE key
+    for key in ops_changes.BUNDLE_IMMUTABLE:
+        mutated = yaml.safe_load(_default_realistic_kit_yaml())
+        mutated.setdefault("bundles", {}).setdefault("evals", {})[key] = "mutated-bundle-val"
+        plan_problems = ops_changes.check_kit_yaml(old_kit, mutated)
+        assert plan_problems, f"expected check_kit_yaml to refuse bundles.evals.{key}"
+
+        ops = [{"file": "kit.yaml", "op": "set", "path": ["bundles", "evals", key], "value": "mutated-bundle-val"}]
+        with pytest.raises(ValueError) as exc_info:
+            draft_change.draft_change(
+                action="edit_inputs",
+                env=ENV,
+                change_id=f"bimm-{key}",
+                base_release=env_dirs["base_release"],
+                installed_digest=env_dirs["installed_digest"],
+                edits_json=json.dumps(ops),
+                releases_volume=env_dirs["releases_volume"],
+                inputs_volume=env_dirs["inputs_volume"],
+                changes_volume=env_dirs["changes_volume"],
+            )
+        assert plan_problems[0] in str(exc_info.value)
+
+    assert list(env_dirs["changes_volume"].iterdir()) == []
+
+
+def test_edit_inputs_refuses_missing_delete_unchanged_set_noop_add_unique_and_type_mismatches(
+    tmp_path: Path,
+) -> None:
+    env_dirs = _setup_inputs_env(tmp_path)
+
+    def _run(ops: list[dict[str, Any]], cid: str) -> Any:
+        return draft_change.draft_change(
+            action="edit_inputs",
+            env=ENV,
+            change_id=cid,
+            base_release=env_dirs["base_release"],
+            installed_digest=env_dirs["installed_digest"],
+            edits_json=json.dumps(ops),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+        )
+
+    # Deleting missing optional path -> refused
+    with pytest.raises(ValueError, match="cannot delete missing path"):
+        _run([{"file": "kit.yaml", "op": "delete", "path": ["terraform", "trace_row_filter_function"]}], "del-miss")
+
+    # Deleting required keys -> refused
+    with pytest.raises(ValueError, match="required"):
+        _run([{"file": "kit.yaml", "op": "delete", "path": ["warehouse_id"]}], "del-req-top")
+    with pytest.raises(ValueError, match="required"):
+        _run([{"file": "kit.yaml", "op": "delete", "path": ["terraform", "model_service_users"]}], "del-req-tf")
+    with pytest.raises(ValueError, match="required"):
+        _run([{"file": "kill-switch.json", "op": "delete", "path": ["killed_model_services"]}], "del-req-ks")
+
+    # Setting unchanged value -> refused
+    with pytest.raises(ValueError, match="unchanged value"):
+        _run([{"file": "kit.yaml", "op": "set", "path": ["warehouse_id"], "value": "wh11111111111111"}], "unch-str")
+    with pytest.raises(ValueError, match="unchanged value"):
+        _run([{"file": "kit.yaml", "op": "set", "path": ["terraform", "trace_view_days"], "value": 30}], "unch-int")
+
+    # Duplicate add_unique no-op falls through to "nothing to draft" even though installed kit.yaml has comments!
+    with pytest.raises(RuntimeError, match="nothing to draft"):
+        _run(
+            [{"file": "kit.yaml", "op": "add_unique", "path": ["terraform", "model_service_users"], "value": "admin@example.com"}],
+            "noop-add-kit",
+        )
+
+    # Removing absent value -> refused
+    with pytest.raises(ValueError, match="not present"):
+        _run(
+            [{"file": "kit.yaml", "op": "remove", "path": ["terraform", "model_service_users"], "value": "ghost@example.com"}],
+            "rem-miss-kit",
+        )
+    with pytest.raises(ValueError, match="not present"):
+        _run(
+            [{"file": "kill-switch.json", "op": "remove", "path": ["killed_model_services"], "value": "coding_fast"}],
+            "rem-miss-ks",
+        )
+
+    # Type mismatches: bool vs int, str vs list, int vs str
+    with pytest.raises(ValueError, match="integer|type mismatch"):
+        _run([{"file": "kit.yaml", "op": "set", "path": ["terraform", "trace_view_days"], "value": True}], "bool-int")
+    with pytest.raises(ValueError, match="list of strings|type mismatch"):
+        _run([{"file": "kit.yaml", "op": "set", "path": ["terraform", "model_service_users"], "value": "a@b.com"}], "str-list")
+    with pytest.raises(ValueError, match="string|type mismatch"):
+        _run([{"file": "kit.yaml", "op": "set", "path": ["warehouse_id"], "value": 12345}], "int-str")
+
+    # Unknown keys in kit.yaml and kill-switch.json -> refused
+    with pytest.raises(ValueError, match="unknown"):
+        _run([{"file": "kit.yaml", "op": "set", "path": ["rogue_key"], "value": "x"}], "unk-top")
+    with pytest.raises(ValueError, match="unknown"):
+        _run([{"file": "kit.yaml", "op": "set", "path": ["terraform", "rogue_tf"], "value": "x"}], "unk-tf")
+    with pytest.raises(ValueError, match="only path"):
+        _run([{"file": "kill-switch.json", "op": "set", "path": ["extra"], "value": []}], "unk-ks")
+
+    # Invalid eval_suite caught by verified release's changes.check_inputs!
+    with pytest.raises(ValueError, match="eval_suite"):
+        _run([{"file": "kit.yaml", "op": "set", "path": ["bundles", "evals", "eval_suite"], "value": "./suites/calibrated.yaml"}], "bad-suite")
+
+    # Invalid kill-switch service (typo / undefined) -> refused
+    with pytest.raises(ValueError, match="not a defined model service"):
+        _run([{"file": "kill-switch.json", "op": "add_unique", "path": ["killed_model_services"], "value": "typo_svc"}], "ks-typo")
+
+    # cap_assistant in extra_model_services -> refused
+    with pytest.raises(ValueError, match="cap_assistant"):
+        _run([{"file": "kit.yaml", "op": "add_unique", "path": ["terraform", "extra_model_services"], "value": "cap_assistant"}], "extra-asst")
+
+    assert list(env_dirs["changes_volume"].iterdir()) == []
+
+
+def test_edit_inputs_model_service_users_emits_red_access_flag_in_changes_report(tmp_path: Path) -> None:
+    """Red access flag test: editing terraform.model_service_users emits `access changed: terraform.model_service_users`."""
+    ops_changes = _load_ops_changes_module()
+    env_dirs = _setup_inputs_env(tmp_path)
+    ops = [
+        {"file": "kit.yaml", "op": "add_unique", "path": ["terraform", "model_service_users"], "value": "devs-group"},
+    ]
+    res = draft_change.draft_change(
+        action="edit_inputs",
+        env=ENV,
+        change_id="access-add-devs",
+        base_release=env_dirs["base_release"],
+        installed_digest=env_dirs["installed_digest"],
+        edits_json=json.dumps(ops),
+        releases_volume=env_dirs["releases_volume"],
+        inputs_volume=env_dirs["inputs_volume"],
+        changes_volume=env_dirs["changes_volume"],
+    )
+    assert res["ok"] is True
+
+    installed_dir = env_dirs["installed_dir"]
+    listing = (installed_dir / "INPUTS").read_bytes()
+    applied_tree = ops_changes.read_tree(installed_dir, ENV, listing)
+    change_obj = ops_changes.load_change(env_dirs["changes_volume"] / "access-add-devs", ENV)
+    with zipfile.ZipFile(env_dirs["releases_volume"] / env_dirs["base_release"] / "cap-kit-test.zip", "r") as zf:
+        rel_paths = {line.split(" ", 2)[2] for line in zf.read("MANIFEST").decode("utf-8").splitlines() if line}
+    new_tree = ops_changes.apply_change(applied_tree, env_dirs["base_release"], change_obj, env_dirs["base_release"], rel_paths, env=ENV)
+
+    old_kit = yaml.safe_load(applied_tree[f"config/{ENV}/kit.yaml"][1].decode("utf-8"))
+    new_kit = yaml.safe_load(new_tree[f"config/{ENV}/kit.yaml"][1].decode("utf-8"))
+    report_lines = ops_changes.report(applied_tree, new_tree, ENV, kit_yaml=(old_kit, new_kit), load_yaml=yaml.safe_load)
+    assert any("access changed: terraform.model_service_users" in line for line in report_lines), report_lines
+
+
+def test_set_harness_models_happy_paths_claude_and_codex(tmp_path: Path) -> None:
+    """Happy paths for CODING_AGENT_CLAUDE_CODE (with and without default_models) and CODING_AGENT_CODEX."""
+    env_dirs = _setup_inputs_env(
+        tmp_path,
+        coding_agent_config=_default_realistic_coding_agent_config(indent=4, trailing_nl=True),
+    )
+
+    # 1. Claude Code with explicit model_services + default_models (drop coding_opus)
+    claude_payload = {
+        "agent": "CODING_AGENT_CLAUDE_CODE",
+        "model_services": [
+            "test_cat.cap_gateway.coding_default",
+            "test_cat.cap_gateway.coding_fast",
+        ],
+        "default_models": {
+            "default_model": "test_cat.cap_gateway.coding_default",
+            "default_sonnet_model": "test_cat.cap_gateway.coding_default",
+            "default_haiku_model": "test_cat.cap_gateway.coding_fast",
+        },
+    }
+    res = draft_change.draft_change(
+        action="set_harness_models",
+        env=ENV,
+        change_id="harness-claude-1",
+        base_release=env_dirs["base_release"],
+        installed_digest=env_dirs["installed_digest"],
+        edits_json=json.dumps(claude_payload),
+        releases_volume=env_dirs["releases_volume"],
+        inputs_volume=env_dirs["inputs_volume"],
+        changes_volume=env_dirs["changes_volume"],
+    )
+    assert res["ok"] is True
+    assert res["action"] == "set_harness_models"
+    assert res["files"] == [f"modify config/{ENV}/coding-agent-config.json"]
+
+    cfg_path = env_dirs["changes_volume"] / "harness-claude-1" / "files" / "config" / ENV / "coding-agent-config.json"
+    cfg_text = cfg_path.read_text(encoding="utf-8")
+    assert cfg_text.endswith("\n")
+    assert '    "default_agent"' in cfg_text  # 4-space indent preserved
+    parsed = json.loads(cfg_text)
+    assert list(parsed.keys()) == ["default_agent", "enabled_agents", "mcp_servers"]  # key order preserved
+    claude_cfg = parsed["enabled_agents"][0]["config"]
+    assert claude_cfg["models"]["model_services"] == claude_payload["model_services"]
+    assert claude_cfg["default_models"] == claude_payload["default_models"]
+
+    # 2. Claude Code reordering model_services with default_models omitted (preserves existing default_models)
+    reorder_payload = {
+        "agent": "CODING_AGENT_CLAUDE_CODE",
+        "model_services": [
+            "test_cat.cap_gateway.coding_fast",
+            "test_cat.cap_gateway.coding_default",
+            "test_cat.cap_gateway.coding_opus",
+        ],
+    }
+    res2 = draft_change.draft_change(
+        action="set_harness_models",
+        env=ENV,
+        change_id="harness-claude-reorder",
+        base_release=env_dirs["base_release"],
+        installed_digest=env_dirs["installed_digest"],
+        edits_json=json.dumps(reorder_payload),
+        releases_volume=env_dirs["releases_volume"],
+        inputs_volume=env_dirs["inputs_volume"],
+        changes_volume=env_dirs["changes_volume"],
+    )
+    assert res2["ok"] is True
+
+    # 3. Codex with a second GPT-6.1-Sol-backed service whose template is in MANIFEST
+    extra_codex_yml = (
+        "resources:\n"
+        "  model_services:\n"
+        "    coding_codex_alt:\n"
+        "      model_service_id: coding_codex_alt\n"
+        "      config:\n"
+        "        routing:\n"
+        "          destinations:\n"
+        "            - name: gpt-6-1-sol\n"
+        "              pay_per_token_config:\n"
+        "                model: models/system.ai.databricks-gpt-6-1-sol\n"
+    ).encode("utf-8")
+    kit_with_alt = _default_realistic_kit_yaml().replace(
+        'extra_model_services: ["coding_opus"]',
+        'extra_model_services: ["coding_opus", "coding_codex_alt"]',
+    )
+    env_codex = _setup_inputs_env(
+        tmp_path / "codex_ok",
+        kit_yaml=kit_with_alt,
+        extra_release_entries={"bundles/core/resources/model_services_codex_alt.yml": extra_codex_yml},
+    )
+    codex_payload = {
+        "agent": "CODING_AGENT_CODEX",
+        "model_services": [
+            "test_cat.cap_gateway.coding_codex",
+            "test_cat.cap_gateway.coding_codex_alt",
+        ],
+        "default_models": {
+            "default_model": "test_cat.cap_gateway.coding_codex_alt",
+        },
+    }
+    res3 = draft_change.draft_change(
+        action="set_harness_models",
+        env=ENV,
+        change_id="harness-codex-1",
+        base_release=env_codex["base_release"],
+        installed_digest=env_codex["installed_digest"],
+        edits_json=json.dumps(codex_payload),
+        releases_volume=env_codex["releases_volume"],
+        inputs_volume=env_codex["inputs_volume"],
+        changes_volume=env_codex["changes_volume"],
+    )
+    assert res3["ok"] is True
+
+
+def test_set_harness_models_refuses_cap_assistant_unknown_ungranted_defaults_codex_uncovered_and_update_mask(
+    tmp_path: Path,
+) -> None:
+    env_dirs = _setup_inputs_env(tmp_path)
+
+    def _run(payload: dict[str, Any], cid: str, dirs: dict[str, Any] = env_dirs) -> Any:
+        return draft_change.draft_change(
+            action="set_harness_models",
+            env=ENV,
+            change_id=cid,
+            base_release=dirs["base_release"],
+            installed_digest=dirs["installed_digest"],
+            edits_json=json.dumps(payload),
+            releases_volume=dirs["releases_volume"],
+            inputs_volume=dirs["inputs_volume"],
+            changes_volume=dirs["changes_volume"],
+        )
+
+    # 1. Hard refuse cap_assistant (FQDN, short name, [1m] suffix; in model_services AND default_models)
+    # Use a kit.yaml that even lists cap_assistant in extra_model_services to prove the dedicated
+    # cap_assistant guard fires independently of granted-services checks (kills M5 mutant!).
+    asst_extra_kit = _default_realistic_kit_yaml().replace(
+        'extra_model_services: ["coding_opus"]',
+        'extra_model_services: ["coding_opus", "cap_assistant"]',
+    )
+    env_asst_extra = _setup_inputs_env(tmp_path / "asst_extra", kit_yaml=asst_extra_kit)
+    for bad_asst in (
+        "test_cat.cap_gateway.cap_assistant",
+        "cap_assistant",
+        "test_cat.cap_gateway.cap_assistant[1m]",
+    ):
+        with pytest.raises(ValueError, match="admin-only cap_assistant"):
+            _run(
+                {
+                    "agent": "CODING_AGENT_CLAUDE_CODE",
+                    "model_services": ["test_cat.cap_gateway.coding_default", bad_asst],
+                },
+                "ref-asst-list",
+                dirs=env_asst_extra,
+            )
+        with pytest.raises(ValueError, match="admin-only cap_assistant"):
+            _run(
+                {
+                    "agent": "CODING_AGENT_CLAUDE_CODE",
+                    "model_services": ["test_cat.cap_gateway.coding_default"],
+                    "default_models": {"default_model": bad_asst},
+                },
+                "ref-asst-def",
+                dirs=env_asst_extra,
+            )
+
+    # 2. Unknown org service (not in anchored bundles/core/resources/model_services*.yml)
+    with pytest.raises(ValueError, match="not a defined model service"):
+        _run(
+            {
+                "agent": "CODING_AGENT_CLAUDE_CODE",
+                "model_services": ["test_cat.cap_gateway.does_not_exist"],
+                "default_models": {"default_model": "test_cat.cap_gateway.does_not_exist"},
+            },
+            "ref-unknown-svc",
+        )
+
+    # 3. Wrong catalog
+    with pytest.raises(ValueError, match="not in installed catalog"):
+        _run(
+            {
+                "agent": "CODING_AGENT_CLAUDE_CODE",
+                "model_services": ["other_cat.cap_gateway.coding_default"],
+                "default_models": {"default_model": "other_cat.cap_gateway.coding_default"},
+            },
+            "ref-wrong-cat",
+        )
+
+    # 4. Defined in bundles/core (coding_opus) but NOT in extra_model_services -> refused
+    no_extra_kit = _default_realistic_kit_yaml().replace('extra_model_services: ["coding_opus"]', "extra_model_services: []")
+    env_no_extra = _setup_inputs_env(tmp_path / "no_extra", kit_yaml=no_extra_kit)
+    with pytest.raises(ValueError, match="not in granted org services"):
+        _run(
+            {
+                "agent": "CODING_AGENT_CLAUDE_CODE",
+                "model_services": ["test_cat.cap_gateway.coding_default", "test_cat.cap_gateway.coding_opus"],
+                "default_models": {"default_model": "test_cat.cap_gateway.coding_default"},
+            },
+            "ref-ungranted",
+            dirs=env_no_extra,
+        )
+
+    # 5. default_models value outside model_services (both explicit AND inherited)
+    with pytest.raises(ValueError, match="not in CODING_AGENT_CLAUDE_CODE's model_services"):
+        _run(
+            {
+                "agent": "CODING_AGENT_CLAUDE_CODE",
+                "model_services": ["test_cat.cap_gateway.coding_default"],
+                "default_models": {"default_model": "test_cat.cap_gateway.coding_fast"},
+            },
+            "ref-def-outside",
+        )
+    with pytest.raises(ValueError, match="not in CODING_AGENT_CLAUDE_CODE's model_services"):
+        # Omitting default_models leaves existing default_opus_model pointing to coding_opus which was dropped!
+        _run(
+            {
+                "agent": "CODING_AGENT_CLAUDE_CODE",
+                "model_services": ["test_cat.cap_gateway.coding_default"],
+            },
+            "ref-inherited-def-outside",
+        )
+
+    # 6. Uncovered Codex backing model (coding_default is backed by databricks-claude-sonnet-5-5 -> no codex-models template!)
+    with pytest.raises(ValueError, match="no codex-models template"):
+        _run(
+            {
+                "agent": "CODING_AGENT_CODEX",
+                "model_services": [
+                    "test_cat.cap_gateway.coding_codex",
+                    "test_cat.cap_gateway.coding_default",
+                ],
+                "default_models": {"default_model": "test_cat.cap_gateway.coding_codex"},
+            },
+            "ref-codex-uncovered",
+        )
+
+    # 7. Non-update_mask top-level key in coding-agent-config.json -> refused
+    bad_cfg = json.loads(_default_realistic_coding_agent_config())
+    bad_cfg["unsupported_drift_field"] = True
+    env_bad_mask = _setup_inputs_env(tmp_path / "bad_mask", coding_agent_config=json.dumps(bad_cfg, indent=2) + "\n")
+    with pytest.raises(ValueError, match="outside update_mask"):
+        _run(
+            {
+                "agent": "CODING_AGENT_CLAUDE_CODE",
+                "model_services": ["test_cat.cap_gateway.coding_default"],
+                "default_models": {"default_model": "test_cat.cap_gateway.coding_default"},
+            },
+            "ref-update-mask",
+            dirs=env_bad_mask,
+        )
+
+    # 8. Unchanged edit -> refused ("nothing to draft")
+    with pytest.raises(RuntimeError, match="nothing to draft"):
+        _run(
+            {
+                "agent": "CODING_AGENT_CODEX",
+                "model_services": ["test_cat.cap_gateway.coding_codex"],
+                "default_models": {"default_model": "test_cat.cap_gateway.coding_codex"},
+            },
+            "ref-unchanged",
+        )
+
+    # 9. Empty model_services and duplicate model_services -> refused
+    with pytest.raises(ValueError, match="non-empty"):
+        _run({"agent": "CODING_AGENT_CODEX", "model_services": []}, "ref-empty")
+    with pytest.raises(ValueError, match="duplicate"):
+        _run(
+            {
+                "agent": "CODING_AGENT_CODEX",
+                "model_services": ["test_cat.cap_gateway.coding_codex", "test_cat.cap_gateway.coding_codex"],
+            },
+            "ref-dup",
+        )
+
+    assert list(env_dirs["changes_volume"].iterdir()) == []
+
+
+def test_tampered_anchored_model_services_yml_refused_before_extraction(tmp_path: Path) -> None:
+    """Tampering with bundles/core/resources/model_services.yml in release zip must fail closed with nothing extracted."""
+    env_dirs = _setup_inputs_env(tmp_path)
+    base_release = env_dirs["base_release"]
+    zip_path = env_dirs["releases_volume"] / base_release / "cap-kit-test.zip"
+
+    with zipfile.ZipFile(zip_path, "r") as zin:
+        contents = {name: zin.read(name) for name in zin.namelist()}
+    contents["bundles/core/resources/model_services.yml"] = b"resources:\n  model_services: {}\n"
+    with zipfile.ZipFile(zip_path, "w") as zout:
+        for name, data in contents.items():
+            zout.writestr(name, data)
+
+    extract_dest = tmp_path / "should_not_exist_ms"
+    with pytest.raises(ValueError, match="SHA-256 does not match MANIFEST"):
+        draft_change._extract_verified_release(env_dirs["releases_volume"], base_release, extract_dest)
+    assert not extract_dest.exists()
+
+
+# ==============================================================================
+# Release L1a Review Fixes: Drift, Parity, Plain-YAML Guard, M9/M13/M14/M18/M22
+# ==============================================================================
+
+CODING_AGENT_CONFIG_TF = REPO_ROOT / "infra" / "terraform" / "workspace" / "coding_agent_config.tf"
+KIT_TF = REPO_ROOT / "infra" / "terraform" / "workspace" / "kit.tf"
+BUNDLE_VARS_MAIN_TF = REPO_ROOT / "infra" / "terraform" / "workspace" / "modules" / "bundle-vars" / "main.tf"
+
+
+def _parse_hcl_str_list(tf_text: str, local_name: str) -> frozenset[str]:
+    match = re.search(rf"\b{re.escape(local_name)}\s*=\s*\[([^\]]+)\]", tf_text, flags=re.DOTALL)
+    assert match is not None, f"could not find HCL list local `{local_name}`"
+    items = re.findall(r'"([^"]+)"', match.group(1))
+    assert items, f"HCL list local `{local_name}` parsed empty"
+    return frozenset(items)
+
+
+def test_coding_agent_update_mask_matches_terraform_drift_check() -> None:
+    """Fix 1 (kills M18): CODING_AGENT_UPDATE_MASK_KEYS stays in exact step with coding_agent_config.tf update_mask."""
+    tf_text = CODING_AGENT_CONFIG_TF.read_text(encoding="utf-8")
+    matches = re.findall(r'update_mask\s*=\s*\[\s*"([^"]+)"\s*\]', tf_text)
+    assert len(matches) == 1, f"expected 1 update_mask declaration in coding_agent_config.tf, found {matches}"
+    tf_fields = frozenset(field.strip() for field in matches[0].split(",") if field.strip())
+    assert tf_fields == draft_change.CODING_AGENT_UPDATE_MASK_KEYS
+
+
+def test_kit_yaml_schema_matches_terraform_kit_tf_and_bundle_vars_drift_check() -> None:
+    """Fix 1 (kills M18): kit.yaml allowlisted schema matches kit.tf (top + terraform.*) and bundle-vars (bundles.*)."""
+    kit_tf_text = KIT_TF.read_text(encoding="utf-8")
+    bundle_vars_text = BUNDLE_VARS_MAIN_TF.read_text(encoding="utf-8")
+
+    assert _parse_hcl_str_list(kit_tf_text, "kit_top_required") == draft_change.KIT_TOP_REQUIRED
+    assert _parse_hcl_str_list(kit_tf_text, "kit_top_optional") == draft_change.KIT_TOP_OPTIONAL
+    assert _parse_hcl_str_list(kit_tf_text, "kit_tf_required") == draft_change.KIT_TF_REQUIRED
+    assert _parse_hcl_str_list(kit_tf_text, "kit_tf_optional") == draft_change.KIT_TF_OPTIONAL
+    assert _parse_hcl_str_list(kit_tf_text, "kit_tf_strings") == draft_change.KIT_TF_STRINGS
+    assert _parse_hcl_str_list(kit_tf_text, "kit_tf_lists") == draft_change.KIT_TF_LISTS
+    assert _parse_hcl_str_list(kit_tf_text, "kit_policy_required") == draft_change.KIT_POLICY_REQUIRED
+    assert _parse_hcl_str_list(kit_tf_text, "kit_policy_strings") == draft_change.KIT_POLICY_STRINGS
+    assert draft_change.KIT_POLICY_ATTRIBUTES == (draft_change.KIT_POLICY_REQUIRED | draft_change.KIT_POLICY_STRINGS)
+
+    # Top-level section names in kit.tf's kit_unknown check must match the sections handled by _validate_kit_yaml_op.
+    top_sections_match = re.search(
+        r"concat\(local\.kit_top_required,\s*local\.kit_top_optional,\s*\[([^\]]+)\]\)",
+        kit_tf_text,
+    )
+    assert top_sections_match is not None, "could not find top-level sections list in kit.tf"
+    tf_top_sections = frozenset(re.findall(r'"([^"]+)"', top_sections_match.group(1)))
+    assert tf_top_sections == frozenset({"terraform", "model_labels", "bundles"})
+
+    # Every terraform.* key must be accounted for by strings, lists, or dedicated int/mapping handlers.
+    tf_all = draft_change.KIT_TF_REQUIRED | draft_change.KIT_TF_OPTIONAL
+    tf_special = tf_all - (draft_change.KIT_TF_STRINGS | draft_change.KIT_TF_LISTS)
+    assert tf_special == frozenset({"trace_view_days", "grant_policies"})
+
+    # Bundle names must stay in step with modules/bundle-vars/main.tf.
+    assert _parse_hcl_str_list(bundle_vars_text, "bundle_names") == draft_change.KIT_BUNDLES
+
+
+def test_kit_default_model_services_matches_model_services_yml() -> None:
+    """Fix 8: KIT_DEFAULT_MODEL_SERVICES equals bundles/core/resources/model_services.yml service names minus cap_assistant."""
+    doc = yaml.safe_load(MODEL_SERVICES_YML_SRC.read_text(encoding="utf-8"))
+    svc_map = doc["resources"]["model_services"]
+    service_names = frozenset(str(val.get("model_service_id") or key) for key, val in svc_map.items())
+    assert "cap_assistant" in service_names
+    assert draft_change.ADMIN_ONLY_MODEL_SERVICES == frozenset({"cap_assistant"})
+    assert draft_change.KIT_DEFAULT_MODEL_SERVICES == service_names - draft_change.ADMIN_ONLY_MODEL_SERVICES
+
+
+def test_edit_inputs_refuses_anchor_alias_kit_yaml_before_yaml_safe_load(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fix 2 (kills M13): installed kit.yaml with YAML anchor/alias is refused by check_plain_yaml BEFORE yaml.safe_load."""
+    anchored_kit = (
+        _default_realistic_kit_yaml()
+        .replace('warehouse_id: "wh11111111111111"', 'warehouse_id: &a "wh11111111111111"')
+        .replace('admin_app_name: "cap-admin"', "admin_app_name: *a")
+    )
+    assert "&a" in anchored_kit and "*a" in anchored_kit
+    env_dirs = _setup_inputs_env(tmp_path, kit_yaml=anchored_kit)
+
+    safe_load_calls: list[Any] = []
+
+    def _forbid_safe_load(*args: Any, **kwargs: Any) -> Any:
+        safe_load_calls.append((args, kwargs))
+        raise AssertionError("yaml.safe_load must not be called before plain-YAML guard refuses anchors/aliases")
+
+    monkeypatch.setattr(yaml, "safe_load", _forbid_safe_load)
+
+    ops = [{"file": "kit.yaml", "op": "set", "path": ["terraform", "trace_view_days"], "value": 45}]
+    with pytest.raises(ValueError, match=r"installed kit\.yaml is not plain YAML.*(anchor|alias)"):
+        draft_change.draft_change(
+            action="edit_inputs",
+            env=ENV,
+            change_id="edit-anchored-kit",
+            base_release=env_dirs["base_release"],
+            installed_digest=env_dirs["installed_digest"],
+            edits_json=json.dumps(ops),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+        )
+    assert safe_load_calls == []
+    assert list(env_dirs["changes_volume"].iterdir()) == []
+
+    # Also verify plain_yaml.problems acts as an independent pre-safe_load guard even if check_plain_yaml returns [].
+    class _NoopChanges:
+        @staticmethod
+        def check_plain_yaml(_text: str) -> list[str]:
+            return []
+
+    anchored_path = tmp_path / "anchored_kit.yaml"
+    anchored_path.write_text(anchored_kit, encoding="utf-8")
+    with pytest.raises(ValueError, match=r"plain_yaml check.*(anchor|alias)"):
+        draft_change._read_plain_kit_yaml(anchored_path, _NoopChanges())  # type: ignore[arg-type]
+    assert safe_load_calls == []
+
+
+def test_edit_inputs_refuses_undefined_extra_model_services_and_allows_defined(tmp_path: Path) -> None:
+    """Fix 3 (kills M22): edit_inputs refuses setting/adding undefined services (or cap_assistant) in extra_model_services."""
+    env_dirs = _setup_inputs_env(tmp_path)
+
+    def _run(ops: list[dict[str, Any]], cid: str, dirs: dict[str, Any] = env_dirs) -> Any:
+        return draft_change.draft_change(
+            action="edit_inputs",
+            env=ENV,
+            change_id=cid,
+            base_release=dirs["base_release"],
+            installed_digest=dirs["installed_digest"],
+            edits_json=json.dumps(ops),
+            releases_volume=dirs["releases_volume"],
+            inputs_volume=dirs["inputs_volume"],
+            changes_volume=dirs["changes_volume"],
+        )
+
+    # add_unique with undefined service -> refused
+    with pytest.raises(ValueError, match="not defined in bundles/core"):
+        _run(
+            [{"file": "kit.yaml", "op": "add_unique", "path": ["terraform", "extra_model_services"], "value": "no_such_svc"}],
+            "extra-add-undef",
+        )
+
+    # set with undefined service -> refused
+    with pytest.raises(ValueError, match="not defined in bundles/core"):
+        _run(
+            [{"file": "kit.yaml", "op": "set", "path": ["terraform", "extra_model_services"], "value": ["coding_opus", "no_such_svc"]}],
+            "extra-set-undef",
+        )
+
+    # set with cap_assistant -> refused
+    with pytest.raises(ValueError, match="cap_assistant"):
+        _run(
+            [{"file": "kit.yaml", "op": "set", "path": ["terraform", "extra_model_services"], "value": ["coding_opus", "cap_assistant"]}],
+            "extra-set-asst",
+        )
+
+    # set with duplicate entries -> refused
+    with pytest.raises(ValueError, match="duplicate"):
+        _run(
+            [{"file": "kit.yaml", "op": "set", "path": ["terraform", "extra_model_services"], "value": ["coding_opus", "coding_opus"]}],
+            "extra-set-dup",
+        )
+
+    assert list(env_dirs["changes_volume"].iterdir()) == []
+
+    # Positive check: adding a defined service (coding_opus from model_services_dev.yml) succeeds.
+    kit_no_extra = _default_realistic_kit_yaml().replace('extra_model_services: ["coding_opus"]', "extra_model_services: []")
+    env_no_extra = _setup_inputs_env(tmp_path / "no_extra_ok", kit_yaml=kit_no_extra)
+    res = _run(
+        [{"file": "kit.yaml", "op": "add_unique", "path": ["terraform", "extra_model_services"], "value": "coding_opus"}],
+        "extra-add-valid",
+        dirs=env_no_extra,
+    )
+    assert res["ok"] is True
+
+
+def test_set_op_refuses_json_type_changes_strictly(tmp_path: Path) -> None:
+    """Fix 4 (kills M9): _apply_document_op and edit_inputs refuse every JSON type change on `set`."""
+    # Direct _apply_document_op tests hit the type-preservation guard directly (independent of schema pre-checks).
+    cases: list[tuple[dict[str, Any], list[str], Any]] = [
+        ({"terraform": {"trace_view_days": 30}}, ["terraform", "trace_view_days"], "30"),
+        ({"terraform": {"trace_view_days": 30}}, ["terraform", "trace_view_days"], True),
+        ({"terraform": {"trace_view_days": 30}}, ["terraform", "trace_view_days"], 30.0),
+        ({"flag": True}, ["flag"], 1),
+        ({"warehouse_id": "wh111"}, ["warehouse_id"], 111),
+        ({"terraform": {"model_service_users": ["a@b.com"]}}, ["terraform", "model_service_users"], "a@b.com"),
+        ({"model_labels": {"coding_default": "Default"}}, ["model_labels"], ["coding_default"]),
+    ]
+    for doc, path, bad_val in cases:
+        before = json.dumps(doc, sort_keys=True)
+        with pytest.raises(ValueError, match="type mismatch"):
+            draft_change._apply_document_op(doc, {"op": "set", "path": path, "value": bad_val})
+        assert json.dumps(doc, sort_keys=True) == before
+
+    # End-to-end edit_inputs also refuses string-for-int, bool-for-int, int-for-str, and str-for-list.
+    env_dirs = _setup_inputs_env(tmp_path)
+    for cid, op in (
+        ("m9-int-to-str", {"file": "kit.yaml", "op": "set", "path": ["terraform", "trace_view_days"], "value": "45"}),
+        ("m9-int-to-bool", {"file": "kit.yaml", "op": "set", "path": ["terraform", "trace_view_days"], "value": False}),
+        ("m9-str-to-int", {"file": "kit.yaml", "op": "set", "path": ["warehouse_id"], "value": 999}),
+        ("m9-list-to-str", {"file": "kit.yaml", "op": "set", "path": ["terraform", "obs_readers"], "value": "x@y.com"}),
+    ):
+        with pytest.raises(ValueError):
+            draft_change.draft_change(
+                action="edit_inputs",
+                env=ENV,
+                change_id=cid,
+                base_release=env_dirs["base_release"],
+                installed_digest=env_dirs["installed_digest"],
+                edits_json=json.dumps([op]),
+                releases_volume=env_dirs["releases_volume"],
+                inputs_volume=env_dirs["inputs_volume"],
+                changes_volume=env_dirs["changes_volume"],
+            )
+    assert list(env_dirs["changes_volume"].iterdir()) == []
+
+
+def test_edit_inputs_round_trip_check_catches_corrupted_dump_plain_yaml(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fix 4 (kills M14): corrupted/non-round-tripping dump_plain_yaml output is caught and refused with ValueError."""
+    env_dirs = _setup_inputs_env(tmp_path)
+    real_dump = draft_change.dump_plain_yaml
+
+    # Case 1: valid plain YAML whose parsed value disagrees with `doc` (45 -> 99),
+    # so check_plain_yaml, plain_yaml.problems, check_kit_yaml, and check_inputs would all pass!
+    def _corrupted_value_dump(doc: Any) -> str:
+        corrupted = json.loads(json.dumps(doc))
+        corrupted["terraform"]["trace_view_days"] = 99
+        return real_dump(corrupted)
+
+    monkeypatch.setattr(draft_change, "dump_plain_yaml", _corrupted_value_dump)
+
+    ops = [{"file": "kit.yaml", "op": "set", "path": ["terraform", "trace_view_days"], "value": 45}]
+    with pytest.raises(ValueError, match="round-trip equality check"):
+        draft_change.draft_change(
+            action="edit_inputs",
+            env=ENV,
+            change_id="edit-bad-roundtrip-val",
+            base_release=env_dirs["base_release"],
+            installed_digest=env_dirs["installed_digest"],
+            edits_json=json.dumps(ops),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+        )
+
+    # Case 2: type drift on serialization (int 45 serialized as quoted string "45")
+    def _corrupted_type_dump(doc: Any) -> str:
+        return real_dump(doc).replace("trace_view_days: 45", 'trace_view_days: "45"')
+
+    monkeypatch.setattr(draft_change, "dump_plain_yaml", _corrupted_type_dump)
+    with pytest.raises(ValueError, match="round-trip equality check"):
+        draft_change.draft_change(
+            action="edit_inputs",
+            env=ENV,
+            change_id="edit-bad-roundtrip-type",
+            base_release=env_dirs["base_release"],
+            installed_digest=env_dirs["installed_digest"],
+            edits_json=json.dumps(ops),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+        )
+    assert list(env_dirs["changes_volume"].iterdir()) == []
+
+
+def test_dump_json_preserving_format_non_ascii_and_unicode_escapes(tmp_path: Path) -> None:
+    """Fix 5: untouched non-ASCII chars (e.g. em-dashes) stay literal when installed JSON has no \\u escapes."""
+    raw_literal = '{\n  "title": "Coding — default",\n  "items": [\n    "a"\n  ]\n}\n'
+    doc_literal = json.loads(raw_literal)
+    doc_literal["items"] = ["a", "b"]
+    dumped_literal = draft_change._dump_json_preserving_format(doc_literal, raw_literal)
+    assert "Coding — default" in dumped_literal
+    assert "\\u2014" not in dumped_literal
+
+    raw_escaped = '{\n  "title": "Coding \\u2014 default",\n  "items": [\n    "a"\n  ]\n}\n'
+    doc_escaped = json.loads(raw_escaped)
+    doc_escaped["items"] = ["a", "b"]
+    dumped_escaped = draft_change._dump_json_preserving_format(doc_escaped, raw_escaped)
+    assert "Coding \\u2014 default" in dumped_escaped
+    assert "—" not in dumped_escaped
+
+    # End-to-end set_harness_models with an em-dash in an untouched field of coding-agent-config.json.
+    cfg_doc = json.loads(_default_realistic_coding_agent_config())
+    cfg_doc["smart_defaults"] = {
+        "tiers": [
+            {
+                "name": "standard",
+                "description": "Default — everyday coding",
+                "recommended_model": "test_cat.cap_gateway.coding_default",
+            }
+        ],
+    }
+    raw_cfg = json.dumps(cfg_doc, indent=2, sort_keys=False, ensure_ascii=False) + "\n"
+    assert "Default — everyday coding" in raw_cfg
+    assert "\\u" not in raw_cfg
+
+    env_dirs = _setup_inputs_env(tmp_path, coding_agent_config=raw_cfg)
+    payload = {
+        "agent": "CODING_AGENT_CLAUDE_CODE",
+        "model_services": [
+            "test_cat.cap_gateway.coding_default",
+            "test_cat.cap_gateway.coding_fast",
+        ],
+        "default_models": {
+            "default_model": "test_cat.cap_gateway.coding_default",
+            "default_sonnet_model": "test_cat.cap_gateway.coding_default",
+            "default_haiku_model": "test_cat.cap_gateway.coding_fast",
+        },
+    }
+    res = draft_change.draft_change(
+        action="set_harness_models",
+        env=ENV,
+        change_id="harness-non-ascii",
+        base_release=env_dirs["base_release"],
+        installed_digest=env_dirs["installed_digest"],
+        edits_json=json.dumps(payload),
+        releases_volume=env_dirs["releases_volume"],
+        inputs_volume=env_dirs["inputs_volume"],
+        changes_volume=env_dirs["changes_volume"],
+    )
+    assert res["ok"] is True
+    out_cfg = (
+        env_dirs["changes_volume"] / "harness-non-ascii" / "files" / "config" / ENV / "coding-agent-config.json"
+    ).read_text(encoding="utf-8")
+    assert "Default — everyday coding" in out_cfg
+    assert "\\u2014" not in out_cfg
+
+
+def test_edit_inputs_and_set_harness_models_fold_by_into_change_note(tmp_path: Path) -> None:
+    """Fix 7: validated `by` is folded into change.json["note"] for both edit_inputs and set_harness_models."""
+    env_dirs = _setup_inputs_env(tmp_path)
+    edit_ops = json.dumps([{"file": "kit.yaml", "op": "set", "path": ["terraform", "trace_view_days"], "value": 60}])
+    harness_payload = json.dumps({
+        "agent": "CODING_AGENT_CLAUDE_CODE",
+        "model_services": [
+            "test_cat.cap_gateway.coding_default",
+            "test_cat.cap_gateway.coding_fast",
+        ],
+        "default_models": {
+            "default_model": "test_cat.cap_gateway.coding_default",
+            "default_sonnet_model": "test_cat.cap_gateway.coding_default",
+            "default_haiku_model": "test_cat.cap_gateway.coding_fast",
+        },
+    })
+
+    cases = [
+        ("edit_inputs", edit_ops, "note-edit-both", "alice@example.com\r\n", "Extend trace window", "by alice@example.com: Extend trace window"),
+        ("edit_inputs", edit_ops, "note-edit-by-only", "alice@example.com", "", "by alice@example.com"),
+        ("edit_inputs", edit_ops, "note-edit-note-only", "", "Extend trace window", "Extend trace window"),
+        ("set_harness_models", harness_payload, "note-harness-both", "bob@example.com", "Drop opus", "by bob@example.com: Drop opus"),
+        ("set_harness_models", harness_payload, "note-harness-by-only", "bob@example.com", "", "by bob@example.com"),
+        ("set_harness_models", harness_payload, "note-harness-note-only", "", "Drop opus", "Drop opus"),
+    ]
+    for action, payload_json, cid, by_val, note_val, expected_note in cases:
+        res = draft_change.draft_change(
+            action=action,
+            env=ENV,
+            change_id=cid,
+            base_release=env_dirs["base_release"],
+            installed_digest=env_dirs["installed_digest"],
+            edits_json=payload_json,
+            by=by_val,
+            note=note_val,
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+        )
+        assert res["ok"] is True
+        meta = json.loads((env_dirs["changes_volume"] / cid / "change.json").read_text(encoding="utf-8"))
+        assert meta["note"] == expected_note
+
+
+def test_edit_inputs_and_set_harness_models_require_non_empty_installed_digest(tmp_path: Path) -> None:
+    """Fix 8: both edit_inputs and set_harness_models refuse empty installed_digest early with a clear message."""
+    env_dirs = _setup_inputs_env(tmp_path)
+    # Even if a v0 config/<env> directory exists under releases_volume, editing inputs requires an installed digest.
+    v0_dir = env_dirs["releases_volume"] / "config" / ENV
+    v0_dir.mkdir(parents=True, exist_ok=True)
+    (v0_dir / "kit.yaml").write_text(_default_realistic_kit_yaml(), encoding="utf-8")
+    (v0_dir / "coding-agent-config.json").write_text(_default_realistic_coding_agent_config(), encoding="utf-8")
+    (v0_dir / "kill-switch.json").write_text(_default_realistic_kill_switch(), encoding="utf-8")
+    (v0_dir / "client.json").write_text('{"claude_code": "2.1.312"}\n', encoding="utf-8")
+
+    expected_msg = (
+        "installed_digest is required for edit_inputs/set_harness_models: "
+        "run bootstrap/upgrade before editing inputs"
+    )
+    with pytest.raises(ValueError, match=re.escape(expected_msg)):
+        draft_change.draft_change(
+            action="edit_inputs",
+            env=ENV,
+            change_id="edit-empty-digest",
+            base_release=env_dirs["base_release"],
+            installed_digest="",
+            edits_json=json.dumps([{"file": "kit.yaml", "op": "set", "path": ["terraform", "trace_view_days"], "value": 45}]),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+        )
+
+    with pytest.raises(ValueError, match=re.escape(expected_msg)):
+        draft_change.draft_change(
+            action="set_harness_models",
+            env=ENV,
+            change_id="harness-empty-digest",
+            base_release=env_dirs["base_release"],
+            installed_digest="",
+            edits_json=json.dumps({
+                "agent": "CODING_AGENT_CLAUDE_CODE",
+                "model_services": ["test_cat.cap_gateway.coding_default"],
+                "default_models": {"default_model": "test_cat.cap_gateway.coding_default"},
+            }),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+        )
+
+    assert list(env_dirs["changes_volume"].iterdir()) == []
+
+
+def test_edit_inputs_and_set_harness_models_refuse_digest_mismatch(tmp_path: Path) -> None:
+    """Installed inputs on disk that do not hash to `installed_digest` are refused for both actions."""
+    edit_ops = json.dumps([{"file": "kit.yaml", "op": "set", "path": ["terraform", "trace_view_days"], "value": 45}])
+    harness_payload = json.dumps({
+        "agent": "CODING_AGENT_CLAUDE_CODE",
+        "model_services": ["test_cat.cap_gateway.coding_default"],
+        "default_models": {"default_model": "test_cat.cap_gateway.coding_default"},
+    })
+
+    for action, payload_json, cid in (
+        ("edit_inputs", edit_ops, "edit-digest-mismatch"),
+        ("set_harness_models", harness_payload, "harness-digest-mismatch"),
+    ):
+        env_dirs = _setup_inputs_env(tmp_path / action)
+        installed_dir = env_dirs["inputs_volume"] / ENV / env_dirs["installed_digest"]
+        # Tamper with an installed file AND remove INPUTS so the digest check itself fires (not INPUTS manifest mismatch).
+        (installed_dir / "config" / ENV / "kill-switch.json").write_text(
+            '{"killed_model_services": ["coding_fast"]}\n',
+            encoding="utf-8",
+        )
+        (installed_dir / "INPUTS").unlink()
+
+        with pytest.raises(ValueError, match="installed inputs digest mismatch"):
+            draft_change.draft_change(
+                action=action,
+                env=ENV,
+                change_id=cid,
+                base_release=env_dirs["base_release"],
+                installed_digest=env_dirs["installed_digest"],
+                edits_json=payload_json,
+                releases_volume=env_dirs["releases_volume"],
+                inputs_volume=env_dirs["inputs_volume"],
+                changes_volume=env_dirs["changes_volume"],
+            )
+        assert list(env_dirs["changes_volume"].iterdir()) == []
+
+
+def test_edit_inputs_and_set_harness_models_refuse_inputs_manifest_mismatch(tmp_path: Path) -> None:
+    """Tampering an input file after INPUTS was written is refused with the INPUTS manifest mismatch error."""
+    edit_ops = json.dumps([{"file": "kit.yaml", "op": "set", "path": ["terraform", "trace_view_days"], "value": 45}])
+    harness_payload = json.dumps({
+        "agent": "CODING_AGENT_CLAUDE_CODE",
+        "model_services": ["test_cat.cap_gateway.coding_default"],
+        "default_models": {"default_model": "test_cat.cap_gateway.coding_default"},
+    })
+
+    for action, payload_json, cid in (
+        ("edit_inputs", edit_ops, "edit-manifest-mismatch"),
+        ("set_harness_models", harness_payload, "harness-manifest-mismatch"),
+    ):
+        env_dirs = _setup_inputs_env(tmp_path / action)
+        installed_dir = env_dirs["inputs_volume"] / ENV / env_dirs["installed_digest"]
+        (installed_dir / "config" / ENV / "kill-switch.json").write_text(
+            '{"killed_model_services": ["coding_fast"]}\n',
+            encoding="utf-8",
+        )
+
+        with pytest.raises(ValueError, match="installed inputs directory does not match its INPUTS manifest"):
+            draft_change.draft_change(
+                action=action,
+                env=ENV,
+                change_id=cid,
+                base_release=env_dirs["base_release"],
+                installed_digest=env_dirs["installed_digest"],
+                edits_json=payload_json,
+                releases_volume=env_dirs["releases_volume"],
+                inputs_volume=env_dirs["inputs_volume"],
+                changes_volume=env_dirs["changes_volume"],
+            )
+        assert list(env_dirs["changes_volume"].iterdir()) == []
+
+
+def test_set_harness_models_kit_yaml_readback_tripwire(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fix 6 (kills N2): set_harness_models refuses if sibling kit.yaml is modified in bytes or parsed value."""
+    payload = json.dumps({
+        "agent": "CODING_AGENT_CLAUDE_CODE",
+        "model_services": ["test_cat.cap_gateway.coding_default"],
+        "default_models": {"default_model": "test_cat.cap_gateway.coding_default"},
+    })
+    orig_write_text = Path.write_text
+
+    # Case 1: raw byte change only (parsed YAML identical, e.g. trailing comment).
+    env_raw = _setup_inputs_env(tmp_path / "raw_bytes")
+
+    def _tamper_kit_raw(self: Path, data: str, *args: Any, **kwargs: Any) -> int:
+        res = orig_write_text(self, data, *args, **kwargs)
+        if self.name == "coding-agent-config.json":
+            sibling_kit = self.parent / "kit.yaml"
+            orig_write_text(sibling_kit, sibling_kit.read_text(encoding="utf-8") + "# tampered\n", encoding="utf-8")
+        return res
+
+    monkeypatch.setattr(Path, "write_text", _tamper_kit_raw)
+    with pytest.raises(ValueError, match="set_harness_models must not modify kit.yaml"):
+        draft_change.draft_change(
+            action="set_harness_models",
+            env=ENV,
+            change_id="harness-kit-raw-tamper",
+            base_release=env_raw["base_release"],
+            installed_digest=env_raw["installed_digest"],
+            edits_json=payload,
+            releases_volume=env_raw["releases_volume"],
+            inputs_volume=env_raw["inputs_volume"],
+            changes_volume=env_raw["changes_volume"],
+        )
+    assert list(env_raw["changes_volume"].iterdir()) == []
+
+    # Case 2: parsed value change (trace_view_days: 30 -> 45, which check_kit_yaml itself would allow).
+    env_val = _setup_inputs_env(tmp_path / "parsed_val")
+
+    def _tamper_kit_val(self: Path, data: str, *args: Any, **kwargs: Any) -> int:
+        res = orig_write_text(self, data, *args, **kwargs)
+        if self.name == "coding-agent-config.json":
+            sibling_kit = self.parent / "kit.yaml"
+            orig_write_text(
+                sibling_kit,
+                sibling_kit.read_text(encoding="utf-8").replace("trace_view_days: 30", "trace_view_days: 45"),
+                encoding="utf-8",
+            )
+        return res
+
+    monkeypatch.setattr(Path, "write_text", _tamper_kit_val)
+    with pytest.raises(ValueError, match="set_harness_models must not modify kit.yaml"):
+        draft_change.draft_change(
+            action="set_harness_models",
+            env=ENV,
+            change_id="harness-kit-val-tamper",
+            base_release=env_val["base_release"],
+            installed_digest=env_val["installed_digest"],
+            edits_json=payload,
+            releases_volume=env_val["releases_volume"],
+            inputs_volume=env_val["inputs_volume"],
+            changes_volume=env_val["changes_volume"],
+        )
+    assert list(env_val["changes_volume"].iterdir()) == []

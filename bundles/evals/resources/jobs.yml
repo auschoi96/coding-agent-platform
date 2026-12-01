@@ -978,10 +978,13 @@ resources:
       name: cap-draft-change
       email_notifications: *on_failure_email
       description: >-
-        Deterministic change-set drafter for benchmark adoption and baseline promotion (evals/harbor/cap_harbor/draft_change.py).
-        Verifies both MANIFEST SHA-256 == base_release and ops/cap_kit_ops/changes.py against MANIFEST before extracting from
-        /Volumes/<catalog>/cap_ops/releases/<base_release>/, enforces gate.py's baseline eligibility rule on promote_baseline,
-        and writes a new change set under /Volumes/<catalog>/cap_ops/changes/<change_id>/.
+        Deterministic change-set drafter for benchmark adoption, baseline promotion, and input edits
+        (evals/harbor/cap_harbor/draft_change.py: adopt, promote_baseline, edit_inputs, set_harness_models).
+        Verifies both MANIFEST SHA-256 == base_release and anchored release files (ops/cap_kit_ops/changes.py,
+        bundles/core/resources/model_services*.yml) against MANIFEST before extracting from
+        /Volumes/<catalog>/cap_ops/releases/<base_release>/, enforces gate.py's baseline eligibility rule on promote_baseline
+        and the verified release's changes.py rules on input edits, and writes a new change set under
+        /Volumes/<catalog>/cap_ops/changes/<change_id>/.
         No Sandbox, no trial_secret, and zero model tokens.
       run_as:
         service_principal_name: ${var.eval_application_id}
@@ -999,6 +1002,8 @@ resources:
         - name: installed_digest
           default: ""
         - name: note
+          default: ""
+        - name: edits_json
           default: ""
         - name: primary_example_id
           default: ""
@@ -1051,6 +1056,7 @@ resources:
               - --base-release={{job.parameters.base_release}}
               - --installed-digest={{job.parameters.installed_digest}}
               - --note={{job.parameters.note}}
+              - --edits-json={{job.parameters.edits_json}}
               - --primary-example-id={{job.parameters.primary_example_id}}
               - --gen-id={{job.parameters.gen_id}}
               - --task-repo={{job.parameters.task_repo}}

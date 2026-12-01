@@ -1,22 +1,30 @@
-"""Deterministic change-set drafter for benchmark adoption and baseline promotion (`cap-draft-change`).
+"""Deterministic change-set drafter for benchmark adoption, baseline promotion, and input edits (`cap-draft-change`).
 
 Runs via `cap_kit_evals.run` on Databricks Serverless (`run_as: cap-eval`, zero Sandbox, zero secrets).
 Never writes `change.json` or `cap_ops/changes/` directly:
 1. Validates every path-forming parameter against strict allowlist regexes (blocking `.`, `..`, `/`, `\\`).
 2. Enforces `os.path.realpath` containment under fixed volume roots and rejects any symlinks.
 3. Enforces draft-time entry-count (`CHANGE_ENTRIES = 10_000`) and byte-size (`FILE_MAX = 1 MiB`, `CHANGE_MAX = 20 MiB`) bounds.
-4. Extracts ONLY `MANIFEST` and `ops/cap_kit_ops/changes.py` from `<releases_volume>/<base_release>/cap-kit-*.zip`
-   into a temporary directory, verifying BOTH `sha256(MANIFEST) == base_release` AND that `ops/cap_kit_ops/changes.py`'s
-   SHA-256 matches its single entry in `MANIFEST` before writing or executing anything.
+4. Extracts ONLY `MANIFEST`, `ops/cap_kit_ops/changes.py`, and anchored `bundles/core/resources/model_services*.yml`
+   from `<releases_volume>/<base_release>/cap-kit-*.zip` into a temporary directory, verifying BOTH
+   `sha256(MANIFEST) == base_release` AND that every extracted file's SHA-256 matches its single entry in `MANIFEST`
+   before writing or executing anything.
 5. Refuses to overwrite an existing `<changes_volume>/<change_id>` or `<changes_volume>/<change_id>.partial`.
-6. Delegates `adopt` to `adopt_benchmark.adopt_benchmark()` and `promote_baseline` to plain-YAML `accepted.yaml` update
-   checked by `gate.load_accepted()`, `gate.check_accepted_runs_spark()` / `gate.validate_accepted_runs()`, and
-   `plain_yaml.problems()`, then invokes the verified release's `changes.py draft`.
+6. Delegates:
+   - `adopt` to `adopt_benchmark.adopt_benchmark()`;
+   - `promote_baseline` to plain-YAML `accepted.yaml` update checked by `gate.load_accepted()`,
+     `gate.check_accepted_runs_spark()` / `gate.validate_accepted_runs()`, and `plain_yaml.problems()`;
+   - `edit_inputs` to strict structured operations on `kit.yaml` and `kill-switch.json` only, checked by the verified
+     installed release's `changes.check_kit_yaml()` and `changes.check_inputs()`;
+   - `set_harness_models` to typed model-list / default-model updates on `coding-agent-config.json` only, checked
+     against `update_mask`, `cap_assistant` exclusion, anchored `bundles/core` services, grants, and Codex templates;
+   then invokes the verified release's `changes.py draft`.
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import math
@@ -26,12 +34,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import zipfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-ACTIONS = ("adopt", "promote_baseline")
+ACTIONS = ("adopt", "promote_baseline", "edit_inputs", "set_harness_models")
 ENV_RE = re.compile(r"^[a-z][a-z0-9-]*$")
 CHANGE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -40,6 +49,96 @@ WORK_TYPE_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9 _.-]{0,63}$")
 RUN_ID_RE = re.compile(r"^job-[A-Za-z0-9._-]{1,64}$")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029]")
+
+# Bounds for edit_inputs and set_harness_models (Databricks Jobs API job_parameters cap is ~10 KB).
+MAX_EDITS_BYTES = 8192
+MAX_EDITS_OPS = 50
+MAX_PATH_DEPTH = 8
+
+EDIT_INPUTS_FILES = ("kit.yaml", "kill-switch.json")
+EDIT_INPUTS_OPS = ("set", "delete", "add_unique", "remove")
+
+# Derived from infra/terraform/workspace/coding_agent_config.tf:41 update_mask.
+CODING_AGENT_UPDATE_MASK_KEYS = frozenset({
+    "default_agent",
+    "enabled_agents",
+    "mcp_servers",
+    "skills",
+    "smart_defaults",
+})
+KIT_DEFAULT_MODEL_SERVICES = frozenset({"coding_default", "coding_fast", "coding_codex"})
+ADMIN_ONLY_MODEL_SERVICES = frozenset({"cap_assistant"})
+
+# Derived from infra/terraform/workspace/kit.tf:26-41.
+KIT_TOP_REQUIRED = frozenset({
+    "catalog",
+    "workspace_host",
+    "workspace_id",
+    "account_id",
+    "warehouse_id",
+    "kit_folder",
+    "ci_client_id",
+    "probe_client_id",
+    "eval_client_id",
+    "trial_client_id",
+})
+KIT_TOP_OPTIONAL = frozenset({"image_publisher_client_id", "provisioning_client_id"})
+KIT_BUNDLES = frozenset({"core", "telemetry", "evals", "admin"})
+KIT_TF_REQUIRED = frozenset({
+    "eval_job_deployers",
+    "obs_readers",
+    "model_service_users",
+    "eval_readers",
+    "trace_table",
+})
+KIT_TF_OPTIONAL = frozenset({
+    "extra_model_services",
+    "developer_owned_model_services",
+    "trace_writers",
+    "trace_row_filter_function",
+    "trace_readers",
+    "trace_view_days",
+    "sensitive_tool_pattern",
+    "transcript_readers",
+    "grant_policies",
+    "admin_app_name",
+    "secret_recorders",
+})
+KIT_TF_STRINGS = frozenset({
+    "trace_table",
+    "trace_row_filter_function",
+    "sensitive_tool_pattern",
+    "admin_app_name",
+})
+KIT_TF_LISTS = frozenset({
+    "eval_job_deployers",
+    "obs_readers",
+    "model_service_users",
+    "eval_readers",
+    "extra_model_services",
+    "developer_owned_model_services",
+    "trace_writers",
+    "trace_readers",
+    "transcript_readers",
+    "secret_recorders",
+})
+KIT_POLICY_REQUIRED = frozenset({"schema", "for_securable_type", "to_principals", "when_condition"})
+KIT_POLICY_STRINGS = frozenset({"schema", "for_securable_type", "when_condition", "comment"})
+KIT_POLICY_ATTRIBUTES = KIT_POLICY_REQUIRED | KIT_POLICY_STRINGS
+
+AGENT_NAME_RE = re.compile(r"^CODING_AGENT_[A-Z0-9_]+$")
+DEFAULT_MODEL_KEY_RE = re.compile(r"^[a-z][a-z0-9_]*$")
+SERVICE_SHORT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+BUNDLE_VAR_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
+POLICY_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+CODEX_BACKING_RE = re.compile(r"^[a-z0-9-]+$")
+MODEL_SERVICES_MEMBER_RE = re.compile(r"^bundles/core/resources/model_services[^/]*\.yml$")
+CODEX_MODEL_TEMPLATE_PREFIX = "infra/terraform/workspace/modules/client-files/templates/codex-models/"
+CODEX_MODEL_TEMPLATE_SUFFIX = ".json.tftpl"
+
+# Safe unquoted YAML mapping keys (matching kit.tf:88 and excluding YAML_BOOLISH / YAML_NOT_TEXT_KEY / NUMBERISH).
+PLAIN_YAML_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*$")
+YAML_UNSAFE_KEY_RE = re.compile(r"(?i)^(y|n|yes|no|on|off|true|false|null|~)$")
 
 # Matches ops/cap_kit_ops/deploy.py:CHANGE_ENTRIES and ops/cap_kit_ops/changes.py:FILE_MAX, CHANGE_MAX
 CHANGE_ENTRIES = 10_000
@@ -90,6 +189,15 @@ def _check_margin(value: str) -> float:
     return round(val, 4)
 
 
+def _format_change_note(note: str, by: str) -> str:
+    """Fold validated `by` into the change note passed to `changes.py draft`."""
+    if by and note:
+        return f"by {by}: {note}"
+    if by:
+        return f"by {by}"
+    return note
+
+
 def _sanitize_audit_text(value: str, label: str, *, max_len: int = 512, required: bool = False) -> str:
     if not isinstance(value, str):
         raise ValueError(f"invalid {label}: expected string")
@@ -100,6 +208,142 @@ def _sanitize_audit_text(value: str, label: str, *, max_len: int = 512, required
     if required and not cleaned:
         raise ValueError(f"{label} is required and cannot be empty")
     return cleaned
+
+
+def _json_loads_strict(raw: str, label: str) -> Any:
+    """Parse JSON while refusing duplicate keys and non-finite constants (NaN/Infinity)."""
+    def _no_dups(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"{label} contains duplicate JSON key {k!r}")
+            out[k] = v
+        return out
+
+    def _reject_const(token: str) -> Any:
+        raise ValueError(f"{label} contains non-finite JSON constant {token!r}")
+
+    try:
+        return json.loads(raw, object_pairs_hook=_no_dups, parse_constant=_reject_const)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid JSON in {label}: {exc}") from None
+
+
+def _type_tag(value: Any) -> str:
+    """Return a strict JSON type tag that distinguishes Python bool from int."""
+    if value is None:
+        return "null"
+    if type(value) is bool:
+        return "bool"
+    if type(value) is int:
+        return "int"
+    if type(value) is float:
+        return "float"
+    if type(value) is str:
+        return "str"
+    if type(value) is list:
+        return "list"
+    if type(value) is dict:
+        return "dict"
+    return type(value).__name__
+
+
+def _is_scalar(value: Any) -> bool:
+    """Return True for JSON scalars (str, int, finite float, bool); False for None, list, dict."""
+    tag = _type_tag(value)
+    if tag == "float":
+        return math.isfinite(value)
+    return tag in ("str", "int", "bool")
+
+
+def _strict_equal(a: Any, b: Any) -> bool:
+    """Recursive equality with strict type distinction (e.g. True != 1, False != 0, 1 != 1.0)."""
+    if _type_tag(a) != _type_tag(b):
+        return False
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_strict_equal(x, y) for x, y in zip(a, b))
+    if isinstance(a, dict):
+        return set(a) == set(b) and all(_strict_equal(a[k], b[k]) for k in a)
+    return bool(a == b)
+
+
+def _check_finite_values(obj: Any, where: str) -> None:
+    if type(obj) is float and not math.isfinite(obj):
+        raise ValueError(f"non-finite float at {where}")
+    elif isinstance(obj, list):
+        for i, item in enumerate(obj):
+            _check_finite_values(item, f"{where}[{i}]")
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            if not isinstance(k, str):
+                raise ValueError(f"non-string key {k!r} at {where}")
+            _check_finite_values(v, f"{where}.{k}")
+
+
+def dump_plain_yaml(doc: Any) -> str:
+    """Deterministically serialize `doc` as plain YAML: every str value double-quoted, ints/floats/bools plain, no aliases."""
+    import yaml
+
+    _check_finite_values(doc, "kit.yaml")
+
+    class _PlainYamlDumper(yaml.SafeDumper):
+        def ignore_aliases(self, data: Any) -> bool:
+            return True
+
+        def represent_mapping(self, tag: str, mapping: Any, flow_style: bool | None = None) -> Any:
+            node = super().represent_mapping(tag, mapping, flow_style=flow_style)
+            for key_node, _ in node.value:
+                if (
+                    isinstance(key_node, yaml.ScalarNode)
+                    and key_node.tag == "tag:yaml.org,2002:str"
+                    and PLAIN_YAML_KEY_RE.fullmatch(key_node.value)
+                    and not YAML_UNSAFE_KEY_RE.fullmatch(key_node.value)
+                ):
+                    key_node.style = None
+            return node
+
+    def _represent_str(dumper: yaml.SafeDumper, data: str) -> Any:
+        return dumper.represent_scalar("tag:yaml.org,2002:str", data, style='"')
+
+    _PlainYamlDumper.add_representer(str, _represent_str)
+    rendered = yaml.dump(
+        doc,
+        Dumper=_PlainYamlDumper,
+        default_flow_style=False,
+        sort_keys=False,
+        width=10_000,
+        allow_unicode=True,
+    )
+    if not rendered.endswith("\n"):
+        rendered += "\n"
+    return rendered
+
+
+def _detect_json_format(raw_text: str) -> tuple[int | str, bool]:
+    """Detect indentation (tab or space count, default 2) and trailing newline from an installed JSON file."""
+    trailing_newline = raw_text.endswith("\n")
+    indent: int | str = 2
+    lines = raw_text.splitlines()
+    for line in lines[1:]:
+        if not line.strip():
+            continue
+        if line.startswith("\t"):
+            indent = "\t"
+            break
+        leading = len(line) - len(line.lstrip(" "))
+        if leading > 0:
+            indent = leading
+            break
+    return indent, trailing_newline
+
+
+def _dump_json_preserving_format(doc: Any, raw_text: str) -> str:
+    indent, trailing_newline = _detect_json_format(raw_text)
+    ensure_ascii = "\\u" in raw_text
+    rendered = json.dumps(doc, indent=indent, sort_keys=False, ensure_ascii=ensure_ascii)
+    if trailing_newline:
+        rendered += "\n"
+    return rendered
 
 
 def _check_contained(root: Path, target: Path, label: str) -> Path:
@@ -191,7 +435,7 @@ def _anchored(zf: zipfile.ZipFile, manifest: bytes, member: str) -> bytes:
 
 
 def _extract_verified_release(releases_volume: Path, base_release: str, dest: Path) -> Path:
-    """Verify `sha256(MANIFEST) == base_release` AND `ops/cap_kit_ops/changes.py` against MANIFEST before extracting."""
+    """Verify `sha256(MANIFEST) == base_release`, `ops/cap_kit_ops/changes.py`, and anchored model_services*.yml before extracting."""
     release_dir = _check_contained(releases_volume, releases_volume / base_release, "release_dir")
     if not release_dir.is_dir():
         raise ValueError(f"release directory not found: {release_dir}")
@@ -201,6 +445,7 @@ def _extract_verified_release(releases_volume: Path, base_release: str, dest: Pa
     zip_path = _check_contained(release_dir, zips[0], "release_zip")
 
     required_members = ("MANIFEST", "ops/cap_kit_ops/changes.py")
+    anchored_files: dict[str, bytes] = {}
     with zipfile.ZipFile(zip_path, "r") as zf:
         infos = {info.filename: info for info in zf.infolist()}
         for member in required_members:
@@ -216,14 +461,90 @@ def _extract_verified_release(releases_volume: Path, base_release: str, dest: Pa
             raise ValueError(
                 f"release MANIFEST SHA-256 mismatch: expected {base_release}, got {actual_sha}"
             )
-        changes_bytes = _anchored(zf, manifest_bytes, "ops/cap_kit_ops/changes.py")
+        anchored_files["ops/cap_kit_ops/changes.py"] = _anchored(zf, manifest_bytes, "ops/cap_kit_ops/changes.py")
+
+        # Also verify and stage every anchored bundles/core/resources/model_services*.yml listed in MANIFEST.
+        model_service_members: list[str] = []
+        for line in manifest_bytes.decode("utf-8", errors="replace").splitlines():
+            fields = line.split(" ", 2)
+            if len(fields) == 3 and MODEL_SERVICES_MEMBER_RE.fullmatch(fields[2]):
+                if fields[2] not in model_service_members:
+                    model_service_members.append(fields[2])
+        for member in sorted(model_service_members):
+            info = infos.get(member)
+            if info is None:
+                raise ValueError(f"release zip {zip_path.name} missing MANIFEST entry {member!r}")
+            if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                raise ValueError(f"release zip {zip_path.name} entry {member!r} is a symlink")
+            anchored_files[member] = _anchored(zf, manifest_bytes, member)
 
     dest.mkdir(parents=True, exist_ok=True)
     (dest / "MANIFEST").write_bytes(manifest_bytes)
-    changes_dst = dest / "ops" / "cap_kit_ops" / "changes.py"
-    changes_dst.parent.mkdir(parents=True, exist_ok=True)
-    changes_dst.write_bytes(changes_bytes)
+    for member, content in anchored_files.items():
+        member_dst = _check_contained(dest, dest / member, f"release:{member}")
+        member_dst.parent.mkdir(parents=True, exist_ok=True)
+        member_dst.write_bytes(content)
     return dest
+
+
+def _load_verified_changes_module(release_dir: Path) -> types.ModuleType:
+    """Import the verified installed release's own `ops/cap_kit_ops/changes.py` in isolation."""
+    changes_py = _check_contained(release_dir, release_dir / "ops" / "cap_kit_ops" / "changes.py", "changes_py")
+    source = changes_py.read_bytes()
+    name = "cap_release_changes"
+    module = types.ModuleType(name)
+    sys.modules[name] = module  # dataclasses in changes.py look up their own module during class creation
+    try:
+        exec(compile(source, str(changes_py), "exec"), module.__dict__)
+    finally:
+        sys.modules.pop(name, None)
+    return module
+
+
+def _load_anchored_model_services(release_dir: Path, env: str) -> dict[str, str]:
+    """Return `{service_short_name: backing_model_name}` from verified `bundles/core/resources/model_services*.yml`."""
+    import yaml
+
+    res_dir = release_dir / "bundles" / "core" / "resources"
+    files = sorted(
+        p for p in (res_dir.glob("model_services*.yml") if res_dir.is_dir() else [])
+        if p.is_file() and not p.is_symlink()
+    )
+    if not files:
+        raise ValueError("verified release MANIFEST lists no bundles/core/resources/model_services*.yml")
+
+    service_defs: dict[str, dict[str, Any]] = {}
+    for path in files:
+        doc = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        if not isinstance(doc, dict):
+            continue
+        base_svcs = (doc.get("resources") or {}).get("model_services") or {}
+        if isinstance(base_svcs, dict):
+            for key, val in base_svcs.items():
+                if isinstance(val, dict):
+                    service_defs[str(key)] = val
+        target_svcs = (((doc.get("targets") or {}).get(env) or {}).get("resources") or {}).get("model_services") or {}
+        if isinstance(target_svcs, dict):
+            for key, val in target_svcs.items():
+                if isinstance(val, dict):
+                    service_defs[str(key)] = val
+
+    services: dict[str, str] = {}
+    for key, s in service_defs.items():
+        short_name = str(s.get("model_service_id") or key)
+        dests = ((s.get("config") or {}).get("routing") or {}).get("destinations") or []
+        raw_model = ""
+        if isinstance(dests, list) and dests and isinstance(dests[0], dict):
+            ppt = dests[0].get("pay_per_token_config") or {}
+            if isinstance(ppt, dict) and isinstance(ppt.get("model"), str):
+                raw_model = ppt["model"]
+        backing = ""
+        if raw_model.startswith("models/system.ai."):
+            candidate = raw_model.removeprefix("models/system.ai.")
+            if CODEX_BACKING_RE.fullmatch(candidate):
+                backing = candidate
+        services[short_name] = backing
+    return services
 
 
 def _resolve_installed_dir(
@@ -245,6 +566,36 @@ def _resolve_installed_dir(
     staged = tmp_root / "v0_installed"
     _copy_no_symlinks(v0_src, staged / "config" / env)
     return staged
+
+
+def _invoke_changes_draft(
+    *,
+    release: Path,
+    installed: Path,
+    edited: Path,
+    out: Path,
+    env: str,
+    change_id: str,
+    base_release: str,
+    installed_digest: str | None,
+    note: str,
+) -> dict[str, Any]:
+    changes_py = release / "ops" / "cap_kit_ops" / "changes.py"
+    cmd = [
+        sys.executable, "-I", str(changes_py), "draft",
+        "--env", env, "--id", change_id,
+        "--installed", str(installed), "--edited", str(edited),
+        "--base-release", base_release, "--release", str(release),
+        "--out", str(out),
+    ]
+    if installed_digest:
+        cmd += ["--installed-digest", installed_digest]
+    if note:
+        cmd.append(f"--note={note}")
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"changes.py draft failed (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()}")
+    return json.loads(proc.stdout)
 
 
 def _verify_baseline_eligibility(
@@ -363,22 +714,850 @@ def _run_promote_baseline(
 
         _check_tree_no_symlinks_and_bounds(edited, "edited_tree")
 
-        changes_py = release / "ops" / "cap_kit_ops" / "changes.py"
-        cmd = [
-            sys.executable, "-I", str(changes_py), "draft",
-            "--env", env, "--id", change_id,
-            "--installed", str(installed), "--edited", str(edited),
-            "--base-release", base_release, "--release", str(release),
-            "--out", str(out),
+        return _invoke_changes_draft(
+            release=release,
+            installed=installed,
+            edited=edited,
+            out=out,
+            env=env,
+            change_id=change_id,
+            base_release=base_release,
+            installed_digest=installed_digest,
+            note=note,
+        )
+
+
+def _check_edits_json_size(edits_json: str) -> bytes:
+    if not isinstance(edits_json, str) or not edits_json.strip():
+        raise ValueError("edits_json is required and cannot be empty")
+    raw_bytes = edits_json.encode("utf-8")
+    if len(raw_bytes) > MAX_EDITS_BYTES:
+        raise ValueError(f"edits_json ({len(raw_bytes)} bytes) exceeds maximum allowed size of {MAX_EDITS_BYTES} bytes")
+    return raw_bytes
+
+
+def _parse_edit_inputs_payload(edits_json: str) -> list[dict[str, Any]]:
+    """Parse and structurally validate `edits_json` for `action='edit_inputs'`."""
+    _check_edits_json_size(edits_json)
+    parsed = _json_loads_strict(edits_json, "edits_json")
+    if not isinstance(parsed, list):
+        raise ValueError("edits_json for edit_inputs must be a JSON array of operations")
+    if len(parsed) == 0:
+        raise ValueError("edits_json must contain at least 1 operation")
+    if len(parsed) > MAX_EDITS_OPS:
+        raise ValueError(f"edits_json has {len(parsed)} operations; at most {MAX_EDITS_OPS} operations are allowed")
+
+    validated: list[dict[str, Any]] = []
+    for idx, entry in enumerate(parsed):
+        where = f"edits_json[{idx}]"
+        if not isinstance(entry, dict):
+            raise ValueError(f"{where} must be a JSON object")
+        file_name = entry.get("file")
+        if not isinstance(file_name, str) or file_name not in EDIT_INPUTS_FILES:
+            if file_name == "coding-agent-config.json":
+                raise ValueError(
+                    f"{where}: coding-agent-config.json is not editable via edit_inputs; use action='set_harness_models'"
+                )
+            if file_name == "client.json":
+                raise ValueError(
+                    f"{where}: client.json is not editable via edit_inputs (client pins move only with releases)"
+                )
+            raise ValueError(
+                f"{where}: invalid file {file_name!r}; edit_inputs allows only {EDIT_INPUTS_FILES}"
+            )
+
+        op = entry.get("op")
+        if not isinstance(op, str) or op not in EDIT_INPUTS_OPS:
+            raise ValueError(f"{where}: invalid op {op!r}; expected one of {EDIT_INPUTS_OPS}")
+
+        path = entry.get("path")
+        if not isinstance(path, list) or not (1 <= len(path) <= MAX_PATH_DEPTH):
+            raise ValueError(f"{where}: path must be a non-empty list of 1..{MAX_PATH_DEPTH} string keys")
+        for seg_idx, seg in enumerate(path):
+            if not isinstance(seg, str) or not seg or CONTROL_CHARS_RE.search(seg):
+                raise ValueError(f"{where}.path[{seg_idx}] must be a non-empty plain string key")
+
+        keys = set(entry.keys())
+        if op == "set":
+            if keys != {"file", "op", "path", "value"}:
+                raise ValueError(f"{where}: 'set' requires exact keys file, op, path, value")
+            if entry["value"] is None:
+                raise ValueError(f"{where}: 'set' cannot set null; use op='delete' to remove an optional key")
+            _check_finite_values(entry["value"], f"{where}.value")
+        elif op == "delete":
+            if keys != {"file", "op", "path"}:
+                raise ValueError(f"{where}: 'delete' allows only keys file, op, path")
+        elif op == "add_unique":
+            if keys != {"file", "op", "path", "value"}:
+                raise ValueError(f"{where}: 'add_unique' requires exact keys file, op, path, value")
+            if not _is_scalar(entry["value"]):
+                raise ValueError(f"{where}: 'add_unique' value must be a JSON scalar (str, int, float, or bool)")
+        elif op == "remove":
+            has_val = "value" in keys
+            has_match = "match" in keys
+            if has_val == has_match or keys - {"file", "op", "path", "value", "match"}:
+                raise ValueError(f"{where}: 'remove' requires exact keys file, op, path and either 'value' or 'match'")
+            if has_val:
+                if not _is_scalar(entry["value"]):
+                    raise ValueError(f"{where}: 'remove' value must be a JSON scalar (str, int, float, or bool)")
+            else:
+                match = entry["match"]
+                if not isinstance(match, dict) or not match:
+                    raise ValueError(f"{where}: 'remove' match must be a non-empty object of key -> scalar")
+                for mk, mv in match.items():
+                    if not isinstance(mk, str) or not mk or not _is_scalar(mv):
+                        raise ValueError(f"{where}: 'remove' match[{mk!r}] must map a non-empty key to a scalar")
+
+        # Hard refuse terraform.trace_table regardless of op.
+        if file_name == "kit.yaml" and path[:2] == ["terraform", "trace_table"]:
+            raise ValueError(
+                f"{where}: kit.yaml terraform.trace_table cannot be edited via edit_inputs (never auto-filled)"
+            )
+
+        validated.append(entry)
+    return validated
+
+
+def _check_non_blank_str(value: Any, label: str) -> None:
+    if _type_tag(value) != "str" or not value.strip():
+        raise ValueError(f"{label} must be a non-blank string, got {_type_tag(value)}")
+
+
+def _check_str_list(value: Any, label: str) -> None:
+    if _type_tag(value) != "list":
+        raise ValueError(f"{label} must be a list of strings, got {_type_tag(value)}")
+    for i, item in enumerate(value):
+        _check_non_blank_str(item, f"{label}[{i}]")
+
+
+def _check_grant_policy_dict(value: Any, label: str) -> None:
+    if _type_tag(value) != "dict":
+        raise ValueError(f"{label} must be a mapping, got {_type_tag(value)}")
+    if missing := sorted(KIT_POLICY_REQUIRED - set(value)):
+        raise ValueError(f"{label} is missing required attributes: {', '.join(missing)}")
+    if extra := sorted(set(value) - KIT_POLICY_ATTRIBUTES):
+        raise ValueError(f"{label} has unknown attributes: {', '.join(extra)}")
+    for attr in KIT_POLICY_STRINGS:
+        if attr in value:
+            _check_non_blank_str(value[attr], f"{label}.{attr}")
+    _check_str_list(value["to_principals"], f"{label}.to_principals")
+
+
+def _validate_kit_yaml_op(doc: dict[str, Any], op_entry: dict[str, Any]) -> tuple[bool, bool]:
+    """Validate a kit.yaml operation against kit.tf's schema; return `(allow_create_leaf, allow_create_list)`."""
+    op = op_entry["op"]
+    path: list[str] = op_entry["path"]
+    dot_path = ".".join(path)
+
+    if path[:2] == ["terraform", "trace_table"]:
+        raise ValueError("kit.yaml terraform.trace_table cannot be edited via edit_inputs (never auto-filled)")
+
+    top = path[0]
+    if top in KIT_TOP_REQUIRED or top in KIT_TOP_OPTIONAL:
+        if len(path) != 1:
+            raise ValueError(f"kit.yaml {dot_path}: {top} is a scalar string, not a mapping")
+        if op == "delete":
+            if top in KIT_TOP_REQUIRED:
+                raise ValueError(f"kit.yaml {top} is a required key and cannot be deleted")
+            return False, False
+        if op != "set":
+            raise ValueError(f"kit.yaml {top}: op {op!r} is only valid on lists")
+        _check_non_blank_str(op_entry["value"], f"kit.yaml {top}")
+        return top in KIT_TOP_OPTIONAL, False
+
+    if top == "model_labels":
+        if len(path) == 1:
+            if op == "delete":
+                return False, False
+            if op != "set":
+                raise ValueError("kit.yaml model_labels: only 'set' or 'delete' is allowed on a mapping")
+            val = op_entry["value"]
+            if _type_tag(val) != "dict":
+                raise ValueError(f"kit.yaml model_labels must be a mapping, got {_type_tag(val)}")
+            for k, v in val.items():
+                if not SERVICE_SHORT_NAME_RE.fullmatch(k):
+                    raise ValueError(f"kit.yaml model_labels.{k}: invalid service short name")
+                _check_non_blank_str(v, f"kit.yaml model_labels.{k}")
+            return True, False
+        if len(path) == 2:
+            if not SERVICE_SHORT_NAME_RE.fullmatch(path[1]):
+                raise ValueError(f"kit.yaml {dot_path}: invalid service short name {path[1]!r}")
+            if op == "delete":
+                return False, False
+            if op != "set":
+                raise ValueError(f"kit.yaml {dot_path}: op {op!r} is only valid on lists")
+            _check_non_blank_str(op_entry["value"], f"kit.yaml {dot_path}")
+            return True, False
+        raise ValueError(f"kit.yaml {dot_path}: model_labels values are strings, not nested objects")
+
+    if top == "bundles":
+        if len(path) < 2:
+            raise ValueError("kit.yaml bundles cannot be replaced or deleted wholesale; target bundles.<bundle>.<var>")
+        bundle = path[1]
+        if bundle not in KIT_BUNDLES:
+            raise ValueError(f"kit.yaml bundles.{bundle}: unknown bundle (expected one of {sorted(KIT_BUNDLES)})")
+        if len(path) == 2:
+            if op == "delete":
+                return False, False
+            raise ValueError(f"kit.yaml bundles.{bundle}: target individual variable paths bundles.{bundle}.<var>")
+        if len(path) == 3:
+            var_name = path[2]
+            if not BUNDLE_VAR_NAME_RE.fullmatch(var_name):
+                raise ValueError(f"kit.yaml {dot_path}: invalid bundle variable name {var_name!r}")
+            if op == "delete":
+                return False, False
+            if op != "set":
+                raise ValueError(f"kit.yaml {dot_path}: op {op!r} is only valid on lists")
+            _check_non_blank_str(op_entry["value"], f"kit.yaml {dot_path}")
+            return True, False
+        raise ValueError(f"kit.yaml {dot_path}: bundle variable values are strings, not nested objects")
+
+    if top == "terraform":
+        if len(path) == 1:
+            raise ValueError("kit.yaml terraform cannot be replaced or deleted wholesale; target terraform.<key>")
+        tf_key = path[1]
+        if tf_key not in (KIT_TF_REQUIRED | KIT_TF_OPTIONAL):
+            raise ValueError(f"kit.yaml terraform.{tf_key}: unknown terraform key")
+        if tf_key in KIT_TF_LISTS:
+            if len(path) != 2:
+                raise ValueError(f"kit.yaml {dot_path}: terraform.{tf_key} is a list, not a mapping")
+            if op == "delete":
+                if tf_key in KIT_TF_REQUIRED:
+                    raise ValueError(f"kit.yaml terraform.{tf_key} is a required key and cannot be deleted")
+                return False, False
+            if op == "set":
+                _check_str_list(op_entry["value"], f"kit.yaml {dot_path}")
+                return tf_key in KIT_TF_OPTIONAL, False
+            if op == "add_unique":
+                _check_non_blank_str(op_entry["value"], f"kit.yaml {dot_path} element")
+                return False, tf_key in KIT_TF_OPTIONAL
+            # remove
+            return False, False
+        if tf_key in KIT_TF_STRINGS:
+            if len(path) != 2:
+                raise ValueError(f"kit.yaml {dot_path}: terraform.{tf_key} is a string, not a mapping")
+            if op == "delete":
+                if tf_key in KIT_TF_REQUIRED:
+                    raise ValueError(f"kit.yaml terraform.{tf_key} is a required key and cannot be deleted")
+                return False, False
+            if op != "set":
+                raise ValueError(f"kit.yaml {dot_path}: op {op!r} is only valid on lists")
+            _check_non_blank_str(op_entry["value"], f"kit.yaml {dot_path}")
+            return tf_key in KIT_TF_OPTIONAL, False
+        if tf_key == "trace_view_days":
+            if len(path) != 2:
+                raise ValueError(f"kit.yaml {dot_path}: terraform.trace_view_days is an integer, not a mapping")
+            if op == "delete":
+                return False, False
+            if op != "set":
+                raise ValueError(f"kit.yaml {dot_path}: op {op!r} is only valid on lists")
+            val = op_entry["value"]
+            if _type_tag(val) != "int" or not (1 <= val <= 365):
+                raise ValueError(
+                    f"kit.yaml terraform.trace_view_days must be an integer between 1 and 365, got {_type_tag(val)} ({val!r})"
+                )
+            return True, False
+        if tf_key == "grant_policies":
+            if len(path) == 2:
+                if op == "delete":
+                    return False, False
+                if op != "set":
+                    raise ValueError("kit.yaml terraform.grant_policies: only 'set' or 'delete' is allowed on a mapping")
+                val = op_entry["value"]
+                if _type_tag(val) != "dict":
+                    raise ValueError(f"kit.yaml terraform.grant_policies must be a mapping, got {_type_tag(val)}")
+                for pname, pval in val.items():
+                    if not POLICY_NAME_RE.fullmatch(pname):
+                        raise ValueError(f"kit.yaml terraform.grant_policies.{pname}: invalid policy name")
+                    _check_grant_policy_dict(pval, f"kit.yaml terraform.grant_policies.{pname}")
+                return True, False
+            if len(path) == 3:
+                if not POLICY_NAME_RE.fullmatch(path[2]):
+                    raise ValueError(f"kit.yaml {dot_path}: invalid grant policy name {path[2]!r}")
+                if op == "delete":
+                    return False, False
+                if op != "set":
+                    raise ValueError(f"kit.yaml {dot_path}: only 'set' or 'delete' is allowed on a grant policy")
+                _check_grant_policy_dict(op_entry["value"], f"kit.yaml {dot_path}")
+                return True, False
+            if len(path) == 4:
+                attr = path[3]
+                if attr not in KIT_POLICY_ATTRIBUTES:
+                    raise ValueError(f"kit.yaml {dot_path}: unknown grant policy attribute {attr!r}")
+                if op == "delete":
+                    if attr in KIT_POLICY_REQUIRED:
+                        raise ValueError(f"kit.yaml {dot_path}: {attr} is a required grant policy attribute")
+                    return False, False
+                if attr == "to_principals":
+                    if op == "set":
+                        _check_str_list(op_entry["value"], f"kit.yaml {dot_path}")
+                        return False, False
+                    if op == "add_unique":
+                        _check_non_blank_str(op_entry["value"], f"kit.yaml {dot_path} element")
+                        return False, False
+                    return False, False
+                if op != "set":
+                    raise ValueError(f"kit.yaml {dot_path}: op {op!r} is only valid on lists")
+                _check_non_blank_str(op_entry["value"], f"kit.yaml {dot_path}")
+                return attr == "comment", False
+            raise ValueError(f"kit.yaml {dot_path}: unsupported grant_policies path depth")
+
+    raise ValueError(f"kit.yaml {dot_path}: unknown key {top!r}")
+
+
+def _validate_kill_switch_op(op_entry: dict[str, Any]) -> tuple[bool, bool]:
+    """Validate an operation targeting `kill-switch.json`."""
+    op = op_entry["op"]
+    path: list[str] = op_entry["path"]
+    if path != ["killed_model_services"]:
+        raise ValueError(
+            f"kill-switch.json {'.'.join(path)}: only path ['killed_model_services'] may be edited"
+        )
+    if op == "delete":
+        raise ValueError("kill-switch.json killed_model_services is required and cannot be deleted")
+    if op == "set":
+        _check_str_list(op_entry["value"], "kill-switch.json killed_model_services")
+    elif op == "add_unique":
+        _check_non_blank_str(op_entry["value"], "kill-switch.json killed_model_services element")
+    return False, False
+
+
+def _apply_document_op(
+    doc: dict[str, Any],
+    op_entry: dict[str, Any],
+    *,
+    allow_create_leaf: bool = False,
+    allow_create_list: bool = False,
+    allow_create_parents: bool = False,
+) -> bool:
+    """Apply one structured op (`set`, `delete`, `add_unique`, `remove`) to `doc` in-place.
+
+    Returns True if `doc` changed, False only on an `add_unique` no-op (value already present).
+    """
+    op = op_entry["op"]
+    path: list[str] = op_entry["path"]
+    dot_path = ".".join(path)
+
+    parent: Any = doc
+    for i, seg in enumerate(path[:-1]):
+        if not isinstance(parent, dict):
+            raise ValueError(f"cannot traverse non-object at {'.'.join(path[:i])}")
+        if seg not in parent:
+            if allow_create_parents and op in ("set", "add_unique"):
+                parent[seg] = {}
+            else:
+                raise ValueError(f"path {dot_path!r} does not exist (missing {'.'.join(path[:i + 1])!r})")
+        if not isinstance(parent[seg], dict):
+            raise ValueError(f"parent {'.'.join(path[:i + 1])!r} is {_type_tag(parent[seg])}, expected object")
+        parent = parent[seg]
+
+    leaf = path[-1]
+    if op == "set":
+        new_val = copy.deepcopy(op_entry["value"])
+        if leaf in parent:
+            old_val = parent[leaf]
+            if _type_tag(old_val) != _type_tag(new_val):
+                raise ValueError(
+                    f"type mismatch at {dot_path!r}: installed value is {_type_tag(old_val)}, "
+                    f"got {_type_tag(new_val)}"
+                )
+            if _strict_equal(old_val, new_val):
+                raise ValueError(f"unchanged value at {dot_path!r}: value is already {old_val!r}")
+            parent[leaf] = new_val
+            return True
+        if not allow_create_leaf:
+            raise ValueError(f"cannot create unknown or disallowed key {dot_path!r}")
+        parent[leaf] = new_val
+        return True
+
+    if op == "delete":
+        if leaf not in parent:
+            raise ValueError(f"cannot delete missing path {dot_path!r}")
+        del parent[leaf]
+        return True
+
+    if op == "add_unique":
+        val = copy.deepcopy(op_entry["value"])
+        if leaf not in parent:
+            if not allow_create_list:
+                raise ValueError(f"path {dot_path!r} does not exist for add_unique")
+            parent[leaf] = [val]
+            return True
+        target = parent[leaf]
+        if _type_tag(target) != "list":
+            raise ValueError(f"add_unique target {dot_path!r} is {_type_tag(target)}, expected list")
+        if target and _type_tag(target[0]) != _type_tag(val):
+            raise ValueError(
+                f"type mismatch in add_unique at {dot_path!r}: list holds {_type_tag(target[0])}, got {_type_tag(val)}"
+            )
+        if any(_strict_equal(item, val) for item in target):
+            return False  # no-op; falls through to "nothing to draft" if nothing else changed
+        target.append(val)
+        return True
+
+    if op == "remove":
+        if leaf not in parent:
+            raise ValueError(f"path {dot_path!r} does not exist for remove")
+        target = parent[leaf]
+        if _type_tag(target) != "list":
+            raise ValueError(f"remove target {dot_path!r} is {_type_tag(target)}, expected list")
+        if "value" in op_entry:
+            needle = op_entry["value"]
+            kept = [item for item in target if not _strict_equal(item, needle)]
+            if len(kept) == len(target):
+                raise ValueError(f"value {needle!r} not present in {dot_path!r}")
+            parent[leaf] = kept
+            return True
+        match = op_entry["match"]
+        kept = [
+            item
+            for item in target
+            if not (isinstance(item, dict) and all(k in item and _strict_equal(item[k], v) for k, v in match.items()))
         ]
-        if installed_digest:
-            cmd += ["--installed-digest", installed_digest]
-        if note:
-            cmd.append(f"--note={note}")
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        if proc.returncode != 0:
-            raise RuntimeError(f"changes.py draft failed (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()}")
-        return json.loads(proc.stdout)
+        if len(kept) == len(target):
+            raise ValueError(f"no entry matching {match!r} found in {dot_path!r}")
+        parent[leaf] = kept
+        return True
+
+    raise ValueError(f"unsupported op {op!r}")
+
+
+def _validate_kill_switch_doc(
+    ks_doc: Any,
+    *,
+    kit_doc: dict[str, Any],
+    defined_services: dict[str, str],
+) -> None:
+    """Validate `kill-switch.json` against anchored `bundles/core` services and edited `kit.yaml`."""
+    if _type_tag(ks_doc) != "dict" or set(ks_doc.keys()) != {"killed_model_services"}:
+        raise ValueError("kill-switch.json must be a JSON object with only key 'killed_model_services'")
+    killed = ks_doc["killed_model_services"]
+    _check_str_list(killed, "kill-switch.json killed_model_services")
+    if len(killed) != len(set(killed)):
+        raise ValueError("kill-switch.json killed_model_services must not contain duplicate entries")
+
+    extra = set((kit_doc.get("terraform") or {}).get("extra_model_services") or [])
+    killable = (KIT_DEFAULT_MODEL_SERVICES | ADMIN_ONLY_MODEL_SERVICES | extra)
+    for svc in killed:
+        if svc not in defined_services:
+            raise ValueError(
+                f"kill-switch.json lists {svc!r}, which is not a defined model service in bundles/core"
+            )
+        if svc not in killable:
+            raise ValueError(
+                f"kill-switch.json lists {svc!r}, which is not in kit services, cap_assistant, or extra_model_services"
+            )
+
+
+def _read_plain_kit_yaml(kit_path: Path, rel_changes: types.ModuleType) -> tuple[str, dict[str, Any]]:
+    _ensure_harbor_path()
+    import yaml
+    from cap_harbor import plain_yaml
+
+    raw = kit_path.read_text(encoding="utf-8")
+    if problems := rel_changes.check_plain_yaml(raw):
+        raise ValueError(f"installed kit.yaml is not plain YAML: {'; '.join(problems[:5])}")
+    if problems := plain_yaml.problems(raw):
+        raise ValueError(f"installed kit.yaml failed plain_yaml check: {'; '.join(problems[:5])}")
+    doc = yaml.safe_load(raw)
+    if not isinstance(doc, dict):
+        raise ValueError("installed kit.yaml must parse as a YAML mapping")
+    return raw, doc
+
+
+def _run_edit_inputs(
+    *,
+    installed: Path,
+    release: Path,
+    out: Path,
+    env: str,
+    change_id: str,
+    base_release: str,
+    installed_digest: str,
+    note: str,
+    ops: list[dict[str, Any]],
+) -> dict[str, Any]:
+    _ensure_harbor_path()
+    import yaml
+    from cap_harbor import plain_yaml
+
+    rel_changes = _load_verified_changes_module(release)
+    listing = (installed / "INPUTS").read_bytes() if (installed / "INPUTS").is_file() else None
+    old_tree = rel_changes.read_tree(installed, env, listing)
+    if listing is not None and rel_changes.manifest(old_tree) != listing:
+        raise ValueError("installed inputs directory does not match its INPUTS manifest")
+    if rel_changes.digest(old_tree) != installed_digest:
+        raise ValueError(
+            f"installed inputs digest mismatch: expected {installed_digest[:12]}, got {rel_changes.digest(old_tree)[:12]}"
+        )
+
+    with tempfile.TemporaryDirectory(prefix="cap-edit-inputs-") as tmp:
+        edited = Path(tmp) / "edited"
+        _copy_no_symlinks(installed, edited, skip_root_names={"INPUTS"})
+
+        kit_path = edited / "config" / env / "kit.yaml"
+        ks_path = edited / "config" / env / "kill-switch.json"
+        if not kit_path.is_file():
+            raise ValueError(f"installed inputs missing config/{env}/kit.yaml")
+        _, old_kit = _read_plain_kit_yaml(kit_path, rel_changes)
+        new_kit = copy.deepcopy(old_kit)
+
+        old_ks_text: str | None = None
+        old_ks: dict[str, Any] | None = None
+        new_ks: dict[str, Any] | None = None
+        ks_touched = False
+        kit_touched = False
+
+        for op_entry in ops:
+            target_file = op_entry["file"]
+            if target_file == "kit.yaml":
+                kit_touched = True
+                allow_leaf, allow_list = _validate_kit_yaml_op(new_kit, op_entry)
+                allow_parents = op_entry["path"][0] in ("model_labels", "bundles") or (
+                    len(op_entry["path"]) == 3 and op_entry["path"][:2] == ["terraform", "grant_policies"]
+                )
+                _apply_document_op(
+                    new_kit,
+                    op_entry,
+                    allow_create_leaf=allow_leaf,
+                    allow_create_list=allow_list,
+                    allow_create_parents=allow_parents,
+                )
+            elif target_file == "kill-switch.json":
+                if not ks_touched:
+                    if not ks_path.is_file():
+                        raise ValueError(f"installed inputs missing config/{env}/kill-switch.json")
+                    old_ks_text = ks_path.read_text(encoding="utf-8")
+                    parsed_ks = _json_loads_strict(old_ks_text, f"config/{env}/kill-switch.json")
+                    if not isinstance(parsed_ks, dict):
+                        raise ValueError(f"installed config/{env}/kill-switch.json must be a JSON object")
+                    old_ks = parsed_ks
+                    new_ks = copy.deepcopy(old_ks)
+                    ks_touched = True
+                _validate_kill_switch_op(op_entry)
+                assert new_ks is not None
+                _apply_document_op(new_ks, op_entry)
+
+        # Defense-in-depth invariant: terraform.trace_table may never change via edit_inputs.
+        old_trace_table = (old_kit.get("terraform") or {}).get("trace_table") if isinstance(old_kit.get("terraform"), dict) else None
+        new_trace_table = (new_kit.get("terraform") or {}).get("trace_table") if isinstance(new_kit.get("terraform"), dict) else None
+        if not _strict_equal(old_trace_table, new_trace_table):
+            raise ValueError("kit.yaml terraform.trace_table cannot be edited via edit_inputs (never auto-filled)")
+
+        # If extra_model_services changed, verify against anchored bundles/core and refuse cap_assistant.
+        old_extra = (old_kit.get("terraform") or {}).get("extra_model_services") if isinstance(old_kit.get("terraform"), dict) else None
+        new_extra = (new_kit.get("terraform") or {}).get("extra_model_services") if isinstance(new_kit.get("terraform"), dict) else None
+        defined_services: dict[str, str] | None = None
+        if not _strict_equal(old_extra, new_extra):
+            if isinstance(new_extra, list):
+                if len(new_extra) != len(set(new_extra)):
+                    raise ValueError("terraform.extra_model_services must not contain duplicate entries")
+                if "cap_assistant" in new_extra:
+                    raise ValueError("cap_assistant is admin-only and cannot be added to terraform.extra_model_services")
+                defined_services = _load_anchored_model_services(release, env)
+                for svc in new_extra:
+                    if svc not in defined_services:
+                        raise ValueError(
+                            f"terraform.extra_model_services lists {svc!r}, which is not defined in bundles/core"
+                        )
+
+        if ks_touched:
+            assert new_ks is not None
+            if defined_services is None:
+                defined_services = _load_anchored_model_services(release, env)
+            _validate_kill_switch_doc(new_ks, kit_doc=new_kit, defined_services=defined_services)
+
+        # Only re-serialize a file when its parsed content actually changed so a duplicate add_unique
+        # no-op never strips comments or bytes and cleanly falls through to "nothing to draft".
+        if kit_touched and not _strict_equal(new_kit, old_kit):
+            rendered_kit = dump_plain_yaml(new_kit)
+            if problems := rel_changes.check_plain_yaml(rendered_kit):
+                raise ValueError(f"rendered kit.yaml failed changes.check_plain_yaml: {'; '.join(problems[:5])}")
+            if problems := plain_yaml.problems(rendered_kit):
+                raise ValueError(f"rendered kit.yaml failed plain_yaml.problems: {'; '.join(problems[:5])}")
+            reparsed = yaml.safe_load(rendered_kit)
+            if not _strict_equal(reparsed, new_kit):
+                raise ValueError("rendered kit.yaml failed round-trip equality check")
+            kit_path.write_text(rendered_kit, encoding="utf-8")
+
+        if ks_touched and old_ks is not None and new_ks is not None and old_ks_text is not None:
+            if not _strict_equal(new_ks, old_ks):
+                rendered_ks = _dump_json_preserving_format(new_ks, old_ks_text)
+                ks_path.write_text(rendered_ks, encoding="utf-8")
+
+        # Validate the full edited tree with the verified installed release's own changes.py rules
+        # (same check_kit_yaml + check_inputs pair that deploy.py runs at plan time).
+        new_tree = rel_changes.read_tree(edited, env, listing)
+        release_paths = rel_changes.release_paths_of(release)
+        evals_cfg = (new_kit.get("bundles") or {}).get("evals") if isinstance(new_kit.get("bundles"), dict) else None
+        eval_suite = (evals_cfg or {}).get("eval_suite") if isinstance(evals_cfg, dict) else None
+
+        problems = rel_changes.check_kit_yaml(old_kit, new_kit)
+        problems += rel_changes.check_inputs(new_tree, env, release_paths, yaml.safe_load, eval_suite=eval_suite)
+        if problems:
+            raise ValueError("; ".join(problems))
+
+        _check_tree_no_symlinks_and_bounds(edited, "edited_tree")
+
+        return _invoke_changes_draft(
+            release=release,
+            installed=installed,
+            edited=edited,
+            out=out,
+            env=env,
+            change_id=change_id,
+            base_release=base_release,
+            installed_digest=installed_digest,
+            note=note,
+        )
+
+
+def _check_not_cap_assistant(model: str, where: str) -> None:
+    base = model[:-4] if model.endswith("[1m]") else model
+    short = base.split(".")[-1]
+    if base == "cap_assistant" or base.endswith(".cap_gateway.cap_assistant") or short == "cap_assistant":
+        raise ValueError(
+            f"{where}: {model!r} references admin-only cap_assistant, which is forbidden in coding-agent-config.json"
+        )
+
+
+def _parse_set_harness_models_payload(edits_json: str) -> dict[str, Any]:
+    """Parse and structurally validate `edits_json` for `action='set_harness_models'`."""
+    _check_edits_json_size(edits_json)
+    parsed = _json_loads_strict(edits_json, "edits_json")
+    if not isinstance(parsed, dict):
+        raise ValueError("edits_json for set_harness_models must be a JSON object")
+
+    allowed_keys = {"agent", "model_services", "default_models"}
+    extra = sorted(set(parsed) - allowed_keys)
+    if extra:
+        raise ValueError(f"edits_json for set_harness_models has unknown keys: {', '.join(extra)}")
+    for req in ("agent", "model_services"):
+        if req not in parsed:
+            raise ValueError(f"edits_json for set_harness_models is missing required key {req!r}")
+
+    agent = parsed["agent"]
+    if not isinstance(agent, str) or not AGENT_NAME_RE.fullmatch(agent):
+        raise ValueError(f"invalid agent {agent!r}: expected {AGENT_NAME_RE.pattern}")
+
+    model_services = parsed["model_services"]
+    _check_str_list(model_services, "edits_json.model_services")
+    if not model_services:
+        raise ValueError("edits_json.model_services must be a non-empty list")
+    if len(model_services) > MAX_EDITS_OPS:
+        raise ValueError(f"edits_json.model_services has {len(model_services)} entries; max is {MAX_EDITS_OPS}")
+    if len(model_services) != len(set(model_services)):
+        raise ValueError("edits_json.model_services must not contain duplicate entries")
+    for idx, model in enumerate(model_services):
+        _check_not_cap_assistant(model, f"edits_json.model_services[{idx}]")
+
+    default_models: dict[str, str] | None = None
+    if "default_models" in parsed:
+        dm = parsed["default_models"]
+        if _type_tag(dm) != "dict" or not dm:
+            raise ValueError("edits_json.default_models must be a non-empty object mapping default key -> model service")
+        for k, v in dm.items():
+            if not isinstance(k, str) or not DEFAULT_MODEL_KEY_RE.fullmatch(k):
+                raise ValueError(f"invalid default_models key {k!r}")
+            _check_non_blank_str(v, f"edits_json.default_models.{k}")
+            _check_not_cap_assistant(v, f"edits_json.default_models.{k}")
+        default_models = dm
+
+    return {
+        "agent": agent,
+        "model_services": model_services,
+        "default_models": default_models,
+    }
+
+
+def _run_set_harness_models(
+    *,
+    installed: Path,
+    release: Path,
+    out: Path,
+    env: str,
+    change_id: str,
+    base_release: str,
+    installed_digest: str,
+    note: str,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    _ensure_harbor_path()
+    import yaml
+
+    rel_changes = _load_verified_changes_module(release)
+    listing = (installed / "INPUTS").read_bytes() if (installed / "INPUTS").is_file() else None
+    old_tree = rel_changes.read_tree(installed, env, listing)
+    if listing is not None and rel_changes.manifest(old_tree) != listing:
+        raise ValueError("installed inputs directory does not match its INPUTS manifest")
+    if rel_changes.digest(old_tree) != installed_digest:
+        raise ValueError(
+            f"installed inputs digest mismatch: expected {installed_digest[:12]}, got {rel_changes.digest(old_tree)[:12]}"
+        )
+
+    defined_services = _load_anchored_model_services(release, env)
+    release_paths = rel_changes.release_paths_of(release)
+
+    with tempfile.TemporaryDirectory(prefix="cap-set-harness-models-") as tmp:
+        edited = Path(tmp) / "edited"
+        _copy_no_symlinks(installed, edited, skip_root_names={"INPUTS"})
+
+        kit_path = edited / "config" / env / "kit.yaml"
+        cfg_path = edited / "config" / env / "coding-agent-config.json"
+        if not kit_path.is_file():
+            raise ValueError(f"installed inputs missing config/{env}/kit.yaml")
+        if not cfg_path.is_file():
+            raise ValueError(f"installed inputs missing config/{env}/coding-agent-config.json")
+
+        old_kit_raw, old_kit = _read_plain_kit_yaml(kit_path, rel_changes)
+        catalog = old_kit.get("catalog")
+        if not isinstance(catalog, str) or not catalog.strip():
+            raise ValueError("installed kit.yaml is missing a valid catalog")
+        tf_section = old_kit.get("terraform") if isinstance(old_kit.get("terraform"), dict) else {}
+        extra_services = set(tf_section.get("extra_model_services") or [])
+        granted_services = KIT_DEFAULT_MODEL_SERVICES | extra_services
+
+        old_cfg_text = cfg_path.read_text(encoding="utf-8")
+        old_cfg = _json_loads_strict(old_cfg_text, f"config/{env}/coding-agent-config.json")
+        if not isinstance(old_cfg, dict):
+            raise ValueError(f"config/{env}/coding-agent-config.json must be a JSON object")
+        if bad_top := sorted(set(old_cfg.keys()) - CODING_AGENT_UPDATE_MASK_KEYS):
+            raise ValueError(
+                f"coding-agent-config.json contains keys outside update_mask ({sorted(CODING_AGENT_UPDATE_MASK_KEYS)}): "
+                f"{', '.join(bad_top)}"
+            )
+
+        new_cfg = copy.deepcopy(old_cfg)
+        enabled_agents = new_cfg.get("enabled_agents")
+        if not isinstance(enabled_agents, list) or not enabled_agents:
+            raise ValueError("coding-agent-config.json enabled_agents must be a non-empty list")
+
+        agent = payload["agent"]
+        matches = [
+            idx for idx, entry in enumerate(enabled_agents)
+            if isinstance(entry, dict) and entry.get("agent") == agent
+        ]
+        if len(matches) != 1:
+            raise ValueError(
+                f"expected exactly 1 enabled_agents entry for {agent!r} in coding-agent-config.json, found {len(matches)}"
+            )
+
+        agent_entry = enabled_agents[matches[0]]
+        agent_config = agent_entry.get("config")
+        if not isinstance(agent_config, dict):
+            agent_config = {}
+            agent_entry["config"] = agent_config
+        models_section = agent_config.get("models")
+        if not isinstance(models_section, dict):
+            models_section = {}
+            agent_config["models"] = models_section
+
+        new_model_services: list[str] = list(payload["model_services"])
+        if payload["default_models"] is not None:
+            new_default_models: dict[str, str] = dict(payload["default_models"])
+        else:
+            existing_defaults = agent_config.get("default_models")
+            new_default_models = dict(existing_defaults) if isinstance(existing_defaults, dict) else {}
+
+        # Validate every model service and default model against catalog, anchored bundles/core, grants, and Codex templates.
+        expected_prefix = f"{catalog}.cap_gateway."
+        for where_label, model in (
+            [(f"model_services[{i}]", m) for i, m in enumerate(new_model_services)]
+            + [(f"default_models.{k}", v) for k, v in new_default_models.items()]
+        ):
+            if not isinstance(model, str):
+                raise ValueError(f"{where_label} must be a string")
+            _check_not_cap_assistant(model, where_label)
+            if ".cap_gateway." not in model:
+                raise ValueError(
+                    f"{where_label}: {model!r} must be an org model service '{catalog}.cap_gateway.<service>'"
+                )
+            if not model.startswith(expected_prefix):
+                raise ValueError(
+                    f"{where_label}: {model!r} is not in installed catalog {catalog!r}"
+                )
+            svc_short = model[len(expected_prefix):]
+            if not svc_short or "." in svc_short:
+                raise ValueError(f"{where_label}: invalid org model service name {model!r}")
+            if svc_short not in defined_services:
+                raise ValueError(
+                    f"{where_label}: {model!r} is not a defined model service in bundles/core for {env}"
+                )
+            if svc_short not in granted_services:
+                raise ValueError(
+                    f"{where_label}: {model!r} is not in granted org services ({sorted(granted_services)})"
+                )
+            if agent == "CODING_AGENT_CODEX":
+                backing = defined_services.get(svc_short, "")
+                template_path = f"{CODEX_MODEL_TEMPLATE_PREFIX}{backing}{CODEX_MODEL_TEMPLATE_SUFFIX}"
+                if not backing or template_path not in release_paths:
+                    raise ValueError(
+                        f"{where_label}: Codex model service {svc_short!r} "
+                        f"(backed by {backing or 'unknown model'}) has no codex-models template in release MANIFEST"
+                    )
+
+        # Every default_models.* value must be in this agent's models.model_services.
+        model_set = set(new_model_services)
+        for k, v in new_default_models.items():
+            if v not in model_set:
+                raise ValueError(
+                    f"default_models.{k} ({v!r}) is not in {agent}'s model_services ({new_model_services!r})"
+                )
+
+        models_section["model_services"] = new_model_services
+        if payload["default_models"] is not None:
+            agent_config["default_models"] = new_default_models
+
+        # Defense in depth: confirm top-level update_mask keys and zero cap_assistant references across the entire config.
+        if bad_top := sorted(set(new_cfg.keys()) - CODING_AGENT_UPDATE_MASK_KEYS):
+            raise ValueError(f"coding-agent-config.json contains keys outside update_mask: {', '.join(bad_top)}")
+        for entry in new_cfg.get("enabled_agents") or []:
+            if not isinstance(entry, dict):
+                continue
+            ec = entry.get("config") or {}
+            if not isinstance(ec, dict):
+                continue
+            for m in (ec.get("models") or {}).get("model_services") or []:
+                if isinstance(m, str):
+                    _check_not_cap_assistant(m, f"enabled_agents[{entry.get('agent')}].models.model_services")
+            for k, v in (ec.get("default_models") or {}).items():
+                if isinstance(v, str):
+                    _check_not_cap_assistant(v, f"enabled_agents[{entry.get('agent')}].default_models.{k}")
+        smart = new_cfg.get("smart_defaults")
+        if isinstance(smart, dict):
+            for idx, tier in enumerate(smart.get("tiers") or []):
+                if isinstance(tier, dict) and isinstance(tier.get("recommended_model"), str):
+                    _check_not_cap_assistant(tier["recommended_model"], f"smart_defaults.tiers[{idx}].recommended_model")
+
+        # Only overwrite when changed so unchanged edits cleanly refuse as "nothing to draft".
+        if not _strict_equal(new_cfg, old_cfg):
+            rendered_cfg = _dump_json_preserving_format(new_cfg, old_cfg_text)
+            cfg_path.write_text(rendered_cfg, encoding="utf-8")
+
+        edited_kit_raw, edited_kit = _read_plain_kit_yaml(kit_path, rel_changes)
+        if edited_kit_raw != old_kit_raw or not _strict_equal(old_kit, edited_kit):
+            raise ValueError("set_harness_models must not modify kit.yaml")
+        new_tree = rel_changes.read_tree(edited, env, listing)
+        evals_cfg = (edited_kit.get("bundles") or {}).get("evals") if isinstance(edited_kit.get("bundles"), dict) else None
+        eval_suite = (evals_cfg or {}).get("eval_suite") if isinstance(evals_cfg, dict) else None
+        problems = rel_changes.check_kit_yaml(old_kit, edited_kit)
+        problems += rel_changes.check_inputs(new_tree, env, release_paths, yaml.safe_load, eval_suite=eval_suite)
+        if problems:
+            raise ValueError("; ".join(problems))
+
+        _check_tree_no_symlinks_and_bounds(edited, "edited_tree")
+
+        return _invoke_changes_draft(
+            release=release,
+            installed=installed,
+            edited=edited,
+            out=out,
+            env=env,
+            change_id=change_id,
+            base_release=base_release,
+            installed_digest=installed_digest,
+            note=note,
+        )
 
 
 def draft_change(
@@ -389,6 +1568,7 @@ def draft_change(
     base_release: str,
     installed_digest: str = "",
     note: str = "",
+    edits_json: str = "",
     releases_volume: Path,
     inputs_volume: Path,
     changes_volume: Path,
@@ -420,11 +1600,19 @@ def draft_change(
     _check_regex(SHA256_RE, installed_digest, "installed_digest", allow_empty=True)
     clean_note = _sanitize_audit_text(note, "note")
 
+    if action in ("edit_inputs", "set_harness_models") and not installed_digest:
+        raise ValueError(
+            "installed_digest is required for edit_inputs/set_harness_models: "
+            "run bootstrap/upgrade before editing inputs"
+        )
+
     # Validate action-specific parameters before touching any volume/release on disk.
     checked_margin = 0.10
     checked_date = ""
     clean_reason = ""
     clean_by = ""
+    parsed_ops: list[dict[str, Any]] = []
+    parsed_harness_payload: dict[str, Any] = {}
     if action == "adopt":
         if sessions_volume is None:
             raise ValueError("sessions_volume is required for action='adopt'")
@@ -435,11 +1623,17 @@ def draft_change(
         _check_regex(SAFE_ID_RE, suite_name, "suite_name")
         _check_regex(WORK_TYPE_RE, work_type, "work_type")
         checked_margin = _check_margin(margin)
-    else:
+    elif action == "promote_baseline":
         _check_regex(RUN_ID_RE, run_id, "run_id")
         checked_date = _check_date(accepted_on)
         clean_reason = _sanitize_audit_text(reason, "reason", required=True)
         clean_by = _sanitize_audit_text(by, "by")
+    elif action == "edit_inputs":
+        clean_by = _sanitize_audit_text(by, "by")
+        parsed_ops = _parse_edit_inputs_payload(edits_json)
+    else:  # set_harness_models
+        clean_by = _sanitize_audit_text(by, "by")
+        parsed_harness_payload = _parse_set_harness_models_payload(edits_json)
 
     # Fail closed if destination or partial folder already exists (never overwrite).
     if changes_volume.is_symlink() or not changes_volume.is_dir():
@@ -492,7 +1686,7 @@ def draft_change(
                 installed_digest=installed_digest or None,
                 note=clean_note,
             )
-        else:
+        elif action == "promote_baseline":
             summary = _run_promote_baseline(
                 installed=installed_dir,
                 release=release_dir,
@@ -512,6 +1706,30 @@ def draft_change(
                 review_dataset=review_dataset,
                 code_dir=code_dir,
                 baseline_validator=baseline_validator,
+            )
+        elif action == "edit_inputs":
+            summary = _run_edit_inputs(
+                installed=installed_dir,
+                release=release_dir,
+                out=out_dir,
+                env=env,
+                change_id=change_id,
+                base_release=base_release,
+                installed_digest=installed_digest,
+                note=_format_change_note(clean_note, clean_by),
+                ops=parsed_ops,
+            )
+        else:
+            summary = _run_set_harness_models(
+                installed=installed_dir,
+                release=release_dir,
+                out=out_dir,
+                env=env,
+                change_id=change_id,
+                base_release=base_release,
+                installed_digest=installed_digest,
+                note=_format_change_note(clean_note, clean_by),
+                payload=parsed_harness_payload,
             )
 
     return {
@@ -539,6 +1757,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--base-release", required=True)
     p.add_argument("--installed-digest", default="")
     p.add_argument("--note", default="")
+    p.add_argument("--edits-json", default="")
     # adopt parameters
     p.add_argument("--primary-example-id", default="")
     p.add_argument("--gen-id", default="")
@@ -570,6 +1789,7 @@ def main(argv: list[str] | None = None) -> None:
             base_release=a.base_release,
             installed_digest=a.installed_digest,
             note=a.note,
+            edits_json=a.edits_json,
             releases_volume=a.releases_volume,
             inputs_volume=a.inputs_volume,
             changes_volume=a.changes_volume,
