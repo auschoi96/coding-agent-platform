@@ -1,0 +1,246 @@
+import type { ReactNode } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { MemoryRouter } from 'react-router';
+import { describe, expect, it, vi } from 'vitest';
+
+const queryState = new Map<string, Record<string, unknown>>();
+
+vi.mock('@databricks/appkit-ui/react', () => {
+  const passthrough = (tag: 'div' | 'span' | 'button' | 'table' | 'thead' | 'tbody' | 'tr' | 'th' | 'td') => {
+    function MockUi({ children }: { children?: ReactNode; [k: string]: unknown }) {
+      if (tag === 'button') return <button type="button">{children}</button>;
+      if (tag === 'span') return <span>{children}</span>;
+      if (tag === 'table') return <table>{children}</table>;
+      if (tag === 'thead') return <thead>{children}</thead>;
+      if (tag === 'tbody') return <tbody>{children}</tbody>;
+      if (tag === 'tr') return <tr>{children}</tr>;
+      if (tag === 'th') return <th>{children}</th>;
+      if (tag === 'td') return <td>{children}</td>;
+      return <div>{children}</div>;
+    }
+    return MockUi;
+  };
+  return {
+    Badge: passthrough('span'),
+    Button: passthrough('button'),
+    Card: passthrough('div'),
+    CardContent: passthrough('div'),
+    CardDescription: passthrough('div'),
+    CardFooter: passthrough('div'),
+    CardHeader: passthrough('div'),
+    CardTitle: passthrough('div'),
+    Empty: passthrough('div'),
+    EmptyDescription: passthrough('div'),
+    EmptyHeader: passthrough('div'),
+    EmptyTitle: passthrough('div'),
+    Skeleton: passthrough('div'),
+    Table: passthrough('table'),
+    TableBody: passthrough('tbody'),
+    TableCell: passthrough('td'),
+    TableHead: passthrough('th'),
+    TableHeader: passthrough('thead'),
+    TableRow: passthrough('tr'),
+    Tabs: passthrough('div'),
+    TabsContent: passthrough('div'),
+    TabsList: passthrough('div'),
+    TabsTrigger: passthrough('button'),
+    Tooltip: passthrough('div'),
+    TooltipContent: passthrough('div'),
+    TooltipTrigger: passthrough('span'),
+  };
+});
+
+vi.mock('@/lib/kit', () => ({
+  NO_PARAMS: {},
+  useCatalogParams: () => ({ catalog: { __sqlType: 'STRING', value: 'test_cat' } }),
+  useKit: () => ({ workspaceUrl: 'https://example.databricks.com', catalog: 'test_cat', target: 'dev' }),
+  workspaceLink: (_kit: unknown, p: string) => `https://example.databricks.com${p}`,
+}));
+
+vi.mock('@/lib/swr-query', () => ({
+  useSwrAnalyticsQuery: (queryKey: string) =>
+    queryState.get(queryKey) ?? {
+      data: [],
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: null,
+    },
+  useSwrReviewQueue: () => ({
+    row: null,
+    created: false,
+    loading: false,
+    warming: false,
+    refreshing: false,
+    asOf: null,
+    error: null,
+  }),
+}));
+
+import { EvalsPage } from './Evals';
+
+function okState<T>(data: T[]) {
+  return { data, loading: false, warming: false, refreshing: false, asOf: null, error: null };
+}
+
+describe('EvalsPage (III-4 & III-6)', () => {
+  it('renders p50/p95 duration, $/pass (unknown when unpriced, never $0), Costs more badge, and no Pareto chart', () => {
+    queryState.set('integrity_summary', okState([{ trials_scanned: 10, hack: 0, suspicious: 0, no_trajectory: 0 }]));
+    queryState.set(
+      'quality_summary',
+      okState([{ trials: 5, lint_new: 0, security_new_high: 0, secrets_new: 0, trials_with_extra_files: 0 }])
+    );
+    queryState.set(
+      'gate_results',
+      okState([
+        {
+          run_id: 'job-101',
+          harness: 'claude-code',
+          model: 'test_cat.cap_gateway.coding_default',
+          variant: '',
+          suite: 'suites/smoke.yaml',
+          trigger: 'one_time',
+          verdict: 'no_detectable_change',
+          reasons: [],
+          mde: 0.1,
+          pass_at_1: 0.8,
+          baseline_pass_at_1: 0.8,
+          delta: 0,
+          valid_trials: 10,
+          excluded_trials: 0,
+          est_list_cost_per_success: null,
+          gated_at: '2026-11-30T00:00:00Z',
+          card_verdict: 'safe',
+          card_better: 'false',
+          card_costs_more: 'costs more: +32% input tokens',
+          card_margin: '0.10',
+          card_comparison: 'job-101',
+          card_arm: 'current',
+        },
+        {
+          run_id: 'job-101-v2',
+          harness: 'claude-code',
+          model: 'test_cat.cap_gateway.coding_default',
+          variant: 'arm:v2',
+          suite: 'suites/smoke.yaml',
+          trigger: 'one_time',
+          verdict: 'improvement',
+          reasons: [],
+          mde: 0.1,
+          pass_at_1: 0.9,
+          baseline_pass_at_1: 0.8,
+          delta: 0.1,
+          valid_trials: 10,
+          excluded_trials: 0,
+          est_list_cost_per_success: 1.45,
+          gated_at: '2026-11-30T00:00:00Z',
+          card_verdict: 'safe',
+          card_better: 'true',
+          card_costs_more: 'no rise in input tokens per trial',
+          card_margin: '0.10',
+          card_comparison: 'job-101',
+          card_arm: 'v2',
+        },
+      ])
+    );
+    queryState.set(
+      'eval_arm_latency',
+      okState([
+        { run_id: 'job-101', p50_sec: 45, p95_sec: 130, trial_count: 10 },
+        { run_id: 'job-101-v2', p50_sec: 75, p95_sec: 210, trial_count: 10 },
+      ])
+    );
+    queryState.set('eval_runs', okState([]));
+    queryState.set('session_failure_clusters', okState([]));
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <EvalsPage />
+      </MemoryRouter>
+    );
+
+    expect(html).toContain('p50 / p95');
+    expect(html).toContain('$/pass');
+    expect(html).toContain('45s / 2m 10s');
+    expect(html).toContain('1m 15s / 3m 30s');
+    expect(html).toContain('unknown');
+    expect(html).toContain('$1.45');
+    expect(html).not.toContain('$0');
+    expect((html.match(/Costs more/g) ?? []).length).toBeGreaterThanOrEqual(2);
+    const tbodyHtml = html.slice(html.indexOf('<tbody'));
+    expect(tbodyHtml).toContain('Costs more');
+    expect(html.toLowerCase()).not.toContain('pareto');
+  });
+
+  it('renders Deterministic Failure Clusters with <U+XXXX> escaping and Send to Benchmarks wizard link', () => {
+    queryState.set('integrity_summary', okState([{ trials_scanned: 0, hack: 0, suspicious: 0, no_trajectory: 0 }]));
+    queryState.set(
+      'quality_summary',
+      okState([{ trials: 0, lint_new: 0, security_new_high: 0, secrets_new: 0, trials_with_extra_files: 0 }])
+    );
+    queryState.set('gate_results', okState([]));
+    queryState.set('eval_arm_latency', okState([]));
+    queryState.set('eval_runs', okState([]));
+    queryState.set(
+      'session_failure_clusters',
+      okState([
+        {
+          rule: 'tool_error',
+          harness: 'claude-code',
+          tool_signature: 'Bash',
+          session_count: 12,
+          latest_at: '2026-11-30T02:00:00Z',
+        },
+        {
+          rule: 'looped\u200B',
+          harness: 'claude-code',
+          tool_signature: 'Bash, Read\uE001',
+          session_count: 7,
+          latest_at: '2026-11-30T01:00:00Z',
+        },
+      ])
+    );
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <EvalsPage />
+      </MemoryRouter>
+    );
+
+    expect(html).toContain('Deterministic Failure Clusters');
+    expect(html).toContain('/benchmarks?rule=tool_error&amp;harness=claude-code');
+    expect(html).toContain('>Send to Benchmarks wizard</a>');
+    expect(html).toContain('looped&lt;U+200B&gt;');
+    expect(html).toContain('Read&lt;U+E001&gt;');
+    expect(html).toContain('Send to Benchmarks wizard');
+    expect(html).toContain('Rule name contains unsupported characters');
+    expect(html).not.toContain('%E2%80%8B');
+  });
+
+  it('fresh install, no data: renders clean empty states for empty harbor_trials, harbor_gate_results, and session_review clusters', () => {
+    queryState.set('integrity_summary', okState([]));
+    queryState.set('quality_summary', okState([]));
+    queryState.set('gate_results', okState([]));
+    queryState.set('eval_arm_latency', okState([]));
+    queryState.set('eval_runs', okState([]));
+    queryState.set('session_failure_clusters', okState([]));
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <EvalsPage />
+      </MemoryRouter>
+    );
+
+    expect(html).toContain('Deterministic Failure Clusters');
+    expect(html).toContain('No flagged session clusters recorded yet');
+    expect(html).not.toContain('$0');
+  });
+});
+
+import { escapeInvisibleChars as _escapeInvisibleLensCf } from '../lib/format';
+describe('escapeInvisibleChars Cf coverage (U+FFF9)', () => {
+  it('escapes Cf characters outside Default_Ignorable_Code_Point such as U+FFF9', () => {
+    expect(_escapeInvisibleLensCf('flag\ufff9x')).toBe('flag<U+FFF9>x');
+  });
+});

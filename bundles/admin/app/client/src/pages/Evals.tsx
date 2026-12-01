@@ -1,4 +1,5 @@
-import { Fragment, useState } from 'react';
+import { Fragment, useMemo, useState } from 'react';
+import { Link } from 'react-router';
 import {
   Badge,
   Button,
@@ -42,7 +43,10 @@ import { cn } from '@/lib/utils';
 import {
   ago,
   conclusionTone,
+  costPerPass,
   count,
+  durationSec,
+  escapeInvisibleChars,
   firstReason,
   gateVerdict,
   groupGateRows,
@@ -50,6 +54,7 @@ import {
   pct,
   reasonLines,
   runTiming,
+  sanitizeClusterParam,
   shortModel,
   signed,
   utc,
@@ -261,6 +266,15 @@ interface PromoteTarget {
 export function EvalsPage() {
   const params = useCatalogParams();
   const gate = useSwrAnalyticsQuery('gate_results', params);
+  const latency = useSwrAnalyticsQuery('eval_arm_latency', params);
+  const clusters = useSwrAnalyticsQuery('session_failure_clusters', params);
+  const latencyByRun = useMemo(() => {
+    const map = new Map<string, { p50_sec: number | null; p95_sec: number | null; trial_count: number }>();
+    for (const row of latency.data ?? []) {
+      map.set(row.run_id, row);
+    }
+    return map;
+  }, [latency.data]);
   const latest = gate.data?.[0];
   const latestVerdict = latest ? gateVerdict(latest) : null;
   const latestReasons = latest ? reasonLines(latest.reasons) : [];
@@ -350,6 +364,9 @@ export function EvalsPage() {
     const isGrouped = Boolean(armMeta);
     const suiteLabel = (r.suite ?? '').replace(/^suites\//, '') || '—';
     const promotable = isPromotableRun(r.run_id, v.rung);
+    const runLatency = latencyByRun.get(r.run_id);
+    const latencyLabel = runLatency ? `${durationSec(runLatency.p50_sec)} / ${durationSec(runLatency.p95_sec)}` : '—';
+    const costLabel = costPerPass(r.est_list_cost_per_success);
     return (
       <TableRow key={r.run_id} className={isGrouped ? 'bg-muted/25' : undefined}>
         <TableCell title={utc(r.gated_at)} className={cn(isGrouped ? 'border-l-2 border-l-primary pl-6' : 'pl-4')}>
@@ -379,6 +396,13 @@ export function EvalsPage() {
         <TableCell className="text-right tabular-nums">
           {count(r.valid_trials)} · {count(r.excluded_trials)}
         </TableCell>
+        <TableCell
+          className="text-right tabular-nums text-xs whitespace-nowrap"
+          title={runLatency ? `${count(runLatency.trial_count)} trials` : 'No trial timing rows'}
+        >
+          {latencyLabel}
+        </TableCell>
+        <TableCell className="text-right tabular-nums text-xs whitespace-nowrap">{costLabel}</TableCell>
         <TableCell className="max-w-72 whitespace-normal" title={reasonTip}>
           <div className="flex flex-wrap items-center gap-1">
             <StatusBadge tone={v.tone}>{v.label}</StatusBadge>
@@ -629,6 +653,8 @@ export function EvalsPage() {
                       <TableHead className="text-right">pass@1</TableHead>
                       <TableHead className="text-right">vs baseline</TableHead>
                       <TableHead className="text-right">Valid · excluded</TableHead>
+                      <TableHead className="text-right">p50 / p95</TableHead>
+                      <TableHead className="text-right">$/pass</TableHead>
                       <TableHead>Verdict</TableHead>
                       <TableHead className="pr-4 text-right">Action</TableHead>
                     </TableRow>
@@ -641,7 +667,7 @@ export function EvalsPage() {
                         <Fragment key={`comp-${entry.comparisonId}`}>
                           <TableRow className="bg-muted/55 hover:bg-muted/55">
                             <TableCell
-                              colSpan={9}
+                              colSpan={11}
                               className="border-l-2 border-l-primary py-1.5 pl-4 text-xs font-medium text-muted-foreground"
                             >
                               Comparison {entry.comparisonId} · {entry.rows.length}{' '}
@@ -665,6 +691,85 @@ export function EvalsPage() {
           <JobRuns />
         </TabsContent>
       </Tabs>
+
+      <Panel
+        title="Deterministic Failure Clusters"
+        description="Flagged sessions grouped deterministically by rule, harness, and tool signature (zero LLM calls, zero raw transcripts or emails)."
+        source="cap_evals.session_review (aggregate counts only)"
+        asOf={clusters.asOf}
+        refreshing={clusters.refreshing}
+        flush
+      >
+        <DataState
+          data={clusters.data}
+          loading={clusters.loading}
+          warming={clusters.warming}
+          error={clusters.error}
+          empty="No flagged session clusters recorded yet. Clusters appear after cap-session-review flags developer sessions."
+          hint="Reading session review clusters requires SELECT on cap_evals.session_review (session_reviewers)."
+        >
+          {(rows) => (
+            <Table>
+              <TableHeader>
+                <TableRow className="bg-muted/35 hover:bg-muted/35">
+                  <TableHead className="pl-4">Rule / Flag</TableHead>
+                  <TableHead>Harness</TableHead>
+                  <TableHead>Tool signature</TableHead>
+                  <TableHead className="text-right">Sessions</TableHead>
+                  <TableHead>Latest</TableHead>
+                  <TableHead className="pr-4 text-right">Action</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {rows.map((c) => {
+                  const safeRule = escapeInvisibleChars(c.rule);
+                  const safeHarness = escapeInvisibleChars(c.harness);
+                  const safeSig = escapeInvisibleChars(c.tool_signature);
+                  const safeRuleParam = sanitizeClusterParam(c.rule);
+                  const safeHarnessParam = sanitizeClusterParam(c.harness);
+                  const wizardUrl = safeRuleParam
+                    ? `/benchmarks?rule=${encodeURIComponent(safeRuleParam)}${safeHarnessParam ? `&harness=${encodeURIComponent(safeHarnessParam)}` : ''}`
+                    : null;
+                  return (
+                    <TableRow key={`${c.rule}::${c.harness}::${c.tool_signature}`}>
+                      <TableCell className="pl-4 font-mono text-xs font-medium">{safeRule}</TableCell>
+                      <TableCell className="text-xs">{safeHarness}</TableCell>
+                      <TableCell className="font-mono text-xs text-muted-foreground max-w-64 truncate" title={safeSig}>
+                        {safeSig}
+                      </TableCell>
+                      <TableCell className="text-right tabular-nums font-medium">{count(c.session_count)}</TableCell>
+                      <TableCell className="text-xs text-muted-foreground" title={utc(c.latest_at)}>
+                        {ago(c.latest_at)}
+                      </TableCell>
+                      <TableCell className="pr-4 text-right whitespace-nowrap">
+                        {wizardUrl ? (
+                          <Button size="sm" variant="outline" asChild>
+                            <Link to={wizardUrl}>Send to Benchmarks wizard</Link>
+                          </Button>
+                        ) : (
+                          <div>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled
+                              title="Rule name contains unsupported characters"
+                            >
+                              Send to Benchmarks wizard
+                            </Button>
+                            <div className="mt-0.5 text-[11px] text-muted-foreground">
+                              Rule name contains unsupported characters
+                            </div>
+                          </div>
+                        )}
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
+          )}
+        </DataState>
+      </Panel>
     </div>
   );
 }

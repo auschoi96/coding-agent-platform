@@ -13,6 +13,7 @@ export const SWR_ALLOWED_QUERY_KEYS: ReadonlySet<string> = new Set([
   'canary_latest',
   'changes',
   'ci_runs',
+  'eval_arm_latency',
   'eval_runs',
   'fleet_sessions_fast',
   'gate_results',
@@ -26,6 +27,7 @@ export const SWR_ALLOWED_QUERY_KEYS: ReadonlySet<string> = new Set([
   'review_pending',
   'secret_expiry',
   'service_usage_7d',
+  'session_failure_clusters',
   'sessions_7d',
 ]);
 

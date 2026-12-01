@@ -431,3 +431,48 @@ export function expiryTone(daysLeft: unknown): Tone {
   if (d < 21) return 'warn';
   return 'good';
 }
+
+export function durationSec(sec: unknown): string {
+  const x = n(sec);
+  if (x === null || x < 0) return '—';
+  const rounded = Math.round(x);
+  if (rounded < 60) return `${rounded}s`;
+  if (rounded < 3600) {
+    const m = Math.floor(rounded / 60);
+    const s = rounded % 60;
+    return s === 0 ? `${m}m` : `${m}m ${s}s`;
+  }
+  return `${(x / 3600).toFixed(1)}h`;
+}
+
+export function costPerPass(v: unknown): string {
+  const x = n(v);
+  if (x === null) return 'unknown';
+  return money(x);
+}
+
+const INVISIBLE_OR_PUA_RE = /[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Co}]/gu;
+
+export function escapeInvisibleChars(v: string | null | undefined): string {
+  if (!v) return '';
+  return v.replace(INVISIBLE_OR_PUA_RE, (ch) => {
+    const cp = ch.codePointAt(0) ?? 0;
+    return `<U+${cp.toString(16).toUpperCase().padStart(4, '0')}>`;
+  });
+}
+
+const SAFE_CLUSTER_PARAM_RE = /^[a-z0-9][a-z0-9_.+-]{0,63}$/i;
+
+export function sanitizeClusterParam(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  return SAFE_CLUSTER_PARAM_RE.test(trimmed) ? trimmed : null;
+}
+
+export function parseClusterFilterParams(search: string): { rule: string | null; harness: string | null } {
+  const qs = new URLSearchParams(search.startsWith('?') ? search.slice(1) : search);
+  return {
+    rule: sanitizeClusterParam(qs.get('rule')),
+    harness: sanitizeClusterParam(qs.get('harness')),
+  };
+}
