@@ -418,6 +418,14 @@ describe('ChangeSetPage — Finding 0 verbatim files panel & updated copy', () =
     for (const c of fixture.multiline_cases) {
       expect(detectInvisibleUnicode(c.input), c.name).toEqual(c.expected_codes);
       const rendered = renderToStaticMarkup(<pre>{renderWithVisibleUnicode(c.input)}</pre>);
+      const renderedText = rendered
+        .replace(/<[^>]+>/g, '')
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&amp;/g, '&')
+        .replace(/&quot;/g, '"')
+        .replace(/&#39;/g, "'");
+      expect(renderedText, `${c.name} rendered text`).toBe(c.expected_escaped);
       for (const code of c.expected_codes) {
         expect(rendered, `${c.name} badge ${code}`).toContain(`data-invisible-unicode="${code}"`);
       }

@@ -483,7 +483,7 @@ def test_report_remote_drift_names_live_vs_repo_routing_and_never_leaks_secrets(
     assert secret_header not in joined
     assert "field comment (live: <redacted> -> repo: <redacted>)" in joined
 
-    # Also supports boolean `remote: True` / `reason: "remote"` and whole-list `destinations` shape
+    # `remote` list shape (and `reason: "remote"` alone without `remote` is ignored)
     shorthand_plan = {
         "plan": {
             "resources.model_services.coding_default": {
@@ -491,10 +491,16 @@ def test_report_remote_drift_names_live_vs_repo_routing_and_never_leaks_secrets(
                 "changes": {
                     "config.routing.destinations": {
                         "action": "update",
-                        "reason": "remote",
-                        "old": [{"pay_per_token_config": {"model": "models/system.ai.databricks-claude-opus-5-5"}}],
+                        "remote": [{"pay_per_token_config": {"model": "models/system.ai.databricks-claude-opus-5-5"}}],
+                        "old": [{"pay_per_token_config": {"model": "models/system.ai.databricks-claude-sonnet-5-5"}}],
                         "new": [{"pay_per_token_config": {"model": "models/system.ai.databricks-claude-sonnet-5-5"}}],
-                    }
+                    },
+                    "config.ignored_reason": {
+                        "action": "update",
+                        "reason": "remote",
+                        "old": "a",
+                        "new": "b",
+                    },
                 },
             }
         }
@@ -504,6 +510,7 @@ def test_report_remote_drift_names_live_vs_repo_routing_and_never_leaks_secrets(
     assert "This undoes a change made outside the kit" in short_lines[0]
     assert "models/system.ai.databricks-claude-opus-5-5" in short_lines[0]
     assert "models/system.ai.databricks-claude-sonnet-5-5" in short_lines[0]
+    assert not any("ignored_reason" in ln for ln in short_lines)
 
 
 def test_plain_yaml_refuses_every_cf_co_and_tag_with_line_and_codepoint(changes):
@@ -696,6 +703,142 @@ def test_report_redacts_secrets_but_never_secret_recorders(changes):
     assert "sk-secret-value-123" not in joined
     assert "bob@example.com" in joined
     assert "alice@example.com" in joined
+
+
+def test_long_access_list_shows_all_entries_and_non_access_list_never_uses_bare_ellipsis(changes):
+    principals = [f"user{i:02d}@example.com" for i in range(1, 15)]
+    old = base_tree()
+    new = dict(old)
+    new[f"config/{ENV}/kit.yaml"] = ("100644", b"changed: true\n")
+    kit = (
+        {"terraform": {"secret_recorders": principals[:2]}, "other_list": [f"item{i}" for i in range(1, 4)]},
+        {"terraform": {"secret_recorders": principals}, "other_list": [f"item{i}" for i in range(1, 15)]},
+    )
+    joined = "\n".join(changes.report(old, new, ENV, kit_yaml=kit))
+    for p in principals:
+        assert p in joined, f"missing principal {p} in access list"
+    assert "+4 more (full list in Files)" in joined
+    assert ", ...)" not in joined
+
+
+def test_shared_secret_redaction_fixture_across_all_mappings_and_skill_excerpts(changes):
+    fixture = json.loads((REPO / "evals/harbor/tests/fixtures/secret-redaction-cases.json").read_text(encoding="utf-8"))
+    old = base_tree()
+    new = dict(old)
+
+    section_payload = {}
+    for kc in fixture["key_cases"]:
+        section_payload[kc["key"]] = kc["value"]
+    for vc in fixture["value_pattern_cases"]:
+        section_payload[f"{vc['key']}_{vc['name']}"] = vc["value"]
+
+    agent_cfg = {sec: dict(section_payload) for sec in fixture["section_keys"]}
+    new[f"config/{ENV}/coding-agent-config.json"] = (
+        "100644",
+        json.dumps({"enabled_agents": [{"agent": "CODING_AGENT_CLAUDE", "config": agent_cfg}]}).encode(),
+    )
+    skill_lines = ["---", "name: demo", "---"] + [f"line {vc['name']}: {vc['value']}" for vc in fixture["value_pattern_cases"]]
+    new["skills/demo/v1/SKILL.md"] = ("100644", "\n".join(skill_lines).encode())
+
+    joined = "\n".join(changes.report(old, new, ENV))
+    for kc in fixture["key_cases"]:
+        if kc["expect_redacted"]:
+            assert str(kc["value"]) not in joined, f"secret key {kc['key']} leaked value"
+        else:
+            if isinstance(kc["value"], list):
+                for item in kc["value"]:
+                    assert str(item) in joined
+            else:
+                assert str(kc["value"]) in joined, f"benign key {kc['key']} was over-redacted"
+    for vc in fixture["value_pattern_cases"]:
+        assert vc["secret_substring"] not in joined, f"secret pattern {vc['name']} leaked"
+
+
+def test_silent_subkeys_diffed_in_all_five_locations(changes):
+    old = base_tree()
+    new = dict(old)
+    new[f"config/{ENV}/coding-agent-config.json"] = (
+        "100644",
+        json.dumps({
+            "enabled_agents": [
+                {"agent": "CODING_AGENT_CLAUDE", "enabled": False, "custom_flag": "yes", "config": {"custom_cfg": "val1"}}
+            ],
+            "mcp_servers": {"names": ["srv1"], "timeout_ms": 5000, "api_token": "sk-mcp-secret-999"},
+            "skills": {"names": ["sk1"], "auto_sync": True},
+            "smart_defaults": {
+                "budget_id": "b1",
+                "fallback_agent": "codex",
+                "tiers": [{"spending_percentage": 80, "recommended_agent": "claude", "recommended_model": "sonnet", "throttle": "soft"}],
+            },
+        }).encode(),
+    )
+    new[f"config/{ENV}/kill-switch.json"] = (
+        "100644",
+        json.dumps({"killed_model_services": [], "reason": "incident-42", "auth_token": "dapi1234567890abcdef"}).encode(),
+    )
+    joined = "\n".join(changes.report(old, new, ENV))
+    assert "custom_flag=added yes" in joined
+    assert "custom_cfg=added val1" in joined
+    assert "timeout_ms=added 5000" in joined
+    assert "sk-mcp-secret-999" not in joined
+    assert "auto_sync=added true" in joined
+    assert "fallback_agent=added codex" in joined
+    assert "throttle=soft" in joined
+    assert "reason=added incident-42" in joined
+    assert "dapi1234567890abcdef" not in joined
+
+
+def test_invalid_json_in_client_and_coding_agent_config_emits_notice_and_line_counts(changes):
+    old = base_tree()
+    new = dict(old)
+    new[f"config/{ENV}/client.json"] = ("100644", b"{not valid json\nline2\n")
+    new[f"config/{ENV}/coding-agent-config.json"] = ("100644", b"{also broken\nline2\nline3\n")
+    joined = "\n".join(changes.report(old, new, ENV))
+    client_line = next(ln for ln in joined.splitlines() if f"config/{ENV}/client.json" in ln)
+    cfg_line = next(ln for ln in joined.splitlines() if f"config/{ENV}/coding-agent-config.json" in ln)
+    assert "not valid JSON: see Files" in client_line
+    assert "+2/-1 lines changed" in client_line
+    assert "not valid JSON: see Files" in cfg_line
+    assert "+3/-1 lines changed" in cfg_line
+
+
+def test_task_toml_unnamed_edits_always_print_line_diff_fallback(changes):
+    old = base_tree()
+    old["evals/harbor/tasks/demo/task.toml"] = ("100644", b'[task]\ndescription = "old"\n[verifier]\ntimeout_sec = 60\n')
+    new = dict(old)
+    new["evals/harbor/tasks/demo/task.toml"] = ("100644", b'[task]\ndescription = "new"\n[verifier]\ntimeout_sec = 120\n')
+    joined = "\n".join(changes.report(old, new, ENV))
+    assert "grader changed: the task's [verifier], [environment] or steps" in joined
+    assert "+2/-2 lines changed in evals/harbor/tasks/demo/task.toml" in joined
+
+
+def test_drift_does_not_over_redact_cron_schedules(changes):
+    plan = {
+        "plan": {
+            "resources.jobs.nightly_eval": {
+                "action": "update",
+                "changes": {
+                    "schedule.quartz_cron_expression": {
+                        "action": "update",
+                        "old": "0 0 5 * * ?",
+                        "new": "0 0 5 * * ?",
+                        "remote": "0 0 6 * * ?",
+                    }
+                },
+            }
+        }
+    }
+    warnings = changes.report_bundle_plan_drift("evals", plan)
+    assert len(warnings) == 1
+    assert "live: 0 0 6 * * ? -> repo: 0 0 5 * * ?" in warnings[0]
+
+
+def test_clean_inline_never_splits_unicode_escape_at_160_boundary(changes):
+    # Place U+200B at index 158 so <U+200B> spans positions 158..166 across limit=160
+    raw = ("a" * 158) + "\u200b" + ("b" * 20)
+    out = changes._clean_inline(raw, limit=160)
+    assert "<U+200B" not in out.replace("<U+200B>", "")
+    assert out.startswith("a" * 158 + "... (full value in Files)")
 
 
 

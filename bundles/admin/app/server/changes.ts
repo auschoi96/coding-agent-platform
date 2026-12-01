@@ -10,6 +10,8 @@
 // button carries: the plan run and envelope hash shown, re-read before the insert.
 import { createHash } from 'node:crypto';
 import type { Application, Request, Response } from 'express';
+import { detectInvisibleUnicode } from '../shared/change-types';
+export { detectInvisibleUnicode as scanInvisibleUnicode };
 import {
   bindingProblem,
   bindPlanRun,
@@ -64,9 +66,18 @@ const SEGMENT_RE = /^[A-Za-z0-9._@+-]+$/;
 const FILE_MODES = new Set(['100644', '100755']);
 const FILE_OPS = new Set<ChangeFileOp>(['add', 'modify', 'delete']);
 const UTF8_STRICT = new TextDecoder('utf-8', { fatal: true });
-const INVISIBLE_DISPLAY_CHAR_RE = /^[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Co}\p{Cc}]$/u;
 const SECRET_KEY_HINT_RE =
-  /(?:secret|token|password|passwd|api_key|apikey|authorization|cookie|credential|private_key|header)/i;
+  /(?:secret|token|password|passwd|api_key|apikey|access_key|private_key|auth_key|authorization|authentication|cookie|credential|bearer|header|(?:^|_)auth(?:$|_))/;
+// Note: keep case sensitivity for dapi/sk-/AKIA/ghp_/xox/eyJ, case-insensitive only for Bearer
+const SECRET_VALUE_PARTS = [
+  /\bdapi[A-Za-z0-9_-]{6,}/g,
+  /\bsk-[A-Za-z0-9_-]{4,}/g,
+  /\bAKIA[0-9A-Z]{6,}/g,
+  /\bgh[pousr]_[A-Za-z0-9_]{6,}/g,
+  /\bxox[a-z]-[A-Za-z0-9-]{6,}/g,
+  /\beyJ[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]*)*/g,
+  /\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi,
+];
 const EXEMPT_ACCESS_LIST_KEYS = new Set([
   'secret_recorders',
   'obs_readers',
@@ -81,55 +92,226 @@ const EXEMPT_ACCESS_LIST_KEYS = new Set([
   'pilot_model_service_users',
   'session_reviewers',
   'integrity_reviewers',
-  'pay_per_token_config',
-  'tokens',
-  'max_tokens',
-  'max_output_tokens',
 ]);
+const NUMERIC_TOKEN_KEYS = new Set(['tokens', 'max_tokens', 'max_output_tokens', 'max_input_tokens']);
 
-export function isSecretKeyName(key: string): boolean {
-  const leaf = key.split('.').pop()?.trim().toLowerCase() ?? '';
-  if (EXEMPT_ACCESS_LIST_KEYS.has(leaf) || leaf.endsWith('_tokens')) return false;
-  return SECRET_KEY_HINT_RE.test(key);
+function normalizeSecretKey(key: string): string {
+  const leaf = key.split('.').pop()?.trim() ?? '';
+  const snake = leaf
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
+    .replace(/-/g, '_')
+    .toLowerCase();
+  return snake;
 }
 
-function redactJsonValue(val: unknown): unknown {
-  if (Array.isArray(val)) return val.map(() => '<redacted>');
-  if (isObj(val)) {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(val)) {
-      out[k] = redactJsonValue(v);
-    }
-    return out;
+function isNumericJsonOrYamlScalar(value: unknown): boolean {
+  if (typeof value === 'number') return Number.isFinite(value);
+  if (typeof value === 'string') {
+    const t = value.trim();
+    return /^-?\d+(?:\.\d+)?$/.test(t);
   }
-  return '<redacted>';
+  return false;
 }
 
-function redactJsonNode(node: unknown): unknown {
-  if (Array.isArray(node)) return node.map((item) => redactJsonNode(item));
-  if (!isObj(node)) return node;
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(node)) {
-    const lower = k.toLowerCase();
-    if (lower === 'http_headers' || lower === 'headers') {
-      out[k] = redactJsonValue(v);
-    } else if (isSecretKeyName(k)) {
-      out[k] = redactJsonValue(v);
-    } else {
-      out[k] = redactJsonNode(v);
-    }
+export function isSecretKeyName(key: string, value?: unknown): boolean {
+  const norm = normalizeSecretKey(key);
+  if (EXEMPT_ACCESS_LIST_KEYS.has(norm) || norm === 'pay_per_token_config') return false;
+  if (NUMERIC_TOKEN_KEYS.has(norm) && value !== undefined && isNumericJsonOrYamlScalar(value)) return false;
+  return SECRET_KEY_HINT_RE.test(norm);
+}
+
+export function maskSecretValues(rawText: string): string {
+  let out = rawText;
+  for (const re of SECRET_VALUE_PARTS) {
+    out = out.replace(re, '<redacted>');
   }
+  return out;
+}
+
+function hasSecretValuePattern(rawText: string): boolean {
+  return SECRET_VALUE_PARTS.some((re) => {
+    re.lastIndex = 0;
+    return re.test(rawText);
+  });
+}
+
+function redactRawJsonText(rawText: string): string | null {
+  const len = rawText.length;
+  let i = 0;
+  const edits: Array<{ start: number; end: number; replacement: string }> = [];
+
+  const skipWs = () => {
+    while (i < len) {
+      const c = rawText.charCodeAt(i);
+      if (c === 32 || c === 9 || c === 10 || c === 13) {
+        i += 1;
+      } else {
+        break;
+      }
+    }
+  };
+
+  const readString = (): { start: number; end: number; decoded: string } | null => {
+    if (rawText[i] !== '"') return null;
+    const start = i;
+    i += 1;
+    while (i < len) {
+      const ch = rawText[i];
+      if (ch === '\\') {
+        i += 2;
+        continue;
+      }
+      if (ch === '"') {
+        i += 1;
+        const slice = rawText.slice(start, i);
+        try {
+          const decoded: unknown = JSON.parse(slice);
+          return typeof decoded === 'string' ? { start, end: i, decoded } : null;
+        } catch {
+          return null;
+        }
+      }
+      i += 1;
+    }
+    return null;
+  };
+
+  const readPrimitiveToken = (): { start: number; end: number; raw: string } | null => {
+    const start = i;
+    while (i < len) {
+      const ch = rawText[i];
+      if (ch === ',' || ch === '}' || ch === ']' || ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+        break;
+      }
+      i += 1;
+    }
+    if (i === start) return null;
+    const raw = rawText.slice(start, i);
+    if (
+      raw === 'true' ||
+      raw === 'false' ||
+      raw === 'null' ||
+      /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(raw)
+    ) {
+      return { start, end: i, raw };
+    }
+    return null;
+  };
+
+  const scanValue = (redactSubtree: boolean, currentKey: string | null): boolean => {
+    skipWs();
+    if (i >= len) return false;
+    const ch = rawText[i];
+    if (ch === '{') {
+      i += 1;
+      skipWs();
+      if (rawText[i] === '}') {
+        i += 1;
+        return true;
+      }
+      while (i < len) {
+        skipWs();
+        const keyTok = readString();
+        if (!keyTok) return false;
+        skipWs();
+        if (rawText[i] !== ':') return false;
+        i += 1;
+        skipWs();
+        const kNorm = keyTok.decoded.toLowerCase();
+        const isHeaderObj = kNorm === 'http_headers' || kNorm === 'headers';
+        let childRedact = redactSubtree || isHeaderObj;
+        if (!childRedact) {
+          if (rawText[i] === '"') {
+            childRedact = isSecretKeyName(keyTok.decoded, 'string');
+          } else if (rawText[i] === '{' || rawText[i] === '[') {
+            childRedact = isSecretKeyName(keyTok.decoded);
+          } else {
+            const saved = i;
+            const prim = readPrimitiveToken();
+            i = saved;
+            const valForCheck = prim && /^-?\d/.test(prim.raw) ? Number(prim.raw) : prim?.raw;
+            childRedact = isSecretKeyName(keyTok.decoded, valForCheck);
+          }
+        }
+        if (!scanValue(childRedact, keyTok.decoded)) return false;
+        skipWs();
+        if (rawText[i] === ',') {
+          i += 1;
+          continue;
+        }
+        if (rawText[i] === '}') {
+          i += 1;
+          return true;
+        }
+        return false;
+      }
+      return false;
+    }
+    if (ch === '[') {
+      i += 1;
+      skipWs();
+      if (rawText[i] === ']') {
+        i += 1;
+        return true;
+      }
+      while (i < len) {
+        if (!scanValue(redactSubtree, currentKey)) return false;
+        skipWs();
+        if (rawText[i] === ',') {
+          i += 1;
+          continue;
+        }
+        if (rawText[i] === ']') {
+          i += 1;
+          return true;
+        }
+        return false;
+      }
+      return false;
+    }
+    if (ch === '"') {
+      const strTok = readString();
+      if (!strTok) return false;
+      if (redactSubtree) {
+        edits.push({ start: strTok.start, end: strTok.end, replacement: '"<redacted>"' });
+      } else if (hasSecretValuePattern(strTok.decoded)) {
+        edits.push({
+          start: strTok.start,
+          end: strTok.end,
+          replacement: JSON.stringify(maskSecretValues(strTok.decoded)),
+        });
+      }
+      return true;
+    }
+    const prim = readPrimitiveToken();
+    if (!prim) return false;
+    if (redactSubtree) {
+      edits.push({ start: prim.start, end: prim.end, replacement: '"<redacted>"' });
+    }
+    return true;
+  };
+
+  if (!scanValue(false, null)) return null;
+  skipWs();
+  if (i !== len) return null;
+  if (edits.length === 0) return rawText;
+
+  let out = '';
+  let cursor = 0;
+  for (const e of edits) {
+    out += rawText.slice(cursor, e.start) + e.replacement;
+    cursor = e.end;
+  }
+  out += rawText.slice(cursor);
   return out;
 }
 
 export function redactChangeFileContent(path: string, rawText: string): string {
   if (path.toLowerCase().endsWith('.json')) {
-    try {
-      const parsed: unknown = JSON.parse(rawText);
-      return JSON.stringify(redactJsonNode(parsed), null, 2);
-    } catch {
-      // Fall through to line-based redaction for malformed JSON
-    }
+    const redacted = redactRawJsonText(rawText);
+    if (redacted !== null) return redacted;
+    // Fall through to line-based redaction for malformed JSON
   }
   const lines = rawText.split('\n');
   let headerBlockIndent: number | null = null;
@@ -145,7 +327,7 @@ export function redactChangeFileContent(path: string, rawText: string): string {
       inTomlHeaderSection =
         sec === 'http_headers' || sec.endsWith('.http_headers') || sec === 'headers' || sec.endsWith('.headers');
       headerBlockIndent = null;
-      out.push(line);
+      out.push(maskSecretValues(line));
       continue;
     }
 
@@ -158,12 +340,13 @@ export function redactChangeFileContent(path: string, rawText: string): string {
       const [, prefix, key, rest] = kvMatch;
       const lowerKey = key.toLowerCase();
       const restTrim = rest.trim();
+      const restUncommented = restTrim.replace(/\s+#.*$/, '').trim();
       if ((lowerKey === 'http_headers' || lowerKey === 'headers') && (restTrim === '' || restTrim.startsWith('#'))) {
         headerBlockIndent = indent;
         out.push(line);
         continue;
       }
-      if (inTomlHeaderSection || headerBlockIndent !== null || isSecretKeyName(key)) {
+      if (inTomlHeaderSection || headerBlockIndent !== null || isSecretKeyName(key, restUncommented)) {
         if (restTrim === '' || restTrim === '{' || restTrim === '[') {
           out.push(line);
         } else {
@@ -172,24 +355,9 @@ export function redactChangeFileContent(path: string, rawText: string): string {
         continue;
       }
     }
-    out.push(line);
+    out.push(maskSecretValues(line));
   }
   return out.join('\n');
-}
-
-export function scanInvisibleUnicode(rawText: string): string[] {
-  const seen = new Set<string>();
-  const codes: string[] = [];
-  for (const ch of rawText) {
-    if (ch !== '\t' && ch !== '\n' && ch !== '\r' && INVISIBLE_DISPLAY_CHAR_RE.test(ch)) {
-      const code = `U+${ch.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}`;
-      if (!seen.has(code)) {
-        seen.add(code);
-        codes.push(code);
-      }
-    }
-  }
-  return codes;
 }
 const TABLE = 'cap_obs.change_approvals_v1';
 const RECENT = 50; // the Job's runs read for each page: plan runs older than this many runs are planned again
@@ -1086,7 +1254,7 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
           }
 
           totalBytes += sizeBytes;
-          const invisibleChars = scanInvisibleUnicode(decodedText);
+          const invisibleChars = detectInvisibleUnicode(decodedText);
           const displayContent = redactChangeFileContent(spec.path, decodedText);
           outFiles.push({
             path: spec.path,

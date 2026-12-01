@@ -715,21 +715,66 @@ UPGRADE_ONLY = "upgrade only: no input changes"
 SKILL_FULL_TEXT_NOTE = "full verbatim text is shown in 'Files in this change set' on the approval page"
 MODEL_SERVICES_FILE = re.compile(r"bundles/core/resources/model_services[^/]*\.yml")
 INLINE_WHITESPACE = re.compile(r"[\t\n\r\u2028\u2029]+")
-SECRET_KEY_HINT = re.compile(r"(?i)(?:secret|token|password|passwd|api_key|apikey|authorization|cookie|credential|private_key|header)")
+_ESCAPE_TOKEN_RE = re.compile(r"<U\+[0-9A-F]{4,6}>")
+SECRET_KEY_HINT = re.compile(
+    r"(?:secret|token|password|passwd|api_key|apikey|access_key|private_key|auth_key|"
+    r"authorization|authentication|cookie|credential|bearer|header|(?:^|_)auth(?:$|_))"
+)
+SECRET_VALUE_RE = re.compile(
+    r"\bdapi[A-Za-z0-9_-]{6,}"
+    r"|\bsk-[A-Za-z0-9_-]{4,}"
+    r"|\bAKIA[0-9A-Z]{6,}"
+    r"|\bgh[pousr]_[A-Za-z0-9_]{6,}"
+    r"|\bxox[a-z]-[A-Za-z0-9-]{6,}"
+    r"|\beyJ[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]*)*"
+    r"|(?i:\bBearer\s+[A-Za-z0-9._~+/-]+=*)"
+)
 EXEMPT_ACCESS_LIST_KEYS = frozenset({
     "secret_recorders", "obs_readers", "eval_readers", "transcript_readers",
     "trace_readers", "trace_writers", "model_service_users", "eval_job_deployers",
     "approvers", "beta_skill_users", "pilot_model_service_users",
     "session_reviewers", "integrity_reviewers",
-    "pay_per_token_config", "tokens", "max_tokens", "max_output_tokens",
 })
+NUMERIC_TOKEN_KEYS = frozenset({"tokens", "max_tokens", "max_output_tokens", "max_input_tokens"})
 
 
-def _is_secret_key(key: str) -> bool:
-    leaf = key.rsplit(".", 1)[-1].strip().lower()
-    if leaf in EXEMPT_ACCESS_LIST_KEYS or leaf.endswith("_tokens"):
+def _normalize_secret_key(key: str) -> str:
+    leaf = key.rsplit(".", 1)[-1].strip()
+    snake = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", leaf)
+    snake = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", snake)
+    return snake.replace("-", "_").lower()
+
+
+def _is_access_list_key(key: str) -> bool:
+    return _normalize_secret_key(key) in EXEMPT_ACCESS_LIST_KEYS
+
+
+def _is_numeric_scalar(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _is_secret_key(key: str, value: object = None) -> bool:
+    norm = _normalize_secret_key(key)
+    if norm in EXEMPT_ACCESS_LIST_KEYS or norm == "pay_per_token_config":
         return False
-    return bool(SECRET_KEY_HINT.search(key))
+    if norm in NUMERIC_TOKEN_KEYS and _is_numeric_scalar(value):
+        return False
+    return bool(SECRET_KEY_HINT.search(norm))
+
+
+def _mask_secret_values(text: str) -> str:
+    return SECRET_VALUE_RE.sub("<redacted>", text)
+
+
+def _truncate_without_splitting_escape(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    cut = limit
+    for m in _ESCAPE_TOKEN_RE.finditer(text):
+        if m.start() < limit < m.end():
+            cut = m.start()
+            break
+    return text[:cut]
 
 
 def _escape_invisible(text: str, *, multiline: bool = True) -> str:
@@ -765,7 +810,7 @@ def _invisible_summary(data: bytes) -> tuple[list[str], list[int]]:
 
 
 def _clean_inline(value: object, limit: int = 160) -> str:
-    """Plain one-line text for report() flags: Default_Ignorable/Cf/Co/Tag/Cc escaped as <U+XXXX>, newlines/tabs collapsed, brackets softened."""
+    """Plain one-line text for report() flags: Default_Ignorable/Cf/Co/Tag/Cc escaped as <U+XXXX>, newlines/tabs collapsed, brackets softened, secrets masked."""
     if value is None:
         raw = "none"
     elif isinstance(value, bool):
@@ -773,10 +818,12 @@ def _clean_inline(value: object, limit: int = 160) -> str:
     else:
         raw = str(value)
     collapsed = INLINE_WHITESPACE.sub(" ", raw)
-    cleaned = _escape_invisible(collapsed, multiline=False).replace("[", "(").replace("]", ")").strip()
+    cleaned = _mask_secret_values(_escape_invisible(collapsed, multiline=False)).replace("[", "(").replace("]", ")").strip()
     if not cleaned:
         return "empty" if isinstance(value, str) else "none"
-    return cleaned[:limit] + ("... (full value in Files)" if len(cleaned) > limit else "")
+    if len(cleaned) <= limit:
+        return cleaned
+    return _truncate_without_splitting_escape(cleaned, limit) + "... (full value in Files)"
 
 
 def _strip_yaml_comment(line: str) -> str:
@@ -1271,15 +1318,16 @@ def _skill_excerpt(data: bytes) -> str:
         return "<binary file (invalid UTF-8)>"
     excerpt_lines: list[str] = []
     for raw_line in text.splitlines():
-        cleaned = _escape_invisible(INLINE_WHITESPACE.sub(" ", raw_line), multiline=False).replace("[", "(").replace("]", ")").strip()
+        cleaned = _mask_secret_values(_escape_invisible(INLINE_WHITESPACE.sub(" ", raw_line), multiline=False)).replace("[", "(").replace("]", ")").strip()
         if cleaned:
-            excerpt_lines.append(cleaned[:120] + ("..." if len(cleaned) > 120 else ""))
+            line_trunc = _truncate_without_splitting_escape(cleaned, 120) + ("..." if len(cleaned) > 120 else "")
+            excerpt_lines.append(line_trunc)
             if len(excerpt_lines) == 3:
                 break
     if not excerpt_lines:
         return "<empty>"
     joined = " | ".join(excerpt_lines)
-    return joined[:220] + ("..." if len(joined) > 220 else "")
+    return _truncate_without_splitting_escape(joined, 220) + ("..." if len(joined) > 220 else "")
 
 
 def _report_skill_flags(path: str, old: tuple[str, bytes] | None, cur: tuple[str, bytes] | None) -> list[str]:
@@ -1308,23 +1356,26 @@ def _json_dict(entry: tuple[str, bytes] | None) -> tuple[bool, dict]:
     return (True, parsed) if isinstance(parsed, dict) else (False, {})
 
 
-def _format_safe_value(value: object, redact_secrets: bool = False) -> str:
+def _format_safe_value(value: object, redact_secrets: bool = True, *, full_list: bool = False) -> str:
     if isinstance(value, dict):
         parts = []
         for k in sorted(value, key=str):
             ks = _clean_inline(k, 60)
-            if redact_secrets and _is_secret_key(str(k)):
+            if redact_secrets and _is_secret_key(str(k), value[k]):
                 parts.append(f"{ks}=<redacted>")
             else:
-                parts.append(f"{ks}={_format_safe_value(value[k], redact_secrets=redact_secrets)}")
+                parts.append(
+                    f"{ks}={_format_safe_value(value[k], redact_secrets=redact_secrets, full_list=_is_access_list_key(str(k)))}"
+                )
         return "{" + ", ".join(parts) + "}"
     if isinstance(value, list):
-        return "(" + ", ".join(_format_safe_value(x, redact_secrets=redact_secrets) for x in value[:10]) + (
-            ", ..." if len(value) > 10 else "") + ")"
+        items = value if full_list or len(value) <= 10 else value[:10]
+        suffix = f", +{len(value) - 10} more (full list in Files)" if (not full_list and len(value) > 10) else ""
+        return "(" + ", ".join(_format_safe_value(x, redact_secrets=redact_secrets) for x in items) + suffix + ")"
     return _clean_inline(value, 80)
 
 
-def _format_mapping_diff(old_val: object, new_val: object, *, redact_secrets: bool = False) -> str:
+def _format_mapping_diff(old_val: object, new_val: object, *, redact_secrets: bool = True) -> str:
     o = old_val if isinstance(old_val, dict) else {}
     n = new_val if isinstance(new_val, dict) else {}
     if not isinstance(old_val, dict) and not isinstance(new_val, dict):
@@ -1334,23 +1385,33 @@ def _format_mapping_diff(old_val: object, new_val: object, *, redact_secrets: bo
         if o.get(k) == n.get(k) and (k in o) == (k in n):
             continue
         ks = _clean_inline(k, 60)
-        if redact_secrets and _is_secret_key(str(k)):
+        is_secret = redact_secrets and (
+            (k in o and _is_secret_key(str(k), o[k])) or (k in n and _is_secret_key(str(k), n[k]))
+        )
+        full_list = _is_access_list_key(str(k))
+        if is_secret:
             state = "added" if k not in o else "removed" if k not in n else "updated"
             parts.append(f"{ks} ({state}, value redacted)")
         elif k not in o:
-            parts.append(f"{ks}=added {_format_safe_value(n[k], redact_secrets)}")
+            parts.append(f"{ks}=added {_format_safe_value(n[k], redact_secrets, full_list=full_list)}")
         elif k not in n:
-            parts.append(f"{ks}=removed (was {_format_safe_value(o[k], redact_secrets)})")
+            parts.append(f"{ks}=removed (was {_format_safe_value(o[k], redact_secrets, full_list=full_list)})")
         else:
-            parts.append(f"{ks}: {_format_safe_value(o[k], redact_secrets)} -> {_format_safe_value(n[k], redact_secrets)}")
+            parts.append(
+                f"{ks}: {_format_safe_value(o[k], redact_secrets, full_list=full_list)} -> "
+                f"{_format_safe_value(n[k], redact_secrets, full_list=full_list)}"
+            )
     return "; ".join(parts) if parts else "unchanged"
 
 
-def _report_coding_agent_config_flags(old: tuple[str, bytes] | None, cur: tuple[str, bytes] | None) -> list[str]:
+def _report_coding_agent_config_flags(
+    old: tuple[str, bytes] | None, cur: tuple[str, bytes] | None, path: str = "coding-agent-config.json"
+) -> list[str]:
     flags = ["developer config changed: the models, MCP servers and skills developers' agents get"]
     ok_old, o = _json_dict(old)
     ok_cur, n = _json_dict(cur)
     if not (ok_old and ok_cur):
+        flags.append(f"not valid JSON: see Files ({_format_line_diff_flag(path, old, cur)})")
         return flags
     if o.get("default_agent") != n.get("default_agent"):
         flags.append(f"default_agent: {_clean_inline(o.get('default_agent'), 80)} -> {_clean_inline(n.get('default_agent'), 80)}")
@@ -1367,11 +1428,18 @@ def _report_coding_agent_config_flags(old: tuple[str, bytes] | None, cur: tuple[
     for agent in sorted(set(old_agents) | set(new_agents)):
         if agent in removed_harnesses:
             continue
-        oc = (old_agents.get(agent) or {}).get("config")
-        nc = (new_agents.get(agent) or {}).get("config")
+        oe_raw = old_agents.get(agent) or {}
+        ne_raw = new_agents.get(agent) or {}
+        a_label = _clean_inline(agent, 60)
+        oe_other = {k: v for k, v in oe_raw.items() if k not in ("agent", "config")}
+        ne_other = {k: v for k, v in ne_raw.items() if k not in ("agent", "config")}
+        if oe_other != ne_other:
+            flags.append(f"{a_label} entry: {_format_mapping_diff(oe_other, ne_other)}")
+
+        oc = oe_raw.get("config")
+        nc = ne_raw.get("config")
         oc_d = oc if isinstance(oc, dict) else {}
         nc_d = nc if isinstance(nc, dict) else {}
-        a_label = _clean_inline(agent, 60)
 
         om = oc_d.get("models") if isinstance(oc_d.get("models"), dict) else {}
         nm = nc_d.get("models") if isinstance(nc_d.get("models"), dict) else {}
@@ -1402,7 +1470,7 @@ def _report_coding_agent_config_flags(old: tuple[str, bytes] | None, cur: tuple[
         if oc_d.get("agent_native_settings") != nc_d.get("agent_native_settings"):
             flags.append(
                 f"{a_label} agent_native_settings: "
-                f"{_format_mapping_diff(oc_d.get('agent_native_settings'), nc_d.get('agent_native_settings'), redact_secrets=True)}"
+                f"{_format_mapping_diff(oc_d.get('agent_native_settings'), nc_d.get('agent_native_settings'))}"
             )
         if oc_d.get("http_headers") != nc_d.get("http_headers"):
             oh = oc_d.get("http_headers") if isinstance(oc_d.get("http_headers"), dict) else {}
@@ -1416,27 +1484,46 @@ def _report_coding_agent_config_flags(old: tuple[str, bytes] | None, cur: tuple[
                 f"updated=({', '.join(h_updated) or 'none'})"
             )
         known_agent_keys = {"models", "default_models", "smart_routing", "tracing", "agent_native_settings", "http_headers"}
-        for extra_k in sorted((set(oc_d) | set(nc_d)) - known_agent_keys, key=str):
-            if oc_d.get(extra_k) != nc_d.get(extra_k):
-                flags.append(f"{a_label} {_clean_inline(extra_k, 60)}: (changed, value redacted)")
+        other_oc = {k: v for k, v in oc_d.items() if k not in known_agent_keys}
+        other_nc = {k: v for k, v in nc_d.items() if k not in known_agent_keys}
+        if other_oc != other_nc:
+            flags.append(f"{a_label} extra: {_format_mapping_diff(other_oc, other_nc)}")
 
-    old_mcp_obj = o.get("mcp_servers") if isinstance(o.get("mcp_servers"), dict) else {}
-    new_mcp_obj = n.get("mcp_servers") if isinstance(n.get("mcp_servers"), dict) else {}
-    old_mcp = [str(x) for x in (old_mcp_obj.get("names") or [])] if isinstance(old_mcp_obj.get("names"), list) else []
-    new_mcp = [str(x) for x in (new_mcp_obj.get("names") or [])] if isinstance(new_mcp_obj.get("names"), list) else []
-    if old_mcp != new_mcp:
-        mcp_added = [_clean_inline(x, 80) for x in new_mcp if x not in old_mcp]
-        mcp_removed = [_clean_inline(x, 80) for x in old_mcp if x not in new_mcp]
-        flags.append(f"mcp_servers.names: added=({', '.join(mcp_added) or 'none'}), removed=({', '.join(mcp_removed) or 'none'})")
+    old_mcp_raw = o.get("mcp_servers")
+    new_mcp_raw = n.get("mcp_servers")
+    if isinstance(old_mcp_raw, dict) or isinstance(new_mcp_raw, dict):
+        old_mcp_obj = old_mcp_raw if isinstance(old_mcp_raw, dict) else {}
+        new_mcp_obj = new_mcp_raw if isinstance(new_mcp_raw, dict) else {}
+        old_mcp = [str(x) for x in (old_mcp_obj.get("names") or [])] if isinstance(old_mcp_obj.get("names"), list) else []
+        new_mcp = [str(x) for x in (new_mcp_obj.get("names") or [])] if isinstance(new_mcp_obj.get("names"), list) else []
+        if old_mcp != new_mcp:
+            mcp_added = [_clean_inline(x, 80) for x in new_mcp if x not in old_mcp]
+            mcp_removed = [_clean_inline(x, 80) for x in old_mcp if x not in new_mcp]
+            flags.append(f"mcp_servers.names: added=({', '.join(mcp_added) or 'none'}), removed=({', '.join(mcp_removed) or 'none'})")
+        other_old_mcp = {k: v for k, v in old_mcp_obj.items() if k != "names"}
+        other_new_mcp = {k: v for k, v in new_mcp_obj.items() if k != "names"}
+        if other_old_mcp != other_new_mcp:
+            flags.append(f"mcp_servers: {_format_mapping_diff(other_old_mcp, other_new_mcp)}")
+    elif old_mcp_raw != new_mcp_raw:
+        flags.append(f"mcp_servers: {_format_mapping_diff(old_mcp_raw, new_mcp_raw)}")
 
-    old_sk_obj = o.get("skills") if isinstance(o.get("skills"), dict) else {}
-    new_sk_obj = n.get("skills") if isinstance(n.get("skills"), dict) else {}
-    old_sk = [str(x) for x in (old_sk_obj.get("names") or [])] if isinstance(old_sk_obj.get("names"), list) else []
-    new_sk = [str(x) for x in (new_sk_obj.get("names") or [])] if isinstance(new_sk_obj.get("names"), list) else []
-    if old_sk != new_sk:
-        sk_added = [_clean_inline(x, 80) for x in new_sk if x not in old_sk]
-        sk_removed = [_clean_inline(x, 80) for x in old_sk if x not in new_sk]
-        flags.append(f"skills.names: added=({', '.join(sk_added) or 'none'}), removed=({', '.join(sk_removed) or 'none'})")
+    old_sk_raw = o.get("skills")
+    new_sk_raw = n.get("skills")
+    if isinstance(old_sk_raw, dict) or isinstance(new_sk_raw, dict):
+        old_sk_obj = old_sk_raw if isinstance(old_sk_raw, dict) else {}
+        new_sk_obj = new_sk_raw if isinstance(new_sk_raw, dict) else {}
+        old_sk = [str(x) for x in (old_sk_obj.get("names") or [])] if isinstance(old_sk_obj.get("names"), list) else []
+        new_sk = [str(x) for x in (new_sk_obj.get("names") or [])] if isinstance(new_sk_obj.get("names"), list) else []
+        if old_sk != new_sk:
+            sk_added = [_clean_inline(x, 80) for x in new_sk if x not in old_sk]
+            sk_removed = [_clean_inline(x, 80) for x in old_sk if x not in new_sk]
+            flags.append(f"skills.names: added=({', '.join(sk_added) or 'none'}), removed=({', '.join(sk_removed) or 'none'})")
+        other_old_sk = {k: v for k, v in old_sk_obj.items() if k != "names"}
+        other_new_sk = {k: v for k, v in new_sk_obj.items() if k != "names"}
+        if other_old_sk != other_new_sk:
+            flags.append(f"skills: {_format_mapping_diff(other_old_sk, other_new_sk)}")
+    elif old_sk_raw != new_sk_raw:
+        flags.append(f"skills: {_format_mapping_diff(old_sk_raw, new_sk_raw)}")
 
     if o.get("smart_defaults") != n.get("smart_defaults"):
         osd = o.get("smart_defaults") if isinstance(o.get("smart_defaults"), dict) else None
@@ -1450,26 +1537,39 @@ def _report_coding_agent_config_flags(old: tuple[str, bytes] | None, cur: tuple[
             bid_str = f"{old_bid} -> {new_bid}" if (osd is not None and old_bid != new_bid) else new_bid
             raw_tiers = nsd.get("tiers") if isinstance(nsd.get("tiers"), list) else []
             tier_strs = []
+            known_tier_keys = {"spending_percentage", "recommended_agent", "recommended_model"}
             for tier in raw_tiers:
                 if isinstance(tier, dict):
                     pct = _clean_inline(tier.get("spending_percentage"), 40)
                     rec_agent = _clean_inline(tier.get("recommended_agent"), 60)
                     rec_model = _clean_inline(tier.get("recommended_model"), 80)
-                    tier_strs.append(f"spending_percentage={pct} -> agent={rec_agent}, model={rec_model}")
+                    extra_tier = {k: v for k, v in tier.items() if k not in known_tier_keys}
+                    extra_str = f", {_format_safe_value(extra_tier)}" if extra_tier else ""
+                    tier_strs.append(f"spending_percentage={pct} -> agent={rec_agent}, model={rec_model}{extra_str}")
+                else:
+                    tier_strs.append(_format_safe_value(tier))
             flags.append(f"smart_defaults: budget_id={bid_str}; tiers=({'; '.join(tier_strs) or 'none'})")
+            other_osd = {k: v for k, v in (osd or {}).items() if k not in ("budget_id", "tiers")}
+            other_nsd = {k: v for k, v in nsd.items() if k not in ("budget_id", "tiers")}
+            if other_osd != other_nsd:
+                flags.append(f"smart_defaults extra: {_format_mapping_diff(other_osd, other_nsd)}")
 
     known_top = {"default_agent", "enabled_agents", "mcp_servers", "skills", "smart_defaults"}
-    for extra_top in sorted((set(o) | set(n)) - known_top, key=str):
-        if o.get(extra_top) != n.get(extra_top):
-            flags.append(f"top-level {_clean_inline(extra_top, 60)}: (changed, value redacted)")
+    other_o_top = {k: v for k, v in o.items() if k not in known_top}
+    other_n_top = {k: v for k, v in n.items() if k not in known_top}
+    if other_o_top != other_n_top:
+        flags.append(f"top-level: {_format_mapping_diff(other_o_top, other_n_top)}")
     return flags
 
 
-def _report_kill_switch_flags(old: tuple[str, bytes] | None, cur: tuple[str, bytes] | None) -> list[str]:
+def _report_kill_switch_flags(
+    old: tuple[str, bytes] | None, cur: tuple[str, bytes] | None, path: str = "kill-switch.json"
+) -> list[str]:
     flags = ["kill switch changed"]
     ok_old, o = _json_dict(old)
     ok_cur, n = _json_dict(cur)
     if not (ok_old and ok_cur):
+        flags.append(f"not valid JSON: see Files ({_format_line_diff_flag(path, old, cur)})")
         return flags
     oks = [str(x) for x in (o.get("killed_model_services") or [])] if isinstance(o.get("killed_model_services"), list) else []
     nks = [str(x) for x in (n.get("killed_model_services") or [])] if isinstance(n.get("killed_model_services"), list) else []
@@ -1481,6 +1581,10 @@ def _report_kill_switch_flags(old: tuple[str, bytes] | None, cur: tuple[str, byt
             f"killed_model_services: killed=({', '.join(killed) or 'none'}), "
             f"restored=({', '.join(restored) or 'none'}), active=({', '.join(active) or 'none'})"
         )
+    other_o = {k: v for k, v in o.items() if k != "killed_model_services"}
+    other_n = {k: v for k, v in n.items() if k != "killed_model_services"}
+    if other_o != other_n:
+        flags.append(f"kill switch extra: {_format_mapping_diff(other_o, other_n)}")
     return flags
 
 
@@ -1500,35 +1604,23 @@ DRIFT_EXACT_SENSITIVE_SEGMENTS = frozenset({
     "comment", "description", "env", "spark_env_vars", "environment",
     "headers", "http_headers", "provider_secret", "plaintext", "oauth",
 })
-DRIFT_SAFE_TOKEN_SEGMENTS = frozenset({
-    "pay_per_token_config", "tokens", "max_tokens", "max_output_tokens",
-})
-DRIFT_SENSITIVE_SUBSTRINGS = (
-    "secret", "token", "password", "passwd", "api_key", "apikey",
-    "authorization", "cookie", "credential", "private_key", "header",
-)
-DRIFT_TOKEN_VALUE = re.compile(
-    r"(?i)^(?:dapi[0-9a-f]{8,}|sk-[A-Za-z0-9_-]{8,}|AKIA[0-9A-Z]{8,}|gh[pousr]_[A-Za-z0-9_]{8,}|"
-    r"xox[baprs]-[A-Za-z0-9-]{8,}|eyJ[A-Za-z0-9_-]{10,}\.|bearer\s+)"
-)
-DRIFT_SAFE_SCALAR = re.compile(r"[A-Za-z0-9._:${}/@-]{1,120}")
 
 
-def _is_sensitive_drift_field(field_path: str) -> bool:
+def _is_sensitive_drift_field(field_path: str, val: object = None) -> bool:
     for raw_seg in field_path.lower().replace("[", ".").split("."):
         seg = raw_seg.rstrip("]")
-        if not seg or seg in DRIFT_SAFE_TOKEN_SEGMENTS:
+        if not seg:
             continue
         if seg in DRIFT_EXACT_SENSITIVE_SEGMENTS:
             return True
-        if any(sub in seg for sub in DRIFT_SENSITIVE_SUBSTRINGS):
+        if _is_secret_key(seg, val):
             return True
     return False
 
 
 def _extract_drift_dest(item: object) -> str:
     if isinstance(item, str):
-        return "<redacted>" if DRIFT_TOKEN_VALUE.search(item.strip()) else _clean_inline(item, 100)
+        return "<redacted>" if SECRET_VALUE_RE.search(item.strip()) else _clean_inline(item, 100)
     if not isinstance(item, dict):
         return "<structured>"
     ppt = item.get("pay_per_token_config")
@@ -1553,7 +1645,7 @@ def _extract_drift_dest(item: object) -> str:
 
 def _format_drift_value(resource_key: str, field_path: str, val: object) -> str:
     """Safe display of live vs repo values on a remote-drifted bundle field: model routing names destination models; secrets are never printed."""
-    if _is_sensitive_drift_field(field_path):
+    if _is_sensitive_drift_field(field_path, val):
         return "<redacted>"
     if val is None:
         return "none"
@@ -1565,7 +1657,7 @@ def _format_drift_value(resource_key: str, field_path: str, val: object) -> str:
         s = val.strip()
         if not s:
             return "empty"
-        if DRIFT_TOKEN_VALUE.search(s) or not DRIFT_SAFE_SCALAR.fullmatch(s):
+        if SECRET_VALUE_RE.fullmatch(s):
             return "<redacted>"
         return _clean_inline(s, 100)
     is_model_routing = resource_key.startswith("resources.model_services.") and (
@@ -1592,9 +1684,8 @@ def _format_drift_value(resource_key: str, field_path: str, val: object) -> str:
 def report_bundle_plan_drift(bundle: str, plan_doc: dict | str | None) -> list[str]:
     """Remote-only / live-drifted bundle plan changes (`databricks/cli` `bundle/deployplan/plan.go` & `bundle/direct/bundle_plan.go:441-455` @v1.26.0).
 
-    When a resource has an actionable field change whose `remote` value differs from `new` (and differs from saved `old` when present, or is
-    explicitly marked `remote: true` / `reason: "remote"`), returns a plain-language warning naming the resource, field, live value and repo
-    value while redacting secrets and free-text comments."""
+    When a resource has an actionable field change whose `remote` value differs from `new` (and differs from saved `old` when present),
+    returns a plain-language warning naming the resource, field, live value and repo value while redacting secrets and free-text comments."""
     if plan_doc is None:
         return []
     if isinstance(plan_doc, str):
@@ -1632,9 +1723,6 @@ def report_bundle_plan_drift(bundle: str, plan_doc: dict | str | None) -> list[s
                 if rem != repo_val and (not has_old or rem != desc.get("old")):
                     is_drift = True
                     live_val = rem
-            elif desc.get("reason") == "remote":
-                is_drift = True
-                live_val = desc.get("old")
             if not is_drift:
                 continue
             f_clean = _clean_inline(f_path, 120)
@@ -1736,17 +1824,19 @@ def report(applied: Tree, new: Tree, env: str, kit_yaml: tuple[dict, dict] | Non
                 flags.append(f"values changed: {_format_mapping_diff(o_changed, n_changed, redact_secrets=True)}")
             had_specialized = True
         elif path == f"config/{env}/coding-agent-config.json":
-            flags += _report_coding_agent_config_flags(old, cur)
+            flags += _report_coding_agent_config_flags(old, cur, path)
             had_specialized = True
         elif path == f"config/{env}/client.json":
             flags.append("developer client pins changed: the versions developer machines install")
             ok_old, o = _json_dict(old)
             ok_cur, n = _json_dict(cur)
-            if ok_old and ok_cur and o != n:
-                flags.append(f"client pins: {_format_mapping_diff(o, n, redact_secrets=True)}")
+            if not (ok_old and ok_cur):
+                flags.append(f"not valid JSON: see Files ({_format_line_diff_flag(path, old, cur)})")
+            elif o != n:
+                flags.append(f"client pins: {_format_mapping_diff(o, n)}")
             had_specialized = True
         elif path == f"config/{env}/kill-switch.json":
-            flags += _report_kill_switch_flags(old, cur)
+            flags += _report_kill_switch_flags(old, cur, path)
             had_specialized = True
         elif MODEL_SERVICES_FILE.fullmatch(path):
             flags += _report_model_services_flags(old, cur, load_yaml)
@@ -1786,7 +1876,8 @@ def report(applied: Tree, new: Tree, env: str, kit_yaml: tuple[dict, dict] | Non
             parts = path.split("/")
             if parts[-1] == "task.toml":
                 before, after = _toml(old[1] if old else None), _toml(cur[1] if cur else None)
-                if (after.get("metadata") or {}).get("kit_repo") is True and (before.get("metadata") or {}).get("kit_repo") is not True:
+                kit_repo_flagged = (after.get("metadata") or {}).get("kit_repo") is True and (before.get("metadata") or {}).get("kit_repo") is not True
+                if kit_repo_flagged:
                     flags.append("integrity scope changed: kit_repo = true narrows kit_data_access for this task")
                     had_specialized = True
                 if (before.get("metadata") or {}).get("source_repo") != (after.get("metadata") or {}).get("source_repo"):
@@ -1795,6 +1886,23 @@ def report(applied: Tree, new: Tree, env: str, kit_yaml: tuple[dict, dict] | Non
                 if any(before.get(k) != after.get(k) for k in ("verifier", "environment", "steps", "multi_step_reward_strategy")):
                     flags.append("grader changed: the task's [verifier], [environment] or steps")
                     had_specialized = True
+                handled_top = {"verifier", "environment", "steps", "multi_step_reward_strategy"}
+
+                def _rem_toml(d: dict) -> dict:
+                    out = {k: v for k, v in d.items() if k not in handled_top}
+                    if isinstance(out.get("metadata"), dict):
+                        meta = {
+                            mk: mv for mk, mv in out["metadata"].items()
+                            if mk != "source_repo" and not (kit_repo_flagged and mk == "kit_repo")
+                        }
+                        if meta:
+                            out["metadata"] = meta
+                        else:
+                            out.pop("metadata", None)
+                    return out
+
+                if had_specialized and _rem_toml(before) != _rem_toml(after):
+                    flags.append(_format_line_diff_flag(path, old, cur))
             elif "tests" in parts[4:-1]:
                 flags.append("grader changed: the task's tests")
                 had_specialized = True

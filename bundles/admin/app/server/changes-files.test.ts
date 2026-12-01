@@ -33,6 +33,7 @@ import {
   MAX_CHANGE_FILE_BYTES,
   MAX_CHANGE_TOTAL_BYTES,
   isSafeChangeFilePath,
+  redactChangeFileContent,
   registerChanges,
   scanInvisibleUnicode,
 } from './changes';
@@ -706,5 +707,69 @@ describe('GET /api/cc/changes/:id/files (Finding 0 verbatim approval content)', 
     expect(kitFile!.content).toContain('alice@example.com');
     expect(kitFile!.content).toContain('bob@example.com');
     expect(kitFile!.content).not.toContain('should-be-redacted');
+  });
+
+  it('matches the shared secret-redaction fixture across JSON, YAML, and skill excerpts', () => {
+    const fixturePath = resolve(__dirname, '../../../../evals/harbor/tests/fixtures/secret-redaction-cases.json');
+    const fixture = JSON.parse(readFileSync(fixturePath, 'utf8')) as {
+      key_cases: Array<{ key: string; value: unknown; expect_redacted: boolean }>;
+      value_pattern_cases: Array<{ name: string; key: string; value: string; secret_substring: string }>;
+      section_keys: string[];
+    };
+
+    const payload: Record<string, unknown> = {};
+    for (const kc of fixture.key_cases) {
+      payload[kc.key] = kc.value;
+    }
+    for (const vc of fixture.value_pattern_cases) {
+      payload[`${vc.key}_${vc.name}`] = vc.value;
+    }
+    const cfgObj: Record<string, unknown> = {};
+    for (const sec of fixture.section_keys) {
+      cfgObj[sec] = { ...payload };
+    }
+    const jsonOut = redactChangeFileContent('config/prod/coding-agent-config.json', JSON.stringify(cfgObj, null, 2));
+    for (const kc of fixture.key_cases) {
+      if (kc.expect_redacted) {
+        expect(jsonOut, `key ${kc.key}`).not.toContain(String(kc.value));
+      } else if (Array.isArray(kc.value)) {
+        for (const item of kc.value) {
+          expect(jsonOut, `exempt list ${kc.key}`).toContain(String(item));
+        }
+      } else {
+        expect(jsonOut, `exempt key ${kc.key}`).toContain(String(kc.value));
+      }
+    }
+    for (const vc of fixture.value_pattern_cases) {
+      expect(jsonOut, `pattern ${vc.name}`).not.toContain(vc.secret_substring);
+    }
+
+    const mdLines = fixture.value_pattern_cases.map((vc) => `skill ${vc.name}: ${vc.value}`).join('\n');
+    const mdOut = redactChangeFileContent('skills/demo/v1/SKILL.md', mdLines);
+    for (const vc of fixture.value_pattern_cases) {
+      expect(mdOut, `skill pattern ${vc.name}`).not.toContain(vc.secret_substring);
+    }
+  });
+
+  it('preserves raw JSON formatting verbatim (25.00, big integers, duplicate keys) while redacting secrets', () => {
+    const rawJson = [
+      '{',
+      '  "max_launch_usd": 25.00,',
+      '  "big_id": 9007199254740993,',
+      '  "dup": "first",',
+      '  "dup": "second",',
+      '  "X-Api-Key": "super-secret-x",',
+      '  "note": "use sk-ant-api03-abcdef1234567890 here"',
+      '}',
+    ].join('\n');
+    const redacted = redactChangeFileContent('config/prod/coding-agent-config.json', rawJson);
+    expect(redacted).toContain('"max_launch_usd": 25.00');
+    expect(redacted).toContain('"big_id": 9007199254740993');
+    expect(redacted).toContain('"dup": "first"');
+    expect(redacted).toContain('"dup": "second"');
+    expect(redacted).toContain('"X-Api-Key": "<redacted>"');
+    expect(redacted).not.toContain('super-secret-x');
+    expect(redacted).not.toContain('sk-ant-api03-abcdef1234567890');
+    expect(redacted).toContain('"note": "use <redacted> here"');
   });
 });

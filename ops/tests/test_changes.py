@@ -604,10 +604,12 @@ def test_the_diff_flags_what_an_approver_mustnt_miss(changes):
     notes_sha = hashlib.sha256(b"# notes\n").hexdigest()
     lines = changes.report(old, new, ENV)
     assert lines == [
-        f"modify config/{ENV}/client.json [developer client pins changed: the versions developer machines install]",
+        f"modify config/{ENV}/client.json [developer client pins changed: the versions developer machines install] "
+        f"[not valid JSON: see Files (+1/-1 lines changed in config/{ENV}/client.json)]",
         f"modify config/{ENV}/coding-agent-config.json [developer config changed: the models, MCP servers and skills developers' "
-        "agents get]",
-        f"modify config/{ENV}/kill-switch.json [kill switch changed]",
+        f"agents get] [not valid JSON: see Files (+1/-1 lines changed in config/{ENV}/coding-agent-config.json)]",
+        f"modify config/{ENV}/kill-switch.json [kill switch changed] "
+        f"[not valid JSON: see Files (+1/-1 lines changed in config/{ENV}/kill-switch.json)]",
         f"delete evals/harbor/envs/{ENV}/accepted.yaml [the baseline returns to the last 3 runs]",
         f"add evals/harbor/envs/{ENV}/prices.yaml [prices changed] [price values: p=added 1]",
         "modify evals/harbor/tasks/acme/fix-1/task.toml [integrity scope changed: kit_repo = true narrows kit_data_access for this "

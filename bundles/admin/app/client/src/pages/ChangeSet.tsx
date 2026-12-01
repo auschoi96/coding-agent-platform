@@ -10,6 +10,8 @@ import { STATUS, isTransientHttpStatus, runIssues, short, shouldKeepRunVisible }
 import { changeSetSteps } from '@/lib/steps';
 import { cn } from '@/lib/utils';
 import { summarizePlanCard } from '../../../shared/plain-card';
+import { detectInvisibleUnicode, formatInvisibleCodePoint, isInvisibleDisplayChar } from '../../../shared/change-types';
+export { detectInvisibleUnicode };
 
 const STAGE: Record<string, string> = {
   core: 'Core bundle',
@@ -201,22 +203,6 @@ const FILE_OP_TONE: Record<ChangeFileOp, 'good' | 'neutral' | 'bad'> = {
 };
 
 export const MAX_FILE_DISPLAY_LINES = 500;
-const INVISIBLE_DISPLAY_CHAR_RE = /^[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Co}\p{Cc}]$/u;
-
-export function detectInvisibleUnicode(raw: string): string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const ch of raw) {
-    if (ch !== '\t' && ch !== '\n' && ch !== '\r' && INVISIBLE_DISPLAY_CHAR_RE.test(ch)) {
-      const code = `U+${ch.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}`;
-      if (!seen.has(code)) {
-        seen.add(code);
-        out.push(code);
-      }
-    }
-  }
-  return out;
-}
 
 export function renderWithVisibleUnicode(raw: string): ReactNode {
   const nodes: ReactNode[] = [];
@@ -224,20 +210,20 @@ export function renderWithVisibleUnicode(raw: string): ReactNode {
   let idx = 0;
   let hasSpecial = false;
   for (const ch of raw) {
-    if (ch !== '\t' && ch !== '\n' && ch !== '\r' && INVISIBLE_DISPLAY_CHAR_RE.test(ch)) {
+    if (isInvisibleDisplayChar(ch)) {
       hasSpecial = true;
       if (plain) {
         nodes.push(plain);
         plain = '';
       }
-      const hex = ch.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0');
+      const code = formatInvisibleCodePoint(ch);
       nodes.push(
         <span
           key={`u-${idx}`}
-          data-invisible-unicode={`U+${hex}`}
+          data-invisible-unicode={code}
           className="mx-0.5 inline-block rounded border border-destructive/60 bg-destructive/15 px-1 font-mono font-semibold text-destructive"
         >
-          {`<U+${hex}>`}
+          {`<${code}>`}
         </span>
       );
     } else {

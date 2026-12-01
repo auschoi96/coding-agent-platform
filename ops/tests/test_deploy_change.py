@@ -148,7 +148,7 @@ def test_a_change_is_checked_shown_and_planned_with_its_config(kit_changes, tool
     assert change["id"] == "chg" and change["files"] == 2 and change["problems"] == []
     assert change["diff"] == [
         f"modify config/{ENV}/coding-agent-config.json [developer config changed: the models, MCP servers and skills developers' agents get]",
-        f"add evals/harbor/envs/{ENV}/prices.yaml [prices changed]"]
+        f"add evals/harbor/envs/{ENV}/prices.yaml [prices changed] [price values: m=added {{input=0.5}}]"]
     assert change["in_wheel"] == [f"config/{ENV}/client.json", f"config/{ENV}/coding-agent-config.json", f"config/{ENV}/kill-switch.json",
                                   f"evals/harbor/envs/{ENV}/prices.yaml"]  # every input the eval wheel ships; kit.yaml never
     before, after = runner.views
@@ -160,15 +160,17 @@ def test_a_change_is_checked_shown_and_planned_with_its_config(kit_changes, tool
     assert client.workspace.writes == [] and not [c for c in client.workspace.calls if c[0] in ("import", "delete", "mkdirs")]
 
 
-def test_the_change_step_names_kit_yaml_keys_not_their_values(kit_changes, tools, tmp_path, capsys):
+def test_the_change_step_shows_kit_yaml_access_values_for_approver(kit_changes, tools, tmp_path, capsys):
     kit = kit_changes
-    edited = KIT_YAML.replace('obs_readers: ["a@example.invalid"]', 'obs_readers: ["a@example.invalid", "secret-person@example.invalid"]')
+    edited = KIT_YAML.replace('obs_readers: ["a@example.invalid"]', 'obs_readers: ["a@example.invalid", "new-reader@example.invalid"]')
     rc, _, _ = plan(kit, tools, tmp_path, {f"config/{ENV}/kit.yaml": edited.encode()})
     assert rc == 0
     out = capsys.readouterr().out
     [change] = steps(out, "change")
-    assert change["diff"] == [f"modify config/{ENV}/kit.yaml [access changed: terraform.obs_readers]"]
-    assert "secret-person" not in out
+    assert change["diff"] == [
+        f"modify config/{ENV}/kit.yaml [access changed: terraform.obs_readers] "
+        "[values changed: terraform.obs_readers: (a@example.invalid) -> (a@example.invalid, new-reader@example.invalid)]"
+    ]
 
 
 # ---- refusals, each before any stage ----

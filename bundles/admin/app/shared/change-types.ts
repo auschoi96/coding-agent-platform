@@ -144,3 +144,28 @@ export interface ChangeSetFilesResponse {
   truncatedFileList: boolean;
   files: ChangeSetFileView[];
 }
+
+export const INVISIBLE_DISPLAY_CHAR_RE = /^[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Co}\p{Cc}]$/u;
+
+export function isInvisibleDisplayChar(ch: string): boolean {
+  return ch !== '\t' && ch !== '\n' && ch !== '\r' && INVISIBLE_DISPLAY_CHAR_RE.test(ch);
+}
+
+export function formatInvisibleCodePoint(ch: string): string {
+  return `U+${ch.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}`;
+}
+
+export function detectInvisibleUnicode(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const ch of raw) {
+    if (isInvisibleDisplayChar(ch)) {
+      const code = formatInvisibleCodePoint(ch);
+      if (!seen.has(code)) {
+        seen.add(code);
+        out.push(code);
+      }
+    }
+  }
+  return out;
+}
