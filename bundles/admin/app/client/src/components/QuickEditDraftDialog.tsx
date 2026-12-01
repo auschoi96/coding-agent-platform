@@ -24,7 +24,7 @@ import {
 import { AlertTriangle, ArrowLeft, CheckCircle2, FilePlus2, ShieldAlert } from 'lucide-react';
 import { DraftRunWatch } from '@/components/DraftRunWatch';
 import { Failed, Loading } from '@/components/ui';
-import { formatDiffValue, KIT_YAML_COMMENTS_DROP_NOTICE } from '@/lib/assistant';
+import { escapeInvisibleChars, formatDiffValue, KIT_YAML_COMMENTS_DROP_NOTICE } from '@/lib/assistant';
 import { buildQuickConfirmPayload, buildQuickPreviewPayload, type QuickEditKind } from '@/lib/quick-edit-payloads';
 import {
   HARNESS_SETTING_UNTESTED_WARNING,
@@ -419,7 +419,7 @@ export function QuickEditDraftDialog({
                 <AlertDescription className="text-[11px]">
                   <ul className="list-disc pl-4 space-y-1">
                     {proposal.warnings.map((w) => (
-                      <li key={w}>{w}</li>
+                      <li key={w}>{escapeInvisibleChars(w)}</li>
                     ))}
                   </ul>
                 </AlertDescription>

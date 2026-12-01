@@ -54,6 +54,7 @@ import {
   addUsageTotals,
   confirmAssistantDraft,
   deleteAssistantSession,
+  escapeInvisibleChars,
   extractPageContext,
   formatDiffValue,
   formatUsageFooter,
@@ -271,7 +272,7 @@ export function DraftProposalCard({
           <AlertDescription className="text-[11px]">
             <ul className="list-disc pl-4 space-y-1">
               {proposal.warnings.map((w) => (
-                <li key={w}>{w}</li>
+                <li key={w}>{escapeInvisibleChars(w)}</li>
               ))}
             </ul>
           </AlertDescription>

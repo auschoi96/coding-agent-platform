@@ -181,5 +181,47 @@ describe('DraftProposalCard (server-rendered diff table, comment-drop notice, an
     expect(normalized).not.toContain("kit.yaml's comments will be dropped by this edit");
     expect(normalized).not.toContain('Access-impacting change');
     expect(normalized).not.toContain('<span data-variant="destructive">access</span>');
+    expect(normalized).not.toContain('High-priority safety control');
+    expect(normalized).not.toContain('data-safety-control="true"');
+  });
+
+  it('B8: renders red safety-control banner when isSafetyControl=true and escapes invisible Unicode in diff & warnings', () => {
+    const html = renderCard({
+      proposalToken: 'tok.safety',
+      action: 'edit_coding_agent_config',
+      displayAction: 'remove_mcp_server',
+      changeId: 'kill-mcp-1',
+      summary: "MCP kill: remove system.ai.genie_one_mcp in change set 'kill-mcp-1'",
+      touchesAccess: false,
+      isSafetyControl: true,
+      warnings: ['Warning with invisible\u200B and tag\u{E0001} and PUA\uE000'],
+      params: { changeId: 'kill-mcp-1', fqn: 'system.ai.genie_one_mcp' },
+      diffLines: [
+        {
+          file: 'coding-agent-config.json',
+          path: 'mcp_servers.names',
+          op: 'remove',
+          oldValue: ['system.ai.genie_one_mcp\u200B'],
+          newValue: [],
+          accessImpact: false,
+        },
+      ],
+      kitYamlHasComments: false,
+      installedDigest: 'b'.repeat(64),
+      baseRelease: 'a'.repeat(64),
+      expiresAt: '2026-11-30T01:00:00Z',
+    });
+
+    const normalized = html
+      .replace(/&#x27;/g, "'")
+      .replace(/&#39;/g, "'")
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>');
+    expect(normalized).toContain('data-safety-control="true"');
+    expect(normalized).toContain('High-priority safety control');
+    expect(normalized).toContain('<span data-variant="destructive">remove_mcp_server</span>');
+    expect(normalized).toContain('<U+200B>');
+    expect(normalized).toContain('<U+E0001>');
+    expect(normalized).toContain('<U+E000>');
   });
 });

@@ -855,4 +855,95 @@ describe('applyEditCodingAgentConfigAndDiff (Family B)', () => {
     ]);
     expect(sdSystemAi.diffLines[0].path).toBe('smart_defaults');
   });
+
+  it('B14, invisible-Unicode, 255-cap, and fresh install minimal config', () => {
+    const snap = makeSnapshot();
+
+    // B14: http_headers refuses control and invisible Unicode characters (Cf, Co, Tag) naming U+XXXX
+    for (const [label, badVal] of [
+      ['NUL', 'val\x00x'],
+      ['ZWSP (Cf)', 'val\u200Bx'],
+      ['PUA (Co)', 'val\uE000x'],
+      ['Tag (U+E0001)', 'val\u{E0001}x'],
+    ]) {
+      expect(
+        () =>
+          applyEditCodingAgentConfigAndDiff(snap, [
+            {
+              op: 'set_harness_setting',
+              agent: 'CODING_AGENT_CLAUDE_CODE',
+              key: 'http_headers',
+              value: { 'X-Team': badVal },
+            },
+          ]),
+        `expected ${label} to be refused`
+      ).toThrow(/U\+[0-9A-F]{4,}/);
+    }
+
+    // Invisible Unicode refused in agent_native_settings & smart_defaults.budget_id
+    expect(() =>
+      applyEditCodingAgentConfigAndDiff(snap, [
+        {
+          op: 'set_harness_setting',
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          key: 'agent_native_settings',
+          value: { note: 'hidden\u200Btext' },
+        },
+      ])
+    ).toThrow(/U\+200B/);
+
+    expect(() =>
+      applyEditCodingAgentConfigAndDiff(snap, [
+        {
+          op: 'set_smart_defaults',
+          budget_id: 'budget\u{E0001}1',
+          tiers: [
+            {
+              spending_percentage: 0.5,
+              recommended_agent: 'CODING_AGENT_CLAUDE_CODE',
+              recommended_model: 'cap_cat.cap_gateway.coding_default',
+            },
+          ],
+        },
+      ])
+    ).toThrow(/U\+E0001/);
+
+    // 255-char MCP FQN cap: 255 passes, 256 refused
+    const prefix = 'cat.sch.';
+    const fqn255 = prefix + 'a'.repeat(255 - prefix.length);
+    const fqn256 = prefix + 'a'.repeat(256 - prefix.length);
+    expect(fqn255.length).toBe(255);
+    expect(fqn256.length).toBe(256);
+
+    const ok255 = applyEditCodingAgentConfigAndDiff(snap, [{ op: 'add_mcp_server', name: fqn255 }]);
+    expect(ok255.diffLines[0].path).toBe('mcp_servers.names');
+    expect(() =>
+      parseEditCodingAgentConfigJson(JSON.stringify({ ops: [{ op: 'add_mcp_server', name: fqn256 }] }))
+    ).toThrow(/255 characters/);
+
+    // Fresh install, no data: minimal config (default services only, no mcp_servers, no skills)
+    const freshSnap = makeSnapshot({
+      codingAgentConfigDoc: {
+        default_agent: 'CODING_AGENT_CLAUDE_CODE',
+        enabled_agents: [
+          {
+            agent: 'CODING_AGENT_CLAUDE_CODE',
+            config: {
+              models: { model_services: ['cap_cat.cap_gateway.coding_default', 'cap_cat.cap_gateway.coding_fast'] },
+              default_models: { default_model: 'cap_cat.cap_gateway.coding_default' },
+            },
+          },
+        ],
+      },
+    });
+    const freshRes = applyEditCodingAgentConfigAndDiff(freshSnap, [
+      {
+        op: 'set_harness_setting',
+        agent: 'CODING_AGENT_CLAUDE_CODE',
+        key: 'tracing',
+        value: { enabled: true },
+      },
+    ]);
+    expect(freshRes.diffLines[0].path).toBe('enabled_agents[CODING_AGENT_CLAUDE_CODE].config.tracing');
+  });
 });

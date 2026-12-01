@@ -150,6 +150,7 @@ export const MAX_HTTP_HEADERS = 32;
 export const MAX_HTTP_HEADER_VALUE_LEN = 1024;
 export const MAX_SETTING_DEPTH = 16;
 export const MAX_AGENT_NATIVE_SETTINGS_BYTES = 16384;
+export const MAX_MCP_SERVER_FQN_LEN = 255;
 
 export const EDIT_CODING_AGENT_CONFIG_OPS = [
   'set_default_agent',
@@ -300,14 +301,29 @@ export class InputEditError extends Error {
 
 // ---- Character & type helpers ----
 
-function hasControlChars(value: string): boolean {
-  for (let i = 0; i < value.length; i++) {
-    const code = value.charCodeAt(i);
-    if (code <= 0x1f || code === 0x7f || code === 0x85 || code === 0x2028 || code === 0x2029) {
-      return true;
+const FORBIDDEN_UNICODE_CHAR_RE = /[\p{Cf}\p{Co}]/u;
+
+function findForbiddenUnicodeChar(value: string): string | null {
+  for (const ch of value) {
+    const cp = ch.codePointAt(0);
+    if (cp === undefined) continue;
+    if (
+      cp <= 0x1f ||
+      cp === 0x7f ||
+      cp === 0x85 ||
+      cp === 0x2028 ||
+      cp === 0x2029 ||
+      (cp >= 0xe0000 && cp <= 0xe007f) ||
+      FORBIDDEN_UNICODE_CHAR_RE.test(ch)
+    ) {
+      return `U+${cp.toString(16).toUpperCase().padStart(4, '0')}`;
     }
   }
-  return false;
+  return null;
+}
+
+function hasControlChars(value: string): boolean {
+  return findForbiddenUnicodeChar(value) !== null;
 }
 
 function findYamlBadChar(text: string): { line: number; code: number } | null {
@@ -2286,8 +2302,9 @@ function checkPlainJsonValue(value: unknown, where: string, allowNested: boolean
     return;
   }
   if (typeof value === 'string') {
-    if (hasControlChars(value)) {
-      throw new InputEditError(`${where} contains control characters`);
+    const badChar = findForbiddenUnicodeChar(value);
+    if (badChar) {
+      throw new InputEditError(`${where} contains forbidden control or invisible character (${badChar})`);
     }
     return;
   }
@@ -2527,12 +2544,26 @@ export function validateEditCodingAgentConfigOps(rawPayload: unknown): {
         throw new InputEditError(`${where}: ${JSON.stringify(op)} requires exact keys op, name`);
       }
       const name = checkNonBlankStr(entry.name, `${where}.name`);
+      if (op === 'add_mcp_server' && name.length > MAX_MCP_SERVER_FQN_LEN) {
+        throw new InputEditError(
+          `${where}.name (${JSON.stringify(name)}) exceeds ${MAX_MCP_SERVER_FQN_LEN} characters (${name.length})`
+        );
+      }
       validated.push({ op, name });
     } else if (op === 'set_mcp_servers' || op === 'set_skills') {
       if (keySet.size !== 2 || !keySet.has('op') || !keySet.has('names')) {
         throw new InputEditError(`${where}: ${JSON.stringify(op)} requires exact keys op, names`);
       }
       const names = checkStrList(entry.names, `${where}.names`);
+      if (op === 'set_mcp_servers') {
+        for (let ni = 0; ni < names.length; ni++) {
+          if (names[ni].length > MAX_MCP_SERVER_FQN_LEN) {
+            throw new InputEditError(
+              `${where}.names[${ni}] (${JSON.stringify(names[ni])}) exceeds ${MAX_MCP_SERVER_FQN_LEN} characters (${names[ni].length})`
+            );
+          }
+        }
+      }
       validated.push({ op, names });
     } else if (op === 'set_smart_defaults') {
       if (keySet.size !== 3 || !keySet.has('op') || !keySet.has('budget_id') || !keySet.has('tiers')) {
@@ -2706,9 +2737,10 @@ function validateResultingCodingAgentConfig(
         if (typeof hv !== 'string') {
           throw new InputEditError(`${where}.config.http_headers[${JSON.stringify(hk)}] value must be a string`);
         }
-        if (hasControlChars(hv)) {
+        const badHv = findForbiddenUnicodeChar(hv);
+        if (badHv) {
           throw new InputEditError(
-            `${where}.config.http_headers[${JSON.stringify(hk)}] value contains control characters`
+            `${where}.config.http_headers[${JSON.stringify(hk)}] value contains forbidden control or invisible character (${badHv})`
           );
         }
         if (hv.length > MAX_HTTP_HEADER_VALUE_LEN) {
@@ -2812,6 +2844,11 @@ function validateResultingCodingAgentConfig(
           );
         }
         seenDashed.set(dashed, fqn);
+        if (fqn.length > MAX_MCP_SERVER_FQN_LEN) {
+          throw new InputEditError(
+            `mcp_servers.names[${i}] (${JSON.stringify(fqn)}) exceeds ${MAX_MCP_SERVER_FQN_LEN} characters (${fqn.length})`
+          );
+        }
         if (!MCP_SERVER_FQN_RE.test(fqn)) {
           throw new InputEditError(
             `mcp_servers.names[${i}] (${JSON.stringify(fqn)}) must be <catalog>.<schema>.<name>`
@@ -2870,8 +2907,14 @@ function validateResultingCodingAgentConfig(
     if (extraSd.length > 0) {
       throw new InputEditError(`smart_defaults has unknown keys: ${extraSd.join(', ')}`);
     }
-    if (typeof sd.budget_id !== 'string' || !sd.budget_id.trim() || hasControlChars(sd.budget_id)) {
+    if (typeof sd.budget_id !== 'string' || !sd.budget_id.trim()) {
       throw new InputEditError('smart_defaults.budget_id must be a non-empty plain string');
+    }
+    const badBudget = findForbiddenUnicodeChar(sd.budget_id);
+    if (badBudget) {
+      throw new InputEditError(
+        `smart_defaults.budget_id contains forbidden control or invisible character (${badBudget})`
+      );
     }
     if (!Array.isArray(sd.tiers) || sd.tiers.length === 0) {
       throw new InputEditError('smart_defaults.tiers must be a non-empty list');

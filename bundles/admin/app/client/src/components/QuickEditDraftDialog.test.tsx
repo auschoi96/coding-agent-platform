@@ -218,7 +218,9 @@ describe('QuickEditDraftDialog', () => {
       </MemoryRouter>
     )
       .replace(/&#x27;|&#39;/g, "'")
-      .replace(/&amp;/g, '&');
+      .replace(/&amp;/g, '&')
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>');
     for (const w of MCP_ADD_WARNINGS) {
       expect(addHtml).toContain(w);
     }

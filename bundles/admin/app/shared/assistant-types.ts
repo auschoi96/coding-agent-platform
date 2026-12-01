@@ -30,7 +30,8 @@ export const HARNESS_SETTING_UNTESTED_WARNING = 'The kit has not tested this set
 export const HARNESS_TRACING_METASTORE_WARNING =
   "Tracing requires a metastore admin's workspace tracing configuration.";
 export const SMART_DEFAULTS_ACCOUNT_ADMIN_WARNING = 'Creating the budget itself requires a Databricks Account Admin.';
-export const MCP_ADD_MDM_CAVEAT = 'MDM machines do not receive the per-environment Codex requirements.toml file.';
+export const MCP_ADD_MDM_CAVEAT =
+  'MDM machines will not get this server until the package is rebuilt from policies/codex/<env>/requirements.toml';
 
 export const MCP_ADD_WARNINGS: readonly string[] = [
   "Tools from this MCP server load into every developer's sessions (context window & tool-surface impact).",

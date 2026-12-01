@@ -1907,14 +1907,13 @@ describe('Release L2 get_release_status (read-only upgrade guide)', () => {
       'A system.ai server is open to every account user unless system.ai is locked down.'
     );
     expect(joinedAddWarnings).toContain(
-      'MDM machines do not receive the per-environment Codex requirements.toml file.'
+      'MDM machines will not get this server until the package is rebuilt from policies/codex/<env>/requirements.toml'
     );
     for (const w of MCP_ADD_WARNINGS) {
       expect(addMcpProp.warnings).toContain(w);
     }
     expect(addMcpProp.warnings).toContain(MCP_ADD_MDM_CAVEAT);
-    expect(joinedAddWarnings).toContain('policies/codex/standard/requirements.toml');
-    expect(joinedAddWarnings).toContain('[mcp_servers.system-ai-second_mcp.identity]');
+    expect(joinedAddWarnings).not.toContain('policies/codex/standard/requirements.toml');
 
     // 5. propose_draft_remove_mcp_server (MCP kill): RED safety control + explicit wording
     const killMcpRes = await callTool(tools, 'propose_draft_remove_mcp_server', {
@@ -1955,5 +1954,153 @@ describe('Release L2 get_release_status (read-only upgrade guide)', () => {
     expect(sdRes.isError).toBeUndefined();
     const sdProp = unwrapUntrusted(sdRes, 'propose_draft_set_smart_defaults').proposal as PendingDraftProposal;
     expect(sdProp.warnings).toContain(SMART_DEFAULTS_ACCOUNT_ADMIN_WARNING);
+  });
+
+  it('B12/pagination/fresh-install: listMcpServicesObo filters invalid names, follows next_page_token, and handles empty list', async () => {
+    const { listMcpServicesObo } = await import('../draft');
+    const apiCall = vi.fn((method: string, path: string, query?: Record<string, string>) => {
+      const decoded = decodeURIComponent(String(query?.path ?? path));
+      if (method === 'GET' && decoded.includes('/install.json')) {
+        return Promise.resolve({
+          content: Buffer.from(
+            JSON.stringify({
+              version: 1,
+              status: 'finished',
+              environment: 'dev',
+              release: 'a'.repeat(64),
+              inputs_digest: 'b'.repeat(64),
+            })
+          ).toString('base64'),
+        });
+      }
+      return Promise.resolve({});
+    });
+    const runSql = vi.fn(() => Promise.resolve([['admin@example.com']]));
+
+    // 1. Fresh install, no data -> empty list
+    const emptySp = vi.fn(() => Promise.resolve({ mcp_services: [] }));
+    const emptyRes = await listMcpServicesObo({
+      catalog: 'test_cat',
+      target: 'dev',
+      kitFolder: '/Workspace/Users/ci',
+      apiCall,
+      runSql,
+      spApiCall: emptySp,
+    });
+    expect(emptyRes.services).toEqual([]);
+
+    // 2. B12 regex + 255-cap filtering + multi-page next_page_token pagination
+    const tooLong = `cat.sch.${'a'.repeat(256 - 8)}`;
+    const spPaged = vi.fn((_m: string, _p: string, q?: Record<string, string>) => {
+      if (!q?.page_token) {
+        return Promise.resolve({
+          mcp_services: [
+            { name: 'mcp-services/system.ai.genie_one_mcp', connection_type: 'UC_HTTP' },
+            { name: 'bad name with spaces' },
+            { name: '../evil.mcp' },
+            { name: 'only_two_parts.mcp' },
+            { name: tooLong },
+          ],
+          next_page_token: 'tok-page-2',
+        });
+      }
+      return Promise.resolve({
+        mcp_services: [{ name: 'test_cat.cap_mcp.custom_srv', connection_type: 'EXTERNAL' }],
+      });
+    });
+    const pagedRes = await listMcpServicesObo({
+      catalog: 'test_cat',
+      target: 'dev',
+      kitFolder: '/Workspace/Users/ci',
+      apiCall,
+      runSql,
+      spApiCall: spPaged,
+    });
+    expect(spPaged).toHaveBeenCalledTimes(2);
+    expect(spPaged).toHaveBeenNthCalledWith(2, 'GET', '/api/2.1/unity-catalog/mcp-services', {
+      page_token: 'tok-page-2',
+    });
+    expect(pagedRes.services).toEqual([
+      { name: 'system.ai.genie_one_mcp', dashedName: 'system-ai-genie_one_mcp', connectionType: 'UC_HTTP' },
+      { name: 'test_cat.cap_mcp.custom_srv', dashedName: 'test_cat-cap_mcp-custom_srv', connectionType: 'EXTERNAL' },
+    ]);
+  });
+
+  it('B15 & B18: pins default models when enabling a harness and signs isSafetyControl=true on MCP kill', async () => {
+    const { prepareSetHarnessesDraft, prepareRemoveMcpServerDraft } = await import('../draft');
+    const fs = await import('../input-edits');
+    const baseCfg = {
+      default_agent: 'CODING_AGENT_CLAUDE_CODE',
+      enabled_agents: [
+        {
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          config: {
+            models: { model_services: ['test_cat.cap_gateway.coding_default'] },
+            default_models: { default_model: 'test_cat.cap_gateway.coding_default' },
+          },
+        },
+      ],
+      mcp_servers: { names: ['system.ai.genie_one_mcp'] },
+    };
+    const apiCall = vi.fn((method: string, path: string, query?: Record<string, string>) => {
+      const decoded = decodeURIComponent(String(query?.path ?? path));
+      if (method === 'GET' && decoded.includes('/install.json')) {
+        return Promise.resolve({
+          content: Buffer.from(
+            JSON.stringify({
+              version: 1,
+              status: 'finished',
+              environment: 'dev',
+              release: 'a'.repeat(64),
+              inputs_digest: 'b'.repeat(64),
+            })
+          ).toString('base64'),
+        });
+      }
+      return Promise.resolve({});
+    });
+    const runSql = vi.fn((stmt: string) => {
+      if (stmt.includes('current_user()')) return Promise.resolve([['admin@example.com']]);
+      if (stmt.includes('/kit.yaml')) return Promise.resolve([[SAMPLE_KIT_YAML]]);
+      if (stmt.includes('/coding-agent-config.json')) return Promise.resolve([[JSON.stringify(baseCfg)]]);
+      if (stmt.includes('/kill-switch.json')) {
+        return Promise.resolve([[JSON.stringify({ killed_model_services: [] })]]);
+      }
+      if (stmt.includes('/client.json')) {
+        return Promise.resolve([['{"claude_code":"2.1.312","codex":"0.166.0"}\n']]);
+      }
+      return Promise.resolve([]);
+    });
+
+    // B15: enabling CODING_AGENT_CODEX sets coding_codex default model
+    const enableCodex = await prepareSetHarnessesDraft({
+      catalog: 'test_cat',
+      target: 'dev',
+      kitFolder: '/Workspace/Users/ci',
+      apiCall,
+      runSql,
+      changeId: 'b15-enable-codex',
+      enableAgents: ['CODING_AGENT_CODEX'],
+    });
+    const codexEntry = (
+      enableCodex.newCodingAgentConfigDoc.enabled_agents as Array<{
+        agent: string;
+        config: { models: { model_services: string[] }; default_models: Record<string, string> };
+      }>
+    ).find((e) => e.agent === 'CODING_AGENT_CODEX');
+    expect(codexEntry?.config.models.model_services).toEqual(['test_cat.cap_gateway.coding_codex']);
+
+    // B18: prepareRemoveMcpServerDraft sets isSafetyControl: true
+    const killDraft = await prepareRemoveMcpServerDraft({
+      catalog: 'test_cat',
+      target: 'dev',
+      kitFolder: '/Workspace/Users/ci',
+      apiCall,
+      runSql,
+      changeId: 'b18-kill-mcp',
+      fqn: 'system.ai.genie_one_mcp',
+    });
+    expect(killDraft.isSafetyControl).toBe(true);
+    void fs;
   });
 });

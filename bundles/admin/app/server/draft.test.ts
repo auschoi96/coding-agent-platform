@@ -1291,6 +1291,7 @@ describe('GET /api/cc/draft/runs/:run OBO gate, Job scoping, and step parsing', 
         oboFail?: boolean;
         scimUsers?: string[];
         scimGroups?: string[];
+        codingConfig?: string;
       } = {}
     ) {
       let currentDigest = opts.digest ?? INPUTS_SHA;
@@ -1322,7 +1323,9 @@ describe('GET /api/cc/draft/runs/:run OBO gate, Job scoping, and step parsing', 
           }
           if (stmt.includes('/kit.yaml')) return Promise.resolve(sqlOk([[QUICK_KIT_YAML]]));
           if (stmt.includes('/kill-switch.json')) return Promise.resolve(sqlOk([[QUICK_KILL_SWITCH]]));
-          if (stmt.includes('/coding-agent-config.json')) return Promise.resolve(sqlOk([[QUICK_CODING_CONFIG]]));
+          if (stmt.includes('/coding-agent-config.json')) {
+            return Promise.resolve(sqlOk([[opts.codingConfig ?? QUICK_CODING_CONFIG]]));
+          }
           return Promise.resolve(sqlOk([]));
         }
         if (req.path === '/api/2.0/preview/scim/v2/Users') {
@@ -1568,6 +1571,30 @@ describe('GET /api/cc/draft/runs/:run OBO gate, Job scoping, and step parsing', 
         'cap_cat.cap_gateway.coding_codex',
       ]);
       expect((res.body.grantedHarnessServices as string[]).some((s) => s.includes('cap_assistant'))).toBe(false);
+    });
+
+    it('B18: POST /api/cc/draft/quick-preview with remove_mcp_server signs isSafetyControl=true', async () => {
+      setupQuickMocks({
+        codingConfig: JSON.stringify({
+          ...JSON.parse(QUICK_CODING_CONFIG),
+          mcp_servers: { names: ['system.ai.genie_one_mcp'] },
+        }),
+      });
+      const { invoke } = makeApp();
+      const res = await invoke('POST', '/api/cc/draft/quick-preview', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-preview',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: {
+          kind: 'remove_mcp_server',
+          changeId: 'chg-b18-mcp-kill',
+          fqn: 'system.ai.genie_one_mcp',
+        },
+      });
+      expect(res.status).toBe(200);
+      expect(res.body.isSafetyControl).toBe(true);
     });
 
     it('SCIM injection defence: escapeScimFilterValue, refusal of quotes/backslashes/control chars/>256 chars, and exact filter query (S2a-S2f)', async () => {

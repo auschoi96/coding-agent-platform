@@ -19,6 +19,7 @@ import {
   InputEditError,
   KIT_DEFAULT_MODEL_SERVICES,
   MAX_EDITS_BYTES,
+  MAX_MCP_SERVER_FQN_LEN,
   MCP_SERVER_FQN_RE,
   SERVICE_SHORT_NAME_RE,
   SKILL_FQN_RE,
@@ -970,6 +971,13 @@ export async function prepareAddMcpServerDraft(opts: {
   note?: unknown;
 }): Promise<PreparedEditCodingAgentConfigDraft> {
   const fqn = typeof opts.fqn === 'string' ? opts.fqn.trim() : '';
+  if (fqn.length > MAX_MCP_SERVER_FQN_LEN) {
+    throw new DraftRefused(
+      `MCP server name ${JSON.stringify(opts.fqn)} exceeds ${MAX_MCP_SERVER_FQN_LEN} characters (${fqn.length})`,
+      400,
+      `Use an MCP server FQN of at most ${MAX_MCP_SERVER_FQN_LEN} characters.`
+    );
+  }
   if (!MCP_SERVER_FQN_RE.test(fqn)) {
     throw new DraftRefused(
       `MCP server name ${JSON.stringify(opts.fqn)} must be <catalog>.<schema>.<name>`,
@@ -990,19 +998,7 @@ export async function prepareAddMcpServerDraft(opts: {
     summary: `Add MCP server '${fqn}' (Codex requirements.toml: ${dashed}) in change set '${String(opts.changeId)}'`,
   });
 
-  const enabledAgents = Array.isArray(prepared.newCodingAgentConfigDoc.enabled_agents)
-    ? prepared.newCodingAgentConfigDoc.enabled_agents
-    : [];
-  const codexEnabled = enabledAgents.some((e) => isObj(e) && e.agent === 'CODING_AGENT_CODEX');
-  const warnings = [
-    `MCP server: ${fqn} (Codex requirements.toml form: ${dashed}).`,
-    ...MCP_ADD_WARNINGS,
-    ...(codexEnabled
-      ? [
-          `Config updates now; Codex's policies/codex/standard/requirements.toml allowlist must also include [mcp_servers.${dashed}.identity] in the release (otherwise cap-draft-change refuses until the release includes it).`,
-        ]
-      : []),
-  ];
+  const warnings = [`MCP server: ${fqn} (Codex requirements.toml form: ${dashed}).`, ...MCP_ADD_WARNINGS];
 
   return {
     ...prepared,
@@ -1021,7 +1017,7 @@ export async function prepareRemoveMcpServerDraft(opts: {
   note?: unknown;
 }): Promise<PreparedEditCodingAgentConfigDraft> {
   const fqn = typeof opts.fqn === 'string' ? opts.fqn.trim() : '';
-  if (!MCP_SERVER_FQN_RE.test(fqn)) {
+  if (fqn.length > MAX_MCP_SERVER_FQN_LEN || !MCP_SERVER_FQN_RE.test(fqn)) {
     throw new DraftRefused(
       `MCP server name ${JSON.stringify(opts.fqn)} must be <catalog>.<schema>.<name>`,
       400,
@@ -1218,30 +1214,52 @@ export async function listMcpServicesObo(opts: {
   }
 
   // SP read-only UC MCP-service list runs strictly AFTER the OBO gate passes.
-  const raw = await opts.spApiCall('GET', '/api/2.1/unity-catalog/mcp-services', query);
-  const items: unknown[] = Array.isArray(raw)
-    ? raw
-    : isObj(raw) && Array.isArray(raw.mcp_services)
-      ? raw.mcp_services
-      : isObj(raw) && Array.isArray(raw.services)
-        ? raw.services
-        : [];
-
+  const MAX_MCP_PAGES = 20;
   const services: McpServiceSummary[] = [];
-  for (const item of items) {
-    if (!isObj(item)) continue;
-    const rawName = typeof item.name === 'string' ? item.name.trim() : '';
-    const name = rawName.replace(/^mcp-services\//, '');
-    if (!name || !MCP_SERVER_FQN_RE.test(name)) continue;
-    const connType =
-      typeof item.connection_type === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(item.connection_type.trim())
-        ? item.connection_type.trim()
-        : null;
-    services.push({
-      name,
-      dashedName: name.replace(/\./g, '-'),
-      connectionType: connType,
-    });
+  const seenNames = new Set<string>();
+  let pageToken: string | undefined;
+
+  for (let page = 0; page < MAX_MCP_PAGES; page++) {
+    const pageQuery: Record<string, string> | undefined =
+      query || pageToken
+        ? {
+            ...(query ?? {}),
+            ...(pageToken ? { page_token: pageToken } : {}),
+          }
+        : undefined;
+    const raw = await opts.spApiCall('GET', '/api/2.1/unity-catalog/mcp-services', pageQuery);
+    const items: unknown[] = Array.isArray(raw)
+      ? raw
+      : isObj(raw) && Array.isArray(raw.mcp_services)
+        ? raw.mcp_services
+        : isObj(raw) && Array.isArray(raw.services)
+          ? raw.services
+          : [];
+
+    for (const item of items) {
+      if (!isObj(item)) continue;
+      const rawName = typeof item.name === 'string' ? item.name.trim() : '';
+      const name = rawName.replace(/^mcp-services\//, '');
+      if (!name || name.length > MAX_MCP_SERVER_FQN_LEN || !MCP_SERVER_FQN_RE.test(name)) continue;
+      if (seenNames.has(name)) continue;
+      seenNames.add(name);
+      const connType =
+        typeof item.connection_type === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(item.connection_type.trim())
+          ? item.connection_type.trim()
+          : null;
+      services.push({
+        name,
+        dashedName: name.replace(/\./g, '-'),
+        connectionType: connType,
+      });
+    }
+
+    const nextToken =
+      isObj(raw) && typeof raw.next_page_token === 'string' && raw.next_page_token.trim()
+        ? raw.next_page_token.trim()
+        : '';
+    if (!nextToken) break;
+    pageToken = nextToken;
   }
   return { services };
 }
