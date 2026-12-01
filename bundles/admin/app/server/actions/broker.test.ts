@@ -1056,27 +1056,48 @@ describe('App Actions Broker (launch_eval_run)', () => {
     ].join('\n');
     expect(countSuiteTasksFromYaml(nonPathFirstTasks)).toBe(3);
 
-    // 3. Every real suite and own-work suite YAML file in the repo
+    // 3. Every real suite YAML file in evals/harbor/suites, evals/harbor/envs, evals/kit-tests/suites, and envs/
     const expectedRealCounts: Record<string, number> = {
       'evals/harbor/suites/calibrated.yaml': 10,
       'evals/harbor/suites/smoke.yaml': 1,
+      'evals/kit-tests/suites/ablation.yaml': 2,
+      'evals/kit-tests/suites/cap-kit.yaml': 15,
+      'evals/kit-tests/suites/components/mcp-sql.yaml': 2,
+      'evals/kit-tests/suites/components/release-notes.yaml': 3,
+      'evals/kit-tests/suites/customer-features.yaml': 5,
+      'evals/kit-tests/suites/customer.yaml': 21,
+      'evals/kit-tests/suites/regression.yaml': 4,
+      'evals/kit-tests/suites/spikes/simulated-user.yaml': 1,
+      'evals/kit-tests/suites/validation/canary.yaml': 3,
+      'evals/kit-tests/suites/validation/planted.yaml': 1,
     };
-    const suiteDir = path.join(REPO_ROOT, 'evals/harbor/suites');
-    const discoveredSuites = fs
-      .readdirSync(suiteDir)
-      .filter((f) => f.endsWith('.yaml') && !f.endsWith('.profile.yaml'))
-      .map((f) => `evals/harbor/suites/${f}`);
+    const walkSuiteYamls = (rootDir: string, prefix: string): string[] => {
+      if (!fs.existsSync(rootDir)) return [];
+      const found: string[] = [];
+      for (const entry of fs.readdirSync(rootDir, { withFileTypes: true })) {
+        const rel = `${prefix}/${entry.name}`;
+        if (entry.isDirectory()) {
+          found.push(...walkSuiteYamls(path.join(rootDir, entry.name), rel));
+        } else if (
+          entry.name.endsWith('.yaml') &&
+          !entry.name.endsWith('.profile.yaml') &&
+          entry.name !== 'prices.yaml'
+        ) {
+          found.push(rel);
+        }
+      }
+      return found;
+    };
+    const discoveredSuites = [
+      ...walkSuiteYamls(path.join(REPO_ROOT, 'evals/harbor/suites'), 'evals/harbor/suites'),
+      ...walkSuiteYamls(path.join(REPO_ROOT, 'evals/harbor/envs'), 'evals/harbor/envs'),
+      ...walkSuiteYamls(path.join(REPO_ROOT, 'evals/kit-tests/suites'), 'evals/kit-tests/suites'),
+    ];
     const envsDir = path.join(REPO_ROOT, 'envs');
     if (fs.existsSync(envsDir)) {
       for (const envName of fs.readdirSync(envsDir)) {
         const envSuites = path.join(envsDir, envName, 'suites');
-        if (fs.existsSync(envSuites)) {
-          for (const f of fs.readdirSync(envSuites)) {
-            if (f.endsWith('.yaml') && !f.endsWith('.profile.yaml')) {
-              discoveredSuites.push(`envs/${envName}/suites/${f}`);
-            }
-          }
-        }
+        discoveredSuites.push(...walkSuiteYamls(envSuites, `envs/${envName}/suites`));
       }
     }
     expect(discoveredSuites.sort()).toEqual(Object.keys(expectedRealCounts).sort());
@@ -1118,10 +1139,12 @@ describe('App Actions Broker (launch_eval_run)', () => {
       )
     ).toBe(4);
 
-    // Fail-closed on non-plain YAML, flow collections, empty task items, and globs on 2nd line
+    // Fail-closed on non-plain YAML, complex flow collections, empty task items, and globs on 2nd line
     for (const badYaml of [
       'tasks: []',
-      'tasks: [tasks/a]',
+      'tasks: [{path: tasks/a}]',
+      'tasks: [[tasks/a]]',
+      'tasks: [tasks/*]',
       'tasks:\n  - ',
       'tasks:\n  - name: x\n    path: tasks/x-*',
       'tasks:\n  - &anchor\n    path: tasks/a',
@@ -1283,6 +1306,89 @@ describe('App Actions Broker (launch_eval_run)', () => {
       const resG7 = await hG7.request('POST', '/api/cc/actions/prepare', validLaunchBody());
       expect(resG7.status).toBe(503);
       expect(String(resG7.body.error)).toContain("The approver check couldn't run");
+    }
+  });
+
+  it('v5: strict allowlist countSuiteTasksFromYaml rejects quoted keys, tabs, non-plain YAML, Y7/Y10/Y11, and sums Y9 inline lists', () => {
+    // 1. Quoted keys anywhere -> null (even when next to a valid tasks: section)
+    for (const quotedYaml of [
+      ['"datasets":', '  - name: terminal-bench', '    version: "2.0"', 'tasks:', '  - path: tasks/a'].join('\n'),
+      ["'tasks':", '  - path: tasks/a'].join('\n'),
+      ['datasets:', '  - name: tb', '    "task_names":', '      - regex-log'].join('\n'),
+      ['tasks:', '  - "path": tasks/a'].join('\n'),
+      ['tasks:', '  - name: x', "    'path': tasks/a"].join('\n'),
+    ]) {
+      expect(countSuiteTasksFromYaml(quotedYaml)).toBeNull();
+    }
+
+    // 2. Tab indentation anywhere -> null
+    for (const tabYaml of [
+      'tasks:\n\t- path: tasks/a',
+      'datasets:\n  - name: tb\n\ttask_names:\n\t  - a',
+      'tasks:\n  - path:\ttasks/a',
+    ]) {
+      expect(countSuiteTasksFromYaml(tabYaml)).toBeNull();
+    }
+
+    // 3. Anchors, aliases, tags, merge keys, block scalars, multi-doc markers, complex flow-style -> null
+    for (const nonPlainYaml of [
+      'tasks:\n  - name: &a foo\n    path: tasks/a',
+      'tasks:\n  - name: *a\n    path: tasks/a',
+      'tasks:\n  - path: !!str tasks/a',
+      'tasks:\n  - <<: *base\n    path: tasks/a',
+      'tasks:\n  - path: |\n      tasks/a',
+      'tasks:\n  - path: >\n      tasks/a',
+      '...\ntasks:\n  - path: tasks/a',
+      'tasks:\n  - {path: tasks/a}',
+      'datasets:\n  - name: tb\n    task_names: [{name: a}]',
+      'datasets:\n  - name: tb\n    task_names: [[a]]',
+      'datasets:\n  - name: tb\n    task_names: []',
+    ]) {
+      expect(countSuiteTasksFromYaml(nonPlainYaml)).toBeNull();
+    }
+
+    // 4. Y7: unrecognized line inside tasks:, datasets:, or task_names: -> null
+    for (const y7Yaml of [
+      'tasks:\n  - path: tasks/a\n    unrecognized_field: 123',
+      'tasks:\n  - unrecognized_field: tasks/a',
+      'tasks:\n  - path: tasks/a\n    just_some_text',
+      'datasets:\n  - name: tb\n    unrecognized_ds_field: foo\n    task_names:\n      - a',
+      'datasets:\n  - name: tb\n    task_names:\n      - a\n      unexpected_kv: 1',
+    ]) {
+      expect(countSuiteTasksFromYaml(y7Yaml)).toBeNull();
+    }
+
+    // 5. Y9: inline tasks: [foo, bar] next to datasets: with task_names: -> summed cleanly
+    expect(
+      countSuiteTasksFromYaml(['datasets:', '  - name: tb', '    task_names: [a, b]', 'tasks: [foo, bar]'].join('\n'))
+    ).toBe(4);
+    // Inline list with non-plain or glob items -> null
+    for (const badInline of [
+      'tasks: [foo, bar*]',
+      'tasks: [foo, "bar"]',
+      'tasks: [foo, {a: 1}]',
+      'datasets:\n  - name: tb\n    task_names: [a, b?]',
+    ]) {
+      expect(countSuiteTasksFromYaml(badInline)).toBeNull();
+    }
+
+    // 6. Y10: top-level unknown key or exclude_task_names -> null
+    for (const y10Yaml of [
+      'unknown_top_key: foo\ntasks:\n  - path: tasks/a',
+      'exclude_task_names:\n  - a\ntasks:\n  - path: tasks/a',
+      'datasets:\n  - name: tb\n    task_names:\n      - a\n      - b\n    exclude_task_names:\n      - a',
+    ]) {
+      expect(countSuiteTasksFromYaml(y10Yaml)).toBeNull();
+    }
+
+    // 7. Y11: malformed indented entry inside datasets: / task_names: -> null
+    for (const y11Yaml of [
+      'datasets:\n  name: tb\n  task_names:\n    - a',
+      'datasets:\n  - name: tb\n    task_names:\n      - a\n        - b',
+      'datasets:\n  - name: tb\n    task_names:\n      - a\n    - b',
+      'datasets:\n  - name: tb\n    - stray_list_item',
+    ]) {
+      expect(countSuiteTasksFromYaml(y11Yaml)).toBeNull();
     }
   });
 });

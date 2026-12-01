@@ -658,7 +658,71 @@ export function buildParamsSummary(
 }
 
 const GLOB_CHAR_RE = /[*?[\]]/;
-const YAML_NON_PLAIN_RE = /(?:^|\s)(?:![A-Za-z0-9_!-]|&[A-Za-z0-9_-]+|\*[A-Za-z0-9_-]+)|^<<\s*:/;
+const YAML_NON_PLAIN_RE = /(?:^|\s)(?:![^\s]*|&[^\s]*|\*[^\s]*)|^<<\s*:/;
+const PLAIN_KEY_LINE_RE = /^([a-z][a-z0-9_]*)\s*:(.*)$/;
+const PLAIN_INLINE_ITEM_RE = /^[A-Za-z0-9._/@+-]+$/;
+
+const ALLOWED_TOP_CONFIG_KEYS = new Set([
+  'jobs_dir',
+  'n_attempts',
+  'timeout_multiplier',
+  'orchestrator',
+  'environment',
+  'verifier',
+  'agents',
+  'user_agent',
+]);
+
+const ALLOWED_DATASET_KEYS = new Set([
+  'name',
+  'version',
+  'path',
+  'registry',
+  'override_cpus',
+  'override_memory_mb',
+  'override_storage_mb',
+  'override_gpus',
+  'override_setup_timeout_sec',
+  'n_concurrent_trials',
+]);
+
+const ALLOWED_TASK_KEYS = new Set([
+  'path',
+  'name',
+  'git_url',
+  'git_commit_id',
+  'source',
+  'overwrite',
+  'override_cpus',
+  'override_memory_mb',
+  'override_storage_mb',
+  'override_gpus',
+  'override_setup_timeout_sec',
+]);
+
+function isPlainScalarValue(val: string): boolean {
+  if (!val) return false;
+  if (/^[|>][+-]?$/.test(val)) return false;
+  if (val.startsWith('[') || val.startsWith('{') || val.startsWith('&') || val.startsWith('*') || val.startsWith('!')) {
+    return false;
+  }
+  if (GLOB_CHAR_RE.test(val) || val.includes('{') || val.includes('}')) return false;
+  if (YAML_NON_PLAIN_RE.test(val)) return false;
+  return true;
+}
+
+function parseInlinePlainStringList(val: string): string[] | null {
+  if (!val.startsWith('[') || !val.endsWith(']')) return null;
+  const inner = val.slice(1, -1).trim();
+  if (!inner) return null;
+  const items: string[] = [];
+  for (const part of inner.split(',')) {
+    const item = part.trim();
+    if (!PLAIN_INLINE_ITEM_RE.test(item)) return null;
+    items.push(item);
+  }
+  return items;
+}
 
 function stripYamlInlineComment(rawLine: string): string {
   let inSingle = false;
@@ -697,8 +761,11 @@ export function countSuiteTasksFromYaml(yamlText: string): number | null {
   let tasksCount = 0;
   let pendingEmptyTaskItem = false;
 
+  let inTopConfigBlock = false;
+
   for (const rawLine of lines) {
     const cleaned = stripYamlInlineComment(rawLine);
+    if (cleaned.includes('\t')) return null;
     const trimmed = cleaned.trim();
     if (!trimmed) continue;
     if (trimmed === '---' || trimmed === '...' || YAML_NON_PLAIN_RE.test(trimmed)) {
@@ -721,98 +788,174 @@ export function countSuiteTasksFromYaml(yamlText: string): number | null {
       inDatasets = false;
       datasetsItemIndent = null;
     }
-
-    const datasetsMatch = /^datasets\s*:(.*)$/.exec(trimmed);
-    if (datasetsMatch) {
-      if (datasetsMatch[1].trim() !== '') return null;
-      inDatasets = true;
-      datasetsIndent = indent;
-      datasetsItemIndent = null;
-      datasetItemCount = 0;
-      datasetItemHasTaskNames = false;
-      continue;
+    if (inTopConfigBlock && indent === 0) {
+      inTopConfigBlock = false;
     }
 
-    if (inDatasets && !inTaskNames && indent >= datasetsIndent && isListItem) {
-      if (datasetsItemIndent === null) {
-        datasetsItemIndent = indent;
-      } else if (indent < datasetsItemIndent) {
-        return null;
-      }
-      if (indent === datasetsItemIndent) {
-        if (datasetItemCount > 0 && !datasetItemHasTaskNames) return null;
-        datasetItemCount += 1;
+    if (indent === 0 && !(isListItem && (inTasks || inDatasets))) {
+      if (isListItem) return null;
+      const topMatch = PLAIN_KEY_LINE_RE.exec(trimmed);
+      if (!topMatch) return null;
+      const key = topMatch[1];
+      const val = topMatch[2].trim();
+
+      if (key === 'datasets') {
+        if (val !== '') return null;
+        inDatasets = true;
+        datasetsIndent = 0;
+        datasetsItemIndent = null;
+        datasetItemCount = 0;
         datasetItemHasTaskNames = false;
+        continue;
       }
+      if (key === 'tasks') {
+        if (val === '') {
+          inTasks = true;
+          tasksIndent = 0;
+          tasksItemIndent = null;
+          pendingEmptyTaskItem = false;
+          continue;
+        }
+        const inlineTasks = parseInlinePlainStringList(val);
+        if (!inlineTasks) return null;
+        tasksCount += inlineTasks.length;
+        continue;
+      }
+      if (ALLOWED_TOP_CONFIG_KEYS.has(key)) {
+        if (val === '') {
+          inTopConfigBlock = true;
+        } else if (!isPlainScalarValue(val)) {
+          return null;
+        }
+        continue;
+      }
+      return null;
     }
 
-    const taskNamesMatch = /^task_names\s*:(.*)$/.exec(trimmed);
-    if (taskNamesMatch) {
-      if (taskNamesMatch[1].trim() !== '') return null;
-      inTaskNames = true;
-      taskNamesIndent = indent;
-      taskNamesItemIndent = null;
-      continue;
-    }
-    if (inTaskNames && indent >= taskNamesIndent && isListItem) {
+    if (inTaskNames && indent >= taskNamesIndent) {
+      if (!isListItem) return null;
       if (taskNamesItemIndent === null) {
         taskNamesItemIndent = indent;
       } else if (indent !== taskNamesItemIndent) {
         return null;
       }
       const itemVal = trimmed === '-' ? '' : trimmed.slice(2).trim();
-      if (!itemVal || itemVal.startsWith('[') || itemVal.startsWith('{') || GLOB_CHAR_RE.test(itemVal)) {
-        return null;
-      }
-      if (itemVal === '|' || itemVal === '>') return null;
+      if (!PLAIN_INLINE_ITEM_RE.test(itemVal)) return null;
       datasetItemHasTaskNames = true;
       taskNamesCount += 1;
       continue;
     }
 
-    const tasksMatch = /^tasks\s*:(.*)$/.exec(trimmed);
-    if (tasksMatch) {
-      if (tasksMatch[1].trim() !== '') return null;
-      inTasks = true;
-      tasksIndent = indent;
-      tasksItemIndent = null;
-      pendingEmptyTaskItem = false;
+    if (inDatasets && indent >= datasetsIndent) {
+      if (isListItem) {
+        if (datasetsItemIndent === null) {
+          datasetsItemIndent = indent;
+        } else if (indent !== datasetsItemIndent) {
+          return null;
+        }
+        if (datasetItemCount > 0 && !datasetItemHasTaskNames) return null;
+        datasetItemCount += 1;
+        datasetItemHasTaskNames = false;
+        const afterDash = trimmed === '-' ? '' : trimmed.slice(2).trim();
+        if (!afterDash) continue;
+        const itemKv = PLAIN_KEY_LINE_RE.exec(afterDash);
+        if (!itemKv) return null;
+        const k = itemKv[1];
+        const v = itemKv[2].trim();
+        if (k === 'task_names') {
+          if (v === '') {
+            inTaskNames = true;
+            taskNamesIndent = indent;
+            taskNamesItemIndent = null;
+            continue;
+          }
+          const inlineNames = parseInlinePlainStringList(v);
+          if (!inlineNames) return null;
+          datasetItemHasTaskNames = true;
+          taskNamesCount += inlineNames.length;
+          continue;
+        }
+        if (!ALLOWED_DATASET_KEYS.has(k) || !isPlainScalarValue(v)) return null;
+        continue;
+      }
+
+      if (datasetsItemIndent === null || indent <= datasetsItemIndent) return null;
+      const kv = PLAIN_KEY_LINE_RE.exec(trimmed);
+      if (!kv) return null;
+      const k = kv[1];
+      const v = kv[2].trim();
+      if (k === 'task_names') {
+        if (datasetItemHasTaskNames) return null;
+        if (v === '') {
+          inTaskNames = true;
+          taskNamesIndent = indent;
+          taskNamesItemIndent = null;
+          continue;
+        }
+        const inlineNames = parseInlinePlainStringList(v);
+        if (!inlineNames) return null;
+        datasetItemHasTaskNames = true;
+        taskNamesCount += inlineNames.length;
+        continue;
+      }
+      if (!ALLOWED_DATASET_KEYS.has(k) || !isPlainScalarValue(v)) return null;
       continue;
     }
+
     if (inTasks && indent >= tasksIndent) {
       if (isListItem) {
         if (tasksItemIndent === null) {
           tasksItemIndent = indent;
-        } else if (indent < tasksItemIndent) {
+        } else if (indent !== tasksItemIndent) {
           return null;
         }
-        if (indent === tasksItemIndent) {
-          if (pendingEmptyTaskItem) return null;
-          const afterDash = trimmed === '-' ? '' : trimmed.slice(2).trim();
-          if (afterDash.startsWith('[') || afterDash.startsWith('{')) return null;
-          if (afterDash === '|' || afterDash === '>' || afterDash.endsWith(' |') || afterDash.endsWith(' >')) {
-            return null;
-          }
-          if (afterDash && GLOB_CHAR_RE.test(afterDash)) return null;
-          if (/^path\s*:\s*$/.test(afterDash)) return null;
-          pendingEmptyTaskItem = afterDash === '';
+        if (pendingEmptyTaskItem) return null;
+        const afterDash = trimmed === '-' ? '' : trimmed.slice(2).trim();
+        if (!afterDash) {
+          pendingEmptyTaskItem = true;
           tasksCount += 1;
           continue;
         }
-        // Nested list item inside a task entry
+        const itemKv = PLAIN_KEY_LINE_RE.exec(afterDash);
+        if (!itemKv) return null;
+        const k = itemKv[1];
+        const v = itemKv[2].trim();
+        if (!ALLOWED_TASK_KEYS.has(k) || !isPlainScalarValue(v)) return null;
         pendingEmptyTaskItem = false;
-        if (GLOB_CHAR_RE.test(trimmed)) return null;
+        tasksCount += 1;
         continue;
       }
-      if (tasksItemIndent !== null && indent > tasksItemIndent) {
-        pendingEmptyTaskItem = false;
-        if (trimmed.endsWith(' |') || trimmed.endsWith(' >')) return null;
-        if (GLOB_CHAR_RE.test(trimmed)) return null;
-        if (/^path\s*:\s*$/.test(trimmed)) return null;
-        continue;
-      }
-      return null;
+
+      if (tasksItemIndent === null || indent <= tasksItemIndent) return null;
+      const kv = PLAIN_KEY_LINE_RE.exec(trimmed);
+      if (!kv) return null;
+      const k = kv[1];
+      const v = kv[2].trim();
+      if (!ALLOWED_TASK_KEYS.has(k) || !isPlainScalarValue(v)) return null;
+      pendingEmptyTaskItem = false;
+      continue;
     }
+
+    if (inTopConfigBlock && indent > 0) {
+      if (isListItem) {
+        const afterDash = trimmed === '-' ? '' : trimmed.slice(2).trim();
+        if (!afterDash) continue;
+        const itemKv = PLAIN_KEY_LINE_RE.exec(afterDash);
+        if (itemKv) {
+          if (itemKv[2].trim() !== '' && !isPlainScalarValue(itemKv[2].trim())) return null;
+        } else if (!isPlainScalarValue(afterDash)) {
+          return null;
+        }
+        continue;
+      }
+      const kv = PLAIN_KEY_LINE_RE.exec(trimmed);
+      if (!kv) return null;
+      const v = kv[2].trim();
+      if (v !== '' && !isPlainScalarValue(v)) return null;
+      continue;
+    }
+
+    return null;
   }
 
   if (pendingEmptyTaskItem) {
