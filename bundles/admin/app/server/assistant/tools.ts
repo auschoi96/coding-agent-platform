@@ -127,6 +127,8 @@ export const ASSISTANT_SUBAGENTS: Record<AllowedSubagentType, AgentDefinition> =
       'mcp__cap-kit__list_benchmarks',
       'mcp__cap-kit__get_benchmark_generation',
       'mcp__cap-kit__get_gateway_health',
+      'mcp__cap-kit__read_eval_prices',
+      'mcp__cap-kit__list_eval_suites',
     ],
     maxTurns: 4,
     prompt:
@@ -143,6 +145,8 @@ export const ASSISTANT_SUBAGENTS: Record<AllowedSubagentType, AgentDefinition> =
       'mcp__cap-kit__get_change_set',
       'mcp__cap-kit__get_install_status',
       'mcp__cap-kit__get_models_and_access',
+      'mcp__cap-kit__read_eval_prices',
+      'mcp__cap-kit__list_eval_suites',
     ],
     maxTurns: 4,
     prompt:

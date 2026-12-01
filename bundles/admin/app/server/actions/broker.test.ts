@@ -51,10 +51,14 @@ const DEFAULT_PRICES_YAML = [
   '  input: 4.2965',
   '  cache_read: 0.1190',
   '  output: 10.8822',
+  '  kind: list',
+  '  source: "Databricks list rate"',
   'gpt-6-1-sol:',
   '  input: 2.7432',
   '  cache_read: 0.1083',
   '  output: 12.1777',
+  '  kind: list',
+  '  source: "Databricks list rate"',
 ].join('\n');
 
 function encodeJsonB64(obj: unknown) {

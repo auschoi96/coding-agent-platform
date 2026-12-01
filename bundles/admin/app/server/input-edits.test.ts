@@ -1910,4 +1910,37 @@ describe('edit_prices (I-6) & edit_eval_suite (I-7) validation and diff', () => 
       )
     ).toThrow(/U\+E000/);
   });
+
+  it('refuses a legacy installed price entry with a blank source in applyEditPricesAndDiff', () => {
+    const parsed = parseEditPricesJson(
+      JSON.stringify([
+        {
+          op: 'set_price',
+          model: 'claude-sonnet-5-5',
+          input_per_1m_usd: 3.0,
+          output_per_1m_usd: 15.0,
+          kind: 'list',
+          source: 'contracted workspace rate',
+        },
+      ])
+    );
+    for (const blankSource of ['', '   ']) {
+      expect(() =>
+        applyEditPricesAndDiff({
+          target: 'prod',
+          currentPrices: {
+            'legacy-model': {
+              input: 2.0,
+              cache_read: 0.2,
+              output: 10.0,
+              kind: 'list',
+              source: blankSource,
+            },
+          },
+          ops: parsed.ops,
+          editsJson: parsed.editsJson,
+        })
+      ).toThrow(/source/i);
+    }
+  });
 });

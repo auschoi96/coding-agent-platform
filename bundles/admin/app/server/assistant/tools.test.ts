@@ -2649,4 +2649,24 @@ describe('I-6 read_eval_prices & propose_draft_edit_prices + I-7 list_eval_suite
       expect(sa.tools).not.toContain('mcp__cap-kit__propose_draft_edit_eval_suite');
     }
   });
+
+  it('pins the zod profile.margin floor min(0.001) on propose_draft_edit_eval_suite', () => {
+    const { deps } = makeDeps();
+    const tools = createAssistantTools(deps);
+    const suiteTool = tools.find((t) => t.name === 'propose_draft_edit_eval_suite')!;
+    const schema = z.object(suiteTool.inputSchema as z.ZodRawShape);
+
+    expect(schema.safeParse({ changeId: 'chg-m-zero', suiteName: 's1', profile: { margin: 0 } }).success).toBe(false);
+    expect(schema.safeParse({ changeId: 'chg-m-low', suiteName: 's1', profile: { margin: 0.0005 } }).success).toBe(
+      false
+    );
+    expect(schema.safeParse({ changeId: 'chg-m-edge', suiteName: 's1', profile: { margin: 0.000999 } }).success).toBe(
+      false
+    );
+    expect(schema.safeParse({ changeId: 'chg-m-one', suiteName: 's1', profile: { margin: 1 } }).success).toBe(false);
+    expect(schema.safeParse({ changeId: 'chg-m-floor', suiteName: 's1', profile: { margin: 0.001 } }).success).toBe(
+      true
+    );
+    expect(schema.safeParse({ changeId: 'chg-m-ok', suiteName: 's1', profile: { margin: 0.05 } }).success).toBe(true);
+  });
 });

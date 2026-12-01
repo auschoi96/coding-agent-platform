@@ -264,17 +264,19 @@ export function DraftProposalCard({
   const riskAcknowledged = ackedToken === proposal.proposalToken;
 
   const isSafety = Boolean(proposal.isSafetyControl || needsRiskAck);
-  const isDanger = Boolean(isSafety || hasRedWarning);
   const confirmDisabled =
     state.status === 'confirming' || state.status === 'expired' || (needsRiskAck && !riskAcknowledged);
+  const safeSummary = escapeInvisibleChars(proposal.summary);
 
   return (
     <div
       data-safety-control={isSafety ? 'true' : undefined}
       className={
-        isDanger
+        isSafety
           ? 'rounded-lg border-2 border-destructive bg-destructive/10 p-3 space-y-2.5 text-xs'
-          : 'rounded-lg border border-primary/35 bg-primary/5 p-3 space-y-2.5 text-xs'
+          : hasRedWarning
+            ? 'rounded-lg border-2 border-destructive/50 bg-destructive/5 p-3 space-y-2.5 text-xs'
+            : 'rounded-lg border border-primary/35 bg-primary/5 p-3 space-y-2.5 text-xs'
       }
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
