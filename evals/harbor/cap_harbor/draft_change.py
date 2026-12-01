@@ -18,6 +18,8 @@ Never writes `change.json` or `cap_ops/changes/` directly:
      installed release's `changes.check_kit_yaml()` and `changes.check_inputs()`;
    - `set_harness_models` to typed model-list / default-model updates on `coding-agent-config.json` only, checked
      against `update_mask`, `cap_assistant` exclusion, anchored `bundles/core` services, grants, and Codex templates;
+   - `draft_skill_version` to immutable `skills/<name>/v<N>/<name>/SKILL.md` overlays (refusing release skill-version
+     collisions and existing applied versions) and/or `coding-agent-config.json` `skills.names` updates;
    then invokes the verified release's `changes.py draft`.
 """
 
@@ -40,7 +42,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-ACTIONS = ("adopt", "promote_baseline", "edit_inputs", "set_harness_models", "edit_coding_agent_config")
+ACTIONS = (
+    "adopt",
+    "promote_baseline",
+    "edit_inputs",
+    "set_harness_models",
+    "edit_coding_agent_config",
+    "draft_skill_version",
+)
 ENV_RE = re.compile(r"^[a-z][a-z0-9-]*$")
 CHANGE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -50,10 +59,27 @@ RUN_ID_RE = re.compile(r"^job-[A-Za-z0-9._-]{1,64}$")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029]")
 
-# Bounds for edit_inputs and set_harness_models (Databricks Jobs API job_parameters cap is ~10 KB).
+# Bounds for edit_inputs, set_harness_models, and draft_skill_version
+# (Databricks Jobs API job_parameters cap is ~10 KB, so edits_json is capped at 8 KB across all actions).
 MAX_EDITS_BYTES = 8192
+MAX_SKILL_EDITS_BYTES = 8192
+MAX_SKILL_MD_BYTES = 6144
+MAX_SKILL_DESCRIPTION_CHARS = 512
+MAX_SKILL_EXTRA_FILES = 16
+SKILL_VERSION_MIN = 1
+SKILL_VERSION_MAX = 999
 MAX_EDITS_OPS = 50
 MAX_PATH_DEPTH = 8
+
+SKILL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+SKILL_ID_RE = re.compile(r"^([a-z0-9][a-z0-9-]{0,62})-v([1-9][0-9]{0,2})$")
+SKILL_FILE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+STAGING_USER_HASH_RE = re.compile(r"^[0-9a-f]{16}$")
+STAGING_ID_RE = re.compile(r"^stg-[0-9a-f]{24}$")
+SKILL_SCHEMAS = frozenset({"cap_skills_stable", "cap_skills_beta"})
+SKILL_MODES = ("stage_version", "set_enabled_skills")
+SKILL_DESCRIPTION_BAD_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029\ufeff]")
+SKILL_BODY_BAD_CHARS_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f\x85\u2028\u2029\ufeff]")
 
 EDIT_INPUTS_FILES = ("kit.yaml", "kill-switch.json")
 EDIT_INPUTS_OPS = ("set", "delete", "add_unique", "remove")
@@ -1935,6 +1961,499 @@ def _run_edit_coding_agent_config(
         )
 
 
+def _validate_skill_extra_rel_path(rel_path: str, where: str) -> str:
+    """Validate a relative companion file path under `skills/<name>/v<N>/<name>/` (no traversal, symlinks, or SKILL.md)."""
+    if _type_tag(rel_path) != "str" or not rel_path:
+        raise ValueError(f"{where}: relative file path must be a non-empty string")
+    if rel_path.startswith("/") or rel_path.endswith("/") or "\\" in rel_path:
+        raise ValueError(f"{where}: invalid relative path {rel_path!r}")
+    parts = rel_path.split("/")
+    if not (1 <= len(parts) <= 4):
+        raise ValueError(f"{where}: relative path {rel_path!r} must have 1..4 path segments")
+    for seg in parts:
+        if not seg or seg in (".", "..") or seg.startswith("-") or seg.lower() == ".git":
+            raise ValueError(f"{where}: forbidden path segment {seg!r} in {rel_path!r}")
+        if not SKILL_FILE_SEGMENT_RE.fullmatch(seg):
+            raise ValueError(f"{where}: invalid path segment {seg!r} in {rel_path!r}")
+    if len(parts) == 1 and parts[0].lower() == "skill.md":
+        raise ValueError(f"{where}: extra_files cannot overwrite SKILL.md ({rel_path!r})")
+    return rel_path
+
+
+def _decode_strict_utf8_skill_bytes(raw_bytes: bytes, label: str) -> str:
+    """Decode `raw_bytes` as strict UTF-8 text, refusing binary NUL bytes, non-UTF-8 sequences, CR, BOM, and controls."""
+    if len(raw_bytes) == 0:
+        raise ValueError(f"invalid {label}: skill overlay file cannot be empty")
+    if len(raw_bytes) > MAX_SKILL_MD_BYTES:
+        raise ValueError(
+            f"invalid {label}: file size ({len(raw_bytes)} bytes) exceeds maximum allowed size of {MAX_SKILL_MD_BYTES} bytes"
+        )
+    if b"\x00" in raw_bytes:
+        raise ValueError(f"invalid {label}: binary NUL bytes are forbidden in skill overlay files")
+    try:
+        text = raw_bytes.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise ValueError(
+            f"invalid {label}: binary or non-UTF-8 content is forbidden in skill overlay files ({exc})"
+        ) from None
+    if SKILL_BODY_BAD_CHARS_RE.search(text):
+        raise ValueError(
+            f"invalid {label}: NUL, CR, BOM, and control characters other than \\n and \\t are forbidden"
+        )
+    if not text.strip():
+        raise ValueError(f"invalid {label}: skill overlay file cannot be whitespace-only")
+    return text
+
+
+def validate_skill_markdown_bytes(
+    raw_bytes: bytes,
+    *,
+    expected_skill_name: str | None = None,
+) -> dict[str, str]:
+    """Validate an uploaded `SKILL.md` file's UTF-8 bytes, plain-YAML frontmatter (`name`, `description`), and body."""
+    text = _decode_strict_utf8_skill_bytes(raw_bytes, "SKILL.md")
+    if not text.startswith("---\n"):
+        raise ValueError("invalid SKILL.md: must start with '---\\n' YAML frontmatter")
+    close_idx = text.find("\n---\n", 4)
+    if close_idx == -1:
+        raise ValueError("invalid SKILL.md: missing closing '\\n---\\n' frontmatter delimiter before markdown body")
+    frontmatter_text = text[4:close_idx + 1]
+    body_text = text[close_idx + 5:]
+    if not body_text.strip():
+        raise ValueError("invalid SKILL.md: markdown body after frontmatter cannot be empty")
+
+    _ensure_harbor_path()
+    import yaml
+    from cap_harbor import plain_yaml
+
+    if problems := plain_yaml.problems(frontmatter_text):
+        raise ValueError(f"invalid SKILL.md frontmatter (not plain YAML): {'; '.join(problems)}")
+    fm_doc = yaml.safe_load(frontmatter_text)
+    if _type_tag(fm_doc) != "dict":
+        raise ValueError("invalid SKILL.md frontmatter: expected YAML mapping")
+    allowed_fm = {"name", "description"}
+    if missing := sorted(allowed_fm - set(fm_doc)):
+        raise ValueError(f"invalid SKILL.md frontmatter: missing required field(s): {', '.join(missing)}")
+    if extra := sorted(set(fm_doc) - allowed_fm):
+        raise ValueError(f"invalid SKILL.md frontmatter: unknown field(s): {', '.join(extra)}")
+
+    fm_name = fm_doc["name"]
+    if _type_tag(fm_name) != "str":
+        raise ValueError(f"invalid SKILL.md frontmatter name: expected string, got {_type_tag(fm_name)}")
+    _check_regex(SKILL_NAME_RE, fm_name, "SKILL.md frontmatter name")
+    if expected_skill_name is not None and fm_name != expected_skill_name:
+        raise ValueError(
+            f"SKILL.md frontmatter name {fm_name!r} does not match skill_name {expected_skill_name!r}"
+        )
+
+    fm_desc = fm_doc["description"]
+    if _type_tag(fm_desc) != "str":
+        raise ValueError(f"invalid SKILL.md frontmatter description: expected string, got {_type_tag(fm_desc)}")
+    if SKILL_DESCRIPTION_BAD_CHARS_RE.search(fm_desc):
+        raise ValueError(
+            "invalid SKILL.md frontmatter description: must be single-line plain text without control characters"
+        )
+    if len(fm_desc) > MAX_SKILL_DESCRIPTION_CHARS:
+        raise ValueError(
+            f"invalid SKILL.md frontmatter description: length {len(fm_desc)} exceeds maximum of "
+            f"{MAX_SKILL_DESCRIPTION_CHARS} characters"
+        )
+    if not fm_desc.strip():
+        raise ValueError("invalid SKILL.md frontmatter description: cannot be empty")
+
+    return {"name": fm_name, "description": fm_desc.strip()}
+
+
+def _validate_skill_fqn(
+    fqn: Any,
+    where: str,
+    *,
+    expected_catalog: str | None = None,
+) -> tuple[str, str, str, int]:
+    """Validate `<catalog>.<skills_schema>.<skill_name>-v<version>` and return `(catalog, schema, name, version)`."""
+    if _type_tag(fqn) != "str" or not fqn.strip() or SKILL_DESCRIPTION_BAD_CHARS_RE.search(fqn):
+        raise ValueError(f"{where} must be a non-empty plain string")
+    parts = fqn.split(".")
+    if len(parts) != 3 or any(not p for p in parts):
+        raise ValueError(f"{where}: {fqn!r} must match '<catalog>.<schema>.<name>-v<version>'")
+    cat, schema, skill_id = parts
+    if expected_catalog is not None and cat != expected_catalog:
+        raise ValueError(f"{where}: {fqn!r} is not in installed catalog {expected_catalog!r}")
+    if schema not in SKILL_SCHEMAS:
+        raise ValueError(f"{where}: schema {schema!r} in {fqn!r} must be one of {sorted(SKILL_SCHEMAS)}")
+    m = SKILL_ID_RE.fullmatch(skill_id)
+    if m is None:
+        raise ValueError(
+            f"{where}: skill identifier {skill_id!r} in {fqn!r} must match '<name>-v<1..{SKILL_VERSION_MAX}>'"
+        )
+    s_name, v_str = m.group(1), m.group(2)
+    v_num = int(v_str)
+    if not (SKILL_VERSION_MIN <= v_num <= SKILL_VERSION_MAX):
+        raise ValueError(
+            f"{where}: version {v_num} in {fqn!r} must be between {SKILL_VERSION_MIN} and {SKILL_VERSION_MAX}"
+        )
+    return cat, schema, s_name, v_num
+
+
+def _parse_draft_skill_version_payload(edits_json: str) -> dict[str, Any]:
+    """Parse and validate `edits_json` for `action='draft_skill_version'` (`<= MAX_SKILL_EDITS_BYTES` UTF-8 bytes)."""
+    if not isinstance(edits_json, str) or not edits_json.strip():
+        raise ValueError("edits_json is required and cannot be empty")
+    try:
+        raw_bytes = edits_json.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"edits_json contains non-UTF-8 content: {exc}") from None
+    if len(raw_bytes) > MAX_SKILL_EDITS_BYTES:
+        raise ValueError(
+            f"edits_json ({len(raw_bytes)} bytes) exceeds maximum allowed size of {MAX_SKILL_EDITS_BYTES} bytes"
+        )
+    parsed = _json_loads_strict(edits_json, "edits_json")
+    if not isinstance(parsed, dict):
+        raise ValueError("edits_json for draft_skill_version must be a JSON object")
+
+    mode = parsed.get("mode", "stage_version")
+    if _type_tag(mode) != "str" or mode not in SKILL_MODES:
+        raise ValueError(f"invalid mode {mode!r}: expected one of {SKILL_MODES}")
+
+    if mode == "set_enabled_skills":
+        allowed_keys = {"mode", "names"}
+        if extra := sorted(set(parsed) - allowed_keys):
+            raise ValueError(f"edits_json for set_enabled_skills has unknown keys: {', '.join(extra)}")
+        if "names" not in parsed:
+            raise ValueError("edits_json for set_enabled_skills is missing required key 'names'")
+        names = parsed["names"]
+        if _type_tag(names) != "list":
+            raise ValueError(f"edits_json.names must be a list of strings, got {_type_tag(names)}")
+        if len(names) > MAX_EDITS_OPS:
+            raise ValueError(f"edits_json.names has {len(names)} entries; max is {MAX_EDITS_OPS}")
+        clean_names: list[str] = []
+        for idx, item in enumerate(names):
+            _validate_skill_fqn(item, f"edits_json.names[{idx}]")
+            clean_names.append(item)
+        if len(clean_names) != len(set(clean_names)):
+            raise ValueError("edits_json.names must not contain duplicate entries")
+        return {
+            "mode": "set_enabled_skills",
+            "names": clean_names,
+        }
+
+    # mode == "stage_version" (overlay built strictly from OBO-staged files in sessions_volume/_skills_staging/)
+    allowed_keys = {
+        "mode",
+        "staging_user_hash",
+        "staging_id",
+        "skill_name",
+        "version",
+        "files_manifest",
+        "register_in_config",
+        "skills_schema",
+    }
+    if extra := sorted(set(parsed) - allowed_keys):
+        raise ValueError(f"edits_json for draft_skill_version has unknown keys: {', '.join(extra)}")
+    for req in ("staging_user_hash", "staging_id", "skill_name", "version", "files_manifest"):
+        if req not in parsed:
+            raise ValueError(f"edits_json for draft_skill_version is missing required key {req!r}")
+
+    staging_user_hash = _check_regex(STAGING_USER_HASH_RE, parsed["staging_user_hash"], "staging_user_hash")
+    staging_id = _check_regex(STAGING_ID_RE, parsed["staging_id"], "staging_id")
+    skill_name = _check_regex(SKILL_NAME_RE, parsed["skill_name"], "skill_name")
+    version = parsed["version"]
+    if _type_tag(version) != "int" or not (SKILL_VERSION_MIN <= version <= SKILL_VERSION_MAX):
+        raise ValueError(
+            f"invalid version {version!r}: expected integer between {SKILL_VERSION_MIN} and {SKILL_VERSION_MAX}"
+        )
+
+    register_in_config = parsed.get("register_in_config", False)
+    if _type_tag(register_in_config) != "bool":
+        raise ValueError(f"invalid register_in_config: expected bool, got {_type_tag(register_in_config)}")
+
+    skills_schema = parsed.get("skills_schema", "cap_skills_stable")
+    if _type_tag(skills_schema) != "str" or skills_schema not in SKILL_SCHEMAS:
+        raise ValueError(f"invalid skills_schema {skills_schema!r}: expected one of {sorted(SKILL_SCHEMAS)}")
+
+    raw_manifest = parsed["files_manifest"]
+    if _type_tag(raw_manifest) != "dict" or not raw_manifest:
+        raise ValueError("edits_json.files_manifest must be a non-empty mapping of relative_path -> sha256")
+    if "SKILL.md" not in raw_manifest:
+        raise ValueError("edits_json.files_manifest must include 'SKILL.md'")
+    if len(raw_manifest) > 1 + MAX_SKILL_EXTRA_FILES:
+        raise ValueError(
+            f"edits_json.files_manifest has {len(raw_manifest)} files; at most {1 + MAX_SKILL_EXTRA_FILES} are allowed"
+        )
+
+    clean_manifest: dict[str, str] = {}
+    seen_lower: set[str] = set()
+    seen_dirs: set[str] = set()
+    seen_files: set[str] = set()
+    for rel_key, raw_sha in sorted(raw_manifest.items()):
+        if rel_key == "SKILL.md":
+            checked_rel = "SKILL.md"
+        else:
+            checked_rel = _validate_skill_extra_rel_path(rel_key, "files_manifest")
+        lower_rel = checked_rel.lower()
+        if lower_rel in seen_lower:
+            raise ValueError(f"files_manifest contains case-colliding path {checked_rel!r}")
+        seen_lower.add(lower_rel)
+        parts = checked_rel.split("/")
+        for depth in range(1, len(parts)):
+            prefix_dir = "/".join(parts[:depth])
+            if prefix_dir in seen_files:
+                raise ValueError(f"files_manifest path {checked_rel!r} conflicts with file {prefix_dir!r}")
+            seen_dirs.add(prefix_dir)
+        if checked_rel in seen_dirs:
+            raise ValueError(f"files_manifest file {checked_rel!r} conflicts with directory path")
+        seen_files.add(checked_rel)
+        checked_sha = _check_regex(SHA256_RE, raw_sha, f"files_manifest[{checked_rel!r}]")
+        clean_manifest[checked_rel] = checked_sha
+
+    return {
+        "mode": "stage_version",
+        "staging_user_hash": staging_user_hash,
+        "staging_id": staging_id,
+        "skill_name": skill_name,
+        "version": version,
+        "files_manifest": clean_manifest,
+        "register_in_config": register_in_config,
+        "skills_schema": skills_schema,
+    }
+
+
+def _extract_existing_skill_names(cfg: dict[str, Any], env: str) -> list[str]:
+    if "skills" not in cfg:
+        return []
+    skills_obj = cfg["skills"]
+    if _type_tag(skills_obj) != "dict":
+        raise ValueError(f"config/{env}/coding-agent-config.json skills must be a JSON object")
+    if "names" not in skills_obj:
+        return []
+    names = skills_obj["names"]
+    _check_str_list(names, f"config/{env}/coding-agent-config.json skills.names")
+    return list(names)
+
+
+def _run_draft_skill_version(
+    *,
+    installed: Path,
+    release: Path,
+    out: Path,
+    env: str,
+    change_id: str,
+    base_release: str,
+    installed_digest: str,
+    note: str,
+    payload: dict[str, Any],
+    sessions_volume: Path | None = None,
+) -> dict[str, Any]:
+    _ensure_harbor_path()
+    import yaml
+
+    rel_changes = _load_verified_changes_module(release)
+    rel_cac = _load_verified_coding_agent_config_module(release)
+    listing = (installed / "INPUTS").read_bytes() if (installed / "INPUTS").is_file() else None
+    old_tree = rel_changes.read_tree(installed, env, listing)
+    if listing is not None and rel_changes.manifest(old_tree) != listing:
+        raise ValueError("installed inputs directory does not match its INPUTS manifest")
+    if rel_changes.digest(old_tree) != installed_digest:
+        raise ValueError(
+            f"installed inputs digest mismatch: expected {installed_digest[:12]}, got {rel_changes.digest(old_tree)[:12]}"
+        )
+
+    defined_services = _load_anchored_model_services(release, env)
+    release_paths = rel_changes.release_paths_of(release)
+
+    with tempfile.TemporaryDirectory(prefix="cap-draft-skill-") as tmp:
+        edited = Path(tmp) / "edited"
+        _copy_no_symlinks(installed, edited, skip_root_names={"INPUTS"})
+
+        kit_path = edited / "config" / env / "kit.yaml"
+        cfg_path = edited / "config" / env / "coding-agent-config.json"
+        ks_path = edited / "config" / env / "kill-switch.json"
+        if not kit_path.is_file():
+            raise ValueError(f"installed inputs missing config/{env}/kit.yaml")
+        if not cfg_path.is_file():
+            raise ValueError(f"installed inputs missing config/{env}/coding-agent-config.json")
+
+        old_kit_raw, old_kit = _read_plain_kit_yaml(kit_path, rel_changes)
+        catalog = old_kit.get("catalog")
+        if not isinstance(catalog, str) or not catalog.strip():
+            raise ValueError("installed kit.yaml is missing a valid catalog")
+        tf_section = old_kit.get("terraform") if isinstance(old_kit.get("terraform"), dict) else {}
+        extra_services = [str(s) for s in (tf_section.get("extra_model_services") or [])]
+
+        ks_services: list[str] | None = None
+        if ks_path.is_file():
+            ks_doc = _json_loads_strict(ks_path.read_text(encoding="utf-8"), f"config/{env}/kill-switch.json")
+            if isinstance(ks_doc, dict) and isinstance(ks_doc.get("killed_model_services"), list):
+                ks_services = [str(x) for x in ks_doc["killed_model_services"]]
+
+        old_cfg_text = cfg_path.read_text(encoding="utf-8")
+        old_cfg = rel_cac.load_json_no_duplicates(old_cfg_text, label=f"config/{env}/coding-agent-config.json")
+        if not isinstance(old_cfg, dict):
+            raise ValueError(f"config/{env}/coding-agent-config.json must be a JSON object")
+
+        mode = payload["mode"]
+        if mode == "stage_version":
+            if sessions_volume is None or sessions_volume.is_symlink() or not sessions_volume.is_dir():
+                raise ValueError("sessions_volume is required as a non-symlink directory for draft_skill_version stage_version")
+            staged_dir = _check_contained(
+                sessions_volume,
+                sessions_volume / "_skills_staging" / payload["staging_user_hash"] / payload["staging_id"],
+                "staged_skill_dir",
+            )
+            _check_tree_no_symlinks_and_bounds(staged_dir, "staged_skill_dir")
+
+            files_manifest: dict[str, str] = payload["files_manifest"]
+            present_rels: set[str] = set()
+            for walk_top, _dirs, walk_files in os.walk(staged_dir, followlinks=False, onerror=_raise_walk_error):
+                top_p = Path(walk_top)
+                for fname in walk_files:
+                    present_rels.add((top_p / fname).relative_to(staged_dir).as_posix())
+            if missing_staged := sorted(set(files_manifest) - present_rels):
+                raise ValueError(f"staged skill folder missing expected file(s): {', '.join(missing_staged)}")
+            if extra_staged := sorted(present_rels - set(files_manifest)):
+                raise ValueError(f"staged skill folder contains unexpected file(s): {', '.join(extra_staged)}")
+
+            skill_name: str = payload["skill_name"]
+            version: int = payload["version"]
+            version_prefix = f"skills/{skill_name}/v{version}/"
+            target_rel = f"{version_prefix}{skill_name}/SKILL.md"
+
+            if any(p == target_rel or p.startswith(version_prefix) for p in release_paths):
+                raise ValueError(
+                    f"cannot draft {target_rel}: release MANIFEST already ships {version_prefix} "
+                    f"(bump to a new version instead of shadowing a release skill version)"
+                )
+            if any(p == target_rel or p.startswith(version_prefix) for p in old_tree):
+                raise ValueError(
+                    f"cannot mutate existing applied skill version {version_prefix}: bump to v{version + 1} instead"
+                )
+
+            staged_contents: dict[str, bytes] = {}
+            total_overlay_bytes = 0
+            for rel_key, expected_sha in sorted(files_manifest.items()):
+                src_file = _check_contained(staged_dir, staged_dir / rel_key, f"staged:{rel_key}")
+                raw_bytes = src_file.read_bytes()
+                actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+                if actual_sha != expected_sha:
+                    raise ValueError(
+                        f"staged skill file {rel_key!r} SHA-256 mismatch: expected {expected_sha[:12]}, got {actual_sha[:12]}"
+                    )
+                if rel_key == "SKILL.md":
+                    fm = validate_skill_markdown_bytes(raw_bytes, expected_skill_name=skill_name)
+                    if problems := rel_changes.check_plain_yaml(
+                        f"name: {fm['name']}\ndescription: {json.dumps(fm['description'], ensure_ascii=False)}\n"
+                    ):
+                        raise ValueError(f"invalid SKILL.md frontmatter: {'; '.join(problems)}")
+                else:
+                    _decode_strict_utf8_skill_bytes(raw_bytes, rel_key)
+                total_overlay_bytes += len(raw_bytes)
+                if total_overlay_bytes > MAX_SKILL_MD_BYTES:
+                    raise ValueError(
+                        f"skill overlay total size ({total_overlay_bytes} bytes) exceeds maximum allowed size "
+                        f"of {MAX_SKILL_MD_BYTES} bytes"
+                    )
+                staged_contents[rel_key] = raw_bytes
+
+            for rel_key, raw_bytes in sorted(staged_contents.items()):
+                out_rel = f"{version_prefix}{skill_name}/{rel_key}"
+                dst_file = _check_contained(edited, edited / out_rel, f"skill_out:{rel_key}")
+                dst_file.parent.mkdir(parents=True, exist_ok=True)
+                dst_file.write_bytes(raw_bytes)
+
+            if payload["register_in_config"]:
+                skills_schema: str = payload["skills_schema"]
+                skill_fqn = f"{catalog}.{skills_schema}.{skill_name}-v{version}"
+                new_cfg = copy.deepcopy(old_cfg)
+                existing_names = _extract_existing_skill_names(new_cfg, env)
+                updated_names = list(existing_names)
+                if skill_fqn not in updated_names:
+                    updated_names.append(skill_fqn)
+                skills_section = new_cfg.get("skills")
+                if not isinstance(skills_section, dict):
+                    skills_section = {}
+                    new_cfg["skills"] = skills_section
+                skills_section["names"] = updated_names
+                cac_errors = rel_cac.validate_coding_agent_config(
+                    new_cfg,
+                    env=env,
+                    catalog=catalog,
+                    extra_model_services=extra_services,
+                    defined_model_services=set(defined_services.keys()),
+                    codex_requirements_text=_read_codex_requirements_text(release),
+                    available_skills=_collect_available_skills(release_paths, edited),
+                    kill_switch_services=ks_services,
+                )
+                if cac_errors:
+                    raise ValueError("; ".join(cac_errors))
+                if not _strict_equal(new_cfg, old_cfg):
+                    rendered_cfg = _dump_json_preserving_format(new_cfg, old_cfg_text)
+                    cfg_path.write_text(rendered_cfg, encoding="utf-8")
+        else:
+            # mode == "set_enabled_skills"
+            requested_names: list[str] = payload["names"]
+            available_skill_paths = set(release_paths) | set(old_tree.keys())
+            for idx, fqn in enumerate(requested_names):
+                _, _, s_name, v_num = _validate_skill_fqn(
+                    fqn,
+                    f"skills.names[{idx}]",
+                    expected_catalog=catalog,
+                )
+                expected_md = f"skills/{s_name}/v{v_num}/{s_name}/SKILL.md"
+                if expected_md not in available_skill_paths:
+                    raise ValueError(
+                        f"skills.names[{idx}]: {fqn!r} has no {expected_md} in the installed release or applied inputs"
+                    )
+
+            existing_names = _extract_existing_skill_names(old_cfg, env)
+            if not _strict_equal(existing_names, requested_names):
+                new_cfg = copy.deepcopy(old_cfg)
+                skills_section = new_cfg.get("skills")
+                if not isinstance(skills_section, dict):
+                    skills_section = {}
+                    new_cfg["skills"] = skills_section
+                skills_section["names"] = list(requested_names)
+                cac_errors = rel_cac.validate_coding_agent_config(
+                    new_cfg,
+                    env=env,
+                    catalog=catalog,
+                    extra_model_services=extra_services,
+                    defined_model_services=set(defined_services.keys()),
+                    codex_requirements_text=_read_codex_requirements_text(release),
+                    available_skills=_collect_available_skills(release_paths, edited),
+                    kill_switch_services=ks_services,
+                )
+                if cac_errors:
+                    raise ValueError("; ".join(cac_errors))
+                if not _strict_equal(new_cfg, old_cfg):
+                    rendered_cfg = _dump_json_preserving_format(new_cfg, old_cfg_text)
+                    cfg_path.write_text(rendered_cfg, encoding="utf-8")
+
+        edited_kit_raw, edited_kit = _read_plain_kit_yaml(kit_path, rel_changes)
+        if edited_kit_raw != old_kit_raw or not _strict_equal(old_kit, edited_kit):
+            raise ValueError("draft_skill_version must not modify kit.yaml")
+        new_tree = rel_changes.read_tree(edited, env, listing)
+        evals_cfg = (edited_kit.get("bundles") or {}).get("evals") if isinstance(edited_kit.get("bundles"), dict) else None
+        eval_suite = (evals_cfg or {}).get("eval_suite") if isinstance(edited_kit.get("bundles"), dict) and isinstance(evals_cfg, dict) else None
+        problems = rel_changes.check_kit_yaml(old_kit, edited_kit)
+        problems += rel_changes.check_inputs(new_tree, env, release_paths, yaml.safe_load, eval_suite=eval_suite)
+        if problems:
+            raise ValueError("; ".join(problems))
+
+        _check_tree_no_symlinks_and_bounds(edited, "edited_tree")
+
+        return _invoke_changes_draft(
+            release=release,
+            installed=installed,
+            edited=edited,
+            out=out,
+            env=env,
+            change_id=change_id,
+            base_release=base_release,
+            installed_digest=installed_digest,
+            note=note,
+        )
+
+
 def draft_change(
     *,
     action: str,
@@ -1981,6 +2500,11 @@ def draft_change(
             f"installed_digest is required for {label}: "
             "run bootstrap/upgrade before editing inputs"
         )
+    if action == "draft_skill_version" and not installed_digest:
+        raise ValueError(
+            "installed_digest is required for draft_skill_version: "
+            "run bootstrap/upgrade before drafting skill changes"
+        )
 
     # Validate action-specific parameters before touching any volume/release on disk.
     checked_margin = 0.10
@@ -1990,6 +2514,7 @@ def draft_change(
     parsed_ops: list[dict[str, Any]] = []
     parsed_harness_payload: dict[str, Any] = {}
     parsed_cac_ops: list[dict[str, Any]] = []
+    parsed_skill_payload: dict[str, Any] = {}
     if action == "adopt":
         if sessions_volume is None:
             raise ValueError("sessions_volume is required for action='adopt'")
@@ -2011,9 +2536,14 @@ def draft_change(
     elif action == "set_harness_models":
         clean_by = _sanitize_audit_text(by, "by")
         parsed_harness_payload = _parse_set_harness_models_payload(edits_json)
-    else:  # edit_coding_agent_config
+    elif action == "edit_coding_agent_config":
         clean_by = _sanitize_audit_text(by, "by")
         parsed_cac_ops = _parse_edit_coding_agent_config_payload(edits_json)
+    else:  # draft_skill_version
+        clean_by = _sanitize_audit_text(by, "by")
+        parsed_skill_payload = _parse_draft_skill_version_payload(edits_json)
+        if parsed_skill_payload["mode"] == "stage_version" and sessions_volume is None:
+            raise ValueError("sessions_volume is required for action='draft_skill_version' mode='stage_version'")
 
     # Fail closed if destination or partial folder already exists (never overwrite).
     if changes_volume.is_symlink() or not changes_volume.is_dir():
@@ -2031,7 +2561,7 @@ def draft_change(
             releases_volume,
             base_release,
             tmp_path / "release",
-            require_coding_agent_config=action in ("edit_coding_agent_config", "set_harness_models"),
+            require_coding_agent_config=action in ("edit_coding_agent_config", "set_harness_models", "draft_skill_version"),
         )
         installed_dir = _resolve_installed_dir(
             releases_volume=releases_volume,
@@ -2116,7 +2646,7 @@ def draft_change(
                 note=_format_change_note(clean_note, clean_by),
                 payload=parsed_harness_payload,
             )
-        else:
+        elif action == "edit_coding_agent_config":
             summary = _run_edit_coding_agent_config(
                 installed=installed_dir,
                 release=release_dir,
@@ -2127,6 +2657,19 @@ def draft_change(
                 installed_digest=installed_digest,
                 note=_format_change_note(clean_note, clean_by),
                 ops=parsed_cac_ops,
+            )
+        else:  # draft_skill_version
+            summary = _run_draft_skill_version(
+                installed=installed_dir,
+                release=release_dir,
+                out=out_dir,
+                env=env,
+                change_id=change_id,
+                base_release=base_release,
+                installed_digest=installed_digest,
+                note=_format_change_note(clean_note, clean_by),
+                payload=parsed_skill_payload,
+                sessions_volume=sessions_volume,
             )
 
     return {

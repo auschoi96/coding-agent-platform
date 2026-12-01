@@ -14,7 +14,8 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 import type { PendingDraftProposal } from '../../shared/assistant-types';
 import { loadPricesAsUser } from '../benchmarks';
-import { readInstalledInputsObo } from '../input-edits';
+import { readInstalledInputsObo, sha256Hex } from '../input-edits';
+import { StagedSkillStore, stagingUserHashOf } from '../skills-staging';
 import { deleteSession, getSession, listSessions, saveSession, type AssistantSqlRunner } from './sessions';
 import {
   ASSISTANT_ALL_TOOL_NAMES,
@@ -722,11 +723,32 @@ function makeCapturingToolDeps(captured: CapturedSql[], currentSource: () => str
     })
   );
 
+  const stagedSkillStore = new StagedSkillStore();
+  const sampleMd = '---\nname: contract-skill\ndescription: "Contract skill"\n---\n\n# Contract\n';
+  const sampleSha = sha256Hex(sampleMd);
+  stagedSkillStore.save({
+    stagingId: 'stg-0123456789abcdef01234567',
+    userId: 'alice@example.com',
+    stagingUserHash: stagingUserHashOf('alice@example.com'),
+    catalog: TEST_CATALOG,
+    target: 'prod',
+    skillName: 'contract-skill',
+    description: 'Contract skill',
+    latestExistingVersion: null,
+    suggestedVersion: 1,
+    previousVersionDiff: null,
+    files: [{ relPath: 'SKILL.md', bytes: Buffer.byteLength(sampleMd, 'utf8'), sha256: sampleSha, content: sampleMd }],
+    filesManifest: { 'SKILL.md': sampleSha },
+    totalBytes: Buffer.byteLength(sampleMd, 'utf8'),
+    volumePrefix: `/Volumes/${TEST_CATALOG}/cap_evals/benchmark_sessions/_skills_staging/${stagingUserHashOf('alice@example.com')}/stg-0123456789abcdef01234567`,
+  });
+
   return {
     catalog: TEST_CATALOG,
     kitFolder: '/Workspace/Users/admin/kit',
     target: 'prod',
     warehouse: 'wh-123',
+    stagedSkillStore,
     apiCall,
     spApiCall,
     runSql,
@@ -747,6 +769,7 @@ async function invokeAllAssistantTools(tools: AssistantToolsList, setSource: (s:
     get_models_and_access: {},
     get_gateway_health: { windowDays: 7 },
     list_sessions_summary: { windowDays: 7, limit: 10 },
+    read_staged_skill: { stagingId: 'stg-0123456789abcdef01234567' },
     propose_draft_adopt: {
       changeId: 'chg-adopt-1',
       primaryExampleId: 'ex_1',
@@ -785,6 +808,19 @@ async function invokeAllAssistantTools(tools: AssistantToolsList, setSource: (s:
       agent: 'CODING_AGENT_CLAUDE_CODE',
       modelServices: [`${TEST_CATALOG}.cap_gateway.coding_default`, `${TEST_CATALOG}.cap_gateway.coding_fast`],
       defaultModels: { default_model: `${TEST_CATALOG}.cap_gateway.coding_fast` },
+      note: 'Schema contract check',
+    },
+    propose_draft_skill_version: {
+      changeId: 'chg-skill-1',
+      stagingId: 'stg-0123456789abcdef01234567',
+      version: 1,
+      registerInConfig: true,
+      skillsSchema: 'cap_skills_stable',
+      note: 'Schema contract check',
+    },
+    propose_draft_set_skills: {
+      changeId: 'chg-skills-list-1',
+      names: [`${TEST_CATALOG}.cap_skills_stable.contract-skill-v1`],
       note: 'Schema contract check',
     },
   };

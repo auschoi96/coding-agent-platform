@@ -19,6 +19,7 @@ import { registerBenchmarks } from './benchmarks';
 import { registerDraftRoutes } from './draft';
 import { DraftConfirmStore } from './assistant/draft-confirm';
 import { registerAssistantRoutes } from './assistant/routes';
+import { StagedSkillStore, registerSkillStagingRoutes } from './skills-staging';
 
 const env = kitEnv();
 
@@ -112,11 +113,13 @@ createApp({
       app.get('/api/cc/model-services', (_req, res) => send(res, kitServices));
       const warehouse = process.env.DATABRICKS_WAREHOUSE_ID ?? '';
       const draftConfirmStore = new DraftConfirmStore();
+      const stagedSkillStore = new StagedSkillStore();
       registerChanges(app, asUser, { ...env, warehouse }); // M7: plan, approve, apply
       registerWorkspaceStatus(app, asUser, { ...env, warehouse }); // Clean Room 4a: workspace-mode deploy visibility
       registerBenchmarks(app, asUser, { ...env, warehouse }); // S6b: benchmark wizard
-      registerDraftRoutes(app, asUser, { ...env, warehouse }, { draftConfirmStore }); // Option A + L1c: cap-draft-change
-      registerAssistantRoutes(app, asUser, { ...env, warehouse }, { draftConfirmStore, spGet: get }); // M17 Phase 2: In-App Kit Assistant
+      registerSkillStagingRoutes(app, asUser, { ...env, warehouse }, { stagedSkillStore }); // Family C: OBO skill overlay staging
+      registerDraftRoutes(app, asUser, { ...env, warehouse }, { draftConfirmStore, stagedSkillStore }); // Option A + L1c: cap-draft-change
+      registerAssistantRoutes(app, asUser, { ...env, warehouse }, { draftConfirmStore, stagedSkillStore, spGet: get }); // M17 Phase 2: In-App Kit Assistant
     });
   },
 }).catch(console.error);

@@ -17,12 +17,16 @@ import {
   InputEditError,
   KIT_DEFAULT_MODEL_SERVICES,
   MAX_EDITS_BYTES,
+  MAX_SKILL_EDITS_BYTES,
   SERVICE_SHORT_NAME_RE,
+  applyDraftSkillVersionAndDiff,
   applyEditInputsAndDiff,
   applySetHarnessModelsAndDiff,
+  parseDraftSkillVersionJson,
   parseEditInputsJson,
   parseSetHarnessModelsJson,
   readInstalledInputsObo,
+  type DraftSkillVersionPayload,
   type EditInputsFile,
   type EditInputsOp,
   type SetHarnessModelsPayload,
@@ -41,7 +45,17 @@ import {
 } from './install-record';
 import { errorMessage, type KitEnv } from './kit';
 import { DRAFT_EXPIRED_ERROR, DraftConfirmStore } from './assistant/draft-confirm';
-import type { AssistantDraftAction, InputEditDiffLine, PendingDraftProposal } from '../shared/assistant-types';
+import { StagedSkillStore, type StagedSkillRecord } from './skills-staging';
+import {
+  SKILL_ROLLOUT_CAVEATS,
+  SKILL_UC_PUBLISH_NOTICE,
+  buildSkillPublishCommands,
+  type AssistantDraftAction,
+  type InputEditDiffLine,
+  type PendingDraftProposal,
+  type PreviousSkillVersionDiff,
+  type SkillOverlayFilePreview,
+} from '../shared/assistant-types';
 import type { DraftRunStatusResponse, DraftStartResponse } from '../shared/draft-types';
 
 type Json = Record<string, unknown>;
@@ -216,6 +230,36 @@ export interface ValidatedSetHarnessModelsInput {
   note: string;
   expectedInstalledDigest?: string;
   expectedBaseRelease?: string;
+}
+
+export interface ValidatedDraftSkillVersionInput {
+  changeId: string;
+  editsJson: string;
+  note: string;
+  expectedInstalledDigest?: string;
+  expectedBaseRelease?: string;
+}
+
+export interface PreparedDraftSkillVersion {
+  changeId: string;
+  payload: DraftSkillVersionPayload;
+  editsJson: string;
+  diffLines: InputEditDiffLine[];
+  overlayFiles: SkillOverlayFilePreview[];
+  previousVersionDiff: PreviousSkillVersionDiff | null;
+  publishNotice: string;
+  publishCommands: string[];
+  totalOverlayBytes: number;
+  targetPath: string | null;
+  skillFqn: string | null;
+  skillsConfigChanged: boolean;
+  caveats: string[];
+  touchesAccess: boolean;
+  kitYamlHasComments: boolean;
+  baseRelease: string;
+  installedDigest: string;
+  note: string;
+  summary: string;
 }
 
 export interface PreparedEditInputsDraft {
@@ -495,6 +539,57 @@ export function validateSetHarnessModelsDraftInput(body: Json): DraftValidationR
   };
 }
 
+export function validateDraftSkillVersionInput(body: Json): DraftValidationResult<ValidatedDraftSkillVersionInput> {
+  const changeIdErr = validateChangeIdField(body.changeId);
+  if (changeIdErr) {
+    return {
+      ok: false,
+      error: changeIdErr,
+      nextAction: "Enter a valid Change ID (letters, digits, '.', '_' or '-', starting with a letter/digit, no '..').",
+    };
+  }
+  if (typeof body.editsJson !== 'string' || !body.editsJson.trim()) {
+    return {
+      ok: false,
+      error: 'editsJson is required and must be a JSON object for draft_skill_version',
+      nextAction: 'Provide valid skill parameters or enabled skill names.',
+    };
+  }
+  let canonicalEditsJson: string;
+  try {
+    canonicalEditsJson = parseDraftSkillVersionJson(body.editsJson).editsJson;
+  } catch (e) {
+    return {
+      ok: false,
+      error: errorMessage(e),
+      nextAction:
+        e instanceof InputEditError
+          ? e.nextAction
+          : `Keep edits_json under ${MAX_SKILL_EDITS_BYTES} UTF-8 bytes and provide valid UTF-8 skill markdown.`,
+    };
+  }
+  const noteRes = sanitizeAuditText(body.note, 'note', false);
+  if (!noteRes.ok) {
+    return {
+      ok: false,
+      error: noteRes.error,
+      nextAction: `Keep the note under ${MAX_AUDIT_TEXT} characters and retry.`,
+    };
+  }
+  return {
+    ok: true,
+    value: {
+      changeId: body.changeId as string,
+      editsJson: canonicalEditsJson,
+      note: noteRes.value,
+      ...(typeof body.expectedInstalledDigest === 'string'
+        ? { expectedInstalledDigest: body.expectedInstalledDigest }
+        : {}),
+      ...(typeof body.expectedBaseRelease === 'string' ? { expectedBaseRelease: body.expectedBaseRelease } : {}),
+    },
+  };
+}
+
 /**
  * Shared server-side preparer for `edit_inputs` (reused by both the assistant's `propose_draft_edit_inputs`
  * tool and L1 quick-path UI buttons). Must be called with OBO `apiCall` and `runSql`.
@@ -640,6 +735,207 @@ export async function prepareSetHarnessModelsDraft(opts: {
     note: noteRes.value,
     summary,
   };
+}
+
+/**
+ * Shared server-side preparer for `draft_skill_version` (`mode = 'stage_version'` | `'set_enabled_skills'`).
+ * Reads installed inputs strictly via caller OBO (`apiCall` + `runSql`) and builds skill overlays strictly from
+ * OBO-staged files (`stagedRecord`), never from LLM-authored or inline request markdown.
+ */
+export async function prepareDraftSkillVersion(opts: {
+  catalog: string;
+  target: string;
+  kitFolder: string;
+  apiCall: ApiCall;
+  runSql: SqlRunner;
+  changeId: unknown;
+  payload: unknown;
+  stagedRecord?: StagedSkillRecord;
+  releasePaths?: readonly string[];
+  note?: unknown;
+}): Promise<PreparedDraftSkillVersion> {
+  const changeIdErr = validateChangeIdField(opts.changeId);
+  if (changeIdErr) {
+    throw new DraftRefused(
+      changeIdErr,
+      400,
+      "Enter a valid Change ID (letters, digits, '.', '_' or '-', starting with a letter/digit, no '..')."
+    );
+  }
+  const noteRes = sanitizeAuditText(opts.note, 'note', false);
+  if (!noteRes.ok) {
+    throw new DraftRefused(noteRes.error, 400, `Keep the note under ${MAX_AUDIT_TEXT} characters and retry.`);
+  }
+
+  let snapshot;
+  try {
+    snapshot = await readInstalledInputsObo({
+      catalog: opts.catalog,
+      target: opts.target,
+      kitFolder: opts.kitFolder,
+      apiCall: opts.apiCall,
+      runSql: opts.runSql,
+      includeKillSwitch: false,
+      includeCodingAgentConfig: true,
+      includeInputsManifest: true,
+    });
+  } catch (e) {
+    if (e instanceof InputEditError) {
+      throw new DraftRefused(e.message, e.status, e.nextAction);
+    }
+    throw e;
+  }
+
+  if (opts.releasePaths) {
+    snapshot = { ...snapshot, releasePaths: [...opts.releasePaths] };
+  }
+
+  let evaluated;
+  try {
+    evaluated = applyDraftSkillVersionAndDiff(snapshot, opts.payload, opts.stagedRecord?.files);
+  } catch (e) {
+    if (e instanceof InputEditError) {
+      throw new DraftRefused(e.message, e.status, e.nextAction);
+    }
+    throw e;
+  }
+
+  const changeId = opts.changeId as string;
+  let summary: string;
+  let previousVersionDiff: PreviousSkillVersionDiff | null = null;
+  let publishCommands: string[] = [];
+
+  if (evaluated.payload.mode === 'stage_version') {
+    const fileLabel =
+      evaluated.overlayFiles.length === 1
+        ? `${evaluated.overlayFiles[0].bytes} bytes`
+        : `${evaluated.overlayFiles.length} files, ${evaluated.totalOverlayBytes} bytes`;
+    const regNote = evaluated.skillsConfigChanged
+      ? ` + register '${evaluated.skillFqn}' in coding-agent-config.json`
+      : '';
+    summary = `Draft skill '${evaluated.payload.skill_name}' v${evaluated.payload.version} (${fileLabel})${regNote} in change set '${changeId}'`;
+    publishCommands = buildSkillPublishCommands(
+      opts.catalog,
+      evaluated.payload.skills_schema,
+      evaluated.payload.skill_name,
+      evaluated.payload.version
+    );
+    if (opts.stagedRecord?.previousVersionDiff) {
+      const baseDiff = opts.stagedRecord.previousVersionDiff;
+      const adjustedDiff =
+        evaluated.payload.version === opts.stagedRecord.suggestedVersion
+          ? baseDiff.unifiedDiff
+          : baseDiff.unifiedDiff
+              .split(`+++ skills/${evaluated.payload.skill_name}/v${opts.stagedRecord.suggestedVersion}/`)
+              .join(`+++ skills/${evaluated.payload.skill_name}/v${evaluated.payload.version}/`);
+      previousVersionDiff = {
+        baseVersion: baseDiff.baseVersion,
+        unifiedDiff: adjustedDiff,
+      };
+    }
+  } else {
+    summary = `Update enabled skills (${evaluated.payload.names.length} skill${evaluated.payload.names.length === 1 ? '' : 's'}) in coding-agent-config.json in change set '${changeId}'`;
+  }
+
+  return {
+    changeId,
+    payload: evaluated.payload,
+    editsJson: evaluated.editsJson,
+    diffLines: evaluated.diffLines,
+    overlayFiles: evaluated.overlayFiles,
+    previousVersionDiff,
+    publishNotice: SKILL_UC_PUBLISH_NOTICE,
+    publishCommands,
+    totalOverlayBytes: evaluated.totalOverlayBytes,
+    targetPath: evaluated.targetPath,
+    skillFqn: evaluated.skillFqn,
+    skillsConfigChanged: evaluated.skillsConfigChanged,
+    caveats: [...SKILL_ROLLOUT_CAVEATS],
+    touchesAccess: evaluated.touchesAccess,
+    kitYamlHasComments: false,
+    baseRelease: snapshot.baseRelease,
+    installedDigest: snapshot.installedDigest,
+    note: noteRes.value,
+    summary,
+  };
+}
+
+export async function prepareStagedSkillVersionDraft(opts: {
+  catalog: string;
+  target: string;
+  kitFolder: string;
+  apiCall: ApiCall;
+  runSql: SqlRunner;
+  stagedSkillStore: StagedSkillStore;
+  callerUserId: string;
+  changeId: unknown;
+  stagingId: unknown;
+  version?: unknown;
+  registerInConfig?: unknown;
+  skillsSchema?: unknown;
+  releasePaths?: readonly string[];
+  note?: unknown;
+}): Promise<PreparedDraftSkillVersion> {
+  if (typeof opts.stagingId !== 'string' || !opts.stagingId.trim()) {
+    throw new DraftRefused(
+      'stagingId is required — upload a skill folder or .zip archive first',
+      400,
+      'Drop or upload a skill folder or .zip archive on the Skills card in Command Center before drafting.'
+    );
+  }
+  const lookup = opts.stagedSkillStore.getForUser(opts.stagingId.trim(), opts.callerUserId);
+  if (!lookup.ok) {
+    throw new DraftRefused(
+      lookup.error,
+      lookup.status,
+      'Upload the skill folder or .zip archive on the Skills card in Command Center under your signed-in account and retry.'
+    );
+  }
+  const staged = lookup.record;
+  const resolvedVersion = opts.version === undefined ? staged.suggestedVersion : opts.version;
+  return prepareDraftSkillVersion({
+    catalog: opts.catalog,
+    target: opts.target,
+    kitFolder: opts.kitFolder,
+    apiCall: opts.apiCall,
+    runSql: opts.runSql,
+    changeId: opts.changeId,
+    stagedRecord: staged,
+    releasePaths: opts.releasePaths,
+    payload: {
+      mode: 'stage_version',
+      staging_user_hash: staged.stagingUserHash,
+      staging_id: staged.stagingId,
+      skill_name: staged.skillName,
+      version: resolvedVersion,
+      files_manifest: staged.filesManifest,
+      ...(opts.registerInConfig !== undefined ? { register_in_config: opts.registerInConfig } : {}),
+      ...(opts.skillsSchema !== undefined ? { skills_schema: opts.skillsSchema } : {}),
+    },
+    note: opts.note,
+  });
+}
+
+export async function prepareSetEnabledSkillsDraft(opts: {
+  catalog: string;
+  target: string;
+  kitFolder: string;
+  apiCall: ApiCall;
+  runSql: SqlRunner;
+  changeId: unknown;
+  names: unknown;
+  note?: unknown;
+}): Promise<PreparedDraftSkillVersion> {
+  return prepareDraftSkillVersion({
+    catalog: opts.catalog,
+    target: opts.target,
+    kitFolder: opts.kitFolder,
+    apiCall: opts.apiCall,
+    runSql: opts.runSql,
+    changeId: opts.changeId,
+    payload: { mode: 'set_enabled_skills', names: opts.names },
+    note: opts.note,
+  });
 }
 
 // ---- L1c Typed Quick-Path Preparers & App-SP SCIM Existence Check ----
@@ -1159,6 +1455,7 @@ export interface QuickEditContextResponse {
   grantedHarnessServices: string[];
   modelServiceUsers: string[];
   harnessAgents: QuickEditHarnessAgentContext[];
+  enabledSkills: string[];
   kitYamlHasComments: boolean;
   installedDigest: string;
   baseRelease: string;
@@ -1226,6 +1523,15 @@ export async function readQuickEditContextObo(opts: {
     harnessAgents.push({ agent: entry.agent, modelServices, defaultModels });
   }
 
+  const skillsObj =
+    snapshot.codingAgentConfigDoc && isObj(snapshot.codingAgentConfigDoc.skills)
+      ? snapshot.codingAgentConfigDoc.skills
+      : null;
+  const enabledSkills =
+    skillsObj && Array.isArray(skillsObj.names)
+      ? skillsObj.names.filter((x): x is string => typeof x === 'string')
+      : [];
+
   return {
     catalog,
     killableServices,
@@ -1233,6 +1539,7 @@ export async function readQuickEditContextObo(opts: {
     grantedHarnessServices,
     modelServiceUsers,
     harnessAgents,
+    enabledSkills,
     kitYamlHasComments: snapshot.kitYamlHasComments,
     installedDigest: snapshot.installedDigest,
     baseRelease: snapshot.baseRelease,
@@ -1254,6 +1561,12 @@ function nextActionForDraftRefusal(reason: string): string {
   }
   if (/cap_assistant/i.test(reason)) {
     return 'cap_assistant is admin-only and cannot be exposed to developer harnesses.';
+  }
+  if (/release MANIFEST already ships skills\/|cannot mutate existing applied skill version/i.test(reason)) {
+    return 'Skill versions are immutable and cannot shadow release skills — bump the version number (e.g. v+1) and retry.';
+  }
+  if (/rendered SKILL\.md|binary NUL|non-UTF-8|skill overlay/i.test(reason)) {
+    return 'Keep SKILL.md and any companion files strictly plain UTF-8 text (no binary/NUL bytes) within the 6,144-byte overlay cap.';
   }
   if (/not editable via edit_inputs|coding-agent-config\.json|client\.json/i.test(reason)) {
     return 'edit_inputs only modifies kit.yaml and kill-switch.json; use set_harness_models for harness models and release upgrades for client.json.';
@@ -1724,6 +2037,48 @@ export function createDraftLauncher(env: KitEnv & { warehouse: string }, deps: D
     };
   };
 
+  const launchDraftSkillVersion = async (
+    req: Request,
+    asUser: AsUser,
+    v: ValidatedDraftSkillVersionInput
+  ): Promise<LaunchedDraftRun> => {
+    assertReady();
+    if (Buffer.byteLength(v.editsJson, 'utf8') > MAX_SKILL_EDITS_BYTES) {
+      throw new DraftRefused(
+        `edits_json exceeds maximum allowed size of ${MAX_SKILL_EDITS_BYTES} bytes`,
+        400,
+        'Keep the skill draft payload within 8 KB (and rendered overlay within 6 KB) and retry.'
+      );
+    }
+
+    const { me, install } = await asUser(req, async () => {
+      const who = await readCurrentUserObo();
+      const rec = await readRequiredInstallRecordObo();
+      assertInputsDigestAndNoDrift(rec, v.expectedInstalledDigest, v.expectedBaseRelease);
+      return { me: who, install: rec };
+    });
+
+    const jobId = await findDraftJobId();
+    const started = await launchDraftJob(jobId, {
+      action: 'draft_skill_version',
+      change_id: v.changeId,
+      base_release: install.baseRelease,
+      installed_digest: install.installedDigest,
+      edits_json: v.editsJson,
+      note: v.note,
+      by: me,
+    });
+
+    return {
+      runId: started.run,
+      jobId,
+      url: started.url,
+      changeId: v.changeId,
+      action: 'draft_skill_version',
+      changeUrl: `/change-sets/${encodeURIComponent(v.changeId)}`,
+    };
+  };
+
   return {
     ready,
     assertReady,
@@ -1734,6 +2089,7 @@ export function createDraftLauncher(env: KitEnv & { warehouse: string }, deps: D
     launchPromoteBaseline,
     launchEditInputs,
     launchSetHarnessModels,
+    launchDraftSkillVersion,
   };
 }
 
@@ -1743,10 +2099,14 @@ export type QuickDraftKind =
   | 'kill_model_service'
   | 'restore_model_service'
   | 'set_model_service_users'
-  | 'set_harness_models';
+  | 'set_harness_models'
+  | 'draft_skill_version'
+  | 'set_enabled_skills';
 
 export interface DraftRoutesDeps {
   draftConfirmStore?: DraftConfirmStore;
+  stagedSkillStore?: StagedSkillStore;
+  releasePaths?: readonly string[];
   apiCall?: ApiCall;
   spApiCall?: ApiCall;
   runSql?: SqlRunner;
@@ -1773,6 +2133,7 @@ export function registerDraftRoutes(
     deps.runSql ?? ((statement, params = {}) => runSqlStatement(env.warehouse, statement, params, apiCallImpl));
   const launcher = createDraftLauncher(env, { apiCall: apiCallImpl, runSql: runSqlImpl });
   const draftConfirmStore = deps.draftConfirmStore ?? new DraftConfirmStore({ now: deps.now });
+  const stagedSkillStore = deps.stagedSkillStore ?? new StagedSkillStore({ now: deps.now });
 
   const send = async (res: Response, statusOnOk: number, fn: () => Promise<unknown>) => {
     try {
@@ -1871,12 +2232,14 @@ export function registerDraftRoutes(
         kind !== 'kill_model_service' &&
         kind !== 'restore_model_service' &&
         kind !== 'set_model_service_users' &&
-        kind !== 'set_harness_models'
+        kind !== 'set_harness_models' &&
+        kind !== 'draft_skill_version' &&
+        kind !== 'set_enabled_skills'
       ) {
         throw new DraftRefused(
           `unsupported quick-preview kind ${JSON.stringify(kind || '(empty)')}`,
           400,
-          'Select a valid quick-edit action (kill_model_service, restore_model_service, set_model_service_users, or set_harness_models).'
+          'Select a valid quick-edit action (kill_model_service, restore_model_service, set_model_service_users, set_harness_models, draft_skill_version, or set_enabled_skills).'
         );
       }
 
@@ -1884,7 +2247,7 @@ export function registerDraftRoutes(
         asUser(req, () => apiCallImpl(method, path, query, payload));
       const oboRunSql: SqlRunner = (statement, params) => asUser(req, () => runSqlImpl(statement, params));
 
-      await asUser(req, () => launcher.readCurrentUserObo());
+      const oboUser = await asUser(req, () => launcher.readCurrentUserObo());
 
       if (kind === 'kill_model_service') {
         const prepared = await prepareKillModelServiceDraft({
@@ -1983,6 +2346,92 @@ export function registerDraftRoutes(
           installedDigest: prepared.installedDigest,
           baseRelease: prepared.baseRelease,
           diffLines: prepared.diffLines,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+        });
+      }
+
+      if (kind === 'draft_skill_version') {
+        const prepared = await prepareStagedSkillVersionDraft({
+          catalog: env.catalog,
+          target: env.target,
+          kitFolder: env.kitFolder,
+          apiCall: oboApiCall,
+          runSql: oboRunSql,
+          stagedSkillStore,
+          callerUserId: oboUser,
+          changeId: body.changeId,
+          stagingId: body.stagingId,
+          version: body.version,
+          registerInConfig: body.registerInConfig,
+          skillsSchema: body.skillsSchema,
+          releasePaths: deps.releasePaths,
+          note: body.note,
+        });
+        const p = prepared.payload as Extract<DraftSkillVersionPayload, { mode: 'stage_version' }>;
+        return draftConfirmStore.signDraftProposal({
+          userId,
+          sessionId: QUICK_UI_SESSION_ID,
+          action: 'draft_skill_version',
+          displayAction: 'draft_skill_version',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          params: {
+            changeId: prepared.changeId,
+            stagingId: p.staging_id,
+            skillName: p.skill_name,
+            version: p.version,
+            targetPath: prepared.targetPath,
+            totalOverlayBytes: prepared.totalOverlayBytes,
+            registerInConfig: p.register_in_config,
+            skillsSchema: p.skills_schema,
+            skillFqn: prepared.skillFqn,
+            skillsConfigChanged: prepared.skillsConfigChanged,
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          overlayFiles: prepared.overlayFiles,
+          previousVersionDiff: prepared.previousVersionDiff,
+          publishNotice: prepared.publishNotice,
+          publishCommands: prepared.publishCommands,
+          caveats: prepared.caveats,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+        });
+      }
+
+      if (kind === 'set_enabled_skills') {
+        const prepared = await prepareSetEnabledSkillsDraft({
+          catalog: env.catalog,
+          target: env.target,
+          kitFolder: env.kitFolder,
+          apiCall: oboApiCall,
+          runSql: oboRunSql,
+          changeId: body.changeId,
+          names: body.names,
+          note: body.note,
+        });
+        const p = prepared.payload as Extract<DraftSkillVersionPayload, { mode: 'set_enabled_skills' }>;
+        return draftConfirmStore.signDraftProposal({
+          userId,
+          sessionId: QUICK_UI_SESSION_ID,
+          action: 'draft_skill_version',
+          displayAction: 'set_enabled_skills',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          params: {
+            changeId: prepared.changeId,
+            names: p.names,
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          caveats: prepared.caveats,
           kitYamlHasComments: prepared.kitYamlHasComments,
         });
       }
@@ -2091,6 +2540,18 @@ export function registerDraftRoutes(
           throw new DraftRefused(checked.error, 400, checked.nextAction);
         }
         launched = await launcher.launchSetHarnessModels(req, asUser, checked.value);
+      } else if (proposal.action === 'draft_skill_version') {
+        const checked = validateDraftSkillVersionInput({
+          changeId: proposal.changeId,
+          editsJson: proposal.editsJson,
+          note: typeof proposal.params.note === 'string' ? proposal.params.note : '',
+          expectedInstalledDigest: proposal.installedDigest,
+          expectedBaseRelease: proposal.baseRelease,
+        });
+        if (!checked.ok) {
+          throw new DraftRefused(checked.error, 400, checked.nextAction);
+        }
+        launched = await launcher.launchDraftSkillVersion(req, asUser, checked.value);
       } else {
         throw new DraftRefused(
           `unsupported quick-confirm action ${JSON.stringify(proposal.action)}`,

@@ -7,9 +7,14 @@ export interface AssistantPageContext {
   runId?: string | null;
 }
 
-export type AssistantDraftAction = 'adopt' | 'promote_baseline' | 'edit_inputs' | 'set_harness_models';
+export type AssistantDraftAction =
+  | 'adopt'
+  | 'promote_baseline'
+  | 'edit_inputs'
+  | 'set_harness_models'
+  | 'draft_skill_version';
 
-export type InputEditOpName = 'set' | 'delete' | 'add_unique' | 'remove';
+export type InputEditOpName = 'add' | 'set' | 'delete' | 'add_unique' | 'remove';
 
 export interface InputEditDiffLine {
   file: string;
@@ -20,7 +25,41 @@ export interface InputEditDiffLine {
   accessImpact: boolean;
 }
 
+export interface SkillOverlayFilePreview {
+  path: string;
+  bytes: number;
+  sha256: string;
+  content: string;
+}
+
+export interface PreviousSkillVersionDiff {
+  baseVersion: number;
+  unifiedDiff: string;
+}
+
 export const KIT_YAML_COMMENTS_DROP_NOTICE = "kit.yaml's comments will be dropped by this edit";
+
+export const SKILL_UC_PUBLISH_NOTICE =
+  'This does not publish the skill to Unity Catalog; publishing is a separate terminal step.';
+
+export function buildSkillPublishCommands(
+  catalog: string,
+  schema: string,
+  skillName: string,
+  version: number
+): string[] {
+  return [
+    `databricks ai-gateway create-skill schemas/${catalog}.${schema} ${skillName}-v${version} -o json | jq -r .name`,
+    `databricks fs cp -r --overwrite skills/${skillName}/v${version}/${skillName} dbfs:/Skills/${catalog}/${schema}/${skillName}-v${version}; echo "upload exit: $?"`,
+    `databricks ai-gateway finalize-skill skills/${catalog}.${schema}.${skillName}-v${version} -o json | jq -c '{name, bundle_name, description}'`,
+  ];
+}
+
+export const SKILL_ROLLOUT_CAVEATS = [
+  SKILL_UC_PUBLISH_NOTICE,
+  'Default Storage catalogs (gap 41): Unity Catalog skill upload fails with HTTP 501 on Default Storage catalogs; customer-managed catalog storage is required.',
+  'Reader grants & MDM machines (gap 62): Terraform grants `USE_SCHEMA` and `READ_VOLUME` on `cap_skills_stable` and `cap_skills_beta` only to `model_service_users` and `cap-probe`, and skills do not reach MDM-managed machines (non-MDM machines install them on the next `ug configure`).',
+] as const;
 
 export interface PendingDraftProposal {
   proposalToken: string;
@@ -31,6 +70,11 @@ export interface PendingDraftProposal {
   touchesAccess: boolean;
   params: Record<string, unknown>;
   diffLines?: InputEditDiffLine[];
+  overlayFiles?: SkillOverlayFilePreview[];
+  previousVersionDiff?: PreviousSkillVersionDiff | null;
+  publishNotice?: string;
+  publishCommands?: string[];
+  caveats?: string[];
   kitYamlHasComments?: boolean;
   installedDigest?: string;
   baseRelease?: string;

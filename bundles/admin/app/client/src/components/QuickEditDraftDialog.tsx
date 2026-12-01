@@ -23,6 +23,7 @@ import {
 } from '@databricks/appkit-ui/react';
 import { AlertTriangle, ArrowLeft, CheckCircle2, FilePlus2, ShieldAlert } from 'lucide-react';
 import { DraftRunWatch } from '@/components/DraftRunWatch';
+import { SkillProposalDetails } from '@/components/SkillProposalDetails';
 import { Failed, Loading } from '@/components/ui';
 import { formatDiffValue, KIT_YAML_COMMENTS_DROP_NOTICE } from '@/lib/assistant';
 import { buildQuickConfirmPayload, buildQuickPreviewPayload, type QuickEditKind } from '@/lib/quick-edit-payloads';
@@ -36,6 +37,7 @@ export interface QuickEditInitialState {
   agent?: string;
   modelServices?: string[];
   defaultModels?: Record<string, string>;
+  enabledSkills?: string[];
 }
 
 interface QuickEditContext {
@@ -70,7 +72,9 @@ function defaultChangeId(kind: QuickEditKind): string {
         ? 'restore-svc'
         : kind === 'set_model_service_users'
           ? 'model-users'
-          : 'harness-models';
+          : kind === 'set_enabled_skills'
+            ? 'enabled-skills'
+            : 'harness-models';
   const now = new Date();
   const pad = (n: number) => String(n).padStart(2, '0');
   const stamp = `${now.getUTCFullYear()}${pad(now.getUTCMonth() + 1)}${pad(now.getUTCDate())}-${pad(now.getUTCHours())}${pad(now.getUTCMinutes())}${pad(now.getUTCSeconds())}`;
@@ -87,6 +91,8 @@ function dialogTitleForKind(kind: QuickEditKind): string {
       return 'Edit model service access';
     case 'set_harness_models':
       return 'Edit harness models';
+    case 'set_enabled_skills':
+      return 'Edit enabled skills';
   }
 }
 
@@ -124,6 +130,7 @@ export function QuickEditDraftDialog({
   const [agent, setAgent] = useState('');
   const [modelServicesText, setModelServicesText] = useState('');
   const [defaultModelsText, setDefaultModelsText] = useState('');
+  const [enabledSkillsText, setEnabledSkillsText] = useState('');
 
   const [context, setContext] = useState<QuickEditContext | null>(null);
   const [contextLoading, setContextLoading] = useState(false);
@@ -152,6 +159,7 @@ export function QuickEditDraftDialog({
             .join('\n')
         : ''
     );
+    setEnabledSkillsText((initial.enabledSkills ?? []).join('\n'));
     setProposal(null);
     setConfirmed(null);
     setError(null);
@@ -224,6 +232,7 @@ export function QuickEditDraftDialog({
         agent,
         modelServicesText,
         defaultModelsText,
+        enabledSkillsText,
       });
 
       const res = await fetch('/api/cc/draft/quick-preview', {
@@ -377,6 +386,8 @@ export function QuickEditDraftDialog({
                 </div>
               </div>
             )}
+
+            <SkillProposalDetails proposal={proposal} />
 
             {error && <Failed error={error.message} nextAction={error.nextAction} />}
 
@@ -548,6 +559,27 @@ export function QuickEditDraftDialog({
                     className="font-mono text-xs"
                   />
                 </div>
+              </div>
+            )}
+
+            {kind === 'set_enabled_skills' && (
+              <div className="space-y-1.5">
+                <Label htmlFor="quick-enabled-skills">
+                  Enabled Unity Catalog skills (one <code>&lt;catalog&gt;.&lt;schema&gt;.&lt;name&gt;-v&lt;N&gt;</code>{' '}
+                  per line)
+                </Label>
+                <Textarea
+                  id="quick-enabled-skills"
+                  value={enabledSkillsText}
+                  onChange={(e) => setEnabledSkillsText(e.target.value)}
+                  placeholder="catalog.cap_skills_stable.release-notes-v2"
+                  rows={4}
+                  className="font-mono text-xs"
+                />
+                <p className="text-[11px] text-muted-foreground">
+                  Schemas allowed: <code>cap_skills_stable</code> or <code>cap_skills_beta</code>. Publishing a skill to
+                  Unity Catalog remains a separate terminal step.
+                </p>
               </div>
             )}
 

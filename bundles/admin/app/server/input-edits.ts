@@ -13,7 +13,8 @@
 //   - Strict JSON type preservation, refusal of missing deletes/removes and no-op edits ("nothing to draft").
 //   - Server-computed `InputEditDiffLine[]` and `touchesAccess` derived strictly from installed docs + ops.
 
-import type { InputEditDiffLine, InputEditOpName } from '../shared/assistant-types';
+import { createHash } from 'node:crypto';
+import type { InputEditDiffLine, SkillOverlayFilePreview } from '../shared/assistant-types';
 import {
   PLAIN_CATALOG_RE,
   classifyDatabricksError,
@@ -27,8 +28,23 @@ import { errorMessage } from './kit';
 // ---- L1a & changes.py parity constants ----
 
 export const MAX_EDITS_BYTES = 8192;
+export const MAX_SKILL_EDITS_BYTES = 8192;
+export const MAX_SKILL_MD_BYTES = 6144;
+export const MAX_SKILL_DESCRIPTION_CHARS = 512;
+export const MAX_SKILL_EXTRA_FILES = 16;
+export const SKILL_VERSION_MIN = 1;
+export const SKILL_VERSION_MAX = 999;
 export const MAX_EDITS_OPS = 50;
 export const MAX_PATH_DEPTH = 8;
+
+export const SKILL_NAME_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
+export const SKILL_ID_RE = /^([a-z0-9][a-z0-9-]{0,62})-v([1-9][0-9]{0,2})$/;
+export const SKILL_FILE_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+export const STAGING_USER_HASH_RE = /^[0-9a-f]{16}$/;
+export const STAGING_ID_RE = /^stg-[0-9a-f]{24}$/;
+export const SKILL_SCHEMAS: ReadonlySet<string> = new Set(['cap_skills_stable', 'cap_skills_beta']);
+export const SKILL_MODES = ['stage_version', 'set_enabled_skills'] as const;
+export type SkillMode = (typeof SKILL_MODES)[number];
 
 export const EDIT_INPUTS_FILES = ['kit.yaml', 'kill-switch.json'] as const;
 export type EditInputsFile = (typeof EDIT_INPUTS_FILES)[number];
@@ -206,6 +222,8 @@ export interface InstalledInputsSnapshot {
   killSwitchDoc: Record<string, unknown> | null;
   codingAgentConfigText: string | null;
   codingAgentConfigDoc: Record<string, unknown> | null;
+  installedPaths?: string[] | null;
+  releasePaths?: string[] | null;
 }
 
 export interface EvaluatedEditInputs {
@@ -1067,6 +1085,7 @@ export interface ReadInstalledInputsOptions {
   runSql: SqlRunner;
   includeKillSwitch?: boolean;
   includeCodingAgentConfig?: boolean;
+  includeInputsManifest?: boolean;
 }
 
 /**
@@ -1160,11 +1179,49 @@ export async function readInstalledInputsObo(opts: ReadInstalledInputsOptions): 
 
   const wantKs = opts.includeKillSwitch ?? true;
   const wantCfg = opts.includeCodingAgentConfig ?? false;
+  const wantInputsManifest = opts.includeInputsManifest ?? false;
 
-  const [kitYamlText, killSwitchText, codingAgentConfigText] = await Promise.all([
+  const readOptionalInputsManifest = async (): Promise<string[] | null> => {
+    const manifestPath = `/Volumes/${opts.catalog}/cap_ops/inputs/${opts.target}/${installedDigest}/INPUTS`;
+    let rows: string[][];
+    try {
+      rows = await opts.runSql(
+        `SELECT value FROM read_files('${manifestPath}', format => 'text', wholeText => true) LIMIT 1`
+      );
+    } catch (e) {
+      const kind = classifyDatabricksError(e);
+      if (kind === 'permission_denied') {
+        throw new InputEditError(
+          `Permission denied reading ${manifestPath}: your account needs READ_VOLUME on ${opts.catalog}.cap_ops.inputs — ask to be added to the approvers group`,
+          403,
+          `Ask a workspace admin to add your account to the approvers group (grants READ_VOLUME on ${opts.catalog}.cap_ops.inputs and USE_SCHEMA on ${opts.catalog}.cap_ops).`
+        );
+      }
+      if (kind === 'not_found') {
+        return null;
+      }
+      throw e;
+    }
+    const raw = rows[0]?.[0];
+    if (typeof raw !== 'string' || !raw.trim()) {
+      return null;
+    }
+    const paths: string[] = [];
+    for (const line of raw.split('\n')) {
+      if (!line.trim()) continue;
+      const parts = line.split(' ');
+      if (parts.length >= 3) {
+        paths.push(parts.slice(2).join(' '));
+      }
+    }
+    return paths;
+  };
+
+  const [kitYamlText, killSwitchText, codingAgentConfigText, installedPaths] = await Promise.all([
     readFileText('kit.yaml'),
     wantKs ? readFileText('kill-switch.json') : Promise.resolve(null),
     wantCfg ? readFileText('coding-agent-config.json') : Promise.resolve(null),
+    wantInputsManifest ? readOptionalInputsManifest() : Promise.resolve(null),
   ]);
 
   const kitYamlHasComments = detectYamlComments(kitYamlText);
@@ -1198,6 +1255,7 @@ export async function readInstalledInputsObo(opts: ReadInstalledInputsOptions): 
     killSwitchDoc,
     codingAgentConfigText,
     codingAgentConfigDoc,
+    ...(wantInputsManifest ? { installedPaths } : {}),
   };
 }
 
@@ -1303,7 +1361,7 @@ export function validateEditInputsOpsArray(rawOps: unknown): { ops: EditInputsOp
     }
 
     const op = entry.op;
-    if (typeof op !== 'string' || !EDIT_INPUTS_OPS.includes(op as InputEditOpName)) {
+    if (typeof op !== 'string' || !(EDIT_INPUTS_OPS as readonly string[]).includes(op)) {
       throw new InputEditError(
         `${where}: invalid op ${JSON.stringify(op)}; expected one of ${EDIT_INPUTS_OPS.join(', ')}`
       );
@@ -2179,6 +2237,692 @@ export function applySetHarnessModelsAndDiff(
     payload,
     editsJson,
     diffLines,
+    touchesAccess: false,
+    newCodingAgentConfigDoc: newCfg,
+  };
+}
+
+// ---- draft_skill_version validation, SKILL.md byte validator, and diff (matching draft_change.py) ----
+
+export type DraftSkillVersionPayload =
+  | {
+      mode: 'stage_version';
+      staging_user_hash: string;
+      staging_id: string;
+      skill_name: string;
+      version: number;
+      files_manifest: Record<string, string>;
+      register_in_config: boolean;
+      skills_schema: string;
+    }
+  | {
+      mode: 'set_enabled_skills';
+      names: string[];
+    };
+
+export interface StagedSkillFileEntry {
+  relPath: string;
+  bytes: number;
+  sha256: string;
+  content: string;
+}
+
+export interface EvaluatedDraftSkillVersion {
+  payload: DraftSkillVersionPayload;
+  editsJson: string;
+  diffLines: InputEditDiffLine[];
+  overlayFiles: SkillOverlayFilePreview[];
+  totalOverlayBytes: number;
+  targetPath: string | null;
+  skillFqn: string | null;
+  skillsConfigChanged: boolean;
+  touchesAccess: boolean;
+  newCodingAgentConfigDoc: Record<string, unknown>;
+}
+
+const FATAL_UTF8_DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+/**
+ * Validates `text` as strict UTF-8 text without lone UTF-16 surrogates, binary NUL bytes,
+ * CR, BOM, or disallowed control characters (matching Python `_decode_strict_utf8_skill_bytes`).
+ */
+export function encodeStrictUtf8SkillText(text: string, label: string, singleLine = false): number {
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdfff) {
+      if (code <= 0xdbff && i + 1 < text.length) {
+        const next = text.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          i += 1;
+          continue;
+        }
+      }
+      throw new InputEditError(`invalid ${label}: non-UTF-8 or lone surrogate content is forbidden`);
+    }
+    if (code === 0x00) {
+      throw new InputEditError(`invalid ${label}: binary NUL bytes are forbidden in skill overlay files`);
+    }
+    if (singleLine) {
+      if (code <= 0x1f || code === 0x7f || code === 0x85 || code === 0x2028 || code === 0x2029 || code === 0xfeff) {
+        throw new InputEditError(`invalid ${label}: must be single-line plain text without control characters`);
+      }
+    } else if (
+      (code >= 0x01 && code <= 0x08) ||
+      (code >= 0x0b && code <= 0x1f) ||
+      code === 0x7f ||
+      code === 0x85 ||
+      code === 0x2028 ||
+      code === 0x2029 ||
+      code === 0xfeff
+    ) {
+      throw new InputEditError(
+        `invalid ${label}: NUL, CR, BOM, and control characters other than \\n and \\t are forbidden`
+      );
+    }
+  }
+  return Buffer.byteLength(text, 'utf8');
+}
+
+/**
+ * Decodes `rawBytes` as strict UTF-8 text, refusing empty/whitespace files, files > `MAX_SKILL_MD_BYTES`,
+ * binary NUL bytes, non-UTF-8 byte sequences, CR, BOM, and disallowed control characters.
+ */
+export function decodeStrictUtf8SkillBytes(rawBytes: Uint8Array, label: string): string {
+  if (rawBytes.byteLength === 0) {
+    throw new InputEditError(`invalid ${label}: skill overlay file cannot be empty`);
+  }
+  if (rawBytes.byteLength > MAX_SKILL_MD_BYTES) {
+    throw new InputEditError(
+      `invalid ${label}: file size (${rawBytes.byteLength} bytes) exceeds maximum allowed size of ${MAX_SKILL_MD_BYTES} bytes`
+    );
+  }
+  for (let i = 0; i < rawBytes.byteLength; i++) {
+    if (rawBytes[i] === 0x00) {
+      throw new InputEditError(`invalid ${label}: binary NUL bytes are forbidden in skill overlay files`);
+    }
+  }
+  let text: string;
+  try {
+    text = FATAL_UTF8_DECODER.decode(rawBytes);
+  } catch {
+    throw new InputEditError(`invalid ${label}: binary or non-UTF-8 content is forbidden in skill overlay files`);
+  }
+  encodeStrictUtf8SkillText(text, label, false);
+  if (!text.trim()) {
+    throw new InputEditError(`invalid ${label}: skill overlay file cannot be whitespace-only`);
+  }
+  return text;
+}
+
+export function sha256Hex(data: Uint8Array | string): string {
+  return createHash('sha256')
+    .update(typeof data === 'string' ? Buffer.from(data, 'utf8') : data)
+    .digest('hex');
+}
+
+export function validateSkillName(raw: unknown, label = 'skill_name'): string {
+  if (typeof raw !== 'string') {
+    throw new InputEditError(`invalid ${label}: expected string, got ${typeTag(raw)}`);
+  }
+  if (raw === '.' || raw === '..' || raw.includes('..') || raw.includes('/') || raw.includes('\\')) {
+    throw new InputEditError(`invalid ${label} ${JSON.stringify(raw)}: path metacharacters are forbidden`);
+  }
+  if (!SKILL_NAME_RE.test(raw)) {
+    throw new InputEditError(`invalid ${label} ${JSON.stringify(raw)}: expected ${SKILL_NAME_RE.source}`);
+  }
+  return raw;
+}
+
+export function validateSkillExtraRelPath(relPath: unknown, where: string): string {
+  if (typeof relPath !== 'string' || !relPath) {
+    throw new InputEditError(`${where}: relative file path must be a non-empty string`);
+  }
+  if (relPath.startsWith('/') || relPath.endsWith('/') || relPath.includes('\\')) {
+    throw new InputEditError(`${where}: invalid relative path ${JSON.stringify(relPath)}`);
+  }
+  const parts = relPath.split('/');
+  if (parts.length < 1 || parts.length > 4) {
+    throw new InputEditError(`${where}: relative path ${JSON.stringify(relPath)} must have 1..4 path segments`);
+  }
+  for (const seg of parts) {
+    if (!seg || seg === '.' || seg === '..' || seg.startsWith('-') || seg.toLowerCase() === '.git') {
+      throw new InputEditError(`${where}: forbidden path segment ${JSON.stringify(seg)} in ${JSON.stringify(relPath)}`);
+    }
+    if (!SKILL_FILE_SEGMENT_RE.test(seg) || PROTO_FORBIDDEN_KEYS.has(seg)) {
+      throw new InputEditError(`${where}: invalid path segment ${JSON.stringify(seg)} in ${JSON.stringify(relPath)}`);
+    }
+  }
+  if (parts.length === 1 && parts[0].toLowerCase() === 'skill.md') {
+    throw new InputEditError(`${where}: companion file cannot overwrite SKILL.md (${JSON.stringify(relPath)})`);
+  }
+  return relPath;
+}
+
+function assertPlainFrontmatterScalars(frontmatterText: string): void {
+  const lines = frontmatterText.split('\n');
+  for (let idx = 0; idx < lines.length; idx++) {
+    const rawLine = lines[idx];
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const colonIdx = rawLine.indexOf(':');
+    if (colonIdx === -1) continue;
+    const rhs = rawLine.slice(colonIdx + 1).trim();
+    if (!rhs) continue;
+    if (/^[|>][+-]?(?:\s|$)/.test(rhs)) {
+      throw new InputEditError(
+        `invalid SKILL.md frontmatter (not plain YAML): block scalar ${JSON.stringify(rhs)} on line ${idx + 1} is forbidden`
+      );
+    }
+    if (!rhs.startsWith('"') && !rhs.startsWith("'") && !rhs.startsWith('[') && !rhs.startsWith('{')) {
+      if (rhs.includes(': ') || rhs.endsWith(':')) {
+        throw new InputEditError(
+          `invalid SKILL.md frontmatter (not plain YAML): unquoted ': ' on line ${idx + 1} — quote the value`
+        );
+      }
+    }
+  }
+}
+
+/**
+ * Validates an uploaded `SKILL.md` file's raw UTF-8 bytes, plain-YAML frontmatter (`name`, `description`),
+ * and non-empty markdown body (matching `draft_change.py:validate_skill_markdown_bytes`).
+ */
+export function validateSkillMarkdownBytes(
+  rawBytes: Uint8Array,
+  expectedSkillName?: string
+): { name: string; description: string; content: string } {
+  const text = decodeStrictUtf8SkillBytes(rawBytes, 'SKILL.md');
+  if (!text.startsWith('---\n')) {
+    throw new InputEditError("invalid SKILL.md: must start with '---\\n' YAML frontmatter");
+  }
+  const closeIdx = text.indexOf('\n---\n', 4);
+  if (closeIdx === -1) {
+    throw new InputEditError(
+      "invalid SKILL.md: missing closing '\\n---\\n' frontmatter delimiter before markdown body"
+    );
+  }
+  const frontmatterText = text.slice(4, closeIdx + 1);
+  const bodyText = text.slice(closeIdx + 5);
+  if (!bodyText.trim()) {
+    throw new InputEditError('invalid SKILL.md: markdown body after frontmatter cannot be empty');
+  }
+
+  assertPlainFrontmatterScalars(frontmatterText);
+  let fmDoc: Record<string, unknown>;
+  try {
+    fmDoc = parsePlainKitYaml(frontmatterText);
+  } catch (e) {
+    throw new InputEditError(`invalid SKILL.md frontmatter (not plain YAML): ${errorMessage(e)}`);
+  }
+
+  const allowedFm = new Set(['name', 'description']);
+  const fmKeys = Object.keys(fmDoc);
+  const missing = ['name', 'description'].filter((k) => !Object.prototype.hasOwnProperty.call(fmDoc, k));
+  if (missing.length > 0) {
+    throw new InputEditError(`invalid SKILL.md frontmatter: missing required field(s): ${missing.join(', ')}`);
+  }
+  const extra = fmKeys.filter((k) => !allowedFm.has(k)).sort();
+  if (extra.length > 0) {
+    throw new InputEditError(`invalid SKILL.md frontmatter: unknown field(s): ${extra.join(', ')}`);
+  }
+
+  const fmName = validateSkillName(fmDoc.name, 'SKILL.md frontmatter name');
+  if (expectedSkillName !== undefined && fmName !== expectedSkillName) {
+    throw new InputEditError(
+      `SKILL.md frontmatter name ${JSON.stringify(fmName)} does not match skill_name ${JSON.stringify(expectedSkillName)}`
+    );
+  }
+
+  const fmDesc = fmDoc.description;
+  if (typeof fmDesc !== 'string') {
+    throw new InputEditError(`invalid SKILL.md frontmatter description: expected string, got ${typeTag(fmDesc)}`);
+  }
+  encodeStrictUtf8SkillText(fmDesc, 'SKILL.md frontmatter description', true);
+  if (fmDesc.length > MAX_SKILL_DESCRIPTION_CHARS) {
+    throw new InputEditError(
+      `invalid SKILL.md frontmatter description: length ${fmDesc.length} exceeds maximum of ${MAX_SKILL_DESCRIPTION_CHARS} characters`
+    );
+  }
+  if (!fmDesc.trim()) {
+    throw new InputEditError('invalid SKILL.md frontmatter description: cannot be empty');
+  }
+
+  return { name: fmName, description: fmDesc.trim(), content: text };
+}
+
+export function validateSkillFqn(
+  fqn: unknown,
+  where: string,
+  expectedCatalog?: string
+): { catalog: string; schema: string; skillName: string; version: number } {
+  if (typeof fqn !== 'string' || !fqn.trim()) {
+    throw new InputEditError(`${where} must be a non-empty plain string`);
+  }
+  encodeStrictUtf8SkillText(fqn, where, true);
+  const parts = fqn.split('.');
+  if (parts.length !== 3 || parts.some((p) => !p)) {
+    throw new InputEditError(`${where}: ${JSON.stringify(fqn)} must match '<catalog>.<schema>.<name>-v<version>'`);
+  }
+  const [cat, schema, skillId] = parts;
+  if (expectedCatalog !== undefined && cat !== expectedCatalog) {
+    throw new InputEditError(
+      `${where}: ${JSON.stringify(fqn)} is not in installed catalog ${JSON.stringify(expectedCatalog)}`
+    );
+  }
+  if (!SKILL_SCHEMAS.has(schema)) {
+    throw new InputEditError(
+      `${where}: schema ${JSON.stringify(schema)} in ${JSON.stringify(fqn)} must be one of ${[...SKILL_SCHEMAS].sort().join(', ')}`
+    );
+  }
+  const match = SKILL_ID_RE.exec(skillId);
+  if (!match) {
+    throw new InputEditError(
+      `${where}: skill identifier ${JSON.stringify(skillId)} in ${JSON.stringify(fqn)} must match '<name>-v<1..${SKILL_VERSION_MAX}>'`
+    );
+  }
+  const skillName = match[1];
+  const version = Number(match[2]);
+  if (!Number.isInteger(version) || version < SKILL_VERSION_MIN || version > SKILL_VERSION_MAX) {
+    throw new InputEditError(
+      `${where}: version ${version} in ${JSON.stringify(fqn)} must be between ${SKILL_VERSION_MIN} and ${SKILL_VERSION_MAX}`
+    );
+  }
+  return { catalog: cat, schema, skillName, version };
+}
+
+export function validateDraftSkillVersionPayload(raw: unknown): {
+  payload: DraftSkillVersionPayload;
+  editsJson: string;
+} {
+  if (!isPlainObject(raw)) {
+    throw new InputEditError('edits_json for draft_skill_version must be a JSON object');
+  }
+  const presentKeys = Object.keys(raw).filter((k) => raw[k] !== undefined);
+  const rawMode = raw.mode === undefined ? 'stage_version' : raw.mode;
+  if (typeof rawMode !== 'string' || !SKILL_MODES.includes(rawMode as SkillMode)) {
+    throw new InputEditError(`invalid mode ${JSON.stringify(rawMode)}: expected one of ${SKILL_MODES.join(', ')}`);
+  }
+
+  if (rawMode === 'set_enabled_skills') {
+    const allowed = new Set(['mode', 'names']);
+    const extra = presentKeys.filter((k) => !allowed.has(k)).sort();
+    if (extra.length > 0) {
+      throw new InputEditError(`edits_json for set_enabled_skills has unknown keys: ${extra.join(', ')}`);
+    }
+    if (!presentKeys.includes('names')) {
+      throw new InputEditError("edits_json for set_enabled_skills is missing required key 'names'");
+    }
+    if (!Array.isArray(raw.names)) {
+      throw new InputEditError(`edits_json.names must be a list of strings, got ${typeTag(raw.names)}`);
+    }
+    if (raw.names.length > MAX_EDITS_OPS) {
+      throw new InputEditError(`edits_json.names has ${raw.names.length} entries; max is ${MAX_EDITS_OPS}`);
+    }
+    const cleanNames: string[] = [];
+    for (let i = 0; i < raw.names.length; i++) {
+      const item: unknown = raw.names[i];
+      validateSkillFqn(item, `edits_json.names[${i}]`);
+      cleanNames.push(item as string);
+    }
+    if (new Set(cleanNames).size !== cleanNames.length) {
+      throw new InputEditError('edits_json.names must not contain duplicate entries');
+    }
+    const payload: DraftSkillVersionPayload = {
+      mode: 'set_enabled_skills',
+      names: cleanNames,
+    };
+    const editsJson = JSON.stringify(payload);
+    if (Buffer.byteLength(editsJson, 'utf8') > MAX_SKILL_EDITS_BYTES) {
+      throw new InputEditError(
+        `edits_json (${Buffer.byteLength(editsJson, 'utf8')} bytes) exceeds maximum allowed size of ${MAX_SKILL_EDITS_BYTES} bytes`
+      );
+    }
+    return { payload, editsJson };
+  }
+
+  // mode === 'stage_version'
+  const allowed = new Set([
+    'mode',
+    'staging_user_hash',
+    'staging_id',
+    'skill_name',
+    'version',
+    'files_manifest',
+    'register_in_config',
+    'skills_schema',
+  ]);
+  const extra = presentKeys.filter((k) => !allowed.has(k)).sort();
+  if (extra.length > 0) {
+    throw new InputEditError(`edits_json for draft_skill_version has unknown keys: ${extra.join(', ')}`);
+  }
+  for (const req of ['staging_user_hash', 'staging_id', 'skill_name', 'version', 'files_manifest']) {
+    if (!presentKeys.includes(req)) {
+      throw new InputEditError(`edits_json for draft_skill_version is missing required key ${JSON.stringify(req)}`);
+    }
+  }
+
+  if (typeof raw.staging_user_hash !== 'string' || !STAGING_USER_HASH_RE.test(raw.staging_user_hash)) {
+    throw new InputEditError(
+      `invalid staging_user_hash ${JSON.stringify(raw.staging_user_hash)}: expected ${STAGING_USER_HASH_RE.source}`
+    );
+  }
+  if (typeof raw.staging_id !== 'string' || !STAGING_ID_RE.test(raw.staging_id)) {
+    throw new InputEditError(`invalid staging_id ${JSON.stringify(raw.staging_id)}: expected ${STAGING_ID_RE.source}`);
+  }
+
+  const skillName = validateSkillName(raw.skill_name);
+  const version = raw.version;
+  if (
+    typeTag(version) !== 'int' ||
+    (version as number) < SKILL_VERSION_MIN ||
+    (version as number) > SKILL_VERSION_MAX
+  ) {
+    throw new InputEditError(
+      `invalid version ${JSON.stringify(version)}: expected integer between ${SKILL_VERSION_MIN} and ${SKILL_VERSION_MAX}`
+    );
+  }
+  const reg = raw.register_in_config === undefined ? false : raw.register_in_config;
+  if (typeof reg !== 'boolean') {
+    throw new InputEditError(`invalid register_in_config: expected bool, got ${typeTag(reg)}`);
+  }
+  const schema = raw.skills_schema === undefined ? 'cap_skills_stable' : raw.skills_schema;
+  if (typeof schema !== 'string' || !SKILL_SCHEMAS.has(schema)) {
+    throw new InputEditError(
+      `invalid skills_schema ${JSON.stringify(schema)}: expected one of ${[...SKILL_SCHEMAS].sort().join(', ')}`
+    );
+  }
+
+  const rawManifest = raw.files_manifest;
+  if (!isPlainObject(rawManifest) || Object.keys(rawManifest).length === 0) {
+    throw new InputEditError('edits_json.files_manifest must be a non-empty mapping of relative_path -> sha256');
+  }
+  if (!Object.prototype.hasOwnProperty.call(rawManifest, 'SKILL.md')) {
+    throw new InputEditError("edits_json.files_manifest must include 'SKILL.md'");
+  }
+  const manifestKeys = Object.keys(rawManifest).sort();
+  if (manifestKeys.length > 1 + MAX_SKILL_EXTRA_FILES) {
+    throw new InputEditError(
+      `edits_json.files_manifest has ${manifestKeys.length} files; at most ${1 + MAX_SKILL_EXTRA_FILES} are allowed`
+    );
+  }
+
+  const cleanManifest: Record<string, string> = {};
+  const seenLower = new Set<string>();
+  const seenDirs = new Set<string>();
+  const seenFiles = new Set<string>();
+  for (const relKey of manifestKeys) {
+    if (PROTO_FORBIDDEN_KEYS.has(relKey)) {
+      throw new InputEditError(`files_manifest contains forbidden key ${JSON.stringify(relKey)}`);
+    }
+    const checkedRel = relKey === 'SKILL.md' ? 'SKILL.md' : validateSkillExtraRelPath(relKey, 'files_manifest');
+    const lowerRel = checkedRel.toLowerCase();
+    if (seenLower.has(lowerRel)) {
+      throw new InputEditError(`files_manifest contains case-colliding path ${JSON.stringify(checkedRel)}`);
+    }
+    seenLower.add(lowerRel);
+    const parts = checkedRel.split('/');
+    for (let d = 1; d < parts.length; d++) {
+      const prefixDir = parts.slice(0, d).join('/');
+      if (seenFiles.has(prefixDir)) {
+        throw new InputEditError(
+          `files_manifest path ${JSON.stringify(checkedRel)} conflicts with file ${JSON.stringify(prefixDir)}`
+        );
+      }
+      seenDirs.add(prefixDir);
+    }
+    if (seenDirs.has(checkedRel)) {
+      throw new InputEditError(`files_manifest file ${JSON.stringify(checkedRel)} conflicts with directory path`);
+    }
+    seenFiles.add(checkedRel);
+    const rawSha = rawManifest[relKey];
+    if (typeof rawSha !== 'string' || !SHA256_RE.test(rawSha)) {
+      throw new InputEditError(
+        `invalid files_manifest[${JSON.stringify(checkedRel)}]: expected 64-character lowercase hex SHA-256`
+      );
+    }
+    cleanManifest[checkedRel] = rawSha;
+  }
+
+  const payload: DraftSkillVersionPayload = {
+    mode: 'stage_version',
+    staging_user_hash: raw.staging_user_hash,
+    staging_id: raw.staging_id,
+    skill_name: skillName,
+    version: version as number,
+    files_manifest: cleanManifest,
+    register_in_config: reg,
+    skills_schema: schema,
+  };
+
+  const editsJson = JSON.stringify(payload);
+  const jsonBytes = Buffer.byteLength(editsJson, 'utf8');
+  if (jsonBytes > MAX_SKILL_EDITS_BYTES) {
+    throw new InputEditError(
+      `edits_json (${jsonBytes} bytes) exceeds maximum allowed size of ${MAX_SKILL_EDITS_BYTES} bytes`
+    );
+  }
+  return { payload, editsJson };
+}
+
+export function parseDraftSkillVersionJson(editsJson: string): {
+  payload: DraftSkillVersionPayload;
+  editsJson: string;
+} {
+  if (typeof editsJson !== 'string' || !editsJson.trim()) {
+    throw new InputEditError('edits_json is required and cannot be empty');
+  }
+  encodeStrictUtf8SkillText(editsJson, 'edits_json', false);
+  const byteLen = Buffer.byteLength(editsJson, 'utf8');
+  if (byteLen > MAX_SKILL_EDITS_BYTES) {
+    throw new InputEditError(
+      `edits_json (${byteLen} bytes) exceeds maximum allowed size of ${MAX_SKILL_EDITS_BYTES} bytes`
+    );
+  }
+  const parsed = parseJsonStrict(editsJson, 'edits_json');
+  return validateDraftSkillVersionPayload(parsed);
+}
+
+export function extractInstalledSkillNames(cfgDoc: Record<string, unknown>): string[] {
+  if (!Object.prototype.hasOwnProperty.call(cfgDoc, 'skills') || cfgDoc.skills === undefined) {
+    return [];
+  }
+  if (!isPlainObject(cfgDoc.skills)) {
+    throw new InputEditError('coding-agent-config.json skills must be a JSON object', 409);
+  }
+  if (!Object.prototype.hasOwnProperty.call(cfgDoc.skills, 'names') || cfgDoc.skills.names === undefined) {
+    return [];
+  }
+  return checkStrList(cfgDoc.skills.names, 'coding-agent-config.json skills.names');
+}
+
+export function applyDraftSkillVersionAndDiff(
+  snapshot: Pick<InstalledInputsSnapshot, 'kitDoc' | 'codingAgentConfigDoc' | 'installedPaths' | 'releasePaths'>,
+  rawPayload: unknown,
+  stagedFiles?: readonly StagedSkillFileEntry[]
+): EvaluatedDraftSkillVersion {
+  const { payload, editsJson } = validateDraftSkillVersionPayload(rawPayload);
+
+  if (!snapshot.codingAgentConfigDoc) {
+    throw new InputEditError('installed inputs missing coding-agent-config.json', 409);
+  }
+  const catalog = snapshot.kitDoc.catalog;
+  if (typeof catalog !== 'string' || !catalog.trim()) {
+    throw new InputEditError('installed kit.yaml is missing a valid catalog', 409);
+  }
+
+  const oldCfg = snapshot.codingAgentConfigDoc;
+  const badTop = Object.keys(oldCfg)
+    .filter((k) => !CODING_AGENT_UPDATE_MASK_KEYS.has(k))
+    .sort();
+  if (badTop.length > 0) {
+    throw new InputEditError(`coding-agent-config.json contains keys outside update_mask: ${badTop.join(', ')}`, 409);
+  }
+
+  const oldSkillNames = extractInstalledSkillNames(oldCfg);
+  const newCfg = deepCloneJson(oldCfg);
+  const diffLines: InputEditDiffLine[] = [];
+  const overlayFiles: SkillOverlayFilePreview[] = [];
+  let totalOverlayBytes = 0;
+
+  if (payload.mode === 'set_enabled_skills') {
+    for (let i = 0; i < payload.names.length; i++) {
+      validateSkillFqn(payload.names[i], `skills.names[${i}]`, catalog);
+    }
+    if (strictEqual(oldSkillNames, payload.names)) {
+      throw new InputEditError(
+        'nothing to draft: coding-agent-config.json skills.names already matches the requested list',
+        400,
+        'Add, remove, or reorder at least one skill before drafting.'
+      );
+    }
+    const skillsSection: Record<string, unknown> = isPlainObject(newCfg.skills) ? newCfg.skills : {};
+    skillsSection.names = [...payload.names];
+    newCfg.skills = skillsSection;
+    diffLines.push({
+      file: 'coding-agent-config.json',
+      path: 'skills.names',
+      op: 'set',
+      oldValue: oldSkillNames,
+      newValue: [...payload.names],
+      accessImpact: false,
+    });
+    return {
+      payload,
+      editsJson,
+      diffLines,
+      overlayFiles: [],
+      totalOverlayBytes: 0,
+      targetPath: null,
+      skillFqn: null,
+      skillsConfigChanged: true,
+      touchesAccess: false,
+      newCodingAgentConfigDoc: newCfg,
+    };
+  }
+
+  // mode === 'stage_version'
+  const versionPrefix = `skills/${payload.skill_name}/v${payload.version}/`;
+  const targetPath = `${versionPrefix}${payload.skill_name}/SKILL.md`;
+
+  if (Array.isArray(snapshot.releasePaths)) {
+    if (snapshot.releasePaths.some((p) => p === targetPath || p.startsWith(versionPrefix))) {
+      throw new InputEditError(
+        `cannot shadow or overwrite release skill version ${versionPrefix}: bump to a new version directory instead`,
+        409,
+        `Set version to a higher number not already present in the kit release.`
+      );
+    }
+  }
+
+  if (Array.isArray(snapshot.installedPaths)) {
+    if (snapshot.installedPaths.some((p) => p === targetPath || p.startsWith(versionPrefix))) {
+      throw new InputEditError(
+        `cannot mutate existing applied skill version ${versionPrefix}: bump to v${payload.version + 1} instead`,
+        409,
+        `Set version to ${payload.version + 1} (or higher) instead of modifying an already-applied skill version.`
+      );
+    }
+  }
+
+  if (!stagedFiles || stagedFiles.length === 0) {
+    throw new InputEditError(
+      'staged skill files are required to preview and sign a stage_version skill draft',
+      400,
+      'Upload or drop the skill folder or .zip archive again before previewing.'
+    );
+  }
+
+  const byRel = new Map<string, StagedSkillFileEntry>();
+  for (const entry of stagedFiles) {
+    if (byRel.has(entry.relPath)) {
+      throw new InputEditError(`duplicate staged file path ${JSON.stringify(entry.relPath)}`);
+    }
+    byRel.set(entry.relPath, entry);
+  }
+
+  const manifestKeys = Object.keys(payload.files_manifest).sort();
+  const stagedKeys = [...byRel.keys()].sort();
+  if (!strictEqual(stagedKeys, manifestKeys)) {
+    throw new InputEditError(
+      `staged files (${stagedKeys.join(', ')}) do not match files_manifest (${manifestKeys.join(', ')})`,
+      409,
+      'Re-upload the skill bundle so the staged manifest matches the uploaded files.'
+    );
+  }
+
+  const orderedRels = ['SKILL.md', ...manifestKeys.filter((k) => k !== 'SKILL.md')];
+  for (const relKey of orderedRels) {
+    const entry = byRel.get(relKey)!;
+    const rawBuf = Buffer.from(entry.content, 'utf8');
+    const actualSha = sha256Hex(rawBuf);
+    const expectedSha = payload.files_manifest[relKey];
+    if (actualSha !== expectedSha || entry.sha256 !== expectedSha || rawBuf.byteLength !== entry.bytes) {
+      throw new InputEditError(
+        `staged file ${JSON.stringify(relKey)} SHA-256 mismatch (expected ${expectedSha.slice(0, 12)}..., got ${actualSha.slice(0, 12)}...)`,
+        409,
+        'Re-upload the skill bundle and preview again.'
+      );
+    }
+    if (relKey === 'SKILL.md') {
+      validateSkillMarkdownBytes(rawBuf, payload.skill_name);
+    } else {
+      decodeStrictUtf8SkillBytes(rawBuf, relKey);
+    }
+    totalOverlayBytes += rawBuf.byteLength;
+    if (totalOverlayBytes > MAX_SKILL_MD_BYTES) {
+      throw new InputEditError(
+        `skill overlay total size (${totalOverlayBytes} bytes) exceeds maximum allowed size of ${MAX_SKILL_MD_BYTES} bytes`
+      );
+    }
+    const fullPath = `${versionPrefix}${payload.skill_name}/${relKey}`;
+    overlayFiles.push({
+      path: fullPath,
+      bytes: rawBuf.byteLength,
+      sha256: actualSha,
+      content: entry.content,
+    });
+    diffLines.push({
+      file: fullPath,
+      path: relKey,
+      op: 'add',
+      oldValue: null,
+      newValue:
+        relKey === 'SKILL.md'
+          ? `${payload.skill_name}-v${payload.version} (${rawBuf.byteLength} bytes)`
+          : `${rawBuf.byteLength} bytes`,
+      accessImpact: false,
+    });
+  }
+
+  const skillFqn = `${catalog}.${payload.skills_schema}.${payload.skill_name}-v${payload.version}`;
+  let skillsConfigChanged = false;
+  if (payload.register_in_config) {
+    const updatedNames = oldSkillNames.includes(skillFqn) ? [...oldSkillNames] : [...oldSkillNames, skillFqn];
+    if (!strictEqual(oldSkillNames, updatedNames)) {
+      const skillsSection: Record<string, unknown> = isPlainObject(newCfg.skills) ? newCfg.skills : {};
+      skillsSection.names = updatedNames;
+      newCfg.skills = skillsSection;
+      skillsConfigChanged = true;
+      diffLines.push({
+        file: 'coding-agent-config.json',
+        path: 'skills.names',
+        op: 'set',
+        oldValue: oldSkillNames,
+        newValue: updatedNames,
+        accessImpact: false,
+      });
+    }
+  }
+
+  return {
+    payload,
+    editsJson,
+    diffLines,
+    overlayFiles,
+    totalOverlayBytes,
+    targetPath,
+    skillFqn,
+    skillsConfigChanged,
     touchesAccess: false,
     newCodingAgentConfigDoc: newCfg,
   };

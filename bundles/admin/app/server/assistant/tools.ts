@@ -26,11 +26,14 @@ import {
   prepareEditInputsDraft,
   prepareKillModelServiceDraft,
   prepareRestoreModelServiceDraft,
+  prepareSetEnabledSkillsDraft,
   prepareSetHarnessModelsDraft,
   prepareSetModelServiceUsersDraft,
+  prepareStagedSkillVersionDraft,
   validateAdoptInput,
   validatePromoteBaselineInput,
 } from '../draft';
+import type { DraftSkillVersionPayload } from '../input-edits';
 import {
   PLAIN_CATALOG_RE,
   classifyDatabricksError,
@@ -41,7 +44,15 @@ import {
   type SqlRunner,
 } from '../install-record';
 import { errorMessage, kitServiceNames, summarizeService, trimConfig } from '../kit';
-import type { AssistantDraftAction, InputEditDiffLine, PendingDraftProposal } from '../../shared/assistant-types';
+import { StagedSkillStore, toStagedSkillSummary } from '../skills-staging';
+import {
+  SKILL_UC_PUBLISH_NOTICE,
+  type AssistantDraftAction,
+  type InputEditDiffLine,
+  type PendingDraftProposal,
+  type PreviousSkillVersionDiff,
+  type SkillOverlayFilePreview,
+} from '../../shared/assistant-types';
 import type { StageCard } from '../../shared/change-types';
 import { summarizePlanCard } from '../../shared/plain-card';
 import { redactSecrets, sanitizeSourceLabel, wrapUntrustedData } from './hooks';
@@ -64,6 +75,7 @@ export const ASSISTANT_READ_TOOL_NAMES = [
   'mcp__cap-kit__get_models_and_access',
   'mcp__cap-kit__get_gateway_health',
   'mcp__cap-kit__list_sessions_summary',
+  'mcp__cap-kit__read_staged_skill',
 ] as const;
 
 export const ASSISTANT_DRAFT_TOOL_NAMES = [
@@ -74,6 +86,8 @@ export const ASSISTANT_DRAFT_TOOL_NAMES = [
   'mcp__cap-kit__propose_draft_restore_model_service',
   'mcp__cap-kit__propose_draft_set_model_service_users',
   'mcp__cap-kit__propose_draft_set_harness_models',
+  'mcp__cap-kit__propose_draft_skill_version',
+  'mcp__cap-kit__propose_draft_set_skills',
 ] as const;
 
 export const ASSISTANT_ALL_TOOL_NAMES = [...ASSISTANT_READ_TOOL_NAMES, ...ASSISTANT_DRAFT_TOOL_NAMES] as const;
@@ -129,6 +143,11 @@ export interface ProposeDraftInput {
   installedDigest?: string;
   baseRelease?: string;
   diffLines?: InputEditDiffLine[];
+  overlayFiles?: SkillOverlayFilePreview[];
+  previousVersionDiff?: PreviousSkillVersionDiff | null;
+  publishNotice?: string;
+  publishCommands?: string[];
+  caveats?: string[];
   kitYamlHasComments?: boolean;
 }
 
@@ -139,6 +158,8 @@ export interface AssistantToolDeps {
   warehouse: string;
   workspaceHost?: string;
   releasePageUrl?: string;
+  stagedSkillStore?: StagedSkillStore;
+  releasePaths?: readonly string[];
   apiCall: ApiCall;
   spApiCall?: ApiCall;
   runSql: SqlRunner;
@@ -1439,6 +1460,178 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
     { annotations: draftOnly }
   );
 
+  const stagedSkillStore = deps.stagedSkillStore ?? new StagedSkillStore();
+
+  const readCallerUserObo = async (): Promise<string> => {
+    const rows = await deps.runSql('SELECT current_user()');
+    const me = String(rows[0]?.[0] ?? '').trim();
+    if (!me) {
+      throw new Error("Signed-in user identity couldn't be read via OBO SQL");
+    }
+    return me;
+  };
+
+  const readStagedSkill = tool(
+    'read_staged_skill',
+    'Read-only inspection of skill folders or .zip archives staged by the signed-in admin on the Command Center Skills card. ' +
+      'When stagingId is omitted, lists the caller-bound staged skill bundles; when stagingId is provided, returns the verbatim SKILL.md, companion files, byte sizes, SHA-256 manifest, suggested next version, and diff against the latest existing version.',
+    {
+      stagingId: z.string().min(1).max(64).optional(),
+    },
+    async (args) => {
+      try {
+        assertCatalog(deps.catalog);
+        const callerUser = await readCallerUserObo();
+        if (!args.stagingId) {
+          return toolOk(wrap, 'read_staged_skill', {
+            staged: stagedSkillStore.listForUser(callerUser),
+          });
+        }
+        const lookup = stagedSkillStore.getForUser(args.stagingId, callerUser);
+        if (!lookup.ok) {
+          throw new Error(lookup.error);
+        }
+        return toolOk(wrap, 'read_staged_skill', {
+          staged: toStagedSkillSummary(lookup.record),
+          files: lookup.record.files,
+          previousVersionDiff: lookup.record.previousVersionDiff,
+        });
+      } catch (e) {
+        return toolErr(wrap, 'read_staged_skill', e);
+      }
+    },
+    { annotations: readOnly }
+  );
+
+  const proposeDraftSkillVersion = tool(
+    'propose_draft_skill_version',
+    'Propose drafting a new immutable skill version overlay (skills/<name>/v<N>/<name>/...) strictly from an OBO-staged upload (stagingId from the Skills upload card / read_staged_skill; never accepts LLM-authored markdown). ' +
+      'Optionally registers <catalog>.<skillsSchema>.<name>-v<N> in coding-agent-config.json skills.names. ' +
+      'Requires human click-to-confirm; this does NOT publish the skill to Unity Catalog (publishing is a separate terminal step).',
+    {
+      changeId: z.string().min(1).max(64),
+      stagingId: z.string().min(1).max(64),
+      version: z.number().int().min(1).max(999).optional(),
+      registerInConfig: z.boolean().optional(),
+      skillsSchema: z.enum(['cap_skills_stable', 'cap_skills_beta']).optional(),
+      note: z.string().max(500).optional(),
+    },
+    async (args) => {
+      try {
+        assertCatalog(deps.catalog);
+        const callerUser = await readCallerUserObo();
+        const prepared = await prepareStagedSkillVersionDraft({
+          catalog: deps.catalog,
+          target: deps.target,
+          kitFolder: deps.kitFolder,
+          apiCall: deps.apiCall,
+          runSql: deps.runSql,
+          stagedSkillStore,
+          callerUserId: callerUser,
+          changeId: args.changeId,
+          stagingId: args.stagingId,
+          version: args.version,
+          registerInConfig: args.registerInConfig,
+          skillsSchema: args.skillsSchema,
+          releasePaths: deps.releasePaths,
+          note: args.note,
+        });
+        const p = prepared.payload as Extract<DraftSkillVersionPayload, { mode: 'stage_version' }>;
+        const proposal = await deps.proposeDraft({
+          action: 'draft_skill_version',
+          displayAction: 'draft_skill_version',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          params: {
+            changeId: prepared.changeId,
+            stagingId: p.staging_id,
+            skillName: p.skill_name,
+            version: p.version,
+            targetPath: prepared.targetPath,
+            totalOverlayBytes: prepared.totalOverlayBytes,
+            registerInConfig: p.register_in_config,
+            skillsSchema: p.skills_schema,
+            skillFqn: prepared.skillFqn,
+            skillsConfigChanged: prepared.skillsConfigChanged,
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          overlayFiles: prepared.overlayFiles,
+          previousVersionDiff: prepared.previousVersionDiff,
+          publishNotice: prepared.publishNotice,
+          publishCommands: prepared.publishCommands,
+          caveats: prepared.caveats,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+        });
+        return toolOk(wrap, 'propose_draft_skill_version', {
+          proposal,
+          publishNotice: prepared.publishNotice,
+          publishCommands: prepared.publishCommands,
+          caveats: prepared.caveats,
+        });
+      } catch (e) {
+        return toolErr(wrap, 'propose_draft_skill_version', e);
+      }
+    },
+    { annotations: draftOnly }
+  );
+
+  const proposeDraftSetSkills = tool(
+    'propose_draft_set_skills',
+    'Propose drafting a change set that updates coding-agent-config.json skills.names (validates <catalog>.<cap_skills_stable|cap_skills_beta>.<name>-v<1..999> format; requires human click-to-confirm).',
+    {
+      changeId: z.string().min(1).max(64),
+      names: z.array(z.string().min(1).max(256)).max(50),
+      note: z.string().max(500).optional(),
+    },
+    async (args) => {
+      try {
+        assertCatalog(deps.catalog);
+        const prepared = await prepareSetEnabledSkillsDraft({
+          catalog: deps.catalog,
+          target: deps.target,
+          kitFolder: deps.kitFolder,
+          apiCall: deps.apiCall,
+          runSql: deps.runSql,
+          changeId: args.changeId,
+          names: args.names,
+          note: args.note,
+        });
+        const p = prepared.payload as Extract<DraftSkillVersionPayload, { mode: 'set_enabled_skills' }>;
+        const proposal = await deps.proposeDraft({
+          action: 'draft_skill_version',
+          displayAction: 'set_enabled_skills',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          params: {
+            changeId: prepared.changeId,
+            names: p.names,
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          caveats: prepared.caveats,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+        });
+        return toolOk(wrap, 'propose_draft_set_skills', {
+          proposal,
+          publishNotice: SKILL_UC_PUBLISH_NOTICE,
+          caveats: prepared.caveats,
+        });
+      } catch (e) {
+        return toolErr(wrap, 'propose_draft_set_skills', e);
+      }
+    },
+    { annotations: draftOnly }
+  );
+
   // Unused SHA256_RE check kept referenced if needed for future change validation
   void SHA256_RE;
 
@@ -1454,6 +1647,7 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
     getModelsAndAccess,
     getGatewayHealth,
     listSessionsSummary,
+    readStagedSkill,
     proposeDraftAdopt,
     proposeDraftPromoteBaseline,
     proposeDraftEditInputs,
@@ -1461,6 +1655,8 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
     proposeDraftRestoreModelService,
     proposeDraftSetModelServiceUsers,
     proposeDraftSetHarnessModels,
+    proposeDraftSkillVersion,
+    proposeDraftSetSkills,
   ];
 }
 

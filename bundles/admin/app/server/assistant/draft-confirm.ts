@@ -8,13 +8,16 @@
 // - Constant-time HMAC verification via crypto.timingSafeEqual.
 
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
-import type {
-  AssistantDraftAction,
-  InputEditDiffLine,
-  InputEditOpName,
-  PendingDraftProposal,
+import {
+  SKILL_UC_PUBLISH_NOTICE,
+  type AssistantDraftAction,
+  type InputEditDiffLine,
+  type InputEditOpName,
+  type PendingDraftProposal,
+  type PreviousSkillVersionDiff,
+  type SkillOverlayFilePreview,
 } from '../../shared/assistant-types';
-import { MAX_EDITS_BYTES, SHA256_RE } from '../input-edits';
+import { MAX_EDITS_BYTES, MAX_SKILL_MD_BYTES, SHA256_RE, sha256Hex } from '../input-edits';
 
 export const DRAFT_PROPOSAL_TTL_MS = 10 * 60 * 1000;
 export const DRAFT_EXPIRED_ERROR = 'Draft confirmation expired — ask the assistant to propose it again';
@@ -26,11 +29,12 @@ const VALID_ACTIONS: ReadonlySet<string> = new Set<AssistantDraftAction>([
   'promote_baseline',
   'edit_inputs',
   'set_harness_models',
+  'draft_skill_version',
 ]);
-const VALID_EDIT_OPS: ReadonlySet<string> = new Set<InputEditOpName>(['set', 'delete', 'add_unique', 'remove']);
+const VALID_EDIT_OPS: ReadonlySet<string> = new Set<InputEditOpName>(['add', 'set', 'delete', 'add_unique', 'remove']);
 
 function isInputEditAction(action: AssistantDraftAction): boolean {
-  return action === 'edit_inputs' || action === 'set_harness_models';
+  return action === 'edit_inputs' || action === 'set_harness_models' || action === 'draft_skill_version';
 }
 
 export interface SignDraftProposalInput {
@@ -46,6 +50,11 @@ export interface SignDraftProposalInput {
   installedDigest?: string;
   baseRelease?: string;
   diffLines?: InputEditDiffLine[];
+  overlayFiles?: SkillOverlayFilePreview[];
+  previousVersionDiff?: PreviousSkillVersionDiff | null;
+  publishNotice?: string;
+  publishCommands?: string[];
+  caveats?: string[];
   kitYamlHasComments?: boolean;
 }
 
@@ -62,6 +71,8 @@ export interface VerifiedDraftProposal {
   installedDigest?: string;
   baseRelease?: string;
   diffLines?: InputEditDiffLine[];
+  overlayFiles?: SkillOverlayFilePreview[];
+  caveats?: string[];
   kitYamlHasComments?: boolean;
   expiresAt: string;
 }
@@ -94,6 +105,8 @@ interface SignedPayload {
   installedDigest?: string;
   baseRelease?: string;
   diffLines?: InputEditDiffLine[];
+  overlayFiles?: SkillOverlayFilePreview[];
+  caveats?: string[];
   kitYamlHasComments?: boolean;
   expiresAt: string;
 }
@@ -131,6 +144,37 @@ function parseDiffLines(raw: unknown): InputEditDiffLine[] | null {
   return out;
 }
 
+function parseOverlayFiles(raw: unknown): SkillOverlayFilePreview[] | null {
+  if (!Array.isArray(raw)) return null;
+  let totalBytes = 0;
+  const out: SkillOverlayFilePreview[] = [];
+  for (const item of raw) {
+    if (!isPlainObject(item)) return null;
+    if (typeof item.path !== 'string' || !item.path.trim()) return null;
+    if (typeof item.content !== 'string') return null;
+    if (typeof item.sha256 !== 'string' || !SHA256_RE.test(item.sha256)) return null;
+    if (typeof item.bytes !== 'number' || !Number.isInteger(item.bytes) || item.bytes <= 0) return null;
+    const actualBuf = Buffer.from(item.content, 'utf8');
+    const actualBytes = actualBuf.byteLength;
+    if (actualBytes !== item.bytes) return null;
+    if (sha256Hex(actualBuf) !== item.sha256) return null;
+    totalBytes += actualBytes;
+    if (totalBytes > MAX_SKILL_MD_BYTES) return null;
+    out.push({ path: item.path, bytes: item.bytes, sha256: item.sha256, content: item.content });
+  }
+  return out;
+}
+
+function parseCaveats(raw: unknown): string[] | null {
+  if (!Array.isArray(raw)) return null;
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string' || !item.trim()) return null;
+    out.push(item);
+  }
+  return out;
+}
+
 function parseSignedPayload(raw: unknown): SignedPayload | null {
   if (!isPlainObject(raw)) return null;
   if (raw.v !== 1) return null;
@@ -152,6 +196,8 @@ function parseSignedPayload(raw: unknown): SignedPayload | null {
   let installedDigest: string | undefined;
   let baseRelease: string | undefined;
   let diffLines: InputEditDiffLine[] | undefined;
+  let overlayFiles: SkillOverlayFilePreview[] | undefined;
+  let caveats: string[] | undefined;
   let kitYamlHasComments: boolean | undefined;
 
   if (raw.editsJson !== undefined) {
@@ -173,6 +219,16 @@ function parseSignedPayload(raw: unknown): SignedPayload | null {
     if (!parsedDiff) return null;
     diffLines = parsedDiff;
   }
+  if (raw.overlayFiles !== undefined) {
+    const parsedOverlay = parseOverlayFiles(raw.overlayFiles);
+    if (!parsedOverlay) return null;
+    overlayFiles = parsedOverlay;
+  }
+  if (raw.caveats !== undefined) {
+    const parsedCaveats = parseCaveats(raw.caveats);
+    if (!parsedCaveats) return null;
+    caveats = parsedCaveats;
+  }
   if (raw.kitYamlHasComments !== undefined) {
     if (typeof raw.kitYamlHasComments !== 'boolean') return null;
     kitYamlHasComments = raw.kitYamlHasComments;
@@ -184,6 +240,9 @@ function parseSignedPayload(raw: unknown): SignedPayload | null {
     }
     if (kitYamlHasComments === undefined) {
       return null;
+    }
+    if (action === 'draft_skill_version' && raw.displayAction !== 'set_enabled_skills') {
+      if (!overlayFiles || overlayFiles.length === 0) return null;
     }
   }
 
@@ -202,6 +261,8 @@ function parseSignedPayload(raw: unknown): SignedPayload | null {
     ...(installedDigest !== undefined ? { installedDigest } : {}),
     ...(baseRelease !== undefined ? { baseRelease } : {}),
     ...(diffLines !== undefined ? { diffLines } : {}),
+    ...(overlayFiles !== undefined ? { overlayFiles } : {}),
+    ...(caveats !== undefined ? { caveats } : {}),
     ...(kitYamlHasComments !== undefined ? { kitYamlHasComments } : {}),
     expiresAt: raw.expiresAt,
   };
@@ -245,6 +306,21 @@ export class DraftConfirmStore {
       if (typeof input.kitYamlHasComments !== 'boolean') {
         throw new Error(`kitYamlHasComments boolean is required to sign a ${input.action} proposal`);
       }
+      if (input.action === 'draft_skill_version' && input.displayAction !== 'set_enabled_skills') {
+        if (!Array.isArray(input.overlayFiles) || input.overlayFiles.length === 0) {
+          throw new Error('non-empty verbatim overlayFiles are required to sign a draft_skill_version proposal');
+        }
+        const checkedOverlay = parseOverlayFiles(input.overlayFiles);
+        if (!checkedOverlay) {
+          throw new Error(`invalid overlayFiles or size exceeds ${MAX_SKILL_MD_BYTES} bytes`);
+        }
+        if (input.publishNotice !== SKILL_UC_PUBLISH_NOTICE) {
+          throw new Error('publishNotice is required to sign a draft_skill_version proposal');
+        }
+        if (!Array.isArray(input.publishCommands) || input.publishCommands.length !== 3) {
+          throw new Error('three UC publishCommands are required to sign a draft_skill_version proposal');
+        }
+      }
     }
 
     const expiresAt = new Date(this.now() + this.ttlMs).toISOString();
@@ -263,6 +339,8 @@ export class DraftConfirmStore {
       ...(input.installedDigest !== undefined ? { installedDigest: input.installedDigest } : {}),
       ...(input.baseRelease !== undefined ? { baseRelease: input.baseRelease } : {}),
       ...(input.diffLines !== undefined ? { diffLines: input.diffLines } : {}),
+      ...(input.overlayFiles !== undefined ? { overlayFiles: input.overlayFiles } : {}),
+      ...(input.caveats !== undefined ? { caveats: input.caveats } : {}),
       ...(input.kitYamlHasComments !== undefined ? { kitYamlHasComments: input.kitYamlHasComments } : {}),
       expiresAt,
     };
@@ -277,6 +355,11 @@ export class DraftConfirmStore {
       touchesAccess: input.touchesAccess,
       params: input.params,
       ...(input.diffLines !== undefined ? { diffLines: input.diffLines } : {}),
+      ...(input.overlayFiles !== undefined ? { overlayFiles: input.overlayFiles } : {}),
+      ...(input.previousVersionDiff !== undefined ? { previousVersionDiff: input.previousVersionDiff } : {}),
+      ...(input.publishNotice !== undefined ? { publishNotice: input.publishNotice } : {}),
+      ...(input.publishCommands !== undefined ? { publishCommands: input.publishCommands } : {}),
+      ...(input.caveats !== undefined ? { caveats: input.caveats } : {}),
       ...(input.kitYamlHasComments !== undefined ? { kitYamlHasComments: input.kitYamlHasComments } : {}),
       ...(input.installedDigest !== undefined ? { installedDigest: input.installedDigest } : {}),
       ...(input.baseRelease !== undefined ? { baseRelease: input.baseRelease } : {}),
@@ -368,6 +451,8 @@ export class DraftConfirmStore {
         ...(payload.installedDigest !== undefined ? { installedDigest: payload.installedDigest } : {}),
         ...(payload.baseRelease !== undefined ? { baseRelease: payload.baseRelease } : {}),
         ...(payload.diffLines !== undefined ? { diffLines: payload.diffLines } : {}),
+        ...(payload.overlayFiles !== undefined ? { overlayFiles: payload.overlayFiles } : {}),
+        ...(payload.caveats !== undefined ? { caveats: payload.caveats } : {}),
         ...(payload.kitYamlHasComments !== undefined ? { kitYamlHasComments: payload.kitYamlHasComments } : {}),
         expiresAt: payload.expiresAt,
       },

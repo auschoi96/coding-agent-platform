@@ -44,6 +44,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { DraftRunWatch } from '@/components/DraftRunWatch';
+import { SkillProposalDetails } from '@/components/SkillProposalDetails';
 import {
   AssistantApiError,
   DRAFT_EXPIRED_MESSAGE,
@@ -321,6 +322,8 @@ export function DraftProposalCard({
           ))}
         </dl>
       )}
+
+      <SkillProposalDetails proposal={proposal} />
 
       {state.status === 'expired' && (
         <Alert className="border-warning/40 bg-warning/10 py-2">
