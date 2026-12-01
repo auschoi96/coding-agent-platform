@@ -2,9 +2,18 @@ import type { Request } from 'express';
 import { runSqlStatement } from './install-record';
 
 export const WARMUP_SQL = 'SELECT 1';
+export const WARMUP_WAIT_TIMEOUT = '5s';
 
 export type WarmupAsUser = <T>(req: Request, fn: () => Promise<T>) => Promise<T>;
 export type WarmupSqlRunner = (warehouse: string, statement: string) => Promise<unknown>;
+
+export async function runWarmupSql(
+  warehouse: string,
+  statement: string,
+  apiCall?: Parameters<typeof runSqlStatement>[3]
+): Promise<unknown> {
+  return runSqlStatement(warehouse, statement, {}, apiCall, { waitTimeout: WARMUP_WAIT_TIMEOUT });
+}
 
 export interface WarmupResponse {
   status(code: number): WarmupResponse;
@@ -21,7 +30,7 @@ export function registerWarmup(
   app: WarmupRouter,
   asUser: WarmupAsUser,
   env: { warehouse: string },
-  runSql: WarmupSqlRunner = (warehouse, statement) => runSqlStatement(warehouse, statement)
+  runSql: WarmupSqlRunner = (warehouse, statement) => runWarmupSql(warehouse, statement)
 ): void {
   app.get('/api/cc/warmup', async (req, res) => {
     try {

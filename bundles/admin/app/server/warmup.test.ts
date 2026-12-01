@@ -1,6 +1,14 @@
 import type { Request } from 'express';
 import { describe, expect, it, vi } from 'vitest';
-import { WARMUP_SQL, registerWarmup, type WarmupAsUser, type WarmupResponse, type WarmupRouter } from './warmup';
+import {
+  WARMUP_SQL,
+  WARMUP_WAIT_TIMEOUT,
+  registerWarmup,
+  runWarmupSql,
+  type WarmupAsUser,
+  type WarmupResponse,
+  type WarmupRouter,
+} from './warmup';
 
 type RouteHandler = (req: Request, res: WarmupResponse) => Promise<void> | void;
 
@@ -93,5 +101,23 @@ describe('GET /api/cc/warmup (II-3)', () => {
     expect(res.body).toEqual({ ok: false });
     expect(asUserSpy).toHaveBeenCalledTimes(1);
     expect(runSql).not.toHaveBeenCalled();
+  });
+
+  it('uses wait_timeout 5s (not 30s) when executing warm-up SQL', async () => {
+    const apiCall = vi.fn().mockResolvedValue({
+      statement_id: 'stmt-1',
+      status: { state: 'SUCCEEDED' },
+      result: { data_array: [['1']] },
+    });
+
+    await runWarmupSql('wh-123', WARMUP_SQL, apiCall);
+
+    expect(WARMUP_WAIT_TIMEOUT).toBe('5s');
+    expect(apiCall).toHaveBeenCalledWith('POST', '/api/2.0/sql/statements', undefined, {
+      warehouse_id: 'wh-123',
+      statement: 'SELECT 1',
+      parameters: [],
+      wait_timeout: '5s',
+    });
   });
 });

@@ -1,4 +1,4 @@
-import { act, type ReactNode } from 'react';
+import { StrictMode, act, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { MemoryRouter } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -610,6 +610,383 @@ describe('AssistantDrawer optimistic writes (II-2)', () => {
       await Promise.resolve();
     });
     expect(dom.container.textContent).toContain('New optimistic chat (canonical)');
+    mounted.unmount();
+  });
+
+  it('rolls back deleted session on network error (TypeError) and on non-404 4xx (403)', async () => {
+    const s1 = makeSummary('sess-1', 'Alpha chat');
+    const s2 = makeSummary('sess-2', 'Beta chat');
+    vi.spyOn(assistantLib, 'listAssistantSessions').mockResolvedValue({ sessions: [s1, s2] });
+    vi.spyOn(assistantLib, 'getAssistantSession').mockImplementation((id) =>
+      Promise.resolve(makeDetail(id, id === 'sess-1' ? 'Alpha chat' : 'Beta chat'))
+    );
+
+    const deleteSpy = vi
+      .spyOn(assistantLib, 'deleteAssistantSession')
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockRejectedValueOnce(new assistantLib.AssistantApiError('Forbidden', 403, 'Check permissions'));
+
+    const mounted = mountReact(
+      <MemoryRouter>
+        <AssistantDrawer open onOpenChange={vi.fn()} />
+      </MemoryRouter>,
+      dom.container
+    );
+    await flushMicrotasks();
+
+    // 1. Select Alpha chat and fail with network error (TypeError) -> rolls back deleted row
+    const sess1Item = findNodes(
+      dom.container,
+      (el) =>
+        el.tagName === 'DIV' &&
+        (el.textContent?.includes('Alpha chat') ?? false) &&
+        (el.textContent?.includes('2026-11-30') ?? false)
+    ).pop();
+    act(() => {
+      clickNode(sess1Item);
+    });
+    await flushMicrotasks();
+
+    const delBtn1 = findNodes(
+      dom.container,
+      (el) => el.tagName === 'BUTTON' && el.getAttribute?.('aria-label') === 'Delete conversation'
+    )[0];
+    expect(delBtn1).toBeDefined();
+    await act(async () => {
+      clickNode(delBtn1);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(deleteSpy).toHaveBeenCalledTimes(1);
+    expect(dom.container.textContent).toContain('Alpha chat');
+    expect(dom.container.textContent).toContain('Failed to fetch');
+
+    // 2. Select Beta chat and fail with non-404 4xx (403) -> rolls back deleted row
+    const sess2Item = findNodes(
+      dom.container,
+      (el) =>
+        el.tagName === 'DIV' &&
+        (el.textContent?.includes('Beta chat') ?? false) &&
+        (el.textContent?.includes('2026-11-30') ?? false)
+    ).pop();
+    act(() => {
+      clickNode(sess2Item);
+    });
+    await flushMicrotasks();
+
+    const delBtn2 = findNodes(
+      dom.container,
+      (el) => el.tagName === 'BUTTON' && el.getAttribute?.('aria-label') === 'Delete conversation'
+    )[0];
+    expect(delBtn2).toBeDefined();
+    await act(async () => {
+      clickNode(delBtn2);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(deleteSpy).toHaveBeenCalledTimes(2);
+    expect(dom.container.textContent).toContain('Beta chat');
+    expect(dom.container.textContent).toContain('Forbidden');
+    mounted.unmount();
+  });
+
+  it('treats 404 on delete as success without rolling back or showing error banner', async () => {
+    const s1 = makeSummary('sess-1', 'Already gone chat');
+    const s2 = makeSummary('sess-2', 'Remaining chat');
+    vi.spyOn(assistantLib, 'listAssistantSessions').mockResolvedValue({ sessions: [s1, s2] });
+    vi.spyOn(assistantLib, 'getAssistantSession').mockResolvedValue(makeDetail('sess-1', 'Already gone chat'));
+    vi.spyOn(assistantLib, 'deleteAssistantSession').mockRejectedValue(
+      new assistantLib.AssistantApiError('Session not found', 404)
+    );
+
+    const mounted = mountReact(
+      <MemoryRouter>
+        <AssistantDrawer open onOpenChange={vi.fn()} />
+      </MemoryRouter>,
+      dom.container
+    );
+    await flushMicrotasks();
+
+    const sess1Item = findNodes(
+      dom.container,
+      (el) =>
+        el.tagName === 'DIV' &&
+        (el.textContent?.includes('Already gone chat') ?? false) &&
+        (el.textContent?.includes('2026-11-30') ?? false)
+    ).pop();
+    act(() => {
+      clickNode(sess1Item);
+    });
+    await flushMicrotasks();
+
+    const delBtn = findNodes(
+      dom.container,
+      (el) => el.tagName === 'BUTTON' && el.getAttribute?.('aria-label') === 'Delete conversation'
+    )[0];
+    expect(delBtn).toBeDefined();
+    await act(async () => {
+      clickNode(delBtn);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(dom.container.textContent).not.toContain('Already gone chat');
+    expect(dom.container.textContent).toContain('Remaining chat');
+    const alerts = findNodes(dom.container, (el) => el.getAttribute?.('role') === 'alert');
+    expect(alerts).toHaveLength(0);
+    mounted.unmount();
+  });
+
+  it('restores exact pre-upsert state on failure under React StrictMode', async () => {
+    const s1 = makeSummary('sess-1', 'Existing chat');
+    vi.spyOn(assistantLib, 'listAssistantSessions').mockResolvedValue({ sessions: [s1] });
+    vi.spyOn(assistantLib, 'streamAssistantChat').mockImplementation((params) => {
+      params.onEvent({
+        type: 'session',
+        sessionId: 'sess-strict',
+        title: 'StrictMode chat',
+        createdAt: '2026-11-30T01:00:00Z',
+        expiresAt: '2026-12-07T01:00:00Z',
+      });
+      return Promise.reject(new assistantLib.AssistantApiError('StrictMode stream failure', 500));
+    });
+
+    const mounted = mountReact(
+      <StrictMode>
+        <MemoryRouter>
+          <AssistantDrawer open onOpenChange={vi.fn()} />
+        </MemoryRouter>
+      </StrictMode>,
+      dom.container
+    );
+    await flushMicrotasks();
+
+    const starterBtn = findNodes(
+      dom.container,
+      (el) => el.tagName === 'BUTTON' && (el.textContent?.includes('Check kit install status') ?? false)
+    )[0];
+    await act(async () => {
+      clickNode(starterBtn);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(dom.container.textContent).not.toContain('StrictMode chat');
+    expect(dom.container.textContent).toContain('Existing chat');
+    expect(dom.container.textContent).toContain('StrictMode stream failure');
+    mounted.unmount();
+  });
+
+  it('handles two quick back-to-back deletes without stale-closure resurrection (#1 fails, #2 succeeds and vice versa)', async () => {
+    const s1 = makeSummary('sess-1', 'First quick');
+    const s2 = makeSummary('sess-2', 'Second quick');
+    const s3 = makeSummary('sess-3', 'Third quick');
+    const listSpy = vi.spyOn(assistantLib, 'listAssistantSessions').mockResolvedValue({ sessions: [s1, s2, s3] });
+    vi.spyOn(assistantLib, 'getAssistantSession').mockImplementation((id) =>
+      Promise.resolve(makeDetail(id, id === 'sess-1' ? 'First quick' : 'Second quick'))
+    );
+
+    const pending: Record<string, { resolve: () => void; reject: (e: Error) => void }> = {};
+    vi.spyOn(assistantLib, 'deleteAssistantSession').mockImplementation(
+      (id) =>
+        new Promise<void>((resolve, reject) => {
+          pending[id] = { resolve, reject };
+        })
+    );
+
+    const selectAndDelete = async (title: string) => {
+      const item = findNodes(
+        dom.container,
+        (el) =>
+          el.tagName === 'DIV' &&
+          (el.textContent?.includes(title) ?? false) &&
+          (el.textContent?.includes('2026-11-30') ?? false)
+      ).pop();
+      act(() => {
+        clickNode(item);
+      });
+      await flushMicrotasks();
+      const delBtn = findNodes(
+        dom.container,
+        (el) => el.tagName === 'BUTTON' && el.getAttribute?.('aria-label') === 'Delete conversation'
+      )[0];
+      act(() => {
+        clickNode(delBtn);
+      });
+    };
+
+    // Case A: delete #1 fails, delete #2 succeeds -> #1 rolls back, #2 stays deleted
+    const mountedA = mountReact(
+      <MemoryRouter>
+        <AssistantDrawer open onOpenChange={vi.fn()} />
+      </MemoryRouter>,
+      dom.container
+    );
+    await flushMicrotasks();
+
+    await selectAndDelete('First quick');
+    await selectAndDelete('Second quick');
+    expect(dom.container.textContent).not.toContain('First quick');
+    expect(dom.container.textContent).not.toContain('Second quick');
+    expect(dom.container.textContent).toContain('Third quick');
+
+    await act(async () => {
+      pending['sess-1'].reject(new assistantLib.AssistantApiError('Delete 1 failed', 500));
+      pending['sess-2'].resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(dom.container.textContent).toContain('First quick');
+    expect(dom.container.textContent).not.toContain('Second quick');
+    expect(dom.container.textContent).toContain('Third quick');
+    mountedA.unmount();
+
+    // Case B: delete #1 succeeds, delete #2 fails -> #1 stays deleted, #2 rolls back
+    listSpy.mockResolvedValue({ sessions: [s1, s2, s3] });
+    const mountedB = mountReact(
+      <MemoryRouter>
+        <AssistantDrawer open onOpenChange={vi.fn()} />
+      </MemoryRouter>,
+      dom.container
+    );
+    await flushMicrotasks();
+
+    await selectAndDelete('First quick');
+    await selectAndDelete('Second quick');
+
+    await act(async () => {
+      pending['sess-1'].resolve();
+      pending['sess-2'].reject(new assistantLib.AssistantApiError('Delete 2 failed', 500));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(dom.container.textContent).not.toContain('First quick');
+    expect(dom.container.textContent).toContain('Second quick');
+    expect(dom.container.textContent).toContain('Third quick');
+    mountedB.unmount();
+  });
+
+  it('O5: clears pendingDeletes in finally on both success and failure so re-created IDs are not stuck', async () => {
+    const s1 = makeSummary('sess-1', 'Recreated chat');
+    const s2 = makeSummary('sess-2', 'Other chat');
+    const listSpy = vi.spyOn(assistantLib, 'listAssistantSessions').mockResolvedValue({ sessions: [s1, s2] });
+    vi.spyOn(assistantLib, 'getAssistantSession').mockResolvedValue(makeDetail('sess-1', 'Recreated chat'));
+
+    let rejectOrResolve!: { resolve: () => void; reject: (e: Error) => void };
+    vi.spyOn(assistantLib, 'deleteAssistantSession').mockImplementation(
+      () =>
+        new Promise<void>((resolve, reject) => {
+          rejectOrResolve = { resolve, reject };
+        })
+    );
+
+    const mounted = mountReact(
+      <MemoryRouter>
+        <AssistantDrawer open onOpenChange={vi.fn()} />
+      </MemoryRouter>,
+      dom.container
+    );
+    await flushMicrotasks();
+
+    const triggerDeleteSess1 = async () => {
+      const item = findNodes(
+        dom.container,
+        (el) =>
+          el.tagName === 'DIV' &&
+          (el.textContent?.includes('Recreated chat') ?? false) &&
+          (el.textContent?.includes('2026-11-30') ?? false)
+      ).pop();
+      act(() => {
+        clickNode(item);
+      });
+      await flushMicrotasks();
+      const delBtn = findNodes(
+        dom.container,
+        (el) => el.tagName === 'BUTTON' && el.getAttribute?.('aria-label') === 'Delete conversation'
+      )[0];
+      act(() => {
+        clickNode(delBtn);
+      });
+    };
+
+    const triggerRefreshViaReopen = async () => {
+      mounted.rerender(
+        <MemoryRouter>
+          <AssistantDrawer open={false} onOpenChange={vi.fn()} />
+        </MemoryRouter>
+      );
+      mounted.rerender(
+        <MemoryRouter>
+          <AssistantDrawer open={true} onOpenChange={vi.fn()} />
+        </MemoryRouter>
+      );
+      await flushMicrotasks();
+    };
+
+    // Success path: delete sess-1, settle, then refresh returns sess-1 -> must NOT be filtered out
+    await triggerDeleteSess1();
+    await act(async () => {
+      rejectOrResolve.resolve();
+      await Promise.resolve();
+    });
+    await triggerRefreshViaReopen();
+    expect(listSpy).toHaveBeenCalledTimes(2);
+    expect(dom.container.textContent).toContain('Recreated chat');
+
+    // Failure path: delete sess-1 fails, then refresh returns sess-1 -> must NOT be filtered out
+    await triggerDeleteSess1();
+    await act(async () => {
+      rejectOrResolve.reject(new assistantLib.AssistantApiError('Delete failed', 500));
+      await Promise.resolve();
+    });
+    await triggerRefreshViaReopen();
+    expect(listSpy).toHaveBeenCalledTimes(3);
+    expect(dom.container.textContent).toContain('Recreated chat');
+    mounted.unmount();
+  });
+
+  it('O9: does not roll back committed session if stream rejects after done event', async () => {
+    const s1 = makeSummary('sess-1', 'Existing chat');
+    vi.spyOn(assistantLib, 'listAssistantSessions').mockResolvedValue({ sessions: [s1] });
+    vi.spyOn(assistantLib, 'streamAssistantChat').mockImplementation((params) => {
+      params.onEvent({
+        type: 'session',
+        sessionId: 'sess-committed',
+        title: 'Committed chat',
+        createdAt: '2026-11-30T01:00:00Z',
+        expiresAt: '2026-12-07T01:00:00Z',
+      });
+      params.onEvent({
+        type: 'done',
+        sessionId: 'sess-committed',
+        message: { id: 'a1', role: 'assistant', text: 'Committed reply', createdAt: '2026-11-30T01:00:02Z' },
+        usage: EMPTY_USAGE,
+      });
+      return Promise.reject(new assistantLib.AssistantApiError('Late trailing error', 500));
+    });
+
+    const mounted = mountReact(
+      <MemoryRouter>
+        <AssistantDrawer open onOpenChange={vi.fn()} />
+      </MemoryRouter>,
+      dom.container
+    );
+    await flushMicrotasks();
+
+    const starterBtn = findNodes(
+      dom.container,
+      (el) => el.tagName === 'BUTTON' && (el.textContent?.includes('Check kit install status') ?? false)
+    )[0];
+    await act(async () => {
+      clickNode(starterBtn);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(dom.container.textContent).toContain('Committed chat');
+    expect(dom.container.textContent).toContain('Committed reply');
     mounted.unmount();
   });
 });

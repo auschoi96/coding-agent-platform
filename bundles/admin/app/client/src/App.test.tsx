@@ -1,0 +1,148 @@
+import type { ReactNode } from 'react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { installTestDom, MemoryStorage, mountReact } from '@/lib/test-dom';
+import type { ContextView } from '@/lib/types';
+import { warmupStorageKey } from '@/lib/warmup';
+
+const TEST_KIT: ContextView = {
+  catalog: 'prod_cat',
+  kitFolder: '/Workspace/Users/admin/kit',
+  target: 'prod',
+  probeAppId: 'probe-1',
+  workspaceUrl: 'https://ws.example.com',
+  user: 'admin@example.com',
+};
+
+vi.mock('react-router', () => ({
+  createBrowserRouter: (routes: unknown[]) => routes,
+  RouterProvider: ({ router }: { router: Array<{ element: ReactNode }> }) => router[0]?.element ?? null,
+  NavLink: ({ children }: { children?: ReactNode }) => <a>{children}</a>,
+  Outlet: () => <div data-testid="outlet" />,
+  useLocation: () => ({ pathname: '/' }),
+}));
+
+vi.mock('@databricks/appkit-ui/react', () => {
+  const passthrough = (tag: 'div' | 'span' | 'button') =>
+    function MockUi({ children }: { children?: ReactNode }) {
+      const Tag = tag;
+      return <Tag>{children}</Tag>;
+    };
+  return {
+    Avatar: passthrough('div'),
+    AvatarFallback: passthrough('span'),
+    Badge: passthrough('span'),
+    Button: passthrough('button'),
+    Kbd: passthrough('span'),
+    Separator: passthrough('div'),
+    Sidebar: passthrough('div'),
+    SidebarContent: passthrough('div'),
+    SidebarFooter: passthrough('div'),
+    SidebarGroup: passthrough('div'),
+    SidebarGroupContent: passthrough('div'),
+    SidebarGroupLabel: passthrough('div'),
+    SidebarHeader: passthrough('div'),
+    SidebarInset: passthrough('div'),
+    SidebarMenu: passthrough('div'),
+    SidebarMenuButton: passthrough('button'),
+    SidebarMenuItem: passthrough('div'),
+    SidebarProvider: passthrough('div'),
+    SidebarRail: passthrough('div'),
+    SidebarTrigger: passthrough('button'),
+    Tooltip: passthrough('div'),
+    TooltipContent: passthrough('div'),
+    TooltipProvider: passthrough('div'),
+    TooltipTrigger: passthrough('div'),
+  };
+});
+
+vi.mock('lucide-react', () => {
+  const icon = (name: string) =>
+    function MockIcon() {
+      return <span data-icon={name} />;
+    };
+  return {
+    Cpu: icon('Cpu'),
+    FlaskConical: icon('FlaskConical'),
+    GitPullRequest: icon('GitPullRequest'),
+    History: icon('History'),
+    Layers: icon('Layers'),
+    LayoutDashboard: icon('LayoutDashboard'),
+    Rocket: icon('Rocket'),
+    Sparkles: icon('Sparkles'),
+    Users: icon('Users'),
+  };
+});
+
+vi.mock('@/components/ui', () => ({
+  Failed: () => <div>failed</div>,
+  Loading: () => <div>loading</div>,
+  ThemeToggle: () => <div />,
+}));
+
+vi.mock('@/components/AssistantDrawer', () => ({
+  AssistantDrawer: () => null,
+}));
+
+vi.mock('@/components/GuidedTour', () => ({
+  GuidedTour: () => null,
+}));
+
+vi.mock('@/components/HelpMenu', () => ({
+  HelpMenu: () => null,
+}));
+
+vi.mock('@/components/KitProvider', () => ({
+  KitProvider: ({ children }: { children?: ReactNode }) => <>{children}</>,
+}));
+
+vi.mock('@/lib/kit', () => ({
+  useKit: () => TEST_KIT,
+}));
+
+vi.mock('./pages/Overview', () => ({ OverviewPage: () => null }));
+vi.mock('./pages/Evals', () => ({ EvalsPage: () => null }));
+vi.mock('./pages/Deployments', () => ({ DeploymentsPage: () => null }));
+vi.mock('./pages/Models', () => ({ ModelsPage: () => null }));
+vi.mock('./pages/Fleet', () => ({ FleetPage: () => null }));
+vi.mock('./pages/Changes', () => ({ ChangesPage: () => null }));
+vi.mock('./pages/ChangeSets', () => ({ ChangeSetsPage: () => null }));
+vi.mock('./pages/ChangeSet', () => ({ ChangeSetPage: () => null }));
+vi.mock('./pages/Benchmarks', () => ({ BenchmarksPage: () => null }));
+
+import App from './App';
+
+describe('App warehouse warm-up wiring (A1)', () => {
+  let dom: ReturnType<typeof installTestDom>;
+  let store: MemoryStorage;
+
+  beforeEach(() => {
+    store = new MemoryStorage();
+    vi.stubGlobal('sessionStorage', store);
+    dom = installTestDom();
+  });
+
+  afterEach(() => {
+    dom.cleanup();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('wires useWarehouseWarmup into App.tsx and fires GET /api/cc/warmup once per tab', () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const m1 = mountReact(<App />, dom.container);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit | undefined];
+    expect(url).toBe('/api/cc/warmup');
+    expect(init?.method).toBe('GET');
+    expect(init?.signal).toBeInstanceOf(AbortSignal);
+    expect(store.getItem(warmupStorageKey('prod_cat'))).toBe('1');
+    m1.unmount();
+
+    // Mounting App again in the same tab session does not re-fire warm-up.
+    const m2 = mountReact(<App />, dom.container);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    m2.unmount();
+  });
+});

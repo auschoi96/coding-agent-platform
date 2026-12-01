@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { installTestDom, MemoryStorage, mountReact } from './test-dom';
-import { triggerWarehouseWarmup, useWarehouseWarmup, warmupStorageKey } from './warmup';
+import { WARMUP_TIMEOUT_MS, triggerWarehouseWarmup, useWarehouseWarmup, warmupStorageKey } from './warmup';
 
 describe('warehouse warm-up client helper & hook (II-3)', () => {
   let store: MemoryStorage;
@@ -59,5 +59,61 @@ describe('warehouse warm-up client helper & hook (II-3)', () => {
     const m2 = mountReact(<Shell catalog="prod_cat" />, dom.container);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     m2.unmount();
+  });
+
+  it('useWarehouseWarmup passes an AbortController signal and aborts on unmount, swallowing AbortError', async () => {
+    let capturedSignal: AbortSignal | undefined;
+    let rejectPending!: (err: unknown) => void;
+    const fetchMock = vi.fn((_url: string, init?: RequestInit) => {
+      capturedSignal = init?.signal ?? undefined;
+      return new Promise((_resolve, reject) => {
+        rejectPending = reject;
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    function Shell({ catalog }: { catalog: string }) {
+      useWarehouseWarmup(catalog);
+      return <div>shell</div>;
+    }
+
+    const mounted = mountReact(<Shell catalog="prod_cat" />, dom.container);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(capturedSignal).toBeInstanceOf(AbortSignal);
+    expect(capturedSignal?.aborted).toBe(false);
+
+    mounted.unmount();
+    expect(capturedSignal?.aborted).toBe(true);
+
+    // Rejecting with AbortError after unmount is swallowed cleanly.
+    rejectPending(new DOMException('The operation was aborted.', 'AbortError'));
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+
+  it('useWarehouseWarmup aborts via timeout if request stays pending', () => {
+    vi.useFakeTimers();
+    try {
+      let capturedSignal: AbortSignal | undefined;
+      const fetchMock = vi.fn((_url: string, init?: RequestInit) => {
+        capturedSignal = init?.signal ?? undefined;
+        return new Promise(() => {});
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      function Shell({ catalog }: { catalog: string }) {
+        useWarehouseWarmup(catalog);
+        return <div>shell</div>;
+      }
+
+      const mounted = mountReact(<Shell catalog="prod_cat" />, dom.container);
+      expect(capturedSignal?.aborted).toBe(false);
+
+      vi.advanceTimersByTime(WARMUP_TIMEOUT_MS);
+      expect(capturedSignal?.aborted).toBe(true);
+      mounted.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

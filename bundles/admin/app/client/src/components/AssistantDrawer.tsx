@@ -468,11 +468,13 @@ export function AssistantDrawer({
   const abortRef = useRef<AbortController | null>(null);
   const scrollAnchorRef = useRef<HTMLDivElement | null>(null);
   const pendingDeletesRef = useRef<Set<string>>(new Set());
+  const sessionsRef = useRef<AssistantSessionSummary[]>(sessions);
   const sessionIdRef = useRef<string | null>(sessionId);
   const sessionTitleRef = useRef<string>(sessionTitle);
   const sessionUsageRef = useRef<AssistantUsageTotals>(sessionUsage);
   const streamingRef = useRef<boolean>(streaming);
 
+  sessionsRef.current = sessions;
   sessionIdRef.current = sessionId;
   sessionTitleRef.current = sessionTitle;
   sessionUsageRef.current = sessionUsage;
@@ -547,21 +549,22 @@ export function AssistantDrawer({
 
   const handleDeleteSession = useCallback(
     async (targetSessionId: string) => {
-      const prevSessionId = sessionId;
+      const prevSessionId = sessionIdRef.current;
       const prevSessionTitle = sessionTitleRef.current;
       const prevMessages = messages;
-      const prevSessionUsage = sessionUsage;
+      const prevSessionUsage = sessionUsageRef.current;
       const prevDraftStates = draftStates;
 
       const {
-        sessions: optimisticSessions,
+        sessions: nextSessionsSnapshot,
         clearSelection,
         snapshot,
-      } = beginOptimisticDelete(sessions, targetSessionId, sessionId);
+      } = beginOptimisticDelete(sessionsRef.current, targetSessionId, prevSessionId);
+      sessionsRef.current = nextSessionsSnapshot;
 
       pendingDeletesRef.current.add(targetSessionId);
       setSessionActionError(null);
-      setSessions(optimisticSessions);
+      setSessions((prev) => beginOptimisticDelete(prev, targetSessionId, prevSessionId).sessions);
       if (clearSelection) {
         startNewChat();
       }
@@ -569,6 +572,10 @@ export function AssistantDrawer({
       try {
         await deleteAssistantSession(targetSessionId);
       } catch (e) {
+        if (e instanceof AssistantApiError && e.status === 404) {
+          // Session is already gone on the server; keep optimistic deleted state.
+          return;
+        }
         setSessions((prev) => rollbackOptimisticDelete(prev, snapshot));
         if (snapshot.wasActive && sessionIdRef.current === null && !streamingRef.current) {
           setSessionId(prevSessionId);
@@ -585,7 +592,7 @@ export function AssistantDrawer({
         pendingDeletesRef.current.delete(targetSessionId);
       }
     },
-    [draftStates, messages, sessionId, sessionUsage, sessions, startNewChat]
+    [draftStates, messages, startNewChat]
   );
 
   const handleDeleteCurrentSession = useCallback(async () => {
@@ -634,12 +641,11 @@ export function AssistantDrawer({
 
       const rollbackTurnSession = () => {
         if (receivedDone) return;
-        setSessions((prev) => {
-          if (!upsertSnapshot) return prev;
-          const snap = upsertSnapshot;
-          upsertSnapshot = null;
-          return rollbackOptimisticUpsert(prev, snap);
-        });
+        const snap = upsertSnapshot;
+        upsertSnapshot = null;
+        if (snap) {
+          setSessions((prev) => rollbackOptimisticUpsert(prev, snap));
+        }
         if (!prevSessionId) {
           setSessionId(null);
           setSessionTitle(prevSessionTitle);
@@ -657,18 +663,20 @@ export function AssistantDrawer({
             if (evt.type === 'session') {
               setSessionId(evt.sessionId);
               setSessionTitle(evt.title);
-              setSessions((prev) => {
-                const res = beginOptimisticUpsert(prev, {
-                  sessionId: evt.sessionId,
-                  title: evt.title,
-                  createdAt: evt.createdAt,
-                  updatedAt: new Date().toISOString(),
-                  expiresAt: evt.expiresAt,
-                  usage: sessionUsageRef.current,
-                });
-                if (!upsertSnapshot) upsertSnapshot = res.snapshot;
-                return res.sessions;
-              });
+              const entry: AssistantSessionSummary = {
+                sessionId: evt.sessionId,
+                title: evt.title,
+                createdAt: evt.createdAt,
+                updatedAt: new Date().toISOString(),
+                expiresAt: evt.expiresAt,
+                usage: sessionUsageRef.current,
+              };
+              if (!upsertSnapshot) {
+                const res = beginOptimisticUpsert(sessionsRef.current, entry);
+                upsertSnapshot = res.snapshot;
+                sessionsRef.current = res.sessions;
+              }
+              setSessions((prev) => beginOptimisticUpsert(prev, entry).sessions);
             } else if (evt.type === 'delta') {
               accText += evt.text;
               setStreamingText(accText);
@@ -698,19 +706,21 @@ export function AssistantDrawer({
               setStreamingTools([]);
               setStreamingSubagents([]);
               setStreamingDrafts([]);
-              setSessions((prev) => {
-                const existing = prev.find((s) => s.sessionId === evt.sessionId);
-                const res = beginOptimisticUpsert(prev, {
-                  sessionId: evt.sessionId,
-                  title: existing?.title ?? sessionTitleRef.current,
-                  createdAt: existing?.createdAt ?? evt.message.createdAt,
-                  updatedAt: evt.message.createdAt,
-                  expiresAt: existing?.expiresAt ?? new Date(Date.now() + 7 * 86400_000).toISOString(),
-                  usage: addUsageTotals(sessionUsageRef.current, evt.usage),
-                });
-                if (!upsertSnapshot) upsertSnapshot = res.snapshot;
-                return res.sessions;
-              });
+              const existing = sessionsRef.current.find((s) => s.sessionId === evt.sessionId);
+              const entry: AssistantSessionSummary = {
+                sessionId: evt.sessionId,
+                title: existing?.title ?? sessionTitleRef.current,
+                createdAt: existing?.createdAt ?? evt.message.createdAt,
+                updatedAt: evt.message.createdAt,
+                expiresAt: existing?.expiresAt ?? new Date(Date.now() + 7 * 86400_000).toISOString(),
+                usage: addUsageTotals(sessionUsageRef.current, evt.usage),
+              };
+              if (!upsertSnapshot) {
+                const res = beginOptimisticUpsert(sessionsRef.current, entry);
+                upsertSnapshot = res.snapshot;
+                sessionsRef.current = res.sessions;
+              }
+              setSessions((prev) => beginOptimisticUpsert(prev, entry).sessions);
               void refreshSessions();
             } else if (evt.type === 'error') {
               rollbackTurnSession();

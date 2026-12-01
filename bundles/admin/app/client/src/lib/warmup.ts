@@ -22,10 +22,14 @@ function defaultSessionStorage(): WarmupStorage | null {
 export interface TriggerWarmupDeps {
   storage?: WarmupStorage | null;
   fetchImpl?: (input: string, init?: RequestInit) => Promise<unknown>;
+  signal?: AbortSignal;
+  onSettled?: () => void;
 }
 
+export const WARMUP_TIMEOUT_MS = 10_000;
+
 // Fires GET /api/cc/warmup at most once per browser tab session (per catalog) on app shell mount.
-// Fire-and-forget: never blocks rendering and silently swallows any network or warehouse error.
+// Fire-and-forget: never blocks rendering and silently swallows any network, abort, or warehouse error.
 export function triggerWarehouseWarmup(catalog: string, deps: TriggerWarmupDeps = {}): boolean {
   const cleanCatalog = catalog.trim();
   if (!cleanCatalog) return false;
@@ -41,18 +45,33 @@ export function triggerWarehouseWarmup(catalog: string, deps: TriggerWarmupDeps 
   }
 
   const fetchImpl = deps.fetchImpl ?? ((url: string, init?: RequestInit) => fetch(url, init));
+  const init: RequestInit = deps.signal ? { method: 'GET', signal: deps.signal } : { method: 'GET' };
   try {
-    void Promise.resolve(fetchImpl('/api/cc/warmup', { method: 'GET' })).catch(() => {
-      // Non-blocking warm-up: silently ignore network/warehouse failures.
-    });
+    void Promise.resolve(fetchImpl('/api/cc/warmup', init))
+      .catch(() => {
+        // Non-blocking warm-up: silently ignore network/warehouse failures and AbortError.
+      })
+      .finally(() => {
+        deps.onSettled?.();
+      });
   } catch {
     // Silently ignore synchronous fetch errors.
+    deps.onSettled?.();
   }
   return true;
 }
 
 export function useWarehouseWarmup(catalog: string): void {
   useEffect(() => {
-    triggerWarehouseWarmup(catalog);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), WARMUP_TIMEOUT_MS);
+    triggerWarehouseWarmup(catalog, {
+      signal: controller.signal,
+      onSettled: () => clearTimeout(timer),
+    });
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
   }, [catalog]);
 }
