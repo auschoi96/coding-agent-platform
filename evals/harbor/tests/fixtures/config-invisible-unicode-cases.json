@@ -1,5 +1,5 @@
 {
-  "description": "Shared 32-case config-value invisible/control Unicode parity fixture for Python 3.10+ (coding_agent_config.py, draft_change.py) and TypeScript (input-edits.ts). Every code point is assigned before Unicode 13.0.",
+  "description": "Shared 34-case config-value invisible/control Unicode parity fixture for Python 3.10+ (coding_agent_config.py, draft_change.py) and TypeScript (input-edits.ts). Includes C0, DEL, full C1 (Cc U+0080-U+009F incl. U+009B CSI), LS/PS, Cf, Co, and Tag chars. Every code point is assigned before Unicode 13.0.",
   "allowed": [
     {
       "id": "plain_ascii",
@@ -82,10 +82,22 @@
       "description": "NEL"
     },
     {
+      "id": "c1_pad",
+      "value": "ab",
+      "codepoint": "U+0080",
+      "description": "C1 PAD (Cc)"
+    },
+    {
       "id": "cf_soft_hyphen",
       "value": "a­b",
       "codepoint": "U+00AD",
       "description": "Cf soft hyphen"
+    },
+    {
+      "id": "c1_csi",
+      "value": "ab",
+      "codepoint": "U+009B",
+      "description": "C1 CSI (Cc)"
     },
     {
       "id": "cf_alm",

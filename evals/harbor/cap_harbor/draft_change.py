@@ -53,14 +53,15 @@ CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029]")
 
 
 def find_forbidden_config_unicode(value: str) -> str | None:
-    """Return U+XXXX for the first forbidden control, Cf, Co, or Tag character in a config string, else None."""
+    """Return U+XXXX for the first forbidden control (Cc: C0/DEL/C1), Cf, Co, or Tag character in a config string, else None."""
     for ch in value:
         cp = ord(ch)
         if (
             cp <= 0x1F
-            or cp in (0x7F, 0x85, 0x2028, 0x2029)
+            or 0x7F <= cp <= 0x9F
+            or cp in (0x2028, 0x2029)
             or 0xE0000 <= cp <= 0xE007F
-            or unicodedata.category(ch) in ("Cf", "Co")
+            or unicodedata.category(ch) in ("Cc", "Cf", "Co")
         ):
             return f"U+{cp:04X}"
     return None
@@ -1442,19 +1443,62 @@ def _parse_set_harness_models_payload(edits_json: str) -> dict[str, Any]:
     }
 
 
-def _refuse_direct_system_ai_models(cfg: dict[str, Any]) -> None:
-    """Refuse direct `system.ai.*` models in any agent's `models.model_services` or `default_models`."""
+def _collect_direct_system_ai_entries(cfg: dict[str, Any]) -> set[tuple[str, str]]:
+    """Collect (slot, model) pairs for direct `system.ai.*` entries across agents and smart_defaults tiers."""
+    found: set[tuple[str, str]] = set()
     for entry in cfg.get("enabled_agents") or []:
         if not isinstance(entry, dict):
             continue
-        agent = entry.get("agent") or "<unknown>"
+        agent = str(entry.get("agent") or "<unknown>")
+        ec = entry.get("config")
+        if not isinstance(ec, dict):
+            continue
+        models = (ec.get("models") or {}).get("model_services")
+        if isinstance(models, list):
+            for m in models:
+                if isinstance(m, str) and m.strip().startswith("system.ai."):
+                    found.add((f"agent:{agent}:model_services", m.strip()))
+        defaults = ec.get("default_models")
+        if isinstance(defaults, dict):
+            for dk, dv in defaults.items():
+                if isinstance(dv, str) and dv.strip().startswith("system.ai."):
+                    found.add((f"agent:{agent}:default_models:{dk}", dv.strip()))
+    sd = cfg.get("smart_defaults")
+    if isinstance(sd, dict):
+        tiers = sd.get("tiers")
+        if isinstance(tiers, list):
+            for tier in tiers:
+                if not isinstance(tier, dict):
+                    continue
+                rec_agent = str(tier.get("recommended_agent") or "<unknown>")
+                rec_model = tier.get("recommended_model")
+                if isinstance(rec_model, str) and rec_model.strip().startswith("system.ai."):
+                    found.add((f"smart_defaults:{rec_agent}:recommended_model", rec_model.strip()))
+    return found
+
+
+def _refuse_direct_system_ai_models(cfg: dict[str, Any], old_cfg: dict[str, Any] | None = None) -> None:
+    """Refuse NEW direct `system.ai.*` models in `models.model_services`, `default_models`, or `smart_defaults.tiers`.
+
+    Entries already present at the same slot in `old_cfg` (for example created via `offer_system_ai_model`)
+    are preserved so unrelated edits to `coding-agent-config.json` are not blocked.
+    """
+    existing = _collect_direct_system_ai_entries(old_cfg) if isinstance(old_cfg, dict) else set()
+    for entry in cfg.get("enabled_agents") or []:
+        if not isinstance(entry, dict):
+            continue
+        agent = str(entry.get("agent") or "<unknown>")
         ec = entry.get("config")
         if not isinstance(ec, dict):
             continue
         models = (ec.get("models") or {}).get("model_services")
         if isinstance(models, list):
             for idx, m in enumerate(models):
-                if isinstance(m, str) and m.strip().startswith("system.ai."):
+                if (
+                    isinstance(m, str)
+                    and m.strip().startswith("system.ai.")
+                    and (f"agent:{agent}:model_services", m.strip()) not in existing
+                ):
                     raise ValueError(
                         f"{agent} models.model_services[{idx}] ({m!r}) uses a direct system.ai.* model, "
                         "which is refused by cap-draft-change (see change.md 'Offer a system.ai model directly': "
@@ -1463,9 +1507,32 @@ def _refuse_direct_system_ai_models(cfg: dict[str, Any]) -> None:
         defaults = ec.get("default_models")
         if isinstance(defaults, dict):
             for dk, dv in defaults.items():
-                if isinstance(dv, str) and dv.strip().startswith("system.ai."):
+                if (
+                    isinstance(dv, str)
+                    and dv.strip().startswith("system.ai.")
+                    and (f"agent:{agent}:default_models:{dk}", dv.strip()) not in existing
+                ):
                     raise ValueError(
                         f"{agent} default_models.{dk} ({dv!r}) uses a direct system.ai.* model, "
+                        "which is refused by cap-draft-change (see change.md 'Offer a system.ai model directly': "
+                        "no kill switch, no kit rate limit, every account user can call it, untested; default is no)"
+                    )
+    sd = cfg.get("smart_defaults")
+    if isinstance(sd, dict):
+        tiers = sd.get("tiers")
+        if isinstance(tiers, list):
+            for tidx, tier in enumerate(tiers):
+                if not isinstance(tier, dict):
+                    continue
+                rec_agent = str(tier.get("recommended_agent") or "<unknown>")
+                rec_model = tier.get("recommended_model")
+                if (
+                    isinstance(rec_model, str)
+                    and rec_model.strip().startswith("system.ai.")
+                    and (f"smart_defaults:{rec_agent}:recommended_model", rec_model.strip()) not in existing
+                ):
+                    raise ValueError(
+                        f"smart_defaults.tiers[{tidx}].recommended_model ({rec_model!r}) uses a direct system.ai.* model, "
                         "which is refused by cap-draft-change (see change.md 'Offer a system.ai model directly': "
                         "no kill switch, no kit rate limit, every account user can call it, untested; default is no)"
                     )
@@ -1559,7 +1626,7 @@ def _run_set_harness_models(
         if payload["default_models"] is not None:
             agent_config["default_models"] = new_default_models
 
-        _refuse_direct_system_ai_models(new_cfg)
+        _refuse_direct_system_ai_models(new_cfg, old_cfg)
 
         cac_warnings: list[str] = []
         cac_errors = rel_cac.validate_coding_agent_config(
@@ -1940,7 +2007,7 @@ def _run_edit_coding_agent_config(
         for op_entry in ops:
             _apply_coding_agent_config_op(new_cfg, op_entry)
 
-        _refuse_direct_system_ai_models(new_cfg)
+        _refuse_direct_system_ai_models(new_cfg, old_cfg)
 
         # Validate the resulting config with the MANIFEST-verified release's coding_agent_config.py.
         cac_warnings: list[str] = []

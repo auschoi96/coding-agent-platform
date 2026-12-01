@@ -3253,7 +3253,7 @@ def test_draft_change_config_invisible_unicode_32_cases() -> None:
 
     fixture_path = Path(__file__).resolve().parent / "fixtures" / "config-invisible-unicode-cases.json"
     data = json.loads(fixture_path.read_text(encoding="utf-8"))
-    assert len(data["allowed"]) + len(data["refused"]) == 32
+    assert len(data["allowed"]) + len(data["refused"]) == 34
     for case in data["allowed"]:
         assert dc_mod.find_forbidden_config_unicode(case["value"]) is None, case["id"]
     for case in data["refused"]:
@@ -3335,3 +3335,153 @@ def test_edit_coding_agent_config_refuses_invisible_unicode_and_warns_mcp_remove
     assert res["ok"] is True
     err = capsys.readouterr().err
     assert "MDM machines keep allowing this server until the package is rebuilt" in err
+
+
+def test_family_a_v5_c1_controls_validate_repo_env_warnings_and_new_only_system_ai(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Family A v5: C1 controls (U+009B), validate_repo_env/main requirements.toml warnings, and NEW-only system.ai refusal incl. smart_defaults."""
+    import importlib.util
+
+    cac_path = Path(__file__).resolve().parents[3] / "ops" / "cap_kit_ops" / "coding_agent_config.py"
+    spec = importlib.util.spec_from_file_location("_cac_v5_test", cac_path)
+    assert spec and spec.loader
+    cac_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cac_mod)
+
+    # 1. C1 control U+009B refused in both coding_agent_config and draft_change.
+    assert cac_mod.find_forbidden_unicode_char("x\u009by") == "U+009B"
+    assert draft_change.find_forbidden_config_unicode("x\u009by") == "U+009B"
+
+    # 2. validate_repo_env collects requirements.toml warnings (add + remove) and main() emits ::warning:: to stderr.
+    fake_repo = tmp_path / "repo"
+    (fake_repo / "config" / "dev").mkdir(parents=True)
+    (fake_repo / "bundles" / "core" / "resources").mkdir(parents=True)
+    (fake_repo / "policies" / "codex" / "standard").mkdir(parents=True)
+    (fake_repo / "bundles" / "core" / "resources" / "model_services.yml").write_text(
+        "resources:\n  model_services:\n    coding_default: {}\n    coding_fast: {}\n    coding_codex: {}\n    cap_assistant: {}\n",
+        encoding="utf-8",
+    )
+    (fake_repo / "config" / "dev" / "kit.yaml").write_text(
+        'catalog: "test_cat"\nterraform:\n  extra_model_services: []\n',
+        encoding="utf-8",
+    )
+    (fake_repo / "policies" / "codex" / "standard" / "requirements.toml").write_text(
+        '[mcp_servers.system-ai-removed_srv.identity]\ncommand = "ug"\n',
+        encoding="utf-8",
+    )
+    (fake_repo / "config" / "dev" / "coding-agent-config.json").write_text(
+        json.dumps({
+            "default_agent": "CODING_AGENT_CLAUDE_CODE",
+            "enabled_agents": [
+                {
+                    "agent": "CODING_AGENT_CLAUDE_CODE",
+                    "config": {
+                        "models": {"model_services": ["test_cat.cap_gateway.coding_default"]},
+                        "default_models": {"default_model": "test_cat.cap_gateway.coding_default"},
+                    },
+                },
+                {
+                    "agent": "CODING_AGENT_CODEX",
+                    "config": {
+                        "models": {"model_services": ["test_cat.cap_gateway.coding_codex"]},
+                        "default_models": {"default_model": "test_cat.cap_gateway.coding_codex"},
+                    },
+                },
+            ],
+            "mcp_servers": {"names": ["system.ai.added_srv"]},
+        }, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    repo_warnings: list[str] = []
+    errs = cac_mod.validate_repo_env(fake_repo, "dev", warnings=repo_warnings)
+    assert errs == []
+    assert any("will not get this server" in w for w in repo_warnings)
+    assert any("keep allowing this server" in w for w in repo_warnings)
+    capsys.readouterr()
+    rc = cac_mod.main(["--repo", str(fake_repo), "--env", "dev"])
+    assert rc == 0
+    err_out = capsys.readouterr().err
+    assert "::warning file=config/dev/coding-agent-config.json::" in err_out
+    assert "keep allowing this server" in err_out
+
+    # 3. NEW-only system.ai refusal: existing system.ai.* preserved across unrelated edits, NEW smart_defaults/model refused.
+    cfg_existing_sysai = {
+        "default_agent": "CODING_AGENT_CLAUDE_CODE",
+        "enabled_agents": [
+            {
+                "agent": "CODING_AGENT_CLAUDE_CODE",
+                "config": {
+                    "models": {"model_services": ["test_cat.cap_gateway.coding_default", "system.ai.databricks-claude-sonnet-5-5"]},
+                    "default_models": {"default_model": "test_cat.cap_gateway.coding_default"},
+                },
+            },
+            {
+                "agent": "CODING_AGENT_CODEX",
+                "config": {
+                    "models": {"model_services": ["test_cat.cap_gateway.coding_codex"]},
+                    "default_models": {"default_model": "test_cat.cap_gateway.coding_codex"},
+                },
+            },
+        ],
+    }
+    env_dirs = _setup_cac_env(tmp_path / "sysai", coding_agent_config=json.dumps(cfg_existing_sysai, indent=2) + "\n")
+    # Unrelated edit (toggle tracing) succeeds even though Claude already has an offered system.ai.* entry.
+    res_ok = draft_change.draft_change(
+        action="edit_coding_agent_config",
+        env=ENV,
+        change_id="keep-existing-sysai",
+        base_release=env_dirs["base_release"],
+        installed_digest=env_dirs["installed_digest"],
+        edits_json=json.dumps({
+            "ops": [{"op": "set_harness_setting", "agent": "CODING_AGENT_CLAUDE_CODE", "key": "tracing", "value": {"enabled": True}}]
+        }),
+        releases_volume=env_dirs["releases_volume"],
+        inputs_volume=env_dirs["inputs_volume"],
+        changes_volume=env_dirs["changes_volume"],
+    )
+    assert res_ok["ok"] is True
+
+    # Adding a NEW system.ai.* into smart_defaults.tiers is refused!
+    with pytest.raises(ValueError, match=r"smart_defaults\.tiers\[0\]\.recommended_model.*system\.ai"):
+        draft_change.draft_change(
+            action="edit_coding_agent_config",
+            env=ENV,
+            change_id="new-sysai-smart-defaults",
+            base_release=env_dirs["base_release"],
+            installed_digest=env_dirs["installed_digest"],
+            edits_json=json.dumps({
+                "ops": [{
+                    "op": "set_smart_defaults",
+                    "budget_id": "b-1",
+                    "tiers": [{
+                        "spending_percentage": 0.8,
+                        "recommended_agent": "CODING_AGENT_CLAUDE_CODE",
+                        "recommended_model": "system.ai.databricks-claude-sonnet-5-5",
+                    }],
+                }]
+            }),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+        )
+
+    # Copying an existing Claude system.ai.* entry into Codex is also refused!
+    with pytest.raises(ValueError, match=r"CODING_AGENT_CODEX.*system\.ai"):
+        draft_change.draft_change(
+            action="edit_coding_agent_config",
+            env=ENV,
+            change_id="copy-sysai-to-codex",
+            base_release=env_dirs["base_release"],
+            installed_digest=env_dirs["installed_digest"],
+            edits_json=json.dumps({
+                "ops": [{
+                    "op": "set_harness_models",
+                    "agent": "CODING_AGENT_CODEX",
+                    "model_services": ["test_cat.cap_gateway.coding_codex", "system.ai.databricks-claude-sonnet-5-5"],
+                }]
+            }),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+        )

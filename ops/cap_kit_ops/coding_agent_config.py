@@ -104,19 +104,21 @@ def is_cap_assistant_model(model: str) -> bool:
 
 
 def find_forbidden_unicode_char(value: str) -> str | None:
-    """Return U+XXXX for the first forbidden control, Cf, Co, or Tag character in a config string, else None.
+    """Return U+XXXX for the first forbidden control (Cc: C0/DEL/C1), Cf, Co, or Tag character in a config string, else None.
 
-    Uses stdlib `unicodedata.category` (Python 3.10-safe) so every format (Cf, including ZWNJ/ZWJ,
-    bidi overrides, and U+FFF9-FFFB), private-use (Co, all planes), and Tag (U+E0000-E007F) char is
-    refused identically to TypeScript `findForbiddenUnicodeChar`.
+    Uses stdlib `unicodedata.category` (Python 3.10-safe) so every control (Cc, including C0, DEL,
+    and full C1 U+0080-U+009F such as U+009B CSI), format (Cf, including ZWNJ/ZWJ, bidi overrides,
+    and U+FFF9-FFFB), private-use (Co, all planes), and Tag (U+E0000-E007F) char is refused
+    identically to TypeScript `findForbiddenUnicodeChar`.
     """
     for ch in value:
         cp = ord(ch)
         if (
             cp <= 0x1F
-            or cp in (0x7F, 0x85, 0x2028, 0x2029)
+            or 0x7F <= cp <= 0x9F
+            or cp in (0x2028, 0x2029)
             or 0xE0000 <= cp <= 0xE007F
-            or unicodedata.category(ch) in ("Cf", "Co")
+            or unicodedata.category(ch) in ("Cc", "Cf", "Co")
         ):
             return f"U+{cp:04X}"
     return None
@@ -805,7 +807,7 @@ def _collect_repo_skills(repo: Path) -> set[tuple[str, int]]:
     return found
 
 
-def validate_repo_env(repo: Path, env: str) -> list[str]:
+def validate_repo_env(repo: Path, env: str, *, warnings: list[str] | None = None) -> list[str]:
     """Validate `config/<env>/coding-agent-config.json` against repo files for `env`."""
     cfg_path = repo / "config" / env / "coding-agent-config.json"
     kit_path = repo / "config" / env / "kit.yaml"
@@ -851,6 +853,7 @@ def validate_repo_env(repo: Path, env: str) -> list[str]:
         codex_requirements_text=codex_req,
         available_skills=avail_skills,
         kill_switch_services=kill_switch_services,
+        warnings=warnings,
     )
 
 
@@ -873,7 +876,10 @@ def main(argv: list[str] | None = None) -> int:
 
     all_errors: list[str] = []
     for env in envs:
-        errs = validate_repo_env(repo, env)
+        env_warnings: list[str] = []
+        errs = validate_repo_env(repo, env, warnings=env_warnings)
+        for warn in env_warnings:
+            print(f"::warning file=config/{env}/coding-agent-config.json::{warn}", file=sys.stderr)
         if errs:
             for err in errs:
                 print(f"::error file=config/{env}/coding-agent-config.json::{err}", file=sys.stderr)

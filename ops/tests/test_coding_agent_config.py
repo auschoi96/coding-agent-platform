@@ -491,7 +491,7 @@ def test_config_invisible_unicode_32_cases_and_mcp_remove_mdm_warning() -> None:
 
     fixture_path = Path(__file__).resolve().parents[2] / "evals" / "harbor" / "tests" / "fixtures" / "config-invisible-unicode-cases.json"
     data = json.loads(fixture_path.read_text(encoding="utf-8"))
-    assert len(data["allowed"]) + len(data["refused"]) == 32
+    assert len(data["allowed"]) + len(data["refused"]) == 34
 
     for case in data["allowed"]:
         assert cac.find_forbidden_unicode_char(case["value"]) is None, case["id"]
