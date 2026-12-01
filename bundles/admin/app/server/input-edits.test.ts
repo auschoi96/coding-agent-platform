@@ -44,7 +44,7 @@ function parsePythonIntConstant(pySource: string, name: string): number {
 }
 
 function parsePythonStringCollection(pySource: string, name: string): string[] {
-  const assignRe = new RegExp(`^${name}\\s*=\\s*(?:frozenset\\(\\s*\\{|\\(|\\{)`, 'm');
+  const assignRe = new RegExp(`^${name}(?:\\s*:[^=]+)?\\s*=\\s*(?:frozenset\\(\\s*\\{|\\(|\\{)`, 'm');
   const match = assignRe.exec(pySource);
   if (!match) {
     throw new Error(`Python collection constant ${name} not found`);
@@ -371,6 +371,10 @@ describe('Contract parity against ops/cap_kit_ops/changes.py and evals/harbor/ca
   it('matches IMMUTABLE, BUNDLE_IMMUTABLE, ACCESS_KEYS in changes.py and caps/files/update_mask in draft_change.py byte-for-byte', () => {
     const changesPy = fs.readFileSync(CHANGES_PY_PATH, 'utf8');
     const draftChangePy = fs.readFileSync(DRAFT_CHANGE_PY_PATH, 'utf8');
+    const codingAgentConfigPy = fs.readFileSync(
+      path.resolve(REPO_ROOT, 'ops', 'cap_kit_ops', 'coding_agent_config.py'),
+      'utf8'
+    );
 
     const pyImmutable = parsePythonStringCollection(changesPy, 'IMMUTABLE');
     const pyBundleImmutable = parsePythonStringCollection(changesPy, 'BUNDLE_IMMUTABLE');
@@ -385,9 +389,9 @@ describe('Contract parity against ops/cap_kit_ops/changes.py and evals/harbor/ca
     const pyMaxDepth = parsePythonIntConstant(draftChangePy, 'MAX_PATH_DEPTH');
     const pyAllowedFiles = parsePythonStringCollection(draftChangePy, 'EDIT_INPUTS_FILES');
     const pyAllowedOps = parsePythonStringCollection(draftChangePy, 'EDIT_INPUTS_OPS');
-    const pyUpdateMaskKeys = parsePythonStringCollection(draftChangePy, 'CODING_AGENT_UPDATE_MASK_KEYS');
-    const pyDefaultModelServices = parsePythonStringCollection(draftChangePy, 'KIT_DEFAULT_MODEL_SERVICES');
-    const pyAdminOnlyServices = parsePythonStringCollection(draftChangePy, 'ADMIN_ONLY_MODEL_SERVICES');
+    const pyUpdateMaskKeys = parsePythonStringCollection(codingAgentConfigPy, 'CODING_AGENT_UPDATE_MASK_KEYS');
+    const pyDefaultModelServices = parsePythonStringCollection(codingAgentConfigPy, 'KIT_DEFAULT_MODEL_SERVICES');
+    const pyAdminOnlyServices = parsePythonStringCollection(codingAgentConfigPy, 'ADMIN_ONLY_MODEL_SERVICES');
 
     expect(MAX_EDITS_BYTES).toBe(8192);
     expect(MAX_EDITS_BYTES).toBe(pyMaxBytes);
