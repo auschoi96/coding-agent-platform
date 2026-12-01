@@ -16,6 +16,20 @@ export function kitEnv(env: NodeJS.ProcessEnv = process.env): KitEnv {
   };
 }
 
+export interface AppActionsEnv {
+  allowEvalLaunchRaw: string | undefined;
+  maxLaunchUsdRaw: string | undefined;
+  dailyUsdCapRaw: string | undefined;
+}
+
+export function appActionsEnv(env: NodeJS.ProcessEnv = process.env): AppActionsEnv {
+  return {
+    allowEvalLaunchRaw: env.CAP_ALLOW_EVAL_LAUNCH,
+    maxLaunchUsdRaw: env.CAP_MAX_LAUNCH_USD,
+    dailyUsdCapRaw: env.CAP_EVAL_DAILY_USD_CAP,
+  };
+}
+
 type Json = Record<string, unknown>;
 
 const isObj = (v: unknown): v is Json => typeof v === 'object' && v !== null && !Array.isArray(v);

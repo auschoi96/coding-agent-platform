@@ -19,6 +19,7 @@ import { registerBenchmarks } from './benchmarks';
 import { registerDraftRoutes } from './draft';
 import { DraftConfirmStore } from './assistant/draft-confirm';
 import { registerAssistantRoutes } from './assistant/routes';
+import { registerActionRoutes } from './actions/routes';
 
 const env = kitEnv();
 
@@ -117,6 +118,7 @@ createApp({
       registerBenchmarks(app, asUser, { ...env, warehouse }); // S6b: benchmark wizard
       registerDraftRoutes(app, asUser, { ...env, warehouse }, { draftConfirmStore }); // Option A + L1c: cap-draft-change
       registerAssistantRoutes(app, asUser, { ...env, warehouse }, { draftConfirmStore, spGet: get }); // M17 Phase 2: In-App Kit Assistant
+      registerActionRoutes(app, asUser, { ...env, warehouse }); // Release L: Closed App Actions Broker
     });
   },
 }).catch(console.error);

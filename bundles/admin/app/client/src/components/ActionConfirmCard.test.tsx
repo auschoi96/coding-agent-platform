@@ -1,0 +1,136 @@
+import type { ReactNode } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  APP_ACTIONS_AUDIT_NOTICE,
+  UNKNOWN_COST_WARNING,
+  type PrepareActionResponse,
+} from '../../../shared/action-types';
+
+vi.mock('@databricks/appkit-ui/react', () => {
+  const passthrough = (tag: 'div' | 'span' | 'button' | 'label') => {
+    function MockUi({
+      children,
+      variant,
+      disabled,
+      className,
+    }: {
+      children?: ReactNode;
+      variant?: string;
+      disabled?: boolean;
+      className?: string;
+      [k: string]: unknown;
+    }) {
+      const attrs = {
+        ...(variant ? { 'data-variant': variant } : {}),
+        ...(className ? { className } : {}),
+      };
+      if (tag === 'button') {
+        return (
+          <button type="button" disabled={Boolean(disabled)} {...attrs}>
+            {children}
+          </button>
+        );
+      }
+      if (tag === 'span') return <span {...attrs}>{children}</span>;
+      if (tag === 'label') return <label {...attrs}>{children}</label>;
+      return <div {...attrs}>{children}</div>;
+    }
+    return MockUi;
+  };
+  return {
+    Alert: passthrough('div'),
+    AlertDescription: passthrough('div'),
+    AlertTitle: passthrough('div'),
+    Badge: passthrough('span'),
+    Button: passthrough('button'),
+    Card: passthrough('div'),
+    CardContent: passthrough('div'),
+    CardFooter: passthrough('div'),
+    CardHeader: passthrough('div'),
+    CardTitle: passthrough('div'),
+    Checkbox: () => <input type="checkbox" />,
+    Label: passthrough('label'),
+  };
+});
+
+import { ActionConfirmCard, VisibleUnicodeText } from './ActionConfirmCard';
+
+function makePrepared(overrides: Partial<PrepareActionResponse['card']> = {}): PrepareActionResponse {
+  return {
+    confirm_token: 'tok.sig',
+    confirm_token_id: 'tok-1234',
+    expires_at: '2026-12-01T06:00:00.000Z',
+    card: {
+      action_name: 'launch_eval_run',
+      job_key: 'cap_harbor_regression',
+      target_resource: 'cap_harbor_regression:12345',
+      suite: 'evals/suites/calibrated.yaml',
+      arms: ['coding_default'],
+      attempts: 3,
+      n_concurrent: 2,
+      estimated_cost_usd: 4.5,
+      requires_unknown_cost_ack: false,
+      unknown_cost_warning: null,
+      reason: 'Verify sonnet baseline',
+      target_part: 'coding_default',
+      params_sha256: 'a'.repeat(64),
+      params_summary: 'job=cap_harbor_regression suite=evals/suites/calibrated.yaml',
+      clicked_by: 'approver@example.com',
+      audit_notice: APP_ACTIONS_AUDIT_NOTICE,
+      daily_spent_usd: 5.0,
+      daily_cap_usd: 30.0,
+      max_launch_usd: 15.0,
+      has_invisible_unicode: false,
+      expires_at: '2026-12-01T06:00:00.000Z',
+      ...overrides,
+    },
+  };
+}
+
+describe('ActionConfirmCard', () => {
+  it('renders audit notice, spend summary, and enables confirm when cost is known', () => {
+    const html = renderToStaticMarkup(<ActionConfirmCard prepared={makePrepared()} />);
+    expect(html).toContain(APP_ACTIONS_AUDIT_NOTICE);
+    expect(html).toContain('evals/suites/calibrated.yaml');
+    expect(html).toContain('$4.50');
+    expect(html).toContain('$5.00 / $30.00');
+    expect(html).not.toContain('Invisible Unicode detected');
+    expect(html).not.toContain('disabled=""');
+  });
+
+  it('renders unknown-cost warning and disables confirm until acknowledged when cost is null', () => {
+    const html = renderToStaticMarkup(
+      <ActionConfirmCard
+        prepared={makePrepared({
+          estimated_cost_usd: null,
+          requires_unknown_cost_ack: true,
+          unknown_cost_warning: UNKNOWN_COST_WARNING,
+        })}
+      />
+    );
+    expect(html).toContain(UNKNOWN_COST_WARNING);
+    expect(html).toContain('disabled=""');
+  });
+
+  it('escapes Cf/Co/Tag invisible Unicode characters visibly as red <U+XXXX> with warning badge', () => {
+    const sneaky = `ok\u200Bmid\uE000\u{E0061}end`;
+    const html = renderToStaticMarkup(
+      <ActionConfirmCard
+        prepared={makePrepared({
+          reason: sneaky,
+          has_invisible_unicode: true,
+        })}
+      />
+    );
+    expect(html).toContain('Invisible Unicode detected');
+    expect(html).toContain('data-invisible-unicode="true"');
+    expect(html).toContain('text-red-600');
+    expect(html).toContain('&lt;U+200B&gt;');
+    expect(html).toContain('&lt;U+E000&gt;');
+    expect(html).toContain('&lt;U+E0061&gt;');
+
+    const segHtml = renderToStaticMarkup(<VisibleUnicodeText text={sneaky} />);
+    expect(segHtml).toContain('&lt;U+200B&gt;');
+  });
+});
