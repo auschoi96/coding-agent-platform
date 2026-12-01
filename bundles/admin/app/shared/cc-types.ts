@@ -5,6 +5,8 @@ export interface KitEnv {
   kitFolder: string;
   target: string;
   probeAppId: string;
+  evalAppId?: string;
+  workspaceId?: string;
   workspaceUrl: string;
 }
 

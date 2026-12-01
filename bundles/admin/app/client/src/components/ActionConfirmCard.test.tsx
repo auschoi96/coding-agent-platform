@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   APP_ACTIONS_AUDIT_NOTICE,
   SPEND_COUNTING_NOTE,
-  UNKNOWN_COST_WARNING,
+  formatUnknownCostWarning,
   type PrepareActionResponse,
 } from '../../../shared/action-types';
 
@@ -105,23 +105,26 @@ describe('ActionConfirmCard', () => {
     expect(html).not.toContain('disabled=""');
   });
 
-  it('renders unknown-cost warning and disables confirm until acknowledged when cost is null', () => {
+  it('renders crisp, non-duplicated unknown-cost warning and disables confirm until acknowledged when cost is null', () => {
+    const warning = formatUnknownCostWarning(15, 30);
     const html = renderToStaticMarkup(
       <ActionConfirmCard
         prepared={makePrepared({
           estimated_cost_usd: null,
           requires_unknown_cost_ack: true,
-          unknown_cost_warning: UNKNOWN_COST_WARNING,
+          unknown_cost_warning: warning,
         })}
       />
     );
-    expect(html).toContain(UNKNOWN_COST_WARNING);
-    expect(html).toContain('cost unknown: counted as $15.00 against today&#x27;s limit');
+    expect(html).toContain(
+      'Cost unknown: counted as $15. With the daily cap that allows 2 launches per 24 hours; a launch that fails to start still counts; the real cost can be higher.'
+    );
+    expect(html).not.toContain('against today&#x27;s limit');
     expect(html).toContain('disabled=""');
   });
 
-  it('escapes Cf/Co/Tag invisible Unicode characters visibly as red <U+XXXX> with warning badge', () => {
-    const sneaky = `ok\u200Bmid\uE000\u{E0061}end`;
+  it('escapes Cf/Co/Tag invisible Unicode characters (including U+FFF9) visibly as red <U+XXXX> with warning badge', () => {
+    const sneaky = `ok\u200Bmid\uE000\u{E0061}\uFFF9end`;
     const html = renderToStaticMarkup(
       <ActionConfirmCard
         prepared={makePrepared({
@@ -136,9 +139,11 @@ describe('ActionConfirmCard', () => {
     expect(html).toContain('&lt;U+200B&gt;');
     expect(html).toContain('&lt;U+E000&gt;');
     expect(html).toContain('&lt;U+E0061&gt;');
+    expect(html).toContain('&lt;U+FFF9&gt;');
 
     const segHtml = renderToStaticMarkup(<VisibleUnicodeText text={sneaky} />);
     expect(segHtml).toContain('&lt;U+200B&gt;');
+    expect(segHtml).toContain('&lt;U+FFF9&gt;');
   });
 
   it('escapes all Default_Ignorable_Code_Point chars (CGJ U+034F, VS16 U+FE0F, U+E0100, Hangul fillers U+3164/U+FFA0) visibly in red', () => {

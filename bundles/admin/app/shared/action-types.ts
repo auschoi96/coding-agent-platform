@@ -32,8 +32,14 @@ export const SPEND_COUNTING_NOTE = "today's spend counts every launch started";
 
 export const UNKNOWN_COST_WARNING = 'Estimated cost is unknown — unpriced models are never treated as $0';
 
-export function formatUnknownCostLimitNote(maxLaunchUsd: number): string {
-  return `cost unknown: counted as $${maxLaunchUsd.toFixed(2)} against today's limit`;
+export function formatUsdCompact(usd: number): string {
+  return Number.isInteger(usd) ? `$${usd}` : `$${usd.toFixed(2)}`;
+}
+
+export function formatUnknownCostWarning(maxLaunchUsd: number, dailyUsdCap: number): string {
+  const launches = Math.floor(dailyUsdCap / maxLaunchUsd);
+  const unit = launches === 1 ? 'launch' : 'launches';
+  return `Cost unknown: counted as ${formatUsdCompact(maxLaunchUsd)}. With the daily cap that allows ${launches} ${unit} per 24 hours; a launch that fails to start still counts; the real cost can be higher.`;
 }
 
 export interface EvalArmSpec {

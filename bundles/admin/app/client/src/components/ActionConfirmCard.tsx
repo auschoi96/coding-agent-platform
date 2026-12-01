@@ -17,8 +17,7 @@ import { AlertTriangle, CheckCircle2, Play, ShieldAlert } from 'lucide-react';
 import {
   APP_ACTIONS_AUDIT_NOTICE,
   SPEND_COUNTING_NOTE,
-  UNKNOWN_COST_WARNING,
-  formatUnknownCostLimitNote,
+  formatUnknownCostWarning,
   hasInvisibleUnicode,
   segmentInvisibleUnicode,
   type ConfirmActionResponse,
@@ -131,9 +130,7 @@ export function ActionConfirmCard({ prepared, onConfirmed, onCancel }: ActionCon
           <div>
             <span className="text-muted-foreground">Estimated cost:</span>{' '}
             {card.estimated_cost_usd === null ? (
-              <span className="font-medium text-amber-600">
-                unknown ({formatUnknownCostLimitNote(card.max_launch_usd)})
-              </span>
+              <span className="font-medium text-amber-600">unknown</span>
             ) : (
               <span>${card.estimated_cost_usd.toFixed(2)}</span>
             )}
@@ -172,9 +169,7 @@ export function ActionConfirmCard({ prepared, onConfirmed, onCancel }: ActionCon
             <AlertTriangle className="h-4 w-4" />
             <AlertTitle>Unknown cost</AlertTitle>
             <AlertDescription className="space-y-2">
-              <p>
-                {card.unknown_cost_warning ?? UNKNOWN_COST_WARNING} ({formatUnknownCostLimitNote(card.max_launch_usd)}).
-              </p>
+              <p>{card.unknown_cost_warning ?? formatUnknownCostWarning(card.max_launch_usd, card.daily_cap_usd)}</p>
               <div className="flex items-center gap-2 pt-1">
                 <Checkbox
                   id="ack-unknown-cost"

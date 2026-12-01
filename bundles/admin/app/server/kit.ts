@@ -12,6 +12,8 @@ export function kitEnv(env: NodeJS.ProcessEnv = process.env): KitEnv {
     kitFolder: env.CAP_KIT_FOLDER ?? '',
     target: env.CAP_BUNDLE_TARGET ?? 'dev',
     probeAppId: env.CAP_PROBE_APP_ID ?? '',
+    evalAppId: env.CAP_EVAL_APP_ID ?? '',
+    workspaceId: (env.CAP_WORKSPACE_ID ?? env.DATABRICKS_WORKSPACE_ID ?? '').trim() || undefined,
     workspaceUrl: host && !host.startsWith('http') ? `https://${host}` : host,
   };
 }

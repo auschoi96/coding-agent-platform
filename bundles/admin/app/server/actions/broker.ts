@@ -14,6 +14,7 @@
 // 9. Audit rows store structured fields ONLY in `params_summary` (never free-text `reason`/`target_part`) and fixed enum `error_code`.
 
 import { createHash, randomUUID } from 'node:crypto';
+import path from 'node:path';
 import {
   ALLOWED_APP_ACTIONS,
   ALLOWED_EVAL_JOB_KEYS,
@@ -27,7 +28,7 @@ import {
   MAX_SUITE_PATH_CHARS,
   SPEND_COUNTING_NOTE,
   UNKNOWN_COST_WARNING,
-  formatUnknownCostLimitNote,
+  formatUnknownCostWarning,
   hasAsciiControlChars,
   hasInvisibleUnicode,
   type ActionConfirmCardData,
@@ -41,6 +42,7 @@ import {
   type PrepareActionResponse,
   type ReasoningEffort,
 } from '../../shared/action-types';
+import { lookupPrice } from '../assistant/runtime';
 import { loadPricesAsUser } from '../benchmarks';
 import { PLAIN_CATALOG_RE, classifyDatabricksError, type ApiCall, type SqlRunner } from '../install-record';
 import { errorMessage, summarizeService, type AppActionsEnv, type KitEnv } from '../kit';
@@ -189,12 +191,15 @@ function rejectForbiddenKeys(obj: Json, label: string): void {
   }
 }
 
+const SUITE_ROOTS = ['evals/harbor/suites/', 'evals/kit-tests/suites/'] as const;
+const OWN_SUITE_RE = /^evals\/harbor\/envs\/[a-z][a-z0-9-]{0,39}\/suites\/[a-z0-9][a-z0-9_-]*\.yaml$/;
+
 export function validateSuitePath(raw: unknown): string {
   if (typeof raw !== 'string') {
     throw new ActionRefused(
       'suite must be a string',
       400,
-      'Provide a relative path under suites/ ending in .yaml (e.g. suites/calibrated.yaml).'
+      'Provide a relative path under suites/ or envs/<env>/suites/ ending in .yaml (e.g. suites/calibrated.yaml).'
     );
   }
   if (raw !== raw.trim() || raw.length === 0) {
@@ -205,11 +210,7 @@ export function validateSuitePath(raw: unknown): string {
     );
   }
   if (raw.length > MAX_SUITE_PATH_CHARS) {
-    throw new ActionRefused(
-      `suite must be at most ${MAX_SUITE_PATH_CHARS} characters`,
-      400,
-      'Shorten the suite path under suites/.'
-    );
+    throw new ActionRefused(`suite must be at most ${MAX_SUITE_PATH_CHARS} characters`, 400, 'Shorten the suite path.');
   }
   if (hasAsciiControlChars(raw) || hasInvisibleUnicode(raw)) {
     throw new ActionRefused(
@@ -218,25 +219,31 @@ export function validateSuitePath(raw: unknown): string {
       'Use only plain ASCII path characters [A-Za-z0-9._/-].'
     );
   }
-  if (raw.startsWith('/') || raw.includes('\\') || raw.includes('..') || raw.includes('./') || raw.includes('//')) {
+  if (raw.includes(':') || raw.startsWith('/') || raw.includes('\\') || !SUITE_CHARS_RE.test(raw)) {
     throw new ActionRefused(
-      'suite must be a shortest relative path under suites/ (no leading /, backslashes, .., ./, or //)',
+      'suite must be a relative path from evals/harbor with no scheme or backslashes',
       400,
       'Provide a clean relative path like suites/calibrated.yaml.'
     );
   }
-  if (!SUITE_CHARS_RE.test(raw)) {
+  const resolved = path.posix.normalize(path.posix.join('evals/harbor', raw));
+  const plain = path.posix.relative('evals/harbor', resolved);
+  if (raw !== plain) {
     throw new ActionRefused(
-      'suite contains invalid characters (allowed: [A-Za-z0-9._/-])',
+      `suite must be a shortest relative path from evals/harbor (write ${JSON.stringify(plain)})`,
       400,
       'Provide a clean relative path like suites/calibrated.yaml.'
     );
   }
-  if (!raw.startsWith('suites/') || !raw.endsWith('.yaml') || raw.length <= 'suites/.yaml'.length) {
+  const release =
+    SUITE_ROOTS.some((root) => resolved.startsWith(root)) &&
+    resolved.endsWith('.yaml') &&
+    !resolved.endsWith('.profile.yaml');
+  if (!release && !OWN_SUITE_RE.test(resolved)) {
     throw new ActionRefused(
-      'suite must be a relative path under suites/ ending in .yaml (relative to evals/harbor)',
+      `suite resolves to ${resolved}, which is neither a release suite nor envs/<env>/suites/<name>.yaml`,
       400,
-      'Provide a suite path such as suites/calibrated.yaml.'
+      'Provide a release suite (suites/*.yaml) or own-work suite (envs/<env>/suites/<name>.yaml).'
     );
   }
   return raw;
@@ -650,8 +657,15 @@ export function buildParamsSummary(
   };
 }
 
+const GLOB_CHAR_RE = /[*?[\]]/;
+
 export function countSuiteTasksFromYaml(yamlText: string): number | null {
   const lines = yamlText.split(/\r?\n/);
+  let inDatasets = false;
+  let datasetsIndent = -1;
+  let datasetItemCount = 0;
+  let datasetItemHasTaskNames = false;
+
   let inTaskNames = false;
   let taskNamesIndent = -1;
   let taskNamesCount = 0;
@@ -665,19 +679,42 @@ export function countSuiteTasksFromYaml(yamlText: string): number | null {
     if (!trimmed || trimmed.startsWith('#')) continue;
     const indent = rawLine.length - rawLine.trimStart().length;
 
+    if (inTaskNames && indent <= taskNamesIndent) {
+      inTaskNames = false;
+    }
+    if (inTasks && indent <= tasksIndent) {
+      inTasks = false;
+    }
+    if (inDatasets && indent <= datasetsIndent) {
+      if (datasetItemCount > 0 && !datasetItemHasTaskNames) return null;
+      inDatasets = false;
+    }
+
+    if (/^datasets\s*:\s*$/.test(trimmed)) {
+      inDatasets = true;
+      datasetsIndent = indent;
+      datasetItemCount = 0;
+      datasetItemHasTaskNames = false;
+      continue;
+    }
+
+    if (inDatasets && !inTaskNames && indent > datasetsIndent && trimmed.startsWith('- ')) {
+      if (datasetItemCount > 0 && !datasetItemHasTaskNames) return null;
+      datasetItemCount += 1;
+      datasetItemHasTaskNames = false;
+    }
+
     if (/^task_names\s*:\s*$/.test(trimmed)) {
       inTaskNames = true;
       taskNamesIndent = indent;
       continue;
     }
-    if (inTaskNames) {
-      if (indent > taskNamesIndent && trimmed.startsWith('- ')) {
-        taskNamesCount += 1;
-        continue;
-      }
-      if (indent <= taskNamesIndent) {
-        inTaskNames = false;
-      }
+    if (inTaskNames && indent > taskNamesIndent && trimmed.startsWith('- ')) {
+      const itemVal = trimmed.slice(2).trim();
+      if (!itemVal || GLOB_CHAR_RE.test(itemVal)) return null;
+      datasetItemHasTaskNames = true;
+      taskNamesCount += 1;
+      continue;
     }
 
     if (/^tasks\s*:\s*$/.test(trimmed)) {
@@ -685,20 +722,20 @@ export function countSuiteTasksFromYaml(yamlText: string): number | null {
       tasksIndent = indent;
       continue;
     }
-    if (inTasks) {
-      if (indent > tasksIndent && /^-\s+path\s*:/.test(trimmed)) {
-        tasksCount += 1;
-        continue;
-      }
-      if (indent <= tasksIndent) {
-        inTasks = false;
-      }
+    if (inTasks && indent > tasksIndent && /^-\s+path\s*:/.test(trimmed)) {
+      const pathVal = trimmed.replace(/^-\s+path\s*:\s*/, '').trim();
+      if (!pathVal || GLOB_CHAR_RE.test(pathVal)) return null;
+      tasksCount += 1;
+      continue;
     }
   }
 
-  if (taskNamesCount > 0) return taskNamesCount;
-  if (tasksCount > 0) return tasksCount;
-  return null;
+  if (inDatasets && datasetItemCount > 0 && !datasetItemHasTaskNames) {
+    return null;
+  }
+
+  const total = taskNamesCount + tasksCount;
+  return total > 0 ? total : null;
 }
 
 export interface ActionBrokerDeps {
@@ -739,6 +776,9 @@ function classifyActionsSqlError(e: unknown, action: 'read' | 'write'): ActionRe
   );
 }
 
+const SP_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const TARGET_ENV_RE = /^[a-z][a-z0-9-]{0,39}$/;
+
 async function resolveCurrentUserObo(oboRunSql: SqlRunner): Promise<string> {
   let rows: string[][];
   try {
@@ -758,76 +798,80 @@ async function resolveCurrentUserObo(oboRunSql: SqlRunner): Promise<string> {
   if (!user) {
     throw new ActionRefused('Signed-in user identity is empty', 401, 'Sign in again and retry.');
   }
+  if (SP_UUID_RE.test(user)) {
+    throw new ActionRefused(
+      'Service principals cannot launch evals from the app; sign in as a human user.',
+      403,
+      'Sign in to the app as a human Databricks user who is a member of the approvers group.'
+    );
+  }
   return user;
 }
 
-function escapeRegExp(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-async function verifyApproverScimIfAvailable(
-  spApiCall: ApiCall,
-  user: string,
-  targetEnv: string,
-  workspaceId?: string
+// Known trade-off (Co-Owner decision 2026-12-01): `cap-approvers-<workspaceId>-<targetEnv>` is an
+// account group invisible to workspace SCIM, so we check membership via OBO `is_account_group_member(:group)`.
+// `is_account_group_member` counts nested group membership; for eval launches this is acceptable because
+// the per-launch and 24h daily spend caps bound spend and the audit row records the signed-in user.
+// Approve and apply remain direct-only, enforced by `cap-ci`.
+async function verifyApproverObo(
+  oboRunSql: SqlRunner,
+  workspaceId: string | undefined,
+  targetEnv: string
 ): Promise<void> {
-  const wsId =
-    workspaceId && /^[0-9]+$/.test(workspaceId)
-      ? workspaceId
-      : process.env.DATABRICKS_WORKSPACE_ID && /^[0-9]+$/.test(process.env.DATABRICKS_WORKSPACE_ID)
-        ? process.env.DATABRICKS_WORKSPACE_ID
-        : undefined;
-
-  const exactName = wsId ? `cap-approvers-${wsId}-${targetEnv}` : null;
-  const filter = exactName ? `displayName eq "${exactName}"` : `displayName sw "cap-approvers-"`;
-
-  let res: unknown;
-  try {
-    res = await spApiCall('GET', '/api/2.0/preview/scim/v2/Groups', {
-      filter,
-      attributes: 'displayName,members',
-      count: '50',
-    });
-  } catch {
-    // If SCIM is unavailable in this environment, UC's MODIFY grant on app_actions_v1 still enforces approver membership.
-    return;
-  }
-  if (!isObj(res) || !Array.isArray(res.Resources)) return;
-
-  const exactPattern = exactName
-    ? new RegExp(`^${escapeRegExp(exactName)}$`)
-    : new RegExp(`^cap-approvers-[0-9]+-${escapeRegExp(targetEnv)}$`);
-  const matching = res.Resources.filter(
-    (g): g is Json => isObj(g) && typeof g.displayName === 'string' && exactPattern.test(g.displayName)
-  );
-  if (matching.length === 0) return;
-  if (matching.length > 1) {
+  const wsId = workspaceId?.trim() ?? '';
+  if (!wsId || !/^[0-9]+$/.test(wsId)) {
     throw new ActionRefused(
-      `Ambiguous approvers groups (${matching.length} matching cap-approvers-*-${targetEnv} groups found)`,
-      403,
-      'Set DATABRICKS_WORKSPACE_ID or ensure only one approvers group matches this workspace and environment.'
+      "The approver check couldn't run (workspace ID is missing or invalid).",
+      503,
+      'Ensure DATABRICKS_WORKSPACE_ID is configured in the app environment.'
     );
   }
-
-  const group = matching[0];
-  if (!Array.isArray(group.members)) return;
-  const lower = user.toLowerCase();
-  const isMember = group.members.some((m) => {
-    if (!isObj(m)) return false;
-    const disp = typeof m.display === 'string' ? m.display.toLowerCase() : '';
-    const uname = typeof m.userName === 'string' ? m.userName.toLowerCase() : '';
-    return disp === lower || uname === lower;
-  });
-  if (!isMember) {
+  const envName = targetEnv.trim();
+  if (!envName || !TARGET_ENV_RE.test(envName)) {
     throw new ActionRefused(
-      `User ${user} is not a direct member of ${String(group.displayName)}`,
+      "The approver check couldn't run (target environment is missing or invalid).",
+      503,
+      'Ensure CAP_BUNDLE_TARGET is configured in the app environment.'
+    );
+  }
+  const groupName = `cap-approvers-${wsId}-${envName}`;
+  let rows: string[][];
+  try {
+    rows = await oboRunSql('SELECT is_account_group_member(:group) AS is_member', { group: groupName });
+  } catch (e) {
+    throw new ActionRefused(
+      `The approver check couldn't run (${errorMessage(e)}).`,
+      503,
+      'Verify the SQL warehouse is running and retry.'
+    );
+  }
+  const raw: unknown = rows[0]?.[0];
+  if (rows.length === 0 || raw === null || raw === undefined || (typeof raw === 'string' && raw.trim() === '')) {
+    throw new ActionRefused(
+      "The approver check couldn't run (empty or NULL result).",
+      503,
+      'Verify the SQL warehouse is running and retry.'
+    );
+  }
+  const normalized = typeof raw === 'boolean' ? raw : typeof raw === 'string' ? raw.trim().toLowerCase() : null;
+  const isMember = normalized === true || normalized === 'true';
+  if (!isMember) {
+    if (normalized !== false && normalized !== 'false') {
+      throw new ActionRefused(
+        `The approver check couldn't run (unexpected non-boolean result ${JSON.stringify(raw)}).`,
+        503,
+        'Verify the SQL warehouse is running and retry.'
+      );
+    }
+    throw new ActionRefused(
+      'You are not a member of the approvers group for this environment.',
       403,
-      `Ask a workspace admin to add ${user} directly to ${String(group.displayName)}.`
+      `Ask a workspace admin to add your account to ${groupName}.`
     );
   }
 }
 
-function verifyJobIdentity(jobObj: unknown, jobKey: EvalJobKey, jobId: string): void {
+function verifyJobIdentity(jobObj: unknown, jobKey: EvalJobKey, jobId: string, evalAppId: string): void {
   const expectedName = EXPECTED_JOB_NAMES[jobKey];
   if (!isObj(jobObj) || !isObj(jobObj.settings)) {
     throw new ActionRefused(
@@ -844,18 +888,26 @@ function verifyJobIdentity(jobObj: unknown, jobKey: EvalJobKey, jobId: string): 
       'Redeploy cap-evals so the job name matches the allowlisted kit job.'
     );
   }
+  const pinnedEvalSp = evalAppId.trim();
+  if (!pinnedEvalSp) {
+    throw new ActionRefused(
+      `CAP_EVAL_APP_ID is unset; cannot verify run_as identity for ${jobKey} (job ${jobId})`,
+      409,
+      'Redeploy cap-admin with eval_application_id configured.'
+    );
+  }
   const runAs = isObj(jobObj.settings.run_as) ? jobObj.settings.run_as : null;
   const runAsSp = runAs ? strOrNull(runAs.service_principal_name) : null;
-  if (!runAsSp || !runAsSp.trim() || runAsSp.includes('@')) {
+  if (!runAsSp || runAsSp !== pinnedEvalSp) {
     throw new ActionRefused(
-      `Job identity mismatch for ${jobKey} (job ${jobId}): expected service_principal_name run_as identity`,
+      `Job identity mismatch for ${jobKey} (job ${jobId}): expected run_as service_principal_name ${pinnedEvalSp}, got ${JSON.stringify(runAsSp)}`,
       409,
       'Ensure the eval job runs as the kit eval service principal.'
     );
   }
 }
 
-async function lookupAndVerifyEvalJobSp(spApiCall: ApiCall, jobKey: EvalJobKey): Promise<string> {
+async function lookupAndVerifyEvalJobSp(spApiCall: ApiCall, jobKey: EvalJobKey, evalAppId: string): Promise<string> {
   const expectedName = EXPECTED_JOB_NAMES[jobKey];
   let listRes: unknown;
   try {
@@ -887,11 +939,16 @@ async function lookupAndVerifyEvalJobSp(spApiCall: ApiCall, jobKey: EvalJobKey):
   if (!jobId) {
     throw new ActionRefused(`Job ${expectedName} returned no job_id`, 502, 'Retry in a few seconds.');
   }
-  await verifyJobByIdSp(spApiCall, jobKey, jobId);
+  await verifyJobByIdSp(spApiCall, jobKey, jobId, evalAppId);
   return jobId;
 }
 
-async function verifyJobByIdSp(spApiCall: ApiCall, jobKey: EvalJobKey, jobId: string): Promise<void> {
+async function verifyJobByIdSp(
+  spApiCall: ApiCall,
+  jobKey: EvalJobKey,
+  jobId: string,
+  evalAppId: string
+): Promise<void> {
   let jobGet: unknown;
   try {
     jobGet = await spApiCall('GET', '/api/2.2/jobs/get', { job_id: jobId });
@@ -902,7 +959,7 @@ async function verifyJobByIdSp(spApiCall: ApiCall, jobKey: EvalJobKey, jobId: st
       'Verify cap-evals job exists and retry.'
     );
   }
-  verifyJobIdentity(jobGet, jobKey, jobId);
+  verifyJobIdentity(jobGet, jobKey, jobId, evalAppId);
 }
 
 async function resolveModelDestinationSp(
@@ -1025,7 +1082,7 @@ async function estimateEvalCostServerSide(opts: {
         'Cost unknown (suite task count or model destination unavailable; docs/evidence/m15-calibration.md)',
     };
   }
-  const currentPrice = priceResult.prices[currentDest];
+  const currentPrice = lookupPrice([currentDest], priceResult.prices);
   if (!currentPrice) {
     return {
       estimatedCostUsd: null,
@@ -1038,13 +1095,14 @@ async function estimateEvalCostServerSide(opts: {
 
   let totalUsd = costForEntry(currentPrice) * taskCount * params.attempts;
   if (candidateArm) {
-    if (!candidateDest || !priceResult.prices[candidateDest]) {
+    const candidatePrice = candidateDest ? lookupPrice([candidateDest], priceResult.prices) : null;
+    if (!candidatePrice) {
       return {
         estimatedCostUsd: null,
         costBasisNote: `Cost unknown (candidate ${candidateDest ?? 'model'} missing from prices.yaml; docs/evidence/m15-calibration.md)`,
       };
     }
-    totalUsd += costForEntry(priceResult.prices[candidateDest]) * taskCount * params.attempts;
+    totalUsd += costForEntry(candidatePrice) * taskCount * params.attempts;
   }
 
   const rounded = Math.round(totalUsd * 100) / 100;
@@ -1090,7 +1148,7 @@ export async function queryDailySpendUsdObo(
   maxLaunchUsd: number
 ): Promise<number> {
   const sql = [
-    'SELECT COALESCE(SUM(COALESCE(estimated_cost_usd, CAST(:max_launch_usd AS DOUBLE))), 0) AS daily_spent_usd',
+    'SELECT COALESCE(SUM(GREATEST(COALESCE(estimated_cost_usd, CAST(:max_launch_usd AS DOUBLE)), 0)), 0) AS daily_spent_usd',
     'FROM IDENTIFIER(:tbl)',
     'WHERE clicked_at >= current_timestamp() - INTERVAL 24 HOURS',
     "  AND status = 'started'",
@@ -1191,7 +1249,8 @@ function checkSpendCeilings(
 
 export function createActionBroker(deps: ActionBrokerDeps) {
   const { env, actionsEnv, confirmStore, spApiCall } = deps;
-  const inFlightJobs = new Set<EvalJobKey>();
+  const evalAppId = env.evalAppId ?? '';
+  let confirmInFlight = false;
 
   async function getStatus(oboRunSql: SqlRunner): Promise<AppActionsStatusResponse> {
     await resolveCurrentUserObo(oboRunSql);
@@ -1245,7 +1304,7 @@ export function createActionBroker(deps: ActionBrokerDeps) {
     const { action_name, params } = validatePrepareRequest(body, env.catalog);
     const guardrails = parseGuardrailsOrThrow(actionsEnv(), env.target);
     const clickedBy = await resolveCurrentUserObo(oboRunSql);
-    await verifyApproverScimIfAvailable(spApiCall, clickedBy, env.target, env.workspaceId);
+    await verifyApproverObo(oboRunSql, env.workspaceId, env.target);
 
     const { estimatedCostUsd, costBasisNote } = await estimateEvalCostServerSide({
       env,
@@ -1258,7 +1317,7 @@ export function createActionBroker(deps: ActionBrokerDeps) {
     const dailySpentUsd = await queryDailySpendUsdObo(oboRunSql, table, guardrails.maxLaunchUsd);
     checkSpendCeilings(estimatedCostUsd, guardrails.maxLaunchUsd, dailySpentUsd, guardrails.dailyUsdCap);
 
-    const jobId = await lookupAndVerifyEvalJobSp(spApiCall, params.job_key);
+    const jobId = await lookupAndVerifyEvalJobSp(spApiCall, params.job_key, evalAppId);
     await ensureNoActiveRunSp(spApiCall, jobId, params.job_key);
 
     const targetResource = `${params.job_key}:${jobId}`;
@@ -1290,9 +1349,7 @@ export function createActionBroker(deps: ActionBrokerDeps) {
       spend_counting_note: SPEND_COUNTING_NOTE,
       requires_unknown_cost_ack: estimatedCostUsd === null,
       unknown_cost_warning:
-        estimatedCostUsd === null
-          ? `${UNKNOWN_COST_WARNING} (${formatUnknownCostLimitNote(guardrails.maxLaunchUsd)})`
-          : null,
+        estimatedCostUsd === null ? formatUnknownCostWarning(guardrails.maxLaunchUsd, guardrails.dailyUsdCap) : null,
       reason: params.reason ?? null,
       target_part: params.target_part ?? null,
       params_sha256: paramsSha256,
@@ -1322,7 +1379,7 @@ export function createActionBroker(deps: ActionBrokerDeps) {
 
     const guardrails = parseGuardrailsOrThrow(actionsEnv(), env.target);
     const clickedBy = await resolveCurrentUserObo(oboRunSql);
-    await verifyApproverScimIfAvailable(spApiCall, clickedBy, env.target, env.workspaceId);
+    await verifyApproverObo(oboRunSql, env.workspaceId, env.target);
 
     const verified = confirmStore.consume(body.confirm_token, clickedBy);
     if (!verified.ok) {
@@ -1338,21 +1395,21 @@ export function createActionBroker(deps: ActionBrokerDeps) {
       );
     }
 
-    if (inFlightJobs.has(payload.job_key)) {
+    if (confirmInFlight) {
       throw new ActionRefused(
-        `Another launch confirmation is already in progress for ${payload.job_key}`,
+        'Another eval launch confirmation is already in progress',
         409,
         'Wait for the in-progress launch to finish before confirming another.'
       );
     }
-    inFlightJobs.add(payload.job_key);
+    confirmInFlight = true;
 
     try {
       const table = tableName(env.catalog);
       const dailySpentUsd = await queryDailySpendUsdObo(oboRunSql, table, guardrails.maxLaunchUsd);
       checkSpendCeilings(payload.estimated_cost_usd, guardrails.maxLaunchUsd, dailySpentUsd, guardrails.dailyUsdCap);
 
-      await verifyJobByIdSp(spApiCall, payload.job_key, payload.job_id);
+      await verifyJobByIdSp(spApiCall, payload.job_key, payload.job_id, evalAppId);
       await ensureNoActiveRunSp(spApiCall, payload.job_id, payload.job_key);
 
       const actionId = randomUUID();
@@ -1485,7 +1542,7 @@ export function createActionBroker(deps: ActionBrokerDeps) {
         ...(auditWarning ? { audit_warning: auditWarning } : {}),
       };
     } finally {
-      inFlightJobs.delete(payload.job_key);
+      confirmInFlight = false;
     }
   }
 

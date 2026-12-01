@@ -67,6 +67,8 @@ describe('app_actions_v1 SQL schema contract', () => {
         kitFolder: '/Workspace/kit',
         target: 'dev',
         probeAppId: 'probe-1',
+        evalAppId: '11111111-2222-3333-4444-555555555555',
+        workspaceId: '123',
         workspaceUrl: 'https://example.databricks.com',
         warehouse: 'wh-1',
       },
@@ -104,6 +106,19 @@ describe('app_actions_v1 SQL schema contract', () => {
             ).toString('base64'),
           });
         }
+        if (p === '/api/2.0/preview/scim/v2/Users') {
+          return Promise.resolve({ Resources: [{ id: '1001', userName: 'approver@example.com' }] });
+        }
+        if (p === '/api/2.0/preview/scim/v2/Groups') {
+          return Promise.resolve({
+            Resources: [
+              {
+                displayName: 'cap-approvers-123-dev',
+                members: [{ value: '1001', $ref: 'Users/1001', display: 'approver@example.com' }],
+              },
+            ],
+          });
+        }
         if (p.includes('runs/list')) return Promise.resolve({ runs: [] });
         if (p.includes('run-now')) return Promise.resolve({ run_id: 999 });
         return Promise.resolve({ Resources: [] });
@@ -113,6 +128,7 @@ describe('app_actions_v1 SQL schema contract', () => {
     const oboSql = (sql: string) => {
       capturedSql.push(sql);
       if (/current_user/i.test(sql)) return Promise.resolve([['approver@example.com']]);
+      if (/is_account_group_member/i.test(sql)) return Promise.resolve([['true']]);
       if (/FROM/i.test(sql)) return Promise.resolve([['0']]);
       return Promise.resolve([]);
     };
