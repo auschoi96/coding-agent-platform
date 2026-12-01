@@ -21,6 +21,7 @@ import { registerViewerReadiness } from './viewer-readiness';
 import { DraftConfirmStore } from './assistant/draft-confirm';
 import { registerAssistantRoutes } from './assistant/routes';
 import { registerGettingStarted } from './getting-started';
+import { registerPartsRoutes } from './parts';
 
 const env = kitEnv();
 
@@ -121,6 +122,7 @@ createApp({
       registerViewerReadiness(app, asUser, { ...env, warehouse }, { spApiCall: (_m, path, query) => get(path, query) }); // Ext 3: read-only viewer readiness check
       registerAssistantRoutes(app, asUser, { ...env, warehouse }, { draftConfirmStore, spGet: get }); // M17 Phase 2: In-App Kit Assistant
       registerGettingStarted(app, asUser, { ...env, warehouse }); // M2: First-Time Experience checklist
+      registerPartsRoutes(app, asUser, { ...env, warehouse }, { spApiCall: (_m, path, query) => get(path, query) }); // Item 9: Parts & access
     });
   },
 }).catch(console.error);

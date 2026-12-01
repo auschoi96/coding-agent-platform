@@ -7,7 +7,13 @@ export interface AssistantPageContext {
   runId?: string | null;
 }
 
-export type AssistantDraftAction = 'adopt' | 'promote_baseline' | 'edit_inputs' | 'set_harness_models';
+export type AssistantDraftAction =
+  | 'adopt'
+  | 'promote_baseline'
+  | 'edit_inputs'
+  | 'set_harness_models'
+  | 'add_model_service'
+  | 'rollback_part';
 
 export type InputEditOpName = 'set' | 'delete' | 'add_unique' | 'remove';
 
@@ -32,6 +38,8 @@ export interface PendingDraftProposal {
   params: Record<string, unknown>;
   diffLines?: InputEditDiffLine[];
   kitYamlHasComments?: boolean;
+  warnings?: string[];
+  hasInvisibleUnicode?: boolean;
   installedDigest?: string;
   baseRelease?: string;
   expiresAt: string;

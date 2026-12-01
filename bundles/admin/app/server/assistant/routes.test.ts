@@ -1037,6 +1037,7 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
           return Promise.resolve([[JSON.stringify({ killed_model_services: ['coding_codex'] })]]);
         }
         if (stmt.includes('/coding-agent-config.json')) {
+          const isHist = stmt.includes('/cccc');
           return Promise.resolve([
             [
               JSON.stringify({
@@ -1050,9 +1051,13 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
                     },
                   },
                 ],
+                ...(isHist ? { mcp_servers: ['system.ai.databricks_docs'] } : {}),
               }),
             ],
           ]);
+        }
+        if (params?.tbl?.includes('change_approvals_v1') && params?.digest) {
+          return Promise.resolve([['1']]);
         }
         return Promise.resolve([]);
       },
@@ -1107,6 +1112,22 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
         modelServices: ['cap_cat.cap_gateway.coding_default', 'cap_cat.cap_gateway.coding_fast'],
         defaultModels: { default_model: 'cap_cat.cap_gateway.coding_fast' },
         note: 'Enable fast model',
+      },
+      propose_draft_add_model_service: {
+        changeId: 'add-svc-sonnet-next',
+        serviceName: 'coding_sonnet_next',
+        primaryModel: 'system.ai.databricks-claude-sonnet-4-6',
+        fallbackModel: 'system.ai.databricks-claude-sonnet-4-5',
+        addToExtraModelServices: true,
+        addToClaudeModels: true,
+        addToCodexModels: false,
+        note: 'Add candidate model service',
+      },
+      propose_draft_rollback_part: {
+        changeId: 'rollback-mcp-1',
+        targetDigest: 'c'.repeat(64),
+        partKind: 'mcp_servers',
+        note: 'Roll back MCP list',
       },
     };
 

@@ -1,0 +1,975 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import type { Application, Request, Response } from 'express';
+import { describe, expect, it, vi } from 'vitest';
+
+import { DraftConfirmStore } from './assistant/draft-confirm';
+import { createAssistantTools, type ProposeDraftInput } from './assistant/tools';
+import {
+  prepareAddModelServiceDraft,
+  prepareRollbackPartDraft,
+  registerDraftRoutes,
+  validateAdoptInput,
+} from './draft';
+import type { ApiCall, SqlRunner } from './install-record';
+import {
+  BASE_REPO_MODEL_SERVICES,
+  extractYamlServiceRouting,
+  parseTaskTomlCoversMetadata,
+  registerPartsRoutes,
+} from './parts';
+import { parsePlainKitYaml } from './input-edits';
+import {
+  RULE_204_FALLBACK_WARNING,
+  UPGRADE_NOT_FINISHED_NOTE,
+  buildAddModelServiceOperations,
+  escapeVisibleUnicode,
+  type PartsCoverageResponse,
+  type PartsHistoryResponse,
+  type PartsOverviewResponse,
+} from '../shared/parts-types';
+import { buildAddModelServiceQuickPreviewPayload } from '../client/src/lib/quick-edit-payloads';
+
+const REPO_ROOT = path.resolve(__dirname, '../../../..');
+
+const ENV = {
+  catalog: 'cap_cat',
+  kitFolder: '/Workspace/kit',
+  target: 'prod',
+  probeAppId: 'probe-app-1',
+  workspaceUrl: 'https://workspace.example.invalid',
+  warehouse: 'wh-1',
+};
+
+const RELEASE_SHA = 'a'.repeat(64);
+const CURRENT_DIGEST = 'b'.repeat(64);
+const EARLIER_DIGEST = 'c'.repeat(64);
+const UNAPPROVED_DIGEST = 'd'.repeat(64);
+
+type RouteHandler = (req: Request, res: Response) => unknown;
+
+function makeTestRouter(opts: {
+  env?: typeof ENV;
+  apiCall: ApiCall;
+  spApiCall: ApiCall;
+  runSql: SqlRunner;
+  asUser?: <T>(req: Request, fn: () => Promise<T>) => Promise<T>;
+}) {
+  const routes = new Map<string, RouteHandler>();
+  const appStub: Partial<Application> = {
+    get: ((routePath: string, handler: RouteHandler) => {
+      routes.set(`GET ${routePath}`, handler);
+    }) as Application['get'],
+    post: ((routePath: string, handler: RouteHandler) => {
+      routes.set(`POST ${routePath}`, handler);
+    }) as Application['post'],
+  };
+  const draftConfirmStore = new DraftConfirmStore();
+  const activeEnv = opts.env ?? ENV;
+  const asUserImpl = opts.asUser ?? (async <T>(_req: Request, fn: () => Promise<T>) => fn());
+
+  registerPartsRoutes(appStub as Application, asUserImpl, activeEnv, {
+    apiCall: opts.apiCall,
+    spApiCall: opts.spApiCall,
+    runSql: opts.runSql,
+  });
+  registerDraftRoutes(appStub as Application, asUserImpl, activeEnv, {
+    draftConfirmStore,
+    apiCall: opts.apiCall,
+    spApiCall: opts.spApiCall,
+    runSql: opts.runSql,
+  });
+
+  async function invoke<T = Record<string, unknown>>(
+    method: 'GET' | 'POST',
+    routePath: string,
+    reqOpts: {
+      query?: Record<string, string>;
+      params?: Record<string, string>;
+      body?: unknown;
+      headers?: Record<string, string>;
+    } = {}
+  ): Promise<{ status: number; body: T }> {
+    const handler = routes.get(`${method} ${routePath}`);
+    if (!handler) throw new Error(`Route not registered: ${method} ${routePath}`);
+    const headers = Object.fromEntries(Object.entries(reqOpts.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v]));
+    const contentType = headers['content-type'];
+    const reqStub: Partial<Request> = {
+      query: reqOpts.query ?? {},
+      params: reqOpts.params ?? {},
+      body: reqOpts.body,
+      header: ((name: string) => headers[name.toLowerCase()]) as Request['header'],
+      is: ((type: string) =>
+        contentType ? contentType.toLowerCase().includes(type.toLowerCase()) : null) as Request['is'],
+    };
+    let statusCode = 200;
+    let jsonBody: unknown = {};
+    const resStub: Partial<Response> = {
+      status(code: number) {
+        statusCode = code;
+        return this as Response;
+      },
+      json(payload: unknown) {
+        jsonBody = payload;
+        return this as Response;
+      },
+    };
+    await handler(reqStub as Request, resStub as Response);
+    return { status: statusCode, body: jsonBody as T };
+  }
+
+  return { invoke, draftConfirmStore };
+}
+
+function b64Json(obj: unknown): { content: string } {
+  return { content: Buffer.from(JSON.stringify(obj), 'utf8').toString('base64') };
+}
+
+function makeSampleKitYaml(extraServices: string[] = [], allowEvalLaunch = 'false'): string {
+  const extraLine =
+    extraServices.length > 0 ? `  extra_model_services: [${extraServices.map((s) => `"${s}"`).join(', ')}]` : null;
+  return [
+    'catalog: "cap_cat"',
+    'workspace_host: "https://workspace.example.invalid"',
+    'workspace_id: "7474655965767547"',
+    'account_id: "0d26daa6-5e44-4c97-a497-ef015f91254a"',
+    'warehouse_id: "wh-1"',
+    'kit_folder: "/Workspace/kit"',
+    'ci_client_id: "ci-1"',
+    'probe_client_id: "probe-1"',
+    'eval_client_id: "eval-1"',
+    'trial_client_id: "trial-1"',
+    'bundles:',
+    '  admin:',
+    `    allow_eval_launch: "${allowEvalLaunch}"`,
+    '  evals:',
+    '    eval_suite: "envs/prod/suites/own-work.yaml"',
+    'terraform:',
+    '  eval_job_deployers: ["users/alice@example.com"]',
+    '  obs_readers: ["alice@example.com"]',
+    '  eval_readers: ["alice@example.com"]',
+    '  model_service_users: ["devs-group"]',
+    ...(extraLine ? [extraLine] : []),
+    '  trace_table: "cap_cat.default.otel_spans"',
+    '  trace_view_days: 30',
+    '',
+  ].join('\n');
+}
+
+function makeLiveUcModelService(fqn: string, primary: string, fallback?: string) {
+  return {
+    name: fqn,
+    effective_owner: 'cap-owners',
+    supported_api_types: fqn.endsWith('coding_codex') ? ['codex/v1/responses'] : ['anthropic/v1/messages'],
+    config: {
+      routing: {
+        destinations: [
+          {
+            name: primary.split('.').pop(),
+            pay_per_token_config: { model: `models/${primary}` },
+          },
+        ],
+        ...(fallback
+          ? {
+              fallback: {
+                destinations: [
+                  {
+                    name: fallback.split('.').pop(),
+                    pay_per_token_config: { model: `models/${fallback}` },
+                  },
+                ],
+              },
+            }
+          : {}),
+      },
+      rate_limits: [
+        {
+          key: 'RATE_LIMIT_KEY_USER_DEFAULT',
+          renewal_period: 'RATE_LIMIT_RENEWAL_PERIOD_MINUTE',
+          requests: '60',
+        },
+      ],
+    },
+  };
+}
+
+describe('Item (9) server/parts.ts — Repo contract, LIVE-vs-repo drift, parity, rollback_part, M17 fail-closed, and fresh install', () => {
+  it('pins BASE_REPO_MODEL_SERVICES against bundles/core/resources/model_services.yml on disk', () => {
+    const raw = fs.readFileSync(path.join(REPO_ROOT, 'bundles/core/resources/model_services.yml'), 'utf8');
+    const parsed = parsePlainKitYaml(raw);
+    const resources = parsed.resources as Record<string, unknown>;
+    const services = resources.model_services as Record<string, unknown>;
+    expect(Object.keys(services).sort()).toEqual(Object.keys(BASE_REPO_MODEL_SERVICES).sort());
+
+    for (const [svcName, spec] of Object.entries(services)) {
+      const extracted = extractYamlServiceRouting(spec);
+      expect(extracted, `mismatch on ${svcName}`).toEqual(BASE_REPO_MODEL_SERVICES[svcName]);
+    }
+  });
+
+  it('detects real coding_default Opus-vs-Sonnet LIVE-vs-repo drift and sets pricingDestinationModel strictly from LIVE UC destination', async () => {
+    const apiCall: ApiCall = vi.fn((_m: string, reqPath: string) => {
+      if (reqPath === '/api/2.0/workspace/export') {
+        return Promise.resolve(
+          b64Json({
+            environment: 'prod',
+            release: RELEASE_SHA,
+            status: 'finished',
+            inputs_digest: CURRENT_DIGEST,
+          })
+        );
+      }
+      if (reqPath === '/api/ai-gateway/v2/coding-agent-configs') {
+        return Promise.resolve({
+          coding_agent_configs: [
+            {
+              default_agent: 'CODING_AGENT_CLAUDE_CODE',
+              enabled_agents: [
+                {
+                  agent: 'CODING_AGENT_CLAUDE_CODE',
+                  config: {
+                    models: { model_services: ['cap_cat.cap_gateway.coding_default'] },
+                    default_models: { default_model: 'cap_cat.cap_gateway.coding_default' },
+                  },
+                },
+              ],
+            },
+          ],
+        });
+      }
+      return Promise.resolve({});
+    });
+
+    const spApiCall: ApiCall = vi.fn((_m: string, reqPath: string) => {
+      if (reqPath === '/api/2.1/unity-catalog/model-services') {
+        return Promise.resolve({
+          model_services: [
+            { name: 'cap_cat.cap_gateway.coding_default' },
+            { name: 'cap_cat.cap_gateway.coding_fast' },
+            { name: 'cap_cat.cap_gateway.coding_codex' },
+            { name: 'cap_cat.cap_gateway.cap_assistant' },
+          ],
+        });
+      }
+      if (reqPath === '/api/2.1/unity-catalog/model-services/cap_cat.cap_gateway.coding_default') {
+        // LIVE routes coding_default to Opus 4.6 while repo model_services.yml routes to Sonnet 5.5!
+        return Promise.resolve(
+          makeLiveUcModelService(
+            'cap_cat.cap_gateway.coding_default',
+            'system.ai.databricks-claude-opus-4-6',
+            'system.ai.databricks-claude-sonnet-5'
+          )
+        );
+      }
+      if (reqPath === '/api/2.1/unity-catalog/model-services/cap_cat.cap_gateway.coding_fast') {
+        return Promise.resolve(
+          makeLiveUcModelService(
+            'cap_cat.cap_gateway.coding_fast',
+            'system.ai.databricks-claude-haiku-5-5',
+            'system.ai.databricks-claude-sonnet-5'
+          )
+        );
+      }
+      if (reqPath === '/api/2.1/unity-catalog/model-services/cap_cat.cap_gateway.coding_codex') {
+        return Promise.resolve(
+          makeLiveUcModelService(
+            'cap_cat.cap_gateway.coding_codex',
+            'system.ai.databricks-gpt-6-1-sol',
+            'system.ai.databricks-gpt-6-sol'
+          )
+        );
+      }
+      if (reqPath === '/api/2.1/unity-catalog/model-services/cap_cat.cap_gateway.cap_assistant') {
+        return Promise.resolve(
+          makeLiveUcModelService(
+            'cap_cat.cap_gateway.cap_assistant',
+            'system.ai.databricks-claude-sonnet-5-5',
+            'system.ai.databricks-claude-sonnet-5'
+          )
+        );
+      }
+      if (reqPath.startsWith('/api/2.1/unity-catalog/effective-permissions/model_service/')) {
+        return Promise.resolve({ privilege_assignments: [] });
+      }
+      if (reqPath === '/api/2.1/unity-catalog/models') {
+        return Promise.resolve({
+          registered_models: [
+            { full_name: 'system.ai.databricks-claude-opus-4-6' },
+            { full_name: 'system.ai.databricks-claude-sonnet-5-5' },
+          ],
+        });
+      }
+      return Promise.resolve({});
+    });
+
+    const runSql: SqlRunner = vi.fn((stmt: string) => {
+      if (stmt.includes('SELECT current_user()')) return Promise.resolve([['alice@example.com']]);
+      if (stmt.includes('/kit.yaml')) return Promise.resolve([[makeSampleKitYaml()]]);
+      if (stmt.includes('/kill-switch.json')) return Promise.resolve([[JSON.stringify({ killed_model_services: [] })]]);
+      throw new Error('PATH_NOT_FOUND');
+    });
+
+    const { invoke } = makeTestRouter({ apiCall, spApiCall, runSql });
+    const res = await invoke<PartsOverviewResponse>('GET', '/api/cc/parts');
+    expect(res.status).toBe(200);
+
+    const codingDefault = res.body.models.rows.find((r) => r.shortName === 'coding_default');
+    expect(codingDefault).toBeDefined();
+    expect(codingDefault!.hasDrift).toBe(true);
+    expect(codingDefault!.driftSummary).toContain('system.ai.databricks-claude-opus-4-6');
+    expect(codingDefault!.driftSummary).toContain('system.ai.databricks-claude-sonnet-5-5');
+    // Pricing destination MUST read LIVE destination, NOT repo!
+    expect(codingDefault!.pricingDestinationModel).toBe('system.ai.databricks-claude-opus-4-6');
+
+    const codingFast = res.body.models.rows.find((r) => r.shortName === 'coding_fast');
+    expect(codingFast?.hasDrift).toBe(false);
+    expect(codingFast?.pricingDestinationModel).toBe('system.ai.databricks-claude-haiku-5-5');
+  });
+
+  it('proves Zero-Token Add model service form operations equal Assistant tool propose_draft_add_model_service byte-for-byte', async () => {
+    const kitYamlText = makeSampleKitYaml(['coding_existing']);
+    const cfgJsonText = JSON.stringify({
+      default_agent: 'CODING_AGENT_CLAUDE_CODE',
+      enabled_agents: [
+        {
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          config: {
+            models: { model_services: ['cap_cat.cap_gateway.coding_default'] },
+            default_models: { default_model: 'cap_cat.cap_gateway.coding_default' },
+          },
+        },
+        {
+          agent: 'CODING_AGENT_CODEX',
+          config: {
+            models: { model_services: ['cap_cat.cap_gateway.coding_codex'] },
+            default_models: { model: 'cap_cat.cap_gateway.coding_codex' },
+          },
+        },
+      ],
+    });
+
+    const apiCall: ApiCall = vi.fn((_m: string, reqPath: string) => {
+      if (reqPath === '/api/2.0/workspace/export') {
+        return Promise.resolve(
+          b64Json({
+            environment: 'prod',
+            release: RELEASE_SHA,
+            status: 'finished',
+            inputs_digest: CURRENT_DIGEST,
+          })
+        );
+      }
+      return Promise.resolve({});
+    });
+    const runSql: SqlRunner = vi.fn((stmt: string) => {
+      if (stmt.includes('SELECT current_user()')) return Promise.resolve([['alice@example.com']]);
+      if (stmt.includes('/kit.yaml')) return Promise.resolve([[kitYamlText]]);
+      if (stmt.includes('/coding-agent-config.json')) return Promise.resolve([[cfgJsonText]]);
+      return Promise.resolve([]);
+    });
+
+    const formInput = {
+      serviceName: 'coding_sonnet_next',
+      primaryModel: 'system.ai.databricks-claude-sonnet-5-5',
+      fallbackModel: 'system.ai.databricks-claude-sonnet-5',
+      comment: 'Candidate Sonnet service',
+      modelLabel: 'Claude Sonnet Next',
+      addToExtraModelServices: true,
+      addToClaudeModels: true,
+      addToCodexModels: false,
+    };
+
+    // 1. Pure client builder output
+    const pureBuilt = buildAddModelServiceOperations({
+      input: formInput,
+      env: 'prod',
+      catalog: 'cap_cat',
+      existingExtraServices: ['coding_existing'],
+      enabledAgents: [
+        { agent: 'CODING_AGENT_CLAUDE_CODE', modelServices: ['cap_cat.cap_gateway.coding_default'] },
+        { agent: 'CODING_AGENT_CODEX', modelServices: ['cap_cat.cap_gateway.coding_codex'] },
+      ],
+    });
+
+    // 2. UI Zero-Token form POST /api/cc/draft/quick-preview output
+    const { invoke } = makeTestRouter({
+      apiCall,
+      spApiCall: vi.fn(() => Promise.resolve({})),
+      runSql,
+    });
+    const formPreviewPayload = buildAddModelServiceQuickPreviewPayload({
+      changeId: 'chg-add-parity-1',
+      note: 'Parity check',
+      input: formInput,
+    });
+    const uiRes = await invoke<{
+      summary: string;
+      touchesAccess: boolean;
+      diffLines: unknown[];
+      warnings: string[];
+      proposalToken: string;
+    }>('POST', '/api/cc/draft/quick-preview', {
+      headers: {
+        'content-type': 'application/json',
+        'x-cc-action': 'draft-quick-preview',
+        'x-forwarded-email': 'alice@example.com',
+      },
+      body: formPreviewPayload,
+    });
+    expect(uiRes.status).toBe(200);
+
+    // Decode signed payload from UI quick-preview token to compare exact editsJson bytes!
+    const uiDecoded = JSON.parse(Buffer.from(uiRes.body.proposalToken.split('.')[0], 'base64url').toString('utf8')) as {
+      editsJson: string;
+      diffLines: unknown[];
+      touchesAccess: boolean;
+      warnings: string[];
+    };
+
+    // 3. Assistant tool `propose_draft_add_model_service` output
+    const capturedToolProposals: ProposeDraftInput[] = [];
+    const assistantTools = createAssistantTools({
+      catalog: ENV.catalog,
+      kitFolder: ENV.kitFolder,
+      target: ENV.target,
+      warehouse: ENV.warehouse,
+      apiCall,
+      runSql,
+      proposeDraft: (p) => {
+        capturedToolProposals.push(p);
+        return {
+          proposalToken: 'tok_tool',
+          action: p.action,
+          changeId: p.changeId,
+          summary: p.summary,
+          touchesAccess: p.touchesAccess,
+          params: p.params,
+          diffLines: p.diffLines,
+          warnings: p.warnings,
+          expiresAt: '2026-12-01T02:00:00Z',
+        };
+      },
+    });
+    const addTool = assistantTools.find((t) => t.name === 'propose_draft_add_model_service');
+    expect(addTool).toBeDefined();
+    const toolRes = await addTool!.handler(
+      {
+        changeId: 'chg-add-parity-1',
+        serviceName: formInput.serviceName,
+        primaryModel: formInput.primaryModel,
+        fallbackModel: formInput.fallbackModel,
+        comment: formInput.comment,
+        modelLabel: formInput.modelLabel,
+        addToExtraModelServices: formInput.addToExtraModelServices,
+        addToClaudeModels: formInput.addToClaudeModels,
+        addToCodexModels: formInput.addToCodexModels,
+        note: 'Parity check',
+      },
+      {}
+    );
+    expect(toolRes.isError).toBeUndefined();
+    expect(capturedToolProposals).toHaveLength(1);
+    const toolProposal = capturedToolProposals[0];
+
+    // Mandatory byte-for-byte equality checks across pure builder, UI quick-preview, and Assistant tool:
+    expect(uiDecoded.editsJson).toBe(toolProposal.editsJson);
+    expect(pureBuilt.editsJson).toBe(toolProposal.editsJson);
+    expect(JSON.stringify(uiDecoded.diffLines)).toBe(JSON.stringify(toolProposal.diffLines));
+    expect(JSON.stringify(pureBuilt.diffLines)).toBe(JSON.stringify(toolProposal.diffLines));
+    expect(uiDecoded.touchesAccess).toBe(toolProposal.touchesAccess);
+    expect(uiDecoded.warnings).toEqual(toolProposal.warnings);
+    expect(toolProposal.warnings).toContain(RULE_204_FALLBACK_WARNING);
+
+    // Also verify server preparer refuses cap_assistant and existing services:
+    await expect(
+      prepareAddModelServiceDraft({
+        catalog: ENV.catalog,
+        target: ENV.target,
+        kitFolder: ENV.kitFolder,
+        apiCall,
+        runSql,
+        changeId: 'chg-bad-cap',
+        payload: { service_name: 'cap_assistant', primary_model: 'system.ai.databricks-claude-sonnet-5-5' },
+      })
+    ).rejects.toThrow(/cap_assistant/);
+  });
+
+  it('enforces all 5 server-side rollback_part refusals, never touches cap_ops/changes, and flags invisible Unicode <U+XXXX>', async () => {
+    const sqlStatements: string[] = [];
+    const apiCall: ApiCall = vi.fn(() =>
+      Promise.resolve(
+        b64Json({
+          environment: 'prod',
+          release: RELEASE_SHA,
+          status: 'finished',
+          inputs_digest: CURRENT_DIGEST,
+        })
+      )
+    );
+
+    const makeRollbackSql = (opts?: {
+      killed?: string[];
+      extra?: string[];
+      missingSnapshot?: boolean;
+      historicalMcp?: string[];
+      historicalKillSwitch?: string[];
+    }): SqlRunner =>
+      vi.fn((stmt: string, params?: Record<string, string>) => {
+        sqlStatements.push(stmt);
+        if (stmt.includes('SELECT current_user()')) return Promise.resolve([['alice@example.com']]);
+        if (params?.tbl?.includes('change_approvals_v1') && params?.digest) {
+          return Promise.resolve(params.digest === EARLIER_DIGEST ? [['1']] : []);
+        }
+        if (stmt.includes(CURRENT_DIGEST)) {
+          if (stmt.includes('/kit.yaml')) return Promise.resolve([[makeSampleKitYaml(opts?.extra ?? [])]]);
+          if (stmt.includes('/kill-switch.json')) {
+            return Promise.resolve([[JSON.stringify({ killed_model_services: opts?.killed ?? [] })]]);
+          }
+          if (stmt.includes('/coding-agent-config.json')) {
+            return Promise.resolve([
+              [
+                JSON.stringify({
+                  default_agent: 'CODING_AGENT_CLAUDE_CODE',
+                  enabled_agents: [
+                    {
+                      agent: 'CODING_AGENT_CLAUDE_CODE',
+                      config: { models: { model_services: ['cap_cat.cap_gateway.coding_default'] } },
+                    },
+                  ],
+                  mcp_servers: ['system.ai.current_mcp'],
+                }),
+              ],
+            ]);
+          }
+        }
+        if (stmt.includes(EARLIER_DIGEST)) {
+          if (opts?.missingSnapshot) {
+            throw new Error('PATH_NOT_FOUND: snapshot missing');
+          }
+          if (stmt.includes('/kit.yaml')) return Promise.resolve([[makeSampleKitYaml(opts?.extra ?? [])]]);
+          if (stmt.includes('/kill-switch.json')) {
+            return Promise.resolve([[JSON.stringify({ killed_model_services: opts?.historicalKillSwitch ?? [] })]]);
+          }
+          if (stmt.includes('/coding-agent-config.json')) {
+            return Promise.resolve([
+              [
+                JSON.stringify({
+                  default_agent: 'CODING_AGENT_CLAUDE_CODE',
+                  enabled_agents: [
+                    {
+                      agent: 'CODING_AGENT_CLAUDE_CODE',
+                      config: { models: { model_services: ['cap_cat.cap_gateway.coding_default'] } },
+                    },
+                  ],
+                  mcp_servers: opts?.historicalMcp ?? ['system.ai.earlier_mcp'],
+                }),
+              ],
+            ]);
+          }
+          if (stmt.includes('/model_services_prod.yml')) {
+            return Promise.resolve([
+              [
+                [
+                  'targets:',
+                  '  kit:',
+                  '    resources:',
+                  '      model_services:',
+                  '        coding_removed:',
+                  '          config:',
+                  '            routing:',
+                  '              destinations:',
+                  '                - name: sonnet',
+                  '                  pay_per_token_config:',
+                  '                    model: models/system.ai.databricks-claude-sonnet-5-5',
+                ].join('\n'),
+              ],
+            ]);
+          }
+        }
+        return Promise.resolve([]);
+      });
+
+    // Refusal 1: Target digest not found in cap_obs.change_approvals_v1
+    await expect(
+      prepareRollbackPartDraft({
+        catalog: ENV.catalog,
+        target: ENV.target,
+        kitFolder: ENV.kitFolder,
+        apiCall,
+        runSql: makeRollbackSql(),
+        changeId: 'chg-rb-unapproved',
+        payload: { target_digest: UNAPPROVED_DIGEST, part_kind: 'mcp_servers' },
+      })
+    ).rejects.toThrow(/was not found as an approved tree_inputs/);
+
+    // Refusal 2: Target digest equals currently applied inputs_digest (no-op)
+    await expect(
+      prepareRollbackPartDraft({
+        catalog: ENV.catalog,
+        target: ENV.target,
+        kitFolder: ENV.kitFolder,
+        apiCall,
+        runSql: makeRollbackSql(),
+        changeId: 'chg-rb-noop',
+        payload: { target_digest: CURRENT_DIGEST, part_kind: 'mcp_servers' },
+      })
+    ).rejects.toThrow(/no-op rollback refused/);
+
+    // Refusal 3: Target digest immutable cap_ops/inputs/<env>/<digest>/ snapshot missing
+    await expect(
+      prepareRollbackPartDraft({
+        catalog: ENV.catalog,
+        target: ENV.target,
+        kitFolder: ENV.kitFolder,
+        apiCall,
+        runSql: makeRollbackSql({ missingSnapshot: true }),
+        changeId: 'chg-rb-missing',
+        payload: { target_digest: EARLIER_DIGEST, part_kind: 'mcp_servers' },
+      })
+    ).rejects.toThrow(/missing or unreadable/);
+
+    // Refusal 4a: Restoring a model_service that is currently killed in kill-switch.json
+    await expect(
+      prepareRollbackPartDraft({
+        catalog: ENV.catalog,
+        target: ENV.target,
+        kitFolder: ENV.kitFolder,
+        apiCall,
+        runSql: makeRollbackSql({ killed: ['coding_fast'] }),
+        changeId: 'chg-rb-killed',
+        payload: { target_digest: EARLIER_DIGEST, part_kind: 'model_service', part_name: 'coding_fast' },
+      })
+    ).rejects.toThrow(/killed in current kill-switch\.json/);
+
+    // Refusal 4b: Restoring a model_service removed from current terraform.extra_model_services
+    await expect(
+      prepareRollbackPartDraft({
+        catalog: ENV.catalog,
+        target: ENV.target,
+        kitFolder: ENV.kitFolder,
+        apiCall,
+        runSql: makeRollbackSql({ extra: [] }),
+        changeId: 'chg-rb-removed-svc',
+        payload: { target_digest: EARLIER_DIGEST, part_kind: 'model_service', part_name: 'coding_removed' },
+      })
+    ).rejects.toThrow(/not in current terraform\.extra_model_services/);
+
+    // Refusal 5: Unknown part_kind and path traversal in digest/part_name
+    await expect(
+      prepareRollbackPartDraft({
+        catalog: ENV.catalog,
+        target: ENV.target,
+        kitFolder: ENV.kitFolder,
+        apiCall,
+        runSql: makeRollbackSql(),
+        changeId: 'chg-rb-bad-kind',
+        payload: { target_digest: EARLIER_DIGEST, part_kind: 'unknown_kind' },
+      })
+    ).rejects.toThrow(/unsupported part_kind/);
+
+    await expect(
+      prepareRollbackPartDraft({
+        catalog: ENV.catalog,
+        target: ENV.target,
+        kitFolder: ENV.kitFolder,
+        apiCall,
+        runSql: makeRollbackSql(),
+        changeId: 'chg-rb-traversal',
+        payload: { target_digest: EARLIER_DIGEST, part_kind: 'skills', part_name: '../evil' },
+      })
+    ).rejects.toThrow(/forbidden path/);
+
+    // Happy path with invisible Unicode (U+200B Default_Ignorable + U+F8FF Private Use) -> flags hasInvisibleUnicode & <U+XXXX>
+    const preparedWithUnicode = await prepareRollbackPartDraft({
+      catalog: ENV.catalog,
+      target: ENV.target,
+      kitFolder: ENV.kitFolder,
+      apiCall,
+      runSql: makeRollbackSql({ historicalMcp: ['system.ai.docs\u200B\uF8FF'] }),
+      changeId: 'chg-rb-unicode',
+      payload: { target_digest: EARLIER_DIGEST, part_kind: 'mcp_servers' },
+    });
+    expect(preparedWithUnicode.hasInvisibleUnicode).toBe(true);
+    expect(preparedWithUnicode.warnings.join(' ')).toContain('<U+XXXX>');
+    const escaped = escapeVisibleUnicode(JSON.stringify(preparedWithUnicode.diffLines));
+    expect(escaped.escaped).toContain('<U+200B>');
+    expect(escaped.escaped).toContain('<U+F8FF>');
+
+    // Verify ZERO SQL queries ever read cap_ops/changes!
+    expect(sqlStatements.some((s) => s.includes('cap_ops/changes'))).toBe(false);
+  });
+
+  describe('M17 Risk #1 upgrade-order fail-closed tests per route', () => {
+    it('degrades gracefully with "Not available until the upgrade finishes" when env vars are unconfigured (0 SP calls)', async () => {
+      const spApiCall: ApiCall = vi.fn(() => Promise.resolve({}));
+      const unconfiguredEnv = { ...ENV, catalog: '', warehouse: '' };
+      const { invoke } = makeTestRouter({
+        env: unconfiguredEnv,
+        apiCall: vi.fn(() => Promise.resolve({})),
+        spApiCall,
+        runSql: vi.fn(() => Promise.resolve([])),
+      });
+
+      const r1 = await invoke<PartsOverviewResponse>('GET', '/api/cc/parts');
+      const r2 = await invoke<PartsHistoryResponse>('GET', '/api/cc/parts/history', {
+        query: { partKind: 'mcp_servers' },
+      });
+      const r3 = await invoke<PartsCoverageResponse>('GET', '/api/cc/parts/coverage');
+
+      expect(r1.status).toBe(200);
+      expect(r1.body.upgradeNote).toBe(UPGRADE_NOT_FINISHED_NOTE);
+      expect(r2.status).toBe(200);
+      expect(r2.body.upgradeNote).toBe(UPGRADE_NOT_FINISHED_NOTE);
+      expect(r3.status).toBe(200);
+      expect(r3.body.upgradeNote).toBe(UPGRADE_NOT_FINISHED_NOTE);
+      expect(spApiCall).not.toHaveBeenCalled();
+    });
+
+    it('degrades gracefully on missing cap_skills_* SP grant, missing change_approvals_v1, and missing harbor_trial_sessions (never 500)', async () => {
+      const apiCall: ApiCall = vi.fn(() =>
+        Promise.resolve(
+          b64Json({
+            environment: 'prod',
+            release: RELEASE_SHA,
+            status: 'finished',
+            inputs_digest: CURRENT_DIGEST,
+          })
+        )
+      );
+      const spApiCall: ApiCall = vi.fn((_m: string, reqPath: string) => {
+        if (reqPath === '/api/2.1/unity-catalog/skills') {
+          throw new Error('PERMISSION_DENIED: User does not have USE_SCHEMA on cap_skills_stable');
+        }
+        if (reqPath === '/api/2.1/unity-catalog/models') {
+          throw new Error('PERMISSION_DENIED: system.ai listing restricted');
+        }
+        return Promise.resolve({});
+      });
+      const runSql: SqlRunner = vi.fn((stmt: string, params?: Record<string, string>) => {
+        if (stmt.includes('SELECT current_user()')) return Promise.resolve([['alice@example.com']]);
+        if (params?.tbl?.includes('change_approvals_v1')) {
+          throw new Error('TABLE_OR_VIEW_NOT_FOUND: cap_cat.cap_obs.change_approvals_v1 does not exist');
+        }
+        if (params?.tbl?.includes('harbor_trial_sessions')) {
+          throw new Error('TABLE_OR_VIEW_NOT_FOUND: cap_cat.cap_evals.harbor_trial_sessions does not exist');
+        }
+        if (stmt.includes('/kit.yaml')) return Promise.resolve([[makeSampleKitYaml()]]);
+        throw new Error('PATH_NOT_FOUND');
+      });
+
+      const { invoke } = makeTestRouter({ apiCall, spApiCall, runSql });
+
+      const partsRes = await invoke<PartsOverviewResponse>('GET', '/api/cc/parts');
+      expect(partsRes.status).toBe(200);
+      expect(partsRes.body.skills.skillsGrantMissing).toBe(true);
+      expect(partsRes.body.skills.upgradeNote).toBe(UPGRADE_NOT_FINISHED_NOTE);
+      expect(partsRes.body.models.foundationModels).toEqual([]);
+      expect(partsRes.body.models.foundationModelsFallbackReason).toContain('system.ai');
+
+      const historyRes = await invoke<PartsHistoryResponse>('GET', '/api/cc/parts/history', {
+        query: { partKind: 'skills' },
+      });
+      expect(historyRes.status).toBe(200);
+      expect(historyRes.body.entries).toEqual([]);
+      expect(historyRes.body.upgradeNote).toBe(UPGRADE_NOT_FINISHED_NOTE);
+
+      const covRes = await invoke<PartsCoverageResponse>('GET', '/api/cc/parts/coverage');
+      expect(covRes.status).toBe(200);
+      expect(covRes.body.totalTrials30d).toBe(0);
+      expect(covRes.body.upgradeNote).toBe(UPGRADE_NOT_FINISHED_NOTE);
+    });
+
+    it('fails closed (403, 0 SP calls) when caller OBO verification fails', async () => {
+      const spApiCall: ApiCall = vi.fn(() => Promise.resolve({}));
+      const { invoke } = makeTestRouter({
+        apiCall: vi.fn(() => Promise.resolve({})),
+        spApiCall,
+        runSql: vi.fn(() => {
+          throw new Error('PERMISSION_DENIED: Warehouse access denied');
+        }),
+      });
+      const res = await invoke('GET', '/api/cc/parts');
+      expect(res.status).toBe(403);
+      expect(spApiCall).not.toHaveBeenCalled();
+    });
+  });
+
+  it('fresh install, no data: returns only base model services, 0 skills, 0 MCP services, 0 approvals, 0 trial sessions, allowEvalLaunch=false', async () => {
+    const apiCall: ApiCall = vi.fn((_m: string, reqPath: string) => {
+      if (reqPath === '/api/2.0/workspace/export') {
+        return Promise.resolve(
+          b64Json({
+            environment: 'prod',
+            release: RELEASE_SHA,
+            status: 'finished',
+            inputs_digest: CURRENT_DIGEST,
+          })
+        );
+      }
+      if (reqPath === '/api/ai-gateway/v2/coding-agent-configs') {
+        return Promise.resolve({
+          coding_agent_configs: [
+            {
+              default_agent: 'CODING_AGENT_CLAUDE_CODE',
+              enabled_agents: [
+                {
+                  agent: 'CODING_AGENT_CLAUDE_CODE',
+                  config: {
+                    models: {
+                      model_services: ['cap_cat.cap_gateway.coding_default', 'cap_cat.cap_gateway.coding_fast'],
+                    },
+                    default_models: { default_model: 'cap_cat.cap_gateway.coding_default' },
+                  },
+                },
+                {
+                  agent: 'CODING_AGENT_CODEX',
+                  config: {
+                    models: { model_services: ['cap_cat.cap_gateway.coding_codex'] },
+                    default_models: { model: 'cap_cat.cap_gateway.coding_codex' },
+                  },
+                },
+              ],
+              mcp_servers: { names: [] },
+              skills: { names: [] },
+            },
+          ],
+        });
+      }
+      return Promise.resolve({});
+    });
+
+    const spApiCall: ApiCall = vi.fn((_m: string, reqPath: string) => {
+      if (reqPath === '/api/2.1/unity-catalog/model-services') {
+        return Promise.resolve({
+          model_services: [
+            { name: 'cap_cat.cap_gateway.coding_default' },
+            { name: 'cap_cat.cap_gateway.coding_fast' },
+            { name: 'cap_cat.cap_gateway.coding_codex' },
+          ],
+        });
+      }
+      if (reqPath === '/api/2.1/unity-catalog/model-services/cap_cat.cap_gateway.coding_default') {
+        return Promise.resolve(
+          makeLiveUcModelService(
+            'cap_cat.cap_gateway.coding_default',
+            'system.ai.databricks-claude-sonnet-5-5',
+            'system.ai.databricks-claude-sonnet-5'
+          )
+        );
+      }
+      if (reqPath === '/api/2.1/unity-catalog/model-services/cap_cat.cap_gateway.coding_fast') {
+        return Promise.resolve(
+          makeLiveUcModelService(
+            'cap_cat.cap_gateway.coding_fast',
+            'system.ai.databricks-claude-haiku-5-5',
+            'system.ai.databricks-claude-sonnet-5'
+          )
+        );
+      }
+      if (reqPath === '/api/2.1/unity-catalog/model-services/cap_cat.cap_gateway.coding_codex') {
+        return Promise.resolve(
+          makeLiveUcModelService(
+            'cap_cat.cap_gateway.coding_codex',
+            'system.ai.databricks-gpt-6-1-sol',
+            'system.ai.databricks-gpt-6-sol'
+          )
+        );
+      }
+      if (reqPath.startsWith('/api/2.1/unity-catalog/effective-permissions/')) {
+        return Promise.resolve({ privilege_assignments: [] });
+      }
+      if (reqPath === '/api/2.1/unity-catalog/mcp-services') {
+        return Promise.resolve({ mcp_services: [] });
+      }
+      if (reqPath === '/api/2.1/unity-catalog/skills') {
+        return Promise.resolve({ skills: [] });
+      }
+      return Promise.resolve({});
+    });
+
+    const runSql: SqlRunner = vi.fn((stmt: string, params?: Record<string, string>) => {
+      if (stmt.includes('SELECT current_user()')) return Promise.resolve([['alice@example.com']]);
+      if (stmt.includes('/kit.yaml')) return Promise.resolve([[makeSampleKitYaml([], 'false')]]);
+      if (stmt.includes('/kill-switch.json')) return Promise.resolve([[JSON.stringify({ killed_model_services: [] })]]);
+      if (params?.tbl?.includes('change_approvals_v1')) return Promise.resolve([]);
+      if (params?.tbl?.includes('harbor_trial_sessions')) return Promise.resolve([]);
+      throw new Error('PATH_NOT_FOUND');
+    });
+
+    const { invoke } = makeTestRouter({ apiCall, spApiCall, runSql });
+
+    const overview = await invoke<PartsOverviewResponse>('GET', '/api/cc/parts');
+    expect(overview.status).toBe(200);
+    expect(overview.body.upgradeNote).toBeNull();
+    expect(overview.body.models.rows.filter((r) => !r.isAdminOnly).map((r) => r.shortName)).toEqual([
+      'coding_default',
+      'coding_fast',
+      'coding_codex',
+    ]);
+    expect(overview.body.mcp.rows).toEqual([]);
+    expect(overview.body.skills.rows).toEqual([]);
+    expect(overview.body.harnesses.allowEvalLaunch).toBe(false);
+
+    const history = await invoke<PartsHistoryResponse>('GET', '/api/cc/parts/history', {
+      query: { partKind: 'model_service', partName: 'coding_default' },
+    });
+    expect(history.status).toBe(200);
+    expect(history.body.entries).toEqual([]);
+    expect(history.body.upgradeNote).toBeNull();
+
+    const coverage = await invoke<PartsCoverageResponse>('GET', '/api/cc/parts/coverage');
+    expect(coverage.status).toBe(200);
+    expect(coverage.body.totalTrials30d).toBe(0);
+    expect(coverage.body.skills).toEqual({});
+    expect(coverage.body.mcpServers).toEqual({});
+    expect(coverage.body.upgradeNote).toBeNull();
+  });
+
+  it('parses task.toml [metadata] covers_* and validates covers_* template-injection refusal in validateAdoptInput', () => {
+    const sampleToml = [
+      'version = "1.0"',
+      '[metadata]',
+      'work_type = "coding"',
+      'covers_skills = ["release-notes", "sql-tuning"]',
+      'covers_mcp_servers = ["system.ai.databricks_docs"]',
+      'covers_harnesses = ["claude-code"]',
+      '[verifier]',
+      'timeout_sec = 300',
+    ].join('\n');
+    expect(parseTaskTomlCoversMetadata(sampleToml)).toEqual({
+      coversSkills: ['release-notes', 'sql-tuning'],
+      coversMcpServers: ['system.ai.databricks_docs'],
+      coversHarnesses: ['claude-code'],
+    });
+
+    const valid = validateAdoptInput({
+      changeId: 'chg-adopt-cov',
+      primaryExampleId: 'ex-1',
+      genId: 'gen-1',
+      taskSlug: 'task-1',
+      workType: 'coding',
+      coversSkills: ['release-notes'],
+      coversMcpServers: ['system.ai.databricks_docs'],
+      coversHarnesses: ['claude-code'],
+    });
+    expect(valid.ok).toBe(true);
+    if (valid.ok) {
+      expect(valid.value.coversSkills).toEqual(['release-notes']);
+      expect(valid.value.coversMcpServers).toEqual(['system.ai.databricks_docs']);
+      expect(valid.value.coversHarnesses).toEqual(['claude-code']);
+    }
+
+    const injected = validateAdoptInput({
+      changeId: 'chg-adopt-bad',
+      primaryExampleId: 'ex-1',
+      genId: 'gen-1',
+      taskSlug: 'task-1',
+      workType: 'coding',
+      coversSkills: ['${var.secret}'],
+    });
+    expect(injected.ok).toBe(false);
+    if (!injected.ok) {
+      expect(injected.error).toContain('forbidden template');
+    }
+  });
+});

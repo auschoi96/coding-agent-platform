@@ -1,8 +1,29 @@
+import {
+  DEFAULT_MODEL_RATE_LIMITS_NOTE,
+  RULE_204_FALLBACK_WARNING,
+  buildAddModelServiceOperations,
+  validateNewModelServiceInput,
+  type AddModelServiceFormInput,
+  type CanonicalAddModelServicePayload,
+  type RollbackPartKind,
+} from '../../../shared/parts-types';
+
+export {
+  DEFAULT_MODEL_RATE_LIMITS_NOTE,
+  RULE_204_FALLBACK_WARNING,
+  buildAddModelServiceOperations,
+  validateNewModelServiceInput,
+  type AddModelServiceFormInput,
+  type CanonicalAddModelServicePayload,
+};
+
 export type QuickEditKind =
   | 'kill_model_service'
   | 'restore_model_service'
   | 'set_model_service_users'
-  | 'set_harness_models';
+  | 'set_harness_models'
+  | 'add_model_service'
+  | 'rollback_part';
 
 function parseListInput(raw: string): string[] {
   return raw
@@ -29,6 +50,43 @@ function parseDefaultModelsInput(raw: string): Record<string, string> | undefine
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+export function buildAddModelServiceQuickPreviewPayload(opts: {
+  changeId: string;
+  note?: string;
+  input: AddModelServiceFormInput;
+}): Record<string, unknown> {
+  return {
+    kind: 'add_model_service',
+    changeId: opts.changeId.trim(),
+    ...(opts.note?.trim() ? { note: opts.note.trim() } : {}),
+    serviceName: opts.input.serviceName.trim(),
+    primaryModel: opts.input.primaryModel.trim(),
+    ...(opts.input.fallbackModel?.trim() ? { fallbackModel: opts.input.fallbackModel.trim() } : {}),
+    ...(opts.input.comment?.trim() ? { comment: opts.input.comment.trim() } : {}),
+    ...(opts.input.modelLabel?.trim() ? { modelLabel: opts.input.modelLabel.trim() } : {}),
+    addToExtraModelServices: opts.input.addToExtraModelServices ?? true,
+    addToClaudeModels: opts.input.addToClaudeModels ?? true,
+    addToCodexModels: opts.input.addToCodexModels ?? false,
+  };
+}
+
+export function buildRollbackPartQuickPreviewPayload(opts: {
+  changeId: string;
+  targetDigest: string;
+  partKind: RollbackPartKind;
+  partName?: string;
+  note?: string;
+}): Record<string, unknown> {
+  return {
+    kind: 'rollback_part',
+    changeId: opts.changeId.trim(),
+    targetDigest: opts.targetDigest.trim(),
+    partKind: opts.partKind,
+    ...(opts.partName?.trim() ? { partName: opts.partName.trim() } : {}),
+    ...(opts.note?.trim() ? { note: opts.note.trim() } : {}),
+  };
+}
+
 export function buildQuickPreviewPayload(opts: {
   kind: QuickEditKind;
   changeId: string;
@@ -40,7 +98,44 @@ export function buildQuickPreviewPayload(opts: {
   agent: string;
   modelServicesText: string;
   defaultModelsText: string;
+  serviceName?: string;
+  primaryModel?: string;
+  fallbackModel?: string;
+  comment?: string;
+  modelLabel?: string;
+  addToExtraModelServices?: boolean;
+  addToClaudeModels?: boolean;
+  addToCodexModels?: boolean;
+  targetDigest?: string;
+  partKind?: RollbackPartKind;
+  partName?: string;
 }): Record<string, unknown> {
+  if (opts.kind === 'add_model_service') {
+    return buildAddModelServiceQuickPreviewPayload({
+      changeId: opts.changeId,
+      note: opts.note,
+      input: {
+        serviceName: opts.serviceName ?? '',
+        primaryModel: opts.primaryModel ?? '',
+        fallbackModel: opts.fallbackModel,
+        comment: opts.comment,
+        modelLabel: opts.modelLabel,
+        addToExtraModelServices: opts.addToExtraModelServices,
+        addToClaudeModels: opts.addToClaudeModels,
+        addToCodexModels: opts.addToCodexModels,
+      },
+    });
+  }
+  if (opts.kind === 'rollback_part') {
+    return buildRollbackPartQuickPreviewPayload({
+      changeId: opts.changeId,
+      targetDigest: opts.targetDigest ?? '',
+      partKind: opts.partKind ?? 'mcp_servers',
+      partName: opts.partName,
+      note: opts.note,
+    });
+  }
+
   const payload: Record<string, unknown> = {
     kind: opts.kind,
     changeId: opts.changeId.trim(),

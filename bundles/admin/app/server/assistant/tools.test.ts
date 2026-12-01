@@ -333,7 +333,7 @@ function unwrapUntrusted(res: ToolResult, expectedSource: string): Record<string
 }
 
 describe('PR-8 Assistant Tools Catalog & Subagents', () => {
-  it('registers exact 20 tools (13 read + 7 draft) and zero forbidden or unimplemented tools', () => {
+  it('registers exact 22 tools (13 read + 9 draft) and zero forbidden or unimplemented tools', () => {
     const { deps } = makeDeps();
     const tools = createAssistantTools(deps);
     const prefixedNames = tools.map((t) => `mcp__${ASSISTANT_SERVER_NAME}__${t.name}`);
@@ -343,7 +343,7 @@ describe('PR-8 Assistant Tools Catalog & Subagents', () => {
     expect(ASSISTANT_READ_TOOL_NAMES).toContain('mcp__cap-kit__get_release_status');
     expect(ASSISTANT_READ_TOOL_NAMES).toContain('mcp__cap-kit__get_admin_recipe_guide');
     expect(ASSISTANT_READ_TOOL_NAMES).toContain('mcp__cap-kit__check_viewer_readiness');
-    expect(ASSISTANT_DRAFT_TOOL_NAMES).toHaveLength(7);
+    expect(ASSISTANT_DRAFT_TOOL_NAMES).toHaveLength(9);
     expect(ASSISTANT_DRAFT_TOOL_NAMES).not.toContain('mcp__cap-kit__get_release_status');
     expect(ASSISTANT_DRAFT_TOOL_NAMES).not.toContain('mcp__cap-kit__get_admin_recipe_guide');
     expect(ASSISTANT_DRAFT_TOOL_NAMES).not.toContain('mcp__cap-kit__check_viewer_readiness');
@@ -352,6 +352,8 @@ describe('PR-8 Assistant Tools Catalog & Subagents', () => {
     expect(ASSISTANT_DRAFT_TOOL_NAMES).toContain('mcp__cap-kit__propose_draft_restore_model_service');
     expect(ASSISTANT_DRAFT_TOOL_NAMES).toContain('mcp__cap-kit__propose_draft_set_model_service_users');
     expect(ASSISTANT_DRAFT_TOOL_NAMES).toContain('mcp__cap-kit__propose_draft_set_harness_models');
+    expect(ASSISTANT_DRAFT_TOOL_NAMES).toContain('mcp__cap-kit__propose_draft_add_model_service');
+    expect(ASSISTANT_DRAFT_TOOL_NAMES).toContain('mcp__cap-kit__propose_draft_rollback_part');
     expect(ASSISTANT_READ_TOOL_NAMES).not.toContain('mcp__cap-kit__propose_draft_edit_inputs');
     expect(prefixedNames).not.toContain('mcp__cap-kit__propose_draft_model_service_users');
 

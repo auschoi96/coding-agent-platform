@@ -54,7 +54,7 @@ const CLIENT_SRC_DIR = path.resolve(__dirname, '..');
 const EXPECTED_STOP_SOURCE_FILES: Readonly<Record<TourStopId, readonly string[]>> = {
   overview: ['pages/Overview.tsx'],
   fleet: ['pages/Fleet.tsx'],
-  models: ['pages/Models.tsx'],
+  models: ['pages/Parts.tsx'],
   evals: ['pages/Evals.tsx'],
   benchmarks: ['pages/Benchmarks.tsx'],
   changes: ['pages/ChangeSets.tsx'],
@@ -181,6 +181,7 @@ describe('GuidedTour contract tests — every TOUR_STOPS target exists on its pa
     const pageFiles = [
       'pages/Overview.tsx',
       'pages/Fleet.tsx',
+      'pages/Parts.tsx',
       'pages/Models.tsx',
       'pages/Evals.tsx',
       'pages/Benchmarks.tsx',

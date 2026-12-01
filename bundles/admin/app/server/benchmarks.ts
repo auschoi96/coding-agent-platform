@@ -745,14 +745,51 @@ export function registerBenchmarks(app: Application, asUser: AsUser, env: KitEnv
       const sessions: WorkspaceSessionOption[] = [];
       const notes: string[] = [];
 
+      const rawPart = typeof req.query.part === 'string' ? req.query.part.trim() : '';
+      let parsedPart: { kind: 'skill' | 'mcp' | 'model'; name: string; shortName: string } | null = null;
+      if (rawPart) {
+        const partMatch = /^(skill|mcp|model):([A-Za-z0-9][A-Za-z0-9._-]{0,254})$/.exec(rawPart);
+        if (!partMatch || rawPart.includes('..')) {
+          throw new Refused(
+            'part query parameter must match (skill|mcp|model):<name> with safe identifier characters',
+            400
+          );
+        }
+        const name = partMatch[2];
+        parsedPart = {
+          kind: partMatch[1] as 'skill' | 'mcp' | 'model',
+          name,
+          shortName: name.split('.').pop() ?? name,
+        };
+      }
+
       await asUser(req, async () => {
         try {
-          const rows = await sql(
-            env.warehouse,
+          let turnsSql =
             'SELECT client_session_id, max(coding_agent), max(destination_model), CAST(count(*) AS STRING), CAST(max(time) AS STRING) ' +
-              'FROM IDENTIFIER(:tbl) WHERE client_session_id IS NOT NULL GROUP BY client_session_id ORDER BY max(time) DESC LIMIT 40',
-            { tbl: turnsView }
-          );
+            'FROM IDENTIFIER(:tbl) WHERE client_session_id IS NOT NULL';
+          const turnsParams: Record<string, string> = { tbl: turnsView };
+          if (parsedPart?.kind === 'skill') {
+            turnsSql += ' AND exists(tool_calls, c -> c.skill = :partName)';
+            turnsParams.partName = parsedPart.name;
+          } else if (parsedPart?.kind === 'mcp') {
+            turnsSql += ' AND exists(tool_calls, c -> c.name LIKE :mcpPrefix)';
+            turnsParams.mcpPrefix = `mcp__${parsedPart.shortName.replace(/([%_\\])/g, '\\$1')}__%`;
+          } else if (parsedPart?.kind === 'model') {
+            turnsSql +=
+              ' AND (service_name = :partName OR service_name LIKE :svcSuffix OR destination_model = :partName)';
+            turnsParams.partName = parsedPart.name;
+            turnsParams.svcSuffix = `%.${parsedPart.shortName.replace(/([%_\\])/g, '\\$1')}`;
+          }
+          turnsSql += ' GROUP BY client_session_id ORDER BY max(time) DESC, client_session_id ASC LIMIT 40';
+
+          // Preserve exact legacy SQL text when no ?part filter is supplied so existing contract tests match.
+          const finalTurnsSql = parsedPart
+            ? turnsSql
+            : 'SELECT client_session_id, max(coding_agent), max(destination_model), CAST(count(*) AS STRING), CAST(max(time) AS STRING) ' +
+              'FROM IDENTIFIER(:tbl) WHERE client_session_id IS NOT NULL GROUP BY client_session_id ORDER BY max(time) DESC LIMIT 40';
+
+          const rows = await sql(env.warehouse, finalTurnsSql, turnsParams);
           for (const r of rows) {
             const sid = nullableText(r[0]);
             if (!sid) continue;
@@ -772,7 +809,26 @@ export function registerBenchmarks(app: Application, asUser: AsUser, env: KitEnv
         }
 
         try {
-          const rows = await sql(env.warehouse, SESSION_REVIEW_LIST_SQL, { tbl: reviewTable });
+          const reviewParams: Record<string, string> = { tbl: reviewTable };
+          let reviewSql = SESSION_REVIEW_LIST_SQL;
+          if (parsedPart) {
+            const safeLike = `%${parsedPart.shortName.replace(/([%_\\])/g, '\\$1')}%`;
+            reviewParams.partLike = safeLike;
+            const filterExpr =
+              parsedPart.kind === 'skill'
+                ? "coalesce(get_json_object(inputs, '$.signals.skills'), inputs, '') LIKE :partLike"
+                : parsedPart.kind === 'mcp'
+                  ? "coalesce(get_json_object(inputs, '$.signals.tools'), inputs, '') LIKE :partLike"
+                  : "coalesce(get_json_object(inputs, '$.signals.models'), get_json_object(inputs, '$.model'), '') LIKE :partLike";
+            reviewSql =
+              "SELECT get_json_object(inputs, '$.session_id') AS sid, " +
+              "max(coalesce(get_json_object(inputs, '$.harness'), get_json_object(inputs, '$.coding_agent'))), " +
+              "max(coalesce(get_json_object(inputs, '$.signals.models[0]'), get_json_object(inputs, '$.model'))), " +
+              'CAST(count(*) AS STRING) ' +
+              `FROM IDENTIFIER(:tbl) WHERE get_json_object(inputs, '$.session_id') IS NOT NULL AND (${filterExpr}) ` +
+              'GROUP BY 1 ORDER BY sid ASC LIMIT 40';
+          }
+          const rows = await sql(env.warehouse, reviewSql, reviewParams);
           for (const r of rows) {
             const sid = nullableText(r[0]);
             if (!sid) continue;

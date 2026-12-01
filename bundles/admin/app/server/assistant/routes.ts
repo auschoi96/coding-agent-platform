@@ -30,9 +30,11 @@ import {
   SAFE_ID_RE,
   createDraftLauncher,
   hasPathMeta,
+  validateAddModelServiceDraftInput,
   validateAdoptInput,
   validateEditInputsDraftInput,
   validatePromoteBaselineInput,
+  validateRollbackPartDraftInput,
   validateSetHarnessModelsDraftInput,
   type LaunchedDraftRun,
   type ValidatedAdoptInput,
@@ -656,6 +658,8 @@ export function registerAssistantRoutes(
             ...(input.baseRelease !== undefined ? { baseRelease: input.baseRelease } : {}),
             ...(input.diffLines !== undefined ? { diffLines: input.diffLines } : {}),
             ...(input.kitYamlHasComments !== undefined ? { kitYamlHasComments: input.kitYamlHasComments } : {}),
+            ...(input.warnings !== undefined ? { warnings: input.warnings } : {}),
+            ...(input.hasInvisibleUnicode !== undefined ? { hasInvisibleUnicode: input.hasInvisibleUnicode } : {}),
           });
           pendingDrafts.push(proposal);
           return proposal;
@@ -818,6 +822,33 @@ export function registerAssistantRoutes(
           throw new DraftRefused(checked.error, 400, checked.nextAction);
         }
         launched = await draftLauncher.launchEditInputs(req, asUser, checked.value);
+      } else if (proposal.action === 'add_model_service') {
+        const checked = validateAddModelServiceDraftInput(
+          {
+            changeId: proposal.changeId,
+            editsJson: proposal.editsJson,
+            note: typeof proposal.params.note === 'string' ? proposal.params.note : '',
+            expectedInstalledDigest: proposal.installedDigest,
+            expectedBaseRelease: proposal.baseRelease,
+          },
+          env.target
+        );
+        if (!checked.ok) {
+          throw new DraftRefused(checked.error, 400, checked.nextAction);
+        }
+        launched = await draftLauncher.launchAddModelService(req, asUser, checked.value);
+      } else if (proposal.action === 'rollback_part') {
+        const checked = validateRollbackPartDraftInput({
+          changeId: proposal.changeId,
+          editsJson: proposal.editsJson,
+          note: typeof proposal.params.note === 'string' ? proposal.params.note : '',
+          expectedInstalledDigest: proposal.installedDigest,
+          expectedBaseRelease: proposal.baseRelease,
+        });
+        if (!checked.ok) {
+          throw new DraftRefused(checked.error, 400, checked.nextAction);
+        }
+        launched = await draftLauncher.launchRollbackPart(req, asUser, checked.value);
       } else {
         const checked = validateSetHarnessModelsDraftInput({
           changeId: proposal.changeId,

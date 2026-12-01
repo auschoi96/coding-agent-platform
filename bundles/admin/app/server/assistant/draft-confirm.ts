@@ -26,11 +26,18 @@ const VALID_ACTIONS: ReadonlySet<string> = new Set<AssistantDraftAction>([
   'promote_baseline',
   'edit_inputs',
   'set_harness_models',
+  'add_model_service',
+  'rollback_part',
 ]);
 const VALID_EDIT_OPS: ReadonlySet<string> = new Set<InputEditOpName>(['set', 'delete', 'add_unique', 'remove']);
 
 function isInputEditAction(action: AssistantDraftAction): boolean {
-  return action === 'edit_inputs' || action === 'set_harness_models';
+  return (
+    action === 'edit_inputs' ||
+    action === 'set_harness_models' ||
+    action === 'add_model_service' ||
+    action === 'rollback_part'
+  );
 }
 
 export interface SignDraftProposalInput {
@@ -47,6 +54,8 @@ export interface SignDraftProposalInput {
   baseRelease?: string;
   diffLines?: InputEditDiffLine[];
   kitYamlHasComments?: boolean;
+  warnings?: string[];
+  hasInvisibleUnicode?: boolean;
 }
 
 export interface VerifiedDraftProposal {
@@ -63,6 +72,8 @@ export interface VerifiedDraftProposal {
   baseRelease?: string;
   diffLines?: InputEditDiffLine[];
   kitYamlHasComments?: boolean;
+  warnings?: string[];
+  hasInvisibleUnicode?: boolean;
   expiresAt: string;
 }
 
@@ -95,6 +106,8 @@ interface SignedPayload {
   baseRelease?: string;
   diffLines?: InputEditDiffLine[];
   kitYamlHasComments?: boolean;
+  warnings?: string[];
+  hasInvisibleUnicode?: boolean;
   expiresAt: string;
 }
 
@@ -153,6 +166,8 @@ function parseSignedPayload(raw: unknown): SignedPayload | null {
   let baseRelease: string | undefined;
   let diffLines: InputEditDiffLine[] | undefined;
   let kitYamlHasComments: boolean | undefined;
+  let warnings: string[] | undefined;
+  let hasInvisibleUnicode: boolean | undefined;
 
   if (raw.editsJson !== undefined) {
     if (typeof raw.editsJson !== 'string' || !raw.editsJson.trim()) return null;
@@ -176,6 +191,14 @@ function parseSignedPayload(raw: unknown): SignedPayload | null {
   if (raw.kitYamlHasComments !== undefined) {
     if (typeof raw.kitYamlHasComments !== 'boolean') return null;
     kitYamlHasComments = raw.kitYamlHasComments;
+  }
+  if (raw.warnings !== undefined) {
+    if (!Array.isArray(raw.warnings) || !raw.warnings.every((w) => typeof w === 'string')) return null;
+    warnings = raw.warnings;
+  }
+  if (raw.hasInvisibleUnicode !== undefined) {
+    if (typeof raw.hasInvisibleUnicode !== 'boolean') return null;
+    hasInvisibleUnicode = raw.hasInvisibleUnicode;
   }
 
   if (isInputEditAction(action)) {
@@ -203,6 +226,8 @@ function parseSignedPayload(raw: unknown): SignedPayload | null {
     ...(baseRelease !== undefined ? { baseRelease } : {}),
     ...(diffLines !== undefined ? { diffLines } : {}),
     ...(kitYamlHasComments !== undefined ? { kitYamlHasComments } : {}),
+    ...(warnings !== undefined ? { warnings } : {}),
+    ...(hasInvisibleUnicode !== undefined ? { hasInvisibleUnicode } : {}),
     expiresAt: raw.expiresAt,
   };
 }
@@ -264,6 +289,8 @@ export class DraftConfirmStore {
       ...(input.baseRelease !== undefined ? { baseRelease: input.baseRelease } : {}),
       ...(input.diffLines !== undefined ? { diffLines: input.diffLines } : {}),
       ...(input.kitYamlHasComments !== undefined ? { kitYamlHasComments: input.kitYamlHasComments } : {}),
+      ...(input.warnings !== undefined ? { warnings: input.warnings } : {}),
+      ...(input.hasInvisibleUnicode !== undefined ? { hasInvisibleUnicode: input.hasInvisibleUnicode } : {}),
       expiresAt,
     };
     const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
@@ -278,6 +305,8 @@ export class DraftConfirmStore {
       params: input.params,
       ...(input.diffLines !== undefined ? { diffLines: input.diffLines } : {}),
       ...(input.kitYamlHasComments !== undefined ? { kitYamlHasComments: input.kitYamlHasComments } : {}),
+      ...(input.warnings !== undefined ? { warnings: input.warnings } : {}),
+      ...(input.hasInvisibleUnicode !== undefined ? { hasInvisibleUnicode: input.hasInvisibleUnicode } : {}),
       ...(input.installedDigest !== undefined ? { installedDigest: input.installedDigest } : {}),
       ...(input.baseRelease !== undefined ? { baseRelease: input.baseRelease } : {}),
       expiresAt,
@@ -369,6 +398,8 @@ export class DraftConfirmStore {
         ...(payload.baseRelease !== undefined ? { baseRelease: payload.baseRelease } : {}),
         ...(payload.diffLines !== undefined ? { diffLines: payload.diffLines } : {}),
         ...(payload.kitYamlHasComments !== undefined ? { kitYamlHasComments: payload.kitYamlHasComments } : {}),
+        ...(payload.warnings !== undefined ? { warnings: payload.warnings } : {}),
+        ...(payload.hasInvisibleUnicode !== undefined ? { hasInvisibleUnicode: payload.hasInvisibleUnicode } : {}),
         expiresAt: payload.expiresAt,
       },
       commit,

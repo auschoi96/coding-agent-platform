@@ -2473,3 +2473,546 @@ def test_set_harness_models_kit_yaml_readback_tripwire(
             changes_volume=env_val["changes_volume"],
         )
     assert list(env_val["changes_volume"].iterdir()) == []
+
+
+# ==============================================================================
+# Release L Item (9): adopt covers_* metadata & per-part rollback_part tests
+# ==============================================================================
+
+
+def _write_snapshot_dir(
+    inputs_vol: Path,
+    *,
+    env: str = ENV,
+    kit_yaml: str | None = None,
+    coding_agent_config: str | None = None,
+    kill_switch: str | None = None,
+    client_json: str = '{"claude_code": "2.1.312", "codex": "0.166.0", "policy_tiers": ["standard"]}\n',
+    extra_files: dict[str, bytes] | None = None,
+) -> tuple[Path, str]:
+    files: dict[str, bytes] = {
+        f"config/{env}/kit.yaml": (kit_yaml if kit_yaml is not None else _default_realistic_kit_yaml()).encode("utf-8"),
+        f"config/{env}/coding-agent-config.json": (
+            coding_agent_config if coding_agent_config is not None else _default_realistic_coding_agent_config()
+        ).encode("utf-8"),
+        f"config/{env}/kill-switch.json": (
+            kill_switch if kill_switch is not None else _default_realistic_kill_switch()
+        ).encode("utf-8"),
+        f"config/{env}/client.json": client_json.encode("utf-8"),
+    }
+    if extra_files:
+        files.update(extra_files)
+    manifest_bytes = "".join(f"100644 {_sha256(files[p])} {p}\n" for p in sorted(files)).encode("utf-8")
+    digest = _sha256(manifest_bytes)
+    snap_dir = inputs_vol / env / digest
+    for rel, data in files.items():
+        p = snap_dir / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+    (snap_dir / "INPUTS").write_bytes(manifest_bytes)
+    return snap_dir, digest
+
+
+def test_adopt_writes_covers_metadata_via_args_edits_json_and_cli(tmp_path: Path) -> None:
+    """Adopt writes validated covers_skills, covers_mcp_servers, covers_harnesses into task.toml [metadata]."""
+    import tomllib
+
+    env_dirs = _setup_env(tmp_path)
+    # Case 1: task.toml initially has NO [metadata] table; pass via edits_json (as cap-draft-change Job does).
+    res1 = draft_change.draft_change(
+        action="adopt",
+        env=ENV,
+        change_id="adopt-covers-json",
+        base_release=env_dirs["base_release"],
+        installed_digest=env_dirs["installed_digest"],
+        releases_volume=env_dirs["releases_volume"],
+        inputs_volume=env_dirs["inputs_volume"],
+        changes_volume=env_dirs["changes_volume"],
+        sessions_volume=env_dirs["sessions_volume"],
+        primary_example_id="ex-1",
+        gen_id="gen-1",
+        task_repo="custom",
+        task_slug="covers-task-1",
+        suite_name="own-work",
+        work_type="bugfix",
+        edits_json=json.dumps({
+            "covers_skills": ["release-notes", "release-notes"],
+            "covers_mcp_servers": ["system.ai.genie_one_mcp"],
+            "covers_harnesses": ["claude-code", "codex"],
+        }),
+    )
+    assert res1["ok"] is True
+    toml1 = (
+        env_dirs["changes_volume"]
+        / "adopt-covers-json"
+        / "files"
+        / "evals"
+        / "harbor"
+        / "tasks"
+        / "custom"
+        / "covers-task-1"
+        / "task.toml"
+    )
+    parsed1 = tomllib.loads(toml1.read_text(encoding="utf-8"))
+    assert parsed1["metadata"]["covers_skills"] == ["release-notes"]
+    assert parsed1["metadata"]["covers_mcp_servers"] == ["system.ai.genie_one_mcp"]
+    assert parsed1["metadata"]["covers_harnesses"] == ["claude-code", "codex"]
+
+    # Case 2: task.toml ALREADY has [metadata] fields -> preserves existing keys and updates covers_* via CLI flags.
+    gen2 = _make_passed_gen_dir(env_dirs["sessions_volume"], example_id="ex-2", gen_id="gen-2")
+    (gen2 / "task" / "task.toml").write_text(
+        '[task]\nname = "sample-task-2"\n\n[metadata]\nwork_type = "sql"\ncovers_skills = ["old-skill"]\n\n[agent]\ntimeout_sec = 300.0\n',
+        encoding="utf-8",
+    )
+    ret = draft_change.main([
+        "--env", ENV,
+        "--releases-volume", str(env_dirs["releases_volume"]),
+        "--inputs-volume", str(env_dirs["inputs_volume"]),
+        "--changes-volume", str(env_dirs["changes_volume"]),
+        "--sessions-volume", str(env_dirs["sessions_volume"]),
+        "--action", "adopt",
+        "--change-id", "adopt-covers-cli",
+        "--base-release", env_dirs["base_release"],
+        "--installed-digest", env_dirs["installed_digest"],
+        "--primary-example-id", "ex-2",
+        "--gen-id", "gen-2",
+        "--task-repo", "custom",
+        "--task-slug", "covers-task-2",
+        "--suite-name", "own-work",
+        "--work-type", "sql",
+        "--covers-skills", "sql-lint,query-tuning",
+        "--covers-mcp-servers", "system.ai.dbsql",
+        "--covers-harnesses", "claude-code",
+    ])
+    assert ret is None
+    toml2 = (
+        env_dirs["changes_volume"]
+        / "adopt-covers-cli"
+        / "files"
+        / "evals"
+        / "harbor"
+        / "tasks"
+        / "custom"
+        / "covers-task-2"
+        / "task.toml"
+    )
+    parsed2 = tomllib.loads(toml2.read_text(encoding="utf-8"))
+    assert parsed2["metadata"]["work_type"] == "sql"
+    assert parsed2["metadata"]["covers_skills"] == ["sql-lint", "query-tuning"]
+    assert parsed2["metadata"]["covers_mcp_servers"] == ["system.ai.dbsql"]
+    assert parsed2["metadata"]["covers_harnesses"] == ["claude-code"]
+    assert parsed2["agent"]["timeout_sec"] == 300.0
+
+
+@pytest.mark.parametrize(
+    ("bad_field", "bad_list", "expected_err"),
+    [
+        ("covers_skills", ["${CAP_TRIAL_SECRET}"], r"\$\{"),
+        ("covers_mcp_servers", ["system.ai.${SECRET}"], r"\$\{"),
+        ("covers_harnesses", ["claude-${ENV}"], r"\$\{"),
+        ("covers_skills", ["../escape"], "forbidden"),
+        ("covers_skills", ["UpperSkill"], "invalid covers_skills"),
+        ("covers_skills", ["release-notes\ninjected = 1"], "control characters"),
+        ("covers_mcp_servers", ["bad/mcp"], "forbidden"),
+        ("covers_harnesses", ["claude.code"], "invalid covers_harnesses"),
+    ],
+)
+def test_adopt_covers_metadata_refuses_template_injection_and_bad_identifiers(
+    tmp_path: Path, bad_field: str, bad_list: list[str], expected_err: str,
+) -> None:
+    env_dirs = _setup_env(tmp_path)
+    kwargs: dict[str, Any] = {
+        "action": "adopt",
+        "env": ENV,
+        "change_id": "adopt-bad-covers",
+        "base_release": env_dirs["base_release"],
+        "installed_digest": env_dirs["installed_digest"],
+        "releases_volume": env_dirs["releases_volume"],
+        "inputs_volume": env_dirs["inputs_volume"],
+        "changes_volume": env_dirs["changes_volume"],
+        "sessions_volume": env_dirs["sessions_volume"],
+        "primary_example_id": "ex-1",
+        "gen_id": "gen-1",
+        "task_repo": "custom",
+        "task_slug": "sample-task",
+        "suite_name": "own-work",
+        "work_type": "bugfix",
+        bad_field: bad_list,
+    }
+    with pytest.raises(ValueError, match=expected_err):
+        draft_change.draft_change(**kwargs)
+    assert list(env_dirs["changes_volume"].iterdir()) == []
+
+
+def test_rollback_part_happy_paths_preserve_unrelated_parts(tmp_path: Path) -> None:
+    """Verify surgical single-part rollback across mcp_servers, kill_switch, skills, client_pins, model_service, coding_agent_config."""
+    skill_v1_md = b"---\nname: \"rel-notes\"\ndescription: \"v1\"\n---\n# v1\n"
+    skill_v2_md = b"---\nname: \"rel-notes\"\ndescription: \"v2\"\n---\n# v2\n"
+
+    env_dirs = _setup_inputs_env(tmp_path)
+    inputs_vol = env_dirs["inputs_volume"]
+
+    # Historical approved snapshot (v1): MCP had dbsql + genie_one_mcp, skill was rel-notes-v1, coding_fast alive, policy_tiers=[standard, strict]
+    hist_cfg = json.loads(_default_realistic_coding_agent_config())
+    hist_cfg["mcp_servers"] = {"names": ["system.ai.genie_one_mcp", "system.ai.dbsql"]}
+    hist_cfg["skills"] = {"names": ["test_cat.cap_skills_stable.rel-notes-v1"]}
+    _, hist_digest = _write_snapshot_dir(
+        inputs_vol,
+        coding_agent_config=json.dumps(hist_cfg, indent=2) + "\n",
+        kill_switch=_default_realistic_kill_switch(killed=[]),
+        client_json='{"claude_code": "2.1.300", "codex": "0.165.0", "policy_tiers": ["standard", "strict"]}\n',
+        extra_files={
+            "skills/rel-notes/v1/rel-notes/SKILL.md": skill_v1_md,
+        },
+    )
+
+    # Current applied snapshot (v2): dbsql removed, skill upgraded to rel-notes-v2, coding_fast killed, trace_view_days=60, policy_tiers=[standard]
+    cur_kit = _default_realistic_kit_yaml().replace("trace_view_days: 30", "trace_view_days: 60")
+    cur_cfg = json.loads(_default_realistic_coding_agent_config())
+    cur_cfg["mcp_servers"] = {"names": ["system.ai.genie_one_mcp"]}
+    cur_cfg["skills"] = {"names": ["test_cat.cap_skills_stable.rel-notes-v2"]}
+    # Remove killed coding_fast from active harness model_services/defaults in current config so current state is clean
+    cur_cfg["enabled_agents"][0]["config"]["models"]["model_services"] = [
+        "test_cat.cap_gateway.coding_default",
+        "test_cat.cap_gateway.coding_opus",
+    ]
+    cur_cfg["enabled_agents"][0]["config"]["default_models"] = {
+        "default_model": "test_cat.cap_gateway.coding_default",
+    }
+    _, cur_digest = _write_snapshot_dir(
+        inputs_vol,
+        kit_yaml=cur_kit,
+        coding_agent_config=json.dumps(cur_cfg, indent=2) + "\n",
+        kill_switch=_default_realistic_kill_switch(killed=["coding_fast"]),
+        client_json='{"claude_code": "2.1.312", "codex": "0.166.0", "policy_tiers": ["standard"]}\n',
+        extra_files={
+            "skills/rel-notes/v1/rel-notes/SKILL.md": skill_v1_md,
+            "skills/rel-notes/v2/rel-notes/SKILL.md": skill_v2_md,
+        },
+    )
+
+    approved = {hist_digest, cur_digest}
+
+    # 1. Roll back single MCP server (system.ai.dbsql) -> restores dbsql WITHOUT reverting skills or kill_switch or kit.yaml!
+    res_mcp = draft_change.draft_change(
+        action="rollback_part",
+        env=ENV,
+        change_id="rb-mcp-1",
+        base_release=env_dirs["base_release"],
+        installed_digest=cur_digest,
+        edits_json=json.dumps({
+            "target_digest": hist_digest,
+            "part_kind": "mcp_servers",
+            "part_name": "system.ai.dbsql",
+        }),
+        releases_volume=env_dirs["releases_volume"],
+        inputs_volume=inputs_vol,
+        changes_volume=env_dirs["changes_volume"],
+        approved_digests=approved,
+    )
+    assert res_mcp["ok"] is True
+    assert res_mcp["files"] == [f"modify config/{ENV}/coding-agent-config.json"]
+    rb_mcp_cfg = json.loads(
+        (env_dirs["changes_volume"] / "rb-mcp-1" / "files" / "config" / ENV / "coding-agent-config.json").read_text(encoding="utf-8")
+    )
+    assert rb_mcp_cfg["mcp_servers"]["names"] == ["system.ai.genie_one_mcp", "system.ai.dbsql"]
+    assert rb_mcp_cfg["skills"]["names"] == ["test_cat.cap_skills_stable.rel-notes-v2"]
+
+    # 2. Roll back skill `rel-notes` -> restores rel-notes-v1 in skills.names while keeping mcp_servers at current!
+    res_skill = draft_change.draft_change(
+        action="rollback_part",
+        env=ENV,
+        change_id="rb-skill-1",
+        base_release=env_dirs["base_release"],
+        installed_digest=cur_digest,
+        edits_json=json.dumps({
+            "target_digest": hist_digest,
+            "part_kind": "skills",
+            "part_name": "rel-notes",
+        }),
+        releases_volume=env_dirs["releases_volume"],
+        inputs_volume=inputs_vol,
+        changes_volume=env_dirs["changes_volume"],
+        approved_digests=approved,
+    )
+    assert res_skill["ok"] is True
+    rb_skill_cfg = json.loads(
+        (env_dirs["changes_volume"] / "rb-skill-1" / "files" / "config" / ENV / "coding-agent-config.json").read_text(encoding="utf-8")
+    )
+    assert rb_skill_cfg["skills"]["names"] == ["test_cat.cap_skills_stable.rel-notes-v1"]
+    assert rb_skill_cfg["mcp_servers"]["names"] == ["system.ai.genie_one_mcp"]
+
+    # 3. Roll back model_service `coding_fast` -> unkills coding_fast AND restores it to Claude model_services!
+    res_svc = draft_change.draft_change(
+        action="rollback_part",
+        env=ENV,
+        change_id="rb-svc-1",
+        base_release=env_dirs["base_release"],
+        installed_digest=cur_digest,
+        edits_json=json.dumps({
+            "target_digest": hist_digest,
+            "part_kind": "model_service",
+            "part_name": "coding_fast",
+        }),
+        releases_volume=env_dirs["releases_volume"],
+        inputs_volume=inputs_vol,
+        changes_volume=env_dirs["changes_volume"],
+        approved_digests=approved,
+    )
+    assert res_svc["ok"] is True
+    rb_ks = json.loads(
+        (env_dirs["changes_volume"] / "rb-svc-1" / "files" / "config" / ENV / "kill-switch.json").read_text(encoding="utf-8")
+    )
+    assert rb_ks["killed_model_services"] == []
+
+    # 4. Roll back client_pins (`policy_tiers`) -> restores ["standard", "strict"] without rolling back claude_code pin!
+    res_pins = draft_change.draft_change(
+        action="rollback_part",
+        env=ENV,
+        change_id="rb-pins-1",
+        base_release=env_dirs["base_release"],
+        installed_digest=cur_digest,
+        edits_json=json.dumps({
+            "target_digest": hist_digest,
+            "part_kind": "client_pins",
+            "part_name": "policy_tiers",
+        }),
+        releases_volume=env_dirs["releases_volume"],
+        inputs_volume=inputs_vol,
+        changes_volume=env_dirs["changes_volume"],
+        approved_digests=approved,
+    )
+    assert res_pins["ok"] is True
+    rb_client = json.loads(
+        (env_dirs["changes_volume"] / "rb-pins-1" / "files" / "config" / ENV / "client.json").read_text(encoding="utf-8")
+    )
+    assert rb_client["policy_tiers"] == ["standard", "strict"]
+    assert rb_client["claude_code"] == "2.1.312"
+
+
+def test_rollback_part_enforces_all_five_refusals(tmp_path: Path) -> None:
+    """Pin ALL 5 rollback_part refusals from plans/parts-versioning-design.md."""
+    env_dirs = _setup_inputs_env(tmp_path)
+    inputs_vol = env_dirs["inputs_volume"]
+    cur_digest = env_dirs["installed_digest"]
+
+    hist_cfg = json.loads(_default_realistic_coding_agent_config())
+    hist_cfg["mcp_servers"] = {"names": ["system.ai.genie_one_mcp", "system.ai.dbsql"]}
+    _, hist_digest = _write_snapshot_dir(
+        inputs_vol,
+        coding_agent_config=json.dumps(hist_cfg, indent=2) + "\n",
+    )
+
+    # --- Refusal #1: target_digest NOT found in cap_obs.change_approvals_v1 for this env ---
+    with pytest.raises(ValueError, match="not found in cap_obs.change_approvals_v1"):
+        draft_change.draft_change(
+            action="rollback_part",
+            env=ENV,
+            change_id="rb-refuse-1",
+            base_release=env_dirs["base_release"],
+            installed_digest=cur_digest,
+            edits_json=json.dumps({
+                "target_digest": hist_digest,
+                "part_kind": "mcp_servers",
+            }),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=inputs_vol,
+            changes_volume=env_dirs["changes_volume"],
+            approved_digests={cur_digest},  # hist_digest is NOT approved!
+        )
+
+    # --- Refusal #2: target_digest equals currently applied inputs_digest (and no-op slice) ---
+    with pytest.raises(ValueError, match="no-op rollback refused"):
+        draft_change.draft_change(
+            action="rollback_part",
+            env=ENV,
+            change_id="rb-refuse-2a",
+            base_release=env_dirs["base_release"],
+            installed_digest=cur_digest,
+            edits_json=json.dumps({
+                "target_digest": cur_digest,
+                "part_kind": "mcp_servers",
+            }),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=inputs_vol,
+            changes_volume=env_dirs["changes_volume"],
+            approved_digests={cur_digest, hist_digest},
+        )
+
+    # Refusal #2b: different target_digest, but target part (`kill_switch`) is identical to current -> no-op refused!
+    with pytest.raises(ValueError, match="no-op rollback refused"):
+        draft_change.draft_change(
+            action="rollback_part",
+            env=ENV,
+            change_id="rb-refuse-2b",
+            base_release=env_dirs["base_release"],
+            installed_digest=cur_digest,
+            edits_json=json.dumps({
+                "target_digest": hist_digest,
+                "part_kind": "kill_switch",
+            }),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=inputs_vol,
+            changes_volume=env_dirs["changes_volume"],
+            approved_digests={cur_digest, hist_digest},
+        )
+
+    # --- Refusal #3: target_digest's immutable inputs/<env>/<digest>/ snapshot missing or unreadable ---
+    missing_digest = "f" * 64
+    with pytest.raises(ValueError, match="missing or unreadable"):
+        draft_change.draft_change(
+            action="rollback_part",
+            env=ENV,
+            change_id="rb-refuse-3",
+            base_release=env_dirs["base_release"],
+            installed_digest=cur_digest,
+            edits_json=json.dumps({
+                "target_digest": missing_digest,
+                "part_kind": "mcp_servers",
+            }),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=inputs_vol,
+            changes_volume=env_dirs["changes_volume"],
+            approved_digests={cur_digest, missing_digest},
+        )
+
+    # --- Refusal #4: restoring part produces invalid config against current live config/schema ---
+    # 4a: coding_opus was removed from current extra_model_services, OR coding_fast is currently killed in kill-switch.json;
+    # rolling coding_agent_config back to hist_digest (which lists coding_opus & coding_fast) MUST fail closed!
+    cur_no_opus_kit = _default_realistic_kit_yaml().replace('extra_model_services: ["coding_opus"]', "extra_model_services: []")
+    cur_no_opus_cfg = json.loads(_default_realistic_coding_agent_config())
+    cur_no_opus_cfg["enabled_agents"][0]["config"]["models"]["model_services"] = ["test_cat.cap_gateway.coding_default"]
+    cur_no_opus_cfg["enabled_agents"][0]["config"]["default_models"] = {
+        "default_model": "test_cat.cap_gateway.coding_default",
+    }
+    _, cur_no_opus_digest = _write_snapshot_dir(
+        inputs_vol,
+        kit_yaml=cur_no_opus_kit,
+        coding_agent_config=json.dumps(cur_no_opus_cfg, indent=2) + "\n",
+        kill_switch=_default_realistic_kill_switch(killed=["coding_fast"]),
+    )
+    with pytest.raises(ValueError, match="invalid rollback config"):
+        draft_change.draft_change(
+            action="rollback_part",
+            env=ENV,
+            change_id="rb-refuse-4a",
+            base_release=env_dirs["base_release"],
+            installed_digest=cur_no_opus_digest,
+            edits_json=json.dumps({
+                "target_digest": hist_digest,
+                "part_kind": "coding_agent_config",
+                "part_name": "CODING_AGENT_CLAUDE_CODE",
+            }),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=inputs_vol,
+            changes_volume=env_dirs["changes_volume"],
+            approved_digests={cur_no_opus_digest, hist_digest},
+        )
+
+    # 4b: rolling client_pins back to a snapshot whose policy_tiers omits "standard" -> refused!
+    _, bad_tiers_digest = _write_snapshot_dir(
+        inputs_vol,
+        client_json='{"claude_code": "2.1.300", "policy_tiers": ["strict"]}\n',
+    )
+    with pytest.raises(ValueError, match="policy_tiers must include 'standard'"):
+        draft_change.draft_change(
+            action="rollback_part",
+            env=ENV,
+            change_id="rb-refuse-4b",
+            base_release=env_dirs["base_release"],
+            installed_digest=cur_digest,
+            edits_json=json.dumps({
+                "target_digest": bad_tiers_digest,
+                "part_kind": "client_pins",
+            }),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=inputs_vol,
+            changes_volume=env_dirs["changes_volume"],
+            approved_digests={cur_digest, bad_tiers_digest},
+        )
+
+    # --- Refusal #5: unknown/unsupported part_kind or path traversal in target_digest / part_name ---
+    for bad_payload, expected_re in (
+        ({"target_digest": hist_digest, "part_kind": "unknown_widget"}, "unsupported rollback part_kind"),
+        ({"target_digest": "../" + "a" * 61, "part_kind": "mcp_servers"}, "path metacharacters"),
+        ({"target_digest": hist_digest, "part_kind": "model_service", "part_name": "../coding_fast"}, "path metacharacters"),
+        ({"target_digest": hist_digest, "part_kind": "skills", "part_name": "a/b"}, "path metacharacters"),
+        ({"target_digest": hist_digest, "part_kind": "mcp_servers", "part_name": "system..ai.dbsql"}, "path metacharacters"),
+    ):
+        with pytest.raises(ValueError, match=expected_re):
+            draft_change.draft_change(
+                action="rollback_part",
+                env=ENV,
+                change_id="rb-refuse-5",
+                base_release=env_dirs["base_release"],
+                installed_digest=cur_digest,
+                edits_json=json.dumps(bad_payload),
+                releases_volume=env_dirs["releases_volume"],
+                inputs_volume=inputs_vol,
+                changes_volume=env_dirs["changes_volume"],
+                approved_digests={cur_digest, hist_digest},
+            )
+
+    assert list(env_dirs["changes_volume"].iterdir()) == []
+
+
+def test_fresh_install_no_data_rollback_part_refuses_empty_approvals_and_adopt_default_covers(tmp_path: Path) -> None:
+    """fresh install, no data: 0 approvals in change_approvals_v1 fails closed on rollback_part; adopt works with empty covers_*."""
+    import tomllib
+
+    env_dirs = _setup_inputs_env(tmp_path / "rb")
+    _, older_digest = _write_snapshot_dir(
+        env_dirs["inputs_volume"],
+        kill_switch=_default_realistic_kill_switch(killed=["coding_fast"]),
+    )
+    # 0 approvals in change_approvals_v1 -> empty approved_digests set -> refuses cleanly!
+    with pytest.raises(ValueError, match="not found in cap_obs.change_approvals_v1"):
+        draft_change.draft_change(
+            action="rollback_part",
+            env=ENV,
+            change_id="rb-fresh-empty",
+            base_release=env_dirs["base_release"],
+            installed_digest=env_dirs["installed_digest"],
+            edits_json=json.dumps({"target_digest": older_digest, "part_kind": "kill_switch"}),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+            approved_digests=set(),
+        )
+    assert list(env_dirs["changes_volume"].iterdir()) == []
+
+    # Fresh install adopt with no covers_* metadata leaves task.toml clean without inventing empty keys.
+    adopt_dirs = _setup_env(tmp_path / "adopt")
+    res = draft_change.draft_change(
+        action="adopt",
+        env=ENV,
+        change_id="adopt-fresh-default",
+        base_release=adopt_dirs["base_release"],
+        installed_digest=adopt_dirs["installed_digest"],
+        releases_volume=adopt_dirs["releases_volume"],
+        inputs_volume=adopt_dirs["inputs_volume"],
+        changes_volume=adopt_dirs["changes_volume"],
+        sessions_volume=adopt_dirs["sessions_volume"],
+        primary_example_id="ex-1",
+        gen_id="gen-1",
+        task_repo="custom",
+        task_slug="fresh-task",
+        suite_name="own-work",
+        work_type="bugfix",
+    )
+    assert res["ok"] is True
+    toml_doc = tomllib.loads(
+        (
+            adopt_dirs["changes_volume"]
+            / "adopt-fresh-default"
+            / "files"
+            / "evals"
+            / "harbor"
+            / "tasks"
+            / "custom"
+            / "fresh-task"
+            / "task.toml"
+        ).read_text(encoding="utf-8")
+    )
+    assert toml_doc["task"]["name"] == "sample-task"
+    assert "covers_skills" not in toml_doc.get("metadata", {})

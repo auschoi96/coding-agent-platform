@@ -1,0 +1,1198 @@
+import { useMemo, useState } from 'react';
+import { Link, useSearchParams } from 'react-router';
+import {
+  Alert,
+  AlertDescription,
+  AlertTitle,
+  Badge,
+  Button,
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@databricks/appkit-ui/react';
+import {
+  AlertTriangle,
+  BookOpen,
+  Code2,
+  Cpu,
+  FlaskConical,
+  History,
+  Pencil,
+  Power,
+  Shield,
+  Sparkles,
+  Terminal,
+  Users,
+  Wrench,
+} from 'lucide-react';
+import { AddModelServiceForm } from '@/components/AddModelServiceForm';
+import { MeasureCandidateModal, type MeasureCandidateTarget } from '@/components/MeasureCandidateModal';
+import { QuickEditDraftDialog, type QuickEditInitialState } from '@/components/QuickEditDraftDialog';
+import { RollbackPartDialog, type RollbackTarget } from '@/components/RollbackPartDialog';
+import { DataState, Failed, Loading, Nothing, PageHeader, Panel } from '@/components/ui';
+import { agentLabel, count, money, ratio, shortModel, utc } from '@/lib/format';
+import { useCatalogParams, useJson } from '@/lib/kit';
+import { useSwrAnalyticsQuery } from '@/lib/swr-query';
+import type { ConfigView, ServicesResponse, ServiceView } from '@/lib/types';
+import type { PendingDraftProposal } from '../../../shared/assistant-types';
+import {
+  DRIFT_BADGE_LABEL,
+  type PartCoverageItem,
+  type PartModelServiceRow,
+  type PartTabId,
+  type PartsCoverageResponse,
+  type PartsOverviewResponse,
+} from '../../../shared/parts-types';
+import { PAGE_PLAIN_COPY } from '../../../shared/tour-content';
+
+const TAB_ITEMS: ReadonlyArray<{ id: PartTabId; label: string }> = [
+  { id: 'models', label: 'Models' },
+  { id: 'mcp', label: 'Tools (MCP)' },
+  { id: 'skills', label: 'Skills' },
+  { id: 'harnesses', label: 'Harnesses & policy' },
+];
+
+const harnessesFromLive = (s: ServiceView | null): string[] => {
+  if (!s) return [];
+  return [
+    s.apiTypes.includes('anthropic/v1/messages') && 'Claude Code',
+    s.apiTypes.includes('codex/v1/responses') && 'Codex',
+  ].filter((x): x is string => Boolean(x));
+};
+
+function formatCoverageBadge(cov: PartCoverageItem | undefined, totalTrials30d: number): string {
+  const tasks = cov?.declaredTasks.length ?? 0;
+  const invoked = cov?.invokedTrials ?? 0;
+  return `${tasks} task${tasks === 1 ? '' : 's'} · ${invoked}/${totalTrials30d} trials (30d)`;
+}
+
+function synthesizeFallbackModelRows(
+  legacyServices: ServicesResponse | null,
+  legacyConfig: ConfigView | null,
+  catalog: string
+): PartModelServiceRow[] {
+  if (!legacyServices?.services) return [];
+  return legacyServices.services.map((svc) => {
+    const shortName = shortModel(svc.name);
+    const listedInHarnesses = (legacyConfig?.agents ?? [])
+      .filter((a) => a.models.includes(svc.name))
+      .map((a) => a.agent);
+    return {
+      shortName,
+      fqn: svc.name.includes('.') ? svc.name : `${catalog}.cap_gateway.${shortName}`,
+      isBaseService: ['coding_default', 'coding_fast', 'coding_codex'].includes(shortName),
+      isAdminOnly: shortName === 'cap_assistant',
+      killed: false,
+      listedInHarnesses,
+      live: svc,
+      pricingDestinationModel: svc.destinations[0] ?? null,
+      repo: {
+        present: true,
+        destinations: [...svc.destinations],
+        fallbacks: [...svc.fallbacks],
+        sourceFile: 'bundles/core/resources/model_services.yml',
+      },
+      hasDrift: false,
+      driftSummary: null,
+      healthStatus: 'live',
+    };
+  });
+}
+
+function ModelUsagePanel() {
+  const params = useCatalogParams();
+  const { data, loading, error, asOf, refreshing, warming } = useSwrAnalyticsQuery('service_usage_7d', params);
+  return (
+    <Panel
+      title="Model service use and cost, last 7 days"
+      description="Every model service called in this workspace, the kit's and any others"
+      source="cap_obs.gateway_daily and cap_obs.gateway_cost_daily (list prices; billing rows lag hours)"
+      asOf={asOf}
+      refreshing={refreshing}
+      flush
+    >
+      <DataState
+        data={data}
+        loading={loading}
+        warming={warming}
+        error={error}
+        empty={PAGE_PLAIN_COPY.models.usageEmptyState}
+      >
+        {(rows) => (
+          <Table>
+            <TableHeader>
+              <TableRow className="bg-muted/35 hover:bg-muted/35">
+                <TableHead className="pl-4">Service</TableHead>
+                <TableHead className="text-right">Requests</TableHead>
+                <TableHead className="text-right">2xx</TableHead>
+                <TableHead className="text-right">429</TableHead>
+                <TableHead className="text-right">5xx</TableHead>
+                <TableHead className="text-right">Worst daily p95</TableHead>
+                <TableHead className="text-right">Callers</TableHead>
+                <TableHead className="pr-4 text-right">List cost</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {rows.map((r) => (
+                <TableRow key={r.service_name}>
+                  <TableCell className="pl-4 font-mono text-xs font-medium">{shortModel(r.service_name)}</TableCell>
+                  <TableCell className="text-right tabular-nums">{count(r.requests)}</TableCell>
+                  <TableCell className="text-right tabular-nums">{ratio(r.succeeded, r.requests)}</TableCell>
+                  <TableCell
+                    className={
+                      Number(r.throttled) > 0
+                        ? 'text-right tabular-nums font-medium text-warning-foreground'
+                        : 'text-right tabular-nums text-muted-foreground'
+                    }
+                  >
+                    {count(r.throttled)}
+                  </TableCell>
+                  <TableCell
+                    className={
+                      Number(r.server_errors) > 0
+                        ? 'text-right tabular-nums font-medium text-destructive'
+                        : 'text-right tabular-nums text-muted-foreground'
+                    }
+                  >
+                    {count(r.server_errors)}
+                  </TableCell>
+                  <TableCell className="text-right tabular-nums">
+                    {r.worst_daily_p95_ms === null ? '—' : `${(Number(r.worst_daily_p95_ms) / 1000).toFixed(1)} s`}
+                  </TableCell>
+                  <TableCell className="text-right tabular-nums">{count(r.requesters)}</TableCell>
+                  <TableCell className="pr-4 text-right font-medium tabular-nums">
+                    {money(r.list_cost, r.currency_code)}
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        )}
+      </DataState>
+    </Panel>
+  );
+}
+
+function GuidedMcpDrawer({
+  open,
+  onOpenChange,
+  catalog,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  catalog: string;
+}) {
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-xl">
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2">
+            <Wrench className="size-4 text-primary" />
+            <span>Register a Unity Catalog MCP service (admin-owned)</span>
+          </DialogTitle>
+          <DialogDescription>
+            The Command Center service principal never holds <code>CREATE_SERVICE</code>. Register the MCP service as
+            yourself in Unity Catalog, then attach its FQN via a governed change set.
+          </DialogDescription>
+        </DialogHeader>
+        <div className="space-y-3 text-xs leading-relaxed">
+          <div className="rounded-md border border-border/70 bg-muted/25 p-3 space-y-1.5">
+            <div className="font-semibold text-foreground">1. Create or reuse a Unity Catalog HTTP connection</div>
+            <p className="text-muted-foreground">
+              In Catalog Explorer (<strong>External Data → Connections</strong>), create an HTTP/OAuth connection owned
+              by an admin group so credentials stay inside Unity Catalog.
+            </p>
+          </div>
+          <div className="rounded-md border border-border/70 bg-muted/25 p-3 space-y-1.5">
+            <div className="font-semibold text-foreground">2. Create the MCP service in your kit catalog</div>
+            <p className="text-muted-foreground">
+              Register <code>{catalog || '<catalog>'}.cap_gateway.&lt;mcp_name&gt;</code> pointing at that connection,
+              choose an explicit <code>include_tools</code> allowlist, and grant <code>EXECUTE</code> to your developer
+              and evaluation trial groups.
+            </p>
+          </div>
+          <div className="rounded-md border border-border/70 bg-muted/25 p-3 space-y-1.5">
+            <div className="font-semibold text-foreground">3. Measure &amp; publish via Change sets</div>
+            <p className="text-muted-foreground">
+              Reload this tab to see the service under <code>UC-only</code>, click <strong>Measure it first</strong> to
+              run a 2-arm comparison, and draft a change set adding its FQN to <code>coding-agent-config.json</code>.
+            </p>
+          </div>
+        </div>
+        <DialogFooter>
+          <Button type="button" variant="outline" size="sm" onClick={() => onOpenChange(false)}>
+            Close
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+export function PartsPage() {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const tabParam = searchParams.get('tab');
+  const initialTab: PartTabId =
+    tabParam === 'mcp' || tabParam === 'skills' || tabParam === 'harnesses' ? tabParam : 'models';
+  const [activeTab, setActiveTab] = useState<PartTabId>(initialTab);
+
+  const partsRes = useJson<PartsOverviewResponse>('/api/cc/parts');
+  const coverageRes = useJson<PartsCoverageResponse>('/api/cc/parts/coverage');
+  // Fallback reads so existing SSR / unit tests mocking `/api/cc/config` & `/api/cc/model-services` keep working cleanly.
+  const legacyConfig = useJson<ConfigView | null>('/api/cc/config');
+  const legacyServices = useJson<ServicesResponse>('/api/cc/model-services');
+
+  const [quickEdit, setQuickEdit] = useState<QuickEditInitialState | null>(null);
+  const [signedProposal, setSignedProposal] = useState<PendingDraftProposal | null>(null);
+  const [rollbackTarget, setRollbackTarget] = useState<RollbackTarget | null>(null);
+  const [measureTarget, setMeasureTarget] = useState<MeasureCandidateTarget | null>(null);
+  const [mcpGuideOpen, setMcpGuideOpen] = useState(false);
+
+  const parts = partsRes.data;
+  const coverage = coverageRes.data;
+  const catalog = parts?.catalog || 'cap';
+  const target = parts?.target || 'prod';
+  const workspaceUrl = parts?.workspaceUrl || '';
+
+  const modelRows: PartModelServiceRow[] = useMemo(() => {
+    if (parts) return parts.models.rows;
+    return synthesizeFallbackModelRows(legacyServices.data ?? null, legacyConfig.data ?? null, catalog);
+  }, [parts, legacyServices.data, legacyConfig.data, catalog]);
+
+  const principals = parts?.models.principals ?? legacyServices.data?.principals ?? {};
+  const who = (p: string) => principals[p] ?? p;
+
+  const currentDefaultLiveModel = useMemo(() => {
+    const def = modelRows.find((r) => r.shortName === 'coding_default');
+    return def?.pricingDestinationModel ?? modelRows[0]?.pricingDestinationModel ?? null;
+  }, [modelRows]);
+
+  const switchTab = (next: PartTabId) => {
+    setActiveTab(next);
+    const nextParams = new URLSearchParams(searchParams);
+    if (next === 'models') nextParams.delete('tab');
+    else nextParams.set('tab', next);
+    setSearchParams(nextParams, { replace: true });
+  };
+
+  const openQuickEdit = (init: QuickEditInitialState) => {
+    setSignedProposal(null);
+    setQuickEdit(init);
+  };
+
+  const openSignedConfirmCard = (proposal: PendingDraftProposal) => {
+    setQuickEdit({ kind: 'add_model_service' });
+    setSignedProposal(proposal);
+  };
+
+  const publishedAgents = useMemo(() => {
+    if (parts && parts.harnesses.enabledAgents.length > 0) {
+      return parts.harnesses.enabledAgents.map((a) => ({
+        agent: a.agent,
+        isDefault: a.isDefault,
+        source: 'model_services',
+        models: a.modelServices,
+        defaults: a.defaultModels,
+        location: null as string | null,
+      }));
+    }
+    if (legacyConfig.data) {
+      return legacyConfig.data.agents.map((a) => ({
+        agent: a.agent,
+        isDefault: legacyConfig.data?.defaultAgent === a.agent,
+        source: a.source,
+        models: a.models,
+        defaults: a.defaults,
+        location: a.location,
+      }));
+    }
+    return [];
+  }, [parts, legacyConfig.data]);
+
+  const defaultSuite = parts?.harnesses.evalSuite ?? `envs/${target}/suites/own-work.yaml`;
+  const allowEvalLaunch = parts?.harnesses.allowEvalLaunch ?? false;
+  const totalTrials30d = coverage?.totalTrials30d ?? 0;
+
+  return (
+    <div className="space-y-5">
+      <div data-tour="models">
+        <PageHeader
+          title={PAGE_PLAIN_COPY.models.title}
+          description={PAGE_PLAIN_COPY.models.subtitle}
+          actions={
+            <div className="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="Parts and access tabs">
+              {TAB_ITEMS.map((tab) => (
+                <Button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === tab.id}
+                  size="sm"
+                  variant={activeTab === tab.id ? 'default' : 'outline'}
+                  onClick={() => switchTab(tab.id)}
+                >
+                  {tab.label}
+                </Button>
+              ))}
+            </div>
+          }
+        />
+      </div>
+
+      {parts?.upgradeNote && (
+        <Alert>
+          <AlertTriangle className="size-4" />
+          <AlertTitle className="text-xs font-semibold">{parts.upgradeNote}</AlertTitle>
+          <AlertDescription className="text-xs">
+            Finish applying the workspace upgrade so catalog, warehouse, and Unity Catalog read grants are active.
+          </AlertDescription>
+        </Alert>
+      )}
+
+      {/* ---- TAB 1: MODELS ---- */}
+      {activeTab === 'models' && (
+        <div className="space-y-5" data-testid="parts-tab-models">
+          {parts?.models.upgradeNote && !parts.upgradeNote && (
+            <Alert>
+              <AlertTriangle className="size-4" />
+              <AlertTitle className="text-xs font-semibold">{parts.models.upgradeNote}</AlertTitle>
+              <AlertDescription className="text-xs">
+                Live Unity Catalog model service routing will populate once the upgrade finishes.
+              </AlertDescription>
+            </Alert>
+          )}
+
+          <AddModelServiceForm
+            existingServiceNames={modelRows.map((r) => r.shortName)}
+            foundationModels={parts?.models.foundationModels ?? []}
+            foundationModelsFallbackReason={parts?.models.foundationModelsFallbackReason ?? null}
+            onSignedProposal={openSignedConfirmCard}
+          />
+
+          <Panel
+            title="What each harness offers developers"
+            description="The published coding-agent config. A static list fills the client's model picker; the gateway's EXECUTE grants are what actually allow a call."
+            source={`coding-agent config API, as you${parts?.harnesses.updateTime ? ` (published ${utc(parts.harnesses.updateTime)})` : ''}`}
+            icon={<Cpu />}
+            iconTone="primary"
+          >
+            {partsRes.error && legacyConfig.error ? (
+              <Failed error={partsRes.error} />
+            ) : partsRes.loading && legacyConfig.loading ? (
+              <Loading />
+            ) : publishedAgents.length === 0 ? (
+              <Nothing title={PAGE_PLAIN_COPY.models.emptyState} />
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {publishedAgents.map((a) => {
+                  const isCodex = a.agent.toLowerCase().includes('codex');
+                  return (
+                    <div key={a.agent} className="rounded-lg border border-border/70 bg-muted/25 p-3.5 space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <span className="inline-flex size-7 items-center justify-center rounded-md bg-primary/10 text-primary">
+                            {isCodex ? <Code2 className="size-4" /> : <Terminal className="size-4" />}
+                          </span>
+                          <span className="font-semibold capitalize">{agentLabel(a.agent)}</span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {a.isDefault && <Badge variant="secondary">default agent</Badge>}
+                          <Badge variant="outline">
+                            {a.source === 'model_services' ? 'static list' : a.source.replace(/_/g, ' ')}
+                          </Badge>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            className="h-6 px-2 text-[11px]"
+                            onClick={() =>
+                              openQuickEdit({
+                                kind: 'set_harness_models',
+                                agent: a.agent,
+                                modelServices: a.models,
+                                defaultModels: a.defaults,
+                              })
+                            }
+                          >
+                            <Pencil className="size-3 mr-1" />
+                            Edit models
+                          </Button>
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {a.models.map((m) => (
+                          <Badge key={m} variant="outline" className="font-mono text-[11px] bg-card">
+                            {shortModel(m)}
+                          </Badge>
+                        ))}
+                        {a.location && (
+                          <span className="text-xs text-muted-foreground">
+                            every service in {a.location} the developer can use
+                          </span>
+                        )}
+                      </div>
+                      {Object.keys(a.defaults).length > 0 && (
+                        <div className="text-xs text-muted-foreground">
+                          {Object.entries(a.defaults)
+                            .map(
+                              ([k, v]) =>
+                                `${
+                                  k
+                                    .replace(/^default_/, '')
+                                    .replace(/_model$/, '')
+                                    .replace(/_/g, ' ') || 'default'
+                                }: ${shortModel(v)}`
+                            )
+                            .join(' · ')}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </Panel>
+
+          <Panel
+            title="The kit's model services and who may call them"
+            description={PAGE_PLAIN_COPY.models.servicesSubtitle}
+            source="LIVE Unity Catalog model-services vs repo/applied model_services*.yml (pricing uses LIVE destination)"
+            action={
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => openQuickEdit({ kind: 'set_model_service_users' })}
+              >
+                <Users className="size-3.5 mr-1.5" />
+                Edit model access
+              </Button>
+            }
+            flush
+          >
+            <DataState
+              data={modelRows}
+              loading={partsRes.loading && legacyServices.loading}
+              error={partsRes.error && legacyServices.error ? partsRes.error : null}
+              empty={PAGE_PLAIN_COPY.models.servicesEmptyState}
+              hint={PAGE_PLAIN_COPY.models.servicesErrorHint}
+            >
+              {(rows) => (
+                <Table>
+                  <TableHeader>
+                    <TableRow className="bg-muted/35 hover:bg-muted/35">
+                      <TableHead className="pl-4">Service &amp; status</TableHead>
+                      <TableHead>Live UC routing</TableHead>
+                      <TableHead>Repo / applied routing</TableHead>
+                      <TableHead>Harnesses &amp; limits</TableHead>
+                      <TableHead>Can call it</TableHead>
+                      <TableHead className="pr-4 text-right">Actions</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {rows.map((row) => {
+                      const liveHarnesses = harnessesFromLive(row.live);
+                      const listedLabels = row.listedInHarnesses.map(agentLabel);
+                      return (
+                        <TableRow key={row.shortName} className="align-top">
+                          <TableCell className="pl-4 space-y-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-mono text-xs font-semibold">{row.shortName}</span>
+                              {row.killed ? (
+                                <Badge variant="destructive">Killed</Badge>
+                              ) : row.healthStatus === 'live' ? (
+                                <Badge variant="secondary">Live</Badge>
+                              ) : row.healthStatus === 'uc_only' ? (
+                                <Badge variant="outline">UC-only</Badge>
+                              ) : (
+                                <Badge variant="outline">Config-only</Badge>
+                              )}
+                              {row.isAdminOnly && <Badge variant="outline">Admin-only</Badge>}
+                              {row.hasDrift && (
+                                <Badge variant="destructive" data-testid={`drift-badge-${row.shortName}`}>
+                                  {DRIFT_BADGE_LABEL}
+                                </Badge>
+                              )}
+                            </div>
+                            {row.live?.owner && (
+                              <div className="text-xs text-muted-foreground">owner {who(row.live.owner)}</div>
+                            )}
+                            {listedLabels.length > 0 && (
+                              <div className="text-xs text-muted-foreground">listed for {listedLabels.join(', ')}</div>
+                            )}
+                            {row.driftSummary && (
+                              <div className="text-[11px] font-mono text-destructive break-all">{row.driftSummary}</div>
+                            )}
+                            {row.live?.error && <div className="text-xs text-destructive">{row.live.error}</div>}
+                          </TableCell>
+
+                          <TableCell className="text-xs space-y-0.5">
+                            <div className="font-mono font-medium">
+                              {row.live?.destinations.join(', ') || 'not in live UC'}
+                            </div>
+                            <div className="text-muted-foreground">
+                              {row.live?.fallbacks.length
+                                ? `fallback ${row.live.fallbacks.join(', ')}`
+                                : 'no live fallback'}
+                            </div>
+                            {row.pricingDestinationModel && (
+                              <div className="text-[10.5px] text-muted-foreground">
+                                pricing destination: <code className="font-mono">{row.pricingDestinationModel}</code>
+                              </div>
+                            )}
+                          </TableCell>
+
+                          <TableCell className="text-xs space-y-0.5">
+                            <div className="font-mono">
+                              {row.repo.present ? row.repo.destinations.join(', ') || '—' : 'not in repo overlay'}
+                            </div>
+                            <div className="text-muted-foreground">
+                              {row.repo.fallbacks.length
+                                ? `fallback ${row.repo.fallbacks.join(', ')}`
+                                : 'no repo fallback'}
+                            </div>
+                            {row.repo.sourceFile && (
+                              <div className="text-[10.5px] text-muted-foreground font-mono">{row.repo.sourceFile}</div>
+                            )}
+                          </TableCell>
+
+                          <TableCell className="text-xs space-y-1">
+                            <div className="flex flex-wrap gap-1">
+                              {liveHarnesses.map((h) => (
+                                <Badge key={h} variant="secondary">
+                                  {h}
+                                </Badge>
+                              ))}
+                            </div>
+                            <div className="tabular-nums text-muted-foreground">
+                              {(row.live?.rateLimits ?? []).map((r) => (
+                                <div key={`${r.key}-${r.principal ?? ''}`}>
+                                  {r.requests}/{(r.period ?? '').toLowerCase()} {r.key.toLowerCase().replace(/_/g, ' ')}
+                                  {r.principal && ` (${who(r.principal)})`}
+                                </div>
+                              ))}
+                            </div>
+                          </TableCell>
+
+                          <TableCell className="text-xs">
+                            {(row.live?.callers ?? []).map((c) => (
+                              <div key={`${c.principal}-${c.privilege}-${c.inheritedFrom ?? ''}`}>
+                                {who(c.principal)}
+                                {c.privilege !== 'EXECUTE' && ` (${c.privilege.toLowerCase().replace(/_/g, ' ')})`}
+                                {c.inheritedFrom && (
+                                  <span className="text-muted-foreground"> from {c.inheritedFrom}</span>
+                                )}
+                              </div>
+                            ))}
+                            {row.live?.owner && (
+                              <div className="text-muted-foreground">+ owner {who(row.live.owner)}</div>
+                            )}
+                          </TableCell>
+
+                          <TableCell className="pr-4 text-right">
+                            <div className="flex flex-wrap items-center justify-end gap-1.5">
+                              {!row.isAdminOnly && (
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="sm"
+                                  className="h-7 px-2 text-xs"
+                                  onClick={() =>
+                                    setMeasureTarget({
+                                      kind: 'model',
+                                      name: row.shortName,
+                                      candidateValue: row.fqn,
+                                      livePricingModel: row.pricingDestinationModel,
+                                      currentLivePricingModel: currentDefaultLiveModel,
+                                      declaredTaskCount: 0,
+                                      declaredTasks: [],
+                                    })
+                                  }
+                                >
+                                  <FlaskConical className="size-3 mr-1" />
+                                  Measure it first
+                                </Button>
+                              )}
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                className="h-7 px-2 text-xs"
+                                onClick={() =>
+                                  setRollbackTarget({
+                                    partKind: 'model_service',
+                                    partName: row.shortName,
+                                    label: row.shortName,
+                                  })
+                                }
+                              >
+                                <History className="size-3 mr-1" />
+                                Roll back to earlier version
+                              </Button>
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                className="h-7 px-2 text-xs"
+                                onClick={() =>
+                                  openQuickEdit({
+                                    kind: row.killed ? 'restore_model_service' : 'kill_model_service',
+                                    service: row.shortName,
+                                  })
+                                }
+                              >
+                                <Power className="size-3 mr-1" />
+                                {row.killed ? 'Restore' : 'Kill / Restore'}
+                              </Button>
+                            </div>
+                          </TableCell>
+                        </TableRow>
+                      );
+                    })}
+                  </TableBody>
+                </Table>
+              )}
+            </DataState>
+          </Panel>
+
+          <ModelUsagePanel />
+        </div>
+      )}
+
+      {/* ---- TAB 2: TOOLS (MCP) ---- */}
+      {activeTab === 'mcp' && (
+        <div className="space-y-5" data-testid="parts-tab-mcp">
+          {parts?.mcp.upgradeNote && (
+            <Alert>
+              <AlertTriangle className="size-4" />
+              <AlertTitle className="text-xs font-semibold">{parts.mcp.upgradeNote}</AlertTitle>
+              <AlertDescription className="text-xs">
+                Unity Catalog MCP discovery becomes available once the upgrade finishes.
+              </AlertDescription>
+            </Alert>
+          )}
+          {parts?.mcp.systemAiFallbackReason && (
+            <Alert>
+              <AlertTitle className="text-xs font-semibold">Typed FQN fallback for system.ai MCP services</AlertTitle>
+              <AlertDescription className="text-xs">{parts.mcp.systemAiFallbackReason}</AlertDescription>
+            </Alert>
+          )}
+
+          <Panel
+            title="Unity Catalog MCP tools"
+            description="Governed MCP services discovered in Unity Catalog and published in coding-agent-config.json, with 30-day benchmark coverage."
+            source="GET /api/2.1/unity-catalog/mcp-services (app service principal after caller verification) + coding-agent-config.json"
+            icon={<Wrench />}
+            iconTone="primary"
+            action={
+              <div className="flex flex-wrap items-center gap-2">
+                <Button type="button" variant="outline" size="sm" onClick={() => setMcpGuideOpen(true)}>
+                  Register UC MCP service
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() =>
+                    setRollbackTarget({
+                      partKind: 'mcp_servers',
+                      label: 'MCP servers list',
+                    })
+                  }
+                >
+                  <History className="size-3.5 mr-1" />
+                  Roll back
+                </Button>
+              </div>
+            }
+            flush={(parts?.mcp.rows.length ?? 0) > 0}
+          >
+            {partsRes.loading ? (
+              <Loading />
+            ) : (parts?.mcp.rows.length ?? 0) === 0 ? (
+              <div className="space-y-3">
+                <Nothing title="No MCP services configured yet on this install. Register an admin-owned Unity Catalog MCP service to expose governed tools to coding agents." />
+                <div>
+                  <Button type="button" variant="outline" size="sm" onClick={() => setMcpGuideOpen(true)}>
+                    Open guided UC MCP setup
+                  </Button>
+                </div>
+              </div>
+            ) : (
+              <Table>
+                <TableHeader>
+                  <TableRow className="bg-muted/35 hover:bg-muted/35">
+                    <TableHead className="pl-4">MCP service</TableHead>
+                    <TableHead>Status</TableHead>
+                    <TableHead>Connection &amp; tool selectors</TableHead>
+                    <TableHead>30d benchmark coverage</TableHead>
+                    <TableHead className="pr-4 text-right">Actions</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {parts!.mcp.rows.map((mcp) => {
+                    const cov = coverage?.mcpServers[mcp.fqn] ?? coverage?.mcpServers[mcp.shortName];
+                    const declaredCount = cov?.declaredTasks.length ?? 0;
+                    const deepLink = `/benchmarks?part=${encodeURIComponent(`mcp:${mcp.shortName}`)}`;
+                    return (
+                      <TableRow key={mcp.fqn} className="align-top">
+                        <TableCell className="pl-4 space-y-1">
+                          <div className="font-mono text-xs font-semibold">{mcp.fqn}</div>
+                          {mcp.owner && <div className="text-xs text-muted-foreground">owner {mcp.owner}</div>}
+                          {mcp.mdmNote && <div className="text-[11px] text-warning-foreground">{mcp.mdmNote}</div>}
+                        </TableCell>
+                        <TableCell>
+                          <Badge
+                            variant={
+                              mcp.status === 'live'
+                                ? 'secondary'
+                                : mcp.status === 'config_only'
+                                  ? 'destructive'
+                                  : 'outline'
+                            }
+                          >
+                            {mcp.status === 'live' ? 'Live' : mcp.status === 'config_only' ? 'Config-only' : 'UC-only'}
+                          </Badge>
+                        </TableCell>
+                        <TableCell className="text-xs space-y-0.5">
+                          <div>{mcp.sourceConnection ? `connection: ${mcp.sourceConnection}` : 'managed service'}</div>
+                          {mcp.includeToolSelectors.length > 0 && (
+                            <div className="font-mono text-[11px] text-muted-foreground">
+                              tools: {mcp.includeToolSelectors.join(', ')}
+                            </div>
+                          )}
+                        </TableCell>
+                        <TableCell className="text-xs space-y-1">
+                          <Badge variant="outline" className="font-mono text-[11px]">
+                            {formatCoverageBadge(cov, totalTrials30d)}
+                          </Badge>
+                          <div>
+                            <Link to={deepLink} className="text-[11px] text-primary underline">
+                              Build test from sessions using this part
+                            </Link>
+                          </div>
+                        </TableCell>
+                        <TableCell className="pr-4 text-right">
+                          <div className="flex flex-wrap items-center justify-end gap-1.5">
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              className="h-7 px-2 text-xs"
+                              onClick={() =>
+                                setMeasureTarget({
+                                  kind: 'mcp',
+                                  name: mcp.shortName,
+                                  candidateValue: mcp.fqn,
+                                  livePricingModel: currentDefaultLiveModel,
+                                  currentLivePricingModel: currentDefaultLiveModel,
+                                  declaredTaskCount: declaredCount,
+                                  declaredTasks: cov?.declaredTasks ?? [],
+                                })
+                              }
+                            >
+                              <FlaskConical className="size-3 mr-1" />
+                              Measure it first
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              className="h-7 px-2 text-xs"
+                              onClick={() =>
+                                setRollbackTarget({
+                                  partKind: 'mcp_servers',
+                                  label: `MCP (${mcp.shortName})`,
+                                })
+                              }
+                            >
+                              <History className="size-3 mr-1" />
+                              Roll back
+                            </Button>
+                          </div>
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })}
+                </TableBody>
+              </Table>
+            )}
+          </Panel>
+        </div>
+      )}
+
+      {/* ---- TAB 3: SKILLS ---- */}
+      {activeTab === 'skills' && (
+        <div className="space-y-5" data-testid="parts-tab-skills">
+          {parts?.skills.upgradeNote && (
+            <Alert data-testid="skills-upgrade-note">
+              <AlertTriangle className="size-4" />
+              <AlertTitle className="text-xs font-semibold">{parts.skills.upgradeNote}</AlertTitle>
+              <AlertDescription className="text-xs">
+                Live Unity Catalog skill inspection requires read grants on the beta and stable skill schemas added in
+                this upgrade.
+              </AlertDescription>
+            </Alert>
+          )}
+
+          <Panel
+            title="Versioned Unity Catalog skills"
+            description="Skills published in beta and stable schemas compared against applied skills/<name>/v<N>/ files and 30-day evaluation coverage."
+            source="GET /api/2.1/unity-catalog/skills (beta & stable schemas) + applied skills/<name>/v<N>/"
+            icon={<BookOpen />}
+            iconTone="primary"
+            action={
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() =>
+                  setRollbackTarget({
+                    partKind: 'skills',
+                    label: 'All skills',
+                  })
+                }
+              >
+                <History className="size-3.5 mr-1" />
+                Roll back
+              </Button>
+            }
+            flush={(parts?.skills.rows.length ?? 0) > 0}
+          >
+            {partsRes.loading ? (
+              <Loading />
+            ) : (parts?.skills.rows.length ?? 0) === 0 ? (
+              <Nothing title="No custom skills published yet on this install. Add a versioned skill directory (skills/<name>/v1/SKILL.md) in a change set to publish it." />
+            ) : (
+              <Table>
+                <TableHeader>
+                  <TableRow className="bg-muted/35 hover:bg-muted/35">
+                    <TableHead className="pl-4">Skill &amp; version</TableHead>
+                    <TableHead>Channel &amp; UC state</TableHead>
+                    <TableHead>Finalized</TableHead>
+                    <TableHead>30d benchmark coverage</TableHead>
+                    <TableHead className="pr-4 text-right">Actions</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {parts!.skills.rows.map((sk) => {
+                    const cov = coverage?.skills[sk.skillName];
+                    const declaredCount = cov?.declaredTasks.length ?? 0;
+                    const deepLink = `/benchmarks?part=${encodeURIComponent(`skill:${sk.skillName}`)}`;
+                    return (
+                      <TableRow key={sk.fqn} className="align-top">
+                        <TableCell className="pl-4 space-y-0.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-mono text-xs font-semibold">{sk.skillName}</span>
+                            {sk.version && <Badge variant="outline">{sk.version}</Badge>}
+                          </div>
+                          <div className="font-mono text-[11px] text-muted-foreground">{sk.fqn}</div>
+                          {sk.description && <div className="text-xs text-muted-foreground">{sk.description}</div>}
+                        </TableCell>
+                        <TableCell className="space-y-1">
+                          <div className="flex flex-wrap items-center gap-1">
+                            <Badge variant={sk.channel === 'stable' ? 'secondary' : 'outline'}>{sk.channel}</Badge>
+                            {sk.driftStatus === 'in_sync' ? (
+                              <Badge variant="secondary">In sync</Badge>
+                            ) : sk.driftStatus === 'unpublished_in_uc' ? (
+                              <Badge variant="destructive">Unpublished in UC</Badge>
+                            ) : sk.driftStatus === 'unfinalized_in_uc' ? (
+                              <Badge variant="destructive">Unfinalized in UC</Badge>
+                            ) : sk.driftStatus === 'uc_only' ? (
+                              <Badge variant="outline">UC-only</Badge>
+                            ) : (
+                              <Badge variant="outline">Upgrade pending</Badge>
+                            )}
+                          </div>
+                        </TableCell>
+                        <TableCell className="text-xs text-muted-foreground">
+                          {sk.finalizeTime ? utc(sk.finalizeTime) : '—'}
+                        </TableCell>
+                        <TableCell className="text-xs space-y-1">
+                          <Badge variant="outline" className="font-mono text-[11px]">
+                            {formatCoverageBadge(cov, totalTrials30d)}
+                          </Badge>
+                          {declaredCount === 0 && (
+                            <div>
+                              <Link to={deepLink} className="text-[11px] font-medium text-primary underline">
+                                Build test from sessions using this skill
+                              </Link>
+                            </div>
+                          )}
+                        </TableCell>
+                        <TableCell className="pr-4 text-right">
+                          <div className="flex flex-wrap items-center justify-end gap-1.5">
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              className="h-7 px-2 text-xs"
+                              onClick={() =>
+                                setMeasureTarget({
+                                  kind: 'skill',
+                                  name: sk.skillName,
+                                  candidateValue: sk.fqn,
+                                  livePricingModel: currentDefaultLiveModel,
+                                  currentLivePricingModel: currentDefaultLiveModel,
+                                  declaredTaskCount: declaredCount,
+                                  declaredTasks: cov?.declaredTasks ?? [],
+                                })
+                              }
+                            >
+                              <FlaskConical className="size-3 mr-1" />
+                              Measure it first
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              className="h-7 px-2 text-xs"
+                              onClick={() =>
+                                setRollbackTarget({
+                                  partKind: 'skills',
+                                  partName: sk.skillName,
+                                  label: `skill ${sk.skillName}`,
+                                })
+                              }
+                            >
+                              <History className="size-3 mr-1" />
+                              Roll back
+                            </Button>
+                          </div>
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })}
+                </TableBody>
+              </Table>
+            )}
+          </Panel>
+        </div>
+      )}
+
+      {/* ---- TAB 4: HARNESSES & POLICY ---- */}
+      {activeTab === 'harnesses' && (
+        <div className="space-y-5" data-testid="parts-tab-harnesses">
+          <Panel
+            title="Enabled harnesses &amp; default models"
+            description="Per-harness model lists, default models, smart routing, and trace header keys published in coding-agent-config.json."
+            source="coding-agent-config.json and AI Gateway coding-agent-configs API"
+            icon={<Sparkles />}
+            iconTone="primary"
+            action={
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() =>
+                  setRollbackTarget({
+                    partKind: 'coding_agent_config',
+                    label: 'Harnesses & coding-agent-config',
+                  })
+                }
+              >
+                <History className="size-3.5 mr-1" />
+                Roll back
+              </Button>
+            }
+          >
+            {(parts?.harnesses.enabledAgents.length ?? 0) === 0 ? (
+              <Nothing title="No enabled harness entries published yet on this install." />
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+                {parts!.harnesses.enabledAgents.map((h) => (
+                  <div key={h.agent} className="rounded-lg border border-border/70 bg-muted/25 p-3.5 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-semibold capitalize">{agentLabel(h.agent)}</span>
+                      <div className="flex items-center gap-1.5">
+                        {h.isDefault && <Badge variant="secondary">default</Badge>}
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          className="h-6 px-2 text-[11px]"
+                          onClick={() =>
+                            openQuickEdit({
+                              kind: 'set_harness_models',
+                              agent: h.agent,
+                              modelServices: h.modelServices,
+                              defaultModels: h.defaultModels,
+                            })
+                          }
+                        >
+                          <Pencil className="size-3 mr-1" />
+                          Edit models
+                        </Button>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap gap-1">
+                      {h.modelServices.map((m) => (
+                        <Badge key={m} variant="outline" className="font-mono text-[11px]">
+                          {shortModel(m)}
+                        </Badge>
+                      ))}
+                    </div>
+                    <div className="text-muted-foreground">
+                      Smart routing:{' '}
+                      <code>{h.smartRoutingEnabled === null ? 'default' : h.smartRoutingEnabled ? 'on' : 'off'}</code> ·
+                      Tracing: <code>{h.tracingEnabled === null ? 'default' : h.tracingEnabled ? 'on' : 'off'}</code>
+                    </div>
+                    {h.httpHeaderKeys.length > 0 && (
+                      <div className="text-muted-foreground">
+                        Header keys: <code className="font-mono">{h.httpHeaderKeys.join(', ')}</code>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </Panel>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <Panel
+              title="Client version pins"
+              description="Pinned CLI and launcher versions distributed from config/<env>/client.json."
+              source="Applied config/<env>/client.json"
+              icon={<Terminal />}
+              action={
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() =>
+                    setRollbackTarget({
+                      partKind: 'client_pins',
+                      label: 'Client version pins (client.json)',
+                    })
+                  }
+                >
+                  <History className="size-3.5 mr-1" />
+                  Roll back
+                </Button>
+              }
+            >
+              <div className="grid grid-cols-2 gap-2 text-xs">
+                <div>
+                  <span className="text-muted-foreground">Claude Code:</span>{' '}
+                  <code className="font-mono">{parts?.harnesses.clientPins.claudeCode ?? 'default'}</code>
+                </div>
+                <div>
+                  <span className="text-muted-foreground">Codex:</span>{' '}
+                  <code className="font-mono">{parts?.harnesses.clientPins.codex ?? 'default'}</code>
+                </div>
+                <div>
+                  <span className="text-muted-foreground">Databricks CLI:</span>{' '}
+                  <code className="font-mono">{parts?.harnesses.clientPins.databricksCli ?? 'default'}</code>
+                </div>
+                <div>
+                  <span className="text-muted-foreground">ug tag:</span>{' '}
+                  <code className="font-mono">{parts?.harnesses.clientPins.ugTag ?? 'default'}</code>
+                </div>
+              </div>
+            </Panel>
+
+            <Panel
+              title="Policy tier, tracing &amp; kill-switch"
+              description="Active safety tier, telemetry retention, in-app evaluation guardrail, and emergency kill-switch rollback."
+              source="Applied config/<env>/kit.yaml and kill-switch.json"
+              icon={<Shield />}
+              action={
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() =>
+                    setRollbackTarget({
+                      partKind: 'kill_switch',
+                      label: 'Kill-switch configuration',
+                    })
+                  }
+                >
+                  <History className="size-3.5 mr-1" />
+                  Roll back
+                </Button>
+              }
+            >
+              <div className="space-y-1.5 text-xs">
+                <div>
+                  <span className="text-muted-foreground">Policy tier / grant policies:</span>{' '}
+                  <code className="font-mono">
+                    {parts && parts.harnesses.policyTiers.length > 0
+                      ? parts.harnesses.policyTiers.join(', ')
+                      : 'standard (default)'}
+                  </code>
+                </div>
+                <div>
+                  <span className="text-muted-foreground">Trace table:</span>{' '}
+                  <Badge variant={parts?.harnesses.tracing.traceTableConfigured ? 'secondary' : 'outline'}>
+                    {parts?.harnesses.tracing.traceTableConfigured ? 'Configured' : 'Not configured'}
+                  </Badge>{' '}
+                  · <span className="text-muted-foreground">Row filter:</span>{' '}
+                  <Badge variant={parts?.harnesses.tracing.rowFilterConfigured ? 'secondary' : 'outline'}>
+                    {parts?.harnesses.tracing.rowFilterConfigured ? 'Active' : 'None'}
+                  </Badge>{' '}
+                  {parts?.harnesses.tracing.traceViewDays !== null &&
+                    parts?.harnesses.tracing.traceViewDays !== undefined && (
+                      <span className="text-muted-foreground">({parts.harnesses.tracing.traceViewDays}d window)</span>
+                    )}
+                </div>
+                <div>
+                  <span className="text-muted-foreground">Evaluation suite:</span>{' '}
+                  <code className="font-mono">{defaultSuite}</code> ·{' '}
+                  <span className="text-muted-foreground">In-app eval launch:</span>{' '}
+                  <Badge variant={allowEvalLaunch ? 'secondary' : 'outline'}>
+                    {allowEvalLaunch ? 'Enabled' : 'Disabled (allow_eval_launch=false)'}
+                  </Badge>
+                </div>
+              </div>
+            </Panel>
+          </div>
+        </div>
+      )}
+
+      <QuickEditDraftDialog
+        open={quickEdit !== null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setQuickEdit(null);
+            setSignedProposal(null);
+          }
+        }}
+        initial={quickEdit}
+        initialProposal={signedProposal}
+      />
+
+      <RollbackPartDialog
+        open={rollbackTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setRollbackTarget(null);
+        }}
+        target={rollbackTarget}
+      />
+
+      <MeasureCandidateModal
+        open={measureTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setMeasureTarget(null);
+        }}
+        target={measureTarget}
+        defaultSuite={defaultSuite}
+        allowEvalLaunch={allowEvalLaunch}
+        workspaceUrl={workspaceUrl}
+        regressionJobId={parts?.harnesses.regressionJobId ?? null}
+        codexJobId={parts?.harnesses.codexJobId ?? null}
+      />
+
+      <GuidedMcpDrawer open={mcpGuideOpen} onOpenChange={setMcpGuideOpen} catalog={catalog} />
+    </div>
+  );
+}

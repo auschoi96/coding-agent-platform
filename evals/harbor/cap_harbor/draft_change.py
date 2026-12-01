@@ -40,14 +40,26 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-ACTIONS = ("adopt", "promote_baseline", "edit_inputs", "set_harness_models")
+ACTIONS = ("adopt", "promote_baseline", "edit_inputs", "set_harness_models", "rollback_part")
+ROLLBACK_PART_KINDS = (
+    "model_service",
+    "mcp_servers",
+    "skills",
+    "coding_agent_config",
+    "client_pins",
+    "kill_switch",
+)
 ENV_RE = re.compile(r"^[a-z][a-z0-9-]*$")
+PLAIN_CATALOG_RE = re.compile(r"^[A-Za-z0-9_]+$")
 CHANGE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 SAFE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 WORK_TYPE_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9 _.-]{0,63}$")
 RUN_ID_RE = re.compile(r"^job-[A-Za-z0-9._-]{1,64}$")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+MCP_SERVER_FQN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$")
+SKILL_SHORT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+SKILL_FQN_SUFFIX_RE = re.compile(r"^([a-z0-9][a-z0-9._-]*)-(v[0-9]+)$")
 CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029]")
 
 # Bounds for edit_inputs and set_harness_models (Databricks Jobs API job_parameters cap is ~10 KB).
@@ -1560,6 +1572,743 @@ def _run_set_harness_models(
         )
 
 
+def _parse_adopt_metadata_payload(
+    *,
+    edits_json: str,
+    covers_skills: list[str] | tuple[str, ...] | None,
+    covers_mcp_servers: list[str] | tuple[str, ...] | None,
+    covers_harnesses: list[str] | tuple[str, ...] | None,
+) -> tuple[list[str], list[str], list[str]]:
+    """Parse optional `covers_*` metadata from explicit arguments or `edits_json` on `action='adopt'`."""
+    _ensure_harbor_path()
+    from cap_harbor import adopt_benchmark
+
+    raw_skills: Any = covers_skills
+    raw_mcps: Any = covers_mcp_servers
+    raw_harnesses: Any = covers_harnesses
+
+    if edits_json and edits_json.strip():
+        _check_edits_json_size(edits_json)
+        parsed = _json_loads_strict(edits_json, "edits_json")
+        if not isinstance(parsed, dict):
+            raise ValueError("edits_json for adopt must be a JSON object when provided")
+        allowed_keys = {"covers_skills", "covers_mcp_servers", "covers_harnesses"}
+        if unknown := sorted(set(parsed) - allowed_keys):
+            raise ValueError(f"edits_json for adopt has unknown keys: {', '.join(unknown)}")
+        if raw_skills is None and "covers_skills" in parsed:
+            raw_skills = parsed["covers_skills"]
+        if raw_mcps is None and "covers_mcp_servers" in parsed:
+            raw_mcps = parsed["covers_mcp_servers"]
+        if raw_harnesses is None and "covers_harnesses" in parsed:
+            raw_harnesses = parsed["covers_harnesses"]
+
+    return adopt_benchmark.validate_covers_metadata(
+        covers_skills=raw_skills,
+        covers_mcp_servers=raw_mcps,
+        covers_harnesses=raw_harnesses,
+    )
+
+
+def _parse_rollback_part_payload(
+    *,
+    edits_json: str,
+    target_digest: str = "",
+    part_kind: str = "",
+    part_name: str = "",
+) -> dict[str, str]:
+    """Validate `rollback_part` inputs (enforcing Refusal #5: unsupported `part_kind` & path traversal)."""
+    raw_digest: Any = target_digest
+    raw_kind: Any = part_kind
+    raw_name: Any = part_name
+
+    if edits_json and edits_json.strip():
+        _check_edits_json_size(edits_json)
+        parsed = _json_loads_strict(edits_json, "edits_json")
+        if not isinstance(parsed, dict):
+            raise ValueError("edits_json for rollback_part must be a JSON object")
+        allowed_keys = {"target_digest", "part_kind", "part_name"}
+        if unknown := sorted(set(parsed) - allowed_keys):
+            raise ValueError(f"edits_json for rollback_part has unknown keys: {', '.join(unknown)}")
+        if not raw_digest and "target_digest" in parsed:
+            raw_digest = parsed["target_digest"]
+        if not raw_kind and "part_kind" in parsed:
+            raw_kind = parsed["part_kind"]
+        if not raw_name and "part_name" in parsed:
+            raw_name = parsed["part_name"]
+
+    if not isinstance(raw_digest, str) or not raw_digest:
+        raise ValueError("rollback_part requires target_digest (64-char hex SHA-256)")
+    _reject_path_meta(raw_digest, "target_digest")
+    if not SHA256_RE.fullmatch(raw_digest):
+        raise ValueError(f"invalid target_digest {raw_digest!r}: expected 64-character lowercase hex SHA-256")
+
+    if not isinstance(raw_kind, str) or raw_kind not in ROLLBACK_PART_KINDS:
+        raise ValueError(
+            f"unsupported rollback part_kind {raw_kind!r}: expected one of {ROLLBACK_PART_KINDS}"
+        )
+
+    if raw_name is None:
+        raw_name = ""
+    if not isinstance(raw_name, str):
+        raise ValueError("part_name must be a string")
+    if CONTROL_CHARS_RE.search(raw_name):
+        raise ValueError("part_name must not contain control characters")
+    if raw_name:
+        _reject_path_meta(raw_name, "part_name")
+
+    clean_name = raw_name.strip()
+    if clean_name:
+        _reject_path_meta(clean_name, "part_name")
+
+    if raw_kind == "model_service":
+        if not clean_name or not SERVICE_SHORT_NAME_RE.fullmatch(clean_name):
+            raise ValueError(
+                f"invalid part_name {clean_name!r} for part_kind='model_service': expected short service name"
+            )
+    elif raw_kind == "mcp_servers":
+        if clean_name:
+            if not MCP_SERVER_FQN_RE.fullmatch(clean_name) or clean_name.count(".") != 2:
+                raise ValueError(
+                    f"invalid part_name {clean_name!r} for part_kind='mcp_servers': expected '<catalog>.<schema>.<name>'"
+                )
+    elif raw_kind == "skills":
+        if clean_name and not SKILL_SHORT_NAME_RE.fullmatch(clean_name):
+            raise ValueError(
+                f"invalid part_name {clean_name!r} for part_kind='skills': expected skill short name"
+            )
+    elif raw_kind == "coding_agent_config":
+        if clean_name and not AGENT_NAME_RE.fullmatch(clean_name):
+            raise ValueError(
+                f"invalid part_name {clean_name!r} for part_kind='coding_agent_config': expected {AGENT_NAME_RE.pattern}"
+            )
+    elif raw_kind == "client_pins":
+        if clean_name and clean_name not in ("all", "policy_tiers"):
+            raise ValueError(
+                f"invalid part_name {clean_name!r} for part_kind='client_pins': expected '', 'all', or 'policy_tiers'"
+            )
+    elif raw_kind == "kill_switch":
+        if clean_name and not SERVICE_SHORT_NAME_RE.fullmatch(clean_name):
+            raise ValueError(
+                f"invalid part_name {clean_name!r} for part_kind='kill_switch': expected short service name"
+            )
+
+    return {
+        "target_digest": raw_digest,
+        "part_kind": raw_kind,
+        "part_name": clean_name,
+    }
+
+
+def _resolve_approvals_table_name(
+    *,
+    approvals_table: str,
+    trials_table: str,
+    catalog_from_kit: str,
+) -> str:
+    if approvals_table:
+        parts = approvals_table.split(".")
+        if len(parts) != 3 or not all(PLAIN_CATALOG_RE.fullmatch(p) for p in parts):
+            raise ValueError(f"invalid approvals_table identifier {approvals_table!r}")
+        return approvals_table
+    if trials_table and "." in trials_table:
+        cat = trials_table.split(".", 1)[0]
+        if PLAIN_CATALOG_RE.fullmatch(cat):
+            return f"{cat}.cap_obs.change_approvals_v1"
+    if catalog_from_kit and PLAIN_CATALOG_RE.fullmatch(catalog_from_kit):
+        return f"{catalog_from_kit}.cap_obs.change_approvals_v1"
+    return ""
+
+
+def _verify_rollback_digest_approved(
+    target_digest: str,
+    *,
+    env: str,
+    approvals_table: str = "",
+    approved_digests: set[str] | frozenset[str] | Callable[[str, str], bool] | None = None,
+) -> None:
+    """Enforce Refusal #1: `target_digest` must exist in `cap_obs.change_approvals_v1` for `env`."""
+    if approved_digests is not None:
+        if callable(approved_digests):
+            ok = bool(approved_digests(env, target_digest))
+        else:
+            ok = target_digest in approved_digests
+        if not ok:
+            raise ValueError(
+                f"target_digest {target_digest} not found in cap_obs.change_approvals_v1 for env {env!r}"
+            )
+        return
+
+    if not approvals_table:
+        raise ValueError(
+            "rollback_part requires --approvals-table (or --trials-table / approved_digests) "
+            "to verify target_digest in cap_obs.change_approvals_v1"
+        )
+    parts = approvals_table.split(".")
+    if len(parts) != 3 or not all(PLAIN_CATALOG_RE.fullmatch(p) for p in parts):
+        raise ValueError(f"invalid approvals_table {approvals_table!r}")
+
+    from pyspark.sql import SparkSession
+    from pyspark.sql import functions as F
+
+    spark = SparkSession.builder.getOrCreate()
+    df = (
+        spark.table(approvals_table)
+        .filter(
+            (F.col("env") == F.lit(env))
+            & ((F.col("tree_inputs") == F.lit(target_digest)) | (F.col("base_inputs") == F.lit(target_digest)))
+        )
+        .limit(1)
+    )
+    if not df.collect():
+        raise ValueError(
+            f"target_digest {target_digest} not found in {approvals_table} for env {env!r}"
+        )
+
+
+def _load_effective_defined_services(release_dir: Path, edited_dir: Path, env: str) -> dict[str, str]:
+    """Load anchored release `model_services*.yml` plus any overlaid `model_services_<env>.yml` in `edited_dir`."""
+    import yaml
+
+    services = _load_anchored_model_services(release_dir, env)
+    overlay_yml = edited_dir / "bundles" / "core" / "resources" / f"model_services_{env}.yml"
+    if overlay_yml.is_file() and not overlay_yml.is_symlink():
+        doc = yaml.safe_load(overlay_yml.read_text(encoding="utf-8")) or {}
+        if isinstance(doc, dict):
+            for scope_svcs in (
+                (doc.get("resources") or {}).get("model_services") or {},
+                (((doc.get("targets") or {}).get("kit") or {}).get("resources") or {}).get("model_services") or {},
+                (((doc.get("targets") or {}).get(env) or {}).get("resources") or {}).get("model_services") or {},
+            ):
+                if isinstance(scope_svcs, dict):
+                    for key, s in scope_svcs.items():
+                        if not isinstance(s, dict):
+                            continue
+                        short_name = str(s.get("model_service_id") or key)
+                        dests = ((s.get("config") or {}).get("routing") or {}).get("destinations") or []
+                        backing = ""
+                        if isinstance(dests, list) and dests and isinstance(dests[0], dict):
+                            ppt = dests[0].get("pay_per_token_config") or {}
+                            raw_model = ppt.get("model") if isinstance(ppt, dict) else ""
+                            if isinstance(raw_model, str) and raw_model.startswith("models/system.ai."):
+                                cand = raw_model.removeprefix("models/system.ai.")
+                                if CODEX_BACKING_RE.fullmatch(cand):
+                                    backing = cand
+                        services[short_name] = backing
+    return services
+
+
+def _validate_merged_rollback_tree(
+    *,
+    edited: Path,
+    env: str,
+    old_kit: dict[str, Any],
+    new_kit: dict[str, Any],
+    new_ks: dict[str, Any],
+    new_cfg: dict[str, Any],
+    new_client: dict[str, Any],
+    defined_services: dict[str, str],
+    release_paths: set[str],
+    new_tree_paths: set[str],
+    rel_changes: types.ModuleType,
+) -> None:
+    """Enforce Refusal #4: re-validate the merged rollback tree against all current live config & schema rules."""
+    import yaml
+
+    catalog = new_kit.get("catalog")
+    if not isinstance(catalog, str) or not catalog.strip():
+        raise ValueError("kit.yaml is missing a valid catalog")
+
+    # 1. Validate kit.yaml immutables and extra_model_services.
+    old_trace = (old_kit.get("terraform") or {}).get("trace_table") if isinstance(old_kit.get("terraform"), dict) else None
+    new_trace = (new_kit.get("terraform") or {}).get("trace_table") if isinstance(new_kit.get("terraform"), dict) else None
+    if not _strict_equal(old_trace, new_trace):
+        raise ValueError("rollback cannot modify kit.yaml terraform.trace_table")
+
+    tf_sec = new_kit.get("terraform") if isinstance(new_kit.get("terraform"), dict) else {}
+    extra_list = tf_sec.get("extra_model_services") or []
+    if not isinstance(extra_list, list):
+        raise ValueError("kit.yaml terraform.extra_model_services must be a list")
+    if len(extra_list) != len(set(extra_list)):
+        raise ValueError("kit.yaml terraform.extra_model_services must not contain duplicates")
+    if "cap_assistant" in extra_list:
+        raise ValueError("cap_assistant cannot appear in terraform.extra_model_services")
+    for svc in extra_list:
+        if not isinstance(svc, str) or svc not in defined_services:
+            raise ValueError(
+                f"invalid rollback config: extra_model_services entry {svc!r} is not defined in bundles/core"
+            )
+
+    # 2. Validate kill-switch.json against defined & granted services.
+    _validate_kill_switch_doc(new_ks, kit_doc=new_kit, defined_services=defined_services)
+    killed_set = set(new_ks.get("killed_model_services") or [])
+    granted_services = KIT_DEFAULT_MODEL_SERVICES | set(extra_list)
+
+    # 3. Validate coding-agent-config.json (if it uses update_mask schema).
+    if new_cfg and set(new_cfg.keys()) <= CODING_AGENT_UPDATE_MASK_KEYS:
+        expected_prefix = f"{catalog}.cap_gateway."
+        enabled_agents = new_cfg.get("enabled_agents")
+        if enabled_agents is not None:
+            if not isinstance(enabled_agents, list) or not enabled_agents:
+                raise ValueError("invalid rollback config: coding-agent-config.json enabled_agents must be non-empty")
+            seen_agents: set[str] = set()
+            for entry in enabled_agents:
+                if not isinstance(entry, dict) or not isinstance(entry.get("agent"), str):
+                    raise ValueError("invalid rollback config: enabled_agents entry is missing string 'agent'")
+                ag = entry["agent"]
+                if ag in seen_agents:
+                    raise ValueError(f"invalid rollback config: duplicate enabled_agents entry {ag!r}")
+                seen_agents.add(ag)
+                ec = entry.get("config") or {}
+                if not isinstance(ec, dict):
+                    raise ValueError(f"invalid rollback config: {ag} config must be an object")
+                ms_list = ((ec.get("models") or {}).get("model_services")) if isinstance(ec.get("models"), dict) else None
+                dm_map = ec.get("default_models") if isinstance(ec.get("default_models"), dict) else {}
+                if ms_list is not None:
+                    if not isinstance(ms_list, list) or not ms_list:
+                        raise ValueError(f"invalid rollback config: {ag} model_services must be a non-empty list")
+                    for where_lbl, model_ref in (
+                        [(f"{ag}.model_services[{i}]", m) for i, m in enumerate(ms_list)]
+                        + [(f"{ag}.default_models.{k}", v) for k, v in dm_map.items()]
+                    ):
+                        if not isinstance(model_ref, str):
+                            raise ValueError(f"invalid rollback config: {where_lbl} must be a string")
+                        _check_not_cap_assistant(model_ref, where_lbl)
+                        if model_ref.startswith("system.ai."):
+                            continue
+                        if not model_ref.startswith(expected_prefix):
+                            raise ValueError(
+                                f"invalid rollback config: {where_lbl} ({model_ref!r}) does not belong to {expected_prefix}*"
+                            )
+                        svc_short = model_ref[len(expected_prefix) :]
+                        if svc_short not in defined_services:
+                            raise ValueError(
+                                f"invalid rollback config: {where_lbl} references undefined model service {svc_short!r}"
+                            )
+                        if svc_short not in granted_services:
+                            raise ValueError(
+                                f"invalid rollback config: {where_lbl} references {svc_short!r} which was removed from extra_model_services"
+                            )
+                        if svc_short in killed_set:
+                            raise ValueError(
+                                f"invalid rollback config: {where_lbl} references model service {svc_short!r} which is currently killed in kill-switch.json"
+                            )
+                        if ag == "CODING_AGENT_CODEX":
+                            backing = defined_services.get(svc_short, "")
+                            tpl = f"{CODEX_MODEL_TEMPLATE_PREFIX}{backing}{CODEX_MODEL_TEMPLATE_SUFFIX}"
+                            if not backing or tpl not in release_paths:
+                                raise ValueError(
+                                    f"invalid rollback config: Codex model service {svc_short!r} lacks codex-models template"
+                                )
+                    ms_set = set(ms_list)
+                    for k, v in dm_map.items():
+                        if v not in ms_set:
+                            raise ValueError(
+                                f"invalid rollback config: {ag}.default_models.{k} ({v!r}) is not in model_services"
+                            )
+            default_agent = new_cfg.get("default_agent")
+            if isinstance(default_agent, str) and default_agent and default_agent not in seen_agents:
+                raise ValueError(
+                    f"invalid rollback config: default_agent {default_agent!r} is not in enabled_agents"
+                )
+
+        mcp_obj = new_cfg.get("mcp_servers")
+        if mcp_obj is not None:
+            if not isinstance(mcp_obj, dict):
+                raise ValueError("invalid rollback config: mcp_servers must be an object")
+            mcp_names = mcp_obj.get("names") or []
+            _check_str_list(mcp_names, "coding-agent-config.json mcp_servers.names")
+            normalized_mcp: set[str] = set()
+            for name in mcp_names:
+                if not MCP_SERVER_FQN_RE.fullmatch(name) or name.count(".") != 2:
+                    raise ValueError(f"invalid rollback config: malformed MCP server FQN {name!r}")
+                dashed = name.replace(".", "-")
+                if dashed in normalized_mcp:
+                    raise ValueError(f"invalid rollback config: MCP server dashed-name collision on {name!r}")
+                normalized_mcp.add(dashed)
+
+        skills_obj = new_cfg.get("skills")
+        if skills_obj is not None:
+            if not isinstance(skills_obj, dict):
+                raise ValueError("invalid rollback config: skills must be an object")
+            skill_names = skills_obj.get("names") or []
+            _check_str_list(skill_names, "coding-agent-config.json skills.names")
+            all_known_paths = release_paths | new_tree_paths
+            for fqn in skill_names:
+                parts = fqn.split(".")
+                if len(parts) != 3 or parts[0] != catalog or parts[1] not in ("cap_skills_stable", "cap_skills_beta"):
+                    raise ValueError(
+                        f"invalid rollback config: skill {fqn!r} must be in {catalog}.cap_skills_{{stable,beta}}"
+                    )
+                m = SKILL_FQN_SUFFIX_RE.fullmatch(parts[2])
+                if not m:
+                    raise ValueError(f"invalid rollback config: skill {fqn!r} must end with -v<N>")
+                sname, sver = m.group(1), m.group(2)
+                expected_skill_md = f"skills/{sname}/{sver}/{sname}/SKILL.md"
+                if expected_skill_md not in all_known_paths:
+                    raise ValueError(
+                        f"invalid rollback config: skill {fqn!r} is missing {expected_skill_md} in release and inputs"
+                    )
+
+    elif new_cfg and "version" not in new_cfg:
+        bad_keys = sorted(set(new_cfg.keys()) - CODING_AGENT_UPDATE_MASK_KEYS)
+        if bad_keys:
+            raise ValueError(f"invalid rollback config: coding-agent-config.json has disallowed keys {bad_keys}")
+
+    # 4. Validate client.json (must keep 'standard' policy tier if policy_tiers is present).
+    if not isinstance(new_client, dict):
+        raise ValueError("invalid rollback config: client.json must be a JSON object")
+    if "policy_tiers" in new_client:
+        tiers = new_client["policy_tiers"]
+        _check_str_list(tiers, "client.json policy_tiers")
+        if "standard" not in tiers:
+            raise ValueError("invalid rollback config: client.json policy_tiers must include 'standard'")
+
+    # 5. Run verified release's changes.py checks across the entire edited tree.
+    listing = None
+    new_tree = rel_changes.read_tree(edited, env, listing)
+    evals_cfg = (new_kit.get("bundles") or {}).get("evals") if isinstance(new_kit.get("bundles"), dict) else None
+    eval_suite = (evals_cfg or {}).get("eval_suite") if isinstance(evals_cfg, dict) else None
+    problems = rel_changes.check_kit_yaml(old_kit, new_kit)
+    problems += rel_changes.check_inputs(new_tree, env, release_paths, yaml.safe_load, eval_suite=eval_suite)
+    if problems:
+        raise ValueError("; ".join(problems))
+
+
+def _extract_skill_name_from_fqn(fqn: str) -> str | None:
+    parts = fqn.split(".")
+    if len(parts) != 3:
+        return None
+    m = SKILL_FQN_SUFFIX_RE.fullmatch(parts[2])
+    return m.group(1) if m else None
+
+
+def _run_rollback_part(
+    *,
+    installed: Path,
+    inputs_volume: Path,
+    release: Path,
+    out: Path,
+    env: str,
+    change_id: str,
+    base_release: str,
+    installed_digest: str,
+    note: str,
+    payload: dict[str, str],
+    approvals_table: str = "",
+    trials_table: str = "",
+    approved_digests: set[str] | frozenset[str] | Callable[[str, str], bool] | None = None,
+) -> dict[str, Any]:
+    """Extract a single historical part slice from an approved `cap_ops/inputs/<env>/<digest>/` snapshot and draft a change set."""
+    _ensure_harbor_path()
+    from cap_harbor import plain_yaml
+
+    target_digest = payload["target_digest"]
+    part_kind = payload["part_kind"]
+    part_name = payload["part_name"]
+
+    # Refusal #2: same digest as currently applied inputs_digest is an immediate no-op refusal.
+    if target_digest == installed_digest:
+        raise ValueError(
+            f"no-op rollback refused: target_digest {target_digest[:12]} equals currently applied inputs_digest"
+        )
+
+    rel_changes = _load_verified_changes_module(release)
+    listing = (installed / "INPUTS").read_bytes() if (installed / "INPUTS").is_file() else None
+    old_tree = rel_changes.read_tree(installed, env, listing)
+    if listing is not None and rel_changes.manifest(old_tree) != listing:
+        raise ValueError("installed inputs directory does not match its INPUTS manifest")
+    if rel_changes.digest(old_tree) != installed_digest:
+        raise ValueError(
+            f"installed inputs digest mismatch: expected {installed_digest[:12]}, got {rel_changes.digest(old_tree)[:12]}"
+        )
+
+    _, old_kit_for_cat = _read_plain_kit_yaml(installed / "config" / env / "kit.yaml", rel_changes)
+    catalog_str = str(old_kit_for_cat.get("catalog") or "")
+    resolved_approvals_tbl = _resolve_approvals_table_name(
+        approvals_table=approvals_table,
+        trials_table=trials_table,
+        catalog_from_kit=catalog_str,
+    )
+
+    # Refusal #1: target_digest must exist in cap_obs.change_approvals_v1 for this env.
+    _verify_rollback_digest_approved(
+        target_digest,
+        env=env,
+        approvals_table=resolved_approvals_tbl,
+        approved_digests=approved_digests,
+    )
+
+    # Refusal #3: target_digest's immutable /Volumes/.../cap_ops/inputs/<env>/<digest>/ snapshot must exist & verify.
+    if inputs_volume.is_symlink() or not inputs_volume.is_dir():
+        raise ValueError(f"inputs_volume must be a non-symlink directory: {inputs_volume}")
+    target_dir = _check_contained(inputs_volume, inputs_volume / env / target_digest, "target_inputs_dir")
+    if not target_dir.is_dir():
+        raise ValueError(
+            f"immutable inputs snapshot missing or unreadable: {target_dir}"
+        )
+    _check_tree_no_symlinks_and_bounds(target_dir, "target_inputs_dir")
+    target_manifest_path = target_dir / "INPUTS"
+    if target_manifest_path.is_symlink() or not target_manifest_path.is_file():
+        raise ValueError(
+            f"immutable inputs snapshot missing INPUTS manifest: {target_manifest_path}"
+        )
+    target_listing = target_manifest_path.read_bytes()
+    target_tree = rel_changes.read_tree(target_dir, env, target_listing)
+    if rel_changes.manifest(target_tree) != target_listing or rel_changes.digest(target_tree) != target_digest:
+        raise ValueError(
+            f"immutable inputs snapshot {target_digest[:12]} failed SHA-256 manifest verification"
+        )
+
+    with tempfile.TemporaryDirectory(prefix="cap-rollback-part-") as tmp:
+        edited = Path(tmp) / "edited"
+        _copy_no_symlinks(installed, edited, skip_root_names={"INPUTS"})
+
+        kit_path = edited / "config" / env / "kit.yaml"
+        cfg_path = edited / "config" / env / "coding-agent-config.json"
+        ks_path = edited / "config" / env / "kill-switch.json"
+        client_path = edited / "config" / env / "client.json"
+
+        _, old_kit = _read_plain_kit_yaml(kit_path, rel_changes)
+        _, hist_kit = _read_plain_kit_yaml(target_dir / "config" / env / "kit.yaml", rel_changes)
+        old_cfg_text = cfg_path.read_text(encoding="utf-8")
+        old_cfg = _json_loads_strict(old_cfg_text, f"config/{env}/coding-agent-config.json")
+        hist_cfg = _json_loads_strict(
+            (target_dir / "config" / env / "coding-agent-config.json").read_text(encoding="utf-8"),
+            f"target config/{env}/coding-agent-config.json",
+        )
+        old_ks_text = ks_path.read_text(encoding="utf-8")
+        old_ks = _json_loads_strict(old_ks_text, f"config/{env}/kill-switch.json")
+        hist_ks = _json_loads_strict(
+            (target_dir / "config" / env / "kill-switch.json").read_text(encoding="utf-8"),
+            f"target config/{env}/kill-switch.json",
+        )
+        old_client_text = client_path.read_text(encoding="utf-8")
+        old_client = _json_loads_strict(old_client_text, f"config/{env}/client.json")
+        hist_client = _json_loads_strict(
+            (target_dir / "config" / env / "client.json").read_text(encoding="utf-8"),
+            f"target config/{env}/client.json",
+        )
+
+        if not all(isinstance(d, dict) for d in (old_cfg, hist_cfg, old_ks, hist_ks, old_client, hist_client)):
+            raise ValueError("config JSON files must parse as JSON objects")
+
+        new_kit = copy.deepcopy(old_kit)
+        new_cfg = copy.deepcopy(old_cfg)
+        new_ks = copy.deepcopy(old_ks)
+        new_client = copy.deepcopy(old_client)
+
+        catalog = str(new_kit.get("catalog") or "")
+
+        if part_kind == "kill_switch":
+            cur_killed = list(new_ks.get("killed_model_services") or [])
+            hist_killed = list(hist_ks.get("killed_model_services") or [])
+            if part_name:
+                in_hist = part_name in hist_killed
+                if in_hist and part_name not in cur_killed:
+                    cur_killed.append(part_name)
+                elif not in_hist and part_name in cur_killed:
+                    cur_killed = [s for s in cur_killed if s != part_name]
+                new_ks["killed_model_services"] = cur_killed
+            else:
+                new_ks["killed_model_services"] = hist_killed
+
+        elif part_kind == "model_service":
+            svc = part_name
+            # 1. Restore kill-switch membership for `svc`
+            cur_killed = list(new_ks.get("killed_model_services") or [])
+            hist_killed = list(hist_ks.get("killed_model_services") or [])
+            if svc in hist_killed and svc not in cur_killed:
+                cur_killed.append(svc)
+            elif svc not in hist_killed and svc in cur_killed:
+                cur_killed = [s for s in cur_killed if s != svc]
+            new_ks["killed_model_services"] = cur_killed
+
+            # 2. Restore terraform.extra_model_services and model_labels.<svc> in kit.yaml
+            hist_tf = hist_kit.get("terraform") if isinstance(hist_kit.get("terraform"), dict) else {}
+            hist_extra = list(hist_tf.get("extra_model_services") or [])
+            cur_tf = new_kit.setdefault("terraform", {})
+            if isinstance(cur_tf, dict):
+                cur_extra = list(cur_tf.get("extra_model_services") or [])
+                if svc in hist_extra and svc not in cur_extra:
+                    cur_extra.append(svc)
+                elif svc not in hist_extra and svc in cur_extra:
+                    cur_extra = [s for s in cur_extra if s != svc]
+                if "extra_model_services" in cur_tf or cur_extra:
+                    cur_tf["extra_model_services"] = cur_extra
+
+            hist_labels = hist_kit.get("model_labels") if isinstance(hist_kit.get("model_labels"), dict) else {}
+            cur_labels = new_kit.get("model_labels") if isinstance(new_kit.get("model_labels"), dict) else {}
+            if svc in hist_labels:
+                updated_labels = dict(cur_labels)
+                updated_labels[svc] = hist_labels[svc]
+                new_kit["model_labels"] = updated_labels
+            elif svc in cur_labels:
+                updated_labels = {k: v for k, v in cur_labels.items() if k != svc}
+                if updated_labels:
+                    new_kit["model_labels"] = updated_labels
+                else:
+                    new_kit.pop("model_labels", None)
+
+            # 3. Restore `<catalog>.cap_gateway.<svc>` presence in enabled_agents model_services
+            fq_svc = f"{catalog}.cap_gateway.{svc}"
+            hist_agents = {
+                e["agent"]: e
+                for e in (hist_cfg.get("enabled_agents") or [])
+                if isinstance(e, dict) and isinstance(e.get("agent"), str)
+            }
+            for entry in new_cfg.get("enabled_agents") or []:
+                if not isinstance(entry, dict) or not isinstance(entry.get("agent"), str):
+                    continue
+                ag = entry["agent"]
+                hist_entry = hist_agents.get(ag)
+                if not isinstance(hist_entry, dict):
+                    continue
+                cur_ms = (((entry.get("config") or {}).get("models") or {}).get("model_services"))
+                hist_ms = (((hist_entry.get("config") or {}).get("models") or {}).get("model_services"))
+                if isinstance(cur_ms, list) and isinstance(hist_ms, list):
+                    if fq_svc in hist_ms and fq_svc not in cur_ms:
+                        cur_ms.append(fq_svc)
+                    elif fq_svc not in hist_ms and fq_svc in cur_ms:
+                        entry["config"]["models"]["model_services"] = [m for m in cur_ms if m != fq_svc]
+
+        elif part_kind == "mcp_servers":
+            hist_mcp = hist_cfg.get("mcp_servers")
+            if part_name:
+                hist_names = list((hist_mcp.get("names") if isinstance(hist_mcp, dict) else None) or [])
+                cur_mcp = new_cfg.get("mcp_servers")
+                cur_names = list((cur_mcp.get("names") if isinstance(cur_mcp, dict) else None) or [])
+                if part_name in hist_names and part_name not in cur_names:
+                    cur_names.append(part_name)
+                elif part_name not in hist_names and part_name in cur_names:
+                    cur_names = [n for n in cur_names if n != part_name]
+                if cur_names or isinstance(cur_mcp, dict):
+                    new_cfg["mcp_servers"] = {"names": cur_names}
+            else:
+                if hist_mcp is None:
+                    new_cfg.pop("mcp_servers", None)
+                else:
+                    new_cfg["mcp_servers"] = copy.deepcopy(hist_mcp)
+
+        elif part_kind == "skills":
+            hist_skills = hist_cfg.get("skills")
+            hist_names = list((hist_skills.get("names") if isinstance(hist_skills, dict) else None) or [])
+            cur_skills = new_cfg.get("skills")
+            cur_names = list((cur_skills.get("names") if isinstance(cur_skills, dict) else None) or [])
+            if part_name:
+                kept = [n for n in cur_names if _extract_skill_name_from_fqn(n) != part_name]
+                restored = [n for n in hist_names if _extract_skill_name_from_fqn(n) == part_name]
+                merged_names = kept + [n for n in restored if n not in kept]
+                if merged_names or isinstance(cur_skills, dict):
+                    new_cfg["skills"] = {"names": merged_names}
+                skill_prefix = f"skills/{part_name}/"
+            else:
+                if hist_skills is None:
+                    new_cfg.pop("skills", None)
+                else:
+                    new_cfg["skills"] = copy.deepcopy(hist_skills)
+                skill_prefix = "skills/"
+
+            # Copy any missing immutable skill version files from target_dir (never deleting newer v<K> folders).
+            for rel_path in sorted(target_tree):
+                if rel_path.startswith(skill_prefix):
+                    dst_file = edited / rel_path
+                    if not dst_file.exists():
+                        dst_file.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(target_dir / rel_path, dst_file)
+
+        elif part_kind == "coding_agent_config":
+            if part_name:
+                hist_agents = [
+                    e for e in (hist_cfg.get("enabled_agents") or [])
+                    if isinstance(e, dict) and e.get("agent") == part_name
+                ]
+                cur_agents = list(new_cfg.get("enabled_agents") or [])
+                idx_matches = [
+                    idx for idx, e in enumerate(cur_agents)
+                    if isinstance(e, dict) and e.get("agent") == part_name
+                ]
+                if hist_agents:
+                    restored_agent = copy.deepcopy(hist_agents[0])
+                    if idx_matches:
+                        cur_agents[idx_matches[0]] = restored_agent
+                    else:
+                        cur_agents.append(restored_agent)
+                else:
+                    cur_agents = [
+                        e for e in cur_agents
+                        if not (isinstance(e, dict) and e.get("agent") == part_name)
+                    ]
+                new_cfg["enabled_agents"] = cur_agents
+                if hist_cfg.get("default_agent") == part_name:
+                    new_cfg["default_agent"] = part_name
+            else:
+                new_cfg = copy.deepcopy(hist_cfg)
+
+        elif part_kind == "client_pins":
+            if part_name == "policy_tiers":
+                if "policy_tiers" in hist_client:
+                    new_client["policy_tiers"] = copy.deepcopy(hist_client["policy_tiers"])
+                else:
+                    new_client.pop("policy_tiers", None)
+            else:
+                new_client = copy.deepcopy(hist_client)
+
+        if not _strict_equal(new_kit, old_kit):
+            rendered_kit = dump_plain_yaml(new_kit)
+            if problems := rel_changes.check_plain_yaml(rendered_kit):
+                raise ValueError(f"rendered kit.yaml failed check_plain_yaml: {'; '.join(problems[:5])}")
+            if problems := plain_yaml.problems(rendered_kit):
+                raise ValueError(f"rendered kit.yaml failed plain_yaml.problems: {'; '.join(problems[:5])}")
+            kit_path.write_text(rendered_kit, encoding="utf-8")
+
+        if not _strict_equal(new_cfg, old_cfg):
+            cfg_path.write_text(_dump_json_preserving_format(new_cfg, old_cfg_text), encoding="utf-8")
+
+        if not _strict_equal(new_ks, old_ks):
+            ks_path.write_text(_dump_json_preserving_format(new_ks, old_ks_text), encoding="utf-8")
+
+        if not _strict_equal(new_client, old_client):
+            client_path.write_text(_dump_json_preserving_format(new_client, old_client_text), encoding="utf-8")
+
+        new_tree = rel_changes.read_tree(edited, env, None)
+        if rel_changes.digest(new_tree) == installed_digest:
+            raise ValueError(
+                f"no-op rollback refused: {part_kind}"
+                + (f" ({part_name})" if part_name else "")
+                + f" in {target_digest[:12]} already matches currently applied inputs"
+            )
+
+        defined_services = _load_effective_defined_services(release, edited, env)
+        release_paths = rel_changes.release_paths_of(release)
+        _validate_merged_rollback_tree(
+            edited=edited,
+            env=env,
+            old_kit=old_kit,
+            new_kit=new_kit,
+            new_ks=new_ks,
+            new_cfg=new_cfg,
+            new_client=new_client,
+            defined_services=defined_services,
+            release_paths=release_paths,
+            new_tree_paths=set(new_tree),
+            rel_changes=rel_changes,
+        )
+
+        _check_tree_no_symlinks_and_bounds(edited, "edited_tree")
+
+        return _invoke_changes_draft(
+            release=release,
+            installed=installed,
+            edited=edited,
+            out=out,
+            env=env,
+            change_id=change_id,
+            base_release=base_release,
+            installed_digest=installed_digest,
+            note=note,
+        )
+
+
 def draft_change(
     *,
     action: str,
@@ -1580,6 +2329,14 @@ def draft_change(
     suite_name: str = "own-work",
     work_type: str = "",
     margin: str = "0.10",
+    covers_skills: list[str] | tuple[str, ...] | None = None,
+    covers_mcp_servers: list[str] | tuple[str, ...] | None = None,
+    covers_harnesses: list[str] | tuple[str, ...] | None = None,
+    target_digest: str = "",
+    part_kind: str = "",
+    part_name: str = "",
+    approvals_table: str = "",
+    approved_digests: set[str] | frozenset[str] | Callable[[str, str], bool] | None = None,
     run_id: str = "",
     accepted_on: str = "",
     reason: str = "",
@@ -1605,14 +2362,23 @@ def draft_change(
             "installed_digest is required for edit_inputs/set_harness_models: "
             "run bootstrap/upgrade before editing inputs"
         )
+    if action == "rollback_part" and not installed_digest:
+        raise ValueError(
+            "installed_digest is required for rollback_part: "
+            "run bootstrap/upgrade before rolling back inputs"
+        )
 
     # Validate action-specific parameters before touching any volume/release on disk.
     checked_margin = 0.10
     checked_date = ""
     clean_reason = ""
     clean_by = ""
+    clean_covers_skills: list[str] = []
+    clean_covers_mcps: list[str] = []
+    clean_covers_harnesses: list[str] = []
     parsed_ops: list[dict[str, Any]] = []
     parsed_harness_payload: dict[str, Any] = {}
+    parsed_rollback_payload: dict[str, str] = {}
     if action == "adopt":
         if sessions_volume is None:
             raise ValueError("sessions_volume is required for action='adopt'")
@@ -1623,6 +2389,12 @@ def draft_change(
         _check_regex(SAFE_ID_RE, suite_name, "suite_name")
         _check_regex(WORK_TYPE_RE, work_type, "work_type")
         checked_margin = _check_margin(margin)
+        clean_covers_skills, clean_covers_mcps, clean_covers_harnesses = _parse_adopt_metadata_payload(
+            edits_json=edits_json,
+            covers_skills=covers_skills,
+            covers_mcp_servers=covers_mcp_servers,
+            covers_harnesses=covers_harnesses,
+        )
     elif action == "promote_baseline":
         _check_regex(RUN_ID_RE, run_id, "run_id")
         checked_date = _check_date(accepted_on)
@@ -1631,9 +2403,21 @@ def draft_change(
     elif action == "edit_inputs":
         clean_by = _sanitize_audit_text(by, "by")
         parsed_ops = _parse_edit_inputs_payload(edits_json)
-    else:  # set_harness_models
+    elif action == "set_harness_models":
         clean_by = _sanitize_audit_text(by, "by")
         parsed_harness_payload = _parse_set_harness_models_payload(edits_json)
+    else:  # rollback_part
+        clean_by = _sanitize_audit_text(by, "by")
+        parsed_rollback_payload = _parse_rollback_part_payload(
+            edits_json=edits_json,
+            target_digest=target_digest,
+            part_kind=part_kind,
+            part_name=part_name,
+        )
+        if parsed_rollback_payload["target_digest"] == installed_digest:
+            raise ValueError(
+                f"no-op rollback refused: target_digest {installed_digest[:12]} equals currently applied inputs_digest"
+            )
 
     # Fail closed if destination or partial folder already exists (never overwrite).
     if changes_volume.is_symlink() or not changes_volume.is_dir():
@@ -1685,6 +2469,9 @@ def draft_change(
                 margin=checked_margin,
                 installed_digest=installed_digest or None,
                 note=clean_note,
+                covers_skills=clean_covers_skills,
+                covers_mcp_servers=clean_covers_mcps,
+                covers_harnesses=clean_covers_harnesses,
             )
         elif action == "promote_baseline":
             summary = _run_promote_baseline(
@@ -1719,7 +2506,7 @@ def draft_change(
                 note=_format_change_note(clean_note, clean_by),
                 ops=parsed_ops,
             )
-        else:
+        elif action == "set_harness_models":
             summary = _run_set_harness_models(
                 installed=installed_dir,
                 release=release_dir,
@@ -1730,6 +2517,22 @@ def draft_change(
                 installed_digest=installed_digest,
                 note=_format_change_note(clean_note, clean_by),
                 payload=parsed_harness_payload,
+            )
+        else:
+            summary = _run_rollback_part(
+                installed=installed_dir,
+                inputs_volume=inputs_volume,
+                release=release_dir,
+                out=out_dir,
+                env=env,
+                change_id=change_id,
+                base_release=base_release,
+                installed_digest=installed_digest,
+                note=_format_change_note(clean_note, clean_by),
+                payload=parsed_rollback_payload,
+                approvals_table=approvals_table,
+                trials_table=trials_table,
+                approved_digests=approved_digests,
             )
 
     return {
@@ -1743,6 +2546,12 @@ def draft_change(
         "files": summary["files"],
         "change_url": f"/change-sets/{summary['id']}",
     }
+
+
+def _split_csv_arg(raw: str) -> list[str] | None:
+    if not raw or not raw.strip():
+        return None
+    return [part.strip() for part in raw.split(",") if part.strip()]
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1766,6 +2575,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--suite-name", default="own-work")
     p.add_argument("--work-type", default="")
     p.add_argument("--margin", default="0.10")
+    p.add_argument("--covers-skills", default="")
+    p.add_argument("--covers-mcp-servers", default="")
+    p.add_argument("--covers-harnesses", default="")
+    # rollback_part parameters
+    p.add_argument("--target-digest", default="")
+    p.add_argument("--part-kind", default="")
+    p.add_argument("--part-name", default="")
+    p.add_argument("--approvals-table", default="")
     # promote_baseline parameters
     p.add_argument("--run-id", default="")
     p.add_argument("--accepted-on", default="")
@@ -1801,6 +2618,13 @@ def main(argv: list[str] | None = None) -> None:
             suite_name=a.suite_name,
             work_type=a.work_type,
             margin=a.margin,
+            covers_skills=_split_csv_arg(a.covers_skills),
+            covers_mcp_servers=_split_csv_arg(a.covers_mcp_servers),
+            covers_harnesses=_split_csv_arg(a.covers_harnesses),
+            target_digest=a.target_digest,
+            part_kind=a.part_kind,
+            part_name=a.part_name,
+            approvals_table=a.approvals_table,
             run_id=a.run_id,
             accepted_on=a.accepted_on,
             reason=a.reason,

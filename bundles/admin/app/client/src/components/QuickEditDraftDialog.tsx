@@ -27,8 +27,30 @@ import { Failed, Loading } from '@/components/ui';
 import { formatDiffValue, KIT_YAML_COMMENTS_DROP_NOTICE } from '@/lib/assistant';
 import { buildQuickConfirmPayload, buildQuickPreviewPayload, type QuickEditKind } from '@/lib/quick-edit-payloads';
 import type { PendingDraftProposal } from '../../../shared/assistant-types';
+import { segmentVisibleUnicode } from '../../../shared/parts-types';
 
 export type { QuickEditKind };
+
+export function VisibleUnicodeText({ text }: { text: string }) {
+  const segments = segmentVisibleUnicode(text);
+  return (
+    <>
+      {segments.map((seg) =>
+        seg.isInvisible ? (
+          <span
+            key={`inv-${seg.offset}`}
+            data-invisible-unicode={seg.codePointHex}
+            className="mx-0.5 inline-block rounded border border-destructive/60 bg-destructive/15 px-1 py-0 font-mono text-[10px] font-semibold text-destructive no-underline"
+          >
+            {seg.text}
+          </span>
+        ) : (
+          <span key={`plain-${seg.offset}`}>{seg.text}</span>
+        )
+      )}
+    </>
+  );
+}
 
 export interface QuickEditInitialState {
   kind: QuickEditKind;
@@ -87,6 +109,10 @@ function dialogTitleForKind(kind: QuickEditKind): string {
       return 'Edit model service access';
     case 'set_harness_models':
       return 'Edit harness models';
+    case 'add_model_service':
+      return 'Add model service';
+    case 'rollback_part':
+      return 'Roll back part to earlier version';
   }
 }
 
@@ -135,7 +161,15 @@ export function QuickEditDraftDialog({
   const [confirmed, setConfirmed] = useState<QuickConfirmResponse | null>(null);
 
   useEffect(() => {
-    if (!open || !initial) return;
+    if (!open) return;
+    if (initialProposal) {
+      if (initial) setKind(initial.kind);
+      setProposal(initialProposal);
+      setConfirmed(null);
+      setError(null);
+      return;
+    }
+    if (!initial) return;
     setKind(initial.kind);
     setChangeId(defaultChangeId(initial.kind));
     setNote('');
@@ -200,7 +234,7 @@ export function QuickEditDraftDialog({
     return () => {
       cancelled = true;
     };
-  }, [open, initial]);
+  }, [open, initial, initialProposal]);
 
   const serviceOptions = useMemo(() => {
     if (!context) return service ? [service] : [];
@@ -320,8 +354,33 @@ export function QuickEditDraftDialog({
               </Alert>
             )}
 
+            {proposal.hasInvisibleUnicode && (
+              <Alert variant="destructive" className="py-2">
+                <AlertTriangle className="size-4" />
+                <AlertTitle className="text-xs font-semibold">Invisible or private-use Unicode detected</AlertTitle>
+                <AlertDescription className="text-[11px]">
+                  Hidden or private-use code points in this snapshot are rendered visibly in red as{' '}
+                  <code>&lt;U+XXXX&gt;</code> tags below. Inspect every tag before confirming.
+                </AlertDescription>
+              </Alert>
+            )}
+
+            {proposal.warnings && proposal.warnings.length > 0 && (
+              <Alert className="border-warning/50 bg-warning/10 py-2">
+                <AlertTriangle className="size-4 text-warning-foreground" />
+                <AlertTitle className="text-xs font-semibold">Checks before applying</AlertTitle>
+                <AlertDescription className="space-y-1 text-[11px]">
+                  {proposal.warnings.map((w) => (
+                    <div key={w}>{w}</div>
+                  ))}
+                </AlertDescription>
+              </Alert>
+            )}
+
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/70 bg-muted/25 px-3 py-2">
-              <span className="text-foreground font-medium">{proposal.summary}</span>
+              <span className="text-foreground font-medium">
+                <VisibleUnicodeText text={proposal.summary} />
+              </span>
               <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]">{proposal.changeId}</code>
             </div>
 
@@ -363,11 +422,11 @@ export function QuickEditDraftDialog({
                           </td>
                           <td className="px-2 py-1.5 align-top font-mono text-[10.5px] break-all">
                             <span className="inline-block rounded bg-destructive/10 px-1 py-0.5 text-destructive line-through decoration-destructive/60">
-                              {formatDiffValue(line.oldValue, 'old')}
+                              <VisibleUnicodeText text={formatDiffValue(line.oldValue, 'old')} />
                             </span>
                             <span className="mx-1 text-muted-foreground">→</span>
                             <span className="inline-block rounded bg-success/15 px-1 py-0.5 text-foreground font-medium">
-                              {formatDiffValue(line.newValue, 'new')}
+                              <VisibleUnicodeText text={formatDiffValue(line.newValue, 'new')} />
                             </span>
                           </td>
                         </tr>
