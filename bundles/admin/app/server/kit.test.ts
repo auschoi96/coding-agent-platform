@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   decodeExport,
+  isEvalLaunchAllowed,
   kitEnv,
   kitServiceNames,
   servicePrincipalNames,
@@ -179,5 +180,13 @@ describe('model services', () => {
     ).toEqual({
       a1: 'cap-probe',
     });
+  });
+
+  it('isEvalLaunchAllowed requires exact literal "true"', () => {
+    expect(isEvalLaunchAllowed({ CAP_ALLOW_EVAL_LAUNCH: 'true' })).toBe(true);
+    expect(isEvalLaunchAllowed({ CAP_ALLOW_EVAL_LAUNCH: 'false' })).toBe(false);
+    expect(isEvalLaunchAllowed({ CAP_ALLOW_EVAL_LAUNCH: 'TRUE' })).toBe(false);
+    expect(isEvalLaunchAllowed({ CAP_ALLOW_EVAL_LAUNCH: ' true ' })).toBe(false);
+    expect(isEvalLaunchAllowed({})).toBe(false);
   });
 });

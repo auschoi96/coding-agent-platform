@@ -1578,8 +1578,12 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
                 return s !== null && s.includes('jobs/run-now');
               });
               if (hasJobsRunNowPath) {
-                // Exclude draft.ts's launchDraftJob (targets cap-draft-change-<env>)
-                if (relPath === 'draft.ts' && hasEnclosingDeclaration(node, ['launchDraftJob'])) {
+                // Exclude draft.ts's launchDraftJob (targets cap-draft-change-<env>) and
+                // actions/broker.ts's confirmLaunchEval (targets cap-harbor-* eval jobs, never cap-deploy-<env>)
+                if (
+                  (relPath === 'draft.ts' && hasEnclosingDeclaration(node, ['launchDraftJob'])) ||
+                  (relPath === 'actions/broker.ts' && hasEnclosingDeclaration(node, ['confirmLaunchEval']))
+                ) {
                   ts.forEachChild(node, visit);
                   return;
                 }

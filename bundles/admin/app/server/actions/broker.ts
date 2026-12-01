@@ -47,7 +47,7 @@ import {
 import { lookupPrice } from '../assistant/runtime';
 import { loadPricesAsUser } from '../benchmarks';
 import { PLAIN_CATALOG_RE, classifyDatabricksError, type ApiCall, type SqlRunner } from '../install-record';
-import { errorMessage, summarizeService, type AppActionsEnv, type KitEnv } from '../kit';
+import { errorMessage, isEvalLaunchAllowed, summarizeService, type AppActionsEnv, type KitEnv } from '../kit';
 import { ActionConfirmStore } from './confirm';
 import {
   SHIPPED_SUITE_COUNTS,
@@ -96,6 +96,10 @@ export const CALIBRATED_TOKENS_PER_TRIAL: Record<
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const CANDIDATE_REPO_ROOT = path.resolve(MODULE_DIR, '../../../../..');
+// In a deployed Databricks App container only bundles/admin/app/dist is packaged (no evals/harbor/suites
+// checkout on disk), so DEFAULT_CHECKOUT_ROOT is null there and resolveSuiteTaskCount falls back to
+// SHIPPED_SUITE_COUNTS by path lookup (safe because the eval Job runs the anchored release's file and
+// change-set overlays cannot write under evals/harbor/suites/).
 const DEFAULT_CHECKOUT_ROOT: string | null = fs.existsSync(path.join(CANDIDATE_REPO_ROOT, 'evals/harbor/suites'))
   ? CANDIDATE_REPO_ROOT
   : null;
@@ -176,7 +180,7 @@ export function parsePositiveCapUsd(raw: string | undefined, envName: string): n
 }
 
 export function parseGuardrailsOrThrow(actionsEnv: AppActionsEnv, targetEnv: string): ParsedGuardrails {
-  if (actionsEnv.allowEvalLaunchRaw !== 'true') {
+  if (!isEvalLaunchAllowed({ CAP_ALLOW_EVAL_LAUNCH: actionsEnv.allowEvalLaunchRaw })) {
     const current =
       actionsEnv.allowEvalLaunchRaw === undefined ? 'unset' : JSON.stringify(actionsEnv.allowEvalLaunchRaw);
     throw new ActionRefused(
@@ -937,7 +941,7 @@ async function resolveModelDestinationSp(
   }
 }
 
-async function resolveSuiteTaskCount(
+export async function resolveSuiteTaskCount(
   suite: string,
   opts: {
     repoRoot: string | null;
@@ -962,6 +966,10 @@ async function resolveSuiteTaskCount(
       return null;
     }
   }
+  // Deployed app layout (DEFAULT_CHECKOUT_ROOT === null): evals/harbor/suites is absent from the
+  // packaged app container, so count from the built-in SHIPPED_SUITE_COUNTS table by normalized
+  // path. Safe because the eval Job runs the anchored release's shipped suite file and overlays
+  // cannot write under evals/harbor/suites/.
   return SHIPPED_SUITE_COUNTS[resolved].taskCount;
 }
 
@@ -1197,7 +1205,7 @@ export function createActionBroker(deps: ActionBrokerDeps) {
   async function getStatus(oboRunSql: SqlRunner): Promise<AppActionsStatusResponse> {
     await resolveCurrentUserObo(oboRunSql);
     const rawEnv = actionsEnv();
-    const allowEvalLaunch = rawEnv.allowEvalLaunchRaw === 'true';
+    const allowEvalLaunch = isEvalLaunchAllowed({ CAP_ALLOW_EVAL_LAUNCH: rawEnv.allowEvalLaunchRaw });
 
     let maxLaunchUsd: number | null = null;
     let dailyUsdCap: number | null = null;

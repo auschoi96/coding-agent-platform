@@ -13,6 +13,7 @@ import {
   buildParamsSummary,
   lookupShippedSuiteTaskCount,
   queryDailySpendUsdObo,
+  resolveSuiteTaskCount,
   validateSuitePath,
 } from './broker';
 import { ActionConfirmStore } from './confirm';
@@ -1362,5 +1363,23 @@ describe('App Actions Broker (launch_eval_run)', () => {
     expect(prepPkgOwn.status).toBe(200);
     expect((prepPkgOwn.body.card as Record<string, unknown>).estimated_cost_usd).toBeNull();
     expect((prepPkgOwn.body.card as Record<string, unknown>).unknown_cost_warning).toBe(expectedUnshippedWarning);
+  });
+
+  it('resolveSuiteTaskCount with repoRoot=null counts every shipped path from SHIPPED_SUITE_COUNTS and returns null for any other path', async () => {
+    for (const [shippedPath, entry] of Object.entries(SHIPPED_SUITE_COUNTS)) {
+      const harborRel = path.posix.relative('evals/harbor', shippedPath);
+      await expect(resolveSuiteTaskCount(harborRel, { repoRoot: null })).resolves.toBe(entry.taskCount);
+    }
+    for (const otherPath of [
+      'envs/prod/suites/custom.yaml',
+      'suites/nonexistent.yaml',
+      'suites/../suites/calibrated.yaml',
+      '../evals/harbor/suites/calibrated.yaml',
+      '/evals/harbor/suites/calibrated.yaml',
+      'evals/harbor/suites/calibrated.yaml',
+      'calibrated.yaml',
+    ]) {
+      await expect(resolveSuiteTaskCount(otherPath, { repoRoot: null })).resolves.toBeNull();
+    }
   });
 });
