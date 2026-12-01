@@ -2249,6 +2249,7 @@ describe('Family B v4 review pins (K1, B15, B16, P2)', () => {
         if (wsCases.has(c.id)) expect(res.value).toBe('a b');
         else if (c.id === 'cf_zwnj') expect(res.value).toBe('میخواهم');
         else if (c.id === 'cf_bom') expect(res.value).toBe('abc');
+        else if (c.id === 'di_vs16') expect(res.value).toBe('check ✅');
         else expect(res.value).toBe('ab');
       }
     }

@@ -72,14 +72,17 @@ CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029]")
 
 
 def find_forbidden_config_unicode(value: str) -> str | None:
-    """Return U+XXXX for the first forbidden control (Cc: C0/DEL/C1), Cf, Co, or Tag character in a config string, else None."""
+    """Return U+XXXX for the first forbidden control (Cc: C0/DEL/C1), Cf, Co, Tag, or pinned Unicode 15.1 Default_Ignorable character, else None."""
+    from cap_harbor.plain_yaml import _is_pinned_unicode_15_1_cf_or_default_ignorable
+
     for ch in value:
         cp = ord(ch)
         if (
             cp <= 0x1F
             or 0x7F <= cp <= 0x9F
             or cp in (0x2028, 0x2029)
-            or 0xE0000 <= cp <= 0xE007F
+            or 0xE0000 <= cp <= 0xE0FFF
+            or _is_pinned_unicode_15_1_cf_or_default_ignorable(cp)
             or unicodedata.category(ch) in ("Cc", "Cf", "Co")
         ):
             return f"U+{cp:04X}"

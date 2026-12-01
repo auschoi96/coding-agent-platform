@@ -8,7 +8,10 @@
 // It decides nothing a run doesn't check again: the plan run printed the release's own verdict on its envelope (the card), and
 // cap-deploy's apply reads the approval, its author and its envelope again as cap-ci. change-binding.ts holds the binding the Approve
 // button carries: the plan run and envelope hash shown, re-read before the insert.
+import { createHash } from 'node:crypto';
 import type { Application, Request, Response } from 'express';
+import { detectInvisibleUnicode } from '../shared/change-types';
+export { detectInvisibleUnicode as scanInvisibleUnicode };
 import {
   bindingProblem,
   bindPlanRun,
@@ -36,8 +39,11 @@ import { errorMessage, type KitEnv } from './kit';
 import type {
   ApprovalView,
   ChangeDetail,
+  ChangeFileOp,
   ChangeList,
   ChangeRef,
+  ChangeSetFilesResponse,
+  ChangeSetFileView,
   ChangeSummary,
   PlanView,
   RecordView,
@@ -48,13 +54,601 @@ import type {
 type Json = Record<string, unknown>;
 type Method = 'GET' | 'POST';
 
+export const MAX_CHANGE_FILE_BYTES = 64 * 1024; // 64 KiB per-file verbatim display cap
+export const MAX_CHANGE_TOTAL_BYTES = 256 * 1024; // 256 KiB total verbatim payload cap
+export const MAX_CHANGE_FILES = 50; // max files read per change set
+
 const isObj = (v: unknown): v is Json => typeof v === 'object' && v !== null && !Array.isArray(v);
 const text = (v: unknown): string => (typeof v === 'string' ? v : typeof v === 'number' ? String(v) : '');
 const SHA = /^[0-9a-f]{64}$/;
 const RUN_ID = /^[0-9]{1,30}$/;
+const SEGMENT_RE = /^[A-Za-z0-9._@+-]+$/;
+const FILE_MODES = new Set(['100644', '100755']);
+const FILE_OPS = new Set<ChangeFileOp>(['add', 'modify', 'delete']);
+const UTF8_STRICT = new TextDecoder('utf-8', { fatal: true });
+const SECRET_KEY_HINT_RE =
+  /(?:secret|token|password|passwd|passphrase|api_key|apikey|access_key|private_key|signing_key|session_token|auth_key|authorization|authentication|cookie|credential|bearer|header|(?:^|_)(?:auth|pw|pwd|jwt)(?:$|_))/;
+const FREEFORM_SECRET_MAP_KEYS = new Set(['http_headers', 'agent_native_settings', 'env', 'headers']);
+// Note: keep case sensitivity for dapi/sk-/AKIA/ghp_/xox/eyJ, case-insensitive only for Bearer
+const SECRET_VALUE_PARTS = [
+  /\bdapi[A-Za-z0-9_-]{6,}/g,
+  /\bsk-[A-Za-z0-9_-]{4,}/g,
+  /\bAKIA[0-9A-Z]{6,}/g,
+  /\bgh[pousr]_[A-Za-z0-9_]{6,}/g,
+  /\bxox[a-z]-[A-Za-z0-9-]{6,}/g,
+  /\beyJ[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]*)*/g,
+  /\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi,
+];
+const EXEMPT_ACCESS_LIST_KEYS = new Set([
+  'secret_recorders',
+  'obs_readers',
+  'eval_readers',
+  'transcript_readers',
+  'trace_readers',
+  'trace_writers',
+  'model_service_users',
+  'eval_job_deployers',
+  'approvers',
+  'beta_skill_users',
+  'pilot_model_service_users',
+  'session_reviewers',
+  'integrity_reviewers',
+]);
+const NUMERIC_TOKEN_KEYS = new Set(['tokens', 'max_tokens', 'max_output_tokens', 'max_input_tokens']);
+
+function normalizeSecretKey(key: string): string {
+  const leaf = key.split('.').pop()?.trim() ?? '';
+  const snake = leaf
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
+    .replace(/[-\s]+/g, '_')
+    .toLowerCase();
+  return snake;
+}
+
+function isFreeformSecretMapKey(key: string): boolean {
+  return FREEFORM_SECRET_MAP_KEYS.has(normalizeSecretKey(key));
+}
+
+function isNumericJsonOrYamlScalar(value: unknown): boolean {
+  if (typeof value === 'number') return Number.isFinite(value);
+  if (typeof value === 'string') {
+    const t = value.trim();
+    return /^-?\d+(?:\.\d+)?$/.test(t);
+  }
+  return false;
+}
+
+export function isSecretKeyName(key: string, value?: unknown): boolean {
+  const norm = normalizeSecretKey(key);
+  if (EXEMPT_ACCESS_LIST_KEYS.has(norm) || norm === 'pay_per_token_config') return false;
+  if (NUMERIC_TOKEN_KEYS.has(norm) && value !== undefined && isNumericJsonOrYamlScalar(value)) return false;
+  return SECRET_KEY_HINT_RE.test(norm);
+}
+
+function maskPemBlocks(rawText: string): string {
+  if (!rawText.includes('-----BEGIN')) return rawText;
+  let out = '';
+  let pos = 0;
+  const n = rawText.length;
+  while (pos < n) {
+    const idx = rawText.indexOf('-----BEGIN', pos);
+    if (idx === -1) {
+      out += rawText.slice(pos);
+      break;
+    }
+    out += rawText.slice(pos, idx) + '<redacted>';
+    const endIdx = rawText.indexOf('-----END', idx + 10);
+    if (endIdx !== -1) {
+      const nl = rawText.indexOf('\n', endIdx);
+      const closeDashes = rawText.indexOf('-----', endIdx + 8);
+      if (closeDashes !== -1 && (nl === -1 || closeDashes < nl)) {
+        pos = closeDashes + 5;
+        continue;
+      }
+    }
+    const nl = rawText.indexOf('\n', idx);
+    pos = nl === -1 ? n : nl;
+  }
+  return out;
+}
+
+export function maskSecretValues(rawText: string): string {
+  let out = maskPemBlocks(rawText);
+  for (const re of SECRET_VALUE_PARTS) {
+    out = out.replace(re, '<redacted>');
+  }
+  return out;
+}
+
+function hasSecretValuePattern(rawText: string): boolean {
+  if (rawText.includes('-----BEGIN')) return true;
+  return SECRET_VALUE_PARTS.some((re) => {
+    re.lastIndex = 0;
+    return re.test(rawText);
+  });
+}
+
+function splitInlineComment(rest: string): { valuePart: string; commentPart: string } {
+  let quote: string | null = null;
+  for (let i = 0; i < rest.length; i++) {
+    const c = rest[i];
+    if (quote === "'") {
+      if (c === "'" && rest[i + 1] === "'") {
+        i += 1;
+        continue;
+      }
+      if (c === "'") quote = null;
+    } else if (quote === '"') {
+      if (c === '\\') {
+        i += 1;
+        continue;
+      }
+      if (c === '"') quote = null;
+    } else if (c === "'" || c === '"') {
+      quote = c;
+    } else if (c === '#' && (i === 0 || rest[i - 1] === ' ' || rest[i - 1] === '\t')) {
+      let wsStart = i;
+      while (wsStart > 0 && (rest[wsStart - 1] === ' ' || rest[wsStart - 1] === '\t')) {
+        wsStart -= 1;
+      }
+      return { valuePart: rest.slice(0, wsStart), commentPart: rest.slice(wsStart) };
+    }
+  }
+  return { valuePart: rest, commentPart: '' };
+}
+
+function splitTopLevelFlowItems(inner: string): string[] {
+  const items: string[] = [];
+  let quote: string | null = null;
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < inner.length; i++) {
+    const c = inner[i];
+    if (quote === "'") {
+      if (c === "'" && inner[i + 1] === "'") {
+        i += 1;
+        continue;
+      }
+      if (c === "'") quote = null;
+    } else if (quote === '"') {
+      if (c === '\\') {
+        i += 1;
+        continue;
+      }
+      if (c === '"') quote = null;
+    } else if (c === "'" || c === '"') {
+      quote = c;
+    } else if (c === '[' || c === '{') {
+      depth += 1;
+    } else if (c === ']' || c === '}') {
+      depth = Math.max(0, depth - 1);
+    } else if (depth === 0 && c === ',') {
+      const part = inner.slice(start, i).trim();
+      if (part) items.push(part);
+      start = i + 1;
+    }
+  }
+  const tail = inner.slice(start).trim();
+  if (tail) items.push(tail);
+  return items;
+}
+
+function redactInlineFlowMap(raw: string): string {
+  const s = raw.trim();
+  if (!(s.startsWith('{') && s.endsWith('}'))) return '<redacted>';
+  const inner = s.slice(1, -1).trim();
+  if (!inner) return '{}';
+  const parts = splitTopLevelFlowItems(inner).map((item) => {
+    const sep = item.includes(':') ? ':' : item.includes('=') ? '=' : null;
+    if (!sep) return '<redacted>';
+    const idx = item.indexOf(sep);
+    const kClean = item.slice(0, idx).trim();
+    const vTrim = item.slice(idx + 1).trim();
+    const joiner = sep === ':' ? ': ' : ' = ';
+    if (vTrim.startsWith('{') && vTrim.endsWith('}')) {
+      return `${kClean}${joiner}${redactInlineFlowMap(vTrim)}`;
+    }
+    return `${kClean}${joiner}<redacted>`;
+  });
+  return `{${parts.join(', ')}}`;
+}
+
+export function redactCommentLine(line: string): string {
+  const m = /^(\s*#+\s*(?:-\s+)?["']?([A-Za-z0-9_.-]+)["']?\s*[:=]\s*)(.+)$/.exec(line);
+  if (m) {
+    const [, prefix, key, valRaw] = m;
+    const valTrim = valRaw.trim();
+    if (isFreeformSecretMapKey(key) || isSecretKeyName(key, valTrim)) {
+      if (valTrim.startsWith('{') && valTrim.endsWith('}')) {
+        return `${prefix}${redactInlineFlowMap(valTrim)}`;
+      }
+      return `${prefix}<redacted>`;
+    }
+  }
+  return maskSecretValues(line);
+}
+
+function redactRawJsonText(rawText: string): string | null {
+  const len = rawText.length;
+  let i = 0;
+  const edits: Array<{ start: number; end: number; replacement: string }> = [];
+
+  const skipWs = () => {
+    while (i < len) {
+      const c = rawText.charCodeAt(i);
+      if (c === 32 || c === 9 || c === 10 || c === 13) {
+        i += 1;
+      } else {
+        break;
+      }
+    }
+  };
+
+  const readString = (): { start: number; end: number; decoded: string } | null => {
+    if (rawText[i] !== '"') return null;
+    const start = i;
+    i += 1;
+    while (i < len) {
+      const ch = rawText[i];
+      if (ch === '\\') {
+        i += 2;
+        continue;
+      }
+      if (ch === '"') {
+        i += 1;
+        const slice = rawText.slice(start, i);
+        try {
+          const decoded: unknown = JSON.parse(slice);
+          return typeof decoded === 'string' ? { start, end: i, decoded } : null;
+        } catch {
+          return null;
+        }
+      }
+      i += 1;
+    }
+    return null;
+  };
+
+  const readPrimitiveToken = (): { start: number; end: number; raw: string } | null => {
+    const start = i;
+    while (i < len) {
+      const ch = rawText[i];
+      if (ch === ',' || ch === '}' || ch === ']' || ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+        break;
+      }
+      i += 1;
+    }
+    if (i === start) return null;
+    const raw = rawText.slice(start, i);
+    if (
+      raw === 'true' ||
+      raw === 'false' ||
+      raw === 'null' ||
+      /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(raw)
+    ) {
+      return { start, end: i, raw };
+    }
+    return null;
+  };
+
+  const scanValue = (redactSubtree: boolean, currentKey: string | null): boolean => {
+    skipWs();
+    if (i >= len) return false;
+    const ch = rawText[i];
+    if (ch === '{') {
+      i += 1;
+      skipWs();
+      if (rawText[i] === '}') {
+        i += 1;
+        return true;
+      }
+      while (i < len) {
+        skipWs();
+        const keyTok = readString();
+        if (!keyTok) return false;
+        skipWs();
+        if (rawText[i] !== ':') return false;
+        i += 1;
+        skipWs();
+        const kNorm = normalizeSecretKey(keyTok.decoded);
+        const isHeaderObj =
+          kNorm === 'http_headers' || kNorm === 'headers' || kNorm === 'agent_native_settings' || kNorm === 'env';
+        let childRedact = redactSubtree || isHeaderObj;
+        if (!childRedact) {
+          if (rawText[i] === '"') {
+            childRedact = isSecretKeyName(keyTok.decoded, 'string');
+          } else if (rawText[i] === '{' || rawText[i] === '[') {
+            childRedact = isSecretKeyName(keyTok.decoded);
+          } else {
+            const saved = i;
+            const prim = readPrimitiveToken();
+            i = saved;
+            const valForCheck = prim && /^-?\d/.test(prim.raw) ? Number(prim.raw) : prim?.raw;
+            childRedact = isSecretKeyName(keyTok.decoded, valForCheck);
+          }
+        }
+        if (!scanValue(childRedact, keyTok.decoded)) return false;
+        skipWs();
+        if (rawText[i] === ',') {
+          i += 1;
+          continue;
+        }
+        if (rawText[i] === '}') {
+          i += 1;
+          return true;
+        }
+        return false;
+      }
+      return false;
+    }
+    if (ch === '[') {
+      i += 1;
+      skipWs();
+      if (rawText[i] === ']') {
+        i += 1;
+        return true;
+      }
+      while (i < len) {
+        if (!scanValue(redactSubtree, currentKey)) return false;
+        skipWs();
+        if (rawText[i] === ',') {
+          i += 1;
+          continue;
+        }
+        if (rawText[i] === ']') {
+          i += 1;
+          return true;
+        }
+        return false;
+      }
+      return false;
+    }
+    if (ch === '"') {
+      const strTok = readString();
+      if (!strTok) return false;
+      if (redactSubtree) {
+        edits.push({ start: strTok.start, end: strTok.end, replacement: '"<redacted>"' });
+      } else if (hasSecretValuePattern(strTok.decoded)) {
+        edits.push({
+          start: strTok.start,
+          end: strTok.end,
+          replacement: JSON.stringify(maskSecretValues(strTok.decoded)),
+        });
+      }
+      return true;
+    }
+    const prim = readPrimitiveToken();
+    if (!prim) return false;
+    if (redactSubtree) {
+      edits.push({ start: prim.start, end: prim.end, replacement: '"<redacted>"' });
+    }
+    return true;
+  };
+
+  if (!scanValue(false, null)) return null;
+  skipWs();
+  if (i !== len) return null;
+  if (edits.length === 0) return rawText;
+
+  let out = '';
+  let cursor = 0;
+  for (const e of edits) {
+    out += rawText.slice(cursor, e.start) + e.replacement;
+    cursor = e.end;
+  }
+  out += rawText.slice(cursor);
+  return out;
+}
+
+export function redactChangeFileContent(path: string, rawText: string): string {
+  const lowerPath = path.toLowerCase();
+  if (lowerPath.endsWith('.json')) {
+    const redacted = redactRawJsonText(rawText);
+    if (redacted !== null) return redacted;
+    // Fall through to line-based redaction for malformed JSON
+  }
+  const lines = maskPemBlocks(rawText).split('\n');
+  const isSkillFile = lowerPath.startsWith('skills/') || /(?:^|\/)skill\.md$/.test(lowerPath);
+  let fmEnd: number | null = null;
+  if (isSkillFile && lines.length >= 2 && lines[0].trim() === '---') {
+    for (let k = 1; k < lines.length; k++) {
+      const tk = lines[k].trim();
+      if (tk === '---' || tk === '...') {
+        fmEnd = k;
+        break;
+      }
+    }
+  }
+  let fmScalarIndent: number | null = null;
+  let headerBlockIndent: number | null = null;
+  let inTomlHeaderSection = false;
+  const out: string[] = [];
+  for (let idx = 0; idx < lines.length; idx++) {
+    const line = lines[idx];
+    const trimmed = line.trim();
+    const indentMatch = /^(\s*)/.exec(line);
+    const indent = indentMatch ? indentMatch[1].length : 0;
+
+    if (fmEnd !== null && idx > 0 && idx < fmEnd) {
+      if (trimmed === '') {
+        out.push(line);
+        continue;
+      }
+      if (trimmed.startsWith('#')) {
+        out.push(redactCommentLine(line));
+        continue;
+      }
+      if (fmScalarIndent !== null && indent > fmScalarIndent) {
+        out.push(`${' '.repeat(indent)}<redacted>`);
+        continue;
+      }
+      fmScalarIndent = null;
+      const fmKv = /^(\s*(?:-\s+)?["']?([A-Za-z0-9_.-]+)["']?\s*:\s*)(.*)$/.exec(line);
+      if (fmKv) {
+        const [, fmPrefix, , fmRest] = fmKv;
+        const { valuePart, commentPart } = splitInlineComment(fmRest);
+        const valTrim = valuePart.trim();
+        const redactedTail = commentPart.trim() ? redactCommentLine(commentPart) : commentPart;
+        if (valTrim === '') {
+          out.push(`${fmPrefix.replace(/\s+$/, '')}${redactedTail}`);
+        } else if (valTrim.startsWith('{') && valTrim.endsWith('}')) {
+          out.push(`${fmPrefix}${redactInlineFlowMap(valTrim)}${redactedTail}`);
+        } else {
+          fmScalarIndent = indent;
+          out.push(`${fmPrefix}<redacted>${redactedTail}`);
+        }
+        continue;
+      }
+      const fmList = /^(\s*-\s+)/.exec(line);
+      if (fmList) {
+        out.push(`${fmList[1]}<redacted>`);
+      } else {
+        out.push(`${' '.repeat(indent)}<redacted>`);
+      }
+      continue;
+    }
+
+    if (/^\[[^\]]+\]$/.test(trimmed)) {
+      const sec = trimmed.slice(1, -1).trim();
+      inTomlHeaderSection = isFreeformSecretMapKey(sec);
+      headerBlockIndent = null;
+      out.push(maskSecretValues(line));
+      continue;
+    }
+
+    if (headerBlockIndent !== null && trimmed && !trimmed.startsWith('#') && indent <= headerBlockIndent) {
+      headerBlockIndent = null;
+    }
+
+    if (trimmed.startsWith('#')) {
+      out.push(redactCommentLine(line));
+      continue;
+    }
+
+    const kvMatch = /^(\s*(?:-\s+|export\s+)?["']?([A-Za-z0-9_.-]+)["']?\s*[:=]\s*)(.*)$/.exec(line);
+    if (kvMatch) {
+      const [, prefix, key, rest] = kvMatch;
+      const { valuePart, commentPart } = splitInlineComment(rest);
+      const restTrim = rest.trim();
+      const restUncommented = valuePart.trim();
+      const redactedTail = commentPart.trim() ? redactCommentLine(commentPart) : commentPart;
+      if (isFreeformSecretMapKey(key)) {
+        if (restUncommented === '') {
+          headerBlockIndent = headerBlockIndent === null ? indent : Math.min(headerBlockIndent, indent);
+          out.push(`${prefix.replace(/\s+$/, '')}${redactedTail}`);
+        } else if (restUncommented.startsWith('{') && restUncommented.endsWith('}')) {
+          out.push(`${prefix}${redactInlineFlowMap(restUncommented)}${redactedTail}`);
+        } else if (restUncommented === '{' || restUncommented === '[') {
+          headerBlockIndent = headerBlockIndent === null ? indent : Math.min(headerBlockIndent, indent);
+          out.push(`${prefix}${restUncommented}${redactedTail}`);
+        } else {
+          out.push(`${prefix}<redacted>${redactedTail}`);
+        }
+        continue;
+      }
+      if (inTomlHeaderSection || headerBlockIndent !== null || isSecretKeyName(key, restUncommented)) {
+        if (restUncommented === '' || restTrim === '{' || restTrim === '[') {
+          out.push(`${prefix.replace(/\s+$/, '')}${restUncommented ? ` ${restUncommented}` : ''}${redactedTail}`);
+        } else if (restUncommented.startsWith('{') && restUncommented.endsWith('}')) {
+          out.push(`${prefix}${redactInlineFlowMap(restUncommented)}${redactedTail}`);
+        } else {
+          out.push(`${prefix}<redacted>${redactedTail}`);
+        }
+        continue;
+      }
+      if (commentPart.trim()) {
+        out.push(`${prefix}${maskSecretValues(valuePart)}${redactedTail}`);
+        continue;
+      }
+    } else if ((inTomlHeaderSection || headerBlockIndent !== null) && trimmed !== '') {
+      const listDash = /^(\s*-\s+)/.exec(line);
+      if (listDash) {
+        out.push(`${listDash[1]}<redacted>`);
+      } else {
+        out.push(`${' '.repeat(indent)}<redacted>`);
+      }
+      continue;
+    }
+    out.push(maskSecretValues(line));
+  }
+  return out.join('\n');
+}
 const TABLE = 'cap_obs.change_approvals_v1';
 const RECENT = 50; // the Job's runs read for each page: plan runs older than this many runs are planned again
 const ACTIVE = ['QUEUED', 'PENDING', 'RUNNING', 'BLOCKED', 'TERMINATING', 'WAITING'];
+
+interface ManifestFileSpec {
+  path: string;
+  op: ChangeFileOp;
+  mode: string | null;
+  sha256: string | null;
+}
+
+export function isSafeChangeFilePath(rawPath: string): boolean {
+  if (!rawPath || rawPath.length > 512) return false;
+  if (rawPath.startsWith('/') || rawPath.endsWith('/') || rawPath.includes('\\') || rawPath.includes('\0')) {
+    return false;
+  }
+  const parts = rawPath.split('/');
+  for (const part of parts) {
+    if (!part || !SEGMENT_RE.test(part)) return false;
+    if (part === '.' || part === '..' || part.startsWith('-') || part.toLowerCase() === '.git') return false;
+  }
+  return true;
+}
+
+function parseChangeManifestFiles(id: string, rawText: string, env: string): ManifestFileSpec[] {
+  changeOf(id, rawText, env);
+  const body: unknown = JSON.parse(rawText);
+  if (!isObj(body)) {
+    throw new Error(`change.json isn't a mapping`);
+  }
+  if ('format' in body && body.format !== 1) {
+    throw new Error(`change.json format ${String(body.format)} isn't supported`);
+  }
+  if (!Array.isArray(body.files)) {
+    throw new Error('change.json lists no files array');
+  }
+  const seen = new Set<string>();
+  const specs: ManifestFileSpec[] = [];
+  for (let i = 0; i < body.files.length; i++) {
+    const entry: unknown = body.files[i];
+    if (!isObj(entry)) {
+      throw new Error(`change.json files[${i}] isn't a mapping`);
+    }
+    const op = entry.op;
+    if (typeof op !== 'string' || !FILE_OPS.has(op as ChangeFileOp)) {
+      throw new Error(`change.json files[${i}]: op must be add, modify or delete`);
+    }
+    const typedOp = op as ChangeFileOp;
+    const path = entry.path;
+    if (typeof path !== 'string' || !isSafeChangeFilePath(path)) {
+      throw new Error(`change.json files[${i}]: invalid or unsafe file path`);
+    }
+    if (seen.has(path)) {
+      throw new Error(`change.json files[${i}]: ${path} is listed twice`);
+    }
+    seen.add(path);
+    if (typedOp === 'delete') {
+      if (entry.mode !== undefined || entry.sha256 !== undefined) {
+        throw new Error(`change.json files[${i}]: delete entry carries unexpected mode or sha256`);
+      }
+      specs.push({ path, op: 'delete', mode: null, sha256: null });
+      continue;
+    }
+    const mode = entry.mode;
+    if (typeof mode !== 'string' || !FILE_MODES.has(mode)) {
+      throw new Error(`change.json files[${i}]: unsupported or symlink file mode ${String(mode)}`);
+    }
+    const sha256 = entry.sha256;
+    if (typeof sha256 !== 'string' || !SHA.test(sha256)) {
+      throw new Error(`change.json files[${i}]: sha256 must be a lowercase 64-character hex SHA-256`);
+    }
+    specs.push({ path, op: typedOp, mode, sha256 });
+  }
+  return specs;
+}
 
 class Refused extends Error {
   constructor(
@@ -348,6 +942,18 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
     });
     const b = planned?.bound;
     const steps = b && b.ok ? b.steps : [];
+    const changeFlags = steps
+      .filter((s) => s.step === 'change')
+      .flatMap((s) => (Array.isArray(s.diff) ? s.diff.map(String) : []));
+    const remoteDrift = Array.from(
+      new Set([
+        ...(b && b.ok && Array.isArray(b.card.remote_drift) ? b.card.remote_drift : []),
+        ...steps.flatMap((s) =>
+          Array.isArray(s.remote_drift) ? s.remote_drift.filter((x): x is string => typeof x === 'string') : []
+        ),
+        ...changeFlags.filter((line) => line.includes('This undoes a change made outside the kit')),
+      ])
+    );
     const plan: PlanView | null = lastPlan && {
       run: lastPlan.run,
       url: lastPlan.url,
@@ -356,7 +962,8 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
       endedAt: b && b.ok ? b.endedMs : null,
       approveBy: b && b.ok ? b.endedMs + b.card.approve_hours * 3600 * 1000 : null,
       envelopeSha: b && b.ok ? b.envelope.sha256 : null,
-      flags: steps.filter((s) => s.step === 'change').flatMap((s) => (Array.isArray(s.diff) ? s.diff.map(String) : [])),
+      flags: changeFlags,
+      ...(remoteDrift.length > 0 ? { remoteDrift } : {}),
       stages: b && b.ok ? b.card.stages : null,
       envelopeStages: b && b.ok ? b.envelope.stages : null,
       approvers: b && b.ok ? b.card.approvers : null,
@@ -533,6 +1140,364 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
       return detail(req, id);
     })
   );
+
+  // Strictly OBO-only (asUser): reads change.json and each listed non-deleted file under cap_ops/changes/<id>/files/
+  // as the signed-in approver, verifying SHA-256 against change.json, refusing binary/NUL/invalid-UTF-8 files, and
+  // enforcing per-file (64 KiB), total (256 KiB), and file-count (50) caps. Zero service-principal calls.
+  const readChangeFilesHandler = (req: Request, res: Response) =>
+    send(res, async (): Promise<ChangeSetFilesResponse> => {
+      const id = String(req.params.id ?? '');
+      if (!isValidChangeId(id)) {
+        const why = `${id} isn't a change set's id`;
+        throw new Refused(why, 400, nextActionForReason(why));
+      }
+      return asUser(req, async (): Promise<ChangeSetFilesResponse> => {
+        const me = await user();
+        if (!me) {
+          const why = "your user identity couldn't be read: sign in again";
+          throw new Refused(why, 403, nextActionForReason(why));
+        }
+        let manifestRows: string[][];
+        try {
+          manifestRows = await sql(
+            env.warehouse,
+            `SELECT value FROM read_files('${changesDir}/${id}/change.json', format => 'text', wholeText => true)`
+          );
+        } catch (e) {
+          const kind = classifyDatabricksError(e);
+          if (kind === 'not_found') {
+            throw new Refused(
+              `no drafted change set ${id} in ${changesDir}`,
+              404,
+              `Ask the kit-admin agent to draft ${id} into ${changesDir}/${id}/change.json, or return to All change sets.`
+            );
+          }
+          if (kind === 'permission_denied') {
+            throw new Refused(
+              errorMessage(e),
+              403,
+              nextActionForPermission(e, {
+                catalog: env.catalog,
+                kitFolder: env.kitFolder,
+                resource: 'cap_ops/changes',
+              })
+            );
+          }
+          throw e;
+        }
+        const [manifestRow] = manifestRows;
+        if (!manifestRow) {
+          throw new Refused(
+            `no drafted change set ${id} in ${changesDir}`,
+            404,
+            `Ask the kit-admin agent to draft ${id} into ${changesDir}/${id}/change.json, or return to All change sets.`
+          );
+        }
+        let specs: ManifestFileSpec[];
+        try {
+          specs = parseChangeManifestFiles(id, String(manifestRow[0]), env.target);
+        } catch (e) {
+          throw new Refused(
+            errorMessage(e),
+            400,
+            `Inspect ${changesDir}/${id}/change.json and ask the kit-admin agent to redraft a valid change set for ${env.target}.`
+          );
+        }
+
+        const outFiles: ChangeSetFileView[] = [];
+        let totalBytes = 0;
+        let readCount = 0;
+        let truncatedFileList = false;
+
+        for (const spec of specs) {
+          if (spec.op === 'delete') {
+            outFiles.push({
+              path: spec.path,
+              op: 'delete',
+              mode: null,
+              sizeBytes: null,
+              sha256: null,
+              verified: true,
+              integrityMismatch: false,
+              binary: false,
+              truncated: false,
+              refusedReason: null,
+              content: null,
+            });
+            continue;
+          }
+
+          const listedSha = spec.sha256!;
+          if (readCount >= MAX_CHANGE_FILES) {
+            truncatedFileList = true;
+            outFiles.push({
+              path: spec.path,
+              op: spec.op,
+              mode: spec.mode,
+              sizeBytes: null,
+              sha256: listedSha,
+              verified: false,
+              integrityMismatch: false,
+              binary: false,
+              truncated: true,
+              refusedReason: `Skipped: change set exceeds the ${MAX_CHANGE_FILES}-file display limit.`,
+              content: null,
+            });
+            continue;
+          }
+          readCount += 1;
+
+          const expectedSuffix = `${changesDir}/${id}/files/${spec.path}`;
+          let fileRows: string[][];
+          try {
+            fileRows = await sql(
+              env.warehouse,
+              `SELECT _metadata.file_path, CAST(length AS STRING), sha2(content, 256), ` +
+                `CASE WHEN length <= ${MAX_CHANGE_FILE_BYTES} THEN base64(content) ELSE NULL END ` +
+                `FROM read_files('${expectedSuffix}', format => 'binaryFile') LIMIT 1`
+            );
+          } catch (e) {
+            const kind = classifyDatabricksError(e);
+            if (kind === 'permission_denied') {
+              throw new Refused(
+                errorMessage(e),
+                403,
+                nextActionForPermission(e, {
+                  catalog: env.catalog,
+                  kitFolder: env.kitFolder,
+                  resource: 'cap_ops/changes',
+                })
+              );
+            }
+            if (kind === 'not_found') {
+              outFiles.push({
+                path: spec.path,
+                op: spec.op,
+                mode: spec.mode,
+                sizeBytes: null,
+                sha256: listedSha,
+                verified: false,
+                integrityMismatch: true,
+                binary: false,
+                truncated: false,
+                refusedReason: 'File listed in change.json is missing from the change set volume.',
+                content: null,
+              });
+              continue;
+            }
+            throw e;
+          }
+
+          const [fRow] = fileRows;
+          if (!fRow) {
+            outFiles.push({
+              path: spec.path,
+              op: spec.op,
+              mode: spec.mode,
+              sizeBytes: null,
+              sha256: listedSha,
+              verified: false,
+              integrityMismatch: true,
+              binary: false,
+              truncated: false,
+              refusedReason: 'File listed in change.json is missing from the change set volume.',
+              content: null,
+            });
+            continue;
+          }
+
+          const resolvedMetaPath = String(fRow[0] ?? '').replace(/^dbfs:/i, '');
+          if (resolvedMetaPath && resolvedMetaPath !== expectedSuffix) {
+            outFiles.push({
+              path: spec.path,
+              op: spec.op,
+              mode: spec.mode,
+              sizeBytes: null,
+              sha256: listedSha,
+              verified: false,
+              integrityMismatch: true,
+              binary: false,
+              truncated: false,
+              refusedReason: 'Resolved file path did not match change.json (symlink or path redirect refused).',
+              content: null,
+            });
+            continue;
+          }
+
+          const sizeBytes = Number(fRow[1]);
+          const sqlSha = String(fRow[2] ?? '').toLowerCase();
+          const b64 = fRow[3];
+
+          if (!Number.isInteger(sizeBytes) || sizeBytes < 0) {
+            outFiles.push({
+              path: spec.path,
+              op: spec.op,
+              mode: spec.mode,
+              sizeBytes: null,
+              sha256: listedSha,
+              verified: false,
+              integrityMismatch: true,
+              binary: false,
+              truncated: false,
+              refusedReason: 'Unreadable file byte length returned by volume read.',
+              content: null,
+            });
+            continue;
+          }
+
+          if (sizeBytes > MAX_CHANGE_FILE_BYTES) {
+            if (sqlSha !== listedSha) {
+              outFiles.push({
+                path: spec.path,
+                op: spec.op,
+                mode: spec.mode,
+                sizeBytes,
+                sha256: listedSha,
+                verified: false,
+                integrityMismatch: true,
+                binary: false,
+                truncated: false,
+                refusedReason: 'SHA-256 mismatch against change.json: refusing to display tampered file.',
+                content: null,
+              });
+              continue;
+            }
+            outFiles.push({
+              path: spec.path,
+              op: spec.op,
+              mode: spec.mode,
+              sizeBytes,
+              sha256: listedSha,
+              verified: true,
+              integrityMismatch: false,
+              binary: false,
+              truncated: true,
+              refusedReason: `File exceeds the 64 KiB (${MAX_CHANGE_FILE_BYTES} bytes) per-file display limit.`,
+              content: null,
+            });
+            continue;
+          }
+
+          if (b64 === null || b64 === undefined) {
+            outFiles.push({
+              path: spec.path,
+              op: spec.op,
+              mode: spec.mode,
+              sizeBytes,
+              sha256: listedSha,
+              verified: false,
+              integrityMismatch: true,
+              binary: false,
+              truncated: false,
+              refusedReason: 'Missing file content payload from volume read.',
+              content: null,
+            });
+            continue;
+          }
+
+          const rawBuf = Buffer.from(String(b64), 'base64');
+          const computedSha = createHash('sha256').update(rawBuf).digest('hex');
+          if (rawBuf.byteLength !== sizeBytes || computedSha !== listedSha || (sqlSha !== '' && sqlSha !== listedSha)) {
+            outFiles.push({
+              path: spec.path,
+              op: spec.op,
+              mode: spec.mode,
+              sizeBytes: rawBuf.byteLength,
+              sha256: listedSha,
+              verified: false,
+              integrityMismatch: true,
+              binary: false,
+              truncated: false,
+              refusedReason: 'SHA-256 mismatch against change.json: refusing to display tampered file.',
+              content: null,
+            });
+            continue;
+          }
+
+          if (rawBuf.includes(0x00)) {
+            outFiles.push({
+              path: spec.path,
+              op: spec.op,
+              mode: spec.mode,
+              sizeBytes,
+              sha256: listedSha,
+              verified: true,
+              integrityMismatch: false,
+              binary: true,
+              truncated: false,
+              refusedReason: 'Binary file refused (contains NUL byte).',
+              content: null,
+            });
+            continue;
+          }
+
+          let decodedText: string;
+          try {
+            decodedText = UTF8_STRICT.decode(rawBuf);
+          } catch {
+            outFiles.push({
+              path: spec.path,
+              op: spec.op,
+              mode: spec.mode,
+              sizeBytes,
+              sha256: listedSha,
+              verified: true,
+              integrityMismatch: false,
+              binary: true,
+              truncated: false,
+              refusedReason: 'Binary file refused (invalid UTF-8 encoding).',
+              content: null,
+            });
+            continue;
+          }
+
+          if (totalBytes + sizeBytes > MAX_CHANGE_TOTAL_BYTES) {
+            outFiles.push({
+              path: spec.path,
+              op: spec.op,
+              mode: spec.mode,
+              sizeBytes,
+              sha256: listedSha,
+              verified: true,
+              integrityMismatch: false,
+              binary: false,
+              truncated: true,
+              refusedReason: `Omitted: displaying this file would exceed the 256 KiB (${MAX_CHANGE_TOTAL_BYTES} bytes) total response limit.`,
+              content: null,
+            });
+            continue;
+          }
+
+          totalBytes += sizeBytes;
+          const invisibleChars = detectInvisibleUnicode(decodedText);
+          const displayContent = redactChangeFileContent(spec.path, decodedText);
+          outFiles.push({
+            path: spec.path,
+            op: spec.op,
+            mode: spec.mode,
+            sizeBytes,
+            sha256: listedSha,
+            verified: true,
+            integrityMismatch: false,
+            binary: false,
+            truncated: false,
+            refusedReason: null,
+            content: displayContent,
+            ...(invisibleChars.length > 0 ? { invisibleChars } : {}),
+          });
+        }
+
+        return {
+          changeId: id,
+          totalBytes,
+          truncatedFileList,
+          files: outFiles,
+        };
+      });
+    });
+
+  app.get('/api/cc/changes/:id/files', readChangeFilesHandler);
+  app.get('/api/cc/change-sets/:id/files', readChangeFilesHandler);
 
   app.post('/api/cc/change-sets/:id/plan', (req, res) =>
     send(res, async () => {

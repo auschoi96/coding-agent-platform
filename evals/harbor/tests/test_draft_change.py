@@ -3304,8 +3304,8 @@ def test_draft_change_config_invisible_unicode_39_cases() -> None:
 
     fixture_path = Path(__file__).resolve().parent / "fixtures" / "config-invisible-unicode-cases.json"
     data = json.loads(fixture_path.read_text(encoding="utf-8"))
-    assert len(data["allowed"]) == 8
-    assert len(data["refused"]) == 31
+    assert len(data["allowed"]) == 6
+    assert len(data["refused"]) == 33
     assert len(data["allowed"]) + len(data["refused"]) == 39
     for case in data["allowed"]:
         assert dc_mod.find_forbidden_config_unicode(case["value"]) is None, case["id"]
@@ -3581,6 +3581,8 @@ def test_sanitize_audit_text_parity_39_cases() -> None:
             assert got == "میخواهم", case["id"]
         elif case["id"] == "cf_bom":
             assert got == "abc", case["id"]
+        elif case["id"] == "di_vs16":
+            assert got == "check ✅", case["id"]
         else:
             assert got == "ab", case["id"]
 

@@ -14,6 +14,7 @@ no base config to compare against); the NEW-only refusal lives in the drafting J
 from __future__ import annotations
 
 import argparse
+import bisect
 import json
 import math
 import re
@@ -23,6 +24,44 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Iterable
+
+# Exact mirror of ops/cap_kit_ops/changes.py UNICODE_15_1_CF_OR_DEFAULT_IGNORABLE_RANGES (self-contained so exec() without __file__ works).
+UNICODE_15_1_CF_OR_DEFAULT_IGNORABLE_RANGES: tuple[tuple[int, int], ...] = (
+    (0x00AD, 0x00AD),
+    (0x034F, 0x034F),
+    (0x0600, 0x0605),
+    (0x061C, 0x061C),
+    (0x06DD, 0x06DD),
+    (0x070F, 0x070F),
+    (0x0890, 0x0891),
+    (0x08E2, 0x08E2),
+    (0x115F, 0x1160),
+    (0x17B4, 0x17B5),
+    (0x180B, 0x180F),
+    (0x200B, 0x200F),
+    (0x202A, 0x202E),
+    (0x2060, 0x206F),
+    (0x3164, 0x3164),
+    (0xFE00, 0xFE0F),
+    (0xFEFF, 0xFEFF),
+    (0xFFA0, 0xFFA0),
+    (0xFFF0, 0xFFFB),
+    (0x110BD, 0x110BD),
+    (0x110CD, 0x110CD),
+    (0x13430, 0x1343F),
+    (0x1BCA0, 0x1BCA3),
+    (0x1D173, 0x1D17A),
+    (0xE0000, 0xE0FFF),
+)
+_PINNED_UNICODE_15_1_STARTS: tuple[int, ...] = tuple(lo for lo, _ in UNICODE_15_1_CF_OR_DEFAULT_IGNORABLE_RANGES)
+
+
+def _is_pinned_unicode_15_1(cp: int) -> bool:
+    idx = bisect.bisect_right(_PINNED_UNICODE_15_1_STARTS, cp) - 1
+    if idx < 0:
+        return False
+    lo, hi = UNICODE_15_1_CF_OR_DEFAULT_IGNORABLE_RANGES[idx]
+    return lo <= cp <= hi
 
 CODING_AGENT_UPDATE_MASK_KEYS: frozenset[str] = frozenset({
     "default_agent",
@@ -107,12 +146,13 @@ def is_cap_assistant_model(model: str) -> bool:
 
 
 def find_forbidden_unicode_char(value: str) -> str | None:
-    """Return U+XXXX for the first forbidden control (Cc: C0/DEL/C1), Cf, Co, or Tag character in a config string, else None.
+    """Return U+XXXX for the first forbidden control (Cc: C0/DEL/C1), Cf, Co, Tag, or pinned Unicode 15.1 Default_Ignorable char, else None.
 
-    Uses stdlib `unicodedata.category` (Python 3.10-safe) so every control (Cc, including C0, DEL,
-    and full C1 U+0080-U+009F such as U+009B CSI), format (Cf, including ZWNJ/ZWJ, bidi overrides,
-    and U+FFF9-FFFB), private-use (Co, all planes), and Tag (U+E0000-E007F) char is refused
-    identically to TypeScript `findForbiddenUnicodeChar`.
+    Uses the union of `changes.is_pinned_unicode_15_1_cf_or_default_ignorable` (Python 3.10-safe)
+    and stdlib `unicodedata.category` so every control (Cc, including C0, DEL, and full C1
+    U+0080-U+009F), format (Cf), Default_Ignorable (incl. U+FE0F, U+3164, U+0890, U+13439),
+    private-use (Co, all planes), and Tag (U+E0000-U+E0FFF) char is refused identically to
+    `changes.check_config_invisible_unicode` and TypeScript `findForbiddenUnicodeChar`.
     """
     for ch in value:
         cp = ord(ch)
@@ -120,7 +160,8 @@ def find_forbidden_unicode_char(value: str) -> str | None:
             cp <= 0x1F
             or 0x7F <= cp <= 0x9F
             or cp in (0x2028, 0x2029)
-            or 0xE0000 <= cp <= 0xE007F
+            or 0xE0000 <= cp <= 0xE0FFF
+            or _is_pinned_unicode_15_1(cp)
             or unicodedata.category(ch) in ("Cc", "Cf", "Co")
         ):
             return f"U+{cp:04X}"

@@ -3513,6 +3513,42 @@ def test_approve_plans_the_change_shows_its_envelope_and_gives_a_word(ws, kit):
     assert "developer pins changed" in todo["detail"] and "add-only USE_CATALOG" in todo["detail"] and ws.approval_rows == []
 
 
+def test_approve_shows_remote_drift_from_plan_steps(ws, kit):
+    changed(ws, kit)
+    drift_line = "This undoes a change made outside the kit: core resources.jobs.j field timeout_seconds (live: 100 -> repo: 200)."
+    ws.next_run["logs"] += json.dumps({"step": "card", "t": 9.2, "remote_drift": [drift_line]}) + "\n"
+    out, results = approve_run(ws, kit)
+    assert results["approve"] == "TODO", out["rows"]
+    rows = {r["step"]: r["detail"] for r in out["rows"]}
+    assert json.loads(rows["envelope remote drift"]) == {"remote_drift": [drift_line]}
+    todo = next(r for r in out["rows"] if r["step"] == "approve")
+    assert "This undoes a change made outside the kit" in todo["detail"]
+
+
+def test_unicode_15_1_pinned_table_escapes_and_refuses_0890_13439_on_py310():
+    """Decision 3 + 19:01Z py3.10 fold-in: Python 3.10 (unicodedata 13.0.0) escapes and refuses Unicode 14/15 Cf & Default_Ignorable."""
+    import importlib.util
+    import sys
+
+    spec = importlib.util.spec_from_file_location("changes_py310", OPS / "cap_kit_ops/changes.py")
+    changes = importlib.util.module_from_spec(spec)
+    sys.modules["changes_py310"] = changes
+    spec.loader.exec_module(changes)
+
+    for cp, tok in ((0x0890, "<U+0890>"), (0x13439, "<U+13439>"), (0xE0080, "<U+E0080>"), (0xE0FFF, "<U+E0FFF>")):
+        ch = chr(cp)
+        assert changes.is_pinned_unicode_15_1_cf_or_default_ignorable(cp) is True
+        assert changes.is_invisible_unicode_codepoint(cp) is True
+        assert changes.escape_invisible_unicode(f"a{ch}b") == f"a{tok}b"
+        raw_probs = changes.check_config_invisible_unicode(f'{{"default_agent": "x{ch}y"}}\n')
+        assert raw_probs and f"U+{cp:04X}" in raw_probs[0], raw_probs
+        esc_str = f"\\u{cp:04x}" if cp <= 0xFFFF else f"\\U{cp:08x}"
+        esc_probs = changes.check_config_invisible_unicode(f'{{"default_agent": "x{esc_str}y"}}\n')
+        assert esc_probs and f"U+{cp:04X}" in esc_probs[0], esc_probs
+        yaml_probs = changes.check_plain_yaml(f'k: "x{ch}y"\n')
+        assert yaml_probs and f"U+{cp:04X}" in yaml_probs[0], yaml_probs
+
+
 def test_the_word_inserts_the_approval_as_you_and_reads_it_back(ws, kit):
     at, step_ = changed(ws, kit)
     out, _ = approve_run(ws, kit)

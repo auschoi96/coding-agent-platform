@@ -254,6 +254,42 @@ describe('Plain YAML parser, comment detector, and strict JSON parser', () => {
     expect(() => parsePlainKitYaml('\ufeffcatalog: "a"\n')).toThrow(/forbidden character/i);
   });
 
+  it('parsePlainKitYaml and parseJsonStrict refuse all Cf (including ZWNJ), Co (all planes), and Tag characters with line and U+XXXX', () => {
+    const plainYamlCases = JSON.parse(
+      fs.readFileSync(path.join(REPO_ROOT, 'evals/harbor/tests/fixtures/plain-yaml-cases.json'), 'utf8')
+    ) as { both_refuse: string[] };
+    const invisibleFixtures = plainYamlCases.both_refuse.filter(
+      (entry) =>
+        entry.includes('200b') ||
+        entry.includes('200c') ||
+        entry.includes('202e') ||
+        entry.includes('e0041') ||
+        entry.includes('f0000') ||
+        entry.includes('\u200b') ||
+        entry.includes('\u200c') ||
+        entry.includes('\u202e') ||
+        entry.includes('\ue000') ||
+        entry.includes('\u{F0000}')
+    );
+    expect(invisibleFixtures.length).toBeGreaterThanOrEqual(10);
+    for (const badYaml of invisibleFixtures) {
+      expect(() => parsePlainKitYaml(badYaml)).toThrow(/U\+[0-9A-F]{4,5}/);
+    }
+
+    expect(() => parsePlainKitYaml('catalog: "ok"\nlabel: "می\u200cخواهم"\n')).toThrow(/line 2.*U\+200C/);
+    expect(() => parsePlainKitYaml('catalog: "ok"\nlabel: "می\\u200cخواهم"\n')).toThrow(/line 2.*U\+200C/);
+    expect(() => parsePlainKitYaml('label: "bidi\\u202eoverride"\n')).toThrow(/line 1.*U\+202E/);
+    expect(() => parsePlainKitYaml('label: "tag\\U000e0041char"\n')).toThrow(/line 1.*U\+E0041/);
+    expect(() => parsePlainKitYaml('label: "pua\u{F0000}supp"\n')).toThrow(/line 1.*U\+F0000/);
+    expect(() => parsePlainKitYaml('label: می\u200cخواهم\n')).toThrow(/line 1.*U\+200C/);
+    expect(() => parsePlainKitYaml('catalog: "ok" # hidden \u202e comment\n')).toThrow(/line 1.*U\+202E/);
+
+    expect(() => parseJsonStrict('{\n  "killed_model_services": ["svc\u202e"]\n}', 'kill-switch.json')).toThrow(
+      /line 2.*U\+202E/
+    );
+    expect(() => parseJsonStrict('{"note": "می\\u200cخواهم"}', 'coding-agent-config.json')).toThrow(/line 1.*U\+200C/);
+  });
+
   it('parseJsonStrict refuses duplicate keys and prototype keys', () => {
     expect(() => parseJsonStrict('{"a": 1, "a": 2}', 'test')).toThrow(/duplicate JSON key/i);
     expect(() => parseJsonStrict('{"__proto__": {}}', 'test')).toThrow(/forbidden key/i);
@@ -1028,8 +1064,8 @@ describe('shared 32-case config invisible-Unicode parity fixture (Family A/B v4)
       allowed: Array<{ id: string; value: string }>;
       refused: Array<{ id: string; value: string; codepoint: string }>;
     };
-    expect(data.allowed.length).toBe(8);
-    expect(data.refused.length).toBe(31);
+    expect(data.allowed.length).toBe(6);
+    expect(data.refused.length).toBe(33);
     expect(data.allowed.length + data.refused.length).toBe(39);
     const snap = {
       installedDigest: 'a'.repeat(64),
@@ -1942,5 +1978,40 @@ describe('edit_prices (I-6) & edit_eval_suite (I-7) validation and diff', () => 
         })
       ).toThrow(/source/i);
     }
+  });
+
+  it('refuses Unicode 15.1 pinned Cf/Default_Ignorable (U+0890, U+13439) and lone U+FE0F in input edits and config values', () => {
+    // Direct union predicate assertions
+    expect(findForbiddenUnicodeChar('ok\u0890bad')).toBe('U+0890');
+    expect(findForbiddenUnicodeChar('ok\u{13439}bad')).toBe('U+13439');
+    expect(findForbiddenUnicodeChar('ok\ufe0fbad')).toBe('U+FE0F');
+
+    // U+0890 and U+13439 refused in an input edit (kit.yaml)
+    for (const [ch, code] of [
+      ['\u0890', 'U+0890'],
+      ['\u{13439}', 'U+13439'],
+      ['\ufe0f', 'U+FE0F'],
+    ] as const) {
+      expect(() =>
+        parseEditInputsJson(
+          JSON.stringify([
+            {
+              file: 'kit.yaml',
+              op: 'set',
+              path: ['terraform', 'sensitive_tool_pattern'],
+              value: `pat${ch}tern`,
+            },
+          ])
+        )
+      ).toThrow(new RegExp(code.replace('+', '\\+')));
+    }
+
+    // Single U+FE0F refused in JSON and YAML config values (matching Python check_config_invisible_unicode)
+    expect(() => parseJsonStrict('{"reason":"ok\ufe0fval"}', 'kill-switch.json')).toThrow(/U\+FE0F/);
+    expect(() => parseJsonStrict('{"reason":"ok\\ufe0fval"}', 'kill-switch.json')).toThrow(/U\+FE0F/);
+    expect(() => parsePlainKitYaml('warehouse_id: "wh\ufe0f1"\n')).toThrow(/U\+FE0F/);
+    expect(() => parsePlainKitYaml('warehouse_id: "wh\\ufe0f1"\n')).toThrow(/U\+FE0F/);
+    expect(() => parsePlainKitYaml('warehouse_id: "wh\u08901"\n')).toThrow(/U\+0890/);
+    expect(() => parsePlainKitYaml('warehouse_id: "wh\u{13439}1"\n')).toThrow(/U\+13439/);
   });
 });

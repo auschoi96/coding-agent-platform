@@ -509,9 +509,9 @@ def planned_change(a, kit: Path, record: dict | None, record_at: str | None, cat
     evals = (cur.get("bundles") or {}).get("evals") if isinstance(cur.get("bundles"), dict) else None
     problems += changes.check_kit_yaml(old, cur)
     problems += changes.check_inputs(new, a.env, release_paths, load_yaml, (evals or {}).get("eval_suite") if isinstance(evals, dict) else None)
+    diff = [] if problems else changes.report(applied, new, a.env, kit_yaml=(old, cur), load_yaml=load_yaml, releases=(change.base[0], change.tree[0]))
     say("change", id=change.id, base=list(change.base), tree=list(change.tree), files=len(change.files),
-        diff=changes.report(applied, new, a.env, kit_yaml=(old, cur), load_yaml=load_yaml, releases=(change.base[0], change.tree[0])),
-        in_wheel=sorted(path for path in new if build_wheel.wanted(path, build_wheel.ROOTS)), problems=problems)
+        diff=diff, in_wheel=sorted(path for path in new if build_wheel.wanted(path, build_wheel.ROOTS)), problems=problems)
     if problems:
         refuse(f"--change {a.change}: " + "; ".join(problems))
     put_inputs(kit, a.env, new, f"--change {a.change}")
@@ -581,7 +581,8 @@ def bundle_plan(out: str, what: str) -> tuple[dict[str, int], list[str]]:
 
 
 def bundle_stage(bundle: str, mode: str, kit: Path, target: str, variables: dict, client, host: str, bindir: Path, home: Path, work: Path,
-                 runner, planned: dict | None = None, approved: dict | None = None, upgrade: bool = False, tally: dict | None = None) -> str:
+                 runner, planned: dict | None = None, approved: dict | None = None, upgrade: bool = False,
+                 tally: dict | None = None, drift_out: list[str] | None = None) -> str:
     """One bundle, validated and planned; in bootstrap mode also deployed and re-planned. Returns the failed step, or "".
 
     Bootstrap mode, after the plan:
@@ -620,39 +621,44 @@ def bundle_stage(bundle: str, mode: str, kit: Path, target: str, variables: dict
     rc, out = cli(f"{bundle}_plan", "plan", "-o", "json")
     if rc:
         return f"{bundle}_plan"
-    counts, changes = bundle_plan(out, f"{bundle}'s plan")
+    counts, planned_changes = bundle_plan(out, f"{bundle}'s plan")
     if tally is not None:  # the run's ci_runs row for this stage (record_ci_runs): what its first plan showed
         tally.update(plan_numbers(counts))
-    destructive = [c for c in changes if c.split(" ", 1)[0] in BUNDLE_DESTRUCTIVE]
-    say(f"{bundle}_plan", ok=True, plan=counts, changes=changes, destructive=destructive)
+    drift = changes.report_bundle_plan_drift(bundle, out)
+    if drift_out is not None:
+        drift_out.extend(drift)
+    destructive = [c for c in planned_changes if c.split(" ", 1)[0] in BUNDLE_DESTRUCTIVE]
+    say(f"{bundle}_plan", ok=True, plan=counts, changes=planned_changes, destructive=destructive,
+        **({"remote_drift": drift} if drift else {}))
     if mode == "plan":
         if planned is not None:  # --change: the envelope's pairs for this stage (PR-2b-2)
-            planned[bundle] = envelope.bundle_pairs(changes)
+            planned[bundle] = envelope.bundle_pairs(planned_changes)
         return ""
     if mode == "apply":
-        beyond = envelope.outside(approved, bundle, envelope.bundle_pairs(changes))
+        beyond = envelope.outside(approved, bundle, envelope.bundle_pairs(planned_changes))
         if beyond:
-            refuse(f"{bundle}: the plan goes beyond the approved envelope: {'; '.join(beyond)}. Nothing in this stage was written: plan the "
+            drift_note = f" Remote drift outside the kit: {'; '.join(drift)}." if drift else ""
+            refuse(f"{bundle}: the plan goes beyond the approved envelope: {'; '.join(beyond)}.{drift_note} Nothing in this stage was written: plan the "
                    "change again, and approve that plan")
-    others = [c for c in changes if c.split(" ", 1)[0] != "create"] if mode != "apply" else []
+    others = [c for c in planned_changes if c.split(" ", 1)[0] != "create"] if mode != "apply" else []
     if others:
         refuse(f"{bundle}: a bootstrap's plan only creates. Unexpected: {others[0]}" + (f" (and {len(others) - 1} more)" if len(others) > 1 else "")
                + f". All of them: {'; '.join(others)}. A delete or recreate is never expected from a first deploy or the same release "
                "again, and an update means the workspace differs from the release")
-    if not changes and not upgrade:
+    if not planned_changes and not upgrade:
         say(f"{bundle}_deploy", ok=True, skipped="nothing to create")
         return ""
     saved = work / f"{bundle}.plan.json"
     saved.write_text(out, encoding="utf-8")  # the same text the reader checked; `deploy --plan` decodes it as JSON (UTF-8)
     if cli(f"{bundle}_deploy", "deploy", "--plan", str(saved))[0]:
         return f"{bundle}_deploy"
-    say(f"{bundle}_deploy", ok=True, **({} if changes else {"files_only": "upgrade, plan all skip"}))
+    say(f"{bundle}_deploy", ok=True, **({} if planned_changes else {"files_only": "upgrade, plan all skip"}))
     rc, out = cli(f"{bundle}_replan", "plan", "-o", "json")
     if rc:
         return f"{bundle}_replan"
-    counts, changes = bundle_plan(out, f"{bundle}'s re-plan")
-    say(f"{bundle}_replan", ok=not changes, plan=counts, changes=changes)
-    return f"{bundle}_replan" if changes else ""
+    counts, planned_changes = bundle_plan(out, f"{bundle}'s re-plan")
+    say(f"{bundle}_replan", ok=not planned_changes, plan=counts, changes=planned_changes)
+    return f"{bundle}_replan" if planned_changes else ""
 
 
 def app_ready(client, host: str, bindir: Path, home: Path, kit: Path, variables: dict, runner) -> str:
@@ -1550,7 +1556,7 @@ def approvers_of(client, group_id: str | None) -> tuple[list[str] | None, str | 
     return sorted(set(names)), None
 
 
-def plan_card(client, a, change, fields: dict) -> dict:
+def plan_card(client, a, change, fields: dict, remote_drift: list[str] | None = None) -> dict:
     """The `card` step (M7): what the command center shows and binds its Approve button to, from this release's own rules. The printed
     envelope is read back as approve and apply read it (verify, complete, create-only on the approvals table), so `approvable` is their
     answer; then each stage's counts, deletes and replaces, and access changes (envelope.card); the approvers (approvers_of); and the
@@ -1565,7 +1571,7 @@ def plan_card(client, a, change, fields: dict) -> dict:
     names, why = approvers_of(client, a.approvers_group)
     return {"sha256": fields["sha256"], "change": change.id, "upgrade": change.tree[0] != change.base[0], "approvable": not problems,
             "problems": problems, "stages": envelope.card(printed), "approvers": names, "approvers_problem": why,
-            "approve_hours": approvals.APPROVAL_HOURS}
+            "approve_hours": approvals.APPROVAL_HOURS, **({"remote_drift": remote_drift} if remote_drift else {})}
 
 
 def approval_of(client, warehouse: str | None, catalog: str, record: dict, a, change, step: dict) -> dict:
@@ -2071,6 +2077,7 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
         stages_run = [s for s in STAGES if s in stages]
         # --change in plan mode: each stage's pairs, for the envelope (PR-2b-2)
         planned: dict | None = {} if a.change is not None and a.mode == "plan" else None
+        planned_drift: list[str] = []
         for bundle in stages_run:
             stage = {"stage": bundle, "conclusion": "failure"}  # until it ends well: a refusal or a crash inside it leaves it so
             ran.append(stage)
@@ -2085,7 +2092,8 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
                 stage["conclusion"] = "success"
                 continue
             failed = bundle_stage(bundle, a.mode, kit, target, values["vars"].get(bundle, {}), client, host, bindir, home, work, runner,
-                                  planned, approved, upgrade=a.mode == "apply" and change.tree[0] != change.base[0], tally=stage)
+                                  planned, approved, upgrade=a.mode == "apply" and change.tree[0] != change.base[0],
+                                  tally=stage, drift_out=planned_drift if planned is not None else None)
             if not failed and a.mode == "bootstrap" and bundle == "admin":
                 failed = app_ready(client, host, bindir, home, kit, values["vars"].get("admin", {}), runner)
             if failed:
@@ -2119,7 +2127,7 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
             # (envelope.complete), never from a flag beside them.
             fields = envelope.envelope(a.release, change.base, change.tree, {s: planned.get(s, []) for s in stages_run})
             say("envelope", **fields)
-            say("card", **plan_card(client, a, change, fields))
+            say("card", **plan_card(client, a, change, fields, planned_drift))
         say("done", ok=True, commit=commit, target=target)
         return 0
     finally:

@@ -14,6 +14,7 @@
 //   - Server-computed `InputEditDiffLine[]` and `touchesAccess` derived strictly from installed docs + ops.
 
 import posixPath from 'node:path/posix';
+import { isForbiddenUnicodeCodePoint } from '../shared/change-types';
 import type { PriceEntry } from '../shared/cost-preview';
 import type { InputEditDiffLine, InputEditOpName } from '../shared/assistant-types';
 import {
@@ -100,6 +101,9 @@ export const ACCESS_KEYS: ReadonlySet<string> = new Set([
   'terraform.extra_model_services',
   'terraform.developer_owned_model_services',
   'bundles.admin.admin_user',
+  'bundles.admin.allow_eval_launch',
+  'bundles.admin.eval_daily_usd_cap',
+  'bundles.admin.max_launch_usd',
   'bundles.evals.session_reviewers',
   'bundles.evals.integrity_reviewers',
 ]);
@@ -327,23 +331,24 @@ export class InputEditError extends Error {
 }
 
 // ---- Character & type helpers ----
-
-const FORBIDDEN_UNICODE_CHAR_RE = /[\p{Cc}\p{Cf}\p{Co}]/u;
+// Two-tier invisible-Unicode rule (Co-owner + M17, 2026-12-01; kept in step with ops/cap_kit_ops/changes.py and
+// evals/harbor/cap_harbor/plain_yaml.py via evals/harbor/tests/fixtures/plain-yaml-cases.json):
+// 1. YAML/JSON config values (kit.yaml, kill-switch.json, coding-agent-config.json, envs/) refuse ALL Unicode Format
+//    (Cf, including ZWJ/ZWNJ/bidi), Private-Use (Co, BMP + supplementary planes), and Tag (U+E0000..U+E007F) characters,
+//    both raw and backslash-escaped, naming the 1-based line and U+XXXX code point.
+// 2. Skill text (checked in cap-deploy) refuses Tag, bidi, and Co while allowing other Cf (e.g. ZWNJ/ZWJ), and approval
+//    surfaces (changes.report() and ChangeSet.tsx) visibly escape EVERY Cf/Co/Tag character as <U+XXXX>.
+function formatUnicodePoint(cp: number): string {
+  return `U+${cp.toString(16).toUpperCase().padStart(4, '0')}`;
+}
 
 export function findForbiddenUnicodeChar(value: string, allowNewline = false): string | null {
   for (const ch of value) {
     const cp = ch.codePointAt(0);
     if (cp === undefined) continue;
     if (allowNewline && cp === 0x0a) continue;
-    if (
-      cp <= 0x1f ||
-      (cp >= 0x7f && cp <= 0x9f) ||
-      cp === 0x2028 ||
-      cp === 0x2029 ||
-      (cp >= 0xe0000 && cp <= 0xe007f) ||
-      FORBIDDEN_UNICODE_CHAR_RE.test(ch)
-    ) {
-      return `U+${cp.toString(16).toUpperCase().padStart(4, '0')}`;
+    if (isForbiddenUnicodeCodePoint(cp, ch)) {
+      return formatUnicodePoint(cp);
     }
   }
   return null;
@@ -353,24 +358,64 @@ function hasControlChars(value: string): boolean {
   return findForbiddenUnicodeChar(value) !== null;
 }
 
+function findEscapedYamlInvisibleCodePoint(qtext: string): number | null {
+  for (let i = 0; i < qtext.length; ) {
+    if (qtext[i] !== '\\') {
+      i += 1;
+      continue;
+    }
+    const esc = qtext[i + 1] ?? '';
+    const width = esc === 'x' ? 2 : esc === 'u' ? 4 : esc === 'U' ? 8 : 0;
+    if (width > 0 && i + 2 + width <= qtext.length) {
+      const hex = qtext.slice(i + 2, i + 2 + width);
+      if (/^[0-9a-fA-F]+$/.test(hex)) {
+        let cp = Number.parseInt(hex, 16);
+        let step = 2 + width;
+        if (
+          esc === 'u' &&
+          cp >= 0xd800 &&
+          cp <= 0xdbff &&
+          qtext.slice(i + 6, i + 8) === '\\u' &&
+          i + 12 <= qtext.length
+        ) {
+          const loHex = qtext.slice(i + 8, i + 12);
+          if (/^[0-9a-fA-F]+$/.test(loHex)) {
+            const lo = Number.parseInt(loHex, 16);
+            if (lo >= 0xdc00 && lo <= 0xdfff) {
+              cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
+              step = 12;
+            }
+          }
+        }
+        if (cp >= 0 && cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff)) {
+          if (cp !== 0x09 && cp !== 0x0a && cp !== 0x0d && isForbiddenUnicodeCodePoint(cp)) {
+            return cp;
+          }
+        }
+        i += step;
+        continue;
+      }
+    }
+    i += 2;
+  }
+  return null;
+}
+
 function findYamlBadChar(text: string): { line: number; code: number } | null {
   let line = 1;
-  for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i);
-    if (code === 0x0a) {
+  for (let i = 0; i < text.length; ) {
+    const cp = text.codePointAt(i)!;
+    const ch = String.fromCodePoint(cp);
+    i += cp > 0xffff ? 2 : 1;
+    if (cp === 0x0a) {
       line += 1;
       continue;
     }
-    if (
-      (code >= 0x00 && code <= 0x08) ||
-      (code >= 0x0b && code <= 0x1f) ||
-      code === 0x7f ||
-      code === 0x85 ||
-      code === 0x2028 ||
-      code === 0x2029 ||
-      code === 0xfeff
-    ) {
-      return { line, code };
+    if (cp === 0x09) {
+      continue;
+    }
+    if (isForbiddenUnicodeCodePoint(cp, ch)) {
+      return { line, code: cp };
     }
   }
   return null;
@@ -414,6 +459,13 @@ export function strictEqual(a: unknown, b: unknown): boolean {
 }
 
 function checkFiniteAndSafeKeys(obj: unknown, where: string): void {
+  if (typeof obj === 'string') {
+    const badChar = findForbiddenUnicodeChar(obj);
+    if (badChar !== null) {
+      throw new InputEditError(`forbidden invisible/format/tag/private-use character ${badChar} at ${where}`);
+    }
+    return;
+  }
   if (typeof obj === 'number') {
     if (!Number.isFinite(obj)) {
       throw new InputEditError(`non-finite number at ${where}`);
@@ -430,6 +482,12 @@ function checkFiniteAndSafeKeys(obj: unknown, where: string): void {
     for (const [k, v] of Object.entries(obj)) {
       if (PROTO_FORBIDDEN_KEYS.has(k)) {
         throw new InputEditError(`forbidden key ${JSON.stringify(k)} at ${where}`);
+      }
+      const badKeyChar = findForbiddenUnicodeChar(k);
+      if (badKeyChar !== null) {
+        throw new InputEditError(
+          `forbidden invisible/format/tag/private-use character ${badKeyChar} in key at ${where}`
+        );
       }
       checkFiniteAndSafeKeys(v, `${where}.${k}`);
     }
@@ -471,11 +529,20 @@ export function parseJsonStrict(raw: string, label: string): unknown {
       }
       if (ch === '"') {
         i += 1;
+        let decoded: string;
         try {
-          return JSON.parse(raw.slice(start, i)) as string;
+          decoded = JSON.parse(raw.slice(start, i)) as string;
         } catch (e) {
           throw new InputEditError(`invalid JSON in ${label}: ${errorMessage(e)}`);
         }
+        const badChar = findForbiddenUnicodeChar(decoded);
+        if (badChar !== null) {
+          const lineNum = raw.slice(0, start).split('\n').length;
+          throw new InputEditError(
+            `${label} line ${lineNum}: forbidden invisible/format/tag/private-use character ${badChar}`
+          );
+        }
+        return decoded;
       }
       if (raw.charCodeAt(i) < 0x20) {
         throw new InputEditError(`invalid JSON in ${label}: unescaped control character at offset ${i}`);
@@ -810,11 +877,25 @@ function parseYamlKey(rawKey: string, lineNum: number): string {
     if (!k.endsWith('"') || k.length < 2) {
       throw new InputEditError(`kit.yaml line ${lineNum}: malformed double-quoted key`);
     }
+    const escapedInv = findEscapedYamlInvisibleCodePoint(k.slice(1, -1));
+    if (escapedInv !== null) {
+      throw new InputEditError(
+        `kit.yaml line ${lineNum}: forbidden character ${formatUnicodePoint(escapedInv)} (invisible/format/tag/private-use)`
+      );
+    }
+    let decoded: string;
     try {
-      return JSON.parse(k) as string;
+      decoded = JSON.parse(k) as string;
     } catch (e) {
       throw new InputEditError(`kit.yaml line ${lineNum}: invalid quoted key: ${errorMessage(e)}`);
     }
+    const rawInv = findForbiddenUnicodeChar(decoded.replace(/\t/g, ''));
+    if (rawInv !== null) {
+      throw new InputEditError(
+        `kit.yaml line ${lineNum}: forbidden character ${rawInv} (invisible/format/tag/private-use)`
+      );
+    }
+    return decoded;
   }
   if (k.startsWith("'")) {
     if (!k.endsWith("'") || k.length < 2) {
@@ -839,11 +920,25 @@ function parseYamlInlineValue(rawVal: string, lineNum: number): unknown {
     if (!s.endsWith('"') || s.length < 2) {
       throw new InputEditError(`kit.yaml line ${lineNum}: unterminated double-quoted string`);
     }
+    const escapedInv = findEscapedYamlInvisibleCodePoint(s.slice(1, -1));
+    if (escapedInv !== null) {
+      throw new InputEditError(
+        `kit.yaml line ${lineNum}: forbidden character ${formatUnicodePoint(escapedInv)} (invisible/format/tag/private-use)`
+      );
+    }
+    let decoded: string;
     try {
-      return JSON.parse(s) as string;
+      decoded = JSON.parse(s) as string;
     } catch (e) {
       throw new InputEditError(`kit.yaml line ${lineNum}: invalid double-quoted string: ${errorMessage(e)}`);
     }
+    const rawInv = findForbiddenUnicodeChar(decoded.replace(/\t/g, ''));
+    if (rawInv !== null) {
+      throw new InputEditError(
+        `kit.yaml line ${lineNum}: forbidden character ${rawInv} (invisible/format/tag/private-use)`
+      );
+    }
+    return decoded;
   }
 
   if (s.startsWith("'")) {
@@ -961,7 +1056,7 @@ export function parsePlainKitYaml(raw: string): Record<string, unknown> {
   const badChar = findYamlBadChar(raw);
   if (badChar) {
     throw new InputEditError(
-      `installed kit.yaml is not plain YAML: line ${badChar.line} has forbidden character U+${badChar.code.toString(16).toUpperCase().padStart(4, '0')}`
+      `installed kit.yaml is not plain YAML: line ${badChar.line} has forbidden character ${formatUnicodePoint(badChar.code)}`
     );
   }
 

@@ -428,6 +428,44 @@ def test_bundle_immutables_are_bundle_vars_reserved_keys(changes):
     assert set(changes.BUNDLE_IMMUTABLE) == reserved & declared
 
 
+def test_kit_yaml_schema_keys_match_kit_tf_and_refuse_unknown_keys(changes):
+    """Decision 1(b): changes.KIT_TOP_KEYS, KIT_TF_KEYS, KIT_POLICY_KEYS and KIT_BUNDLE_NAMES match kit.tf / bundle-vars,
+    and check_kit_yaml refuses unknown top-level, terraform.*, grant_policies.* and bundles.* keys."""
+    kit_tf = (REPO / "infra/terraform/workspace/kit.tf").read_text()
+
+    def tf_list(name: str) -> set[str]:
+        m = re.search(rf"\b{name}\s*=\s*\[(.*?)\]", kit_tf, re.S)
+        assert m, name
+        return set(re.findall(r'"([a-z0-9_]+)"', m.group(1)))
+
+    expected_top = tf_list("kit_top_required") | tf_list("kit_top_optional") | {"terraform", "model_labels", "bundles"}
+    expected_tf = tf_list("kit_tf_required") | tf_list("kit_tf_optional")
+    expected_policy = tf_list("kit_policy_required") | tf_list("kit_policy_strings")
+    assert changes.KIT_TOP_KEYS == expected_top
+    assert changes.KIT_TF_KEYS == expected_tf
+    assert changes.KIT_POLICY_KEYS == expected_policy
+
+    bvars = (REPO / "infra/terraform/workspace/modules/bundle-vars/main.tf").read_text()
+    bundle_names = set(re.findall(r'"([a-z0-9_]+)"', re.search(r"bundle_names\s*=\s*\[(.*?)\]", bvars)[1]))
+    assert changes.KIT_BUNDLE_NAMES == bundle_names
+
+    base = {"catalog": "c", "terraform": {"obs_readers": ["a@x"]}}
+    assert changes.check_kit_yaml(base, {**base, "pw": "supersecret"}) == ["kit.yaml key 'pw' isn't a kit.yaml key"]
+    assert changes.check_kit_yaml(base, {**base, "custom_unknown": "supersecret"}) == [
+        "kit.yaml key 'custom_unknown' isn't a kit.yaml key"
+    ]
+    assert changes.check_kit_yaml(base, {**base, "terraform": {"obs_readers": ["a@x"], "pw": "supersecret"}}) == [
+        "kit.yaml terraform.pw isn't a kit.yaml key"
+    ]
+    assert changes.check_kit_yaml(
+        base,
+        {**base, "terraform": {"grant_policies": {"pol1": {"schema": "s", "for_securable_type": "TABLE", "to_principals": ["u"], "when_condition": "1=1", "secret_extra": "x"}}}},
+    ) == ["kit.yaml terraform.grant_policies.pol1.secret_extra isn't a kit.yaml key"]
+    assert changes.check_kit_yaml(base, {**base, "bundles": {"unknown_bundle": {"pw": "supersecret"}}}) == [
+        "kit.yaml bundles.unknown_bundle: no such bundle (admin, core, evals, telemetry)"
+    ]
+
+
 # ---- overlaid Harbor YAML (the owner's allowlist) ----
 
 RELEASE = {"evals/harbor/tasks/cap-fix-median/task.toml", "evals/kit-tests/tasks/more-itertools/pr-1/task.toml",
@@ -601,18 +639,23 @@ def test_the_diff_flags_what_an_approver_mustnt_miss(changes):
     new["evals/harbor/tasks/acme/fix-1/task.toml"] = ("100644", b'[metadata]\nkit_repo = true\n[verifier]\ntimeout_sec = 90\n')
     new["evals/harbor/tasks/acme/fix-1/tests/test_x.py"] = ("100644", b"assert 1\n")
     new["skills/notes/v2/notes/SKILL.md"] = ("100644", b"# notes\n")
+    notes_sha = hashlib.sha256(b"# notes\n").hexdigest()
     lines = changes.report(old, new, ENV)
     assert lines == [
-        f"modify config/{ENV}/client.json [developer client pins changed: the versions developer machines install]",
+        f"modify config/{ENV}/client.json [developer client pins changed: the versions developer machines install] "
+        f"[not valid JSON: see Files (+1/-1 lines changed in config/{ENV}/client.json)]",
         f"modify config/{ENV}/coding-agent-config.json [developer config changed: the models, MCP servers and skills developers' "
-        "agents get]",
-        f"modify config/{ENV}/kill-switch.json [kill switch changed]",
+        f"agents get] [not valid JSON: see Files (+1/-1 lines changed in config/{ENV}/coding-agent-config.json)]",
+        f"modify config/{ENV}/kill-switch.json [kill switch changed] "
+        f"[not valid JSON: see Files (+1/-1 lines changed in config/{ENV}/kill-switch.json)]",
         f"delete evals/harbor/envs/{ENV}/accepted.yaml [the baseline returns to the last 3 runs]",
-        f"add evals/harbor/envs/{ENV}/prices.yaml [prices changed]",
+        f"add evals/harbor/envs/{ENV}/prices.yaml [prices changed] [price values: p=added 1]",
         "modify evals/harbor/tasks/acme/fix-1/task.toml [integrity scope changed: kit_repo = true narrows kit_data_access for this "
         "task] [grader changed: the task's [verifier], [environment] or steps]",
         "add evals/harbor/tasks/acme/fix-1/tests/test_x.py [grader changed: the task's tests]",
-        "add skills/notes/v2/notes/SKILL.md [skill changed: developers' agents run it once it's published]",
+        f"add skills/notes/v2/notes/SKILL.md [skill changed: developers' agents run it once it's published] "
+        f"[file skills/notes/v2/notes/SKILL.md: 8 bytes, sha256={notes_sha}] "
+        "[excerpt: # notes] [full verbatim text is shown in 'Files in this change set' on the approval page]",
     ]
     assert changes.report(old, old, ENV) == []
 
@@ -631,9 +674,11 @@ def test_the_diff_flags_kit_yaml_suites_profiles_and_graders(changes):
         f"modify config/{ENV}/kit.yaml [access changed: bundles.evals.integrity_reviewers (sees the passed eval trials with a "
         "suspicious integrity finding other than network, and the tool calls around each), bundles.evals.session_reviewers (sees the "
         "transcripts (developers' prompts, tool calls and the agents' replies, redacted and cut) of the sessions the online review "
-        "flags or samples), terraform.obs_readers] [environment values changed: bundles.evals.alert_email, warehouse_id]",
-        f"add {PROFILE} [verdict profile changed: its margin, kind, anchors and canaries decide verdicts]",
-        f"add {SUITE} [eval suite changed: what the eval Jobs run]",
+        "flags or samples), terraform.obs_readers] [environment values changed: bundles.evals.alert_email, warehouse_id] "
+        "[values changed: bundles.evals.alert_email: a@x -> b@x; bundles.evals.integrity_reviewers: a@x -> b@x; "
+        "bundles.evals.session_reviewers: a@x -> a@x,b@x; terraform.obs_readers: (a) -> (a, b); warehouse_id: w1 -> w2]",
+        f"add {PROFILE} [verdict profile changed: its margin, kind, anchors and canaries decide verdicts] [profile values: margin=added 0.1]",
+        f"add {SUITE} [eval suite changed: what the eval Jobs run] [suite values: tasks=added ()]",
         "add evals/harbor/tasks/acme/fix-1/environment/Dockerfile [grader changed: the task's environment, where a separate verifier "
         "also runs]",
         f"modify {TASK} [integrity scope changed: source_repo scopes upstream_fetch] [grader changed: the task's [verifier], "
@@ -650,7 +695,9 @@ def test_more_keys_that_grant_access_are_flagged(changes, key):
         return {"terraform": {name: v}} if scope == "terraform" else {"bundles": {"admin": {name.split(".")[-1]: v}}}
     old = inputs()
     new = {**old, f"config/{ENV}/kit.yaml": ("100644", b"changed\n")}
-    assert changes.report(old, new, ENV, (doc("a"), doc("b"))) == [f"modify config/{ENV}/kit.yaml [access changed: {key}]"]
+    assert changes.report(old, new, ENV, (doc("a"), doc("b"))) == [
+        f"modify config/{ENV}/kit.yaml [access changed: {key}] [values changed: {key}: a -> b]"
+    ]
 
 
 @pytest.mark.parametrize("before, after", [
@@ -671,11 +718,13 @@ def test_the_diff_lists_what_harbor_downloads_and_mode_changes(changes):
                                                     "datasets": [{"name": "terminal-bench", "version": "2.0"}, {"name": "x/y"}]}).encode()),
            "evals/harbor/tasks/acme/fix-1/run.sh": ("100755", b"#!/bin/sh\n")}
     assert changes.report(old, new, ENV, load_yaml=yaml.safe_load) == [
-        f"add {SUITE} [eval suite changed: what the eval Jobs run] [downloads from Harbor's registry what the change set doesn't hold, so "
+        f"add {SUITE} [eval suite changed: what the eval Jobs run] "
+        "[suite values: datasets=added ({name=terminal-bench, version=2.0}, {name=x/y}); tasks=added ({path=tasks/acme/fix-1}, {name=hello-world/hello-world})] "
+        "[downloads from Harbor's registry what the change set doesn't hold, so "
         "its task.toml isn't checked here: task hello-world/hello-world (latest), dataset terminal-bench (2.0), dataset x/y (latest)]",
-        "modify evals/harbor/tasks/acme/fix-1/run.sh [mode 100644 to 100755]",
+        "modify evals/harbor/tasks/acme/fix-1/run.sh [mode 100644 to 100755] [+0/-0 lines changed in evals/harbor/tasks/acme/fix-1/run.sh]",
     ]
-    assert changes.report(old, new, ENV)[0] == f"add {SUITE} [eval suite changed: what the eval Jobs run]"  # no parser, no list
+    assert changes.report(old, new, ENV)[0].startswith(f"add {SUITE} [eval suite changed: what the eval Jobs run]")  # no parser, no list
     bad = {**new, SUITE: ("100644", b"tasks: [\n")}
     assert changes.report(old, bad, ENV, load_yaml=yaml.safe_load)[0] == f"add {SUITE} [eval suite changed: what the eval Jobs run]"
 
@@ -988,26 +1037,28 @@ def test_the_report_flags_profile_edits_that_weaken_the_gate(changes):
         raised = {**base, PROFILE: ("100644", b'margin: 0.1\nkind: "capability"\n')}
         assert changes.report(base, raised, ENV, load_yaml=loader) == [
             f"modify {PROFILE} [verdict profile changed: its margin, kind, anchors and canaries decide verdicts] "
-            "[This weakens the gate: margin 0.05 → 0.1]"
+            "[This weakens the gate: margin 0.05 → 0.1] [profile values: margin: 0.05 -> 0.1]"
         ]
         removed = {**base, PROFILE: ("100644", b'kind: "capability"\n')}
         assert changes.report(base, removed, ENV, load_yaml=loader) == [
             f"modify {PROFILE} [verdict profile changed: its margin, kind, anchors and canaries decide verdicts] "
-            "[This weakens the gate: margin 0.05 → none]"
+            "[This weakens the gate: margin 0.05 → none] [profile values: margin=removed (was 0.05)]"
         ]
         deleted = {k: v for k, v in base.items() if k != PROFILE}
         assert changes.report(base, deleted, ENV, load_yaml=loader) == [
             f"delete {PROFILE} [verdict profile changed: its margin, kind, anchors and canaries decide verdicts] "
-            "[This weakens the gate: margin 0.05 → none]"
+            "[This weakens the gate: margin 0.05 → none] "
+            "[profile values: kind=removed (was capability); margin=removed (was 0.05)]"
         ]
         regression = {**base, PROFILE: ("100644", b'margin: 0.05\nkind: "regression"\n')}
         assert changes.report(base, regression, ENV, load_yaml=loader) == [
             f"modify {PROFILE} [verdict profile changed: its margin, kind, anchors and canaries decide verdicts] "
-            f"{reg_flag}"
+            f"{reg_flag} [profile values: kind: capability -> regression]"
         ]
         tightened = {**base, PROFILE: ("100644", b'margin: 0.02\nkind: "capability"\n')}
         assert changes.report(base, tightened, ENV, load_yaml=loader) == [
-            f"modify {PROFILE} [verdict profile changed: its margin, kind, anchors and canaries decide verdicts]"
+            f"modify {PROFILE} [verdict profile changed: its margin, kind, anchors and canaries decide verdicts] "
+            "[profile values: margin: 0.05 -> 0.02]"
         ]
 
 

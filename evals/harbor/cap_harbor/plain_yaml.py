@@ -12,13 +12,64 @@ Refused:
   0o17, 1:30, 1_000, 1e3, +1, dates, .inf, .nan), and `=` or `<<` as a value.
 """
 
+import bisect
 import re
+import unicodedata
 
-BAD_CHARS = re.compile("[\x00-\x08\x0b-\x1f\x7f\x85  ﻿]")
+# Two-tier invisible-Unicode rule (Co-owner + M17, 2026-12-01; kept in step with ops/cap_kit_ops/changes.py and
+# bundles/admin/app/server/input-edits.ts via evals/harbor/tests/fixtures/plain-yaml-cases.json):
+# 1. YAML config values (kit.yaml, envs/) refuse ALL Unicode Format (Cf, including ZWJ/ZWNJ/bidi), Default_Ignorable_Code_Point
+#    (including Tags U+E0000..U+E0FFF), and Private-Use (Co, all planes) characters, both raw and backslash-escaped in double-quoted
+#    scalars, naming 1-based line and U+XXXX.
+# 2. Skill text (checked separately in cap-deploy) refuses Tag, bidi, and Co while allowing other Cf (e.g. ZWNJ/ZWJ), and approval
+#    surfaces (changes.report() and ChangeSet.tsx) visibly escape EVERY Cf/Default_Ignorable/Co/Cc character as <U+XXXX>.
+BAD_CHARS = re.compile("[\x00-\x08\x0b-\x1f\x7f\x85\u2028\u2029\ufeff]")
 BOOLISH = re.compile(r"(?i)y|n|yes|no|on|off")
 PLAIN_NUMBER = re.compile(r"-?(0|[1-9][0-9]*)([.][0-9]+)?")
 NUMBERISH = re.compile(r"[-+]?[.]?[0-9]")
 TAG = "tag:yaml.org,2002:"
+
+UNICODE_15_1_CF_OR_DEFAULT_IGNORABLE_RANGES: tuple[tuple[int, int], ...] = (
+    (0x00AD, 0x00AD),
+    (0x034F, 0x034F),
+    (0x0600, 0x0605),
+    (0x061C, 0x061C),
+    (0x06DD, 0x06DD),
+    (0x070F, 0x070F),
+    (0x0890, 0x0891),
+    (0x08E2, 0x08E2),
+    (0x115F, 0x1160),
+    (0x17B4, 0x17B5),
+    (0x180B, 0x180F),
+    (0x200B, 0x200F),
+    (0x202A, 0x202E),
+    (0x2060, 0x206F),
+    (0x3164, 0x3164),
+    (0xFE00, 0xFE0F),
+    (0xFEFF, 0xFEFF),
+    (0xFFA0, 0xFFA0),
+    (0xFFF0, 0xFFFB),
+    (0x110BD, 0x110BD),
+    (0x110CD, 0x110CD),
+    (0x13430, 0x1343F),
+    (0x1BCA0, 0x1BCA3),
+    (0x1D173, 0x1D17A),
+    (0xE0000, 0xE0FFF),
+)
+_PINNED_UNICODE_15_1_STARTS: tuple[int, ...] = tuple(lo for lo, _ in UNICODE_15_1_CF_OR_DEFAULT_IGNORABLE_RANGES)
+
+
+def _is_pinned_unicode_15_1_cf_or_default_ignorable(cp: int) -> bool:
+    idx = bisect.bisect_right(_PINNED_UNICODE_15_1_STARTS, cp) - 1
+    if idx < 0:
+        return False
+    lo, hi = UNICODE_15_1_CF_OR_DEFAULT_IGNORABLE_RANGES[idx]
+    return lo <= cp <= hi
+
+
+def _is_invisible_unicode(ch: str) -> bool:
+    """Format (Cf), Default_Ignorable_Code_Point (incl. Tags U+E0000..U+E0FFF), and Private-Use (Co, all planes) under Unicode 15.1+."""
+    return unicodedata.category(ch) in {"Cf", "Co"} or _is_pinned_unicode_15_1_cf_or_default_ignorable(ord(ch))
 
 
 def problems(text: str) -> list[str]:
@@ -29,6 +80,10 @@ def problems(text: str) -> list[str]:
     if bad:
         return [f"line {text.count(chr(10), 0, bad.start()) + 1}: character U+{ord(bad.group()):04X} (a control character, a byte-order "
                 "mark or a line break other than \\n), which the two parsers split or read differently"]
+    for pos, ch in enumerate(text):
+        if _is_invisible_unicode(ch):
+            return [f"line {text.count(chr(10), 0, pos) + 1}: character U+{ord(ch):04X} (an invisible format, tag or private-use "
+                    "character), which hides text from approvers"]
     documents = 0
     try:
         for event in yaml.parse(text, Loader=yaml.SafeLoader):
@@ -81,10 +136,15 @@ def walk(node, found: list[str]) -> None:
 
 
 def scalar(node, found: list[str]) -> None:
-    """An unquoted scalar's text against what the two parsers do with it; quoted scalars are text to both."""
+    """An unquoted scalar's text against what the two parsers do with it; quoted scalars are text to both (still checked for escaped Cf/Co/Tag)."""
+    where = f"line {node.start_mark.line + 1}"
+    for ch in node.value:
+        if _is_invisible_unicode(ch):
+            found.append(f"{where}: character U+{ord(ch):04X} (an invisible format, tag or private-use character), which hides text from approvers")
+            return
     if node.style is not None:
         return
-    text, kind, where = node.value, node.tag.removeprefix(TAG), f"line {node.start_mark.line + 1}"
+    text, kind = node.value, node.tag.removeprefix(TAG)
     if BOOLISH.fullmatch(text):
         found.append(f"{where}: {text!r} unquoted, which Terraform and PyYAML read differently: quote it, or write true or false")
     elif (NUMBERISH.match(text) or kind in ("int", "float", "timestamp")) and not PLAIN_NUMBER.fullmatch(text):

@@ -11,7 +11,10 @@ export type {
 export type {
   ApprovalView,
   ChangeDetail,
+  ChangeFileOp,
   ChangeList,
+  ChangeSetFilesResponse,
+  ChangeSetFileView,
   ChangeStatus,
   ChangeSummary,
   PlanView,

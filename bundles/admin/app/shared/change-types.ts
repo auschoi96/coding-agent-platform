@@ -1,4 +1,5 @@
-// What the change-set routes (server/changes.ts, M7) send the pages. Only keys, actions, IDs, hashes and user names: never a value.
+// What the change-set routes (server/changes.ts, M7 + Finding 0) send the pages: plan envelopes, summaries, approvals,
+// and OBO-verified verbatim text files for approval-time inspection (binary files and tampered hashes refused).
 
 export interface StageCard {
   counts: Record<string, number>;
@@ -51,6 +52,7 @@ export interface PlanView {
   approveBy: number | null;
   envelopeSha: string | null;
   flags: string[];
+  remoteDrift?: string[];
   stages: Record<string, StageCard> | null;
   envelopeStages?: Record<string, string[]> | null;
   approvers: string[] | null;
@@ -126,4 +128,120 @@ export interface WorkspaceStatusResponse {
   approvalsError?: string | null;
   approvalsNextAction?: string | null;
   driftCheckSchedule?: DriftCheckSchedule | null;
+}
+
+export type ChangeFileOp = 'add' | 'modify' | 'delete';
+
+export interface ChangeSetFileView {
+  path: string;
+  op: ChangeFileOp;
+  mode: string | null;
+  sizeBytes: number | null;
+  sha256: string | null;
+  verified: boolean;
+  integrityMismatch: boolean;
+  binary: boolean;
+  truncated: boolean;
+  refusedReason: string | null;
+  content: string | null;
+  invisibleChars?: string[];
+}
+
+export interface ChangeSetFilesResponse {
+  changeId: string;
+  totalBytes: number;
+  truncatedFileList: boolean;
+  files: ChangeSetFileView[];
+}
+
+// Pinned Unicode 15.1.0 (Cf ∪ Default_Ignorable_Code_Point) inclusive ranges (25 disjoint ranges, 4,206 code points;
+// exact mirror of ops/cap_kit_ops/changes.py UNICODE_15_1_CF_OR_DEFAULT_IGNORABLE_RANGES).
+export const UNICODE_15_1_CF_OR_DEFAULT_IGNORABLE_RANGES: readonly (readonly [number, number])[] = [
+  [0x00ad, 0x00ad],
+  [0x034f, 0x034f],
+  [0x0600, 0x0605],
+  [0x061c, 0x061c],
+  [0x06dd, 0x06dd],
+  [0x070f, 0x070f],
+  [0x0890, 0x0891],
+  [0x08e2, 0x08e2],
+  [0x115f, 0x1160],
+  [0x17b4, 0x17b5],
+  [0x180b, 0x180f],
+  [0x200b, 0x200f],
+  [0x202a, 0x202e],
+  [0x2060, 0x206f],
+  [0x3164, 0x3164],
+  [0xfe00, 0xfe0f],
+  [0xfeff, 0xfeff],
+  [0xffa0, 0xffa0],
+  [0xfff0, 0xfffb],
+  [0x110bd, 0x110bd],
+  [0x110cd, 0x110cd],
+  [0x13430, 0x1343f],
+  [0x1bca0, 0x1bca3],
+  [0x1d173, 0x1d17a],
+  [0xe0000, 0xe0fff],
+];
+
+export function isPinnedUnicode151CfOrDefaultIgnorable(cp: number): boolean {
+  let lo = 0;
+  let hi = UNICODE_15_1_CF_OR_DEFAULT_IGNORABLE_RANGES.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const [start, end] = UNICODE_15_1_CF_OR_DEFAULT_IGNORABLE_RANGES[mid];
+    if (cp < start) {
+      hi = mid - 1;
+    } else if (cp > end) {
+      lo = mid + 1;
+    } else {
+      return true;
+    }
+  }
+  return false;
+}
+
+export const INVISIBLE_DISPLAY_CHAR_RE = /^[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Co}\p{Cc}]$/u;
+
+// Union of pinned Unicode 15.1 (Cf ∪ Default_Ignorable_Code_Point), ICU [\p{Default_Ignorable_Code_Point}\p{Cc}\p{Cf}\p{Co}],
+// explicit C0/C1, U+2028/U+2029, and Unicode tag/default-ignorable plane 14 (U+E0000..U+E0FFF).
+export function isForbiddenUnicodeCodePoint(cp: number, ch?: string): boolean {
+  if (cp < 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return false;
+  if (
+    cp <= 0x1f ||
+    (cp >= 0x7f && cp <= 0x9f) ||
+    cp === 0x2028 ||
+    cp === 0x2029 ||
+    (cp >= 0xe0000 && cp <= 0xe0fff) ||
+    isPinnedUnicode151CfOrDefaultIgnorable(cp)
+  ) {
+    return true;
+  }
+  const glyph = ch ?? String.fromCodePoint(cp);
+  return INVISIBLE_DISPLAY_CHAR_RE.test(glyph);
+}
+
+export function isInvisibleDisplayChar(ch: string): boolean {
+  if (ch === '\t' || ch === '\n' || ch === '\r') return false;
+  const cp = ch.codePointAt(0);
+  return cp !== undefined && isForbiddenUnicodeCodePoint(cp, ch);
+}
+
+export function formatInvisibleCodePoint(ch: string): string {
+  return `U+${ch.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}`;
+}
+
+export function detectInvisibleUnicode(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const ch of raw) {
+    if (isInvisibleDisplayChar(ch)) {
+      const code = formatInvisibleCodePoint(ch);
+      if (!seen.has(code)) {
+        seen.add(code);
+        out.push(code);
+      }
+    }
+  }
+  return out;
 }
