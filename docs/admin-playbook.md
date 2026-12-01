@@ -213,6 +213,10 @@ has no error-code column), or the budget block (its response is undocumented). T
      MCP server's allowlists wait for each developer's `sudo`), MDM devices at the next daily run (where Claude Code takes
      connection-backed MCP services only and no skills reach the machine, gaps 59 and 62).
   5. **Promote it:** after the staging canary and the pilot, the same change in the `prod` files, in a second pull request.
+  6. **Roll it back (no unpublish):** published Unity Catalog skill versions (`<catalog>.<schema>.<name>-v<N>`) cannot be unpublished or
+     edited in place (`cap-deploy` checks the SHA-256 content digest of any already-finalized skill and refuses content mismatches with
+     `publish a new version`). Rolling back means pointing `config/<env>/coding-agent-config.json` `skills.names` back to an earlier
+     version (`<name>-v<N-1>`, or removing it from `skills.names`) or publishing a new version (`v<N+1>`).
 
   For an MCP server, follow the kit's example `evals/kit-tests/suites/components/mcp-sql.yaml` (in dev,
   `suite=../kit-tests/suites/components/mcp-sql.yaml` with `mcp_servers=system.ai.dbsql`): its tasks need data that only a data server can read, and the integrity scan marks a trial that writes through a SQL MCP tool as a hack. Every run also gets the

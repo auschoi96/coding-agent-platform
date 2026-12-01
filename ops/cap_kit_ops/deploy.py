@@ -1128,15 +1128,24 @@ def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bin
         refuse(reason)
 
     if planned_pairs is not None or mode == "apply":
+        plan_skill_digests: dict[str, str] = {}
         try:
-            planned_skills, already_skills = skills_publish.plan_skills(client, kit, environment, catalog)
+            planned_skills, already_skills = skills_publish.plan_skills(
+                client, kit, environment, catalog, digests_out=plan_skill_digests
+            )
         except skills_publish.SkillPublishError as error:
             if mode == "apply":
                 fail_skills(str(error))
             refuse(str(error))
         skill_pairs = skills_publish.envelope_pairs(planned_skills)
         if planned_skills or already_skills:
-            say("skills_plan", ok=True, publish=[p.fqn for p in planned_skills], already_published=already_skills)
+            say(
+                "skills_plan",
+                ok=True,
+                publish=[p.fqn for p in planned_skills],
+                already_published=already_skills,
+                digests=plan_skill_digests,
+            )
     if mode == "apply":
         beyond = envelope.outside(approved, "terraform", envelope.terraform_pairs(changes) + skill_pairs)
         if beyond:
@@ -1175,9 +1184,15 @@ def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bin
         if track_skills_ci and ran is not None and skills_tally not in ran:
             idx = ran.index(tally) if tally in ran else len(ran)
             ran.insert(idx, skills_tally)
+        publish_skill_digests: dict[str, str] = {}
         try:
             published_skills, skipped_skills = skills_publish.publish_skills(
-                client, kit, environment, catalog, approved_envelope=approved
+                client,
+                kit,
+                environment,
+                catalog,
+                approved_envelope=approved,
+                digests_out=publish_skill_digests,
             )
         except skills_publish.SkillPublishError as error:
             fail_skills(str(error))
@@ -1188,7 +1203,14 @@ def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bin
         if track_skills_ci:
             skills_tally["conclusion"] = "success"
         if published_skills or skipped_skills:
-            say("skills_publish", ok=True, published=published_skills, already_published=skipped_skills)
+            say(
+                "skills_publish",
+                ok=True,
+                published=published_skills,
+                already_published=skipped_skills,
+                digests=publish_skill_digests,
+                lines=[skills_publish.format_published_skill(fqn, publish_skill_digests[fqn]) for fqn in published_skills],
+            )
     creates = {address for address, kind in changes.items() if kind == "create"}
     if (creates or replaced or forgets) and record_at and not mark_terraform_apply(client, record_at, release):
         return False

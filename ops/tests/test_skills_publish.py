@@ -13,7 +13,7 @@ import pytest
 from databricks.sdk.errors import InternalError, ResourceDoesNotExist
 from databricks.sdk.errors import NotImplemented as SdkNotImplemented
 from databricks.sdk.service.catalog import Skill
-from databricks.sdk.service.files import FilesAPI
+from databricks.sdk.service.files import DirectoryEntry, DownloadResponse, FilesAPI
 
 from test_deploy import CI, HOST, JOB, KIT_FOLDER, RECORD_AT, RUN, Client, Jobs, Reading, Workspace, bundle_plan_json, deploy_run, record, values
 
@@ -214,6 +214,33 @@ class FakeSkillRegistry:
             raise self.fail_upload_exc
         self.uploaded_files[file_path] = raw
 
+    def list_directory_contents(self, directory_path: str):
+        self.calls.append(("list_directory_contents", directory_path))
+        prefix = directory_path.rstrip("/") + "/"
+        seen_dirs: set[str] = set()
+        entries: list[DirectoryEntry] = []
+        for path, raw in sorted(self.uploaded_files.items()):
+            if not path.startswith(prefix):
+                continue
+            rest = path[len(prefix) :]
+            if "/" in rest:
+                dname = rest.split("/", 1)[0]
+                if dname not in seen_dirs:
+                    seen_dirs.add(dname)
+                    entries.append(DirectoryEntry(name=dname, path=f"{prefix}{dname}", is_directory=True))
+            else:
+                entries.append(DirectoryEntry(name=rest, path=path, is_directory=False, file_size=len(raw)))
+        if not entries:
+            raise ResourceDoesNotExist(f"{directory_path} does not exist", error_code="RESOURCE_DOES_NOT_EXIST")
+        return iter(entries)
+
+    def download(self, file_path: str) -> DownloadResponse:
+        self.calls.append(("download", file_path))
+        if file_path not in self.uploaded_files:
+            raise ResourceDoesNotExist(f"{file_path} does not exist", error_code="RESOURCE_DOES_NOT_EXIST")
+        raw = self.uploaded_files[file_path]
+        return DownloadResponse(content_length=len(raw), contents=io.BytesIO(raw))
+
     def finalize_skill(self, name: str):
         self.calls.append(("finalize_skill", name))
         if self.fail_finalize is not None:
@@ -234,7 +261,11 @@ class FakeSkillRegistry:
             finalize_skill=self.finalize_skill,
             delete_skill=self.delete_skill,
         )
-        client.files = SimpleNamespace(upload=self.upload)
+        client.files = SimpleNamespace(
+            upload=self.upload,
+            list_directory_contents=self.list_directory_contents,
+            download=self.download,
+        )
 
 
 @pytest.fixture(autouse=True)
@@ -618,12 +649,15 @@ def test_refuses_preexisting_unfinalized_shell_without_deleting_it(kit, sp, tmp_
 
 
 def test_idempotently_skips_already_finalized_skill_without_recreating_or_deleting(kit, sp, tmp_path):
-    """M3: an already-finalized skill is skipped cleanly on plan & re-apply (never deleted or overwritten)."""
+    """M3: an already-finalized skill with identical content is skipped cleanly on plan & re-apply (never deleted or overwritten)."""
     fqn = "c.cap_skills_stable.team-style-v1"
     root = _make_kit_tree(
         tmp_path,
         skill_fqns=[fqn],
-        files={"skills/team-style/v1/team-style/SKILL.md": VALID_SKILL_MD},
+        files={
+            "skills/team-style/v1/team-style/SKILL.md": VALID_SKILL_MD,
+            "skills/team-style/v1/team-style/refs/checklist.md": VALID_EXTRA_MD,
+        },
     )
     reg = FakeSkillRegistry()
     reg.skills[f"skills/{fqn}"] = SimpleNamespace(
@@ -631,22 +665,112 @@ def test_idempotently_skips_already_finalized_skill_without_recreating_or_deleti
         etag="etag-finalized",
         finalize_time="2026-11-30T12:00:00Z",
     )
+    reg.uploaded_files["/Skills/c/cap_skills_stable/team-style-v1/SKILL.md"] = VALID_SKILL_MD
+    reg.uploaded_files["/Skills/c/cap_skills_stable/team-style-v1/refs/checklist.md"] = VALID_EXTRA_MD
     client = SimpleNamespace()
     reg.attach(client)
 
-    planned, plan_skipped = sp.plan_skills(client, root, ENV, "c")
+    expected_sha = sp.skill_content_sha256([("SKILL.md", VALID_SKILL_MD), ("refs/checklist.md", VALID_EXTRA_MD)])
+    plan_digests: dict[str, str] = {}
+    planned, plan_skipped = sp.plan_skills(client, root, ENV, "c", digests_out=plan_digests)
     assert planned == [] and plan_skipped == [fqn]
-    assert [c[0] for c in reg.calls] == ["get_skill"]
+    assert plan_digests == {fqn: expected_sha}
+    assert set(c[0] for c in reg.calls) == {"get_skill", "list_directory_contents", "download"}
 
     # Both an empty-create envelope AND a retry of the original create-approved envelope skip idempotently.
     for pairs in ([], [(f"skills.{fqn}", "create")]):
         reg.calls.clear()
+        pub_digests: dict[str, str] = {}
         approved = _approved_envelope(kit, pairs)
-        published, skipped = sp.publish_skills(client, root, ENV, "c", approved_envelope=approved)
+        published, skipped = sp.publish_skills(client, root, ENV, "c", approved_envelope=approved, digests_out=pub_digests)
         assert published == [] and skipped == [fqn]
-        assert [c[0] for c in reg.calls] == ["get_skill"]
+        assert pub_digests == {fqn: expected_sha}
+        assert set(c[0] for c in reg.calls) == {"get_skill", "list_directory_contents", "download"}
         assert reg.skills[f"skills/{fqn}"].etag == "etag-finalized"
-        assert reg.uploaded_files == {}
+
+
+def test_refuses_already_finalized_skill_when_on_disk_content_differs_requiring_new_version(kit, sp, tmp_path):
+    """Co-Owner 13:53Z #3: if a finalized skill in UC differs from on-disk files (byte edit, added/deleted/renamed file,
+    or missing remote files), NEVER silently skip — refuse with 'publish a new version' on both plan and apply."""
+    fqn = "c.cap_skills_stable.team-style-v1"
+    approved = _approved_envelope(kit, [(f"skills.{fqn}", "create")])
+
+    def _make_published_reg() -> FakeSkillRegistry:
+        r = FakeSkillRegistry()
+        r.skills[f"skills/{fqn}"] = SimpleNamespace(
+            name=f"skills/{fqn}",
+            etag="etag-finalized",
+            finalize_time="2026-11-30T12:00:00Z",
+        )
+        r.uploaded_files["/Skills/c/cap_skills_stable/team-style-v1/SKILL.md"] = VALID_SKILL_MD
+        r.uploaded_files["/Skills/c/cap_skills_stable/team-style-v1/refs/checklist.md"] = VALID_EXTRA_MD
+        return r
+
+    mismatch_trees = {
+        "modified_byte": {
+            "skills/team-style/v1/team-style/SKILL.md": VALID_SKILL_MD[:-1] + b"!\n",
+            "skills/team-style/v1/team-style/refs/checklist.md": VALID_EXTRA_MD,
+        },
+        "modified_companion": {
+            "skills/team-style/v1/team-style/SKILL.md": VALID_SKILL_MD,
+            "skills/team-style/v1/team-style/refs/checklist.md": VALID_EXTRA_MD + b"- Extra bullet\n",
+        },
+        "added_file": {
+            "skills/team-style/v1/team-style/SKILL.md": VALID_SKILL_MD,
+            "skills/team-style/v1/team-style/refs/checklist.md": VALID_EXTRA_MD,
+            "skills/team-style/v1/team-style/refs/new.md": b"# Sneaky addition\n",
+        },
+        "deleted_file": {
+            "skills/team-style/v1/team-style/SKILL.md": VALID_SKILL_MD,
+        },
+        "renamed_file": {
+            "skills/team-style/v1/team-style/SKILL.md": VALID_SKILL_MD,
+            "skills/team-style/v1/team-style/refs/checklist-renamed.md": VALID_EXTRA_MD,
+        },
+    }
+
+    pub_sha = sp.skill_content_sha256([("SKILL.md", VALID_SKILL_MD), ("refs/checklist.md", VALID_EXTRA_MD)])
+
+    for label, disk_files in mismatch_trees.items():
+        root = _make_kit_tree(tmp_path / label, skill_fqns=[fqn], files=disk_files)
+        bundle = sp.validate_skill_source_dir(root, "team-style", "v1")
+        assert bundle.content_sha256 != pub_sha
+
+        reg = _make_published_reg()
+        client = SimpleNamespace()
+        reg.attach(client)
+
+        with pytest.raises(sp.SkillPublishError, match="publish a new version") as exc_plan:
+            sp.plan_skills(client, root, ENV, "c")
+        assert f"published sha256:{pub_sha}" in str(exc_plan.value)
+        assert f"sha256:{bundle.content_sha256}" in str(exc_plan.value)
+        assert all(c[0] in {"get_skill", "list_directory_contents", "download"} for c in reg.calls)
+
+        reg.calls.clear()
+        with pytest.raises(sp.SkillPublishError, match="publish a new version") as exc_pub:
+            sp.publish_skills(client, root, ENV, "c", approved_envelope=approved)
+        assert f"published sha256:{pub_sha}" in str(exc_pub.value)
+        assert f"sha256:{bundle.content_sha256}" in str(exc_pub.value)
+        assert all(c[0] in {"get_skill", "list_directory_contents", "download"} for c in reg.calls)
+        assert reg.skills[f"skills/{fqn}"].etag == "etag-finalized"
+
+    # Also refuse if finalized skill exists in UC metadata but /Skills/... directory is missing/empty
+    empty_reg = FakeSkillRegistry()
+    empty_reg.skills[f"skills/{fqn}"] = SimpleNamespace(
+        name=f"skills/{fqn}", etag="etag-empty", finalize_time="2026-11-30T12:00:00Z"
+    )
+    client_empty = SimpleNamespace()
+    empty_reg.attach(client_empty)
+    same_root = _make_kit_tree(
+        tmp_path / "same_disk",
+        skill_fqns=[fqn],
+        files={
+            "skills/team-style/v1/team-style/SKILL.md": VALID_SKILL_MD,
+            "skills/team-style/v1/team-style/refs/checklist.md": VALID_EXTRA_MD,
+        },
+    )
+    with pytest.raises(sp.SkillPublishError, match="publish a new version"):
+        sp.publish_skills(client_empty, same_root, ENV, "c", approved_envelope=approved)
 
 
 def test_cleans_up_shell_created_by_this_run_when_upload_or_finalize_fails(kit, sp, tmp_path):
@@ -783,6 +907,9 @@ def test_cap_deploy_plan_and_apply_end_to_end_skill_publish_before_terraform_app
         "skills/team-style/v1/team-style/refs/checklist.md": VALID_EXTRA_MD,
     }
     expected_bytes = len(VALID_SKILL_MD) + len(VALID_EXTRA_MD)
+    expected_sha = kit["changes"].skill_content_sha256(
+        [("SKILL.md", VALID_SKILL_MD), ("refs/checklist.md", VALID_EXTRA_MD)]
+    )
 
     # 1. Run --mode plan --change and verify changes.report() + envelope_sha256
     cfg_dir = applied(tmp_path / "plan_cfg")
@@ -819,8 +946,11 @@ def test_cap_deploy_plan_and_apply_end_to_end_skill_publish_before_terraform_app
         and "skills/team-style/v1/" in line
         and "2 files" in line
         and f"{expected_bytes} bytes" in line
+        and f"sha256:{expected_sha}" in line
         for line in change_step["diff"]
     ), change_step["diff"]
+    [splan_step] = steps(plan_out, "skills_plan")
+    assert splan_step["digests"] == {fqn: expected_sha}
     [env_step] = steps(plan_out, "envelope")
     assert env_step["stages"]["terraform"] == [
         "update restful_resource.coding_agent_config",
@@ -928,6 +1058,9 @@ def test_cap_deploy_plan_and_apply_end_to_end_skill_publish_before_terraform_app
     assert order_log == ["core_bundle_deploy", "uc_create_skill", "uc_finalize_skill", "terraform_apply"]
     [pub_step] = steps(apply_out, "skills_publish")
     assert pub_step["published"] == [fqn] and pub_step["already_published"] == []
+    assert pub_step["digests"] == {fqn: expected_sha}
+    assert pub_step["lines"] == [f"published skills.{fqn} (sha256:{expected_sha})"]
+    assert f"sha256:{expected_sha}" in reg_good.skills[f"skills/{fqn}"].comment
 
 
 def _ci_rows(client) -> list[tuple[str, str, str, str, str]]:
@@ -1053,7 +1186,7 @@ def test_fresh_install_no_data_first_skill_publish_and_ci_runs_rows(kit_changes,
 
 
 def test_changes_report_renders_skill_publish_line_directly(kit_changes):
-    """changes.report() names exact UC skill FQN, source skills/<name>/v<N>/ folder, file count, and byte total."""
+    """changes.report() names exact UC skill FQN, source skills/<name>/v<N>/ folder, file count, byte total, and content SHA-256."""
     changes = kit_changes["changes"]
     base = {f"config/{ENV}/{n}": ("100644", b"{}\n") for n in changes.REQUIRED}
     fqn = "c.cap_skills_beta.team-style-v1"
@@ -1062,14 +1195,238 @@ def test_changes_report_renders_skill_publish_line_directly(kit_changes):
         f"config/{ENV}/coding-agent-config.json": ("100644", json.dumps({"skills": {"names": [fqn]}}).encode("utf-8")),
         "skills/team-style/v1/team-style/SKILL.md": ("100644", VALID_SKILL_MD),
     }
+    expected_sha = changes.skill_content_sha256([("SKILL.md", VALID_SKILL_MD)])
     diff = changes.report(base, new, ENV, kit_yaml=({"catalog": "c"}, {"catalog": "c"}))
     assert any(
         fqn in line
         and "skills/team-style/v1/" in line
         and "1 file," in line
         and f"{len(VALID_SKILL_MD)} bytes" in line
+        and f"sha256:{expected_sha}" in line
         for line in diff
     ), diff
+
+
+def test_skill_content_digest_changes_on_any_byte_or_filename_edit_and_shows_in_report_and_publish(kit_changes, sp, tmp_path):
+    """Co-Owner 13:53Z #1: deterministic SHA-256 over sorted (rel_path, bytes) changes on any single-byte, filename,
+    or file-boundary edit, and matches identically across changes.report(), ValidatedSkillBundle, and publish output."""
+    changes = kit_changes["changes"]
+    fqn = "c.cap_skills_stable.team-style-v1"
+    base_tree = {f"config/{ENV}/{n}": ("100644", b"{}\n") for n in changes.REQUIRED}
+    cfg_bytes = json.dumps({"skills": {"names": [fqn]}}).encode("utf-8")
+
+    # Verify exact documented framing: sha256(concat of f"{rel_path}\0{len(data)}\0".encode("utf-8") + data)
+    files_orig = [("SKILL.md", VALID_SKILL_MD), ("refs/checklist.md", VALID_EXTRA_MD)]
+    expected_manual = hashlib.sha256(
+        f"SKILL.md\0{len(VALID_SKILL_MD)}\0".encode("utf-8")
+        + VALID_SKILL_MD
+        + f"refs/checklist.md\0{len(VALID_EXTRA_MD)}\0".encode("utf-8")
+        + VALID_EXTRA_MD
+    ).hexdigest()
+    assert changes.skill_content_sha256(files_orig) == expected_manual
+    assert changes.skill_content_sha256(list(reversed(files_orig))) == expected_manual
+
+    # Nested layout and root layout produce the exact same normalized digest
+    root_nested = _make_kit_tree(
+        tmp_path / "nested",
+        skill_fqns=[fqn],
+        files={
+            "skills/team-style/v1/team-style/SKILL.md": VALID_SKILL_MD,
+            "skills/team-style/v1/team-style/refs/checklist.md": VALID_EXTRA_MD,
+        },
+    )
+    root_flat = _make_kit_tree(
+        tmp_path / "flat",
+        skill_fqns=[fqn],
+        files={
+            "skills/team-style/v1/SKILL.md": VALID_SKILL_MD,
+            "skills/team-style/v1/refs/checklist.md": VALID_EXTRA_MD,
+        },
+    )
+    b_nested = sp.validate_skill_source_dir(root_nested, "team-style", "v1")
+    b_flat = sp.validate_skill_source_dir(root_flat, "team-style", "v1")
+    assert b_nested.content_sha256 == expected_manual == b_flat.content_sha256
+
+    # Single-byte edit in SKILL.md, single-byte edit in companion file, filename rename, and boundary shift all change digest
+    variants = [
+        {
+            "skills/team-style/v1/team-style/SKILL.md": VALID_SKILL_MD[:-2] + b"?\n",
+            "skills/team-style/v1/team-style/refs/checklist.md": VALID_EXTRA_MD,
+        },
+        {
+            "skills/team-style/v1/team-style/SKILL.md": VALID_SKILL_MD,
+            "skills/team-style/v1/team-style/refs/checklist.md": VALID_EXTRA_MD[:-2] + b"?\n",
+        },
+        {
+            "skills/team-style/v1/team-style/SKILL.md": VALID_SKILL_MD,
+            "skills/team-style/v1/team-style/refs/checklist2.md": VALID_EXTRA_MD,
+        },
+    ]
+    seen_digests = {expected_manual}
+    for idx, var_files in enumerate(variants):
+        vroot = _make_kit_tree(tmp_path / f"var_{idx}", skill_fqns=[fqn], files=var_files)
+        vbundle = sp.validate_skill_source_dir(vroot, "team-style", "v1")
+        assert vbundle.content_sha256 not in seen_digests
+        seen_digests.add(vbundle.content_sha256)
+
+        # Both changes.report() and publish_skills record/show the exact digest
+        new_tree = {
+            **base_tree,
+            f"config/{ENV}/coding-agent-config.json": ("100644", cfg_bytes),
+            **{p: ("100644", d) for p, d in var_files.items()},
+        }
+        report_lines = changes.report(base_tree, new_tree, ENV, kit_yaml=({"catalog": "c"}, {"catalog": "c"}))
+        assert any(f"publish skills.{fqn}" in ln and f"sha256:{vbundle.content_sha256}" in ln for ln in report_lines), report_lines
+
+        reg = FakeSkillRegistry()
+        client = SimpleNamespace()
+        reg.attach(client)
+        approved = _approved_envelope(kit_changes, [(f"skills.{fqn}", "create")])
+        pub_digests: dict[str, str] = {}
+        published, _ = sp.publish_skills(client, vroot, ENV, "c", approved_envelope=approved, digests_out=pub_digests)
+        assert published == [fqn]
+        assert pub_digests == {fqn: vbundle.content_sha256}
+        assert sp.format_published_skill(fqn, pub_digests[fqn]) == f"published skills.{fqn} (sha256:{vbundle.content_sha256})"
+        assert f"sha256:{vbundle.content_sha256}" in reg.skills[f"skills/{fqn}"].comment
+
+    # Boundary-shift check: moving 1 byte across adjacent files changes digest
+    d1 = changes.skill_content_sha256([("a.md", b"xy\n"), ("b.md", b"z\n")])
+    d2 = changes.skill_content_sha256([("a.md", b"x\n"), ("b.md", b"yz\n")])
+    assert d1 != d2
+
+
+@pytest.mark.parametrize(
+    ("name_label", "char", "expected_escape"),
+    [
+        ("ZWJ", "\u200d", "<U+200D>"),
+        ("ZWNJ", "\u200c", "<U+200C>"),
+        ("LRM", "\u200e", "<U+200E>"),
+        ("RLM", "\u200f", "<U+200F>"),
+        ("ZWSP", "\u200b", "<U+200B>"),
+        ("WJ", "\u2060", "<U+2060>"),
+        ("SHY", "\u00ad", "<U+00AD>"),
+    ],
+)
+def test_all_seven_allowed_invisible_chars_accepted_and_shown_escaped_in_approval_text(
+    kit_changes, sp, tools, tmp_path, capsys, name_label, char, expected_escape
+):
+    """Co-Owner 13:53Z #2: 'allowed but visible' — each of the 7 allowed invisible characters
+    (ZWJ U+200D, ZWNJ U+200C, LRM U+200E, RLM U+200F, ZWSP U+200B, WJ U+2060, SHY U+00AD) is accepted by skill
+    validation AND rendered escaped as <U+XXXX> in the approval text / change report with zero raw invisible chars."""
+    kit = kit_changes
+    changes = kit["changes"]
+    fqn = "c.cap_skills_stable.team-style-v1"
+    skill_md = (
+        "---\n"
+        "name: team-style\n"
+        "description: ok\n"
+        "---\n\n"
+        f"# Team style ({name_label})\n\n"
+        f"Example token a{char}b in skill instructions.\n"
+    ).encode("utf-8")
+
+    root = _make_kit_tree(
+        tmp_path / f"inv_{name_label}",
+        skill_fqns=[fqn],
+        files={"skills/team-style/v1/team-style/SKILL.md": skill_md},
+    )
+    bundle = sp.validate_skill_source_dir(root, "team-style", "v1")
+    assert bundle.total_bytes == len(skill_md)
+
+    # Verify through cap-deploy --mode plan --change (the exact approval diff surface read by bootstrap.py & Command Center)
+    cfg_dir = applied(tmp_path / f"cfg_{name_label}")
+    chg_folder = draft(kit, f"chg-inv-{name_label.lower()}")
+    cfg_bytes = (json.dumps({"skills": {"names": [fqn]}}, indent=2) + "\n").encode("utf-8")
+    change_set(
+        kit,
+        chg_folder,
+        cfg_dir,
+        {
+            f"config/{ENV}/coding-agent-config.json": cfg_bytes,
+            "skills/team-style/v1/team-style/SKILL.md": skill_md,
+        },
+    )
+    ws_plan = Workspace(files={RECORD_AT: record(kit, environment=ENV, status="finished")})
+    plan_client = Client(workspace=ws_plan)
+    reg = FakeSkillRegistry()
+    reg.attach(plan_client)
+    plan_show = {
+        "resource_changes": [{"address": "restful_resource.coding_agent_config", "change": {"actions": ["update"]}}],
+        "planned_values": {"outputs": {"catalog_users": {"sensitive": False, "value": []}}},
+    }
+    wdir = tmp_path / f"w_inv_{name_label}"
+    wdir.mkdir()
+    capsys.readouterr()
+    rc, _, _ = deploy_run(
+        kit,
+        tools,
+        "--env",
+        ENV,
+        "--config",
+        str(cfg_dir),
+        "--change",
+        str(chg_folder),
+        runner=Seeing(prod_values(kit["commit"]), show=plan_show),
+        client=plan_client,
+        work_root=wdir,
+    )
+    assert rc == 0
+    plan_out = capsys.readouterr().out
+    [change_step] = steps(plan_out, "change")
+    diff_lines = change_step["diff"]
+    joined = "\n".join(diff_lines)
+
+    assert char not in joined, f"raw invisible char {expected_escape} leaked unescaped into approval diff"
+    assert f"a{expected_escape}b" in joined, diff_lines
+    skill_file_lines = [ln for ln in diff_lines if ln.startswith("add skills/team-style/v1/team-style/SKILL.md")]
+    publish_lines = [ln for ln in diff_lines if ln.startswith(f"publish skills.{fqn}")]
+    assert len(skill_file_lines) == 1 and expected_escape in skill_file_lines[0] and "invisible Unicode" in skill_file_lines[0]
+    assert len(publish_lines) == 1 and expected_escape in publish_lines[0] and f"sha256:{bundle.content_sha256}" in publish_lines[0]
+    assert changes.escape_skill_invisible_text(f"x{char}y") == f"x{expected_escape}y"
+
+
+def test_sdk_files_api_list_and_download_hit_fs_skills_paths_without_rewriting():
+    """Verify databricks-sdk==0.168.0 FilesAPI.list_directory_contents and FilesAPI.download preserve /Skills/... paths."""
+    recorded: list[tuple] = []
+
+    class FakeApiClient:
+        _cfg = SimpleNamespace(workspace_id="12345")
+
+        def do(self, method, path, query=None, headers=None, data=None, response_headers=None, raw=False):
+            recorded.append((method, path, query, raw))
+            if path.startswith("/api/2.0/fs/directories/"):
+                return {
+                    "contents": [
+                        {
+                            "name": "SKILL.md",
+                            "path": "/Skills/cat/cap_skills_stable/team-style-v1/SKILL.md",
+                            "is_directory": False,
+                            "file_size": len(VALID_SKILL_MD),
+                        }
+                    ]
+                }
+            return {"contents": io.BytesIO(VALID_SKILL_MD), "content-length": str(len(VALID_SKILL_MD))}
+
+    files_api = FilesAPI(FakeApiClient())
+    entries = list(files_api.list_directory_contents("/Skills/cat/cap_skills_stable/team-style-v1"))
+    assert len(entries) == 1 and entries[0].name == "SKILL.md" and not entries[0].is_directory
+    dl = files_api.download("/Skills/cat/cap_skills_stable/team-style-v1/SKILL.md")
+    assert dl.contents.read() == VALID_SKILL_MD
+    assert recorded == [
+        ("GET", "/api/2.0/fs/directories/Skills/cat/cap_skills_stable/team-style-v1", {}, False),
+        ("GET", "/api/2.0/fs/files/Skills/cat/cap_skills_stable/team-style-v1/SKILL.md", None, True),
+    ]
+
+
+def test_skill_docs_explain_no_unpublish_and_rollback():
+    """Co-Owner 13:53Z #4: skill docs state clearly that published skill versions cannot be unpublished and how to roll back."""
+    repo = Path(__file__).resolve().parents[2]
+    for rel in ("skills/README.md", ".agents/skills/kit-admin/change.md", "docs/admin-playbook.md"):
+        text = re.sub(r"\s+", " ", (repo / rel).read_text(encoding="utf-8").lower())
+        assert "cannot be unpublished" in text, rel
+        assert "coding-agent-config.json" in text, rel
+        assert "earlier version" in text, rel
+        assert "v<n+1>" in text, rel
 
 
 def test_fresh_install_no_data_no_skills_configured_makes_zero_uc_calls(kit_changes, sp, tools, tmp_path, monkeypatch, capsys):

@@ -13,6 +13,10 @@ Verified `databricks-sdk==0.168.0` API surface:
   `PUT /api/2.0/fs/files{_escape_multi_segment_path_parameter(file_path)}?overwrite=true`, where
   `_escape_multi_segment_path_parameter` is `urllib.parse.quote(param)`, preserving `/` path segments without
   rewriting `/Skills/...`).
+- `client.files.list_directory_contents(f"/Skills/{catalog}/{schema}/{skill_id}") -> Iterator[DirectoryEntry]` and
+  `client.files.download(f"/Skills/{catalog}/{schema}/{skill_id}/{rel_path}") -> DownloadResponse`
+  (`GET /api/2.0/fs/directories/...` and `GET /api/2.0/fs/files/...`, used to verify that an already-finalized
+  Unity Catalog skill matches on-disk content byte-for-byte before idempotently skipping).
 - `client.ai_gateway.finalize_skill(name=f"skills/{catalog}.{schema}.{skill_id}") -> Skill`
   (`POST /api/2.1/unity-catalog/skills/{catalog}.{schema}.{skill_id}/finalize`).
 - `client.ai_gateway.delete_skill(name=f"skills/{catalog}.{schema}.{skill_id}", etag=etag)`
@@ -48,6 +52,11 @@ MAX_SKILL_DESCRIPTION_CHARS = 512
 ENVELOPE_STAGE = "terraform"
 ENVELOPE_PREFIX = "skills."
 
+ALLOWED_SKILL_INVISIBLE_CHARS = changes.ALLOWED_SKILL_INVISIBLE_CHARS
+escape_skill_invisible_text = changes.escape_skill_invisible_text
+skill_content_sha256 = changes.skill_content_sha256
+_COMMENT_SHA256_RE = re.compile(r"\bsha256:([0-9a-f]{64})\b")
+
 
 class SkillPublishError(ValueError):
     """A skill validation, envelope, state, or Unity Catalog publish refusal with a plain reason."""
@@ -61,6 +70,7 @@ class ValidatedSkillBundle:
     files: tuple[tuple[str, bytes], ...]  # sorted (rel_path, raw_bytes), with "SKILL.md" at bundle root
     total_bytes: int
     description: str
+    content_sha256: str = ""
 
 
 @dataclass(frozen=True)
@@ -70,6 +80,15 @@ class PlannedSkillPublish:
     schema: str
     skill_id: str  # "<name>-v<N>"
     bundle: ValidatedSkillBundle
+
+    @property
+    def content_sha256(self) -> str:
+        return self.bundle.content_sha256
+
+
+def format_published_skill(fqn: str, content_sha256: str) -> str:
+    """Human-readable publish summary line naming the skill FQN and its deterministic SHA-256 content digest."""
+    return f"published {envelope_key(fqn)} (sha256:{content_sha256})"
 
 
 def envelope_key(fqn: str) -> str:
@@ -527,13 +546,15 @@ def _build_validated_bundle(
             description = fm["description"]
         validated_files.append((rel_path, data))
 
+    files_tuple = tuple(validated_files)
     return ValidatedSkillBundle(
         name=name,
         version=version_tag,
         source_dir=f"skills/{name}/{version_tag}/",
-        files=tuple(validated_files),
+        files=files_tuple,
         total_bytes=total_bytes,
         description=description,
+        content_sha256=skill_content_sha256(files_tuple),
     )
 
 
@@ -669,7 +690,118 @@ def _refuse_preexisting_unfinalized(fqn: str) -> None:
     )
 
 
-def plan_skills(client, kit_root: Path, env: str, expected_catalog: str) -> tuple[list[PlannedSkillPublish], list[str]]:
+def _read_published_skill_files(
+    client, fqn: str, catalog: str, schema: str, skill_id: str
+) -> tuple[tuple[str, bytes], ...] | None:
+    """Read sorted `(rel_path, raw_bytes)` from `/Skills/{catalog}/{schema}/{skill_id}` via `client.files`.
+    Returns `None` if the remote tree is missing or exceeds skill count/size/depth limits."""
+    root_path = f"/Skills/{catalog}/{schema}/{skill_id}"
+    collected: list[tuple[str, bytes]] = []
+    total_bytes = 0
+
+    def _walk_remote(rel_dir: str, depth: int) -> bool:
+        nonlocal total_bytes
+        if depth > MAX_SKILL_PATH_DEPTH + 1:
+            return False
+        dir_path = f"{root_path}/{rel_dir}" if rel_dir else root_path
+        try:
+            entries = list(client.files.list_directory_contents(dir_path))
+        except Exception as exc:
+            if _is_default_storage_501(exc):
+                raise SkillPublishError(_gap41_message(fqn, catalog, "reading published files of")) from None
+            if _is_not_found(exc) and not rel_dir:
+                return False
+            raise SkillPublishError(
+                f"Unity Catalog skill files under {dir_path} can't be listed ({type(exc).__name__})"
+            ) from None
+        for entry in sorted(entries, key=lambda e: (getattr(e, "name", None) or getattr(e, "path", None) or "")):
+            raw_name = getattr(entry, "name", None)
+            if not raw_name:
+                raw_path = (getattr(entry, "path", None) or "").rstrip("/")
+                raw_name = raw_path.rsplit("/", 1)[-1]
+            if not raw_name:
+                return False
+            child_rel = f"{rel_dir}/{raw_name}" if rel_dir else raw_name
+            if getattr(entry, "is_directory", False):
+                if not _walk_remote(child_rel, depth + 1):
+                    return False
+                continue
+            if len(collected) >= MAX_SKILL_FILES:
+                return False
+            fsize = getattr(entry, "file_size", None)
+            if isinstance(fsize, int) and fsize > MAX_SKILL_FILE_BYTES:
+                return False
+            file_path = f"{root_path}/{child_rel}"
+            try:
+                dl = client.files.download(file_path)
+                stream = getattr(dl, "contents", None)
+                if stream is None:
+                    return False
+                try:
+                    data = stream.read(MAX_SKILL_FILE_BYTES + 1)
+                finally:
+                    close_fn = getattr(stream, "close", None)
+                    if callable(close_fn):
+                        close_fn()
+            except Exception as exc:
+                if _is_default_storage_501(exc):
+                    raise SkillPublishError(_gap41_message(fqn, catalog, "downloading published files of")) from None
+                if _is_not_found(exc):
+                    return False
+                raise SkillPublishError(
+                    f"Unity Catalog skill file {file_path} can't be read ({type(exc).__name__})"
+                ) from None
+            if len(data) > MAX_SKILL_FILE_BYTES:
+                return False
+            total_bytes += len(data)
+            if total_bytes > MAX_SKILL_TOTAL_BYTES:
+                return False
+            collected.append((child_rel, data))
+        return True
+
+    if not _walk_remote("", 1):
+        return None
+    return tuple(sorted(collected, key=lambda item: item[0]))
+
+
+def _verify_finalized_skill_matches_bundle(
+    client,
+    existing,
+    fqn: str,
+    catalog: str,
+    schema: str,
+    skill_id: str,
+    bundle: ValidatedSkillBundle,
+) -> None:
+    """Verify an already-finalized UC skill matches on-disk `bundle` byte-for-byte; refuse with 'publish a new version' if not."""
+    published_files = _read_published_skill_files(client, fqn, catalog, schema, skill_id)
+    published_sha = skill_content_sha256(published_files) if published_files is not None else None
+    comment_text = getattr(existing, "comment", None) or ""
+    comment_match = _COMMENT_SHA256_RE.search(comment_text) if isinstance(comment_text, str) else None
+    comment_sha = comment_match.group(1) if comment_match else None
+    if (
+        published_files is None
+        or published_files != bundle.files
+        or published_sha != bundle.content_sha256
+        or (comment_sha is not None and comment_sha != bundle.content_sha256)
+    ):
+        shown_pub = published_sha or comment_sha or "missing"
+        raise SkillPublishError(
+            f"Unity Catalog skill skills/{fqn} is already finalized with different content "
+            f"(published sha256:{shown_pub}, on-disk {bundle.source_dir} sha256:{bundle.content_sha256}); "
+            f"published skill versions cannot be overwritten or unpublished — "
+            f"publish a new version (copy {bundle.source_dir} to the next v<N+1> folder and update coding-agent-config.json)"
+        )
+
+
+def plan_skills(
+    client,
+    kit_root: Path,
+    env: str,
+    expected_catalog: str,
+    *,
+    digests_out: dict[str, str] | None = None,
+) -> tuple[list[PlannedSkillPublish], list[str]]:
     """Inspect `<kit_root>/config/<env>/coding-agent-config.json` `skills.names`, re-validate every referenced
     `skills/<name>/v<N>/` folder on disk, and query live UC via `get_skill`.
     Returns `(to_publish, already_published_fqns)`."""
@@ -683,9 +815,12 @@ def plan_skills(client, kit_root: Path, env: str, expected_catalog: str) -> tupl
     to_publish: list[PlannedSkillPublish] = []
     already_published: list[str] = []
     for fqn, cat, schema, skill_id, bundle in validated:
+        if digests_out is not None:
+            digests_out[fqn] = bundle.content_sha256
         existing = _get_existing_skill(client, fqn, cat)
         if existing is not None:
             if getattr(existing, "finalize_time", None) is not None:
+                _verify_finalized_skill_matches_bundle(client, existing, fqn, cat, schema, skill_id, bundle)
                 already_published.append(fqn)
                 continue
             _refuse_preexisting_unfinalized(fqn)
@@ -700,6 +835,7 @@ def publish_skills(
     expected_catalog: str,
     *,
     approved_envelope: dict | None,
+    digests_out: dict[str, str] | None = None,
 ) -> tuple[list[str], list[str]]:
     """Publish unfinalized skills referenced by `coding-agent-config.json` `skills.names` to Unity Catalog.
 
@@ -708,7 +844,8 @@ def publish_skills(
        `<name>-v<N>` regex) and `<kit_root>/skills/<name>/v<N>/` (no symlinks, no `..`, UTF-8 text without NUL/BOM/CR,
        size limits, and plain-YAML `SKILL.md` frontmatter).
     2. Live `get_skill` check:
-       - finalized (`finalize_time` set): idempotent skip (never delete or recreate);
+       - finalized (`finalize_time` set): verify published `/Skills/...` content matches on-disk `bundle.content_sha256`
+         byte-for-byte; idempotently skip if identical, or refuse with `"publish a new version"` if modified;
        - unfinalized (`finalize_time` unset): refuse without deleting a shell this run did not create;
        - missing (404 / `NotFound` / `ResourceDoesNotExist`): require `("skills.<fqn>", "create")` in
          `approved_envelope` (`terraform` stage), then `create_skill` -> `files.upload` -> `finalize_skill`,
@@ -732,9 +869,12 @@ def publish_skills(
     published: list[str] = []
     already_published: list[str] = []
     for fqn, cat, schema, skill_id, bundle in validated:
+        if digests_out is not None:
+            digests_out[fqn] = bundle.content_sha256
         existing = _get_existing_skill(client, fqn, cat)
         if existing is not None:
             if getattr(existing, "finalize_time", None) is not None:
+                _verify_finalized_skill_matches_bundle(client, existing, fqn, cat, schema, skill_id, bundle)
                 already_published.append(fqn)
                 continue
             _refuse_preexisting_unfinalized(fqn)
@@ -751,7 +891,9 @@ def publish_skills(
         etag: str | None = None
         try:
             created = client.ai_gateway.create_skill(
-                skill=Skill(comment=f"Published by cap-deploy ({env}) from {bundle.source_dir}"),
+                skill=Skill(
+                    comment=f"Published by cap-deploy ({env}) from {bundle.source_dir} (sha256:{bundle.content_sha256})"
+                ),
                 parent=f"schemas/{cat}.{schema}",
                 skill_id=skill_id,
             )
