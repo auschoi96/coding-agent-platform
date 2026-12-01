@@ -1,28 +1,95 @@
-import type { ReactNode } from 'react';
+import { act, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { MemoryRouter } from 'react-router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { PendingDraftProposal } from '../../../shared/assistant-types';
-import { KIT_YAML_COMMENTS_DROP_NOTICE } from '../../../shared/assistant-types';
+import {
+  KIT_YAML_COMMENTS_DROP_NOTICE,
+  OFFER_SYSTEM_AI_ACK_LABEL,
+  OFFER_SYSTEM_AI_WARNINGS,
+} from '../../../shared/assistant-types';
 import { FIRST_TIMER_STARTER_PROMPTS, OPERATIONAL_STARTER_PROMPTS } from '../../../shared/tour-content';
-import { escapeInvisibleChars, formatDiffValue } from '../lib/assistant';
+import { confirmAssistantDraft, escapeInvisibleChars, formatDiffValue } from '../lib/assistant';
+import { installTestDom, mountReact } from '../lib/test-dom';
+
+interface CapturedButton {
+  disabled: boolean;
+  variant?: string;
+  onClick?: () => void;
+  label: string;
+}
+
+interface CapturedCheckbox {
+  checked: boolean;
+  ariaLabel?: string;
+  onCheckedChange?: (checked: boolean | 'indeterminate') => void;
+}
+
+const uiCapture: {
+  buttons: CapturedButton[];
+  checkboxes: CapturedCheckbox[];
+} = {
+  buttons: [],
+  checkboxes: [],
+};
+
+function resetUiCapture(): void {
+  uiCapture.buttons.length = 0;
+  uiCapture.checkboxes.length = 0;
+}
+
+function nodeText(node: ReactNode): string {
+  if (typeof node === 'string' || typeof node === 'number') return String(node);
+  if (Array.isArray(node)) return node.map(nodeText).join('');
+  return '';
+}
 
 vi.mock('@databricks/appkit-ui/react', () => {
-  const passthrough = (tag: 'div' | 'span' | 'button' | 'textarea' | 'hr') => {
+  const passthrough = (tag: 'div' | 'span' | 'button' | 'textarea' | 'hr' | 'checkbox') => {
     function MockUi({
       children,
       variant,
       value,
+      disabled,
+      checked,
+      onClick,
+      onCheckedChange,
+      ...rest
     }: {
       children?: ReactNode;
       variant?: string;
       value?: string;
+      disabled?: boolean;
+      checked?: boolean;
+      onClick?: () => void;
+      onCheckedChange?: (checked: boolean | 'indeterminate') => void;
       [k: string]: unknown;
     }) {
       const attrs = variant ? { 'data-variant': variant } : {};
       if (tag === 'hr') return <hr {...attrs} />;
       if (tag === 'textarea') return <textarea readOnly value={typeof value === 'string' ? value : ''} />;
-      if (tag === 'button') return <button type="button">{children}</button>;
+      if (tag === 'checkbox') {
+        const ariaLabel = typeof rest['aria-label'] === 'string' ? rest['aria-label'] : undefined;
+        uiCapture.checkboxes.push({
+          checked: Boolean(checked),
+          ariaLabel,
+          onCheckedChange,
+        });
+        return <input type="checkbox" readOnly checked={Boolean(checked)} aria-label={ariaLabel} />;
+      }
+      if (tag === 'button') {
+        uiCapture.buttons.push({
+          disabled: Boolean(disabled),
+          variant,
+          onClick,
+          label: nodeText(children),
+        });
+        return (
+          <button type="button" disabled={Boolean(disabled)} {...attrs}>
+            {children}
+          </button>
+        );
+      }
       if (tag === 'span') return <span {...attrs}>{children}</span>;
       return <div {...attrs}>{children}</div>;
     }
@@ -34,6 +101,7 @@ vi.mock('@databricks/appkit-ui/react', () => {
     AlertTitle: passthrough('div'),
     Badge: passthrough('span'),
     Button: passthrough('button'),
+    Checkbox: passthrough('checkbox'),
     Collapsible: passthrough('div'),
     CollapsibleContent: passthrough('div'),
     CollapsibleTrigger: passthrough('div'),
@@ -332,6 +400,221 @@ describe('AssistantDrawer first-timer starter prompts', () => {
     }
     for (const opPrompt of OPERATIONAL_STARTER_PROMPTS) {
       expect(html).toContain(opPrompt);
+    }
+  });
+});
+
+describe('Tier 2 offer_system_ai_model high-risk confirmation card', () => {
+  it('fresh install, no data: DraftProposalCard renders minimal empty model_services -> [system.ai.*] diff with red high-risk card, all 4 verbatim warnings, and unchecked acknowledgement disabling Confirm', () => {
+    resetUiCapture();
+    const proposal: PendingDraftProposal = {
+      proposalToken: 'tok.offer.fresh',
+      action: 'offer_system_ai_model',
+      displayAction: 'offer_system_ai_model',
+      changeId: 'offer-sysai-fresh-1',
+      summary:
+        "Offer direct model 'system.ai.databricks-claude-sonnet-4-5' on CODING_AGENT_CLAUDE_CODE in change set 'offer-sysai-fresh-1'",
+      touchesAccess: false,
+      isSafetyControl: true,
+      requiresRiskAcknowledgement: true,
+      warnings: [...OFFER_SYSTEM_AI_WARNINGS],
+      params: {
+        changeId: 'offer-sysai-fresh-1',
+        agent: 'CODING_AGENT_CLAUDE_CODE',
+        model: 'system.ai.databricks-claude-sonnet-4-5',
+      },
+      diffLines: [
+        {
+          file: 'coding-agent-config.json',
+          path: 'enabled_agents[CODING_AGENT_CLAUDE_CODE].config.models.model_services',
+          op: 'set',
+          oldValue: [],
+          newValue: ['system.ai.databricks-claude-sonnet-4-5'],
+          accessImpact: false,
+        },
+      ],
+      kitYamlHasComments: false,
+      installedDigest: 'a'.repeat(64),
+      baseRelease: 'b'.repeat(64),
+      expiresAt: '2026-12-01T10:00:00Z',
+    };
+
+    const html = renderCard(proposal)
+      .replace(/&#x27;|&#39;/g, "'")
+      .replace(/&amp;/g, '&');
+
+    expect(html).toContain('data-safety-control="true"');
+    expect(html).toContain('border-destructive');
+    expect(html).toContain('High-priority safety control');
+    expect(html).toContain('<span data-variant="destructive">offer_system_ai_model</span>');
+    expect(html).toContain("The kill switch can't stop it.");
+    expect(html).toContain('It has no kit rate limit.');
+    expect(html).toContain('Every account user with system.ai access can call it anyway.');
+    expect(html).toContain("The kit hasn't tested a direct entry in a client list.");
+    expect(html).toContain(OFFER_SYSTEM_AI_ACK_LABEL);
+
+    // Checkbox MUST render unchecked by default and Confirm & Draft MUST render disabled
+    expect(html).not.toContain('checked=""');
+    expect(uiCapture.checkboxes).toHaveLength(1);
+    expect(uiCapture.checkboxes[0]?.checked).toBe(false);
+    const confirmBtn = uiCapture.buttons.find((b) => b.label.includes('Confirm & Draft'));
+    expect(confirmBtn).toBeDefined();
+    expect(confirmBtn?.disabled).toBe(true);
+    expect(confirmBtn?.variant).toBe('destructive');
+  });
+
+  it('escapes invisible Unicode across summary, changeId, params, diffLines, and warnings on offer_system_ai_model cards', () => {
+    const htmlWithParams = renderCard({
+      proposalToken: 'tok.offer.inv',
+      action: 'offer_system_ai_model',
+      displayAction: 'offer_system_ai_model\u200B',
+      changeId: 'chg\u202E-1',
+      summary: 'Offer model\u3164summary',
+      touchesAccess: false,
+      isSafetyControl: true,
+      requiresRiskAcknowledgement: true,
+      warnings: [...OFFER_SYSTEM_AI_WARNINGS, 'Extra\uFFF9\uE000\u{E0001}warn'],
+      params: {
+        'model\u200Bkey': 'system.ai.model\u202E',
+      },
+      installedDigest: 'a'.repeat(64),
+      baseRelease: 'b'.repeat(64),
+      expiresAt: '2026-12-01T10:00:00Z',
+    })
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>');
+
+    expect(htmlWithParams).toContain('offer_system_ai_model<U+200B>');
+    expect(htmlWithParams).toContain('chg<U+202E>-1');
+    expect(htmlWithParams).toContain('Offer model<U+3164>summary');
+    expect(htmlWithParams).toContain('Extra<U+FFF9><U+E000><U+E0001>warn');
+    expect(htmlWithParams).toContain('model<U+200B>key');
+    expect(htmlWithParams).toContain('system.ai.model<U+202E>');
+  });
+
+  it('keeps Confirm & Draft disabled until checkbox is strictly checked === true, then passes { acknowledgedRisks: true } to onConfirm and POST /api/cc/assistant/confirm-draft', async () => {
+    const dom = installTestDom();
+    const prevFetch = globalThis.fetch;
+    try {
+      const proposal: PendingDraftProposal = {
+        proposalToken: 'tok.offer.interactive',
+        action: 'offer_system_ai_model',
+        displayAction: 'offer_system_ai_model',
+        changeId: 'offer-sysai-int-1',
+        summary: "Offer direct model 'system.ai.databricks-claude-sonnet-4-5'",
+        touchesAccess: false,
+        isSafetyControl: true,
+        requiresRiskAcknowledgement: true,
+        warnings: [...OFFER_SYSTEM_AI_WARNINGS],
+        params: {
+          changeId: 'offer-sysai-int-1',
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          model: 'system.ai.databricks-claude-sonnet-4-5',
+        },
+        installedDigest: 'a'.repeat(64),
+        baseRelease: 'b'.repeat(64),
+        expiresAt: '2026-12-01T10:00:00Z',
+      };
+
+      const onConfirm = vi.fn();
+      resetUiCapture();
+      const mounted = mountReact(
+        <MemoryRouter>
+          <DraftProposalCard
+            proposal={proposal}
+            state={{ status: 'idle' }}
+            onConfirm={onConfirm}
+            onRequestRepropose={vi.fn()}
+            onNavigate={vi.fn()}
+          />
+        </MemoryRouter>,
+        dom.container
+      );
+
+      // 1. Initial render: unchecked checkbox + disabled Confirm button
+      const initialCheckbox = uiCapture.checkboxes[uiCapture.checkboxes.length - 1];
+      const initialConfirm = uiCapture.buttons.filter((b) => b.label.includes('Confirm & Draft')).pop();
+      expect(initialCheckbox?.checked).toBe(false);
+      expect(initialConfirm?.disabled).toBe(true);
+
+      // Even if a caller triggers onClick directly while unchecked, onConfirm MUST NOT fire
+      act(() => {
+        initialConfirm?.onClick?.();
+      });
+      expect(onConfirm).not.toHaveBeenCalled();
+
+      // 2. Checking with strict boolean true enables Confirm & Draft
+      resetUiCapture();
+      act(() => {
+        initialCheckbox?.onCheckedChange?.(true);
+      });
+      const firstCheckedBox = uiCapture.checkboxes[uiCapture.checkboxes.length - 1];
+      const firstEnabledConfirm = uiCapture.buttons.filter((b) => b.label.includes('Confirm & Draft')).pop();
+      expect(firstCheckedBox?.checked).toBe(true);
+      expect(firstEnabledConfirm?.disabled).toBe(false);
+
+      // 3. Non-boolean truthy value ('indeterminate') flips back to unchecked (false) and disables Confirm!
+      resetUiCapture();
+      act(() => {
+        firstCheckedBox?.onCheckedChange?.('indeterminate');
+      });
+      const afterIndeterminateCheckbox = uiCapture.checkboxes[uiCapture.checkboxes.length - 1];
+      const afterIndeterminateConfirm = uiCapture.buttons.filter((b) => b.label.includes('Confirm & Draft')).pop();
+      expect(afterIndeterminateCheckbox?.checked).toBe(false);
+      expect(afterIndeterminateConfirm?.disabled).toBe(true);
+
+      // 4. Re-checking with strict boolean true enables Confirm & Draft again
+      resetUiCapture();
+      act(() => {
+        afterIndeterminateCheckbox?.onCheckedChange?.(true);
+      });
+      const checkedBox = uiCapture.checkboxes[uiCapture.checkboxes.length - 1];
+      const enabledConfirm = uiCapture.buttons.filter((b) => b.label.includes('Confirm & Draft')).pop();
+      expect(checkedBox?.checked).toBe(true);
+      expect(enabledConfirm?.disabled).toBe(false);
+
+      // 5. Clicking Confirm & Draft calls onConfirm with { acknowledgedRisks: true }
+      act(() => {
+        enabledConfirm?.onClick?.();
+      });
+      expect(onConfirm).toHaveBeenCalledTimes(1);
+      expect(onConfirm).toHaveBeenCalledWith(proposal, { acknowledgedRisks: true });
+
+      mounted.unmount();
+
+      // 5. Verify confirmAssistantDraft sends acknowledgedRisks: true over HTTP
+      const fetchCalls: Array<{ url: string; body: unknown }> = [];
+      globalThis.fetch = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        fetchCalls.push({
+          url,
+          body: typeof init?.body === 'string' ? JSON.parse(init.body) : null,
+        });
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              runId: 9901,
+              jobId: 777,
+              url: null,
+              changeId: 'offer-sysai-int-1',
+              changeUrl: '/change-sets/offer-sysai-int-1',
+              action: 'offer_system_ai_model',
+            }),
+            { status: 202, headers: { 'Content-Type': 'application/json' } }
+          )
+        );
+      }) as typeof fetch;
+
+      await confirmAssistantDraft('tok.offer.interactive', { acknowledgedRisks: true });
+      expect(fetchCalls).toEqual([
+        {
+          url: '/api/cc/assistant/confirm-draft',
+          body: { proposalToken: 'tok.offer.interactive', acknowledgedRisks: true },
+        },
+      ]);
+    } finally {
+      globalThis.fetch = prevFetch;
+      dom.cleanup();
     }
   });
 });

@@ -1189,3 +1189,258 @@ describe('Family B v5: C1 controls and NEW-only system.ai refusal parity', () =>
     ).toThrow(/U\+009B/);
   });
 });
+
+import {
+  applyOfferSystemAiModelAndDiff,
+  applySetHarnessModelsAndDiff as _applySetHarnessModelsOfferSysAiTest,
+  parseOfferSystemAiModelJson,
+  validateOfferSystemAiModelPayload,
+} from './input-edits';
+
+describe('Tier 2 offer_system_ai_model validation, diffing & refusal preservation', () => {
+  const baseSnap = {
+    kitDoc: { catalog: 'cap_cat', terraform: { extra_model_services: [] } },
+    codingAgentConfigDoc: {
+      default_agent: 'CODING_AGENT_CLAUDE_CODE',
+      enabled_agents: [
+        {
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          config: {
+            models: { model_services: ['cap_cat.cap_gateway.coding_default'] },
+            default_models: { default_model: 'cap_cat.cap_gateway.coding_default' },
+          },
+        },
+      ],
+    },
+  };
+
+  it('adds strictly one system.ai.<model> entry in models.model_services when acknowledged_risks === true (PT7)', () => {
+    const res1 = applyOfferSystemAiModelAndDiff(baseSnap, {
+      agent: 'CODING_AGENT_CLAUDE_CODE',
+      model: 'system.ai.databricks-claude-sonnet-4-5',
+      acknowledged_risks: true,
+    });
+    expect(res1.touchesAccess).toBe(false);
+    expect(res1.diffLines).toEqual([
+      {
+        file: 'coding-agent-config.json',
+        path: 'enabled_agents[CODING_AGENT_CLAUDE_CODE].config.models.model_services',
+        op: 'add_unique',
+        oldValue: ['cap_cat.cap_gateway.coding_default'],
+        newValue: ['cap_cat.cap_gateway.coding_default', 'system.ai.databricks-claude-sonnet-4-5'],
+        accessImpact: false,
+      },
+    ]);
+    // PT7: deep-compare newCodingAgentConfigDoc against oldCfg + strictly ONE entry in models.model_services
+    const expectedDoc = structuredClone(baseSnap.codingAgentConfigDoc) as {
+      enabled_agents: Array<{ agent: string; config: { models: { model_services: string[] } } }>;
+    };
+    expectedDoc.enabled_agents[0].config.models.model_services.push('system.ai.databricks-claude-sonnet-4-5');
+    expect(res1.newCodingAgentConfigDoc).toEqual(expectedDoc);
+  });
+
+  it('fresh install, no data: succeeds on minimal fresh-install config with empty agent config', () => {
+    const freshMinimalSnap = {
+      kitDoc: { catalog: 'cap_cat', terraform: {} },
+      codingAgentConfigDoc: {
+        enabled_agents: [
+          {
+            agent: 'CODING_AGENT_CLAUDE_CODE',
+            config: {},
+          },
+        ],
+      },
+    };
+    const res = applyOfferSystemAiModelAndDiff(freshMinimalSnap, {
+      agent: 'CODING_AGENT_CLAUDE_CODE',
+      model: 'system.ai.databricks-claude-sonnet-4-5',
+      acknowledged_risks: true,
+    });
+    expect(res.diffLines).toHaveLength(1);
+    expect(res.diffLines[0].newValue).toEqual(['system.ai.databricks-claude-sonnet-4-5']);
+  });
+
+  it('post-offer lifecycle: MCP kill/add, harness setting, Codex models, and promoting offered model work; second system.ai refused', () => {
+    const multiAgentSnap = {
+      kitDoc: { catalog: 'cap_cat', terraform: { extra_model_services: [] } },
+      codingAgentConfigDoc: {
+        default_agent: 'CODING_AGENT_CLAUDE_CODE',
+        enabled_agents: [
+          {
+            agent: 'CODING_AGENT_CLAUDE_CODE',
+            config: {
+              models: { model_services: ['cap_cat.cap_gateway.coding_default'] },
+              default_models: { default_model: 'cap_cat.cap_gateway.coding_default' },
+            },
+          },
+          {
+            agent: 'CODING_AGENT_CODEX',
+            config: {
+              models: { model_services: ['cap_cat.cap_gateway.coding_codex'] },
+              default_models: { default_model: 'cap_cat.cap_gateway.coding_codex' },
+            },
+          },
+        ],
+        mcp_servers: { names: ['system.ai.genie_one_mcp'] },
+      },
+    };
+    const offered = applyOfferSystemAiModelAndDiff(multiAgentSnap, {
+      agent: 'CODING_AGENT_CLAUDE_CODE',
+      model: 'system.ai.databricks-claude-sonnet-4-5',
+      acknowledged_risks: true,
+    });
+    const postSnap = {
+      installedDigest: 'a'.repeat(64),
+      baseRelease: 'b'.repeat(64),
+      kitDoc: multiAgentSnap.kitDoc,
+      kitYamlRaw: 'catalog: cap_cat\n',
+      killSwitchDoc: { disabled_services: [] },
+      killSwitchRaw: '{"disabled_services":[]}\n',
+      codingAgentConfigDoc: offered.newCodingAgentConfigDoc,
+      codingAgentConfigRaw: '{}',
+    };
+    expect(
+      _applyCacDiff32(postSnap, [{ op: 'remove_mcp_server', name: 'system.ai.genie_one_mcp' }]).diffLines.length
+    ).toBeGreaterThan(0);
+    expect(
+      _applyCacDiff32(postSnap, [{ op: 'add_mcp_server', name: 'cap_cat.cap_mcp.docs' }]).diffLines.length
+    ).toBeGreaterThan(0);
+    expect(
+      _applyCacDiff32(postSnap, [
+        { op: 'set_harness_setting', agent: 'CODING_AGENT_CLAUDE_CODE', key: 'tracing', value: { enabled: true } },
+      ]).diffLines.length
+    ).toBeGreaterThan(0);
+    expect(
+      _applySetHarnessModelsOfferSysAiTest(postSnap, {
+        agent: 'CODING_AGENT_CODEX',
+        model_services: ['cap_cat.cap_gateway.coding_codex', 'cap_cat.cap_gateway.coding_fast'],
+        default_models: { default_model: 'cap_cat.cap_gateway.coding_codex' },
+      }).diffLines.length
+    ).toBeGreaterThan(0);
+    expect(
+      _applySetHarnessModelsOfferSysAiTest(postSnap, {
+        agent: 'CODING_AGENT_CLAUDE_CODE',
+        model_services: ['cap_cat.cap_gateway.coding_default', 'system.ai.databricks-claude-sonnet-4-5'],
+        default_models: { default_model: 'system.ai.databricks-claude-sonnet-4-5' },
+      }).diffLines.length
+    ).toBeGreaterThan(0);
+    expect(() =>
+      _applySetHarnessModelsOfferSysAiTest(postSnap, {
+        agent: 'CODING_AGENT_CLAUDE_CODE',
+        model_services: [
+          'cap_cat.cap_gateway.coding_default',
+          'system.ai.databricks-claude-sonnet-4-5',
+          'system.ai.databricks-claude-opus-4-6',
+        ],
+      })
+    ).toThrow(/org model service/);
+  });
+
+  it('verifies all 4 OFFER_SYSTEM_AI_WARNINGS match .agents/skills/kit-admin/change.md', async () => {
+    const { OFFER_SYSTEM_AI_WARNINGS } = await import('../shared/assistant-types');
+    const changeMdPath = _resolveFixturePath(process.cwd(), '../../../.agents/skills/kit-admin/change.md');
+    const normMd = _readFixtureSync(changeMdPath, 'utf8').replace(/`/g, '').toLowerCase().replace(/\s+/g, ' ');
+    expect(OFFER_SYSTEM_AI_WARNINGS).toHaveLength(4);
+    for (const w of OFFER_SYSTEM_AI_WARNINGS) {
+      expect(normMd).toContain(w.replace(/\.$/, '').toLowerCase());
+    }
+  });
+
+  it('enforces strict boolean acknowledged_risks === true, strict regex, invisible Unicode, cap_assistant, and disabled agent', () => {
+    for (const badAck of [false, undefined, 'true', 'True', 'yes', 1, 0, null, {}, []]) {
+      expect(() =>
+        validateOfferSystemAiModelPayload({
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          model: 'system.ai.databricks-claude-sonnet-4-5',
+          acknowledged_risks: badAck,
+        })
+      ).toThrow(/acknowledged_risks/);
+    }
+    expect(() =>
+      parseOfferSystemAiModelJson(
+        JSON.stringify({
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          model: 'system.ai.databricks-claude-sonnet-4-5',
+          acknowledged_risks: 'true',
+        })
+      )
+    ).toThrow(/acknowledged_risks/);
+
+    for (const badSad of [true, false, 'true']) {
+      expect(() =>
+        validateOfferSystemAiModelPayload({
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          model: 'system.ai.databricks-claude-sonnet-4-5',
+          set_as_default: badSad,
+          acknowledged_risks: true,
+        })
+      ).toThrow(/unknown keys: set_as_default/);
+    }
+
+    const ok128 = `system.ai.${'a'.repeat(128)}`;
+    expect(
+      validateOfferSystemAiModelPayload({
+        agent: 'CODING_AGENT_CLAUDE_CODE',
+        model: ok128,
+        acknowledged_risks: true,
+      }).payload.model
+    ).toBe(ok128);
+
+    for (const badModel of [
+      'cap_cat.cap_gateway.coding_default',
+      'databricks-claude-sonnet-4-5',
+      'system.ai.',
+      'system.ai.-claude',
+      'system.ai._claude',
+      'system.ai..claude',
+      'system.ai.claude..sonnet',
+      'system.ai.claude/sonnet',
+      'system.ai.claude\\sonnet',
+      'system.ai.cap_assistant',
+      'system.ai.claude\n',
+      'system.ai.claude\u200B',
+      'system.ai.claude\u202E',
+      'system.ai.claude\uFFF9',
+      'system.ai.claude\uE000',
+      'system.ai.claude\u{E0001}',
+      `system.ai.${'a'.repeat(129)}`,
+    ]) {
+      expect(
+        () =>
+          validateOfferSystemAiModelPayload({
+            agent: 'CODING_AGENT_CLAUDE_CODE',
+            model: badModel,
+            acknowledged_risks: true,
+          }),
+        `expected ${JSON.stringify(badModel)} to be refused`
+      ).toThrow();
+    }
+
+    // Disabled agent refused
+    expect(() =>
+      applyOfferSystemAiModelAndDiff(baseSnap, {
+        agent: 'CODING_AGENT_CODEX',
+        model: 'system.ai.databricks-gpt-5-2',
+        acknowledged_risks: true,
+      })
+    ).toThrow(/not enabled/);
+
+    // set_harness_models and edit_coding_agent_config STILL refuse system.ai.*
+    expect(() =>
+      _applySetHarnessModelsOfferSysAiTest(baseSnap, {
+        agent: 'CODING_AGENT_CLAUDE_CODE',
+        model_services: ['cap_cat.cap_gateway.coding_default', 'system.ai.databricks-claude-sonnet-4-5'],
+      })
+    ).toThrow(/org model service/);
+
+    expect(() =>
+      _applyCacDiff32(baseSnap, [
+        {
+          op: 'set_harness_models',
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          model_services: ['cap_cat.cap_gateway.coding_default', 'system.ai.databricks-claude-sonnet-4-5'],
+        },
+      ])
+    ).toThrow(/must be an org service/);
+  });
+});

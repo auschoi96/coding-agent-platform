@@ -149,6 +149,7 @@ export const DEFAULT_MODEL_KEYS_BY_AGENT: Record<string, ReadonlySet<string>> = 
 };
 
 export const SYSTEM_AI_MODEL_RE = /^system\.ai\.[A-Za-z0-9_.-]+$/;
+export const OFFER_SYSTEM_AI_MODEL_RE = /^system\.ai\.[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 export const MCP_SERVER_FQN_RE = /^[A-Za-z0-9_]+\.[A-Za-z0-9_]+\.[A-Za-z0-9_-]+$/;
 export const SKILL_FQN_RE = /^[A-Za-z0-9_]+\.[A-Za-z0-9_]+\.([a-z0-9][a-z0-9-]*)-v([1-9][0-9]*)$/;
 export const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
@@ -292,6 +293,20 @@ export interface EvaluatedEditInputs {
 
 export interface EvaluatedSetHarnessModels {
   payload: SetHarnessModelsPayload;
+  editsJson: string;
+  diffLines: InputEditDiffLine[];
+  touchesAccess: boolean;
+  newCodingAgentConfigDoc: Record<string, unknown>;
+}
+
+export interface OfferSystemAiModelPayload {
+  agent: string;
+  model: string;
+  acknowledged_risks: true;
+}
+
+export interface EvaluatedOfferSystemAiModel {
+  payload: OfferSystemAiModelPayload;
   editsJson: string;
   diffLines: InputEditDiffLine[];
   touchesAccess: boolean;
@@ -2240,13 +2255,25 @@ export function applySetHarnessModelsAndDiff(
           )
         : {};
 
+  const allowedSystemAi = collectDirectSystemAiEntries(snapshot.codingAgentConfigDoc);
   const expectedPrefix = `${catalog}.cap_gateway.`;
-  const modelsToCheck: Array<[string, string]> = [
-    ...newModelServices.map((m, idx): [string, string] => [`model_services[${idx}]`, m]),
-    ...Object.entries(effectiveDefaultModels).map(([k, v]): [string, string] => [`default_models.${k}`, v]),
+  const modelsToCheck: Array<[string, string, boolean]> = [
+    ...newModelServices.map((m, idx): [string, string, boolean] => [
+      `model_services[${idx}]`,
+      m,
+      m.startsWith('system.ai.') && allowedSystemAi.has(`agent:${payload.agent}:model_services|${m.trim()}`),
+    ]),
+    ...Object.entries(effectiveDefaultModels).map(([k, v]): [string, string, boolean] => [
+      `default_models.${k}`,
+      v,
+      v.startsWith('system.ai.') &&
+        (allowedSystemAi.has(`agent:${payload.agent}:default_models:${k}|${v.trim()}`) ||
+          allowedSystemAi.has(`agent:${payload.agent}:model_services|${v.trim()}`)),
+    ]),
   ];
-  for (const [whereLabel, model] of modelsToCheck) {
+  for (const [whereLabel, model, allowExistingSysAi] of modelsToCheck) {
     checkNotCapAssistant(model, whereLabel);
+    if (allowExistingSysAi) continue;
     if (!model.includes('.cap_gateway.')) {
       throw new InputEditError(
         `${whereLabel}: ${JSON.stringify(model)} must be an org model service '${catalog}.cap_gateway.<service>'`
@@ -3372,6 +3399,176 @@ export function applyEditCodingAgentConfigAndDiff(
 
   return {
     ops,
+    editsJson,
+    diffLines,
+    touchesAccess: false,
+    newCodingAgentConfigDoc: newCfg,
+  };
+}
+
+// ---- offer_system_ai_model validation, application & diff (matching draft_change.py) ----
+
+function hasOfferModelPathMeta(value: string): boolean {
+  return value === '.' || value === '..' || value.includes('..') || value.includes('/') || value.includes('\\');
+}
+
+export function validateOfferSystemAiModelPayload(raw: unknown): {
+  payload: OfferSystemAiModelPayload;
+  editsJson: string;
+} {
+  if (!isPlainObject(raw)) {
+    throw new InputEditError('edits_json for offer_system_ai_model must be a JSON object');
+  }
+  const presentKeys = Object.keys(raw).filter((k) => raw[k] !== undefined);
+  const allowed = new Set(['agent', 'model', 'acknowledged_risks']);
+  const extra = presentKeys.filter((k) => !allowed.has(k)).sort();
+  if (extra.length > 0) {
+    throw new InputEditError(`edits_json for offer_system_ai_model has unknown keys: ${extra.join(', ')}`);
+  }
+  for (const req of ['agent', 'model', 'acknowledged_risks']) {
+    if (!presentKeys.includes(req)) {
+      throw new InputEditError(`edits_json for offer_system_ai_model is missing required key ${JSON.stringify(req)}`);
+    }
+  }
+
+  if (raw.acknowledged_risks !== true) {
+    throw new InputEditError(
+      'offer_system_ai_model requires acknowledged_risks === true (strict boolean true; default is no)'
+    );
+  }
+
+  const agent = raw.agent;
+  if (
+    typeof agent !== 'string' ||
+    hasControlChars(agent) ||
+    !AGENT_NAME_RE.test(agent) ||
+    !ALLOWED_CODING_AGENTS.has(agent)
+  ) {
+    throw new InputEditError(
+      `invalid agent ${JSON.stringify(agent)}: expected one of ${[...ALLOWED_CODING_AGENTS].sort().join(', ')}`
+    );
+  }
+
+  const model = raw.model;
+  if (typeof model !== 'string') {
+    throw new InputEditError(`invalid model: expected string, got ${typeTag(model)}`);
+  }
+  const badChar = findForbiddenUnicodeChar(model);
+  if (badChar) {
+    throw new InputEditError(
+      `invalid model ${JSON.stringify(model)}: contains forbidden control or invisible character (${badChar})`
+    );
+  }
+  if (hasOfferModelPathMeta(model)) {
+    throw new InputEditError(
+      `invalid model ${JSON.stringify(model)}: path metacharacters ('.', '..', '/', '\\') are forbidden`
+    );
+  }
+  checkNotCapAssistant(model, 'edits_json.model');
+  if (!OFFER_SYSTEM_AI_MODEL_RE.test(model)) {
+    throw new InputEditError(`invalid model ${JSON.stringify(model)}: expected ${OFFER_SYSTEM_AI_MODEL_RE.source}`);
+  }
+
+  const payload: OfferSystemAiModelPayload = {
+    agent,
+    model,
+    acknowledged_risks: true,
+  };
+  const editsJson = JSON.stringify(payload);
+  checkEditsJsonSize(editsJson);
+  return { payload, editsJson };
+}
+
+export function parseOfferSystemAiModelJson(editsJson: string): {
+  payload: OfferSystemAiModelPayload;
+  editsJson: string;
+} {
+  checkEditsJsonSize(editsJson);
+  const parsed = parseJsonStrict(editsJson, 'edits_json');
+  return validateOfferSystemAiModelPayload(parsed);
+}
+
+export function applyOfferSystemAiModelAndDiff(
+  snapshot: Pick<InstalledInputsSnapshot, 'kitDoc' | 'codingAgentConfigDoc'>,
+  rawPayload: unknown
+): EvaluatedOfferSystemAiModel {
+  const { payload, editsJson } = validateOfferSystemAiModelPayload(rawPayload);
+
+  if (!snapshot.codingAgentConfigDoc) {
+    throw new InputEditError('installed inputs missing coding-agent-config.json', 409);
+  }
+  const catalog = snapshot.kitDoc.catalog;
+  if (typeof catalog !== 'string' || !catalog.trim()) {
+    throw new InputEditError('installed kit.yaml is missing a valid catalog', 409);
+  }
+  const tf = isPlainObject(snapshot.kitDoc.terraform) ? snapshot.kitDoc.terraform : {};
+  const extraServices = Array.isArray(tf.extra_model_services)
+    ? tf.extra_model_services.filter((x): x is string => typeof x === 'string')
+    : [];
+  const grantedServices = new Set([...KIT_DEFAULT_MODEL_SERVICES, ...extraServices]);
+
+  const oldCfg = snapshot.codingAgentConfigDoc;
+  const newCfg = deepCloneJson(oldCfg);
+
+  const idx = findEnabledAgentIdx(newCfg, payload.agent);
+  if (idx === null) {
+    throw new InputEditError(`agent ${JSON.stringify(payload.agent)} is not enabled in coding-agent-config.json`);
+  }
+
+  const agentEntry = (newCfg.enabled_agents as Record<string, unknown>[])[idx];
+  if (agentEntry.config !== undefined && !isPlainObject(agentEntry.config)) {
+    throw new InputEditError(`enabled_agents[${payload.agent}].config must be a JSON object`, 409);
+  }
+  const agentCfg: Record<string, unknown> = isPlainObject(agentEntry.config) ? agentEntry.config : {};
+  agentEntry.config = agentCfg;
+
+  if (agentCfg.models !== undefined && !isPlainObject(agentCfg.models)) {
+    throw new InputEditError(`enabled_agents[${payload.agent}].config.models must be a JSON object`, 409);
+  }
+  const modelsObj: Record<string, unknown> = isPlainObject(agentCfg.models) ? agentCfg.models : {};
+  agentCfg.models = modelsObj;
+
+  const oldModelServices = Array.isArray(modelsObj.model_services) ? deepCloneJson(modelsObj.model_services) : null;
+  const existingServices =
+    modelsObj.model_services === undefined
+      ? []
+      : checkStrList(modelsObj.model_services, `enabled_agents[${payload.agent}].config.models.model_services`);
+
+  const newModelServices = existingServices.includes(payload.model)
+    ? [...existingServices]
+    : [...existingServices, payload.model];
+  if (newModelServices.length > MAX_EDITS_OPS) {
+    throw new InputEditError(
+      `enabled_agents[${payload.agent}].config.models.model_services has ${newModelServices.length} entries; max is ${MAX_EDITS_OPS}`
+    );
+  }
+  modelsObj.model_services = newModelServices;
+
+  const extraAllowedSystemAiSlots = new Set<string>([`agent:${payload.agent}:model_services|${payload.model}`]);
+  validateResultingCodingAgentConfig(newCfg, catalog, grantedServices, oldCfg, extraAllowedSystemAiSlots);
+
+  const diffLines: InputEditDiffLine[] = [];
+  if (!strictEqual(oldModelServices, newModelServices)) {
+    diffLines.push({
+      file: 'coding-agent-config.json',
+      path: `enabled_agents[${payload.agent}].config.models.model_services`,
+      op: 'add_unique',
+      oldValue: oldModelServices,
+      newValue: [...newModelServices],
+      accessImpact: false,
+    });
+  }
+
+  if (strictEqual(oldCfg, newCfg) || diffLines.length === 0) {
+    throw new InputEditError(
+      'nothing to draft: coding-agent-config.json already offers the requested system.ai model',
+      400,
+      'Choose a different system.ai model before drafting.'
+    );
+  }
+
+  return {
+    payload,
     editsJson,
     diffLines,
     touchesAccess: false,

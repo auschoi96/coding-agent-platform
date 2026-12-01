@@ -41,7 +41,23 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-ACTIONS = ("adopt", "promote_baseline", "edit_inputs", "set_harness_models", "edit_coding_agent_config")
+ACTIONS = (
+    "adopt",
+    "promote_baseline",
+    "edit_inputs",
+    "set_harness_models",
+    "edit_coding_agent_config",
+    "offer_system_ai_model",
+)
+VALID_ACTIONS = ACTIONS
+OFFER_SYSTEM_AI_MODEL_RE = re.compile(r"^system\.ai\.[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+ALLOWED_OFFER_AGENTS = frozenset({"CODING_AGENT_CLAUDE_CODE", "CODING_AGENT_CODEX"})
+OFFER_SYSTEM_AI_WARNINGS: tuple[str, ...] = (
+    "The kill switch can't stop it.",
+    "It has no kit rate limit.",
+    "Every account user with system.ai access can call it anyway.",
+    "The kit hasn't tested a direct entry in a client list.",
+)
 ENV_RE = re.compile(r"^[a-z][a-z0-9-]*$")
 CHANGE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -2130,6 +2146,230 @@ def _run_edit_coding_agent_config(
         return summary
 
 
+def _is_cap_assistant_model(model: str) -> bool:
+    """Return True if `model` references admin-only `cap_assistant` (with or without `[1m]`)."""
+    base = model[:-4] if model.endswith("[1m]") else model
+    short = base.split(".")[-1]
+    return base == "cap_assistant" or base.endswith(".cap_gateway.cap_assistant") or short == "cap_assistant"
+
+
+def _parse_offer_system_ai_model_payload(edits_json: str) -> dict[str, Any]:
+    """Parse and strictly validate `edits_json` for `action='offer_system_ai_model'`."""
+    _check_edits_json_size(edits_json)
+    parsed = _json_loads_strict(edits_json, "edits_json")
+    if not isinstance(parsed, dict):
+        raise ValueError("edits_json for offer_system_ai_model must be a JSON object")
+
+    allowed_keys = {"agent", "model", "acknowledged_risks"}
+    if extra := sorted(set(parsed) - allowed_keys):
+        raise ValueError(f"edits_json for offer_system_ai_model has unknown keys: {', '.join(extra)}")
+    for req in ("agent", "model", "acknowledged_risks"):
+        if req not in parsed:
+            raise ValueError(f"edits_json for offer_system_ai_model is missing required key {req!r}")
+
+    ack = parsed["acknowledged_risks"]
+    if type(ack) is not bool or ack is not True:
+        raise ValueError(
+            "offer_system_ai_model requires acknowledged_risks=True (strict boolean True; default is no)"
+        )
+
+    agent = parsed["agent"]
+    if (
+        type(agent) is not str
+        or _has_forbidden_config_chars(agent)
+        or not AGENT_NAME_RE.fullmatch(agent)
+        or agent not in ALLOWED_OFFER_AGENTS
+    ):
+        raise ValueError(f"invalid agent {agent!r}: expected one of {sorted(ALLOWED_OFFER_AGENTS)}")
+
+    model = parsed["model"]
+    if type(model) is not str:
+        raise ValueError(f"invalid model: expected string, got {type(model).__name__}")
+    if bad_cp := find_forbidden_config_unicode(model):
+        raise ValueError(f"invalid model {model!r}: contains forbidden control or invisible character ({bad_cp})")
+    _reject_path_meta(model, "model")
+    if _is_cap_assistant_model(model):
+        raise ValueError(
+            f"invalid model {model!r}: cap_assistant is admin-only and forbidden in coding-agent-config.json"
+        )
+    if not OFFER_SYSTEM_AI_MODEL_RE.fullmatch(model):
+        raise ValueError(f"invalid model {model!r}: expected ^system\\.ai\\.[A-Za-z0-9][A-Za-z0-9._-]{{0,127}}$")
+
+    return {
+        "agent": agent,
+        "model": model,
+        "acknowledged_risks": True,
+    }
+
+
+def _run_offer_system_ai_model(
+    *,
+    installed: Path,
+    release: Path,
+    out: Path,
+    env: str,
+    change_id: str,
+    base_release: str,
+    installed_digest: str,
+    note: str,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    if type(payload.get("acknowledged_risks")) is not bool or payload.get("acknowledged_risks") is not True:
+        raise ValueError(
+            "offer_system_ai_model requires acknowledged_risks=True (strict boolean True; default is no)"
+        )
+    _ensure_harbor_path()
+    import yaml
+
+    rel_changes = _load_verified_changes_module(release)
+    rel_cac = _load_verified_coding_agent_config_module(release)
+    listing = (installed / "INPUTS").read_bytes() if (installed / "INPUTS").is_file() else None
+    old_tree = rel_changes.read_tree(installed, env, listing)
+    if listing is not None and rel_changes.manifest(old_tree) != listing:
+        raise ValueError("installed inputs directory does not match its INPUTS manifest")
+    if rel_changes.digest(old_tree) != installed_digest:
+        raise ValueError(
+            f"installed inputs digest mismatch: expected {installed_digest[:12]}, got {rel_changes.digest(old_tree)[:12]}"
+        )
+
+    defined_services = _load_anchored_model_services(release, env)
+    release_paths = rel_changes.release_paths_of(release)
+
+    with tempfile.TemporaryDirectory(prefix="cap-offer-sysai-") as tmp:
+        edited = Path(tmp) / "edited"
+        _copy_no_symlinks(installed, edited, skip_root_names={"INPUTS"})
+
+        kit_path = edited / "config" / env / "kit.yaml"
+        cfg_path = edited / "config" / env / "coding-agent-config.json"
+        ks_path = edited / "config" / env / "kill-switch.json"
+        if not kit_path.is_file():
+            raise ValueError(f"installed inputs missing config/{env}/kit.yaml")
+        if not cfg_path.is_file():
+            raise ValueError(f"installed inputs missing config/{env}/coding-agent-config.json")
+
+        old_kit_raw, old_kit = _read_plain_kit_yaml(kit_path, rel_changes)
+        catalog = old_kit.get("catalog")
+        if not isinstance(catalog, str) or not catalog.strip():
+            raise ValueError("installed kit.yaml is missing a valid catalog")
+        tf_section = old_kit.get("terraform") if isinstance(old_kit.get("terraform"), dict) else {}
+        extra_services = [str(s) for s in (tf_section.get("extra_model_services") or [])]
+
+        ks_services: list[str] | None = None
+        if ks_path.is_file():
+            ks_doc = _json_loads_strict(ks_path.read_text(encoding="utf-8"), f"config/{env}/kill-switch.json")
+            if isinstance(ks_doc, dict) and isinstance(ks_doc.get("killed_model_services"), list):
+                ks_services = [str(x) for x in ks_doc["killed_model_services"]]
+
+        old_cfg_text = cfg_path.read_text(encoding="utf-8")
+        old_cfg = rel_cac.load_json_no_duplicates(old_cfg_text, label=f"config/{env}/coding-agent-config.json")
+        if not isinstance(old_cfg, dict):
+            raise ValueError(f"config/{env}/coding-agent-config.json must be a JSON object")
+
+        new_cfg = copy.deepcopy(old_cfg)
+        agent = payload["agent"]
+        model = payload["model"]
+
+        idx = _find_enabled_agent_idx(new_cfg, agent)
+        if idx is None:
+            raise ValueError(f"agent {agent!r} is not enabled in coding-agent-config.json")
+
+        agent_entry = new_cfg["enabled_agents"][idx]
+        agent_cfg = agent_entry.setdefault("config", {})
+        if not isinstance(agent_cfg, dict):
+            raise ValueError(f"enabled_agents[{agent}].config must be a JSON object")
+        models_obj = agent_cfg.setdefault("models", {})
+        if not isinstance(models_obj, dict):
+            raise ValueError(f"enabled_agents[{agent}].config.models must be a JSON object")
+        raw_existing_services = models_obj.get("model_services")
+        if raw_existing_services is None:
+            existing_services: list[str] = []
+        else:
+            _check_str_list(raw_existing_services, f"enabled_agents[{agent}].config.models.model_services")
+            existing_services = list(raw_existing_services)
+
+        new_model_services = [*existing_services] if model in existing_services else [*existing_services, model]
+        if len(new_model_services) > MAX_EDITS_OPS:
+            raise ValueError(
+                f"enabled_agents[{agent}].config.models.model_services has {len(new_model_services)} entries; max is {MAX_EDITS_OPS}"
+            )
+        models_obj["model_services"] = new_model_services
+
+        cac_warnings: list[str] = []
+        cac_errors = rel_cac.validate_coding_agent_config(
+            new_cfg,
+            env=env,
+            catalog=catalog,
+            extra_model_services=extra_services,
+            defined_model_services=set(defined_services.keys()),
+            codex_requirements_text=_read_codex_requirements_text(release),
+            available_skills=_collect_available_skills(release_paths, edited),
+            kill_switch_services=ks_services,
+            warnings=cac_warnings,
+        )
+        if cac_errors:
+            raise ValueError("; ".join(cac_errors))
+
+        # Static checks skip direct system.ai.* entries (change.md:251) and check org-service Codex templates only.
+        for entry in new_cfg.get("enabled_agents") or []:
+            if not isinstance(entry, dict) or entry.get("agent") != "CODING_AGENT_CODEX":
+                continue
+            ec = entry.get("config") or {}
+            codex_models = list((ec.get("models") or {}).get("model_services") or [])
+            codex_models.extend((ec.get("default_models") or {}).values())
+            expected_prefix = f"{catalog}.cap_gateway."
+            for m in codex_models:
+                if isinstance(m, str) and m.startswith(expected_prefix):
+                    svc_short = m[len(expected_prefix):]
+                    backing = defined_services.get(svc_short, "")
+                    template_path = f"{CODEX_MODEL_TEMPLATE_PREFIX}{backing}{CODEX_MODEL_TEMPLATE_SUFFIX}"
+                    if not backing or template_path not in release_paths:
+                        raise ValueError(
+                            f"Codex model service {svc_short!r} (backed by {backing or 'unknown model'}) "
+                            "has no codex-models template in release MANIFEST"
+                        )
+
+        if not _strict_equal(new_cfg, old_cfg):
+            rendered_cfg = _dump_json_preserving_format(new_cfg, old_cfg_text)
+            cfg_path.write_text(rendered_cfg, encoding="utf-8")
+
+        edited_kit_raw, edited_kit = _read_plain_kit_yaml(kit_path, rel_changes)
+        if edited_kit_raw != old_kit_raw or not _strict_equal(old_kit, edited_kit):
+            raise ValueError("offer_system_ai_model must not modify kit.yaml")
+        new_tree = rel_changes.read_tree(edited, env, listing)
+        evals_cfg = (
+            (edited_kit.get("bundles") or {}).get("evals")
+            if isinstance(edited_kit.get("bundles"), dict)
+            else None
+        )
+        eval_suite = (evals_cfg or {}).get("eval_suite") if isinstance(evals_cfg, dict) else None
+        problems = rel_changes.check_kit_yaml(old_kit, edited_kit)
+        problems += rel_changes.check_inputs(new_tree, env, release_paths, yaml.safe_load, eval_suite=eval_suite)
+        if problems:
+            raise ValueError("; ".join(problems))
+
+        _check_tree_no_symlinks_and_bounds(edited, "edited_tree")
+
+        summary = _invoke_changes_draft(
+            release=release,
+            installed=installed,
+            edited=edited,
+            out=out,
+            env=env,
+            change_id=change_id,
+            base_release=base_release,
+            installed_digest=installed_digest,
+            note=note,
+        )
+        combined_warnings = [
+            *OFFER_SYSTEM_AI_WARNINGS,
+            *(w for w in cac_warnings if w not in OFFER_SYSTEM_AI_WARNINGS),
+        ]
+        for w in combined_warnings:
+            print(f"warning: {w}", file=sys.stderr)
+        summary["warnings"] = combined_warnings
+        return summary
+
+
 def draft_change(
     *,
     action: str,
@@ -2170,8 +2410,15 @@ def draft_change(
     _check_regex(SHA256_RE, installed_digest, "installed_digest", allow_empty=True)
     clean_note = _sanitize_audit_text(note, "note")
 
-    if action in ("edit_inputs", "set_harness_models", "edit_coding_agent_config") and not installed_digest:
-        label = "edit_coding_agent_config" if action == "edit_coding_agent_config" else "edit_inputs/set_harness_models"
+    if (
+        action in ("edit_inputs", "set_harness_models", "edit_coding_agent_config", "offer_system_ai_model")
+        and not installed_digest
+    ):
+        label = (
+            action
+            if action in ("edit_coding_agent_config", "offer_system_ai_model")
+            else "edit_inputs/set_harness_models"
+        )
         raise ValueError(
             f"installed_digest is required for {label}: "
             "run bootstrap/upgrade before editing inputs"
@@ -2185,6 +2432,7 @@ def draft_change(
     parsed_ops: list[dict[str, Any]] = []
     parsed_harness_payload: dict[str, Any] = {}
     parsed_cac_ops: list[dict[str, Any]] = []
+    parsed_offer_payload: dict[str, Any] = {}
     if action == "adopt":
         if sessions_volume is None:
             raise ValueError("sessions_volume is required for action='adopt'")
@@ -2206,6 +2454,9 @@ def draft_change(
     elif action == "set_harness_models":
         clean_by = _sanitize_audit_text(by, "by")
         parsed_harness_payload = _parse_set_harness_models_payload(edits_json)
+    elif action == "offer_system_ai_model":
+        clean_by = _sanitize_audit_text(by, "by")
+        parsed_offer_payload = _parse_offer_system_ai_model_payload(edits_json)
     else:  # edit_coding_agent_config
         clean_by = _sanitize_audit_text(by, "by")
         parsed_cac_ops = _parse_edit_coding_agent_config_payload(edits_json)
@@ -2222,7 +2473,7 @@ def draft_change(
 
     with tempfile.TemporaryDirectory(prefix="cap-draft-change-") as tmp:
         tmp_path = Path(tmp)
-        require_cac = action in ("edit_coding_agent_config", "set_harness_models") or (
+        require_cac = action in ("edit_coding_agent_config", "set_harness_models", "offer_system_ai_model") or (
             action == "edit_inputs" and any(op.get("file") == "kill-switch.json" for op in parsed_ops)
         )
         release_dir = _extract_verified_release(
@@ -2313,6 +2564,18 @@ def draft_change(
                 installed_digest=installed_digest,
                 note=_format_change_note(clean_note, clean_by),
                 payload=parsed_harness_payload,
+            )
+        elif action == "offer_system_ai_model":
+            summary = _run_offer_system_ai_model(
+                installed=installed_dir,
+                release=release_dir,
+                out=out_dir,
+                env=env,
+                change_id=change_id,
+                base_release=base_release,
+                installed_digest=installed_digest,
+                note=_format_change_note(clean_note, clean_by),
+                payload=parsed_offer_payload,
             )
         else:
             summary = _run_edit_coding_agent_config(

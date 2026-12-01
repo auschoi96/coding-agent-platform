@@ -12,7 +12,8 @@ export type AssistantDraftAction =
   | 'promote_baseline'
   | 'edit_inputs'
   | 'set_harness_models'
-  | 'edit_coding_agent_config';
+  | 'edit_coding_agent_config'
+  | 'offer_system_ai_model';
 
 export type InputEditOpName = 'set' | 'delete' | 'add_unique' | 'remove';
 
@@ -42,6 +43,15 @@ export const MCP_ADD_WARNINGS: readonly string[] = [
   MCP_ADD_MDM_CAVEAT,
 ];
 
+export const OFFER_SYSTEM_AI_WARNINGS: readonly string[] = [
+  "The kill switch can't stop it.",
+  'It has no kit rate limit.',
+  'Every account user with system.ai access can call it anyway.',
+  "The kit hasn't tested a direct entry in a client list.",
+];
+
+export const OFFER_SYSTEM_AI_ACK_LABEL = 'I understand these 4 risks and want to offer this system.ai model directly';
+
 export interface PendingDraftProposal {
   proposalToken: string;
   action: AssistantDraftAction;
@@ -50,6 +60,7 @@ export interface PendingDraftProposal {
   summary: string;
   touchesAccess: boolean;
   isSafetyControl?: boolean;
+  requiresRiskAcknowledgement?: boolean;
   warnings?: string[];
   params: Record<string, unknown>;
   diffLines?: InputEditDiffLine[];

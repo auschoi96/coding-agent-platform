@@ -25,16 +25,19 @@ import {
   SKILL_FQN_RE,
   applyEditCodingAgentConfigAndDiff,
   applyEditInputsAndDiff,
+  applyOfferSystemAiModelAndDiff,
   applySetHarnessModelsAndDiff,
   findForbiddenUnicodeChar,
   parseEditCodingAgentConfigJson,
   parseEditInputsJson,
+  parseOfferSystemAiModelJson,
   parseSetHarnessModelsJson,
   readInstalledInputsObo,
   type EditCodingAgentConfigOp,
   type EditInputsFile,
   type EditInputsOp,
   type HarnessSettingKey,
+  type OfferSystemAiModelPayload,
   type SetHarnessModelsPayload,
   type SmartDefaultsTier,
 } from './input-edits';
@@ -57,6 +60,7 @@ import {
   HARNESS_TRACING_METASTORE_WARNING,
   MCP_ADD_WARNINGS,
   MCP_KILL_MDM_CAVEAT,
+  OFFER_SYSTEM_AI_WARNINGS,
   SMART_DEFAULTS_ACCOUNT_ADMIN_WARNING,
   type AssistantDraftAction,
   type InputEditDiffLine,
@@ -243,6 +247,31 @@ export interface ValidatedEditCodingAgentConfigInput {
   note: string;
   expectedInstalledDigest?: string;
   expectedBaseRelease?: string;
+}
+
+export interface ValidatedOfferSystemAiModelInput {
+  changeId: string;
+  editsJson: string;
+  note: string;
+  expectedInstalledDigest?: string;
+  expectedBaseRelease?: string;
+}
+
+export interface PreparedOfferSystemAiModelDraft {
+  changeId: string;
+  payload: OfferSystemAiModelPayload;
+  editsJson: string;
+  diffLines: InputEditDiffLine[];
+  touchesAccess: boolean;
+  kitYamlHasComments: boolean;
+  isSafetyControl: true;
+  requiresRiskAcknowledgement: true;
+  warnings: string[];
+  baseRelease: string;
+  installedDigest: string;
+  note: string;
+  summary: string;
+  newCodingAgentConfigDoc: Record<string, unknown>;
 }
 
 export interface PreparedEditInputsDraft {
@@ -588,6 +617,161 @@ export function validateEditCodingAgentConfigDraftInput(
         : {}),
       ...(typeof body.expectedBaseRelease === 'string' ? { expectedBaseRelease: body.expectedBaseRelease } : {}),
     },
+  };
+}
+
+export function validateOfferSystemAiModelDraftInput(
+  body: Json
+): DraftValidationResult<ValidatedOfferSystemAiModelInput> {
+  const changeIdErr = validateChangeIdField(body.changeId);
+  if (changeIdErr) {
+    return {
+      ok: false,
+      error: changeIdErr,
+      nextAction: "Enter a valid Change ID (letters, digits, '.', '_' or '-', starting with a letter/digit, no '..').",
+    };
+  }
+  if (body.acknowledgedRisks !== true) {
+    return {
+      ok: false,
+      error: 'offer_system_ai_model requires acknowledgedRisks === true (strict boolean true; default is no)',
+      nextAction: 'Review all 4 risks and explicitly check the risk acknowledgement box before confirming.',
+    };
+  }
+  if (typeof body.editsJson !== 'string' || !body.editsJson.trim()) {
+    return {
+      ok: false,
+      error: 'editsJson is required and must be a JSON object for offer_system_ai_model',
+      nextAction: 'Provide a valid agent, system.ai.<model>, and acknowledged_risks: true payload.',
+    };
+  }
+  let canonicalEditsJson: string;
+  try {
+    const parsed = parseOfferSystemAiModelJson(body.editsJson);
+    if (parsed.payload.acknowledged_risks !== true) {
+      return {
+        ok: false,
+        error: 'offer_system_ai_model requires acknowledged_risks === true (strict boolean true; default is no)',
+        nextAction: 'Review all 4 risks and explicitly check the risk acknowledgement box before confirming.',
+      };
+    }
+    canonicalEditsJson = parsed.editsJson;
+  } catch (e) {
+    return {
+      ok: false,
+      error: errorMessage(e),
+      nextAction:
+        e instanceof InputEditError
+          ? e.nextAction
+          : `Keep edits_json under ${MAX_EDITS_BYTES} UTF-8 bytes and specify an enabled agent, system.ai.<model>, and acknowledged_risks: true.`,
+    };
+  }
+  const noteRes = sanitizeAuditText(body.note, 'note', false);
+  if (!noteRes.ok) {
+    return {
+      ok: false,
+      error: noteRes.error,
+      nextAction: `Keep the note under ${MAX_AUDIT_TEXT} characters and retry.`,
+    };
+  }
+  return {
+    ok: true,
+    value: {
+      changeId: body.changeId as string,
+      editsJson: canonicalEditsJson,
+      note: noteRes.value,
+      ...(typeof body.expectedInstalledDigest === 'string'
+        ? { expectedInstalledDigest: body.expectedInstalledDigest }
+        : {}),
+      ...(typeof body.expectedBaseRelease === 'string' ? { expectedBaseRelease: body.expectedBaseRelease } : {}),
+    },
+  };
+}
+
+export async function prepareOfferSystemAiModelDraft(opts: {
+  catalog: string;
+  target: string;
+  kitFolder: string;
+  apiCall: ApiCall;
+  runSql: SqlRunner;
+  changeId: unknown;
+  agent: unknown;
+  model: unknown;
+  acknowledgedRisks?: unknown;
+  acknowledged_risks?: unknown;
+  note?: unknown;
+}): Promise<PreparedOfferSystemAiModelDraft> {
+  const changeIdErr = validateChangeIdField(opts.changeId);
+  if (changeIdErr) {
+    throw new DraftRefused(
+      changeIdErr,
+      400,
+      "Enter a valid Change ID (letters, digits, '.', '_' or '-', starting with a letter/digit, no '..')."
+    );
+  }
+  const ackRaw = opts.acknowledged_risks !== undefined ? opts.acknowledged_risks : opts.acknowledgedRisks;
+  if (ackRaw !== true) {
+    throw new DraftRefused(
+      'offer_system_ai_model requires acknowledged_risks === true (strict boolean true; default is no)',
+      400,
+      'Warn the admin about all 4 system.ai risks first and obtain explicit acknowledgement before proposing.'
+    );
+  }
+  const noteRes = sanitizeAuditText(opts.note, 'note', false);
+  if (!noteRes.ok) {
+    throw new DraftRefused(noteRes.error, 400, `Keep the note under ${MAX_AUDIT_TEXT} characters and retry.`);
+  }
+
+  let snapshot;
+  try {
+    snapshot = await readInstalledInputsObo({
+      catalog: opts.catalog,
+      target: opts.target,
+      kitFolder: opts.kitFolder,
+      apiCall: opts.apiCall,
+      runSql: opts.runSql,
+      includeKillSwitch: false,
+      includeCodingAgentConfig: true,
+    });
+  } catch (e) {
+    if (e instanceof InputEditError) {
+      throw new DraftRefused(e.message, e.status, e.nextAction);
+    }
+    throw e;
+  }
+
+  let evaluated;
+  try {
+    evaluated = applyOfferSystemAiModelAndDiff(snapshot, {
+      agent: opts.agent,
+      model: opts.model,
+      acknowledged_risks: ackRaw,
+    });
+  } catch (e) {
+    if (e instanceof InputEditError) {
+      throw new DraftRefused(e.message, e.status, e.nextAction);
+    }
+    throw e;
+  }
+
+  const changeId = opts.changeId as string;
+  const summary = `Offer direct model '${evaluated.payload.model}' on ${evaluated.payload.agent} in change set '${changeId}'`;
+
+  return {
+    changeId,
+    payload: evaluated.payload,
+    editsJson: evaluated.editsJson,
+    diffLines: evaluated.diffLines,
+    touchesAccess: evaluated.touchesAccess,
+    kitYamlHasComments: false,
+    isSafetyControl: true,
+    requiresRiskAcknowledgement: true,
+    warnings: [...OFFER_SYSTEM_AI_WARNINGS],
+    baseRelease: snapshot.baseRelease,
+    installedDigest: snapshot.installedDigest,
+    note: noteRes.value,
+    summary,
+    newCodingAgentConfigDoc: evaluated.newCodingAgentConfigDoc,
   };
 }
 
@@ -2429,6 +2613,65 @@ export function createDraftLauncher(env: KitEnv & { warehouse: string }, deps: D
     };
   };
 
+  const launchOfferSystemAiModel = async (
+    req: Request,
+    asUser: AsUser,
+    v: ValidatedOfferSystemAiModelInput
+  ): Promise<LaunchedDraftRun> => {
+    assertReady();
+    if (Buffer.byteLength(v.editsJson, 'utf8') > MAX_EDITS_BYTES) {
+      throw new DraftRefused(
+        `edits_json exceeds maximum allowed size of ${MAX_EDITS_BYTES} bytes`,
+        400,
+        'Keep the offer_system_ai_model payload within 8 KB and retry.'
+      );
+    }
+    let parsedOffer;
+    try {
+      parsedOffer = parseOfferSystemAiModelJson(v.editsJson);
+    } catch (e) {
+      throw new DraftRefused(
+        errorMessage(e),
+        400,
+        e instanceof InputEditError ? e.nextAction : 'Provide a valid offer_system_ai_model payload.'
+      );
+    }
+    if (parsedOffer.payload.acknowledged_risks !== true) {
+      throw new DraftRefused(
+        'offer_system_ai_model requires acknowledged_risks === true (strict boolean true; default is no)',
+        400,
+        'Review all 4 risks and check the risk acknowledgement box before confirming.'
+      );
+    }
+
+    const { me, install } = await asUser(req, async () => {
+      const who = await readCurrentUserObo();
+      const rec = await readRequiredInstallRecordObo();
+      assertInputsDigestAndNoDrift(rec, v.expectedInstalledDigest, v.expectedBaseRelease);
+      return { me: who, install: rec };
+    });
+
+    const jobId = await findDraftJobId();
+    const started = await launchDraftJob(jobId, {
+      action: 'offer_system_ai_model',
+      change_id: v.changeId,
+      base_release: install.baseRelease,
+      installed_digest: install.installedDigest,
+      edits_json: parsedOffer.editsJson,
+      note: v.note,
+      by: me,
+    });
+
+    return {
+      runId: started.run,
+      jobId,
+      url: started.url,
+      changeId: v.changeId,
+      action: 'offer_system_ai_model',
+      changeUrl: `/change-sets/${encodeURIComponent(v.changeId)}`,
+    };
+  };
+
   return {
     ready,
     assertReady,
@@ -2440,6 +2683,7 @@ export function createDraftLauncher(env: KitEnv & { warehouse: string }, deps: D
     launchEditInputs,
     launchSetHarnessModels,
     launchEditCodingAgentConfig,
+    launchOfferSystemAiModel,
   };
 }
 
@@ -2450,6 +2694,7 @@ export type QuickDraftKind =
   | 'restore_model_service'
   | 'set_model_service_users'
   | 'set_harness_models'
+  | 'offer_system_ai_model'
   | 'set_harnesses'
   | 'set_harness_settings'
   | 'add_mcp_server'
@@ -2603,6 +2848,7 @@ export function registerDraftRoutes(
         'restore_model_service',
         'set_model_service_users',
         'set_harness_models',
+        'offer_system_ai_model',
         'set_harnesses',
         'set_harness_settings',
         'add_mcp_server',
@@ -2930,6 +3176,45 @@ export function registerDraftRoutes(
         });
       }
 
+      if (kind === 'offer_system_ai_model') {
+        const prepared = await prepareOfferSystemAiModelDraft({
+          catalog: env.catalog,
+          target: env.target,
+          kitFolder: env.kitFolder,
+          apiCall: oboApiCall,
+          runSql: oboRunSql,
+          changeId: body.changeId,
+          agent: body.agent,
+          model: body.model,
+          acknowledgedRisks: body.acknowledgedRisks,
+          acknowledged_risks: body.acknowledged_risks,
+          note: body.note,
+        });
+        return draftConfirmStore.signDraftProposal({
+          userId,
+          sessionId: QUICK_UI_SESSION_ID,
+          action: 'offer_system_ai_model',
+          displayAction: 'offer_system_ai_model',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          isSafetyControl: true,
+          requiresRiskAcknowledgement: true,
+          warnings: prepared.warnings,
+          params: {
+            changeId: prepared.changeId,
+            agent: prepared.payload.agent,
+            model: prepared.payload.model,
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+        });
+      }
+
       const prepared = await prepareSetHarnessModelsDraft({
         catalog: env.catalog,
         target: env.target,
@@ -2998,7 +3283,10 @@ export function registerDraftRoutes(
       return;
     }
 
-    const started = draftConfirmStore.beginDraftConfirm(proposalToken, userId, QUICK_UI_SESSION_ID);
+    const acknowledgedRisks = body.acknowledgedRisks !== undefined ? body.acknowledgedRisks : body.acknowledged_risks;
+    const started = draftConfirmStore.beginDraftConfirm(proposalToken, userId, QUICK_UI_SESSION_ID, {
+      acknowledgedRisks,
+    });
     if (!started.ok) {
       res.status(started.status).json({
         error: started.status === 410 ? DRAFT_EXPIRED_ERROR : started.error,
@@ -3010,6 +3298,15 @@ export function registerDraftRoutes(
 
     try {
       let launched: LaunchedDraftRun;
+      if (proposal.requiresRiskAcknowledgement === true || proposal.action === 'offer_system_ai_model') {
+        if (acknowledgedRisks !== true) {
+          throw new DraftRefused(
+            'Explicit risk acknowledgement (acknowledgedRisks: true) is required to confirm this draft',
+            400,
+            'Review all 4 risks on the confirmation card and check the acknowledgement box before confirming.'
+          );
+        }
+      }
       if (proposal.action === 'edit_inputs') {
         const checked = validateEditInputsDraftInput({
           changeId: proposal.changeId,
@@ -3046,6 +3343,19 @@ export function registerDraftRoutes(
           throw new DraftRefused(checked.error, 400, checked.nextAction);
         }
         launched = await launcher.launchEditCodingAgentConfig(req, asUser, checked.value);
+      } else if (proposal.action === 'offer_system_ai_model') {
+        const checked = validateOfferSystemAiModelDraftInput({
+          changeId: proposal.changeId,
+          editsJson: proposal.editsJson,
+          acknowledgedRisks,
+          note: typeof proposal.params.note === 'string' ? proposal.params.note : '',
+          expectedInstalledDigest: proposal.installedDigest,
+          expectedBaseRelease: proposal.baseRelease,
+        });
+        if (!checked.ok) {
+          throw new DraftRefused(checked.error, 400, checked.nextAction);
+        }
+        launched = await launcher.launchOfferSystemAiModel(req, asUser, checked.value);
       } else {
         throw new DraftRefused(
           `unsupported quick-confirm action ${JSON.stringify(proposal.action)}`,

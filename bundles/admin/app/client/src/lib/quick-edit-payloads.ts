@@ -3,6 +3,7 @@ export type QuickEditKind =
   | 'restore_model_service'
   | 'set_model_service_users'
   | 'set_harness_models'
+  | 'offer_system_ai_model'
   | 'set_harnesses'
   | 'set_harness_settings'
   | 'add_mcp_server'
@@ -51,6 +52,8 @@ export function buildQuickPreviewPayload(opts: {
   settingClear?: boolean;
   settingValueText?: string;
   mcpFqn?: string;
+  systemAiModel?: string;
+  acknowledgedRisks?: boolean;
 }): Record<string, unknown> {
   const payload: Record<string, unknown> = {
     kind: opts.kind,
@@ -69,6 +72,10 @@ export function buildQuickPreviewPayload(opts: {
     payload.modelServices = parseListInput(opts.modelServicesText);
     const dm = parseDefaultModelsInput(opts.defaultModelsText);
     if (dm) payload.defaultModels = dm;
+  } else if (opts.kind === 'offer_system_ai_model') {
+    payload.agent = opts.agent.trim();
+    payload.model = (opts.systemAiModel ?? '').trim();
+    payload.acknowledged_risks = opts.acknowledgedRisks === true;
   } else if (opts.kind === 'set_harnesses') {
     if (opts.enableAgents && opts.enableAgents.length > 0) payload.enableAgents = opts.enableAgents;
     if (opts.disableAgents && opts.disableAgents.length > 0) payload.disableAgents = opts.disableAgents;
@@ -87,6 +94,12 @@ export function buildQuickPreviewPayload(opts: {
   return payload;
 }
 
-export function buildQuickConfirmPayload(proposalToken: string): { proposalToken: string } {
-  return { proposalToken };
+export function buildQuickConfirmPayload(
+  proposalToken: string,
+  options?: { acknowledgedRisks?: boolean }
+): { proposalToken: string; acknowledgedRisks?: boolean } {
+  return {
+    proposalToken,
+    ...(options?.acknowledgedRisks === true ? { acknowledgedRisks: true } : {}),
+  };
 }

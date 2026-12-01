@@ -341,7 +341,7 @@ function unwrapUntrusted(res: ToolResult, expectedSource: string): Record<string
 }
 
 describe('PR-8 Assistant Tools Catalog & Subagents', () => {
-  it('registers exact 27 tools (14 read + 13 draft) and zero forbidden or unimplemented tools', () => {
+  it('registers exact 28 tools (14 read + 14 draft) and zero forbidden or unimplemented tools', () => {
     const { deps } = makeDeps();
     const tools = createAssistantTools(deps);
     const prefixedNames = tools.map((t) => `mcp__${ASSISTANT_SERVER_NAME}__${t.name}`);
@@ -352,7 +352,7 @@ describe('PR-8 Assistant Tools Catalog & Subagents', () => {
     expect(ASSISTANT_READ_TOOL_NAMES).toContain('mcp__cap-kit__get_admin_recipe_guide');
     expect(ASSISTANT_READ_TOOL_NAMES).toContain('mcp__cap-kit__check_viewer_readiness');
     expect(ASSISTANT_READ_TOOL_NAMES).toContain('mcp__cap-kit__list_mcp_services');
-    expect(ASSISTANT_DRAFT_TOOL_NAMES).toHaveLength(13);
+    expect(ASSISTANT_DRAFT_TOOL_NAMES).toHaveLength(14);
     expect(ASSISTANT_DRAFT_TOOL_NAMES).not.toContain('mcp__cap-kit__get_release_status');
     expect(ASSISTANT_DRAFT_TOOL_NAMES).not.toContain('mcp__cap-kit__get_admin_recipe_guide');
     expect(ASSISTANT_DRAFT_TOOL_NAMES).not.toContain('mcp__cap-kit__check_viewer_readiness');
@@ -361,6 +361,7 @@ describe('PR-8 Assistant Tools Catalog & Subagents', () => {
     expect(ASSISTANT_DRAFT_TOOL_NAMES).toContain('mcp__cap-kit__propose_draft_restore_model_service');
     expect(ASSISTANT_DRAFT_TOOL_NAMES).toContain('mcp__cap-kit__propose_draft_set_model_service_users');
     expect(ASSISTANT_DRAFT_TOOL_NAMES).toContain('mcp__cap-kit__propose_draft_set_harness_models');
+    expect(ASSISTANT_DRAFT_TOOL_NAMES).toContain('mcp__cap-kit__propose_draft_offer_system_ai_model');
     expect(ASSISTANT_READ_TOOL_NAMES).not.toContain('mcp__cap-kit__propose_draft_edit_inputs');
     expect(prefixedNames).not.toContain('mcp__cap-kit__propose_draft_model_service_users');
 
@@ -2283,5 +2284,116 @@ describe('I-10 get_admin_recipe_guide (read-only admin recipe guide)', () => {
     expect(addSchema.safeParse({ changeId: 'chg-z1', fqn: fqn256 }).success).toBe(false);
     expect(removeSchema.safeParse({ changeId: 'chg-z1', fqn: fqn255 }).success).toBe(true);
     expect(removeSchema.safeParse({ changeId: 'chg-z1', fqn: fqn256 }).success).toBe(false);
+  });
+
+  it('propose_draft_offer_system_ai_model enforces strict acknowledged_risks===true, subagent strip, 4 verbatim warnings, and fresh install minimal config', async () => {
+    const { OFFER_SYSTEM_AI_WARNINGS } = await import('../../shared/assistant-types');
+    const { createCanUseToolGate } = await import('./runtime');
+
+    // 1. Subagent strip check: propose_draft_offer_system_ai_model is strictly denied for subagents
+    expect(ASSISTANT_DRAFT_TOOL_NAMES).toContain('mcp__cap-kit__propose_draft_offer_system_ai_model');
+    expect(ASSISTANT_READ_TOOL_NAMES).not.toContain('mcp__cap-kit__propose_draft_offer_system_ai_model');
+    const gate = createCanUseToolGate(ASSISTANT_ALL_TOOL_NAMES, ['eval-analyst', 'change-reviewer'], {
+      draftTools: ASSISTANT_DRAFT_TOOL_NAMES,
+      subagentAllowedTools: ASSISTANT_READ_TOOL_NAMES,
+    });
+    const subDecision = await gate.canUseTool(
+      'mcp__cap-kit__propose_draft_offer_system_ai_model',
+      {},
+      {
+        signal: new AbortController().signal,
+        toolUseID: 'tu-sub-sysai',
+        requestId: 'req-sub-sysai',
+        agentID: 'subagent-eval-1',
+      }
+    );
+    expect(subDecision?.behavior).toBe('deny');
+
+    // 2. fresh install, no data: minimal coding-agent-config.json with empty agent config
+    const freshCfg = {
+      enabled_agents: [{ agent: 'CODING_AGENT_CLAUDE_CODE', config: {} }],
+    };
+    const { deps, proposals } = makeDeps({
+      apiCall: (method, path, query) => {
+        const decoded = decodeURIComponent(String(query?.path ?? path));
+        if (method === 'GET' && decoded.includes('/install.json')) {
+          return Promise.resolve({
+            content: Buffer.from(
+              JSON.stringify({
+                version: 1,
+                status: 'finished',
+                environment: 'dev',
+                release: 'a'.repeat(64),
+                inputs_digest: 'b'.repeat(64),
+              })
+            ).toString('base64'),
+          });
+        }
+        return Promise.resolve({});
+      },
+      runSql: (stmt) => {
+        if (stmt.includes('current_user()')) return Promise.resolve([['admin@example.com']]);
+        if (stmt.includes('/kit.yaml')) return Promise.resolve([[SAMPLE_KIT_YAML]]);
+        if (stmt.includes('/coding-agent-config.json')) return Promise.resolve([[JSON.stringify(freshCfg)]]);
+        if (stmt.includes('/kill-switch.json')) {
+          return Promise.resolve([[JSON.stringify({ killed_model_services: [] })]]);
+        }
+        return Promise.resolve([]);
+      },
+    });
+    const tools = createAssistantTools(deps);
+
+    // Refuses acknowledged_risks = false, undefined, "true", 1
+    for (const badAck of [false, undefined, 'true', 1]) {
+      const denied = await callTool(tools, 'propose_draft_offer_system_ai_model', {
+        changeId: 'chg-offer-denied',
+        agent: 'CODING_AGENT_CLAUDE_CODE',
+        model: 'system.ai.databricks-claude-sonnet-4-5',
+        acknowledged_risks: badAck,
+      });
+      expect(denied.isError).toBe(true);
+      expect(proposals).toHaveLength(0);
+    }
+
+    // Refuses invalid model & cap_assistant
+    for (const badModel of ['test_cat.cap_gateway.coding_default', 'system.ai.cap_assistant', 'system.ai.-bad']) {
+      const denied = await callTool(tools, 'propose_draft_offer_system_ai_model', {
+        changeId: 'chg-offer-bad-model',
+        agent: 'CODING_AGENT_CLAUDE_CODE',
+        model: badModel,
+        acknowledged_risks: true,
+      });
+      expect(denied.isError).toBe(true);
+      expect(proposals).toHaveLength(0);
+    }
+
+    // propose_draft_set_harness_models STILL refuses system.ai.*
+    const shmDenied = await callTool(tools, 'propose_draft_set_harness_models', {
+      changeId: 'chg-shm-sysai-denied',
+      agent: 'CODING_AGENT_CLAUDE_CODE',
+      modelServices: ['system.ai.databricks-claude-sonnet-4-5'],
+    });
+    expect(shmDenied.isError).toBe(true);
+    expect(proposals).toHaveLength(0);
+
+    // Succeeds with strict acknowledged_risks: true, sets isSafetyControl + requiresRiskAcknowledgement + 4 verbatim warnings
+    const okRes = await callTool(tools, 'propose_draft_offer_system_ai_model', {
+      changeId: 'chg-offer-ok-1',
+      agent: 'CODING_AGENT_CLAUDE_CODE',
+      model: 'system.ai.databricks-claude-sonnet-4-5',
+      acknowledged_risks: true,
+    });
+    expect(okRes.isError).toBeUndefined();
+    expect(proposals).toHaveLength(1);
+    expect(proposals[0].action).toBe('offer_system_ai_model');
+    expect(proposals[0].isSafetyControl).toBe(true);
+    expect(proposals[0].requiresRiskAcknowledgement).toBe(true);
+    expect(proposals[0].warnings).toEqual([
+      "The kill switch can't stop it.",
+      'It has no kit rate limit.',
+      'Every account user with system.ai access can call it anyway.',
+      "The kit hasn't tested a direct entry in a client list.",
+    ]);
+    expect(proposals[0].warnings).toEqual([...OFFER_SYSTEM_AI_WARNINGS]);
   });
 });

@@ -1109,6 +1109,13 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
         defaultModels: { default_model: 'cap_cat.cap_gateway.coding_fast' },
         note: 'Enable fast model',
       },
+      propose_draft_offer_system_ai_model: {
+        changeId: 'offer-sysai-1',
+        agent: 'CODING_AGENT_CLAUDE_CODE',
+        model: 'system.ai.databricks-claude-sonnet-4-5',
+        acknowledged_risks: true,
+        note: 'Offer direct system.ai model',
+      },
       propose_draft_set_harnesses: {
         changeId: 'harnesses-1',
         enableAgents: ['CODING_AGENT_CODEX'],
@@ -1163,10 +1170,28 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
       expect(raw.isError).toBeUndefined();
       const text = raw.content[0].text;
       const inner = text.slice(text.indexOf('\n') + 1, text.lastIndexOf('\n</untrusted_data>'));
-      const parsed = JSON.parse(inner) as { proposal: { proposalToken: string; action: string } };
+      const parsed = JSON.parse(inner) as {
+        proposal: { proposalToken: string; action: string; requiresRiskAcknowledgement?: boolean };
+      };
+      if (shortName === 'propose_draft_offer_system_ai_model') {
+        expect(parsed.proposal.requiresRiskAcknowledgement).toBe(true);
+        for (const badAck of [undefined, false, 'true', 1]) {
+          const deniedRes = await invoke('POST', '/api/cc/assistant/confirm-draft', {
+            headers: { 'x-forwarded-email': 'alice@example.com' },
+            body: {
+              proposalToken: parsed.proposal.proposalToken,
+              ...(badAck !== undefined ? { acknowledgedRisks: badAck } : {}),
+            },
+          });
+          expect(deniedRes.status).toBe(400);
+        }
+      }
       const confirmRes = await invoke('POST', '/api/cc/assistant/confirm-draft', {
         headers: { 'x-forwarded-email': 'alice@example.com' },
-        body: { proposalToken: parsed.proposal.proposalToken },
+        body: {
+          proposalToken: parsed.proposal.proposalToken,
+          ...(parsed.proposal.requiresRiskAcknowledgement ? { acknowledgedRisks: true } : {}),
+        },
       });
       expect(confirmRes.status, `confirm-draft failed for ${shortName}`).toBe(202);
       expect(confirmRes.body.action).toBe(parsed.proposal.action);

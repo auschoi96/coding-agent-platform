@@ -3,6 +3,8 @@
 
 import {
   KIT_YAML_COMMENTS_DROP_NOTICE,
+  OFFER_SYSTEM_AI_ACK_LABEL,
+  OFFER_SYSTEM_AI_WARNINGS,
   type AssistantDraftAction,
   type AssistantPageContext,
   type AssistantSessionDetail,
@@ -11,7 +13,7 @@ import {
   type AssistantUsageTotals,
 } from '../../../shared/assistant-types';
 
-export { KIT_YAML_COMMENTS_DROP_NOTICE };
+export { KIT_YAML_COMMENTS_DROP_NOTICE, OFFER_SYSTEM_AI_ACK_LABEL, OFFER_SYSTEM_AI_WARNINGS };
 
 export const DRAFT_EXPIRED_MESSAGE = 'Draft confirmation expired — ask the assistant to propose it again';
 export const TRACE_TRANSPARENCY_NOTE = "Prompts and replies are recorded in your workspace's unified trace table";
@@ -340,11 +342,17 @@ export async function deleteAssistantSession(sessionId: string): Promise<void> {
   }
 }
 
-export async function confirmAssistantDraft(proposalToken: string): Promise<ConfirmDraftResponse> {
+export async function confirmAssistantDraft(
+  proposalToken: string,
+  options?: { acknowledgedRisks?: boolean }
+): Promise<ConfirmDraftResponse> {
   const res = await fetch('/api/cc/assistant/confirm-draft', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ proposalToken }),
+    body: JSON.stringify({
+      proposalToken,
+      ...(options?.acknowledgedRisks !== undefined ? { acknowledgedRisks: options.acknowledgedRisks } : {}),
+    }),
   });
   const raw: unknown = await res.json().catch(() => null);
   if (!res.ok) {

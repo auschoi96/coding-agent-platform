@@ -10,7 +10,9 @@ import {
   HARNESS_SETTING_KEYS,
   KIT_DEFAULT_MODEL_SERVICES,
   MAX_MCP_SERVER_FQN_LEN,
+  OFFER_SYSTEM_AI_MODEL_RE,
 } from './input-edits';
+import { OFFER_SYSTEM_AI_WARNINGS } from '../shared/assistant-types';
 
 const REPO_ROOT = resolve(__dirname, '..', '..', '..', '..');
 const PY_CAC_PATH = resolve(REPO_ROOT, 'ops', 'cap_kit_ops', 'coding_agent_config.py');
@@ -86,5 +88,18 @@ describe('Python-to-TS source parity for coding-agent-config & draft_change.py',
     const pyOps = extractEditCodingAgentConfigOpsFromDraftChange(pyDraftSource);
     expect(pyOps.size).toBe(14);
     expect(new Set(EDIT_CODING_AGENT_CONFIG_OPS)).toEqual(pyOps);
+  });
+
+  it('matches OFFER_SYSTEM_AI_WARNINGS and OFFER_SYSTEM_AI_MODEL_RE in draft_change.py 100%', () => {
+    const warnBlock = /OFFER_SYSTEM_AI_WARNINGS[^=]*=\s*\(([\s\S]*?)\)/m.exec(pyDraftSource);
+    expect(warnBlock).not.toBeNull();
+    const pyWarnings = [...warnBlock![1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+    expect(pyWarnings).toHaveLength(4);
+    expect([...OFFER_SYSTEM_AI_WARNINGS]).toEqual(pyWarnings);
+
+    const reMatch = /OFFER_SYSTEM_AI_MODEL_RE\s*=\s*re\.compile\(r"([^"]+)"\)/m.exec(pyDraftSource);
+    expect(reMatch).not.toBeNull();
+    const pyPatternAsJs = reMatch![1].replace(/\\Z$/, '$');
+    expect(OFFER_SYSTEM_AI_MODEL_RE.source).toBe(pyPatternAsJs);
   });
 });

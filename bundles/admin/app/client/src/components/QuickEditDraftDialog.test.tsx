@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { act, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { MemoryRouter } from 'react-router';
 import { describe, expect, it, vi } from 'vitest';
@@ -8,18 +8,93 @@ import {
   MCP_ADD_MDM_CAVEAT,
   MCP_ADD_WARNINGS,
   MCP_KILL_MDM_CAVEAT,
+  OFFER_SYSTEM_AI_ACK_LABEL,
+  OFFER_SYSTEM_AI_WARNINGS,
   type PendingDraftProposal,
 } from '../../../shared/assistant-types';
+import { installTestDom, mountReact } from '../lib/test-dom';
+
+interface CapturedButton {
+  disabled: boolean;
+  variant?: string;
+  onClick?: () => void;
+  label: string;
+}
+
+interface CapturedCheckbox {
+  checked: boolean;
+  ariaLabel?: string;
+  onCheckedChange?: (checked: boolean | 'indeterminate') => void;
+}
+
+const uiCapture: {
+  buttons: CapturedButton[];
+  checkboxes: CapturedCheckbox[];
+} = {
+  buttons: [],
+  checkboxes: [],
+};
+
+function resetUiCapture(): void {
+  uiCapture.buttons.length = 0;
+  uiCapture.checkboxes.length = 0;
+}
+
+function nodeText(node: ReactNode): string {
+  if (typeof node === 'string' || typeof node === 'number') return String(node);
+  if (Array.isArray(node)) return node.map(nodeText).join('');
+  return '';
+}
 
 vi.mock('@databricks/appkit-ui/react', () => {
-  const passthrough = (tag: 'div' | 'span' | 'button' | 'textarea' | 'input' | 'label') => {
-    function MockUi({ children, value }: { children?: ReactNode; value?: string; [k: string]: unknown }) {
+  const passthrough = (tag: 'div' | 'span' | 'button' | 'textarea' | 'input' | 'label' | 'checkbox') => {
+    function MockUi({
+      children,
+      value,
+      variant,
+      disabled,
+      checked,
+      onClick,
+      onCheckedChange,
+      ...rest
+    }: {
+      children?: ReactNode;
+      value?: string;
+      variant?: string;
+      disabled?: boolean;
+      checked?: boolean;
+      onClick?: () => void;
+      onCheckedChange?: (checked: boolean | 'indeterminate') => void;
+      [k: string]: unknown;
+    }) {
+      const attrs = variant ? { 'data-variant': variant } : {};
       if (tag === 'textarea') return <textarea readOnly value={typeof value === 'string' ? value : ''} />;
+      if (tag === 'checkbox') {
+        const ariaLabel = typeof rest['aria-label'] === 'string' ? rest['aria-label'] : undefined;
+        uiCapture.checkboxes.push({
+          checked: Boolean(checked),
+          ariaLabel,
+          onCheckedChange,
+        });
+        return <input type="checkbox" readOnly checked={Boolean(checked)} aria-label={ariaLabel} />;
+      }
       if (tag === 'input') return <input readOnly value={typeof value === 'string' ? value : ''} />;
-      if (tag === 'button') return <button type="button">{children}</button>;
-      if (tag === 'span') return <span>{children}</span>;
+      if (tag === 'button') {
+        uiCapture.buttons.push({
+          disabled: Boolean(disabled),
+          variant,
+          onClick,
+          label: nodeText(children),
+        });
+        return (
+          <button type="button" disabled={Boolean(disabled)} {...attrs}>
+            {children}
+          </button>
+        );
+      }
+      if (tag === 'span') return <span {...attrs}>{children}</span>;
       if (tag === 'label') return <label>{children}</label>;
-      return <div>{children}</div>;
+      return <div {...attrs}>{children}</div>;
     }
     return MockUi;
   };
@@ -29,13 +104,23 @@ vi.mock('@databricks/appkit-ui/react', () => {
     AlertTitle: passthrough('div'),
     Badge: passthrough('span'),
     Button: passthrough('button'),
-    Checkbox: passthrough('input'),
+    Card: passthrough('div'),
+    CardContent: passthrough('div'),
+    CardDescription: passthrough('div'),
+    CardFooter: passthrough('div'),
+    CardHeader: passthrough('div'),
+    CardTitle: passthrough('div'),
+    Checkbox: passthrough('checkbox'),
     Dialog: passthrough('div'),
     DialogContent: passthrough('div'),
     DialogDescription: passthrough('div'),
     DialogFooter: passthrough('div'),
     DialogHeader: passthrough('div'),
     DialogTitle: passthrough('div'),
+    Empty: passthrough('div'),
+    EmptyDescription: passthrough('div'),
+    EmptyHeader: passthrough('div'),
+    EmptyTitle: passthrough('div'),
     Input: passthrough('input'),
     Label: passthrough('label'),
     Select: passthrough('div'),
@@ -43,6 +128,7 @@ vi.mock('@databricks/appkit-ui/react', () => {
     SelectItem: passthrough('div'),
     SelectTrigger: passthrough('div'),
     SelectValue: passthrough('span'),
+    Skeleton: passthrough('div'),
     Textarea: passthrough('textarea'),
   };
 });
@@ -310,5 +396,286 @@ describe('Family B v4 dialog pins (K1, U9)', () => {
       .replace(/&lt;/g, '<')
       .replace(/&gt;/g, '>');
     expect(html).toContain('Showing the first 200 MCP services; enter a full FQN manually if yours is missing.');
+  });
+});
+
+describe('Tier 2 offer_system_ai_model dialog & high-risk confirmation card', () => {
+  it('builds strict offer_system_ai_model quick-preview and quick-confirm payloads', () => {
+    const unackedPreview = buildQuickPreviewPayload({
+      kind: 'offer_system_ai_model',
+      changeId: ' chg-offer-1 ',
+      note: ' Direct model ',
+      service: '',
+      addPrincipalsText: '',
+      removePrincipals: [],
+      manualRemoveText: '',
+      agent: ' CODING_AGENT_CLAUDE_CODE ',
+      modelServicesText: '',
+      defaultModelsText: '',
+      systemAiModel: ' system.ai.databricks-claude-sonnet-4-5 ',
+      acknowledgedRisks: false,
+    });
+    expect(unackedPreview).toEqual({
+      kind: 'offer_system_ai_model',
+      changeId: 'chg-offer-1',
+      note: 'Direct model',
+      agent: 'CODING_AGENT_CLAUDE_CODE',
+      model: 'system.ai.databricks-claude-sonnet-4-5',
+      acknowledged_risks: false,
+    });
+
+    const ackedPreview = buildQuickPreviewPayload({
+      kind: 'offer_system_ai_model',
+      changeId: 'chg-offer-1',
+      note: '',
+      service: '',
+      addPrincipalsText: '',
+      removePrincipals: [],
+      manualRemoveText: '',
+      agent: 'CODING_AGENT_CLAUDE_CODE',
+      modelServicesText: '',
+      defaultModelsText: '',
+      systemAiModel: 'system.ai.databricks-claude-sonnet-4-5',
+      acknowledgedRisks: true,
+    });
+    expect(ackedPreview.acknowledged_risks).toBe(true);
+    expect('setAsDefault' in ackedPreview).toBe(false);
+    expect('set_as_default' in ackedPreview).toBe(false);
+
+    expect(buildQuickConfirmPayload('tok.1', { acknowledgedRisks: false })).toEqual({ proposalToken: 'tok.1' });
+    expect(buildQuickConfirmPayload('tok.1', { acknowledgedRisks: true })).toEqual({
+      proposalToken: 'tok.1',
+      acknowledgedRisks: true,
+    });
+  });
+
+  it('fresh install, no data: renders offer_system_ai_model form and confirmation card with red border, all 4 verbatim warnings, escaped invisible chars, and unchecked acknowledgement disabling buttons', () => {
+    // 1. Form view (fresh install, no context loaded yet)
+    resetUiCapture();
+    const formHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <QuickEditDraftDialog open onOpenChange={vi.fn()} initial={{ kind: 'offer_system_ai_model' }} />
+      </MemoryRouter>
+    )
+      .replace(/&#x27;|&#39;/g, "'")
+      .replace(/&amp;/g, '&');
+
+    expect(formHtml).toContain('border-destructive');
+    expect(formHtml).toContain("The kill switch can't stop it.");
+    expect(formHtml).toContain('It has no kit rate limit.');
+    expect(formHtml).toContain('Every account user with system.ai access can call it anyway.');
+    expect(formHtml).toContain("The kit hasn't tested a direct entry in a client list.");
+    expect(formHtml).toContain(OFFER_SYSTEM_AI_ACK_LABEL);
+
+    const formAckCheckbox = uiCapture.checkboxes.find((c) => c.ariaLabel === OFFER_SYSTEM_AI_ACK_LABEL);
+    expect(formAckCheckbox?.checked).toBe(false);
+    const previewBtn = uiCapture.buttons.find((b) => b.label.includes('Preview diff'));
+    expect(previewBtn?.disabled).toBe(true);
+
+    // 2. Confirmation card view (fresh install: [] -> [system.ai.*]) + invisible char escaping
+    resetUiCapture();
+    const offerProposal: PendingDraftProposal = {
+      proposalToken: 'tok.offer.dialog.1',
+      action: 'offer_system_ai_model',
+      displayAction: 'offer_system_ai_model',
+      changeId: 'chg-offer\u200B-1',
+      summary: 'Offer direct\u202E model on fresh install',
+      touchesAccess: false,
+      isSafetyControl: true,
+      requiresRiskAcknowledgement: true,
+      warnings: [...OFFER_SYSTEM_AI_WARNINGS, 'Invisible\u3164\uFFF9\uE000\u{E0001}tail'],
+      params: {
+        changeId: 'chg-offer-1',
+        agent: 'CODING_AGENT_CLAUDE_CODE',
+        model: 'system.ai.databricks-claude-sonnet-4-5',
+      },
+      diffLines: [
+        {
+          file: 'coding-agent-config.json',
+          path: 'enabled_agents[CODING_AGENT_CLAUDE_CODE].config.models.model_services',
+          op: 'set',
+          oldValue: [],
+          newValue: ['system.ai.databricks-claude-sonnet-4-5\u200B'],
+          accessImpact: false,
+        },
+      ],
+      installedDigest: 'a'.repeat(64),
+      baseRelease: 'b'.repeat(64),
+      expiresAt: '2026-12-01T10:00:00Z',
+    };
+
+    const cardHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <QuickEditDraftDialog
+          open
+          onOpenChange={vi.fn()}
+          initial={{ kind: 'offer_system_ai_model' }}
+          initialProposal={offerProposal}
+        />
+      </MemoryRouter>
+    )
+      .replace(/&#x27;|&#39;/g, "'")
+      .replace(/&amp;/g, '&')
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>');
+
+    expect(cardHtml).toContain('data-safety-control="true"');
+    expect(cardHtml).toContain('border-destructive');
+    expect(cardHtml).toContain('High-priority safety control');
+    for (const w of OFFER_SYSTEM_AI_WARNINGS) {
+      expect(cardHtml).toContain(w);
+    }
+    expect(cardHtml).toContain(OFFER_SYSTEM_AI_ACK_LABEL);
+    expect(cardHtml).toContain('chg-offer<U+200B>-1');
+    expect(cardHtml).toContain('Offer direct<U+202E> model on fresh install');
+    expect(cardHtml).toContain('Invisible<U+3164><U+FFF9><U+E000><U+E0001>tail');
+    expect(cardHtml).toContain('system.ai.databricks-claude-sonnet-4-5<U+200B>');
+
+    const confirmAckBox = uiCapture.checkboxes.find((c) => c.ariaLabel === OFFER_SYSTEM_AI_ACK_LABEL);
+    expect(confirmAckBox?.checked).toBe(false);
+    const confirmBtn = uiCapture.buttons.find((b) => b.label.includes('Confirm & Draft'));
+    expect(confirmBtn?.disabled).toBe(true);
+    expect(confirmBtn?.variant).toBe('destructive');
+  });
+
+  it('keeps Confirm & Draft disabled in QuickEditDraftDialog until acknowledgement checkbox is strictly checked === true, then POSTs acknowledgedRisks: true', async () => {
+    const dom = installTestDom();
+    const prevFetch = globalThis.fetch;
+    try {
+      const confirmRequests: Array<Record<string, unknown>> = [];
+      globalThis.fetch = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === '/api/cc/draft/quick-context') {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                catalog: 'cat',
+                target: 'prod',
+                defaultAgent: 'CODING_AGENT_CLAUDE_CODE',
+                killableServices: [],
+                killedModelServices: [],
+                grantedHarnessServices: [],
+                modelServiceUsers: [],
+                harnessAgents: [],
+                mcpServers: [],
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } }
+            )
+          );
+        }
+        if (url === '/api/cc/draft/quick-confirm') {
+          confirmRequests.push(
+            typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : {}
+          );
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                runId: 9888,
+                jobId: 777,
+                url: null,
+                changeId: 'chg-offer-live-1',
+                changeUrl: '/change-sets/chg-offer-live-1',
+              }),
+              { status: 202, headers: { 'Content-Type': 'application/json' } }
+            )
+          );
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify({ state: 'QUEUED', result: null, refusedReason: null }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        );
+      }) as typeof fetch;
+
+      const stableInitial = { kind: 'offer_system_ai_model' as const };
+      const stableProposal: PendingDraftProposal = {
+        proposalToken: 'tok.offer.live.1',
+        action: 'offer_system_ai_model',
+        displayAction: 'offer_system_ai_model',
+        changeId: 'chg-offer-live-1',
+        summary: "Offer direct model 'system.ai.databricks-claude-sonnet-4-5'",
+        touchesAccess: false,
+        isSafetyControl: true,
+        requiresRiskAcknowledgement: true,
+        warnings: [...OFFER_SYSTEM_AI_WARNINGS],
+        params: {
+          changeId: 'chg-offer-live-1',
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          model: 'system.ai.databricks-claude-sonnet-4-5',
+        },
+        installedDigest: 'a'.repeat(64),
+        baseRelease: 'b'.repeat(64),
+        expiresAt: '2026-12-01T10:00:00Z',
+      };
+
+      resetUiCapture();
+      const mounted = mountReact(
+        <MemoryRouter>
+          <QuickEditDraftDialog open onOpenChange={vi.fn()} initial={stableInitial} initialProposal={stableProposal} />
+        </MemoryRouter>,
+        dom.container
+      );
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      const ackBox = uiCapture.checkboxes.filter((c) => c.ariaLabel === OFFER_SYSTEM_AI_ACK_LABEL).pop();
+      const confirmBtn = uiCapture.buttons.filter((b) => b.label.includes('Confirm & Draft')).pop();
+      expect(ackBox?.checked).toBe(false);
+      expect(confirmBtn?.disabled).toBe(true);
+
+      // Direct click while unchecked MUST NOT call /api/cc/draft/quick-confirm
+      await act(async () => {
+        confirmBtn?.onClick?.();
+        await Promise.resolve();
+      });
+      expect(confirmRequests).toHaveLength(0);
+
+      // Checking with strict true enables Confirm & Draft
+      resetUiCapture();
+      act(() => {
+        ackBox?.onCheckedChange?.(true);
+      });
+      const firstAckBox = uiCapture.checkboxes.filter((c) => c.ariaLabel === OFFER_SYSTEM_AI_ACK_LABEL).pop();
+      const firstEnabledConfirm = uiCapture.buttons.filter((b) => b.label.includes('Confirm & Draft')).pop();
+      expect(firstAckBox?.checked).toBe(true);
+      expect(firstEnabledConfirm?.disabled).toBe(false);
+
+      // Non-boolean truthy value ('indeterminate') flips back to false and disables Confirm & Draft
+      resetUiCapture();
+      act(() => {
+        firstAckBox?.onCheckedChange?.('indeterminate');
+      });
+      const afterIndeterminateBox = uiCapture.checkboxes.filter((c) => c.ariaLabel === OFFER_SYSTEM_AI_ACK_LABEL).pop();
+      const afterIndeterminateConfirm = uiCapture.buttons.filter((b) => b.label.includes('Confirm & Draft')).pop();
+      expect(afterIndeterminateBox?.checked).toBe(false);
+      expect(afterIndeterminateConfirm?.disabled).toBe(true);
+
+      // Re-checking with strict true enables Confirm & Draft again
+      resetUiCapture();
+      act(() => {
+        afterIndeterminateBox?.onCheckedChange?.(true);
+      });
+      const enabledConfirm = uiCapture.buttons.filter((b) => b.label.includes('Confirm & Draft')).pop();
+      expect(enabledConfirm?.disabled).toBe(false);
+
+      // Clicking Confirm & Draft POSTs proposalToken + acknowledgedRisks: true
+      await act(async () => {
+        enabledConfirm?.onClick?.();
+        await Promise.resolve();
+      });
+      expect(confirmRequests).toEqual([
+        {
+          proposalToken: 'tok.offer.live.1',
+          acknowledgedRisks: true,
+        },
+      ]);
+
+      mounted.unmount();
+    } finally {
+      globalThis.fetch = prevFetch;
+      dom.cleanup();
+    }
   });
 });

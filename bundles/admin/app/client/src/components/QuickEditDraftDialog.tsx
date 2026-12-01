@@ -31,6 +31,8 @@ import {
   HARNESS_TRACING_METASTORE_WARNING,
   MCP_ADD_WARNINGS,
   MCP_KILL_MDM_CAVEAT,
+  OFFER_SYSTEM_AI_ACK_LABEL,
+  OFFER_SYSTEM_AI_WARNINGS,
   type PendingDraftProposal,
 } from '../../../shared/assistant-types';
 
@@ -44,6 +46,7 @@ export interface QuickEditInitialState {
   defaultModels?: Record<string, string>;
   mcpFqn?: string;
   settingKey?: string;
+  systemAiModel?: string;
 }
 
 interface McpServiceOption {
@@ -96,7 +99,9 @@ function defaultChangeId(kind: QuickEditKind): string {
                 ? 'add-mcp'
                 : kind === 'remove_mcp_server'
                   ? 'kill-mcp'
-                  : 'harness-models';
+                  : kind === 'offer_system_ai_model'
+                    ? 'offer-sysai'
+                    : 'harness-models';
   const now = new Date();
   const pad = (n: number) => String(n).padStart(2, '0');
   const stamp = `${now.getUTCFullYear()}${pad(now.getUTCMonth() + 1)}${pad(now.getUTCDate())}-${pad(now.getUTCHours())}${pad(now.getUTCMinutes())}${pad(now.getUTCSeconds())}`;
@@ -113,6 +118,8 @@ function dialogTitleForKind(kind: QuickEditKind): string {
       return 'Edit model service access';
     case 'set_harness_models':
       return 'Edit harness models';
+    case 'offer_system_ai_model':
+      return 'Offer system.ai model directly';
     case 'set_harnesses':
       return 'Edit harnesses';
     case 'set_harness_settings':
@@ -182,6 +189,9 @@ export function QuickEditDraftDialog({
   const [mcpFqn, setMcpFqn] = useState(initial?.mcpFqn ?? '');
   const [mcpServicesMenu, setMcpServicesMenu] = useState<McpServiceOption[]>(initialMcpServices);
   const [mcpServicesWarning, setMcpServicesWarning] = useState<string | null>(initialMcpServicesWarning);
+  const [systemAiModel, setSystemAiModel] = useState(initial?.systemAiModel ?? '');
+  const [formRiskAck, setFormRiskAck] = useState(false);
+  const [confirmRiskAck, setConfirmRiskAck] = useState(false);
 
   const [context, setContext] = useState<QuickEditContext | null>(null);
   const [contextLoading, setContextLoading] = useState(false);
@@ -191,6 +201,10 @@ export function QuickEditDraftDialog({
   const [error, setError] = useState<{ message: string; nextAction: string | null } | null>(null);
   const [proposal, setProposal] = useState<PendingDraftProposal | null>(initialProposal);
   const [confirmed, setConfirmed] = useState<QuickConfirmResponse | null>(null);
+
+  useEffect(() => {
+    setConfirmRiskAck(false);
+  }, [proposal?.proposalToken]);
 
   useEffect(() => {
     if (!open || !initial) return;
@@ -216,6 +230,9 @@ export function QuickEditDraftDialog({
     setMcpFqn(initial.mcpFqn ?? '');
     setMcpServicesMenu([]);
     setMcpServicesWarning(null);
+    setSystemAiModel(initial.systemAiModel ?? '');
+    setFormRiskAck(false);
+    setConfirmRiskAck(false);
     setProposal(initialProposal ?? null);
     setConfirmed(null);
     setError(null);
@@ -263,7 +280,7 @@ export function QuickEditDraftDialog({
           if (enabled.length > 0) setSelectedHarnesses(enabled);
           if (ctx.defaultAgent) setDefaultAgent(ctx.defaultAgent);
         }
-        if (initial.kind === 'set_harness_settings' && !initial.agent) {
+        if ((initial.kind === 'set_harness_settings' || initial.kind === 'offer_system_ai_model') && !initial.agent) {
           const first = ctx.harnessAgents[0]?.agent ?? 'CODING_AGENT_CLAUDE_CODE';
           setAgent(first);
         }
@@ -330,6 +347,8 @@ export function QuickEditDraftDialog({
         settingClear,
         settingValueText,
         mcpFqn,
+        systemAiModel,
+        acknowledgedRisks: formRiskAck,
       });
 
       const res = await fetch('/api/cc/draft/quick-preview', {
@@ -346,6 +365,7 @@ export function QuickEditDraftDialog({
         setError({ message: parsed.error, nextAction: parsed.nextAction });
         return;
       }
+      setConfirmRiskAck(false);
       setProposal(raw as PendingDraftProposal);
     } catch (e) {
       setError({ message: e instanceof Error ? e.message : String(e), nextAction: null });
@@ -354,8 +374,15 @@ export function QuickEditDraftDialog({
     }
   };
 
+  const needsConfirmRiskAck = Boolean(
+    proposal && (proposal.requiresRiskAcknowledgement || proposal.action === 'offer_system_ai_model')
+  );
+  const isSafetyProposal = Boolean(proposal && (proposal.isSafetyControl || needsConfirmRiskAck));
+  const confirmButtonDisabled = confirmLoading || (needsConfirmRiskAck && !confirmRiskAck);
+
   const handleConfirm = async () => {
     if (!proposal) return;
+    if (needsConfirmRiskAck && confirmRiskAck !== true) return;
     setError(null);
     setConfirmLoading(true);
     try {
@@ -365,7 +392,12 @@ export function QuickEditDraftDialog({
           'Content-Type': 'application/json',
           'X-CC-Action': 'draft-quick-confirm',
         },
-        body: JSON.stringify(buildQuickConfirmPayload(proposal.proposalToken)),
+        body: JSON.stringify(
+          buildQuickConfirmPayload(
+            proposal.proposalToken,
+            needsConfirmRiskAck ? { acknowledgedRisks: true } : undefined
+          )
+        ),
       });
       const raw: unknown = await res.json().catch(() => null);
       if (!res.ok) {
@@ -410,18 +442,18 @@ export function QuickEditDraftDialog({
           </div>
         ) : proposal ? (
           <div
-            data-safety-control={proposal.isSafetyControl ? 'true' : undefined}
+            data-safety-control={isSafetyProposal ? 'true' : undefined}
             className={
-              proposal.isSafetyControl
+              isSafetyProposal
                 ? 'space-y-3 text-xs rounded-lg border-2 border-destructive bg-destructive/10 p-3'
                 : 'space-y-3 text-xs'
             }
           >
-            {proposal.isSafetyControl && (
+            {isSafetyProposal && (
               <Alert variant="destructive" className="py-2">
                 <ShieldAlert className="size-4" />
                 <AlertTitle className="text-xs font-semibold">High-priority safety control</AlertTitle>
-                <AlertDescription className="text-[11px]">{proposal.summary}</AlertDescription>
+                <AlertDescription className="text-[11px]">{escapeInvisibleChars(proposal.summary)}</AlertDescription>
               </Alert>
             )}
 
@@ -435,10 +467,10 @@ export function QuickEditDraftDialog({
 
             {proposal.warnings && proposal.warnings.length > 0 && (
               <Alert
-                variant={proposal.isSafetyControl ? 'destructive' : undefined}
-                className={proposal.isSafetyControl ? 'py-2' : 'border-warning/50 bg-warning/10 py-2'}
+                variant={isSafetyProposal ? 'destructive' : undefined}
+                className={isSafetyProposal ? 'py-2' : 'border-warning/50 bg-warning/10 py-2'}
               >
-                <AlertTriangle className={proposal.isSafetyControl ? 'size-4' : 'size-4 text-warning-foreground'} />
+                <AlertTriangle className={isSafetyProposal ? 'size-4' : 'size-4 text-warning-foreground'} />
                 <AlertTitle className="text-xs font-semibold">Important warnings</AlertTitle>
                 <AlertDescription className="text-[11px]">
                   <ul className="list-disc pl-4 space-y-1">
@@ -459,8 +491,10 @@ export function QuickEditDraftDialog({
             )}
 
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/70 bg-muted/25 px-3 py-2">
-              <span className="text-foreground font-medium">{proposal.summary}</span>
-              <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]">{proposal.changeId}</code>
+              <span className="text-foreground font-medium">{escapeInvisibleChars(proposal.summary)}</span>
+              <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]">
+                {escapeInvisibleChars(proposal.changeId)}
+              </code>
             </div>
 
             {proposal.diffLines && proposal.diffLines.length > 0 && (
@@ -487,11 +521,11 @@ export function QuickEditDraftDialog({
                           className={line.accessImpact ? 'bg-destructive/5' : undefined}
                         >
                           <td className="px-2 py-1.5 align-top font-mono text-[10.5px] text-muted-foreground whitespace-nowrap">
-                            {line.file}
+                            {escapeInvisibleChars(line.file)}
                           </td>
                           <td className="px-2 py-1.5 align-top font-mono text-[10.5px] text-foreground break-all">
                             <div className="flex flex-wrap items-center gap-1">
-                              <span>{line.path}</span>
+                              <span>{escapeInvisibleChars(line.path)}</span>
                               {line.accessImpact && (
                                 <Badge variant="destructive" className="text-[9px] px-1 py-0 leading-tight">
                                   access
@@ -516,6 +550,17 @@ export function QuickEditDraftDialog({
               </div>
             )}
 
+            {needsConfirmRiskAck && (
+              <label className="flex items-start gap-2 rounded-md border border-destructive/50 bg-background/90 px-2.5 py-2 text-[11px] font-medium text-foreground cursor-pointer">
+                <Checkbox
+                  checked={confirmRiskAck}
+                  onCheckedChange={(checked) => setConfirmRiskAck(checked === true)}
+                  aria-label={OFFER_SYSTEM_AI_ACK_LABEL}
+                />
+                <span>{OFFER_SYSTEM_AI_ACK_LABEL}</span>
+              </label>
+            )}
+
             {error && <Failed error={error.message} nextAction={error.nextAction} />}
 
             <DialogFooter className="gap-2 sm:justify-between">
@@ -525,6 +570,7 @@ export function QuickEditDraftDialog({
                 size="sm"
                 disabled={confirmLoading}
                 onClick={() => {
+                  setConfirmRiskAck(false);
                   setProposal(null);
                   setError(null);
                 }}
@@ -535,9 +581,12 @@ export function QuickEditDraftDialog({
               <Button
                 type="button"
                 size="sm"
-                variant={proposal.isSafetyControl ? 'destructive' : 'default'}
-                disabled={confirmLoading}
-                onClick={() => void handleConfirm()}
+                variant={isSafetyProposal ? 'destructive' : 'default'}
+                disabled={confirmButtonDisabled}
+                onClick={() => {
+                  if (needsConfirmRiskAck && confirmRiskAck !== true) return;
+                  void handleConfirm();
+                }}
               >
                 <CheckCircle2 className="size-3.5 mr-1.5" />
                 {confirmLoading ? 'Starting cap-draft-change…' : 'Confirm & Draft'}
@@ -896,6 +945,62 @@ export function QuickEditDraftDialog({
               </div>
             )}
 
+            {kind === 'offer_system_ai_model' && (
+              <div className="space-y-3 rounded-lg border-2 border-destructive bg-destructive/10 p-3">
+                <Alert variant="destructive" className="py-2">
+                  <ShieldAlert className="size-4" />
+                  <AlertTitle className="text-xs font-semibold">
+                    High-risk safety control: offer a system.ai model directly (default is no)
+                  </AlertTitle>
+                  <AlertDescription className="text-[11px]">
+                    <ul className="list-disc pl-4 space-y-1">
+                      {OFFER_SYSTEM_AI_WARNINGS.map((w) => (
+                        <li key={w}>{escapeInvisibleChars(w)}</li>
+                      ))}
+                    </ul>
+                  </AlertDescription>
+                </Alert>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="space-y-1.5">
+                    <Label htmlFor="quick-offer-sysai-agent">Harness</Label>
+                    <Select value={agent} onValueChange={setAgent}>
+                      <SelectTrigger id="quick-offer-sysai-agent">
+                        <SelectValue placeholder="Select harness" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {(context?.harnessAgents.length
+                          ? context.harnessAgents.map((a) => a.agent)
+                          : ['CODING_AGENT_CLAUDE_CODE', 'CODING_AGENT_CODEX']
+                        ).map((h) => (
+                          <SelectItem key={h} value={h}>
+                            {h}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="quick-offer-sysai-model">Direct model (system.ai.&lt;model&gt;)</Label>
+                    <Input
+                      id="quick-offer-sysai-model"
+                      value={systemAiModel}
+                      onChange={(e) => setSystemAiModel(escapeInvisibleChars(e.target.value))}
+                      placeholder="system.ai.databricks-claude-sonnet-4-5"
+                      className="font-mono text-xs"
+                    />
+                  </div>
+                </div>
+                <label className="flex items-start gap-2 rounded-md border border-destructive/50 bg-background/90 px-2.5 py-2 text-xs font-medium cursor-pointer">
+                  <Checkbox
+                    checked={formRiskAck}
+                    onCheckedChange={(checked) => setFormRiskAck(checked === true)}
+                    aria-label={OFFER_SYSTEM_AI_ACK_LABEL}
+                  />
+                  <span>{OFFER_SYSTEM_AI_ACK_LABEL}</span>
+                </label>
+              </div>
+            )}
+
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="space-y-1.5">
                 <Label htmlFor="quick-change-id">Change ID</Label>
@@ -924,7 +1029,13 @@ export function QuickEditDraftDialog({
               <Button type="button" variant="outline" size="sm" onClick={() => onOpenChange(false)}>
                 Cancel
               </Button>
-              <Button type="button" size="sm" disabled={previewLoading} onClick={() => void handlePreview()}>
+              <Button
+                type="button"
+                size="sm"
+                variant={kind === 'offer_system_ai_model' ? 'destructive' : 'default'}
+                disabled={previewLoading || (kind === 'offer_system_ai_model' && !formRiskAck)}
+                onClick={() => void handlePreview()}
+              >
                 {previewLoading ? 'Computing diff…' : 'Preview diff'}
               </Button>
             </DialogFooter>
