@@ -312,3 +312,30 @@ def test_harbor_job_run_arm_rerun_excluded_refuses_missing_and_mismatched_finger
     assert (job_fresh / resume_guard.FINGERPRINT_FILENAME).is_file()
     assert len(fresh_calls) == 2
     assert "resume" in fresh_calls[1]
+
+
+def test_run_arm_older_killed_job_dir_without_fingerprint_fails_closed(tmp_path, monkeypatch):
+    """Picking an older, killed job_dir with no resume_fingerprint.json must fail closed and never resume."""
+    volume = tmp_path / "volume"
+    volume.mkdir()
+    local_out = tmp_path / "local_older_killed"
+    older_killed = local_out / "2026-11-30__12-00-00"
+    _setup_excluded_trial_job_dir(older_killed)
+    # No resume_fingerprint.json exists on the older killed job_dir (e.g. killed mid-run before fingerprinting).
+    assert not (older_killed / resume_guard.FINGERPRINT_FILENAME).exists()
+
+    plan, args = _make_plan_and_args(tmp_path, local_out, volume)
+    calls: list[list[str]] = []
+
+    def fake_run_no_new_dir(cmd, env=None, cwd=None, stdout=None, **_):
+        # Simulates harbor exiting without creating a newer job_dir, so run_arm picks the older killed job_dir.
+        calls.append(list(cmd))
+        return SimpleNamespace(returncode=1)
+
+    monkeypatch.setattr(harbor_job.subprocess, "run", fake_run_no_new_dir)
+    monkeypatch.setattr(harbor_job, "to_rerun", lambda jd: [(jd / "t__1", "AgentTimeoutError")])
+
+    with pytest.raises(ValueError, match="missing"):
+        harbor_job.run_arm(plan, args, {}, (), lambda _p: [])
+    assert not (older_killed / resume_guard.FINGERPRINT_FILENAME).exists()
+    assert len(calls) == 1  # harbor job resume was NEVER invoked on the older killed dir
