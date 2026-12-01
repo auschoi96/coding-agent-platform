@@ -1019,3 +1019,30 @@ def test_drift_check_refuses_what_isnt_its(world, capsys, extra, drop, says):
     with pytest.raises(SystemExit):
         drift_run(world(), extra=extra, drop=drop)
     assert says in capsys.readouterr().out
+
+
+# ---- command_center_group's check runs before any stage in apply and drift-check too ----
+
+@pytest.mark.parametrize("mode", ["apply", "drift-check"])
+def test_a_command_center_group_the_workspace_cant_see_stops_apply_and_drift_check_before_any_stage(world, capsys, mode):
+    w = world()
+    runner = w.runner(core=[bundle_plan_json(CORE)], tf_plans=(2,))
+    for b in ("core", "admin"):
+        runner.values["vars"][b]["command_center_group"] = "nobody-here"
+    with pytest.raises(SystemExit):
+        if mode == "apply":
+            client = Client(workspace=w.workspace)
+            client.api_client.jobs = w.jobs
+            client.api_client.workspace_groups = []
+            (w.tmp_path / "w").mkdir(exist_ok=True)
+            deploy_run(w.kit, w.kit_tools, *w.argv, runner=runner, client=client, work_root=w.tmp_path / "w")
+        else:
+            argv = ["--env", ENV, "--config", str(w.config), "--mode", "drift-check", "--approvers-group", GROUP, "--job-run", str(RUN)]
+            a = w.kit["deploy"].parse(["--release-zip", str(w.kit["zip"]), "--release", w.kit["anchor"], "--env", "dev", *argv])
+            client = Client(workspace=w.workspace)
+            client.api_client.jobs = Jobs(a)
+            client.api_client.workspace_groups = []
+            (w.tmp_path / "w").mkdir(exist_ok=True)
+            deploy_run(w.kit, w.kit_tools, *argv, runner=runner, client=client, work_root=w.tmp_path / "w")
+    assert "no workspace group has that name" in capsys.readouterr().out
+    assert not [c for c in runner.calls if c["cmd"][:2] == ["databricks", "bundle"]] and applied_tf(runner) == []

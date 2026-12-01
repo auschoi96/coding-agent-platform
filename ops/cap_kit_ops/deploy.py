@@ -1690,6 +1690,30 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
     return a
 
 
+def command_center_group_check(client, group: str | None) -> None:
+    """kit.yaml's command_center_group, when it names one (the bundles' default, admins, needs no check): a workspace group the workspace
+    can see, the way the notebook finds admins (workspace SCIM by displayName), exactly one. core and admin name it in CAN_USE entries,
+    and a deploy naming a group the workspace can't see fails partway, so a plan with one never reaches an approver. An account group
+    shows here only once it's assigned to the workspace. Read as cap-ci, a workspace admin."""
+    from databricks.sdk.errors import DatabricksError
+
+    if group is None or group == "admins":
+        return
+    if not group.strip() or '"' in group or "\\" in group:
+        refuse(f"command_center_group {group!r} isn't a group name a filter can hold: name the workspace group plainly")
+    try:
+        found = (client.api_client.do("GET", "/api/2.0/preview/scim/v2/Groups",
+                                      query={"filter": f'displayName eq "{group}"', "attributes": "id,displayName"}) or {}).get("Resources") or []
+    except DatabricksError as error:  # the class only
+        refuse(f"the workspace's groups can't be read as cap-ci ({type(error).__name__}), so command_center_group {group!r} can't be checked")
+    found = [g for g in found if g.get("displayName") == group]
+    if len(found) != 1:
+        refuse(f"command_center_group {group!r}: " + ("no workspace group has that name" if not found else f"{len(found)} groups have that name")
+               + ". core and admin give it CAN_USE on cap-evals and the command center, so it must be one group the workspace can see; "
+               "an account group must be assigned to the workspace first")
+    say("command_center_group", ok=True, group=group)
+
+
 def job_spec_values(settings: dict) -> dict[str, str]:
     """The literal --release-zip, --release, --env and --config in a cap-deploy Job's task parameters (the spec install wrote)."""
     params = ((((settings.get("tasks") or [{}])[0]).get("python_wheel_task") or {}).get("parameters")) or []
@@ -2025,6 +2049,8 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
         if a.mode == "remove" and (target == "dev" or a.env == "dev"):
             refuse("--mode remove never runs on the kit's own dev environment (target dev): it removes an adopter's install")
         say("values", target=target, bundles={b: sorted(v) for b, v in values["vars"].items()})
+        if a.mode in ("plan", "bootstrap", "apply", "drift-check"):  # before any stage: core and admin grant it CAN_USE
+            command_center_group_check(client, values["vars"].get("core", {}).get("command_center_group"))
         if a.mode == "remove":
             if record is not None and record["environment"] != a.env:
                 refuse(f"{record_at} records environment {record['environment']}'s install, and this run is --env {a.env}: remove mode "

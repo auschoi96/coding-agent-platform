@@ -59,9 +59,9 @@ The top-bar `Assistant` button (`Cmd+K`) opens a collapsible assistant drawer fo
 ## What the viewing admin needs
 
 `SELECT` on the kit's views and tables (membership in Terraform's `obs_readers` and `eval_readers`), `SELECT` on `system.lakeflow`
-(Job runs), `CAN_USE` on the `cap-evals` warehouse, and read access to `kit_folder` (bundle state). Workspace admins have the warehouse
-through `admins`; for anyone else, add an entry under its `permissions` in `bundles/core/resources/sql_warehouses.yml` (core's deploys
-remove grants made elsewhere). A panel whose source the admin
+(Job runs), `CAN_USE` on the `cap-evals` warehouse and on this app, and read access to `kit_folder` (bundle state). Workspace admins have
+both through `admins`. For anyone else, name a workspace group in `config/<env>/kit.yaml`'s `command_center_group` (default `admins`): `bundles/core`
+and this bundle give it `CAN_USE` on the warehouse and the app (core's deploys remove grants made elsewhere, so don't add them by hand). A panel whose source the admin
 can't read shows the error; the other panels still load.
 
 To plan, approve and apply change sets, an admin also needs: direct membership of the approvers account group `cap-approvers-<workspace_id>-<env>` (its SELECT and MODIFY on the approvals table come with it), and `READ VOLUME` on `cap_ops.changes`. The notebook's approve needs the same. The volume's owner, the admin who ran prepare, has it already.

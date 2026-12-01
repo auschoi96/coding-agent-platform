@@ -429,3 +429,50 @@ run "identity_and_derived_keys_cant_be_set_per_bundle" {
     error_message = "No override reaches a bundle's values: they stay the shared keys' and the derived ones."
   }
 }
+
+run "command_center_group_goes_to_core_and_admin_only" {
+  command = plan
+  variables {
+    config_file      = "tests/fixtures/config-empty.json"
+    kill_switch_file = "tests/fixtures/kill-switch-empty.json"
+    environment      = "prod"
+    kit_file         = "tests/fixtures/kit-prod-cc-platform-admins.yaml"
+  }
+  assert {
+    condition     = output.problems == []
+    error_message = "A named workspace group passes: ${join("; ", output.problems)}"
+  }
+  assert {
+    condition = (output.vars.core.command_center_group == "platform-admins" && output.vars.admin.command_center_group == "platform-admins"
+    && !contains(keys(output.vars.telemetry), "command_center_group") && !contains(keys(output.vars.evals), "command_center_group"))
+    error_message = "The shared key reaches the two bundles that grant it CAN_USE (core's cap-evals, admin's app), and no other."
+  }
+}
+
+run "without_command_center_group_the_bundles_default_applies" {
+  command = plan
+  variables {
+    config_file      = "tests/fixtures/config-empty.json"
+    kill_switch_file = "tests/fixtures/kill-switch-empty.json"
+    environment      = "prod"
+    kit_file         = "tests/fixtures/kit-prod.yaml"
+  }
+  assert {
+    condition     = !contains(keys(output.vars.core), "command_center_group") && !contains(keys(output.vars.admin), "command_center_group")
+    error_message = "No key, no value: the bundles' own default, admins, applies."
+  }
+}
+
+run "command_center_group_users_is_refused" {
+  command = plan
+  variables {
+    config_file      = "tests/fixtures/config-empty.json"
+    kill_switch_file = "tests/fixtures/kill-switch-empty.json"
+    environment      = "prod"
+    kit_file         = "tests/fixtures/kit-prod-cc-users.yaml"
+  }
+  assert {
+    condition     = anytrue([for p in output.problems : strcontains(p, "\"users\" is every workspace user")])
+    error_message = "users, every workspace user, is refused: ${join("; ", output.problems)}"
+  }
+}

@@ -55,6 +55,7 @@ ACCESS_KEYS = ("terraform.eval_job_deployers", "terraform.obs_readers", "terrafo
                "terraform.trace_readers", "terraform.trace_writers", "terraform.model_service_users", "terraform.secret_recorders",
                "terraform.grant_policies", "terraform.trace_table", "terraform.trace_row_filter_function", "terraform.admin_app_name",
                "terraform.extra_model_services", "terraform.developer_owned_model_services", "bundles.admin.admin_user",
+               "command_center_group",
                "bundles.evals.session_reviewers", "bundles.evals.integrity_reviewers")
 # What the review queues' reviewers see, said in the flag so an approver knows what they grant (the owner's ask; session_review.py and
 # review.py).
