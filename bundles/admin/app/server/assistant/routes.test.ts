@@ -1686,6 +1686,16 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
     expect(prompt).toContain('mode = upgrade');
     expect(prompt).toMatch(/trust only the release page's anchor/i);
   });
+
+  it('buildAssistantSystemPrompt directs assistant to call get_admin_recipe_guide for terminal/release/admin-only recipes', () => {
+    const prompt = buildAssistantSystemPrompt(ENV);
+    expect(prompt).toContain('get_admin_recipe_guide');
+    expect(prompt).toContain('why_terminal_or_release');
+    expect(prompt).toContain('terminal_steps');
+    expect(prompt).toContain('doc_links');
+    expect(prompt).toContain('in_app_alternatives');
+    expect(prompt).toMatch(/never refuse without giving the recipe/i);
+  });
 });
 
 describe('Assistant cost footer 3-tier resolution (observed SSE model -> UC primary destination -> cost unknown)', () => {

@@ -738,6 +738,7 @@ async function invokeAllAssistantTools(tools: AssistantToolsList, setSource: (s:
   const sampleArgs: Record<string, Record<string, unknown>> = {
     get_install_status: {},
     get_release_status: {},
+    get_admin_recipe_guide: { topic: 'add_governed_model' },
     list_change_sets: { limit: 10 },
     get_change_set: { changeId: 'chg-001' },
     list_eval_runs: { limit: 10, harness: 'claude-code' },

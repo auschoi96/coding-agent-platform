@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
+import { ADMIN_RECIPE_TOPICS } from '../../shared/admin-recipes';
 import type { PendingDraftProposal } from '../../shared/assistant-types';
 import {
   ASSISTANT_ALL_TOOL_NAMES,
@@ -332,16 +333,18 @@ function unwrapUntrusted(res: ToolResult, expectedSource: string): Record<string
 }
 
 describe('PR-8 Assistant Tools Catalog & Subagents', () => {
-  it('registers exact 18 tools (11 read + 7 draft) and zero forbidden or unimplemented tools', () => {
+  it('registers exact 19 tools (12 read + 7 draft) and zero forbidden or unimplemented tools', () => {
     const { deps } = makeDeps();
     const tools = createAssistantTools(deps);
     const prefixedNames = tools.map((t) => `mcp__${ASSISTANT_SERVER_NAME}__${t.name}`);
 
     expect(prefixedNames).toEqual([...ASSISTANT_ALL_TOOL_NAMES]);
-    expect(ASSISTANT_READ_TOOL_NAMES).toHaveLength(11);
+    expect(ASSISTANT_READ_TOOL_NAMES).toHaveLength(12);
     expect(ASSISTANT_READ_TOOL_NAMES).toContain('mcp__cap-kit__get_release_status');
+    expect(ASSISTANT_READ_TOOL_NAMES).toContain('mcp__cap-kit__get_admin_recipe_guide');
     expect(ASSISTANT_DRAFT_TOOL_NAMES).toHaveLength(7);
     expect(ASSISTANT_DRAFT_TOOL_NAMES).not.toContain('mcp__cap-kit__get_release_status');
+    expect(ASSISTANT_DRAFT_TOOL_NAMES).not.toContain('mcp__cap-kit__get_admin_recipe_guide');
     expect(ASSISTANT_DRAFT_TOOL_NAMES).toContain('mcp__cap-kit__propose_draft_edit_inputs');
     expect(ASSISTANT_DRAFT_TOOL_NAMES).toContain('mcp__cap-kit__propose_draft_kill_model_service');
     expect(ASSISTANT_DRAFT_TOOL_NAMES).toContain('mcp__cap-kit__propose_draft_restore_model_service');
@@ -1728,5 +1731,91 @@ describe('Release L2 get_release_status (read-only upgrade guide)', () => {
     expect(missingBody.volumeReadable).toBe(false);
     expect(missingBody.newestUploadedZip).toBeNull();
     expect(missingBody.newestStoredRelease).toBeNull();
+  });
+});
+
+describe('I-10 get_admin_recipe_guide (read-only admin recipe guide)', () => {
+  it('performs zero writes, zero API/SQL calls, and zero fetch calls across all 11 topics, list, and keyword search', async () => {
+    const fetchSpy = vi.fn(() => {
+      throw new Error('fetch must NEVER be called by get_admin_recipe_guide');
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+
+    try {
+      const noWriteDeps: AssistantToolDeps = {
+        catalog: 'test_cat',
+        kitFolder: '/Workspace/Users/admin/kit',
+        target: 'prod',
+        warehouse: 'wh-123',
+        apiCall: vi.fn(() => Promise.reject(new Error('apiCall must not be called'))),
+        runSql: vi.fn(() => Promise.reject(new Error('runSql must not be called'))),
+        proposeDraft: vi.fn(() => {
+          throw new Error('proposeDraft must not be called');
+        }),
+      };
+      const tools = createAssistantTools(noWriteDeps);
+
+      // Omitted args -> full catalog
+      const catalogRes = await callTool(tools, 'get_admin_recipe_guide', {});
+      expect(catalogRes.isError).toBeUndefined();
+      const catalogBody = unwrapUntrusted(catalogRes, 'get_admin_recipe_guide');
+      expect(catalogBody.readOnly).toBe(true);
+      expect(catalogBody.mode).toBe('catalog');
+      expect(catalogBody.recipes).toHaveLength(11);
+
+      // Explicit topic: 'list' -> full catalog
+      const listRes = await callTool(tools, 'get_admin_recipe_guide', { topic: 'list' });
+      expect(listRes.isError).toBeUndefined();
+      const listBody = unwrapUntrusted(listRes, 'get_admin_recipe_guide');
+      expect(listBody.mode).toBe('catalog');
+      expect(listBody.recipes).toHaveLength(11);
+
+      // Every single topic returns structured JSON with concrete steps and doc links
+      for (const topic of ADMIN_RECIPE_TOPICS) {
+        const res = await callTool(tools, 'get_admin_recipe_guide', { topic });
+        expect(res.isError).toBeUndefined();
+        const body = unwrapUntrusted(res, 'get_admin_recipe_guide');
+        expect(body.readOnly).toBe(true);
+        expect(body.mode).toBe('recipe');
+        const recipe = body.recipe as Record<string, unknown>;
+        expect(recipe.topic).toBe(topic);
+        expect(typeof recipe.title).toBe('string');
+        expect(typeof recipe.why_terminal_or_release).toBe('string');
+        expect(typeof recipe.who_can_run).toBe('string');
+        expect(Array.isArray(recipe.terminal_steps)).toBe(true);
+        expect((recipe.terminal_steps as unknown[]).length).toBeGreaterThanOrEqual(2);
+        expect(Array.isArray(recipe.doc_links)).toBe(true);
+        expect((recipe.doc_links as unknown[]).length).toBeGreaterThanOrEqual(1);
+        expect(Array.isArray(recipe.in_app_alternatives)).toBe(true);
+      }
+
+      // Keyword search matches without echoing untrusted query text
+      const searchRes = await callTool(tools, 'get_admin_recipe_guide', {
+        query: 'how do I add a model with <script>alert(1)</script>?',
+      });
+      expect(searchRes.isError).toBeUndefined();
+      const searchBody = unwrapUntrusted(searchRes, 'get_admin_recipe_guide');
+      expect(searchBody.readOnly).toBe(true);
+      expect(searchBody.mode).toBe('search');
+      expect(searchBody.matchedCount).toBeGreaterThan(0);
+      expect(JSON.stringify(searchBody)).not.toContain('<script>');
+      const matchedRecipes = searchBody.recipes as Array<{ topic: string }>;
+      expect(matchedRecipes[0]?.topic).toBe('add_governed_model');
+
+      // Unknown query falls back gracefully to catalog (never refuses)
+      const fallbackRes = await callTool(tools, 'get_admin_recipe_guide', { query: 'zzzz_unknown_xyz' });
+      expect(fallbackRes.isError).toBeUndefined();
+      const fallbackBody = unwrapUntrusted(fallbackRes, 'get_admin_recipe_guide');
+      expect(fallbackBody.mode).toBe('catalog');
+      expect(fallbackBody.matchedCount).toBe(0);
+      expect(fallbackBody.recipes).toHaveLength(11);
+
+      expect(noWriteDeps.apiCall).not.toHaveBeenCalled();
+      expect(noWriteDeps.runSql).not.toHaveBeenCalled();
+      expect(noWriteDeps.proposeDraft).not.toHaveBeenCalled();
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
