@@ -60,8 +60,8 @@ export function buildSkillPublishCommands(
 
 export const SKILL_ROLLOUT_CAVEATS = [
   SKILL_UC_PUBLISH_NOTICE,
-  'Default Storage catalogs (gap 41): Unity Catalog skill upload fails with HTTP 501 on Default Storage catalogs; customer-managed catalog storage is required.',
-  'Reader grants & MDM machines (gap 62): Terraform grants `USE_SCHEMA` and `READ_VOLUME` on `cap_skills_stable` and `cap_skills_beta` only to `model_service_users` and `cap-probe`, and skills do not reach MDM-managed machines (non-MDM machines install them on the next `ug configure`).',
+  'Default Storage catalogs: Unity Catalog skill upload fails with HTTP 501 on Default Storage catalogs; customer-managed catalog storage is required.',
+  'Reader grants & MDM machines: Terraform grants `USE_SCHEMA` and `READ_VOLUME` on `cap_skills_stable` and `cap_skills_beta` only to `model_service_users` and `cap-probe`, and skills do not reach MDM-managed machines (non-MDM machines install them on the next `ug configure`).',
 ] as const;
 
 export interface PendingDraftProposal {

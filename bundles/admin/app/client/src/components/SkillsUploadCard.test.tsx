@@ -174,7 +174,8 @@ describe('SkillsUploadCard & SkillProposalDetails', () => {
     expect(drawerHtml).toContain(
       'databricks ai-gateway finalize-skill skills/cap_cat.cap_skills_stable.team-linter-v2'
     );
-    expect(drawerHtml).toContain('Default Storage catalogs (gap 41)');
+    expect(drawerHtml).toContain('Default Storage catalogs:');
+    expect(drawerHtml).not.toMatch(/\bgap\s+\d+/i);
     expect(drawerHtml).toContain('MDM-managed machines');
 
     // Previous version unified diff rendered
@@ -214,7 +215,7 @@ describe('SkillsUploadCard & SkillProposalDetails', () => {
 
     // Visible red <U+XXXX> escapes for Default_Ignorable_Code_Point chars (ZWNJ, ZWJ, VS16, CGJ, Hangul filler) + registerInConfig warning
     const cfMd =
-      '---\nname: persian-skill\ndescription: "Persian ZWNJ"\n---\n\nمی\u200cخواهم \ud83d\udc69\u200d\ud83d\udcbb \u2764\ufe0f a\u034fb \u3164\n';
+      '---\nname: persian-skill\ndescription: "Persian ZWNJ"\n---\n\nمی\u200cخواهم \ud83d\udc69\u200d\ud83d\udcbb \u2764\ufe0f a\u034fb \u3164 \ufff9\n';
     const cfHtml = renderToStaticMarkup(
       <SkillProposalDetails
         proposal={{
@@ -244,6 +245,8 @@ describe('SkillsUploadCard & SkillProposalDetails', () => {
     expect(cfHtml).toContain('&lt;U+FE0F&gt;');
     expect(cfHtml).toContain('&lt;U+034F&gt;');
     expect(cfHtml).toContain('&lt;U+3164&gt;');
+    expect(cfHtml).toContain('&lt;U+FFF9&gt;');
+    expect(cfHtml).not.toMatch(/\bgap\s+\d+/i);
     expect(cfHtml).toContain('will reference');
     expect(cfHtml).toContain('unpublished skill');
     expect(cfHtml).toContain('ug configure');

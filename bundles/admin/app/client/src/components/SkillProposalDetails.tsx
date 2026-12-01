@@ -7,8 +7,8 @@ import {
   type PendingDraftProposal,
 } from '../../../shared/assistant-types';
 
-const INVISIBLE_CHAR_SPLIT_RE = /([\p{Default_Ignorable_Code_Point}\p{Co}])/gu;
-const INVISIBLE_CHAR_TEST_RE = /[\p{Default_Ignorable_Code_Point}\p{Co}]/u;
+const INVISIBLE_CHAR_SPLIT_RE = /([\p{Default_Ignorable_Code_Point}\p{Cf}\p{Co}])/gu;
+const INVISIBLE_CHAR_TEST_RE = /[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Co}]/u;
 
 function formatCodePointEscape(ch: string): string {
   const cp = ch.codePointAt(0);

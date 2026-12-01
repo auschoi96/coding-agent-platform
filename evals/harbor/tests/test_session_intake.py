@@ -1064,34 +1064,49 @@ def test_ingest_staging_symlink_regular_file_and_size_limit_refused(tmp_path):
     assert not big_stage.exists()
 
 
-def test_sweep_stale_staging_and_purge_table_expired_integration(tmp_path):
+def test_sweep_stale_staging_and_purge_table_expired_integration(tmp_path, capsys):
     import os
 
     vol = tmp_path / "benchmark_sessions"
     old_stage = vol / "_staging" / "ex-stale"
     fresh_stage = vol / "_staging" / "ex-fresh"
+    empty_stage = vol / "_staging" / "ex-empty"
     old_stage.mkdir(parents=True)
     fresh_stage.mkdir(parents=True)
-    (old_stage / "raw.jsonl").write_text("stale\n", encoding="utf-8")
-    (fresh_stage / "raw.jsonl").write_text("fresh\n", encoding="utf-8")
+    empty_stage.mkdir(parents=True)
+    old_file = old_stage / "raw.jsonl"
+    fresh_file = fresh_stage / "raw.jsonl"
+    old_file.write_text("stale\n", encoding="utf-8")
+    fresh_file.write_text("fresh\n", encoding="utf-8")
 
     now = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
     old_ts = (now - timedelta(hours=25)).timestamp()
     fresh_ts = (now - timedelta(hours=2)).timestamp()
-    os.utime(old_stage, (old_ts, old_ts))
-    os.utime(fresh_stage, (fresh_ts, fresh_ts))
+    # Set file mtimes, and intentionally set fresh_stage and empty_stage dir mtime=0
+    # (UC Volume directory prefixes synthesize dir mtime; sweep must trust newest file mtime only).
+    os.utime(old_file, (old_ts, old_ts))
+    os.utime(old_stage, (fresh_ts, fresh_ts))
+    os.utime(fresh_file, (fresh_ts, fresh_ts))
+    os.utime(fresh_stage, (0, 0))
+    os.utime(empty_stage, (0, 0))
 
-    # Dry-run lists stale without deleting.
+    # Dry-run lists stale without deleting, keeps dir-mtime=0 with fresh file and empty folder.
     assert si.sweep_stale_staging(vol, dry_run=True, now=now) == ["ex-stale"]
-    assert old_stage.exists() and fresh_stage.exists()
+    assert old_stage.exists() and fresh_stage.exists() and empty_stage.exists()
+    out_dry = capsys.readouterr().out
+    assert "ex-stale" in out_dry
+    assert "ex-fresh" not in out_dry and "ex-empty" not in out_dry
 
     # purge_table_expired sweeps stale staging even when the Delta table has zero expired rows.
     spark = _FakeRetentionSpark("cat.cap_evals.benchmark_examples", [])
     assert si.purge_table_expired(spark, vol, "cat.cap_evals.benchmark_examples", now=now) == []
-    assert not old_stage.exists() and fresh_stage.exists()
+    assert not old_stage.exists() and fresh_stage.exists() and empty_stage.exists()
+    out_real = capsys.readouterr().out
+    assert "ex-stale" in out_real
+    assert "raw.jsonl" not in out_real
 
 
-def test_sweep_stale_skills_staging_folders_and_symlink_guards(tmp_path):
+def test_sweep_stale_skills_staging_folders_and_symlink_guards(tmp_path, capsys, monkeypatch):
     import os
 
     vol = tmp_path / "benchmark_sessions"
@@ -1100,16 +1115,27 @@ def test_sweep_stale_skills_staging_folders_and_symlink_guards(tmp_path):
     old_a = vol / "_skills_staging" / user_stale_only / "stg-aaaaaaaaaaaaaaaaaaaaaaaa"
     old_b = vol / "_skills_staging" / user_mixed / "stg-bbbbbbbbbbbbbbbbbbbbbbbb"
     fresh_c = vol / "_skills_staging" / user_mixed / "stg-cccccccccccccccccccccccc"
+    empty_e = vol / "_skills_staging" / user_mixed / "stg-eeeeeeeeeeeeeeeeeeeeeeee"
     for d in (old_a, old_b, fresh_c):
         d.mkdir(parents=True)
         (d / "SKILL.md").write_text("---\nname: s\ndescription: \"d\"\n---\n\n# Body\n", encoding="utf-8")
+    (fresh_c / "refs").mkdir()
+    (fresh_c / "refs" / "helper.txt").write_text("nested fresh\n", encoding="utf-8")
+    empty_e.mkdir(parents=True)
 
     now = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
     old_ts = (now - timedelta(hours=25)).timestamp()
     fresh_ts = (now - timedelta(hours=2)).timestamp()
-    os.utime(old_a, (old_ts, old_ts))
-    os.utime(old_b, (old_ts, old_ts))
-    os.utime(fresh_c, (fresh_ts, fresh_ts))
+    # All files in old_a/old_b are >24h (even with fresh dir mtime); fresh_c has dir mtime=0 and
+    # old SKILL.md but a fresh nested file so newest file mtime keeps it; empty_e has dir mtime=0 and no files.
+    os.utime(old_a / "SKILL.md", (old_ts, old_ts))
+    os.utime(old_a, (fresh_ts, fresh_ts))
+    os.utime(old_b / "SKILL.md", (old_ts, old_ts))
+    os.utime(old_b, (fresh_ts, fresh_ts))
+    os.utime(fresh_c / "SKILL.md", (old_ts, old_ts))
+    os.utime(fresh_c / "refs" / "helper.txt", (fresh_ts, fresh_ts))
+    os.utime(fresh_c, (0, 0))
+    os.utime(empty_e, (0, 0))
 
     # Dry-run reports stale _skills_staging entries without deleting
     dry = si.sweep_stale_staging(vol, dry_run=True, now=now)
@@ -1117,15 +1143,39 @@ def test_sweep_stale_skills_staging_folders_and_symlink_guards(tmp_path):
         f"_skills_staging/{user_stale_only}/stg-aaaaaaaaaaaaaaaaaaaaaaaa",
         f"_skills_staging/{user_mixed}/stg-bbbbbbbbbbbbbbbbbbbbbbbb",
     ]
-    assert old_a.exists() and old_b.exists() and fresh_c.exists()
+    assert old_a.exists() and old_b.exists() and fresh_c.exists() and empty_e.exists()
+    capsys.readouterr()
 
-    # Real sweep deletes stale folders + empty user_hash dir, keeps fresh folder & its parent
+    # Real sweep deletes stale folders + empty user_hash dir, keeps dir-mtime=0 fresh folder & empty folder
     removed = si.sweep_stale_staging(vol, dry_run=False, now=now)
     assert removed == dry
+    out = capsys.readouterr().out
+    assert f"_skills_staging/{user_stale_only}/stg-aaaaaaaaaaaaaaaaaaaaaaaa" in out
+    assert f"_skills_staging/{user_mixed}/stg-bbbbbbbbbbbbbbbbbbbbbbbb" in out
+    assert "SKILL.md" not in out
     assert not old_a.exists()
     assert not (vol / "_skills_staging" / user_stale_only).exists()
     assert not old_b.exists()
     assert fresh_c.exists()
+    assert empty_e.exists()
+
+    # Stat OSError on a folder keeps it safely (fail-safe)
+    old_f = vol / "_skills_staging" / user_mixed / "stg-ffffffffffffffffffffffff"
+    old_f.mkdir(parents=True)
+    f_file = old_f / "SKILL.md"
+    f_file.write_text("x", encoding="utf-8")
+    os.utime(f_file, (old_ts, old_ts))
+    real_lstat = Path.lstat
+
+    def _boom_lstat(self: Path, *args, **kwargs):
+        if self == f_file:
+            raise OSError("simulated UC stat failure")
+        return real_lstat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "lstat", _boom_lstat)
+    assert si.sweep_stale_staging(vol, dry_run=False, now=now) == []
+    assert old_f.exists()
+    monkeypatch.undo()
 
     # Symlink under _skills_staging is refused
     sym = vol / "_skills_staging" / user_mixed / "stg-dddddddddddddddddddddddd"
