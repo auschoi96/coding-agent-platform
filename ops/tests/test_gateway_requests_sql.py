@@ -87,23 +87,17 @@ def test_coalesce_structure_and_branches_present() -> None:
         "codex",
         "antigravity",
         "copilot",
-        "copilot-cli",
-        "github-copilot",
         "gemini",
-        "gemini-cli",
         "opencode",
         "kilo",
-        "kilo-code",
         "pi",
-        "cursor",
-        "cursor-agent",
     }
 
 
 @pytest.mark.parametrize(
     ("native_agent_version", "coding_agent", "user_agent", "expected"),
     [
-        # Claude Code variants
+        # Claude Code verified tokens: claude, claude-code, claude-cli
         (
             None,
             "claude-code",
@@ -128,7 +122,7 @@ def test_coalesce_structure_and_branches_present() -> None:
             "ucode/0.1.0+0be12e9 Claude-Code/2.1.325-rc.1+abc (macos 26.7; arm64)",
             "2.1.325-rc.1+abc",
         ),
-        # Codex variants
+        # Codex verified tokens: codex, codex_exec
         (
             None,
             "codex",
@@ -141,102 +135,47 @@ def test_coalesce_structure_and_branches_present() -> None:
             "codex_exec/0.166.0 (Ubuntu 24.4.0; x86_64)",
             "0.166.0",
         ),
-        (
-            None,
-            "codex",
-            "codex_cli_rs/0.166.0",
-            "0.166.0",
-        ),
-        (
-            None,
-            "codex",
-            "codex-cli/0.166.0",
-            "0.166.0",
-        ),
         # Antigravity
         (
             None,
             "antigravity",
-            "ucode/0.1.0+0be12e9 antigravity/1.2.3 (macos 26.7; arm64)",
-            "1.2.3",
+            "ucode/0.1.0+0be12e9 antigravity/1.5.21 (macos 26.7; arm64)",
+            "1.5.21",
         ),
-        # Copilot variants
+        # Copilot
         (
             None,
             "copilot",
-            "copilot/0.0.412",
+            "ucode/0.1.0+7220bac copilot/0.0.412",
             "0.0.412",
         ),
-        (
-            None,
-            "copilot-cli",
-            "copilot-cli/0.0.412 (linux; x64)",
-            "0.0.412",
-        ),
-        (
-            None,
-            "github-copilot",
-            "github-copilot/1.2.0",
-            "1.2.0",
-        ),
-        # Gemini variants
+        # Gemini
         (
             None,
             "gemini",
-            "gemini/0.30.0 (darwin; arm64)",
-            "0.30.0",
-        ),
-        (
-            None,
-            "gemini-cli",
-            "gemini-cli/0.30.0-nightly.1",
+            "ucode/0.1.0+7220bac gemini/0.30.0-nightly.1",
             "0.30.0-nightly.1",
         ),
         # OpenCode
         (
             None,
             "opencode",
-            "ucode/0.1.0 opencode/0.15.2",
+            "ucode/0.1.0+7220bac opencode/0.15.2",
             "0.15.2",
         ),
-        # Kilo variants
+        # Kilo
         (
             None,
             "kilo",
-            "kilo/1.4.0",
+            "ucode/0.1.0+7220bac kilo/1.4.0",
             "1.4.0",
-        ),
-        (
-            None,
-            "kilo-code",
-            "kilo-code/1.4.0",
-            "1.4.0",
-        ),
-        (
-            None,
-            "kilo-code",
-            "kilocode/1.4.1",
-            "1.4.1",
         ),
         # Pi
         (
             None,
             "pi",
-            "pi/2.0.1 (macos)",
-            "2.0.1",
-        ),
-        # Cursor variants
-        (
-            None,
-            "cursor",
-            "cursor/0.50.1",
-            "0.50.1",
-        ),
-        (
-            None,
-            "cursor-agent",
-            "cursor-agent/0.50.1+build7",
-            "0.50.1+build7",
+            "ucode/0.1.0+7220bac pi/2.0.1+build7",
+            "2.0.1+build7",
         ),
         # Native precedence and whitespace-only fallback
         (
@@ -350,11 +289,41 @@ def test_positive_cases(
             "claude-code",
             "",
         ),
-        # Unknown harness not guessed
+        # Unverified / omitted harnesses and aliases must return None
+        (
+            None,
+            "cursor",
+            "ucode/0.1.0 cursor/0.50.1",
+        ),
+        (
+            None,
+            "cursor-agent",
+            "ucode/0.1.0 cursor-agent/0.50.1",
+        ),
         (
             None,
             "genie-code",
             "ucode/0.1.0 genie-code/1.0.0",
+        ),
+        (
+            None,
+            "codex",
+            "codex_cli_rs/0.166.0",
+        ),
+        (
+            None,
+            "copilot-cli",
+            "copilot-cli/0.0.412",
+        ),
+        (
+            None,
+            "gemini-cli",
+            "gemini-cli/0.30.0",
+        ),
+        (
+            None,
+            "kilo-code",
+            "kilocode/1.4.1",
         ),
     ],
 )

@@ -29,21 +29,19 @@ SELECT
       WHEN lower(trim(session_metadata.coding_agent)) = 'claude-code'
         THEN regexp_extract(user_agent, '(?:^|\\s)(?i:claude|claude-code|claude-cli)/([0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]*[0-9A-Za-z])?(?:\\+[0-9A-Za-z.-]*[0-9A-Za-z])?)(?:\\s|$)', 1)
       WHEN lower(trim(session_metadata.coding_agent)) = 'codex'
-        THEN regexp_extract(user_agent, '(?:^|\\s)(?i:codex|codex_exec|codex_cli_rs|codex-cli)/([0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]*[0-9A-Za-z])?(?:\\+[0-9A-Za-z.-]*[0-9A-Za-z])?)(?:\\s|$)', 1)
+        THEN regexp_extract(user_agent, '(?:^|\\s)(?i:codex|codex_exec)/([0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]*[0-9A-Za-z])?(?:\\+[0-9A-Za-z.-]*[0-9A-Za-z])?)(?:\\s|$)', 1)
       WHEN lower(trim(session_metadata.coding_agent)) = 'antigravity'
         THEN regexp_extract(user_agent, '(?:^|\\s)(?i:antigravity)/([0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]*[0-9A-Za-z])?(?:\\+[0-9A-Za-z.-]*[0-9A-Za-z])?)(?:\\s|$)', 1)
-      WHEN lower(trim(session_metadata.coding_agent)) IN ('copilot', 'copilot-cli', 'github-copilot')
-        THEN regexp_extract(user_agent, '(?:^|\\s)(?i:copilot|copilot-cli|github-copilot)/([0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]*[0-9A-Za-z])?(?:\\+[0-9A-Za-z.-]*[0-9A-Za-z])?)(?:\\s|$)', 1)
-      WHEN lower(trim(session_metadata.coding_agent)) IN ('gemini', 'gemini-cli')
-        THEN regexp_extract(user_agent, '(?:^|\\s)(?i:gemini|gemini-cli)/([0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]*[0-9A-Za-z])?(?:\\+[0-9A-Za-z.-]*[0-9A-Za-z])?)(?:\\s|$)', 1)
+      WHEN lower(trim(session_metadata.coding_agent)) = 'copilot'
+        THEN regexp_extract(user_agent, '(?:^|\\s)(?i:copilot)/([0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]*[0-9A-Za-z])?(?:\\+[0-9A-Za-z.-]*[0-9A-Za-z])?)(?:\\s|$)', 1)
+      WHEN lower(trim(session_metadata.coding_agent)) = 'gemini'
+        THEN regexp_extract(user_agent, '(?:^|\\s)(?i:gemini)/([0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]*[0-9A-Za-z])?(?:\\+[0-9A-Za-z.-]*[0-9A-Za-z])?)(?:\\s|$)', 1)
       WHEN lower(trim(session_metadata.coding_agent)) = 'opencode'
         THEN regexp_extract(user_agent, '(?:^|\\s)(?i:opencode)/([0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]*[0-9A-Za-z])?(?:\\+[0-9A-Za-z.-]*[0-9A-Za-z])?)(?:\\s|$)', 1)
-      WHEN lower(trim(session_metadata.coding_agent)) IN ('kilo', 'kilo-code')
-        THEN regexp_extract(user_agent, '(?:^|\\s)(?i:kilo|kilo-code|kilocode)/([0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]*[0-9A-Za-z])?(?:\\+[0-9A-Za-z.-]*[0-9A-Za-z])?)(?:\\s|$)', 1)
+      WHEN lower(trim(session_metadata.coding_agent)) = 'kilo'
+        THEN regexp_extract(user_agent, '(?:^|\\s)(?i:kilo)/([0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]*[0-9A-Za-z])?(?:\\+[0-9A-Za-z.-]*[0-9A-Za-z])?)(?:\\s|$)', 1)
       WHEN lower(trim(session_metadata.coding_agent)) = 'pi'
         THEN regexp_extract(user_agent, '(?:^|\\s)(?i:pi)/([0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]*[0-9A-Za-z])?(?:\\+[0-9A-Za-z.-]*[0-9A-Za-z])?)(?:\\s|$)', 1)
-      WHEN lower(trim(session_metadata.coding_agent)) IN ('cursor', 'cursor-agent')
-        THEN regexp_extract(user_agent, '(?:^|\\s)(?i:cursor|cursor-agent)/([0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]*[0-9A-Za-z])?(?:\\+[0-9A-Za-z.-]*[0-9A-Za-z])?)(?:\\s|$)', 1)
     END, '')
   ) AS agent_version,
   session_metadata.client_session_id AS client_session_id,
