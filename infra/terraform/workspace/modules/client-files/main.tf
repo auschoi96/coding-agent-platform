@@ -76,6 +76,7 @@ locals {
   mcp_dashed = [for n in local.mcp_servers : replace(n, ".", "-")]
   mcp_problems = concat(
     [for n in local.mcp_servers : "${n} (only letters, digits, _, - and . can be a Codex table key)" if !can(regex("^[A-Za-z0-9_.-]+$", n))],
+    [for n in local.mcp_servers : "${n} (exceeds 255 characters)" if length(n) > 255],
     [for d in distinct(local.mcp_dashed) : "${d} (two servers share it once dots become dashes)" if length([for x in local.mcp_dashed : x if x == d]) > 1],
   )
 

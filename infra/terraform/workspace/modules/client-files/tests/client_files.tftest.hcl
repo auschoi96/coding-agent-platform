@@ -213,3 +213,36 @@ run "hostile_mcp_injection_is_refused" {
     error_message = "TOML key injection in an MCP server name is refused by mcp_problems and no Codex config/requirements are rendered."
   }
 }
+
+run "mcp_server_name_255_chars_accepted_and_256_chars_refused" {
+  command = plan
+  variables {
+    kit_file    = "tests/fixtures/kit-no-labels.yaml"
+    config_file = "tests/fixtures/config-mcp-255.json"
+  }
+  assert {
+    condition = (
+      length(output.mcp_problems) == 0
+      && contains(keys(output.files), "policies/codex/dev/requirements.toml")
+      && contains(keys(output.files), "policies/codex/dev/managed_config.toml")
+    )
+    error_message = "A 255-character MCP server name is accepted."
+  }
+}
+
+run "mcp_server_name_256_chars_is_refused" {
+  command = plan
+  variables {
+    kit_file    = "tests/fixtures/kit-no-labels.yaml"
+    config_file = "tests/fixtures/config-mcp-256.json"
+  }
+  assert {
+    condition = (
+      length(output.mcp_problems) == 1
+      && strcontains(output.mcp_problems[0], "exceeds 255 characters")
+      && !contains(keys(output.files), "policies/codex/dev/requirements.toml")
+      && !contains(keys(output.files), "policies/codex/dev/managed_config.toml")
+    )
+    error_message = "A 256-character MCP server name is refused by mcp_problems and no Codex config/requirements are rendered."
+  }
+}

@@ -489,6 +489,15 @@ add_policy() {  # add_policy <staged file> <installed path>
     else P_FOREIGN="$P_FOREIGN|$2"; P_CHANGED="$P_CHANGED|$2"; fi
   else P_CHANGED="$P_CHANGED|$2"; fi
 }
+verify_codex_requirements() {
+  local f="$1" label="$2"
+  if [ ! -s "$f" ] || ! grep -q '[^[:space:]]' "$f"; then
+    die "refusing empty Codex requirements.toml from $label"
+  fi
+  if ! grep -q -E '^allowed_sandbox_modes[[:space:]]*=' "$f" || ! grep -q -E '^allow_managed_hooks_only[[:space:]]*=' "$f"; then
+    die "refusing Codex requirements.toml from $label: missing required security invariants (allowed_sandbox_modes, allow_managed_hooks_only)"
+  fi
+}
 plan_policies() {
   P_WANTED="" P_CHANGED="" P_ADOPT="" P_STALE="" P_FOREIGN="" P_NEED="" P_DIGEST="" P_UGFILE="" UGFILE_OTHER="" UG_NOTE="" ROOT_ONLY=0
   rec_load
@@ -510,13 +519,16 @@ plan_policies() {
     done
     fetch "policies/codex/$ENV_NAME/managed_config.toml" "$STAGE/codex/managed_config.toml"
     fetch "policies/codex/$ENV_NAME/model-catalog.json" "$STAGE/codex/model-catalog.json"
-    if "${DB[@]}" fs cat "dbfs:$VOLUME/policies/codex/$ENV_NAME/requirements.toml" > "$STAGE/codex/requirements.toml" 2>"$STAGE/err"; then
+    local req_src="policies/codex/$ENV_NAME/requirements.toml"
+    if "${DB[@]}" fs cat "dbfs:$VOLUME/$req_src" > "$STAGE/codex/requirements.toml" 2>"$STAGE/err"; then
       :
-    elif grep -q -i -E 'not.*exist|no such' "$STAGE/err"; then
-      fetch policies/codex/standard/requirements.toml "$STAGE/codex/requirements.toml"
+    elif grep -q -i -E 'not.*exist|no such|not found|404' "$STAGE/err"; then
+      req_src="policies/codex/standard/requirements.toml"
+      fetch "$req_src" "$STAGE/codex/requirements.toml"
     else
-      fetch "policies/codex/$ENV_NAME/requirements.toml" "$STAGE/codex/requirements.toml"
+      fetch "$req_src" "$STAGE/codex/requirements.toml"
     fi
+    verify_codex_requirements "$STAGE/codex/requirements.toml" "$req_src"
     local f
     for f in "$STAGE"/claude/*; do [ -e "$f" ] || continue; add_policy "$f" "$CLAUDE_DIR/$(basename "$f")"; done
     for f in "$STAGE"/codex/*; do [ -e "$f" ] || continue; add_policy "$f" "/etc/codex/$(basename "$f")"; done

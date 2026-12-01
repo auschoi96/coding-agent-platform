@@ -176,6 +176,7 @@ jobs:
               jq -e --arg n "$name" 'any(.allowedMcpServers[]?; .serverName == $n)' "$claude" > /dev/null || fail "$cfg" "$env: MCP server $fqn is missing from $claude"
               grep -qxF "[mcp_servers.$name]" "$codex" || fail "$cfg" "$env: MCP server $fqn is missing from $codex"
               grep -qxF "[mcp_servers.$name.identity]" "$codex_req" || fail "$cfg" "$env: MCP server $fqn is missing from $codex_req"
+              grep -qxF "[mcp_servers.$name.identity]" policies/codex/standard/requirements.toml || echo "::warning file=policies/codex/standard/requirements.toml::$env: $name ($fqn) differs from policies/codex/standard/requirements.toml — MDM machines will not get this server until the package is rebuilt from policies/codex/$env/requirements.toml"
             done
             # The other way round: a server taken out of the config (the MCP kill) must leave the allowlists too, or Codex keeps running it.
             for name in $(jq -r '.allowedMcpServers[]?.serverName' "$claude"); do
@@ -186,6 +187,9 @@ jobs:
             done
             for name in $(sed -n 's/^\[mcp_servers\.\([^].]*\)\.identity\]$/\1/p' "$codex_req"); do
               case " $wanted " in *" $name "*) ;; *) fail "$codex_req" "$env: $name is allowed in requirements.toml but not in $cfg" ;; esac
+            done
+            for name in $(sed -n 's/^\[mcp_servers\.\([^].]*\)\.identity\]$/\1/p' policies/codex/standard/requirements.toml); do
+              case " $wanted " in *" $name "*) ;; *) echo "::warning file=policies/codex/standard/requirements.toml::$env: $name differs from policies/codex/$env/requirements.toml — MDM machines will not get this server until the package is rebuilt from policies/codex/$env/requirements.toml" ;; esac
             done
             for fqn in $(jq -r '.skills.names[]?' "$cfg"); do
               id=${fqn##*.}
