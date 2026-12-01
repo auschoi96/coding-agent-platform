@@ -1,3 +1,4 @@
+import { escapeInvisibleChars as _escapeInvisibleCharsCf } from '../lib/assistant';
 import type { ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { MemoryRouter } from 'react-router';
@@ -223,5 +224,11 @@ describe('DraftProposalCard (server-rendered diff table, comment-drop notice, an
     expect(normalized).toContain('<U+200B>');
     expect(normalized).toContain('<U+E0001>');
     expect(normalized).toContain('<U+E000>');
+  });
+});
+
+describe('escapeInvisibleChars Cf coverage (U+FFF9)', () => {
+  it('escapes Cf characters outside Default_Ignorable_Code_Point such as U+FFF9', () => {
+    expect(_escapeInvisibleCharsCf('Ruby\ufff9text')).toBe('Ruby<U+FFF9>text');
   });
 });

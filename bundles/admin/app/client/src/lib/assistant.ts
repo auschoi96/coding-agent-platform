@@ -17,7 +17,7 @@ export const DRAFT_EXPIRED_MESSAGE = 'Draft confirmation expired — ask the ass
 export const TRACE_TRANSPARENCY_NOTE = "Prompts and replies are recorded in your workspace's unified trace table";
 export const MAX_CHAT_MESSAGE_BYTES = 8 * 1024;
 
-const INVISIBLE_ESCAPE_RE = /[\p{Default_Ignorable_Code_Point}\p{Co}]/gu;
+const INVISIBLE_ESCAPE_RE = /[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Co}]/gu;
 
 export function escapeInvisibleChars(text: string): string {
   return text.replace(INVISIBLE_ESCAPE_RE, (ch) => {
