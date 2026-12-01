@@ -168,6 +168,8 @@ describe('EvalsPage (III-4 & III-6)', () => {
     expect(html).toContain('$1.45');
     expect(html).not.toContain('$0');
     expect(html).toContain('Costs more');
+    const tbodyHtml = html.slice(html.indexOf('<tbody'));
+    expect(tbodyHtml).toContain('Costs more');
     expect(html.toLowerCase()).not.toContain('pareto');
   });
 
@@ -223,5 +225,12 @@ describe('EvalsPage (III-4 & III-6)', () => {
     expect(html).toContain('Deterministic Failure Clusters');
     expect(html).toContain('No flagged session clusters recorded yet');
     expect(html).not.toContain('$0');
+  });
+});
+
+import { escapeInvisibleChars as _escapeInvisibleLensCf } from '../lib/format';
+describe('escapeInvisibleChars Cf coverage (U+FFF9)', () => {
+  it('escapes Cf characters outside Default_Ignorable_Code_Point such as U+FFF9', () => {
+    expect(_escapeInvisibleLensCf('flag\ufff9x')).toBe('flag<U+FFF9>x');
   });
 });

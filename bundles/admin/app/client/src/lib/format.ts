@@ -451,7 +451,7 @@ export function costPerPass(v: unknown): string {
   return money(x);
 }
 
-const INVISIBLE_OR_PUA_RE = /[\p{Default_Ignorable_Code_Point}\p{Co}]/gu;
+const INVISIBLE_OR_PUA_RE = /[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Co}]/gu;
 
 export function escapeInvisibleChars(v: string | null | undefined): string {
   if (!v) return '';
