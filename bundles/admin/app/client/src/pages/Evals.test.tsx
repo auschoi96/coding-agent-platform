@@ -167,7 +167,7 @@ describe('EvalsPage (III-4 & III-6)', () => {
     expect(html).toContain('unknown');
     expect(html).toContain('$1.45');
     expect(html).not.toContain('$0');
-    expect(html).toContain('Costs more');
+    expect((html.match(/Costs more/g) ?? []).length).toBeGreaterThanOrEqual(2);
     const tbodyHtml = html.slice(html.indexOf('<tbody'));
     expect(tbodyHtml).toContain('Costs more');
     expect(html.toLowerCase()).not.toContain('pareto');
