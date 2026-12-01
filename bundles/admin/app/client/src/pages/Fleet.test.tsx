@@ -69,24 +69,20 @@ import { FleetPage } from './Fleet';
 
 const EXPECTED_SESSIONS_LOADING = 'Reading 7 days of sessions. The first load can take up to 30 seconds.';
 
+const loadingState = (warming = false) => ({
+  data: null,
+  loading: true,
+  warming,
+  refreshing: false,
+  asOf: null,
+  error: null,
+});
+
 describe('FleetPage', () => {
   it('shows the Fleet sessions loading copy while sessions_7d is loading', () => {
-    queryState.set('harness_versions', {
-      data: null,
-      loading: true,
-      warming: false,
-      refreshing: false,
-      asOf: null,
-      error: null,
-    });
-    queryState.set('sessions_7d', {
-      data: null,
-      loading: true,
-      warming: false,
-      refreshing: false,
-      asOf: null,
-      error: null,
-    });
+    queryState.set('harness_versions', loadingState());
+    queryState.set('fleet_sessions_fast', loadingState());
+    queryState.set('sessions_7d', loadingState());
 
     const html = renderToStaticMarkup(<FleetPage />);
     expect(html).toContain(EXPECTED_SESSIONS_LOADING);
@@ -94,25 +90,138 @@ describe('FleetPage', () => {
   });
 
   it('keeps the Fleet sessions loading copy even after warming triggers', () => {
-    queryState.set('harness_versions', {
-      data: null,
-      loading: true,
-      warming: true,
+    queryState.set('harness_versions', loadingState(true));
+    queryState.set('fleet_sessions_fast', loadingState(true));
+    queryState.set('sessions_7d', loadingState(true));
+
+    const html = renderToStaticMarkup(<FleetPage />);
+    expect(html).toContain(EXPECTED_SESSIONS_LOADING);
+    expect(html).toContain('Warming the SQL warehouse…');
+  });
+
+  it('renders fast gateway session counts and rows immediately while sessions_7d is still loading', () => {
+    queryState.set('harness_versions', loadingState());
+    queryState.set('fleet_sessions_fast', {
+      data: [
+        {
+          session_date: '2026-11-30',
+          requester_type: 'USER',
+          sessions: 12,
+          requests: 140,
+          model_errors: 2,
+          input_tokens: 10000,
+          output_tokens: 2500,
+        },
+        {
+          session_date: '2026-11-30',
+          requester_type: 'SERVICE_PRINCIPAL',
+          sessions: 5,
+          requests: 30,
+          model_errors: 1,
+          input_tokens: 4000,
+          output_tokens: 800,
+        },
+      ],
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: null,
+    });
+    queryState.set('sessions_7d', loadingState());
+
+    const html = renderToStaticMarkup(<FleetPage />);
+    expect(html).not.toContain(EXPECTED_SESSIONS_LOADING);
+    expect(html).toContain('17');
+    expect(html).toContain('Gateway count; trace session details loading…');
+    expect(html).toContain('cap_obs.gateway_requests');
+    expect(html).toContain('2026-11-30');
+    expect(html).toContain('developers');
+    expect(html).toContain('kit service principals');
+    expect(html).toContain('Loading trace flags…');
+  });
+
+  it('populates trace-derived flags and switches to sessions_7d once it resolves', () => {
+    queryState.set('harness_versions', loadingState());
+    queryState.set('fleet_sessions_fast', {
+      data: [
+        {
+          session_date: '2026-11-30',
+          requester_type: 'USER',
+          sessions: 12,
+          requests: 140,
+          model_errors: 2,
+          input_tokens: 10000,
+          output_tokens: 2500,
+        },
+      ],
+      loading: false,
+      warming: false,
       refreshing: false,
       asOf: null,
       error: null,
     });
     queryState.set('sessions_7d', {
-      data: null,
-      loading: true,
-      warming: true,
+      data: [
+        {
+          session_date: '2026-11-30',
+          requester_type: 'USER',
+          sessions: 14,
+          looped: 3,
+          touched_credentials: 1,
+          tool_errors: 4,
+          model_errors: 2,
+        },
+      ],
+      loading: false,
+      warming: false,
       refreshing: false,
       asOf: null,
       error: null,
     });
 
     const html = renderToStaticMarkup(<FleetPage />);
-    expect(html).toContain(EXPECTED_SESSIONS_LOADING);
-    expect(html).toContain('Warming the SQL warehouse…');
+    expect(html).not.toContain('Loading trace flags…');
+    expect(html).toContain('14');
+    expect(html).toContain('10');
+    expect(html).toContain('cap_obs.agent_sessions');
+  });
+
+  it('keeps fast gateway session counts with a non-blocking notice when sessions_7d errors', () => {
+    queryState.set('harness_versions', loadingState());
+    queryState.set('fleet_sessions_fast', {
+      data: [
+        {
+          session_date: '2026-11-30',
+          requester_type: 'USER',
+          sessions: 9,
+          requests: 80,
+          model_errors: 1,
+          input_tokens: 6000,
+          output_tokens: 1200,
+        },
+      ],
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: null,
+    });
+    queryState.set('sessions_7d', {
+      data: null,
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: 'Warehouse timeout',
+    });
+
+    const html = renderToStaticMarkup(<FleetPage />);
+    expect(html).toContain('9');
+    expect(html).toContain('2026-11-30');
+    expect(html).toContain('Gateway count (trace details unavailable)');
+    expect(html).toContain('Warehouse timeout');
+    expect(html).toContain('Showing gateway session counts.');
+    expect(html).not.toContain('Loading trace flags…');
   });
 });

@@ -633,4 +633,13 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     const errors = validatePageSqlAgainstTerraform(mutatedSql, schemas);
     expect(errors).toEqual(['Unknown column "nonexistent_col" in SELECT']);
   });
+
+  it('keeps fleet_sessions_fast.obo.sql scoped strictly to cap_obs.gateway_requests via IDENTIFIER(:catalog || ...)', () => {
+    const sql = fs.readFileSync(path.join(QUERIES_DIR, 'fleet_sessions_fast.obo.sql'), 'utf8');
+    expect(sql).toContain("IDENTIFIER(:catalog || '.cap_obs.gateway_requests')");
+    expect(sql).not.toContain('agent_sessions');
+    expect(sql).not.toContain('agent_requests');
+    expect(sql).not.toContain('agent_turns');
+    expect(validatePageSqlAgainstTerraform(sql, schemas)).toEqual([]);
+  });
 });

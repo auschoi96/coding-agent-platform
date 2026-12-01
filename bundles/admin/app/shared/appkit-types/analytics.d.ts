@@ -124,6 +124,29 @@ declare module "@databricks/appkit-ui/react" {
           first_ended_at: string;
         }>;
       };
+    fleet_sessions_fast: {
+        name: "fleet_sessions_fast";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+        };
+        result: Array<{
+          /** @sqlType DATE */
+          session_date: string;
+          /** @sqlType STRING */
+          requester_type: string;
+          /** @sqlType BIGINT */
+          sessions: number;
+          /** @sqlType BIGINT */
+          requests: number;
+          /** @sqlType BIGINT */
+          model_errors: number;
+          /** @sqlType BIGINT */
+          input_tokens: number;
+          /** @sqlType BIGINT */
+          output_tokens: number;
+        }>;
+      };
     gate_results: {
         name: "gate_results";
         parameters: {
