@@ -54,9 +54,9 @@ export function FleetPage() {
   const sessionsKpiSub = sessionsKpiWarming
     ? 'Warming the SQL warehouse…'
     : !hasTraceData && hasFastData && sessions.loading
-      ? 'Gateway count; trace session details loading…'
+      ? 'Provisional gateway count; trace session details loading…'
       : traceFailedWithFast
-        ? 'Gateway count (trace details unavailable)'
+        ? 'Provisional gateway count (trace details unavailable)'
         : 'All developers and kit service principals';
 
   const flagsKpiSub =
@@ -72,8 +72,8 @@ export function FleetPage() {
     ? 'cap_obs.agent_sessions (from the unified trace table joined to gateway usage)'
     : hasFastData
       ? traceFailedWithFast
-        ? 'cap_obs.gateway_requests (trace flags unavailable)'
-        : 'cap_obs.gateway_requests (fast summary; trace flags loading)'
+        ? 'cap_obs.gateway_requests (provisional; trace flags unavailable)'
+        : 'cap_obs.gateway_requests (provisional; trace flags loading)'
       : 'cap_obs.agent_sessions (from the unified trace table joined to gateway usage)';
 
   return (

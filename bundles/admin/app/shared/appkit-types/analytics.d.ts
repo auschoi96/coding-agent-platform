@@ -138,13 +138,7 @@ declare module "@databricks/appkit-ui/react" {
           /** @sqlType BIGINT */
           sessions: number;
           /** @sqlType BIGINT */
-          requests: number;
-          /** @sqlType BIGINT */
           model_errors: number;
-          /** @sqlType BIGINT */
-          input_tokens: number;
-          /** @sqlType BIGINT */
-          output_tokens: number;
         }>;
       };
     gate_results: {
