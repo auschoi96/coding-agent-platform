@@ -657,4 +657,43 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     expect(sqlCols).toEqual(['model_errors', 'requester_type', 'session_date', 'sessions']);
     expect(sqlCols).toEqual(dtsCols);
   });
+
+  it('pins fleet_sessions_fast.obo.sql per-session semantics against agent_sessions.sql.tftpl (S1-S7)', () => {
+    const fastSql = fs.readFileSync(path.join(QUERIES_DIR, 'fleet_sessions_fast.obo.sql'), 'utf8');
+    const agentSessionsSql = fs.readFileSync(
+      path.resolve(QUERIES_DIR, '../../../../../infra/terraform/workspace/traces/agent_sessions.sql.tftpl'),
+      'utf8'
+    );
+
+    // S1: two-stage per-session CTE grouping by client_session_id (matching agent_sessions GROUP BY r.client_session_id)
+    expect(agentSessionsSql).toMatch(/GROUP\s+BY\s+r\.client_session_id/i);
+    expect(fastSql).toMatch(/WITH\s+per_session\s+AS\s*\(/i);
+    expect(fastSql).toMatch(/GROUP\s+BY\s+client_session_id\b/i);
+
+    // S2: session_date derived from first request CAST(MIN(...) AS DATE) in both queries
+    expect(agentSessionsSql).toMatch(/CAST\s*\(\s*min\s*\(\s*r\.time\s*\)\s+AS\s+DATE\s*\)\s+AS\s+session_date/i);
+    expect(fastSql).toMatch(/CAST\s*\(\s*MIN\s*\(\s*event_time\s*\)\s+AS\s+DATE\s*\)\s+AS\s+session_date/i);
+
+    // S3: model_errors uses per-request COUNT_IF(status_code >= 400) (not distinct sessions) and outer SUM(model_errors)
+    expect(agentSessionsSql).toMatch(/count_if\s*\(\s*r\.status_code\s*>=\s*400\s*\)\s+AS\s+model_errors/i);
+    expect(fastSql).toMatch(/COUNT_IF\s*\(\s*status_code\s*>=\s*400\s*\)\s+AS\s+model_errors/i);
+    expect(fastSql).toMatch(/SUM\s*\(\s*model_errors\s*\)\s+AS\s+model_errors/i);
+
+    // S4: requester_type uses ANY_VALUE(requester_type) matching agent_sessions
+    expect(agentSessionsSql).toMatch(/any_value\s*\(\s*r\.requester_type\s*\)\s+AS\s+requester_type/i);
+    expect(fastSql).toMatch(/ANY_VALUE\s*\(\s*requester_type\s*\)\s+AS\s+requester_type/i);
+
+    // S5: non-null client_session_id and coding_agent filter
+    expect(agentSessionsSql).toMatch(/r\.client_session_id\s+IS\s+NOT\s+NULL/i);
+    expect(fastSql).toMatch(/client_session_id\s+IS\s+NOT\s+NULL/i);
+    expect(fastSql).toMatch(/coding_agent\s+IS\s+NOT\s+NULL/i);
+
+    // S6: outer COUNT(*) AS sessions grouped by session_date, requester_type
+    expect(fastSql).toMatch(/COUNT\s*\(\s*\*\s*\)\s+AS\s+sessions/i);
+    expect(fastSql).toMatch(/GROUP\s+BY\s+session_date\s*,\s*requester_type/i);
+
+    // S7: inner lookback window covers multi-day sessions (>= 30 days) before filtering outer session_date >= current_date() - 7
+    expect(fastSql).toMatch(/INTERVAL\s+30\s+DAYS/i);
+    expect(fastSql).toMatch(/WHERE\s+session_date\s*>=\s*current_date\(\)\s*-\s*7\b/i);
+  });
 });

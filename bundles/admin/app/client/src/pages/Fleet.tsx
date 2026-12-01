@@ -197,6 +197,9 @@ export function FleetPage() {
       >
         {!hasTraceData && fastRows ? (
           <>
+            <p className="px-4 pt-3 text-xs text-muted-foreground">
+              Sessions with no trace are counted in the provisional figure only.
+            </p>
             {traceFailedWithFast && (
               <Alert className="mx-4 mt-3 bg-muted/35 border-border/70">
                 <AlertTriangle className="size-4 text-warning-foreground" />

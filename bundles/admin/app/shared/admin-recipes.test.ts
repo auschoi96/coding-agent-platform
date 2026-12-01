@@ -110,8 +110,8 @@ describe('shared/admin-recipes catalog & doc-link contract', () => {
       for (const step of recipe.terminal_steps) {
         for (const match of step.matchAll(pathPattern)) {
           const raw = match[1].replace(/[.,:;)`'"]+$/, '');
-          // Skip glob wildcards or placeholder template filenames like model_services_<env>.yml or <model>.json.tftpl
-          if (raw.includes('*') || /<[a-z_-]+>\.[^/]+$/.test(raw)) continue;
+          // Skip glob wildcards or placeholder-leading template filenames like <model>.json.tftpl (never skip model_services_<env>.yml!)
+          if (raw.includes('*') || /(^|\/)<[a-z_-]+>\.[^/]+$/.test(raw)) continue;
           const concrete = raw.replace(/<env>/g, 'dev');
           if (concrete.includes('<')) continue;
           const full = resolve(REPO_ROOT, concrete);
@@ -155,17 +155,30 @@ describe('shared/admin-recipes catalog & doc-link contract', () => {
     );
     expect(pins.in_app_alternatives.join(' ')).toContain('otherwise use the terminal recipe');
 
-    // A3: change_backing_model shared file reaches every environment; stage via new service
+    // A3: change_backing_model shared file reaches every environment; stage via new service + side-by-side path + zero recreate lines (A2)
     const backing = getAdminRecipe('change_backing_model');
     expect(backing.terminal_steps.join(' ')).toContain('shared, so changing a service there reaches every environment');
     expect(backing.terminal_steps.join(' ')).toContain('to stage first, add a new service');
+    expect(backing.terminal_steps.join(' ')).toContain('zero recreate lines, which would drop grants');
+    expect(backing.terminal_steps.join(' ')).toContain('add_governed_model');
+    expect(backing.terminal_steps.join(' ')).toContain('measure it first');
+    expect(backing.terminal_steps.join(' ')).toContain('propose_draft_set_harness_models');
+    expect(backing.terminal_steps.join(' ')).toContain('propose_draft_kill_model_service');
 
-    // A4: restrict_system_ai not done or tested; plan to rehearse; no invented step 4
+    // A1 caveat: rate-limit readback key
+    expect(rateLimits.terminal_steps.join(' ')).toContain('RATE_LIMIT_KEY_USER_DEFAULT');
+
+    // A4: restrict_system_ai not done or tested; plan to rehearse; no invented step 4; Genie One MCP revoke warning
     const sysAi = getAdminRecipe('restrict_system_ai');
     expect(sysAi.terminal_steps.join(' ')).toContain(
       'not been done or tested on system.ai; treat it as a plan to rehearse'
     );
+    expect(sysAi.terminal_steps.join(' ')).toContain('Genie One MCP server unless it is explicitly re-granted');
     expect(sysAi.terminal_steps.join(' ')).not.toContain('Test with a non-admin developer account');
+
+    // A6 caveat: external_provider untested in the kit (gap 66)
+    const extProv = getAdminRecipe('external_provider');
+    expect(extProv.why_terminal_or_release).toContain('untested in the kit (gap 66)');
 
     // A6: add_governed_model cap-ci ownership for good (gap 46)
     const addModel = getAdminRecipe('add_governed_model');

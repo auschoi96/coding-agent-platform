@@ -486,4 +486,37 @@ describe('GuidedTour & HelpMenu behavioural tests (createRoot + act)', () => {
     expect(hasSeenTour('prod_cat', 'alice@example.com', store)).toBe(true);
     mounted.unmount();
   });
+
+  it('closes the tour and marks it seen when the last tour stop target is missing from the DOM', () => {
+    vi.useFakeTimers();
+    const doc = dom.container.ownerDocument;
+    const lastSelector = TOUR_STOPS[TOUR_STOPS.length - 1].targetSelector;
+    Object.assign(doc, {
+      querySelectorAll: (selector: string) => {
+        if (selector === lastSelector) return [];
+        if (!selector.startsWith('[data-tour=')) return [];
+        const stub = doc.createElement('div');
+        Object.assign(stub, {
+          getBoundingClientRect: () => ({ top: 10, left: 10, width: 100, height: 40 }),
+        });
+        return [stub];
+      },
+    });
+
+    const mounted = renderShell({ catalog: 'prod_cat', user: 'alice@example.com' });
+    clickElement(findButtonByText(dom.container, TOUR_UI_COPY.startTourButton));
+    for (let i = 0; i < TOUR_STOPS.length - 1; i++) {
+      clickElement(findButtonByText(dom.container, TOUR_UI_COPY.nextButton));
+    }
+
+    // Settle timer sees the last stop's target is missing and closes the tour cleanly.
+    act(() => {
+      vi.advanceTimersByTime(150);
+    });
+    expect(dom.container.textContent).not.toContain(`${TOUR_STOPS.length} / ${TOUR_STOPS.length}`);
+    expect(hasSeenTour('prod_cat', 'alice@example.com', store)).toBe(true);
+
+    vi.useRealTimers();
+    mounted.unmount();
+  });
 });

@@ -87,6 +87,7 @@ export const ADMIN_RECIPES: readonly AdminRecipe[] = [
       'Check the current service definition: databricks ai-gateway get-model-service model-services/<catalog>.cap_gateway.<name> -p <profile> -o json.',
       'Verify any fallback model is the same API generation (for Claude Code, prove adaptive thinking works against system.ai first).',
       'Warning: bundles/core/resources/model_services.yml is shared, so changing a service there reaches every environment on the next core deploy (to stage first, add a new service in model_services_<env>.yml instead). Update destinations and comment in the chosen file, and update model_labels in config/<env>/kit.yaml if the label names the model.',
+      'Recommended side-by-side path: add a new service (see the add_governed_model recipe), measure it first, point the harness list at it with propose_draft_set_harness_models, then kill the old one with propose_draft_kill_model_service.',
       'If changing a Codex service backing model, ensure infra/terraform/workspace/modules/client-files/templates/codex-models/<model>.json.tftpl exists.',
       'Ship bundles/core through the release/upgrade flow (confirm the bundle plan updates in place with zero recreate lines, which would drop grants), then verify .config.routing via get-model-service.',
     ],

@@ -495,10 +495,12 @@ describe('GET /api/cc/getting-started', () => {
         seenGateSql = statement;
         const hasSizeClause = /size\s*\(\s*baseline_run_ids\s*\)/i.test(statement);
         const hasReleaseLike = /LIKE\s+'release:%'/i.test(statement);
+        const hasNamedLike = /LIKE\s+'named:%'/i.test(statement);
         const matched = gateRows.some(
           (r) =>
             (hasSizeClause && r.baseline_run_ids.length > 0) ||
-            (hasReleaseLike && r.card_baseline.startsWith('release:'))
+            (hasReleaseLike && r.card_baseline.startsWith('release:')) ||
+            (hasNamedLike && r.card_baseline.startsWith('named:'))
         );
         return Promise.resolve(matched ? [['1']] : []);
       }
@@ -509,6 +511,7 @@ describe('GET /api/cc/getting-started', () => {
     const res = await app.invokeGet();
     expect(res.status).toBe(200);
     expect(seenGateSql).toBe(GETTING_STARTED_GATE_BASELINE_SQL);
+    expect(GETTING_STARTED_GATE_BASELINE_SQL).not.toMatch(/named:/i);
     expect(res.body.items.find((i) => i.id === 'baseline_accepted')).toMatchObject({
       done: false,
       checked: true,

@@ -216,6 +216,7 @@ describe('FleetPage', () => {
     expect(html).toContain('>89<');
     expect(html).toContain('2026-11-30');
     expect(html).toContain('Provisional gateway count (trace details unavailable)');
+    expect(html).toContain('Sessions with no trace are counted in the provisional figure only.');
     expect(html).toContain('Trace flags unavailable');
     expect(html).toContain('Warehouse timeout');
     expect(html).toContain('Showing gateway session counts.');
