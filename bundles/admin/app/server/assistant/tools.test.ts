@@ -1898,6 +1898,17 @@ describe('Release L2 get_release_status (read-only upgrade guide)', () => {
     const joinedAddWarnings = (addMcpProp.warnings ?? []).join('\n');
     expect(joinedAddWarnings).toContain('system.ai.second_mcp');
     expect(joinedAddWarnings).toContain('system-ai-second_mcp');
+    expect(MCP_ADD_WARNINGS).toHaveLength(4);
+    expect(joinedAddWarnings).toContain("Tools from this MCP server load into every developer's sessions");
+    expect(joinedAddWarnings).toContain(
+      'Some system.ai servers are third-party connectors each developer signs in to individually.'
+    );
+    expect(joinedAddWarnings).toContain(
+      'A system.ai server is open to every account user unless system.ai is locked down.'
+    );
+    expect(joinedAddWarnings).toContain(
+      'MDM machines do not receive the per-environment Codex requirements.toml file.'
+    );
     for (const w of MCP_ADD_WARNINGS) {
       expect(addMcpProp.warnings).toContain(w);
     }
