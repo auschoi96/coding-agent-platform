@@ -52,7 +52,8 @@ BUNDLE_IMMUTABLE = ("catalog", "kit_folder", "ci_application_id", "probe_applica
 # catalog and cap_gateway (command_center.tf); the model-service lists decide who gets EXECUTE (main.tf); admin_user gets CAN_USE on the
 # command center (bundles/admin).
 ACCESS_KEYS = ("terraform.eval_job_deployers", "terraform.obs_readers", "terraform.eval_readers", "terraform.transcript_readers",
-               "terraform.trace_readers", "terraform.trace_writers", "terraform.model_service_users", "terraform.secret_recorders",
+               "terraform.trace_readers", "terraform.trace_writers", "terraform.model_service_users", "terraform.pilot_model_service_users",
+               "terraform.beta_skill_users", "terraform.secret_recorders",
                "terraform.grant_policies", "terraform.trace_table", "terraform.trace_row_filter_function", "terraform.admin_app_name",
                "terraform.extra_model_services", "terraform.developer_owned_model_services", "bundles.admin.admin_user",
                "bundles.evals.session_reviewers", "bundles.evals.integrity_reviewers")

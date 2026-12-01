@@ -20,22 +20,40 @@ locals {
   agent_trace_writers = {
     for pair in setproduct(local.kit.trace_writers, local.agent_trace_tables) : "${pair[0]}|${pair[1]}" => { principal = pair[0], table = pair[1] }
   }
-  model_service_user_grants = {
-    for pair in setproduct(local.kit.model_service_users, setsubtract(local.live_model_services, local.kit.developer_owned_model_services)) :
-    "${pair[0]}|${pair[1]}" => { principal = pair[0], service = pair[1] }
-  }
+  pilot_principals = distinct(flatten(values(local.kit.pilot_model_service_users)))
+  model_service_user_grants = merge(
+    {
+      for pair in setproduct(local.kit.model_service_users, setsubtract(local.live_model_services, local.kit.developer_owned_model_services)) :
+      "${pair[0]}|${pair[1]}" => { principal = pair[0], service = pair[1] }
+    },
+    {
+      for pair in flatten([
+        for svc, principals in local.kit.pilot_model_service_users : [
+          for p in toset(principals) : { key = "${p}|${svc}", principal = p, service = svc }
+        ] if contains(setsubtract(local.live_model_services, local.kit.developer_owned_model_services), svc)
+      ]) : pair.key => { principal = pair.principal, service = pair.service }
+    },
+  )
   catalog_users = setsubtract(
-    setunion(local.kit.model_service_users, local.kit.obs_readers, local.kit.eval_readers, local.kit.trace_writers, local.kit.transcript_readers,
+    setunion(local.kit.model_service_users, local.pilot_principals, local.kit.beta_skill_users, local.kit.obs_readers, local.kit.eval_readers, local.kit.trace_writers, local.kit.transcript_readers,
     [local.approvers_group]),
     compact([local.kit.ci_client_id, local.kit.probe_client_id, local.kit.eval_client_id, local.kit.trial_client_id, local.kit.image_publisher_client_id,
     local.kit.provisioning_client_id]),
   )
   provisioning_services = local.kit.provisioning_client_id == null ? toset([]) : local.live_model_services
   # Who downloads the published skills: the developers and cap-probe (its probes run ug configure, which installs them).
-  skill_readers = {
-    for pair in setproduct(setunion(local.kit.model_service_users, [local.kit.probe_client_id]), ["cap_skills_beta", "cap_skills_stable"]) :
-    "${pair[0]}|${pair[1]}" => { principal = pair[0], schema = pair[1] }
-  }
+  # When beta_skill_users is set, cap_skills_beta is granted to beta_skill_users + cap-probe instead of model_service_users.
+  beta_skill_readers = length(local.kit.beta_skill_users) > 0 ? local.kit.beta_skill_users : local.kit.model_service_users
+  skill_readers = merge(
+    {
+      for p in setunion(local.beta_skill_readers, [local.kit.probe_client_id]) :
+      "${p}|cap_skills_beta" => { principal = p, schema = "cap_skills_beta" }
+    },
+    {
+      for p in setunion(local.kit.model_service_users, [local.kit.probe_client_id]) :
+      "${p}|cap_skills_stable" => { principal = p, schema = "cap_skills_stable" }
+    },
+  )
 }
 
 # ---- Service principals ----------------------------------------------------------
@@ -356,7 +374,7 @@ resource "databricks_grant" "model_service_provisioning" {
 
 # Developers. The services' owner (cap-ci) can always call them; everyone else needs these grants, and the kill switch drops them.
 resource "databricks_grant" "gateway_users" {
-  for_each   = toset(local.kit.model_service_users)
+  for_each   = setunion(local.kit.model_service_users, local.pilot_principals)
   schema     = local.gateway_schema
   principal  = each.key
   privileges = ["USE_SCHEMA"]

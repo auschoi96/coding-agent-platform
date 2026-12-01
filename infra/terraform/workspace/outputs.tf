@@ -106,4 +106,8 @@ output "killed_model_services" {
     condition     = length(setsubtract(local.kit.secret_recorders, local.kit.obs_readers)) == 0
     error_message = "${local.kit_path}: every terraform.secret_recorders entry must also be in terraform.obs_readers (USE_SCHEMA on cap_obs)."
   }
+  precondition {
+    condition     = length(setsubtract(keys(local.kit.pilot_model_service_users), local.model_services)) == 0
+    error_message = "${local.kit_path}: terraform.pilot_model_service_users names a model service this module doesn't grant on: ${join(", ", setsubtract(keys(local.kit.pilot_model_service_users), local.model_services))}."
+  }
 }

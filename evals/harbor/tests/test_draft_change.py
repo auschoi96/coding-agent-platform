@@ -1968,7 +1968,7 @@ def test_kit_yaml_schema_matches_terraform_kit_tf_and_bundle_vars_drift_check() 
     # Every terraform.* key must be accounted for by strings, lists, or dedicated int/mapping handlers.
     tf_all = draft_change.KIT_TF_REQUIRED | draft_change.KIT_TF_OPTIONAL
     tf_special = tf_all - (draft_change.KIT_TF_STRINGS | draft_change.KIT_TF_LISTS)
-    assert tf_special == frozenset({"trace_view_days", "grant_policies"})
+    assert tf_special == frozenset({"trace_view_days", "grant_policies", "pilot_model_service_users"})
 
     # Bundle names must stay in step with modules/bundle-vars/main.tf.
     assert _parse_hcl_str_list(bundle_vars_text, "bundle_names") == draft_change.KIT_BUNDLES

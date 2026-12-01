@@ -23,6 +23,9 @@ resources:
       # Up to 3 runs at once, so a manual run doesn't make the canary queue (queue time counts against the harbor task's timeout)
       # and comparison rounds don't wait on each other.
       max_concurrent_runs: 3
+      permissions:
+        - level: CAN_MANAGE_RUN
+          group_name: cap-benchmark-runners-${var.environment}
       # The nightly canary (bundle variables canary_cron, canary_pause_status).
       schedule:
         quartz_cron_expression: ${var.canary_cron}
@@ -376,6 +379,9 @@ resources:
       # Up to 3 runs at once, so a manual run doesn't make a change run queue (queue time counts against the harbor task's timeout)
       # and comparison rounds don't wait on each other.
       max_concurrent_runs: 3
+      permissions:
+        - level: CAN_MANAGE_RUN
+          group_name: cap-benchmark-runners-${var.environment}
       parameters:
         - name: suite
           default: ${var.eval_suite}

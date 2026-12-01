@@ -32,10 +32,11 @@ locals {
   kit_bundles_src = { for b, m in try(merge(local.kit_top.bundles), {}) : b => try(merge(m), {}) }
   kit_tf_required = ["eval_job_deployers", "obs_readers", "model_service_users", "eval_readers", "trace_table"]
   kit_tf_optional = ["extra_model_services", "developer_owned_model_services", "trace_writers", "trace_row_filter_function", "trace_readers",
-  "trace_view_days", "sensitive_tool_pattern", "transcript_readers", "grant_policies", "admin_app_name", "secret_recorders"]
+  "trace_view_days", "sensitive_tool_pattern", "transcript_readers", "grant_policies", "admin_app_name", "secret_recorders",
+  "pilot_model_service_users", "beta_skill_users"]
   kit_tf_strings = ["trace_table", "trace_row_filter_function", "sensitive_tool_pattern", "admin_app_name"]
   kit_tf_lists = ["eval_job_deployers", "obs_readers", "model_service_users", "eval_readers", "extra_model_services",
-  "developer_owned_model_services", "trace_writers", "trace_readers", "transcript_readers", "secret_recorders"]
+  "developer_owned_model_services", "trace_writers", "trace_readers", "transcript_readers", "secret_recorders", "beta_skill_users"]
   kit_policy_required   = ["schema", "for_securable_type", "to_principals", "when_condition"]
   kit_policy_strings    = ["schema", "for_securable_type", "when_condition", "comment"]
   kit_policy_attributes = distinct(concat(local.kit_policy_required, local.kit_policy_strings))
@@ -45,6 +46,7 @@ locals {
   kit_is_list      = { for k in local.kit_tf_lists : k => can([for x in lookup(local.kit_tf, k, null) : x]) && !can(keys(lookup(local.kit_tf, k, null))) }
   kit_policies_src = try(merge(local.kit_tf.grant_policies), {})
   kit_policies_raw = { for name, p in local.kit_policies_src : name => try(merge(p), {}) }
+  kit_pilot_src    = try(merge(local.kit_tf.pilot_model_service_users), {})
 
   kit_missing = concat(
     [for k in local.kit_top_required : k if lookup(local.kit_top, k, null) == null],
@@ -61,13 +63,19 @@ locals {
     [for b, m in try(merge(local.kit_top.bundles), {}) : "bundles.${b}" if !can(keys(m))],
     lookup(local.kit_tf, "grant_policies", null) != null && !can(keys(local.kit_tf.grant_policies)) ? ["terraform.grant_policies"] : [],
     [for name, p in local.kit_policies_src : "terraform.grant_policies.${name}" if !can(keys(p))],
+    lookup(local.kit_tf, "pilot_model_service_users", null) != null && !can(keys(local.kit_tf.pilot_model_service_users)) ? ["terraform.pilot_model_service_users"] : [],
   )
-  kit_not_list = [for k in local.kit_tf_lists : "terraform.${k}" if lookup(local.kit_tf, k, null) != null && !local.kit_is_list[k]]
+  kit_not_list = concat(
+    [for k in local.kit_tf_lists : "terraform.${k}" if lookup(local.kit_tf, k, null) != null && !local.kit_is_list[k]],
+    [for svc, principals in local.kit_pilot_src : "terraform.pilot_model_service_users.${svc}" if !(can([for x in principals : x]) && !can(keys(principals)))],
+  )
   # Every value that must be a string, with its label: the not-string and blank checks below read this one list.
   kit_strings = concat(
     [for k in concat(local.kit_top_required, local.kit_top_optional) : { label = k, value = local.kit_top[k] } if lookup(local.kit_top, k, null) != null],
     [for k in local.kit_tf_strings : { label = "terraform.${k}", value = local.kit_tf[k] } if lookup(local.kit_tf, k, null) != null],
     flatten([for k in local.kit_tf_lists : [for i, x in local.kit_tf[k] : { label = "terraform.${k}[${i}]", value = x }] if local.kit_is_list[k]]),
+    flatten([for svc, principals in local.kit_pilot_src : [for i, x in principals :
+    { label = "terraform.pilot_model_service_users.${svc}[${i}]", value = x }] if can([for x in principals : x]) && !can(keys(principals))]),
     flatten([for name, p in local.kit_policies_raw : [for a in local.kit_policy_strings :
     { label = "terraform.grant_policies.${name}.${a}", value = p[a] } if lookup(p, a, null) != null]]),
     flatten([for name, p in local.kit_policies_raw : [for i, x in try([for y in p.to_principals : y], []) :
@@ -147,6 +155,10 @@ locals {
         when_condition     = coalesce(try(tostring(p.when_condition), null), "missing")
         comment            = lookup(p, "comment", null) == null ? null : try(tostring(p.comment), null)
       }
+    }
+    pilot_model_service_users = {
+      for svc, principals in local.kit_pilot_src :
+      svc => try([for x in principals : tostring(x) if x != null], [])
     }
   })
 

@@ -83,6 +83,8 @@ export const ACCESS_KEYS: ReadonlySet<string> = new Set([
   'terraform.trace_readers',
   'terraform.trace_writers',
   'terraform.model_service_users',
+  'terraform.pilot_model_service_users',
+  'terraform.beta_skill_users',
   'terraform.secret_recorders',
   'terraform.grant_policies',
   'terraform.trace_table',
@@ -145,6 +147,8 @@ const KIT_TF_OPTIONAL: ReadonlySet<string> = new Set([
   'grant_policies',
   'admin_app_name',
   'secret_recorders',
+  'pilot_model_service_users',
+  'beta_skill_users',
 ]);
 const KIT_TF_STRINGS: ReadonlySet<string> = new Set([
   'trace_table',
@@ -163,6 +167,7 @@ const KIT_TF_LISTS: ReadonlySet<string> = new Set([
   'trace_readers',
   'transcript_readers',
   'secret_recorders',
+  'beta_skill_users',
 ]);
 const KIT_POLICY_REQUIRED: ReadonlySet<string> = new Set([
   'schema',
@@ -1636,6 +1641,40 @@ function validateKitYamlOp(opEntry: EditInputsOp): { allowCreateLeaf: boolean; a
         return { allowCreateLeaf: attr === 'comment', allowCreateList: false };
       }
       throw new InputEditError(`kit.yaml ${dotPath}: unsupported grant_policies path depth`);
+    }
+    if (tfKey === 'pilot_model_service_users') {
+      if (path.length === 2) {
+        if (op === 'delete') return { allowCreateLeaf: false, allowCreateList: false };
+        if (op !== 'set') {
+          throw new InputEditError(
+            "kit.yaml terraform.pilot_model_service_users: only 'set' or 'delete' is allowed on a mapping"
+          );
+        }
+        if (!isPlainObject(opEntry.value)) {
+          throw new InputEditError(
+            `kit.yaml terraform.pilot_model_service_users must be a mapping, got ${typeTag(opEntry.value)}`
+          );
+        }
+        for (const [svc, principals] of Object.entries(opEntry.value)) {
+          checkNonBlankStr(svc, `kit.yaml terraform.pilot_model_service_users key`);
+          checkStrList(principals, `kit.yaml terraform.pilot_model_service_users.${svc}`);
+        }
+        return { allowCreateLeaf: true, allowCreateList: false };
+      }
+      if (path.length === 3) {
+        checkNonBlankStr(path[2], `kit.yaml ${dotPath} service name`);
+        if (op === 'delete') return { allowCreateLeaf: false, allowCreateList: false };
+        if (op === 'set') {
+          checkStrList(opEntry.value, `kit.yaml ${dotPath}`);
+          return { allowCreateLeaf: true, allowCreateList: false };
+        }
+        if (op === 'add_unique') {
+          checkNonBlankStr(opEntry.value, `kit.yaml ${dotPath} element`);
+          return { allowCreateLeaf: false, allowCreateList: true };
+        }
+        return { allowCreateLeaf: false, allowCreateList: false };
+      }
+      throw new InputEditError(`kit.yaml ${dotPath}: unsupported pilot_model_service_users path depth`);
     }
   }
 

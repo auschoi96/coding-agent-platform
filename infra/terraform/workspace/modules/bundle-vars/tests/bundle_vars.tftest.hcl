@@ -429,3 +429,41 @@ run "identity_and_derived_keys_cant_be_set_per_bundle" {
     error_message = "No override reaches a bundle's values: they stay the shared keys' and the derived ones."
   }
 }
+
+run "admin_spend_control_vars_work_with_defaults_and_overrides" {
+  command = plan
+  variables {
+    config_file      = "tests/fixtures/config-empty.json"
+    kill_switch_file = "tests/fixtures/kill-switch-empty.json"
+    environment      = "prod"
+    kit_file         = "tests/fixtures/kit-prod.yaml"
+  }
+  assert {
+    condition = (
+      length(output.problems) == 0 &&
+      !contains(keys(output.vars.admin), "allow_eval_launch") &&
+      !contains(keys(output.vars.admin), "eval_daily_usd_cap") &&
+      !contains(keys(output.vars.admin), "max_launch_usd")
+    )
+    error_message = "bundles/admin spend-control vars with defaults should produce zero problems and omit defaults when unset in kit.yaml."
+  }
+}
+
+run "admin_spend_control_vars_accept_explicit_overrides" {
+  command = plan
+  variables {
+    config_file      = "tests/fixtures/config-empty.json"
+    kill_switch_file = "tests/fixtures/kill-switch-empty.json"
+    environment      = "prod"
+    kit_file         = "tests/fixtures/kit-prod-spend.yaml"
+  }
+  assert {
+    condition = (
+      length(output.problems) == 0 &&
+      output.vars.admin.allow_eval_launch == "true" &&
+      output.vars.admin.eval_daily_usd_cap == "50.00" &&
+      output.vars.admin.max_launch_usd == "15.00"
+    )
+    error_message = "bundles/admin spend-control vars should pass through explicit overrides from kit.yaml."
+  }
+}

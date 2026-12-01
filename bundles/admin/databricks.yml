@@ -29,6 +29,18 @@ variables:
     description: >-
       A user who may open the command center (CAN_USE); workspace admins can open it anyway. For a group, add an entry with group_name
       to the app's permissions in resources/app.yml.
+  allow_eval_launch:
+    description: >-
+      "true" enables one-click candidate eval launch via the App Actions broker; "false" disables it via change set with no release.
+    default: "false"
+  eval_daily_usd_cap:
+    description: >-
+      Daily USD spend ceiling for one-click eval launches (basis: $4.30 Claude Code / $9.20 Codex per full run at list price, docs/evidence/m15-calibration.md).
+    default: "30.00"
+  max_launch_usd:
+    description: >-
+      Maximum estimated USD spend allowed for a single one-click eval launch.
+    default: "25.00"
 
 targets:
   dev:

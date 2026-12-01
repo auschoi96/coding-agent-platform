@@ -27,13 +27,28 @@ resource "databricks_grant" "admin_app_gateway" {
   privileges = ["USE_SCHEMA", "READ_METADATA"]
 }
 
+resource "databricks_grant" "admin_app_skills_beta" {
+  count      = local.admin_app_sp == null ? 0 : 1
+  schema     = "${local.kit.catalog}.cap_skills_beta"
+  principal  = local.admin_app_sp
+  privileges = ["USE_SCHEMA", "READ_METADATA"]
+}
+
+resource "databricks_grant" "admin_app_skills_stable" {
+  count      = local.admin_app_sp == null ? 0 : 1
+  schema     = "${local.kit.catalog}.cap_skills_stable"
+  principal  = local.admin_app_sp
+  privileges = ["USE_SCHEMA", "READ_METADATA"]
+}
+
 data "databricks_service_principal" "admin_app" {
   count          = local.admin_app_sp == null ? 0 : 1
   application_id = local.admin_app_sp
 }
 
 # Holds cap-admin's SP only (empty when admin_app_name is null). bundles/evals grants CAN_MANAGE_RUN to this group on
-# cap-benchmark-intake and cap-benchmark-generate only — never on regression, retention, or after-change Jobs (S6a).
+# cap-benchmark-intake, cap-benchmark-generate, cap-draft-change, cap-harbor-regression, and cap-harbor-codex
+# (gated by allow_eval_launch kill flag + app_actions_v1 audit table + cost ceilings) — never on cap-evals-on-change or retention jobs.
 resource "databricks_group" "benchmark_runners" {
   display_name = "cap-benchmark-runners-${var.environment}"
 }
@@ -174,4 +189,100 @@ resource "databricks_grant" "secret_expiry_recorders" {
   principal  = each.key
   privileges = ["MODIFY"]
   depends_on = [databricks_sql_table.secret_expiry]
+}
+
+# Append-only audit log of one-click App Actions (Release L). Inserted by the signed-in human approver (OBO, who already holds
+# CAN_USE on cap-evals and USE_SCHEMA on cap_obs via approvers_obs); cap-admin's SP stays 100% read-only on Unity Catalog.
+# obs_readers automatically see who clicked what through their schema-level SELECT on cap_obs.
+resource "databricks_sql_table" "app_actions" {
+  catalog_name       = local.kit.catalog
+  schema_name        = "cap_obs"
+  name               = "app_actions_v1"
+  table_type         = "MANAGED"
+  data_source_format = "DELTA"
+  warehouse_id       = local.kit.warehouse_id
+  comment            = "Append-only audit log of one-click App Actions, inserted by the signed-in human approver (OBO). obs_readers automatically see who clicked what via schema-level SELECT on cap_obs. Append-only; never edit or delete."
+  properties = {
+    "delta.appendOnly"               = "true"
+    "delta.enableRowTracking"        = "true"
+    "delta.autoOptimize.autoCompact" = "false"
+    "delta.logRetentionDuration"     = "interval 3650 days"
+  }
+
+  column {
+    name     = "action_id"
+    type     = "string"
+    nullable = false
+  }
+  column {
+    name     = "clicked_at"
+    type     = "timestamp"
+    nullable = false
+  }
+  column {
+    name     = "clicked_by"
+    type     = "string"
+    nullable = false
+  }
+  column {
+    name     = "action_name"
+    type     = "string"
+    nullable = false
+  }
+  column {
+    name     = "target_resource"
+    type     = "string"
+    nullable = false
+  }
+  column {
+    name     = "params_sha256"
+    type     = "string"
+    nullable = false
+  }
+  column {
+    name     = "params_summary"
+    type     = "string"
+    nullable = false
+  }
+  column {
+    name     = "confirm_token_id"
+    type     = "string"
+    nullable = false
+  }
+  column {
+    name    = "estimated_cost_usd"
+    type    = "double"
+    comment = "Estimated cost in USD; NULL when unpriced (never 0.0)."
+  }
+  column {
+    name     = "status"
+    type     = "string"
+    nullable = false
+  }
+  column {
+    name = "result_run_id"
+    type = "string"
+  }
+  column {
+    name = "result_ref"
+    type = "string"
+  }
+  column {
+    name = "error_code"
+    type = "string"
+  }
+
+  # The provider creates managed Delta tables with CREATE OR REPLACE, so a replacement would swap the history for an empty table.
+  lifecycle {
+    prevent_destroy = true
+    ignore_changes  = all
+  }
+  depends_on = [databricks_grant.obs_ci]
+}
+
+# MODIFY is INSERT here (appendOnly refuses UPDATE and DELETE).
+resource "databricks_grant" "app_actions" {
+  table      = databricks_sql_table.app_actions.id
+  principal  = local.approvers_group
+  privileges = ["SELECT", "MODIFY"]
 }

@@ -596,3 +596,126 @@ run "kill_switch_file_is_for_tests_only" {
   }
   expect_failures = [var.kill_switch_file]
 }
+
+# ---- Release L: app_actions_v1, admin_app_skills_*, pilot_model_service_users, beta_skill_users ----
+
+run "app_actions_v1_and_zero_extra_pilot_grants_on_minimal" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/good-minimal.yaml"
+  }
+  assert {
+    condition = databricks_sql_table.app_actions.schema_name == "cap_obs" && databricks_sql_table.app_actions.name == "app_actions_v1" && databricks_sql_table.app_actions.properties == tomap({
+      "delta.appendOnly"               = "true"
+      "delta.enableRowTracking"        = "true"
+      "delta.autoOptimize.autoCompact" = "false"
+      "delta.logRetentionDuration"     = "interval 3650 days"
+    }) && databricks_grant.app_actions.principal == local.approvers_group && databricks_grant.app_actions.privileges == toset(["SELECT", "MODIFY"])
+    error_message = "app_actions_v1 must be append-only, row-tracked, not auto-compacted, 3650-day log retention, and granted SELECT+MODIFY to local.approvers_group."
+  }
+  assert {
+    condition = databricks_sql_table.app_actions.name == "app_actions_v1" && alltrue(flatten([
+      for m in regexall("(?m)^resource\\s+\"databricks_sql_table\"\\s+\"app_actions\"\\s*\\{([\\s\\S]*?)^\\}", file("command_center.tf")) : [
+        can(regex("(?s)prevent_destroy\\s*=\\s*true", m[0])),
+        can(regex("(?s)ignore_changes\\s*=\\s*all", m[0])),
+      ]
+      ])) && length(regexall("(?m)^resource\\s+\"databricks_sql_table\"\\s+\"app_actions\"\\s*\\{", file("command_center.tf"))) == 1
+    error_message = "databricks_sql_table.app_actions must have prevent_destroy = true and ignore_changes = all."
+  }
+  assert {
+    condition     = length(local.pilot_principals) == 0 && length(databricks_grant.gateway_users) == 1 && length(databricks_grant.skill_readers) == 4 && length(databricks_grant.model_service_users) == 3
+    error_message = "Minimal kit.yaml without pilot_model_service_users or beta_skill_users must produce zero extra pilot grants."
+  }
+}
+
+run "admin_app_skills_grants_stay_read_only_and_never_touch_cap_obs" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/good-full.yaml"
+  }
+  assert {
+    condition = (
+      length(databricks_grant.admin_app_skills_beta) == 1 &&
+      databricks_grant.admin_app_skills_beta[0].schema == "cat.cap_skills_beta" &&
+      databricks_grant.admin_app_skills_beta[0].privileges == toset(["USE_SCHEMA", "READ_METADATA"]) &&
+      length(databricks_grant.admin_app_skills_stable) == 1 &&
+      databricks_grant.admin_app_skills_stable[0].schema == "cat.cap_skills_stable" &&
+      databricks_grant.admin_app_skills_stable[0].privileges == toset(["USE_SCHEMA", "READ_METADATA"])
+    )
+    error_message = "admin_app_skills_beta and admin_app_skills_stable must grant only USE_SCHEMA and READ_METADATA (never READ_VOLUME/WRITE_VOLUME/MODIFY)."
+  }
+  assert {
+    condition = local.admin_app_sp != null && length(flatten([
+      for f in fileset(".", "*.tf") : [
+        for m in regexall("(?m)^resource\\s+\"databricks_grant\"\\s+\"([^\"]+)\"\\s*\\{([\\s\\S]*?)^\\}", file(f)) :
+        m[0]
+        if strcontains(m[1], "admin_app_sp") && (strcontains(m[1], "cap_obs") || strcontains(m[1], "app_actions") || strcontains(m[1], "change_approvals"))
+      ]
+    ])) == 0
+    error_message = "admin_app_sp must have ZERO grants on cap_obs or app_actions/change_approvals."
+  }
+}
+
+run "pilot_model_service_users_and_beta_skill_users_grant_cleanly" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/good-pilot-and-beta.yaml"
+  }
+  assert {
+    condition = (
+      contains(keys(databricks_grant.model_service_users), "pilot-codex@example.com|coding_codex") &&
+      !contains(keys(databricks_grant.model_service_users), "pilot-codex@example.com|coding_default") &&
+      !contains(keys(databricks_grant.model_service_users), "pilot-codex@example.com|coding_fast") &&
+      contains(keys(databricks_grant.gateway_users), "pilot-codex@example.com") &&
+      contains(output.catalog_users, "pilot-codex@example.com") &&
+      contains(output.catalog_users, "pilot-beta@example.com")
+    )
+    error_message = "pilot_model_service_users must grant EXECUTE only on the named service, USE_SCHEMA on cap_gateway, and include pilot principals + beta_skill_users in catalog_users."
+  }
+  assert {
+    condition = (
+      contains(keys(databricks_grant.skill_readers), "pilot-beta@example.com|cap_skills_beta") &&
+      contains(keys(databricks_grant.skill_readers), "${local.kit.probe_client_id}|cap_skills_beta") &&
+      !contains(keys(databricks_grant.skill_readers), "developers|cap_skills_beta") &&
+      contains(keys(databricks_grant.skill_readers), "developers|cap_skills_stable") &&
+      !contains(keys(databricks_grant.skill_readers), "pilot-beta@example.com|cap_skills_stable")
+    )
+    error_message = "When beta_skill_users is non-empty, cap_skills_beta goes only to beta_skill_users + probe while cap_skills_stable stays model_service_users + probe."
+  }
+}
+
+run "pilot_model_service_users_respects_kill_switch" {
+  command = plan
+  variables {
+    kit_file         = "tests/fixtures/good-pilot-and-beta.yaml"
+    kill_switch_file = "tests/fixtures/kill-switch-codex.json"
+  }
+  assert {
+    condition     = !contains(keys(databricks_grant.model_service_users), "pilot-codex@example.com|coding_codex")
+    error_message = "Killing coding_codex must drop pilot_model_service_users EXECUTE grants on coding_codex."
+  }
+}
+
+run "pilot_unknown_service_is_refused" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-pilot-unknown-service.yaml"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "pilot_not_list_is_refused" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-pilot-not-list.yaml"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "beta_skills_not_list_is_refused" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-beta-skills-not-list.yaml"
+  }
+  expect_failures = [output.killed_model_services]
+}
