@@ -25,6 +25,8 @@ variables:
     description: The environment. The app finds each bundle's deployment state by it, under <kit_folder>/.bundle/<bundle>/<environment>.
   probe_application_id:
     description: Application ID of SP cap-probe (output service_principals.probe of infra/terraform/workspace), for probe freshness.
+  eval_application_id:
+    description: Application ID of SP cap-eval (output service_principals.eval of infra/terraform/workspace), for eval Job run_as verification.
   admin_user:
     description: >-
       A user who may open the command center (CAN_USE); workspace admins can open it anyway. For a group, add an entry with group_name

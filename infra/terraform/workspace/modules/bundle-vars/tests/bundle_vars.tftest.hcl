@@ -29,6 +29,7 @@ run "dev_gets_the_values_its_targets_had" {
         admin_user           = "austin.choi@databricks.com"
         catalog              = "austin_choi_coding_agent_sandbox"
         environment          = "dev"
+        eval_application_id  = "6928a414-d702-4592-8a7a-d52d0b5cbae7"
         kit_folder           = "/Workspace/Users/78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2"
         probe_application_id = "d9b79295-978f-42ea-b193-67709b4e42b8"
       }
@@ -424,7 +425,7 @@ run "identity_and_derived_keys_cant_be_set_per_bundle" {
     condition = (output.vars.evals.eval_application_id == "eval-id" && output.vars.evals.ci_application_id == "ci-id"
       && output.vars.evals.catalog == "prod_catalog" && output.vars.evals.kit_folder == "/Workspace/Users/prod-ci"
       && output.vars.evals.trial_application_id == "trial-id" && output.vars.evals.trial_secret == "prod_catalog.cap_secrets.cap_trial_oauth"
-      && !contains(keys(output.vars.evals), "kit_commit") && output.vars.admin.probe_application_id == "probe-id"
+      && !contains(keys(output.vars.evals), "kit_commit") && output.vars.admin.probe_application_id == "probe-id" && output.vars.admin.eval_application_id == "eval-id"
     && output.vars.admin.environment == "prod")
     error_message = "No override reaches a bundle's values: they stay the shared keys' and the derived ones."
   }

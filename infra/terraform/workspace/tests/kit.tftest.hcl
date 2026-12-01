@@ -619,7 +619,7 @@ run "app_actions_v1_and_zero_extra_pilot_grants_on_minimal" {
         can(regex("(?s)prevent_destroy\\s*=\\s*true", m[0])),
         can(regex("(?s)ignore_changes\\s*=\\s*all", m[0])),
       ]
-      ])) && length(regexall("(?m)^resource\\s+\"databricks_sql_table\"\\s+\"app_actions\"\\s*\\{", file("command_center.tf"))) == 1
+    ])) && length(regexall("(?m)^resource\\s+\"databricks_sql_table\"\\s+\"app_actions\"\\s*\\{", file("command_center.tf"))) == 1
     error_message = "databricks_sql_table.app_actions must have prevent_destroy = true and ignore_changes = all."
   }
   assert {
