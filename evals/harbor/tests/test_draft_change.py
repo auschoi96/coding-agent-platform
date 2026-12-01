@@ -3584,6 +3584,11 @@ def test_sanitize_audit_text_parity_39_cases() -> None:
         else:
             assert got == "ab", case["id"]
 
+    # Family B Wave V fold-in: audit-note length parity with TS (500 accepted, >500 refused with exact message).
+    assert len(dc_mod._sanitize_audit_text("x" * 500, "note")) == 500
+    with pytest.raises(ValueError, match=r"^note must be at most 500 characters$"):
+        dc_mod._sanitize_audit_text("x" * 501, "note")
+
 
 def test_family_a_foldin_n2_set_harness_models_action_and_n5_existing_smart_defaults_survives(
     tmp_path: Path,

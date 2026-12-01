@@ -217,13 +217,16 @@ def _format_change_note(note: str, by: str) -> str:
     return note
 
 
-def _sanitize_audit_text(value: str, label: str, *, max_len: int = 512, required: bool = False) -> str:
+MAX_AUDIT_TEXT = 500
+
+
+def _sanitize_audit_text(value: str, label: str, *, max_len: int = MAX_AUDIT_TEXT, required: bool = False) -> str:
     if not isinstance(value, str):
         raise ValueError(f"invalid {label}: expected string")
     cleaned = value.replace("\r", " ").replace("\n", " ").replace("\t", " ")
     cleaned = "".join(ch for ch in cleaned if find_forbidden_config_unicode(ch) is None).strip()
     if len(cleaned) > max_len:
-        cleaned = cleaned[:max_len].rstrip()
+        raise ValueError(f"{label} must be at most {max_len} characters")
     if required and not cleaned:
         raise ValueError(f"{label} is required and cannot be empty")
     return cleaned

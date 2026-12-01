@@ -2078,7 +2078,7 @@ describe('Family B v4 review pins (K1, B15, B16, P2)', () => {
     return Promise.resolve({});
   };
 
-  it('K1: MCP kill draft carries MDM rebuild caveat warning', async () => {
+  it('K1 + K1d: MCP kill draft carries isSafetyControl and literal MDM rebuild caveat warning', async () => {
     const prepared = await _prepRemoveMcpV4({
       catalog: 'cat',
       target: 'prod',
@@ -2141,6 +2141,46 @@ describe('Family B v4 review pins (K1, B15, B16, P2)', () => {
         else expect(res.value).toBe('ab');
       }
     }
+    const ok500 = _sanitizeAuditTextV5('x'.repeat(500), 'note');
+    expect(ok500).toEqual({ ok: true, value: 'x'.repeat(500) });
+    const bad501 = _sanitizeAuditTextV5('x'.repeat(501), 'note');
+    expect(bad501).toEqual({ ok: false, error: 'note must be at most 500 characters' });
+  });
+
+  it('B10: existing smart_defaults system.ai tier is kept across an unrelated edit in TS', async () => {
+    const cfgWithExistingSmartDefault = {
+      ...baseInstalledCfg,
+      smart_defaults: {
+        budget_id: 'b-1',
+        tiers: [
+          {
+            spending_percentage: 0.8,
+            recommended_agent: 'CODING_AGENT_CODEX',
+            recommended_model: 'system.ai.databricks-claude-sonnet-5-5',
+          },
+        ],
+      },
+    };
+    const sqlWithSmartDefaults = (stmt: string): Promise<string[][]> => {
+      if (stmt.includes('current_user')) return Promise.resolve([['alice@example.com']]);
+      if (stmt.includes('kit.yaml')) return Promise.resolve([['catalog: cat\n']]);
+      if (stmt.includes('coding-agent-config.json')) {
+        return Promise.resolve([[JSON.stringify(cfgWithExistingSmartDefault)]]);
+      }
+      if (stmt.includes('kill-switch.json')) return Promise.resolve([['{"disabled_services":[]}\n']]);
+      return Promise.resolve([]);
+    };
+    const prepared = await _prepEnableV4({
+      catalog: 'cat',
+      target: 'prod',
+      kitFolder: '/Workspace/kit',
+      apiCall: makeApi(),
+      runSql: sqlWithSmartDefaults,
+      changeId: 'b10-keep-smart-defaults',
+      enableAgents: ['CODING_AGENT_CLAUDE_CODE'],
+    });
+    expect(prepared.diffLines.some((d) => d.path.includes('smart_defaults'))).toBe(false);
+    expect(prepared.diffLines.some((d) => d.path === 'enabled_agents[CODING_AGENT_CLAUDE_CODE]')).toBe(true);
   });
 
   it('B15: enabling Claude Code harness defaults to cat.cap_gateway.coding_default', async () => {
