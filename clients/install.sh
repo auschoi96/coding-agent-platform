@@ -500,6 +500,7 @@ verify_codex_requirements() {
     /"""/ || /\047\047\047/ { bad=1; next }
     { sub(/^[[:space:]]+/, "") }
     /^#/ || /^$/ { next }
+    /^["\047]/ { bad=1; next }
     /danger-full-access/ { sb_danger=1 }
     /^\[/ {
       in_top=0
