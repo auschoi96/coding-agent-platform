@@ -1,9 +1,10 @@
 import { deflateRawSync } from 'node:zlib';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
-import type { Application, Request, Response } from 'express';
+import type { Application, NextFunction, Request, Response } from 'express';
 import {
   SKILL_UC_PUBLISH_NOTICE,
   buildSkillPublishCommands,
@@ -15,10 +16,12 @@ import {
   MAX_SKILL_EDITS_BYTES,
   MAX_SKILL_FILE_BYTES,
   MAX_SKILL_TOTAL_BYTES,
+  SKILL_FILE_SEGMENT_RE,
   SKILL_MODES,
   SKILL_SCHEMAS,
   applyDraftSkillVersionAndDiff,
   sha256Hex,
+  validateSkillExtraRelPath,
   validateSkillMarkdownBytes,
 } from './input-edits';
 import {
@@ -343,12 +346,12 @@ describe('Family C Skills Overlay — Python parity, byte/ZIP validation, OBO st
     type RouteHandler = (req: Request, res: Response) => Promise<void> | void;
     const routes = new Map<string, RouteHandler>();
     const appStub: Partial<Application> = {
-      get: ((p: string, h: RouteHandler) => {
-        routes.set(`GET ${p}`, h);
+      get: ((p: string, ...handlers: RouteHandler[]) => {
+        routes.set(`GET ${p}`, handlers[handlers.length - 1]);
         return appStub as Application;
       }) as Application['get'],
-      post: ((p: string, h: RouteHandler) => {
-        routes.set(`POST ${p}`, h);
+      post: ((p: string, ...handlers: RouteHandler[]) => {
+        routes.set(`POST ${p}`, handlers[handlers.length - 1]);
         return appStub as Application;
       }) as Application['post'],
     };
@@ -583,8 +586,12 @@ describe('Family C Skills Overlay — Python parity, byte/ZIP validation, OBO st
     }
     const proposal = previewRes.json;
     expect(proposal.publishNotice).toBe(SKILL_UC_PUBLISH_NOTICE);
+    expect(proposal.publishNotice).not.toContain('Release L');
     expect(proposal.publishCommands).toEqual(
-      buildSkillPublishCommands('cap_cat', 'cap_skills_beta', 'team-linter', 2, 'prod', 'b'.repeat(64))
+      buildSkillPublishCommands('cap_cat', 'cap_skills_beta', 'team-linter', 2, 'prod')
+    );
+    expect(proposal.publishCommands?.[1]).toContain(
+      'dbfs:/Volumes/cap_cat/cap_ops/inputs/prod/<applied_digest>/skills/team-linter/v2/team-linter'
     );
     expect(proposal.overlayFiles).toHaveLength(1);
     expect(proposal.overlayFiles![0].content).toBe(newV2SkillMd);
@@ -728,12 +735,12 @@ describe('Family C Skills Overlay — Python parity, byte/ZIP validation, OBO st
     // S2: POST /api/cc/skills/stage CSRF header check
     const s2Routes = new Map<string, (req: Request, res: Response) => unknown>();
     const s2AppStub = {
-      get: (p: string, h: (req: Request, res: Response) => unknown) => {
-        s2Routes.set(`GET ${p}`, h);
+      get: (p: string, ...handlers: Array<(req: Request, res: Response) => unknown>) => {
+        s2Routes.set(`GET ${p}`, handlers[handlers.length - 1]);
         return s2AppStub;
       },
-      post: (p: string, h: (req: Request, res: Response) => unknown) => {
-        s2Routes.set(`POST ${p}`, h);
+      post: (p: string, ...handlers: Array<(req: Request, res: Response) => unknown>) => {
+        s2Routes.set(`POST ${p}`, handlers[handlers.length - 1]);
         return s2AppStub;
       },
     };
@@ -878,7 +885,7 @@ describe('Family C Skills Overlay — Python parity, byte/ZIP validation, OBO st
     }
   });
 
-  it('cleans up staged files via OBO after drafting succeeds (best-effort) and sweeps expired/orphaned staging prefixes', async () => {
+  it('cleans up staged files via OBO after drafting succeeds (best-effort) and sweeps expired in-memory records without READ_VOLUME', async () => {
     const deletedPaths: string[] = [];
     const apiCall = vi.fn((method: string, reqPath: string) => {
       if (method === 'DELETE') {
@@ -888,37 +895,7 @@ describe('Family C Skills Overlay — Python parity, byte/ZIP validation, OBO st
         deletedPaths.push(reqPath);
         return Promise.resolve({});
       }
-      if (method === 'GET' && reqPath.endsWith('/_skills_staging/0123456789abcdef')) {
-        return Promise.resolve({
-          contents: [
-            { name: 'stg-111111111111111111111111', is_directory: true },
-            { name: 'stg-222222222222222222222222', is_directory: true },
-          ],
-        });
-      }
-      if (method === 'GET' && reqPath.endsWith('/stg-111111111111111111111111')) {
-        return Promise.resolve({
-          contents: [
-            {
-              name: 'SKILL.md',
-              is_directory: false,
-              last_modified: 1_000, // older than TTL
-            },
-          ],
-        });
-      }
-      if (method === 'GET' && reqPath.endsWith('/stg-222222222222222222222222')) {
-        return Promise.resolve({
-          contents: [
-            {
-              name: 'SKILL.md',
-              is_directory: false,
-              last_modified: 99_999_000, // fresh
-            },
-          ],
-        });
-      }
-      return Promise.resolve({});
+      throw new Error(`unexpected ${method} ${reqPath} (READ_VOLUME directory listing must not be called)`);
     });
 
     // 1. Best-effort cleanup tolerates a single delete failure without throwing
@@ -937,7 +914,7 @@ describe('Family C Skills Overlay — Python parity, byte/ZIP validation, OBO st
     );
     expect(warnings).toHaveLength(1);
 
-    // 2. TTL orphan sweep cleans expired in-memory records AND stale directory entries > TTL while keeping fresh ones
+    // 2. TTL sweep cleans expired in-memory records for this user without calling directory listing APIs
     let nowMs = 1_000_000;
     const sweepStore = new StagedSkillStore({ ttlMs: STAGED_SKILL_TTL_MS, now: () => nowMs });
     sweepStore.save({
@@ -967,14 +944,205 @@ describe('Family C Skills Overlay — Python parity, byte/ZIP validation, OBO st
       nowMs,
       log: (m) => warnings.push(m),
     });
-    expect(sweepRes).toEqual({ expiredRecordsCleaned: 1, orphanPrefixesCleaned: 1 });
+    expect(sweepRes).toEqual({ expiredRecordsCleaned: 1 });
     expect(deletedPaths).toContain(
       '/api/2.0/fs/files/Volumes/cap_cat/cap_evals/benchmark_sessions/_skills_staging/0123456789abcdef/stg-bbbbbbbbbbbbbbbbbbbbbbbb/SKILL.md'
     );
-    expect(deletedPaths).toContain(
-      '/api/2.0/fs/files/Volumes/cap_cat/cap_evals/benchmark_sessions/_skills_staging/0123456789abcdef/stg-111111111111111111111111/SKILL.md'
+  });
+
+  it('enforces takeRunCleanup caller check (N9) so another user cannot steal or trigger cleanup', () => {
+    const store = new StagedSkillStore();
+    store.registerRunCleanup({
+      runId: '9001',
+      stagingId: 'stg-900190019001900190019001',
+      userId: 'Alice@Example.com',
+      stagingUserHash: stagingUserHashOf('alice@example.com'),
+      catalog: 'cap_cat',
+      files: [
+        {
+          relPath: 'SKILL.md',
+          bytes: 12,
+          sha256: 'a'.repeat(64),
+          content: 'hello',
+        },
+      ],
+    });
+
+    // Different user polling runId MUST NOT steal or delete Alice's pending cleanup
+    expect(store.takeRunCleanup('9001', 'bob@example.com')).toBeNull();
+    expect(store.takeRunCleanup('9001', '')).toBeNull();
+
+    // Alice's entry is still intact and consumed once by Alice
+    const taken = store.takeRunCleanup('9001', 'alice@example.com');
+    expect(taken?.stagingId).toBe('stg-900190019001900190019001');
+    expect(store.takeRunCleanup('9001', 'alice@example.com')).toBeNull();
+  });
+
+  it('HTTP integration: POST /api/cc/skills/stage accepts a real 2 MiB skill (~2.8 MB JSON), refuses just over 2 MiB (400), and refuses > 4 MB (413)', async () => {
+    type ChainHandler = (req: Request, res: Response, next: NextFunction) => unknown;
+    let stageChain: ChainHandler[] = [];
+    const appStub: Partial<Application> = {
+      get: (() => appStub as Application) as Application['get'],
+      post: ((p: string, ...handlers: ChainHandler[]) => {
+        if (p === '/api/cc/skills/stage') stageChain = handlers;
+        return appStub as Application;
+      }) as Application['post'],
+    };
+
+    const store = new StagedSkillStore();
+    registerSkillStagingRoutes(
+      appStub as Application,
+      async (_req, fn) => fn(),
+      {
+        catalog: 'cap_cat',
+        kitFolder: '/Workspace/Users/admin/kit',
+        target: 'prod',
+        probeAppId: '',
+        workspaceUrl: 'https://workspace.example.invalid',
+        warehouse: 'wh-1',
+      },
+      {
+        stagedSkillStore: store,
+        apiCall: vi.fn((_m: string, urlPath: string) => {
+          if (urlPath === '/api/2.0/workspace/export') {
+            return Promise.resolve({
+              content: Buffer.from(
+                JSON.stringify({ release: 'a'.repeat(64), status: 'finished', inputs_digest: 'b'.repeat(64) }),
+                'utf8'
+              ).toString('base64'),
+            });
+          }
+          return Promise.resolve({});
+        }),
+        runSql: vi.fn((stmt: string) => {
+          if (stmt === 'SELECT current_user()') return Promise.resolve([['alice@example.com']]);
+          if (stmt.includes('/kit.yaml')) return Promise.resolve([[SAMPLE_KIT_YAML]]);
+          if (stmt.includes('/coding-agent-config.json')) {
+            return Promise.resolve([
+              [JSON.stringify({ default_agent: 'CODING_AGENT_CLAUDE_CODE', enabled_agents: [] })],
+            ]);
+          }
+          if (stmt.includes('/INPUTS')) {
+            return Promise.resolve([['100644 ' + 'c'.repeat(64) + ' config/prod/kit.yaml\n']]);
+          }
+          return Promise.resolve([]);
+        }),
+        putVolumeFile: vi.fn(async () => {}),
+        getAuthenticate: () => async () => {},
+        releasePaths: ['config/prod/kit.yaml'],
+      }
     );
-    expect(deletedPaths.some((p) => p.includes('stg-222222222222222222222222'))).toBe(false);
+
+    const server = http.createServer((nodeReq, nodeRes) => {
+      const req = Object.assign(nodeReq, {
+        header: (name: string) => {
+          const v = nodeReq.headers[name.toLowerCase()];
+          return Array.isArray(v) ? v[0] : v;
+        },
+        is: (type: string) => (String(nodeReq.headers['content-type'] ?? '').includes(type) ? type : false),
+        body: undefined as unknown,
+      }) as Partial<Request>;
+      const res: Partial<Response> = {
+        status: ((code: number) => {
+          nodeRes.statusCode = code;
+          return res as Response;
+        }) as Response['status'],
+        json: ((payload: unknown) => {
+          nodeRes.setHeader('Content-Type', 'application/json');
+          nodeRes.end(JSON.stringify(payload));
+          return res as Response;
+        }) as Response['json'],
+      };
+
+      let idx = 0;
+      const next: NextFunction = () => {
+        const fn = stageChain[idx++];
+        if (fn) {
+          void Promise.resolve(fn(req as Request, res as Response, next));
+        }
+      };
+      next();
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    try {
+      const addr = server.address();
+      if (!addr || typeof addr === 'string') throw new Error('expected TCP address');
+      const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+      const header = Buffer.from('---\nname: big-skill\ndescription: "2 MiB HTTP test"\n---\n\n', 'utf8');
+      const skillMd256k = Buffer.concat([header, Buffer.alloc(MAX_SKILL_FILE_BYTES - header.byteLength, 0x78)]);
+      const part256k = Buffer.alloc(MAX_SKILL_FILE_BYTES, 0x79);
+      const files2MiB: Array<{ path: string; contentBase64: string }> = [
+        { path: 'SKILL.md', contentBase64: skillMd256k.toString('base64') },
+      ];
+      for (let i = 1; i <= 7; i++) {
+        files2MiB.push({ path: `refs/part-${i}.txt`, contentBase64: part256k.toString('base64') });
+      }
+
+      const json2MiB = JSON.stringify({ format: 'files', files: files2MiB });
+      expect(Buffer.byteLength(json2MiB, 'utf8')).toBeGreaterThan(2_500_000);
+
+      const okRes = await fetch(`${baseUrl}/api/cc/skills/stage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CC-Action': 'stage-skill' },
+        body: json2MiB,
+      });
+      expect(okRes.status).toBe(201);
+      const okJson = (await okRes.json()) as { staged: { totalBytes: number } };
+      expect(okJson.staged.totalBytes).toBe(MAX_SKILL_TOTAL_BYTES);
+
+      // Just over 2 MiB (2,097,153 bytes) is refused with 400
+      const overRes = await fetch(`${baseUrl}/api/cc/skills/stage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CC-Action': 'stage-skill' },
+        body: JSON.stringify({
+          format: 'files',
+          files: [...files2MiB, { path: 'refs/extra-1b.txt', contentBase64: Buffer.from('z').toString('base64') }],
+        }),
+      });
+      expect(overRes.status).toBe(400);
+      const overJson = (await overRes.json()) as { error: string };
+      expect(overJson.error).toContain(String(MAX_SKILL_TOTAL_BYTES));
+
+      // Over 4 MiB JSON body is refused with 413
+      const tooBigRes = await fetch(`${baseUrl}/api/cc/skills/stage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CC-Action': 'stage-skill' },
+        body: JSON.stringify({
+          format: 'files',
+          files: [{ path: 'SKILL.md', contentBase64: 'A'.repeat(4 * 1024 * 1024 + 64) }],
+        }),
+      });
+      expect(tooBigRes.status).toBe(413);
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+    }
+  });
+
+  it('B4 + P4 parity: SKILL_FILE_SEGMENT_RE and MAX_SKILL_TOTAL_BYTES (2 MiB exact vs +1) match Python', () => {
+    expect(SKILL_FILE_SEGMENT_RE.source).toBe('^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$');
+    for (const okSeg of ['SKILL.md', 'a', 'ref_1-b.md', 'a'.repeat(64)]) {
+      expect(SKILL_FILE_SEGMENT_RE.test(okSeg)).toBe(true);
+    }
+    for (const badSeg of ['', '.hidden', '-dash', 'a'.repeat(65), 'bad space', 'bad:colon', 'a\u00e9']) {
+      expect(SKILL_FILE_SEGMENT_RE.test(badSeg)).toBe(false);
+      expect(() => validateSkillExtraRelPath(`refs/${badSeg}`, 'parity_b4')).toThrow();
+    }
+
+    expect(MAX_SKILL_TOTAL_BYTES).toBe(2 * 1024 * 1024);
+    expect(MAX_SKILL_TOTAL_BYTES).toBe(2097152);
+    const header = Buffer.from('---\nname: big-skill\ndescription: "2 MiB parity"\n---\n\n', 'utf8');
+    const skillMd256k = Buffer.concat([header, Buffer.alloc(MAX_SKILL_FILE_BYTES - header.byteLength, 0x78)]);
+    const part256k = Buffer.alloc(MAX_SKILL_FILE_BYTES, 0x79);
+    const exact2MiB: Array<{ path: string; bytes: Buffer }> = [{ path: 'SKILL.md', bytes: skillMd256k }];
+    for (let i = 1; i <= 7; i++) {
+      exact2MiB.push({ path: `refs/part-${i}.txt`, bytes: part256k });
+    }
+    expect(normalizeSkillUploadFiles(exact2MiB).totalBytes).toBe(MAX_SKILL_TOTAL_BYTES);
+    expect(() =>
+      normalizeSkillUploadFiles([...exact2MiB, { path: 'refs/extra-1b.txt', bytes: Buffer.from('z') }])
+    ).toThrow(/exceeds maximum allowed size of 2097152 bytes/);
   });
 
   it('fresh install, no data: stages and previews the very first v1 skill when zero skills exist in applied inputs or UC', () => {

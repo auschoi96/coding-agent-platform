@@ -2295,8 +2295,19 @@ const FATAL_UTF8_DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: tr
  * - ALLOW: Other `Cf` characters (`ZWJ U+200D`, `ZWNJ U+200C`, `LRM U+200E`, `RLM U+200F`, `ZWSP U+200B`,
  *   word joiner `U+2060`, soft hyphen `U+00AD`) needed for Persian/Hindi/Malayalam words & compound emoji.
  */
+function isVariationSelectorCodePoint(cp: number): boolean {
+  return (
+    (cp >= 0xfe00 && cp <= 0xfe0f) ||
+    (cp >= 0xe0100 && cp <= 0xe01ef) ||
+    (cp >= 0x180b && cp <= 0x180d) ||
+    cp === 0x180f
+  );
+}
+
 export function findForbiddenSkillChar(text: string, singleLine = false): { codePoint: string; line: number } | null {
   let line = 1;
+  let consecutiveVs = 0;
+  let lineVsCount = 0;
   for (let i = 0; i < text.length; i++) {
     const code = text.charCodeAt(i);
     let cp = code;
@@ -2312,9 +2323,12 @@ export function findForbiddenSkillChar(text: string, singleLine = false): { code
         return { codePoint: 'U+000A', line };
       }
       line += 1;
+      consecutiveVs = 0;
+      lineVsCount = 0;
       continue;
     }
     if (cp === 0x09 && !singleLine) {
+      consecutiveVs = 0;
       continue;
     }
     if (
@@ -2332,6 +2346,15 @@ export function findForbiddenSkillChar(text: string, singleLine = false): { code
       (cp >= 0x100000 && cp <= 0x10fffd)
     ) {
       return { codePoint: `U+${cp.toString(16).toUpperCase().padStart(4, '0')}`, line };
+    }
+    if (isVariationSelectorCodePoint(cp)) {
+      consecutiveVs += 1;
+      lineVsCount += 1;
+      if (consecutiveVs >= 2 || lineVsCount > 4) {
+        return { codePoint: `U+${cp.toString(16).toUpperCase().padStart(4, '0')}`, line };
+      }
+    } else {
+      consecutiveVs = 0;
     }
   }
   return null;

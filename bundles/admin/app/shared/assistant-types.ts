@@ -40,7 +40,7 @@ export interface PreviousSkillVersionDiff {
 export const KIT_YAML_COMMENTS_DROP_NOTICE = "kit.yaml's comments will be dropped by this edit";
 
 export const SKILL_UC_PUBLISH_NOTICE =
-  'Drafting stages the skill in the change set; on Release L (Ext 5), cap-deploy --mode apply publishes it to Unity Catalog automatically when applied (manual fallback below).';
+  "Drafting stages the skill in the change set. Once approved and applied, publish from the applied inputs' digest shown on the Change sets page after apply (if your installed kit includes automatic skill publishing in cap-deploy apply, this happens automatically during apply; otherwise run the fallback commands below).";
 
 export function buildSkillPublishCommands(
   catalog: string,
@@ -48,9 +48,9 @@ export function buildSkillPublishCommands(
   skillName: string,
   version: number,
   env = '<env>',
-  digest = '<digest>'
+  digest = '<applied_digest>'
 ): string[] {
-  const volumeDir = `/Volumes/${catalog}/cap_ops/inputs/${env}/${digest}/skills/${skillName}/v${version}/${skillName}`;
+  const volumeDir = `dbfs:/Volumes/${catalog}/cap_ops/inputs/${env}/${digest}/skills/${skillName}/v${version}/${skillName}`;
   return [
     `databricks ai-gateway create-skill schemas/${catalog}.${schema} ${skillName}-v${version} -o json | jq -r .name`,
     `databricks fs cp -r --overwrite ${volumeDir} dbfs:/Skills/${catalog}/${schema}/${skillName}-v${version}; echo "upload exit: $?"`,

@@ -603,8 +603,8 @@ export function SkillsUploadCard({ onOpenManageSkills }: { onOpenManageSkills?: 
                   >
                     <AlertDescription className="text-[11px] text-muted-foreground">
                       <code>coding-agent-config.json</code> will reference the new skill version (published to Unity
-                      Catalog at <code>apply</code> by <code>cap-deploy</code> / Ext 5). If publishing has not happened
-                      yet, developers&apos; next <code>ug configure</code> will name an unpublished skill.
+                      Catalog at <code>apply</code> by <code>cap-deploy</code>). If publishing has not happened yet,
+                      developers&apos; next <code>ug configure</code> will name an unpublished skill.
                     </AlertDescription>
                   </Alert>
                 )}

@@ -13,7 +13,7 @@
 import { randomBytes } from 'node:crypto';
 import { inflateRawSync } from 'node:zlib';
 import { getExecutionContext } from '@databricks/appkit';
-import type { Application, Request, Response } from 'express';
+import type { Application, NextFunction, Request, Response } from 'express';
 import type { PreviousSkillVersionDiff } from '../shared/assistant-types';
 import { putVolumeFileAsUser } from './benchmarks';
 import {
@@ -52,6 +52,7 @@ export const STAGED_SKILL_TTL_MS = 30 * 60 * 1000;
 export const MAX_STAGED_SKILLS_PER_USER = 8;
 export const MAX_ZIP_ARCHIVE_BYTES = 3 * 1024 * 1024;
 export const MAX_STAGE_JSON_BODY = '4mb';
+export const MAX_STAGE_JSON_BODY_BYTES = 4 * 1024 * 1024;
 
 type Json = Record<string, unknown>;
 const isObj = (v: unknown): v is Json => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -835,13 +836,11 @@ export async function sweepOrphanedStagedSkillsObo(opts: {
   ttlMs?: number;
   nowMs?: number;
   log?: (msg: string) => void;
-}): Promise<{ expiredRecordsCleaned: number; orphanPrefixesCleaned: number }> {
-  const ttlMs = opts.ttlMs ?? STAGED_SKILL_TTL_MS;
-  const nowMs = opts.nowMs ?? Date.now();
+}): Promise<{ expiredRecordsCleaned: number }> {
   let expiredRecordsCleaned = 0;
-  let orphanPrefixesCleaned = 0;
 
-  // 1. Clean up expired in-memory staged records for this user (works even with WRITE_VOLUME-only).
+  // Clean up expired in-memory staged records for this user (works with WRITE_VOLUME-only;
+  // volume-level orphan directory sweeping is handled by cap-eval's retention purge).
   const expired = opts.stagedSkillStore.drainExpiredForUser(opts.userId);
   for (const rec of expired) {
     await cleanupStagedSkillFilesObo({
@@ -855,45 +854,7 @@ export async function sweepOrphanedStagedSkillsObo(opts: {
     expiredRecordsCleaned += 1;
   }
 
-  // 2. Best-effort directory listing sweep for stale _skills_staging/<hash>/<oldId>/ prefixes older than TTL
-  //    (succeeds when caller has READ_VOLUME; silently skipped on 403/404 for WRITE_VOLUME-only approvers).
-  const userPrefix = `/Volumes/${opts.catalog}/cap_evals/benchmark_sessions/_skills_staging/${opts.stagingUserHash}`;
-  try {
-    const listed = (await opts.apiCall('GET', `/api/2.0/fs/directories${userPrefix}`)) as {
-      contents?: Array<{ path?: string; name?: string; is_directory?: boolean; last_modified?: number }>;
-    };
-    const entries = Array.isArray(listed?.contents) ? listed.contents : [];
-    for (const entry of entries) {
-      const dirName = typeof entry.name === 'string' ? entry.name : '';
-      if (!entry.is_directory || !STAGING_ID_RE.test(dirName)) continue;
-      const dirPath = typeof entry.path === 'string' && entry.path ? entry.path : `${userPrefix}/${dirName}`;
-      try {
-        const sub = (await opts.apiCall('GET', `/api/2.0/fs/directories${dirPath}`)) as {
-          contents?: Array<{ path?: string; name?: string; is_directory?: boolean; last_modified?: number }>;
-        };
-        const subFiles = Array.isArray(sub?.contents) ? sub.contents : [];
-        const staleFiles = subFiles.filter(
-          (f) => !f.is_directory && typeof f.last_modified === 'number' && nowMs - f.last_modified > ttlMs
-        );
-        if (staleFiles.length === 0) continue;
-        for (const f of staleFiles) {
-          const fPath = typeof f.path === 'string' && f.path ? f.path : `${dirPath}/${f.name ?? ''}`;
-          try {
-            await opts.apiCall('DELETE', `/api/2.0/fs/files${fPath}`);
-          } catch (e) {
-            (opts.log ?? console.warn)(`[skills-staging] orphan file delete failed for ${fPath}: ${errorMessage(e)}`);
-          }
-        }
-        orphanPrefixesCleaned += 1;
-      } catch (e) {
-        (opts.log ?? console.warn)(`[skills-staging] orphan subdir sweep skipped for ${dirPath}: ${errorMessage(e)}`);
-      }
-    }
-  } catch {
-    // Expected for WRITE_VOLUME-only approvers or when _skills_staging/<hash> does not exist yet.
-  }
-
-  return { expiredRecordsCleaned, orphanPrefixesCleaned };
+  return { expiredRecordsCleaned };
 }
 
 // ---- Express Routes (`POST /api/cc/skills/stage` & `GET /api/cc/skills/staged`) ----
@@ -1025,7 +986,46 @@ export function registerSkillStagingRoutes(
     }
   };
 
-  app.post('/api/cc/skills/stage', (req: Request, res: Response) =>
+  const stageJsonBodyMiddleware = (req: Request, res: Response, next: NextFunction): void => {
+    if (req.body !== undefined || !req.is('application/json')) {
+      next();
+      return;
+    }
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    let settled = false;
+    req.on('data', (chunk: Buffer | string) => {
+      if (settled) return;
+      const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
+      totalBytes += buf.byteLength;
+      if (totalBytes > MAX_STAGE_JSON_BODY_BYTES) {
+        settled = true;
+        res.status(413).json({
+          error: `stage request body exceeds maximum allowed size of ${MAX_STAGE_JSON_BODY}`,
+        });
+        return;
+      }
+      chunks.push(buf);
+    });
+    req.on('end', () => {
+      if (settled) return;
+      settled = true;
+      try {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        req.body = raw.trim() ? (JSON.parse(raw) as unknown) : {};
+        next();
+      } catch {
+        res.status(400).json({ error: 'invalid JSON request body' });
+      }
+    });
+    req.on('error', () => {
+      if (settled) return;
+      settled = true;
+      res.status(400).json({ error: 'failed to read request body' });
+    });
+  };
+
+  app.post('/api/cc/skills/stage', stageJsonBodyMiddleware, (req: Request, res: Response) =>
     send(res, 201, async () => {
       if (!PLAIN_CATALOG_RE.test(env.catalog) || !env.kitFolder || !env.warehouse) {
         throw new SkillStagingRefused(

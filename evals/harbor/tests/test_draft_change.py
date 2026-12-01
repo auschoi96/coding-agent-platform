@@ -3740,3 +3740,134 @@ def test_draft_skill_version_fresh_install_no_existing_skills(tmp_path: Path) ->
         )
     )
     assert drafted_cfg["skills"]["names"] == ["test_cat.cap_skills_stable.first-skill-v1"]
+
+
+def test_draft_skill_version_cleans_up_staged_dir_on_success_and_refusal(tmp_path: Path) -> None:
+    """cap-draft-change deletes _skills_staging/<user_hash>/<staging_id>/ in finally on both success and refusal."""
+    env_dirs = _setup_skills_env(tmp_path)
+    valid_md = _make_skill_md_bytes("cleanup-skill", "Cleanup test", "# Cleanup\n\nBody.\n")
+
+    # 1. Success path deletes staged_dir
+    sid_ok = "stg-111111111111111111111111"
+    staged_ok, manifest_ok = _stage_skill_files(env_dirs["sessions_volume"], {"SKILL.md": valid_md}, staging_id=sid_ok)
+    assert staged_ok.is_dir()
+    res = draft_change.draft_change(
+        action="draft_skill_version",
+        env=ENV,
+        change_id="skill-cleanup-ok",
+        base_release=env_dirs["base_release"],
+        installed_digest=env_dirs["installed_digest"],
+        edits_json=json.dumps({
+            "mode": "stage_version",
+            "staging_user_hash": SAMPLE_USER_HASH,
+            "staging_id": sid_ok,
+            "skill_name": "cleanup-skill",
+            "version": 1,
+            "files_manifest": manifest_ok,
+            "register_in_config": False,
+        }),
+        releases_volume=env_dirs["releases_volume"],
+        inputs_volume=env_dirs["inputs_volume"],
+        changes_volume=env_dirs["changes_volume"],
+        sessions_volume=env_dirs["sessions_volume"],
+    )
+    assert res["ok"] is True
+    assert not staged_ok.exists()
+
+    # 2. Refusal path (e.g., SHA-256 mismatch) ALSO deletes staged_dir in finally
+    sid_bad = "stg-222222222222222222222222"
+    staged_bad, manifest_bad = _stage_skill_files(env_dirs["sessions_volume"], {"SKILL.md": valid_md}, staging_id=sid_bad)
+    manifest_bad["SKILL.md"] = "0" * 64
+    assert staged_bad.is_dir()
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        draft_change.draft_change(
+            action="draft_skill_version",
+            env=ENV,
+            change_id="skill-cleanup-refused",
+            base_release=env_dirs["base_release"],
+            installed_digest=env_dirs["installed_digest"],
+            edits_json=json.dumps({
+                "mode": "stage_version",
+                "staging_user_hash": SAMPLE_USER_HASH,
+                "staging_id": sid_bad,
+                "skill_name": "cleanup-skill",
+                "version": 1,
+                "files_manifest": manifest_bad,
+                "register_in_config": False,
+            }),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+            sessions_volume=env_dirs["sessions_volume"],
+        )
+    assert not staged_bad.exists()
+
+
+def test_skill_segment_regex_and_total_size_parity_b4_p4(tmp_path: Path) -> None:
+    """B4 + P4 parity: SKILL_FILE_SEGMENT_RE and MAX_SKILL_TOTAL_BYTES (2 MiB exact vs +1) match TS."""
+    assert draft_change.SKILL_FILE_SEGMENT_RE.pattern == r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+    for ok_seg in ("SKILL.md", "a", "ref_1-b.md", "a" * 64):
+        assert draft_change.SKILL_FILE_SEGMENT_RE.fullmatch(ok_seg) is not None
+    for bad_seg in ("", ".hidden", "-dash", "a" * 65, "bad space", "bad:colon", "a\u00e9"):
+        assert draft_change.SKILL_FILE_SEGMENT_RE.fullmatch(bad_seg) is None
+        with pytest.raises(ValueError):
+            draft_change._validate_skill_extra_rel_path(f"refs/{bad_seg}", "parity_b4")
+
+    assert draft_change.MAX_SKILL_TOTAL_BYTES == 2 * 1024 * 1024 == 2097152
+    env_dirs = _setup_skills_env(tmp_path)
+    header = b'---\nname: big-skill\ndescription: "2 MiB parity"\n---\n\n'
+    file_size = draft_change.MAX_SKILL_FILE_BYTES  # 262144
+    files_2mib: dict[str, bytes] = {
+        "SKILL.md": header + b"x" * (file_size - len(header)),
+    }
+    for i in range(1, 8):
+        files_2mib[f"refs/part-{i}.txt"] = b"y" * file_size
+    assert sum(len(v) for v in files_2mib.values()) == draft_change.MAX_SKILL_TOTAL_BYTES
+
+    _, manifest_ok = _stage_skill_files(env_dirs["sessions_volume"], files_2mib, staging_id="stg-333333333333333333333333")
+    res = draft_change.draft_change(
+        action="draft_skill_version",
+        env=ENV,
+        change_id="skill-exact-2mib",
+        base_release=env_dirs["base_release"],
+        installed_digest=env_dirs["installed_digest"],
+        edits_json=json.dumps({
+            "mode": "stage_version",
+            "staging_user_hash": SAMPLE_USER_HASH,
+            "staging_id": "stg-333333333333333333333333",
+            "skill_name": "big-skill",
+            "version": 1,
+            "files_manifest": manifest_ok,
+            "register_in_config": False,
+        }),
+        releases_volume=env_dirs["releases_volume"],
+        inputs_volume=env_dirs["inputs_volume"],
+        changes_volume=env_dirs["changes_volume"],
+        sessions_volume=env_dirs["sessions_volume"],
+    )
+    assert res["ok"] is True
+
+    files_over = dict(files_2mib)
+    files_over["refs/extra-1b.txt"] = b"z"
+    _, manifest_over = _stage_skill_files(env_dirs["sessions_volume"], files_over, staging_id="stg-444444444444444444444444")
+    with pytest.raises(ValueError, match="exceeds maximum allowed size of 2097152 bytes"):
+        draft_change.draft_change(
+            action="draft_skill_version",
+            env=ENV,
+            change_id="skill-over-2mib",
+            base_release=env_dirs["base_release"],
+            installed_digest=env_dirs["installed_digest"],
+            edits_json=json.dumps({
+                "mode": "stage_version",
+                "staging_user_hash": SAMPLE_USER_HASH,
+                "staging_id": "stg-444444444444444444444444",
+                "skill_name": "big-skill",
+                "version": 2,
+                "files_manifest": manifest_over,
+                "register_in_config": False,
+            }),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+            sessions_volume=env_dirs["sessions_volume"],
+        )

@@ -19,7 +19,7 @@ import { registerBenchmarks } from './benchmarks';
 import { registerDraftRoutes } from './draft';
 import { DraftConfirmStore } from './assistant/draft-confirm';
 import { registerAssistantRoutes } from './assistant/routes';
-import { StagedSkillStore, registerSkillStagingRoutes } from './skills-staging';
+import { MAX_STAGE_JSON_BODY, StagedSkillStore, registerSkillStagingRoutes } from './skills-staging';
 
 const env = kitEnv();
 
@@ -86,7 +86,7 @@ async function kitServices(): Promise<ServicesResponse> {
 }
 
 createApp({
-  plugins: [server(), analytics()],
+  plugins: [server({ bodyLimit: MAX_STAGE_JSON_BODY }), analytics()],
   disableInternalTelemetry: true,
   onPluginsReady(appkit) {
     const asUser = <T>(req: Request, fn: () => Promise<T>) => appkit.asUser(req).run(() => fn());

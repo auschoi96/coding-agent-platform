@@ -1091,6 +1091,49 @@ def test_sweep_stale_staging_and_purge_table_expired_integration(tmp_path):
     assert not old_stage.exists() and fresh_stage.exists()
 
 
+def test_sweep_stale_skills_staging_folders_and_symlink_guards(tmp_path):
+    import os
+
+    vol = tmp_path / "benchmark_sessions"
+    user_stale_only = "0123456789abcdef"
+    user_mixed = "fedcba9876543210"
+    old_a = vol / "_skills_staging" / user_stale_only / "stg-aaaaaaaaaaaaaaaaaaaaaaaa"
+    old_b = vol / "_skills_staging" / user_mixed / "stg-bbbbbbbbbbbbbbbbbbbbbbbb"
+    fresh_c = vol / "_skills_staging" / user_mixed / "stg-cccccccccccccccccccccccc"
+    for d in (old_a, old_b, fresh_c):
+        d.mkdir(parents=True)
+        (d / "SKILL.md").write_text("---\nname: s\ndescription: \"d\"\n---\n\n# Body\n", encoding="utf-8")
+
+    now = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+    old_ts = (now - timedelta(hours=25)).timestamp()
+    fresh_ts = (now - timedelta(hours=2)).timestamp()
+    os.utime(old_a, (old_ts, old_ts))
+    os.utime(old_b, (old_ts, old_ts))
+    os.utime(fresh_c, (fresh_ts, fresh_ts))
+
+    # Dry-run reports stale _skills_staging entries without deleting
+    dry = si.sweep_stale_staging(vol, dry_run=True, now=now)
+    assert dry == [
+        f"_skills_staging/{user_stale_only}/stg-aaaaaaaaaaaaaaaaaaaaaaaa",
+        f"_skills_staging/{user_mixed}/stg-bbbbbbbbbbbbbbbbbbbbbbbb",
+    ]
+    assert old_a.exists() and old_b.exists() and fresh_c.exists()
+
+    # Real sweep deletes stale folders + empty user_hash dir, keeps fresh folder & its parent
+    removed = si.sweep_stale_staging(vol, dry_run=False, now=now)
+    assert removed == dry
+    assert not old_a.exists()
+    assert not (vol / "_skills_staging" / user_stale_only).exists()
+    assert not old_b.exists()
+    assert fresh_c.exists()
+
+    # Symlink under _skills_staging is refused
+    sym = vol / "_skills_staging" / user_mixed / "stg-dddddddddddddddddddddddd"
+    sym.symlink_to(tmp_path)
+    with pytest.raises(ValueError, match="symlink"):
+        si.sweep_stale_staging(vol, now=now)
+
+
 def test_s6a_benchmark_jobs_and_terraform_group_permissions_contract():
     jobs = yaml.safe_load((REPO_ROOT / "bundles" / "evals" / "resources" / "jobs.yml").read_text(encoding="utf-8"))["resources"]["jobs"]
     on_change = yaml.safe_load((REPO_ROOT / "bundles" / "evals" / "resources" / "on_change.yml").read_text(encoding="utf-8"))["resources"]["jobs"]

@@ -7,8 +7,8 @@ import {
   type PendingDraftProposal,
 } from '../../../shared/assistant-types';
 
-const CF_CHAR_SPLIT_RE = /(\p{Cf})/gu;
-const CF_CHAR_TEST_RE = /\p{Cf}/u;
+const INVISIBLE_CHAR_SPLIT_RE = /([\p{Default_Ignorable_Code_Point}\p{Co}])/gu;
+const INVISIBLE_CHAR_TEST_RE = /[\p{Default_Ignorable_Code_Point}\p{Co}]/u;
 
 function formatCodePointEscape(ch: string): string {
   const cp = ch.codePointAt(0);
@@ -17,15 +17,15 @@ function formatCodePointEscape(ch: string): string {
 }
 
 function renderVisibleCfText(text: string): ReactNode {
-  if (!CF_CHAR_TEST_RE.test(text)) {
+  if (!INVISIBLE_CHAR_TEST_RE.test(text)) {
     return text;
   }
-  const parts = text.split(CF_CHAR_SPLIT_RE);
+  const parts = text.split(INVISIBLE_CHAR_SPLIT_RE);
   let offset = 0;
   return parts.map((part) => {
     const startOffset = offset;
     offset += part.length;
-    if (part.length > 0 && CF_CHAR_TEST_RE.test(part)) {
+    if (part.length > 0 && INVISIBLE_CHAR_TEST_RE.test(part)) {
       return (
         <span
           key={`cf-${startOffset}`}
@@ -49,7 +49,7 @@ export function SkillProposalDetails({ proposal }: { proposal: PendingDraftPropo
   const publishNotice = proposal.publishNotice ?? SKILL_UC_PUBLISH_NOTICE;
   const publishCommands = proposal.publishCommands ?? [];
   const extraCaveats = (proposal.caveats ?? SKILL_ROLLOUT_CAVEATS).filter((c) => c !== publishNotice);
-  const hasInvisibleCfChars = overlayFiles.some((f) => CF_CHAR_TEST_RE.test(f.content));
+  const hasInvisibleCfChars = overlayFiles.some((f) => INVISIBLE_CHAR_TEST_RE.test(f.content));
   const registerInConfig = proposal.params.registerInConfig === true;
   const skillFqn = typeof proposal.params.skillFqn === 'string' ? proposal.params.skillFqn : null;
 
@@ -64,9 +64,11 @@ export function SkillProposalDetails({ proposal }: { proposal: PendingDraftPropo
               <div className="inline-flex items-center gap-1 font-medium text-foreground">
                 <Terminal className="size-3" />
                 <span>
-                  Release L (Ext 5): <code>cap-deploy --mode apply</code> publishes this skill to Unity Catalog
-                  automatically inside the signed envelope. Manual fallback (run as a workspace admin who holds{' '}
-                  <code>MANAGE</code> on <code>cap_skills_beta</code> / <code>cap_skills_stable</code>):
+                  Once approved and applied, publish from the applied inputs&apos; digest shown on the Change sets page
+                  after apply (if your installed kit includes automatic skill publishing in <code>cap-deploy</code>{' '}
+                  apply, this happens automatically during apply; otherwise run the fallback commands below as a
+                  workspace admin who holds <code>MANAGE</code> on <code>cap_skills_beta</code> /{' '}
+                  <code>cap_skills_stable</code>):
                 </span>
               </div>
               <pre
@@ -95,9 +97,9 @@ export function SkillProposalDetails({ proposal }: { proposal: PendingDraftPropo
             {skillFqn ? <code>{skillFqn}</code> : 'this new skill version'}
           </AlertTitle>
           <AlertDescription className="text-[11px] mt-1 text-muted-foreground">
-            The skill is published to Unity Catalog at <code>apply</code> by <code>cap-deploy</code> (Ext 5). If
-            publishing has not happened yet when a developer runs <code>ug configure</code>, their client config will
-            name an unpublished skill.
+            The skill is published to Unity Catalog at <code>apply</code> by <code>cap-deploy</code>. If publishing has
+            not happened yet when a developer runs <code>ug configure</code>, their client config will name an
+            unpublished skill.
           </AlertDescription>
         </Alert>
       )}
@@ -105,7 +107,7 @@ export function SkillProposalDetails({ proposal }: { proposal: PendingDraftPropo
       {hasInvisibleCfChars && (
         <div className="flex items-center gap-2" data-testid="invisible-chars-warning">
           <Badge variant="destructive" className="text-[10.5px]">
-            Contains invisible Unicode format characters (rendered below as {'<U+XXXX>'} in red)
+            Contains invisible or default-ignorable Unicode characters (rendered below as {'<U+XXXX>'} in red)
           </Badge>
         </div>
       )}

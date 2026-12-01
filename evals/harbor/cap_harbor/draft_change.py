@@ -1987,6 +1987,15 @@ def _validate_skill_extra_rel_path(rel_path: str, where: str) -> str:
     return rel_path
 
 
+def _is_variation_selector(cp: int) -> bool:
+    return (
+        0xFE00 <= cp <= 0xFE0F
+        or 0xE0100 <= cp <= 0xE01EF
+        or 0x180B <= cp <= 0x180D
+        or cp == 0x180F
+    )
+
+
 def _find_forbidden_skill_char(text: str, *, allow_newlines_and_tabs: bool = True) -> tuple[str, int] | None:
     """Return `(U+XXXX, 1_based_line)` for the first forbidden control/invisible/PUA char, or `None`.
 
@@ -1994,19 +2003,27 @@ def _find_forbidden_skill_char(text: str, *, allow_newlines_and_tabs: bool = Tru
     - REFUSE: Unicode Tag characters (U+E0000..U+E007F), bidi embedding/override/isolate controls
       (U+202A..U+202E, U+2066..U+2069), Private-Use (Co) across all planes (U+E000..U+F8FF,
       U+F0000..U+FFFFD, U+100000..U+10FFFD), C0 (except tab/LF when allowed), DEL (U+007F),
-      C1 (U+0080..U+009F, incl. NEL U+0085), U+2028, U+2029, and BOM (U+FEFF).
-    - ALLOW: Other Cf characters (ZWJ U+200D, ZWNJ U+200C, LRM U+200E, RLM U+200F, ZWSP U+200B,
-      word joiner U+2060, soft hyphen U+00AD) needed for Persian/Hindi/Malayalam words & compound emoji.
+      C1 (U+0080..U+009F, incl. NEL U+0085), U+2028, U+2029, BOM (U+FEFF), and variation-selector
+      runs (>= 2 consecutive or > 4 per line across U+FE00..U+FE0F, U+E0100..U+E01EF,
+      U+180B..U+180D, U+180F).
+    - ALLOW: Other Cf/default-ignorable characters (ZWJ U+200D, ZWNJ U+200C, LRM U+200E, RLM U+200F,
+      ZWSP U+200B, word joiner U+2060, soft hyphen U+00AD, single VS16 U+FE0F, CGJ U+034F, Hangul
+      fillers U+3164/U+FFA0) needed for multilingual text & standard emoji.
     """
     line = 1
+    consecutive_vs = 0
+    line_vs_count = 0
     for ch in text:
         cp = ord(ch)
         if cp == 0x0A:
             if not allow_newlines_and_tabs:
                 return f"U+{cp:04X}", line
             line += 1
+            consecutive_vs = 0
+            line_vs_count = 0
             continue
         if cp == 0x09 and allow_newlines_and_tabs:
+            consecutive_vs = 0
             continue
         if (
             cp <= 0x001F
@@ -2021,6 +2038,13 @@ def _find_forbidden_skill_char(text: str, *, allow_newlines_and_tabs: bool = Tru
             or 0x100000 <= cp <= 0x10FFFD
         ):
             return f"U+{cp:04X}", line
+        if _is_variation_selector(cp):
+            consecutive_vs += 1
+            line_vs_count += 1
+            if consecutive_vs >= 2 or line_vs_count > 4:
+                return f"U+{cp:04X}", line
+        else:
+            consecutive_vs = 0
     return None
 
 
@@ -2348,94 +2372,101 @@ def _run_draft_skill_version(
                 sessions_volume / "_skills_staging" / payload["staging_user_hash"] / payload["staging_id"],
                 "staged_skill_dir",
             )
-            _check_tree_no_symlinks_and_bounds(staged_dir, "staged_skill_dir")
+            try:
+                _check_tree_no_symlinks_and_bounds(staged_dir, "staged_skill_dir")
 
-            files_manifest: dict[str, str] = payload["files_manifest"]
-            present_rels: set[str] = set()
-            for walk_top, _dirs, walk_files in os.walk(staged_dir, followlinks=False, onerror=_raise_walk_error):
-                top_p = Path(walk_top)
-                for fname in walk_files:
-                    present_rels.add((top_p / fname).relative_to(staged_dir).as_posix())
-            if missing_staged := sorted(set(files_manifest) - present_rels):
-                raise ValueError(f"staged skill folder missing expected file(s): {', '.join(missing_staged)}")
-            if extra_staged := sorted(present_rels - set(files_manifest)):
-                raise ValueError(f"staged skill folder contains unexpected file(s): {', '.join(extra_staged)}")
+                files_manifest: dict[str, str] = payload["files_manifest"]
+                present_rels: set[str] = set()
+                for walk_top, _dirs, walk_files in os.walk(staged_dir, followlinks=False, onerror=_raise_walk_error):
+                    top_p = Path(walk_top)
+                    for fname in walk_files:
+                        present_rels.add((top_p / fname).relative_to(staged_dir).as_posix())
+                if missing_staged := sorted(set(files_manifest) - present_rels):
+                    raise ValueError(f"staged skill folder missing expected file(s): {', '.join(missing_staged)}")
+                if extra_staged := sorted(present_rels - set(files_manifest)):
+                    raise ValueError(f"staged skill folder contains unexpected file(s): {', '.join(extra_staged)}")
 
-            skill_name: str = payload["skill_name"]
-            version: int = payload["version"]
-            version_prefix = f"skills/{skill_name}/v{version}/"
-            target_rel = f"{version_prefix}{skill_name}/SKILL.md"
+                skill_name: str = payload["skill_name"]
+                version: int = payload["version"]
+                version_prefix = f"skills/{skill_name}/v{version}/"
+                target_rel = f"{version_prefix}{skill_name}/SKILL.md"
 
-            if any(p == target_rel or p.startswith(version_prefix) for p in release_paths):
-                raise ValueError(
-                    f"cannot draft {target_rel}: release MANIFEST already ships {version_prefix} "
-                    f"(bump to a new version instead of shadowing a release skill version)"
-                )
-            if any(p == target_rel or p.startswith(version_prefix) for p in old_tree):
-                raise ValueError(
-                    f"cannot mutate existing applied skill version {version_prefix}: bump to v{version + 1} instead"
-                )
-
-            staged_contents: dict[str, bytes] = {}
-            total_overlay_bytes = 0
-            for rel_key, expected_sha in sorted(files_manifest.items()):
-                src_file = _check_contained(staged_dir, staged_dir / rel_key, f"staged:{rel_key}")
-                raw_bytes = src_file.read_bytes()
-                actual_sha = hashlib.sha256(raw_bytes).hexdigest()
-                if actual_sha != expected_sha:
+                if any(p == target_rel or p.startswith(version_prefix) for p in release_paths):
                     raise ValueError(
-                        f"staged skill file {rel_key!r} SHA-256 mismatch: expected {expected_sha[:12]}, got {actual_sha[:12]}"
+                        f"cannot draft {target_rel}: release MANIFEST already ships {version_prefix} "
+                        f"(bump to a new version instead of shadowing a release skill version)"
                     )
-                if rel_key == "SKILL.md":
-                    fm = validate_skill_markdown_bytes(raw_bytes, expected_skill_name=skill_name)
-                    if problems := rel_changes.check_plain_yaml(
-                        f"name: {fm['name']}\ndescription: {json.dumps(fm['description'], ensure_ascii=False)}\n"
-                    ):
-                        raise ValueError(f"invalid SKILL.md frontmatter: {'; '.join(problems)}")
-                else:
-                    _decode_strict_utf8_skill_bytes(raw_bytes, rel_key)
-                total_overlay_bytes += len(raw_bytes)
-                if total_overlay_bytes > MAX_SKILL_TOTAL_BYTES:
+                if any(p == target_rel or p.startswith(version_prefix) for p in old_tree):
                     raise ValueError(
-                        f"skill overlay total size ({total_overlay_bytes} bytes) exceeds maximum allowed size "
-                        f"of {MAX_SKILL_TOTAL_BYTES} bytes"
+                        f"cannot mutate existing applied skill version {version_prefix}: bump to v{version + 1} instead"
                     )
-                staged_contents[rel_key] = raw_bytes
 
-            for rel_key, raw_bytes in sorted(staged_contents.items()):
-                out_rel = f"{version_prefix}{skill_name}/{rel_key}"
-                dst_file = _check_contained(edited, edited / out_rel, f"skill_out:{rel_key}")
-                dst_file.parent.mkdir(parents=True, exist_ok=True)
-                dst_file.write_bytes(raw_bytes)
+                staged_contents: dict[str, bytes] = {}
+                total_overlay_bytes = 0
+                for rel_key, expected_sha in sorted(files_manifest.items()):
+                    src_file = _check_contained(staged_dir, staged_dir / rel_key, f"staged:{rel_key}")
+                    raw_bytes = src_file.read_bytes()
+                    actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+                    if actual_sha != expected_sha:
+                        raise ValueError(
+                            f"staged skill file {rel_key!r} SHA-256 mismatch: expected {expected_sha[:12]}, got {actual_sha[:12]}"
+                        )
+                    if rel_key == "SKILL.md":
+                        fm = validate_skill_markdown_bytes(raw_bytes, expected_skill_name=skill_name)
+                        if problems := rel_changes.check_plain_yaml(
+                            f"name: {fm['name']}\ndescription: {json.dumps(fm['description'], ensure_ascii=False)}\n"
+                        ):
+                            raise ValueError(f"invalid SKILL.md frontmatter: {'; '.join(problems)}")
+                    else:
+                        _decode_strict_utf8_skill_bytes(raw_bytes, rel_key)
+                    total_overlay_bytes += len(raw_bytes)
+                    if total_overlay_bytes > MAX_SKILL_TOTAL_BYTES:
+                        raise ValueError(
+                            f"skill overlay total size ({total_overlay_bytes} bytes) exceeds maximum allowed size "
+                            f"of {MAX_SKILL_TOTAL_BYTES} bytes"
+                        )
+                    staged_contents[rel_key] = raw_bytes
 
-            if payload["register_in_config"]:
-                skills_schema: str = payload["skills_schema"]
-                skill_fqn = f"{catalog}.{skills_schema}.{skill_name}-v{version}"
-                new_cfg = copy.deepcopy(old_cfg)
-                existing_names = _extract_existing_skill_names(new_cfg, env)
-                updated_names = list(existing_names)
-                if skill_fqn not in updated_names:
-                    updated_names.append(skill_fqn)
-                skills_section = new_cfg.get("skills")
-                if not isinstance(skills_section, dict):
-                    skills_section = {}
-                    new_cfg["skills"] = skills_section
-                skills_section["names"] = updated_names
-                cac_errors = rel_cac.validate_coding_agent_config(
-                    new_cfg,
-                    env=env,
-                    catalog=catalog,
-                    extra_model_services=extra_services,
-                    defined_model_services=set(defined_services.keys()),
-                    codex_requirements_text=_read_codex_requirements_text(release),
-                    available_skills=_collect_available_skills(release_paths, edited),
-                    kill_switch_services=ks_services,
-                )
-                if cac_errors:
-                    raise ValueError("; ".join(cac_errors))
-                if not _strict_equal(new_cfg, old_cfg):
-                    rendered_cfg = _dump_json_preserving_format(new_cfg, old_cfg_text)
-                    cfg_path.write_text(rendered_cfg, encoding="utf-8")
+                for rel_key, raw_bytes in sorted(staged_contents.items()):
+                    out_rel = f"{version_prefix}{skill_name}/{rel_key}"
+                    dst_file = _check_contained(edited, edited / out_rel, f"skill_out:{rel_key}")
+                    dst_file.parent.mkdir(parents=True, exist_ok=True)
+                    dst_file.write_bytes(raw_bytes)
+
+                if payload["register_in_config"]:
+                    skills_schema: str = payload["skills_schema"]
+                    skill_fqn = f"{catalog}.{skills_schema}.{skill_name}-v{version}"
+                    new_cfg = copy.deepcopy(old_cfg)
+                    existing_names = _extract_existing_skill_names(new_cfg, env)
+                    updated_names = list(existing_names)
+                    if skill_fqn not in updated_names:
+                        updated_names.append(skill_fqn)
+                    skills_section = new_cfg.get("skills")
+                    if not isinstance(skills_section, dict):
+                        skills_section = {}
+                        new_cfg["skills"] = skills_section
+                    skills_section["names"] = updated_names
+                    cac_errors = rel_cac.validate_coding_agent_config(
+                        new_cfg,
+                        env=env,
+                        catalog=catalog,
+                        extra_model_services=extra_services,
+                        defined_model_services=set(defined_services.keys()),
+                        codex_requirements_text=_read_codex_requirements_text(release),
+                        available_skills=_collect_available_skills(release_paths, edited),
+                        kill_switch_services=ks_services,
+                    )
+                    if cac_errors:
+                        raise ValueError("; ".join(cac_errors))
+                    if not _strict_equal(new_cfg, old_cfg):
+                        rendered_cfg = _dump_json_preserving_format(new_cfg, old_cfg_text)
+                        cfg_path.write_text(rendered_cfg, encoding="utf-8")
+            finally:
+                raw_staged = sessions_volume / "_skills_staging" / payload["staging_user_hash"] / payload["staging_id"]
+                if not raw_staged.is_symlink() and raw_staged.exists():
+                    safe_staged = _check_contained(sessions_volume, raw_staged, "staged_skill_dir")
+                    if safe_staged.is_dir():
+                        shutil.rmtree(safe_staged)
         else:
             # mode == "set_enabled_skills"
             requested_names: list[str] = payload["names"]

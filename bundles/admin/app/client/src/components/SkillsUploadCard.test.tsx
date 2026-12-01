@@ -162,13 +162,14 @@ describe('SkillsUploadCard & SkillProposalDetails', () => {
       .replace(/&#39;/g, "'")
       .replace(/&quot;/g, '"');
 
-    // Exact required sentence & 3 CLI lines (Ext 5 + workspace volume path)
+    // Exact required sentence & 3 CLI lines (dbfs:/Volumes/... + no Release L copy)
     expect(drawerHtml).toContain(SKILL_UC_PUBLISH_NOTICE);
-    expect(drawerHtml).toContain('cap-deploy --mode apply');
+    expect(drawerHtml).toContain('cap-deploy');
+    expect(drawerHtml).not.toContain('Release L');
     expect(drawerHtml).not.toContain('run as cap-ci');
     expect(drawerHtml).toContain('databricks ai-gateway create-skill schemas/cap_cat.cap_skills_stable team-linter-v2');
     expect(drawerHtml).toContain(
-      `databricks fs cp -r --overwrite /Volumes/cap_cat/cap_ops/inputs/dev/${digest}/skills/team-linter/v2/team-linter dbfs:/Skills/cap_cat/cap_skills_stable/team-linter-v2`
+      `databricks fs cp -r --overwrite dbfs:/Volumes/cap_cat/cap_ops/inputs/dev/${digest}/skills/team-linter/v2/team-linter dbfs:/Skills/cap_cat/cap_skills_stable/team-linter-v2`
     );
     expect(drawerHtml).toContain(
       'databricks ai-gateway finalize-skill skills/cap_cat.cap_skills_stable.team-linter-v2'
@@ -200,7 +201,7 @@ describe('SkillsUploadCard & SkillProposalDetails', () => {
       </MemoryRouter>
     );
     expect(dialogHtml).toContain('VERBATIM_END_OF_SKILL_MD_SENTINEL_LINE_420');
-    expect(dialogHtml).toContain(SKILL_UC_PUBLISH_NOTICE);
+    expect(dialogHtml.replace(/&#x27;/g, "'").replace(/&#39;/g, "'")).toContain(SKILL_UC_PUBLISH_NOTICE);
 
     const uploadCardHtml = renderToStaticMarkup(
       <MemoryRouter>
@@ -211,9 +212,9 @@ describe('SkillsUploadCard & SkillProposalDetails', () => {
     expect(uploadCardHtml).toContain('256 KiB per file');
     expect(uploadCardHtml).toContain('2 MiB total');
 
-    // Visible red <U+XXXX> escapes for allowed Cf chars (Persian ZWNJ + compound emoji ZWJ) + registerInConfig warning
+    // Visible red <U+XXXX> escapes for Default_Ignorable_Code_Point chars (ZWNJ, ZWJ, VS16, CGJ, Hangul filler) + registerInConfig warning
     const cfMd =
-      '---\nname: persian-skill\ndescription: "Persian ZWNJ"\n---\n\nمی\u200cخواهم \ud83d\udc69\u200d\ud83d\udcbb\n';
+      '---\nname: persian-skill\ndescription: "Persian ZWNJ"\n---\n\nمی\u200cخواهم \ud83d\udc69\u200d\ud83d\udcbb \u2764\ufe0f a\u034fb \u3164\n';
     const cfHtml = renderToStaticMarkup(
       <SkillProposalDetails
         proposal={{
@@ -240,6 +241,9 @@ describe('SkillsUploadCard & SkillProposalDetails', () => {
     expect(cfHtml).toContain('text-destructive');
     expect(cfHtml).toContain('&lt;U+200C&gt;');
     expect(cfHtml).toContain('&lt;U+200D&gt;');
+    expect(cfHtml).toContain('&lt;U+FE0F&gt;');
+    expect(cfHtml).toContain('&lt;U+034F&gt;');
+    expect(cfHtml).toContain('&lt;U+3164&gt;');
     expect(cfHtml).toContain('will reference');
     expect(cfHtml).toContain('unpublished skill');
     expect(cfHtml).toContain('ug configure');

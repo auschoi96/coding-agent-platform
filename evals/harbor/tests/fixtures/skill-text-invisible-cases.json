@@ -17,6 +17,24 @@
       "description": "Allowed Cf characters: ZWSP (U+200B), LRM (U+200E), RLM (U+200F), WJ (U+2060), SHY (U+00AD)",
       "text": "---\nname: cf-allowed\ndescription: \"Allowed Cf formatting characters\"\n---\n\n# Formatting\n\nline1\u200bword\u200eltr\u200frtl\u2060join\u00adhyphen\n",
       "expected_cf": ["U+200B", "U+200E", "U+200F", "U+2060", "U+00AD"]
+    },
+    {
+      "id": "single_vs16_heart",
+      "description": "Single VS16 (U+FE0F) in heart emoji",
+      "text": "---\nname: vs16-emoji\ndescription: \"Single VS16 emoji\"\n---\n\n# Emoji\n\nBuilt with \u2764\ufe0f for teams.\n",
+      "expected_cf": ["U+FE0F"]
+    },
+    {
+      "id": "cgj_u034f",
+      "description": "Combining Grapheme Joiner CGJ (U+034F)",
+      "text": "---\nname: cgj-skill\ndescription: \"CGJ default ignorable\"\n---\n\n# Text\n\na\u034fb\n",
+      "expected_cf": ["U+034F"]
+    },
+    {
+      "id": "hangul_filler_u3164",
+      "description": "Hangul Filler (U+3164)",
+      "text": "---\nname: hangul-filler\ndescription: \"Hangul filler default ignorable\"\n---\n\n# Hangul\n\n\u3164text\n",
+      "expected_cf": ["U+3164"]
     }
   ],
   "refused": [
@@ -88,6 +106,27 @@
       "description": "Line separator U+2028 on line 6",
       "text": "---\nname: bad-ls\ndescription: \"LS\"\n---\n\nLine\u2028next\n",
       "expected_codepoint": "U+2028",
+      "expected_line": 6
+    },
+    {
+      "id": "consecutive_vs16",
+      "description": "Consecutive variation selectors U+FE0F U+FE0F on line 6",
+      "text": "---\nname: bad-vs-run\ndescription: \"Consecutive VS\"\n---\n\na\ufe0f\ufe0f\n",
+      "expected_codepoint": "U+FE0F",
+      "expected_line": 6
+    },
+    {
+      "id": "consecutive_supp_vs",
+      "description": "Consecutive supplementary variation selectors U+E0100 U+E0101 on line 7",
+      "text": "---\nname: bad-supp-vs-run\ndescription: \"Consecutive supp VS\"\n---\n\n# Header\na\udb40\udd00\udb40\udd01\n",
+      "expected_codepoint": "U+E0101",
+      "expected_line": 7
+    },
+    {
+      "id": "too_many_vs_per_line",
+      "description": "More than 4 variation selectors on line 6",
+      "text": "---\nname: bad-vs-line\ndescription: \"Too many VS on line\"\n---\n\na\ufe0f b\ufe0f c\ufe0f d\ufe0f e\ufe0f\n",
+      "expected_codepoint": "U+FE0F",
       "expected_line": 6
     }
   ]

@@ -819,8 +819,7 @@ export async function prepareDraftSkillVersion(opts: {
       evaluated.payload.skills_schema,
       evaluated.payload.skill_name,
       evaluated.payload.version,
-      opts.target,
-      snapshot.installedDigest
+      opts.target
     );
     if (opts.stagedRecord?.previousVersionDiff) {
       const baseDiff = opts.stagedRecord.previousVersionDiff;
