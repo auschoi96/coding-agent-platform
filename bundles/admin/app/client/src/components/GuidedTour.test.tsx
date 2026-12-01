@@ -52,6 +52,7 @@ import { HelpMenu } from './HelpMenu';
 const CLIENT_SRC_DIR = path.resolve(__dirname, '..');
 
 const EXPECTED_STOP_SOURCE_FILES: Readonly<Record<TourStopId, readonly string[]>> = {
+  value: ['pages/Value.tsx'],
   overview: ['pages/Overview.tsx'],
   fleet: ['pages/Fleet.tsx'],
   models: ['pages/Models.tsx'],
@@ -133,7 +134,7 @@ function makeKitContext(catalog = 'prod_cat', user: string | null = 'Alice@Examp
 
 describe('GuidedTour contract tests — every TOUR_STOPS target exists on its page', () => {
   it('verifies every stop in TOUR_STOPS has a matching data-tour="<id>" attribute in its real page/component source file', () => {
-    expect(TOUR_STOPS).toHaveLength(8);
+    expect(TOUR_STOPS).toHaveLength(9);
     expect(Object.keys(EXPECTED_STOP_SOURCE_FILES).sort()).toEqual(TOUR_STOPS.map((s) => s.id).sort());
 
     for (const stop of TOUR_STOPS) {
@@ -295,13 +296,13 @@ describe('GuidedTour & HelpMenu behavioural tests (createRoot + act)', () => {
       }
     }
 
-    // Step backwards once from 8/8 -> 7/8 and forward again -> 8/8
+    // Step backwards once from 9/9 -> 8/9 and forward again -> 9/9
     clickElement(findButtonByText(dom.container, TOUR_UI_COPY.backButton));
-    expect(dom.container.textContent).toContain(`7 / ${TOUR_STOPS.length}`);
-    expect(dom.container.textContent).toContain(TOUR_STOPS[6].title);
+    expect(dom.container.textContent).toContain(`${TOUR_STOPS.length - 1} / ${TOUR_STOPS.length}`);
+    expect(dom.container.textContent).toContain(TOUR_STOPS[TOUR_STOPS.length - 2].title);
 
     clickElement(findButtonByText(dom.container, TOUR_UI_COPY.nextButton));
-    expect(dom.container.textContent).toContain(`8 / ${TOUR_STOPS.length}`);
+    expect(dom.container.textContent).toContain(`${TOUR_STOPS.length} / ${TOUR_STOPS.length}`);
 
     // Finish closes the tour and records localStorage key for catalog + normalized lowercase user
     clickElement(findButtonByText(dom.container, TOUR_UI_COPY.finishButton));
@@ -336,7 +337,7 @@ describe('GuidedTour & HelpMenu behavioural tests (createRoot + act)', () => {
     expect(findElements(dom.container, (el) => el.getAttribute?.('role') === 'dialog')).toHaveLength(1);
     // Start the tour for Bob, then click "Skip" mid-tour -> closes immediately & records Bob's key
     clickElement(findButtonByText(dom.container, TOUR_UI_COPY.startTourButton));
-    expect(dom.container.textContent).toContain('1 / 8');
+    expect(dom.container.textContent).toContain(`1 / ${TOUR_STOPS.length}`);
     clickElement(findButtonByText(dom.container, TOUR_UI_COPY.skipButton));
     expect(findElements(dom.container, (el) => el.getAttribute?.('role') === 'dialog')).toHaveLength(0);
     expect(store.getItem('cap-admin:tour:v1:prod_cat:bob@example.com')).not.toBeNull();
@@ -404,7 +405,7 @@ describe('GuidedTour & HelpMenu behavioural tests (createRoot + act)', () => {
     clickElement(recheckItem);
 
     expect(recheckEvents).toHaveLength(1);
-    expect(currentPath).toBe('/');
+    expect(currentPath).toBe('/overview');
 
     clearTourSeen('prod_cat', 'alice@example.com', store);
     expect(hasSeenTour('prod_cat', 'alice@example.com', store)).toBe(false);

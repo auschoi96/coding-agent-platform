@@ -246,4 +246,53 @@ describe('FleetPage', () => {
     expect(html).toContain('Sessions query failed: warehouse unavailable');
     expect(html).not.toContain(EXPECTED_SESSIONS_LOADING);
   });
+
+  it('shows sessions not reported for an all-NULL harness without adding estimated sessions, and hides it for mixed harnesses', () => {
+    queryState.set('harness_versions', loadingState());
+    queryState.set('fleet_sessions_fast', {
+      data: [{ session_date: '2026-12-01', requester_type: 'USER', sessions: 5, model_errors: 0 }],
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: null,
+    });
+    queryState.set('sessions_7d', {
+      data: [
+        {
+          session_date: '2026-12-01',
+          requester_type: 'USER',
+          sessions: 5,
+          looped: 0,
+          touched_credentials: 0,
+          tool_errors: 0,
+          model_errors: 0,
+        },
+      ],
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: null,
+    });
+    queryState.set('harness_session_reporting_7d', {
+      data: [
+        { coding_agent: 'antigravity', requests_7d: 26723, null_session_requests_7d: 26723 },
+        { coding_agent: 'claude-code', requests_7d: 3286, null_session_requests_7d: 40 },
+      ],
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: null,
+    });
+
+    const html = renderToStaticMarkup(<FleetPage />);
+    expect(html).toContain(
+      'Sessions not reported by antigravity (26,723 requests carry no session id). Requests and active developers still count.'
+    );
+    expect(html).not.toContain('Sessions not reported by claude-code');
+    // Session count stays 5 (no estimated sessions added).
+    expect(html.match(/>5</g)?.length).toBe(2);
+  });
 });

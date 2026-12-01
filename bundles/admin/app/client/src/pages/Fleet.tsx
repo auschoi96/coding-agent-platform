@@ -13,7 +13,7 @@ import { Activity, AlertTriangle, Info, Users } from 'lucide-react';
 import { DataState, KpiCard, Nothing, PageHeader, Panel } from '@/components/ui';
 import { useCatalogParams } from '@/lib/kit';
 import { useSwrAnalyticsQuery } from '@/lib/swr-query';
-import { ago, count, utc } from '@/lib/format';
+import { ago, count, escapeInvisibleChars, utc } from '@/lib/format';
 import { PAGE_PLAIN_COPY } from '../../../shared/tour-content';
 
 const who = (requesterType: string) => (requesterType === 'USER' ? 'developers' : 'kit service principals');
@@ -23,6 +23,11 @@ export function FleetPage() {
   const versions = useSwrAnalyticsQuery('harness_versions', params);
   const fastSessions = useSwrAnalyticsQuery('fleet_sessions_fast', params);
   const sessions = useSwrAnalyticsQuery('sessions_7d', params);
+  const sessionReporting = useSwrAnalyticsQuery('harness_session_reporting_7d', params);
+
+  const silentHarnesses = (sessionReporting.data ?? [])
+    .filter((r) => (r.requests_7d ?? 0) > 0 && (r.null_session_requests_7d ?? 0) === (r.requests_7d ?? 0))
+    .map((r) => ({ harness: r.coding_agent, requests: r.requests_7d }));
 
   const traceRows = sessions.data;
   const fastRows = fastSessions.data;
@@ -134,6 +139,17 @@ export function FleetPage() {
           refreshing={sessions.refreshing}
         />
       </div>
+
+      {silentHarnesses.length > 0 && (
+        <div className="space-y-1">
+          {silentHarnesses.map((h) => (
+            <p key={h.harness} className="text-xs text-muted-foreground">
+              Sessions not reported by {escapeInvisibleChars(h.harness)} ({count(h.requests)} requests carry no session
+              id). Requests and active developers still count.
+            </p>
+          ))}
+        </div>
+      )}
 
       <Panel
         title="Harness versions at the gateway, last 7 days"

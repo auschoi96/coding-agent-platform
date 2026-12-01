@@ -1,20 +1,26 @@
 -- @param catalog STRING = austin_choi_coding_agent_sandbox
--- Last 10 successful deploys from cap_obs.ci_runs (excluding cap-deploy-plan), strictly linked by verdict_id to
--- cap_evals.harbor_gate_results via cap_obs.change_approvals_v1, plus 7d pre/post observed human session counts.
+-- @param env STRING = dev
+-- Last 10 successful deploys/applies from cap_obs.ci_runs (grouped per (workflow, run_id), bounded to 90 days),
+-- strictly linked on ci_runs.change_id = change_approvals_v1.change_id (for :env) and verdict_id = harbor_gate_results.run_id,
+-- plus 7d pre/post observed human session counts.
 WITH deploys AS (
   SELECT
-    recorded_at,
+    max(recorded_at) AS recorded_at,
     workflow,
-    job AS target,
-    conclusion,
-    plan_add,
-    plan_change,
-    plan_delete,
-    commit_sha,
-    url
+    run_id,
+    max(job) AS target,
+    max(conclusion) AS conclusion,
+    sum(plan_add) AS plan_add,
+    sum(plan_change) AS plan_change,
+    sum(plan_delete) AS plan_delete,
+    max(commit_sha) AS commit_sha,
+    max(url) AS url,
+    max(change_id) AS ci_change_id
   FROM IDENTIFIER(:catalog || '.cap_obs.ci_runs')
   WHERE workflow <> 'cap-deploy-plan'
     AND conclusion = 'success'
+    AND recorded_at >= current_timestamp() - INTERVAL 90 DAYS
+  GROUP BY workflow, run_id
   ORDER BY recorded_at DESC
   LIMIT 10
 ),
@@ -25,7 +31,7 @@ approvals AS (
     verdict_id,
     note
   FROM IDENTIFIER(:catalog || '.cap_obs.change_approvals_v1')
-  QUALIFY row_number() OVER (PARTITION BY change_id ORDER BY _metadata.row_commit_version DESC) = 1
+  QUALIFY row_number() OVER (PARTITION BY change_id, env ORDER BY _metadata.row_commit_version DESC) = 1
 ),
 gate_latest AS (
   SELECT
@@ -61,7 +67,7 @@ SELECT
   d.plan_delete,
   d.commit_sha,
   d.url,
-  a.change_id,
+  coalesce(a.change_id, d.ci_change_id) AS change_id,
   a.verdict_id,
   a.note,
   g.run_id AS gate_run_id,
@@ -79,7 +85,7 @@ SELECT
   COUNT(DISTINCT CASE WHEN s.started_at >= d.recorded_at AND s.started_at < d.recorded_at + INTERVAL 7 DAYS THEN s.client_session_id END) AS post_sessions,
   COUNT(DISTINCT CASE WHEN s.started_at >= d.recorded_at AND s.started_at < d.recorded_at + INTERVAL 7 DAYS THEN s.requester END) AS post_active_devs
 FROM deploys d
-LEFT JOIN approvals a ON a.change_id = d.target
+LEFT JOIN approvals a ON d.ci_change_id = a.change_id AND a.env = :env
 LEFT JOIN gate_latest g ON a.verdict_id = g.run_id
 LEFT JOIN human_sessions s
   ON s.started_at >= d.recorded_at - INTERVAL 7 DAYS
@@ -94,7 +100,7 @@ GROUP BY
   d.plan_delete,
   d.commit_sha,
   d.url,
-  a.change_id,
+  coalesce(a.change_id, d.ci_change_id),
   a.verdict_id,
   a.note,
   g.run_id,

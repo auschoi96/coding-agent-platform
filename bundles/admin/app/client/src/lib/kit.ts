@@ -21,6 +21,11 @@ export function useCatalogParams() {
   return useMemo(() => ({ catalog: sql.string(catalog) }), [catalog]);
 }
 
+export function useCatalogAndEnvParams() {
+  const { catalog, target } = useKit();
+  return useMemo(() => ({ catalog: sql.string(catalog), env: sql.string(target || 'dev') }), [catalog, target]);
+}
+
 // The integrity-review queue's dataset appears when the review task first queues a trial. Until then review_pending fails on a
 // missing table, which the page can't tell from any other failure: AppKit sends the browser only "Query execution failed".
 // So review_dataset asks information_schema first, and review_pending runs only once the dataset exists. information_schema lists

@@ -1,5 +1,5 @@
 -- @param catalog STRING = austin_choi_coding_agent_sandbox
--- Recent harbor_gate_results per suite (up to 10 points for sparklines) joined to harbor_trials latency and benchmark_examples work_type tags.
+-- Recent harbor_gate_results per suite (up to 10 points for sparklines) joined to harbor_trials latency (limited to selected run_ids).
 WITH gate_runs AS (
   SELECT
     run_id,
@@ -49,19 +49,8 @@ trial_latency AS (
     AND started_at IS NOT NULL
     AND finished_at IS NOT NULL
     AND finished_at >= started_at
+    AND run_id IN (SELECT run_id FROM recent_per_suite)
   GROUP BY run_id
-),
-suite_work_types AS (
-  SELECT
-    regexp_replace(regexp_replace(suite_goal, '^suites/', ''), '\\.ya?ml$', '') AS suite_slug,
-    array_sort(collect_set(work_type)) AS work_types,
-    count(*) AS example_count
-  FROM IDENTIFIER(:catalog || '.cap_evals.benchmark_examples')
-  WHERE active = true
-    AND suite_goal IS NOT NULL
-    AND work_type IS NOT NULL
-    AND work_type <> ''
-  GROUP BY regexp_replace(regexp_replace(suite_goal, '^suites/', ''), '\\.ya?ml$', '')
 )
 SELECT
   g.suite,
@@ -80,10 +69,7 @@ SELECT
   g.card_costs_more,
   l.p50_sec,
   l.p95_sec,
-  l.trial_count,
-  coalesce(w.work_types, array()) AS work_types,
-  coalesce(w.example_count, 0) > 0 AS has_own_work
+  l.trial_count
 FROM recent_per_suite g
 LEFT JOIN trial_latency l ON l.run_id = g.run_id
-LEFT JOIN suite_work_types w ON w.suite_slug = g.suite_slug
 ORDER BY g.gated_at DESC

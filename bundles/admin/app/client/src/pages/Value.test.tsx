@@ -4,11 +4,13 @@ import { MemoryRouter } from 'react-router';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const queryState = new Map<string, Record<string, unknown>>();
+let mockBundles: Array<{ bundle: string; deployed: boolean; ids: Record<string, string> }> = [
+  { bundle: 'cap-telemetry', deployed: true, ids: { 'genie_spaces.value_what_improved': 'space-123' } },
+];
 let mockKit: Record<string, unknown> = {
   workspaceUrl: 'https://example.databricks.com',
   catalog: 'test_cat',
   target: 'dev',
-  valueGenieSpaceId: 'space-123',
 };
 
 vi.mock('@databricks/appkit-ui/react', () => {
@@ -55,22 +57,41 @@ vi.mock('@databricks/appkit-ui/react', () => {
 vi.mock('@/lib/kit', () => ({
   NO_PARAMS: {},
   useCatalogParams: () => ({ catalog: { __sqlType: 'STRING', value: 'test_cat' } }),
+  useCatalogAndEnvParams: () => ({
+    catalog: { __sqlType: 'STRING', value: 'test_cat' },
+    env: { __sqlType: 'STRING', value: 'dev' },
+  }),
+  useJson: () => ({ data: mockBundles, loading: false, error: null, nextAction: null }),
   useKit: () => mockKit,
   workspaceLink: (_kit: unknown, p: string) => `https://example.databricks.com${p}`,
 }));
 
 vi.mock('@/lib/swr-query', () => ({
-  useSwrAnalyticsQuery: (queryKey: string) =>
-    queryState.get(queryKey) ?? {
-      data: [],
-      loading: false,
-      warming: false,
-      refreshing: false,
-      asOf: null,
-      error: null,
-    },
+  useSwrAnalyticsQuery: (queryKey: string, _params?: unknown, options?: { autoStart?: boolean }) => {
+    if (options?.autoStart === false) {
+      return {
+        data: null,
+        loading: false,
+        warming: false,
+        refreshing: false,
+        asOf: null,
+        error: null,
+      };
+    }
+    return (
+      queryState.get(queryKey) ?? {
+        data: [],
+        loading: false,
+        warming: false,
+        refreshing: false,
+        asOf: null,
+        error: null,
+      }
+    );
+  },
 }));
 
+import { SWR_ALLOWED_QUERY_KEYS } from '@/lib/swr-cache';
 import { ValuePage } from './Value';
 
 function ok<T>(data: T[]) {
@@ -80,15 +101,26 @@ function ok<T>(data: T[]) {
 describe('ValuePage', () => {
   beforeEach(() => {
     queryState.clear();
+    mockBundles = [
+      { bundle: 'cap-telemetry', deployed: true, ids: { 'genie_spaces.value_what_improved': 'space-123' } },
+    ];
     mockKit = {
       workspaceUrl: 'https://example.databricks.com',
       catalog: 'test_cat',
       target: 'dev',
-      valueGenieSpaceId: 'space-123',
     };
   });
 
   it('renders populated state across all 5 panels with causal vs observed labels and unknown for unpriced costs', () => {
+    queryState.set(
+      'value_table_presence',
+      ok([
+        { table_name: 'session_review' },
+        { table_name: 'custom_metrics' },
+        { table_name: 'harbor_gate_results' },
+        { table_name: 'benchmark_examples' },
+      ])
+    );
     queryState.set(
       'value_change_effects',
       ok([
@@ -157,7 +189,7 @@ describe('ValuePage', () => {
           started_at: '2026-11-29T12:00:00Z',
           day: '2026-11-29',
           coding_agent: 'claude-code',
-          sampled_cost: 1.5,
+          sampled_cost: null,
           sampled_done: 1,
           sampled_judged: 1,
         },
@@ -170,6 +202,10 @@ describe('ValuePage', () => {
           sampled_judged: 1,
         },
       ])
+    );
+    queryState.set(
+      'value_work_type_chips',
+      ok([{ suite_slug: 'protein-fold', work_types: ['protein-folding-deploy'], example_count: 3 }])
     );
     queryState.set(
       'value_work_types',
@@ -192,8 +228,6 @@ describe('ValuePage', () => {
           p50_sec: 45,
           p95_sec: 120,
           trial_count: 20,
-          work_types: [],
-          has_own_work: false,
         },
         {
           suite: 'suites/protein-fold.yaml',
@@ -213,8 +247,6 @@ describe('ValuePage', () => {
           p50_sec: 60,
           p95_sec: 180,
           trial_count: 15,
-          work_types: ['protein-folding-deploy'],
-          has_own_work: true,
         },
       ])
     );
@@ -226,33 +258,65 @@ describe('ValuePage', () => {
           component: '7d',
           active_devs_7d: 14,
           active_dev_days_7d: 56,
+          priced_dev_days_7d: 56,
           requests_7d: 1200,
           tokens_7d: 500000,
           list_cost_7d: 140,
           cost_per_active_dev_day: 2.5,
           sessions_30d: 0,
+          null_session_requests_7d: 0,
         },
         {
           kind: 'component',
           component: 'skill: protein-fold-deploy',
           active_devs_7d: 0,
           active_dev_days_7d: 0,
+          priced_dev_days_7d: 0,
           requests_7d: 0,
           tokens_7d: 0,
           list_cost_7d: null,
           cost_per_active_dev_day: null,
           sessions_30d: 25,
+          null_session_requests_7d: 0,
         },
         {
           kind: 'total_30d',
           component: 'all_sessions',
           active_devs_7d: 0,
           active_dev_days_7d: 0,
+          priced_dev_days_7d: 0,
           requests_7d: 0,
           tokens_7d: 0,
           list_cost_7d: null,
           cost_per_active_dev_day: null,
           sessions_30d: 100,
+          null_session_requests_7d: 0,
+        },
+        {
+          kind: 'harness_reporting',
+          component: 'antigravity',
+          active_devs_7d: 0,
+          active_dev_days_7d: 0,
+          priced_dev_days_7d: 0,
+          requests_7d: 26723,
+          tokens_7d: 0,
+          list_cost_7d: null,
+          cost_per_active_dev_day: null,
+          sessions_30d: 0,
+          null_session_requests_7d: 26723,
+        },
+        {
+          kind: 'harness_reporting',
+          component: 'claude-code',
+          active_devs_7d: 0,
+          active_dev_days_7d: 0,
+          priced_dev_days_7d: 0,
+          requests_7d: 3286,
+          tokens_7d: 0,
+          list_cost_7d: null,
+          cost_per_active_dev_day: null,
+          sessions_30d: 0,
+          null_session_requests_7d: 40,
         },
       ])
     );
@@ -271,6 +335,19 @@ describe('ValuePage', () => {
           requesters: 14,
           list_cost: 120,
           currency_code: 'USD',
+        },
+        {
+          service_name: 'test_cat.cap_gateway.coding_unpriced',
+          requests: 100,
+          succeeded: 100,
+          throttled: 0,
+          denied: 0,
+          server_errors: 0,
+          worst_daily_p95_ms: 800,
+          output_tokens: 10000,
+          requesters: 4,
+          list_cost: null,
+          currency_code: null,
         },
       ])
     );
@@ -336,18 +413,34 @@ describe('ValuePage', () => {
       </MemoryRouter>
     );
 
+    expect(SWR_ALLOWED_QUERY_KEYS.has('value_change_effects')).toBe(true);
+    expect(SWR_ALLOWED_QUERY_KEYS.has('value_table_presence')).toBe(true);
+    expect(SWR_ALLOWED_QUERY_KEYS.has('value_work_type_chips')).toBe(true);
+    expect(SWR_ALLOWED_QUERY_KEYS.has('harness_session_reporting_7d')).toBe(true);
+
     expect(html).toContain(
       'Controlled eval verdicts in isolated Sandboxes prove whether a change caused an improvement.'
     );
     expect(html).toContain('https://example.databricks.com/genie/rooms/space-123');
-    expect(html).toContain('Causal · Sandbox eval');
-    expect(html).toContain('Not evaluated');
+    // Row-scoped causal badge: exactly 1 row in <tbody> carries Causal · Sandbox eval (linked at approval).
+    const firstTbody = html.match(/<tbody>([\s\S]*?)<\/tbody>/)?.[1] ?? '';
+    expect(firstTbody.match(/Causal · Sandbox eval \(linked at approval\)/g)?.length).toBe(1);
+    expect(firstTbody).toContain('Not evaluated');
     expect(html).toContain('Observed · may be confounded');
+    expect(html).toContain('billing lags ~1 day; recent days may be low');
     expect(html).toContain('$/pass unknown');
     expect(html).not.toContain('$/pass $0.00');
+    expect(html).not.toContain('>$0.00<');
+    expect(html).toContain('coding_unpriced');
+    expect(html).toContain('unknown');
     expect(html).toContain('protein-folding-deploy');
     expect(html).toContain('Costs more');
     expect(html).toContain('Observed gateway list cost');
+    expect(html).toContain(
+      'Sessions not reported by antigravity (26,723 requests carry no session id). Requests and active developers still count.'
+    );
+    expect(html).not.toContain('Sessions not reported by claude-code');
+    expect(html).toContain('>88<');
     expect(html).toContain('skill: protein-fold-deploy');
     expect(html).toContain('/benchmarks?rule=looped&amp;harness=claude-code');
     expect(html).toContain('protein_fold_deploy_clean_rate');
@@ -356,14 +449,23 @@ describe('ValuePage', () => {
     expect(html.indexOf('protein-fold.yaml')).toBeLessThan(html.indexOf('core.yaml'));
   });
 
-  it('renders actionable fresh-install empty states on all 5 panels and degrades cleanly when custom_metrics/session_review are missing', () => {
+  it('renders actionable fresh-install empty states on all 5 panels when value_table_presence is empty (no Query execution failed leak)', () => {
+    queryState.set('value_table_presence', ok([]));
     queryState.set('value_session_outcomes', {
       data: null,
       loading: false,
       warming: false,
       refreshing: false,
       asOf: null,
-      error: 'TABLE_OR_VIEW_NOT_FOUND: test_cat.cap_evals.session_review',
+      error: 'Query execution failed',
+    });
+    queryState.set('session_failure_clusters', {
+      data: null,
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: 'Query execution failed',
     });
     queryState.set('custom_metrics', {
       data: null,
@@ -371,9 +473,9 @@ describe('ValuePage', () => {
       warming: false,
       refreshing: false,
       asOf: null,
-      error: 'TABLE_OR_VIEW_NOT_FOUND: test_cat.cap_evals.custom_metrics',
+      error: 'Query execution failed',
     });
-    mockKit = { workspaceUrl: 'https://example.databricks.com', catalog: 'test_cat', target: 'dev' };
+    mockBundles = [];
 
     const html = renderToStaticMarkup(
       <MemoryRouter>
@@ -387,6 +489,172 @@ describe('ValuePage', () => {
     expect(html).toContain('No developer activity yet (usage rows arrive ~25–27 min after first request).');
     expect(html).toContain('No flagged failure clusters yet.');
     expect(html).toContain('No custom metrics recorded yet.');
-    expect(html).not.toContain('TABLE_OR_VIEW_NOT_FOUND');
+    expect(html).not.toContain('Query execution failed');
+  });
+
+  it('surfaces real Query execution failed errors when tables exist in value_table_presence', () => {
+    queryState.set('value_table_presence', ok([{ table_name: 'session_review' }, { table_name: 'custom_metrics' }]));
+    queryState.set('value_session_outcomes', {
+      data: null,
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: 'Query execution failed',
+    });
+    queryState.set('session_failure_clusters', {
+      data: null,
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: 'Query execution failed',
+    });
+    queryState.set('custom_metrics', {
+      data: null,
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: 'Query execution failed',
+    });
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+
+    expect(html.match(/Query execution failed/g)?.length).toBe(3);
+  });
+
+  it('handles NULL suite without crashing and shows suites without chips when benchmark_examples is unreadable', () => {
+    queryState.set('value_table_presence', ok([{ table_name: 'harbor_gate_results' }]));
+    queryState.set('value_work_type_chips', {
+      data: null,
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: 'Query execution failed',
+    });
+    queryState.set(
+      'value_work_types',
+      ok([
+        {
+          suite: null,
+          suite_slug: 'unassigned',
+          run_id: 'job-null',
+          harness: 'claude-code',
+          model: 'coding_default',
+          variant: null,
+          verdict: 'no_baseline',
+          pass_at_1: 0.5,
+          baseline_pass_at_1: null,
+          delta: null,
+          est_list_cost_per_success: null,
+          gated_at: '2026-12-01T10:00:00Z',
+          card_verdict: null,
+          card_costs_more: null,
+          p50_sec: 10,
+          p95_sec: 20,
+          trial_count: 5,
+        },
+      ])
+    );
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+    expect(html).toContain('unknown');
+    expect(html).not.toContain('Query execution failed');
+  });
+
+  it('shows unknown for NULL spend/dev/day, partly priced when some days lack pricing, and escapes invisible chars in panel a & e', () => {
+    queryState.set('value_table_presence', ok([{ table_name: 'custom_metrics' }]));
+    queryState.set(
+      'value_change_effects',
+      ok([
+        {
+          recorded_at: '2026-12-01T12:00:00Z',
+          workflow: 'cap-deploy',
+          target: 'chg-hidden',
+          conclusion: 'success',
+          plan_add: 1,
+          plan_change: 0,
+          plan_delete: 0,
+          commit_sha: 'abcdef1',
+          url: null,
+          change_id: 'chg\u200B-1',
+          verdict_id: null,
+          note: 'note\u200B-hidden',
+          gate_run_id: null,
+          suite: null,
+          verdict: null,
+          pass_at_1: null,
+          baseline_pass_at_1: null,
+          delta: null,
+          est_list_cost_per_success: null,
+          gated_at: null,
+          card_verdict: null,
+          card_costs_more: null,
+          pre_sessions: 1,
+          pre_active_devs: 1,
+          post_sessions: 2,
+          post_active_devs: 1,
+        },
+      ])
+    );
+    queryState.set(
+      'value_adoption_7d',
+      ok([
+        {
+          kind: 'summary',
+          component: '7d',
+          active_devs_7d: 5,
+          active_dev_days_7d: 10,
+          priced_dev_days_7d: 4,
+          requests_7d: 100,
+          tokens_7d: 1000,
+          list_cost_7d: null,
+          cost_per_active_dev_day: null,
+          sessions_30d: 0,
+          null_session_requests_7d: 0,
+        },
+      ])
+    );
+    queryState.set(
+      'custom_metrics',
+      ok([
+        {
+          metric: 'm\u200B_name',
+          work_type: 'wt\u200B_1',
+          value: 1,
+          unit: 'u\u200B',
+          scope: 's\u200B',
+          ref_id: 'r1',
+          scorer_name: 'sc\u200B',
+          recorded_at: '2026-12-01T10:00:00Z',
+        },
+      ])
+    );
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+    expect(html).toContain('unknown');
+    expect(html).not.toContain('>$0.00<');
+    expect(html).toContain('partly priced');
+    expect(html).toContain('chg&lt;U+200B&gt;-1');
+    expect(html).toContain('note&lt;U+200B&gt;-hidden');
+    expect(html).toContain('m&lt;U+200B&gt;_name');
+    expect(html).toContain('wt&lt;U+200B&gt;_1');
+    expect(html).toContain('s&lt;U+200B&gt;');
+    expect(html).toContain('sc&lt;U+200B&gt;');
+    expect(html).toContain('u&lt;U+200B&gt;');
   });
 });

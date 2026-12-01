@@ -30,7 +30,7 @@ import {
   TrendingUp,
 } from 'lucide-react';
 import { DataState, KpiCard, PageHeader, Panel, StatusBadge } from '@/components/ui';
-import { useCatalogParams, useKit, workspaceLink } from '@/lib/kit';
+import { useCatalogAndEnvParams, useCatalogParams, useJson, useKit, workspaceLink } from '@/lib/kit';
 import { useSwrAnalyticsQuery } from '@/lib/swr-query';
 import {
   ago,
@@ -47,12 +47,6 @@ import {
   utc,
 } from '@/lib/format';
 import { cn } from '@/lib/utils';
-
-const MISSING_TABLE_RE = /TABLE_OR_VIEW_NOT_FOUND|cannot be found|does not exist|not found/i;
-
-function isMissingTableError(error: string | null | undefined): boolean {
-  return Boolean(error && MISSING_TABLE_RE.test(error));
-}
 
 function Sparkline({ values, className }: { values: number[]; className?: string }) {
   if (values.length < 2) return null;
@@ -102,28 +96,41 @@ function formatMetricValue(value: number, unit: string | null | undefined): stri
 export function ValuePage() {
   const kit = useKit();
   const params = useCatalogParams();
+  const catalogAndEnvParams = useCatalogAndEnvParams();
   const [showMetricHelp, setShowMetricHelp] = useState(false);
 
-  const changeEffects = useSwrAnalyticsQuery('value_change_effects', params);
-  const sessionOutcomes = useSwrAnalyticsQuery('value_session_outcomes', params);
-  const workTypes = useSwrAnalyticsQuery('value_work_types', params);
+  const bundles = useJson<Array<{ ids?: Record<string, string> }>>('/api/cc/bundles');
+  const tablePresence = useSwrAnalyticsQuery('value_table_presence', params);
+  const presenceReady = tablePresence.data !== null && !tablePresence.error;
+  const presentTables = useMemo(
+    () => new Set((tablePresence.data ?? []).map((r) => r.table_name)),
+    [tablePresence.data]
+  );
+  const hasSessionReview = presenceReady && presentTables.has('session_review');
+  const hasCustomMetrics = presenceReady && presentTables.has('custom_metrics');
+  const hasGateResults = presenceReady && presentTables.has('harbor_gate_results');
+  const hasBenchmarkExamples = presenceReady && presentTables.has('benchmark_examples');
+
+  const changeEffects = useSwrAnalyticsQuery('value_change_effects', catalogAndEnvParams);
+  const sessionOutcomes = useSwrAnalyticsQuery('value_session_outcomes', params, { autoStart: hasSessionReview });
+  const workTypes = useSwrAnalyticsQuery('value_work_types', params, { autoStart: hasGateResults });
+  const workTypeChips = useSwrAnalyticsQuery('value_work_type_chips', params, { autoStart: hasBenchmarkExamples });
   const adoption = useSwrAnalyticsQuery('value_adoption_7d', params);
   const serviceUsage = useSwrAnalyticsQuery('service_usage_7d', params);
   const gateway24h = useSwrAnalyticsQuery('gateway_24h', params);
   const sessions7d = useSwrAnalyticsQuery('sessions_7d', params);
-  const failureClusters = useSwrAnalyticsQuery('session_failure_clusters', params);
-  const customMetrics = useSwrAnalyticsQuery('custom_metrics', params);
+  const failureClusters = useSwrAnalyticsQuery('session_failure_clusters', params, { autoStart: hasSessionReview });
+  const customMetrics = useSwrAnalyticsQuery('custom_metrics', params, { autoStart: hasCustomMetrics });
 
-  const genieSpaceId = kit.valueGenieSpaceId || undefined;
+  const genieSpaceId = bundles.data?.map((b) => b.ids?.['genie_spaces.value_what_improved']).find(Boolean);
   const genieUrl = genieSpaceId
     ? workspaceLink(kit, `/genie/rooms/${encodeURIComponent(genieSpaceId)}`)
     : workspaceLink(kit, '/genie');
 
-  // Graceful degradation when cap_evals.session_review is not yet initialized.
   const outcomeRows = useMemo(() => {
-    if (isMissingTableError(sessionOutcomes.error)) return [];
+    if (!hasSessionReview) return [];
     return sessionOutcomes.data ?? [];
-  }, [sessionOutcomes.data, sessionOutcomes.error]);
+  }, [hasSessionReview, sessionOutcomes.data]);
 
   const changeRowsWithOutcomes = useMemo(() => {
     const rows = changeEffects.data ?? [];
@@ -176,23 +183,36 @@ export function ValuePage() {
   }, [changeEffects.data, outcomeRows]);
 
   // Group work-type suites (own-work suites sorted first).
+  // benchmark_examples is approver-only; if workTypeChips errors or isn't readable, render suites without chips.
   const suiteCards = useMemo(() => {
+    if (presenceReady && !hasGateResults) return [];
+    const chipsBySlug = new Map<string, string[]>();
+    if (!workTypeChips.error) {
+      for (const chip of workTypeChips.data ?? []) {
+        if (chip.suite_slug && Array.isArray(chip.work_types) && chip.work_types.length > 0) {
+          chipsBySlug.set(chip.suite_slug, chip.work_types.filter(Boolean));
+        }
+      }
+    }
     const rows = workTypes.data ?? [];
     const bySuite = new Map<string, typeof rows>();
     for (const r of rows) {
-      const list = bySuite.get(r.suite) ?? [];
+      const suiteKey = r.suite ?? '';
+      const list = bySuite.get(suiteKey) ?? [];
       list.push(r);
-      bySuite.set(r.suite, list);
+      bySuite.set(suiteKey, list);
     }
     const cards = Array.from(bySuite.entries()).map(([suite, runs]) => {
       const sortedDesc = [...runs].sort((a, b) => b.gated_at.localeCompare(a.gated_at));
       const latest = sortedDesc[0];
       const sparkline = [...sortedDesc].reverse().map((x) => x.pass_at_1);
-      const workTypeTags = Array.from(new Set(runs.flatMap((x) => x.work_types ?? []))).filter(Boolean);
-      const hasOwnWork = runs.some((x) => x.has_own_work) || workTypeTags.length > 0;
+      const workTypeTags = Array.from(new Set(runs.flatMap((x) => chipsBySlug.get(x.suite_slug) ?? []))).filter(
+        Boolean
+      );
+      const hasOwnWork = workTypeTags.length > 0;
       return {
         suite,
-        displayName: suite.replace(/^suites\//, ''),
+        displayName: suite.replace(/^suites\//, '') || 'unknown',
         latest,
         sparkline,
         workTypeTags,
@@ -203,7 +223,7 @@ export function ValuePage() {
       if (a.hasOwnWork !== b.hasOwnWork) return a.hasOwnWork ? -1 : 1;
       return b.latest.gated_at.localeCompare(a.latest.gated_at);
     });
-  }, [workTypes.data]);
+  }, [hasGateResults, presenceReady, workTypeChips.data, workTypeChips.error, workTypes.data]);
 
   // Adoption & spend aggregation.
   const adoptionStats = useMemo(() => {
@@ -214,6 +234,17 @@ export function ValuePage() {
       .filter((r) => r.kind === 'component' && r.sessions_30d > 0)
       .sort((a, b) => b.sessions_30d - a.sessions_30d)
       .slice(0, 8);
+    const silentHarnesses = rows
+      .filter(
+        (r) =>
+          r.kind === 'harness_reporting' &&
+          (r.requests_7d ?? 0) > 0 &&
+          (r.null_session_requests_7d ?? 0) === (r.requests_7d ?? 0)
+      )
+      .map((r) => ({
+        harness: r.component,
+        requests: r.requests_7d,
+      }));
     const humanSessions7d = (sessions7d.data ?? [])
       .filter((r) => r.requester_type === 'USER')
       .reduce((acc, r) => acc + (r.sessions ?? 0), 0);
@@ -230,24 +261,35 @@ export function ValuePage() {
     const services = (serviceUsage.data ?? []).slice(0, 6);
     const totalServiceReqs = services.reduce((acc, s) => acc + (s.requests ?? 0), 0);
 
+    const pricedDevDays7d = summary?.priced_dev_days_7d ?? 0;
+    const activeDevDays7d = summary?.active_dev_days_7d ?? 0;
+    const partlyPriced = pricedDevDays7d > 0 && pricedDevDays7d < activeDevDays7d;
+
     return {
       activeDevs7d: summary?.active_devs_7d ?? 0,
       humanSessions7d,
       costPerActiveDevDay: summary?.cost_per_active_dev_day ?? null,
+      partlyPriced,
       gwSuccessRate,
       gwReqs,
       total30d,
       components,
+      silentHarnesses,
       services,
       totalServiceReqs,
       hasAnyActivity:
-        (summary?.active_devs_7d ?? 0) > 0 || humanSessions7d > 0 || services.length > 0 || components.length > 0,
+        (summary?.active_devs_7d ?? 0) > 0 ||
+        (summary?.requests_7d ?? 0) > 0 ||
+        humanSessions7d > 0 ||
+        services.length > 0 ||
+        components.length > 0 ||
+        silentHarnesses.length > 0,
     };
   }, [adoption.data, gateway24h.data, serviceUsage.data, sessions7d.data]);
 
   // Custom metrics grouped by (metric, work_type).
   const customMetricGroups = useMemo(() => {
-    if (isMissingTableError(customMetrics.error)) return [];
+    if (!hasCustomMetrics) return [];
     const rows = customMetrics.data ?? [];
     const map = new Map<
       string,
@@ -288,36 +330,48 @@ export function ValuePage() {
       trend: [...g.points].reverse(),
       sampleCount: g.refIds.size,
     }));
-  }, [customMetrics.data, customMetrics.error]);
+  }, [customMetrics.data, hasCustomMetrics]);
 
-  const customMetricsEffectiveError = isMissingTableError(customMetrics.error) ? null : customMetrics.error;
-  const customMetricsEffectiveData = isMissingTableError(customMetrics.error) ? [] : customMetrics.data;
-  const failureClustersEffectiveError = isMissingTableError(failureClusters.error) ? null : failureClusters.error;
-  const failureClustersEffectiveData = isMissingTableError(failureClusters.error) ? [] : failureClusters.data;
+  const panelAError = changeEffects.error || (hasSessionReview ? sessionOutcomes.error : null);
+  const workTypesLoading = tablePresence.loading || (hasGateResults && workTypes.loading);
+  const workTypesError = tablePresence.error || (hasGateResults ? workTypes.error : null);
+  const customMetricsLoading = tablePresence.loading || (hasCustomMetrics && customMetrics.loading);
+  const customMetricsEffectiveError = tablePresence.error || (hasCustomMetrics ? customMetrics.error : null);
+  const customMetricsEffectiveData = presenceReady && !hasCustomMetrics ? [] : customMetrics.data;
+  const failureClustersLoading = tablePresence.loading || (hasSessionReview && failureClusters.loading);
+  const failureClustersEffectiveError = tablePresence.error || (hasSessionReview ? failureClusters.error : null);
+  const failureClustersEffectiveData = presenceReady && !hasSessionReview ? [] : failureClusters.data;
 
   return (
     <div className="space-y-6">
-      <PageHeader
-        title="Value"
-        description="Did your coding-agent harness improve real engineering work — and at what cost?"
-        actions={
-          <>
-            <Button asChild variant="outline" size="sm">
-              <Link to="/overview">Ops overview</Link>
-            </Button>
-            <Button asChild variant="outline" size="sm">
-              <Link to="/benchmarks">Create benchmark</Link>
-            </Button>
-            <Button asChild size="sm">
-              <a href={genieUrl} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1.5">
-                <Sparkles className="size-3.5" />
-                <span>Explore in Genie</span>
-                <ArrowUpRight className="size-3.5" />
-              </a>
-            </Button>
-          </>
-        }
-      />
+      <div data-tour="value">
+        <PageHeader
+          title="Value"
+          description="Did your coding-agent harness improve real engineering work — and at what cost?"
+          actions={
+            <>
+              <Button asChild variant="outline" size="sm">
+                <Link to="/overview">Ops overview</Link>
+              </Button>
+              <Button asChild variant="outline" size="sm">
+                <Link to="/benchmarks">Create benchmark</Link>
+              </Button>
+              <Button asChild size="sm">
+                <a
+                  href={genieUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5"
+                >
+                  <Sparkles className="size-3.5" />
+                  <span>Explore in Genie</span>
+                  <ArrowUpRight className="size-3.5" />
+                </a>
+              </Button>
+            </>
+          }
+        />
+      </div>
 
       <Alert className="border-border/80 bg-muted/40">
         <Info className="size-4 text-muted-foreground" />
@@ -343,7 +397,7 @@ export function ValuePage() {
           data={changeRowsWithOutcomes}
           loading={changeEffects.loading}
           warming={changeEffects.warming}
-          error={changeEffects.error}
+          error={panelAError}
           empty="No applied changes with before/after sessions yet. Apply a change set, let developers run sessions, and review 10 sampled sessions in MLflow (session-review) to see observed Done share and Cost per done session."
         >
           {(rows) => (
@@ -385,14 +439,16 @@ export function ValuePage() {
                     <TableRow key={`${r.recorded_at}-${r.target}-${r.commit_sha ?? ''}`}>
                       <TableCell className="pl-4 align-top">
                         <div className="font-medium text-xs text-foreground">
-                          {r.change_id || r.target || r.workflow}
+                          {escapeInvisibleChars(r.change_id || r.target || r.workflow)}
                         </div>
                         <div className="text-[11px] text-muted-foreground mt-0.5 flex flex-wrap items-center gap-1.5">
                           <span title={utc(r.recorded_at)}>{ago(r.recorded_at)}</span>
                           {r.commit_sha && <code className="font-mono">{r.commit_sha.slice(0, 7)}</code>}
                           {planSummary && <span>({planSummary})</span>}
                         </div>
-                        {r.note && <div className="text-[11px] text-muted-foreground mt-0.5">{r.note}</div>}
+                        {r.note && (
+                          <div className="text-[11px] text-muted-foreground mt-0.5">{escapeInvisibleChars(r.note)}</div>
+                        )}
                       </TableCell>
                       <TableCell className="align-top">
                         {r.isCausallyLinked && v ? (
@@ -400,7 +456,7 @@ export function ValuePage() {
                             <div className="flex flex-wrap items-center gap-1.5">
                               <StatusBadge tone={v.tone}>{v.label}</StatusBadge>
                               <Badge variant="outline" className="text-[10px]">
-                                Causal · Sandbox eval
+                                Causal · Sandbox eval (linked at approval)
                               </Badge>
                             </div>
                             <div className="text-[11px] text-muted-foreground flex flex-wrap gap-x-2.5">
@@ -438,6 +494,9 @@ export function ValuePage() {
                               {r.preCostPerDone !== null ? costPerPass(r.preCostPerDone) : 'unknown'} →{' '}
                               {r.postCostPerDone !== null ? costPerPass(r.postCostPerDone) : 'unknown'}
                             </div>
+                            <div className="text-[10px] text-muted-foreground">
+                              billing lags ~1 day; recent days may be low
+                            </div>
                           </div>
                           <div>
                             <div className="text-[10px] text-muted-foreground">Sessions</div>
@@ -474,9 +533,9 @@ export function ValuePage() {
       >
         <DataState
           data={suiteCards}
-          loading={workTypes.loading}
+          loading={workTypesLoading}
           warming={workTypes.warming}
-          error={workTypes.error}
+          error={workTypesError}
           empty="No own-work benchmark suites measured yet. Run your first benchmark by turning real sessions into a work_type suite in Benchmarks, then click Measure it first."
         >
           {(cards) => (
@@ -581,7 +640,11 @@ export function ValuePage() {
                   value={
                     adoptionStats.costPerActiveDevDay !== null ? money(adoptionStats.costPerActiveDevDay) : 'unknown'
                   }
-                  sub="Observed gateway list cost (7d)"
+                  sub={
+                    adoptionStats.partlyPriced
+                      ? 'Observed gateway list cost (7d completed UTC days, partly priced)'
+                      : 'Observed gateway list cost (7d completed UTC days)'
+                  }
                   source="cap_obs.gateway_cost_daily"
                 />
                 <KpiCard
@@ -591,6 +654,17 @@ export function ValuePage() {
                   source="cap_obs.gateway_requests"
                 />
               </div>
+
+              {adoptionStats.silentHarnesses.length > 0 && (
+                <div className="space-y-1">
+                  {adoptionStats.silentHarnesses.map((h) => (
+                    <p key={h.harness} className="text-xs text-muted-foreground">
+                      Sessions not reported by {escapeInvisibleChars(h.harness)} ({count(h.requests)} requests carry no
+                      session id). Requests and active developers still count.
+                    </p>
+                  ))}
+                </div>
+              )}
 
               <div className="grid gap-4 md:grid-cols-2">
                 <div className="rounded-md border border-border/80 p-3 space-y-2.5">
@@ -675,7 +749,7 @@ export function ValuePage() {
         >
           <DataState
             data={failureClustersEffectiveData?.slice(0, 8) ?? null}
-            loading={failureClusters.loading}
+            loading={failureClustersLoading}
             warming={failureClusters.warming}
             error={failureClustersEffectiveError}
             empty="No flagged failure clusters yet. Enable cap-session-review once pilot sessions are running to surface loops, tool errors, and credential touches with one-click benchmark creation."
@@ -777,8 +851,16 @@ export function ValuePage() {
           )}
 
           <DataState
-            data={customMetricsEffectiveData && customMetricsEffectiveData.length > 0 ? customMetricGroups : []}
-            loading={customMetrics.loading}
+            data={
+              presenceReady && !hasCustomMetrics
+                ? []
+                : customMetricsEffectiveData && customMetricsEffectiveData.length > 0
+                  ? customMetricGroups
+                  : customMetricsEffectiveData === null
+                    ? null
+                    : []
+            }
+            loading={customMetricsLoading}
             warming={customMetrics.warming}
             error={customMetricsEffectiveError}
             empty={`No custom metrics recorded yet. Define a metric in YAML under envs/<env>/metrics/ by change set and unpause cap-custom-metrics, or write from your own scorer into ${
@@ -794,20 +876,22 @@ export function ValuePage() {
                   >
                     <div className="min-w-0 space-y-1">
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="font-mono text-xs font-semibold text-foreground">{g.metric}</span>
+                        <span className="font-mono text-xs font-semibold text-foreground">
+                          {escapeInvisibleChars(g.metric)}
+                        </span>
                         {g.workType && (
                           <Badge variant="secondary" className="text-[10px] font-mono">
-                            {g.workType}
+                            {escapeInvisibleChars(g.workType)}
                           </Badge>
                         )}
                         <Badge variant="outline" className="text-[10px]">
-                          {g.latest.scope}
+                          {escapeInvisibleChars(g.latest.scope)}
                         </Badge>
                       </div>
                       <div className="text-[11px] text-muted-foreground flex flex-wrap items-center gap-2">
                         <span>{count(g.sampleCount)} samples</span>
                         <span>·</span>
-                        <span className="font-mono">{g.latest.scorer_name}</span>
+                        <span className="font-mono">{escapeInvisibleChars(g.latest.scorer_name)}</span>
                         <span>·</span>
                         <span title={utc(g.latest.recorded_at)}>{ago(g.latest.recorded_at)}</span>
                       </div>
@@ -816,9 +900,11 @@ export function ValuePage() {
                       <Sparkline values={g.trend} />
                       <div className="text-right">
                         <div className="text-base font-semibold tabular-nums">
-                          {formatMetricValue(g.latest.value, g.unit)}
+                          {formatMetricValue(g.latest.value, g.unit ? escapeInvisibleChars(g.unit) : g.unit)}
                         </div>
-                        {g.unit && <div className="text-[10px] text-muted-foreground">{g.unit}</div>}
+                        {g.unit && (
+                          <div className="text-[10px] text-muted-foreground">{escapeInvisibleChars(g.unit)}</div>
+                        )}
                       </div>
                     </div>
                   </div>

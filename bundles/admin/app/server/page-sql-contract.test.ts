@@ -674,6 +674,8 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       new Set(['metric', 'work_type', 'value', 'unit', 'scope', 'ref_id', 'scorer_name', 'recorded_at'])
     );
   }
+  // M17's link head adds nullable change_id to cap_obs.ci_runs for strict deploy -> approval attribution.
+  schemas.get('cap_obs.ci_runs')?.add('change_id');
 
   it('parses all Terraform kit tables and views under cap_obs, cap_evals, cap_traces, cap_assistant', () => {
     expect(schemas.get('cap_obs.gateway_requests')?.has('status_code')).toBe(true);
@@ -875,7 +877,10 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       'value_change_effects',
       'value_session_outcomes',
       'value_work_types',
+      'value_work_type_chips',
+      'value_table_presence',
       'value_adoption_7d',
+      'harness_session_reporting_7d',
       'custom_metrics',
     ];
     for (const q of valueQueries) {
@@ -894,12 +899,46 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     const changeEffectsSql = stripSqlComments(
       fs.readFileSync(path.join(QUERIES_DIR, 'value_change_effects.obo.sql'), 'utf8')
     );
-    expect(changeEffectsSql).toMatch(/\ba\.verdict_id\s*=\s*g\.run_id\b/i);
+    expect(changeEffectsSql).toMatch(/\bGROUP\s+BY\s+workflow\s*,\s*run_id\b/i);
+    expect(changeEffectsSql).toMatch(/\brecorded_at\s*>=\s*current_timestamp\(\)\s*-\s*INTERVAL\s+90\s+DAYS\b/i);
+    expect(changeEffectsSql).toMatch(
+      /\bLEFT\s+JOIN\s+approvals\s+a\s+ON\s+d\.ci_change_id\s*=\s*a\.change_id\s+AND\s+a\.env\s*=\s*:env\b/i
+    );
+    expect(changeEffectsSql).not.toMatch(/\bLEFT\s+JOIN\s+approvals\s+a\s+ON\s+true\b/i);
+    expect(changeEffectsSql).not.toMatch(/\ba\.change_id\s*=\s*d\.target\b/i);
+    expect(changeEffectsSql).toMatch(/\bLEFT\s+JOIN\s+gate_latest\s+g\s+ON\s+a\.verdict_id\s*=\s*g\.run_id\b/i);
+    expect(changeEffectsSql).not.toMatch(/\bLEFT\s+JOIN\s+gate_latest\s+g\s+ON\s+[^\n]*\bOR\b/i);
     expect(changeEffectsSql).toMatch(/\bworkflow\s*<>\s*'cap-deploy-plan'/i);
+    // M22: human_sessions must filter requester_type = 'USER'.
+    expect(changeEffectsSql).toMatch(/\bhuman_sessions\s+AS\s*\([\s\S]*?\brequester_type\s*=\s*'USER'/i);
 
     const outcomesSql = stripSqlComments(
       fs.readFileSync(path.join(QUERIES_DIR, 'value_session_outcomes.obo.sql'), 'utf8')
     );
-    expect(outcomesSql).toMatch(/array_contains\s*\(\s*r\.reasons\s*,\s*'sampled'\s*\)/i);
+    // M16, M17, M18: sampled filter in WHERE and sampled_done, and latest review dedupe DESC.
+    expect(outcomesSql).toMatch(/\bWHERE\s+array_contains\s*\(\s*r\.reasons\s*,\s*'sampled'\s*\)/i);
+    expect(outcomesSql).toMatch(
+      /\bWHEN\s+array_contains\s*\(\s*r\.reasons\s*,\s*'sampled'\s*\)\s+AND\s+r\.outcome\s*=\s*'done'\s+THEN\s+1\b/i
+    );
+    expect(outcomesSql).toMatch(/\bORDER\s+BY\s+last_update_time\s+DESC\b/i);
+
+    // M30 & cost honesty: value_adoption_7d filters requester_type = 'USER', excludes current UTC day, and counts priced rows only.
+    const adoptionSql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'value_adoption_7d.obo.sql'), 'utf8'));
+    expect(adoptionSql).toMatch(/\bhuman_daily\s+AS\s*\([\s\S]*?\brequester_type\s*=\s*'USER'/i);
+    expect(adoptionSql).toMatch(/\bevent_date\s*<\s*current_date\(\)/i);
+    expect(adoptionSql).toMatch(/\bc\.usage_date\s*<\s*current_date\(\)/i);
+    expect(adoptionSql).toMatch(/\bc\.list_cost\s+IS\s+NOT\s+NULL\b/i);
+    expect(adoptionSql).toMatch(/\bcount_if\s*\(\s*client_session_id\s+IS\s+NULL\s*\)/i);
+
+    // Panel (b) non-approver safety & bounds: value_work_types excludes benchmark_examples and bounds trial_latency.
+    const workTypesSql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'value_work_types.obo.sql'), 'utf8'));
+    expect(workTypesSql).not.toContain('benchmark_examples');
+    expect(workTypesSql).toMatch(/\brun_id\s+IN\s*\(\s*SELECT\s+run_id\s+FROM\s+recent_per_suite\s*\)/i);
+
+    // M27: value_work_type_chips filters active = true.
+    const workTypeChipsSql = stripSqlComments(
+      fs.readFileSync(path.join(QUERIES_DIR, 'value_work_type_chips.obo.sql'), 'utf8')
+    );
+    expect(workTypeChipsSql).toMatch(/\bWHERE\s+active\s*=\s*true\b/i);
   });
 });

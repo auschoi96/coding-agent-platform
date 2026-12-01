@@ -7,7 +7,6 @@ export interface KitEnv {
   probeAppId: string;
   evalAppId?: string;
   workspaceId?: string;
-  valueGenieSpaceId?: string;
   workspaceUrl: string;
 }
 

@@ -45,10 +45,6 @@ variables:
     description: >-
       Maximum estimated USD spend allowed for a single one-click eval launch.
     default: "25.00"
-  value_genie_space_id:
-    description: >-
-      Optional Genie space ID for '[cap] Value: what improved' (bundles/telemetry/resources/genie_value.yml).
-    default: ""
 
 targets:
   dev:

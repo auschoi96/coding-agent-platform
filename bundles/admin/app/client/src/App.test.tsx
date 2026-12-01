@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { installTestDom, MemoryStorage, mountReact } from '@/lib/test-dom';
 import type { ContextView } from '@/lib/types';
@@ -13,8 +14,12 @@ const TEST_KIT: ContextView = {
   user: 'admin@example.com',
 };
 
+const capturedRoutes = vi.hoisted(() => [] as Array<{ children?: Array<{ path?: string; element?: ReactNode }> }>);
 vi.mock('react-router', () => ({
-  createBrowserRouter: (routes: unknown[]) => routes,
+  createBrowserRouter: (routes: Array<{ children?: Array<{ path?: string; element?: ReactNode }> }>) => {
+    capturedRoutes.splice(0, capturedRoutes.length, ...routes);
+    return routes;
+  },
   RouterProvider: ({ router }: { router: Array<{ element: ReactNode }> }) => router[0]?.element ?? null,
   NavLink: ({ children }: { children?: ReactNode }) => <a>{children}</a>,
   Outlet: () => <div data-testid="outlet" />,
@@ -156,6 +161,13 @@ describe('App warehouse warm-up wiring (A1)', () => {
     const m = mountReact(<App />, dom.container);
     expect(dom.container.textContent).toContain('Value');
     expect(dom.container.textContent).toContain('Overview');
+    const children = capturedRoutes[0]?.children ?? [];
+    const rootRoute = children.find((c) => c.path === '/');
+    const overviewRoute = children.find((c) => c.path === '/overview');
+    expect(rootRoute).toBeDefined();
+    expect(overviewRoute).toBeDefined();
+    expect(renderToStaticMarkup(<>{rootRoute!.element}</>)).toContain('data-page="value"');
+    expect(renderToStaticMarkup(<>{overviewRoute!.element}</>)).toContain('data-page="overview"');
     m.unmount();
   });
 });

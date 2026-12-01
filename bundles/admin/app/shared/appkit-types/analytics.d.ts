@@ -550,6 +550,21 @@ declare module "@databricks/appkit-ui/react" {
           recorded_at: string;
         }>;
       };
+    harness_session_reporting_7d: {
+        name: "harness_session_reporting_7d";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+        };
+        result: Array<{
+          /** @sqlType STRING */
+          coding_agent: string;
+          /** @sqlType BIGINT */
+          requests_7d: number;
+          /** @sqlType BIGINT */
+          null_session_requests_7d: number;
+        }>;
+      };
     value_adoption_7d: {
         name: "value_adoption_7d";
         parameters: {
@@ -566,6 +581,8 @@ declare module "@databricks/appkit-ui/react" {
           /** @sqlType BIGINT */
           active_dev_days_7d: number;
           /** @sqlType BIGINT */
+          priced_dev_days_7d: number;
+          /** @sqlType BIGINT */
           requests_7d: number;
           /** @sqlType BIGINT */
           tokens_7d: number;
@@ -575,6 +592,8 @@ declare module "@databricks/appkit-ui/react" {
           cost_per_active_dev_day: number | null;
           /** @sqlType BIGINT */
           sessions_30d: number;
+          /** @sqlType BIGINT */
+          null_session_requests_7d: number;
         }>;
       };
     value_change_effects: {
@@ -582,6 +601,8 @@ declare module "@databricks/appkit-ui/react" {
         parameters: {
           /** STRING - use sql.string() */
           catalog: SQLStringMarker;
+          /** STRING - use sql.string() */
+          env: SQLStringMarker;
         };
         result: Array<{
           /** @sqlType TIMESTAMP */
@@ -659,6 +680,32 @@ declare module "@databricks/appkit-ui/react" {
           sampled_judged: number;
         }>;
       };
+    value_table_presence: {
+        name: "value_table_presence";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+        };
+        result: Array<{
+          /** @sqlType STRING */
+          table_name: string;
+        }>;
+      };
+    value_work_type_chips: {
+        name: "value_work_type_chips";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+        };
+        result: Array<{
+          /** @sqlType STRING */
+          suite_slug: string;
+          /** @sqlType ARRAY<STRING> */
+          work_types: string[];
+          /** @sqlType BIGINT */
+          example_count: number;
+        }>;
+      };
     value_work_types: {
         name: "value_work_types";
         parameters: {
@@ -667,7 +714,7 @@ declare module "@databricks/appkit-ui/react" {
         };
         result: Array<{
           /** @sqlType STRING */
-          suite: string;
+          suite: string | null;
           /** @sqlType STRING */
           suite_slug: string;
           /** @sqlType STRING */
@@ -700,10 +747,6 @@ declare module "@databricks/appkit-ui/react" {
           p95_sec: number | null;
           /** @sqlType BIGINT */
           trial_count: number | null;
-          /** @sqlType ARRAY<STRING> */
-          work_types: string[];
-          /** @sqlType BOOLEAN */
-          has_own_work: boolean;
         }>;
       };
   }
