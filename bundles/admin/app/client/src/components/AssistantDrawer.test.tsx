@@ -309,4 +309,62 @@ describe('I-6 edit_prices & I-7 edit_eval_suite confirm card escaping', () => {
     expect(html).toContain('&lt;U+200B&gt;');
     expect(html).toContain('text-destructive');
   });
+
+  it('calls out all 3 gate-weakening profile edits in red on the card and omits warning when tightening margin', () => {
+    const weakeningHtml = renderCard({
+      proposalToken: 'tok-suite-weaken',
+      action: 'edit_eval_suite',
+      changeId: 'suite-weaken-1',
+      summary: "Update own-work eval profile 'own-work-1'",
+      touchesAccess: false,
+      gateWeakeningWarnings: [
+        'This weakens the gate: margin 0.1 → 0.05',
+        'This weakens the gate: margin 0.1 → none',
+        'This weakens the gate: kind capability → regression',
+      ],
+      params: { changeId: 'suite-weaken-1', suiteName: 'own-work-1' },
+      diffLines: [
+        {
+          file: 'evals/harbor/envs/prod/suites/own-work-1.profile.yaml',
+          path: 'own-work-1.profile.yaml',
+          op: 'set',
+          oldValue: 'margin: 0.1\nkind: "capability"\n',
+          newValue: 'kind: "regression"\n',
+          accessImpact: false,
+        },
+      ],
+      expiresAt: '2099-01-01T00:00:00.000Z',
+    });
+
+    expect(weakeningHtml).toContain('data-variant="destructive"');
+    expect(weakeningHtml).toContain('border-destructive/50');
+    expect(weakeningHtml).toContain('bg-destructive/10');
+    expect(weakeningHtml).toContain('Weakens eval quality gate (3)');
+    expect(weakeningHtml).toContain('This weakens the gate: margin 0.1 → 0.05');
+    expect(weakeningHtml).toContain('This weakens the gate: margin 0.1 → none');
+    expect(weakeningHtml).toContain('This weakens the gate: kind capability → regression');
+
+    const tightenedHtml = renderCard({
+      proposalToken: 'tok-suite-tighten',
+      action: 'edit_eval_suite',
+      changeId: 'suite-tighten-1',
+      summary: "Update own-work eval profile 'own-work-1'",
+      touchesAccess: false,
+      params: { changeId: 'suite-tighten-1', suiteName: 'own-work-1' },
+      diffLines: [
+        {
+          file: 'evals/harbor/envs/prod/suites/own-work-1.profile.yaml',
+          path: 'own-work-1.profile.yaml',
+          op: 'set',
+          oldValue: 'margin: 0.1\n',
+          newValue: 'margin: 0.15\n',
+          accessImpact: false,
+        },
+      ],
+      expiresAt: '2099-01-01T00:00:00.000Z',
+    });
+
+    expect(tightenedHtml).not.toContain('This weakens the gate');
+    expect(tightenedHtml).not.toContain('Weakens eval quality gate');
+  });
 });

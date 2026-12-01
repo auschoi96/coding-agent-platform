@@ -20,6 +20,7 @@ import {
   applyEditPricesAndDiff,
   applySetHarnessModelsAndDiff,
   checkPlainYamlProblems,
+  detectGateWeakeningWarnings,
   detectYamlComments,
   findForbiddenUnicodeChar,
   installedInputFilePath,
@@ -750,10 +751,12 @@ describe('edit_prices (I-6) & edit_eval_suite (I-7) validation and diff', () => 
     expect(rmDiff.diffLines[0].newValue).toBeNull();
   });
 
-  it('edit_prices refuses non-positive, non-finite, unknown keys, missing remove, and invisible Unicode', () => {
+  it('edit_prices refuses non-positive, non-finite, missing/invalid kind (P5), missing/blank source (P6), absent remove (P7), >50 ops (P9), unknown keys, and invisible Unicode', () => {
     expect(() =>
       parseEditPricesJson(
-        JSON.stringify([{ op: 'set_price', model: 'm1', input_per_1m_usd: 0, output_per_1m_usd: 1, source: 'x' }])
+        JSON.stringify([
+          { op: 'set_price', model: 'm1', input_per_1m_usd: 0, output_per_1m_usd: 1, kind: 'list', source: 'x' },
+        ])
       )
     ).toThrow(/positive/);
     expect(() =>
@@ -765,6 +768,7 @@ describe('edit_prices (I-6) & edit_eval_suite (I-7) validation and diff', () => 
             input_per_1m_usd: 1,
             output_per_1m_usd: 1,
             cache_read_per_1m_usd: -0.1,
+            kind: 'list',
             source: 'x',
           },
         ])
@@ -773,31 +777,114 @@ describe('edit_prices (I-6) & edit_eval_suite (I-7) validation and diff', () => 
     expect(() =>
       parseEditPricesJson(
         JSON.stringify([
-          { op: 'set_price', model: 'm1', input_per_1m_usd: 1, output_per_1m_usd: 2, source: 'x', extra: 1 },
+          {
+            op: 'set_price',
+            model: 'm1',
+            input_per_1m_usd: 1,
+            output_per_1m_usd: 2,
+            kind: 'list',
+            source: 'x',
+            extra: 1,
+          },
         ])
       )
     ).toThrow(/unknown keys/);
+
+    // P5: kind is required ('fitted' or 'list'); missing, null, empty, or invalid kind refused.
+    for (const validKind of ['fitted', 'list'] as const) {
+      const ok = parseEditPricesJson(
+        JSON.stringify([
+          {
+            op: 'set_price',
+            model: 'm1',
+            input_per_1m_usd: 1,
+            output_per_1m_usd: 2,
+            kind: validKind,
+            source: 'contracted',
+          },
+        ])
+      );
+      expect(ok.ops[0]).toMatchObject({ op: 'set_price', kind: validKind });
+    }
+    for (const badKindEntry of [
+      { op: 'set_price', model: 'm1', input_per_1m_usd: 1, output_per_1m_usd: 2, source: 'x' },
+      { op: 'set_price', model: 'm1', input_per_1m_usd: 1, output_per_1m_usd: 2, kind: null, source: 'x' },
+      { op: 'set_price', model: 'm1', input_per_1m_usd: 1, output_per_1m_usd: 2, kind: '', source: 'x' },
+      { op: 'set_price', model: 'm1', input_per_1m_usd: 1, output_per_1m_usd: 2, kind: 'vendor', source: 'x' },
+      { op: 'set_price', model: 'm1', input_per_1m_usd: 1, output_per_1m_usd: 2, kind: 123, source: 'x' },
+    ]) {
+      expect(() => parseEditPricesJson(JSON.stringify([badKindEntry]))).toThrow(/kind/);
+    }
+
+    // P6: source is required and cannot be missing or blank.
+    for (const badSourceEntry of [
+      { op: 'set_price', model: 'm1', input_per_1m_usd: 1, output_per_1m_usd: 2, kind: 'list' },
+      { op: 'set_price', model: 'm1', input_per_1m_usd: 1, output_per_1m_usd: 2, kind: 'list', source: null },
+      { op: 'set_price', model: 'm1', input_per_1m_usd: 1, output_per_1m_usd: 2, kind: 'list', source: '' },
+      { op: 'set_price', model: 'm1', input_per_1m_usd: 1, output_per_1m_usd: 2, kind: 'list', source: '   ' },
+    ]) {
+      expect(() => parseEditPricesJson(JSON.stringify([badSourceEntry]))).toThrow(/source/);
+    }
+
+    // P9: op-count cap enforced (50 allowed, 51 refused well under MAX_EDITS_BYTES).
+    const ops50 = Array.from({ length: MAX_EDITS_OPS }, (_, i) => ({ op: 'remove_price', model: `m-${i}` }));
+    expect(parseEditPricesJson(JSON.stringify(ops50)).ops).toHaveLength(MAX_EDITS_OPS);
+    const ops51 = Array.from({ length: MAX_EDITS_OPS + 1 }, (_, i) => ({ op: 'remove_price', model: `m-${i}` }));
+    expect(Buffer.byteLength(JSON.stringify(ops51), 'utf8')).toBeLessThan(MAX_EDITS_BYTES);
+    expect(() => parseEditPricesJson(JSON.stringify(ops51))).toThrow(/exceeds 50 operations/);
+
     expect(() =>
       parseEditPricesJson(
-        JSON.stringify([{ op: 'set_price', model: 'm\u200b1', input_per_1m_usd: 1, output_per_1m_usd: 2, source: 'x' }])
+        JSON.stringify([
+          { op: 'set_price', model: 'm\u200b1', input_per_1m_usd: 1, output_per_1m_usd: 2, kind: 'list', source: 'x' },
+        ])
       )
     ).toThrow(/U\+200B/);
     expect(() =>
       parseEditPricesJson(
         JSON.stringify([
-          { op: 'set_price', model: 'm1', input_per_1m_usd: 1, output_per_1m_usd: 2, source: 'x\u{F0001}' },
+          {
+            op: 'set_price',
+            model: 'm1',
+            input_per_1m_usd: 1,
+            output_per_1m_usd: 2,
+            kind: 'list',
+            source: 'x\u{F0001}',
+          },
         ])
       )
     ).toThrow(/U\+F0001/);
     expect(() =>
       parseEditPricesJson(
         JSON.stringify([
-          { op: 'set_price', model: 'm1', input_per_1m_usd: 1, output_per_1m_usd: 2, source: 'x\u{E0001}' },
+          {
+            op: 'set_price',
+            model: 'm1',
+            input_per_1m_usd: 1,
+            output_per_1m_usd: 2,
+            kind: 'list',
+            source: 'x\u{E0001}',
+          },
         ])
       )
     ).toThrow(/U\+E0001/);
+    expect(() =>
+      parseEditPricesJson(
+        JSON.stringify([
+          {
+            op: 'set_price',
+            model: 'm1',
+            input_per_1m_usd: 1,
+            output_per_1m_usd: 2,
+            kind: 'list',
+            source: 'x\u{E0010}',
+          },
+        ])
+      )
+    ).toThrow(/U\+E0010/);
     expect(findForbiddenUnicodeChar('ok\u0085bad')).toEqual({ code: 0x85, index: 2 });
 
+    // P7: remove_price on absent model is refused both standalone and alongside a valid set_price (never a silent no-op).
     expect(() =>
       applyEditPricesAndDiff({
         target: 'prod',
@@ -806,9 +893,28 @@ describe('edit_prices (I-6) & edit_eval_suite (I-7) validation and diff', () => 
         editsJson: '[]',
       })
     ).toThrow(/not in prices\.yaml/);
+    expect(() =>
+      applyEditPricesAndDiff({
+        target: 'prod',
+        currentPrices: {},
+        ops: [
+          {
+            op: 'set_price',
+            model: 'm1',
+            input_per_1m_usd: 1,
+            output_per_1m_usd: 2,
+            cache_read_per_1m_usd: 0,
+            kind: 'list',
+            source: 'x',
+          },
+          { op: 'remove_price', model: 'missing-model' },
+        ],
+        editsJson: '[]',
+      })
+    ).toThrow(/not in prices\.yaml/);
   });
 
-  it('fresh install, no data: edit_eval_suite creates suite & profile YAML cleanly and refuses invalid schemas', () => {
+  it('fresh install, no data: edit_eval_suite creates suite & profile YAML cleanly, preserves/bounds margin (P12/P13/T1/T7), and detects gate-weakening edits', () => {
     const parsed = parseEditEvalSuiteJson(
       JSON.stringify({
         suite_name: 'own-work-smoke',
@@ -824,6 +930,9 @@ describe('edit_prices (I-6) & edit_eval_suite (I-7) validation and diff', () => 
         },
       })
     );
+    // T7: profile.margin is preserved on the parsed payload and rendered YAML (never silently ignored).
+    expect(parsed.payload.profile?.margin).toBe(0.1);
+
     const diff = applyEditEvalSuiteAndDiff({
       target: 'prod',
       oldSuiteYaml: null,
@@ -832,11 +941,84 @@ describe('edit_prices (I-6) & edit_eval_suite (I-7) validation and diff', () => 
       editsJson: parsed.editsJson,
     });
     expect(diff.touchesAccess).toBe(false);
+    expect(diff.gateWeakeningWarnings).toEqual([]);
     expect(diff.diffLines).toHaveLength(2);
     expect(diff.diffLines[0].file).toBe('evals/harbor/envs/prod/suites/own-work-smoke.yaml');
     expect(diff.diffLines[1].file).toBe('evals/harbor/envs/prod/suites/own-work-smoke.profile.yaml');
+    expect(diff.newProfileYaml).toContain('margin: 0.1');
     expect(checkPlainYamlProblems(diff.newSuiteYaml!)).toEqual([]);
     expect(checkPlainYamlProblems(diff.newProfileYaml!)).toEqual([]);
+
+    // P13: margin <= 0 refused.
+    for (const nonPos of [0, -0.01, -1]) {
+      expect(() =>
+        parseEditEvalSuiteJson(JSON.stringify({ suite_name: 'ok-suite', profile: { margin: nonPos } }))
+      ).toThrow(/must be a positive number \(> 0\)/);
+    }
+
+    // P12 & T1: margin >= 1 refused (exact boundary 1 tested); < 1 accepted.
+    for (const geOne of [1, 1.0, 1.0001, 1.5]) {
+      expect(() =>
+        parseEditEvalSuiteJson(JSON.stringify({ suite_name: 'ok-suite', profile: { margin: geOne } }))
+      ).toThrow(/between 0 and 1/);
+    }
+    expect(
+      parseEditEvalSuiteJson(JSON.stringify({ suite_name: 'ok-suite', profile: { margin: 0.99 } })).payload.profile
+        ?.margin
+    ).toBe(0.99);
+
+    // Gate-weakening detection: (a) lowering margin, (b) removing margin, (c) kind -> regression, vs tightening/raising margin.
+    const oldProfileYaml = 'margin: 0.1\nkind: "capability"\n';
+
+    const lowered = parseEditEvalSuiteJson(
+      JSON.stringify({ suite_name: 'own-work-smoke', profile: { margin: 0.05, kind: 'capability' } })
+    );
+    const loweredDiff = applyEditEvalSuiteAndDiff({
+      target: 'prod',
+      oldSuiteYaml: null,
+      oldProfileYaml,
+      payload: lowered.payload,
+      editsJson: lowered.editsJson,
+    });
+    expect(loweredDiff.gateWeakeningWarnings).toEqual(['This weakens the gate: margin 0.1 → 0.05']);
+
+    const removed = parseEditEvalSuiteJson(
+      JSON.stringify({ suite_name: 'own-work-smoke', profile: { anchors: ['cap-fix-median'], kind: 'capability' } })
+    );
+    const removedDiff = applyEditEvalSuiteAndDiff({
+      target: 'prod',
+      oldSuiteYaml: null,
+      oldProfileYaml,
+      payload: removed.payload,
+      editsJson: removed.editsJson,
+    });
+    expect(removedDiff.gateWeakeningWarnings).toEqual(['This weakens the gate: margin 0.1 → none']);
+
+    const regression = parseEditEvalSuiteJson(
+      JSON.stringify({ suite_name: 'own-work-smoke', profile: { margin: 0.1, kind: 'regression' } })
+    );
+    const regressionDiff = applyEditEvalSuiteAndDiff({
+      target: 'prod',
+      oldSuiteYaml: null,
+      oldProfileYaml,
+      payload: regression.payload,
+      editsJson: regression.editsJson,
+    });
+    expect(regressionDiff.gateWeakeningWarnings).toEqual(['This weakens the gate: kind capability → regression']);
+
+    // Tightening/raising margin (0.1 -> 0.15) MUST NOT emit "This weakens the gate".
+    const raised = parseEditEvalSuiteJson(
+      JSON.stringify({ suite_name: 'own-work-smoke', profile: { margin: 0.15, kind: 'capability' } })
+    );
+    const raisedDiff = applyEditEvalSuiteAndDiff({
+      target: 'prod',
+      oldSuiteYaml: null,
+      oldProfileYaml,
+      payload: raised.payload,
+      editsJson: raised.editsJson,
+    });
+    expect(raisedDiff.gateWeakeningWarnings).toEqual([]);
+    expect(detectGateWeakeningWarnings({ kind: 'regression' }, { kind: 'capability', margin: 0.1 })).toEqual([]);
 
     expect(() =>
       parseEditEvalSuiteJson(

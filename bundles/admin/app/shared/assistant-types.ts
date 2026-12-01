@@ -17,6 +17,8 @@ export type AssistantDraftAction =
 
 export const PRICES_UNKNOWN_NOTE = 'Unpriced models remain unknown (never $0).';
 
+export const GATE_WEAKENING_PREFIX = 'This weakens the gate:';
+
 export type InputEditOpName = 'set' | 'delete' | 'add_unique' | 'remove';
 
 export interface InputEditDiffLine {
@@ -40,6 +42,7 @@ export interface PendingDraftProposal {
   params: Record<string, unknown>;
   diffLines?: InputEditDiffLine[];
   kitYamlHasComments?: boolean;
+  gateWeakeningWarnings?: string[];
   installedDigest?: string;
   baseRelease?: string;
   expiresAt: string;

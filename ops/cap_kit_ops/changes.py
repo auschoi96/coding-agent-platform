@@ -617,6 +617,127 @@ def _remote(doc) -> list[str]:
 
 
 UPGRADE_ONLY = "upgrade only: no input changes"
+GATE_WEAKENING_PREFIX = "This weakens the gate:"
+
+
+def _format_gate_num(val: float) -> str:
+    formatted = f"{val:.12f}".rstrip("0").rstrip(".")
+    return formatted or "0"
+
+
+def _strip_yaml_comment(raw: str) -> str:
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(raw):
+        if in_single:
+            if ch == "'":
+                in_single = False
+            continue
+        if in_double:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+            continue
+        if ch == "'":
+            in_single = True
+        elif ch == '"':
+            in_double = True
+        elif ch == "#" and (idx == 0 or raw[idx - 1] in (" ", "\t")):
+            return raw[:idx]
+    return raw
+
+
+def _parse_profile_gate_fields(data: bytes | None, load_yaml=None) -> dict | None:
+    """Extract top-level `margin` and `kind` from a plain `.profile.yaml` (stdlib-safe when `load_yaml` is None)."""
+    if data is None:
+        return None
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    if load_yaml is not None:
+        try:
+            loaded = load_yaml(text)
+            return loaded if isinstance(loaded, dict) else {}
+        except Exception:
+            return None
+    out: dict = {}
+    for line in text.splitlines():
+        clean = _strip_yaml_comment(line).rstrip()
+        if not clean.strip():
+            continue
+        if clean.strip() == "{}":
+            return {}
+        if clean[0] in (" ", "\t", "-"):
+            continue
+        key, sep, rest = clean.partition(":")
+        if not sep:
+            continue
+        k = key.strip()
+        v = rest.strip()
+        if not v:
+            continue
+        if k == "margin":
+            try:
+                num = float(v)
+                if num == num and num not in (float("inf"), float("-inf")):
+                    out["margin"] = num
+            except ValueError:
+                pass
+        elif k == "kind":
+            if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
+                try:
+                    out["kind"] = json.loads(v)
+                except ValueError:
+                    out["kind"] = v[1:-1]
+            elif len(v) >= 2 and v[0] == "'" and v[-1] == "'":
+                out["kind"] = v[1:-1].replace("''", "'")
+            else:
+                out["kind"] = v
+    return out
+
+
+def profile_gate_weakening_flags(old_bytes: bytes | None, cur_bytes: bytes | None, load_yaml=None) -> list[str]:
+    """Flag profile edits that weaken quality gating (`gate.py:43`): lowering/removing `margin` or setting `kind: regression`."""
+    old_doc = _parse_profile_gate_fields(old_bytes, load_yaml) or {}
+    cur_doc = _parse_profile_gate_fields(cur_bytes, load_yaml)
+
+    raw_old_margin = old_doc.get("margin")
+    old_margin = (
+        float(raw_old_margin)
+        if not isinstance(raw_old_margin, bool)
+        and isinstance(raw_old_margin, (int, float))
+        and raw_old_margin == raw_old_margin
+        and raw_old_margin not in (float("inf"), float("-inf"))
+        else None
+    )
+    raw_new_margin = cur_doc.get("margin") if isinstance(cur_doc, dict) else None
+    new_margin = (
+        float(raw_new_margin)
+        if not isinstance(raw_new_margin, bool)
+        and isinstance(raw_new_margin, (int, float))
+        and raw_new_margin == raw_new_margin
+        and raw_new_margin not in (float("inf"), float("-inf"))
+        else None
+    )
+
+    raw_old_kind = old_doc.get("kind")
+    old_kind = raw_old_kind.strip() if isinstance(raw_old_kind, str) and raw_old_kind.strip() else "capability"
+    raw_new_kind = cur_doc.get("kind") if isinstance(cur_doc, dict) else None
+    new_kind = raw_new_kind.strip() if isinstance(raw_new_kind, str) and raw_new_kind.strip() else "capability"
+
+    flags: list[str] = []
+    if old_margin is not None and new_margin is None:
+        flags.append(f"{GATE_WEAKENING_PREFIX} margin {_format_gate_num(old_margin)} → none")
+    elif old_margin is not None and new_margin is not None and new_margin < old_margin:
+        flags.append(f"{GATE_WEAKENING_PREFIX} margin {_format_gate_num(old_margin)} → {_format_gate_num(new_margin)}")
+    if new_kind == "regression" and old_kind != "regression":
+        flags.append(f"{GATE_WEAKENING_PREFIX} kind {old_kind} → regression")
+    return flags
 
 
 def report(applied: Tree, new: Tree, env: str, kit_yaml: tuple[dict, dict] | None = None, load_yaml=None,
@@ -655,6 +776,7 @@ def report(applied: Tree, new: Tree, env: str, kit_yaml: tuple[dict, dict] | Non
             flags.append("the baseline returns to the last 3 runs" if op == "delete" else "accepted runs changed")
         elif path.startswith(f"evals/harbor/envs/{env}/") and path.endswith(".profile.yaml"):
             flags.append("verdict profile changed: its margin, kind, anchors and canaries decide verdicts")
+            flags.extend(profile_gate_weakening_flags(old[1] if old else None, cur[1] if cur else None, load_yaml))
         elif path.startswith(f"evals/harbor/envs/{env}/") and path.endswith(".yaml"):
             flags.append("eval suite changed: what the eval Jobs run")
             try:

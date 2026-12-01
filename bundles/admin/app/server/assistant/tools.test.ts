@@ -295,6 +295,7 @@ function makeDeps(overrides: Partial<AssistantToolDeps> = {}): {
       touchesAccess: input.touchesAccess,
       ...(input.diffLines ? { diffLines: input.diffLines } : {}),
       ...(input.kitYamlHasComments !== undefined ? { kitYamlHasComments: input.kitYamlHasComments } : {}),
+      ...(input.gateWeakeningWarnings !== undefined ? { gateWeakeningWarnings: input.gateWeakeningWarnings } : {}),
       params: input.params,
       expiresAt: '2026-11-30T01:00:00Z',
     };
@@ -1982,6 +1983,7 @@ describe('I-6 read_eval_prices & propose_draft_edit_prices + I-7 list_eval_suite
           model: 'claude-sonnet-5-5',
           input_per_1m_usd: 3,
           output_per_1m_usd: 15,
+          kind: 'list',
           source: 'contract',
         },
       ],
@@ -1991,6 +1993,36 @@ describe('I-6 read_eval_prices & propose_draft_edit_prices + I-7 list_eval_suite
     expect(priceProp.action).toBe('edit_prices');
     expect(priceProp.touchesAccess).toBe(false);
     expect(priceProp.diffLines).toHaveLength(1);
+
+    // P5: propose_draft_edit_prices schema and handler refuse missing or invalid kind, and accept 'fitted'.
+    const editPricesTool = tools.find((t) => t.name === 'propose_draft_edit_prices')!;
+    const editPricesSchema = z.object(editPricesTool.inputSchema as z.ZodRawShape);
+    expect(
+      editPricesSchema.safeParse({
+        changeId: 'prices-missing-kind',
+        ops: [{ op: 'set_price', model: 'm1', input_per_1m_usd: 3, output_per_1m_usd: 15, source: 'contract' }],
+      }).success
+    ).toBe(false);
+    const missingKindRes = await callTool(tools, 'propose_draft_edit_prices', {
+      changeId: 'prices-missing-kind',
+      ops: [{ op: 'set_price', model: 'm1', input_per_1m_usd: 3, output_per_1m_usd: 15, source: 'contract' }],
+    });
+    expect(missingKindRes.isError).toBe(true);
+
+    const fittedRes = await callTool(tools, 'propose_draft_edit_prices', {
+      changeId: 'prices-fitted-1',
+      ops: [
+        {
+          op: 'set_price',
+          model: 'claude-sonnet-5-5',
+          input_per_1m_usd: 2.5,
+          output_per_1m_usd: 12.5,
+          kind: 'fitted',
+          source: 'billing fit',
+        },
+      ],
+    });
+    expect(fittedRes.isError).toBeUndefined();
 
     const suiteDraftRes = await callTool(tools, 'propose_draft_edit_eval_suite', {
       changeId: 'suite-v0-1',
@@ -2002,7 +2034,56 @@ describe('I-6 read_eval_prices & propose_draft_edit_prices + I-7 list_eval_suite
     const suiteProp = unwrapUntrusted(suiteDraftRes, 'propose_draft_edit_eval_suite').proposal as PendingDraftProposal;
     expect(suiteProp.action).toBe('edit_eval_suite');
     expect(suiteProp.touchesAccess).toBe(false);
+    expect(suiteProp.gateWeakeningWarnings).toBeUndefined();
     expect(suiteProp.diffLines).toHaveLength(2);
+
+    // Gate weakening on propose_draft_edit_eval_suite attaches gateWeakeningWarnings; raising margin does not.
+    const digest = 'c'.repeat(64);
+    const appliedRec = Buffer.from(
+      JSON.stringify({ release: 'a'.repeat(64), status: 'finished', inputs_digest: digest })
+    ).toString('base64');
+    const weakenDeps = makeDeps({
+      apiCall: vi.fn((_m: string, p: string) =>
+        p === '/api/2.0/workspace/export' ? Promise.resolve({ content: appliedRec }) : Promise.resolve({})
+      ),
+      runSql: vi.fn((stmt: string) =>
+        stmt.includes('own-work-1.profile.yaml')
+          ? Promise.resolve([['margin: 0.1\nkind: "capability"\n']])
+          : Promise.resolve([])
+      ),
+    });
+    const weakenTools = createAssistantTools(weakenDeps.deps);
+
+    const weakenRes = await callTool(weakenTools, 'propose_draft_edit_eval_suite', {
+      changeId: 'suite-weaken-prop',
+      suiteName: 'own-work-1',
+      profile: { margin: 0.05, kind: 'regression' },
+    });
+    expect(weakenRes.isError).toBeUndefined();
+    const weakenProp = unwrapUntrusted(weakenRes, 'propose_draft_edit_eval_suite').proposal as PendingDraftProposal;
+    expect(weakenProp.gateWeakeningWarnings).toEqual([
+      'This weakens the gate: margin 0.1 → 0.05',
+      'This weakens the gate: kind capability → regression',
+    ]);
+
+    const removeMarginRes = await callTool(weakenTools, 'propose_draft_edit_eval_suite', {
+      changeId: 'suite-remove-margin',
+      suiteName: 'own-work-1',
+      profile: { anchors: ['cap-fix-median'], kind: 'capability' },
+    });
+    expect(removeMarginRes.isError).toBeUndefined();
+    const removeMarginProp = unwrapUntrusted(removeMarginRes, 'propose_draft_edit_eval_suite')
+      .proposal as PendingDraftProposal;
+    expect(removeMarginProp.gateWeakeningWarnings).toEqual(['This weakens the gate: margin 0.1 → none']);
+
+    const raiseRes = await callTool(weakenTools, 'propose_draft_edit_eval_suite', {
+      changeId: 'suite-raise-margin',
+      suiteName: 'own-work-1',
+      profile: { margin: 0.2, kind: 'capability' },
+    });
+    expect(raiseRes.isError).toBeUndefined();
+    const raiseProp = unwrapUntrusted(raiseRes, 'propose_draft_edit_eval_suite').proposal as PendingDraftProposal;
+    expect(raiseProp.gateWeakeningWarnings).toBeUndefined();
 
     // V-7: Subagents can read prices & suites, but NEVER propose drafts
     for (const sa of Object.values(ASSISTANT_SUBAGENTS)) {

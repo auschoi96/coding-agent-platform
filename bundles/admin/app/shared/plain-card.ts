@@ -42,6 +42,7 @@ export interface PlainApprovalSummary {
   totalChanges: number;
   accessChanges: PlainChangeItem[];
   destructiveChanges: PlainChangeItem[];
+  gateWeakeningWarnings: string[];
   buckets: PlainBucket[];
   unknownCount: number;
   developerFacingCount: number;
@@ -215,6 +216,34 @@ function classifyResource(item: PlainChangeItem): { bucket: BucketId; developerF
 
 const DEVELOPER_FLAG_RE = /coding-agent-config\.json|client\.json|kill-switch\.json|\bskills\//i;
 
+export const GATE_WEAKENING_PREFIX = 'This weakens the gate:';
+
+export function extractGateWeakeningWarnings(flags: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const bracketRe = /\[(This weakens the gate:\s*[^\]]+)\]/g;
+  for (const flag of flags) {
+    let matchedBracket = false;
+    let m: RegExpExecArray | null;
+    while ((m = bracketRe.exec(flag)) !== null) {
+      matchedBracket = true;
+      const w = m[1].trim();
+      if (!seen.has(w)) {
+        seen.add(w);
+        out.push(w);
+      }
+    }
+    if (!matchedBracket && flag.trim().startsWith(GATE_WEAKENING_PREFIX)) {
+      const w = flag.trim();
+      if (!seen.has(w)) {
+        seen.add(w);
+        out.push(w);
+      }
+    }
+  }
+  return out;
+}
+
 export function summarizePlanCard(input: {
   cardStages: Record<string, StageCard>;
   envelopeStages?: Record<string, string[]> | null;
@@ -296,6 +325,7 @@ export function summarizePlanCard(input: {
     }
   }
 
+  const gateWeakeningWarnings = extractGateWeakeningWarnings(flags);
   const developerFacingFlags = flags.filter((f) => DEVELOPER_FLAG_RE.test(f));
   developerFacingCount += developerFacingFlags.length;
 
@@ -312,12 +342,14 @@ export function summarizePlanCard(input: {
       ? `${unknownCount} unclassified ${unknownCount === 1 ? 'resource' : 'resources'} in this plan — inspect the raw envelope below to verify access and developer impact.`
       : null;
 
-  const expandRawByDefault = accessChanges.length > 0 || destructiveChanges.length > 0 || unknownCount > 0;
+  const expandRawByDefault =
+    accessChanges.length > 0 || destructiveChanges.length > 0 || gateWeakeningWarnings.length > 0 || unknownCount > 0;
 
   return {
     totalChanges,
     accessChanges,
     destructiveChanges,
+    gateWeakeningWarnings,
     buckets,
     unknownCount,
     developerFacingCount,

@@ -685,6 +685,7 @@ export interface PreparedEditEvalSuiteDraft {
   diffLines: InputEditDiffLine[];
   touchesAccess: false;
   kitYamlHasComments: false;
+  gateWeakeningWarnings: string[];
   baseRelease: string;
   installedDigest: string;
   note: string;
@@ -1004,6 +1005,7 @@ export async function prepareEditEvalSuiteDraft(opts: {
     diffLines: evaluated.diffLines,
     touchesAccess: false,
     kitYamlHasComments: false,
+    gateWeakeningWarnings: evaluated.gateWeakeningWarnings,
     baseRelease,
     installedDigest,
     note: noteRes.value,

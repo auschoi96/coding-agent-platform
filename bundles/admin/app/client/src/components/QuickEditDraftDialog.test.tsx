@@ -153,4 +153,49 @@ describe('QuickEditDraftDialog', () => {
     expect(confirmPayload).toEqual({ proposalToken: 'tok.sig' });
     expect('editsJson' in confirmPayload).toBe(false);
   });
+
+  it('renders red gate-weakening warnings on preview when proposal weakens the gate and omits them otherwise', () => {
+    const weakeningProposal: PendingDraftProposal = {
+      proposalToken: 'tok.weaken',
+      action: 'edit_eval_suite',
+      displayAction: 'edit_eval_suite',
+      changeId: 'chg-suite-weaken',
+      summary: "Update own-work eval profile 'own-work'",
+      touchesAccess: false,
+      gateWeakeningWarnings: [
+        'This weakens the gate: margin 0.1 → 0.05',
+        'This weakens the gate: kind capability → regression',
+      ],
+      params: { changeId: 'chg-suite-weaken', suiteName: 'own-work' },
+      diffLines: [
+        {
+          file: 'evals/harbor/envs/prod/suites/own-work.profile.yaml',
+          path: 'own-work.profile.yaml',
+          op: 'set',
+          oldValue: 'margin: 0.1\n',
+          newValue: 'margin: 0.05\nkind: "regression"\n',
+          accessImpact: false,
+        },
+      ],
+      kitYamlHasComments: false,
+      installedDigest: 'b'.repeat(64),
+      baseRelease: 'a'.repeat(64),
+      expiresAt: '2099-01-01T00:00:00Z',
+    };
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <QuickEditDraftDialog
+          open
+          onOpenChange={vi.fn()}
+          initial={{ kind: 'set_harness_models' }}
+          initialProposal={weakeningProposal}
+        />
+      </MemoryRouter>
+    );
+
+    expect(html).toContain('Weakens eval quality gate (2)');
+    expect(html).toContain('This weakens the gate: margin 0.1 → 0.05');
+    expect(html).toContain('This weakens the gate: kind capability → regression');
+  });
 });

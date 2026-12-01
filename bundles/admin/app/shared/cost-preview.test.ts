@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { loadPricesAsUser } from '../server/benchmarks';
+import { applyEditPricesAndDiff, parseEditPricesJson } from '../server/input-edits';
 import { canonicalCostPreviewPayload, previewCost, type HistoryRow, type PriceEntry } from './cost-preview';
 
 interface FixtureCase {
@@ -87,5 +89,90 @@ describe('cost-preview Python/TypeScript parity fixture', () => {
     });
     expect(canonicalCostPreviewPayload(a)).toBe(canonicalCostPreviewPayload({ ...a }));
     expect(canonicalCostPreviewPayload(a)).not.toBe(canonicalCostPreviewPayload(b));
+  });
+
+  it('end-to-end remove_price leaves prices.yaml empty ({}) and gates cost preview to "unknown" (never $0)', async () => {
+    const initialParsed = parseEditPricesJson(
+      JSON.stringify([
+        {
+          op: 'set_price',
+          model: 'claude-sonnet-5-5',
+          input_per_1m_usd: 3.0,
+          output_per_1m_usd: 15.0,
+          cache_read_per_1m_usd: 0.3,
+          kind: 'list',
+          source: 'contracted workspace rate',
+        },
+      ])
+    );
+    const initialApplied = applyEditPricesAndDiff({
+      target: 'prod',
+      currentPrices: {},
+      ops: initialParsed.ops,
+      editsJson: initialParsed.editsJson,
+    });
+
+    const history: HistoryRow[] = Array.from({ length: 3 }, () => ({
+      model: 'prod_cat.cap_gateway.coding_default',
+      suite: 'suites/calibrated.yaml',
+      destination_models: ['claude-sonnet-5-5'],
+      reward_valid: true,
+      reward: 1,
+      input_tokens: 100_000,
+      cache_tokens: 20_000,
+      output_tokens: 10_000,
+      duration_sec: 45,
+    }));
+
+    const beforePreview = previewCost({
+      tasks: 5,
+      attempts: 1,
+      model: 'prod_cat.cap_gateway.coding_default',
+      prices: initialApplied.newPrices,
+      history,
+    });
+    expect(beforePreview.known).toBe(true);
+    expect(beforePreview.estimated_median_usd).toBeGreaterThan(0);
+
+    // Remove the last price via remove_price -> renders "{}\n" -> loadPricesAsUser returns {} -> previewCost is "unknown"
+    const rmParsed = parseEditPricesJson(JSON.stringify([{ op: 'remove_price', model: 'claude-sonnet-5-5' }]));
+    const rmApplied = applyEditPricesAndDiff({
+      target: 'prod',
+      currentPrices: initialApplied.newPrices,
+      ops: rmParsed.ops,
+      editsJson: rmParsed.editsJson,
+    });
+    expect(rmApplied.renderedYaml).toBe('{}\n');
+
+    const encodedInstallRecord = {
+      content: Buffer.from(
+        JSON.stringify({ release: 'a'.repeat(64), status: 'finished', inputs_digest: 'b'.repeat(64) }),
+        'utf8'
+      ).toString('base64'),
+    };
+    const loadedAfterRemove = await loadPricesAsUser({
+      catalog: 'prod_cat',
+      target: 'prod',
+      kitFolder: '/Workspace/cap-kit',
+      runSql: vi.fn().mockResolvedValue([[rmApplied.renderedYaml]]),
+      exportWorkspace: vi.fn().mockResolvedValue(encodedInstallRecord),
+    });
+    expect(loadedAfterRemove.prices).toEqual({});
+
+    const afterPreview = previewCost({
+      tasks: 5,
+      attempts: 1,
+      model: 'prod_cat.cap_gateway.coding_default',
+      prices: loadedAfterRemove.prices,
+      history,
+    });
+    expect(afterPreview.known).toBe(false);
+    expect(afterPreview.display).toBe('unknown');
+    expect(afterPreview.display).not.toContain('$0');
+    expect(afterPreview.per_trial_median_usd).toBeNull();
+    expect(afterPreview.per_trial_p75_usd).toBeNull();
+    expect(afterPreview.estimated_median_usd).toBeNull();
+    expect(afterPreview.estimated_p75_usd).toBeNull();
+    expect(afterPreview.reason).toContain('claude-sonnet-5-5 has no price in prices.yaml');
   });
 });

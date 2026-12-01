@@ -1656,10 +1656,9 @@ def _parse_edit_prices_payload(edits_json: str) -> list[dict[str, Any]]:
             out = _check_finite_number(item.get("output_per_1m_usd"), f"{where}.output_per_1m_usd", positive=True)
             raw_cache = item.get("cache_read_per_1m_usd", 0.0)
             cache_read = 0.0 if raw_cache is None else _check_finite_number(raw_cache, f"{where}.cache_read_per_1m_usd", positive=False)
-            raw_kind = item.get("kind", "list")
-            kind = "list" if raw_kind is None else raw_kind
+            kind = item.get("kind")
             if not isinstance(kind, str) or kind not in PRICE_KINDS:
-                raise ValueError(f"{where}.kind must be 'list' or 'fitted'")
+                raise ValueError(f"{where}.kind is required and must be 'list' or 'fitted'")
             source = item.get("source")
             if not isinstance(source, str) or not source.strip():
                 raise ValueError(f"{where}.source must be a non-empty string")
@@ -1943,6 +1942,54 @@ def _parse_edit_eval_suite_payload(edits_json: str) -> dict[str, Any]:
     }
 
 
+GATE_WEAKENING_PREFIX = "This weakens the gate:"
+
+
+def _format_gate_number(val: float) -> str:
+    formatted = f"{val:.12f}".rstrip("0").rstrip(".")
+    return formatted or "0"
+
+
+def detect_gate_weakening_warnings(
+    old_profile: dict[str, Any] | None,
+    new_profile: dict[str, Any] | None,
+) -> list[str]:
+    """Detect profile edits that skip or loosen quality gating in gate.py:43."""
+    old_doc = old_profile if isinstance(old_profile, dict) else {}
+    raw_old_margin = old_doc.get("margin")
+    old_margin = (
+        float(raw_old_margin)
+        if not isinstance(raw_old_margin, bool)
+        and isinstance(raw_old_margin, (int, float))
+        and math.isfinite(raw_old_margin)
+        else None
+    )
+    raw_new_margin = new_profile.get("margin") if isinstance(new_profile, dict) else None
+    new_margin = (
+        float(raw_new_margin)
+        if not isinstance(raw_new_margin, bool)
+        and isinstance(raw_new_margin, (int, float))
+        and math.isfinite(raw_new_margin)
+        else None
+    )
+
+    raw_old_kind = old_doc.get("kind")
+    old_kind = raw_old_kind.strip() if isinstance(raw_old_kind, str) and raw_old_kind.strip() else "capability"
+    raw_new_kind = new_profile.get("kind") if isinstance(new_profile, dict) else None
+    new_kind = raw_new_kind.strip() if isinstance(raw_new_kind, str) and raw_new_kind.strip() else "capability"
+
+    warnings: list[str] = []
+    if old_margin is not None and new_margin is None:
+        warnings.append(f"{GATE_WEAKENING_PREFIX} margin {_format_gate_number(old_margin)} → none")
+    elif old_margin is not None and new_margin is not None and new_margin < old_margin:
+        warnings.append(
+            f"{GATE_WEAKENING_PREFIX} margin {_format_gate_number(old_margin)} → {_format_gate_number(new_margin)}"
+        )
+    if new_kind == "regression" and old_kind != "regression":
+        warnings.append(f"{GATE_WEAKENING_PREFIX} kind {old_kind} → regression")
+    return warnings
+
+
 def _run_edit_eval_suite(
     *,
     installed: Path,
@@ -1957,9 +2004,11 @@ def _run_edit_eval_suite(
 ) -> dict[str, Any]:
     _ensure_harbor_path()
     import gate
+    import yaml
     from cap_harbor import plain_yaml
 
     suite_name = payload["suite_name"]
+    gate_weakening_warnings: list[str] = []
     with tempfile.TemporaryDirectory(prefix="cap-draft-suite-") as tmp:
         edited = Path(tmp) / "edited"
         _copy_no_symlinks(installed, edited)
@@ -1976,13 +2025,19 @@ def _run_edit_eval_suite(
 
         if payload["profile"] is not None:
             profile_path = _check_contained(suites_dir, suites_dir / f"{suite_name}.profile.yaml", "profile_path")
+            old_profile: dict[str, Any] | None = None
+            if profile_path.is_file():
+                loaded_old = yaml.safe_load(profile_path.read_text(encoding="utf-8"))
+                if isinstance(loaded_old, dict):
+                    old_profile = loaded_old
+            gate_weakening_warnings = detect_gate_weakening_warnings(old_profile, payload["profile"])
             rendered_profile = dump_plain_yaml(payload["profile"]) if payload["profile"] else "{}\n"
             if problems := plain_yaml.problems(rendered_profile):
                 raise ValueError(f"rendered {profile_path.name} is not plain YAML: {'; '.join(problems)}")
             profile_path.write_text(rendered_profile, encoding="utf-8")
             gate.load_profile(profile_path)
 
-        return _invoke_changes_draft(
+        drafted = _invoke_changes_draft(
             release=release,
             installed=installed,
             edited=edited,
@@ -1993,6 +2048,7 @@ def _run_edit_eval_suite(
             installed_digest=installed_digest or None,
             note=note,
         )
+        return {**drafted, "gate_weakening_warnings": gate_weakening_warnings}
 
 
 def draft_change(
@@ -2199,7 +2255,7 @@ def draft_change(
                 payload=parsed_suite_payload,
             )
 
-    return {
+    result: dict[str, Any] = {
         "step": "draft",
         "ok": True,
         "action": action,
@@ -2210,6 +2266,9 @@ def draft_change(
         "files": summary["files"],
         "change_url": f"/change-sets/{summary['id']}",
     }
+    if "gate_weakening_warnings" in summary:
+        result["gate_weakening_warnings"] = summary["gate_weakening_warnings"]
+    return result
 
 
 def build_parser() -> argparse.ArgumentParser:

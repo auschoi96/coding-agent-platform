@@ -2423,9 +2423,9 @@ export function parseEditPricesJson(editsJson: string): { ops: PriceEditOp[]; ed
         item.cache_read_per_1m_usd === undefined || item.cache_read_per_1m_usd === null
           ? 0
           : assertFiniteNum(item.cache_read_per_1m_usd, `${where}.cache_read_per_1m_usd`, false);
-      const rawKind = item.kind === undefined || item.kind === null ? 'list' : item.kind;
+      const rawKind = item.kind;
       if (typeof rawKind !== 'string' || !PRICE_KINDS.has(rawKind)) {
-        throw new InputEditError(`${where}.kind must be 'list' or 'fitted'`);
+        throw new InputEditError(`${where}.kind is required and must be 'list' or 'fitted'`);
       }
       const source = item.source;
       if (typeof source !== 'string' || !source.trim()) {
@@ -2504,11 +2504,16 @@ export function applyEditPricesAndDiff(opts: {
   const sortedDoc: Record<string, Record<string, unknown>> = {};
   for (const model of Object.keys(nextPrices).sort()) {
     const p = nextPrices[model];
+    if (p.kind !== 'list' && p.kind !== 'fitted') {
+      throw new InputEditError(
+        `prices.yaml entry ${JSON.stringify(model)} has missing or invalid kind; expected 'list' or 'fitted'`
+      );
+    }
     sortedDoc[model] = {
       input: p.input,
       cache_read: p.cache_read,
       output: p.output,
-      kind: p.kind ?? 'list',
+      kind: p.kind,
       source: p.source ?? '',
     };
   }
@@ -2854,6 +2859,49 @@ export function parseEditEvalSuiteJson(editsJson: string): { payload: EditEvalSu
   return { payload, editsJson: canonical };
 }
 
+export const GATE_WEAKENING_PREFIX = 'This weakens the gate:';
+
+function formatGateNumber(val: number): string {
+  const formatted = val.toFixed(12).replace(/\.?0+$/, '');
+  return formatted || '0';
+}
+
+function parseOptionalProfileYaml(raw: string | null): Record<string, unknown> | null {
+  if (raw === null) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === '{}') return {};
+  return parsePlainKitYaml(raw);
+}
+
+export function detectGateWeakeningWarnings(
+  oldProfile: Record<string, unknown> | null,
+  newProfile: EditEvalProfileSpec | null
+): string[] {
+  const oldDoc = oldProfile && isPlainObject(oldProfile) ? oldProfile : {};
+  const oldMargin = typeof oldDoc.margin === 'number' && Number.isFinite(oldDoc.margin) ? oldDoc.margin : null;
+  const newMargin =
+    newProfile !== null && typeof newProfile.margin === 'number' && Number.isFinite(newProfile.margin)
+      ? newProfile.margin
+      : null;
+
+  const oldKind = typeof oldDoc.kind === 'string' && oldDoc.kind.trim().length > 0 ? oldDoc.kind.trim() : 'capability';
+  const newKind =
+    newProfile !== null && typeof newProfile.kind === 'string' && newProfile.kind.trim().length > 0
+      ? newProfile.kind.trim()
+      : 'capability';
+
+  const warnings: string[] = [];
+  if (oldMargin !== null && newMargin === null) {
+    warnings.push(`${GATE_WEAKENING_PREFIX} margin ${formatGateNumber(oldMargin)} → none`);
+  } else if (oldMargin !== null && newMargin !== null && newMargin < oldMargin) {
+    warnings.push(`${GATE_WEAKENING_PREFIX} margin ${formatGateNumber(oldMargin)} → ${formatGateNumber(newMargin)}`);
+  }
+  if (newKind === 'regression' && oldKind !== 'regression') {
+    warnings.push(`${GATE_WEAKENING_PREFIX} kind ${oldKind} → regression`);
+  }
+  return warnings;
+}
+
 export function applyEditEvalSuiteAndDiff(opts: {
   target: string;
   oldSuiteYaml: string | null;
@@ -2866,10 +2914,12 @@ export function applyEditEvalSuiteAndDiff(opts: {
   editsJson: string;
   newSuiteYaml: string | null;
   newProfileYaml: string | null;
+  gateWeakeningWarnings: string[];
 } {
   const diffLines: InputEditDiffLine[] = [];
   let newSuiteYaml: string | null = null;
   let newProfileYaml: string | null = null;
+  let gateWeakeningWarnings: string[] = [];
 
   if (opts.payload.suite !== null) {
     const suiteFile = `evals/harbor/envs/${opts.target}/suites/${opts.payload.suite_name}.yaml`;
@@ -2888,6 +2938,8 @@ export function applyEditEvalSuiteAndDiff(opts: {
 
   if (opts.payload.profile !== null) {
     const profileFile = `evals/harbor/envs/${opts.target}/suites/${opts.payload.suite_name}.profile.yaml`;
+    const oldProfileDoc = parseOptionalProfileYaml(opts.oldProfileYaml);
+    gateWeakeningWarnings = detectGateWeakeningWarnings(oldProfileDoc, opts.payload.profile);
     newProfileYaml = dumpPlainYaml(opts.payload.profile);
     if (opts.oldProfileYaml !== newProfileYaml) {
       diffLines.push({
@@ -2915,5 +2967,6 @@ export function applyEditEvalSuiteAndDiff(opts: {
     editsJson: opts.editsJson,
     newSuiteYaml,
     newProfileYaml,
+    gateWeakeningWarnings,
   };
 }

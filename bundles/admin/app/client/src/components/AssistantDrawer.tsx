@@ -244,12 +244,14 @@ export function DraftProposalCard({
     : safeRelativeChangeUrl(null, proposal.changeId);
   const diffLines = proposal.diffLines ?? [];
   const hasDiffLines = diffLines.length > 0;
+  const gateWeakeningWarnings = proposal.gateWeakeningWarnings ?? [];
+  const hasRedWarning = proposal.touchesAccess || gateWeakeningWarnings.length > 0;
   const paramEntries = Object.entries(proposal.params).filter(([, v]) => v !== '' && v !== null && v !== undefined);
 
   return (
     <div
       className={
-        proposal.touchesAccess
+        hasRedWarning
           ? 'rounded-lg border-2 border-destructive/50 bg-destructive/5 p-3 space-y-2.5 text-xs'
           : 'rounded-lg border border-primary/35 bg-primary/5 p-3 space-y-2.5 text-xs'
       }
@@ -274,6 +276,24 @@ export function DraftProposalCard({
           <AlertDescription className="text-[11px]">
             This proposal modifies workspace access settings. Review the red access banner on the plain-language
             approval card before approving.
+          </AlertDescription>
+        </Alert>
+      )}
+
+      {gateWeakeningWarnings.length > 0 && (
+        <Alert variant="destructive" className="border-destructive/50 bg-destructive/10 py-2 text-destructive">
+          <ShieldAlert className="size-3.5 text-destructive" />
+          <AlertTitle className="text-xs font-semibold uppercase tracking-wide text-destructive">
+            Weakens eval quality gate ({gateWeakeningWarnings.length})
+          </AlertTitle>
+          <AlertDescription className="text-[11px]">
+            <ul className="list-disc pl-4 space-y-0.5 font-mono text-destructive break-words">
+              {gateWeakeningWarnings.map((warning) => (
+                <li key={warning}>
+                  <EscapedText text={warning} />
+                </li>
+              ))}
+            </ul>
           </AlertDescription>
         </Alert>
       )}

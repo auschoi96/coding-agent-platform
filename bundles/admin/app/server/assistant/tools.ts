@@ -153,6 +153,7 @@ export interface ProposeDraftInput {
   baseRelease?: string;
   diffLines?: InputEditDiffLine[];
   kitYamlHasComments?: boolean;
+  gateWeakeningWarnings?: string[];
 }
 
 export interface AssistantToolDeps {
@@ -1737,7 +1738,7 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
               input_per_1m_usd: z.number().positive(),
               output_per_1m_usd: z.number().positive(),
               cache_read_per_1m_usd: z.number().nonnegative().optional(),
-              kind: z.enum(['list', 'fitted']).optional(),
+              kind: z.enum(['list', 'fitted']),
               source: z.string().min(1).max(512),
             }),
             z.object({
@@ -1870,6 +1871,9 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
           baseRelease: prepared.baseRelease,
           diffLines: prepared.diffLines,
           kitYamlHasComments: prepared.kitYamlHasComments,
+          ...(prepared.gateWeakeningWarnings.length > 0
+            ? { gateWeakeningWarnings: prepared.gateWeakeningWarnings }
+            : {}),
         });
         return toolOk(wrap, 'propose_draft_edit_eval_suite', { proposal });
       } catch (e) {

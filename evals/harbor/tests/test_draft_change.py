@@ -2473,3 +2473,34 @@ def test_set_harness_models_kit_yaml_readback_tripwire(
             changes_volume=env_val["changes_volume"],
         )
     assert list(env_val["changes_volume"].iterdir()) == []
+
+
+def test_edit_prices_and_eval_suite_kind_required_gate_weakening_and_bounds() -> None:
+    """Verify required price kind (P5), source (P6), op cap (P9), margin bounds (P12/P13/T1/T7), and gate-weakening warnings."""
+    with pytest.raises(ValueError, match=r"kind"):
+        draft_change._parse_edit_prices_payload(
+            json.dumps([{"op": "set_price", "model": "m1", "input_per_1m_usd": 1, "output_per_1m_usd": 2, "source": "s"}])
+        )
+    with pytest.raises(ValueError, match=r"source"):
+        draft_change._parse_edit_prices_payload(
+            json.dumps([{"op": "set_price", "model": "m1", "input_per_1m_usd": 1, "output_per_1m_usd": 2, "kind": "fitted", "source": " "}])
+        )
+    with pytest.raises(ValueError, match=r"exceeds 50 operations"):
+        draft_change._parse_edit_prices_payload(
+            json.dumps([{"op": "remove_price", "model": f"m{i}"} for i in range(51)])
+        )
+    with pytest.raises(ValueError, match=r"profile\.margin must be a positive number \(> 0\)"):
+        draft_change._parse_edit_eval_suite_payload(json.dumps({"suite_name": "s1", "profile": {"margin": 0}}))
+    with pytest.raises(ValueError, match=r"between 0 and 1"):
+        draft_change._parse_edit_eval_suite_payload(json.dumps({"suite_name": "s1", "profile": {"margin": 1.0}}))
+
+    assert draft_change.detect_gate_weakening_warnings({"margin": 0.1}, {"margin": 0.05}) == [
+        "This weakens the gate: margin 0.1 → 0.05"
+    ]
+    assert draft_change.detect_gate_weakening_warnings({"margin": 0.1}, {}) == [
+        "This weakens the gate: margin 0.1 → none"
+    ]
+    assert draft_change.detect_gate_weakening_warnings({"margin": 0.1}, {"margin": 0.1, "kind": "regression"}) == [
+        "This weakens the gate: kind capability → regression"
+    ]
+    assert draft_change.detect_gate_weakening_warnings({"margin": 0.1}, {"margin": 0.2}) == []

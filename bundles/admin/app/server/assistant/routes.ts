@@ -659,6 +659,9 @@ export function registerAssistantRoutes(
             ...(input.baseRelease !== undefined ? { baseRelease: input.baseRelease } : {}),
             ...(input.diffLines !== undefined ? { diffLines: input.diffLines } : {}),
             ...(input.kitYamlHasComments !== undefined ? { kitYamlHasComments: input.kitYamlHasComments } : {}),
+            ...(input.gateWeakeningWarnings !== undefined
+              ? { gateWeakeningWarnings: input.gateWeakeningWarnings }
+              : {}),
           });
           pendingDrafts.push(proposal);
           return proposal;

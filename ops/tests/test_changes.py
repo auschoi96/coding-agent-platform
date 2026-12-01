@@ -976,3 +976,27 @@ def test_the_report_names_an_upgrade_alone(changes):
     assert changes.report(tree, tree, ENV, releases=(ANCHOR, ANCHOR)) == [] and changes.report(tree, tree, ENV) == []
     edited = {**tree, f"config/{ENV}/client.json": ("100644", b"{}\n")}
     assert changes.UPGRADE_ONLY not in changes.report(tree, edited, ENV, releases=(ANCHOR, OTHER))
+
+
+def test_the_report_flags_profile_edits_that_weaken_the_gate(changes):
+    base = inputs(**{PROFILE: b'margin: 0.1\nkind: "capability"\n'})
+    for loader in (None, yaml.safe_load):
+        lower = {**base, PROFILE: ("100644", b'margin: 0.05\nkind: "capability"\n')}
+        assert changes.report(base, lower, ENV, load_yaml=loader) == [
+            f"modify {PROFILE} [verdict profile changed: its margin, kind, anchors and canaries decide verdicts] "
+            "[This weakens the gate: margin 0.1 → 0.05]"
+        ]
+        removed = {**base, PROFILE: ("100644", b'kind: "capability"\n')}
+        assert changes.report(base, removed, ENV, load_yaml=loader) == [
+            f"modify {PROFILE} [verdict profile changed: its margin, kind, anchors and canaries decide verdicts] "
+            "[This weakens the gate: margin 0.1 → none]"
+        ]
+        regression = {**base, PROFILE: ("100644", b'margin: 0.1\nkind: "regression"\n')}
+        assert changes.report(base, regression, ENV, load_yaml=loader) == [
+            f"modify {PROFILE} [verdict profile changed: its margin, kind, anchors and canaries decide verdicts] "
+            "[This weakens the gate: kind capability → regression]"
+        ]
+        tightened = {**base, PROFILE: ("100644", b'margin: 0.15\nkind: "capability"\n')}
+        assert changes.report(base, tightened, ENV, load_yaml=loader) == [
+            f"modify {PROFILE} [verdict profile changed: its margin, kind, anchors and canaries decide verdicts]"
+        ]
