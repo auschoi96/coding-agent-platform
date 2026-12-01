@@ -617,10 +617,78 @@ def _remote(doc) -> list[str]:
 
 
 UPGRADE_ONLY = "upgrade only: no input changes"
+SKILL_REPORT_SCHEMAS = ("cap_skills_stable", "cap_skills_beta")
+SKILL_REPORT_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
+SKILL_REPORT_VER = re.compile(r"v[1-9][0-9]*")
+
+
+def _configured_skill_names(tree: Tree, env: str) -> list[str]:
+    entry = tree.get(f"config/{env}/coding-agent-config.json")
+    if entry is None:
+        return []
+    try:
+        doc = json.loads(entry[1].decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return []
+    if type(doc) is not dict or type(doc.get("skills")) is not dict:
+        return []
+    names = doc["skills"].get("names")
+    if type(names) is not list:
+        return []
+    return [n for n in names if type(n) is str]
+
+
+def _skill_publish_report_lines(
+    applied: Tree,
+    new: Tree,
+    env: str,
+    expected_catalog: str | None = None,
+    release_root: Path | None = None,
+) -> list[str]:
+    """Human-readable report lines for skills referenced in `coding-agent-config.json` `skills.names`."""
+    old_names = set(_configured_skill_names(applied, env))
+    new_names = sorted(set(_configured_skill_names(new, env)))
+    out: list[str] = []
+    for fqn in new_names:
+        parts = fqn.split(".")
+        if len(parts) != 3 or parts[1] not in SKILL_REPORT_SCHEMAS or "-v" not in parts[2]:
+            continue
+        cat, _schema, skill_id = parts
+        if expected_catalog and cat != expected_catalog:
+            continue
+        name, ver_digits = skill_id.rsplit("-v", 1)
+        version_tag = f"v{ver_digits}"
+        if not SKILL_REPORT_NAME.fullmatch(name) or not SKILL_REPORT_VER.fullmatch(version_tag):
+            continue
+        source_dir = f"skills/{name}/{version_tag}/"
+        folder_changed = any(
+            p.startswith(source_dir) and applied.get(p) != new.get(p) for p in (set(applied) | set(new))
+        )
+        if fqn in old_names and not folder_changed:
+            continue
+        blobs = [data for path, (_, data) in sorted(new.items()) if path.startswith(source_dir)]
+        if not blobs and release_root is not None:
+            rel_dir = release_root / "skills" / name / version_tag
+            if rel_dir.is_dir() and not rel_dir.is_symlink():
+                for top, dirs, files in os.walk(rel_dir, followlinks=False):
+                    dirs[:] = [d for d in sorted(dirs) if not (Path(top) / d).is_symlink()]
+                    for fname in sorted(files):
+                        fp = Path(top) / fname
+                        if not fp.is_symlink() and fp.is_file():
+                            blobs.append(fp.read_bytes())
+        if not blobs:
+            continue
+        file_count = len(blobs)
+        byte_total = sum(len(b) for b in blobs)
+        noun = "file" if file_count == 1 else "files"
+        out.append(
+            f"publish skills.{fqn} [Unity Catalog skill {fqn} from {source_dir} ({file_count} {noun}, {byte_total} bytes)]"
+        )
+    return out
 
 
 def report(applied: Tree, new: Tree, env: str, kit_yaml: tuple[dict, dict] | None = None, load_yaml=None,
-           releases: tuple[str, str] | None = None) -> list[str]:
+           releases: tuple[str, str] | None = None, release_root: Path | None = None) -> list[str]:
     """The diff an approver reads: each changed path with its op, and a flag for each change they mustn't miss. kit_yaml is the old
     and new kit.yaml, parsed (cap-deploy's, through Terraform), so its changed keys are named; load_yaml (yaml.safe_load) lets a
     changed own-work suite list what Harbor would download for it. releases (the base's and the tree's): a change of no input on
@@ -681,6 +749,8 @@ def report(applied: Tree, new: Tree, env: str, kit_yaml: tuple[dict, dict] | Non
             elif "environment" in parts[4:-1]:
                 flags.append("grader changed: the task's environment, where a separate verifier also runs")
         lines.append(f"{op} {path}" + "".join(f" [{f}]" for f in flags))
+    expected_cat = kit_yaml[1].get("catalog") if kit_yaml and isinstance(kit_yaml[1], dict) and isinstance(kit_yaml[1].get("catalog"), str) else None
+    lines += _skill_publish_report_lines(applied, new, env, expected_catalog=expected_cat, release_root=release_root)
     return lines
 
 
