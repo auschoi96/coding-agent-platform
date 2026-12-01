@@ -751,33 +751,35 @@ export function registerBenchmarks(app: Application, asUser: AsUser, env: KitEnv
       const harnessFilter = rawHarness && safeParamRe.test(rawHarness) ? rawHarness : null;
 
       await asUser(req, async () => {
-        try {
-          const turnsSql = harnessFilter
-            ? 'SELECT client_session_id, max(coding_agent), max(destination_model), CAST(count(*) AS STRING), CAST(max(time) AS STRING) ' +
-              'FROM IDENTIFIER(:tbl) WHERE client_session_id IS NOT NULL AND lower(coding_agent) = lower(:harness) ' +
-              'GROUP BY client_session_id ORDER BY max(time) DESC LIMIT 40'
-            : 'SELECT client_session_id, max(coding_agent), max(destination_model), CAST(count(*) AS STRING), CAST(max(time) AS STRING) ' +
-              'FROM IDENTIFIER(:tbl) WHERE client_session_id IS NOT NULL GROUP BY client_session_id ORDER BY max(time) DESC LIMIT 40';
-          const turnsParams: Record<string, string> = harnessFilter
-            ? { tbl: turnsView, harness: harnessFilter }
-            : { tbl: turnsView };
-          const rows = await sql(env.warehouse, turnsSql, turnsParams);
-          for (const r of rows) {
-            const sid = nullableText(r[0]);
-            if (!sid) continue;
-            sessions.push({
-              sourceKind: 'agent_turns',
-              sessionId: sid,
-              codingAgent: nullableText(r[1]),
-              model: nullableText(r[2]),
-              turns: nullableNum(r[3]),
-              lastTime: nullableText(r[4]),
-            });
+        if (!ruleFilter) {
+          try {
+            const turnsSql = harnessFilter
+              ? 'SELECT client_session_id, max(coding_agent), max(destination_model), CAST(count(*) AS STRING), CAST(max(time) AS STRING) ' +
+                'FROM IDENTIFIER(:tbl) WHERE client_session_id IS NOT NULL AND lower(coding_agent) = lower(:harness) ' +
+                'GROUP BY client_session_id ORDER BY max(time) DESC LIMIT 40'
+              : 'SELECT client_session_id, max(coding_agent), max(destination_model), CAST(count(*) AS STRING), CAST(max(time) AS STRING) ' +
+                'FROM IDENTIFIER(:tbl) WHERE client_session_id IS NOT NULL GROUP BY client_session_id ORDER BY max(time) DESC LIMIT 40';
+            const turnsParams: Record<string, string> = harnessFilter
+              ? { tbl: turnsView, harness: harnessFilter }
+              : { tbl: turnsView };
+            const rows = await sql(env.warehouse, turnsSql, turnsParams);
+            for (const r of rows) {
+              const sid = nullableText(r[0]);
+              if (!sid) continue;
+              sessions.push({
+                sourceKind: 'agent_turns',
+                sessionId: sid,
+                codingAgent: nullableText(r[1]),
+                model: nullableText(r[2]),
+                turns: nullableNum(r[3]),
+                lastTime: nullableText(r[4]),
+              });
+            }
+          } catch {
+            notes.push(
+              `Transcript turns (${turnsView}) unavailable: requires membership in transcript_readers and tracing enabled.`
+            );
           }
-        } catch {
-          notes.push(
-            `Transcript turns (${turnsView}) unavailable: requires membership in transcript_readers and tracing enabled.`
-          );
         }
 
         try {
@@ -794,7 +796,7 @@ export function registerBenchmarks(app: Application, asUser: AsUser, env: KitEnv
                 (harnessFilter
                   ? "AND lower(coalesce(get_json_object(inputs, '$.harness'), get_json_object(inputs, '$.coding_agent'), '')) = lower(:harness) "
                   : '') +
-                'GROUP BY 1 LIMIT 40'
+                "GROUP BY 1 ORDER BY max(CAST(get_json_object(inputs, '$.last_request_at') AS TIMESTAMP)) DESC NULLS LAST, sid ASC LIMIT 40"
               : SESSION_REVIEW_LIST_SQL;
           const reviewParams: Record<string, string> = { tbl: reviewTable };
           if (ruleFilter) reviewParams.rule = ruleFilter;

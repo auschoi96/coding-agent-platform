@@ -1,9 +1,10 @@
-"""Fail-closed input-fingerprint guard for Harbor job resumes (III-5).
+"""Fail-closed input-fingerprint guard for Harbor excluded-trial resumes (`rerun_excluded`, III-5).
 
-Persists `<job_dir>/resume_fingerprint.json` when a Harbor job starts and
-verifies it before `harbor job resume` runs. Refuses fail-closed (ValueError)
-if the fingerprint file is missing, corrupt/invalid JSON, missing required
-keys, or if any input field differs — naming every changed field.
+Persists `<job_dir>/resume_fingerprint.json` ONLY on the first run's post-Harbor pass
+and verifies it fail-closed before `harbor job resume` re-runs excluded trials.
+Never creates a missing fingerprint on the resume path. Refuses fail-closed (ValueError)
+if the fingerprint file is missing, corrupt/invalid JSON, missing required keys, has a
+corrupt digest, or if any input field differs — naming every changed field.
 """
 
 from __future__ import annotations
@@ -17,12 +18,11 @@ FINGERPRINT_FILENAME = "resume_fingerprint.json"
 REQUIRED_FIELDS: tuple[str, ...] = (
     "suite",
     "task_checksums",
-    "agent",
-    "model",
-    "variant",
+    "arm_config",
     "skills",
-    "mcp_servers",
-    "arms",
+    "image_schema",
+    "kit_commit",
+    "shipped_components",
     "attempts",
 )
 
@@ -37,56 +37,77 @@ def _normalize_task_checksums(value: Any) -> dict[str, str] | list[str]:
     return {"value": str(value)}
 
 
-def _normalize_str_list(value: Any) -> list[str]:
-    if value is None:
-        return []
+def _normalize_json_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {str(k): _normalize_json_value(value[k]) for k in sorted(value)}
     if isinstance(value, (list, tuple)):
-        return [str(x) for x in value]
-    return [str(value)]
+        return [_normalize_json_value(x) for x in value]
+    if isinstance(value, Path):
+        return value.as_posix()
+    return value
 
 
-def _normalize_arms(value: Any) -> list[Any]:
+def _normalize_arm_config(value: Any) -> dict[str, Any]:
+    if isinstance(value, dict):
+        return {str(k): _normalize_json_value(value[k]) for k in sorted(value)}
+    return {}
+
+
+def _normalize_skills(value: Any) -> list[dict[str, str] | str]:
     if value is None:
         return []
-    if isinstance(value, (list, tuple)):
-        out: list[Any] = []
-        for item in value:
-            if isinstance(item, dict):
-                out.append({str(k): item[k] for k in sorted(item)})
-            elif hasattr(item, "__dict__"):
-                d = {
-                    k: (list(v) if isinstance(v, tuple) else v)
-                    for k, v in vars(item).items()
-                }
-                out.append({str(k): d[k] for k in sorted(d)})
-            else:
-                out.append(str(item))
-        return out
-    return [str(value)]
+    items = value if isinstance(value, (list, tuple)) else [value]
+    out: list[dict[str, str] | str] = []
+    for item in items:
+        if isinstance(item, dict):
+            out.append({"path": str(item.get("path", "")), "sha256": str(item.get("sha256", ""))})
+        else:
+            out.append(str(item))
+    return out
+
+
+def skill_entries(skill_dirs: list[Path] | tuple[Path, ...], skills_root: Path | None = None) -> list[dict[str, str]]:
+    """Return relative path and deterministic SHA-256 content digest for each skill directory."""
+    entries: list[dict[str, str]] = []
+    root_resolved = skills_root.resolve() if skills_root is not None else None
+    for d in skill_dirs:
+        if root_resolved is not None:
+            try:
+                rel = d.resolve().relative_to(root_resolved).as_posix()
+            except ValueError:
+                rel = d.as_posix()
+        else:
+            rel = d.as_posix()
+        h = hashlib.sha256()
+        if d.is_dir():
+            for f in sorted((x for x in d.rglob("*") if x.is_file()), key=lambda p: p.relative_to(d).as_posix()):
+                h.update(f.relative_to(d).as_posix().encode("utf-8") + b"\0" + f.read_bytes() + b"\0")
+        elif d.is_file():
+            h.update(d.name.encode("utf-8") + b"\0" + d.read_bytes() + b"\0")
+        entries.append({"path": rel, "sha256": h.hexdigest()})
+    return entries
 
 
 def build_fingerprint_payload(
     *,
     suite: str | None,
     task_checksums: dict[str, str] | list[str] | None,
-    agent: str,
-    model: str,
-    variant: str | None,
-    skills: list[str] | tuple[str, ...] | None,
-    mcp_servers: list[str] | tuple[str, ...] | None,
-    arms: list[Any] | tuple[Any, ...] | None,
+    arm_config: dict[str, Any] | None,
+    skills: list[dict[str, str] | str] | tuple[dict[str, str] | str, ...] | None,
+    image_schema: str | None,
+    kit_commit: str | None,
+    shipped_components: str | None,
     attempts: int,
 ) -> dict[str, Any]:
-    """Build a canonical, JSON-serializable payload over all 9 required resume-guard inputs."""
+    """Build a canonical, JSON-serializable payload over all excluded-trial resume-guard inputs."""
     return {
         "suite": suite or "",
         "task_checksums": _normalize_task_checksums(task_checksums),
-        "agent": str(agent),
-        "model": str(model),
-        "variant": variant or "",
-        "skills": _normalize_str_list(skills),
-        "mcp_servers": _normalize_str_list(mcp_servers),
-        "arms": _normalize_arms(arms),
+        "arm_config": _normalize_arm_config(arm_config),
+        "skills": _normalize_skills(skills),
+        "image_schema": image_schema or "",
+        "kit_commit": kit_commit or "",
+        "shipped_components": shipped_components or "",
         "attempts": int(attempts),
     }
 
@@ -153,7 +174,7 @@ def write_fingerprint(job_dir: Path, payload: dict[str, Any]) -> Path:
 
 
 def verify_resume_fingerprint(job_dir: Path, expected_payload: dict[str, Any]) -> str:
-    """Verify `<job_dir>/resume_fingerprint.json` against `expected_payload`.
+    """Verify `<job_dir>/resume_fingerprint.json` against `expected_payload` before `rerun_excluded` resume.
 
     Raises ValueError (fail-closed) if the file is missing, corrupt JSON, missing required
     keys, has a mismatched internal digest, or differs on any input field (naming every
@@ -193,7 +214,17 @@ def verify_resume_fingerprint(job_dir: Path, expected_payload: dict[str, Any]) -
 
     expected_digest = compute_fingerprint(expected_payload)
     if expected_digest != stored_digest:
-        changed = [k for k in REQUIRED_FIELDS if stored_inputs.get(k) != expected_payload.get(k)]
+        changed: list[str] = []
+        for k in REQUIRED_FIELDS:
+            old_v = stored_inputs.get(k)
+            new_v = expected_payload.get(k)
+            if old_v != new_v:
+                if k == "arm_config" and isinstance(old_v, dict) and isinstance(new_v, dict):
+                    sub_keys = sorted(set(old_v) | set(new_v))
+                    sub_changed = [f"arm_config.{sk}" for sk in sub_keys if old_v.get(sk) != new_v.get(sk)]
+                    changed.extend(sub_changed or ["arm_config"])
+                else:
+                    changed.append(k)
         changed_label = ", ".join(changed) if changed else "unknown"
         raise ValueError(
             f"refusing resume: input fingerprint mismatch for {job_dir}; "

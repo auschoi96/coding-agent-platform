@@ -12,7 +12,8 @@ SELECT
   ) AS p95_sec,
   count(*) AS trial_count
 FROM IDENTIFIER(:catalog || '.cap_evals.harbor_trials')
-WHERE started_at IS NOT NULL
+WHERE reward_valid = true
+  AND started_at IS NOT NULL
   AND finished_at IS NOT NULL
   AND finished_at >= started_at
 GROUP BY run_id

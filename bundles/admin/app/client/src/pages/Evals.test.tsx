@@ -186,6 +186,13 @@ describe('EvalsPage (III-4 & III-6)', () => {
       'session_failure_clusters',
       okState([
         {
+          rule: 'tool_error',
+          harness: 'claude-code',
+          tool_signature: 'Bash',
+          session_count: 12,
+          latest_at: '2026-11-30T02:00:00Z',
+        },
+        {
           rule: 'looped\u200B',
           harness: 'claude-code',
           tool_signature: 'Bash, Read\uE001',
@@ -202,10 +209,13 @@ describe('EvalsPage (III-4 & III-6)', () => {
     );
 
     expect(html).toContain('Deterministic Failure Clusters');
+    expect(html).toContain('/benchmarks?rule=tool_error&amp;harness=claude-code');
+    expect(html).toContain('>Send to Benchmarks wizard</a>');
     expect(html).toContain('looped&lt;U+200B&gt;');
     expect(html).toContain('Read&lt;U+E001&gt;');
     expect(html).toContain('Send to Benchmarks wizard');
-    expect(html).toContain('/benchmarks?rule=looped%E2%80%8B&amp;harness=claude-code');
+    expect(html).toContain('Rule name contains unsupported characters');
+    expect(html).not.toContain('%E2%80%8B');
   });
 
   it('fresh install, no data: renders clean empty states for empty harbor_trials, harbor_gate_results, and session_review clusters', () => {

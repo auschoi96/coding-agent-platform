@@ -18,8 +18,15 @@ SELECT
   coalesce(
     nullif(
       array_join(
-        array_sort(
-          slice(coalesce(from_json(get_json_object(inputs, '$.signals.tools'), 'ARRAY<STRING>'), array()), 1, 5)
+        slice(
+          array_sort(
+            filter(
+              coalesce(from_json(get_json_object(inputs, '$.signals.tools'), 'ARRAY<STRING>'), array()),
+              t -> t IS NOT NULL AND t RLIKE '^[A-Za-z0-9_.:-]{1,64}$'
+            )
+          ),
+          1,
+          5
         ),
         ', '
       ),
@@ -36,5 +43,5 @@ WHERE get_json_object(inputs, '$.session_id') IS NOT NULL
     r -> r IS NOT NULL AND r <> '' AND r <> 'sampled'
   )
 GROUP BY 1, 2, 3
-ORDER BY session_count DESC, latest_at DESC, rule ASC, harness ASC
+ORDER BY session_count DESC, latest_at DESC, rule ASC, harness ASC, tool_signature ASC
 LIMIT 25

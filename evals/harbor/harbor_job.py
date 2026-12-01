@@ -599,10 +599,10 @@ def plan_arm(a, arm, mcp: list[str], skill_dirs: list[Path], with_tier: bool, ho
 
 
 def arm_config(a, plan: ArmPlan, digest) -> dict:
-    """What an arm runs, for its digest in the manifest."""
-    return {"agent": a.agent, "agent_version": a.agent_version, "model": plan.arm.model, "variant": plan.arm.variant,
-            "agent_kwargs": plan.agent_kwargs, "skills": digest(plan.skill_dirs), "mcp_servers": plan.mcp,
-            "settings": digest([Path(d) for d in plan.settings_dirs])}
+    """What an arm runs, for its digest in the manifest and excluded-trial resume guard."""
+    return {"agent": getattr(a, "agent", ""), "agent_version": getattr(a, "agent_version", ""), "model": plan.arm.model,
+            "variant": plan.arm.variant, "agent_kwargs": plan.agent_kwargs, "skills": digest(plan.skill_dirs),
+            "mcp_servers": plan.mcp, "settings": digest([Path(d) for d in plan.settings_dirs])}
 
 
 def run_arms(plans: list[ArmPlan], run_one, cap: float | None = None, poll: float | None = None) -> dict[str, ArmOutcome]:
@@ -660,29 +660,35 @@ def run_arm(plan: ArmPlan, a, env: dict, secrets: tuple[str, ...], model_mismatc
         with plan.log.open(mode) as out:
             return subprocess.run(cmd, env={**env, "NO_COLOR": "1"}, cwd=a.code_dir, stdout=out, stderr=subprocess.STDOUT).returncode
 
+    pre_existing_job_dirs = {d for d in plan.local_out.glob("*") if (d / "config.json").exists()}
     started = time.time()
     # Suite task paths are relative to the code directory.
     returncode = harbor(plan.cmd, "w")
     say(f"harbor exit {returncode} after {time.time() - started:.0f}s")
     resumed = 0
     job_dir = next((d for d in sorted(plan.local_out.glob("*")) if (d / "config.json").exists()), None)
+    fp_payload = None
     if job_dir is not None:
         if getattr(a, "code_dir", None) and a.code_dir not in sys.path:
             sys.path.insert(0, a.code_dir)
         from cap_harbor import resume_guard
+        from cap_harbor.results import digest
 
+        skills_root_raw = getattr(a, "skills_root", None)
+        skills_root = Path(skills_root_raw) if skills_root_raw else None
         fp_payload = resume_guard.build_fingerprint_payload(
             suite=getattr(a, "suite", None) or getattr(a, "dataset", None) or getattr(a, "task_path", None) or getattr(a, "task", None),
             task_checksums=resume_guard.task_checksums_from_job_dir(job_dir),
-            agent=getattr(a, "agent", ""),
-            model=plan.arm.model,
-            variant=plan.arm.variant,
-            skills=[d.name for d in plan.skill_dirs],
-            mcp_servers=plan.mcp,
-            arms=[{"name": plan.arm.name, "run_id": plan.arm.run_id, "model": plan.arm.model, "variant": plan.arm.variant}],
+            arm_config=arm_config(a, plan, digest),
+            skills=resume_guard.skill_entries(plan.skill_dirs, skills_root=skills_root),
+            image_schema=getattr(a, "image_schema", None),
+            kit_commit=getattr(a, "kit_commit", None),
+            shipped_components=getattr(a, "shipped_components", None),
             attempts=getattr(a, "attempts", 1),
         )
-        if not (job_dir / resume_guard.FINGERPRINT_FILENAME).exists():
+        # Write the excluded-trial resume fingerprint ONLY on the first run's post-Harbor pass (when this run created job_dir).
+        # Never create a missing fingerprint on a pre-existing job_dir / resume path: verify_resume_fingerprint must fail closed.
+        if job_dir not in pre_existing_job_dirs and not (job_dir / resume_guard.FINGERPRINT_FILENAME).exists():
             resume_guard.write_fingerprint(job_dir, fp_payload)
     if a.rerun_excluded and job_dir and (rerun := to_rerun(job_dir)):
         # Resume deletes the trial directories it re-runs (like --max-retries), so keep the excluded attempts: results.py records them

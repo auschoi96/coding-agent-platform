@@ -1359,4 +1359,91 @@ describe('PR-I1 Express route wiring (authz, TOCTOU, prices.yaml, sessions)', ()
     expect((deniedRes.json as { pricesWarning: string | null }).pricesWarning).toContain('READ_VOLUME');
     expect((deniedRes.json as { pricesWarning: string | null }).pricesWarning).toContain('example_cat.cap_ops.inputs');
   });
+
+  it('GET /api/cc/benchmarks/sessions skips agent_turns when rule is set and filters rule, harness, and rule+harness with deterministic ORDER BY', async () => {
+    const calls: Array<{ statement: string; parameters: Array<{ name: string; value: string }> }> = [];
+    const mockRequest = vi.fn<(arg: MockRequestArg) => Promise<unknown>>().mockImplementation(({ path, payload }) => {
+      if (path === '/api/2.0/sql/statements') {
+        const typedPayload = payload as
+          | { statement?: string; parameters?: Array<{ name: string; value: string }> }
+          | undefined;
+        const stmt = typedPayload?.statement ?? '';
+        const parameters = typedPayload?.parameters ?? [];
+        calls.push({ statement: stmt, parameters });
+        const tbl = parameters.find((p) => p.name === 'tbl')?.value ?? '';
+        if (tbl.endsWith('.agent_turns')) {
+          return Promise.resolve(
+            sqlSucceeded([['turn-sess-1', 'claude-code', 'coding_default', '5', '2026-12-01T00:00:00Z']])
+          );
+        }
+        return Promise.resolve(sqlSucceeded([['rev-sess-1', 'claude-code', 'coding_default', '3']]));
+      }
+      return Promise.reject(new Error(`Unexpected call: ${path}`));
+    });
+    getExecutionContextMock.mockReturnValue({
+      client: { apiClient: { request: mockRequest }, config: { authenticate: vi.fn() } },
+    });
+
+    const { app, invoke } = createTestRouter();
+    registerBenchmarks(app, async (_req, fn) => fn(), env);
+
+    // 1) rule filter only: MUST skip agent_turns and query only session_review with :rule and ORDER BY ... LIMIT 40
+    calls.length = 0;
+    const ruleRes = await invoke('GET', '/api/cc/benchmarks/sessions', { query: { rule: 'looped' } });
+    expect(ruleRes.status).toBe(200);
+    const ruleBody = ruleRes.json as { sessions: Array<{ sourceKind: string; sessionId: string }> };
+    expect(ruleBody.sessions).toHaveLength(1);
+    expect(ruleBody.sessions[0]).toMatchObject({ sourceKind: 'session_review', sessionId: 'rev-sess-1' });
+    expect(calls).toHaveLength(1);
+    expect(calls[0].parameters).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: 'tbl', value: 'example_cat.cap_evals.session_review' }),
+        expect.objectContaining({ name: 'rule', value: 'looped' }),
+      ])
+    );
+    expect(calls[0].statement).toMatch(/ORDER\s+BY\s+.+\s+LIMIT\s+40/i);
+
+    // 2) harness filter only: queries BOTH agent_turns and session_review with :harness
+    calls.length = 0;
+    const harnessRes = await invoke('GET', '/api/cc/benchmarks/sessions', { query: { harness: 'claude-code' } });
+    expect(harnessRes.status).toBe(200);
+    const harnessBody = harnessRes.json as { sessions: Array<{ sourceKind: string; sessionId: string }> };
+    expect(harnessBody.sessions.map((s) => s.sourceKind)).toEqual(['agent_turns', 'session_review']);
+    expect(calls).toHaveLength(2);
+    expect(calls[0].parameters).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: 'tbl', value: 'example_cat.cap_traces.agent_turns' }),
+        expect.objectContaining({ name: 'harness', value: 'claude-code' }),
+      ])
+    );
+    expect(calls[1].parameters).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: 'tbl', value: 'example_cat.cap_evals.session_review' }),
+        expect.objectContaining({ name: 'harness', value: 'claude-code' }),
+      ])
+    );
+    expect(calls[1].statement).toContain('= lower(:harness)');
+    expect(calls[1].statement).toMatch(/ORDER\s+BY\s+.+\s+LIMIT\s+40/i);
+
+    // 3) rule + harness combined: skips agent_turns, passes BOTH :rule and :harness to session_review
+    calls.length = 0;
+    const bothRes = await invoke('GET', '/api/cc/benchmarks/sessions', {
+      query: { rule: 'looped+tool_error', harness: 'codex' },
+    });
+    expect(bothRes.status).toBe(200);
+    const bothBody = bothRes.json as { sessions: Array<{ sourceKind: string; sessionId: string }> };
+    expect(bothBody.sessions).toHaveLength(1);
+    expect(bothBody.sessions[0].sourceKind).toBe('session_review');
+    expect(calls).toHaveLength(1);
+    expect(calls[0].parameters).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: 'tbl', value: 'example_cat.cap_evals.session_review' }),
+        expect.objectContaining({ name: 'rule', value: 'looped+tool_error' }),
+        expect.objectContaining({ name: 'harness', value: 'codex' }),
+      ])
+    );
+    expect(calls[0].statement).toContain('= :rule');
+    expect(calls[0].statement).toContain('= lower(:harness)');
+    expect(calls[0].statement).toMatch(/ORDER\s+BY\s+.+\s+LIMIT\s+40/i);
+  });
 });

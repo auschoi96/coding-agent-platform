@@ -54,6 +54,7 @@ import {
   pct,
   reasonLines,
   runTiming,
+  sanitizeClusterParam,
   shortModel,
   signed,
   utc,
@@ -724,7 +725,11 @@ export function EvalsPage() {
                   const safeRule = escapeInvisibleChars(c.rule);
                   const safeHarness = escapeInvisibleChars(c.harness);
                   const safeSig = escapeInvisibleChars(c.tool_signature);
-                  const wizardUrl = `/benchmarks?rule=${encodeURIComponent(c.rule)}&harness=${encodeURIComponent(c.harness)}`;
+                  const safeRuleParam = sanitizeClusterParam(c.rule);
+                  const safeHarnessParam = sanitizeClusterParam(c.harness);
+                  const wizardUrl = safeRuleParam
+                    ? `/benchmarks?rule=${encodeURIComponent(safeRuleParam)}${safeHarnessParam ? `&harness=${encodeURIComponent(safeHarnessParam)}` : ''}`
+                    : null;
                   return (
                     <TableRow key={`${c.rule}::${c.harness}::${c.tool_signature}`}>
                       <TableCell className="pl-4 font-mono text-xs font-medium">{safeRule}</TableCell>
@@ -737,9 +742,25 @@ export function EvalsPage() {
                         {ago(c.latest_at)}
                       </TableCell>
                       <TableCell className="pr-4 text-right whitespace-nowrap">
-                        <Button size="sm" variant="outline" asChild>
-                          <Link to={wizardUrl}>Send to Benchmarks wizard</Link>
-                        </Button>
+                        {wizardUrl ? (
+                          <Button size="sm" variant="outline" asChild>
+                            <Link to={wizardUrl}>Send to Benchmarks wizard</Link>
+                          </Button>
+                        ) : (
+                          <div>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled
+                              title="Rule name contains unsupported characters"
+                            >
+                              Send to Benchmarks wizard
+                            </Button>
+                            <div className="mt-0.5 text-[11px] text-muted-foreground">
+                              Rule name contains unsupported characters
+                            </div>
+                          </div>
+                        )}
                       </TableCell>
                     </TableRow>
                   );

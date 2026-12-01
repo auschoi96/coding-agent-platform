@@ -379,7 +379,7 @@ describe('PR-8 Assistant Tools Catalog & Subagents', () => {
     expect(server.type).toBe('sdk');
   });
 
-  it('enforces bounded read-only subagent definitions (eval-analyst & change-reviewer only)', () => {
+  it('enforces bounded read-only subagent definitions without model overrides (V-7 static half)', () => {
     expect(Object.keys(ASSISTANT_SUBAGENTS).sort()).toEqual(['change-reviewer', 'eval-analyst']);
 
     const readSet = new Set<string>(ASSISTANT_READ_TOOL_NAMES);
@@ -387,6 +387,7 @@ describe('PR-8 Assistant Tools Catalog & Subagents', () => {
     const builtIns = ['Agent', 'Task', 'Bash', 'Read', 'Write', 'Edit', 'Glob', 'Grep', 'WebFetch', 'WebSearch'];
 
     for (const [name, agent] of Object.entries(ASSISTANT_SUBAGENTS)) {
+      expect(agent.model, `${name} must NOT set model (must inherit parent model)`).toBeUndefined();
       expect(agent.maxTurns).toBe(4);
       expect(Array.isArray(agent.tools)).toBe(true);
       const agentTools = agent.tools ?? [];
@@ -399,26 +400,29 @@ describe('PR-8 Assistant Tools Catalog & Subagents', () => {
     }
   });
 
-  it('enforces strict exclusion of all propose_draft_* tools (including hypothetical newly registered ones) from subagent allowlists (V-7)', async () => {
+  it('assistant subagent tool-allowlist enforcement: strips and denies all propose_draft_* and draftTools', async () => {
     const allDraftByPrefix = ASSISTANT_ALL_TOOL_NAMES.filter((t) => t.includes('propose_draft_'));
     expect(allDraftByPrefix).toEqual([...ASSISTANT_DRAFT_TOOL_NAMES]);
     expect(allDraftByPrefix.length).toBeGreaterThanOrEqual(7);
 
     for (const [name, agent] of Object.entries(ASSISTANT_SUBAGENTS)) {
       for (const t of agent.tools ?? []) {
-        expect(t.includes('propose_draft_'), `${name} must never allow ${t}`).toBe(false);
+        expect(t.startsWith('mcp__cap-kit__propose_draft_'), `${name} must never allow ${t}`).toBe(false);
+        expect(ASSISTANT_DRAFT_TOOL_NAMES.includes(t as (typeof ASSISTANT_DRAFT_TOOL_NAMES)[number])).toBe(false);
       }
     }
 
     const { createCanUseToolGate } = await import('./runtime');
     const hypotheticalDraftTool = 'mcp__cap-kit__propose_draft_hypothetical_new_tool';
+    const customNamedDraftTool = 'mcp__cap-kit__custom_write_tool';
     const gate = createCanUseToolGate(
-      [...ASSISTANT_ALL_TOOL_NAMES, hypotheticalDraftTool],
+      [...ASSISTANT_ALL_TOOL_NAMES, hypotheticalDraftTool, customNamedDraftTool],
       Object.keys(ASSISTANT_SUBAGENTS),
       {
-        // Even if a hypothetical propose_draft_* tool were passed in subagentAllowedTools, the gate must strip & deny it.
-        subagentAllowedTools: [...ASSISTANT_READ_TOOL_NAMES, hypotheticalDraftTool],
-        draftTools: ASSISTANT_DRAFT_TOOL_NAMES,
+        // Even if a hypothetical propose_draft_* tool or custom draftTool were passed in subagentAllowedTools,
+        // the gate must strip & deny both via draftToolSet AND DRAFT_TOOL_PREFIX.
+        subagentAllowedTools: [...ASSISTANT_READ_TOOL_NAMES, hypotheticalDraftTool, customNamedDraftTool],
+        draftTools: [...ASSISTANT_DRAFT_TOOL_NAMES, customNamedDraftTool],
       }
     );
 
@@ -429,10 +433,18 @@ describe('PR-8 Assistant Tools Catalog & Subagents', () => {
       requestId: 'req-sub-1',
     };
 
-    for (const draftTool of [...ASSISTANT_DRAFT_TOOL_NAMES, hypotheticalDraftTool]) {
+    for (const draftTool of [...ASSISTANT_DRAFT_TOOL_NAMES, hypotheticalDraftTool, customNamedDraftTool]) {
       const res = await gate.canUseTool(draftTool, {}, subagentOpts);
       expect(res?.behavior, `subagent must be denied ${draftTool}`).toBe('deny');
     }
+
+    // Also verify draftToolSet enforcement when subagentAllowedTools is omitted (subagentReadOnlySet is null).
+    const defaultGate = createCanUseToolGate(
+      [...ASSISTANT_ALL_TOOL_NAMES, customNamedDraftTool],
+      Object.keys(ASSISTANT_SUBAGENTS),
+      { draftTools: [...ASSISTANT_DRAFT_TOOL_NAMES, customNamedDraftTool] }
+    );
+    expect((await defaultGate.canUseTool(customNamedDraftTool, {}, subagentOpts))?.behavior).toBe('deny');
 
     const readRes = await gate.canUseTool(ASSISTANT_READ_TOOL_NAMES[0], {}, subagentOpts);
     expect(readRes?.behavior).toBe('allow');

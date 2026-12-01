@@ -714,6 +714,9 @@ describe('page-sql-contract (Terraform schema twin)', () => {
 
     expect(sqlCols).toEqual(['p50_sec', 'p95_sec', 'run_id', 'trial_count']);
     expect(sqlCols).toEqual(dtsCols);
+    expect(sql).toContain('0.50');
+    expect(sql).toContain('0.95');
+    expect(sql).toMatch(/\breward_valid\s*=\s*true\b/i);
     expect(sql).not.toMatch(/\b(prompt|transcript|requester|user_email|exception_message)\b/i);
   });
 
@@ -733,6 +736,12 @@ describe('page-sql-contract (Terraform schema twin)', () => {
 
     expect(sqlCols).toEqual(['harness', 'latest_at', 'rule', 'session_count', 'tool_signature']);
     expect(sqlCols).toEqual(dtsCols);
+    expect(sql).toMatch(
+      /ORDER\s+BY\s+session_count\s+DESC\s*,\s*latest_at\s+DESC\s*,\s*rule\s+ASC\s*,\s*harness\s+ASC\s*,\s*tool_signature\s+ASC/i
+    );
+    expect(sql.match(/r\s*<>\s*'sampled'/gi)?.length ?? 0).toBeGreaterThanOrEqual(2);
+    expect(sql).toMatch(/slice\s*\(\s*array_sort\s*\(/i);
+    expect(sql).toMatch(/RLIKE/i);
     expect(sql).not.toMatch(/\b(requester|user_email|transcript|prompt|reply|arguments|response)\b/i);
   });
 });
