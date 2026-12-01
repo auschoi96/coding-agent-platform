@@ -140,14 +140,15 @@ export async function runSqlStatement(
   warehouse: string,
   statement: string,
   params: Record<string, string> = {},
-  apiCall: ApiCall = databricksRequest
+  apiCall: ApiCall = databricksRequest,
+  options: { waitTimeout?: string; poll?: boolean } = {}
 ): Promise<string[][]> {
   const parameters = Object.entries(params).map(([name, value]) => ({ name, value, type: 'STRING' }));
   let r = (await apiCall('POST', '/api/2.0/sql/statements', undefined, {
     warehouse_id: warehouse,
     statement,
     parameters,
-    wait_timeout: '30s',
+    wait_timeout: options.waitTimeout ?? '30s',
   })) as Json;
   for (let i = 0; i < 20; i++) {
     const status = isObj(r.status) ? r.status : {};
@@ -164,6 +165,9 @@ export async function runSqlStatement(
       );
       if (code) (err as Error & { errorCode?: string }).errorCode = code;
       throw err;
+    }
+    if (options.poll === false) {
+      return [];
     }
     await new Promise((ok) => setTimeout(ok, 2000));
     r = (await apiCall('GET', `/api/2.0/sql/statements/${text(r.statement_id)}`)) as Json;

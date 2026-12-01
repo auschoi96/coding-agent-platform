@@ -78,6 +78,14 @@ import {
   streamAssistantChat,
   type ConfirmDraftResponse,
 } from '@/lib/assistant';
+import {
+  beginOptimisticDelete,
+  beginOptimisticUpsert,
+  reconcileSessions,
+  rollbackOptimisticDelete,
+  rollbackOptimisticUpsert,
+  type OptimisticUpsertSnapshot,
+} from '@/lib/assistant-optimistic';
 import type {
   AssistantMessage,
   AssistantSessionSummary,
@@ -505,16 +513,32 @@ export function AssistantDrawer({
   const [streamingSubagents, setStreamingSubagents] = useState<SubagentActivityItem[]>([]);
   const [streamingDrafts, setStreamingDrafts] = useState<PendingDraftProposal[]>([]);
   const [streamError, setStreamError] = useState<{ message: string; nextAction?: string | null } | null>(null);
+  const [sessionActionError, setSessionActionError] = useState<{
+    message: string;
+    nextAction?: string | null;
+  } | null>(null);
   const [draftStates, setDraftStates] = useState<Record<string, DraftCardState>>({});
 
   const abortRef = useRef<AbortController | null>(null);
   const scrollAnchorRef = useRef<HTMLDivElement | null>(null);
+  const pendingDeletesRef = useRef<Set<string>>(new Set());
+  const sessionsRef = useRef<AssistantSessionSummary[]>(sessions);
+  const sessionIdRef = useRef<string | null>(sessionId);
+  const sessionTitleRef = useRef<string>(sessionTitle);
+  const sessionUsageRef = useRef<AssistantUsageTotals>(sessionUsage);
+  const streamingRef = useRef<boolean>(streaming);
+
+  sessionsRef.current = sessions;
+  sessionIdRef.current = sessionId;
+  sessionTitleRef.current = sessionTitle;
+  sessionUsageRef.current = sessionUsage;
+  streamingRef.current = streaming;
 
   const refreshSessions = useCallback(async () => {
     setSessionsLoading(true);
     try {
       const data = await listAssistantSessions();
-      setSessions(data.sessions ?? []);
+      setSessions(reconcileSessions(data.sessions ?? [], pendingDeletesRef.current));
       setSessionsSetupNote(data.tableMissing ? (data.setupNote ?? null) : null);
     } catch {
       // Non-fatal: drawer still works even if session history query fails.
@@ -577,19 +601,58 @@ export function AssistantDrawer({
     }
   }, []);
 
+  const handleDeleteSession = useCallback(
+    async (targetSessionId: string) => {
+      const prevSessionId = sessionIdRef.current;
+      const prevSessionTitle = sessionTitleRef.current;
+      const prevMessages = messages;
+      const prevSessionUsage = sessionUsageRef.current;
+      const prevDraftStates = draftStates;
+
+      const {
+        sessions: nextSessionsSnapshot,
+        clearSelection,
+        snapshot,
+      } = beginOptimisticDelete(sessionsRef.current, targetSessionId, prevSessionId);
+      sessionsRef.current = nextSessionsSnapshot;
+
+      pendingDeletesRef.current.add(targetSessionId);
+      setSessionActionError(null);
+      setSessions((prev) => beginOptimisticDelete(prev, targetSessionId, prevSessionId).sessions);
+      if (clearSelection) {
+        startNewChat();
+      }
+
+      try {
+        await deleteAssistantSession(targetSessionId);
+      } catch (e) {
+        if (e instanceof AssistantApiError && e.status === 404) {
+          // Session is already gone on the server; keep optimistic deleted state.
+          return;
+        }
+        setSessions((prev) => rollbackOptimisticDelete(prev, snapshot));
+        if (snapshot.wasActive && sessionIdRef.current === null && !streamingRef.current) {
+          setSessionId(prevSessionId);
+          setSessionTitle(prevSessionTitle);
+          setMessages(prevMessages);
+          setSessionUsage(prevSessionUsage);
+          setDraftStates(prevDraftStates);
+        }
+        setSessionActionError({
+          message: e instanceof Error ? e.message : String(e),
+          nextAction: e instanceof AssistantApiError ? e.nextAction : null,
+        });
+      } finally {
+        pendingDeletesRef.current.delete(targetSessionId);
+      }
+    },
+    [draftStates, messages, startNewChat]
+  );
+
   const handleDeleteCurrentSession = useCallback(async () => {
     if (!sessionId) return;
-    try {
-      await deleteAssistantSession(sessionId);
-      startNewChat();
-      void refreshSessions();
-    } catch (e) {
-      setStreamError({
-        message: e instanceof Error ? e.message : String(e),
-        nextAction: e instanceof AssistantApiError ? e.nextAction : null,
-      });
-    }
-  }, [refreshSessions, sessionId, startNewChat]);
+    await handleDeleteSession(sessionId);
+  }, [handleDeleteSession, sessionId]);
 
   const sendMessage = useCallback(
     async (rawText: string) => {
@@ -611,6 +674,7 @@ export function AssistantDrawer({
 
       setInput('');
       setStreamError(null);
+      setSessionActionError(null);
       setMessages((prev) => [...prev, userMsg]);
       setStreaming(true);
       setStreamingText('');
@@ -621,10 +685,26 @@ export function AssistantDrawer({
       const ctrl = new AbortController();
       abortRef.current = ctrl;
 
+      const prevSessionId = sessionId;
+      const prevSessionTitle = sessionTitleRef.current;
       let receivedDone = false;
+      let upsertSnapshot: OptimisticUpsertSnapshot | null = null;
       let accText = '';
       const accTools: AssistantToolEvent[] = [];
       const accDrafts: PendingDraftProposal[] = [];
+
+      const rollbackTurnSession = () => {
+        if (receivedDone) return;
+        const snap = upsertSnapshot;
+        upsertSnapshot = null;
+        if (snap) {
+          setSessions((prev) => rollbackOptimisticUpsert(prev, snap));
+        }
+        if (!prevSessionId) {
+          setSessionId(null);
+          setSessionTitle(prevSessionTitle);
+        }
+      };
 
       try {
         await streamAssistantChat({
@@ -637,6 +717,20 @@ export function AssistantDrawer({
             if (evt.type === 'session') {
               setSessionId(evt.sessionId);
               setSessionTitle(evt.title);
+              const entry: AssistantSessionSummary = {
+                sessionId: evt.sessionId,
+                title: evt.title,
+                createdAt: evt.createdAt,
+                updatedAt: new Date().toISOString(),
+                expiresAt: evt.expiresAt,
+                usage: sessionUsageRef.current,
+              };
+              if (!upsertSnapshot) {
+                const res = beginOptimisticUpsert(sessionsRef.current, entry);
+                upsertSnapshot = res.snapshot;
+                sessionsRef.current = res.sessions;
+              }
+              setSessions((prev) => beginOptimisticUpsert(prev, entry).sessions);
             } else if (evt.type === 'delta') {
               accText += evt.text;
               setStreamingText(accText);
@@ -666,14 +760,31 @@ export function AssistantDrawer({
               setStreamingTools([]);
               setStreamingSubagents([]);
               setStreamingDrafts([]);
+              const existing = sessionsRef.current.find((s) => s.sessionId === evt.sessionId);
+              const entry: AssistantSessionSummary = {
+                sessionId: evt.sessionId,
+                title: existing?.title ?? sessionTitleRef.current,
+                createdAt: existing?.createdAt ?? evt.message.createdAt,
+                updatedAt: evt.message.createdAt,
+                expiresAt: existing?.expiresAt ?? new Date(Date.now() + 7 * 86400_000).toISOString(),
+                usage: addUsageTotals(sessionUsageRef.current, evt.usage),
+              };
+              if (!upsertSnapshot) {
+                const res = beginOptimisticUpsert(sessionsRef.current, entry);
+                upsertSnapshot = res.snapshot;
+                sessionsRef.current = res.sessions;
+              }
+              setSessions((prev) => beginOptimisticUpsert(prev, entry).sessions);
               void refreshSessions();
             } else if (evt.type === 'error') {
+              rollbackTurnSession();
               setStreamError({ message: evt.error, nextAction: evt.nextAction ?? null });
             }
           },
         });
       } catch (e) {
         if (!(e instanceof DOMException && e.name === 'AbortError')) {
+          rollbackTurnSession();
           setStreamError({
             message: e instanceof Error ? e.message : String(e),
             nextAction: e instanceof AssistantApiError ? e.nextAction : null,
@@ -824,6 +935,27 @@ export function AssistantDrawer({
             <div className="rounded border border-border/70 bg-muted/40 px-2.5 py-1.5 text-[11px] text-muted-foreground">
               {sessionsSetupNote}
             </div>
+          )}
+
+          {sessionActionError && (
+            <Alert variant="destructive" role="alert" className="py-2">
+              <AlertTitle className="text-xs font-semibold flex items-center justify-between gap-2">
+                <span>Could not update conversation</span>
+                <button
+                  type="button"
+                  className="text-[10px] font-normal underline opacity-80 hover:opacity-100"
+                  onClick={() => setSessionActionError(null)}
+                >
+                  Dismiss
+                </button>
+              </AlertTitle>
+              <AlertDescription className="text-[11px] space-y-1">
+                <p className="break-words">{sessionActionError.message}</p>
+                {sessionActionError.nextAction && (
+                  <p className="text-muted-foreground">Next step: {sessionActionError.nextAction}</p>
+                )}
+              </AlertDescription>
+            </Alert>
           )}
         </SheetHeader>
 
