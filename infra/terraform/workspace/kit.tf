@@ -32,7 +32,7 @@ locals {
   kit_bundles_src = { for b, m in try(merge(local.kit_top.bundles), {}) : b => try(merge(m), {}) }
   kit_tf_required = ["eval_job_deployers", "obs_readers", "model_service_users", "eval_readers", "trace_table"]
   kit_tf_optional = ["extra_model_services", "developer_owned_model_services", "trace_writers", "trace_row_filter_function", "trace_readers",
-  "trace_view_days", "sensitive_tool_pattern", "transcript_readers", "grant_policies", "admin_app_name", "secret_recorders",
+    "trace_view_days", "sensitive_tool_pattern", "transcript_readers", "grant_policies", "admin_app_name", "secret_recorders",
   "pilot_model_service_users", "beta_skill_users"]
   kit_tf_strings = ["trace_table", "trace_row_filter_function", "sensitive_tool_pattern", "admin_app_name"]
   kit_tf_lists = ["eval_job_deployers", "obs_readers", "model_service_users", "eval_readers", "extra_model_services",
