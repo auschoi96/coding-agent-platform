@@ -3253,7 +3253,9 @@ def test_draft_change_config_invisible_unicode_32_cases() -> None:
 
     fixture_path = Path(__file__).resolve().parent / "fixtures" / "config-invisible-unicode-cases.json"
     data = json.loads(fixture_path.read_text(encoding="utf-8"))
-    assert len(data["allowed"]) + len(data["refused"]) == 34
+    assert len(data["allowed"]) == 8
+    assert len(data["refused"]) == 31
+    assert len(data["allowed"]) + len(data["refused"]) == 39
     for case in data["allowed"]:
         assert dc_mod.find_forbidden_config_unicode(case["value"]) is None, case["id"]
     for case in data["refused"]:
@@ -3485,3 +3487,48 @@ def test_family_a_v5_c1_controls_validate_repo_env_warnings_and_new_only_system_
             inputs_volume=env_dirs["inputs_volume"],
             changes_volume=env_dirs["changes_volume"],
         )
+
+    # Promoting an ALREADY-OFFERED system.ai.* in Claude's model_services to Claude's default_models is allowed!
+    res_promote = draft_change.draft_change(
+        action="edit_coding_agent_config",
+        env=ENV,
+        change_id="promote-existing-sysai-default",
+        base_release=env_dirs["base_release"],
+        installed_digest=env_dirs["installed_digest"],
+        edits_json=json.dumps({
+            "ops": [{
+                "op": "set_harness_models",
+                "agent": "CODING_AGENT_CLAUDE_CODE",
+                "model_services": ["test_cat.cap_gateway.coding_default", "system.ai.databricks-claude-sonnet-5-5"],
+                "default_models": {"default_model": "system.ai.databricks-claude-sonnet-5-5"},
+            }]
+        }),
+        releases_volume=env_dirs["releases_volume"],
+        inputs_volume=env_dirs["inputs_volume"],
+        changes_volume=env_dirs["changes_volume"],
+    )
+    assert res_promote["ok"] is True
+
+
+def test_sanitize_audit_text_parity_39_cases() -> None:
+    from cap_harbor import draft_change as dc_mod
+
+    fixture_path = Path(__file__).resolve().parent / "fixtures" / "config-invisible-unicode-cases.json"
+    data = json.loads(fixture_path.read_text(encoding="utf-8"))
+    assert len(data["allowed"]) + len(data["refused"]) == 39
+
+    for case in data["allowed"]:
+        assert dc_mod._sanitize_audit_text(case["value"], "note") == case["value"].strip(), case["id"]
+
+    ws_cases = {"c0_tab", "c0_lf", "c0_cr"}
+    for case in data["refused"]:
+        got = dc_mod._sanitize_audit_text(case["value"], "note")
+        assert dc_mod.find_forbidden_config_unicode(got) is None, case["id"]
+        if case["id"] in ws_cases:
+            assert got == "a b", case["id"]
+        elif case["id"] == "cf_zwnj":
+            assert got == "میخواهم", case["id"]
+        elif case["id"] == "cf_bom":
+            assert got == "abc", case["id"]
+        else:
+            assert got == "ab", case["id"]

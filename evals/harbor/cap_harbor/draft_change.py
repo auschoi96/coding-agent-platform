@@ -1511,6 +1511,7 @@ def _refuse_direct_system_ai_models(cfg: dict[str, Any], old_cfg: dict[str, Any]
                     isinstance(dv, str)
                     and dv.strip().startswith("system.ai.")
                     and (f"agent:{agent}:default_models:{dk}", dv.strip()) not in existing
+                    and (f"agent:{agent}:model_services", dv.strip()) not in existing
                 ):
                     raise ValueError(
                         f"{agent} default_models.{dk} ({dv!r}) uses a direct system.ai.* model, "

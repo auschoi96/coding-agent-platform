@@ -1,5 +1,5 @@
 {
-  "description": "Shared 34-case config-value invisible/control Unicode parity fixture for Python 3.10+ (coding_agent_config.py, draft_change.py) and TypeScript (input-edits.ts). Includes C0, DEL, full C1 (Cc U+0080-U+009F incl. U+009B CSI), LS/PS, Cf, Co, and Tag chars. Every code point is assigned before Unicode 13.0.",
+  "description": "Shared 39-case config-value invisible/control Unicode parity fixture for Python 3.10+ (coding_agent_config.py, draft_change.py) and TypeScript (input-edits.ts). Includes C0, DEL, full C1 (Cc U+0080-U+009F incl. U+009B CSI, U+009F APC), LS/PS, Cf, Co (incl. U+F0000), Tag chars, and Default_Ignorable allowed cases (U+FE0F VS16, U+3164 Hangul Filler). Every code point is assigned before Unicode 13.0.",
   "allowed": [
     {
       "id": "plain_ascii",
@@ -30,6 +30,16 @@
       "id": "emoji_plain",
       "value": "rocket 🚀 check ✅",
       "description": "Plain emoji without ZWJ/VS16"
+    },
+    {
+      "id": "di_vs16",
+      "value": "check ✅\ufe0f",
+      "description": "U+FE0F Variation Selector-16 (Default_Ignorable Mn — allowed in config, escaped on cards)"
+    },
+    {
+      "id": "di_hangul_filler",
+      "value": "a\u3164b",
+      "description": "U+3164 Hangul Filler (Default_Ignorable Lo — allowed in config, escaped on cards)"
     }
   ],
   "refused": [
@@ -200,6 +210,24 @@
       "value": "a󠁁b",
       "codepoint": "U+E0041",
       "description": "Tag Latin Capital Letter A"
+    },
+    {
+      "id": "c1_apc",
+      "value": "a\u009fb",
+      "codepoint": "U+009F",
+      "description": "C1 APC (Cc)"
+    },
+    {
+      "id": "co_pua_supp",
+      "value": "a\udb80\udc00b",
+      "codepoint": "U+F0000",
+      "description": "Supplementary Private Use Area-A (Co, Unicode 2.0)"
+    },
+    {
+      "id": "tag_spelled_word",
+      "value": "a\udb40\udc41\udb40\udc42b",
+      "codepoint": "U+E0041",
+      "description": "Tag-spelled string (U+E0041 U+E0042)"
     }
   ]
 }
