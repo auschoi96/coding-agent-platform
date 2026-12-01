@@ -40,6 +40,9 @@ import {
 } from 'lucide-react';
 import { Failed, Loading, ThemeToggle } from '@/components/ui';
 import { AssistantDrawer } from '@/components/AssistantDrawer';
+import { CAP_OPEN_ASSISTANT_EVENT } from '@/components/GettingStartedCard';
+import { GuidedTour } from '@/components/GuidedTour';
+import { HelpMenu } from '@/components/HelpMenu';
 import { KitProvider } from '@/components/KitProvider';
 import { shouldToggleAssistantShortcut } from '@/lib/assistant';
 import { useKit } from '@/lib/kit';
@@ -102,6 +105,7 @@ function Layout() {
   const { pathname } = useLocation();
   const crumb = crumbFor(pathname);
   const [assistantOpen, setAssistantOpen] = useState(false);
+  const [tourActive, setTourActive] = useState(false);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -111,8 +115,13 @@ function Layout() {
         setAssistantOpen((prev) => !prev);
       }
     };
+    const onOpenAssistant = () => setAssistantOpen(true);
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener(CAP_OPEN_ASSISTANT_EVENT, onOpenAssistant);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener(CAP_OPEN_ASSISTANT_EVENT, onOpenAssistant);
+    };
   }, []);
 
   const signedInNote = `${
@@ -231,11 +240,13 @@ function Layout() {
                 className="h-8 gap-1.5 px-2.5 text-xs"
                 onClick={() => setAssistantOpen(true)}
                 aria-label="Open Kit Assistant"
+                data-tour="assistant"
               >
                 <Sparkles className="size-3.5 text-primary" />
                 <span className="hidden sm:inline">Ask Assistant</span>
                 <Kbd className="hidden md:inline-flex text-[10px]">⌘K</Kbd>
               </Button>
+              <HelpMenu />
               <ThemeToggle />
             </div>
           </header>
@@ -243,7 +254,8 @@ function Layout() {
           <main className="flex-1 px-4 py-5 md:px-6 md:py-6 w-full max-w-[1600px] mx-auto">
             <Outlet />
           </main>
-          <AssistantDrawer open={assistantOpen} onOpenChange={setAssistantOpen} />
+          <AssistantDrawer open={assistantOpen} onOpenChange={setAssistantOpen} nonModal={tourActive} />
+          <GuidedTour onOpenAssistant={setAssistantOpen} onTourActiveChange={setTourActive} />
         </SidebarInset>
       </SidebarProvider>
     </TooltipProvider>

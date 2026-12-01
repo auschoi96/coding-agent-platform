@@ -16,6 +16,7 @@ import { useCatalogParams, useJson } from '@/lib/kit';
 import { useSwrAnalyticsQuery } from '@/lib/swr-query';
 import type { ConfigView, ServicesResponse, ServiceView } from '@/lib/types';
 import { agentLabel, count, money, ratio, shortModel, utc } from '@/lib/format';
+import { PAGE_PLAIN_COPY } from '../../../shared/tour-content';
 
 // Which harness can call a service, from the API routes it serves (Claude Code: Anthropic Messages; Codex: the Codex Responses route).
 const harnesses = (s: ServiceView) =>
@@ -39,7 +40,7 @@ function PublishedLists({ onOpenQuickEdit }: { onOpenQuickEdit: (init: QuickEdit
       ) : loading ? (
         <Loading />
       ) : !data ? (
-        <Nothing title="No coding-agent config is published." />
+        <Nothing title={PAGE_PLAIN_COPY.models.emptyState} />
       ) : (
         <div className="space-y-3">
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -126,12 +127,10 @@ function Services({ onOpenQuickEdit }: { onOpenQuickEdit: (init: QuickEditInitia
   const listedBy = (name: string) =>
     (config.data?.agents ?? []).filter((a) => a.models.includes(name)).map((a) => agentLabel(a.agent));
   const who = (p: string) => data?.principals[p] ?? p;
-  const setupHint =
-    "The app's service principal reads these with read-only grants that Terraform adds once admin_app_name names this app (docs/quickstart.md).";
   return (
     <Panel
       title="The kit's model services and who may call them"
-      description="Routing, rate limits and who can call each service in cap_gateway: EXECUTE or ALL_PRIVILEGES, on the service or inherited, plus its owner"
+      description={PAGE_PLAIN_COPY.models.servicesSubtitle}
       source="Unity Catalog model-services and effective-permissions APIs, as the app's service principal (read-only grants)"
       action={
         <Button
@@ -150,8 +149,8 @@ function Services({ onOpenQuickEdit }: { onOpenQuickEdit: (init: QuickEditInitia
         data={data?.services}
         loading={loading}
         error={error}
-        empty="The app's service principal sees no kit model services."
-        hint={setupHint}
+        empty={PAGE_PLAIN_COPY.models.servicesEmptyState}
+        hint={PAGE_PLAIN_COPY.models.servicesErrorHint}
       >
         {(rows) => (
           <Table>
@@ -253,7 +252,7 @@ function Usage() {
         loading={loading}
         warming={warming}
         error={error}
-        empty="No model service was called in the last 7 days."
+        empty={PAGE_PLAIN_COPY.models.usageEmptyState}
       >
         {(rows) => (
           <Table>
@@ -314,10 +313,9 @@ export function ModelsPage() {
   const [quickEdit, setQuickEdit] = useState<QuickEditInitialState | null>(null);
   return (
     <div className="space-y-5">
-      <PageHeader
-        title="Models & access"
-        description="Published harness model pickers, Unity Catalog model services, effective callers, and 7-day usage."
-      />
+      <div data-tour="models">
+        <PageHeader title={PAGE_PLAIN_COPY.models.title} description={PAGE_PLAIN_COPY.models.subtitle} />
+      </div>
       <PublishedLists onOpenQuickEdit={setQuickEdit} />
       <Services onOpenQuickEdit={setQuickEdit} />
       <Usage />

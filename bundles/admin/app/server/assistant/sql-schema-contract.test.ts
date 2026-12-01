@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 import type { PendingDraftProposal } from '../../shared/assistant-types';
 import { loadPricesAsUser } from '../benchmarks';
+import { computeGettingStartedObo } from '../getting-started';
 import { readInstalledInputsObo } from '../input-edits';
 import { deleteSession, getSession, listSessions, saveSession, type AssistantSqlRunner } from './sessions';
 import {
@@ -943,24 +944,60 @@ describe('Assistant SQL & Volume Schema Contract (parsed live from Terraform, bu
       includeCodingAgentConfig: true,
     });
 
-    // 4. Static coverage check: confirm every IDENTIFIER(:tbl) query in tools.ts and sessions.ts was actually captured,
-    //    and confirm routes.ts executes zero direct SQL statements outside its delegated helpers.
+    // 3c. Capture every SQL query and volume path from server/getting-started.ts (M2 Getting Started checklist).
+    currentSource = 'getting-started.ts:computeGettingStartedObo';
+    await computeGettingStartedObo({
+      catalog: TEST_CATALOG,
+      target: 'prod',
+      kitFolder: '/Workspace/Users/admin/kit',
+      apiCall: () =>
+        Promise.resolve({
+          content: Buffer.from(
+            JSON.stringify({ release: 'a'.repeat(64), status: 'finished', inputs_digest: 'b'.repeat(64) }),
+            'utf8'
+          ).toString('base64'),
+        }),
+      runSql: (statement, params) => {
+        captured.push({ source: currentSource, statement, params });
+        if (statement.includes('kit.yaml')) {
+          return Promise.resolve([
+            ['catalog: "contract_cat"\nterraform:\n  model_service_users: ["alice@example.com"]\n'],
+          ]);
+        }
+        if (statement.includes('accepted.yaml')) {
+          // Return empty list so computeGettingStartedObo also exercises the harbor_gate_results fallback query.
+          return Promise.resolve([['[]\n']]);
+        }
+        return Promise.resolve([['0']]);
+      },
+    });
+
+    // 4. Static coverage check: confirm every IDENTIFIER(:tbl) query in tools.ts, sessions.ts, and getting-started.ts
+    //    was actually captured, and confirm routes.ts executes zero direct SQL statements outside its delegated helpers.
     const toolsSrc = fs.readFileSync(path.join(THIS_DIR, 'tools.ts'), 'utf8');
     const sessionsSrc = fs.readFileSync(path.join(THIS_DIR, 'sessions.ts'), 'utf8');
     const routesSrc = fs.readFileSync(path.join(THIS_DIR, 'routes.ts'), 'utf8');
+    const gettingStartedSrc = fs.readFileSync(path.join(THIS_DIR, '../getting-started.ts'), 'utf8');
 
     const expectedToolTblQueries = (toolsSrc.match(/IDENTIFIER\(:tbl\)/g) ?? []).length;
     const expectedSessionTblQueries = (sessionsSrc.match(/IDENTIFIER\(:tbl\)/g) ?? []).length;
+    const expectedGettingStartedTblQueries = (gettingStartedSrc.match(/IDENTIFIER\(:tbl\)/g) ?? []).length;
     const capturedToolTblQueries = captured.filter(
       (q) => q.source.startsWith('tools.ts:') && q.statement.includes('IDENTIFIER(:tbl)')
     ).length;
     const capturedSessionTblQueries = captured.filter(
       (q) => q.source.startsWith('sessions.ts:') && q.statement.includes('IDENTIFIER(:tbl)')
     ).length;
+    const capturedGettingStartedTblQueries = captured.filter(
+      (q) => q.source.startsWith('getting-started.ts:') && q.statement.includes('IDENTIFIER(:tbl)')
+    ).length;
 
     expect(expectedToolTblQueries).toBeGreaterThanOrEqual(11);
     expect(capturedToolTblQueries).toBeGreaterThanOrEqual(expectedToolTblQueries);
     expect(capturedSessionTblQueries).toBe(expectedSessionTblQueries);
+    expect(expectedGettingStartedTblQueries).toBe(5);
+    expect(capturedGettingStartedTblQueries).toBe(expectedGettingStartedTblQueries);
+    expect(gettingStartedSrc.replace(/\/\/.*$/gm, '')).not.toContain('agent_sessions');
     expect(routesSrc.match(/IDENTIFIER\(:tbl\)/g) ?? []).toHaveLength(0);
 
     // 5. Validate every captured query's table/view columns against Terraform and every volume path against volumes.yml/bootstrap.py.

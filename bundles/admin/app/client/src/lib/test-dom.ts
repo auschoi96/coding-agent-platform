@@ -56,6 +56,7 @@ interface MiniDocument {
   removeEventListener: EventTarget['removeEventListener'];
   dispatchEvent: EventTarget['dispatchEvent'];
   createElement(tag: string): MiniElement;
+  createElementNS(namespaceURI: string, tag: string): MiniElement;
   createTextNode(text: string): MiniNode;
   createComment(text: string): MiniNode;
   createDocumentFragment(): MiniContainer;
@@ -163,6 +164,11 @@ export function installTestDom(): {
     dispatchEvent: docTarget.dispatchEvent.bind(docTarget),
     createElement(tag: string) {
       return new MiniElement(tag, doc);
+    },
+    createElementNS(namespaceURI: string, tag: string) {
+      const el = new MiniElement(tag, doc);
+      el.namespaceURI = namespaceURI;
+      return el;
     },
     createTextNode(text: string) {
       return { nodeType: 3, nodeValue: String(text), data: String(text), ownerDocument: doc, parentNode: null };
