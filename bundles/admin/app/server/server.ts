@@ -18,6 +18,7 @@ import { registerWorkspaceStatus } from './install-record';
 import { registerBenchmarks } from './benchmarks';
 import { registerDraftRoutes } from './draft';
 import { registerViewerReadiness } from './viewer-readiness';
+import { registerWarmup } from './warmup';
 import { DraftConfirmStore } from './assistant/draft-confirm';
 import { registerAssistantRoutes } from './assistant/routes';
 import { registerGettingStarted } from './getting-started';
@@ -121,6 +122,7 @@ createApp({
       registerViewerReadiness(app, asUser, { ...env, warehouse }, { spApiCall: (_m, path, query) => get(path, query) }); // Ext 3: read-only viewer readiness check
       registerAssistantRoutes(app, asUser, { ...env, warehouse }, { draftConfirmStore, spGet: get }); // M17 Phase 2: In-App Kit Assistant
       registerGettingStarted(app, asUser, { ...env, warehouse }); // M2: First-Time Experience checklist
+      registerWarmup(app, asUser, { warehouse }); // II-3: lightweight SELECT 1 warehouse warm-up on app open
     });
   },
 }).catch(console.error);

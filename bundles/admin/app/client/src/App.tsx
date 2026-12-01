@@ -46,6 +46,7 @@ import { HelpMenu } from '@/components/HelpMenu';
 import { KitProvider } from '@/components/KitProvider';
 import { shouldToggleAssistantShortcut } from '@/lib/assistant';
 import { useKit } from '@/lib/kit';
+import { useWarehouseWarmup } from '@/lib/warmup';
 import { OverviewPage } from './pages/Overview';
 import { EvalsPage } from './pages/Evals';
 import { DeploymentsPage } from './pages/Deployments';
@@ -102,6 +103,7 @@ function crumbFor(pathname: string): { group: string; page: string; detail?: str
 
 function Layout() {
   const kit = useKit();
+  useWarehouseWarmup(kit.catalog);
   const { pathname } = useLocation();
   const crumb = crumbFor(pathname);
   const [assistantOpen, setAssistantOpen] = useState(false);
