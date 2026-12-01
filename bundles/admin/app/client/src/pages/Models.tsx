@@ -11,6 +11,7 @@ import {
 } from '@databricks/appkit-ui/react';
 import { Code2, Cpu, Pencil, Plus, Power, Settings2, ShieldAlert, Terminal, Users } from 'lucide-react';
 import { QuickEditDraftDialog, type QuickEditInitialState } from '@/components/QuickEditDraftDialog';
+import { SkillsUploadCard } from '@/components/SkillsUploadCard';
 import { DataState, Failed, Loading, Nothing, PageHeader, Panel } from '@/components/ui';
 import { useCatalogParams, useJson } from '@/lib/kit';
 import { useSwrAnalyticsQuery } from '@/lib/swr-query';
@@ -149,10 +150,27 @@ function PublishedLists({ onOpenQuickEdit }: { onOpenQuickEdit: (init: QuickEdit
               );
             })}
           </div>
-          <div className="rounded-md border border-border/60 bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
-            MCP servers: <span className="font-mono">{data.mcpServers.join(', ') || 'none'}</span> · Skills:{' '}
-            <span className="font-mono">{data.skills.join(', ') || 'none'}</span>
-            {data.otherFields.length > 0 && ` · Also set: ${data.otherFields.join(', ')}`}
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/60 bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
+            <div>
+              MCP servers: <span className="font-mono">{data.mcpServers.join(', ') || 'none'}</span> · Skills:{' '}
+              <span className="font-mono">{data.skills.join(', ') || 'none'}</span>
+              {data.otherFields.length > 0 && ` · Also set: ${data.otherFields.join(', ')}`}
+            </div>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-6 px-2 text-[11px]"
+              onClick={() =>
+                onOpenQuickEdit({
+                  kind: 'set_enabled_skills',
+                  enabledSkills: data.skills,
+                })
+              }
+            >
+              <Pencil className="size-3 mr-1" />
+              Edit skills
+            </Button>
           </div>
         </div>
       )}
@@ -356,6 +374,7 @@ export function ModelsPage() {
         <PageHeader title={PAGE_PLAIN_COPY.models.title} description={PAGE_PLAIN_COPY.models.subtitle} />
       </div>
       <PublishedLists onOpenQuickEdit={setQuickEdit} />
+      <SkillsUploadCard onOpenManageSkills={() => setQuickEdit({ kind: 'set_enabled_skills' })} />
       <Services onOpenQuickEdit={setQuickEdit} />
       <Usage />
       <QuickEditDraftDialog

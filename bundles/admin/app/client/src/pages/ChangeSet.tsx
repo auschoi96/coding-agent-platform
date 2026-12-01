@@ -239,6 +239,7 @@ export function renderWithVisibleUnicode(raw: string): ReactNode {
 export function ChangeSetPage() {
   const id = useParams().id ?? '';
   const [n, setN] = useState(0);
+  const [copiedDigest, setCopiedDigest] = useState(false);
   const { data, loading, error, nextAction } = useJson<ChangeDetail>(
     `/api/cc/change-sets/${encodeURIComponent(id)}?n=${n}`
   );
@@ -373,6 +374,30 @@ export function ChangeSetPage() {
             <div className="space-y-2 text-sm">
               <div className="font-mono text-xs text-muted-foreground">
                 inputs {short(change.base.inputs)} → {short(change.tree.inputs)}, release {short(change.tree.release)}
+              </div>
+              <div className="flex flex-wrap items-center gap-2 rounded border bg-muted/30 px-2.5 py-1.5 text-xs">
+                <span className="text-muted-foreground">
+                  {change.status === 'applied' ? 'Applied inputs digest:' : 'Target inputs digest:'}
+                </span>
+                <code data-testid="full-inputs-digest" className="font-mono break-all select-all">
+                  {change.tree.inputs}
+                </code>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-6 px-2 text-[11px]"
+                  onClick={() => {
+                    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+                      void navigator.clipboard.writeText(change.tree.inputs).then(() => {
+                        setCopiedDigest(true);
+                        setTimeout(() => setCopiedDigest(false), 1500);
+                      });
+                    }
+                  }}
+                >
+                  {copiedDigest ? 'Copied' : 'Copy full digest'}
+                </Button>
               </div>
               {plan?.flags.length ? (
                 <ul className="list-disc pl-5 space-y-1">

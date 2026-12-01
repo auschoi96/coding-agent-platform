@@ -23,6 +23,7 @@ import {
 } from '@databricks/appkit-ui/react';
 import { AlertTriangle, ArrowLeft, CheckCircle2, FilePlus2, ShieldAlert } from 'lucide-react';
 import { DraftRunWatch } from '@/components/DraftRunWatch';
+import { SkillProposalDetails } from '@/components/SkillProposalDetails';
 import { Failed, Loading } from '@/components/ui';
 import { escapeInvisibleChars, formatDiffValue, KIT_YAML_COMMENTS_DROP_NOTICE } from '@/lib/assistant';
 import { buildQuickConfirmPayload, buildQuickPreviewPayload, type QuickEditKind } from '@/lib/quick-edit-payloads';
@@ -47,6 +48,7 @@ export interface QuickEditInitialState {
   mcpFqn?: string;
   settingKey?: string;
   systemAiModel?: string;
+  enabledSkills?: string[];
 }
 
 interface McpServiceOption {
@@ -101,7 +103,9 @@ function defaultChangeId(kind: QuickEditKind): string {
                   ? 'kill-mcp'
                   : kind === 'offer_system_ai_model'
                     ? 'offer-sysai'
-                    : 'harness-models';
+                    : kind === 'set_enabled_skills'
+                      ? 'enabled-skills'
+                      : 'harness-models';
   const now = new Date();
   const pad = (n: number) => String(n).padStart(2, '0');
   const stamp = `${now.getUTCFullYear()}${pad(now.getUTCMonth() + 1)}${pad(now.getUTCDate())}-${pad(now.getUTCHours())}${pad(now.getUTCMinutes())}${pad(now.getUTCSeconds())}`;
@@ -128,6 +132,8 @@ function dialogTitleForKind(kind: QuickEditKind): string {
       return 'Add MCP server';
     case 'remove_mcp_server':
       return 'Kill MCP server';
+    case 'set_enabled_skills':
+      return 'Edit enabled skills';
   }
 }
 
@@ -192,6 +198,7 @@ export function QuickEditDraftDialog({
   const [systemAiModel, setSystemAiModel] = useState(initial?.systemAiModel ?? '');
   const [formRiskAck, setFormRiskAck] = useState(false);
   const [confirmRiskAck, setConfirmRiskAck] = useState(false);
+  const [enabledSkillsText, setEnabledSkillsText] = useState((initial?.enabledSkills ?? []).join('\n'));
 
   const [context, setContext] = useState<QuickEditContext | null>(null);
   const [contextLoading, setContextLoading] = useState(false);
@@ -233,6 +240,7 @@ export function QuickEditDraftDialog({
     setSystemAiModel(initial.systemAiModel ?? '');
     setFormRiskAck(false);
     setConfirmRiskAck(false);
+    setEnabledSkillsText((initial.enabledSkills ?? []).join('\n'));
     setProposal(initialProposal ?? null);
     setConfirmed(null);
     setError(null);
@@ -349,6 +357,7 @@ export function QuickEditDraftDialog({
         mcpFqn,
         systemAiModel,
         acknowledgedRisks: formRiskAck,
+        enabledSkillsText,
       });
 
       const res = await fetch('/api/cc/draft/quick-preview', {
@@ -576,6 +585,7 @@ export function QuickEditDraftDialog({
                 <span>{OFFER_SYSTEM_AI_ACK_LABEL}</span>
               </label>
             )}
+            <SkillProposalDetails proposal={proposal} />
 
             {error && <Failed error={error.message} nextAction={error.nextAction} />}
 
@@ -1014,6 +1024,27 @@ export function QuickEditDraftDialog({
                   />
                   <span>{OFFER_SYSTEM_AI_ACK_LABEL}</span>
                 </label>
+              </div>
+            )}
+
+            {kind === 'set_enabled_skills' && (
+              <div className="space-y-1.5">
+                <Label htmlFor="quick-enabled-skills">
+                  Enabled Unity Catalog skills (one <code>&lt;catalog&gt;.&lt;schema&gt;.&lt;name&gt;-v&lt;N&gt;</code>{' '}
+                  per line)
+                </Label>
+                <Textarea
+                  id="quick-enabled-skills"
+                  value={enabledSkillsText}
+                  onChange={(e) => setEnabledSkillsText(e.target.value)}
+                  placeholder="catalog.cap_skills_stable.release-notes-v2"
+                  rows={4}
+                  className="font-mono text-xs"
+                />
+                <p className="text-[11px] text-muted-foreground">
+                  Schemas allowed: <code>cap_skills_stable</code> or <code>cap_skills_beta</code>. Publishing a skill to
+                  Unity Catalog remains a separate terminal step.
+                </p>
               </div>
             )}
 

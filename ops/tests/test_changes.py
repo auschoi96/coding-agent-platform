@@ -1077,3 +1077,43 @@ def test_stdlib_profile_gate_fallback_unquotes_quoted_yaml_keys_and_refuses_bad_
     # Escaped JSON double-quoted key works; mismatched or unclosed quotes are refused cleanly.
     assert changes._parse_profile_gate_fields(b'"m\\u0061rgin": 0.1\n', load_yaml=None) == {"margin": 0.1}
     assert changes._parse_profile_gate_fields(b'"margin: 0.1\n\'kind": "regression"\n', load_yaml=None) == {}
+
+
+def test_unicode_15_1_pinned_table_parity_across_all_four_copies(changes):
+    """Step 9 fold-in (2026-12-01 21:59Z): all 4 copies of the pinned Unicode 15.1
+    (Cf ∪ Default_Ignorable_Code_Point) range table stay byte-for-byte identical with 25 intervals:
+    1. ops/cap_kit_ops/changes.py
+    2. ops/cap_kit_ops/coding_agent_config.py
+    3. evals/harbor/cap_harbor/plain_yaml.py
+    4. bundles/admin/app/shared/change-types.ts
+    """
+    import importlib.util
+
+    def load_py_ranges(rel_path: str) -> tuple[tuple[int, int], ...]:
+        path = REPO / rel_path
+        spec = importlib.util.spec_from_file_location(f"_parity_{path.stem}", path)
+        assert spec is not None and spec.loader is not None, rel_path
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return tuple(mod.UNICODE_15_1_CF_OR_DEFAULT_IGNORABLE_RANGES)
+
+    changes_ranges = tuple(changes.UNICODE_15_1_CF_OR_DEFAULT_IGNORABLE_RANGES)
+    cac_ranges = load_py_ranges("ops/cap_kit_ops/coding_agent_config.py")
+    plain_yaml_ranges = load_py_ranges("evals/harbor/cap_harbor/plain_yaml.py")
+
+    ts_text = (REPO / "bundles/admin/app/shared/change-types.ts").read_text(encoding="utf-8")
+    m = re.search(
+        r"export const UNICODE_15_1_CF_OR_DEFAULT_IGNORABLE_RANGES\b.*?=\s*\[(.*?)\];",
+        ts_text,
+        re.S,
+    )
+    assert m is not None, "UNICODE_15_1_CF_OR_DEFAULT_IGNORABLE_RANGES block missing from change-types.ts"
+    ts_ranges = tuple(
+        (int(lo, 16), int(hi, 16))
+        for lo, hi in re.findall(r"\[\s*0x([0-9a-fA-F]+)\s*,\s*0x([0-9a-fA-F]+)\s*\]", m.group(1))
+    )
+
+    assert len(changes_ranges) == 25
+    assert cac_ranges == changes_ranges
+    assert plain_yaml_ranges == changes_ranges
+    assert ts_ranges == changes_ranges

@@ -23,6 +23,7 @@ import { DraftConfirmStore } from './assistant/draft-confirm';
 import { registerAssistantRoutes } from './assistant/routes';
 import { registerGettingStarted } from './getting-started';
 import { registerActionRoutes } from './actions/routes';
+import { MAX_STAGE_JSON_BODY, StagedSkillStore, registerSkillStagingRoutes } from './skills-staging';
 
 const env = kitEnv();
 
@@ -89,7 +90,7 @@ async function kitServices(): Promise<ServicesResponse> {
 }
 
 createApp({
-  plugins: [server(), analytics()],
+  plugins: [server({ bodyLimit: MAX_STAGE_JSON_BODY }), analytics()],
   disableInternalTelemetry: true,
   onPluginsReady(appkit) {
     const asUser = <T>(req: Request, fn: () => Promise<T>) => appkit.asUser(req).run(() => fn());
@@ -116,12 +117,14 @@ createApp({
       app.get('/api/cc/model-services', (_req, res) => send(res, kitServices));
       const warehouse = process.env.DATABRICKS_WAREHOUSE_ID ?? '';
       const draftConfirmStore = new DraftConfirmStore();
+      const stagedSkillStore = new StagedSkillStore();
       registerChanges(app, asUser, { ...env, warehouse }); // M7: plan, approve, apply
       registerWorkspaceStatus(app, asUser, { ...env, warehouse }, { spApiCall: (_m, path, query) => get(path, query) }); // Clean Room 4a: workspace-mode deploy visibility
       registerBenchmarks(app, asUser, { ...env, warehouse }); // S6b: benchmark wizard
-      registerDraftRoutes(app, asUser, { ...env, warehouse }, { draftConfirmStore }); // Option A + L1c: cap-draft-change
+      registerSkillStagingRoutes(app, asUser, { ...env, warehouse }, { stagedSkillStore }); // Family C: OBO skill overlay staging
+      registerDraftRoutes(app, asUser, { ...env, warehouse }, { draftConfirmStore, stagedSkillStore }); // Option A + L1c: cap-draft-change
       registerViewerReadiness(app, asUser, { ...env, warehouse }, { spApiCall: (_m, path, query) => get(path, query) }); // Ext 3: read-only viewer readiness check
-      registerAssistantRoutes(app, asUser, { ...env, warehouse }, { draftConfirmStore, spGet: get }); // M17 Phase 2: In-App Kit Assistant
+      registerAssistantRoutes(app, asUser, { ...env, warehouse }, { draftConfirmStore, stagedSkillStore, spGet: get }); // M17 Phase 2: In-App Kit Assistant
       registerGettingStarted(app, asUser, { ...env, warehouse }); // M2: First-Time Experience checklist
       registerWarmup(app, asUser, { warehouse }); // II-3: lightweight SELECT 1 warehouse warm-up on app open
       registerActionRoutes(app, asUser, { ...env, warehouse }); // Release L: Closed App Actions Broker

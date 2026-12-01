@@ -1,0 +1,154 @@
+{
+  "allowed": [
+    {
+      "id": "persian_zwnj",
+      "description": "Persian word with ZWNJ (U+200C)",
+      "text": "---\nname: persian-skill\ndescription: \"Persian ZWNJ support\"\n---\n\n# راهنما\n\nمی‌خواهم این مهارت را آزمایش کنم.\n",
+      "expected_cf": [
+        "U+200C"
+      ]
+    },
+    {
+      "id": "compound_emoji_zwj",
+      "description": "Compound emoji with ZWJ (U+200D)",
+      "text": "---\nname: emoji-skill\ndescription: \"Compound emoji ZWJ support\"\n---\n\n# Team\n\nBuilt for 👩‍💻 engineers.\n",
+      "expected_cf": [
+        "U+200D"
+      ]
+    },
+    {
+      "id": "other_allowed_cf",
+      "description": "Allowed Cf characters: ZWSP (U+200B), LRM (U+200E), RLM (U+200F), WJ (U+2060), SHY (U+00AD)",
+      "text": "---\nname: cf-allowed\ndescription: \"Allowed Cf formatting characters\"\n---\n\n# Formatting\n\nline1​word‎ltr‏rtl⁠join­hyphen\n",
+      "expected_cf": [
+        "U+200B",
+        "U+200E",
+        "U+200F",
+        "U+2060",
+        "U+00AD"
+      ]
+    },
+    {
+      "id": "single_vs16_heart",
+      "description": "Single VS16 (U+FE0F) in heart emoji",
+      "text": "---\nname: vs16-emoji\ndescription: \"Single VS16 emoji\"\n---\n\n# Emoji\n\nBuilt with ❤️ for teams.\n",
+      "expected_cf": [
+        "U+FE0F"
+      ]
+    },
+    {
+      "id": "cgj_u034f",
+      "description": "Combining Grapheme Joiner CGJ (U+034F)",
+      "text": "---\nname: cgj-skill\ndescription: \"CGJ default ignorable\"\n---\n\n# Text\n\na͏b\n",
+      "expected_cf": [
+        "U+034F"
+      ]
+    },
+    {
+      "id": "hangul_filler_u3164",
+      "description": "Hangul Filler (U+3164)",
+      "text": "---\nname: hangul-filler\ndescription: \"Hangul filler default ignorable\"\n---\n\n# Hangul\n\nㅤtext\n",
+      "expected_cf": [
+        "U+3164"
+      ]
+    },
+    {
+      "id": "interlinear_anchor_fff9",
+      "description": "Interlinear annotation anchor U+FFF9 (Cf, not Default_Ignorable; allowed in skill text, escaped on card)",
+      "text": "---\nname: annotation-skill\ndescription: \"Interlinear anchor\"\n---\n\nRuby￹text\n"
+    }
+  ],
+  "refused": [
+    {
+      "id": "unicode_tag_char",
+      "description": "Unicode Tag character U+E0041 on line 7",
+      "text": "---\nname: bad-tag\ndescription: \"Tag char\"\n---\n\n# Header\nHidden󠁁tag\n",
+      "expected_codepoint": "U+E0041",
+      "expected_line": 7
+    },
+    {
+      "id": "bidi_override_rlo",
+      "description": "Bidi override RLO U+202E on line 6",
+      "text": "---\nname: bad-bidi-rlo\ndescription: \"Bidi RLO\"\n---\n\n# Header ‮evil\n",
+      "expected_codepoint": "U+202E",
+      "expected_line": 6
+    },
+    {
+      "id": "bidi_isolate_lri",
+      "description": "Bidi isolate LRI U+2066 on line 7",
+      "text": "---\nname: bad-bidi-lri\ndescription: \"Bidi LRI\"\n---\n\n# Header\nText ⁦isolated\n",
+      "expected_codepoint": "U+2066",
+      "expected_line": 7
+    },
+    {
+      "id": "bmp_pua",
+      "description": "BMP Private-Use character U+E000 on line 6",
+      "text": "---\nname: bad-bmp-pua\ndescription: \"BMP PUA\"\n---\n\n# PUA  test\n",
+      "expected_codepoint": "U+E000",
+      "expected_line": 6
+    },
+    {
+      "id": "supp_pua_plane15",
+      "description": "Supplementary Plane 15 Private-Use U+F0000 on line 7",
+      "text": "---\nname: bad-supp-pua\ndescription: \"Supp PUA\"\n---\n\n# Header\nPUA 󰀀 here\n",
+      "expected_codepoint": "U+F0000",
+      "expected_line": 7
+    },
+    {
+      "id": "supp_pua_plane16",
+      "description": "Supplementary Plane 16 Private-Use U+100000 on line 6",
+      "text": "---\nname: bad-supp-pua-16\ndescription: \"Supp PUA 16\"\n---\n\nPUA 􀀀\n",
+      "expected_codepoint": "U+100000",
+      "expected_line": 6
+    },
+    {
+      "id": "bom_feff",
+      "description": "UTF-8 BOM U+FEFF on line 1",
+      "text": "﻿---\nname: bad-bom\ndescription: \"BOM\"\n---\n\n# Body\n",
+      "expected_codepoint": "U+FEFF",
+      "expected_line": 1
+    },
+    {
+      "id": "crlf_cr",
+      "description": "Carriage return U+000D on line 2",
+      "text": "---\nname: bad-cr\r\ndescription: \"CR\"\n---\n\n# Body\n",
+      "expected_codepoint": "U+000D",
+      "expected_line": 2
+    },
+    {
+      "id": "c1_nel",
+      "description": "C1 NEL U+0085 on line 6",
+      "text": "---\nname: bad-nel\ndescription: \"NEL\"\n---\n\nLinenext\n",
+      "expected_codepoint": "U+0085",
+      "expected_line": 6
+    },
+    {
+      "id": "line_separator_2028",
+      "description": "Line separator U+2028 on line 6",
+      "text": "---\nname: bad-ls\ndescription: \"LS\"\n---\n\nLine next\n",
+      "expected_codepoint": "U+2028",
+      "expected_line": 6
+    },
+    {
+      "id": "consecutive_vs16",
+      "description": "Consecutive variation selectors U+FE0F U+FE0F on line 6",
+      "text": "---\nname: bad-vs-run\ndescription: \"Consecutive VS\"\n---\n\na️️\n",
+      "expected_codepoint": "U+FE0F",
+      "expected_line": 6
+    },
+    {
+      "id": "consecutive_supp_vs",
+      "description": "Consecutive supplementary variation selectors U+E0100 U+E0101 on line 7",
+      "text": "---\nname: bad-supp-vs-run\ndescription: \"Consecutive supp VS\"\n---\n\n# Header\na󠄀󠄁\n",
+      "expected_codepoint": "U+E0101",
+      "expected_line": 7
+    },
+    {
+      "id": "too_many_vs_per_line",
+      "description": "More than 4 variation selectors on line 6",
+      "text": "---\nname: bad-vs-line\ndescription: \"Too many VS on line\"\n---\n\na️ b️ c️ d️ e️\n",
+      "expected_codepoint": "U+FE0F",
+      "expected_line": 6
+    }
+  ]
+}

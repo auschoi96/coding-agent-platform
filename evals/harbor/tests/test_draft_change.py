@@ -4326,3 +4326,889 @@ def test_edit_prices_and_eval_suite_kind_required_gate_weakening_and_bounds() ->
         "This weakens the gate: kind capability → regression — Safe and Better can't be shown; regression suites only catch Worse and Broken"
     ]
     assert draft_change.detect_gate_weakening_warnings({"margin": 0.1}, {"margin": 0.05}) == []
+
+
+
+# ==============================================================================
+# Family C: Skills Overlay (`draft_skill_version` + `skills.names`)
+# ==============================================================================
+
+SCHEMAS_YML_SRC = REPO_ROOT / "bundles" / "core" / "resources" / "schemas.yml"
+MAIN_TF_SRC = REPO_ROOT / "infra" / "terraform" / "workspace" / "main.tf"
+SAMPLE_USER_HASH = "0123456789abcdef"
+SAMPLE_STAGING_ID = "stg-0123456789abcdef01234567"
+
+
+def _make_skill_md_bytes(skill_name: str, description: str, body: str) -> bytes:
+    return f"---\nname: {skill_name}\ndescription: {json.dumps(description, ensure_ascii=False)}\n---\n\n{body.strip(chr(10))}\n".encode(
+        "utf-8"
+    )
+
+
+def _stage_skill_files(
+    sessions_vol: Path,
+    files: dict[str, bytes],
+    *,
+    user_hash: str = SAMPLE_USER_HASH,
+    staging_id: str = SAMPLE_STAGING_ID,
+) -> tuple[Path, dict[str, str]]:
+    staged_dir = sessions_vol / "_skills_staging" / user_hash / staging_id
+    staged_dir.mkdir(parents=True, exist_ok=True)
+    manifest: dict[str, str] = {}
+    for rel, raw in sorted(files.items()):
+        p = staged_dir / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(raw)
+        manifest[rel] = _sha256(raw)
+    return staged_dir, manifest
+
+
+def _setup_skills_env(
+    tmp_path: Path,
+    *,
+    env: str = ENV,
+    kit_yaml: str | None = None,
+    coding_agent_config: str | None = None,
+    extra_release_entries: dict[str, bytes] | None = None,
+    extra_installed_files: dict[str, bytes] | None = None,
+) -> dict[str, Any]:
+    releases_vol = tmp_path / "releases"
+    inputs_vol = tmp_path / "inputs"
+    changes_vol = tmp_path / "changes"
+    sessions_vol = tmp_path / "sessions"
+    for d in (releases_vol, inputs_vol, changes_vol, sessions_vol):
+        d.mkdir(parents=True, exist_ok=True)
+
+    rel_entries = {
+        "skills/release-notes/v1/release-notes/SKILL.md": (
+            REPO_ROOT / "skills" / "release-notes" / "v1" / "release-notes" / "SKILL.md"
+        ).read_bytes(),
+        "skills/release-notes/v2/release-notes/SKILL.md": (
+            REPO_ROOT / "skills" / "release-notes" / "v2" / "release-notes" / "SKILL.md"
+        ).read_bytes(),
+    }
+    if extra_release_entries:
+        rel_entries.update(extra_release_entries)
+    base_release = _make_full_release_zip(releases_vol, extra_entries=rel_entries)
+
+    files: dict[str, bytes] = {
+        f"config/{env}/kit.yaml": (kit_yaml if kit_yaml is not None else _default_realistic_kit_yaml()).encode("utf-8"),
+        f"config/{env}/coding-agent-config.json": (
+            coding_agent_config if coding_agent_config is not None else _default_realistic_coding_agent_config()
+        ).encode("utf-8"),
+        f"config/{env}/kill-switch.json": _default_realistic_kill_switch().encode("utf-8"),
+        f"config/{env}/client.json": b'{"claude_code": "2.1.312", "codex": "0.166.0"}\n',
+    }
+    if extra_installed_files:
+        files.update(extra_installed_files)
+
+    manifest_bytes = "".join(f"100644 {_sha256(files[p])} {p}\n" for p in sorted(files)).encode("utf-8")
+    digest = _sha256(manifest_bytes)
+    installed_dir = inputs_vol / env / digest
+    for rel, data in files.items():
+        p = installed_dir / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+    (installed_dir / "INPUTS").write_bytes(manifest_bytes)
+    return {
+        "releases_volume": releases_vol,
+        "inputs_volume": inputs_vol,
+        "changes_volume": changes_vol,
+        "sessions_volume": sessions_vol,
+        "base_release": base_release,
+        "installed_digest": digest,
+        "installed_dir": installed_dir,
+    }
+
+
+def test_skill_schemas_match_bundles_core_and_terraform_drift_check() -> None:
+    """SKILL_SCHEMAS stays in exact step with bundles/core/resources/schemas.yml and infra/terraform/workspace/main.tf."""
+    schemas_doc = yaml.safe_load(SCHEMAS_YML_SRC.read_text(encoding="utf-8"))
+    bundle_skill_schemas = frozenset(
+        val["name"]
+        for val in schemas_doc["resources"]["schemas"].values()
+        if isinstance(val, dict) and str(val.get("name", "")).startswith("cap_skills_")
+    )
+    assert bundle_skill_schemas == frozenset({"cap_skills_stable", "cap_skills_beta"})
+    assert draft_change.SKILL_SCHEMAS == bundle_skill_schemas
+
+    main_tf_text = MAIN_TF_SRC.read_text(encoding="utf-8")
+    m = re.search(r"skill_readers\s*=\s*merge\((.*?)\n\s*\)", main_tf_text, flags=re.DOTALL)
+    assert m is not None, "could not find skill_readers merge block in main.tf"
+    tf_skill_schemas = frozenset(re.findall(r'schema\s*=\s*"(cap_skills_[a-z0-9_]+)"', m.group(1)))
+    assert tf_skill_schemas == draft_change.SKILL_SCHEMAS
+    assert draft_change.MAX_SKILL_EDITS_BYTES == draft_change.MAX_EDITS_BYTES == 8192
+    assert draft_change.MAX_SKILL_FILE_BYTES == 262144
+    assert draft_change.MAX_SKILL_TOTAL_BYTES == 2097152
+    assert draft_change.SKILL_MODES == ("stage_version", "set_enabled_skills")
+
+
+def test_draft_skill_version_staged_happy_paths_and_register_in_config(tmp_path: Path) -> None:
+    """Drafts verbatim staged SKILL.md + companion files (mode 100644), allows v3 of release skill, and updates skills.names."""
+    ops_changes = _load_ops_changes_module()
+    env_dirs = _setup_skills_env(
+        tmp_path,
+        coding_agent_config=_default_realistic_coding_agent_config(indent=4, trailing_nl=True),
+    )
+
+    # 1. Staged skill with companion file, without registering in config
+    sql_md = _make_skill_md_bytes(
+        "sql-style",
+        'Team SQL rules: quote &anchor, *alias, #comment, and "identifiers" cleanly.',
+        "# SQL Style\n\n\t- Always use `IDENTIFIER(:catalog || ...)`.",
+    )
+    ref_md = b"# Examples\n\n- `SELECT * FROM IDENTIFIER(:catalog || '.cap_obs.gateway_requests')`\n"
+    _, manifest1 = _stage_skill_files(
+        env_dirs["sessions_volume"],
+        {"SKILL.md": sql_md, "references/examples.md": ref_md},
+        staging_id="stg-111111111111111111111111",
+    )
+
+    payload1 = {
+        "mode": "stage_version",
+        "staging_user_hash": SAMPLE_USER_HASH,
+        "staging_id": "stg-111111111111111111111111",
+        "skill_name": "sql-style",
+        "version": 1,
+        "files_manifest": manifest1,
+        "register_in_config": False,
+    }
+    res1 = draft_change.draft_change(
+        action="draft_skill_version",
+        env=ENV,
+        change_id="skill-sql-v1",
+        base_release=env_dirs["base_release"],
+        installed_digest=env_dirs["installed_digest"],
+        edits_json=json.dumps(payload1),
+        by="alice@example.com\r\n",
+        note="Add SQL style v1",
+        releases_volume=env_dirs["releases_volume"],
+        inputs_volume=env_dirs["inputs_volume"],
+        changes_volume=env_dirs["changes_volume"],
+        sessions_volume=env_dirs["sessions_volume"],
+    )
+    assert res1["ok"] is True
+    assert res1["action"] == "draft_skill_version"
+    assert res1["files"] == [
+        "add skills/sql-style/v1/sql-style/SKILL.md",
+        "add skills/sql-style/v1/sql-style/references/examples.md",
+    ]
+
+    skill_out = env_dirs["changes_volume"] / "skill-sql-v1" / "files" / "skills" / "sql-style" / "v1" / "sql-style" / "SKILL.md"
+    assert skill_out.read_bytes() == sql_md
+    ref_out = (
+        env_dirs["changes_volume"]
+        / "skill-sql-v1"
+        / "files"
+        / "skills"
+        / "sql-style"
+        / "v1"
+        / "sql-style"
+        / "references"
+        / "examples.md"
+    )
+    assert ref_out.read_bytes() == ref_md
+
+    meta1 = json.loads((env_dirs["changes_volume"] / "skill-sql-v1" / "change.json").read_text(encoding="utf-8"))
+    assert meta1["note"] == "by alice@example.com: Add SQL style v1"
+    assert all(f["mode"] == "100644" and f["op"] == "add" for f in meta1["files"])
+
+    listing = (env_dirs["installed_dir"] / "INPUTS").read_bytes()
+    applied_tree = ops_changes.read_tree(env_dirs["installed_dir"], ENV, listing)
+    change_obj = ops_changes.load_change(env_dirs["changes_volume"] / "skill-sql-v1", ENV)
+    with zipfile.ZipFile(env_dirs["releases_volume"] / env_dirs["base_release"] / "cap-kit-test.zip", "r") as zf:
+        rel_paths = {line.split(" ", 2)[2] for line in zf.read("MANIFEST").decode("utf-8").splitlines() if line}
+    new_tree = ops_changes.apply_change(applied_tree, env_dirs["base_release"], change_obj, env_dirs["base_release"], rel_paths, env=ENV)
+    report_lines = ops_changes.report(applied_tree, new_tree, ENV)
+    assert any("add skills/sql-style/v1/sql-style/SKILL.md [skill changed:" in line for line in report_lines)
+
+    # 2. v3 of release-notes (unquoted description in frontmatter, like real repo SKILL.md!) + register_in_config=True
+    rn_v3_bytes = (
+        b"---\n"
+        b"name: release-notes\n"
+        b"description: Write changelog entries in v3 format whenever changing Python modules.\n"
+        b"---\n\n"
+        b"# Release notes v3\n\nAdd one bullet under Unreleased.\n"
+    )
+    _, manifest2 = _stage_skill_files(
+        env_dirs["sessions_volume"],
+        {"SKILL.md": rn_v3_bytes},
+        staging_id="stg-222222222222222222222222",
+    )
+    res2 = draft_change.draft_change(
+        action="draft_skill_version",
+        env=ENV,
+        change_id="skill-rn-v3",
+        base_release=env_dirs["base_release"],
+        installed_digest=env_dirs["installed_digest"],
+        edits_json=json.dumps({
+            "staging_user_hash": SAMPLE_USER_HASH,
+            "staging_id": "stg-222222222222222222222222",
+            "skill_name": "release-notes",
+            "version": 3,
+            "files_manifest": manifest2,
+            "register_in_config": True,
+            "skills_schema": "cap_skills_beta",
+        }),
+        releases_volume=env_dirs["releases_volume"],
+        inputs_volume=env_dirs["inputs_volume"],
+        changes_volume=env_dirs["changes_volume"],
+        sessions_volume=env_dirs["sessions_volume"],
+    )
+    assert res2["ok"] is True
+    assert res2["files"] == [
+        f"modify config/{ENV}/coding-agent-config.json",
+        "add skills/release-notes/v3/release-notes/SKILL.md",
+    ]
+    cfg_text = (
+        env_dirs["changes_volume"] / "skill-rn-v3" / "files" / "config" / ENV / "coding-agent-config.json"
+    ).read_text(encoding="utf-8")
+    assert '    "default_agent"' in cfg_text
+    cfg_doc = json.loads(cfg_text)
+    assert cfg_doc["skills"] == {"names": ["test_cat.cap_skills_beta.release-notes-v3"]}
+    assert cfg_doc["mcp_servers"] == {"names": ["system.ai.genie_one_mcp"]}
+
+    # 3. Idempotent/deduped when FQN is already in coding-agent-config.json skills.names
+    cfg_already = json.loads(_default_realistic_coding_agent_config())
+    cfg_already["skills"] = {"names": ["test_cat.cap_skills_stable.team-guide-v1"]}
+    env_dedup = _setup_skills_env(tmp_path / "dedup", coding_agent_config=json.dumps(cfg_already, indent=2) + "\n")
+    _, manifest_dedup = _stage_skill_files(
+        env_dedup["sessions_volume"],
+        {"SKILL.md": _make_skill_md_bytes("team-guide", "Team guide.", "# Guide")},
+        staging_id="stg-333333333333333333333333",
+    )
+    res_dedup = draft_change.draft_change(
+        action="draft_skill_version",
+        env=ENV,
+        change_id="skill-dedup",
+        base_release=env_dedup["base_release"],
+        installed_digest=env_dedup["installed_digest"],
+        edits_json=json.dumps({
+            "staging_user_hash": SAMPLE_USER_HASH,
+            "staging_id": "stg-333333333333333333333333",
+            "skill_name": "team-guide",
+            "version": 1,
+            "files_manifest": manifest_dedup,
+            "register_in_config": True,
+            "skills_schema": "cap_skills_stable",
+        }),
+        releases_volume=env_dedup["releases_volume"],
+        inputs_volume=env_dedup["inputs_volume"],
+        changes_volume=env_dedup["changes_volume"],
+        sessions_volume=env_dedup["sessions_volume"],
+    )
+    assert res_dedup["files"] == ["add skills/team-guide/v1/team-guide/SKILL.md"]
+
+
+def test_draft_skill_version_refuses_shadowing_release_version_and_mutating_applied_version(tmp_path: Path) -> None:
+    """Refuses shadowing any release skill version folder AND mutating an existing applied skill version."""
+    applied_skill_md = _make_skill_md_bytes("team-notes", "Team notes v1", "# Team notes")
+    env_dirs = _setup_skills_env(
+        tmp_path,
+        extra_release_entries={"skills/extra-rel/v4/extra-rel/helper.txt": b"owned by release\n"},
+        extra_installed_files={
+            "skills/team-notes/v1/team-notes/SKILL.md": applied_skill_md,
+            "skills/partial-applied/v2/partial-applied/notes.txt": b"existing v2 file\n",
+        },
+    )
+
+    counter = 0
+
+    def _run(skill_name: str, version: int, cid: str) -> dict[str, Any]:
+        nonlocal counter
+        counter += 1
+        sid = f"stg-{counter:024x}"
+        _, manifest = _stage_skill_files(
+            env_dirs["sessions_volume"],
+            {"SKILL.md": _make_skill_md_bytes(skill_name, "Desc", "# Body")},
+            staging_id=sid,
+        )
+        return draft_change.draft_change(
+            action="draft_skill_version",
+            env=ENV,
+            change_id=cid,
+            base_release=env_dirs["base_release"],
+            installed_digest=env_dirs["installed_digest"],
+            edits_json=json.dumps({
+                "staging_user_hash": SAMPLE_USER_HASH,
+                "staging_id": sid,
+                "skill_name": skill_name,
+                "version": version,
+                "files_manifest": manifest,
+            }),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+            sessions_volume=env_dirs["sessions_volume"],
+        )
+
+    # 1. Shadowing release-notes v1 or v2 (shipped in release MANIFEST) -> refused
+    with pytest.raises(ValueError, match=r"release MANIFEST already ships skills/release-notes/v1/"):
+        _run("release-notes", 1, "ref-rel-v1")
+    with pytest.raises(ValueError, match=r"release MANIFEST already ships skills/release-notes/v2/"):
+        _run("release-notes", 2, "ref-rel-v2")
+    with pytest.raises(ValueError, match=r"release MANIFEST already ships skills/extra-rel/v4/"):
+        _run("extra-rel", 4, "ref-rel-v4-folder")
+
+    # 2. Mutating existing applied version -> refused with v+1 guidance
+    with pytest.raises(ValueError, match=r"cannot mutate existing applied skill version skills/team-notes/v1/.*bump to v2"):
+        _run("team-notes", 1, "ref-applied-v1")
+    with pytest.raises(ValueError, match=r"cannot mutate existing applied skill version skills/partial-applied/v2/.*bump to v3"):
+        _run("partial-applied", 2, "ref-applied-v2-folder")
+
+    assert list(env_dirs["changes_volume"].iterdir()) == []
+
+    # 3. Bumping applied skill to v2 succeeds cleanly
+    ok = _run("team-notes", 2, "ok-team-notes-v2")
+    assert ok["ok"] is True
+    assert ok["files"] == ["add skills/team-notes/v2/team-notes/SKILL.md"]
+
+
+def test_draft_skill_version_strict_validation_binary_tamper_frontmatter_and_bounds(tmp_path: Path) -> None:
+    """Covers binary/NUL/non-UTF-8 refusal, SHA-256 tamper/extra-file/symlink refusal, frontmatter, and byte caps."""
+    env_dirs = _setup_skills_env(tmp_path)
+    seq = 0
+
+    def _run_staged(
+        staged_files: dict[str, bytes],
+        *,
+        skill_name: str = "valid-skill",
+        version: int = 1,
+        manifest_override: dict[str, str] | None = None,
+        extra_payload: dict[str, Any] | None = None,
+        cid: str = "ref-skill",
+    ) -> dict[str, Any]:
+        nonlocal seq
+        seq += 1
+        sid = f"stg-{seq:024x}"
+        _, manifest = _stage_skill_files(env_dirs["sessions_volume"], staged_files, staging_id=sid)
+        payload: dict[str, Any] = {
+            "staging_user_hash": SAMPLE_USER_HASH,
+            "staging_id": sid,
+            "skill_name": skill_name,
+            "version": version,
+            "files_manifest": manifest_override if manifest_override is not None else manifest,
+            **(extra_payload or {}),
+        }
+        return draft_change.draft_change(
+            action="draft_skill_version",
+            env=ENV,
+            change_id=cid,
+            base_release=env_dirs["base_release"],
+            installed_digest=env_dirs["installed_digest"],
+            edits_json=json.dumps(payload),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+            sessions_volume=env_dirs["sessions_volume"],
+        )
+
+    valid_md = _make_skill_md_bytes("valid-skill", "Valid description.", "# Valid body")
+
+    # 1. Binary NUL bytes & invalid non-UTF-8 bytes refused in SKILL.md and companion files
+    with pytest.raises(ValueError, match=r"binary NUL"):
+        _run_staged({"SKILL.md": valid_md + b"\x00binary"})
+    with pytest.raises(ValueError, match=r"binary or non-UTF-8"):
+        _run_staged({"SKILL.md": b"---\nname: valid-skill\ndescription: \"ok\"\n---\n\n\xff\xfe\xfd\n"})
+    with pytest.raises(ValueError, match=r"binary NUL"):
+        _run_staged({"SKILL.md": valid_md, "references/bin.dat": b"PNG\x89\x00\x01"})
+    with pytest.raises(ValueError, match=r"binary or non-UTF-8"):
+        _run_staged({"SKILL.md": valid_md, "references/bad.md": b"# Bad\n\xff\xfe\n"})
+    with pytest.raises(ValueError, match=r"U\+FEFF on line 1"):
+        _run_staged({"SKILL.md": b"\xef\xbb\xbf" + valid_md})
+    with pytest.raises(ValueError, match=r"U\+000D on line 1"):
+        _run_staged({"SKILL.md": valid_md.replace(b"\n", b"\r\n")})
+
+    # 2. SHA-256 mismatch, extra unlisted file in staged dir, missing file, and symlink in staged dir -> refused
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        _run_staged({"SKILL.md": valid_md}, manifest_override={"SKILL.md": "f" * 64})
+    with pytest.raises(ValueError, match="unexpected file"):
+        _run_staged(
+            {"SKILL.md": valid_md, "sneaky.md": b"# Sneaky\n"},
+            manifest_override={"SKILL.md": _sha256(valid_md)},
+        )
+    with pytest.raises(ValueError, match="missing expected file"):
+        _run_staged(
+            {"SKILL.md": valid_md},
+            manifest_override={"SKILL.md": _sha256(valid_md), "missing.md": "e" * 64},
+        )
+    symlink_sid = "stg-999999999999999999999999"
+    sdir, sman = _stage_skill_files(env_dirs["sessions_volume"], {"SKILL.md": valid_md}, staging_id=symlink_sid)
+    (sdir / "link.md").symlink_to(sdir / "SKILL.md")
+    with pytest.raises(ValueError, match="symlink"):
+        draft_change.draft_change(
+            action="draft_skill_version",
+            env=ENV,
+            change_id="ref-symlink-staged",
+            base_release=env_dirs["base_release"],
+            installed_digest=env_dirs["installed_digest"],
+            edits_json=json.dumps({
+                "staging_user_hash": SAMPLE_USER_HASH,
+                "staging_id": symlink_sid,
+                "skill_name": "valid-skill",
+                "version": 1,
+                "files_manifest": sman,
+            }),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+            sessions_volume=env_dirs["sessions_volume"],
+        )
+
+    # 3. SKILL.md frontmatter validation (missing delimiter, name mismatch, missing description, YAML anchor, extra key, >512 desc)
+    for bad_md, match_re in (
+        (b"# No frontmatter\n", "frontmatter"),
+        (b"---\nname: valid-skill\ndescription: \"ok\"\n", "closing"),
+        (b"---\nname: valid-skill\ndescription: \"ok\"\n---\n   \n", "body after frontmatter"),
+        (b"---\nname: other-name\ndescription: \"ok\"\n---\n\n# Body\n", "does not match skill_name"),
+        (b"---\nname: valid-skill\n---\n\n# Body\n", "missing required field"),
+        (b"---\nname: valid-skill\ndescription: \"ok\"\nauthor: \"x\"\n---\n\n# Body\n", "unknown field"),
+        (b"---\nname: &a valid-skill\ndescription: *a\n---\n\n# Body\n", "not plain YAML"),
+        (b"---\nname: yes\ndescription: \"ok\"\n---\n\n# Body\n", "not plain YAML"),
+        (_make_skill_md_bytes("valid-skill", "d" * 513, "# Body"), "512"),
+    ):
+        with pytest.raises(ValueError, match=match_re):
+            _run_staged({"SKILL.md": bad_md}, skill_name="yes" if b"name: yes" in bad_md else "valid-skill")
+
+    # 4. Exact 256 KiB (262144) per-file cap and 2 MiB (2097152) total cap
+    prefix_bytes = b'---\nname: s\ndescription: "d"\n---\n\n'
+    exact_file_cap = prefix_bytes + b"b" * (262144 - len(prefix_bytes) - 1) + b"\n"
+    assert len(exact_file_cap) == 262144
+    assert draft_change.validate_skill_markdown_bytes(exact_file_cap, expected_skill_name="s")["name"] == "s"
+
+    with pytest.raises(ValueError, match="262144"):
+        _run_staged({"SKILL.md": exact_file_cap + b"!"}, skill_name="s")
+
+    # 9 files of ~240 KiB each exceed 2 MiB (2097152) total cap while each file is < 256 KiB
+    chunk_240k = b"x" * (240 * 1024 - 1) + b"\n"
+    over_total_files: dict[str, bytes] = {"SKILL.md": _make_skill_md_bytes("s", "multi", "# Multi")}
+    for idx in range(9):
+        over_total_files[f"refs/part{idx}.md"] = chunk_240k
+    with pytest.raises(ValueError, match="2097152"):
+        _run_staged(over_total_files, skill_name="s")
+
+    # 5. Payload field validation (bad skill_name, version, staging_id, staging_user_hash, schema, inline body rejected!)
+    valid_manifest = {"SKILL.md": "a" * 64}
+    base_payload = {
+        "staging_user_hash": SAMPLE_USER_HASH,
+        "staging_id": SAMPLE_STAGING_ID,
+        "skill_name": "valid-skill",
+        "version": 1,
+        "files_manifest": valid_manifest,
+    }
+    for bad_patch in (
+        {"mode": "add_version"},
+        {"body": "# LLM injected text"},
+        {"staging_user_hash": "../escape"},
+        {"staging_user_hash": "0123456789ABCDEF"},
+        {"staging_id": "stg-bad"},
+        {"skill_name": "../escape"},
+        {"skill_name": "snake_case"},
+        {"skill_name": "Upper"},
+        {"skill_name": "a" * 64},
+        {"version": 0},
+        {"version": 1000},
+        {"version": True},
+        {"version": "1"},
+        {"register_in_config": 1},
+        {"skills_schema": "cap_skills_candidate"},
+        {"files_manifest": {}},
+        {"files_manifest": {"other.md": "a" * 64}},
+        {"files_manifest": {"SKILL.md": "a" * 64, "../escape.md": "b" * 64}},
+        {"files_manifest": {"SKILL.md": "a" * 64, "skill.md": "b" * 64}},
+    ):
+        with pytest.raises(ValueError):
+            draft_change._parse_draft_skill_version_payload(json.dumps({**base_payload, **bad_patch}))
+
+    # Missing sessions_volume refused when mode == "stage_version"
+    with pytest.raises(ValueError, match="sessions_volume is required"):
+        draft_change.draft_change(
+            action="draft_skill_version",
+            env=ENV,
+            change_id="ref-no-sessions-vol",
+            base_release=env_dirs["base_release"],
+            installed_digest=env_dirs["installed_digest"],
+            edits_json=json.dumps(base_payload),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+            sessions_volume=None,
+        )
+
+    assert list(env_dirs["changes_volume"].iterdir()) == []
+
+
+def test_draft_skill_version_set_enabled_skills_and_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tests set_enabled_skills happy paths, FQN validation, missing SKILL.md check, empty digest, and kit.yaml tripwire."""
+    applied_md = b"---\nname: team-notes\ndescription: \"Team notes\"\n---\n\n# Notes\n"
+    env_dirs = _setup_skills_env(
+        tmp_path,
+        extra_installed_files={"skills/team-notes/v2/team-notes/SKILL.md": applied_md},
+    )
+
+    # 1. Enable both a release skill (release-notes-v1) and an applied skill (team-notes-v2)
+    enable_payload = {
+        "mode": "set_enabled_skills",
+        "names": [
+            "test_cat.cap_skills_stable.release-notes-v1",
+            "test_cat.cap_skills_beta.team-notes-v2",
+        ],
+    }
+    res = draft_change.draft_change(
+        action="draft_skill_version",
+        env=ENV,
+        change_id="skills-enable-2",
+        base_release=env_dirs["base_release"],
+        installed_digest=env_dirs["installed_digest"],
+        edits_json=json.dumps(enable_payload),
+        releases_volume=env_dirs["releases_volume"],
+        inputs_volume=env_dirs["inputs_volume"],
+        changes_volume=env_dirs["changes_volume"],
+    )
+    assert res["ok"] is True
+    assert res["files"] == [f"modify config/{ENV}/coding-agent-config.json"]
+    cfg_doc = json.loads(
+        (env_dirs["changes_volume"] / "skills-enable-2" / "files" / "config" / ENV / "coding-agent-config.json").read_text("utf-8")
+    )
+    assert cfg_doc["skills"] == {"names": enable_payload["names"]}
+
+    # 2. Clear enabled skills back to [] when skills.names is currently non-empty
+    cfg_with_skills = json.loads(_default_realistic_coding_agent_config())
+    cfg_with_skills["skills"] = {"names": ["test_cat.cap_skills_stable.release-notes-v1"]}
+    env_clear = _setup_skills_env(tmp_path / "clear_ok", coding_agent_config=json.dumps(cfg_with_skills, indent=2) + "\n")
+    res_clear = draft_change.draft_change(
+        action="draft_skill_version",
+        env=ENV,
+        change_id="skills-clear",
+        base_release=env_clear["base_release"],
+        installed_digest=env_clear["installed_digest"],
+        edits_json=json.dumps({"mode": "set_enabled_skills", "names": []}),
+        releases_volume=env_clear["releases_volume"],
+        inputs_volume=env_clear["inputs_volume"],
+        changes_volume=env_clear["changes_volume"],
+    )
+    assert res_clear["ok"] is True
+    cleared_doc = json.loads(
+        (env_clear["changes_volume"] / "skills-clear" / "files" / "config" / ENV / "coding-agent-config.json").read_text("utf-8")
+    )
+    assert cleared_doc["skills"] == {"names": []}
+
+    # 3. Unchanged set_enabled_skills -> refused ("nothing to draft")
+    with pytest.raises(RuntimeError, match="nothing to draft"):
+        draft_change.draft_change(
+            action="draft_skill_version",
+            env=ENV,
+            change_id="skills-noop",
+            base_release=env_dirs["base_release"],
+            installed_digest=env_dirs["installed_digest"],
+            edits_json=json.dumps({"mode": "set_enabled_skills", "names": []}),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+        )
+
+    # 4. Bad FQN formats, wrong catalog, duplicate entries, and non-existent skill version refused
+    for bad_names, expected in (
+        (["other_cat.cap_skills_stable.release-notes-v1"], "not in installed catalog"),
+        (["test_cat.cap_skills_candidate.release-notes-v1"], "schema"),
+        (["test_cat.cap_skills_stable.release-notes"], "must match"),
+        (["test_cat.cap_skills_stable.release_notes-v1"], "must match"),
+        (["test_cat.cap_skills_stable.release-notes-v0"], "must match"),
+        (["test_cat.cap_skills_stable.release-notes-v01"], "must match"),
+        (["test_cat.cap_skills_stable.release-notes-v1000"], "must match"),
+        (["only.two"], "must match"),
+        (["test_cat.cap_skills_stable.release-notes-v1", "test_cat.cap_skills_stable.release-notes-v1"], "duplicate"),
+        (["test_cat.cap_skills_stable.no-such-skill-v1"], "has no skills/no-such-skill/v1/no-such-skill/SKILL.md"),
+    ):
+        with pytest.raises(ValueError, match=expected):
+            draft_change.draft_change(
+                action="draft_skill_version",
+                env=ENV,
+                change_id="skills-bad-fqn",
+                base_release=env_dirs["base_release"],
+                installed_digest=env_dirs["installed_digest"],
+                edits_json=json.dumps({"mode": "set_enabled_skills", "names": bad_names}),
+                releases_volume=env_dirs["releases_volume"],
+                inputs_volume=env_dirs["inputs_volume"],
+                changes_volume=env_dirs["changes_volume"],
+            )
+
+    # 5. Empty installed_digest refused
+    with pytest.raises(ValueError, match="installed_digest is required for draft_skill_version"):
+        draft_change.draft_change(
+            action="draft_skill_version",
+            env=ENV,
+            change_id="skills-empty-digest",
+            base_release=env_dirs["base_release"],
+            installed_digest="",
+            edits_json=json.dumps(enable_payload),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+        )
+
+    # 6. kit.yaml readback tripwire for draft_skill_version
+    orig_write_text = Path.write_text
+
+    def _tamper_kit(self: Path, data: str, *args: Any, **kwargs: Any) -> int:
+        out_len = orig_write_text(self, data, *args, **kwargs)
+        if self.name == "coding-agent-config.json":
+            sibling_kit = self.parent / "kit.yaml"
+            orig_write_text(sibling_kit, sibling_kit.read_text("utf-8") + "# tampered\n", encoding="utf-8")
+        return out_len
+
+    monkeypatch.setattr(Path, "write_text", _tamper_kit)
+    with pytest.raises(ValueError, match="draft_skill_version must not modify kit.yaml"):
+        draft_change.draft_change(
+            action="draft_skill_version",
+            env=ENV,
+            change_id="skills-kit-tamper",
+            base_release=env_dirs["base_release"],
+            installed_digest=env_dirs["installed_digest"],
+            edits_json=json.dumps(enable_payload),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+        )
+
+
+def test_skill_text_invisible_chars_shared_fixture(tmp_path: Path) -> None:
+    """Two-tier invisible-character rule matches shared Python/TS parity fixture exactly."""
+    fixture_path = Path(__file__).resolve().parent / "fixtures" / "skill-text-invisible-cases.json"
+    fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+
+    for case in fixture["allowed"]:
+        fm = draft_change.validate_skill_markdown_bytes(case["text"].encode("utf-8"))
+        assert fm["name"]
+
+    for case in fixture["refused"]:
+        with pytest.raises(ValueError) as exc_info:
+            draft_change.validate_skill_markdown_bytes(case["text"].encode("utf-8"))
+        msg = str(exc_info.value)
+        assert case["expected_codepoint"] in msg, f"{case['id']}: missing {case['expected_codepoint']} in {msg!r}"
+        assert f"line {case['expected_line']}" in msg, f"{case['id']}: missing line {case['expected_line']} in {msg!r}"
+
+    # Also verify end-to-end draft_skill_version allows Persian ZWNJ and compound emoji ZWJ
+    env_dirs = _setup_skills_env(tmp_path)
+    persian_case = next(c for c in fixture["allowed"] if c["id"] == "persian_zwnj")
+    _, manifest = _stage_skill_files(
+        env_dirs["sessions_volume"],
+        {"SKILL.md": persian_case["text"].encode("utf-8")},
+        staging_id="stg-abababababababababababab",
+    )
+    res = draft_change.draft_change(
+        action="draft_skill_version",
+        env=ENV,
+        change_id="skill-persian-zwnj",
+        base_release=env_dirs["base_release"],
+        installed_digest=env_dirs["installed_digest"],
+        edits_json=json.dumps({
+            "mode": "stage_version",
+            "staging_user_hash": SAMPLE_USER_HASH,
+            "staging_id": "stg-abababababababababababab",
+            "skill_name": "persian-skill",
+            "version": 1,
+            "files_manifest": manifest,
+            "register_in_config": False,
+        }),
+        releases_volume=env_dirs["releases_volume"],
+        inputs_volume=env_dirs["inputs_volume"],
+        changes_volume=env_dirs["changes_volume"],
+        sessions_volume=env_dirs["sessions_volume"],
+    )
+    assert res["ok"] is True
+
+
+def test_draft_skill_version_fresh_install_no_existing_skills(tmp_path: Path) -> None:
+    """Fresh install, no data: stages the very first v1 skill when zero skills exist in release, inputs, or config."""
+    releases_vol = tmp_path / "releases"
+    inputs_vol = tmp_path / "inputs"
+    changes_vol = tmp_path / "changes"
+    sessions_vol = tmp_path / "sessions"
+    for d in (releases_vol, inputs_vol, changes_vol, sessions_vol):
+        d.mkdir(parents=True, exist_ok=True)
+
+    # Release zip with ZERO skills/ files
+    base_release = _make_full_release_zip(releases_vol, extra_entries={})
+    cac_doc = json.loads(_default_realistic_coding_agent_config())
+    cac_doc.pop("skills", None)
+    files: dict[str, bytes] = {
+        f"config/{ENV}/kit.yaml": _default_realistic_kit_yaml().encode("utf-8"),
+        f"config/{ENV}/coding-agent-config.json": (json.dumps(cac_doc, indent=2) + "\n").encode("utf-8"),
+        f"config/{ENV}/kill-switch.json": _default_realistic_kill_switch().encode("utf-8"),
+        f"config/{ENV}/client.json": b'{"claude_code": "2.1.312", "codex": "0.166.0"}\n',
+    }
+    manifest_bytes = "".join(f"100644 {_sha256(files[p])} {p}\n" for p in sorted(files)).encode("utf-8")
+    digest = _sha256(manifest_bytes)
+    installed_dir = inputs_vol / ENV / digest
+    for rel, data in files.items():
+        p = installed_dir / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+    (installed_dir / "INPUTS").write_bytes(manifest_bytes)
+
+    first_md = _make_skill_md_bytes("first-skill", "First workspace skill", "# First Skill\n\nInstructions.\n")
+    _, manifest = _stage_skill_files(sessions_vol, {"SKILL.md": first_md}, staging_id="stg-000000000000000000000001")
+    res = draft_change.draft_change(
+        action="draft_skill_version",
+        env=ENV,
+        change_id="fresh-install-first-skill",
+        base_release=base_release,
+        installed_digest=digest,
+        edits_json=json.dumps({
+            "mode": "stage_version",
+            "staging_user_hash": SAMPLE_USER_HASH,
+            "staging_id": "stg-000000000000000000000001",
+            "skill_name": "first-skill",
+            "version": 1,
+            "files_manifest": manifest,
+            "register_in_config": True,
+            "skills_schema": "cap_skills_stable",
+        }),
+        releases_volume=releases_vol,
+        inputs_volume=inputs_vol,
+        changes_volume=changes_vol,
+        sessions_volume=sessions_vol,
+    )
+    assert res["ok"] is True
+    assert res["files"] == [
+        f"modify config/{ENV}/coding-agent-config.json",
+        "add skills/first-skill/v1/first-skill/SKILL.md",
+    ]
+    drafted_cfg = json.loads(
+        (changes_vol / "fresh-install-first-skill" / "files" / "config" / ENV / "coding-agent-config.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert drafted_cfg["skills"]["names"] == ["test_cat.cap_skills_stable.first-skill-v1"]
+
+
+def test_draft_skill_version_cleans_up_staged_dir_on_success_and_refusal(tmp_path: Path) -> None:
+    """cap-draft-change deletes _skills_staging/<user_hash>/<staging_id>/ in finally on both success and refusal."""
+    env_dirs = _setup_skills_env(tmp_path)
+    valid_md = _make_skill_md_bytes("cleanup-skill", "Cleanup test", "# Cleanup\n\nBody.\n")
+
+    # 1. Success path deletes staged_dir
+    sid_ok = "stg-111111111111111111111111"
+    staged_ok, manifest_ok = _stage_skill_files(env_dirs["sessions_volume"], {"SKILL.md": valid_md}, staging_id=sid_ok)
+    assert staged_ok.is_dir()
+    res = draft_change.draft_change(
+        action="draft_skill_version",
+        env=ENV,
+        change_id="skill-cleanup-ok",
+        base_release=env_dirs["base_release"],
+        installed_digest=env_dirs["installed_digest"],
+        edits_json=json.dumps({
+            "mode": "stage_version",
+            "staging_user_hash": SAMPLE_USER_HASH,
+            "staging_id": sid_ok,
+            "skill_name": "cleanup-skill",
+            "version": 1,
+            "files_manifest": manifest_ok,
+            "register_in_config": False,
+        }),
+        releases_volume=env_dirs["releases_volume"],
+        inputs_volume=env_dirs["inputs_volume"],
+        changes_volume=env_dirs["changes_volume"],
+        sessions_volume=env_dirs["sessions_volume"],
+    )
+    assert res["ok"] is True
+    assert not staged_ok.exists()
+
+    # 2. Refusal path (e.g., SHA-256 mismatch) ALSO deletes staged_dir in finally
+    sid_bad = "stg-222222222222222222222222"
+    staged_bad, manifest_bad = _stage_skill_files(env_dirs["sessions_volume"], {"SKILL.md": valid_md}, staging_id=sid_bad)
+    manifest_bad["SKILL.md"] = "0" * 64
+    assert staged_bad.is_dir()
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        draft_change.draft_change(
+            action="draft_skill_version",
+            env=ENV,
+            change_id="skill-cleanup-refused",
+            base_release=env_dirs["base_release"],
+            installed_digest=env_dirs["installed_digest"],
+            edits_json=json.dumps({
+                "mode": "stage_version",
+                "staging_user_hash": SAMPLE_USER_HASH,
+                "staging_id": sid_bad,
+                "skill_name": "cleanup-skill",
+                "version": 1,
+                "files_manifest": manifest_bad,
+                "register_in_config": False,
+            }),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+            sessions_volume=env_dirs["sessions_volume"],
+        )
+    assert not staged_bad.exists()
+
+
+def test_skill_segment_regex_and_total_size_parity_b4_p4(tmp_path: Path) -> None:
+    """B4 + P4 parity: SKILL_FILE_SEGMENT_RE and MAX_SKILL_TOTAL_BYTES (2 MiB exact vs +1) match TS."""
+    assert draft_change.SKILL_FILE_SEGMENT_RE.pattern == r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+    for ok_seg in ("SKILL.md", "a", "ref_1-b.md", "a" * 64):
+        assert draft_change.SKILL_FILE_SEGMENT_RE.fullmatch(ok_seg) is not None
+    for bad_seg in ("", ".hidden", "-dash", "a" * 65, "bad space", "bad:colon", "a\u00e9"):
+        assert draft_change.SKILL_FILE_SEGMENT_RE.fullmatch(bad_seg) is None
+        with pytest.raises(ValueError):
+            draft_change._validate_skill_extra_rel_path(f"refs/{bad_seg}", "parity_b4")
+
+    assert draft_change.MAX_SKILL_TOTAL_BYTES == 2 * 1024 * 1024 == 2097152
+    env_dirs = _setup_skills_env(tmp_path)
+    header = b'---\nname: big-skill\ndescription: "2 MiB parity"\n---\n\n'
+    file_size = draft_change.MAX_SKILL_FILE_BYTES  # 262144
+    files_2mib: dict[str, bytes] = {
+        "SKILL.md": header + b"x" * (file_size - len(header)),
+    }
+    for i in range(1, 8):
+        files_2mib[f"refs/part-{i}.txt"] = b"y" * file_size
+    assert sum(len(v) for v in files_2mib.values()) == draft_change.MAX_SKILL_TOTAL_BYTES
+
+    _, manifest_ok = _stage_skill_files(env_dirs["sessions_volume"], files_2mib, staging_id="stg-333333333333333333333333")
+    res = draft_change.draft_change(
+        action="draft_skill_version",
+        env=ENV,
+        change_id="skill-exact-2mib",
+        base_release=env_dirs["base_release"],
+        installed_digest=env_dirs["installed_digest"],
+        edits_json=json.dumps({
+            "mode": "stage_version",
+            "staging_user_hash": SAMPLE_USER_HASH,
+            "staging_id": "stg-333333333333333333333333",
+            "skill_name": "big-skill",
+            "version": 1,
+            "files_manifest": manifest_ok,
+            "register_in_config": False,
+        }),
+        releases_volume=env_dirs["releases_volume"],
+        inputs_volume=env_dirs["inputs_volume"],
+        changes_volume=env_dirs["changes_volume"],
+        sessions_volume=env_dirs["sessions_volume"],
+    )
+    assert res["ok"] is True
+
+    files_over = dict(files_2mib)
+    files_over["refs/extra-1b.txt"] = b"z"
+    _, manifest_over = _stage_skill_files(env_dirs["sessions_volume"], files_over, staging_id="stg-444444444444444444444444")
+    with pytest.raises(ValueError, match="exceeds maximum allowed size of 2097152 bytes"):
+        draft_change.draft_change(
+            action="draft_skill_version",
+            env=ENV,
+            change_id="skill-over-2mib",
+            base_release=env_dirs["base_release"],
+            installed_digest=env_dirs["installed_digest"],
+            edits_json=json.dumps({
+                "mode": "stage_version",
+                "staging_user_hash": SAMPLE_USER_HASH,
+                "staging_id": "stg-444444444444444444444444",
+                "skill_name": "big-skill",
+                "version": 2,
+                "files_manifest": manifest_over,
+                "register_in_config": False,
+            }),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+            sessions_volume=env_dirs["sessions_volume"],
+        )

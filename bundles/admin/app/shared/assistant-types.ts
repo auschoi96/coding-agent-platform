@@ -15,13 +15,14 @@ export type AssistantDraftAction =
   | 'edit_coding_agent_config'
   | 'offer_system_ai_model'
   | 'edit_prices'
-  | 'edit_eval_suite';
+  | 'edit_eval_suite'
+  | 'draft_skill_version';
 
 export const PRICES_UNKNOWN_NOTE = 'Unpriced models remain unknown (never $0).';
 
 export const GATE_WEAKENING_PREFIX = 'This weakens the gate:';
 
-export type InputEditOpName = 'set' | 'delete' | 'add_unique' | 'remove';
+export type InputEditOpName = 'add' | 'set' | 'delete' | 'add_unique' | 'remove';
 
 export interface InputEditDiffLine {
   file: string;
@@ -30,6 +31,18 @@ export interface InputEditDiffLine {
   oldValue: unknown;
   newValue: unknown;
   accessImpact: boolean;
+}
+
+export interface SkillOverlayFilePreview {
+  path: string;
+  bytes: number;
+  sha256: string;
+  content: string;
+}
+
+export interface PreviousSkillVersionDiff {
+  baseVersion: number;
+  unifiedDiff: string;
 }
 
 export const KIT_YAML_COMMENTS_DROP_NOTICE = "kit.yaml's comments will be dropped by this edit";
@@ -58,6 +71,31 @@ export const OFFER_SYSTEM_AI_WARNINGS: readonly string[] = [
 
 export const OFFER_SYSTEM_AI_ACK_LABEL = 'I understand these 4 risks and want to offer this system.ai model directly';
 
+export const SKILL_UC_PUBLISH_NOTICE =
+  "Drafting stages the skill in the change set. Once approved and applied, publish from the applied inputs' digest shown on the Change sets page after apply (if your installed kit includes automatic skill publishing in cap-deploy apply, this happens automatically during apply; otherwise run the fallback commands below).";
+
+export function buildSkillPublishCommands(
+  catalog: string,
+  schema: string,
+  skillName: string,
+  version: number,
+  env = '<env>',
+  digest = '<applied_digest>'
+): string[] {
+  const volumeDir = `dbfs:/Volumes/${catalog}/cap_ops/inputs/${env}/${digest}/skills/${skillName}/v${version}/${skillName}`;
+  return [
+    `databricks ai-gateway create-skill schemas/${catalog}.${schema} ${skillName}-v${version} -o json | jq -r .name`,
+    `databricks fs cp -r --overwrite ${volumeDir} dbfs:/Skills/${catalog}/${schema}/${skillName}-v${version}; echo "upload exit: $?"`,
+    `databricks ai-gateway finalize-skill skills/${catalog}.${schema}.${skillName}-v${version} -o json | jq -c '{name, bundle_name, description}'`,
+  ];
+}
+
+export const SKILL_ROLLOUT_CAVEATS = [
+  SKILL_UC_PUBLISH_NOTICE,
+  'Default Storage catalogs: Unity Catalog skill upload fails with HTTP 501 on Default Storage catalogs; customer-managed catalog storage is required.',
+  'Reader grants & MDM machines: Terraform grants `USE_SCHEMA` and `READ_VOLUME` on `cap_skills_stable` and `cap_skills_beta` only to `model_service_users` and `cap-probe`, and skills do not reach MDM-managed machines (non-MDM machines install them on the next `ug configure`).',
+] as const;
+
 export interface PendingDraftProposal {
   proposalToken: string;
   action: AssistantDraftAction;
@@ -70,6 +108,11 @@ export interface PendingDraftProposal {
   warnings?: string[];
   params: Record<string, unknown>;
   diffLines?: InputEditDiffLine[];
+  overlayFiles?: SkillOverlayFilePreview[];
+  previousVersionDiff?: PreviousSkillVersionDiff | null;
+  publishNotice?: string;
+  publishCommands?: string[];
+  caveats?: string[];
   kitYamlHasComments?: boolean;
   gateWeakeningWarnings?: string[];
   installedDigest?: string;

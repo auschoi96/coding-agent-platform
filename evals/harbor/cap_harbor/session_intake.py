@@ -25,6 +25,7 @@ import hashlib
 import json
 import re
 import shutil
+import stat
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -590,6 +591,49 @@ def _pick_single_staged_file(stage: Path, suffix_hint: str) -> Path:
     return files[0] if len(files) == 1 else stage
 
 
+def _newest_regular_file_mtime(entry: Path) -> datetime | None:
+    """Return newest regular-file st_mtime inside `entry`, or None if empty or unreadable.
+
+    UC Volumes represent directories as object-storage prefixes whose directory st_mtime is
+    synthesized (potentially 0 or epoch), whereas files carry real last_modified timestamps.
+    Never trust directory st_mtime; keep the folder whenever no regular file time can be read.
+    """
+    try:
+        st = entry.lstat()
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"symlink not allowed under staging dir: {entry}")
+    if stat.S_ISREG(st.st_mode):
+        return datetime.fromtimestamp(st.st_mtime, tz=timezone.utc)
+    if not stat.S_ISDIR(st.st_mode):
+        return None
+
+    newest: float | None = None
+    stack: list[Path] = [entry]
+    while stack:
+        current = stack.pop()
+        try:
+            children = sorted(current.iterdir(), key=lambda p: p.name)
+        except OSError:
+            return None
+        for child in children:
+            try:
+                cst = child.lstat()
+            except OSError:
+                return None
+            if stat.S_ISLNK(cst.st_mode):
+                raise ValueError(f"symlink not allowed under staging dir: {child}")
+            if stat.S_ISDIR(cst.st_mode):
+                stack.append(child)
+            elif stat.S_ISREG(cst.st_mode):
+                if newest is None or cst.st_mtime > newest:
+                    newest = cst.st_mtime
+    if newest is None:
+        return None
+    return datetime.fromtimestamp(newest, tz=timezone.utc)
+
+
 def sweep_stale_staging(
     volume_root: Path,
     *,
@@ -597,37 +641,75 @@ def sweep_stale_staging(
     dry_run: bool = False,
     now: datetime | None = None,
 ) -> list[str]:
-    """Delete orphaned `<volume_root>/_staging/<example_id>/` directories older than `max_age_hours`."""
+    """Remove abandoned `_staging/<example_id>/` and `_skills_staging/<user_hash>/<staging_id>/` folders older than `max_age_hours`.
+
+    Judges age strictly by the newest regular file's st_mtime inside each folder (never the
+    directory's synthesized UC Volume mtime), keeps folders with no readable file timestamps,
+    and prints only the removed IDs.
+    """
     if isinstance(max_age_hours, bool) or not isinstance(max_age_hours, int) or max_age_hours < 1:
         raise ValueError(f"max_age_hours must be a positive integer, got {max_age_hours!r}")
     raw_root = Path(volume_root)
     if raw_root.is_symlink():
         raise ValueError(f"volume_root must not be a symlink: {raw_root}")
     root = raw_root.resolve()
+    cutoff = _utc_now(now) - timedelta(hours=max_age_hours)
+    removed: list[str] = []
+
     staging_root = root / STAGING_DIR_NAME
     if staging_root.is_symlink():
         raise ValueError(f"staging root must not be a symlink: {staging_root}")
-    if not staging_root.exists():
-        return []
-    if not staging_root.is_dir():
-        raise ValueError(f"expected staging directory, found non-directory: {staging_root}")
+    if staging_root.exists():
+        if not staging_root.is_dir():
+            raise ValueError(f"expected staging directory, found non-directory: {staging_root}")
+        for child in sorted(staging_root.iterdir(), key=lambda p: p.name):
+            if child.is_symlink():
+                raise ValueError(f"symlink not allowed under staging root: {child}")
+            if not EXAMPLE_ID_RE.fullmatch(child.name):
+                continue
+            mtime = _newest_regular_file_mtime(child)
+            if mtime is None or mtime > cutoff:
+                continue
+            if not dry_run:
+                if child.is_dir():
+                    shutil.rmtree(child)
+                else:
+                    child.unlink()
+            removed.append(child.name)
 
-    cutoff = _utc_now(now) - timedelta(hours=max_age_hours)
-    removed: list[str] = []
-    for child in sorted(staging_root.iterdir(), key=lambda p: p.name):
-        if child.is_symlink():
-            raise ValueError(f"symlink not allowed under staging root: {child}")
-        if not EXAMPLE_ID_RE.fullmatch(child.name):
-            continue
-        mtime = datetime.fromtimestamp(child.stat().st_mtime, tz=timezone.utc)
-        if mtime > cutoff:
-            continue
-        if not dry_run:
-            if child.is_dir():
-                shutil.rmtree(child)
-            else:
-                child.unlink()
-        removed.append(child.name)
+    skills_staging_root = root / "_skills_staging"
+    if skills_staging_root.is_symlink():
+        raise ValueError(f"skills staging root must not be a symlink: {skills_staging_root}")
+    if skills_staging_root.exists():
+        if not skills_staging_root.is_dir():
+            raise ValueError(f"expected skills staging directory, found non-directory: {skills_staging_root}")
+        user_hash_re = re.compile(r"^[0-9a-f]{16}$")
+        staging_id_re = re.compile(r"^stg-[0-9a-f]{24}$")
+        for user_dir in sorted(skills_staging_root.iterdir(), key=lambda p: p.name):
+            if user_dir.is_symlink():
+                raise ValueError(f"symlink not allowed under skills staging root: {user_dir}")
+            if not user_hash_re.fullmatch(user_dir.name) or not user_dir.is_dir():
+                continue
+            for child in sorted(user_dir.iterdir(), key=lambda p: p.name):
+                if child.is_symlink():
+                    raise ValueError(f"symlink not allowed under skills staging user dir: {child}")
+                if not staging_id_re.fullmatch(child.name):
+                    continue
+                mtime = _newest_regular_file_mtime(child)
+                if mtime is None or mtime > cutoff:
+                    continue
+                if not dry_run:
+                    if child.is_dir():
+                        shutil.rmtree(child)
+                    else:
+                        child.unlink()
+                removed.append(f"_skills_staging/{user_dir.name}/{child.name}")
+            if not dry_run and not any(user_dir.iterdir()):
+                user_dir.rmdir()
+
+    if removed:
+        verb = "dry-run would remove" if dry_run else "removed"
+        print(f"sweep_stale_staging: {verb} {', '.join(removed)}")
     return removed
 
 

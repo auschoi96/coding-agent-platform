@@ -6,9 +6,12 @@ import {
   HARNESS_TRACING_METASTORE_WARNING,
   MCP_ADD_MDM_CAVEAT,
   MCP_ADD_WARNINGS,
+  SKILL_UC_PUBLISH_NOTICE,
   SMART_DEFAULTS_ACCOUNT_ADMIN_WARNING,
   type PendingDraftProposal,
 } from '../../shared/assistant-types';
+import { sha256Hex } from '../input-edits';
+import { StagedSkillStore, stagingUserHashOf } from '../skills-staging';
 import { createCanUseToolGate } from './runtime';
 import {
   ASSISTANT_ALL_TOOL_NAMES,
@@ -342,23 +345,25 @@ function unwrapUntrusted(res: ToolResult, expectedSource: string): Record<string
 }
 
 describe('PR-8 Assistant Tools Catalog & Subagents', () => {
-  it('registers exact 32 tools (16 read + 16 draft) and zero forbidden or unimplemented tools', () => {
+  it('registers exact 35 tools (17 read + 18 draft) and zero forbidden or unimplemented tools', () => {
     const { deps } = makeDeps();
     const tools = createAssistantTools(deps);
     const prefixedNames = tools.map((t) => `mcp__${ASSISTANT_SERVER_NAME}__${t.name}`);
 
     expect(prefixedNames).toEqual([...ASSISTANT_ALL_TOOL_NAMES]);
-    expect(ASSISTANT_READ_TOOL_NAMES).toHaveLength(16);
+    expect(ASSISTANT_READ_TOOL_NAMES).toHaveLength(17);
     expect(ASSISTANT_READ_TOOL_NAMES).toContain('mcp__cap-kit__get_release_status');
     expect(ASSISTANT_READ_TOOL_NAMES).toContain('mcp__cap-kit__get_admin_recipe_guide');
     expect(ASSISTANT_READ_TOOL_NAMES).toContain('mcp__cap-kit__check_viewer_readiness');
     expect(ASSISTANT_READ_TOOL_NAMES).toContain('mcp__cap-kit__list_mcp_services');
     expect(ASSISTANT_READ_TOOL_NAMES).toContain('mcp__cap-kit__read_eval_prices');
     expect(ASSISTANT_READ_TOOL_NAMES).toContain('mcp__cap-kit__list_eval_suites');
-    expect(ASSISTANT_DRAFT_TOOL_NAMES).toHaveLength(16);
+    expect(ASSISTANT_READ_TOOL_NAMES).toContain('mcp__cap-kit__read_staged_skill');
+    expect(ASSISTANT_DRAFT_TOOL_NAMES).toHaveLength(18);
     expect(ASSISTANT_DRAFT_TOOL_NAMES).not.toContain('mcp__cap-kit__get_release_status');
     expect(ASSISTANT_DRAFT_TOOL_NAMES).not.toContain('mcp__cap-kit__get_admin_recipe_guide');
     expect(ASSISTANT_DRAFT_TOOL_NAMES).not.toContain('mcp__cap-kit__check_viewer_readiness');
+    expect(ASSISTANT_DRAFT_TOOL_NAMES).not.toContain('mcp__cap-kit__read_staged_skill');
     expect(ASSISTANT_DRAFT_TOOL_NAMES).toContain('mcp__cap-kit__propose_draft_edit_inputs');
     expect(ASSISTANT_DRAFT_TOOL_NAMES).toContain('mcp__cap-kit__propose_draft_kill_model_service');
     expect(ASSISTANT_DRAFT_TOOL_NAMES).toContain('mcp__cap-kit__propose_draft_restore_model_service');
@@ -367,6 +372,8 @@ describe('PR-8 Assistant Tools Catalog & Subagents', () => {
     expect(ASSISTANT_DRAFT_TOOL_NAMES).toContain('mcp__cap-kit__propose_draft_offer_system_ai_model');
     expect(ASSISTANT_DRAFT_TOOL_NAMES).toContain('mcp__cap-kit__propose_draft_edit_prices');
     expect(ASSISTANT_DRAFT_TOOL_NAMES).toContain('mcp__cap-kit__propose_draft_edit_eval_suite');
+    expect(ASSISTANT_DRAFT_TOOL_NAMES).toContain('mcp__cap-kit__propose_draft_skill_version');
+    expect(ASSISTANT_DRAFT_TOOL_NAMES).toContain('mcp__cap-kit__propose_draft_set_skills');
     expect(ASSISTANT_READ_TOOL_NAMES).not.toContain('mcp__cap-kit__propose_draft_edit_inputs');
     expect(prefixedNames).not.toContain('mcp__cap-kit__propose_draft_model_service_users');
 
@@ -2668,5 +2675,172 @@ describe('I-6 read_eval_prices & propose_draft_edit_prices + I-7 list_eval_suite
       true
     );
     expect(schema.safeParse({ changeId: 'chg-m-ok', suiteName: 's1', profile: { margin: 0.05 } }).success).toBe(true);
+  });
+});
+
+describe('Family C Skills Overlay Assistant Tools (read_staged_skill, propose_draft_skill_version, propose_draft_set_skills)', () => {
+  function makeSkillToolDeps(callerUser = 'alice@example.com') {
+    const stagedSkillStore = new StagedSkillStore();
+    const md = '---\nname: team-changelog\ndescription: "Team changelog format"\n---\n\n# Changelog\n\nFollow rules.\n';
+    const extra = '# Reference\n\nDetailed examples.\n';
+    const mdSha = sha256Hex(md);
+    const extraSha = sha256Hex(extra);
+    stagedSkillStore.save({
+      stagingId: 'stg-1234567890abcdef12345678',
+      userId: 'alice@example.com',
+      stagingUserHash: stagingUserHashOf('alice@example.com'),
+      catalog: 'test_cat',
+      target: 'prod',
+      skillName: 'team-changelog',
+      description: 'Team changelog format',
+      latestExistingVersion: 1,
+      suggestedVersion: 2,
+      previousVersionDiff: {
+        baseVersion: 1,
+        unifiedDiff:
+          '--- skills/team-changelog/v1/team-changelog/SKILL.md\n+++ skills/team-changelog/v2/team-changelog/SKILL.md\n@@ -1,1 +1,1 @@\n-old\n+new',
+      },
+      files: [
+        { relPath: 'SKILL.md', bytes: Buffer.byteLength(md, 'utf8'), sha256: mdSha, content: md },
+        { relPath: 'references/guide.md', bytes: Buffer.byteLength(extra, 'utf8'), sha256: extraSha, content: extra },
+      ],
+      filesManifest: { 'SKILL.md': mdSha, 'references/guide.md': extraSha },
+      totalBytes: Buffer.byteLength(md, 'utf8') + Buffer.byteLength(extra, 'utf8'),
+      volumePrefix: `/Volumes/test_cat/cap_evals/benchmark_sessions/_skills_staging/${stagingUserHashOf('alice@example.com')}/stg-1234567890abcdef12345678`,
+    });
+
+    const base = makeDeps();
+    const origRunSql = base.deps.runSql;
+    const runSql = vi.fn<AssistantToolDeps['runSql']>((stmt, params) => {
+      if (stmt === 'SELECT current_user()') {
+        return Promise.resolve([[callerUser]]);
+      }
+      if (stmt.includes('/kit.yaml')) {
+        return Promise.resolve([[SAMPLE_KIT_YAML]]);
+      }
+      if (stmt.includes('/coding-agent-config.json')) {
+        return Promise.resolve([
+          [
+            JSON.stringify({
+              default_agent: 'CODING_AGENT_CLAUDE_CODE',
+              enabled_agents: [],
+              skills: { names: ['test_cat.cap_skills_stable.team-changelog-v1'] },
+            }),
+          ],
+        ]);
+      }
+      if (stmt.includes('/INPUTS')) {
+        return Promise.resolve([['100644 ' + 'c'.repeat(64) + ' skills/team-changelog/v1/team-changelog/SKILL.md\n']]);
+      }
+      return origRunSql(stmt, params);
+    });
+    return {
+      ...base,
+      stagedSkillStore,
+      deps: {
+        ...base.deps,
+        stagedSkillStore,
+        runSql,
+      },
+    };
+  }
+
+  it('read_staged_skill reads caller-bound staged files wrapped in <untrusted_data> and refuses cross-user access', async () => {
+    const { deps } = makeSkillToolDeps('alice@example.com');
+    const tools = createAssistantTools(deps);
+
+    const listRes = await callTool(tools, 'read_staged_skill', {});
+    expect(listRes.isError).toBeUndefined();
+    const listed = unwrapUntrusted(listRes, 'read_staged_skill') as { staged: Array<{ stagingId: string }> };
+    expect(listed.staged).toHaveLength(1);
+    expect(listed.staged[0].stagingId).toBe('stg-1234567890abcdef12345678');
+
+    const detailRes = await callTool(tools, 'read_staged_skill', {
+      stagingId: 'stg-1234567890abcdef12345678',
+    });
+    expect(detailRes.isError).toBeUndefined();
+    const detail = unwrapUntrusted(detailRes, 'read_staged_skill') as {
+      files: Array<{ relPath: string; content: string }>;
+      previousVersionDiff: { baseVersion: number };
+    };
+    expect(detail.files.map((f) => f.relPath)).toEqual(['SKILL.md', 'references/guide.md']);
+    expect(detail.previousVersionDiff.baseVersion).toBe(1);
+
+    // Different signed-in user cannot read Alice's staged skill
+    const { deps: bobDeps } = makeSkillToolDeps('bob@example.com');
+    const bobTools = createAssistantTools(bobDeps);
+    const bobList = unwrapUntrusted(await callTool(bobTools, 'read_staged_skill', {}), 'read_staged_skill') as {
+      staged: unknown[];
+    };
+    expect(bobList.staged).toEqual([]);
+
+    const bobRead = await callTool(bobTools, 'read_staged_skill', {
+      stagingId: 'stg-1234567890abcdef12345678',
+    });
+    expect(bobRead.isError).toBe(true);
+    expect(bobRead.content[0].text).toContain('different signed-in user');
+  });
+
+  it('propose_draft_skill_version builds strictly from staged files (never raw markdown) and emits UC publish notice + 3 CLI commands', async () => {
+    const { deps, proposals } = makeSkillToolDeps('alice@example.com');
+    const tools = createAssistantTools(deps);
+    const skillTool = tools.find((t) => t.name === 'propose_draft_skill_version')!;
+
+    // Schema strictly takes stagingId — no body/markdown parameter exists
+    const schemaKeys = Object.keys((skillTool.inputSchema ?? {}) as Record<string, unknown>);
+    expect(schemaKeys).toContain('stagingId');
+    expect(schemaKeys).not.toContain('body');
+    expect(schemaKeys).not.toContain('markdown');
+
+    const res = await callTool(tools, 'propose_draft_skill_version', {
+      changeId: 'chg-skill-v2',
+      stagingId: 'stg-1234567890abcdef12345678',
+      registerInConfig: true,
+      skillsSchema: 'cap_skills_beta',
+      note: 'Stage v2',
+    });
+    expect(res.isError).toBeUndefined();
+    const out = unwrapUntrusted(res, 'propose_draft_skill_version') as {
+      publishNotice: string;
+      publishCommands: string[];
+      caveats: string[];
+    };
+    expect(out.publishNotice).toBe(SKILL_UC_PUBLISH_NOTICE);
+    expect(out.publishCommands).toHaveLength(3);
+    expect(out.publishCommands[0]).toContain(
+      'databricks ai-gateway create-skill schemas/test_cat.cap_skills_beta team-changelog-v2'
+    );
+    expect(out.publishCommands[1]).toContain('/Volumes/test_cat/cap_ops/inputs/');
+    expect(out.publishCommands[1]).toContain(
+      'skills/team-changelog/v2/team-changelog dbfs:/Skills/test_cat/cap_skills_beta/team-changelog-v2'
+    );
+    expect(out.publishCommands[2]).toContain(
+      'databricks ai-gateway finalize-skill skills/test_cat.cap_skills_beta.team-changelog-v2'
+    );
+
+    expect(proposals).toHaveLength(1);
+    expect(proposals[0].action).toBe('draft_skill_version');
+    expect(proposals[0].overlayFiles).toHaveLength(2);
+    expect(proposals[0].previousVersionDiff?.baseVersion).toBe(1);
+  });
+
+  it('propose_draft_set_skills validates <catalog>.<cap_skills_stable|cap_skills_beta>.<name>-v<N> and rejects invalid schema', async () => {
+    const { deps } = makeSkillToolDeps('alice@example.com');
+    const tools = createAssistantTools(deps);
+
+    const bad = await callTool(tools, 'propose_draft_set_skills', {
+      changeId: 'chg-skills-bad',
+      names: ['test_cat.cap_skills_candidate.release-notes-v2'],
+    });
+    expect(bad.isError).toBe(true);
+    expect(bad.content[0].text).toContain('cap_skills_beta, cap_skills_stable');
+
+    const ok = await callTool(tools, 'propose_draft_set_skills', {
+      changeId: 'chg-skills-ok',
+      names: ['test_cat.cap_skills_stable.release-notes-v2', 'test_cat.cap_skills_beta.team-changelog-v2'],
+    });
+    expect(ok.isError).toBeUndefined();
+    const out = unwrapUntrusted(ok, 'propose_draft_set_skills') as { publishNotice: string };
+    expect(out.publishNotice).toBe(SKILL_UC_PUBLISH_NOTICE);
   });
 });

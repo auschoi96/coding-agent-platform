@@ -45,6 +45,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { DraftRunWatch } from '@/components/DraftRunWatch';
+import { SkillProposalDetails } from '@/components/SkillProposalDetails';
 import {
   CAP_RECHECK_SETUP_EVENT,
   CAP_SETUP_STATE_CHANGED_EVENT,
@@ -442,6 +443,7 @@ export function DraftProposalCard({
           <span>{OFFER_SYSTEM_AI_ACK_LABEL}</span>
         </label>
       )}
+      <SkillProposalDetails proposal={proposal} />
 
       {state.status === 'expired' && (
         <Alert className="border-warning/40 bg-warning/10 py-2">

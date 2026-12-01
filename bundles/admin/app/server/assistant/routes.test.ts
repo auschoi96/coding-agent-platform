@@ -9,9 +9,11 @@ import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
 import type { Application, Request, Response } from 'express';
 import type { SDKMessage, SDKResultSuccess } from '@anthropic-ai/claude-agent-sdk';
-import type { AssistantSseEvent } from '../../shared/assistant-types';
+import { SKILL_UC_PUBLISH_NOTICE, type AssistantSseEvent } from '../../shared/assistant-types';
 import type { PriceEntry } from '../../shared/cost-preview';
 import { TOUR_STOPS, WELCOME_CARDS, buildTourGuidePromptSection } from '../../shared/tour-content';
+import { sha256Hex } from '../input-edits';
+import { StagedSkillStore, stagingUserHashOf } from '../skills-staging';
 import { LoopbackBroker } from './broker';
 import { DRAFT_EXPIRED_ERROR, DRAFT_PROPOSAL_TTL_MS, DraftConfirmStore } from './draft-confirm';
 import { AssistantRateLimiter, type QueryRunner } from './runtime';
@@ -922,6 +924,27 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
 
   it('every registered draft tool in ASSISTANT_DRAFT_TOOL_NAMES has a working confirm-draft path', async () => {
     const store = new DraftConfirmStore();
+    const stagedSkillStore = new StagedSkillStore();
+    const stagedMd = '---\nname: route-skill\ndescription: "Route confirm test skill"\n---\n\n# Route Skill\n';
+    const stagedSha = sha256Hex(stagedMd);
+    stagedSkillStore.save({
+      stagingId: 'stg-abcdef0123456789abcdef01',
+      userId: 'alice@example.com',
+      stagingUserHash: stagingUserHashOf('alice@example.com'),
+      catalog: 'cap_cat',
+      target: 'prod',
+      skillName: 'route-skill',
+      description: 'Route confirm test skill',
+      latestExistingVersion: null,
+      suggestedVersion: 1,
+      previousVersionDiff: null,
+      files: [
+        { relPath: 'SKILL.md', bytes: Buffer.byteLength(stagedMd, 'utf8'), sha256: stagedSha, content: stagedMd },
+      ],
+      filesManifest: { 'SKILL.md': stagedSha },
+      totalBytes: Buffer.byteLength(stagedMd, 'utf8'),
+      volumePrefix: `/Volumes/cap_cat/cap_evals/benchmark_sessions/_skills_staging/${stagingUserHashOf('alice@example.com')}/stg-abcdef0123456789abcdef01`,
+    });
     const runNowActions: string[] = [];
     const installPayload = {
       environment: 'prod',
@@ -939,6 +962,7 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
     let capturedDeps: AssistantToolDeps | null = null;
     const { invoke } = makeTestApp({
       draftConfirmStore: store,
+      stagedSkillStore,
       getOboToken: () => Promise.resolve('dapi_obo_test_token_123456'),
       loadPrices: () => Promise.resolve(FITTED_PRICES),
       createMcpServer: (toolDeps) => {
@@ -1183,6 +1207,19 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
         },
         note: 'Add own-work suite',
       },
+      propose_draft_skill_version: {
+        changeId: 'skill-ver-1',
+        stagingId: 'stg-abcdef0123456789abcdef01',
+        version: 1,
+        registerInConfig: true,
+        skillsSchema: 'cap_skills_stable',
+        note: 'Draft staged skill',
+      },
+      propose_draft_set_skills: {
+        changeId: 'skills-cfg-1',
+        names: ['cap_cat.cap_skills_stable.release-notes-v2'],
+        note: 'Enable release-notes-v2',
+      },
     };
 
     for (const prefixedName of ASSISTANT_DRAFT_TOOL_NAMES) {
@@ -1226,6 +1263,14 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
     }
 
     expect(runNowActions).toHaveLength(ASSISTANT_DRAFT_TOOL_NAMES.length);
+
+    const sysPrompt = buildAssistantSystemPrompt(ENV);
+    expect(sysPrompt).toContain(SKILL_UC_PUBLISH_NOTICE);
+    expect(sysPrompt).toContain('read_staged_skill');
+    expect(sysPrompt).toContain('propose_draft_skill_version');
+    expect(sysPrompt).toContain('databricks ai-gateway create-skill');
+    expect(sysPrompt).toContain('databricks fs cp -r --overwrite');
+    expect(sysPrompt).toContain('databricks ai-gateway finalize-skill');
   });
 
   it('runs tool runSql and apiCall strictly inside asUser OBO context (never as SP)', async () => {
