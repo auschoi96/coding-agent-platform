@@ -21,6 +21,7 @@ import type {
   PendingDraftProposal,
 } from '../../shared/assistant-types';
 import type { PriceEntry } from '../../shared/cost-preview';
+import { buildTourGuidePromptSection } from '../../shared/tour-content';
 import { loadPricesAsUser } from '../benchmarks';
 import { isValidChangeId } from '../change-binding';
 import {
@@ -275,6 +276,8 @@ export function buildAssistantSystemPrompt(env: KitEnv): string {
       `${ADMIN_UPGRADE_RIGHTS_SENTENCE} ` +
       "The assistant cannot and will not build, download, upload, or import releases or run anything with admin rights; upgrades require a workspace admin running the bootstrap notebook (`mode = upgrade`), and the admin must always compare and trust only the release page's anchor, never only what is shown here or in the volume.",
     '- Be concise, accurate, and cite exact change IDs, run IDs, and verdicts.',
+    '',
+    buildTourGuidePromptSection(),
   ].join('\n');
 }
 

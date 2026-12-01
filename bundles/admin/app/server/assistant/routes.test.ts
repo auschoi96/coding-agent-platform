@@ -11,6 +11,7 @@ import type { Application, Request, Response } from 'express';
 import type { SDKMessage, SDKResultSuccess } from '@anthropic-ai/claude-agent-sdk';
 import type { AssistantSseEvent } from '../../shared/assistant-types';
 import type { PriceEntry } from '../../shared/cost-preview';
+import { TOUR_STOPS, WELCOME_CARDS, buildTourGuidePromptSection } from '../../shared/tour-content';
 import { LoopbackBroker } from './broker';
 import { DRAFT_EXPIRED_ERROR, DRAFT_PROPOSAL_TTL_MS, DraftConfirmStore } from './draft-confirm';
 import { AssistantRateLimiter, type QueryRunner } from './runtime';
@@ -1412,6 +1413,19 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
     expect(prompt).toContain('propose_draft_restore_model_service');
     expect(prompt).toContain('propose_draft_set_model_service_users');
     expect(prompt).toContain('propose_draft_set_harness_models');
+  });
+
+  it('buildAssistantSystemPrompt embeds the shared tour guide section from tour-content.ts (single source of truth)', () => {
+    const prompt = buildAssistantSystemPrompt(ENV);
+    expect(prompt).toContain(buildTourGuidePromptSection());
+    expect(prompt).toContain('never starts a tour by itself');
+    expect(prompt).toContain('never approves or applies changes');
+    for (const card of WELCOME_CARDS) {
+      expect(prompt).toContain(card.title);
+    }
+    for (const stop of TOUR_STOPS) {
+      expect(prompt).toContain(stop.title);
+    }
   });
 
   it('wires confirm-draft end-to-end for edit_inputs & set_harness_models and refuses with 409 on OBO baseRelease or installedDigest drift', async () => {

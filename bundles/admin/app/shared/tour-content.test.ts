@@ -1,0 +1,204 @@
+import { describe, expect, it } from 'vitest';
+import {
+  FIRST_TIMER_STARTER_PROMPTS,
+  GETTING_STARTED_ITEMS_META,
+  GLOSSARY_TERMS,
+  PAGE_PLAIN_COPY,
+  TOUR_STOPS,
+  WELCOME_CARDS,
+  buildTourGuidePromptSection,
+} from './tour-content';
+
+export function stripInlineCodeSpans(input: string): string {
+  return input.replace(/`[^`]*`/g, ' ');
+}
+
+const BANNED_PROSE_RULES: ReadonlyArray<{ name: string; pattern: RegExp }> = [
+  { name: 'ticket number (#123)', pattern: /#\d+/ },
+  { name: 'milestone label (M1..M99)', pattern: /\bM\d+\b/ },
+  { name: 'PR milestone label (PR-*)', pattern: /\bPR-\w+/ },
+  { name: 'Release letter label (Release A..Z)', pattern: /\bRelease [A-Z]\b/ },
+  { name: 'gap register reference (gap 29)', pattern: /\bgap\s+\d+\b/i },
+  { name: 'internal name Isaac', pattern: /\bIsaac\b/i },
+  { name: 'internal CLI/SP name cap-*', pattern: /\bcap-(?:deploy|ci|eval|evals|trial|probe|[a-z0-9_-]+)\b/i },
+  { name: 'internal schema name cap_*', pattern: /\bcap_(?:obs|evals|ops|gateway|traces|assistant)\b/i },
+  { name: 'internal table prefix harbor_*', pattern: /\bharbor_[a-z0-9_]*/i },
+  { name: 'unexplained acronym OBO', pattern: /\bOBO\b/ },
+  { name: 'unexplained acronym SCIM', pattern: /\bSCIM\b/ },
+  { name: 'internal tool name Terraform', pattern: /\bTerraform\b/i },
+  { name: 'internal acronym DABs', pattern: /\bDABs?\b/ },
+  { name: 'internal library acronym SWR', pattern: /\bSWR\b/ },
+  { name: 'quickstart section pointer', pattern: /quickstart section/i },
+];
+
+export function findBannedProseViolations(rawText: string): string[] {
+  const prose = stripInlineCodeSpans(rawText);
+  const hits: string[] = [];
+  for (const rule of BANNED_PROSE_RULES) {
+    const match = rule.pattern.exec(prose);
+    if (match) {
+      hits.push(`${rule.name}: "${match[0]}"`);
+    }
+  }
+  return hits;
+}
+
+function collectStringLeaves(node: unknown, prefix: string, out: Array<{ path: string; value: string }>): void {
+  if (typeof node === 'string') {
+    out.push({ path: prefix, value: node });
+    return;
+  }
+  if (Array.isArray(node)) {
+    node.forEach((item, idx) => collectStringLeaves(item, `${prefix}[${idx}]`, out));
+    return;
+  }
+  if (typeof node === 'object' && node !== null) {
+    for (const [k, v] of Object.entries(node)) {
+      collectStringLeaves(v, prefix ? `${prefix}.${k}` : k, out);
+    }
+  }
+}
+
+describe('shared/tour-content — canonical structure & tour stop invariants', () => {
+  it('defines the 4 welcome value cards aligned with start-here.md, each with a "so that" benefit clause', () => {
+    expect(WELCOME_CARDS.map((c) => c.title)).toEqual(['Control', 'Cost you can see', 'Safety', 'Evidence']);
+    for (const card of WELCOME_CARDS) {
+      expect(card.description.trim().length).toBeGreaterThan(20);
+      expect(card.description).toMatch(/\bso that\b/);
+      expect(card.iconKey.trim().length).toBeGreaterThan(0);
+    }
+  });
+
+  it('defines all 8 tour stops with non-empty fields, "empty on a new install" framing, and unique data-tour targets', () => {
+    expect(TOUR_STOPS.map((s) => s.id)).toEqual([
+      'overview',
+      'fleet',
+      'models',
+      'evals',
+      'benchmarks',
+      'changes',
+      'deployments',
+      'assistant',
+    ]);
+
+    const targets = new Set<string>();
+    for (const stop of TOUR_STOPS) {
+      expect(stop.title.trim().length, `${stop.id}: title`).toBeGreaterThan(0);
+      expect(stop.whatItShows.trim().length, `${stop.id}: whatItShows`).toBeGreaterThan(0);
+      expect(stop.whyItMatters.trim().length, `${stop.id}: whyItMatters`).toBeGreaterThan(0);
+      expect(stop.oneThingToDo.trim().length, `${stop.id}: oneThingToDo`).toBeGreaterThan(0);
+      expect(stop.emptyMeans.trim().length, `${stop.id}: emptyMeans`).toBeGreaterThan(0);
+      expect(stop.emptyMeans, `${stop.id}: emptyMeans pattern`).toMatch(
+        /^This is empty on a new install because .+; it fills in after you .+\.$/
+      );
+      expect(stop.targetSelector).toBe(`[data-tour="${stop.id}"]`);
+      expect(targets.has(stop.targetSelector), `duplicate targetSelector ${stop.targetSelector}`).toBe(false);
+      targets.add(stop.targetSelector);
+
+      if (stop.id === 'assistant') {
+        expect(stop.opensDrawer).toBe(true);
+        expect(stop.route).toBeNull();
+      } else {
+        expect(stop.opensDrawer).toBe(false);
+        expect(stop.route).toMatch(/^\//);
+      }
+    }
+    expect(targets.size).toBe(8);
+  });
+
+  it('defines all 7 Getting Started checklist items and starter prompts', () => {
+    expect(FIRST_TIMER_STARTER_PROMPTS).toEqual(['Give me a tour', 'What can I do here?', 'What should I do first?']);
+
+    expect(GETTING_STARTED_ITEMS_META.map((i) => i.id)).toEqual([
+      'install_healthy',
+      'model_access_set',
+      'first_benchmark_added',
+      'baseline_accepted',
+      'developer_connected',
+      'assistant_tried',
+      'secret_expiry_recorded',
+    ]);
+
+    for (const item of GETTING_STARTED_ITEMS_META) {
+      expect(item.title.trim().length).toBeGreaterThan(0);
+      expect(item.whyItMatters.trim().length).toBeGreaterThan(0);
+      expect(item.actionLabel.trim().length).toBeGreaterThan(0);
+      expect(item.actionPath.startsWith('/')).toBe(true);
+      expect(['route', 'assistant']).toContain(item.actionKind);
+    }
+  });
+
+  it('renders buildTourGuidePromptSection from the shared constants and states the UI tour & approval boundaries', () => {
+    const section = buildTourGuidePromptSection();
+    expect(section).toContain('never starts a tour by itself');
+    expect(section).toContain('never approves or applies changes');
+    for (const card of WELCOME_CARDS) {
+      expect(section).toContain(card.title);
+    }
+    for (const stop of TOUR_STOPS) {
+      expect(section).toContain(stop.title);
+      expect(section).toContain(stop.whatItShows);
+    }
+  });
+});
+
+describe('shared/tour-content — plain-language prose lint (zero internal jargon outside code spans)', () => {
+  it('scans every user-facing string across WELCOME_CARDS, TOUR_STOPS, PAGE_PLAIN_COPY, GLOSSARY_TERMS, GETTING_STARTED_ITEMS_META, FIRST_TIMER_STARTER_PROMPTS, and buildTourGuidePromptSection', () => {
+    const entries: Array<{ path: string; value: string }> = [];
+
+    WELCOME_CARDS.forEach((c, idx) => {
+      entries.push({ path: `WELCOME_CARDS[${idx}].title`, value: c.title });
+      entries.push({ path: `WELCOME_CARDS[${idx}].description`, value: c.description });
+    });
+
+    TOUR_STOPS.forEach((s, idx) => {
+      entries.push({ path: `TOUR_STOPS[${idx}].title`, value: s.title });
+      entries.push({ path: `TOUR_STOPS[${idx}].whatItShows`, value: s.whatItShows });
+      entries.push({ path: `TOUR_STOPS[${idx}].whyItMatters`, value: s.whyItMatters });
+      entries.push({ path: `TOUR_STOPS[${idx}].oneThingToDo`, value: s.oneThingToDo });
+      entries.push({ path: `TOUR_STOPS[${idx}].emptyMeans`, value: s.emptyMeans });
+    });
+
+    collectStringLeaves(PAGE_PLAIN_COPY, 'PAGE_PLAIN_COPY', entries);
+    collectStringLeaves(GLOSSARY_TERMS, 'GLOSSARY_TERMS', entries);
+
+    GETTING_STARTED_ITEMS_META.forEach((item, idx) => {
+      entries.push({ path: `GETTING_STARTED_ITEMS_META[${idx}].title`, value: item.title });
+      entries.push({ path: `GETTING_STARTED_ITEMS_META[${idx}].whyItMatters`, value: item.whyItMatters });
+      entries.push({ path: `GETTING_STARTED_ITEMS_META[${idx}].actionLabel`, value: item.actionLabel });
+    });
+
+    FIRST_TIMER_STARTER_PROMPTS.forEach((prompt, idx) => {
+      entries.push({ path: `FIRST_TIMER_STARTER_PROMPTS[${idx}]`, value: prompt });
+    });
+
+    entries.push({ path: 'buildTourGuidePromptSection()', value: buildTourGuidePromptSection() });
+
+    expect(entries.length).toBeGreaterThan(100);
+
+    const failures: string[] = [];
+    for (const entry of entries) {
+      const violations = findBannedProseViolations(entry.value);
+      for (const v of violations) {
+        failures.push(`${entry.path} -> ${v}`);
+      }
+    }
+
+    expect(failures).toEqual([]);
+  });
+
+  it('catches every banned internal jargon token in prose while allowing backtick code spans', () => {
+    expect(findBannedProseViolations('Fix tracked in #203')).not.toEqual([]);
+    expect(findBannedProseViolations('Added in M17 and PR-J1 during Release K')).toHaveLength(3);
+    expect(findBannedProseViolations('Matches Isaac parity via cap-deploy and cap-probe')).not.toEqual([]);
+    expect(findBannedProseViolations('Reads cap_obs, cap_evals, cap_ops, cap_gateway, and harbor_trials')).not.toEqual(
+      []
+    );
+    expect(findBannedProseViolations('Uses OBO, SCIM, Terraform, DABs, and SWR caching')).toHaveLength(5);
+    expect(findBannedProseViolations('No secret recorded yet (see quickstart section 9).')).not.toEqual([]);
+    expect(findBannedProseViolations('Not in audit log (gap 29).')).not.toEqual([]);
+
+    // Inline code spans (`cap-admin`, `ug`) are permitted when referring to literal app/command names.
+    expect(findBannedProseViolations('Open the app named `cap-admin` or run `ug configure`.')).toEqual([]);
+  });
+});
