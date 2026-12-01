@@ -22,6 +22,7 @@ import { registerWarmup } from './warmup';
 import { DraftConfirmStore } from './assistant/draft-confirm';
 import { registerAssistantRoutes } from './assistant/routes';
 import { registerGettingStarted } from './getting-started';
+import { registerActionRoutes } from './actions/routes';
 
 const env = kitEnv();
 
@@ -123,6 +124,7 @@ createApp({
       registerAssistantRoutes(app, asUser, { ...env, warehouse }, { draftConfirmStore, spGet: get }); // M17 Phase 2: In-App Kit Assistant
       registerGettingStarted(app, asUser, { ...env, warehouse }); // M2: First-Time Experience checklist
       registerWarmup(app, asUser, { warehouse }); // II-3: lightweight SELECT 1 warehouse warm-up on app open
+      registerActionRoutes(app, asUser, { ...env, warehouse }); // Release L: Closed App Actions Broker
     });
   },
 }).catch(console.error);

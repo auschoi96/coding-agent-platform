@@ -1,0 +1,228 @@
+import { useState } from 'react';
+import {
+  Alert,
+  AlertDescription,
+  AlertTitle,
+  Badge,
+  Button,
+  Card,
+  CardContent,
+  CardFooter,
+  CardHeader,
+  CardTitle,
+  Checkbox,
+  Label,
+} from '@databricks/appkit-ui/react';
+import { AlertTriangle, CheckCircle2, Play, ShieldAlert } from 'lucide-react';
+import {
+  APP_ACTIONS_AUDIT_NOTICE,
+  SPEND_COUNTING_NOTE,
+  formatUnknownCostWarning,
+  hasInvisibleUnicode,
+  segmentInvisibleUnicode,
+  type ConfirmActionResponse,
+  type PrepareActionResponse,
+} from '../../../shared/action-types';
+import { confirmAppAction } from '@/lib/actions';
+
+export function VisibleUnicodeText({ text }: { text: string }) {
+  const segments = segmentInvisibleUnicode(text);
+  const keyed: Array<{ key: string; text: string; isInvisible: boolean }> = [];
+  let offset = 0;
+  for (const seg of segments) {
+    keyed.push({
+      key: `${offset}:${seg.isInvisible ? 'inv' : 'txt'}`,
+      text: seg.text,
+      isInvisible: seg.isInvisible,
+    });
+    offset += seg.text.length;
+  }
+  return (
+    <span>
+      {keyed.map((seg) =>
+        seg.isInvisible ? (
+          <span
+            key={seg.key}
+            data-invisible-unicode="true"
+            className="mx-0.5 inline-block rounded bg-red-600/15 px-1 font-mono text-xs font-semibold text-red-600"
+          >
+            {seg.text}
+          </span>
+        ) : (
+          <span key={seg.key}>{seg.text}</span>
+        )
+      )}
+    </span>
+  );
+}
+
+export interface ActionConfirmCardProps {
+  prepared: PrepareActionResponse;
+  onConfirmed?: (result: ConfirmActionResponse) => void;
+  onCancel?: () => void;
+}
+
+export function ActionConfirmCard({ prepared, onConfirmed, onCancel }: ActionConfirmCardProps) {
+  const { card } = prepared;
+  const [ackUnknownCost, setAckUnknownCost] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [result, setResult] = useState<ConfirmActionResponse | null>(null);
+
+  const hasInvisible =
+    card.has_invisible_unicode ||
+    (card.reason ? hasInvisibleUnicode(card.reason) : false) ||
+    (card.target_part ? hasInvisibleUnicode(card.target_part) : false) ||
+    hasInvisibleUnicode(card.params_summary);
+
+  const confirmDisabled = submitting || Boolean(result) || (card.requires_unknown_cost_ack && !ackUnknownCost);
+
+  const handleConfirm = async () => {
+    setSubmitting(true);
+    setError(null);
+    try {
+      const res = await confirmAppAction({
+        confirm_token: prepared.confirm_token,
+        ...(card.requires_unknown_cost_ack ? { acknowledge_unknown_cost: ackUnknownCost } : {}),
+      });
+      setResult(res);
+      onConfirmed?.(res);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <Card className="border-border/80">
+      <CardHeader className="pb-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <CardTitle className="text-base">Confirm Eval Launch ({card.job_key})</CardTitle>
+          <div className="flex items-center gap-2">
+            {hasInvisible && (
+              <Badge variant="destructive" data-testid="invisible-unicode-badge">
+                Invisible Unicode detected
+              </Badge>
+            )}
+            <Badge variant="outline">{card.action_name}</Badge>
+          </div>
+        </div>
+      </CardHeader>
+
+      <CardContent className="space-y-3 text-sm">
+        <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 rounded-md border bg-muted/30 p-3">
+          <div>
+            <span className="text-muted-foreground">Suite:</span> <code className="text-xs">{card.suite}</code>
+          </div>
+          <div>
+            <span className="text-muted-foreground">Arms:</span>{' '}
+            <code className="text-xs">
+              {card.arms.length === 0 ? 'current' : `current + ${card.arms.map((a) => a.name).join(', ')}`}
+            </code>
+          </div>
+          <div>
+            <span className="text-muted-foreground">Attempts:</span> {card.attempts}
+          </div>
+          <div>
+            <span className="text-muted-foreground">Concurrency:</span> {card.n_concurrent}
+          </div>
+          <div>
+            <span className="text-muted-foreground">Estimated cost:</span>{' '}
+            {card.estimated_cost_usd === null ? (
+              <span className="font-medium text-amber-600">unknown</span>
+            ) : (
+              <span>${card.estimated_cost_usd.toFixed(2)}</span>
+            )}
+          </div>
+          <div>
+            <span className="text-muted-foreground">24h spend:</span> ${card.daily_spent_usd.toFixed(2)} / $
+            {card.daily_cap_usd.toFixed(2)}
+          </div>
+          <div className="col-span-2 text-xs text-muted-foreground">
+            <span>{card.cost_basis_note}</span> · <span>{card.spend_counting_note || SPEND_COUNTING_NOTE}</span>
+          </div>
+          {card.target_part && (
+            <div className="col-span-2">
+              <span className="text-muted-foreground">Target part:</span> <VisibleUnicodeText text={card.target_part} />
+            </div>
+          )}
+          {card.reason && (
+            <div className="col-span-2">
+              <span className="text-muted-foreground">Reason:</span> <VisibleUnicodeText text={card.reason} />
+            </div>
+          )}
+          <div className="col-span-2 text-xs text-muted-foreground">
+            Params SHA-256: <code title={card.params_sha256}>{card.params_sha256.slice(0, 16)}…</code> · Signed in as{' '}
+            <span>{card.clicked_by}</span>
+          </div>
+        </div>
+
+        <Alert>
+          <ShieldAlert className="h-4 w-4" />
+          <AlertTitle>Audit log notice</AlertTitle>
+          <AlertDescription>{card.audit_notice || APP_ACTIONS_AUDIT_NOTICE}</AlertDescription>
+        </Alert>
+
+        {card.requires_unknown_cost_ack && (
+          <Alert variant="destructive">
+            <AlertTriangle className="h-4 w-4" />
+            <AlertTitle>Unknown cost</AlertTitle>
+            <AlertDescription className="space-y-2">
+              <p>{card.unknown_cost_warning ?? formatUnknownCostWarning(card.max_launch_usd, card.daily_cap_usd)}</p>
+              <div className="flex items-center gap-2 pt-1">
+                <Checkbox
+                  id="ack-unknown-cost"
+                  checked={ackUnknownCost}
+                  onCheckedChange={(v) => setAckUnknownCost(v === true)}
+                />
+                <Label htmlFor="ack-unknown-cost" className="cursor-pointer text-xs font-medium">
+                  I acknowledge the estimated cost is unknown and unpriced models are never treated as $0
+                </Label>
+              </div>
+            </AlertDescription>
+          </Alert>
+        )}
+
+        {error && (
+          <Alert variant="destructive">
+            <AlertTriangle className="h-4 w-4" />
+            <AlertTitle>Launch refused</AlertTitle>
+            <AlertDescription>{error}</AlertDescription>
+          </Alert>
+        )}
+
+        {result && (
+          <Alert>
+            <CheckCircle2 className="h-4 w-4 text-emerald-600" />
+            <AlertTitle>Eval run started (run {result.run_id})</AlertTitle>
+            <AlertDescription>
+              {result.result_ref ? (
+                <a href={result.result_ref} target="_blank" rel="noreferrer" className="underline">
+                  Open Databricks Job run {result.run_id}
+                </a>
+              ) : (
+                <span>
+                  Job {result.job_id} run {result.run_id} started.
+                </span>
+              )}
+              {result.audit_warning && <p className="mt-1 text-xs text-amber-600">{result.audit_warning}</p>}
+            </AlertDescription>
+          </Alert>
+        )}
+      </CardContent>
+
+      <CardFooter className="flex justify-end gap-2">
+        {onCancel && (
+          <Button variant="outline" onClick={onCancel} disabled={submitting}>
+            Cancel
+          </Button>
+        )}
+        <Button onClick={() => void handleConfirm()} disabled={confirmDisabled}>
+          <Play className="mr-1.5 h-3.5 w-3.5" />
+          {submitting ? 'Launching…' : 'Confirm & Launch'}
+        </Button>
+      </CardFooter>
+    </Card>
+  );
+}

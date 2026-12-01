@@ -1,0 +1,112 @@
+// Express routes for the closed App Actions Broker (Release L).
+//
+// Endpoints:
+// - GET  /api/cc/actions/status  (OBO-authenticated status + 24h spend + guardrails)
+// - POST /api/cc/actions/prepare (CSRF X-CAP-Request: 1, OBO-authenticated, returns HMAC confirm token + card)
+// - POST /api/cc/actions/confirm (CSRF X-CAP-Request: 1, OBO-authenticated, audit-before-launch, SP jobs/run-now)
+
+import type { Application, Request, Response } from 'express';
+import {
+  classifyDatabricksError,
+  databricksRequest,
+  nextActionForPermission,
+  runSqlStatement,
+  type ApiCall,
+  type AsUser,
+  type SqlRunner,
+} from '../install-record';
+import { appActionsEnv, errorMessage, type AppActionsEnv, type KitEnv } from '../kit';
+import { ActionRefused, createActionBroker } from './broker';
+import { ActionConfirmStore } from './confirm';
+
+export const ACTIONS_CSRF_HEADER = 'x-cap-request';
+
+export interface ActionRoutesDeps {
+  confirmStore?: ActionConfirmStore;
+  spApiCall?: ApiCall;
+  oboRunSql?: SqlRunner;
+  actionsEnv?: () => AppActionsEnv;
+  now?: () => number;
+  repoRoot?: string | null;
+  readSuiteBytes?: (repoRelPath: string) => Promise<Uint8Array | string | null> | Uint8Array | string | null;
+}
+
+function checkCsrfAndJson(req: Request): void {
+  const header = req.header(ACTIONS_CSRF_HEADER);
+  const isJson = Boolean(req.is('application/json'));
+  if (header !== '1' || !isJson) {
+    throw new ActionRefused(
+      'Missing or invalid CSRF header (requires Content-Type: application/json and X-CAP-Request: 1)',
+      400,
+      'Retry this action directly from the Command Center UI.'
+    );
+  }
+}
+
+export function registerActionRoutes(
+  app: Application,
+  asUser: AsUser,
+  env: KitEnv & { warehouse: string },
+  deps: ActionRoutesDeps = {}
+): void {
+  const spApiCall: ApiCall = deps.spApiCall ?? databricksRequest;
+  const rawSqlRunner: SqlRunner =
+    deps.oboRunSql ??
+    ((statement, params = {}) => runSqlStatement(env.warehouse, statement, params, databricksRequest));
+  const confirmStore = deps.confirmStore ?? new ActionConfirmStore({ now: deps.now });
+  const actionsEnvFn = deps.actionsEnv ?? (() => appActionsEnv());
+
+  const broker = createActionBroker({
+    env,
+    actionsEnv: actionsEnvFn,
+    confirmStore,
+    spApiCall,
+    now: deps.now,
+    repoRoot: deps.repoRoot,
+    readSuiteBytes: deps.readSuiteBytes,
+  });
+
+  const oboSqlFor =
+    (req: Request): SqlRunner =>
+    (statement, params = {}) =>
+      asUser(req, () => rawSqlRunner(statement, params));
+
+  const send = async (res: Response, statusOnOk: number, fn: () => Promise<unknown>): Promise<void> => {
+    try {
+      const body = await fn();
+      res.status(statusOnOk).json(body);
+    } catch (e) {
+      if (e instanceof ActionRefused) {
+        res.status(e.status).json({ error: errorMessage(e), nextAction: e.nextAction });
+        return;
+      }
+      if (classifyDatabricksError(e) === 'permission_denied') {
+        res.status(403).json({
+          error: errorMessage(e),
+          nextAction: nextActionForPermission(e, { catalog: env.catalog, kitFolder: env.kitFolder }),
+        });
+        return;
+      }
+      res.status(502).json({
+        error: errorMessage(e),
+        nextAction: 'Retry in a few seconds; if this persists, verify the SQL warehouse and cap-evals bundle.',
+      });
+    }
+  };
+
+  app.get('/api/cc/actions/status', (req, res) => send(res, 200, () => broker.getStatus(oboSqlFor(req))));
+
+  app.post('/api/cc/actions/prepare', (req, res) =>
+    send(res, 200, async () => {
+      checkCsrfAndJson(req);
+      return broker.prepareLaunchEval(oboSqlFor(req), req.body);
+    })
+  );
+
+  app.post('/api/cc/actions/confirm', (req, res) =>
+    send(res, 200, async () => {
+      checkCsrfAndJson(req);
+      return broker.confirmLaunchEval(oboSqlFor(req), req.body);
+    })
+  );
+}

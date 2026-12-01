@@ -10,12 +10,24 @@ import {
 } from './kit';
 
 describe('kitEnv', () => {
-  it('adds a scheme to the injected host', () => {
-    expect(kitEnv({ DATABRICKS_HOST: 'x.cloud.databricks.com', CAP_CATALOG: 'c' }).workspaceUrl).toBe(
-      'https://x.cloud.databricks.com'
-    );
+  it('adds a scheme to the injected host and reads evalAppId and workspaceId', () => {
+    const env = kitEnv({
+      DATABRICKS_HOST: 'x.cloud.databricks.com',
+      CAP_CATALOG: 'c',
+      CAP_EVAL_APP_ID: 'eval-sp-1',
+      DATABRICKS_WORKSPACE_ID: ' 747465 ',
+    });
+    expect(env.workspaceUrl).toBe('https://x.cloud.databricks.com');
+    expect(env.evalAppId).toBe('eval-sp-1');
+    expect(env.workspaceId).toBe('747465');
     expect(kitEnv({ DATABRICKS_HOST: 'https://y' }).workspaceUrl).toBe('https://y');
+    expect(kitEnv({ CAP_WORKSPACE_ID: ' 7474655965767547 ', DATABRICKS_WORKSPACE_ID: '999' }).workspaceId).toBe(
+      '7474655965767547'
+    );
+    expect(kitEnv({ DATABRICKS_WORKSPACE_ID: '123' }).workspaceId).toBe('123');
     expect(kitEnv({}).target).toBe('dev');
+    expect(kitEnv({}).evalAppId).toBe('');
+    expect(kitEnv({}).workspaceId).toBeUndefined();
   });
 });
 
