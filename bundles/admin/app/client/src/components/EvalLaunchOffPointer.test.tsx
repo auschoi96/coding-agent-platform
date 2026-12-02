@@ -21,7 +21,7 @@ import { AssistantAvailabilityProvider, resetAssistantAvailabilityCache } from '
 import { installTestDom, mountReact } from '@/lib/test-dom';
 import { EVAL_LAUNCH_OFF_COPY } from '../../../shared/tour-content';
 
-type Node = { childNodes?: unknown[]; textContent?: string | null; getAttribute?: (k: string) => string | null };
+type Node = { childNodes?: unknown[]; textContent?: string; getAttribute?: (k: string) => string | null };
 
 function byTestId(root: Node, id: string): Node | null {
   if (root.getAttribute?.('data-testid') === id) return root;
@@ -61,13 +61,11 @@ describe('EvalLaunchOffPointer', () => {
     );
     const text = dom.container.textContent ?? '';
     expect(text).toContain('bundles.admin.allow_eval_launch');
-    expect(byTestId(dom.container as unknown as Node, 'eval-launch-off-manual')?.textContent).toContain(
-      'cap-draft-change'
-    );
+    expect(byTestId(dom.container, 'eval-launch-off-manual')?.textContent).toContain('cap-draft-change');
     expect(text).toContain('kit-admin');
     expect(text).toContain('docs/admin-playbook.md');
     expect(text).toContain('$25 a launch, $30 a day');
-    expect(byTestId(dom.container as unknown as Node, 'eval-launch-off-ask-assistant')).toBeNull();
+    expect(byTestId(dom.container, 'eval-launch-off-ask-assistant')).toBeNull();
     mounted.unmount();
   });
 
@@ -82,8 +80,8 @@ describe('EvalLaunchOffPointer', () => {
       </AssistantAvailabilityProvider>,
       dom.container
     );
-    expect(byTestId(dom.container as unknown as Node, 'eval-launch-off-manual')).not.toBeNull();
-    const ask = byTestId(dom.container as unknown as Node, 'eval-launch-off-ask-assistant');
+    expect(byTestId(dom.container, 'eval-launch-off-manual')).not.toBeNull();
+    const ask = byTestId(dom.container, 'eval-launch-off-ask-assistant');
     expect(ask?.textContent).toContain(EVAL_LAUNCH_OFF_COPY.assistantLabel);
     click(ask);
     expect(before).toHaveBeenCalledTimes(1);
