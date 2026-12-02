@@ -63,7 +63,7 @@ function WorkspaceInstall({ ws }: { ws: ReturnType<typeof useJson<WorkspaceStatu
   return (
     <Panel
       title="Workspace install record & recent approvals"
-      description="Live cap-deploy release, inputs digest, last applied change, and recent change_approvals_v1 rows"
+      description="Active release, current settings digest, last applied change, and recent human approvals"
       source="<kit_folder>/.cap-deploy/install.json and cap_obs.change_approvals_v1, read as you"
       icon={<ShieldCheck />}
       iconTone={tone}
@@ -307,7 +307,7 @@ function LastPlanRecordedPanel({
   return (
     <Panel
       title="Last plan recorded"
-      description="Nightly drift check schedule and latest CI plan or deploy recorded in cap_obs.ci_runs paired with live bundle deployment state"
+      description="Nightly drift check schedule and the latest plan or deployment recorded for this workspace paired with live bundle state"
       source="cap_obs.ci_runs, cap-deploy-<env> schedule, and <kit_folder>/.bundle/<bundle>/<target>/state"
       icon={<GitCompareArrows />}
       iconTone={tone}
@@ -433,7 +433,7 @@ function CiRuns({
 
   return (
     <Panel
-      title={showNightlyChecks ? 'Nightly checks, newest first' : 'CI runs that plan or deploy, newest first'}
+      title={showNightlyChecks ? 'Nightly drift checks, newest first' : 'Deployments and plans, newest first'}
       description={
         showNightlyChecks ? (
           <>
@@ -443,9 +443,9 @@ function CiRuns({
           </>
         ) : (
           <>
-            A pull-request row is a plan on GitHub&apos;s test merge commit: what that PR would change. A merge to main
-            or a manual run is what was deployed (a manual run deploys the branch it ran on). bundles/evals always plans
-            3 changes: its Jobs carry the commit as a parameter.
+            Each row records one stage applied by <code className="font-mono">cap-deploy</code> (workspace installs and
+            change sets) or a Git CI plan/deploy. Evals always plans updates when its Jobs carry the release commit as a
+            parameter.
           </>
         )
       }
@@ -463,7 +463,7 @@ function CiRuns({
           aria-pressed={showNightlyChecks}
           onClick={onToggleNightlyChecks}
         >
-          {showNightlyChecks ? 'Show deploys & PR plans' : 'Show nightly checks'}
+          {showNightlyChecks ? 'Show deployments & plans' : 'Show nightly checks'}
         </Button>
       }
       asOf={activeQuery.asOf}

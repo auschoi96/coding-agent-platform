@@ -726,7 +726,7 @@ describe('DeploymentsPage (IV-4 Last plan recorded & nightly drift check)', () =
       try {
         // 1. Default history view excludes cap-deploy-plan rows and does not auto-start drift_check_history
         const defaultText = dom.container.textContent;
-        expect(defaultText).toContain('CI runs that plan or deploy, newest first');
+        expect(defaultText).toContain('Deployments and plans, newest first');
         expect(defaultText).toContain('Show nightly checks');
         expect(defaultText).toContain('deployed (merge to main)');
         expect(defaultText).not.toContain('leaked-plan-target');
@@ -741,8 +741,8 @@ describe('DeploymentsPage (IV-4 Last plan recorded & nightly drift check)', () =
         click(findButton(dom.container, 'Show nightly checks'));
 
         const nightlyText = dom.container.textContent;
-        expect(nightlyText).toContain('Nightly checks, newest first');
-        expect(nightlyText).toContain('Show deploys & PR plans');
+        expect(nightlyText).toContain('Nightly drift checks, newest first');
+        expect(nightlyText).toContain('Show deployments & plans');
         expect(nightlyText).toContain('check run by an admin (plan only)');
         expect(nightlyText).toContain('nightly check (plan only)');
         expect(nightlyText).not.toContain('deployed (manual run)');
@@ -751,8 +751,8 @@ describe('DeploymentsPage (IV-4 Last plan recorded & nightly drift check)', () =
         expect(toggledHistoryCall?.options).toEqual({ autoStart: true });
 
         // 3. Toggling back restores default deploy & PR plan history
-        click(findButton(dom.container, 'Show deploys & PR plans'));
-        expect(dom.container.textContent).toContain('CI runs that plan or deploy, newest first');
+        click(findButton(dom.container, 'Show deployments & plans'));
+        expect(dom.container.textContent).toContain('Deployments and plans, newest first');
         expect(dom.container.textContent).not.toContain('check run by an admin (plan only)');
       } finally {
         mounted.unmount();

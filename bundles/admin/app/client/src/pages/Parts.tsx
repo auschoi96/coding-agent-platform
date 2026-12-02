@@ -229,8 +229,8 @@ function GuidedMcpDrawer({
           <div className="rounded-md border border-border/70 bg-muted/25 p-3 space-y-1.5">
             <div className="font-semibold text-foreground">3. Measure &amp; publish via Change sets</div>
             <p className="text-muted-foreground">
-              Reload this tab to see the service under <code>UC-only</code>, click <strong>Measure it first</strong> to
-              run a 2-arm comparison, and draft a change set adding its FQN to <code>coding-agent-config.json</code>.
+              Reload this tab to see the service marked <code>Unlisted</code>, click <strong>Measure it first</strong>{' '}
+              to run a 2-arm comparison, and draft a change set listing it for developers.
             </p>
           </div>
         </div>
@@ -551,7 +551,12 @@ export function PartsPage() {
                               ) : row.healthStatus === 'live' ? (
                                 <Badge variant="secondary">Live</Badge>
                               ) : row.healthStatus === 'uc_only' ? (
-                                <Badge variant="outline">UC-only</Badge>
+                                <Badge
+                                  variant="outline"
+                                  title="Live in Unity Catalog, not yet listed in developer pickers. Click Measure it first before listing."
+                                >
+                                  Unlisted (ready to eval)
+                                </Badge>
                               ) : row.healthStatus === 'unknown' ? (
                                 <Badge variant="outline">Unknown</Badge>
                               ) : (
@@ -725,7 +730,7 @@ export function PartsPage() {
           )}
           {parts?.mcp.systemAiFallbackReason && (
             <Alert>
-              <AlertTitle className="text-xs font-semibold">Typed FQN fallback for system.ai MCP services</AlertTitle>
+              <AlertTitle className="text-xs font-semibold">Add a built-in system.ai MCP service by name</AlertTitle>
               <AlertDescription className="text-xs">{parts.mcp.systemAiFallbackReason}</AlertDescription>
             </Alert>
           )}
@@ -867,7 +872,7 @@ export function PartsPage() {
                                 ? 'Config-only'
                                 : mcp.status === 'unknown'
                                   ? 'Unknown'
-                                  : 'UC-only'}
+                                  : 'Unlisted'}
                           </Badge>
                         </TableCell>
                         <TableCell className="text-xs space-y-0.5">
@@ -1016,7 +1021,7 @@ export function PartsPage() {
             {partsRes.loading ? (
               <Loading />
             ) : (parts?.skills.rows.length ?? 0) === 0 ? (
-              <Nothing title="No custom skills published yet on this install. Add a versioned skill directory (skills/<name>/v1/SKILL.md) in a change set to publish it." />
+              <Nothing title="No skills published yet. Drop a skill folder (SKILL.md + files) into the upload card below to stage and draft skills/<name>/v1/<name>/SKILL.md." />
             ) : (
               <Table>
                 <TableHeader>
@@ -1058,7 +1063,12 @@ export function PartsPage() {
                             ) : sk.driftStatus === 'unfinalized_in_uc' ? (
                               <Badge variant="destructive">Unfinalized in UC</Badge>
                             ) : sk.driftStatus === 'uc_only' ? (
-                              <Badge variant="outline">UC-only</Badge>
+                              <Badge
+                                variant="outline"
+                                title="Published in Unity Catalog, not yet listed in coding-agent settings."
+                              >
+                                Unlisted
+                              </Badge>
                             ) : sk.driftStatus === 'unknown' ? (
                               <Badge variant="outline">Unknown</Badge>
                             ) : (

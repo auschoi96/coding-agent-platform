@@ -39,8 +39,8 @@ The verdict is the ladder (docs/plan.md M16 §3.2), first match wins, over one l
   four by chance across its 6 tasks;
 - Worse: the exact sign-flip test of the per-task differences gives p < 0.05 (one-sided; it needs 5 tasks that differ), or the whole 95%
   t-interval is below 0 with 5 tasks that differ, or with fewer and a drop of at least the margin (10 points without one; BIG_DROP);
-- Inconclusive: the 95% t-interval can't rule out a drop larger than the suite profile's margin;
 - No breakage (amber): a regression suite (profile kind: regression), or no margin set, so quality isn't judged;
+- Inconclusive: the 95% t-interval can't rule out a drop larger than the suite profile's margin;
 - Safe: the interval rules out a drop larger than the margin; Better when the whole interval is above 0.
 The card (the rung, Better and its lines) goes into the row's labels as card.*. harbor_gate_results.verdict keeps its words, which the alerts,
 the dashboard and the command center read: Broken and Worse are regression, Incomplete is incomplete (no_baseline when the baseline alone is

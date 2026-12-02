@@ -1160,7 +1160,7 @@ export function BenchmarksPage() {
       {step === 2 && (
         <Panel
           title="2. Label example & run intake (zero model tokens)"
-          description="cap-benchmark-intake normalizes the session to ATIF-v1.7, redacts credentials, records your OBO identity as created_by, and deletes _staging/."
+          description="Redacts credentials from the session, records it under your sign-in as a reusable benchmark example, and cleans up temporary upload files (zero model tokens)."
           source="cap-benchmark-intake (zero tokens, no Sandbox); OBO PUT staging when uploading a file"
           icon={<Database />}
           iconTone="primary"
