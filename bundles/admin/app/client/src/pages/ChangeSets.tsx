@@ -14,7 +14,7 @@ import {
 import { ChevronDown, Info, Sparkles } from 'lucide-react';
 import { CAP_OPEN_ASSISTANT_EVENT } from '@/components/GettingStartedCard';
 import { Failed, Loading, Nothing, PageHeader, Panel, PlainInlineCode, StatusBadge } from '@/components/ui';
-import { useJson } from '@/lib/kit';
+import { useAssistantAvailability } from '@/lib/assistant-availability';
 import { useSwrJson } from '@/lib/swr-query';
 import { STATUS, short } from '@/lib/changes';
 import type { ChangeList } from '@/lib/types';
@@ -28,9 +28,8 @@ export function ChangeSetsPage() {
     '/api/cc/change-sets',
     'cc_change_sets'
   );
-  const assistantProbe = useJson<{ tableMissing?: boolean }>('/api/cc/assistant/sessions');
-  const assistantAvailable =
-    assistantProbe.data !== null && !assistantProbe.error && assistantProbe.data.tableMissing !== true;
+  const assistant = useAssistantAvailability();
+  const assistantAvailable = assistant.available;
   const [guideToggle, setGuideToggle] = useState<boolean | null>(null);
   const changes = data?.changes;
   const guideOpen = guideToggle ?? (changes !== undefined && changes.length === 0);
@@ -53,7 +52,7 @@ export function ChangeSetsPage() {
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2 shrink-0">
-            {assistantAvailable && (
+            {assistantAvailable ? (
               <button
                 type="button"
                 data-testid="ask-assistant-explain-change-sets"
@@ -67,7 +66,16 @@ export function ChangeSetsPage() {
                 <Sparkles className="size-3.5 text-primary" aria-hidden="true" />
                 <span>Ask the assistant to explain this</span>
               </button>
-            )}
+            ) : assistant.loading ? (
+              <span
+                aria-hidden="true"
+                data-testid="ask-assistant-explain-placeholder"
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-transparent px-2.5 py-1 text-xs font-medium invisible pointer-events-none select-none"
+              >
+                <Sparkles className="size-3.5" aria-hidden="true" />
+                <span>Ask the assistant to explain this</span>
+              </span>
+            ) : null}
             <button
               type="button"
               data-testid="how-change-sets-work-toggle"
