@@ -1,13 +1,16 @@
 import { Link } from 'react-router';
 import { Badge, Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@databricks/appkit-ui/react';
 import { Failed, Loading, Nothing, PageHeader, Panel, StatusBadge } from '@/components/ui';
-import { useJson } from '@/lib/kit';
+import { useSwrJson } from '@/lib/swr-query';
 import { STATUS, short } from '@/lib/changes';
 import type { ChangeList } from '@/lib/types';
 import { PAGE_PLAIN_COPY } from '../../../shared/tour-content';
 
 export function ChangeSetsPage() {
-  const { data, loading, error, nextAction } = useJson<ChangeList>('/api/cc/change-sets');
+  const { data, loading, error, nextAction, asOf, refreshing } = useSwrJson<ChangeList>(
+    '/api/cc/change-sets',
+    'cc_change_sets'
+  );
   const changes = data?.changes;
   return (
     <div className="space-y-5">
@@ -19,6 +22,8 @@ export function ChangeSetsPage() {
         title="Change sets drafted for this environment"
         description={PAGE_PLAIN_COPY.changeSets.panelSubtitle}
         source="cap_ops/changes and the approvals table, read as you; cap-deploy's runs, read as the command center"
+        asOf={asOf}
+        refreshing={refreshing}
         flush
       >
         {error ? (

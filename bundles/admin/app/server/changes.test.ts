@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Application, Request, Response } from 'express';
-import { registerChanges } from './changes';
+import { CHANGE_BIND_CONCURRENCY, mapWithConcurrency, registerChanges } from './changes';
 import type { KitEnv } from './kit';
 import type { ChangeRef } from './change-binding';
 
@@ -1787,6 +1787,146 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
         },
       ]);
       expect(draftCheck.violations).toEqual(["draft.ts:5 (runNow(...)): missing explicit 'mode' parameter"]);
+    });
+  });
+
+  describe('GET /api/cc/change-sets bounded concurrency & parallel job/user fetch', () => {
+    it('enforces CHANGE_BIND_CONCURRENCY === 4 in mapWithConcurrency while preserving order', async () => {
+      expect(CHANGE_BIND_CONCURRENCY).toBe(4);
+      let inFlight = 0;
+      let peak = 0;
+      const items = Array.from({ length: 10 }, (_, i) => i);
+      const out = await mapWithConcurrency(items, CHANGE_BIND_CONCURRENCY, async (item) => {
+        inFlight += 1;
+        peak = Math.max(peak, inFlight);
+        // Later items resolve faster than earlier ones to prove output order is preserved.
+        await new Promise((r) => setTimeout(r, (10 - item) * 2));
+        inFlight -= 1;
+        return item * 10;
+      });
+      expect(peak).toBe(4);
+      expect(out).toEqual([0, 10, 20, 30, 40, 50, 60, 70, 80, 90]);
+    });
+
+    it('overlaps job()/runs() with asUser(), overlaps bind() calls capped at 4, preserves order and per-item errors', async () => {
+      const harness = createTestHarness();
+      const events: string[] = [];
+      let releaseUserSql!: () => void;
+      const userSqlGate = new Promise<void>((r) => {
+        releaseUserSql = r;
+      });
+      let jobStartedBeforeUserResolved = false;
+      let userResolved = false;
+      let bindInFlight = 0;
+      let bindPeak = 0;
+
+      const changeIds = Array.from({ length: 10 }, (_, i) => `chg-${String(i).padStart(2, '0')}`);
+      const changeManifests = changeIds.map((id) => ({
+        path: `/Volumes/cap_cat/cap_ops/changes/${id}/change.json`,
+        value: JSON.stringify({
+          ...fixture.change,
+          id,
+          note: `Note ${id}`,
+        }),
+      }));
+
+      mockRequest.mockImplementation(async (options) => {
+        if (options.path === '/api/2.0/sql/statements') {
+          const stmt = (options.payload as { statement?: string })?.statement ?? '';
+          if (stmt.includes('SELECT current_user()')) {
+            await userSqlGate;
+            userResolved = true;
+            return { status: { state: 'SUCCEEDED' }, result: { data_array: [['admin@example.invalid']] } };
+          }
+          if (stmt.startsWith('LIST ')) {
+            return {
+              status: { state: 'SUCCEEDED' },
+              result: {
+                data_array: changeIds.map((id) => [null, `${id}/`]),
+              },
+            };
+          }
+          if (stmt.includes('read_files')) {
+            return {
+              status: { state: 'SUCCEEDED' },
+              result: { data_array: changeManifests.map((m) => [m.path, m.value]) },
+            };
+          }
+          return { status: { state: 'SUCCEEDED' }, result: { data_array: [] } };
+        }
+        if (options.path === '/api/2.0/workspace/export') {
+          throw new Error('RESOURCE_DOES_NOT_EXIST: path does not exist');
+        }
+        if (options.path === '/api/2.2/jobs/list') {
+          if (!userResolved) jobStartedBeforeUserResolved = true;
+          events.push('jobs/list');
+          releaseUserSql();
+          return { jobs: [defaultJob] };
+        }
+        if (options.path === '/api/2.2/jobs/get') {
+          return defaultJob;
+        }
+        if (options.path === '/api/2.2/jobs/runs/list') {
+          return {
+            runs: changeIds.map((id, i) => ({
+              ...GOOD_CASE.run,
+              job_id: 77,
+              run_id: 1000 + i,
+              run_page_url: `https://ws/runs/${1000 + i}`,
+              state: { life_cycle_state: 'TERMINATED', result_state: 'SUCCESS' },
+              job_parameters: [
+                { name: 'mode', value: 'plan' },
+                { name: 'change', value: id },
+              ],
+              overriding_parameters: { job_parameters: { mode: 'plan', change: id } },
+              end_time: Date.now() - 3600_000,
+            })),
+          };
+        }
+        if (options.path === '/api/2.2/jobs/runs/get') {
+          const runId = Number(options.query?.run_id);
+          const idx = runId - 1000;
+          bindInFlight += 1;
+          bindPeak = Math.max(bindPeak, bindInFlight);
+          await new Promise((r) => setTimeout(r, (10 - idx) * 2));
+          bindInFlight -= 1;
+          if (idx === 3) {
+            throw new Error('plan run 1003 transient failure');
+          }
+          return {
+            ...GOOD_CASE.run,
+            job_id: 77,
+            run_id: runId,
+            end_time: fixture.now_ms,
+            tasks: [{ run_id: runId + 5000 }],
+          };
+        }
+        if (options.path === '/api/2.2/jobs/runs/get-output') {
+          const taskRunId = Number(options.query?.run_id);
+          const idx = taskRunId - 6000;
+          const id = changeIds[idx];
+          const card = {
+            ...(JSON.parse(
+              String((GOOD_CASE.output as { notebook_output: { result: string } }).notebook_output.result)
+            ) as Record<string, unknown>),
+            change_id: id,
+          };
+          return {
+            notebook_output: { result: JSON.stringify(card) },
+          };
+        }
+        throw new Error(`Unexpected API call: ${options.path}`);
+      });
+
+      const res = await harness.dispatch({ method: 'GET', path: '/api/cc/change-sets' });
+      expect(res.status).toBe(200);
+      expect(jobStartedBeforeUserResolved).toBe(true);
+      expect(bindPeak).toBe(4);
+      const body = res.body as { changes: Array<{ id: string; status: string; detail: string }> };
+      expect(body.changes.map((c) => c.id)).toEqual(changeIds);
+      expect(body.changes[3].detail).toContain("couldn't read plan run 1003");
+      expect(body.changes[0].status).toBe('not_approvable');
+      expect(body.changes[9].status).toBe('not_approvable');
     });
   });
 });

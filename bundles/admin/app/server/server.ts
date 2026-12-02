@@ -1,6 +1,7 @@
 import { analytics, createApp, getExecutionContext, server } from '@databricks/appkit';
 import type { Request, Response } from 'express';
 import {
+  ANALYTICS_QUERY_TIMEOUT_MS,
   KIT_BUNDLES,
   decodeExport,
   errorMessage,
@@ -91,7 +92,7 @@ async function kitServices(): Promise<ServicesResponse> {
 }
 
 createApp({
-  plugins: [server({ bodyLimit: MAX_STAGE_JSON_BODY }), analytics()],
+  plugins: [server({ bodyLimit: MAX_STAGE_JSON_BODY }), analytics({ timeout: ANALYTICS_QUERY_TIMEOUT_MS })],
   disableInternalTelemetry: true,
   onPluginsReady(appkit) {
     const asUser = <T>(req: Request, fn: () => Promise<T>) => appkit.asUser(req).run(() => fn());

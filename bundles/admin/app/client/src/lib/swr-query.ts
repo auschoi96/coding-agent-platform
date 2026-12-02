@@ -5,7 +5,7 @@ import {
   type UseAnalyticsQueryOptions,
   type UseAnalyticsQueryResult,
 } from '@databricks/appkit-ui/react';
-import { useCatalogParams, useKit } from '@/lib/kit';
+import { useCatalogParams, useJson, useKit } from '@/lib/kit';
 import {
   clearSwrCache,
   formatAsOf,
@@ -206,5 +206,92 @@ export function useSwrReviewQueue() {
     asOf: queue.asOf ?? dataset.asOf,
     refreshing: queue.refreshing || dataset.refreshing,
     warming: queue.warming,
+  };
+}
+
+export interface SwrJsonResult<T> {
+  data: T | null;
+  loading: boolean;
+  error: string | null;
+  nextAction: string | null;
+  refreshing: boolean;
+  isStale: boolean;
+  cachedAt: number | null;
+  asOf: string | null;
+  warming: boolean;
+  reload: () => void;
+}
+
+/**
+ * Stale-while-revalidate wrapper around `useJson` for `/api/cc/*` routes.
+ * Reuses `swr-cache.ts` allowlist, per-user isolation, `sessionStorage` cache, and 401/403 clearing.
+ */
+export function useSwrJson<T>(url: string | null, cacheKey: string): SwrJsonResult<T> {
+  const { catalog, user } = useKit();
+  const enabled = url !== null;
+  const paramsHash = stableParamsHash(url);
+  const live = useJson<T>(url);
+  const authFailed = isAuthFailure(live.error);
+
+  useEffect(() => {
+    if (authFailed) {
+      clearSwrCache();
+    }
+  }, [authFailed]);
+
+  const cached = useMemo(() => {
+    if (!enabled || authFailed) return null;
+    return readSwrCacheByHash<T>({
+      catalog,
+      user,
+      queryKey: cacheKey,
+      paramsHash,
+    });
+  }, [authFailed, cacheKey, catalog, enabled, paramsHash, user]);
+
+  useEffect(() => {
+    if (!enabled || authFailed || live.error || live.loading || live.data === null) return;
+    writeSwrCacheByHash({
+      catalog,
+      user,
+      queryKey: cacheKey,
+      paramsHash,
+      data: live.data,
+    });
+  }, [authFailed, cacheKey, catalog, enabled, live.data, live.error, live.loading, paramsHash, user]);
+
+  const hasLiveData = live.data !== null;
+  const usableCache = !authFailed && !live.error && !hasLiveData ? cached : null;
+  const data = hasLiveData ? live.data : (usableCache?.data ?? null);
+  const isStale = !hasLiveData && usableCache !== null;
+  const loading = enabled && live.loading && data === null;
+  const refreshing = enabled && live.loading && data !== null;
+  const warming = useWarmingDelay(loading, WARMING_THRESHOLD_MS);
+
+  const [tickNow, setTickNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!isStale) return;
+    const immediate = setTimeout(() => setTickNow(Date.now()), 0);
+    const interval = setInterval(() => setTickNow(Date.now()), 30_000);
+    return () => {
+      clearTimeout(immediate);
+      clearInterval(interval);
+    };
+  }, [isStale, paramsHash]);
+
+  const cachedAt = isStale ? usableCache.savedAt : null;
+  const asOf = cachedAt !== null ? formatAsOf(cachedAt, Math.max(tickNow, cachedAt)) : null;
+
+  return {
+    data,
+    loading,
+    error: live.error,
+    nextAction: live.nextAction,
+    refreshing,
+    isStale,
+    cachedAt,
+    asOf,
+    warming,
+    reload: live.reload,
   };
 }

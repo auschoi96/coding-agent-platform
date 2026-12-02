@@ -1,5 +1,7 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
+  ANALYTICS_QUERY_TIMEOUT_MS,
   decodeExport,
   isEvalLaunchAllowed,
   kitEnv,
@@ -188,5 +190,13 @@ describe('model services', () => {
     expect(isEvalLaunchAllowed({ CAP_ALLOW_EVAL_LAUNCH: 'TRUE' })).toBe(false);
     expect(isEvalLaunchAllowed({ CAP_ALLOW_EVAL_LAUNCH: ' true ' })).toBe(false);
     expect(isEvalLaunchAllowed({})).toBe(false);
+  });
+});
+
+describe('analytics query timeout', () => {
+  it('sets ANALYTICS_QUERY_TIMEOUT_MS to 120_000 and passes it to analytics() in server.ts', () => {
+    expect(ANALYTICS_QUERY_TIMEOUT_MS).toBe(120_000);
+    const serverSrc = readFileSync(new URL('./server.ts', import.meta.url), 'utf8');
+    expect(serverSrc).toMatch(/analytics\(\s*\{\s*timeout:\s*(?:ANALYTICS_QUERY_TIMEOUT_MS|120_000)\s*,?\s*\}\s*\)/);
   });
 });

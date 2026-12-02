@@ -57,6 +57,28 @@ type Method = 'GET' | 'POST' | 'DELETE';
 export const MAX_CHANGE_FILE_BYTES = 64 * 1024; // 64 KiB per-file verbatim display cap
 export const MAX_CHANGE_TOTAL_BYTES = 256 * 1024; // 256 KiB total verbatim payload cap
 export const MAX_CHANGE_FILES = 50; // max files read per change set
+export const CHANGE_BIND_CONCURRENCY = 4;
+
+export async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T, index: number) => Promise<R>
+): Promise<R[]> {
+  const concurrency = Math.max(1, Math.floor(limit));
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(concurrency, items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < items.length) {
+        const idx = nextIndex;
+        nextIndex += 1;
+        results[idx] = await fn(items[idx], idx);
+      }
+    })
+  );
+  return results;
+}
 
 const isObj = (v: unknown): v is Json => typeof v === 'object' && v !== null && !Array.isArray(v);
 const text = (v: unknown): string => (typeof v === 'string' ? v : typeof v === 'number' ? String(v) : '');
@@ -1057,75 +1079,87 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
 
   app.get('/api/cc/change-sets', (req, res) =>
     send(res, async (): Promise<ChangeList> => {
-      const [me, rec, found, rows] = await asUser(req, () =>
-        Promise.all([user(), record(), drafted(), approvals(null)])
-      );
-      let j: { id: number; release: string | null } | null = null;
-      let recent: Json[] = [];
-      let problem: string | null = null;
-      let problemNextAction: string | null = null;
-      try {
-        j = await job();
-        recent = await runs(j.id);
-      } catch (e) {
-        problem = errorMessage(e);
-        problemNextAction =
-          e instanceof Refused && e.nextAction
-            ? e.nextAction
-            : 'Check cap-deploy Job permissions and retry in a few seconds.';
-      }
+      const userReadPromise = asUser(req, () => Promise.all([user(), record(), drafted(), approvals(null)]));
+      const jobStatePromise = (async (): Promise<{
+        j: { id: number; release: string | null } | null;
+        recent: Json[];
+        problem: string | null;
+        problemNextAction: string | null;
+      }> => {
+        try {
+          const j = await job();
+          const recent = await runs(j.id);
+          return { j, recent, problem: null, problemNextAction: null };
+        } catch (e) {
+          return {
+            j: null,
+            recent: [],
+            problem: errorMessage(e),
+            problemNextAction:
+              e instanceof Refused && e.nextAction
+                ? e.nextAction
+                : 'Check cap-deploy Job permissions and retry in a few seconds.',
+          };
+        }
+      })();
+      const [[me, rec, found, rows], { j, recent, problem, problemNextAction }] = await Promise.all([
+        userReadPromise,
+        jobStatePromise,
+      ]);
       const active = recent.filter((r) => ACTIVE.includes(runState(r)[0])).map(runView);
       const recentViews = recent.map(runView);
-      const changes: ChangeSummary[] = [];
-      for (const entry of found) {
-        if (!entry.ok) {
-          changes.push({
-            id: entry.id,
-            base: { release: '', inputs: '' },
-            tree: { release: '', inputs: '' },
-            note: '',
-            upgrade: false,
-            status: 'unreadable',
-            detail: entry.error,
-            nextAction: entry.nextAction,
-          });
-          continue;
-        }
-        const change = entry.change;
-        const lastPlan =
-          recentViews.find((r) => r.mode === 'plan' && r.change === change.id && !ACTIVE.includes(r.state)) ?? null;
-        let bound: Bound | null = null;
-        if (j && lastPlan && lastPlan.result === 'SUCCESS') {
-          try {
-            bound = (await bind(j.id, change, lastPlan.run, false)).bound;
-          } catch (e) {
-            bound = {
-              ok: false,
-              key: 'state',
-              message: `couldn't read plan run ${lastPlan.run}: ${errorMessage(e)}`,
-              nextAction: 'Open this change set to inspect the plan run or run Plan again.',
+      const changes = await mapWithConcurrency(
+        found,
+        CHANGE_BIND_CONCURRENCY,
+        async (entry): Promise<ChangeSummary> => {
+          if (!entry.ok) {
+            return {
+              id: entry.id,
+              base: { release: '', inputs: '' },
+              tree: { release: '', inputs: '' },
+              note: '',
+              upgrade: false,
+              status: 'unreadable',
+              detail: entry.error,
+              nextAction: entry.nextAction,
             };
           }
+          const change = entry.change;
+          const lastPlan =
+            recentViews.find((r) => r.mode === 'plan' && r.change === change.id && !ACTIVE.includes(r.state)) ?? null;
+          let bound: Bound | null = null;
+          if (j && lastPlan && lastPlan.result === 'SUCCESS') {
+            try {
+              bound = (await bind(j.id, change, lastPlan.run, false)).bound;
+            } catch (e) {
+              bound = {
+                ok: false,
+                key: 'state',
+                message: `couldn't read plan run ${lastPlan.run}: ${errorMessage(e)}`,
+                nextAction: 'Open this change set to inspect the plan run or run Plan again.',
+              };
+            }
+          }
+          const out = statusOf({
+            change,
+            user: me,
+            record: rec,
+            jobRelease: j?.release ?? null,
+            active,
+            lastPlan,
+            bound,
+            approvals: rows.get(change.id) ?? [],
+            nowMs: Date.now(),
+          });
+          return {
+            ...change,
+            upgrade: change.base.release !== change.tree.release,
+            status: out.status,
+            detail: out.detail,
+            ...(bound && !bound.ok && bound.nextAction ? { nextAction: bound.nextAction } : {}),
+          };
         }
-        const out = statusOf({
-          change,
-          user: me,
-          record: rec,
-          jobRelease: j?.release ?? null,
-          active,
-          lastPlan,
-          bound,
-          approvals: rows.get(change.id) ?? [],
-          nowMs: Date.now(),
-        });
-        changes.push({
-          ...change,
-          upgrade: change.base.release !== change.tree.release,
-          status: out.status,
-          detail: out.detail,
-          ...(bound && !bound.ok && bound.nextAction ? { nextAction: bound.nextAction } : {}),
-        });
-      }
+      );
       return {
         user: me,
         changes,

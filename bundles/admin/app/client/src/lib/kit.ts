@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useMemo, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { sql } from '@databricks/appkit-ui/js';
 import { useAnalyticsQuery } from '@databricks/appkit-ui/react';
 import type { ContextView } from './types';
@@ -60,9 +60,20 @@ class FetchError extends Error {
 export const AUTH_FAILURE_EVENT = 'cap-admin:auth-failure';
 
 // For the app's own read-only routes (/api/cc/*); warehouse queries go through useAnalyticsQuery instead.
-export function useJson<T>(path: string): Fetched<T> {
-  const [state, setState] = useState<Fetched<T>>({ data: null, loading: true, error: null, nextAction: null });
+export function useJson<T>(path: string | null): Fetched<T> & { reload: () => void } {
+  const [nonce, setNonce] = useState(0);
+  const [state, setState] = useState<Fetched<T>>({
+    data: null,
+    loading: path !== null,
+    error: null,
+    nextAction: null,
+  });
+  const reload = useCallback(() => {
+    setState((prev) => (prev.loading ? prev : { ...prev, loading: true, error: null, nextAction: null }));
+    setNonce((n) => n + 1);
+  }, []);
   useEffect(() => {
+    if (path === null) return;
     let live = true;
     fetch(path)
       .then(async (r) => {
@@ -92,8 +103,11 @@ export function useJson<T>(path: string): Fetched<T> {
     return () => {
       live = false;
     };
-  }, [path]);
-  return state;
+  }, [path, nonce]);
+  if (path === null) {
+    return { data: null, loading: false, error: null, nextAction: null, reload };
+  }
+  return { ...state, reload };
 }
 
 export const workspaceLink = (kit: Kit, path: string) => `${kit.workspaceUrl}${path}`;

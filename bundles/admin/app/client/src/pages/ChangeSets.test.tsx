@@ -1,0 +1,216 @@
+import { act, type ReactNode } from 'react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { installTestDom, MemoryStorage, mountReact } from '../lib/test-dom';
+import type { ChangeList } from '../lib/types';
+
+vi.mock('@databricks/appkit-ui/react', () => {
+  const passthrough = (tag: 'div' | 'span' | 'table' | 'thead' | 'tbody' | 'tr' | 'th' | 'td') => {
+    function MockUi({ children }: { children?: ReactNode; [k: string]: unknown }) {
+      if (tag === 'span') return <span>{children}</span>;
+      if (tag === 'table') return <table>{children}</table>;
+      if (tag === 'thead') return <thead>{children}</thead>;
+      if (tag === 'tbody') return <tbody>{children}</tbody>;
+      if (tag === 'tr') return <tr>{children}</tr>;
+      if (tag === 'th') return <th>{children}</th>;
+      if (tag === 'td') return <td>{children}</td>;
+      return <div>{children}</div>;
+    }
+    return MockUi;
+  };
+  return {
+    Alert: passthrough('div'),
+    AlertDescription: passthrough('div'),
+    AlertTitle: passthrough('div'),
+    Badge: passthrough('span'),
+    Button: ({ children }: { children?: ReactNode }) => <button type="button">{children}</button>,
+    Card: passthrough('div'),
+    CardContent: passthrough('div'),
+    CardDescription: passthrough('div'),
+    CardFooter: passthrough('div'),
+    CardHeader: passthrough('div'),
+    CardTitle: passthrough('div'),
+    Empty: passthrough('div'),
+    EmptyDescription: passthrough('div'),
+    EmptyHeader: passthrough('div'),
+    EmptyTitle: passthrough('div'),
+    Skeleton: passthrough('div'),
+    Table: passthrough('table'),
+    TableBody: passthrough('tbody'),
+    TableCell: passthrough('td'),
+    TableHead: passthrough('th'),
+    TableHeader: passthrough('thead'),
+    TableRow: passthrough('tr'),
+  };
+});
+
+vi.mock('react-router', () => ({
+  Link: ({ children, to }: { children?: ReactNode; to: string }) => <a href={to}>{children}</a>,
+}));
+
+vi.mock('next-themes', () => ({
+  useTheme: () => ({ resolvedTheme: 'light', setTheme: vi.fn() }),
+}));
+
+vi.mock('@/lib/kit', async () => {
+  const actual = await vi.importActual<typeof import('../lib/kit')>('../lib/kit');
+  return {
+    ...actual,
+    useKit: () => ({
+      catalog: 'prod_cat',
+      kitFolder: '/Workspace/kit',
+      target: 'prod',
+      probeAppId: 'probe-1',
+      workspaceUrl: 'https://ws.example.com',
+      user: 'alice@example.com',
+    }),
+  };
+});
+
+import { SWR_KEY_PREFIX, writeSwrCache } from '../lib/swr-cache';
+import { ChangeSetsPage } from './ChangeSets';
+
+function makeChangeList(id: string, note: string): ChangeList {
+  return {
+    user: 'alice@example.com',
+    problem: null,
+    changes: [
+      {
+        id,
+        base: { release: 'v1.0.0', inputs: '111111111111' },
+        tree: { release: 'v1.0.0', inputs: '222222222222' },
+        note,
+        upgrade: false,
+        status: 'planned',
+        detail: 'Ready for approval',
+      },
+    ],
+  };
+}
+
+async function flushMicrotasks(): Promise<void> {
+  await act(async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+}
+
+function collectTitles(node: { childNodes?: unknown[]; getAttribute?: (k: string) => string | null }): string[] {
+  const out: string[] = [];
+  const t = node.getAttribute?.('title');
+  if (t) out.push(t);
+  for (const c of node.childNodes ?? []) {
+    if (c && typeof c === 'object') out.push(...collectTitles(c as typeof node));
+  }
+  return out;
+}
+
+describe('ChangeSetsPage SWR caching', () => {
+  let store: MemoryStorage;
+  let dom: ReturnType<typeof installTestDom>;
+
+  beforeEach(() => {
+    store = new MemoryStorage();
+    vi.stubGlobal('sessionStorage', store);
+    dom = installTestDom();
+  });
+
+  afterEach(() => {
+    dom.cleanup();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('renders cached ChangeList immediately with asOf and refreshing while fetching live data, then updates', async () => {
+    const cached = makeChangeList('chg-cached', 'Cached note');
+    const live = makeChangeList('chg-live', 'Live note');
+    writeSwrCache({
+      catalog: 'prod_cat',
+      user: 'alice@example.com',
+      queryKey: 'cc_change_sets',
+      params: '/api/cc/change-sets',
+      data: cached,
+      storage: store,
+    });
+
+    let resolveFetch!: (value: Response) => void;
+    const fetchMock = vi.fn(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveFetch = resolve;
+        })
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const mounted = mountReact(<ChangeSetsPage />, dom.container);
+    await flushMicrotasks();
+
+    const initialText = dom.container.textContent;
+    expect(initialText).toContain('chg-cached');
+    expect(initialText).toContain('Cached note');
+    expect(initialText).toContain('as of just now');
+    expect(collectTitles(dom.container)).toEqual(
+      expect.arrayContaining(['Showing cached summary while refreshing in the background'])
+    );
+    expect(fetchMock).toHaveBeenCalledWith('/api/cc/change-sets');
+
+    await act(async () => {
+      resolveFetch(
+        new Response(JSON.stringify(live), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      );
+      await Promise.resolve();
+    });
+    await flushMicrotasks();
+
+    const updatedText = dom.container.textContent;
+    expect(updatedText).toContain('chg-live');
+    expect(updatedText).toContain('Live note');
+    expect(updatedText).not.toContain('chg-cached');
+    expect(updatedText).not.toContain('as of just now');
+
+    mounted.unmount();
+  });
+
+  it('clears SWR cache and hides cached ChangeList on 401/403 auth failure', async () => {
+    store.setItem('unrelated-key', 'keep');
+    writeSwrCache({
+      catalog: 'prod_cat',
+      user: 'alice@example.com',
+      queryKey: 'cc_change_sets',
+      params: '/api/cc/change-sets',
+      data: makeChangeList('chg-secret', 'Secret note'),
+      storage: store,
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() =>
+        Promise.resolve(
+          new Response(JSON.stringify({ error: 'HTTP 403 Forbidden' }), {
+            status: 403,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        )
+      )
+    );
+
+    const mounted = mountReact(<ChangeSetsPage />, dom.container);
+    await flushMicrotasks();
+
+    const text = dom.container.textContent;
+    expect(text).toContain('HTTP 403 Forbidden');
+    expect(text).not.toContain('chg-secret');
+
+    const remainingSwrKeys: string[] = [];
+    for (let i = 0; i < store.length; i++) {
+      const k = store.key(i);
+      if (k && k.startsWith(SWR_KEY_PREFIX)) remainingSwrKeys.push(k);
+    }
+    expect(remainingSwrKeys).toEqual([]);
+    expect(store.getItem('unrelated-key')).toBe('keep');
+
+    mounted.unmount();
+  });
+});

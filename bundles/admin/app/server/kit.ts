@@ -4,6 +4,7 @@ import type { AgentView, BundleView, ConfigView, KitEnv, ServiceView } from '../
 export type { AgentView, BundleView, ConfigView, KitEnv, ServiceView };
 
 export const KIT_BUNDLES = ['cap-core', 'cap-admin', 'cap-telemetry', 'cap-evals'] as const;
+export const ANALYTICS_QUERY_TIMEOUT_MS = 120_000;
 
 export function isEvalLaunchAllowed(env: NodeJS.ProcessEnv = process.env): boolean {
   return env.CAP_ALLOW_EVAL_LAUNCH === 'true';

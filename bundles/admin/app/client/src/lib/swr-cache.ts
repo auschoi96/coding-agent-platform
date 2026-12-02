@@ -11,6 +11,7 @@ const MAX_ENTRY_CHARS = 512 * 1024;
  */
 export const SWR_ALLOWED_QUERY_KEYS: ReadonlySet<string> = new Set([
   'canary_latest',
+  'cc_change_sets',
   'changes',
   'ci_runs',
   'drift_check_history',
@@ -198,7 +199,8 @@ export function readSwrCacheByHash<T>(options: {
       (parsed as Record<string, unknown>).v !== 1 ||
       typeof (parsed as Record<string, unknown>).savedAt !== 'number' ||
       !Number.isFinite((parsed as Record<string, unknown>).savedAt) ||
-      !Array.isArray((parsed as Record<string, unknown>).data)
+      (parsed as Record<string, unknown>).data === null ||
+      typeof (parsed as Record<string, unknown>).data !== 'object'
     ) {
       store.removeItem(key);
       return null;
@@ -249,7 +251,7 @@ export function writeSwrCacheByHash<T>(options: {
 }): boolean {
   const { catalog, user, queryKey, paramsHash, data, now = Date.now(), storage } = options;
   if (!isAllowedSwrQueryKey(queryKey)) return false;
-  if (!Array.isArray(data)) return false;
+  if (data === null || typeof data !== 'object') return false;
   const store = resolveStorage(storage);
   if (!store) return false;
   if (!catalog || !user?.trim()) {
