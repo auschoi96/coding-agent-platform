@@ -67,9 +67,9 @@ interface NavPage {
 
 const PAGES: NavPage[] = [
   { path: '/', label: 'Overview', group: 'Monitor', icon: LayoutDashboard, element: <OverviewPage /> },
-  { path: '/evals', label: 'Evals', group: 'Monitor', icon: FlaskConical, element: <EvalsPage /> },
-  { path: '/parts', label: 'Parts & access', group: 'Monitor', icon: Cpu, element: <PartsPage /> },
   { path: '/fleet', label: 'Fleet', group: 'Monitor', icon: Users, element: <FleetPage /> },
+  { path: '/evals', label: 'Evals', group: 'Monitor', icon: FlaskConical, element: <EvalsPage /> },
+  { path: '/parts', label: 'Parts & access', group: 'Operate', icon: Cpu, element: <PartsPage /> },
   { path: '/change-sets', label: 'Change sets', group: 'Operate', icon: GitPullRequest, element: <ChangeSetsPage /> },
   { path: '/benchmarks', label: 'Benchmarks', group: 'Operate', icon: Sparkles, element: <BenchmarksPage /> },
   { path: '/deployments', label: 'Deployments', group: 'Operate', icon: Rocket, element: <DeploymentsPage /> },
@@ -98,7 +98,7 @@ function crumbFor(pathname: string): { group: string; page: string; detail?: str
     return { group: 'Operate', page: 'Change sets', detail };
   }
   if (pathname === '/models') {
-    return { group: 'Monitor', page: 'Parts & access' };
+    return { group: 'Operate', page: 'Parts & access' };
   }
   const match = PAGES.find((p) => (p.path === '/' ? pathname === '/' : pathname === p.path));
   return match ? { group: match.group, page: match.label } : { group: 'Monitor', page: 'Overview' };
@@ -143,7 +143,9 @@ function Layout() {
                 <Layers className="size-4" />
               </div>
               <div className="min-w-0 leading-tight group-data-[collapsible=icon]:hidden">
-                <div className="truncate text-sm font-semibold tracking-tight text-sidebar-foreground">CAP Admin</div>
+                <div className="truncate text-sm font-semibold tracking-tight text-sidebar-foreground">
+                  Coding-Agent Platform
+                </div>
                 <div className="truncate text-[11px] text-muted-foreground">Command Center</div>
               </div>
             </div>

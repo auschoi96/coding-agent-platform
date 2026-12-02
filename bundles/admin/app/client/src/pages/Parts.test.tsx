@@ -494,7 +494,8 @@ describe('PartsPage (/parts) — fresh install, drift badge, zero-token form, Me
 
     // Tab 3 — Skills: 0 custom skills empty state
     clickEl(findButton(dom.container, 'Skills'));
-    expect(dom.container.textContent).toContain('No custom skills published yet on this install');
+    expect(dom.container.textContent).toContain('No skills published yet');
+    expect(dom.container.textContent).toContain('skills/<name>/v1/<name>/SKILL.md');
 
     // Tab 4 — Harnesses & policy: Claude Code, Codex, client pins, standard tier, Disabled (allow_eval_launch=false)
     clickEl(findButton(dom.container, 'Harnesses & policy'));

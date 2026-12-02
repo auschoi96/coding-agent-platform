@@ -188,13 +188,8 @@ function Gateway({ onQuickKillRestore }: { onQuickKillRestore: () => void }) {
   );
 }
 
-function Probes() {
-  const { catalog, probeAppId } = useKit();
-  const params = useMemo(
-    () => ({ catalog: sql.string(catalog), probe: sql.string(probeAppId) }),
-    [catalog, probeAppId]
-  );
-  const { data, loading, error, asOf, refreshing, warming } = useSwrAnalyticsQuery('probe_freshness', params);
+function Probes({ query }: { query: ReturnType<typeof useSwrAnalyticsQuery<'probe_freshness'>> }) {
+  const { data, loading, error, asOf, refreshing, warming } = query;
   const r = data?.[0];
   const s = r && probeStatus(r.probe_requests, r.last_probe_ok);
   return (
@@ -333,10 +328,9 @@ function EvalsNow() {
   );
 }
 
-function Deploys() {
+function Deploys({ ws }: { ws: ReturnType<typeof useJson<WorkspaceStatusResponse>> }) {
   const params = useCatalogParams();
   const { data, loading, error, asOf, refreshing, warming } = useSwrAnalyticsQuery('latest_deploys', params);
-  const ws = useJson<WorkspaceStatusResponse>('/api/cc/workspace-status');
   const rec = ws.data?.record ?? null;
   const hasCiRows = (data?.length ?? 0) > 0;
   const showWorkspaceMode = !hasCiRows && (rec !== null || ws.error !== null || !!ws.data?.recordError);
@@ -439,7 +433,7 @@ function Deploys() {
     <Panel
       title={PAGE_PLAIN_COPY.overview.cards.latestDeploys.title}
       description={PAGE_PLAIN_COPY.overview.cards.latestDeploys.subtitle}
-      source="cap_obs.ci_runs (written by the bundles and terraform-workspace workflows)"
+      source="cap_obs.ci_runs (recorded by cap-deploy and CI workflows)"
       className="lg:col-span-2"
       asOf={asOf}
       refreshing={refreshing}
@@ -634,21 +628,33 @@ function Links() {
 
 export function OverviewPage() {
   const [quickEdit, setQuickEdit] = useState<QuickEditInitialState | null>(null);
+  const { catalog, probeAppId } = useKit();
+  const probeParams = useMemo(
+    () => ({ catalog: sql.string(catalog), probe: sql.string(probeAppId) }),
+    [catalog, probeAppId]
+  );
+  const probeQuery = useSwrAnalyticsQuery('probe_freshness', probeParams);
+  const ws = useJson<WorkspaceStatusResponse>('/api/cc/workspace-status');
+  const hideProbes =
+    Boolean(ws.data?.record) &&
+    !probeQuery.loading &&
+    !probeQuery.error &&
+    Number(probeQuery.data?.[0]?.probe_requests ?? 0) === 0;
   return (
     <div className="space-y-5">
       <div data-tour="overview">
         <PageHeader title={PAGE_PLAIN_COPY.overview.title} description={PAGE_PLAIN_COPY.overview.subtitle} />
       </div>
       <GettingStartedCard />
-      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
+      <div className={`grid grid-cols-1 md:grid-cols-2 ${hideProbes ? 'xl:grid-cols-3' : 'xl:grid-cols-4'} gap-4`}>
         <Canary />
         <Gateway onQuickKillRestore={() => setQuickEdit({ kind: 'kill_model_service' })} />
-        <Probes />
+        {!hideProbes && <Probes query={probeQuery} />}
         <Secrets />
       </div>
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
         <EvalsNow />
-        <Deploys />
+        <Deploys ws={ws} />
       </div>
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <Config />
