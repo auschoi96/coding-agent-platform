@@ -1056,4 +1056,24 @@ describe('ValuePage', () => {
     expect(html).toContain('Your metrics');
     expect(html).toContain('Query execution failed');
   });
+
+  it('renders Adoption & spend as the top panel ahead of Change, then effect', () => {
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+
+    const adoptionIdx = html.indexOf('Adoption &amp; spend');
+    const changeEffectIdx = html.indexOf('Change, then effect');
+    const workTypeIdx = html.indexOf('By work type');
+    const struggleIdx = html.indexOf('Where agents struggle');
+    const metricsIdx = html.indexOf('Your metrics');
+
+    expect(adoptionIdx).toBeGreaterThan(-1);
+    expect(changeEffectIdx).toBeGreaterThan(adoptionIdx);
+    expect(workTypeIdx).toBeGreaterThan(changeEffectIdx);
+    expect(struggleIdx).toBeGreaterThan(workTypeIdx);
+    expect(metricsIdx).toBeGreaterThan(struggleIdx);
+  });
 });
