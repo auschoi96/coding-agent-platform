@@ -404,3 +404,28 @@ export function ExternalLink({ href, children }: { href: string | null | undefin
     </a>
   );
 }
+
+// Renders plain copy that wraps technical identifiers (e.g. `cap-ci`, `admin`) in inline backticks.
+export function PlainInlineCode({ text }: { text: string }) {
+  const parts = text.split(/(`[^`]+`)/g);
+  const items: Array<{ key: string; code: boolean; value: string }> = [];
+  let offset = 0;
+  for (const part of parts) {
+    const isCode = part.startsWith('`') && part.endsWith('`') && part.length >= 2;
+    items.push({ key: `${offset}-${part.length}`, code: isCode, value: isCode ? part.slice(1, -1) : part });
+    offset += part.length;
+  }
+  return (
+    <>
+      {items.map((item) =>
+        item.code ? (
+          <code key={item.key} className="rounded bg-muted px-1 py-0.5 font-mono text-[0.9em] text-foreground">
+            {item.value}
+          </code>
+        ) : (
+          <Fragment key={item.key}>{item.value}</Fragment>
+        )
+      )}
+    </>
+  );
+}

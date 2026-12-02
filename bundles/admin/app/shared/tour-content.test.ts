@@ -278,4 +278,40 @@ describe('shared/tour-content — plain-language prose lint (zero internal jargo
     const evalsSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../client/src/pages/Evals.tsx'), 'utf8');
     expect(evalsSrc).toContain('Promote to Baseline');
   });
+
+  it('pins the 5-step change-set help copy, exact button names, honest Check step, and all 13 next-step states', () => {
+    const cs = PAGE_PLAIN_COPY.changeSets;
+    expect(cs.howItWorks.steps.map((s) => s.id)).toEqual(['draft', 'plan', 'approve', 'apply', 'check']);
+    expect(cs.howItWorks.steps.map((s) => s.title)).toEqual(['Draft', 'Plan', 'Approve', 'Apply', 'Check']);
+    for (const step of cs.howItWorks.steps) {
+      expect(step.who.trim().length).toBeGreaterThan(0);
+      expect(step.summary).toContain('Next:');
+      expect(step.summary).not.toMatch(/nightly drift check/i);
+    }
+    expect(cs.howItWorks.steps[1].summary).toContain('the list of changes (the envelope)');
+    expect(cs.howItWorks.steps[2].summary).toContain('Approve envelope <fingerprint>');
+    expect(cs.howItWorks.steps[4].summary).toContain('0 changes means the workspace matches your change set.');
+
+    expect(Object.keys(cs.nextStep).sort()).toEqual([
+      'applied',
+      'applying',
+      'approval_expired',
+      'approved',
+      'approved_older',
+      'drafted',
+      'not_approvable',
+      'plan_expired',
+      'planned',
+      'planning',
+      'stale',
+      'unreadable',
+      'upgrade',
+    ]);
+    for (const [key, line] of Object.entries(cs.nextStep)) {
+      expect(line, `nextStep.${key} must end with Next: guidance`).toContain('Next:');
+      expect(line, `nextStep.${key} must not name paused nightly drift check`).not.toMatch(/drift check/i);
+    }
+    expect(cs.nextStep.applying).toContain('may blink');
+    expect(cs.nextStep.applying).not.toMatch(/\bwill blink\b/i);
+  });
 });

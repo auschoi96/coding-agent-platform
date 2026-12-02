@@ -2,15 +2,25 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { Link, useParams } from 'react-router';
 import { Badge, Button } from '@databricks/appkit-ui/react';
 import { ArrowLeft, ChevronDown } from 'lucide-react';
-import { ExternalLink, Failed, Loading, PageHeader, Panel, StatusBadge, Stepper } from '@/components/ui';
+import {
+  ExternalLink,
+  Failed,
+  Loading,
+  PageHeader,
+  Panel,
+  PlainInlineCode,
+  StatusBadge,
+  Stepper,
+} from '@/components/ui';
 import { useJson } from '@/lib/kit';
 import { ago, utc } from '@/lib/format';
 import type { ChangeDetail, ChangeFileOp, ChangeSetFilesResponse, RunResult, StageCard } from '@/lib/types';
 import { STATUS, isTransientHttpStatus, runIssues, short, shouldKeepRunVisible } from '@/lib/changes';
-import { changeSetSteps } from '@/lib/steps';
+import { changeSetNextStep, changeSetSteps } from '@/lib/steps';
 import { cn } from '@/lib/utils';
 import { summarizePlanCard } from '../../../shared/plain-card';
 import { detectInvisibleUnicode, formatInvisibleCodePoint, isInvisibleDisplayChar } from '../../../shared/change-types';
+import { PAGE_PLAIN_COPY } from '../../../shared/tour-content';
 export { detectInvisibleUnicode };
 
 const STAGE: Record<string, string> = {
@@ -301,7 +311,9 @@ export function ChangeSetPage() {
   };
   const latest = approvals.filter((a) => plan && a.envelopeSha === plan.envelopeSha);
   const onlyApprover = plan?.approvers?.length === 1;
-  const steps = changeSetSteps({ change, plan, approvals, active: data.active, record });
+  const stepInput = { change, plan, approvals, active: data.active, record };
+  const steps = changeSetSteps(stepInput);
+  const nextStep = changeSetNextStep(stepInput);
 
   return (
     <div className="space-y-5">
@@ -329,6 +341,27 @@ export function ChangeSetPage() {
       />
 
       <Stepper steps={steps} />
+
+      <div
+        data-testid="change-set-next-step"
+        data-next-step-key={nextStep.key}
+        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/35 px-4 py-2.5 text-sm text-foreground"
+      >
+        <div className="min-w-0">
+          <span className="font-semibold">{PAGE_PLAIN_COPY.changeSets.nextStepLabel}:</span>{' '}
+          <span className="text-muted-foreground">
+            <PlainInlineCode text={nextStep.text} />
+          </span>
+        </div>
+        {(nextStep.key === 'applied' || nextStep.key === 'applying') && (
+          <Link
+            to="/changes"
+            className="shrink-0 text-xs font-medium text-primary underline underline-offset-4 hover:text-primary/80"
+          >
+            Changes log
+          </Link>
+        )}
+      </div>
 
       {problem && <Failed error={problem.error} nextAction={problem.nextAction} />}
       {run !== null && (

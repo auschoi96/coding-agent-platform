@@ -1,9 +1,22 @@
+import { useState } from 'react';
 import { Link } from 'react-router';
-import { Badge, Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@databricks/appkit-ui/react';
-import { Failed, Loading, Nothing, PageHeader, Panel, StatusBadge } from '@/components/ui';
+import {
+  Badge,
+  Card,
+  CardContent,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@databricks/appkit-ui/react';
+import { ChevronDown, Info } from 'lucide-react';
+import { Failed, Loading, Nothing, PageHeader, Panel, PlainInlineCode, StatusBadge } from '@/components/ui';
 import { useSwrJson } from '@/lib/swr-query';
 import { STATUS, short } from '@/lib/changes';
 import type { ChangeList } from '@/lib/types';
+import { cn } from '@/lib/utils';
 import { PAGE_PLAIN_COPY } from '../../../shared/tour-content';
 
 export function ChangeSetsPage() {
@@ -11,13 +24,67 @@ export function ChangeSetsPage() {
     '/api/cc/change-sets',
     'cc_change_sets'
   );
+  const [guideToggle, setGuideToggle] = useState<boolean | null>(null);
   const changes = data?.changes;
+  const guideOpen = guideToggle ?? (changes !== undefined && changes.length === 0);
+  const how = PAGE_PLAIN_COPY.changeSets.howItWorks;
+
   return (
     <div className="space-y-5">
       <div data-tour="changes">
         <PageHeader title={PAGE_PLAIN_COPY.changeSets.title} description={PAGE_PLAIN_COPY.changeSets.subtitle} />
       </div>
       {data?.problem && <Failed error={data.problem} nextAction={data.problemNextAction} />}
+
+      <Card data-testid="how-change-sets-work" className="py-0 shadow-xs overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-b border-border/60 bg-muted/20">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <Info className="size-4 shrink-0 text-primary mt-0.5" aria-hidden="true" />
+            <div className="min-w-0 space-y-0.5">
+              <div className="text-sm font-semibold tracking-tight text-foreground">{how.title}</div>
+              <p className="text-xs text-muted-foreground">{how.subtitle}</p>
+            </div>
+          </div>
+          <button
+            type="button"
+            data-testid="how-change-sets-work-toggle"
+            aria-expanded={guideOpen}
+            onClick={() => setGuideToggle(!guideOpen)}
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-border bg-card px-2.5 py-1 text-xs font-medium text-foreground hover:bg-muted/50"
+          >
+            <span>{guideOpen ? how.hideLabel : how.showLabel}</span>
+            <ChevronDown
+              className={cn('size-3.5 transition-transform', guideOpen && 'rotate-180')}
+              aria-hidden="true"
+            />
+          </button>
+        </div>
+        {guideOpen && (
+          <CardContent className="px-4 py-3.5">
+            <ol data-testid="how-change-sets-work-steps" className="grid grid-cols-1 md:grid-cols-5 gap-3">
+              {how.steps.map((step, idx) => (
+                <li
+                  key={step.id}
+                  className="rounded-lg border border-border/70 bg-muted/20 p-3 space-y-1.5 text-xs leading-relaxed"
+                >
+                  <div className="flex items-center gap-1.5 font-semibold text-foreground">
+                    <span className="inline-flex size-5 shrink-0 items-center justify-center rounded-full bg-primary/12 text-[11px] font-semibold text-primary">
+                      {idx + 1}
+                    </span>
+                    <span>{step.title}</span>
+                  </div>
+                  <div className="text-[11px] text-muted-foreground">
+                    <span className="font-medium text-foreground">Who:</span> <PlainInlineCode text={step.who} />
+                  </div>
+                  <p className="text-muted-foreground">
+                    <PlainInlineCode text={step.summary} />
+                  </p>
+                </li>
+              ))}
+            </ol>
+          </CardContent>
+        )}
+      </Card>
       <Panel
         title="Change sets drafted for this environment"
         description={PAGE_PLAIN_COPY.changeSets.panelSubtitle}

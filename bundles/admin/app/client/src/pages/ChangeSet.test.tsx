@@ -11,8 +11,13 @@ const FULL_BASE_DIGEST = '111111112222222233333333444444445555555566666666777777
 
 vi.mock('@databricks/appkit-ui/react', () => {
   const passthrough = (tag: 'div' | 'span' | 'button') => {
-    function MockUi({ children }: { children?: ReactNode; [k: string]: unknown }) {
-      if (tag === 'button') return <button type="button">{children}</button>;
+    function MockUi({ children, disabled }: { children?: ReactNode; disabled?: boolean; [k: string]: unknown }) {
+      if (tag === 'button')
+        return (
+          <button type="button" disabled={Boolean(disabled)}>
+            {children}
+          </button>
+        );
       if (tag === 'span') return <span>{children}</span>;
       return <div>{children}</div>;
     }
@@ -545,5 +550,214 @@ describe('ChangeSetPage full applied inputs digest', () => {
     expect(html).toContain(FULL_APPLIED_DIGEST);
     expect(html).toContain('Copy full digest');
     expect(html).not.toMatch(/\bgap\s+\d+/i);
+  });
+
+  it('renders "What happens next" for every lifecycle state and verifies every Next: control exists and is enabled on the page', () => {
+    const SHA12 = 'ffffffffffff';
+    type ControlExpectation =
+      | { kind: 'enabled-button'; label: string }
+      | { kind: 'link'; href: string; label: string }
+      | { kind: 'wait' };
+
+    const cases: Array<{
+      label: string;
+      key: string;
+      detail: ChangeDetail;
+      expectedPhrase: string;
+      control: ControlExpectation;
+    }> = [
+      {
+        label: 'drafted',
+        key: 'drafted',
+        detail: {
+          ...BASE_DETAIL,
+          change: { ...BASE_DETAIL.change, status: 'drafted' },
+          plan: null,
+          can: { plan: null, approve: 'plan it first', apply: 'plan it first' },
+        },
+        expectedPhrase: 'click Plan',
+        control: { kind: 'enabled-button', label: 'Plan' },
+      },
+      {
+        label: 'planning',
+        key: 'planning',
+        detail: {
+          ...BASE_DETAIL,
+          change: { ...BASE_DETAIL.change, status: 'running' },
+          plan: null,
+          active: [{ run: 200, mode: 'plan', change: 'chg-skill-1', state: 'RUNNING', result: null, url: null }],
+          can: { plan: 'busy', approve: 'busy', apply: 'busy' },
+        },
+        expectedPhrase: 'wait for Plan to finish',
+        control: { kind: 'wait' },
+      },
+      {
+        label: 'planned',
+        key: 'planned',
+        detail: BASE_DETAIL,
+        expectedPhrase: `click Approve envelope ${SHA12}`,
+        control: { kind: 'enabled-button', label: `Approve envelope ${SHA12}` },
+      },
+      {
+        label: 'planned upgrade (arrived planned by notebook)',
+        key: 'planned',
+        detail: {
+          ...BASE_DETAIL,
+          change: { ...BASE_DETAIL.change, status: 'planned', upgrade: true },
+        },
+        expectedPhrase: 'This change set updates the kit release itself.',
+        control: { kind: 'enabled-button', label: `Approve envelope ${SHA12}` },
+      },
+      {
+        label: 'approved_older',
+        key: 'approved_older',
+        detail: {
+          ...BASE_DETAIL,
+          change: { ...BASE_DETAIL.change, status: 'approved_older' },
+          can: { plan: null, approve: null, apply: 'approve latest first' },
+        },
+        expectedPhrase: `click Approve envelope ${SHA12}`,
+        control: { kind: 'enabled-button', label: `Approve envelope ${SHA12}` },
+      },
+      {
+        label: 'approved',
+        key: 'approved',
+        detail: {
+          ...BASE_DETAIL,
+          change: { ...BASE_DETAIL.change, status: 'approved' },
+          can: { plan: null, approve: 'approved already', apply: null },
+        },
+        expectedPhrase: 'click Apply',
+        control: { kind: 'enabled-button', label: 'Apply' },
+      },
+      {
+        label: 'applying',
+        key: 'applying',
+        detail: {
+          ...BASE_DETAIL,
+          change: { ...BASE_DETAIL.change, status: 'running' },
+          active: [{ run: 201, mode: 'apply', change: 'chg-skill-1', state: 'RUNNING', result: null, url: null }],
+          can: { plan: 'busy', approve: 'busy', apply: 'busy' },
+        },
+        expectedPhrase: 'may blink',
+        control: { kind: 'link', href: '/changes', label: 'Changes log' },
+      },
+      {
+        label: 'applied',
+        key: 'applied',
+        detail: {
+          ...BASE_DETAIL,
+          change: { ...BASE_DETAIL.change, status: 'applied' },
+          can: { plan: 'already applied', approve: 'already applied', apply: 'already applied' },
+        },
+        expectedPhrase: 'open the Changes log',
+        control: { kind: 'link', href: '/changes', label: 'Changes log' },
+      },
+      {
+        label: 'plan_expired',
+        key: 'plan_expired',
+        detail: {
+          ...BASE_DETAIL,
+          change: { ...BASE_DETAIL.change, status: 'plan_expired' },
+          can: { plan: null, approve: 'expired', apply: 'expired' },
+        },
+        expectedPhrase: 'click Plan',
+        control: { kind: 'enabled-button', label: 'Plan' },
+      },
+      {
+        label: 'approval_expired',
+        key: 'approval_expired',
+        detail: {
+          ...BASE_DETAIL,
+          change: { ...BASE_DETAIL.change, status: 'approval_expired' },
+          can: { plan: null, approve: 'expired', apply: 'expired' },
+        },
+        expectedPhrase: 'click Plan',
+        control: { kind: 'enabled-button', label: 'Plan' },
+      },
+      {
+        label: 'not_approvable',
+        key: 'not_approvable',
+        detail: {
+          ...BASE_DETAIL,
+          change: { ...BASE_DETAIL.change, status: 'not_approvable' },
+          can: { plan: null, approve: 'refused', apply: 'refused' },
+        },
+        expectedPhrase: 'click Plan',
+        control: { kind: 'enabled-button', label: 'Plan' },
+      },
+      {
+        label: 'stale',
+        key: 'stale',
+        detail: {
+          ...BASE_DETAIL,
+          change: { ...BASE_DETAIL.change, status: 'stale' },
+          can: { plan: 'stale', approve: 'stale', apply: 'stale' },
+        },
+        expectedPhrase: 'return to All change sets',
+        control: { kind: 'link', href: '/change-sets', label: 'All change sets' },
+      },
+      {
+        label: 'unreadable',
+        key: 'unreadable',
+        detail: {
+          ...BASE_DETAIL,
+          change: { ...BASE_DETAIL.change, status: 'unreadable' },
+          can: { plan: 'unreadable', approve: 'unreadable', apply: 'unreadable' },
+        },
+        expectedPhrase: 'return to All change sets',
+        control: { kind: 'link', href: '/change-sets', label: 'All change sets' },
+      },
+      {
+        label: 'upgrade (job on earlier release)',
+        key: 'upgrade',
+        detail: {
+          ...BASE_DETAIL,
+          change: { ...BASE_DETAIL.change, status: 'upgrade', upgrade: true },
+          can: { plan: 'plan in notebook', approve: 'plan in notebook', apply: 'plan in notebook' },
+        },
+        expectedPhrase: 'return to All change sets',
+        control: { kind: 'link', href: '/change-sets', label: 'All change sets' },
+      },
+    ];
+
+    for (const tc of cases) {
+      jsonState.clear();
+      jsonState.set('/api/cc/change-sets/chg-skill-1?n=0', {
+        data: tc.detail,
+        loading: false,
+        error: null,
+        nextAction: null,
+      });
+      jsonState.set('/api/cc/changes/chg-skill-1/files', {
+        data: {
+          changeId: 'chg-skill-1',
+          totalBytes: 0,
+          truncatedFileList: false,
+          files: [],
+        } satisfies ChangeSetFilesResponse,
+        loading: false,
+        error: null,
+        nextAction: null,
+      });
+
+      const html = renderPage('chg-skill-1');
+      expect(html, `${tc.label}: next-step callout`).toContain(`data-next-step-key="${tc.key}"`);
+      expect(html, `${tc.label}: phrase`).toContain(tc.expectedPhrase);
+      expect(html, `${tc.label}: no raw backticks`).not.toContain('`cap-ci`');
+
+      if (tc.control.kind === 'enabled-button') {
+        const escaped = tc.control.label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        expect(html, `${tc.label}: enabled button "${tc.control.label}"`).toMatch(
+          new RegExp(`<button type="button">${escaped}</button>`)
+        );
+      } else if (tc.control.kind === 'link') {
+        const escapedHref = tc.control.href.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const escapedLabel = tc.control.label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        expect(html, `${tc.label}: link "${tc.control.label}" -> ${tc.control.href}`).toMatch(
+          new RegExp(`<a[^>]*href="${escapedHref}"[^>]*>[\\s\\S]*?${escapedLabel}[\\s\\S]*?</a>`)
+        );
+      }
+    }
   });
 });

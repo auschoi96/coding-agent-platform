@@ -94,14 +94,41 @@ async function flushMicrotasks(): Promise<void> {
   });
 }
 
-function collectTitles(node: { childNodes?: unknown[]; getAttribute?: (k: string) => string | null }): string[] {
+type MiniDomNode = {
+  childNodes?: unknown[];
+  textContent?: string;
+  getAttribute?: (k: string) => string | null;
+};
+
+function collectTitles(node: MiniDomNode): string[] {
   const out: string[] = [];
   const t = node.getAttribute?.('title');
   if (t) out.push(t);
   for (const c of node.childNodes ?? []) {
-    if (c && typeof c === 'object') out.push(...collectTitles(c as typeof node));
+    if (c && typeof c === 'object') out.push(...collectTitles(c as MiniDomNode));
   }
   return out;
+}
+
+function findByTestId(node: MiniDomNode, id: string): MiniDomNode | null {
+  if (node.getAttribute?.('data-testid') === id) return node;
+  for (const c of node.childNodes ?? []) {
+    if (c && typeof c === 'object') {
+      const hit = findByTestId(c as MiniDomNode, id);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
+function clickNode(el: MiniDomNode | null): void {
+  expect(el).not.toBeNull();
+  const entry = Object.entries(el as Record<string, unknown>).find(([k]) => k.startsWith('__reactProps$'));
+  const props = entry?.[1] as { onClick?: () => void } | undefined;
+  expect(typeof props?.onClick).toBe('function');
+  act(() => {
+    props!.onClick!();
+  });
 }
 
 describe('ChangeSetsPage SWR caching', () => {
@@ -210,6 +237,74 @@ describe('ChangeSetsPage SWR caching', () => {
     }
     expect(remainingSwrKeys).toEqual([]);
     expect(store.getItem('unrelated-key')).toBe('keep');
+
+    mounted.unmount();
+  });
+
+  it('opens "How a change set works" by default when the list is empty, shows all 5 steps, and collapses on click', async () => {
+    const emptyList: ChangeList = { user: 'alice@example.com', problem: null, changes: [] };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() =>
+        Promise.resolve(
+          new Response(JSON.stringify(emptyList), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        )
+      )
+    );
+
+    const mounted = mountReact(<ChangeSetsPage />, dom.container);
+    await flushMicrotasks();
+
+    const toggle = findByTestId(dom.container, 'how-change-sets-work-toggle');
+    expect(toggle).not.toBeNull();
+    expect(toggle?.getAttribute?.('aria-expanded')).toBe('true');
+
+    const stepsList = findByTestId(dom.container, 'how-change-sets-work-steps');
+    expect(stepsList).not.toBeNull();
+    const stepsText = stepsList?.textContent ?? '';
+    for (const label of ['Draft', 'Plan', 'Approve', 'Apply', 'Check']) {
+      expect(stepsText).toContain(label);
+    }
+    expect(stepsText).toContain('cap-ci');
+    expect(stepsText).toContain('Approve envelope <fingerprint>');
+    expect(stepsText).toContain('0 changes means the workspace matches your change set.');
+    expect(stepsText).not.toContain('`cap-ci`'); // inline backticks rendered as <code>, never raw backticks
+
+    clickNode(toggle);
+    expect(toggle?.getAttribute?.('aria-expanded')).toBe('false');
+    expect(findByTestId(dom.container, 'how-change-sets-work-steps')).toBeNull();
+
+    mounted.unmount();
+  });
+
+  it('collapses "How a change set works" by default when change sets exist, and expands on click', async () => {
+    const nonEmpty = makeChangeList('chg-1', 'Some change');
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() =>
+        Promise.resolve(
+          new Response(JSON.stringify(nonEmpty), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        )
+      )
+    );
+
+    const mounted = mountReact(<ChangeSetsPage />, dom.container);
+    await flushMicrotasks();
+
+    const toggle = findByTestId(dom.container, 'how-change-sets-work-toggle');
+    expect(toggle).not.toBeNull();
+    expect(toggle?.getAttribute?.('aria-expanded')).toBe('false');
+    expect(findByTestId(dom.container, 'how-change-sets-work-steps')).toBeNull();
+
+    clickNode(toggle);
+    expect(toggle?.getAttribute?.('aria-expanded')).toBe('true');
+    expect(findByTestId(dom.container, 'how-change-sets-work-steps')?.textContent).toContain('Check');
 
     mounted.unmount();
   });
