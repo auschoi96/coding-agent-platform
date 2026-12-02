@@ -222,7 +222,15 @@ function splitCsvInput(raw: string): string[] {
     .filter(Boolean);
 }
 
-export function BenchmarksPage() {
+export interface BenchmarksPageInitialState {
+  step?: WizardStep;
+  metrics?: Array<BenchmarkMetricSpec & { key?: string }>;
+  previewData?: CostPreviewResponse | null;
+  costConfirmed?: boolean;
+  genSummary?: ParsedGenerateSummary | null;
+}
+
+export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPageInitialState } = {}) {
   const kit = useKit();
   const [searchParams, setSearchParams] = useSearchParams();
   const partDeepLink = useMemo(() => parsePartDeepLink(searchParams.get('part')), [searchParams]);
@@ -234,7 +242,7 @@ export function BenchmarksPage() {
       : parseClusterFilterParams(window.location.search)
   );
   const hasClusterFilter = Boolean(clusterFilter.rule || clusterFilter.harness);
-  const [step, setStep] = useState<WizardStep>(initialPlan.step);
+  const [step, setStep] = useState<WizardStep>(initialState?.step ?? initialPlan.step);
   const [resumeBanner, setResumeBanner] = useState<string | null>(initialPlan.banner);
   const [refreshTick, setRefreshTick] = useState(0);
   const reload = useCallback(() => setRefreshTick((n) => n + 1), []);
@@ -265,7 +273,13 @@ export function BenchmarksPage() {
   const [workType, setWorkType] = useState('');
   const [suiteGoal, setSuiteGoal] = useState('');
   const [notes, setNotes] = useState('');
-  const [metrics, setMetrics] = useState<Array<BenchmarkMetricSpec & { key: string }>>([]);
+  const [metrics, setMetrics] = useState<Array<BenchmarkMetricSpec & { key: string }>>(() =>
+    (initialState?.metrics ?? []).map((m, idx) => ({
+      key: m.key ?? `init-${idx}`,
+      name: m.name,
+      description: m.description,
+    }))
+  );
   const metricKeyRef = useRef(0);
 
   const [intakeBusy, setIntakeBusy] = useState(false);
@@ -289,8 +303,8 @@ export function BenchmarksPage() {
     loading: boolean;
     data: CostPreviewResponse | null;
     error: string | null;
-  }>({ loading: false, data: null, error: null });
-  const [costConfirmed, setCostConfirmed] = useState(false);
+  }>({ loading: false, data: initialState?.previewData ?? null, error: null });
+  const [costConfirmed, setCostConfirmed] = useState(initialState?.costConfirmed ?? false);
   const [genBusy, setGenBusy] = useState(false);
   const [genError, setGenError] = useState<string | null>(null);
   const [genRun, setGenRun] = useState<number | null>(
@@ -299,7 +313,7 @@ export function BenchmarksPage() {
 
   // Step 4 & 5 state: review + adopt
   const [genStatus, setGenStatus] = useState<BenchmarkRunStatusResponse | null>(null);
-  const [genSummary, setGenSummary] = useState<ParsedGenerateSummary | null>(null);
+  const [genSummary, setGenSummary] = useState<ParsedGenerateSummary | null>(initialState?.genSummary ?? null);
   const [genMeta, setGenMeta] = useState<{ genId: string; taskSlug: string; primaryExampleId: string } | null>(() =>
     initialPlan.genId || (initialPlan.step >= 4 && initialPlan.exampleId)
       ? {
@@ -1723,7 +1737,14 @@ export function BenchmarksPage() {
                             <TableCell className="font-mono text-[11px]">{m.tests.join(', ')}</TableCell>
                             <TableCell className="font-mono text-xs">{formatMetricPct(m.good)}</TableCell>
                             <TableCell className="font-mono text-xs">{formatMetricPct(m.weak)}</TableCell>
-                            <TableCell className="font-mono text-xs">{formatMetricPct(m.nop)}</TableCell>
+                            <TableCell className="font-mono text-xs">
+                              <div>{formatMetricPct(m.nop)}</div>
+                              {typeof m.nop === 'number' && m.nop >= 1 && (
+                                <div className="font-sans text-[11px] text-warning-foreground">
+                                  this metric passes even with no change
+                                </div>
+                              )}
+                            </TableCell>
                           </TableRow>
                         ))}
                       </TableBody>

@@ -1481,6 +1481,16 @@ describe('PR-I1 Express route wiring (authz, TOCTOU, prices.yaml, sessions)', ()
     });
     expect(badName.ok).toBe(false);
 
+    const tooManyMetrics = validateGenerateInput('generate', {
+      confirmed: true,
+      previewDigest: 'a'.repeat(64),
+      primaryExampleId: 'ex-1',
+      taskSlug: 'fix-schema',
+      model: 'anthropic/cat.cap_gateway.coding_default',
+      metrics: Array.from({ length: 6 }, (_, i) => ({ name: `m_${i}`, description: `desc ${i}` })),
+    });
+    expect(tooManyMetrics.ok).toBe(false);
+
     const parsed = parseGenerateLogs(
       [
         'gen_id=gen-1 task_slug=fix-schema status=passed proof_passed=True advisories=0',

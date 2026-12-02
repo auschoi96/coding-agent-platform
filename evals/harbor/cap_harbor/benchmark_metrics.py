@@ -129,9 +129,13 @@ def validate_metrics_doc(
         validated[name] = {"description": desc, "tests": clean_tests}
 
     if required_names is not None:
+        required_set = set(required_names)
         missing = [n for n in required_names if n not in validated]
         if missing:
             raise ValueError(f"tests/metrics.json is missing requested metric(s): {', '.join(missing)}")
+        extra = [n for n in validated if n not in required_set]
+        if extra:
+            raise ValueError(f"tests/metrics.json has unrequested metric(s): {', '.join(extra)}")
     return validated
 
 

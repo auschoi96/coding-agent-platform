@@ -527,12 +527,14 @@ has no error-code column), or the budget block (its response is undocumented). T
   `agent=oracle` and once with `agent=nop` (`cap-harbor-regression` parameters; neither calls a model): every task should pass with the
   oracle and fail with nop (`docs/evidence/m6-task-validity.md`). For `task-from-session` tasks, also verify the 3-point proof (`good = 1`,
   `weak < 1`, `nop = 0`) so weak solutions are confirmed to fail. A task that fails this check measures nothing.
-- **Name your metrics (optional).** In the Benchmarks wizard (Step 2, "What should this benchmark measure?") or in a task's
-  `tests/metrics.json`, you can name 1–5 capability metrics (`^[a-z0-9][a-z0-9_]{0,63}$`, each with a plain description up to 200 characters
-  and at least one test ID from `tests/expected_tests.json`). The verifier records each metric's pass share as `metric.<name>` beside
-  `reward` and `integrity` (or omits them fail-closed when `integrity = 0` or `tests/metrics.json` is invalid). On the Evals page,
-  candidate vs. current metric scores show the valid trial count (`n=<count>`) and label deltas `measured on <n> trials` unless the gate
-  verdict is `Better` or `Safe`; the gate verdict itself still uses overall `reward` and `integrity`.
+- **Name your metrics (optional).** In the Benchmarks wizard (Step 2, "What should this benchmark measure?") you can name 1–5
+  capability metrics, and a from-session task's `tests/metrics.json` holds up to 10 metrics (`^[a-z0-9][a-z0-9_]{0,63}$`, each with a
+  plain description up to 200 characters and at least one test ID from `tests/expected_tests.json`). Only `from-session`-template tasks
+  read `tests/metrics.json` (`from-pr` and shipped tasks do not). The verifier records each metric's pass share as `metric.<name>`
+  beside `reward` and `integrity`; if `integrity = 0` it omits `metric.*`, and if `tests/metrics.json` is invalid it sets `reward = 0`
+  for every trial and omits `metric.*`. On the Evals page, candidate vs. current metric scores show the valid trial count (`n=<count>`)
+  and label deltas `measured on <n> trials` unless the gate verdict is `Better` or `Safe`; the gate verdict itself still uses overall
+  `reward` and `integrity`.
 - **Give eval agents credentials as references.** Harbor saves each run's agent settings in `config.json`, `lock.json` and `result.json` in the
   `harbor_runs` volume, and it redacts an environment value only when its name looks secret (`KEY`, `TOKEN`, `AUTH` and the like). Pass any
   credential you add to a trial as `--ae NAME=${HOST_VAR}`, with the value in the orchestrator's environment: Harbor saves the reference. The

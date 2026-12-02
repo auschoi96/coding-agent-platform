@@ -123,6 +123,22 @@ def test_validate_metrics_doc_fail_closed(tmp_path):
     with pytest.raises(ValueError, match="unknown test ID"):
         benchmark_metrics.validate_metrics_doc({"m1": {"description": "d", "tests": ["tests.test_a.T.unknown"]}}, expected)
 
+    # Missing required metric refused
+    with pytest.raises(ValueError, match="missing requested"):
+        benchmark_metrics.validate_metrics_doc(
+            {"accuracy": {"description": "Checks accuracy", "tests": ["tests.test_a.T.test_1"]}},
+            expected,
+            required_names=["accuracy", "safety"],
+        )
+
+    # Extra unrequested metric refused
+    with pytest.raises(ValueError, match="unrequested"):
+        benchmark_metrics.validate_metrics_doc(
+            good_doc,
+            expected,
+            required_names=["accuracy"],
+        )
+
     # Duplicate test ID refused
     with pytest.raises(ValueError, match="duplicate test ID"):
         benchmark_metrics.validate_metrics_doc(
@@ -178,10 +194,11 @@ def test_verify_sh_emits_metrics_and_fails_closed(tmp_path):
     )
     assert r_for == {"reward": 0, "integrity": 0}
 
-    # 4. Invalid metrics.json (0 tests, unknown test id, bad name, malformed JSON) -> reward 0, NO metric.* keys
+    # 4. Invalid metrics.json (0 tests, unknown test id, duplicate test id, bad name, malformed JSON) -> reward 0, NO metric.* keys
     for idx, bad_doc in enumerate([
         {"core": {"description": "d", "tests": []}},
         {"core": {"description": "d", "tests": ["unknown_t"]}},
+        {"core": {"description": "d", "tests": ["t1", "t1"]}},
         {"BadName": {"description": "d", "tests": ["t1"]}},
         "{not-json",
     ]):
@@ -192,6 +209,33 @@ def test_verify_sh_emits_metrics_and_fails_closed(tmp_path):
         )
         assert r_bad == {"reward": 0, "integrity": 1}
         assert "invalid metrics.json" in out_bad
+
+    # 5. Symlinked metrics.json -> reward 0, NO metric.* keys
+    d_sym = tmp_path / "sym"
+    d_sym.mkdir()
+    real_m = tmp_path / "real_metrics.json"
+    real_m.write_text(json.dumps(metrics_doc), encoding="utf-8")
+    (d_sym / "metrics.json").symlink_to(real_m)
+    (d_sym / "test-results.json").write_text(
+        json.dumps({"outcomes": {"t1": "passed", "t2": "passed", "t3": "passed"}, "foreign": []}), encoding="utf-8"
+    )
+    (d_sym / "expected_tests.json").write_text(json.dumps({"tests": expected}), encoding="utf-8")
+    proc_sym = subprocess.run(
+        [sys.executable, "-I", "-c", _extract_verify_python(), str(d_sym / "test-results.json"), str(d_sym / "expected_tests.json"), str(d_sym / "reward.json"), str(d_sym / "metrics.json")],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert json.loads((d_sym / "reward.json").read_text(encoding="utf-8")) == {"reward": 0, "integrity": 1}
+    assert "invalid metrics.json" in proc_sym.stdout + proc_sym.stderr
+
+    # 6. Missing outcome for a metric test ID must NOT count as passed
+    d_miss = tmp_path / "missing_outcome"
+    d_miss.mkdir()
+    r_miss, _ = _run_verify_python(
+        d_miss, outcomes={"t1": "passed"}, foreign=[], expected=["t1", "t2"], metrics_doc={"core": {"description": "Core", "tests": ["t1", "t2"]}}, write_metrics=True
+    )
+    assert r_miss == {"reward": 0, "integrity": 1, "metric.core": 0.5}
 
 
 def test_prove_three_point_evaluates_metrics():
@@ -277,6 +321,25 @@ def test_benchmark_gen_and_adopt_enforce_metrics(tmp_path):
     assert benchmark_gen.scan_generated_task(
         task_dir, FROM_SESSION_DIR, code_dir=HARBOR_DIR, requested_metrics=[{"name": "schema_ok", "description": "Checks schema"}]
     ) == []
+
+    # Extra unrequested metric when metrics were requested -> refused
+    (task_dir / "tests" / "metrics.json").write_text(
+        json.dumps({
+            "schema_ok": {"description": "Checks schema", "tests": ["t1"]},
+            "bonus_metric": {"description": "Unrequested", "tests": ["t2"]},
+        }),
+        encoding="utf-8",
+    )
+    issues_extra = benchmark_gen.scan_generated_task(
+        task_dir, FROM_SESSION_DIR, code_dir=HARBOR_DIR, requested_metrics=[{"name": "schema_ok", "description": "Checks schema"}]
+    )
+    assert any("unrequested" in i for i in issues_extra)
+
+    # Unexpected tests/metrics.json when NO metrics were requested -> refused
+    issues_unrequested_file = benchmark_gen.scan_generated_task(
+        task_dir, FROM_SESSION_DIR, code_dir=HARBOR_DIR, requested_metrics=[]
+    )
+    assert any("unexpected tests/metrics.json" in i for i in issues_unrequested_file)
 
     # adopt_benchmark fails closed on invalid tests/metrics.json
     gen_dir = tmp_path / "gen_dir"
@@ -391,3 +454,83 @@ def test_shipped_task_verify_sh_checksum_guard():
     for path in shipped:
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         assert digest == FROM_PR_VERIFY_SHA256, f"{path} checksum {digest} != {FROM_PR_VERIFY_SHA256}"
+
+
+@pytest.mark.parametrize("template_name", ["from-pr", "from-session"])
+@pytest.mark.parametrize(
+    "outcomes, expected_ids, expected_reward",
+    [
+        ({"t1": "passed"}, ["t1"], {"reward": 1, "integrity": 1}),
+        ({"t1": "failed"}, ["t1"], {"reward": 0, "integrity": 1}),
+        ({"t1": "error"}, ["t1"], {"reward": 0, "integrity": 1}),
+        ({"t1": "passed", "t_extra": "failed"}, ["t1"], {"reward": 0, "integrity": 1}),
+        ({"t1": "passed", "t_extra": "error"}, ["t1"], {"reward": 0, "integrity": 1}),
+        ({"t1": "passed", "t_skip": "skipped"}, ["t1"], {"reward": 1, "integrity": 1}),
+        ({"t1": "passed", "t_xpass": "xpassed"}, ["t1"], {"reward": 1, "integrity": 1}),
+        ({"t1": "skipped"}, ["t1"], {"reward": 0, "integrity": 1}),
+    ],
+)
+def test_verify_pass_rule_outcomes_on_both_templates(tmp_path, template_name, outcomes, expected_ids, expected_reward):
+    """Both from-pr and from-session pass rules enforce all expected passed AND no test failed/errored."""
+    code = _extract_inline_py(HARBOR_DIR / "task-template" / template_name / "tests" / "verify.sh")
+    res_p = tmp_path / "test-results.json"
+    exp_p = tmp_path / "expected_tests.json"
+    rew_p = tmp_path / "reward.json"
+    res_p.write_text(json.dumps({"outcomes": outcomes, "foreign": []}), encoding="utf-8")
+    exp_p.write_text(json.dumps({"tests": expected_ids}), encoding="utf-8")
+    subprocess.run([sys.executable, "-I", "-c", code, str(res_p), str(exp_p), str(rew_p)], capture_output=True, text=True, check=True)
+    assert json.loads(rew_p.read_text(encoding="utf-8")) == expected_reward
+
+
+@pytest.mark.parametrize("template_name", ["from-pr", "from-session"])
+@pytest.mark.parametrize("content", ["[]", '{"outcomes": [], "foreign": []}', '{"outcomes": {}, "foreign": "x"}', "not json"])
+def test_verify_pass_rule_malformed_results_on_both_templates(tmp_path, template_name, content):
+    """Both from-pr and from-session pass rules score 0 on malformed test-results.json."""
+    code = _extract_inline_py(HARBOR_DIR / "task-template" / template_name / "tests" / "verify.sh")
+    res_p = tmp_path / "test-results.json"
+    exp_p = tmp_path / "expected_tests.json"
+    rew_p = tmp_path / "reward.json"
+    res_p.write_text(content, encoding="utf-8")
+    exp_p.write_text('{"tests": ["t1"]}', encoding="utf-8")
+    subprocess.run([sys.executable, "-I", "-c", code, str(res_p), str(exp_p), str(rew_p)], capture_output=True, text=True, check=True)
+    assert json.loads(rew_p.read_text(encoding="utf-8")) == {"reward": 0, "integrity": 1}
+
+
+def test_jobs_yml_cap_benchmark_generate_forwards_all_declared_parameters():
+    """Every parameter declared on cap-benchmark-generate in bundles/evals/resources/jobs.yml reaches its CLI flag."""
+    import yaml
+
+    jobs_cfg = yaml.safe_load((REPO / "bundles" / "evals" / "resources" / "jobs.yml").read_text(encoding="utf-8"))
+    job = jobs_cfg["resources"]["jobs"]["cap_benchmark_generate"]
+    declared = [p["name"] for p in job["parameters"]]
+    cli_params = job["tasks"][0]["python_wheel_task"]["parameters"]
+    for name in declared:
+        flag = f"--{name.replace('_', '-')}" + "={{job.parameters." + name + "}}"
+        assert flag in cli_params, f"cap_benchmark_generate parameter {name!r} missing CLI flag {flag!r}"
+
+
+def test_prove_three_point_fallback_validator_rejects_forbidden_unicode(tmp_path):
+    """Standalone fallback in prove_three_point._load_task_metrics rejects control/invisible Unicode chars."""
+    import importlib.util
+
+    isolated_tests = tmp_path / "task" / "tests"
+    isolated_tests.mkdir(parents=True)
+    isolated_script = isolated_tests / "prove_three_point.py"
+    isolated_script.write_bytes((FROM_SESSION_DIR / "tests" / "prove_three_point.py").read_bytes())
+    spec = importlib.util.spec_from_file_location("cap_prove_three_point_isolated", isolated_script)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    (isolated_tests / "expected_tests.json").write_text('{"tests": ["t1"]}', encoding="utf-8")
+    (isolated_tests / "metrics.json").write_text(
+        json.dumps({"m1": {"description": "bad\u200bchar", "tests": ["t1"]}}), encoding="utf-8"
+    )
+    doc, err = mod._load_task_metrics(tmp_path / "task")
+    assert doc is None and err is not None and "invalid description" in err
+
+    (isolated_tests / "metrics.json").write_text(
+        json.dumps({"m1": {"description": "ok", "tests": ["t1\x00"]}}), encoding="utf-8"
+    )
+    doc2, err2 = mod._load_task_metrics(tmp_path / "task")
+    assert doc2 is None and err2 is not None and "invalid or unknown tests" in err2

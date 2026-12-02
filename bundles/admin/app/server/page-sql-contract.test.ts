@@ -856,7 +856,7 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     expect(realWhere).toMatch(/\bWHERE\s+workflow\s*=\s*'cap-deploy-plan'/i);
   });
 
-  it('pins eval_run_metrics.obo.sql to aggregate-only metric.* scores with integrity, hack, and canary exclusions', () => {
+  it('pins eval_run_metrics.obo.sql to aggregate-only metric.* schema and Terraform contract', () => {
     const rawSql = fs.readFileSync(path.join(QUERIES_DIR, 'eval_run_metrics.obo.sql'), 'utf8');
     const sql = stripSqlComments(rawSql);
     expect(rawSql).toContain("IDENTIFIER(:catalog || '.cap_evals.harbor_trials')");
@@ -875,16 +875,55 @@ describe('page-sql-contract (Terraform schema twin)', () => {
 
     expect(sqlCols).toEqual(['avg_score', 'metric_name', 'run_id', 'trial_count']);
     expect(sqlCols).toEqual(dtsCols);
-
-    // Condition 1 mandatory honesty exclusions
-    expect(sql).toMatch(/\breward_valid\s*=\s*true\b/i);
-    expect(sql).toMatch(/rewards\s*\[\s*'integrity'\s*\]/i);
-    expect(sql).toMatch(/PARTITION\s+BY\s+trial_id\s+ORDER\s+BY\s+scanned_at\s+DESC/i);
-    expect(sql).toMatch(/verdict\s*,\s*''\)\s*(<>|!=)\s*'hack'/i);
-    expect(sql).toMatch(/PARTITION\s+BY\s+run_id\s+ORDER\s+BY\s+gated_at\s+DESC/i);
-    expect(sql).toMatch(/canary % passed:/i);
     expect(sql).toMatch(/LATERAL\s+VIEW\s+EXPLODE/i);
-    expect(sql).toMatch(/reward_key\s+LIKE\s+'metric\.%'/i);
     expect(sql).not.toMatch(/\b(prompt|transcript|requester|user_email|exception_message)\b/i);
+  });
+
+  it('eval_run_metrics.obo.sql (a) excludes scan-flagged hacks via harbor_integrity', () => {
+    const sql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'eval_run_metrics.obo.sql'), 'utf8'));
+    expect(sql).toMatch(/PARTITION\s+BY\s+trial_id\s+ORDER\s+BY\s+scanned_at\s+DESC/i);
+    expect(sql).toMatch(/COALESCE\(\s*li\.verdict\s*,\s*''\s*\)\s*(<>|!=)\s*'hack'/i);
+  });
+
+  it('eval_run_metrics.obo.sql (b) excludes gate-recorded and reviewer-marked hacks via latest_gate', () => {
+    const sql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'eval_run_metrics.obo.sql'), 'utf8'));
+    expect(sql).toMatch(
+      /NOT\s+EXISTS\s*\(\s*COALESCE\(\s*lg\.reasons\s*,\s*ARRAY\(\)\s*\)\s*,\s*r\s*->\s*r\s+LIKE\s+'a hack in %'\s*\)/i
+    );
+    expect(sql).toMatch(/try_element_at\(\s*lg\.labels\s*,\s*'card\.broken'\s*\)[\s\S]*?NOT\s+LIKE\s+'%a hack in %'/i);
+  });
+
+  it('eval_run_metrics.obo.sql (c) fails closed on integrity=0 (only missing key or = 1 allowed)', () => {
+    const sql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'eval_run_metrics.obo.sql'), 'utf8'));
+    expect(sql).toMatch(
+      /\(\s*NOT\s+array_contains\(\s*map_keys\(\s*t\.rewards\s*\)\s*,\s*'integrity'\s*\)\s+OR\s+t\.rewards\['integrity'\]\s*=\s*1\s*\)/i
+    );
+  });
+
+  it('eval_run_metrics.obo.sql (d) excludes canary-passed runs via latest_gate', () => {
+    const sql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'eval_run_metrics.obo.sql'), 'utf8'));
+    expect(sql).toMatch(
+      /NOT\s+EXISTS\s*\(\s*COALESCE\(\s*lg\.reasons\s*,\s*ARRAY\(\)\s*\)\s*,\s*r\s*->\s*r\s+LIKE\s+'canary % passed:%'\s*\)/i
+    );
+    expect(sql).toMatch(
+      /try_element_at\(\s*lg\.labels\s*,\s*'card\.broken'\s*\)[\s\S]*?NOT\s+LIKE\s+'%canary % passed:%'/i
+    );
+  });
+
+  it('eval_run_metrics.obo.sql (e) requires reward_valid = true', () => {
+    const sql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'eval_run_metrics.obo.sql'), 'utf8'));
+    expect(sql).toMatch(/\bt\.reward_valid\s*=\s*true\b/i);
+  });
+
+  it('eval_run_metrics.obo.sql (f) fails closed on ungated runs via INNER JOIN latest_gate', () => {
+    const sql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'eval_run_metrics.obo.sql'), 'utf8'));
+    expect(sql).toMatch(/PARTITION\s+BY\s+run_id\s+ORDER\s+BY\s+gated_at\s+DESC/i);
+    expect(sql).toMatch(/\bINNER\s+JOIN\s+latest_gate\s+lg\s+ON\s+lg\.run_id\s*=\s*t\.run_id\b/i);
+    expect(sql).not.toMatch(/\bLEFT\s+(?:OUTER\s+)?JOIN\s+latest_gate\b/i);
+  });
+
+  it('eval_run_metrics.obo.sql (g) restricts exploded keys to metric.%', () => {
+    const sql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'eval_run_metrics.obo.sql'), 'utf8'));
+    expect(sql).toMatch(/\breward_key\s+LIKE\s+'metric\.%'/i);
   });
 });

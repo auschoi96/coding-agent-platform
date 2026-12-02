@@ -549,9 +549,11 @@ def scan_generated_task(
             issues.append(f"invalid tests/expected_tests.json: {type(exc).__name__}")
 
     metrics_p = root / "tests" / "metrics.json"
+    if not requested_metrics and (metrics_p.exists() or metrics_p.is_symlink()):
+        issues.append("unexpected tests/metrics.json (no metrics were requested)")
     if requested_metrics and not metrics_p.is_file():
         issues.append("missing required file: tests/metrics.json (requested metrics were provided)")
-    elif (metrics_p.exists() or metrics_p.is_symlink()) and expected_tests:
+    elif requested_metrics and (metrics_p.exists() or metrics_p.is_symlink()) and expected_tests:
         try:
             benchmark_metrics.validate_metrics_file(
                 metrics_p,

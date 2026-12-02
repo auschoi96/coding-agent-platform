@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from pathlib import Path
 from typing import Mapping
 
@@ -74,16 +75,31 @@ def _load_task_metrics(task_dir: Path) -> tuple[dict[str, dict] | None, str | No
         return None, "tests/metrics.json must be a JSON object with 1..10 metrics"
     expected_set = set(expected_tests)
     name_re = re.compile(r"^[a-z0-9][a-z0-9_]{0,63}$")
+    forbidden_cats = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
     for name, entry in doc.items():
         if not isinstance(name, str) or not name_re.fullmatch(name):
             return None, f"invalid metric name {name!r}"
         if not isinstance(entry, dict) or set(entry.keys()) != {"description", "tests"}:
             return None, f"metric {name!r} must have exact keys 'description' and 'tests'"
         desc = entry.get("description")
-        if not isinstance(desc, str) or not desc.strip() or len(desc.strip()) > 200:
+        if (
+            not isinstance(desc, str)
+            or any(unicodedata.category(ch) in forbidden_cats for ch in desc)
+            or not desc.strip()
+            or len(desc.strip()) > 200
+        ):
             return None, f"metric {name!r} has invalid description"
         tests = entry.get("tests")
-        if not isinstance(tests, list) or not tests or len(set(tests)) != len(tests) or any(t not in expected_set for t in tests):
+        if (
+            not isinstance(tests, list)
+            or not tests
+            or any(
+                not isinstance(t, str) or not t.strip() or any(unicodedata.category(ch) in forbidden_cats for ch in t)
+                for t in tests
+            )
+            or len(set(tests)) != len(tests)
+            or any(t not in expected_set for t in tests)
+        ):
             return None, f"metric {name!r} has invalid or unknown tests"
     return doc, None
 
