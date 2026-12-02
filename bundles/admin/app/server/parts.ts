@@ -1064,13 +1064,20 @@ export function registerPartsRoutes(
           const items = await listPaginatedUcItems(
             spApiCallImpl,
             '/api/2.1/unity-catalog/skills',
-            { catalog_name: env.catalog, schema_name: schemaName, max_results: '200' },
+            { parent: `schemas/${env.catalog}.${schemaName}`, page_size: '200' },
             ['skills'],
             5
           );
           for (const item of items) {
             const rawName = strOrNull(item.name);
-            const fullName = strOrNull(item.full_name) ?? (rawName ? `${env.catalog}.${schemaName}.${rawName}` : null);
+            const normalizedName = rawName
+              ? rawName.startsWith('skills/')
+                ? rawName.slice('skills/'.length)
+                : rawName.split('.').length === 3
+                  ? rawName
+                  : `${env.catalog}.${schemaName}.${rawName}`
+              : null;
+            const fullName = strOrNull(item.full_name) ?? normalizedName;
             if (fullName) {
               liveSkillMap.set(fullName, { channel, obj: item });
             }
