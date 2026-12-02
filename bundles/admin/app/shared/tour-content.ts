@@ -464,7 +464,7 @@ export const PAGE_PLAIN_COPY: PagePlainCopyMap = {
           title: 'Draft',
           who: 'You (from Parts & access, Benchmarks, Evals, the upgrade notebook, or the Assistant)',
           summary:
-            'You propose one change to the kit. The app writes your proposal as files in a draft change set. Next: open the draft and click Plan.',
+            'You propose one or more changes to the kit. The app writes your proposal as files in a draft change set. Next: open the draft and click Plan.',
         },
         {
           id: 'plan',
