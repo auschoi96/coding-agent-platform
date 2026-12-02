@@ -17,18 +17,9 @@ import {
   TableHeader,
   TableRow,
 } from '@databricks/appkit-ui/react';
-import {
-  AlertTriangle,
-  ArrowUpRight,
-  GitCommitHorizontal,
-  Info,
-  Layers,
-  Sparkles,
-  Target,
-  TrendingUp,
-} from 'lucide-react';
+import { AlertTriangle, GitCommitHorizontal, Info, Layers, Target, TrendingUp } from 'lucide-react';
 import { DataState, KpiCard, PageHeader, Panel, StatusBadge } from '@/components/ui';
-import { useCatalogAndEnvParams, useCatalogParams, useJson, useKit, workspaceLink } from '@/lib/kit';
+import { useCatalogAndEnvParams, useCatalogParams } from '@/lib/kit';
 import { useSwrAnalyticsQuery } from '@/lib/swr-query';
 import {
   ago,
@@ -82,11 +73,9 @@ function Sparkline({ values, className }: { values: number[]; className?: string
 }
 
 export function ValuePage() {
-  const kit = useKit();
   const params = useCatalogParams();
   const catalogAndEnvParams = useCatalogAndEnvParams();
 
-  const bundles = useJson<Array<{ ids?: Record<string, string> }>>('/api/cc/bundles');
   const tablePresence = useSwrAnalyticsQuery('value_table_presence', params);
   const presenceReady = tablePresence.data !== null && !tablePresence.error;
   const presentTables = useMemo(
@@ -114,11 +103,6 @@ export function ValuePage() {
   const sessions7d = useSwrAnalyticsQuery('sessions_7d', params);
   const failureClusters = useSwrAnalyticsQuery('session_failure_clusters', params, { autoStart: hasSessionReview });
   const benchmarkMetrics = useSwrAnalyticsQuery('eval_run_metrics', params, { autoStart: hasGateResults });
-
-  const genieSpaceId = bundles.data?.map((b) => b.ids?.['genie_spaces.value_what_improved']).find(Boolean);
-  const genieUrl = genieSpaceId
-    ? workspaceLink(kit, `/genie/rooms/${encodeURIComponent(genieSpaceId)}`)
-    : workspaceLink(kit, '/genie');
 
   const outcomeRows = useMemo(() => {
     if (!hasSessionReview) return [];
@@ -434,18 +418,6 @@ export function ValuePage() {
               </Button>
               <Button asChild variant="outline" size="sm">
                 <Link to="/benchmarks">Create benchmark</Link>
-              </Button>
-              <Button asChild size="sm">
-                <a
-                  href={genieUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5"
-                >
-                  <Sparkles className="size-3.5" />
-                  <span>Explore in Genie</span>
-                  <ArrowUpRight className="size-3.5" />
-                </a>
               </Button>
             </>
           }
