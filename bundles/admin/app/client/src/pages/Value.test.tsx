@@ -119,6 +119,7 @@ describe('ValuePage', () => {
         { table_name: 'custom_metrics' },
         { table_name: 'harbor_gate_results' },
         { table_name: 'benchmark_examples' },
+        { table_name: 'ci_runs_change_id' },
       ])
     );
     queryState.set(
@@ -179,6 +180,34 @@ describe('ValuePage', () => {
           pre_active_devs: 6,
           post_sessions: 35,
           post_active_devs: 7,
+        },
+        {
+          recorded_at: '2026-11-27T12:00:00Z',
+          workflow: 'cap-deploy',
+          target: 'chg-mismatch',
+          conclusion: 'success',
+          plan_add: 0,
+          plan_change: 1,
+          plan_delete: 0,
+          commit_sha: '9998887776665',
+          url: null,
+          change_id: 'chg-mismatch',
+          verdict_id: 'job-999',
+          note: null,
+          gate_run_id: 'job-other',
+          suite: 'suites/core.yaml',
+          verdict: 'improvement',
+          pass_at_1: 0.8,
+          baseline_pass_at_1: 0.7,
+          delta: 0.1,
+          est_list_cost_per_success: null,
+          gated_at: '2026-11-27T11:30:00Z',
+          card_verdict: 'Better',
+          card_costs_more: 'false',
+          pre_sessions: 20,
+          pre_active_devs: 4,
+          post_sessions: 22,
+          post_active_devs: 5,
         },
       ])
     );
@@ -259,6 +288,7 @@ describe('ValuePage', () => {
           active_devs_7d: 14,
           active_dev_days_7d: 56,
           priced_dev_days_7d: 56,
+          unpriced_cost_rows_7d: 0,
           requests_7d: 1200,
           tokens_7d: 500000,
           list_cost_7d: 140,
@@ -414,6 +444,7 @@ describe('ValuePage', () => {
     );
 
     expect(SWR_ALLOWED_QUERY_KEYS.has('value_change_effects')).toBe(true);
+    expect(SWR_ALLOWED_QUERY_KEYS.has('value_change_effects_unlinked')).toBe(true);
     expect(SWR_ALLOWED_QUERY_KEYS.has('value_table_presence')).toBe(true);
     expect(SWR_ALLOWED_QUERY_KEYS.has('value_work_type_chips')).toBe(true);
     expect(SWR_ALLOWED_QUERY_KEYS.has('harness_session_reporting_7d')).toBe(true);
@@ -422,7 +453,8 @@ describe('ValuePage', () => {
       'Controlled eval verdicts in isolated Sandboxes prove whether a change caused an improvement.'
     );
     expect(html).toContain('https://example.databricks.com/genie/rooms/space-123');
-    // Row-scoped causal badge: exactly 1 row in <tbody> carries Causal · Sandbox eval (linked at approval).
+    // Row-scoped causal badge: exactly 1 row in <tbody> carries Causal · Sandbox eval (linked at approval)
+    // (mismatched gate_run_id !== verdict_id row must NOT get the causal badge).
     const firstTbody = html.match(/<tbody>([\s\S]*?)<\/tbody>/)?.[1] ?? '';
     expect(firstTbody.match(/Causal · Sandbox eval \(linked at approval\)/g)?.length).toBe(1);
     expect(firstTbody).toContain('Not evaluated');
@@ -432,7 +464,7 @@ describe('ValuePage', () => {
     expect(html).not.toContain('$/pass $0.00');
     expect(html).not.toContain('>$0.00<');
     expect(html).toContain('coding_unpriced');
-    expect(html).toContain('unknown');
+    expect(html).toMatch(/coding_unpriced[\s\S]*?·\s*unknown<\/span>/);
     expect(html).toContain('protein-folding-deploy');
     expect(html).toContain('Costs more');
     expect(html).toContain('Observed gateway list cost');
@@ -528,8 +560,11 @@ describe('ValuePage', () => {
     expect(html.match(/Query execution failed/g)?.length).toBe(3);
   });
 
-  it('handles NULL suite without crashing and shows suites without chips when benchmark_examples is unreadable', () => {
-    queryState.set('value_table_presence', ok([{ table_name: 'harbor_gate_results' }]));
+  it('handles NULL suite without crashing and shows suites without chips when an approver chips query fails', () => {
+    queryState.set(
+      'value_table_presence',
+      ok([{ table_name: 'harbor_gate_results' }, { table_name: 'benchmark_examples' }])
+    );
     queryState.set('value_work_type_chips', {
       data: null,
       loading: false,
@@ -572,8 +607,79 @@ describe('ValuePage', () => {
     expect(html).not.toContain('Query execution failed');
   });
 
-  it('shows unknown for NULL spend/dev/day, partly priced when some days lack pricing, and escapes invisible chars in panel a & e', () => {
-    queryState.set('value_table_presence', ok([{ table_name: 'custom_metrics' }]));
+  it('gates panel (a) to unlinked query before ci_runs.change_id exists (no Query execution failed)', () => {
+    queryState.set(
+      'value_table_presence',
+      ok([
+        { table_name: 'session_review' },
+        { table_name: 'custom_metrics' },
+        { table_name: 'harbor_gate_results' },
+        { table_name: 'benchmark_examples' },
+      ])
+    );
+    queryState.set('value_change_effects', {
+      data: null,
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: 'Query execution failed',
+    });
+    queryState.set(
+      'value_change_effects_unlinked',
+      ok([
+        {
+          recorded_at: '2026-12-01T12:00:00Z',
+          workflow: 'cap-deploy',
+          target: 'core, admin',
+          conclusion: 'success',
+          plan_add: 1,
+          plan_change: 0,
+          plan_delete: 0,
+          commit_sha: 'abcdef1',
+          url: null,
+          change_id: null,
+          verdict_id: null,
+          note: null,
+          gate_run_id: null,
+          suite: null,
+          verdict: null,
+          pass_at_1: null,
+          baseline_pass_at_1: null,
+          delta: null,
+          est_list_cost_per_success: null,
+          gated_at: null,
+          card_verdict: null,
+          card_costs_more: null,
+          pre_sessions: 10,
+          pre_active_devs: 3,
+          post_sessions: 14,
+          post_active_devs: 4,
+        },
+      ])
+    );
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+    expect(html).not.toContain('Query execution failed');
+    expect(html).toContain('core, admin');
+    expect(html).toContain('Not evaluated');
+    expect(html).toMatch(/Links appear after this release(?:&#x27;|&#39;|')s Terraform stage/);
+  });
+
+  it('shows unknown for NULL spend/dev/day, partly priced when unpriced rows > 0, and escapes invisible chars in panel a, b & e', () => {
+    queryState.set(
+      'value_table_presence',
+      ok([
+        { table_name: 'custom_metrics' },
+        { table_name: 'harbor_gate_results' },
+        { table_name: 'benchmark_examples' },
+        { table_name: 'ci_runs_change_id' },
+      ])
+    );
     queryState.set(
       'value_change_effects',
       ok([
@@ -615,13 +721,42 @@ describe('ValuePage', () => {
           component: '7d',
           active_devs_7d: 5,
           active_dev_days_7d: 10,
-          priced_dev_days_7d: 4,
+          priced_dev_days_7d: 10,
+          unpriced_cost_rows_7d: 2,
           requests_7d: 100,
           tokens_7d: 1000,
           list_cost_7d: null,
           cost_per_active_dev_day: null,
           sessions_30d: 0,
           null_session_requests_7d: 0,
+        },
+      ])
+    );
+    queryState.set(
+      'value_work_type_chips',
+      ok([{ suite_slug: 's1', work_types: ['wt\u200B-chip'], example_count: 1 }])
+    );
+    queryState.set(
+      'value_work_types',
+      ok([
+        {
+          suite: 'suites/s1.yaml',
+          suite_slug: 's1',
+          run_id: 'job-s1',
+          harness: 'claude-code',
+          model: 'coding_default',
+          variant: null,
+          verdict: 'safe',
+          pass_at_1: 0.8,
+          baseline_pass_at_1: 0.8,
+          delta: 0,
+          est_list_cost_per_success: null,
+          gated_at: '2026-12-01T10:00:00Z',
+          card_verdict: 'Safe',
+          card_costs_more: 'false',
+          p50_sec: 10,
+          p95_sec: 20,
+          trial_count: 5,
         },
       ])
     );
@@ -647,10 +782,12 @@ describe('ValuePage', () => {
       </MemoryRouter>
     );
     expect(html).toContain('unknown');
+    expect(html).toContain('unknown → unknown');
     expect(html).not.toContain('>$0.00<');
     expect(html).toContain('partly priced');
     expect(html).toContain('chg&lt;U+200B&gt;-1');
     expect(html).toContain('note&lt;U+200B&gt;-hidden');
+    expect(html).toContain('wt&lt;U+200B&gt;-chip');
     expect(html).toContain('m&lt;U+200B&gt;_name');
     expect(html).toContain('wt&lt;U+200B&gt;_1');
     expect(html).toContain('s&lt;U+200B&gt;');

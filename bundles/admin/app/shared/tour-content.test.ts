@@ -91,6 +91,7 @@ describe('shared/tour-content — canonical structure & tour stop invariants', (
       'deployments',
       'assistant',
     ]);
+    expect(TOUR_STOPS.find((s) => s.id === 'overview')?.route).toBe('/overview');
 
     const targets = new Set<string>();
     for (const stop of TOUR_STOPS) {

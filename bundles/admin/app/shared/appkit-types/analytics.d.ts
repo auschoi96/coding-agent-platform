@@ -583,6 +583,8 @@ declare module "@databricks/appkit-ui/react" {
           /** @sqlType BIGINT */
           priced_dev_days_7d: number;
           /** @sqlType BIGINT */
+          unpriced_cost_rows_7d: number;
+          /** @sqlType BIGINT */
           requests_7d: number;
           /** @sqlType BIGINT */
           tokens_7d: number;
@@ -603,6 +605,67 @@ declare module "@databricks/appkit-ui/react" {
           catalog: SQLStringMarker;
           /** STRING - use sql.string() */
           env: SQLStringMarker;
+        };
+        result: Array<{
+          /** @sqlType TIMESTAMP */
+          recorded_at: string;
+          /** @sqlType STRING */
+          workflow: string;
+          /** @sqlType STRING */
+          target: string;
+          /** @sqlType STRING */
+          conclusion: string;
+          /** @sqlType INT */
+          plan_add: number | null;
+          /** @sqlType INT */
+          plan_change: number | null;
+          /** @sqlType INT */
+          plan_delete: number | null;
+          /** @sqlType STRING */
+          commit_sha: string | null;
+          /** @sqlType STRING */
+          url: string | null;
+          /** @sqlType STRING */
+          change_id: string | null;
+          /** @sqlType STRING */
+          verdict_id: string | null;
+          /** @sqlType STRING */
+          note: string | null;
+          /** @sqlType STRING */
+          gate_run_id: string | null;
+          /** @sqlType STRING */
+          suite: string | null;
+          /** @sqlType STRING */
+          verdict: string | null;
+          /** @sqlType DOUBLE */
+          pass_at_1: number | null;
+          /** @sqlType DOUBLE */
+          baseline_pass_at_1: number | null;
+          /** @sqlType DOUBLE */
+          delta: number | null;
+          /** @sqlType DOUBLE */
+          est_list_cost_per_success: number | null;
+          /** @sqlType TIMESTAMP */
+          gated_at: string | null;
+          /** @sqlType STRING */
+          card_verdict: string | null;
+          /** @sqlType STRING */
+          card_costs_more: string | null;
+          /** @sqlType BIGINT */
+          pre_sessions: number;
+          /** @sqlType BIGINT */
+          pre_active_devs: number;
+          /** @sqlType BIGINT */
+          post_sessions: number;
+          /** @sqlType BIGINT */
+          post_active_devs: number;
+        }>;
+      };
+    value_change_effects_unlinked: {
+        name: "value_change_effects_unlinked";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
         };
         result: Array<{
           /** @sqlType TIMESTAMP */

@@ -110,8 +110,15 @@ export function ValuePage() {
   const hasCustomMetrics = presenceReady && presentTables.has('custom_metrics');
   const hasGateResults = presenceReady && presentTables.has('harbor_gate_results');
   const hasBenchmarkExamples = presenceReady && presentTables.has('benchmark_examples');
+  const hasCiRunsChangeId = presenceReady && presentTables.has('ci_runs_change_id');
 
-  const changeEffects = useSwrAnalyticsQuery('value_change_effects', catalogAndEnvParams);
+  const changeEffects = useSwrAnalyticsQuery('value_change_effects', catalogAndEnvParams, {
+    autoStart: hasCiRunsChangeId,
+  });
+  const changeEffectsUnlinked = useSwrAnalyticsQuery('value_change_effects_unlinked', params, {
+    autoStart: presenceReady && !hasCiRunsChangeId,
+  });
+  const activeChangeEffects = hasCiRunsChangeId ? changeEffects : changeEffectsUnlinked;
   const sessionOutcomes = useSwrAnalyticsQuery('value_session_outcomes', params, { autoStart: hasSessionReview });
   const workTypes = useSwrAnalyticsQuery('value_work_types', params, { autoStart: hasGateResults });
   const workTypeChips = useSwrAnalyticsQuery('value_work_type_chips', params, { autoStart: hasBenchmarkExamples });
@@ -133,7 +140,7 @@ export function ValuePage() {
   }, [hasSessionReview, sessionOutcomes.data]);
 
   const changeRowsWithOutcomes = useMemo(() => {
-    const rows = changeEffects.data ?? [];
+    const rows = activeChangeEffects.data ?? [];
     return rows.map((r) => {
       const deployMs = Date.parse(r.recorded_at);
       const windowMs = 7 * 24 * 60 * 60 * 1000;
@@ -180,7 +187,7 @@ export function ValuePage() {
         postCostPerDone: postDone > 0 && postCostCount > 0 ? postCost / postDone : null,
       };
     });
-  }, [changeEffects.data, outcomeRows]);
+  }, [activeChangeEffects.data, outcomeRows]);
 
   // Group work-type suites (own-work suites sorted first).
   // benchmark_examples is approver-only; if workTypeChips errors or isn't readable, render suites without chips.
@@ -261,9 +268,10 @@ export function ValuePage() {
     const services = (serviceUsage.data ?? []).slice(0, 6);
     const totalServiceReqs = services.reduce((acc, s) => acc + (s.requests ?? 0), 0);
 
+    const unpricedCostRows7d = summary?.unpriced_cost_rows_7d ?? 0;
     const pricedDevDays7d = summary?.priced_dev_days_7d ?? 0;
     const activeDevDays7d = summary?.active_dev_days_7d ?? 0;
-    const partlyPriced = pricedDevDays7d > 0 && pricedDevDays7d < activeDevDays7d;
+    const partlyPriced = unpricedCostRows7d > 0 || (pricedDevDays7d > 0 && pricedDevDays7d < activeDevDays7d);
 
     return {
       activeDevs7d: summary?.active_devs_7d ?? 0,
@@ -332,7 +340,9 @@ export function ValuePage() {
     }));
   }, [customMetrics.data, hasCustomMetrics]);
 
-  const panelAError = changeEffects.error || (hasSessionReview ? sessionOutcomes.error : null);
+  const changeEffectsLoading = tablePresence.loading || activeChangeEffects.loading;
+  const panelAError =
+    tablePresence.error || activeChangeEffects.error || (hasSessionReview ? sessionOutcomes.error : null);
   const workTypesLoading = tablePresence.loading || (hasGateResults && workTypes.loading);
   const workTypesError = tablePresence.error || (hasGateResults ? workTypes.error : null);
   const customMetricsLoading = tablePresence.loading || (hasCustomMetrics && customMetrics.loading);
@@ -389,14 +399,14 @@ export function ValuePage() {
         source="cap_obs.ci_runs, cap_obs.change_approvals_v1, cap_evals.harbor_gate_results, cap_obs.agent_sessions, cap_evals.session_review"
         icon={<GitCommitHorizontal />}
         iconTone="primary"
-        asOf={changeEffects.asOf}
-        refreshing={changeEffects.refreshing}
+        asOf={activeChangeEffects.asOf}
+        refreshing={activeChangeEffects.refreshing}
         flush
       >
         <DataState
           data={changeRowsWithOutcomes}
-          loading={changeEffects.loading}
-          warming={changeEffects.warming}
+          loading={changeEffectsLoading}
+          warming={activeChangeEffects.warming}
           error={panelAError}
           empty="No applied changes with before/after sessions yet. Apply a change set, let developers run sessions, and review 10 sampled sessions in MLflow (session-review) to see observed Done share and Cost per done session."
         >
@@ -471,7 +481,13 @@ export function ValuePage() {
                           <div className="space-y-1">
                             <StatusBadge tone="neutral">Not evaluated</StatusBadge>
                             <div className="text-[11px] text-muted-foreground">
-                              No linked <code>verdict_id</code>
+                              {hasCiRunsChangeId ? (
+                                <>
+                                  No linked <code>verdict_id</code>
+                                </>
+                              ) : (
+                                "Links appear after this release's Terraform stage"
+                              )}
                             </div>
                           </div>
                         )}
@@ -551,7 +567,7 @@ export function ValuePage() {
                           <div className="flex flex-wrap items-center gap-1">
                             {card.workTypeTags.map((wt) => (
                               <Badge key={wt} variant="secondary" className="text-[10px] font-mono">
-                                {wt}
+                                {escapeInvisibleChars(wt)}
                               </Badge>
                             ))}
                           </div>

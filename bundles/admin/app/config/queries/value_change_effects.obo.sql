@@ -8,7 +8,7 @@ WITH deploys AS (
     max(recorded_at) AS recorded_at,
     workflow,
     run_id,
-    max(job) AS target,
+    array_join(array_sort(collect_set(job)), ', ') AS target,
     max(conclusion) AS conclusion,
     sum(plan_add) AS plan_add,
     sum(plan_change) AS plan_change,
@@ -18,9 +18,10 @@ WITH deploys AS (
     max(change_id) AS ci_change_id
   FROM IDENTIFIER(:catalog || '.cap_obs.ci_runs')
   WHERE workflow <> 'cap-deploy-plan'
-    AND conclusion = 'success'
+    AND event <> 'pull_request'
     AND recorded_at >= current_timestamp() - INTERVAL 90 DAYS
   GROUP BY workflow, run_id
+  HAVING count_if(conclusion <> 'success') = 0
   ORDER BY recorded_at DESC
   LIMIT 10
 ),

@@ -35,6 +35,7 @@ export const SWR_ALLOWED_QUERY_KEYS: ReadonlySet<string> = new Set([
   'sessions_7d',
   'value_adoption_7d',
   'value_change_effects',
+  'value_change_effects_unlinked',
   'value_session_outcomes',
   'value_table_presence',
   'value_work_type_chips',

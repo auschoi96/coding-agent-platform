@@ -675,9 +675,13 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     );
   }
   // M17's link head adds nullable change_id to cap_obs.ci_runs for strict deploy -> approval attribution.
-  schemas.get('cap_obs.ci_runs')?.add('change_id');
+  const tfHasChangeId = schemas.get('cap_obs.ci_runs')?.has('change_id') ?? false;
+  if (!tfHasChangeId) {
+    schemas.get('cap_obs.ci_runs')?.add('change_id');
+  }
 
   it('parses all Terraform kit tables and views under cap_obs, cap_evals, cap_traces, cap_assistant', () => {
+    expect(tfHasChangeId).toBe(false);
     expect(schemas.get('cap_obs.gateway_requests')?.has('status_code')).toBe(true);
     expect(schemas.get('cap_obs.gateway_daily')?.has('p95_latency_ms')).toBe(true);
     expect(schemas.get('cap_obs.gateway_cost_daily')?.has('list_cost')).toBe(true);
@@ -875,6 +879,7 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     const analyticsDts = fs.readFileSync(path.resolve(QUERIES_DIR, '../../shared/appkit-types/analytics.d.ts'), 'utf8');
     const valueQueries = [
       'value_change_effects',
+      'value_change_effects_unlinked',
       'value_session_outcomes',
       'value_work_types',
       'value_work_type_chips',
@@ -896,21 +901,65 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       expect([...columns].sort()).toEqual(dtsCols);
     }
 
+    // N02: pin all 4 cap_evals table names and the ci_runs.change_id column check in value_table_presence.obo.sql.
+    const presenceSql = stripSqlComments(
+      fs.readFileSync(path.join(QUERIES_DIR, 'value_table_presence.obo.sql'), 'utf8')
+    );
+    for (const expectedName of [
+      'session_review',
+      'custom_metrics',
+      'harbor_gate_results',
+      'benchmark_examples',
+      'ci_runs_change_id',
+    ]) {
+      expect(presenceSql).toContain(`'${expectedName}'`);
+    }
+
+    const collapseWs = (s: string) => s.replace(/\s+/g, ' ').trim();
+
     const changeEffectsSql = stripSqlComments(
       fs.readFileSync(path.join(QUERIES_DIR, 'value_change_effects.obo.sql'), 'utf8')
     );
-    expect(changeEffectsSql).toMatch(/\bGROUP\s+BY\s+workflow\s*,\s*run_id\b/i);
-    expect(changeEffectsSql).toMatch(/\brecorded_at\s*>=\s*current_timestamp\(\)\s*-\s*INTERVAL\s+90\s+DAYS\b/i);
-    expect(changeEffectsSql).toMatch(
-      /\bLEFT\s+JOIN\s+approvals\s+a\s+ON\s+d\.ci_change_id\s*=\s*a\.change_id\s+AND\s+a\.env\s*=\s*:env\b/i
+    const { ctes: ceCtes } = parseTopLevelCtes(changeEffectsSql, schemas);
+    const deploysCte = ceCtes.get('deploys')?.bodyRaw ?? '';
+    expect(deploysCte).toMatch(/\bmax\s*\(\s*change_id\s*\)\s+AS\s+ci_change_id\b/i);
+    expect(deploysCte).toMatch(/\bworkflow\s*<>\s*'cap-deploy-plan'/i);
+    expect(deploysCte).toMatch(/\bevent\s*<>\s*'pull_request'/i);
+    expect(deploysCte).toMatch(/\brecorded_at\s*>=\s*current_timestamp\(\)\s*-\s*INTERVAL\s+90\s+DAYS\b/i);
+    expect(deploysCte).not.toMatch(/\bWHERE\b[\s\S]*?\bconclusion\s*=\s*'success'/i);
+    const deploysGroupMatch = deploysCte.match(/\bGROUP\s+BY\s+([\s\S]*?)\s+HAVING\b/i);
+    expect(deploysGroupMatch).not.toBeNull();
+    expect(collapseWs(deploysGroupMatch![1])).toBe('workflow, run_id');
+    const deploysHavingMatch = deploysCte.match(/\bHAVING\s+([\s\S]*?)\s+ORDER\s+BY\b/i);
+    expect(deploysHavingMatch).not.toBeNull();
+    expect(collapseWs(deploysHavingMatch![1])).toBe("count_if(conclusion <> 'success') = 0");
+
+    const approvalsOnMatch = changeEffectsSql.match(
+      /\bLEFT\s+JOIN\s+approvals\s+a\s+ON\s+([\s\S]*?)(?=\b(?:LEFT|RIGHT|INNER|FULL|CROSS)?\s*JOIN\b|\bGROUP\s+BY\b)/i
     );
-    expect(changeEffectsSql).not.toMatch(/\bLEFT\s+JOIN\s+approvals\s+a\s+ON\s+true\b/i);
-    expect(changeEffectsSql).not.toMatch(/\ba\.change_id\s*=\s*d\.target\b/i);
-    expect(changeEffectsSql).toMatch(/\bLEFT\s+JOIN\s+gate_latest\s+g\s+ON\s+a\.verdict_id\s*=\s*g\.run_id\b/i);
-    expect(changeEffectsSql).not.toMatch(/\bLEFT\s+JOIN\s+gate_latest\s+g\s+ON\s+[^\n]*\bOR\b/i);
-    expect(changeEffectsSql).toMatch(/\bworkflow\s*<>\s*'cap-deploy-plan'/i);
+    expect(approvalsOnMatch).not.toBeNull();
+    expect(collapseWs(approvalsOnMatch![1])).toBe('d.ci_change_id = a.change_id AND a.env = :env');
+
+    const gateOnMatch = changeEffectsSql.match(
+      /\bLEFT\s+JOIN\s+gate_latest\s+g\s+ON\s+([\s\S]*?)(?=\b(?:LEFT|RIGHT|INNER|FULL|CROSS)?\s*JOIN\b|\bGROUP\s+BY\b)/i
+    );
+    expect(gateOnMatch).not.toBeNull();
+    expect(collapseWs(gateOnMatch![1])).toBe('a.verdict_id = g.run_id');
+
     // M22: human_sessions must filter requester_type = 'USER'.
-    expect(changeEffectsSql).toMatch(/\bhuman_sessions\s+AS\s*\([\s\S]*?\brequester_type\s*=\s*'USER'/i);
+    expect(ceCtes.get('human_sessions')?.bodyRaw ?? '').toMatch(/\brequester_type\s*=\s*'USER'/i);
+
+    // Upgrade-safe unlinked companion query must not reference ci_runs.change_id and must apply S1/S2/stages summary.
+    const unlinkedSql = stripSqlComments(
+      fs.readFileSync(path.join(QUERIES_DIR, 'value_change_effects_unlinked.obo.sql'), 'utf8')
+    );
+    const { ctes: unlinkedCtes } = parseTopLevelCtes(unlinkedSql, schemas);
+    const unlinkedDeploys = unlinkedCtes.get('deploys')?.bodyRaw ?? '';
+    expect(unlinkedDeploys).toMatch(/\bCAST\s*\(\s*NULL\s+AS\s+STRING\s*\)\s+AS\s+ci_change_id\b/i);
+    expect(unlinkedDeploys).toMatch(/\bevent\s*<>\s*'pull_request'/i);
+    expect(unlinkedDeploys).toMatch(/\bHAVING\s+count_if\s*\(\s*conclusion\s*<>\s*'success'\s*\)\s*=\s*0\b/i);
+    expect(unlinkedDeploys).not.toMatch(/\bmax\s*\(\s*change_id\s*\)/i);
+    expect(unlinkedCtes.get('human_sessions')?.bodyRaw ?? '').toMatch(/\brequester_type\s*=\s*'USER'/i);
 
     const outcomesSql = stripSqlComments(
       fs.readFileSync(path.join(QUERIES_DIR, 'value_session_outcomes.obo.sql'), 'utf8')
@@ -922,13 +971,37 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     );
     expect(outcomesSql).toMatch(/\bORDER\s+BY\s+last_update_time\s+DESC\b/i);
 
-    // M30 & cost honesty: value_adoption_7d filters requester_type = 'USER', excludes current UTC day, and counts priced rows only.
+    // M30 & cost honesty: value_adoption_7d filters requester_type = 'USER' in human_daily AND harness_reporting_7d,
+    // excludes current UTC day, and counts priced rows / unpriced rows accurately.
     const adoptionSql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'value_adoption_7d.obo.sql'), 'utf8'));
-    expect(adoptionSql).toMatch(/\bhuman_daily\s+AS\s*\([\s\S]*?\brequester_type\s*=\s*'USER'/i);
+    const { ctes: adoptionCtes } = parseTopLevelCtes(adoptionSql, schemas);
+    expect(adoptionCtes.get('human_daily')?.bodyRaw ?? '').toMatch(/\brequester_type\s*=\s*'USER'/i);
+    expect(adoptionCtes.get('harness_reporting_7d')?.bodyRaw ?? '').toMatch(/\brequester_type\s*=\s*'USER'/i);
+    expect(adoptionCtes.get('human_cost')?.bodyRaw ?? '').toMatch(/\bc\.usage_date\s*<\s*current_date\(\)/i);
+    expect(adoptionCtes.get('human_unpriced')?.bodyRaw ?? '').toMatch(/\bc\.usage_date\s*<\s*current_date\(\)/i);
+    expect(adoptionCtes.get('human_unpriced')?.bodyRaw ?? '').toMatch(
+      /\bcount_if\s*\(\s*c\.list_cost\s+IS\s+NULL\s*\)\s+AS\s+unpriced_cost_rows_7d\b/i
+    );
     expect(adoptionSql).toMatch(/\bevent_date\s*<\s*current_date\(\)/i);
-    expect(adoptionSql).toMatch(/\bc\.usage_date\s*<\s*current_date\(\)/i);
     expect(adoptionSql).toMatch(/\bc\.list_cost\s+IS\s+NOT\s+NULL\b/i);
     expect(adoptionSql).toMatch(/\bcount_if\s*\(\s*client_session_id\s+IS\s+NULL\s*\)/i);
+
+    // N13: Fleet harness_session_reporting_7d must count NULL client_session_id (not IS NOT NULL).
+    const fleetReportingSql = stripSqlComments(
+      fs.readFileSync(path.join(QUERIES_DIR, 'harness_session_reporting_7d.obo.sql'), 'utf8')
+    );
+    expect(fleetReportingSql).toMatch(
+      /\bcount_if\s*\(\s*client_session_id\s+IS\s+NULL\s*\)\s+AS\s+null_session_requests_7d\b/i
+    );
+
+    // S1, S2, S3: Genie value example 1 matches Value SQL semantics.
+    const genieValueYml = fs.readFileSync(
+      path.resolve(REPO_ROOT, 'bundles/telemetry/resources/genie_value.yml'),
+      'utf8'
+    );
+    expect(genieValueYml).toContain("AND event <> 'pull_request'");
+    expect(genieValueYml).toContain("HAVING count_if(conclusion <> 'success') = 0");
+    expect(genieValueYml).toContain("AND a.env = '${var.environment}'");
 
     // Panel (b) non-approver safety & bounds: value_work_types excludes benchmark_examples and bounds trial_latency.
     const workTypesSql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'value_work_types.obo.sql'), 'utf8'));

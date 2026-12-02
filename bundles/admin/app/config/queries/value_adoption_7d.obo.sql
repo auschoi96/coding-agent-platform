@@ -26,6 +26,15 @@ human_cost AS (
     AND c.list_cost IS NOT NULL
   GROUP BY c.usage_date, c.requester
 ),
+human_unpriced AS (
+  SELECT
+    count_if(c.list_cost IS NULL) AS unpriced_cost_rows_7d
+  FROM IDENTIFIER(:catalog || '.cap_obs.gateway_cost_daily') c
+  JOIN (SELECT DISTINCT requester FROM human_daily) h
+    ON h.requester = c.requester
+  WHERE c.usage_date >= current_date() - 7
+    AND c.usage_date < current_date()
+),
 summary_7d AS (
   SELECT
     'summary' AS kind,
@@ -33,6 +42,7 @@ summary_7d AS (
     count(DISTINCT d.requester) AS active_devs_7d,
     count(*) AS active_dev_days_7d,
     count(c.list_cost) AS priced_dev_days_7d,
+    coalesce(max(u.unpriced_cost_rows_7d), 0) AS unpriced_cost_rows_7d,
     coalesce(sum(d.requests), 0) AS requests_7d,
     coalesce(sum(d.tokens), 0) AS tokens_7d,
     CAST(sum(c.list_cost) AS DOUBLE) AS list_cost_7d,
@@ -40,6 +50,7 @@ summary_7d AS (
     CAST(0 AS BIGINT) AS sessions_30d,
     CAST(0 AS BIGINT) AS null_session_requests_7d
   FROM human_daily d
+  CROSS JOIN human_unpriced u
   LEFT JOIN human_cost c
     ON c.usage_date = d.event_date
    AND c.requester = d.requester
@@ -63,6 +74,7 @@ skill_use AS (
     CAST(0 AS BIGINT) AS active_devs_7d,
     CAST(0 AS BIGINT) AS active_dev_days_7d,
     CAST(0 AS BIGINT) AS priced_dev_days_7d,
+    CAST(0 AS BIGINT) AS unpriced_cost_rows_7d,
     CAST(0 AS BIGINT) AS requests_7d,
     CAST(0 AS BIGINT) AS tokens_7d,
     CAST(NULL AS DOUBLE) AS list_cost_7d,
@@ -80,6 +92,7 @@ mcp_use AS (
     CAST(0 AS BIGINT) AS active_devs_7d,
     CAST(0 AS BIGINT) AS active_dev_days_7d,
     CAST(0 AS BIGINT) AS priced_dev_days_7d,
+    CAST(0 AS BIGINT) AS unpriced_cost_rows_7d,
     CAST(0 AS BIGINT) AS requests_7d,
     CAST(0 AS BIGINT) AS tokens_7d,
     CAST(NULL AS DOUBLE) AS list_cost_7d,
@@ -95,6 +108,7 @@ total_30d AS (
     CAST(0 AS BIGINT) AS active_devs_7d,
     CAST(0 AS BIGINT) AS active_dev_days_7d,
     CAST(0 AS BIGINT) AS priced_dev_days_7d,
+    CAST(0 AS BIGINT) AS unpriced_cost_rows_7d,
     CAST(0 AS BIGINT) AS requests_7d,
     CAST(0 AS BIGINT) AS tokens_7d,
     CAST(NULL AS DOUBLE) AS list_cost_7d,
@@ -110,6 +124,7 @@ harness_reporting_7d AS (
     CAST(0 AS BIGINT) AS active_devs_7d,
     CAST(0 AS BIGINT) AS active_dev_days_7d,
     CAST(0 AS BIGINT) AS priced_dev_days_7d,
+    CAST(0 AS BIGINT) AS unpriced_cost_rows_7d,
     count(*) AS requests_7d,
     CAST(0 AS BIGINT) AS tokens_7d,
     CAST(NULL AS DOUBLE) AS list_cost_7d,
@@ -118,15 +133,16 @@ harness_reporting_7d AS (
     count_if(client_session_id IS NULL) AS null_session_requests_7d
   FROM IDENTIFIER(:catalog || '.cap_obs.gateway_requests')
   WHERE event_date >= current_date() - 7
+    AND requester_type = 'USER'
     AND coding_agent IS NOT NULL
   GROUP BY coding_agent
 )
-SELECT kind, component, active_devs_7d, active_dev_days_7d, priced_dev_days_7d, requests_7d, tokens_7d, list_cost_7d, cost_per_active_dev_day, sessions_30d, null_session_requests_7d FROM summary_7d
+SELECT kind, component, active_devs_7d, active_dev_days_7d, priced_dev_days_7d, unpriced_cost_rows_7d, requests_7d, tokens_7d, list_cost_7d, cost_per_active_dev_day, sessions_30d, null_session_requests_7d FROM summary_7d
 UNION ALL
-SELECT kind, component, active_devs_7d, active_dev_days_7d, priced_dev_days_7d, requests_7d, tokens_7d, list_cost_7d, cost_per_active_dev_day, sessions_30d, null_session_requests_7d FROM skill_use
+SELECT kind, component, active_devs_7d, active_dev_days_7d, priced_dev_days_7d, unpriced_cost_rows_7d, requests_7d, tokens_7d, list_cost_7d, cost_per_active_dev_day, sessions_30d, null_session_requests_7d FROM skill_use
 UNION ALL
-SELECT kind, component, active_devs_7d, active_dev_days_7d, priced_dev_days_7d, requests_7d, tokens_7d, list_cost_7d, cost_per_active_dev_day, sessions_30d, null_session_requests_7d FROM mcp_use
+SELECT kind, component, active_devs_7d, active_dev_days_7d, priced_dev_days_7d, unpriced_cost_rows_7d, requests_7d, tokens_7d, list_cost_7d, cost_per_active_dev_day, sessions_30d, null_session_requests_7d FROM mcp_use
 UNION ALL
-SELECT kind, component, active_devs_7d, active_dev_days_7d, priced_dev_days_7d, requests_7d, tokens_7d, list_cost_7d, cost_per_active_dev_day, sessions_30d, null_session_requests_7d FROM total_30d
+SELECT kind, component, active_devs_7d, active_dev_days_7d, priced_dev_days_7d, unpriced_cost_rows_7d, requests_7d, tokens_7d, list_cost_7d, cost_per_active_dev_day, sessions_30d, null_session_requests_7d FROM total_30d
 UNION ALL
-SELECT kind, component, active_devs_7d, active_dev_days_7d, priced_dev_days_7d, requests_7d, tokens_7d, list_cost_7d, cost_per_active_dev_day, sessions_30d, null_session_requests_7d FROM harness_reporting_7d
+SELECT kind, component, active_devs_7d, active_dev_days_7d, priced_dev_days_7d, unpriced_cost_rows_7d, requests_7d, tokens_7d, list_cost_7d, cost_per_active_dev_day, sessions_30d, null_session_requests_7d FROM harness_reporting_7d
