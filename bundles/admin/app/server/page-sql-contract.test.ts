@@ -1111,4 +1111,9 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     const sql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'eval_run_metrics.obo.sql'), 'utf8'));
     expect(sql).toMatch(/\breward_key\s+LIKE\s+'metric\.%'/i);
   });
+
+  it('pins Value.tsx Panel (e) to reuse eval_run_metrics directly (zero duplicated SQL)', () => {
+    const valueTsx = fs.readFileSync(path.resolve(QUERIES_DIR, '../../client/src/pages/Value.tsx'), 'utf8');
+    expect(valueTsx).toMatch(/useSwrAnalyticsQuery\s*\(\s*'eval_run_metrics'/);
+  });
 });

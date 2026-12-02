@@ -17,7 +17,16 @@ import {
   TableHeader,
   TableRow,
 } from '@databricks/appkit-ui/react';
-import { AlertTriangle, ArrowUpRight, GitCommitHorizontal, Info, Layers, Sparkles, TrendingUp } from 'lucide-react';
+import {
+  AlertTriangle,
+  ArrowUpRight,
+  GitCommitHorizontal,
+  Info,
+  Layers,
+  Sparkles,
+  Target,
+  TrendingUp,
+} from 'lucide-react';
 import { DataState, KpiCard, PageHeader, Panel, StatusBadge } from '@/components/ui';
 import { useCatalogAndEnvParams, useCatalogParams, useJson, useKit, workspaceLink } from '@/lib/kit';
 import { useSwrAnalyticsQuery } from '@/lib/swr-query';
@@ -104,6 +113,7 @@ export function ValuePage() {
   const gateway24h = useSwrAnalyticsQuery('gateway_24h', params);
   const sessions7d = useSwrAnalyticsQuery('sessions_7d', params);
   const failureClusters = useSwrAnalyticsQuery('session_failure_clusters', params, { autoStart: hasSessionReview });
+  const benchmarkMetrics = useSwrAnalyticsQuery('eval_run_metrics', params, { autoStart: hasGateResults });
 
   const genieSpaceId = bundles.data?.map((b) => b.ids?.['genie_spaces.value_what_improved']).find(Boolean);
   const genieUrl = genieSpaceId
@@ -279,6 +289,115 @@ export function ValuePage() {
   const failureClustersLoading = tablePresence.loading || (hasSessionReview && failureClusters.loading);
   const failureClustersEffectiveError = tablePresence.error || (hasSessionReview ? failureClusters.error : null);
   const failureClustersEffectiveData = presenceReady && !hasSessionReview ? [] : failureClusters.data;
+  const benchmarkMetricsLoading = tablePresence.loading || (hasGateResults && benchmarkMetrics.loading);
+  const benchmarkMetricsEffectiveError = tablePresence.error || (hasGateResults ? benchmarkMetrics.error : null);
+  const benchmarkMetricsEffectiveData = presenceReady && !hasGateResults ? [] : benchmarkMetrics.data;
+
+  // Panel (e): Named benchmark capability metrics from eval_run_metrics joined with value_work_types on run_id.
+  const benchmarkMetricRows = useMemo(() => {
+    if (presenceReady && !hasGateResults) return [];
+    if (benchmarkMetricsEffectiveData === null) return null;
+
+    const chipsBySlug = new Map<string, string[]>();
+    if (!workTypeChips.error) {
+      for (const chip of workTypeChips.data ?? []) {
+        if (chip.suite_slug && Array.isArray(chip.work_types) && chip.work_types.length > 0) {
+          chipsBySlug.set(chip.suite_slug, chip.work_types.filter(Boolean));
+        }
+      }
+    }
+
+    const workTypeByRunId = new Map<string, NonNullable<typeof workTypes.data>[number]>();
+    for (const wt of workTypes.data ?? []) {
+      if (wt.run_id) workTypeByRunId.set(wt.run_id, wt);
+    }
+
+    type MetricRunPoint = {
+      run_id: string;
+      gated_at: string;
+      avg_score: number;
+      trial_count: number;
+      verdict: string | null;
+      card_verdict: string | null;
+      trustedGate: boolean;
+    };
+
+    const grouped = new Map<
+      string,
+      {
+        suiteSlug: string;
+        suiteName: string;
+        metricName: string;
+        workTypeTags: string[];
+        points: MetricRunPoint[];
+      }
+    >();
+
+    for (const m of benchmarkMetricsEffectiveData) {
+      const wt = workTypeByRunId.get(m.run_id);
+      const suiteSlug = wt ? wt.suite_slug || wt.suite || m.run_id : m.run_id;
+      const suiteName = wt ? (wt.suite ? wt.suite.replace(/^suites\//, '') : suiteSlug) : m.run_id;
+      const key = `${suiteSlug}::${m.metric_name}`;
+      let entry = grouped.get(key);
+      if (!entry) {
+        entry = {
+          suiteSlug,
+          suiteName,
+          metricName: m.metric_name,
+          workTypeTags: wt ? (chipsBySlug.get(wt.suite_slug) ?? []) : [],
+          points: [],
+        };
+        grouped.set(key, entry);
+      }
+      entry.points.push({
+        run_id: m.run_id,
+        gated_at: wt?.gated_at ?? '',
+        avg_score: m.avg_score,
+        trial_count: m.trial_count,
+        verdict: wt?.verdict ?? null,
+        card_verdict: wt?.card_verdict ?? null,
+        trustedGate: Boolean(wt),
+      });
+    }
+
+    return Array.from(grouped.values())
+      .map((g) => {
+        const sortedAsc = [...g.points].sort((a, b) => {
+          const cmp = a.gated_at.localeCompare(b.gated_at);
+          return cmp !== 0 ? cmp : a.run_id.localeCompare(b.run_id);
+        });
+        const latest = sortedAsc[sortedAsc.length - 1];
+        const prev = sortedAsc.length >= 2 ? sortedAsc[sortedAsc.length - 2] : null;
+        const delta = prev ? latest.avg_score - prev.avg_score : null;
+        const v = latest.trustedGate
+          ? gateVerdict({ verdict: latest.verdict, card_verdict: latest.card_verdict })
+          : null;
+        const canSayImproved =
+          delta !== null && delta > 0 && latest.trustedGate && (v?.rung === 'better' || v?.rung === 'safe');
+        return {
+          key: `${g.suiteSlug}::${g.metricName}`,
+          suiteSlug: g.suiteSlug,
+          suiteName: g.suiteName,
+          metricName: g.metricName,
+          workTypeTags: g.workTypeTags,
+          sparkline: sortedAsc.map((p) => p.avg_score),
+          latest,
+          delta,
+          canSayImproved,
+        };
+      })
+      .sort((a, b) => {
+        const cmp = b.latest.gated_at.localeCompare(a.latest.gated_at);
+        return cmp !== 0 ? cmp : a.metricName.localeCompare(b.metricName);
+      });
+  }, [
+    benchmarkMetricsEffectiveData,
+    hasGateResults,
+    presenceReady,
+    workTypeChips.data,
+    workTypeChips.error,
+    workTypes.data,
+  ]);
 
   return (
     <div className="space-y-6">
@@ -678,79 +797,168 @@ export function ValuePage() {
         </DataState>
       </Panel>
 
-      {/* Panel (d): Where agents struggle */}
-      <Panel
-        title="Where agents struggle"
-        description="Deterministic failure clusters from reviewed sessions — convert any cluster into a regression benchmark."
-        source="cap_evals.session_review"
-        icon={<AlertTriangle />}
-        iconTone="warn"
-        asOf={failureClusters.asOf}
-        refreshing={failureClusters.refreshing}
-        flush
-      >
-        <DataState
-          data={failureClustersEffectiveData?.slice(0, 8) ?? null}
-          loading={failureClustersLoading}
-          warming={failureClusters.warming}
-          error={failureClustersEffectiveError}
-          empty="No flagged failure clusters yet. Enable cap-session-review once pilot sessions are running to surface loops, tool errors, and credential touches with one-click benchmark creation."
+      <div className="grid gap-6 xl:grid-cols-2">
+        {/* Panel (d): Where agents struggle */}
+        <Panel
+          title="Where agents struggle"
+          description="Deterministic failure clusters from reviewed sessions — convert any cluster into a regression benchmark."
+          source="cap_evals.session_review"
+          icon={<AlertTriangle />}
+          iconTone="warn"
+          asOf={failureClusters.asOf}
+          refreshing={failureClusters.refreshing}
+          flush
         >
-          {(rows) => (
-            <Table>
-              <TableHeader>
-                <TableRow className="bg-muted/35 hover:bg-muted/35">
-                  <TableHead className="pl-4">Signal</TableHead>
-                  <TableHead>Harness</TableHead>
-                  <TableHead>Tools</TableHead>
-                  <TableHead className="text-right">Sessions</TableHead>
-                  <TableHead className="pr-4 text-right">Action</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {rows.map((c) => {
-                  const safeRule = escapeInvisibleChars(c.rule);
-                  const safeHarness = escapeInvisibleChars(c.harness);
-                  const safeSig = escapeInvisibleChars(c.tool_signature);
-                  const safeRuleParam = sanitizeClusterParam(c.rule);
-                  const safeHarnessParam = sanitizeClusterParam(c.harness);
-                  const wizardUrl = safeRuleParam
-                    ? `/benchmarks?rule=${encodeURIComponent(safeRuleParam)}${
-                        safeHarnessParam ? `&harness=${encodeURIComponent(safeHarnessParam)}` : ''
-                      }`
-                    : '/benchmarks';
-                  return (
-                    <TableRow key={`${c.rule}::${c.harness}::${c.tool_signature}`}>
-                      <TableCell className="pl-4">
-                        <Badge variant="outline" className="font-mono text-[11px]">
-                          {safeRule}
-                        </Badge>
-                      </TableCell>
-                      <TableCell className="text-xs">
-                        <Badge variant="secondary" className="text-[11px]">
-                          {safeHarness}
-                        </Badge>
-                      </TableCell>
-                      <TableCell className="font-mono text-[11px] text-muted-foreground max-w-44 truncate">
-                        {safeSig}
-                      </TableCell>
-                      <TableCell className="text-right text-xs tabular-nums">
-                        <div className="font-medium">{count(c.session_count)}</div>
-                        <div className="text-[10px] text-muted-foreground">{ago(c.latest_at)}</div>
-                      </TableCell>
-                      <TableCell className="pr-4 text-right">
-                        <Button asChild size="sm" variant="outline" className="h-7 text-xs">
-                          <Link to={wizardUrl}>Turn into a benchmark</Link>
-                        </Button>
-                      </TableCell>
+          <DataState
+            data={failureClustersEffectiveData?.slice(0, 8) ?? null}
+            loading={failureClustersLoading}
+            warming={failureClusters.warming}
+            error={failureClustersEffectiveError}
+            empty="No flagged failure clusters yet. Enable cap-session-review once pilot sessions are running to surface loops, tool errors, and credential touches with one-click benchmark creation."
+          >
+            {(rows) => (
+              <Table>
+                <TableHeader>
+                  <TableRow className="bg-muted/35 hover:bg-muted/35">
+                    <TableHead className="pl-4">Signal</TableHead>
+                    <TableHead>Harness</TableHead>
+                    <TableHead>Tools</TableHead>
+                    <TableHead className="text-right">Sessions</TableHead>
+                    <TableHead className="pr-4 text-right">Action</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {rows.map((c) => {
+                    const safeRule = escapeInvisibleChars(c.rule);
+                    const safeHarness = escapeInvisibleChars(c.harness);
+                    const safeSig = escapeInvisibleChars(c.tool_signature);
+                    const safeRuleParam = sanitizeClusterParam(c.rule);
+                    const safeHarnessParam = sanitizeClusterParam(c.harness);
+                    const wizardUrl = safeRuleParam
+                      ? `/benchmarks?rule=${encodeURIComponent(safeRuleParam)}${
+                          safeHarnessParam ? `&harness=${encodeURIComponent(safeHarnessParam)}` : ''
+                        }`
+                      : '/benchmarks';
+                    return (
+                      <TableRow key={`${c.rule}::${c.harness}::${c.tool_signature}`}>
+                        <TableCell className="pl-4">
+                          <Badge variant="outline" className="font-mono text-[11px]">
+                            {safeRule}
+                          </Badge>
+                        </TableCell>
+                        <TableCell className="text-xs">
+                          <Badge variant="secondary" className="text-[11px]">
+                            {safeHarness}
+                          </Badge>
+                        </TableCell>
+                        <TableCell className="font-mono text-[11px] text-muted-foreground max-w-44 truncate">
+                          {safeSig}
+                        </TableCell>
+                        <TableCell className="text-right text-xs tabular-nums">
+                          <div className="font-medium">{count(c.session_count)}</div>
+                          <div className="text-[10px] text-muted-foreground">{ago(c.latest_at)}</div>
+                        </TableCell>
+                        <TableCell className="pr-4 text-right">
+                          <Button asChild size="sm" variant="outline" className="h-7 text-xs">
+                            <Link to={wizardUrl}>Turn into a benchmark</Link>
+                          </Button>
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })}
+                </TableBody>
+              </Table>
+            )}
+          </DataState>
+        </Panel>
+
+        {/* Panel (e): Your metrics */}
+        <Panel
+          title="Your metrics"
+          description="Named benchmark capability metrics from gated runs (overall gate verdict still uses reward and integrity)."
+          source="cap_evals.harbor_trials (metric.*)"
+          icon={<Target />}
+          iconTone="good"
+          asOf={benchmarkMetrics.asOf}
+          refreshing={benchmarkMetrics.refreshing}
+          flush
+        >
+          <DataState
+            data={benchmarkMetricRows}
+            loading={benchmarkMetricsLoading}
+            warming={benchmarkMetrics.warming}
+            error={benchmarkMetricsEffectiveError}
+            empty="No named benchmark metrics recorded yet. Name 1–5 capability metrics in Step 2 of the Benchmarks wizard to track domain-specific pass rates here."
+            emptyAction={
+              <Button asChild size="sm" variant="outline" className="mt-2">
+                <Link to="/benchmarks">Name metrics in Benchmarks</Link>
+              </Button>
+            }
+          >
+            {(rows) => (
+              <div>
+                <Table>
+                  <TableHeader>
+                    <TableRow className="bg-muted/35 hover:bg-muted/35">
+                      <TableHead className="pl-4">Metric</TableHead>
+                      <TableHead>Suite</TableHead>
+                      <TableHead className="text-right">Score</TableHead>
+                      <TableHead className="pr-4 text-right">Change</TableHead>
                     </TableRow>
-                  );
-                })}
-              </TableBody>
-            </Table>
-          )}
-        </DataState>
-      </Panel>
+                  </TableHeader>
+                  <TableBody>
+                    {rows.map((m) => {
+                      const pp = m.delta !== null ? m.delta * 100 : null;
+                      const ppText = pp !== null ? `${pp > 0 ? '+' : ''}${pp.toFixed(1)} pp` : null;
+                      const changeLabel =
+                        ppText === null
+                          ? '—'
+                          : m.canSayImproved
+                            ? `improved ${ppText} (n=${count(m.latest.trial_count)})`
+                            : `${ppText} — measured on ${count(m.latest.trial_count)} trials`;
+                      return (
+                        <TableRow key={m.key}>
+                          <TableCell className="pl-4 align-top">
+                            <div className="font-mono text-xs font-medium text-foreground">
+                              {escapeInvisibleChars(m.metricName)}
+                            </div>
+                          </TableCell>
+                          <TableCell className="align-top">
+                            <div className="text-xs text-foreground">{escapeInvisibleChars(m.suiteName)}</div>
+                            {m.workTypeTags.length > 0 && (
+                              <div className="mt-1 flex flex-wrap gap-1">
+                                {m.workTypeTags.map((wt) => (
+                                  <Badge key={wt} variant="secondary" className="text-[10px] font-mono">
+                                    {escapeInvisibleChars(wt)}
+                                  </Badge>
+                                ))}
+                              </div>
+                            )}
+                          </TableCell>
+                          <TableCell className="text-right align-top tabular-nums">
+                            <div className="flex items-center justify-end gap-2">
+                              <Sparkline values={m.sparkline} />
+                              <span className="text-xs font-semibold">
+                                {pct(m.latest.avg_score)} (n={count(m.latest.trial_count)})
+                              </span>
+                            </div>
+                          </TableCell>
+                          <TableCell className="pr-4 text-right align-top text-xs tabular-nums text-muted-foreground">
+                            {changeLabel}
+                          </TableCell>
+                        </TableRow>
+                      );
+                    })}
+                  </TableBody>
+                </Table>
+                <p className="border-t border-border/60 px-4 py-2 text-[11px] text-muted-foreground">
+                  Hack marks made in review after a run was gated apply from that run&apos;s next gate.
+                </p>
+              </div>
+            )}
+          </DataState>
+        </Panel>
+      </div>
     </div>
   );
 }

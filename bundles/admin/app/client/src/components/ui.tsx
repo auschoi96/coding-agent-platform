@@ -356,6 +356,7 @@ export function DataState<T>({
   error,
   nextAction,
   empty,
+  emptyAction,
   hint,
   rows,
   children,
@@ -367,13 +368,14 @@ export function DataState<T>({
   error: string | null;
   nextAction?: string | null;
   empty: string;
+  emptyAction?: ReactNode;
   hint?: ReactNode;
   rows?: number;
   children: (rows: T[]) => ReactNode;
 }) {
   if (error) return <Failed error={error} nextAction={nextAction} hint={hint} />;
   if (loading || !data) return <Loading rows={rows} warming={warming} loadingMessage={loadingMessage} />;
-  if (data.length === 0) return <Nothing title={empty} />;
+  if (data.length === 0) return <Nothing title={empty}>{emptyAction}</Nothing>;
   return <>{children(data)}</>;
 }
 

@@ -439,7 +439,9 @@ describe('ValuePage', () => {
     expect(SWR_ALLOWED_QUERY_KEYS.has('value_table_presence')).toBe(true);
     expect(SWR_ALLOWED_QUERY_KEYS.has('value_work_type_chips')).toBe(true);
     expect(SWR_ALLOWED_QUERY_KEYS.has('harness_session_reporting_7d')).toBe(true);
-    expect(html).not.toContain('Your metrics');
+    expect(SWR_ALLOWED_QUERY_KEYS.has('eval_run_metrics')).toBe(true);
+    expect(SWR_ALLOWED_QUERY_KEYS.has(`${'custom'}_metrics`)).toBe(false);
+    expect(html).toContain('Your metrics');
 
     expect(html).toContain(
       'Controlled eval verdicts in isolated Sandboxes prove whether a change caused an improvement.'
@@ -502,7 +504,10 @@ describe('ValuePage', () => {
     expect(html).toContain('No own-work benchmark suites measured yet.');
     expect(html).toContain('No developer activity yet (usage rows arrive ~25–27 min after first request).');
     expect(html).toContain('No flagged failure clusters yet.');
-    expect(html).not.toContain('Your metrics');
+    expect(html).toContain('Your metrics');
+    expect(html).toContain('No named benchmark metrics recorded yet.');
+    expect(html).toContain('Name metrics in Benchmarks');
+    expect(html).toContain('href="/benchmarks"');
     expect(html).not.toContain('Query execution failed');
   });
 
@@ -798,7 +803,7 @@ describe('ValuePage', () => {
       error: 'Query execution failed',
     };
 
-    for (const key of ['session_failure_clusters', 'value_session_outcomes', 'value_work_types']) {
+    for (const key of ['session_failure_clusters', 'value_session_outcomes', 'value_work_types', 'eval_run_metrics']) {
       retainedSnapshots.clear();
       retainedSnapshots.set(key, retainedError);
       const html = renderToStaticMarkup(
@@ -811,4 +816,150 @@ describe('ValuePage', () => {
       );
     }
   });
+
+  it('renders populated Panel (e) with suite, work-type chips, n= beside score, sparkline, Fold-in 2 note, invisible-char escaping, and improved on Better/Safe', () => {
+    queryState.set(
+      'value_table_presence',
+      ok([{ table_name: 'harbor_gate_results' }, { table_name: 'benchmark_examples' }])
+    );
+    queryState.set(
+      'value_work_type_chips',
+      ok([{ suite_slug: 'protein-fold', work_types: ['protein-folding-deploy'], example_count: 3 }])
+    );
+    queryState.set(
+      'value_work_types',
+      ok([
+        {
+          suite: 'suites/protein-fold.yaml',
+          suite_slug: 'protein-fold',
+          run_id: 'job-1',
+          harness: 'claude-code',
+          model: 'coding_default',
+          variant: null,
+          verdict: 'no_detectable_change',
+          pass_at_1: 0.6,
+          baseline_pass_at_1: 0.6,
+          delta: 0,
+          est_list_cost_per_success: null,
+          gated_at: '2026-11-30T10:00:00Z',
+          card_verdict: 'Safe',
+          card_costs_more: 'false',
+          p50_sec: 45,
+          p95_sec: 120,
+          trial_count: 10,
+        },
+        {
+          suite: 'suites/protein-fold.yaml',
+          suite_slug: 'protein-fold',
+          run_id: 'job-2',
+          harness: 'claude-code',
+          model: 'coding_default',
+          variant: null,
+          verdict: 'improvement',
+          pass_at_1: 0.8,
+          baseline_pass_at_1: 0.6,
+          delta: 0.2,
+          est_list_cost_per_success: null,
+          gated_at: '2026-12-01T10:00:00Z',
+          card_verdict: 'Better',
+          card_costs_more: 'false',
+          p50_sec: 40,
+          p95_sec: 100,
+          trial_count: 10,
+        },
+      ])
+    );
+    queryState.set(
+      'eval_run_metrics',
+      ok([
+        { run_id: 'job-1', metric_name: 'schema\u200B_ok', avg_score: 0.7, trial_count: 10 },
+        { run_id: 'job-2', metric_name: 'schema\u200B_ok', avg_score: 0.82, trial_count: 10 },
+      ])
+    );
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+
+    expect(html).toContain('Your metrics');
+    expect(html).toContain('schema&lt;U+200B&gt;_ok');
+    expect(html).toContain('protein-fold.yaml');
+    expect(html).toContain('protein-folding-deploy');
+    expect(html).toContain('82% (n=10)');
+    expect(html).toContain('<svg');
+    expect(html).toContain('improved +12.0 pp (n=10)');
+    expect(html).toMatch(
+      /Hack marks made in review after a run was gated apply from that run(?:&#x27;|&#39;|')s next gate\./
+    );
+  });
+
+  it.each(['no_breakage', 'inconclusive', 'incomplete', 'worse', 'broken'])(
+    'Panel (e) labels positive delta as "measured on <n> trials" and NEVER "improved" when verdict is %s',
+    (cardVerdict) => {
+      queryState.set('value_table_presence', ok([{ table_name: 'harbor_gate_results' }]));
+      queryState.set(
+        'value_work_types',
+        ok([
+          {
+            suite: 'suites/core.yaml',
+            suite_slug: 'core',
+            run_id: 'job-prev',
+            harness: 'claude-code',
+            model: 'coding_default',
+            variant: null,
+            verdict: 'no_detectable_change',
+            pass_at_1: 0.5,
+            baseline_pass_at_1: 0.5,
+            delta: 0,
+            est_list_cost_per_success: null,
+            gated_at: '2026-11-30T10:00:00Z',
+            card_verdict: 'no_breakage',
+            card_costs_more: 'false',
+            p50_sec: 45,
+            p95_sec: 120,
+            trial_count: 10,
+          },
+          {
+            suite: 'suites/core.yaml',
+            suite_slug: 'core',
+            run_id: 'job-latest',
+            harness: 'claude-code',
+            model: 'coding_default',
+            variant: null,
+            verdict: cardVerdict,
+            pass_at_1: 0.7,
+            baseline_pass_at_1: 0.5,
+            delta: 0.2,
+            est_list_cost_per_success: null,
+            gated_at: '2026-12-01T10:00:00Z',
+            card_verdict: cardVerdict,
+            card_costs_more: 'false',
+            p50_sec: 40,
+            p95_sec: 100,
+            trial_count: 10,
+          },
+        ])
+      );
+      queryState.set(
+        'eval_run_metrics',
+        ok([
+          { run_id: 'job-prev', metric_name: 'lint_clean', avg_score: 0.6, trial_count: 10 },
+          { run_id: 'job-latest', metric_name: 'lint_clean', avg_score: 0.72, trial_count: 10 },
+        ])
+      );
+
+      const html = renderToStaticMarkup(
+        <MemoryRouter>
+          <ValuePage />
+        </MemoryRouter>
+      );
+
+      expect(html).toContain('72% (n=10)');
+      expect(html).toContain('+12.0 pp — measured on 10 trials');
+      expect(html).not.toContain('improved +12.0 pp');
+      expect(html).not.toMatch(/improved\s+\+/);
+    }
+  );
 });
