@@ -31,6 +31,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { DraftRunWatch } from '@/components/DraftRunWatch';
+import { CAP_OPEN_ASSISTANT_EVENT } from '@/components/GettingStartedCard';
 import {
   ExternalLink,
   Failed,
@@ -58,6 +59,7 @@ import type {
   BenchmarkExample,
   BenchmarkExamplesResponse,
   BenchmarkLabel,
+  BenchmarkMetricSpec,
   BenchmarkRunStatusResponse,
   CostPreviewResponse,
   ParsedGenerateSummary,
@@ -71,6 +73,35 @@ import { PAGE_PLAIN_COPY } from '../../../shared/tour-content';
 
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 const ACTIVE_STATES = ['QUEUED', 'PENDING', 'RUNNING', 'BLOCKED', 'TERMINATING', 'WAITING'];
+const METRIC_NAME_RE = /^[a-z0-9][a-z0-9_]{0,63}$/;
+const MAX_METRICS = 5;
+const MAX_METRIC_DESC = 200;
+
+function slugifyMetricName(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/[^a-z0-9_]+/g, '_')
+    .replace(/^[^a-z0-9]+/, '')
+    .replace(/_+/g, '_')
+    .replace(/_+$/, '')
+    .slice(0, 64);
+}
+
+function metricSpecError(row: BenchmarkMetricSpec, idx: number, all: BenchmarkMetricSpec[]): string | null {
+  const name = row.name.trim();
+  const desc = row.description.trim();
+  if (!name) return 'Metric name is required.';
+  if (!METRIC_NAME_RE.test(name)) return 'Name must match ^[a-z0-9][a-z0-9_]{0,63}$ (lowercase, digits, _).';
+  if (all.some((other, i) => i !== idx && other.name.trim() === name)) return `Duplicate metric name '${name}'.`;
+  if (!desc) return 'Description is required.';
+  if (desc.length > MAX_METRIC_DESC) return `Description must be <= ${MAX_METRIC_DESC} characters.`;
+  return null;
+}
+
+function formatMetricPct(score: number | null): string {
+  if (score === null || !Number.isFinite(score)) return '—';
+  return `${Math.round(score * 100)}%`;
+}
 
 type SourceMode = 'upload' | 'workspace' | 'existing';
 
@@ -234,6 +265,8 @@ export function BenchmarksPage() {
   const [workType, setWorkType] = useState('');
   const [suiteGoal, setSuiteGoal] = useState('');
   const [notes, setNotes] = useState('');
+  const [metrics, setMetrics] = useState<Array<BenchmarkMetricSpec & { key: string }>>([]);
+  const metricKeyRef = useRef(0);
 
   const [intakeBusy, setIntakeBusy] = useState(false);
   const [intakeError, setIntakeError] = useState<string | null>(null);
@@ -540,8 +573,44 @@ export function BenchmarksPage() {
     [exampleId, workType, suiteGoal, reload]
   );
 
+  const metricErrors = useMemo(() => metrics.map((row, idx) => metricSpecError(row, idx, metrics)), [metrics]);
+  const hasMetricError = metricErrors.some(Boolean);
+  const cleanedMetrics = useMemo(
+    () => metrics.map((m) => ({ name: m.name.trim(), description: m.description.trim() })),
+    [metrics]
+  );
+
+  const askAssistantForMetrics = useCallback(() => {
+    const sourceContext =
+      sourceMode === 'upload'
+        ? `uploaded ${uploadKind} file (${uploadFile?.name ?? 'session'})`
+        : `workspace session ${selectedSession?.sessionId ?? (manualSessionId || 'selected')} (${selectedSession?.sourceKind ?? manualSessionKind})`;
+    const prompt = [
+      `Suggest 1-5 named benchmark metrics for example "${exampleId.trim() || 'new-example'}" (label: ${label}) from ${sourceContext}.`,
+      workType.trim() ? `Work type: ${workType.trim()}.` : '',
+      suiteGoal.trim() ? `Benchmark goal: ${suiteGoal.trim()}.` : '',
+      'Return each metric as a snake_case slug (^[a-z0-9][a-z0-9_]{0,63}$) and a plain description <= 200 chars.',
+    ]
+      .filter(Boolean)
+      .join(' ');
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+      window.dispatchEvent(new CustomEvent(CAP_OPEN_ASSISTANT_EVENT, { detail: { prompt } }));
+    }
+  }, [
+    sourceMode,
+    uploadKind,
+    uploadFile,
+    selectedSession,
+    manualSessionId,
+    manualSessionKind,
+    exampleId,
+    label,
+    workType,
+    suiteGoal,
+  ]);
+
   const startGenerate = async () => {
-    if (!previewState.data || !costConfirmed) return;
+    if (!previewState.data || !costConfirmed || hasMetricError) return;
     setGenBusy(true);
     setGenError(null);
     setGenStatus(null);
@@ -559,6 +628,7 @@ export function BenchmarksPage() {
           model: model.trim(),
           workType: genWorkType.trim(),
           suiteGoal: genSuiteGoal.trim(),
+          ...(cleanedMetrics.length > 0 ? { metrics: cleanedMetrics } : {}),
         }),
       });
       const body = (await r.json().catch(() => null)) as {
@@ -1243,6 +1313,106 @@ export function BenchmarksPage() {
               />
             </label>
 
+            <div className="rounded-md border border-border/80 bg-muted/20 p-3 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="text-sm font-medium">What should this benchmark measure?</div>
+                  <div className="text-xs text-muted-foreground">
+                    Optional: name 1–5 metrics to track per-capability pass shares alongside overall pass/fail.
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button type="button" variant="outline" size="sm" onClick={askAssistantForMetrics}>
+                    <Sparkles className="size-3.5 mr-1.5" />
+                    Ask assistant to suggest metrics
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={metrics.length >= MAX_METRICS}
+                    onClick={() => {
+                      metricKeyRef.current += 1;
+                      setMetrics((prev) => [...prev, { key: `m-${metricKeyRef.current}`, name: '', description: '' }]);
+                    }}
+                  >
+                    Add metric ({metrics.length}/{MAX_METRICS})
+                  </Button>
+                </div>
+              </div>
+
+              {metrics.length > 0 && (
+                <div className="space-y-2.5">
+                  {metrics.map((row, idx) => {
+                    const rowErr = metricErrors[idx];
+                    return (
+                      <div key={row.key} className="rounded-md border border-border bg-background p-2.5 space-y-1.5">
+                        <div className="grid grid-cols-1 md:grid-cols-12 gap-2 items-start">
+                          <label className="md:col-span-4 space-y-1 text-xs">
+                            <span className="font-medium">Metric name (slug)</span>
+                            <input
+                              type="text"
+                              aria-label={`Metric ${idx + 1} name`}
+                              className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-xs font-mono"
+                              value={row.name}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setMetrics((prev) => prev.map((m, i) => (i === idx ? { ...m, name: val } : m)));
+                              }}
+                              onBlur={(e) => {
+                                const slug = slugifyMetricName(e.target.value);
+                                if (slug && slug !== e.target.value) {
+                                  setMetrics((prev) => prev.map((m, i) => (i === idx ? { ...m, name: slug } : m)));
+                                }
+                              }}
+                              placeholder="schema_accuracy"
+                            />
+                          </label>
+                          <label className="md:col-span-7 space-y-1 text-xs">
+                            <span className="font-medium">Description (&lt;= 200 chars)</span>
+                            <input
+                              type="text"
+                              aria-label={`Metric ${idx + 1} description`}
+                              className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-xs"
+                              value={row.description}
+                              maxLength={MAX_METRIC_DESC}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setMetrics((prev) =>
+                                  prev.map((m, i) =>
+                                    i === idx
+                                      ? {
+                                          ...m,
+                                          description: val,
+                                          name: m.name ? m.name : slugifyMetricName(val).slice(0, 32),
+                                        }
+                                      : m
+                                  )
+                                );
+                              }}
+                              placeholder="Verifies Unity Catalog view columns stay aligned"
+                            />
+                          </label>
+                          <div className="md:col-span-1 pt-5 flex justify-end">
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              aria-label={`Remove metric ${idx + 1}`}
+                              onClick={() => setMetrics((prev) => prev.filter((_, i) => i !== idx))}
+                            >
+                              Remove
+                            </Button>
+                          </div>
+                        </div>
+                        {rowErr && <div className="text-[11px] text-destructive">{rowErr}</div>}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
             {intakeError && <Failed error={intakeError} />}
             {intakeRun !== null && <BenchmarkRunWatch run={intakeRun} onDone={onIntakeDone} />}
 
@@ -1453,6 +1623,11 @@ export function BenchmarksPage() {
                   </>
                 ) : null}
 
+                {hasMetricError && (
+                  <div className="text-xs text-destructive">
+                    Fix the named metric validation errors in Step 2 before starting generation.
+                  </div>
+                )}
                 {genError && <Failed error={genError} />}
                 {genRun !== null && <BenchmarkRunWatch run={genRun} onDone={onGenerateDone} />}
 
@@ -1465,7 +1640,8 @@ export function BenchmarksPage() {
                     !previewState.data ||
                     !primaryExampleId.trim() ||
                     !taskSlug.trim() ||
-                    !model.trim()
+                    !model.trim() ||
+                    hasMetricError
                   }
                   onClick={() => void startGenerate()}
                 >
@@ -1523,6 +1699,37 @@ export function BenchmarksPage() {
                     </div>
                   )}
                 </div>
+
+                {genSummary.metrics && genSummary.metrics.length > 0 && (
+                  <div className="rounded-md border border-border p-3 space-y-2">
+                    <div className="text-sm font-medium">Named metrics</div>
+                    <Table>
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead>Metric</TableHead>
+                          <TableHead>Hidden tests</TableHead>
+                          <TableHead>good</TableHead>
+                          <TableHead>weak</TableHead>
+                          <TableHead>nop</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {genSummary.metrics.map((m) => (
+                          <TableRow key={m.name}>
+                            <TableCell>
+                              <div className="font-mono text-xs">{m.name}</div>
+                              <div className="text-xs text-muted-foreground">{m.description}</div>
+                            </TableCell>
+                            <TableCell className="font-mono text-[11px]">{m.tests.join(', ')}</TableCell>
+                            <TableCell className="font-mono text-xs">{formatMetricPct(m.good)}</TableCell>
+                            <TableCell className="font-mono text-xs">{formatMetricPct(m.weak)}</TableCell>
+                            <TableCell className="font-mono text-xs">{formatMetricPct(m.nop)}</TableCell>
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
+                  </div>
+                )}
 
                 {!canAdopt && (
                   <Alert variant="destructive">

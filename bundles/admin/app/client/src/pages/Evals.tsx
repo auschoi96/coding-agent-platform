@@ -267,6 +267,7 @@ export function EvalsPage() {
   const params = useCatalogParams();
   const gate = useSwrAnalyticsQuery('gate_results', params);
   const latency = useSwrAnalyticsQuery('eval_arm_latency', params);
+  const runMetrics = useSwrAnalyticsQuery('eval_run_metrics', params);
   const clusters = useSwrAnalyticsQuery('session_failure_clusters', params);
   const latencyByRun = useMemo(() => {
     const map = new Map<string, { p50_sec: number | null; p95_sec: number | null; trial_count: number }>();
@@ -275,6 +276,18 @@ export function EvalsPage() {
     }
     return map;
   }, [latency.data]);
+  const metricsByRun = useMemo(() => {
+    const map = new Map<string, Array<{ metric_name: string; avg_score: number; trial_count: number }>>();
+    for (const row of runMetrics.data ?? []) {
+      const list = map.get(row.run_id) ?? [];
+      list.push(row);
+      map.set(row.run_id, list);
+    }
+    for (const list of map.values()) {
+      list.sort((a, b) => a.metric_name.localeCompare(b.metric_name));
+    }
+    return map;
+  }, [runMetrics.data]);
   const latest = gate.data?.[0];
   const latestVerdict = latest ? gateVerdict(latest) : null;
   const latestReasons = latest ? reasonLines(latest.reasons) : [];
@@ -355,7 +368,7 @@ export function EvalsPage() {
 
   const renderRow = (
     r: NonNullable<typeof gate.data>[number],
-    armMeta?: { arm: string; isCurrent: boolean; comparisonId: string }
+    armMeta?: { arm: string; isCurrent: boolean; comparisonId: string; currentRunId?: string }
   ) => {
     const v = gateVerdict(r);
     const reasonTip = [v.tooltip, ...reasonLines(r.reasons)].join('\n');
@@ -367,6 +380,11 @@ export function EvalsPage() {
     const runLatency = latencyByRun.get(r.run_id);
     const latencyLabel = runLatency ? `${durationSec(runLatency.p50_sec)} / ${durationSec(runLatency.p95_sec)}` : '—';
     const costLabel = costPerPass(r.est_list_cost_per_success);
+    const rowMetrics = metricsByRun.get(r.run_id) ?? [];
+    const currentMetricsByName = new Map(
+      (armMeta?.currentRunId ? (metricsByRun.get(armMeta.currentRunId) ?? []) : []).map((m) => [m.metric_name, m])
+    );
+    const isTrustedVerdict = v.rung === 'better' || v.rung === 'safe';
     return (
       <TableRow key={r.run_id} className={isGrouped ? 'bg-muted/25' : undefined}>
         <TableCell title={utc(r.gated_at)} className={cn(isGrouped ? 'border-l-2 border-l-primary pl-6' : 'pl-4')}>
@@ -388,10 +406,39 @@ export function EvalsPage() {
           {r.variant && <div className="text-xs text-muted-foreground truncate">{r.variant}</div>}
         </TableCell>
         <TableCell className="text-muted-foreground">{r.trigger === 'periodic' ? 'canary' : r.trigger}</TableCell>
-        <TableCell className="text-right font-medium tabular-nums">{pct(r.pass_at_1)}</TableCell>
+        <TableCell className="text-right font-medium tabular-nums">
+          <div>{pct(r.pass_at_1)}</div>
+          {rowMetrics.length > 0 && (
+            <div className="mt-1 space-y-0.5 text-[11px] font-normal text-muted-foreground">
+              {rowMetrics.map((m) => (
+                <div key={m.metric_name} className="whitespace-nowrap">
+                  <span className="font-mono">metric.{m.metric_name}</span>: {pct(m.avg_score)} (n={m.trial_count})
+                </div>
+              ))}
+            </div>
+          )}
+        </TableCell>
         <TableCell className="text-right tabular-nums">
           <div>{signed(r.delta)}</div>
           {armMeta && !armMeta.isCurrent && <div className="text-xs text-muted-foreground">vs current</div>}
+          {armMeta && !armMeta.isCurrent && rowMetrics.length > 0 && (
+            <div className="mt-1 space-y-0.5 text-[11px] text-muted-foreground">
+              {rowMetrics.map((m) => {
+                const cur = currentMetricsByName.get(m.metric_name);
+                if (!cur) return null;
+                const diff = m.avg_score - cur.avg_score;
+                const label =
+                  isTrustedVerdict && diff > 0
+                    ? `${signed(diff)} improved (n=${m.trial_count})`
+                    : `${signed(diff)} measured on ${m.trial_count} trials`;
+                return (
+                  <div key={m.metric_name} className="whitespace-nowrap">
+                    <span className="font-mono">{m.metric_name}</span>: {label}
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </TableCell>
         <TableCell className="text-right tabular-nums">
           {count(r.valid_trials)} · {count(r.excluded_trials)}
@@ -674,9 +721,15 @@ export function EvalsPage() {
                               {entry.rows.length === 1 ? 'arm' : 'arms'} (candidates judged vs current)
                             </TableCell>
                           </TableRow>
-                          {entry.rows.map(({ row, arm, isCurrent }) =>
-                            renderRow(row, { arm, isCurrent, comparisonId: entry.comparisonId })
-                          )}
+                          {entry.rows.map(({ row, arm, isCurrent }) => {
+                            const currentRow = entry.rows.find((x) => x.isCurrent)?.row;
+                            return renderRow(row, {
+                              arm,
+                              isCurrent,
+                              comparisonId: entry.comparisonId,
+                              currentRunId: currentRow?.run_id,
+                            });
+                          })}
                         </Fragment>
                       )
                     )}

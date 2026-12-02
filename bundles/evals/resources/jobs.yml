@@ -938,6 +938,8 @@ resources:
           default: ""
         - name: suite_goal
           default: ""
+        - name: metrics_json
+          default: ""
       environments:
         - environment_key: harbor
           spec: *harbor_env
@@ -979,6 +981,7 @@ resources:
               - allowed_tools=Bash,Read,Edit,Write,Glob,Grep,NotebookEdit,TodoWrite,Agent,WebFetch,Skill
               - --work-type={{job.parameters.work_type}}
               - --suite-goal={{job.parameters.suite_goal}}
+              - --metrics-json={{job.parameters.metrics_json}}
 
     cap_draft_change:
       name: cap-draft-change

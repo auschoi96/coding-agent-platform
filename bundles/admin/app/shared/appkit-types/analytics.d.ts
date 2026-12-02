@@ -179,6 +179,23 @@ declare module "@databricks/appkit-ui/react" {
           trial_count: number;
         }>;
       };
+    eval_run_metrics: {
+        name: "eval_run_metrics";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+        };
+        result: Array<{
+          /** job-<Job run ID>: the run's directory in the harbor_runs volume and the harbor.run trace attribute. */
+          run_id: string;
+          /** @sqlType STRING */
+          metric_name: string;
+          /** @sqlType DOUBLE */
+          avg_score: number;
+          /** @sqlType BIGINT */
+          trial_count: number;
+        }>;
+      };
     eval_runs: {
         name: "eval_runs";
         parameters: Record<string, never>;

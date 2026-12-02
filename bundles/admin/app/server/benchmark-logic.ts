@@ -5,6 +5,8 @@ import { createHash } from 'node:crypto';
 import { canonicalCostPreviewPayload, type PriceEntry } from '../shared/cost-preview';
 import type {
   BenchmarkLabel,
+  BenchmarkMetricProof,
+  BenchmarkMetricSpec,
   CostPreviewResult,
   ParsedGenerateSummary,
   ParsedIntakeSummary,
@@ -22,6 +24,11 @@ export const SESSION_ID_RE = /^[A-Za-z0-9._:/-]{1,160}$/;
 export const SHA256_RE = /^[0-9a-f]{64}$/;
 export const PLAIN_CATALOG_RE = /^[A-Za-z0-9_]+$/;
 export const RUN_ID_RE = /^[0-9]{1,30}$/;
+export const METRIC_NAME_RE = /^[a-z0-9][a-z0-9_]{0,63}$/;
+export const MAX_REQUESTED_METRICS = 5;
+export const MAX_METRIC_DESCRIPTION_CHARS = 200;
+export const MAX_METRICS_JSON_BYTES = 4096;
+const FORBIDDEN_UNICODE_RE = /[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Cn}\p{Zl}\p{Zp}]/u;
 
 const UPLOAD_KINDS: readonly UploadSourceKind[] = ['claude_code', 'codex', 'mlflow'];
 const WORKSPACE_KINDS: readonly WorkspaceSourceKind[] = ['agent_turns', 'session_review'];
@@ -178,6 +185,53 @@ export interface ValidatedGenerate {
   workType: string;
   suiteGoal: string;
   previewDigest: string;
+  metrics: BenchmarkMetricSpec[];
+}
+
+export function validateMetricsSpec(
+  raw: unknown
+): { ok: true; value: BenchmarkMetricSpec[] } | { ok: false; error: string } {
+  if (raw === undefined || raw === null) return { ok: true, value: [] };
+  if (!Array.isArray(raw)) return { ok: false, error: 'metrics must be an array of {name, description} objects' };
+  if (raw.length === 0) return { ok: true, value: [] };
+  if (raw.length > MAX_REQUESTED_METRICS) {
+    return { ok: false, error: `at most ${MAX_REQUESTED_METRICS} metrics are allowed` };
+  }
+  const seen = new Set<string>();
+  const out: BenchmarkMetricSpec[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const item: unknown = raw[i];
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      return { ok: false, error: `metrics[${i}] must be an object` };
+    }
+    const rec = item as Record<string, unknown>;
+    const keys = Object.keys(rec);
+    if (keys.length !== 2 || !keys.includes('name') || !keys.includes('description')) {
+      return { ok: false, error: `metrics[${i}] must have exact keys 'name' and 'description'` };
+    }
+    if (typeof rec.name !== 'string' || !METRIC_NAME_RE.test(rec.name)) {
+      return { ok: false, error: `metrics[${i}].name must match ^[a-z0-9][a-z0-9_]{0,63}$` };
+    }
+    if (seen.has(rec.name)) {
+      return { ok: false, error: `duplicate metric name '${rec.name}'` };
+    }
+    seen.add(rec.name);
+    if (typeof rec.description !== 'string' || FORBIDDEN_UNICODE_RE.test(rec.description)) {
+      return { ok: false, error: `metrics[${i}].description must be plain text without control characters` };
+    }
+    const desc = rec.description.trim();
+    if (!desc || desc.length > MAX_METRIC_DESCRIPTION_CHARS) {
+      return {
+        ok: false,
+        error: `metrics[${i}].description must be 1..${MAX_METRIC_DESCRIPTION_CHARS} characters`,
+      };
+    }
+    out.push({ name: rec.name, description: desc });
+  }
+  if (Buffer.byteLength(JSON.stringify(out), 'utf8') > MAX_METRICS_JSON_BYTES) {
+    return { ok: false, error: `metrics payload exceeds ${MAX_METRICS_JSON_BYTES} bytes` };
+  }
+  return { ok: true, value: out };
 }
 
 export function validateGenerateInput(
@@ -211,6 +265,10 @@ export function validateGenerateInput(
   if (workType && !WORK_TYPE_RE.test(workType)) {
     return { ok: false, status: 400, error: 'workType contains disallowed characters' };
   }
+  const metricsCheck = validateMetricsSpec(body.metrics);
+  if (!metricsCheck.ok) {
+    return { ok: false, status: 400, error: metricsCheck.error };
+  }
   return {
     ok: true,
     value: {
@@ -221,6 +279,7 @@ export function validateGenerateInput(
       workType,
       suiteGoal: typeof body.suiteGoal === 'string' ? body.suiteGoal.trim().slice(0, 500) : '',
       previewDigest: body.previewDigest,
+      metrics: metricsCheck.value,
     },
   };
 }
@@ -292,7 +351,35 @@ export function parsePricesYaml(yamlText: string): Record<string, PriceEntry> {
 //   gen_id=<id> task_slug=<slug> status=<status> proof_passed=<True|False> advisories=<n>
 export function parseGenerateLogs(logs: string): ParsedGenerateSummary | null {
   const lines = logs.split(/\r?\n/).reverse();
+  let metrics: BenchmarkMetricProof[] | undefined;
   for (const line of lines) {
+    if (line.startsWith('metrics_json=')) {
+      try {
+        const parsed = JSON.parse(line.slice('metrics_json='.length)) as unknown;
+        if (Array.isArray(parsed)) {
+          metrics = parsed
+            .filter(
+              (m): m is BenchmarkMetricProof =>
+                Boolean(m) &&
+                typeof m === 'object' &&
+                typeof (m as Record<string, unknown>).name === 'string' &&
+                typeof (m as Record<string, unknown>).description === 'string' &&
+                Array.isArray((m as Record<string, unknown>).tests)
+            )
+            .map((m) => ({
+              name: m.name,
+              description: m.description,
+              tests: m.tests.filter((t): t is string => typeof t === 'string'),
+              good: typeof m.good === 'number' && Number.isFinite(m.good) ? m.good : null,
+              weak: typeof m.weak === 'number' && Number.isFinite(m.weak) ? m.weak : null,
+              nop: typeof m.nop === 'number' && Number.isFinite(m.nop) ? m.nop : null,
+            }));
+        }
+      } catch {
+        // ignore malformed metrics_json line
+      }
+      continue;
+    }
     const m = /gen_id=(\S+)\s+task_slug=(\S+)\s+status=(\S+)\s+proof_passed=(True|False)\s+advisories=(\d+)/.exec(line);
     if (m) {
       return {
@@ -301,6 +388,7 @@ export function parseGenerateLogs(logs: string): ParsedGenerateSummary | null {
         status: m[3],
         proofPassed: m[4] === 'True',
         advisories: Number(m[5]),
+        ...(metrics && metrics.length > 0 ? { metrics } : {}),
       };
     }
   }

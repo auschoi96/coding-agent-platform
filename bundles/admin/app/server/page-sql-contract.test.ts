@@ -571,6 +571,15 @@ function validateSelectBlock(
     if (ref.alias) aliasMap.set(ref.alias, cols);
     aliasMap.set(ref.table, cols);
   }
+  const lateralRe =
+    /\bLATERAL\s+VIEW\s+(?:OUTER\s+)?[A-Za-z_][A-Za-z0-9_]*\s*\([^)]*\)\s+(?:[A-Za-z_][A-Za-z0-9_]*\s+)?AS\s+([A-Za-z_][A-Za-z0-9_]*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*)*)/gi;
+  let latMatch: RegExpExecArray | null;
+  while ((latMatch = lateralRe.exec(rawFromSlice)) !== null) {
+    for (const col of latMatch[1].split(',')) {
+      const trimmed = col.trim();
+      if (trimmed) unionCols.add(trimmed);
+    }
+  }
 
   const allowedAliases = new Set(aliasMap.keys());
 
@@ -845,5 +854,37 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       "-- Latest drift-check plan\nSELECT * FROM t WHERE workflow = 'cap-deploy-plan'"
     );
     expect(realWhere).toMatch(/\bWHERE\s+workflow\s*=\s*'cap-deploy-plan'/i);
+  });
+
+  it('pins eval_run_metrics.obo.sql to aggregate-only metric.* scores with integrity, hack, and canary exclusions', () => {
+    const rawSql = fs.readFileSync(path.join(QUERIES_DIR, 'eval_run_metrics.obo.sql'), 'utf8');
+    const sql = stripSqlComments(rawSql);
+    expect(rawSql).toContain("IDENTIFIER(:catalog || '.cap_evals.harbor_trials')");
+    expect(rawSql).toContain("IDENTIFIER(:catalog || '.cap_evals.harbor_integrity')");
+    expect(rawSql).toContain("IDENTIFIER(:catalog || '.cap_evals.harbor_gate_results')");
+    expect(validatePageSqlAgainstTerraform(rawSql, schemas)).toEqual([]);
+
+    const { columns, hasWildcard } = extractSelectOutputColumns(rawSql, schemas);
+    expect(hasWildcard).toBe(false);
+    const sqlCols = [...columns].sort();
+
+    const analyticsDts = fs.readFileSync(path.resolve(QUERIES_DIR, '../../shared/appkit-types/analytics.d.ts'), 'utf8');
+    const blockMatch = analyticsDts.match(/eval_run_metrics:\s*\{[\s\S]*?result:\s*Array<\{([\s\S]*?)\}>;/);
+    expect(blockMatch).not.toBeNull();
+    const dtsCols = [...blockMatch![1].matchAll(/^\s*([a-zA-Z_][a-zA-Z0-9_]*):/gm)].map((m) => m[1]).sort();
+
+    expect(sqlCols).toEqual(['avg_score', 'metric_name', 'run_id', 'trial_count']);
+    expect(sqlCols).toEqual(dtsCols);
+
+    // Condition 1 mandatory honesty exclusions
+    expect(sql).toMatch(/\breward_valid\s*=\s*true\b/i);
+    expect(sql).toMatch(/rewards\s*\[\s*'integrity'\s*\]/i);
+    expect(sql).toMatch(/PARTITION\s+BY\s+trial_id\s+ORDER\s+BY\s+scanned_at\s+DESC/i);
+    expect(sql).toMatch(/verdict\s*,\s*''\)\s*(<>|!=)\s*'hack'/i);
+    expect(sql).toMatch(/PARTITION\s+BY\s+run_id\s+ORDER\s+BY\s+gated_at\s+DESC/i);
+    expect(sql).toMatch(/canary % passed:/i);
+    expect(sql).toMatch(/LATERAL\s+VIEW\s+EXPLODE/i);
+    expect(sql).toMatch(/reward_key\s+LIKE\s+'metric\.%'/i);
+    expect(sql).not.toMatch(/\b(prompt|transcript|requester|user_email|exception_message)\b/i);
   });
 });

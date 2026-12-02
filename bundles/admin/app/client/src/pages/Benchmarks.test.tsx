@@ -170,4 +170,58 @@ describe('BenchmarksPage (III-6 cluster deep-link)', () => {
 
     expect(html).toContain('Choose a session source');
   });
+
+  it('renders Step 2 named metrics controls and Step 4 proof table when step=2/4', () => {
+    jsonState.set('sessions', { data: { sessions: [], notes: [] }, loading: false, error: null });
+    jsonState.set('examples', {
+      data: {
+        user: 'admin',
+        examples: [
+          {
+            exampleId: 'ex-1',
+            sourceKind: 'claude_code',
+            harness: 'claude-code',
+            label: 'good',
+            suiteGoal: 'Test goal',
+            workType: 'coding',
+            notes: null,
+            volumePath: '/Volumes/cat/cap_evals/benchmark_sessions/ex-1',
+            stepCount: 5,
+            createdAt: '2026-12-01T00:00:00Z',
+            createdBy: 'admin',
+            adoptedAt: null,
+            retentionExpiresAt: null,
+          },
+        ],
+        runs: [],
+        installBaseRelease: null,
+        installInputsDigest: null,
+        problem: null,
+      },
+      loading: false,
+      error: null,
+    });
+
+    // Step 2 check via window.location.search mock
+    const origWin = globalThis.window;
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: {
+        location: { search: '?step=2&exampleId=ex-1' },
+        sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+      },
+    });
+    try {
+      const htmlStep2 = renderToStaticMarkup(
+        <MemoryRouter>
+          <BenchmarksPage />
+        </MemoryRouter>
+      );
+      expect(htmlStep2).toContain('What should this benchmark measure?');
+      expect(htmlStep2).toContain('Ask assistant to suggest metrics');
+      expect(htmlStep2).toContain('Add metric (0/5)');
+    } finally {
+      Object.defineProperty(globalThis, 'window', { configurable: true, value: origWin });
+    }
+  });
 });

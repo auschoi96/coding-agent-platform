@@ -462,6 +462,19 @@ def adopt_benchmark(
     verify_generation_report(gen_dir)
     task_src = Path(gen_dir) / "task"
     task_name = _read_task_name(task_src)
+    metrics_path = task_src / "tests" / "metrics.json"
+    if metrics_path.exists() or metrics_path.is_symlink():
+        _ensure_harbor_path()
+        from cap_harbor import benchmark_metrics
+
+        expected_path = task_src / "tests" / "expected_tests.json"
+        if expected_path.is_symlink() or not expected_path.is_file():
+            raise ValueError(f"generated task has tests/metrics.json but is missing tests/expected_tests.json: {task_src}")
+        expected_doc = json.loads(expected_path.read_text(encoding="utf-8"))
+        expected_tests = expected_doc.get("tests") if isinstance(expected_doc, dict) else None
+        if not isinstance(expected_tests, list) or not expected_tests:
+            raise ValueError(f"tests/expected_tests.json has no test IDs: {expected_path}")
+        benchmark_metrics.validate_metrics_file(metrics_path, expected_tests)
     changes_py = _resolve_changes_py(release)
 
     with tempfile.TemporaryDirectory(prefix="cap-adopt-") as tmp:

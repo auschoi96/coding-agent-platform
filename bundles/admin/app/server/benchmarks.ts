@@ -1018,6 +1018,7 @@ export function registerBenchmarks(app: Application, asUser: AsUser, env: KitEnv
         model: v.model,
         work_type: v.workType,
         suite_goal: v.suiteGoal,
+        metrics_json: v.metrics.length > 0 ? JSON.stringify(v.metrics) : '',
       });
       return {
         run,
