@@ -172,6 +172,16 @@ describe('FleetPage', () => {
           tool_errors: 4,
           model_errors: 9,
         },
+        {
+          // Trace-only row absent from fleet_sessions_fast: must NOT inflate the Session flags KPI tile.
+          session_date: '2026-11-28',
+          requester_type: 'USER',
+          sessions: 10,
+          looped: 50,
+          touched_credentials: 20,
+          tool_errors: 10,
+          model_errors: 7,
+        },
       ],
       loading: false,
       warming: false,
@@ -192,6 +202,17 @@ describe('FleetPage', () => {
     expect(html).toContain('<td>3</td>');
     expect(html).toContain('<td>1</td>');
     expect(html).toContain('<td>4</td>');
+    // Session flags (7d) KPI tile equals the displayed table's column sum: 3 + 1 + 4 + 2 = 10
+    // (NOT 3 + 1 + 4 + 9 = 17 from trace model_errors, and NOT inflated by the trace-only 2026-11-28 row).
+    const flagsIdx = html.indexOf('Session flags (7d)');
+    const versionsIdx = html.indexOf('Harness versions at the gateway');
+    expect(flagsIdx).toBeGreaterThan(-1);
+    expect(versionsIdx).toBeGreaterThan(flagsIdx);
+    const flagsCard = html.slice(flagsIdx, versionsIdx);
+    expect(flagsCard).toContain('>10<');
+    expect(flagsCard).not.toContain('>17<');
+    expect(flagsCard).not.toContain('>97<');
+    expect(flagsCard).not.toContain('>104<');
     expect(html).toContain(
       'cap_obs.gateway_requests (sessions &amp; model errors) + cap_obs.agent_sessions (trace flags)'
     );

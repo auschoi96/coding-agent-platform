@@ -196,7 +196,9 @@ describe('model services', () => {
 describe('analytics plugin config', () => {
   it('pins ANALYTICS_PLUGIN_CONFIG fields, omits cacheKey, and passes it to analytics() in server.ts', () => {
     expect(ANALYTICS_PLUGIN_CONFIG.timeout).toBe(115_000);
+    expect(ANALYTICS_PLUGIN_CONFIG.timeout).toBeLessThan(120_000);
     expect(ANALYTICS_PLUGIN_CONFIG.warehouseStartupTimeoutMs).toBe(60_000);
+    expect(ANALYTICS_PLUGIN_CONFIG.warehouseStartupTimeoutMs).toBeLessThan(ANALYTICS_PLUGIN_CONFIG.timeout);
     expect(ANALYTICS_PLUGIN_CONFIG.cache).toEqual({ ttl: 300 });
     expect(ANALYTICS_PLUGIN_CONFIG.cache).not.toHaveProperty('cacheKey');
     expect(ANALYTICS_PLUGIN_CONFIG.retry).toEqual({ attempts: 2 });

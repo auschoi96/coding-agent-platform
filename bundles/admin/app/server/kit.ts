@@ -5,9 +5,9 @@ export type { AgentView, BundleView, ConfigView, KitEnv, ServiceView };
 
 export const KIT_BUNDLES = ['cap-core', 'cap-admin', 'cap-telemetry', 'cap-evals'] as const;
 
-// Cap analytics queries at 115 s (under the Databricks Apps proxy 120 s request limit; see docs/plan.md Apps platform facts)
-// so the app fails in its own words, and bound warehouse startup at 60_000 ms so a slow start fails with the warehouse's own
-// message before the 115 s cap. Verified in @databricks/appkit 0.84.0:
+// Cap analytics queries at 115 s (the Databricks Apps proxy ends a request at 120 s) so the app fails in its own words
+// first, and bound warehouse startup at 60_000 ms so a slow start fails with the warehouse's own message before the
+// 115 s cap. Verified in @databricks/appkit 0.84.0:
 // - dist/plugins/analytics/defaults.js (queryDefaults: 1 h cache TTL, 3 retries, 18 s timeout)
 // - dist/plugins/analytics/analytics.js:~200-249, dist/plugin/plugin.js:301-317 (streaming path bounds ensureWarehouseRunning),
 //   and dist/plugin/plugin.js:393 (_buildExecutionConfig deep-merges this.config).

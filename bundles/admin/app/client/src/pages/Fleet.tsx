@@ -39,17 +39,20 @@ export function FleetPage() {
     ? versions.data.filter((r) => r.requester_type === 'USER').reduce((sum, r) => sum + Number(r.principals ?? 0), 0)
     : null;
   const totalSessions = fastRows ? fastRows.reduce((sum, r) => sum + Number(r.sessions ?? 0), 0) : null;
-  const flaggedSessions = sessions.data
-    ? sessions.data.reduce(
-        (sum, r) =>
-          sum +
-          Number(r.looped ?? 0) +
-          Number(r.touched_credentials ?? 0) +
-          Number(r.tool_errors ?? 0) +
-          Number(r.model_errors ?? 0),
-        0
-      )
-    : null;
+  const traceByKey = new Map((traceRows ?? []).map((r) => [`${r.session_date}::${r.requester_type}`, r]));
+  const flaggedSessions =
+    hasTraceData && fastRows
+      ? fastRows.reduce((sum, r) => {
+          const traceRow = traceByKey.get(`${r.session_date}::${r.requester_type}`);
+          return (
+            sum +
+            Number(traceRow?.looped ?? 0) +
+            Number(traceRow?.touched_credentials ?? 0) +
+            Number(traceRow?.tool_errors ?? 0) +
+            Number(r.model_errors ?? 0)
+          );
+        }, 0)
+      : null;
 
   const sessionsKpiLoading = !hasFastData && fastSessions.loading;
   const sessionsKpiWarming = !hasFastData && fastSessions.warming;
@@ -65,8 +68,6 @@ export function FleetPage() {
         : sessions.error
           ? 'Trace flags unavailable'
           : 'Looped, credential-touch, tool or model error flags';
-
-  const traceByKey = new Map((traceRows ?? []).map((r) => [`${r.session_date}::${r.requester_type}`, r]));
 
   return (
     <div className="space-y-5">
@@ -97,7 +98,9 @@ export function FleetPage() {
         />
         <KpiCard
           label="Session flags (7d)"
-          value={!hasTraceData && sessions.loading ? '…' : count(flaggedSessions)}
+          value={
+            (!hasTraceData && sessions.loading) || (!hasFastData && fastSessions.loading) ? '…' : count(flaggedSessions)
+          }
           badge={
             !hasTraceData && hasFastData && sessions.loading ? (
               <Badge variant="outline" className="text-[10px] font-normal text-muted-foreground">
