@@ -1099,6 +1099,38 @@ def test_a_plan_without_a_change_refuses_a_gone_installed_group_and_names_both_w
     assert not [c for c in runner.calls if c["cmd"][:2] == ["databricks", "bundle"]]
 
 
+def test_a_planned_change_naming_a_group_the_workspace_sees_plans_though_the_installed_one_is_gone(kit_changes, tools, tmp_path):
+    """plan's --change form (a person's, from a checkout): as with the Job's --change-id, the installed group isn't checked first."""
+    kit = kit_changes
+    config = applied(tmp_path, kit_yaml=GONE_KIT)  # version 0: the installed inputs
+    folder = draft(kit, "chg")
+    change_set(kit, folder, config, {f"config/{ENV}/kit.yaml": (KIT_YAML + 'command_center_group: "visible-group"\n').encode()})
+    client = Client(workspace=Workspace(files={RECORD_AT: record(kit, environment=ENV, status="finished")}))
+    client.api_client.workspace_groups = [{"id": "9", "displayName": "visible-group"}]
+    (tmp_path / "w").mkdir()
+    rc, _, client = deploy_run(kit, tools, "--env", ENV, "--config", str(config), "--change", str(folder),
+                               runner=Grouping(prod_values(kit["commit"])), client=client, work_root=tmp_path / "w")
+    assert rc == 0 and client.api_client.group_reads == [{"filter": 'displayName eq "visible-group"', "attributes": "id,displayName"}]
+
+
+def test_a_bootstrap_run_again_on_an_install_names_the_installed_kit_yaml_and_a_change_set(kit_changes, tools, tmp_path, capsys):
+    """A bootstrap after an apply reads the applied inputs, so config/<env>/kit.yaml and install again wouldn't move the group."""
+    kit = kit_changes
+    digest, _ = applied_folder(kit, applied(tmp_path / "installed", kit_yaml=INSTALLED_KIT + 'command_center_group: "gone-group"\n'))
+    ws = Workspace(files={RECORD_AT: record(kit, environment=ENV, status="finished", finished_at="2026-11-27T00:00:00Z",
+                                            inputs_digest=digest)})
+    client = Client(workspace=ws)
+    client.api_client.workspace_groups = []
+    runner = Grouping(apply_values(kit["commit"]), app=APP)
+    (tmp_path / "w").mkdir()
+    with pytest.raises(SystemExit):
+        deploy_run(kit, tools, "--env", ENV, "--config", str(applied(tmp_path)), "--mode", "bootstrap", runner=runner, client=client,
+                   work_root=tmp_path / "w")
+    out = capsys.readouterr().out
+    assert "command_center_group 'gone-group' (from the installed kit.yaml)" in out and "draft a change set" in out
+    assert "run install again" not in out and not [c for c in runner.calls if c["cmd"][:2] == ["databricks", "bundle"]]
+
+
 def test_an_apply_that_only_resumes_the_command_centers_code_checks_the_group_first(world, capsys):
     """The resume branch deploys admin_code before any stage: the group check (in checked_values) runs before it."""
     w = world(base_release=OLD)

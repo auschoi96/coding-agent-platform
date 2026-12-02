@@ -1690,11 +1690,13 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
     return a
 
 
-def command_center_group_check(client, group: str | None, after: str = "") -> None:
+def command_center_group_check(client, group: str | None, where: str = "the installed kit.yaml",
+                               fix: str = "draft a change set whose kit.yaml names an existing one") -> None:
     """kit.yaml's command_center_group, when it names one (the bundles' default, admins, needs no check): a workspace group the workspace
     can see, the way the notebook finds admins (workspace SCIM by displayName), exactly one. core and admin name it in CAN_USE entries,
     and a deploy naming a group the workspace can't see fails partway, so a plan with one never reaches an approver. An account group
-    shows here only once it's assigned to the workspace. Read as cap-ci, a workspace admin."""
+    shows here only once it's assigned to the workspace. Read as cap-ci, a workspace admin. `where` names the kit.yaml the value came
+    from, and `fix` the way out besides recreating the group: a change set on an install, install run again before one."""
     if group is None or group == "admins":
         return
     if not group.strip() or '"' in group or "\\" in group:
@@ -1706,18 +1708,17 @@ def command_center_group_check(client, group: str | None, after: str = "") -> No
         refuse(f"the workspace's groups can't be read as cap-ci ({type(error).__name__}), so command_center_group {group!r} can't be checked")
     found = [g for g in found if g.get("displayName") == group]
     if len(found) != 1:
-        where = "the change's kit.yaml" if after else "the installed kit.yaml"
         refuse(f"command_center_group {group!r} (from {where}): " + ("no workspace group has that name" if not found else
                f"{len(found)} groups have that name") + ". core and admin give it CAN_USE on cap-evals and the command center, so it must be "
-               "one group the workspace can see (an account group must be assigned to the workspace first). Recreate or assign that group, "
-               "or draft a change set whose kit.yaml names an existing one")
+               f"one group the workspace can see (an account group must be assigned to the workspace first). Recreate or assign that group, "
+               f"or {fix}")
     say("command_center_group", ok=True, group=group)
 
 
-def command_center_groups_check(client, values: dict, after: str = "") -> None:
+def command_center_groups_check(client, values: dict, *where_fix: str) -> None:
     """core's and admin's command_center_group: bundle-vars gives both the one shared value, and both are read anyway."""
     for group in dict.fromkeys(values["vars"].get(b, {}).get("command_center_group") for b in ("core", "admin")):
-        command_center_group_check(client, group, after)
+        command_center_group_check(client, group, *where_fix)
 
 
 def job_spec_values(settings: dict) -> dict[str, str]:
@@ -1985,7 +1986,13 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
             if host_of(host) != host_of(values["host"]):
                 refuse(f"this run's workspace is {host}, and config/{a.env}/kit.yaml's workspace_host is {values['host']}")
             if group_check and a.mode in ("plan", "bootstrap", "apply", "drift-check"):  # before any stage
-                command_center_groups_check(client, values, after)
+                if after:
+                    where_fix: tuple[str, ...] = ("the change's kit.yaml",)
+                elif record is not None and record["environment"] == a.env and record["status"] == "finished":
+                    where_fix = ()  # an install's values (a bootstrap run again reads them too): a change set is the way out
+                else:  # a first bootstrap, or a plan before the install finished: the bootstrap's config/<env>/
+                    where_fix = (f"config/{a.env}/kit.yaml", "fix it and run install again")
+                command_center_groups_check(client, values, *where_fix)
             return values, ci
 
         # Which inputs are installed is the record's to say (PR-2b-3a-2): with an inputs_digest, the applied ones in cap_ops.inputs, never

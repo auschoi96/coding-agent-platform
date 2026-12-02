@@ -2693,25 +2693,29 @@ def test_both_bundles_values_are_checked(kit, tools, tmp_path, capsys):
     client.api_client.workspace_groups = []
     with pytest.raises(SystemExit):
         deploy_run(kit, tools, runner=Runner(v), client=client, work_root=tmp_path)
-    assert "command_center_group 'nobody-here' (from the installed kit.yaml): no workspace group has that name" in capsys.readouterr().out
+    out = capsys.readouterr().out  # no install yet: the release's own config/dev/kit.yaml, and install again is the way out
+    assert "command_center_group 'nobody-here' (from config/dev/kit.yaml): no workspace group has that name" in out
+    assert "Recreate or assign that group, or fix it and run install again" in out and "change set" not in out
 
 
-def test_a_bootstrap_checks_the_group_before_any_stage(kit, tools, tmp_path, capsys):
+@pytest.mark.parametrize("started", [False, True], ids=["no record", "an install started and not finished"])
+def test_a_bootstrap_checks_the_group_before_any_stage(kit, tools, tmp_path, capsys, started):
     v = boot_values(kit["commit"])
     for b in ("core", "admin"):
         v["vars"][b]["command_center_group"] = "nobody-here"
-    client = Client()
+    client = Client(workspace=Workspace({RECORD_AT: record(kit)})) if started else Client()
     client.api_client.workspace_groups = []
     runner = Runner(v)
     with pytest.raises(SystemExit):
         deploy_run(kit, tools, "--mode", "bootstrap", "--stages", "core", runner=runner, client=client, work_root=tmp_path)
-    assert "no workspace group has that name" in capsys.readouterr().out
+    out = capsys.readouterr().out  # a bootstrap installs: nothing is installed yet that a change set could move
+    assert "(from config/dev/kit.yaml): no workspace group has that name" in out and "fix it and run install again" in out
     assert not [c for c in runner.calls if c["cmd"][:2] == ["databricks", "bundle"]] and client.workspace.writes == []
 
 
 @pytest.mark.parametrize("new, says", [
     ({"command_center_group": " Users "}, '"users" is every workspace user'),
-    ({"command_center_group": "Account Users"}, '"account users" is every user in the account'),
+    ({"command_center_group": " Account Users "}, '"account users" is every user in the account'),  # trimmed, whatever its case
     ({"bundles": {"admin": {"command_center_group": "platform-admins"}}}, "bundles.admin.command_center_group: set it once at kit.yaml's top level"),
     ({"bundles": {"core": {"command_center_group": "platform-admins"}}}, "bundles.core.command_center_group: set it once at kit.yaml's top level"),
 ])

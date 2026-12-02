@@ -442,7 +442,8 @@ the row filter or the readers, so the admin confirms each step.
   A viewer who isn't a workspace admin also needs `CAN_READ` on `KIT_FOLDER` (quickstart step 6, "Command center"). Done when: `true`
   once `grep` finds the admin's value in `kit.yaml`.
 - **Ship:** a bundle handoff for `bundles/core` and `bundles/admin`, which both read the key (`SKILL.md` rule 5). Done when: `true` once
-  `databricks apps get-permissions cap-admin -p P -o json` lists the principal (check its shape once).
+  `databricks apps get-permissions cap-admin -p P -o json` lists the principal and, for a group, `databricks warehouses get-permissions
+  <cap-evals id> -p P -o json` lists it with `CAN_USE` (the id from `databricks warehouses list -p P -o json`; check each shape once).
 - **Check:** the viewer opens the app.
 
 ### Recipe: a page or a query

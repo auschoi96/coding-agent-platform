@@ -543,6 +543,6 @@ run "command_center_group_account_users_is_refused" {
   }
   assert {
     condition     = anytrue([for p in output.problems : strcontains(p, "\"account users\" is every user in the account")])
-    error_message = "account users is refused, whatever its case: ${join("; ", output.problems)}"
+    error_message = "account users is refused, whatever its case or padding: ${join("; ", output.problems)}"
   }
 }
