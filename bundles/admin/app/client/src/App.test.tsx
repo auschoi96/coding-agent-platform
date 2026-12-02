@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { installTestDom, MemoryStorage, mountReact } from '@/lib/test-dom';
 import type { ContextView } from '@/lib/types';
@@ -13,11 +14,25 @@ const TEST_KIT: ContextView = {
   user: 'admin@example.com',
 };
 
+const capturedRoutes = vi.hoisted(() => [] as Array<{ children?: Array<{ path?: string; element?: ReactNode }> }>);
+const capturedNavLinks = vi.hoisted(() => [] as Array<{ to: string; label: string }>);
 vi.mock('react-router', () => ({
-  createBrowserRouter: (routes: unknown[]) => routes,
+  createBrowserRouter: (routes: Array<{ children?: Array<{ path?: string; element?: ReactNode }> }>) => {
+    capturedRoutes.splice(0, capturedRoutes.length, ...routes);
+    return routes;
+  },
   RouterProvider: ({ router }: { router: Array<{ element: ReactNode }> }) => router[0]?.element ?? null,
-  Navigate: () => null,
-  NavLink: ({ children }: { children?: ReactNode }) => <a>{children}</a>,
+  Navigate: ({ to, replace }: { to: string; replace?: boolean }) => (
+    <div data-redirect={to} data-replace={replace ? 'true' : 'false'} />
+  ),
+  NavLink: ({ children, to }: { children?: ReactNode; to: string }) => {
+    const label = renderToStaticMarkup(<>{children}</>)
+      .replace(/<[^>]+>/g, '')
+      .replace(/&amp;/g, '&')
+      .trim();
+    capturedNavLinks.push({ to, label });
+    return <a data-nav-to={to}>{children}</a>;
+  },
   Outlet: () => <div data-testid="outlet" />,
   useLocation: () => ({ pathname: '/' }),
 }));
@@ -70,6 +85,7 @@ vi.mock('lucide-react', () => {
     LayoutDashboard: icon('LayoutDashboard'),
     Rocket: icon('Rocket'),
     Sparkles: icon('Sparkles'),
+    TrendingUp: icon('TrendingUp'),
     Users: icon('Users'),
   };
 });
@@ -100,7 +116,8 @@ vi.mock('@/lib/kit', () => ({
   useKit: () => TEST_KIT,
 }));
 
-vi.mock('./pages/Overview', () => ({ OverviewPage: () => null }));
+vi.mock('./pages/Value', () => ({ ValuePage: () => <div data-page="value" /> }));
+vi.mock('./pages/Overview', () => ({ OverviewPage: () => <div data-page="overview" /> }));
 vi.mock('./pages/Evals', () => ({ EvalsPage: () => null }));
 vi.mock('./pages/Deployments', () => ({ DeploymentsPage: () => null }));
 vi.mock('./pages/Models', () => ({ ModelsPage: () => null }));
@@ -148,5 +165,34 @@ describe('App warehouse warm-up wiring (A1)', () => {
     const m2 = mountReact(<App />, dom.container);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     m2.unmount();
+  });
+
+  it('pins exact Monitor/Operate nav order, / to Value, /overview to Overview, and /models redirect to /parts?tab=models', () => {
+    capturedNavLinks.length = 0;
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true });
+    vi.stubGlobal('fetch', fetchMock);
+    const m = mountReact(<App />, dom.container);
+    expect(capturedNavLinks).toEqual([
+      { to: '/', label: 'Value' },
+      { to: '/overview', label: 'Overview' },
+      { to: '/evals', label: 'Evals' },
+      { to: '/fleet', label: 'Fleet' },
+      { to: '/parts', label: 'Parts & access' },
+      { to: '/change-sets', label: 'Change sets' },
+      { to: '/benchmarks', label: 'Benchmarks' },
+      { to: '/deployments', label: 'Deployments' },
+      { to: '/changes', label: 'Changes' },
+    ]);
+    const children = capturedRoutes[0]?.children ?? [];
+    const rootRoute = children.find((c) => c.path === '/');
+    const overviewRoute = children.find((c) => c.path === '/overview');
+    const modelsRedirect = children.find((c) => c.path === '/models');
+    expect(rootRoute).toBeDefined();
+    expect(overviewRoute).toBeDefined();
+    expect(modelsRedirect).toBeDefined();
+    expect(renderToStaticMarkup(<>{rootRoute!.element}</>)).toContain('data-page="value"');
+    expect(renderToStaticMarkup(<>{overviewRoute!.element}</>)).toContain('data-page="overview"');
+    expect(renderToStaticMarkup(<>{modelsRedirect!.element}</>)).toContain('data-redirect="/parts?tab=models"');
+    m.unmount();
   });
 });

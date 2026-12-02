@@ -41,8 +41,8 @@ export function HelpMenu() {
     setMenuOpen(false);
     setGlossaryOpen(false);
     triggerRecheckSetup(kit.catalog, kit.user);
-    if (location.pathname !== '/') {
-      void navigate('/');
+    if (location.pathname !== '/overview') {
+      void navigate('/overview');
     }
   };
 

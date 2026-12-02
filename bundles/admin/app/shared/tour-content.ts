@@ -48,6 +48,7 @@ export const WELCOME_CARDS: readonly WelcomeCard[] = [
 ] as const;
 
 export type TourStopId =
+  | 'value'
   | 'overview'
   | 'fleet'
   | 'models'
@@ -71,8 +72,23 @@ export interface TourStop {
 
 export const TOUR_STOPS: readonly TourStop[] = [
   {
-    id: 'overview',
+    id: 'value',
     route: '/',
+    opensDrawer: false,
+    targetSelector: '[data-tour="value"]',
+    title: 'Value',
+    whatItShows:
+      'Whether your coding-agent setup improved real engineering work and at what cost: applied changes beside linked Sandbox eval verdicts, benchmark pass rates by work type, 7-day developer adoption and spend, and session failure clusters.',
+    whyItMatters:
+      'You can separate controlled Sandbox evidence from observed live-session trends in one place and see which changes helped.',
+    oneThingToDo:
+      'Check the Change, then effect table after an approved change to see its linked eval verdict and 7-day session trend.',
+    emptyMeans:
+      'This is empty on a new install because no changes have been deployed and no developer sessions or evaluations have run yet; it fills in after you deploy a change, connect developers, and run your first evaluation.',
+  },
+  {
+    id: 'overview',
+    route: '/overview',
     opensDrawer: false,
     targetSelector: '[data-tour="overview"]',
     title: 'Overview',

@@ -20,6 +20,7 @@ export const SWR_ALLOWED_QUERY_KEYS: ReadonlySet<string> = new Set([
   'fleet_sessions_fast',
   'gate_results',
   'gateway_24h',
+  'harness_session_reporting_7d',
   'harness_versions',
   'integrity_summary',
   'latest_deploys',
@@ -31,6 +32,13 @@ export const SWR_ALLOWED_QUERY_KEYS: ReadonlySet<string> = new Set([
   'service_usage_7d',
   'session_failure_clusters',
   'sessions_7d',
+  'value_adoption_7d',
+  'value_change_effects',
+  'value_change_effects_unlinked',
+  'value_session_outcomes',
+  'value_table_presence',
+  'value_work_type_chips',
+  'value_work_types',
 ]);
 
 export interface SwrCacheEntry<T> {

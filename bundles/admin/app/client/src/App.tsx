@@ -35,6 +35,7 @@ import {
   LayoutDashboard,
   Rocket,
   Sparkles,
+  TrendingUp,
   Users,
   type LucideIcon,
 } from 'lucide-react';
@@ -47,6 +48,7 @@ import { KitProvider } from '@/components/KitProvider';
 import { shouldToggleAssistantShortcut } from '@/lib/assistant';
 import { useKit } from '@/lib/kit';
 import { useWarehouseWarmup } from '@/lib/warmup';
+import { ValuePage } from './pages/Value';
 import { OverviewPage } from './pages/Overview';
 import { EvalsPage } from './pages/Evals';
 import { DeploymentsPage } from './pages/Deployments';
@@ -66,9 +68,10 @@ interface NavPage {
 }
 
 const PAGES: NavPage[] = [
-  { path: '/', label: 'Overview', group: 'Monitor', icon: LayoutDashboard, element: <OverviewPage /> },
-  { path: '/fleet', label: 'Fleet', group: 'Monitor', icon: Users, element: <FleetPage /> },
+  { path: '/', label: 'Value', group: 'Monitor', icon: TrendingUp, element: <ValuePage /> },
+  { path: '/overview', label: 'Overview', group: 'Monitor', icon: LayoutDashboard, element: <OverviewPage /> },
   { path: '/evals', label: 'Evals', group: 'Monitor', icon: FlaskConical, element: <EvalsPage /> },
+  { path: '/fleet', label: 'Fleet', group: 'Monitor', icon: Users, element: <FleetPage /> },
   { path: '/parts', label: 'Parts & access', group: 'Operate', icon: Cpu, element: <PartsPage /> },
   { path: '/change-sets', label: 'Change sets', group: 'Operate', icon: GitPullRequest, element: <ChangeSetsPage /> },
   { path: '/benchmarks', label: 'Benchmarks', group: 'Operate', icon: Sparkles, element: <BenchmarksPage /> },
@@ -101,7 +104,7 @@ function crumbFor(pathname: string): { group: string; page: string; detail?: str
     return { group: 'Operate', page: 'Parts & access' };
   }
   const match = PAGES.find((p) => (p.path === '/' ? pathname === '/' : pathname === p.path));
-  return match ? { group: match.group, page: match.label } : { group: 'Monitor', page: 'Overview' };
+  return match ? { group: match.group, page: match.label } : { group: 'Monitor', page: 'Value' };
 }
 
 function Layout() {

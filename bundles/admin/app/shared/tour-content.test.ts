@@ -79,8 +79,9 @@ describe('shared/tour-content — canonical structure & tour stop invariants', (
     }
   });
 
-  it('defines all 8 tour stops with non-empty fields, "empty on a new install" framing, and unique data-tour targets', () => {
+  it('defines all 9 tour stops with non-empty fields, "empty on a new install" framing, and unique data-tour targets', () => {
     expect(TOUR_STOPS.map((s) => s.id)).toEqual([
+      'value',
       'overview',
       'fleet',
       'models',
@@ -90,6 +91,7 @@ describe('shared/tour-content — canonical structure & tour stop invariants', (
       'deployments',
       'assistant',
     ]);
+    expect(TOUR_STOPS.find((s) => s.id === 'overview')?.route).toBe('/overview');
 
     const targets = new Set<string>();
     for (const stop of TOUR_STOPS) {
@@ -113,7 +115,7 @@ describe('shared/tour-content — canonical structure & tour stop invariants', (
         expect(stop.route).toMatch(/^\//);
       }
     }
-    expect(targets.size).toBe(8);
+    expect(targets.size).toBe(9);
   });
 
   it('defines all 7 Getting Started checklist items and starter prompts', () => {

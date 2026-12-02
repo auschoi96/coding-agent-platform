@@ -450,9 +450,25 @@ function parseTopLevelCtes(
   if (!withMatch) return { ctes, mainRawSql: rawSql };
 
   // Walk CTEs on rawSql using comment/literal-safe parenthesis matching.
+  const skipWsAndComments = (i: number): number => {
+    while (i < rawSql.length) {
+      if (/\s/.test(rawSql[i])) {
+        i++;
+      } else if (rawSql[i] === '-' && rawSql[i + 1] === '-') {
+        while (i < rawSql.length && rawSql[i] !== '\n') i++;
+      } else if (rawSql[i] === '/' && rawSql[i + 1] === '*') {
+        i += 2;
+        while (i < rawSql.length && !(rawSql[i] === '*' && rawSql[i + 1] === '/')) i++;
+        i = Math.min(rawSql.length, i + 2);
+      } else {
+        break;
+      }
+    }
+    return i;
+  };
   let pos = rawSql.search(/\bWITH\b/i) + 4;
   while (pos < rawSql.length) {
-    while (pos < rawSql.length && /\s/.test(rawSql[pos])) pos++;
+    pos = skipWsAndComments(pos);
     const nameMatch = /^([A-Za-z_][A-Za-z0-9_]*)\s+AS\s*\(/i.exec(rawSql.slice(pos));
     if (!nameMatch) break;
     const cteName = nameMatch[1];
@@ -465,8 +481,7 @@ function parseTopLevelCtes(
     const { columns } = extractSelectOutputColumns(bodyRaw, combined);
     ctes.set(cteName, { name: cteName, bodyRaw, columns });
 
-    pos = endIdx + 1;
-    while (pos < rawSql.length && /\s/.test(rawSql[pos])) pos++;
+    pos = skipWsAndComments(endIdx + 1);
     if (rawSql[pos] === ',') {
       pos++;
       continue;
@@ -652,8 +667,11 @@ export function validatePageSqlAgainstTerraform(sql: string, knownSchemas: Map<s
 
 describe('page-sql-contract (Terraform schema twin)', () => {
   const schemas = parseTerraformSchemas();
+  // Change-link adds nullable change_id to cap_obs.ci_runs for strict deploy -> approval attribution.
+  const tfHasChangeId = schemas.get('cap_obs.ci_runs')?.has('change_id') ?? false;
 
   it('parses all Terraform kit tables and views under cap_obs, cap_evals, cap_traces, cap_assistant', () => {
+    expect(tfHasChangeId).toBe(true);
     expect(schemas.get('cap_obs.gateway_requests')?.has('status_code')).toBe(true);
     expect(schemas.get('cap_obs.gateway_daily')?.has('p95_latency_ms')).toBe(true);
     expect(schemas.get('cap_obs.gateway_cost_daily')?.has('list_cost')).toBe(true);
@@ -850,5 +868,154 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       "-- Latest drift-check plan\nSELECT * FROM t WHERE workflow = 'cap-deploy-plan'"
     );
     expect(realWhere).toMatch(/\bWHERE\s+workflow\s*=\s*'cap-deploy-plan'/i);
+  });
+
+  it('pins Release L Value queries: strict verdict_id link, sampled outcomes, zero PII, and analytics.d.ts parity', () => {
+    const analyticsDts = fs.readFileSync(path.resolve(QUERIES_DIR, '../../shared/appkit-types/analytics.d.ts'), 'utf8');
+    const valueQueries = [
+      'value_change_effects',
+      'value_change_effects_unlinked',
+      'value_session_outcomes',
+      'value_work_types',
+      'value_work_type_chips',
+      'value_table_presence',
+      'value_adoption_7d',
+      'harness_session_reporting_7d',
+    ];
+    for (const q of valueQueries) {
+      const raw = fs.readFileSync(path.join(QUERIES_DIR, `${q}.obo.sql`), 'utf8');
+      expect(validatePageSqlAgainstTerraform(raw, schemas)).toEqual([]);
+      expect(raw).not.toMatch(/\b(prompt|transcript|user_email|exception_message|reply)\b/i);
+
+      const { columns, hasWildcard } = extractSelectOutputColumns(raw, schemas);
+      expect(hasWildcard).toBe(false);
+      const blockMatch = analyticsDts.match(new RegExp(`${q}:\\s*\\{[\\s\\S]*?result:\\s*Array<\\{([\\s\\S]*?)\\}>;`));
+      expect(blockMatch, `Missing ${q} in analytics.d.ts`).not.toBeNull();
+      const dtsCols = [...blockMatch![1].matchAll(/^\s*([a-zA-Z_][a-zA-Z0-9_]*):/gm)].map((m) => m[1]).sort();
+      expect([...columns].sort()).toEqual(dtsCols);
+    }
+
+    const collapseWs = (s: string) => s.replace(/\s+/g, ' ').trim();
+
+    // N02: pin all 3 cap_evals table names and the ci_runs.change_id column check in value_table_presence.obo.sql.
+    const presenceSql = stripSqlComments(
+      fs.readFileSync(path.join(QUERIES_DIR, 'value_table_presence.obo.sql'), 'utf8')
+    );
+    for (const expectedName of ['session_review', 'harbor_gate_results', 'benchmark_examples', 'ci_runs_change_id']) {
+      expect(presenceSql).toContain(`'${expectedName}'`);
+    }
+    // P01, P02: pin the exact second UNION ALL branch checking cap_obs.ci_runs.change_id in information_schema.columns.
+    expect(collapseWs(presenceSql)).toContain(
+      "UNION ALL SELECT 'ci_runs_change_id' AS table_name FROM IDENTIFIER(:catalog || '.information_schema.columns') WHERE table_schema = 'cap_obs' AND table_name = 'ci_runs' AND column_name = 'change_id'"
+    );
+
+    const changeEffectsSql = stripSqlComments(
+      fs.readFileSync(path.join(QUERIES_DIR, 'value_change_effects.obo.sql'), 'utf8')
+    );
+    const { ctes: ceCtes } = parseTopLevelCtes(changeEffectsSql, schemas);
+    const deploysCte = ceCtes.get('deploys')?.bodyRaw ?? '';
+    expect(deploysCte).toMatch(/\bmax\s*\(\s*change_id\s*\)\s+AS\s+ci_change_id\b/i);
+    expect(deploysCte).toContain("array_join(array_sort(collect_set(job)), ', ') AS target");
+    expect(deploysCte).toMatch(/\bworkflow\s*<>\s*'cap-deploy-plan'/i);
+    expect(deploysCte).toMatch(/\bevent\s*<>\s*'pull_request'/i);
+    expect(deploysCte).toMatch(/\brecorded_at\s*>=\s*current_timestamp\(\)\s*-\s*INTERVAL\s+90\s+DAYS\b/i);
+    expect(deploysCte).not.toMatch(/\bWHERE\b[\s\S]*?\bconclusion\s*=\s*'success'/i);
+    const deploysGroupMatch = deploysCte.match(/\bGROUP\s+BY\s+([\s\S]*?)\s+HAVING\b/i);
+    expect(deploysGroupMatch).not.toBeNull();
+    expect(collapseWs(deploysGroupMatch![1])).toBe('workflow, run_id');
+    const deploysHavingMatch = deploysCte.match(/\bHAVING\s+([\s\S]*?)\s+ORDER\s+BY\b/i);
+    expect(deploysHavingMatch).not.toBeNull();
+    expect(collapseWs(deploysHavingMatch![1])).toBe("count_if(conclusion <> 'success') = 0");
+
+    const approvalsOnMatch = changeEffectsSql.match(
+      /\bLEFT\s+JOIN\s+approvals\s+a\s+ON\s+([\s\S]*?)(?=\b(?:LEFT|RIGHT|INNER|FULL|CROSS)?\s*JOIN\b|\bGROUP\s+BY\b)/i
+    );
+    expect(approvalsOnMatch).not.toBeNull();
+    expect(collapseWs(approvalsOnMatch![1])).toBe('d.ci_change_id = a.change_id AND a.env = :env');
+
+    const gateOnMatch = changeEffectsSql.match(
+      /\bLEFT\s+JOIN\s+gate_latest\s+g\s+ON\s+([\s\S]*?)(?=\b(?:LEFT|RIGHT|INNER|FULL|CROSS)?\s*JOIN\b|\bGROUP\s+BY\b)/i
+    );
+    expect(gateOnMatch).not.toBeNull();
+    expect(collapseWs(gateOnMatch![1])).toBe('a.verdict_id = g.run_id');
+
+    // M22: human_sessions must filter requester_type = 'USER'.
+    expect(ceCtes.get('human_sessions')?.bodyRaw ?? '').toMatch(/\brequester_type\s*=\s*'USER'/i);
+
+    // Upgrade-safe unlinked companion query must not reference ci_runs.change_id and must apply S1/S2/stages summary.
+    const unlinkedSql = stripSqlComments(
+      fs.readFileSync(path.join(QUERIES_DIR, 'value_change_effects_unlinked.obo.sql'), 'utf8')
+    );
+    const { ctes: unlinkedCtes } = parseTopLevelCtes(unlinkedSql, schemas);
+    const unlinkedDeploys = unlinkedCtes.get('deploys')?.bodyRaw ?? '';
+    expect(unlinkedDeploys).toMatch(/\bCAST\s*\(\s*NULL\s+AS\s+STRING\s*\)\s+AS\s+ci_change_id\b/i);
+    expect(unlinkedDeploys).toContain("array_join(array_sort(collect_set(job)), ', ') AS target");
+    expect(unlinkedDeploys).toMatch(/\bevent\s*<>\s*'pull_request'/i);
+    expect(unlinkedDeploys).toMatch(/\bHAVING\s+count_if\s*\(\s*conclusion\s*<>\s*'success'\s*\)\s*=\s*0\b/i);
+    expect(unlinkedDeploys).not.toMatch(/\bmax\s*\(\s*change_id\s*\)/i);
+    expect(unlinkedDeploys).not.toMatch(/\bchange_id\b/i);
+    expect(unlinkedCtes.get('human_sessions')?.bodyRaw ?? '').toMatch(/\brequester_type\s*=\s*'USER'/i);
+    // P16: validate unlinked SQL against a schema copy where cap_obs.ci_runs has no change_id column.
+    const schemasWithoutChangeId = new Map(schemas);
+    const ciRunsWithoutChangeId = new Set(schemas.get('cap_obs.ci_runs'));
+    ciRunsWithoutChangeId.delete('change_id');
+    schemasWithoutChangeId.set('cap_obs.ci_runs', ciRunsWithoutChangeId);
+    expect(validatePageSqlAgainstTerraform(unlinkedSql, schemasWithoutChangeId)).toEqual([]);
+
+    const outcomesSql = stripSqlComments(
+      fs.readFileSync(path.join(QUERIES_DIR, 'value_session_outcomes.obo.sql'), 'utf8')
+    );
+    // M16, M17, M18: sampled filter in WHERE and sampled_done, and latest review dedupe DESC.
+    expect(outcomesSql).toMatch(/\bWHERE\s+array_contains\s*\(\s*r\.reasons\s*,\s*'sampled'\s*\)/i);
+    expect(outcomesSql).toMatch(
+      /\bWHEN\s+array_contains\s*\(\s*r\.reasons\s*,\s*'sampled'\s*\)\s+AND\s+r\.outcome\s*=\s*'done'\s+THEN\s+1\b/i
+    );
+    expect(outcomesSql).toMatch(/\bORDER\s+BY\s+last_update_time\s+DESC\b/i);
+
+    // M30 & cost honesty: value_adoption_7d filters requester_type = 'USER' in human_daily AND harness_reporting_7d,
+    // excludes current UTC day, and counts priced rows / unpriced rows accurately.
+    const adoptionSql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'value_adoption_7d.obo.sql'), 'utf8'));
+    const { ctes: adoptionCtes } = parseTopLevelCtes(adoptionSql, schemas);
+    expect(adoptionCtes.get('human_daily')?.bodyRaw ?? '').toMatch(/\brequester_type\s*=\s*'USER'/i);
+    expect(adoptionCtes.get('harness_reporting_7d')?.bodyRaw ?? '').toMatch(/\brequester_type\s*=\s*'USER'/i);
+    expect(adoptionCtes.get('human_cost')?.bodyRaw ?? '').toMatch(/\bc\.usage_date\s*<\s*current_date\(\)/i);
+    expect(adoptionCtes.get('human_unpriced')?.bodyRaw ?? '').toMatch(/\bc\.usage_date\s*<\s*current_date\(\)/i);
+    expect(adoptionCtes.get('human_unpriced')?.bodyRaw ?? '').toMatch(
+      /\bcount_if\s*\(\s*c\.list_cost\s+IS\s+NULL\s*\)\s+AS\s+unpriced_cost_rows_7d\b/i
+    );
+    expect(adoptionCtes.get('summary_7d')?.bodyRaw ?? '').toMatch(
+      /\bcoalesce\s*\(\s*max\s*\(\s*u\.unpriced_cost_rows_7d\s*\)\s*,\s*0\s*\)\s+AS\s+unpriced_cost_rows_7d\b/i
+    );
+    expect(adoptionSql).toMatch(/\bevent_date\s*<\s*current_date\(\)/i);
+    expect(adoptionSql).toMatch(/\bc\.list_cost\s+IS\s+NOT\s+NULL\b/i);
+    expect(adoptionSql).toMatch(/\bcount_if\s*\(\s*client_session_id\s+IS\s+NULL\s*\)/i);
+
+    // N13: Fleet harness_session_reporting_7d must count NULL client_session_id (not IS NOT NULL).
+    const fleetReportingSql = stripSqlComments(
+      fs.readFileSync(path.join(QUERIES_DIR, 'harness_session_reporting_7d.obo.sql'), 'utf8')
+    );
+    expect(fleetReportingSql).toMatch(
+      /\bcount_if\s*\(\s*client_session_id\s+IS\s+NULL\s*\)\s+AS\s+null_session_requests_7d\b/i
+    );
+
+    // S1, S2, S3: Genie value example 1 matches Value SQL semantics.
+    const genieValueYml = fs.readFileSync(
+      path.resolve(REPO_ROOT, 'bundles/telemetry/resources/genie_value.yml'),
+      'utf8'
+    );
+    expect(genieValueYml).toContain("AND event <> 'pull_request'");
+    expect(genieValueYml).toContain("HAVING count_if(conclusion <> 'success') = 0");
+    expect(genieValueYml).toContain("AND a.env = '${var.environment}'");
+
+    // Panel (b) non-approver safety & bounds: value_work_types excludes benchmark_examples and bounds trial_latency.
+    const workTypesSql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'value_work_types.obo.sql'), 'utf8'));
+    expect(workTypesSql).not.toContain('benchmark_examples');
+    expect(workTypesSql).toMatch(/\brun_id\s+IN\s*\(\s*SELECT\s+run_id\s+FROM\s+recent_per_suite\s*\)/i);
+
+    // M27: value_work_type_chips filters active = true.
+    const workTypeChipsSql = stripSqlComments(
+      fs.readFileSync(path.join(QUERIES_DIR, 'value_work_type_chips.obo.sql'), 'utf8')
+    );
+    expect(workTypeChipsSql).toMatch(/\bWHERE\s+active\s*=\s*true\b/i);
   });
 });
