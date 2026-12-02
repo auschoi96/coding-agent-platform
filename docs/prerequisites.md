@@ -1,18 +1,19 @@
 # Prerequisites
 
-What your account, workspace, network and machines need before `docs/quickstart.md`. Each row says whether every installation needs
-it (**Required**), only some (**If …**), or only the optional eval layer (**Evals**). The evidence files under `docs/evidence/` show where
-each one came up.
+What your account, workspace, network and machines need before you install, from inside Databricks (`docs/start-here.md`, no terminal)
+or from a Git repository and CI (`docs/quickstart.md`). Each row says whether every installation needs it (**Required**), only some
+(**If …**), only the terminal and CI route (**Terminal route**), or only the optional eval layer (**Evals**). The evidence files under
+`docs/evidence/` show where each one came up.
 
 ## Account and workspace
 | Prerequisite | Scope | Why |
 |---|---|---|
 | A Unity Catalog workspace with serverless compute (SQL warehouse, Jobs) | Required | Everything the kit deploys is a UC object, a Job or a SQL alert; the T0 views, alerts and dashboards need a warehouse (`m1-probes-t0.md`). |
-| A catalog for the kit's `cap_*` schemas, on Default Storage or a managed location, named with letters, digits and underscores only | Required | The kit creates its schemas there. Create a Default Storage catalog in Catalog Explorer; the API can't. The kit's views name the catalog in SQL unquoted, so the bootstrap and Terraform refuse any other name. |
+| A catalog for the kit's `cap_*` schemas, named with letters, digits and underscores only. **Choose its storage now:** UC skills can't be published from a Default Storage catalog (gap 41), and a catalog's storage can't change later, so use a managed location on your own storage if you'll roll out skills | Required | The kit creates its schemas there. Create a Default Storage catalog in Catalog Explorer; the API can't. The kit's views name the catalog in SQL unquoted, so the bootstrap and Terraform refuse any other name. |
 | Unity Gateway coding-agent previews on: `unity_gateway_managed_config`, `ai_gateway_ga_ws`, `unity_ai_gateway_service_policies`, `governed_vibe_coding`, `agent_monitoring`; `genie_uc_skills` for UC skills | Required (the exact subset is not yet confirmed) | The coding-agent config, model services and service policies (`m0-dais-demo-state.md`, `m1-preflight.md`). |
 | Claude models in `system.ai` in your region (Sonnet 5.5, Haiku 5.5; Sonnet 5 as the fallback of both) and an OpenAI model for Codex | Required | Backing models of the org services `coding_default`, `coding_fast` (and admin-only `cap_assistant`, which uses Sonnet 5.5 with Sonnet 5 fallback) and `coding_codex` (`m1-core-bundle.md`). |
 | Lakebase (Autoscaling) | Required, if Terraform state stays in Lakebase | `bundles/core` creates the project `cap-tfstate` that holds `infra/terraform/workspace`'s state (`m1-terraform-workspace.md`). |
-| Databricks Apps, with user authorization allowed for the scopes `sql`, `ai-gateway` and `workspace.workspace:read` | If you deploy the command center (`bundles/admin`) | The app reads as the admin who opens it; workspace admins can restrict which scopes apps may request (`m11-command-center.md`); the in-app assistant reuses these same three scopes. |
+| Databricks Apps, with user authorization allowed for the scopes `sql`, `ai-gateway`, `workspace.workspace:read` and `files.files` (benchmark and skill uploads) | If you deploy the command center (`bundles/admin`) | The app reads as the admin who opens it; workspace admins can restrict which scopes apps may request (`m11-command-center.md`); the in-app assistant reuses these same three scopes. |
 | Customer storage (an external location) for the UC skills schemas | If you use UC skills | Skill files fail on Databricks default storage with a 501 (gap 41, `m3-codex-skills.md`). |
 
 ## People and their rights
@@ -30,7 +31,9 @@ each one came up.
 | An account admin, for SP federation (CI OIDC instead of stored secrets), account groups and budgets | If you want those | `infra/terraform/account` (budgets) is plan-and-validate only in the kit's own tests. |
 
 ## Identities and secrets
-The admin creates these before the first deploy (quickstart step 1); Terraform then manages their entitlements and access.
+From inside Databricks, the bootstrap notebook's `install` makes the four service principals and puts `cap-trial`'s secret in Unity
+Catalog itself: you create none of these. On the terminal route, the admin creates them before the first deploy (quickstart step 1).
+Either way, Terraform then manages their entitlements and access.
 
 | Prerequisite | Scope | Why |
 |---|---|---|
@@ -40,24 +43,28 @@ The admin creates these before the first deploy (quickstart step 1); Terraform t
 | SP `cap-trial` | Evals | The identity eval trials and their Sandboxes run as, because a Sandbox carries its creator's credential (gap 76). Terraform gives it workspace access (the Sandbox API refuses consumers), SQL access, `EXECUTE` on the org services, read on the task images and the SQL MCP eval's fixture view, and `bundles/core` `CAN USE` on the `cap-evals` warehouse; nothing else. |
 | `cap-trial`'s OAuth secret in a Unity Catalog secret, in a schema the admin owns, with `USE SCHEMA` on the schema and `READ SECRET` on the secret for `cap-eval` | Evals | The eval Jobs read it to create trials' Sandboxes as `cap-trial`; it never enters a Sandbox (`docs/quickstart.md` step 1). `cap-ci` gets no rights on that schema. |
 | SP `cap-image-publisher` | Evals, with custom task images | Pushes `-sandbox` images to Artifact Registry (`m1-harbor-on-databricks.md`). |
-| OAuth secrets for `cap-ci` and `cap-probe` in your CI's secret store, rotated before they expire | Required, unless you use federation | CI and probes. UC secrets can't bootstrap an external runner (gap 25). |
+| OAuth secrets for `cap-ci` and `cap-probe` in your CI's secret store, rotated before they expire | Terminal route, unless you use federation | CI and probes. UC secrets can't bootstrap an external runner (gap 25). |
 | The account ID | Required | Names the SP rule sets (Terraform `account_id`); a workspace admin can read it from the account console or `system.access.audit`. |
 
 ## CI
+Only for the terminal route: an install from inside Databricks runs everything in Databricks and needs no CI runner.
+
 | Prerequisite | Scope | Why |
 |---|---|---|
 | A runner that can reach the workspace | If your workspace has an IP access list or Private Link | Hosted runners are then blocked (gap 28, `m0-runner-reachability.md`). |
-| Docker on the runner, plus `jq`, `curl`, `git` and `python3` 3.9 or later (the evals deploy builds the eval Jobs' wheel there) | Required | The Terraform actions are container actions; the probes build `clients/Dockerfile` (`m1-probes-t0.md`). |
+| Docker on the runner, plus `jq`, `curl`, `git` and `python3` 3.9 or later (the evals deploy builds the eval Jobs' wheel there) | Terminal route | The Terraform actions are container actions; the probes build `clients/Dockerfile` (`m1-probes-t0.md`). |
 | Outbound access from the runner to npm, PyPI, nodejs.org, GitHub and raw.githubusercontent.com, or mirrors (`NPM_REGISTRY`, `UV_DEFAULT_INDEX`) | If your network restricts egress | The client image build and `ug`'s bootstrap fetch packages. |
 | The runner reaches the workspace's Lakebase endpoint on port 5432 | If CI runs Terraform | Terraform's state is in Lakebase (`terraform-workspace.yml`'s `PG_CONN_STR`). |
 | A runner that can pull the public task images and reach the workspace's Artifact Registry | Evals, with custom task images | `.github/workflows/sandbox-images.yml`. |
 
 ## Admin workstation
+Only for the terminal route (and for an agent helping you, last row): an install from inside Databricks needs a browser and nothing else.
+
 | Prerequisite | Scope | Why |
 |---|---|---|
-| Databricks CLI 1.26 or later (the latest release; `config/<env>/client.json` pins it), Terraform 1.17.x (`terraform init` downloads its providers from registry.terraform.io), `jq`, `perl`, `git`, `python3` 3.9 or later, bash or zsh | Required | Bundle resources `model_services`, `mcp_services` and `postgres_*` need CLI 1.23; the command center's settings (`bundles/admin`, `config.env`) need 1.24, or every plan shows an app update and every deploy restarts the app (`docs/toolchain.md`). The evals deploy builds the eval Jobs' wheel with `python3` and the standard library only (`evals/harbor/build_wheel.py`, which lists files with `git`); macOS's `/usr/bin/python3` is enough. |
+| Databricks CLI 1.26 or later (the latest release; `config/<env>/client.json` pins it), Terraform 1.17.x (`terraform init` downloads its providers from registry.terraform.io), `jq`, `perl`, `git`, `python3` 3.9 or later, bash or zsh | Terminal route | Bundle resources `model_services`, `mcp_services` and `postgres_*` need CLI 1.23; the command center's settings (`bundles/admin`, `config.env`) need 1.24, or every plan shows an app update and every deploy restarts the app (`docs/toolchain.md`). The evals deploy builds the eval Jobs' wheel with `python3` and the standard library only (`evals/harbor/build_wheel.py`, which lists files with `git`); macOS's `/usr/bin/python3` is enough. |
 | Docker | If you run the client container tests | `clients/`. |
-| `yq` (v4) | Required | Quickstart step 2 reads `kit.yaml` with it, and `.github/workflows/config-check.yml` parses the bundle files with it; GitHub's hosted runners have it. |
+| `yq` (v4) | Terminal route | Quickstart step 2 reads `kit.yaml` with it, and `.github/workflows/config-check.yml` parses the bundle files with it; GitHub's hosted runners have it. |
 | Claude Code or Codex | If an agent installs and runs the kit with you | The admin skill (`.agents/skills/kit-admin`); it runs as you, so it can do only what your profile can. |
 
 ## Developers' machines

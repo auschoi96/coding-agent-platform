@@ -55,7 +55,8 @@ You may not do all of this yourself. These are the people the kit needs, and wha
 Tick these before you begin. Each is explained in `docs/prerequisites.md`; if you can't tick one, stop there and ask the person in the
 "Who does what" table who can.
 - [ ] A Databricks workspace with Unity Catalog and serverless compute.
-- [ ] A catalog for the kit to keep its tables in (you can create an empty one).
+- [ ] A catalog for the kit to keep its tables in (you can create an empty one). Make it on storage your company manages, not Databricks
+  Default Storage: skills can't be published from a Default Storage catalog, and a catalog's storage can't be changed later.
 - [ ] The Unity Gateway previews are turned on (the account admin turns on Enhanced Unity Gateway; `docs/prerequisites.md` lists the rest).
 - [ ] The trace table is set up (the metastore admin does this).
 - [ ] The Claude models the kit uses are available in your region (`docs/prerequisites.md` has a check for this).
@@ -69,20 +70,25 @@ while the installer runs.
 1. **Get the release into your workspace.** The kit comes as a release: a zip file, and a file holding a 64-character code, the anchor,
    that proves the zip is the one you meant.
    - Download both from the release page (your Databricks account team gives you its link).
-   - In your workspace, import the install notebook from the zip. (A notebook is a page of code that runs in Databricks; this one only
-     does the steps that need an admin.)
+   - In your workspace, import the file `ops/bootstrap.py` from the zip as a notebook, and attach serverless compute to it. (A notebook
+     is a page of code that runs in Databricks; this one only does the steps that need an admin. The zip's `ops/recovery.py` is for
+     unusual cases; you won't need it now.)
    - Run all once. The boxes you fill in (called widgets) appear, and nothing is changed.
    - Set the `catalog` box, choose mode `install`, and run all again. It creates only the folder for the release, then asks for the zip.
-   - Upload the zip there, in Catalog Explorer.
-
-   *You'll know it worked when* the notebook stops and tells you which file to upload, and where.
-2. **Run the installer.** Paste the anchor into the `release` box, fill in the others (the notebook says which), and run all again.
+     *You'll know it worked when* the notebook stops and tells you which file to upload, and where.
+   - Upload the zip there, in Catalog Explorer. The next run finds it.
+2. **Run the installer.** Paste the anchor into the `release` box, fill in the others, and run all again. The notebook says which it
+   needs: the `warehouse` box takes a SQL warehouse's ID (on the warehouse's page, a code like `42b7bf9d65a63468`, not its name), the
+   `trace_table` box takes the trace table's full name (`catalog.schema.table`), and sometimes it prints a word to type into the `confirm`
+   box to accept one change.
    Mode `check` only reads: it tells you what's ready and what isn't, and changes nothing, so you can run it as often as you like. Mode
    `install` verifies the release and runs its checks before it creates anything beyond the folder that holds the zip, then installs.
    *You'll know it worked when* the notebook ends with three lines: a status, what to do next, and a link. If it needs something from
    you, it says what.
 3. **Open the Command Center.** Follow the link. The first time, Databricks asks you to allow the app to act as you. Allow it.
-   *You'll know it worked when* the Overview page loads.
+   The first load can take 10 to 30 seconds while its warehouse starts; the page says so.
+   *You'll know it worked when* the Value page loads: it's the first page, and it shows what to set up first until your own tests
+   and sessions fill it. Overview, the operations view, is one click away.
 
 If the notebook stops, read the line it ends with and fix what it says: that's what it's for. Its rows are labelled `STOP` (it can't
 continue until this is fixed), `FIX` (something needs a change, sometimes by someone else) and `TODO` (a step still waiting for you,
@@ -94,15 +100,28 @@ After the install, most pages show little or nothing. That's expected: the kit s
 - **No benchmark** until you add tasks taken from your own work, so that the tests mean something to you.
 - **No baseline** until you run the tests and accept a run you trust. Later runs are compared with it.
 
-What to do next, in order: share the developer page the install wrote for you, add your first benchmark tasks, run the tests, and accept
-a baseline. The admin playbook (`docs/admin-playbook.md`) covers each.
+What to do next, in order (the admin playbook, `docs/admin-playbook.md`, has the details of each):
+1. **Share the developer page** the install wrote for you. The notebook's "developer page" row gives its path: in the kit catalog's
+   `cap_ops` schema, `releases` volume, folder `developers`. A developer's first session shows on the Fleet page about 25 minutes after
+   it starts: the gateway's records arrive about 20 minutes late, and the Command Center shows new data within about 5 minutes after that.
+2. **Make your first benchmark** on the Benchmarks page, from a real session: Source, then Label & Intake, then Preview & Generate (it
+   shows what generating will cost before it spends anything), then Review Proof, then Adopt, which drafts a change set you approve. In
+   the second step you can name, in plain words, what the benchmark should measure.
+3. **Run the tests on it.** "Measure it first", on a part in Parts & access, runs one test of a model or setting against what's live.
+   It's off until a change set turns it on, and each run spends model tokens, within a cap per run and per day.
+4. **Accept a baseline:** on the Evals page, "Promote to Baseline" a run you trust. Later runs are compared with it.
+5. **Make a change and measure it.** When you approve a change, name the test run you relied on in "Eval run this approval relied on".
+   The Value page then shows the change, the test's verdict on it, and developers' sessions before and after.
 
 ## Changing things later
 You change the kit by proposing a change, not by editing settings. A proposal is called a **change set**. A new release of the kit
 works the same way: you run the same notebook in mode `upgrade` with the new release's anchor, it stores the release, drafts the upgrade as a
 change set and plans it, and you approve and apply it in the Command Center. The assistant in the Command
-Center can draft some kinds of change for you when you ask. The kit then shows a plan: exactly what would change. A
-person reads it and approves it, and then the kit applies it. Nothing changes before the approval.
+Center can draft most kinds of change for you when you ask (models and who may use them, harness settings, add-on tools, skills,
+test prices and suites, and rolling a part back), and nothing is drafted until you confirm its card. The kit then shows a plan:
+exactly what would change. A person reads it and approves it, and then the kit applies it. Nothing changes before the approval.
+**Value** (the first page) is where you see whether a change paid off: a test you ran on it, linked when you approved it, shows the
+cause; developers' sessions before and after show what happened, but other things change too, so the page labels those as observed.
 
 ## For developers
 A developer starts a coding agent with one command and signs in once. `docs/developers.md` explains what that gives you and what changes
@@ -113,15 +132,16 @@ on your machine. Read `docs/developer-machine.md` before installing on a machine
 |---|---|---|
 | **Coding agent / harness** | A program that writes code with a model's help, such as Claude Code or Codex. The kit calls them harnesses. | Everywhere |
 | **`ug`** | Short for Unity Gateway: the command developers run to start a harness signed in through your workspace. | Developer page |
-| **Gateway** | The front door in your workspace that every model request goes through. It applies limits and records usage. | Models, Overview |
-| **Model service** | A named entry in the gateway that developers actually call, with its limits and its fallback model. | Models |
+| **Gateway** | The front door in your workspace that every model request goes through. It applies limits and records usage. | Parts & access, Overview |
+| **Model service** | A named entry in the gateway that developers actually call, with its limits and its fallback model. | Parts & access |
 | **Kit catalog** | The Unity Catalog catalog where the kit keeps its tables, files and settings. | Install |
 | **Release** | One sealed copy of the kit, as a zip file, named by a short code. | Install, upgrades |
 | **Anchor** | The 64-character code that proves a zip is the real release. It comes with the zip, from the release page your Databricks account team points you to. You paste it into the notebook. | Install, upgrades |
 | **Release page** | Where a release's zip and its anchor file are published. Your Databricks account team tells you where it is. | Install, upgrades |
 | **Bootstrap notebook** | The Databricks notebook that does the steps only an admin can do. A second notebook handles unusual cases. | Install |
 | **Service principal** | An identity for software rather than a person. The kit makes four: one deploys the kit (it holds admin rights, so treat its secrets with care), one probes, one runs the tests, and one is what a test agent runs as. | Install, Overview |
-| **Command Center** | The kit's web app: Overview, Fleet, Models, Evals, Benchmarks, Changes, Change sets and Deployments. In Databricks it's the app named `cap-admin`. | After install |
+| **Command Center** | The kit's web app: Value (the first page), Overview, Evals, Fleet, Parts & access, Change sets, Benchmarks, Deployments and Changes. In Databricks it's the app named `cap-admin`. | After install |
+| **Value** | The Command Center's first page: did a change improve real work, and at what cost. A test's verdict on a change shows that the change caused a result; numbers from developers' live sessions are only observed, and the page labels them so. | Command Center |
 | **Assistant** | The chat drawer in the Command Center. It answers questions and drafts changes. It can't approve or apply. | Command Center |
 | **Change set** | A proposed change to the kit's settings, written down so a person can read exactly what would change. | Changing things |
 | **Plan** | What applying a change set would do, listed before anything happens. | Change sets |
@@ -133,6 +153,7 @@ on your machine. Read `docs/developer-machine.md` before installing on a machine
 | **Benchmark** | The set of tasks you've taken from your own work, used for tests. | Benchmarks |
 | **Baseline** | An accepted earlier run. New runs are compared with it, and the result is a label such as Better, Worse or Broken. | Evals |
 | **Canary** | A test the kit runs every night on the default tasks, to warn you early if the agents got worse (like the canary in a mine). It's off until you turn it on, because it spends model tokens. | Overview |
+| **Skill** | A versioned folder of instructions (a `SKILL.md` file and what it needs) that the kit rolls out to developers' agents. | Change sets |
 | **Probe** | A small scheduled request that checks the gateway still answers. Teams that run the kit from Git and CI set these up; an install from inside Databricks runs none, and the Overview card says so. | Overview |
 
 ## If something goes wrong

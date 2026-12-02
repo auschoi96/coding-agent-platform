@@ -59,9 +59,11 @@ The live reads recipes name (`sha` is the recorded commit: `sha=$(cat .kit-admin
   `bundles/core/resources/model_services_<env>.yml`: an environment's own services.
 - The developers' client files aren't edited by hand: Terraform renders them from the config and `kit.yaml`
   (`infra/terraform/workspace/modules/client-files`) and publishes them under `policies/claude/<env>/` (routing and the model list without
-  MDM, the MCP allowlist), `policies/claude/tracing/<env>/` and `policies/codex/<env>/` (MCP servers, Codex's model catalog). Picker labels
-  are `kit.yaml`'s `model_labels`. `policies/codex/standard/requirements.toml` (Codex's MCP allowlist) is a file, shared by every
-  environment.
+  MDM, the MCP allowlist), `policies/claude/tracing/<env>/` and `policies/codex/<env>/` (MCP servers, Codex's model catalog, and
+  `requirements.toml`: the standard tier with the environment's MCP allowlist). Picker labels are `kit.yaml`'s `model_labels`.
+  `policies/codex/standard/requirements.toml` is the shared copy of that tier: the installer's fallback when a volume has no environment
+  file, and the client image's and eval trials'. The config check warns while its MCP allowlist differs from an environment's, a reminder
+  that MDM machines need a new package.
 - `bundles/admin/`: the command center (its permissions in `resources/app.yml`, its code in `app/`; its values, `admin_user`
   included, are `kit.yaml`'s `bundles.admin`).
 
@@ -104,8 +106,10 @@ tree digest, and, on an upgrade, `admin_code_at` is a time. When `false`, in thi
 2. **The code: the release the change moves to, verified from trusted code** (AGENTS' rule: the verifier never runs from the
    release itself). For an inputs-only change that's the record's release and commit. For an upgrade alone, the admin runs the
    notebook's mode `upgrade` with the new release's published anchor: it stores the release, drafts `up-<from12>-<to12>`, plans it
-   and links the command center's page, so no draft by an agent is needed. For an upgrade with input edits, `upgrade` (or the
-   recovery notebook's `prepare`) stores it first. Its anchor and commit are on the release page.
+   and links the command center's page, so no draft by an agent is needed. You may start that run for the admin as a one-time run
+   of the notebook (`install.md`, "Optional: you fill the main notebook's inputs"): `base_parameters` `mode` `upgrade`, `release`,
+   `catalog` and `env` only. Show the run's JSON first and start it only after their yes. For an upgrade with input edits, `upgrade` (or the
+   recovery notebook's `prepare`) stores it first. Its anchor and commit come with the release, from the admin's Databricks account team.
    ```bash
    git worktree add "$D/trusted" <commit> && git -C "$D/trusted" rev-parse HEAD
    databricks fs ls "dbfs:/Volumes/$KIT_CATALOG/cap_ops/releases/<anchor>" -p P
@@ -124,7 +128,9 @@ tree digest, and, on an upgrade, `admin_code_at` is a time. When `false`, in thi
    - without one (version 0), the four files go to `$D/installed/config/$KIT_ENV/`:
      `for f in kit.yaml coding-agent-config.json kill-switch.json client.json; do databricks fs cp "dbfs:/Volumes/$KIT_CATALOG/cap_ops/releases/config/$KIT_ENV/$f" "$D/installed/config/$KIT_ENV/$f" -p P; done`.
 4. **Edit a copy:** `cp -R "$D/installed" "$D/edited"`, then make the recipe's edit in `$D/edited` only (Say, Ask, and a diff summary,
-   as in the Edit half). YAML under `config/` and `envs/` must be plain: quote every value.
+   as in the Edit half). YAML under `config/` and `envs/` must be plain: quote every value. Values can't hold invisible characters
+   (zero-width spaces, direction controls, tag characters) or private-use characters; the check names the character's code point and its
+   line. Ordinary spaces and visible letters in any language are fine.
 5. **Draft it** with the release's own `changes.py`, which checks the draft as cap-deploy will and writes nothing on a refusal:
    ```bash
    python3 -I "$R/ops/cap_kit_ops/changes.py" draft --env "$KIT_ENV" --id <id> --installed "$D/installed" --installed-digest <inputs_digest> \
@@ -143,6 +149,8 @@ tree digest, and, on an upgrade, `admin_code_at` is a time. When `false`, in thi
      - "would shadow the release's own files": that path moves only with a release;
      - "is a required input": a change edits `config/<env>/`'s four files, never deletes one;
      - "YAML that isn't plain": quote the value it names;
+     - "character U+XXXX (an invisible format, tag or private-use character)" on a line: delete that character (it's often pasted in
+       from a chat or a document) and type the text again;
      - "exists: a draft goes to a new folder": use a new `--out`.
 6. **Upload it** as the admin: `databricks fs cp -r "$D/draft" "dbfs:/Volumes/$KIT_CATALOG/cap_ops/changes/<id>" -p P`. A draft does
    nothing until a person approves it.
@@ -325,11 +333,11 @@ Terraform, then run the config check.
 ## MCP servers
 
 ### Recipe: add one
-- **Edit:** the config's `mcp_servers.names` (the full name); Claude Code's allowlist and Codex's server table follow the config when
-  Terraform renders them. And `policies/codex/standard/requirements.toml` (`[mcp_servers.<dashed>.identity]` with `command = "ug"`, shared
-  by every environment, so it allows the server everywhere: say so). `<dashed>` is the full name with dots replaced by dashes
-  (`system.ai.genie_one_mcp` becomes `system-ai-genie_one_mcp`). Done when: `true` once the config holds the dotted name
-  (`grep -qF "<full name>"`) and `grep -qF "<dashed>"` finds the dashed name in `requirements.toml`. The config keeps the dotted name only.
+- **Edit:** the config's `mcp_servers.names` (the full name); Claude Code's allowlist, Codex's server table and Codex's allowlist
+  (`policies/codex/<env>/requirements.toml`, `[mcp_servers.<dashed>.identity]` with `command = "ug"`) follow the config when Terraform
+  renders them, for this environment only. `<dashed>` is the full name with dots replaced by dashes (`system.ai.genie_one_mcp` becomes
+  `system-ai-genie_one_mcp`). Done when: `true` once the config holds the dotted name (`grep -qF "<full name>"`). The config keeps the
+  dotted name only.
 - **Before editing, ask, with the menu:** `databricks ai-gateway list-mcp-services --parent schemas/system.ai -p P -o json | jq -r '.[].name'`,
   and the admin's own schemas (`--parent schemas/<catalog>.<schema>`). Confirm the pick with `databricks ai-gateway get-mcp-service
   mcp-services/<full name> -p P`. The kit makes no MCP grants, so a `system.ai` server is open to every account user unless `system.ai` is
@@ -339,16 +347,16 @@ Terraform, then run the config check.
   each developer signs in to with their own account, which may need the organization's compliance review. Offer to measure it first
   (playbook section 6; `operate.md`, "Run an eval"), and run it only after a yes.
 - **Ship:** Terraform, then the volume. Done when: `true` once the config check prints `no drift` (`mcp_servers`), the volume's
-  `55-cap-mcp.json` and `managed_config.toml` name the server, and its `requirements.toml` matches the repository's. With MDM, a package whose `requirements.toml` points at
-  the shared `ug` (`perl -pe 's#^command = "ug"$#command = "/usr/local/bin/ug"#'`, quickstart step 8's MDM table), or Codex disables the
-  servers. On the MDM path Claude Code gets only servers backed by a connection (gap 59).
+  `55-cap-mcp.json`, `managed_config.toml` and `policies/codex/<env>/requirements.toml` name the server. With MDM, a new package built
+  from that `requirements.toml`, pointed at the shared `ug` (`perl -pe 's#^command = "ug"$#command = "/usr/local/bin/ug"#'`, quickstart
+  step 8's MDM table), or Codex disables the server. On the MDM path Claude Code gets only servers backed by a connection (gap 59).
 - **Check:** the same reads, after the wait.
 
 ### Recipe: remove one (the MCP kill)
-- **Edit:** take it out of the config (and the shared `requirements.toml` if no environment needs it); the allowlist and Codex's server
-  table follow the config. Done when: `true` once `grep` finds it in neither.
-- **Ship:** Terraform, then the volume. Done when: `true` once the config check prints `no drift` and the volume's `55-cap-mcp.json` and
-  `managed_config.toml` no longer name it. Without
+- **Edit:** take it out of the config; the allowlists and Codex's server table follow the config. Done when: `true` once `grep` doesn't
+  find it in the config.
+- **Ship:** Terraform, then the volume. Done when: `true` once the config check prints `no drift` and the volume's `55-cap-mcp.json`,
+  `managed_config.toml` and `policies/codex/<env>/requirements.toml` no longer name it. With MDM, a new package. Without
   MDM, the updater runs `ug configure` within 15 minutes; the allowlists wait for each developer's `sudo`.
 - **Check:** the same reads.
 
@@ -366,6 +374,12 @@ Terraform, then run the config check.
     covers every version published there. The config names the skill for everyone, but anyone outside `model_service_users` can't
     download it without the same two grants and `USE_CATALOG`. Without `READ_VOLUME` the files look missing ("no such directory",
     "file does not exist"), not forbidden.
+  - **Characters:** a skill's files can't hold direction controls, tag characters or private-use characters. Joiners and other
+    invisible marks that some languages need are allowed, and the approval card shows each one as a visible red code (for example
+    `U+200C`) so you can see it before you approve.
+  - **Beta to stable:** to give a beta version to everyone, change its name in `skills.names` from `<catalog>.cap_skills_beta.<name>-v<N>`
+    to `<catalog>.cap_skills_stable.<name>-v<N>` by a change set: the apply publishes the same folder to the stable schema, which
+    `model_service_users` read. The beta copy stays, since a published version can't change; out of `skills.names`, nobody is given it.
   - **Machines:** skills don't reach MDM machines (gap 62). Without MDM, the updater's `ug configure` installs the published config's
     skills within 15 minutes.
 - **Ask:** the skill's name and content (from the admin); whether to measure it first (a component task, `evals-reference.md`).

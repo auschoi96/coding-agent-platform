@@ -47,7 +47,7 @@ production in a second pull request, after its evals (`docs/admin-playbook.md` s
 | The command center app's service principal (created with the app in step 3) | `USE CATALOG`, plus `USE SCHEMA` and `READ_METADATA` on `cap_gateway`: enough to list the org services and read who can call them, not to call them. Everything else the app reads, it reads as the admin who opens it. |
 | Your developers (`KIT_DEVELOPERS`) | `USE CATALOG` (added in step 4 where it's missing, never by Terraform), `USE SCHEMA` on `cap_gateway`, `EXECUTE` on the three services, `READ VOLUME` on `cap_gateway.clients` (what their machines install, step 8), and `USE SCHEMA` and `READ VOLUME` on the skills schemas (to download published skills). The kill switch removes the `EXECUTE` grants (`docs/admin-playbook.md`). |
 | Your readers (`KIT_ADMIN_EMAIL`) | `USE CATALOG` (as for developers), plus `SELECT` on the usage and session views and the eval tables (not the transcripts: Terraform `transcript_readers`, empty by default). |
-| Your approvers (`cap-approvers-<workspace_id>-<env>`) | `USE CATALOG`, `USE SCHEMA` on `cap_obs` and `SELECT`/`MODIFY` on `cap_obs.change_approvals_v1` (change-set approvals); `USE SCHEMA` on `cap_evals`, `WRITE VOLUME` on `cap_evals.benchmark_sessions`, and `SELECT` on `cap_evals.benchmark_examples`; `USE SCHEMA` on `cap_gateway` and `EXECUTE` on `cap_gateway.cap_assistant` (governed by the kill switch); `USE SCHEMA` on `cap_assistant` and `SELECT`/`MODIFY` on `cap_assistant.assistant_sessions_v1` (protected by a mandatory `owner_user = current_user()` row filter). |
+| Your approvers (`cap-approvers-<workspace_id>-<env>`) | `USE CATALOG`, `USE SCHEMA` on `cap_obs` and `SELECT`/`MODIFY` on `cap_obs.change_approvals_v1` (change-set approvals); `USE SCHEMA` on `cap_evals`, `WRITE VOLUME` on `cap_evals.benchmark_sessions`, `SELECT` on `cap_evals.benchmark_examples`, and `SELECT` on `cap_evals.harbor_gate_results` (to check the eval run an approval links; skipped when the group is in `eval_readers`, whose grant covers it); `SELECT`/`MODIFY` on `cap_obs.app_actions_v1` (the launch audit rows); `USE SCHEMA` on `cap_gateway` and `EXECUTE` on `cap_gateway.cap_assistant` (governed by the kill switch); `USE SCHEMA` on `cap_assistant` and `SELECT`/`MODIFY` on `cap_assistant.assistant_sessions_v1` (protected by a mandatory `owner_user = current_user()` row filter). From the bootstrap notebook, not Terraform: `USE SCHEMA` on `cap_ops` and `READ VOLUME` on its `inputs` and `changes` volumes. |
 
 **What it creates:**
 - In the kit catalog:
@@ -344,7 +344,9 @@ find config/$KIT_ENV -type f -exec perl -pi -e "s#austin_choi_coding_agent_sandb
 
 The copy brought the kit workspace's `kit.yaml` along: replace it with your values. Terraform reads this file in step 4
 (`infra/terraform/workspace/kit.tf`), and the comments in `config/dev/kit.yaml` say what each key is for. Keep every value in quotes:
-YAML reads an unquoted `yes`, `0x1f` or `1e5` as a boolean or a number, and Terraform's plan refuses one.
+YAML reads an unquoted `yes`, `0x1f` or `1e5` as a boolean or a number, and Terraform's plan refuses one. Values can't hold
+invisible characters (zero-width spaces, direction controls) or private-use characters; the check names the character's code point and
+its line. Ordinary spaces and visible letters in any language are fine.
 
 ```bash
 cat > config/$KIT_ENV/kit.yaml <<EOF
@@ -740,7 +742,7 @@ echo "latest oracle run per suite (suite, run, trials, reward 1, no reward, star
   nobody has reviewed yet, plus a sample of five, goes to the review queue `session-review` in the `cap-evals` experiment, which `KIT_ADMIN_EMAIL` reviews. The eval dashboard's "Online sessions" and
   "Tool use" pages show the same signals for developers and for eval trials (`docs/admin-playbook.md`, "Online evals").
 - **Command center:** `databricks apps get cap-admin -o json | jq -r .url` in your own terminal, then open the URL and allow the app
-  to act as you (once). Every panel reads with your rights except Models & access's service table, which the app's service principal
+  to act as you (once). Every panel reads with your rights except Parts & access's service table, which the app's service principal
   reads (step 4's grants). So the panels need what you'd need to query the same tables: `SELECT` on the kit's views and tables
   (step 2 lists you in `obs_readers` and `eval_readers`), `CAN USE` on `cap-evals` (workspace admins have `CAN MANAGE` through `admins`),
   read access to `KIT_FOLDER` (`cap-ci`'s home: workspace admins can read it; anyone else needs `CAN_READ` on it from an admin), and `SELECT` on `system.lakeflow` for the Job runs. If the Job runs panel can't read `system.lakeflow`, a metastore admin grants it:
@@ -844,7 +846,7 @@ change you publish reaches every device at its next daily run. Developers launch
    | Tool | Files (the clients volume's paths, which are the repository's for the shared tiers) | Where they go |
    |---|---|---|
    | Claude Code | `policies/claude/$KIT_ENV/managed-settings.d/55-cap-mcp.json` (the MCP allowlist) and `policies/claude/standard/managed-settings.d/60-cap-standard.json` (the standard tier). Not `50-cap-gateway.json`: `ug` writes the routing itself. | `/Library/Application Support/ClaudeCode/managed-settings.d/` |
-   | Codex | `policies/codex/$KIT_ENV/managed_config.toml` (`ug` keeps its analytics-off line and adds its own keys), `policies/codex/$KIT_ENV/model-catalog.json`, and the standard tier with its MCP allowlist pointed at the shared `ug`: `perl -pe 's#^command = "ug"$#command = "/usr/local/bin/ug"#' policies/codex/standard/requirements.toml` | `/etc/codex/` |
+   | Codex | `policies/codex/$KIT_ENV/managed_config.toml` (`ug` keeps its analytics-off line and adds its own keys), `policies/codex/$KIT_ENV/model-catalog.json`, and `policies/codex/$KIT_ENV/requirements.toml` (the standard tier with the environment's MCP allowlist) pointed at the shared `ug`: `perl -pe 's#^command = "ug"$#command = "/usr/local/bin/ug"#' requirements.toml` | `/etc/codex/` |
 
    Also install Claude Code, Codex and the Databricks CLI at `client.json`'s versions into `/usr/local/bin`: the script installs the
    latest of each only when it's missing, and never updates them. A version change in `client.json` therefore means a new package.
@@ -889,7 +891,7 @@ kill switch still apply. CI runs it on Linux (`.github/workflows/installer.yml`)
    | Tool | Files from the volume (the repository's paths) | Where they go |
    |---|---|---|
    | Claude Code | `policies/claude/$KIT_ENV/managed-settings.d/50-cap-gateway.json` (routing), `55-cap-mcp.json` beside it (the MCP allowlist), and the tiers in `client.json`'s `policy_tiers`: by default `["standard"]`, `policies/claude/standard/managed-settings.d/60-cap-standard.json`; add `"strict"` or `"tracing"` to the list for those tiers' files | `managed-settings.d/` in `/etc/claude-code/` (Linux) or `/Library/Application Support/ClaudeCode/` (macOS) |
-   | Codex | `policies/codex/$KIT_ENV/managed_config.toml`, `policies/codex/$KIT_ENV/model-catalog.json` and `policies/codex/standard/requirements.toml`, as published | `/etc/codex/` (`policies/codex/README.md`) |
+   | Codex | `policies/codex/$KIT_ENV/managed_config.toml`, `policies/codex/$KIT_ENV/model-catalog.json` and `policies/codex/$KIT_ENV/requirements.toml`, as published (a volume without that file gets `policies/codex/standard/requirements.toml`) | `/etc/codex/` (`policies/codex/README.md`) |
 
    It installs both harnesses and both sets of files, whichever harnesses the config enables. `policy_tiers` applies to every machine
    of the environment. The tracing tier also needs its plugin fetched once per machine, which the installer doesn't do

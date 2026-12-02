@@ -7,8 +7,8 @@ generating session benchmarks through the Benchmarks wizard (S6b), and an approv
 `app/client/src/components/AssistantDrawer.tsx`).
 
 Built with AppKit 0.84.0 (TypeScript, React): `app/server/` holds the API routes, `app/config/queries/*.obo.sql` the warehouse
-queries, and `app/client/src/pages/` the eight pages (`Overview`, `Evals`, `Fleet`, `Models`, `Deployments`, `Change sets`, `Changes`,
-and `Benchmarks`). The Evals page renders the M16 7-rung verdict ladder (`Safe`, `Better`, `Inconclusive`, `No breakage`, `Worse`, `Broken`,
+queries, and `app/client/src/pages/` the nine pages: `Value` (the first), `Overview`, `Evals`, `Fleet`, `Parts` (Parts & access; `/models`
+opens its Models tab), `Change sets`, `Benchmarks`, `Deployments` and `Changes`. The Evals page renders the M16 7-rung verdict ladder (`Safe`, `Better`, `Inconclusive`, `No breakage`, `Worse`, `Broken`,
 `Incomplete`; runs without a baseline show a neutral `No baseline` badge). Each verdict displays its first reason and comparison details.
 
 ## Who it reads as
@@ -70,7 +70,7 @@ To plan, approve and apply change sets, an admin also needs: direct membership o
 ## Install and deploy
 
 Order: `bundles/core` (its warehouse) → this bundle → Terraform with `admin_app_name = "cap-admin"` (the service principal's grants) →
-`bundles/telemetry` and `bundles/evals`. Before that Terraform apply, Models & access says the service principal sees no model services.
+`bundles/telemetry` and `bundles/evals`. Before that Terraform apply, Parts & access says the service principal sees no model services.
 
 CI deploys it as `cap-ci` (`.github/workflows/bundles.yml`): validate and plan on PRs; on merge, `bundle deploy` and then
 `bundle run cap_admin`, because a deploy ships new code only when the app's own settings change. The Databricks Apps platform runs

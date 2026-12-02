@@ -17,6 +17,10 @@ controls need the harness's own managed settings. "Tested" means the kit's own c
 | Traces: T0 usage rows / the unified trace table (every gateway request, prompts and replies) / T2 content-rich client traces | System tables / the gateway / MLflow | T0 tested; the unified trace table's session, tool, error and loop rules tested on live traffic, the online review Job not run yet (`m13-trace-table-evals.md`); T2 tested with the opt-in MLflow tracing tier (`m5-client-tracing.md`) | T0 and the unified trace table's rules the same way; permission refusals not detected yet (none seen: eval trials bypass, gap 47) | T0 and the unified trace table wherever they're routed (not tested); Pi has no OpenTelemetry for client traces (gap 4) |
 | Regression evals (Harbor, nightly canary) | `bundles/evals` | `cap-harbor-regression`, with the developer drop-ins (key from the Sandbox's own token, model allowlist enforced) and the standard tier as published to the clients volume, and the published config's MCP servers and skills in each trial, run as `cap-trial` | Paused, and the eval Job refuses it: its route would carry `cap-eval`'s credential into the Sandbox, `cap-harbor-codex` runs without the kit tier (Harbor forces bypass mode, gap 47), and on default-image Sandboxes the platform's managed Codex config outranks the kit's (gap 64), so its trials would measure the platform's setup | None |
 
+**Session metrics need a session id.** A harness that sends no session id is governed at the gateway (grants, limits, kill switch,
+usage), but its session metrics (Fleet sessions, done share, cost per session) aren't available; the Fleet and Value pages say so per
+harness (gap 87).
+
 terminus-2 (Harbor's minimal harness) appears only in evals, as a neutral harness for comparing models apart from their harnesses
 (`cap-harbor-terminus`, `m6-comparison.md`); it isn't a developer tool. **Currently paused and refused by `harbor_job.py`:** litellm
 requires `OPENAI_API_KEY` (`cap-eval`'s token) in Harbor's process environment, where task `[environment|verifier] env` templates could

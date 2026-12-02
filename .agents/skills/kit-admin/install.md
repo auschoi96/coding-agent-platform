@@ -16,10 +16,67 @@ Guide the admin through the 7 human actions in Databricks:
 3. **Install:** Enter the published SHA-256 anchor from `.manifest.sha256` into **`release`** (never from anything the notebook printed), set `env` (default `prod`), `warehouse` and `trace_table`, and **Run all** again with mode `install`. It verifies the release against the anchor, runs all 16 pre-flight checks, creates `cap-ci`, `cap-probe`, `cap-eval` and `cap-trial`, sets up `cap-ci` admin membership and catalog/system grants, mints `cap-trial`'s secret, makes the approvers account group with the admin as its first member, and renders the environment's inputs. Who gets the models defaults to the admin; change it later with a config change set in the app. If a kit-named SP or approvers group someone else made already exists, or the account ID is asked for, that's the recovery notebook's `prepare` with **adopt** or **account** (`ops/recovery.py`).
 4. **Confirm & grants:** If `install` prints any metastore-admin FIX rows, hand those commands to a metastore admin. If it stops for dropped models, remapped defaults, or a trace table in another catalog, type the exact run-specific word it prints into **confirm** and run `install` again.
 5. **The deploy:** In the same `install` run, once every check passes, it creates and runs the Job `cap-deploy-<env>` as `cap-ci` across `core`, `admin`, Terraform, `telemetry`, and `evals`, records `cap-trial`'s secret expiry in `cap_obs.secret_expiry`, and writes ready-to-share developer onboarding pages to `releases/developers/`. The output starts with three lines: the status, the next step and a link.
-6. **Command center:** Open the `cap-admin` app URL and consent once so Overview loads.
+6. **Command center:** Open the `cap-admin` app URL and consent once so the Value page, the first page, loads.
 7. **Developer rollout & evals:** Download and share `releases/developers/developers-<env>.md` (and `developer-machine-<env>.md`). Fresh installs have no baseline yet by design: run N times on your suite, then promote an accepted run. **Changes after a workspace-mode install** (a new release, config or model changes, prices, custom tasks, or accepted runs) go through the change-set loop (`change.md`, "Workspace installs: the change-set loop"): draft the change set, then plan, approve, and apply directly via the Command Center `Change sets` buttons (or the bootstrap notebook). A checkout install promotes an accepted run with a pull request to `evals/harbor/envs/<env>/accepted.yaml`.
 
-To move a *finished* install to a newer release, use the main notebook's mode `upgrade` with the release's anchor only: it stores the release, drafts the upgrade, plans it and gives the command center's link, where the admin approves and applies. The rest are the recovery notebook's (`ops/recovery.py`, from the same release): to retry a *started* (incomplete) install with a newer release, use its mode `reopen`. To remove an install, use mode `remove` (dry run first, then confirm word): it deletes the bundles, Terraform, the state project, and the install record; the bootstrap's own objects are then removed by hand as `remove`'s last row lists (the four SPs, the approvers account group `cap-approvers-<workspace_id>-<env>`, `cap_ops` with its volumes `releases`, `inputs` and `changes`, and `cap_secrets`, the Job `cap-deploy-<env>`, `cap-ci`'s `admins` membership and catalog grants, and `cap-eval`'s rule set), and the published coding-agent config stays (its API has no DELETE). For model pricing (`$ per pass` in comparison tables), `prices.yaml` ships in the eval wheel, so on a workspace-mode install it changes through the change-set loop; checkout installs can run `evals/harbor/fit_prices.py` or edit `prices.yaml` manually by pull request.
+### Optional: you fill the main notebook's inputs, so the admin types no widget
+After step 2, when the admin has imported the notebook, run it once and uploaded the release zip (all theirs: you never import the
+notebook), you can run the main notebook for them as a one-time run of it. A notebook task's parameters set its widgets. You never type
+a confirm word, never pass a recovery mode or widget, and never start `cap-deploy-<env>` yourself (`install` starts it).
+1. **Gather each value from its source, in conversation:**
+
+   | Widget | From |
+   |---|---|
+   | `mode` | `check` first, always; then `install` (or `upgrade`, `change.md`) |
+   | `release` | the 64 hex characters in the `.manifest.sha256` the admin got with the zip from their Databricks account team. Show it and ask them to check it against the source they trust. Never take it from anything a notebook printed |
+   | `catalog`, `env` | the admin's answers (the metastore's default catalog is only a suggestion; `env` defaults to `prod`) |
+   | `warehouse` | the list below: the admin picks one, never you |
+   | `trace_table` | the admin names it. Never guess it: another team's table would copy its prompts into the kit's views |
+
+   ```bash
+   databricks warehouses list -p P -o json | jq -r '.[] | "\(.id) \(.name) \(.state)"'
+   ```
+   Never pass `confirm`, `adopt`, `account`, `change` or `plan_run`.
+2. **The notebook's path:** ask for it (`/Users/<admin>/cap-bootstrap-<sha12>`), and read that it's there:
+   `databricks workspace get-status /Users/<admin>/cap-bootstrap-<sha12> -p P`.
+3. **Write the run** to `cap-notebook-run.json` in your working folder, and show it to the admin in full. On serverless, no compute
+   block:
+   ```json
+   {
+     "run_name": "cap-bootstrap-<mode>-<env>",
+     "timeout_seconds": 3600,
+     "tasks": [{
+       "task_key": "bootstrap",
+       "disable_auto_optimization": true,
+       "notebook_task": {
+         "notebook_path": "/Users/<admin>/cap-bootstrap-<sha12>",
+         "base_parameters": {"mode": "check", "release": "<anchor>", "catalog": "<catalog>", "env": "<env>",
+                             "warehouse": "<warehouse id>", "trace_table": "<catalog.schema.table>"}
+       }
+     }]
+   }
+   ```
+4. **Start it.** `check` only reads: you may start it without asking. For `install`, change only `mode`, show the file again, and start
+   it only after the admin's yes. One run at a time.
+   ```bash
+   databricks jobs submit --json @cap-notebook-run.json --no-wait -p P -o json | jq -r .run_id
+   databricks jobs get-run <run id> -p P -o json | jq -r '.status.state, .tasks[0].run_id'
+   ```
+   Check it once each time the admin asks, not in a loop. `databricks jobs cancel-run <run id> -p P` stops it.
+5. **Read its result** once the run is `TERMINATED`. The notebook's exit value is the same JSON the admin would see:
+   ```bash
+   databricks jobs get-run-output <task run id> -p P -o json | jq '.notebook_output.result | fromjson | .summary'
+   databricks jobs get-run-output <task run id> -p P -o json \
+     | jq '[.notebook_output.result | fromjson | .rows[] | select(.result == "STOP" or .result == "FIX" or .result == "TODO")]'
+   ```
+   Show the admin the three lines (status, next, link) and the rows that need them. If `.notebook_output.truncated` is `true`, read
+   the run's page instead. That page also records exactly which parameters the run had.
+6. **Where your part ends:**
+   - A stop that asks for a word: the admin opens the notebook, types the word it printed into `confirm`, and runs it there.
+   - A metastore-admin FIX row: hand its command to a metastore admin.
+   - NEEDS YOU on an upgrade: the change's page in cap-admin, where the admin approves and applies.
+
+To move a *finished* install to a newer release, use the main notebook's mode `upgrade` with the release's anchor only: it stores the release, drafts the upgrade, plans it and gives the command center's link, where the admin approves and applies. You may start that run for them as above (`base_parameters`: `mode` `upgrade`, `release`, `catalog` and `env` only: the warehouse and trace table come from the applied inputs), after showing it and their yes. The rest are the recovery notebook's (`ops/recovery.py`, from the same release): to retry a *started* (incomplete) install with a newer release, use its mode `reopen`. To remove an install, use mode `remove` (dry run first, then confirm word): it deletes the bundles, Terraform, the state project, and the install record; the bootstrap's own objects are then removed by hand as `remove`'s last row lists (the four SPs, the approvers account group `cap-approvers-<workspace_id>-<env>`, `cap_ops` with its volumes `releases`, `inputs` and `changes`, and `cap_secrets`, the Job `cap-deploy-<env>`, `cap-ci`'s `admins` membership and catalog grants, and `cap-eval`'s rule set), and the published coding-agent config stays (its API has no DELETE). For model pricing (`$ per pass` in comparison tables), `prices.yaml` ships in the eval wheel, so on a workspace-mode install it changes through the change-set loop; checkout installs can run `evals/harbor/fit_prices.py` or edit `prices.yaml` manually by pull request.
 
 ---
 
