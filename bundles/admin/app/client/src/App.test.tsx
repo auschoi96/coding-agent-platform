@@ -114,6 +114,7 @@ vi.mock('@/components/KitProvider', () => ({
 
 vi.mock('@/lib/kit', () => ({
   useKit: () => TEST_KIT,
+  useJson: () => ({ data: null, loading: false, error: null, nextAction: null, reload: vi.fn() }),
 }));
 
 vi.mock('./pages/Value', () => ({ ValuePage: () => <div data-page="value" /> }));

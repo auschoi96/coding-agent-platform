@@ -67,6 +67,11 @@ vi.mock('@/lib/kit', async () => {
 });
 
 import { CAP_OPEN_ASSISTANT_EVENT } from '@/components/GettingStartedCard';
+import {
+  AssistantAvailabilityProvider,
+  resetAssistantAvailabilityCache,
+  seedAssistantAvailabilityCache,
+} from '@/lib/assistant-availability';
 import { SWR_KEY_PREFIX, writeSwrCache } from '../lib/swr-cache';
 import { ChangeSetsPage } from './ChangeSets';
 
@@ -137,12 +142,14 @@ describe('ChangeSetsPage SWR caching', () => {
   let dom: ReturnType<typeof installTestDom>;
 
   beforeEach(() => {
+    resetAssistantAvailabilityCache();
     store = new MemoryStorage();
     vi.stubGlobal('sessionStorage', store);
     dom = installTestDom();
   });
 
   afterEach(() => {
+    resetAssistantAvailabilityCache();
     dom.cleanup();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
@@ -367,6 +374,7 @@ describe('ChangeSetsPage SWR caching', () => {
       () => new Response(JSON.stringify({ error: 'PERMISSION_DENIED' }), { status: 403 }),
       () => new Response(JSON.stringify({ sessions: [], tableMissing: true }), { status: 200 }),
     ]) {
+      resetAssistantAvailabilityCache();
       vi.stubGlobal(
         'fetch',
         vi.fn((url: string) =>
@@ -385,8 +393,85 @@ describe('ChangeSetsPage SWR caching', () => {
       await flushMicrotasks();
 
       expect(findByTestId(dom.container, 'ask-assistant-explain-change-sets')).toBeNull();
+      expect(findByTestId(dom.container, 'ask-assistant-explain-placeholder')).toBeNull();
       expect(findByTestId(dom.container, 'how-change-sets-work-steps')?.textContent).toContain('Draft');
       mounted.unmount();
     }
+  });
+
+  it('renders "Ask the assistant to explain this" on first paint with zero extra probe when availability is cached', () => {
+    const emptyList: ChangeList = { user: 'alice@example.com', problem: null, changes: [] };
+    seedAssistantAvailabilityCache('available');
+    const fetchMock = vi.fn((url: string) =>
+      Promise.resolve(
+        new Response(JSON.stringify(emptyList), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      )
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const mounted = mountReact(
+      <AssistantAvailabilityProvider initialStatus="available">
+        <ChangeSetsPage />
+      </AssistantAvailabilityProvider>,
+      dom.container
+    );
+
+    // First synchronous paint (no await / no microtask flush): button is already present, no placeholder, no sessions fetch.
+    const askBtn = findByTestId(dom.container, 'ask-assistant-explain-change-sets');
+    expect(askBtn).not.toBeNull();
+    expect(askBtn?.textContent).toContain('Ask the assistant to explain this');
+    expect(findByTestId(dom.container, 'ask-assistant-explain-placeholder')).toBeNull();
+    expect(fetchMock.mock.calls.some(([url]) => url === '/api/cc/assistant/sessions')).toBe(false);
+
+    mounted.unmount();
+  });
+
+  it('holds the button space with a quiet placeholder while availability is unknown, then swaps cleanly without shift', async () => {
+    const emptyList: ChangeList = { user: 'alice@example.com', problem: null, changes: [] };
+    let resolveAssistant!: (value: Response) => void;
+    const fetchMock = vi.fn((url: string) => {
+      if (url === '/api/cc/assistant/sessions') {
+        return new Promise<Response>((resolve) => {
+          resolveAssistant = resolve;
+        });
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify(emptyList), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const mounted = mountReact(<ChangeSetsPage />, dom.container);
+    await flushMicrotasks();
+
+    // While /api/cc/assistant/sessions is in flight, quiet placeholder holds exact label/button footprint.
+    expect(findByTestId(dom.container, 'ask-assistant-explain-change-sets')).toBeNull();
+    const placeholder = findByTestId(dom.container, 'ask-assistant-explain-placeholder');
+    expect(placeholder).not.toBeNull();
+    expect(placeholder?.getAttribute?.('aria-hidden')).toBe('true');
+    expect(placeholder?.textContent).toContain('Ask the assistant to explain this');
+
+    // Once availability resolves to available, the real button replaces the placeholder in the same slot.
+    await act(async () => {
+      resolveAssistant(
+        new Response(JSON.stringify({ sessions: [], tableMissing: false }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      );
+      await Promise.resolve();
+    });
+    await flushMicrotasks();
+
+    expect(findByTestId(dom.container, 'ask-assistant-explain-placeholder')).toBeNull();
+    expect(findByTestId(dom.container, 'ask-assistant-explain-change-sets')).not.toBeNull();
+
+    mounted.unmount();
   });
 });

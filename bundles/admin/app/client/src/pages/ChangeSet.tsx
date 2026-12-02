@@ -13,6 +13,7 @@ import {
   StatusBadge,
   Stepper,
 } from '@/components/ui';
+import { useAssistantAvailability } from '@/lib/assistant-availability';
 import { useJson } from '@/lib/kit';
 import { ago, utc } from '@/lib/format';
 import type { ChangeDetail, ChangeFileOp, ChangeSetFilesResponse, RunResult, StageCard } from '@/lib/types';
@@ -263,9 +264,8 @@ export function ChangeSetPage() {
       ? `/api/cc/changes/${encodeURIComponent(id)}/files`
       : `/api/cc/changes/${encodeURIComponent(id)}/files?n=${n}`
   );
-  const assistantProbe = useJson<{ tableMissing?: boolean }>('/api/cc/assistant/sessions');
-  const assistantAvailable =
-    assistantProbe.data !== null && !assistantProbe.error && assistantProbe.data.tableMissing !== true;
+  const assistant = useAssistantAvailability();
+  const assistantAvailable = assistant.available;
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<{ error: string; nextAction: string | null } | null>(null);
   const [run, setRun] = useState<number | null>(null);
@@ -318,8 +318,8 @@ export function ChangeSetPage() {
   const stepInput = { change, plan, approvals, active: data.active, record };
   const steps = changeSetSteps(stepInput);
   const nextStep = changeSetNextStep(stepInput);
-  const canAskAssistant =
-    assistantAvailable && (!plan?.approvers || (data.user !== null && plan.approvers.includes(data.user)));
+  const userMayAskAssistant = !plan?.approvers || (data.user !== null && plan.approvers.includes(data.user));
+  const canAskAssistant = assistantAvailable && userMayAskAssistant;
   const explainChangePrompt = `Explain this change set and what I'm approving: ${change.id}`;
 
   return (
@@ -369,7 +369,7 @@ export function ChangeSetPage() {
               Changes log
             </Link>
           )}
-          {canAskAssistant && (
+          {canAskAssistant ? (
             <button
               type="button"
               data-testid="ask-assistant-explain-change-set"
@@ -383,7 +383,16 @@ export function ChangeSetPage() {
               <Sparkles className="size-3.5 text-primary" aria-hidden="true" />
               <span>Ask the assistant to explain this</span>
             </button>
-          )}
+          ) : assistant.loading && userMayAskAssistant ? (
+            <span
+              aria-hidden="true"
+              data-testid="ask-assistant-explain-placeholder"
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-transparent px-2.5 py-1 text-xs font-medium invisible pointer-events-none select-none"
+            >
+              <Sparkles className="size-3.5" aria-hidden="true" />
+              <span>Ask the assistant to explain this</span>
+            </span>
+          ) : null}
         </div>
       </div>
 

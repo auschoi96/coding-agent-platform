@@ -45,6 +45,7 @@ import { CAP_OPEN_ASSISTANT_EVENT } from '@/components/GettingStartedCard';
 import { GuidedTour } from '@/components/GuidedTour';
 import { HelpMenu } from '@/components/HelpMenu';
 import { KitProvider } from '@/components/KitProvider';
+import { AssistantAvailabilityProvider } from '@/lib/assistant-availability';
 import { shouldToggleAssistantShortcut } from '@/lib/assistant';
 import { useKit } from '@/lib/kit';
 import { useWarehouseWarmup } from '@/lib/warmup';
@@ -314,7 +315,9 @@ export default function App() {
         </div>
       )}
     >
-      <RouterProvider router={router} />
+      <AssistantAvailabilityProvider>
+        <RouterProvider router={router} />
+      </AssistantAvailabilityProvider>
     </KitProvider>
   );
 }
