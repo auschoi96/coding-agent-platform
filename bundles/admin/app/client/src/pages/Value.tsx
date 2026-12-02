@@ -19,8 +19,10 @@ import {
 } from '@databricks/appkit-ui/react';
 import { AlertTriangle, GitCommitHorizontal, Info, Layers, Target, TrendingUp } from 'lucide-react';
 import { DataState, KpiCard, PageHeader, Panel, StatusBadge } from '@/components/ui';
+import { ValueHeadlineCard } from '@/components/ValueHeadlineCard';
 import { useCatalogAndEnvParams, useCatalogParams } from '@/lib/kit';
 import { useSwrAnalyticsQuery } from '@/lib/swr-query';
+import { buildValueHeadlineModel } from '@/lib/value-headline';
 import {
   ago,
   costPerPass,
@@ -411,6 +413,45 @@ export function ValuePage() {
     workTypeRows,
   ]);
 
+  const headlineModel = useMemo(() => {
+    const chipsBySlug = new Map<string, string[]>();
+    if (!workTypeChips.error) {
+      for (const chip of workTypeChips.data ?? []) {
+        if (chip.suite_slug && Array.isArray(chip.work_types) && chip.work_types.length > 0) {
+          chipsBySlug.set(chip.suite_slug, chip.work_types.filter(Boolean));
+        }
+      }
+    }
+    const linkedChangeByRunId = new Map<string, string>();
+    for (const r of changeRowsWithOutcomes) {
+      if (r.isCausallyLinked && r.gate_run_id && r.change_id && !linkedChangeByRunId.has(r.gate_run_id)) {
+        linkedChangeByRunId.set(r.gate_run_id, r.change_id);
+      }
+    }
+    return buildValueHeadlineModel({
+      gateRows: presenceReady && !hasGateResults ? [] : (workTypes.data ?? []),
+      workTypeChipsBySlug: chipsBySlug,
+      linkedChangeByRunId,
+      observedUsage: {
+        hasAnyActivity: adoptionStats.hasAnyActivity,
+        activeDevs7d: adoptionStats.activeDevs7d,
+        humanSessions7d: adoptionStats.humanSessions7d,
+        costPerActiveDevDay: adoptionStats.costPerActiveDevDay,
+      },
+    });
+  }, [
+    adoptionStats.activeDevs7d,
+    adoptionStats.costPerActiveDevDay,
+    adoptionStats.hasAnyActivity,
+    adoptionStats.humanSessions7d,
+    changeRowsWithOutcomes,
+    hasGateResults,
+    presenceReady,
+    workTypeChips.data,
+    workTypeChips.error,
+    workTypes.data,
+  ]);
+
   return (
     <div className="space-y-6">
       <div data-tour="value">
@@ -438,6 +479,9 @@ export function ValuePage() {
           may reflect workload or team mix.
         </AlertDescription>
       </Alert>
+
+      {/* O-1: Top business-value headline strip (above Adoption & spend) */}
+      <ValueHeadlineCard model={headlineModel} loading={workTypesLoading} />
 
       {/* Panel (c): Adoption & spend (top panel per N-3) */}
       <Panel

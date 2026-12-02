@@ -1029,10 +1029,11 @@ describe('ValuePage', () => {
         </MemoryRouter>
       );
 
-      expect(html).toContain('60% (n=10)');
-      expect(html).toContain('90% (n=10)');
-      expect(html).not.toContain('improved');
-      expect(html).not.toMatch(/\bpp\b/);
+      const panelEHtml = html.slice(html.indexOf('Your metrics'));
+      expect(panelEHtml).toContain('60% (n=10)');
+      expect(panelEHtml).toContain('90% (n=10)');
+      expect(panelEHtml).not.toContain('improved');
+      expect(panelEHtml).not.toMatch(/\bpp\b/);
     }
   );
 
@@ -1064,17 +1065,22 @@ describe('ValuePage', () => {
       </MemoryRouter>
     );
 
+    const headlineIdx = html.indexOf('Measured business value');
     const adoptionIdx = html.indexOf('Adoption &amp; spend');
     const changeEffectIdx = html.indexOf('Change, then effect');
     const workTypeIdx = html.indexOf('By work type');
     const struggleIdx = html.indexOf('Where agents struggle');
     const metricsIdx = html.indexOf('Your metrics');
 
-    expect(adoptionIdx).toBeGreaterThan(-1);
+    expect(headlineIdx).toBeGreaterThan(-1);
+    expect(adoptionIdx).toBeGreaterThan(headlineIdx);
     expect(changeEffectIdx).toBeGreaterThan(adoptionIdx);
     expect(workTypeIdx).toBeGreaterThan(changeEffectIdx);
     expect(struggleIdx).toBeGreaterThan(workTypeIdx);
     expect(metricsIdx).toBeGreaterThan(struggleIdx);
+    // Fresh install empty state renders single Create benchmark CTA
+    expect(html).toContain('No measured engineering outcome yet.');
+    expect(html).toContain('Create benchmark');
   });
 
   it('O-0: renders Better (not Safe) from card_better="true", parses reason-string card_costs_more via gateVerdict(), and uses valid_trials over raw trial_count', () => {
@@ -1182,13 +1188,27 @@ describe('ValuePage', () => {
     expect(html).toContain('Better');
     // 2. card_verdict='safe' + card_better='false' renders "Safe"
     expect(html).toContain('Safe');
-    // 3. Reason string "input tokens up 42% per trial" shows Costs more badge, while "no rise..." does NOT
-    const costsMoreMatches = html.match(/Costs more/g) ?? [];
-    expect(costsMoreMatches).toHaveLength(1);
+    // 3. Reason string "input tokens up 42% per trial" shows Costs more badge (once in headline, once in By work type),
+    //    while "no rise in input tokens per trial" does NOT
+    const byWorkTypeHtml = html.slice(html.indexOf('By work type'));
+    expect(byWorkTypeHtml.match(/Costs more/g) ?? []).toHaveLength(1);
+    const headlineHtml = html.slice(html.indexOf('Measured business value'), html.indexOf('Adoption &amp; spend'));
+    expect(headlineHtml.match(/Costs more/g) ?? []).toHaveLength(1);
     // 4. Gate valid_trials (24, 18) takes precedence over raw harbor_trials count (27, 20)
     expect(html).toContain('measured on 24 trials');
     expect(html).toContain('measured on 18 trials');
     expect(html).not.toContain('measured on 27 trials');
     expect(html).not.toContain('measured on 20 trials');
+
+    // 5. O-1 Headline renders Better with "improved", Safe with co-owner non-proven wording, exact cost/time labels, and linked change
+    expect(html).toContain('Measured business value');
+    expect(html).toContain('agents improved from 58% to 84% (+26 pts), measured on 24 trials across 8 tasks.');
+    expect(html).toContain('Est. list cost per solved task: $0.18');
+    expect(html).toContain('Median agent time per task: 2m 10s');
+    expect(html).toContain('Linked to change chg-better-1');
+    expect(html).toContain(
+      'the pass rate was 80% against 78% before (+2 pts), measured on 18 trials across 6 tasks. That&#x27;s within the margin, so it isn&#x27;t a proven gain yet. Verdict: Safe (no worse).'
+    );
+    expect(html).toContain('Est. list cost per solved task: unknown');
   });
 });
