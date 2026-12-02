@@ -1065,4 +1065,121 @@ describe('PartsPage (/parts) — fresh install, drift badge, zero-token form, Me
 
     mounted.unmount();
   });
+
+  it('N-4: keeps Tools (MCP) and Skills tables bounded to 1280px with sticky visible Actions columns', () => {
+    const overview = makeFreshInstallOverview();
+    overview.mcp.rows = [
+      {
+        fqn: 'prod_cat.mcp_tools.github_enterprise_issues_server',
+        shortName: 'github_enterprise_issues_server',
+        status: 'live',
+        owner: 'platform-admins',
+        sourceConnection: 'github_enterprise_oauth_connection',
+        includeToolSelectors: ['list_issues', 'create_pull_request', 'get_file_contents'],
+        mdmNote: null,
+      },
+    ];
+    overview.skills.rows = [
+      {
+        fqn: 'prod_cat.cap_skills_stable.databricks_sql_optimizer',
+        skillName: 'databricks_sql_optimizer',
+        version: 'v3',
+        channel: 'stable',
+        driftStatus: 'in_sync',
+        finalizeTime: '2026-12-01T12:00:00Z',
+        description: 'Audits Databricks SQL queries and proposes indexless partition improvements.',
+      },
+    ];
+    jsonFixtures.set('/api/cc/parts', { loading: false, error: null, data: overview });
+    jsonFixtures.set('/api/cc/parts/coverage', { loading: false, error: null, data: EMPTY_COVERAGE });
+
+    // 1. Tools (MCP) tab layout check
+    const mountedMcp = mountReact(
+      <MemoryRouter initialEntries={['/parts?tab=mcp']}>
+        <PartsPage />
+      </MemoryRouter>,
+      dom.container
+    );
+    const mcpTab = findElements(dom.container, (el) => el.getAttribute?.('data-testid') === 'parts-tab-mcp')[0];
+    expect(mcpTab).toBeDefined();
+    expect(mcpTab.textContent).toContain('Add MCP server');
+    expect(mcpTab.textContent).toContain('Kill MCP server');
+
+    const mcpTable = findElements(mcpTab, (el) => el.getAttribute?.('data-testid') === 'mcp-services-table')[0];
+    expect(mcpTable).toBeDefined();
+    const mcpActionsHeader = findElements(mcpTable, (el) => el.getAttribute?.('data-testid') === 'mcp-actions-header')[0];
+    expect(mcpActionsHeader.getAttribute?.('class')).toContain('sticky');
+    expect(mcpActionsHeader.getAttribute?.('class')).toContain('right-0');
+
+    const mcpActionsCell = findElements(
+      mcpTable,
+      (el) => el.getAttribute?.('data-testid') === 'mcp-actions-cell-github_enterprise_issues_server'
+    )[0];
+    expect(mcpActionsCell).toBeDefined();
+    expect(mcpActionsCell.getAttribute?.('class')).toContain('sticky');
+    expect(mcpActionsCell.getAttribute?.('class')).toContain('right-0');
+    expect(mcpActionsCell.getAttribute?.('class')).toContain('bg-card');
+    expect(findElements(mcpActionsCell, (el) => el.tagName === 'BUTTON').map((b) => (b.textContent ?? '').trim())).toEqual([
+      'Measure it first',
+      'Roll back',
+    ]);
+
+    const mcpCells = findElements(findElements(mcpTable, (el) => el.tagName === 'TR')[1], (el) => el.tagName === 'TD');
+    expect(mcpCells).toHaveLength(6);
+    const mcpTotalMaxPx = mcpCells.reduce((sum, td) => {
+      const cls = td.getAttribute?.('class') ?? '';
+      expect(cls).toContain('whitespace-normal');
+      const m = /max-w-\[(\d+)px\]/.exec(cls);
+      expect(m, 'every MCP table column should cap width so Actions stay visible at 1280px').not.toBeNull();
+      return sum + Number(m![1]);
+    }, 0);
+    expect(mcpTotalMaxPx).toBeLessThanOrEqual(980);
+    mountedMcp.unmount();
+
+    // 2. Skills tab layout check
+    const mountedSkills = mountReact(
+      <MemoryRouter initialEntries={['/parts?tab=skills']}>
+        <PartsPage />
+      </MemoryRouter>,
+      dom.container
+    );
+    const skillsTab = findElements(dom.container, (el) => el.getAttribute?.('data-testid') === 'parts-tab-skills')[0];
+    expect(skillsTab).toBeDefined();
+
+    const skillsTable = findElements(skillsTab, (el) => el.getAttribute?.('data-testid') === 'skills-table')[0];
+    expect(skillsTable).toBeDefined();
+    const skillsActionsHeader = findElements(
+      skillsTable,
+      (el) => el.getAttribute?.('data-testid') === 'skills-actions-header'
+    )[0];
+    expect(skillsActionsHeader.getAttribute?.('class')).toContain('sticky');
+    expect(skillsActionsHeader.getAttribute?.('class')).toContain('right-0');
+
+    const skillsActionsCell = findElements(
+      skillsTable,
+      (el) => el.getAttribute?.('data-testid') === 'skills-actions-cell-databricks_sql_optimizer'
+    )[0];
+    expect(skillsActionsCell).toBeDefined();
+    expect(skillsActionsCell.getAttribute?.('class')).toContain('sticky');
+    expect(skillsActionsCell.getAttribute?.('class')).toContain('right-0');
+    expect(skillsActionsCell.getAttribute?.('class')).toContain('bg-card');
+    expect(
+      findElements(skillsActionsCell, (el) => el.tagName === 'BUTTON').map((b) => (b.textContent ?? '').trim())
+    ).toEqual(['Measure it first', 'Roll back']);
+
+    const skillsCells = findElements(
+      findElements(skillsTable, (el) => el.tagName === 'TR')[1],
+      (el) => el.tagName === 'TD'
+    );
+    expect(skillsCells).toHaveLength(6);
+    const skillsTotalMaxPx = skillsCells.reduce((sum, td) => {
+      const cls = td.getAttribute?.('class') ?? '';
+      expect(cls).toContain('whitespace-normal');
+      const m = /max-w-\[(\d+)px\]/.exec(cls);
+      expect(m, 'every Skills table column should cap width so Actions stay visible at 1280px').not.toBeNull();
+      return sum + Number(m![1]);
+    }, 0);
+    expect(skillsTotalMaxPx).toBeLessThanOrEqual(980);
+    mountedSkills.unmount();
+  });
 });
