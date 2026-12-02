@@ -1016,6 +1016,7 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
         approved: 'chg',
         plan_run: 4242,
         sha256: GOOD_ENVELOPE_SHA,
+        verdict: null,
       });
 
       const insertSql = sqlCalls.find((c) => c.statement.startsWith('INSERT INTO IDENTIFIER(:tbl)'));
@@ -1029,9 +1030,12 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
         tree_release: fixture.change.tree.release,
         tree_inputs: fixture.change.tree.inputs,
         sha: GOOD_ENVELOPE_SHA,
+        verdict_id: '',
         note: 'plan run 4242, approved in the command center',
       });
+      expect(insertSql?.statement).toContain("NULLIF(:verdict_id, '')");
       expect(insertSql?.inUserContext).toBe(true);
+      expect(sqlCalls.some((c) => c.statement.includes(':gates'))).toBe(false);
 
       const countSql = sqlCalls.find((c) => c.statement.startsWith('SELECT count(*) FROM IDENTIFIER(:tbl)'));
       expect(countSql).toBeDefined();
@@ -1042,6 +1046,89 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
         sha: GOOD_ENVELOPE_SHA,
       });
       expect(countSql?.inUserContext).toBe(true);
+    });
+
+    describe('the eval run an approval relied on (verdict_id)', () => {
+      const gateRead = (c: SqlCallRecord) =>
+        c.statement.startsWith('SELECT verdict, variant, CAST(gated_at AS STRING)');
+      const approve = (verdict_id: unknown) =>
+        harness.dispatch({
+          method: 'POST',
+          path: '/api/cc/change-sets/chg/approve',
+          headers: { 'X-CC-Action': 'approve' },
+          contentType: 'application/json',
+          body: { ...validApproveBody, verdict_id },
+        });
+      const inserted = () => sqlCalls.filter((c) => c.statement.startsWith('INSERT INTO IDENTIFIER(:tbl)'));
+
+      it('links a gate run that exists, as the approver, and returns what that run said', async () => {
+        customSqlHandler = (stmt, params) =>
+          stmt.startsWith('SELECT verdict, variant') && params.run === 'job-77'
+            ? { status: { state: 'SUCCEEDED' }, result: { data_array: [['regression', null, '2026-12-01 10:00:00']] } }
+            : undefined;
+        const res = await approve(' job-77 ');
+        expect(res.status).toBe(200);
+        expect((res.body as { verdict: unknown }).verdict).toEqual({
+          run_id: 'job-77',
+          verdict: 'regression',
+          variant: null,
+          gated_at: '2026-12-01 10:00:00',
+        });
+        const read = sqlCalls.find(gateRead);
+        expect(read?.params).toEqual({ gates: 'cap_cat.cap_evals.harbor_gate_results', run: 'job-77' });
+        expect(read?.statement).toContain('QUALIFY row_number() OVER (PARTITION BY run_id ORDER BY gated_at DESC) = 1');
+        expect(read?.inUserContext).toBe(true);
+        expect(inserted()[0]?.params.verdict_id).toBe('job-77');
+      });
+
+      it('refuses an unknown run_id with 400 and inserts nothing', async () => {
+        const res = await approve('job-404');
+        expect(res.status).toBe(400);
+        expect((res.body as { error: string }).error).toBe(
+          'no gate run in cap_cat.cap_evals.harbor_gate_results has run_id job-404'
+        );
+        expect(inserted()).toHaveLength(0);
+      });
+
+      it.each([['job 77'], ["job-77'; DROP"], ['x'.repeat(129)]])(
+        'refuses a malformed id (%s) with 400 before any read',
+        async (bad) => {
+          const res = await approve(bad);
+          expect(res.status).toBe(400);
+          expect((res.body as { error: string }).error).toContain("isn't an eval run's id");
+          expect(sqlCalls.some(gateRead)).toBe(false);
+          expect(inserted()).toHaveLength(0);
+        }
+      );
+
+      it('refuses a gate table it cannot read by the error kind only, never its text', async () => {
+        customSqlHandler = (stmt) => {
+          if (stmt.startsWith('SELECT verdict, variant')) {
+            throw Object.assign(new Error('PERMISSION_DENIED: User does not have SELECT LEAKED-TEXT'), {
+              statusCode: 403,
+            });
+          }
+          return undefined;
+        };
+        const res = await approve('job-77');
+        expect(res.status).toBe(403);
+        expect((res.body as { error: string }).error).toBe(
+          "cap_cat.cap_evals.harbor_gate_results can't be read as you (permission_denied), so the eval run job-77 can't be checked"
+        );
+        expect(JSON.stringify(res.body)).not.toContain('LEAKED-TEXT');
+        expect(inserted()).toHaveLength(0);
+      });
+
+      it.each([[''], ['   '], [undefined]])(
+        'treats a blank id (%j) as none: no read, NULL in the table',
+        async (blank) => {
+          const res = await approve(blank);
+          expect(res.status).toBe(200);
+          expect((res.body as { verdict: unknown }).verdict).toBeNull();
+          expect(sqlCalls.some(gateRead)).toBe(false);
+          expect(inserted()[0]?.params.verdict_id).toBe('');
+        }
+      );
     });
 
     it('returns 502 when read-back verification count is 0', async () => {

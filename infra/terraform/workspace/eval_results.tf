@@ -972,3 +972,13 @@ resource "databricks_grant" "benchmark_examples_approvers" {
   principal  = local.approvers_group
   privileges = ["SELECT"]
 }
+
+# Approvers read the gate rows an approval links (change_approvals_v1.verdict_id: the notebook's approve and the command center's Approve
+# check the run_id exists, as the approver). Skipped when the group is in eval_readers, whose harbor_gate_results_readers grant already
+# gives it SELECT: two grants for one principal on one table would fight (#203).
+resource "databricks_grant" "harbor_gate_results_approvers" {
+  count      = contains(local.kit.eval_readers, local.approvers_group) ? 0 : 1
+  table      = databricks_sql_table.harbor_gate_results.id
+  principal  = local.approvers_group
+  privileges = ["SELECT"]
+}

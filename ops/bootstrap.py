@@ -158,6 +158,10 @@ APPROVALS_PY = "ops/cap_kit_ops/approvals.py"  # the release's own approval chec
 CHANGES_PY = "ops/cap_kit_ops/changes.py"  # the release's own change-set format (PR-10a): upgrade drafts its change with it, never its own copy
 # hold what they accept to apply's rules, read by the same code
 APPROVE_HOURS = 24  # approvals.APPROVAL_HOURS: a plan run is approved only this soon after it ended
+# The eval run an approval may link (change_approvals_v1.verdict_id): a harbor_gate_results run_id (job-<Job run ID>), checked to exist as
+# the approver. The command center's Approve checks it the same way (bundles/admin/app/server/changes.ts).
+GATE_TABLE = "cap_evals.harbor_gate_results"
+VERDICT_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 ACCOUNT_GROUPS = "/api/2.0/account/scim/v2/Groups"
 GROUP_SCHEMA = "urn:ietf:params:scim:schemas:core:2.0:Group"
 PATCH_OP = "urn:ietf:params:scim:api:messages:2.0:PatchOp"
@@ -172,7 +176,7 @@ RECOVERY_MODES = ["check", "prepare", "reopen", "remove", "approve", "apply", "a
 MODES = MAIN_MODES + [m for m in RECOVERY_MODES if m not in MAIN_MODES]
 RECOVERY_NOTEBOOK = "ops/recovery.py"
 MAIN_WIDGETS = ("mode", "release", "catalog", "env", "warehouse", "trace_table", "confirm")  # each one's reason: the notebook's first cell
-RECOVERY_WIDGETS = ("account", "adopt", "change", "plan_run")  # the recovery notebook's, on top of the main notebook's
+RECOVERY_WIDGETS = ("account", "adopt", "change", "plan_run", "verdict")  # the recovery notebook's, on top of the main notebook's
 # An older release's main notebook made these; an import over it keeps its widgets, so its first code cell removes them (developers
 # is now the app's: kit.yaml's model_service_users, by a config change set, with the admin as the first render's default).
 LEGACY_WIDGETS = ("account", "adopt", "developers", "change", "plan_run")
@@ -2433,14 +2437,41 @@ def plan_change(client, me, catalog: str, env: str, change_id: str, change: dict
     return run_id, step_, flags
 
 
+def linked_verdict(client, warehouse: str, catalog: str, verdict: str, sleep) -> dict | None:
+    """The eval run an approval links, by its run_id: the latest gate row of it (a repaired gate task appends a newer one), read as you.
+    Blank links nothing. What the row says is shown, never judged: an approver may rely on any verdict. Refused only when the id isn't
+    one, no gate row has it, or the table can't be read (by the error's class: its text can quote the statement)."""
+    if not verdict:
+        return None
+    if not VERDICT_ID.fullmatch(verdict):
+        raise Stop(f"verdict {verdict[:140]!r} isn't an eval run's id (letters, digits, '_', '.', ':' or '-', at most 128): type the run_id "
+                   "of the gate run you relied on, or leave verdict blank")
+    try:
+        found = run_sql(client, warehouse, "SELECT verdict, variant, CAST(gated_at AS STRING) FROM IDENTIFIER(:gates) WHERE run_id = :run "
+                                           "QUALIFY row_number() OVER (PARTITION BY run_id ORDER BY gated_at DESC) = 1",
+                        {"gates": f"{catalog}.{GATE_TABLE}", "run": verdict}, sleep)
+    except Stop:
+        raise Stop(f"{catalog}.{GATE_TABLE} can't be read as you (the statement didn't succeed), so verdict {verdict} can't be checked: "
+                   "leave verdict blank, or ask whoever manages the approvers group why its SELECT there is missing") from None
+    except (DatabricksError, ValueError) as error:
+        raise Stop(f"{catalog}.{GATE_TABLE} can't be read as you ({type(error).__name__}), so verdict {verdict} can't be checked: leave "
+                   "verdict blank, or ask whoever manages the approvers group why its SELECT there is missing") from None
+    if not found:
+        raise Stop(f"no gate run in {catalog}.{GATE_TABLE} has run_id {verdict}: type one the Evals page or the after-change card names, "
+                   "or leave verdict blank")
+    row = found[0]
+    return {"run_id": verdict, "verdict": row[0], "variant": row[1], "gated_at": row[2]}
+
+
 def approve(client, me, catalog: str, env: str, volumes: Path, change_id: str, typed: str, rows: list, result: dict, now: datetime,
-            clock, sleep) -> None:
+            clock, sleep, verdict: str = "") -> None:
     """approve (PR-2b-3b): a change set's plan, shown, then its approval, as two runs of the notebook, like remove's dry run.
     Without the word: the Job is reset to the change's release (the release typed here), a plan run of the change starts and is
     watched, and its envelope is shown, with what the approver signs: the change's flags, each stage's changes (every delete or
     replace by key), the hash, and what it doesn't cover. Then the word, which names the change, the hash and that run.
     With the word: that run, read again, still holds that envelope, and the approval is inserted as you into the approvals table,
-    where cap-deploy's apply reads its author from the table's history."""
+    where cap-deploy's apply reads its author from the table's history. With verdict too, the approval names the eval run you relied
+    on (verdict_id), checked to exist first."""
     inbox = volumes / catalog / SCHEMA / VOLUME
     gate(rows, result, "approve")
     change = read_change(volumes, catalog, env, change_id)
@@ -2479,16 +2510,20 @@ def approve(client, me, catalog: str, env: str, volumes: Path, change_id: str, t
         if getattr(me, "active", None) is False or not checks.is_direct_user(members, str(me.id)):
             raise Stop(f"you aren't a direct member of {approvers_name(client, env)} (group {group_id}), so cap-deploy's apply wouldn't "
                        "count an approval by you: whoever manages the group adds you as a user, not through another group")
+        linked = linked_verdict(client, warehouse, catalog, verdict, sleep)
+        params["verdict_id"] = linked["run_id"] if linked else ""
         run_sql(client, warehouse, "INSERT INTO IDENTIFIER(:tbl) (change_id, env, base_release, base_inputs, tree_release, tree_inputs, "
-                                   "envelope_sha256, note) VALUES (:change_id, :env, :base_release, :base_inputs, :tree_release, "
-                                   ":tree_inputs, :sha, :note)", params, sleep)
+                                   "envelope_sha256, verdict_id, note) VALUES (:change_id, :env, :base_release, :base_inputs, "
+                                   ":tree_release, :tree_inputs, :sha, NULLIF(:verdict_id, ''), :note)", params, sleep)
         back = run_sql(client, warehouse, "SELECT count(*) FROM IDENTIFIER(:tbl) WHERE change_id = :change_id AND env = :env AND "
                                           "envelope_sha256 = :sha", {k: params[k] for k in ("tbl", "change_id", "env", "sha")}, sleep)
         if not back or int(back[0][0]) < 1:
             raise Stop(f"the approval of {change_id} doesn't read back from {table}")
-        result["approved"] = {"change": change_id, "plan_run": run_id, "sha256": step_["sha256"]}
-        step(rows, "approve", "DONE", f"approved {change_id}'s plan run {run_id} (envelope {step_['sha256'][:12]}) as {me.user_name}; it "
-             f"counts for {APPROVE_HOURS} h", f"Run mode apply with change {change_id} and plan_run {run_id}.")
+        result["approved"] = {"change": change_id, "plan_run": run_id, "sha256": step_["sha256"], "verdict": linked}
+        step(rows, "approve", "DONE", f"approved {change_id}'s plan run {run_id} (envelope {step_['sha256'][:12]}) as {me.user_name}; "
+             + (f"linked eval run {linked['run_id']}: verdict {linked['verdict'] or 'none recorded'}, variant "
+                f"{linked['variant'] or 'as shipped'}, gated {linked['gated_at']}; " if linked else "no eval run linked; ")
+             + f"it counts for {APPROVE_HOURS} h", f"Run mode apply with change {change_id} and plan_run {run_id}.")
         return
     if typed:
         step(rows, "approve", "INFO", "the word in confirm isn't one for this change: a new plan run starts, and gives its own")
@@ -2800,7 +2835,7 @@ def show(rows: list, outline: dict | None = None, judged_from: int = 0) -> None:
 
 
 def make_widgets(dbutils, client, recovery: bool = False) -> None:
-    """Every widget this notebook reads: the main notebook's seven, and the recovery notebook's four more. The widgets cell calls it, so
+    """Every widget this notebook reads: the main notebook's seven, and the recovery notebook's five more. The widgets cell calls it, so
     the bar shows them on the first Run all, and main calls it again, which changes nothing once they exist."""
     dbutils.widgets.dropdown("mode", "check", RECOVERY_MODES if recovery else MAIN_MODES, "Mode")
     dbutils.widgets.text("release", "", "Release anchor (the SHA-256 on the release page)")
@@ -2814,6 +2849,7 @@ def make_widgets(dbutils, client, recovery: bool = False) -> None:
         dbutils.widgets.text("adopt", "", "Adopt these existing SPs or approvers group (application IDs or the group's ID, comma-separated)")
         dbutils.widgets.text("change", "", "Change set id (approve, apply)")
         dbutils.widgets.text("plan_run", "", "The approved plan run (apply)")
+        dbutils.widgets.text("verdict", "", "Eval run this approval relied on (optional; approve)")
 
 
 def check_banner(client, volumes: Path, widgets: dict) -> str:
@@ -2895,7 +2931,7 @@ def main(dbutils, client, volumes: Path = Path("/Volumes"), own_source=lambda: N
                    now or datetime.now(timezone.utc), clock, sleep)
         if mode == "approve":
             approve(client, me, widgets["catalog"], widgets["env"], volumes, widgets["change"], widgets["confirm"], rows, result,
-                    now or datetime.now(timezone.utc), clock, sleep)
+                    now or datetime.now(timezone.utc), clock, sleep, widgets["verdict"])
         if mode == "apply":
             apply(client, me, widgets["catalog"], widgets["env"], volumes, widgets["change"], widgets["plan_run"], rows, result, clock, sleep)
         if mode == "approvals-table":

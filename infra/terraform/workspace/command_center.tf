@@ -116,6 +116,13 @@ resource "databricks_sql_table" "ci_runs" {
     name = "url"
     type = "string"
   }
+  # Last, so the provider adds it in place (ALTER TABLE ... ADD COLUMN ... AFTER url), never with a change to another column in the same
+  # plan, which the provider refuses.
+  column {
+    name    = "change_id"
+    type    = "string"
+    comment = "cap-deploy's apply rows: the change set the run applied (change_approvals_v1.change_id). Null for CI, bootstrap and drift-check rows."
+  }
 
   # The provider creates managed Delta tables with CREATE OR REPLACE, so a replacement would swap the history for an empty table.
   lifecycle {

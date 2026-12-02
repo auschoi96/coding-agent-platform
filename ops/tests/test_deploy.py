@@ -117,18 +117,20 @@ class Permissions:
             {"privilege": "ALL_PRIVILEGES", "inherited_from_type": "CATALOG", "inherited_from_name": "c"}]}]]
         self.schema_reads: list[tuple[str, dict]] = []
         # The Statement API record_ci_runs writes cap_obs.ci_runs through (II-7): each body kept in `statements`, apart from `calls`; the
-        # reply is a dict, or an exception to raise. Never a real table: nothing here reaches a workspace.
+        # reply is a dict, or an exception to raise, or a list of those, one per statement in turn. Never a real table: nothing here
+        # reaches a workspace.
         self.statements: list[dict] = []
-        self.statement_reply: dict | Exception = {"status": {"state": "SUCCEEDED"}}
+        self.statement_reply: dict | Exception | list = {"status": {"state": "SUCCEEDED"}}
 
     def do(self, method, path, query=None, body=None):
         if path.startswith("/api/2.2/jobs/") or path.startswith("/api/2.0/permissions/jobs/"):
             return self.jobs.do(method, path, query, body)
         if method == "POST" and path == "/api/2.0/sql/statements":
             self.statements.append(body)
-            if isinstance(self.statement_reply, Exception):
-                raise self.statement_reply
-            return self.statement_reply
+            reply = self.statement_reply.pop(0) if isinstance(self.statement_reply, list) else self.statement_reply
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
         if method == "GET" and path.startswith("/api/2.1/unity-catalog/tables/") and path.endswith(".cap_obs.change_approvals_v1"):
             from databricks.sdk.errors import NotFound
 
@@ -2496,12 +2498,25 @@ def test_a_bootstrap_writes_one_row_per_stage_in_one_statement_with_each_stages_
                                  "url": f"{HOST}/jobs/{JOB}/runs/{RUN}", "wf": "cap-deploy", "ev": "workflow_dispatch"}
     [body] = client.api_client.statements
     assert body["warehouse_id"] == "wh1" and {x["type"] for x in body["parameters"]} == {"STRING"}
+    assert "change_id" not in body["statement"] and "cid" not in {x["name"] for x in body["parameters"]}  # a bootstrap applies no change
     assert body["statement"].startswith(
         "INSERT INTO IDENTIFIER(:tbl) (recorded_at, workflow, job, run_id, run_attempt, event, ref, commit_sha, conclusion, plan_add, "
         "plan_change, plan_delete, url) SELECT current_timestamp(), :wf, :job0, :run, 1, :ev, :ref, :sha, :con0, ")
     assert body["statement"].count("UNION ALL") == 4 and len(client.api_client.statements) == 1
     [said] = steps(capsys.readouterr().out, "ci_run")
     assert said["ok"] is True and said["written"] is True and said["rows"] == 5 and said["stages"] == STAGE_NAMES
+
+
+def test_the_rows_columns_are_terraforms_with_change_id_last_and_cis_writer_names_the_rest(kit):
+    """cap-deploy's INSERT and .github/actions/record-ci-run's name the same 13 columns, and Terraform's table has them in that order with
+    change_id last: the provider adds a last column in place, and the CI writer, naming its columns, leaves change_id null."""
+    tf = (REPO / "infra/terraform/workspace/command_center.tf").read_text()
+    block = tf.split('resource "databricks_sql_table" "ci_runs"', 1)[1].split("\nresource ", 1)[0]
+    columns = re.findall(r'column \{\s*name\s*=\s*"([a-z_]+)"', block)
+    ours = [c.strip() for c in kit["deploy"].CI_RUNS_COLUMNS.split(",")]
+    assert columns == ours + ["change_id"]
+    action = (REPO / ".github/actions/record-ci-run/action.yml").read_text()
+    assert f"INSERT INTO IDENTIFIER(:tbl) ({kit['deploy'].CI_RUNS_COLUMNS}) SELECT" in action and "change_id" not in action
 
 
 @pytest.mark.parametrize("counts, numbers", [
@@ -2583,6 +2598,7 @@ def test_a_statement_that_ends_failed_names_its_state_only(kit, tools, tmp_path,
     out = capsys.readouterr().out
     [said] = steps(out, "ci_run")
     assert rc == 0 and said["written"] is False and "ended FAILED" in said["warning"] and "LEAKED-STATEMENT-TEXT" not in out
+    assert len(client.api_client.statements) == 1  # a bootstrap names no change_id, so there's nothing to send again without it
 
 
 def test_without_a_kit_warehouse_the_rows_are_skipped_and_the_run_goes_on(kit, tools, tmp_path, capsys):
