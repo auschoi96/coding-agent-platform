@@ -288,6 +288,9 @@ describe('shared/tour-content — plain-language prose lint (zero internal jargo
       expect(step.summary).toContain('Next:');
       expect(step.summary).not.toMatch(/nightly drift check/i);
     }
+    expect(cs.howItWorks.steps[0].summary).toBe(
+      'You propose one or more changes to the kit. The app writes your proposal as files in a draft change set. Next: open the draft and click Plan.'
+    );
     expect(cs.howItWorks.steps[1].summary).toContain('the list of changes (the envelope)');
     expect(cs.howItWorks.steps[2].summary).toContain('Approve envelope <fingerprint>');
     expect(cs.howItWorks.steps[4].summary).toBe(

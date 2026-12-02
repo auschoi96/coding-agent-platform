@@ -102,6 +102,10 @@ describe('shared/admin-recipes catalog & doc-link contract', () => {
     expect(searchAdminRecipes('')).toEqual([]);
     expect(searchAdminRecipes('   !!!   ')).toEqual([]);
     expect(() => getAdminRecipe('nonexistent_topic' as AdminRecipeTopic)).toThrow(/Unknown admin recipe topic/);
+
+    const howRecipe = getAdminRecipe('how_change_sets_work');
+    expect(howRecipe.terminal_steps[0]).toContain('you propose one or more changes to the kit');
+    expect(howRecipe.terminal_steps[0]).not.toContain('you propose one change to the kit');
   });
 
   it('references only real repository paths in terminal_steps', () => {
