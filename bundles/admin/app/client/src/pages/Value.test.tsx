@@ -962,4 +962,92 @@ describe('ValuePage', () => {
       expect(html).not.toMatch(/improved\s+\+/);
     }
   );
+
+  it('Panel (e) scopes trends and deltas to the full gate slot (suite_slug, harness, model, variant, metric_name) and never mixes across slots', () => {
+    queryState.set('value_table_presence', ok([{ table_name: 'harbor_gate_results' }]));
+    queryState.set(
+      'value_work_types',
+      ok([
+        {
+          suite: 'suites/protein-fold.yaml',
+          suite_slug: 'protein-fold',
+          run_id: 'job-slot-a',
+          harness: 'claude-code',
+          model: 'coding_default',
+          variant: 'baseline',
+          verdict: 'safe',
+          pass_at_1: 0.6,
+          baseline_pass_at_1: 0.6,
+          delta: 0,
+          est_list_cost_per_success: null,
+          gated_at: '2026-11-30T10:00:00Z',
+          card_verdict: 'Safe',
+          card_costs_more: 'false',
+          p50_sec: 45,
+          p95_sec: 120,
+          trial_count: 10,
+        },
+        {
+          suite: 'suites/protein-fold.yaml',
+          suite_slug: 'protein-fold',
+          run_id: 'job-slot-b',
+          harness: 'claude-code',
+          model: 'coding_default',
+          variant: 'candidate',
+          verdict: 'improvement',
+          pass_at_1: 0.9,
+          baseline_pass_at_1: 0.6,
+          delta: 0.3,
+          est_list_cost_per_success: null,
+          gated_at: '2026-12-01T10:00:00Z',
+          card_verdict: 'Better',
+          card_costs_more: 'false',
+          p50_sec: 40,
+          p95_sec: 100,
+          trial_count: 10,
+        },
+      ])
+    );
+    queryState.set(
+      'eval_run_metrics',
+      ok([
+        { run_id: 'job-slot-a', metric_name: 'schema_ok', avg_score: 0.6, trial_count: 10 },
+        { run_id: 'job-slot-b', metric_name: 'schema_ok', avg_score: 0.9, trial_count: 10 },
+      ])
+    );
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+
+    expect(html).toContain('60% (n=10)');
+    expect(html).toContain('90% (n=10)');
+    expect(html).toContain('claude-code · coding_default · baseline');
+    expect(html).toContain('claude-code · coding_default · candidate');
+    expect(html).not.toContain('improved');
+    expect(html).not.toContain('+30.0 pp');
+  });
+
+  it('Panel (e) surfaces Query execution failed when harbor_gate_results is present and eval_run_metrics fails', () => {
+    queryState.set('value_table_presence', ok([{ table_name: 'harbor_gate_results' }]));
+    queryState.set('eval_run_metrics', {
+      data: null,
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: 'Query execution failed',
+    });
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+
+    expect(html).toContain('Your metrics');
+    expect(html).toContain('Query execution failed');
+  });
 });

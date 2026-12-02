@@ -291,9 +291,13 @@ export function ValuePage() {
   const failureClustersEffectiveData = presenceReady && !hasSessionReview ? [] : failureClusters.data;
   const benchmarkMetricsLoading = tablePresence.loading || (hasGateResults && benchmarkMetrics.loading);
   const benchmarkMetricsEffectiveError = tablePresence.error || (hasGateResults ? benchmarkMetrics.error : null);
-  const benchmarkMetricsEffectiveData = presenceReady && !hasGateResults ? [] : benchmarkMetrics.data;
+  const benchmarkMetricsEffectiveData = useMemo(
+    () => (presenceReady && !hasGateResults ? [] : benchmarkMetrics.data),
+    [benchmarkMetrics.data, hasGateResults, presenceReady]
+  );
 
   // Panel (e): Named benchmark capability metrics from eval_run_metrics joined with value_work_types on run_id.
+  const workTypeRows = workTypes.data;
   const benchmarkMetricRows = useMemo(() => {
     if (presenceReady && !hasGateResults) return [];
     if (benchmarkMetricsEffectiveData === null) return null;
@@ -307,8 +311,8 @@ export function ValuePage() {
       }
     }
 
-    const workTypeByRunId = new Map<string, NonNullable<typeof workTypes.data>[number]>();
-    for (const wt of workTypes.data ?? []) {
+    const workTypeByRunId = new Map<string, NonNullable<typeof workTypeRows>[number]>();
+    for (const wt of workTypeRows ?? []) {
       if (wt.run_id) workTypeByRunId.set(wt.run_id, wt);
     }
 
@@ -325,8 +329,12 @@ export function ValuePage() {
     const grouped = new Map<
       string,
       {
+        key: string;
         suiteSlug: string;
         suiteName: string;
+        harness: string | null;
+        model: string | null;
+        variant: string | null;
         metricName: string;
         workTypeTags: string[];
         points: MetricRunPoint[];
@@ -337,12 +345,18 @@ export function ValuePage() {
       const wt = workTypeByRunId.get(m.run_id);
       const suiteSlug = wt ? wt.suite_slug || wt.suite || m.run_id : m.run_id;
       const suiteName = wt ? (wt.suite ? wt.suite.replace(/^suites\//, '') : suiteSlug) : m.run_id;
-      const key = `${suiteSlug}::${m.metric_name}`;
+      const key = wt
+        ? `${suiteSlug}::${wt.harness ?? ''}::${wt.model ?? ''}::${wt.variant ?? ''}::${m.metric_name}`
+        : `run::${m.run_id}::${m.metric_name}`;
       let entry = grouped.get(key);
       if (!entry) {
         entry = {
+          key,
           suiteSlug,
           suiteName,
+          harness: wt?.harness ?? null,
+          model: wt?.model ?? null,
+          variant: wt?.variant ?? null,
           metricName: m.metric_name,
           workTypeTags: wt ? (chipsBySlug.get(wt.suite_slug) ?? []) : [],
           points: [],
@@ -372,12 +386,14 @@ export function ValuePage() {
         const v = latest.trustedGate
           ? gateVerdict({ verdict: latest.verdict, card_verdict: latest.card_verdict })
           : null;
-        const canSayImproved =
-          delta !== null && delta > 0 && latest.trustedGate && (v?.rung === 'better' || v?.rung === 'safe');
+        const canSayImproved = delta !== null && delta > 0 && (v?.rung === 'better' || v?.rung === 'safe');
         return {
-          key: `${g.suiteSlug}::${g.metricName}`,
+          key: g.key,
           suiteSlug: g.suiteSlug,
           suiteName: g.suiteName,
+          harness: g.harness,
+          model: g.model,
+          variant: g.variant,
           metricName: g.metricName,
           workTypeTags: g.workTypeTags,
           sparkline: sortedAsc.map((p) => p.avg_score),
@@ -396,7 +412,7 @@ export function ValuePage() {
     presenceReady,
     workTypeChips.data,
     workTypeChips.error,
-    workTypes.data,
+    workTypeRows,
   ]);
 
   return (
@@ -916,6 +932,11 @@ export function ValuePage() {
                           : m.canSayImproved
                             ? `improved ${ppText} (n=${count(m.latest.trial_count)})`
                             : `${ppText} — measured on ${count(m.latest.trial_count)} trials`;
+                      const slotParts = [
+                        m.harness ? escapeInvisibleChars(m.harness) : null,
+                        m.model ? escapeInvisibleChars(shortModel(m.model)) : null,
+                        m.variant ? escapeInvisibleChars(m.variant) : null,
+                      ].filter(Boolean);
                       return (
                         <TableRow key={m.key}>
                           <TableCell className="pl-4 align-top">
@@ -925,6 +946,11 @@ export function ValuePage() {
                           </TableCell>
                           <TableCell className="align-top">
                             <div className="text-xs text-foreground">{escapeInvisibleChars(m.suiteName)}</div>
+                            {slotParts.length > 0 && (
+                              <div className="mt-0.5 font-mono text-[11px] text-muted-foreground">
+                                {slotParts.join(' · ')}
+                              </div>
+                            )}
                             {m.workTypeTags.length > 0 && (
                               <div className="mt-1 flex flex-wrap gap-1">
                                 {m.workTypeTags.map((wt) => (
