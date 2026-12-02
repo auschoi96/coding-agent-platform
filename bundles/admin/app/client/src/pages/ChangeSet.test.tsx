@@ -60,6 +60,8 @@ vi.mock('@/lib/kit', () => ({
   },
 }));
 
+import { CAP_OPEN_ASSISTANT_EVENT } from '@/components/GettingStartedCard';
+import { installTestDom, mountReact } from '@/lib/test-dom';
 import { ChangeSetPage, MAX_FILE_DISPLAY_LINES, detectInvisibleUnicode, renderWithVisibleUnicode } from './ChangeSet';
 
 const SAMPLE_SHA = '11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff';
@@ -758,6 +760,110 @@ describe('ChangeSetPage full applied inputs digest', () => {
           new RegExp(`<a[^>]*href="${escapedHref}"[^>]*>[\\s\\S]*?${escapedLabel}[\\s\\S]*?</a>`)
         );
       }
+    }
+  });
+
+  it('shows "Ask the assistant to explain this" for approvers when assistant is available, dispatches prompt with change id, and hides it for non-approvers or unavailable installs', () => {
+    jsonState.set('/api/cc/change-sets/chg-skill-1?n=0', {
+      data: BASE_DETAIL,
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+    jsonState.set('/api/cc/changes/chg-skill-1/files', {
+      data: {
+        changeId: 'chg-skill-1',
+        totalBytes: 0,
+        truncatedFileList: false,
+        files: [],
+      } satisfies ChangeSetFilesResponse,
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+
+    // Unavailable (403 / error / tableMissing): hidden
+    jsonState.set('/api/cc/assistant/sessions', {
+      data: null,
+      loading: false,
+      error: 'HTTP 403',
+      nextAction: null,
+    });
+    expect(renderPage('chg-skill-1')).not.toContain('ask-assistant-explain-change-set');
+
+    jsonState.set('/api/cc/assistant/sessions', {
+      data: { sessions: [], tableMissing: true },
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+    expect(renderPage('chg-skill-1')).not.toContain('ask-assistant-explain-change-set');
+
+    // Available, but user is not in plan.approvers: hidden
+    jsonState.set('/api/cc/assistant/sessions', {
+      data: { sessions: [], tableMissing: false },
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+    jsonState.set('/api/cc/change-sets/chg-skill-1?n=0', {
+      data: { ...BASE_DETAIL, user: 'viewer@example.invalid' },
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+    expect(renderPage('chg-skill-1')).not.toContain('ask-assistant-explain-change-set');
+
+    // Available + user is an approver: shown and dispatches exact prompt
+    jsonState.set('/api/cc/change-sets/chg-skill-1?n=0', {
+      data: BASE_DETAIL,
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+    const dom = installTestDom();
+    try {
+      const dispatched: Array<string | null> = [];
+      const onOpen = (ev: Event) => {
+        const detail = ev instanceof CustomEvent ? (ev.detail as { prompt?: string } | null) : null;
+        dispatched.push(detail?.prompt ?? null);
+      };
+      dom.windowTarget.addEventListener(CAP_OPEN_ASSISTANT_EVENT, onOpen);
+      const mounted = mountReact(
+        <MemoryRouter initialEntries={['/change-sets/chg-skill-1']}>
+          <Routes>
+            <Route path="/change-sets/:id" element={<ChangeSetPage />} />
+          </Routes>
+        </MemoryRouter>,
+        dom.container
+      );
+      const stack: Array<{
+        childNodes?: unknown[];
+        getAttribute?: (k: string) => string | null;
+        textContent?: string;
+      }> = [dom.container];
+      let askBtn: (typeof stack)[number] | null = null;
+      while (stack.length > 0) {
+        const node = stack.shift()!;
+        if (node.getAttribute?.('data-testid') === 'ask-assistant-explain-change-set') {
+          askBtn = node;
+          break;
+        }
+        for (const c of node.childNodes ?? []) {
+          if (c && typeof c === 'object') stack.push(c as (typeof stack)[number]);
+        }
+      }
+      expect(askBtn).not.toBeNull();
+      expect(askBtn?.textContent).toContain('Ask the assistant to explain this');
+      const propsEntry = Object.entries(askBtn as Record<string, unknown>).find(([k]) => k.startsWith('__reactProps$'));
+      const props = propsEntry?.[1] as { onClick?: () => void } | undefined;
+      expect(typeof props?.onClick).toBe('function');
+      props!.onClick!();
+      expect(dispatched).toEqual(["Explain this change set and what I'm approving: chg-skill-1"]);
+      dom.windowTarget.removeEventListener(CAP_OPEN_ASSISTANT_EVENT, onOpen);
+      mounted.unmount();
+    } finally {
+      dom.cleanup();
     }
   });
 });

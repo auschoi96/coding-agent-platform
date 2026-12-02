@@ -11,19 +11,26 @@ import {
   TableHeader,
   TableRow,
 } from '@databricks/appkit-ui/react';
-import { ChevronDown, Info } from 'lucide-react';
+import { ChevronDown, Info, Sparkles } from 'lucide-react';
+import { CAP_OPEN_ASSISTANT_EVENT } from '@/components/GettingStartedCard';
 import { Failed, Loading, Nothing, PageHeader, Panel, PlainInlineCode, StatusBadge } from '@/components/ui';
+import { useJson } from '@/lib/kit';
 import { useSwrJson } from '@/lib/swr-query';
 import { STATUS, short } from '@/lib/changes';
 import type { ChangeList } from '@/lib/types';
 import { cn } from '@/lib/utils';
 import { PAGE_PLAIN_COPY } from '../../../shared/tour-content';
 
+const EXPLAIN_CHANGE_SETS_PROMPT = 'Explain how a change set works, in plain words';
+
 export function ChangeSetsPage() {
   const { data, loading, error, nextAction, asOf, refreshing } = useSwrJson<ChangeList>(
     '/api/cc/change-sets',
     'cc_change_sets'
   );
+  const assistantProbe = useJson<{ tableMissing?: boolean }>('/api/cc/assistant/sessions');
+  const assistantAvailable =
+    assistantProbe.data !== null && !assistantProbe.error && assistantProbe.data.tableMissing !== true;
   const [guideToggle, setGuideToggle] = useState<boolean | null>(null);
   const changes = data?.changes;
   const guideOpen = guideToggle ?? (changes !== undefined && changes.length === 0);
@@ -45,19 +52,36 @@ export function ChangeSetsPage() {
               <p className="text-xs text-muted-foreground">{how.subtitle}</p>
             </div>
           </div>
-          <button
-            type="button"
-            data-testid="how-change-sets-work-toggle"
-            aria-expanded={guideOpen}
-            onClick={() => setGuideToggle(!guideOpen)}
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-border bg-card px-2.5 py-1 text-xs font-medium text-foreground hover:bg-muted/50"
-          >
-            <span>{guideOpen ? how.hideLabel : how.showLabel}</span>
-            <ChevronDown
-              className={cn('size-3.5 transition-transform', guideOpen && 'rotate-180')}
-              aria-hidden="true"
-            />
-          </button>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {assistantAvailable && (
+              <button
+                type="button"
+                data-testid="ask-assistant-explain-change-sets"
+                onClick={() =>
+                  window.dispatchEvent(
+                    new CustomEvent(CAP_OPEN_ASSISTANT_EVENT, { detail: { prompt: EXPLAIN_CHANGE_SETS_PROMPT } })
+                  )
+                }
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-border bg-card px-2.5 py-1 text-xs font-medium text-foreground hover:bg-muted/50"
+              >
+                <Sparkles className="size-3.5 text-primary" aria-hidden="true" />
+                <span>Ask the assistant to explain this</span>
+              </button>
+            )}
+            <button
+              type="button"
+              data-testid="how-change-sets-work-toggle"
+              aria-expanded={guideOpen}
+              onClick={() => setGuideToggle(!guideOpen)}
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-border bg-card px-2.5 py-1 text-xs font-medium text-foreground hover:bg-muted/50"
+            >
+              <span>{guideOpen ? how.hideLabel : how.showLabel}</span>
+              <ChevronDown
+                className={cn('size-3.5 transition-transform', guideOpen && 'rotate-180')}
+                aria-hidden="true"
+              />
+            </button>
+          </div>
         </div>
         {guideOpen && (
           <CardContent className="px-4 py-3.5">

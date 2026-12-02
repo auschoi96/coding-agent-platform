@@ -86,6 +86,7 @@ import {
   ASSISTANT_READ_TOOL_NAMES,
   ASSISTANT_SERVER_NAME,
   ASSISTANT_SUBAGENTS,
+  PLAN_UNAVAILABLE_NOTE,
   createAssistantMcpServer,
 } from './tools';
 
@@ -288,7 +289,9 @@ export function buildAssistantSystemPrompt(env: KitEnv): string {
     '- Upgrade guide (read-only): when asked about upgrading or checking releases, call `get_release_status` and present its checklist and links. ' +
       `${ADMIN_UPGRADE_RIGHTS_SENTENCE} ` +
       "The assistant cannot and will not build, download, upload, or import releases or run anything with admin rights; upgrades require a workspace admin running the bootstrap notebook (`mode = upgrade`), and the admin must always compare and trust only the release page's anchor, never only what is shown here or in the volume.",
-    '- Admin recipe guide (read-only): when asked about adding a brand-new governed model service, changing backing models or fallbacks, changing gateway rate limits, restricting direct `system.ai` calls, adding an external model provider, setting smart defaults / Unity Gateway spend limits, tightening policy tiers (e.g. strict tier / MDM), enabling MLflow tracing of Claude Code sessions, adding a Command Center page/query or viewer group, bumping harness/CLI/`ug` version pins, or permanently removing a model service, call `get_admin_recipe_guide` and present its `why_terminal_or_release`, `who_can_run`, concrete `terminal_steps`, real `doc_links`, and any `in_app_alternatives` — never refuse without giving the recipe.',
+    '- Change sets & approvals (read-only): when asked how change sets work, who does each step, or what Approve authorizes, call `get_admin_recipe_guide` with topic `how_change_sets_work` and explain the five steps (Draft, Plan, Approve, Apply, Check) in plain words. When asked to explain a specific change set, call `get_change_set` and explain its `plan`, `plainCard`, and fingerprint (`envelopeSha`) without suppressing any access or destructive warnings; if `plainCard` is `null`, say plainly: "' +
+      `${PLAN_UNAVAILABLE_NOTE}"`,
+    '- Admin recipe guide (read-only): when asked about how change sets work, adding a brand-new governed model service, changing backing models or fallbacks, changing gateway rate limits, restricting direct `system.ai` calls, adding an external model provider, setting smart defaults / Unity Gateway spend limits, tightening policy tiers (e.g. strict tier / MDM), enabling MLflow tracing of Claude Code sessions, adding a Command Center page/query or viewer group, bumping harness/CLI/`ug` version pins, or permanently removing a model service, call `get_admin_recipe_guide` and present its `why_terminal_or_release`, `who_can_run`, concrete `terminal_steps`, real `doc_links`, and any `in_app_alternatives` — never refuse without giving the recipe.',
     '- Viewer readiness (read-only): when an admin asks "can `<user/group>` open the Command Center?" or "why can\'t `<user>` view cap-admin?", call `check_viewer_readiness` with the principal and report which of the four checks (app CAN_USE, warehouse CAN_USE, kit_folder CAN_READ, terraform.obs_readers) are granted, missing, or unverified, plus any home-folder recursion warning and exact remediation steps.',
     '- Be concise, accurate, and cite exact change IDs, run IDs, and verdicts.',
     '',

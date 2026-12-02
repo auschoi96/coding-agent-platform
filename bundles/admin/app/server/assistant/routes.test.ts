@@ -2214,7 +2214,7 @@ describe('Assistant cost footer 3-tier resolution (observed SSE model -> UC prim
     expect(badRes.status).toBe(500);
   });
 
-  it('includes check_viewer_readiness guidance in buildAssistantSystemPrompt', () => {
+  it('includes check_viewer_readiness, how_change_sets_work, and plainCard-null honesty rule in buildAssistantSystemPrompt', () => {
     const prompt = buildAssistantSystemPrompt({
       catalog: 'test_cat',
       kitFolder: '/Workspace/Users/admin/kit',
@@ -2223,5 +2223,7 @@ describe('Assistant cost footer 3-tier resolution (observed SSE model -> UC prim
       workspaceUrl: '',
     });
     expect(prompt).toContain('check_viewer_readiness');
+    expect(prompt).toContain('how_change_sets_work');
+    expect(prompt).toContain("I can't see this change set's plan from here, so read the card on this page.");
   });
 });

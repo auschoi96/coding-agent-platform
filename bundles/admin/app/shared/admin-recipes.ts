@@ -8,6 +8,7 @@
 // - Zero placeholder secrets or fake tokens in `terminal_steps`.
 
 export const ADMIN_RECIPE_TOPICS = [
+  'how_change_sets_work',
   'add_governed_model',
   'change_backing_model',
   'change_rate_limits',
@@ -41,6 +42,43 @@ export interface AdminRecipe {
 }
 
 export const ADMIN_RECIPES: readonly AdminRecipe[] = [
+  {
+    topic: 'how_change_sets_work',
+    title: 'How a change set works (Draft, Plan, Approve, Apply, Check)',
+    summary:
+      'Every kit change goes through five steps—Draft, Plan, Approve, Apply, and Check—so an approver reads the exact list of changes (the envelope) and its fingerprint before anything changes in the workspace.',
+    why_terminal_or_release:
+      'Change sets can be drafted from the app, the Assistant, or the upgrade notebook, then planned, approved as yourself, and applied directly on the Change sets page; only release upgrades require the bootstrap notebook to update the deploy job.',
+    who_can_run:
+      'You (direct member of the approvers group) for Approve; cap-ci service account for Plan, Apply, and Check',
+    terminal_steps: [
+      '1. Draft (Who: you, from Parts & access, Benchmarks, Evals, the upgrade notebook, or the Assistant): you propose one change to the kit, and the app writes your proposal as files in a draft change set. Next: open the draft and click Plan.',
+      '2. Plan (Who: cap-ci service account): you click Plan, and cap-ci runs a dry run that changes nothing. It builds the list of changes (the envelope) and its fingerprint. Next: read the list of changes before you click Approve envelope <fingerprint>.',
+      '3. Approve (Who: you, as yourself): you review the list of changes and click Approve envelope <fingerprint>. Approve authorizes ONLY that exact list of changes and its fingerprint; nobody else can sign for you (not the assistant, not an agent, and not another admin), and nothing changes in the workspace until Apply. Next: click Apply.',
+      '4. Apply (Who: cap-ci service account): you click Apply, and cap-ci runs the approved list stage by stage (core, admin, terraform, telemetry, evals), stopping if anything outside your approved list appears. The page may blink when the app restarts at the admin stage. Next: wait for Apply to finish, then Check.',
+      '5. Check (Who: cap-ci re-checks as it goes, and you can confirm): after each stage, cap-ci plans again and records the result. Next: click Plan again any time on a draft (or check the Changes log after apply); 0 changes means the workspace matches your change set.',
+    ],
+    doc_links: [
+      { path: 'docs/start-here.md', heading: 'Changing things later' },
+      { path: 'docs/admin-playbook.md', heading: '6. Rolling out a change: staging, evals, production' },
+    ],
+    in_app_alternatives: [
+      'Open `/change-sets` to read the collapsible "How a change set works" panel or open any change set to inspect its plain-language plan card, files, and "What happens next" guidance.',
+      'Call `list_change_sets` or `get_change_set` to inspect a specific change set, its latest plan card, and its approvals.',
+    ],
+    keywords: [
+      'change set',
+      'change sets',
+      'how a change set works',
+      'what is a change set',
+      'approve authorize',
+      'what does approve',
+      'envelope',
+      'fingerprint',
+      'draft plan approve apply check',
+      'who does each step',
+    ],
+  },
   {
     topic: 'add_governed_model',
     title: 'Add a brand-new governed model service',

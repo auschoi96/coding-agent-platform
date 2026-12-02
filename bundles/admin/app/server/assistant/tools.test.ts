@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { ADMIN_RECIPE_TOPICS } from '../../shared/admin-recipes';
@@ -1855,14 +1856,14 @@ describe('I-10 get_admin_recipe_guide (read-only admin recipe guide)', () => {
       const catalogBody = unwrapUntrusted(catalogRes, 'get_admin_recipe_guide');
       expect(catalogBody.readOnly).toBe(true);
       expect(catalogBody.mode).toBe('catalog');
-      expect(catalogBody.recipes).toHaveLength(11);
+      expect(catalogBody.recipes).toHaveLength(ADMIN_RECIPE_TOPICS.length);
 
       // Explicit topic: 'list' -> full catalog
       const listRes = await callTool(tools, 'get_admin_recipe_guide', { topic: 'list' });
       expect(listRes.isError).toBeUndefined();
       const listBody = unwrapUntrusted(listRes, 'get_admin_recipe_guide');
       expect(listBody.mode).toBe('catalog');
-      expect(listBody.recipes).toHaveLength(11);
+      expect(listBody.recipes).toHaveLength(ADMIN_RECIPE_TOPICS.length);
 
       // Every single topic returns structured JSON with concrete steps and doc links
       for (const topic of ADMIN_RECIPE_TOPICS) {
@@ -1901,7 +1902,7 @@ describe('I-10 get_admin_recipe_guide (read-only admin recipe guide)', () => {
       expect(unknownTopicRes.isError).toBeUndefined();
       const unknownTopicBody = unwrapUntrusted(unknownTopicRes, 'get_admin_recipe_guide');
       expect(unknownTopicBody.mode).toBe('catalog');
-      expect(unknownTopicBody.recipes).toHaveLength(11);
+      expect(unknownTopicBody.recipes).toHaveLength(ADMIN_RECIPE_TOPICS.length);
 
       // Unknown query falls back gracefully to catalog (never refuses)
       const fallbackRes = await callTool(tools, 'get_admin_recipe_guide', { query: 'zzzz_unknown_xyz' });
@@ -1909,7 +1910,7 @@ describe('I-10 get_admin_recipe_guide (read-only admin recipe guide)', () => {
       const fallbackBody = unwrapUntrusted(fallbackRes, 'get_admin_recipe_guide');
       expect(fallbackBody.mode).toBe('catalog');
       expect(fallbackBody.matchedCount).toBe(0);
-      expect(fallbackBody.recipes).toHaveLength(11);
+      expect(fallbackBody.recipes).toHaveLength(ADMIN_RECIPE_TOPICS.length);
 
       expect(noWriteDeps.apiCall).not.toHaveBeenCalled();
       expect(noWriteDeps.runSql).not.toHaveBeenCalled();
@@ -2844,5 +2845,96 @@ describe('Family C Skills Overlay Assistant Tools (read_staged_skill, propose_dr
     expect(ok.isError).toBeUndefined();
     const out = unwrapUntrusted(ok, 'propose_draft_set_skills') as { publishNotice: string };
     expect(out.publishNotice).toBe(SKILL_UC_PUBLISH_NOTICE);
+  });
+
+  it('get_change_set reads the latest cap-deploy plan run via SP into plan + plainCard, and emits explicit planNote when plan is unavailable', async () => {
+    const planFixture = JSON.parse(
+      readFileSync(new URL('../../../../../ops/tests/fixtures/plan-run-cases.json', import.meta.url), 'utf8')
+    ) as {
+      job_id: number;
+      run_id: number;
+      change: { id: string; base: { release: string; inputs: string }; tree: { release: string; inputs: string } };
+      cases: Array<{ run: Record<string, unknown>; output: Record<string, unknown> }>;
+    };
+    const goodCase = planFixture.cases[0];
+    const changeId = planFixture.change.id;
+    const changeDoc = {
+      id: changeId,
+      env: 'prod',
+      base: planFixture.change.base,
+      tree: planFixture.change.tree,
+      note: 'Enable governed model update',
+    };
+
+    const spApiCall = vi.fn((_m: string, reqPath: string, query?: Record<string, string>) => {
+      if (reqPath === '/api/2.2/jobs/list' && query?.name === 'cap-deploy-prod') {
+        return Promise.resolve({
+          jobs: [{ job_id: planFixture.job_id, settings: { tags: { cap_kit: 'bootstrap' } } }],
+        });
+      }
+      if (reqPath === '/api/2.2/jobs/runs/list' && query?.job_id === String(planFixture.job_id)) {
+        return Promise.resolve({ runs: [goodCase.run] });
+      }
+      if (reqPath === '/api/2.2/jobs/runs/get' && query?.run_id === String(planFixture.run_id)) {
+        return Promise.resolve(goodCase.run);
+      }
+      if (reqPath === '/api/2.2/jobs/runs/get-output') {
+        return Promise.resolve(goodCase.output);
+      }
+      return Promise.resolve({});
+    });
+
+    const { deps } = makeDeps({
+      target: 'prod',
+      spApiCall,
+      runSql: vi.fn((stmt: string) => {
+        if (stmt.includes(`/${changeId}/change.json`)) {
+          return Promise.resolve([[JSON.stringify(changeDoc)]]);
+        }
+        if (stmt.includes(`/${changeId}/envelope.json`)) {
+          return Promise.reject(new Error('PATH_NOT_FOUND'));
+        }
+        return Promise.resolve([]);
+      }),
+    });
+
+    const tools = createAssistantTools(deps);
+    const liveRes = unwrapUntrusted(await callTool(tools, 'get_change_set', { changeId }), 'get_change_set') as {
+      plan: { run: number; envelopeSha: string | null } | null;
+      plainCard: { totalChanges: number } | null;
+      planNote?: string;
+    };
+    expect(liveRes.plan).not.toBeNull();
+    expect(liveRes.plan?.run).toBe(planFixture.run_id);
+    expect(liveRes.plan?.envelopeSha).toMatch(/^[0-9a-f]{64}$/);
+    expect(liveRes.plainCard).not.toBeNull();
+    expect(liveRes.planNote).toBeUndefined();
+
+    // When no plan run exists (and no envelope.json), returns plainCard: null + explicit honest planNote
+    const { deps: noPlanDeps } = makeDeps({
+      target: 'prod',
+      spApiCall: vi.fn(() => Promise.resolve({ jobs: [] })),
+      runSql: vi.fn((stmt: string) => {
+        if (stmt.includes(`/${changeId}/change.json`)) {
+          return Promise.resolve([[JSON.stringify(changeDoc)]]);
+        }
+        if (stmt.includes(`/${changeId}/envelope.json`)) {
+          return Promise.reject(new Error('PATH_NOT_FOUND'));
+        }
+        return Promise.resolve([]);
+      }),
+    });
+    const noPlanTools = createAssistantTools(noPlanDeps);
+    const missingRes = unwrapUntrusted(
+      await callTool(noPlanTools, 'get_change_set', { changeId }),
+      'get_change_set'
+    ) as {
+      plan: unknown;
+      plainCard: unknown;
+      planNote?: string;
+    };
+    expect(missingRes.plan).toBeNull();
+    expect(missingRes.plainCard).toBeNull();
+    expect(missingRes.planNote).toBe("I can't see this change set's plan from here, so read the card on this page.");
   });
 });

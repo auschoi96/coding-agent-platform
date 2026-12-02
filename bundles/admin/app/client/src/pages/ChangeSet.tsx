@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Link, useParams } from 'react-router';
 import { Badge, Button } from '@databricks/appkit-ui/react';
-import { ArrowLeft, ChevronDown } from 'lucide-react';
+import { ArrowLeft, ChevronDown, Sparkles } from 'lucide-react';
+import { CAP_OPEN_ASSISTANT_EVENT } from '@/components/GettingStartedCard';
 import {
   ExternalLink,
   Failed,
@@ -262,6 +263,9 @@ export function ChangeSetPage() {
       ? `/api/cc/changes/${encodeURIComponent(id)}/files`
       : `/api/cc/changes/${encodeURIComponent(id)}/files?n=${n}`
   );
+  const assistantProbe = useJson<{ tableMissing?: boolean }>('/api/cc/assistant/sessions');
+  const assistantAvailable =
+    assistantProbe.data !== null && !assistantProbe.error && assistantProbe.data.tableMissing !== true;
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<{ error: string; nextAction: string | null } | null>(null);
   const [run, setRun] = useState<number | null>(null);
@@ -314,6 +318,9 @@ export function ChangeSetPage() {
   const stepInput = { change, plan, approvals, active: data.active, record };
   const steps = changeSetSteps(stepInput);
   const nextStep = changeSetNextStep(stepInput);
+  const canAskAssistant =
+    assistantAvailable && (!plan?.approvers || (data.user !== null && plan.approvers.includes(data.user)));
+  const explainChangePrompt = `Explain this change set and what I'm approving: ${change.id}`;
 
   return (
     <div className="space-y-5">
@@ -353,14 +360,31 @@ export function ChangeSetPage() {
             <PlainInlineCode text={nextStep.text} />
           </span>
         </div>
-        {(nextStep.key === 'applied' || nextStep.key === 'applying') && (
-          <Link
-            to="/changes"
-            className="shrink-0 text-xs font-medium text-primary underline underline-offset-4 hover:text-primary/80"
-          >
-            Changes log
-          </Link>
-        )}
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {(nextStep.key === 'applied' || nextStep.key === 'applying') && (
+            <Link
+              to="/changes"
+              className="shrink-0 text-xs font-medium text-primary underline underline-offset-4 hover:text-primary/80"
+            >
+              Changes log
+            </Link>
+          )}
+          {canAskAssistant && (
+            <button
+              type="button"
+              data-testid="ask-assistant-explain-change-set"
+              onClick={() =>
+                window.dispatchEvent(
+                  new CustomEvent(CAP_OPEN_ASSISTANT_EVENT, { detail: { prompt: explainChangePrompt } })
+                )
+              }
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-border bg-card px-2.5 py-1 text-xs font-medium text-foreground hover:bg-muted/50"
+            >
+              <Sparkles className="size-3.5 text-primary" aria-hidden="true" />
+              <span>Ask the assistant to explain this</span>
+            </button>
+          )}
+        </div>
       </div>
 
       {problem && <Failed error={problem.error} nextAction={problem.nextAction} />}

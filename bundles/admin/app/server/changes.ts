@@ -25,6 +25,7 @@ import {
   stepsOf,
   type ApprovalRow,
   type Bound,
+  type StageCard,
 } from './change-binding';
 import {
   PLAIN_CATALOG_RE,
@@ -721,6 +722,107 @@ function runView(r: Json): RunView {
     state,
     result,
     url: typeof r.run_page_url === 'string' ? r.run_page_url : null,
+  };
+}
+
+export function parseChangeRef(id: string, env: string, body: unknown): (ChangeRef & { note: string }) | null {
+  try {
+    return changeOf(id, JSON.stringify(body), env);
+  } catch {
+    return null;
+  }
+}
+
+export interface ChangePlanSnapshot {
+  run: number;
+  url: string | null;
+  state: string;
+  result: string | null;
+  endedAt: number | null;
+  approveBy: number | null;
+  envelopeSha: string | null;
+  flags: string[];
+  remoteDrift: string[];
+  stages: Record<string, StageCard> | null;
+  envelopeStages: Record<string, string[]> | null;
+  approvers: string[] | null;
+  approversProblem: string | null;
+  problem: string | null;
+}
+
+// Read-only helper sharing the exact SP job-run binding logic used by GET /api/cc/change-sets/:id.
+export async function readLatestPlanForChange(opts: {
+  target: string;
+  change: ChangeRef;
+  spApiCall: (method: 'GET', path: string, query?: Record<string, string>) => Promise<unknown>;
+  nowMs?: number;
+}): Promise<ChangePlanSnapshot | null> {
+  const jobName = `cap-deploy-${opts.target}`;
+  const listed = (await opts.spApiCall('GET', '/api/2.2/jobs/list', { name: jobName })) as Json;
+  const jobs = (Array.isArray(listed?.jobs) ? listed.jobs : []).filter(
+    (j) => isObj(j) && isObj(j.settings) && isObj(j.settings.tags) && j.settings.tags.cap_kit === 'bootstrap'
+  ) as Json[];
+  if (jobs.length !== 1) return null;
+  const jobId = Number(jobs[0].job_id);
+  if (!Number.isFinite(jobId)) return null;
+
+  const firstPage = (await opts.spApiCall('GET', '/api/2.2/jobs/runs/list', {
+    job_id: String(jobId),
+    limit: '25',
+    expand_tasks: 'false',
+  })) as Json;
+  let all = (Array.isArray(firstPage?.runs) ? firstPage.runs : []).filter(isObj);
+  let token = typeof firstPage?.next_page_token === 'string' ? firstPage.next_page_token : null;
+  while (token && all.length < RECENT) {
+    const page = (await opts.spApiCall('GET', '/api/2.2/jobs/runs/list', {
+      job_id: String(jobId),
+      limit: '25',
+      page_token: token,
+    })) as Json;
+    all = all.concat((Array.isArray(page?.runs) ? page.runs : []).filter(isObj));
+    token = typeof page?.next_page_token === 'string' ? page.next_page_token : null;
+  }
+
+  const lastPlan =
+    all.map(runView).find((r) => r.mode === 'plan' && r.change === opts.change.id && !ACTIVE.includes(r.state)) ?? null;
+  if (!lastPlan || lastPlan.result !== 'SUCCESS') return null;
+
+  const run = (await opts.spApiCall('GET', '/api/2.2/jobs/runs/get', { run_id: String(lastPlan.run) })) as Json;
+  const tasks = Array.isArray(run?.tasks) ? run.tasks : [];
+  const task = tasks.length === 1 && isObj(tasks[0]) ? tasks[0].run_id : null;
+  const output =
+    typeof task === 'number'
+      ? await opts.spApiCall('GET', '/api/2.2/jobs/runs/get-output', { run_id: String(task) })
+      : {};
+  const b = bindPlanRun(run, output, jobId, opts.change, lastPlan.run, opts.nowMs ?? Date.now(), false);
+  const steps = b.ok ? b.steps : [];
+  const changeFlags = steps
+    .filter((s) => s.step === 'change')
+    .flatMap((s) => (Array.isArray(s.diff) ? s.diff.map(String) : []));
+  const remoteDrift = Array.from(
+    new Set([
+      ...(b.ok && Array.isArray(b.card.remote_drift) ? b.card.remote_drift : []),
+      ...steps.flatMap((s) =>
+        Array.isArray(s.remote_drift) ? s.remote_drift.filter((x): x is string => typeof x === 'string') : []
+      ),
+      ...changeFlags.filter((line) => line.includes('This undoes a change made outside the kit')),
+    ])
+  );
+  return {
+    run: lastPlan.run,
+    url: lastPlan.url,
+    state: lastPlan.state,
+    result: lastPlan.result,
+    endedAt: b.ok ? b.endedMs : null,
+    approveBy: b.ok ? b.endedMs + b.card.approve_hours * 3600 * 1000 : null,
+    envelopeSha: b.ok ? b.envelope.sha256 : null,
+    flags: changeFlags,
+    remoteDrift,
+    stages: b.ok ? b.card.stages : null,
+    envelopeStages: b.ok ? b.envelope.stages : null,
+    approvers: b.ok ? b.card.approvers : null,
+    approversProblem: b.ok ? b.card.approvers_problem : null,
+    problem: !b.ok ? b.message : null,
   };
 }
 
