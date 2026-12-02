@@ -16,7 +16,9 @@ export type AssistantDraftAction =
   | 'offer_system_ai_model'
   | 'edit_prices'
   | 'edit_eval_suite'
-  | 'draft_skill_version';
+  | 'draft_skill_version'
+  | 'add_model_service'
+  | 'rollback_part';
 
 export const PRICES_UNKNOWN_NOTE = 'Unpriced models remain unknown (never $0).';
 
@@ -115,6 +117,8 @@ export interface PendingDraftProposal {
   caveats?: string[];
   kitYamlHasComments?: boolean;
   gateWeakeningWarnings?: string[];
+  hasInvisibleUnicode?: boolean;
+  requiresFallbackCompatibilityAck?: boolean;
   installedDigest?: string;
   baseRelease?: string;
   expiresAt: string;

@@ -101,18 +101,18 @@ export const TOUR_STOPS: readonly TourStop[] = [
   },
   {
     id: 'models',
-    route: '/models',
+    route: '/parts',
     opensDrawer: false,
     targetSelector: '[data-tour="models"]',
-    title: 'Models & access',
+    title: 'Parts & access',
     whatItShows:
-      'Which model entries each coding agent offers in its picker, the gateway rate limits and fallback models on each model service, who has permission to call them, and 7-day token spend.',
+      'All four governed parts of your coding-agent setup — Models (with live-versus-repo drift checks and a zero-token add-service form), Tools, versioned Skills, and Harnesses & policy — plus who may call each model service and per-part rollback.',
     whyItMatters:
-      'You control both what appears in a developer model picker and which users or groups the gateway actually allows to send requests.',
+      'You control what appears in developer pickers, which users or groups the gateway allows to send requests, whether live workspace routing matches your saved files, and how to roll back a single part safely.',
     oneThingToDo:
-      'Check that your developer group is granted access to the coding model services and confirm the published model list for each harness.',
+      'Check that your developer group is granted access to the coding model services and confirm live routing matches your saved model files.',
     emptyMeans:
-      'This is empty on a new install because usage counters start at zero before any requests are sent; it fills in after you grant model access and developers begin calling models through the gateway.',
+      'This is empty on a new install because usage counters, custom tools, and custom skills start at zero before anything is added or called; it fills in after you grant model access and developers begin calling models through the gateway.',
   },
   {
     id: 'evals',
@@ -344,13 +344,13 @@ export const PAGE_PLAIN_COPY: PagePlainCopyMap = {
       'Settings changes reach a developer machine the next time they run `ug configure`, not automatically on launch.',
   },
   models: {
-    title: 'Models & access',
+    title: 'Parts & access',
     subtitle:
-      'Model pickers published to each coding agent, gateway model services with rate limits and fallbacks, who may call them, and 7-day usage.',
+      'Governed model services with live-versus-repo drift checks, Unity Catalog tools, versioned skills, harness policy, who may call them, and per-part rollback.',
     emptyState:
       'No coding-agent configuration is published yet. Apply your workspace install or pending change set to publish model lists.',
     servicesSubtitle:
-      'Routing, per-user rate limits, fallback models, and which users or groups hold permission to call each gateway model service.',
+      'Live Unity Catalog routing beside saved repository routing, per-user rate limits, fallback models, and who holds permission to call each gateway model service.',
     servicesEmptyState:
       'No gateway model services are visible yet. Check Deployments to confirm the workspace install completed and granted read access to this app.',
     servicesErrorHint:
@@ -670,8 +670,8 @@ export const GETTING_STARTED_ITEMS_META: readonly GettingStartedItemMeta[] = [
     title: 'Model access is set',
     whyItMatters:
       'Grants your developers or engineering groups permission to call the gateway coding models so `ug` works when they sign in.',
-    actionLabel: 'Open Models & access',
-    actionPath: '/models',
+    actionLabel: 'Open Parts & access',
+    actionPath: '/parts',
     actionKind: 'route',
   },
   {

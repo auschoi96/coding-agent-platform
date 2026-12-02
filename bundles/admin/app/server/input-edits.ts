@@ -27,7 +27,41 @@ import {
   type ApiCall,
   type SqlRunner,
 } from './install-record';
+import {
+  DEFAULT_MODEL_RATE_LIMITS_NOTE,
+  KIT_BASE_AND_ADMIN_SERVICES,
+  NEW_MODEL_SERVICE_NAME_RE,
+  ROLLBACK_PART_KINDS,
+  RULE_204_FALLBACK_WARNING,
+  SYSTEM_AI_MODEL_FQN_RE,
+  buildAddModelServiceOperations,
+  validateNewModelServiceInput,
+  type CanonicalAddModelServicePayload,
+  type RollbackPartKind,
+} from '../shared/parts-types';
 import { errorMessage } from './kit';
+
+export {
+  DEFAULT_MODEL_RATE_LIMITS_NOTE,
+  KIT_BASE_AND_ADMIN_SERVICES as OVERLAY_BASE_SERVICES,
+  NEW_MODEL_SERVICE_NAME_RE as OVERLAY_SERVICE_KEY_RE,
+  RULE_204_FALLBACK_WARNING,
+};
+export type AddModelServicePayload = CanonicalAddModelServicePayload;
+
+export interface EvaluatedAddModelService {
+  payload: AddModelServicePayload;
+  editsJson: string;
+  diffLines: InputEditDiffLine[];
+  touchesAccess: boolean;
+  warnings: string[];
+}
+
+export interface RollbackPartPayload {
+  target_digest: string;
+  part_kind: RollbackPartKind;
+  part_name?: string;
+}
 
 // ---- L1a & changes.py parity constants ----
 
@@ -5251,4 +5285,318 @@ export function applyDraftSkillVersionAndDiff(
     touchesAccess: false,
     newCodingAgentConfigDoc: newCfg,
   };
+}
+
+// ---- add_model_service validation & diff (shared pure builder parity with UI form) ----
+
+export function validateAddModelServicePayload(
+  raw: unknown,
+  env?: string,
+  existingServices: ReadonlySet<string> = KIT_BASE_AND_ADMIN_SERVICES
+): {
+  payload: AddModelServicePayload;
+  editsJson: string;
+} {
+  if (env === 'dev') {
+    throw new InputEditError("add_model_service is not allowed for env='dev' (use model_services_dev.yml in repo)");
+  }
+  if (!isPlainObject(raw)) {
+    throw new InputEditError('edits_json for add_model_service must be a JSON object');
+  }
+  const presentKeys = Object.keys(raw).filter((k) => raw[k] !== undefined);
+  const allowed = new Set([
+    'service_name',
+    'primary_model',
+    'fallback_model',
+    'acknowledged_fallback_compatibility',
+    'comment',
+    'add_to_extra_model_services',
+    'add_to_claude_models',
+    'add_to_codex_models',
+    'model_label',
+    // Also accept camelCase when called from UI/tool normalize path:
+    'serviceName',
+    'primaryModel',
+    'fallbackModel',
+    'acknowledgedFallbackCompatibility',
+    'addToExtraModelServices',
+    'addToClaudeModels',
+    'addToCodexModels',
+    'modelLabel',
+  ]);
+  const extra = presentKeys.filter((k) => !allowed.has(k)).sort();
+  if (extra.length > 0) {
+    throw new InputEditError(`edits_json for add_model_service has unknown keys: ${extra.join(', ')}`);
+  }
+  for (const [snake, camel] of [
+    ['add_to_extra_model_services', 'addToExtraModelServices'],
+    ['add_to_claude_models', 'addToClaudeModels'],
+    ['add_to_codex_models', 'addToCodexModels'],
+  ] as const) {
+    const val = raw[snake] !== undefined ? raw[snake] : raw[camel];
+    if (val !== undefined && val !== null && typeof val !== 'boolean') {
+      throw new InputEditError(`edits_json.${snake} must be a boolean`);
+    }
+  }
+
+  const res = validateNewModelServiceInput(raw, existingServices);
+  if (!res.ok) {
+    throw new InputEditError(res.error);
+  }
+  const editsJson = JSON.stringify(res.payload);
+  checkEditsJsonSize(editsJson);
+  return { payload: res.payload, editsJson };
+}
+
+export function parseAddModelServiceJson(
+  editsJson: string,
+  env?: string
+): {
+  payload: AddModelServicePayload;
+  editsJson: string;
+} {
+  checkEditsJsonSize(editsJson);
+  const parsed = parseJsonStrict(editsJson, 'edits_json');
+  return validateAddModelServicePayload(parsed, env);
+}
+
+export function buildAddModelServiceOps(
+  snapshot: Pick<InstalledInputsSnapshot, 'kitDoc' | 'codingAgentConfigDoc'>,
+  rawPayload: unknown,
+  env: string,
+  existingOverlayServices: ReadonlySet<string> = new Set()
+): EvaluatedAddModelService {
+  const { payload } = validateAddModelServicePayload(rawPayload, env, existingOverlayServices);
+
+  const catalog = snapshot.kitDoc.catalog;
+  if (typeof catalog !== 'string' || !catalog.trim()) {
+    throw new InputEditError('installed kit.yaml is missing a valid catalog', 409);
+  }
+
+  const tf = isPlainObject(snapshot.kitDoc.terraform) ? snapshot.kitDoc.terraform : {};
+  const existingExtra = Array.isArray(tf.extra_model_services)
+    ? tf.extra_model_services.filter((x): x is string => typeof x === 'string')
+    : [];
+
+  const existingLabelsRaw = isPlainObject(snapshot.kitDoc.model_labels) ? snapshot.kitDoc.model_labels : {};
+  const existingModelLabels: Record<string, string> = {};
+  for (const [k, v] of Object.entries(existingLabelsRaw)) {
+    if (typeof v === 'string') existingModelLabels[k] = v;
+  }
+
+  let enabledAgents: Array<{ agent: string; modelServices: string[] }> = [];
+  if (payload.add_to_claude_models || payload.add_to_codex_models) {
+    if (!snapshot.codingAgentConfigDoc) {
+      throw new InputEditError('installed inputs missing coding-agent-config.json', 409);
+    }
+    const rawAgents: unknown[] = Array.isArray(snapshot.codingAgentConfigDoc.enabled_agents)
+      ? snapshot.codingAgentConfigDoc.enabled_agents
+      : [];
+    enabledAgents = rawAgents
+      .filter((e): e is Record<string, unknown> => isPlainObject(e) && typeof e.agent === 'string')
+      .map((entry) => {
+        const cfg = isPlainObject(entry.config) ? entry.config : {};
+        const models = isPlainObject(cfg.models) ? cfg.models : {};
+        const modelServices = Array.isArray(models.model_services)
+          ? models.model_services.filter((x): x is string => typeof x === 'string')
+          : [];
+        return { agent: entry.agent as string, modelServices };
+      });
+  }
+
+  try {
+    return buildAddModelServiceOperations({
+      input: payload,
+      env,
+      catalog,
+      existingExtraServices: existingExtra,
+      existingModelLabels,
+      enabledAgents,
+      existingServices: existingOverlayServices,
+    });
+  } catch (e) {
+    throw new InputEditError(errorMessage(e));
+  }
+}
+
+// ---- rollback_part validation & NEW-only system.ai.* parity (matching draft_change.py) ----
+
+export const DIRECT_SYSTEM_AI_MODEL_RE = SYSTEM_AI_MODEL_FQN_RE;
+
+const ROLLBACK_PART_KIND_SET: ReadonlySet<string> = new Set<string>(ROLLBACK_PART_KINDS);
+const SKILL_PART_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const MCP_SERVER_PART_FQN_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$/;
+const ROLLBACK_AGENT_NAME_RE = /^CODING_AGENT_[A-Z0-9_]+$/;
+export function findForbiddenConfigUnicode(value: string): string | null {
+  return findForbiddenUnicodeChar(value);
+}
+
+function extractCfgSystemAiRefKeys(
+  cfgDoc: Record<string, unknown> | null | undefined,
+  onlyAgent?: string,
+  includeSmartDefaults = true
+): Set<string> {
+  const out = new Set<string>();
+  if (!cfgDoc || !isPlainObject(cfgDoc)) return out;
+  const agents = Array.isArray(cfgDoc.enabled_agents) ? cfgDoc.enabled_agents : [];
+  for (const entry of agents) {
+    if (!isPlainObject(entry) || typeof entry.agent !== 'string') continue;
+    const ag = entry.agent;
+    if (onlyAgent && ag !== onlyAgent) continue;
+    const cfg = isPlainObject(entry.config) ? entry.config : {};
+    const modelsSec = isPlainObject(cfg.models) ? cfg.models : {};
+    const msList = Array.isArray(modelsSec.model_services) ? modelsSec.model_services : [];
+    for (const m of msList) {
+      if (typeof m === 'string' && m.startsWith('system.ai.')) {
+        out.add(`agent:${ag}|${m}`);
+      }
+    }
+    const dmMap = isPlainObject(cfg.default_models) ? cfg.default_models : {};
+    for (const v of Object.values(dmMap)) {
+      if (typeof v === 'string' && v.startsWith('system.ai.')) {
+        out.add(`agent:${ag}|${v}`);
+      }
+    }
+  }
+  if (includeSmartDefaults && isPlainObject(cfgDoc.smart_defaults)) {
+    const tiers = Array.isArray(cfgDoc.smart_defaults.tiers) ? cfgDoc.smart_defaults.tiers : [];
+    for (const tier of tiers) {
+      if (isPlainObject(tier) && typeof tier.recommended_model === 'string') {
+        const rm = tier.recommended_model;
+        if (rm.startsWith('system.ai.')) {
+          out.add(`smart_defaults|${rm}`);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+export function collectApprovedRollbackSystemAiRefs(opts: {
+  currentCfg: Record<string, unknown> | null | undefined;
+  targetCfg: Record<string, unknown> | null | undefined;
+  partKind: RollbackPartKind;
+  partName?: string;
+}): ReadonlySet<string> {
+  const allowed = extractCfgSystemAiRefKeys(opts.currentCfg, undefined, true);
+  if (opts.partKind === 'coding_agent_config') {
+    const targetRefs = opts.partName
+      ? extractCfgSystemAiRefKeys(opts.targetCfg, opts.partName, false)
+      : extractCfgSystemAiRefKeys(opts.targetCfg, undefined, true);
+    for (const k of targetRefs) {
+      allowed.add(k);
+    }
+  }
+  return allowed;
+}
+
+function hasRollbackPathMeta(value: string): boolean {
+  return value === '.' || value === '..' || value.includes('..') || value.includes('/') || value.includes('\\');
+}
+
+export function validateRollbackPartPayload(raw: unknown): {
+  payload: RollbackPartPayload;
+  editsJson: string;
+} {
+  if (!isPlainObject(raw)) {
+    throw new InputEditError('edits_json for rollback_part must be a JSON object');
+  }
+  const presentKeys = Object.keys(raw).filter((k) => raw[k] !== undefined);
+  const allowed = new Set(['target_digest', 'part_kind', 'part_name', 'targetDigest', 'partKind', 'partName']);
+  const extra = presentKeys.filter((k) => !allowed.has(k)).sort();
+  if (extra.length > 0) {
+    throw new InputEditError(`edits_json for rollback_part has unknown keys: ${extra.join(', ')}`);
+  }
+
+  const rawDigest = raw.target_digest !== undefined ? raw.target_digest : raw.targetDigest;
+  const rawKind = raw.part_kind !== undefined ? raw.part_kind : raw.partKind;
+  const rawName = raw.part_name !== undefined ? raw.part_name : raw.partName;
+
+  if (typeof rawDigest !== 'string' || !rawDigest.trim()) {
+    throw new InputEditError('target_digest is required for rollback_part');
+  }
+  const targetDigest = rawDigest.trim();
+  if (hasRollbackPathMeta(targetDigest) || !SHA256_RE.test(targetDigest)) {
+    throw new InputEditError(
+      `invalid target_digest ${JSON.stringify(targetDigest)}: expected a 64-character SHA-256 digest`
+    );
+  }
+
+  if (typeof rawKind !== 'string' || !rawKind.trim()) {
+    throw new InputEditError('part_kind is required for rollback_part');
+  }
+  const partKind = rawKind.trim();
+  if (hasRollbackPathMeta(partKind) || !ROLLBACK_PART_KIND_SET.has(partKind)) {
+    throw new InputEditError(
+      `unsupported part_kind ${JSON.stringify(partKind)}: expected one of ${ROLLBACK_PART_KINDS.join(', ')}`
+    );
+  }
+
+  let partName = '';
+  if (rawName !== undefined && rawName !== null) {
+    if (typeof rawName !== 'string') {
+      throw new InputEditError('part_name must be a string when provided');
+    }
+    if (findForbiddenConfigUnicode(rawName) !== null) {
+      throw new InputEditError(
+        `part_name ${JSON.stringify(rawName)} contains forbidden path traversal or control characters`
+      );
+    }
+    partName = rawName.trim();
+  }
+  if (
+    partName &&
+    (hasRollbackPathMeta(partName) || hasControlChars(partName) || findForbiddenConfigUnicode(partName) !== null)
+  ) {
+    throw new InputEditError(
+      `part_name ${JSON.stringify(partName)} contains forbidden path traversal or control characters`
+    );
+  }
+
+  if (partKind === 'model_service') {
+    if (!partName) {
+      throw new InputEditError("part_name is required when part_kind='model_service'");
+    }
+    if (!SERVICE_SHORT_NAME_RE.test(partName)) {
+      throw new InputEditError(`invalid model_service part_name ${JSON.stringify(partName)}`);
+    }
+  } else if (partKind === 'mcp_servers') {
+    if (partName && (!MCP_SERVER_PART_FQN_RE.test(partName) || partName.split('.').length !== 3)) {
+      throw new InputEditError(`invalid mcp_servers part_name ${JSON.stringify(partName)}`);
+    }
+  } else if (partKind === 'skills') {
+    if (partName && !SKILL_PART_NAME_RE.test(partName)) {
+      throw new InputEditError(`invalid skill part_name ${JSON.stringify(partName)}`);
+    }
+  } else if (partKind === 'coding_agent_config') {
+    if (partName && !ROLLBACK_AGENT_NAME_RE.test(partName)) {
+      throw new InputEditError(`invalid coding_agent_config part_name ${JSON.stringify(partName)}`);
+    }
+  } else if (partKind === 'client_pins') {
+    if (partName && partName !== 'all' && partName !== 'policy_tiers') {
+      throw new InputEditError(`invalid client_pins part_name ${JSON.stringify(partName)}`);
+    }
+  } else if (partKind === 'kill_switch') {
+    if (partName && !SERVICE_SHORT_NAME_RE.test(partName)) {
+      throw new InputEditError(`invalid kill_switch part_name ${JSON.stringify(partName)}`);
+    }
+  }
+
+  const payload: RollbackPartPayload = {
+    target_digest: targetDigest,
+    part_kind: partKind as RollbackPartKind,
+    ...(partName ? { part_name: partName } : {}),
+  };
+  const editsJson = JSON.stringify(payload);
+  checkEditsJsonSize(editsJson);
+  return { payload, editsJson };
+}
+
+export function parseRollbackPartJson(editsJson: string): {
+  payload: RollbackPartPayload;
+  editsJson: string;
+} {
+  checkEditsJsonSize(editsJson);
+  const parsed = parseJsonStrict(editsJson, 'edits_json');
+  return validateRollbackPartPayload(parsed);
 }

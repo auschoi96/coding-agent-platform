@@ -36,8 +36,30 @@ import {
   OFFER_SYSTEM_AI_WARNINGS,
   type PendingDraftProposal,
 } from '../../../shared/assistant-types';
+import { formatFallbackCompatibilityAckLabel, segmentVisibleUnicode } from '../../../shared/parts-types';
 
 export type { QuickEditKind };
+
+export function VisibleUnicodeText({ text }: { text: string }) {
+  const segments = segmentVisibleUnicode(text);
+  return (
+    <>
+      {segments.map((seg) =>
+        seg.isInvisible ? (
+          <span
+            key={`inv-${seg.offset}`}
+            data-invisible-unicode={seg.codePointHex}
+            className="mx-0.5 inline-block rounded border border-destructive/60 bg-destructive/15 px-1 py-0 font-mono text-[10px] font-semibold text-destructive no-underline"
+          >
+            {seg.text}
+          </span>
+        ) : (
+          <span key={`plain-${seg.offset}`}>{seg.text}</span>
+        )
+      )}
+    </>
+  );
+}
 
 export interface QuickEditInitialState {
   kind: QuickEditKind;
@@ -134,6 +156,10 @@ function dialogTitleForKind(kind: QuickEditKind): string {
       return 'Kill MCP server';
     case 'set_enabled_skills':
       return 'Edit enabled skills';
+    case 'add_model_service':
+      return 'Add model service';
+    case 'rollback_part':
+      return 'Roll back part to earlier version';
   }
 }
 
@@ -207,14 +233,24 @@ export function QuickEditDraftDialog({
   const [confirmLoading, setConfirmLoading] = useState(false);
   const [error, setError] = useState<{ message: string; nextAction: string | null } | null>(null);
   const [proposal, setProposal] = useState<PendingDraftProposal | null>(initialProposal);
+  const [ackFallbackCompatibility, setAckFallbackCompatibility] = useState(false);
   const [confirmed, setConfirmed] = useState<QuickConfirmResponse | null>(null);
 
   useEffect(() => {
     setConfirmRiskAck(false);
+    setAckFallbackCompatibility(false);
   }, [proposal?.proposalToken]);
 
   useEffect(() => {
-    if (!open || !initial) return;
+    if (!open) return;
+    if (initialProposal) {
+      if (initial) setKind(initial.kind);
+      setProposal(initialProposal);
+      setConfirmed(null);
+      setError(null);
+      return;
+    }
+    if (!initial) return;
     setKind(initial.kind);
     setChangeId(defaultChangeId(initial.kind));
     setNote('');
@@ -386,15 +422,35 @@ export function QuickEditDraftDialog({
   const needsConfirmRiskAck = Boolean(
     proposal && (proposal.requiresRiskAcknowledgement || proposal.action === 'offer_system_ai_model')
   );
+  const fallbackModelForAck =
+    proposal?.action === 'add_model_service' && typeof proposal.params.fallbackModel === 'string'
+      ? proposal.params.fallbackModel.trim()
+      : '';
+  const primaryModelForAck =
+    proposal?.action === 'add_model_service' && typeof proposal.params.primaryModel === 'string'
+      ? proposal.params.primaryModel.trim()
+      : '';
+  const requiresFallbackAck = Boolean(proposal?.requiresFallbackCompatibilityAck) || fallbackModelForAck.length > 0;
+  const fallbackAckLabel = formatFallbackCompatibilityAckLabel(fallbackModelForAck, primaryModelForAck);
   const isSafetyProposal = Boolean(proposal && (proposal.isSafetyControl || needsConfirmRiskAck));
-  const confirmButtonDisabled = confirmLoading || (needsConfirmRiskAck && !confirmRiskAck);
+  const confirmButtonDisabled =
+    confirmLoading ||
+    (needsConfirmRiskAck && !confirmRiskAck) ||
+    (requiresFallbackAck && ackFallbackCompatibility !== true);
 
   const handleConfirm = async () => {
     if (!proposal) return;
     if (needsConfirmRiskAck && confirmRiskAck !== true) return;
+    if (requiresFallbackAck && ackFallbackCompatibility !== true) {
+      setError({ message: fallbackAckLabel, nextAction: null });
+      return;
+    }
     setError(null);
     setConfirmLoading(true);
     try {
+      const confirmOpts: { acknowledgedRisks?: boolean; acknowledgedFallbackCompatibility?: boolean } = {};
+      if (needsConfirmRiskAck) confirmOpts.acknowledgedRisks = true;
+      if (requiresFallbackAck) confirmOpts.acknowledgedFallbackCompatibility = ackFallbackCompatibility === true;
       const res = await fetch('/api/cc/draft/quick-confirm', {
         method: 'POST',
         headers: {
@@ -404,7 +460,7 @@ export function QuickEditDraftDialog({
         body: JSON.stringify(
           buildQuickConfirmPayload(
             proposal.proposalToken,
-            needsConfirmRiskAck ? { acknowledgedRisks: true } : undefined
+            Object.keys(confirmOpts).length > 0 ? confirmOpts : undefined
           )
         ),
       });
@@ -515,8 +571,21 @@ export function QuickEditDraftDialog({
               </Alert>
             )}
 
+            {proposal.hasInvisibleUnicode && (
+              <Alert variant="destructive" className="py-2">
+                <AlertTriangle className="size-4" />
+                <AlertTitle className="text-xs font-semibold">Invisible or private-use Unicode detected</AlertTitle>
+                <AlertDescription className="text-[11px]">
+                  Hidden or private-use code points in this snapshot are rendered visibly in red as{' '}
+                  <code>&lt;U+XXXX&gt;</code> tags below. Inspect every tag before confirming.
+                </AlertDescription>
+              </Alert>
+            )}
+
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/70 bg-muted/25 px-3 py-2">
-              <span className="text-foreground font-medium">{escapeInvisibleChars(proposal.summary)}</span>
+              <span className="text-foreground font-medium">
+                <VisibleUnicodeText text={proposal.summary} />
+              </span>
               <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]">
                 {escapeInvisibleChars(proposal.changeId)}
               </code>
@@ -560,11 +629,11 @@ export function QuickEditDraftDialog({
                           </td>
                           <td className="px-2 py-1.5 align-top font-mono text-[10.5px] break-all">
                             <span className="inline-block rounded bg-destructive/10 px-1 py-0.5 text-destructive line-through decoration-destructive/60">
-                              {formatDiffValue(line.oldValue, 'old')}
+                              <VisibleUnicodeText text={formatDiffValue(line.oldValue, 'old')} />
                             </span>
                             <span className="mx-1 text-muted-foreground">→</span>
                             <span className="inline-block rounded bg-success/15 px-1 py-0.5 text-foreground font-medium">
-                              {formatDiffValue(line.newValue, 'new')}
+                              <VisibleUnicodeText text={formatDiffValue(line.newValue, 'new')} />
                             </span>
                           </td>
                         </tr>
@@ -585,6 +654,18 @@ export function QuickEditDraftDialog({
                 <span>{OFFER_SYSTEM_AI_ACK_LABEL}</span>
               </label>
             )}
+            {requiresFallbackAck && (
+              <label className="flex items-start gap-2 rounded-md border border-warning/60 bg-warning/10 p-2.5 text-[11px] font-medium text-foreground cursor-pointer">
+                <input
+                  type="checkbox"
+                  aria-label="Confirm fallback compatibility acknowledgement"
+                  data-testid="confirm-fallback-compatibility-ack"
+                  checked={ackFallbackCompatibility === true}
+                  onChange={(e) => setAckFallbackCompatibility(e.target.checked === true)}
+                />
+                <span>{fallbackAckLabel}</span>
+              </label>
+            )}
             <SkillProposalDetails proposal={proposal} />
 
             {error && <Failed error={error.message} nextAction={error.nextAction} />}
@@ -597,6 +678,7 @@ export function QuickEditDraftDialog({
                 disabled={confirmLoading}
                 onClick={() => {
                   setConfirmRiskAck(false);
+                  setAckFallbackCompatibility(false);
                   setProposal(null);
                   setError(null);
                 }}

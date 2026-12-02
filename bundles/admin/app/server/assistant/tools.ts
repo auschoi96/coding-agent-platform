@@ -33,6 +33,8 @@ import {
   prepareRemoveMcpServerDraft,
   prepareRestoreModelServiceDraft,
   prepareSetEnabledSkillsDraft,
+  prepareAddModelServiceDraft,
+  prepareRollbackPartDraft,
   prepareSetHarnessModelsDraft,
   prepareSetHarnessSettingsDraft,
   prepareSetHarnessesDraft,
@@ -123,6 +125,8 @@ export const ASSISTANT_DRAFT_TOOL_NAMES = [
   'mcp__cap-kit__propose_draft_edit_eval_suite',
   'mcp__cap-kit__propose_draft_skill_version',
   'mcp__cap-kit__propose_draft_set_skills',
+  'mcp__cap-kit__propose_draft_add_model_service',
+  'mcp__cap-kit__propose_draft_rollback_part',
 ] as const;
 
 export const ASSISTANT_ALL_TOOL_NAMES = [...ASSISTANT_READ_TOOL_NAMES, ...ASSISTANT_DRAFT_TOOL_NAMES] as const;
@@ -193,6 +197,8 @@ export interface ProposeDraftInput {
   caveats?: string[];
   kitYamlHasComments?: boolean;
   gateWeakeningWarnings?: string[];
+  hasInvisibleUnicode?: boolean;
+  requiresFallbackCompatibilityAck?: boolean;
 }
 
 export interface AssistantToolDeps {
@@ -1199,6 +1205,9 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
       suiteName: z.string().min(1).max(64).optional(),
       margin: z.string().optional(),
       note: z.string().max(500).optional(),
+      coversSkills: z.array(z.string().min(1).max(64)).max(50).optional(),
+      coversMcpServers: z.array(z.string().min(1).max(255)).max(50).optional(),
+      coversHarnesses: z.array(z.string().min(1).max(32)).max(50).optional(),
     },
     async (args) => {
       try {
@@ -2001,6 +2010,151 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
     { annotations: draftOnly }
   );
 
+  const proposeDraftAddModelService = tool(
+    'propose_draft_add_model_service',
+    'Propose drafting a change set that adds a new pay-per-token system.ai.* org model service via bundles/core/resources/model_services_<env>.yml (never dev, never overrides base services or cap_assistant) and optionally adds it to terraform.extra_model_services, model_labels, and Claude/Codex model_services. ' +
+      'When fallbackModel is specified, you must verify parameter compatibility (adaptive thinking included) and pass acknowledgedFallbackCompatibility: true; the human operator must also check the acknowledgement checkbox on the confirmation card.',
+    {
+      changeId: z.string().min(1).max(64),
+      serviceName: z.string().min(2).max(63),
+      primaryModel: z.string().min(1).max(128),
+      fallbackModel: z.string().max(128).optional(),
+      acknowledgedFallbackCompatibility: z.boolean().optional(),
+      comment: z.string().max(500).optional(),
+      addToExtraModelServices: z.boolean().optional(),
+      addToClaudeModels: z.boolean().optional(),
+      addToCodexModels: z.boolean().optional(),
+      modelLabel: z.string().max(128).optional(),
+      note: z.string().max(500).optional(),
+    },
+    async (args) => {
+      try {
+        assertCatalog(deps.catalog);
+        const prepared = await prepareAddModelServiceDraft({
+          catalog: deps.catalog,
+          target: deps.target,
+          kitFolder: deps.kitFolder,
+          apiCall: deps.apiCall,
+          runSql: deps.runSql,
+          changeId: args.changeId,
+          payload: {
+            service_name: args.serviceName,
+            primary_model: args.primaryModel,
+            ...(args.fallbackModel !== undefined ? { fallback_model: args.fallbackModel } : {}),
+            ...(args.acknowledgedFallbackCompatibility !== undefined
+              ? { acknowledgedFallbackCompatibility: args.acknowledgedFallbackCompatibility }
+              : {}),
+            ...(args.comment !== undefined ? { comment: args.comment } : {}),
+            ...(args.addToExtraModelServices !== undefined
+              ? { add_to_extra_model_services: args.addToExtraModelServices }
+              : {}),
+            ...(args.addToClaudeModels !== undefined ? { add_to_claude_models: args.addToClaudeModels } : {}),
+            ...(args.addToCodexModels !== undefined ? { add_to_codex_models: args.addToCodexModels } : {}),
+            ...(args.modelLabel !== undefined ? { model_label: args.modelLabel } : {}),
+          },
+          note: args.note,
+        });
+        const requiresFallbackCompatibilityAck = Boolean(prepared.payload.fallback_model);
+        const proposal = await deps.proposeDraft({
+          action: 'add_model_service',
+          displayAction: 'add_model_service',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          params: {
+            changeId: prepared.changeId,
+            serviceName: prepared.payload.service_name,
+            primaryModel: prepared.payload.primary_model,
+            ...(prepared.payload.fallback_model ? { fallbackModel: prepared.payload.fallback_model } : {}),
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+          warnings: prepared.warnings,
+          ...(requiresFallbackCompatibilityAck ? { requiresFallbackCompatibilityAck: true } : {}),
+        });
+        return toolOk(wrap, 'propose_draft_add_model_service', {
+          proposal: {
+            ...proposal,
+            warnings: prepared.warnings,
+            ...(requiresFallbackCompatibilityAck ? { requiresFallbackCompatibilityAck: true } : {}),
+          },
+          warnings: prepared.warnings,
+        });
+      } catch (e) {
+        return toolErr(wrap, 'propose_draft_add_model_service', e);
+      }
+    },
+    { annotations: draftOnly }
+  );
+
+  const proposeDraftRollbackPart = tool(
+    'propose_draft_rollback_part',
+    'Propose drafting a per-part rollback change set restoring a single part (model_service, mcp_servers, skills, coding_agent_config, client_pins, or kill_switch) from an approved historical tree_inputs digest in cap_obs.change_approvals_v1 + immutable cap_ops/inputs/<env>/<digest>/ (requires human click-to-confirm).',
+    {
+      changeId: z.string().min(1).max(64),
+      targetDigest: z.string().regex(/^[0-9a-f]{64}$/),
+      partKind: z.enum(['model_service', 'mcp_servers', 'skills', 'coding_agent_config', 'client_pins', 'kill_switch']),
+      partName: z.string().max(64).optional(),
+      note: z.string().max(500).optional(),
+    },
+    async (args) => {
+      try {
+        assertCatalog(deps.catalog);
+        const prepared = await prepareRollbackPartDraft({
+          catalog: deps.catalog,
+          target: deps.target,
+          kitFolder: deps.kitFolder,
+          apiCall: deps.apiCall,
+          runSql: deps.runSql,
+          changeId: args.changeId,
+          payload: {
+            target_digest: args.targetDigest,
+            part_kind: args.partKind,
+            ...(args.partName !== undefined ? { part_name: args.partName } : {}),
+          },
+          note: args.note,
+        });
+        const proposal = await deps.proposeDraft({
+          action: 'rollback_part',
+          displayAction: 'rollback_part',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          params: {
+            changeId: prepared.changeId,
+            targetDigest: prepared.payload.target_digest,
+            partKind: prepared.payload.part_kind,
+            ...(prepared.payload.part_name ? { partName: prepared.payload.part_name } : {}),
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+          warnings: prepared.warnings,
+          hasInvisibleUnicode: prepared.hasInvisibleUnicode,
+        });
+        return toolOk(wrap, 'propose_draft_rollback_part', {
+          proposal: {
+            ...proposal,
+            warnings: prepared.warnings,
+            hasInvisibleUnicode: prepared.hasInvisibleUnicode,
+          },
+          warnings: prepared.warnings,
+          hasInvisibleUnicode: prepared.hasInvisibleUnicode,
+        });
+      } catch (e) {
+        return toolErr(wrap, 'propose_draft_rollback_part', e);
+      }
+    },
+    { annotations: draftOnly }
+  );
+
   // Unused SHA256_RE check kept referenced if needed for future change validation
   void SHA256_RE;
 
@@ -2545,6 +2699,8 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
     proposeDraftEditEvalSuite,
     proposeDraftSkillVersion,
     proposeDraftSetSkills,
+    proposeDraftAddModelService,
+    proposeDraftRollbackPart,
   ];
 }
 

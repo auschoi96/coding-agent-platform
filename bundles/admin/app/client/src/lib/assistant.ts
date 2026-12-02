@@ -373,7 +373,7 @@ export async function deleteAssistantSession(sessionId: string): Promise<void> {
 
 export async function confirmAssistantDraft(
   proposalToken: string,
-  options?: { acknowledgedRisks?: boolean }
+  options?: { acknowledgedRisks?: boolean; acknowledgedFallbackCompatibility?: boolean }
 ): Promise<ConfirmDraftResponse> {
   const res = await fetch('/api/cc/assistant/confirm-draft', {
     method: 'POST',
@@ -381,6 +381,7 @@ export async function confirmAssistantDraft(
     body: JSON.stringify({
       proposalToken,
       ...(options?.acknowledgedRisks !== undefined ? { acknowledgedRisks: options.acknowledgedRisks } : {}),
+      ...(options?.acknowledgedFallbackCompatibility === true ? { acknowledgedFallbackCompatibility: true } : {}),
     }),
   });
   const raw: unknown = await res.json().catch(() => null);

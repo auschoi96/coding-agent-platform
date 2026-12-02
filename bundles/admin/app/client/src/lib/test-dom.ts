@@ -71,7 +71,21 @@ class MiniElement extends EventTarget implements MiniContainer {
   parentNode: MiniContainer | null = null;
   childNodes: MiniNode[] = [];
   style: Record<string, string> = {};
+  selected = false;
+  defaultSelected = false;
   private attrs = new Map<string, string>();
+
+  get value(): string {
+    return this.attrs.get('value') ?? '';
+  }
+
+  set value(v: string) {
+    this.attrs.set('value', String(v));
+  }
+
+  get options(): MiniElement[] {
+    return this.childNodes.filter((c): c is MiniElement => c instanceof MiniElement && c.tagName === 'OPTION');
+  }
 
   constructor(tag: string, ownerDocument: MiniDocument) {
     super();

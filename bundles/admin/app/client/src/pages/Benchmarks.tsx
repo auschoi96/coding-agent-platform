@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Link } from 'react-router';
+import { Link, useSearchParams } from 'react-router';
 import {
   Alert,
   AlertDescription,
@@ -84,10 +84,10 @@ function getSafeSessionStorage(): Storage | null {
 }
 
 function getInitialResumePlan(): ResumePlan {
-  if (typeof window === 'undefined') {
+  if (typeof window === 'undefined' || !window.location) {
     return { step: 1, resumed: false, action: { kind: 'none' }, banner: null };
   }
-  const persisted = readWizardState(window.location.search, getSafeSessionStorage());
+  const persisted = readWizardState(window.location.search ?? '', getSafeSessionStorage());
   return resolveResumePlan(persisted, []);
 }
 
@@ -167,11 +167,40 @@ function BenchmarkRunWatch({ run, onDone }: { run: number; onDone: (status: Benc
   );
 }
 
+function parsePartDeepLink(raw: string | null | undefined): {
+  raw: string;
+  kind: 'skill' | 'mcp' | 'model';
+  name: string;
+} | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes('..')) return null;
+  const match = /^(skill|mcp|model):([A-Za-z0-9][A-Za-z0-9._-]{0,254})$/.exec(trimmed);
+  if (!match) return null;
+  return {
+    raw: trimmed,
+    kind: match[1] as 'skill' | 'mcp' | 'model',
+    name: match[2],
+  };
+}
+
+function splitCsvInput(raw: string): string[] {
+  return raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
 export function BenchmarksPage() {
   const kit = useKit();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const partDeepLink = useMemo(() => parsePartDeepLink(searchParams.get('part')), [searchParams]);
+
   const [initialPlan] = useState<ResumePlan>(() => getInitialResumePlan());
   const [clusterFilter, setClusterFilter] = useState<{ rule: string | null; harness: string | null }>(() =>
-    typeof window === 'undefined' ? { rule: null, harness: null } : parseClusterFilterParams(window.location.search)
+    typeof window === 'undefined' || !window.location
+      ? { rule: null, harness: null }
+      : parseClusterFilterParams(window.location.search)
   );
   const hasClusterFilter = Boolean(clusterFilter.rule || clusterFilter.harness);
   const [step, setStep] = useState<WizardStep>(initialPlan.step);
@@ -184,12 +213,15 @@ export function BenchmarksPage() {
     const qs = new URLSearchParams({ n: String(refreshTick) });
     if (clusterFilter.rule) qs.set('rule', clusterFilter.rule);
     if (clusterFilter.harness) qs.set('harness', clusterFilter.harness);
+    if (partDeepLink) qs.set('part', partDeepLink.raw);
     return `/api/cc/benchmarks/sessions?${qs.toString()}`;
-  }, [refreshTick, clusterFilter.rule, clusterFilter.harness]);
+  }, [refreshTick, clusterFilter.rule, clusterFilter.harness, partDeepLink]);
   const sessionsRes = useJson<WorkspaceSessionsResponse>(sessionsUrl);
 
   // Step 1 & 2 state: source + label
-  const [sourceMode, setSourceMode] = useState<SourceMode>(() => (hasClusterFilter ? 'workspace' : 'upload'));
+  const [sourceMode, setSourceMode] = useState<SourceMode>(() =>
+    hasClusterFilter || partDeepLink ? 'workspace' : 'upload'
+  );
   const [uploadKind, setUploadKind] = useState<UploadSourceKind>('claude_code');
   const [uploadFile, setUploadFile] = useState<File | null>(null);
   const [fileError, setFileError] = useState<string | null>(null);
@@ -250,6 +282,11 @@ export function BenchmarksPage() {
   const [adoptWorkType, setAdoptWorkType] = useState('coding');
   const [adoptMargin, setAdoptMargin] = useState('0.10');
   const [adoptNote, setAdoptNote] = useState('');
+  const [adoptCoversSkills, setAdoptCoversSkills] = useState(() =>
+    partDeepLink?.kind === 'skill' ? partDeepLink.name : ''
+  );
+  const [adoptCoversMcps, setAdoptCoversMcps] = useState(() => (partDeepLink?.kind === 'mcp' ? partDeepLink.name : ''));
+  const [adoptCoversHarnesses, setAdoptCoversHarnesses] = useState('');
   const [draftBusy, setDraftBusy] = useState(false);
   const [draftError, setDraftError] = useState<{ message: string; nextAction: string | null } | null>(null);
   const [draftRun, setDraftRun] = useState<DraftStartResponse | null>(null);
@@ -297,7 +334,7 @@ export function BenchmarksPage() {
 
   // Persist wizard state to URL search params (primary) and sessionStorage (secondary).
   useEffect(() => {
-    if (typeof window === 'undefined') return;
+    if (typeof window === 'undefined' || !window.location) return;
     const activeExampleId =
       step >= 3
         ? primaryExampleId.trim() || undefined
@@ -312,12 +349,12 @@ export function BenchmarksPage() {
       ...(activeGenId ? { genId: activeGenId } : {}),
       ...(genRun !== null ? { genRunId: String(genRun) } : {}),
     };
-    writeWizardState(nextState, window.history, getSafeSessionStorage(), window.location.href);
+    writeWizardState(nextState, window.history ?? null, getSafeSessionStorage(), window.location.href);
   }, [step, exampleId, primaryExampleId, intakeRun, genRun, genSummary, genMeta]);
 
   const resetWizard = useCallback(() => {
-    if (typeof window !== 'undefined') {
-      clearWizardState(window.history, getSafeSessionStorage(), window.location.href);
+    if (typeof window !== 'undefined' && window.location) {
+      clearWizardState(window.history ?? null, getSafeSessionStorage(), window.location.href);
     }
     setStep(1);
     setSourceMode('upload');
@@ -618,6 +655,9 @@ export function BenchmarksPage() {
     setDraftError(null);
     setDraftRun(null);
     try {
+      const coversSkillsList = splitCsvInput(adoptCoversSkills);
+      const coversMcpsList = splitCsvInput(adoptCoversMcps);
+      const coversHarnessesList = splitCsvInput(adoptCoversHarnesses);
       const r = await fetch('/api/cc/draft/adopt', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-CC-Action': 'draft-adopt' },
@@ -631,6 +671,9 @@ export function BenchmarksPage() {
           workType: adoptWorkType.trim(),
           margin: adoptMargin.trim() || '0.10',
           note: adoptNote.trim(),
+          ...(coversSkillsList.length > 0 ? { coversSkills: coversSkillsList } : {}),
+          ...(coversMcpsList.length > 0 ? { coversMcpServers: coversMcpsList } : {}),
+          ...(coversHarnessesList.length > 0 ? { coversHarnesses: coversHarnessesList } : {}),
         }),
       });
       const raw: unknown = await r.json().catch(() => null);
@@ -921,6 +964,30 @@ export function BenchmarksPage() {
                   </div>
                   <Button size="sm" variant="ghost" onClick={() => setClusterFilter({ rule: null, harness: null })}>
                     Clear filter
+                  </Button>
+                </div>
+              )}
+              {partDeepLink && (
+                <div
+                  data-testid="benchmarks-part-filter-banner"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-primary/50 bg-primary/5 px-3 py-2 text-xs"
+                >
+                  <span>
+                    Pre-filtered workspace sessions using{' '}
+                    <code className="font-mono font-semibold">{partDeepLink.raw}</code>
+                  </span>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-6 px-2 text-[11px]"
+                    onClick={() => {
+                      const next = new URLSearchParams(searchParams);
+                      next.delete('part');
+                      setSearchParams(next, { replace: true });
+                    }}
+                  >
+                    Clear part filter
                   </Button>
                 </div>
               )}
@@ -1575,6 +1642,44 @@ export function BenchmarksPage() {
                   className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm font-mono"
                   value={adoptMargin}
                   onChange={(e) => setAdoptMargin(e.target.value)}
+                />
+              </label>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              <label className="space-y-1 text-xs">
+                <span className="font-medium text-muted-foreground">Covers skills (optional, comma-separated)</span>
+                <input
+                  type="text"
+                  aria-label="Covers skills"
+                  className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm font-mono"
+                  value={adoptCoversSkills}
+                  onChange={(e) => setAdoptCoversSkills(e.target.value)}
+                  placeholder="release-notes, sql-tuning"
+                />
+              </label>
+              <label className="space-y-1 text-xs">
+                <span className="font-medium text-muted-foreground">
+                  Covers MCP servers (optional, comma-separated)
+                </span>
+                <input
+                  type="text"
+                  aria-label="Covers MCP servers"
+                  className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm font-mono"
+                  value={adoptCoversMcps}
+                  onChange={(e) => setAdoptCoversMcps(e.target.value)}
+                  placeholder="system.ai.databricks_docs"
+                />
+              </label>
+              <label className="space-y-1 text-xs">
+                <span className="font-medium text-muted-foreground">Covers harnesses (optional, comma-separated)</span>
+                <input
+                  type="text"
+                  aria-label="Covers harnesses"
+                  className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm font-mono"
+                  value={adoptCoversHarnesses}
+                  onChange={(e) => setAdoptCoversHarnesses(e.target.value)}
+                  placeholder="claude-code, codex"
                 />
               </label>
             </div>

@@ -1,0 +1,949 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { act, type ReactNode } from 'react';
+import { MemoryRouter, Navigate, Route, Routes, useLocation } from 'react-router';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const jsonFixtures = new Map<string, { loading: boolean; error: string | null; data: unknown }>();
+
+vi.mock('@databricks/appkit-ui/react', () => ({
+  Alert: ({ children, ...rest }: { children?: ReactNode; [k: string]: unknown }) => (
+    <div data-testid={typeof rest['data-testid'] === 'string' ? rest['data-testid'] : undefined}>{children}</div>
+  ),
+  AlertDescription: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  AlertTitle: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  Badge: ({ children, ...rest }: { children?: ReactNode; [k: string]: unknown }) => (
+    <span data-testid={typeof rest['data-testid'] === 'string' ? rest['data-testid'] : undefined}>{children}</span>
+  ),
+  Button: ({
+    children,
+    onClick,
+    disabled,
+    asChild,
+    ...rest
+  }: {
+    children?: ReactNode;
+    onClick?: () => void;
+    disabled?: boolean;
+    asChild?: boolean;
+    [k: string]: unknown;
+  }) =>
+    asChild ? (
+      <span>{children}</span>
+    ) : (
+      <button
+        type="button"
+        disabled={Boolean(disabled)}
+        role={typeof rest.role === 'string' ? rest.role : undefined}
+        aria-selected={typeof rest['aria-selected'] === 'boolean' ? rest['aria-selected'] : undefined}
+        aria-label={typeof rest['aria-label'] === 'string' ? rest['aria-label'] : undefined}
+        onClick={onClick}
+      >
+        {children}
+      </button>
+    ),
+  Card: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  CardAction: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  CardContent: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  CardDescription: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  CardFooter: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  CardHeader: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  CardTitle: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  Checkbox: ({ checked, onCheckedChange }: { checked?: boolean; onCheckedChange?: () => void }) => (
+    <input type="checkbox" checked={Boolean(checked)} onChange={() => onCheckedChange?.()} />
+  ),
+  Dialog: ({ open, children }: { open?: boolean; children?: ReactNode }) =>
+    open ? <div role="dialog">{children}</div> : null,
+  DialogContent: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  DialogDescription: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  DialogFooter: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  DialogHeader: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  DialogTitle: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  Empty: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  EmptyDescription: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  EmptyHeader: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  EmptyTitle: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  Input: ({
+    value,
+    onChange,
+    id,
+    placeholder,
+  }: {
+    value?: string;
+    onChange?: (e: unknown) => void;
+    id?: string;
+    placeholder?: string;
+  }) => <input id={id} placeholder={placeholder} value={value ?? ''} onChange={onChange as never} />,
+  Label: ({ children, htmlFor }: { children?: ReactNode; htmlFor?: string }) => (
+    <label htmlFor={htmlFor}>{children}</label>
+  ),
+  Select: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  SelectContent: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  SelectItem: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  SelectTrigger: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  SelectValue: () => <span />,
+  Skeleton: () => <div>Loading…</div>,
+  Table: ({ children }: { children?: ReactNode }) => <table>{children}</table>,
+  TableBody: ({ children }: { children?: ReactNode }) => <tbody>{children}</tbody>,
+  TableCell: ({ children }: { children?: ReactNode }) => <td>{children}</td>,
+  TableHead: ({ children }: { children?: ReactNode }) => <th>{children}</th>,
+  TableHeader: ({ children }: { children?: ReactNode }) => <thead>{children}</thead>,
+  TableRow: ({ children }: { children?: ReactNode }) => <tr>{children}</tr>,
+  Tabs: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  TabsContent: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  TabsList: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  TabsTrigger: ({ children }: { children?: ReactNode }) => <button type="button">{children}</button>,
+  Textarea: ({ value, onChange, id }: { value?: string; onChange?: (e: unknown) => void; id?: string }) => (
+    <textarea id={id} value={value ?? ''} onChange={onChange as never} />
+  ),
+  Tooltip: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  TooltipContent: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  TooltipProvider: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  TooltipTrigger: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+}));
+
+vi.mock('@/lib/kit', () => ({
+  useKit: () => ({
+    catalog: 'cap_cat',
+    kitFolder: '/Workspace/kit',
+    target: 'prod',
+    probeAppId: 'probe-1',
+    workspaceUrl: 'https://workspace.example.invalid',
+    user: 'alice@example.com',
+  }),
+  useCatalogParams: () => ({ catalog: 'cap_cat' }),
+  useJson: (urlPath: string) => {
+    if (jsonFixtures.has(urlPath)) return jsonFixtures.get(urlPath)!;
+    for (const [k, v] of jsonFixtures.entries()) {
+      if (urlPath.startsWith(k)) return v;
+    }
+    return { loading: false, error: null, data: null };
+  },
+}));
+
+vi.mock('@/lib/swr-query', () => ({
+  useSwrAnalyticsQuery: () => ({
+    data: [],
+    loading: false,
+    warming: false,
+    refreshing: false,
+    asOf: null,
+    error: null,
+  }),
+}));
+
+import { VisibleUnicodeText } from '@/components/QuickEditDraftDialog';
+import { installTestDom, mountReact } from '@/lib/test-dom';
+import {
+  CODEX_MCP_SANDBOX_WARNING,
+  CONFIG_ACCESS_SOURCE_LABEL,
+  DRIFT_BADGE_LABEL,
+  RULE_204_FALLBACK_WARNING,
+  UPGRADE_NOT_FINISHED_NOTE,
+  formatFallbackCompatibilityAckLabel,
+  type PartsCoverageResponse,
+  type PartsOverviewResponse,
+} from '../../../shared/parts-types';
+import { BenchmarksPage } from './Benchmarks';
+import { PartsPage } from './Parts';
+
+interface DomLike {
+  nodeType: number;
+  tagName?: string;
+  textContent?: string;
+  childNodes?: DomLike[];
+  getAttribute?: (name: string) => string | null;
+}
+
+function findElements(root: DomLike, pred: (el: DomLike) => boolean): DomLike[] {
+  const out: DomLike[] = [];
+  const walk = (n: DomLike) => {
+    if (n.nodeType === 1 && pred(n)) out.push(n);
+    for (const c of n.childNodes ?? []) walk(c);
+  };
+  walk(root);
+  return out;
+}
+
+function findButton(root: DomLike, textSubstring: string): DomLike {
+  const hit = findElements(
+    root,
+    (el) => el.tagName === 'BUTTON' && (el.textContent ?? '').trim().includes(textSubstring)
+  )[0];
+  if (!hit) throw new Error(`Button containing "${textSubstring}" not found in "${root.textContent}"`);
+  return hit;
+}
+
+function clickEl(el: DomLike): void {
+  const entry = Object.entries(el).find(([k]) => k.startsWith('__reactProps$'));
+  const props = entry ? (entry[1] as { onClick?: (e: unknown) => void; disabled?: boolean }) : undefined;
+  if (!props || props.disabled || typeof props.onClick !== 'function') {
+    throw new Error(`Element <${el.tagName}> ("${el.textContent}") has no enabled onClick`);
+  }
+  act(() => {
+    props.onClick!({ preventDefault: () => {}, stopPropagation: () => {} });
+  });
+}
+
+function changeInputValue(el: DomLike, value: string): void {
+  const entry = Object.entries(el).find(([k]) => k.startsWith('__reactProps$'));
+  const props = entry ? (entry[1] as { onChange?: (e: unknown) => void }) : undefined;
+  if (!props || typeof props.onChange !== 'function') {
+    throw new Error(`Element <${el.tagName}> has no React onChange handler`);
+  }
+  act(() => {
+    props.onChange!({ target: { value } });
+  });
+}
+
+function makeFreshInstallOverview(overrides?: Partial<PartsOverviewResponse>): PartsOverviewResponse {
+  const baseRow = (shortName: string, primary: string, fallback: string) => ({
+    shortName,
+    fqn: `cap_cat.cap_gateway.${shortName}`,
+    isBaseService: true,
+    isAdminOnly: false,
+    killed: false,
+    listedInHarnesses: shortName === 'coding_codex' ? ['CODING_AGENT_CODEX'] : ['CODING_AGENT_CLAUDE_CODE'],
+    live: {
+      name: `cap_cat.cap_gateway.${shortName}`,
+      owner: 'cap-owners',
+      comment: null,
+      destinations: [primary],
+      fallbacks: [fallback],
+      rateLimits: [{ key: 'USER_DEFAULT', principal: null, requests: '60', period: 'MINUTE' }],
+      apiTypes: shortName === 'coding_codex' ? ['codex/v1/responses'] : ['anthropic/v1/messages'],
+      capabilities: [],
+      callers: [{ principal: 'devs-group', privilege: 'EXECUTE', inheritedFrom: null }],
+      error: null,
+    },
+    pricingDestinationModel: primary,
+    repo: {
+      present: true,
+      destinations: [primary],
+      fallbacks: [fallback],
+      sourceFile: 'bundles/core/resources/model_services.yml',
+    },
+    hasDrift: false,
+    driftSummary: null,
+    healthStatus: 'live' as const,
+  });
+
+  return {
+    catalog: 'cap_cat',
+    target: 'prod',
+    workspaceUrl: 'https://workspace.example.invalid',
+    installedDigest: 'b'.repeat(64),
+    baseRelease: 'a'.repeat(64),
+    upgradeNote: null,
+    models: {
+      rows: [
+        baseRow('coding_default', 'system.ai.databricks-claude-sonnet-5-5', 'system.ai.databricks-claude-sonnet-5'),
+        baseRow('coding_fast', 'system.ai.databricks-claude-haiku-5-5', 'system.ai.databricks-claude-sonnet-5'),
+        baseRow('coding_codex', 'system.ai.databricks-gpt-6-1-sol', 'system.ai.databricks-gpt-6-sol'),
+      ],
+      principals: {},
+      foundationModels: [],
+      foundationModelsFallbackReason:
+        'Live system.ai catalog listing is unavailable (403); enter any pay-per-token system.ai.<model> FQN directly.',
+      upgradeNote: null,
+    },
+    mcp: {
+      rows: [],
+      systemAiFallbackReason: null,
+      upgradeNote: null,
+      whoCanUse: {
+        sourceLabel: CONFIG_ACCESS_SOURCE_LABEL,
+        modelServiceUsers: ['devs-group'],
+        probeClientId: 'probe-1',
+        mcpGrantPolicies: [],
+      },
+    },
+    skills: {
+      rows: [],
+      skillsGrantMissing: false,
+      upgradeNote: null,
+      whoCanUse: {
+        sourceLabel: CONFIG_ACCESS_SOURCE_LABEL,
+        stableReaders: ['devs-group', 'probe-1'],
+        betaReaders: ['devs-group', 'probe-1'],
+        probeClientId: 'probe-1',
+      },
+    },
+    harnesses: {
+      defaultAgent: 'CODING_AGENT_CLAUDE_CODE',
+      specVersion: '1',
+      updateTime: '2026-12-01T00:00:00Z',
+      enabledAgents: [
+        {
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          isDefault: true,
+          modelServices: ['cap_cat.cap_gateway.coding_default', 'cap_cat.cap_gateway.coding_fast'],
+          defaultModels: { default_model: 'cap_cat.cap_gateway.coding_default' },
+          smartRoutingEnabled: null,
+          tracingEnabled: true,
+          httpHeaderKeys: [],
+          hasNativeSettings: false,
+        },
+        {
+          agent: 'CODING_AGENT_CODEX',
+          isDefault: false,
+          modelServices: ['cap_cat.cap_gateway.coding_codex'],
+          defaultModels: { model: 'cap_cat.cap_gateway.coding_codex' },
+          smartRoutingEnabled: null,
+          tracingEnabled: null,
+          httpHeaderKeys: [],
+          hasNativeSettings: false,
+        },
+      ],
+      policyTiers: [],
+      clientPins: {
+        claudeCode: '2.1.0',
+        codex: '0.166.0',
+        databricksCli: '0.250.0',
+        ugTag: 'v0.9.0',
+        ugCommit: null,
+      },
+      tracing: {
+        traceTableConfigured: true,
+        rowFilterConfigured: false,
+        traceViewDays: 30,
+      },
+      evalSuite: 'envs/prod/suites/own-work.yaml',
+      allowEvalLaunch: false,
+      regressionJobId: '4401',
+      codexJobId: '4402',
+    },
+    ...overrides,
+  };
+}
+
+const EMPTY_COVERAGE: PartsCoverageResponse = {
+  windowDays: 30,
+  totalTrials30d: 0,
+  skills: {},
+  mcpServers: {},
+  harnesses: {},
+  upgradeNote: null,
+};
+
+describe('PartsPage (/parts) — fresh install, drift badge, zero-token form, Measure modal, rollback <U+XXXX>, and /models redirect', () => {
+  let dom: ReturnType<typeof installTestDom>;
+  let fetchCalls: Array<{ url: string; init?: RequestInit }>;
+
+  beforeEach(() => {
+    jsonFixtures.clear();
+    fetchCalls = [];
+    dom = installTestDom();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        fetchCalls.push({ url, init });
+        if (url.startsWith('/api/cc/benchmarks/cost-preview')) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: () =>
+              Promise.resolve({
+                preview: {
+                  known: false,
+                  estimated_median_usd: null,
+                  estimated_p75_usd: null,
+                  display: 'unknown',
+                  reason: 'no list price in prices.yaml',
+                },
+                previewDigest: 'dig-1',
+              }),
+          });
+        }
+        if (url.startsWith('/api/cc/parts/history')) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: () =>
+              Promise.resolve({
+                partKind: 'model_service',
+                partName: 'coding_default',
+                currentDigest: 'b'.repeat(64),
+                entries: [
+                  {
+                    changeId: 'chg-prev-1',
+                    treeInputs: 'c'.repeat(64),
+                    baseInputs: 'e'.repeat(64),
+                    treeRelease: 'a'.repeat(64),
+                    approvedBy: 'alice@example.com',
+                    approvedAt: '2026-11-30T10:00:00Z',
+                    note: 'Prior release\u200B\uF8FF',
+                    isCurrent: false,
+                    snapshotReadable: true,
+                    differsFromCurrent: true,
+                    partSummary: 'coding_default: system.ai.databricks-claude-sonnet-5-5',
+                    hasInvisibleUnicode: true,
+                  },
+                ],
+                upgradeNote: null,
+              }),
+          });
+        }
+        if (url === '/api/cc/draft/quick-preview') {
+          const rawBody = typeof init?.body === 'string' ? init.body : '{}';
+          const parsedBody = JSON.parse(rawBody) as Record<string, unknown>;
+          const cid = typeof parsedBody.changeId === 'string' ? parsedBody.changeId : 'chg-1';
+          const svc = typeof parsedBody.serviceName === 'string' ? parsedBody.serviceName : 'svc';
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: () =>
+              Promise.resolve({
+                proposalToken: 'tok_signed_1',
+                action: parsedBody.kind === 'rollback_part' ? 'rollback_part' : 'add_model_service',
+                changeId: cid,
+                summary:
+                  parsedBody.kind === 'rollback_part'
+                    ? 'Roll back model_service\u200B\uF8FF'
+                    : `Add org model service '${svc}'`,
+                touchesAccess: true,
+                params: parsedBody,
+                diffLines: [
+                  {
+                    file: 'bundles/core/resources/model_services_prod.yml',
+                    path: 'targets.kit.resources.model_services.coding_default',
+                    op: 'set',
+                    oldValue: 'opus',
+                    newValue: 'sonnet\u200B\uF8FF',
+                    accessImpact: false,
+                  },
+                ],
+                warnings: [RULE_204_FALLBACK_WARNING],
+                hasInvisibleUnicode: parsedBody.kind === 'rollback_part',
+                expiresAt: '2026-12-01T02:00:00Z',
+              }),
+          });
+        }
+        if (url === '/api/cc/draft/quick-confirm') {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: () =>
+              Promise.resolve({
+                runId: 9101,
+                changeId: 'chg-1',
+                url: 'https://example.invalid/#job/1/run/9101',
+                changeUrl: '/change-sets/chg-1',
+              }),
+          });
+        }
+        if (url.startsWith('/api/cc/draft/runs/')) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: () =>
+              Promise.resolve({
+                runId: 9101,
+                lifeCycleState: 'TERMINATED',
+                resultState: 'SUCCESS',
+                stateMessage: '',
+                steps: [],
+              }),
+          });
+        }
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}) });
+      })
+    );
+  });
+
+  afterEach(() => {
+    dom.cleanup();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('fresh install, no data: renders all 4 tabs cleanly (3 base model services, 0 MCPs, 0 skills, 0 approvals, allow_eval_launch=false) and preserves data-tour="models"', () => {
+    jsonFixtures.set('/api/cc/parts', {
+      loading: false,
+      error: null,
+      data: makeFreshInstallOverview(),
+    });
+    jsonFixtures.set('/api/cc/parts/coverage', {
+      loading: false,
+      error: null,
+      data: EMPTY_COVERAGE,
+    });
+
+    const mounted = mountReact(
+      <MemoryRouter initialEntries={['/parts']}>
+        <PartsPage />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    // Preserves M2 data-tour="models" target
+    const tourTargets = findElements(dom.container, (el) => el.getAttribute?.('data-tour') === 'models');
+    expect(tourTargets).toHaveLength(1);
+
+    // Tab 1 — Models: 3 base model services, zero drift badges
+    expect(dom.container.textContent).toContain('coding_default');
+    expect(dom.container.textContent).toContain('coding_fast');
+    expect(dom.container.textContent).toContain('coding_codex');
+    expect(dom.container.textContent).not.toContain(DRIFT_BADGE_LABEL);
+
+    // Tab 2 — Tools (MCP): 0 MCP services empty state + guided setup CTA
+    clickEl(findButton(dom.container, 'Tools (MCP)'));
+    expect(dom.container.textContent).toContain('No MCP services configured yet on this install');
+    expect(dom.container.textContent).toContain('Open guided UC MCP setup');
+
+    // Tab 3 — Skills: 0 custom skills empty state
+    clickEl(findButton(dom.container, 'Skills'));
+    expect(dom.container.textContent).toContain('No custom skills published yet on this install');
+
+    // Tab 4 — Harnesses & policy: Claude Code, Codex, client pins, standard tier, Disabled (allow_eval_launch=false)
+    clickEl(findButton(dom.container, 'Harnesses & policy'));
+    expect(dom.container.textContent).toContain('2.1.0');
+    expect(dom.container.textContent).toContain('0.166.0');
+    expect(dom.container.textContent).toContain('standard (default)');
+    expect(dom.container.textContent).toContain('Disabled (allow_eval_launch=false)');
+
+    mounted.unmount();
+  });
+
+  it('shows "Not available until the upgrade finishes" on Skills tab when cap_skills_* SP grants are missing (M17 Risk #1)', () => {
+    const overview = makeFreshInstallOverview({
+      skills: {
+        rows: [],
+        skillsGrantMissing: true,
+        upgradeNote: UPGRADE_NOT_FINISHED_NOTE,
+      },
+    });
+    jsonFixtures.set('/api/cc/parts', { loading: false, error: null, data: overview });
+    jsonFixtures.set('/api/cc/parts/coverage', { loading: false, error: null, data: EMPTY_COVERAGE });
+
+    const mounted = mountReact(
+      <MemoryRouter initialEntries={['/parts?tab=skills']}>
+        <PartsPage />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    expect(dom.container.textContent).toContain(UPGRADE_NOT_FINISHED_NOTE);
+    mounted.unmount();
+  });
+
+  it('displays explicit "Drift (live differs from repo)" badge on coding_default Opus-vs-Sonnet drift and queries cost preview with LIVE Opus destination', async () => {
+    const overview = makeFreshInstallOverview();
+    overview.models.rows[0] = {
+      ...overview.models.rows[0],
+      live: {
+        ...overview.models.rows[0].live!,
+        destinations: ['system.ai.databricks-claude-opus-4-6'],
+      },
+      pricingDestinationModel: 'system.ai.databricks-claude-opus-4-6',
+      hasDrift: true,
+      driftSummary:
+        'live primary [system.ai.databricks-claude-opus-4-6] != repo [system.ai.databricks-claude-sonnet-5-5]',
+    };
+    jsonFixtures.set('/api/cc/parts', { loading: false, error: null, data: overview });
+    jsonFixtures.set('/api/cc/parts/coverage', { loading: false, error: null, data: EMPTY_COVERAGE });
+
+    const mounted = mountReact(
+      <MemoryRouter initialEntries={['/parts']}>
+        <PartsPage />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    expect(dom.container.textContent).toContain(DRIFT_BADGE_LABEL);
+    expect(dom.container.textContent).toContain('system.ai.databricks-claude-opus-4-6');
+
+    // Click "Measure it first" on coding_default -> cost-preview MUST query LIVE Opus, never repo Sonnet!
+    await act(async () => {
+      clickEl(findButton(dom.container, 'Measure it first'));
+      await Promise.resolve();
+    });
+
+    const costUrls = fetchCalls
+      .filter((c) => c.url.startsWith('/api/cc/benchmarks/cost-preview'))
+      .map((c) => decodeURIComponent(c.url));
+    expect(costUrls.length).toBeGreaterThan(0);
+    expect(costUrls.every((u) => u.includes('system.ai.databricks-claude-opus-4-6'))).toBe(true);
+    expect(costUrls.some((u) => u.includes('claude-sonnet-5-5'))).toBe(false);
+
+    // Since allowEvalLaunch is false on fresh install, guardrail refusal + 1-click CLI fallback is shown AND Propose button is disabled (T7!):
+    expect(dom.container.textContent).toContain('allow_eval_launch is "false"');
+    expect(dom.container.textContent).toContain('databricks jobs run-now --json');
+    const proposeBtn = findButton(dom.container, 'Propose 2-arm evaluation');
+    const proposeProps = Object.entries(proposeBtn).find(([k]) => k.startsWith('__reactProps$'))?.[1] as
+      | { disabled?: boolean }
+      | undefined;
+    expect(proposeProps?.disabled).toBe(true);
+
+    mounted.unmount();
+  });
+
+  it('renders Zero-Token "Add model service" form with typed FQN fallback, Rule #204 explicit acknowledgement checkbox disabling submit & confirm until checked, and opens signed confirm card', async () => {
+    jsonFixtures.set('/api/cc/parts', { loading: false, error: null, data: makeFreshInstallOverview() });
+    jsonFixtures.set('/api/cc/parts/coverage', { loading: false, error: null, data: EMPTY_COVERAGE });
+
+    const mounted = mountReact(
+      <MemoryRouter initialEntries={['/parts']}>
+        <PartsPage />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    // Expand form
+    clickEl(findButton(dom.container, 'Add model service'));
+    expect(dom.container.textContent).toContain(RULE_204_FALLBACK_WARNING);
+    expect(dom.container.textContent).toContain('Typed FQN mode active');
+
+    const svcInput = findElements(
+      dom.container,
+      (el) => el.tagName === 'INPUT' && el.getAttribute?.('aria-label') === 'New model service name'
+    )[0];
+    const primaryInput = findElements(
+      dom.container,
+      (el) => el.tagName === 'INPUT' && el.getAttribute?.('aria-label') === 'Primary model FQN'
+    )[0];
+    const fallbackInput = findElements(
+      dom.container,
+      (el) => el.tagName === 'INPUT' && el.getAttribute?.('aria-label') === 'Fallback model FQN'
+    )[0];
+
+    // Refuses reserved cap_assistant
+    changeInputValue(svcInput, 'cap_assistant');
+    expect(dom.container.textContent).toContain('cap_assistant is reserved');
+
+    // Enter valid new candidate service + primary + fallback -> submit MUST be disabled until explicit Rule #204 checkbox is checked!
+    changeInputValue(svcInput, 'coding_sonnet_next');
+    changeInputValue(primaryInput, 'system.ai.databricks-claude-sonnet-5-5');
+    changeInputValue(fallbackInput, 'system.ai.databricks-claude-sonnet-5');
+
+    const expectedAckText = formatFallbackCompatibilityAckLabel(
+      'system.ai.databricks-claude-sonnet-5',
+      'system.ai.databricks-claude-sonnet-5-5'
+    );
+    expect(dom.container.textContent).toContain(expectedAckText);
+
+    const isBtnDisabled = (btn: DomLike) =>
+      Boolean(
+        (Object.entries(btn).find(([k]) => k.startsWith('__reactProps$'))?.[1] as { disabled?: boolean } | undefined)
+          ?.disabled
+      );
+
+    expect(isBtnDisabled(findButton(dom.container, 'Preview & open confirm card'))).toBe(true);
+
+    // Check the Rule #204 fallback compatibility checkbox in the form:
+    const formAckCheckbox = findElements(
+      dom.container,
+      (el) => el.tagName === 'INPUT' && el.getAttribute?.('aria-label') === 'Fallback compatibility acknowledgement'
+    )[0];
+    expect(formAckCheckbox).toBeDefined();
+    act(() => {
+      const cbProps = Object.entries(formAckCheckbox).find(([k]) => k.startsWith('__reactProps$'))?.[1] as {
+        onChange?: (e: unknown) => void;
+      };
+      cbProps.onChange!({ target: { checked: true } });
+    });
+    expect(isBtnDisabled(findButton(dom.container, 'Preview & open confirm card'))).toBe(false);
+
+    await act(async () => {
+      clickEl(findButton(dom.container, 'Preview & open confirm card'));
+      await Promise.resolve();
+    });
+
+    const previewCall = fetchCalls.find((c) => c.url === '/api/cc/draft/quick-preview');
+    expect(previewCall).toBeDefined();
+    const previewBody = typeof previewCall!.init?.body === 'string' ? previewCall!.init.body : '{}';
+    expect(JSON.parse(previewBody)).toMatchObject({
+      kind: 'add_model_service',
+      serviceName: 'coding_sonnet_next',
+      primaryModel: 'system.ai.databricks-claude-sonnet-5-5',
+      fallbackModel: 'system.ai.databricks-claude-sonnet-5',
+      acknowledgedFallbackCompatibility: true,
+      addToExtraModelServices: true,
+      addToClaudeModels: true,
+      addToCodexModels: false,
+    });
+    expect(dom.container.textContent).toContain('Confirm & Draft');
+
+    // Confirm & Draft button starts disabled until the confirmation card's fallback compatibility checkbox is checked!
+    expect(isBtnDisabled(findButton(dom.container, 'Confirm & Draft'))).toBe(true);
+    const confirmAckCheckbox = findElements(
+      dom.container,
+      (el) =>
+        el.tagName === 'INPUT' && el.getAttribute?.('aria-label') === 'Confirm fallback compatibility acknowledgement'
+    )[0];
+    expect(confirmAckCheckbox).toBeDefined();
+    act(() => {
+      const cbProps = Object.entries(confirmAckCheckbox).find(([k]) => k.startsWith('__reactProps$'))?.[1] as {
+        onChange?: (e: unknown) => void;
+      };
+      cbProps.onChange!({ target: { checked: true } });
+    });
+    expect(isBtnDisabled(findButton(dom.container, 'Confirm & Draft'))).toBe(false);
+
+    await act(async () => {
+      clickEl(findButton(dom.container, 'Confirm & Draft'));
+      await Promise.resolve();
+    });
+    const confirmCall = fetchCalls.find((c) => c.url === '/api/cc/draft/quick-confirm');
+    expect(confirmCall).toBeDefined();
+    expect(JSON.parse(typeof confirmCall!.init?.body === 'string' ? confirmCall!.init.body : '{}')).toEqual({
+      proposalToken: 'tok_signed_1',
+      acknowledgedFallbackCompatibility: true,
+    });
+
+    mounted.unmount();
+  });
+
+  it('shows Codex MCP Sandbox warning in MeasureCandidateModal and renders red <U+XXXX> tags on rollback confirm card', async () => {
+    const overview = makeFreshInstallOverview({
+      mcp: {
+        rows: [
+          {
+            fqn: 'system.ai.databricks_docs',
+            shortName: 'databricks_docs',
+            status: 'live',
+            owner: 'system',
+            updateTime: null,
+            sourceConnection: null,
+            includeToolSelectors: [],
+            isSystemAi: true,
+            isExternalConnector: false,
+            mdmNote: null,
+          },
+        ],
+        systemAiFallbackReason: null,
+        upgradeNote: null,
+      },
+    });
+    jsonFixtures.set('/api/cc/parts', { loading: false, error: null, data: overview });
+    jsonFixtures.set('/api/cc/parts/coverage', { loading: false, error: null, data: EMPTY_COVERAGE });
+
+    const mounted = mountReact(
+      <MemoryRouter initialEntries={['/parts?tab=mcp']}>
+        <PartsPage />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    // 0 custom tasks cover databricks_docs -> Measure modal shows /benchmarks?part=mcp:databricks_docs link + Codex MCP warning
+    await act(async () => {
+      clickEl(findButton(dom.container, 'Measure it first'));
+      await Promise.resolve();
+    });
+    expect(dom.container.textContent).toContain('0 custom tasks declare coverage');
+    expect(dom.container.textContent).toContain('/benchmarks?part=mcp%3Adatabricks_docs');
+
+    const harnessSelect = findElements(
+      dom.container,
+      (el) => el.tagName === 'SELECT' && el.getAttribute?.('aria-label') === 'Evaluation Job harness'
+    )[0];
+    changeInputValue(harnessSelect, 'cap_harbor_codex');
+    expect(dom.container.textContent).toContain(CODEX_MCP_SANDBOX_WARNING);
+
+    clickEl(findButton(dom.container, 'Close'));
+
+    // Switch to Models tab and open RollbackPartDialog -> preview rollback with invisible Unicode -> renders <U+200B> & <U+F8FF>
+    clickEl(findButton(dom.container, 'Models'));
+    await act(async () => {
+      clickEl(findButton(dom.container, 'Roll back to earlier version'));
+      await Promise.resolve();
+    });
+    expect(dom.container.textContent).toContain('<U+200B>');
+    expect(dom.container.textContent).toContain('<U+F8FF>');
+
+    await act(async () => {
+      clickEl(findButton(dom.container, 'Preview rollback diff'));
+      await Promise.resolve();
+    });
+    const unicodeBadges = findElements(dom.container, (el) => Boolean(el.getAttribute?.('data-invisible-unicode')));
+    expect(unicodeBadges.length).toBeGreaterThanOrEqual(2);
+    expect(dom.container.textContent).toContain('Confirm & Draft Rollback');
+    expect(dom.container.textContent).toContain(
+      "Routing (primary/fallback) isn't rolled back; to change it, edit the service."
+    );
+
+    mounted.unmount();
+  });
+
+  it('redirects /models cleanly to /parts?tab=models (pinned against App.tsx) and pre-filters Benchmarks Step 1 sessions on ?part=skill:release-notes', () => {
+    const appSrc = fs.readFileSync(path.resolve(__dirname, '../App.tsx'), 'utf8');
+    const navMatch = /\{\s*path:\s*'\/models'\s*,\s*element:\s*<Navigate\s+to="([^"]+)"(\s+replace)?\s*\/>\s*\}/.exec(
+      appSrc
+    );
+    expect(navMatch, 'expected /models Navigate route in App.tsx').not.toBeNull();
+    expect(navMatch![1]).toBe('/parts?tab=models');
+    expect(Boolean(navMatch![2])).toBe(true);
+
+    jsonFixtures.set('/api/cc/parts', { loading: false, error: null, data: makeFreshInstallOverview() });
+    jsonFixtures.set('/api/cc/parts/coverage', { loading: false, error: null, data: EMPTY_COVERAGE });
+    jsonFixtures.set('/api/cc/benchmarks/examples', {
+      loading: false,
+      error: null,
+      data: { user: 'alice@example.com', examples: [], runs: [], problem: null },
+    });
+    jsonFixtures.set('/api/cc/benchmarks/sessions?n=0&part=skill%3Arelease-notes', {
+      loading: false,
+      error: null,
+      data: {
+        sessions: [
+          {
+            sourceKind: 'agent_turns',
+            sessionId: 'sess-skill-rn-1',
+            codingAgent: 'claude_code',
+            model: 'system.ai.databricks-claude-sonnet-5-5',
+            turns: 6,
+            lastTime: '2026-12-01T00:00:00Z',
+          },
+        ],
+        notes: [],
+      },
+    });
+
+    function LocProbe() {
+      const loc = useLocation();
+      return <div data-testid="loc-probe">{`${loc.pathname}${loc.search}`}</div>;
+    }
+
+    const redirectMount = mountReact(
+      <MemoryRouter initialEntries={['/models']}>
+        <LocProbe />
+        <Routes>
+          <Route path="/parts" element={<PartsPage />} />
+          <Route path="/models" element={<Navigate to={navMatch![1]} replace={Boolean(navMatch![2])} />} />
+        </Routes>
+      </MemoryRouter>,
+      dom.container
+    );
+    const probeEl = findElements(dom.container, (el) => el.getAttribute?.('data-testid') === 'loc-probe')[0];
+    expect(probeEl?.textContent).toBe('/parts?tab=models');
+    expect(dom.container.textContent).toContain('Parts & access');
+    redirectMount.unmount();
+
+    const benchMount = mountReact(
+      <MemoryRouter initialEntries={['/benchmarks?part=skill:release-notes']}>
+        <BenchmarksPage />
+      </MemoryRouter>,
+      dom.container
+    );
+    expect(dom.container.textContent).toContain('Pre-filtered workspace sessions using');
+    expect(dom.container.textContent).toContain('skill:release-notes');
+    expect(dom.container.textContent).toContain('sess-skill-rn-1');
+    benchMount.unmount();
+  });
+
+  it('renders Unknown badges on failed live UC reads (never In sync or Config-only) and displays config-derived who-can-use ("per the kit\'s config") on MCP and Skills tabs', () => {
+    const overview = makeFreshInstallOverview({
+      models: {
+        ...makeFreshInstallOverview().models,
+        rows: [
+          {
+            ...makeFreshInstallOverview().models.rows[0],
+            live: null,
+            healthStatus: 'unknown',
+          },
+        ],
+        upgradeNote: 'Could not read live Unity Catalog model services: INTERNAL_ERROR: 500',
+      },
+      mcp: {
+        rows: [
+          {
+            fqn: 'cap_cat.cap_gateway.probe_mcp',
+            shortName: 'probe_mcp',
+            status: 'unknown',
+            owner: null,
+            updateTime: null,
+            sourceConnection: null,
+            includeToolSelectors: [],
+            isSystemAi: false,
+            isExternalConnector: false,
+            mdmNote: null,
+          },
+        ],
+        systemAiFallbackReason: null,
+        upgradeNote: 'Could not list Unity Catalog MCP services: INTERNAL_ERROR: 500',
+        whoCanUse: {
+          sourceLabel: CONFIG_ACCESS_SOURCE_LABEL,
+          modelServiceUsers: ['devs-group'],
+          probeClientId: 'probe-1',
+          mcpGrantPolicies: [
+            {
+              name: 'grant_approved_mcp',
+              schema: 'cap_cat.cap_gateway',
+              principals: ['mcp-users-group'],
+              whenCondition: null,
+            },
+          ],
+        },
+      },
+      skills: {
+        rows: [
+          {
+            skillName: 'release-notes',
+            version: 'v1',
+            channel: 'stable',
+            fqn: 'cap_cat.cap_skills_stable.release-notes-v1',
+            inConfig: true,
+            inRepoOverlay: false,
+            livePresent: false,
+            finalizeTime: null,
+            owner: null,
+            description: null,
+            driftStatus: 'unknown',
+          },
+        ],
+        skillsGrantMissing: false,
+        upgradeNote: 'Could not read cap_cat.cap_skills_stable: INTERNAL_ERROR: 500',
+        whoCanUse: {
+          sourceLabel: CONFIG_ACCESS_SOURCE_LABEL,
+          stableReaders: ['devs-group', 'probe-1'],
+          betaReaders: ['beta-group', 'probe-1'],
+          probeClientId: 'probe-1',
+        },
+      },
+    });
+    jsonFixtures.set('/api/cc/parts', { loading: false, error: null, data: overview });
+    jsonFixtures.set('/api/cc/parts/coverage', { loading: false, error: null, data: EMPTY_COVERAGE });
+
+    const mounted = mountReact(
+      <MemoryRouter initialEntries={['/parts']}>
+        <PartsPage />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    // Tab 1 (Models): renders Unknown badge, NEVER Config-only
+    expect(dom.container.textContent).toContain('Unknown');
+    expect(dom.container.textContent).not.toContain('Config-only');
+
+    // Tab 2 (Tools MCP): renders Unknown badge (NEVER Config-only) AND who-can-use "per the kit's config"
+    clickEl(findButton(dom.container, 'Tools (MCP)'));
+    expect(dom.container.textContent).toContain('Unknown');
+    expect(dom.container.textContent).not.toContain('Config-only');
+    expect(dom.container.textContent).toContain(CONFIG_ACCESS_SOURCE_LABEL);
+    expect(dom.container.textContent).toContain('devs-group');
+    expect(dom.container.textContent).toContain('mcp-users-group');
+
+    // Tab 3 (Skills): renders Unknown badge (NEVER In sync) AND who-can-use "per the kit's config"
+    clickEl(findButton(dom.container, 'Skills'));
+    expect(dom.container.textContent).toContain('Unknown');
+    expect(dom.container.textContent).not.toContain('In sync');
+    expect(dom.container.textContent).toContain(CONFIG_ACCESS_SOURCE_LABEL);
+    expect(dom.container.textContent).toContain('devs-group');
+    expect(dom.container.textContent).toContain('beta-group');
+
+    mounted.unmount();
+  });
+
+  it('VisibleUnicodeText escapes Default_Ignorable-only (U+FE0F, U+034F, U+3164), Cf, Co, and Tag block code points as <U+XXXX>', () => {
+    const tagA = String.fromCodePoint(0xe0041);
+    const mounted = mountReact(
+      <div>
+        <VisibleUnicodeText text={`safe\uFE0F\u034F\u3164\u200B\u202E\uF8FF${tagA}end`} />
+      </div>,
+      dom.container
+    );
+    expect(dom.container.textContent).toBe('safe<U+FE0F><U+034F><U+3164><U+200B><U+202E><U+F8FF><U+E0041>end');
+    mounted.unmount();
+  });
+});

@@ -10,6 +10,9 @@
 // - Launching and reading cap-draft-change runs uses cap-admin's SP (CAN_MANAGE_RUN via cap-benchmark-runners-<env>),
 //   strictly scoped to the single Job named `cap-draft-change` with zero secret parameters.
 
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { Application, Request, Response } from 'express';
 import { loadPricesAsUser } from './benchmarks';
 import { isValidChangeId, runParams, runState, stepsOf, type Step } from './change-binding';
@@ -51,6 +54,18 @@ import {
   parseEditPricesJson,
   type EditEvalSuitePayload,
   type PriceEditOp,
+  DIRECT_SYSTEM_AI_MODEL_RE,
+  ENV_NAME_RE,
+  buildAddModelServiceOps,
+  collectApprovedRollbackSystemAiRefs,
+  parseAddModelServiceJson,
+  parseJsonStrict,
+  parsePlainKitYaml,
+  parseRollbackPartJson,
+  strictEqual,
+  validateRollbackPartPayload,
+  type AddModelServicePayload,
+  type RollbackPartPayload,
 } from './input-edits';
 import {
   PLAIN_CATALOG_RE,
@@ -84,6 +99,12 @@ import {
   type SkillOverlayFilePreview,
 } from '../shared/assistant-types';
 import type { DraftRunStatusResponse, DraftStartResponse } from '../shared/draft-types';
+import {
+  MODEL_SERVICE_ROLLBACK_ROUTING_NOTE,
+  UPGRADE_NOT_FINISHED_NOTE,
+  escapeVisibleUnicode,
+  formatFallbackCompatibilityAckLabel,
+} from '../shared/parts-types';
 
 type Json = Record<string, unknown>;
 
@@ -222,6 +243,59 @@ function validateDateField(raw: unknown): string | null {
   return null;
 }
 
+const COVERS_SKILL_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const COVERS_MCP_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$/;
+const COVERS_HARNESS_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const MAX_COVERS_ITEMS = 50;
+
+function validateCoversField(
+  raw: unknown,
+  label: string,
+  pattern: RegExp
+): { ok: true; value: string[] } | { ok: false; error: string } {
+  if (raw === undefined || raw === null || raw === '') {
+    return { ok: true, value: [] };
+  }
+  const items: unknown[] =
+    typeof raw === 'string'
+      ? raw
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : Array.isArray(raw)
+        ? raw
+        : ['__not_a_list__'];
+  if (!Array.isArray(raw) && typeof raw !== 'string') {
+    return { ok: false, error: `${label} must be an array of strings` };
+  }
+  if (items.length > MAX_COVERS_ITEMS) {
+    return { ok: false, error: `${label} has ${items.length} entries; max is ${MAX_COVERS_ITEMS}` };
+  }
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (typeof item !== 'string') {
+      return { ok: false, error: `${label}[${i}] must be a string` };
+    }
+    const val = item.trim();
+    if (!val) {
+      return { ok: false, error: `${label}[${i}] cannot be empty` };
+    }
+    if (val.includes('${') || hasPathMeta(val)) {
+      return { ok: false, error: `${label}[${i}] (${JSON.stringify(val)}) contains forbidden template or path syntax` };
+    }
+    if (!pattern.test(val)) {
+      return { ok: false, error: `${label}[${i}] (${JSON.stringify(val)}) does not match ${pattern.source}` };
+    }
+    if (!seen.has(val)) {
+      seen.add(val);
+      out.push(val);
+    }
+  }
+  return { ok: true, value: out };
+}
+
 export interface ValidatedAdoptInput {
   changeId: string;
   primaryExampleId: string;
@@ -232,6 +306,9 @@ export interface ValidatedAdoptInput {
   workType: string;
   margin: string;
   note: string;
+  coversSkills?: string[];
+  coversMcpServers?: string[];
+  coversHarnesses?: string[];
 }
 
 export interface ValidatedPromoteInput {
@@ -321,6 +398,22 @@ export interface PreparedDraftSkillVersion {
   summary: string;
 }
 
+export interface ValidatedAddModelServiceInput {
+  changeId: string;
+  editsJson: string;
+  note: string;
+  expectedInstalledDigest?: string;
+  expectedBaseRelease?: string;
+}
+
+export interface ValidatedRollbackPartInput {
+  changeId: string;
+  editsJson: string;
+  note: string;
+  expectedInstalledDigest?: string;
+  expectedBaseRelease?: string;
+}
+
 export interface PreparedEditInputsDraft {
   changeId: string;
   ops: EditInputsOp[];
@@ -365,6 +458,35 @@ export interface PreparedEditCodingAgentConfigDraft {
 }
 
 export type DraftValidationResult<T> = { ok: true; value: T } | { ok: false; error: string; nextAction: string };
+
+export interface PreparedAddModelServiceDraft {
+  changeId: string;
+  payload: AddModelServicePayload;
+  editsJson: string;
+  diffLines: InputEditDiffLine[];
+  touchesAccess: boolean;
+  kitYamlHasComments: boolean;
+  warnings: string[];
+  baseRelease: string;
+  installedDigest: string;
+  note: string;
+  summary: string;
+}
+
+export interface PreparedRollbackPartDraft {
+  changeId: string;
+  payload: RollbackPartPayload;
+  editsJson: string;
+  diffLines: InputEditDiffLine[];
+  touchesAccess: boolean;
+  kitYamlHasComments: boolean;
+  warnings: string[];
+  hasInvisibleUnicode: boolean;
+  baseRelease: string;
+  installedDigest: string;
+  note: string;
+  summary: string;
+}
 
 export function validateAdoptInput(body: Json): DraftValidationResult<ValidatedAdoptInput> {
   const changeIdErr = validateChangeIdField(body.changeId);
@@ -442,6 +564,40 @@ export function validateAdoptInput(body: Json): DraftValidationResult<ValidatedA
     };
   }
 
+  const skillsRes = validateCoversField(body.coversSkills ?? body.covers_skills, 'coversSkills', COVERS_SKILL_RE);
+  if (!skillsRes.ok) {
+    return {
+      ok: false,
+      error: skillsRes.error,
+      nextAction: 'Enter valid lowercase skill identifiers (no template expressions or slashes) for coversSkills.',
+    };
+  }
+  const mcpsRes = validateCoversField(
+    body.coversMcpServers ?? body.covers_mcp_servers,
+    'coversMcpServers',
+    COVERS_MCP_RE
+  );
+  if (!mcpsRes.ok) {
+    return {
+      ok: false,
+      error: mcpsRes.error,
+      nextAction:
+        'Enter valid Unity Catalog MCP service FQNs (no template expressions or slashes) for coversMcpServers.',
+    };
+  }
+  const harnessesRes = validateCoversField(
+    body.coversHarnesses ?? body.covers_harnesses,
+    'coversHarnesses',
+    COVERS_HARNESS_RE
+  );
+  if (!harnessesRes.ok) {
+    return {
+      ok: false,
+      error: harnessesRes.error,
+      nextAction: 'Enter valid lowercase harness names (such as claude-code or codex) for coversHarnesses.',
+    };
+  }
+
   return {
     ok: true,
     value: {
@@ -454,6 +610,9 @@ export function validateAdoptInput(body: Json): DraftValidationResult<ValidatedA
       workType: (body.workType as string).trim(),
       margin: marginRes.value,
       note: noteRes.value,
+      ...(skillsRes.value.length > 0 ? { coversSkills: skillsRes.value } : {}),
+      ...(mcpsRes.value.length > 0 ? { coversMcpServers: mcpsRes.value } : {}),
+      ...(harnessesRes.value.length > 0 ? { coversHarnesses: harnessesRes.value } : {}),
     },
   };
 }
@@ -2133,6 +2292,1086 @@ export async function prepareSetEnabledSkillsDraft(opts: {
 const MAX_SCIM_PRINCIPAL_LEN = 256;
 export const MAX_SCIM_PRINCIPALS = 50;
 
+export function validateAddModelServiceDraftInput(
+  body: Json,
+  env?: string
+): DraftValidationResult<ValidatedAddModelServiceInput> {
+  const changeIdErr = validateChangeIdField(body.changeId);
+  if (changeIdErr) {
+    return {
+      ok: false,
+      error: changeIdErr,
+      nextAction: "Enter a valid Change ID (letters, digits, '.', '_' or '-', starting with a letter/digit, no '..').",
+    };
+  }
+  if (typeof body.editsJson !== 'string' || !body.editsJson.trim()) {
+    return {
+      ok: false,
+      error: 'editsJson is required and must be a JSON object for add_model_service',
+      nextAction: 'Specify service_name and primary_model before drafting.',
+    };
+  }
+  let parsed: { payload: AddModelServicePayload; editsJson: string };
+  try {
+    parsed = parseAddModelServiceJson(body.editsJson, env);
+  } catch (e) {
+    return {
+      ok: false,
+      error: errorMessage(e),
+      nextAction: 'Provide a valid service_name and system.ai.* model(s) and retry.',
+    };
+  }
+  if (parsed.payload.fallback_model && body.acknowledgedFallbackCompatibility !== true) {
+    return {
+      ok: false,
+      error:
+        'Explicit fallback compatibility acknowledgement (acknowledgedFallbackCompatibility: true) is required when fallback_model is set',
+      nextAction: formatFallbackCompatibilityAckLabel(parsed.payload.fallback_model, parsed.payload.primary_model),
+    };
+  }
+  const noteRes = sanitizeAuditText(body.note, 'note', false);
+  if (!noteRes.ok) {
+    return {
+      ok: false,
+      error: noteRes.error,
+      nextAction: `Keep the note under ${MAX_AUDIT_TEXT} characters and retry.`,
+    };
+  }
+  const expectedInstalledDigest =
+    typeof body.expectedInstalledDigest === 'string' && body.expectedInstalledDigest.trim()
+      ? body.expectedInstalledDigest.trim()
+      : undefined;
+  const expectedBaseRelease =
+    typeof body.expectedBaseRelease === 'string' && body.expectedBaseRelease.trim()
+      ? body.expectedBaseRelease.trim()
+      : undefined;
+
+  return {
+    ok: true,
+    value: {
+      changeId: body.changeId as string,
+      editsJson: parsed.editsJson,
+      note: noteRes.value,
+      ...(expectedInstalledDigest ? { expectedInstalledDigest } : {}),
+      ...(expectedBaseRelease ? { expectedBaseRelease } : {}),
+    },
+  };
+}
+
+export function validateRollbackPartDraftInput(body: Json): DraftValidationResult<ValidatedRollbackPartInput> {
+  const changeIdErr = validateChangeIdField(body.changeId);
+  if (changeIdErr) {
+    return {
+      ok: false,
+      error: changeIdErr,
+      nextAction: "Enter a valid Change ID (letters, digits, '.', '_' or '-', starting with a letter/digit, no '..').",
+    };
+  }
+  if (typeof body.editsJson !== 'string' || !body.editsJson.trim()) {
+    return {
+      ok: false,
+      error: 'editsJson is required and must be a JSON object for rollback_part',
+      nextAction: 'Select an approved historical snapshot and part before drafting a rollback.',
+    };
+  }
+  let parsed: { editsJson: string };
+  try {
+    parsed = parseRollbackPartJson(body.editsJson);
+  } catch (e) {
+    return {
+      ok: false,
+      error: errorMessage(e),
+      nextAction: 'Provide a valid 64-character SHA-256 target_digest and supported part_kind.',
+    };
+  }
+  const noteRes = sanitizeAuditText(body.note, 'note', false);
+  if (!noteRes.ok) {
+    return {
+      ok: false,
+      error: noteRes.error,
+      nextAction: `Keep the note under ${MAX_AUDIT_TEXT} characters and retry.`,
+    };
+  }
+  const expectedInstalledDigest =
+    typeof body.expectedInstalledDigest === 'string' && body.expectedInstalledDigest.trim()
+      ? body.expectedInstalledDigest.trim()
+      : undefined;
+  const expectedBaseRelease =
+    typeof body.expectedBaseRelease === 'string' && body.expectedBaseRelease.trim()
+      ? body.expectedBaseRelease.trim()
+      : undefined;
+
+  return {
+    ok: true,
+    value: {
+      changeId: body.changeId as string,
+      editsJson: parsed.editsJson,
+      note: noteRes.value,
+      ...(expectedInstalledDigest ? { expectedInstalledDigest } : {}),
+      ...(expectedBaseRelease ? { expectedBaseRelease } : {}),
+    },
+  };
+}
+
+async function readOptionalSnapshotFileObo(
+  runSql: SqlRunner,
+  catalog: string,
+  target: string,
+  digest: string,
+  relPath: string
+): Promise<string | null> {
+  if (!PLAIN_CATALOG_RE.test(catalog) || !ENV_NAME_RE.test(target) || !SHA256_RE.test(digest)) {
+    throw new InputEditError('invalid catalog, target, or digest when reading inputs snapshot', 400);
+  }
+  if (hasPathMeta(relPath) && !relPath.includes('/')) {
+    throw new InputEditError(`invalid snapshot path ${JSON.stringify(relPath)}`, 400);
+  }
+  if (relPath.startsWith('/') || relPath.includes('..') || relPath.includes('\\')) {
+    throw new InputEditError(`invalid snapshot path ${JSON.stringify(relPath)}`, 400);
+  }
+  const volPath = `/Volumes/${catalog}/cap_ops/inputs/${target}/${digest}/${relPath}`;
+  try {
+    const rows = await runSql(
+      `SELECT value FROM read_files('${volPath}', format => 'text', wholeText => true) LIMIT 1`
+    );
+    const raw = rows[0]?.[0];
+    return typeof raw === 'string' ? raw : null;
+  } catch (e) {
+    const kind = classifyDatabricksError(e);
+    if (kind === 'not_found') return null;
+    if (kind === 'permission_denied') {
+      throw new DraftRefused(
+        `Permission denied reading ${volPath}: your account needs READ_VOLUME on ${catalog}.cap_ops.inputs`,
+        403,
+        `Ask a workspace admin to grant READ_VOLUME on ${catalog}.cap_ops.inputs (via the approvers group).`
+      );
+    }
+    throw e;
+  }
+}
+
+const THIS_SERVER_DIR = path.dirname(fileURLToPath(import.meta.url));
+const REPO_BASE_MODEL_SERVICES_CANDIDATES = [
+  path.resolve(THIS_SERVER_DIR, '../../../../bundles/core/resources/model_services.yml'),
+  path.resolve(THIS_SERVER_DIR, '../../../bundles/core/resources/model_services.yml'),
+];
+
+function extractOverlayModelServicesMap(overlayText: string | null, env: string): Record<string, unknown> {
+  if (!overlayText || !overlayText.trim()) return {};
+  const doc = parsePlainKitYaml(overlayText);
+  const targets = isObj(doc.targets) ? doc.targets : {};
+  const kitTarget = isObj(targets.kit) ? targets.kit : isObj(targets[env]) ? targets[env] : {};
+  const targetRes = isObj(kitTarget.resources) ? kitTarget.resources : {};
+  if (isObj(targetRes.model_services)) {
+    return targetRes.model_services;
+  }
+  const topRes = isObj(doc.resources) ? doc.resources : {};
+  return isObj(topRes.model_services) ? topRes.model_services : {};
+}
+
+export function loadBaseModelServiceNamesFromDisk(env: string): Set<string> {
+  const names = new Set<string>([...KIT_DEFAULT_MODEL_SERVICES, ...ADMIN_ONLY_MODEL_SERVICES]);
+  for (const candidatePath of REPO_BASE_MODEL_SERVICES_CANDIDATES) {
+    try {
+      if (fs.existsSync(candidatePath)) {
+        const raw = fs.readFileSync(candidatePath, 'utf8');
+        for (const k of Object.keys(extractOverlayModelServicesMap(raw, env))) {
+          names.add(k);
+        }
+        break;
+      }
+    } catch {
+      // Non-fatal in packaged environments where repo root is absent.
+    }
+  }
+  return names;
+}
+
+export async function prepareAddModelServiceDraft(opts: {
+  catalog: string;
+  target: string;
+  kitFolder: string;
+  apiCall: ApiCall;
+  runSql: SqlRunner;
+  changeId: unknown;
+  payload: unknown;
+  note?: unknown;
+}): Promise<PreparedAddModelServiceDraft> {
+  const changeIdErr = validateChangeIdField(opts.changeId);
+  if (changeIdErr) {
+    throw new DraftRefused(
+      changeIdErr,
+      400,
+      "Enter a valid Change ID (letters, digits, '.', '_' or '-', starting with a letter/digit, no '..')."
+    );
+  }
+  const noteRes = sanitizeAuditText(opts.note, 'note', false);
+  if (!noteRes.ok) {
+    throw new DraftRefused(noteRes.error, 400, `Keep the note under ${MAX_AUDIT_TEXT} characters and retry.`);
+  }
+
+  let snapshot;
+  try {
+    snapshot = await readInstalledInputsObo({
+      catalog: opts.catalog,
+      target: opts.target,
+      kitFolder: opts.kitFolder,
+      apiCall: opts.apiCall,
+      runSql: opts.runSql,
+      includeKillSwitch: false,
+      includeCodingAgentConfig: true,
+    });
+  } catch (e) {
+    if (e instanceof InputEditError) {
+      throw new DraftRefused(e.message, e.status, e.nextAction);
+    }
+    throw e;
+  }
+
+  // Check collisions against BOTH base bundles/core/resources/model_services.yml AND overlay model_services_<env>.yml!
+  const existingOverlayServices = loadBaseModelServiceNamesFromDisk(opts.target);
+  try {
+    const [baseSnapshotText, overlayText] = await Promise.all([
+      readOptionalSnapshotFileObo(
+        opts.runSql,
+        opts.catalog,
+        opts.target,
+        snapshot.installedDigest,
+        'bundles/core/resources/model_services.yml'
+      ),
+      readOptionalSnapshotFileObo(
+        opts.runSql,
+        opts.catalog,
+        opts.target,
+        snapshot.installedDigest,
+        `bundles/core/resources/model_services_${opts.target}.yml`
+      ),
+    ]);
+    for (const svc of Object.keys(extractOverlayModelServicesMap(baseSnapshotText, opts.target))) {
+      existingOverlayServices.add(svc);
+    }
+    for (const svc of Object.keys(extractOverlayModelServicesMap(overlayText, opts.target))) {
+      existingOverlayServices.add(svc);
+    }
+  } catch (e) {
+    if (e instanceof DraftRefused) throw e;
+  }
+
+  let evaluated;
+  try {
+    evaluated = buildAddModelServiceOps(snapshot, opts.payload, opts.target, existingOverlayServices);
+  } catch (e) {
+    if (e instanceof InputEditError) {
+      throw new DraftRefused(e.message, e.status, e.nextAction);
+    }
+    throw e;
+  }
+
+  // Rule #204: Whenever a fallback model is specified, require strict boolean acknowledgedFallbackCompatibility === true!
+  if (evaluated.payload.fallback_model) {
+    const rawAck = isObj(opts.payload)
+      ? opts.payload.acknowledgedFallbackCompatibility !== undefined
+        ? opts.payload.acknowledgedFallbackCompatibility
+        : opts.payload.acknowledged_fallback_compatibility
+      : undefined;
+    if (rawAck !== true) {
+      throw new DraftRefused(
+        'Explicit fallback compatibility acknowledgement (acknowledgedFallbackCompatibility: true) is required when fallback_model is set',
+        400,
+        formatFallbackCompatibilityAckLabel(evaluated.payload.fallback_model, evaluated.payload.primary_model)
+      );
+    }
+  }
+
+  const changeId = opts.changeId as string;
+  const fallbackNote = evaluated.payload.fallback_model ? ` (fallback ${evaluated.payload.fallback_model})` : '';
+  const summary = `Add org model service '${evaluated.payload.service_name}' (${evaluated.payload.primary_model}${fallbackNote}) in change set '${changeId}'`;
+
+  return {
+    changeId,
+    payload: evaluated.payload,
+    editsJson: evaluated.editsJson,
+    diffLines: evaluated.diffLines,
+    touchesAccess: evaluated.touchesAccess,
+    kitYamlHasComments:
+      snapshot.kitYamlHasComments &&
+      (evaluated.payload.add_to_extra_model_services || Boolean(evaluated.payload.model_label)),
+    warnings: evaluated.warnings,
+    baseRelease: snapshot.baseRelease,
+    installedDigest: snapshot.installedDigest,
+    note: noteRes.value,
+    summary,
+  };
+}
+
+/**
+ * Prepares a per-part rollback (`rollback_part`) strictly from `cap_obs.change_approvals_v1` (OBO SQL)
+ * + immutable `/Volumes/<catalog>/cap_ops/inputs/<target>/<targetDigest>/` (NEVER `cap_ops/changes/`).
+ * Enforces all 5 refusals and scans diff values for invisible/private-use Unicode (`<U+XXXX>`).
+ */
+export function validateRollbackAgentList(opts: {
+  agentsRaw: unknown;
+  whereLabel: string;
+  currentCatalog: string;
+  currentGrantedServices: ReadonlySet<string>;
+  currentKilledServicesSet: ReadonlySet<string>;
+  allowedSystemAiRefs?: ReadonlySet<string>;
+}): void {
+  const {
+    agentsRaw,
+    whereLabel,
+    currentCatalog,
+    currentGrantedServices,
+    currentKilledServicesSet,
+    allowedSystemAiRefs = new Set(),
+  } = opts;
+  if (!Array.isArray(agentsRaw) || agentsRaw.length === 0) {
+    throw new DraftRefused(
+      `invalid rollback config: ${whereLabel} enabled_agents must be a non-empty list`,
+      400,
+      'Choose a snapshot whose coding-agent-config.json defines valid enabled_agents.'
+    );
+  }
+  const prefix = `${currentCatalog}.cap_gateway.`;
+  for (const entry of agentsRaw) {
+    if (!isObj(entry) || typeof entry.agent !== 'string') continue;
+    const cfg = isObj(entry.config) ? entry.config : {};
+    const modelsSec = isObj(cfg.models) ? cfg.models : {};
+    const svcs = Array.isArray(modelsSec.model_services)
+      ? modelsSec.model_services.filter((x): x is string => typeof x === 'string')
+      : [];
+    const dm = isObj(cfg.default_models) ? cfg.default_models : {};
+    const svcSet = new Set(svcs);
+    for (const [k, v] of Object.entries(dm)) {
+      if (typeof v === 'string' && !svcSet.has(v)) {
+        throw new DraftRefused(
+          `invalid rollback config: ${entry.agent} default_models.${k} (${v}) is not in model_services`,
+          400,
+          'Restore or update the harness model list before rolling back default_models.'
+        );
+      }
+    }
+    for (const fqn of [...svcs, ...Object.values(dm).filter((x): x is string => typeof x === 'string')]) {
+      const clean = fqn.endsWith('[1m]') ? fqn.slice(0, -4) : fqn;
+      if (
+        clean === 'cap_assistant' ||
+        clean.endsWith('.cap_gateway.cap_assistant') ||
+        clean === 'system.ai.cap_assistant'
+      ) {
+        throw new DraftRefused(
+          `invalid rollback config: ${entry.agent} references admin-only cap_assistant`,
+          400,
+          'cap_assistant cannot appear in developer harness model lists.'
+        );
+      }
+      if (clean.startsWith('system.ai.')) {
+        if (!DIRECT_SYSTEM_AI_MODEL_RE.test(clean)) {
+          throw new DraftRefused(
+            `invalid rollback config: ${entry.agent} references malformed system.ai model ${JSON.stringify(fqn)}`,
+            400,
+            'Ensure every direct system.ai.<model> FQN matches ^system.ai.[A-Za-z0-9][A-Za-z0-9._-]{0,127}$.'
+          );
+        }
+        if (!allowedSystemAiRefs.has(`agent:${entry.agent}|${clean}`)) {
+          throw new DraftRefused(
+            `invalid rollback config: ${entry.agent} introduces unapproved direct system.ai model ${JSON.stringify(fqn)}`,
+            400,
+            'Rolling back can only preserve or restore direct system.ai.* refs already present in the approved snapshot.'
+          );
+        }
+        continue;
+      }
+      if (!clean.startsWith(prefix)) {
+        throw new DraftRefused(
+          `invalid rollback config: ${entry.agent} references ${fqn}, outside current catalog ${currentCatalog}`,
+          400,
+          'Select a snapshot matching the current Unity Catalog.'
+        );
+      }
+      const shortSvc = clean.slice(prefix.length);
+      if (!currentGrantedServices.has(shortSvc)) {
+        throw new DraftRefused(
+          `invalid rollback config: ${entry.agent} references '${shortSvc}', which is removed from current terraform.extra_model_services`,
+          400,
+          `Re-add '${shortSvc}' to terraform.extra_model_services before rolling back this harness config.`
+        );
+      }
+      if (currentKilledServicesSet.has(shortSvc)) {
+        throw new DraftRefused(
+          `invalid rollback config: ${entry.agent} references model service '${shortSvc}' which is currently killed in kill-switch.json`,
+          400,
+          `Restore '${shortSvc}' in kill-switch.json before rolling back a config that routes traffic to it.`
+        );
+      }
+    }
+  }
+}
+
+export async function prepareRollbackPartDraft(opts: {
+  catalog: string;
+  target: string;
+  kitFolder: string;
+  apiCall: ApiCall;
+  runSql: SqlRunner;
+  changeId: unknown;
+  payload: unknown;
+  note?: unknown;
+}): Promise<PreparedRollbackPartDraft> {
+  const changeIdErr = validateChangeIdField(opts.changeId);
+  if (changeIdErr) {
+    throw new DraftRefused(
+      changeIdErr,
+      400,
+      "Enter a valid Change ID (letters, digits, '.', '_' or '-', starting with a letter/digit, no '..')."
+    );
+  }
+  const noteRes = sanitizeAuditText(opts.note, 'note', false);
+  if (!noteRes.ok) {
+    throw new DraftRefused(noteRes.error, 400, `Keep the note under ${MAX_AUDIT_TEXT} characters and retry.`);
+  }
+
+  // Refusal #5: Unknown/unsupported part_kind or path traversal in digest/part name.
+  let parsedPayload: { payload: RollbackPartPayload; editsJson: string };
+  try {
+    parsedPayload = validateRollbackPartPayload(opts.payload);
+  } catch (e) {
+    throw new DraftRefused(
+      errorMessage(e),
+      400,
+      'Provide a valid 64-character SHA-256 target_digest and supported part_kind (model_service, mcp_servers, skills, coding_agent_config, client_pins, or kill_switch).'
+    );
+  }
+  const { payload, editsJson } = parsedPayload;
+
+  let currentSnapshot;
+  try {
+    currentSnapshot = await readInstalledInputsObo({
+      catalog: opts.catalog,
+      target: opts.target,
+      kitFolder: opts.kitFolder,
+      apiCall: opts.apiCall,
+      runSql: opts.runSql,
+      includeKillSwitch: true,
+      includeCodingAgentConfig: true,
+    });
+  } catch (e) {
+    if (e instanceof InputEditError) {
+      throw new DraftRefused(e.message, e.status, e.nextAction);
+    }
+    throw e;
+  }
+
+  // Refusal #2: Target digest equals currently applied inputs_digest (no-op rollback refused).
+  if (payload.target_digest === currentSnapshot.installedDigest) {
+    throw new DraftRefused(
+      `no-op rollback refused: target_digest ${payload.target_digest.slice(0, 12)} equals currently applied inputs_digest`,
+      400,
+      'Select an earlier approved snapshot whose inputs_digest differs from the currently applied configuration.'
+    );
+  }
+
+  // Refusal #1: Target digest not found in cap_obs.change_approvals_v1 for this env (accepting tree_inputs OR base_inputs, matching draft_change.py).
+  const approvalsTable = `${opts.catalog}.cap_obs.change_approvals_v1`;
+  let approvalRows: string[][];
+  try {
+    approvalRows = await opts.runSql(
+      'SELECT 1 FROM IDENTIFIER(:tbl) WHERE env = :env AND (tree_inputs = :digest OR base_inputs = :digest) LIMIT 1',
+      {
+        tbl: approvalsTable,
+        env: opts.target,
+        digest: payload.target_digest,
+      }
+    );
+  } catch (e) {
+    const kind = classifyDatabricksError(e);
+    if (kind === 'not_found') {
+      throw new DraftRefused(
+        UPGRADE_NOT_FINISHED_NOTE,
+        409,
+        `Complete the kit upgrade and apply so ${approvalsTable} is available before rolling back parts.`
+      );
+    }
+    if (kind === 'permission_denied') {
+      throw new DraftRefused(
+        `Permission denied reading ${approvalsTable}: your account needs SELECT on ${approvalsTable}`,
+        403,
+        `Ask a workspace admin to grant SELECT on ${approvalsTable} (via obs_readers or approvers).`
+      );
+    }
+    throw e;
+  }
+  if (approvalRows.length === 0) {
+    throw new DraftRefused(
+      `target_digest ${JSON.stringify(payload.target_digest)} was not found as an approved tree_inputs (or base_inputs) in ${approvalsTable} for env=${JSON.stringify(opts.target)}`,
+      400,
+      'Choose a historical inputs digest that has an approval row in cap_obs.change_approvals_v1 for this environment.'
+    );
+  }
+
+  // Refusal #3: Target digest's immutable /Volumes/<catalog>/cap_ops/inputs/<target>/<digest>/ snapshot missing/unreadable.
+  const targetKitText = await readOptionalSnapshotFileObo(
+    opts.runSql,
+    opts.catalog,
+    opts.target,
+    payload.target_digest,
+    `config/${opts.target}/kit.yaml`
+  );
+  if (targetKitText === null) {
+    throw new DraftRefused(
+      `historical inputs snapshot '/Volumes/${opts.catalog}/cap_ops/inputs/${opts.target}/${payload.target_digest}' is missing or unreadable`,
+      404,
+      'Select another approved snapshot whose immutable files are still present in cap_ops/inputs.'
+    );
+  }
+  let targetKitDoc: Record<string, unknown>;
+  try {
+    targetKitDoc = parsePlainKitYaml(targetKitText);
+  } catch (e) {
+    throw new DraftRefused(
+      `historical kit.yaml in ${payload.target_digest.slice(0, 12)} is unreadable: ${errorMessage(e)}`,
+      409,
+      'Select another approved snapshot with plain YAML configuration.'
+    );
+  }
+
+  const currentCatalog =
+    typeof currentSnapshot.kitDoc.catalog === 'string' && currentSnapshot.kitDoc.catalog.trim()
+      ? currentSnapshot.kitDoc.catalog.trim()
+      : opts.catalog;
+  const currentTf = isObj(currentSnapshot.kitDoc.terraform) ? currentSnapshot.kitDoc.terraform : {};
+  const currentExtraServices = Array.isArray(currentTf.extra_model_services)
+    ? currentTf.extra_model_services.filter((x): x is string => typeof x === 'string')
+    : [];
+  const currentGrantedServices = new Set<string>([...KIT_DEFAULT_MODEL_SERVICES, ...currentExtraServices]);
+  const currentDefinedServices = new Set<string>([
+    ...KIT_DEFAULT_MODEL_SERVICES,
+    ...ADMIN_ONLY_MODEL_SERVICES,
+    ...currentExtraServices,
+  ]);
+  const currentKilledServicesSet = new Set<string>(currentKilledServices(currentSnapshot.killSwitchDoc));
+
+  const diffLines: InputEditDiffLine[] = [];
+  let touchesAccess = false;
+  let kitYamlTouched = false;
+
+  const validateAgentListAgainstCurrent = (
+    agentsRaw: unknown,
+    whereLabel: string,
+    allowedSystemAiRefs: ReadonlySet<string> = new Set()
+  ): void => {
+    validateRollbackAgentList({
+      agentsRaw,
+      whereLabel,
+      currentCatalog,
+      currentGrantedServices,
+      currentKilledServicesSet,
+      allowedSystemAiRefs,
+    });
+  };
+
+  // Refusal #4: Per-part extraction, diffing, and live-schema re-validation.
+  if (payload.part_kind === 'model_service') {
+    const svc = payload.part_name ?? '';
+    const [tgtKsText, tgtCfgText] = await Promise.all([
+      readOptionalSnapshotFileObo(
+        opts.runSql,
+        opts.catalog,
+        opts.target,
+        payload.target_digest,
+        `config/${opts.target}/kill-switch.json`
+      ),
+      readOptionalSnapshotFileObo(
+        opts.runSql,
+        opts.catalog,
+        opts.target,
+        payload.target_digest,
+        `config/${opts.target}/coding-agent-config.json`
+      ),
+    ]);
+
+    // 1. Restore kill-switch membership for `svc` from target kill-switch.json
+    const curKilled = currentKilledServices(currentSnapshot.killSwitchDoc);
+    let nextKilled = [...curKilled];
+    if (tgtKsText !== null) {
+      const tgtKs = parseJsonStrict(tgtKsText, 'historical kill-switch.json');
+      if (isObj(tgtKs) && Array.isArray(tgtKs.killed_model_services)) {
+        const histKilled = tgtKs.killed_model_services.filter((x): x is string => typeof x === 'string');
+        if (histKilled.includes(svc) && !curKilled.includes(svc)) {
+          nextKilled.push(svc);
+        } else if (!histKilled.includes(svc) && curKilled.includes(svc)) {
+          nextKilled = nextKilled.filter((s) => s !== svc);
+        }
+      }
+    }
+    if (!strictEqual(curKilled, nextKilled)) {
+      touchesAccess = true;
+      diffLines.push({
+        file: 'kill-switch.json',
+        path: 'killed_model_services',
+        op: 'set',
+        oldValue: curKilled,
+        newValue: nextKilled,
+        accessImpact: true,
+      });
+    }
+    const nextKilledServicesSet = new Set<string>(nextKilled);
+
+    // 2. Restore terraform.extra_model_services and model_labels.<svc> in kit.yaml
+    const curTf = isObj(currentSnapshot.kitDoc.terraform) ? currentSnapshot.kitDoc.terraform : {};
+    const tgtTf = isObj(targetKitDoc.terraform) ? targetKitDoc.terraform : {};
+    const curExtra = Array.isArray(curTf.extra_model_services)
+      ? curTf.extra_model_services.filter((x): x is string => typeof x === 'string')
+      : [];
+    const tgtExtra = Array.isArray(tgtTf.extra_model_services)
+      ? tgtTf.extra_model_services.filter((x): x is string => typeof x === 'string')
+      : [];
+    const hadExtra = tgtExtra.includes(svc);
+    const hasExtra = curExtra.includes(svc);
+    let nextExtra = [...curExtra];
+    if (hadExtra && !hasExtra) nextExtra.push(svc);
+    else if (!hadExtra && hasExtra) nextExtra = nextExtra.filter((s) => s !== svc);
+    if (!strictEqual(curExtra, nextExtra)) {
+      kitYamlTouched = true;
+      touchesAccess = true;
+      diffLines.push({
+        file: 'kit.yaml',
+        path: 'terraform.extra_model_services',
+        op: 'set',
+        oldValue: curExtra,
+        newValue: nextExtra,
+        accessImpact: true,
+      });
+    }
+    const nextGrantedServices = new Set<string>([...KIT_DEFAULT_MODEL_SERVICES, ...nextExtra]);
+
+    const curLabels = isObj(currentSnapshot.kitDoc.model_labels) ? currentSnapshot.kitDoc.model_labels : {};
+    const tgtLabels = isObj(targetKitDoc.model_labels) ? targetKitDoc.model_labels : {};
+    const oldLabel = curLabels[svc] ?? null;
+    const newLabel = tgtLabels[svc] ?? null;
+    if (!strictEqual(oldLabel, newLabel)) {
+      kitYamlTouched = true;
+      diffLines.push({
+        file: 'kit.yaml',
+        path: `model_labels.${svc}`,
+        op: newLabel === null ? 'delete' : 'set',
+        oldValue: oldLabel,
+        newValue: newLabel,
+        accessImpact: false,
+      });
+    }
+
+    // 3. Restore `<catalog>.cap_gateway.<svc>` presence in enabled_agents model_services and validate against resulting state
+    const curAgents = Array.isArray(currentSnapshot.codingAgentConfigDoc?.enabled_agents)
+      ? currentSnapshot.codingAgentConfigDoc.enabled_agents
+      : [];
+    const mergedAgents = structuredClone(curAgents) as Array<Record<string, unknown>>;
+    let tgtCfgDoc: Record<string, unknown> | null = null;
+    if (tgtCfgText !== null && currentSnapshot.codingAgentConfigDoc) {
+      const parsedTgtCfg = parseJsonStrict(tgtCfgText, 'historical coding-agent-config.json');
+      if (isObj(parsedTgtCfg)) {
+        tgtCfgDoc = parsedTgtCfg;
+        if (Array.isArray(parsedTgtCfg.enabled_agents)) {
+          const fq = `${currentCatalog}.cap_gateway.${svc}`;
+          for (const curAgent of mergedAgents) {
+            if (!isObj(curAgent) || typeof curAgent.agent !== 'string') continue;
+            const tgtAgent = parsedTgtCfg.enabled_agents.find(
+              (a: unknown) => isObj(a) && a.agent === curAgent.agent
+            ) as Record<string, unknown> | undefined;
+            if (!tgtAgent) continue;
+            const curCfg = isObj(curAgent.config) ? curAgent.config : {};
+            const tgtAgentCfg = isObj(tgtAgent.config) ? tgtAgent.config : {};
+            const curModels =
+              isObj(curCfg.models) && Array.isArray(curCfg.models.model_services)
+                ? (curCfg.models.model_services as string[])
+                : [];
+            const tgtModels =
+              isObj(tgtAgentCfg.models) && Array.isArray(tgtAgentCfg.models.model_services)
+                ? (tgtAgentCfg.models.model_services as string[])
+                : [];
+            const hadInTgt = tgtModels.includes(fq);
+            const hasInCur = curModels.includes(fq);
+            let nextModels = [...curModels];
+            if (hadInTgt && !hasInCur) nextModels.push(fq);
+            else if (!hadInTgt && hasInCur) nextModels = nextModels.filter((m) => m !== fq);
+            if (!strictEqual(curModels, nextModels)) {
+              if (isObj(curCfg.models)) curCfg.models.model_services = nextModels;
+              diffLines.push({
+                file: 'coding-agent-config.json',
+                path: `enabled_agents[${curAgent.agent}].config.models.model_services`,
+                op: 'set',
+                oldValue: curModels,
+                newValue: nextModels,
+                accessImpact: false,
+              });
+            }
+          }
+        }
+      }
+    }
+    if (currentSnapshot.codingAgentConfigDoc && mergedAgents.length > 0) {
+      const allowedSystemAiRefs = collectApprovedRollbackSystemAiRefs({
+        currentCfg: currentSnapshot.codingAgentConfigDoc,
+        targetCfg: tgtCfgDoc,
+        partKind: 'model_service',
+        partName: svc,
+      });
+      validateRollbackAgentList({
+        agentsRaw: mergedAgents,
+        whereLabel: 'merged coding-agent-config.json',
+        currentCatalog,
+        currentGrantedServices: nextGrantedServices,
+        currentKilledServicesSet: nextKilledServicesSet,
+        allowedSystemAiRefs,
+      });
+    }
+  } else if (payload.part_kind === 'mcp_servers') {
+    const tgtCfgText = await readOptionalSnapshotFileObo(
+      opts.runSql,
+      opts.catalog,
+      opts.target,
+      payload.target_digest,
+      `config/${opts.target}/coding-agent-config.json`
+    );
+    if (!tgtCfgText || !currentSnapshot.codingAgentConfigDoc) {
+      throw new DraftRefused(
+        `coding-agent-config.json is missing in snapshot ${payload.target_digest.slice(0, 12)}`,
+        404,
+        'Choose an approved snapshot that includes coding-agent-config.json.'
+      );
+    }
+    const tgtCfg = parseJsonStrict(tgtCfgText, 'historical coding-agent-config.json');
+    if (!isObj(tgtCfg)) {
+      throw new DraftRefused(
+        'historical coding-agent-config.json must be a JSON object',
+        409,
+        'Choose another snapshot.'
+      );
+    }
+    const oldVal = currentSnapshot.codingAgentConfigDoc.mcp_servers ?? null;
+    const newVal = tgtCfg.mcp_servers ?? null;
+    if (!strictEqual(oldVal, newVal)) {
+      diffLines.push({
+        file: 'coding-agent-config.json',
+        path: 'mcp_servers',
+        op: newVal === null ? 'delete' : 'set',
+        oldValue: oldVal,
+        newValue: newVal,
+        accessImpact: false,
+      });
+    }
+  } else if (payload.part_kind === 'skills') {
+    const tgtCfgText = await readOptionalSnapshotFileObo(
+      opts.runSql,
+      opts.catalog,
+      opts.target,
+      payload.target_digest,
+      `config/${opts.target}/coding-agent-config.json`
+    );
+    if (!tgtCfgText || !currentSnapshot.codingAgentConfigDoc) {
+      throw new DraftRefused(
+        `coding-agent-config.json is missing in snapshot ${payload.target_digest.slice(0, 12)}`,
+        404,
+        'Choose an approved snapshot that includes coding-agent-config.json.'
+      );
+    }
+    const tgtCfg = parseJsonStrict(tgtCfgText, 'historical coding-agent-config.json');
+    if (!isObj(tgtCfg)) {
+      throw new DraftRefused(
+        'historical coding-agent-config.json must be a JSON object',
+        409,
+        'Choose another snapshot.'
+      );
+    }
+    const extractSkillsList = (doc: Record<string, unknown>): string[] => {
+      const s = doc.skills;
+      if (Array.isArray(s)) return s.filter((x): x is string => typeof x === 'string');
+      if (isObj(s) && Array.isArray(s.names)) return s.names.filter((x): x is string => typeof x === 'string');
+      return [];
+    };
+    const tgtSkillsList = extractSkillsList(tgtCfg);
+    for (const fqn of tgtSkillsList) {
+      const parts = fqn.split('.');
+      if (
+        parts.length === 3 &&
+        (parts[1] === 'cap_skills_beta' || parts[1] === 'cap_skills_stable') &&
+        parts[0] !== currentCatalog
+      ) {
+        throw new DraftRefused(
+          `invalid rollback config: skill ${JSON.stringify(fqn)} references catalog ${JSON.stringify(parts[0])}, expected ${JSON.stringify(currentCatalog)}`,
+          400,
+          'Select a snapshot created in this workspace catalog.'
+        );
+      }
+    }
+    const skillFilter = payload.part_name ?? '';
+    if (skillFilter) {
+      const matchesSkill = (fqn: string) => {
+        const last = fqn.split('.').pop() ?? '';
+        return last === skillFilter || last.startsWith(`${skillFilter}-v`);
+      };
+      const curSkillsList = extractSkillsList(currentSnapshot.codingAgentConfigDoc);
+      const nextSkillsList = [
+        ...curSkillsList.filter((s) => !matchesSkill(s)),
+        ...tgtSkillsList.filter((s) => matchesSkill(s)),
+      ];
+      if (!strictEqual(curSkillsList, nextSkillsList)) {
+        diffLines.push({
+          file: 'coding-agent-config.json',
+          path: `skills[${skillFilter}]`,
+          op: 'set',
+          oldValue: curSkillsList,
+          newValue: nextSkillsList,
+          accessImpact: false,
+        });
+      }
+    } else {
+      const oldVal = currentSnapshot.codingAgentConfigDoc.skills ?? null;
+      const newVal = tgtCfg.skills ?? null;
+      if (!strictEqual(oldVal, newVal)) {
+        diffLines.push({
+          file: 'coding-agent-config.json',
+          path: 'skills',
+          op: newVal === null ? 'delete' : 'set',
+          oldValue: oldVal,
+          newValue: newVal,
+          accessImpact: false,
+        });
+      }
+    }
+  } else if (payload.part_kind === 'coding_agent_config') {
+    const tgtCfgText = await readOptionalSnapshotFileObo(
+      opts.runSql,
+      opts.catalog,
+      opts.target,
+      payload.target_digest,
+      `config/${opts.target}/coding-agent-config.json`
+    );
+    if (!tgtCfgText || !currentSnapshot.codingAgentConfigDoc) {
+      throw new DraftRefused(
+        `coding-agent-config.json is missing in snapshot ${payload.target_digest.slice(0, 12)}`,
+        404,
+        'Choose an approved snapshot that includes coding-agent-config.json.'
+      );
+    }
+    const tgtCfg = parseJsonStrict(tgtCfgText, 'historical coding-agent-config.json');
+    if (!isObj(tgtCfg)) {
+      throw new DraftRefused(
+        'historical coding-agent-config.json must be a JSON object',
+        409,
+        'Choose another snapshot.'
+      );
+    }
+    const allowedSystemAiRefs = collectApprovedRollbackSystemAiRefs({
+      currentCfg: currentSnapshot.codingAgentConfigDoc,
+      targetCfg: tgtCfg,
+      partKind: 'coding_agent_config',
+      partName: payload.part_name,
+    });
+    const curAgents = Array.isArray(currentSnapshot.codingAgentConfigDoc.enabled_agents)
+      ? currentSnapshot.codingAgentConfigDoc.enabled_agents
+      : [];
+    const tgtAgents = Array.isArray(tgtCfg.enabled_agents) ? tgtCfg.enabled_agents : [];
+    const targetAgentFilter = payload.part_name ?? '';
+    let nextCfgDoc: Record<string, unknown>;
+    if (targetAgentFilter) {
+      const mergedAgents = structuredClone(curAgents) as Array<Record<string, unknown>>;
+      const tgtMatch = tgtAgents.find((a) => isObj(a) && a.agent === targetAgentFilter) as
+        | Record<string, unknown>
+        | undefined;
+      const curIdx = mergedAgents.findIndex((a) => isObj(a) && a.agent === targetAgentFilter);
+      if (tgtMatch) {
+        if (curIdx >= 0) mergedAgents[curIdx] = structuredClone(tgtMatch);
+        else mergedAgents.push(structuredClone(tgtMatch));
+      } else if (curIdx >= 0) {
+        mergedAgents.splice(curIdx, 1);
+      }
+      nextCfgDoc = {
+        ...currentSnapshot.codingAgentConfigDoc,
+        enabled_agents: mergedAgents,
+        ...(tgtCfg.default_agent === targetAgentFilter ? { default_agent: targetAgentFilter } : {}),
+      };
+    } else {
+      nextCfgDoc = tgtCfg;
+    }
+
+    validateAgentListAgainstCurrent(
+      nextCfgDoc.enabled_agents,
+      'historical coding-agent-config.json',
+      allowedSystemAiRefs
+    );
+    if (isObj(nextCfgDoc.smart_defaults)) {
+      const tiers: unknown[] = Array.isArray(nextCfgDoc.smart_defaults.tiers) ? nextCfgDoc.smart_defaults.tiers : [];
+      for (let i = 0; i < tiers.length; i++) {
+        const tier = tiers[i];
+        if (!isObj(tier) || typeof tier.recommended_model !== 'string') continue;
+        const rm = tier.recommended_model;
+        if (rm === 'cap_assistant' || rm.endsWith('.cap_gateway.cap_assistant') || rm === 'system.ai.cap_assistant') {
+          throw new DraftRefused(
+            `invalid rollback config: smart_defaults.tiers[${i}].recommended_model references admin-only cap_assistant`,
+            400,
+            'cap_assistant cannot appear in developer smart_defaults.'
+          );
+        }
+        if (rm.startsWith('system.ai.')) {
+          if (!DIRECT_SYSTEM_AI_MODEL_RE.test(rm)) {
+            throw new DraftRefused(
+              `invalid rollback config: smart_defaults.tiers[${i}].recommended_model (${JSON.stringify(rm)}) is not a valid system.ai.<model> FQN`,
+              400,
+              'Ensure every direct system.ai.<model> FQN matches ^system.ai.[A-Za-z0-9][A-Za-z0-9._-]{0,127}$.'
+            );
+          }
+          if (!allowedSystemAiRefs.has(`smart_defaults|${rm}`)) {
+            throw new DraftRefused(
+              `invalid rollback config: smart_defaults.tiers[${i}].recommended_model introduces unapproved direct system.ai model ${JSON.stringify(rm)}`,
+              400,
+              'Rolling back can only preserve or restore direct system.ai.* refs already present in the approved snapshot.'
+            );
+          }
+        }
+      }
+    }
+
+    for (const key of ['default_agent', 'enabled_agents', 'smart_defaults'] as const) {
+      const oldVal = currentSnapshot.codingAgentConfigDoc[key] ?? null;
+      const newVal = nextCfgDoc[key] ?? null;
+      if (!strictEqual(oldVal, newVal)) {
+        diffLines.push({
+          file: 'coding-agent-config.json',
+          path: key,
+          op: newVal === null ? 'delete' : 'set',
+          oldValue: oldVal,
+          newValue: newVal,
+          accessImpact: false,
+        });
+      }
+    }
+  } else if (payload.part_kind === 'client_pins') {
+    const [curClientText, tgtClientText] = await Promise.all([
+      readOptionalSnapshotFileObo(
+        opts.runSql,
+        opts.catalog,
+        opts.target,
+        currentSnapshot.installedDigest,
+        `config/${opts.target}/client.json`
+      ),
+      readOptionalSnapshotFileObo(
+        opts.runSql,
+        opts.catalog,
+        opts.target,
+        payload.target_digest,
+        `config/${opts.target}/client.json`
+      ),
+    ]);
+    if (tgtClientText === null) {
+      throw new DraftRefused(
+        `client.json is missing in snapshot ${payload.target_digest.slice(0, 12)}`,
+        404,
+        'Choose an approved snapshot that includes config/<env>/client.json.'
+      );
+    }
+    const curClient = curClientText ? parseJsonStrict(curClientText, 'current client.json') : null;
+    const tgtClient = parseJsonStrict(tgtClientText, 'historical client.json');
+    if (!isObj(tgtClient) || Object.keys(tgtClient).length === 0) {
+      throw new DraftRefused('historical client.json must be a non-empty JSON object', 400, 'Choose another snapshot.');
+    }
+    if (!strictEqual(curClient, tgtClient)) {
+      diffLines.push({
+        file: 'client.json',
+        path: 'client_pins',
+        op: 'set',
+        oldValue: curClient,
+        newValue: tgtClient,
+        accessImpact: false,
+      });
+    }
+  } else {
+    // kill_switch
+    const tgtKsText = await readOptionalSnapshotFileObo(
+      opts.runSql,
+      opts.catalog,
+      opts.target,
+      payload.target_digest,
+      `config/${opts.target}/kill-switch.json`
+    );
+    if (tgtKsText === null) {
+      throw new DraftRefused(
+        `kill-switch.json is missing in snapshot ${payload.target_digest.slice(0, 12)}`,
+        404,
+        'Choose an approved snapshot that includes config/<env>/kill-switch.json.'
+      );
+    }
+    const tgtKs = parseJsonStrict(tgtKsText, 'historical kill-switch.json');
+    if (!isObj(tgtKs) || !Array.isArray(tgtKs.killed_model_services)) {
+      throw new DraftRefused(
+        'historical kill-switch.json is missing killed_model_services array',
+        400,
+        'Choose another snapshot.'
+      );
+    }
+    for (const svc of tgtKs.killed_model_services) {
+      if (typeof svc !== 'string' || !currentDefinedServices.has(svc)) {
+        throw new DraftRefused(
+          `invalid rollback config: historical kill-switch.json lists ${JSON.stringify(svc)}, which is not in current defined model services`,
+          400,
+          'Choose a snapshot whose killed_model_services only names currently defined org model services.'
+        );
+      }
+    }
+    const oldKs = currentSnapshot.killSwitchDoc?.killed_model_services ?? [];
+    const newKs = tgtKs.killed_model_services;
+    if (!strictEqual(oldKs, newKs)) {
+      touchesAccess = false;
+      diffLines.push({
+        file: 'kill-switch.json',
+        path: 'killed_model_services',
+        op: 'set',
+        oldValue: oldKs,
+        newValue: newKs,
+        accessImpact: false,
+      });
+    }
+  }
+
+  if (diffLines.length === 0) {
+    const partDesc = payload.part_name ? `${payload.part_kind}:${payload.part_name}` : payload.part_kind;
+    throw new DraftRefused(
+      `nothing to draft: part ${JSON.stringify(partDesc)} in snapshot ${payload.target_digest.slice(0, 12)} already matches currently applied inputs`,
+      400,
+      'Select an earlier approved snapshot where this part differs from the currently applied version.'
+    );
+  }
+
+  const unicodeScan = escapeVisibleUnicode(`${JSON.stringify(diffLines)}\n${noteRes.value}`);
+  const warnings: string[] = [];
+  if (payload.part_kind === 'model_service') {
+    warnings.push(MODEL_SERVICE_ROLLBACK_ROUTING_NOTE);
+  }
+  if (unicodeScan.hasInvisible) {
+    warnings.push(
+      `Invisible or private-use Unicode characters (${unicodeScan.count}) were detected in the historical snapshot and escaped as <U+XXXX> below.`
+    );
+  }
+
+  const changeId = opts.changeId as string;
+  const partLabel = payload.part_name ? `${payload.part_kind} '${payload.part_name}'` : payload.part_kind;
+  const summary = `Roll back ${partLabel} to approved snapshot ${payload.target_digest.slice(0, 12)} in change set '${changeId}'`;
+
+  return {
+    changeId,
+    payload,
+    editsJson,
+    diffLines,
+    touchesAccess,
+    kitYamlHasComments: kitYamlTouched && currentSnapshot.kitYamlHasComments,
+    warnings,
+    hasInvisibleUnicode: unicodeScan.hasInvisible,
+    baseRelease: currentSnapshot.baseRelease,
+    installedDigest: currentSnapshot.installedDigest,
+    note: noteRes.value,
+    summary,
+  };
+}
+
 function hasForbiddenScimChars(value: string): boolean {
   for (let i = 0; i < value.length; i++) {
     const code = value.charCodeAt(i);
@@ -3070,6 +4309,16 @@ export function createDraftLauncher(env: KitEnv & { warehouse: string }, deps: D
       return { me: who, install: rec };
     });
 
+    const hasCovers =
+      Boolean(v.coversSkills?.length) || Boolean(v.coversMcpServers?.length) || Boolean(v.coversHarnesses?.length);
+    const adoptEditsJson = hasCovers
+      ? JSON.stringify({
+          ...(v.coversSkills?.length ? { covers_skills: v.coversSkills } : {}),
+          ...(v.coversMcpServers?.length ? { covers_mcp_servers: v.coversMcpServers } : {}),
+          ...(v.coversHarnesses?.length ? { covers_harnesses: v.coversHarnesses } : {}),
+        })
+      : null;
+
     const jobId = await findDraftJobId();
     const started = await launchDraftJob(jobId, {
       action: 'adopt',
@@ -3085,6 +4334,7 @@ export function createDraftLauncher(env: KitEnv & { warehouse: string }, deps: D
       margin: v.margin,
       note: v.note,
       by: me,
+      ...(adoptEditsJson ? { edits_json: adoptEditsJson } : {}),
     });
 
     return {
@@ -3472,6 +4722,90 @@ export function createDraftLauncher(env: KitEnv & { warehouse: string }, deps: D
     };
   };
 
+  const launchAddModelService = async (
+    req: Request,
+    asUser: AsUser,
+    v: ValidatedAddModelServiceInput
+  ): Promise<LaunchedDraftRun> => {
+    assertReady();
+    if (Buffer.byteLength(v.editsJson, 'utf8') > MAX_EDITS_BYTES) {
+      throw new DraftRefused(
+        `edits_json exceeds maximum allowed size of ${MAX_EDITS_BYTES} bytes`,
+        400,
+        'Keep the model service payload within 8 KB and retry.'
+      );
+    }
+
+    const { me, install } = await asUser(req, async () => {
+      const who = await readCurrentUserObo();
+      const rec = await readRequiredInstallRecordObo();
+      assertInputsDigestAndNoDrift(rec, v.expectedInstalledDigest, v.expectedBaseRelease);
+      return { me: who, install: rec };
+    });
+
+    const jobId = await findDraftJobId();
+    const started = await launchDraftJob(jobId, {
+      action: 'add_model_service',
+      change_id: v.changeId,
+      base_release: install.baseRelease,
+      installed_digest: install.installedDigest,
+      edits_json: v.editsJson,
+      note: v.note,
+      by: me,
+    });
+
+    return {
+      runId: started.run,
+      jobId,
+      url: started.url,
+      changeId: v.changeId,
+      action: 'add_model_service',
+      changeUrl: `/change-sets/${encodeURIComponent(v.changeId)}`,
+    };
+  };
+
+  const launchRollbackPart = async (
+    req: Request,
+    asUser: AsUser,
+    v: ValidatedRollbackPartInput
+  ): Promise<LaunchedDraftRun> => {
+    assertReady();
+    if (Buffer.byteLength(v.editsJson, 'utf8') > MAX_EDITS_BYTES) {
+      throw new DraftRefused(
+        `edits_json exceeds maximum allowed size of ${MAX_EDITS_BYTES} bytes`,
+        400,
+        'Keep the rollback payload within 8 KB and retry.'
+      );
+    }
+
+    const { me, install } = await asUser(req, async () => {
+      const who = await readCurrentUserObo();
+      const rec = await readRequiredInstallRecordObo();
+      assertInputsDigestAndNoDrift(rec, v.expectedInstalledDigest, v.expectedBaseRelease);
+      return { me: who, install: rec };
+    });
+
+    const jobId = await findDraftJobId();
+    const started = await launchDraftJob(jobId, {
+      action: 'rollback_part',
+      change_id: v.changeId,
+      base_release: install.baseRelease,
+      installed_digest: install.installedDigest,
+      edits_json: v.editsJson,
+      note: v.note,
+      by: me,
+    });
+
+    return {
+      runId: started.run,
+      jobId,
+      url: started.url,
+      changeId: v.changeId,
+      action: 'rollback_part',
+      changeUrl: `/change-sets/${encodeURIComponent(v.changeId)}`,
+    };
+  };
+
   return {
     ready,
     assertReady,
@@ -3487,6 +4821,8 @@ export function createDraftLauncher(env: KitEnv & { warehouse: string }, deps: D
     launchEditPrices,
     launchEditEvalSuite,
     launchDraftSkillVersion,
+    launchAddModelService,
+    launchRollbackPart,
   };
 }
 
@@ -3505,7 +4841,9 @@ export type QuickDraftKind =
   | 'set_skills_config'
   | 'set_smart_defaults'
   | 'draft_skill_version'
-  | 'set_enabled_skills';
+  | 'set_enabled_skills'
+  | 'add_model_service'
+  | 'rollback_part';
 
 export interface DraftRoutesDeps {
   draftConfirmStore?: DraftConfirmStore;
@@ -3665,6 +5003,8 @@ export function registerDraftRoutes(
         'set_smart_defaults',
         'draft_skill_version',
         'set_enabled_skills',
+        'add_model_service',
+        'rollback_part',
       ]);
       if (!validKinds.has(kind)) {
         throw new DraftRefused(
@@ -4111,6 +5451,110 @@ export function registerDraftRoutes(
         });
       }
 
+      if (kind === 'add_model_service') {
+        const prepared = await prepareAddModelServiceDraft({
+          catalog: env.catalog,
+          target: env.target,
+          kitFolder: env.kitFolder,
+          apiCall: oboApiCall,
+          runSql: oboRunSql,
+          changeId: body.changeId,
+          payload: {
+            service_name: body.serviceName ?? body.service_name,
+            primary_model: body.primaryModel ?? body.primary_model,
+            ...(body.fallbackModel !== undefined || body.fallback_model !== undefined
+              ? { fallback_model: body.fallbackModel ?? body.fallback_model }
+              : {}),
+            ...(body.acknowledgedFallbackCompatibility !== undefined ||
+            body.acknowledged_fallback_compatibility !== undefined
+              ? {
+                  acknowledgedFallbackCompatibility:
+                    body.acknowledgedFallbackCompatibility ?? body.acknowledged_fallback_compatibility,
+                }
+              : {}),
+            ...(body.comment !== undefined ? { comment: body.comment } : {}),
+            ...(body.addToExtraModelServices !== undefined || body.add_to_extra_model_services !== undefined
+              ? { add_to_extra_model_services: body.addToExtraModelServices ?? body.add_to_extra_model_services }
+              : {}),
+            ...(body.addToClaudeModels !== undefined || body.add_to_claude_models !== undefined
+              ? { add_to_claude_models: body.addToClaudeModels ?? body.add_to_claude_models }
+              : {}),
+            ...(body.addToCodexModels !== undefined || body.add_to_codex_models !== undefined
+              ? { add_to_codex_models: body.addToCodexModels ?? body.add_to_codex_models }
+              : {}),
+            ...(body.modelLabel !== undefined || body.model_label !== undefined
+              ? { model_label: body.modelLabel ?? body.model_label }
+              : {}),
+          },
+          note: body.note,
+        });
+        return draftConfirmStore.signDraftProposal({
+          userId,
+          sessionId: QUICK_UI_SESSION_ID,
+          action: 'add_model_service',
+          displayAction: 'add_model_service',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          params: {
+            changeId: prepared.changeId,
+            serviceName: prepared.payload.service_name,
+            primaryModel: prepared.payload.primary_model,
+            ...(prepared.payload.fallback_model ? { fallbackModel: prepared.payload.fallback_model } : {}),
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+          warnings: prepared.warnings,
+          ...(prepared.payload.fallback_model ? { requiresFallbackCompatibilityAck: true } : {}),
+        });
+      }
+
+      if (kind === 'rollback_part') {
+        const prepared = await prepareRollbackPartDraft({
+          catalog: env.catalog,
+          target: env.target,
+          kitFolder: env.kitFolder,
+          apiCall: oboApiCall,
+          runSql: oboRunSql,
+          changeId: body.changeId,
+          payload: {
+            target_digest: body.targetDigest ?? body.target_digest,
+            part_kind: body.partKind ?? body.part_kind,
+            ...(body.partName !== undefined || body.part_name !== undefined
+              ? { part_name: body.partName ?? body.part_name }
+              : {}),
+          },
+          note: body.note,
+        });
+        return draftConfirmStore.signDraftProposal({
+          userId,
+          sessionId: QUICK_UI_SESSION_ID,
+          action: 'rollback_part',
+          displayAction: 'rollback_part',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          params: {
+            changeId: prepared.changeId,
+            targetDigest: prepared.payload.target_digest,
+            partKind: prepared.payload.part_kind,
+            ...(prepared.payload.part_name ? { partName: prepared.payload.part_name } : {}),
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+          warnings: prepared.warnings,
+          hasInvisibleUnicode: prepared.hasInvisibleUnicode,
+        });
+      }
+
       const prepared = await prepareSetHarnessModelsDraft({
         catalog: env.catalog,
         target: env.target,
@@ -4180,8 +5624,10 @@ export function registerDraftRoutes(
     }
 
     const acknowledgedRisks = body.acknowledgedRisks !== undefined ? body.acknowledgedRisks : body.acknowledged_risks;
+    const acknowledgedFallbackCompatibility = body.acknowledgedFallbackCompatibility;
     const started = draftConfirmStore.beginDraftConfirm(proposalToken, userId, QUICK_UI_SESSION_ID, {
       acknowledgedRisks,
+      acknowledgedFallbackCompatibility,
     });
     if (!started.ok) {
       res.status(started.status).json({
@@ -4200,6 +5646,18 @@ export function registerDraftRoutes(
             'Explicit risk acknowledgement (acknowledgedRisks: true) is required to confirm this draft',
             400,
             'Review all 4 risks on the confirmation card and check the acknowledgement box before confirming.'
+          );
+        }
+      }
+      if (
+        proposal.requiresFallbackCompatibilityAck === true ||
+        (proposal.action === 'add_model_service' && Boolean(proposal.params.fallbackModel))
+      ) {
+        if (acknowledgedFallbackCompatibility !== true) {
+          throw new DraftRefused(
+            'Explicit fallback compatibility acknowledgement (acknowledgedFallbackCompatibility: true) is required when fallback_model is set',
+            400,
+            'Verify that the fallback model accepts every parameter the primary model takes (adaptive thinking included) and check the acknowledgement box before confirming.'
           );
         }
       }
@@ -4291,6 +5749,34 @@ export function registerDraftRoutes(
         } catch {
           // Best-effort cleanup registration only.
         }
+      } else if (proposal.action === 'add_model_service') {
+        const checked = validateAddModelServiceDraftInput(
+          {
+            changeId: proposal.changeId,
+            editsJson: proposal.editsJson,
+            acknowledgedFallbackCompatibility,
+            note: typeof proposal.params.note === 'string' ? proposal.params.note : '',
+            expectedInstalledDigest: proposal.installedDigest,
+            expectedBaseRelease: proposal.baseRelease,
+          },
+          env.target
+        );
+        if (!checked.ok) {
+          throw new DraftRefused(checked.error, 400, checked.nextAction);
+        }
+        launched = await launcher.launchAddModelService(req, asUser, checked.value);
+      } else if (proposal.action === 'rollback_part') {
+        const checked = validateRollbackPartDraftInput({
+          changeId: proposal.changeId,
+          editsJson: proposal.editsJson,
+          note: typeof proposal.params.note === 'string' ? proposal.params.note : '',
+          expectedInstalledDigest: proposal.installedDigest,
+          expectedBaseRelease: proposal.baseRelease,
+        });
+        if (!checked.ok) {
+          throw new DraftRefused(checked.error, 400, checked.nextAction);
+        }
+        launched = await launcher.launchRollbackPart(req, asUser, checked.value);
       } else {
         throw new DraftRefused(
           `unsupported quick-confirm action ${JSON.stringify(proposal.action)}`,

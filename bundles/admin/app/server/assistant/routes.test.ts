@@ -1061,6 +1061,7 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
           return Promise.resolve([[JSON.stringify({ killed_model_services: ['coding_codex'] })]]);
         }
         if (stmt.includes('/coding-agent-config.json')) {
+          const isHist = stmt.includes('/cccc');
           return Promise.resolve([
             [
               JSON.stringify({
@@ -1074,10 +1075,13 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
                     },
                   },
                 ],
-                mcp_servers: { names: ['system.ai.genie_one_mcp'] },
+                mcp_servers: { names: isHist ? ['system.ai.databricks_docs'] : ['system.ai.genie_one_mcp'] },
               }),
             ],
           ]);
+        }
+        if (params?.tbl?.includes('change_approvals_v1') && params?.digest) {
+          return Promise.resolve([['1']]);
         }
         return Promise.resolve([]);
       },
@@ -1220,6 +1224,23 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
         names: ['cap_cat.cap_skills_stable.release-notes-v2'],
         note: 'Enable release-notes-v2',
       },
+      propose_draft_add_model_service: {
+        changeId: 'add-svc-sonnet-next',
+        serviceName: 'coding_sonnet_next',
+        primaryModel: 'system.ai.databricks-claude-sonnet-4-6',
+        fallbackModel: 'system.ai.databricks-claude-sonnet-4-5',
+        acknowledgedFallbackCompatibility: true,
+        addToExtraModelServices: true,
+        addToClaudeModels: true,
+        addToCodexModels: false,
+        note: 'Add candidate model service',
+      },
+      propose_draft_rollback_part: {
+        changeId: 'rollback-mcp-1',
+        targetDigest: 'c'.repeat(64),
+        partKind: 'mcp_servers',
+        note: 'Roll back MCP list',
+      },
     };
 
     for (const prefixedName of ASSISTANT_DRAFT_TOOL_NAMES) {
@@ -1236,7 +1257,12 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
       const text = raw.content[0].text;
       const inner = text.slice(text.indexOf('\n') + 1, text.lastIndexOf('\n</untrusted_data>'));
       const parsed = JSON.parse(inner) as {
-        proposal: { proposalToken: string; action: string; requiresRiskAcknowledgement?: boolean };
+        proposal: {
+          proposalToken: string;
+          action: string;
+          requiresRiskAcknowledgement?: boolean;
+          requiresFallbackCompatibilityAck?: boolean;
+        };
       };
       if (shortName === 'propose_draft_offer_system_ai_model') {
         expect(parsed.proposal.requiresRiskAcknowledgement).toBe(true);
@@ -1251,11 +1277,25 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
           expect(deniedRes.status).toBe(400);
         }
       }
+      if (shortName === 'propose_draft_add_model_service') {
+        expect(parsed.proposal.requiresFallbackCompatibilityAck).toBe(true);
+        for (const badAck of [undefined, false, 'true', 1]) {
+          const deniedRes = await invoke('POST', '/api/cc/assistant/confirm-draft', {
+            headers: { 'x-forwarded-email': 'alice@example.com' },
+            body: {
+              proposalToken: parsed.proposal.proposalToken,
+              ...(badAck !== undefined ? { acknowledgedFallbackCompatibility: badAck } : {}),
+            },
+          });
+          expect(deniedRes.status).toBe(400);
+        }
+      }
       const confirmRes = await invoke('POST', '/api/cc/assistant/confirm-draft', {
         headers: { 'x-forwarded-email': 'alice@example.com' },
         body: {
           proposalToken: parsed.proposal.proposalToken,
           ...(parsed.proposal.requiresRiskAcknowledgement ? { acknowledgedRisks: true } : {}),
+          ...(parsed.proposal.requiresFallbackCompatibilityAck ? { acknowledgedFallbackCompatibility: true } : {}),
         },
       });
       expect(confirmRes.status, `confirm-draft failed for ${shortName}`).toBe(202);

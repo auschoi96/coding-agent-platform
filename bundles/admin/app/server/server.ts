@@ -23,6 +23,7 @@ import { DraftConfirmStore } from './assistant/draft-confirm';
 import { registerAssistantRoutes } from './assistant/routes';
 import { registerGettingStarted } from './getting-started';
 import { registerActionRoutes } from './actions/routes';
+import { registerPartsRoutes } from './parts';
 import { MAX_STAGE_JSON_BODY, StagedSkillStore, registerSkillStagingRoutes } from './skills-staging';
 
 const env = kitEnv();
@@ -128,6 +129,7 @@ createApp({
       registerGettingStarted(app, asUser, { ...env, warehouse }); // M2: First-Time Experience checklist
       registerWarmup(app, asUser, { warehouse }); // II-3: lightweight SELECT 1 warehouse warm-up on app open
       registerActionRoutes(app, asUser, { ...env, warehouse }); // Release L: Closed App Actions Broker
+      registerPartsRoutes(app, asUser, { ...env, warehouse }, { spApiCall: (_m, path, query) => get(path, query) }); // Item 9: Parts & access
     });
   },
 }).catch(console.error);

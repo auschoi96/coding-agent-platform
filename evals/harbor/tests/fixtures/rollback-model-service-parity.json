@@ -1,0 +1,205 @@
+{
+  "catalog": "test_cat",
+  "env": "prod",
+  "cases": [
+    {
+      "id": "target_killed_not_routed",
+      "part_name": "coding_fast",
+      "current": {
+        "extra_model_services": ["coding_opus"],
+        "model_labels": {
+          "coding_default": "Coding default",
+          "coding_fast": "Coding fast",
+          "coding_opus": "Coding opus",
+          "coding_codex": "Coding codex"
+        },
+        "killed_model_services": [],
+        "agent_model_services": [
+          "test_cat.cap_gateway.coding_default",
+          "test_cat.cap_gateway.coding_fast"
+        ]
+      },
+      "target": {
+        "extra_model_services": ["coding_opus"],
+        "model_labels": {
+          "coding_default": "Coding default",
+          "coding_fast": "Coding fast",
+          "coding_opus": "Coding opus",
+          "coding_codex": "Coding codex"
+        },
+        "killed_model_services": ["coding_fast"],
+        "agent_model_services": [
+          "test_cat.cap_gateway.coding_default"
+        ]
+      },
+      "expected": {
+        "ok": true,
+        "touched_files": ["coding-agent-config.json", "kill-switch.json"],
+        "touches_access": true,
+        "kill_switch_diff": {
+          "oldValue": [],
+          "newValue": ["coding_fast"],
+          "accessImpact": true
+        },
+        "extra_model_services_diff": null
+      }
+    },
+    {
+      "id": "target_killed_still_routed",
+      "part_name": "coding_fast",
+      "current": {
+        "extra_model_services": ["coding_opus"],
+        "model_labels": {
+          "coding_default": "Coding default",
+          "coding_fast": "Coding fast",
+          "coding_opus": "Coding opus",
+          "coding_codex": "Coding codex"
+        },
+        "killed_model_services": [],
+        "agent_model_services": [
+          "test_cat.cap_gateway.coding_default",
+          "test_cat.cap_gateway.coding_fast"
+        ]
+      },
+      "target": {
+        "extra_model_services": ["coding_opus"],
+        "model_labels": {
+          "coding_default": "Coding default",
+          "coding_fast": "Coding fast",
+          "coding_opus": "Coding opus",
+          "coding_codex": "Coding codex"
+        },
+        "killed_model_services": ["coding_fast"],
+        "agent_model_services": [
+          "test_cat.cap_gateway.coding_default",
+          "test_cat.cap_gateway.coding_fast"
+        ]
+      },
+      "expected": {
+        "ok": false,
+        "error_contains": "references model service 'coding_fast' which is currently killed"
+      }
+    },
+    {
+      "id": "target_unkilled_svc",
+      "part_name": "coding_fast",
+      "current": {
+        "extra_model_services": ["coding_opus"],
+        "model_labels": {
+          "coding_default": "Coding default",
+          "coding_fast": "Coding fast",
+          "coding_opus": "Coding opus",
+          "coding_codex": "Coding codex"
+        },
+        "killed_model_services": ["coding_fast"],
+        "agent_model_services": [
+          "test_cat.cap_gateway.coding_default"
+        ]
+      },
+      "target": {
+        "extra_model_services": ["coding_opus"],
+        "model_labels": {
+          "coding_default": "Coding default",
+          "coding_fast": "Coding fast",
+          "coding_opus": "Coding opus",
+          "coding_codex": "Coding codex"
+        },
+        "killed_model_services": [],
+        "agent_model_services": [
+          "test_cat.cap_gateway.coding_default"
+        ]
+      },
+      "expected": {
+        "ok": true,
+        "touched_files": ["kill-switch.json"],
+        "touches_access": true,
+        "kill_switch_diff": {
+          "oldValue": ["coding_fast"],
+          "newValue": [],
+          "accessImpact": true
+        },
+        "extra_model_services_diff": null
+      }
+    },
+    {
+      "id": "target_restored_extra_model_services",
+      "part_name": "coding_opus",
+      "current": {
+        "extra_model_services": [],
+        "model_labels": {
+          "coding_default": "Coding default",
+          "coding_fast": "Coding fast",
+          "coding_codex": "Coding codex"
+        },
+        "killed_model_services": [],
+        "agent_model_services": [
+          "test_cat.cap_gateway.coding_default"
+        ]
+      },
+      "target": {
+        "extra_model_services": ["coding_opus"],
+        "model_labels": {
+          "coding_default": "Coding default",
+          "coding_fast": "Coding fast",
+          "coding_opus": "Coding opus",
+          "coding_codex": "Coding codex"
+        },
+        "killed_model_services": [],
+        "agent_model_services": [
+          "test_cat.cap_gateway.coding_default",
+          "test_cat.cap_gateway.coding_opus"
+        ]
+      },
+      "expected": {
+        "ok": true,
+        "touched_files": ["coding-agent-config.json", "kit.yaml"],
+        "touches_access": true,
+        "kill_switch_diff": null,
+        "extra_model_services_diff": {
+          "oldValue": [],
+          "newValue": ["coding_opus"],
+          "accessImpact": true
+        }
+      }
+    },
+    {
+      "id": "target_different_overlay_routing",
+      "part_name": "coding_default",
+      "current": {
+        "extra_model_services": ["coding_opus"],
+        "model_labels": {
+          "coding_default": "Cur Label",
+          "coding_fast": "Coding fast",
+          "coding_opus": "Coding opus",
+          "coding_codex": "Coding codex"
+        },
+        "killed_model_services": [],
+        "agent_model_services": [
+          "test_cat.cap_gateway.coding_default"
+        ],
+        "overlay_model": "models/system.ai.databricks-claude-sonnet-5-5"
+      },
+      "target": {
+        "extra_model_services": ["coding_opus"],
+        "model_labels": {
+          "coding_default": "Old Label",
+          "coding_fast": "Coding fast",
+          "coding_opus": "Coding opus",
+          "coding_codex": "Coding codex"
+        },
+        "killed_model_services": [],
+        "agent_model_services": [
+          "test_cat.cap_gateway.coding_default"
+        ],
+        "overlay_model": "models/system.ai.databricks-claude-opus-4-6"
+      },
+      "expected": {
+        "ok": true,
+        "touched_files": ["kit.yaml"],
+        "touches_access": false,
+        "kill_switch_diff": null,
+        "extra_model_services_diff": null
+      }
+    }
+  ]
+}

@@ -686,6 +686,7 @@ function makeCapturingToolDeps(captured: CapturedSql[], currentSource: () => str
       return Promise.resolve([[JSON.stringify({ killed_model_services: ['coding_codex'] })]]);
     }
     if (statement.includes('/config/prod/coding-agent-config.json')) {
+      const isHistorical = statement.includes('/cccc');
       return Promise.resolve([
         [
           JSON.stringify({
@@ -699,10 +700,15 @@ function makeCapturingToolDeps(captured: CapturedSql[], currentSource: () => str
                 },
               },
             ],
-            mcp_servers: { names: ['system.ai.genie_one_mcp'] },
+            mcp_servers: {
+              names: isHistorical ? ['system.ai.databricks_docs'] : ['system.ai.genie_one_mcp'],
+            },
           }),
         ],
       ]);
+    }
+    if (params?.tbl?.includes('change_approvals_v1') && params?.digest) {
+      return Promise.resolve([['1']]);
     }
     if (params?.tbl?.includes('harbor_gate_results')) {
       return Promise.resolve([['job-123', 'no_detectable_change', 'safe', 'no']]);
@@ -812,6 +818,23 @@ async function invokeAllAssistantTools(tools: AssistantToolsList, setSource: (s:
       agent: 'CODING_AGENT_CLAUDE_CODE',
       modelServices: [`${TEST_CATALOG}.cap_gateway.coding_default`, `${TEST_CATALOG}.cap_gateway.coding_fast`],
       defaultModels: { default_model: `${TEST_CATALOG}.cap_gateway.coding_fast` },
+      note: 'Schema contract check',
+    },
+    propose_draft_add_model_service: {
+      changeId: 'chg-add-svc-1',
+      serviceName: 'coding_sonnet_next',
+      primaryModel: 'system.ai.databricks-claude-sonnet-4-6',
+      fallbackModel: 'system.ai.databricks-claude-sonnet-4-5',
+      acknowledgedFallbackCompatibility: true,
+      addToExtraModelServices: true,
+      addToClaudeModels: true,
+      addToCodexModels: false,
+      note: 'Schema contract check',
+    },
+    propose_draft_rollback_part: {
+      changeId: 'chg-rb-1',
+      targetDigest: 'c'.repeat(64),
+      partKind: 'mcp_servers',
       note: 'Schema contract check',
     },
     check_viewer_readiness: {

@@ -31,6 +31,7 @@ import {
   SAFE_ID_RE,
   createDraftLauncher,
   hasPathMeta,
+  validateAddModelServiceDraftInput,
   validateAdoptInput,
   validateEditCodingAgentConfigDraftInput,
   validateEditEvalSuiteDraftInput,
@@ -39,6 +40,7 @@ import {
   validateEditPricesDraftInput,
   validateOfferSystemAiModelDraftInput,
   validatePromoteBaselineInput,
+  validateRollbackPartDraftInput,
   validateSetHarnessModelsDraftInput,
   type LaunchedDraftRun,
   type ValidatedAdoptInput,
@@ -679,6 +681,11 @@ export function registerAssistantRoutes(
             ...(input.gateWeakeningWarnings !== undefined
               ? { gateWeakeningWarnings: input.gateWeakeningWarnings }
               : {}),
+            ...(input.warnings !== undefined ? { warnings: input.warnings } : {}),
+            ...(input.hasInvisibleUnicode !== undefined ? { hasInvisibleUnicode: input.hasInvisibleUnicode } : {}),
+            ...(input.requiresFallbackCompatibilityAck !== undefined
+              ? { requiresFallbackCompatibilityAck: input.requiresFallbackCompatibilityAck }
+              : {}),
           });
           pendingDrafts.push(proposal);
           return proposal;
@@ -802,8 +809,10 @@ export function registerAssistantRoutes(
     }
 
     const acknowledgedRisks = body.acknowledgedRisks !== undefined ? body.acknowledgedRisks : body.acknowledged_risks;
+    const acknowledgedFallbackCompatibility = body.acknowledgedFallbackCompatibility;
     const started = draftConfirmStore.beginDraftConfirm(proposalToken, userId, undefined, {
       acknowledgedRisks,
+      acknowledgedFallbackCompatibility,
     });
     if (!started.ok) {
       res.status(started.status).json({
@@ -821,6 +830,18 @@ export function registerAssistantRoutes(
             'Explicit risk acknowledgement (acknowledgedRisks: true) is required to confirm this draft',
             400,
             'Review all 4 risks on the confirmation card and check the acknowledgement box before confirming.'
+          );
+        }
+      }
+      if (
+        proposal.requiresFallbackCompatibilityAck === true ||
+        (proposal.action === 'add_model_service' && Boolean(proposal.params.fallbackModel))
+      ) {
+        if (acknowledgedFallbackCompatibility !== true) {
+          throw new DraftRefused(
+            'Explicit fallback compatibility acknowledgement (acknowledgedFallbackCompatibility: true) is required when fallback_model is set',
+            400,
+            'Verify that the fallback model accepts every parameter the primary model takes (adaptive thinking included) and check the acknowledgement box before confirming.'
           );
         }
       }
@@ -865,6 +886,34 @@ export function registerAssistantRoutes(
           throw new DraftRefused(checked.error, 400, checked.nextAction);
         }
         launched = await draftLauncher.launchEditCodingAgentConfig(req, asUser, checked.value);
+      } else if (proposal.action === 'add_model_service') {
+        const checked = validateAddModelServiceDraftInput(
+          {
+            changeId: proposal.changeId,
+            editsJson: proposal.editsJson,
+            acknowledgedFallbackCompatibility,
+            note: typeof proposal.params.note === 'string' ? proposal.params.note : '',
+            expectedInstalledDigest: proposal.installedDigest,
+            expectedBaseRelease: proposal.baseRelease,
+          },
+          env.target
+        );
+        if (!checked.ok) {
+          throw new DraftRefused(checked.error, 400, checked.nextAction);
+        }
+        launched = await draftLauncher.launchAddModelService(req, asUser, checked.value);
+      } else if (proposal.action === 'rollback_part') {
+        const checked = validateRollbackPartDraftInput({
+          changeId: proposal.changeId,
+          editsJson: proposal.editsJson,
+          note: typeof proposal.params.note === 'string' ? proposal.params.note : '',
+          expectedInstalledDigest: proposal.installedDigest,
+          expectedBaseRelease: proposal.baseRelease,
+        });
+        if (!checked.ok) {
+          throw new DraftRefused(checked.error, 400, checked.nextAction);
+        }
+        launched = await draftLauncher.launchRollbackPart(req, asUser, checked.value);
       } else if (proposal.action === 'draft_skill_version') {
         const checked = validateDraftSkillVersionInput({
           changeId: proposal.changeId,

@@ -16,6 +16,7 @@ const TEST_KIT: ContextView = {
 vi.mock('react-router', () => ({
   createBrowserRouter: (routes: unknown[]) => routes,
   RouterProvider: ({ router }: { router: Array<{ element: ReactNode }> }) => router[0]?.element ?? null,
+  Navigate: () => null,
   NavLink: ({ children }: { children?: ReactNode }) => <a>{children}</a>,
   Outlet: () => <div data-testid="outlet" />,
   useLocation: () => ({ pathname: '/' }),
@@ -103,6 +104,7 @@ vi.mock('./pages/Overview', () => ({ OverviewPage: () => null }));
 vi.mock('./pages/Evals', () => ({ EvalsPage: () => null }));
 vi.mock('./pages/Deployments', () => ({ DeploymentsPage: () => null }));
 vi.mock('./pages/Models', () => ({ ModelsPage: () => null }));
+vi.mock('./pages/Parts', () => ({ PartsPage: () => null }));
 vi.mock('./pages/Fleet', () => ({ FleetPage: () => null }));
 vi.mock('./pages/Changes', () => ({ ChangesPage: () => null }));
 vi.mock('./pages/ChangeSets', () => ({ ChangeSetsPage: () => null }));

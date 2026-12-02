@@ -25,6 +25,8 @@ export const DRAFT_REPLAY_ERROR = 'Draft confirmation was already used — ask t
 export const DRAFT_USER_MISMATCH_ERROR = 'Draft confirmation belongs to a different signed-in user';
 export const DRAFT_RISK_ACK_REQUIRED_ERROR =
   'Explicit risk acknowledgement (acknowledgedRisks: true) is required to confirm this draft';
+export const DRAFT_FALLBACK_ACK_REQUIRED_ERROR =
+  'Explicit fallback compatibility acknowledgement (acknowledgedFallbackCompatibility: true) is required when fallback_model is set';
 
 const VALID_ACTIONS: ReadonlySet<string> = new Set<AssistantDraftAction>([
   'adopt',
@@ -36,6 +38,8 @@ const VALID_ACTIONS: ReadonlySet<string> = new Set<AssistantDraftAction>([
   'edit_prices',
   'edit_eval_suite',
   'draft_skill_version',
+  'add_model_service',
+  'rollback_part',
 ]);
 const VALID_EDIT_OPS: ReadonlySet<string> = new Set<InputEditOpName>(['add', 'set', 'delete', 'add_unique', 'remove']);
 
@@ -47,7 +51,9 @@ function isInputEditAction(action: AssistantDraftAction): boolean {
     action === 'offer_system_ai_model' ||
     action === 'edit_prices' ||
     action === 'edit_eval_suite' ||
-    action === 'draft_skill_version'
+    action === 'draft_skill_version' ||
+    action === 'add_model_service' ||
+    action === 'rollback_part'
   );
 }
 
@@ -57,7 +63,9 @@ function requiresInstalledDigest(action: AssistantDraftAction): boolean {
     action === 'set_harness_models' ||
     action === 'edit_coding_agent_config' ||
     action === 'offer_system_ai_model' ||
-    action === 'draft_skill_version'
+    action === 'draft_skill_version' ||
+    action === 'add_model_service' ||
+    action === 'rollback_part'
   );
 }
 
@@ -84,6 +92,8 @@ export interface SignDraftProposalInput {
   caveats?: string[];
   kitYamlHasComments?: boolean;
   gateWeakeningWarnings?: string[];
+  hasInvisibleUnicode?: boolean;
+  requiresFallbackCompatibilityAck?: boolean;
 }
 
 export interface VerifiedDraftProposal {
@@ -106,11 +116,14 @@ export interface VerifiedDraftProposal {
   caveats?: string[];
   kitYamlHasComments?: boolean;
   gateWeakeningWarnings?: string[];
+  hasInvisibleUnicode?: boolean;
+  requiresFallbackCompatibilityAck?: boolean;
   expiresAt: string;
 }
 
 export interface ConfirmDraftOptions {
   acknowledgedRisks?: unknown;
+  acknowledgedFallbackCompatibility?: unknown;
 }
 
 export type VerifyDraftProposalResult =
@@ -148,7 +161,28 @@ interface SignedPayload {
   caveats?: string[];
   kitYamlHasComments?: boolean;
   gateWeakeningWarnings?: string[];
+  hasInvisibleUnicode?: boolean;
+  requiresFallbackCompatibilityAck?: boolean;
   expiresAt: string;
+}
+
+function hasFallbackModelInAddService(editsJson: string | undefined, params: Record<string, unknown>): boolean {
+  const fromParams = params.fallbackModel ?? params.fallback_model;
+  if (typeof fromParams === 'string' && fromParams.trim().length > 0) {
+    return true;
+  }
+  if (typeof editsJson === 'string' && editsJson.trim()) {
+    try {
+      const parsed: unknown = JSON.parse(editsJson);
+      if (isPlainObject(parsed)) {
+        const fb = parsed.fallback_model ?? parsed.fallbackModel;
+        if (typeof fb === 'string' && fb.trim().length > 0) return true;
+      }
+    } catch {
+      // Handled by JSON validation elsewhere.
+    }
+  }
+  return false;
 }
 
 export interface DraftConfirmStoreOptions {
@@ -240,6 +274,8 @@ function parseSignedPayload(raw: unknown): SignedPayload | null {
   let caveats: string[] | undefined;
   let kitYamlHasComments: boolean | undefined;
   let gateWeakeningWarnings: string[] | undefined;
+  let hasInvisibleUnicode: boolean | undefined;
+  let requiresFallbackCompatibilityAck: boolean | undefined;
 
   if (raw.editsJson !== undefined) {
     if (typeof raw.editsJson !== 'string' || !raw.editsJson.trim()) return null;
@@ -300,6 +336,14 @@ function parseSignedPayload(raw: unknown): SignedPayload | null {
     }
     gateWeakeningWarnings = raw.gateWeakeningWarnings;
   }
+  if (raw.hasInvisibleUnicode !== undefined) {
+    if (typeof raw.hasInvisibleUnicode !== 'boolean') return null;
+    hasInvisibleUnicode = raw.hasInvisibleUnicode;
+  }
+  if (raw.requiresFallbackCompatibilityAck !== undefined) {
+    if (typeof raw.requiresFallbackCompatibilityAck !== 'boolean') return null;
+    requiresFallbackCompatibilityAck = raw.requiresFallbackCompatibilityAck;
+  }
 
   if (isInputEditAction(action)) {
     if (!editsJson || installedDigest === undefined || !baseRelease || !diffLines || diffLines.length === 0) {
@@ -317,6 +361,11 @@ function parseSignedPayload(raw: unknown): SignedPayload | null {
   }
   if (action === 'offer_system_ai_model') {
     if (isSafetyControl !== true || requiresRiskAcknowledgement !== true) {
+      return null;
+    }
+  }
+  if (action === 'add_model_service' && hasFallbackModelInAddService(editsJson, raw.params)) {
+    if (requiresFallbackCompatibilityAck !== true) {
       return null;
     }
   }
@@ -343,6 +392,8 @@ function parseSignedPayload(raw: unknown): SignedPayload | null {
     ...(caveats !== undefined ? { caveats } : {}),
     ...(kitYamlHasComments !== undefined ? { kitYamlHasComments } : {}),
     ...(gateWeakeningWarnings !== undefined ? { gateWeakeningWarnings } : {}),
+    ...(hasInvisibleUnicode !== undefined ? { hasInvisibleUnicode } : {}),
+    ...(requiresFallbackCompatibilityAck !== undefined ? { requiresFallbackCompatibilityAck } : {}),
     expiresAt: raw.expiresAt,
   };
 }
@@ -422,6 +473,15 @@ export class DraftConfirmStore {
     const requiresRiskAcknowledgement =
       input.action === 'offer_system_ai_model' ? true : input.requiresRiskAcknowledgement;
 
+    const hasFallback =
+      input.action === 'add_model_service' && hasFallbackModelInAddService(input.editsJson, input.params);
+    if (hasFallback && input.requiresFallbackCompatibilityAck === false) {
+      throw new Error(
+        'add_model_service proposals with fallback_model must set requiresFallbackCompatibilityAck: true'
+      );
+    }
+    const requiresFallbackCompatibilityAck = hasFallback ? true : input.requiresFallbackCompatibilityAck;
+
     const expiresAt = new Date(this.now() + this.ttlMs).toISOString();
     const warnings = input.warnings?.filter((w) => typeof w === 'string' && w.trim().length > 0);
     const payload: SignedPayload = {
@@ -448,6 +508,8 @@ export class DraftConfirmStore {
       ...(input.gateWeakeningWarnings && input.gateWeakeningWarnings.length > 0
         ? { gateWeakeningWarnings: input.gateWeakeningWarnings }
         : {}),
+      ...(input.hasInvisibleUnicode !== undefined ? { hasInvisibleUnicode: input.hasInvisibleUnicode } : {}),
+      ...(requiresFallbackCompatibilityAck !== undefined ? { requiresFallbackCompatibilityAck } : {}),
       expiresAt,
     };
     const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
@@ -473,6 +535,8 @@ export class DraftConfirmStore {
       ...(input.gateWeakeningWarnings && input.gateWeakeningWarnings.length > 0
         ? { gateWeakeningWarnings: input.gateWeakeningWarnings }
         : {}),
+      ...(input.hasInvisibleUnicode !== undefined ? { hasInvisibleUnicode: input.hasInvisibleUnicode } : {}),
+      ...(requiresFallbackCompatibilityAck !== undefined ? { requiresFallbackCompatibilityAck } : {}),
       ...(input.installedDigest !== undefined ? { installedDigest: input.installedDigest } : {}),
       ...(input.baseRelease !== undefined ? { baseRelease: input.baseRelease } : {}),
       expiresAt,
@@ -530,6 +594,9 @@ export class DraftConfirmStore {
         return { ok: false, status: 400, error: DRAFT_RISK_ACK_REQUIRED_ERROR };
       }
     }
+    if (payload.requiresFallbackCompatibilityAck === true && options?.acknowledgedFallbackCompatibility !== true) {
+      return { ok: false, status: 400, error: DRAFT_FALLBACK_ACK_REQUIRED_ERROR };
+    }
 
     if (this.consumedNonces.has(payload.nonce)) {
       return { ok: false, status: 409, error: DRAFT_REPLAY_ERROR };
@@ -580,6 +647,10 @@ export class DraftConfirmStore {
         ...(payload.kitYamlHasComments !== undefined ? { kitYamlHasComments: payload.kitYamlHasComments } : {}),
         ...(payload.gateWeakeningWarnings !== undefined
           ? { gateWeakeningWarnings: payload.gateWeakeningWarnings }
+          : {}),
+        ...(payload.hasInvisibleUnicode !== undefined ? { hasInvisibleUnicode: payload.hasInvisibleUnicode } : {}),
+        ...(payload.requiresFallbackCompatibilityAck !== undefined
+          ? { requiresFallbackCompatibilityAck: payload.requiresFallbackCompatibilityAck }
           : {}),
         expiresAt: payload.expiresAt,
       },

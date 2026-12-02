@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react';
-import { createBrowserRouter, NavLink, Outlet, RouterProvider, useLocation } from 'react-router';
+import { createBrowserRouter, Navigate, NavLink, Outlet, RouterProvider, useLocation } from 'react-router';
 import {
   Avatar,
   AvatarFallback,
@@ -50,7 +50,7 @@ import { useWarehouseWarmup } from '@/lib/warmup';
 import { OverviewPage } from './pages/Overview';
 import { EvalsPage } from './pages/Evals';
 import { DeploymentsPage } from './pages/Deployments';
-import { ModelsPage } from './pages/Models';
+import { PartsPage } from './pages/Parts';
 import { FleetPage } from './pages/Fleet';
 import { ChangesPage } from './pages/Changes';
 import { ChangeSetsPage } from './pages/ChangeSets';
@@ -68,7 +68,7 @@ interface NavPage {
 const PAGES: NavPage[] = [
   { path: '/', label: 'Overview', group: 'Monitor', icon: LayoutDashboard, element: <OverviewPage /> },
   { path: '/evals', label: 'Evals', group: 'Monitor', icon: FlaskConical, element: <EvalsPage /> },
-  { path: '/models', label: 'Models & access', group: 'Monitor', icon: Cpu, element: <ModelsPage /> },
+  { path: '/parts', label: 'Parts & access', group: 'Monitor', icon: Cpu, element: <PartsPage /> },
   { path: '/fleet', label: 'Fleet', group: 'Monitor', icon: Users, element: <FleetPage /> },
   { path: '/change-sets', label: 'Change sets', group: 'Operate', icon: GitPullRequest, element: <ChangeSetsPage /> },
   { path: '/benchmarks', label: 'Benchmarks', group: 'Operate', icon: Sparkles, element: <BenchmarksPage /> },
@@ -96,6 +96,9 @@ function crumbFor(pathname: string): { group: string; page: string; detail?: str
       // Keep raw segment if malformed.
     }
     return { group: 'Operate', page: 'Change sets', detail };
+  }
+  if (pathname === '/models') {
+    return { group: 'Monitor', page: 'Parts & access' };
   }
   const match = PAGES.find((p) => (p.path === '/' ? pathname === '/' : pathname === p.path));
   return match ? { group: match.group, page: match.label } : { group: 'Monitor', page: 'Overview' };
@@ -269,6 +272,7 @@ const router = createBrowserRouter([
     element: <Layout />,
     children: [
       ...PAGES.map(({ path, element }) => ({ path, element })),
+      { path: '/models', element: <Navigate to="/parts?tab=models" replace /> },
       { path: '/change-sets/:id', element: <ChangeSetPage /> }, // one change set: its plan, Approve and Apply (M7)
     ],
   },

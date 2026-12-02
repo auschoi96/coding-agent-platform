@@ -57,6 +57,7 @@ import {
   FIRST_TIMER_STARTER_PROMPTS,
   OPERATIONAL_STARTER_PROMPTS,
 } from '../../../shared/tour-content';
+import { formatFallbackCompatibilityAckLabel } from '../../../shared/parts-types';
 import {
   AssistantApiError,
   DRAFT_EXPIRED_MESSAGE,
@@ -247,10 +248,27 @@ export function DraftProposalCard({
 }: {
   proposal: PendingDraftProposal;
   state: DraftCardState;
-  onConfirm: (proposal: PendingDraftProposal, options?: { acknowledgedRisks?: boolean }) => void;
+  onConfirm: (
+    proposal: PendingDraftProposal,
+    options?: { acknowledgedRisks?: boolean; acknowledgedFallbackCompatibility?: boolean }
+  ) => void;
   onRequestRepropose: (proposal: PendingDraftProposal) => void;
   onNavigate: () => void;
 }) {
+  const [ackedProposalToken, setAckedProposalToken] = useState<string | null>(null);
+  const ackFallbackCompatibility = ackedProposalToken === proposal.proposalToken;
+
+  const fallbackModelForAck =
+    proposal.action === 'add_model_service' && typeof proposal.params.fallbackModel === 'string'
+      ? proposal.params.fallbackModel.trim()
+      : '';
+  const primaryModelForAck =
+    proposal.action === 'add_model_service' && typeof proposal.params.primaryModel === 'string'
+      ? proposal.params.primaryModel.trim()
+      : '';
+  const requiresFallbackAck = Boolean(proposal.requiresFallbackCompatibilityAck) || fallbackModelForAck.length > 0;
+  const fallbackAckLabel = formatFallbackCompatibilityAckLabel(fallbackModelForAck, primaryModelForAck);
+
   const safeChangeLink = state.result
     ? safeRelativeChangeUrl(state.result.changeUrl, state.result.changeId)
     : safeRelativeChangeUrl(null, proposal.changeId);
@@ -468,6 +486,30 @@ export function DraftProposalCard({
         </Alert>
       )}
 
+      {proposal.warnings && proposal.warnings.length > 0 && (
+        <Alert className="border-warning/50 bg-warning/10 py-2">
+          <AlertTriangle className="size-3.5 text-warning-foreground" />
+          <AlertTitle className="text-xs font-semibold">Checks before applying</AlertTitle>
+          <AlertDescription className="space-y-1 text-[11px]">
+            {proposal.warnings.map((w) => (
+              <div key={w}>{w}</div>
+            ))}
+          </AlertDescription>
+        </Alert>
+      )}
+
+      {requiresFallbackAck && (
+        <label className="flex items-start gap-2 rounded-md border border-warning/60 bg-warning/10 p-2 text-[11px] font-medium text-foreground cursor-pointer">
+          <input
+            type="checkbox"
+            aria-label="Assistant fallback compatibility acknowledgement"
+            checked={ackFallbackCompatibility === true}
+            onChange={(e) => setAckedProposalToken(e.target.checked === true ? proposal.proposalToken : null)}
+          />
+          <span>{fallbackAckLabel}</span>
+        </label>
+      )}
+
       {state.status === 'confirmed' && state.result ? (
         <div className="space-y-2">
           <DraftRunWatch
@@ -493,10 +535,14 @@ export function DraftProposalCard({
             type="button"
             size="sm"
             variant={isSafety ? 'destructive' : 'default'}
-            disabled={confirmDisabled}
+            disabled={confirmDisabled || (requiresFallbackAck && ackFallbackCompatibility !== true)}
             onClick={() => {
               if (needsRiskAck && riskAcknowledged !== true) return;
-              onConfirm(proposal, needsRiskAck ? { acknowledgedRisks: true } : undefined);
+              if (requiresFallbackAck && ackFallbackCompatibility !== true) return;
+              const opts: { acknowledgedRisks?: boolean; acknowledgedFallbackCompatibility?: boolean } = {};
+              if (needsRiskAck) opts.acknowledgedRisks = true;
+              if (requiresFallbackAck) opts.acknowledgedFallbackCompatibility = true;
+              onConfirm(proposal, Object.keys(opts).length > 0 ? opts : undefined);
             }}
           >
             {state.status === 'confirming' ? (
@@ -868,7 +914,10 @@ export function AssistantDrawer({
   );
 
   const handleConfirmDraft = useCallback(
-    async (proposal: PendingDraftProposal, options?: { acknowledgedRisks?: boolean }) => {
+    async (
+      proposal: PendingDraftProposal,
+      options?: { acknowledgedRisks?: boolean; acknowledgedFallbackCompatibility?: boolean }
+    ) => {
       const key = proposal.proposalToken;
       setDraftStates((prev) => ({ ...prev, [key]: { status: 'confirming' } }));
       try {
