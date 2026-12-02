@@ -1,5 +1,4 @@
 import { execFileSync } from 'node:child_process';
-import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
@@ -16,17 +15,16 @@ const REPO_ROOT = path.resolve(import.meta.dirname, '../../../../..');
 const HARBOR_DIR = path.join(REPO_ROOT, 'evals/harbor');
 
 function findPython(): string {
-  const candidates = ['/Users/austin.choi/.cap-dev/.venv-evals-v026/bin/python', 'python3'];
-  for (const bin of candidates) {
-    if (bin.startsWith('/') && !fs.existsSync(bin)) continue;
-    try {
-      execFileSync(bin, ['-c', 'import sys; assert sys.version_info >= (3, 10)'], { stdio: 'ignore' });
-      return bin;
-    } catch {
-      // try next candidate
-    }
+  const bin = process.env.CAP_HARBOR_PYTHON?.trim() || 'python3';
+  try {
+    execFileSync(bin, ['-c', 'import sys; assert sys.version_info >= (3, 10)'], { stdio: 'pipe' });
+    return bin;
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `Python >= 3.10 is required to run the cap_harbor.arms.parse seam test (tried ${JSON.stringify(bin)}; set CAP_HARBOR_PYTHON to override): ${detail}`
+    );
   }
-  return 'python3';
 }
 
 interface ParsedPythonArm {
