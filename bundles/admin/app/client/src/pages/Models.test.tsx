@@ -112,14 +112,24 @@ vi.mock('@/lib/kit', () => ({
 import { ModelsPage } from './Models';
 
 describe('Models page quick-edit buttons', () => {
-  it('renders Edit models, Edit model access, and Kill switch quick-edit buttons when loaded', () => {
-    const html = renderToStaticMarkup(
-      <MemoryRouter>
+  it('renders Kill / Restore, Roll back, and Measure it first on Models tab and Edit models + Edit model access under Harnesses & policy', () => {
+    const modelsHtml = renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/parts']}>
         <ModelsPage />
       </MemoryRouter>
     );
-    expect(html).toContain('Edit models');
-    expect(html).toContain('Edit model access');
-    expect(html).toContain('Kill');
+    expect(modelsHtml).toContain('Kill / Restore');
+    expect(modelsHtml).toContain('Roll back to earlier version');
+    expect(modelsHtml).toContain('Measure it first');
+    expect(modelsHtml).toContain('Policies &amp; rate limits');
+
+    const harnessesHtml = renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/parts?tab=harnesses']}>
+        <ModelsPage />
+      </MemoryRouter>
+    );
+    expect(harnessesHtml).toContain('Edit models');
+    expect(harnessesHtml).toContain('Edit model access');
+    expect(harnessesHtml).toContain('Offer system.ai model');
   });
 });

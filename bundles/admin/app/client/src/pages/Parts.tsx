@@ -309,6 +309,9 @@ export function PartsPage() {
         models: a.modelServices,
         defaults: a.defaultModels,
         location: null as string | null,
+        smartRoutingEnabled: a.smartRoutingEnabled,
+        tracingEnabled: a.tracingEnabled,
+        httpHeaderKeys: a.httpHeaderKeys,
       }));
     }
     if (legacyConfig.data) {
@@ -319,6 +322,9 @@ export function PartsPage() {
         models: a.models,
         defaults: a.defaults,
         location: a.location,
+        smartRoutingEnabled: null as boolean | null,
+        tracingEnabled: null as boolean | null,
+        httpHeaderKeys: [] as string[],
       }));
     }
     return [];
@@ -387,133 +393,13 @@ export function PartsPage() {
           />
 
           <Panel
-            title="What each harness offers developers"
-            description="The published coding-agent config. A static list fills the client's model picker; the gateway's EXECUTE grants are what actually allow a call."
-            source={`coding-agent config API, as you${parts?.harnesses.updateTime ? ` (published ${utc(parts.harnesses.updateTime)})` : ''}`}
-            icon={<Cpu />}
-            iconTone="primary"
-            action={
-              <div className="flex flex-wrap items-center gap-1.5">
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={() => openQuickEdit({ kind: 'set_harnesses' })}
-                >
-                  <Cpu className="size-3.5 mr-1.5" />
-                  Edit harnesses
-                </Button>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={() => openQuickEdit({ kind: 'set_harness_settings' })}
-                >
-                  <Settings2 className="size-3.5 mr-1.5" />
-                  Edit harness settings
-                </Button>
-                <Button
-                  type="button"
-                  variant="destructive"
-                  size="sm"
-                  onClick={() => openQuickEdit({ kind: 'offer_system_ai_model' })}
-                >
-                  <ShieldAlert className="size-3.5 mr-1.5" />
-                  Offer system.ai model
-                </Button>
-              </div>
-            }
-          >
-            {partsRes.error && legacyConfig.error ? (
-              <Failed error={partsRes.error} />
-            ) : partsRes.loading && legacyConfig.loading ? (
-              <Loading />
-            ) : publishedAgents.length === 0 ? (
-              <Nothing title={PAGE_PLAIN_COPY.models.emptyState} />
-            ) : (
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                {publishedAgents.map((a) => {
-                  const isCodex = a.agent.toLowerCase().includes('codex');
-                  return (
-                    <div key={a.agent} className="rounded-lg border border-border/70 bg-muted/25 p-3.5 space-y-2.5">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                          <span className="inline-flex size-7 items-center justify-center rounded-md bg-primary/10 text-primary">
-                            {isCodex ? <Code2 className="size-4" /> : <Terminal className="size-4" />}
-                          </span>
-                          <span className="font-semibold capitalize">{agentLabel(a.agent)}</span>
-                        </div>
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          {a.isDefault && <Badge variant="secondary">default agent</Badge>}
-                          <Badge variant="outline">
-                            {a.source === 'model_services' ? 'static list' : a.source.replace(/_/g, ' ')}
-                          </Badge>
-                          <Button
-                            type="button"
-                            variant="outline"
-                            size="sm"
-                            className="h-6 px-2 text-[11px]"
-                            onClick={() =>
-                              openQuickEdit({
-                                kind: 'set_harness_models',
-                                agent: a.agent,
-                                modelServices: a.models,
-                                defaultModels: a.defaults,
-                              })
-                            }
-                          >
-                            <Pencil className="size-3 mr-1" />
-                            Edit models
-                          </Button>
-                        </div>
-                      </div>
-                      <div className="flex flex-wrap gap-1.5">
-                        {a.models.map((m) => (
-                          <Badge key={m} variant="outline" className="font-mono text-[11px] bg-card">
-                            {shortModel(m)}
-                          </Badge>
-                        ))}
-                        {a.location && (
-                          <span className="text-xs text-muted-foreground">
-                            every service in {a.location} the developer can use
-                          </span>
-                        )}
-                      </div>
-                      {Object.keys(a.defaults).length > 0 && (
-                        <div className="text-xs text-muted-foreground">
-                          {Object.entries(a.defaults)
-                            .map(
-                              ([k, v]) =>
-                                `${
-                                  k
-                                    .replace(/^default_/, '')
-                                    .replace(/_model$/, '')
-                                    .replace(/_/g, ' ') || 'default'
-                                }: ${shortModel(v)}`
-                            )
-                            .join(' · ')}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </Panel>
-
-          <Panel
-            title="The kit's model services and who may call them"
-            description={PAGE_PLAIN_COPY.models.servicesSubtitle}
+            title="The kit's model services"
+            description="Governed model services, live vs applied routing, and per-service actions. Manage harness model lists, access grants, and rate limits under Harnesses & policy."
             source="LIVE Unity Catalog model-services vs repo/applied model_services*.yml (pricing uses LIVE destination)"
             action={
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={() => openQuickEdit({ kind: 'set_model_service_users' })}
-              >
-                <Users className="size-3.5 mr-1.5" />
-                Edit model access
+              <Button type="button" variant="outline" size="sm" onClick={() => switchTab('harnesses')}>
+                <Shield className="size-3.5 mr-1.5" />
+                Policies &amp; rate limits
               </Button>
             }
             flush
@@ -526,24 +412,26 @@ export function PartsPage() {
               hint={PAGE_PLAIN_COPY.models.servicesErrorHint}
             >
               {(rows) => (
-                <Table>
+                <Table data-testid="models-services-table">
                   <TableHeader>
                     <TableRow className="bg-muted/35 hover:bg-muted/35">
                       <TableHead className="pl-4">Service &amp; status</TableHead>
                       <TableHead>Live UC routing</TableHead>
                       <TableHead>Repo / applied routing</TableHead>
-                      <TableHead>Harnesses &amp; limits</TableHead>
-                      <TableHead>Can call it</TableHead>
-                      <TableHead className="pr-4 text-right">Actions</TableHead>
+                      <TableHead
+                        data-testid="models-actions-header"
+                        className="sticky right-0 z-10 bg-muted/95 backdrop-blur-xs pr-4 text-right whitespace-nowrap shadow-[-6px_0_8px_-6px_rgba(0,0,0,0.12)]"
+                      >
+                        Actions
+                      </TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
                     {rows.map((row) => {
-                      const liveHarnesses = harnessesFromLive(row.live);
                       const listedLabels = row.listedInHarnesses.map(agentLabel);
                       return (
                         <TableRow key={row.shortName} className="align-top">
-                          <TableCell className="pl-4 space-y-1">
+                          <TableCell className="pl-4 space-y-1 max-w-[200px] whitespace-normal">
                             <div className="flex flex-wrap items-center gap-1.5">
                               <span className="font-mono text-xs font-semibold">{row.shortName}</span>
                               {row.killed ? (
@@ -581,7 +469,7 @@ export function PartsPage() {
                             {row.live?.error && <div className="text-xs text-destructive">{row.live.error}</div>}
                           </TableCell>
 
-                          <TableCell className="text-xs space-y-0.5">
+                          <TableCell className="text-xs space-y-0.5 max-w-[230px] whitespace-normal break-words">
                             <div className="font-mono font-medium">
                               {row.live?.destinations.join(', ') || 'not in live UC'}
                             </div>
@@ -597,7 +485,7 @@ export function PartsPage() {
                             )}
                           </TableCell>
 
-                          <TableCell className="text-xs space-y-0.5">
+                          <TableCell className="text-xs space-y-0.5 max-w-[230px] whitespace-normal break-words">
                             <div className="font-mono">
                               {row.repo.present ? row.repo.destinations.join(', ') || '—' : 'not in repo overlay'}
                             </div>
@@ -611,41 +499,42 @@ export function PartsPage() {
                             )}
                           </TableCell>
 
-                          <TableCell className="text-xs space-y-1">
-                            <div className="flex flex-wrap gap-1">
-                              {liveHarnesses.map((h) => (
-                                <Badge key={h} variant="secondary">
-                                  {h}
-                                </Badge>
-                              ))}
-                            </div>
-                            <div className="tabular-nums text-muted-foreground">
-                              {(row.live?.rateLimits ?? []).map((r) => (
-                                <div key={`${r.key}-${r.principal ?? ''}`}>
-                                  {r.requests}/{(r.period ?? '').toLowerCase()} {r.key.toLowerCase().replace(/_/g, ' ')}
-                                  {r.principal && ` (${who(r.principal)})`}
-                                </div>
-                              ))}
-                            </div>
-                          </TableCell>
-
-                          <TableCell className="text-xs">
-                            {(row.live?.callers ?? []).map((c) => (
-                              <div key={`${c.principal}-${c.privilege}-${c.inheritedFrom ?? ''}`}>
-                                {who(c.principal)}
-                                {c.privilege !== 'EXECUTE' && ` (${c.privilege.toLowerCase().replace(/_/g, ' ')})`}
-                                {c.inheritedFrom && (
-                                  <span className="text-muted-foreground"> from {c.inheritedFrom}</span>
-                                )}
-                              </div>
-                            ))}
-                            {row.live?.owner && (
-                              <div className="text-muted-foreground">+ owner {who(row.live.owner)}</div>
-                            )}
-                          </TableCell>
-
-                          <TableCell className="pr-4 text-right">
-                            <div className="flex flex-wrap items-center justify-end gap-1.5">
+                          <TableCell
+                            data-testid={`models-actions-cell-${row.shortName}`}
+                            className="sticky right-0 z-10 bg-card pr-4 text-right min-w-[220px] max-w-[310px] whitespace-normal shadow-[-6px_0_8px_-6px_rgba(0,0,0,0.12)]"
+                          >
+                            <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                className="h-7 px-2 text-xs"
+                                onClick={() =>
+                                  openQuickEdit({
+                                    kind: row.killed ? 'restore_model_service' : 'kill_model_service',
+                                    service: row.shortName,
+                                  })
+                                }
+                              >
+                                <Power className="size-3 mr-1" />
+                                {row.killed ? 'Restore' : 'Kill / Restore'}
+                              </Button>
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                className="h-7 px-2 text-xs"
+                                onClick={() =>
+                                  setRollbackTarget({
+                                    partKind: 'model_service',
+                                    partName: row.shortName,
+                                    label: row.shortName,
+                                  })
+                                }
+                              >
+                                <History className="size-3 mr-1" />
+                                Roll back to earlier version
+                              </Button>
                               {!row.isAdminOnly && (
                                 <Button
                                   type="button"
@@ -668,37 +557,6 @@ export function PartsPage() {
                                   Measure it first
                                 </Button>
                               )}
-                              <Button
-                                type="button"
-                                variant="outline"
-                                size="sm"
-                                className="h-7 px-2 text-xs"
-                                onClick={() =>
-                                  setRollbackTarget({
-                                    partKind: 'model_service',
-                                    partName: row.shortName,
-                                    label: row.shortName,
-                                  })
-                                }
-                              >
-                                <History className="size-3 mr-1" />
-                                Roll back to earlier version
-                              </Button>
-                              <Button
-                                type="button"
-                                variant="outline"
-                                size="sm"
-                                className="h-7 px-2 text-xs"
-                                onClick={() =>
-                                  openQuickEdit({
-                                    kind: row.killed ? 'restore_model_service' : 'kill_model_service',
-                                    service: row.shortName,
-                                  })
-                                }
-                              >
-                                <Power className="size-3 mr-1" />
-                                {row.killed ? 'Restore' : 'Kill / Restore'}
-                              </Button>
                             </div>
                           </TableCell>
                         </TableRow>
@@ -1153,8 +1011,8 @@ export function PartsPage() {
         <div className="space-y-5" data-testid="parts-tab-harnesses">
           <Panel
             title="Enabled harnesses &amp; default models"
-            description="Per-harness model lists, default models, smart routing, and trace header keys published in coding-agent-config.json."
-            source="coding-agent-config.json and AI Gateway coding-agent-configs API"
+            description="The published coding-agent config: per-harness model lists, default models, smart routing, and trace header keys. A static list fills the client's model picker; the gateway's EXECUTE grants below are what actually allow a call."
+            source={`coding-agent-config.json and AI Gateway coding-agent-configs API${parts?.harnesses.updateTime ? ` (published ${utc(parts.harnesses.updateTime)})` : ''}`}
             icon={<Sparkles />}
             iconTone="primary"
             action={
@@ -1179,6 +1037,15 @@ export function PartsPage() {
                 </Button>
                 <Button
                   type="button"
+                  variant="destructive"
+                  size="sm"
+                  onClick={() => openQuickEdit({ kind: 'offer_system_ai_model' })}
+                >
+                  <ShieldAlert className="size-3.5 mr-1.5" />
+                  Offer system.ai model
+                </Button>
+                <Button
+                  type="button"
                   variant="outline"
                   size="sm"
                   onClick={() =>
@@ -1194,56 +1061,204 @@ export function PartsPage() {
               </div>
             }
           >
-            {(parts?.harnesses.enabledAgents.length ?? 0) === 0 ? (
+            {partsRes.error && legacyConfig.error ? (
+              <Failed error={partsRes.error} />
+            ) : partsRes.loading && legacyConfig.loading ? (
+              <Loading />
+            ) : publishedAgents.length === 0 ? (
               <Nothing title="No enabled harness entries published yet on this install." />
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
-                {parts!.harnesses.enabledAgents.map((h) => (
-                  <div key={h.agent} className="rounded-lg border border-border/70 bg-muted/25 p-3.5 space-y-2">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="font-semibold capitalize">{agentLabel(h.agent)}</span>
-                      <div className="flex items-center gap-1.5">
-                        {h.isDefault && <Badge variant="secondary">default</Badge>}
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="sm"
-                          className="h-6 px-2 text-[11px]"
-                          onClick={() =>
-                            openQuickEdit({
-                              kind: 'set_harness_models',
-                              agent: h.agent,
-                              modelServices: h.modelServices,
-                              defaultModels: h.defaultModels,
-                            })
-                          }
-                        >
-                          <Pencil className="size-3 mr-1" />
-                          Edit models
-                        </Button>
+                {publishedAgents.map((h) => {
+                  const isCodex = h.agent.toLowerCase().includes('codex');
+                  return (
+                    <div key={h.agent} className="rounded-lg border border-border/70 bg-muted/25 p-3.5 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <span className="inline-flex size-7 items-center justify-center rounded-md bg-primary/10 text-primary">
+                            {isCodex ? <Code2 className="size-4" /> : <Terminal className="size-4" />}
+                          </span>
+                          <span className="font-semibold capitalize">{agentLabel(h.agent)}</span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {h.isDefault && <Badge variant="secondary">default agent</Badge>}
+                          <Badge variant="outline">
+                            {h.source === 'model_services' ? 'static list' : h.source.replace(/_/g, ' ')}
+                          </Badge>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            className="h-6 px-2 text-[11px]"
+                            onClick={() =>
+                              openQuickEdit({
+                                kind: 'set_harness_models',
+                                agent: h.agent,
+                                modelServices: h.models,
+                                defaultModels: h.defaults,
+                              })
+                            }
+                          >
+                            <Pencil className="size-3 mr-1" />
+                            Edit models
+                          </Button>
+                        </div>
                       </div>
-                    </div>
-                    <div className="flex flex-wrap gap-1">
-                      {h.modelServices.map((m) => (
-                        <Badge key={m} variant="outline" className="font-mono text-[11px]">
-                          {shortModel(m)}
-                        </Badge>
-                      ))}
-                    </div>
-                    <div className="text-muted-foreground">
-                      Smart routing:{' '}
-                      <code>{h.smartRoutingEnabled === null ? 'default' : h.smartRoutingEnabled ? 'on' : 'off'}</code> ·
-                      Tracing: <code>{h.tracingEnabled === null ? 'default' : h.tracingEnabled ? 'on' : 'off'}</code>
-                    </div>
-                    {h.httpHeaderKeys.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5">
+                        {h.models.map((m) => (
+                          <Badge key={m} variant="outline" className="font-mono text-[11px] bg-card">
+                            {shortModel(m)}
+                          </Badge>
+                        ))}
+                        {h.location && (
+                          <span className="text-xs text-muted-foreground">
+                            every service in {h.location} the developer can use
+                          </span>
+                        )}
+                      </div>
+                      {Object.keys(h.defaults).length > 0 && (
+                        <div className="text-muted-foreground">
+                          {Object.entries(h.defaults)
+                            .map(
+                              ([k, v]) =>
+                                `${
+                                  k
+                                    .replace(/^default_/, '')
+                                    .replace(/_model$/, '')
+                                    .replace(/_/g, ' ') || 'default'
+                                }: ${shortModel(v)}`
+                            )
+                            .join(' · ')}
+                        </div>
+                      )}
                       <div className="text-muted-foreground">
-                        Header keys: <code className="font-mono">{h.httpHeaderKeys.join(', ')}</code>
+                        Smart routing:{' '}
+                        <code>{h.smartRoutingEnabled === null ? 'default' : h.smartRoutingEnabled ? 'on' : 'off'}</code>{' '}
+                        · Tracing:{' '}
+                        <code>{h.tracingEnabled === null ? 'default' : h.tracingEnabled ? 'on' : 'off'}</code>
                       </div>
-                    )}
-                  </div>
-                ))}
+                      {h.httpHeaderKeys.length > 0 && (
+                        <div className="text-muted-foreground">
+                          Header keys: <code className="font-mono">{h.httpHeaderKeys.join(', ')}</code>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             )}
+          </Panel>
+
+          <Panel
+            title="Model service policies &amp; rate limits"
+            description="Per-model-service access grants (EXECUTE) and gateway rate limits. Update per-user rate limits (bundles.core.user_requests_per_minute) through a change set or the Assistant."
+            source="LIVE Unity Catalog model-services & effective-permissions"
+            icon={<Users />}
+            iconTone="primary"
+            action={
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => openQuickEdit({ kind: 'set_model_service_users' })}
+              >
+                <Users className="size-3.5 mr-1.5" />
+                Edit model access
+              </Button>
+            }
+            flush
+          >
+            <div data-testid="model-service-policies-panel">
+              <DataState
+                data={modelRows}
+                loading={partsRes.loading && legacyServices.loading}
+                error={partsRes.error && legacyServices.error ? partsRes.error : null}
+                empty={PAGE_PLAIN_COPY.models.servicesEmptyState}
+                hint={PAGE_PLAIN_COPY.models.servicesErrorHint}
+              >
+                {(rows) => (
+                  <Table>
+                    <TableHeader>
+                      <TableRow className="bg-muted/35 hover:bg-muted/35">
+                        <TableHead className="pl-4">Service &amp; status</TableHead>
+                        <TableHead>Compatible harnesses</TableHead>
+                        <TableHead>Rate limits</TableHead>
+                        <TableHead className="pr-4">Who can call it</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {rows.map((row) => {
+                        const liveHarnesses = harnessesFromLive(row.live);
+                        return (
+                          <TableRow key={row.shortName} className="align-top">
+                            <TableCell className="pl-4 space-y-1">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="font-mono text-xs font-semibold">{row.shortName}</span>
+                                {row.killed ? (
+                                  <Badge variant="destructive">Killed</Badge>
+                                ) : row.healthStatus === 'live' ? (
+                                  <Badge variant="secondary">Live</Badge>
+                                ) : row.healthStatus === 'uc_only' ? (
+                                  <Badge variant="outline">Unlisted</Badge>
+                                ) : row.healthStatus === 'unknown' ? (
+                                  <Badge variant="outline">Unknown</Badge>
+                                ) : (
+                                  <Badge variant="outline">Config-only</Badge>
+                                )}
+                                {row.isAdminOnly && <Badge variant="outline">Admin-only</Badge>}
+                              </div>
+                            </TableCell>
+                            <TableCell className="text-xs">
+                              {liveHarnesses.length > 0 ? (
+                                <div className="flex flex-wrap gap-1">
+                                  {liveHarnesses.map((h) => (
+                                    <Badge key={h} variant="secondary">
+                                      {h}
+                                    </Badge>
+                                  ))}
+                                </div>
+                              ) : (
+                                <span className="text-muted-foreground">—</span>
+                              )}
+                            </TableCell>
+                            <TableCell className="text-xs tabular-nums text-muted-foreground">
+                              {(row.live?.rateLimits ?? []).length > 0 ? (
+                                (row.live?.rateLimits ?? []).map((r) => (
+                                  <div key={`${r.key}-${r.principal ?? ''}`}>
+                                    {r.requests}/{(r.period ?? '').toLowerCase()}{' '}
+                                    {r.key.toLowerCase().replace(/_/g, ' ')}
+                                    {r.principal && ` (${who(r.principal)})`}
+                                  </div>
+                                ))
+                              ) : (
+                                <span>—</span>
+                              )}
+                            </TableCell>
+                            <TableCell className="pr-4 text-xs">
+                              {(row.live?.callers ?? []).map((c) => (
+                                <div key={`${c.principal}-${c.privilege}-${c.inheritedFrom ?? ''}`}>
+                                  {who(c.principal)}
+                                  {c.privilege !== 'EXECUTE' && ` (${c.privilege.toLowerCase().replace(/_/g, ' ')})`}
+                                  {c.inheritedFrom && (
+                                    <span className="text-muted-foreground"> from {c.inheritedFrom}</span>
+                                  )}
+                                </div>
+                              ))}
+                              {row.live?.owner && (
+                                <div className="text-muted-foreground">+ owner {who(row.live.owner)}</div>
+                              )}
+                              {!row.live?.callers?.length && !row.live?.owner && (
+                                <span className="text-muted-foreground">—</span>
+                              )}
+                            </TableCell>
+                          </TableRow>
+                        );
+                      })}
+                    </TableBody>
+                  </Table>
+                )}
+              </DataState>
+            </div>
           </Panel>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
