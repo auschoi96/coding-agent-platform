@@ -121,10 +121,19 @@ class Permissions:
         # reaches a workspace.
         self.statements: list[dict] = []
         self.statement_reply: dict | Exception | list = {"status": {"state": "SUCCEEDED"}}
+        # The workspace's groups (SCIM), for command_center_group's check; an exception to raise instead
+        self.workspace_groups: list[dict] | Exception = [{"id": "1", "displayName": "admins"}]
+        self.group_reads: list[dict] = []
 
     def do(self, method, path, query=None, body=None):
         if path.startswith("/api/2.2/jobs/") or path.startswith("/api/2.0/permissions/jobs/"):
             return self.jobs.do(method, path, query, body)
+        if method == "GET" and path == "/api/2.0/preview/scim/v2/Groups":  # command_center_group's check: workspace groups by name
+            self.group_reads.append(query)
+            if isinstance(self.workspace_groups, Exception):
+                raise self.workspace_groups
+            name = re.fullmatch(r'displayName eq "(.*)"', query["filter"])[1]  # SCIM's eq on a string ignores case (RFC 7644 3.4.2.2)
+            return {"Resources": [g for g in self.workspace_groups if g["displayName"].lower() == name.lower()]}
         if method == "POST" and path == "/api/2.0/sql/statements":
             self.statements.append(body)
             reply = self.statement_reply.pop(0) if isinstance(self.statement_reply, list) else self.statement_reply
@@ -2623,3 +2632,141 @@ def test_a_plan_a_removal_and_a_run_that_started_no_stage_write_no_rows(kit, too
         client = Client()
         deploy_run(kit, tools, "--mode", "bootstrap", runner=ci_runner(kit), client=client, work_root=tmp_path, release="0" * 64)
     assert client.api_client.statements == []
+
+
+# ---- command_center_group: a workspace group the workspace can see, checked before any stage; CAN_USE in core and admin ----
+
+def cc_run(kit, tools, tmp_path, group, groups=None):
+    v = values(kit["commit"])
+    if group is not None:
+        for b in ("core", "admin"):
+            v["vars"][b]["command_center_group"] = group
+    client = Client()
+    if groups is not None:
+        client.api_client.workspace_groups = groups
+    return deploy_run(kit, tools, runner=Runner(v), client=client, work_root=tmp_path)
+
+
+def test_without_command_center_group_nothing_is_read(kit, tools, tmp_path):
+    rc, _, client = cc_run(kit, tools, tmp_path, None)
+    assert rc == 0 and client.api_client.group_reads == []
+    rc, _, client = cc_run(kit, tools, tmp_path, "admins")  # the bundles' default: workspace admins, no check needed
+    assert rc == 0 and client.api_client.group_reads == []
+
+
+def test_a_workspace_group_the_workspace_sees_passes_before_any_stage(kit, tools, tmp_path, capsys):
+    rc, runner, client = cc_run(kit, tools, tmp_path, "platform-admins", [{"id": "7", "displayName": "platform-admins"}])
+    out = capsys.readouterr().out
+    assert rc == 0 and client.api_client.group_reads == [{"filter": 'displayName eq "platform-admins"', "attributes": "id,displayName"}]
+    assert out.index('"step": "command_center_group"') < out.index('"step": "core_validate"')
+
+
+@pytest.mark.parametrize("groups, says", [
+    ([], "no workspace group has that name"),
+    ([{"id": "7", "displayName": "platform-admins"}, {"id": "8", "displayName": "platform-admins"}], "2 groups have that name"),
+    ([{"id": "7", "displayName": "Platform-Admins"}], "no workspace group has that name"),  # SCIM's eq ignores case; kit.yaml's name must be exact
+])
+def test_a_group_the_workspace_cant_see_or_two_of_them_stop_the_run_before_any_stage(kit, tools, tmp_path, capsys, groups, says):
+    v = values(kit["commit"])
+    for b in ("core", "admin"):
+        v["vars"][b]["command_center_group"] = "platform-admins"
+    client = Client()
+    client.api_client.workspace_groups = groups
+    runner = Runner(v)
+    with pytest.raises(SystemExit):
+        deploy_run(kit, tools, runner=runner, client=client, work_root=tmp_path)
+    assert says in capsys.readouterr().out and not [c for c in runner.calls if c["cmd"][:2] == ["databricks", "bundle"]]
+
+
+def test_groups_that_cant_be_read_stop_the_run_by_class(kit, tools, tmp_path, capsys):
+    from databricks.sdk.errors import PermissionDenied
+
+    with pytest.raises(SystemExit):
+        cc_run(kit, tools, tmp_path, "platform-admins", PermissionDenied("a body with LEAKED-TEXT"))
+    out = capsys.readouterr().out
+    assert "can't be read as cap-ci (PermissionDenied)" in out and "LEAKED-TEXT" not in out
+
+
+@pytest.mark.parametrize("name", ['a" or "1', "\\", "   ", ""], ids=["quote", "backslash", "blank", "empty"])
+def test_a_name_a_filter_cant_hold_is_refused(kit, tools, tmp_path, capsys, name):
+    with pytest.raises(SystemExit):
+        cc_run(kit, tools, tmp_path, name, [])
+    assert "isn't a group name a filter can hold" in capsys.readouterr().out
+
+
+def test_any_error_reading_the_groups_is_refused_by_its_class(kit, tools, tmp_path, capsys):
+    with pytest.raises(SystemExit):
+        cc_run(kit, tools, tmp_path, "platform-admins", ValueError("a response that isn't JSON, LEAKED-TEXT"))
+    out = capsys.readouterr().out
+    assert "can't be read as cap-ci (ValueError)" in out and "LEAKED-TEXT" not in out
+
+
+def test_both_bundles_values_are_checked(kit, tools, tmp_path, capsys):
+    """bundle-vars gives core and admin the one shared value; the check reads both anyway, so neither can carry a group it didn't see."""
+    v = values(kit["commit"])
+    v["vars"]["admin"]["command_center_group"] = "nobody-here"  # core keeps the default
+    client = Client()
+    client.api_client.workspace_groups = []
+    with pytest.raises(SystemExit):
+        deploy_run(kit, tools, runner=Runner(v), client=client, work_root=tmp_path)
+    out = capsys.readouterr().out  # no install yet: the release's own config/dev/kit.yaml, and install again is the way out
+    assert "command_center_group 'nobody-here' (from config/dev/kit.yaml): no workspace group has that name" in out
+    assert "Recreate or assign that group, or fix it and run install again" in out and "change set" not in out
+
+
+@pytest.mark.parametrize("started", [False, True], ids=["no record", "an install started and not finished"])
+def test_a_bootstrap_checks_the_group_before_any_stage(kit, tools, tmp_path, capsys, started):
+    v = boot_values(kit["commit"])
+    for b in ("core", "admin"):
+        v["vars"][b]["command_center_group"] = "nobody-here"
+    client = Client(workspace=Workspace({RECORD_AT: record(kit)})) if started else Client()
+    client.api_client.workspace_groups = []
+    runner = Runner(v)
+    with pytest.raises(SystemExit):
+        deploy_run(kit, tools, "--mode", "bootstrap", "--stages", "core", runner=runner, client=client, work_root=tmp_path)
+    out = capsys.readouterr().out  # a bootstrap installs: nothing is installed yet that a change set could move
+    assert "(from config/dev/kit.yaml): no workspace group has that name" in out and "fix it and run install again" in out
+    assert not [c for c in runner.calls if c["cmd"][:2] == ["databricks", "bundle"]] and client.workspace.writes == []
+
+
+@pytest.mark.parametrize("new, says", [
+    ({"command_center_group": " Users "}, '"users" is every workspace user'),
+    ({"command_center_group": " Account Users "}, '"account users" is every user in the account'),  # trimmed, whatever its case
+    ({"bundles": {"admin": {"command_center_group": "platform-admins"}}}, "bundles.admin.command_center_group: set it once at kit.yaml's top level"),
+    ({"bundles": {"core": {"command_center_group": "platform-admins"}}}, "bundles.core.command_center_group: set it once at kit.yaml's top level"),
+])
+def test_a_draft_is_refused_early_for_users_or_a_per_bundle_group(kit, new, says):
+    import cap_kit_ops.changes as changes
+
+    assert any(says in p for p in changes.check_kit_yaml({}, new))
+    assert changes.check_kit_yaml({}, {"command_center_group": "platform-admins"}) == []
+
+
+def test_core_and_admin_each_give_the_group_exactly_one_can_use_entry_and_default_to_admins():
+    """The two permissions entries the key adds, and the default: a direct admins CAN_USE entry, which grants nothing new (admins hold
+    CAN_MANAGE on every warehouse and app). bundle-vars passes the key to these two bundles only (its tftest)."""
+    import yaml
+
+    warehouse = yaml.safe_load((REPO / "bundles/core/resources/sql_warehouses.yml").read_text())["resources"]["sql_warehouses"]["cap_evals_warehouse"]
+    app = yaml.safe_load((REPO / "bundles/admin/resources/app.yml").read_text())["resources"]["apps"]["cap_admin"]
+    for perms in (warehouse["permissions"], app["permissions"]):
+        assert [p for p in perms if p.get("group_name")] == [{"level": "CAN_USE", "group_name": "${var.command_center_group}"}]
+    for bundle in ("core", "admin"):
+        declared = yaml.safe_load((REPO / f"bundles/{bundle}/databricks.yml").read_text())["variables"]["command_center_group"]
+        assert declared["default"] == "admins"
+    for bundle in ("telemetry", "evals"):
+        assert "command_center_group" not in yaml.safe_load((REPO / f"bundles/{bundle}/databricks.yml").read_text())["variables"]
+
+
+def test_command_center_group_is_an_access_key_a_change_can_move(kit):
+    """ACCESS_KEYS (red on the card), not IMMUTABLE or BUNDLE_IMMUTABLE (a change set may name another group); a shared key in
+    bundle-vars and not a reserved one; and a top-level key kit.tf takes."""
+    import cap_kit_ops.changes as changes
+
+    assert "command_center_group" in changes.ACCESS_KEYS
+    assert "command_center_group" not in changes.IMMUTABLE and "command_center_group" not in changes.BUNDLE_IMMUTABLE
+    module = (REPO / "infra/terraform/workspace/modules/bundle-vars/main.tf").read_text()
+    shared = module.split("shared_keys = {", 1)[1].split("}", 1)[0]
+    reserved = module.split("reserved = {", 1)[1].split("}", 1)[0]
+    assert re.search(r"^\s*command_center_group\s*=", shared, re.M) and "command_center_group" not in reserved
+    assert '"command_center_group"' in (REPO / "infra/terraform/workspace/kit.tf").read_text().split("kit_top_optional", 1)[1].split("\n", 1)[0]

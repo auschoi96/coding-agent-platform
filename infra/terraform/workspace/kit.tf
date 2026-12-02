@@ -25,7 +25,7 @@ locals {
   # Which keys exist, and their types.
   kit_top_required = ["catalog", "workspace_host", "workspace_id", "account_id", "warehouse_id", "kit_folder", "ci_client_id",
   "probe_client_id", "eval_client_id", "trial_client_id"]
-  kit_top_optional = ["image_publisher_client_id", "provisioning_client_id"]
+  kit_top_optional = ["image_publisher_client_id", "provisioning_client_id", "command_center_group"]
   # model_labels: an optional mapping, the picker label of each org model service by short name (the client files render them).
   kit_labels_src = try(merge(local.kit_top.model_labels), {})
   # bundles: an optional mapping of bundle name to a mapping of variable name to value.

@@ -60,3 +60,5 @@ resources:
       permissions:
         - level: CAN_USE
           user_name: ${var.admin_user}
+        - level: CAN_USE
+          group_name: ${var.command_center_group}

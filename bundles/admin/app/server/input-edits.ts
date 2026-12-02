@@ -146,6 +146,7 @@ export const ACCESS_KEYS: ReadonlySet<string> = new Set([
   'bundles.admin.allow_eval_launch',
   'bundles.admin.eval_daily_usd_cap',
   'bundles.admin.max_launch_usd',
+  'command_center_group',
   'bundles.evals.session_reviewers',
   'bundles.evals.integrity_reviewers',
 ]);
@@ -250,7 +251,11 @@ const KIT_TOP_REQUIRED: ReadonlySet<string> = new Set([
   'eval_client_id',
   'trial_client_id',
 ]);
-const KIT_TOP_OPTIONAL: ReadonlySet<string> = new Set(['image_publisher_client_id', 'provisioning_client_id']);
+const KIT_TOP_OPTIONAL: ReadonlySet<string> = new Set([
+  'image_publisher_client_id',
+  'provisioning_client_id',
+  'command_center_group',
+]);
 const KIT_BUNDLES: ReadonlySet<string> = new Set(['core', 'telemetry', 'evals', 'admin']);
 const KIT_TF_REQUIRED: ReadonlySet<string> = new Set([
   'eval_job_deployers',
@@ -1743,7 +1748,20 @@ function validateKitYamlOp(opEntry: EditInputsOp): { allowCreateLeaf: boolean; a
     if (op !== 'set') {
       throw new InputEditError(`kit.yaml ${top}: op ${JSON.stringify(op)} is only valid on lists`);
     }
-    checkNonBlankStr(opEntry.value, `kit.yaml ${top}`);
+    const strVal = checkNonBlankStr(opEntry.value, `kit.yaml ${top}`);
+    if (top === 'command_center_group') {
+      const normalized = strVal.trim().toLowerCase();
+      if (normalized === 'users') {
+        throw new InputEditError(
+          'kit.yaml command_center_group: "users" is every workspace user: it would give them all CAN_USE on cap-evals and open the command center to everyone. Name a group of the people who run the kit'
+        );
+      }
+      if (normalized === 'account users') {
+        throw new InputEditError(
+          'kit.yaml command_center_group: "account users" is every user in the account: it would open the command center to everyone. Name a group of the people who run the kit'
+        );
+      }
+    }
     return { allowCreateLeaf: KIT_TOP_OPTIONAL.has(top), allowCreateList: false };
   }
 
@@ -1800,6 +1818,11 @@ function validateKitYamlOp(opEntry: EditInputsOp): { allowCreateLeaf: boolean; a
       if (BUNDLE_IMMUTABLE_KEYS.has(varName)) {
         throw new InputEditError(
           `kit.yaml bundles.${bundle}.${varName} is immutable and can't be set or changed by a change`
+        );
+      }
+      if (varName === 'command_center_group') {
+        throw new InputEditError(
+          `kit.yaml bundles.${bundle}.command_center_group: set it once at kit.yaml's top level, where the users and group checks read it`
         );
       }
       if (!BUNDLE_VAR_NAME_RE.test(varName)) {

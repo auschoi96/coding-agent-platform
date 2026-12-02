@@ -1058,6 +1058,7 @@ describe('PR-I1 Express route wiring (authz, TOCTOU, prices.yaml, sessions)', ()
     kitFolder: '/Workspace/cap-kit',
     target: 'prod',
     probeAppId: '',
+    workspaceId: '7474655965767547',
     workspaceUrl: 'https://example.cloud.databricks.com',
     warehouse: 'wh-123',
   };
@@ -1195,6 +1196,9 @@ describe('PR-I1 Express route wiring (authz, TOCTOU, prices.yaml, sessions)', ()
       if (path === '/api/2.0/sql/statements' && payload?.statement === 'SELECT current_user()') {
         return Promise.resolve(sqlSucceeded([['alice@example.invalid']]));
       }
+      if (path === '/api/2.0/sql/statements' && payload?.statement?.includes('is_account_group_member')) {
+        return Promise.resolve(sqlSucceeded([['true']]));
+      }
       if (
         path === '/api/2.0/sql/statements' &&
         payload?.statement?.includes('WHERE example_id = :id AND active = true')
@@ -1232,6 +1236,9 @@ describe('PR-I1 Express route wiring (authz, TOCTOU, prices.yaml, sessions)', ()
     const requestMock = vi.fn<(arg: MockRequestArg) => Promise<unknown>>().mockImplementation(({ path, payload }) => {
       if (path === '/api/2.0/sql/statements' && payload?.statement === 'SELECT current_user()') {
         return Promise.resolve(sqlSucceeded([['alice@example.invalid']]));
+      }
+      if (path === '/api/2.0/sql/statements' && payload?.statement?.includes('is_account_group_member')) {
+        return Promise.resolve(sqlSucceeded([['true']]));
       }
       if (
         path === '/api/2.0/sql/statements' &&
@@ -1454,5 +1461,75 @@ describe('PR-I1 Express route wiring (authz, TOCTOU, prices.yaml, sessions)', ()
     expect(calls[0].statement).toContain('= :rule');
     expect(calls[0].statement).toContain('= lower(:harness)');
     expect(calls[0].statement).toMatch(/ORDER\s+BY\s+.+\s+LIMIT\s+40/i);
+  });
+
+  it('B3 approver gate: refuses non-approvers with 403 before staging or run-now on upload, ingest, and generate', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    const seenGroups: string[] = [];
+    const requestMock = vi.fn<(arg: MockRequestArg) => Promise<unknown>>().mockImplementation(({ path, payload }) => {
+      if (path === '/api/2.0/sql/statements' && payload?.statement === 'SELECT current_user()') {
+        return Promise.resolve(sqlSucceeded([['viewer@example.invalid']]));
+      }
+      if (path === '/api/2.0/sql/statements' && payload?.statement?.includes('is_account_group_member')) {
+        const params = (payload as { parameters?: Array<{ name: string; value: string }> }).parameters ?? [];
+        const grp = params.find((p) => p.name === 'group')?.value ?? '';
+        seenGroups.push(grp);
+        return Promise.resolve(sqlSucceeded([['false']]));
+      }
+      return Promise.reject(new Error(`Unexpected call for non-approver: ${path} ${payload?.statement ?? ''}`));
+    });
+    getExecutionContextMock.mockReturnValue({
+      client: { apiClient: { request: requestMock }, config: { authenticate: vi.fn() } },
+    });
+
+    const { app, invoke } = createTestRouter();
+    registerBenchmarks(app, async (_req, fn) => fn(), env);
+
+    const expectedMsg =
+      'Starting a benchmark Job needs an approver (direct member of cap-approvers-7474655965767547-prod)';
+
+    // 1. upload
+    const upRes = await invoke('POST', '/api/cc/benchmarks/upload', {
+      headers: { 'x-cc-action': 'upload' },
+      query: { example_id: 'ex_non_approver', source_kind: 'claude_code', label: 'good' },
+      body: Buffer.from('{"type":"user"}\n'),
+    });
+    expect(upRes.status).toBe(403);
+    expect((upRes.json as { error: string }).error).toBe(expectedMsg);
+
+    // 2. ingest
+    const ingRes = await invoke('POST', '/api/cc/benchmarks/ingest', {
+      headers: { 'x-cc-action': 'ingest', 'content-type': 'application/json' },
+      body: {
+        exampleId: 'ex_non_approver_ing',
+        sourceKind: 'agent_turns',
+        sourceSessionId: 'sess-123',
+        label: 'good',
+      },
+    });
+    expect(ingRes.status).toBe(403);
+    expect((ingRes.json as { error: string }).error).toBe(expectedMsg);
+
+    // 3. generate
+    const genRes = await invoke('POST', '/api/cc/benchmarks/generate', {
+      headers: { 'x-cc-action': 'generate', 'content-type': 'application/json' },
+      body: {
+        primaryExampleId: 'ex_1',
+        exampleIds: ['ex_1'],
+        taskSlug: 'my-bench-task',
+        model: 'anthropic/example_cat.cap_gateway.coding_default',
+        previewDigest: 'a'.repeat(64),
+      },
+    });
+    expect(genRes.status).toBe(403);
+    expect((genRes.json as { error: string }).error).toBe(expectedMsg);
+
+    expect(seenGroups).toEqual([
+      'cap-approvers-7474655965767547-prod',
+      'cap-approvers-7474655965767547-prod',
+      'cap-approvers-7474655965767547-prod',
+    ]);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(requestMock.mock.calls.some(([arg]) => arg.path.includes('/jobs/'))).toBe(false);
   });
 });

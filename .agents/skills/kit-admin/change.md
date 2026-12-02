@@ -442,13 +442,16 @@ the row filter or the readers, so the admin confirms each step.
 ## The command center
 
 ### Recipe: who may open it
-- **Edit:** `admin_user` under `bundles.admin` in the environment's `kit.yaml`, or `group_name` under the app's `permissions` in
-  `bundles/admin/resources/app.yml`.
-  A viewer who isn't a workspace admin also needs `CAN_READ` on `KIT_FOLDER` (quickstart step 6, "Command center") and `CAN_USE` on
-  `cap-evals`: an entry under that warehouse's `permissions` in `bundles/core/resources/sql_warehouses.yml` (shared by every environment).
-  A grant made in the UI disappears at core's next deploy, which writes the whole list. Done when: `true` once `grep` finds the admin's list.
-- **Ship:** a bundle handoff for `bundles/admin` and, for the warehouse entry, `bundles/core`. Done when: `true` once
-  `databricks apps get-permissions cap-admin -p P -o json` lists the principal (check its shape once).
+- **Edit:** `command_center_group` at the top of the environment's `kit.yaml`: one workspace group, which gets `CAN_USE` on the command
+  center and on `cap-evals` (cap-deploy refuses a name the workspace can't see, a per-bundle value, `users` and `account users`). For one
+  user, `admin_user` under `bundles.admin` opens the app only; without `CAN_USE` on `cap-evals`, which the group's entry gives, its queries
+  fail. Never add an entry to `resources/app.yml` or `sql_warehouses.yml` by hand: a change set can't edit them, and a grant made
+  in the UI disappears at the bundle's next deploy, which writes the whole list.
+  A viewer who isn't a workspace admin also needs `CAN_READ` on `KIT_FOLDER` (quickstart step 6, "Command center"). Done when: `true`
+  once `grep` finds the admin's value in `kit.yaml`.
+- **Ship:** a bundle handoff for `bundles/core` and `bundles/admin`, which both read the key (`SKILL.md` rule 5). Done when: `true` once
+  `databricks apps get-permissions cap-admin -p P -o json` lists the principal and, for a group, `databricks warehouses get-permissions
+  <cap-evals id> -p P -o json` lists it with `CAN_USE` (the id from `databricks warehouses list -p P -o json`; check each shape once).
 - **Check:** the viewer opens the app.
 
 ### Recipe: a page or a query

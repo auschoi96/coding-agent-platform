@@ -749,10 +749,11 @@ async function resolveCurrentUserObo(oboRunSql: SqlRunner): Promise<string> {
 // `is_account_group_member` counts nested group membership; for eval launches this is acceptable because
 // the per-launch and 24h daily spend caps bound spend and the audit row records the signed-in user.
 // Approve and apply remain direct-only, enforced by `cap-ci`.
-async function verifyApproverObo(
+export async function verifyApproverObo(
   oboRunSql: SqlRunner,
   workspaceId: string | undefined,
-  targetEnv: string
+  targetEnv: string,
+  notMemberMessage?: string
 ): Promise<void> {
   const wsId = workspaceId?.trim() ?? '';
   if (!wsId || !/^[0-9]+$/.test(wsId)) {
@@ -800,7 +801,7 @@ async function verifyApproverObo(
       );
     }
     throw new ActionRefused(
-      'You are not a member of the approvers group for this environment.',
+      notMemberMessage ?? 'You are not a member of the approvers group for this environment.',
       403,
       `Ask a workspace admin to add your account to ${groupName}.`
     );

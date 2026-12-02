@@ -69,6 +69,9 @@ locals {
     probe_application_id = "probe_client_id"
     eval_application_id  = "eval_client_id"
     trial_application_id = "trial_client_id"
+    # Who may use the command center and its cap-evals warehouse (CAN_USE on both; bundles/admin and bundles/core). Not reserved: a
+    # change set may move it. Default (no key): the bundles' own "admins", which grants nothing new.
+    command_center_group = "command_center_group"
   }
   shared = merge({ for v, k in local.shared_keys : v => lookup(local.kit, k, null) }, {
     environment = var.environment
@@ -165,6 +168,12 @@ locals {
     ]]),
     flatten([for b, m in local.own : [for k, why in local.reserved : "bundles.${b}.${k}: ${why}" if can(keys(m)) && contains(keys(m), k)]]),
     var.kit_commit == null || can(regex("^[0-9a-f]{40}$", var.kit_commit)) ? [] : ["kit_commit \"${var.kit_commit}\": a full 40-character commit SHA"],
+    [for b, m in local.own : "bundles.${b}.command_center_group: set it once at kit.yaml's top level, where the users and group checks read it"
+    if can(keys(m)) && contains(keys(m), "command_center_group")],
+    try(lower(trimspace(tostring(local.kit.command_center_group))), "") == "account users" ? [
+    "command_center_group: \"account users\" is every user in the account: it would open the command center to everyone. Name a group of the people who run the kit"] : [],
+    try(lower(trimspace(tostring(local.kit.command_center_group))), "") == "users" ? [
+    "command_center_group: \"users\" is every workspace user: it would give them all CAN_USE on cap-evals and open the command center to everyone. Name a group of the people who run the kit"] : [],
     contains(keys(try(local.declared.evals, {})), "kit_commit") && var.kit_commit == null && !local.checkout ? [
     "bundles/evals needs kit_commit: ${var.repo} has no .git (a release), so pass the release's commit to this module (-var kit_commit=<sha>), whose vars give it to the bundle as BUNDLE_VAR_kit_commit"] : [],
     flatten([for b, m in local.raw : [for k, v in m : "bundles/${b} ${k}: a string, not a list or mapping" if v != null && !can(tostring(v))]]),

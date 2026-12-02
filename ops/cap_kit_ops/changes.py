@@ -57,6 +57,7 @@ KIT_TOP_KEYS = frozenset({
     "catalog", "workspace_host", "workspace_id", "account_id", "warehouse_id", "kit_folder",
     "ci_client_id", "probe_client_id", "eval_client_id", "trial_client_id",
     "image_publisher_client_id", "provisioning_client_id",
+    "command_center_group",
     "terraform", "model_labels", "bundles",
 })
 KIT_TF_KEYS = frozenset({
@@ -77,6 +78,7 @@ ACCESS_KEYS = ("terraform.eval_job_deployers", "terraform.obs_readers", "terrafo
                "terraform.grant_policies", "terraform.trace_table", "terraform.trace_row_filter_function", "terraform.admin_app_name",
                "terraform.extra_model_services", "terraform.developer_owned_model_services", "bundles.admin.admin_user",
                "bundles.admin.allow_eval_launch", "bundles.admin.eval_daily_usd_cap", "bundles.admin.max_launch_usd",
+               "command_center_group",
                "bundles.evals.session_reviewers", "bundles.evals.integrity_reviewers")
 SPEND_KEYS = ("bundles.admin.allow_eval_launch", "bundles.admin.eval_daily_usd_cap", "bundles.admin.max_launch_usd")
 # What the review queues' reviewers see, said in the flag so an approver knows what they grant (the owner's ask; session_review.py and
@@ -520,6 +522,15 @@ def check_kit_yaml(old: dict, new: dict) -> list[str]:
         o, n = ob.get(b) if isinstance(ob.get(b), dict) else {}, nb.get(b) if isinstance(nb.get(b), dict) else {}
         problems += [f"kit.yaml bundles.{b}.{key} can't be set or changed by a change ({o.get(key)!r} to {n.get(key)!r}): it names the "
                      "install or is derived" for key in BUNDLE_IMMUTABLE if o.get(key) != n.get(key)]
+        if "command_center_group" in n:  # bundle-vars refuses it too (a per-bundle value would skip the group checks)
+            problems.append(f"kit.yaml bundles.{b}.command_center_group: set it once at kit.yaml's top level, where the users and group checks read it")
+    group = new.get("command_center_group") if isinstance(new, dict) else None
+    if isinstance(group, str) and group.strip().lower() == "account users":
+        problems.append("kit.yaml command_center_group: \"account users\" is every user in the account: it would open the command center to "
+                        "everyone. Name a group of the people who run the kit")
+    if isinstance(group, str) and group.strip().lower() == "users":  # bundle-vars' own refusal, earlier: a draft never gets it
+        problems.append("kit.yaml command_center_group: \"users\" is every workspace user: it would give them all CAN_USE on cap-evals and open "
+                        "the command center to everyone. Name a group of the people who run the kit")
     return problems
 
 

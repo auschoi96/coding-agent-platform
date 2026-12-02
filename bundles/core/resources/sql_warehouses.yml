@@ -16,3 +16,6 @@ resources:
         # harnesses' calls don't name one.
         - level: CAN_USE
           service_principal_name: ${var.trial_application_id}
+        # The command center's users: its queries run as the signed-in user, on this warehouse (bundles/admin's warehouse_id).
+        - level: CAN_USE
+          group_name: ${var.command_center_group}

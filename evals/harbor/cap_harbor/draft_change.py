@@ -193,7 +193,7 @@ KIT_TOP_REQUIRED = frozenset({
     "eval_client_id",
     "trial_client_id",
 })
-KIT_TOP_OPTIONAL = frozenset({"image_publisher_client_id", "provisioning_client_id"})
+KIT_TOP_OPTIONAL = frozenset({"image_publisher_client_id", "provisioning_client_id", "command_center_group"})
 KIT_BUNDLES = frozenset({"core", "telemetry", "evals", "admin"})
 KIT_TF_REQUIRED = frozenset({
     "eval_job_deployers",
@@ -1158,6 +1158,18 @@ def _validate_kit_yaml_op(doc: dict[str, Any], op_entry: dict[str, Any]) -> tupl
         if op != "set":
             raise ValueError(f"kit.yaml {top}: op {op!r} is only valid on lists")
         _check_non_blank_str(op_entry["value"], f"kit.yaml {top}")
+        if top == "command_center_group":
+            normalized = op_entry["value"].strip().lower()
+            if normalized == "users":
+                raise ValueError(
+                    'kit.yaml command_center_group: "users" is every workspace user: it would give them all CAN_USE on cap-evals '
+                    "and open the command center to everyone. Name a group of the people who run the kit"
+                )
+            if normalized == "account users":
+                raise ValueError(
+                    'kit.yaml command_center_group: "account users" is every user in the account: it would open the command center '
+                    "to everyone. Name a group of the people who run the kit"
+                )
         return top in KIT_TOP_OPTIONAL, False
 
     if top == "model_labels":
@@ -1197,6 +1209,11 @@ def _validate_kit_yaml_op(doc: dict[str, Any], op_entry: dict[str, Any]) -> tupl
             raise ValueError(f"kit.yaml bundles.{bundle}: target individual variable paths bundles.{bundle}.<var>")
         if len(path) == 3:
             var_name = path[2]
+            if var_name == "command_center_group":
+                raise ValueError(
+                    f"kit.yaml bundles.{bundle}.command_center_group: set it once at kit.yaml's top level, "
+                    "where the users and group checks read it"
+                )
             if not BUNDLE_VAR_NAME_RE.fullmatch(var_name):
                 raise ValueError(f"kit.yaml {dot_path}: invalid bundle variable name {var_name!r}")
             if op == "delete":

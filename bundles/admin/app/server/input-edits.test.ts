@@ -2315,4 +2315,46 @@ describe('Ext 1 v3: pilot_model_service_users bidirectional check & listed-and-g
       )
     ).toThrow(/add_to_extra_model_services=true/);
   });
+
+  it('Step 16 command_center_group: allows top-level named group (flagged accessImpact), refuses bundles.<b>.command_center_group, users, and account users', () => {
+    const baseSnap = {
+      kitDoc: { catalog: 'cat', terraform: { extra_model_services: [] } },
+      kitYamlHasComments: false,
+      killSwitchDoc: null,
+      codingAgentConfigDoc: null,
+    };
+
+    const ok = applyEditInputsAndDiff(baseSnap, [
+      { file: 'kit.yaml', op: 'set', path: ['command_center_group'], value: 'platform-admins' },
+    ]);
+    expect(ok.touchesAccess).toBe(true);
+    expect(ok.diffLines).toEqual([
+      expect.objectContaining({
+        file: 'kit.yaml',
+        path: 'command_center_group',
+        newValue: 'platform-admins',
+        accessImpact: true,
+      }),
+    ]);
+
+    for (const bundle of ['admin', 'core']) {
+      expect(() =>
+        applyEditInputsAndDiff(baseSnap, [
+          { file: 'kit.yaml', op: 'set', path: ['bundles', bundle, 'command_center_group'], value: 'platform-admins' },
+        ])
+      ).toThrow(/top level/);
+    }
+
+    for (const bad of ['users', 'USERS', '  Users  ']) {
+      expect(() =>
+        applyEditInputsAndDiff(baseSnap, [{ file: 'kit.yaml', op: 'set', path: ['command_center_group'], value: bad }])
+      ).toThrow(/"users" is every workspace user/);
+    }
+
+    for (const bad of ['account users', 'ACCOUNT USERS', '  Account Users  ']) {
+      expect(() =>
+        applyEditInputsAndDiff(baseSnap, [{ file: 'kit.yaml', op: 'set', path: ['command_center_group'], value: bad }])
+      ).toThrow(/"account users" is every user in the account/);
+    }
+  });
 });

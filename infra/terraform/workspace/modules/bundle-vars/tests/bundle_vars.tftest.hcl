@@ -470,3 +470,120 @@ run "admin_spend_control_vars_accept_explicit_overrides" {
     error_message = "bundles/admin spend-control vars should pass through explicit overrides from kit.yaml."
   }
 }
+
+run "command_center_group_goes_to_core_and_admin_only" {
+  command = plan
+  variables {
+    config_file      = "tests/fixtures/config-empty.json"
+    kill_switch_file = "tests/fixtures/kill-switch-empty.json"
+    environment      = "prod"
+    kit_file         = "tests/fixtures/kit-prod-cc-platform-admins.yaml"
+  }
+  assert {
+    condition     = output.problems == []
+    error_message = "A named workspace group passes: ${join("; ", output.problems)}"
+  }
+  assert {
+    condition = (output.vars.core.command_center_group == "platform-admins" && output.vars.admin.command_center_group == "platform-admins"
+    && !contains(keys(output.vars.telemetry), "command_center_group") && !contains(keys(output.vars.evals), "command_center_group"))
+    error_message = "The shared key reaches the two bundles that grant it CAN_USE (core's cap-evals, admin's app), and no other."
+  }
+}
+
+run "without_command_center_group_the_bundles_default_applies" {
+  command = plan
+  variables {
+    config_file      = "tests/fixtures/config-empty.json"
+    kill_switch_file = "tests/fixtures/kill-switch-empty.json"
+    environment      = "prod"
+    kit_file         = "tests/fixtures/kit-prod.yaml"
+  }
+  assert {
+    condition     = !contains(keys(output.vars.core), "command_center_group") && !contains(keys(output.vars.admin), "command_center_group")
+    error_message = "No key, no value: the bundles' own default, admins, applies."
+  }
+}
+
+run "command_center_group_users_is_refused" {
+  command = plan
+  variables {
+    config_file      = "tests/fixtures/config-empty.json"
+    kill_switch_file = "tests/fixtures/kill-switch-empty.json"
+    environment      = "prod"
+    kit_file         = "tests/fixtures/kit-prod-cc-users.yaml"
+  }
+  assert {
+    condition     = anytrue([for p in output.problems : strcontains(p, "\"users\" is every workspace user")])
+    error_message = "users, every workspace user, is refused: ${join("; ", output.problems)}"
+  }
+}
+
+run "command_center_group_users_with_spaces_or_capitals_is_refused" {
+  command = plan
+  variables {
+    config_file      = "tests/fixtures/config-empty.json"
+    kill_switch_file = "tests/fixtures/kill-switch-empty.json"
+    environment      = "prod"
+    kit_file         = "tests/fixtures/kit-prod-cc-spaced-users.yaml"
+  }
+  assert {
+    condition     = anytrue([for p in output.problems : strcontains(p, "\"users\" is every workspace user")])
+    error_message = "\" users \" is users: ${join("; ", output.problems)}"
+  }
+}
+
+run "command_center_group_users_in_capitals_is_refused" {
+  command = plan
+  variables {
+    config_file      = "tests/fixtures/config-empty.json"
+    kill_switch_file = "tests/fixtures/kill-switch-empty.json"
+    environment      = "prod"
+    kit_file         = "tests/fixtures/kit-prod-cc-upper-users.yaml"
+  }
+  assert {
+    condition     = anytrue([for p in output.problems : strcontains(p, "\"users\" is every workspace user")])
+    error_message = "USERS is users: ${join("; ", output.problems)}"
+  }
+}
+
+run "command_center_group_per_bundle_is_refused" {
+  command = plan
+  variables {
+    config_file      = "tests/fixtures/config-empty.json"
+    kill_switch_file = "tests/fixtures/kill-switch-empty.json"
+    environment      = "prod"
+    kit_file         = "tests/fixtures/kit-prod-cc-per-bundle.yaml"
+  }
+  assert {
+    condition     = anytrue([for p in output.problems : strcontains(p, "bundles.admin.command_center_group: set it once at kit.yaml's top level")])
+    error_message = "A per-bundle value would skip the top-level checks: ${join("; ", output.problems)}"
+  }
+}
+
+run "command_center_group_per_bundle_in_core_is_refused_too" {
+  command = plan
+  variables {
+    config_file      = "tests/fixtures/config-empty.json"
+    kill_switch_file = "tests/fixtures/kill-switch-empty.json"
+    environment      = "prod"
+    kit_file         = "tests/fixtures/kit-prod-cc-per-bundle-core.yaml"
+  }
+  assert {
+    condition     = anytrue([for p in output.problems : strcontains(p, "bundles.core.command_center_group: set it once at kit.yaml's top level")])
+    error_message = "Any bundle's own value is refused, core's too: ${join("; ", output.problems)}"
+  }
+}
+
+run "command_center_group_account_users_is_refused" {
+  command = plan
+  variables {
+    config_file      = "tests/fixtures/config-empty.json"
+    kill_switch_file = "tests/fixtures/kill-switch-empty.json"
+    environment      = "prod"
+    kit_file         = "tests/fixtures/kit-prod-cc-account-users.yaml"
+  }
+  assert {
+    condition     = anytrue([for p in output.problems : strcontains(p, "\"account users\" is every user in the account")])
+    error_message = "account users is refused, whatever its case or padding: ${join("; ", output.problems)}"
+  }
+}

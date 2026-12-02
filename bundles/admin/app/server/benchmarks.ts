@@ -30,6 +30,7 @@ import {
   validateUploadInput,
   verifyPreviewDigest,
 } from './benchmark-logic';
+import { ActionRefused, verifyApproverObo } from './actions/broker';
 import { runParams, runState } from './change-binding';
 import {
   classifyDatabricksError,
@@ -612,6 +613,25 @@ export function registerBenchmarks(app: Application, asUser: AsUser, env: KitEnv
   };
 
   const runSql: SqlRunner = (statement, params) => sql(env.warehouse, statement, params);
+  const assertBenchmarkApproverObo = async (): Promise<void> => {
+    const groupLabel =
+      env.workspaceId?.trim() && env.target?.trim()
+        ? `cap-approvers-${env.workspaceId.trim()}-${env.target.trim()}`
+        : 'cap-approvers-<workspace_id>-<env>';
+    try {
+      await verifyApproverObo(
+        (stmt, params) => runSql(stmt, params).then((rows) => rows.map((r) => r.map((c) => (c === null ? '' : c)))),
+        env.workspaceId,
+        env.target,
+        `Starting a benchmark Job needs an approver (direct member of ${groupLabel})`
+      );
+    } catch (e) {
+      if (e instanceof ActionRefused) {
+        throw new Refused(e.message, e.status);
+      }
+      throw e;
+    }
+  };
   const exportWorkspace: WorkspaceExporter = (path) =>
     call('GET', '/api/2.0/workspace/export', { path, format: 'SOURCE' });
 
@@ -920,6 +940,7 @@ export function registerBenchmarks(app: Application, asUser: AsUser, env: KitEnv
       const createdBy = await asUser(req, async () => {
         const who = await currentUser(req);
         if (!who) throw new Refused('cannot determine signed-in user identity for upload', 401);
+        await assertBenchmarkApproverObo();
         await assertExampleIdAvailable(runSql, { table: examplesTable, exampleId: v.exampleId });
         const cfg = getExecutionContext().client.config;
         await putVolumeFileAsUser({
@@ -959,6 +980,7 @@ export function registerBenchmarks(app: Application, asUser: AsUser, env: KitEnv
       const createdBy = await asUser(req, async () => {
         const who = await currentUser(req);
         if (!who) throw new Refused('cannot determine signed-in user identity for ingest', 401);
+        await assertBenchmarkApproverObo();
         await assertCanReadSession((stmt, params) => sql(env.warehouse, stmt, params), {
           sourceKind: v.sourceKind,
           table: sourceTable,
@@ -990,12 +1012,13 @@ export function registerBenchmarks(app: Application, asUser: AsUser, env: KitEnv
       if (!checked.ok) throw new Refused(checked.error, checked.status);
       const v = checked.value;
 
-      await asUser(req, () =>
-        assertCanReadActiveExamples((stmt, params) => sql(env.warehouse, stmt, params), {
+      await asUser(req, async () => {
+        await assertBenchmarkApproverObo();
+        await assertCanReadActiveExamples((stmt, params) => sql(env.warehouse, stmt, params), {
           table: examplesTable,
           exampleIds: v.exampleIds,
-        })
-      );
+        });
+      });
 
       const refreshed = await computeCostPreview(req, { model: v.model, suite: null, tasks: 1, attempts: 1 });
       const mismatch = verifyPreviewDigest(v.previewDigest, refreshed.preview);

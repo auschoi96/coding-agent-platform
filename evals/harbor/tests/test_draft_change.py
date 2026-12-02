@@ -7215,3 +7215,46 @@ def test_ext1_m27_m29_and_e16_at_draft_time(tmp_path: Path) -> None:
                 inputs_volume=env_e16["inputs_volume"],
                 changes_volume=env_e16["changes_volume"],
             )
+
+
+def test_edit_inputs_command_center_group_rules(tmp_path: Path) -> None:
+    """Step 16 fold-in: top-level command_center_group allowed; per-bundle, users, and account users refused."""
+    env_dirs = _setup_inputs_env(tmp_path / "cc_ok")
+    res = draft_change.draft_change(
+        action="edit_inputs",
+        env=ENV,
+        change_id="cc-group-ok",
+        base_release=env_dirs["base_release"],
+        installed_digest=env_dirs["installed_digest"],
+        edits_json=json.dumps([
+            {"file": "kit.yaml", "op": "set", "path": ["command_center_group"], "value": "platform-admins"},
+        ]),
+        releases_volume=env_dirs["releases_volume"],
+        inputs_volume=env_dirs["inputs_volume"],
+        changes_volume=env_dirs["changes_volume"],
+    )
+    assert res["ok"] is True
+    out_kit = yaml.safe_load(
+        (env_dirs["changes_volume"] / "cc-group-ok" / "files" / "config" / ENV / "kit.yaml").read_text(encoding="utf-8")
+    )
+    assert out_kit["command_center_group"] == "platform-admins"
+
+    for idx, (path, val, match) in enumerate([
+        (["bundles", "admin", "command_center_group"], "platform-admins", "bundles.admin.command_center_group"),
+        (["bundles", "core", "command_center_group"], "platform-admins", "bundles.core.command_center_group"),
+        (["command_center_group"], " Users ", '"users" is every workspace user'),
+        (["command_center_group"], " Account Users ", '"account users" is every user in the account'),
+    ]):
+        env_bad = _setup_inputs_env(tmp_path / f"cc_bad_{idx}")
+        with pytest.raises(ValueError, match=match):
+            draft_change.draft_change(
+                action="edit_inputs",
+                env=ENV,
+                change_id=f"cc-group-bad-{idx}",
+                base_release=env_bad["base_release"],
+                installed_digest=env_bad["installed_digest"],
+                edits_json=json.dumps([{"file": "kit.yaml", "op": "set", "path": path, "value": val}]),
+                releases_volume=env_bad["releases_volume"],
+                inputs_volume=env_bad["inputs_volume"],
+                changes_volume=env_bad["changes_volume"],
+            )
