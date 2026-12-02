@@ -877,10 +877,11 @@ def test_an_apply_writes_a_row_per_stage_with_the_counts_its_plans_showed(world)
     assert ci_rows(client) == [("core", "success", "0", "1", "0"), ("admin", "success", "0", "0", "0"), ("terraform", "success", "1", "0", "0"),
                                ("telemetry", "success", "0", "0", "0"), ("evals", "success", "0", "0", "0")]
     [body] = client.api_client.statements
-    shared = {x["name"]: x["value"] for x in body["parameters"] if x["name"] in ("tbl", "run", "ref", "sha", "url")}
+    shared = {x["name"]: x["value"] for x in body["parameters"] if x["name"] in ("tbl", "run", "ref", "sha", "url", "wf", "ev")}
     assert shared == {"tbl": "`c`.cap_obs.ci_runs", "run": str(RUN), "ref": f"release {w.kit['anchor'][:12]}", "sha": w.kit["commit"],
-                      "url": f"https://fe-sandbox-harness-deployment-admin-test.cloud.databricks.com/jobs/{JOB}/runs/{RUN}"}
-    assert body["warehouse_id"] == "wh1" and "'workflow_dispatch'" in body["statement"]
+                      "url": f"https://fe-sandbox-harness-deployment-admin-test.cloud.databricks.com/jobs/{JOB}/runs/{RUN}",
+                      "wf": "cap-deploy", "ev": "workflow_dispatch"}
+    assert body["warehouse_id"] == "wh1" and ":ev" in body["statement"]
 
 
 def test_an_apply_stopped_inside_a_stage_leaves_that_stage_a_failure_and_none_after_it(world):
@@ -914,3 +915,107 @@ def test_an_apply_that_only_resumes_the_command_centers_code_writes_no_rows(worl
     assert w.run(runner=w.runner(fail=("admin", "run")))[0] == 1
     rc, _, client = w.run()  # the same run again: only the step that was owed
     assert rc == 0 and client.api_client.statements == []
+
+
+# ---- the nightly drift check (drift-check mode): plan the installed release and inputs, write only its ci_runs rows ----
+
+def drift_run(w, runner=None, trigger=None, extra=(), drop=(), bend=None):
+    """drift-check on w's finished install, as a run of the Job (the scheduler's, when trigger is PERIODIC)."""
+    argv = ["--env", ENV, "--config", str(w.config), "--mode", "drift-check", "--approvers-group", GROUP, "--job-run", str(RUN), *extra]
+    argv = [x for x in argv if x not in drop]
+    a = w.kit["deploy"].parse(["--release-zip", str(w.kit["zip"]), "--release", w.kit["anchor"], "--env", "dev", *argv])
+    w.jobs = Jobs(a)
+    if trigger:
+        w.jobs.runs[RUN]["trigger"] = trigger
+    client = Client(workspace=w.workspace)
+    client.api_client.jobs = w.jobs
+    client.no_job_run = "--job-run" in drop  # deploy_run adds the Job's run unless told not to
+    if bend:
+        bend(client)
+    (w.tmp_path / "w").mkdir(exist_ok=True)
+    runner = runner or w.runner(core=[bundle_plan_json(CORE)], tf_plans=(2,))
+    return deploy_run(w.kit, w.kit_tools, *argv, runner=runner, client=client, work_root=w.tmp_path / "w")
+
+
+def test_drift_check_plans_every_stage_and_records_its_counts_as_plan_rows(world, capsys):
+    w = world()
+    before = dict(w.workspace.files)
+    rc, runner, client = drift_run(w)
+    out = capsys.readouterr().out
+
+    assert rc == 0, out
+    assert ci_rows(client) == [("core", "success", "0", "1", "0"), ("admin", "success", "0", "0", "0"), ("terraform", "success", "1", "0", "0"),
+                               ("telemetry", "success", "0", "0", "0"), ("evals", "success", "0", "0", "0")]
+    [body] = client.api_client.statements
+    p = {x["name"]: x["value"] for x in body["parameters"]}
+    assert p["wf"] == "cap-deploy-plan" and p["ev"] == "workflow_dispatch"  # a run started by hand (ONE_TIME, or none)
+    done = steps(out, "done")[-1]
+    assert done["ok"] is True and done["drift"] == ["core", "terraform"] and "drift:" in done["note"]
+    # writes nothing else: no record, no inputs, no approval read, no deploy or apply
+    assert w.workspace.files == before and w.workspace.writes == [] and not w.inputs().exists() and w.asked == []
+    assert deployed(runner) == [] and applied_tf(runner) == []
+    assert {c["cmd"][1] for c in runner.calls if c["cmd"][0] == "terraform" and "console" not in c["cmd"]} == {"init", "plan", "show"}
+    assert {c["cmd"][2] for c in runner.calls if c["cmd"][:2] == ["databricks", "bundle"]} == {"validate", "plan"}
+    assert not [c for c in client.api_client.calls if c[0] != "GET"]  # the one write is the statement, kept apart in `statements`
+
+
+@pytest.mark.parametrize("trigger, event", [("PERIODIC", "schedule"), ("ONE_TIME", "workflow_dispatch"), (None, "workflow_dispatch")])
+def test_a_drift_checks_event_comes_only_from_the_runs_own_trigger(world, trigger, event):
+    rc, _, client = drift_run(world(), trigger=trigger)
+    [body] = client.api_client.statements
+    assert rc == 0 and {x["name"]: x["value"] for x in body["parameters"]}["ev"] == event
+
+
+def test_stages_a_failed_drift_check_never_reached_get_failure_rows_not_last_nights(world, capsys):
+    """The command center reads the latest row per stage: a stage the check never planned must not keep the night before's."""
+    w = world()
+    rc, _, client = drift_run(w, runner=w.runner(core=[bundle_plan_json(CORE)], tf_plans=(2,), fail=("telemetry", "plan")))
+    assert rc == 1
+    assert ci_rows(client) == [("core", "success", "0", "1", "0"), ("admin", "success", "0", "0", "0"), ("terraform", "success", "1", "0", "0"),
+                               ("telemetry", "failure", "", "", ""), ("evals", "failure", "", "", "")]
+    [said] = steps(capsys.readouterr().out, "not_reached")
+    assert said["stages"] == ["evals"] and said["reason"] == "not reached: telemetry failed"
+
+
+def test_a_drift_check_grants_nothing_even_when_a_planned_user_lacks_use_catalog(world):
+    """catalog_access only reads in the drift check: a principal the plan names without USE_CATALOG is reported, never granted."""
+    from databricks.sdk.errors import PermissionDenied
+
+    w = world()
+    show = {**SHOW, "planned_values": {"outputs": {"catalog_users": {"sensitive": False, "value": ["new@example.invalid"]}}}}
+
+    def no_writes(client):
+        client.api_client.held = {}
+        client.api_client.refuse = {"PATCH": PermissionDenied("a drift check must never grant")}
+    rc, _, client = drift_run(w, runner=w.runner(core=[bundle_plan_json(CORE)], tf_plans=(2,), show=show), bend=no_writes)
+    assert rc == 0 and not [c for c in client.api_client.calls if c[0] == "PATCH"]
+
+
+def test_a_drift_check_with_no_drift_says_so(world, capsys):
+    w = world()
+    quiet = {"resource_changes": [], "planned_values": {"outputs": {"catalog_users": {"sensitive": False, "value": []}}}}
+    rc, _, _ = drift_run(w, runner=w.runner(core=[bundle_plan_json({k: "skip" for k in CORE})], tf_plans=(0,), show=quiet))
+    done = steps(capsys.readouterr().out, "done")[-1]
+    assert rc == 0 and done["drift"] == [] and done["note"].startswith("no drift")
+
+
+@pytest.mark.parametrize("over, says", [
+    ({"status": "started", "finished_at": None}, "works on a finished install"),
+    ({"environment": "dev"}, "works on a finished install"),
+])
+def test_drift_check_needs_a_finished_install_and_writes_nothing_without_one(world, capsys, over, says):
+    w = world(record_over=over)
+    with pytest.raises(SystemExit):
+        drift_run(w)
+    assert w.workspace.writes == [] and says in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("extra, drop, says", [
+    (("--dry-run",), (), "--dry-run belong to --mode remove"),
+    (("--stages", "core"), (), "plans every stage of the installed inputs"),
+    ((), ("--job-run", str(RUN)), "runs only as a run of the Job"),
+])
+def test_drift_check_refuses_what_isnt_its(world, capsys, extra, drop, says):
+    with pytest.raises(SystemExit):
+        drift_run(world(), extra=extra, drop=drop)
+    assert says in capsys.readouterr().out

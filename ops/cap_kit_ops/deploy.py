@@ -87,9 +87,11 @@ from . import skills_publish  # Ext 5: apply-time Unity Catalog skill validation
 HERE = Path(__file__).resolve().parent
 BUNDLES = ["core", "admin", "telemetry", "evals"]
 STAGES = ["core", "admin", "terraform", "telemetry", "evals"]  # the quickstart's order: telemetry reads Terraform's views
-MODES = ["plan", "bootstrap", "remove", "apply", "approvals-table"]
-# The modes that write, each only as a run of cap-deploy-<env> (job_run_check). apply and approvals-table are PR-2b-3a's.
-WRITE_MODES = ("bootstrap", "remove", "apply", "approvals-table")
+MODES = ["plan", "bootstrap", "remove", "apply", "approvals-table", "drift-check"]
+# The modes that write, each only as a run of cap-deploy-<env> (job_run_check). apply and approvals-table are PR-2b-3a's. drift-check
+# (the nightly drift check) writes only its cap_obs.ci_runs rows: it plans every stage of the installed release and inputs as plan mode
+# does, so it runs only as a run of the Job, whose schedule starts it (shipped paused) and whose mode parameter defaults to it.
+WRITE_MODES = ("bootstrap", "remove", "apply", "approvals-table", "drift-check")
 # The write modes a command-center run must never reach (M7, spike c): they run only while the Job's direct ACL is its owner's alone, and
 # never as a repair. The notebook takes cap-admin's CAN_MANAGE_RUN away before it starts one. apply is the command center's own mode.
 OWNER_ONLY_MODES = ("bootstrap", "remove", "approvals-table")
@@ -870,10 +872,10 @@ def change_counts(changes: dict[str, str | None]) -> tuple[dict[str, int], list[
     return counts, sorted(f"{kind} {address}" for address, kind in changes.items() if kind in DESTRUCTIVE)
 
 
-# A plan's actions as Terraform's summary counts them, which the CI recorder's rows use too: a replace (Terraform) or recreate (a bundle)
-# is one add and one delete, and a forget is neither.
+# A plan's actions as the ci_runs rows count them: a replace (Terraform) or recreate (a bundle) is one add and one delete, and a forget
+# (state only: the object stays, Terraform stops managing it) is a change, so the drift check counts it. A data source's read is none.
 PLAN_ADDS = {"create", "recreate", "replace", "forget_and_create"}
-PLAN_CHANGES = {"update", "update_id", "resize"}
+PLAN_CHANGES = {"update", "update_id", "resize", "forget", "forget_and_create"}
 PLAN_DELETES = {"delete", "recreate", "replace"}
 
 
@@ -1803,10 +1805,17 @@ def active_runs(client, job_id: int) -> list[dict]:
     return (client.api_client.do("GET", "/api/2.2/jobs/runs/list", query={"job_id": job_id, "active_only": "true"}) or {}).get("runs") or []
 
 
+def run_mode(client, r: dict) -> str | None:
+    """An active run's mode: its listed parameters, or runs/get's (each one's value, else its default)."""
+    got = r if r.get("job_parameters") is not None else (client.api_client.do("GET", "/api/2.2/jobs/runs/get", query={"run_id": r.get("run_id")}) or {})
+    return {q.get("name"): q.get("value", q.get("default")) for q in got.get("job_parameters") or []}.get("mode")
+
+
 def queued_after(client, job_id: int, me: str) -> None:
-    """remove mode's last step: a run of the Job queued while it removed will bootstrap afresh, on an empty workspace. Name it."""
+    """remove mode's last step: a run of the Job queued while it removed will bootstrap afresh, on an empty workspace. Name it. A queued
+    drift check (the Job's default mode, which its schedule runs) isn't named: it finds no finished install and stops, writing nothing."""
     try:
-        later = [r.get("run_id") for r in active_runs(client, job_id) if str(r.get("run_id")) != me]
+        later = [r.get("run_id") for r in active_runs(client, job_id) if str(r.get("run_id")) != me and run_mode(client, r) != "drift-check"]
     except Exception as error:  # the removal is done: report, by class only, and don't fail it
         say("queued_after", ok=False, reason=f"the Job's runs can't be read ({type(error).__name__}): check for a queued run yourself")
         return
@@ -1846,7 +1855,8 @@ def job_run_check(client, a) -> int:
         job_id = found[0]["job_id"]
         job = client.api_client.do("GET", "/api/2.2/jobs/get", query={"job_id": job_id}) or {}
         run = client.api_client.do("GET", "/api/2.2/jobs/runs/get", query={"run_id": int(a.job_run), "include_history": "true"}) or {}
-        others = [r for r in active_runs(client, job_id) if str(r.get("run_id")) != a.job_run] if a.mode == "remove" else []
+        others = [r for r in active_runs(client, job_id) if str(r.get("run_id")) != a.job_run and run_mode(client, r) != "drift-check"] \
+            if a.mode == "remove" else []  # a drift check only plans: it ends first, or finds no install and stops
         acl = ((client.api_client.do("GET", f"/api/2.0/permissions/jobs/{job_id}") or {}).get("access_control_list") or []
                if a.mode in OWNER_ONLY_MODES else None)
     except DatabricksError as error:  # the class only; cap-ci reads the Job as a member of admins, which the bootstrap adds
@@ -1888,7 +1898,8 @@ def job_run_check(client, a) -> int:
             refuse(f"{name}'s own permissions are {', '.join(f'{who}: {level}' for who, level, _ in direct) or 'none'}, and --mode "
                    f"{a.mode} runs only while one person owns the Job and nobody else may start its runs, the command center included. "
                    "Run it from the notebook, which takes the command center's run rights away first")
-    say("job_run", ok=True, job=job_id, run=int(a.job_run), state=state, **params)
+    a.run_trigger = run.get("trigger")  # the rows' event: it comes only from the run itself (PERIODIC for the schedule), never a parameter
+    say("job_run", ok=True, job=job_id, run=int(a.job_run), state=state, trigger=a.run_trigger, **params)
     return job_id
 
 
@@ -1918,15 +1929,17 @@ def approvals_table(a, kit: Path, ci: str, client, host: str, bindir: Path, home
 
 # The command center's Latest deploys card (II-7): one cap_obs.ci_runs row per stage a bootstrap or apply run started, written the way
 # .github/actions/record-ci-run writes CI's (one Statement API INSERT with named parameters), as event workflow_dispatch so
-# latest_deploys.obo.sql shows the last of each. A plan, a dry run, a removal and approvals-table write none.
-CI_RUN_MODES = ("bootstrap", "apply")
+# latest_deploys.obo.sql shows the last of each. drift-check's rows are workflow cap-deploy-plan, which that query leaves out (they only
+# plan). The event is the run's trigger: schedule for the Job's schedule (PERIODIC), workflow_dispatch for any run a person or the command
+# center started. A plan, a dry run, a removal and approvals-table write none.
+CI_RUN_MODES = ("bootstrap", "apply", "drift-check")
 CI_RUNS_COLUMNS = "recorded_at, workflow, job, run_id, run_attempt, event, ref, commit_sha, conclusion, plan_add, plan_change, plan_delete, url"
-CI_RUNS_ROW = ("SELECT current_timestamp(), 'cap-deploy', :job{n}, :run, 1, 'workflow_dispatch', :ref, :sha, :con{n}, "
+CI_RUNS_ROW = ("SELECT current_timestamp(), :wf, :job{n}, :run, 1, :ev, :ref, :sha, :con{n}, "
                "CAST(NULLIF(:add{n}, '') AS INT), CAST(NULLIF(:change{n}, '') AS INT), CAST(NULLIF(:del{n}, '') AS INT), :url")
 
 
 def record_ci_runs(client, mode: str, catalog: str | None, warehouse: str | None, release: str, commit: str, host: str, job_id: int | None,
-                   job_run: str | None, ran: list[dict]) -> None:
+                   job_run: str | None, ran: list[dict], trigger: str | None = None) -> None:
     """The run's rows in cap_obs.ci_runs, in one statement, so the stages appear together or not at all. Never a stop: the run's own result
     stands, and a write that doesn't land is a step saying so. It says `ok: true` with `written: false`, never `ok: false`, because the
     notebook shows an `ok: false` step as FIX and ends an install's summary NEEDS YOU, and a feed row is nothing an admin can fix.
@@ -1940,7 +1953,8 @@ def record_ci_runs(client, mode: str, catalog: str | None, warehouse: str | None
             say("ci_run", ok=True, written=False, warning="the catalog or kit.yaml's warehouse_id isn't a usable value: no rows")
             return
         table = f"`{catalog}`.cap_obs.ci_runs"
-        params = {"tbl": table, "run": str(job_run or ""), "ref": f"release {release[:12]}", "sha": commit,
+        params = {"tbl": table, "wf": "cap-deploy-plan" if mode == "drift-check" else "cap-deploy",
+                  "ev": "schedule" if trigger == "PERIODIC" else "workflow_dispatch", "run": str(job_run or ""), "ref": f"release {release[:12]}", "sha": commit,
                   "url": f"{host.rstrip('/')}/jobs/{job_id}/runs/{job_run}" if job_id and job_run else ""}
         for n, stage in enumerate(ran):
             params.update({f"job{n}": stage["stage"], f"con{n}": stage["conclusion"]})
@@ -1997,6 +2011,8 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
                    + " (the notebook's apply sets them)")
         if [s for s in STAGES if s in stages] != STAGES:
             refuse(f"--mode apply runs every stage ({', '.join(STAGES)}); asked: {a.stages}")
+    if a.mode == "drift-check" and (a.config is None or a.stages != ",".join(STAGES)):
+        refuse("--mode drift-check plans every stage of the installed inputs: it needs --config, and no --stages")
     if a.mode == "approvals-table" and (a.config is None or a.stages != ",".join(STAGES)):
         refuse("--mode approvals-table runs Terraform alone on the installed inputs: it needs --config, and no --stages")
     if a.mode == "bootstrap" and [s for s in STAGES if s in stages] not in BOOTSTRAP_STAGES:
@@ -2080,7 +2096,7 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
             if not catalog:
                 refuse(f"--change-id: config/{a.env}/kit.yaml names no catalog, whose cap_ops volume holds the drafts")
             a.change = str(VOLUMES / catalog / OPS_SCHEMA / CHANGES_VOLUME / a.change_id)
-        if a.mode in ("apply", "approvals-table"):
+        if a.mode in ("apply", "approvals-table", "drift-check"):
             if record is None or record["status"] != "finished" or record["environment"] != a.env:
                 refuse(f"--mode {a.mode} works on a finished install of {a.env}, and {record_at}'s record is "
                        + ("none" if record is None else f"{record['environment']}'s, {record['status']}"))
@@ -2155,6 +2171,7 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
         record_at = install_record(client, kit_folder, a.env, a.release, commit) if a.mode == "bootstrap" else None
 
         stages_run = [s for s in STAGES if s in stages]
+        stage_mode = "plan" if a.mode == "drift-check" else a.mode  # the drift check's stages run exactly plan mode's commands
         # --change in plan mode: each stage's pairs, for the envelope (PR-2b-2)
         planned: dict | None = {} if a.change is not None and a.mode == "plan" else None
         planned_drift: list[str] = []
@@ -2162,7 +2179,7 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
             stage = {"stage": bundle, "conclusion": "failure"}  # until it ends well: a refusal or a crash inside it leaves it so
             ran.append(stage)
             if bundle == "terraform":
-                if not terraform_stage(kit, a.env, ci, client, host, bindir, home, work, runner, a.mode, record_at=record_at,
+                if not terraform_stage(kit, a.env, ci, client, host, bindir, home, work, runner, stage_mode, record_at=record_at,
                                        release=a.release, catalog=catalog, planned_pairs=planned, approved=approved, tally=stage,
                                        ran=ran):
                     say("done", ok=False, failed="terraform")
@@ -2172,7 +2189,7 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
                     return 1
                 stage["conclusion"] = "success"
                 continue
-            failed = bundle_stage(bundle, a.mode, kit, target, values["vars"].get(bundle, {}), client, host, bindir, home, work, runner,
+            failed = bundle_stage(bundle, stage_mode, kit, target, values["vars"].get(bundle, {}), client, host, bindir, home, work, runner,
                                   planned, approved, upgrade=a.mode == "apply" and change.tree[0] != change.base[0],
                                   tally=stage, drift_out=planned_drift if planned is not None else None)
             if not failed and a.mode == "bootstrap" and bundle == "admin":
@@ -2209,9 +2226,22 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
             fields = envelope.envelope(a.release, change.base, change.tree, {s: planned.get(s, []) for s in stages_run})
             say("envelope", **fields)
             say("card", **plan_card(client, a, change, fields, planned_drift))
+        if a.mode == "drift-check":  # a plan of what's installed: any count is a difference between the workspace and its release
+            drift = [s["stage"] for s in ran if any(s.get(k) for k in ("add", "change", "delete"))]
+            say("done", ok=True, commit=commit, target=target, drift=drift,
+                note="no drift: the workspace matches the installed release and inputs" if not drift else
+                     "drift: the workspace differs from the installed release and inputs in these stages; read each stage's plan above")
+            return 0
         say("done", ok=True, commit=commit, target=target)
         return 0
     finally:
+        if ran and a.mode == "drift-check":  # a stage failed: the ones after it get a failure row (no counts), not last night's rows
+            reached = {s["stage"] for s in ran}
+            missed = [s for s in STAGES if s not in reached]
+            if missed:
+                first = next((s["stage"] for s in ran if s["conclusion"] == "failure"), ran[-1]["stage"])
+                ran.extend({"stage": s, "conclusion": "failure"} for s in missed)
+                say("not_reached", stages=missed, reason=f"not reached: {first} failed")
         if ran and a.mode in CI_RUN_MODES and not a.dry_run:  # a stage started, so the values are read: their catalog and warehouse
-            record_ci_runs(client, a.mode, catalog, warehouse, a.release, commit, host, job_id, a.job_run, ran)
+            record_ci_runs(client, a.mode, catalog, warehouse, a.release, commit, host, job_id, a.job_run, ran, getattr(a, "run_trigger", None))
         shutil.rmtree(work, ignore_errors=True)

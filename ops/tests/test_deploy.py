@@ -392,7 +392,7 @@ def deploy_run(kit, tools, *args, runner=None, client=None, built_for=None, work
     client = client or Client()
     argv = ["--release-zip", str(kit["zip"]), "--release", release or kit["anchor"], "--env", "dev", *args]
     a = kit["deploy"].parse(argv)
-    if a.mode in ("bootstrap", "remove") and "--job-run" not in args and not getattr(client, "no_job_run", False):
+    if a.mode in ("bootstrap", "remove", "drift-check") and "--job-run" not in args and not getattr(client, "no_job_run", False):
         argv += ["--job-run", str(RUN)]  # a run of the Job, as the notebook's install starts it (PR-2a-7)
     if getattr(client.api_client, "jobs", "absent") is None:
         client.api_client.jobs = Jobs(a)
@@ -2246,6 +2246,10 @@ WRITE_MODES = [("bootstrap", ["--mode", "bootstrap", "--stages", "core"]),
                ("remove", ["--env", "prod", "--mode", "remove", "--discard-history", "--dry-run", "--config", "CFG"])]
 
 
+# drift-check runs only as a RUNNING run of the Job too (it writes its rows), but isn't owner-only: the command center may start it.
+JOB_RUN_MODES = WRITE_MODES + [("drift-check", ["--env", "prod", "--mode", "drift-check", "--config", "CFG"])]
+
+
 def write_run(kit, tools, tmp_path, args, bend=None, client=None):
     """A write-mode run whose Jobs fake `bend` changes first; returns rc, runner, client and the refusal (or None)."""
     client = client or Client(workspace=Workspace({RECORD_AT: prod_record(kit)} if "remove" in args else {}))
@@ -2262,7 +2266,7 @@ def write_run(kit, tools, tmp_path, args, bend=None, client=None):
     return rc, runner, client, None
 
 
-@pytest.mark.parametrize("mode, args", WRITE_MODES, ids=[m for m, _ in WRITE_MODES])
+@pytest.mark.parametrize("mode, args", JOB_RUN_MODES, ids=[m for m, _ in JOB_RUN_MODES])
 @pytest.mark.parametrize("bend, says", [
     (lambda j, c: setattr(c, "no_job_run", True), "runs only as a run of the Job cap-deploy-"),
     (lambda j, c: j.runs.__setitem__(RUN, {**j.runs[RUN], "job_id": 99}), f"run {RUN} isn't a run of cap-deploy-"),
@@ -2403,6 +2407,30 @@ def test_a_removal_names_a_run_queued_while_it_ran(kit, tools, tmp_path, capsys)
     assert refused is None and rc == 0 and step["runs"] == [6161] and "bootstrap afresh" in step["reason"]
 
 
+def test_a_removal_doesnt_wait_on_a_drift_check_but_still_waits_on_anything_else(kit, tools, tmp_path):
+    args = ["--env", "prod", "--mode", "remove", "--discard-history", "--dry-run", "--config", "CFG"]
+    check = [{"name": "mode", "default": "drift-check"}]
+    rc, _, _, refused = write_run(kit, tools, tmp_path, args, lambda j, c: j.active.__setitem__(
+        0, [{"run_id": RUN, "status": {"state": "RUNNING"}}, {"run_id": 6161, "status": {"state": "QUEUED"}, "job_parameters": check}]))
+    assert refused is None and rc == 0
+    (tmp_path / "2").mkdir()
+    rc, _, _, refused = write_run(kit, tools, tmp_path / "2", args, lambda j, c: j.active.__setitem__(
+        0, [{"run_id": RUN, "status": {"state": "RUNNING"}}, {"run_id": 6262, "status": {"state": "QUEUED"}}]))
+    assert refused and "run 6262 (QUEUED)" in refused
+
+
+def test_a_drift_check_queued_while_a_removal_ran_isnt_named_as_a_bootstrap(kit, tools, tmp_path, capsys):
+    """The Job's default mode is drift-check (its schedule's): a queued one only plans, so the removal doesn't warn it will install."""
+    args = ["--env", "prod", "--mode", "remove", "--discard-history", "--config", "CFG"]
+    check = [{"name": "mode", "default": "drift-check"}]
+    rc, _, _, refused = write_run(kit, tools, tmp_path, args, lambda j, c: j.active.extend(
+        [[{"run_id": RUN, "status": {"state": "RUNNING"}}, {"run_id": 6161, "status": {"state": "QUEUED"}, "job_parameters": check},
+          {"run_id": 6262, "status": {"state": "QUEUED"}}]]))  # 6262's parameters aren't listed: runs/get has none, so it's named
+    out = capsys.readouterr().out
+    step = next(json.loads(line) for line in out.splitlines() if line.startswith('{"step": "queued_after"'))
+    assert refused is None and rc == 0 and step["runs"] == [6262]
+
+
 def test_a_failed_read_after_a_removal_is_reported_and_the_removal_stands(kit, tools, tmp_path, capsys):
     args = ["--env", "prod", "--mode", "remove", "--discard-history", "--config", "CFG"]
 
@@ -2455,7 +2483,7 @@ def ci_rows(client) -> list[tuple]:
 
 def ci_shared(client) -> dict:
     [body] = client.api_client.statements
-    return {x["name"]: x["value"] for x in body["parameters"] if x["name"] in ("tbl", "run", "ref", "sha", "url")}
+    return {x["name"]: x["value"] for x in body["parameters"] if x["name"] in ("tbl", "run", "ref", "sha", "url", "wf", "ev")}
 
 
 def test_a_bootstrap_writes_one_row_per_stage_in_one_statement_with_each_stages_plan_counts(kit, tools, tmp_path, capsys):
@@ -2465,12 +2493,12 @@ def test_a_bootstrap_writes_one_row_per_stage_in_one_statement_with_each_stages_
     assert ci_rows(client) == [("core", "success", "2", "0", "0"), ("admin", "success", "2", "0", "0"), ("terraform", "success", "3", "0", "0"),
                                ("telemetry", "success", "2", "0", "0"), ("evals", "success", "3", "0", "0")]
     assert ci_shared(client) == {"tbl": "`c`.cap_obs.ci_runs", "run": str(RUN), "ref": f"release {kit['anchor'][:12]}", "sha": kit["commit"],
-                                 "url": f"{HOST}/jobs/{JOB}/runs/{RUN}"}
+                                 "url": f"{HOST}/jobs/{JOB}/runs/{RUN}", "wf": "cap-deploy", "ev": "workflow_dispatch"}
     [body] = client.api_client.statements
     assert body["warehouse_id"] == "wh1" and {x["type"] for x in body["parameters"]} == {"STRING"}
     assert body["statement"].startswith(
         "INSERT INTO IDENTIFIER(:tbl) (recorded_at, workflow, job, run_id, run_attempt, event, ref, commit_sha, conclusion, plan_add, "
-        "plan_change, plan_delete, url) SELECT current_timestamp(), 'cap-deploy', :job0, :run, 1, 'workflow_dispatch', :ref, :sha, :con0, ")
+        "plan_change, plan_delete, url) SELECT current_timestamp(), :wf, :job0, :run, 1, :ev, :ref, :sha, :con0, ")
     assert body["statement"].count("UNION ALL") == 4 and len(client.api_client.statements) == 1
     [said] = steps(capsys.readouterr().out, "ci_run")
     assert said["ok"] is True and said["written"] is True and said["rows"] == 5 and said["stages"] == STAGE_NAMES
@@ -2482,7 +2510,7 @@ def test_a_bootstrap_writes_one_row_per_stage_in_one_statement_with_each_stages_
     ({"delete": 2}, (0, 0, 2)),
     ({"recreate": 1}, (1, 0, 1)),  # a bundle's recreate and Terraform's replace are each an add and a delete
     ({"replace": 2, "read": 4}, (2, 0, 2)),
-    ({"forget": 1, "forget_and_create": 1}, (1, 0, 0)),  # a forget is neither
+    ({"forget": 1, "forget_and_create": 1}, (1, 2, 0)),  # a forget is a change (the drift check counts it); a read is nothing
     ({}, (0, 0, 0)),
 ])
 def test_plan_actions_are_counted_as_terraforms_summary_counts_them(kit, counts, numbers):
@@ -2530,7 +2558,7 @@ def test_a_row_holds_the_stage_and_its_conclusion_never_error_text_a_token_or_a_
     assert not any(token in sent for token in [*client.minted, *runner.credentials])
     values_ = {x["name"]: x["value"] for x in body["parameters"]}
     allowed = {f"job{n}" for n in range(4)} | {f"con{n}" for n in range(4)} | {f"{k}{n}" for k in ("add", "change", "del") for n in range(4)}
-    assert set(values_) == allowed | {"tbl", "run", "ref", "sha", "url"}  # nothing else, the Job's parameters included
+    assert set(values_) == allowed | {"tbl", "run", "ref", "sha", "url", "wf", "ev"}  # nothing else, the Job's parameters included
     assert {v for k, v in values_.items() if k.startswith(("job", "con"))} <= {*STAGE_NAMES, "success", "failure"}
     assert all(re.fullmatch(r"\d*", v) for k, v in values_.items() if k.startswith(("add", "change", "del")))
 
@@ -2566,7 +2594,7 @@ def test_without_a_kit_warehouse_the_rows_are_skipped_and_the_run_goes_on(kit, t
 
 
 def test_a_plan_a_removal_and_a_run_that_started_no_stage_write_no_rows(kit, tools, tmp_path):
-    assert kit["deploy"].CI_RUN_MODES == ("bootstrap", "apply")
+    assert kit["deploy"].CI_RUN_MODES == ("bootstrap", "apply", "drift-check")  # drift-check: test_deploy_apply.py's drift tests
     v = admin_values(kit["commit"])
     v["warehouse"] = "wh1"
     _, _, client = deploy_run(kit, tools, "--mode", "plan", runner=Runner(v), work_root=tmp_path)

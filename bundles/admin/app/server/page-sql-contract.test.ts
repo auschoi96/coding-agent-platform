@@ -818,6 +818,11 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     expect(ciRunsSql).toMatch(/\bWHERE\s+workflow\s*<>\s*'cap-deploy-plan'/i);
     expect(ciRunsSql).toMatch(/\bORDER\s+BY\s+recorded_at\s+DESC\s+LIMIT\s+60\b/i);
 
+    const changesSql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'changes.obo.sql'), 'utf8'));
+    expect(changesSql).toMatch(
+      /\bWHERE\s+event\s+IN\s*\(\s*'push'\s*,\s*'workflow_dispatch'\s*\)\s+AND\s+workflow\s*<>\s*'cap-deploy-plan'/i
+    );
+
     const driftSql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'drift_check_latest.obo.sql'), 'utf8'));
     expect(driftSql).toMatch(/\bWHERE\s+workflow\s*=\s*'cap-deploy-plan'/i);
 
