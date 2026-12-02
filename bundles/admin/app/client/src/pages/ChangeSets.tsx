@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Link } from 'react-router';
 import {
   Badge,
+  Button,
   Card,
   CardContent,
   Table,
@@ -11,8 +12,9 @@ import {
   TableHeader,
   TableRow,
 } from '@databricks/appkit-ui/react';
-import { ChevronDown, Info, Sparkles } from 'lucide-react';
+import { ChevronDown, Info, Plus, Sparkles } from 'lucide-react';
 import { CAP_OPEN_ASSISTANT_EVENT } from '@/components/GettingStartedCard';
+import { StartChangeSetDialog } from '@/components/StartChangeSetDialog';
 import { Failed, Loading, Nothing, PageHeader, Panel, PlainInlineCode, StatusBadge } from '@/components/ui';
 import { useAssistantAvailability } from '@/lib/assistant-availability';
 import { useSwrJson } from '@/lib/swr-query';
@@ -31,14 +33,30 @@ export function ChangeSetsPage() {
   const assistant = useAssistantAvailability();
   const assistantAvailable = assistant.available;
   const [guideToggle, setGuideToggle] = useState<boolean | null>(null);
+  const [startDialogOpen, setStartDialogOpen] = useState(false);
   const changes = data?.changes;
   const guideOpen = guideToggle ?? (changes !== undefined && changes.length === 0);
   const how = PAGE_PLAIN_COPY.changeSets.howItWorks;
+  const startCopy = PAGE_PLAIN_COPY.changeSets.startChangeSet;
 
   return (
     <div className="space-y-5">
       <div data-tour="changes">
-        <PageHeader title={PAGE_PLAIN_COPY.changeSets.title} description={PAGE_PLAIN_COPY.changeSets.subtitle} />
+        <PageHeader
+          title={PAGE_PLAIN_COPY.changeSets.title}
+          description={PAGE_PLAIN_COPY.changeSets.subtitle}
+          actions={
+            <Button
+              type="button"
+              size="sm"
+              data-testid="start-change-set-header-btn"
+              onClick={() => setStartDialogOpen(true)}
+            >
+              <Plus className="size-3.5 mr-1.5" aria-hidden="true" />
+              {startCopy.buttonLabel}
+            </Button>
+          }
+        />
       </div>
       {data?.problem && <Failed error={data.problem} nextAction={data.problemNextAction} />}
 
@@ -134,30 +152,20 @@ export function ChangeSetsPage() {
             <Loading />
           </div>
         ) : changes.length === 0 ? (
-          <Nothing title={PAGE_PLAIN_COPY.changeSets.emptyState}>
-            <div className="mt-2 space-y-1.5 text-left text-xs text-muted-foreground">
-              <p>Start a change set from the app or your coding agent:</p>
-              <ul className="list-disc pl-5 space-y-1">
-                <li>
-                  Adopt a proved benchmark task from{' '}
-                  <Link to="/benchmarks" className="text-primary underline underline-offset-4 hover:text-primary/80">
-                    Benchmarks
-                  </Link>{' '}
-                  (Step 5: Draft change).
-                </li>
-                <li>
-                  Accept an eval run as the new baseline from{' '}
-                  <Link to="/evals" className="text-primary underline underline-offset-4 hover:text-primary/80">
-                    Evals
-                  </Link>{' '}
-                  (Promote Baseline).
-                </li>
-                <li>
-                  For model, policy, or other kit config changes, run the{' '}
-                  <span className="font-mono text-foreground">kit-admin</span> skill in your coding agent (see{' '}
-                  <span className="font-mono text-foreground">docs/admin-playbook.md</span>).
-                </li>
-              </ul>
+          <Nothing title={startCopy.emptyStateTitle}>
+            <div className="mt-2 space-y-3 text-center text-xs text-muted-foreground">
+              <p>{startCopy.emptyStateBody}</p>
+              <div>
+                <Button
+                  type="button"
+                  size="sm"
+                  data-testid="start-change-set-empty-btn"
+                  onClick={() => setStartDialogOpen(true)}
+                >
+                  <Plus className="size-3.5 mr-1.5" aria-hidden="true" />
+                  {startCopy.buttonLabel}
+                </Button>
+              </div>
             </div>
           </Nothing>
         ) : (
@@ -208,6 +216,13 @@ export function ChangeSetsPage() {
           </Table>
         )}
       </Panel>
+
+      <StartChangeSetDialog
+        open={startDialogOpen}
+        onOpenChange={setStartDialogOpen}
+        assistantAvailable={assistantAvailable}
+        hasAccessProblem={Boolean(data?.problem)}
+      />
     </div>
   );
 }

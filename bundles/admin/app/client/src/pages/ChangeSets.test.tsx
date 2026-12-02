@@ -22,13 +22,25 @@ vi.mock('@databricks/appkit-ui/react', () => {
     AlertDescription: passthrough('div'),
     AlertTitle: passthrough('div'),
     Badge: passthrough('span'),
-    Button: ({ children }: { children?: ReactNode }) => <button type="button">{children}</button>,
+    Button: ({ children, onClick, ...rest }: { children?: ReactNode; onClick?: () => void; [k: string]: unknown }) => (
+      <button type="button" onClick={onClick} data-testid={rest['data-testid'] as string | undefined}>
+        {children}
+      </button>
+    ),
     Card: passthrough('div'),
     CardContent: passthrough('div'),
     CardDescription: passthrough('div'),
     CardFooter: passthrough('div'),
     CardHeader: passthrough('div'),
     CardTitle: passthrough('div'),
+    Dialog: ({ open, children }: { open?: boolean; children?: ReactNode }) =>
+      open ? <div role="dialog">{children}</div> : null,
+    DialogContent: ({ children, ...rest }: { children?: ReactNode; [k: string]: unknown }) => (
+      <div data-testid={rest['data-testid'] as string | undefined}>{children}</div>
+    ),
+    DialogDescription: passthrough('div'),
+    DialogHeader: passthrough('div'),
+    DialogTitle: passthrough('div'),
     Empty: passthrough('div'),
     EmptyDescription: passthrough('div'),
     EmptyHeader: passthrough('div'),
@@ -44,7 +56,21 @@ vi.mock('@databricks/appkit-ui/react', () => {
 });
 
 vi.mock('react-router', () => ({
-  Link: ({ children, to }: { children?: ReactNode; to: string }) => <a href={to}>{children}</a>,
+  Link: ({
+    children,
+    to,
+    onClick,
+    ...rest
+  }: {
+    children?: ReactNode;
+    to: string;
+    onClick?: () => void;
+    [k: string]: unknown;
+  }) => (
+    <a href={to} onClick={onClick} data-testid={rest['data-testid'] as string | undefined}>
+      {children}
+    </a>
+  ),
 }));
 
 vi.mock('next-themes', () => ({
@@ -402,7 +428,7 @@ describe('ChangeSetsPage SWR caching', () => {
   it('renders "Ask the assistant to explain this" on first paint with zero extra probe when availability is cached', () => {
     const emptyList: ChangeList = { user: 'alice@example.com', problem: null, changes: [] };
     seedAssistantAvailabilityCache('available');
-    const fetchMock = vi.fn((url: string) =>
+    const fetchMock = vi.fn((_url: string) =>
       Promise.resolve(
         new Response(JSON.stringify(emptyList), {
           status: 200,
@@ -473,5 +499,122 @@ describe('ChangeSetsPage SWR caching', () => {
     expect(findByTestId(dom.container, 'ask-assistant-explain-change-sets')).not.toBeNull();
 
     mounted.unmount();
+  });
+
+  it('N-1: renders Start a change set in header (0 or N changes) and empty state, opens the navigation-only chooser with all 7 rows + footer, and makes zero writes', async () => {
+    const nonEmpty = makeChangeList('chg-1', 'Existing change');
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+      if (init?.method && init.method.toUpperCase() !== 'GET') {
+        throw new Error(`Unexpected write fetch: ${init.method} ${url}`);
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify(nonEmpty), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const dispatched: Array<string | null> = [];
+    const onOpen = (ev: Event) => {
+      const detail = ev instanceof CustomEvent ? (ev.detail as { prompt?: string } | null) : null;
+      dispatched.push(detail?.prompt ?? null);
+    };
+    dom.windowTarget.addEventListener(CAP_OPEN_ASSISTANT_EVENT, onOpen);
+
+    // 1. Non-empty list: header button is visible and opens the dialog with Assistant available
+    const mounted = mountReact(
+      <AssistantAvailabilityProvider initialStatus="available">
+        <ChangeSetsPage />
+      </AssistantAvailabilityProvider>,
+      dom.container
+    );
+    await flushMicrotasks();
+
+    const headerBtn = findByTestId(dom.container, 'start-change-set-header-btn');
+    expect(headerBtn).not.toBeNull();
+    expect(headerBtn?.textContent).toContain('Start a change set');
+    expect(findByTestId(dom.container, 'start-change-set-dialog')).toBeNull();
+
+    clickNode(headerBtn);
+    const dialog = findByTestId(dom.container, 'start-change-set-dialog');
+    expect(dialog).not.toBeNull();
+    expect(dialog?.textContent).toContain('What do you want to change?');
+
+    // All 6 guided rows resolve to their exact destinations
+    expect(findByTestId(dialog!, 'start-change-set-row-models')?.getAttribute?.('href')).toBe('/parts');
+    expect(findByTestId(dialog!, 'start-change-set-row-harnesses')?.getAttribute?.('href')).toBe(
+      '/parts?tab=harnesses'
+    );
+    expect(findByTestId(dialog!, 'start-change-set-row-mcp')?.getAttribute?.('href')).toBe('/parts?tab=mcp');
+    expect(findByTestId(dialog!, 'start-change-set-row-skills')?.getAttribute?.('href')).toBe('/parts?tab=skills');
+    expect(findByTestId(dialog!, 'start-change-set-row-benchmarks')?.getAttribute?.('href')).toBe('/benchmarks');
+    expect(findByTestId(dialog!, 'start-change-set-row-evals')?.getAttribute?.('href')).toBe('/evals');
+
+    // Outside-the-app footer rows + Check installed release link
+    expect(findByTestId(dialog!, 'start-change-set-outside-upgrade')?.textContent).toContain('cap-bootstrap-<release>');
+    expect(findByTestId(dialog!, 'start-change-set-outside-link-upgrade')?.getAttribute?.('href')).toBe('/deployments');
+    expect(findByTestId(dialog!, 'start-change-set-outside-outside')?.textContent).toContain('docs/admin-playbook.md');
+    expect(findByTestId(dialog!, 'start-change-set-permission-note')?.textContent).toContain('approvers group');
+
+    // Row 7 Assistant button dispatches CAP_OPEN_ASSISTANT_EVENT and closes dialog
+    const assistantBtn = findByTestId(dialog!, 'start-change-set-assistant-btn');
+    expect(assistantBtn).not.toBeNull();
+    expect(assistantBtn?.textContent).toContain('Ask the assistant to help me draft it');
+    clickNode(assistantBtn);
+    expect(dispatched).toHaveLength(1);
+    expect(dispatched[0]).toContain('rate limits');
+    expect(findByTestId(dom.container, 'start-change-set-dialog')).toBeNull();
+
+    // Zero write calls occurred
+    expect(fetchMock.mock.calls.every(([, init]) => !init?.method || init.method.toUpperCase() === 'GET')).toBe(true);
+    mounted.unmount();
+
+    // 2. Empty state + unavailable assistant + access problem: replaces stale 3-bullet list, hides assistant button, promotes permission callout
+    const emptyProblem: ChangeList = {
+      user: 'viewer@example.com',
+      problem: 'Permission denied reading cap_ops/changes',
+      changes: [],
+    };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() =>
+        Promise.resolve(
+          new Response(JSON.stringify(emptyProblem), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        )
+      )
+    );
+
+    const mountedEmpty = mountReact(
+      <AssistantAvailabilityProvider initialStatus="unavailable">
+        <ChangeSetsPage />
+      </AssistantAvailabilityProvider>,
+      dom.container
+    );
+    await flushMicrotasks();
+
+    // Stale copy is gone; empty-state CTA opens the exact same dialog
+    expect(dom.container.textContent).not.toContain('Step 5: Draft change');
+    expect(dom.container.textContent).not.toContain('Promote Baseline');
+    const emptyBtn = findByTestId(dom.container, 'start-change-set-empty-btn');
+    expect(emptyBtn).not.toBeNull();
+    clickNode(emptyBtn);
+
+    const viewerDialog = findByTestId(dom.container, 'start-change-set-dialog');
+    expect(viewerDialog).not.toBeNull();
+    expect(findByTestId(viewerDialog!, 'start-change-set-assistant-btn')).toBeNull();
+    expect(findByTestId(viewerDialog!, 'start-change-set-row-assistant')?.textContent).toContain(
+      "The assistant isn't available to you here."
+    );
+    expect(findByTestId(viewerDialog!, 'start-change-set-permission-callout')?.textContent).toContain(
+      'approvers group'
+    );
+
+    dom.windowTarget.removeEventListener(CAP_OPEN_ASSISTANT_EVENT, onOpen);
+    mountedEmpty.unmount();
   });
 });

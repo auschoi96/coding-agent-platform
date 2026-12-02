@@ -320,4 +320,110 @@ describe('shared/tour-content — plain-language prose lint (zero internal jargo
     expect(cs.nextStep.applying).toContain('may blink');
     expect(cs.nextStep.applying).not.toMatch(/\bwill blink\b/i);
   });
+
+  it('N-1: pins Start a change set copy, routes, tabs, and every Next: control verbatim on its target page', () => {
+    const start = PAGE_PLAIN_COPY.changeSets.startChangeSet;
+    expect(start.buttonLabel).toBe('Start a change set');
+    expect(start.dialogTitle).toBe('What do you want to change?');
+    expect(start.rows).toHaveLength(6);
+    expect(start.outsideRows).toHaveLength(2);
+    expect(start.assistantRow.unavailableSummary).toContain("The assistant isn't available to you here.");
+    expect(start.outsideRows[0].summary).toContain('`cap-bootstrap-<release>`');
+    expect(start.outsideRows[0].summary).toContain('click Run all');
+    expect(start.outsideRows[0].linkLabel).toBe('Check installed release');
+    expect(start.outsideRows[0].linkTo).toBe('/deployments');
+
+    const appRoot = path.resolve(import.meta.dirname, '..');
+    const repoRoot = path.resolve(appRoot, '../../..');
+    const appSource = fs.readFileSync(path.join(appRoot, 'client/src/App.tsx'), 'utf8');
+    const partsSource = fs.readFileSync(path.join(appRoot, 'client/src/pages/Parts.tsx'), 'utf8');
+    const addModelSource = fs.readFileSync(path.join(appRoot, 'client/src/components/AddModelServiceForm.tsx'), 'utf8');
+    const skillsUploadSource = fs.readFileSync(
+      path.join(appRoot, 'client/src/components/SkillsUploadCard.tsx'),
+      'utf8'
+    );
+    const benchmarksSource = fs.readFileSync(path.join(appRoot, 'client/src/pages/Benchmarks.tsx'), 'utf8');
+    const evalsSource = fs.readFileSync(path.join(appRoot, 'client/src/pages/Evals.tsx'), 'utf8');
+    const changeSetSource = fs.readFileSync(path.join(appRoot, 'client/src/pages/ChangeSet.tsx'), 'utf8');
+    const bootstrapSource = fs.readFileSync(path.join(repoRoot, 'ops/bootstrap.py'), 'utf8');
+
+    const partsBundle = `${partsSource}\n${addModelSource}\n${skillsUploadSource}`;
+
+    // Verify every guided route and footer link resolves to a real route in App.tsx (and real ?tab= in Parts.tsx).
+    const allLinks = [
+      ...start.rows.map((r) => ({ label: r.id, to: r.to })),
+      ...start.outsideRows.filter((r) => r.linkTo).map((r) => ({ label: r.id, to: r.linkTo! })),
+    ];
+    for (const { label, to } of allLinks) {
+      const [pathname, query] = to.split('?');
+      expect(appSource, `route "${pathname}" for "${label}" must exist in App.tsx`).toContain(`path: '${pathname}'`);
+      if (query) {
+        const tab = new URLSearchParams(query).get('tab');
+        expect(tab, `expected ?tab= query on ${to}`).toBeTruthy();
+        expect(partsSource, `tab "${tab}" for "${label}" must exist in Parts.tsx`).toContain(`id: '${tab}'`);
+      }
+    }
+
+    // Verify every row & footer row includes Next: and every named control exists verbatim on its target page.
+    const rowControls: Record<string, { targetSource: string; controls: string[] }> = {
+      models: {
+        targetSource: partsBundle,
+        controls: ['Add model service', 'Kill / Restore', 'Roll back to earlier version'],
+      },
+      harnesses: {
+        targetSource: partsBundle,
+        controls: [
+          'Edit model access',
+          'Edit harnesses',
+          'Edit models',
+          'Edit harness settings',
+          'Offer system.ai model',
+        ],
+      },
+      mcp: {
+        targetSource: partsBundle,
+        controls: ['Add MCP server', 'Kill MCP server', 'Roll back'],
+      },
+      skills: {
+        targetSource: partsBundle,
+        controls: ['Edit enabled skills'],
+      },
+      benchmarks: {
+        targetSource: benchmarksSource,
+        controls: ['Draft Change in Databricks'],
+      },
+      evals: {
+        targetSource: evalsSource,
+        controls: ['Promote to Baseline'],
+      },
+    };
+
+    for (const row of start.rows) {
+      expect(row.summary, `row ${row.id} must include Next:`).toContain('Next:');
+      const nextClause = row.summary.slice(row.summary.indexOf('Next:'));
+      const spec = rowControls[row.id];
+      expect(spec, `missing control-existence mapping for row ${row.id}`).toBeDefined();
+      for (const control of spec.controls) {
+        expect(nextClause, `row ${row.id} Next: should name "${control}"`).toContain(control);
+        expect(spec.targetSource, `control "${control}" must exist verbatim on target page for ${row.id}`).toContain(
+          control
+        );
+      }
+    }
+
+    // Row 7 (assistant available & unavailable Next: controls)
+    expect(start.assistantRow.availableSummary).toContain('Next:');
+    expect(start.assistantRow.availableSummary).toContain(`click ${start.assistantRow.buttonLabel}`);
+    expect(start.assistantRow.unavailableSummary).toContain('Next:');
+    expect(start.assistantRow.unavailableSummary).toContain('click Plan');
+    expect(changeSetSource).toContain('Plan');
+
+    // Footer rows (upgrade notebook + admin playbook / kit-admin)
+    for (const row of start.outsideRows) {
+      expect(row.summary, `footer row ${row.id} must include Next:`).toContain('Next:');
+    }
+    expect(bootstrapSource).toContain('Run all');
+    expect(fs.existsSync(path.join(repoRoot, 'docs/admin-playbook.md'))).toBe(true);
+    expect(fs.existsSync(path.join(repoRoot, '.agents/skills/kit-admin/SKILL.md'))).toBe(true);
+  });
 });
