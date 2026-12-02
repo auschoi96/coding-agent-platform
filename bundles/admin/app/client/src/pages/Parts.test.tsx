@@ -1274,4 +1274,76 @@ describe('PartsPage (/parts) — fresh install, drift badge, zero-token form, Me
 
     mounted.unmount();
   });
+
+  it('O-2 Option S1: enables Measure it first only for skills inRepoOverlay and shows the measure-before-adopt note in SkillsUploadCard', () => {
+    const overview = makeFreshInstallOverview();
+    overview.skills.rows = [
+      {
+        fqn: 'prod_cat.cap_skills_beta.release-notes-v2',
+        skillName: 'release-notes',
+        version: 'v2',
+        channel: 'beta',
+        driftStatus: 'in_sync',
+        finalizeTime: '2026-12-01T12:00:00Z',
+        description: 'Wheel-packaged beta skill ready to measure.',
+        inConfig: false,
+        inRepoOverlay: true,
+        livePresent: true,
+        owner: 'platform-admins',
+      },
+      {
+        fqn: 'prod_cat.cap_skills_beta.uc-only-skill-v1',
+        skillName: 'uc-only-skill',
+        version: 'v1',
+        channel: 'beta',
+        driftStatus: 'uc_only',
+        finalizeTime: '2026-12-01T12:00:00Z',
+        description: 'Exists in UC only, not in repo overlay or eval wheel.',
+        inConfig: false,
+        inRepoOverlay: false,
+        livePresent: true,
+        owner: 'platform-admins',
+      },
+    ];
+    jsonFixtures.set('/api/cc/parts', { loading: false, error: null, data: overview });
+    jsonFixtures.set('/api/cc/parts/coverage', { loading: false, error: null, data: EMPTY_COVERAGE });
+
+    const mounted = mountReact(
+      <MemoryRouter initialEntries={['/parts?tab=skills']}>
+        <PartsPage />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    const skillsTab = findElements(dom.container, (el) => el.getAttribute?.('data-testid') === 'parts-tab-skills')[0];
+    expect(skillsTab).toBeDefined();
+
+    // Skill in repo overlay -> Measure it first is enabled
+    const inOverlayCell = findElements(
+      skillsTab,
+      (el) => el.getAttribute?.('data-testid') === 'skills-actions-cell-release-notes'
+    )[0];
+    const inOverlayBtn = findButton(inOverlayCell, 'Measure it first');
+    expect(inOverlayBtn.getAttribute?.('disabled')).toBeNull();
+
+    // Skill in UC only (not in eval wheel) -> Measure it first is disabled
+    const ucOnlyCell = findElements(
+      skillsTab,
+      (el) => el.getAttribute?.('data-testid') === 'skills-actions-cell-uc-only-skill'
+    )[0];
+    const ucOnlyBtn = findButton(ucOnlyCell, 'Measure it first');
+    expect(ucOnlyBtn.getAttribute?.('disabled')).not.toBeNull();
+
+    // SkillsUploadCard renders the one-line Option S1 measure-before-adopt guidance
+    const s1Note = findElements(
+      skillsTab,
+      (el) => el.getAttribute?.('data-testid') === 'skills-measure-before-adopt-note'
+    )[0];
+    expect(s1Note).toBeDefined();
+    expect(s1Note.textContent).toContain('leave coding-agent config unchecked');
+    expect(s1Note.textContent).toContain('Measure it first');
+    expect(s1Note.textContent).toContain('Edit enabled skills');
+
+    mounted.unmount();
+  });
 });

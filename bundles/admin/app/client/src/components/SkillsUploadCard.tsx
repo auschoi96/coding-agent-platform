@@ -309,6 +309,15 @@ export function SkillsUploadCard({ onOpenManageSkills }: { onOpenManageSkills?: 
       }
     >
       <div className="space-y-4">
+        <p
+          data-testid="skills-measure-before-adopt-note"
+          className="text-xs text-muted-foreground rounded-md border border-border/60 bg-muted/20 px-3 py-2"
+        >
+          To measure a new skill version before developers see it, leave coding-agent config unchecked, apply the change
+          set so the folder enters the eval wheel, click{' '}
+          <span className="font-medium text-foreground">Measure it first</span> above, then enable it with{' '}
+          <span className="font-medium text-foreground">Edit enabled skills</span> on a Better or Safe verdict.
+        </p>
         <input
           ref={fileInputRef}
           type="file"

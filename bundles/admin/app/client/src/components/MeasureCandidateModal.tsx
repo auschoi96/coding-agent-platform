@@ -23,48 +23,17 @@ import {
 } from 'lucide-react';
 import { EvalLaunchOffPointer } from '@/components/EvalLaunchOffPointer';
 import { ExternalLink, Failed, Loading } from '@/components/ui';
+import {
+  buildCandidateArmSpec,
+  buildMeasureCliCommand,
+  buildMeasureProposeRequest,
+  type CandidatePartKind,
+  type MeasureCandidateTarget,
+} from '@/lib/measure-candidate';
 import type { CostPreviewResponse } from '../../../shared/benchmark-types';
 import { CODEX_MCP_SANDBOX_WARNING, UPGRADE_NOT_FINISHED_NOTE } from '../../../shared/parts-types';
 
-export type CandidatePartKind = 'model' | 'mcp' | 'skill';
-
-export interface MeasureCandidateTarget {
-  kind: CandidatePartKind;
-  /** Display / short name, e.g. `coding_sonnet_next`, `databricks_docs`, `release-notes` */
-  name: string;
-  /** Full FQN for the candidate arm, e.g. `<catalog>.cap_gateway.coding_sonnet_next`, `system.ai.databricks_docs`, `<catalog>.cap_skills_beta.release-notes-v2` */
-  candidateValue: string;
-  /** Authoritative LIVE destination model FQN for cost preview (never repo file!) */
-  livePricingModel: string | null;
-  /** Current arm's LIVE destination model FQN for 2-arm cost preview */
-  currentLivePricingModel: string | null;
-  /** Number of custom tasks declaring coverage via `task.toml [metadata] covers_*` */
-  declaredTaskCount: number;
-  declaredTasks: string[];
-}
-
-function sanitizeCandidateArmName(rawName: string): string {
-  const slug = rawName
-    .toLowerCase()
-    .replace(/[^a-z0-9-]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .replace(/-+/g, '-')
-    .slice(0, 34);
-  const candidate = slug ? `cand-${slug}`.slice(0, 40) : 'cand-part';
-  return candidate === 'current' ? 'cand-current' : candidate;
-}
-
-function buildCandidateArmSpec(target: MeasureCandidateTarget): Record<string, unknown> {
-  const name = sanitizeCandidateArmName(target.name);
-  if (target.kind === 'model') {
-    const modelStr = target.candidateValue.includes('/') ? target.candidateValue : `anthropic/${target.candidateValue}`;
-    return { name, model: modelStr };
-  }
-  if (target.kind === 'mcp') {
-    return { name, mcp_servers: [target.candidateValue] };
-  }
-  return { name, skills: [target.candidateValue] };
-}
+export type { CandidatePartKind, MeasureCandidateTarget };
 
 function formatUsdRange(preview: CostPreviewResponse['preview'] | null): string {
   if (!preview || !preview.known || preview.estimated_median_usd === null) {
@@ -204,19 +173,16 @@ export function MeasureCandidateModal({
   }, [workspaceUrl, selectedJobId]);
 
   const cliCommand = useMemo(() => {
-    const jobIdPlaceholder = selectedJobId ? Number(selectedJobId) : '<job_id>';
-    const jobParams: Record<string, string> = {
+    if (!target) return '';
+    return buildMeasureCliCommand({
+      target,
+      jobKey,
+      selectedJobId,
       suite: suite.trim() || defaultSuite,
-      attempts: String(attempts),
-      n_concurrent: String(nConcurrent),
-      ...(armSpec && jobKey !== 'cap_harbor_codex' ? { arms: JSON.stringify([armSpec]) } : {}),
-    };
-    const jsonPayload = JSON.stringify({
-      job_id: jobIdPlaceholder,
-      job_parameters: jobParams,
+      attempts,
+      nConcurrent,
     });
-    return `databricks jobs run-now --json '${jsonPayload}' --no-wait`;
-  }, [selectedJobId, suite, defaultSuite, attempts, nConcurrent, armSpec, jobKey]);
+  }, [target, jobKey, selectedJobId, suite, defaultSuite, attempts, nConcurrent]);
 
   const combinedCostDisplay = useMemo(() => {
     const p1 = currentCost?.preview;
@@ -232,16 +198,13 @@ export function MeasureCandidateModal({
     setGuardrailRefusal(null);
     setProposeBusy(true);
     try {
-      const requestBody = {
-        action_name: 'launch_eval_run',
-        params: {
-          job_key: jobKey,
-          suite: suite.trim() || defaultSuite,
-          ...(jobKey === 'cap_harbor_codex' ? {} : { arms: [JSON.stringify(armSpec)] }),
-          attempts,
-          n_concurrent: nConcurrent,
-        },
-      };
+      const requestBody = buildMeasureProposeRequest({
+        target,
+        jobKey,
+        suite: suite.trim() || defaultSuite,
+        attempts,
+        nConcurrent,
+      });
       const headers = {
         'Content-Type': 'application/json',
         'X-CAP-Request': '1',
