@@ -4,7 +4,21 @@ import type { AgentView, BundleView, ConfigView, KitEnv, ServiceView } from '../
 export type { AgentView, BundleView, ConfigView, KitEnv, ServiceView };
 
 export const KIT_BUNDLES = ['cap-core', 'cap-admin', 'cap-telemetry', 'cap-evals'] as const;
-export const ANALYTICS_QUERY_TIMEOUT_MS = 120_000;
+
+// Cap analytics queries at 115 s (under the Databricks Apps proxy 120 s request limit; see docs/plan.md Apps platform facts)
+// so the app fails in its own words, and bound warehouse startup at 60_000 ms so a slow start fails with the warehouse's own
+// message before the 115 s cap. Verified in @databricks/appkit 0.84.0:
+// - dist/plugins/analytics/defaults.js (queryDefaults: 1 h cache TTL, 3 retries, 18 s timeout)
+// - dist/plugins/analytics/analytics.js:~200-249, dist/plugin/plugin.js:301-317 (streaming path bounds ensureWarehouseRunning),
+//   and dist/plugin/plugin.js:393 (_buildExecutionConfig deep-merges this.config).
+// Never set cache.cacheKey here (would replace the per-user OBO cache key for every query).
+// Note: the ARROW_STREAM path keeps queryDefaults.cache.ttl (1 h), but this app only uses JSON_ARRAY (swr-query.ts:85-94).
+export const ANALYTICS_PLUGIN_CONFIG = {
+  timeout: 115_000,
+  warehouseStartupTimeoutMs: 60_000,
+  cache: { ttl: 300 },
+  retry: { attempts: 2 },
+};
 
 export function isEvalLaunchAllowed(env: NodeJS.ProcessEnv = process.env): boolean {
   return env.CAP_ALLOW_EVAL_LAUNCH === 'true';

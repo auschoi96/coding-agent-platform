@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
-  ANALYTICS_QUERY_TIMEOUT_MS,
+  ANALYTICS_PLUGIN_CONFIG,
   decodeExport,
   isEvalLaunchAllowed,
   kitEnv,
@@ -193,10 +193,14 @@ describe('model services', () => {
   });
 });
 
-describe('analytics query timeout', () => {
-  it('sets ANALYTICS_QUERY_TIMEOUT_MS to 120_000 and passes it to analytics() in server.ts', () => {
-    expect(ANALYTICS_QUERY_TIMEOUT_MS).toBe(120_000);
+describe('analytics plugin config', () => {
+  it('pins ANALYTICS_PLUGIN_CONFIG fields, omits cacheKey, and passes it to analytics() in server.ts', () => {
+    expect(ANALYTICS_PLUGIN_CONFIG.timeout).toBe(115_000);
+    expect(ANALYTICS_PLUGIN_CONFIG.warehouseStartupTimeoutMs).toBe(60_000);
+    expect(ANALYTICS_PLUGIN_CONFIG.cache).toEqual({ ttl: 300 });
+    expect(ANALYTICS_PLUGIN_CONFIG.cache).not.toHaveProperty('cacheKey');
+    expect(ANALYTICS_PLUGIN_CONFIG.retry).toEqual({ attempts: 2 });
     const serverSrc = readFileSync(new URL('./server.ts', import.meta.url), 'utf8');
-    expect(serverSrc).toMatch(/analytics\(\s*\{\s*timeout:\s*(?:ANALYTICS_QUERY_TIMEOUT_MS|120_000)\s*,?\s*\}\s*\)/);
+    expect(serverSrc).toMatch(/analytics\(\s*ANALYTICS_PLUGIN_CONFIG\s*\)/);
   });
 });
