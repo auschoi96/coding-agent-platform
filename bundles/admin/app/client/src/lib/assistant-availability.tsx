@@ -40,6 +40,19 @@ export function deriveAssistantAvailability(probe: {
   return 'unavailable';
 }
 
+const TRANSIENT_RETRY_MS = 15_000;
+const MAX_TRANSIENT_RETRIES = 3;
+
+/** 200 (available, or `tableMissing`) and 403 are answers worth caching; a 5xx or a network failure is a blip, retried instead. */
+export function isDefinitiveAvailability(probe: {
+  data: SessionsProbeResponse | null;
+  error: string | null;
+  errorStatus?: number | null;
+}): boolean {
+  if (probe.error === null) return probe.data !== null;
+  return probe.errorStatus === 403;
+}
+
 export function resetAssistantAvailabilityCache(): void {
   availabilityCache.clear();
   notifyListeners();
@@ -67,6 +80,7 @@ function useAssistantAvailabilityProbe(enabled: boolean): AssistantAvailability 
   const kit = useOptionalKit();
   const key = cacheKeyFor(kit?.catalog ?? '', kit?.user ?? null);
   const [, setTick] = useState(0);
+  const [retries, setRetries] = useState(0);
 
   useEffect(() => {
     if (!enabled) return;
@@ -99,13 +113,25 @@ function useAssistantAvailabilityProbe(enabled: boolean): AssistantAvailability 
   const probe = useJson<SessionsProbeResponse>(enabled && cached === null ? '/api/cc/assistant/sessions' : null);
   const status: AssistantAvailabilityStatus = !enabled ? 'loading' : (cached ?? deriveAssistantAvailability(probe));
 
+  const definitive = isDefinitiveAvailability(probe);
   useEffect(() => {
-    if (!enabled || cached !== null) return;
+    if (!enabled || cached !== null || !definitive) return;
     if (status === 'available' || status === 'unavailable') {
       availabilityCache.set(key, status);
       notifyListeners();
     }
-  }, [cached, enabled, key, status]);
+  }, [cached, definitive, enabled, key, status]);
+
+  const transient = enabled && cached === null && probe.error !== null && !definitive;
+  const reload = probe.reload;
+  useEffect(() => {
+    if (!transient || retries >= MAX_TRANSIENT_RETRIES) return;
+    const timer = setTimeout(() => {
+      setRetries((n) => n + 1);
+      reload();
+    }, TRANSIENT_RETRY_MS);
+    return () => clearTimeout(timer);
+  }, [transient, retries, reload]);
 
   return {
     status,

@@ -8,6 +8,7 @@ vi.mock('@databricks/appkit-ui/react', () => ({ useAnalyticsQuery: vi.fn() }));
 import {
   AssistantAvailabilityProvider,
   deriveAssistantAvailability,
+  isDefinitiveAvailability,
   resetAssistantAvailabilityCache,
   seedAssistantAvailabilityCache,
   useAssistantAvailability,
@@ -146,5 +147,106 @@ describe('assistant-availability', () => {
     expect(dom.container.textContent).toBe('unavailable');
 
     mounted.unmount();
+  });
+
+  it('treats only 200 and 403 as answers: a 5xx or a network failure is a blip', () => {
+    expect(isDefinitiveAvailability({ data: { tableMissing: false }, error: null })).toBe(true);
+    expect(isDefinitiveAvailability({ data: { tableMissing: true }, error: null })).toBe(true);
+    expect(isDefinitiveAvailability({ data: null, error: 'Forbidden', errorStatus: 403 })).toBe(true);
+    expect(isDefinitiveAvailability({ data: null, error: 'HTTP 503', errorStatus: 503 })).toBe(false);
+    expect(isDefinitiveAvailability({ data: null, error: 'Failed to fetch', errorStatus: null })).toBe(false);
+    expect(isDefinitiveAvailability({ data: null, error: null })).toBe(false);
+  });
+
+  it('does not cache an unavailable that came from a 5xx, and retries until the answer is definitive', async () => {
+    vi.useFakeTimers();
+    try {
+      const replies = [
+        () => Promise.resolve(new Response(JSON.stringify({ error: 'upstream' }), { status: 503 })),
+        () => Promise.reject(new TypeError('Failed to fetch')),
+        () => Promise.resolve(new Response(JSON.stringify({ sessions: [], tableMissing: false }), { status: 200 })),
+      ];
+      const fetchMock = vi.fn(() => replies.shift()!());
+      vi.stubGlobal('fetch', fetchMock);
+      const mounted = mountReact(
+        <KitContext.Provider value={KIT}>
+          <AssistantAvailabilityProvider>
+            <StatusProbe id="probe" />
+          </AssistantAvailabilityProvider>
+        </KitContext.Provider>,
+        dom.container
+      );
+      await flush();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(dom.container.textContent).toBe('unavailable');
+
+      // Not cached: a fresh subtree probes again instead of reading the blip.
+      const second = mountReact(
+        <KitContext.Provider value={KIT}>
+          <StatusProbe id="fresh" />
+        </KitContext.Provider>,
+        dom.document.createElement('div')
+      );
+      await flush();
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      second.unmount();
+
+      // The provider retries on its own; the 200 is cached.
+      act(() => {
+        vi.advanceTimersByTime(15_000);
+      });
+      await flush();
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      expect(dom.container.textContent).toBe('available');
+      mounted.unmount();
+      const after = mountReact(
+        <KitContext.Provider value={KIT}>
+          <StatusProbe id="after" />
+        </KitContext.Provider>,
+        dom.container
+      );
+      expect(dom.container.textContent).toBe('available');
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      after.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('caches a 403 as unavailable and does not retry it', async () => {
+    vi.useFakeTimers();
+    try {
+      const fetchMock = vi.fn(() =>
+        Promise.resolve(new Response(JSON.stringify({ error: 'Forbidden' }), { status: 403 }))
+      );
+      vi.stubGlobal('fetch', fetchMock);
+      const mounted = mountReact(
+        <KitContext.Provider value={KIT}>
+          <AssistantAvailabilityProvider>
+            <StatusProbe id="probe" />
+          </AssistantAvailabilityProvider>
+        </KitContext.Provider>,
+        dom.container
+      );
+      await flush();
+      expect(dom.container.textContent).toBe('unavailable');
+      act(() => {
+        vi.advanceTimersByTime(60_000);
+      });
+      await flush();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      mounted.unmount();
+      const again = mountReact(
+        <KitContext.Provider value={KIT}>
+          <StatusProbe id="again" />
+        </KitContext.Provider>,
+        dom.container
+      );
+      expect(dom.container.textContent).toBe('unavailable');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      again.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
