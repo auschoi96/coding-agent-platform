@@ -1068,7 +1068,8 @@ export async function prepareEditInputsDraft(opts: {
       apiCall: opts.apiCall,
       runSql: opts.runSql,
       includeKillSwitch: true,
-      includeCodingAgentConfig: false,
+      includeCodingAgentConfig: true,
+      optionalCodingAgentConfig: true,
     });
   } catch (e) {
     if (e instanceof InputEditError) {
@@ -1718,7 +1719,6 @@ export async function listMcpServicesObo(opts: {
   }
   return { services };
 }
-
 // ---- L1c Typed Quick-Path Preparers & App-SP SCIM Existence Check ----
 
 export interface ValidatedEditPricesInput {
@@ -2595,7 +2595,9 @@ export async function prepareAddModelServiceDraft(opts: {
     touchesAccess: evaluated.touchesAccess,
     kitYamlHasComments:
       snapshot.kitYamlHasComments &&
-      (evaluated.payload.add_to_extra_model_services || Boolean(evaluated.payload.model_label)),
+      (evaluated.payload.add_to_extra_model_services ||
+        Boolean(evaluated.payload.model_label) ||
+        Boolean(evaluated.payload.pilot_principals?.length)),
     warnings: evaluated.warnings,
     baseRelease: snapshot.baseRelease,
     installedDigest: snapshot.installedDigest,
@@ -3556,7 +3558,8 @@ export async function prepareKillModelServiceDraft(opts: {
       apiCall: opts.apiCall,
       runSql: opts.runSql,
       includeKillSwitch: true,
-      includeCodingAgentConfig: false,
+      includeCodingAgentConfig: true,
+      optionalCodingAgentConfig: true,
     });
   } catch (e) {
     if (e instanceof InputEditError) {
@@ -3653,7 +3656,8 @@ export async function prepareRestoreModelServiceDraft(opts: {
       apiCall: opts.apiCall,
       runSql: opts.runSql,
       includeKillSwitch: true,
-      includeCodingAgentConfig: false,
+      includeCodingAgentConfig: true,
+      optionalCodingAgentConfig: true,
     });
   } catch (e) {
     if (e instanceof InputEditError) {
@@ -3911,6 +3915,7 @@ export async function readQuickEditContextObo(opts: {
       runSql: opts.runSql,
       includeKillSwitch: true,
       includeCodingAgentConfig: true,
+      optionalCodingAgentConfig: true,
     });
   } catch (e) {
     if (e instanceof InputEditError) {
@@ -5468,7 +5473,7 @@ export function registerDraftRoutes(
             ...(body.acknowledgedFallbackCompatibility !== undefined ||
             body.acknowledged_fallback_compatibility !== undefined
               ? {
-                  acknowledgedFallbackCompatibility:
+                  acknowledged_fallback_compatibility:
                     body.acknowledgedFallbackCompatibility ?? body.acknowledged_fallback_compatibility,
                 }
               : {}),
@@ -5484,6 +5489,9 @@ export function registerDraftRoutes(
               : {}),
             ...(body.modelLabel !== undefined || body.model_label !== undefined
               ? { model_label: body.modelLabel ?? body.model_label }
+              : {}),
+            ...(body.pilotPrincipals !== undefined || body.pilot_principals !== undefined
+              ? { pilot_principals: body.pilotPrincipals ?? body.pilot_principals }
               : {}),
           },
           note: body.note,

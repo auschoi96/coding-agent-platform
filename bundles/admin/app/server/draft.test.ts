@@ -2573,3 +2573,246 @@ describe('Tier 2 offer_system_ai_model draft preparation & quick-preview/quick-c
     });
   });
 });
+
+import {
+  prepareAddModelServiceDraft as _prepAddModelV3,
+  prepareEditCodingAgentConfigDraft as _prepEditCacV3,
+  prepareEditInputsDraft as _prepEditInputsV3,
+  prepareSetHarnessModelsDraft as _prepSetModelsV3,
+} from './draft';
+
+describe('Ext 1 v3 draft preparers: pilot_model_service_users bidirectional & listed-and-granted', () => {
+  const makeExt1Sql = (kitYaml: string, cacJson: string) => {
+    return (stmt: string, params?: Record<string, string>) => {
+      const target = `${stmt} ${Object.values(params ?? {}).join(' ')}`;
+      if (stmt.includes('read_files')) {
+        if (target.includes('kit.yaml')) return Promise.resolve([[kitYaml]]);
+        if (target.includes('kill-switch.json')) {
+          return Promise.resolve([[JSON.stringify({ killed_model_services: [] })]]);
+        }
+        if (target.includes('coding-agent-config.json')) return Promise.resolve([[cacJson]]);
+      }
+      return Promise.resolve([] as string[][]);
+    };
+  };
+
+  const makeExt1Api = () => {
+    return (_method: string, path: string) => {
+      if (path.includes('export')) {
+        return Promise.resolve({
+          content: Buffer.from(
+            JSON.stringify({
+              environment: 'prod',
+              release: 'a'.repeat(64),
+              status: 'finished',
+              inputs_digest: 'b'.repeat(64),
+              applied_change: 'prior-chg',
+              applied_at: '2026-11-29T00:00:00Z',
+            })
+          ).toString('base64'),
+        });
+      }
+      if (path.includes('scim/v2')) return Promise.resolve({ Resources: [{ userName: 'austin@example.com' }] });
+      return Promise.resolve({});
+    };
+  };
+
+  it('Direction 1: prepareSetHarnessModelsDraft, prepareEditCodingAgentConfigDraft, and prepareAddModelServiceDraft refuse piloted+listed', async () => {
+    const kitYaml =
+      'catalog: "cat"\nterraform:\n  extra_model_services: ["coding_opus"]\n  pilot_model_service_users:\n    coding_opus:\n      - "austin@example.com"\n';
+    const cacJson = JSON.stringify({
+      default_agent: 'CODING_AGENT_CLAUDE_CODE',
+      enabled_agents: [
+        {
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          config: { models: { model_services: ['cat.cap_gateway.coding_default'] } },
+        },
+      ],
+    });
+    const runSql = makeExt1Sql(kitYaml, cacJson);
+    const apiCall = makeExt1Api();
+
+    await expect(
+      _prepSetModelsV3({
+        catalog: 'cat',
+        target: 'prod',
+        kitFolder: '/Workspace/kit',
+        apiCall,
+        runSql,
+        changeId: 'bad-shm-pilot-v3',
+        payload: {
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          model_services: ['cat.cap_gateway.coding_default', 'cat.cap_gateway.coding_opus'],
+        },
+      })
+    ).rejects.toThrow(/pilot_model_service_users/);
+
+    await expect(
+      _prepEditCacV3({
+        catalog: 'cat',
+        target: 'prod',
+        kitFolder: '/Workspace/kit',
+        apiCall,
+        runSql,
+        changeId: 'bad-cac-pilot-v3',
+        ops: [
+          {
+            op: 'set_harness_models',
+            agent: 'CODING_AGENT_CLAUDE_CODE',
+            model_services: ['cat.cap_gateway.coding_default', 'cat.cap_gateway.coding_opus'],
+          },
+        ],
+      })
+    ).rejects.toThrow(/pilot_model_service_users/);
+
+    await expect(
+      _prepAddModelV3({
+        catalog: 'cat',
+        target: 'prod',
+        kitFolder: '/Workspace/kit',
+        apiCall,
+        runSql,
+        changeId: 'bad-add-pilot-v3',
+        payload: {
+          service_name: 'coding_sonnet_new',
+          primary_model: 'system.ai.databricks-claude-sonnet-5-5',
+          pilot_principals: ['austin@example.com'],
+          add_to_claude_models: true,
+        },
+      })
+    ).rejects.toThrow(/pilot_principals cannot be combined/);
+  });
+
+  it('Direction 2: prepareEditInputsDraft refuses setting pilot_model_service_users to a service in coding-agent-config.json', async () => {
+    const kitYaml = 'catalog: "cat"\nterraform:\n  extra_model_services: ["coding_opus"]\n';
+    const cacJson = JSON.stringify({
+      default_agent: 'CODING_AGENT_CLAUDE_CODE',
+      enabled_agents: [
+        {
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          config: { models: { model_services: ['cat.cap_gateway.coding_default', 'cat.cap_gateway.coding_opus'] } },
+        },
+      ],
+    });
+    await expect(
+      _prepEditInputsV3({
+        catalog: 'cat',
+        target: 'prod',
+        kitFolder: '/Workspace/kit',
+        apiCall: makeExt1Api(),
+        runSql: makeExt1Sql(kitYaml, cacJson),
+        changeId: 'bad-inputs-pilot-v3',
+        ops: [
+          {
+            file: 'kit.yaml',
+            op: 'set',
+            path: ['terraform', 'pilot_model_service_users'],
+            value: { coding_opus: ['austin@example.com'] },
+          },
+        ],
+      })
+    ).rejects.toThrow(/coding-agent-config\.json/);
+
+    // Step 13 fold-in (2026-12-01 20:05Z, kills N18/N19): Direction 2 piloting a service listed ONLY in default_models
+    // or ONLY in a smart_defaults tier is also refused.
+    const cacDefaultModelsOnly = JSON.stringify({
+      default_agent: 'CODING_AGENT_CLAUDE_CODE',
+      enabled_agents: [
+        {
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          config: {
+            models: { model_services: ['cat.cap_gateway.coding_default'] },
+            default_models: { default_opus_model: 'cat.cap_gateway.coding_opus' },
+          },
+        },
+      ],
+    });
+    await expect(
+      _prepEditInputsV3({
+        catalog: 'cat',
+        target: 'prod',
+        kitFolder: '/Workspace/kit',
+        apiCall: makeExt1Api(),
+        runSql: makeExt1Sql(kitYaml, cacDefaultModelsOnly),
+        changeId: 'bad-inputs-pilot-dm-v3',
+        ops: [
+          {
+            file: 'kit.yaml',
+            op: 'set',
+            path: ['terraform', 'pilot_model_service_users'],
+            value: { coding_opus: ['austin@example.com'] },
+          },
+        ],
+      })
+    ).rejects.toThrow(/coding-agent-config\.json/);
+
+    const cacSmartDefaultsOnly = JSON.stringify({
+      default_agent: 'CODING_AGENT_CLAUDE_CODE',
+      enabled_agents: [
+        {
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          config: {
+            models: { model_services: ['cat.cap_gateway.coding_default'] },
+          },
+        },
+      ],
+      smart_defaults: {
+        budget_id: 'b-1',
+        tiers: [
+          {
+            spending_percentage: 0.5,
+            recommended_agent: 'CODING_AGENT_CLAUDE_CODE',
+            recommended_model: 'cat.cap_gateway.coding_opus[1m]',
+          },
+        ],
+      },
+    });
+    await expect(
+      _prepEditInputsV3({
+        catalog: 'cat',
+        target: 'prod',
+        kitFolder: '/Workspace/kit',
+        apiCall: makeExt1Api(),
+        runSql: makeExt1Sql(kitYaml, cacSmartDefaultsOnly),
+        changeId: 'bad-inputs-pilot-sd-v3',
+        ops: [
+          {
+            file: 'kit.yaml',
+            op: 'set',
+            path: ['terraform', 'pilot_model_service_users'],
+            value: { coding_opus: ['austin@example.com'] },
+          },
+        ],
+      })
+    ).rejects.toThrow(/coding-agent-config\.json/);
+  });
+
+  it('Should-fix (c): prepareAddModelServiceDraft refuses add_to_claude_models without add_to_extra_model_services', async () => {
+    const kitYaml = 'catalog: "cat"\nterraform:\n  extra_model_services: []\n';
+    const cacJson = JSON.stringify({
+      default_agent: 'CODING_AGENT_CLAUDE_CODE',
+      enabled_agents: [
+        {
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          config: { models: { model_services: ['cat.cap_gateway.coding_default'] } },
+        },
+      ],
+    });
+    await expect(
+      _prepAddModelV3({
+        catalog: 'cat',
+        target: 'prod',
+        kitFolder: '/Workspace/kit',
+        apiCall: makeExt1Api(),
+        runSql: makeExt1Sql(kitYaml, cacJson),
+        changeId: 'bad-ungranted-v3',
+        payload: {
+          service_name: 'coding_sonnet_new',
+          primary_model: 'system.ai.databricks-claude-sonnet-5-5',
+          add_to_extra_model_services: false,
+          add_to_claude_models: true,
+        },
+      })
+    ).rejects.toThrow(/add_to_extra_model_services=true/);
+  });
+});

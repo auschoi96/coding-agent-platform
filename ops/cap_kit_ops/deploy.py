@@ -469,12 +469,16 @@ def planned_change(a, kit: Path, record: dict | None, record_at: str | None, cat
         new = changes.apply_change(applied, record["release"], change, a.release, release_paths, env=a.env)
     except changes.ChangeError as error:
         refuse(f"--change {a.change}: {error}")
-    yaml_paths = sorted(path for path in new if path.endswith(".yaml") and changes.root_of(path, a.env) in ("config", "envs"))
+    yaml_paths = sorted(
+        path for path in new
+        if (path.endswith(".yaml") or path.endswith(".yml"))
+        and changes.root_of(path, a.env) in ("config", "envs", "bundles")
+    )
     old_yaml_paths = sorted(
         path for path in applied
         if path != kit_path
-        and path.endswith(".yaml")
-        and changes.root_of(path, a.env) in ("config", "envs")
+        and (path.endswith(".yaml") or path.endswith(".yml"))
+        and changes.root_of(path, a.env) in ("config", "envs", "bundles")
         and applied[path] != new.get(path)
     )
     files = {

@@ -241,9 +241,25 @@ class ChangeError(ValueError):
 Tree = dict[str, tuple[str, bytes]]  # path -> (git mode, bytes)
 
 
+def _load_overlay_validator():
+    try:
+        from . import model_services_overlay
+        return model_services_overlay
+    except ImportError:
+        import importlib.util
+
+        path = Path(__file__).resolve().with_name("model_services_overlay.py")
+        spec = importlib.util.spec_from_file_location("model_services_overlay", path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"cannot load {path}") from None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+
 def root_of(path: str, env: str) -> str | None:
-    """Which allowlisted root a path is under (config, envs, tasks or skills), or None. Plain relative segments only: no `.`, `..`, a
-    leading `-` (read as a flag by a tool), or a `.git` folder."""
+    """Which allowlisted root a path is under (config, envs, tasks, skills or bundles), or None. Plain relative segments only: no `.`,
+    `..`, a leading `-` (read as a flag by a tool), or a `.git` folder."""
     parts = path.split("/")
     if path.startswith("/") or any(not SEGMENT.fullmatch(p) or p in (".", "..") or p.startswith("-") or p.lower() == ".git"
                                    for p in parts):
@@ -256,6 +272,8 @@ def root_of(path: str, env: str) -> str | None:
         return "tasks"
     if parts[0] == "skills" and len(parts) >= 4 and NAME.fullmatch(parts[1]) and SKILL_VERSION.fullmatch(parts[2]):
         return "skills"
+    if env and env != "dev" and NAME.fullmatch(env) and parts == ["bundles", "core", "resources", f"model_services_{env}.yml"]:
+        return "bundles"
     return None
 
 
@@ -392,11 +410,11 @@ def load_change(folder: Path, env: str) -> Change:
             raise ChangeError(f"{path} changed while it was read")
         if hashlib.sha256(data).hexdigest() != f["sha256"]:
             raise ChangeError(f"files/{path} isn't the file change.json lists (its SHA-256 differs)")
-        if root_of(path, env) in ("config", "envs"):
+        if root_of(path, env) in ("config", "envs", "bundles"):
             try:
                 data.decode("utf-8")
             except UnicodeDecodeError:
-                raise ChangeError(f"{path} isn't UTF-8 text, which every file under config/ and envs/ is") from None
+                raise ChangeError(f"{path} isn't UTF-8 text, which every file under config/, envs/ and bundles/ is") from None
         changes.append(FileChange(path, op, f["mode"], data))
     listed = {c.path for c in changes if c.op != "delete"}
     if files_dir.is_symlink():  # rglob would follow the folder it starts from (the verifier, #247)
@@ -626,6 +644,8 @@ def check_plain_yaml(text: str) -> list[str]:
                     "character), which hides text from approvers: leave it out"]
     problems, quote, block, depth = [], None, None, 0  # an open quoted scalar's quote; a block scalar's key column; flow nesting
     qline, qtext = 1, ""  # starting line and accumulated text of an open quoted scalar
+    block_maps: list[tuple[int, set[str]]] = []  # (key_col, seen_keys) for active block mappings
+    flow_stack: list[tuple[str, set[str]]] = []  # ('{' or '[', seen_keys) for active flow collections
     for n, line in enumerate(text.split("\n"), 1):
         indent = len(line) - len(line.lstrip(" "))
         if block is not None:
@@ -638,10 +658,18 @@ def check_plain_yaml(text: str) -> list[str]:
         if quote is None and line[:3] in ("---", "...") and line[3:4] in ("", " ", "\t"):
             problems.append(f"line {n}: a document marker ({line[:3]}): one document a file, with no marker")
             continue
+        if quote is None and depth == 0 and line.strip() and not line.lstrip(" ").startswith("#"):
+            while block_maps and block_maps[-1][0] > indent:
+                block_maps.pop()
+            if line.lstrip(" ").startswith("-") and (len(line.lstrip(" ")) == 1 or line.lstrip(" ")[1] in (" ", "\t")):
+                # A sequence item starts a fresh inner mapping; pop any mapping at or deeper than the '-' item's content.
+                while block_maps and block_maps[-1][0] > indent:
+                    block_maps.pop()
         plain, tokens, j = "", [], 0
         if quote is None:
             qtext = ""
         quoted = None  # the last quoted scalar closed, while only blanks follow it
+        key_start_col: int | None = None
 
         def end(key: bool = False):
             if plain.strip():
@@ -676,6 +704,8 @@ def check_plain_yaml(text: str) -> list[str]:
                 break
             at_start = not plain.strip()
             if at_start and c in "'\"":
+                if key_start_col is None:
+                    key_start_col = j
                 quote, qtext, qline = c, "", n
             elif at_start and c in "&*!":
                 what = {"&": "an anchor", "*": "an alias", "!": "a tag"}[c]
@@ -689,12 +719,18 @@ def check_plain_yaml(text: str) -> list[str]:
             elif c in "[{":
                 end()
                 plain, depth = "", depth + 1
+                key_start_col = None
+                flow_stack.append((c, set()))
             elif c in "]}":
                 end()
                 plain, depth = "", max(depth - 1, 0)
+                key_start_col = None
+                if flow_stack:
+                    flow_stack.pop()
             elif c == ",":
                 end()
                 plain = ""
+                key_start_col = None
             elif c == ":" and (line[j + 1:j + 2] in ("", " ", "\t") or depth):  # in flow, any colon ends a key: stricter than both
                 if plain.strip() == "<<":
                     problems.append(f"line {n}: a merge key (<<): write the keys out")
@@ -702,11 +738,35 @@ def check_plain_yaml(text: str) -> list[str]:
                     # Terraform merges a quoted or escaped "<<" key (it overrides the keys before it); PyYAML keeps it as text
                     problems.append(f"line {n}: a quoted key holding << or an escape (Terraform merges a quoted <<): write the key "
                                     "plainly")
+                k_name = plain.strip() if plain.strip() else (was_quoted if was_quoted is not None else "")
+                if k_name:
+                    if depth > 0:
+                        if flow_stack and flow_stack[-1][0] == "{":
+                            if k_name in flow_stack[-1][1]:
+                                problems.append(f"line {n}: duplicate key {k_name!r}")
+                            else:
+                                flow_stack[-1][1].add(k_name)
+                    elif key_start_col is not None:
+                        while block_maps and block_maps[-1][0] > key_start_col:
+                            block_maps.pop()
+                        if block_maps and block_maps[-1][0] == key_start_col:
+                            if k_name in block_maps[-1][1]:
+                                problems.append(f"line {n}: duplicate key {k_name!r}")
+                            else:
+                                block_maps[-1][1].add(k_name)
+                        else:
+                            block_maps.append((key_start_col, {k_name}))
                 end(key=True)
                 plain = ""
+                key_start_col = None
             elif c == "-" and at_start and line[j + 1:j + 2] in ("", " ", "\t"):
-                pass  # a sequence entry
+                if depth == 0:
+                    while block_maps and block_maps[-1][0] > j:
+                        block_maps.pop()
+                key_start_col = None
             else:
+                if key_start_col is None and c not in " \t":
+                    key_start_col = j
                 plain += c
             j += 1
         end()
@@ -734,11 +794,15 @@ def check_inputs(new: Tree, env: str, release_paths: set[str], load_yaml, eval_s
     problems, overlay = [], set(new)
     for path, (_, data) in sorted(new.items()):
         parts = path.split("/")
-        if root_of(path, env) in ("config", "envs") and path.endswith(".yaml"):
-            problems += [f"{path}: {p}" for p in check_plain_yaml(data.decode("utf-8"))]
-        elif root_of(path, env) == "config" and path.endswith(".json"):
+        root = root_of(path, env)
+        if root in ("config", "envs", "bundles") and (path.endswith(".yaml") or path.endswith(".yml")):
+            plain_problems = check_plain_yaml(data.decode("utf-8"))
+            if plain_problems:
+                problems += [f"{path}: {p}" for p in plain_problems]
+                continue
+        elif root == "config" and path.endswith(".json"):
             problems += [f"{path}: {p}" for p in check_config_invisible_unicode(data.decode("utf-8"))]
-        kind = _own_suite(parts[4:]) if root_of(path, env) == "envs" else None
+        kind = _own_suite(parts[4:]) if root == "envs" else None
         if kind:
             try:
                 doc = load_yaml(data.decode("utf-8"))
@@ -747,7 +811,14 @@ def check_inputs(new: Tree, env: str, release_paths: set[str], load_yaml, eval_s
                 continue
             found = check_suite(doc, overlay, release_paths) if kind == "suite" else check_profile(doc)
             problems += [f"{path}: {p}" for p in found]
-        elif root_of(path, env) == "tasks" and parts[-1] == "task.toml":
+        elif root == "bundles":
+            try:
+                doc = load_yaml(data.decode("utf-8"))
+            except Exception as error:
+                problems.append(f"{path} isn't YAML ({type(error).__name__})")
+                continue
+            problems += [f"{path}: {p}" for p in _load_overlay_validator().check_overlay(doc, env)]
+        elif root == "tasks" and parts[-1] == "task.toml":
             problems += [f"{path}: {p}" for p in check_task_toml(data)]
     if eval_suite is not None:
         problems += check_eval_suite(eval_suite, env, overlay, release_paths)
@@ -2642,7 +2713,7 @@ def draft(installed: Path, edited: Path, out: Path, *, env: str, change_id: str,
     if not files and tree_release == base_release:  # the same inputs on another release is an upgrade alone, and drafts
         raise ChangeError(f"{edited} is the installed inputs unchanged: there's nothing to draft")
     plain = [f"{path}: {problem}" for path, (_, data) in sorted(new.items())  # cap-deploy's own first check of the overlaid YAML
-             if path.endswith(".yaml") and root_of(path, env) in ("config", "envs")
+             if (path.endswith(".yaml") or path.endswith(".yml")) and root_of(path, env) in ("config", "envs", "bundles")
              for problem in check_plain_yaml(data.decode("utf-8", "replace"))]
     if plain:
         raise ChangeError("YAML that isn't plain (quote every value): " + "; ".join(plain[:5]))

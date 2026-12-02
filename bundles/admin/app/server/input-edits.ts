@@ -30,23 +30,14 @@ import {
 import {
   DEFAULT_MODEL_RATE_LIMITS_NOTE,
   KIT_BASE_AND_ADMIN_SERVICES,
-  NEW_MODEL_SERVICE_NAME_RE,
   ROLLBACK_PART_KINDS,
-  RULE_204_FALLBACK_WARNING,
   SYSTEM_AI_MODEL_FQN_RE,
-  buildAddModelServiceOperations,
-  validateNewModelServiceInput,
   type CanonicalAddModelServicePayload,
   type RollbackPartKind,
 } from '../shared/parts-types';
 import { errorMessage } from './kit';
 
-export {
-  DEFAULT_MODEL_RATE_LIMITS_NOTE,
-  KIT_BASE_AND_ADMIN_SERVICES as OVERLAY_BASE_SERVICES,
-  NEW_MODEL_SERVICE_NAME_RE as OVERLAY_SERVICE_KEY_RE,
-  RULE_204_FALLBACK_WARNING,
-};
+export { DEFAULT_MODEL_RATE_LIMITS_NOTE };
 export type AddModelServicePayload = CanonicalAddModelServicePayload;
 
 export interface EvaluatedAddModelService {
@@ -174,6 +165,18 @@ export const KIT_DEFAULT_MODEL_SERVICES: ReadonlySet<string> = new Set([
   'coding_codex',
 ]);
 export const ADMIN_ONLY_MODEL_SERVICES: ReadonlySet<string> = new Set(['cap_assistant']);
+export const OVERLAY_BASE_SERVICES: ReadonlySet<string> = new Set([
+  ...KIT_DEFAULT_MODEL_SERVICES,
+  ...ADMIN_ONLY_MODEL_SERVICES,
+]);
+export const OVERLAY_SERVICE_KEY_RE = /^[a-z][a-z0-9_]{1,62}$/;
+export const SYSTEM_AI_MODEL_RE = /^system\.ai\.[a-zA-Z0-9._-]+$/;
+export const EMBEDDING_MODEL_RE = /(?:^|[._-])(?:bge|gte|embed|embedding|embeddings|rerank|reranker)(?:[._-]|$)/i;
+export const ALL_DEVELOPERS_MODEL_WARNING = 'Every developer gets this model.';
+export const RULE_204_FALLBACK_WARNING =
+  'Every fallback must accept every client parameter the primary gets, including adaptive thinking — verify on system.ai before relying on it.';
+export const GAP_71_INSTALLER_NOTICE =
+  'Developers will need to re-run the installer with sudo to pick up the updated routing file.';
 
 // Exact match to ops/cap_kit_ops/coding_agent_config.py & evals/harbor/cap_harbor/draft_change.py
 export const ALLOWED_CODING_AGENTS: ReadonlySet<string> = new Set(['CODING_AGENT_CLAUDE_CODE', 'CODING_AGENT_CODEX']);
@@ -205,7 +208,6 @@ export const DEFAULT_MODEL_KEYS_BY_AGENT: Record<string, ReadonlySet<string>> = 
   CODING_AGENT_CODEX: CODEX_DEFAULT_MODEL_KEYS,
 };
 
-export const SYSTEM_AI_MODEL_RE = /^system\.ai\.[A-Za-z0-9_.-]+$/;
 export const OFFER_SYSTEM_AI_MODEL_RE = /^system\.ai\.[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 export const MCP_SERVER_FQN_RE = /^[A-Za-z0-9_]+\.[A-Za-z0-9_]+\.[A-Za-z0-9_-]+$/;
 export const SKILL_FQN_RE = /^[A-Za-z0-9_]+\.[A-Za-z0-9_]+\.([a-z0-9][a-z0-9-]*)-v([1-9][0-9]*)$/;
@@ -1317,6 +1319,7 @@ export interface ReadInstalledInputsOptions {
   includeKillSwitch?: boolean;
   includeCodingAgentConfig?: boolean;
   includeInputsManifest?: boolean;
+  optionalCodingAgentConfig?: boolean;
 }
 
 /**
@@ -1451,7 +1454,14 @@ export async function readInstalledInputsObo(opts: ReadInstalledInputsOptions): 
   const [kitYamlText, killSwitchText, codingAgentConfigText, installedPaths] = await Promise.all([
     readFileText('kit.yaml'),
     wantKs ? readFileText('kill-switch.json') : Promise.resolve(null),
-    wantCfg ? readFileText('coding-agent-config.json') : Promise.resolve(null),
+    wantCfg
+      ? readFileText('coding-agent-config.json').catch((err) => {
+          if (opts.optionalCodingAgentConfig && err instanceof InputEditError && err.status === 404) {
+            return null;
+          }
+          throw err;
+        })
+      : Promise.resolve(null),
     wantInputsManifest ? readOptionalInputsManifest() : Promise.resolve(null),
   ]);
 
@@ -2163,8 +2173,47 @@ function checkKillSwitchDoc(ksDoc: Record<string, unknown>, kitDoc: Record<strin
  * `kit.yaml` / `kill-switch.json`, computes the deterministic server-side `InputEditDiffLine[]` and
  * `touchesAccess`, and refuses no-ops ("nothing to draft").
  */
+export function codingAgentConfigGatewayServices(cfg: Record<string, unknown>): Set<string> {
+  const refs: unknown[] = [];
+  if (Array.isArray(cfg.enabled_agents)) {
+    for (const entry of cfg.enabled_agents) {
+      if (!isPlainObject(entry)) continue;
+      const ec = isPlainObject(entry.config) ? entry.config : null;
+      if (!ec) continue;
+      if (isPlainObject(ec.models) && Array.isArray(ec.models.model_services)) {
+        for (const m of ec.models.model_services) refs.push(m);
+      }
+      if (isPlainObject(ec.default_models)) {
+        refs.push(...Object.values(ec.default_models));
+      }
+    }
+  }
+  if (isPlainObject(cfg.smart_defaults) && Array.isArray(cfg.smart_defaults.tiers)) {
+    for (const tier of cfg.smart_defaults.tiers) {
+      if (isPlainObject(tier) && 'recommended_model' in tier) {
+        refs.push(tier.recommended_model);
+      }
+    }
+  }
+  const out = new Set<string>();
+  for (const ref of refs) {
+    if (typeof ref !== 'string') continue;
+    let cleaned = ref.trim();
+    if (cleaned.endsWith('[1m]')) {
+      cleaned = cleaned.slice(0, -4);
+    }
+    const parts = cleaned.split('.cap_gateway.');
+    if (parts.length === 2 && parts[1]) {
+      out.add(parts[1]);
+    }
+  }
+  return out;
+}
+
 export function applyEditInputsAndDiff(
-  snapshot: Pick<InstalledInputsSnapshot, 'kitDoc' | 'kitYamlHasComments' | 'killSwitchDoc'>,
+  snapshot: Pick<InstalledInputsSnapshot, 'kitDoc' | 'kitYamlHasComments' | 'killSwitchDoc'> & {
+    codingAgentConfigDoc?: Record<string, unknown> | null;
+  },
   rawOps: unknown
 ): EvaluatedEditInputs {
   const { ops, editsJson } = validateEditInputsOpsArray(rawOps);
@@ -2255,6 +2304,29 @@ export function applyEditInputsAndDiff(
     }
     if (extras.includes('cap_assistant')) {
       throw new InputEditError('cap_assistant is admin-only and cannot be added to terraform.extra_model_services');
+    }
+  }
+
+  if (
+    !strictEqual(oldTf.pilot_model_service_users, newTf.pilot_model_service_users) &&
+    isPlainObject(newTf.pilot_model_service_users)
+  ) {
+    const pilotKeys = Object.keys(newTf.pilot_model_service_users);
+    if (pilotKeys.includes('cap_assistant')) {
+      throw new InputEditError(
+        'cap_assistant is admin-only and cannot be added to terraform.pilot_model_service_users'
+      );
+    }
+    if (pilotKeys.length > 0 && snapshot.codingAgentConfigDoc) {
+      const cacServices = codingAgentConfigGatewayServices(snapshot.codingAgentConfigDoc);
+      const conflict = pilotKeys.filter((k) => cacServices.has(k)).sort();
+      if (conflict.length > 0) {
+        throw new InputEditError(
+          `terraform.pilot_model_service_users cannot name a model service listed in coding-agent-config.json ` +
+            `(every non-pilot developer would get 403; remove it from coding-agent-config.json and let pilot users ` +
+            `select it by name): ${conflict.join(', ')}`
+        );
+      }
     }
   }
 
@@ -2401,6 +2473,9 @@ export function applySetHarnessModelsAndDiff(
     ? tf.extra_model_services.filter((x): x is string => typeof x === 'string')
     : [];
   const grantedServices = new Set([...KIT_DEFAULT_MODEL_SERVICES, ...extraServices]);
+  const pilotServices = isPlainObject(tf.pilot_model_service_users)
+    ? new Set(Object.keys(tf.pilot_model_service_users))
+    : new Set<string>();
 
   const oldCfg = snapshot.codingAgentConfigDoc;
   const badTop = Object.keys(oldCfg)
@@ -2478,6 +2553,12 @@ export function applySetHarnessModelsAndDiff(
     const svcShort = model.slice(expectedPrefix.length);
     if (!svcShort || svcShort.includes('.')) {
       throw new InputEditError(`${whereLabel}: invalid org model service name ${JSON.stringify(model)}`);
+    }
+    if (pilotServices.has(svcShort)) {
+      throw new InputEditError(
+        `${whereLabel}: ${JSON.stringify(model)} is in terraform.pilot_model_service_users and cannot be listed in ` +
+          `coding-agent-config.json (every non-pilot developer would get 403; pilot users select it by name)`
+      );
     }
     if (!grantedServices.has(svcShort)) {
       throw new InputEditError(
@@ -2618,7 +2699,8 @@ function validateCodingAgentModelRef(
   where: string,
   catalog: string,
   grantedServices: ReadonlySet<string>,
-  allowSystemAi: boolean
+  allowSystemAi: boolean,
+  pilotServices: ReadonlySet<string> = new Set()
 ): void {
   if (typeof model !== 'string' || !model.trim()) {
     throw new InputEditError(`${where} must be a non-empty string`);
@@ -2642,6 +2724,12 @@ function validateCodingAgentModelRef(
     }
     if (ADMIN_ONLY_MODEL_SERVICES.has(short)) {
       throw new InputEditError(`${where}: ${JSON.stringify(model)} references admin-only cap_assistant`);
+    }
+    if (pilotServices.has(short)) {
+      throw new InputEditError(
+        `${where}: ${JSON.stringify(model)} is in terraform.pilot_model_service_users and cannot be listed in ` +
+          `coding-agent-config.json (every non-pilot developer would get 403; pilot users select it by name)`
+      );
     }
     if (!grantedServices.has(short)) {
       throw new InputEditError(
@@ -2944,7 +3032,8 @@ function validateResultingCodingAgentConfig(
   catalog: string,
   grantedServices: ReadonlySet<string>,
   oldCfg?: Record<string, unknown>,
-  extraAllowedSystemAiSlots?: ReadonlySet<string>
+  extraAllowedSystemAiSlots?: ReadonlySet<string>,
+  pilotServices: ReadonlySet<string> = new Set()
 ): void {
   const allowedSystemAi = collectDirectSystemAiEntries(oldCfg);
   if (extraAllowedSystemAiSlots) {
@@ -3013,7 +3102,8 @@ function validateResultingCodingAgentConfig(
             `${where}.config.models.model_services[${mIdx}]`,
             catalog,
             grantedServices,
-            allowExistingMs
+            allowExistingMs,
+            pilotServices
           );
           if (typeof m === 'string') {
             if (seenMs.has(m)) {
@@ -3048,7 +3138,8 @@ function validateResultingCodingAgentConfig(
           `${where}.config.default_models.${k}`,
           catalog,
           grantedServices,
-          allowExistingDm
+          allowExistingDm,
+          pilotServices
         );
         if (staticModelsSet !== null && typeof v === 'string' && !staticModelsSet.has(v)) {
           throw new InputEditError(
@@ -3289,7 +3380,14 @@ function validateResultingCodingAgentConfig(
       const allowExistingSd =
         typeof recModel === 'string' &&
         allowedSystemAi.has(`smart_defaults:${recAgent}:recommended_model|${recModel.trim()}`);
-      validateCodingAgentModelRef(recModel, `${twhere}.recommended_model`, catalog, grantedServices, allowExistingSd);
+      validateCodingAgentModelRef(
+        recModel,
+        `${twhere}.recommended_model`,
+        catalog,
+        grantedServices,
+        allowExistingSd,
+        pilotServices
+      );
       const staticModels = agentStaticModels.get(recAgent);
       const baseRecModel = typeof recModel === 'string' && recModel.endsWith('[1m]') ? recModel.slice(0, -4) : recModel;
       if (
@@ -3326,6 +3424,9 @@ export function applyEditCodingAgentConfigAndDiff(
     ? tf.extra_model_services.filter((x): x is string => typeof x === 'string')
     : [];
   const grantedServices = new Set([...KIT_DEFAULT_MODEL_SERVICES, ...extraServices]);
+  const pilotServices = isPlainObject(tf.pilot_model_service_users)
+    ? new Set(Object.keys(tf.pilot_model_service_users))
+    : new Set<string>();
 
   const oldCfg = snapshot.codingAgentConfigDoc;
   const newCfg = deepCloneJson(oldCfg);
@@ -3578,7 +3679,7 @@ export function applyEditCodingAgentConfigAndDiff(
     }
   }
 
-  validateResultingCodingAgentConfig(newCfg, catalog, grantedServices, oldCfg);
+  validateResultingCodingAgentConfig(newCfg, catalog, grantedServices, oldCfg, undefined, pilotServices);
 
   if (strictEqual(oldCfg, newCfg) || diffLines.length === 0) {
     throw new InputEditError(
@@ -5287,7 +5388,7 @@ export function applyDraftSkillVersionAndDiff(
   };
 }
 
-// ---- add_model_service validation & diff (shared pure builder parity with UI form) ----
+// ---- add_model_service validation & diff (authoritative Ext 1 v3 + Parts v4 parity) ----
 
 export function validateAddModelServicePayload(
   raw: unknown,
@@ -5314,7 +5415,8 @@ export function validateAddModelServicePayload(
     'add_to_claude_models',
     'add_to_codex_models',
     'model_label',
-    // Also accept camelCase when called from UI/tool normalize path:
+    'pilot_principals',
+    // Accept camelCase equivalents from UI/tool normalize path:
     'serviceName',
     'primaryModel',
     'fallbackModel',
@@ -5323,29 +5425,156 @@ export function validateAddModelServicePayload(
     'addToClaudeModels',
     'addToCodexModels',
     'modelLabel',
+    'pilotPrincipals',
   ]);
   const extra = presentKeys.filter((k) => !allowed.has(k)).sort();
   if (extra.length > 0) {
     throw new InputEditError(`edits_json for add_model_service has unknown keys: ${extra.join(', ')}`);
   }
-  for (const [snake, camel] of [
-    ['add_to_extra_model_services', 'addToExtraModelServices'],
-    ['add_to_claude_models', 'addToClaudeModels'],
-    ['add_to_codex_models', 'addToCodexModels'],
-  ] as const) {
-    const val = raw[snake] !== undefined ? raw[snake] : raw[camel];
-    if (val !== undefined && val !== null && typeof val !== 'boolean') {
+
+  const pick = (snake: string, camel: string): unknown => (raw[snake] !== undefined ? raw[snake] : raw[camel]);
+
+  const rawServiceName = pick('service_name', 'serviceName');
+  const rawPrimaryModel = pick('primary_model', 'primaryModel');
+  if (rawServiceName === undefined) {
+    throw new InputEditError('edits_json for add_model_service is missing required key "service_name"');
+  }
+  if (rawPrimaryModel === undefined) {
+    throw new InputEditError('edits_json for add_model_service is missing required key "primary_model"');
+  }
+
+  if (typeof rawServiceName !== 'string' || !OVERLAY_SERVICE_KEY_RE.test(rawServiceName)) {
+    throw new InputEditError(
+      `invalid service_name ${JSON.stringify(rawServiceName)}: must match ${OVERLAY_SERVICE_KEY_RE.source}`
+    );
+  }
+  const serviceName = rawServiceName;
+  if (OVERLAY_BASE_SERVICES.has(serviceName)) {
+    throw new InputEditError(`cannot override base service ${JSON.stringify(serviceName)} (new services only)`);
+  }
+  if (existingServices.has(serviceName)) {
+    throw new InputEditError(
+      `Model service "${serviceName}" already exists (choose a new candidate service name such as coding_sonnet_next).`
+    );
+  }
+
+  if (typeof rawPrimaryModel !== 'string' || !SYSTEM_AI_MODEL_RE.test(rawPrimaryModel)) {
+    throw new InputEditError(
+      `invalid primary_model ${JSON.stringify(rawPrimaryModel)}: must be a pay-per-token system.ai.* model`
+    );
+  }
+  const primaryModel = rawPrimaryModel;
+  if (EMBEDDING_MODEL_RE.test(primaryModel.replace(/^system\.ai\./, ''))) {
+    throw new InputEditError(
+      `invalid primary_model ${JSON.stringify(primaryModel)}: embedding/rerank models are not supported by coding harnesses`
+    );
+  }
+
+  let fallbackModel: string | undefined = undefined;
+  let acknowledgedFallback = false;
+  const rawFallback = pick('fallback_model', 'fallbackModel');
+  const rawAck = pick('acknowledged_fallback_compatibility', 'acknowledgedFallbackCompatibility');
+  if (rawFallback !== undefined && rawFallback !== null && rawFallback !== '') {
+    if (typeof rawFallback !== 'string' || !SYSTEM_AI_MODEL_RE.test(rawFallback)) {
+      throw new InputEditError(
+        `invalid fallback_model ${JSON.stringify(rawFallback)}: must be a pay-per-token system.ai.* model`
+      );
+    }
+    if (EMBEDDING_MODEL_RE.test(rawFallback.replace(/^system\.ai\./, ''))) {
+      throw new InputEditError(
+        `invalid fallback_model ${JSON.stringify(rawFallback)}: embedding/rerank models are not supported by coding harnesses`
+      );
+    }
+    if (rawFallback === primaryModel) {
+      throw new InputEditError('Fallback model must differ from the primary model.');
+    }
+    if (rawAck !== true) {
+      throw new InputEditError(
+        'edits_json.acknowledged_fallback_compatibility (acknowledgedFallbackCompatibility: true) must be boolean true when fallback_model is set (Rule #204)'
+      );
+    }
+    fallbackModel = rawFallback;
+    acknowledgedFallback = true;
+  }
+
+  let comment: string | undefined = undefined;
+  if (raw.comment !== undefined && raw.comment !== null && raw.comment !== '') {
+    if (typeof raw.comment !== 'string' || hasControlChars(raw.comment)) {
+      throw new InputEditError('edits_json.comment must be a plain string without control characters');
+    }
+    comment = raw.comment.trim();
+  }
+
+  let modelLabel: string | undefined = undefined;
+  const rawModelLabel = pick('model_label', 'modelLabel');
+  if (rawModelLabel !== undefined && rawModelLabel !== null && rawModelLabel !== '') {
+    modelLabel = checkNonBlankStr(rawModelLabel, 'edits_json.model_label');
+  }
+
+  const boolOpt = (snake: string, camel: string, defaultVal: boolean): boolean => {
+    const val = pick(snake, camel);
+    if (val === undefined || val === null) return defaultVal;
+    if (typeof val !== 'boolean') {
       throw new InputEditError(`edits_json.${snake} must be a boolean`);
+    }
+    return val;
+  };
+
+  const addToExtra = boolOpt('add_to_extra_model_services', 'addToExtraModelServices', true);
+  const addToClaude = boolOpt('add_to_claude_models', 'addToClaudeModels', false);
+  const addToCodex = boolOpt('add_to_codex_models', 'addToCodexModels', false);
+
+  const pilotPrincipals: string[] = [];
+  const rawPilot = pick('pilot_principals', 'pilotPrincipals');
+  if (rawPilot !== undefined && rawPilot !== null) {
+    if (!Array.isArray(rawPilot)) {
+      throw new InputEditError('edits_json.pilot_principals must be a list of strings');
+    }
+    for (let i = 0; i < rawPilot.length; i += 1) {
+      const principal = checkNonBlankStr(rawPilot[i], `edits_json.pilot_principals[${i}]`);
+      if (!pilotPrincipals.includes(principal)) {
+        pilotPrincipals.push(principal);
+      }
     }
   }
 
-  const res = validateNewModelServiceInput(raw, existingServices);
-  if (!res.ok) {
-    throw new InputEditError(res.error);
+  if (!addToExtra && (addToClaude || addToCodex)) {
+    throw new InputEditError(
+      'add_to_claude_models / add_to_codex_models requires add_to_extra_model_services=true so developers receive EXECUTE grants (listed and granted)'
+    );
   }
-  const editsJson = JSON.stringify(res.payload);
+
+  if (pilotPrincipals.length > 0) {
+    if (addToClaude || addToCodex) {
+      throw new InputEditError(
+        'pilot_principals cannot be combined with add_to_claude_models or add_to_codex_models ' +
+          '(Terraform refuses piloted services in coding-agent-config.json; pilot users select them by name)'
+      );
+    }
+    if (!addToExtra) {
+      throw new InputEditError(
+        'pilot_principals requires add_to_extra_model_services=true so Terraform creates the service grants'
+      );
+    }
+  }
+
+  const payload: AddModelServicePayload = {
+    service_name: serviceName,
+    primary_model: primaryModel,
+    ...(fallbackModel !== undefined
+      ? { fallback_model: fallbackModel, acknowledged_fallback_compatibility: acknowledgedFallback }
+      : {}),
+    ...(comment !== undefined ? { comment } : {}),
+    add_to_extra_model_services: addToExtra,
+    add_to_claude_models: addToClaude,
+    add_to_codex_models: addToCodex,
+    ...(modelLabel !== undefined ? { model_label: modelLabel } : {}),
+    ...(pilotPrincipals.length > 0 ? { pilot_principals: pilotPrincipals } : {}),
+  };
+
+  const editsJson = JSON.stringify(payload);
   checkEditsJsonSize(editsJson);
-  return { payload: res.payload, editsJson };
+  return { payload, editsJson };
 }
 
 export function parseAddModelServiceJson(
@@ -5366,7 +5595,7 @@ export function buildAddModelServiceOps(
   env: string,
   existingOverlayServices: ReadonlySet<string> = new Set()
 ): EvaluatedAddModelService {
-  const { payload } = validateAddModelServicePayload(rawPayload, env, existingOverlayServices);
+  const { payload, editsJson } = validateAddModelServicePayload(rawPayload, env, existingOverlayServices);
 
   const catalog = snapshot.kitDoc.catalog;
   if (typeof catalog !== 'string' || !catalog.trim()) {
@@ -5378,45 +5607,112 @@ export function buildAddModelServiceOps(
     ? tf.extra_model_services.filter((x): x is string => typeof x === 'string')
     : [];
 
-  const existingLabelsRaw = isPlainObject(snapshot.kitDoc.model_labels) ? snapshot.kitDoc.model_labels : {};
-  const existingModelLabels: Record<string, string> = {};
-  for (const [k, v] of Object.entries(existingLabelsRaw)) {
-    if (typeof v === 'string') existingModelLabels[k] = v;
+  const overlayPath = `bundles/core/resources/model_services_${env}.yml`;
+  const diffLines: InputEditDiffLine[] = [
+    {
+      file: overlayPath,
+      path: `targets.kit.resources.model_services.${payload.service_name}`,
+      op: 'set',
+      oldValue: null,
+      newValue: {
+        primary_model: payload.primary_model,
+        ...(payload.fallback_model ? { fallback_model: payload.fallback_model } : {}),
+      },
+      accessImpact: false,
+    },
+  ];
+
+  let touchesAccess = false;
+  if (payload.add_to_extra_model_services && !existingExtra.includes(payload.service_name)) {
+    touchesAccess = true;
+    diffLines.push({
+      file: 'kit.yaml',
+      path: 'terraform.extra_model_services',
+      op: 'add_unique',
+      oldValue: existingExtra,
+      newValue: [...existingExtra, payload.service_name],
+      accessImpact: true,
+    });
   }
 
-  let enabledAgents: Array<{ agent: string; modelServices: string[] }> = [];
+  if (payload.pilot_principals && payload.pilot_principals.length > 0) {
+    touchesAccess = true;
+    const existingPilot = isPlainObject(tf.pilot_model_service_users) ? tf.pilot_model_service_users : {};
+    diffLines.push({
+      file: 'kit.yaml',
+      path: `terraform.pilot_model_service_users.${payload.service_name}`,
+      op: 'set',
+      oldValue: existingPilot[payload.service_name] ?? null,
+      newValue: payload.pilot_principals,
+      accessImpact: true,
+    });
+  }
+
+  if (payload.model_label) {
+    const existingLabels = isPlainObject(snapshot.kitDoc.model_labels) ? snapshot.kitDoc.model_labels : {};
+    diffLines.push({
+      file: 'kit.yaml',
+      path: `model_labels.${payload.service_name}`,
+      op: 'set',
+      oldValue: existingLabels[payload.service_name] ?? null,
+      newValue: payload.model_label,
+      accessImpact: false,
+    });
+  }
+
+  const fqService = `${catalog}.cap_gateway.${payload.service_name}`;
   if (payload.add_to_claude_models || payload.add_to_codex_models) {
     if (!snapshot.codingAgentConfigDoc) {
       throw new InputEditError('installed inputs missing coding-agent-config.json', 409);
     }
-    const rawAgents: unknown[] = Array.isArray(snapshot.codingAgentConfigDoc.enabled_agents)
+    const enabledAgents: unknown[] = Array.isArray(snapshot.codingAgentConfigDoc.enabled_agents)
       ? snapshot.codingAgentConfigDoc.enabled_agents
       : [];
-    enabledAgents = rawAgents
-      .filter((e): e is Record<string, unknown> => isPlainObject(e) && typeof e.agent === 'string')
-      .map((entry) => {
-        const cfg = isPlainObject(entry.config) ? entry.config : {};
-        const models = isPlainObject(cfg.models) ? cfg.models : {};
-        const modelServices = Array.isArray(models.model_services)
-          ? models.model_services.filter((x): x is string => typeof x === 'string')
-          : [];
-        return { agent: entry.agent as string, modelServices };
-      });
+    const targetAgents: string[] = [];
+    if (payload.add_to_claude_models) targetAgents.push('CODING_AGENT_CLAUDE_CODE');
+    if (payload.add_to_codex_models) targetAgents.push('CODING_AGENT_CODEX');
+
+    for (const targetAgent of targetAgents) {
+      const entry = enabledAgents.find((e) => isPlainObject(e) && e.agent === targetAgent);
+      if (!isPlainObject(entry)) {
+        throw new InputEditError(
+          `expected enabled_agents entry for ${JSON.stringify(targetAgent)} in coding-agent-config.json`
+        );
+      }
+      const cfg = isPlainObject(entry.config) ? entry.config : {};
+      const models = isPlainObject(cfg.models) ? cfg.models : {};
+      const current = Array.isArray(models.model_services)
+        ? models.model_services.filter((x): x is string => typeof x === 'string')
+        : [];
+      if (!current.includes(fqService)) {
+        diffLines.push({
+          file: 'coding-agent-config.json',
+          path: `enabled_agents[${targetAgent}].config.models.model_services`,
+          op: 'add_unique',
+          oldValue: current,
+          newValue: [...current, fqService],
+          accessImpact: false,
+        });
+      }
+    }
   }
 
-  try {
-    return buildAddModelServiceOperations({
-      input: payload,
-      env,
-      catalog,
-      existingExtraServices: existingExtra,
-      existingModelLabels,
-      enabledAgents,
-      existingServices: existingOverlayServices,
-    });
-  } catch (e) {
-    throw new InputEditError(errorMessage(e));
+  const warnings: string[] = [];
+  if ((!payload.pilot_principals || payload.pilot_principals.length === 0) && payload.add_to_extra_model_services) {
+    warnings.push(ALL_DEVELOPERS_MODEL_WARNING);
   }
+  if (payload.fallback_model) {
+    warnings.push(RULE_204_FALLBACK_WARNING);
+  }
+  warnings.push(GAP_71_INSTALLER_NOTICE);
+
+  return {
+    payload,
+    editsJson,
+    diffLines,
+    touchesAccess,
+    warnings,
+  };
 }
 
 // ---- rollback_part validation & NEW-only system.ai.* parity (matching draft_change.py) ----

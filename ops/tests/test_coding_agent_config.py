@@ -673,3 +673,83 @@ def test_uc_location_mcp_servers_suppresses_remove_warning_k3() -> None:
     )
     assert errs == []
     assert not any("MDM machines keep allowing this server until the package is rebuilt" in w for w in warnings)
+
+
+def test_pilot_model_services_refused_in_coding_agent_config(tmp_path: Path) -> None:
+    """Mirror outputs.tf:119: pilot_model_service_users cannot be listed in model_services, default_models, or smart_defaults."""
+    import json
+
+    # 1. model_services
+    cfg_ms = _valid_cfg()
+    errs_ms = _validate(cfg_ms, pilot_model_services={"coding_opus"})
+    assert any("pilot_model_service_users" in e and "coding_opus" in e for e in errs_ms)
+
+    # 2. default_models (only)
+    cfg_dm = _valid_cfg()
+    cfg_dm["enabled_agents"][0]["config"]["models"]["model_services"] = ["test_cat.cap_gateway.coding_default"]
+    cfg_dm["enabled_agents"][0]["config"]["default_models"]["default_model"] = "test_cat.cap_gateway.coding_opus"
+    errs_dm = _validate(cfg_dm, pilot_model_services={"coding_opus"})
+    assert any("pilot_model_service_users" in e and "default_models.default_model" in e for e in errs_dm)
+
+    # 3. smart_defaults.tiers[].recommended_model (with [1m] suffix too)
+    cfg_sd = _valid_cfg()
+    cfg_sd["enabled_agents"][0]["config"]["models"]["model_services"] = ["test_cat.cap_gateway.coding_default"]
+    cfg_sd["enabled_agents"][0]["config"]["default_models"]["default_model"] = "test_cat.cap_gateway.coding_default"
+    cfg_sd["smart_defaults"] = {
+        "budget_id": "b1",
+        "tiers": [
+            {
+                "spending_percentage": 0.5,
+                "recommended_agent": "CODING_AGENT_CLAUDE_CODE",
+                "recommended_model": "test_cat.cap_gateway.coding_opus[1m]",
+            }
+        ],
+    }
+    errs_sd = _validate(cfg_sd, pilot_model_services={"coding_opus"})
+    assert any("pilot_model_service_users" in e and "recommended_model" in e for e in errs_sd)
+
+    # 4. validate_repo_env reads terraform.pilot_model_service_users.keys() from kit.yaml
+    (tmp_path / "config" / "dev").mkdir(parents=True)
+    (tmp_path / "bundles" / "core" / "resources").mkdir(parents=True)
+    (tmp_path / "config" / "dev" / "coding-agent-config.json").write_text(
+        json.dumps(_valid_cfg()), encoding="utf-8"
+    )
+    (tmp_path / "config" / "dev" / "kit.yaml").write_text(
+        'catalog: "test_cat"\n'
+        "terraform:\n"
+        "  extra_model_services:\n"
+        '    - "coding_opus"\n'
+        "  pilot_model_service_users:\n"
+        "    coding_opus:\n"
+        '      - "alice@example.com"\n',
+        encoding="utf-8",
+    )
+    ms_text = (REPO / "bundles" / "core" / "resources" / "model_services.yml").read_text(encoding="utf-8")
+    (tmp_path / "bundles" / "core" / "resources" / "model_services.yml").write_text(ms_text, encoding="utf-8")
+    ms_dev = REPO / "bundles" / "core" / "resources" / "model_services_dev.yml"
+    if ms_dev.is_file():
+        (tmp_path / "bundles" / "core" / "resources" / "model_services_dev.yml").write_text(
+            ms_dev.read_text(encoding="utf-8"), encoding="utf-8"
+        )
+    repo_errs = cac.validate_repo_env(tmp_path, "dev")
+    assert any("pilot_model_service_users" in e and "coding_opus" in e for e in repo_errs)
+
+
+def test_validate_kill_switch_services_refuses_undefined_service_m28() -> None:
+    """Step 13 fold-in (2026-12-01 20:05Z, kills M28): shared kill validator refuses an undefined service."""
+    errs = cac.validate_kill_switch_services(
+        ["coding_ghost"],
+        env="prod",
+        extra_model_services=["coding_ghost"],
+        defined_model_services=["coding_default", "coding_fast", "coding_codex", "cap_assistant"],
+    )
+    assert any("coding_ghost" in e and "not a defined model service in bundles/core" in e for e in errs)
+
+    # Also verified via validate_coding_agent_config(kill_switch_services=...)
+    cfg_errs = _validate(
+        _valid_cfg(),
+        extra_model_services=("coding_ghost",),
+        defined_model_services=("coding_default", "coding_fast", "coding_codex", "cap_assistant"),
+        kill_switch_services=("coding_ghost",),
+    )
+    assert any("coding_ghost" in e and "not a defined model service in bundles/core" in e for e in cfg_errs)

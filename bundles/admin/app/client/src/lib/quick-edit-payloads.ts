@@ -64,6 +64,7 @@ export function buildAddModelServiceQuickPreviewPayload(opts: {
   input: AddModelServiceFormInput;
 }): Record<string, unknown> {
   const hasFallback = Boolean(opts.input.fallbackModel?.trim());
+  const pilotPrincipals = (opts.input.pilotPrincipals ?? []).map((p) => p.trim()).filter(Boolean);
   return {
     kind: 'add_model_service',
     changeId: opts.changeId.trim(),
@@ -71,14 +72,15 @@ export function buildAddModelServiceQuickPreviewPayload(opts: {
     serviceName: opts.input.serviceName.trim(),
     primaryModel: opts.input.primaryModel.trim(),
     ...(hasFallback ? { fallbackModel: opts.input.fallbackModel!.trim() } : {}),
-    ...(hasFallback && opts.input.acknowledgedFallbackCompatibility === true
-      ? { acknowledgedFallbackCompatibility: true }
+    ...(hasFallback && opts.input.acknowledgedFallbackCompatibility !== undefined
+      ? { acknowledgedFallbackCompatibility: opts.input.acknowledgedFallbackCompatibility }
       : {}),
     ...(opts.input.comment?.trim() ? { comment: opts.input.comment.trim() } : {}),
     ...(opts.input.modelLabel?.trim() ? { modelLabel: opts.input.modelLabel.trim() } : {}),
+    ...(pilotPrincipals.length > 0 ? { pilotPrincipals } : {}),
     addToExtraModelServices: opts.input.addToExtraModelServices ?? true,
-    addToClaudeModels: opts.input.addToClaudeModels ?? true,
-    addToCodexModels: opts.input.addToCodexModels ?? false,
+    addToClaudeModels: pilotPrincipals.length > 0 ? false : (opts.input.addToClaudeModels ?? false),
+    addToCodexModels: pilotPrincipals.length > 0 ? false : (opts.input.addToCodexModels ?? false),
   };
 }
 
@@ -123,8 +125,10 @@ export function buildQuickPreviewPayload(opts: {
   serviceName?: string;
   primaryModel?: string;
   fallbackModel?: string;
+  acknowledgedFallbackCompatibility?: boolean;
   comment?: string;
   modelLabel?: string;
+  pilotPrincipalsText?: string;
   addToExtraModelServices?: boolean;
   addToClaudeModels?: boolean;
   addToCodexModels?: boolean;
@@ -133,6 +137,7 @@ export function buildQuickPreviewPayload(opts: {
   partName?: string;
 }): Record<string, unknown> {
   if (opts.kind === 'add_model_service') {
+    const pilotPrincipals = opts.pilotPrincipalsText ? parseListInput(opts.pilotPrincipalsText) : [];
     return buildAddModelServiceQuickPreviewPayload({
       changeId: opts.changeId,
       note: opts.note,
@@ -140,8 +145,10 @@ export function buildQuickPreviewPayload(opts: {
         serviceName: opts.serviceName ?? '',
         primaryModel: opts.primaryModel ?? '',
         fallbackModel: opts.fallbackModel,
+        acknowledgedFallbackCompatibility: opts.acknowledgedFallbackCompatibility,
         comment: opts.comment,
         modelLabel: opts.modelLabel,
+        pilotPrincipals,
         addToExtraModelServices: opts.addToExtraModelServices,
         addToClaudeModels: opts.addToClaudeModels,
         addToCodexModels: opts.addToCodexModels,

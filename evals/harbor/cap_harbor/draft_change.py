@@ -55,6 +55,7 @@ ACTIONS = (
     "edit_eval_suite",
     "draft_skill_version",
     "rollback_part",
+    "add_model_service",
 )
 VALID_ACTIONS = ACTIONS
 ROLLBACK_PART_KINDS = (
@@ -255,6 +256,15 @@ CODEX_REQUIREMENTS_MEMBER = "policies/codex/standard/requirements.toml"
 HARNESS_SETTING_KEYS = frozenset({"http_headers", "smart_routing", "tracing", "agent_native_settings"})
 SKILL_MD_PATH_RE = re.compile(r"^skills/([a-z0-9][a-z0-9-]*)/v([1-9][0-9]*)/([a-z0-9][a-z0-9-]*)/SKILL\.md$")
 MAX_MCP_SERVER_FQN_LEN = 255
+KIT_DEFAULT_MODEL_SERVICES = frozenset({"coding_default", "coding_fast", "coding_codex"})
+ADMIN_ONLY_MODEL_SERVICES = frozenset({"cap_assistant"})
+CODING_AGENT_UPDATE_MASK_KEYS = frozenset({
+    "default_agent",
+    "enabled_agents",
+    "mcp_servers",
+    "skills",
+    "smart_defaults",
+})
 
 # Safe unquoted YAML mapping keys (matching kit.tf:88 and excluding YAML_BOOLISH / YAML_NOT_TEXT_KEY / NUMBERISH).
 PLAIN_YAML_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*$")
@@ -448,6 +458,7 @@ def dump_plain_yaml(doc: Any) -> str:
     """Deterministically serialize `doc` as plain YAML: every str value double-quoted, ints/floats/bools plain, no aliases."""
     import yaml
 
+
     _check_finite_values(doc, "kit.yaml")
 
     class _PlainYamlDumper(yaml.SafeDumper):
@@ -638,6 +649,12 @@ def _extract_verified_release(
             anchored_files["ops/cap_kit_ops/coding_agent_config.py"] = _anchored(
                 zf, manifest_bytes, "ops/cap_kit_ops/coding_agent_config.py"
             )
+        overlay_member = "ops/cap_kit_ops/model_services_overlay.py"
+        if overlay_member in infos:
+            info = infos[overlay_member]
+            if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                raise ValueError(f"release zip {zip_path.name} entry {overlay_member!r} is a symlink")
+            anchored_files[overlay_member] = _anchored(zf, manifest_bytes, overlay_member)
 
         # Also verify and stage every anchored bundles/core/resources/model_services*.yml
         # and (if listed in MANIFEST) policies/codex/standard/requirements.toml
@@ -678,6 +695,7 @@ def _load_verified_changes_module(release_dir: Path) -> types.ModuleType:
     source = changes_py.read_bytes()
     name = "cap_release_changes"
     module = types.ModuleType(name)
+    module.__file__ = str(changes_py)
     sys.modules[name] = module  # dataclasses in changes.py look up their own module during class creation
     try:
         exec(compile(source, str(changes_py), "exec"), module.__dict__)
@@ -699,6 +717,23 @@ def _load_verified_coding_agent_config_module(release_dir: Path) -> types.Module
     sys.modules[name] = module
     try:
         exec(compile(source, str(cac_py), "exec"), module.__dict__)
+    finally:
+        sys.modules.pop(name, None)
+    return module
+
+
+def _load_verified_overlay_module(release_dir: Path) -> types.ModuleType:
+    """Import the verified installed release's own `ops/cap_kit_ops/model_services_overlay.py` in isolation."""
+    overlay_py = _check_contained(
+        release_dir, release_dir / "ops" / "cap_kit_ops" / "model_services_overlay.py", "model_services_overlay_py"
+    )
+    source = overlay_py.read_bytes()
+    name = "cap_release_model_services_overlay"
+    module = types.ModuleType(name)
+    module.__file__ = str(overlay_py)
+    sys.modules[name] = module
+    try:
+        exec(compile(source, str(overlay_py), "exec"), module.__dict__)
     finally:
         sys.modules.pop(name, None)
     return module
@@ -730,9 +765,17 @@ def _collect_available_skills(release_paths: Iterable[str], edited_dir: Path) ->
     return found
 
 
-def _load_anchored_model_services(release_dir: Path, env: str) -> dict[str, str]:
-    """Return `{service_short_name: backing_model_name}` from verified `bundles/core/resources/model_services*.yml`."""
+def _load_anchored_model_services(
+    release_dir: Path,
+    env: str,
+    *,
+    installed_dir: Path | None = None,
+) -> dict[str, str]:
+    """Return `{service_short_name: backing_model_name}` from verified `bundles/core/resources/model_services*.yml`
+    plus any validated installed overlay `bundles/core/resources/model_services_<env>.yml`."""
     import yaml
+
+    from cap_harbor import plain_yaml
 
     res_dir = release_dir / "bundles" / "core" / "resources"
     files = sorted(
@@ -757,6 +800,28 @@ def _load_anchored_model_services(release_dir: Path, env: str) -> dict[str, str]
             for key, val in target_svcs.items():
                 if isinstance(val, dict):
                     service_defs[str(key)] = val
+
+    if installed_dir is not None and env and env != "dev":
+        overlay_rel = f"bundles/core/resources/model_services_{env}.yml"
+        overlay_path = installed_dir / overlay_rel
+        if overlay_path.is_file():
+            if overlay_path.is_symlink():
+                raise ValueError(f"{overlay_rel} must not be a symlink")
+            raw_overlay = overlay_path.read_text(encoding="utf-8")
+            rel_changes = _load_verified_changes_module(release_dir)
+            if plain_probs := rel_changes.check_plain_yaml(raw_overlay):
+                raise ValueError(f"{overlay_rel}: " + "; ".join(plain_probs))
+            if py_probs := plain_yaml.problems(raw_overlay):
+                raise ValueError(f"{overlay_rel}: " + "; ".join(py_probs))
+            overlay_doc = yaml.safe_load(raw_overlay)
+            rel_overlay = _load_verified_overlay_module(release_dir)
+            if overlay_probs := rel_overlay.check_overlay(overlay_doc, env):
+                raise ValueError(f"{overlay_rel}: " + "; ".join(overlay_probs))
+            kit_svcs = (((overlay_doc.get("targets") or {}).get("kit") or {}).get("resources") or {}).get("model_services") or {}
+            if isinstance(kit_svcs, dict):
+                for key, val in kit_svcs.items():
+                    if isinstance(val, dict):
+                        service_defs[str(key)] = val
 
     services: dict[str, str] = {}
     for key, s in service_defs.items():
@@ -892,6 +957,7 @@ def _run_promote_baseline(
     _ensure_harbor_path()
     import gate
     import yaml
+
     from cap_harbor import plain_yaml
 
     with tempfile.TemporaryDirectory(prefix="cap-promote-") as tmp:
@@ -1422,6 +1488,7 @@ def _validate_kill_switch_doc(
 def _read_plain_kit_yaml(kit_path: Path, rel_changes: types.ModuleType) -> tuple[str, dict[str, Any]]:
     _ensure_harbor_path()
     import yaml
+
     from cap_harbor import plain_yaml
 
     raw = kit_path.read_text(encoding="utf-8")
@@ -1433,6 +1500,41 @@ def _read_plain_kit_yaml(kit_path: Path, rel_changes: types.ModuleType) -> tuple
     if not isinstance(doc, dict):
         raise ValueError("installed kit.yaml must parse as a YAML mapping")
     return raw, doc
+
+
+def _coding_agent_config_gateway_services(cfg: dict[str, Any]) -> set[str]:
+    """Return short names of `.cap_gateway.<svc>` services referenced in coding-agent-config.json."""
+    refs: list[Any] = []
+    enabled_agents = cfg.get("enabled_agents")
+    if isinstance(enabled_agents, list):
+        for entry in enabled_agents:
+            if not isinstance(entry, dict):
+                continue
+            ec = entry.get("config")
+            if not isinstance(ec, dict):
+                continue
+            models = ec.get("models")
+            if isinstance(models, dict) and isinstance(models.get("model_services"), list):
+                refs.extend(models["model_services"])
+            dm = ec.get("default_models")
+            if isinstance(dm, dict):
+                refs.extend(dm.values())
+    sd = cfg.get("smart_defaults")
+    if isinstance(sd, dict) and isinstance(sd.get("tiers"), list):
+        for tier in sd["tiers"]:
+            if isinstance(tier, dict) and "recommended_model" in tier:
+                refs.append(tier.get("recommended_model"))
+    out: set[str] = set()
+    for ref in refs:
+        if not isinstance(ref, str):
+            continue
+        cleaned = ref.strip()
+        if cleaned.endswith("[1m]"):
+            cleaned = cleaned[:-4]
+        parts = cleaned.split(".cap_gateway.")
+        if len(parts) == 2 and parts[1]:
+            out.add(parts[1])
+    return out
 
 
 def _run_edit_inputs(
@@ -1449,6 +1551,7 @@ def _run_edit_inputs(
 ) -> dict[str, Any]:
     _ensure_harbor_path()
     import yaml
+
     from cap_harbor import plain_yaml
 
     rel_changes = _load_verified_changes_module(release)
@@ -1514,7 +1617,7 @@ def _run_edit_inputs(
         if not _strict_equal(old_trace_table, new_trace_table):
             raise ValueError("kit.yaml terraform.trace_table cannot be edited via edit_inputs (never auto-filled)")
 
-        # If extra_model_services changed, verify against anchored bundles/core and refuse cap_assistant.
+        # If extra_model_services or pilot_model_service_users changed, verify against anchored bundles/core + installed overlay and refuse cap_assistant.
         old_extra = (old_kit.get("terraform") or {}).get("extra_model_services") if isinstance(old_kit.get("terraform"), dict) else None
         new_extra = (new_kit.get("terraform") or {}).get("extra_model_services") if isinstance(new_kit.get("terraform"), dict) else None
         defined_services: dict[str, str] | None = None
@@ -1524,17 +1627,45 @@ def _run_edit_inputs(
                     raise ValueError("terraform.extra_model_services must not contain duplicate entries")
                 if "cap_assistant" in new_extra:
                     raise ValueError("cap_assistant is admin-only and cannot be added to terraform.extra_model_services")
-                defined_services = _load_anchored_model_services(release, env)
+                defined_services = _load_anchored_model_services(release, env, installed_dir=installed)
                 for svc in new_extra:
                     if svc not in defined_services:
                         raise ValueError(
                             f"terraform.extra_model_services lists {svc!r}, which is not defined in bundles/core"
                         )
 
+        old_pilot = (old_kit.get("terraform") or {}).get("pilot_model_service_users") if isinstance(old_kit.get("terraform"), dict) else None
+        new_pilot = (new_kit.get("terraform") or {}).get("pilot_model_service_users") if isinstance(new_kit.get("terraform"), dict) else None
+        if not _strict_equal(old_pilot, new_pilot) and isinstance(new_pilot, dict):
+            if defined_services is None:
+                defined_services = _load_anchored_model_services(release, env, installed_dir=installed)
+            for svc in new_pilot:
+                if svc == "cap_assistant":
+                    raise ValueError("cap_assistant is admin-only and cannot be added to terraform.pilot_model_service_users")
+                if svc not in defined_services:
+                    raise ValueError(
+                        f"terraform.pilot_model_service_users lists {svc!r}, which is not defined in bundles/core"
+                    )
+            if new_pilot:
+                cfg_path = edited / "config" / env / "coding-agent-config.json"
+                if cfg_path.is_file():
+                    cfg_doc = _json_loads_strict(
+                        cfg_path.read_text(encoding="utf-8"), f"config/{env}/coding-agent-config.json"
+                    )
+                    if isinstance(cfg_doc, dict):
+                        cac_services = _coding_agent_config_gateway_services(cfg_doc)
+                        conflict = sorted(set(new_pilot.keys()) & cac_services)
+                        if conflict:
+                            raise ValueError(
+                                f"terraform.pilot_model_service_users cannot name a model service listed in "
+                                f"coding-agent-config.json (every non-pilot developer would get 403; remove it from "
+                                f"coding-agent-config.json and let pilot users select it by name): {', '.join(conflict)}"
+                            )
+
         if ks_touched:
             assert new_ks is not None
             if defined_services is None:
-                defined_services = _load_anchored_model_services(release, env)
+                defined_services = _load_anchored_model_services(release, env, installed_dir=installed)
             rel_cac = _load_verified_coding_agent_config_module(release)
             _validate_kill_switch_doc(
                 new_ks,
@@ -1746,6 +1877,7 @@ def _run_set_harness_models(
     _ensure_harbor_path()
     import yaml
 
+
     rel_changes = _load_verified_changes_module(release)
     rel_cac = _load_verified_coding_agent_config_module(release)
     listing = (installed / "INPUTS").read_bytes() if (installed / "INPUTS").is_file() else None
@@ -1757,7 +1889,7 @@ def _run_set_harness_models(
             f"installed inputs digest mismatch: expected {installed_digest[:12]}, got {rel_changes.digest(old_tree)[:12]}"
         )
 
-    defined_services = _load_anchored_model_services(release, env)
+    defined_services = _load_anchored_model_services(release, env, installed_dir=installed)
     release_paths = rel_changes.release_paths_of(release)
 
     with tempfile.TemporaryDirectory(prefix="cap-set-harness-models-") as tmp:
@@ -1777,6 +1909,8 @@ def _run_set_harness_models(
             raise ValueError("installed kit.yaml is missing a valid catalog")
         tf_section = old_kit.get("terraform") if isinstance(old_kit.get("terraform"), dict) else {}
         extra_services = set(tf_section.get("extra_model_services") or [])
+        pilot_raw = tf_section.get("pilot_model_service_users")
+        pilot_services = [str(k) for k in pilot_raw.keys()] if isinstance(pilot_raw, dict) else []
 
         old_cfg_text = cfg_path.read_text(encoding="utf-8")
         old_cfg = _json_loads_strict(old_cfg_text, f"config/{env}/coding-agent-config.json")
@@ -1828,6 +1962,7 @@ def _run_set_harness_models(
             catalog=catalog,
             extra_model_services=extra_services,
             defined_model_services=set(defined_services.keys()),
+            pilot_model_services=pilot_services,
             codex_requirements_text=_read_codex_requirements_text(release),
             available_skills=_collect_available_skills(release_paths, edited),
             warnings=cac_warnings,
@@ -2163,7 +2298,7 @@ def _run_edit_coding_agent_config(
             f"installed inputs digest mismatch: expected {installed_digest[:12]}, got {rel_changes.digest(old_tree)[:12]}"
         )
 
-    defined_services = _load_anchored_model_services(release, env)
+    defined_services = _load_anchored_model_services(release, env, installed_dir=installed)
     release_paths = rel_changes.release_paths_of(release)
 
     with tempfile.TemporaryDirectory(prefix="cap-edit-cac-") as tmp:
@@ -2184,6 +2319,8 @@ def _run_edit_coding_agent_config(
             raise ValueError("installed kit.yaml is missing a valid catalog")
         tf_section = old_kit.get("terraform") if isinstance(old_kit.get("terraform"), dict) else {}
         extra_services = [str(s) for s in (tf_section.get("extra_model_services") or [])]
+        pilot_raw = tf_section.get("pilot_model_service_users")
+        pilot_services = [str(k) for k in pilot_raw.keys()] if isinstance(pilot_raw, dict) else []
 
         ks_services: list[str] | None = None
         if ks_path.is_file():
@@ -2210,6 +2347,7 @@ def _run_edit_coding_agent_config(
             catalog=catalog,
             extra_model_services=extra_services,
             defined_model_services=set(defined_services.keys()),
+            pilot_model_services=pilot_services,
             codex_requirements_text=_read_codex_requirements_text(release),
             available_skills=_collect_available_skills(release_paths, edited),
             kill_switch_services=ks_services,
@@ -4378,6 +4516,326 @@ def _run_rollback_part(
         )
 
 
+def _parse_add_model_service_payload(edits_json: str, env: str) -> dict[str, Any]:
+    if env == "dev":
+        raise ValueError("add_model_service is not allowed for env='dev' (use model_services_dev.yml in repo)")
+    if not isinstance(edits_json, str) or not edits_json.strip():
+        raise ValueError("edits_json is required for add_model_service")
+    if len(edits_json.encode("utf-8")) > MAX_EDITS_BYTES:
+        raise ValueError(f"edits_json exceeds {MAX_EDITS_BYTES} bytes")
+    raw = _json_loads_strict(edits_json, "edits_json")
+    if not isinstance(raw, dict):
+        raise ValueError("edits_json for add_model_service must be a JSON object")
+
+    allowed = {
+        "service_name",
+        "primary_model",
+        "fallback_model",
+        "comment",
+        "add_to_extra_model_services",
+        "add_to_claude_models",
+        "add_to_codex_models",
+        "model_label",
+        "pilot_principals",
+        "acknowledged_fallback_compatibility",
+    }
+    if extra := sorted(set(raw) - allowed):
+        raise ValueError(f"edits_json for add_model_service has unknown keys: {', '.join(extra)}")
+    for req in ("service_name", "primary_model"):
+        if req not in raw:
+            raise ValueError(f"edits_json for add_model_service is missing required key {req!r}")
+
+    svc = raw["service_name"]
+    if not isinstance(svc, str) or not re.fullmatch(r"^[a-z][a-z0-9_]{1,62}$", svc):
+        raise ValueError(f"invalid service_name {svc!r}: must match ^[a-z][a-z0-9_]{{1,62}}$")
+    if svc in KIT_DEFAULT_MODEL_SERVICES or svc in ADMIN_ONLY_MODEL_SERVICES:
+        raise ValueError(f"cannot override base service {svc!r} (new services only)")
+
+    embedding_re = re.compile(r"(?i)(?:^|[._-])(?:bge|gte|embed|embedding|embeddings|rerank|reranker)(?:[._-]|$)")
+
+    primary = raw["primary_model"]
+    if not isinstance(primary, str) or not re.fullmatch(r"^system\.ai\.[a-zA-Z0-9._-]+$", primary):
+        raise ValueError(f"invalid primary_model {primary!r}: must be a pay-per-token system.ai.* model")
+    if embedding_re.search(primary.removeprefix("system.ai.")):
+        raise ValueError(f"invalid primary_model {primary!r}: embedding/rerank models are not supported by coding harnesses")
+
+    fallback = raw.get("fallback_model")
+    if fallback is not None and fallback != "":
+        if not isinstance(fallback, str) or not re.fullmatch(r"^system\.ai\.[a-zA-Z0-9._-]+$", fallback):
+            raise ValueError(f"invalid fallback_model {fallback!r}: must be a pay-per-token system.ai.* model")
+        if embedding_re.search(fallback.removeprefix("system.ai.")):
+            raise ValueError(f"invalid fallback_model {fallback!r}: embedding/rerank models are not supported by coding harnesses")
+        ack = raw.get("acknowledged_fallback_compatibility")
+        if type(ack) is not bool or ack is not True:
+            raise ValueError(
+                "edits_json.acknowledged_fallback_compatibility must be boolean true when fallback_model is set (Rule #204)"
+            )
+    else:
+        fallback = None
+
+    comment = ""
+    if "comment" in raw and raw["comment"] is not None:
+        comment = _sanitize_audit_text(raw["comment"], "comment")
+
+    model_label = ""
+    if "model_label" in raw and raw["model_label"] is not None:
+        model_label = _sanitize_audit_text(raw["model_label"], "model_label", max_len=128, required=True)
+
+    def _bool_opt(key: str, default: bool) -> bool:
+        if key not in raw or raw[key] is None:
+            return default
+        val = raw[key]
+        if type(val) is not bool:
+            raise ValueError(f"edits_json.{key} must be a boolean")
+        return val
+
+    add_to_extra = _bool_opt("add_to_extra_model_services", True)
+    add_to_claude = _bool_opt("add_to_claude_models", False)
+    add_to_codex = _bool_opt("add_to_codex_models", False)
+
+    pilot_principals: list[str] = []
+    if "pilot_principals" in raw and raw["pilot_principals"] is not None:
+        pp_raw = raw["pilot_principals"]
+        if not isinstance(pp_raw, list):
+            raise ValueError("edits_json.pilot_principals must be a list of strings")
+        for idx, item in enumerate(pp_raw):
+            _check_non_blank_str(item, f"edits_json.pilot_principals[{idx}]")
+            if item not in pilot_principals:
+                pilot_principals.append(item)
+
+    if not add_to_extra and (add_to_claude or add_to_codex):
+        raise ValueError(
+            "add_to_claude_models / add_to_codex_models requires add_to_extra_model_services=true "
+            "so developers receive EXECUTE grants (listed and granted)"
+        )
+
+    if pilot_principals:
+        if add_to_claude or add_to_codex:
+            raise ValueError(
+                "pilot_principals cannot be combined with add_to_claude_models or add_to_codex_models "
+                "(Terraform refuses piloted services in coding-agent-config.json; pilot users select them by name)"
+            )
+        if not add_to_extra:
+            raise ValueError(
+                "pilot_principals requires add_to_extra_model_services=true so Terraform creates the service grants"
+            )
+
+    return {
+        "service_name": svc,
+        "primary_model": primary,
+        "fallback_model": fallback,
+        "comment": comment,
+        "add_to_extra_model_services": add_to_extra,
+        "add_to_claude_models": add_to_claude,
+        "add_to_codex_models": add_to_codex,
+        "model_label": model_label,
+        "pilot_principals": pilot_principals,
+    }
+
+
+def _run_add_model_service(
+    *,
+    installed: Path,
+    release: Path,
+    out: Path,
+    env: str,
+    change_id: str,
+    base_release: str,
+    installed_digest: str,
+    note: str,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    import yaml
+
+    from cap_harbor import plain_yaml
+
+    rel_changes = _load_verified_changes_module(release)
+    rel_overlay = _load_verified_overlay_module(release)
+    release_paths = rel_changes.release_paths_of(release)
+    defined_services = _load_anchored_model_services(release, env, installed_dir=installed)
+    listing = (installed / "INPUTS").read_bytes() if (installed / "INPUTS").is_file() else None
+
+    svc_name = payload["service_name"]
+    if svc_name in defined_services or svc_name in rel_overlay.BASE_SERVICES:
+        raise ValueError(f"service {svc_name!r} already exists in release model_services (new services only)")
+
+    with tempfile.TemporaryDirectory(prefix="cap-add-model-service-") as tmp:
+        edited = Path(tmp) / "edited"
+        _copy_no_symlinks(installed, edited, skip_root_names={"INPUTS"})
+
+        kit_path = edited / "config" / env / "kit.yaml"
+        cfg_path = edited / "config" / env / "coding-agent-config.json"
+        if not kit_path.is_file():
+            raise ValueError(f"installed inputs missing config/{env}/kit.yaml")
+        if not cfg_path.is_file():
+            raise ValueError(f"installed inputs missing config/{env}/coding-agent-config.json")
+
+        overlay_rel = f"bundles/core/resources/model_services_{env}.yml"
+        overlay_path = edited / overlay_rel
+        existing_services: dict[str, dict[str, Any]] = {}
+        if overlay_path.is_file():
+            from cap_harbor import plain_yaml
+
+            raw_overlay = overlay_path.read_text(encoding="utf-8")
+            if plain_probs := rel_changes.check_plain_yaml(raw_overlay):
+                raise ValueError(f"{overlay_rel}: " + "; ".join(plain_probs))
+            if py_probs := plain_yaml.problems(raw_overlay):
+                raise ValueError(f"{overlay_rel}: " + "; ".join(py_probs))
+            existing_doc = yaml.safe_load(raw_overlay)
+            if overlay_probs := rel_overlay.check_overlay(existing_doc, env):
+                raise ValueError(f"{overlay_rel}: " + "; ".join(overlay_probs))
+            svc_map = (((existing_doc.get("targets") or {}).get("kit") or {}).get("resources") or {}).get("model_services") or {}
+            for existing_key, primary, fallback in rel_overlay.summarize_overlay(existing_doc):
+                existing_comment = ""
+                existing_lifecycle = None
+                if isinstance(svc_map.get(existing_key), dict):
+                    if isinstance(svc_map[existing_key].get("comment"), str):
+                        existing_comment = svc_map[existing_key]["comment"]
+                    if isinstance(svc_map[existing_key].get("lifecycle"), dict):
+                        existing_lifecycle = svc_map[existing_key]["lifecycle"]
+                spec_entry: dict[str, Any] = {
+                    "primary_model": primary,
+                    "fallback_model": fallback,
+                    "comment": existing_comment,
+                }
+                if existing_lifecycle:
+                    spec_entry["lifecycle"] = existing_lifecycle
+                existing_services[existing_key] = spec_entry
+            if svc_name in existing_services:
+                raise ValueError(f"service {svc_name!r} already exists in {overlay_rel}")
+
+        existing_services[svc_name] = {
+            "primary_model": payload["primary_model"],
+            "fallback_model": payload["fallback_model"],
+            "comment": payload["comment"],
+        }
+        rendered_overlay = rel_overlay.render_model_services_overlay(env, existing_services)
+        overlay_path.parent.mkdir(parents=True, exist_ok=True)
+        overlay_path.write_text(rendered_overlay, encoding="utf-8")
+
+        old_kit_raw, old_kit = _read_plain_kit_yaml(kit_path, rel_changes)
+        catalog = old_kit.get("catalog")
+        if not isinstance(catalog, str) or not catalog.strip():
+            raise ValueError("installed kit.yaml is missing a valid catalog")
+
+        new_kit = copy.deepcopy(old_kit)
+        if payload["add_to_extra_model_services"]:
+            tf_section = new_kit.setdefault("terraform", {})
+            if not isinstance(tf_section, dict):
+                raise ValueError("kit.yaml terraform must be a mapping")
+            extra_list = tf_section.get("extra_model_services")
+            if extra_list is None:
+                extra_list = []
+            if not isinstance(extra_list, list):
+                raise ValueError("kit.yaml terraform.extra_model_services must be a list")
+            if svc_name not in extra_list:
+                extra_list.append(svc_name)
+            tf_section["extra_model_services"] = extra_list
+
+        if payload["pilot_principals"]:
+            tf_section = new_kit.setdefault("terraform", {})
+            if not isinstance(tf_section, dict):
+                raise ValueError("kit.yaml terraform must be a mapping")
+            pilot_map = tf_section.get("pilot_model_service_users")
+            if pilot_map is None:
+                pilot_map = {}
+            if not isinstance(pilot_map, dict):
+                raise ValueError("kit.yaml terraform.pilot_model_service_users must be a mapping")
+            pilot_map[svc_name] = list(payload["pilot_principals"])
+            tf_section["pilot_model_service_users"] = pilot_map
+
+        if payload["model_label"]:
+            labels_section = new_kit.get("model_labels")
+            if labels_section is None:
+                labels_section = {}
+            if not isinstance(labels_section, dict):
+                raise ValueError("kit.yaml model_labels must be a mapping")
+            labels_section[svc_name] = payload["model_label"]
+            new_kit["model_labels"] = labels_section
+
+        if not _strict_equal(old_kit, new_kit):
+            kit_path.write_text(dump_plain_yaml(new_kit), encoding="utf-8")
+
+        if payload["add_to_claude_models"] or payload["add_to_codex_models"]:
+            old_cfg_text = cfg_path.read_text(encoding="utf-8")
+            old_cfg = _json_loads_strict(old_cfg_text, f"config/{env}/coding-agent-config.json")
+            if not isinstance(old_cfg, dict):
+                raise ValueError(f"config/{env}/coding-agent-config.json must be a JSON object")
+            if bad_top := sorted(set(old_cfg.keys()) - CODING_AGENT_UPDATE_MASK_KEYS):
+                raise ValueError(
+                    f"coding-agent-config.json contains keys outside update_mask ({sorted(CODING_AGENT_UPDATE_MASK_KEYS)}): "
+                    f"{', '.join(bad_top)}"
+                )
+            new_cfg = copy.deepcopy(old_cfg)
+            enabled_agents = new_cfg.get("enabled_agents")
+            if not isinstance(enabled_agents, list) or not enabled_agents:
+                raise ValueError("coding-agent-config.json enabled_agents must be a non-empty list")
+
+            targets_to_add: list[str] = []
+            if payload["add_to_claude_models"]:
+                targets_to_add.append("CODING_AGENT_CLAUDE_CODE")
+            if payload["add_to_codex_models"]:
+                targets_to_add.append("CODING_AGENT_CODEX")
+
+            fq_service = f"{catalog}.cap_gateway.{svc_name}"
+            for target_agent in targets_to_add:
+                matches = [
+                    idx for idx, entry in enumerate(enabled_agents)
+                    if isinstance(entry, dict) and entry.get("agent") == target_agent
+                ]
+                if len(matches) != 1:
+                    raise ValueError(
+                        f"expected exactly 1 enabled_agents entry for {target_agent!r} in coding-agent-config.json, found {len(matches)}"
+                    )
+                agent_entry = enabled_agents[matches[0]]
+                agent_config = agent_entry.setdefault("config", {})
+                if not isinstance(agent_config, dict):
+                    raise ValueError(f"{target_agent}.config must be a JSON object")
+                models_section = agent_config.setdefault("models", {})
+                if not isinstance(models_section, dict):
+                    raise ValueError(f"{target_agent}.config.models must be a JSON object")
+                svc_list = models_section.setdefault("model_services", [])
+                if not isinstance(svc_list, list):
+                    raise ValueError(f"{target_agent}.config.models.model_services must be a JSON array")
+                if fq_service not in svc_list:
+                    svc_list.append(fq_service)
+
+            if not _strict_equal(old_cfg, new_cfg):
+                cfg_path.write_text(_dump_json_preserving_format(new_cfg, old_cfg_text), encoding="utf-8")
+
+        # Readback tripwire on kit.yaml and full check_inputs
+        _, edited_kit = _read_plain_kit_yaml(kit_path, rel_changes)
+        new_tree = rel_changes.read_tree(edited, env, listing)
+        evals_cfg = (edited_kit.get("bundles") or {}).get("evals") if isinstance(edited_kit.get("bundles"), dict) else None
+        eval_suite = (evals_cfg or {}).get("eval_suite") if isinstance(evals_cfg, dict) else None
+        problems = rel_changes.check_kit_yaml(old_kit, edited_kit)
+        problems += rel_changes.check_inputs(new_tree, env, release_paths, yaml.safe_load, eval_suite=eval_suite)
+        if problems:
+            raise ValueError("; ".join(problems))
+
+        _check_tree_no_symlinks_and_bounds(edited, "edited_tree")
+
+        summary = _invoke_changes_draft(
+            release=release,
+            installed=installed,
+            edited=edited,
+            out=out,
+            env=env,
+            change_id=change_id,
+            base_release=base_release,
+            installed_digest=installed_digest,
+            note=note,
+        )
+        warnings: list[str] = []
+        if not payload["pilot_principals"] and payload["add_to_extra_model_services"]:
+            warnings.append("Every developer gets this model.")
+        if payload["fallback_model"]:
+            warnings.append(rel_overlay.RULE_204_FALLBACK_WARNING)
+        warnings.append(rel_overlay.GAP_71_INSTALLER_NOTICE)
+        summary["warnings"] = warnings
+        return summary
+
+
 def draft_change(
     *,
     action: str,
@@ -4449,6 +4907,11 @@ def draft_change(
             "installed_digest is required for rollback_part: "
             "run bootstrap/upgrade before rolling back inputs"
         )
+    if action == "add_model_service" and not installed_digest:
+        raise ValueError(
+            "installed_digest is required for add_model_service: "
+            "run bootstrap/upgrade before editing inputs"
+        )
 
     # Validate action-specific parameters before touching any volume/release on disk.
     checked_margin = 0.10
@@ -4490,6 +4953,9 @@ def draft_change(
     elif action == "edit_inputs":
         clean_by = _sanitize_audit_text(by, "by")
         parsed_ops = _parse_edit_inputs_payload(edits_json)
+    elif action == "add_model_service":
+        clean_by = _sanitize_audit_text(by, "by")
+        parsed_harness_payload = _parse_add_model_service_payload(edits_json, env)
     elif action == "set_harness_models":
         clean_by = _sanitize_audit_text(by, "by")
         parsed_harness_payload = _parse_set_harness_models_payload(edits_json)
@@ -4623,6 +5089,18 @@ def draft_change(
                 note=_format_change_note(clean_note, clean_by),
                 ops=parsed_ops,
             )
+        elif action == "add_model_service":
+            summary = _run_add_model_service(
+                installed=installed_dir,
+                release=release_dir,
+                out=out_dir,
+                env=env,
+                change_id=change_id,
+                base_release=base_release,
+                installed_digest=installed_digest,
+                note=_format_change_note(clean_note, clean_by),
+                payload=parsed_harness_payload,
+            )
         elif action == "set_harness_models":
             summary = _run_set_harness_models(
                 installed=installed_dir,
@@ -4723,6 +5201,7 @@ def draft_change(
         "tree": summary["tree"],
         "files": summary["files"],
         "change_url": f"/change-sets/{summary['id']}",
+        **({"warnings": summary["warnings"]} if summary.get("warnings") else {}),
     }
     if summary.get("warnings"):
         result["warnings"] = summary["warnings"]

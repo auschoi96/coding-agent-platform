@@ -127,7 +127,9 @@ function defaultChangeId(kind: QuickEditKind): string {
                     ? 'offer-sysai'
                     : kind === 'set_enabled_skills'
                       ? 'enabled-skills'
-                      : 'harness-models';
+                      : kind === 'add_model_service'
+                        ? 'add-model'
+                        : 'harness-models';
   const now = new Date();
   const pad = (n: number) => String(n).padStart(2, '0');
   const stamp = `${now.getUTCFullYear()}${pad(now.getUTCMonth() + 1)}${pad(now.getUTCDate())}-${pad(now.getUTCHours())}${pad(now.getUTCMinutes())}${pad(now.getUTCSeconds())}`;
@@ -225,6 +227,16 @@ export function QuickEditDraftDialog({
   const [formRiskAck, setFormRiskAck] = useState(false);
   const [confirmRiskAck, setConfirmRiskAck] = useState(false);
   const [enabledSkillsText, setEnabledSkillsText] = useState((initial?.enabledSkills ?? []).join('\n'));
+  const [serviceName, setServiceName] = useState('');
+  const [primaryModel, setPrimaryModel] = useState('');
+  const [fallbackModel, setFallbackModel] = useState('');
+  const [acknowledgedFallbackCompatibility, setAcknowledgedFallbackCompatibility] = useState(false);
+  const [modelComment, setModelComment] = useState('');
+  const [modelLabel, setModelLabel] = useState('');
+  const [pilotPrincipalsText, setPilotPrincipalsText] = useState('');
+  const [addToExtraModelServices, setAddToExtraModelServices] = useState(true);
+  const [addToClaudeModels, setAddToClaudeModels] = useState(false);
+  const [addToCodexModels, setAddToCodexModels] = useState(false);
 
   const [context, setContext] = useState<QuickEditContext | null>(null);
   const [contextLoading, setContextLoading] = useState(false);
@@ -260,6 +272,16 @@ export function QuickEditDraftDialog({
     setManualRemoveText('');
     setAgent(initial.agent ?? '');
     setModelServicesText((initial.modelServices ?? []).join('\n'));
+    setServiceName('');
+    setPrimaryModel('');
+    setFallbackModel('');
+    setAcknowledgedFallbackCompatibility(false);
+    setModelComment('');
+    setModelLabel('');
+    setPilotPrincipalsText('');
+    setAddToExtraModelServices(true);
+    setAddToClaudeModels(false);
+    setAddToCodexModels(false);
     setDefaultModelsText(
       initial.defaultModels
         ? Object.entries(initial.defaultModels)
@@ -394,6 +416,16 @@ export function QuickEditDraftDialog({
         systemAiModel,
         acknowledgedRisks: formRiskAck,
         enabledSkillsText,
+        serviceName,
+        primaryModel,
+        fallbackModel,
+        acknowledgedFallbackCompatibility,
+        comment: modelComment,
+        modelLabel,
+        pilotPrincipalsText,
+        addToExtraModelServices,
+        addToClaudeModels,
+        addToCodexModels,
       });
 
       const res = await fetch('/api/cc/draft/quick-preview', {
@@ -581,6 +613,24 @@ export function QuickEditDraftDialog({
                 </AlertDescription>
               </Alert>
             )}
+
+            {proposal.warnings &&
+              proposal.warnings.map((w) => {
+                const isEveryDev = w.includes('Every developer gets this model.');
+                return (
+                  <Alert
+                    key={w}
+                    variant={isEveryDev ? 'destructive' : 'default'}
+                    className={isEveryDev ? 'py-2' : 'border-warning/50 bg-warning/10 py-2'}
+                  >
+                    <AlertTriangle className={isEveryDev ? 'size-4' : 'size-4 text-warning-foreground'} />
+                    <AlertTitle className="text-xs font-semibold">
+                      {isEveryDev ? 'Org-wide access' : 'Notice'}
+                    </AlertTitle>
+                    <AlertDescription className="text-[11px]">{w}</AlertDescription>
+                  </Alert>
+                );
+              })}
 
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/70 bg-muted/25 px-3 py-2">
               <span className="text-foreground font-medium">
@@ -1007,6 +1057,134 @@ export function QuickEditDraftDialog({
                       <code className="font-mono">[mcp_servers.{mcpFqn.trim().replace(/\./g, '-')}.identity]</code>
                     </p>
                   )}
+                </div>
+              </div>
+            )}
+
+            {kind === 'add_model_service' && (
+              <div className="space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="space-y-1.5">
+                    <Label htmlFor="quick-new-service-name">Service name</Label>
+                    <Input
+                      id="quick-new-service-name"
+                      value={serviceName}
+                      onChange={(e) => setServiceName(e.target.value)}
+                      placeholder="coding_opus"
+                      className="font-mono text-xs"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="quick-new-model-label">Picker label (optional)</Label>
+                    <Input
+                      id="quick-new-model-label"
+                      value={modelLabel}
+                      onChange={(e) => setModelLabel(e.target.value)}
+                      placeholder="Opus 5.5"
+                      className="text-xs"
+                    />
+                  </div>
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="quick-primary-model">Primary model (system.ai.*)</Label>
+                  <Input
+                    id="quick-primary-model"
+                    value={primaryModel}
+                    onChange={(e) => setPrimaryModel(e.target.value)}
+                    placeholder="system.ai.databricks-claude-opus-5-5"
+                    className="font-mono text-xs"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="quick-fallback-model">Fallback model (optional, system.ai.*)</Label>
+                  <Input
+                    id="quick-fallback-model"
+                    value={fallbackModel}
+                    onChange={(e) => setFallbackModel(e.target.value)}
+                    placeholder="system.ai.databricks-claude-sonnet-5-5"
+                    className="font-mono text-xs"
+                  />
+                </div>
+                {fallbackModel.trim() !== '' && (
+                  <label className="flex items-start gap-2 rounded border border-warning/50 bg-warning/10 p-2 text-[11px]">
+                    <input
+                      id="quick-ack-fallback"
+                      type="checkbox"
+                      checked={acknowledgedFallbackCompatibility}
+                      onChange={(e) => setAcknowledgedFallbackCompatibility(e.target.checked)}
+                      className="mt-0.5"
+                    />
+                    <span>
+                      I acknowledge Rule #204: primary and fallback accept the same client parameters (including
+                      adaptive thinking).
+                    </span>
+                  </label>
+                )}
+                <div className="space-y-1.5">
+                  <Label htmlFor="quick-pilot-principals">
+                    Pilot principals (optional, comma or newline separated)
+                  </Label>
+                  <Textarea
+                    id="quick-pilot-principals"
+                    rows={2}
+                    value={pilotPrincipalsText}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setPilotPrincipalsText(val);
+                      if (val.trim()) {
+                        setAddToClaudeModels(false);
+                        setAddToCodexModels(false);
+                      }
+                    }}
+                    placeholder="austin@example.com"
+                    className="font-mono text-xs"
+                  />
+                </div>
+                {!pilotPrincipalsText.trim() && addToExtraModelServices && (
+                  <Alert variant="destructive" className="py-2">
+                    <AlertTriangle className="size-4" />
+                    <AlertTitle className="text-xs font-semibold">Org-wide access</AlertTitle>
+                    <AlertDescription className="text-[11px]">Every developer gets this model.</AlertDescription>
+                  </Alert>
+                )}
+                <div className="space-y-1.5">
+                  <Label htmlFor="quick-model-comment">Comment (optional)</Label>
+                  <Input
+                    id="quick-model-comment"
+                    value={modelComment}
+                    onChange={(e) => setModelComment(e.target.value)}
+                    placeholder="Opt-in Opus 5.5 service"
+                    className="text-xs"
+                  />
+                </div>
+                <div className="flex flex-wrap gap-4 text-xs">
+                  <label className="flex items-center gap-1.5">
+                    <input
+                      type="checkbox"
+                      checked={addToExtraModelServices}
+                      disabled={pilotPrincipalsText.trim() !== ''}
+                      onChange={(e) => setAddToExtraModelServices(e.target.checked)}
+                    />
+                    <span>Add to extra_model_services</span>
+                  </label>
+                  <label className="flex items-center gap-1.5">
+                    <input
+                      type="checkbox"
+                      checked={pilotPrincipalsText.trim() !== '' ? false : addToClaudeModels}
+                      disabled={pilotPrincipalsText.trim() !== ''}
+                      onChange={(e) => setAddToClaudeModels(e.target.checked)}
+                    />
+                    <span>Add to Claude Code</span>
+                  </label>
+                  <label className="flex items-center gap-1.5">
+                    <input
+                      type="checkbox"
+                      checked={pilotPrincipalsText.trim() !== '' ? false : addToCodexModels}
+                      disabled={pilotPrincipalsText.trim() !== ''}
+                      onChange={(e) => setAddToCodexModels(e.target.checked)}
+                    />
+                    <span>Add to Codex</span>
+                  </label>
                 </div>
               </div>
             )}

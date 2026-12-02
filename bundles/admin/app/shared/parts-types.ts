@@ -21,7 +21,7 @@ export type RollbackPartKind = (typeof ROLLBACK_PART_KINDS)[number];
 export const UPGRADE_NOT_FINISHED_NOTE = 'Not available until the upgrade finishes';
 
 export const RULE_204_FALLBACK_WARNING =
-  'The fallback must accept every client parameter the primary gets (e.g. adaptive thinking on system.ai.claude-*).';
+  'Every fallback must accept every client parameter the primary gets, including adaptive thinking — verify on system.ai before relying on it.';
 
 export const MODEL_SERVICE_ROLLBACK_ROUTING_NOTE =
   "Routing (primary/fallback) isn't rolled back; to change it, edit the service.";
@@ -113,6 +113,10 @@ export function escapeVisibleUnicode(input: string): { escaped: string; hasInvis
 
 export const NEW_MODEL_SERVICE_NAME_RE = /^[a-z][a-z0-9_]{1,62}$/;
 export const SYSTEM_AI_MODEL_FQN_RE = /^system\.ai\.[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+export const EMBEDDING_MODEL_NAME_RE = /(?:^|[._-])(?:bge|gte|embed|embedding|embeddings|rerank|reranker)(?:[._-]|$)/i;
+export const ALL_DEVELOPERS_MODEL_WARNING = 'Every developer gets this model.';
+export const GAP_71_INSTALLER_NOTICE =
+  'Developers will need to re-run the installer with sudo to pick up the updated routing file.';
 export const KIT_BASE_AND_ADMIN_SERVICES: ReadonlySet<string> = new Set([
   'coding_default',
   'coding_fast',
@@ -127,6 +131,7 @@ export interface AddModelServiceFormInput {
   acknowledgedFallbackCompatibility?: boolean;
   comment?: string;
   modelLabel?: string;
+  pilotPrincipals?: string[];
   addToExtraModelServices?: boolean;
   addToClaudeModels?: boolean;
   addToCodexModels?: boolean;
@@ -136,11 +141,13 @@ export interface CanonicalAddModelServicePayload {
   service_name: string;
   primary_model: string;
   fallback_model?: string;
+  acknowledged_fallback_compatibility?: boolean;
   comment?: string;
   add_to_extra_model_services: boolean;
   add_to_claude_models: boolean;
   add_to_codex_models: boolean;
   model_label?: string;
+  pilot_principals?: string[];
 }
 
 function hasControlCharacters(value: string): boolean {
@@ -172,6 +179,13 @@ export function normalizeAddModelServiceInput(raw: RawAddModelServiceInput): Add
     r.acknowledgedFallbackCompatibility !== undefined
       ? r.acknowledgedFallbackCompatibility
       : r.acknowledged_fallback_compatibility;
+  const rawPilot = r.pilotPrincipals !== undefined ? r.pilotPrincipals : r.pilot_principals;
+  const pilotPrincipals = Array.isArray(rawPilot)
+    ? rawPilot
+        .filter((p): p is string => typeof p === 'string')
+        .map((p) => p.trim())
+        .filter(Boolean)
+    : undefined;
   return {
     serviceName: pickStr('serviceName', 'service_name'),
     primaryModel: pickStr('primaryModel', 'primary_model'),
@@ -179,6 +193,7 @@ export function normalizeAddModelServiceInput(raw: RawAddModelServiceInput): Add
     ...(typeof rawAck === 'boolean' ? { acknowledgedFallbackCompatibility: rawAck } : {}),
     comment: pickStr('comment', 'comment') || undefined,
     modelLabel: pickStr('modelLabel', 'model_label') || undefined,
+    ...(pilotPrincipals && pilotPrincipals.length > 0 ? { pilotPrincipals } : {}),
     addToExtraModelServices: pickBool('addToExtraModelServices', 'add_to_extra_model_services', true),
     addToClaudeModels: pickBool('addToClaudeModels', 'add_to_claude_models', true),
     addToCodexModels: pickBool('addToCodexModels', 'add_to_codex_models', false),
@@ -261,12 +276,18 @@ export function validateNewModelServiceInput(
   const payload: CanonicalAddModelServicePayload = {
     service_name: serviceName,
     primary_model: primaryModel,
-    ...(fallbackRaw ? { fallback_model: fallbackRaw } : {}),
+    ...(fallbackRaw
+      ? {
+          fallback_model: fallbackRaw,
+          ...(input.acknowledgedFallbackCompatibility === true ? { acknowledged_fallback_compatibility: true } : {}),
+        }
+      : {}),
     ...(comment ? { comment } : {}),
     add_to_extra_model_services: addExtra,
     add_to_claude_models: addClaude,
     add_to_codex_models: addCodex,
     ...(modelLabel ? { model_label: modelLabel } : {}),
+    ...(input.pilotPrincipals && input.pilotPrincipals.length > 0 ? { pilot_principals: input.pilotPrincipals } : {}),
   };
 
   return { ok: true, payload };
@@ -370,10 +391,13 @@ export function buildAddModelServiceOperations(opts: {
   }
 
   const warnings: string[] = [];
+  if ((!payload.pilot_principals || payload.pilot_principals.length === 0) && payload.add_to_extra_model_services) {
+    warnings.push(ALL_DEVELOPERS_MODEL_WARNING);
+  }
   if (payload.fallback_model) {
     warnings.push(RULE_204_FALLBACK_WARNING);
   }
-  warnings.push(DEFAULT_MODEL_RATE_LIMITS_NOTE);
+  warnings.push(GAP_71_INSTALLER_NOTICE);
 
   return {
     payload,

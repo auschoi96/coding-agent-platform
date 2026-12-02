@@ -235,6 +235,7 @@ def _validate_model_ref(
     catalog: str,
     granted_services: set[str],
     defined_services: set[str],
+    pilot_services: set[str] = frozenset(),
     errors: list[str],
 ) -> None:
     if not isinstance(model, str) or not model.strip():
@@ -266,6 +267,12 @@ def _validate_model_ref(
             return
         if short not in defined_services:
             errors.append(f"{env}: {where}: {model!r} isn't a model service bundles/core creates for target {env}")
+            return
+        if short in pilot_services:
+            errors.append(
+                f"{env}: {where}: {model!r} is in terraform.pilot_model_service_users and cannot be listed in "
+                "coding-agent-config.json (every non-pilot developer would get 403; pilot users select it by name)"
+            )
             return
         if short not in granted_services:
             errors.append(
@@ -333,6 +340,7 @@ def validate_coding_agent_config(
     catalog: str,
     extra_model_services: Iterable[str],
     defined_model_services: Iterable[str],
+    pilot_model_services: Iterable[str] = (),
     codex_requirements_text: str | None = None,
     available_skills: Iterable[tuple[str, int] | str] | None = None,
     kill_switch_services: Iterable[str] | None = None,
@@ -351,6 +359,7 @@ def validate_coding_agent_config(
 
     extra_set = {str(s) for s in extra_model_services}
     defined_set = {str(s) for s in defined_model_services}
+    pilot_set = {str(s) for s in pilot_model_services}
     granted_services = set(KIT_DEFAULT_MODEL_SERVICES) | extra_set
 
     # Check admin-only services (e.g. cap_assistant) are still created by bundles/core for this target.
@@ -431,6 +440,7 @@ def validate_coding_agent_config(
                                 catalog=catalog,
                                 granted_services=granted_services,
                                 defined_services=defined_set,
+                                pilot_services=pilot_set,
                                 errors=errors,
                             )
                             if isinstance(m, str):
@@ -460,6 +470,7 @@ def validate_coding_agent_config(
                             catalog=catalog,
                             granted_services=granted_services,
                             defined_services=defined_set,
+                            pilot_services=pilot_set,
                             errors=errors,
                         )
                         if static_models_set is not None and isinstance(v, str) and v not in static_models_set:
@@ -720,6 +731,7 @@ def validate_coding_agent_config(
                         catalog=catalog,
                         granted_services=granted_services,
                         defined_services=defined_set,
+                        pilot_services=pilot_set,
                         errors=errors,
                     )
                     if (
@@ -871,6 +883,8 @@ def validate_repo_env(repo: Path, env: str, *, warnings: list[str] | None = None
     catalog = str(kit_doc.get("catalog") or "")
     tf_section = kit_doc.get("terraform") if isinstance(kit_doc.get("terraform"), dict) else {}
     extra = [str(s) for s in (tf_section.get("extra_model_services") or [])]
+    pilot_raw = tf_section.get("pilot_model_service_users")
+    pilot_services = [str(k) for k in pilot_raw.keys()] if isinstance(pilot_raw, dict) else []
 
     defined = _collect_defined_model_services(repo, env)
 
@@ -894,6 +908,7 @@ def validate_repo_env(repo: Path, env: str, *, warnings: list[str] | None = None
         catalog=catalog,
         extra_model_services=extra,
         defined_model_services=defined,
+        pilot_model_services=pilot_services,
         codex_requirements_text=codex_req,
         available_skills=avail_skills,
         kill_switch_services=kill_switch_services,
