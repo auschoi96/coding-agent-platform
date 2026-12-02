@@ -1,4 +1,4 @@
-// Display helpers. SQL numbers can arrive as strings, so every numeric helper goes through Number().
+import type { DriftCheckSchedule } from '../../../shared/change-types';
 
 export type Tone = 'good' | 'bad' | 'warn' | 'neutral';
 
@@ -408,15 +408,237 @@ export function conclusionTone(conclusion: string | null | undefined): Tone {
 }
 
 // pull_request rows only planned (on GitHub's test merge commit); pushes to main and manual runs deployed what their plan showed. A
-// manual run deploys whatever branch it ran on.
-export function ciEventLabel(event: string | null | undefined, ref?: string | null): string {
+// manual run deploys whatever branch it ran on. cap-deploy-plan rows are drift-check plans only (never deploys).
+export function ciEventLabel(event: string | null | undefined, ref?: string | null, workflow?: string | null): string {
+  if (event === 'schedule') return 'nightly check (plan only)';
   if (event === 'pull_request') return 'PR plan: would change';
   if (event === 'push') return 'deployed (merge to main)';
   if (event === 'workflow_dispatch') {
+    if (workflow === 'cap-deploy-plan') return 'check run by an admin (plan only)';
     const branch = ref?.replace(/^refs\/heads\//, '');
     return branch && branch !== 'main' ? `deployed (manual run of ${branch})` : 'deployed (manual run)';
   }
   return event ?? '—';
+}
+
+export interface DriftCheckStageRow {
+  stage: string;
+  conclusion: string | null;
+  plan_add: number | string | null;
+  plan_change: number | string | null;
+  plan_delete: number | string | null;
+  event: string | null;
+  ref: string | null;
+  url: string | null;
+  run_id: string | null;
+  recorded_at: string;
+}
+
+export interface DriftCheckSummary {
+  tone: Tone;
+  headline: string;
+  failedStages: Array<{ stage: string; url: string | null }>;
+}
+
+const DRIFT_STALE_HOURS = 26;
+
+function formatScheduleWindow(schedule: DriftCheckSchedule): string {
+  if (
+    (!schedule.cron || schedule.cron === '0 30 3 * * ?') &&
+    (!schedule.timezone || schedule.timezone.toUpperCase() === 'UTC')
+  ) {
+    return 'daily at 03:30 UTC';
+  }
+  return [schedule.cron, schedule.timezone].filter(Boolean).join(' ') || 'daily at 03:30 UTC';
+}
+
+// Summarizes the nightly drift-check Job schedule + latest cap-deploy-plan rows into the design-note states.
+export function summarizeDriftCheck(
+  schedule: DriftCheckSchedule | null | undefined,
+  rows: readonly DriftCheckStageRow[] | null | undefined,
+  now: number = Date.now(),
+  target?: string | null
+): DriftCheckSummary | null {
+  const stageRows = rows ?? [];
+  if (schedule?.state === 'not_set_up') {
+    return {
+      tone: 'neutral',
+      headline: 'Nightly check: not set up (upgrade the install)',
+      failedStages: [],
+    };
+  }
+  if (schedule?.state === 'unknown') {
+    return {
+      tone: 'warn',
+      headline: `Nightly check: schedule unavailable${schedule.error ? ` (${schedule.error})` : ''}`,
+      failedStages: [],
+    };
+  }
+
+  const failedStages = stageRows
+    .filter((r) => conclusionTone(r.conclusion) === 'bad')
+    .map((r) => ({ stage: escapeInvisibleUnicode(r.stage), url: r.url }));
+
+  let latestIso: string | null = null;
+  let latestMs = -Infinity;
+  let latestRow: DriftCheckStageRow | null = null;
+  for (const r of stageRows) {
+    const t = new Date(r.recorded_at).getTime();
+    if (Number.isFinite(t) && t > latestMs) {
+      latestMs = t;
+      latestIso = r.recorded_at;
+      latestRow = r;
+    } else if (!latestRow) {
+      latestIso = r.recorded_at;
+      latestRow = r;
+    }
+  }
+
+  const age = latestIso ? ago(latestIso, now) : 'never';
+  const triggerLabel = latestRow ? ciEventLabel(latestRow.event, latestRow.ref, 'cap-deploy-plan') : '';
+
+  if (schedule?.state === 'paused') {
+    if (stageRows.length === 0) {
+      return {
+        tone: 'neutral',
+        headline: 'Nightly check: off (paused). No plan recorded yet.',
+        failedStages: [],
+      };
+    }
+    const base = `Nightly check: off (paused); last plan recorded ${age} (${triggerLabel})`;
+    if (failedStages.length > 0) {
+      return {
+        tone: 'bad',
+        headline: `${base}; the check couldn't plan ${failedStages.map((f) => f.stage).join(', ')}; open its run`,
+        failedStages,
+      };
+    }
+    const hasDrift = stageRows.some(
+      (r) => (n(r.plan_add) ?? 0) + (n(r.plan_change) ?? 0) + (n(r.plan_delete) ?? 0) > 0
+    );
+    return {
+      tone: hasDrift ? 'warn' : 'neutral',
+      headline: base,
+      failedStages: [],
+    };
+  }
+
+  let totalAdd = 0;
+  let totalChange = 0;
+  let totalDelete = 0;
+  let unknownCounts = false;
+  const driftStages: string[] = [];
+
+  for (const r of stageRows) {
+    const a = n(r.plan_add);
+    const c = n(r.plan_change);
+    const d = n(r.plan_delete);
+    if (a === null || c === null || d === null) {
+      unknownCounts = true;
+      continue;
+    }
+    totalAdd += a;
+    totalChange += c;
+    totalDelete += d;
+    if (a + c + d > 0) {
+      driftStages.push(escapeInvisibleUnicode(r.stage));
+    }
+  }
+
+  if (!schedule || schedule.state === 'no_job' || schedule.state === 'not_kit_job') {
+    const cleanTarget = target?.trim();
+    const jobName = cleanTarget ? `cap-deploy-${escapeInvisibleUnicode(cleanTarget)}` : 'cap-deploy-<env>';
+    const prefix =
+      schedule?.state === 'no_job'
+        ? `Nightly check: unknown (${jobName} not found)`
+        : schedule?.state === 'not_kit_job'
+          ? `Nightly check: unknown (a Job named ${jobName} exists but isn't the kit's (no cap_kit tag))`
+          : 'Nightly check: unknown';
+    if (stageRows.length === 0) {
+      return {
+        tone: 'warn',
+        headline: prefix,
+        failedStages: [],
+      };
+    }
+    if (failedStages.length > 0) {
+      return {
+        tone: 'bad',
+        headline: `${prefix}; last plan recorded ${age}; the check couldn't plan ${failedStages.map((f) => f.stage).join(', ')}; open its run`,
+        failedStages,
+      };
+    }
+    if (unknownCounts) {
+      return {
+        tone: 'warn',
+        headline: `${prefix}; last plan recorded ${age}: plan counts unknown`,
+        failedStages: [],
+      };
+    }
+    if (totalAdd + totalChange + totalDelete === 0) {
+      return {
+        tone: 'warn',
+        headline: `${prefix}; last plan recorded ${age} (last plan: no changes)`,
+        failedStages: [],
+      };
+    }
+    return {
+      tone: 'warn',
+      headline: `${prefix}; last plan recorded ${age}: drift in ${driftStages.join(', ')} (${totalAdd} add, ${totalChange} change, ${totalDelete} delete)`,
+      failedStages: [],
+    };
+  }
+
+  // Strictly schedule.state === 'unpaused'
+  const windowLabel = formatScheduleWindow(schedule);
+  const prefix = `Nightly check: on, ${windowLabel}`;
+
+  if (stageRows.length === 0) {
+    return {
+      tone: 'warn',
+      headline: `${prefix}; no plan recorded yet`,
+      failedStages: [],
+    };
+  }
+
+  if (failedStages.length > 0) {
+    return {
+      tone: 'bad',
+      headline: `${prefix}; the check couldn't plan ${failedStages.map((f) => f.stage).join(', ')}; open its run`,
+      failedStages,
+    };
+  }
+
+  const ageHours = latestIso ? hoursSince(latestIso, now) : null;
+  if (ageHours === null || ageHours > DRIFT_STALE_HOURS) {
+    return {
+      tone: 'warn',
+      headline: `${prefix}; no plan recorded since ${age}`,
+      failedStages: [],
+    };
+  }
+
+  if (unknownCounts) {
+    return {
+      tone: 'neutral',
+      headline: `${prefix}; last plan recorded ${age}: plan counts unknown`,
+      failedStages: [],
+    };
+  }
+
+  if (totalAdd + totalChange + totalDelete === 0) {
+    return {
+      tone: 'good',
+      headline: `${prefix}; last plan recorded ${age}: no drift`,
+      failedStages: [],
+    };
+  }
+
+  return {
+    tone: 'warn',
+    headline: `${prefix}; last plan recorded ${age}: drift in ${driftStages.join(', ')} (${totalAdd} add, ${totalChange} change, ${totalDelete} delete)`,
+    failedStages: [],
+  };
 }
 
 export function planCounts(add: unknown, change: unknown, del: unknown): string {
@@ -430,4 +652,59 @@ export function expiryTone(daysLeft: unknown): Tone {
   if (d < 7) return 'bad';
   if (d < 21) return 'warn';
   return 'good';
+}
+
+export function durationSec(sec: unknown): string {
+  const x = n(sec);
+  if (x === null || x < 0) return '—';
+  const rounded = Math.round(x);
+  if (rounded < 60) return `${rounded}s`;
+  if (rounded < 3600) {
+    const m = Math.floor(rounded / 60);
+    const s = rounded % 60;
+    return s === 0 ? `${m}m` : `${m}m ${s}s`;
+  }
+  return `${(x / 3600).toFixed(1)}h`;
+}
+
+export function costPerPass(v: unknown): string {
+  const x = n(v);
+  if (x === null) return 'unknown';
+  return money(x);
+}
+
+const INVISIBLE_OR_PUA_RE = /[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Co}]/gu;
+
+export function escapeInvisibleChars(v: string | null | undefined): string {
+  if (!v) return '';
+  return v.replace(INVISIBLE_OR_PUA_RE, (ch) => {
+    const cp = ch.codePointAt(0) ?? 0;
+    return `<U+${cp.toString(16).toUpperCase().padStart(4, '0')}>`;
+  });
+}
+
+const SAFE_CLUSTER_PARAM_RE = /^[a-z0-9][a-z0-9_.+-]{0,63}$/i;
+
+export function sanitizeClusterParam(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  return SAFE_CLUSTER_PARAM_RE.test(trimmed) ? trimmed : null;
+}
+
+export function parseClusterFilterParams(search: string): { rule: string | null; harness: string | null } {
+  const qs = new URLSearchParams(search.startsWith('?') ? search.slice(1) : search);
+  return {
+    rule: sanitizeClusterParam(qs.get('rule')),
+    harness: sanitizeClusterParam(qs.get('harness')),
+  };
+}
+
+const INVISIBLE_UNICODE_RE = /[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Co}]/gu;
+
+export function escapeInvisibleUnicode(value: string | null | undefined): string {
+  if (!value) return '';
+  return value.replace(INVISIBLE_UNICODE_RE, (ch) => {
+    const hex = (ch.codePointAt(0) ?? 0).toString(16).toUpperCase().padStart(4, '0');
+    return `<U+${hex}>`;
+  });
 }

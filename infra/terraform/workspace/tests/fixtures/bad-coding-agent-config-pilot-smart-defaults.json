@@ -1,0 +1,28 @@
+{
+  "default_agent": "CODING_AGENT_CLAUDE_CODE",
+  "enabled_agents": [
+    {
+      "agent": "CODING_AGENT_CLAUDE_CODE",
+      "config": {
+        "models": {
+          "model_services": [
+            "cat.cap_gateway.coding_default",
+            "cat.cap_gateway.coding_fast"
+          ]
+        },
+        "default_models": {
+          "default_model": "cat.cap_gateway.coding_default"
+        }
+      }
+    }
+  ],
+  "smart_defaults": {
+    "budget_id": "00000000-0000-0000-0000-000000000000",
+    "tiers": [
+      {
+        "spending_percentage": 0.5,
+        "recommended_model": "cat.cap_gateway.coding_opus"
+      }
+    ]
+  }
+}

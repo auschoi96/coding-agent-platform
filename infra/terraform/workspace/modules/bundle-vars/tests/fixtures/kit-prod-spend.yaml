@@ -1,0 +1,22 @@
+catalog: "prod_catalog"
+workspace_id: "1"
+workspace_host: "https://prod.example.com"
+kit_folder: "/Workspace/Users/prod-ci"
+warehouse_id: "wh-prod"
+ci_client_id: "ci-id"
+probe_client_id: "probe-id"
+eval_client_id: "eval-id"
+trial_client_id: "trial-id"
+bundles:
+  core: {}
+  admin:
+    admin_user: "admin@example.com"
+    allow_eval_launch: "true"
+    eval_daily_usd_cap: "50.00"
+    max_launch_usd: "15.00"
+  telemetry:
+    alert_email: "alerts@example.com"
+  evals:
+    alert_email: "alerts@example.com"
+    integrity_reviewers: "a@example.com"
+    session_reviewers: "b@example.com"

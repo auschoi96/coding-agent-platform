@@ -103,10 +103,14 @@ def _validate_selected_examples(volume_root: Path, primary_example_id: str, exam
 def stage_generation_task(
     staging_root: Path, volume_root: Path, code_dir: Path, *,
     primary_example_id: str, example_ids: list[str], task_slug: str, work_type: str = "", suite_goal: str = "",
+    metrics_json: str = "",
 ) -> Path:
     """Copy `task-template/generate/`, fill `task_slug`, and stage ONLY the selected examples, template, and SKILL.md."""
     _ensure_code_dir(code_dir)
+    from cap_harbor.benchmark_metrics import validate_requested_metrics
+
     _validate_id(task_slug, "task_slug")
+    requested_metrics = validate_requested_metrics(metrics_json)
     selected = _validate_selected_examples(volume_root, primary_example_id, example_ids)
     gen_tpl = code_dir / "task-template" / "generate"
     from_tpl = code_dir / "task-template" / "from-session"
@@ -129,8 +133,10 @@ def stage_generation_task(
         shutil.copyfile(src / "metadata.json", dst / "metadata.json")
     shutil.copytree(from_tpl, base_dir / "template", ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "prove_three_point.py"))
     shutil.copyfile(skill_src, base_dir / "SKILL.md")
-    req = {"task_slug": task_slug, "primary_example_id": primary_example_id, "example_ids": [e for e, _ in selected],
-           "work_type": work_type, "suite_goal": suite_goal}
+    req: dict[str, Any] = {"task_slug": task_slug, "primary_example_id": primary_example_id, "example_ids": [e for e, _ in selected],
+                          "work_type": work_type, "suite_goal": suite_goal}
+    if requested_metrics:
+        req["metrics"] = requested_metrics
     (base_dir / "request.json").write_text(json.dumps(req, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return task_dir
 
@@ -507,10 +513,13 @@ def _scan_test_sh(text: str, issues: list[str]) -> None:
                 issues.append(f"tests/test.sh contains disallowed statement: {line[:80]}")
 
 
-def scan_generated_task(task_dir: Path, template_dir: Path, code_dir: Path | None = None) -> list[str]:
+def scan_generated_task(
+    task_dir: Path, template_dir: Path, code_dir: Path | None = None,
+    *, requested_metrics: list[dict[str, str]] | None = None,
+) -> list[str]:
     """Best-effort fail-closed static scan BEFORE lint or any Sandbox run (cap-trial Sandbox identity is the real boundary)."""
     _ensure_code_dir(code_dir)
-    from cap_harbor import integrity, plain_yaml
+    from cap_harbor import benchmark_metrics, integrity, plain_yaml
 
     issues: list[str] = []
     root = Path(task_dir).resolve()
@@ -527,14 +536,32 @@ def scan_generated_task(task_dir: Path, template_dir: Path, code_dir: Path | Non
         if (root / rel).is_file() and (Path(template_dir) / rel).is_file() and (root / rel).read_bytes() != (Path(template_dir) / rel).read_bytes():
             issues.append(f"{rel} does not match template byte-for-byte")
 
+    expected_tests: list[str] | None = None
     if (exp_p := root / "tests" / "expected_tests.json").is_file():
         try:
             exp = json.loads(exp_p.read_text(encoding="utf-8"))
             tests = exp.get("tests") if isinstance(exp, dict) else None
             if not isinstance(tests, list) or not tests or not all(isinstance(t, str) and t.strip() for t in tests):
                 issues.append("tests/expected_tests.json must contain a non-empty list of test ID strings")
+            else:
+                expected_tests = tests
         except Exception as exc:
             issues.append(f"invalid tests/expected_tests.json: {type(exc).__name__}")
+
+    metrics_p = root / "tests" / "metrics.json"
+    if not requested_metrics and (metrics_p.exists() or metrics_p.is_symlink()):
+        issues.append("unexpected tests/metrics.json (no metrics were requested)")
+    if requested_metrics and not metrics_p.is_file():
+        issues.append("missing required file: tests/metrics.json (requested metrics were provided)")
+    elif requested_metrics and (metrics_p.exists() or metrics_p.is_symlink()) and expected_tests:
+        try:
+            benchmark_metrics.validate_metrics_file(
+                metrics_p,
+                expected_tests,
+                required_names=[m["name"] for m in requested_metrics] if requested_metrics else None,
+            )
+        except ValueError as exc:
+            issues.append(f"invalid tests/metrics.json: {exc}")
 
     if (toml_p := root / "task.toml").is_file():
         try:
@@ -660,14 +687,15 @@ def generate_and_prove(
     *, volume_root: Path, code_dir: Path, primary_example_id: str, example_ids: list[str], gen_id: str,
     task_slug: str, model: str, trial_secret: str, trial_client_id: str, developer_settings: str,
     policy_tier: str | None = None, policy_tier_kwargs: list[str] | None = None, agent_version: str | None = None,
-    image_schema: str | None = None, work_type: str = "", suite_goal: str = "",
+    image_schema: str | None = None, work_type: str = "", suite_goal: str = "", metrics_json: str = "",
     runner: Callable[[list[str], Path], subprocess.CompletedProcess[str]] = _default_runner,
 ) -> dict[str, Any]:
     """Run generation -> trajectory scan -> safe extract -> static scan -> lint -> solvability -> Harbor 3-point proof."""
     code_dir = _ensure_code_dir(code_dir)
-    from cap_harbor import solvability
+    from cap_harbor import benchmark_metrics, solvability
 
     _validate_id(task_slug, "task_slug")
+    requested_metrics = benchmark_metrics.validate_requested_metrics(metrics_json)
     selected = _validate_selected_examples(volume_root, primary_example_id, example_ids)
     gen_dir, runs_dir, task_out_dir = generation_paths(volume_root, primary_example_id, gen_id)
     if gen_dir.exists():
@@ -680,6 +708,7 @@ def generate_and_prove(
         "created_at": datetime.now(timezone.utc).isoformat(), "runs_dir": str(runs_dir), "task_dir": None,
         "mlflow_run": None, "results_table": None, "status": "failed_generation", "gen_integrity": None,
         "static_issues": [], "lint_errors": [], "solvability_warnings": [], "error_tail": [],
+        "metrics": {},
         "proof": {"good": None, "nop": None, "weak": None, "passed": False, "errors": []},
     }
     common = dict(code_dir=code_dir, model=model, runs_dir=runs_dir, volume_root=volume_root,
@@ -692,7 +721,8 @@ def generate_and_prove(
 
     with tempfile.TemporaryDirectory(prefix="cap-benchmark-gen-") as tmp:
         staged = stage_generation_task(Path(tmp), volume_root, code_dir, primary_example_id=primary_example_id,
-                                       example_ids=example_ids, task_slug=task_slug, work_type=work_type, suite_goal=suite_goal)
+                                       example_ids=example_ids, task_slug=task_slug, work_type=work_type,
+                                       suite_goal=suite_goal, metrics_json=metrics_json)
         gen_run_id = f"{gen_id}-gen"
         gen_cmd = build_harbor_cmd(**common, task_dir=staged, agent="claude-code", run_id=gen_run_id,
                                    developer_settings=developer_settings, policy_tier=policy_tier,
@@ -714,9 +744,19 @@ def generate_and_prove(
             report["static_issues"], report["status"] = [f"extraction failed: {exc}"], "rejected_integrity"
             return _finish()
         report["task_dir"] = str(task_out_dir)
-        if issues := scan_generated_task(task_out_dir, code_dir / "task-template" / "from-session", code_dir=code_dir):
+        if issues := scan_generated_task(task_out_dir, code_dir / "task-template" / "from-session", code_dir=code_dir,
+                                         requested_metrics=requested_metrics):
             report["static_issues"], report["status"] = issues, "rejected_integrity"
             return _finish()
+        parsed_metrics: dict[str, Any] = {}
+        if (metrics_file := task_out_dir / "tests" / "metrics.json").is_file():
+            exp_tests = json.loads((task_out_dir / "tests" / "expected_tests.json").read_text(encoding="utf-8"))["tests"]
+            parsed_metrics = benchmark_metrics.validate_metrics_file(
+                metrics_file,
+                exp_tests,
+                required_names=[m["name"] for m in requested_metrics] if requested_metrics else None,
+            )
+            report["metrics"] = parsed_metrics
 
         lint_res = runner([sys.executable, "-c", "from harbor.cli.main import app; app()", "lint", str(task_out_dir)], code_dir)
         if lint_res.returncode != 0:
@@ -751,6 +791,7 @@ def generate_and_prove(
 
         passed, errors = _load_evaluate_three_point(code_dir)(
             rewards["good"], rewards["nop"], rewards["weak"], require_weak=has_weak, script_errors=script_errors,
+            metrics=parsed_metrics or None,
         )
         report["proof"] = {**rewards, "passed": passed, "errors": errors}
         report["status"] = "passed" if passed else "failed_proof"
@@ -762,7 +803,8 @@ def build_parser() -> argparse.ArgumentParser:
     for flag in ("--code-dir", "--volume", "--primary-example-id", "--gen-id", "--task-slug",
                  "--model", "--trial-secret", "--trial-client-id", "--developer-settings"):
         p.add_argument(flag, required=True)
-    for flag in ("--example-ids", "--agent-version", "--image-schema", "--policy-tier", "--work-type", "--suite-goal"):
+    for flag in ("--example-ids", "--agent-version", "--image-schema", "--policy-tier", "--work-type", "--suite-goal",
+                 "--metrics-json"):
         p.add_argument(flag, default="")
     p.add_argument("--policy-tier-kwarg", action="append", default=[])
     return p
@@ -777,10 +819,24 @@ def main(argv: list[str] | None = None) -> None:
         trial_secret=a.trial_secret, trial_client_id=a.trial_client_id, developer_settings=a.developer_settings,
         policy_tier=a.policy_tier or None, policy_tier_kwargs=a.policy_tier_kwarg,
         agent_version=a.agent_version or None, image_schema=a.image_schema or None,
-        work_type=a.work_type, suite_goal=a.suite_goal,
+        work_type=a.work_type, suite_goal=a.suite_goal, metrics_json=a.metrics_json,
     )
     print(f"gen_id={report['gen_id']} task_slug={report['task_slug']} status={report['status']} "
           f"proof_passed={report['proof']['passed']} advisories={len(report['solvability_warnings'])}")
+    if report.get("metrics"):
+        proof = report.get("proof") or {}
+        summary = [
+            {
+                "name": m_name,
+                "description": m_entry.get("description", ""),
+                "tests": list(m_entry.get("tests", [])),
+                "good": (proof.get("good") or {}).get(f"metric.{m_name}"),
+                "weak": (proof.get("weak") or {}).get(f"metric.{m_name}") if proof.get("weak") is not None else None,
+                "nop": (proof.get("nop") or {}).get(f"metric.{m_name}"),
+            }
+            for m_name, m_entry in report["metrics"].items()
+        ]
+        print("metrics_json=" + json.dumps(summary, separators=(",", ":"), sort_keys=True))
 
 
 if __name__ == "__main__":

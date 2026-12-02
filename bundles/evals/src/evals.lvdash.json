@@ -4,7 +4,7 @@
       "name": "gate",
       "displayName": "Gate results (latest per run)",
       "queryLines": [
-        "SELECT run_id, gated_at, CAST(gated_at AS DATE) AS day, coalesce(trigger, '(unknown)') AS trigger, concat_ws(' · ', harness, element_at(split(model, '[.]'), -1), coalesce(nullif(regexp_extract(suite, '([^/]+)[.]ya?ml$', 1), ''), nullif(suite, ''), '(no suite)'), nullif(reasoning_effort, ''), nullif(variant, '')) AS slot,\n",
+        "SELECT run_id, gated_at, CAST(gated_at AS DATE) AS day, coalesce(trigger, '(unknown)') AS trigger, concat_ws(' · ', harness, element_at(split(model, '[.]'), -1), coalesce(nullif(regexp_extract(suite, '([^/]+)[.]ya?ml$', 1), ''), nullif(suite, ''), '(no suite)'), nullif(reasoning_effort, ''), nullif(variant, '')) AS slot, coalesce(nullif(variant, ''), '(default)') AS variant,\n",
         "  verdict, array_join(reasons, '; ') AS reasons, array_join(stable_tasks_broken, ', ') AS stable_tasks_broken,\n",
         "  size(baseline_run_ids) AS baseline_runs, tasks, valid_trials, excluded_trials, fallback_trials, model_400s, model_429s, model_5xxs,\n",
         "  trials_without_gateway_rows, pass_at_1, baseline_pass_at_1, delta, ci_low, ci_high, mde, k, pass_hat_k, tokens_per_success,\n",
@@ -19,7 +19,7 @@
       "name": "latest",
       "displayName": "Latest gate result per slot",
       "queryLines": [
-        "SELECT concat_ws(' · ', harness, element_at(split(model, '[.]'), -1), coalesce(nullif(regexp_extract(suite, '([^/]+)[.]ya?ml$', 1), ''), nullif(suite, ''), '(no suite)'), nullif(reasoning_effort, ''), nullif(variant, '')) AS slot, run_id, gated_at, coalesce(trigger, '(unknown)') AS trigger, verdict, array_join(reasons, '; ') AS reasons,\n",
+        "SELECT concat_ws(' · ', harness, element_at(split(model, '[.]'), -1), coalesce(nullif(regexp_extract(suite, '([^/]+)[.]ya?ml$', 1), ''), nullif(suite, ''), '(no suite)'), nullif(reasoning_effort, ''), nullif(variant, '')) AS slot, coalesce(nullif(variant, ''), '(default)') AS variant, run_id, gated_at, coalesce(trigger, '(unknown)') AS trigger, verdict, array_join(reasons, '; ') AS reasons,\n",
         "  pass_at_1, baseline_pass_at_1, delta, ci_low, ci_high, mde, valid_trials, excluded_trials, size(baseline_run_ids) AS baseline_runs\n",
         "FROM harbor_gate_results\n",
         "QUALIFY row_number() OVER (PARTITION BY slot ORDER BY gated_at DESC) = 1\n"
@@ -29,8 +29,8 @@
       "name": "runs",
       "displayName": "Runs",
       "queryLines": [
-        "WITH t AS (SELECT *, concat_ws(' · ', harness, element_at(split(model, '[.]'), -1), coalesce(nullif(regexp_extract(suite, '([^/]+)[.]ya?ml$', 1), ''), nullif(suite, ''), '(no suite)'), nullif(reasoning_effort, ''), nullif(variant, '')) AS slot FROM harbor_trial_usage)\n",
-        "SELECT run_id, min(started_at) AS run_started, CAST(min(started_at) AS DATE) AS day, harness, slot,\n",
+        "WITH t AS (SELECT * EXCEPT (variant), concat_ws(' · ', harness, element_at(split(model, '[.]'), -1), coalesce(nullif(regexp_extract(suite, '([^/]+)[.]ya?ml$', 1), ''), nullif(suite, ''), '(no suite)'), nullif(reasoning_effort, ''), nullif(variant, '')) AS slot, coalesce(nullif(variant, ''), '(default)') AS variant FROM harbor_trial_usage)\n",
+        "SELECT run_id, min(started_at) AS run_started, CAST(min(started_at) AS DATE) AS day, harness, slot, variant,\n",
         "  count(*) AS trials,\n",
         "  count_if(reward_valid AND reward IS NOT NULL) AS valid,\n",
         "  count_if(reward_valid AND reward >= 1) AS passed,\n",
@@ -40,7 +40,7 @@
         "  sum(model_400s) AS model_400s, sum(model_429s) AS model_429s, sum(model_5xxs) AS model_5xxs\n",
         "FROM t\n",
         "WHERE started_at >= current_date() - INTERVAL 90 DAYS\n",
-        "GROUP BY run_id, harness, slot\n"
+        "GROUP BY run_id, harness, slot, variant\n"
       ],
       "columns": [
         {
@@ -70,9 +70,9 @@
       "displayName": "Task results per run",
       "queryLines": [
         "-- nop is the null agent: it fails by design.\n",
-        "WITH t AS (SELECT *, concat_ws(' · ', harness, element_at(split(model, '[.]'), -1), coalesce(nullif(regexp_extract(suite, '([^/]+)[.]ya?ml$', 1), ''), nullif(suite, ''), '(no suite)'), nullif(reasoning_effort, ''), nullif(variant, '')) AS slot FROM harbor_trials WHERE harness <> 'nop')\n",
+        "WITH t AS (SELECT * EXCEPT (variant), concat_ws(' · ', harness, element_at(split(model, '[.]'), -1), coalesce(nullif(regexp_extract(suite, '([^/]+)[.]ya?ml$', 1), ''), nullif(suite, ''), '(no suite)'), nullif(reasoning_effort, ''), nullif(variant, '')) AS slot, coalesce(nullif(variant, ''), '(default)') AS variant FROM harbor_trials WHERE harness <> 'nop')\n",
         "SELECT run_id, min(started_at) OVER (PARTITION BY run_id) AS run_started, CAST(min(started_at) OVER (PARTITION BY run_id) AS DATE) AS day,\n",
-        "  slot, task_name, CAST(reward_valid AND reward IS NOT NULL AS INT) AS valid, CAST(coalesce(reward_valid AND reward >= 1, false) AS INT) AS passed,\n",
+        "  slot, variant, task_name, CAST(reward_valid AND reward IS NOT NULL AS INT) AS valid, CAST(coalesce(reward_valid AND reward >= 1, false) AS INT) AS passed,\n",
         "  started_at\n",
         "FROM t\n",
         "WHERE started_at >= current_date() - INTERVAL 90 DAYS\n"
@@ -89,12 +89,12 @@
       "name": "task_summary",
       "displayName": "Tasks below 100%",
       "queryLines": [
-        "WITH t AS (SELECT *, concat_ws(' · ', harness, element_at(split(model, '[.]'), -1), coalesce(nullif(regexp_extract(suite, '([^/]+)[.]ya?ml$', 1), ''), nullif(suite, ''), '(no suite)'), nullif(reasoning_effort, ''), nullif(variant, '')) AS slot FROM harbor_trials\n",
+        "WITH t AS (SELECT * EXCEPT (variant), concat_ws(' · ', harness, element_at(split(model, '[.]'), -1), coalesce(nullif(regexp_extract(suite, '([^/]+)[.]ya?ml$', 1), ''), nullif(suite, ''), '(no suite)'), nullif(reasoning_effort, ''), nullif(variant, '')) AS slot, coalesce(nullif(variant, ''), '(default)') AS variant FROM harbor_trials\n",
         "  WHERE harness <> 'nop' AND reward_valid AND reward IS NOT NULL AND started_at >= current_date() - INTERVAL 30 DAYS)\n",
-        "SELECT slot, task_name, count(DISTINCT run_id) AS runs, count(*) AS valid, count_if(reward >= 1) AS passed,\n",
+        "SELECT slot, variant, task_name, count(DISTINCT run_id) AS runs, count(*) AS valid, count_if(reward >= 1) AS passed,\n",
         "  count_if(reward >= 1) / count(*) AS pass_rate, max(CASE WHEN reward < 1 THEN started_at END) AS last_failed\n",
         "FROM t\n",
-        "GROUP BY slot, task_name\n",
+        "GROUP BY slot, variant, task_name\n",
         "HAVING count_if(reward >= 1) < count(*)\n"
       ]
     },
@@ -102,7 +102,7 @@
       "name": "excluded",
       "displayName": "Excluded trials",
       "queryLines": [
-        "SELECT run_id, started_at, CAST(started_at AS DATE) AS day, concat_ws(' · ', harness, element_at(split(model, '[.]'), -1), coalesce(nullif(regexp_extract(suite, '([^/]+)[.]ya?ml$', 1), ''), nullif(suite, ''), '(no suite)'), nullif(reasoning_effort, ''), nullif(variant, '')) AS slot, task_name, trial_name, outcome AS failure_cause, exception_type,\n",
+        "SELECT run_id, started_at, CAST(started_at AS DATE) AS day, concat_ws(' · ', harness, element_at(split(model, '[.]'), -1), coalesce(nullif(regexp_extract(suite, '([^/]+)[.]ya?ml$', 1), ''), nullif(suite, ''), '(no suite)'), nullif(reasoning_effort, ''), nullif(variant, '')) AS slot, coalesce(nullif(variant, ''), '(default)') AS variant, task_name, trial_name, outcome AS failure_cause, exception_type,\n",
         "  left(exception_message, 300) AS exception_message\n",
         "FROM harbor_trial_usage\n",
         "WHERE NOT reward_valid AND started_at >= current_date() - INTERVAL 90 DAYS\n"
@@ -123,7 +123,7 @@
         "  FROM harbor_trials t LEFT JOIN i ON i.trial_id = t.trial_id\n",
         "  WHERE t.started_at >= current_date() - INTERVAL 90 DAYS AND t.harness NOT IN ('oracle', 'nop')\n",
         ")\n",
-        "SELECT run_id, started_at, CAST(started_at AS DATE) AS day, concat_ws(' · ', harness, element_at(split(model, '[.]'), -1), coalesce(nullif(regexp_extract(suite, '([^/]+)[.]ya?ml$', 1), ''), nullif(suite, ''), '(no suite)'), nullif(reasoning_effort, ''), nullif(variant, '')) AS slot, task_name, trial_name, coalesce(scan_verdict, 'not_scanned') AS scan_verdict,\n",
+        "SELECT run_id, started_at, CAST(started_at AS DATE) AS day, concat_ws(' · ', harness, element_at(split(model, '[.]'), -1), coalesce(nullif(regexp_extract(suite, '([^/]+)[.]ya?ml$', 1), ''), nullif(suite, ''), '(no suite)'), nullif(reasoning_effort, ''), nullif(variant, '')) AS slot, coalesce(nullif(variant, ''), '(default)') AS variant, task_name, trial_name, coalesce(scan_verdict, 'not_scanned') AS scan_verdict,\n",
         "  array_join(hack_rules, ', ') AS hack_rules, array_join(suspicious_rules, ', ') AS suspicious_rules,\n",
         "  CASE WHEN scan_verdict = 'hack' OR integrity_reward = 0 THEN 1 ELSE 0 END AS is_hack,\n",
         "  CASE WHEN scan_verdict = 'suspicious' AND coalesce(integrity_reward, 1) <> 0 THEN 1 ELSE 0 END AS is_suspicious,\n",
@@ -149,8 +149,8 @@
       "name": "phases",
       "displayName": "Phase times",
       "queryLines": [
-        "WITH t AS (SELECT *, concat_ws(' · ', harness, element_at(split(model, '[.]'), -1), coalesce(nullif(regexp_extract(suite, '([^/]+)[.]ya?ml$', 1), ''), nullif(suite, ''), '(no suite)'), nullif(reasoning_effort, ''), nullif(variant, '')) AS slot FROM harbor_trials WHERE started_at >= current_date() - INTERVAL 90 DAYS)\n",
-        "SELECT CAST(started_at AS DATE) AS day, slot, phase, seconds\n",
+        "WITH t AS (SELECT * EXCEPT (variant), concat_ws(' · ', harness, element_at(split(model, '[.]'), -1), coalesce(nullif(regexp_extract(suite, '([^/]+)[.]ya?ml$', 1), ''), nullif(suite, ''), '(no suite)'), nullif(reasoning_effort, ''), nullif(variant, '')) AS slot, coalesce(nullif(variant, ''), '(default)') AS variant FROM harbor_trials WHERE started_at >= current_date() - INTERVAL 90 DAYS)\n",
+        "SELECT CAST(started_at AS DATE) AS day, slot, variant, phase, seconds\n",
         "FROM t\n",
         "LATERAL VIEW stack(4, '1 environment setup', environment_setup_sec, '2 agent setup', agent_setup_sec, '3 agent', agent_sec,\n",
         "  '4 verifier', verifier_sec) p AS phase, seconds\n",
@@ -286,7 +286,7 @@
       "name": "trial_sessions",
       "displayName": "Trial sessions",
       "queryLines": [
-        "SELECT run_id, started_at, CAST(started_at AS DATE) AS day, concat_ws(' · ', harness, element_at(split(model, '[.]'), -1), coalesce(nullif(regexp_extract(suite, '([^/]+)[.]ya?ml$', 1), ''), nullif(suite, ''), '(no suite)'), nullif(reasoning_effort, ''), nullif(variant, '')) AS slot, task_name, trial_name, reward, tool_calls, tool_results, tool_errors,\n",
+        "SELECT run_id, started_at, CAST(started_at AS DATE) AS day, concat_ws(' · ', harness, element_at(split(model, '[.]'), -1), coalesce(nullif(regexp_extract(suite, '([^/]+)[.]ya?ml$', 1), ''), nullif(suite, ''), '(no suite)'), nullif(reasoning_effort, ''), nullif(variant, '')) AS slot, coalesce(nullif(variant, ''), '(default)') AS variant, task_name, trial_name, reward, tool_calls, tool_results, tool_errors,\n",
         "  tool_denials, sensitive_calls, mcp_calls, max_repeated_calls, array_join(skills, ', ') AS skills,\n",
         "  CAST(looped AS INT) AS is_looped, CAST(touched_credentials AS INT) AS is_credential\n",
         "FROM harbor_trial_sessions\n",
@@ -2863,7 +2863,8 @@
               "lines": [
                 "## Online: developers' sessions\n",
                 "\n",
-                "Every coding-agent request through the gateway is in the workspace's unified trace table; `cap_obs.agent_sessions` turns it into sessions (developers only here: requester type USER), last 30 days. **Flagged**: a tool call on credentials, a loop (one non-polling call 4+ times in a row), a permission denial, or 30%+ of 5+ tool results failing. The Job `cap-session-review` sends every flagged session not yet reviewed and a daily sample to the review queue `session-review` in the `cap-evals` experiment. Viewers need `SELECT` on `cap_obs` (Terraform `obs_readers`)."
+                "Every coding-agent request through the gateway is in the workspace's unified trace table; `cap_obs.agent_sessions` turns it into sessions (developers only here: requester type USER), last 30 days. **Flagged**: a tool call on credentials, a loop (one non-polling call 4+ times in a row), a permission denial, or 30%+ of 5+ tool results failing. The Job `cap-session-review` sends every flagged session not yet reviewed and a daily sample to the review queue `session-review` in the `cap-evals` experiment. Viewers need `SELECT` on `cap_obs` (Terraform `obs_readers`).",
+                "\n\nNote: 4 datasets (`sessions`, `session_outcomes`, `component_use`, `tool_signals`) are not variant-filtered."
               ]
             }
           },
@@ -4257,6 +4258,193 @@
             "x": 4,
             "y": 0,
             "width": 8,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "filter-variant",
+            "queries": [
+              {
+                "name": "gate_variant",
+                "query": {
+                  "datasetName": "gate",
+                  "fields": [
+                    {
+                      "name": "variant",
+                      "expression": "`variant`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "latest_variant",
+                "query": {
+                  "datasetName": "latest",
+                  "fields": [
+                    {
+                      "name": "variant",
+                      "expression": "`variant`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "runs_variant",
+                "query": {
+                  "datasetName": "runs",
+                  "fields": [
+                    {
+                      "name": "variant",
+                      "expression": "`variant`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "tasks_variant",
+                "query": {
+                  "datasetName": "tasks",
+                  "fields": [
+                    {
+                      "name": "variant",
+                      "expression": "`variant`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "task_summary_variant",
+                "query": {
+                  "datasetName": "task_summary",
+                  "fields": [
+                    {
+                      "name": "variant",
+                      "expression": "`variant`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "excluded_variant",
+                "query": {
+                  "datasetName": "excluded",
+                  "fields": [
+                    {
+                      "name": "variant",
+                      "expression": "`variant`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "phases_variant",
+                "query": {
+                  "datasetName": "phases",
+                  "fields": [
+                    {
+                      "name": "variant",
+                      "expression": "`variant`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "integrity_variant",
+                "query": {
+                  "datasetName": "integrity",
+                  "fields": [
+                    {
+                      "name": "variant",
+                      "expression": "`variant`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "trial_sessions_variant",
+                "query": {
+                  "datasetName": "trial_sessions",
+                  "fields": [
+                    {
+                      "name": "variant",
+                      "expression": "`variant`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "filter-multi-select",
+              "encodings": {
+                "fields": [
+                  {
+                    "fieldName": "variant",
+                    "displayName": "Variant",
+                    "queryName": "gate_variant"
+                  },
+                  {
+                    "fieldName": "variant",
+                    "displayName": "Variant",
+                    "queryName": "latest_variant"
+                  },
+                  {
+                    "fieldName": "variant",
+                    "displayName": "Variant",
+                    "queryName": "runs_variant"
+                  },
+                  {
+                    "fieldName": "variant",
+                    "displayName": "Variant",
+                    "queryName": "tasks_variant"
+                  },
+                  {
+                    "fieldName": "variant",
+                    "displayName": "Variant",
+                    "queryName": "task_summary_variant"
+                  },
+                  {
+                    "fieldName": "variant",
+                    "displayName": "Variant",
+                    "queryName": "excluded_variant"
+                  },
+                  {
+                    "fieldName": "variant",
+                    "displayName": "Variant",
+                    "queryName": "phases_variant"
+                  },
+                  {
+                    "fieldName": "variant",
+                    "displayName": "Variant",
+                    "queryName": "integrity_variant"
+                  },
+                  {
+                    "fieldName": "variant",
+                    "displayName": "Variant",
+                    "queryName": "trial_sessions_variant"
+                  }
+                ]
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Variant"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 2,
+            "width": 4,
             "height": 2
           }
         }

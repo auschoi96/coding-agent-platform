@@ -1,0 +1,57 @@
+{
+  "description": "Shared contract fixture between bundles/admin/app/server/actions/broker.ts (buildJobParameters) and evals/harbor/cap_harbor/arms.py (parse).",
+  "base_model": "anthropic/test_cat.cap_gateway.coding_default",
+  "cases": [
+    {
+      "id": "single-arm-current",
+      "params": {
+        "job_key": "cap_harbor_regression",
+        "suite": "suites/calibrated.yaml",
+        "arms": [],
+        "attempts": 5,
+        "n_concurrent": 4
+      },
+      "expected_arms_json": "",
+      "expected_arm_names": ["current"],
+      "expected_variants": [""]
+    },
+    {
+      "id": "candidate-skill-v2",
+      "params": {
+        "job_key": "cap_harbor_regression",
+        "suite": "suites/calibrated.yaml",
+        "arms": [
+          {
+            "name": "v2",
+            "skills": "skills/release-notes/v2"
+          }
+        ],
+        "attempts": 3,
+        "n_concurrent": 2
+      },
+      "expected_arms_json": "[{\"name\":\"v2\",\"skills\":\"skills/release-notes/v2\"}]",
+      "expected_arm_names": ["current", "v2"],
+      "expected_variants": ["", "arm:v2"]
+    },
+    {
+      "id": "candidate-model-mcp-variant",
+      "params": {
+        "job_key": "cap_harbor_regression",
+        "suite": "suites/smoke.yaml",
+        "arms": [
+          {
+            "name": "fast-mcp",
+            "model": "anthropic/test_cat.cap_gateway.coding_fast",
+            "mcp_servers": "test_cat.tools.sql,test_cat.tools.git",
+            "variant": "model:fast"
+          }
+        ],
+        "attempts": 2,
+        "n_concurrent": 2
+      },
+      "expected_arms_json": "[{\"name\":\"fast-mcp\",\"model\":\"anthropic/test_cat.cap_gateway.coding_fast\",\"mcp_servers\":\"test_cat.tools.sql,test_cat.tools.git\",\"variant\":\"model:fast\"}]",
+      "expected_arm_names": ["current", "fast-mcp"],
+      "expected_variants": ["", "model:fast"]
+    }
+  ]
+}

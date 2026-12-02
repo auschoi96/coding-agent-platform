@@ -7,8 +7,8 @@ generating session benchmarks through the Benchmarks wizard (S6b), and an approv
 `app/client/src/components/AssistantDrawer.tsx`).
 
 Built with AppKit 0.84.0 (TypeScript, React): `app/server/` holds the API routes, `app/config/queries/*.obo.sql` the warehouse
-queries, and `app/client/src/pages/` the eight pages (`Overview`, `Evals`, `Fleet`, `Models`, `Deployments`, `Change sets`, `Changes`,
-and `Benchmarks`). The Evals page renders the M16 7-rung verdict ladder (`Safe`, `Better`, `Inconclusive`, `No breakage`, `Worse`, `Broken`,
+queries, and `app/client/src/pages/` the nine pages: `Value` (the first), `Overview`, `Evals`, `Fleet`, `Parts` (Parts & access; `/models`
+opens its Models tab), `Change sets`, `Benchmarks`, `Deployments` and `Changes`. The Evals page renders the M16 7-rung verdict ladder (`Safe`, `Better`, `Inconclusive`, `No breakage`, `Worse`, `Broken`,
 `Incomplete`; runs without a baseline show a neutral `No baseline` badge). Each verdict displays its first reason and comparison details.
 
 ## Who it reads as
@@ -24,8 +24,9 @@ and `Benchmarks`). The Evals page renders the M16 7-rung verdict ladder (`Safe`,
 
 The app's service principal runs no queries and has no warehouse permission (an app resource would add it to the warehouse's
 permissions, which `bundles/core` manages). Its route exists because an app's user token can't reach the Unity Catalog APIs: `unity-catalog` isn't a valid app
-scope (M11 spike, 2026-11-11). Anyone who can open the app sees what that route returns, so only admins get `CAN_USE`
-(variable `admin_user`; workspace admins can open it anyway). To trigger benchmark intake and generation Jobs (`cap_benchmark_intake` and `cap_benchmark_generate`), the app's service principal belongs to the workspace group `cap-benchmark-runners-${var.environment}`, which holds `CAN_MANAGE_RUN` strictly on those two Jobs.
+scope (M11 spike, 2026-11-11). Anyone who can open the app sees what that route returns, so `CAN_USE` goes only to `admin_user`, to
+`kit.yaml`'s `command_center_group` (a workspace group; default `admins`) and to workspace admins, who can open it anyway. The group can open
+the command center, read and draft; starting benchmark Jobs and launches needs an approver (direct membership of `cap-approvers-<workspace_id>-<env>`). To trigger benchmark intake and generation Jobs (`cap_benchmark_intake` and `cap_benchmark_generate`), the app's service principal belongs to the workspace group `cap-benchmark-runners-${var.environment}`, which holds `CAN_MANAGE_RUN` strictly on those two Jobs.
 
 ## Change sets: plan, approve and apply (M7)
 
@@ -59,9 +60,9 @@ The top-bar `Assistant` button (`Cmd+K`) opens a collapsible assistant drawer fo
 ## What the viewing admin needs
 
 `SELECT` on the kit's views and tables (membership in Terraform's `obs_readers` and `eval_readers`), `SELECT` on `system.lakeflow`
-(Job runs), `CAN_USE` on the `cap-evals` warehouse, and read access to `kit_folder` (bundle state). Workspace admins have the warehouse
-through `admins`; for anyone else, add an entry under its `permissions` in `bundles/core/resources/sql_warehouses.yml` (core's deploys
-remove grants made elsewhere). A panel whose source the admin
+(Job runs), `CAN_USE` on the `cap-evals` warehouse and on this app, and read access to `kit_folder` (bundle state). Workspace admins have
+both through `admins`. For anyone else, name a workspace group in `config/<env>/kit.yaml`'s `command_center_group` (default `admins`): `bundles/core`
+and this bundle give it `CAN_USE` on the warehouse and the app (core's deploys remove grants made elsewhere, so don't add them by hand). A panel whose source the admin
 can't read shows the error; the other panels still load.
 
 To plan, approve and apply change sets, an admin also needs: direct membership of the approvers account group `cap-approvers-<workspace_id>-<env>` (its SELECT and MODIFY on the approvals table come with it), and `READ VOLUME` on `cap_ops.changes`. The notebook's approve needs the same. The volume's owner, the admin who ran prepare, has it already.
@@ -69,7 +70,7 @@ To plan, approve and apply change sets, an admin also needs: direct membership o
 ## Install and deploy
 
 Order: `bundles/core` (its warehouse) → this bundle → Terraform with `admin_app_name = "cap-admin"` (the service principal's grants) →
-`bundles/telemetry` and `bundles/evals`. Before that Terraform apply, Models & access says the service principal sees no model services.
+`bundles/telemetry` and `bundles/evals`. Before that Terraform apply, Parts & access says the service principal sees no model services.
 
 CI deploys it as `cap-ci` (`.github/workflows/bundles.yml`): validate and plan on PRs; on merge, `bundle deploy` and then
 `bundle run cap_admin`, because a deploy ships new code only when the app's own settings change. The Databricks Apps platform runs

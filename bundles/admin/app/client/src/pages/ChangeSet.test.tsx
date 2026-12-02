@@ -1,0 +1,549 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import type { ReactNode } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { MemoryRouter, Route, Routes } from 'react-router';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ChangeDetail, ChangeSetFilesResponse } from '@/lib/types';
+
+const FULL_APPLIED_DIGEST = 'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90';
+const FULL_BASE_DIGEST = '1111111122222222333333334444444455555555666666667777777788888888';
+
+vi.mock('@databricks/appkit-ui/react', () => {
+  const passthrough = (tag: 'div' | 'span' | 'button') => {
+    function MockUi({ children }: { children?: ReactNode; [k: string]: unknown }) {
+      if (tag === 'button') return <button type="button">{children}</button>;
+      if (tag === 'span') return <span>{children}</span>;
+      return <div>{children}</div>;
+    }
+    return MockUi;
+  };
+  return {
+    Alert: passthrough('div'),
+    AlertDescription: passthrough('div'),
+    AlertTitle: passthrough('div'),
+    Badge: passthrough('span'),
+    Button: passthrough('button'),
+    Card: passthrough('div'),
+    CardContent: passthrough('div'),
+    CardDescription: passthrough('div'),
+    CardFooter: passthrough('div'),
+    CardHeader: passthrough('div'),
+    CardTitle: passthrough('div'),
+    Empty: passthrough('div'),
+    EmptyDescription: passthrough('div'),
+    EmptyHeader: passthrough('div'),
+    EmptyTitle: passthrough('div'),
+    Skeleton: passthrough('div'),
+  };
+});
+
+vi.mock('next-themes', () => ({
+  useTheme: () => ({ resolvedTheme: 'light', setTheme: vi.fn() }),
+}));
+
+const jsonState = new Map<
+  string,
+  { data: unknown; loading: boolean; error: string | null; nextAction: string | null }
+>();
+const fetchedPaths: string[] = [];
+
+vi.mock('@/lib/kit', () => ({
+  useJson: (path: string) => {
+    fetchedPaths.push(path);
+    return jsonState.get(path) ?? { data: null, loading: true, error: null, nextAction: null };
+  },
+}));
+
+import { ChangeSetPage, MAX_FILE_DISPLAY_LINES, detectInvisibleUnicode, renderWithVisibleUnicode } from './ChangeSet';
+
+const SAMPLE_SHA = '11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff';
+const ANCHOR = 'a'.repeat(64);
+const BASE_IN = 'b'.repeat(64);
+const TREE_IN = 'c'.repeat(64);
+
+const BASE_DETAIL: ChangeDetail = {
+  user: 'approver@example.invalid',
+  change: {
+    id: 'chg-skill-1',
+    base: { release: ANCHOR, inputs: BASE_IN },
+    tree: { release: ANCHOR, inputs: TREE_IN },
+    note: 'Add incident triage skill',
+    upgrade: false,
+    status: 'planned',
+    detail: 'planned by run 101',
+  },
+  plan: {
+    run: 101,
+    url: 'https://example.invalid/jobs/1/runs/101',
+    state: 'TERMINATED',
+    result: 'SUCCESS',
+    endedAt: Date.now() - 60_000,
+    approveBy: Date.now() + 3600_000,
+    envelopeSha: 'f'.repeat(64),
+    flags: [
+      `add skills/triage/v1/triage/SKILL.md [skill changed: developers' agents run it once it's published] [file skills/triage/v1/triage/SKILL.md: 118 bytes, sha256=${SAMPLE_SHA}] [full verbatim text is shown in 'Files in this change set' on the approval page]`,
+    ],
+    stages: {
+      evals: { counts: { update: 1 }, deletes_and_replaces: [], access: [] },
+    },
+    envelopeStages: {
+      evals: ['update resources.jobs.cap_evals_regression'],
+    },
+    approvers: ['approver@example.invalid', 'peer@example.invalid'],
+    approversProblem: null,
+    problem: null,
+  },
+  approvals: [],
+  record: {
+    release: ANCHOR,
+    status: 'finished',
+    inputsDigest: BASE_IN,
+    appliedChange: null,
+    appliedAt: null,
+  },
+  jobRelease: ANCHOR,
+  active: [],
+  can: { plan: null, approve: null, apply: 'approve the latest plan first' },
+};
+
+function renderPage(changeId = 'chg-skill-1'): string {
+  return renderToStaticMarkup(
+    <MemoryRouter initialEntries={[`/change-sets/${changeId}`]}>
+      <Routes>
+        <Route path="/change-sets/:id" element={<ChangeSetPage />} />
+      </Routes>
+    </MemoryRouter>
+  );
+}
+
+beforeEach(() => {
+  jsonState.clear();
+  fetchedPaths.length = 0;
+});
+
+describe('ChangeSetPage — Finding 0 verbatim files panel & updated copy', () => {
+  it('renders verbatim file content as escaped text inside <pre> (never raw HTML or live markdown links) with exact byte sizes', () => {
+    const hostileSkillContent =
+      '---\nname: triage\n---\n<script>window.__pwned = true;</script>\n<img src=x onerror=alert(1)>\n[Click me](javascript:alert(2))\n';
+
+    const filesPayload: ChangeSetFilesResponse = {
+      changeId: 'chg-skill-1',
+      totalBytes: 122,
+      truncatedFileList: false,
+      files: [
+        {
+          path: 'skills/triage/v1/triage/SKILL.md',
+          op: 'add',
+          mode: '100644',
+          sizeBytes: 122,
+          sha256: SAMPLE_SHA,
+          verified: true,
+          integrityMismatch: false,
+          binary: false,
+          truncated: false,
+          refusedReason: null,
+          content: hostileSkillContent,
+        },
+        {
+          path: 'evals/harbor/envs/prod/accepted.yaml',
+          op: 'delete',
+          mode: null,
+          sizeBytes: null,
+          sha256: null,
+          verified: true,
+          integrityMismatch: false,
+          binary: false,
+          truncated: false,
+          refusedReason: null,
+          content: null,
+        },
+      ],
+    };
+
+    jsonState.set('/api/cc/change-sets/chg-skill-1?n=0', {
+      data: BASE_DETAIL,
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+    jsonState.set('/api/cc/changes/chg-skill-1/files', {
+      data: filesPayload,
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+
+    const html = renderPage('chg-skill-1');
+
+    // Fetches exact OBO files route
+    expect(fetchedPaths).toContain('/api/cc/changes/chg-skill-1/files');
+
+    // Updated line-318 source copy (no stale "(keys, never values)")
+    expect(html).not.toContain('(keys, never values)');
+    expect(html).toContain('changed settings named; secret values redacted; full file text below');
+
+    // Panel title, path, op, exact byte size, and short verified sha256 badge
+    expect(html).toContain('Files in this change set');
+    expect(html).toContain('skills/triage/v1/triage/SKILL.md');
+    expect(html).toContain('122 bytes');
+    expect(html).toContain('sha256 112233445566 verified');
+
+    // Escaped verbatim text in <pre>, ZERO live <script>, <img onerror>, or javascript: href!
+    expect(html).toContain('<pre');
+    expect(html).toContain('&lt;script&gt;window.__pwned = true;&lt;/script&gt;');
+    expect(html).toContain('&lt;img src=x onerror=alert(1)&gt;');
+    expect(html).not.toContain('<script>');
+    expect(html).not.toContain('<img src=x');
+    expect(html).not.toMatch(/href=["']javascript:/i);
+  });
+
+  it('displays explicit refusal banners for SHA-256 mismatch, binary files, and oversized files, withholding tampered content', () => {
+    const filesPayload: ChangeSetFilesResponse = {
+      changeId: 'chg-skill-1',
+      totalBytes: 0,
+      truncatedFileList: false,
+      files: [
+        {
+          path: 'skills/triage/v1/triage/SKILL.md',
+          op: 'modify',
+          mode: '100644',
+          sizeBytes: 48,
+          sha256: SAMPLE_SHA,
+          verified: false,
+          integrityMismatch: true,
+          binary: false,
+          truncated: false,
+          refusedReason: 'SHA-256 mismatch against change.json: refusing to display tampered file.',
+          // Even if a buggy caller populated content on an unverified entry, UI must refuse to render it
+          content: 'TAMPERED_SECRET_CONTENT_DO_NOT_SHOW',
+        },
+        {
+          path: 'evals/harbor/tasks/acme/fix-1/fixture.bin',
+          op: 'add',
+          mode: '100644',
+          sizeBytes: 512,
+          sha256: SAMPLE_SHA,
+          verified: true,
+          integrityMismatch: false,
+          binary: true,
+          truncated: false,
+          refusedReason: 'Binary file refused (contains NUL byte).',
+          content: null,
+        },
+        {
+          path: 'evals/harbor/tasks/acme/fix-1/huge.txt',
+          op: 'add',
+          mode: '100755',
+          sizeBytes: 65537,
+          sha256: SAMPLE_SHA,
+          verified: true,
+          integrityMismatch: false,
+          binary: false,
+          truncated: true,
+          refusedReason: 'File exceeds the 64 KiB (65536 bytes) per-file display limit.',
+          content: null,
+        },
+      ],
+    };
+
+    jsonState.set('/api/cc/change-sets/chg-skill-1?n=0', {
+      data: BASE_DETAIL,
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+    jsonState.set('/api/cc/changes/chg-skill-1/files', {
+      data: filesPayload,
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+
+    const html = renderPage('chg-skill-1');
+    expect(html).toContain('SHA-256 mismatch');
+    expect(html).toContain('Integrity mismatch — refusing to display tampered file.');
+    expect(html).not.toContain('TAMPERED_SECRET_CONTENT_DO_NOT_SHOW');
+
+    expect(html).toContain('Binary file refused: Binary file refused (contains NUL byte).');
+    expect(html).toContain('512 bytes');
+
+    expect(html).toContain('Size limit reached: File exceeds the 64 KiB (65536 bytes) per-file display limit.');
+    expect(html).toContain('65537 bytes');
+    expect(html).toContain('executable 100755');
+  });
+
+  it('displays the red remote-drift banner ("This undoes a change made outside the kit") with live vs repo values and envelope explanation', () => {
+    const driftDetail: ChangeDetail = {
+      ...BASE_DETAIL,
+      plan: {
+        ...BASE_DETAIL.plan!,
+        flags: ['upgrade only: no input changes'],
+        remoteDrift: [
+          "This undoes a change made outside the kit: core resources.model_services.coding_default field config.routing.destinations(0).pay_per_token_config.model (live: models/system.ai.databricks-claude-opus-5-5 -> repo: models/system.ai.databricks-claude-sonnet-5-5). If an earlier approved apply stopped with 'beyond the approved envelope', a live change outside the kit added this update.",
+        ],
+        stages: {
+          core: {
+            counts: { update: 1 },
+            deletes_and_replaces: [],
+            access: ['update resources.model_services.coding_default'],
+          },
+        },
+        envelopeStages: {
+          core: ['update resources.model_services.coding_default'],
+        },
+      },
+    };
+
+    jsonState.set('/api/cc/change-sets/chg-skill-1?n=0', {
+      data: driftDetail,
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+    jsonState.set('/api/cc/changes/chg-skill-1/files', {
+      data: { changeId: 'chg-skill-1', totalBytes: 0, truncatedFileList: false, files: [] },
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+
+    const html = renderPage('chg-skill-1');
+    expect(html).toContain('This undoes a change made outside the kit (1)');
+    expect(html).toContain('models/system.ai.databricks-claude-opus-5-5');
+    expect(html).toContain('models/system.ai.databricks-claude-sonnet-5-5');
+    expect(html).toContain('beyond the approved envelope');
+    expect(html).not.toContain('This plan lists no developer-facing changes');
+  });
+
+  it('renders every Cf, Co, and Tag character visibly as red <U+XXXX> badges with an explicit warning banner', () => {
+    const sneakyContent = 'Allowed می\u200cخواهم and hidden \u202eBIDI \u200bZWSP \u{E0041}TAG \ue000PUA \u{F0000}SUPP';
+    const sneakyFiles: ChangeSetFilesResponse = {
+      changeId: 'chg-skill-1',
+      totalBytes: Buffer.byteLength(sneakyContent, 'utf8'),
+      truncatedFileList: false,
+      files: [
+        {
+          path: 'skills/sneaky/v1/sneaky/SKILL.md',
+          op: 'add',
+          mode: '100644',
+          sizeBytes: Buffer.byteLength(sneakyContent, 'utf8'),
+          sha256: 'e'.repeat(64),
+          verified: true,
+          integrityMismatch: false,
+          binary: false,
+          truncated: false,
+          refusedReason: null,
+          content: sneakyContent,
+          invisibleChars: ['U+200C', 'U+202E', 'U+200B', 'U+E0041', 'U+E000', 'U+F0000'],
+        },
+      ],
+    };
+
+    jsonState.set('/api/cc/change-sets/chg-skill-1?n=0', {
+      data: BASE_DETAIL,
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+    jsonState.set('/api/cc/changes/chg-skill-1/files', {
+      data: sneakyFiles,
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+
+    const html = renderPage('chg-skill-1');
+    expect(html).toContain('invisible Unicode (U+200C, U+202E, U+200B, U+E0041, U+E000, U+F0000)');
+    expect(html).toContain('Invisible, format, tag, or private-use Unicode detected');
+    expect(html).toContain('&lt;U+200C&gt;');
+    expect(html).toContain('&lt;U+202E&gt;');
+    expect(html).toContain('&lt;U+200B&gt;');
+    expect(html).toContain('&lt;U+E0041&gt;');
+    expect(html).toContain('&lt;U+E000&gt;');
+    expect(html).toContain('&lt;U+F0000&gt;');
+    expect(html).toContain('data-invisible-unicode="U+202E"');
+    expect(html).not.toContain('\u202e');
+    expect(html).not.toContain('\u200b');
+    expect(html).not.toContain('\u{E0041}');
+  });
+
+  it('fresh install, no data: renders clean empty states when no plan run, no approvals, and no files exist yet', () => {
+    const freshDetail: ChangeDetail = {
+      user: 'approver@example.com',
+      change: {
+        id: 'chg-fresh-1',
+        base: { release: 'a'.repeat(64), inputs: 'b'.repeat(64) },
+        tree: { release: 'c'.repeat(64), inputs: 'b'.repeat(64) },
+        note: '',
+        upgrade: true,
+        status: 'drafted',
+        detail: 'Drafted on a fresh install; not planned yet.',
+      },
+      plan: null,
+      approvals: [],
+      record: {
+        release: 'a'.repeat(64),
+        status: 'finished',
+        inputsDigest: null,
+        appliedChange: null,
+        appliedAt: null,
+      },
+      jobRelease: 'a'.repeat(64),
+      active: [],
+      can: { plan: null, approve: 'not planned yet', apply: 'not approved yet' },
+    };
+
+    jsonState.set('/api/cc/change-sets/chg-fresh-1?n=0', {
+      data: freshDetail,
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+    jsonState.set('/api/cc/changes/chg-fresh-1/files', {
+      data: { changeId: 'chg-fresh-1', totalBytes: 0, truncatedFileList: false, files: [] },
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+
+    const html = renderPage('chg-fresh-1');
+    expect(html).toContain('Plan it to see what it changes.');
+    expect(html).toContain('No input files in this change set (release upgrade only).');
+    expect(html).toContain('no plan run yet');
+  });
+
+  it('matches the shared display-escape fixture in detectInvisibleUnicode and renderWithVisibleUnicode', () => {
+    const fixturePath = resolve(__dirname, '../../../../../../evals/harbor/tests/fixtures/display-escape-cases.json');
+    const fixture = JSON.parse(readFileSync(fixturePath, 'utf8')) as {
+      multiline_cases: Array<{ name: string; input: string; expected_codes: string[]; expected_escaped: string }>;
+    };
+    for (const c of fixture.multiline_cases) {
+      expect(detectInvisibleUnicode(c.input), c.name).toEqual(c.expected_codes);
+      const rendered = renderToStaticMarkup(<pre>{renderWithVisibleUnicode(c.input)}</pre>);
+      const renderedText = rendered
+        .replace(/<[^>]+>/g, '')
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&amp;/g, '&')
+        .replace(/&quot;/g, '"')
+        .replace(/&#39;/g, "'");
+      expect(renderedText, `${c.name} rendered text`).toBe(c.expected_escaped);
+      for (const code of c.expected_codes) {
+        expect(rendered, `${c.name} badge ${code}`).toContain(`data-invisible-unicode="${code}"`);
+      }
+      if (c.expected_codes.length === 0) {
+        expect(rendered).not.toContain('data-invisible-unicode');
+      }
+    }
+    // Union predicate: Files card escapes U+0890, U+13439, lone U+FE0F, and line/paragraph separators U+2028/U+2029,
+    // while preserving Decision 5 visible spaces (U+00A0, U+3000, U+2800).
+    expect(detectInvisibleUnicode('a\u0890b\u{13439}c\ufe0fd\u2028e\u2029f')).toEqual([
+      'U+0890',
+      'U+13439',
+      'U+FE0F',
+      'U+2028',
+      'U+2029',
+    ]);
+    expect(detectInvisibleUnicode('keep\u00a0\u3000\u2800spaces')).toEqual([]);
+  });
+
+  it('caps rendered file lines at MAX_FILE_DISPLAY_LINES and shows +N more lines indicator', () => {
+    const totalLines = MAX_FILE_DISPLAY_LINES + 25;
+    const longContent = Array.from({ length: totalLines }, (_, i) => `line-${i + 1}`).join('\n');
+    jsonState.set('/api/cc/change-sets/chg-skill-1?n=0', {
+      data: BASE_DETAIL,
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+    jsonState.set('/api/cc/changes/chg-skill-1/files', {
+      data: {
+        changeId: 'chg-skill-1',
+        totalBytes: longContent.length,
+        truncatedFileList: false,
+        files: [
+          {
+            path: 'skills/long/v1/long/SKILL.md',
+            op: 'add',
+            mode: '100644',
+            sizeBytes: longContent.length,
+            sha256: SAMPLE_SHA,
+            verified: true,
+            integrityMismatch: false,
+            binary: false,
+            truncated: false,
+            refusedReason: null,
+            content: longContent,
+          },
+        ],
+      } satisfies ChangeSetFilesResponse,
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+
+    const html = renderPage('chg-skill-1');
+    expect(html).toContain(`line-${MAX_FILE_DISPLAY_LINES}`);
+    expect(html).not.toContain(`line-${totalLines}`);
+    expect(html).toContain('+25 more lines');
+  });
+});
+
+describe('ChangeSetPage full applied inputs digest', () => {
+  it('renders full 64-hex applied inputs digest and Copy full digest button', () => {
+    jsonState.set('/api/cc/change-sets/chg-01?n=0', {
+      data: {
+        user: 'alice@example.com',
+        jobRelease: 'f'.repeat(64),
+        active: [],
+        can: { plan: 'already applied', approve: 'already applied', apply: 'already applied' },
+        record: {
+          release: 'f'.repeat(64),
+          inputsDigest: FULL_APPLIED_DIGEST,
+          status: 'ok',
+          appliedChange: 'chg-01',
+          appliedAt: '2026-12-01T00:00:00Z',
+        },
+        change: {
+          id: 'chg-01',
+          status: 'applied',
+          upgrade: false,
+          detail: 'Applied',
+          note: 'Add skill v1',
+          base: { release: 'f'.repeat(64), inputs: FULL_BASE_DIGEST },
+          tree: { release: 'f'.repeat(64), inputs: FULL_APPLIED_DIGEST },
+        },
+        plan: {
+          run: 42,
+          url: null,
+          state: 'TERMINATED',
+          result: 'SUCCESS',
+          endedAt: 1700000000000,
+          approveBy: null,
+          envelopeSha: 'e'.repeat(64),
+          flags: ['skills changed'],
+          stages: {},
+          approvers: ['alice@example.com'],
+          approversProblem: null,
+          problem: null,
+        },
+        approvals: [],
+      } satisfies ChangeDetail,
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+    jsonState.set('/api/cc/changes/chg-01/files', {
+      data: { changeId: 'chg-01', totalBytes: 0, truncatedFileList: false, files: [] } satisfies ChangeSetFilesResponse,
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+    const html = renderPage('chg-01');
+    expect(html).toContain('Applied inputs digest:');
+    expect(html).toContain(FULL_APPLIED_DIGEST);
+    expect(html).toContain('Copy full digest');
+    expect(html).not.toMatch(/\bgap\s+\d+/i);
+  });
+});

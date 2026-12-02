@@ -30,10 +30,12 @@ import {
   validateUploadInput,
   verifyPreviewDigest,
 } from './benchmark-logic';
+import { ActionRefused, verifyApproverObo } from './actions/broker';
 import { runParams, runState } from './change-binding';
 import {
   classifyDatabricksError,
   databricksRequest,
+  INPUTS_UPGRADE_HINT,
   installRecordPath,
   readInstallRecord,
   type ApiCall,
@@ -193,7 +195,7 @@ export async function loadPricesAsUser(opts: {
         installBaseRelease: record.installBaseRelease,
         installInputsDigest: record.installInputsDigest,
         note: null,
-        warning: `Permission denied reading prices.yaml: your account needs READ_VOLUME on ${opts.catalog}.cap_ops.inputs`,
+        warning: `Permission denied reading prices.yaml: your account needs READ_VOLUME on ${opts.catalog}.cap_ops.inputs. ${INPUTS_UPGRADE_HINT}`,
       };
     }
     if (kind === 'not_found') {
@@ -611,6 +613,25 @@ export function registerBenchmarks(app: Application, asUser: AsUser, env: KitEnv
   };
 
   const runSql: SqlRunner = (statement, params) => sql(env.warehouse, statement, params);
+  const assertBenchmarkApproverObo = async (): Promise<void> => {
+    const groupLabel =
+      env.workspaceId?.trim() && env.target?.trim()
+        ? `cap-approvers-${env.workspaceId.trim()}-${env.target.trim()}`
+        : 'cap-approvers-<workspace_id>-<env>';
+    try {
+      await verifyApproverObo(
+        (stmt, params) => runSql(stmt, params).then((rows) => rows.map((r) => r.map((c) => (c === null ? '' : c)))),
+        env.workspaceId,
+        env.target,
+        `Starting a benchmark Job needs an approver (direct member of ${groupLabel})`
+      );
+    } catch (e) {
+      if (e instanceof ActionRefused) {
+        throw new Refused(e.message, e.status);
+      }
+      throw e;
+    }
+  };
   const exportWorkspace: WorkspaceExporter = (path) =>
     call('GET', '/api/2.0/workspace/export', { path, format: 'SOURCE' });
 
@@ -744,35 +765,118 @@ export function registerBenchmarks(app: Application, asUser: AsUser, env: KitEnv
     send(res, async (): Promise<WorkspaceSessionsResponse> => {
       const sessions: WorkspaceSessionOption[] = [];
       const notes: string[] = [];
+      const rawRule = typeof req.query.rule === 'string' ? req.query.rule.trim() : '';
+      const rawHarness = typeof req.query.harness === 'string' ? req.query.harness.trim() : '';
+      const safeParamRe = /^[a-z0-9][a-z0-9_.+-]{0,63}$/i;
+      const ruleFilter = rawRule && safeParamRe.test(rawRule) ? rawRule : null;
+      const harnessFilter = rawHarness && safeParamRe.test(rawHarness) ? rawHarness : null;
+
+      const rawPart = typeof req.query.part === 'string' ? req.query.part.trim() : '';
+      let parsedPart: { kind: 'skill' | 'mcp' | 'model'; name: string; shortName: string } | null = null;
+      if (rawPart) {
+        const partMatch = /^(skill|mcp|model):([A-Za-z0-9][A-Za-z0-9._-]{0,254})$/.exec(rawPart);
+        if (!partMatch || rawPart.includes('..')) {
+          throw new Refused(
+            'part query parameter must match (skill|mcp|model):<name> with safe identifier characters',
+            400
+          );
+        }
+        const name = partMatch[2];
+        parsedPart = {
+          kind: partMatch[1] as 'skill' | 'mcp' | 'model',
+          name,
+          shortName: name.split('.').pop() ?? name,
+        };
+      }
 
       await asUser(req, async () => {
-        try {
-          const rows = await sql(
-            env.warehouse,
-            'SELECT client_session_id, max(coding_agent), max(destination_model), CAST(count(*) AS STRING), CAST(max(time) AS STRING) ' +
-              'FROM IDENTIFIER(:tbl) WHERE client_session_id IS NOT NULL GROUP BY client_session_id ORDER BY max(time) DESC LIMIT 40',
-            { tbl: turnsView }
-          );
-          for (const r of rows) {
-            const sid = nullableText(r[0]);
-            if (!sid) continue;
-            sessions.push({
-              sourceKind: 'agent_turns',
-              sessionId: sid,
-              codingAgent: nullableText(r[1]),
-              model: nullableText(r[2]),
-              turns: nullableNum(r[3]),
-              lastTime: nullableText(r[4]),
-            });
+        if (!ruleFilter) {
+          try {
+            let turnsSql =
+              'SELECT client_session_id, max(coding_agent), max(destination_model), CAST(count(*) AS STRING), CAST(max(time) AS STRING) ' +
+              'FROM IDENTIFIER(:tbl) WHERE client_session_id IS NOT NULL';
+            const turnsParams: Record<string, string> = { tbl: turnsView };
+            if (harnessFilter) {
+              turnsSql += ' AND lower(coding_agent) = lower(:harness)';
+              turnsParams.harness = harnessFilter;
+            }
+            if (parsedPart?.kind === 'skill') {
+              turnsSql += ' AND exists(tool_calls, c -> c.skill = :partName)';
+              turnsParams.partName = parsedPart.name;
+            } else if (parsedPart?.kind === 'mcp') {
+              turnsSql += ' AND exists(tool_calls, c -> c.name LIKE :mcpPrefix)';
+              turnsParams.mcpPrefix = `mcp__${parsedPart.shortName.replace(/([%_\\])/g, '\\$1')}__%`;
+            } else if (parsedPart?.kind === 'model') {
+              turnsSql +=
+                ' AND (service_name = :partName OR service_name LIKE :svcSuffix OR destination_model = :partName)';
+              turnsParams.partName = parsedPart.name;
+              turnsParams.svcSuffix = `%.${parsedPart.shortName.replace(/([%_\\])/g, '\\$1')}`;
+            }
+            turnsSql += parsedPart
+              ? ' GROUP BY client_session_id ORDER BY max(time) DESC, client_session_id ASC LIMIT 40'
+              : ' GROUP BY client_session_id ORDER BY max(time) DESC LIMIT 40';
+
+            const rows = await sql(env.warehouse, turnsSql, turnsParams);
+            for (const r of rows) {
+              const sid = nullableText(r[0]);
+              if (!sid) continue;
+              sessions.push({
+                sourceKind: 'agent_turns',
+                sessionId: sid,
+                codingAgent: nullableText(r[1]),
+                model: nullableText(r[2]),
+                turns: nullableNum(r[3]),
+                lastTime: nullableText(r[4]),
+              });
+            }
+          } catch {
+            notes.push(
+              `Transcript turns (${turnsView}) unavailable: requires membership in transcript_readers and tracing enabled.`
+            );
           }
-        } catch {
-          notes.push(
-            `Transcript turns (${turnsView}) unavailable: requires membership in transcript_readers and tracing enabled.`
-          );
         }
 
         try {
-          const rows = await sql(env.warehouse, SESSION_REVIEW_LIST_SQL, { tbl: reviewTable });
+          const reviewParams: Record<string, string> = { tbl: reviewTable };
+          let reviewSql = SESSION_REVIEW_LIST_SQL;
+          if (ruleFilter || harnessFilter || parsedPart) {
+            const filters: string[] = [];
+            if (ruleFilter) {
+              filters.push(
+                "array_join(array_sort(filter(coalesce(from_json(get_json_object(inputs, '$.reasons'), 'ARRAY<STRING>'), array()), r -> r IS NOT NULL AND r <> '' AND r <> 'sampled')), '+') = :rule"
+              );
+              reviewParams.rule = ruleFilter;
+            }
+            if (harnessFilter) {
+              filters.push(
+                "lower(coalesce(get_json_object(inputs, '$.harness'), get_json_object(inputs, '$.coding_agent'), '')) = lower(:harness)"
+              );
+              reviewParams.harness = harnessFilter;
+            }
+            if (parsedPart) {
+              const safeLike = `%${parsedPart.shortName.replace(/([%_\\])/g, '\\$1')}%`;
+              reviewParams.partLike = safeLike;
+              const filterExpr =
+                parsedPart.kind === 'skill'
+                  ? "coalesce(get_json_object(inputs, '$.signals.skills'), inputs, '') LIKE :partLike"
+                  : parsedPart.kind === 'mcp'
+                    ? "coalesce(get_json_object(inputs, '$.signals.tools'), inputs, '') LIKE :partLike"
+                    : "coalesce(get_json_object(inputs, '$.signals.models'), get_json_object(inputs, '$.model'), '') LIKE :partLike";
+              filters.push(`(${filterExpr})`);
+            }
+            const orderClause =
+              ruleFilter || harnessFilter
+                ? "GROUP BY 1 ORDER BY max(CAST(get_json_object(inputs, '$.last_request_at') AS TIMESTAMP)) DESC NULLS LAST, sid ASC LIMIT 40"
+                : 'GROUP BY 1 ORDER BY sid ASC LIMIT 40';
+            reviewSql =
+              "SELECT get_json_object(inputs, '$.session_id') AS sid, " +
+              "max(coalesce(get_json_object(inputs, '$.harness'), get_json_object(inputs, '$.coding_agent'))), " +
+              "max(coalesce(get_json_object(inputs, '$.signals.models[0]'), get_json_object(inputs, '$.model'))), " +
+              'CAST(count(*) AS STRING) ' +
+              `FROM IDENTIFIER(:tbl) WHERE get_json_object(inputs, '$.session_id') IS NOT NULL AND ${filters.join(' AND ')} ` +
+              orderClause;
+          }
+          const rows = await sql(env.warehouse, reviewSql, reviewParams);
           for (const r of rows) {
             const sid = nullableText(r[0]);
             if (!sid) continue;
@@ -836,6 +940,7 @@ export function registerBenchmarks(app: Application, asUser: AsUser, env: KitEnv
       const createdBy = await asUser(req, async () => {
         const who = await currentUser(req);
         if (!who) throw new Refused('cannot determine signed-in user identity for upload', 401);
+        await assertBenchmarkApproverObo();
         await assertExampleIdAvailable(runSql, { table: examplesTable, exampleId: v.exampleId });
         const cfg = getExecutionContext().client.config;
         await putVolumeFileAsUser({
@@ -875,6 +980,7 @@ export function registerBenchmarks(app: Application, asUser: AsUser, env: KitEnv
       const createdBy = await asUser(req, async () => {
         const who = await currentUser(req);
         if (!who) throw new Refused('cannot determine signed-in user identity for ingest', 401);
+        await assertBenchmarkApproverObo();
         await assertCanReadSession((stmt, params) => sql(env.warehouse, stmt, params), {
           sourceKind: v.sourceKind,
           table: sourceTable,
@@ -906,12 +1012,13 @@ export function registerBenchmarks(app: Application, asUser: AsUser, env: KitEnv
       if (!checked.ok) throw new Refused(checked.error, checked.status);
       const v = checked.value;
 
-      await asUser(req, () =>
-        assertCanReadActiveExamples((stmt, params) => sql(env.warehouse, stmt, params), {
+      await asUser(req, async () => {
+        await assertBenchmarkApproverObo();
+        await assertCanReadActiveExamples((stmt, params) => sql(env.warehouse, stmt, params), {
           table: examplesTable,
           exampleIds: v.exampleIds,
-        })
-      );
+        });
+      });
 
       const refreshed = await computeCostPreview(req, { model: v.model, suite: null, tasks: 1, attempts: 1 });
       const mismatch = verifyPreviewDigest(v.previewDigest, refreshed.preview);
@@ -934,6 +1041,7 @@ export function registerBenchmarks(app: Application, asUser: AsUser, env: KitEnv
         model: v.model,
         work_type: v.workType,
         suite_goal: v.suiteGoal,
+        metrics_json: v.metrics.length > 0 ? JSON.stringify(v.metrics) : '',
       });
       return {
         run,

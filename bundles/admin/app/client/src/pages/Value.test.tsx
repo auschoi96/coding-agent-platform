@@ -1,0 +1,1078 @@
+import type { ReactNode } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { MemoryRouter } from 'react-router';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+const queryState = new Map<string, Record<string, unknown>>();
+const autoStartCalls = new Map<string, Array<boolean | undefined>>();
+const retainedSnapshots = new Map<string, Record<string, unknown>>();
+let mockBundles: Array<{ bundle: string; deployed: boolean; ids: Record<string, string> }> = [
+  { bundle: 'cap-telemetry', deployed: true, ids: { 'genie_spaces.value_what_improved': 'space-123' } },
+];
+let mockKit: Record<string, unknown> = {
+  workspaceUrl: 'https://example.databricks.com',
+  catalog: 'test_cat',
+  target: 'dev',
+};
+
+vi.mock('@databricks/appkit-ui/react', () => {
+  const passthrough = (tag: 'div' | 'span' | 'button' | 'table' | 'thead' | 'tbody' | 'tr' | 'th' | 'td') => {
+    function MockUi({ children }: { children?: ReactNode; [k: string]: unknown }) {
+      if (tag === 'button') return <button type="button">{children}</button>;
+      if (tag === 'span') return <span>{children}</span>;
+      if (tag === 'table') return <table>{children}</table>;
+      if (tag === 'thead') return <thead>{children}</thead>;
+      if (tag === 'tbody') return <tbody>{children}</tbody>;
+      if (tag === 'tr') return <tr>{children}</tr>;
+      if (tag === 'th') return <th>{children}</th>;
+      if (tag === 'td') return <td>{children}</td>;
+      return <div>{children}</div>;
+    }
+    return MockUi;
+  };
+  return {
+    Alert: passthrough('div'),
+    AlertDescription: passthrough('div'),
+    AlertTitle: passthrough('div'),
+    Badge: passthrough('span'),
+    Button: passthrough('button'),
+    Card: passthrough('div'),
+    CardContent: passthrough('div'),
+    CardDescription: passthrough('div'),
+    CardFooter: passthrough('div'),
+    CardHeader: passthrough('div'),
+    CardTitle: passthrough('div'),
+    Empty: passthrough('div'),
+    EmptyDescription: passthrough('div'),
+    EmptyHeader: passthrough('div'),
+    EmptyTitle: passthrough('div'),
+    Skeleton: passthrough('div'),
+    Table: passthrough('table'),
+    TableBody: passthrough('tbody'),
+    TableCell: passthrough('td'),
+    TableHead: passthrough('th'),
+    TableHeader: passthrough('thead'),
+    TableRow: passthrough('tr'),
+  };
+});
+
+vi.mock('@/lib/kit', () => ({
+  NO_PARAMS: {},
+  useCatalogParams: () => ({ catalog: { __sqlType: 'STRING', value: 'test_cat' } }),
+  useCatalogAndEnvParams: () => ({
+    catalog: { __sqlType: 'STRING', value: 'test_cat' },
+    env: { __sqlType: 'STRING', value: 'dev' },
+  }),
+  useJson: () => ({ data: mockBundles, loading: false, error: null, nextAction: null }),
+  useKit: () => mockKit,
+  workspaceLink: (_kit: unknown, p: string) => `https://example.databricks.com${p}`,
+}));
+
+vi.mock('@/lib/swr-query', () => ({
+  useSwrAnalyticsQuery: (queryKey: string, _params?: unknown, options?: { autoStart?: boolean }) => {
+    autoStartCalls.set(queryKey, [...(autoStartCalls.get(queryKey) ?? []), options?.autoStart]);
+    if (options?.autoStart === false) {
+      return (
+        retainedSnapshots.get(queryKey) ?? {
+          data: null,
+          loading: false,
+          warming: false,
+          refreshing: false,
+          asOf: null,
+          error: null,
+        }
+      );
+    }
+    return (
+      queryState.get(queryKey) ?? {
+        data: [],
+        loading: false,
+        warming: false,
+        refreshing: false,
+        asOf: null,
+        error: null,
+      }
+    );
+  },
+}));
+
+import { SWR_ALLOWED_QUERY_KEYS } from '@/lib/swr-cache';
+import { ValuePage } from './Value';
+
+function ok<T>(data: T[]) {
+  return { data, loading: false, warming: false, refreshing: false, asOf: null, error: null };
+}
+
+describe('ValuePage', () => {
+  beforeEach(() => {
+    queryState.clear();
+    autoStartCalls.clear();
+    retainedSnapshots.clear();
+    mockBundles = [
+      { bundle: 'cap-telemetry', deployed: true, ids: { 'genie_spaces.value_what_improved': 'space-123' } },
+    ];
+    mockKit = {
+      workspaceUrl: 'https://example.databricks.com',
+      catalog: 'test_cat',
+      target: 'dev',
+    };
+  });
+
+  it('renders populated state across all 4 panels with causal vs observed labels and unknown for unpriced costs', () => {
+    queryState.set(
+      'value_table_presence',
+      ok([
+        { table_name: 'session_review' },
+        { table_name: 'harbor_gate_results' },
+        { table_name: 'benchmark_examples' },
+        { table_name: 'ci_runs_change_id' },
+      ])
+    );
+    queryState.set(
+      'value_change_effects',
+      ok([
+        {
+          recorded_at: '2026-12-01T12:00:00Z',
+          workflow: 'cap-deploy',
+          target: 'chg-101',
+          conclusion: 'success',
+          plan_add: 1,
+          plan_change: 2,
+          plan_delete: 0,
+          commit_sha: 'abcdef1234567',
+          url: null,
+          change_id: 'chg-101',
+          verdict_id: 'job-999',
+          note: 'Enable domain skill',
+          gate_run_id: 'job-999',
+          suite: 'suites/own-work.yaml',
+          verdict: 'improvement',
+          pass_at_1: 0.85,
+          baseline_pass_at_1: 0.72,
+          delta: 0.13,
+          est_list_cost_per_success: null,
+          gated_at: '2026-12-01T11:30:00Z',
+          card_verdict: 'Better',
+          card_costs_more: 'false',
+          pre_sessions: 40,
+          pre_active_devs: 8,
+          post_sessions: 52,
+          post_active_devs: 10,
+        },
+        {
+          recorded_at: '2026-11-28T12:00:00Z',
+          workflow: 'bundles',
+          target: 'cap-admin',
+          conclusion: 'success',
+          plan_add: 0,
+          plan_change: 1,
+          plan_delete: 0,
+          commit_sha: '1112223334445',
+          url: null,
+          change_id: null,
+          verdict_id: null,
+          note: null,
+          gate_run_id: null,
+          suite: null,
+          verdict: null,
+          pass_at_1: null,
+          baseline_pass_at_1: null,
+          delta: null,
+          est_list_cost_per_success: null,
+          gated_at: null,
+          card_verdict: null,
+          card_costs_more: null,
+          pre_sessions: 30,
+          pre_active_devs: 6,
+          post_sessions: 35,
+          post_active_devs: 7,
+        },
+        {
+          recorded_at: '2026-11-27T12:00:00Z',
+          workflow: 'cap-deploy',
+          target: 'chg-mismatch',
+          conclusion: 'success',
+          plan_add: 0,
+          plan_change: 1,
+          plan_delete: 0,
+          commit_sha: '9998887776665',
+          url: null,
+          change_id: 'chg-mismatch',
+          verdict_id: 'job-999',
+          note: null,
+          gate_run_id: 'job-other',
+          suite: 'suites/core.yaml',
+          verdict: 'improvement',
+          pass_at_1: 0.8,
+          baseline_pass_at_1: 0.7,
+          delta: 0.1,
+          est_list_cost_per_success: null,
+          gated_at: '2026-11-27T11:30:00Z',
+          card_verdict: 'Better',
+          card_costs_more: 'false',
+          pre_sessions: 20,
+          pre_active_devs: 4,
+          post_sessions: 22,
+          post_active_devs: 5,
+        },
+      ])
+    );
+    queryState.set(
+      'value_session_outcomes',
+      ok([
+        {
+          started_at: '2026-11-29T12:00:00Z',
+          day: '2026-11-29',
+          coding_agent: 'claude-code',
+          sampled_cost: null,
+          sampled_done: 1,
+          sampled_judged: 1,
+        },
+        {
+          started_at: '2026-12-02T12:00:00Z',
+          day: '2026-12-02',
+          coding_agent: 'claude-code',
+          sampled_cost: 2.0,
+          sampled_done: 1,
+          sampled_judged: 1,
+        },
+      ])
+    );
+    queryState.set(
+      'value_work_type_chips',
+      ok([{ suite_slug: 'protein-fold', work_types: ['protein-folding-deploy'], example_count: 3 }])
+    );
+    queryState.set(
+      'value_work_types',
+      ok([
+        {
+          suite: 'suites/core.yaml',
+          suite_slug: 'core',
+          suite_digest: 'sha-1',
+          run_id: 'job-1',
+          harness: 'claude-code',
+          model: 'coding_default',
+          reasoning_effort: null,
+          variant: null,
+          verdict: 'no_detectable_change',
+          pass_at_1: 0.7,
+          baseline_pass_at_1: 0.7,
+          delta: 0,
+          est_list_cost_per_success: 0.42,
+          gated_at: '2026-12-01T10:00:00Z',
+          card_verdict: 'Safe',
+          card_costs_more: 'false',
+          p50_sec: 45,
+          p95_sec: 120,
+          trial_count: 20,
+        },
+        {
+          suite: 'suites/protein-fold.yaml',
+          suite_slug: 'protein-fold',
+          suite_digest: 'sha-2',
+          run_id: 'job-2',
+          harness: 'claude-code',
+          model: 'coding_default',
+          reasoning_effort: null,
+          variant: null,
+          verdict: 'improvement',
+          pass_at_1: 0.9,
+          baseline_pass_at_1: 0.75,
+          delta: 0.15,
+          est_list_cost_per_success: null,
+          gated_at: '2026-11-30T10:00:00Z',
+          card_verdict: 'Better',
+          card_costs_more: 'true',
+          p50_sec: 60,
+          p95_sec: 180,
+          trial_count: 15,
+        },
+      ])
+    );
+    queryState.set(
+      'value_adoption_7d',
+      ok([
+        {
+          kind: 'summary',
+          component: '7d',
+          active_devs_7d: 14,
+          active_dev_days_7d: 56,
+          priced_dev_days_7d: 56,
+          unpriced_cost_rows_7d: 0,
+          requests_7d: 1200,
+          tokens_7d: 500000,
+          list_cost_7d: 140,
+          cost_per_active_dev_day: 2.5,
+          sessions_30d: 0,
+          null_session_requests_7d: 0,
+        },
+        {
+          kind: 'component',
+          component: 'skill: protein-fold-deploy',
+          active_devs_7d: 0,
+          active_dev_days_7d: 0,
+          priced_dev_days_7d: 0,
+          requests_7d: 0,
+          tokens_7d: 0,
+          list_cost_7d: null,
+          cost_per_active_dev_day: null,
+          sessions_30d: 25,
+          null_session_requests_7d: 0,
+        },
+        {
+          kind: 'total_30d',
+          component: 'all_sessions',
+          active_devs_7d: 0,
+          active_dev_days_7d: 0,
+          priced_dev_days_7d: 0,
+          requests_7d: 0,
+          tokens_7d: 0,
+          list_cost_7d: null,
+          cost_per_active_dev_day: null,
+          sessions_30d: 100,
+          null_session_requests_7d: 0,
+        },
+        {
+          kind: 'harness_reporting',
+          component: 'antigravity',
+          active_devs_7d: 0,
+          active_dev_days_7d: 0,
+          priced_dev_days_7d: 0,
+          requests_7d: 26723,
+          tokens_7d: 0,
+          list_cost_7d: null,
+          cost_per_active_dev_day: null,
+          sessions_30d: 0,
+          null_session_requests_7d: 26723,
+        },
+        {
+          kind: 'harness_reporting',
+          component: 'claude-code',
+          active_devs_7d: 0,
+          active_dev_days_7d: 0,
+          priced_dev_days_7d: 0,
+          requests_7d: 3286,
+          tokens_7d: 0,
+          list_cost_7d: null,
+          cost_per_active_dev_day: null,
+          sessions_30d: 0,
+          null_session_requests_7d: 40,
+        },
+      ])
+    );
+    queryState.set(
+      'service_usage_7d',
+      ok([
+        {
+          service_name: 'test_cat.cap_gateway.coding_default',
+          requests: 900,
+          succeeded: 890,
+          throttled: 0,
+          denied: 0,
+          server_errors: 10,
+          worst_daily_p95_ms: 1200,
+          output_tokens: 100000,
+          requesters: 14,
+          list_cost: 120,
+          currency_code: 'USD',
+        },
+        {
+          service_name: 'test_cat.cap_gateway.coding_unpriced',
+          requests: 100,
+          succeeded: 100,
+          throttled: 0,
+          denied: 0,
+          server_errors: 0,
+          worst_daily_p95_ms: 800,
+          output_tokens: 10000,
+          requesters: 4,
+          list_cost: null,
+          currency_code: null,
+        },
+      ])
+    );
+    queryState.set(
+      'gateway_24h',
+      ok([
+        {
+          service_type: 'MODEL_SERVICE',
+          requests: 200,
+          succeeded: 198,
+          throttled: 0,
+          denied: 0,
+          server_errors: 2,
+          p95_latency_ms: 900,
+        },
+      ])
+    );
+    queryState.set(
+      'sessions_7d',
+      ok([
+        {
+          session_date: '2026-12-01',
+          requester_type: 'USER',
+          sessions: 88,
+          looped: 1,
+          touched_credentials: 0,
+          tool_errors: 2,
+          model_errors: 1,
+        },
+      ])
+    );
+    queryState.set(
+      'session_failure_clusters',
+      ok([
+        {
+          rule: 'looped',
+          harness: 'claude-code',
+          tool_signature: 'bash, read_file',
+          session_count: 5,
+          latest_at: '2026-12-01T11:00:00Z',
+        },
+      ])
+    );
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+
+    expect(SWR_ALLOWED_QUERY_KEYS.has('value_change_effects')).toBe(true);
+    expect(SWR_ALLOWED_QUERY_KEYS.has('value_change_effects_unlinked')).toBe(true);
+    expect(SWR_ALLOWED_QUERY_KEYS.has('value_table_presence')).toBe(true);
+    expect(SWR_ALLOWED_QUERY_KEYS.has('value_work_type_chips')).toBe(true);
+    expect(SWR_ALLOWED_QUERY_KEYS.has('harness_session_reporting_7d')).toBe(true);
+    expect(SWR_ALLOWED_QUERY_KEYS.has('eval_run_metrics')).toBe(true);
+    expect(SWR_ALLOWED_QUERY_KEYS.has(`${'custom'}_metrics`)).toBe(false);
+    expect(html).toContain('Your metrics');
+
+    expect(html).toContain(
+      'Controlled eval verdicts in isolated Sandboxes prove whether a change caused an improvement.'
+    );
+    expect(html).toContain('https://example.databricks.com/genie/rooms/space-123');
+    // Row-scoped causal badge: exactly 1 row in <tbody> carries Causal · Sandbox eval (linked at approval)
+    // (mismatched gate_run_id !== verdict_id row must NOT get the causal badge).
+    const firstTbody = html.match(/<tbody>([\s\S]*?)<\/tbody>/)?.[1] ?? '';
+    expect(firstTbody.match(/Causal · Sandbox eval \(linked at approval\)/g)?.length).toBe(1);
+    expect(firstTbody).toContain('Not evaluated');
+    expect(html).toContain('Observed · may be confounded');
+    expect(html).toContain('billing lags ~1 day; recent days may be low');
+    expect(html).toContain('$/pass unknown');
+    expect(html).not.toContain('$/pass $0.00');
+    expect(html).not.toContain('>$0.00<');
+    expect(html).toContain('coding_unpriced');
+    expect(html).toMatch(/coding_unpriced[\s\S]*?·\s*unknown<\/span>/);
+    expect(html).toContain('protein-folding-deploy');
+    expect(html).toContain('Costs more');
+    expect(html).toContain('Observed gateway list cost');
+    expect(html).toContain(
+      'Sessions not reported by antigravity (26,723 requests carry no session id). Requests and active developers still count.'
+    );
+    expect(html).not.toContain('Sessions not reported by claude-code');
+    expect(html).toContain('>88<');
+    expect(html).toContain('skill: protein-fold-deploy');
+    expect(html).toContain('/benchmarks?rule=looped&amp;harness=claude-code');
+    // Own-work suite appears before core.yaml
+    expect(html.indexOf('protein-fold.yaml')).toBeLessThan(html.indexOf('core.yaml'));
+  });
+
+  it('renders actionable fresh-install empty states on all 4 panels when value_table_presence is empty (no Query execution failed leak)', () => {
+    queryState.set('value_table_presence', ok([]));
+    queryState.set('value_session_outcomes', {
+      data: null,
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: 'Query execution failed',
+    });
+    queryState.set('session_failure_clusters', {
+      data: null,
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: 'Query execution failed',
+    });
+    mockBundles = [];
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+
+    expect(html).toContain('https://example.databricks.com/genie');
+    expect(html).toContain('No applied changes with before/after sessions yet.');
+    expect(html).toContain('No own-work benchmark suites measured yet.');
+    expect(html).toContain('No developer activity yet (usage rows arrive ~25–27 min after first request).');
+    expect(html).toContain('No flagged failure clusters yet.');
+    expect(html).toContain('Your metrics');
+    expect(html).toContain('No named benchmark metrics recorded yet.');
+    expect(html).toContain('Name metrics in Benchmarks');
+    expect(html).toContain('href="/benchmarks"');
+    expect(html).not.toContain('Query execution failed');
+  });
+
+  it('surfaces real Query execution failed errors when tables exist in value_table_presence', () => {
+    queryState.set('value_table_presence', ok([{ table_name: 'session_review' }]));
+    queryState.set('value_session_outcomes', {
+      data: null,
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: 'Query execution failed',
+    });
+    queryState.set('session_failure_clusters', {
+      data: null,
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: 'Query execution failed',
+    });
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+
+    expect(html.match(/Query execution failed/g)?.length).toBe(2);
+  });
+
+  it('handles NULL suite without crashing and shows suites without chips when an approver chips query fails', () => {
+    queryState.set(
+      'value_table_presence',
+      ok([{ table_name: 'harbor_gate_results' }, { table_name: 'benchmark_examples' }])
+    );
+    queryState.set('value_work_type_chips', {
+      data: null,
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: 'Query execution failed',
+    });
+    queryState.set(
+      'value_work_types',
+      ok([
+        {
+          suite: null,
+          suite_slug: 'unassigned',
+          suite_digest: null,
+          run_id: 'job-null',
+          harness: 'claude-code',
+          model: 'coding_default',
+          reasoning_effort: null,
+          variant: null,
+          verdict: 'no_baseline',
+          pass_at_1: 0.5,
+          baseline_pass_at_1: null,
+          delta: null,
+          est_list_cost_per_success: null,
+          gated_at: '2026-12-01T10:00:00Z',
+          card_verdict: null,
+          card_costs_more: null,
+          p50_sec: 10,
+          p95_sec: 20,
+          trial_count: 5,
+        },
+      ])
+    );
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+    expect(html).toContain('unknown');
+    expect(html).not.toContain('Query execution failed');
+  });
+
+  it('gates panel (a) to unlinked query before ci_runs.change_id exists (no Query execution failed)', () => {
+    queryState.set(
+      'value_table_presence',
+      ok([
+        { table_name: 'session_review' },
+        { table_name: 'harbor_gate_results' },
+        { table_name: 'benchmark_examples' },
+      ])
+    );
+    queryState.set('value_change_effects', {
+      data: null,
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: 'Query execution failed',
+    });
+    queryState.set(
+      'value_change_effects_unlinked',
+      ok([
+        {
+          recorded_at: '2026-12-01T12:00:00Z',
+          workflow: 'cap-deploy',
+          target: 'core, admin',
+          conclusion: 'success',
+          plan_add: 1,
+          plan_change: 0,
+          plan_delete: 0,
+          commit_sha: 'abcdef1',
+          url: null,
+          change_id: null,
+          verdict_id: null,
+          note: null,
+          gate_run_id: null,
+          suite: null,
+          verdict: null,
+          pass_at_1: null,
+          baseline_pass_at_1: null,
+          delta: null,
+          est_list_cost_per_success: null,
+          gated_at: null,
+          card_verdict: null,
+          card_costs_more: null,
+          pre_sessions: 10,
+          pre_active_devs: 3,
+          post_sessions: 14,
+          post_active_devs: 4,
+        },
+      ])
+    );
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+    expect(html).not.toContain('Query execution failed');
+    expect(html).toContain('core, admin');
+    expect(html).toContain('Not evaluated');
+    expect(html).toMatch(/Links appear after this release(?:&#x27;|&#39;|')s Terraform stage/);
+  });
+
+  it('shows unknown for NULL spend/dev/day, partly priced when unpriced rows > 0, and escapes invisible chars in panel a & b', () => {
+    queryState.set(
+      'value_table_presence',
+      ok([
+        { table_name: 'harbor_gate_results' },
+        { table_name: 'benchmark_examples' },
+        { table_name: 'ci_runs_change_id' },
+      ])
+    );
+    queryState.set(
+      'value_change_effects',
+      ok([
+        {
+          recorded_at: '2026-12-01T12:00:00Z',
+          workflow: 'cap-deploy',
+          target: 'chg-hidden',
+          conclusion: 'success',
+          plan_add: 1,
+          plan_change: 0,
+          plan_delete: 0,
+          commit_sha: 'abcdef1',
+          url: null,
+          change_id: 'chg\u200B-1',
+          verdict_id: null,
+          note: 'note\u200B-hidden',
+          gate_run_id: null,
+          suite: null,
+          verdict: null,
+          pass_at_1: null,
+          baseline_pass_at_1: null,
+          delta: null,
+          est_list_cost_per_success: null,
+          gated_at: null,
+          card_verdict: null,
+          card_costs_more: null,
+          pre_sessions: 1,
+          pre_active_devs: 1,
+          post_sessions: 2,
+          post_active_devs: 1,
+        },
+      ])
+    );
+    queryState.set(
+      'value_adoption_7d',
+      ok([
+        {
+          kind: 'summary',
+          component: '7d',
+          active_devs_7d: 5,
+          active_dev_days_7d: 10,
+          priced_dev_days_7d: 10,
+          unpriced_cost_rows_7d: 2,
+          requests_7d: 100,
+          tokens_7d: 1000,
+          list_cost_7d: null,
+          cost_per_active_dev_day: null,
+          sessions_30d: 0,
+          null_session_requests_7d: 0,
+        },
+      ])
+    );
+    queryState.set(
+      'value_work_type_chips',
+      ok([{ suite_slug: 's1', work_types: ['wt\u200B-chip'], example_count: 1 }])
+    );
+    queryState.set(
+      'value_work_types',
+      ok([
+        {
+          suite: 'suites/s1.yaml',
+          suite_slug: 's1',
+          suite_digest: 'sha-s1',
+          run_id: 'job-s1',
+          harness: 'claude-code',
+          model: 'coding_default',
+          reasoning_effort: null,
+          variant: null,
+          verdict: 'safe',
+          pass_at_1: 0.8,
+          baseline_pass_at_1: 0.8,
+          delta: 0,
+          est_list_cost_per_success: null,
+          gated_at: '2026-12-01T10:00:00Z',
+          card_verdict: 'Safe',
+          card_costs_more: 'false',
+          p50_sec: 10,
+          p95_sec: 20,
+          trial_count: 5,
+        },
+      ])
+    );
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+    expect(html).toContain('unknown');
+    expect(html).toContain('unknown → unknown');
+    expect(html).not.toContain('>$0.00<');
+    expect(html).toContain('partly priced');
+    expect(html).toContain('chg&lt;U+200B&gt;-1');
+    expect(html).toContain('note&lt;U+200B&gt;-hidden');
+    expect(html).toContain('wt&lt;U+200B&gt;-chip');
+  });
+
+  it('passes exact autoStart flags for linked vs unlinked change-effects queries based on ci_runs_change_id presence', () => {
+    // Absent: value_change_effects must not start ([false]); value_change_effects_unlinked must start ([true]).
+    queryState.set('value_table_presence', ok([{ table_name: 'session_review' }]));
+    renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+    expect(autoStartCalls.get('value_change_effects')).toEqual([false]);
+    expect(autoStartCalls.get('value_change_effects_unlinked')).toEqual([true]);
+
+    // Present: value_change_effects starts ([true]); value_change_effects_unlinked does not ([false]).
+    autoStartCalls.clear();
+    queryState.set('value_table_presence', ok([{ table_name: 'ci_runs_change_id' }]));
+    renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+    expect(autoStartCalls.get('value_change_effects')).toEqual([true]);
+    expect(autoStartCalls.get('value_change_effects_unlinked')).toEqual([false]);
+
+    // Presence still loading: neither query starts.
+    autoStartCalls.clear();
+    queryState.set('value_table_presence', {
+      data: null,
+      loading: true,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: null,
+    });
+    renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+    expect(autoStartCalls.get('value_change_effects')).toEqual([false]);
+    expect(autoStartCalls.get('value_change_effects_unlinked')).toEqual([false]);
+  });
+
+  it('hides retained errored snapshots when autoStart is false and optional tables are absent (M13-M15)', () => {
+    queryState.set('value_table_presence', ok([{ table_name: 'ci_runs_change_id' }]));
+    const retainedError = {
+      data: null,
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: 'Query execution failed',
+    };
+
+    for (const key of ['session_failure_clusters', 'value_session_outcomes', 'value_work_types', 'eval_run_metrics']) {
+      retainedSnapshots.clear();
+      retainedSnapshots.set(key, retainedError);
+      const html = renderToStaticMarkup(
+        <MemoryRouter>
+          <ValuePage />
+        </MemoryRouter>
+      );
+      expect(html, `retained error for ${key} must not render when optional table is absent`).not.toContain(
+        'Query execution failed'
+      );
+    }
+  });
+
+  it('renders populated Panel (e) with suite, work-type chips, n= beside score, sparkline, Fold-in 2 note, invisible-char escaping, and improved on Better/Safe', () => {
+    queryState.set(
+      'value_table_presence',
+      ok([{ table_name: 'harbor_gate_results' }, { table_name: 'benchmark_examples' }])
+    );
+    queryState.set(
+      'value_work_type_chips',
+      ok([{ suite_slug: 'protein-fold', work_types: ['protein-folding-deploy'], example_count: 3 }])
+    );
+    queryState.set(
+      'value_work_types',
+      ok([
+        {
+          suite: 'suites/protein-fold.yaml',
+          suite_slug: 'protein-fold',
+          suite_digest: 'sha-1',
+          run_id: 'job-1',
+          harness: 'claude-code',
+          model: 'coding_default',
+          reasoning_effort: 'high',
+          variant: null,
+          verdict: 'no_detectable_change',
+          pass_at_1: 0.6,
+          baseline_pass_at_1: 0.6,
+          delta: 0,
+          est_list_cost_per_success: null,
+          gated_at: '2026-11-30T10:00:00Z',
+          card_verdict: 'Safe',
+          card_costs_more: 'false',
+          p50_sec: 45,
+          p95_sec: 120,
+          trial_count: 10,
+        },
+        {
+          suite: 'suites/protein-fold.yaml',
+          suite_slug: 'protein-fold',
+          suite_digest: 'sha-1',
+          run_id: 'job-2',
+          harness: 'claude-code',
+          model: 'coding_default',
+          reasoning_effort: 'high',
+          variant: null,
+          verdict: 'improvement',
+          pass_at_1: 0.8,
+          baseline_pass_at_1: 0.6,
+          delta: 0.2,
+          est_list_cost_per_success: null,
+          gated_at: '2026-12-01T10:00:00Z',
+          card_verdict: 'Better',
+          card_costs_more: 'false',
+          p50_sec: 40,
+          p95_sec: 100,
+          trial_count: 10,
+        },
+      ])
+    );
+    queryState.set(
+      'eval_run_metrics',
+      ok([
+        { run_id: 'job-1', metric_name: 'schema\u200B_ok', avg_score: 0.7, trial_count: 10 },
+        { run_id: 'job-2', metric_name: 'schema\u200B_ok', avg_score: 0.82, trial_count: 10 },
+      ])
+    );
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+
+    expect(html).toContain('Your metrics');
+    expect(html).toContain('schema&lt;U+200B&gt;_ok');
+    expect(html).toContain('protein-fold.yaml');
+    expect(html).toContain('claude-code · coding_default · high');
+    expect(html).toContain('protein-folding-deploy');
+    expect(html).toContain('82% (n=10)');
+    expect(html).toContain('<svg');
+    expect(html).toContain('improved +12.0 pp (n=10)');
+    expect(html).toMatch(
+      /Hack marks made in review after a run was gated apply from that run(?:&#x27;|&#39;|')s next gate\./
+    );
+  });
+
+  it.each(['no_breakage', 'inconclusive', 'incomplete', 'worse', 'broken'])(
+    'Panel (e) labels positive delta as "measured on <n> trials" and NEVER "improved" when verdict is %s',
+    (cardVerdict) => {
+      queryState.set('value_table_presence', ok([{ table_name: 'harbor_gate_results' }]));
+      queryState.set(
+        'value_work_types',
+        ok([
+          {
+            suite: 'suites/core.yaml',
+            suite_slug: 'core',
+            suite_digest: 'sha-1',
+            run_id: 'job-prev',
+            harness: 'claude-code',
+            model: 'coding_default',
+            reasoning_effort: 'high',
+            variant: null,
+            verdict: 'no_detectable_change',
+            pass_at_1: 0.5,
+            baseline_pass_at_1: 0.5,
+            delta: 0,
+            est_list_cost_per_success: null,
+            gated_at: '2026-11-30T10:00:00Z',
+            card_verdict: 'no_breakage',
+            card_costs_more: 'false',
+            p50_sec: 45,
+            p95_sec: 120,
+            trial_count: 10,
+          },
+          {
+            suite: 'suites/core.yaml',
+            suite_slug: 'core',
+            suite_digest: 'sha-1',
+            run_id: 'job-latest',
+            harness: 'claude-code',
+            model: 'coding_default',
+            reasoning_effort: 'high',
+            variant: null,
+            verdict: cardVerdict,
+            pass_at_1: 0.7,
+            baseline_pass_at_1: 0.5,
+            delta: 0.2,
+            est_list_cost_per_success: null,
+            gated_at: '2026-12-01T10:00:00Z',
+            card_verdict: cardVerdict,
+            card_costs_more: 'false',
+            p50_sec: 40,
+            p95_sec: 100,
+            trial_count: 10,
+          },
+        ])
+      );
+      queryState.set(
+        'eval_run_metrics',
+        ok([
+          { run_id: 'job-prev', metric_name: 'lint_clean', avg_score: 0.6, trial_count: 10 },
+          { run_id: 'job-latest', metric_name: 'lint_clean', avg_score: 0.72, trial_count: 10 },
+        ])
+      );
+
+      const html = renderToStaticMarkup(
+        <MemoryRouter>
+          <ValuePage />
+        </MemoryRouter>
+      );
+
+      expect(html).toContain('72% (n=10)');
+      expect(html).toContain('+12.0 pp — measured on 10 trials');
+      expect(html).not.toContain('improved +12.0 pp');
+      expect(html).not.toMatch(/improved\s+\+/);
+    }
+  );
+
+  it.each([
+    { field: 'harness', a: 'claude-code', b: 'codex' },
+    { field: 'model', a: 'coding_default', b: 'coding_fast' },
+    { field: 'variant', a: 'baseline', b: 'candidate' },
+    { field: 'reasoning_effort', a: 'medium', b: 'high' },
+    { field: 'suite_digest', a: 'sha-1', b: 'sha-2' },
+  ] as const)(
+    'Panel (e) scopes trends and deltas to the full gate slot and never mixes across $field',
+    ({ field, a, b }) => {
+      const base = {
+        suite: 'suites/protein-fold.yaml',
+        suite_slug: 'protein-fold',
+        suite_digest: 'sha-1',
+        harness: 'claude-code',
+        model: 'coding_default',
+        reasoning_effort: 'high',
+        variant: 'baseline',
+        est_list_cost_per_success: null,
+        card_costs_more: 'false',
+      };
+      queryState.set('value_table_presence', ok([{ table_name: 'harbor_gate_results' }]));
+      queryState.set(
+        'value_work_types',
+        ok([
+          {
+            ...base,
+            run_id: 'job-slot-a',
+            [field]: a,
+            verdict: 'safe',
+            pass_at_1: 0.6,
+            baseline_pass_at_1: 0.6,
+            delta: 0,
+            gated_at: '2026-11-30T10:00:00Z',
+            card_verdict: 'Safe',
+            p50_sec: 45,
+            p95_sec: 120,
+            trial_count: 10,
+          },
+          {
+            ...base,
+            run_id: 'job-slot-b',
+            [field]: b,
+            verdict: 'improvement',
+            pass_at_1: 0.9,
+            baseline_pass_at_1: 0.6,
+            delta: 0.3,
+            gated_at: '2026-12-01T10:00:00Z',
+            card_verdict: 'Better',
+            p50_sec: 40,
+            p95_sec: 100,
+            trial_count: 10,
+          },
+        ])
+      );
+      queryState.set(
+        'eval_run_metrics',
+        ok([
+          { run_id: 'job-slot-a', metric_name: 'schema_ok', avg_score: 0.6, trial_count: 10 },
+          { run_id: 'job-slot-b', metric_name: 'schema_ok', avg_score: 0.9, trial_count: 10 },
+        ])
+      );
+
+      const html = renderToStaticMarkup(
+        <MemoryRouter>
+          <ValuePage />
+        </MemoryRouter>
+      );
+
+      expect(html).toContain('60% (n=10)');
+      expect(html).toContain('90% (n=10)');
+      expect(html).not.toContain('improved');
+      expect(html).not.toMatch(/\bpp\b/);
+    }
+  );
+
+  it('Panel (e) surfaces Query execution failed when harbor_gate_results is present and eval_run_metrics fails', () => {
+    queryState.set('value_table_presence', ok([{ table_name: 'harbor_gate_results' }]));
+    queryState.set('eval_run_metrics', {
+      data: null,
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: 'Query execution failed',
+    });
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+
+    expect(html).toContain('Your metrics');
+    expect(html).toContain('Query execution failed');
+  });
+});

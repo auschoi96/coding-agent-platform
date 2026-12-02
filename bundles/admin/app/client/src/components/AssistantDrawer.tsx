@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation } from 'react-router';
 import {
   Alert,
@@ -6,6 +6,7 @@ import {
   AlertTitle,
   Badge,
   Button,
+  Checkbox,
   Collapsible,
   CollapsibleContent,
   CollapsibleTrigger,
@@ -44,24 +45,51 @@ import {
   XCircle,
 } from 'lucide-react';
 import { DraftRunWatch } from '@/components/DraftRunWatch';
+import { SkillProposalDetails } from '@/components/SkillProposalDetails';
+import {
+  CAP_RECHECK_SETUP_EVENT,
+  CAP_SETUP_STATE_CHANGED_EVENT,
+  isSetupCompletedOrDismissed,
+} from '@/components/GettingStartedCard';
+import { KitContext } from '@/lib/kit';
+import {
+  ASSISTANT_EMPTY_STATE_LEAD,
+  FIRST_TIMER_STARTER_PROMPTS,
+  OPERATIONAL_STARTER_PROMPTS,
+} from '../../../shared/tour-content';
+import { formatFallbackCompatibilityAckLabel } from '../../../shared/parts-types';
 import {
   AssistantApiError,
   DRAFT_EXPIRED_MESSAGE,
   EMPTY_USAGE_TOTALS,
+  KIT_YAML_COMMENTS_DROP_NOTICE,
   MAX_CHAT_MESSAGE_BYTES,
+  OFFER_SYSTEM_AI_ACK_LABEL,
+  PRICES_UNKNOWN_NOTE,
   TRACE_TRANSPARENCY_NOTE,
   addUsageTotals,
   confirmAssistantDraft,
   deleteAssistantSession,
+  escapeInvisibleChars,
   extractPageContext,
+  formatDiffValue,
   formatUsageFooter,
   getAssistantSession,
   listAssistantSessions,
   safeRelativeChangeUrl,
   shortToolName,
+  splitInvisibleChars,
   streamAssistantChat,
   type ConfirmDraftResponse,
 } from '@/lib/assistant';
+import {
+  beginOptimisticDelete,
+  beginOptimisticUpsert,
+  reconcileSessions,
+  rollbackOptimisticDelete,
+  rollbackOptimisticUpsert,
+  type OptimisticUpsertSnapshot,
+} from '@/lib/assistant-optimistic';
 import type {
   AssistantMessage,
   AssistantSessionSummary,
@@ -84,20 +112,31 @@ interface DraftCardState {
   nextAction?: string | null;
 }
 
-const STARTER_PROMPTS = [
-  'Check kit install status and recent approvals',
-  'Summarize recent Harbor eval runs and any gate regressions',
-  'Check gateway health and upcoming secret expiries',
-];
+function EscapedText({ text }: { text: string }) {
+  const segments = splitInvisibleChars(text);
+  return (
+    <>
+      {segments.map((seg) =>
+        seg.invisible ? (
+          <span key={`${seg.offset}-inv`} className="rounded bg-destructive/15 px-0.5 font-semibold text-destructive">
+            {seg.text}
+          </span>
+        ) : (
+          <span key={`${seg.offset}-txt`}>{seg.text}</span>
+        )
+      )}
+    </>
+  );
+}
 
 function formatParamValue(val: unknown): string {
-  if (typeof val === 'string') return val;
+  if (typeof val === 'string') return escapeInvisibleChars(val);
   if (typeof val === 'number' || typeof val === 'boolean') return String(val);
-  if (Array.isArray(val)) return val.map((v) => String(v)).join(', ');
+  if (Array.isArray(val)) return escapeInvisibleChars(val.map((v) => String(v)).join(', '));
   try {
-    return JSON.stringify(val);
+    return escapeInvisibleChars(JSON.stringify(val));
   } catch {
-    return String(val);
+    return escapeInvisibleChars(String(val));
   }
 }
 
@@ -153,9 +192,17 @@ function ToolActivityCollapsible({
             </Badge>
           </div>
         ))}
-        {toolEvents.map((ev, idx) => (
+        {(() => {
+          const counts = new Map<string, number>();
+          return toolEvents.map((ev) => {
+            const base = `${ev.toolName}-${ev.kind}-${ev.durationMs ?? 'na'}`;
+            const seq = (counts.get(base) ?? 0) + 1;
+            counts.set(base, seq);
+            return { ev, rowKey: `${base}-${seq}` };
+          });
+        })().map(({ ev, rowKey }) => (
           <div
-            key={`${ev.toolName}-${ev.kind}-${ev.durationMs ?? idx}-${idx}`}
+            key={rowKey}
             className="flex flex-wrap items-center justify-between gap-1.5 rounded border border-border/50 bg-background/70 px-2 py-1 text-[11px]"
           >
             <div className="flex flex-wrap items-center gap-1.5 min-w-0">
@@ -192,7 +239,7 @@ function ToolActivityCollapsible({
   );
 }
 
-function DraftProposalCard({
+export function DraftProposalCard({
   proposal,
   state,
   onConfirm,
@@ -201,59 +248,220 @@ function DraftProposalCard({
 }: {
   proposal: PendingDraftProposal;
   state: DraftCardState;
-  onConfirm: (proposal: PendingDraftProposal) => void;
+  onConfirm: (
+    proposal: PendingDraftProposal,
+    options?: { acknowledgedRisks?: boolean; acknowledgedFallbackCompatibility?: boolean }
+  ) => void;
   onRequestRepropose: (proposal: PendingDraftProposal) => void;
   onNavigate: () => void;
 }) {
+  const [ackedProposalToken, setAckedProposalToken] = useState<string | null>(null);
+  const ackFallbackCompatibility = ackedProposalToken === proposal.proposalToken;
+
+  const fallbackModelForAck =
+    proposal.action === 'add_model_service' && typeof proposal.params.fallbackModel === 'string'
+      ? proposal.params.fallbackModel.trim()
+      : '';
+  const primaryModelForAck =
+    proposal.action === 'add_model_service' && typeof proposal.params.primaryModel === 'string'
+      ? proposal.params.primaryModel.trim()
+      : '';
+  const requiresFallbackAck = Boolean(proposal.requiresFallbackCompatibilityAck) || fallbackModelForAck.length > 0;
+  const fallbackAckLabel = formatFallbackCompatibilityAckLabel(fallbackModelForAck, primaryModelForAck);
+
   const safeChangeLink = state.result
     ? safeRelativeChangeUrl(state.result.changeUrl, state.result.changeId)
     : safeRelativeChangeUrl(null, proposal.changeId);
+  const diffLines = proposal.diffLines ?? [];
+  const hasDiffLines = diffLines.length > 0;
+  const gateWeakeningWarnings = proposal.gateWeakeningWarnings ?? [];
+  const hasRedWarning = proposal.touchesAccess || gateWeakeningWarnings.length > 0;
   const paramEntries = Object.entries(proposal.params).filter(([, v]) => v !== '' && v !== null && v !== undefined);
+
+  const needsRiskAck = Boolean(proposal.requiresRiskAcknowledgement || proposal.action === 'offer_system_ai_model');
+  const [ackedToken, setAckedToken] = useState<string | null>(null);
+  const riskAcknowledged = ackedToken === proposal.proposalToken;
+
+  const isSafety = Boolean(proposal.isSafetyControl || needsRiskAck);
+  const confirmDisabled =
+    state.status === 'confirming' || state.status === 'expired' || (needsRiskAck && !riskAcknowledged);
+  const safeSummary = escapeInvisibleChars(proposal.summary);
 
   return (
     <div
+      data-safety-control={isSafety ? 'true' : undefined}
       className={
-        proposal.touchesAccess
-          ? 'rounded-lg border-2 border-destructive/50 bg-destructive/5 p-3 space-y-2.5 text-xs'
-          : 'rounded-lg border border-primary/35 bg-primary/5 p-3 space-y-2.5 text-xs'
+        isSafety
+          ? 'rounded-lg border-2 border-destructive bg-destructive/10 p-3 space-y-2.5 text-xs'
+          : hasRedWarning
+            ? 'rounded-lg border-2 border-destructive/50 bg-destructive/5 p-3 space-y-2.5 text-xs'
+            : 'rounded-lg border border-primary/35 bg-primary/5 p-3 space-y-2.5 text-xs'
       }
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1.5">
-          <FilePlus2 className="size-3.5 text-primary shrink-0" />
+          <FilePlus2 className={isSafety ? 'size-3.5 text-destructive shrink-0' : 'size-3.5 text-primary shrink-0'} />
           <span className="font-semibold text-foreground">Proposed Draft Change Set</span>
-          <Badge variant="secondary" className="font-mono text-[10px]">
-            {proposal.action}
+          <Badge variant={isSafety ? 'destructive' : 'secondary'} className="font-mono text-[10px]">
+            {escapeInvisibleChars(proposal.displayAction ?? proposal.action)}
           </Badge>
         </div>
         <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-foreground">
-          {proposal.changeId}
+          {escapeInvisibleChars(proposal.changeId)}
         </code>
       </div>
+
+      {isSafety && (
+        <Alert variant="destructive" className="py-2">
+          <ShieldAlert className="size-3.5" />
+          <AlertTitle className="text-xs font-semibold">High-priority safety control</AlertTitle>
+          <AlertDescription className="text-[11px]">{safeSummary}</AlertDescription>
+        </Alert>
+      )}
 
       {proposal.touchesAccess && (
         <Alert variant="destructive" className="py-2">
           <ShieldAlert className="size-3.5" />
           <AlertTitle className="text-xs font-semibold">Access-impacting change</AlertTitle>
           <AlertDescription className="text-[11px]">
-            This proposal modifies workspace model access grants. Review the red access banner on the plain-language
+            This proposal modifies workspace access settings. Review the red access banner on the plain-language
             approval card before approving.
           </AlertDescription>
         </Alert>
       )}
 
-      <p className="text-foreground leading-relaxed">{proposal.summary}</p>
+      {proposal.warnings && proposal.warnings.length > 0 && (
+        <Alert
+          variant={isSafety ? 'destructive' : undefined}
+          className={isSafety ? 'py-2' : 'border-warning/50 bg-warning/10 py-2'}
+        >
+          <AlertTriangle className={isSafety ? 'size-3.5' : 'size-3.5 text-warning-foreground'} />
+          <AlertTitle className="text-xs font-semibold">Important warnings</AlertTitle>
+          <AlertDescription className="text-[11px]">
+            <ul className="list-disc pl-4 space-y-1">
+              {proposal.warnings.map((w) => (
+                <li key={w}>{escapeInvisibleChars(w)}</li>
+              ))}
+            </ul>
+          </AlertDescription>
+        </Alert>
+      )}
 
-      {paramEntries.length > 0 && (
+      {gateWeakeningWarnings.length > 0 && (
+        <Alert variant="destructive" className="border-destructive/50 bg-destructive/10 py-2 text-destructive">
+          <ShieldAlert className="size-3.5 text-destructive" />
+          <AlertTitle className="text-xs font-semibold uppercase tracking-wide text-destructive">
+            Weakens eval quality gate ({gateWeakeningWarnings.length})
+          </AlertTitle>
+          <AlertDescription className="text-[11px]">
+            <ul className="list-disc pl-4 space-y-0.5 font-mono text-destructive break-words">
+              {gateWeakeningWarnings.map((warning) => (
+                <li key={warning}>
+                  <EscapedText text={warning} />
+                </li>
+              ))}
+            </ul>
+          </AlertDescription>
+        </Alert>
+      )}
+
+      {proposal.kitYamlHasComments && (
+        <Alert className="border-warning/50 bg-warning/10 py-2">
+          <AlertTriangle className="size-3.5 text-warning-foreground" />
+          <AlertTitle className="text-xs font-semibold">YAML comments notice</AlertTitle>
+          <AlertDescription className="text-[11px]">{KIT_YAML_COMMENTS_DROP_NOTICE}</AlertDescription>
+        </Alert>
+      )}
+
+      <p className="text-foreground leading-relaxed">
+        <EscapedText text={proposal.summary} />
+      </p>
+
+      {proposal.action === 'edit_prices' && (
+        <p className="rounded border border-border/60 bg-muted/40 px-2.5 py-1.5 text-[11px] font-medium text-foreground">
+          {PRICES_UNKNOWN_NOTE}
+        </p>
+      )}
+
+      {hasDiffLines && (
+        <div className="rounded border border-border/70 bg-background/90 overflow-hidden">
+          <div className="flex items-center justify-between gap-2 border-b border-border/60 bg-muted/40 px-2.5 py-1.5 text-[10.5px] font-medium text-muted-foreground">
+            <span>Server-computed diff from installed inputs</span>
+            <span className="font-mono">
+              {diffLines.length} change{diffLines.length === 1 ? '' : 's'}
+            </span>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full border-collapse text-[11px]">
+              <thead>
+                <tr className="border-b border-border/50 bg-muted/20 text-left text-[10px] uppercase tracking-wider text-muted-foreground">
+                  <th className="px-2 py-1 font-medium">File</th>
+                  <th className="px-2 py-1 font-medium">Path</th>
+                  <th className="px-2 py-1 font-medium">Old → New</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border/40">
+                {diffLines.map((line) => (
+                  <tr
+                    key={`${line.file}:${line.path}:${line.op}:${formatDiffValue(line.oldValue, 'old')}:${formatDiffValue(line.newValue, 'new')}`}
+                    className={line.accessImpact ? 'bg-destructive/5' : undefined}
+                  >
+                    <td className="px-2 py-1.5 align-top font-mono text-[10.5px] text-muted-foreground whitespace-nowrap">
+                      <EscapedText text={line.file} />
+                    </td>
+                    <td className="px-2 py-1.5 align-top font-mono text-[10.5px] text-foreground break-all">
+                      <div className="flex flex-wrap items-center gap-1">
+                        <span>
+                          <EscapedText text={line.path} />
+                        </span>
+                        {line.accessImpact && (
+                          <Badge variant="destructive" className="text-[9px] px-1 py-0 leading-tight">
+                            access
+                          </Badge>
+                        )}
+                      </div>
+                    </td>
+                    <td className="px-2 py-1.5 align-top font-mono text-[10.5px] break-all">
+                      <span className="inline-block rounded bg-destructive/10 px-1 py-0.5 text-destructive line-through decoration-destructive/60 whitespace-pre-wrap">
+                        <EscapedText text={formatDiffValue(line.oldValue, 'old')} />
+                      </span>
+                      <span className="mx-1 text-muted-foreground" aria-label="to">
+                        →
+                      </span>
+                      <span className="inline-block rounded bg-success/15 px-1 py-0.5 text-foreground font-medium whitespace-pre-wrap">
+                        <EscapedText text={formatDiffValue(line.newValue, 'new')} />
+                      </span>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {!hasDiffLines && paramEntries.length > 0 && (
         <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 rounded border border-border/60 bg-background/80 px-2.5 py-2 text-[11px]">
           {paramEntries.map(([k, v]) => (
             <div key={k} className="contents">
-              <dt className="font-mono text-muted-foreground">{k}</dt>
+              <dt className="font-mono text-muted-foreground">{escapeInvisibleChars(k)}</dt>
               <dd className="font-mono text-foreground break-all">{formatParamValue(v)}</dd>
             </div>
           ))}
         </dl>
       )}
+
+      {needsRiskAck && state.status !== 'confirmed' && (
+        <label className="flex items-start gap-2 rounded-md border border-destructive/50 bg-background/90 px-2.5 py-2 text-[11px] font-medium text-foreground cursor-pointer">
+          <Checkbox
+            checked={riskAcknowledged}
+            onCheckedChange={(checked) => setAckedToken(checked === true ? proposal.proposalToken : null)}
+            aria-label={OFFER_SYSTEM_AI_ACK_LABEL}
+          />
+          <span>{OFFER_SYSTEM_AI_ACK_LABEL}</span>
+        </label>
+      )}
+      <SkillProposalDetails proposal={proposal} />
 
       {state.status === 'expired' && (
         <Alert className="border-warning/40 bg-warning/10 py-2">
@@ -276,6 +484,30 @@ function DraftProposalCard({
             {state.nextAction && <p className="text-muted-foreground">Next step: {state.nextAction}</p>}
           </AlertDescription>
         </Alert>
+      )}
+
+      {proposal.warnings && proposal.warnings.length > 0 && (
+        <Alert className="border-warning/50 bg-warning/10 py-2">
+          <AlertTriangle className="size-3.5 text-warning-foreground" />
+          <AlertTitle className="text-xs font-semibold">Checks before applying</AlertTitle>
+          <AlertDescription className="space-y-1 text-[11px]">
+            {proposal.warnings.map((w) => (
+              <div key={w}>{w}</div>
+            ))}
+          </AlertDescription>
+        </Alert>
+      )}
+
+      {requiresFallbackAck && (
+        <label className="flex items-start gap-2 rounded-md border border-warning/60 bg-warning/10 p-2 text-[11px] font-medium text-foreground cursor-pointer">
+          <input
+            type="checkbox"
+            aria-label="Assistant fallback compatibility acknowledgement"
+            checked={ackFallbackCompatibility === true}
+            onChange={(e) => setAckedProposalToken(e.target.checked === true ? proposal.proposalToken : null)}
+          />
+          <span>{fallbackAckLabel}</span>
+        </label>
       )}
 
       {state.status === 'confirmed' && state.result ? (
@@ -302,8 +534,16 @@ function DraftProposalCard({
           <Button
             type="button"
             size="sm"
-            disabled={state.status === 'confirming' || state.status === 'expired'}
-            onClick={() => onConfirm(proposal)}
+            variant={isSafety ? 'destructive' : 'default'}
+            disabled={confirmDisabled || (requiresFallbackAck && ackFallbackCompatibility !== true)}
+            onClick={() => {
+              if (needsRiskAck && riskAcknowledged !== true) return;
+              if (requiresFallbackAck && ackFallbackCompatibility !== true) return;
+              const opts: { acknowledgedRisks?: boolean; acknowledgedFallbackCompatibility?: boolean } = {};
+              if (needsRiskAck) opts.acknowledgedRisks = true;
+              if (requiresFallbackAck) opts.acknowledgedFallbackCompatibility = true;
+              onConfirm(proposal, Object.keys(opts).length > 0 ? opts : undefined);
+            }}
           >
             {state.status === 'confirming' ? (
               <>
@@ -320,9 +560,50 @@ function DraftProposalCard({
   );
 }
 
-export function AssistantDrawer({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
+export function AssistantDrawer({
+  open,
+  onOpenChange,
+  nonModal = false,
+  prefillPrompt = null,
+  onPrefillConsumed,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  nonModal?: boolean;
+  prefillPrompt?: string | null;
+  onPrefillConsumed?: () => void;
+}) {
+  const kit = useContext(KitContext);
   const { pathname, search } = useLocation();
   const pageContext = useMemo(() => extractPageContext(pathname, search), [pathname, search]);
+  const [setupRevision, setSetupRevision] = useState(0);
+
+  useEffect(() => {
+    if (open && prefillPrompt) {
+      setInput(prefillPrompt);
+      onPrefillConsumed?.();
+    }
+  }, [open, prefillPrompt, onPrefillConsumed]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const bump = () => setSetupRevision((n) => n + 1);
+    window.addEventListener(CAP_SETUP_STATE_CHANGED_EVENT, bump);
+    window.addEventListener(CAP_RECHECK_SETUP_EVENT, bump);
+    return () => {
+      window.removeEventListener(CAP_SETUP_STATE_CHANGED_EVENT, bump);
+      window.removeEventListener(CAP_RECHECK_SETUP_EVENT, bump);
+    };
+  }, []);
+
+  const starterPrompts = useMemo(() => {
+    void setupRevision;
+    void open;
+    const setupDone = kit ? isSetupCompletedOrDismissed(kit.catalog, kit.user) : false;
+    return setupDone
+      ? [...OPERATIONAL_STARTER_PROMPTS]
+      : [...FIRST_TIMER_STARTER_PROMPTS, ...OPERATIONAL_STARTER_PROMPTS];
+  }, [kit, open, setupRevision]);
 
   const [sessions, setSessions] = useState<AssistantSessionSummary[]>([]);
   const [sessionsLoading, setSessionsLoading] = useState(false);
@@ -341,16 +622,32 @@ export function AssistantDrawer({ open, onOpenChange }: { open: boolean; onOpenC
   const [streamingSubagents, setStreamingSubagents] = useState<SubagentActivityItem[]>([]);
   const [streamingDrafts, setStreamingDrafts] = useState<PendingDraftProposal[]>([]);
   const [streamError, setStreamError] = useState<{ message: string; nextAction?: string | null } | null>(null);
+  const [sessionActionError, setSessionActionError] = useState<{
+    message: string;
+    nextAction?: string | null;
+  } | null>(null);
   const [draftStates, setDraftStates] = useState<Record<string, DraftCardState>>({});
 
   const abortRef = useRef<AbortController | null>(null);
   const scrollAnchorRef = useRef<HTMLDivElement | null>(null);
+  const pendingDeletesRef = useRef<Set<string>>(new Set());
+  const sessionsRef = useRef<AssistantSessionSummary[]>(sessions);
+  const sessionIdRef = useRef<string | null>(sessionId);
+  const sessionTitleRef = useRef<string>(sessionTitle);
+  const sessionUsageRef = useRef<AssistantUsageTotals>(sessionUsage);
+  const streamingRef = useRef<boolean>(streaming);
+
+  sessionsRef.current = sessions;
+  sessionIdRef.current = sessionId;
+  sessionTitleRef.current = sessionTitle;
+  sessionUsageRef.current = sessionUsage;
+  streamingRef.current = streaming;
 
   const refreshSessions = useCallback(async () => {
     setSessionsLoading(true);
     try {
       const data = await listAssistantSessions();
-      setSessions(data.sessions ?? []);
+      setSessions(reconcileSessions(data.sessions ?? [], pendingDeletesRef.current));
       setSessionsSetupNote(data.tableMissing ? (data.setupNote ?? null) : null);
     } catch {
       // Non-fatal: drawer still works even if session history query fails.
@@ -413,19 +710,58 @@ export function AssistantDrawer({ open, onOpenChange }: { open: boolean; onOpenC
     }
   }, []);
 
+  const handleDeleteSession = useCallback(
+    async (targetSessionId: string) => {
+      const prevSessionId = sessionIdRef.current;
+      const prevSessionTitle = sessionTitleRef.current;
+      const prevMessages = messages;
+      const prevSessionUsage = sessionUsageRef.current;
+      const prevDraftStates = draftStates;
+
+      const {
+        sessions: nextSessionsSnapshot,
+        clearSelection,
+        snapshot,
+      } = beginOptimisticDelete(sessionsRef.current, targetSessionId, prevSessionId);
+      sessionsRef.current = nextSessionsSnapshot;
+
+      pendingDeletesRef.current.add(targetSessionId);
+      setSessionActionError(null);
+      setSessions((prev) => beginOptimisticDelete(prev, targetSessionId, prevSessionId).sessions);
+      if (clearSelection) {
+        startNewChat();
+      }
+
+      try {
+        await deleteAssistantSession(targetSessionId);
+      } catch (e) {
+        if (e instanceof AssistantApiError && e.status === 404) {
+          // Session is already gone on the server; keep optimistic deleted state.
+          return;
+        }
+        setSessions((prev) => rollbackOptimisticDelete(prev, snapshot));
+        if (snapshot.wasActive && sessionIdRef.current === null && !streamingRef.current) {
+          setSessionId(prevSessionId);
+          setSessionTitle(prevSessionTitle);
+          setMessages(prevMessages);
+          setSessionUsage(prevSessionUsage);
+          setDraftStates(prevDraftStates);
+        }
+        setSessionActionError({
+          message: e instanceof Error ? e.message : String(e),
+          nextAction: e instanceof AssistantApiError ? e.nextAction : null,
+        });
+      } finally {
+        pendingDeletesRef.current.delete(targetSessionId);
+      }
+    },
+    [draftStates, messages, startNewChat]
+  );
+
   const handleDeleteCurrentSession = useCallback(async () => {
     if (!sessionId) return;
-    try {
-      await deleteAssistantSession(sessionId);
-      startNewChat();
-      void refreshSessions();
-    } catch (e) {
-      setStreamError({
-        message: e instanceof Error ? e.message : String(e),
-        nextAction: e instanceof AssistantApiError ? e.nextAction : null,
-      });
-    }
-  }, [refreshSessions, sessionId, startNewChat]);
+    await handleDeleteSession(sessionId);
+  }, [handleDeleteSession, sessionId]);
 
   const sendMessage = useCallback(
     async (rawText: string) => {
@@ -447,6 +783,7 @@ export function AssistantDrawer({ open, onOpenChange }: { open: boolean; onOpenC
 
       setInput('');
       setStreamError(null);
+      setSessionActionError(null);
       setMessages((prev) => [...prev, userMsg]);
       setStreaming(true);
       setStreamingText('');
@@ -457,10 +794,26 @@ export function AssistantDrawer({ open, onOpenChange }: { open: boolean; onOpenC
       const ctrl = new AbortController();
       abortRef.current = ctrl;
 
+      const prevSessionId = sessionId;
+      const prevSessionTitle = sessionTitleRef.current;
       let receivedDone = false;
+      let upsertSnapshot: OptimisticUpsertSnapshot | null = null;
       let accText = '';
       const accTools: AssistantToolEvent[] = [];
       const accDrafts: PendingDraftProposal[] = [];
+
+      const rollbackTurnSession = () => {
+        if (receivedDone) return;
+        const snap = upsertSnapshot;
+        upsertSnapshot = null;
+        if (snap) {
+          setSessions((prev) => rollbackOptimisticUpsert(prev, snap));
+        }
+        if (!prevSessionId) {
+          setSessionId(null);
+          setSessionTitle(prevSessionTitle);
+        }
+      };
 
       try {
         await streamAssistantChat({
@@ -473,6 +826,20 @@ export function AssistantDrawer({ open, onOpenChange }: { open: boolean; onOpenC
             if (evt.type === 'session') {
               setSessionId(evt.sessionId);
               setSessionTitle(evt.title);
+              const entry: AssistantSessionSummary = {
+                sessionId: evt.sessionId,
+                title: evt.title,
+                createdAt: evt.createdAt,
+                updatedAt: new Date().toISOString(),
+                expiresAt: evt.expiresAt,
+                usage: sessionUsageRef.current,
+              };
+              if (!upsertSnapshot) {
+                const res = beginOptimisticUpsert(sessionsRef.current, entry);
+                upsertSnapshot = res.snapshot;
+                sessionsRef.current = res.sessions;
+              }
+              setSessions((prev) => beginOptimisticUpsert(prev, entry).sessions);
             } else if (evt.type === 'delta') {
               accText += evt.text;
               setStreamingText(accText);
@@ -502,14 +869,31 @@ export function AssistantDrawer({ open, onOpenChange }: { open: boolean; onOpenC
               setStreamingTools([]);
               setStreamingSubagents([]);
               setStreamingDrafts([]);
+              const existing = sessionsRef.current.find((s) => s.sessionId === evt.sessionId);
+              const entry: AssistantSessionSummary = {
+                sessionId: evt.sessionId,
+                title: existing?.title ?? sessionTitleRef.current,
+                createdAt: existing?.createdAt ?? evt.message.createdAt,
+                updatedAt: evt.message.createdAt,
+                expiresAt: existing?.expiresAt ?? new Date(Date.now() + 7 * 86400_000).toISOString(),
+                usage: addUsageTotals(sessionUsageRef.current, evt.usage),
+              };
+              if (!upsertSnapshot) {
+                const res = beginOptimisticUpsert(sessionsRef.current, entry);
+                upsertSnapshot = res.snapshot;
+                sessionsRef.current = res.sessions;
+              }
+              setSessions((prev) => beginOptimisticUpsert(prev, entry).sessions);
               void refreshSessions();
             } else if (evt.type === 'error') {
+              rollbackTurnSession();
               setStreamError({ message: evt.error, nextAction: evt.nextAction ?? null });
             }
           },
         });
       } catch (e) {
         if (!(e instanceof DOMException && e.name === 'AbortError')) {
+          rollbackTurnSession();
           setStreamError({
             message: e instanceof Error ? e.message : String(e),
             nextAction: e instanceof AssistantApiError ? e.nextAction : null,
@@ -540,33 +924,39 @@ export function AssistantDrawer({ open, onOpenChange }: { open: boolean; onOpenC
     [pageContext, refreshSessions, sessionId, streaming]
   );
 
-  const handleConfirmDraft = useCallback(async (proposal: PendingDraftProposal) => {
-    const key = proposal.proposalToken;
-    setDraftStates((prev) => ({ ...prev, [key]: { status: 'confirming' } }));
-    try {
-      const result = await confirmAssistantDraft(proposal.proposalToken);
-      setDraftStates((prev) => ({
-        ...prev,
-        [key]: { status: 'confirmed', result },
-      }));
-    } catch (e) {
-      if (e instanceof AssistantApiError && e.status === 410) {
+  const handleConfirmDraft = useCallback(
+    async (
+      proposal: PendingDraftProposal,
+      options?: { acknowledgedRisks?: boolean; acknowledgedFallbackCompatibility?: boolean }
+    ) => {
+      const key = proposal.proposalToken;
+      setDraftStates((prev) => ({ ...prev, [key]: { status: 'confirming' } }));
+      try {
+        const result = await confirmAssistantDraft(proposal.proposalToken, options);
         setDraftStates((prev) => ({
           ...prev,
-          [key]: { status: 'expired', error: e.message || DRAFT_EXPIRED_MESSAGE },
+          [key]: { status: 'confirmed', result },
         }));
-      } else {
-        setDraftStates((prev) => ({
-          ...prev,
-          [key]: {
-            status: 'error',
-            error: e instanceof Error ? e.message : String(e),
-            nextAction: e instanceof AssistantApiError ? e.nextAction : null,
-          },
-        }));
+      } catch (e) {
+        if (e instanceof AssistantApiError && e.status === 410) {
+          setDraftStates((prev) => ({
+            ...prev,
+            [key]: { status: 'expired', error: e.message || DRAFT_EXPIRED_MESSAGE },
+          }));
+        } else {
+          setDraftStates((prev) => ({
+            ...prev,
+            [key]: {
+              status: 'error',
+              error: e instanceof Error ? e.message : String(e),
+              nextAction: e instanceof AssistantApiError ? e.nextAction : null,
+            },
+          }));
+        }
       }
-    }
-  }, []);
+    },
+    []
+  );
 
   const handleRequestRepropose = useCallback(
     (proposal: PendingDraftProposal) => {
@@ -585,7 +975,7 @@ export function AssistantDrawer({ open, onOpenChange }: { open: boolean; onOpenC
       : pageContext.pathname;
 
   return (
-    <Sheet open={open} onOpenChange={onOpenChange}>
+    <Sheet open={open} onOpenChange={onOpenChange} modal={!nonModal}>
       <SheetContent side="right" className="w-full sm:max-w-[540px] p-0 flex flex-col gap-0">
         <SheetHeader className="border-b border-border px-4 py-3 space-y-2">
           <div className="flex items-center justify-between gap-2 pr-6">
@@ -658,17 +1048,35 @@ export function AssistantDrawer({ open, onOpenChange }: { open: boolean; onOpenC
               {sessionsSetupNote}
             </div>
           )}
+
+          {sessionActionError && (
+            <Alert variant="destructive" role="alert" className="py-2">
+              <AlertTitle className="text-xs font-semibold flex items-center justify-between gap-2">
+                <span>Could not update conversation</span>
+                <button
+                  type="button"
+                  className="text-[10px] font-normal underline opacity-80 hover:opacity-100"
+                  onClick={() => setSessionActionError(null)}
+                >
+                  Dismiss
+                </button>
+              </AlertTitle>
+              <AlertDescription className="text-[11px] space-y-1">
+                <p className="break-words">{sessionActionError.message}</p>
+                {sessionActionError.nextAction && (
+                  <p className="text-muted-foreground">Next step: {sessionActionError.nextAction}</p>
+                )}
+              </AlertDescription>
+            </Alert>
+          )}
         </SheetHeader>
 
         <div className="flex-1 overflow-y-auto px-4 py-4 space-y-4">
           {messages.length === 0 && !streaming && (
             <div className="space-y-3 pt-4">
-              <div className="text-xs text-muted-foreground leading-relaxed">
-                Ask about kit install status, Harbor eval verdicts, change sets, gateway health, or ask to draft a
-                validated change set for human review.
-              </div>
+              <div className="text-xs text-muted-foreground leading-relaxed">{ASSISTANT_EMPTY_STATE_LEAD}</div>
               <div className="space-y-1.5">
-                {STARTER_PROMPTS.map((prompt) => (
+                {starterPrompts.map((prompt) => (
                   <button
                     key={prompt}
                     type="button"
@@ -706,7 +1114,7 @@ export function AssistantDrawer({ open, onOpenChange }: { open: boolean; onOpenC
                       key={proposal.proposalToken}
                       proposal={proposal}
                       state={draftStates[proposal.proposalToken] ?? { status: 'idle' }}
-                      onConfirm={(p) => void handleConfirmDraft(p)}
+                      onConfirm={(p, opts) => void handleConfirmDraft(p, opts)}
                       onRequestRepropose={handleRequestRepropose}
                       onNavigate={() => onOpenChange(false)}
                     />
@@ -736,7 +1144,7 @@ export function AssistantDrawer({ open, onOpenChange }: { open: boolean; onOpenC
                   key={proposal.proposalToken}
                   proposal={proposal}
                   state={draftStates[proposal.proposalToken] ?? { status: 'idle' }}
-                  onConfirm={(p) => void handleConfirmDraft(p)}
+                  onConfirm={(p, opts) => void handleConfirmDraft(p, opts)}
                   onRequestRepropose={handleRequestRepropose}
                   onNavigate={() => onOpenChange(false)}
                 />

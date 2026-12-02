@@ -1,6 +1,7 @@
 import { analytics, createApp, getExecutionContext, server } from '@databricks/appkit';
 import type { Request, Response } from 'express';
 import {
+  ANALYTICS_PLUGIN_CONFIG,
   KIT_BUNDLES,
   decodeExport,
   errorMessage,
@@ -17,7 +18,14 @@ import { registerChanges } from './changes';
 import { registerWorkspaceStatus } from './install-record';
 import { registerBenchmarks } from './benchmarks';
 import { registerDraftRoutes } from './draft';
+import { registerViewerReadiness } from './viewer-readiness';
+import { registerWarmup } from './warmup';
+import { DraftConfirmStore } from './assistant/draft-confirm';
 import { registerAssistantRoutes } from './assistant/routes';
+import { registerGettingStarted } from './getting-started';
+import { registerActionRoutes } from './actions/routes';
+import { registerPartsRoutes } from './parts';
+import { MAX_STAGE_JSON_BODY, StagedSkillStore, registerSkillStagingRoutes } from './skills-staging';
 
 const env = kitEnv();
 
@@ -84,7 +92,7 @@ async function kitServices(): Promise<ServicesResponse> {
 }
 
 createApp({
-  plugins: [server(), analytics()],
+  plugins: [server({ bodyLimit: MAX_STAGE_JSON_BODY }), analytics(ANALYTICS_PLUGIN_CONFIG)],
   disableInternalTelemetry: true,
   onPluginsReady(appkit) {
     const asUser = <T>(req: Request, fn: () => Promise<T>) => appkit.asUser(req).run(() => fn());
@@ -110,11 +118,19 @@ createApp({
       // read-only grants come from infra/terraform/workspace (admin_app_name); only admins can open the app (CAN_USE).
       app.get('/api/cc/model-services', (_req, res) => send(res, kitServices));
       const warehouse = process.env.DATABRICKS_WAREHOUSE_ID ?? '';
+      const draftConfirmStore = new DraftConfirmStore();
+      const stagedSkillStore = new StagedSkillStore();
       registerChanges(app, asUser, { ...env, warehouse }); // M7: plan, approve, apply
-      registerWorkspaceStatus(app, asUser, { ...env, warehouse }); // Clean Room 4a: workspace-mode deploy visibility
+      registerWorkspaceStatus(app, asUser, { ...env, warehouse }, { spApiCall: (_m, path, query) => get(path, query) }); // Clean Room 4a: workspace-mode deploy visibility
       registerBenchmarks(app, asUser, { ...env, warehouse }); // S6b: benchmark wizard
-      registerDraftRoutes(app, asUser, { ...env, warehouse }); // Option A: cap-draft-change adopt & promote-baseline
-      registerAssistantRoutes(app, asUser, { ...env, warehouse }); // M17 Phase 2: In-App Kit Assistant
+      registerSkillStagingRoutes(app, asUser, { ...env, warehouse }, { stagedSkillStore }); // Family C: OBO skill overlay staging
+      registerDraftRoutes(app, asUser, { ...env, warehouse }, { draftConfirmStore, stagedSkillStore }); // Option A + L1c: cap-draft-change
+      registerViewerReadiness(app, asUser, { ...env, warehouse }, { spApiCall: (_m, path, query) => get(path, query) }); // Ext 3: read-only viewer readiness check
+      registerAssistantRoutes(app, asUser, { ...env, warehouse }, { draftConfirmStore, stagedSkillStore, spGet: get }); // M17 Phase 2: In-App Kit Assistant
+      registerGettingStarted(app, asUser, { ...env, warehouse }); // M2: First-Time Experience checklist
+      registerWarmup(app, asUser, { warehouse }); // II-3: lightweight SELECT 1 warehouse warm-up on app open
+      registerActionRoutes(app, asUser, { ...env, warehouse }); // Release L: Closed App Actions Broker
+      registerPartsRoutes(app, asUser, { ...env, warehouse }, { spApiCall: (_m, path, query) => get(path, query) }); // Item 9: Parts & access
     });
   },
 }).catch(console.error);

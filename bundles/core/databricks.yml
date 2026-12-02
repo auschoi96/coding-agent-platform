@@ -30,6 +30,12 @@ variables:
   probe_requests_per_minute:
     description: Request limit for cap-probe on each org model service. A runaway guard; set it to 1 to inject the 429 fault.
     default: 30
+  command_center_group:
+    description: >-
+      A workspace group whose members may use the command center's warehouse, cap-evals (CAN_USE): the command center's users, set
+      once in config/<env>/kit.yaml (command_center_group, beside the app's own CAN_USE in bundles/admin). The default, admins, grants
+      nothing new: workspace admins hold CAN_MANAGE on every warehouse.
+    default: admins
   assistant_requests_per_minute:
     description: Per-user request limit on the admin assistant model service (cap_gateway.cap_assistant).
     default: 30

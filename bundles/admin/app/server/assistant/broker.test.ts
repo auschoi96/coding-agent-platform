@@ -333,4 +333,331 @@ describe('LoopbackBroker', () => {
     }
     expect(b.listenAddress).toBeNull();
   });
+
+  it('records observed destination model from SSE message_start, JSON body, or header while ignoring 3-part *.cap_gateway.* echoes', async () => {
+    const sseBroker = new LoopbackBroker({
+      upstreamFetch: vi.fn(() => {
+        const encoder = new TextEncoder();
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode('event: message_start\ndata: {"type":"message_start","message":'));
+            controller.enqueue(
+              encoder.encode(
+                '{"id":"msg_1","model":"claude-sonnet-5-5-20260929"}}\n\nevent: message_stop\ndata: {}\n\n'
+              )
+            );
+            controller.close();
+          },
+        });
+        return Promise.resolve(new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } }));
+      }),
+    });
+    await sseBroker.start();
+    try {
+      await sseBroker.withTurn(
+        { oboToken: 'dapi_obo_123456', host: 'dbc-test.cloud.databricks.com', model: 'cat.cap_gateway.cap_assistant' },
+        async (turn) => {
+          expect(sseBroker.getObservedModel()).toBeNull();
+          const res = await fetch(`${turn.baseUrl}/v1/messages`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: `Bearer ${turn.brokerKey}` },
+            body: JSON.stringify({ model: 'x', messages: [] }),
+          });
+          await res.text();
+          expect(sseBroker.getObservedModel()).toBe('claude-sonnet-5-5-20260929');
+        }
+      );
+    } finally {
+      await sseBroker.stop();
+    }
+    expect(sseBroker.getObservedModel()).toBeNull();
+
+    const echoBroker = new LoopbackBroker({
+      upstreamFetch: vi.fn(() => {
+        const encoder = new TextEncoder();
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                'event: message_start\ndata: {"type":"message_start","message":{"model":"harness_sandbox_test_catalog.cap_gateway.cap_assistant"}}\n\n'
+              )
+            );
+            controller.close();
+          },
+        });
+        return Promise.resolve(
+          new Response(stream, {
+            status: 200,
+            headers: {
+              'content-type': 'text/event-stream',
+              'x-databricks-destination-model': 'models/system.ai.databricks-claude-sonnet-5-5',
+            },
+          })
+        );
+      }),
+    });
+    await echoBroker.start();
+    try {
+      await echoBroker.withTurn(
+        { oboToken: 'dapi_obo_123456', host: 'dbc-test.cloud.databricks.com', model: 'cat.cap_gateway.cap_assistant' },
+        async (turn) => {
+          const res = await fetch(`${turn.baseUrl}/v1/messages`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: `Bearer ${turn.brokerKey}` },
+            body: JSON.stringify({ model: 'x', messages: [] }),
+          });
+          await res.text();
+          expect(echoBroker.getObservedModel()).toBe('models/system.ai.databricks-claude-sonnet-5-5');
+        }
+      );
+    } finally {
+      await echoBroker.stop();
+    }
+
+    const jsonEchoBroker = new LoopbackBroker({
+      upstreamFetch: vi.fn(() =>
+        Promise.resolve(jsonResponse({ id: 'msg_2', type: 'message', model: 'cat.cap_gateway.cap_assistant' }))
+      ),
+    });
+    await jsonEchoBroker.start();
+    try {
+      await jsonEchoBroker.withTurn(
+        { oboToken: 'dapi_obo_123456', host: 'dbc-test.cloud.databricks.com', model: 'cat.cap_gateway.cap_assistant' },
+        async (turn) => {
+          const res = await fetch(`${turn.baseUrl}/v1/messages`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: `Bearer ${turn.brokerKey}` },
+            body: JSON.stringify({ model: 'x', messages: [] }),
+          });
+          await res.text();
+          expect(jsonEchoBroker.getObservedModel()).toBeNull();
+        }
+      );
+    } finally {
+      await jsonEchoBroker.stop();
+    }
+  });
+
+  it('enforces 200-char cap, 64KB JSON/SSE limits (recovering after oversized SSE line), turn reset, and 2xx-only inspection', async () => {
+    // 1. 200-char cap + turn reset (B6)
+    const longModel = 'm'.repeat(201);
+    let nextResponse: () => Response = () =>
+      new Response(JSON.stringify({ model: longModel }), {
+        status: 200,
+        headers: { 'content-type': 'application/json', 'x-databricks-destination-model': longModel },
+      });
+
+    const broker = new LoopbackBroker({
+      upstreamFetch: vi.fn(() => Promise.resolve(nextResponse())),
+    });
+    await broker.start();
+    try {
+      await broker.withTurn(
+        { oboToken: 'dapi_obo_123456', host: 'dbc-test.cloud.databricks.com', model: 'cat.cap_gateway.cap_assistant' },
+        async (turn) => {
+          await (
+            await fetch(`${turn.baseUrl}/v1/messages`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json', authorization: `Bearer ${turn.brokerKey}` },
+              body: JSON.stringify({ model: 'x', messages: [] }),
+            })
+          ).text();
+          expect(broker.getObservedModel()).toBeNull();
+        }
+      );
+
+      // 2. Non-2xx response (403) must NOT be inspected (B7)
+      nextResponse = () =>
+        new Response(JSON.stringify({ model: 'claude-sonnet-5-5' }), {
+          status: 403,
+          headers: {
+            'content-type': 'application/json',
+            'x-databricks-destination-model': 'claude-sonnet-5-5',
+          },
+        });
+      await broker.withTurn(
+        { oboToken: 'dapi_obo_123456', host: 'dbc-test.cloud.databricks.com', model: 'cat.cap_gateway.cap_assistant' },
+        async (turn) => {
+          await (
+            await fetch(`${turn.baseUrl}/v1/messages`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json', authorization: `Bearer ${turn.brokerKey}` },
+              body: JSON.stringify({ model: 'x', messages: [] }),
+            })
+          ).text();
+          expect(broker.getObservedModel()).toBeNull();
+        }
+      );
+
+      // 3. Oversized (> 64 KB) JSON body must NOT be inspected (B4)
+      nextResponse = () =>
+        new Response(JSON.stringify({ padding: 'x'.repeat(70_000), model: 'claude-sonnet-5-5' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      await broker.withTurn(
+        { oboToken: 'dapi_obo_123456', host: 'dbc-test.cloud.databricks.com', model: 'cat.cap_gateway.cap_assistant' },
+        async (turn) => {
+          await (
+            await fetch(`${turn.baseUrl}/v1/messages`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json', authorization: `Bearer ${turn.brokerKey}` },
+              body: JSON.stringify({ model: 'x', messages: [] }),
+            })
+          ).text();
+          expect(broker.getObservedModel()).toBeNull();
+        }
+      );
+
+      // 4a. Oversized (> 64 KB) SSE line alone is never inspected (B5)
+      nextResponse = () => {
+        const encoder = new TextEncoder();
+        const oversizedLine = `data: {"type":"message_start","message":{"model":"claude-oversized-ignored"},"pad":"${'a'.repeat(70_000)}"}\n\n`;
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode(oversizedLine.slice(0, 40_000)));
+            controller.enqueue(encoder.encode(oversizedLine.slice(40_000)));
+            controller.enqueue(encoder.encode('event: message_stop\ndata: {}\n\n'));
+            controller.close();
+          },
+        });
+        return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      };
+      await broker.withTurn(
+        { oboToken: 'dapi_obo_123456', host: 'dbc-test.cloud.databricks.com', model: 'cat.cap_gateway.cap_assistant' },
+        async (turn) => {
+          await (
+            await fetch(`${turn.baseUrl}/v1/messages`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json', authorization: `Bearer ${turn.brokerKey}` },
+              body: JSON.stringify({ model: 'x', messages: [] }),
+            })
+          ).text();
+          expect(broker.getObservedModel()).toBeNull();
+        }
+      );
+
+      // 4b. Oversized (> 64 KB) SSE line is skipped for model capture (B5), then subsequent normal line IS captured
+      nextResponse = () => {
+        const encoder = new TextEncoder();
+        const oversizedLine = `data: {"type":"message_start","message":{"model":"claude-oversized-ignored"},"pad":"${'a'.repeat(70_000)}"}\n\n`;
+        const normalLine = `data: {"type":"message_start","message":{"model":"claude-sonnet-5-5"}}\n\n`;
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode(oversizedLine.slice(0, 40_000)));
+            controller.enqueue(encoder.encode(oversizedLine.slice(40_000)));
+            controller.enqueue(encoder.encode(normalLine));
+            controller.close();
+          },
+        });
+        return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      };
+      await broker.withTurn(
+        { oboToken: 'dapi_obo_123456', host: 'dbc-test.cloud.databricks.com', model: 'cat.cap_gateway.cap_assistant' },
+        async (turn) => {
+          await (
+            await fetch(`${turn.baseUrl}/v1/messages`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json', authorization: `Bearer ${turn.brokerKey}` },
+              body: JSON.stringify({ model: 'x', messages: [] }),
+            })
+          ).text();
+          expect(broker.getObservedModel()).toBe('claude-sonnet-5-5');
+          expect(broker.getLastPeakSseBufferBytes()).toBe(40_000);
+        }
+      );
+
+      // 5. registerTurn resets lastObservedModel to null immediately (B6)
+      const handle = broker.registerTurn({
+        oboToken: 'dapi_obo_123456',
+        host: 'dbc-test.cloud.databricks.com',
+        model: 'cat.cap_gateway.cap_assistant',
+      });
+      try {
+        expect(broker.getObservedModel()).toBeNull();
+        expect(broker.getLastPeakSseBufferBytes()).toBe(0);
+      } finally {
+        handle.revoke();
+      }
+    } finally {
+      await broker.stop();
+    }
+  });
+
+  it('bounds peak SSE buffer <= 64KB on >64KB chunk without newline and discards oversized tail across chunks (B5a/B5c)', async () => {
+    let nextResponse: () => Response = () => new Response('', { status: 200 });
+    const broker = new LoopbackBroker({
+      upstreamFetch: vi.fn(() => Promise.resolve(nextResponse())),
+    });
+    await broker.start();
+    try {
+      // Sub-case 1: >64KB chunk with NO newline, followed by oversized-line tail ending in \n, followed by valid line.
+      nextResponse = () => {
+        const encoder = new TextEncoder();
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode('x'.repeat(70_000)));
+            controller.enqueue(
+              encoder.encode('data: {"type":"message_start","message":{"model":"claude-oversized-tail"}}\n')
+            );
+            controller.enqueue(
+              encoder.encode('data: {"type":"message_start","message":{"model":"claude-haiku-4-5"}}\n')
+            );
+            controller.close();
+          },
+        });
+        return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      };
+
+      await broker.withTurn(
+        { oboToken: 'dapi_obo_123456', host: 'dbc-test.cloud.databricks.com', model: 'cat.cap_gateway.cap_assistant' },
+        async (turn) => {
+          await (
+            await fetch(`${turn.baseUrl}/v1/messages`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json', authorization: `Bearer ${turn.brokerKey}` },
+              body: JSON.stringify({ model: 'x', messages: [] }),
+            })
+          ).text();
+          expect(broker.getObservedModel()).toBe('claude-haiku-4-5');
+          expect(broker.getObservedModel()).not.toBe('claude-oversized-tail');
+          expect(broker.getLastPeakSseBufferBytes()).toBe(0);
+          expect(broker.getLastPeakSseBufferBytes()).toBeLessThanOrEqual(65_536);
+        }
+      );
+
+      // Sub-case 2: >64KB chunk with NO newline, followed ONLY by oversized-line tail ending in \n -> observedModel stays null.
+      nextResponse = () => {
+        const encoder = new TextEncoder();
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode('x'.repeat(70_000)));
+            controller.enqueue(
+              encoder.encode('data: {"type":"message_start","message":{"model":"claude-oversized-tail"}}\n')
+            );
+            controller.close();
+          },
+        });
+        return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      };
+
+      await broker.withTurn(
+        { oboToken: 'dapi_obo_123456', host: 'dbc-test.cloud.databricks.com', model: 'cat.cap_gateway.cap_assistant' },
+        async (turn) => {
+          await (
+            await fetch(`${turn.baseUrl}/v1/messages`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json', authorization: `Bearer ${turn.brokerKey}` },
+              body: JSON.stringify({ model: 'x', messages: [] }),
+            })
+          ).text();
+          expect(broker.getObservedModel()).toBeNull();
+          expect(broker.getLastPeakSseBufferBytes()).toBe(0);
+          expect(broker.getLastPeakSseBufferBytes()).toBeLessThanOrEqual(65_536);
+        }
+      );
+    } finally {
+      await broker.stop();
+    }
+  });
 });

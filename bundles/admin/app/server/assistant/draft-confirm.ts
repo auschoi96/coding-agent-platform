@@ -8,34 +8,122 @@
 // - Constant-time HMAC verification via crypto.timingSafeEqual.
 
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
-import type { AssistantDraftAction, PendingDraftProposal } from '../../shared/assistant-types';
+import {
+  SKILL_UC_PUBLISH_NOTICE,
+  type AssistantDraftAction,
+  type InputEditDiffLine,
+  type InputEditOpName,
+  type PendingDraftProposal,
+  type PreviousSkillVersionDiff,
+  type SkillOverlayFilePreview,
+} from '../../shared/assistant-types';
+import { MAX_EDITS_BYTES, MAX_SKILL_FILE_BYTES, MAX_SKILL_TOTAL_BYTES, SHA256_RE, sha256Hex } from '../input-edits';
 
 export const DRAFT_PROPOSAL_TTL_MS = 10 * 60 * 1000;
 export const DRAFT_EXPIRED_ERROR = 'Draft confirmation expired — ask the assistant to propose it again';
 export const DRAFT_REPLAY_ERROR = 'Draft confirmation was already used — ask the assistant to propose it again';
 export const DRAFT_USER_MISMATCH_ERROR = 'Draft confirmation belongs to a different signed-in user';
+export const DRAFT_RISK_ACK_REQUIRED_ERROR =
+  'Explicit risk acknowledgement (acknowledgedRisks: true) is required to confirm this draft';
+export const DRAFT_FALLBACK_ACK_REQUIRED_ERROR =
+  'Explicit fallback compatibility acknowledgement (acknowledgedFallbackCompatibility: true) is required when fallback_model is set';
 
-const VALID_ACTIONS: ReadonlySet<string> = new Set<AssistantDraftAction>(['adopt', 'promote_baseline']);
+const VALID_ACTIONS: ReadonlySet<string> = new Set<AssistantDraftAction>([
+  'adopt',
+  'promote_baseline',
+  'edit_inputs',
+  'set_harness_models',
+  'edit_coding_agent_config',
+  'offer_system_ai_model',
+  'edit_prices',
+  'edit_eval_suite',
+  'draft_skill_version',
+  'add_model_service',
+  'rollback_part',
+]);
+const VALID_EDIT_OPS: ReadonlySet<string> = new Set<InputEditOpName>(['add', 'set', 'delete', 'add_unique', 'remove']);
+
+function isInputEditAction(action: AssistantDraftAction): boolean {
+  return (
+    action === 'edit_inputs' ||
+    action === 'set_harness_models' ||
+    action === 'edit_coding_agent_config' ||
+    action === 'offer_system_ai_model' ||
+    action === 'edit_prices' ||
+    action === 'edit_eval_suite' ||
+    action === 'draft_skill_version' ||
+    action === 'add_model_service' ||
+    action === 'rollback_part'
+  );
+}
+
+function requiresInstalledDigest(action: AssistantDraftAction): boolean {
+  return (
+    action === 'edit_inputs' ||
+    action === 'set_harness_models' ||
+    action === 'edit_coding_agent_config' ||
+    action === 'offer_system_ai_model' ||
+    action === 'draft_skill_version' ||
+    action === 'add_model_service' ||
+    action === 'rollback_part'
+  );
+}
 
 export interface SignDraftProposalInput {
   userId: string;
   sessionId: string;
   action: AssistantDraftAction;
+  displayAction?: string;
   changeId: string;
   summary: string;
   touchesAccess: boolean;
+  isSafetyControl?: boolean;
+  requiresRiskAcknowledgement?: boolean;
+  warnings?: string[];
   params: Record<string, unknown>;
+  editsJson?: string;
+  installedDigest?: string;
+  baseRelease?: string;
+  diffLines?: InputEditDiffLine[];
+  overlayFiles?: SkillOverlayFilePreview[];
+  previousVersionDiff?: PreviousSkillVersionDiff | null;
+  publishNotice?: string;
+  publishCommands?: string[];
+  caveats?: string[];
+  kitYamlHasComments?: boolean;
+  gateWeakeningWarnings?: string[];
+  hasInvisibleUnicode?: boolean;
+  requiresFallbackCompatibilityAck?: boolean;
 }
 
 export interface VerifiedDraftProposal {
   userId: string;
   sessionId: string;
   action: AssistantDraftAction;
+  displayAction?: string;
   changeId: string;
   summary: string;
   touchesAccess: boolean;
+  isSafetyControl?: boolean;
+  requiresRiskAcknowledgement?: boolean;
+  warnings?: string[];
   params: Record<string, unknown>;
+  editsJson?: string;
+  installedDigest?: string;
+  baseRelease?: string;
+  diffLines?: InputEditDiffLine[];
+  overlayFiles?: SkillOverlayFilePreview[];
+  caveats?: string[];
+  kitYamlHasComments?: boolean;
+  gateWeakeningWarnings?: string[];
+  hasInvisibleUnicode?: boolean;
+  requiresFallbackCompatibilityAck?: boolean;
   expiresAt: string;
+}
+
+export interface ConfirmDraftOptions {
+  acknowledgedRisks?: unknown;
+  acknowledgedFallbackCompatibility?: unknown;
 }
 
 export type VerifyDraftProposalResult =
@@ -57,11 +145,44 @@ interface SignedPayload {
   userId: string;
   sessionId: string;
   action: AssistantDraftAction;
+  displayAction?: string;
   changeId: string;
   summary: string;
   touchesAccess: boolean;
+  isSafetyControl?: boolean;
+  requiresRiskAcknowledgement?: boolean;
+  warnings?: string[];
   params: Record<string, unknown>;
+  editsJson?: string;
+  installedDigest?: string;
+  baseRelease?: string;
+  diffLines?: InputEditDiffLine[];
+  overlayFiles?: SkillOverlayFilePreview[];
+  caveats?: string[];
+  kitYamlHasComments?: boolean;
+  gateWeakeningWarnings?: string[];
+  hasInvisibleUnicode?: boolean;
+  requiresFallbackCompatibilityAck?: boolean;
   expiresAt: string;
+}
+
+function hasFallbackModelInAddService(editsJson: string | undefined, params: Record<string, unknown>): boolean {
+  const fromParams = params.fallbackModel ?? params.fallback_model;
+  if (typeof fromParams === 'string' && fromParams.trim().length > 0) {
+    return true;
+  }
+  if (typeof editsJson === 'string' && editsJson.trim()) {
+    try {
+      const parsed: unknown = JSON.parse(editsJson);
+      if (isPlainObject(parsed)) {
+        const fb = parsed.fallback_model ?? parsed.fallbackModel;
+        if (typeof fb === 'string' && fb.trim().length > 0) return true;
+      }
+    } catch {
+      // Handled by JSON validation elsewhere.
+    }
+  }
+  return false;
 }
 
 export interface DraftConfirmStoreOptions {
@@ -74,6 +195,60 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
+function parseDiffLines(raw: unknown): InputEditDiffLine[] | null {
+  if (!Array.isArray(raw)) return null;
+  const out: InputEditDiffLine[] = [];
+  for (const item of raw) {
+    if (!isPlainObject(item)) return null;
+    if (typeof item.file !== 'string' || !item.file.trim()) return null;
+    if (typeof item.path !== 'string' || !item.path.trim()) return null;
+    if (typeof item.op !== 'string' || !VALID_EDIT_OPS.has(item.op)) return null;
+    if (typeof item.accessImpact !== 'boolean') return null;
+    if (!Object.prototype.hasOwnProperty.call(item, 'oldValue')) return null;
+    if (!Object.prototype.hasOwnProperty.call(item, 'newValue')) return null;
+    out.push({
+      file: item.file,
+      path: item.path,
+      op: item.op as InputEditOpName,
+      oldValue: item.oldValue,
+      newValue: item.newValue,
+      accessImpact: item.accessImpact,
+    });
+  }
+  return out;
+}
+
+function parseOverlayFiles(raw: unknown): SkillOverlayFilePreview[] | null {
+  if (!Array.isArray(raw)) return null;
+  let totalBytes = 0;
+  const out: SkillOverlayFilePreview[] = [];
+  for (const item of raw) {
+    if (!isPlainObject(item)) return null;
+    if (typeof item.path !== 'string' || !item.path.trim()) return null;
+    if (typeof item.content !== 'string') return null;
+    if (typeof item.sha256 !== 'string' || !SHA256_RE.test(item.sha256)) return null;
+    if (typeof item.bytes !== 'number' || !Number.isInteger(item.bytes) || item.bytes <= 0) return null;
+    const actualBuf = Buffer.from(item.content, 'utf8');
+    const actualBytes = actualBuf.byteLength;
+    if (actualBytes !== item.bytes || actualBytes > MAX_SKILL_FILE_BYTES) return null;
+    if (sha256Hex(actualBuf) !== item.sha256) return null;
+    totalBytes += actualBytes;
+    if (totalBytes > MAX_SKILL_TOTAL_BYTES) return null;
+    out.push({ path: item.path, bytes: item.bytes, sha256: item.sha256, content: item.content });
+  }
+  return out;
+}
+
+function parseCaveats(raw: unknown): string[] | null {
+  if (!Array.isArray(raw)) return null;
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string' || !item.trim()) return null;
+    out.push(item);
+  }
+  return out;
+}
+
 function parseSignedPayload(raw: unknown): SignedPayload | null {
   if (!isPlainObject(raw)) return null;
   if (raw.v !== 1) return null;
@@ -81,21 +256,144 @@ function parseSignedPayload(raw: unknown): SignedPayload | null {
   if (typeof raw.userId !== 'string' || !raw.userId.trim()) return null;
   if (typeof raw.sessionId !== 'string' || !raw.sessionId.trim()) return null;
   if (typeof raw.action !== 'string' || !VALID_ACTIONS.has(raw.action)) return null;
+  if (raw.displayAction !== undefined && (typeof raw.displayAction !== 'string' || !raw.displayAction.trim())) {
+    return null;
+  }
   if (typeof raw.changeId !== 'string' || !raw.changeId.trim()) return null;
   if (typeof raw.summary !== 'string') return null;
   if (typeof raw.touchesAccess !== 'boolean') return null;
   if (!isPlainObject(raw.params)) return null;
   if (typeof raw.expiresAt !== 'string' || Number.isNaN(Date.parse(raw.expiresAt))) return null;
+
+  const action = raw.action as AssistantDraftAction;
+  let editsJson: string | undefined;
+  let installedDigest: string | undefined;
+  let baseRelease: string | undefined;
+  let diffLines: InputEditDiffLine[] | undefined;
+  let overlayFiles: SkillOverlayFilePreview[] | undefined;
+  let caveats: string[] | undefined;
+  let kitYamlHasComments: boolean | undefined;
+  let gateWeakeningWarnings: string[] | undefined;
+  let hasInvisibleUnicode: boolean | undefined;
+  let requiresFallbackCompatibilityAck: boolean | undefined;
+
+  if (raw.editsJson !== undefined) {
+    if (typeof raw.editsJson !== 'string' || !raw.editsJson.trim()) return null;
+    if (Buffer.byteLength(raw.editsJson, 'utf8') > MAX_EDITS_BYTES) return null;
+    editsJson = raw.editsJson;
+  }
+  if (raw.installedDigest !== undefined) {
+    if (typeof raw.installedDigest !== 'string') return null;
+    if (raw.installedDigest !== '' && !SHA256_RE.test(raw.installedDigest)) return null;
+    installedDigest = raw.installedDigest;
+  }
+  if (raw.baseRelease !== undefined) {
+    if (typeof raw.baseRelease !== 'string' || !SHA256_RE.test(raw.baseRelease)) return null;
+    baseRelease = raw.baseRelease;
+  }
+  if (raw.diffLines !== undefined) {
+    const parsedDiff = parseDiffLines(raw.diffLines);
+    if (!parsedDiff) return null;
+    diffLines = parsedDiff;
+  }
+  if (raw.overlayFiles !== undefined) {
+    const parsedOverlay = parseOverlayFiles(raw.overlayFiles);
+    if (!parsedOverlay) return null;
+    overlayFiles = parsedOverlay;
+  }
+  if (raw.caveats !== undefined) {
+    const parsedCaveats = parseCaveats(raw.caveats);
+    if (!parsedCaveats) return null;
+    caveats = parsedCaveats;
+  }
+  if (raw.kitYamlHasComments !== undefined) {
+    if (typeof raw.kitYamlHasComments !== 'boolean') return null;
+    kitYamlHasComments = raw.kitYamlHasComments;
+  }
+  let isSafetyControl: boolean | undefined;
+  if (raw.isSafetyControl !== undefined) {
+    if (typeof raw.isSafetyControl !== 'boolean') return null;
+    isSafetyControl = raw.isSafetyControl;
+  }
+  let requiresRiskAcknowledgement: boolean | undefined;
+  if (raw.requiresRiskAcknowledgement !== undefined) {
+    if (typeof raw.requiresRiskAcknowledgement !== 'boolean') return null;
+    requiresRiskAcknowledgement = raw.requiresRiskAcknowledgement;
+  }
+  let warnings: string[] | undefined;
+  if (raw.warnings !== undefined) {
+    if (!Array.isArray(raw.warnings) || !raw.warnings.every((w) => typeof w === 'string' && w.trim().length > 0)) {
+      return null;
+    }
+    warnings = raw.warnings;
+  }
+  if (raw.gateWeakeningWarnings !== undefined) {
+    if (
+      !Array.isArray(raw.gateWeakeningWarnings) ||
+      !raw.gateWeakeningWarnings.every((w) => typeof w === 'string' && w.trim().length > 0)
+    ) {
+      return null;
+    }
+    gateWeakeningWarnings = raw.gateWeakeningWarnings;
+  }
+  if (raw.hasInvisibleUnicode !== undefined) {
+    if (typeof raw.hasInvisibleUnicode !== 'boolean') return null;
+    hasInvisibleUnicode = raw.hasInvisibleUnicode;
+  }
+  if (raw.requiresFallbackCompatibilityAck !== undefined) {
+    if (typeof raw.requiresFallbackCompatibilityAck !== 'boolean') return null;
+    requiresFallbackCompatibilityAck = raw.requiresFallbackCompatibilityAck;
+  }
+
+  if (isInputEditAction(action)) {
+    if (!editsJson || installedDigest === undefined || !baseRelease || !diffLines || diffLines.length === 0) {
+      return null;
+    }
+    if (requiresInstalledDigest(action) && !installedDigest) {
+      return null;
+    }
+    if (kitYamlHasComments === undefined) {
+      return null;
+    }
+    if (action === 'draft_skill_version' && raw.displayAction !== 'set_enabled_skills') {
+      if (!overlayFiles || overlayFiles.length === 0) return null;
+    }
+  }
+  if (action === 'offer_system_ai_model') {
+    if (isSafetyControl !== true || requiresRiskAcknowledgement !== true) {
+      return null;
+    }
+  }
+  if (action === 'add_model_service' && hasFallbackModelInAddService(editsJson, raw.params)) {
+    if (requiresFallbackCompatibilityAck !== true) {
+      return null;
+    }
+  }
+
   return {
     v: 1,
     nonce: raw.nonce,
     userId: raw.userId,
     sessionId: raw.sessionId,
-    action: raw.action as AssistantDraftAction,
+    action,
+    ...(raw.displayAction !== undefined ? { displayAction: raw.displayAction } : {}),
     changeId: raw.changeId,
     summary: raw.summary,
     touchesAccess: raw.touchesAccess,
+    ...(isSafetyControl !== undefined ? { isSafetyControl } : {}),
+    ...(requiresRiskAcknowledgement !== undefined ? { requiresRiskAcknowledgement } : {}),
+    ...(warnings !== undefined ? { warnings } : {}),
     params: raw.params,
+    ...(editsJson !== undefined ? { editsJson } : {}),
+    ...(installedDigest !== undefined ? { installedDigest } : {}),
+    ...(baseRelease !== undefined ? { baseRelease } : {}),
+    ...(diffLines !== undefined ? { diffLines } : {}),
+    ...(overlayFiles !== undefined ? { overlayFiles } : {}),
+    ...(caveats !== undefined ? { caveats } : {}),
+    ...(kitYamlHasComments !== undefined ? { kitYamlHasComments } : {}),
+    ...(gateWeakeningWarnings !== undefined ? { gateWeakeningWarnings } : {}),
+    ...(hasInvisibleUnicode !== undefined ? { hasInvisibleUnicode } : {}),
+    ...(requiresFallbackCompatibilityAck !== undefined ? { requiresFallbackCompatibilityAck } : {}),
     expiresAt: raw.expiresAt,
   };
 }
@@ -119,17 +417,99 @@ export class DraftConfirmStore {
     if (!VALID_ACTIONS.has(input.action)) throw new Error(`Unsupported draft action: ${String(input.action)}`);
     if (!input.changeId.trim()) throw new Error('changeId is required to sign a draft proposal');
 
+    if (isInputEditAction(input.action)) {
+      if (typeof input.editsJson !== 'string' || !input.editsJson.trim()) {
+        throw new Error(`editsJson is required to sign a ${input.action} proposal`);
+      }
+      if (Buffer.byteLength(input.editsJson, 'utf8') > MAX_EDITS_BYTES) {
+        throw new Error(`editsJson exceeds maximum size of ${MAX_EDITS_BYTES} bytes`);
+      }
+      if (typeof input.baseRelease !== 'string' || !SHA256_RE.test(input.baseRelease)) {
+        throw new Error(`baseRelease SHA-256 is required to sign a ${input.action} proposal`);
+      }
+      if (typeof input.installedDigest !== 'string') {
+        throw new Error(`installedDigest is required to sign a ${input.action} proposal`);
+      }
+      if (requiresInstalledDigest(input.action) && !SHA256_RE.test(input.installedDigest)) {
+        throw new Error(`installedDigest SHA-256 is required to sign a ${input.action} proposal`);
+      }
+      if (input.installedDigest !== '' && !SHA256_RE.test(input.installedDigest)) {
+        throw new Error(`installedDigest must be a 64-char SHA-256 or empty string for ${input.action}`);
+      }
+      if (!Array.isArray(input.diffLines) || input.diffLines.length === 0) {
+        throw new Error(`non-empty diffLines are required to sign a ${input.action} proposal`);
+      }
+      if (typeof input.kitYamlHasComments !== 'boolean') {
+        throw new Error(`kitYamlHasComments boolean is required to sign a ${input.action} proposal`);
+      }
+      if (input.action === 'draft_skill_version' && input.displayAction !== 'set_enabled_skills') {
+        if (!Array.isArray(input.overlayFiles) || input.overlayFiles.length === 0) {
+          throw new Error('non-empty verbatim overlayFiles are required to sign a draft_skill_version proposal');
+        }
+        const checkedOverlay = parseOverlayFiles(input.overlayFiles);
+        if (!checkedOverlay) {
+          throw new Error(
+            `invalid overlayFiles or size exceeds ${MAX_SKILL_FILE_BYTES} bytes/file or ${MAX_SKILL_TOTAL_BYTES} bytes total`
+          );
+        }
+        if (input.publishNotice !== SKILL_UC_PUBLISH_NOTICE) {
+          throw new Error('publishNotice is required to sign a draft_skill_version proposal');
+        }
+        if (!Array.isArray(input.publishCommands) || input.publishCommands.length !== 3) {
+          throw new Error('three UC publishCommands are required to sign a draft_skill_version proposal');
+        }
+      }
+    }
+
+    if (input.action === 'offer_system_ai_model') {
+      if (input.isSafetyControl === false) {
+        throw new Error('offer_system_ai_model proposals must set isSafetyControl: true');
+      }
+      if (input.requiresRiskAcknowledgement === false) {
+        throw new Error('offer_system_ai_model proposals must set requiresRiskAcknowledgement: true');
+      }
+    }
+    const isSafetyControl = input.action === 'offer_system_ai_model' ? true : input.isSafetyControl;
+    const requiresRiskAcknowledgement =
+      input.action === 'offer_system_ai_model' ? true : input.requiresRiskAcknowledgement;
+
+    const hasFallback =
+      input.action === 'add_model_service' && hasFallbackModelInAddService(input.editsJson, input.params);
+    if (hasFallback && input.requiresFallbackCompatibilityAck === false) {
+      throw new Error(
+        'add_model_service proposals with fallback_model must set requiresFallbackCompatibilityAck: true'
+      );
+    }
+    const requiresFallbackCompatibilityAck = hasFallback ? true : input.requiresFallbackCompatibilityAck;
+
     const expiresAt = new Date(this.now() + this.ttlMs).toISOString();
+    const warnings = input.warnings?.filter((w) => typeof w === 'string' && w.trim().length > 0);
     const payload: SignedPayload = {
       v: 1,
       nonce: randomBytes(16).toString('hex'),
       userId: input.userId,
       sessionId: input.sessionId,
       action: input.action,
+      ...(input.displayAction ? { displayAction: input.displayAction } : {}),
       changeId: input.changeId,
       summary: input.summary,
       touchesAccess: input.touchesAccess,
+      ...(isSafetyControl !== undefined ? { isSafetyControl } : {}),
+      ...(requiresRiskAcknowledgement !== undefined ? { requiresRiskAcknowledgement } : {}),
+      ...(warnings && warnings.length > 0 ? { warnings } : {}),
       params: input.params,
+      ...(input.editsJson !== undefined ? { editsJson: input.editsJson } : {}),
+      ...(input.installedDigest !== undefined ? { installedDigest: input.installedDigest } : {}),
+      ...(input.baseRelease !== undefined ? { baseRelease: input.baseRelease } : {}),
+      ...(input.diffLines !== undefined ? { diffLines: input.diffLines } : {}),
+      ...(input.overlayFiles !== undefined ? { overlayFiles: input.overlayFiles } : {}),
+      ...(input.caveats !== undefined ? { caveats: input.caveats } : {}),
+      ...(input.kitYamlHasComments !== undefined ? { kitYamlHasComments: input.kitYamlHasComments } : {}),
+      ...(input.gateWeakeningWarnings && input.gateWeakeningWarnings.length > 0
+        ? { gateWeakeningWarnings: input.gateWeakeningWarnings }
+        : {}),
+      ...(input.hasInvisibleUnicode !== undefined ? { hasInvisibleUnicode: input.hasInvisibleUnicode } : {}),
+      ...(requiresFallbackCompatibilityAck !== undefined ? { requiresFallbackCompatibilityAck } : {}),
       expiresAt,
     };
     const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
@@ -137,10 +517,28 @@ export class DraftConfirmStore {
     return {
       proposalToken: `${payloadB64}.${sigB64}`,
       action: input.action,
+      ...(input.displayAction ? { displayAction: input.displayAction } : {}),
       changeId: input.changeId,
       summary: input.summary,
       touchesAccess: input.touchesAccess,
+      ...(isSafetyControl !== undefined ? { isSafetyControl } : {}),
+      ...(requiresRiskAcknowledgement !== undefined ? { requiresRiskAcknowledgement } : {}),
+      ...(warnings && warnings.length > 0 ? { warnings } : {}),
       params: input.params,
+      ...(input.diffLines !== undefined ? { diffLines: input.diffLines } : {}),
+      ...(input.overlayFiles !== undefined ? { overlayFiles: input.overlayFiles } : {}),
+      ...(input.previousVersionDiff !== undefined ? { previousVersionDiff: input.previousVersionDiff } : {}),
+      ...(input.publishNotice !== undefined ? { publishNotice: input.publishNotice } : {}),
+      ...(input.publishCommands !== undefined ? { publishCommands: input.publishCommands } : {}),
+      ...(input.caveats !== undefined ? { caveats: input.caveats } : {}),
+      ...(input.kitYamlHasComments !== undefined ? { kitYamlHasComments: input.kitYamlHasComments } : {}),
+      ...(input.gateWeakeningWarnings && input.gateWeakeningWarnings.length > 0
+        ? { gateWeakeningWarnings: input.gateWeakeningWarnings }
+        : {}),
+      ...(input.hasInvisibleUnicode !== undefined ? { hasInvisibleUnicode: input.hasInvisibleUnicode } : {}),
+      ...(requiresFallbackCompatibilityAck !== undefined ? { requiresFallbackCompatibilityAck } : {}),
+      ...(input.installedDigest !== undefined ? { installedDigest: input.installedDigest } : {}),
+      ...(input.baseRelease !== undefined ? { baseRelease: input.baseRelease } : {}),
       expiresAt,
     };
   }
@@ -148,7 +546,8 @@ export class DraftConfirmStore {
   beginDraftConfirm(
     proposalToken: string,
     expectedUserId: string,
-    expectedSessionId?: string
+    expectedSessionId?: string,
+    options?: ConfirmDraftOptions
   ): BeginDraftConfirmResult {
     this.pruneConsumedNonces();
     if (typeof proposalToken !== 'string' || !proposalToken.includes('.')) {
@@ -190,6 +589,15 @@ export class DraftConfirmStore {
       return { ok: false, status: 403, error: 'Draft confirmation belongs to a different session' };
     }
 
+    if (payload.requiresRiskAcknowledgement === true || payload.action === 'offer_system_ai_model') {
+      if (options?.acknowledgedRisks !== true) {
+        return { ok: false, status: 400, error: DRAFT_RISK_ACK_REQUIRED_ERROR };
+      }
+    }
+    if (payload.requiresFallbackCompatibilityAck === true && options?.acknowledgedFallbackCompatibility !== true) {
+      return { ok: false, status: 400, error: DRAFT_FALLBACK_ACK_REQUIRED_ERROR };
+    }
+
     if (this.consumedNonces.has(payload.nonce)) {
       return { ok: false, status: 409, error: DRAFT_REPLAY_ERROR };
     }
@@ -220,10 +628,30 @@ export class DraftConfirmStore {
         userId: payload.userId,
         sessionId: payload.sessionId,
         action: payload.action,
+        ...(payload.displayAction !== undefined ? { displayAction: payload.displayAction } : {}),
         changeId: payload.changeId,
         summary: payload.summary,
         touchesAccess: payload.touchesAccess,
+        ...(payload.isSafetyControl !== undefined ? { isSafetyControl: payload.isSafetyControl } : {}),
+        ...(payload.requiresRiskAcknowledgement !== undefined
+          ? { requiresRiskAcknowledgement: payload.requiresRiskAcknowledgement }
+          : {}),
+        ...(payload.warnings !== undefined ? { warnings: payload.warnings } : {}),
         params: payload.params,
+        ...(payload.editsJson !== undefined ? { editsJson: payload.editsJson } : {}),
+        ...(payload.installedDigest !== undefined ? { installedDigest: payload.installedDigest } : {}),
+        ...(payload.baseRelease !== undefined ? { baseRelease: payload.baseRelease } : {}),
+        ...(payload.diffLines !== undefined ? { diffLines: payload.diffLines } : {}),
+        ...(payload.overlayFiles !== undefined ? { overlayFiles: payload.overlayFiles } : {}),
+        ...(payload.caveats !== undefined ? { caveats: payload.caveats } : {}),
+        ...(payload.kitYamlHasComments !== undefined ? { kitYamlHasComments: payload.kitYamlHasComments } : {}),
+        ...(payload.gateWeakeningWarnings !== undefined
+          ? { gateWeakeningWarnings: payload.gateWeakeningWarnings }
+          : {}),
+        ...(payload.hasInvisibleUnicode !== undefined ? { hasInvisibleUnicode: payload.hasInvisibleUnicode } : {}),
+        ...(payload.requiresFallbackCompatibilityAck !== undefined
+          ? { requiresFallbackCompatibilityAck: payload.requiresFallbackCompatibilityAck }
+          : {}),
         expiresAt: payload.expiresAt,
       },
       commit,
@@ -234,9 +662,10 @@ export class DraftConfirmStore {
   verifyDraftProposal(
     proposalToken: string,
     expectedUserId: string,
-    expectedSessionId?: string
+    expectedSessionId?: string,
+    options?: ConfirmDraftOptions
   ): VerifyDraftProposalResult {
-    const started = this.beginDraftConfirm(proposalToken, expectedUserId, expectedSessionId);
+    const started = this.beginDraftConfirm(proposalToken, expectedUserId, expectedSessionId, options);
     if (!started.ok) {
       return started;
     }
@@ -263,7 +692,8 @@ export function signDraftProposal(input: SignDraftProposalInput): PendingDraftPr
 export function verifyDraftProposal(
   proposalToken: string,
   expectedUserId: string,
-  expectedSessionId?: string
+  expectedSessionId?: string,
+  options?: ConfirmDraftOptions
 ): VerifyDraftProposalResult {
-  return defaultStore.verifyDraftProposal(proposalToken, expectedUserId, expectedSessionId);
+  return defaultStore.verifyDraftProposal(proposalToken, expectedUserId, expectedSessionId, options);
 }

@@ -37,13 +37,13 @@ declare module "@databricks/appkit-ui/react" {
           /** @sqlType TIMESTAMP */
           gated_at: string;
           /** @sqlType STRING */
-          card_verdict: string | null;
+          card_verdict: string;
           /** @sqlType STRING */
-          card_better: string | null;
+          card_better: string;
           /** @sqlType STRING */
-          card_costs_more: string | null;
+          card_costs_more: string;
           /** @sqlType STRING */
-          card_margin: string | null;
+          card_margin: string;
         }>;
       };
     changes: {
@@ -98,6 +98,104 @@ declare module "@databricks/appkit-ui/react" {
           run_attempt: number;
         }>;
       };
+    drift_check_history: {
+        name: "drift_check_history";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+        };
+        result: Array<{
+          /** @sqlType TIMESTAMP */
+          recorded_at: string;
+          /** Workflow name, e.g. bundles, terraform-workspace, policy-accept. */
+          workflow: string;
+          /** Job id within the workflow. */
+          target: string;
+          /** What started it: push, pull_request, schedule or workflow_dispatch. */
+          event: string;
+          /** success, failure or cancelled, as the job saw it at its last step. */
+          conclusion: string;
+          /** For plan and deploy jobs: resources a plan would add (null otherwise). */
+          plan_add: number;
+          /** @sqlType INT */
+          plan_change: number;
+          /** @sqlType INT */
+          plan_delete: number;
+          /** @sqlType STRING */
+          commit_sha: string;
+          /** @sqlType STRING */
+          ref: string;
+          /** @sqlType STRING */
+          url: string;
+          /** The CI system's run ID. */
+          run_id: string;
+          /** @sqlType INT */
+          run_attempt: number;
+        }>;
+      };
+    drift_check_latest: {
+        name: "drift_check_latest";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+        };
+        result: Array<{
+          /** Job id within the workflow. */
+          stage: string;
+          /** success, failure or cancelled, as the job saw it at its last step. */
+          conclusion: string;
+          /** For plan and deploy jobs: resources a plan would add (null otherwise). */
+          plan_add: number;
+          /** @sqlType INT */
+          plan_change: number;
+          /** @sqlType INT */
+          plan_delete: number;
+          /** What started it: push, pull_request, schedule or workflow_dispatch. */
+          event: string;
+          /** @sqlType STRING */
+          ref: string;
+          /** @sqlType STRING */
+          url: string;
+          /** The CI system's run ID. */
+          run_id: string;
+          /** @sqlType TIMESTAMP */
+          recorded_at: string;
+        }>;
+      };
+    eval_arm_latency: {
+        name: "eval_arm_latency";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+        };
+        result: Array<{
+          /** job-<Job run ID>: the run's directory in the harbor_runs volume and the harbor.run trace attribute. */
+          run_id: string;
+          /** @sqlType DOUBLE */
+          p50_sec: number;
+          /** @sqlType DOUBLE */
+          p95_sec: number;
+          /** @sqlType BIGINT */
+          trial_count: number;
+        }>;
+      };
+    eval_run_metrics: {
+        name: "eval_run_metrics";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+        };
+        result: Array<{
+          /** job-<Job run ID>: the run's directory in the harbor_runs volume and the harbor.run trace attribute. */
+          run_id: string;
+          /** @sqlType STRING */
+          metric_name: string;
+          /** @sqlType DOUBLE */
+          avg_score: number;
+          /** @sqlType BIGINT */
+          trial_count: number;
+        }>;
+      };
     eval_runs: {
         name: "eval_runs";
         parameters: Record<string, never>;
@@ -122,6 +220,23 @@ declare module "@databricks/appkit-ui/react" {
           first_result_state: string;
           /** @sqlType TIMESTAMP */
           first_ended_at: string;
+        }>;
+      };
+    fleet_sessions_fast: {
+        name: "fleet_sessions_fast";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+        };
+        result: Array<{
+          /** @sqlType DATE */
+          session_date: string;
+          /** @sqlType STRING */
+          requester_type: string;
+          /** @sqlType BIGINT */
+          sessions: number;
+          /** @sqlType BIGINT */
+          model_errors: number;
         }>;
       };
     gate_results: {
@@ -164,17 +279,17 @@ declare module "@databricks/appkit-ui/react" {
           /** @sqlType TIMESTAMP */
           gated_at: string;
           /** @sqlType STRING */
-          card_verdict: string | null;
+          card_verdict: string;
           /** @sqlType STRING */
-          card_better: string | null;
+          card_better: string;
           /** @sqlType STRING */
-          card_costs_more: string | null;
+          card_costs_more: string;
           /** @sqlType STRING */
-          card_margin: string | null;
+          card_margin: string;
           /** @sqlType STRING */
-          card_comparison: string | null;
+          card_comparison: string;
           /** @sqlType STRING */
-          card_arm: string | null;
+          card_arm: string;
         }>;
       };
     gateway_24h: {
@@ -385,6 +500,25 @@ declare module "@databricks/appkit-ui/react" {
           currency_code: string;
         }>;
       };
+    session_failure_clusters: {
+        name: "session_failure_clusters";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+        };
+        result: Array<{
+          /** @sqlType STRING */
+          rule: string;
+          /** @sqlType STRING */
+          harness: string;
+          /** @sqlType STRING */
+          tool_signature: string;
+          /** @sqlType BIGINT */
+          session_count: number;
+          /** @sqlType TIMESTAMP */
+          latest_at: string;
+        }>;
+      };
     sessions_7d: {
         name: "sessions_7d";
         parameters: {
@@ -406,6 +540,272 @@ declare module "@databricks/appkit-ui/react" {
           tool_errors: number;
           /** @sqlType BIGINT */
           model_errors: number;
+        }>;
+      };
+    harness_session_reporting_7d: {
+        name: "harness_session_reporting_7d";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+        };
+        result: Array<{
+          /** @sqlType STRING */
+          coding_agent: string;
+          /** @sqlType BIGINT */
+          requests_7d: number;
+          /** @sqlType BIGINT */
+          null_session_requests_7d: number;
+        }>;
+      };
+    value_adoption_7d: {
+        name: "value_adoption_7d";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+        };
+        result: Array<{
+          /** @sqlType STRING */
+          kind: string;
+          /** @sqlType STRING */
+          component: string;
+          /** @sqlType BIGINT */
+          active_devs_7d: number;
+          /** @sqlType BIGINT */
+          active_dev_days_7d: number;
+          /** @sqlType BIGINT */
+          priced_dev_days_7d: number;
+          /** @sqlType BIGINT */
+          unpriced_cost_rows_7d: number;
+          /** @sqlType BIGINT */
+          requests_7d: number;
+          /** @sqlType BIGINT */
+          tokens_7d: number;
+          /** @sqlType DOUBLE */
+          list_cost_7d: number | null;
+          /** @sqlType DOUBLE */
+          cost_per_active_dev_day: number | null;
+          /** @sqlType BIGINT */
+          sessions_30d: number;
+          /** @sqlType BIGINT */
+          null_session_requests_7d: number;
+        }>;
+      };
+    value_change_effects: {
+        name: "value_change_effects";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+          /** STRING - use sql.string() */
+          env: SQLStringMarker;
+        };
+        result: Array<{
+          /** @sqlType TIMESTAMP */
+          recorded_at: string;
+          /** @sqlType STRING */
+          workflow: string;
+          /** @sqlType STRING */
+          target: string;
+          /** @sqlType STRING */
+          conclusion: string;
+          /** @sqlType INT */
+          plan_add: number | null;
+          /** @sqlType INT */
+          plan_change: number | null;
+          /** @sqlType INT */
+          plan_delete: number | null;
+          /** @sqlType STRING */
+          commit_sha: string | null;
+          /** @sqlType STRING */
+          url: string | null;
+          /** @sqlType STRING */
+          change_id: string | null;
+          /** @sqlType STRING */
+          verdict_id: string | null;
+          /** @sqlType STRING */
+          note: string | null;
+          /** @sqlType STRING */
+          gate_run_id: string | null;
+          /** @sqlType STRING */
+          suite: string | null;
+          /** @sqlType STRING */
+          verdict: string | null;
+          /** @sqlType DOUBLE */
+          pass_at_1: number | null;
+          /** @sqlType DOUBLE */
+          baseline_pass_at_1: number | null;
+          /** @sqlType DOUBLE */
+          delta: number | null;
+          /** @sqlType DOUBLE */
+          est_list_cost_per_success: number | null;
+          /** @sqlType TIMESTAMP */
+          gated_at: string | null;
+          /** @sqlType STRING */
+          card_verdict: string | null;
+          /** @sqlType STRING */
+          card_costs_more: string | null;
+          /** @sqlType BIGINT */
+          pre_sessions: number;
+          /** @sqlType BIGINT */
+          pre_active_devs: number;
+          /** @sqlType BIGINT */
+          post_sessions: number;
+          /** @sqlType BIGINT */
+          post_active_devs: number;
+        }>;
+      };
+    value_change_effects_unlinked: {
+        name: "value_change_effects_unlinked";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+        };
+        result: Array<{
+          /** @sqlType TIMESTAMP */
+          recorded_at: string;
+          /** @sqlType STRING */
+          workflow: string;
+          /** @sqlType STRING */
+          target: string;
+          /** @sqlType STRING */
+          conclusion: string;
+          /** @sqlType INT */
+          plan_add: number | null;
+          /** @sqlType INT */
+          plan_change: number | null;
+          /** @sqlType INT */
+          plan_delete: number | null;
+          /** @sqlType STRING */
+          commit_sha: string | null;
+          /** @sqlType STRING */
+          url: string | null;
+          /** @sqlType STRING */
+          change_id: string | null;
+          /** @sqlType STRING */
+          verdict_id: string | null;
+          /** @sqlType STRING */
+          note: string | null;
+          /** @sqlType STRING */
+          gate_run_id: string | null;
+          /** @sqlType STRING */
+          suite: string | null;
+          /** @sqlType STRING */
+          verdict: string | null;
+          /** @sqlType DOUBLE */
+          pass_at_1: number | null;
+          /** @sqlType DOUBLE */
+          baseline_pass_at_1: number | null;
+          /** @sqlType DOUBLE */
+          delta: number | null;
+          /** @sqlType DOUBLE */
+          est_list_cost_per_success: number | null;
+          /** @sqlType TIMESTAMP */
+          gated_at: string | null;
+          /** @sqlType STRING */
+          card_verdict: string | null;
+          /** @sqlType STRING */
+          card_costs_more: string | null;
+          /** @sqlType BIGINT */
+          pre_sessions: number;
+          /** @sqlType BIGINT */
+          pre_active_devs: number;
+          /** @sqlType BIGINT */
+          post_sessions: number;
+          /** @sqlType BIGINT */
+          post_active_devs: number;
+        }>;
+      };
+    value_session_outcomes: {
+        name: "value_session_outcomes";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+        };
+        result: Array<{
+          /** @sqlType TIMESTAMP */
+          started_at: string;
+          /** @sqlType DATE */
+          day: string;
+          /** @sqlType STRING */
+          coding_agent: string;
+          /** @sqlType DOUBLE */
+          sampled_cost: number | null;
+          /** @sqlType INT */
+          sampled_done: number;
+          /** @sqlType INT */
+          sampled_judged: number;
+        }>;
+      };
+    value_table_presence: {
+        name: "value_table_presence";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+        };
+        result: Array<{
+          /** @sqlType STRING */
+          table_name: string;
+        }>;
+      };
+    value_work_type_chips: {
+        name: "value_work_type_chips";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+        };
+        result: Array<{
+          /** @sqlType STRING */
+          suite_slug: string;
+          /** @sqlType ARRAY<STRING> */
+          work_types: string[];
+          /** @sqlType BIGINT */
+          example_count: number;
+        }>;
+      };
+    value_work_types: {
+        name: "value_work_types";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+        };
+        result: Array<{
+          /** @sqlType STRING */
+          suite: string | null;
+          /** @sqlType STRING */
+          suite_slug: string;
+          /** @sqlType STRING */
+          suite_digest: string | null;
+          /** @sqlType STRING */
+          run_id: string;
+          /** @sqlType STRING */
+          harness: string;
+          /** @sqlType STRING */
+          model: string;
+          /** @sqlType STRING */
+          reasoning_effort: string | null;
+          /** @sqlType STRING */
+          variant: string | null;
+          /** @sqlType STRING */
+          verdict: string;
+          /** @sqlType DOUBLE */
+          pass_at_1: number;
+          /** @sqlType DOUBLE */
+          baseline_pass_at_1: number | null;
+          /** @sqlType DOUBLE */
+          delta: number | null;
+          /** @sqlType DOUBLE */
+          est_list_cost_per_success: number | null;
+          /** @sqlType TIMESTAMP */
+          gated_at: string;
+          /** @sqlType STRING */
+          card_verdict: string | null;
+          /** @sqlType STRING */
+          card_costs_more: string | null;
+          /** @sqlType DOUBLE */
+          p50_sec: number | null;
+          /** @sqlType DOUBLE */
+          p95_sec: number | null;
+          /** @sqlType BIGINT */
+          trial_count: number | null;
         }>;
       };
   }

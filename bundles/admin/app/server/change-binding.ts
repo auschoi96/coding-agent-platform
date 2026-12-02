@@ -147,6 +147,7 @@ export interface Card {
   approvers: string[] | null;
   approvers_problem: string | null;
   approve_hours: number;
+  remote_drift?: string[];
 }
 
 export interface Envelope {
@@ -459,6 +460,9 @@ function cardOf(c: Step, sha: string, changeId: string): Card {
     approvers: Array.isArray(c.approvers) ? texts(c.approvers) : null,
     approvers_problem: typeof c.approvers_problem === 'string' ? c.approvers_problem : null,
     approve_hours: typeof c.approve_hours === 'number' ? c.approve_hours : APPROVE_HOURS,
+    ...(Array.isArray(c.remote_drift) && texts(c.remote_drift).length > 0
+      ? { remote_drift: texts(c.remote_drift) }
+      : {}),
   };
 }
 

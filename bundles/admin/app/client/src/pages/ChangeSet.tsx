@@ -1,15 +1,17 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Link, useParams } from 'react-router';
 import { Badge, Button } from '@databricks/appkit-ui/react';
 import { ArrowLeft, ChevronDown } from 'lucide-react';
 import { ExternalLink, Failed, Loading, PageHeader, Panel, StatusBadge, Stepper } from '@/components/ui';
 import { useJson } from '@/lib/kit';
 import { ago, utc } from '@/lib/format';
-import type { ChangeDetail, RunResult, StageCard } from '@/lib/types';
+import type { ChangeDetail, ChangeFileOp, ChangeSetFilesResponse, RunResult, StageCard } from '@/lib/types';
 import { STATUS, isTransientHttpStatus, runIssues, short, shouldKeepRunVisible } from '@/lib/changes';
 import { changeSetSteps } from '@/lib/steps';
 import { cn } from '@/lib/utils';
 import { summarizePlanCard } from '../../../shared/plain-card';
+import { detectInvisibleUnicode, formatInvisibleCodePoint, isInvisibleDisplayChar } from '../../../shared/change-types';
+export { detectInvisibleUnicode };
 
 const STAGE: Record<string, string> = {
   core: 'Core bundle',
@@ -51,8 +53,12 @@ function extractErrorFields(body: unknown, fallback: string): { error: string; n
   return { error: fallback, nextAction: null };
 }
 
+// The eval run an approval linked, as the server read it (the latest gate row of that run_id).
+type LinkedVerdict = { run_id: string; verdict: string | null; variant: string | null; gated_at: string | null };
+type ActionOut = { run?: number; verdict?: LinkedVerdict | null };
+
 // A POST to one of the change set's actions: its action in a header, so a cross-site form can't send it.
-async function post(id: string, action: 'plan' | 'approve' | 'apply', body: object): Promise<{ run?: number }> {
+async function post(id: string, action: 'plan' | 'approve' | 'apply', body: object): Promise<ActionOut> {
   const r = await fetch(`/api/cc/change-sets/${encodeURIComponent(id)}/${action}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-CC-Action': action },
@@ -63,7 +69,7 @@ async function post(id: string, action: 'plan' | 'approve' | 'apply', body: obje
     const parsed = extractErrorFields(out, `HTTP ${r.status}`);
     throw new ActionError(parsed.error, parsed.nextAction);
   }
-  return (out ?? {}) as { run?: number };
+  return (out ?? {}) as ActionOut;
 }
 
 function RunWatch({ id, run, onEnd }: { id: string; run: number; onEnd: (result: RunResult) => void }) {
@@ -194,16 +200,64 @@ function RunWatch({ id, run, onEnd }: { id: string; run: number; onEnd: (result:
   );
 }
 
+const FILE_OP_TONE: Record<ChangeFileOp, 'good' | 'neutral' | 'bad'> = {
+  add: 'good',
+  modify: 'neutral',
+  delete: 'bad',
+};
+
+export const MAX_FILE_DISPLAY_LINES = 500;
+
+export function renderWithVisibleUnicode(raw: string): ReactNode {
+  const nodes: ReactNode[] = [];
+  let plain = '';
+  let idx = 0;
+  let hasSpecial = false;
+  for (const ch of raw) {
+    if (isInvisibleDisplayChar(ch)) {
+      hasSpecial = true;
+      if (plain) {
+        nodes.push(plain);
+        plain = '';
+      }
+      const code = formatInvisibleCodePoint(ch);
+      nodes.push(
+        <span
+          key={`u-${idx}`}
+          data-invisible-unicode={code}
+          className="mx-0.5 inline-block rounded border border-destructive/60 bg-destructive/15 px-1 font-mono font-semibold text-destructive"
+        >
+          {`<${code}>`}
+        </span>
+      );
+    } else {
+      plain += ch;
+    }
+    idx += 1;
+  }
+  if (!hasSpecial) return raw;
+  if (plain) nodes.push(plain);
+  return nodes;
+}
+
 export function ChangeSetPage() {
   const id = useParams().id ?? '';
   const [n, setN] = useState(0);
+  const [copiedDigest, setCopiedDigest] = useState(false);
   const { data, loading, error, nextAction } = useJson<ChangeDetail>(
     `/api/cc/change-sets/${encodeURIComponent(id)}?n=${n}`
+  );
+  const filesState = useJson<ChangeSetFilesResponse>(
+    n === 0
+      ? `/api/cc/changes/${encodeURIComponent(id)}/files`
+      : `/api/cc/changes/${encodeURIComponent(id)}/files?n=${n}`
   );
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<{ error: string; nextAction: string | null } | null>(null);
   const [run, setRun] = useState<number | null>(null);
   const [runEndedWithIssue, setRunEndedWithIssue] = useState(false);
+  const [verdictId, setVerdictId] = useState('');
+  const [linked, setLinked] = useState<LinkedVerdict | null>(null);
   const reload = useCallback(() => setN((x) => x + 1), []);
 
   const planSummary = useMemo(
@@ -213,9 +267,10 @@ export function ChangeSetPage() {
             cardStages: data.plan.stages,
             envelopeStages: data.plan.envelopeStages,
             flags: data.plan.flags,
+            remoteDrift: data.plan.remoteDrift,
           })
         : null,
-    [data?.plan?.stages, data?.plan?.envelopeStages, data?.plan?.flags]
+    [data?.plan?.stages, data?.plan?.envelopeStages, data?.plan?.flags, data?.plan?.remoteDrift]
   );
 
   if (error) {
@@ -228,6 +283,7 @@ export function ChangeSetPage() {
     setProblem(null);
     try {
       const out = await post(id, action, body);
+      if (action === 'approve') setLinked(out.verdict ?? null);
       if (out.run) {
         setRunEndedWithIssue(false);
         setRun(out.run);
@@ -315,7 +371,7 @@ export function ChangeSetPage() {
           <Panel
             title="What it changes"
             description={change.note || undefined}
-            source="the plan run's change step: cap-deploy's diff of the applied inputs and the change set (keys, never values)"
+            source="the plan run's change step: cap-deploy's diff of the applied inputs and the change set (changed settings named; secret values redacted; full file text below)"
             action={
               <Badge variant="secondary" className="font-mono text-[11px]">
                 {short(change.base.inputs)} → {short(change.tree.inputs)}
@@ -325,6 +381,30 @@ export function ChangeSetPage() {
             <div className="space-y-2 text-sm">
               <div className="font-mono text-xs text-muted-foreground">
                 inputs {short(change.base.inputs)} → {short(change.tree.inputs)}, release {short(change.tree.release)}
+              </div>
+              <div className="flex flex-wrap items-center gap-2 rounded border bg-muted/30 px-2.5 py-1.5 text-xs">
+                <span className="text-muted-foreground">
+                  {change.status === 'applied' ? 'Applied inputs digest:' : 'Target inputs digest:'}
+                </span>
+                <code data-testid="full-inputs-digest" className="font-mono break-all select-all">
+                  {change.tree.inputs}
+                </code>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-6 px-2 text-[11px]"
+                  onClick={() => {
+                    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+                      void navigator.clipboard.writeText(change.tree.inputs).then(() => {
+                        setCopiedDigest(true);
+                        setTimeout(() => setCopiedDigest(false), 1500);
+                      });
+                    }
+                  }}
+                >
+                  {copiedDigest ? 'Copied' : 'Copy full digest'}
+                </Button>
               </div>
               {plan?.flags.length ? (
                 <ul className="list-disc pl-5 space-y-1">
@@ -338,6 +418,139 @@ export function ChangeSetPage() {
                 <div className="text-muted-foreground">Plan it to see what it changes.</div>
               )}
             </div>
+          </Panel>
+
+          <Panel
+            title="Files in this change set"
+            description="Every file listed in change.json, read as you and verified against its SHA-256 before display (secret values such as http_headers, tokens, and API keys are redacted; access lists such as secret_recorders are shown verbatim)."
+            source="cap_ops/changes, read as you (OBO) and checked against change.json"
+            action={
+              filesState.data ? (
+                <Badge variant="secondary" className="font-mono text-[11px]">
+                  {filesState.data.files.length} {filesState.data.files.length === 1 ? 'file' : 'files'}
+                </Badge>
+              ) : undefined
+            }
+          >
+            {filesState.error ? (
+              <Failed error={filesState.error} nextAction={filesState.nextAction} />
+            ) : filesState.loading || !filesState.data ? (
+              <Loading rows={2} />
+            ) : filesState.data.files.length === 0 ? (
+              <div className="text-sm text-muted-foreground">
+                No input files in this change set (release upgrade only).
+              </div>
+            ) : (
+              <div className="space-y-3 text-sm">
+                {filesState.data.truncatedFileList && (
+                  <div className="rounded-md border border-warning/40 bg-warning/15 px-3 py-2 text-xs text-warning-foreground">
+                    This change set lists more than 50 files; only the first 50 files are loaded below.
+                  </div>
+                )}
+                {filesState.data.files.map((file) => {
+                  const hasMismatch = file.integrityMismatch || (!file.verified && file.op !== 'delete');
+                  const invisibleCodes =
+                    file.invisibleChars && file.invisibleChars.length > 0
+                      ? file.invisibleChars
+                      : file.content
+                        ? detectInvisibleUnicode(file.content)
+                        : [];
+                  return (
+                    <div key={file.path} className="rounded-md border border-border/80 bg-card/60 p-3 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2 min-w-0">
+                          <StatusBadge tone={FILE_OP_TONE[file.op]}>{file.op}</StatusBadge>
+                          <span className="font-mono text-xs font-medium break-all text-foreground">{file.path}</span>
+                          {file.mode === '100755' && (
+                            <Badge variant="outline" className="font-mono text-[11px]">
+                              executable 100755
+                            </Badge>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          <span className="font-mono text-xs text-muted-foreground">
+                            {file.op === 'delete'
+                              ? 'deleted'
+                              : file.sizeBytes !== null
+                                ? `${file.sizeBytes} bytes`
+                                : 'size unavailable'}
+                          </span>
+                          {invisibleCodes.length > 0 && (
+                            <StatusBadge tone="bad">invisible Unicode ({invisibleCodes.join(', ')})</StatusBadge>
+                          )}
+                          {file.op !== 'delete' &&
+                            (hasMismatch ? (
+                              <StatusBadge tone="bad">
+                                SHA-256 mismatch{file.sha256 ? ` (${short(file.sha256)})` : ''}
+                              </StatusBadge>
+                            ) : file.verified && file.sha256 ? (
+                              <StatusBadge tone="good">sha256 {short(file.sha256)} verified</StatusBadge>
+                            ) : (
+                              <StatusBadge tone="warn">unverified</StatusBadge>
+                            ))}
+                        </div>
+                      </div>
+
+                      {hasMismatch && (
+                        <div className="rounded-md border border-destructive/50 bg-destructive/10 px-3 py-2 text-xs text-destructive font-medium break-words">
+                          Integrity mismatch — refusing to display tampered file.{' '}
+                          {file.refusedReason ?? 'File SHA-256 does not match change.json.'}
+                        </div>
+                      )}
+
+                      {!hasMismatch && invisibleCodes.length > 0 && (
+                        <div className="rounded-md border border-destructive/50 bg-destructive/10 px-3 py-2 text-xs text-destructive font-medium break-words">
+                          Invisible, format, tag, or private-use Unicode detected ({invisibleCodes.join(', ')}) — shown
+                          inline below as &lt;U+XXXX&gt; so hidden text cannot conceal instructions.
+                        </div>
+                      )}
+
+                      {!hasMismatch && file.binary && (
+                        <div className="rounded-md border border-warning/40 bg-warning/15 px-3 py-2 text-xs text-warning-foreground break-words">
+                          Binary file refused: {file.refusedReason ?? 'Binary content cannot be displayed as text.'}
+                        </div>
+                      )}
+
+                      {!hasMismatch && !file.binary && file.truncated && (
+                        <div className="rounded-md border border-warning/40 bg-warning/15 px-3 py-2 text-xs text-warning-foreground break-words">
+                          Size limit reached: {file.refusedReason ?? 'File exceeds verbatim display size cap.'}
+                        </div>
+                      )}
+
+                      {!hasMismatch && !file.binary && !file.truncated && file.refusedReason && (
+                        <div className="rounded-md border border-warning/40 bg-warning/15 px-3 py-2 text-xs text-warning-foreground break-words">
+                          {file.refusedReason}
+                        </div>
+                      )}
+
+                      {!hasMismatch &&
+                        !file.binary &&
+                        file.verified &&
+                        file.content !== null &&
+                        (() => {
+                          const allLines = file.content.split('\n');
+                          const omittedLines = Math.max(0, allLines.length - MAX_FILE_DISPLAY_LINES);
+                          const visibleContent =
+                            omittedLines > 0 ? allLines.slice(0, MAX_FILE_DISPLAY_LINES).join('\n') : file.content;
+                          return (
+                            <div className="space-y-1">
+                              <pre className="max-h-96 overflow-auto rounded border border-border/60 bg-muted/40 p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap break-words text-foreground">
+                                {renderWithVisibleUnicode(visibleContent)}
+                              </pre>
+                              {omittedLines > 0 && (
+                                <div className="text-xs font-mono text-muted-foreground">
+                                  +{omittedLines} more lines (showing first {MAX_FILE_DISPLAY_LINES} of{' '}
+                                  {allLines.length} lines)
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })()}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </Panel>
 
           <Panel
@@ -385,6 +598,37 @@ export function ChangeSetPage() {
                         </li>
                       ))}
                     </ul>
+                  </div>
+                )}
+
+                {planSummary.gateWeakeningWarnings.length > 0 && (
+                  <div className="rounded-md border border-destructive/50 bg-destructive/10 px-3.5 py-2.5 space-y-1.5">
+                    <div className="text-xs font-semibold uppercase tracking-wide text-destructive">
+                      Weakens eval quality gate ({planSummary.gateWeakeningWarnings.length})
+                    </div>
+                    <ul className="list-disc pl-5 space-y-0.5 text-xs text-destructive break-words font-mono">
+                      {planSummary.gateWeakeningWarnings.map((warning) => (
+                        <li key={warning}>{warning}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {planSummary.remoteDriftWarnings.length > 0 && (
+                  <div className="rounded-md border border-destructive/50 bg-destructive/10 px-3.5 py-2.5 space-y-1.5">
+                    <div className="text-xs font-semibold uppercase tracking-wide text-destructive">
+                      This undoes a change made outside the kit ({planSummary.remoteDriftWarnings.length})
+                    </div>
+                    <ul className="list-disc pl-5 space-y-0.5 text-xs text-destructive break-words font-mono">
+                      {planSummary.remoteDriftWarnings.map((warning) => (
+                        <li key={warning}>{warning}</li>
+                      ))}
+                    </ul>
+                    <div className="text-xs text-foreground">
+                      Applying this plan overwrites live workspace edits back to the kit&apos;s configuration. If an
+                      earlier approved apply stopped at a bundle stage (&quot;beyond the approved envelope&quot;), a
+                      remote edit after that plan is why a fresh plan and approval are required.
+                    </div>
                   </div>
                 )}
 
@@ -548,6 +792,28 @@ export function ChangeSetPage() {
                   )}
                 </div>
               ))}
+              {linked && (
+                <div className="text-xs text-muted-foreground break-words">
+                  Linked eval run <span className="font-mono">{linked.run_id}</span>: verdict{' '}
+                  {linked.verdict ?? 'none recorded'}, variant {linked.variant ?? 'as shipped'}
+                  {linked.gated_at ? `, gated ${linked.gated_at}` : ''}.
+                </div>
+              )}
+              <label className="block space-y-1">
+                <span className="text-xs font-medium">Eval run this approval relied on (optional)</span>
+                <input
+                  type="text"
+                  className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm font-mono"
+                  value={verdictId}
+                  onChange={(e) => setVerdictId(e.target.value)}
+                  placeholder="job-123456"
+                  disabled={busy}
+                />
+                <span className="block text-[11px] text-muted-foreground">
+                  The gate run&apos;s run_id, as the Evals page shows it. It&apos;s checked to exist and saved with your
+                  approval; leave it empty to approve without one.
+                </span>
+              </label>
               <div className="flex flex-wrap gap-2">
                 <Button
                   variant={can.apply === null && plan ? 'outline' : can.plan === null ? 'default' : 'outline'}
@@ -561,7 +827,14 @@ export function ChangeSetPage() {
                   variant={can.approve === null && plan?.envelopeSha ? 'default' : 'outline'}
                   disabled={busy || can.approve !== null || !plan?.envelopeSha}
                   title={can.approve ?? undefined}
-                  onClick={() => plan && void act('approve', { plan_run: String(plan.run), sha256: plan.envelopeSha })}
+                  onClick={() =>
+                    plan &&
+                    void act('approve', {
+                      plan_run: String(plan.run),
+                      sha256: plan.envelopeSha,
+                      ...(verdictId.trim() ? { verdict_id: verdictId.trim() } : {}),
+                    })
+                  }
                 >
                   Approve envelope {plan?.envelopeSha ? short(plan.envelopeSha) : ''}
                 </Button>

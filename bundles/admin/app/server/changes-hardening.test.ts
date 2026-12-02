@@ -420,7 +420,7 @@ describe('Approve deadlock recovery, CHANGE_ID traversal guard, and GET /change-
       body: { plan_run: String(fixture.run_id), sha256: ENVELOPE_SHA },
     });
     expect(res.status).toBe(200);
-    expect(res.body).toEqual({ approved: 'chg', plan_run: fixture.run_id, sha256: ENVELOPE_SHA });
+    expect(res.body).toEqual({ approved: 'chg', plan_run: fixture.run_id, sha256: ENVELOPE_SHA, verdict: null });
   });
 
   it('POST /approve fails 502 if read-back count did not increase past the prior expired row', async () => {

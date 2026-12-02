@@ -7,10 +7,15 @@
 import { getExecutionContext } from '@databricks/appkit';
 import type { Application, Request, Response } from 'express';
 import { decodeExport, errorMessage, type KitEnv } from './kit';
-import type { RecordView, WorkspaceApprovalRow, WorkspaceStatusResponse } from '../shared/change-types';
+import type {
+  DriftCheckSchedule,
+  RecordView,
+  WorkspaceApprovalRow,
+  WorkspaceStatusResponse,
+} from '../shared/change-types';
 
 type Json = Record<string, unknown>;
-type Method = 'GET' | 'POST';
+type Method = 'GET' | 'POST' | 'DELETE';
 export type AsUser = <T>(req: Request, fn: () => Promise<T>) => Promise<T>;
 export type ApiCall = (
   method: Method,
@@ -70,6 +75,9 @@ export function classifyDatabricksError(e: unknown): DatabricksErrorKind {
   return 'other';
 }
 
+export const INPUTS_UPGRADE_HINT =
+  "If your install predates this release, a workspace admin runs the notebook's upgrade once.";
+
 export function nextActionForPermission(
   e: unknown,
   env: { catalog: string; kitFolder: string; resource?: string }
@@ -80,7 +88,7 @@ export function nextActionForPermission(
     return `Ask a workspace admin to grant CAN_READ on ${installRecordPath(env.kitFolder)} and its parent kit folder.`;
   }
   if (/cap_ops\/inputs|cap_ops\.inputs/i.test(hint)) {
-    return `Ask a workspace admin to grant READ_VOLUME on ${env.catalog}.cap_ops.inputs and USE_SCHEMA on ${env.catalog}.cap_ops.`;
+    return `Ask a workspace admin to grant READ_VOLUME on ${env.catalog}.cap_ops.inputs and USE_SCHEMA on ${env.catalog}.cap_ops. ${INPUTS_UPGRADE_HINT}`;
   }
   if (/cap_ops\/changes|cap_ops\.changes|READ_VOLUME/i.test(hint)) {
     return `Ask a workspace admin to grant READ_VOLUME on ${env.catalog}.cap_ops.changes and USE_SCHEMA on ${env.catalog}.cap_ops.`;
@@ -132,14 +140,15 @@ export async function runSqlStatement(
   warehouse: string,
   statement: string,
   params: Record<string, string> = {},
-  apiCall: ApiCall = databricksRequest
+  apiCall: ApiCall = databricksRequest,
+  options: { waitTimeout?: string; poll?: boolean } = {}
 ): Promise<string[][]> {
   const parameters = Object.entries(params).map(([name, value]) => ({ name, value, type: 'STRING' }));
   let r = (await apiCall('POST', '/api/2.0/sql/statements', undefined, {
     warehouse_id: warehouse,
     statement,
     parameters,
-    wait_timeout: '30s',
+    wait_timeout: options.waitTimeout ?? '30s',
   })) as Json;
   for (let i = 0; i < 20; i++) {
     const status = isObj(r.status) ? r.status : {};
@@ -156,6 +165,9 @@ export async function runSqlStatement(
       );
       if (code) (err as Error & { errorCode?: string }).errorCode = code;
       throw err;
+    }
+    if (options.poll === false) {
+      return [];
     }
     await new Promise((ok) => setTimeout(ok, 2000));
     r = (await apiCall('GET', `/api/2.0/sql/statements/${text(r.statement_id)}`)) as Json;
@@ -276,8 +288,74 @@ export async function readRecentApprovals(
   }
 }
 
-export function registerWorkspaceStatus(app: Application, asUser: AsUser, env: KitEnv & { warehouse: string }): void {
+// Read cap-deploy-<env>'s schedule as the app SP (called only after OBO auth gate succeeds). Fails closed gracefully.
+export async function readDeployJobSchedule(spApiCall: ApiCall, target: string): Promise<DriftCheckSchedule> {
+  const name = `cap-deploy-${target}`;
+  try {
+    const listed = (await spApiCall('GET', '/api/2.2/jobs/list', { name })) as Json;
+    const namedJobs = (Array.isArray(listed.jobs) ? listed.jobs : []).filter(
+      (j) => isObj(j) && isObj(j.settings) && j.settings.name === name
+    ) as Json[];
+    if (namedJobs.length === 0) {
+      return { state: 'no_job', jobId: null, cron: null, timezone: null, error: null };
+    }
+    const jobs = namedJobs.filter(
+      (j) => isObj(j.settings) && isObj(j.settings.tags) && j.settings.tags.cap_kit === 'bootstrap'
+    );
+    if (jobs.length === 0) {
+      return { state: 'not_kit_job', jobId: null, cron: null, timezone: null, error: null };
+    }
+    if (jobs.length > 1) {
+      return {
+        state: 'unknown',
+        jobId: null,
+        cron: null,
+        timezone: null,
+        error: `expected 1 Job named ${name}, found ${jobs.length}`,
+      };
+    }
+    const jobId = Number(jobs[0].job_id);
+    if (!Number.isFinite(jobId)) {
+      return { state: 'unknown', jobId: null, cron: null, timezone: null, error: `${name} returned invalid job_id` };
+    }
+    const got = (await spApiCall('GET', '/api/2.2/jobs/get', { job_id: String(jobId) })) as Json;
+    const settings = isObj(got.settings) ? got.settings : null;
+    if (!settings) {
+      return { state: 'unknown', jobId, cron: null, timezone: null, error: `${name} settings unreadable` };
+    }
+    const sched = isObj(settings.schedule) ? settings.schedule : null;
+    if (!sched) {
+      return { state: 'not_set_up', jobId, cron: null, timezone: null, error: null };
+    }
+    const pauseStatus = text(sched.pause_status).trim().toUpperCase();
+    const cron = text(sched.quartz_cron_expression).trim() || null;
+    const timezone = text(sched.timezone_id).trim() || null;
+    if (pauseStatus === 'PAUSED') {
+      return { state: 'paused', jobId, cron, timezone, error: null };
+    }
+    if (pauseStatus === 'UNPAUSED') {
+      return { state: 'unpaused', jobId, cron, timezone, error: null };
+    }
+    return {
+      state: 'unknown',
+      jobId,
+      cron,
+      timezone,
+      error: `unexpected schedule.pause_status: ${pauseStatus || 'missing'}`,
+    };
+  } catch (e) {
+    return { state: 'unknown', jobId: null, cron: null, timezone: null, error: errorMessage(e) };
+  }
+}
+
+export function registerWorkspaceStatus(
+  app: Application,
+  asUser: AsUser,
+  env: KitEnv & { warehouse: string },
+  opts: { spApiCall?: ApiCall } = {}
+): void {
   const ready = PLAIN_CATALOG_RE.test(env.catalog) && env.kitFolder.startsWith('/') && env.warehouse !== '';
+  const spApiCall = opts.spApiCall ?? databricksRequest;
 
   app.get('/api/cc/workspace-status', async (req: Request, res: Response) => {
     if (!ready) {
@@ -303,6 +381,7 @@ export function registerWorkspaceStatus(app: Application, asUser: AsUser, env: K
         });
         return;
       }
+      const driftCheckSchedule = await readDeployJobSchedule(spApiCall, env.target);
       const mode: WorkspaceStatusResponse['mode'] = !rec.ok ? 'unknown' : rec.record !== null ? 'workspace' : 'ci';
       const body: WorkspaceStatusResponse = {
         mode,
@@ -312,6 +391,7 @@ export function registerWorkspaceStatus(app: Application, asUser: AsUser, env: K
         approvals: appr.ok ? appr.approvals : [],
         approvalsError: appr.ok ? null : appr.error,
         approvalsNextAction: appr.ok ? null : appr.nextAction,
+        driftCheckSchedule,
       };
       res.json(body);
     } catch (e) {

@@ -1,0 +1,104 @@
+# Genie discovery space for platform leads and executives: what improved in the coding-agent harness.
+# Reads aggregate/flag views in cap_obs.* and cap_evals.* (zero prompt text, zero LLM judges).
+# permissions: the alert recipient may run it; add your admins' or readers' group (obs_readers / eval_readers).
+resources:
+  genie_spaces:
+    value_what_improved:
+      title: '[cap] Value: what improved'
+      description: 'Discover what improved in your coding-agent harness: change sets vs eval verdicts, benchmark suite trends, live session volume and cost, skill/MCP adoption, and deterministic failure flags.'
+      warehouse_id: ${var.warehouse_id}
+      parent_path: ${workspace.resource_path}
+      permissions:
+      - level: CAN_RUN
+        user_name: ${var.alert_email}
+      serialized_space:
+        version: 2
+        config:
+          sample_questions:
+          - id: a1000000000000000000000000000001
+            question:
+            - What changed in our last 5 deployments, what eval verdict followed each one, and how did live session volume and cost change afterward?
+          - id: a1000000000000000000000000000002
+            question:
+            - Which benchmark suites improved or regressed in pass rate, cost per pass, and latency over the last 30 days?
+          - id: a1000000000000000000000000000003
+            question:
+            - How many active developers used coding agents each day this week, what was our spend per active developer per day, and which models accounted for the spend?
+          - id: a1000000000000000000000000000004
+            question:
+            - Which shipped skills and MCP servers are developers actually using — and which ones have zero adoption?
+          - id: a1000000000000000000000000000005
+            question:
+            - Where are coding agents struggling most right now (loops, tool errors, denials, credential touches), and which harness versions drive those failures?
+          - id: a1000000000000000000000000000006
+            question:
+            - Which eval suites and models had the highest trial latency (p50 and p95) over the last 30 days?
+        data_sources:
+          tables:
+          - identifier: ${var.catalog}.cap_evals.harbor_gate_results
+          - identifier: ${var.catalog}.cap_evals.harbor_trials
+          - identifier: ${var.catalog}.cap_obs.agent_session_costs
+          - identifier: ${var.catalog}.cap_obs.agent_sessions
+          - identifier: ${var.catalog}.cap_obs.change_approvals_v1
+          - identifier: ${var.catalog}.cap_obs.ci_runs
+          - identifier: ${var.catalog}.cap_obs.gateway_cost_daily
+          - identifier: ${var.catalog}.cap_obs.gateway_daily
+        instructions:
+          example_question_sqls:
+          - id: b1000000000000000000000000000001
+            question:
+            - What changed in our last 5 deployments, what eval verdict followed each one, and how did live session volume and cost change afterward?
+            sql:
+            - WITH deploys AS (SELECT max(recorded_at) AS recorded_at, workflow, run_id, array_join(array_sort(collect_set(job)), ', ') AS target, max(commit_sha) AS commit_sha, max(change_id) AS ci_change_id FROM ${var.catalog}.cap_obs.ci_runs WHERE workflow <> 'cap-deploy-plan' AND event <> 'pull_request' AND recorded_at >= current_timestamp() - INTERVAL 90 DAYS GROUP BY workflow, run_id HAVING count_if(conclusion <> 'success') = 0 ORDER BY recorded_at DESC LIMIT 5), approvals AS (SELECT change_id, env, verdict_id, note FROM ${var.catalog}.cap_obs.change_approvals_v1 QUALIFY row_number() OVER (PARTITION BY change_id, env ORDER BY _metadata.row_commit_version DESC) = 1), human_sessions AS (SELECT client_session_id, started_at, est_list_cost FROM ${var.catalog}.cap_obs.agent_session_costs WHERE requester_type = 'USER' AND started_at >= current_timestamp() - INTERVAL 90 DAYS) SELECT d.recorded_at, coalesce(a.change_id, d.ci_change_id) AS change_id, d.target, d.commit_sha, a.verdict_id, g.verdict, g.pass_at_1, g.delta, g.est_list_cost_per_success, count(DISTINCT CASE WHEN s.started_at >= d.recorded_at AND s.started_at < d.recorded_at + INTERVAL 7 DAYS THEN s.client_session_id END) AS observed_post_sessions, sum(CASE WHEN s.started_at >= d.recorded_at AND s.started_at < d.recorded_at + INTERVAL 7 DAYS THEN CAST(s.est_list_cost AS DOUBLE) END) AS observed_post_cost FROM deploys d LEFT JOIN approvals a ON d.ci_change_id = a.change_id AND a.env = '${var.environment}' LEFT JOIN ${var.catalog}.cap_evals.harbor_gate_results g ON a.verdict_id = g.run_id LEFT JOIN human_sessions s ON s.started_at >= d.recorded_at AND s.started_at < d.recorded_at + INTERVAL 7 DAYS GROUP BY ALL ORDER BY d.recorded_at DESC
+            usage_guidance:
+            - Only treat harbor_gate_results linked via change_approvals_v1.verdict_id = harbor_gate_results.run_id as causal; live-session volume and cost are observed and may be confounded.
+          - id: b1000000000000000000000000000002
+            question:
+            - Which benchmark suites improved or regressed in pass rate, cost per pass, and latency over the last 30 days?
+            sql:
+            - WITH latency AS (SELECT run_id, percentile_approx(CAST(unix_timestamp(finished_at) - unix_timestamp(started_at) AS DOUBLE), 0.50) AS p50_sec, percentile_approx(CAST(unix_timestamp(finished_at) - unix_timestamp(started_at) AS DOUBLE), 0.95) AS p95_sec FROM ${var.catalog}.cap_evals.harbor_trials WHERE reward_valid = true AND started_at IS NOT NULL AND finished_at IS NOT NULL AND finished_at >= started_at GROUP BY run_id) SELECT g.suite, max_by(g.verdict, g.gated_at) AS latest_verdict, max_by(g.pass_at_1, g.gated_at) AS latest_pass_at_1, max_by(g.delta, g.gated_at) AS latest_delta, max_by(g.est_list_cost_per_success, g.gated_at) AS latest_cost_per_pass, max_by(l.p50_sec, g.gated_at) AS latest_p50_sec, max_by(l.p95_sec, g.gated_at) AS latest_p95_sec FROM ${var.catalog}.cap_evals.harbor_gate_results g LEFT JOIN latency l ON l.run_id = g.run_id WHERE g.gated_at >= current_timestamp() - INTERVAL 30 DAYS GROUP BY g.suite ORDER BY latest_delta DESC NULLS LAST
+            usage_guidance:
+            - Never treat NULL est_list_cost_per_success as $0; report as unpriced / unknown.
+          - id: b1000000000000000000000000000003
+            question:
+            - How many active developers used coding agents each day this week, what was our spend per active developer per day, and which models accounted for the spend?
+            sql:
+            - WITH human_requesters AS (SELECT DISTINCT requester FROM ${var.catalog}.cap_obs.gateway_daily WHERE event_date >= current_date() - 7 AND event_date < current_date() AND requester_type = 'USER'), daily_devs AS (SELECT event_date, count(DISTINCT requester) AS active_devs FROM ${var.catalog}.cap_obs.gateway_daily WHERE event_date >= current_date() - 7 AND event_date < current_date() AND requester_type = 'USER' GROUP BY event_date), daily_cost AS (SELECT c.usage_date, c.service_name, sum(CAST(c.list_cost AS DOUBLE)) AS list_cost FROM ${var.catalog}.cap_obs.gateway_cost_daily c JOIN human_requesters h ON h.requester = c.requester WHERE c.usage_date >= current_date() - 7 AND c.usage_date < current_date() AND c.list_cost IS NOT NULL GROUP BY c.usage_date, c.service_name) SELECT d.event_date, d.active_devs, c.service_name, c.list_cost, c.list_cost / NULLIF(d.active_devs, 0) AS observed_cost_per_active_dev FROM daily_devs d LEFT JOIN daily_cost c ON c.usage_date = d.event_date ORDER BY d.event_date DESC, c.list_cost DESC NULLS LAST
+            usage_guidance:
+            - Counts human requesters only (requester_type = 'USER') over completed UTC days; label gateway list cost as observed gateway list cost.
+          - id: b1000000000000000000000000000004
+            question:
+            - Which shipped skills and MCP servers are developers actually using — and which ones have zero adoption?
+            sql:
+            - |-
+              WITH s AS (SELECT skills, mcp_calls FROM ${var.catalog}.cap_obs.agent_sessions WHERE session_date >= current_date() - 30 AND requester_type = 'USER'), exploded AS (SELECT explode(skills) AS skill FROM s) SELECT concat('skill: ', skill) AS component, count(*) AS sessions FROM exploded WHERE skill IS NOT NULL AND skill <> '' GROUP BY 1 UNION ALL SELECT 'MCP (any server)' AS component, count_if(mcp_calls > 0) AS sessions FROM s ORDER BY sessions DESC
+            usage_guidance:
+            - Counts human developer sessions (requester_type = 'USER') over the last 30 days.
+          - id: b1000000000000000000000000000005
+            question:
+            - Where are coding agents struggling most right now (loops, tool errors, denials, credential touches), and which harness versions drive those failures?
+            sql:
+            - SELECT coalesce(nullif(coding_agent, ''), 'unknown') AS harness, coalesce(nullif(agent_version, ''), 'unknown') AS agent_version, count_if(looped) AS looped_sessions, sum(tool_errors) AS tool_errors, sum(tool_denials) AS tool_denials, count_if(touched_credentials) AS credential_touches, count(*) AS total_sessions FROM ${var.catalog}.cap_obs.agent_sessions WHERE session_date >= current_date() - 7 AND requester_type = 'USER' GROUP BY 1, 2 ORDER BY (count_if(looped) + count_if(touched_credentials) + sum(tool_errors)) DESC LIMIT 20
+            usage_guidance:
+            - Deterministic session flags from cap_obs.agent_sessions for human developers over the last 7 days.
+          - id: b1000000000000000000000000000006
+            question:
+            - Which eval suites and models had the highest trial latency (p50 and p95) over the last 30 days?
+            sql:
+            - SELECT g.suite, g.harness, g.model, percentile_approx(CAST(unix_timestamp(t.finished_at) - unix_timestamp(t.started_at) AS DOUBLE), 0.50) AS p50_sec, percentile_approx(CAST(unix_timestamp(t.finished_at) - unix_timestamp(t.started_at) AS DOUBLE), 0.95) AS p95_sec, count(*) AS trials FROM ${var.catalog}.cap_evals.harbor_trials t JOIN ${var.catalog}.cap_evals.harbor_gate_results g ON g.run_id = t.run_id WHERE t.reward_valid = true AND t.started_at IS NOT NULL AND t.finished_at IS NOT NULL AND t.finished_at >= t.started_at AND g.gated_at >= current_timestamp() - INTERVAL 30 DAYS GROUP BY g.suite, g.harness, g.model ORDER BY p95_sec DESC LIMIT 20
+            usage_guidance:
+            - Trial duration in seconds for valid eval trials over the last 30 days.
+          text_instructions:
+          - id: c1000000000000000000000000000001
+            content:
+            - '## DISAMBIGUATION
+
+              - State the time window in every answer and remind users that gateway rows lag ~25-27 minutes and billing lags ~1 day.
+
+              - Always distinguish controlled Sandbox eval verdicts (cap_evals.harbor_gate_results = causal when linked via change_approvals_v1.verdict_id) from observed live-session before/after numbers (cap_obs.agent_sessions / cap_obs.agent_session_costs = observed and may be confounded).
+
+              - Count human developers only (requester_type = ''USER'') for developer adoption, sessions, and spend per active developer.
+
+              - Never treat NULL est_list_cost_per_success or NULL list_cost as $0 (report as unpriced / unknown).
+
+              '

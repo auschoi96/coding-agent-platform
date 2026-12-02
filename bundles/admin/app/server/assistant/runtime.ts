@@ -331,34 +331,60 @@ export function buildAssistantQueryOptions(params: BuildAssistantQueryOptionsPar
   };
 }
 
+export function lookupPrice(
+  candidates: readonly (string | null | undefined)[],
+  prices: Record<string, PriceEntry>
+): PriceEntry | null {
+  const expanded: string[] = [];
+  const pushWithDateStrip = (value: string) => {
+    if (!value) return;
+    expanded.push(value);
+    const noDate = value.replace(/(?:-|@)\d{8}$/, '');
+    if (noDate !== value && noDate) expanded.push(noDate);
+  };
+
+  for (const raw of candidates) {
+    if (typeof raw !== 'string') continue;
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    pushWithDateStrip(trimmed);
+    const noModels = trimmed.replace(/^models\//, '');
+    if (noModels !== trimmed) pushWithDateStrip(noModels);
+    const noSystemAi = noModels.replace(/^system\.ai\./, '');
+    if (noSystemAi !== noModels) pushWithDateStrip(noSystemAi);
+    const noDatabricks = noSystemAi.replace(/^databricks-/, '');
+    if (noDatabricks !== noSystemAi) pushWithDateStrip(noDatabricks);
+  }
+
+  for (const key of expanded) {
+    if (!Object.prototype.hasOwnProperty.call(prices, key)) continue;
+    const entry = prices[key];
+    if (
+      entry &&
+      typeof entry.input === 'number' &&
+      Number.isFinite(entry.input) &&
+      entry.input >= 0 &&
+      typeof entry.cache_read === 'number' &&
+      Number.isFinite(entry.cache_read) &&
+      entry.cache_read >= 0 &&
+      typeof entry.output === 'number' &&
+      Number.isFinite(entry.output) &&
+      entry.output >= 0
+    ) {
+      return entry;
+    }
+  }
+  return null;
+}
+
 function resolvePriceEntry(
   modelKey: string,
   usage: ModelUsage,
   prices: Record<string, PriceEntry>,
-  destinationModel?: string | null
+  destinationModel?: string | null,
+  observedModel?: string | null
 ): PriceEntry | null {
-  const candidates: string[] = [modelKey];
-  if (usage.canonicalModel) candidates.push(usage.canonicalModel);
-  if (destinationModel) candidates.push(destinationModel);
-
-  const expanded: string[] = [];
-  for (const raw of candidates) {
-    const trimmed = raw.trim();
-    if (!trimmed) continue;
-    expanded.push(trimmed);
-    const noModels = trimmed.replace(/^models\//, '');
-    if (noModels !== trimmed) expanded.push(noModels);
-    const noSystemAi = noModels.replace(/^system\.ai\./, '');
-    if (noSystemAi !== noModels) expanded.push(noSystemAi);
-    const noDatabricks = noSystemAi.replace(/^databricks-/, '');
-    if (noDatabricks !== noSystemAi) expanded.push(noDatabricks);
-  }
-
-  for (const key of expanded) {
-    const entry = prices[key];
-    if (entry) return entry;
-  }
-  return null;
+  return lookupPrice([modelKey, usage.canonicalModel, observedModel, destinationModel], prices);
 }
 
 function roundUsd(value: number): number {
@@ -370,7 +396,8 @@ function roundUsd(value: number): number {
 export function computeUsageTotals(
   modelUsage: Record<string, ModelUsage> | undefined,
   prices: Record<string, PriceEntry>,
-  destinationModel?: string | null
+  destinationModel?: string | null,
+  observedModel?: string | null
 ): AssistantUsageTotals {
   let inputTokens = 0;
   let cacheCreationTokens = 0;
@@ -424,7 +451,7 @@ export function computeUsageTotals(
       sawAnyTokens = true;
     }
 
-    const price = resolvePriceEntry(modelKey, usage, prices, destinationModel);
+    const price = resolvePriceEntry(modelKey, usage, prices, destinationModel, observedModel);
     if (!price) {
       allPriced = false;
       continue;
@@ -560,6 +587,7 @@ export interface RunAssistantTurnParams {
   host: string;
   model: string;
   destinationModel?: string | null;
+  resolveDestinationModel?: () => Promise<string | null>;
   systemPrompt: string;
   prices: Record<string, PriceEntry>;
   broker: LoopbackBroker;
@@ -772,7 +800,14 @@ export async function runAssistantTurn(params: RunAssistantTurnParams): Promise<
         }
       }
 
-      const usage = computeUsageTotals(finalResult?.modelUsage, params.prices, params.destinationModel);
+      const observedModel = params.broker.getObservedModel();
+      let usage = computeUsageTotals(finalResult?.modelUsage, params.prices, params.destinationModel, observedModel);
+      if (usage.priceStatus === 'unknown' && params.destinationModel === undefined && params.resolveDestinationModel) {
+        const resolvedDestination = await params.resolveDestinationModel();
+        if (resolvedDestination) {
+          usage = computeUsageTotals(finalResult?.modelUsage, params.prices, resolvedDestination, observedModel);
+        }
+      }
       params.onEvent?.({ type: 'usage', usage });
 
       const resultText =

@@ -1,24 +1,29 @@
 import { Link } from 'react-router';
 import { Badge, Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@databricks/appkit-ui/react';
 import { Failed, Loading, Nothing, PageHeader, Panel, StatusBadge } from '@/components/ui';
-import { useJson } from '@/lib/kit';
+import { useSwrJson } from '@/lib/swr-query';
 import { STATUS, short } from '@/lib/changes';
 import type { ChangeList } from '@/lib/types';
+import { PAGE_PLAIN_COPY } from '../../../shared/tour-content';
 
 export function ChangeSetsPage() {
-  const { data, loading, error, nextAction } = useJson<ChangeList>('/api/cc/change-sets');
+  const { data, loading, error, nextAction, asOf, refreshing } = useSwrJson<ChangeList>(
+    '/api/cc/change-sets',
+    'cc_change_sets'
+  );
   const changes = data?.changes;
   return (
     <div className="space-y-5">
-      <PageHeader
-        title="Change sets"
-        description="Review drafted kit changes, inspect their stage-by-stage plans, approve envelopes, and apply them."
-      />
+      <div data-tour="changes">
+        <PageHeader title={PAGE_PLAIN_COPY.changeSets.title} description={PAGE_PLAIN_COPY.changeSets.subtitle} />
+      </div>
       {data?.problem && <Failed error={data.problem} nextAction={data.problemNextAction} />}
       <Panel
         title="Change sets drafted for this environment"
-        description="Draft changes from Benchmarks (Adopt), Evals (Promote Baseline), or the kit-admin skill in your coding agent. Open a change set to plan it, read its plain-language summary, approve it, and apply it: an approval is yours, inserted as you."
+        description={PAGE_PLAIN_COPY.changeSets.panelSubtitle}
         source="cap_ops/changes and the approvals table, read as you; cap-deploy's runs, read as the command center"
+        asOf={asOf}
+        refreshing={refreshing}
         flush
       >
         {error ? (
@@ -30,7 +35,7 @@ export function ChangeSetsPage() {
             <Loading />
           </div>
         ) : changes.length === 0 ? (
-          <Nothing title="No change sets drafted yet">
+          <Nothing title={PAGE_PLAIN_COPY.changeSets.emptyState}>
             <div className="mt-2 space-y-1.5 text-left text-xs text-muted-foreground">
               <p>Start a change set from the app or your coding agent:</p>
               <ul className="list-disc pl-5 space-y-1">

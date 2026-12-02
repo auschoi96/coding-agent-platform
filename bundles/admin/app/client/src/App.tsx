@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react';
-import { createBrowserRouter, NavLink, Outlet, RouterProvider, useLocation } from 'react-router';
+import { createBrowserRouter, Navigate, NavLink, Outlet, RouterProvider, useLocation } from 'react-router';
 import {
   Avatar,
   AvatarFallback,
@@ -35,18 +35,24 @@ import {
   LayoutDashboard,
   Rocket,
   Sparkles,
+  TrendingUp,
   Users,
   type LucideIcon,
 } from 'lucide-react';
 import { Failed, Loading, ThemeToggle } from '@/components/ui';
 import { AssistantDrawer } from '@/components/AssistantDrawer';
+import { CAP_OPEN_ASSISTANT_EVENT } from '@/components/GettingStartedCard';
+import { GuidedTour } from '@/components/GuidedTour';
+import { HelpMenu } from '@/components/HelpMenu';
 import { KitProvider } from '@/components/KitProvider';
 import { shouldToggleAssistantShortcut } from '@/lib/assistant';
 import { useKit } from '@/lib/kit';
+import { useWarehouseWarmup } from '@/lib/warmup';
+import { ValuePage } from './pages/Value';
 import { OverviewPage } from './pages/Overview';
 import { EvalsPage } from './pages/Evals';
 import { DeploymentsPage } from './pages/Deployments';
-import { ModelsPage } from './pages/Models';
+import { PartsPage } from './pages/Parts';
 import { FleetPage } from './pages/Fleet';
 import { ChangesPage } from './pages/Changes';
 import { ChangeSetsPage } from './pages/ChangeSets';
@@ -62,10 +68,11 @@ interface NavPage {
 }
 
 const PAGES: NavPage[] = [
-  { path: '/', label: 'Overview', group: 'Monitor', icon: LayoutDashboard, element: <OverviewPage /> },
+  { path: '/', label: 'Value', group: 'Monitor', icon: TrendingUp, element: <ValuePage /> },
+  { path: '/overview', label: 'Overview', group: 'Monitor', icon: LayoutDashboard, element: <OverviewPage /> },
   { path: '/evals', label: 'Evals', group: 'Monitor', icon: FlaskConical, element: <EvalsPage /> },
-  { path: '/models', label: 'Models & access', group: 'Monitor', icon: Cpu, element: <ModelsPage /> },
   { path: '/fleet', label: 'Fleet', group: 'Monitor', icon: Users, element: <FleetPage /> },
+  { path: '/parts', label: 'Parts & access', group: 'Operate', icon: Cpu, element: <PartsPage /> },
   { path: '/change-sets', label: 'Change sets', group: 'Operate', icon: GitPullRequest, element: <ChangeSetsPage /> },
   { path: '/benchmarks', label: 'Benchmarks', group: 'Operate', icon: Sparkles, element: <BenchmarksPage /> },
   { path: '/deployments', label: 'Deployments', group: 'Operate', icon: Rocket, element: <DeploymentsPage /> },
@@ -93,15 +100,21 @@ function crumbFor(pathname: string): { group: string; page: string; detail?: str
     }
     return { group: 'Operate', page: 'Change sets', detail };
   }
+  if (pathname === '/models') {
+    return { group: 'Operate', page: 'Parts & access' };
+  }
   const match = PAGES.find((p) => (p.path === '/' ? pathname === '/' : pathname === p.path));
-  return match ? { group: match.group, page: match.label } : { group: 'Monitor', page: 'Overview' };
+  return match ? { group: match.group, page: match.label } : { group: 'Monitor', page: 'Value' };
 }
 
 function Layout() {
   const kit = useKit();
+  useWarehouseWarmup(kit.catalog);
   const { pathname } = useLocation();
   const crumb = crumbFor(pathname);
   const [assistantOpen, setAssistantOpen] = useState(false);
+  const [assistantPrefill, setAssistantPrefill] = useState<string | null>(null);
+  const [tourActive, setTourActive] = useState(false);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -111,8 +124,22 @@ function Layout() {
         setAssistantOpen((prev) => !prev);
       }
     };
+    const onOpenAssistant = (ev: Event) => {
+      const detail =
+        typeof CustomEvent !== 'undefined' && ev instanceof CustomEvent && ev.detail && typeof ev.detail === 'object'
+          ? (ev.detail as Record<string, unknown>)
+          : null;
+      if (detail && typeof detail.prompt === 'string') {
+        setAssistantPrefill(detail.prompt);
+      }
+      setAssistantOpen(true);
+    };
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener(CAP_OPEN_ASSISTANT_EVENT, onOpenAssistant);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener(CAP_OPEN_ASSISTANT_EVENT, onOpenAssistant);
+    };
   }, []);
 
   const signedInNote = `${
@@ -129,7 +156,9 @@ function Layout() {
                 <Layers className="size-4" />
               </div>
               <div className="min-w-0 leading-tight group-data-[collapsible=icon]:hidden">
-                <div className="truncate text-sm font-semibold tracking-tight text-sidebar-foreground">CAP Admin</div>
+                <div className="truncate text-sm font-semibold tracking-tight text-sidebar-foreground">
+                  Coding-Agent Platform
+                </div>
                 <div className="truncate text-[11px] text-muted-foreground">Command Center</div>
               </div>
             </div>
@@ -231,11 +260,13 @@ function Layout() {
                 className="h-8 gap-1.5 px-2.5 text-xs"
                 onClick={() => setAssistantOpen(true)}
                 aria-label="Open Kit Assistant"
+                data-tour="assistant"
               >
                 <Sparkles className="size-3.5 text-primary" />
                 <span className="hidden sm:inline">Ask Assistant</span>
                 <Kbd className="hidden md:inline-flex text-[10px]">⌘K</Kbd>
               </Button>
+              <HelpMenu />
               <ThemeToggle />
             </div>
           </header>
@@ -243,7 +274,14 @@ function Layout() {
           <main className="flex-1 px-4 py-5 md:px-6 md:py-6 w-full max-w-[1600px] mx-auto">
             <Outlet />
           </main>
-          <AssistantDrawer open={assistantOpen} onOpenChange={setAssistantOpen} />
+          <AssistantDrawer
+            open={assistantOpen}
+            onOpenChange={setAssistantOpen}
+            nonModal={tourActive}
+            prefillPrompt={assistantPrefill}
+            onPrefillConsumed={() => setAssistantPrefill(null)}
+          />
+          <GuidedTour onOpenAssistant={setAssistantOpen} onTourActiveChange={setTourActive} />
         </SidebarInset>
       </SidebarProvider>
     </TooltipProvider>
@@ -255,6 +293,7 @@ const router = createBrowserRouter([
     element: <Layout />,
     children: [
       ...PAGES.map(({ path, element }) => ({ path, element })),
+      { path: '/models', element: <Navigate to="/parts?tab=models" replace /> },
       { path: '/change-sets/:id', element: <ChangeSetPage /> }, // one change set: its plan, Approve and Apply (M7)
     ],
   },

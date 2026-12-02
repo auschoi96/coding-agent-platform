@@ -1,0 +1,25 @@
+# kit-prod.yaml plus a per-bundle bundles.core.command_center_group, which bundle-vars refuses.
+catalog: "prod_catalog"
+workspace_host: "https://prod.example.invalid"
+workspace_id: "1"
+account_id: "acct"
+warehouse_id: "wh-shared"
+kit_folder: "/Workspace/Users/prod-ci"
+ci_client_id: "ci-id"
+probe_client_id: "probe-id"
+eval_client_id: "eval-id"
+trial_client_id: "trial-id"
+bundles:
+  core:
+    command_center_group: "platform-admins"
+  admin:
+    admin_user: "admin@example.invalid"
+  telemetry:
+    alert_email: "ops@example.invalid"
+    warehouse_id: "wh-telemetry"
+  evals:
+    alert_email: "evals@example.invalid"
+    integrity_reviewers: "a@example.invalid,b@example.invalid"
+    session_reviewers: "c@example.invalid"
+    canary_pause_status: "PAUSED"
+terraform: {}

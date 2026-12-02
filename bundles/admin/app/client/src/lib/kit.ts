@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useMemo, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { sql } from '@databricks/appkit-ui/js';
 import { useAnalyticsQuery } from '@databricks/appkit-ui/react';
 import type { ContextView } from './types';
@@ -19,6 +19,11 @@ export const NO_PARAMS = {};
 export function useCatalogParams() {
   const { catalog } = useKit();
   return useMemo(() => ({ catalog: sql.string(catalog) }), [catalog]);
+}
+
+export function useCatalogAndEnvParams() {
+  const { catalog, target } = useKit();
+  return useMemo(() => ({ catalog: sql.string(catalog), env: sql.string(target || 'dev') }), [catalog, target]);
 }
 
 // The integrity-review queue's dataset appears when the review task first queues a trial. Until then review_pending fails on a
@@ -52,15 +57,31 @@ class FetchError extends Error {
   }
 }
 
+export const AUTH_FAILURE_EVENT = 'cap-admin:auth-failure';
+
 // For the app's own read-only routes (/api/cc/*); warehouse queries go through useAnalyticsQuery instead.
-export function useJson<T>(path: string): Fetched<T> {
-  const [state, setState] = useState<Fetched<T>>({ data: null, loading: true, error: null, nextAction: null });
+export function useJson<T>(path: string | null): Fetched<T> & { reload: () => void } {
+  const [nonce, setNonce] = useState(0);
+  const [state, setState] = useState<Fetched<T>>({
+    data: null,
+    loading: path !== null,
+    error: null,
+    nextAction: null,
+  });
+  const reload = useCallback(() => {
+    setState((prev) => (prev.loading ? prev : { ...prev, loading: true, error: null, nextAction: null }));
+    setNonce((n) => n + 1);
+  }, []);
   useEffect(() => {
+    if (path === null) return;
     let live = true;
     fetch(path)
       .then(async (r) => {
         const body: unknown = await r.json().catch(() => null);
         if (!r.ok) {
+          if ((r.status === 401 || r.status === 403) && typeof window !== 'undefined') {
+            window.dispatchEvent(new Event(AUTH_FAILURE_EVENT));
+          }
           const obj = body && typeof body === 'object' ? (body as Record<string, unknown>) : null;
           const msg = obj && 'error' in obj ? String(obj.error) : `HTTP ${r.status}`;
           const nextAction = obj && typeof obj.nextAction === 'string' && obj.nextAction ? obj.nextAction : null;
@@ -82,8 +103,11 @@ export function useJson<T>(path: string): Fetched<T> {
     return () => {
       live = false;
     };
-  }, [path]);
-  return state;
+  }, [path, nonce]);
+  if (path === null) {
+    return { data: null, loading: false, error: null, nextAction: null, reload };
+  }
+  return { ...state, reload };
 }
 
 export const workspaceLink = (kit: Kit, path: string) => `${kit.workspaceUrl}${path}`;

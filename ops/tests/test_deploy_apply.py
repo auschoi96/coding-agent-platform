@@ -4,8 +4,10 @@ Terraform are faked; approvals.check is approvals.py's own (test_approvals.py), 
 import hashlib
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+import yaml
 
 from test_deploy import JOB, KIT_FOLDER, RECORD_AT, RUN, TABLE_ID, Client, Jobs, Workspace, bundle_plan_json, deploy_run, record
 from test_deploy_change import ENV, KIT_YAML, Changing, applied, applied_folder, change_set, draft, prod_values, steps
@@ -74,9 +76,9 @@ class Apply:
     whose envelope the approval signed, the finished and pinned record, and approvals.check's answer."""
 
     def __init__(self, kit, tmp_path, monkeypatch, *, pairs=PAIRS, record_over=None, approval=True, edits=None, installed=False,
-                 base_release=None):
+                 base_release=None, kit_yaml=KIT_YAML):
         self.kit, self.tmp_path = kit, tmp_path
-        self.config = applied(tmp_path)
+        self.config = applied(tmp_path, kit_yaml=kit_yaml)
         drafted_on = self.config
         if installed:
             drafted_on = applied(tmp_path / "installed", kit_yaml=INSTALLED_KIT)
@@ -114,8 +116,8 @@ class Apply:
         lines = logs if logs is not None else [json.dumps(start), "a line of the CLI's", json.dumps({"step": "envelope", "t": 9, **self.step})]
         self.jobs.outputs[PLAN_TASK] = {"logs": "\n".join(lines), **({"logs_truncated": True} if truncated else {})}
 
-    def runner(self, core=None, show=None, tf_plans=(2, 0), applies=(0,), **kw):
-        return Seeing(apply_values(self.kit["commit"]), app=APP, show=show or SHOW, tf_plans=list(tf_plans), applies=list(applies),
+    def runner(self, core=None, show=None, tf_plans=(2, 0), applies=(0,), cls=None, **kw):
+        return (cls or Seeing)(apply_values(self.kit["commit"]), app=APP, show=show or SHOW, tf_plans=list(tf_plans), applies=list(applies),
                       plans={"core": core or [bundle_plan_json(CORE), bundle_plan_json({k: "skip" for k in CORE})]}, **kw)
 
     def run(self, runner=None, extra=(), api=None):
@@ -877,10 +879,47 @@ def test_an_apply_writes_a_row_per_stage_with_the_counts_its_plans_showed(world)
     assert ci_rows(client) == [("core", "success", "0", "1", "0"), ("admin", "success", "0", "0", "0"), ("terraform", "success", "1", "0", "0"),
                                ("telemetry", "success", "0", "0", "0"), ("evals", "success", "0", "0", "0")]
     [body] = client.api_client.statements
-    shared = {x["name"]: x["value"] for x in body["parameters"] if x["name"] in ("tbl", "run", "ref", "sha", "url")}
+    shared = {x["name"]: x["value"] for x in body["parameters"] if x["name"] in ("tbl", "run", "ref", "sha", "url", "wf", "ev")}
     assert shared == {"tbl": "`c`.cap_obs.ci_runs", "run": str(RUN), "ref": f"release {w.kit['anchor'][:12]}", "sha": w.kit["commit"],
-                      "url": f"https://fe-sandbox-harness-deployment-admin-test.cloud.databricks.com/jobs/{JOB}/runs/{RUN}"}
-    assert body["warehouse_id"] == "wh1" and "'workflow_dispatch'" in body["statement"]
+                      "url": f"https://fe-sandbox-harness-deployment-admin-test.cloud.databricks.com/jobs/{JOB}/runs/{RUN}",
+                      "wf": "cap-deploy", "ev": "workflow_dispatch"}
+    assert body["warehouse_id"] == "wh1" and ":ev" in body["statement"]
+
+
+def test_an_applys_rows_name_the_change_it_applied(world, capsys):
+    rc, _, client = world().run()
+    [body] = client.api_client.statements
+    assert rc == 0 and {x["name"]: x["value"] for x in body["parameters"]}["cid"] == ID
+    assert "plan_delete, url, change_id) SELECT" in body["statement"] and body["statement"].count(":url, :cid") == 5
+    [said] = steps(capsys.readouterr().out, "ci_run")
+    assert said["written"] is True and "change_id_dropped" not in said
+
+
+def test_rows_a_table_without_change_id_refused_are_written_once_more_without_it(world, capsys):
+    """An upgrade whose Terraform stage failed before it added the column: the statement naming change_id fails (FAILED, nothing
+    written), and the same rows go once more without it."""
+    w = world()
+    rc, _, client = w.run(api=lambda api: setattr(api, "statement_reply", [{"status": {"state": "FAILED"}}, {"status": {"state": "SUCCEEDED"}}]))
+    first, second = client.api_client.statements
+    assert rc == 0 and "change_id" in first["statement"] and "change_id" not in second["statement"] and ":cid" not in second["statement"]
+    assert "cid" not in {x["name"] for x in second["parameters"]} and ci_rows(SimpleNamespace(api_client=SimpleNamespace(statements=[second]))) == \
+        ci_rows(SimpleNamespace(api_client=SimpleNamespace(statements=[first])))
+    [said] = steps(capsys.readouterr().out, "ci_run")
+    assert said["ok"] is True and said["written"] is True and said["change_id_dropped"] is True and said["rows"] == 5
+
+
+@pytest.mark.parametrize("replies, says", [
+    ([{"status": {"state": "FAILED"}}, {"status": {"state": "FAILED"}}], "ended FAILED"),  # the retry failed too: once only
+    ([PermissionError("an SDK error, LEAKED-TEXT")], "PermissionError"),  # not a FAILED statement: a write may have landed, so no retry
+    ([{"status": {"state": "CANCELED"}}], "ended CANCELED"),  # nor a cancelled one (a timeout's cancel may come after the write)
+])
+def test_only_a_failed_statement_is_sent_again_and_only_once(world, capsys, replies, says):
+    w = world()
+    rc, _, client = w.run(api=lambda api: setattr(api, "statement_reply", list(replies)))  # the fake takes them in turn
+    out = capsys.readouterr().out
+    [said] = steps(out, "ci_run")
+    assert rc == 0 and len(client.api_client.statements) == len(replies) and said["written"] is False and says in said["warning"]
+    assert "LEAKED-TEXT" not in out
 
 
 def test_an_apply_stopped_inside_a_stage_leaves_that_stage_a_failure_and_none_after_it(world):
@@ -914,3 +953,232 @@ def test_an_apply_that_only_resumes_the_command_centers_code_writes_no_rows(worl
     assert w.run(runner=w.runner(fail=("admin", "run")))[0] == 1
     rc, _, client = w.run()  # the same run again: only the step that was owed
     assert rc == 0 and client.api_client.statements == []
+
+
+# ---- the nightly drift check (drift-check mode): plan the installed release and inputs, write only its ci_runs rows ----
+
+def drift_run(w, runner=None, trigger=None, extra=(), drop=(), bend=None):
+    """drift-check on w's finished install, as a run of the Job (the scheduler's, when trigger is PERIODIC)."""
+    argv = ["--env", ENV, "--config", str(w.config), "--mode", "drift-check", "--approvers-group", GROUP, "--job-run", str(RUN), *extra]
+    argv = [x for x in argv if x not in drop]
+    a = w.kit["deploy"].parse(["--release-zip", str(w.kit["zip"]), "--release", w.kit["anchor"], "--env", "dev", *argv])
+    w.jobs = Jobs(a)
+    if trigger:
+        w.jobs.runs[RUN]["trigger"] = trigger
+    client = Client(workspace=w.workspace)
+    client.api_client.jobs = w.jobs
+    client.no_job_run = "--job-run" in drop  # deploy_run adds the Job's run unless told not to
+    if bend:
+        bend(client)
+    (w.tmp_path / "w").mkdir(exist_ok=True)
+    runner = runner or w.runner(core=[bundle_plan_json(CORE)], tf_plans=(2,))
+    return deploy_run(w.kit, w.kit_tools, *argv, runner=runner, client=client, work_root=w.tmp_path / "w")
+
+
+def test_drift_check_plans_every_stage_and_records_its_counts_as_plan_rows(world, capsys):
+    w = world()
+    before = dict(w.workspace.files)
+    rc, runner, client = drift_run(w)
+    out = capsys.readouterr().out
+
+    assert rc == 0, out
+    assert ci_rows(client) == [("core", "success", "0", "1", "0"), ("admin", "success", "0", "0", "0"), ("terraform", "success", "1", "0", "0"),
+                               ("telemetry", "success", "0", "0", "0"), ("evals", "success", "0", "0", "0")]
+    [body] = client.api_client.statements
+    p = {x["name"]: x["value"] for x in body["parameters"]}
+    assert p["wf"] == "cap-deploy-plan" and p["ev"] == "workflow_dispatch"  # a run started by hand (ONE_TIME, or none)
+    assert "cid" not in p and "change_id" not in body["statement"]  # a drift check applies no change: change_id stays null
+    done = steps(out, "done")[-1]
+    assert done["ok"] is True and done["drift"] == ["core", "terraform"] and "drift:" in done["note"]
+    # writes nothing else: no record, no inputs, no approval read, no deploy or apply
+    assert w.workspace.files == before and w.workspace.writes == [] and not w.inputs().exists() and w.asked == []
+    assert deployed(runner) == [] and applied_tf(runner) == []
+    assert {c["cmd"][1] for c in runner.calls if c["cmd"][0] == "terraform" and "console" not in c["cmd"]} == {"init", "plan", "show"}
+    assert {c["cmd"][2] for c in runner.calls if c["cmd"][:2] == ["databricks", "bundle"]} == {"validate", "plan"}
+    assert not [c for c in client.api_client.calls if c[0] != "GET"]  # the one write is the statement, kept apart in `statements`
+
+
+@pytest.mark.parametrize("trigger, event", [("PERIODIC", "schedule"), ("ONE_TIME", "workflow_dispatch"), (None, "workflow_dispatch")])
+def test_a_drift_checks_event_comes_only_from_the_runs_own_trigger(world, trigger, event):
+    rc, _, client = drift_run(world(), trigger=trigger)
+    [body] = client.api_client.statements
+    assert rc == 0 and {x["name"]: x["value"] for x in body["parameters"]}["ev"] == event
+
+
+def test_stages_a_failed_drift_check_never_reached_get_failure_rows_not_last_nights(world, capsys):
+    """The command center reads the latest row per stage: a stage the check never planned must not keep the night before's."""
+    w = world()
+    rc, _, client = drift_run(w, runner=w.runner(core=[bundle_plan_json(CORE)], tf_plans=(2,), fail=("telemetry", "plan")))
+    assert rc == 1
+    assert ci_rows(client) == [("core", "success", "0", "1", "0"), ("admin", "success", "0", "0", "0"), ("terraform", "success", "1", "0", "0"),
+                               ("telemetry", "failure", "", "", ""), ("evals", "failure", "", "", "")]
+    [said] = steps(capsys.readouterr().out, "not_reached")
+    assert said["stages"] == ["evals"] and said["reason"] == "not reached: telemetry failed"
+
+
+def test_a_drift_check_grants_nothing_even_when_a_planned_user_lacks_use_catalog(world):
+    """catalog_access only reads in the drift check: a principal the plan names without USE_CATALOG is reported, never granted."""
+    from databricks.sdk.errors import PermissionDenied
+
+    w = world()
+    show = {**SHOW, "planned_values": {"outputs": {"catalog_users": {"sensitive": False, "value": ["new@example.invalid"]}}}}
+
+    def no_writes(client):
+        client.api_client.held = {}
+        client.api_client.refuse = {"PATCH": PermissionDenied("a drift check must never grant")}
+    rc, _, client = drift_run(w, runner=w.runner(core=[bundle_plan_json(CORE)], tf_plans=(2,), show=show), bend=no_writes)
+    assert rc == 0 and not [c for c in client.api_client.calls if c[0] == "PATCH"]
+
+
+def test_a_drift_check_with_no_drift_says_so(world, capsys):
+    w = world()
+    quiet = {"resource_changes": [], "planned_values": {"outputs": {"catalog_users": {"sensitive": False, "value": []}}}}
+    rc, _, _ = drift_run(w, runner=w.runner(core=[bundle_plan_json({k: "skip" for k in CORE})], tf_plans=(0,), show=quiet))
+    done = steps(capsys.readouterr().out, "done")[-1]
+    assert rc == 0 and done["drift"] == [] and done["note"].startswith("no drift")
+
+
+@pytest.mark.parametrize("over, says", [
+    ({"status": "started", "finished_at": None}, "works on a finished install"),
+    ({"environment": "dev"}, "works on a finished install"),
+])
+def test_drift_check_needs_a_finished_install_and_writes_nothing_without_one(world, capsys, over, says):
+    w = world(record_over=over)
+    with pytest.raises(SystemExit):
+        drift_run(w)
+    assert w.workspace.writes == [] and says in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("extra, drop, says", [
+    (("--dry-run",), (), "--dry-run belong to --mode remove"),
+    (("--stages", "core"), (), "plans every stage of the installed inputs"),
+    ((), ("--job-run", str(RUN)), "runs only as a run of the Job"),
+])
+def test_drift_check_refuses_what_isnt_its(world, capsys, extra, drop, says):
+    with pytest.raises(SystemExit):
+        drift_run(world(), extra=extra, drop=drop)
+    assert says in capsys.readouterr().out
+
+
+# ---- command_center_group's check runs before any stage in apply and drift-check too ----
+
+@pytest.mark.parametrize("mode", ["apply", "drift-check"])
+def test_a_command_center_group_the_workspace_cant_see_stops_apply_and_drift_check_before_any_stage(world, capsys, mode):
+    w = world()
+    runner = w.runner(core=[bundle_plan_json(CORE)], tf_plans=(2,))
+    for b in ("core", "admin"):
+        runner.values["vars"][b]["command_center_group"] = "nobody-here"
+    with pytest.raises(SystemExit):
+        if mode == "apply":
+            client = Client(workspace=w.workspace)
+            client.api_client.jobs = w.jobs
+            client.api_client.workspace_groups = []
+            (w.tmp_path / "w").mkdir(exist_ok=True)
+            deploy_run(w.kit, w.kit_tools, *w.argv, runner=runner, client=client, work_root=w.tmp_path / "w")
+        else:
+            argv = ["--env", ENV, "--config", str(w.config), "--mode", "drift-check", "--approvers-group", GROUP, "--job-run", str(RUN)]
+            a = w.kit["deploy"].parse(["--release-zip", str(w.kit["zip"]), "--release", w.kit["anchor"], "--env", "dev", *argv])
+            client = Client(workspace=w.workspace)
+            client.api_client.jobs = Jobs(a)
+            client.api_client.workspace_groups = []
+            (w.tmp_path / "w").mkdir(exist_ok=True)
+            deploy_run(w.kit, w.kit_tools, *argv, runner=runner, client=client, work_root=w.tmp_path / "w")
+    assert "no workspace group has that name" in capsys.readouterr().out
+    assert not [c for c in runner.calls if c["cmd"][:2] == ["databricks", "bundle"]] and applied_tf(runner) == []
+
+
+class Grouping(Seeing):
+    """Seeing, plus bundle-vars' command_center_group: the top-level value of the kit.yaml each module console call reads reaches core
+    and admin (none: the bundles' default)."""
+
+    def __call__(self, cmd, env, cwd, stdin=""):
+        if cmd[0] == "terraform" and "console" in cmd and "yamldecode" not in stdin:
+            group = yaml.safe_load((Path(cwd) / "config" / ENV / "kit.yaml").read_text()).get("command_center_group")
+            for b in ("core", "admin"):
+                self.values["vars"][b].pop("command_center_group", None)
+                if group is not None:
+                    self.values["vars"][b]["command_center_group"] = group
+        return super().__call__(cmd, env, cwd, stdin)
+
+
+GONE_KIT = KIT_YAML + 'command_center_group: "gone-group"\n'  # the installed kit.yaml's group, deleted since
+
+
+def test_a_change_that_names_a_group_the_workspace_sees_applies_though_the_installed_one_is_gone(world, capsys):
+    """The installed group isn't checked when a change follows: the change's own kit.yaml is, so a change is the way out of a deleted group."""
+    w = world(kit_yaml=GONE_KIT, edits={f"config/{ENV}/kit.yaml": (KIT_YAML + 'command_center_group: "visible-group"\n').encode()})
+    rc, runner, client = w.run(runner=w.runner(cls=Grouping),
+                               api=lambda api: setattr(api, "workspace_groups", [{"id": "9", "displayName": "visible-group"}]))
+    out = capsys.readouterr().out
+    assert rc == 0 and client.api_client.group_reads == [{"filter": 'displayName eq "visible-group"', "attributes": "id,displayName"}]
+    group_steps = [json.loads(line) for line in out.splitlines() if '"step": "command_center_group"' in line]
+    assert out.index('"step": "command_center_group"') < out.index('"step": "core_validate"')
+    assert [s.get("group") for s in group_steps] == ["visible-group"]
+
+
+def test_a_change_that_names_a_group_the_workspace_cant_see_is_refused_as_the_changes(world, capsys):
+    w = world(edits={f"config/{ENV}/kit.yaml": (KIT_YAML + 'command_center_group: "nobody-here"\n').encode()})
+    runner = w.runner(cls=Grouping)
+    with pytest.raises(SystemExit):
+        w.run(runner=runner, api=lambda api: setattr(api, "workspace_groups", []))
+    assert "command_center_group 'nobody-here' (from the change's kit.yaml): no workspace group has that name" in capsys.readouterr().out
+    assert not [c for c in runner.calls if c["cmd"][:2] == ["databricks", "bundle"]] and applied_tf(runner) == []
+
+
+def test_a_plan_without_a_change_refuses_a_gone_installed_group_and_names_both_ways_out(kit_changes, tools, tmp_path, capsys):
+    config = applied(tmp_path, kit_yaml=GONE_KIT)  # version 0: the installed inputs
+    (tmp_path / "w").mkdir()
+    client = Client(workspace=Workspace(files={RECORD_AT: record(kit_changes, environment=ENV, status="finished")}))
+    client.api_client.workspace_groups = []
+    runner = Grouping(prod_values(kit_changes["commit"]))
+    with pytest.raises(SystemExit):
+        deploy_run(kit_changes, tools, "--env", ENV, "--config", str(config), runner=runner, client=client, work_root=tmp_path / "w")
+    out = capsys.readouterr().out
+    assert "command_center_group 'gone-group' (from the installed kit.yaml): no workspace group has that name" in out
+    assert "Recreate or assign that group, or draft a change set whose kit.yaml names an existing one" in out
+    assert not [c for c in runner.calls if c["cmd"][:2] == ["databricks", "bundle"]]
+
+
+def test_a_planned_change_naming_a_group_the_workspace_sees_plans_though_the_installed_one_is_gone(kit_changes, tools, tmp_path):
+    """plan's --change form (a person's, from a checkout): as with the Job's --change-id, the installed group isn't checked first."""
+    kit = kit_changes
+    config = applied(tmp_path, kit_yaml=GONE_KIT)  # version 0: the installed inputs
+    folder = draft(kit, "chg")
+    change_set(kit, folder, config, {f"config/{ENV}/kit.yaml": (KIT_YAML + 'command_center_group: "visible-group"\n').encode()})
+    client = Client(workspace=Workspace(files={RECORD_AT: record(kit, environment=ENV, status="finished")}))
+    client.api_client.workspace_groups = [{"id": "9", "displayName": "visible-group"}]
+    (tmp_path / "w").mkdir()
+    rc, _, client = deploy_run(kit, tools, "--env", ENV, "--config", str(config), "--change", str(folder),
+                               runner=Grouping(prod_values(kit["commit"])), client=client, work_root=tmp_path / "w")
+    assert rc == 0 and client.api_client.group_reads == [{"filter": 'displayName eq "visible-group"', "attributes": "id,displayName"}]
+
+
+def test_a_bootstrap_run_again_on_an_install_names_the_installed_kit_yaml_and_a_change_set(kit_changes, tools, tmp_path, capsys):
+    """A bootstrap after an apply reads the applied inputs, so config/<env>/kit.yaml and install again wouldn't move the group."""
+    kit = kit_changes
+    digest, _ = applied_folder(kit, applied(tmp_path / "installed", kit_yaml=INSTALLED_KIT + 'command_center_group: "gone-group"\n'))
+    ws = Workspace(files={RECORD_AT: record(kit, environment=ENV, status="finished", finished_at="2026-11-27T00:00:00Z",
+                                            inputs_digest=digest)})
+    client = Client(workspace=ws)
+    client.api_client.workspace_groups = []
+    runner = Grouping(apply_values(kit["commit"]), app=APP)
+    (tmp_path / "w").mkdir()
+    with pytest.raises(SystemExit):
+        deploy_run(kit, tools, "--env", ENV, "--config", str(applied(tmp_path)), "--mode", "bootstrap", runner=runner, client=client,
+                   work_root=tmp_path / "w")
+    out = capsys.readouterr().out
+    assert "command_center_group 'gone-group' (from the installed kit.yaml)" in out and "draft a change set" in out
+    assert "run install again" not in out and not [c for c in runner.calls if c["cmd"][:2] == ["databricks", "bundle"]]
+
+
+def test_an_apply_that_only_resumes_the_command_centers_code_checks_the_group_first(world, capsys):
+    """The resume branch deploys admin_code before any stage: the group check (in checked_values) runs before it."""
+    w = world(base_release=OLD)
+    assert w.run(runner=w.runner(fail=("admin", "run")))[0] == 1  # the code step failed: owed
+    capsys.readouterr()
+    runner = w.runner()
+    for b in ("core", "admin"):
+        runner.values["vars"][b]["command_center_group"] = "nobody-here"
+    with pytest.raises(SystemExit):
+        w.run(runner=runner, api=lambda api: setattr(api, "workspace_groups", []))
+    assert "(from the installed kit.yaml): no workspace group has that name" in capsys.readouterr().out and ran_app(runner) == []

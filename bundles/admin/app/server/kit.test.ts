@@ -1,6 +1,9 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
+  ANALYTICS_PLUGIN_CONFIG,
   decodeExport,
+  isEvalLaunchAllowed,
   kitEnv,
   kitServiceNames,
   servicePrincipalNames,
@@ -10,12 +13,24 @@ import {
 } from './kit';
 
 describe('kitEnv', () => {
-  it('adds a scheme to the injected host', () => {
-    expect(kitEnv({ DATABRICKS_HOST: 'x.cloud.databricks.com', CAP_CATALOG: 'c' }).workspaceUrl).toBe(
-      'https://x.cloud.databricks.com'
-    );
+  it('adds a scheme to the injected host and reads evalAppId and workspaceId', () => {
+    const env = kitEnv({
+      DATABRICKS_HOST: 'x.cloud.databricks.com',
+      CAP_CATALOG: 'c',
+      CAP_EVAL_APP_ID: 'eval-sp-1',
+      DATABRICKS_WORKSPACE_ID: ' 747465 ',
+    });
+    expect(env.workspaceUrl).toBe('https://x.cloud.databricks.com');
+    expect(env.evalAppId).toBe('eval-sp-1');
+    expect(env.workspaceId).toBe('747465');
     expect(kitEnv({ DATABRICKS_HOST: 'https://y' }).workspaceUrl).toBe('https://y');
+    expect(kitEnv({ CAP_WORKSPACE_ID: ' 7474655965767547 ', DATABRICKS_WORKSPACE_ID: '999' }).workspaceId).toBe(
+      '7474655965767547'
+    );
+    expect(kitEnv({ DATABRICKS_WORKSPACE_ID: '123' }).workspaceId).toBe('123');
     expect(kitEnv({}).target).toBe('dev');
+    expect(kitEnv({}).evalAppId).toBe('');
+    expect(kitEnv({}).workspaceId).toBeUndefined();
   });
 });
 
@@ -167,5 +182,27 @@ describe('model services', () => {
     ).toEqual({
       a1: 'cap-probe',
     });
+  });
+
+  it('isEvalLaunchAllowed requires exact literal "true"', () => {
+    expect(isEvalLaunchAllowed({ CAP_ALLOW_EVAL_LAUNCH: 'true' })).toBe(true);
+    expect(isEvalLaunchAllowed({ CAP_ALLOW_EVAL_LAUNCH: 'false' })).toBe(false);
+    expect(isEvalLaunchAllowed({ CAP_ALLOW_EVAL_LAUNCH: 'TRUE' })).toBe(false);
+    expect(isEvalLaunchAllowed({ CAP_ALLOW_EVAL_LAUNCH: ' true ' })).toBe(false);
+    expect(isEvalLaunchAllowed({})).toBe(false);
+  });
+});
+
+describe('analytics plugin config', () => {
+  it('pins ANALYTICS_PLUGIN_CONFIG fields, omits cacheKey, and passes it to analytics() in server.ts', () => {
+    expect(ANALYTICS_PLUGIN_CONFIG.timeout).toBe(115_000);
+    expect(ANALYTICS_PLUGIN_CONFIG.timeout).toBeLessThan(120_000);
+    expect(ANALYTICS_PLUGIN_CONFIG.warehouseStartupTimeoutMs).toBe(60_000);
+    expect(ANALYTICS_PLUGIN_CONFIG.warehouseStartupTimeoutMs).toBeLessThan(ANALYTICS_PLUGIN_CONFIG.timeout);
+    expect(ANALYTICS_PLUGIN_CONFIG.cache).toEqual({ ttl: 300 });
+    expect(ANALYTICS_PLUGIN_CONFIG.cache).not.toHaveProperty('cacheKey');
+    expect(ANALYTICS_PLUGIN_CONFIG.retry).toEqual({ attempts: 2 });
+    const serverSrc = readFileSync(new URL('./server.ts', import.meta.url), 'utf8');
+    expect(serverSrc).toMatch(/analytics\(\s*ANALYTICS_PLUGIN_CONFIG\s*\)/);
   });
 });

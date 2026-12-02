@@ -47,6 +47,11 @@ def test_an_alias_bomb_stops_at_its_first_anchor_within_a_budget():
     ('"<<": {x: 1}\n', "a merge key (<<), quoted or not"),  # Terraform merges a quoted << over the keys before it (the verifier, #250)
     ("x: " + "[" * 2000 + "]" * 2000 + "\n", "isn't YAML that can be checked (RecursionError)"),
     ('k: "\\U00110000"\n', "isn't YAML"),
+    ('a: 1\nword: "می\u200cخواهم"\n', "line 2: character U+200C"),
+    ('a: 1\nword: "می\\u200cخواهم"\n', "line 2: character U+200C"),
+    ('k: "bidi\\u202eoverride"\n', "line 1: character U+202E"),
+    ('k: "tag\\U000e0041char"\n', "line 1: character U+E0041"),
+    ('k: "pua\\U000f0000supp"\n', "line 1: character U+F0000"),
 ])
 def test_what_each_refusal_names(text, says):
     assert any(says in p for p in plain_yaml.problems(text)), plain_yaml.problems(text)

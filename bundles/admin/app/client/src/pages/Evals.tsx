@@ -1,4 +1,5 @@
-import { Fragment, useState } from 'react';
+import { Fragment, useMemo, useState } from 'react';
+import { Link } from 'react-router';
 import {
   Badge,
   Button,
@@ -20,18 +21,32 @@ import {
   Tooltip,
   TooltipContent,
   TooltipTrigger,
-  useAnalyticsQuery,
 } from '@databricks/appkit-ui/react';
 import { Award, ClipboardCheck, FileCheck2, HelpCircle, Rocket, ShieldCheck, X } from 'lucide-react';
 import { DraftRunWatch } from '@/components/DraftRunWatch';
-import { DataState, ExternalLink, Failed, Loading, PageHeader, Panel, Stat, StatusBadge } from '@/components/ui';
+import {
+  DataState,
+  ExternalLink,
+  Failed,
+  Loading,
+  PageHeader,
+  Panel,
+  Stat,
+  StatusBadge,
+  SwrBadge,
+} from '@/components/ui';
 import type { DraftStartResponse } from '../../../shared/draft-types';
-import { NO_PARAMS, useCatalogParams, useKit, useReviewQueue, workspaceLink } from '@/lib/kit';
+import { PAGE_PLAIN_COPY } from '../../../shared/tour-content';
+import { NO_PARAMS, useCatalogParams, useKit, workspaceLink } from '@/lib/kit';
+import { useSwrAnalyticsQuery, useSwrReviewQueue } from '@/lib/swr-query';
 import { cn } from '@/lib/utils';
 import {
   ago,
   conclusionTone,
+  costPerPass,
   count,
+  durationSec,
+  escapeInvisibleChars,
   firstReason,
   gateVerdict,
   groupGateRows,
@@ -39,6 +54,7 @@ import {
   pct,
   reasonLines,
   runTiming,
+  sanitizeClusterParam,
   shortModel,
   signed,
   utc,
@@ -47,19 +63,22 @@ import {
 
 function JobRuns() {
   const kit = useKit();
-  const { data, loading, error } = useAnalyticsQuery('eval_runs', NO_PARAMS);
+  const { data, loading, error, asOf, refreshing, warming } = useSwrAnalyticsQuery('eval_runs', NO_PARAMS);
   return (
     <Panel
       title="Kit Job runs, last 7 days"
       description="Eval Jobs, the canary (CRON), the online review and the trial recorder. No result yet means still running."
       source="system.lakeflow.job_run_timeline and system.lakeflow.jobs (minutes behind the Jobs API)"
+      asOf={asOf}
+      refreshing={refreshing}
       flush
     >
       <DataState
         data={data}
         loading={loading}
+        warming={warming}
         error={error}
-        empty="No kit Job ran in the last 7 days."
+        empty={PAGE_PLAIN_COPY.evals.jobsEmptyState}
         hint="Reading Job runs needs SELECT on system.lakeflow (docs/prerequisites.md)."
       >
         {(rows) => (
@@ -116,9 +135,9 @@ function JobRuns() {
 
 function Integrity() {
   const params = useCatalogParams();
-  const scans = useAnalyticsQuery('integrity_summary', params);
-  const reviews = useReviewQueue();
-  const quality = useAnalyticsQuery('quality_summary', params);
+  const scans = useSwrAnalyticsQuery('integrity_summary', params);
+  const reviews = useSwrReviewQueue();
+  const quality = useSwrAnalyticsQuery('quality_summary', params);
   const s = scans.data?.[0];
   const q = quality.data?.[0];
   const rv = reviews.row;
@@ -130,11 +149,13 @@ function Integrity() {
         source="cap_evals.harbor_integrity (latest scan per trial), for trials that started in the last 7 days"
         icon={<ShieldCheck />}
         iconTone={s ? (Number(s.hack) > 0 ? 'bad' : Number(s.suspicious) > 0 ? 'warn' : 'good') : 'neutral'}
+        asOf={scans.asOf}
+        refreshing={scans.refreshing}
       >
         {scans.error ? (
           <Failed error={scans.error} />
         ) : scans.loading || !s ? (
-          <Loading />
+          <Loading warming={scans.warming} />
         ) : (
           <div className="grid grid-cols-2 gap-2.5">
             <Stat label="Trials scanned" value={count(s.trials_scanned)} />
@@ -150,11 +171,13 @@ function Integrity() {
         source="cap_evals.integrity_review (the queue's MLflow dataset)"
         icon={<ClipboardCheck />}
         iconTone={rv ? (Number(rv.pending) > 0 ? 'warn' : 'good') : 'neutral'}
+        asOf={reviews.asOf}
+        refreshing={reviews.refreshing}
       >
         {reviews.error ? (
           <Failed error={reviews.error} />
         ) : reviews.loading ? (
-          <Loading />
+          <Loading warming={reviews.warming} />
         ) : !reviews.created || !rv ? (
           <div className="grid grid-cols-2 gap-2.5">
             <Stat label="Pending" value={count(0)} />
@@ -175,11 +198,13 @@ function Integrity() {
         iconTone={
           q ? (Number(q.security_new_high) > 0 ? 'bad' : Number(q.secrets_new) > 0 ? 'warn' : 'good') : 'neutral'
         }
+        asOf={quality.asOf}
+        refreshing={quality.refreshing}
       >
         {quality.error ? (
           <Failed error={quality.error} />
         ) : quality.loading || !q ? (
-          <Loading />
+          <Loading warming={quality.warming} />
         ) : (
           <div className="grid grid-cols-2 gap-2.5">
             <Stat label="Trials scored" value={count(q.trials)} />
@@ -240,7 +265,29 @@ interface PromoteTarget {
 
 export function EvalsPage() {
   const params = useCatalogParams();
-  const gate = useAnalyticsQuery('gate_results', params);
+  const gate = useSwrAnalyticsQuery('gate_results', params);
+  const latency = useSwrAnalyticsQuery('eval_arm_latency', params);
+  const runMetrics = useSwrAnalyticsQuery('eval_run_metrics', params);
+  const clusters = useSwrAnalyticsQuery('session_failure_clusters', params);
+  const latencyByRun = useMemo(() => {
+    const map = new Map<string, { p50_sec: number | null; p95_sec: number | null; trial_count: number }>();
+    for (const row of latency.data ?? []) {
+      map.set(row.run_id, row);
+    }
+    return map;
+  }, [latency.data]);
+  const metricsByRun = useMemo(() => {
+    const map = new Map<string, Array<{ metric_name: string; avg_score: number; trial_count: number }>>();
+    for (const row of runMetrics.data ?? []) {
+      const list = map.get(row.run_id) ?? [];
+      list.push(row);
+      map.set(row.run_id, list);
+    }
+    for (const list of map.values()) {
+      list.sort((a, b) => a.metric_name.localeCompare(b.metric_name));
+    }
+    return map;
+  }, [runMetrics.data]);
   const latest = gate.data?.[0];
   const latestVerdict = latest ? gateVerdict(latest) : null;
   const latestReasons = latest ? reasonLines(latest.reasons) : [];
@@ -321,7 +368,7 @@ export function EvalsPage() {
 
   const renderRow = (
     r: NonNullable<typeof gate.data>[number],
-    armMeta?: { arm: string; isCurrent: boolean; comparisonId: string }
+    armMeta?: { arm: string; isCurrent: boolean; comparisonId: string; currentRunId?: string }
   ) => {
     const v = gateVerdict(r);
     const reasonTip = [v.tooltip, ...reasonLines(r.reasons)].join('\n');
@@ -330,6 +377,14 @@ export function EvalsPage() {
     const isGrouped = Boolean(armMeta);
     const suiteLabel = (r.suite ?? '').replace(/^suites\//, '') || '—';
     const promotable = isPromotableRun(r.run_id, v.rung);
+    const runLatency = latencyByRun.get(r.run_id);
+    const latencyLabel = runLatency ? `${durationSec(runLatency.p50_sec)} / ${durationSec(runLatency.p95_sec)}` : '—';
+    const costLabel = costPerPass(r.est_list_cost_per_success);
+    const rowMetrics = metricsByRun.get(r.run_id) ?? [];
+    const currentMetricsByName = new Map(
+      (armMeta?.currentRunId ? (metricsByRun.get(armMeta.currentRunId) ?? []) : []).map((m) => [m.metric_name, m])
+    );
+    const isTrustedVerdict = v.rung === 'better' || v.rung === 'safe';
     return (
       <TableRow key={r.run_id} className={isGrouped ? 'bg-muted/25' : undefined}>
         <TableCell title={utc(r.gated_at)} className={cn(isGrouped ? 'border-l-2 border-l-primary pl-6' : 'pl-4')}>
@@ -351,14 +406,50 @@ export function EvalsPage() {
           {r.variant && <div className="text-xs text-muted-foreground truncate">{r.variant}</div>}
         </TableCell>
         <TableCell className="text-muted-foreground">{r.trigger === 'periodic' ? 'canary' : r.trigger}</TableCell>
-        <TableCell className="text-right font-medium tabular-nums">{pct(r.pass_at_1)}</TableCell>
+        <TableCell className="text-right font-medium tabular-nums">
+          <div>{pct(r.pass_at_1)}</div>
+          {rowMetrics.length > 0 && (
+            <div className="mt-1 space-y-0.5 text-[11px] font-normal text-muted-foreground">
+              {rowMetrics.map((m) => (
+                <div key={m.metric_name} className="whitespace-nowrap">
+                  <span className="font-mono">metric.{m.metric_name}</span>: {pct(m.avg_score)} (n={m.trial_count})
+                </div>
+              ))}
+            </div>
+          )}
+        </TableCell>
         <TableCell className="text-right tabular-nums">
           <div>{signed(r.delta)}</div>
           {armMeta && !armMeta.isCurrent && <div className="text-xs text-muted-foreground">vs current</div>}
+          {armMeta && !armMeta.isCurrent && rowMetrics.length > 0 && (
+            <div className="mt-1 space-y-0.5 text-[11px] text-muted-foreground">
+              {rowMetrics.map((m) => {
+                const cur = currentMetricsByName.get(m.metric_name);
+                if (!cur) return null;
+                const diff = m.avg_score - cur.avg_score;
+                const label =
+                  isTrustedVerdict && diff > 0
+                    ? `${signed(diff)} improved (n=${m.trial_count})`
+                    : `${signed(diff)} measured on ${m.trial_count} trials`;
+                return (
+                  <div key={m.metric_name} className="whitespace-nowrap">
+                    <span className="font-mono">{m.metric_name}</span>: {label}
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </TableCell>
         <TableCell className="text-right tabular-nums">
           {count(r.valid_trials)} · {count(r.excluded_trials)}
         </TableCell>
+        <TableCell
+          className="text-right tabular-nums text-xs whitespace-nowrap"
+          title={runLatency ? `${count(runLatency.trial_count)} trials` : 'No trial timing rows'}
+        >
+          {latencyLabel}
+        </TableCell>
+        <TableCell className="text-right tabular-nums text-xs whitespace-nowrap">{costLabel}</TableCell>
         <TableCell className="max-w-72 whitespace-normal" title={reasonTip}>
           <div className="flex flex-wrap items-center gap-1">
             <StatusBadge tone={v.tone}>{v.label}</StatusBadge>
@@ -396,23 +487,25 @@ export function EvalsPage() {
 
   return (
     <div className="space-y-5">
-      <PageHeader
-        title="Evaluations"
-        description="Gate verdicts, integrity scans, review queue, change quality, and kit Job runs."
-        actions={
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Badge variant="outline" className="cursor-help gap-1.5 py-1 px-2.5 text-xs">
-                <HelpCircle className="size-3.5" />
-                Verdict legend
-              </Badge>
-            </TooltipTrigger>
-            <TooltipContent side="bottom" align="end" className="max-w-sm text-xs">
-              {VERDICT_LEGEND}
-            </TooltipContent>
-          </Tooltip>
-        }
-      />
+      <div data-tour="evals">
+        <PageHeader
+          title={PAGE_PLAIN_COPY.evals.title}
+          description={PAGE_PLAIN_COPY.evals.subtitle}
+          actions={
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Badge variant="outline" className="cursor-help gap-1.5 py-1 px-2.5 text-xs">
+                  <HelpCircle className="size-3.5" />
+                  Verdict legend
+                </Badge>
+              </TooltipTrigger>
+              <TooltipContent side="bottom" align="end" className="max-w-sm text-xs">
+                {VERDICT_LEGEND}
+              </TooltipContent>
+            </Tooltip>
+          }
+        />
+      </div>
 
       <Integrity />
 
@@ -467,8 +560,9 @@ export function EvalsPage() {
               </div>
             )}
           </CardContent>
-          <CardFooter className="border-t border-border/60 bg-muted/35 px-4 py-1.5 text-[11px] text-muted-foreground">
-            Source: cap_evals.harbor_gate_results (latest gated run; advisory)
+          <CardFooter className="flex items-center justify-between gap-2 border-t border-border/60 bg-muted/35 px-4 py-1.5 text-[11px] text-muted-foreground">
+            <span className="truncate">Source: cap_evals.harbor_gate_results (latest gated run; advisory)</span>
+            <SwrBadge asOf={gate.asOf} refreshing={gate.refreshing} />
           </CardFooter>
         </Card>
       )}
@@ -582,15 +676,18 @@ export function EvalsPage() {
         <TabsContent value="gate" className="mt-0">
           <Panel
             title="Gate verdicts, latest 25 runs"
-            description={`Advisory; each run against its baseline: the runs named for it, else the release's accepted runs, else the last 3 unflagged runs in its slot. Multi-arm comparisons are grouped together. ${VERDICT_LEGEND}`}
+            description={`${PAGE_PLAIN_COPY.evals.baselineExplainer} ${VERDICT_LEGEND}`}
             source="cap_evals.harbor_gate_results (latest row per run)"
+            asOf={gate.asOf}
+            refreshing={gate.refreshing}
             flush
           >
             <DataState
               data={gate.data}
               loading={gate.loading}
+              warming={gate.warming}
               error={gate.error}
-              empty="No eval run has been gated yet."
+              empty={PAGE_PLAIN_COPY.evals.emptyState}
             >
               {(rows) => (
                 <Table>
@@ -603,6 +700,8 @@ export function EvalsPage() {
                       <TableHead className="text-right">pass@1</TableHead>
                       <TableHead className="text-right">vs baseline</TableHead>
                       <TableHead className="text-right">Valid · excluded</TableHead>
+                      <TableHead className="text-right">p50 / p95</TableHead>
+                      <TableHead className="text-right">$/pass</TableHead>
                       <TableHead>Verdict</TableHead>
                       <TableHead className="pr-4 text-right">Action</TableHead>
                     </TableRow>
@@ -615,16 +714,22 @@ export function EvalsPage() {
                         <Fragment key={`comp-${entry.comparisonId}`}>
                           <TableRow className="bg-muted/55 hover:bg-muted/55">
                             <TableCell
-                              colSpan={9}
+                              colSpan={11}
                               className="border-l-2 border-l-primary py-1.5 pl-4 text-xs font-medium text-muted-foreground"
                             >
                               Comparison {entry.comparisonId} · {entry.rows.length}{' '}
                               {entry.rows.length === 1 ? 'arm' : 'arms'} (candidates judged vs current)
                             </TableCell>
                           </TableRow>
-                          {entry.rows.map(({ row, arm, isCurrent }) =>
-                            renderRow(row, { arm, isCurrent, comparisonId: entry.comparisonId })
-                          )}
+                          {entry.rows.map(({ row, arm, isCurrent }) => {
+                            const currentRow = entry.rows.find((x) => x.isCurrent)?.row;
+                            return renderRow(row, {
+                              arm,
+                              isCurrent,
+                              comparisonId: entry.comparisonId,
+                              currentRunId: currentRow?.run_id,
+                            });
+                          })}
                         </Fragment>
                       )
                     )}
@@ -639,6 +744,85 @@ export function EvalsPage() {
           <JobRuns />
         </TabsContent>
       </Tabs>
+
+      <Panel
+        title="Deterministic Failure Clusters"
+        description="Flagged sessions grouped deterministically by rule, harness, and tool signature (zero LLM calls, zero raw transcripts or emails)."
+        source="cap_evals.session_review (aggregate counts only)"
+        asOf={clusters.asOf}
+        refreshing={clusters.refreshing}
+        flush
+      >
+        <DataState
+          data={clusters.data}
+          loading={clusters.loading}
+          warming={clusters.warming}
+          error={clusters.error}
+          empty="No flagged session clusters recorded yet. Clusters appear after cap-session-review flags developer sessions."
+          hint="Reading session review clusters requires SELECT on cap_evals.session_review (session_reviewers)."
+        >
+          {(rows) => (
+            <Table>
+              <TableHeader>
+                <TableRow className="bg-muted/35 hover:bg-muted/35">
+                  <TableHead className="pl-4">Rule / Flag</TableHead>
+                  <TableHead>Harness</TableHead>
+                  <TableHead>Tool signature</TableHead>
+                  <TableHead className="text-right">Sessions</TableHead>
+                  <TableHead>Latest</TableHead>
+                  <TableHead className="pr-4 text-right">Action</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {rows.map((c) => {
+                  const safeRule = escapeInvisibleChars(c.rule);
+                  const safeHarness = escapeInvisibleChars(c.harness);
+                  const safeSig = escapeInvisibleChars(c.tool_signature);
+                  const safeRuleParam = sanitizeClusterParam(c.rule);
+                  const safeHarnessParam = sanitizeClusterParam(c.harness);
+                  const wizardUrl = safeRuleParam
+                    ? `/benchmarks?rule=${encodeURIComponent(safeRuleParam)}${safeHarnessParam ? `&harness=${encodeURIComponent(safeHarnessParam)}` : ''}`
+                    : null;
+                  return (
+                    <TableRow key={`${c.rule}::${c.harness}::${c.tool_signature}`}>
+                      <TableCell className="pl-4 font-mono text-xs font-medium">{safeRule}</TableCell>
+                      <TableCell className="text-xs">{safeHarness}</TableCell>
+                      <TableCell className="font-mono text-xs text-muted-foreground max-w-64 truncate" title={safeSig}>
+                        {safeSig}
+                      </TableCell>
+                      <TableCell className="text-right tabular-nums font-medium">{count(c.session_count)}</TableCell>
+                      <TableCell className="text-xs text-muted-foreground" title={utc(c.latest_at)}>
+                        {ago(c.latest_at)}
+                      </TableCell>
+                      <TableCell className="pr-4 text-right whitespace-nowrap">
+                        {wizardUrl ? (
+                          <Button size="sm" variant="outline" asChild>
+                            <Link to={wizardUrl}>Send to Benchmarks wizard</Link>
+                          </Button>
+                        ) : (
+                          <div>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled
+                              title="Rule name contains unsupported characters"
+                            >
+                              Send to Benchmarks wizard
+                            </Button>
+                            <div className="mt-0.5 text-[11px] text-muted-foreground">
+                              Rule name contains unsupported characters
+                            </div>
+                          </div>
+                        )}
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
+          )}
+        </DataState>
+      </Panel>
     </div>
   );
 }

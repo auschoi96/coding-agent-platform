@@ -14,6 +14,9 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 import type { PendingDraftProposal } from '../../shared/assistant-types';
 import { loadPricesAsUser } from '../benchmarks';
+import { computeGettingStartedObo } from '../getting-started';
+import { readInstalledInputsObo, sha256Hex } from '../input-edits';
+import { StagedSkillStore, stagingUserHashOf } from '../skills-staging';
 import { deleteSession, getSession, listSessions, saveSession, type AssistantSqlRunner } from './sessions';
 import {
   ASSISTANT_ALL_TOOL_NAMES,
@@ -617,8 +620,21 @@ function makeCapturingToolDeps(captured: CapturedSql[], currentSource: () => str
     return Promise.resolve({});
   });
 
+  const spApiCall: AssistantToolDeps['apiCall'] = vi.fn((_method, pathArg) => {
+    if (pathArg === '/api/2.0/preview/scim/v2/Users') {
+      return Promise.resolve({ Resources: [{ userName: 'bob@example.com' }] });
+    }
+    if (pathArg === '/api/2.0/preview/scim/v2/Groups') {
+      return Promise.resolve({ Resources: [] });
+    }
+    return Promise.resolve({});
+  });
+
   const runSql: AssistantToolDeps['runSql'] = vi.fn<AssistantToolDeps['runSql']>((statement, params) => {
     captured.push({ source: currentSource(), statement, params });
+    if (statement.includes('SELECT current_user()')) {
+      return Promise.resolve([['alice@example.com']]);
+    }
     if (statement.startsWith('LIST ')) {
       return Promise.resolve([[`/Volumes/${TEST_CATALOG}/cap_ops/changes/chg-001/`, 'chg-001/']]);
     }
@@ -638,6 +654,61 @@ function makeCapturingToolDeps(captured: CapturedSql[], currentSource: () => str
     }
     if (statement.includes('report.json')) {
       return Promise.resolve([[JSON.stringify({ status: 'passed', proof: { passed: true }, task_slug: 'fix-auth' })]]);
+    }
+    if (statement.includes('/config/prod/kit.yaml')) {
+      return Promise.resolve([
+        [
+          [
+            '# contract test kit.yaml',
+            `catalog: "${TEST_CATALOG}"`,
+            'workspace_host: "https://workspace.example.invalid"',
+            'workspace_id: "7474655965767547"',
+            'account_id: "0d26daa6-5e44-4c97-a497-ef015f91254a"',
+            'warehouse_id: "wh-123"',
+            'kit_folder: "/Workspace/Users/admin/kit"',
+            'ci_client_id: "ci-1"',
+            'probe_client_id: "probe-1"',
+            'eval_client_id: "eval-1"',
+            'trial_client_id: "trial-1"',
+            'terraform:',
+            '  eval_job_deployers: ["users/alice@example.com"]',
+            '  obs_readers: ["alice@example.com"]',
+            '  eval_readers: ["alice@example.com"]',
+            '  model_service_users: ["alice@example.com"]',
+            `  trace_table: "${TEST_CATALOG}.default.otel_spans"`,
+            '  trace_view_days: 30',
+            '',
+          ].join('\n'),
+        ],
+      ]);
+    }
+    if (statement.includes('/config/prod/kill-switch.json')) {
+      return Promise.resolve([[JSON.stringify({ killed_model_services: ['coding_codex'] })]]);
+    }
+    if (statement.includes('/config/prod/coding-agent-config.json')) {
+      const isHistorical = statement.includes('/cccc');
+      return Promise.resolve([
+        [
+          JSON.stringify({
+            default_agent: 'CODING_AGENT_CLAUDE_CODE',
+            enabled_agents: [
+              {
+                agent: 'CODING_AGENT_CLAUDE_CODE',
+                config: {
+                  models: { model_services: [`${TEST_CATALOG}.cap_gateway.coding_default`] },
+                  default_models: { default_model: `${TEST_CATALOG}.cap_gateway.coding_default` },
+                },
+              },
+            ],
+            mcp_servers: {
+              names: isHistorical ? ['system.ai.databricks_docs'] : ['system.ai.genie_one_mcp'],
+            },
+          }),
+        ],
+      ]);
+    }
+    if (params?.tbl?.includes('change_approvals_v1') && params?.digest) {
+      return Promise.resolve([['1']]);
     }
     if (params?.tbl?.includes('harbor_gate_results')) {
       return Promise.resolve([['job-123', 'no_detectable_change', 'safe', 'no']]);
@@ -660,12 +731,34 @@ function makeCapturingToolDeps(captured: CapturedSql[], currentSource: () => str
     })
   );
 
+  const stagedSkillStore = new StagedSkillStore();
+  const sampleMd = '---\nname: contract-skill\ndescription: "Contract skill"\n---\n\n# Contract\n';
+  const sampleSha = sha256Hex(sampleMd);
+  stagedSkillStore.save({
+    stagingId: 'stg-0123456789abcdef01234567',
+    userId: 'alice@example.com',
+    stagingUserHash: stagingUserHashOf('alice@example.com'),
+    catalog: TEST_CATALOG,
+    target: 'prod',
+    skillName: 'contract-skill',
+    description: 'Contract skill',
+    latestExistingVersion: null,
+    suggestedVersion: 1,
+    previousVersionDiff: null,
+    files: [{ relPath: 'SKILL.md', bytes: Buffer.byteLength(sampleMd, 'utf8'), sha256: sampleSha, content: sampleMd }],
+    filesManifest: { 'SKILL.md': sampleSha },
+    totalBytes: Buffer.byteLength(sampleMd, 'utf8'),
+    volumePrefix: `/Volumes/${TEST_CATALOG}/cap_evals/benchmark_sessions/_skills_staging/${stagingUserHashOf('alice@example.com')}/stg-0123456789abcdef01234567`,
+  });
+
   return {
     catalog: TEST_CATALOG,
     kitFolder: '/Workspace/Users/admin/kit',
     target: 'prod',
     warehouse: 'wh-123',
+    stagedSkillStore,
     apiCall,
+    spApiCall,
     runSql,
     proposeDraft,
   };
@@ -674,6 +767,8 @@ function makeCapturingToolDeps(captured: CapturedSql[], currentSource: () => str
 async function invokeAllAssistantTools(tools: AssistantToolsList, setSource: (s: string) => void): Promise<void> {
   const sampleArgs: Record<string, Record<string, unknown>> = {
     get_install_status: {},
+    get_release_status: {},
+    get_admin_recipe_guide: { topic: 'add_governed_model' },
     list_change_sets: { limit: 10 },
     get_change_set: { changeId: 'chg-001' },
     list_eval_runs: { limit: 10, harness: 'claude-code' },
@@ -683,6 +778,8 @@ async function invokeAllAssistantTools(tools: AssistantToolsList, setSource: (s:
     get_models_and_access: {},
     get_gateway_health: { windowDays: 7 },
     list_sessions_summary: { windowDays: 7, limit: 10 },
+    list_mcp_services: { parent: 'schemas/system.ai' },
+    read_staged_skill: { stagingId: 'stg-0123456789abcdef01234567' },
     propose_draft_adopt: {
       changeId: 'chg-adopt-1',
       primaryExampleId: 'ex_1',
@@ -695,6 +792,142 @@ async function invokeAllAssistantTools(tools: AssistantToolsList, setSource: (s:
       runId: 'job-123',
       acceptedOn: '2026-11-30',
       reason: 'Clean pass',
+    },
+    propose_draft_edit_inputs: {
+      changeId: 'chg-edit-1',
+      ops: [{ file: 'kit.yaml', op: 'set', path: ['terraform', 'trace_view_days'], value: 45 }],
+      note: 'Schema contract check',
+    },
+    propose_draft_kill_model_service: {
+      changeId: 'chg-kill-1',
+      service: 'coding_fast',
+      note: 'Schema contract check',
+    },
+    propose_draft_restore_model_service: {
+      changeId: 'chg-restore-1',
+      service: 'coding_codex',
+      note: 'Schema contract check',
+    },
+    propose_draft_set_model_service_users: {
+      changeId: 'chg-users-1',
+      add: ['bob@example.com'],
+      note: 'Schema contract check',
+    },
+    propose_draft_set_harness_models: {
+      changeId: 'chg-models-1',
+      agent: 'CODING_AGENT_CLAUDE_CODE',
+      modelServices: [`${TEST_CATALOG}.cap_gateway.coding_default`, `${TEST_CATALOG}.cap_gateway.coding_fast`],
+      defaultModels: { default_model: `${TEST_CATALOG}.cap_gateway.coding_fast` },
+      note: 'Schema contract check',
+    },
+    propose_draft_add_model_service: {
+      changeId: 'chg-add-svc-1',
+      serviceName: 'coding_sonnet_next',
+      primaryModel: 'system.ai.databricks-claude-sonnet-4-6',
+      fallbackModel: 'system.ai.databricks-claude-sonnet-4-5',
+      acknowledgedFallbackCompatibility: true,
+      addToExtraModelServices: true,
+      addToClaudeModels: true,
+      addToCodexModels: false,
+      note: 'Schema contract check',
+    },
+    propose_draft_rollback_part: {
+      changeId: 'chg-rb-1',
+      targetDigest: 'c'.repeat(64),
+      partKind: 'mcp_servers',
+      note: 'Schema contract check',
+    },
+    check_viewer_readiness: {
+      principal: 'alice@example.com',
+    },
+    propose_draft_offer_system_ai_model: {
+      changeId: 'chg-offer-sysai-1',
+      agent: 'CODING_AGENT_CLAUDE_CODE',
+      model: 'system.ai.databricks-claude-sonnet-4-5',
+      acknowledged_risks: true,
+      note: 'Schema contract check',
+    },
+    propose_draft_set_harnesses: {
+      changeId: 'chg-harnesses-1',
+      enableAgents: ['CODING_AGENT_CODEX'],
+      note: 'Schema contract check',
+    },
+    propose_draft_set_harness_settings: {
+      changeId: 'chg-setting-1',
+      agent: 'CODING_AGENT_CLAUDE_CODE',
+      key: 'tracing',
+      value: { enabled: true },
+      note: 'Schema contract check',
+    },
+    propose_draft_add_mcp_server: {
+      changeId: 'chg-add-mcp-1',
+      fqn: 'system.ai.second_mcp',
+      note: 'Schema contract check',
+    },
+    propose_draft_remove_mcp_server: {
+      changeId: 'chg-kill-mcp-1',
+      fqn: 'system.ai.genie_one_mcp',
+      note: 'Schema contract check',
+    },
+    propose_draft_set_skills_config: {
+      changeId: 'chg-skills-1',
+      add: [`${TEST_CATALOG}.cap_skills_stable.my-skill-v1`],
+      note: 'Schema contract check',
+    },
+    propose_draft_set_smart_defaults: {
+      changeId: 'chg-sd-1',
+      budgetId: 'budget-1',
+      tiers: [
+        {
+          spending_percentage: 0.8,
+          recommended_agent: 'CODING_AGENT_CLAUDE_CODE',
+          recommended_model: `${TEST_CATALOG}.cap_gateway.coding_default`,
+        },
+      ],
+      note: 'Schema contract check',
+    },
+    read_eval_prices: {},
+    list_eval_suites: {},
+    propose_draft_edit_prices: {
+      changeId: 'chg-prices-1',
+      ops: [
+        {
+          op: 'set_price',
+          model: 'claude-sonnet-5-5',
+          input_per_1m_usd: 3.0,
+          output_per_1m_usd: 15.0,
+          cache_read_per_1m_usd: 0.3,
+          kind: 'list',
+          source: 'contracted workspace rate',
+        },
+      ],
+      note: 'Schema contract check',
+    },
+    propose_draft_edit_eval_suite: {
+      changeId: 'chg-suite-1',
+      suiteName: 'own-work-smoke',
+      suite: {
+        tasks: [{ path: 'tasks/cap-fix-median' }],
+        environment: { force_build: true },
+      },
+      profile: {
+        work_types: { general: { weight: 1, tasks: ['cap-fix-median'] } },
+        margin: 0.1,
+      },
+      note: 'Schema contract check',
+    },
+    propose_draft_skill_version: {
+      changeId: 'chg-skill-1',
+      stagingId: 'stg-0123456789abcdef01234567',
+      version: 1,
+      registerInConfig: true,
+      skillsSchema: 'cap_skills_stable',
+      note: 'Schema contract check',
+    },
+    propose_draft_set_skills: {
+      changeId: 'chg-skills-list-1',
+      names: [`${TEST_CATALOG}.cap_skills_stable.contract-skill-v1`],
+      note: 'Schema contract check',
     },
   };
 
@@ -750,6 +983,7 @@ describe('Assistant SQL & Volume Schema Contract (parsed live from Terraform, bu
     expect(tfSchemas.get('cap_obs.change_approvals_v1')?.has('envelope_sha256')).toBe(true);
     expect(tfSchemas.get('cap_obs.secret_expiry')?.has('expire_time')).toBe(true);
     expect(tfSchemas.get('cap_obs.gateway_requests')?.has('event_date')).toBe(true);
+    expect(tfSchemas.get('cap_obs.gateway_requests')?.has('agent_version')).toBe(true);
     expect(tfSchemas.get('cap_obs.gateway_requests')?.has('latency_ms')).toBe(true);
     expect(tfSchemas.get('cap_obs.agent_sessions')?.has('session_date')).toBe(true);
     expect(tfSchemas.get('cap_obs.agent_sessions')?.has('touched_credentials')).toBe(true);
@@ -827,24 +1061,85 @@ describe('Assistant SQL & Volume Schema Contract (parsed live from Terraform, bu
         }),
     });
 
-    // 4. Static coverage check: confirm every IDENTIFIER(:tbl) query in tools.ts and sessions.ts was actually captured,
-    //    and confirm routes.ts executes zero direct SQL statements outside its delegated helpers.
+    // 3b. Capture versioned cap_ops/inputs/<target>/<digest>/config/<target>/coding-agent-config.json read_files path.
+    currentSource = 'input-edits.ts:readInstalledInputsObo';
+    await readInstalledInputsObo({
+      catalog: TEST_CATALOG,
+      target: 'prod',
+      kitFolder: '/Workspace/Users/admin/kit',
+      apiCall: () =>
+        Promise.resolve({
+          content: Buffer.from(
+            JSON.stringify({ release: 'a'.repeat(64), status: 'finished', inputs_digest: 'b'.repeat(64) }),
+            'utf8'
+          ).toString('base64'),
+        }),
+      runSql: (statement, params) => {
+        captured.push({ source: currentSource, statement, params });
+        if (statement.includes('kit.yaml')) return Promise.resolve([['catalog: "contract_cat"\n']]);
+        if (statement.includes('coding-agent-config.json')) {
+          return Promise.resolve([[JSON.stringify({ default_agent: 'CODING_AGENT_CLAUDE_CODE', enabled_agents: [] })]]);
+        }
+        return Promise.resolve([[JSON.stringify({ killed_model_services: [] })]]);
+      },
+      includeKillSwitch: false,
+      includeCodingAgentConfig: true,
+    });
+
+    // 3c. Capture every SQL query and volume path from server/getting-started.ts (M2 Getting Started checklist).
+    currentSource = 'getting-started.ts:computeGettingStartedObo';
+    await computeGettingStartedObo({
+      catalog: TEST_CATALOG,
+      target: 'prod',
+      kitFolder: '/Workspace/Users/admin/kit',
+      apiCall: () =>
+        Promise.resolve({
+          content: Buffer.from(
+            JSON.stringify({ release: 'a'.repeat(64), status: 'finished', inputs_digest: 'b'.repeat(64) }),
+            'utf8'
+          ).toString('base64'),
+        }),
+      runSql: (statement, params) => {
+        captured.push({ source: currentSource, statement, params });
+        if (statement.includes('kit.yaml')) {
+          return Promise.resolve([
+            ['catalog: "contract_cat"\nterraform:\n  model_service_users: ["alice@example.com"]\n'],
+          ]);
+        }
+        if (statement.includes('accepted.yaml')) {
+          // Return empty list so computeGettingStartedObo also exercises the harbor_gate_results fallback query.
+          return Promise.resolve([['[]\n']]);
+        }
+        return Promise.resolve([['0']]);
+      },
+    });
+
+    // 4. Static coverage check: confirm every IDENTIFIER(:tbl) query in tools.ts, sessions.ts, and getting-started.ts
+    //    was actually captured, and confirm routes.ts executes zero direct SQL statements outside its delegated helpers.
     const toolsSrc = fs.readFileSync(path.join(THIS_DIR, 'tools.ts'), 'utf8');
     const sessionsSrc = fs.readFileSync(path.join(THIS_DIR, 'sessions.ts'), 'utf8');
     const routesSrc = fs.readFileSync(path.join(THIS_DIR, 'routes.ts'), 'utf8');
+    const gettingStartedSrc = fs.readFileSync(path.join(THIS_DIR, '../getting-started.ts'), 'utf8');
 
     const expectedToolTblQueries = (toolsSrc.match(/IDENTIFIER\(:tbl\)/g) ?? []).length;
     const expectedSessionTblQueries = (sessionsSrc.match(/IDENTIFIER\(:tbl\)/g) ?? []).length;
+    const expectedGettingStartedTblQueries = (gettingStartedSrc.match(/IDENTIFIER\(:tbl\)/g) ?? []).length;
     const capturedToolTblQueries = captured.filter(
       (q) => q.source.startsWith('tools.ts:') && q.statement.includes('IDENTIFIER(:tbl)')
     ).length;
     const capturedSessionTblQueries = captured.filter(
       (q) => q.source.startsWith('sessions.ts:') && q.statement.includes('IDENTIFIER(:tbl)')
     ).length;
+    const capturedGettingStartedTblQueries = captured.filter(
+      (q) => q.source.startsWith('getting-started.ts:') && q.statement.includes('IDENTIFIER(:tbl)')
+    ).length;
 
     expect(expectedToolTblQueries).toBeGreaterThanOrEqual(11);
     expect(capturedToolTblQueries).toBeGreaterThanOrEqual(expectedToolTblQueries);
     expect(capturedSessionTblQueries).toBe(expectedSessionTblQueries);
+    expect(expectedGettingStartedTblQueries).toBe(5);
+    expect(capturedGettingStartedTblQueries).toBe(expectedGettingStartedTblQueries);
+    expect(gettingStartedSrc.replace(/\/\/.*$/gm, '')).not.toContain('agent_sessions');
     expect(routesSrc.match(/IDENTIFIER\(:tbl\)/g) ?? []).toHaveLength(0);
 
     // 5. Validate every captured query's table/view columns against Terraform and every volume path against volumes.yml/bootstrap.py.
@@ -877,7 +1172,11 @@ describe('Assistant SQL & Volume Schema Contract (parsed live from Terraform, bu
         ).toBe(true);
         continue;
       }
-      if (q.statement.startsWith('LIST ') || q.statement.includes('read_files(')) {
+      if (
+        q.statement.startsWith('LIST ') ||
+        q.statement.includes('read_files(') ||
+        q.statement.trim() === 'SELECT current_user()'
+      ) {
         continue;
       }
 
@@ -913,7 +1212,29 @@ describe('Assistant SQL & Volume Schema Contract (parsed live from Terraform, bu
     }
 
     expect(validatedTableQueries).toBeGreaterThanOrEqual(16);
-    expect(validatedVolumePaths).toBeGreaterThanOrEqual(6);
+    expect(validatedVolumePaths).toBeGreaterThanOrEqual(7);
+
+    // 5b. Explicitly assert get_release_status lists /Volumes/<catalog>/cap_ops/releases matching ops/bootstrap.py.
+    const releaseStatusSql = captured.find((q) => q.source === 'tools.ts:get_release_status')?.statement ?? '';
+    expect(releaseStatusSql).toContain(`/Volumes/${TEST_CATALOG}/cap_ops/releases`);
+    expect(declaredVolumes.has('cap_ops/releases')).toBe(true);
+
+    // 5c. Static scan of tools.ts: extract EVERY /Volumes/<catalog>/<schema>/<volume> literal (including
+    //     template literals like `/Volumes/${deps.catalog}/cap_ops/releases`) and verify each <schema>/<volume>
+    //     is declared in bundles/core/resources/volumes.yml or ops/bootstrap.py.
+    const staticVolumeLitRe = /\/Volumes\/(?:\$\{[^}]+\}|[A-Za-z0-9_]+)\/([A-Za-z0-9_]+)\/([A-Za-z0-9_]+)/g;
+    const staticToolVolumes: string[] = [];
+    let volLitMatch: RegExpExecArray | null;
+    while ((volLitMatch = staticVolumeLitRe.exec(toolsSrc)) !== null) {
+      const schemaVol = `${volLitMatch[1]}/${volLitMatch[2]}`;
+      staticToolVolumes.push(schemaVol);
+      expect(
+        declaredVolumes.has(schemaVol),
+        `tools.ts static literal '${volLitMatch[0]}': volume '${schemaVol}' is not declared in bundles/core/resources/volumes.yml or ops/bootstrap.py (declared: ${[...declaredVolumes].sort().join(', ')})`
+      ).toBe(true);
+    }
+    expect(staticToolVolumes.length).toBeGreaterThanOrEqual(4);
+    expect(staticToolVolumes).toContain('cap_ops/releases');
 
     // 6. Explicitly assert get_benchmark_generation volume path matches benchmark_gen.py's layout.
     const benchmarkGenPy = fs.readFileSync(BENCHMARK_GEN_PY_PATH, 'utf8');

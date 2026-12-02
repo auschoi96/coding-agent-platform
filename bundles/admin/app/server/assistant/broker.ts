@@ -123,6 +123,13 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
+const CAP_GATEWAY_SERVICE_RE = /^[^.\s/]+\.cap_gateway\.[^.\s/]+$/i;
+
+function isCapGatewayServiceEcho(model: string): boolean {
+  const trimmed = model.trim().replace(/^models\//i, '');
+  return CAP_GATEWAY_SERVICE_RE.test(trimmed);
+}
+
 export class LoopbackBroker {
   private readonly sessions = new Map<string, StoredBrokerSession>();
   private readonly upstreamFetch: BrokerFetch;
@@ -132,6 +139,8 @@ export class LoopbackBroker {
   private server: Server | null = null;
   private port: number | null = null;
   private boundAddress: string | null = null;
+  private lastObservedModel: string | null = null;
+  private lastPeakSseBufferBytes = 0;
 
   constructor(options: LoopbackBrokerOptions = {}) {
     this.upstreamFetch = options.upstreamFetch ?? ((input, init) => globalThis.fetch(input, init));
@@ -164,6 +173,8 @@ export class LoopbackBroker {
 
   async stop(): Promise<void> {
     this.sessions.clear();
+    this.lastObservedModel = null;
+    this.lastPeakSseBufferBytes = 0;
     const srv = this.server;
     this.server = null;
     this.port = null;
@@ -189,6 +200,22 @@ export class LoopbackBroker {
     return this.boundAddress;
   }
 
+  getObservedModel(): string | null {
+    return this.lastObservedModel;
+  }
+
+  getLastPeakSseBufferBytes(): number {
+    return this.lastPeakSseBufferBytes;
+  }
+
+  private recordObservedModel(candidate: unknown): void {
+    if (typeof candidate !== 'string') return;
+    const trimmed = candidate.trim();
+    if (!trimmed || isCapGatewayServiceEcho(trimmed)) return;
+    if (trimmed.length > 200) return;
+    this.lastObservedModel = trimmed;
+  }
+
   activeSessionCount(): number {
     this.pruneExpired();
     return this.sessions.size;
@@ -204,7 +231,9 @@ export class LoopbackBroker {
     if (!config.model.trim()) {
       throw new Error('Model is required for broker turn');
     }
+    this.lastObservedModel = null;
     const origin = normalizeGatewayOrigin(config.host);
+    this.lastPeakSseBufferBytes = 0;
     const brokerKey = randomBytes(32).toString('hex');
     const keyBuf = Buffer.from(brokerKey, 'utf8');
     const ttlMs = config.ttlMs ?? BROKER_DEFAULT_TTL_MS;
@@ -381,24 +410,126 @@ export class LoopbackBroker {
       const requestId = upstreamRes.headers.get('request-id');
       if (requestId) responseHeaders['request-id'] = requestId;
 
+      const inspectModel = pathname === MESSAGES_PATH && upstreamRes.status >= 200 && upstreamRes.status < 300;
+      if (inspectModel) {
+        this.recordObservedModel(upstreamRes.headers.get('x-databricks-destination-model'));
+      }
+      const isSse = inspectModel && (contentType?.toLowerCase().includes('text/event-stream') ?? false);
+      const isJson = inspectModel && !isSse && (!contentType || contentType.toLowerCase().includes('application/json'));
+
+      const inspectSseLine = (line: string) => {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('data:')) return;
+        const data = trimmed.slice(5).trim();
+        if (!data || data === '[DONE]') return;
+        try {
+          const obj: unknown = JSON.parse(data);
+          if (!isPlainObject(obj)) return;
+          if (obj.type === 'message_start' && isPlainObject(obj.message)) {
+            this.recordObservedModel(obj.message.model);
+          } else if (typeof obj.model === 'string') {
+            this.recordObservedModel(obj.model);
+          }
+        } catch {
+          // Ignore partial or non-JSON SSE data frames.
+        }
+      };
+
+      const inspectJsonText = (text: string) => {
+        try {
+          const obj: unknown = JSON.parse(text);
+          if (isPlainObject(obj)) {
+            this.recordObservedModel(obj.model);
+          }
+        } catch {
+          // Ignore non-JSON bodies.
+        }
+      };
+
       res.writeHead(upstreamRes.status, responseHeaders);
 
       if (upstreamRes.body) {
         const reader = upstreamRes.body.getReader();
+        const decoder = isSse ? new TextDecoder('utf-8') : null;
+        let sseBuffer = '';
+        let sseDiscardingOversizedLine = false;
+        if (isSse) {
+          this.lastPeakSseBufferBytes = 0;
+        }
+        const jsonChunks: Buffer[] = [];
+        let jsonBytes = 0;
+        const MAX_INSPECT_BYTES = 65_536;
+
+        const feedSseText = (text: string) => {
+          let rest = text;
+          while (rest.length > 0) {
+            if (sseDiscardingOversizedLine) {
+              const nlIdx = rest.indexOf('\n');
+              if (nlIdx === -1) {
+                return;
+              }
+              sseDiscardingOversizedLine = false;
+              rest = rest.slice(nlIdx + 1);
+              continue;
+            }
+            const nlIdx = rest.indexOf('\n');
+            if (nlIdx === -1) {
+              if (sseBuffer.length + rest.length <= MAX_INSPECT_BYTES) {
+                sseBuffer += rest;
+                if (sseBuffer.length > this.lastPeakSseBufferBytes) {
+                  this.lastPeakSseBufferBytes = sseBuffer.length;
+                }
+              } else {
+                // Model capture is skipped for oversized (> 64 KB) SSE lines; never buffer unboundedly.
+                sseBuffer = '';
+                sseDiscardingOversizedLine = true;
+              }
+              return;
+            }
+            const segment = rest.slice(0, nlIdx);
+            rest = rest.slice(nlIdx + 1);
+            if (sseBuffer.length + segment.length <= MAX_INSPECT_BYTES) {
+              inspectSseLine(sseBuffer + segment);
+            }
+            // Always reset sseBuffer at newline so subsequent lines are never corrupted.
+            sseBuffer = '';
+          }
+        };
+
         try {
           for (;;) {
             const step = await reader.read();
             if (step.done) break;
             const value: unknown = step.value;
-            if (value instanceof Uint8Array && value.byteLength > 0 && !res.destroyed) {
-              res.write(Buffer.from(value));
+            if (value instanceof Uint8Array && value.byteLength > 0) {
+              const buf = Buffer.from(value);
+              if (!res.destroyed) {
+                res.write(buf);
+              }
+              if (isSse && decoder) {
+                feedSseText(decoder.decode(value, { stream: true }));
+              } else if (isJson && jsonBytes + buf.byteLength <= MAX_INSPECT_BYTES) {
+                jsonChunks.push(buf);
+                jsonBytes += buf.byteLength;
+              }
             }
+          }
+          if (isSse && decoder) {
+            feedSseText(decoder.decode());
+            if (!sseDiscardingOversizedLine && sseBuffer) {
+              inspectSseLine(sseBuffer);
+            }
+          } else if (isJson && jsonBytes > 0) {
+            inspectJsonText(Buffer.concat(jsonChunks).toString('utf8'));
           }
         } finally {
           reader.releaseLock();
         }
       } else {
         const text = await upstreamRes.text();
+        if (isJson && text.length <= 65_536) {
+          inspectJsonText(text);
+        }
         if (text && !res.destroyed) {
           res.write(text);
         }

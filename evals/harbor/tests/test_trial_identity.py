@@ -344,9 +344,19 @@ def test_trial_client_reads_secret_file_and_fails_closed(monkeypatch, tmp_path):
 
 def test_no_kit_drop_in_sets_the_model_variables_58_pins():
     # A later-numbered kit file setting either would win over 58-trial-model.json (env merges per key, later files win).
+    # V-7 static half: proves only that kit drop-ins and templates do not set CLAUDE_CODE_SUBAGENT_MODEL
+    # (not that Claude Code holds subagents to the runtime allowlist). This repo scan cannot see the platform's
+    # /etc/claude-code/managed-settings.json (harbor_job.py:205-211).
     for f in sorted((REPO / "policies" / "claude").rglob("*.json")):
         env = json.loads(f.read_text()).get("env") or {}
         assert not {"ANTHROPIC_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL"} & set(env), f
+    for f in sorted((REPO / "policies" / "claude").rglob("*")):
+        if f.is_file() and f.suffix != ".md":
+            assert "CLAUDE_CODE_SUBAGENT_MODEL" not in f.read_text(errors="replace"), f
     # The environments' own drop-ins are rendered from templates: none may name either variable.
-    for f in sorted((REPO / "infra" / "terraform" / "workspace" / "modules" / "client-files" / "templates").glob("*.json.tftpl")):
+    client_files_dir = REPO / "infra" / "terraform" / "workspace" / "modules" / "client-files"
+    for f in sorted((client_files_dir / "templates").glob("*.json.tftpl")):
         assert "ANTHROPIC_MODEL\"" not in f.read_text() and "CLAUDE_CODE_SUBAGENT_MODEL" not in f.read_text(), f
+    for f in sorted(client_files_dir.rglob("*")):
+        if f.is_file() and f.suffix != ".md":
+            assert "CLAUDE_CODE_SUBAGENT_MODEL" not in f.read_text(errors="replace"), f

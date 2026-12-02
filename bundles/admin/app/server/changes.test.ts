@@ -1,7 +1,10 @@
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Application, Request, Response } from 'express';
-import { registerChanges } from './changes';
+import { CHANGE_BIND_CONCURRENCY, mapWithConcurrency, registerChanges } from './changes';
 import type { KitEnv } from './kit';
 import type { ChangeRef } from './change-binding';
 
@@ -1016,6 +1019,7 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
         approved: 'chg',
         plan_run: 4242,
         sha256: GOOD_ENVELOPE_SHA,
+        verdict: null,
       });
 
       const insertSql = sqlCalls.find((c) => c.statement.startsWith('INSERT INTO IDENTIFIER(:tbl)'));
@@ -1029,9 +1033,12 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
         tree_release: fixture.change.tree.release,
         tree_inputs: fixture.change.tree.inputs,
         sha: GOOD_ENVELOPE_SHA,
+        verdict_id: '',
         note: 'plan run 4242, approved in the command center',
       });
+      expect(insertSql?.statement).toContain("NULLIF(:verdict_id, '')");
       expect(insertSql?.inUserContext).toBe(true);
+      expect(sqlCalls.some((c) => c.statement.includes(':gates'))).toBe(false);
 
       const countSql = sqlCalls.find((c) => c.statement.startsWith('SELECT count(*) FROM IDENTIFIER(:tbl)'));
       expect(countSql).toBeDefined();
@@ -1042,6 +1049,100 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
         sha: GOOD_ENVELOPE_SHA,
       });
       expect(countSql?.inUserContext).toBe(true);
+    });
+
+    describe('the eval run an approval relied on (verdict_id)', () => {
+      const gateRead = (c: SqlCallRecord) =>
+        c.statement.startsWith('SELECT verdict, variant, CAST(gated_at AS STRING)');
+      const approve = (verdict_id: unknown) =>
+        harness.dispatch({
+          method: 'POST',
+          path: '/api/cc/change-sets/chg/approve',
+          headers: { 'X-CC-Action': 'approve' },
+          contentType: 'application/json',
+          body: { ...validApproveBody, verdict_id },
+        });
+      const inserted = () => sqlCalls.filter((c) => c.statement.startsWith('INSERT INTO IDENTIFIER(:tbl)'));
+
+      it('links a gate run that exists, as the approver, and returns what that run said', async () => {
+        customSqlHandler = (stmt, params) =>
+          stmt.startsWith('SELECT verdict, variant') && params.run === 'job-77'
+            ? { status: { state: 'SUCCEEDED' }, result: { data_array: [['regression', null, '2026-12-01 10:00:00']] } }
+            : undefined;
+        const res = await approve(' job-77 ');
+        expect(res.status).toBe(200);
+        expect((res.body as { verdict: unknown }).verdict).toEqual({
+          run_id: 'job-77',
+          verdict: 'regression',
+          variant: null,
+          gated_at: '2026-12-01 10:00:00',
+        });
+        const read = sqlCalls.find(gateRead);
+        expect(read?.params).toEqual({ gates: 'cap_cat.cap_evals.harbor_gate_results', run: 'job-77' });
+        expect(read?.statement).toContain('QUALIFY row_number() OVER (PARTITION BY run_id ORDER BY gated_at DESC) = 1');
+        expect(read?.statement).toContain('run_id = :run');
+        expect(read?.statement).not.toContain('job-77');
+        expect(read?.inUserContext).toBe(true);
+        expect(inserted()[0]?.params.verdict_id).toBe('job-77');
+      });
+
+      it('refuses an unknown run_id with 400 and inserts nothing', async () => {
+        const res = await approve('job-404');
+        expect(res.status).toBe(400);
+        expect((res.body as { error: string }).error).toBe(
+          'no gate run in cap_cat.cap_evals.harbor_gate_results has run_id job-404'
+        );
+        expect(inserted()).toHaveLength(0);
+      });
+
+      it.each([['job 77'], ["job-77'; DROP"], ['x'.repeat(129)]])(
+        'refuses a malformed id (%s) with 400 before any read',
+        async (bad) => {
+          const res = await approve(bad);
+          expect(res.status).toBe(400);
+          expect((res.body as { error: string }).error).toContain("isn't an eval run's id");
+          expect(sqlCalls.some(gateRead)).toBe(false);
+          expect(inserted()).toHaveLength(0);
+        }
+      );
+
+      it('refuses a gate table it cannot read by the error kind only, never its text', async () => {
+        customSqlHandler = (stmt) => {
+          if (stmt.startsWith('SELECT verdict, variant')) {
+            throw Object.assign(new Error('PERMISSION_DENIED: User does not have SELECT LEAKED-TEXT'), {
+              statusCode: 403,
+            });
+          }
+          return undefined;
+        };
+        const res = await approve('job-77');
+        expect(res.status).toBe(403);
+        expect((res.body as { error: string }).error).toBe(
+          "cap_cat.cap_evals.harbor_gate_results can't be read as you (permission_denied), so the eval run job-77 can't be checked"
+        );
+        expect(JSON.stringify(res.body)).not.toContain('LEAKED-TEXT');
+        expect(inserted()).toHaveLength(0);
+      });
+
+      it("never reads a non-approver's eval run: the approver check comes first", async () => {
+        currentUser = 'not_an_approver@example.invalid';
+        const res = await approve('job-77');
+        expect(res.status).toBe(403);
+        expect((res.body as { error: string }).error).toContain("you aren't a direct member of the approvers group");
+        expect(sqlCalls.some((c) => c.statement.includes(':gates'))).toBe(false);
+        expect(inserted()).toHaveLength(0);
+      });
+
+      it.each([[''], ['   '], [undefined]])(
+        'treats a blank id (%j) as none: no read, NULL in the table',
+        async (blank) => {
+          const res = await approve(blank);
+          expect(res.status).toBe(200);
+          expect((res.body as { verdict: unknown }).verdict).toBeNull();
+          expect(sqlCalls.some(gateRead)).toBe(false);
+          expect(inserted()[0]?.params.verdict_id).toBe('');
+        }
+      );
     });
 
     it('returns 502 when read-back verification count is 0', async () => {
@@ -1387,6 +1488,445 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
       const res = await harness.dispatch({ method: 'GET', path: '/api/cc/change-sets' });
       expect(res.status).toBe(200);
       expect(listCallCount).toBe(2);
+    });
+
+    interface ServerSourceFile {
+      relPath: string;
+      source: string;
+    }
+
+    interface CheckedRunNowCall {
+      relPath: string;
+      line: number;
+      mode: string;
+    }
+
+    function collectServerSourceFiles(rootDir: string, currentDir = rootDir): ServerSourceFile[] {
+      const out: ServerSourceFile[] = [];
+      for (const entry of readdirSync(currentDir, { withFileTypes: true })) {
+        const fullPath = path.join(currentDir, entry.name);
+        if (entry.isDirectory()) {
+          out.push(...collectServerSourceFiles(rootDir, fullPath));
+        } else if (
+          entry.isFile() &&
+          entry.name.endsWith('.ts') &&
+          !entry.name.endsWith('.test.ts') &&
+          !entry.name.endsWith('.d.ts')
+        ) {
+          const relPath = path.relative(rootDir, fullPath).split(path.sep).join('/');
+          out.push({ relPath, source: readFileSync(fullPath, 'utf8') });
+        }
+      }
+      return out.sort((a, b) => a.relPath.localeCompare(b.relPath));
+    }
+
+    // Explicitly excluded non-cap-deploy job launchers:
+    // - draft.ts's launchDraftJob targets cap-draft-change-<env>
+    // - benchmarks.ts's runNow targets cap-benchmark-intake / cap-benchmark-generate
+    // Both files are AST-checked to confirm they never reference cap-deploy-.
+    function scanServerCapDeployRunNowCalls(files: readonly ServerSourceFile[]): {
+      checkedCalls: CheckedRunNowCall[];
+      violations: string[];
+    } {
+      const checkedCalls: CheckedRunNowCall[] = [];
+      const violations: string[] = [];
+
+      const propNameText = (name: ts.PropertyName): string | null => {
+        if (ts.isIdentifier(name) || ts.isStringLiteral(name) || ts.isNoSubstitutionTemplateLiteral(name)) {
+          return name.text;
+        }
+        return null;
+      };
+
+      const stringValue = (expr: ts.Expression): string | null => {
+        if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) {
+          return expr.text;
+        }
+        return null;
+      };
+
+      const containsCapDeployLiteral = (sf: ts.SourceFile): boolean => {
+        let found = false;
+        const visitLit = (n: ts.Node) => {
+          if (found) return;
+          if ((ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n)) && n.text.includes('cap-deploy-')) {
+            found = true;
+            return;
+          }
+          if (ts.isTemplateExpression(n)) {
+            if (
+              n.head.text.includes('cap-deploy-') ||
+              n.templateSpans.some((s) => s.literal.text.includes('cap-deploy-'))
+            ) {
+              found = true;
+              return;
+            }
+          }
+          ts.forEachChild(n, visitLit);
+        };
+        visitLit(sf);
+        return found;
+      };
+
+      const hasEnclosingDeclaration = (node: ts.Node, names: readonly string[]): boolean => {
+        const wanted = new Set(names);
+        let cur: ts.Node | undefined = node.parent;
+        while (cur) {
+          if (ts.isVariableDeclaration(cur) && ts.isIdentifier(cur.name) && wanted.has(cur.name.text)) return true;
+          if (ts.isFunctionDeclaration(cur) && cur.name && wanted.has(cur.name.text)) return true;
+          if (ts.isMethodDeclaration(cur) && ts.isIdentifier(cur.name) && wanted.has(cur.name.text)) return true;
+          cur = cur.parent;
+        }
+        return false;
+      };
+
+      const validateModeObject = (expr: ts.Expression | undefined, relPath: string, line: number, label: string) => {
+        if (!expr || !ts.isObjectLiteralExpression(expr)) {
+          violations.push(
+            `${relPath}:${line} (${label}): job_parameters must be an inline object literal with explicit mode`
+          );
+          return;
+        }
+        if (expr.properties.some((p) => ts.isSpreadAssignment(p))) {
+          violations.push(
+            `${relPath}:${line} (${label}): spread assignment not allowed in cap-deploy runNow params (mode could be overridden)`
+          );
+          return;
+        }
+        const modeProps = expr.properties.filter(
+          (p): p is ts.PropertyAssignment => ts.isPropertyAssignment(p) && propNameText(p.name) === 'mode'
+        );
+        if (modeProps.length === 0) {
+          violations.push(`${relPath}:${line} (${label}): missing explicit 'mode' parameter`);
+          return;
+        }
+        for (const mp of modeProps) {
+          const val = stringValue(mp.initializer);
+          if (val === null) {
+            violations.push(`${relPath}:${line} (${label}): 'mode' must be a string literal`);
+            return;
+          }
+          const trimmed = val.trim();
+          if (!trimmed) {
+            violations.push(`${relPath}:${line} (${label}): 'mode' parameter must not be empty`);
+            return;
+          }
+          if (trimmed === 'drift-check') {
+            violations.push(`${relPath}:${line} (${label}): 'mode' must never be 'drift-check' from server callers`);
+            return;
+          }
+          checkedCalls.push({ relPath, line, mode: trimmed });
+        }
+      };
+
+      for (const { relPath, source } of files) {
+        const sf = ts.createSourceFile(relPath, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+
+        if (relPath === 'benchmarks.ts') {
+          if (containsCapDeployLiteral(sf)) {
+            violations.push(`${relPath}: excluded benchmark launcher file unexpectedly references cap-deploy-`);
+          }
+          continue;
+        }
+        if (relPath === 'draft.ts' && containsCapDeployLiteral(sf)) {
+          violations.push(`${relPath}: excluded draft launcher file unexpectedly references cap-deploy-`);
+        }
+
+        // Pre-count wrapper call sites named runNow / run_now in this file so wrapper definitions are only exempted when called.
+        let wrapperCallSites = 0;
+        const countWrappers = (n: ts.Node) => {
+          if (ts.isCallExpression(n)) {
+            const callee = n.expression;
+            const name = ts.isIdentifier(callee)
+              ? callee.text
+              : ts.isPropertyAccessExpression(callee)
+                ? callee.name.text
+                : null;
+            if (name === 'runNow' || name === 'run_now') wrapperCallSites++;
+          }
+          ts.forEachChild(n, countWrappers);
+        };
+        countWrappers(sf);
+
+        const visit = (node: ts.Node) => {
+          if (ts.isCallExpression(node)) {
+            const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+            const callee = node.expression;
+            const calleeName = ts.isIdentifier(callee)
+              ? callee.text
+              : ts.isPropertyAccessExpression(callee)
+                ? callee.name.text
+                : null;
+
+            if (calleeName === 'runNow' || calleeName === 'run_now') {
+              let paramsExpr: ts.Expression | undefined;
+              if (node.arguments.length >= 2) {
+                paramsExpr = node.arguments[1];
+              } else if (node.arguments.length === 1 && ts.isObjectLiteralExpression(node.arguments[0])) {
+                const jp = node.arguments[0].properties.find(
+                  (p): p is ts.PropertyAssignment =>
+                    ts.isPropertyAssignment(p) && propNameText(p.name) === 'job_parameters'
+                );
+                paramsExpr = jp ? jp.initializer : node.arguments[0];
+              }
+              validateModeObject(paramsExpr, relPath, line, `${calleeName}(...)`);
+            } else {
+              const hasJobsRunNowPath = node.arguments.some((arg) => {
+                const s = stringValue(arg);
+                return s !== null && s.includes('jobs/run-now');
+              });
+              if (hasJobsRunNowPath) {
+                // Exclude draft.ts's launchDraftJob (targets cap-draft-change-<env>) and
+                // actions/broker.ts's confirmLaunchEval (targets cap-harbor-* eval jobs, never cap-deploy-<env>)
+                if (
+                  (relPath === 'draft.ts' && hasEnclosingDeclaration(node, ['launchDraftJob'])) ||
+                  (relPath === 'actions/broker.ts' && hasEnclosingDeclaration(node, ['confirmLaunchEval']))
+                ) {
+                  ts.forEachChild(node, visit);
+                  return;
+                }
+                // Exclude a runNow/run_now wrapper's internal POST when its job_parameters forwards an identifier and call sites exist
+                const payloadArg = node.arguments[3] ?? node.arguments[node.arguments.length - 1];
+                if (
+                  hasEnclosingDeclaration(node, ['runNow', 'run_now']) &&
+                  wrapperCallSites > 0 &&
+                  payloadArg &&
+                  ts.isObjectLiteralExpression(payloadArg)
+                ) {
+                  const jp = payloadArg.properties.find(
+                    (p): p is ts.PropertyAssignment =>
+                      ts.isPropertyAssignment(p) && propNameText(p.name) === 'job_parameters'
+                  );
+                  if (jp && ts.isIdentifier(jp.initializer)) {
+                    ts.forEachChild(node, visit);
+                    return;
+                  }
+                }
+                let jpExpr: ts.Expression | undefined;
+                if (payloadArg && ts.isObjectLiteralExpression(payloadArg)) {
+                  const jp = payloadArg.properties.find(
+                    (p): p is ts.PropertyAssignment =>
+                      ts.isPropertyAssignment(p) && propNameText(p.name) === 'job_parameters'
+                  );
+                  jpExpr = jp?.initializer;
+                }
+                validateModeObject(jpExpr, relPath, line, 'jobs/run-now');
+              }
+            }
+          }
+          ts.forEachChild(node, visit);
+        };
+        visit(sf);
+      }
+
+      return { checkedCalls, violations };
+    }
+
+    it('scans all non-test server .ts files and pins that every cap-deploy-<env> runNow caller passes an explicit non-drift-check mode', () => {
+      const serverDir = path.dirname(fileURLToPath(import.meta.url));
+      const files = collectServerSourceFiles(serverDir);
+      expect(files.map((f) => f.relPath)).toEqual(expect.arrayContaining(['changes.ts', 'draft.ts', 'benchmarks.ts']));
+
+      const { checkedCalls, violations } = scanServerCapDeployRunNowCalls(files);
+      expect(violations).toEqual([]);
+      expect(checkedCalls.map((c) => ({ relPath: c.relPath, mode: c.mode }))).toEqual([
+        { relPath: 'changes.ts', mode: 'plan' },
+        { relPath: 'changes.ts', mode: 'apply' },
+      ]);
+    });
+
+    it('catches hypothetical server callers calling runNow without mode, with empty/dynamic mode, or with mode: drift-check', () => {
+      // 1. Hypothetical new caller omitting mode (would fall back to Job default 'drift-check')
+      const missingMode = scanServerCapDeployRunNowCalls([
+        {
+          relPath: 'reconcile.ts',
+          source: `export async function trigger(runNow: any, jobId: number) { return runNow(jobId, { change: 'chg-1' }); }`,
+        },
+      ]);
+      expect(missingMode.violations).toEqual(["reconcile.ts:1 (runNow(...)): missing explicit 'mode' parameter"]);
+
+      // 2. Hypothetical caller passing mode: 'drift-check'
+      const driftMode = scanServerCapDeployRunNowCalls([
+        {
+          relPath: 'manual-drift.ts',
+          source: `export async function trigger(runNow: any, jobId: number) { return runNow(jobId, { mode: 'drift-check' }); }`,
+        },
+      ]);
+      expect(driftMode.violations).toEqual([
+        "manual-drift.ts:1 (runNow(...)): 'mode' must never be 'drift-check' from server callers",
+      ]);
+
+      // 3. Hypothetical caller passing empty or dynamic mode, or bypassing runNow via direct /api/2.2/jobs/run-now
+      const directAndEmpty = scanServerCapDeployRunNowCalls([
+        {
+          relPath: 'direct.ts',
+          source: [
+            `export async function badEmpty(runNow: any, id: number) { return runNow(id, { mode: '' }); }`,
+            `export async function badDirect(call: any, id: number) {`,
+            `  return call('POST', '/api/2.2/jobs/run-now', undefined, { job_id: id, job_parameters: { change: 'c1' } });`,
+            `}`,
+          ].join('\n'),
+        },
+      ]);
+      expect(directAndEmpty.violations).toEqual([
+        "direct.ts:1 (runNow(...)): 'mode' parameter must not be empty",
+        "direct.ts:3 (jobs/run-now): missing explicit 'mode' parameter",
+      ]);
+
+      // 4. draft.ts's launchDraftJob (cap-draft-change) is excluded, while an unguarded runNow in draft.ts is still caught
+      const draftCheck = scanServerCapDeployRunNowCalls([
+        {
+          relPath: 'draft.ts',
+          source: [
+            `const DRAFT_JOB_NAME = 'cap-draft-change-prod';`,
+            `const launchDraftJob = async (apiCall: any, jobId: number, params: Record<string, string>) =>`,
+            `  apiCall('POST', '/api/2.2/jobs/run-now', undefined, { job_id: jobId, job_parameters: params });`,
+            `export const okDraft = (apiCall: any) => launchDraftJob(apiCall, 1, { action: 'adopt' });`,
+            `export const badDeploy = (runNow: any) => runNow(2, { change: 'c2' });`,
+          ].join('\n'),
+        },
+      ]);
+      expect(draftCheck.violations).toEqual(["draft.ts:5 (runNow(...)): missing explicit 'mode' parameter"]);
+    });
+  });
+
+  describe('GET /api/cc/change-sets bounded concurrency & parallel job/user fetch', () => {
+    it('enforces CHANGE_BIND_CONCURRENCY === 4 in mapWithConcurrency while preserving order', async () => {
+      expect(CHANGE_BIND_CONCURRENCY).toBe(4);
+      let inFlight = 0;
+      let peak = 0;
+      const items = Array.from({ length: 10 }, (_, i) => i);
+      const out = await mapWithConcurrency(items, CHANGE_BIND_CONCURRENCY, async (item) => {
+        inFlight += 1;
+        peak = Math.max(peak, inFlight);
+        // Later items resolve faster than earlier ones to prove output order is preserved.
+        await new Promise((r) => setTimeout(r, (10 - item) * 2));
+        inFlight -= 1;
+        return item * 10;
+      });
+      expect(peak).toBe(4);
+      expect(out).toEqual([0, 10, 20, 30, 40, 50, 60, 70, 80, 90]);
+    });
+
+    it('overlaps job()/runs() with asUser(), overlaps bind() calls capped at 4, preserves order and per-item errors', async () => {
+      const harness = createTestHarness();
+      const events: string[] = [];
+      let releaseUserSql!: () => void;
+      const userSqlGate = new Promise<void>((r) => {
+        releaseUserSql = r;
+      });
+      let jobStartedBeforeUserResolved = false;
+      let userResolved = false;
+      let bindInFlight = 0;
+      let bindPeak = 0;
+
+      const changeIds = Array.from({ length: 10 }, (_, i) => `chg-${String(i).padStart(2, '0')}`);
+      const changeManifests = changeIds.map((id) => ({
+        path: `/Volumes/cap_cat/cap_ops/changes/${id}/change.json`,
+        value: JSON.stringify({
+          ...fixture.change,
+          id,
+          note: `Note ${id}`,
+        }),
+      }));
+
+      mockRequest.mockImplementation(async (options) => {
+        if (options.path === '/api/2.0/sql/statements') {
+          const stmt = (options.payload as { statement?: string })?.statement ?? '';
+          if (stmt.includes('SELECT current_user()')) {
+            await userSqlGate;
+            userResolved = true;
+            return { status: { state: 'SUCCEEDED' }, result: { data_array: [['admin@example.invalid']] } };
+          }
+          if (stmt.startsWith('LIST ')) {
+            return {
+              status: { state: 'SUCCEEDED' },
+              result: {
+                data_array: changeIds.map((id) => [null, `${id}/`]),
+              },
+            };
+          }
+          if (stmt.includes('read_files')) {
+            return {
+              status: { state: 'SUCCEEDED' },
+              result: { data_array: changeManifests.map((m) => [m.path, m.value]) },
+            };
+          }
+          return { status: { state: 'SUCCEEDED' }, result: { data_array: [] } };
+        }
+        if (options.path === '/api/2.0/workspace/export') {
+          throw new Error('RESOURCE_DOES_NOT_EXIST: path does not exist');
+        }
+        if (options.path === '/api/2.2/jobs/list') {
+          if (!userResolved) jobStartedBeforeUserResolved = true;
+          events.push('jobs/list');
+          releaseUserSql();
+          return { jobs: [defaultJob] };
+        }
+        if (options.path === '/api/2.2/jobs/get') {
+          return defaultJob;
+        }
+        if (options.path === '/api/2.2/jobs/runs/list') {
+          return {
+            runs: changeIds.map((id, i) => ({
+              ...GOOD_CASE.run,
+              job_id: 77,
+              run_id: 1000 + i,
+              run_page_url: `https://ws/runs/${1000 + i}`,
+              state: { life_cycle_state: 'TERMINATED', result_state: 'SUCCESS' },
+              job_parameters: [
+                { name: 'mode', value: 'plan' },
+                { name: 'change', value: id },
+              ],
+              overriding_parameters: { job_parameters: { mode: 'plan', change: id } },
+              end_time: Date.now() - 3600_000,
+            })),
+          };
+        }
+        if (options.path === '/api/2.2/jobs/runs/get') {
+          const runId = Number(options.query?.run_id);
+          const idx = runId - 1000;
+          bindInFlight += 1;
+          bindPeak = Math.max(bindPeak, bindInFlight);
+          await new Promise((r) => setTimeout(r, (10 - idx) * 2));
+          bindInFlight -= 1;
+          if (idx === 3) {
+            throw new Error('plan run 1003 transient failure');
+          }
+          return {
+            ...GOOD_CASE.run,
+            job_id: 77,
+            run_id: runId,
+            end_time: fixture.now_ms,
+            tasks: [{ run_id: runId + 5000 }],
+          };
+        }
+        if (options.path === '/api/2.2/jobs/runs/get-output') {
+          const taskRunId = Number(options.query?.run_id);
+          const idx = taskRunId - 6000;
+          const id = changeIds[idx];
+          const card = {
+            ...(JSON.parse(
+              String((GOOD_CASE.output as { notebook_output: { result: string } }).notebook_output.result)
+            ) as Record<string, unknown>),
+            change_id: id,
+          };
+          return {
+            notebook_output: { result: JSON.stringify(card) },
+          };
+        }
+        throw new Error(`Unexpected API call: ${options.path}`);
+      });
+
+      const res = await harness.dispatch({ method: 'GET', path: '/api/cc/change-sets' });
+      expect(res.status).toBe(200);
+      expect(jobStartedBeforeUserResolved).toBe(true);
+      expect(bindPeak).toBe(4);
+      const body = res.body as { changes: Array<{ id: string; status: string; detail: string }> };
+      expect(body.changes.map((c) => c.id)).toEqual(changeIds);
+      expect(body.changes[3].detail).toContain("couldn't read plan run 1003");
+      expect(body.changes[0].status).toBe('not_approvable');
+      expect(body.changes[9].status).toBe('not_approvable');
     });
   });
 });

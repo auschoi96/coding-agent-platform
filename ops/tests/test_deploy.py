@@ -117,18 +117,29 @@ class Permissions:
             {"privilege": "ALL_PRIVILEGES", "inherited_from_type": "CATALOG", "inherited_from_name": "c"}]}]]
         self.schema_reads: list[tuple[str, dict]] = []
         # The Statement API record_ci_runs writes cap_obs.ci_runs through (II-7): each body kept in `statements`, apart from `calls`; the
-        # reply is a dict, or an exception to raise. Never a real table: nothing here reaches a workspace.
+        # reply is a dict, or an exception to raise, or a list of those, one per statement in turn. Never a real table: nothing here
+        # reaches a workspace.
         self.statements: list[dict] = []
-        self.statement_reply: dict | Exception = {"status": {"state": "SUCCEEDED"}}
+        self.statement_reply: dict | Exception | list = {"status": {"state": "SUCCEEDED"}}
+        # The workspace's groups (SCIM), for command_center_group's check; an exception to raise instead
+        self.workspace_groups: list[dict] | Exception = [{"id": "1", "displayName": "admins"}]
+        self.group_reads: list[dict] = []
 
     def do(self, method, path, query=None, body=None):
         if path.startswith("/api/2.2/jobs/") or path.startswith("/api/2.0/permissions/jobs/"):
             return self.jobs.do(method, path, query, body)
+        if method == "GET" and path == "/api/2.0/preview/scim/v2/Groups":  # command_center_group's check: workspace groups by name
+            self.group_reads.append(query)
+            if isinstance(self.workspace_groups, Exception):
+                raise self.workspace_groups
+            name = re.fullmatch(r'displayName eq "(.*)"', query["filter"])[1]  # SCIM's eq on a string ignores case (RFC 7644 3.4.2.2)
+            return {"Resources": [g for g in self.workspace_groups if g["displayName"].lower() == name.lower()]}
         if method == "POST" and path == "/api/2.0/sql/statements":
             self.statements.append(body)
-            if isinstance(self.statement_reply, Exception):
-                raise self.statement_reply
-            return self.statement_reply
+            reply = self.statement_reply.pop(0) if isinstance(self.statement_reply, list) else self.statement_reply
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
         if method == "GET" and path.startswith("/api/2.1/unity-catalog/tables/") and path.endswith(".cap_obs.change_approvals_v1"):
             from databricks.sdk.errors import NotFound
 
@@ -392,7 +403,7 @@ def deploy_run(kit, tools, *args, runner=None, client=None, built_for=None, work
     client = client or Client()
     argv = ["--release-zip", str(kit["zip"]), "--release", release or kit["anchor"], "--env", "dev", *args]
     a = kit["deploy"].parse(argv)
-    if a.mode in ("bootstrap", "remove") and "--job-run" not in args and not getattr(client, "no_job_run", False):
+    if a.mode in ("bootstrap", "remove", "drift-check") and "--job-run" not in args and not getattr(client, "no_job_run", False):
         argv += ["--job-run", str(RUN)]  # a run of the Job, as the notebook's install starts it (PR-2a-7)
     if getattr(client.api_client, "jobs", "absent") is None:
         client.api_client.jobs = Jobs(a)
@@ -2246,6 +2257,10 @@ WRITE_MODES = [("bootstrap", ["--mode", "bootstrap", "--stages", "core"]),
                ("remove", ["--env", "prod", "--mode", "remove", "--discard-history", "--dry-run", "--config", "CFG"])]
 
 
+# drift-check runs only as a RUNNING run of the Job too (it writes its rows), but isn't owner-only: the command center may start it.
+JOB_RUN_MODES = WRITE_MODES + [("drift-check", ["--env", "prod", "--mode", "drift-check", "--config", "CFG"])]
+
+
 def write_run(kit, tools, tmp_path, args, bend=None, client=None):
     """A write-mode run whose Jobs fake `bend` changes first; returns rc, runner, client and the refusal (or None)."""
     client = client or Client(workspace=Workspace({RECORD_AT: prod_record(kit)} if "remove" in args else {}))
@@ -2262,7 +2277,7 @@ def write_run(kit, tools, tmp_path, args, bend=None, client=None):
     return rc, runner, client, None
 
 
-@pytest.mark.parametrize("mode, args", WRITE_MODES, ids=[m for m, _ in WRITE_MODES])
+@pytest.mark.parametrize("mode, args", JOB_RUN_MODES, ids=[m for m, _ in JOB_RUN_MODES])
 @pytest.mark.parametrize("bend, says", [
     (lambda j, c: setattr(c, "no_job_run", True), "runs only as a run of the Job cap-deploy-"),
     (lambda j, c: j.runs.__setitem__(RUN, {**j.runs[RUN], "job_id": 99}), f"run {RUN} isn't a run of cap-deploy-"),
@@ -2403,6 +2418,30 @@ def test_a_removal_names_a_run_queued_while_it_ran(kit, tools, tmp_path, capsys)
     assert refused is None and rc == 0 and step["runs"] == [6161] and "bootstrap afresh" in step["reason"]
 
 
+def test_a_removal_doesnt_wait_on_a_drift_check_but_still_waits_on_anything_else(kit, tools, tmp_path):
+    args = ["--env", "prod", "--mode", "remove", "--discard-history", "--dry-run", "--config", "CFG"]
+    check = [{"name": "mode", "default": "drift-check"}]
+    rc, _, _, refused = write_run(kit, tools, tmp_path, args, lambda j, c: j.active.__setitem__(
+        0, [{"run_id": RUN, "status": {"state": "RUNNING"}}, {"run_id": 6161, "status": {"state": "QUEUED"}, "job_parameters": check}]))
+    assert refused is None and rc == 0
+    (tmp_path / "2").mkdir()
+    rc, _, _, refused = write_run(kit, tools, tmp_path / "2", args, lambda j, c: j.active.__setitem__(
+        0, [{"run_id": RUN, "status": {"state": "RUNNING"}}, {"run_id": 6262, "status": {"state": "QUEUED"}}]))
+    assert refused and "run 6262 (QUEUED)" in refused
+
+
+def test_a_drift_check_queued_while_a_removal_ran_isnt_named_as_a_bootstrap(kit, tools, tmp_path, capsys):
+    """The Job's default mode is drift-check (its schedule's): a queued one only plans, so the removal doesn't warn it will install."""
+    args = ["--env", "prod", "--mode", "remove", "--discard-history", "--config", "CFG"]
+    check = [{"name": "mode", "default": "drift-check"}]
+    rc, _, _, refused = write_run(kit, tools, tmp_path, args, lambda j, c: j.active.extend(
+        [[{"run_id": RUN, "status": {"state": "RUNNING"}}, {"run_id": 6161, "status": {"state": "QUEUED"}, "job_parameters": check},
+          {"run_id": 6262, "status": {"state": "QUEUED"}}]]))  # 6262's parameters aren't listed: runs/get has none, so it's named
+    out = capsys.readouterr().out
+    step = next(json.loads(line) for line in out.splitlines() if line.startswith('{"step": "queued_after"'))
+    assert refused is None and rc == 0 and step["runs"] == [6262]
+
+
 def test_a_failed_read_after_a_removal_is_reported_and_the_removal_stands(kit, tools, tmp_path, capsys):
     args = ["--env", "prod", "--mode", "remove", "--discard-history", "--config", "CFG"]
 
@@ -2455,7 +2494,7 @@ def ci_rows(client) -> list[tuple]:
 
 def ci_shared(client) -> dict:
     [body] = client.api_client.statements
-    return {x["name"]: x["value"] for x in body["parameters"] if x["name"] in ("tbl", "run", "ref", "sha", "url")}
+    return {x["name"]: x["value"] for x in body["parameters"] if x["name"] in ("tbl", "run", "ref", "sha", "url", "wf", "ev")}
 
 
 def test_a_bootstrap_writes_one_row_per_stage_in_one_statement_with_each_stages_plan_counts(kit, tools, tmp_path, capsys):
@@ -2465,15 +2504,28 @@ def test_a_bootstrap_writes_one_row_per_stage_in_one_statement_with_each_stages_
     assert ci_rows(client) == [("core", "success", "2", "0", "0"), ("admin", "success", "2", "0", "0"), ("terraform", "success", "3", "0", "0"),
                                ("telemetry", "success", "2", "0", "0"), ("evals", "success", "3", "0", "0")]
     assert ci_shared(client) == {"tbl": "`c`.cap_obs.ci_runs", "run": str(RUN), "ref": f"release {kit['anchor'][:12]}", "sha": kit["commit"],
-                                 "url": f"{HOST}/jobs/{JOB}/runs/{RUN}"}
+                                 "url": f"{HOST}/jobs/{JOB}/runs/{RUN}", "wf": "cap-deploy", "ev": "workflow_dispatch"}
     [body] = client.api_client.statements
     assert body["warehouse_id"] == "wh1" and {x["type"] for x in body["parameters"]} == {"STRING"}
+    assert "change_id" not in body["statement"] and "cid" not in {x["name"] for x in body["parameters"]}  # a bootstrap applies no change
     assert body["statement"].startswith(
         "INSERT INTO IDENTIFIER(:tbl) (recorded_at, workflow, job, run_id, run_attempt, event, ref, commit_sha, conclusion, plan_add, "
-        "plan_change, plan_delete, url) SELECT current_timestamp(), 'cap-deploy', :job0, :run, 1, 'workflow_dispatch', :ref, :sha, :con0, ")
+        "plan_change, plan_delete, url) SELECT current_timestamp(), :wf, :job0, :run, 1, :ev, :ref, :sha, :con0, ")
     assert body["statement"].count("UNION ALL") == 4 and len(client.api_client.statements) == 1
     [said] = steps(capsys.readouterr().out, "ci_run")
     assert said["ok"] is True and said["written"] is True and said["rows"] == 5 and said["stages"] == STAGE_NAMES
+
+
+def test_the_rows_columns_are_terraforms_with_change_id_last_and_cis_writer_names_the_rest(kit):
+    """cap-deploy's INSERT and .github/actions/record-ci-run's name the same 13 columns, and Terraform's table has them in that order with
+    change_id last: the provider adds a last column in place, and the CI writer, naming its columns, leaves change_id null."""
+    tf = (REPO / "infra/terraform/workspace/command_center.tf").read_text()
+    block = tf.split('resource "databricks_sql_table" "ci_runs"', 1)[1].split("\nresource ", 1)[0]
+    columns = re.findall(r'column \{\s*name\s*=\s*"([a-z_]+)"', block)
+    ours = [c.strip() for c in kit["deploy"].CI_RUNS_COLUMNS.split(",")]
+    assert columns == ours + ["change_id"]
+    action = (REPO / ".github/actions/record-ci-run/action.yml").read_text()
+    assert f"INSERT INTO IDENTIFIER(:tbl) ({kit['deploy'].CI_RUNS_COLUMNS}) SELECT" in action and "change_id" not in action
 
 
 @pytest.mark.parametrize("counts, numbers", [
@@ -2482,7 +2534,7 @@ def test_a_bootstrap_writes_one_row_per_stage_in_one_statement_with_each_stages_
     ({"delete": 2}, (0, 0, 2)),
     ({"recreate": 1}, (1, 0, 1)),  # a bundle's recreate and Terraform's replace are each an add and a delete
     ({"replace": 2, "read": 4}, (2, 0, 2)),
-    ({"forget": 1, "forget_and_create": 1}, (1, 0, 0)),  # a forget is neither
+    ({"forget": 1, "forget_and_create": 1}, (1, 2, 0)),  # a forget is a change (the drift check counts it); a read is nothing
     ({}, (0, 0, 0)),
 ])
 def test_plan_actions_are_counted_as_terraforms_summary_counts_them(kit, counts, numbers):
@@ -2530,7 +2582,7 @@ def test_a_row_holds_the_stage_and_its_conclusion_never_error_text_a_token_or_a_
     assert not any(token in sent for token in [*client.minted, *runner.credentials])
     values_ = {x["name"]: x["value"] for x in body["parameters"]}
     allowed = {f"job{n}" for n in range(4)} | {f"con{n}" for n in range(4)} | {f"{k}{n}" for k in ("add", "change", "del") for n in range(4)}
-    assert set(values_) == allowed | {"tbl", "run", "ref", "sha", "url"}  # nothing else, the Job's parameters included
+    assert set(values_) == allowed | {"tbl", "run", "ref", "sha", "url", "wf", "ev"}  # nothing else, the Job's parameters included
     assert {v for k, v in values_.items() if k.startswith(("job", "con"))} <= {*STAGE_NAMES, "success", "failure"}
     assert all(re.fullmatch(r"\d*", v) for k, v in values_.items() if k.startswith(("add", "change", "del")))
 
@@ -2555,6 +2607,7 @@ def test_a_statement_that_ends_failed_names_its_state_only(kit, tools, tmp_path,
     out = capsys.readouterr().out
     [said] = steps(out, "ci_run")
     assert rc == 0 and said["written"] is False and "ended FAILED" in said["warning"] and "LEAKED-STATEMENT-TEXT" not in out
+    assert len(client.api_client.statements) == 1  # a bootstrap names no change_id, so there's nothing to send again without it
 
 
 def test_without_a_kit_warehouse_the_rows_are_skipped_and_the_run_goes_on(kit, tools, tmp_path, capsys):
@@ -2566,7 +2619,7 @@ def test_without_a_kit_warehouse_the_rows_are_skipped_and_the_run_goes_on(kit, t
 
 
 def test_a_plan_a_removal_and_a_run_that_started_no_stage_write_no_rows(kit, tools, tmp_path):
-    assert kit["deploy"].CI_RUN_MODES == ("bootstrap", "apply")
+    assert kit["deploy"].CI_RUN_MODES == ("bootstrap", "apply", "drift-check")  # drift-check: test_deploy_apply.py's drift tests
     v = admin_values(kit["commit"])
     v["warehouse"] = "wh1"
     _, _, client = deploy_run(kit, tools, "--mode", "plan", runner=Runner(v), work_root=tmp_path)
@@ -2579,3 +2632,141 @@ def test_a_plan_a_removal_and_a_run_that_started_no_stage_write_no_rows(kit, too
         client = Client()
         deploy_run(kit, tools, "--mode", "bootstrap", runner=ci_runner(kit), client=client, work_root=tmp_path, release="0" * 64)
     assert client.api_client.statements == []
+
+
+# ---- command_center_group: a workspace group the workspace can see, checked before any stage; CAN_USE in core and admin ----
+
+def cc_run(kit, tools, tmp_path, group, groups=None):
+    v = values(kit["commit"])
+    if group is not None:
+        for b in ("core", "admin"):
+            v["vars"][b]["command_center_group"] = group
+    client = Client()
+    if groups is not None:
+        client.api_client.workspace_groups = groups
+    return deploy_run(kit, tools, runner=Runner(v), client=client, work_root=tmp_path)
+
+
+def test_without_command_center_group_nothing_is_read(kit, tools, tmp_path):
+    rc, _, client = cc_run(kit, tools, tmp_path, None)
+    assert rc == 0 and client.api_client.group_reads == []
+    rc, _, client = cc_run(kit, tools, tmp_path, "admins")  # the bundles' default: workspace admins, no check needed
+    assert rc == 0 and client.api_client.group_reads == []
+
+
+def test_a_workspace_group_the_workspace_sees_passes_before_any_stage(kit, tools, tmp_path, capsys):
+    rc, runner, client = cc_run(kit, tools, tmp_path, "platform-admins", [{"id": "7", "displayName": "platform-admins"}])
+    out = capsys.readouterr().out
+    assert rc == 0 and client.api_client.group_reads == [{"filter": 'displayName eq "platform-admins"', "attributes": "id,displayName"}]
+    assert out.index('"step": "command_center_group"') < out.index('"step": "core_validate"')
+
+
+@pytest.mark.parametrize("groups, says", [
+    ([], "no workspace group has that name"),
+    ([{"id": "7", "displayName": "platform-admins"}, {"id": "8", "displayName": "platform-admins"}], "2 groups have that name"),
+    ([{"id": "7", "displayName": "Platform-Admins"}], "no workspace group has that name"),  # SCIM's eq ignores case; kit.yaml's name must be exact
+])
+def test_a_group_the_workspace_cant_see_or_two_of_them_stop_the_run_before_any_stage(kit, tools, tmp_path, capsys, groups, says):
+    v = values(kit["commit"])
+    for b in ("core", "admin"):
+        v["vars"][b]["command_center_group"] = "platform-admins"
+    client = Client()
+    client.api_client.workspace_groups = groups
+    runner = Runner(v)
+    with pytest.raises(SystemExit):
+        deploy_run(kit, tools, runner=runner, client=client, work_root=tmp_path)
+    assert says in capsys.readouterr().out and not [c for c in runner.calls if c["cmd"][:2] == ["databricks", "bundle"]]
+
+
+def test_groups_that_cant_be_read_stop_the_run_by_class(kit, tools, tmp_path, capsys):
+    from databricks.sdk.errors import PermissionDenied
+
+    with pytest.raises(SystemExit):
+        cc_run(kit, tools, tmp_path, "platform-admins", PermissionDenied("a body with LEAKED-TEXT"))
+    out = capsys.readouterr().out
+    assert "can't be read as cap-ci (PermissionDenied)" in out and "LEAKED-TEXT" not in out
+
+
+@pytest.mark.parametrize("name", ['a" or "1', "\\", "   ", ""], ids=["quote", "backslash", "blank", "empty"])
+def test_a_name_a_filter_cant_hold_is_refused(kit, tools, tmp_path, capsys, name):
+    with pytest.raises(SystemExit):
+        cc_run(kit, tools, tmp_path, name, [])
+    assert "isn't a group name a filter can hold" in capsys.readouterr().out
+
+
+def test_any_error_reading_the_groups_is_refused_by_its_class(kit, tools, tmp_path, capsys):
+    with pytest.raises(SystemExit):
+        cc_run(kit, tools, tmp_path, "platform-admins", ValueError("a response that isn't JSON, LEAKED-TEXT"))
+    out = capsys.readouterr().out
+    assert "can't be read as cap-ci (ValueError)" in out and "LEAKED-TEXT" not in out
+
+
+def test_both_bundles_values_are_checked(kit, tools, tmp_path, capsys):
+    """bundle-vars gives core and admin the one shared value; the check reads both anyway, so neither can carry a group it didn't see."""
+    v = values(kit["commit"])
+    v["vars"]["admin"]["command_center_group"] = "nobody-here"  # core keeps the default
+    client = Client()
+    client.api_client.workspace_groups = []
+    with pytest.raises(SystemExit):
+        deploy_run(kit, tools, runner=Runner(v), client=client, work_root=tmp_path)
+    out = capsys.readouterr().out  # no install yet: the release's own config/dev/kit.yaml, and install again is the way out
+    assert "command_center_group 'nobody-here' (from config/dev/kit.yaml): no workspace group has that name" in out
+    assert "Recreate or assign that group, or fix it and run install again" in out and "change set" not in out
+
+
+@pytest.mark.parametrize("started", [False, True], ids=["no record", "an install started and not finished"])
+def test_a_bootstrap_checks_the_group_before_any_stage(kit, tools, tmp_path, capsys, started):
+    v = boot_values(kit["commit"])
+    for b in ("core", "admin"):
+        v["vars"][b]["command_center_group"] = "nobody-here"
+    client = Client(workspace=Workspace({RECORD_AT: record(kit)})) if started else Client()
+    client.api_client.workspace_groups = []
+    runner = Runner(v)
+    with pytest.raises(SystemExit):
+        deploy_run(kit, tools, "--mode", "bootstrap", "--stages", "core", runner=runner, client=client, work_root=tmp_path)
+    out = capsys.readouterr().out  # a bootstrap installs: nothing is installed yet that a change set could move
+    assert "(from config/dev/kit.yaml): no workspace group has that name" in out and "fix it and run install again" in out
+    assert not [c for c in runner.calls if c["cmd"][:2] == ["databricks", "bundle"]] and client.workspace.writes == []
+
+
+@pytest.mark.parametrize("new, says", [
+    ({"command_center_group": " Users "}, '"users" is every workspace user'),
+    ({"command_center_group": " Account Users "}, '"account users" is every user in the account'),  # trimmed, whatever its case
+    ({"bundles": {"admin": {"command_center_group": "platform-admins"}}}, "bundles.admin.command_center_group: set it once at kit.yaml's top level"),
+    ({"bundles": {"core": {"command_center_group": "platform-admins"}}}, "bundles.core.command_center_group: set it once at kit.yaml's top level"),
+])
+def test_a_draft_is_refused_early_for_users_or_a_per_bundle_group(kit, new, says):
+    import cap_kit_ops.changes as changes
+
+    assert any(says in p for p in changes.check_kit_yaml({}, new))
+    assert changes.check_kit_yaml({}, {"command_center_group": "platform-admins"}) == []
+
+
+def test_core_and_admin_each_give_the_group_exactly_one_can_use_entry_and_default_to_admins():
+    """The two permissions entries the key adds, and the default: a direct admins CAN_USE entry, which grants nothing new (admins hold
+    CAN_MANAGE on every warehouse and app). bundle-vars passes the key to these two bundles only (its tftest)."""
+    import yaml
+
+    warehouse = yaml.safe_load((REPO / "bundles/core/resources/sql_warehouses.yml").read_text())["resources"]["sql_warehouses"]["cap_evals_warehouse"]
+    app = yaml.safe_load((REPO / "bundles/admin/resources/app.yml").read_text())["resources"]["apps"]["cap_admin"]
+    for perms in (warehouse["permissions"], app["permissions"]):
+        assert [p for p in perms if p.get("group_name")] == [{"level": "CAN_USE", "group_name": "${var.command_center_group}"}]
+    for bundle in ("core", "admin"):
+        declared = yaml.safe_load((REPO / f"bundles/{bundle}/databricks.yml").read_text())["variables"]["command_center_group"]
+        assert declared["default"] == "admins"
+    for bundle in ("telemetry", "evals"):
+        assert "command_center_group" not in yaml.safe_load((REPO / f"bundles/{bundle}/databricks.yml").read_text())["variables"]
+
+
+def test_command_center_group_is_an_access_key_a_change_can_move(kit):
+    """ACCESS_KEYS (red on the card), not IMMUTABLE or BUNDLE_IMMUTABLE (a change set may name another group); a shared key in
+    bundle-vars and not a reserved one; and a top-level key kit.tf takes."""
+    import cap_kit_ops.changes as changes
+
+    assert "command_center_group" in changes.ACCESS_KEYS
+    assert "command_center_group" not in changes.IMMUTABLE and "command_center_group" not in changes.BUNDLE_IMMUTABLE
+    module = (REPO / "infra/terraform/workspace/modules/bundle-vars/main.tf").read_text()
+    shared = module.split("shared_keys = {", 1)[1].split("}", 1)[0]
+    reserved = module.split("reserved = {", 1)[1].split("}", 1)[0]
+    assert re.search(r"^\s*command_center_group\s*=", shared, re.M) and "command_center_group" not in reserved
+    assert '"command_center_group"' in (REPO / "infra/terraform/workspace/kit.tf").read_text().split("kit_top_optional", 1)[1].split("\n", 1)[0]

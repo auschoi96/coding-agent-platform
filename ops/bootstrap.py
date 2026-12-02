@@ -158,6 +158,10 @@ APPROVALS_PY = "ops/cap_kit_ops/approvals.py"  # the release's own approval chec
 CHANGES_PY = "ops/cap_kit_ops/changes.py"  # the release's own change-set format (PR-10a): upgrade drafts its change with it, never its own copy
 # hold what they accept to apply's rules, read by the same code
 APPROVE_HOURS = 24  # approvals.APPROVAL_HOURS: a plan run is approved only this soon after it ended
+# The eval run an approval may link (change_approvals_v1.verdict_id): a harbor_gate_results run_id (job-<Job run ID>), checked to exist as
+# the approver. The command center's Approve checks it the same way (bundles/admin/app/server/changes.ts).
+GATE_TABLE = "cap_evals.harbor_gate_results"
+VERDICT_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 ACCOUNT_GROUPS = "/api/2.0/account/scim/v2/Groups"
 GROUP_SCHEMA = "urn:ietf:params:scim:schemas:core:2.0:Group"
 PATCH_OP = "urn:ietf:params:scim:api:messages:2.0:PatchOp"
@@ -172,11 +176,14 @@ RECOVERY_MODES = ["check", "prepare", "reopen", "remove", "approve", "apply", "a
 MODES = MAIN_MODES + [m for m in RECOVERY_MODES if m not in MAIN_MODES]
 RECOVERY_NOTEBOOK = "ops/recovery.py"
 MAIN_WIDGETS = ("mode", "release", "catalog", "env", "warehouse", "trace_table", "confirm")  # each one's reason: the notebook's first cell
-RECOVERY_WIDGETS = ("account", "adopt", "change", "plan_run")  # the recovery notebook's, on top of the main notebook's
+RECOVERY_WIDGETS = ("account", "adopt", "change", "plan_run", "verdict")  # the recovery notebook's, on top of the main notebook's
 # An older release's main notebook made these; an import over it keeps its widgets, so its first code cell removes them (developers
 # is now the app's: kit.yaml's model_service_users, by a config change set, with the admin as the first render's default).
 LEGACY_WIDGETS = ("account", "adopt", "developers", "change", "plan_run")
 SDK_PIN = "databricks-sdk==0.168.0"  # the %pip cell's, which cap-deploy's Job installs too (a test keeps them equal)
+# The nightly drift check (cap-deploy's drift-check mode): the Job's schedule, shipped paused. Resuming it is the admin's choice, on the
+# Job's page (Schedules & Triggers) or with jobs update; every reset here keeps that choice, and a removal pauses it.
+DRIFT_CRON = "0 30 3 * * ?"  # 03:30 UTC daily
 DEPLOY_JOB_TIMEOUT = 3600  # s, queue time included: each stage's first deploy took at most 255 s on the scratch workspace (PR-4b-1)
 WATCH_MARGIN = 900  # s the watch outlasts the Job's own timeout, so a run the Job times out is seen to end
 SHOWN_CHANGES = 5  # a step's change keys shown, the rest counted
@@ -1628,14 +1635,18 @@ def intake(client, me, write: bool, widgets: dict, volumes: Path, own_source, to
                               result.get("trial_secret"), rows)
 
 
-def deploy_job(catalog: str, anchor: str, env: str, ci_app: str, zip_name: str, wheel_name: str, approvers: str) -> dict:
+def deploy_job(catalog: str, anchor: str, env: str, ci_app: str, zip_name: str, wheel_name: str, approvers: str,
+               pause_status: str) -> dict:
     """The cap-deploy Job's settings (Jobs API 2.2), from the stored release: cap-deploy's wheel from releases/<anchor>/ on serverless
     environment 4 (Python 3.12, which the wheel needs), run as cap-ci in bootstrap mode with the environment's inputs from
     releases/config/<env>/. One run at a time, the rest queued: two deploys at once could interleave their saved plans (gap 79).
     cap-deploy's write modes run only as a run of this Job (PR-2a-7): the task passes its own run ID, and Job parameters pick the mode
     (a run-now with job_parameters {"mode": "remove", "dry_run": "true", "discard_history": "true"} lists what a removal would delete),
     so the argv a run gets is always this spec's. PR-2b-3b adds the change and the approved plan run as parameters (empty by default),
-    and the approvers group's SCIM ID as a literal, which cap-deploy binds (JOB_BOUND): a run-now can't swap it."""
+    and the approvers group's SCIM ID as a literal, which cap-deploy binds (JOB_BOUND): a run-now can't swap it. The nightly drift check:
+    a schedule (DRIFT_CRON, UTC) in pause_status (reset_job's to choose: no default here), and the mode parameter's default drift-check,
+    since a scheduled run takes the defaults:
+    every run this notebook or the command center starts passes its mode, so a run without one only plans."""
     if not SCIM_ID.fullmatch(approvers or ""):
         raise Stop("cap-deploy's Job needs the approvers group's ID: run install (or the recovery notebook's prepare), which makes the group")
     releases = f"/Volumes/{catalog}/{SCHEMA}/{VOLUME}"
@@ -1645,7 +1656,8 @@ def deploy_job(catalog: str, anchor: str, env: str, ci_app: str, zip_name: str, 
         "run_as": {"service_principal_name": ci_app},
         "max_concurrent_runs": 1,
         "queue": {"enabled": True},
-        "parameters": [{"name": "mode", "default": "bootstrap"}, {"name": "dry_run", "default": "false"},
+        "schedule": {"quartz_cron_expression": DRIFT_CRON, "timezone_id": "UTC", "pause_status": pause_status},
+        "parameters": [{"name": "mode", "default": "drift-check"}, {"name": "dry_run", "default": "false"},
                        {"name": "discard_history", "default": "false"}, {"name": "change", "default": ""},
                        {"name": "plan_run", "default": ""}],
         "timeout_seconds": DEPLOY_JOB_TIMEOUT,
@@ -1789,9 +1801,14 @@ def reset_job(client, me, catalog: str, env: str, rows: list, result: dict) -> i
     if not (ci_app and zip_name and wheel_name and result.get("release")):
         raise Stop("install needs the checked release, its two stored copies and cap-ci's identity: run install again")
     approvers = str((((result.get("identities") or {}).get("approvers_group")) or {}).get("id") or "")
-    spec = deploy_job(catalog, result["release"], env, ci_app, zip_name, wheel_name, approvers)
-    name = spec["name"]
+    name = f"cap-deploy-{env}"
     found = jobs_named(client, name)
+    # the admin's choice for the nightly drift check, kept across a reset: UNPAUSED stays so, and anything else (none yet) is PAUSED
+    # (read from jobs/get: jobs/list's settings aren't promised to carry the schedule)
+    kept = ((((client.api_client.do("GET", "/api/2.2/jobs/get", query={"job_id": found[0]["job_id"]}) or {}).get("settings") or {})
+             .get("schedule") or {}).get("pause_status") if len(found) == 1 else None)
+    spec = deploy_job(catalog, result["release"], env, ci_app, zip_name, wheel_name, approvers,
+                      "UNPAUSED" if kept == "UNPAUSED" else "PAUSED")
     if len(found) > 1:
         raise Stop(f"{len(found)} Jobs are named {name}: delete the ones this notebook didn't make, then run install again")
     if found:
@@ -1810,7 +1827,9 @@ def reset_job(client, me, catalog: str, env: str, rows: list, result: dict) -> i
     if not holds(settings, spec):
         raise Stop(f"{name} (job {job_id}) doesn't read back as this release's spec: run install again")
     result["deploy_job"] = {"job_id": job_id, "name": name}
-    step(rows, "deploy job", "DONE", f"{name}: {done}; runs cap-deploy {zip_name} as cap-ci ({ci_app}), bootstrap mode, one run at a time")
+    nightly = "on, daily at 03:30 UTC" if spec["schedule"]["pause_status"] == "UNPAUSED" else "off (paused)"
+    step(rows, "deploy job", "DONE", f"{name}: {done}; runs cap-deploy {zip_name} as cap-ci ({ci_app}), one run at a time; its nightly "
+         f"drift check is {nightly}")
     direct = job_direct(client, job_id)
     mine = f"{me.user_name}: IS_OWNER"
     cc = None
@@ -1950,14 +1969,20 @@ def watch_run(client, run_id: int, rows: list, mode: str, clock, sleep) -> tuple
 def start_and_watch(client, job_id: int, rows: list, result: dict, clock, sleep) -> bool:
     """install, part two (PR-4b-2): start the Job, unless a run of it is already going, which is watched instead (a second run would
     plan and deploy the same release again), then wait for it to end and show cap-deploy's steps. True if the run succeeded. A removal
-    going, or queued, isn't the install: install stops rather than watching it (PR-2a-7)."""
-    active = active_runs_of(client, job_id)
-    for run in active:
+    going, or queued, isn't the install: install stops rather than watching it (PR-2a-7). Nor is the nightly drift check, which only
+    plans: install starts its own run, which queues behind it (the Job runs one at a time)."""
+    active = []
+    for run in active_runs_of(client, job_id):
         given = run_params(client, run)
         if given.get("mode") == "remove":
             what = "listing what a removal would delete (a dry run)" if given.get("dry_run") == "true" else "removing this install"
             raise Stop(f"run {run['run_id']} of job {job_id} is {what} ({run_state(run)[0]}): wait for it to end, then run install "
                        "again" + ("" if given.get("dry_run") == "true" else ", which installs afresh"))
+        if given.get("mode") == "drift-check":
+            step(rows, "deploy run", "INFO", f"run {run['run_id']} is the nightly drift check ({run_state(run)[0]}), which only plans: "
+                 "this install's run queues behind it")
+            continue
+        active.append(run)
     if active:
         run_id = active[0]["run_id"]
         step(rows, "deploy run", "INFO", f"run {run_id} is already {run_state(active[0])[0]}: watching it, not starting another")
@@ -2035,6 +2060,8 @@ def remove(client, me, env: str, inbox: Path, typed: str, rows: list, result: di
         raise Stop(f"{name} runs release {(spec_rel or 'none')[:12]}, and the install is release {rel[:12]}: run install with this "
                    "release first, which resets the Job to it")
     for run in active_runs_of(client, job_id):
+        if drift_check_run(client, run):  # it only plans: the removal queues behind it, and cap-deploy's remove doesn't wait on it
+            continue
         given = run_params(client, run)
         if given.get("mode") == "remove" and given.get("dry_run") == "false":  # reattach: a removal of this release, going
             step(rows, "deploy run", "INFO", f"run {run['run_id']} is already removing this install ({run_state(run)[0]}): watching it")
@@ -2044,6 +2071,7 @@ def remove(client, me, env: str, inbox: Path, typed: str, rows: list, result: di
     why_not = dry_run_ok(client, job_id, int(named[1]), rel, now) if named else "no word"
     without_command_center(client, me, job_id, env, rows)  # never given back: a removal's last run is a person's
     if named and not why_not:
+        pause_drift_check(client, job_id, rows)  # the Job outlives the removal: its nightly check has nothing left to check
         run_id = start_run(client, job_id, REMOVE_GO, rows, f"the removal of release {rel[:12]}, after dry run {named[1]}")
         return removed(client, run_id, record_at, env, rows, result, clock, sleep)
     if typed:
@@ -2058,6 +2086,20 @@ def remove(client, me, env: str, inbox: Path, typed: str, rows: list, result: di
     step(rows, "remove", "TODO", f"run {run_id} listed what removing release {rel[:12]} deletes (above): core's schemas with every table "
          f"in them, the eval history included. Nothing was deleted. To remove it, type `{word}` in confirm and run remove again",
          "Run remove without the word whenever you only want the list: each run makes a new dry run, and retires the last word.")
+
+
+def pause_drift_check(client, job_id: int, rows: list) -> None:
+    """The Job's schedule, the nightly drift check, set PAUSED and read back (remove's step before its run)."""
+    settings = (client.api_client.do("GET", "/api/2.2/jobs/get", query={"job_id": job_id}) or {}).get("settings") or {}
+    schedule = settings.get("schedule")
+    if not schedule or schedule.get("pause_status") == "PAUSED":
+        step(rows, "nightly check", "OK", "off (paused)" if schedule else "none on this Job")
+        return
+    client.api_client.do("POST", "/api/2.2/jobs/update", body={"job_id": job_id, "new_settings": {"schedule": {**schedule, "pause_status": "PAUSED"}}})
+    after = (((client.api_client.do("GET", "/api/2.2/jobs/get", query={"job_id": job_id}) or {}).get("settings") or {}).get("schedule") or {})
+    if after.get("pause_status") != "PAUSED":
+        raise Stop(f"job {job_id}'s nightly drift check doesn't read back as paused: pause it on the Job's page, then run the recovery notebook's remove again")
+    step(rows, "nightly check", "DONE", "paused: the Job outlives the removal, and its check has nothing left to check")
 
 
 def latest_run_id(client, job_id: int) -> int | None:
@@ -2297,8 +2339,18 @@ def notebook_job(client, me, env: str) -> int:
     return mine[0]["job_id"]
 
 
+def drift_check_run(client, run: dict) -> bool:
+    """Whether an active run is the nightly drift check (mode drift-check). A run whose parameters can't be read counts as not one, so it
+    still stops whatever waits for the Job to be idle."""
+    try:
+        return run_params(client, run).get("mode") == "drift-check"
+    except Exception:  # unreadable: the safe answer is "something else is going"
+        return False
+
+
 def idle(client, job_id: int, env: str) -> None:
-    going = active_runs_of(client, job_id)
+    """No run of the Job going, except a nightly drift check: it only plans, and this run queues behind it (the Job runs one at a time)."""
+    going = [r for r in active_runs_of(client, job_id) if not drift_check_run(client, r)]
     if going:
         raise Stop(f"run {going[0]['run_id']} of cap-deploy-{env} is {run_state(going[0])[0]}: wait for it to end, then run again")
 
@@ -2378,21 +2430,61 @@ def plan_change(client, me, catalog: str, env: str, change_id: str, change: dict
         raise Stop(f"the plan run {run_id} of {change_id} didn't succeed: the rows above say why")
     step_, steps = plan_envelope(client, job_id, run_id, change, envelope, now)
     flags = [d for s in steps if s.get("step") == "change" for d in s.get("diff") or []]
+    drift = []
+    seen_drift = set()
+    for s in steps:
+        if s.get("step") == "card" or str(s.get("step") or "").endswith("_plan"):
+            for d in s.get("remote_drift") or []:
+                if d not in seen_drift:
+                    seen_drift.add(d)
+                    drift.append(d)
+    for d in drift:
+        if d not in flags:
+            flags.append(d)
     for stage, shown in envelope.card(step_).items():  # the release's own rules (envelope.card), shown as rows
         step(rows, f"envelope {stage}", "INFO", json.dumps({"changes": shown["counts"]}))
         listed_rows(rows, f"envelope {stage} deletes and replaces", "deletes_and_replaces", shown["deletes_and_replaces"])
         listed_rows(rows, f"envelope {stage} access", "access", shown["access"])
+    if drift:
+        listed_rows(rows, "envelope remote drift", "remote_drift", drift)
     return run_id, step_, flags
 
 
+def linked_verdict(client, warehouse: str, catalog: str, verdict: str, sleep) -> dict | None:
+    """The eval run an approval links, by its run_id: the latest gate row of it (a repaired gate task appends a newer one), read as you.
+    Blank links nothing. What the row says is shown, never judged: an approver may rely on any verdict. Refused only when the id isn't
+    one, no gate row has it, or the table can't be read (by the error's class: its text can quote the statement)."""
+    if not verdict:
+        return None
+    if not VERDICT_ID.fullmatch(verdict):
+        raise Stop(f"verdict {verdict[:140]!r} isn't an eval run's id (letters, digits, '_', '.', ':' or '-', at most 128): type the run_id "
+                   "of the gate run you relied on, or leave verdict blank")
+    try:
+        found = run_sql(client, warehouse, "SELECT verdict, variant, CAST(gated_at AS STRING) FROM IDENTIFIER(:gates) WHERE run_id = :run "
+                                           "QUALIFY row_number() OVER (PARTITION BY run_id ORDER BY gated_at DESC) = 1",
+                        {"gates": f"{catalog}.{GATE_TABLE}", "run": verdict}, sleep)
+    except Stop:
+        raise Stop(f"{catalog}.{GATE_TABLE} can't be read as you (the statement didn't succeed), so verdict {verdict} can't be checked: "
+                   "leave verdict blank, or ask whoever manages the approvers group why its SELECT there is missing") from None
+    except (DatabricksError, ValueError) as error:
+        raise Stop(f"{catalog}.{GATE_TABLE} can't be read as you ({type(error).__name__}), so verdict {verdict} can't be checked: leave "
+                   "verdict blank, or ask whoever manages the approvers group why its SELECT there is missing") from None
+    if not found:
+        raise Stop(f"no gate run in {catalog}.{GATE_TABLE} has run_id {verdict}: type one the Evals page or the after-change card names, "
+                   "or leave verdict blank")
+    row = found[0]
+    return {"run_id": verdict, "verdict": row[0], "variant": row[1], "gated_at": row[2]}
+
+
 def approve(client, me, catalog: str, env: str, volumes: Path, change_id: str, typed: str, rows: list, result: dict, now: datetime,
-            clock, sleep) -> None:
+            clock, sleep, verdict: str = "") -> None:
     """approve (PR-2b-3b): a change set's plan, shown, then its approval, as two runs of the notebook, like remove's dry run.
     Without the word: the Job is reset to the change's release (the release typed here), a plan run of the change starts and is
     watched, and its envelope is shown, with what the approver signs: the change's flags, each stage's changes (every delete or
     replace by key), the hash, and what it doesn't cover. Then the word, which names the change, the hash and that run.
     With the word: that run, read again, still holds that envelope, and the approval is inserted as you into the approvals table,
-    where cap-deploy's apply reads its author from the table's history."""
+    where cap-deploy's apply reads its author from the table's history. With verdict too, the approval names the eval run you relied
+    on (verdict_id), checked to exist first."""
     inbox = volumes / catalog / SCHEMA / VOLUME
     gate(rows, result, "approve")
     change = read_change(volumes, catalog, env, change_id)
@@ -2431,16 +2523,20 @@ def approve(client, me, catalog: str, env: str, volumes: Path, change_id: str, t
         if getattr(me, "active", None) is False or not checks.is_direct_user(members, str(me.id)):
             raise Stop(f"you aren't a direct member of {approvers_name(client, env)} (group {group_id}), so cap-deploy's apply wouldn't "
                        "count an approval by you: whoever manages the group adds you as a user, not through another group")
+        linked = linked_verdict(client, warehouse, catalog, verdict, sleep)
+        params["verdict_id"] = linked["run_id"] if linked else ""
         run_sql(client, warehouse, "INSERT INTO IDENTIFIER(:tbl) (change_id, env, base_release, base_inputs, tree_release, tree_inputs, "
-                                   "envelope_sha256, note) VALUES (:change_id, :env, :base_release, :base_inputs, :tree_release, "
-                                   ":tree_inputs, :sha, :note)", params, sleep)
+                                   "envelope_sha256, verdict_id, note) VALUES (:change_id, :env, :base_release, :base_inputs, "
+                                   ":tree_release, :tree_inputs, :sha, NULLIF(:verdict_id, ''), :note)", params, sleep)
         back = run_sql(client, warehouse, "SELECT count(*) FROM IDENTIFIER(:tbl) WHERE change_id = :change_id AND env = :env AND "
                                           "envelope_sha256 = :sha", {k: params[k] for k in ("tbl", "change_id", "env", "sha")}, sleep)
         if not back or int(back[0][0]) < 1:
             raise Stop(f"the approval of {change_id} doesn't read back from {table}")
-        result["approved"] = {"change": change_id, "plan_run": run_id, "sha256": step_["sha256"]}
-        step(rows, "approve", "DONE", f"approved {change_id}'s plan run {run_id} (envelope {step_['sha256'][:12]}) as {me.user_name}; it "
-             f"counts for {APPROVE_HOURS} h", f"Run mode apply with change {change_id} and plan_run {run_id}.")
+        result["approved"] = {"change": change_id, "plan_run": run_id, "sha256": step_["sha256"], "verdict": linked}
+        step(rows, "approve", "DONE", f"approved {change_id}'s plan run {run_id} (envelope {step_['sha256'][:12]}) as {me.user_name}; "
+             + (f"linked eval run {linked['run_id']}: verdict {linked['verdict'] or 'none recorded'}, variant "
+                f"{linked['variant'] or 'as shipped'}, gated {linked['gated_at']}; " if linked else "no eval run linked; ")
+             + f"it counts for {APPROVE_HOURS} h", f"Run mode apply with change {change_id} and plan_run {run_id}.")
         return
     if typed:
         step(rows, "approve", "INFO", "the word in confirm isn't one for this change: a new plan run starts, and gives its own")
@@ -2752,7 +2848,7 @@ def show(rows: list, outline: dict | None = None, judged_from: int = 0) -> None:
 
 
 def make_widgets(dbutils, client, recovery: bool = False) -> None:
-    """Every widget this notebook reads: the main notebook's seven, and the recovery notebook's four more. The widgets cell calls it, so
+    """Every widget this notebook reads: the main notebook's seven, and the recovery notebook's five more. The widgets cell calls it, so
     the bar shows them on the first Run all, and main calls it again, which changes nothing once they exist."""
     dbutils.widgets.dropdown("mode", "check", RECOVERY_MODES if recovery else MAIN_MODES, "Mode")
     dbutils.widgets.text("release", "", "Release anchor (the SHA-256 on the release page)")
@@ -2766,6 +2862,7 @@ def make_widgets(dbutils, client, recovery: bool = False) -> None:
         dbutils.widgets.text("adopt", "", "Adopt these existing SPs or approvers group (application IDs or the group's ID, comma-separated)")
         dbutils.widgets.text("change", "", "Change set id (approve, apply)")
         dbutils.widgets.text("plan_run", "", "The approved plan run (apply)")
+        dbutils.widgets.text("verdict", "", "Eval run this approval relied on (optional; approve)")
 
 
 def check_banner(client, volumes: Path, widgets: dict) -> str:
@@ -2847,7 +2944,7 @@ def main(dbutils, client, volumes: Path = Path("/Volumes"), own_source=lambda: N
                    now or datetime.now(timezone.utc), clock, sleep)
         if mode == "approve":
             approve(client, me, widgets["catalog"], widgets["env"], volumes, widgets["change"], widgets["confirm"], rows, result,
-                    now or datetime.now(timezone.utc), clock, sleep)
+                    now or datetime.now(timezone.utc), clock, sleep, widgets["verdict"])
         if mode == "apply":
             apply(client, me, widgets["catalog"], widgets["env"], volumes, widgets["change"], widgets["plan_run"], rows, result, clock, sleep)
         if mode == "approvals-table":

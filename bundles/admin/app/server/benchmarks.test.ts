@@ -1058,6 +1058,7 @@ describe('PR-I1 Express route wiring (authz, TOCTOU, prices.yaml, sessions)', ()
     kitFolder: '/Workspace/cap-kit',
     target: 'prod',
     probeAppId: '',
+    workspaceId: '7474655965767547',
     workspaceUrl: 'https://example.cloud.databricks.com',
     warehouse: 'wh-123',
   };
@@ -1195,6 +1196,9 @@ describe('PR-I1 Express route wiring (authz, TOCTOU, prices.yaml, sessions)', ()
       if (path === '/api/2.0/sql/statements' && payload?.statement === 'SELECT current_user()') {
         return Promise.resolve(sqlSucceeded([['alice@example.invalid']]));
       }
+      if (path === '/api/2.0/sql/statements' && payload?.statement?.includes('is_account_group_member')) {
+        return Promise.resolve(sqlSucceeded([['true']]));
+      }
       if (
         path === '/api/2.0/sql/statements' &&
         payload?.statement?.includes('WHERE example_id = :id AND active = true')
@@ -1232,6 +1236,9 @@ describe('PR-I1 Express route wiring (authz, TOCTOU, prices.yaml, sessions)', ()
     const requestMock = vi.fn<(arg: MockRequestArg) => Promise<unknown>>().mockImplementation(({ path, payload }) => {
       if (path === '/api/2.0/sql/statements' && payload?.statement === 'SELECT current_user()') {
         return Promise.resolve(sqlSucceeded([['alice@example.invalid']]));
+      }
+      if (path === '/api/2.0/sql/statements' && payload?.statement?.includes('is_account_group_member')) {
+        return Promise.resolve(sqlSucceeded([['true']]));
       }
       if (
         path === '/api/2.0/sql/statements' &&
@@ -1358,5 +1365,293 @@ describe('PR-I1 Express route wiring (authz, TOCTOU, prices.yaml, sessions)', ()
     expect(deniedRes.status).toBe(200);
     expect((deniedRes.json as { pricesWarning: string | null }).pricesWarning).toContain('READ_VOLUME');
     expect((deniedRes.json as { pricesWarning: string | null }).pricesWarning).toContain('example_cat.cap_ops.inputs');
+    expect((deniedRes.json as { pricesWarning: string | null }).pricesWarning).toContain(
+      "If your install predates this release, a workspace admin runs the notebook's upgrade once."
+    );
+    expect((deniedRes.json as { pricesWarning: string | null }).pricesWarning).not.toMatch(
+      /already in the approvers group/i
+    );
+    expect((deniedRes.json as { pricesWarning: string | null }).pricesWarning).not.toMatch(
+      /Release [A-Z]\b|\bgap\s+\d+/i
+    );
+  });
+
+  it('GET /api/cc/benchmarks/sessions skips agent_turns when rule is set and filters rule, harness, and rule+harness with deterministic ORDER BY', async () => {
+    const calls: Array<{ statement: string; parameters: Array<{ name: string; value: string }> }> = [];
+    const mockRequest = vi.fn<(arg: MockRequestArg) => Promise<unknown>>().mockImplementation(({ path, payload }) => {
+      if (path === '/api/2.0/sql/statements') {
+        const typedPayload = payload as
+          | { statement?: string; parameters?: Array<{ name: string; value: string }> }
+          | undefined;
+        const stmt = typedPayload?.statement ?? '';
+        const parameters = typedPayload?.parameters ?? [];
+        calls.push({ statement: stmt, parameters });
+        const tbl = parameters.find((p) => p.name === 'tbl')?.value ?? '';
+        if (tbl.endsWith('.agent_turns')) {
+          return Promise.resolve(
+            sqlSucceeded([['turn-sess-1', 'claude-code', 'coding_default', '5', '2026-12-01T00:00:00Z']])
+          );
+        }
+        return Promise.resolve(sqlSucceeded([['rev-sess-1', 'claude-code', 'coding_default', '3']]));
+      }
+      return Promise.reject(new Error(`Unexpected call: ${path}`));
+    });
+    getExecutionContextMock.mockReturnValue({
+      client: { apiClient: { request: mockRequest }, config: { authenticate: vi.fn() } },
+    });
+
+    const { app, invoke } = createTestRouter();
+    registerBenchmarks(app, async (_req, fn) => fn(), env);
+
+    // 1) rule filter only: MUST skip agent_turns and query only session_review with :rule and ORDER BY ... LIMIT 40
+    calls.length = 0;
+    const ruleRes = await invoke('GET', '/api/cc/benchmarks/sessions', { query: { rule: 'looped' } });
+    expect(ruleRes.status).toBe(200);
+    const ruleBody = ruleRes.json as { sessions: Array<{ sourceKind: string; sessionId: string }> };
+    expect(ruleBody.sessions).toHaveLength(1);
+    expect(ruleBody.sessions[0]).toMatchObject({ sourceKind: 'session_review', sessionId: 'rev-sess-1' });
+    expect(calls).toHaveLength(1);
+    expect(calls[0].parameters).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: 'tbl', value: 'example_cat.cap_evals.session_review' }),
+        expect.objectContaining({ name: 'rule', value: 'looped' }),
+      ])
+    );
+    expect(calls[0].statement).toMatch(/ORDER\s+BY\s+.+\s+LIMIT\s+40/i);
+
+    // 2) harness filter only: queries BOTH agent_turns and session_review with :harness
+    calls.length = 0;
+    const harnessRes = await invoke('GET', '/api/cc/benchmarks/sessions', { query: { harness: 'claude-code' } });
+    expect(harnessRes.status).toBe(200);
+    const harnessBody = harnessRes.json as { sessions: Array<{ sourceKind: string; sessionId: string }> };
+    expect(harnessBody.sessions.map((s) => s.sourceKind)).toEqual(['agent_turns', 'session_review']);
+    expect(calls).toHaveLength(2);
+    expect(calls[0].parameters).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: 'tbl', value: 'example_cat.cap_traces.agent_turns' }),
+        expect.objectContaining({ name: 'harness', value: 'claude-code' }),
+      ])
+    );
+    expect(calls[1].parameters).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: 'tbl', value: 'example_cat.cap_evals.session_review' }),
+        expect.objectContaining({ name: 'harness', value: 'claude-code' }),
+      ])
+    );
+    expect(calls[1].statement).toContain('= lower(:harness)');
+    expect(calls[1].statement).toMatch(/ORDER\s+BY\s+.+\s+LIMIT\s+40/i);
+
+    // 3) rule + harness combined: skips agent_turns, passes BOTH :rule and :harness to session_review
+    calls.length = 0;
+    const bothRes = await invoke('GET', '/api/cc/benchmarks/sessions', {
+      query: { rule: 'looped+tool_error', harness: 'codex' },
+    });
+    expect(bothRes.status).toBe(200);
+    const bothBody = bothRes.json as { sessions: Array<{ sourceKind: string; sessionId: string }> };
+    expect(bothBody.sessions).toHaveLength(1);
+    expect(bothBody.sessions[0].sourceKind).toBe('session_review');
+    expect(calls).toHaveLength(1);
+    expect(calls[0].parameters).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: 'tbl', value: 'example_cat.cap_evals.session_review' }),
+        expect.objectContaining({ name: 'rule', value: 'looped+tool_error' }),
+        expect.objectContaining({ name: 'harness', value: 'codex' }),
+      ])
+    );
+    expect(calls[0].statement).toContain('= :rule');
+    expect(calls[0].statement).toContain('= lower(:harness)');
+    expect(calls[0].statement).toMatch(/ORDER\s+BY\s+.+\s+LIMIT\s+40/i);
+  });
+
+  it('B3 approver gate: refuses non-approvers with 403 before staging or run-now on upload, ingest, and generate', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    const seenGroups: string[] = [];
+    const requestMock = vi.fn<(arg: MockRequestArg) => Promise<unknown>>().mockImplementation(({ path, payload }) => {
+      if (path === '/api/2.0/sql/statements' && payload?.statement === 'SELECT current_user()') {
+        return Promise.resolve(sqlSucceeded([['viewer@example.invalid']]));
+      }
+      if (path === '/api/2.0/sql/statements' && payload?.statement?.includes('is_account_group_member')) {
+        const params = (payload as { parameters?: Array<{ name: string; value: string }> }).parameters ?? [];
+        const grp = params.find((p) => p.name === 'group')?.value ?? '';
+        seenGroups.push(grp);
+        return Promise.resolve(sqlSucceeded([['false']]));
+      }
+      return Promise.reject(new Error(`Unexpected call for non-approver: ${path} ${payload?.statement ?? ''}`));
+    });
+    getExecutionContextMock.mockReturnValue({
+      client: { apiClient: { request: requestMock }, config: { authenticate: vi.fn() } },
+    });
+
+    const { app, invoke } = createTestRouter();
+    registerBenchmarks(app, async (_req, fn) => fn(), env);
+
+    const expectedMsg =
+      'Starting a benchmark Job needs an approver (direct member of cap-approvers-7474655965767547-prod)';
+
+    // 1. upload
+    const upRes = await invoke('POST', '/api/cc/benchmarks/upload', {
+      headers: { 'x-cc-action': 'upload' },
+      query: { example_id: 'ex_non_approver', source_kind: 'claude_code', label: 'good' },
+      body: Buffer.from('{"type":"user"}\n'),
+    });
+    expect(upRes.status).toBe(403);
+    expect((upRes.json as { error: string }).error).toBe(expectedMsg);
+
+    // 2. ingest
+    const ingRes = await invoke('POST', '/api/cc/benchmarks/ingest', {
+      headers: { 'x-cc-action': 'ingest', 'content-type': 'application/json' },
+      body: {
+        exampleId: 'ex_non_approver_ing',
+        sourceKind: 'agent_turns',
+        sourceSessionId: 'sess-123',
+        label: 'good',
+      },
+    });
+    expect(ingRes.status).toBe(403);
+    expect((ingRes.json as { error: string }).error).toBe(expectedMsg);
+
+    // 3. generate
+    const genRes = await invoke('POST', '/api/cc/benchmarks/generate', {
+      headers: { 'x-cc-action': 'generate', 'content-type': 'application/json' },
+      body: {
+        confirmed: true,
+        primaryExampleId: 'ex_1',
+        exampleIds: ['ex_1'],
+        taskSlug: 'my-bench-task',
+        model: 'anthropic/example_cat.cap_gateway.coding_default',
+        previewDigest: 'a'.repeat(64),
+      },
+    });
+    expect(genRes.status).toBe(403);
+    expect((genRes.json as { error: string }).error).toBe(expectedMsg);
+
+    expect(seenGroups).toEqual([
+      'cap-approvers-7474655965767547-prod',
+      'cap-approvers-7474655965767547-prod',
+      'cap-approvers-7474655965767547-prod',
+    ]);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(requestMock.mock.calls.some(([arg]) => arg.path.includes('/jobs/'))).toBe(false);
+  });
+
+  it('validates and forwards named metrics in POST /api/cc/benchmarks/generate and parses metrics_json in logs', () => {
+    const valid = validateGenerateInput('generate', {
+      confirmed: true,
+      previewDigest: 'a'.repeat(64),
+      primaryExampleId: 'ex-1',
+      exampleIds: ['ex-1'],
+      taskSlug: 'fix-schema',
+      model: 'anthropic/cat.cap_gateway.coding_default',
+      metrics: [{ name: 'schema_ok', description: 'Checks UC view schema' }],
+    });
+    expect(valid.ok).toBe(true);
+    if (valid.ok) {
+      expect(valid.value.metrics).toEqual([{ name: 'schema_ok', description: 'Checks UC view schema' }]);
+    }
+
+    const badName = validateGenerateInput('generate', {
+      confirmed: true,
+      previewDigest: 'a'.repeat(64),
+      primaryExampleId: 'ex-1',
+      taskSlug: 'fix-schema',
+      model: 'anthropic/cat.cap_gateway.coding_default',
+      metrics: [{ name: 'Bad-Name', description: 'ok' }],
+    });
+    expect(badName.ok).toBe(false);
+
+    const tooManyMetrics = validateGenerateInput('generate', {
+      confirmed: true,
+      previewDigest: 'a'.repeat(64),
+      primaryExampleId: 'ex-1',
+      taskSlug: 'fix-schema',
+      model: 'anthropic/cat.cap_gateway.coding_default',
+      metrics: Array.from({ length: 6 }, (_, i) => ({ name: `m_${i}`, description: `desc ${i}` })),
+    });
+    expect(tooManyMetrics.ok).toBe(false);
+
+    const parsed = parseGenerateLogs(
+      [
+        'gen_id=gen-1 task_slug=fix-schema status=passed proof_passed=True advisories=0',
+        'metrics_json=[{"description":"Checks UC view schema","good":1.0,"name":"schema_ok","nop":0.0,"tests":["t1"],"weak":0.5}]',
+      ].join('\n')
+    );
+    expect(parsed).toEqual({
+      genId: 'gen-1',
+      taskSlug: 'fix-schema',
+      status: 'passed',
+      proofPassed: true,
+      advisories: 0,
+      metrics: [
+        {
+          name: 'schema_ok',
+          description: 'Checks UC view schema',
+          tests: ['t1'],
+          good: 1.0,
+          weak: 0.5,
+          nop: 0.0,
+        },
+      ],
+    });
+  });
+
+  it('POST /api/cc/benchmarks/generate forwards metrics_json in cap-benchmark-generate job_parameters', async () => {
+    let runNowParams: Record<string, string> | undefined;
+    const requestMock = vi.fn<(arg: MockRequestArg) => Promise<unknown>>().mockImplementation(({ path, payload }) => {
+      if (path === '/api/2.0/sql/statements' && payload?.statement === 'SELECT current_user()') {
+        return Promise.resolve(sqlSucceeded([['alice@example.invalid']]));
+      }
+      if (path === '/api/2.0/sql/statements' && payload?.statement?.includes('is_account_group_member')) {
+        return Promise.resolve(sqlSucceeded([['true']]));
+      }
+      if (path === '/api/2.0/sql/statements' && payload?.statement?.includes('FROM IDENTIFIER(:tbl)')) {
+        if (payload.statement.includes('example_id IN')) {
+          return Promise.resolve(sqlSucceeded([['ex-1']]));
+        }
+        return Promise.resolve(sqlSucceeded([]));
+      }
+      if (path === '/api/2.0/workspace/export') {
+        return Promise.resolve(
+          encodeInstallRecord({ release: SAMPLE_RELEASE, status: 'finished', inputs_digest: null })
+        );
+      }
+      if (path === '/api/2.2/jobs/list') {
+        return Promise.resolve({ jobs: [{ job_id: 902, settings: { name: 'cap-benchmark-generate' } }] });
+      }
+      if (path === '/api/2.2/jobs/run-now') {
+        runNowParams = (payload as { job_parameters?: Record<string, string> } | undefined)?.job_parameters;
+        return Promise.resolve({ run_id: 777 });
+      }
+      return Promise.reject(new Error(`Unexpected call: ${path} ${payload?.statement ?? ''}`));
+    });
+    getExecutionContextMock.mockReturnValue({
+      client: { apiClient: { request: requestMock }, config: { authenticate: vi.fn() } },
+    });
+
+    const { app, invoke } = createTestRouter();
+    registerBenchmarks(app, async (_req, fn) => fn(), env);
+
+    const previewRes = await invoke('GET', '/api/cc/benchmarks/cost-preview', {
+      query: { model: 'anthropic/example_cat.cap_gateway.coding_default' },
+    });
+    expect(previewRes.status).toBe(200);
+    const previewDigest = (previewRes.json as { previewDigest: string }).previewDigest;
+
+    const genRes = await invoke('POST', '/api/cc/benchmarks/generate', {
+      headers: { 'x-cc-action': 'generate', 'content-type': 'application/json' },
+      body: {
+        confirmed: true,
+        previewDigest,
+        primaryExampleId: 'ex-1',
+        exampleIds: ['ex-1'],
+        taskSlug: 'fix-schema',
+        model: 'anthropic/example_cat.cap_gateway.coding_default',
+        metrics: [{ name: 'schema_ok', description: 'Checks UC view schema' }],
+      },
+    });
+    expect(genRes.status).toBe(200);
+    expect(runNowParams).toBeDefined();
+    expect(runNowParams?.metrics_json).toBe(
+      JSON.stringify([{ name: 'schema_ok', description: 'Checks UC view schema' }])
+    );
   });
 });

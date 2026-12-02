@@ -18,18 +18,64 @@ import {
   type McpSdkServerConfigWithInstance,
 } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
+import { SUITE_NAME_RE } from '../input-edits';
+import { loadPricesAsUser } from '../benchmarks';
 import { isValidChangeId } from '../change-binding';
-import { EVAL_RUN_ID_RE, SAFE_ID_RE, hasPathMeta, validateAdoptInput, validatePromoteBaselineInput } from '../draft';
+import {
+  EVAL_RUN_ID_RE,
+  SAFE_ID_RE,
+  hasPathMeta,
+  listMcpServicesObo,
+  prepareAddMcpServerDraft,
+  prepareEditInputsDraft,
+  prepareKillModelServiceDraft,
+  prepareOfferSystemAiModelDraft,
+  prepareRemoveMcpServerDraft,
+  prepareRestoreModelServiceDraft,
+  prepareSetEnabledSkillsDraft,
+  prepareAddModelServiceDraft,
+  prepareRollbackPartDraft,
+  prepareSetHarnessModelsDraft,
+  prepareSetHarnessSettingsDraft,
+  prepareSetHarnessesDraft,
+  prepareSetModelServiceUsersDraft,
+  prepareSetSkillsConfigDraft,
+  prepareSetSmartDefaultsDraft,
+  prepareStagedSkillVersionDraft,
+  validateAdoptInput,
+  validatePromoteBaselineInput,
+  prepareEditEvalSuiteDraft,
+  prepareEditPricesDraft,
+} from '../draft';
+import type { DraftSkillVersionPayload } from '../input-edits';
 import {
   PLAIN_CATALOG_RE,
   classifyDatabricksError,
+  databricksRequest,
   readInstallRecord,
   readRecentApprovals,
   type ApiCall,
   type SqlRunner,
 } from '../install-record';
 import { errorMessage, kitServiceNames, summarizeService, trimConfig } from '../kit';
-import type { AssistantDraftAction, PendingDraftProposal } from '../../shared/assistant-types';
+import { StagedSkillStore, toStagedSkillSummary } from '../skills-staging';
+import { checkViewerReadiness } from '../viewer-readiness';
+import {
+  SKILL_UC_PUBLISH_NOTICE,
+  type AssistantDraftAction,
+  type InputEditDiffLine,
+  type PendingDraftProposal,
+  type PreviousSkillVersionDiff,
+  type SkillOverlayFilePreview,
+} from '../../shared/assistant-types';
+import {
+  ADMIN_RECIPE_TOPICS,
+  type AdminRecipeTopic,
+  getAdminRecipe,
+  listAdminRecipeSummaries,
+  searchAdminRecipes,
+  type AdminRecipe,
+} from '../../shared/admin-recipes';
 import type { StageCard } from '../../shared/change-types';
 import { summarizePlanCard } from '../../shared/plain-card';
 import { redactSecrets, sanitizeSourceLabel, wrapUntrustedData } from './hooks';
@@ -42,6 +88,8 @@ export const MAX_TOOL_OUTPUT_BYTES = 16 * 1024;
 
 export const ASSISTANT_READ_TOOL_NAMES = [
   'mcp__cap-kit__get_install_status',
+  'mcp__cap-kit__get_release_status',
+  'mcp__cap-kit__get_admin_recipe_guide',
   'mcp__cap-kit__list_change_sets',
   'mcp__cap-kit__get_change_set',
   'mcp__cap-kit__list_eval_runs',
@@ -51,11 +99,34 @@ export const ASSISTANT_READ_TOOL_NAMES = [
   'mcp__cap-kit__get_models_and_access',
   'mcp__cap-kit__get_gateway_health',
   'mcp__cap-kit__list_sessions_summary',
+  'mcp__cap-kit__check_viewer_readiness',
+  'mcp__cap-kit__list_mcp_services',
+  'mcp__cap-kit__read_eval_prices',
+  'mcp__cap-kit__list_eval_suites',
+  'mcp__cap-kit__read_staged_skill',
 ] as const;
 
 export const ASSISTANT_DRAFT_TOOL_NAMES = [
   'mcp__cap-kit__propose_draft_adopt',
   'mcp__cap-kit__propose_draft_promote_baseline',
+  'mcp__cap-kit__propose_draft_edit_inputs',
+  'mcp__cap-kit__propose_draft_kill_model_service',
+  'mcp__cap-kit__propose_draft_restore_model_service',
+  'mcp__cap-kit__propose_draft_set_model_service_users',
+  'mcp__cap-kit__propose_draft_set_harness_models',
+  'mcp__cap-kit__propose_draft_offer_system_ai_model',
+  'mcp__cap-kit__propose_draft_set_harnesses',
+  'mcp__cap-kit__propose_draft_set_harness_settings',
+  'mcp__cap-kit__propose_draft_add_mcp_server',
+  'mcp__cap-kit__propose_draft_remove_mcp_server',
+  'mcp__cap-kit__propose_draft_set_skills_config',
+  'mcp__cap-kit__propose_draft_set_smart_defaults',
+  'mcp__cap-kit__propose_draft_edit_prices',
+  'mcp__cap-kit__propose_draft_edit_eval_suite',
+  'mcp__cap-kit__propose_draft_skill_version',
+  'mcp__cap-kit__propose_draft_set_skills',
+  'mcp__cap-kit__propose_draft_add_model_service',
+  'mcp__cap-kit__propose_draft_rollback_part',
 ] as const;
 
 export const ASSISTANT_ALL_TOOL_NAMES = [...ASSISTANT_READ_TOOL_NAMES, ...ASSISTANT_DRAFT_TOOL_NAMES] as const;
@@ -74,6 +145,8 @@ export const ASSISTANT_SUBAGENTS: Record<AllowedSubagentType, AgentDefinition> =
       'mcp__cap-kit__list_benchmarks',
       'mcp__cap-kit__get_benchmark_generation',
       'mcp__cap-kit__get_gateway_health',
+      'mcp__cap-kit__read_eval_prices',
+      'mcp__cap-kit__list_eval_suites',
     ],
     maxTurns: 4,
     prompt:
@@ -90,6 +163,9 @@ export const ASSISTANT_SUBAGENTS: Record<AllowedSubagentType, AgentDefinition> =
       'mcp__cap-kit__get_change_set',
       'mcp__cap-kit__get_install_status',
       'mcp__cap-kit__get_models_and_access',
+      'mcp__cap-kit__read_staged_skill',
+      'mcp__cap-kit__read_eval_prices',
+      'mcp__cap-kit__list_eval_suites',
     ],
     maxTurns: 4,
     prompt:
@@ -102,10 +178,27 @@ export const ASSISTANT_SUBAGENTS: Record<AllowedSubagentType, AgentDefinition> =
 
 export interface ProposeDraftInput {
   action: AssistantDraftAction;
+  displayAction?: string;
   changeId: string;
   summary: string;
   touchesAccess: boolean;
+  isSafetyControl?: boolean;
+  requiresRiskAcknowledgement?: boolean;
+  warnings?: string[];
   params: Record<string, unknown>;
+  editsJson?: string;
+  installedDigest?: string;
+  baseRelease?: string;
+  diffLines?: InputEditDiffLine[];
+  overlayFiles?: SkillOverlayFilePreview[];
+  previousVersionDiff?: PreviousSkillVersionDiff | null;
+  publishNotice?: string;
+  publishCommands?: string[];
+  caveats?: string[];
+  kitYamlHasComments?: boolean;
+  gateWeakeningWarnings?: string[];
+  hasInvisibleUnicode?: boolean;
+  requiresFallbackCompatibilityAck?: boolean;
 }
 
 export interface AssistantToolDeps {
@@ -113,7 +206,12 @@ export interface AssistantToolDeps {
   kitFolder: string;
   target: string;
   warehouse: string;
+  workspaceHost?: string;
+  releasePageUrl?: string;
+  stagedSkillStore?: StagedSkillStore;
+  releasePaths?: readonly string[];
   apiCall: ApiCall;
+  spApiCall?: ApiCall;
   runSql: SqlRunner;
   proposeDraft: (input: ProposeDraftInput) => Promise<PendingDraftProposal> | PendingDraftProposal;
   wrapOutput?: (source: string, raw: unknown) => string;
@@ -215,6 +313,47 @@ function parseEnvelopeStages(raw: unknown): Record<string, string[]> | null {
   return out;
 }
 
+export const ADMIN_UPGRADE_RIGHTS_SENTENCE =
+  "Upgrades need you as a workspace admin, because the notebook stores the release, resets the deploy Job and adds grants. That's the admin-only part, explained in the notebook's first cell. I can't do it, and I won't run anything with admin rights.";
+
+export function validateHttpsUrl(raw: string | undefined): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (
+    /\s/.test(trimmed) ||
+    [...trimmed].some((ch) => {
+      const code = ch.charCodeAt(0);
+      return code < 0x20 || code === 0x7f;
+    })
+  ) {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return null;
+    if (parsed.username !== '' || parsed.password !== '') return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+function parseModifiedAtMs(raw: unknown): number {
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return -1;
+    if (/^\d+$/.test(trimmed)) {
+      const n = Number(trimmed);
+      return Number.isFinite(n) ? n : -1;
+    }
+    const ms = Date.parse(trimmed);
+    return Number.isFinite(ms) ? ms : -1;
+  }
+  return -1;
+}
+
 export type AssistantToolsList = NonNullable<Parameters<typeof createSdkMcpServer>[0]['tools']>;
 
 export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsList {
@@ -236,6 +375,263 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
         return toolOk(wrap, 'get_install_status', { record, approvals });
       } catch (e) {
         return toolErr(wrap, 'get_install_status', e);
+      }
+    },
+    { annotations: readOnly }
+  );
+
+  const getReleaseStatus = tool(
+    'get_release_status',
+    'Read-only upgrade guide: inspect installed kit release, uploaded releases in cap_ops/releases, deep links, and the admin upgrade checklist.',
+    {},
+    async () => {
+      try {
+        assertCatalog(deps.catalog);
+
+        // Step A — Installed release (OBO readInstallRecord; degrades gracefully if missing or unreadable)
+        const installResult = await readInstallRecord(deps.apiCall, deps.kitFolder, deps.catalog);
+        const record = installResult.ok ? installResult.record : null;
+        const installedRelease = record?.release ?? null;
+        const installed = {
+          ok: installResult.ok,
+          release: installedRelease,
+          inputsDigest: record?.inputsDigest ?? null,
+          deployedAt: record?.appliedAt ?? null,
+          appliedChange: record?.appliedChange ?? null,
+          environment: deps.target,
+          status: record?.status ?? null,
+          ...(installResult.ok ? {} : { warning: installResult.error, nextAction: installResult.nextAction }),
+        };
+
+        // Step B — Volume listing (OBO SQL only, zero writes)
+        const releasesVolumePath = `/Volumes/${deps.catalog}/cap_ops/releases`;
+        let volumeReadable = false;
+        let volumeWarning: string | null = null;
+        let newestUploadedZip: { filename: string; commit: string; modifiedAt: string | null } | null = null;
+        let newestStoredRelease: {
+          anchor: string;
+          commit: string | null;
+          filename: string | null;
+          modifiedAt: string | null;
+          matchesInstalled: boolean;
+        } | null = null;
+
+        try {
+          const rows = await deps.runSql(`LIST '${releasesVolumePath}'`);
+          volumeReadable = true;
+          let bestZipMs = -Infinity;
+          let bestAnchorMs = -Infinity;
+
+          for (const row of rows) {
+            const entryName = String(row[1] ?? '').trim();
+            const modRaw = row[3];
+            const modStr =
+              modRaw !== undefined && modRaw !== null && String(modRaw).trim() ? String(modRaw).trim() : null;
+            const modMs = parseModifiedAtMs(modRaw);
+
+            const zipMatch = /^cap-kit-([0-9a-f]{7,40})\.zip$/i.exec(entryName);
+            if (zipMatch) {
+              if (modMs >= bestZipMs) {
+                bestZipMs = modMs;
+                newestUploadedZip = {
+                  filename: entryName,
+                  commit: zipMatch[1].toLowerCase(),
+                  modifiedAt: modStr,
+                };
+              }
+              continue;
+            }
+
+            const anchorMatch = /^([0-9a-f]{64})\/?$/i.exec(entryName);
+            if (anchorMatch) {
+              const anchor = anchorMatch[1].toLowerCase();
+              if (modMs >= bestAnchorMs) {
+                bestAnchorMs = modMs;
+                newestStoredRelease = {
+                  anchor,
+                  commit: null,
+                  filename: null,
+                  modifiedAt: modStr,
+                  matchesInstalled: installedRelease !== null && anchor === installedRelease.toLowerCase(),
+                };
+              }
+            }
+          }
+
+          if (newestStoredRelease) {
+            try {
+              const innerRows = await deps.runSql(`LIST '${releasesVolumePath}/${newestStoredRelease.anchor}'`);
+              for (const inner of innerRows) {
+                const innerName = String(inner[1] ?? '').trim();
+                const innerZip = /^cap-kit-([0-9a-f]{7,40})\.zip$/i.exec(innerName);
+                if (innerZip) {
+                  newestStoredRelease.filename = innerName;
+                  newestStoredRelease.commit = innerZip[1].toLowerCase();
+                  break;
+                }
+              }
+            } catch {
+              // Optional inner listing; degrade gracefully if unreadable or empty
+            }
+          }
+        } catch (e) {
+          const kind = classifyDatabricksError(e);
+          if (kind === 'permission_denied') {
+            volumeWarning = `Permission denied listing releases volume: your account needs READ_VOLUME on ${deps.catalog}.cap_ops.releases; ask to be added to the approvers group or check with a workspace admin.`;
+          } else if (kind === 'not_found') {
+            volumeWarning = `Releases volume ${releasesVolumePath} was not found (it is created during first install).`;
+          } else {
+            volumeWarning = `Could not list ${releasesVolumePath}: ${errorMessage(e)}`;
+          }
+        }
+
+        // Step C — Release page URL (config-only, NEVER fetched)
+        const rawReleasePageUrl =
+          deps.releasePageUrl !== undefined ? deps.releasePageUrl : process.env.CAP_RELEASE_PAGE_URL;
+        const releasePageUrl = validateHttpsUrl(rawReleasePageUrl);
+
+        // Step D — Deep links (pure string construction)
+        const validWorkspaceHost = validateHttpsUrl(deps.workspaceHost);
+        const origin = validWorkspaceHost ? new URL(validWorkspaceHost).origin : null;
+        const catalogExplorerReleasesUrl = origin
+          ? `${origin}/explore/data/volumes/${encodeURIComponent(deps.catalog)}/cap_ops/releases`
+          : null;
+        const newestZipFilename = newestUploadedZip?.filename ?? newestStoredRelease?.filename ?? null;
+        const zip12Match = newestZipFilename ? /^cap-kit-([0-9a-f]{12})\.zip$/i.exec(newestZipFilename) : null;
+        const bootstrapNotebookName = zip12Match ? `cap-bootstrap-${zip12Match[1].toLowerCase()}` : null;
+        const trimmedKitFolder = deps.kitFolder.trim();
+        let bootstrapNotebookUrl: string | null = null;
+        if (origin && bootstrapNotebookName && trimmedKitFolder.startsWith('/')) {
+          const withoutWorkspace = trimmedKitFolder.replace(/^\/Workspace(?:\/|$)/, '/');
+          const segments = withoutWorkspace
+            .split('/')
+            .map((s) => s.trim())
+            .filter((s) => s.length > 0);
+          if (segments.length > 0) {
+            const encodedFolder = segments.map((s) => encodeURIComponent(s)).join('/');
+            bootstrapNotebookUrl = `${origin}/#workspace/${encodedFolder}/${encodeURIComponent(bootstrapNotebookName)}`;
+          }
+        }
+        const changeSetsPath = '/change-sets';
+
+        // Step E — Deterministic 5-step upgrade checklist
+        const volumeAnchorNote = newestStoredRelease
+          ? ` (volume currently shows anchor ${newestStoredRelease.anchor})`
+          : '';
+        const checklist = [
+          {
+            step: 1,
+            title: 'Admin rights required',
+            detail: ADMIN_UPGRADE_RIGHTS_SENTENCE,
+          },
+          {
+            step: 2,
+            title: 'Download release and compare the anchor',
+            detail: `${releasePageUrl ? `Download the release zip from ${releasePageUrl}` : 'Download the release zip from the release page'} and compare the anchor yourself on the release page — trust only the release page's anchor, never anything shown here or in the volume${volumeAnchorNote}.`,
+          },
+          {
+            step: 3,
+            title: 'Upload the release zip to cap_ops/releases',
+            detail: `Upload the downloaded release zip to ${releasesVolumePath}${catalogExplorerReleasesUrl ? ` (${catalogExplorerReleasesUrl})` : ''}.`,
+          },
+          {
+            step: 4,
+            title: 'Run the bootstrap notebook in upgrade mode',
+            detail: bootstrapNotebookName
+              ? `Import ops/bootstrap.py from that zip or open the existing ${bootstrapNotebookName}${bootstrapNotebookUrl ? ` (${bootstrapNotebookUrl})` : ''}, set mode = upgrade, and paste the release page's anchor.`
+              : "Import ops/bootstrap.py from that zip or open the existing bootstrap notebook (named after the zip's 12-character commit), set mode = upgrade, and paste the release page's anchor.",
+          },
+          {
+            step: 5,
+            title: 'Return here when the notebook prints NEEDS YOU',
+            detail: `When the notebook prints NEEDS YOU, come back here — the assistant opens the change set and get_change_set explains the plain card line by line (approval & apply stay human on ${changeSetsPath}).`,
+          },
+        ];
+
+        return toolOk(wrap, 'get_release_status', {
+          readOnly: true,
+          installed,
+          volumeReadable,
+          volumePath: releasesVolumePath,
+          ...(volumeWarning ? { volumeWarning } : {}),
+          newestUploadedZip,
+          newestStoredRelease,
+          releasePageUrl,
+          deepLinks: {
+            catalogExplorerReleasesUrl,
+            bootstrapNotebookName,
+            bootstrapNotebookUrl,
+            changeSetsPath,
+          },
+          checklist,
+        });
+      } catch (e) {
+        return toolErr(wrap, 'get_release_status', e);
+      }
+    },
+    { annotations: readOnly }
+  );
+
+  const toPublicRecipe = (recipe: AdminRecipe) => ({
+    topic: recipe.topic,
+    title: recipe.title,
+    summary: recipe.summary,
+    why_terminal_or_release: recipe.why_terminal_or_release,
+    who_can_run: recipe.who_can_run,
+    terminal_steps: recipe.terminal_steps,
+    doc_links: recipe.doc_links,
+    in_app_alternatives: recipe.in_app_alternatives,
+  });
+
+  const getAdminRecipeGuide = tool(
+    'get_admin_recipe_guide',
+    'Read-only admin recipe guide: return concrete terminal/release/account-admin/metastore-admin/MDM steps, real doc links, and in-app alternatives for kit operations that cannot be completed solely via in-app draft tools.',
+    {
+      topic: z.string().max(80).optional(),
+      query: z.string().max(200).optional(),
+    },
+    ({ topic, query }) => {
+      try {
+        if (topic && topic !== 'list' && (ADMIN_RECIPE_TOPICS as readonly string[]).includes(topic)) {
+          return Promise.resolve(
+            toolOk(wrap, 'get_admin_recipe_guide', {
+              readOnly: true,
+              mode: 'recipe',
+              recipe: toPublicRecipe(getAdminRecipe(topic as AdminRecipeTopic)),
+            })
+          );
+        }
+        const trimmedQuery = typeof query === 'string' ? query.trim() : '';
+        if (topic !== 'list' && trimmedQuery) {
+          const matches = searchAdminRecipes(trimmedQuery, 3);
+          if (matches.length > 0) {
+            return Promise.resolve(
+              toolOk(wrap, 'get_admin_recipe_guide', {
+                readOnly: true,
+                mode: 'search',
+                matchedCount: matches.length,
+                recipes: matches.map(toPublicRecipe),
+              })
+            );
+          }
+          return Promise.resolve(
+            toolOk(wrap, 'get_admin_recipe_guide', {
+              readOnly: true,
+              mode: 'catalog',
+              matchedCount: 0,
+              recipes: listAdminRecipeSummaries(),
+            })
+          );
+        }
+        return Promise.resolve(
+          toolOk(wrap, 'get_admin_recipe_guide', {
+            readOnly: true,
+            mode: 'catalog',
+            recipes: listAdminRecipeSummaries(),
+          })
+        );
+      } catch (e) {
+        return Promise.resolve(toolErr(wrap, 'get_admin_recipe_guide', e));
       }
     },
     { annotations: readOnly }
@@ -743,6 +1139,59 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
     { annotations: readOnly }
   );
 
+  const checkViewerReadinessTool = tool(
+    'check_viewer_readiness',
+    'Read-only check of whether a user or group can open the Command Center (cap-admin app CAN_USE, cap-evals SQL warehouse CAN_USE, kit_folder CAN_READ with home-folder recursion warning, and kit.yaml terraform.obs_readers). Never mutates any ACL or grant.',
+    {
+      principal: z.string().min(1).max(256),
+    },
+    async ({ principal }) => {
+      try {
+        assertCatalog(deps.catalog);
+        const report = await checkViewerReadiness({
+          principal,
+          catalog: deps.catalog,
+          target: deps.target,
+          kitFolder: deps.kitFolder,
+          warehouse: deps.warehouse,
+          apiCall: deps.apiCall,
+          spApiCall: deps.spApiCall,
+          runSql: deps.runSql,
+        });
+        return toolOk(wrap, 'check_viewer_readiness', report);
+      } catch (e) {
+        return toolErr(wrap, 'check_viewer_readiness', e);
+      }
+    },
+    { annotations: readOnly }
+  );
+
+  const listMcpServices = tool(
+    'list_mcp_services',
+    'List registered Unity Catalog MCP services after verifying the signed-in user OBO session (read-only UC list via SP; returns only service names and fixed metadata; never writes). Optional parent filter: schemas/<catalog>.<schema> (e.g. schemas/system.ai).',
+    {
+      parent: z.string().min(1).max(128).optional(),
+    },
+    async (args) => {
+      try {
+        assertCatalog(deps.catalog);
+        const result = await listMcpServicesObo({
+          catalog: deps.catalog,
+          target: deps.target,
+          kitFolder: deps.kitFolder,
+          apiCall: deps.apiCall,
+          runSql: deps.runSql,
+          spApiCall: deps.spApiCall ?? databricksRequest,
+          parent: args.parent,
+        });
+        return toolOk(wrap, 'list_mcp_services', result);
+      } catch (e) {
+        return toolErr(wrap, 'list_mcp_services', e);
+      }
+    },
+    { annotations: readOnly }
+  );
+
   const proposeDraftAdopt = tool(
     'propose_draft_adopt',
     'Propose drafting a benchmark adoption change set (requires human click-to-confirm; never runs cap-draft-change directly).',
@@ -756,6 +1205,9 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
       suiteName: z.string().min(1).max(64).optional(),
       margin: z.string().optional(),
       note: z.string().max(500).optional(),
+      coversSkills: z.array(z.string().min(1).max(64)).max(50).optional(),
+      coversMcpServers: z.array(z.string().min(1).max(255)).max(50).optional(),
+      coversHarnesses: z.array(z.string().min(1).max(32)).max(50).optional(),
     },
     async (args) => {
       try {
@@ -915,11 +1367,1308 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
     { annotations: draftOnly }
   );
 
+  const proposeDraftEditInputs = tool(
+    'propose_draft_edit_inputs',
+    'Propose drafting a change set that edits installed kit.yaml or kill-switch.json (requires human click-to-confirm; never runs cap-draft-change directly). ' +
+      'Supports set, delete, add_unique, and remove (by scalar value or object match) with 1..50 ops (<= 8192 bytes UTF-8). ' +
+      'Refuses coding-agent-config.json, client.json, terraform.trace_table, immutable install keys, missing deletes/removes, and no-op edits. ' +
+      'Computes a server-side diff from the currently installed inputs and flags access-impacting changes and kit.yaml comment drops.',
+    {
+      changeId: z.string().min(1).max(64),
+      ops: z
+        .array(
+          z.object({
+            file: z.string().min(1).max(64),
+            op: z.string().min(1).max(32),
+            path: z.array(z.string().min(1).max(128)).min(1).max(8),
+            value: z.unknown().optional(),
+            match: z.record(z.string(), z.unknown()).optional(),
+          })
+        )
+        .min(1)
+        .max(50),
+      note: z.string().max(500).optional(),
+    },
+    async (args) => {
+      try {
+        assertCatalog(deps.catalog);
+        const prepared = await prepareEditInputsDraft({
+          catalog: deps.catalog,
+          target: deps.target,
+          kitFolder: deps.kitFolder,
+          apiCall: deps.apiCall,
+          runSql: deps.runSql,
+          changeId: args.changeId,
+          ops: args.ops,
+          note: args.note,
+        });
+        const proposal = await deps.proposeDraft({
+          action: 'edit_inputs',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          params: {
+            changeId: prepared.changeId,
+            files: prepared.filesTouched,
+            opCount: prepared.ops.length,
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+        });
+        return toolOk(wrap, 'propose_draft_edit_inputs', { proposal });
+      } catch (e) {
+        return toolErr(wrap, 'propose_draft_edit_inputs', e);
+      }
+    },
+    { annotations: draftOnly }
+  );
+
+  const proposeDraftKillModelService = tool(
+    'propose_draft_kill_model_service',
+    'Propose drafting a change set that kills (disables) an installed kit model service in kill-switch.json (requires human click-to-confirm; never runs cap-draft-change directly). ' +
+      'Validates service against installed org services (coding_default, coding_fast, coding_codex, cap_assistant, or extra_model_services) and refuses unknown or already-killed services.',
+    {
+      changeId: z.string().min(1).max(64),
+      service: z.string().min(1).max(64),
+      note: z.string().max(500).optional(),
+    },
+    async (args) => {
+      try {
+        assertCatalog(deps.catalog);
+        const prepared = await prepareKillModelServiceDraft({
+          catalog: deps.catalog,
+          target: deps.target,
+          kitFolder: deps.kitFolder,
+          apiCall: deps.apiCall,
+          runSql: deps.runSql,
+          changeId: args.changeId,
+          service: args.service,
+          note: args.note,
+        });
+        const proposal = await deps.proposeDraft({
+          action: 'edit_inputs',
+          displayAction: 'kill_model_service',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          params: {
+            changeId: prepared.changeId,
+            service: args.service.trim(),
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+        });
+        return toolOk(wrap, 'propose_draft_kill_model_service', { proposal });
+      } catch (e) {
+        return toolErr(wrap, 'propose_draft_kill_model_service', e);
+      }
+    },
+    { annotations: draftOnly }
+  );
+
+  const proposeDraftRestoreModelService = tool(
+    'propose_draft_restore_model_service',
+    'Propose drafting a change set that restores a currently killed model service in kill-switch.json (requires human click-to-confirm; never runs cap-draft-change directly). ' +
+      'Refuses if the service is not currently in killed_model_services.',
+    {
+      changeId: z.string().min(1).max(64),
+      service: z.string().min(1).max(64),
+      note: z.string().max(500).optional(),
+    },
+    async (args) => {
+      try {
+        assertCatalog(deps.catalog);
+        const prepared = await prepareRestoreModelServiceDraft({
+          catalog: deps.catalog,
+          target: deps.target,
+          kitFolder: deps.kitFolder,
+          apiCall: deps.apiCall,
+          runSql: deps.runSql,
+          changeId: args.changeId,
+          service: args.service,
+          note: args.note,
+        });
+        const proposal = await deps.proposeDraft({
+          action: 'edit_inputs',
+          displayAction: 'restore_model_service',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          params: {
+            changeId: prepared.changeId,
+            service: args.service.trim(),
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+        });
+        return toolOk(wrap, 'propose_draft_restore_model_service', { proposal });
+      } catch (e) {
+        return toolErr(wrap, 'propose_draft_restore_model_service', e);
+      }
+    },
+    { annotations: draftOnly }
+  );
+
+  const proposeDraftSetModelServiceUsers = tool(
+    'propose_draft_set_model_service_users',
+    'Propose drafting a change set that updates kit.yaml terraform.model_service_users (requires human click-to-confirm; never runs cap-draft-change directly). ' +
+      'Accepts add/remove principal lists or a target users list (compiled to add_unique/remove ops). ' +
+      'Verifies every added principal exists in workspace SCIM Users or Groups after OBO validation.',
+    {
+      changeId: z.string().min(1).max(64),
+      add: z.array(z.string().min(1).max(256)).max(50).optional(),
+      remove: z.array(z.string().min(1).max(256)).max(50).optional(),
+      users: z.array(z.string().min(1).max(256)).max(50).optional(),
+      note: z.string().max(500).optional(),
+    },
+    async (args) => {
+      try {
+        assertCatalog(deps.catalog);
+        const prepared = await prepareSetModelServiceUsersDraft({
+          catalog: deps.catalog,
+          target: deps.target,
+          kitFolder: deps.kitFolder,
+          apiCall: deps.apiCall,
+          runSql: deps.runSql,
+          spApiCall: deps.spApiCall ?? databricksRequest,
+          changeId: args.changeId,
+          add: args.add,
+          remove: args.remove,
+          users: args.users,
+          note: args.note,
+        });
+        const proposal = await deps.proposeDraft({
+          action: 'edit_inputs',
+          displayAction: 'set_model_service_users',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          params: {
+            changeId: prepared.changeId,
+            ...(args.add?.length ? { add: args.add } : {}),
+            ...(args.remove?.length ? { remove: args.remove } : {}),
+            ...(args.users ? { users: args.users } : {}),
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+        });
+        return toolOk(wrap, 'propose_draft_set_model_service_users', { proposal });
+      } catch (e) {
+        return toolErr(wrap, 'propose_draft_set_model_service_users', e);
+      }
+    },
+    { annotations: draftOnly }
+  );
+
+  const proposeDraftSetHarnessModels = tool(
+    'propose_draft_set_harness_models',
+    'Propose drafting a change set that updates a harness model_services list (and optional default_models) in coding-agent-config.json (requires human click-to-confirm; never runs cap-draft-change directly). ' +
+      'Hard refuses admin-only cap_assistant anywhere in modelServices or defaultModels, validates every service against installed granted org services, and enforces defaultModels subset.',
+    {
+      changeId: z.string().min(1).max(64),
+      agent: z.string().min(1).max(64),
+      modelServices: z.array(z.string().min(1).max(256)).min(1).max(50),
+      defaultModels: z.record(z.string().min(1).max(64), z.string().min(1).max(256)).optional(),
+      note: z.string().max(500).optional(),
+    },
+    async (args) => {
+      try {
+        assertCatalog(deps.catalog);
+        const prepared = await prepareSetHarnessModelsDraft({
+          catalog: deps.catalog,
+          target: deps.target,
+          kitFolder: deps.kitFolder,
+          apiCall: deps.apiCall,
+          runSql: deps.runSql,
+          changeId: args.changeId,
+          payload: {
+            agent: args.agent,
+            model_services: args.modelServices,
+            ...(args.defaultModels !== undefined ? { default_models: args.defaultModels } : {}),
+          },
+          note: args.note,
+        });
+        const proposal = await deps.proposeDraft({
+          action: 'set_harness_models',
+          displayAction: 'set_harness_models',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          params: {
+            changeId: prepared.changeId,
+            agent: prepared.payload.agent,
+            modelServices: prepared.payload.model_services,
+            ...(prepared.payload.default_models ? { defaultModels: prepared.payload.default_models } : {}),
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+        });
+        return toolOk(wrap, 'propose_draft_set_harness_models', { proposal });
+      } catch (e) {
+        return toolErr(wrap, 'propose_draft_set_harness_models', e);
+      }
+    },
+    { annotations: draftOnly }
+  );
+
+  const proposeDraftSetHarnesses = tool(
+    'propose_draft_set_harnesses',
+    'Propose drafting a change set that enables/disables coding-agent harnesses (CODING_AGENT_CLAUDE_CODE, CODING_AGENT_CODEX) and/or sets default_agent in coding-agent-config.json (requires human click-to-confirm; never runs cap-draft-change directly). Refuses disabling all agents or leaving default_agent disabled.',
+    {
+      changeId: z.string().min(1).max(64),
+      enableAgents: z.array(z.string().min(1).max(64)).max(10).optional(),
+      disableAgents: z.array(z.string().min(1).max(64)).max(10).optional(),
+      defaultAgent: z.string().min(1).max(64).optional(),
+      note: z.string().max(500).optional(),
+    },
+    async (args) => {
+      try {
+        assertCatalog(deps.catalog);
+        const prepared = await prepareSetHarnessesDraft({
+          catalog: deps.catalog,
+          target: deps.target,
+          kitFolder: deps.kitFolder,
+          apiCall: deps.apiCall,
+          runSql: deps.runSql,
+          changeId: args.changeId,
+          enableAgents: args.enableAgents,
+          disableAgents: args.disableAgents,
+          defaultAgent: args.defaultAgent,
+          note: args.note,
+        });
+        const proposal = await deps.proposeDraft({
+          action: 'edit_coding_agent_config',
+          displayAction: 'set_harnesses',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          params: {
+            changeId: prepared.changeId,
+            ...(args.enableAgents?.length ? { enableAgents: args.enableAgents } : {}),
+            ...(args.disableAgents?.length ? { disableAgents: args.disableAgents } : {}),
+            ...(args.defaultAgent ? { defaultAgent: args.defaultAgent } : {}),
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+        });
+        return toolOk(wrap, 'propose_draft_set_harnesses', { proposal });
+      } catch (e) {
+        return toolErr(wrap, 'propose_draft_set_harnesses', e);
+      }
+    },
+    { annotations: draftOnly }
+  );
+
+  const proposeDraftSetHarnessSettings = tool(
+    'propose_draft_set_harness_settings',
+    'Propose drafting a change set that sets or clears a per-harness setting (http_headers, smart_routing, tracing, or agent_native_settings) on an enabled harness in coding-agent-config.json (requires human click-to-confirm). Confirm card warns that the kit has not tested this setting (and for tracing, that a metastore admin workspace tracing configuration is required).',
+    {
+      changeId: z.string().min(1).max(64),
+      agent: z.string().min(1).max(64),
+      key: z.enum(['http_headers', 'smart_routing', 'tracing', 'agent_native_settings']),
+      clear: z.boolean().optional(),
+      value: z.record(z.string(), z.unknown()).optional(),
+      note: z.string().max(500).optional(),
+    },
+    async (args) => {
+      try {
+        assertCatalog(deps.catalog);
+        const prepared = await prepareSetHarnessSettingsDraft({
+          catalog: deps.catalog,
+          target: deps.target,
+          kitFolder: deps.kitFolder,
+          apiCall: deps.apiCall,
+          runSql: deps.runSql,
+          changeId: args.changeId,
+          agent: args.agent,
+          key: args.key,
+          clear: args.clear,
+          value: args.value,
+          note: args.note,
+        });
+        const proposal = await deps.proposeDraft({
+          action: 'edit_coding_agent_config',
+          displayAction: 'set_harness_settings',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          ...(prepared.warnings?.length ? { warnings: prepared.warnings } : {}),
+          params: {
+            changeId: prepared.changeId,
+            agent: args.agent,
+            key: args.key,
+            clear: Boolean(args.clear),
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+        });
+        return toolOk(wrap, 'propose_draft_set_harness_settings', { proposal });
+      } catch (e) {
+        return toolErr(wrap, 'propose_draft_set_harness_settings', e);
+      }
+    },
+    { annotations: draftOnly }
+  );
+
+  const proposeDraftAddMcpServer = tool(
+    'propose_draft_add_mcp_server',
+    'Propose drafting a change set that adds an MCP server (<catalog>.<schema>.<name>) to coding-agent-config.json (requires human click-to-confirm). Confirm card displays the dashed Codex requirements.toml form, all 3 MCP warnings, and the MDM rebuild caveat.',
+    {
+      changeId: z.string().min(1).max(64),
+      fqn: z.string().min(1).max(255),
+      note: z.string().max(500).optional(),
+    },
+    async (args) => {
+      try {
+        assertCatalog(deps.catalog);
+        const prepared = await prepareAddMcpServerDraft({
+          catalog: deps.catalog,
+          target: deps.target,
+          kitFolder: deps.kitFolder,
+          apiCall: deps.apiCall,
+          runSql: deps.runSql,
+          changeId: args.changeId,
+          fqn: args.fqn,
+          note: args.note,
+        });
+        const proposal = await deps.proposeDraft({
+          action: 'edit_coding_agent_config',
+          displayAction: 'add_mcp_server',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          ...(prepared.warnings?.length ? { warnings: prepared.warnings } : {}),
+          params: {
+            changeId: prepared.changeId,
+            fqn: args.fqn.trim(),
+            dashedName: args.fqn.trim().replace(/\./g, '-'),
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+        });
+        return toolOk(wrap, 'propose_draft_add_mcp_server', { proposal });
+      } catch (e) {
+        return toolErr(wrap, 'propose_draft_add_mcp_server', e);
+      }
+    },
+    { annotations: draftOnly }
+  );
+
+  const proposeDraftRemoveMcpServer = tool(
+    'propose_draft_remove_mcp_server',
+    'MCP kill: propose drafting a high-priority safety-control change set that removes an MCP server (<catalog>.<schema>.<name>) from every developer coding agent in coding-agent-config.json (requires human click-to-confirm on RED safety card).',
+    {
+      changeId: z.string().min(1).max(64),
+      fqn: z.string().min(1).max(255),
+      note: z.string().max(500).optional(),
+    },
+    async (args) => {
+      try {
+        assertCatalog(deps.catalog);
+        const prepared = await prepareRemoveMcpServerDraft({
+          catalog: deps.catalog,
+          target: deps.target,
+          kitFolder: deps.kitFolder,
+          apiCall: deps.apiCall,
+          runSql: deps.runSql,
+          changeId: args.changeId,
+          fqn: args.fqn,
+          note: args.note,
+        });
+        const proposal = await deps.proposeDraft({
+          action: 'edit_coding_agent_config',
+          displayAction: 'remove_mcp_server',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          isSafetyControl: prepared.isSafetyControl ?? true,
+          ...(prepared.warnings?.length ? { warnings: prepared.warnings } : {}),
+          params: {
+            changeId: prepared.changeId,
+            fqn: args.fqn.trim(),
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+        });
+        return toolOk(wrap, 'propose_draft_remove_mcp_server', { proposal });
+      } catch (e) {
+        return toolErr(wrap, 'propose_draft_remove_mcp_server', e);
+      }
+    },
+    { annotations: draftOnly }
+  );
+
+  const proposeDraftSetSkillsConfig = tool(
+    'propose_draft_set_skills_config',
+    'Propose drafting a change set that enables or disables skills (<catalog>.<schema>.<name>-v<N>) in coding-agent-config.json skills.names (requires human click-to-confirm).',
+    {
+      changeId: z.string().min(1).max(64),
+      add: z.array(z.string().min(1).max(256)).max(50).optional(),
+      remove: z.array(z.string().min(1).max(256)).max(50).optional(),
+      names: z.array(z.string().min(1).max(256)).max(50).optional(),
+      note: z.string().max(500).optional(),
+    },
+    async (args) => {
+      try {
+        assertCatalog(deps.catalog);
+        const prepared = await prepareSetSkillsConfigDraft({
+          catalog: deps.catalog,
+          target: deps.target,
+          kitFolder: deps.kitFolder,
+          apiCall: deps.apiCall,
+          runSql: deps.runSql,
+          changeId: args.changeId,
+          add: args.add,
+          remove: args.remove,
+          names: args.names,
+          note: args.note,
+        });
+        const proposal = await deps.proposeDraft({
+          action: 'edit_coding_agent_config',
+          displayAction: 'set_skills_config',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          params: {
+            changeId: prepared.changeId,
+            ...(args.add?.length ? { add: args.add } : {}),
+            ...(args.remove?.length ? { remove: args.remove } : {}),
+            ...(args.names ? { names: args.names } : {}),
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+        });
+        return toolOk(wrap, 'propose_draft_set_skills_config', { proposal });
+      } catch (e) {
+        return toolErr(wrap, 'propose_draft_set_skills_config', e);
+      }
+    },
+    { annotations: draftOnly }
+  );
+
+  const proposeDraftSetSmartDefaults = tool(
+    'propose_draft_set_smart_defaults',
+    'Propose drafting a change set that sets or clears smart_defaults (budget_id + spending_percentage tiers) in coding-agent-config.json (requires human click-to-confirm). Notes that creating the budget itself requires a Databricks Account Admin.',
+    {
+      changeId: z.string().min(1).max(64),
+      clear: z.boolean().optional(),
+      budgetId: z.string().min(1).max(256).optional(),
+      tiers: z
+        .array(
+          z.object({
+            spending_percentage: z.number(),
+            recommended_agent: z.string().min(1).max(64),
+            recommended_model: z.string().min(1).max(256),
+          })
+        )
+        .max(20)
+        .optional(),
+      note: z.string().max(500).optional(),
+    },
+    async (args) => {
+      try {
+        assertCatalog(deps.catalog);
+        const prepared = await prepareSetSmartDefaultsDraft({
+          catalog: deps.catalog,
+          target: deps.target,
+          kitFolder: deps.kitFolder,
+          apiCall: deps.apiCall,
+          runSql: deps.runSql,
+          changeId: args.changeId,
+          clear: args.clear,
+          budgetId: args.budgetId,
+          tiers: args.tiers,
+          note: args.note,
+        });
+        const proposal = await deps.proposeDraft({
+          action: 'edit_coding_agent_config',
+          displayAction: 'set_smart_defaults',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          ...(prepared.warnings?.length ? { warnings: prepared.warnings } : {}),
+          params: {
+            changeId: prepared.changeId,
+            clear: Boolean(args.clear),
+            ...(args.budgetId ? { budgetId: args.budgetId } : {}),
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+        });
+        return toolOk(wrap, 'propose_draft_set_smart_defaults', { proposal });
+      } catch (e) {
+        return toolErr(wrap, 'propose_draft_set_smart_defaults', e);
+      }
+    },
+    { annotations: draftOnly }
+  );
+
+  const proposeDraftOfferSystemAiModel = tool(
+    'propose_draft_offer_system_ai_model',
+    'High-risk explicit action: propose drafting a change set that offers a system.ai.<model> directly in an enabled harness model_services list without an org service wrapper (default is NO). ' +
+      'Warn the admin about all 4 verbatim risks first ("The kill switch can\'t stop it.", "It has no kit rate limit.", "Every account user with system.ai access can call it anyway.", "The kit hasn\'t tested a direct entry in a client list.") and ask before calling with acknowledged_risks: true. ' +
+      'Renders a RED high-risk confirmation card requiring the human operator to check an explicit acknowledgement checkbox before confirming.',
+    {
+      changeId: z.string().min(1).max(64),
+      agent: z.string().min(1).max(64),
+      model: z.string().min(1).max(160),
+      acknowledged_risks: z.boolean(),
+      note: z.string().max(500).optional(),
+    },
+    async (args) => {
+      try {
+        assertCatalog(deps.catalog);
+        const rawArgs = args as Record<string, unknown>;
+        const ack = rawArgs.acknowledged_risks !== undefined ? rawArgs.acknowledged_risks : rawArgs.acknowledgedRisks;
+        if (ack !== true) {
+          throw new Error(
+            'offer_system_ai_model requires acknowledged_risks === true (strict boolean true; default is no). Warn the admin about all 4 system.ai risks first and obtain explicit confirmation.'
+          );
+        }
+        const prepared = await prepareOfferSystemAiModelDraft({
+          catalog: deps.catalog,
+          target: deps.target,
+          kitFolder: deps.kitFolder,
+          apiCall: deps.apiCall,
+          runSql: deps.runSql,
+          changeId: args.changeId,
+          agent: args.agent,
+          model: args.model,
+          acknowledged_risks: ack,
+          note: args.note,
+        });
+        const proposal = await deps.proposeDraft({
+          action: 'offer_system_ai_model',
+          displayAction: 'offer_system_ai_model',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          isSafetyControl: true,
+          requiresRiskAcknowledgement: true,
+          warnings: prepared.warnings,
+          params: {
+            changeId: prepared.changeId,
+            agent: prepared.payload.agent,
+            model: prepared.payload.model,
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+        });
+        return toolOk(wrap, 'propose_draft_offer_system_ai_model', { proposal });
+      } catch (e) {
+        return toolErr(wrap, 'propose_draft_offer_system_ai_model', e);
+      }
+    },
+    { annotations: draftOnly }
+  );
+
+  const proposeDraftAddModelService = tool(
+    'propose_draft_add_model_service',
+    'Propose drafting a change set that adds a new pay-per-token system.ai.* org model service via bundles/core/resources/model_services_<env>.yml (never dev, never overrides base services or cap_assistant) and optionally adds it to terraform.extra_model_services, terraform.pilot_model_service_users, model_labels, and Claude/Codex model_services (config listing defaults to false). ' +
+      'When fallbackModel is specified, you must verify parameter compatibility (adaptive thinking included) and pass acknowledgedFallbackCompatibility: true; the human operator must also check the acknowledgement checkbox on the confirmation card.',
+    {
+      changeId: z.string().min(1).max(64),
+      serviceName: z.string().min(2).max(63),
+      primaryModel: z.string().min(1).max(128),
+      fallbackModel: z.string().max(128).optional(),
+      acknowledgedFallbackCompatibility: z.boolean().optional(),
+      comment: z.string().max(500).optional(),
+      addToExtraModelServices: z.boolean().optional(),
+      addToClaudeModels: z.boolean().optional(),
+      addToCodexModels: z.boolean().optional(),
+      modelLabel: z.string().max(128).optional(),
+      pilotPrincipals: z.array(z.string().min(1).max(256)).max(100).optional(),
+      note: z.string().max(500).optional(),
+    },
+    async (args) => {
+      try {
+        assertCatalog(deps.catalog);
+        const prepared = await prepareAddModelServiceDraft({
+          catalog: deps.catalog,
+          target: deps.target,
+          kitFolder: deps.kitFolder,
+          apiCall: deps.apiCall,
+          runSql: deps.runSql,
+          changeId: args.changeId,
+          payload: {
+            service_name: args.serviceName,
+            primary_model: args.primaryModel,
+            ...(args.fallbackModel !== undefined ? { fallback_model: args.fallbackModel } : {}),
+            ...(args.acknowledgedFallbackCompatibility !== undefined
+              ? { acknowledged_fallback_compatibility: args.acknowledgedFallbackCompatibility }
+              : {}),
+            ...(args.comment !== undefined ? { comment: args.comment } : {}),
+            ...(args.addToExtraModelServices !== undefined
+              ? { add_to_extra_model_services: args.addToExtraModelServices }
+              : {}),
+            ...(args.addToClaudeModels !== undefined ? { add_to_claude_models: args.addToClaudeModels } : {}),
+            ...(args.addToCodexModels !== undefined ? { add_to_codex_models: args.addToCodexModels } : {}),
+            ...(args.modelLabel !== undefined ? { model_label: args.modelLabel } : {}),
+            ...(args.pilotPrincipals !== undefined ? { pilot_principals: args.pilotPrincipals } : {}),
+          },
+          note: args.note,
+        });
+        const requiresFallbackCompatibilityAck = Boolean(prepared.payload.fallback_model);
+        const proposal = await deps.proposeDraft({
+          action: 'add_model_service',
+          displayAction: 'add_model_service',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          params: {
+            changeId: prepared.changeId,
+            serviceName: prepared.payload.service_name,
+            primaryModel: prepared.payload.primary_model,
+            ...(prepared.payload.fallback_model ? { fallbackModel: prepared.payload.fallback_model } : {}),
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+          warnings: prepared.warnings,
+          ...(requiresFallbackCompatibilityAck ? { requiresFallbackCompatibilityAck: true } : {}),
+        });
+        return toolOk(wrap, 'propose_draft_add_model_service', {
+          proposal: {
+            ...proposal,
+            warnings: prepared.warnings,
+            ...(requiresFallbackCompatibilityAck ? { requiresFallbackCompatibilityAck: true } : {}),
+          },
+          warnings: prepared.warnings,
+        });
+      } catch (e) {
+        return toolErr(wrap, 'propose_draft_add_model_service', e);
+      }
+    },
+    { annotations: draftOnly }
+  );
+
+  const proposeDraftRollbackPart = tool(
+    'propose_draft_rollback_part',
+    'Propose drafting a per-part rollback change set restoring a single part (model_service, mcp_servers, skills, coding_agent_config, client_pins, or kill_switch) from an approved historical tree_inputs digest in cap_obs.change_approvals_v1 + immutable cap_ops/inputs/<env>/<digest>/ (requires human click-to-confirm).',
+    {
+      changeId: z.string().min(1).max(64),
+      targetDigest: z.string().regex(/^[0-9a-f]{64}$/),
+      partKind: z.enum(['model_service', 'mcp_servers', 'skills', 'coding_agent_config', 'client_pins', 'kill_switch']),
+      partName: z.string().max(64).optional(),
+      note: z.string().max(500).optional(),
+    },
+    async (args) => {
+      try {
+        assertCatalog(deps.catalog);
+        const prepared = await prepareRollbackPartDraft({
+          catalog: deps.catalog,
+          target: deps.target,
+          kitFolder: deps.kitFolder,
+          apiCall: deps.apiCall,
+          runSql: deps.runSql,
+          changeId: args.changeId,
+          payload: {
+            target_digest: args.targetDigest,
+            part_kind: args.partKind,
+            ...(args.partName !== undefined ? { part_name: args.partName } : {}),
+          },
+          note: args.note,
+        });
+        const proposal = await deps.proposeDraft({
+          action: 'rollback_part',
+          displayAction: 'rollback_part',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          params: {
+            changeId: prepared.changeId,
+            targetDigest: prepared.payload.target_digest,
+            partKind: prepared.payload.part_kind,
+            ...(prepared.payload.part_name ? { partName: prepared.payload.part_name } : {}),
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+          warnings: prepared.warnings,
+          hasInvisibleUnicode: prepared.hasInvisibleUnicode,
+        });
+        return toolOk(wrap, 'propose_draft_rollback_part', {
+          proposal: {
+            ...proposal,
+            warnings: prepared.warnings,
+            hasInvisibleUnicode: prepared.hasInvisibleUnicode,
+          },
+          warnings: prepared.warnings,
+          hasInvisibleUnicode: prepared.hasInvisibleUnicode,
+        });
+      } catch (e) {
+        return toolErr(wrap, 'propose_draft_rollback_part', e);
+      }
+    },
+    { annotations: draftOnly }
+  );
+
+  // Unused SHA256_RE check kept referenced if needed for future change validation
+  void SHA256_RE;
+
+  const readEvalPrices = tool(
+    'read_eval_prices',
+    'Read installed Harbor eval model prices (evals/harbor/envs/<env>/prices.yaml) via OBO. ' +
+      'Returns per-model USD per 1M tokens (input, cache_read, output, kind, source), installed models missing from prices.yaml, ' +
+      'and explicit policy note: unpriced = unknown, never $0.',
+    {},
+    async () => {
+      try {
+        assertCatalog(deps.catalog);
+        const priceResult = await loadPricesAsUser({
+          catalog: deps.catalog,
+          target: deps.target,
+          kitFolder: deps.kitFolder,
+          runSql: deps.runSql,
+          exportWorkspace: (path) => deps.apiCall('GET', '/api/2.0/workspace/export', { path, format: 'SOURCE' }),
+        });
+
+        let missingInstalledModels: string[] = [];
+        try {
+          const listRaw = await deps.apiCall('GET', '/api/2.1/unity-catalog/model-services', { max_results: '1000' });
+          const installedServices = kitServiceNames(listRaw, deps.catalog);
+          const pricedKeys = new Set(Object.keys(priceResult.prices));
+          missingInstalledModels = installedServices.filter((svc) => {
+            const shortName = svc.split('.').pop() ?? svc;
+            return !pricedKeys.has(svc) && !pricedKeys.has(shortName);
+          });
+        } catch {
+          // Best-effort enrichment only; fresh install or limited caller still gets prices.yaml cleanly.
+        }
+
+        const entries = Object.entries(priceResult.prices)
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([model, p]) => ({
+            model,
+            input_per_1m_usd: p.input,
+            cache_read_per_1m_usd: p.cache_read,
+            output_per_1m_usd: p.output,
+            kind: p.kind ?? null,
+            source: p.source ?? null,
+          }));
+
+        return toolOk(wrap, 'read_eval_prices', {
+          pricesPath: `evals/harbor/envs/${deps.target}/prices.yaml`,
+          installedDigest: priceResult.installInputsDigest,
+          baseRelease: priceResult.installBaseRelease,
+          entries,
+          missingInstalledModels,
+          policyNote: 'unpriced = unknown, never $0',
+          note:
+            priceResult.note ??
+            (entries.length === 0 ? 'No prices configured in prices.yaml yet (unpriced = unknown, never $0).' : null),
+          warning: priceResult.warning,
+        });
+      } catch (e) {
+        return toolErr(wrap, 'read_eval_prices', e);
+      }
+    },
+    { annotations: readOnly }
+  );
+
+  const listEvalSuites = tool(
+    'list_eval_suites',
+    'List repo-shipped eval suites (evals/harbor/suites/*.yaml) and environment own-work suites/profiles ' +
+      '(evals/harbor/envs/<env>/suites/<name>.yaml, <name>.profile.yaml) via OBO.',
+    {},
+    async () => {
+      try {
+        assertCatalog(deps.catalog);
+        const recRes = await readInstallRecord(deps.apiCall, deps.kitFolder, deps.catalog);
+        if (!recRes.ok) {
+          return toolErr(wrap, 'list_eval_suites', new Error(recRes.error));
+        }
+        const baseRelease = recRes.record && SHA256_RE.test(recRes.record.release) ? recRes.record.release : null;
+        const rawDigest = recRes.record?.inputsDigest;
+        const installedDigest = rawDigest && SHA256_RE.test(rawDigest) ? rawDigest : null;
+
+        const repoSuites = [
+          {
+            name: 'calibrated',
+            suitePath: 'suites/calibrated.yaml',
+            profilePath: 'suites/calibrated.profile.yaml',
+            description: 'Calibrated 10-task Terminal-Bench 2.0 default suite with work-type weights and 3 anchors.',
+          },
+          {
+            name: 'smoke',
+            suitePath: 'suites/smoke.yaml',
+            profilePath: null,
+            description: 'Single-task health-check suite (tasks/cap-fix-median) run with oracle.',
+          },
+        ];
+
+        const ownWorkSuites: Array<{
+          name: string;
+          suitePath: string | null;
+          profilePath: string | null;
+          suiteYaml: string | null;
+          profileYaml: string | null;
+        }> = [];
+
+        if (installedDigest) {
+          const suitesGlob = `/Volumes/${deps.catalog}/cap_ops/inputs/${deps.target}/${installedDigest}/evals/harbor/envs/${deps.target}/suites/*.yaml`;
+          try {
+            const rows = await deps.runSql(
+              `SELECT _metadata.file_path, value FROM read_files('${suitesGlob}', format => 'text', wholeText => true)`
+            );
+            const byName = new Map<
+              string,
+              {
+                suitePath: string | null;
+                profilePath: string | null;
+                suiteYaml: string | null;
+                profileYaml: string | null;
+              }
+            >();
+            for (const row of rows) {
+              const filePath = row[0] ?? '';
+              const content = row[1] ?? '';
+              const base = filePath.split('/').pop() ?? '';
+              if (base.endsWith('.profile.yaml')) {
+                const name = base.slice(0, -'.profile.yaml'.length);
+                if (!SUITE_NAME_RE.test(name)) continue;
+                const entry = byName.get(name) ?? {
+                  suitePath: null,
+                  profilePath: null,
+                  suiteYaml: null,
+                  profileYaml: null,
+                };
+                entry.profilePath = `envs/${deps.target}/suites/${base}`;
+                entry.profileYaml = content;
+                byName.set(name, entry);
+              } else if (base.endsWith('.yaml')) {
+                const name = base.slice(0, -'.yaml'.length);
+                if (!SUITE_NAME_RE.test(name)) continue;
+                const entry = byName.get(name) ?? {
+                  suitePath: null,
+                  profilePath: null,
+                  suiteYaml: null,
+                  profileYaml: null,
+                };
+                entry.suitePath = `envs/${deps.target}/suites/${base}`;
+                entry.suiteYaml = content;
+                byName.set(name, entry);
+              }
+            }
+            for (const [name, entry] of [...byName.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+              ownWorkSuites.push({ name, ...entry });
+            }
+          } catch (e) {
+            if (classifyDatabricksError(e) !== 'not_found') {
+              throw e;
+            }
+          }
+        }
+
+        return toolOk(wrap, 'list_eval_suites', {
+          baseRelease,
+          installedDigest,
+          repoSuites,
+          ownWorkSuites,
+          note: ownWorkSuites.length === 0 ? 'No own-work eval suites configured yet for this environment.' : null,
+        });
+      } catch (e) {
+        return toolErr(wrap, 'list_eval_suites', e);
+      }
+    },
+    { annotations: readOnly }
+  );
+
+  const proposeDraftEditPrices = tool(
+    'propose_draft_edit_prices',
+    'Propose drafting a change set that updates evals/harbor/envs/<env>/prices.yaml via typed set_price / remove_price operations ' +
+      '(requires human click-to-confirm; never runs cap-draft-change directly). Unpriced models remain unknown, never $0.',
+    {
+      changeId: z.string().min(1).max(64),
+      ops: z
+        .array(
+          z.union([
+            z.object({
+              op: z.literal('set_price'),
+              model: z.string().min(1).max(160),
+              input_per_1m_usd: z.number().positive(),
+              output_per_1m_usd: z.number().positive(),
+              cache_read_per_1m_usd: z.number().nonnegative().optional(),
+              kind: z.enum(['list', 'fitted']),
+              source: z.string().min(1).max(512),
+            }),
+            z.object({
+              op: z.literal('remove_price'),
+              model: z.string().min(1).max(160),
+            }),
+          ])
+        )
+        .min(1)
+        .max(50),
+      note: z.string().max(500).optional(),
+    },
+    async (args) => {
+      try {
+        assertCatalog(deps.catalog);
+        const prepared = await prepareEditPricesDraft({
+          catalog: deps.catalog,
+          target: deps.target,
+          kitFolder: deps.kitFolder,
+          apiCall: deps.apiCall,
+          runSql: deps.runSql,
+          changeId: args.changeId,
+          ops: args.ops,
+          note: args.note,
+        });
+        const proposal = await deps.proposeDraft({
+          action: 'edit_prices',
+          displayAction: 'edit_prices',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          params: {
+            changeId: prepared.changeId,
+            opsCount: prepared.ops.length,
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+        });
+        return toolOk(wrap, 'propose_draft_edit_prices', { proposal });
+      } catch (e) {
+        return toolErr(wrap, 'propose_draft_edit_prices', e);
+      }
+    },
+    { annotations: draftOnly }
+  );
+
+  const proposeDraftEditEvalSuite = tool(
+    'propose_draft_edit_eval_suite',
+    'Propose drafting a change set that creates or updates an own-work eval suite (evals/harbor/envs/<env>/suites/<name>.yaml) ' +
+      'and/or its gate profile (<name>.profile.yaml). Raising or removing profile.margin or setting profile.kind to regression ' +
+      'weakens the quality gate and is flagged in red; lowering margin tightens the gate. ' +
+      'Requires human click-to-confirm; never touches repo suites or accepted.yaml.',
+    {
+      changeId: z.string().min(1).max(64),
+      suiteName: z.string().min(1).max(64),
+      suite: z
+        .object({
+          tasks: z
+            .array(
+              z.union([z.object({ path: z.string().min(1).max(256) }), z.object({ name: z.string().min(1).max(256) })])
+            )
+            .max(200)
+            .optional(),
+          datasets: z
+            .array(
+              z.object({
+                name: z.string().min(1).max(256),
+                version: z.string().min(1).max(64).optional(),
+                task_names: z.array(z.string().min(1).max(256)).min(1).optional(),
+              })
+            )
+            .max(50)
+            .optional(),
+          environment: z.object({ force_build: z.boolean() }).optional(),
+        })
+        .optional(),
+      profile: z
+        .object({
+          work_types: z
+            .record(
+              z.string().min(1).max(128),
+              z.object({
+                weight: z.number().positive().optional(),
+                tasks: z.array(z.string().min(1).max(256)),
+              })
+            )
+            .optional(),
+          anchors: z.array(z.string().min(1).max(256)).optional(),
+          canaries: z.array(z.string().min(1).max(256)).optional(),
+          max_context_increase: z.number().nonnegative().optional(),
+          max_initial_context_increase: z.number().nonnegative().optional(),
+          margin: z.number().min(0.001).lt(1).optional(),
+          kind: z.enum(['capability', 'regression']).optional(),
+        })
+        .optional(),
+      note: z.string().max(500).optional(),
+    },
+    async (args) => {
+      try {
+        assertCatalog(deps.catalog);
+        const prepared = await prepareEditEvalSuiteDraft({
+          catalog: deps.catalog,
+          target: deps.target,
+          kitFolder: deps.kitFolder,
+          apiCall: deps.apiCall,
+          runSql: deps.runSql,
+          changeId: args.changeId,
+          payload: {
+            suite_name: args.suiteName,
+            ...(args.suite !== undefined ? { suite: args.suite } : {}),
+            ...(args.profile !== undefined ? { profile: args.profile } : {}),
+          },
+          note: args.note,
+        });
+        const proposal = await deps.proposeDraft({
+          action: 'edit_eval_suite',
+          displayAction: 'edit_eval_suite',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          params: {
+            changeId: prepared.changeId,
+            suiteName: prepared.payload.suite_name,
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+          ...(prepared.gateWeakeningWarnings.length > 0
+            ? { gateWeakeningWarnings: prepared.gateWeakeningWarnings }
+            : {}),
+        });
+        return toolOk(wrap, 'propose_draft_edit_eval_suite', { proposal });
+      } catch (e) {
+        return toolErr(wrap, 'propose_draft_edit_eval_suite', e);
+      }
+    },
+    { annotations: draftOnly }
+  );
+
+  const stagedSkillStore = deps.stagedSkillStore ?? new StagedSkillStore();
+
+  const readCallerUserObo = async (): Promise<string> => {
+    const rows = await deps.runSql('SELECT current_user()');
+    const me = String(rows[0]?.[0] ?? '').trim();
+    if (!me) {
+      throw new Error("Signed-in user identity couldn't be read via OBO SQL");
+    }
+    return me;
+  };
+
+  const readStagedSkill = tool(
+    'read_staged_skill',
+    'Read-only inspection of skill folders or .zip archives staged by the signed-in admin on the Command Center Skills card. ' +
+      'When stagingId is omitted, lists the caller-bound staged skill bundles; when stagingId is provided, returns the verbatim SKILL.md, companion files, byte sizes, SHA-256 manifest, suggested next version, and diff against the latest existing version.',
+    {
+      stagingId: z.string().min(1).max(64).optional(),
+    },
+    async (args) => {
+      try {
+        assertCatalog(deps.catalog);
+        const callerUser = await readCallerUserObo();
+        if (!args.stagingId) {
+          return toolOk(wrap, 'read_staged_skill', {
+            staged: stagedSkillStore.listForUser(callerUser),
+          });
+        }
+        const lookup = stagedSkillStore.getForUser(args.stagingId, callerUser);
+        if (!lookup.ok) {
+          throw new Error(lookup.error);
+        }
+        return toolOk(wrap, 'read_staged_skill', {
+          staged: toStagedSkillSummary(lookup.record),
+          files: lookup.record.files,
+          previousVersionDiff: lookup.record.previousVersionDiff,
+        });
+      } catch (e) {
+        return toolErr(wrap, 'read_staged_skill', e);
+      }
+    },
+    { annotations: readOnly }
+  );
+
+  const proposeDraftSkillVersion = tool(
+    'propose_draft_skill_version',
+    'Propose drafting a new immutable skill version overlay (skills/<name>/v<N>/<name>/...) strictly from an OBO-staged upload (stagingId from the Skills upload card / read_staged_skill; never accepts LLM-authored markdown). ' +
+      'Optionally registers <catalog>.<skillsSchema>.<name>-v<N> in coding-agent-config.json skills.names. ' +
+      'Requires human click-to-confirm; this does NOT publish the skill to Unity Catalog (publishing is a separate terminal step).',
+    {
+      changeId: z.string().min(1).max(64),
+      stagingId: z.string().min(1).max(64),
+      version: z.number().int().min(1).max(999).optional(),
+      registerInConfig: z.boolean().optional(),
+      skillsSchema: z.enum(['cap_skills_stable', 'cap_skills_beta']).optional(),
+      note: z.string().max(500).optional(),
+    },
+    async (args) => {
+      try {
+        assertCatalog(deps.catalog);
+        const callerUser = await readCallerUserObo();
+        const prepared = await prepareStagedSkillVersionDraft({
+          catalog: deps.catalog,
+          target: deps.target,
+          kitFolder: deps.kitFolder,
+          apiCall: deps.apiCall,
+          runSql: deps.runSql,
+          stagedSkillStore,
+          callerUserId: callerUser,
+          changeId: args.changeId,
+          stagingId: args.stagingId,
+          version: args.version,
+          registerInConfig: args.registerInConfig,
+          skillsSchema: args.skillsSchema,
+          releasePaths: deps.releasePaths,
+          note: args.note,
+        });
+        const p = prepared.payload as Extract<DraftSkillVersionPayload, { mode: 'stage_version' }>;
+        const proposal = await deps.proposeDraft({
+          action: 'draft_skill_version',
+          displayAction: 'draft_skill_version',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          params: {
+            changeId: prepared.changeId,
+            stagingId: p.staging_id,
+            skillName: p.skill_name,
+            version: p.version,
+            targetPath: prepared.targetPath,
+            totalOverlayBytes: prepared.totalOverlayBytes,
+            registerInConfig: p.register_in_config,
+            skillsSchema: p.skills_schema,
+            skillFqn: prepared.skillFqn,
+            skillsConfigChanged: prepared.skillsConfigChanged,
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          overlayFiles: prepared.overlayFiles,
+          previousVersionDiff: prepared.previousVersionDiff,
+          publishNotice: prepared.publishNotice,
+          publishCommands: prepared.publishCommands,
+          caveats: prepared.caveats,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+        });
+        return toolOk(wrap, 'propose_draft_skill_version', {
+          proposal,
+          publishNotice: prepared.publishNotice,
+          publishCommands: prepared.publishCommands,
+          caveats: prepared.caveats,
+        });
+      } catch (e) {
+        return toolErr(wrap, 'propose_draft_skill_version', e);
+      }
+    },
+    { annotations: draftOnly }
+  );
+
+  const proposeDraftSetSkills = tool(
+    'propose_draft_set_skills',
+    'Propose drafting a change set that updates coding-agent-config.json skills.names (validates <catalog>.<cap_skills_stable|cap_skills_beta>.<name>-v<1..999> format; requires human click-to-confirm).',
+    {
+      changeId: z.string().min(1).max(64),
+      names: z.array(z.string().min(1).max(256)).max(50),
+      note: z.string().max(500).optional(),
+    },
+    async (args) => {
+      try {
+        assertCatalog(deps.catalog);
+        const prepared = await prepareSetEnabledSkillsDraft({
+          catalog: deps.catalog,
+          target: deps.target,
+          kitFolder: deps.kitFolder,
+          apiCall: deps.apiCall,
+          runSql: deps.runSql,
+          changeId: args.changeId,
+          names: args.names,
+          note: args.note,
+        });
+        const p = prepared.payload as Extract<DraftSkillVersionPayload, { mode: 'set_enabled_skills' }>;
+        const proposal = await deps.proposeDraft({
+          action: 'draft_skill_version',
+          displayAction: 'set_enabled_skills',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          params: {
+            changeId: prepared.changeId,
+            names: p.names,
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          caveats: prepared.caveats,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+        });
+        return toolOk(wrap, 'propose_draft_set_skills', {
+          proposal,
+          publishNotice: SKILL_UC_PUBLISH_NOTICE,
+          caveats: prepared.caveats,
+        });
+      } catch (e) {
+        return toolErr(wrap, 'propose_draft_set_skills', e);
+      }
+    },
+    { annotations: draftOnly }
+  );
+
   // Unused SHA256_RE check kept referenced if needed for future change validation
   void SHA256_RE;
 
   return [
     getInstallStatus,
+    getReleaseStatus,
+    getAdminRecipeGuide,
     listChangeSets,
     getChangeSet,
     listEvalRuns,
@@ -929,8 +2678,31 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
     getModelsAndAccess,
     getGatewayHealth,
     listSessionsSummary,
+    checkViewerReadinessTool,
+    listMcpServices,
+    readEvalPrices,
+    listEvalSuites,
+    readStagedSkill,
     proposeDraftAdopt,
     proposeDraftPromoteBaseline,
+    proposeDraftEditInputs,
+    proposeDraftKillModelService,
+    proposeDraftRestoreModelService,
+    proposeDraftSetModelServiceUsers,
+    proposeDraftSetHarnessModels,
+    proposeDraftOfferSystemAiModel,
+    proposeDraftSetHarnesses,
+    proposeDraftSetHarnessSettings,
+    proposeDraftAddMcpServer,
+    proposeDraftRemoveMcpServer,
+    proposeDraftSetSkillsConfig,
+    proposeDraftSetSmartDefaults,
+    proposeDraftEditPrices,
+    proposeDraftEditEvalSuite,
+    proposeDraftSkillVersion,
+    proposeDraftSetSkills,
+    proposeDraftAddModelService,
+    proposeDraftRollbackPart,
   ];
 }
 

@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from pathlib import Path
 from typing import Mapping
 
@@ -36,6 +37,73 @@ def _has_gnu_coreutils() -> bool:
     return stat_out.returncode == 0 and "GNU" in stat_out.stdout and sha_out.returncode == 0
 
 
+def _load_task_metrics(task_dir: Path) -> tuple[dict[str, dict] | None, str | None]:
+    """Load and validate optional tests/metrics.json against tests/expected_tests.json."""
+    metrics_path = task_dir / "tests" / "metrics.json"
+    if not metrics_path.exists() and not metrics_path.is_symlink():
+        return None, None
+    expected_path = task_dir / "tests" / "expected_tests.json"
+    try:
+        expected_data = json.loads(expected_path.read_text(encoding="utf-8"))
+        expected_tests = expected_data.get("tests") if isinstance(expected_data, dict) else None
+    except (OSError, ValueError) as exc:
+        return None, f"metrics.json present but expected_tests.json is unreadable: {exc}"
+    if not isinstance(expected_tests, list) or not expected_tests:
+        return None, "metrics.json present but expected_tests.json has no test IDs"
+
+    parents = Path(__file__).resolve().parents
+    bm_path = parents[3] / "cap_harbor" / "benchmark_metrics.py" if len(parents) > 3 else None
+    if bm_path and bm_path.is_file():
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("_cap_benchmark_metrics", bm_path)
+        if spec and spec.loader:
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            try:
+                return mod.validate_metrics_file(metrics_path, expected_tests), None
+            except ValueError as exc:
+                return None, f"invalid tests/metrics.json: {exc}"
+
+    if metrics_path.is_symlink() or not metrics_path.is_file():
+        return None, "tests/metrics.json must be a regular file"
+    try:
+        doc = json.loads(metrics_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return None, f"invalid tests/metrics.json: {exc}"
+    if not isinstance(doc, dict) or not (1 <= len(doc) <= 10):
+        return None, "tests/metrics.json must be a JSON object with 1..10 metrics"
+    expected_set = set(expected_tests)
+    name_re = re.compile(r"^[a-z0-9][a-z0-9_]{0,63}$")
+    forbidden_cats = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
+    for name, entry in doc.items():
+        if not isinstance(name, str) or not name_re.fullmatch(name):
+            return None, f"invalid metric name {name!r}"
+        if not isinstance(entry, dict) or set(entry.keys()) != {"description", "tests"}:
+            return None, f"metric {name!r} must have exact keys 'description' and 'tests'"
+        desc = entry.get("description")
+        if (
+            not isinstance(desc, str)
+            or any(unicodedata.category(ch) in forbidden_cats for ch in desc)
+            or not desc.strip()
+            or len(desc.strip()) > 200
+        ):
+            return None, f"metric {name!r} has invalid description"
+        tests = entry.get("tests")
+        if (
+            not isinstance(tests, list)
+            or not tests
+            or any(
+                not isinstance(t, str) or not t.strip() or any(unicodedata.category(ch) in forbidden_cats for ch in t)
+                for t in tests
+            )
+            or len(set(tests)) != len(tests)
+            or any(t not in expected_set for t in tests)
+        ):
+            return None, f"metric {name!r} has invalid or unknown tests"
+    return doc, None
+
+
 def evaluate_three_point(
     good: Mapping[str, object] | None,
     nop: Mapping[str, object] | None,
@@ -43,6 +111,7 @@ def evaluate_three_point(
     *,
     require_weak: bool = False,
     script_errors: Mapping[str, str] | None = None,
+    metrics: Mapping[str, Mapping[str, object]] | None = None,
 ) -> tuple[bool, list[str]]:
     """Evaluate the 3-point proof outcomes. Returns (passed, list_of_errors)."""
     errors: list[str] = []
@@ -101,6 +170,21 @@ def evaluate_three_point(
         errors.append("nop: verifier produced no finite integrity score (expected integrity == 1)")
     elif nop_integrity < 1.0:
         errors.append(f"nop: integrity is {nop_integrity:g}, expected 1 (unmodified base workspace tripped integrity before tests ran)")
+
+    if metrics:
+        for m_name in metrics:
+            m_key = f"metric.{m_name}"
+            if "good" not in script_errors:
+                g_val = _num(good, m_key)
+                if g_val is None or g_val != 1.0:
+                    errors.append(f"good: {m_key} is {g_val!r}, expected 1.0")
+            n_val = _num(nop, m_key)
+            if n_val is None or not (0.0 <= n_val <= 1.0):
+                errors.append(f"nop: {m_key} is {n_val!r}, expected finite score in [0.0, 1.0]")
+            if weak is not None and "weak" not in script_errors:
+                w_val = _num(weak, m_key)
+                if w_val is None or not (0.0 <= w_val <= 1.0):
+                    errors.append(f"weak: {m_key} is {w_val!r}, expected finite score in [0.0, 1.0]")
 
     return not errors, errors
 
@@ -182,6 +266,7 @@ def _run_case(
         "CAP_HIDDEN": str(task_dir / "tests" / "hidden"),
         "CAP_LOGS": str(logs),
         "CAP_EXPECTED": str(task_dir / "tests" / "expected_tests.json"),
+        "CAP_METRICS": str(task_dir / "tests" / "metrics.json"),
     }
     proc = subprocess.run(["bash", str(task_dir / "tests" / "test.sh")], env=env, capture_output=True, text=True)
     reward_path = logs / "reward.json"
@@ -260,9 +345,24 @@ def prove_task(task_dir: Path, *, python_dir: str | None = None) -> dict:
             weak_out, weak_reward = None, None
         nop_out, nop_reward, _, _ = _run_case(task_dir, base_dir, root / "nop", None, python_dir=python_dir)
 
+    metrics_doc, metrics_err = _load_task_metrics(task_dir)
     ok, errors = evaluate_three_point(
-        good_reward, nop_reward, weak_reward, require_weak=has_weak, script_errors=script_errors
+        good_reward, nop_reward, weak_reward, require_weak=has_weak, script_errors=script_errors, metrics=metrics_doc
     )
+    if metrics_err is not None:
+        errors = [metrics_err, *errors]
+        ok = False
+    metric_scores: dict[str, dict[str, object]] = {}
+    if metrics_doc:
+        for m_name, m_entry in metrics_doc.items():
+            m_key = f"metric.{m_name}"
+            metric_scores[m_name] = {
+                "description": m_entry.get("description", ""),
+                "tests": list(m_entry.get("tests", [])),
+                "good": good_reward.get(m_key) if isinstance(good_reward, Mapping) else None,
+                "weak": weak_reward.get(m_key) if isinstance(weak_reward, Mapping) else None,
+                "nop": nop_reward.get(m_key) if isinstance(nop_reward, Mapping) else None,
+            }
     return {
         "passed": ok,
         "errors": errors,
@@ -271,6 +371,7 @@ def prove_task(task_dir: Path, *, python_dir: str | None = None) -> dict:
         "weak": weak_reward,
         "nop": nop_reward,
         "has_weak": has_weak,
+        "metrics": metric_scores,
         "good_passed_tests": good_passed,
         "outputs": {"good": good_out, "weak": weak_out, "nop": nop_out},
     }

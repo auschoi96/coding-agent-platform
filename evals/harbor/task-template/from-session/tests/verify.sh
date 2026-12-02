@@ -93,16 +93,33 @@ case "$lang:${CAP_TEST_RUNNER:-}" in
   *) echo "tests/verify.sh has no test runner '${CAP_TEST_RUNNER:-}' for language '$lang'"; exit 1 ;;
 esac
 cp -r "$hidden/." "$app/"
-results=$logs/test-results.json expected=${CAP_EXPECTED:-$here/expected_tests.json}
+results=$logs/test-results.json expected=${CAP_EXPECTED:-$here/expected_tests.json} metrics=${CAP_METRICS:-$here/metrics.json}
 rm -f "$results"
 read -r -a targets <<< "${CAP_TESTS:-}"
 # -I: no working directory, PYTHONPATH or user site on sys.path, so /tests and /app can't put modules ahead of the real ones.
 python3 -I "$here/run_tests.py" "${CAP_TEST_RUNNER:-}" "$app" "$results" "${targets[@]}"
-python3 -I - "$results" "$expected" "$logs/reward.json" <<'PY'
+python3 -I - "$results" "$expected" "$logs/reward.json" "$metrics" <<'PY'
 import json
+import os
+import re
 import sys
+import unicodedata
+
+METRIC_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_]{0,63}$")
+FORBIDDEN_CATS = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
+
+
+def _plain(val, max_len=200):
+    if not isinstance(val, str):
+        return False
+    if any(unicodedata.category(ch) in FORBIDDEN_CATS for ch in val):
+        return False
+    cleaned = val.strip()
+    return bool(cleaned) and len(cleaned) <= max_len
+
 
 results_path, expected_path, reward_path = sys.argv[1:4]
+metrics_path = sys.argv[4] if len(sys.argv) > 4 else ""
 try:
     with open(results_path) as f:
         results = json.load(f)
@@ -111,6 +128,7 @@ except (OSError, ValueError):
 if not (isinstance(results, dict) and isinstance(results.get("outcomes"), dict) and isinstance(results.get("foreign"), list)):
     results = None
 reward, integrity = 0, 1
+metric_scores = {}
 if results is None:
     print("verify: no test results: the run ended before the runner recorded them")
 elif results["foreign"]:
@@ -132,6 +150,52 @@ else:
         for t in (missing + [t for t in failed if t not in missing])[:20]:
             print(f"  {outcomes.get(t, 'missing')}: {t}")
         reward = int(not missing and not failed)
+        if metrics_path and (os.path.exists(metrics_path) or os.path.islink(metrics_path)):
+            expected_set = set(expected)
+            err = None
+            doc = None
+            if os.path.islink(metrics_path) or not os.path.isfile(metrics_path):
+                err = "metrics.json must be a regular file"
+            else:
+                try:
+                    with open(metrics_path) as f:
+                        doc = json.load(f)
+                except (OSError, ValueError) as exc:
+                    err = f"invalid JSON ({exc})"
+            if err is None:
+                if not isinstance(doc, dict) or not (1 <= len(doc) <= 10):
+                    err = "metrics.json must be a JSON object with 1..10 metrics"
+                else:
+                    for m_name, entry in doc.items():
+                        if not isinstance(m_name, str) or not METRIC_NAME_RE.fullmatch(m_name):
+                            err = f"invalid metric name {m_name!r}"
+                            break
+                        if not isinstance(entry, dict) or set(entry.keys()) != {"description", "tests"}:
+                            err = f"metric {m_name!r} must have exact keys 'description' and 'tests'"
+                            break
+                        if not _plain(entry["description"]):
+                            err = f"metric {m_name!r} has invalid description"
+                            break
+                        m_tests = entry["tests"]
+                        if (
+                            not isinstance(m_tests, list)
+                            or not m_tests
+                            or not all(isinstance(t, str) and t.strip() and not any(unicodedata.category(c) in FORBIDDEN_CATS for c in t) for t in m_tests)
+                            or len(set(m_tests)) != len(m_tests)
+                            or any(t not in expected_set for t in m_tests)
+                        ):
+                            err = f"metric {m_name!r} has invalid or unknown tests"
+                            break
+            if err is not None:
+                print(f"verify: invalid metrics.json: {err}")
+                reward = 0
+                metric_scores = {}
+            else:
+                for m_name, entry in doc.items():
+                    m_tests = entry["tests"]
+                    passed_cnt = sum(1 for t in m_tests if outcomes.get(t) == "passed")
+                    metric_scores[f"metric.{m_name}"] = round(passed_cnt / len(m_tests), 6)
+payload = {"reward": reward, "integrity": integrity, **metric_scores}
 with open(reward_path, "w") as f:
-    json.dump({"reward": reward, "integrity": integrity}, f)
+    json.dump(payload, f)
 PY

@@ -80,6 +80,11 @@ shell profile): without it, an interactive `ug claude` or `ug codex` writes the 
 `sudo`, which is a prompt in your terminal, and that changes the kit's own policy files (`/etc/codex/managed_config.toml` is merged
 into).
 
+*You'll know it worked when* the agent starts and answers, and in Claude Code `/model` lists your workspace's models (names like
+`<catalog>.cap_gateway.coding_default`). Your admin sees the session on the Command Center's Fleet page about 25 minutes later: the
+gateway's records arrive about 20 minutes late, and the page shows new data within about 5 minutes after that, so an empty Fleet page
+right after you start doesn't mean anything is wrong.
+
 ## Staying current
 An updater runs the installer every 15 minutes, and when you log in (macOS) or start the machine (Linux): a LaunchAgent on macOS,
 a systemd user timer on Linux. It never asks in the terminal, but when the published config changes, `ug configure` opens your

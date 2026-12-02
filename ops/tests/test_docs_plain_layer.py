@@ -12,7 +12,8 @@ START = REPO / "docs/start-here.md"
 README = REPO / "README.md"
 TERMS = ["Coding agent / harness", "`ug`", "Gateway", "Model service", "Kit catalog", "Release", "Anchor", "Bootstrap notebook",
          "Service principal", "Command Center", "Assistant", "Change set", "Plan", "Approver", "Policy tier", "Trace table",
-         "Test (eval) and trial", "Benchmark", "Baseline", "Canary", "Probe", "Confirm word", "Release page"]
+         "Test (eval) and trial", "Benchmark", "Baseline", "Canary", "Probe", "Confirm word", "Release page", "Skill",
+         "Value"]
 BANNED = re.compile(r"#\d+|\bM\d+\b|\bPR-\d|\bgaps? \d+\b|clean room|\bIsaac\b|\bmilestone\b", re.I)
 PLACEHOLDER = "[PLACEHOLDER"
 

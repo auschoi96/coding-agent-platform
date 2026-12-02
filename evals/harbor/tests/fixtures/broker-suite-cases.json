@@ -1,0 +1,23 @@
+{
+  "cases": [
+    { "id": "release_calibrated", "suite": "suites/calibrated.yaml", "valid": true },
+    { "id": "release_smoke", "suite": "suites/smoke.yaml", "valid": true },
+    { "id": "own_work_prod", "suite": "envs/prod/suites/my_work.yaml", "valid": true },
+    { "id": "own_work_hyphen_env", "suite": "envs/sandbox-1/suites/nightly_01.yaml", "valid": true },
+    { "id": "kit_tests_suite", "suite": "../kit-tests/suites/regression.yaml", "valid": true },
+    { "id": "refuse_release_profile", "suite": "suites/calibrated.profile.yaml", "valid": false },
+    { "id": "refuse_own_profile", "suite": "envs/prod/suites/my_work.profile.yaml", "valid": false },
+    { "id": "refuse_accepted_yaml", "suite": "envs/prod/accepted.yaml", "valid": false },
+    { "id": "refuse_prices_yaml", "suite": "envs/prod/prices.yaml", "valid": false },
+    { "id": "refuse_parent_escape", "suite": "../etc/passwd.yaml", "valid": false },
+    { "id": "refuse_non_shortest_dotdot", "suite": "suites/../suites/smoke.yaml", "valid": false },
+    { "id": "refuse_url_scheme", "suite": "https://evil.com/a.yaml", "valid": false },
+    { "id": "refuse_leading_slash", "suite": "/abs/suites/a.yaml", "valid": false },
+    { "id": "refuse_backslash", "suite": "suites\\a.yaml", "valid": false },
+    { "id": "refuse_evals_prefix", "suite": "evals/suites/calibrated.yaml", "valid": false },
+    { "id": "refuse_dot_slash", "suite": "suites/./calibrated.yaml", "valid": false },
+    { "id": "refuse_double_slash", "suite": "suites//calibrated.yaml", "valid": false },
+    { "id": "refuse_uppercase_env", "suite": "envs/BadEnv/suites/test.yaml", "valid": false },
+    { "id": "refuse_empty", "suite": "", "valid": false }
+  ]
+}

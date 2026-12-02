@@ -405,7 +405,7 @@ def test_kit_yaml_keys_that_name_the_install_cant_change(changes, key):
     assert changes.check_kit_yaml(old, {**old, "warehouse_id": "w2", "bundles": {}}) == []  # everything else may
 
 
-@pytest.mark.parametrize("key", ["catalog", "kit_folder", "ci_application_id", "probe_application_id", "eval_application_id",
+@pytest.mark.parametrize("key", ["catalog", "workspace_id", "kit_folder", "ci_application_id", "probe_application_id", "eval_application_id",
                                  "trial_application_id", "trial_secret", "environment", "kit_commit"])
 def test_a_bundle_override_of_an_identity_or_derived_key_is_refused(changes, key):
     """Set, changed or removed under bundles.<b>: each is refused, like modules/bundle-vars' reserved keys (defense in depth)."""
@@ -426,6 +426,44 @@ def test_bundle_immutables_are_bundle_vars_reserved_keys(changes):
     for b in ("core", "admin", "telemetry", "evals"):
         declared |= set((yaml.safe_load((REPO / f"bundles/{b}/databricks.yml").read_text()).get("variables") or {}))
     assert set(changes.BUNDLE_IMMUTABLE) == reserved & declared
+
+
+def test_kit_yaml_schema_keys_match_kit_tf_and_refuse_unknown_keys(changes):
+    """Decision 1(b): changes.KIT_TOP_KEYS, KIT_TF_KEYS, KIT_POLICY_KEYS and KIT_BUNDLE_NAMES match kit.tf / bundle-vars,
+    and check_kit_yaml refuses unknown top-level, terraform.*, grant_policies.* and bundles.* keys."""
+    kit_tf = (REPO / "infra/terraform/workspace/kit.tf").read_text()
+
+    def tf_list(name: str) -> set[str]:
+        m = re.search(rf"\b{name}\s*=\s*\[(.*?)\]", kit_tf, re.S)
+        assert m, name
+        return set(re.findall(r'"([a-z0-9_]+)"', m.group(1)))
+
+    expected_top = tf_list("kit_top_required") | tf_list("kit_top_optional") | {"terraform", "model_labels", "bundles"}
+    expected_tf = tf_list("kit_tf_required") | tf_list("kit_tf_optional")
+    expected_policy = tf_list("kit_policy_required") | tf_list("kit_policy_strings")
+    assert changes.KIT_TOP_KEYS == expected_top
+    assert changes.KIT_TF_KEYS == expected_tf
+    assert changes.KIT_POLICY_KEYS == expected_policy
+
+    bvars = (REPO / "infra/terraform/workspace/modules/bundle-vars/main.tf").read_text()
+    bundle_names = set(re.findall(r'"([a-z0-9_]+)"', re.search(r"bundle_names\s*=\s*\[(.*?)\]", bvars)[1]))
+    assert changes.KIT_BUNDLE_NAMES == bundle_names
+
+    base = {"catalog": "c", "terraform": {"obs_readers": ["a@x"]}}
+    assert changes.check_kit_yaml(base, {**base, "pw": "supersecret"}) == ["kit.yaml key 'pw' isn't a kit.yaml key"]
+    assert changes.check_kit_yaml(base, {**base, "custom_unknown": "supersecret"}) == [
+        "kit.yaml key 'custom_unknown' isn't a kit.yaml key"
+    ]
+    assert changes.check_kit_yaml(base, {**base, "terraform": {"obs_readers": ["a@x"], "pw": "supersecret"}}) == [
+        "kit.yaml terraform.pw isn't a kit.yaml key"
+    ]
+    assert changes.check_kit_yaml(
+        base,
+        {**base, "terraform": {"grant_policies": {"pol1": {"schema": "s", "for_securable_type": "TABLE", "to_principals": ["u"], "when_condition": "1=1", "secret_extra": "x"}}}},
+    ) == ["kit.yaml terraform.grant_policies.pol1.secret_extra isn't a kit.yaml key"]
+    assert changes.check_kit_yaml(base, {**base, "bundles": {"unknown_bundle": {"pw": "supersecret"}}}) == [
+        "kit.yaml bundles.unknown_bundle: no such bundle (admin, core, evals, telemetry)"
+    ]
 
 
 # ---- overlaid Harbor YAML (the owner's allowlist) ----
@@ -601,18 +639,23 @@ def test_the_diff_flags_what_an_approver_mustnt_miss(changes):
     new["evals/harbor/tasks/acme/fix-1/task.toml"] = ("100644", b'[metadata]\nkit_repo = true\n[verifier]\ntimeout_sec = 90\n')
     new["evals/harbor/tasks/acme/fix-1/tests/test_x.py"] = ("100644", b"assert 1\n")
     new["skills/notes/v2/notes/SKILL.md"] = ("100644", b"# notes\n")
+    notes_sha = hashlib.sha256(b"# notes\n").hexdigest()
     lines = changes.report(old, new, ENV)
     assert lines == [
-        f"modify config/{ENV}/client.json [developer client pins changed: the versions developer machines install]",
+        f"modify config/{ENV}/client.json [developer client pins changed: the versions developer machines install] "
+        f"[not valid JSON: see Files (+1/-1 lines changed in config/{ENV}/client.json)]",
         f"modify config/{ENV}/coding-agent-config.json [developer config changed: the models, MCP servers and skills developers' "
-        "agents get]",
-        f"modify config/{ENV}/kill-switch.json [kill switch changed]",
+        f"agents get] [not valid JSON: see Files (+1/-1 lines changed in config/{ENV}/coding-agent-config.json)]",
+        f"modify config/{ENV}/kill-switch.json [kill switch changed] "
+        f"[not valid JSON: see Files (+1/-1 lines changed in config/{ENV}/kill-switch.json)]",
         f"delete evals/harbor/envs/{ENV}/accepted.yaml [the baseline returns to the last 3 runs]",
-        f"add evals/harbor/envs/{ENV}/prices.yaml [prices changed]",
+        f"add evals/harbor/envs/{ENV}/prices.yaml [prices changed] [price values: p=added 1]",
         "modify evals/harbor/tasks/acme/fix-1/task.toml [integrity scope changed: kit_repo = true narrows kit_data_access for this "
         "task] [grader changed: the task's [verifier], [environment] or steps]",
         "add evals/harbor/tasks/acme/fix-1/tests/test_x.py [grader changed: the task's tests]",
-        "add skills/notes/v2/notes/SKILL.md [skill changed: developers' agents run it once it's published]",
+        f"add skills/notes/v2/notes/SKILL.md [skill changed: developers' agents run it once it's published] "
+        f"[file skills/notes/v2/notes/SKILL.md: 8 bytes, sha256={notes_sha}] "
+        "[excerpt: # notes] [full verbatim text is shown in 'Files in this change set' on the approval page]",
     ]
     assert changes.report(old, old, ENV) == []
 
@@ -631,9 +674,11 @@ def test_the_diff_flags_kit_yaml_suites_profiles_and_graders(changes):
         f"modify config/{ENV}/kit.yaml [access changed: bundles.evals.integrity_reviewers (sees the passed eval trials with a "
         "suspicious integrity finding other than network, and the tool calls around each), bundles.evals.session_reviewers (sees the "
         "transcripts (developers' prompts, tool calls and the agents' replies, redacted and cut) of the sessions the online review "
-        "flags or samples), terraform.obs_readers] [environment values changed: bundles.evals.alert_email, warehouse_id]",
-        f"add {PROFILE} [verdict profile changed: its margin, kind, anchors and canaries decide verdicts]",
-        f"add {SUITE} [eval suite changed: what the eval Jobs run]",
+        "flags or samples), terraform.obs_readers] [environment values changed: bundles.evals.alert_email, warehouse_id] "
+        "[values changed: bundles.evals.alert_email: a@x -> b@x; bundles.evals.integrity_reviewers: a@x -> b@x; "
+        "bundles.evals.session_reviewers: a@x -> a@x,b@x; terraform.obs_readers: (a) -> (a, b); warehouse_id: w1 -> w2]",
+        f"add {PROFILE} [verdict profile changed: its margin, kind, anchors and canaries decide verdicts] [profile values: margin=added 0.1]",
+        f"add {SUITE} [eval suite changed: what the eval Jobs run] [suite values: tasks=added ()]",
         "add evals/harbor/tasks/acme/fix-1/environment/Dockerfile [grader changed: the task's environment, where a separate verifier "
         "also runs]",
         f"modify {TASK} [integrity scope changed: source_repo scopes upstream_fetch] [grader changed: the task's [verifier], "
@@ -650,7 +695,9 @@ def test_more_keys_that_grant_access_are_flagged(changes, key):
         return {"terraform": {name: v}} if scope == "terraform" else {"bundles": {"admin": {name.split(".")[-1]: v}}}
     old = inputs()
     new = {**old, f"config/{ENV}/kit.yaml": ("100644", b"changed\n")}
-    assert changes.report(old, new, ENV, (doc("a"), doc("b"))) == [f"modify config/{ENV}/kit.yaml [access changed: {key}]"]
+    assert changes.report(old, new, ENV, (doc("a"), doc("b"))) == [
+        f"modify config/{ENV}/kit.yaml [access changed: {key}] [values changed: {key}: a -> b]"
+    ]
 
 
 @pytest.mark.parametrize("before, after", [
@@ -671,11 +718,13 @@ def test_the_diff_lists_what_harbor_downloads_and_mode_changes(changes):
                                                     "datasets": [{"name": "terminal-bench", "version": "2.0"}, {"name": "x/y"}]}).encode()),
            "evals/harbor/tasks/acme/fix-1/run.sh": ("100755", b"#!/bin/sh\n")}
     assert changes.report(old, new, ENV, load_yaml=yaml.safe_load) == [
-        f"add {SUITE} [eval suite changed: what the eval Jobs run] [downloads from Harbor's registry what the change set doesn't hold, so "
+        f"add {SUITE} [eval suite changed: what the eval Jobs run] "
+        "[suite values: datasets=added ({name=terminal-bench, version=2.0}, {name=x/y}); tasks=added ({path=tasks/acme/fix-1}, {name=hello-world/hello-world})] "
+        "[downloads from Harbor's registry what the change set doesn't hold, so "
         "its task.toml isn't checked here: task hello-world/hello-world (latest), dataset terminal-bench (2.0), dataset x/y (latest)]",
-        "modify evals/harbor/tasks/acme/fix-1/run.sh [mode 100644 to 100755]",
+        "modify evals/harbor/tasks/acme/fix-1/run.sh [mode 100644 to 100755] [+0/-0 lines changed in evals/harbor/tasks/acme/fix-1/run.sh]",
     ]
-    assert changes.report(old, new, ENV)[0] == f"add {SUITE} [eval suite changed: what the eval Jobs run]"  # no parser, no list
+    assert changes.report(old, new, ENV)[0].startswith(f"add {SUITE} [eval suite changed: what the eval Jobs run]")  # no parser, no list
     bad = {**new, SUITE: ("100644", b"tasks: [\n")}
     assert changes.report(old, bad, ENV, load_yaml=yaml.safe_load)[0] == f"add {SUITE} [eval suite changed: what the eval Jobs run]"
 
@@ -783,6 +832,23 @@ def test_every_yaml_input_is_held_to_the_rule(changes):
             {**inputs(), path: ("100644", b"x: &a 1\n")}
         problems = changes.check_inputs(tree, ENV, RELEASE, yaml.safe_load)
         assert f"{path}: line 1: an anchor (&a): write the value out, quoted if it's text" in problems, (path, problems)
+
+
+def test_check_inputs_short_circuits_before_load_yaml_on_plain_yaml_failure(changes):
+    def explode(_text: str):
+        raise AssertionError("load_yaml must not be called when check_plain_yaml fails")
+
+    for path in (SUITE, f"bundles/core/resources/model_services_{ENV}.yml"):
+        tree = tree_with(**{path: b"x: &a 1\n"})
+        problems = changes.check_inputs(tree, ENV, RELEASE, explode)
+        assert any("anchor" in p for p in problems), (path, problems)
+
+
+def test_plain_yaml_refuses_duplicate_keys(changes):
+    assert any("duplicate key 'a'" in p for p in changes.check_plain_yaml("a: 1\na: 2\n"))
+    assert any("duplicate key 'x'" in p for p in changes.check_plain_yaml("top:\n  x: 1\n  x: 2\n"))
+    assert any("duplicate key 'k'" in p for p in changes.check_plain_yaml("m: {k: 1, k: 2}\n"))
+    assert changes.check_plain_yaml("items:\n  - key: a\n    val: 1\n  - key: b\n    val: 2\n") == []
 
 
 def test_the_shared_cases_agree_with_the_binding_check(changes):
@@ -976,3 +1042,120 @@ def test_the_report_names_an_upgrade_alone(changes):
     assert changes.report(tree, tree, ENV, releases=(ANCHOR, ANCHOR)) == [] and changes.report(tree, tree, ENV) == []
     edited = {**tree, f"config/{ENV}/client.json": ("100644", b"{}\n")}
     assert changes.UPGRADE_ONLY not in changes.report(tree, edited, ENV, releases=(ANCHOR, OTHER))
+
+
+def test_the_report_flags_profile_edits_that_weaken_the_gate(changes):
+    base = inputs(**{PROFILE: b'margin: 0.05\nkind: "capability"\n'})
+    reg_flag = (
+        "[This weakens the gate: kind capability → regression — "
+        "Safe and Better can't be shown; regression suites only catch Worse and Broken]"
+    )
+    for loader in (None, yaml.safe_load):
+        raised = {**base, PROFILE: ("100644", b'margin: 0.1\nkind: "capability"\n')}
+        assert changes.report(base, raised, ENV, load_yaml=loader) == [
+            f"modify {PROFILE} [verdict profile changed: its margin, kind, anchors and canaries decide verdicts] "
+            "[This weakens the gate: margin 0.05 → 0.1] [profile values: margin: 0.05 -> 0.1]"
+        ]
+        removed = {**base, PROFILE: ("100644", b'kind: "capability"\n')}
+        assert changes.report(base, removed, ENV, load_yaml=loader) == [
+            f"modify {PROFILE} [verdict profile changed: its margin, kind, anchors and canaries decide verdicts] "
+            "[This weakens the gate: margin 0.05 → none] [profile values: margin=removed (was 0.05)]"
+        ]
+        deleted = {k: v for k, v in base.items() if k != PROFILE}
+        assert changes.report(base, deleted, ENV, load_yaml=loader) == [
+            f"delete {PROFILE} [verdict profile changed: its margin, kind, anchors and canaries decide verdicts] "
+            "[This weakens the gate: margin 0.05 → none] "
+            "[profile values: kind=removed (was capability); margin=removed (was 0.05)]"
+        ]
+        regression = {**base, PROFILE: ("100644", b'margin: 0.05\nkind: "regression"\n')}
+        assert changes.report(base, regression, ENV, load_yaml=loader) == [
+            f"modify {PROFILE} [verdict profile changed: its margin, kind, anchors and canaries decide verdicts] "
+            f"{reg_flag} [profile values: kind: capability -> regression]"
+        ]
+        tightened = {**base, PROFILE: ("100644", b'margin: 0.02\nkind: "capability"\n')}
+        assert changes.report(base, tightened, ENV, load_yaml=loader) == [
+            f"modify {PROFILE} [verdict profile changed: its margin, kind, anchors and canaries decide verdicts] "
+            "[profile values: margin: 0.05 -> 0.02]"
+        ]
+
+
+def test_stdlib_profile_gate_fallback_unquotes_quoted_yaml_keys_and_refuses_bad_quotes(changes):
+    quoted_old = inputs(**{PROFILE: b'"margin": 0.05\n\'kind\': \'capability\'\n'})
+    quoted_new = {**quoted_old, PROFILE: ("100644", b'"margin": 0.1\n\'kind\': \'regression\'\n')}
+    assert changes.report(quoted_old, quoted_new, ENV, load_yaml=None) == changes.report(
+        quoted_old, quoted_new, ENV, load_yaml=yaml.safe_load
+    )
+    assert changes.profile_gate_weakening_flags(
+        b'"margin": 0.05\n', b"'margin': 0.1\n'kind': 'regression'\n", load_yaml=None
+    ) == [
+        "This weakens the gate: margin 0.05 → 0.1",
+        "This weakens the gate: kind capability → regression — Safe and Better can't be shown; regression suites only catch Worse and Broken",
+    ]
+    # Escaped JSON double-quoted key works; mismatched or unclosed quotes are refused cleanly.
+    assert changes._parse_profile_gate_fields(b'"m\\u0061rgin": 0.1\n', load_yaml=None) == {"margin": 0.1}
+    assert changes._parse_profile_gate_fields(b'"margin: 0.1\n\'kind": "regression"\n', load_yaml=None) == {}
+
+
+def test_unicode_15_1_pinned_table_parity_across_all_four_copies(changes):
+    """Step 9 fold-in (2026-12-01 21:59Z): all 4 copies of the pinned Unicode 15.1
+    (Cf ∪ Default_Ignorable_Code_Point) range table stay byte-for-byte identical with 25 intervals:
+    1. ops/cap_kit_ops/changes.py
+    2. ops/cap_kit_ops/coding_agent_config.py
+    3. evals/harbor/cap_harbor/plain_yaml.py
+    4. bundles/admin/app/shared/change-types.ts
+    """
+    import importlib.util
+
+    def load_py_ranges(rel_path: str) -> tuple[tuple[int, int], ...]:
+        path = REPO / rel_path
+        spec = importlib.util.spec_from_file_location(f"_parity_{path.stem}", path)
+        assert spec is not None and spec.loader is not None, rel_path
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return tuple(mod.UNICODE_15_1_CF_OR_DEFAULT_IGNORABLE_RANGES)
+
+    changes_ranges = tuple(changes.UNICODE_15_1_CF_OR_DEFAULT_IGNORABLE_RANGES)
+    cac_ranges = load_py_ranges("ops/cap_kit_ops/coding_agent_config.py")
+    plain_yaml_ranges = load_py_ranges("evals/harbor/cap_harbor/plain_yaml.py")
+
+    ts_text = (REPO / "bundles/admin/app/shared/change-types.ts").read_text(encoding="utf-8")
+    m = re.search(
+        r"export const UNICODE_15_1_CF_OR_DEFAULT_IGNORABLE_RANGES\b.*?=\s*\[(.*?)\];",
+        ts_text,
+        re.S,
+    )
+    assert m is not None, "UNICODE_15_1_CF_OR_DEFAULT_IGNORABLE_RANGES block missing from change-types.ts"
+    ts_ranges = tuple(
+        (int(lo, 16), int(hi, 16))
+        for lo, hi in re.findall(r"\[\s*0x([0-9a-fA-F]+)\s*,\s*0x([0-9a-fA-F]+)\s*\]", m.group(1))
+    )
+
+    assert len(changes_ranges) == 25
+    assert cac_ranges == changes_ranges
+    assert plain_yaml_ranges == changes_ranges
+    assert ts_ranges == changes_ranges
+
+
+def test_check_inputs_does_not_parse_non_plain_model_services_overlay_m16(changes):
+    """M16: check_inputs runs check_plain_yaml before load_yaml on model_services_<env>.yml."""
+    import yaml
+
+    overlay_path = f"bundles/core/resources/model_services_{ENV}.yml"
+    bad_overlay = (
+        "targets:\n"
+        "  kit:\n"
+        "    resources:\n"
+        "      model_services:\n"
+        "        coding_opus: &anchor\n"
+        "          model_service_id: coding_opus\n"
+    )
+    tree = {**inputs(), overlay_path: ("100644", bad_overlay.encode("utf-8"))}
+    called_with: list[str] = []
+
+    def spy_load_yaml(text: str):
+        called_with.append(text)
+        return yaml.safe_load(text)
+
+    problems = changes.check_inputs(tree, ENV, set(), spy_load_yaml)
+    assert any("anchor" in p for p in problems)
+    assert not any("coding_opus" in text for text in called_with)

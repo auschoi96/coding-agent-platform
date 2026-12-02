@@ -1,18 +1,74 @@
 // Client-side SSE parser, page-context extractor, usage/cost formatter, relative-URL guard,
 // keyboard-shortcut predicate, and API client for the In-App Kit Assistant (PR-9).
 
-import type {
-  AssistantDraftAction,
-  AssistantPageContext,
-  AssistantSessionDetail,
-  AssistantSessionSummary,
-  AssistantSseEvent,
-  AssistantUsageTotals,
+import {
+  KIT_YAML_COMMENTS_DROP_NOTICE,
+  OFFER_SYSTEM_AI_ACK_LABEL,
+  OFFER_SYSTEM_AI_WARNINGS,
+  PRICES_UNKNOWN_NOTE,
+  type AssistantDraftAction,
+  type AssistantPageContext,
+  type AssistantSessionDetail,
+  type AssistantSessionSummary,
+  type AssistantSseEvent,
+  type AssistantUsageTotals,
 } from '../../../shared/assistant-types';
+
+export { KIT_YAML_COMMENTS_DROP_NOTICE, OFFER_SYSTEM_AI_ACK_LABEL, OFFER_SYSTEM_AI_WARNINGS, PRICES_UNKNOWN_NOTE };
 
 export const DRAFT_EXPIRED_MESSAGE = 'Draft confirmation expired — ask the assistant to propose it again';
 export const TRACE_TRANSPARENCY_NOTE = "Prompts and replies are recorded in your workspace's unified trace table";
 export const MAX_CHAT_MESSAGE_BYTES = 8 * 1024;
+
+const INVISIBLE_ESCAPE_RE = /[\p{Default_Ignorable_Code_Point}\p{Cc}\p{Cf}\p{Co}]/gu;
+
+export interface EscapedTextSegment {
+  offset: number;
+  text: string;
+  invisible: boolean;
+}
+
+export function splitInvisibleChars(text: string): EscapedTextSegment[] {
+  const segments: EscapedTextSegment[] = [];
+  let lastIndex = 0;
+  for (const match of text.matchAll(INVISIBLE_ESCAPE_RE)) {
+    const idx = match.index ?? 0;
+    if (idx > lastIndex) {
+      segments.push({ offset: lastIndex, text: text.slice(lastIndex, idx), invisible: false });
+    }
+    const cp = match[0].codePointAt(0) ?? 0;
+    segments.push({
+      offset: idx,
+      text: `<U+${cp.toString(16).toUpperCase().padStart(4, '0')}>`,
+      invisible: true,
+    });
+    lastIndex = idx + match[0].length;
+  }
+  if (lastIndex < text.length) {
+    segments.push({ offset: lastIndex, text: text.slice(lastIndex), invisible: false });
+  }
+  return segments;
+}
+
+export function escapeInvisibleChars(text: string): string {
+  return text.replace(INVISIBLE_ESCAPE_RE, (ch) => {
+    const cp = ch.codePointAt(0);
+    return cp === undefined ? ch : `<U+${cp.toString(16).toUpperCase().padStart(4, '0')}>`;
+  });
+}
+
+export function formatDiffValue(value: unknown, side: 'old' | 'new'): string {
+  if (value === null || value === undefined) {
+    return side === 'old' ? '(unset)' : '(deleted)';
+  }
+  if (typeof value === 'string') return escapeInvisibleChars(JSON.stringify(value));
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  try {
+    return escapeInvisibleChars(JSON.stringify(value));
+  } catch {
+    return '(unserializable)';
+  }
+}
 
 const SAFE_CHANGE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const SAFE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
@@ -245,7 +301,9 @@ export function formatUsageFooter(usage: AssistantUsageTotals): FormattedUsageFo
     Number.isFinite(usage.estimatedUsd) &&
     usage.estimatedUsd >= 0
   ) {
-    costLabel = usage.estimatedUsd >= 1 ? `$${usage.estimatedUsd.toFixed(2)}` : `$${usage.estimatedUsd.toFixed(4)}`;
+    const formattedUsd =
+      usage.estimatedUsd >= 1 ? `$${usage.estimatedUsd.toFixed(2)}` : `$${usage.estimatedUsd.toFixed(4)}`;
+    costLabel = `est. ${formattedUsd}`;
   }
 
   return {
@@ -313,11 +371,18 @@ export async function deleteAssistantSession(sessionId: string): Promise<void> {
   }
 }
 
-export async function confirmAssistantDraft(proposalToken: string): Promise<ConfirmDraftResponse> {
+export async function confirmAssistantDraft(
+  proposalToken: string,
+  options?: { acknowledgedRisks?: boolean; acknowledgedFallbackCompatibility?: boolean }
+): Promise<ConfirmDraftResponse> {
   const res = await fetch('/api/cc/assistant/confirm-draft', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ proposalToken }),
+    body: JSON.stringify({
+      proposalToken,
+      ...(options?.acknowledgedRisks !== undefined ? { acknowledgedRisks: options.acknowledgedRisks } : {}),
+      ...(options?.acknowledgedFallbackCompatibility === true ? { acknowledgedFallbackCompatibility: true } : {}),
+    }),
   });
   const raw: unknown = await res.json().catch(() => null);
   if (!res.ok) {

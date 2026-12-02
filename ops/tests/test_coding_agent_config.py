@@ -1,0 +1,755 @@
+"""Unit and CLI tests for `ops/cap_kit_ops/coding_agent_config.py`."""
+
+from __future__ import annotations
+
+import copy
+import importlib.util
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[2]
+_CAC_PATH = REPO / "ops" / "cap_kit_ops" / "coding_agent_config.py"
+_SPEC = importlib.util.spec_from_file_location("test_isolated_coding_agent_config", _CAC_PATH)
+assert _SPEC and _SPEC.loader
+cac = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(cac)
+
+
+def _valid_cfg() -> dict[str, Any]:
+    return {
+        "default_agent": "CODING_AGENT_CLAUDE_CODE",
+        "enabled_agents": [
+            {
+                "agent": "CODING_AGENT_CLAUDE_CODE",
+                "config": {
+                    "models": {
+                        "model_services": [
+                            "test_cat.cap_gateway.coding_default",
+                            "test_cat.cap_gateway.coding_fast",
+                            "test_cat.cap_gateway.coding_opus",
+                        ]
+                    },
+                    "default_models": {
+                        "default_model": "test_cat.cap_gateway.coding_default",
+                        "default_opus_model": "test_cat.cap_gateway.coding_opus",
+                        "default_sonnet_model": "test_cat.cap_gateway.coding_default",
+                        "default_haiku_model": "test_cat.cap_gateway.coding_fast",
+                    },
+                },
+            },
+            {
+                "agent": "CODING_AGENT_CODEX",
+                "config": {
+                    "models": {
+                        "model_services": [
+                            "test_cat.cap_gateway.coding_codex",
+                        ]
+                    },
+                    "default_models": {
+                        "default_model": "test_cat.cap_gateway.coding_codex",
+                    },
+                },
+            },
+        ],
+        "mcp_servers": {"names": ["system.ai.genie_one_mcp"]},
+    }
+
+
+def _validate(cfg: Any, **overrides: Any) -> list[str]:
+    kwargs: dict[str, Any] = {
+        "env": "dev",
+        "catalog": "test_cat",
+        "extra_model_services": ["coding_opus"],
+        "defined_model_services": {"coding_default", "coding_fast", "coding_codex", "coding_opus", "cap_assistant"},
+        "codex_requirements_text": '[mcp_servers.system-ai-genie_one_mcp.identity]\ncommand = "ug"\n',
+        "available_skills": {("release-notes", 1), ("release-notes", 2)},
+        "kill_switch_services": [],
+    }
+    kwargs.update(overrides)
+    return cac.validate_coding_agent_config(cfg, **kwargs)
+
+
+def test_valid_config_passes_cleanly() -> None:
+    assert _validate(_valid_cfg()) == []
+
+
+def test_load_json_no_duplicates_refuses_dups_and_nonfinite() -> None:
+    with pytest.raises(ValueError, match="duplicate JSON key"):
+        cac.load_json_no_duplicates('{"a": 1, "a": 2}')
+    with pytest.raises(ValueError, match="non-finite"):
+        cac.load_json_no_duplicates('{"a": NaN}')
+    with pytest.raises(ValueError, match="invalid JSON"):
+        cac.load_json_no_duplicates("{not json")
+    assert cac.load_json_no_duplicates('{"a": 1}') == {"a": 1}
+
+
+def test_top_level_and_enabled_agents_validation() -> None:
+    assert "must be a JSON object" in _validate(["bad"])[0]
+
+    cfg = _valid_cfg()
+    cfg["unknown_key"] = 1
+    assert any("outside update_mask" in e for e in _validate(cfg))
+
+    cfg = _valid_cfg()
+    cfg["enabled_agents"] = []
+    assert any("non-empty list" in e for e in _validate(cfg))
+
+    cfg = _valid_cfg()
+    cfg["enabled_agents"].append(copy.deepcopy(cfg["enabled_agents"][0]))
+    assert any("duplicate enabled_agents" in e for e in _validate(cfg))
+
+    cfg = _valid_cfg()
+    cfg["enabled_agents"][0]["agent"] = "CODING_AGENT_GEMINI"
+    assert any("ALLOWED_CODING_AGENTS" in e or "must be one of" in e for e in _validate(cfg))
+
+    cfg = _valid_cfg()
+    cfg["enabled_agents"][0]["config"]["bogus"] = True
+    assert any("unsupported keys" in e for e in _validate(cfg))
+
+    cfg = _valid_cfg()
+    cfg["default_agent"] = "CODING_AGENT_CODEX"
+    cfg["enabled_agents"] = [cfg["enabled_agents"][0]]
+    assert any("must appear in enabled_agents" in e for e in _validate(cfg))
+
+
+def test_models_cap_assistant_catalog_grants_and_system_ai() -> None:
+    for bad in (
+        "test_cat.cap_gateway.cap_assistant",
+        "test_cat.cap_gateway.cap_assistant[1m]",
+        "cap_assistant",
+    ):
+        cfg = _valid_cfg()
+        cfg["enabled_agents"][0]["config"]["models"]["model_services"].append(bad)
+        assert any("cap_assistant" in e for e in _validate(cfg)), bad
+
+    cfg = _valid_cfg()
+    cfg["enabled_agents"][0]["config"]["models"]["model_services"].append("other_cat.cap_gateway.coding_default")
+    assert any("catalog" in e for e in _validate(cfg))
+
+    cfg = _valid_cfg()
+    cfg["enabled_agents"][0]["config"]["models"]["model_services"].append("test_cat.cap_gateway.not_defined")
+    assert any("bundles/core" in e for e in _validate(cfg))
+
+    cfg = _valid_cfg()
+    assert any("gets no EXECUTE grants" in e for e in _validate(cfg, extra_model_services=[]))
+
+    # Direct system.ai.* entry is allowed
+    cfg = _valid_cfg()
+    cfg["enabled_agents"][0]["config"]["models"]["model_services"].append("system.ai.claude-sonnet-4-5")
+    assert _validate(cfg) == []
+
+    # Control chars rejected
+    cfg = _valid_cfg()
+    cfg["enabled_agents"][0]["config"]["models"]["model_services"].append("system.ai.bad\nmodel")
+    assert any("control characters" in e for e in _validate(cfg))
+
+
+def test_default_models_keys_and_membership() -> None:
+    cfg = _valid_cfg()
+    cfg["enabled_agents"][1]["config"]["default_models"]["default_opus_model"] = "test_cat.cap_gateway.coding_codex"
+    assert any("invalid key 'default_opus_model'" in e for e in _validate(cfg))
+
+    cfg = _valid_cfg()
+    cfg["enabled_agents"][0]["config"]["default_models"]["default_opus_model"] = "test_cat.cap_gateway.coding_codex"
+    assert any("not in CODING_AGENT_CLAUDE_CODE's model_services" in e for e in _validate(cfg))
+
+
+def test_per_harness_settings_validation() -> None:
+    cfg = _valid_cfg()
+    cfg["enabled_agents"][0]["config"]["http_headers"] = {"X-Team": "platform"}
+    cfg["enabled_agents"][0]["config"]["smart_routing"] = {"enabled": True, "rules": [{"mode": "fast"}]}
+    cfg["enabled_agents"][0]["config"]["tracing"] = {"enabled": True, "sample_rate": 0.5}
+    cfg["enabled_agents"][0]["config"]["agent_native_settings"] = {"theme": "dark"}
+    assert _validate(cfg) == []
+
+    # Header injection rejected
+    bad_hdr = copy.deepcopy(cfg)
+    bad_hdr["enabled_agents"][0]["config"]["http_headers"] = {"X-Team": "val\r\nX-Evil: 1"}
+    assert any("control characters" in e for e in _validate(bad_hdr))
+
+    bad_hdr_name = copy.deepcopy(cfg)
+    bad_hdr_name["enabled_agents"][0]["config"]["http_headers"] = {"X Bad:Header": "ok"}
+    assert any("invalid header name" in e for e in _validate(bad_hdr_name))
+
+    too_many_hdr = copy.deepcopy(cfg)
+    too_many_hdr["enabled_agents"][0]["config"]["http_headers"] = {f"X-H-{i}": "v" for i in range(33)}
+    assert any("max 32" in e for e in _validate(too_many_hdr))
+
+    too_long_val = copy.deepcopy(cfg)
+    too_long_val["enabled_agents"][0]["config"]["http_headers"] = {"X-Big": "a" * 1025}
+    assert any("exceeds 1024" in e for e in _validate(too_long_val))
+
+    # Tracing must be flat scalar values
+    bad_trace = copy.deepcopy(cfg)
+    bad_trace["enabled_agents"][0]["config"]["tracing"] = {"nested": {"a": 1}}
+    assert any("scalar value" in e for e in _validate(bad_trace))
+
+    # agent_native_settings size bound
+    big_ans = copy.deepcopy(cfg)
+    big_ans["enabled_agents"][0]["config"]["agent_native_settings"] = {"blob": "x" * 20000}
+    assert any("bytes" in e for e in _validate(big_ans))
+
+
+def test_mcp_servers_codex_requirements_and_collisions() -> None:
+    cfg = _valid_cfg()
+    cfg["mcp_servers"] = {"names": ["system.ai.genie_one_mcp", "system.ai.missing_from_req"]}
+    warnings: list[str] = []
+    errs = cac.validate_coding_agent_config(
+        cfg,
+        env="dev",
+        catalog="test_cat",
+        extra_model_services=["coding_opus"],
+        defined_model_services={"coding_default", "coding_fast", "coding_codex", "coding_opus", "cap_assistant"},
+        codex_requirements_text='[mcp_servers.system-ai-genie_one_mcp.identity]\ncommand = "ug"\n',
+        available_skills={("release-notes", 2)},
+        kill_switch_services=[],
+        warnings=warnings,
+    )
+    assert errs == []
+    assert any("requirements.toml" in w and "system.ai.missing_from_req" in w for w in warnings)
+
+    # When Codex is not enabled, requirements.toml warning is skipped
+    cfg_no_codex = _valid_cfg()
+    cfg_no_codex["enabled_agents"] = [cfg_no_codex["enabled_agents"][0]]
+    cfg_no_codex["mcp_servers"] = {"names": ["system.ai.missing_from_req"]}
+    warnings_no_codex: list[str] = []
+    assert cac.validate_coding_agent_config(
+        cfg_no_codex,
+        env="dev",
+        catalog="test_cat",
+        extra_model_services=["coding_opus"],
+        defined_model_services={"coding_default", "coding_fast", "coding_codex", "coding_opus", "cap_assistant"},
+        codex_requirements_text='[mcp_servers.system-ai-genie_one_mcp.identity]\ncommand = "ug"\n',
+        available_skills={("release-notes", 2)},
+        kill_switch_services=[],
+        warnings=warnings_no_codex,
+    ) == []
+    assert warnings_no_codex == []
+
+    # Invalid schema with hyphen rejected by FQN format check
+    cfg_bad_fqn = _valid_cfg()
+    cfg_bad_fqn["mcp_servers"] = {"names": ["a.b-c.d"]}
+    assert any("<catalog>.<schema>.<name>" in e for e in _validate(cfg_bad_fqn, codex_requirements_text=None))
+
+    # 255-char MCP FQN cap: 255 passes, 256 refused
+    prefix = "cat.sch."
+    fqn_255 = prefix + ("a" * (255 - len(prefix)))
+    fqn_256 = prefix + ("a" * (256 - len(prefix)))
+    assert len(fqn_255) == 255 and len(fqn_256) == 256
+    cfg_255 = _valid_cfg()
+    cfg_255["mcp_servers"] = {"names": [fqn_255]}
+    assert _validate(cfg_255, codex_requirements_text=None) == []
+    cfg_256 = _valid_cfg()
+    cfg_256["mcp_servers"] = {"names": [fqn_256]}
+    assert any("255 characters" in e for e in _validate(cfg_256, codex_requirements_text=None))
+
+    # N3: mcp_servers setting both names and unity_catalog_location refused
+    cfg_n3 = _valid_cfg()
+    cfg_n3["mcp_servers"] = {"names": ["system.ai.genie_one_mcp"], "unity_catalog_location": "test_cat.cap_mcp.default"}
+    assert any("cannot set both" in e for e in _validate(cfg_n3))
+
+
+def test_skills_and_smart_defaults_and_kill_switch() -> None:
+    cfg = _valid_cfg()
+    cfg["skills"] = {"names": ["test_cat.cap_skills.release-notes-v2"]}
+    cfg["smart_defaults"] = {
+        "budget_id": "budget-1",
+        "tiers": [
+            {
+                "spending_percentage": 0.8,
+                "recommended_agent": "CODING_AGENT_CLAUDE_CODE",
+                "recommended_model": "test_cat.cap_gateway.coding_fast",
+            }
+        ],
+    }
+    assert _validate(cfg) == []
+
+    # Missing skill on disk
+    bad_skill = copy.deepcopy(cfg)
+    bad_skill["skills"] = {"names": ["test_cat.cap_skills.release-notes-v99"]}
+    assert any("skills/release-notes/v99/release-notes/SKILL.md" in e for e in _validate(bad_skill))
+
+    # Bad skill format
+    bad_skill_fmt = copy.deepcopy(cfg)
+    bad_skill_fmt["skills"] = {"names": ["test_cat.cap_skills.release-notes"]}
+    assert any("skills/README.md" in e for e in _validate(bad_skill_fmt))
+
+    # smart_defaults bounds & bool rejection
+    for bad_pct in (0, 0.0, -0.1, 1.5, True, float("nan")):
+        bad_sd = copy.deepcopy(cfg)
+        bad_sd["smart_defaults"]["tiers"][0]["spending_percentage"] = bad_pct
+        assert any("spending_percentage" in e for e in _validate(bad_sd)), bad_pct
+
+    # smart_defaults cap_assistant rejected
+    bad_sd_asst = copy.deepcopy(cfg)
+    bad_sd_asst["smart_defaults"]["tiers"][0]["recommended_model"] = "test_cat.cap_gateway.cap_assistant"
+    assert any("cap_assistant" in e for e in _validate(bad_sd_asst))
+
+    # kill_switch allows cap_assistant, rejects unknown
+    assert _validate(_valid_cfg(), kill_switch_services=["cap_assistant", "coding_fast"]) == []
+    assert any("kills nothing" in e for e in _validate(_valid_cfg(), kill_switch_services=["bogus"]))
+
+
+def test_cli_validates_real_repo_dev(capsys: pytest.CaptureFixture[str]) -> None:
+    rc = cac.main(["--repo", str(REPO), "--env", "dev"])
+    assert rc == 0
+    assert "dev: coding-agent-config.json validated cleanly" in capsys.readouterr().out
+
+
+def test_missing_cap_assistant_in_bundles_core_fails(tmp_path: Path) -> None:
+    import json
+
+    errs = _validate(_valid_cfg(), defined_model_services={"coding_default", "coding_fast", "coding_codex", "coding_opus"})
+    assert any("cap_assistant" in e for e in errs)
+
+    # Repo-level test: renaming cap_assistant in bundles/core/resources/model_services.yml must fail validate_repo_env.
+    (tmp_path / "config" / "dev").mkdir(parents=True)
+    (tmp_path / "bundles" / "core" / "resources").mkdir(parents=True)
+    (tmp_path / "config" / "dev" / "coding-agent-config.json").write_text(
+        json.dumps(_valid_cfg()), encoding="utf-8"
+    )
+    (tmp_path / "config" / "dev" / "kit.yaml").write_text(
+        'catalog: "test_cat"\nterraform:\n  extra_model_services:\n    - "coding_opus"\n',
+        encoding="utf-8",
+    )
+    ms_text = (REPO / "bundles" / "core" / "resources" / "model_services.yml").read_text(encoding="utf-8")
+    (tmp_path / "bundles" / "core" / "resources" / "model_services.yml").write_text(
+        ms_text.replace("cap_assistant", "cap_assistant_renamed"), encoding="utf-8"
+    )
+    ms_dev = REPO / "bundles" / "core" / "resources" / "model_services_dev.yml"
+    if ms_dev.is_file():
+        (tmp_path / "bundles" / "core" / "resources" / "model_services_dev.yml").write_text(
+            ms_dev.read_text(encoding="utf-8"), encoding="utf-8"
+        )
+    repo_errs = cac.validate_repo_env(tmp_path, "dev")
+    assert any("cap_assistant" in e for e in repo_errs)
+
+
+def test_source_drift_pins_v1_through_v5() -> None:
+    import re
+
+    # V1: coding_agent_config.tf update_mask
+    tf_text = (REPO / "infra" / "terraform" / "workspace" / "coding_agent_config.tf").read_text(encoding="utf-8")
+    matches = re.findall(r'update_mask\s*=\s*\[\s*"([^"]+)"\s*\]', tf_text)
+    assert len(matches) == 1
+    tf_fields = frozenset(f.strip() for f in matches[0].split(",") if f.strip())
+    assert cac.CODING_AGENT_UPDATE_MASK_KEYS == tf_fields
+
+    # V2: allowed coding agents
+    assert cac.ALLOWED_CODING_AGENTS == frozenset({"CODING_AGENT_CLAUDE_CODE", "CODING_AGENT_CODEX"})
+
+    # V3: allowed harness config keys
+    assert cac.ALLOWED_HARNESS_CONFIG_KEYS == frozenset({
+        "models",
+        "default_models",
+        "http_headers",
+        "smart_routing",
+        "tracing",
+        "agent_native_settings",
+    })
+
+    # V4: Claude & Codex default_models keys
+    assert cac.CLAUDE_DEFAULT_MODEL_KEYS == frozenset({
+        "default_model",
+        "default_opus_model",
+        "default_sonnet_model",
+        "default_haiku_model",
+    })
+    assert cac.CODEX_DEFAULT_MODEL_KEYS == frozenset({"default_model"})
+
+    # V5: KIT_DEFAULT_MODEL_SERVICES matches bundles/core/resources/model_services.yml minus ADMIN_ONLY_MODEL_SERVICES
+    ms_doc = cac._load_yaml_file(REPO / "bundles" / "core" / "resources" / "model_services.yml")
+    svc_map = ms_doc["resources"]["model_services"]
+    svc_names = frozenset(str(v.get("model_service_id") or k) for k, v in svc_map.items())
+    assert cac.ADMIN_ONLY_MODEL_SERVICES == frozenset({"cap_assistant"})
+    assert cac.KIT_DEFAULT_MODEL_SERVICES == svc_names - cac.ADMIN_ONLY_MODEL_SERVICES
+    # extra_model_services undefined in bundles/core fails
+    assert any("doesn't create" in e for e in _validate(_valid_cfg(), extra_model_services=["not_defined_in_core"]))
+
+
+def test_relaxed_rules_uc_location_optional_default_agent_and_system_ai_smart_defaults() -> None:
+    # (a) unity_catalog_location accepted for both mcp_servers and skills
+    cfg = _valid_cfg()
+    cfg["mcp_servers"] = {"unity_catalog_location": "test_cat.cap_mcp.default"}
+    cfg["skills"] = {"unity_catalog_location": "test_cat.cap_skills.default"}
+    assert _validate(cfg) == []
+
+    # Invalid unity_catalog_location or combining both still refused
+    bad_uc = copy.deepcopy(cfg)
+    bad_uc["mcp_servers"] = {"unity_catalog_location": ""}
+    assert any("unity_catalog_location" in e for e in _validate(bad_uc))
+    bad_both = copy.deepcopy(cfg)
+    bad_both["skills"] = {"names": ["test_cat.cap_skills.release-notes-v2"], "unity_catalog_location": "x.y.z"}
+    assert any("cannot set both" in e for e in _validate(bad_both))
+
+    # (b) smart_defaults tier recommending system.ai.* not in agent's model_services is allowed
+    cfg_sd = _valid_cfg()
+    cfg_sd["smart_defaults"] = {
+        "budget_id": "budget-1",
+        "tiers": [
+            {
+                "spending_percentage": 0.5,
+                "recommended_agent": "CODING_AGENT_CLAUDE_CODE",
+                "recommended_model": "system.ai.databricks-claude-sonnet-4-5",
+            }
+        ],
+    }
+    assert _validate(cfg_sd) == []
+
+    # Non-system.ai unknown org service and cap_assistant still refused in smart_defaults
+    bad_sd_org = copy.deepcopy(cfg_sd)
+    bad_sd_org["smart_defaults"]["tiers"][0]["recommended_model"] = "test_cat.cap_gateway.unknown_svc"
+    assert any("bundles/core" in e for e in _validate(bad_sd_org))
+
+    # (c) default_agent key is optional
+    cfg_no_default = _valid_cfg()
+    del cfg_no_default["default_agent"]
+    assert _validate(cfg_no_default) == []
+
+
+def test_fresh_install_minimal_config() -> None:
+    """Fresh install minimal config: no extra_model_services, no mcp_servers, no skills."""
+    cfg = {
+        "default_agent": "CODING_AGENT_CLAUDE_CODE",
+        "enabled_agents": [
+            {
+                "agent": "CODING_AGENT_CLAUDE_CODE",
+                "config": {
+                    "models": {
+                        "model_services": [
+                            "test_cat.cap_gateway.coding_default",
+                            "test_cat.cap_gateway.coding_fast",
+                        ]
+                    },
+                    "default_models": {"default_model": "test_cat.cap_gateway.coding_default"},
+                },
+            }
+        ],
+    }
+    assert cac.validate_coding_agent_config(
+        cfg,
+        env="dev",
+        catalog="test_cat",
+        extra_model_services=[],
+        defined_model_services={"coding_default", "coding_fast", "coding_codex", "cap_assistant"},
+        available_skills=set(),
+        kill_switch_services=[],
+    ) == []
+
+
+def test_v13_mcp_servers_dashed_name_collision_refused() -> None:
+    cfg = _valid_cfg()
+    cfg["enabled_agents"] = [cfg["enabled_agents"][0]]
+    cfg["mcp_servers"] = {"names": ["a.b.c-d", "a.b.c.d"]}
+    errs = _validate(cfg, codex_requirements_text=None)
+    assert any("collides" in e and "a-b-c-d" in e for e in errs)
+
+
+def test_stdlib_yaml_fallback_emits_warning_and_matches_pyyaml(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import builtins
+    import shutil
+
+    kit_path = REPO / "config" / "dev" / "kit.yaml"
+    pyyaml_kit: Any = None
+    pyyaml_defined: set[str] | None = None
+    if importlib.util.find_spec("yaml") is not None:
+        import yaml
+
+        pyyaml_kit = yaml.safe_load(kit_path.read_text(encoding="utf-8"))
+        pyyaml_defined = cac._collect_defined_model_services(REPO, "dev")
+
+    real_import = builtins.__import__
+
+    def _no_yaml_import(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "yaml":
+            raise ImportError("blocked yaml for stdlib fallback test")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _no_yaml_import)
+    monkeypatch.setattr(shutil, "which", lambda _cmd: None)
+
+    fallback_kit = cac._load_yaml_file(kit_path)
+    captured = capsys.readouterr()
+    assert "minimal stdlib YAML fallback" in captured.err
+    assert isinstance(fallback_kit, dict)
+    if pyyaml_kit is not None:
+        assert fallback_kit == pyyaml_kit
+
+    fallback_defined = cac._collect_defined_model_services(REPO, "dev")
+    assert "cap_assistant" in fallback_defined
+    if pyyaml_defined is not None:
+        assert fallback_defined == pyyaml_defined
+    assert cac.validate_repo_env(REPO, "dev") == []
+
+
+def test_config_invisible_unicode_39_cases_and_mcp_remove_mdm_warning() -> None:
+    import json
+
+    fixture_path = Path(__file__).resolve().parents[2] / "evals" / "harbor" / "tests" / "fixtures" / "config-invisible-unicode-cases.json"
+    data = json.loads(fixture_path.read_text(encoding="utf-8"))
+    assert len(data["allowed"]) == 6
+    assert len(data["refused"]) == 33
+    assert len(data["allowed"]) + len(data["refused"]) == 39
+
+    for case in data["allowed"]:
+        assert cac.find_forbidden_unicode_char(case["value"]) is None, case["id"]
+        cfg = {
+            "default_agent": "CODING_AGENT_CLAUDE_CODE",
+            "enabled_agents": [
+                {
+                    "agent": "CODING_AGENT_CLAUDE_CODE",
+                    "config": {
+                        "models": {"model_services": ["cat.cap_gateway.coding_default"]},
+                        "default_models": {"default_model": "cat.cap_gateway.coding_default"},
+                        "http_headers": {"X-Test": case["value"]},
+                    },
+                }
+            ],
+        }
+        errs = cac.validate_coding_agent_config(
+            cfg,
+            env="prod",
+            catalog="cat",
+            extra_model_services=[],
+            defined_model_services=["coding_default", "cap_assistant"],
+        )
+        assert errs == [], f"allowed case {case['id']} failed: {errs}"
+
+    for case in data["refused"]:
+        got = cac.find_forbidden_unicode_char(case["value"])
+        assert got == case["codepoint"], f"case {case['id']}: expected {case['codepoint']}, got {got}"
+        cfg = {
+            "default_agent": "CODING_AGENT_CLAUDE_CODE",
+            "enabled_agents": [
+                {
+                    "agent": "CODING_AGENT_CLAUDE_CODE",
+                    "config": {
+                        "models": {"model_services": ["cat.cap_gateway.coding_default"]},
+                        "default_models": {"default_model": "cat.cap_gateway.coding_default"},
+                        "http_headers": {"X-Test": case["value"]},
+                    },
+                }
+            ],
+        }
+        errs = cac.validate_coding_agent_config(
+            cfg,
+            env="prod",
+            catalog="cat",
+            extra_model_services=[],
+            defined_model_services=["coding_default", "cap_assistant"],
+        )
+        assert errs, f"refused case {case['id']} unexpectedly passed validate_coding_agent_config"
+
+    # Removing an MCP server still present in static requirements.toml emits MDM rebuild warning
+    warnings: list[str] = []
+    cfg_removed = {
+        "default_agent": "CODING_AGENT_CODEX",
+        "enabled_agents": [
+            {
+                "agent": "CODING_AGENT_CODEX",
+                "config": {
+                    "models": {"model_services": ["cat.cap_gateway.coding_codex"]},
+                    "default_models": {"default_model": "cat.cap_gateway.coding_codex"},
+                },
+            }
+        ],
+        "mcp_servers": {"names": []},
+    }
+    errs = cac.validate_coding_agent_config(
+        cfg_removed,
+        env="prod",
+        catalog="cat",
+        extra_model_services=[],
+        defined_model_services=["coding_codex", "cap_assistant"],
+        codex_requirements_text='[mcp_servers.system-ai-genie_one_mcp.identity]\ncommand = "ug"\n',
+        warnings=warnings,
+    )
+    assert errs == []
+    assert any("MDM machines keep allowing this server until the package is rebuilt" in w for w in warnings)
+
+
+def test_main_emits_github_warning_on_added_and_removed_codex_mcp_with_zero_exit(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    (tmp_path / "config" / "dev").mkdir(parents=True)
+    (tmp_path / "bundles" / "core").mkdir(parents=True)
+    (tmp_path / "policies" / "codex" / "standard").mkdir(parents=True)
+
+    (tmp_path / "config" / "dev" / "kit.yaml").write_text('catalog: "cat"\n', encoding="utf-8")
+    (tmp_path / "bundles" / "core" / "databricks.yml").write_text(
+        "resources:\n"
+        "  model_services:\n"
+        "    coding_codex:\n"
+        "      model_service_id: coding_codex\n"
+        "    cap_assistant:\n"
+        "      model_service_id: cap_assistant\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "policies" / "codex" / "standard" / "requirements.toml").write_text(
+        '[mcp_servers.system-ai-old_mcp.identity]\ncommand = "ug"\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "config" / "dev" / "coding-agent-config.json").write_text(
+        json.dumps({
+            "default_agent": "CODING_AGENT_CODEX",
+            "enabled_agents": [
+                {
+                    "agent": "CODING_AGENT_CODEX",
+                    "config": {
+                        "models": {"model_services": ["cat.cap_gateway.coding_codex"]},
+                        "default_models": {"default_model": "cat.cap_gateway.coding_codex"},
+                    },
+                }
+            ],
+            "mcp_servers": {"names": ["system.ai.new_mcp"]},
+        }),
+        encoding="utf-8",
+    )
+
+    rc = cac.main(["--repo", str(tmp_path), "--env", "dev"])
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert "::warning file=config/dev/coding-agent-config.json::" in captured.err
+    assert "MDM machines will not get this server until the package is rebuilt" in captured.err
+    assert "MDM machines keep allowing this server until the package is rebuilt" in captured.err
+
+
+def test_omitted_mcp_servers_emits_remove_warning_k2() -> None:
+    warnings: list[str] = []
+    cfg_omitted = {
+        "default_agent": "CODING_AGENT_CODEX",
+        "enabled_agents": [
+            {
+                "agent": "CODING_AGENT_CODEX",
+                "config": {
+                    "models": {"model_services": ["cat.cap_gateway.coding_codex"]},
+                    "default_models": {"default_model": "cat.cap_gateway.coding_codex"},
+                },
+            }
+        ],
+    }
+    errs = cac.validate_coding_agent_config(
+        cfg_omitted,
+        env="prod",
+        catalog="cat",
+        extra_model_services=[],
+        defined_model_services=["coding_codex", "cap_assistant"],
+        codex_requirements_text='[mcp_servers.system-ai-genie_one_mcp.identity]\ncommand = "ug"\n',
+        warnings=warnings,
+    )
+    assert errs == []
+    assert any("MDM machines keep allowing this server until the package is rebuilt" in w for w in warnings)
+
+
+def test_uc_location_mcp_servers_suppresses_remove_warning_k3() -> None:
+    warnings: list[str] = []
+    cfg_uc = {
+        "default_agent": "CODING_AGENT_CODEX",
+        "enabled_agents": [
+            {
+                "agent": "CODING_AGENT_CODEX",
+                "config": {
+                    "models": {"model_services": ["cat.cap_gateway.coding_codex"]},
+                    "default_models": {"default_model": "cat.cap_gateway.coding_codex"},
+                },
+            }
+        ],
+        "mcp_servers": {"unity_catalog_location": "cat.cap_mcp"},
+    }
+    errs = cac.validate_coding_agent_config(
+        cfg_uc,
+        env="prod",
+        catalog="cat",
+        extra_model_services=[],
+        defined_model_services=["coding_codex", "cap_assistant"],
+        codex_requirements_text='[mcp_servers.system-ai-genie_one_mcp.identity]\ncommand = "ug"\n',
+        warnings=warnings,
+    )
+    assert errs == []
+    assert not any("MDM machines keep allowing this server until the package is rebuilt" in w for w in warnings)
+
+
+def test_pilot_model_services_refused_in_coding_agent_config(tmp_path: Path) -> None:
+    """Mirror outputs.tf:119: pilot_model_service_users cannot be listed in model_services, default_models, or smart_defaults."""
+    import json
+
+    # 1. model_services
+    cfg_ms = _valid_cfg()
+    errs_ms = _validate(cfg_ms, pilot_model_services={"coding_opus"})
+    assert any("pilot_model_service_users" in e and "coding_opus" in e for e in errs_ms)
+
+    # 2. default_models (only)
+    cfg_dm = _valid_cfg()
+    cfg_dm["enabled_agents"][0]["config"]["models"]["model_services"] = ["test_cat.cap_gateway.coding_default"]
+    cfg_dm["enabled_agents"][0]["config"]["default_models"]["default_model"] = "test_cat.cap_gateway.coding_opus"
+    errs_dm = _validate(cfg_dm, pilot_model_services={"coding_opus"})
+    assert any("pilot_model_service_users" in e and "default_models.default_model" in e for e in errs_dm)
+
+    # 3. smart_defaults.tiers[].recommended_model (with [1m] suffix too)
+    cfg_sd = _valid_cfg()
+    cfg_sd["enabled_agents"][0]["config"]["models"]["model_services"] = ["test_cat.cap_gateway.coding_default"]
+    cfg_sd["enabled_agents"][0]["config"]["default_models"]["default_model"] = "test_cat.cap_gateway.coding_default"
+    cfg_sd["smart_defaults"] = {
+        "budget_id": "b1",
+        "tiers": [
+            {
+                "spending_percentage": 0.5,
+                "recommended_agent": "CODING_AGENT_CLAUDE_CODE",
+                "recommended_model": "test_cat.cap_gateway.coding_opus[1m]",
+            }
+        ],
+    }
+    errs_sd = _validate(cfg_sd, pilot_model_services={"coding_opus"})
+    assert any("pilot_model_service_users" in e and "recommended_model" in e for e in errs_sd)
+
+    # 4. validate_repo_env reads terraform.pilot_model_service_users.keys() from kit.yaml
+    (tmp_path / "config" / "dev").mkdir(parents=True)
+    (tmp_path / "bundles" / "core" / "resources").mkdir(parents=True)
+    (tmp_path / "config" / "dev" / "coding-agent-config.json").write_text(
+        json.dumps(_valid_cfg()), encoding="utf-8"
+    )
+    (tmp_path / "config" / "dev" / "kit.yaml").write_text(
+        'catalog: "test_cat"\n'
+        "terraform:\n"
+        "  extra_model_services:\n"
+        '    - "coding_opus"\n'
+        "  pilot_model_service_users:\n"
+        "    coding_opus:\n"
+        '      - "alice@example.com"\n',
+        encoding="utf-8",
+    )
+    ms_text = (REPO / "bundles" / "core" / "resources" / "model_services.yml").read_text(encoding="utf-8")
+    (tmp_path / "bundles" / "core" / "resources" / "model_services.yml").write_text(ms_text, encoding="utf-8")
+    ms_dev = REPO / "bundles" / "core" / "resources" / "model_services_dev.yml"
+    if ms_dev.is_file():
+        (tmp_path / "bundles" / "core" / "resources" / "model_services_dev.yml").write_text(
+            ms_dev.read_text(encoding="utf-8"), encoding="utf-8"
+        )
+    repo_errs = cac.validate_repo_env(tmp_path, "dev")
+    assert any("pilot_model_service_users" in e and "coding_opus" in e for e in repo_errs)
+
+
+def test_validate_kill_switch_services_refuses_undefined_service_m28() -> None:
+    """Step 13 fold-in (2026-12-01 20:05Z, kills M28): shared kill validator refuses an undefined service."""
+    errs = cac.validate_kill_switch_services(
+        ["coding_ghost"],
+        env="prod",
+        extra_model_services=["coding_ghost"],
+        defined_model_services=["coding_default", "coding_fast", "coding_codex", "cap_assistant"],
+    )
+    assert any("coding_ghost" in e and "not a defined model service in bundles/core" in e for e in errs)
+
+    # Also verified via validate_coding_agent_config(kill_switch_services=...)
+    cfg_errs = _validate(
+        _valid_cfg(),
+        extra_model_services=("coding_ghost",),
+        defined_model_services=("coding_default", "coding_fast", "coding_codex", "cap_assistant"),
+        kill_switch_services=("coding_ghost",),
+    )
+    assert any("coding_ghost" in e and "not a defined model service in bundles/core" in e for e in cfg_errs)

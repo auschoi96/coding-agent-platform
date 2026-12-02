@@ -38,8 +38,11 @@ def _load_prove_module():
 
 
 def _gnu_coreutils() -> bool:
-    stat_out = subprocess.run(["stat", "--version"], capture_output=True, text=True)
-    sha_out = subprocess.run(["sha256sum", "--version"], capture_output=True, text=True)
+    try:
+        stat_out = subprocess.run(["stat", "--version"], capture_output=True, text=True)
+        sha_out = subprocess.run(["sha256sum", "--version"], capture_output=True, text=True)
+    except OSError:
+        return False
     return stat_out.returncode == 0 and "GNU" in stat_out.stdout and sha_out.returncode == 0
 
 
@@ -54,11 +57,19 @@ def _suite_task_names(suite_yaml: Path) -> list[str]:
 
 
 def test_from_session_reuses_hardened_from_pr_verifier_verbatim():
-    """from-session keeps verify.sh and run_tests.py byte-for-byte identical to from-pr's hardened copies."""
-    for name in ("verify.sh", "run_tests.py"):
-        assert (FROM_SESSION / "tests" / name).read_bytes() == (FROM_PR / "tests" / name).read_bytes(), (
-            f"from-session/tests/{name} drifted from from-pr/tests/{name}"
-        )
+    """from-session keeps run_tests.py and the integrity + runner prefix of verify.sh byte-for-byte identical to from-pr."""
+    assert (FROM_SESSION / "tests" / "run_tests.py").read_bytes() == (FROM_PR / "tests" / "run_tests.py").read_bytes(), (
+        "from-session/tests/run_tests.py drifted from from-pr/tests/run_tests.py"
+    )
+    runner_marker = 'python3 -I "$here/run_tests.py" "${CAP_TEST_RUNNER:-}" "$app" "$results" "${targets[@]}"\n'
+    pr_text = (FROM_PR / "tests" / "verify.sh").read_text(encoding="utf-8")
+    sess_text = (FROM_SESSION / "tests" / "verify.sh").read_text(encoding="utf-8")
+    assert runner_marker in pr_text and runner_marker in sess_text
+    pr_prefix = pr_text.split(runner_marker, 1)[0] + runner_marker
+    sess_prefix = (
+        sess_text.split(runner_marker, 1)[0] + runner_marker
+    ).replace(" metrics=${CAP_METRICS:-$here/metrics.json}\n", "\n", 1)
+    assert sess_prefix == pr_prefix, "from-session/tests/verify.sh integrity + test-runner prefix drifted from from-pr/tests/verify.sh"
 
 
 def test_harbor_lint_passes_on_template_and_example_task(tmp_path):
@@ -371,8 +382,11 @@ def test_from_session_proof_fixtures_lint_match_template_and_pass_three_point():
     assert (proof_root / "README.md").is_file()
 
     for fixture in (good, weak):
-        for rel in ("environment/Dockerfile", "tests/verify.sh", "tests/run_tests.py"):
+        for rel in ("environment/Dockerfile", "tests/run_tests.py"):
             assert (fixture / rel).read_bytes() == (FROM_SESSION / rel).read_bytes(), f"{fixture.name}/{rel} drifted from template"
+        assert (fixture / "tests" / "verify.sh").read_bytes() == (FROM_PR / "tests" / "verify.sh").read_bytes(), (
+            f"{fixture.name}/tests/verify.sh drifted from from-pr/tests/verify.sh"
+        )
 
     for rel in (
         "instruction.md",

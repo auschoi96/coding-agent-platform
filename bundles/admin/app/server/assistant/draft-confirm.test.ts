@@ -184,4 +184,185 @@ describe('DraftConfirmStore (ephemeral HMAC-SHA256 & replay protection)', () => 
       error: DRAFT_REPLAY_ERROR,
     });
   });
+
+  it('binds editsJson, installedDigest, baseRelease, diffLines, kitYamlHasComments, and touchesAccess in HMAC for edit_inputs & set_harness_models', () => {
+    const store = new DraftConfirmStore();
+    const baseRelease = 'a'.repeat(64);
+    const installedDigest = 'b'.repeat(64);
+    const editsJson = JSON.stringify([
+      { file: 'kit.yaml', op: 'add_unique', path: ['terraform', 'model_service_users'], value: 'bob@example.com' },
+    ]);
+    const diffLines = [
+      {
+        file: 'kit.yaml',
+        path: 'terraform.model_service_users',
+        op: 'add_unique' as const,
+        oldValue: ['alice@example.com'],
+        newValue: ['alice@example.com', 'bob@example.com'],
+        accessImpact: true,
+      },
+    ];
+
+    const proposal = store.signDraftProposal({
+      userId: 'alice@example.com',
+      sessionId: 'sess-edit',
+      action: 'edit_inputs',
+      displayAction: 'set_model_service_users',
+      changeId: 'chg-edit-1',
+      summary: 'Edit kit.yaml (1 change)',
+      touchesAccess: true,
+      params: { changeId: 'chg-edit-1', files: ['kit.yaml'], opCount: 1 },
+      editsJson,
+      installedDigest,
+      baseRelease,
+      diffLines,
+      kitYamlHasComments: true,
+    });
+
+    expect(proposal.displayAction).toBe('set_model_service_users');
+    expect(proposal.diffLines).toEqual(diffLines);
+    expect(proposal.kitYamlHasComments).toBe(true);
+    expect(proposal.installedDigest).toBe(installedDigest);
+    expect(proposal.baseRelease).toBe(baseRelease);
+
+    const verified = store.verifyDraftProposal(proposal.proposalToken, 'alice@example.com', 'sess-edit');
+    expect(verified.ok).toBe(true);
+    if (verified.ok) {
+      expect(verified.proposal.editsJson).toBe(editsJson);
+      expect(verified.proposal.installedDigest).toBe(installedDigest);
+      expect(verified.proposal.baseRelease).toBe(baseRelease);
+      expect(verified.proposal.diffLines).toEqual(diffLines);
+      expect(verified.proposal.kitYamlHasComments).toBe(true);
+      expect(verified.proposal.touchesAccess).toBe(true);
+    }
+
+    // Tampering with editsJson or installedDigest breaks HMAC
+    const [payloadB64, sigB64] = proposal.proposalToken.split('.');
+    const decoded = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as Record<string, unknown>;
+    const tamperedB64 = Buffer.from(JSON.stringify({ ...decoded, installedDigest: 'c'.repeat(64) }), 'utf8').toString(
+      'base64url'
+    );
+    const tampered = store.verifyDraftProposal(`${tamperedB64}.${sigB64}`, 'alice@example.com', 'sess-edit');
+    expect(tampered).toEqual({ ok: false, status: 410, error: DRAFT_EXPIRED_ERROR });
+
+    // Refuses signing edit_inputs without non-empty SHA-256 installedDigest or diffLines
+    expect(() =>
+      store.signDraftProposal({
+        userId: 'alice@example.com',
+        sessionId: 'sess-edit',
+        action: 'edit_inputs',
+        changeId: 'chg-no-digest',
+        summary: 'Edit',
+        touchesAccess: false,
+        params: {},
+        editsJson,
+        installedDigest: '',
+        baseRelease,
+        diffLines,
+        kitYamlHasComments: false,
+      })
+    ).toThrow(/installedDigest SHA-256 is required/i);
+
+    expect(() =>
+      store.signDraftProposal({
+        userId: 'alice@example.com',
+        sessionId: 'sess-edit',
+        action: 'set_harness_models',
+        changeId: 'chg-no-diff',
+        summary: 'Set models',
+        touchesAccess: false,
+        params: {},
+        editsJson: JSON.stringify({ agent: 'CODING_AGENT_CODEX', model_services: ['cat.cap_gateway.coding_codex'] }),
+        installedDigest,
+        baseRelease,
+        diffLines: [],
+        kitYamlHasComments: false,
+      })
+    ).toThrow(/non-empty diffLines are required/i);
+  });
+
+  it('requires strict acknowledgedRisks === true on offer_system_ai_model confirmation and preserves nonce on unacknowledged attempts', () => {
+    const secret = Buffer.from('0123456789abcdef0123456789abcdef');
+    const store = new DraftConfirmStore({ secret });
+    const baseRelease = 'a'.repeat(64);
+    const installedDigest = 'b'.repeat(64);
+    const editsJson = JSON.stringify({
+      agent: 'CODING_AGENT_CLAUDE_CODE',
+      model: 'system.ai.databricks-claude-sonnet-4-5',
+      acknowledged_risks: true,
+    });
+    const diffLines = [
+      {
+        file: 'coding-agent-config.json',
+        path: 'enabled_agents[CODING_AGENT_CLAUDE_CODE].config.models.model_services',
+        op: 'add_unique' as const,
+        oldValue: ['cat.cap_gateway.coding_default'],
+        newValue: ['cat.cap_gateway.coding_default', 'system.ai.databricks-claude-sonnet-4-5'],
+        accessImpact: false,
+      },
+    ];
+
+    expect(() =>
+      store.signDraftProposal({
+        userId: 'alice@example.com',
+        sessionId: 'sess-sysai',
+        action: 'offer_system_ai_model',
+        changeId: 'chg-offer-bad-safety',
+        summary: 'Offer model',
+        touchesAccess: false,
+        isSafetyControl: false,
+        params: {},
+        editsJson,
+        installedDigest,
+        baseRelease,
+        diffLines,
+        kitYamlHasComments: false,
+      })
+    ).toThrow(/isSafetyControl: true/);
+
+    const proposal = store.signDraftProposal({
+      userId: 'alice@example.com',
+      sessionId: 'sess-sysai',
+      action: 'offer_system_ai_model',
+      changeId: 'chg-offer-1',
+      summary: 'Offer direct system.ai model',
+      touchesAccess: false,
+      params: { agent: 'CODING_AGENT_CLAUDE_CODE', model: 'system.ai.databricks-claude-sonnet-4-5' },
+      editsJson,
+      installedDigest,
+      baseRelease,
+      diffLines,
+      kitYamlHasComments: false,
+    });
+
+    expect(proposal.isSafetyControl).toBe(true);
+    expect(proposal.requiresRiskAcknowledgement).toBe(true);
+
+    // Omitted, false, "true", 1, null -> ALL refused with 400 and nonce NOT consumed
+    for (const badAck of [undefined, false, 'true', 1, null, {}]) {
+      const denied = store.verifyDraftProposal(proposal.proposalToken, 'alice@example.com', 'sess-sysai', {
+        acknowledgedRisks: badAck,
+      });
+      expect(denied).toEqual({
+        ok: false,
+        status: 400,
+        error: 'Explicit risk acknowledgement (acknowledgedRisks: true) is required to confirm this draft',
+      });
+    }
+
+    // Strict boolean true succeeds once, then replay is 409
+    const confirmed = store.verifyDraftProposal(proposal.proposalToken, 'alice@example.com', 'sess-sysai', {
+      acknowledgedRisks: true,
+    });
+    expect(confirmed.ok).toBe(true);
+    if (confirmed.ok) {
+      expect(confirmed.proposal.isSafetyControl).toBe(true);
+      expect(confirmed.proposal.requiresRiskAcknowledgement).toBe(true);
+    }
+
+    const replay = store.verifyDraftProposal(proposal.proposalToken, 'alice@example.com', 'sess-sysai', {
+      acknowledgedRisks: true,
+    });
+    expect(replay).toEqual({ ok: false, status: 409, error: DRAFT_REPLAY_ERROR });
+  });
 });

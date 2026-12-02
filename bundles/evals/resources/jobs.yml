@@ -23,6 +23,9 @@ resources:
       # Up to 3 runs at once, so a manual run doesn't make the canary queue (queue time counts against the harbor task's timeout)
       # and comparison rounds don't wait on each other.
       max_concurrent_runs: 3
+      permissions:
+        - level: CAN_MANAGE_RUN
+          group_name: cap-benchmark-runners-${var.environment}
       # The nightly canary (bundle variables canary_cron, canary_pause_status).
       schedule:
         quartz_cron_expression: ${var.canary_cron}
@@ -376,6 +379,9 @@ resources:
       # Up to 3 runs at once, so a manual run doesn't make a change run queue (queue time counts against the harbor task's timeout)
       # and comparison rounds don't wait on each other.
       max_concurrent_runs: 3
+      permissions:
+        - level: CAN_MANAGE_RUN
+          group_name: cap-benchmark-runners-${var.environment}
       parameters:
         - name: suite
           default: ${var.eval_suite}
@@ -932,6 +938,8 @@ resources:
           default: ""
         - name: suite_goal
           default: ""
+        - name: metrics_json
+          default: ""
       environments:
         - environment_key: harbor
           spec: *harbor_env
@@ -973,6 +981,7 @@ resources:
               - allowed_tools=Bash,Read,Edit,Write,Glob,Grep,NotebookEdit,TodoWrite,Agent,WebFetch,Skill
               - --work-type={{job.parameters.work_type}}
               - --suite-goal={{job.parameters.suite_goal}}
+              - --metrics-json={{job.parameters.metrics_json}}
 
     cap_draft_change:
       name: cap-draft-change

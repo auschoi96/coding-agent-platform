@@ -5,6 +5,25 @@ export type { AgentView, BundleView, ConfigView, KitEnv, ServiceView };
 
 export const KIT_BUNDLES = ['cap-core', 'cap-admin', 'cap-telemetry', 'cap-evals'] as const;
 
+// Cap analytics queries at 115 s (the Databricks Apps proxy ends a request at 120 s) so the app fails in its own words
+// first, and bound warehouse startup at 60_000 ms so a slow start fails with the warehouse's own message before the
+// 115 s cap. Verified in @databricks/appkit 0.84.0:
+// - dist/plugins/analytics/defaults.js (queryDefaults: 1 h cache TTL, 3 retries, 18 s timeout)
+// - dist/plugins/analytics/analytics.js:~200-249, dist/plugin/plugin.js:301-317 (streaming path bounds ensureWarehouseRunning),
+//   and dist/plugin/plugin.js:393 (_buildExecutionConfig deep-merges this.config).
+// Never set cache.cacheKey here (would replace the per-user OBO cache key for every query).
+// Note: the ARROW_STREAM path keeps queryDefaults.cache.ttl (1 h), but this app only uses JSON_ARRAY (swr-query.ts:85-94).
+export const ANALYTICS_PLUGIN_CONFIG = {
+  timeout: 115_000,
+  warehouseStartupTimeoutMs: 60_000,
+  cache: { ttl: 300 },
+  retry: { attempts: 2 },
+};
+
+export function isEvalLaunchAllowed(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.CAP_ALLOW_EVAL_LAUNCH === 'true';
+}
+
 export function kitEnv(env: NodeJS.ProcessEnv = process.env): KitEnv {
   const host = env.DATABRICKS_HOST ?? '';
   return {
@@ -12,7 +31,23 @@ export function kitEnv(env: NodeJS.ProcessEnv = process.env): KitEnv {
     kitFolder: env.CAP_KIT_FOLDER ?? '',
     target: env.CAP_BUNDLE_TARGET ?? 'dev',
     probeAppId: env.CAP_PROBE_APP_ID ?? '',
+    evalAppId: env.CAP_EVAL_APP_ID ?? '',
+    workspaceId: (env.CAP_WORKSPACE_ID ?? env.DATABRICKS_WORKSPACE_ID ?? '').trim() || undefined,
     workspaceUrl: host && !host.startsWith('http') ? `https://${host}` : host,
+  };
+}
+
+export interface AppActionsEnv {
+  allowEvalLaunchRaw: string | undefined;
+  maxLaunchUsdRaw: string | undefined;
+  dailyUsdCapRaw: string | undefined;
+}
+
+export function appActionsEnv(env: NodeJS.ProcessEnv = process.env): AppActionsEnv {
+  return {
+    allowEvalLaunchRaw: env.CAP_ALLOW_EVAL_LAUNCH,
+    maxLaunchUsdRaw: env.CAP_MAX_LAUNCH_USD,
+    dailyUsdCapRaw: env.CAP_EVAL_DAILY_USD_CAP,
   };
 }
 

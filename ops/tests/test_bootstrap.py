@@ -152,6 +152,7 @@ class Workspace:
                                      "delta.logRetentionDuration": "interval 3650 days"}  # DESCRIBE DETAIL's, as Terraform makes it
         self.statements: list[tuple[str, dict]] = []  # every statement the notebook ran, with its parameters
         self.statement_states = ["SUCCEEDED"]  # the states execute_statement, then get_statement, answer in turn
+        self.gate_rows = [("job-77", "regression", "change:chg-7", "2026-12-01 10:00:00")]  # harbor_gate_results: run_id, verdict, variant, gated_at
         self.cancelled: list[str] = []
         self.statement_execution = SimpleNamespace(execute_statement=self.execute_statement, get_statement=self.get_statement,
                                                    cancel_execution=self.cancelled.append)
@@ -228,6 +229,10 @@ class Workspace:
             rows = [[str(sum(1 for r in self.approval_rows if r["change_id"] == params["change_id"] and r["sha"] == params["sha"]))]]
         elif statement.startswith("SELECT count(*) FROM IDENTIFIER(:tbl)"):
             rows = [[str(sum(1 for r in self.expiry_rows if r["secret_id"] == params["secret_id"]))]]
+        elif statement.startswith("SELECT verdict, variant, CAST(gated_at AS STRING) FROM IDENTIFIER(:gates)"):  # an approval's linked eval run
+            if "gates" in self.refused:
+                raise PermissionDenied("a response body, LEAKED-TEXT")
+            rows = [list(r[1:]) for r in self.gate_rows if r[0] == params["run"]][-1:]  # the fake's rows are each run's latest
         elif statement.startswith("INSERT INTO IDENTIFIER(:tbl) (change_id"):  # an approval (PR-2b-3b)
             self.approval_rows.append({k: v for k, v in params.items() if k != "tbl"})
         elif statement.startswith("INSERT INTO IDENTIFIER(:tbl)"):
@@ -395,6 +400,10 @@ class Workspace:
                 raise PermissionDenied("User is not allowed to reset job")
             self.deploy_jobs[body["job_id"]]["settings"] = {**json.loads(json.dumps(body["new_settings"])), "format": "MULTI_TASK"}
             self.writes.append(("job reset", body["job_id"]))
+            return {}
+        if path == "/api/2.2/jobs/update":  # remove's pause of the nightly drift check: new_settings' top-level fields replace the Job's
+            self.deploy_jobs[body["job_id"]]["settings"].update(json.loads(json.dumps(body["new_settings"])))
+            self.writes.append(("job update", body["job_id"]))
             return {}
         if path == "/api/2.2/jobs/runs/list":
             if query.get("active_only") != "true":  # every run, newest first (PR-4b-4's "the Job's latest run")
@@ -2619,9 +2628,11 @@ def test_install_makes_the_deploy_job_from_the_stored_release(ws, kit):
         "--mode", "{{job.parameters.mode}}", "--dry-run={{job.parameters.dry_run}}", "--discard-history={{job.parameters.discard_history}}",
         "--job-run", "{{job.run_id}}", "--config", f"{releases}/config/prod", "--change-id={{job.parameters.change}}",
         "--plan-run={{job.parameters.plan_run}}", "--approvers-group", next(iter(ws.account_groups))]}
-    # PR-2a-7: Job parameters pick the mode, bootstrap by default, so a run-now never overrides the argv cap-deploy checks. PR-2b-3b adds
+    # PR-2a-7: Job parameters pick the mode (drift-check by default), so a run-now never overrides the argv cap-deploy checks. PR-2b-3b adds
     # the change and the plan run (empty by default), and binds the approvers group as a literal, which a run-now can't swap.
-    assert settings["parameters"] == [{"name": "mode", "default": "bootstrap"}, {"name": "dry_run", "default": "false"},
+    # The nightly drift check: shipped paused at 03:30 UTC, and the mode's default is drift-check, since a scheduled run takes the defaults
+    assert settings["schedule"] == {"quartz_cron_expression": "0 30 3 * * ?", "timezone_id": "UTC", "pause_status": "PAUSED"}
+    assert settings["parameters"] == [{"name": "mode", "default": "drift-check"}, {"name": "dry_run", "default": "false"},
                                       {"name": "discard_history", "default": "false"}, {"name": "change", "default": ""},
                                       {"name": "plan_run", "default": ""}]
     assert wheel == f"cap_kit_ops-0.1.0+{kit['commit'][:12]}-py3-none-any.whl"
@@ -3198,6 +3209,90 @@ def test_install_starts_its_run_as_a_bootstrap_explicitly(ws, kit):
     assert ws.run_now_params == [bootstrap.BOOTSTRAP_RUN]
 
 
+# ---- the nightly drift check: the Job's schedule, shipped paused, and its mode default ----
+
+def test_a_reset_keeps_the_admins_choice_for_the_nightly_check(ws, kit):
+    installed_job(ws, kit)
+    ws.deploy_jobs[1000]["settings"]["schedule"]["pause_status"] = "UNPAUSED"  # resumed on the Job's page
+    out, results = run(ws, mode="install", release=kit["anchor"], source=notebook(kit), confirm="yes", warehouse="wh1",
+                       trace_table=INSTALL_TRACE)
+    assert ws.deploy_jobs[1000]["settings"]["schedule"]["pause_status"] == "UNPAUSED"
+    assert "nightly drift check is on, daily at 03:30 UTC" in next(r["detail"] for r in out["rows"] if r["step"] == "deploy job")
+
+
+def test_a_job_from_before_the_check_gets_it_paused(ws, kit):
+    installed_job(ws, kit)
+    del ws.deploy_jobs[1000]["settings"]["schedule"]  # a Job an earlier release made
+    out, _ = run(ws, mode="install", release=kit["anchor"], source=notebook(kit), confirm="yes", warehouse="wh1", trace_table=INSTALL_TRACE)
+    assert ws.deploy_jobs[1000]["settings"]["schedule"]["pause_status"] == "PAUSED"
+    assert "nightly drift check is off (paused)" in next(r["detail"] for r in out["rows"] if r["step"] == "deploy job")
+
+
+def test_install_queues_behind_a_drift_check_instead_of_watching_it(ws, kit):
+    """A drift check only plans: install must start its own bootstrap run (which queues behind it), never take the check for itself."""
+    installed_job(ws, kit)
+    params = [{"name": "mode", "default": "drift-check"}]  # a scheduled run takes the defaults
+    ws.active_runs = [{"run_id": 4000, "job_id": 1000, "start_time": 1, "status": {"state": "RUNNING"}, "job_parameters": params}]
+    before = len(ws.run_now_params)
+    out, results = run(ws, mode="install", release=kit["anchor"], source=notebook(kit), warehouse="wh1", trace_table=INSTALL_TRACE)
+    assert ws.run_now_params[before:] == [bootstrap.BOOTSTRAP_RUN] and out["deploy_run"] != 4000
+    assert any(r["step"] == "deploy run" and "nightly drift check" in r["detail"] for r in out["rows"])
+
+
+def test_the_removal_pauses_the_nightly_check_before_its_run(ws, kit):
+    installed_for_removal(ws, kit)
+    ws.deploy_jobs[1000]["settings"]["schedule"]["pause_status"] = "UNPAUSED"
+    out, _ = remove_run(ws, kit)
+    assert ws.deploy_jobs[1000]["settings"]["schedule"]["pause_status"] == "UNPAUSED"  # a dry run removes nothing, and pauses nothing
+    out, results = remove_run(ws, kit, the_word(out))
+    assert ws.deploy_jobs[1000]["settings"]["schedule"]["pause_status"] == "PAUSED" and results["nightly check"] == "DONE"
+    writes = [w[0] for w in ws.writes]
+    assert writes.index("job update") < len(writes) - 1 - writes[::-1].index("run now")  # paused before the removal's run
+
+
+def test_repin_and_the_other_writes_dont_wait_on_a_drift_check(ws, kit):
+    """idle() (approve, apply, upgrade, approvals-table, repin) lets a running drift check be: it only plans, and the next run queues behind
+    it; anything else going still stops them."""
+    at, _ = changed(ws, kit)
+    ws.approvals_table_id = "ffffffff-1111-4222-8333-444455556666"
+    job_id = next(iter(ws.deploy_jobs))
+    ws.active_runs = [{"run_id": 77, "job_id": job_id, "status": {"state": "RUNNING"}, "job_parameters": [{"name": "mode", "default": "drift-check"}]}]
+    out, results = repin_run(ws, kit, f"repin prod {PIN[:12]} to ffffffff-111")
+    assert "run 77 of cap-deploy-prod is" not in json.dumps(out["rows"])
+
+
+def test_a_removal_queues_behind_a_drift_check_instead_of_stopping(ws, kit):
+    installed_for_removal(ws, kit)
+    ws.active_runs = [{"run_id": 4000, "job_id": 1000, "start_time": 1, "status": {"state": "RUNNING"},
+                       "job_parameters": [{"name": "mode", "default": "drift-check"}]}]
+    runs = list(ws.run_now_params)
+    out, results = remove_run(ws, kit)
+    assert "stopped" not in results and ws.run_now_params == runs + [bootstrap.REMOVE_DRY]
+
+
+def test_every_run_the_notebook_starts_names_its_mode():
+    """The Job's mode defaults to drift-check (the schedule's), so a run started without a mode would only plan: every start_run passes
+    one of these, and each names a mode that isn't drift-check."""
+    import inspect
+
+    source = inspect.getsource(bootstrap)
+    calls = re.findall(r"start_run\(client, job_id, ([^,]+),", source)
+    allowed = {"BOOTSTRAP_RUN", "REMOVE_GO", "REMOVE_DRY", "plan_run_params(change_id)", "apply_run_params(change_id", "dict(TABLE_RUN)"}
+    assert calls and {c.strip() for c in calls} <= allowed, calls
+    for params in (bootstrap.BOOTSTRAP_RUN, bootstrap.REMOVE_GO, bootstrap.REMOVE_DRY, bootstrap.plan_run_params("c"),
+                   bootstrap.apply_run_params("c", "1"), bootstrap.TABLE_RUN):
+        assert params.get("mode") in ("bootstrap", "remove", "plan", "apply", "approvals-table"), params
+
+
+def test_no_doc_starts_cap_deploy_without_a_mode():
+    """The docs' and the kit-admin skill's commands: a run-now of cap-deploy-<env> must name its mode, or it runs the drift check."""
+    paths = [REPO / "README.md", *sorted((REPO / "docs").glob("*.md")), *sorted((REPO / ".agents/skills/kit-admin").glob("*.md"))]
+    for path in paths:
+        for n, line in enumerate(path.read_text().splitlines(), 1):
+            if "cap-deploy" in line and "run-now" in line:
+                assert '"mode"' in line or "mode:" in line, f"{path.name}:{n}: a run-now of cap-deploy without a mode"
+
+
 def test_remove_runs_a_dry_run_first_and_gives_a_word_naming_it(ws, kit):
     installed_for_removal(ws, kit)
     out, results = remove_run(ws, kit)
@@ -3513,6 +3608,42 @@ def test_approve_plans_the_change_shows_its_envelope_and_gives_a_word(ws, kit):
     assert "developer pins changed" in todo["detail"] and "add-only USE_CATALOG" in todo["detail"] and ws.approval_rows == []
 
 
+def test_approve_shows_remote_drift_from_plan_steps(ws, kit):
+    changed(ws, kit)
+    drift_line = "This undoes a change made outside the kit: core resources.jobs.j field timeout_seconds (live: 100 -> repo: 200)."
+    ws.next_run["logs"] += json.dumps({"step": "card", "t": 9.2, "remote_drift": [drift_line]}) + "\n"
+    out, results = approve_run(ws, kit)
+    assert results["approve"] == "TODO", out["rows"]
+    rows = {r["step"]: r["detail"] for r in out["rows"]}
+    assert json.loads(rows["envelope remote drift"]) == {"remote_drift": [drift_line]}
+    todo = next(r for r in out["rows"] if r["step"] == "approve")
+    assert "This undoes a change made outside the kit" in todo["detail"]
+
+
+def test_unicode_15_1_pinned_table_escapes_and_refuses_0890_13439_on_py310():
+    """Decision 3 + 19:01Z py3.10 fold-in: Python 3.10 (unicodedata 13.0.0) escapes and refuses Unicode 14/15 Cf & Default_Ignorable."""
+    import importlib.util
+    import sys
+
+    spec = importlib.util.spec_from_file_location("changes_py310", OPS / "cap_kit_ops/changes.py")
+    changes = importlib.util.module_from_spec(spec)
+    sys.modules["changes_py310"] = changes
+    spec.loader.exec_module(changes)
+
+    for cp, tok in ((0x0890, "<U+0890>"), (0x13439, "<U+13439>"), (0xE0080, "<U+E0080>"), (0xE0FFF, "<U+E0FFF>")):
+        ch = chr(cp)
+        assert changes.is_pinned_unicode_15_1_cf_or_default_ignorable(cp) is True
+        assert changes.is_invisible_unicode_codepoint(cp) is True
+        assert changes.escape_invisible_unicode(f"a{ch}b") == f"a{tok}b"
+        raw_probs = changes.check_config_invisible_unicode(f'{{"default_agent": "x{ch}y"}}\n')
+        assert raw_probs and f"U+{cp:04X}" in raw_probs[0], raw_probs
+        esc_str = f"\\u{cp:04x}" if cp <= 0xFFFF else f"\\U{cp:08x}"
+        esc_probs = changes.check_config_invisible_unicode(f'{{"default_agent": "x{esc_str}y"}}\n')
+        assert esc_probs and f"U+{cp:04X}" in esc_probs[0], esc_probs
+        yaml_probs = changes.check_plain_yaml(f'k: "x{ch}y"\n')
+        assert yaml_probs and f"U+{cp:04X}" in yaml_probs[0], yaml_probs
+
+
 def test_the_word_inserts_the_approval_as_you_and_reads_it_back(ws, kit):
     at, step_ = changed(ws, kit)
     out, _ = approve_run(ws, kit)
@@ -3523,8 +3654,68 @@ def test_the_word_inserts_the_approval_as_you_and_reads_it_back(ws, kit):
     assert len(ws.run_now_params) == runs_before  # no second plan run
     [row] = ws.approval_rows
     assert row == {"change_id": CHG, "env": "prod", "base_release": BASE_REL, "base_inputs": BASE_IN, "tree_release": kit["anchor"],
-                   "tree_inputs": TREE_IN, "sha": step_["sha256"], "note": f"plan run {word.split()[-1]}, approved in the bootstrap notebook"}
-    assert out["approved"]["plan_run"] == int(word.split()[-1])
+                   "tree_inputs": TREE_IN, "sha": step_["sha256"], "verdict_id": "",
+                   "note": f"plan run {word.split()[-1]}, approved in the bootstrap notebook"}
+    assert out["approved"]["plan_run"] == int(word.split()[-1]) and out["approved"]["verdict"] is None
+    insert = next(st for st, _ in ws.statements if st.startswith("INSERT INTO IDENTIFIER(:tbl) (change_id"))
+    assert "NULLIF(:verdict_id, '')" in insert  # blank is NULL in the table, as before verdict_id was written
+    assert not [st for st, _ in ws.statements if "harbor_gate_results" in st or ":gates" in st]  # nothing linked: no gate read
+    assert "no eval run linked" in next(r["detail"] for r in out["rows"] if r["step"] == "approve" and r["result"] == "DONE")
+
+
+def test_an_approval_links_the_eval_run_it_relied_on_and_shows_what_that_run_said(ws, kit):
+    changed(ws, kit)
+    word = approve_word_of(approve_run(ws, kit)[0])
+    out, results = approve_run(ws, kit, confirm=word, verdict="job-77")
+    assert results["approve"] == "DONE", out["rows"]
+    [row] = ws.approval_rows
+    assert row["verdict_id"] == "job-77"
+    gate = next(p for st, p in ws.statements if st.startswith("SELECT verdict, variant"))
+    assert gate == {"gates": f"{CATALOG}.cap_evals.harbor_gate_results", "run": "job-77"}
+    read = next(st for st, _ in ws.statements if st.startswith("SELECT verdict, variant"))
+    assert "QUALIFY row_number() OVER (PARTITION BY run_id ORDER BY gated_at DESC) = 1" in read  # the latest row of a repaired gate
+    assert "WHERE run_id = :run " in read and "job-77" not in read  # bound as a parameter, never in the statement's text
+    assert out["approved"]["verdict"] == {"run_id": "job-77", "verdict": "regression", "variant": "change:chg-7",
+                                          "gated_at": "2026-12-01 10:00:00"}
+    done = next(r["detail"] for r in out["rows"] if r["step"] == "approve" and r["result"] == "DONE")
+    assert "linked eval run job-77: verdict regression, variant change:chg-7, gated 2026-12-01 10:00:00" in done  # shown, never judged
+
+
+@pytest.mark.parametrize("verdict, refused, says", [
+    ("job 77", None, "isn't an eval run's id"),
+    ("job-77'; DROP", None, "isn't an eval run's id"),
+    ("x" * 129, None, "isn't an eval run's id"),
+    ("job-404", None, f"no gate run in {CATALOG}.cap_evals.harbor_gate_results has run_id job-404"),
+    ("job-77", "gates", "can't be read as you (PermissionDenied)"),
+])
+def test_an_eval_run_that_isnt_one_or_cant_be_read_inserts_nothing(ws, kit, verdict, refused, says):
+    changed(ws, kit)
+    word = approve_word_of(approve_run(ws, kit)[0])
+    if refused:
+        ws.refused.add(refused)
+    out, results = approve_run(ws, kit, confirm=word, verdict=verdict)
+    assert results["stopped"] == "STOP" and says in out["rows"][-1]["detail"], out["rows"][-1]
+    assert ws.approval_rows == [] and "LEAKED-TEXT" not in json.dumps(out)
+    if "isn't an eval run's id" in says:  # refused by the regex before the gate table is read
+        assert not [st for st, _ in ws.statements if ":gates" in st]
+
+
+def test_a_non_approvers_eval_run_is_never_read(ws, kit):
+    """The approver check comes first: a person apply wouldn't count never gets the gate table read as them."""
+    changed(ws, kit)
+    word = not_a_member(ws, approve_word_of(approve_run(ws, kit)[0]))
+    out, results = approve_run(ws, kit, confirm=word, verdict="job-77")
+    assert results["stopped"] == "STOP" and "you aren't a direct member" in out["rows"][-1]["detail"], out["rows"][-1]
+    assert not [st for st, _ in ws.statements if ":gates" in st] and ws.approval_rows == []
+
+
+def test_a_gate_read_whose_statement_fails_is_refused_without_its_text(ws, kit):
+    changed(ws, kit)
+    word = approve_word_of(approve_run(ws, kit)[0])
+    ws.statement_states = ["FAILED"]
+    out, results = approve_run(ws, kit, confirm=word, verdict="job-77")
+    assert results["stopped"] == "STOP" and "can't be read as you (the statement didn't succeed)" in out["rows"][-1]["detail"]
+    assert "TABLE_OR_VIEW_NOT_FOUND" not in json.dumps(out) and ws.approval_rows == []
 
 
 def another_hash(ws, word):

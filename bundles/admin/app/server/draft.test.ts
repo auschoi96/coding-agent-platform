@@ -25,7 +25,22 @@ vi.mock('@databricks/appkit', () => ({
   }),
 }));
 
-import { DRAFT_JOB_NAME, registerDraftRoutes } from './draft';
+import {
+  DRAFT_JOB_NAME,
+  MAX_SCIM_PRINCIPALS,
+  escapeScimFilterValue,
+  parseDraftSteps,
+  prepareEditEvalSuiteDraft,
+  prepareEditPricesDraft,
+  prepareKillModelServiceDraft,
+  prepareRestoreModelServiceDraft,
+  prepareSetHarnessModelsDraft,
+  prepareSetModelServiceUsersDraft,
+  registerDraftRoutes,
+  validateEditEvalSuiteDraftInput,
+  validateEditPricesDraftInput,
+  verifyPrincipalsExistScim,
+} from './draft';
 
 const ENV = {
   catalog: 'cap_cat',
@@ -991,5 +1006,1813 @@ describe('GET /api/cc/draft/runs/:run OBO gate, Job scoping, and step parsing', 
     expect(String(resTimeout.body.error)).toMatch(/ETIMEDOUT: socket timed out/);
     expect(String(resTimeout.body.error)).not.toMatch(/not set up in this release yet/i);
     expect(String(resTimeout.body.nextAction)).not.toMatch(/Upgrade/i);
+  });
+
+  it('createDraftLauncher supports edit_inputs and set_harness_models with OBO base_release/installed_digest, refuses empty inputs_digest and digest drift with 409', async () => {
+    const { createDraftLauncher, prepareEditInputsDraft } = await import('./draft');
+    const release = 'a'.repeat(64);
+    const digest = 'b'.repeat(64);
+    const kitYaml = [
+      '# Commented kit.yaml',
+      'catalog: "cap_cat"',
+      'workspace_host: "https://ws.example.invalid"',
+      'workspace_id: "7474655965767547"',
+      'account_id: "0d26daa6-5e44-4c97-a497-ef015f91254a"',
+      'warehouse_id: "wh123"',
+      'kit_folder: "/Workspace/Users/sp/kit"',
+      'ci_client_id: "11111111-1111-1111-1111-111111111111"',
+      'probe_client_id: "22222222-2222-2222-2222-222222222222"',
+      'eval_client_id: "33333333-3333-3333-3333-333333333333"',
+      'trial_client_id: "44444444-4444-4444-4444-444444444444"',
+      'terraform:',
+      '  eval_job_deployers: ["users/alice@example.com"]',
+      '  obs_readers: ["alice@example.com"]',
+      '  eval_readers: ["alice@example.com"]',
+      '  model_service_users: ["alice@example.com"]',
+      '  trace_table: "cap_cat.default.otel_spans"',
+      '  trace_view_days: 30',
+      '',
+    ].join('\n');
+    const killSwitch = JSON.stringify({ killed_model_services: [] });
+
+    let currentRelease: string = release;
+    let currentDigest: string | null = digest;
+    const runNowPayloads: Array<Record<string, unknown>> = [];
+    const apiCall = vi.fn((method: string, pathArg: string, _q?: Record<string, string>, payload?: unknown) => {
+      if (pathArg === '/api/2.0/workspace/export') {
+        return Promise.resolve({
+          content: Buffer.from(
+            JSON.stringify({ release: currentRelease, status: 'finished', inputs_digest: currentDigest }),
+            'utf8'
+          ).toString('base64'),
+        });
+      }
+      if (pathArg === '/api/2.2/jobs/list') {
+        return Promise.resolve({ jobs: [{ job_id: 777, settings: { name: 'cap-draft-change' } }] });
+      }
+      if (pathArg === '/api/2.2/jobs/run-now' && method === 'POST') {
+        runNowPayloads.push((payload ?? {}) as Record<string, unknown>);
+        return Promise.resolve({ run_id: 4200 + runNowPayloads.length });
+      }
+      return Promise.reject(new Error(`Unexpected API call: ${method} ${pathArg}`));
+    });
+    const runSql = vi.fn((stmt: string) => {
+      if (stmt.includes('SELECT current_user()')) return Promise.resolve([['alice@example.com']]);
+      if (stmt.includes('/kit.yaml')) return Promise.resolve([[kitYaml]]);
+      if (stmt.includes('/kill-switch.json')) return Promise.resolve([[killSwitch]]);
+      return Promise.resolve([]);
+    });
+
+    const prepared = await prepareEditInputsDraft({
+      catalog: 'cap_cat',
+      target: 'prod',
+      kitFolder: '/Workspace/Users/sp/kit',
+      apiCall,
+      runSql,
+      changeId: 'edit-days-1',
+      ops: [{ file: 'kit.yaml', op: 'set', path: ['terraform', 'trace_view_days'], value: 45 }],
+      note: 'Extend trace window',
+    });
+    expect(prepared.kitYamlHasComments).toBe(true);
+    expect(prepared.touchesAccess).toBe(false);
+    expect(prepared.installedDigest).toBe(digest);
+    expect(prepared.baseRelease).toBe(release);
+
+    const launcher = createDraftLauncher(
+      {
+        catalog: 'cap_cat',
+        kitFolder: '/Workspace/Users/sp/kit',
+        target: 'prod',
+        probeAppId: '',
+        workspaceUrl: 'https://ws.example.invalid',
+        warehouse: 'wh123',
+      },
+      { apiCall, runSql }
+    );
+    const asUser = <T>(_req: Request, fn: () => Promise<T>): Promise<T> => fn();
+    const fakeReq = {} as Request;
+
+    // 1. Happy path edit_inputs launch
+    const launchedEdit = await launcher.launchEditInputs(fakeReq, asUser, {
+      changeId: prepared.changeId,
+      editsJson: prepared.editsJson,
+      note: prepared.note,
+      expectedInstalledDigest: digest,
+      expectedBaseRelease: release,
+    });
+    expect(launchedEdit.action).toBe('edit_inputs');
+    expect(runNowPayloads[0]).toMatchObject({
+      job_id: 777,
+      job_parameters: {
+        action: 'edit_inputs',
+        change_id: 'edit-days-1',
+        base_release: release,
+        installed_digest: digest,
+        edits_json: prepared.editsJson,
+        by: 'alice@example.com',
+      },
+    });
+
+    // 2. Happy path set_harness_models launch
+    const harnessJson = JSON.stringify({
+      agent: 'CODING_AGENT_CODEX',
+      model_services: ['cap_cat.cap_gateway.coding_codex'],
+    });
+    const launchedHarness = await launcher.launchSetHarnessModels(fakeReq, asUser, {
+      changeId: 'harness-1',
+      editsJson: harnessJson,
+      note: 'Update codex',
+      expectedInstalledDigest: digest,
+      expectedBaseRelease: release,
+    });
+    expect(launchedHarness.action).toBe('set_harness_models');
+    expect(runNowPayloads[1]).toMatchObject({
+      job_parameters: {
+        action: 'set_harness_models',
+        change_id: 'harness-1',
+        base_release: release,
+        installed_digest: digest,
+        edits_json: harnessJson,
+        by: 'alice@example.com',
+      },
+    });
+
+    // 3. Digest drift -> HTTP 409, never calls jobs/run-now
+    currentDigest = 'c'.repeat(64);
+    const driftErr = await launcher
+      .launchEditInputs(fakeReq, asUser, {
+        changeId: 'edit-drift',
+        editsJson: prepared.editsJson,
+        note: '',
+        expectedInstalledDigest: digest,
+        expectedBaseRelease: release,
+      })
+      .catch((e: unknown) => e);
+    expect(driftErr).toMatchObject({ status: 409 });
+    expect((driftErr as Error).message).toMatch(/changed since this draft was proposed/i);
+    expect(runNowPayloads).toHaveLength(2);
+
+    // 3b. Base-release drift on upgrade with identical inputs_digest -> HTTP 409, never calls jobs/run-now (kills D2)
+    currentDigest = digest;
+    currentRelease = 'd'.repeat(64);
+    const relDriftEditErr = await launcher
+      .launchEditInputs(fakeReq, asUser, {
+        changeId: 'edit-rel-drift',
+        editsJson: prepared.editsJson,
+        note: '',
+        expectedInstalledDigest: digest,
+        expectedBaseRelease: release,
+      })
+      .catch((e: unknown) => e);
+    expect(relDriftEditErr).toMatchObject({ status: 409 });
+    expect((relDriftEditErr as Error).message).toMatch(/installed release changed since this draft was proposed/i);
+    const relDriftHarnessErr = await launcher
+      .launchSetHarnessModels(fakeReq, asUser, {
+        changeId: 'harness-rel-drift',
+        editsJson: harnessJson,
+        note: '',
+        expectedInstalledDigest: digest,
+        expectedBaseRelease: release,
+      })
+      .catch((e: unknown) => e);
+    expect(relDriftHarnessErr).toMatchObject({ status: 409 });
+    expect((relDriftHarnessErr as Error).message).toMatch(/installed release changed since this draft was proposed/i);
+    expect(runNowPayloads).toHaveLength(2);
+    currentRelease = release;
+
+    // 3c. PERMISSION_DENIED reading cap_ops/inputs -> HTTP 403 (not 500) ending with "ask to be added to the approvers group"
+    const permErr = await prepareEditInputsDraft({
+      catalog: 'cap_cat',
+      target: 'prod',
+      kitFolder: '/Workspace/Users/sp/kit',
+      apiCall,
+      runSql: () =>
+        Promise.reject(
+          Object.assign(
+            new Error('PERMISSION_DENIED: User does not have READ VOLUME on Volume cap_cat.cap_ops.inputs'),
+            {
+              errorCode: 'PERMISSION_DENIED',
+            }
+          )
+        ),
+      changeId: 'edit-perm-denied',
+      ops: [{ file: 'kit.yaml', op: 'set', path: ['terraform', 'trace_view_days'], value: 45 }],
+    }).catch((e: unknown) => e);
+    expect(permErr).toMatchObject({ status: 403 });
+    expect((permErr as Error).message).toContain('your account needs READ_VOLUME on cap_cat.cap_ops.inputs');
+    expect((permErr as Error).message.endsWith('ask to be added to the approvers group')).toBe(true);
+
+    // 4. Empty/null inputs_digest -> HTTP 409 early refusal, never calls jobs/run-now
+    currentDigest = null;
+    const v0LaunchErr = await launcher
+      .launchEditInputs(fakeReq, asUser, {
+        changeId: 'edit-v0',
+        editsJson: prepared.editsJson,
+        note: '',
+      })
+      .catch((e: unknown) => e);
+    expect(v0LaunchErr).toMatchObject({ status: 409 });
+    expect((v0LaunchErr as Error).message).toMatch(/no inputs_digest/i);
+
+    const v0PrepErr = await prepareEditInputsDraft({
+      catalog: 'cap_cat',
+      target: 'prod',
+      kitFolder: '/Workspace/Users/sp/kit',
+      apiCall,
+      runSql,
+      changeId: 'edit-v0',
+      ops: [{ file: 'kit.yaml', op: 'set', path: ['terraform', 'trace_view_days'], value: 45 }],
+    }).catch((e: unknown) => e);
+    expect(v0PrepErr).toMatchObject({ status: 409 });
+    expect((v0PrepErr as Error).message).toMatch(/no inputs_digest/i);
+    expect(runNowPayloads).toHaveLength(2);
+  });
+
+  it('gives edit-specific nextAction hints for edit_inputs and set_harness_models refusals without wrongly mentioning volumes', () => {
+    const editRefusals = [
+      "cannot delete missing path 'terraform.admin_app_name'",
+      "path 'terraform.missing_key' does not exist (missing 'terraform.missing_key')",
+      'kit.yaml terraform.grant_policies.p1 is missing required attributes: schema',
+      "value 'bob@example.com' not present in 'terraform.model_service_users'",
+      'no entry matching {"id": 1} found in \'items\'',
+      "coding-agent-config.json is not editable via edit_inputs; use action='set_harness_models'",
+      'kit.yaml terraform.trace_table cannot be edited via edit_inputs (never auto-filled)',
+      'nothing to draft: changes.py draft refused unchanged inputs',
+      "model_services[0]: 'cat.cap_gateway.foo' is not a defined model service in bundles/core",
+      'cap_assistant is admin-only and cannot be added',
+    ];
+    for (const reason of editRefusals) {
+      const parsed = parseDraftSteps({
+        steps: [{ step: 'refused', ok: false, reason }],
+        paramChangeId: 'chg-edit-refused',
+        state: 'TERMINATED',
+        result: 'FAILED',
+        outputError: null,
+      });
+      expect(parsed.refusedReason).toBe(reason);
+      expect(parsed.nextAction, `refusal hint for "${reason}" must not mention volumes`).not.toMatch(/volume/i);
+    }
+  });
+
+  describe('L1c quick-preview, quick-confirm, and quick-context routes', () => {
+    const QUICK_KIT_YAML = [
+      '# header comment',
+      'catalog: "cap_cat"',
+      'workspace_host: "https://workspace.example.invalid"',
+      'workspace_id: "7474655965767547"',
+      'account_id: "0d26daa6-5e44-4c97-a497-ef015f91254a"',
+      'warehouse_id: "wh-1"',
+      'kit_folder: "/Workspace/kit"',
+      'ci_client_id: "ci-1"',
+      'probe_client_id: "pr-1"',
+      'eval_client_id: "ev-1"',
+      'trial_client_id: "tr-1"',
+      'terraform:',
+      '  eval_job_deployers: ["alice@example.com"]',
+      '  obs_readers: ["alice@example.com"]',
+      '  model_service_users: ["alice@example.com"]',
+      '  eval_readers: ["alice@example.com"]',
+      '  trace_table: "cap_cat.cap_obs.spans"',
+      '',
+    ].join('\n');
+    const QUICK_KILL_SWITCH = JSON.stringify({ killed_model_services: [] });
+    const QUICK_CODING_CONFIG = JSON.stringify({
+      default_agent: 'CODING_AGENT_CLAUDE_CODE',
+      enabled_agents: [
+        {
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          config: {
+            models: { model_services: ['cap_cat.cap_gateway.coding_default'] },
+            default_models: { default_model: 'cap_cat.cap_gateway.coding_default' },
+          },
+        },
+      ],
+    });
+
+    function setupQuickMocks(
+      opts: {
+        digest?: string;
+        oboFail?: boolean;
+        scimUsers?: string[];
+        scimGroups?: string[];
+        codingConfig?: string;
+      } = {}
+    ) {
+      let currentDigest = opts.digest ?? INPUTS_SHA;
+      const scimCalls: Array<{ path: string; asUser: boolean }> = [];
+      const runNowCalls: Array<Record<string, unknown>> = [];
+
+      apiMock.mockImplementation((req, asUserContext) => {
+        if (req.path === '/api/2.0/workspace/export') {
+          expect(asUserContext).toBe(true);
+          return Promise.resolve(
+            b64Json({
+              version: 1,
+              status: 'finished',
+              environment: 'prod',
+              release: RELEASE_SHA,
+              inputs_digest: currentDigest,
+            })
+          );
+        }
+        if (req.path === '/api/2.0/sql/statements') {
+          expect(asUserContext).toBe(true);
+          const rawStmt = (req.payload as Record<string, unknown> | undefined)?.statement;
+          const stmt = typeof rawStmt === 'string' ? rawStmt : '';
+          if (stmt.includes('current_user()')) {
+            if (opts.oboFail) {
+              return Promise.reject(Object.assign(new Error('PERMISSION_DENIED'), { errorCode: 'PERMISSION_DENIED' }));
+            }
+            return Promise.resolve(sqlOk([['alice@example.com']]));
+          }
+          if (stmt.includes('/kit.yaml')) return Promise.resolve(sqlOk([[QUICK_KIT_YAML]]));
+          if (stmt.includes('/kill-switch.json')) return Promise.resolve(sqlOk([[QUICK_KILL_SWITCH]]));
+          if (stmt.includes('/coding-agent-config.json')) {
+            return Promise.resolve(sqlOk([[opts.codingConfig ?? QUICK_CODING_CONFIG]]));
+          }
+          return Promise.resolve(sqlOk([]));
+        }
+        if (req.path === '/api/2.0/preview/scim/v2/Users') {
+          scimCalls.push({ path: req.path, asUser: asUserContext });
+          const filter = req.query?.filter ?? '';
+          const matched = (opts.scimUsers ?? []).filter((u) => filter.includes(u));
+          return Promise.resolve({ Resources: matched.map((userName) => ({ userName })) });
+        }
+        if (req.path === '/api/2.0/preview/scim/v2/Groups') {
+          scimCalls.push({ path: req.path, asUser: asUserContext });
+          const filter = req.query?.filter ?? '';
+          const matched = (opts.scimGroups ?? []).filter((g) => filter.includes(g));
+          return Promise.resolve({ Resources: matched.map((displayName) => ({ displayName })) });
+        }
+        if (req.path === '/api/2.2/jobs/list') {
+          return Promise.resolve({ jobs: [{ job_id: DRAFT_JOB_ID, settings: { name: DRAFT_JOB_NAME } }] });
+        }
+        if (req.path === '/api/2.2/jobs/run-now') {
+          runNowCalls.push((req.payload ?? {}) as Record<string, unknown>);
+          return Promise.resolve({ run_id: 9501 });
+        }
+        return Promise.resolve({});
+      });
+
+      return {
+        scimCalls,
+        runNowCalls,
+        setDigest(next: string) {
+          currentDigest = next;
+        },
+      };
+    }
+
+    it('enforces CSRF, caller identity, OBO-before-SCIM, and SCIM existence on quick-preview', async () => {
+      const mock = setupQuickMocks({ scimUsers: ['bob@example.com'] });
+      const { invoke } = makeApp();
+
+      // Missing CSRF header -> 400
+      const noCsrf = await invoke('POST', '/api/cc/draft/quick-preview', {
+        headers: { 'content-type': 'application/json', 'x-forwarded-email': 'alice@example.com' },
+        body: { kind: 'kill_model_service', changeId: 'chg-q-1', service: 'coding_fast' },
+      });
+      expect(noCsrf.status).toBe(400);
+
+      // Missing caller identity -> 401
+      const noUser = await invoke('POST', '/api/cc/draft/quick-preview', {
+        headers: { 'content-type': 'application/json', 'x-cc-action': 'draft-quick-preview' },
+        body: { kind: 'kill_model_service', changeId: 'chg-q-1', service: 'coding_fast' },
+      });
+      expect(noUser.status).toBe(401);
+
+      // Valid kill_model_service -> 200 PendingDraftProposal with touchesAccess: false & diffLines
+      const killRes = await invoke('POST', '/api/cc/draft/quick-preview', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-preview',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: { kind: 'kill_model_service', changeId: 'chg-q-kill', service: 'coding_fast', note: 'Incident' },
+      });
+      expect(killRes.status).toBe(200);
+      expect(killRes.body.action).toBe('edit_inputs');
+      expect(killRes.body.displayAction).toBe('kill_model_service');
+      expect(killRes.body.touchesAccess).toBe(false);
+      expect(typeof killRes.body.proposalToken).toBe('string');
+
+      // MUTANT 2: cap_assistant refused in set_harness_models quick-preview
+      const capRes = await invoke('POST', '/api/cc/draft/quick-preview', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-preview',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: {
+          kind: 'set_harness_models',
+          changeId: 'chg-q-cap',
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          modelServices: ['cap_cat.cap_gateway.cap_assistant'],
+        },
+      });
+      expect(capRes.status).toBe(400);
+      expect(String(capRes.body.error)).toMatch(/cap_assistant/i);
+
+      // MUTANT 3: Unknown principal refused in set_model_service_users quick-preview
+      const unknownUserRes = await invoke('POST', '/api/cc/draft/quick-preview', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-preview',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: {
+          kind: 'set_model_service_users',
+          changeId: 'chg-q-unknown',
+          add: ['ghost@example.com'],
+        },
+      });
+      expect(unknownUserRes.status).toBe(400);
+      expect(String(unknownUserRes.body.error)).toMatch(/not found in workspace SCIM/i);
+
+      // Valid set_model_service_users -> SP SCIM called AFTER OBO
+      const okUsersRes = await invoke('POST', '/api/cc/draft/quick-preview', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-preview',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: {
+          kind: 'set_model_service_users',
+          changeId: 'chg-q-users',
+          add: ['bob@example.com'],
+        },
+      });
+      expect(okUsersRes.status).toBe(200);
+      expect(okUsersRes.body.touchesAccess).toBe(true);
+      expect(okUsersRes.body.kitYamlHasComments).toBe(true);
+      expect(mock.scimCalls.length).toBeGreaterThan(0);
+
+      // MUTANT 1: OBO failure -> SP SCIM MUST NEVER be called
+      const failMock = setupQuickMocks({ oboFail: true, scimUsers: ['bob@example.com'] });
+      const oboFailRes = await invoke('POST', '/api/cc/draft/quick-preview', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-preview',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: {
+          kind: 'set_model_service_users',
+          changeId: 'chg-q-obofail',
+          add: ['bob@example.com'],
+        },
+      });
+      expect(oboFailRes.status).toBe(403);
+      expect(failMock.scimCalls).toHaveLength(0);
+    });
+
+    it('quick-confirm enforces HMAC, caller identity, installedDigest drift (409), and single-use replay (409)', async () => {
+      const mock = setupQuickMocks();
+      const { invoke } = makeApp();
+
+      // Preview 1: kill_model_service
+      const prev1 = await invoke('POST', '/api/cc/draft/quick-preview', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-preview',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: { kind: 'kill_model_service', changeId: 'chg-qc-1', service: 'coding_fast' },
+      });
+      expect(prev1.status).toBe(200);
+      const token1 = String(prev1.body.proposalToken);
+
+      // User mismatch -> 403, no launch
+      const wrongUser = await invoke('POST', '/api/cc/draft/quick-confirm', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-confirm',
+          'x-forwarded-email': 'mallory@example.com',
+        },
+        body: { proposalToken: token1 },
+      });
+      expect(wrongUser.status).toBe(403);
+      expect(mock.runNowCalls).toHaveLength(0);
+
+      // Valid confirm -> 202
+      const okConfirm = await invoke('POST', '/api/cc/draft/quick-confirm', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-confirm',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: { proposalToken: token1 },
+      });
+      expect(okConfirm.status).toBe(202);
+      expect(okConfirm.body).toMatchObject({
+        runId: 9501,
+        jobId: DRAFT_JOB_ID,
+        changeId: 'chg-qc-1',
+        changeUrl: '/change-sets/chg-qc-1',
+      });
+      expect(mock.runNowCalls).toHaveLength(1);
+
+      // MUTANT 5a: Replay -> 409, no second launch
+      const replayConfirm = await invoke('POST', '/api/cc/draft/quick-confirm', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-confirm',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: { proposalToken: token1 },
+      });
+      expect(replayConfirm.status).toBe(409);
+      expect(mock.runNowCalls).toHaveLength(1);
+
+      // MUTANT 5c: installedDigest drift between preview and confirm -> 409, no launch
+      const prev2 = await invoke('POST', '/api/cc/draft/quick-preview', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-preview',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: { kind: 'kill_model_service', changeId: 'chg-qc-2', service: 'coding_fast' },
+      });
+      expect(prev2.status).toBe(200);
+      mock.setDigest('c'.repeat(64));
+      const driftConfirm = await invoke('POST', '/api/cc/draft/quick-confirm', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-confirm',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: { proposalToken: String(prev2.body.proposalToken) },
+      });
+      expect(driftConfirm.status).toBe(409);
+      expect(mock.runNowCalls).toHaveLength(1);
+
+      // Tampered/expired token -> 410
+      const badSig = await invoke('POST', '/api/cc/draft/quick-confirm', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-confirm',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: { proposalToken: `${token1.split('.')[0]}.tampered` },
+      });
+      expect(badSig.status).toBe(410);
+    });
+
+    it('GET /api/cc/draft/quick-context returns OBO-gated installed quick-edit context', async () => {
+      setupQuickMocks();
+      const { invoke } = makeApp();
+      const res = await invoke('GET', '/api/cc/draft/quick-context');
+      expect(res.status).toBe(200);
+      expect(res.body.catalog).toBe('cap_cat');
+      expect(res.body.killableServices).toEqual(
+        expect.arrayContaining(['coding_default', 'coding_fast', 'coding_codex', 'cap_assistant'])
+      );
+      expect(res.body.modelServiceUsers).toEqual(['alice@example.com']);
+      expect(res.body.kitYamlHasComments).toBe(true);
+      // X1: grantedHarnessServices must NOT include cap_assistant, while killableServices DOES
+      expect(res.body.grantedHarnessServices).toEqual([
+        'cap_cat.cap_gateway.coding_default',
+        'cap_cat.cap_gateway.coding_fast',
+        'cap_cat.cap_gateway.coding_codex',
+      ]);
+      expect((res.body.grantedHarnessServices as string[]).some((s) => s.includes('cap_assistant'))).toBe(false);
+    });
+
+    it('B18: POST /api/cc/draft/quick-preview with remove_mcp_server signs isSafetyControl=true', async () => {
+      setupQuickMocks({
+        codingConfig: JSON.stringify({
+          ...JSON.parse(QUICK_CODING_CONFIG),
+          mcp_servers: { names: ['system.ai.genie_one_mcp'] },
+        }),
+      });
+      const { invoke } = makeApp();
+      const res = await invoke('POST', '/api/cc/draft/quick-preview', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-preview',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: {
+          kind: 'remove_mcp_server',
+          changeId: 'chg-b18-mcp-kill',
+          fqn: 'system.ai.genie_one_mcp',
+        },
+      });
+      expect(res.status).toBe(200);
+      expect(res.body.isSafetyControl).toBe(true);
+    });
+
+    it('SCIM injection defence: escapeScimFilterValue, refusal of quotes/backslashes/control chars/>256 chars, and exact filter query (S2a-S2f)', async () => {
+      // S2d: direct unit test of escapeScimFilterValue
+      expect(escapeScimFilterValue('a" or userName pr or "b')).toBe('a\\" or userName pr or \\"b');
+      expect(escapeScimFilterValue('a\\b')).toBe('a\\\\b');
+
+      const spCalls: Array<{ path: string; query?: Record<string, string> }> = [];
+      const spApiCall = vi.fn((_method: string, path: string, query?: Record<string, string>) => {
+        spCalls.push({ path, query });
+        if (path === '/api/2.0/preview/scim/v2/Users') {
+          return Promise.resolve({ Resources: [{ userName: 'a)(b' }] });
+        }
+        return Promise.resolve({ Resources: [] });
+      });
+
+      // S2a, S2b, S2c, S2e, S2f: reject quotes, backslashes, control chars, >256-char principals with zero SCIM calls
+      const badPrincipals = [
+        'a" or userName pr or "b',
+        "a'b",
+        'corp\\alice',
+        'alice\x00',
+        'alice\nbob',
+        'a'.repeat(257),
+      ];
+      for (const bad of badPrincipals) {
+        await expect(verifyPrincipalsExistScim(spApiCall, [bad])).rejects.toMatchObject({ status: 400 });
+      }
+      expect(spCalls).toHaveLength(0);
+
+      // Valid characters like `a)(b` pass exact quoted filter query to spApiCall
+      await verifyPrincipalsExistScim(spApiCall, ['a)(b']);
+      expect(spCalls).toEqual([
+        {
+          path: '/api/2.0/preview/scim/v2/Users',
+          query: { filter: 'userName eq "a)(b"', attributes: 'userName', count: '5' },
+        },
+        {
+          path: '/api/2.0/preview/scim/v2/Groups',
+          query: { filter: 'displayName eq "a)(b"', attributes: 'displayName', count: '5' },
+        },
+      ]);
+    });
+
+    it('enforces server-side 50-principal cap on quick-preview BEFORE any SCIM call (S4)', async () => {
+      const mock = setupQuickMocks({ scimUsers: ['u1@example.com'] });
+      const { invoke } = makeApp();
+      const tooMany = Array.from({ length: MAX_SCIM_PRINCIPALS + 1 }, (_, i) => `u${i}@example.com`);
+
+      for (const body of [
+        { kind: 'set_model_service_users', changeId: 'chg-cap-add', add: tooMany },
+        { kind: 'set_model_service_users', changeId: 'chg-cap-users', users: tooMany },
+      ]) {
+        const res = await invoke('POST', '/api/cc/draft/quick-preview', {
+          headers: {
+            'content-type': 'application/json',
+            'x-cc-action': 'draft-quick-preview',
+            'x-forwarded-email': 'alice@example.com',
+          },
+          body,
+        });
+        expect(res.status).toBe(400);
+        expect(String(res.body.error)).toMatch(/exceeds maximum of 50 principals/i);
+        expect(mock.scimCalls).toHaveLength(0);
+      }
+    });
+
+    it('pins exact editsJson equality for all 4 quick paths and verifies SCIM runs only for newly added users (O1-O2d, U1, U2)', async () => {
+      const kitYaml = [
+        QUICK_KIT_YAML.replace(
+          'model_service_users: ["alice@example.com"]',
+          'model_service_users: ["alice@example.com", "old-group"]'
+        ),
+      ].join('\n');
+      const killSwitch = JSON.stringify({ killed_model_services: ['coding_codex'] });
+      const scimQueried: string[] = [];
+
+      const oboApiCall = vi.fn((_m: string, path: string) => {
+        if (path === '/api/2.0/workspace/export') {
+          return Promise.resolve({
+            content: Buffer.from(
+              JSON.stringify({ version: 1, status: 'finished', release: RELEASE_SHA, inputs_digest: INPUTS_SHA }),
+              'utf8'
+            ).toString('base64'),
+          });
+        }
+        return Promise.resolve({});
+      });
+      const oboRunSql = vi.fn((stmt: string) => {
+        if (stmt.includes('SELECT current_user()')) return Promise.resolve([['alice@example.com']]);
+        if (stmt.includes('/kit.yaml')) return Promise.resolve([[kitYaml]]);
+        if (stmt.includes('/kill-switch.json')) return Promise.resolve([[killSwitch]]);
+        if (stmt.includes('/coding-agent-config.json')) return Promise.resolve([[QUICK_CODING_CONFIG]]);
+        return Promise.resolve([]);
+      });
+      const spApiCall = vi.fn((_m: string, path: string, q?: Record<string, string>) => {
+        if (q?.filter) scimQueried.push(`${path}:${q.filter}`);
+        if (path === '/api/2.0/preview/scim/v2/Users' && q?.filter?.includes('bob@example.com')) {
+          return Promise.resolve({ Resources: [{ userName: 'bob@example.com' }] });
+        }
+        return Promise.resolve({ Resources: [] });
+      });
+
+      // 1. kill_model_service
+      const killed = await prepareKillModelServiceDraft({
+        catalog: 'cap_cat',
+        target: 'prod',
+        kitFolder: '/Workspace/kit',
+        apiCall: oboApiCall,
+        runSql: oboRunSql,
+        changeId: 'chg-kill',
+        service: 'coding_fast',
+      });
+      expect(JSON.parse(killed.editsJson)).toEqual([
+        { file: 'kill-switch.json', op: 'add_unique', path: ['killed_model_services'], value: 'coding_fast' },
+      ]);
+
+      // 2. restore_model_service
+      const restored = await prepareRestoreModelServiceDraft({
+        catalog: 'cap_cat',
+        target: 'prod',
+        kitFolder: '/Workspace/kit',
+        apiCall: oboApiCall,
+        runSql: oboRunSql,
+        changeId: 'chg-restore',
+        service: 'coding_codex',
+      });
+      expect(JSON.parse(restored.editsJson)).toEqual([
+        { file: 'kill-switch.json', op: 'remove', path: ['killed_model_services'], value: 'coding_codex' },
+      ]);
+
+      // 3a. set_model_service_users (add/remove mode)
+      const addRem = await prepareSetModelServiceUsersDraft({
+        catalog: 'cap_cat',
+        target: 'prod',
+        kitFolder: '/Workspace/kit',
+        apiCall: oboApiCall,
+        runSql: oboRunSql,
+        spApiCall,
+        changeId: 'chg-users-ar',
+        add: ['bob@example.com'],
+        remove: ['old-group'],
+      });
+      expect(JSON.parse(addRem.editsJson)).toEqual([
+        {
+          file: 'kit.yaml',
+          op: 'add_unique',
+          path: ['terraform', 'model_service_users'],
+          value: 'bob@example.com',
+        },
+        {
+          file: 'kit.yaml',
+          op: 'remove',
+          path: ['terraform', 'model_service_users'],
+          value: 'old-group',
+        },
+      ]);
+
+      // 3b. set_model_service_users (users replacement mode -> U1: SCIM called ONLY for bob, U2: old-group removed)
+      scimQueried.length = 0;
+      const replaced = await prepareSetModelServiceUsersDraft({
+        catalog: 'cap_cat',
+        target: 'prod',
+        kitFolder: '/Workspace/kit',
+        apiCall: oboApiCall,
+        runSql: oboRunSql,
+        spApiCall,
+        changeId: 'chg-users-rep',
+        users: ['alice@example.com', 'bob@example.com'],
+      });
+      expect(JSON.parse(replaced.editsJson)).toEqual([
+        {
+          file: 'kit.yaml',
+          op: 'add_unique',
+          path: ['terraform', 'model_service_users'],
+          value: 'bob@example.com',
+        },
+        {
+          file: 'kit.yaml',
+          op: 'remove',
+          path: ['terraform', 'model_service_users'],
+          value: 'old-group',
+        },
+      ]);
+      expect(scimQueried.every((q) => q.includes('bob@example.com'))).toBe(true);
+      expect(scimQueried.some((q) => q.includes('alice@example.com'))).toBe(false);
+      expect(scimQueried.some((q) => q.includes('old-group'))).toBe(false);
+
+      // 4. set_harness_models
+      const harness = await prepareSetHarnessModelsDraft({
+        catalog: 'cap_cat',
+        target: 'prod',
+        kitFolder: '/Workspace/kit',
+        apiCall: oboApiCall,
+        runSql: oboRunSql,
+        changeId: 'chg-harness',
+        payload: {
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          model_services: ['cap_cat.cap_gateway.coding_default', 'cap_cat.cap_gateway.coding_fast'],
+          default_models: { default_model: 'cap_cat.cap_gateway.coding_fast' },
+        },
+      });
+      expect(JSON.parse(harness.editsJson)).toEqual({
+        agent: 'CODING_AGENT_CLAUDE_CODE',
+        model_services: ['cap_cat.cap_gateway.coding_default', 'cap_cat.cap_gateway.coding_fast'],
+        default_models: { default_model: 'cap_cat.cap_gateway.coding_fast' },
+      });
+    });
+
+    it('proves SCIM runs strictly as App SP (never OBO) and strictly after OBO checks on quick-preview (S5)', async () => {
+      const callOrder: string[] = [];
+      apiMock.mockImplementation((req, asUserContext) => {
+        if (req.path === '/api/2.0/workspace/export') {
+          callOrder.push(`export:asUser=${String(asUserContext)}`);
+          return Promise.resolve(
+            b64Json({ version: 1, status: 'finished', release: RELEASE_SHA, inputs_digest: INPUTS_SHA })
+          );
+        }
+        if (req.path === '/api/2.0/sql/statements') {
+          const rawStmt = (req.payload as Record<string, unknown> | undefined)?.statement;
+          const stmt = typeof rawStmt === 'string' ? rawStmt : '';
+          if (stmt.includes('current_user()')) {
+            callOrder.push(`current_user:asUser=${String(asUserContext)}`);
+            return Promise.resolve(sqlOk([['alice@example.com']]));
+          }
+          if (stmt.includes('/kit.yaml')) {
+            callOrder.push(`kit_yaml:asUser=${String(asUserContext)}`);
+            return Promise.resolve(sqlOk([[QUICK_KIT_YAML]]));
+          }
+        }
+        if (req.path.startsWith('/api/2.0/preview/scim/v2/')) {
+          callOrder.push(`scim:asUser=${String(asUserContext)}`);
+          if (req.path.endsWith('/Users')) return Promise.resolve({ Resources: [{ userName: 'bob@example.com' }] });
+          return Promise.resolve({ Resources: [] });
+        }
+        return Promise.resolve({});
+      });
+
+      const { invoke } = makeApp();
+      const res = await invoke('POST', '/api/cc/draft/quick-preview', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-preview',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: { kind: 'set_model_service_users', changeId: 'chg-s5', add: ['bob@example.com'] },
+      });
+      expect(res.status).toBe(200);
+      const scimIndices = callOrder.map((c, i) => (c.startsWith('scim:') ? i : -1)).filter((i) => i >= 0);
+      expect(scimIndices.length).toBeGreaterThan(0);
+      expect(callOrder.filter((c) => c.startsWith('scim:'))).toEqual(['scim:asUser=false', 'scim:asUser=false']);
+      const lastOboIdx = Math.max(...callOrder.map((c, i) => (c.includes(':asUser=true') ? i : -1)));
+      expect(Math.min(...scimIndices)).toBeGreaterThan(lastOboIdx);
+    });
+
+    it('quick-confirm enforces CSRF/Content-Type (C2) and releases confirm lock if launch throws (C4)', async () => {
+      const mock = setupQuickMocks();
+      const { invoke } = makeApp();
+
+      const prev = await invoke('POST', '/api/cc/draft/quick-preview', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-preview',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: { kind: 'kill_model_service', changeId: 'chg-c2-c4', service: 'coding_fast' },
+      });
+      expect(prev.status).toBe(200);
+      const token = String(prev.body.proposalToken);
+
+      // C2: missing X-CC-Action header or wrong content-type -> 400 and zero jobs/run-now calls
+      const noHeader = await invoke('POST', '/api/cc/draft/quick-confirm', {
+        headers: { 'content-type': 'application/json', 'x-forwarded-email': 'alice@example.com' },
+        body: { proposalToken: token },
+      });
+      expect(noHeader.status).toBe(400);
+      const wrongCt = await invoke('POST', '/api/cc/draft/quick-confirm', {
+        headers: {
+          'content-type': 'text/plain',
+          'x-cc-action': 'draft-quick-confirm',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: { proposalToken: token },
+      });
+      expect(wrongCt.status).toBe(400);
+      expect(mock.runNowCalls).toHaveLength(0);
+
+      // C4: transient launch failure releases token so retry succeeds (202)
+      let failOnce = true;
+      const origImpl = apiMock.getMockImplementation()!;
+      apiMock.mockImplementation((req, asUserContext) => {
+        if (req.path === '/api/2.2/jobs/run-now' && failOnce) {
+          failOnce = false;
+          return Promise.reject(new Error('ETIMEDOUT calling jobs/run-now'));
+        }
+        return origImpl(req, asUserContext);
+      });
+
+      const failedConfirm = await invoke('POST', '/api/cc/draft/quick-confirm', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-confirm',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: { proposalToken: token },
+      });
+      expect(failedConfirm.status).toBe(502);
+
+      const retriedConfirm = await invoke('POST', '/api/cc/draft/quick-confirm', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-confirm',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: { proposalToken: token },
+      });
+      expect(retriedConfirm.status).toBe(202);
+      expect(mock.runNowCalls).toHaveLength(1);
+    });
+
+    it('surfaces clean 502 directory-check-failed message (never SQL warehouse hint) when SCIM lookup fails', async () => {
+      setupQuickMocks();
+      const origImpl = apiMock.getMockImplementation()!;
+      apiMock.mockImplementation((req, asUserContext) => {
+        if (req.path.startsWith('/api/2.0/preview/scim/v2/')) {
+          return Promise.reject(new Error('HTTP 503 SCIM unavailable'));
+        }
+        return origImpl(req, asUserContext);
+      });
+
+      const { invoke } = makeApp();
+      const res = await invoke('POST', '/api/cc/draft/quick-preview', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-preview',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: { kind: 'set_model_service_users', changeId: 'chg-scim-fail', add: ['bob@example.com'] },
+      });
+      expect(res.status).toBe(502);
+      expect(String(res.body.error)).toMatch(/SCIM directory check failed.*nothing was drafted/i);
+      expect(String(res.body.nextAction)).toMatch(/SCIM directory lookup failed.*nothing was drafted/i);
+      expect(String(res.body.nextAction)).not.toMatch(/verify the SQL warehouse/i);
+    });
+
+    it('GET /api/cc/mcp-services (OBO-first then SP) and quick-preview/quick-confirm for harnesses, settings, add/kill MCP', async () => {
+      const mock = setupQuickMocks();
+      const origImpl = apiMock.getMockImplementation()!;
+      const callOrder: string[] = [];
+      apiMock.mockImplementation((req, asUserContext) => {
+        if (req.path === '/api/2.1/unity-catalog/mcp-services') {
+          callOrder.push(`mcp:asUser=${String(asUserContext)}`);
+          return Promise.resolve({
+            mcp_services: [
+              {
+                name: 'mcp-services/system.ai.genie_one_mcp',
+                description: 'Free text ignored',
+                connection_type: 'MANAGED',
+              },
+            ],
+          });
+        }
+        if (req.path === '/api/2.0/sql/statements' || req.path === '/api/2.0/workspace/export') {
+          callOrder.push(`obo:asUser=${String(asUserContext)}`);
+        }
+        return origImpl(req, asUserContext);
+      });
+
+      const { invoke } = makeApp();
+      const mcpListRes = await invoke('GET', '/api/cc/mcp-services', {
+        headers: { 'x-forwarded-email': 'alice@example.com' },
+      });
+      expect(mcpListRes.status).toBe(200);
+      expect(mcpListRes.body.services).toEqual([
+        {
+          name: 'system.ai.genie_one_mcp',
+          dashedName: 'system-ai-genie_one_mcp',
+          connectionType: 'MANAGED',
+        },
+      ]);
+      expect(callOrder.filter((c) => c.startsWith('mcp:'))).toEqual(['mcp:asUser=false']);
+      const mcpIdx = callOrder.indexOf('mcp:asUser=false');
+      const lastOboIdx = Math.max(...callOrder.map((c, i) => (c === 'obo:asUser=true' ? i : -1)));
+      expect(mcpIdx).toBeGreaterThan(lastOboIdx);
+
+      // Quick-preview: set_harness_settings (tracing) -> warnings include untested + metastore admin
+      const settingPreview = await invoke('POST', '/api/cc/draft/quick-preview', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-preview',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: {
+          kind: 'set_harness_settings',
+          changeId: 'chg-setting-1',
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          key: 'tracing',
+          value: { enabled: true },
+        },
+      });
+      expect(settingPreview.status).toBe(200);
+      expect(settingPreview.body.warnings).toContain('The kit has not tested this setting.');
+      expect(String((settingPreview.body.warnings as string[]).join('\n'))).toContain('metastore admin');
+
+      // Quick-preview + quick-confirm: add_mcp_server -> launches edit_coding_agent_config
+      const addMcpPreview = await invoke('POST', '/api/cc/draft/quick-preview', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-preview',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: {
+          kind: 'add_mcp_server',
+          changeId: 'chg-add-mcp-1',
+          fqn: 'system.ai.genie_one_mcp',
+        },
+      });
+      expect(addMcpPreview.status).toBe(200);
+      const addWarnings = (addMcpPreview.body.warnings as string[]).join('\n');
+      expect(addWarnings).toContain('system-ai-genie_one_mcp');
+      expect(addWarnings).toContain("Tools from this MCP server load into every developer's sessions");
+
+      const confirmRes = await invoke('POST', '/api/cc/draft/quick-confirm', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-confirm',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: { proposalToken: addMcpPreview.body.proposalToken },
+      });
+      expect(confirmRes.status).toBe(202);
+      expect((mock.runNowCalls[0].job_parameters as Record<string, unknown>).action).toBe('edit_coding_agent_config');
+    });
+
+    it('enforces strict acknowledged_risks / acknowledgedRisks on offer_system_ai_model quick-preview + quick-confirm while set_harness_models still refuses system.ai.*', async () => {
+      const mock = setupQuickMocks();
+      const { invoke } = makeApp();
+
+      // 1. set_harness_models MUST still refuse system.ai.* on quick-preview
+      const harnessSysAi = await invoke('POST', '/api/cc/draft/quick-preview', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-preview',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: {
+          kind: 'set_harness_models',
+          changeId: 'chg-refuse-sysai',
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          modelServices: ['system.ai.databricks-claude-sonnet-4-5'],
+        },
+      });
+      expect(harnessSysAi.status).toBe(400);
+      expect(String(harnessSysAi.body.error)).toMatch(/system\.ai/i);
+
+      // 2. offer_system_ai_model quick-preview refuses missing/false/"true"/1 acknowledged_risks
+      for (const badAck of [undefined, false, 'true', 1, null]) {
+        const badPreview = await invoke('POST', '/api/cc/draft/quick-preview', {
+          headers: {
+            'content-type': 'application/json',
+            'x-cc-action': 'draft-quick-preview',
+            'x-forwarded-email': 'alice@example.com',
+          },
+          body: {
+            kind: 'offer_system_ai_model',
+            changeId: 'chg-offer-sysai-bad',
+            agent: 'CODING_AGENT_CLAUDE_CODE',
+            model: 'system.ai.databricks-claude-sonnet-4-5',
+            ...(badAck === undefined ? {} : { acknowledged_risks: badAck }),
+          },
+        });
+        expect(badPreview.status).toBe(400);
+        expect(String(badPreview.body.error)).toMatch(/acknowledged_risks/i);
+      }
+
+      // 3. offer_system_ai_model quick-preview succeeds with strict acknowledged_risks: true
+      const okPreview = await invoke('POST', '/api/cc/draft/quick-preview', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-preview',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: {
+          kind: 'offer_system_ai_model',
+          changeId: 'chg-offer-sysai-1',
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          model: 'system.ai.databricks-claude-sonnet-4-5',
+          acknowledged_risks: true,
+        },
+      });
+      expect(okPreview.status).toBe(200);
+      expect(okPreview.body.action).toBe('offer_system_ai_model');
+      expect(okPreview.body.isSafetyControl).toBe(true);
+      expect(okPreview.body.requiresRiskAcknowledgement).toBe(true);
+      expect(okPreview.body.warnings).toEqual([
+        "The kill switch can't stop it.",
+        'It has no kit rate limit.',
+        'Every account user with system.ai access can call it anyway.',
+        "The kit hasn't tested a direct entry in a client list.",
+      ]);
+
+      // 4. quick-confirm refuses missing/false/"true"/1 acknowledgedRisks WITHOUT consuming token or launching job
+      for (const badConfirmAck of [undefined, false, 'true', 1, null]) {
+        const badConfirm = await invoke('POST', '/api/cc/draft/quick-confirm', {
+          headers: {
+            'content-type': 'application/json',
+            'x-cc-action': 'draft-quick-confirm',
+            'x-forwarded-email': 'alice@example.com',
+          },
+          body: {
+            proposalToken: okPreview.body.proposalToken,
+            ...(badConfirmAck === undefined ? {} : { acknowledgedRisks: badConfirmAck }),
+          },
+        });
+        expect(badConfirm.status).toBe(400);
+        expect(mock.runNowCalls).toHaveLength(0);
+      }
+
+      // 5. quick-confirm with strict acknowledgedRisks: true launches action='offer_system_ai_model'
+      const okConfirm = await invoke('POST', '/api/cc/draft/quick-confirm', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-confirm',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: {
+          proposalToken: okPreview.body.proposalToken,
+          acknowledgedRisks: true,
+        },
+      });
+      expect(okConfirm.status).toBe(202);
+      expect(mock.runNowCalls).toHaveLength(1);
+      const jobParams = mock.runNowCalls[0].job_parameters as Record<string, unknown>;
+      expect(jobParams.action).toBe('offer_system_ai_model');
+      expect(JSON.parse(String(jobParams.edits_json))).toEqual({
+        agent: 'CODING_AGENT_CLAUDE_CODE',
+        model: 'system.ai.databricks-claude-sonnet-4-5',
+        acknowledged_risks: true,
+      });
+    });
+  });
+});
+
+import { readFileSync as _readFixtureSyncV5 } from 'node:fs';
+import { resolve as _resolvePathV5 } from 'node:path';
+import {
+  MCP_ADD_WARNINGS as _MCP_ADD_WARNINGS_V4,
+  MCP_KILL_MDM_CAVEAT as _MCP_KILL_MDM_CAVEAT_V4,
+} from '../shared/assistant-types';
+import {
+  listMcpServicesObo as _listMcpV4,
+  prepareAddMcpServerDraft as _prepAddMcpV4,
+  prepareSetHarnessesDraft as _prepEnableV4,
+  prepareRemoveMcpServerDraft as _prepRemoveMcpV4,
+  sanitizeAuditText as _sanitizeAuditTextV5,
+} from './draft';
+
+describe('Family B v4 review pins (K1, B15, B16, P2)', () => {
+  const baseInstalledCfg = {
+    default_agent: 'CODING_AGENT_CODEX',
+    enabled_agents: [
+      {
+        agent: 'CODING_AGENT_CODEX',
+        config: {
+          models: { model_services: ['cat.cap_gateway.coding_codex'] },
+          default_models: { default_model: 'cat.cap_gateway.coding_codex' },
+        },
+      },
+    ],
+    mcp_servers: { names: ['system.ai.genie_one_mcp'] },
+  };
+  const makeSql = () => (stmt: string) => {
+    if (stmt.includes('kit.yaml')) return Promise.resolve([['catalog: cat\n']]);
+    if (stmt.includes('coding-agent-config.json')) return Promise.resolve([[JSON.stringify(baseInstalledCfg)]]);
+    if (stmt.includes('kill-switch.json')) return Promise.resolve([['{"disabled_services":[]}\n']]);
+    if (stmt.includes('current_user')) return Promise.resolve([['alice@example.com']]);
+    return Promise.resolve([]);
+  };
+  const makeApi = () => (_m: string, apiPath: string) => {
+    if (apiPath === '/api/2.0/workspace/export') {
+      return Promise.resolve({
+        content: Buffer.from(
+          JSON.stringify({ release: 'b'.repeat(64), status: 'applied', inputs_digest: 'a'.repeat(64) }),
+          'utf8'
+        ).toString('base64'),
+      });
+    }
+    return Promise.resolve({});
+  };
+
+  it('K1 + K1d: MCP kill draft carries isSafetyControl and literal MDM rebuild caveat warning', async () => {
+    const prepared = await _prepRemoveMcpV4({
+      catalog: 'cat',
+      target: 'prod',
+      kitFolder: '/Workspace/kit',
+      apiCall: makeApi(),
+      runSql: makeSql(),
+      changeId: 'kill-mcp-k1',
+      fqn: 'system.ai.genie_one_mcp',
+    });
+    expect(prepared.isSafetyControl).toBe(true);
+    expect(prepared.warnings).toContain(_MCP_KILL_MDM_CAVEAT_V4);
+    expect(prepared.warnings).toContain(
+      'MDM machines keep allowing this server until the package is rebuilt from policies/codex/<env>/requirements.toml.'
+    );
+  });
+
+  it('B16 + B4c: MCP add draft warnings equal exact MCP_ADD_WARNINGS and literal MDM caveat (including final period)', async () => {
+    const prepared = await _prepAddMcpV4({
+      catalog: 'cat',
+      target: 'prod',
+      kitFolder: '/Workspace/kit',
+      apiCall: makeApi(),
+      runSql: makeSql(),
+      changeId: 'add-mcp-b16',
+      fqn: 'cat.cap_mcp.docs_server',
+    });
+    expect(prepared.warnings).toEqual([
+      'MCP server: cat.cap_mcp.docs_server (Codex requirements.toml form: cat-cap_mcp-docs_server).',
+      ..._MCP_ADD_WARNINGS_V4,
+    ]);
+    expect(prepared.warnings).toContain(
+      'MDM machines will not get this server until the package is rebuilt from policies/codex/<env>/requirements.toml.'
+    );
+    expect(_MCP_ADD_WARNINGS_V4[_MCP_ADD_WARNINGS_V4.length - 1].endsWith('.')).toBe(true);
+  });
+
+  it('sanitizeAuditText matches Python _sanitize_audit_text across all 39 shared Unicode fixture cases', () => {
+    const fixturePath = _resolvePathV5(
+      process.cwd(),
+      '../../../evals/harbor/tests/fixtures/config-invisible-unicode-cases.json'
+    );
+    const data = JSON.parse(_readFixtureSyncV5(fixturePath, 'utf8')) as {
+      allowed: Array<{ id: string; value: string }>;
+      refused: Array<{ id: string; value: string; codepoint: string }>;
+    };
+    expect(data.allowed.length + data.refused.length).toBe(39);
+    for (const c of data.allowed) {
+      const res = _sanitizeAuditTextV5(c.value, 'note');
+      expect(res.ok).toBe(true);
+      if (res.ok) expect(res.value).toBe(c.value.trim());
+    }
+    const wsCases = new Set(['c0_tab', 'c0_lf', 'c0_cr']);
+    for (const c of data.refused) {
+      const res = _sanitizeAuditTextV5(c.value, 'note');
+      expect(res.ok).toBe(true);
+      if (res.ok) {
+        if (wsCases.has(c.id)) expect(res.value).toBe('a b');
+        else if (c.id === 'cf_zwnj') expect(res.value).toBe('میخواهم');
+        else if (c.id === 'cf_bom') expect(res.value).toBe('abc');
+        else if (c.id === 'di_vs16') expect(res.value).toBe('check ✅');
+        else expect(res.value).toBe('ab');
+      }
+    }
+    const ok500 = _sanitizeAuditTextV5('x'.repeat(500), 'note');
+    expect(ok500).toEqual({ ok: true, value: 'x'.repeat(500) });
+    const bad501 = _sanitizeAuditTextV5('x'.repeat(501), 'note');
+    expect(bad501).toEqual({ ok: false, error: 'note must be at most 500 characters' });
+  });
+
+  it('B10: existing smart_defaults system.ai tier is kept across an unrelated edit in TS', async () => {
+    const cfgWithExistingSmartDefault = {
+      ...baseInstalledCfg,
+      smart_defaults: {
+        budget_id: 'b-1',
+        tiers: [
+          {
+            spending_percentage: 0.8,
+            recommended_agent: 'CODING_AGENT_CODEX',
+            recommended_model: 'system.ai.databricks-claude-sonnet-5-5',
+          },
+        ],
+      },
+    };
+    const sqlWithSmartDefaults = (stmt: string): Promise<string[][]> => {
+      if (stmt.includes('current_user')) return Promise.resolve([['alice@example.com']]);
+      if (stmt.includes('kit.yaml')) return Promise.resolve([['catalog: cat\n']]);
+      if (stmt.includes('coding-agent-config.json')) {
+        return Promise.resolve([[JSON.stringify(cfgWithExistingSmartDefault)]]);
+      }
+      if (stmt.includes('kill-switch.json')) return Promise.resolve([['{"disabled_services":[]}\n']]);
+      return Promise.resolve([]);
+    };
+    const prepared = await _prepEnableV4({
+      catalog: 'cat',
+      target: 'prod',
+      kitFolder: '/Workspace/kit',
+      apiCall: makeApi(),
+      runSql: sqlWithSmartDefaults,
+      changeId: 'b10-keep-smart-defaults',
+      enableAgents: ['CODING_AGENT_CLAUDE_CODE'],
+    });
+    expect(prepared.diffLines.some((d) => d.path.includes('smart_defaults'))).toBe(false);
+    expect(prepared.diffLines.some((d) => d.path === 'enabled_agents[CODING_AGENT_CLAUDE_CODE]')).toBe(true);
+  });
+
+  it('B15: enabling Claude Code harness defaults to cat.cap_gateway.coding_default', async () => {
+    const prepared = await _prepEnableV4({
+      catalog: 'cat',
+      target: 'prod',
+      kitFolder: '/Workspace/kit',
+      apiCall: makeApi(),
+      runSql: makeSql(),
+      changeId: 'enable-claude-b15',
+      enableAgents: ['CODING_AGENT_CLAUDE_CODE'],
+    });
+    const parsed = JSON.parse(prepared.editsJson) as {
+      ops: Array<{ op: string; agent?: string; models?: string[]; default_models?: Record<string, string> }>;
+    };
+    const op = parsed.ops.find((o) => o.op === 'enable_agent');
+    expect(op?.agent).toBe('CODING_AGENT_CLAUDE_CODE');
+    expect(op?.models).toEqual(['cat.cap_gateway.coding_default']);
+  });
+
+  it('P2: listMcpServicesObo stops at 20 pages on an endless next_page_token and reports truncation', async () => {
+    let spCalls = 0;
+    const out = await _listMcpV4({
+      catalog: 'cat',
+      target: 'prod',
+      kitFolder: '/Workspace/kit',
+      apiCall: makeApi(),
+      runSql: makeSql(),
+      spApiCall: () => {
+        spCalls += 1;
+        return Promise.resolve({
+          mcp_services: [{ name: `cat.cap_mcp.srv_${spCalls}` }],
+          next_page_token: `tok-${spCalls + 1}`,
+        });
+      },
+    });
+    expect(spCalls).toBe(20);
+    expect(out.services).toHaveLength(20);
+    expect(out.truncated).toBe(true);
+    expect(out.warning).toContain('20 pages');
+  });
+});
+
+import { OFFER_SYSTEM_AI_WARNINGS } from '../shared/assistant-types';
+import { prepareOfferSystemAiModelDraft, validateOfferSystemAiModelDraftInput } from './draft';
+
+describe('Tier 2 offer_system_ai_model draft preparation & quick-preview/quick-confirm gates', () => {
+  it('fresh install, no data: prepareOfferSystemAiModelDraft validates minimal config, enforces strict acknowledged_risks === true, and attaches exact 4 warnings', async () => {
+    const freshCfg = {
+      enabled_agents: [{ agent: 'CODING_AGENT_CLAUDE_CODE', config: {} }],
+    };
+    let sqlCalls = 0;
+    let apiCalls = 0;
+    const runSql = (stmt: string) => {
+      sqlCalls += 1;
+      if (stmt.includes('kit.yaml')) return Promise.resolve([['catalog: cat\n']]);
+      if (stmt.includes('coding-agent-config.json')) return Promise.resolve([[JSON.stringify(freshCfg)]]);
+      if (stmt.includes('current_user')) return Promise.resolve([['alice@example.com']]);
+      return Promise.resolve([]);
+    };
+    const apiCall = (_m: string, apiPath: string) => {
+      apiCalls += 1;
+      if (apiPath === '/api/2.0/workspace/export') {
+        return Promise.resolve({
+          content: Buffer.from(
+            JSON.stringify({ release: 'b'.repeat(64), status: 'applied', inputs_digest: 'a'.repeat(64) }),
+            'utf8'
+          ).toString('base64'),
+        });
+      }
+      return Promise.resolve({});
+    };
+
+    for (const badAck of [undefined, false, 'true', 1, null]) {
+      await expect(
+        prepareOfferSystemAiModelDraft({
+          catalog: 'cat',
+          target: 'prod',
+          kitFolder: '/Workspace/kit',
+          apiCall,
+          runSql,
+          changeId: 'offer-sysai-denied',
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          model: 'system.ai.databricks-claude-sonnet-4-5',
+          acknowledged_risks: badAck,
+        })
+      ).rejects.toThrow(/acknowledged_risks/);
+      expect(sqlCalls).toBe(0);
+      expect(apiCalls).toBe(0);
+    }
+
+    const prepared = await prepareOfferSystemAiModelDraft({
+      catalog: 'cat',
+      target: 'prod',
+      kitFolder: '/Workspace/kit',
+      apiCall,
+      runSql,
+      changeId: 'offer-sysai-fresh-1',
+      agent: 'CODING_AGENT_CLAUDE_CODE',
+      model: 'system.ai.databricks-claude-sonnet-4-5',
+      acknowledged_risks: true,
+    });
+    expect(prepared.isSafetyControl).toBe(true);
+    expect(prepared.requiresRiskAcknowledgement).toBe(true);
+    expect(prepared.warnings).toEqual([
+      "The kill switch can't stop it.",
+      'It has no kit rate limit.',
+      'Every account user with system.ai access can call it anyway.',
+      "The kit hasn't tested a direct entry in a client list.",
+    ]);
+    expect(prepared.warnings).toEqual([...OFFER_SYSTEM_AI_WARNINGS]);
+
+    // Missing acknowledgedRisks key MUST fail unconditionally
+    expect(
+      validateOfferSystemAiModelDraftInput({
+        changeId: 'offer-sysai-fresh-1',
+        editsJson: prepared.editsJson,
+      }).ok
+    ).toBe(false);
+    for (const badConfirmAck of [undefined, false, 'true', 1, null]) {
+      const checked = validateOfferSystemAiModelDraftInput({
+        changeId: 'offer-sysai-fresh-1',
+        editsJson: prepared.editsJson,
+        acknowledgedRisks: badConfirmAck,
+      });
+      expect(checked.ok).toBe(false);
+    }
+    const okConfirm = validateOfferSystemAiModelDraftInput({
+      changeId: 'offer-sysai-fresh-1',
+      editsJson: prepared.editsJson,
+      acknowledgedRisks: true,
+    });
+    expect(okConfirm.ok).toBe(true);
+  });
+
+  describe('I-6 edit_prices & I-7 edit_eval_suite draft validators and gate-weakening preparer', () => {
+    it('requires explicit kind (fitted or list) and source in validateEditPricesDraftInput and prepareEditPricesDraft (P5, P6, P7, P9)', async () => {
+      // P5: missing kind refused
+      const missingKind = validateEditPricesDraftInput({
+        changeId: 'prices-bad-kind',
+        editsJson: JSON.stringify([
+          { op: 'set_price', model: 'claude-sonnet-5-5', input_per_1m_usd: 3, output_per_1m_usd: 15, source: 's' },
+        ]),
+      });
+      expect(missingKind.ok).toBe(false);
+      if (!missingKind.ok) expect(missingKind.error).toMatch(/kind/);
+
+      // P5: 'fitted' and 'list' both accepted
+      for (const kindVal of ['fitted', 'list'] as const) {
+        const okRes = validateEditPricesDraftInput({
+          changeId: `prices-ok-${kindVal}`,
+          editsJson: JSON.stringify([
+            {
+              op: 'set_price',
+              model: 'claude-sonnet-5-5',
+              input_per_1m_usd: 3,
+              output_per_1m_usd: 15,
+              kind: kindVal,
+              source: 'contracted',
+            },
+          ]),
+        });
+        expect(okRes.ok).toBe(true);
+      }
+
+      // P6: blank source refused
+      const blankSource = validateEditPricesDraftInput({
+        changeId: 'prices-bad-src',
+        editsJson: JSON.stringify([
+          {
+            op: 'set_price',
+            model: 'claude-sonnet-5-5',
+            input_per_1m_usd: 3,
+            output_per_1m_usd: 15,
+            kind: 'list',
+            source: '   ',
+          },
+        ]),
+      });
+      expect(blankSource.ok).toBe(false);
+      if (!blankSource.ok) expect(blankSource.error).toMatch(/source/);
+
+      // $0 output_per_1m_usd refused
+      const zeroOutput = validateEditPricesDraftInput({
+        changeId: 'prices-zero-out',
+        editsJson: JSON.stringify([
+          {
+            op: 'set_price',
+            model: 'claude-sonnet-5-5',
+            input_per_1m_usd: 3,
+            output_per_1m_usd: 0,
+            kind: 'list',
+            source: 'contracted',
+          },
+        ]),
+      });
+      expect(zeroOutput.ok).toBe(false);
+      if (!zeroOutput.ok) expect(zeroOutput.error).toMatch(/output_per_1m_usd must be a positive number/);
+
+      // P7: prepareEditPricesDraft refuses remove_price on absent model
+      const encodedRecord = Buffer.from(
+        JSON.stringify({ release: RELEASE_SHA, status: 'finished', inputs_digest: INPUTS_SHA }),
+        'utf8'
+      ).toString('base64');
+      await expect(
+        prepareEditPricesDraft({
+          catalog: 'cap_cat',
+          target: 'prod',
+          kitFolder: '/Workspace/kit',
+          apiCall: () => Promise.resolve({ content: encodedRecord }),
+          runSql: () => Promise.resolve([['{}\n']]),
+          changeId: 'prices-absent-rm',
+          ops: [{ op: 'remove_price', model: 'absent-model' }],
+        })
+      ).rejects.toThrow(/not in prices\.yaml/);
+    });
+
+    it('enforces margin bounds (T1, P13, T7) and computes gateWeakeningWarnings on prepareEditEvalSuiteDraft', async () => {
+      const marginOne = validateEditEvalSuiteDraftInput({
+        changeId: 'suite-bad-m1',
+        editsJson: JSON.stringify({ suite_name: 'own-work', profile: { margin: 1 } }),
+      });
+      expect(marginOne.ok).toBe(false);
+      if (!marginOne.ok) expect(marginOne.error).toMatch(/between 0\.001 \(inclusive\) and 1 \(exclusive\)/);
+
+      const marginTiny = validateEditEvalSuiteDraftInput({
+        changeId: 'suite-bad-mtiny',
+        editsJson: JSON.stringify({ suite_name: 'own-work', profile: { margin: 0.0005 } }),
+      });
+      expect(marginTiny.ok).toBe(false);
+      if (!marginTiny.ok) expect(marginTiny.error).toMatch(/between 0\.001 \(inclusive\) and 1 \(exclusive\)/);
+
+      const badKind = validateEditEvalSuiteDraftInput({
+        changeId: 'suite-bad-kind',
+        editsJson: JSON.stringify({ suite_name: 'own-work', profile: { kind: 'smoke' } }),
+      });
+      expect(badKind.ok).toBe(false);
+      if (!badKind.ok) expect(badKind.error).toMatch(/profile\.kind must be 'capability' or 'regression'/);
+
+      const marginZero = validateEditEvalSuiteDraftInput({
+        changeId: 'suite-bad-m0',
+        editsJson: JSON.stringify({ suite_name: 'own-work', profile: { margin: 0 } }),
+      });
+      expect(marginZero.ok).toBe(false);
+      if (!marginZero.ok) expect(marginZero.error).toMatch(/positive number/);
+
+      const encodedRecord = Buffer.from(
+        JSON.stringify({ release: RELEASE_SHA, status: 'finished', inputs_digest: INPUTS_SHA }),
+        'utf8'
+      ).toString('base64');
+      const oldProfile = 'margin: 0.05\nkind: "capability"\n';
+
+      const raised = await prepareEditEvalSuiteDraft({
+        catalog: 'cap_cat',
+        target: 'prod',
+        kitFolder: '/Workspace/kit',
+        apiCall: () => Promise.resolve({ content: encodedRecord }),
+        runSql: () => Promise.resolve([[oldProfile]]),
+        changeId: 'suite-weaken-1',
+        payload: { suite_name: 'own-work', profile: { margin: 0.1, kind: 'regression' } },
+      });
+      expect(raised.gateWeakeningWarnings).toEqual([
+        'This weakens the gate: margin 0.05 → 0.1',
+        "This weakens the gate: kind capability → regression — Safe and Better can't be shown; regression suites only catch Worse and Broken",
+      ]);
+
+      const tightened = await prepareEditEvalSuiteDraft({
+        catalog: 'cap_cat',
+        target: 'prod',
+        kitFolder: '/Workspace/kit',
+        apiCall: () => Promise.resolve({ content: encodedRecord }),
+        runSql: () => Promise.resolve([[oldProfile]]),
+        changeId: 'suite-tighten-1',
+        payload: { suite_name: 'own-work', profile: { margin: 0.02, kind: 'capability' } },
+      });
+      expect(tightened.gateWeakeningWarnings).toEqual([]);
+      expect(tightened.payload.profile?.margin).toBe(0.02);
+    });
+  });
+});
+
+import {
+  prepareAddModelServiceDraft as _prepAddModelV3,
+  prepareEditCodingAgentConfigDraft as _prepEditCacV3,
+  prepareEditInputsDraft as _prepEditInputsV3,
+  prepareSetHarnessModelsDraft as _prepSetModelsV3,
+} from './draft';
+
+describe('Ext 1 v3 draft preparers: pilot_model_service_users bidirectional & listed-and-granted', () => {
+  const makeExt1Sql = (kitYaml: string, cacJson: string) => {
+    return (stmt: string, params?: Record<string, string>) => {
+      const target = `${stmt} ${Object.values(params ?? {}).join(' ')}`;
+      if (stmt.includes('read_files')) {
+        if (target.includes('kit.yaml')) return Promise.resolve([[kitYaml]]);
+        if (target.includes('kill-switch.json')) {
+          return Promise.resolve([[JSON.stringify({ killed_model_services: [] })]]);
+        }
+        if (target.includes('coding-agent-config.json')) return Promise.resolve([[cacJson]]);
+      }
+      return Promise.resolve([] as string[][]);
+    };
+  };
+
+  const makeExt1Api = () => {
+    return (_method: string, path: string) => {
+      if (path.includes('export')) {
+        return Promise.resolve({
+          content: Buffer.from(
+            JSON.stringify({
+              environment: 'prod',
+              release: 'a'.repeat(64),
+              status: 'finished',
+              inputs_digest: 'b'.repeat(64),
+              applied_change: 'prior-chg',
+              applied_at: '2026-11-29T00:00:00Z',
+            })
+          ).toString('base64'),
+        });
+      }
+      if (path.includes('scim/v2')) return Promise.resolve({ Resources: [{ userName: 'austin@example.com' }] });
+      return Promise.resolve({});
+    };
+  };
+
+  it('Direction 1: prepareSetHarnessModelsDraft, prepareEditCodingAgentConfigDraft, and prepareAddModelServiceDraft refuse piloted+listed', async () => {
+    const kitYaml =
+      'catalog: "cat"\nterraform:\n  extra_model_services: ["coding_opus"]\n  pilot_model_service_users:\n    coding_opus:\n      - "austin@example.com"\n';
+    const cacJson = JSON.stringify({
+      default_agent: 'CODING_AGENT_CLAUDE_CODE',
+      enabled_agents: [
+        {
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          config: { models: { model_services: ['cat.cap_gateway.coding_default'] } },
+        },
+      ],
+    });
+    const runSql = makeExt1Sql(kitYaml, cacJson);
+    const apiCall = makeExt1Api();
+
+    await expect(
+      _prepSetModelsV3({
+        catalog: 'cat',
+        target: 'prod',
+        kitFolder: '/Workspace/kit',
+        apiCall,
+        runSql,
+        changeId: 'bad-shm-pilot-v3',
+        payload: {
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          model_services: ['cat.cap_gateway.coding_default', 'cat.cap_gateway.coding_opus'],
+        },
+      })
+    ).rejects.toThrow(/pilot_model_service_users/);
+
+    await expect(
+      _prepEditCacV3({
+        catalog: 'cat',
+        target: 'prod',
+        kitFolder: '/Workspace/kit',
+        apiCall,
+        runSql,
+        changeId: 'bad-cac-pilot-v3',
+        ops: [
+          {
+            op: 'set_harness_models',
+            agent: 'CODING_AGENT_CLAUDE_CODE',
+            model_services: ['cat.cap_gateway.coding_default', 'cat.cap_gateway.coding_opus'],
+          },
+        ],
+      })
+    ).rejects.toThrow(/pilot_model_service_users/);
+
+    await expect(
+      _prepAddModelV3({
+        catalog: 'cat',
+        target: 'prod',
+        kitFolder: '/Workspace/kit',
+        apiCall,
+        runSql,
+        changeId: 'bad-add-pilot-v3',
+        payload: {
+          service_name: 'coding_sonnet_new',
+          primary_model: 'system.ai.databricks-claude-sonnet-5-5',
+          pilot_principals: ['austin@example.com'],
+          add_to_claude_models: true,
+        },
+      })
+    ).rejects.toThrow(/pilot_principals cannot be combined/);
+  });
+
+  it('Direction 2: prepareEditInputsDraft refuses setting pilot_model_service_users to a service in coding-agent-config.json', async () => {
+    const kitYaml = 'catalog: "cat"\nterraform:\n  extra_model_services: ["coding_opus"]\n';
+    const cacJson = JSON.stringify({
+      default_agent: 'CODING_AGENT_CLAUDE_CODE',
+      enabled_agents: [
+        {
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          config: { models: { model_services: ['cat.cap_gateway.coding_default', 'cat.cap_gateway.coding_opus'] } },
+        },
+      ],
+    });
+    await expect(
+      _prepEditInputsV3({
+        catalog: 'cat',
+        target: 'prod',
+        kitFolder: '/Workspace/kit',
+        apiCall: makeExt1Api(),
+        runSql: makeExt1Sql(kitYaml, cacJson),
+        changeId: 'bad-inputs-pilot-v3',
+        ops: [
+          {
+            file: 'kit.yaml',
+            op: 'set',
+            path: ['terraform', 'pilot_model_service_users'],
+            value: { coding_opus: ['austin@example.com'] },
+          },
+        ],
+      })
+    ).rejects.toThrow(/coding-agent-config\.json/);
+
+    // Step 13 fold-in (2026-12-01 20:05Z, kills N18/N19): Direction 2 piloting a service listed ONLY in default_models
+    // or ONLY in a smart_defaults tier is also refused.
+    const cacDefaultModelsOnly = JSON.stringify({
+      default_agent: 'CODING_AGENT_CLAUDE_CODE',
+      enabled_agents: [
+        {
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          config: {
+            models: { model_services: ['cat.cap_gateway.coding_default'] },
+            default_models: { default_opus_model: 'cat.cap_gateway.coding_opus' },
+          },
+        },
+      ],
+    });
+    await expect(
+      _prepEditInputsV3({
+        catalog: 'cat',
+        target: 'prod',
+        kitFolder: '/Workspace/kit',
+        apiCall: makeExt1Api(),
+        runSql: makeExt1Sql(kitYaml, cacDefaultModelsOnly),
+        changeId: 'bad-inputs-pilot-dm-v3',
+        ops: [
+          {
+            file: 'kit.yaml',
+            op: 'set',
+            path: ['terraform', 'pilot_model_service_users'],
+            value: { coding_opus: ['austin@example.com'] },
+          },
+        ],
+      })
+    ).rejects.toThrow(/coding-agent-config\.json/);
+
+    const cacSmartDefaultsOnly = JSON.stringify({
+      default_agent: 'CODING_AGENT_CLAUDE_CODE',
+      enabled_agents: [
+        {
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          config: {
+            models: { model_services: ['cat.cap_gateway.coding_default'] },
+          },
+        },
+      ],
+      smart_defaults: {
+        budget_id: 'b-1',
+        tiers: [
+          {
+            spending_percentage: 0.5,
+            recommended_agent: 'CODING_AGENT_CLAUDE_CODE',
+            recommended_model: 'cat.cap_gateway.coding_opus[1m]',
+          },
+        ],
+      },
+    });
+    await expect(
+      _prepEditInputsV3({
+        catalog: 'cat',
+        target: 'prod',
+        kitFolder: '/Workspace/kit',
+        apiCall: makeExt1Api(),
+        runSql: makeExt1Sql(kitYaml, cacSmartDefaultsOnly),
+        changeId: 'bad-inputs-pilot-sd-v3',
+        ops: [
+          {
+            file: 'kit.yaml',
+            op: 'set',
+            path: ['terraform', 'pilot_model_service_users'],
+            value: { coding_opus: ['austin@example.com'] },
+          },
+        ],
+      })
+    ).rejects.toThrow(/coding-agent-config\.json/);
+  });
+
+  it('Should-fix (c): prepareAddModelServiceDraft refuses add_to_claude_models without add_to_extra_model_services', async () => {
+    const kitYaml = 'catalog: "cat"\nterraform:\n  extra_model_services: []\n';
+    const cacJson = JSON.stringify({
+      default_agent: 'CODING_AGENT_CLAUDE_CODE',
+      enabled_agents: [
+        {
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          config: { models: { model_services: ['cat.cap_gateway.coding_default'] } },
+        },
+      ],
+    });
+    await expect(
+      _prepAddModelV3({
+        catalog: 'cat',
+        target: 'prod',
+        kitFolder: '/Workspace/kit',
+        apiCall: makeExt1Api(),
+        runSql: makeExt1Sql(kitYaml, cacJson),
+        changeId: 'bad-ungranted-v3',
+        payload: {
+          service_name: 'coding_sonnet_new',
+          primary_model: 'system.ai.databricks-claude-sonnet-5-5',
+          add_to_extra_model_services: false,
+          add_to_claude_models: true,
+        },
+      })
+    ).rejects.toThrow(/add_to_extra_model_services=true/);
   });
 });

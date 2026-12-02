@@ -4,6 +4,7 @@ import {
   ciEventLabel,
   conclusionTone,
   costsMoreReason,
+  escapeInvisibleUnicode,
   expiryTone,
   firstReason,
   gateVerdict,
@@ -15,6 +16,7 @@ import {
   reasonLines,
   runTiming,
   shortModel,
+  summarizeDriftCheck,
   verdictTone,
 } from './format';
 
@@ -37,11 +39,15 @@ describe('format', () => {
     expect(probeStatus(5, '2026-11-27T11:30:00Z', now).value).toBe('30 min ago');
   });
 
-  it('labels pull-request rows as plans and main rows as deploys', () => {
+  it('labels pull-request rows as plans, main rows as deploys, and cap-deploy-plan rows as checks', () => {
     expect(ciEventLabel('pull_request')).toBe('PR plan: would change');
     expect(ciEventLabel('push')).toBe('deployed (merge to main)');
     expect(ciEventLabel('workflow_dispatch', 'refs/heads/main')).toBe('deployed (manual run)');
     expect(ciEventLabel('workflow_dispatch', 'refs/heads/fix-x')).toBe('deployed (manual run of fix-x)');
+    expect(ciEventLabel('schedule')).toBe('nightly check (plan only)');
+    expect(ciEventLabel('workflow_dispatch', 'refs/heads/main', 'cap-deploy-plan')).toBe(
+      'check run by an admin (plan only)'
+    );
   });
 
   it('formats plan counts, including rows without a plan', () => {
@@ -339,5 +345,110 @@ describe('format', () => {
         '2026-11-25T07:30:00Z'
       )
     ).toEqual({ duration: '30 min so far', state: 'running', note: null });
+  });
+
+  it('escapes invisible, format, and private-use Unicode code points as <U+XXXX>', () => {
+    expect(escapeInvisibleUnicode(null)).toBe('');
+    expect(escapeInvisibleUnicode('plain-text')).toBe('plain-text');
+    expect(escapeInvisibleUnicode('a\u200Bb\u202Ec\uFFF9d\uE000e')).toBe('a<U+200B>b<U+202E>c<U+FFF9>d<U+E000>e');
+  });
+
+  it('summarizeDriftCheck never claims "on" or good tone when schedule is undefined, null, or no_job', () => {
+    const now = Date.parse('2026-12-01T12:00:00Z');
+    const cleanRows = [
+      {
+        stage: 'core',
+        conclusion: 'success',
+        plan_add: 0,
+        plan_change: 0,
+        plan_delete: 0,
+        event: 'schedule',
+        ref: 'refs/heads/main',
+        url: 'https://ws.example.invalid/run/1',
+        run_id: '1',
+        recorded_at: '2026-12-01T10:00:00Z',
+      },
+    ];
+
+    // No rows + undefined/null schedule -> visible Nightly check: unknown banner (no silent state)
+    expect(summarizeDriftCheck(undefined, [], now, 'prod')).toEqual({
+      tone: 'warn',
+      headline: 'Nightly check: unknown',
+      failedStages: [],
+    });
+    expect(summarizeDriftCheck(null, [], now, 'prod')).toEqual({
+      tone: 'warn',
+      headline: 'Nightly check: unknown',
+      failedStages: [],
+    });
+
+    // Missing job + no rows -> explicit cap-deploy-<env> not found warning
+    const noJobEmpty = summarizeDriftCheck(
+      { state: 'no_job', jobId: null, cron: null, timezone: null, error: null },
+      [],
+      now,
+      'staging'
+    );
+    expect(noJobEmpty).toEqual({
+      tone: 'warn',
+      headline: 'Nightly check: unknown (cap-deploy-staging not found)',
+      failedStages: [],
+    });
+
+    // Untagged job with matching name -> explicit not-the-kit's label
+    const notKitJobEmpty = summarizeDriftCheck(
+      { state: 'not_kit_job', jobId: null, cron: null, timezone: null, error: null },
+      [],
+      now,
+      'prod'
+    );
+    expect(notKitJobEmpty).toEqual({
+      tone: 'warn',
+      headline: "Nightly check: unknown (a Job named cap-deploy-prod exists but isn't the kit's (no cap_kit tag))",
+      failedStages: [],
+    });
+
+    // Rows present + schedule = undefined
+    const undefWithRows = summarizeDriftCheck(undefined, cleanRows, now, 'prod');
+    expect(undefWithRows).toEqual({
+      tone: 'warn',
+      headline: 'Nightly check: unknown; last plan recorded 2 h ago (last plan: no changes)',
+      failedStages: [],
+    });
+    expect(undefWithRows?.tone).not.toBe('good');
+    expect(undefWithRows?.headline).not.toMatch(/\bon\b/i);
+    expect(undefWithRows?.headline).not.toContain('Nightly check: on');
+    expect(undefWithRows?.headline).not.toContain('no drift');
+
+    // Rows present + schedule = null
+    const nullWithRows = summarizeDriftCheck(null, cleanRows, now, 'prod');
+    expect(nullWithRows).toEqual({
+      tone: 'warn',
+      headline: 'Nightly check: unknown; last plan recorded 2 h ago (last plan: no changes)',
+      failedStages: [],
+    });
+    expect(nullWithRows?.tone).not.toBe('good');
+    expect(nullWithRows?.headline).not.toMatch(/\bon\b/i);
+    expect(nullWithRows?.headline).not.toContain('Nightly check: on');
+    expect(nullWithRows?.headline).not.toContain('no drift');
+
+    // Rows present + schedule.state = 'no_job'
+    const noJobWithRows = summarizeDriftCheck(
+      { state: 'no_job', jobId: null, cron: null, timezone: null, error: null },
+      cleanRows,
+      now,
+      'prod'
+    );
+    expect(noJobWithRows).toEqual({
+      tone: 'warn',
+      headline:
+        'Nightly check: unknown (cap-deploy-prod not found); last plan recorded 2 h ago (last plan: no changes)',
+      failedStages: [],
+    });
+    expect(noJobWithRows?.headline).not.toContain('no drift');
+    expect(noJobWithRows?.tone).toBe('warn');
+    expect(noJobWithRows?.tone).not.toBe('good');
+    expect(noJobWithRows?.headline).not.toMatch(/\bon\b/i);
+    expect(noJobWithRows?.headline).not.toContain('Nightly check: on');
   });
 });

@@ -47,7 +47,7 @@ production in a second pull request, after its evals (`docs/admin-playbook.md` s
 | The command center app's service principal (created with the app in step 3) | `USE CATALOG`, plus `USE SCHEMA` and `READ_METADATA` on `cap_gateway`: enough to list the org services and read who can call them, not to call them. Everything else the app reads, it reads as the admin who opens it. |
 | Your developers (`KIT_DEVELOPERS`) | `USE CATALOG` (added in step 4 where it's missing, never by Terraform), `USE SCHEMA` on `cap_gateway`, `EXECUTE` on the three services, `READ VOLUME` on `cap_gateway.clients` (what their machines install, step 8), and `USE SCHEMA` and `READ VOLUME` on the skills schemas (to download published skills). The kill switch removes the `EXECUTE` grants (`docs/admin-playbook.md`). |
 | Your readers (`KIT_ADMIN_EMAIL`) | `USE CATALOG` (as for developers), plus `SELECT` on the usage and session views and the eval tables (not the transcripts: Terraform `transcript_readers`, empty by default). |
-| Your approvers (`cap-approvers-<workspace_id>-<env>`) | `USE CATALOG`, `USE SCHEMA` on `cap_obs` and `SELECT`/`MODIFY` on `cap_obs.change_approvals_v1` (change-set approvals); `USE SCHEMA` on `cap_evals`, `WRITE VOLUME` on `cap_evals.benchmark_sessions`, and `SELECT` on `cap_evals.benchmark_examples`; `USE SCHEMA` on `cap_gateway` and `EXECUTE` on `cap_gateway.cap_assistant` (governed by the kill switch); `USE SCHEMA` on `cap_assistant` and `SELECT`/`MODIFY` on `cap_assistant.assistant_sessions_v1` (protected by a mandatory `owner_user = current_user()` row filter). |
+| Your approvers (`cap-approvers-<workspace_id>-<env>`) | `USE CATALOG`, `USE SCHEMA` on `cap_obs` and `SELECT`/`MODIFY` on `cap_obs.change_approvals_v1` (change-set approvals); `USE SCHEMA` on `cap_evals`, `WRITE VOLUME` on `cap_evals.benchmark_sessions`, `SELECT` on `cap_evals.benchmark_examples`, and `SELECT` on `cap_evals.harbor_gate_results` (to check the eval run an approval links; skipped when the group is in `eval_readers`, whose grant covers it); `SELECT`/`MODIFY` on `cap_obs.app_actions_v1` (the launch audit rows); `USE SCHEMA` on `cap_gateway` and `EXECUTE` on `cap_gateway.cap_assistant` (governed by the kill switch); `USE SCHEMA` on `cap_assistant` and `SELECT`/`MODIFY` on `cap_assistant.assistant_sessions_v1` (protected by a mandatory `owner_user = current_user()` row filter). From the bootstrap notebook, not Terraform: `USE SCHEMA` on `cap_ops` and `READ VOLUME` on its `inputs` and `changes` volumes. |
 
 **What it creates:**
 - In the kit catalog:
@@ -344,7 +344,9 @@ find config/$KIT_ENV -type f -exec perl -pi -e "s#austin_choi_coding_agent_sandb
 
 The copy brought the kit workspace's `kit.yaml` along: replace it with your values. Terraform reads this file in step 4
 (`infra/terraform/workspace/kit.tf`), and the comments in `config/dev/kit.yaml` say what each key is for. Keep every value in quotes:
-YAML reads an unquoted `yes`, `0x1f` or `1e5` as a boolean or a number, and Terraform's plan refuses one.
+YAML reads an unquoted `yes`, `0x1f` or `1e5` as a boolean or a number, and Terraform's plan refuses one. Values can't hold
+invisible characters (zero-width spaces, direction controls) or private-use characters; the check names the character's code point and
+its line. Ordinary spaces and visible letters in any language are fine.
 
 ```bash
 cat > config/$KIT_ENV/kit.yaml <<EOF
@@ -640,8 +642,8 @@ developer-volume line matters only if you're in `KIT_DEVELOPERS`: that's who can
 alter it, and cap-deploy would then refuse every approval for good. Two rules follow:
 - **If a plan shows any action on `databricks_sql_table.change_approvals` other than a create, don't apply it.** The kit's CI fails
   such a plan.
-- **If Terraform state is lost, import the table before any apply,** as with the eval tables (`infra/terraform/workspace/README.md`):
-  `terraform import databricks_sql_table.change_approvals $KIT_CATALOG.cap_obs.change_approvals_v1`. A lost-state plan shows a create,
+- **If Terraform state is lost, import the table before any apply,** as with the eval tables and `cap_obs.app_actions_v1` (`infra/terraform/workspace/README.md`):
+  `terraform import databricks_sql_table.change_approvals $KIT_CATALOG.cap_obs.change_approvals_v1` and `terraform import databricks_sql_table.app_actions $KIT_CATALOG.cap_obs.app_actions_v1`. A lost-state plan shows a create,
   which empties the table with `CREATE OR REPLACE`. The table keeps its ID, so the pin still matches, but its history then shows that
   commit after version 0, and cap-deploy refuses every approval. That fails closed, and the approvals in it are gone. Re-pinning can't
   clear it: the recovery is dropping the table and letting Terraform create it again (a new ID and history), then the bootstrap
@@ -740,7 +742,7 @@ echo "latest oracle run per suite (suite, run, trials, reward 1, no reward, star
   nobody has reviewed yet, plus a sample of five, goes to the review queue `session-review` in the `cap-evals` experiment, which `KIT_ADMIN_EMAIL` reviews. The eval dashboard's "Online sessions" and
   "Tool use" pages show the same signals for developers and for eval trials (`docs/admin-playbook.md`, "Online evals").
 - **Command center:** `databricks apps get cap-admin -o json | jq -r .url` in your own terminal, then open the URL and allow the app
-  to act as you (once). Every panel reads with your rights except Models & access's service table, which the app's service principal
+  to act as you (once). Every panel reads with your rights except Parts & access's service table, which the app's service principal
   reads (step 4's grants). So the panels need what you'd need to query the same tables: `SELECT` on the kit's views and tables
   (step 2 lists you in `obs_readers` and `eval_readers`), `CAN USE` on `cap-evals` (workspace admins have `CAN MANAGE` through `admins`),
   read access to `KIT_FOLDER` (`cap-ci`'s home: workspace admins can read it; anyone else needs `CAN_READ` on it from an admin), and `SELECT` on `system.lakeflow` for the Job runs. If the Job runs panel can't read `system.lakeflow`, a metastore admin grants it:
@@ -748,8 +750,10 @@ echo "latest oracle run per suite (suite, run, trials, reward 1, no reward, star
   databricks grants update schema system.lakeflow --json "{\"changes\": [{\"principal\": \"$KIT_ADMIN_EMAIL\", \"add\": [\"USE_SCHEMA\", \"SELECT\"]}]}"
   ```
   The deploy history panel fills in with every install and apply the kit runs itself (one row per stage, in `cap_obs.ci_runs`), and with your CI's runs if you use CI; the secret expiry panel fills in once you record a secret (section 9). Who else may
-  open the app: `admin_user` under `bundles.admin` in `config/$KIT_ENV/kit.yaml`, plus workspace admins; add a group under the app's `permissions` in
-  `bundles/admin/resources/app.yml`. `bundles/core` manages `cap-evals`'s permissions, so a grant made in the UI or the API disappears at the next core deploy: add other viewers under the warehouse's `permissions` in `bundles/core/resources/sql_warehouses.yml` and deploy core.
+  open the app: `admin_user` under `bundles.admin` in `config/$KIT_ENV/kit.yaml`, plus workspace admins. For a group, set `command_center_group` at the top of
+  `config/$KIT_ENV/kit.yaml` to a workspace group (an account group must be assigned to the workspace first; `users` and `account users` are refused): it gets `CAN_USE` on the app and on
+  `cap-evals`. `bundles/core` manages `cap-evals`'s permissions, so a grant made in the UI or the API disappears at the next core deploy. Approving change sets still
+  needs direct membership of the approvers group.
 - **Sharing:** admins see both dashboards. Other readers need the dashboards shared with them, plus `CAN USE` on the warehouse each one
   queries with the reader's own rights: `KIT_WAREHOUSE_ID` for the usage dashboard, `cap-evals` for the eval dashboard. For `cap-evals`,
   use the bundle (the command center bullet above says why).
@@ -842,7 +846,7 @@ change you publish reaches every device at its next daily run. Developers launch
    | Tool | Files (the clients volume's paths, which are the repository's for the shared tiers) | Where they go |
    |---|---|---|
    | Claude Code | `policies/claude/$KIT_ENV/managed-settings.d/55-cap-mcp.json` (the MCP allowlist) and `policies/claude/standard/managed-settings.d/60-cap-standard.json` (the standard tier). Not `50-cap-gateway.json`: `ug` writes the routing itself. | `/Library/Application Support/ClaudeCode/managed-settings.d/` |
-   | Codex | `policies/codex/$KIT_ENV/managed_config.toml` (`ug` keeps its analytics-off line and adds its own keys), `policies/codex/$KIT_ENV/model-catalog.json`, and the standard tier with its MCP allowlist pointed at the shared `ug`: `perl -pe 's#^command = "ug"$#command = "/usr/local/bin/ug"#' policies/codex/standard/requirements.toml` | `/etc/codex/` |
+   | Codex | `policies/codex/$KIT_ENV/managed_config.toml` (`ug` keeps its analytics-off line and adds its own keys), `policies/codex/$KIT_ENV/model-catalog.json`, and `policies/codex/$KIT_ENV/requirements.toml` (the standard tier with the environment's MCP allowlist) pointed at the shared `ug`: `perl -pe 's#^command = "ug"$#command = "/usr/local/bin/ug"#' requirements.toml` | `/etc/codex/` |
 
    Also install Claude Code, Codex and the Databricks CLI at `client.json`'s versions into `/usr/local/bin`: the script installs the
    latest of each only when it's missing, and never updates them. A version change in `client.json` therefore means a new package.
@@ -887,7 +891,7 @@ kill switch still apply. CI runs it on Linux (`.github/workflows/installer.yml`)
    | Tool | Files from the volume (the repository's paths) | Where they go |
    |---|---|---|
    | Claude Code | `policies/claude/$KIT_ENV/managed-settings.d/50-cap-gateway.json` (routing), `55-cap-mcp.json` beside it (the MCP allowlist), and the tiers in `client.json`'s `policy_tiers`: by default `["standard"]`, `policies/claude/standard/managed-settings.d/60-cap-standard.json`; add `"strict"` or `"tracing"` to the list for those tiers' files | `managed-settings.d/` in `/etc/claude-code/` (Linux) or `/Library/Application Support/ClaudeCode/` (macOS) |
-   | Codex | `policies/codex/$KIT_ENV/managed_config.toml`, `policies/codex/$KIT_ENV/model-catalog.json` and `policies/codex/standard/requirements.toml`, as published | `/etc/codex/` (`policies/codex/README.md`) |
+   | Codex | `policies/codex/$KIT_ENV/managed_config.toml`, `policies/codex/$KIT_ENV/model-catalog.json` and `policies/codex/$KIT_ENV/requirements.toml`, as published (a volume without that file gets `policies/codex/standard/requirements.toml`) | `/etc/codex/` (`policies/codex/README.md`) |
 
    It installs both harnesses and both sets of files, whichever harnesses the config enables. `policy_tiers` applies to every machine
    of the environment. The tracing tier also needs its plugin fetched once per machine, which the installer doesn't do
@@ -972,7 +976,7 @@ Export anything you want to keep first. Without MDM, have each developer remove 
 
 Work backwards through the install, in the `cap-ci` terminal from step 3. For step 2 below, also set `PGPASSWORD`, `PG_CONN_STR`,
 `TF_VAR_ci_client_secret` and `TF_VAR_environment` as in step 4. A plain destroy doesn't remove everything: Terraform protects the
-coding-agent config (it has no delete API, gap 1), the four eval tables, the command center's two feed tables, the approvals table and the assistant sessions table, and `bundles/core` protects the state project.
+coding-agent config (it has no delete API, gap 1), the four eval tables, the command center's two feed tables, the approvals table, the app actions audit table and the assistant sessions table, and `bundles/core` protects the state project.
 
 1. **Evals and telemetry:**
    ```bash
@@ -984,7 +988,7 @@ coding-agent config (it has no delete API, gap 1), the four eval tables, the com
    terraform -chdir=infra/terraform/workspace state rm restful_resource.coding_agent_config databricks_group_member.ci_admin \
      databricks_grant.catalog_ci databricks_grant.obs_ci databricks_grant.gateway_ci databricks_grant.evals_ci \
      databricks_sql_table.harbor_trials databricks_sql_table.harbor_gate_results databricks_sql_table.harbor_integrity databricks_sql_table.harbor_quality \
-     databricks_sql_table.ci_runs databricks_sql_table.secret_expiry databricks_sql_table.change_approvals databricks_sql_table.assistant_sessions
+     databricks_sql_table.ci_runs databricks_sql_table.secret_expiry databricks_sql_table.change_approvals databricks_sql_table.app_actions databricks_sql_table.assistant_sessions
    terraform -chdir=infra/terraform/workspace destroy
    ```
    The destroy looks the command center app up by name, so it comes before the app's; if the app is already gone, delete the

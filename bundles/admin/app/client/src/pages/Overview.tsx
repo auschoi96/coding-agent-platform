@@ -1,14 +1,14 @@
-import { useMemo, type ReactNode } from 'react';
+import { useMemo, useState, type ReactNode } from 'react';
 import { Link } from 'react-router';
 import {
   Badge,
+  Button,
   Table,
   TableBody,
   TableCell,
   TableHead,
   TableHeader,
   TableRow,
-  useAnalyticsQuery,
 } from '@databricks/appkit-ui/react';
 import { sql } from '@databricks/appkit-ui/js';
 import {
@@ -22,9 +22,23 @@ import {
   ShieldCheck,
   Sparkles,
 } from 'lucide-react';
-import { DataState, ExternalLink, Failed, Loading, PageHeader, Panel, Stat, StatusBadge } from '@/components/ui';
-import { NO_PARAMS, useCatalogParams, useJson, useKit, useReviewQueue, workspaceLink } from '@/lib/kit';
+import { GettingStartedCard } from '@/components/GettingStartedCard';
+import { QuickEditDraftDialog, type QuickEditInitialState } from '@/components/QuickEditDraftDialog';
+import {
+  DataState,
+  ExternalLink,
+  Failed,
+  Loading,
+  Nothing,
+  PageHeader,
+  Panel,
+  Stat,
+  StatusBadge,
+} from '@/components/ui';
+import { NO_PARAMS, useCatalogParams, useJson, useKit, workspaceLink } from '@/lib/kit';
+import { useSwrAnalyticsQuery, useSwrReviewQueue } from '@/lib/swr-query';
 import type { BundleRow, ConfigView, WorkspaceStatusResponse } from '@/lib/types';
+import { PAGE_PLAIN_COPY } from '../../../shared/tour-content';
 import {
   ago,
   agentLabel,
@@ -48,7 +62,7 @@ import {
 
 function Canary() {
   const params = useCatalogParams();
-  const { data, loading, error } = useAnalyticsQuery('canary_latest', params);
+  const { data, loading, error, asOf, refreshing, warming } = useSwrAnalyticsQuery('canary_latest', params);
   const worstTone: Tone = data?.some((r) => gateVerdict(r).tone === 'bad')
     ? 'bad'
     : data?.some((r) => gateVerdict(r).tone === 'warn')
@@ -58,14 +72,22 @@ function Canary() {
         : 'neutral';
   return (
     <Panel
-      title="Nightly canary"
-      description="The latest as-shipped gate verdict per harness"
+      title={PAGE_PLAIN_COPY.overview.cards.nightlyCanary.title}
+      description={PAGE_PLAIN_COPY.overview.cards.nightlyCanary.subtitle}
       source="cap_evals.harbor_gate_results (periodic runs)"
       icon={<ShieldCheck />}
       iconTone={worstTone}
+      asOf={asOf}
+      refreshing={refreshing}
     >
       <div className="space-y-3">
-        <DataState data={data} loading={loading} error={error} empty="No nightly run gated in the last 7 days.">
+        <DataState
+          data={data}
+          loading={loading}
+          warming={warming}
+          error={error}
+          empty={PAGE_PLAIN_COPY.overview.cards.nightlyCanary.emptyState}
+        >
           {(rows) => (
             <div className="space-y-2.5">
               {rows.map((r) => {
@@ -121,67 +143,85 @@ function Canary() {
   );
 }
 
-function Gateway() {
+function Gateway({ onQuickKillRestore }: { onQuickKillRestore: () => void }) {
   const params = useCatalogParams();
-  const { data, loading, error } = useAnalyticsQuery('gateway_24h', params);
+  const { data, loading, error, asOf, refreshing, warming } = useSwrAnalyticsQuery('gateway_24h', params);
   const r = data?.[0];
   const judged = r ? Number(r.requests) - Number(r.denied) - Number(r.throttled) : 0;
   const rate = r && judged > 0 ? Number(r.succeeded) / judged : null;
   const tone: Tone = rate === null ? 'neutral' : rate >= 0.99 ? 'good' : rate >= 0.95 ? 'warn' : 'bad';
   return (
     <Panel
-      title="Gateway, last 24 hours"
-      description="Success rate: 2xx out of all requests except 403 and 429"
+      title={PAGE_PLAIN_COPY.overview.cards.gateway24h.title}
+      description={PAGE_PLAIN_COPY.overview.cards.gateway24h.subtitle}
       source="cap_obs.gateway_requests (about 25 minutes behind)"
       icon={<Activity />}
       iconTone={tone}
+      asOf={asOf}
+      refreshing={refreshing}
+      action={
+        <Button type="button" size="sm" variant="outline" className="h-6 px-2 text-[11px]" onClick={onQuickKillRestore}>
+          Kill / Restore service
+        </Button>
+      }
     >
       {error ? (
         <Failed error={error} />
       ) : loading || !r ? (
-        <Loading />
+        <Loading warming={warming} />
       ) : (
-        <div className="grid grid-cols-2 gap-2.5">
-          <Stat label="Success" value={rate === null ? 'no traffic' : ratio(r.succeeded, judged)} tone={tone} />
-          <Stat label="Requests" value={count(r.requests)} sub={`last ${ago(r.last_request_at)}`} />
-          <Stat label="Throttled (429)" value={count(r.throttled)} />
-          <Stat label="Server errors (5xx)" value={count(r.server_errors)} />
+        <div className="space-y-2.5">
+          <div className="grid grid-cols-2 gap-2.5">
+            <Stat label="Success" value={rate === null ? 'no traffic' : ratio(r.succeeded, judged)} tone={tone} />
+            <Stat label="Requests" value={count(r.requests)} sub={`last ${ago(r.last_request_at)}`} />
+            <Stat label="Throttled (429)" value={count(r.throttled)} />
+            <Stat label="Server errors (5xx)" value={count(r.server_errors)} />
+          </div>
+          {Number(r.requests) === 0 && (
+            <p className="text-xs text-muted-foreground leading-relaxed">
+              {PAGE_PLAIN_COPY.overview.cards.gateway24h.emptyState}
+            </p>
+          )}
         </div>
       )}
     </Panel>
   );
 }
 
-function Probes() {
-  const { catalog, probeAppId } = useKit();
-  const params = useMemo(
-    () => ({ catalog: sql.string(catalog), probe: sql.string(probeAppId) }),
-    [catalog, probeAppId]
-  );
-  const { data, loading, error } = useAnalyticsQuery('probe_freshness', params);
+function Probes({ query }: { query: ReturnType<typeof useSwrAnalyticsQuery<'probe_freshness'>> }) {
+  const { data, loading, error, asOf, refreshing, warming } = query;
   const r = data?.[0];
   const s = r && probeStatus(r.probe_requests, r.last_probe_ok);
   return (
     <Panel
-      title="Scheduled probes"
-      description="The CI probes run every 30 minutes as cap-probe; a silent gap means CI or its runner is down"
-      source="cap_obs.gateway_requests over the last 30 days: cap-probe's requests and its last 2xx (grey only with none in 30 days)"
+      title={PAGE_PLAIN_COPY.overview.cards.scheduledProbes.title}
+      description={PAGE_PLAIN_COPY.overview.cards.scheduledProbes.subtitle}
+      source="cap_obs.gateway_requests over the last 30 days"
       icon={<Radio />}
       iconTone={s?.tone ?? 'neutral'}
+      asOf={asOf}
+      refreshing={refreshing}
     >
       {error ? (
         <Failed error={error} />
       ) : loading || !r || !s ? (
-        <Loading />
+        <Loading warming={warming} />
       ) : (
-        <div className="grid grid-cols-2 gap-2.5">
-          <Stat
-            label="Last successful probe"
-            value={s.value}
-            tone={s.tone}
-            sub={r.last_probe_ok ? utc(r.last_probe_ok) : s.sub}
-          />
-          <Stat label="Newest usage row" value={ago(r.last_usage_row)} sub="the feed itself lags about 25 minutes" />
+        <div className="space-y-2.5">
+          <div className="grid grid-cols-2 gap-2.5">
+            <Stat
+              label="Last successful probe"
+              value={s.value}
+              tone={s.tone}
+              sub={r.last_probe_ok ? utc(r.last_probe_ok) : s.sub}
+            />
+            <Stat label="Newest usage row" value={ago(r.last_usage_row)} sub="the feed itself lags about 25 minutes" />
+          </div>
+          {Number(r.probe_requests) === 0 && (
+            <p className="text-xs text-muted-foreground leading-relaxed">
+              {PAGE_PLAIN_COPY.overview.cards.scheduledProbes.emptyState}
+            </p>
+          )}
         </div>
       )}
     </Panel>
@@ -190,7 +230,7 @@ function Probes() {
 
 function Secrets() {
   const params = useCatalogParams();
-  const { data, loading, error } = useAnalyticsQuery('secret_expiry', params);
+  const { data, loading, error, asOf, refreshing, warming } = useSwrAnalyticsQuery('secret_expiry', params);
   const newest = data?.filter((r) => String(r.newest) === 'true');
   const worstTone: Tone = newest?.some((r) => expiryTone(r.days_left) === 'bad')
     ? 'bad'
@@ -201,13 +241,21 @@ function Secrets() {
         : 'neutral';
   return (
     <Panel
-      title="Service-principal secrets"
-      description="Each kit SP's newest recorded secret; rotate before it expires"
+      title={PAGE_PLAIN_COPY.overview.cards.servicePrincipalSecrets.title}
+      description={PAGE_PLAIN_COPY.overview.cards.servicePrincipalSecrets.subtitle}
       source="cap_obs.secret_expiry (recorded by the admin at mint time)"
       icon={<KeyRound />}
       iconTone={worstTone}
+      asOf={asOf}
+      refreshing={refreshing}
     >
-      <DataState data={newest} loading={loading} error={error} empty="No secret recorded yet (quickstart section 9).">
+      <DataState
+        data={newest}
+        loading={loading}
+        warming={warming}
+        error={error}
+        empty={PAGE_PLAIN_COPY.overview.cards.servicePrincipalSecrets.emptyState}
+      >
         {(rows) => (
           <div className="space-y-2">
             {rows.map((r) => (
@@ -234,22 +282,24 @@ function Secrets() {
 }
 
 function EvalsNow() {
-  const runs = useAnalyticsQuery('eval_runs', NO_PARAMS);
-  const reviews = useReviewQueue();
+  const runs = useSwrAnalyticsQuery('eval_runs', NO_PARAMS);
+  const reviews = useSwrReviewQueue();
   const running = runs.data?.filter((r) => !r.result_state) ?? [];
   const failed = runs.data?.filter((r) => r.result_state && r.result_state !== 'SUCCEEDED') ?? [];
   const pendingCount = reviews.created ? Number(reviews.row?.pending ?? 0) : 0;
   return (
     <Panel
-      title="Evals right now"
-      description="Kit Job runs over the last 7 days, and integrity reviews waiting for a person"
+      title={PAGE_PLAIN_COPY.overview.cards.evalsNow.title}
+      description={PAGE_PLAIN_COPY.overview.cards.evalsNow.subtitle}
       source="system.lakeflow.job_run_timeline (minutes behind), cap_evals.integrity_review"
       action={pendingCount > 0 ? <StatusBadge tone="warn">{count(pendingCount)} pending</StatusBadge> : undefined}
+      asOf={runs.asOf ?? reviews.asOf}
+      refreshing={runs.refreshing || reviews.refreshing}
     >
       {runs.error ? (
         <Failed error={runs.error} hint="Needs SELECT on system.lakeflow (docs/prerequisites.md)." />
       ) : runs.loading ? (
-        <Loading />
+        <Loading warming={runs.warming} />
       ) : (
         <div className="grid grid-cols-3 gap-2.5">
           <Stat
@@ -265,9 +315,11 @@ function EvalsNow() {
             sub={
               reviews.error
                 ? 'review queue not readable'
-                : reviews.created
-                  ? 'integrity-review queue'
-                  : 'nothing queued yet, or not shared with you'
+                : reviews.loading && reviews.warming
+                  ? 'Warming the SQL warehouse…'
+                  : reviews.created
+                    ? 'integrity-review queue'
+                    : 'nothing queued yet, or not shared with you'
             }
           />
         </div>
@@ -276,10 +328,9 @@ function EvalsNow() {
   );
 }
 
-function Deploys() {
+function Deploys({ ws }: { ws: ReturnType<typeof useJson<WorkspaceStatusResponse>> }) {
   const params = useCatalogParams();
-  const { data, loading, error } = useAnalyticsQuery('latest_deploys', params);
-  const ws = useJson<WorkspaceStatusResponse>('/api/cc/workspace-status');
+  const { data, loading, error, asOf, refreshing, warming } = useSwrAnalyticsQuery('latest_deploys', params);
   const rec = ws.data?.record ?? null;
   const hasCiRows = (data?.length ?? 0) > 0;
   const showWorkspaceMode = !hasCiRows && (rec !== null || ws.error !== null || !!ws.data?.recordError);
@@ -289,8 +340,8 @@ function Deploys() {
     const latestApproval = ws.data?.approvals[0] ?? null;
     return (
       <Panel
-        title="Latest deploys (workspace mode)"
-        description="Live install state from cap-deploy's install record and recent change approvals"
+        title={PAGE_PLAIN_COPY.overview.cards.latestDeploys.title}
+        description={PAGE_PLAIN_COPY.overview.cards.latestDeploys.subtitle}
         source="<kit_folder>/.cap-deploy/install.json and cap_obs.change_approvals_v1, read as you"
         className="lg:col-span-2"
         action={
@@ -380,13 +431,21 @@ function Deploys() {
 
   return (
     <Panel
-      title="Latest deploys"
-      description="The last deploy per target, from a merge to main or a manual run: what its plan applied"
-      source="cap_obs.ci_runs (written by the bundles and terraform-workspace workflows)"
+      title={PAGE_PLAIN_COPY.overview.cards.latestDeploys.title}
+      description={PAGE_PLAIN_COPY.overview.cards.latestDeploys.subtitle}
+      source="cap_obs.ci_runs (recorded by cap-deploy and CI workflows)"
       className="lg:col-span-2"
+      asOf={asOf}
+      refreshing={refreshing}
       flush
     >
-      <DataState data={data} loading={loading || ws.loading} error={error} empty="No deploy recorded yet.">
+      <DataState
+        data={data}
+        loading={loading || (!hasCiRows && ws.loading)}
+        warming={warming}
+        error={error}
+        empty={PAGE_PLAIN_COPY.overview.cards.latestDeploys.emptyState}
+      >
         {(rows) => (
           <Table>
             <TableHeader>
@@ -433,8 +492,8 @@ function Config() {
   const { data, loading, error } = useJson<ConfigView | null>('/api/cc/config');
   return (
     <Panel
-      title="Published coding-agent config"
-      description="What ug configure hands developers"
+      title={PAGE_PLAIN_COPY.overview.cards.publishedConfig.title}
+      description={PAGE_PLAIN_COPY.overview.cards.publishedConfig.subtitle}
       source="coding-agent config API, as you"
       action={data ? <Badge variant="secondary">{data.agents.length} harnesses</Badge> : undefined}
     >
@@ -443,7 +502,7 @@ function Config() {
       ) : loading ? (
         <Loading />
       ) : !data ? (
-        <Failed error="No coding-agent config is published in this workspace." />
+        <Nothing title={PAGE_PLAIN_COPY.overview.cards.publishedConfig.emptyState} />
       ) : (
         <div className="space-y-3 text-sm">
           <div className="text-xs text-muted-foreground">
@@ -473,9 +532,9 @@ function Config() {
               </div>
             ))}
           </div>
-          <div className="text-xs text-muted-foreground">
-            A change reaches a machine at its next ug configure, not at launch (gap 65).
-          </div>
+          {PAGE_PLAIN_COPY.overview.cards.publishedConfig.note && (
+            <div className="text-xs text-muted-foreground">{PAGE_PLAIN_COPY.overview.cards.publishedConfig.note}</div>
+          )}
         </div>
       )}
     </Panel>
@@ -514,8 +573,8 @@ function Links() {
   ];
   return (
     <Panel
-      title="Open in Databricks"
-      description="The dashboards and review queues stay where they live"
+      title={PAGE_PLAIN_COPY.overview.cards.openInDatabricks.title}
+      description={PAGE_PLAIN_COPY.overview.cards.openInDatabricks.subtitle}
       source="bundle deployment state in the kit folder"
     >
       {error ? (
@@ -568,26 +627,46 @@ function Links() {
 }
 
 export function OverviewPage() {
+  const [quickEdit, setQuickEdit] = useState<QuickEditInitialState | null>(null);
+  const { catalog, probeAppId } = useKit();
+  const probeParams = useMemo(
+    () => ({ catalog: sql.string(catalog), probe: sql.string(probeAppId) }),
+    [catalog, probeAppId]
+  );
+  const probeQuery = useSwrAnalyticsQuery('probe_freshness', probeParams);
+  const ws = useJson<WorkspaceStatusResponse>('/api/cc/workspace-status');
+  const hideProbes =
+    Boolean(ws.data?.record) &&
+    !probeQuery.loading &&
+    !probeQuery.error &&
+    Number(probeQuery.data?.[0]?.probe_requests ?? 0) === 0;
   return (
     <div className="space-y-5">
-      <PageHeader
-        title="Platform Overview"
-        description="Nightly canary verdicts, gateway health, scheduled probes, SP secrets, recent deploys, and published configuration."
-      />
-      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
+      <div data-tour="overview">
+        <PageHeader title={PAGE_PLAIN_COPY.overview.title} description={PAGE_PLAIN_COPY.overview.subtitle} />
+      </div>
+      <GettingStartedCard />
+      <div className={`grid grid-cols-1 md:grid-cols-2 ${hideProbes ? 'xl:grid-cols-3' : 'xl:grid-cols-4'} gap-4`}>
         <Canary />
-        <Gateway />
-        <Probes />
+        <Gateway onQuickKillRestore={() => setQuickEdit({ kind: 'kill_model_service' })} />
+        {!hideProbes && <Probes query={probeQuery} />}
         <Secrets />
       </div>
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
         <EvalsNow />
-        <Deploys />
+        <Deploys ws={ws} />
       </div>
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <Config />
         <Links />
       </div>
+      <QuickEditDraftDialog
+        open={quickEdit !== null}
+        onOpenChange={(open) => {
+          if (!open) setQuickEdit(null);
+        }}
+        initial={quickEdit}
+      />
     </div>
   );
 }

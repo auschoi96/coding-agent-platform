@@ -6,7 +6,7 @@ SELECT recorded_at AS at, 'deploy' AS kind, job AS what,
     coalesce(concat(': ', plan_add, ' add, ', plan_change, ' change, ', plan_delete, ' delete'), '')) AS detail,
   url
 FROM IDENTIFIER(:catalog || '.cap_obs.ci_runs')
-WHERE event IN ('push', 'workflow_dispatch')
+WHERE event IN ('push', 'workflow_dispatch') AND workflow <> 'cap-deploy-plan'
 UNION ALL
 SELECT checked_at, 'secret', principal_name, concat('secret recorded, expires ', date_format(expire_time, 'yyyy-MM-dd')), CAST(NULL AS STRING)
 FROM IDENTIFIER(:catalog || '.cap_obs.secret_expiry')

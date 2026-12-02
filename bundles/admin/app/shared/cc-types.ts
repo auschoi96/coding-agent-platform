@@ -5,6 +5,8 @@ export interface KitEnv {
   kitFolder: string;
   target: string;
   probeAppId: string;
+  evalAppId?: string;
+  workspaceId?: string;
   workspaceUrl: string;
 }
 
@@ -63,4 +65,28 @@ export interface ServicesResponse {
 
 export interface ContextView extends KitEnv {
   user: string | null;
+}
+
+export type ViewerReadinessCheckStatus = 'granted' | 'missing' | 'unverified';
+
+export type ViewerReadinessCheckId =
+  | 'app_permission'
+  | 'warehouse_permission'
+  | 'kit_folder_permission'
+  | 'obs_readers';
+
+export interface ViewerReadinessCheck {
+  id: ViewerReadinessCheckId;
+  label: string;
+  status: ViewerReadinessCheckStatus;
+  detail: string;
+  exactRemediation: string | null;
+}
+
+export interface ViewerReadinessResponse {
+  principal: string;
+  ready: boolean | 'partial';
+  checks: ViewerReadinessCheck[];
+  homeFolderWarning: boolean;
+  homeFolderWarningMessage: string | null;
 }

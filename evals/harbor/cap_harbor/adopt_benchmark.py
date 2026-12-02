@@ -27,7 +27,141 @@ SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 TASK_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]{0,127}$")
 WORK_TYPE_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9 _.-]{0,63}$")
 CHANGE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+COVERS_SKILL_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,127}$")
+COVERS_MCP_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$")
+COVERS_HARNESS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029]")
+TOML_SECTION_HEADER_RE = re.compile(r"^\s*\[[^\]]+\]\s*(?:#.*)?$")
+MAX_COVERS_ITEMS = 32
 EXEC_TASK_FILES = ("tests/test.sh", "tests/verify.sh", "solution/solve.sh", "solution/weak.sh")
+
+
+def validate_covers_list(
+    raw: list[str] | tuple[str, ...] | None,
+    *,
+    field_name: str,
+    pattern: re.Pattern[str],
+) -> list[str]:
+    """Validate an optional `covers_*` metadata list (no '${', no '..', no control chars, strict regex, deduplicated)."""
+    if raw is None:
+        return []
+    if not isinstance(raw, (list, tuple)):
+        raise ValueError(f"{field_name} must be a list of strings, got {type(raw).__name__}")
+    if len(raw) > MAX_COVERS_ITEMS:
+        raise ValueError(f"{field_name} exceeds maximum of {MAX_COVERS_ITEMS} entries (got {len(raw)})")
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for idx, item in enumerate(raw):
+        if not isinstance(item, str):
+            raise ValueError(f"{field_name}[{idx}] must be a string, got {type(item).__name__}")
+        if CONTROL_CHARS_RE.search(item):
+            raise ValueError(f"{field_name}[{idx}] {item!r} contains forbidden control characters")
+        val = item.strip()
+        if not val:
+            raise ValueError(f"{field_name}[{idx}] cannot be empty")
+        if "${" in val:
+            raise ValueError(f"{field_name}[{idx}] must not contain '${{' template syntax")
+        if ".." in val or "/" in val or "\\" in val:
+            raise ValueError(f"{field_name}[{idx}] {val!r} contains forbidden characters")
+        if not pattern.fullmatch(val):
+            raise ValueError(f"invalid {field_name}[{idx}] {val!r}: expected {pattern.pattern}")
+        if val not in seen:
+            seen.add(val)
+            cleaned.append(val)
+    return cleaned
+
+
+def validate_covers_metadata(
+    *,
+    covers_skills: list[str] | tuple[str, ...] | None = None,
+    covers_mcp_servers: list[str] | tuple[str, ...] | None = None,
+    covers_harnesses: list[str] | tuple[str, ...] | None = None,
+) -> tuple[list[str], list[str], list[str]]:
+    return (
+        validate_covers_list(covers_skills, field_name="covers_skills", pattern=COVERS_SKILL_RE),
+        validate_covers_list(covers_mcp_servers, field_name="covers_mcp_servers", pattern=COVERS_MCP_RE),
+        validate_covers_list(covers_harnesses, field_name="covers_harnesses", pattern=COVERS_HARNESS_RE),
+    )
+
+
+def _apply_covers_metadata_to_task_toml(
+    toml_path: Path,
+    *,
+    covers_skills: list[str],
+    covers_mcp_servers: list[str],
+    covers_harnesses: list[str],
+) -> None:
+    """Write validated `covers_*` string lists into `[metadata]` of `toml_path` and verify round-trip via `tomllib`."""
+    updates: list[tuple[str, list[str]]] = []
+    if covers_skills:
+        updates.append(("covers_skills", covers_skills))
+    if covers_mcp_servers:
+        updates.append(("covers_mcp_servers", covers_mcp_servers))
+    if covers_harnesses:
+        updates.append(("covers_harnesses", covers_harnesses))
+    if not updates:
+        return
+
+    raw = toml_path.read_text(encoding="utf-8")
+    if "${" in raw:
+        raise ValueError("generated task.toml must not contain '${' template syntax")
+    parsed_before = tomllib.loads(raw)
+    existing_meta = parsed_before.get("metadata")
+    if existing_meta is not None and not isinstance(existing_meta, dict):
+        raise ValueError("task.toml [metadata] must be a TOML table")
+
+    update_keys = {k for k, _ in updates}
+    rendered_kv_lines = [
+        f"{key} = [{', '.join(json.dumps(v) for v in vals)}]"
+        for key, vals in updates
+    ]
+
+    lines = raw.splitlines()
+    meta_header_idx: int | None = None
+    meta_end_idx: int = len(lines)
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if meta_header_idx is None:
+            if stripped == "[metadata]" or re.fullmatch(r"\[metadata\]\s*#.*", stripped):
+                meta_header_idx = idx
+        elif TOML_SECTION_HEADER_RE.fullmatch(line):
+            meta_end_idx = idx
+            break
+
+    if meta_header_idx is None:
+        out_lines = list(lines)
+        if out_lines and out_lines[-1].strip() != "":
+            out_lines.append("")
+        out_lines.append("[metadata]")
+        out_lines.extend(rendered_kv_lines)
+    else:
+        kept_meta_lines: list[str] = []
+        for line in lines[meta_header_idx + 1 : meta_end_idx]:
+            key_match = re.match(r"^\s*([A-Za-z0-9_-]+)\s*=", line)
+            if key_match and key_match.group(1) in update_keys:
+                continue
+            kept_meta_lines.append(line)
+        while kept_meta_lines and kept_meta_lines[-1].strip() == "":
+            kept_meta_lines.pop()
+        out_lines = [
+            *lines[: meta_header_idx + 1],
+            *kept_meta_lines,
+            *rendered_kv_lines,
+            "",
+            *lines[meta_end_idx:],
+        ]
+
+    rendered = "\n".join(out_lines).rstrip() + "\n"
+    if "${" in rendered:
+        raise ValueError("rendered task.toml must not contain '${' template syntax")
+    parsed_after = tomllib.loads(rendered)
+    after_meta = parsed_after.get("metadata")
+    if not isinstance(after_meta, dict):
+        raise ValueError("rendered task.toml is missing [metadata] table")
+    for key, vals in updates:
+        if after_meta.get(key) != vals:
+            raise ValueError(f"rendered task.toml [metadata].{key} round-trip mismatch")
+    toml_path.write_text(rendered, encoding="utf-8")
 
 
 def _ensure_harbor_path() -> None:
@@ -237,6 +371,9 @@ def _stage_adopted_tree(
     installed: Path, task_src: Path, edited: Path, *,
     env: str, task_repo: str, task_slug: str, suite_name: str, task_name: str,
     work_type: str, margin: float, overwrite_task: bool,
+    covers_skills: list[str] | None = None,
+    covers_mcp_servers: list[str] | None = None,
+    covers_harnesses: list[str] | None = None,
 ) -> None:
     _copy_no_symlinks(installed, edited, skip_root_names={"INPUTS"})
     task_dst = edited / "evals" / "harbor" / "tasks" / task_repo / task_slug
@@ -245,6 +382,12 @@ def _stage_adopted_tree(
             raise ValueError(f"task already exists in installed inputs: tasks/{task_repo}/{task_slug} (pass --overwrite-task to replace)")
         shutil.rmtree(task_dst)
     _copy_no_symlinks(task_src, task_dst)
+    _apply_covers_metadata_to_task_toml(
+        task_dst / "task.toml",
+        covers_skills=covers_skills or [],
+        covers_mcp_servers=covers_mcp_servers or [],
+        covers_harnesses=covers_harnesses or [],
+    )
     for rel in EXEC_TASK_FILES:
         if (p := task_dst / rel).is_file():
             os.chmod(p, 0o755)
@@ -275,6 +418,12 @@ def _run_changes_draft(
     return json.loads(proc.stdout)
 
 
+def _parse_csv_list(raw: str) -> list[str] | None:
+    if not raw or not raw.strip():
+        return None
+    return [part.strip() for part in raw.split(",") if part.strip()]
+
+
 def adopt_benchmark(
     *,
     gen_dir: Path,
@@ -292,6 +441,9 @@ def adopt_benchmark(
     installed_digest: str | None = None,
     note: str = "",
     overwrite_task: bool = False,
+    covers_skills: list[str] | tuple[str, ...] | None = None,
+    covers_mcp_servers: list[str] | tuple[str, ...] | None = None,
+    covers_harnesses: list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     """Overlay a passed generated task into a copy of `installed` and invoke `<release>/ops/cap_kit_ops/changes.py draft`."""
     _check_regex(ENV_RE, env, "env")
@@ -301,10 +453,28 @@ def adopt_benchmark(
     _check_regex(SLUG_RE, suite_name, "suite_name")
     _check_regex(WORK_TYPE_RE, work_type, "work_type")
     checked_margin = _check_margin(margin)
+    clean_skills, clean_mcps, clean_harnesses = validate_covers_metadata(
+        covers_skills=covers_skills,
+        covers_mcp_servers=covers_mcp_servers,
+        covers_harnesses=covers_harnesses,
+    )
 
     verify_generation_report(gen_dir)
     task_src = Path(gen_dir) / "task"
     task_name = _read_task_name(task_src)
+    metrics_path = task_src / "tests" / "metrics.json"
+    if metrics_path.exists() or metrics_path.is_symlink():
+        _ensure_harbor_path()
+        from cap_harbor import benchmark_metrics
+
+        expected_path = task_src / "tests" / "expected_tests.json"
+        if expected_path.is_symlink() or not expected_path.is_file():
+            raise ValueError(f"generated task has tests/metrics.json but is missing tests/expected_tests.json: {task_src}")
+        expected_doc = json.loads(expected_path.read_text(encoding="utf-8"))
+        expected_tests = expected_doc.get("tests") if isinstance(expected_doc, dict) else None
+        if not isinstance(expected_tests, list) or not expected_tests:
+            raise ValueError(f"tests/expected_tests.json has no test IDs: {expected_path}")
+        benchmark_metrics.validate_metrics_file(metrics_path, expected_tests)
     changes_py = _resolve_changes_py(release)
 
     with tempfile.TemporaryDirectory(prefix="cap-adopt-") as tmp:
@@ -313,6 +483,9 @@ def adopt_benchmark(
             Path(installed), task_src, edited, env=env, task_repo=task_repo, task_slug=task_slug,
             suite_name=suite_name, task_name=task_name, work_type=work_type, margin=checked_margin,
             overwrite_task=overwrite_task,
+            covers_skills=clean_skills,
+            covers_mcp_servers=clean_mcps,
+            covers_harnesses=clean_harnesses,
         )
         return _run_changes_draft(
             changes_py, installed=Path(installed), edited=edited, release=Path(release), out=Path(out),
@@ -329,6 +502,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--installed-digest", default="")
     p.add_argument("--note", default="")
     p.add_argument("--overwrite-task", action="store_true")
+    p.add_argument("--covers-skills", default="")
+    p.add_argument("--covers-mcp-servers", default="")
+    p.add_argument("--covers-harnesses", default="")
     return p
 
 
@@ -339,6 +515,9 @@ def main(argv: list[str] | None = None) -> None:
         env=a.env, change_id=a.id, base_release=a.base_release, task_repo=a.task_repo, task_slug=a.task_slug,
         suite_name=a.suite, work_type=a.work_type, margin=a.margin,
         installed_digest=a.installed_digest or None, note=a.note, overwrite_task=a.overwrite_task,
+        covers_skills=_parse_csv_list(a.covers_skills),
+        covers_mcp_servers=_parse_csv_list(a.covers_mcp_servers),
+        covers_harnesses=_parse_csv_list(a.covers_harnesses),
     )
     print(json.dumps(summary, indent=1, sort_keys=True))
 

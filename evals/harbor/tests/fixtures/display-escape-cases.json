@@ -1,0 +1,60 @@
+{
+  "description": "Shared display-escape test cases for Python (changes.py) and TypeScript (changes.ts / ChangeSet.tsx). Covers Default_Ignorable_Code_Point, Cf, Co (BMP + supplementary), Tags, and Cc (C0/DEL/C1) while preserving normal multiline whitespace (\\n, \\r, \\t).",
+  "multiline_cases": [
+    {
+      "name": "default_ignorable_combining_grapheme_joiner_and_variation_selector",
+      "input": "a\u034fb\ufe0fc",
+      "expected_codes": ["U+034F", "U+FE0F"],
+      "expected_escaped": "a<U+034F>b<U+FE0F>c"
+    },
+    {
+      "name": "default_ignorable_hangul_fillers",
+      "input": "x\u3164y\uffa0z\u1160w",
+      "expected_codes": ["U+3164", "U+FFA0", "U+1160"],
+      "expected_escaped": "x<U+3164>y<U+FFA0>z<U+1160>w"
+    },
+    {
+      "name": "default_ignorable_and_cf_bidi_zwsp",
+      "input": "ok\u200b\u202e\u2066\u200c\u200d\u061c!",
+      "expected_codes": ["U+200B", "U+202E", "U+2066", "U+200C", "U+200D", "U+061C"],
+      "expected_escaped": "ok<U+200B><U+202E><U+2066><U+200C><U+200D><U+061C>!"
+    },
+    {
+      "name": "private_use_bmp_and_supplementary",
+      "input": "p\ue000q\udb80\udc00r",
+      "expected_codes": ["U+E000", "U+F0000"],
+      "expected_escaped": "p<U+E000>q<U+F0000>r"
+    },
+    {
+      "name": "unicode_tags",
+      "input": "t\udb40\udc01\udb40\udc41\udb40\udc80\udb43\udfffu",
+      "expected_codes": ["U+E0001", "U+E0041", "U+E0080", "U+E0FFF"],
+      "expected_escaped": "t<U+E0001><U+E0041><U+E0080><U+E0FFF>u"
+    },
+    {
+      "name": "unicode_14_and_15_cf_arabic_pound_and_egyptian_hieroglyph",
+      "input": "m\u0890\u0891n\ud80d\udc39p",
+      "expected_codes": ["U+0890", "U+0891", "U+13439"],
+      "expected_escaped": "m<U+0890><U+0891>n<U+13439>p"
+    },
+    {
+      "name": "cc_esc_del_and_c1_csi",
+      "input": "a\u001b[31mred\u007f\u0080\u009b0m",
+      "expected_codes": ["U+001B", "U+007F", "U+0080", "U+009B"],
+      "expected_escaped": "a<U+001B>[31mred<U+007F><U+0080><U+009B>0m"
+    },
+    {
+      "name": "multiline_whitespace_preserved",
+      "input": "line1\tcol2\r\nline2\n",
+      "expected_codes": [],
+      "expected_escaped": "line1\tcol2\r\nline2\n"
+    }
+  ],
+  "inline_cases": [
+    {
+      "name": "inline_escapes_cc_and_default_ignorable_collapses_newlines_and_tabs",
+      "input": "hi\t\n\u001b[31m]\u034f\ufe0f\u3164\u009b\udb40\udc41",
+      "expected": "hi <U+001B>(31m)<U+034F><U+FE0F><U+3164><U+009B><U+E0041>"
+    }
+  ]
+}

@@ -9,8 +9,11 @@ import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
 import type { Application, Request, Response } from 'express';
 import type { SDKMessage, SDKResultSuccess } from '@anthropic-ai/claude-agent-sdk';
-import type { AssistantSseEvent } from '../../shared/assistant-types';
+import { SKILL_UC_PUBLISH_NOTICE, type AssistantSseEvent } from '../../shared/assistant-types';
 import type { PriceEntry } from '../../shared/cost-preview';
+import { TOUR_STOPS, WELCOME_CARDS, buildTourGuidePromptSection } from '../../shared/tour-content';
+import { sha256Hex } from '../input-edits';
+import { StagedSkillStore, stagingUserHashOf } from '../skills-staging';
 import { LoopbackBroker } from './broker';
 import { DRAFT_EXPIRED_ERROR, DRAFT_PROPOSAL_TTL_MS, DraftConfirmStore } from './draft-confirm';
 import { AssistantRateLimiter, type QueryRunner } from './runtime';
@@ -82,7 +85,7 @@ function parseSsePayload(raw: string): AssistantSseEvent[] {
   return events;
 }
 
-function makeTestApp(deps: AssistantRouteDeps = {}) {
+function makeTestApp(deps: AssistantRouteDeps = {}, envOverride: Partial<typeof ENV> = {}) {
   const routes = new Map<string, RouteHandler>();
   const appStub = {
     get: (path: string, handler: RouteHandler) => {
@@ -114,7 +117,7 @@ function makeTestApp(deps: AssistantRouteDeps = {}) {
     }
   };
 
-  registerAssistantRoutes(appStub as Application, asUser, ENV, deps);
+  registerAssistantRoutes(appStub as Application, asUser, { ...ENV, ...envOverride }, deps);
 
   function invoke(
     method: 'GET' | 'POST' | 'DELETE',
@@ -582,6 +585,8 @@ describe('POST /api/cc/assistant/chat (SSE streaming, subagent usage, guardrails
       status: 403,
       error: ASSISTANT_ACCESS_DENIED_ERROR,
     });
+    expect(String(errEvt?.nextAction ?? '')).toContain('cap-approvers-');
+    expect(forbidden.rawText).not.toContain('assistant_users');
     expect(stopSpy).toHaveBeenCalledTimes(1);
 
     // Non-403 error containing raw token/Bearer must be redacted in SSE output
@@ -774,6 +779,27 @@ describe('GET/DELETE /api/cc/assistant/sessions (OBO isolation & missing table h
     });
     expect(get.status).toBe(404);
   });
+
+  it('returns 403 with cap-approvers guidance (and never assistant_users) on session list permission_denied', async () => {
+    const { invoke } = makeTestApp({
+      runSql: () =>
+        Promise.reject(
+          Object.assign(
+            new Error('PERMISSION_DENIED: User does not have SELECT on Table cap_assistant.assistant_sessions_v1'),
+            {
+              status: 403,
+            }
+          )
+        ),
+    });
+
+    const list = await invoke('GET', '/api/cc/assistant/sessions', {
+      headers: { 'x-forwarded-email': 'alice@example.com' },
+    });
+    expect(list.status).toBe(403);
+    expect(list.body.nextAction).toEqual(expect.stringContaining('cap-approvers-'));
+    expect(list.rawText).not.toContain('assistant_users');
+  });
 });
 
 describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/restart, 403, 409, launch)', () => {
@@ -898,6 +924,27 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
 
   it('every registered draft tool in ASSISTANT_DRAFT_TOOL_NAMES has a working confirm-draft path', async () => {
     const store = new DraftConfirmStore();
+    const stagedSkillStore = new StagedSkillStore();
+    const stagedMd = '---\nname: route-skill\ndescription: "Route confirm test skill"\n---\n\n# Route Skill\n';
+    const stagedSha = sha256Hex(stagedMd);
+    stagedSkillStore.save({
+      stagingId: 'stg-abcdef0123456789abcdef01',
+      userId: 'alice@example.com',
+      stagingUserHash: stagingUserHashOf('alice@example.com'),
+      catalog: 'cap_cat',
+      target: 'prod',
+      skillName: 'route-skill',
+      description: 'Route confirm test skill',
+      latestExistingVersion: null,
+      suggestedVersion: 1,
+      previousVersionDiff: null,
+      files: [
+        { relPath: 'SKILL.md', bytes: Buffer.byteLength(stagedMd, 'utf8'), sha256: stagedSha, content: stagedMd },
+      ],
+      filesManifest: { 'SKILL.md': stagedSha },
+      totalBytes: Buffer.byteLength(stagedMd, 'utf8'),
+      volumePrefix: `/Volumes/cap_cat/cap_evals/benchmark_sessions/_skills_staging/${stagingUserHashOf('alice@example.com')}/stg-abcdef0123456789abcdef01`,
+    });
     const runNowActions: string[] = [];
     const installPayload = {
       environment: 'prod',
@@ -915,6 +962,7 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
     let capturedDeps: AssistantToolDeps | null = null;
     const { invoke } = makeTestApp({
       draftConfirmStore: store,
+      stagedSkillStore,
       getOboToken: () => Promise.resolve('dapi_obo_test_token_123456'),
       loadPrices: () => Promise.resolve(FITTED_PRICES),
       createMcpServer: (toolDeps) => {
@@ -944,11 +992,17 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
             priceStatus: 'unknown',
           },
         }),
-      apiCall: (method, path, _query, payload) => {
+      apiCall: (method, path, query, payload) => {
         if (path === '/api/2.0/workspace/export') {
           return Promise.resolve({
             content: Buffer.from(JSON.stringify(installPayload), 'utf8').toString('base64'),
           });
+        }
+        if (path === '/api/2.0/preview/scim/v2/Users' && query?.filter?.includes('bob@example.com')) {
+          return Promise.resolve({ Resources: [{ userName: 'bob@example.com' }] });
+        }
+        if (path === '/api/2.0/preview/scim/v2/Users' || path === '/api/2.0/preview/scim/v2/Groups') {
+          return Promise.resolve({ Resources: [] });
         }
         if (path === '/api/2.2/jobs/list') {
           return Promise.resolve({ jobs: [{ job_id: 888, settings: { name: 'cap-draft-change' } }] });
@@ -957,6 +1011,12 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
           const params = (payload as { job_parameters?: { action?: string } } | undefined)?.job_parameters;
           runNowActions.push(String(params?.action ?? ''));
           return Promise.resolve({ run_id: 9555 + runNowActions.length });
+        }
+        if (path === '/api/2.0/preview/scim/v2/Users') {
+          return Promise.resolve({ Resources: [{ userName: 'bob@example.com' }] });
+        }
+        if (path === '/api/2.0/preview/scim/v2/Groups') {
+          return Promise.resolve({ Resources: [] });
         }
         return Promise.resolve({});
       },
@@ -970,6 +1030,59 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
           return Promise.resolve([['job-555', 'no_detectable_change', 'safe', 'no']]);
         }
         if (stmt.includes('report.json')) return Promise.resolve([[JSON.stringify(passedReport)]]);
+        if (stmt.includes('/kit.yaml')) {
+          return Promise.resolve([
+            [
+              [
+                '# kit.yaml',
+                'catalog: "cap_cat"',
+                'workspace_host: "https://workspace.example.invalid"',
+                'workspace_id: "7474655965767547"',
+                'account_id: "0d26daa6-5e44-4c97-a497-ef015f91254a"',
+                'warehouse_id: "wh-1"',
+                'kit_folder: "/Workspace/Users/admin/kit"',
+                'ci_client_id: "ci-1"',
+                'probe_client_id: "probe-1"',
+                'eval_client_id: "eval-1"',
+                'trial_client_id: "trial-1"',
+                'terraform:',
+                '  eval_job_deployers: ["users/alice@example.com"]',
+                '  obs_readers: ["alice@example.com"]',
+                '  eval_readers: ["alice@example.com"]',
+                '  model_service_users: ["alice@example.com"]',
+                '  trace_table: "cap_cat.default.otel_spans"',
+                '  trace_view_days: 30',
+                '',
+              ].join('\n'),
+            ],
+          ]);
+        }
+        if (stmt.includes('/kill-switch.json')) {
+          return Promise.resolve([[JSON.stringify({ killed_model_services: ['coding_codex'] })]]);
+        }
+        if (stmt.includes('/coding-agent-config.json')) {
+          const isHist = stmt.includes('/cccc');
+          return Promise.resolve([
+            [
+              JSON.stringify({
+                default_agent: 'CODING_AGENT_CLAUDE_CODE',
+                enabled_agents: [
+                  {
+                    agent: 'CODING_AGENT_CLAUDE_CODE',
+                    config: {
+                      models: { model_services: ['cap_cat.cap_gateway.coding_default'] },
+                      default_models: { default_model: 'cap_cat.cap_gateway.coding_default' },
+                    },
+                  },
+                ],
+                mcp_servers: { names: isHist ? ['system.ai.databricks_docs'] : ['system.ai.genie_one_mcp'] },
+              }),
+            ],
+          ]);
+        }
+        if (params?.tbl?.includes('change_approvals_v1') && params?.digest) {
+          return Promise.resolve([['1']]);
+        }
         return Promise.resolve([]);
       },
     });
@@ -997,6 +1110,137 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
         acceptedOn: '2026-11-30',
         reason: 'Clean pass',
       },
+      propose_draft_edit_inputs: {
+        changeId: 'edit-trace-days-1',
+        ops: [{ file: 'kit.yaml', op: 'set', path: ['terraform', 'trace_view_days'], value: 45 }],
+        note: 'Extend trace retention',
+      },
+      propose_draft_kill_model_service: {
+        changeId: 'kill-fast-1',
+        service: 'coding_fast',
+        note: 'Incident',
+      },
+      propose_draft_restore_model_service: {
+        changeId: 'restore-codex-1',
+        service: 'coding_codex',
+        note: 'Recovered',
+      },
+      propose_draft_set_model_service_users: {
+        changeId: 'users-add-bob',
+        add: ['bob@example.com'],
+        note: 'Grant bob',
+      },
+      propose_draft_set_harness_models: {
+        changeId: 'harness-models-1',
+        agent: 'CODING_AGENT_CLAUDE_CODE',
+        modelServices: ['cap_cat.cap_gateway.coding_default', 'cap_cat.cap_gateway.coding_fast'],
+        defaultModels: { default_model: 'cap_cat.cap_gateway.coding_fast' },
+        note: 'Enable fast model',
+      },
+      propose_draft_offer_system_ai_model: {
+        changeId: 'offer-sysai-1',
+        agent: 'CODING_AGENT_CLAUDE_CODE',
+        model: 'system.ai.databricks-claude-sonnet-4-5',
+        acknowledged_risks: true,
+        note: 'Offer direct system.ai model',
+      },
+      propose_draft_set_harnesses: {
+        changeId: 'harnesses-1',
+        enableAgents: ['CODING_AGENT_CODEX'],
+        note: 'Enable codex',
+      },
+      propose_draft_set_harness_settings: {
+        changeId: 'harness-setting-1',
+        agent: 'CODING_AGENT_CLAUDE_CODE',
+        key: 'tracing',
+        value: { enabled: true },
+        note: 'Enable tracing',
+      },
+      propose_draft_add_mcp_server: {
+        changeId: 'add-mcp-1',
+        fqn: 'system.ai.second_mcp',
+        note: 'Add second MCP',
+      },
+      propose_draft_remove_mcp_server: {
+        changeId: 'kill-mcp-1',
+        fqn: 'system.ai.genie_one_mcp',
+        note: 'Kill genie MCP',
+      },
+      propose_draft_set_skills_config: {
+        changeId: 'skills-1',
+        add: ['cap_cat.cap_skills_stable.my-skill-v1'],
+        note: 'Add skill',
+      },
+      propose_draft_set_smart_defaults: {
+        changeId: 'smart-defaults-1',
+        budgetId: 'budget-1',
+        tiers: [
+          {
+            spending_percentage: 0.8,
+            recommended_agent: 'CODING_AGENT_CLAUDE_CODE',
+            recommended_model: 'cap_cat.cap_gateway.coding_default',
+          },
+        ],
+        note: 'Set smart defaults',
+      },
+      propose_draft_edit_prices: {
+        changeId: 'prices-edit-1',
+        ops: [
+          {
+            op: 'set_price',
+            model: 'claude-sonnet-5-5',
+            input_per_1m_usd: 3.0,
+            output_per_1m_usd: 15.0,
+            cache_read_per_1m_usd: 0.3,
+            kind: 'list',
+            source: 'contracted workspace rate',
+          },
+        ],
+        note: 'Set Sonnet price',
+      },
+      propose_draft_edit_eval_suite: {
+        changeId: 'suite-edit-1',
+        suiteName: 'own-work-smoke',
+        suite: {
+          tasks: [{ path: 'tasks/cap-fix-median' }],
+          environment: { force_build: true },
+        },
+        profile: {
+          work_types: { general: { weight: 1, tasks: ['cap-fix-median'] } },
+          margin: 0.1,
+        },
+        note: 'Add own-work suite',
+      },
+      propose_draft_skill_version: {
+        changeId: 'skill-ver-1',
+        stagingId: 'stg-abcdef0123456789abcdef01',
+        version: 1,
+        registerInConfig: true,
+        skillsSchema: 'cap_skills_stable',
+        note: 'Draft staged skill',
+      },
+      propose_draft_set_skills: {
+        changeId: 'skills-cfg-1',
+        names: ['cap_cat.cap_skills_stable.release-notes-v2'],
+        note: 'Enable release-notes-v2',
+      },
+      propose_draft_add_model_service: {
+        changeId: 'add-svc-sonnet-next',
+        serviceName: 'coding_sonnet_next',
+        primaryModel: 'system.ai.databricks-claude-sonnet-4-6',
+        fallbackModel: 'system.ai.databricks-claude-sonnet-4-5',
+        acknowledgedFallbackCompatibility: true,
+        addToExtraModelServices: true,
+        addToClaudeModels: true,
+        addToCodexModels: false,
+        note: 'Add candidate model service',
+      },
+      propose_draft_rollback_part: {
+        changeId: 'rollback-mcp-1',
+        targetDigest: 'c'.repeat(64),
+        partKind: 'mcp_servers',
+        note: 'Roll back MCP list',
+      },
     };
 
     for (const prefixedName of ASSISTANT_DRAFT_TOOL_NAMES) {
@@ -1012,16 +1256,61 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
       expect(raw.isError).toBeUndefined();
       const text = raw.content[0].text;
       const inner = text.slice(text.indexOf('\n') + 1, text.lastIndexOf('\n</untrusted_data>'));
-      const parsed = JSON.parse(inner) as { proposal: { proposalToken: string; action: string } };
+      const parsed = JSON.parse(inner) as {
+        proposal: {
+          proposalToken: string;
+          action: string;
+          requiresRiskAcknowledgement?: boolean;
+          requiresFallbackCompatibilityAck?: boolean;
+        };
+      };
+      if (shortName === 'propose_draft_offer_system_ai_model') {
+        expect(parsed.proposal.requiresRiskAcknowledgement).toBe(true);
+        for (const badAck of [undefined, false, 'true', 1]) {
+          const deniedRes = await invoke('POST', '/api/cc/assistant/confirm-draft', {
+            headers: { 'x-forwarded-email': 'alice@example.com' },
+            body: {
+              proposalToken: parsed.proposal.proposalToken,
+              ...(badAck !== undefined ? { acknowledgedRisks: badAck } : {}),
+            },
+          });
+          expect(deniedRes.status).toBe(400);
+        }
+      }
+      if (shortName === 'propose_draft_add_model_service') {
+        expect(parsed.proposal.requiresFallbackCompatibilityAck).toBe(true);
+        for (const badAck of [undefined, false, 'true', 1]) {
+          const deniedRes = await invoke('POST', '/api/cc/assistant/confirm-draft', {
+            headers: { 'x-forwarded-email': 'alice@example.com' },
+            body: {
+              proposalToken: parsed.proposal.proposalToken,
+              ...(badAck !== undefined ? { acknowledgedFallbackCompatibility: badAck } : {}),
+            },
+          });
+          expect(deniedRes.status).toBe(400);
+        }
+      }
       const confirmRes = await invoke('POST', '/api/cc/assistant/confirm-draft', {
         headers: { 'x-forwarded-email': 'alice@example.com' },
-        body: { proposalToken: parsed.proposal.proposalToken },
+        body: {
+          proposalToken: parsed.proposal.proposalToken,
+          ...(parsed.proposal.requiresRiskAcknowledgement ? { acknowledgedRisks: true } : {}),
+          ...(parsed.proposal.requiresFallbackCompatibilityAck ? { acknowledgedFallbackCompatibility: true } : {}),
+        },
       });
       expect(confirmRes.status, `confirm-draft failed for ${shortName}`).toBe(202);
       expect(confirmRes.body.action).toBe(parsed.proposal.action);
     }
 
     expect(runNowActions).toHaveLength(ASSISTANT_DRAFT_TOOL_NAMES.length);
+
+    const sysPrompt = buildAssistantSystemPrompt(ENV);
+    expect(sysPrompt).toContain(SKILL_UC_PUBLISH_NOTICE);
+    expect(sysPrompt).toContain('read_staged_skill');
+    expect(sysPrompt).toContain('propose_draft_skill_version');
+    expect(sysPrompt).toContain('databricks ai-gateway create-skill');
+    expect(sysPrompt).toContain('databricks fs cp -r --overwrite');
+    expect(sysPrompt).toContain('databricks ai-gateway finalize-skill');
   });
 
   it('runs tool runSql and apiCall strictly inside asUser OBO context (never as SP)', async () => {
@@ -1050,6 +1339,12 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
               'base64'
             ),
           });
+        }
+        if (path === '/api/2.0/preview/scim/v2/Users') {
+          return Promise.resolve({ Resources: [{ userName: 'bob@example.com' }] });
+        }
+        if (path === '/api/2.0/preview/scim/v2/Groups') {
+          return Promise.resolve({ Resources: [] });
         }
         return Promise.resolve({});
       },
@@ -1200,11 +1495,17 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
 
     const { invoke } = makeTestApp({
       draftConfirmStore: store,
-      apiCall: (method, path, _query, payload) => {
+      apiCall: (method, path, query, payload) => {
         if (path === '/api/2.0/workspace/export') {
           return Promise.resolve({
             content: Buffer.from(JSON.stringify(installPayload), 'utf8').toString('base64'),
           });
+        }
+        if (path === '/api/2.0/preview/scim/v2/Users' && query?.filter?.includes('bob@example.com')) {
+          return Promise.resolve({ Resources: [{ userName: 'bob@example.com' }] });
+        }
+        if (path === '/api/2.0/preview/scim/v2/Users' || path === '/api/2.0/preview/scim/v2/Groups') {
+          return Promise.resolve({ Resources: [] });
         }
         if (path === '/api/2.2/jobs/list') {
           return Promise.resolve({ jobs: [{ job_id: 888, settings: { name: 'cap-draft-change' } }] });
@@ -1264,9 +1565,15 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
     });
   });
 
-  it('buildAssistantSystemPrompt explicitly states the baseline promotion eligibility rule', () => {
+  it('buildAssistantSystemPrompt explicitly states the baseline promotion eligibility rule and input-edits boundaries', () => {
     const prompt = buildAssistantSystemPrompt(ENV);
     expect(prompt).toMatch(/propose_draft_promote_baseline/);
+    expect(prompt).toContain('propose_draft_edit_inputs');
+    expect(prompt).toContain('edits ONLY installed `kit.yaml` and `kill-switch.json`');
+    expect(prompt).toContain('coding-agent-config.json');
+    expect(prompt).toContain('client.json');
+    expect(prompt).toContain('trace_table');
+    expect(prompt).toMatch(/immutable/i);
     expect(prompt).toContain('card.verdict');
     expect(prompt).toContain('not_tested');
     expect(prompt).toMatch(
@@ -1279,5 +1586,642 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
     expect(prompt).toMatch(/hacked/i);
     expect(prompt).toMatch(/canary/i);
     expect(prompt).toMatch(/cap-draft-change refuses ineligible runs/i);
+    // P1: quick-path tools pinned in system prompt
+    expect(prompt).toContain('propose_draft_kill_model_service');
+    expect(prompt).toContain('propose_draft_restore_model_service');
+    expect(prompt).toContain('propose_draft_set_model_service_users');
+    expect(prompt).toContain('propose_draft_set_harness_models');
+  });
+
+  it('buildAssistantSystemPrompt embeds the shared tour guide section from tour-content.ts (single source of truth)', () => {
+    const prompt = buildAssistantSystemPrompt(ENV);
+    expect(prompt).toContain(buildTourGuidePromptSection());
+    expect(prompt).toContain('never starts a tour by itself');
+    expect(prompt).toContain('never approves or applies changes');
+    for (const card of WELCOME_CARDS) {
+      expect(prompt).toContain(card.title);
+    }
+    for (const stop of TOUR_STOPS) {
+      expect(prompt).toContain(stop.title);
+    }
+  });
+
+  it('wires confirm-draft end-to-end for edit_inputs & set_harness_models and refuses with 409 on OBO baseRelease or installedDigest drift', async () => {
+    const store = new DraftConfirmStore();
+    const runNowPayloads: Array<Record<string, unknown>> = [];
+    const baseRelease = 'a'.repeat(64);
+    let currentRelease = baseRelease;
+    let currentInputsDigest: string | null = 'b'.repeat(64);
+
+    const { invoke } = makeTestApp({
+      draftConfirmStore: store,
+      apiCall: (method, path, _query, payload) => {
+        if (path === '/api/2.0/workspace/export') {
+          return Promise.resolve({
+            content: Buffer.from(
+              JSON.stringify({
+                environment: 'prod',
+                release: currentRelease,
+                status: 'finished',
+                inputs_digest: currentInputsDigest,
+              }),
+              'utf8'
+            ).toString('base64'),
+          });
+        }
+        if (path === '/api/2.2/jobs/list') {
+          return Promise.resolve({ jobs: [{ job_id: 888, settings: { name: 'cap-draft-change' } }] });
+        }
+        if (path === '/api/2.2/jobs/run-now' && method === 'POST') {
+          runNowPayloads.push((payload ?? {}) as Record<string, unknown>);
+          return Promise.resolve({ run_id: 9600 + runNowPayloads.length });
+        }
+        return Promise.reject(new Error(`Unexpected API call: ${method} ${path}`));
+      },
+      runSql: (stmt) => {
+        if (stmt.includes('SELECT current_user()')) return Promise.resolve([['alice@example.com']]);
+        return Promise.resolve([]);
+      },
+    });
+
+    const editsJson = JSON.stringify([
+      { file: 'kill-switch.json', op: 'add_unique', path: ['killed_model_services'], value: 'coding_fast' },
+    ]);
+    const editProposal = store.signDraftProposal({
+      userId: 'alice@example.com',
+      sessionId: 'sess-edit',
+      action: 'edit_inputs',
+      changeId: 'kill-fast-1',
+      summary: 'Kill coding_fast',
+      touchesAccess: false,
+      params: { changeId: 'kill-fast-1', note: 'Incident mitigation' },
+      editsJson,
+      installedDigest: 'b'.repeat(64),
+      baseRelease,
+      diffLines: [
+        {
+          file: 'kill-switch.json',
+          path: 'killed_model_services',
+          op: 'add_unique',
+          oldValue: [],
+          newValue: ['coding_fast'],
+          accessImpact: false,
+        },
+      ],
+      kitYamlHasComments: false,
+    });
+
+    // 1a. Upgrade changed install.json release while keeping inputs_digest identical -> 409 and ZERO jobs/run-now calls
+    currentRelease = 'd'.repeat(64);
+    currentInputsDigest = 'b'.repeat(64);
+    const releaseDrifted = await invoke('POST', '/api/cc/assistant/confirm-draft', {
+      headers: { 'x-forwarded-email': 'alice@example.com' },
+      body: { proposalToken: editProposal.proposalToken },
+    });
+    expect(releaseDrifted.status).toBe(409);
+    expect(String(releaseDrifted.body.error)).toMatch(/installed release changed since this draft was proposed/i);
+    expect(runNowPayloads).toHaveLength(0);
+
+    // 1b. Another change applied in the meantime -> installedDigest drifted -> 409 and ZERO jobs/run-now calls
+    currentRelease = baseRelease;
+    currentInputsDigest = 'c'.repeat(64);
+    const drifted = await invoke('POST', '/api/cc/assistant/confirm-draft', {
+      headers: { 'x-forwarded-email': 'alice@example.com' },
+      body: { proposalToken: editProposal.proposalToken },
+    });
+    expect(drifted.status).toBe(409);
+    expect(String(drifted.body.error)).toMatch(/changed since this draft was proposed/i);
+    expect(runNowPayloads).toHaveLength(0);
+
+    // 2. When installedDigest matches, confirm-draft launches cap-draft-change with OBO base_release, installed_digest, by, and edits_json
+    currentInputsDigest = 'b'.repeat(64);
+    const okEdit = await invoke('POST', '/api/cc/assistant/confirm-draft', {
+      headers: { 'x-forwarded-email': 'alice@example.com' },
+      body: { proposalToken: editProposal.proposalToken },
+    });
+    expect(okEdit.status).toBe(202);
+    expect(okEdit.body.action).toBe('edit_inputs');
+    expect(runNowPayloads).toHaveLength(1);
+    expect(runNowPayloads[0]).toMatchObject({
+      job_id: 888,
+      job_parameters: {
+        action: 'edit_inputs',
+        change_id: 'kill-fast-1',
+        base_release: baseRelease,
+        installed_digest: 'b'.repeat(64),
+        edits_json: editsJson,
+        note: 'Incident mitigation',
+        by: 'alice@example.com',
+      },
+    });
+
+    // 3. set_harness_models confirm-draft launches cap-draft-change cleanly
+    const harnessJson = JSON.stringify({
+      agent: 'CODING_AGENT_CODEX',
+      model_services: ['cap_cat.cap_gateway.coding_codex'],
+    });
+    const harnessProposal = store.signDraftProposal({
+      userId: 'alice@example.com',
+      sessionId: 'sess-harness',
+      action: 'set_harness_models',
+      changeId: 'set-codex-1',
+      summary: 'Update Codex models',
+      touchesAccess: false,
+      params: { changeId: 'set-codex-1' },
+      editsJson: harnessJson,
+      installedDigest: 'b'.repeat(64),
+      baseRelease,
+      diffLines: [
+        {
+          file: 'coding-agent-config.json',
+          path: 'enabled_agents[CODING_AGENT_CODEX].config.models.model_services',
+          op: 'set',
+          oldValue: [],
+          newValue: ['cap_cat.cap_gateway.coding_codex'],
+          accessImpact: false,
+        },
+      ],
+      kitYamlHasComments: false,
+    });
+    const okHarness = await invoke('POST', '/api/cc/assistant/confirm-draft', {
+      headers: { 'x-forwarded-email': 'alice@example.com' },
+      body: { proposalToken: harnessProposal.proposalToken },
+    });
+    expect(okHarness.status).toBe(202);
+    expect(okHarness.body.action).toBe('set_harness_models');
+    expect(runNowPayloads[1]).toMatchObject({
+      job_parameters: {
+        action: 'set_harness_models',
+        change_id: 'set-codex-1',
+        edits_json: harnessJson,
+        by: 'alice@example.com',
+      },
+    });
+  });
+
+  it('wires spApiCall (not oboApiCall) to propose_draft_set_model_service_users so SCIM runs as App SP strictly after OBO checks (S5)', async () => {
+    const sampleKitYaml = [
+      'catalog: "cap_cat"',
+      'workspace_host: "https://workspace.example.invalid"',
+      'workspace_id: "7474655965767547"',
+      'account_id: "0d26daa6-5e44-4c97-a497-ef015f91254a"',
+      'warehouse_id: "wh-1"',
+      'kit_folder: "/Workspace/kit"',
+      'ci_client_id: "ci-1"',
+      'probe_client_id: "pr-1"',
+      'eval_client_id: "ev-1"',
+      'trial_client_id: "tr-1"',
+      'terraform:',
+      '  eval_job_deployers: ["alice@example.com"]',
+      '  obs_readers: ["alice@example.com"]',
+      '  model_service_users: ["alice@example.com"]',
+      '  eval_readers: ["alice@example.com"]',
+      '  trace_table: "cap_cat.cap_obs.spans"',
+      '',
+    ].join('\n');
+
+    const callLog: Array<{ kind: 'api' | 'sql'; target: string; asUser: boolean }> = [];
+    const toolCallLog: Array<{ kind: 'api' | 'sql'; target: string; asUser: boolean }> = [];
+    let capturedToolDeps: AssistantToolDeps | null = null;
+    let turnExecuted = false;
+    const toolResult: { value: { isError?: boolean } | null } = { value: null };
+
+    const app = makeTestApp({
+      loadPrices: () => Promise.resolve({}),
+      apiCall: (_method, path) => {
+        callLog.push({ kind: 'api', target: path, asUser: app.isInAsUser() });
+        if (path === '/api/2.0/workspace/export') {
+          return Promise.resolve({
+            content: Buffer.from(
+              JSON.stringify({
+                version: 1,
+                status: 'finished',
+                release: 'a'.repeat(64),
+                inputs_digest: 'b'.repeat(64),
+              }),
+              'utf8'
+            ).toString('base64'),
+          });
+        }
+        if (path === '/api/2.0/preview/scim/v2/Users') {
+          return Promise.resolve({ Resources: [{ userName: 'bob@example.com' }] });
+        }
+        if (path === '/api/2.0/preview/scim/v2/Groups') {
+          return Promise.resolve({ Resources: [] });
+        }
+        return Promise.resolve({});
+      },
+      runSql: (stmt) => {
+        callLog.push({ kind: 'sql', target: stmt, asUser: app.isInAsUser() });
+        if (stmt.includes('SELECT current_user()')) return Promise.resolve([['alice@example.com']]);
+        if (stmt.includes('/kit.yaml')) return Promise.resolve([[sampleKitYaml]]);
+        return Promise.resolve([]);
+      },
+      createMcpServer: (toolDeps) => {
+        capturedToolDeps = toolDeps;
+        return createAssistantMcpServer(toolDeps);
+      },
+      runTurn: async (params) => {
+        turnExecuted = true;
+        callLog.length = 0;
+        if (capturedToolDeps) {
+          const tools = createAssistantTools(capturedToolDeps);
+          const usersTool = tools.find((t) => t.name === 'propose_draft_set_model_service_users');
+          if (usersTool) {
+            toolResult.value = (await usersTool.handler(
+              { changeId: 'chg-s5-route', add: ['bob@example.com'] },
+              {}
+            )) as {
+              isError?: boolean;
+            };
+          }
+        }
+        toolCallLog.push(...callLog);
+        const msg = { id: 'm1', role: 'assistant' as const, text: 'Proposed.', createdAt: '2026-11-30T00:00:00Z' };
+        const usage = {
+          inputTokens: 1,
+          cacheCreationTokens: 0,
+          cacheReadTokens: 0,
+          outputTokens: 1,
+          estimatedUsd: null,
+          priceStatus: 'unknown' as const,
+        };
+        params.onEvent?.({ type: 'done', sessionId: params.sessionId, message: msg, usage });
+        return { message: msg, usage, toolEvents: [], gateAuditLog: [], pendingDrafts: [], timedOut: false };
+      },
+    });
+
+    const chatRes = await app.invoke('POST', '/api/cc/assistant/chat', {
+      headers: { 'x-forwarded-email': 'alice@example.com', 'x-forwarded-access-token': 'tok-1' },
+      body: { message: 'Add bob@example.com to model_service_users' },
+    });
+    expect(chatRes.status).toBe(200);
+    expect(turnExecuted).toBe(true);
+    expect(capturedToolDeps).not.toBeNull();
+    expect(toolResult.value).not.toBeNull();
+    expect(toolResult.value?.isError).toBeUndefined();
+    const scimCalls = toolCallLog.filter((c) => c.target.startsWith('/api/2.0/preview/scim/v2/'));
+    expect(scimCalls.length).toBeGreaterThan(0);
+    expect(scimCalls.every((c) => c.asUser === false)).toBe(true);
+    const oboCalls = toolCallLog.filter((c) => c.asUser === true);
+    expect(oboCalls.length).toBeGreaterThan(0);
+    const firstScimIdx = toolCallLog.findIndex((c) => c.target.startsWith('/api/2.0/preview/scim/v2/'));
+    const lastOboIdx = toolCallLog.reduce((acc, c, idx) => (c.asUser ? idx : acc), -1);
+    expect(firstScimIdx).toBeGreaterThan(lastOboIdx);
+  });
+
+  it('buildAssistantSystemPrompt includes L2 read-only upgrade guide instructions and mandatory sentences', () => {
+    const prompt = buildAssistantSystemPrompt(ENV);
+    expect(prompt).toContain('get_release_status');
+    expect(prompt).toContain('Upgrades need you as a workspace admin');
+    expect(prompt).toContain("I can't do it, and I won't run anything with admin rights");
+    expect(prompt).toContain('mode = upgrade');
+    expect(prompt).toMatch(/trust only the release page's anchor/i);
+  });
+
+  it('buildAssistantSystemPrompt directs assistant to call get_admin_recipe_guide for terminal/release/admin-only recipes', () => {
+    const prompt = buildAssistantSystemPrompt(ENV);
+    expect(prompt).toContain('get_admin_recipe_guide');
+    expect(prompt).toContain('why_terminal_or_release');
+    expect(prompt).toContain('terminal_steps');
+    expect(prompt).toContain('doc_links');
+    expect(prompt).toContain('in_app_alternatives');
+    expect(prompt).toMatch(/never refuse without giving the recipe/i);
+  });
+
+  it('buildAssistantSystemPrompt includes check_viewer_readiness instructions for viewer access questions', () => {
+    const prompt = buildAssistantSystemPrompt(ENV);
+    expect(prompt).toContain('check_viewer_readiness');
+    expect(prompt).toContain('cap-admin');
+    expect(prompt).toContain('home-folder');
+  });
+});
+
+describe('Assistant cost footer 3-tier resolution (observed SSE model -> UC primary destination -> cost unknown)', () => {
+  it('prices SSE message_start dated model (claude-sonnet-5-5-20260929) via broker.getObservedModel() without needing UC lookup', async () => {
+    const sseBroker = new LoopbackBroker({
+      upstreamFetch: vi.fn(() => {
+        const encoder = new TextEncoder();
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","model":"claude-sonnet-5-5-20260929"}}\n\n'
+              )
+            );
+            controller.close();
+          },
+        });
+        return Promise.resolve(new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } }));
+      }),
+    });
+
+    const queryFn: QueryRunner = ({ options }) => {
+      async function* stream(): AsyncGenerator<SDKMessage> {
+        const baseUrl = options.env?.ANTHROPIC_BASE_URL ?? '';
+        const brokerKey = options.env?.ANTHROPIC_AUTH_TOKEN ?? '';
+        const res = await fetch(`${baseUrl}/v1/messages`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${brokerKey}` },
+          body: JSON.stringify({ model: 'cap_cat.cap_gateway.cap_assistant', messages: [] }),
+        });
+        await res.text();
+        yield makeSuccessResult({
+          'cap_cat.cap_gateway.cap_assistant': {
+            inputTokens: 1_000_000,
+            outputTokens: 0,
+            cacheReadInputTokens: 0,
+            cacheCreationInputTokens: 0,
+            webSearchRequests: 0,
+            costUSD: 0,
+            contextWindow: 200_000,
+            maxOutputTokens: 4096,
+          },
+        });
+      }
+      return stream();
+    };
+
+    const { invoke } = makeTestApp({
+      getOboToken: () => Promise.resolve('dapi_obo_test_token_123456'),
+      createBroker: () => sseBroker,
+      loadPrices: () => Promise.resolve(FITTED_PRICES),
+      spGet: () => Promise.resolve({}), // Returns no destination; observed SSE model must price it!
+      queryFn,
+    });
+
+    const res = await invoke('POST', '/api/cc/assistant/chat', {
+      headers: { 'x-forwarded-email': 'alice@example.com' },
+      body: { message: 'Check status' },
+    });
+
+    const usageEv = res.sseEvents.find((e) => e.type === 'usage');
+    expect(usageEv).toBeDefined();
+    if (usageEv?.type === 'usage') {
+      expect(usageEv.usage.priceStatus).toBe('fitted');
+      expect(usageEv.usage.estimatedUsd).toBe(4.271);
+    }
+  });
+
+  it('falls back to live UC cap_assistant primary destination (and caches 5m) when SSE echoes 3-part service name', async () => {
+    let nowMs = 1_700_000_000_000;
+    const spPaths: string[] = [];
+    const makeEchoBroker = () =>
+      new LoopbackBroker({
+        upstreamFetch: vi.fn(() => {
+          const encoder = new TextEncoder();
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(
+                encoder.encode(
+                  'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","model":"cap_cat.cap_gateway.cap_assistant"}}\n\n'
+                )
+              );
+              controller.close();
+            },
+          });
+          return Promise.resolve(
+            new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+          );
+        }),
+      });
+
+    const queryFn: QueryRunner = ({ options }) => {
+      async function* stream(): AsyncGenerator<SDKMessage> {
+        const baseUrl = options.env?.ANTHROPIC_BASE_URL ?? '';
+        const brokerKey = options.env?.ANTHROPIC_AUTH_TOKEN ?? '';
+        const res = await fetch(`${baseUrl}/v1/messages`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${brokerKey}` },
+          body: JSON.stringify({ model: 'cap_cat.cap_gateway.cap_assistant', messages: [] }),
+        });
+        await res.text();
+        yield makeSuccessResult({
+          'cap_cat.cap_gateway.cap_assistant': {
+            inputTokens: 1_000_000,
+            outputTokens: 0,
+            cacheReadInputTokens: 0,
+            cacheCreationInputTokens: 0,
+            webSearchRequests: 0,
+            costUSD: 0,
+            contextWindow: 200_000,
+            maxOutputTokens: 4096,
+          },
+        });
+      }
+      return stream();
+    };
+
+    const { invoke } = makeTestApp({
+      getOboToken: () => Promise.resolve('dapi_obo_test_token_123456'),
+      createBroker: makeEchoBroker,
+      loadPrices: () => Promise.resolve(FITTED_PRICES),
+      spGet: (path) => {
+        spPaths.push(path);
+        return Promise.resolve({
+          config: {
+            routing: {
+              destinations: [{ pay_per_token_config: { model: 'models/system.ai.databricks-claude-sonnet-5-5' } }],
+            },
+          },
+        });
+      },
+      now: () => nowMs,
+      queryFn,
+    });
+
+    const res1 = await invoke('POST', '/api/cc/assistant/chat', {
+      headers: { 'x-forwarded-email': 'alice@example.com' },
+      body: { message: 'Turn 1' },
+    });
+    expect(spPaths).toEqual(['/api/2.1/unity-catalog/model-services/cap_cat.cap_gateway.cap_assistant']);
+    const usage1 = res1.sseEvents.find((e) => e.type === 'usage');
+    expect(usage1?.type === 'usage' ? usage1.usage.priceStatus : null).toBe('fitted');
+    expect(usage1?.type === 'usage' ? usage1.usage.estimatedUsd : null).toBe(4.271);
+
+    // Within 5 minutes, cached UC destination is reused (no second spGet call).
+    nowMs += 60_000;
+    const res2 = await invoke('POST', '/api/cc/assistant/chat', {
+      headers: { 'x-forwarded-email': 'alice@example.com' },
+      body: { message: 'Turn 2' },
+    });
+    expect(spPaths).toHaveLength(1);
+    const usage2 = res2.sseEvents.find((e) => e.type === 'usage');
+    expect(usage2?.type === 'usage' ? usage2.usage.priceStatus : null).toBe('fitted');
+
+    // After 5-minute TTL expires, UC destination is re-fetched.
+    nowMs += 5 * 60 * 1000 + 1;
+    await invoke('POST', '/api/cc/assistant/chat', {
+      headers: { 'x-forwarded-email': 'alice@example.com' },
+      body: { message: 'Turn 3' },
+    });
+    expect(spPaths).toHaveLength(2);
+  });
+
+  it('keeps estimatedUsd: null and priceStatus: "unknown" (never $0) when model is unpriced or UC lookup fails, and negatively caches failures for 60s', async () => {
+    let nowMs = 1_700_000_000_000;
+    const spGet = vi.fn(() => Promise.reject(new Error('UC unavailable')));
+    const queryFn: QueryRunner = () => {
+      async function* stream(): AsyncGenerator<SDKMessage> {
+        await Promise.resolve();
+        yield makeSuccessResult({
+          'cap_cat.cap_gateway.cap_assistant': {
+            inputTokens: 5000,
+            outputTokens: 500,
+            cacheReadInputTokens: 0,
+            cacheCreationInputTokens: 0,
+            webSearchRequests: 0,
+            costUSD: 0,
+            contextWindow: 200_000,
+            maxOutputTokens: 4096,
+          },
+        });
+      }
+      return stream();
+    };
+
+    const { invoke } = makeTestApp({
+      getOboToken: () => Promise.resolve('dapi_obo_test_token_123456'),
+      loadPrices: () => Promise.resolve(FITTED_PRICES),
+      spGet,
+      now: () => nowMs,
+      queryFn,
+    });
+
+    const res = await invoke('POST', '/api/cc/assistant/chat', {
+      headers: { 'x-forwarded-email': 'alice@example.com' },
+      body: { message: 'Unpriced turn' },
+    });
+
+    expect(res.status).toBe(200);
+    expect(spGet).toHaveBeenCalledTimes(1);
+    const usageEv = res.sseEvents.find((e) => e.type === 'usage');
+    expect(usageEv?.type === 'usage' ? usageEv.usage : null).toEqual({
+      inputTokens: 5000,
+      cacheCreationTokens: 0,
+      cacheReadTokens: 0,
+      outputTokens: 500,
+      estimatedUsd: null,
+      priceStatus: 'unknown',
+    });
+
+    // Within 60s negative-cache window, spGet is NOT retried.
+    nowMs += 30_000;
+    await invoke('POST', '/api/cc/assistant/chat', {
+      headers: { 'x-forwarded-email': 'alice@example.com' },
+      body: { message: 'Unpriced turn 2' },
+    });
+    expect(spGet).toHaveBeenCalledTimes(1);
+
+    // After 60s negative-cache window expires, spGet is retried.
+    nowMs += 31_000;
+    await invoke('POST', '/api/cc/assistant/chat', {
+      headers: { 'x-forwarded-email': 'alice@example.com' },
+      body: { message: 'Unpriced turn 3' },
+    });
+    expect(spGet).toHaveBeenCalledTimes(2);
+  });
+
+  it('never calls SP metadata (spGet) before the OBO gate passes OR when the turn fails with 403/denied', async () => {
+    const spGet = vi.fn(() => Promise.resolve({}));
+    const { invoke } = makeTestApp({
+      getOboToken: () => Promise.resolve(''),
+      spGet,
+    });
+
+    const res = await invoke('POST', '/api/cc/assistant/chat', {
+      headers: { 'x-forwarded-email': 'alice@example.com' },
+      body: { message: 'Should fail 401 before SP lookup' },
+    });
+
+    expect(res.status).toBe(401);
+    expect(spGet).not.toHaveBeenCalled();
+
+    // Even after OBO passes, if the gateway turn fails with 403/denied, SP metadata is NEVER called!
+    const deniedApp = makeTestApp({
+      getOboToken: () => Promise.resolve('dapi_obo_test_token_123456'),
+      loadPrices: () => Promise.resolve(FITTED_PRICES),
+      spGet,
+      queryFn: () => {
+        // eslint-disable-next-line require-yield
+        async function* failStream(): AsyncGenerator<SDKMessage> {
+          await Promise.resolve();
+          throw Object.assign(new Error('403 PERMISSION_DENIED on cap_gateway.cap_assistant'), { status: 403 });
+        }
+        return failStream();
+      },
+    });
+    const deniedRes = await deniedApp.invoke('POST', '/api/cc/assistant/chat', {
+      headers: { 'x-forwarded-email': 'dev@example.com' },
+      body: { message: 'Denied user' },
+    });
+    const errEvt = deniedRes.sseEvents.find((e) => e.type === 'error');
+    expect(errEvt).toMatchObject({ type: 'error', status: 403 });
+    expect(spGet).not.toHaveBeenCalled();
+  });
+
+  it('uses CAP_ASSISTANT_DESTINATION_MODEL env override without calling spGet, and rejects invalid catalog names with 500', async () => {
+    const prevEnv = process.env.CAP_ASSISTANT_DESTINATION_MODEL;
+    process.env.CAP_ASSISTANT_DESTINATION_MODEL = 'models/system.ai.databricks-claude-sonnet-5-5';
+    const spGet = vi.fn(() => Promise.resolve({}));
+    try {
+      const queryFn: QueryRunner = () => {
+        async function* stream(): AsyncGenerator<SDKMessage> {
+          await Promise.resolve();
+          yield makeSuccessResult({
+            'cap_cat.cap_gateway.cap_assistant': {
+              inputTokens: 1_000_000,
+              outputTokens: 0,
+              cacheReadInputTokens: 0,
+              cacheCreationInputTokens: 0,
+              webSearchRequests: 0,
+              costUSD: 0,
+              contextWindow: 200_000,
+              maxOutputTokens: 4096,
+            },
+          });
+        }
+        return stream();
+      };
+      const { invoke } = makeTestApp({
+        getOboToken: () => Promise.resolve('dapi_obo_test_token_123456'),
+        loadPrices: () => Promise.resolve(FITTED_PRICES),
+        spGet,
+        queryFn,
+      });
+      const res = await invoke('POST', '/api/cc/assistant/chat', {
+        headers: { 'x-forwarded-email': 'alice@example.com' },
+        body: { message: 'Env override turn' },
+      });
+      expect(res.status).toBe(200);
+      expect(spGet).not.toHaveBeenCalled();
+      const usageEv = res.sseEvents.find((e) => e.type === 'usage');
+      expect(usageEv?.type === 'usage' ? usageEv.usage.priceStatus : null).toBe('fitted');
+      expect(usageEv?.type === 'usage' ? usageEv.usage.estimatedUsd : null).toBe(4.271);
+    } finally {
+      if (prevEnv === undefined) {
+        delete process.env.CAP_ASSISTANT_DESTINATION_MODEL;
+      } else {
+        process.env.CAP_ASSISTANT_DESTINATION_MODEL = prevEnv;
+      }
+    }
+
+    const badCatalogApp = makeTestApp({}, { catalog: 'bad-catalog;drop' });
+    const badRes = await badCatalogApp.invoke('POST', '/api/cc/assistant/chat', {
+      headers: { 'x-forwarded-email': 'alice@example.com' },
+      body: { message: 'hi' },
+    });
+    expect(badRes.status).toBe(500);
+  });
+
+  it('includes check_viewer_readiness guidance in buildAssistantSystemPrompt', () => {
+    const prompt = buildAssistantSystemPrompt({
+      catalog: 'test_cat',
+      kitFolder: '/Workspace/Users/admin/kit',
+      target: 'prod',
+      probeAppId: '',
+      workspaceUrl: '',
+    });
+    expect(prompt).toContain('check_viewer_readiness');
   });
 });

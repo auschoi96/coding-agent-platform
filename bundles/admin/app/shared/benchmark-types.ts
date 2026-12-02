@@ -98,12 +98,27 @@ export interface CostPreviewResponse {
   pricesWarning?: string | null;
 }
 
+export interface BenchmarkMetricSpec {
+  name: string;
+  description: string;
+}
+
+export interface BenchmarkMetricProof {
+  name: string;
+  description: string;
+  tests: string[];
+  good: number | null;
+  weak: number | null;
+  nop: number | null;
+}
+
 export interface ParsedGenerateSummary {
   genId: string;
   taskSlug: string;
   status: string;
   proofPassed: boolean;
   advisories: number;
+  metrics?: BenchmarkMetricProof[];
 }
 
 export interface ParsedIntakeSummary {

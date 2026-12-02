@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Link } from 'react-router';
+import { Link, useSearchParams } from 'react-router';
 import {
   Alert,
   AlertDescription,
@@ -31,6 +31,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { DraftRunWatch } from '@/components/DraftRunWatch';
+import { CAP_OPEN_ASSISTANT_EVENT } from '@/components/GettingStartedCard';
 import {
   ExternalLink,
   Failed,
@@ -52,12 +53,13 @@ import {
   type ResumePlan,
   type WizardStep,
 } from '@/lib/benchmark-resume';
-import { ago, count, type Tone, utc } from '@/lib/format';
+import { ago, count, parseClusterFilterParams, type Tone, utc } from '@/lib/format';
 import { useJson, useKit } from '@/lib/kit';
 import type {
   BenchmarkExample,
   BenchmarkExamplesResponse,
   BenchmarkLabel,
+  BenchmarkMetricSpec,
   BenchmarkRunStatusResponse,
   CostPreviewResponse,
   ParsedGenerateSummary,
@@ -67,9 +69,39 @@ import type {
   WorkspaceSessionsResponse,
 } from '../../../shared/benchmark-types';
 import type { DraftStartResponse } from '../../../shared/draft-types';
+import { PAGE_PLAIN_COPY } from '../../../shared/tour-content';
 
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 const ACTIVE_STATES = ['QUEUED', 'PENDING', 'RUNNING', 'BLOCKED', 'TERMINATING', 'WAITING'];
+const METRIC_NAME_RE = /^[a-z0-9][a-z0-9_]{0,63}$/;
+const MAX_METRICS = 5;
+const MAX_METRIC_DESC = 200;
+
+function slugifyMetricName(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/[^a-z0-9_]+/g, '_')
+    .replace(/^[^a-z0-9]+/, '')
+    .replace(/_+/g, '_')
+    .replace(/_+$/, '')
+    .slice(0, 64);
+}
+
+function metricSpecError(row: BenchmarkMetricSpec, idx: number, all: BenchmarkMetricSpec[]): string | null {
+  const name = row.name.trim();
+  const desc = row.description.trim();
+  if (!name) return 'Metric name is required.';
+  if (!METRIC_NAME_RE.test(name)) return 'Name must match ^[a-z0-9][a-z0-9_]{0,63}$ (lowercase, digits, _).';
+  if (all.some((other, i) => i !== idx && other.name.trim() === name)) return `Duplicate metric name '${name}'.`;
+  if (!desc) return 'Description is required.';
+  if (desc.length > MAX_METRIC_DESC) return `Description must be <= ${MAX_METRIC_DESC} characters.`;
+  return null;
+}
+
+function formatMetricPct(score: number | null): string {
+  if (score === null || !Number.isFinite(score)) return '—';
+  return `${Math.round(score * 100)}%`;
+}
 
 type SourceMode = 'upload' | 'workspace' | 'existing';
 
@@ -83,10 +115,10 @@ function getSafeSessionStorage(): Storage | null {
 }
 
 function getInitialResumePlan(): ResumePlan {
-  if (typeof window === 'undefined') {
+  if (typeof window === 'undefined' || !window.location) {
     return { step: 1, resumed: false, action: { kind: 'none' }, banner: null };
   }
-  const persisted = readWizardState(window.location.search, getSafeSessionStorage());
+  const persisted = readWizardState(window.location.search ?? '', getSafeSessionStorage());
   return resolveResumePlan(persisted, []);
 }
 
@@ -166,19 +198,69 @@ function BenchmarkRunWatch({ run, onDone }: { run: number; onDone: (status: Benc
   );
 }
 
-export function BenchmarksPage() {
+function parsePartDeepLink(raw: string | null | undefined): {
+  raw: string;
+  kind: 'skill' | 'mcp' | 'model';
+  name: string;
+} | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes('..')) return null;
+  const match = /^(skill|mcp|model):([A-Za-z0-9][A-Za-z0-9._-]{0,254})$/.exec(trimmed);
+  if (!match) return null;
+  return {
+    raw: trimmed,
+    kind: match[1] as 'skill' | 'mcp' | 'model',
+    name: match[2],
+  };
+}
+
+function splitCsvInput(raw: string): string[] {
+  return raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+export interface BenchmarksPageInitialState {
+  step?: WizardStep;
+  metrics?: Array<BenchmarkMetricSpec & { key?: string }>;
+  previewData?: CostPreviewResponse | null;
+  costConfirmed?: boolean;
+  genSummary?: ParsedGenerateSummary | null;
+}
+
+export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPageInitialState } = {}) {
   const kit = useKit();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const partDeepLink = useMemo(() => parsePartDeepLink(searchParams.get('part')), [searchParams]);
+
   const [initialPlan] = useState<ResumePlan>(() => getInitialResumePlan());
-  const [step, setStep] = useState<WizardStep>(initialPlan.step);
+  const [clusterFilter, setClusterFilter] = useState<{ rule: string | null; harness: string | null }>(() =>
+    typeof window === 'undefined' || !window.location
+      ? { rule: null, harness: null }
+      : parseClusterFilterParams(window.location.search)
+  );
+  const hasClusterFilter = Boolean(clusterFilter.rule || clusterFilter.harness);
+  const [step, setStep] = useState<WizardStep>(initialState?.step ?? initialPlan.step);
   const [resumeBanner, setResumeBanner] = useState<string | null>(initialPlan.banner);
   const [refreshTick, setRefreshTick] = useState(0);
   const reload = useCallback(() => setRefreshTick((n) => n + 1), []);
 
   const examplesRes = useJson<BenchmarkExamplesResponse>(`/api/cc/benchmarks/examples?n=${refreshTick}`);
-  const sessionsRes = useJson<WorkspaceSessionsResponse>(`/api/cc/benchmarks/sessions?n=${refreshTick}`);
+  const sessionsUrl = useMemo(() => {
+    const qs = new URLSearchParams({ n: String(refreshTick) });
+    if (clusterFilter.rule) qs.set('rule', clusterFilter.rule);
+    if (clusterFilter.harness) qs.set('harness', clusterFilter.harness);
+    if (partDeepLink) qs.set('part', partDeepLink.raw);
+    return `/api/cc/benchmarks/sessions?${qs.toString()}`;
+  }, [refreshTick, clusterFilter.rule, clusterFilter.harness, partDeepLink]);
+  const sessionsRes = useJson<WorkspaceSessionsResponse>(sessionsUrl);
 
   // Step 1 & 2 state: source + label
-  const [sourceMode, setSourceMode] = useState<SourceMode>('upload');
+  const [sourceMode, setSourceMode] = useState<SourceMode>(() =>
+    hasClusterFilter || partDeepLink ? 'workspace' : 'upload'
+  );
   const [uploadKind, setUploadKind] = useState<UploadSourceKind>('claude_code');
   const [uploadFile, setUploadFile] = useState<File | null>(null);
   const [fileError, setFileError] = useState<string | null>(null);
@@ -191,6 +273,14 @@ export function BenchmarksPage() {
   const [workType, setWorkType] = useState('');
   const [suiteGoal, setSuiteGoal] = useState('');
   const [notes, setNotes] = useState('');
+  const [metrics, setMetrics] = useState<Array<BenchmarkMetricSpec & { key: string }>>(() =>
+    (initialState?.metrics ?? []).map((m, idx) => ({
+      key: m.key ?? `init-${idx}`,
+      name: m.name,
+      description: m.description,
+    }))
+  );
+  const metricKeyRef = useRef(0);
 
   const [intakeBusy, setIntakeBusy] = useState(false);
   const [intakeError, setIntakeError] = useState<string | null>(null);
@@ -213,8 +303,8 @@ export function BenchmarksPage() {
     loading: boolean;
     data: CostPreviewResponse | null;
     error: string | null;
-  }>({ loading: false, data: null, error: null });
-  const [costConfirmed, setCostConfirmed] = useState(false);
+  }>({ loading: false, data: initialState?.previewData ?? null, error: null });
+  const [costConfirmed, setCostConfirmed] = useState(initialState?.costConfirmed ?? false);
   const [genBusy, setGenBusy] = useState(false);
   const [genError, setGenError] = useState<string | null>(null);
   const [genRun, setGenRun] = useState<number | null>(
@@ -223,7 +313,7 @@ export function BenchmarksPage() {
 
   // Step 4 & 5 state: review + adopt
   const [genStatus, setGenStatus] = useState<BenchmarkRunStatusResponse | null>(null);
-  const [genSummary, setGenSummary] = useState<ParsedGenerateSummary | null>(null);
+  const [genSummary, setGenSummary] = useState<ParsedGenerateSummary | null>(initialState?.genSummary ?? null);
   const [genMeta, setGenMeta] = useState<{ genId: string; taskSlug: string; primaryExampleId: string } | null>(() =>
     initialPlan.genId || (initialPlan.step >= 4 && initialPlan.exampleId)
       ? {
@@ -239,6 +329,11 @@ export function BenchmarksPage() {
   const [adoptWorkType, setAdoptWorkType] = useState('coding');
   const [adoptMargin, setAdoptMargin] = useState('0.10');
   const [adoptNote, setAdoptNote] = useState('');
+  const [adoptCoversSkills, setAdoptCoversSkills] = useState(() =>
+    partDeepLink?.kind === 'skill' ? partDeepLink.name : ''
+  );
+  const [adoptCoversMcps, setAdoptCoversMcps] = useState(() => (partDeepLink?.kind === 'mcp' ? partDeepLink.name : ''));
+  const [adoptCoversHarnesses, setAdoptCoversHarnesses] = useState('');
   const [draftBusy, setDraftBusy] = useState(false);
   const [draftError, setDraftError] = useState<{ message: string; nextAction: string | null } | null>(null);
   const [draftRun, setDraftRun] = useState<DraftStartResponse | null>(null);
@@ -248,6 +343,12 @@ export function BenchmarksPage() {
   const hydratedExamplesRef = useRef(false);
 
   const examples = examplesRes.data?.examples ?? [];
+  const filteredSessions = useMemo(() => {
+    const all = sessionsRes.data?.sessions ?? [];
+    if (!clusterFilter.harness) return all;
+    const targetHarness = clusterFilter.harness.toLowerCase();
+    return all.filter((s) => (s.codingAgent ?? '').toLowerCase() === targetHarness);
+  }, [sessionsRes.data?.sessions, clusterFilter.harness]);
   const installBaseRelease = examplesRes.data?.installBaseRelease ?? null;
   const installInputsDigest = examplesRes.data?.installInputsDigest ?? null;
 
@@ -280,7 +381,7 @@ export function BenchmarksPage() {
 
   // Persist wizard state to URL search params (primary) and sessionStorage (secondary).
   useEffect(() => {
-    if (typeof window === 'undefined') return;
+    if (typeof window === 'undefined' || !window.location) return;
     const activeExampleId =
       step >= 3
         ? primaryExampleId.trim() || undefined
@@ -295,12 +396,12 @@ export function BenchmarksPage() {
       ...(activeGenId ? { genId: activeGenId } : {}),
       ...(genRun !== null ? { genRunId: String(genRun) } : {}),
     };
-    writeWizardState(nextState, window.history, getSafeSessionStorage(), window.location.href);
+    writeWizardState(nextState, window.history ?? null, getSafeSessionStorage(), window.location.href);
   }, [step, exampleId, primaryExampleId, intakeRun, genRun, genSummary, genMeta]);
 
   const resetWizard = useCallback(() => {
-    if (typeof window !== 'undefined') {
-      clearWizardState(window.history, getSafeSessionStorage(), window.location.href);
+    if (typeof window !== 'undefined' && window.location) {
+      clearWizardState(window.history ?? null, getSafeSessionStorage(), window.location.href);
     }
     setStep(1);
     setSourceMode('upload');
@@ -486,8 +587,44 @@ export function BenchmarksPage() {
     [exampleId, workType, suiteGoal, reload]
   );
 
+  const metricErrors = useMemo(() => metrics.map((row, idx) => metricSpecError(row, idx, metrics)), [metrics]);
+  const hasMetricError = metricErrors.some(Boolean);
+  const cleanedMetrics = useMemo(
+    () => metrics.map((m) => ({ name: m.name.trim(), description: m.description.trim() })),
+    [metrics]
+  );
+
+  const askAssistantForMetrics = useCallback(() => {
+    const sourceContext =
+      sourceMode === 'upload'
+        ? `uploaded ${uploadKind} file (${uploadFile?.name ?? 'session'})`
+        : `workspace session ${selectedSession?.sessionId ?? (manualSessionId || 'selected')} (${selectedSession?.sourceKind ?? manualSessionKind})`;
+    const prompt = [
+      `Suggest 1-5 named benchmark metrics for example "${exampleId.trim() || 'new-example'}" (label: ${label}) from ${sourceContext}.`,
+      workType.trim() ? `Work type: ${workType.trim()}.` : '',
+      suiteGoal.trim() ? `Benchmark goal: ${suiteGoal.trim()}.` : '',
+      'Return each metric as a snake_case slug (^[a-z0-9][a-z0-9_]{0,63}$) and a plain description <= 200 chars.',
+    ]
+      .filter(Boolean)
+      .join(' ');
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+      window.dispatchEvent(new CustomEvent(CAP_OPEN_ASSISTANT_EVENT, { detail: { prompt } }));
+    }
+  }, [
+    sourceMode,
+    uploadKind,
+    uploadFile,
+    selectedSession,
+    manualSessionId,
+    manualSessionKind,
+    exampleId,
+    label,
+    workType,
+    suiteGoal,
+  ]);
+
   const startGenerate = async () => {
-    if (!previewState.data || !costConfirmed) return;
+    if (!previewState.data || !costConfirmed || hasMetricError) return;
     setGenBusy(true);
     setGenError(null);
     setGenStatus(null);
@@ -505,6 +642,7 @@ export function BenchmarksPage() {
           model: model.trim(),
           workType: genWorkType.trim(),
           suiteGoal: genSuiteGoal.trim(),
+          ...(cleanedMetrics.length > 0 ? { metrics: cleanedMetrics } : {}),
         }),
       });
       const body = (await r.json().catch(() => null)) as {
@@ -601,6 +739,9 @@ export function BenchmarksPage() {
     setDraftError(null);
     setDraftRun(null);
     try {
+      const coversSkillsList = splitCsvInput(adoptCoversSkills);
+      const coversMcpsList = splitCsvInput(adoptCoversMcps);
+      const coversHarnessesList = splitCsvInput(adoptCoversHarnesses);
       const r = await fetch('/api/cc/draft/adopt', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-CC-Action': 'draft-adopt' },
@@ -614,6 +755,9 @@ export function BenchmarksPage() {
           workType: adoptWorkType.trim(),
           margin: adoptMargin.trim() || '0.10',
           note: adoptNote.trim(),
+          ...(coversSkillsList.length > 0 ? { coversSkills: coversSkillsList } : {}),
+          ...(coversMcpsList.length > 0 ? { coversMcpServers: coversMcpsList } : {}),
+          ...(coversHarnessesList.length > 0 ? { coversHarnesses: coversHarnessesList } : {}),
         }),
       });
       const raw: unknown = await r.json().catch(() => null);
@@ -744,31 +888,33 @@ export function BenchmarksPage() {
 
   return (
     <div className="space-y-5">
-      <PageHeader
-        title="Benchmarks"
-        badge={
-          <Badge variant="outline" className="text-xs gap-1">
-            <Sparkles className="size-3" />
-            Session-to-eval wizard
-          </Badge>
-        }
-        description="Turn real coding-agent sessions into proven Harbor benchmark tasks, then adopt them through a governed change set."
-        actions={
-          <div className="flex flex-wrap items-center gap-2">
-            {([1, 2, 3, 4, 5] as WizardStep[]).map((n) => (
-              <Button key={n} size="sm" variant={step === n ? 'default' : 'outline'} onClick={() => setStep(n)}>
-                Step {n}
-              </Button>
-            ))}
-            {(step > 1 || resumeBanner) && (
-              <Button size="sm" variant="ghost" onClick={resetWizard} title="Clear resumed state and start over">
-                <RotateCcw className="size-3.5 mr-1" />
-                Start over
-              </Button>
-            )}
-          </div>
-        }
-      />
+      <div data-tour="benchmarks">
+        <PageHeader
+          title={PAGE_PLAIN_COPY.benchmarks.title}
+          badge={
+            <Badge variant="outline" className="text-xs gap-1">
+              <Sparkles className="size-3" />
+              Session-to-eval wizard
+            </Badge>
+          }
+          description={PAGE_PLAIN_COPY.benchmarks.subtitle}
+          actions={
+            <div className="flex flex-wrap items-center gap-2">
+              {([1, 2, 3, 4, 5] as WizardStep[]).map((n) => (
+                <Button key={n} size="sm" variant={step === n ? 'default' : 'outline'} onClick={() => setStep(n)}>
+                  Step {n}
+                </Button>
+              ))}
+              {(step > 1 || resumeBanner) && (
+                <Button size="sm" variant="ghost" onClick={resetWizard} title="Clear resumed state and start over">
+                  <RotateCcw className="size-3.5 mr-1" />
+                  Start over
+                </Button>
+              )}
+            </div>
+          }
+        />
+      </div>
 
       <Stepper steps={stepperSteps} />
 
@@ -885,6 +1031,50 @@ export function BenchmarksPage() {
             </TabsContent>
 
             <TabsContent value="workspace" className="space-y-4">
+              {hasClusterFilter && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/40 px-3 py-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-medium text-muted-foreground">Cluster filter:</span>
+                    {clusterFilter.rule && (
+                      <Badge variant="outline" className="font-mono text-[11px]">
+                        rule={clusterFilter.rule}
+                      </Badge>
+                    )}
+                    {clusterFilter.harness && (
+                      <Badge variant="outline" className="font-mono text-[11px]">
+                        harness={clusterFilter.harness}
+                      </Badge>
+                    )}
+                  </div>
+                  <Button size="sm" variant="ghost" onClick={() => setClusterFilter({ rule: null, harness: null })}>
+                    Clear filter
+                  </Button>
+                </div>
+              )}
+              {partDeepLink && (
+                <div
+                  data-testid="benchmarks-part-filter-banner"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-primary/50 bg-primary/5 px-3 py-2 text-xs"
+                >
+                  <span>
+                    Pre-filtered workspace sessions using{' '}
+                    <code className="font-mono font-semibold">{partDeepLink.raw}</code>
+                  </span>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-6 px-2 text-[11px]"
+                    onClick={() => {
+                      const next = new URLSearchParams(searchParams);
+                      next.delete('part');
+                      setSearchParams(next, { replace: true });
+                    }}
+                  >
+                    Clear part filter
+                  </Button>
+                </div>
+              )}
               {sessionsRes.data?.notes.map((note) => (
                 <div
                   key={note}
@@ -898,7 +1088,7 @@ export function BenchmarksPage() {
                 <Loading rows={3} />
               ) : sessionsRes.error ? (
                 <Failed error={sessionsRes.error} />
-              ) : (sessionsRes.data?.sessions.length ?? 0) > 0 ? (
+              ) : filteredSessions.length > 0 ? (
                 <div className="rounded-md border border-border overflow-x-auto">
                   <Table>
                     <TableHeader>
@@ -913,7 +1103,7 @@ export function BenchmarksPage() {
                       </TableRow>
                     </TableHeader>
                     <TableBody>
-                      {sessionsRes.data?.sessions.map((s) => {
+                      {filteredSessions.map((s) => {
                         const isPicked =
                           selectedSession?.sessionId === s.sessionId && selectedSession?.sourceKind === s.sourceKind;
                         return (
@@ -954,9 +1144,7 @@ export function BenchmarksPage() {
                   </Table>
                 </div>
               ) : (
-                <Nothing title="No traced workspace sessions visible to your account">
-                  Enter a known session ID below if you want cap-benchmark-intake to ingest it directly.
-                </Nothing>
+                <Nothing title={PAGE_PLAIN_COPY.benchmarks.sessionsEmptyState} />
               )}
 
               <div className="grid grid-cols-1 md:grid-cols-3 gap-3 items-end pt-2 border-t border-border/60">
@@ -997,9 +1185,7 @@ export function BenchmarksPage() {
               ) : examplesRes.error ? (
                 <Failed error={examplesRes.error} />
               ) : examples.length === 0 ? (
-                <Nothing title="No registered examples yet">
-                  Upload a local session or ingest a workspace session to register your first example.
-                </Nothing>
+                <Nothing title={PAGE_PLAIN_COPY.benchmarks.emptyState} />
               ) : (
                 <div className="rounded-md border border-border overflow-x-auto">
                   <Table>
@@ -1058,7 +1244,7 @@ export function BenchmarksPage() {
       {step === 2 && (
         <Panel
           title="2. Label example & run intake (zero model tokens)"
-          description="cap-benchmark-intake normalizes the session to ATIF-v1.7, redacts credentials, records your OBO identity as created_by, and deletes _staging/."
+          description="Redacts credentials from the session, records it under your sign-in as a reusable benchmark example, and cleans up temporary upload files (zero model tokens)."
           source="cap-benchmark-intake (zero tokens, no Sandbox); OBO PUT staging when uploading a file"
           icon={<Database />}
           iconTone="primary"
@@ -1140,6 +1326,106 @@ export function BenchmarksPage() {
                 placeholder="Key expectations, edge cases, or why this session was good/bad..."
               />
             </label>
+
+            <div className="rounded-md border border-border/80 bg-muted/20 p-3 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="text-sm font-medium">What should this benchmark measure?</div>
+                  <div className="text-xs text-muted-foreground">
+                    Optional: name 1–5 metrics to track per-capability pass shares alongside overall pass/fail.
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button type="button" variant="outline" size="sm" onClick={askAssistantForMetrics}>
+                    <Sparkles className="size-3.5 mr-1.5" />
+                    Ask assistant to suggest metrics
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={metrics.length >= MAX_METRICS}
+                    onClick={() => {
+                      metricKeyRef.current += 1;
+                      setMetrics((prev) => [...prev, { key: `m-${metricKeyRef.current}`, name: '', description: '' }]);
+                    }}
+                  >
+                    Add metric ({metrics.length}/{MAX_METRICS})
+                  </Button>
+                </div>
+              </div>
+
+              {metrics.length > 0 && (
+                <div className="space-y-2.5">
+                  {metrics.map((row, idx) => {
+                    const rowErr = metricErrors[idx];
+                    return (
+                      <div key={row.key} className="rounded-md border border-border bg-background p-2.5 space-y-1.5">
+                        <div className="grid grid-cols-1 md:grid-cols-12 gap-2 items-start">
+                          <label className="md:col-span-4 space-y-1 text-xs">
+                            <span className="font-medium">Metric name (slug)</span>
+                            <input
+                              type="text"
+                              aria-label={`Metric ${idx + 1} name`}
+                              className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-xs font-mono"
+                              value={row.name}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setMetrics((prev) => prev.map((m, i) => (i === idx ? { ...m, name: val } : m)));
+                              }}
+                              onBlur={(e) => {
+                                const slug = slugifyMetricName(e.target.value);
+                                if (slug && slug !== e.target.value) {
+                                  setMetrics((prev) => prev.map((m, i) => (i === idx ? { ...m, name: slug } : m)));
+                                }
+                              }}
+                              placeholder="schema_accuracy"
+                            />
+                          </label>
+                          <label className="md:col-span-7 space-y-1 text-xs">
+                            <span className="font-medium">Description (&lt;= 200 chars)</span>
+                            <input
+                              type="text"
+                              aria-label={`Metric ${idx + 1} description`}
+                              className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-xs"
+                              value={row.description}
+                              maxLength={MAX_METRIC_DESC}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setMetrics((prev) =>
+                                  prev.map((m, i) =>
+                                    i === idx
+                                      ? {
+                                          ...m,
+                                          description: val,
+                                          name: m.name ? m.name : slugifyMetricName(val).slice(0, 32),
+                                        }
+                                      : m
+                                  )
+                                );
+                              }}
+                              placeholder="Verifies Unity Catalog view columns stay aligned"
+                            />
+                          </label>
+                          <div className="md:col-span-1 pt-5 flex justify-end">
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              aria-label={`Remove metric ${idx + 1}`}
+                              onClick={() => setMetrics((prev) => prev.filter((_, i) => i !== idx))}
+                            >
+                              Remove
+                            </Button>
+                          </div>
+                        </div>
+                        {rowErr && <div className="text-[11px] text-destructive">{rowErr}</div>}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
 
             {intakeError && <Failed error={intakeError} />}
             {intakeRun !== null && <BenchmarkRunWatch run={intakeRun} onDone={onIntakeDone} />}
@@ -1351,6 +1637,11 @@ export function BenchmarksPage() {
                   </>
                 ) : null}
 
+                {hasMetricError && (
+                  <div className="text-xs text-destructive">
+                    Fix the named metric validation errors in Step 2 before starting generation.
+                  </div>
+                )}
                 {genError && <Failed error={genError} />}
                 {genRun !== null && <BenchmarkRunWatch run={genRun} onDone={onGenerateDone} />}
 
@@ -1363,7 +1654,8 @@ export function BenchmarksPage() {
                     !previewState.data ||
                     !primaryExampleId.trim() ||
                     !taskSlug.trim() ||
-                    !model.trim()
+                    !model.trim() ||
+                    hasMetricError
                   }
                   onClick={() => void startGenerate()}
                 >
@@ -1422,6 +1714,44 @@ export function BenchmarksPage() {
                   )}
                 </div>
 
+                {genSummary.metrics && genSummary.metrics.length > 0 && (
+                  <div className="rounded-md border border-border p-3 space-y-2">
+                    <div className="text-sm font-medium">Named metrics</div>
+                    <Table>
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead>Metric</TableHead>
+                          <TableHead>Hidden tests</TableHead>
+                          <TableHead>good</TableHead>
+                          <TableHead>weak</TableHead>
+                          <TableHead>nop</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {genSummary.metrics.map((m) => (
+                          <TableRow key={m.name}>
+                            <TableCell>
+                              <div className="font-mono text-xs">{m.name}</div>
+                              <div className="text-xs text-muted-foreground">{m.description}</div>
+                            </TableCell>
+                            <TableCell className="font-mono text-[11px]">{m.tests.join(', ')}</TableCell>
+                            <TableCell className="font-mono text-xs">{formatMetricPct(m.good)}</TableCell>
+                            <TableCell className="font-mono text-xs">{formatMetricPct(m.weak)}</TableCell>
+                            <TableCell className="font-mono text-xs">
+                              <div>{formatMetricPct(m.nop)}</div>
+                              {typeof m.nop === 'number' && m.nop >= 1 && (
+                                <div className="font-sans text-[11px] text-warning-foreground">
+                                  this metric passes even with no change
+                                </div>
+                              )}
+                            </TableCell>
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
+                  </div>
+                )}
+
                 {!canAdopt && (
                   <Alert variant="destructive">
                     <AlertTitle>Proof did not pass</AlertTitle>
@@ -1445,9 +1775,7 @@ export function BenchmarksPage() {
                 </div>
               </div>
             ) : (
-              <Nothing title="No generation run selected yet">
-                Start a generation in Step 3 or inspect a recent cap-benchmark-generate run from the table below.
-              </Nothing>
+              <Nothing title={PAGE_PLAIN_COPY.benchmarks.generationEmptyState} />
             )}
           </div>
         </Panel>
@@ -1546,6 +1874,44 @@ export function BenchmarksPage() {
               </label>
             </div>
 
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              <label className="space-y-1 text-xs">
+                <span className="font-medium text-muted-foreground">Covers skills (optional, comma-separated)</span>
+                <input
+                  type="text"
+                  aria-label="Covers skills"
+                  className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm font-mono"
+                  value={adoptCoversSkills}
+                  onChange={(e) => setAdoptCoversSkills(e.target.value)}
+                  placeholder="release-notes, sql-tuning"
+                />
+              </label>
+              <label className="space-y-1 text-xs">
+                <span className="font-medium text-muted-foreground">
+                  Covers MCP servers (optional, comma-separated)
+                </span>
+                <input
+                  type="text"
+                  aria-label="Covers MCP servers"
+                  className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm font-mono"
+                  value={adoptCoversMcps}
+                  onChange={(e) => setAdoptCoversMcps(e.target.value)}
+                  placeholder="system.ai.databricks_docs"
+                />
+              </label>
+              <label className="space-y-1 text-xs">
+                <span className="font-medium text-muted-foreground">Covers harnesses (optional, comma-separated)</span>
+                <input
+                  type="text"
+                  aria-label="Covers harnesses"
+                  className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm font-mono"
+                  value={adoptCoversHarnesses}
+                  onChange={(e) => setAdoptCoversHarnesses(e.target.value)}
+                  placeholder="claude-code, codex"
+                />
+              </label>
+            </div>
+
             <label className="block space-y-1 text-xs">
               <span className="font-medium text-muted-foreground">Audit note (optional, max 500 chars)</span>
               <input
@@ -1629,7 +1995,7 @@ export function BenchmarksPage() {
             <Loading rows={2} />
           </div>
         ) : (examplesRes.data?.runs.length ?? 0) === 0 ? (
-          <Nothing title="No benchmark runs yet" />
+          <Nothing title={PAGE_PLAIN_COPY.benchmarks.runsEmptyState} />
         ) : (
           <Table>
             <TableHeader>

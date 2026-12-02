@@ -31,6 +31,33 @@ provider "restful" {
   }
 }
 
+locals {
+  coding_agent_config_file = coalesce(var.coding_agent_config_file, "${path.module}/../../../config/${var.environment}/coding-agent-config.json")
+  coding_agent_config      = jsondecode(file(local.coding_agent_config_file))
+  # Every model service reference in coding-agent-config.json: enabled_agents[*].config.models.model_services,
+  # enabled_agents[*].config.default_models.*, and smart_defaults.tiers[*].recommended_model. Strip an optional "[1m]" suffix.
+  coding_agent_config_models = distinct([
+    for m in flatten([
+      [
+        for a in try(local.coding_agent_config.enabled_agents, []) : concat(
+          try([for x in a.config.models.model_services : x], []),
+          try(values(a.config.default_models), []),
+        )
+      ],
+      try([for t in local.coding_agent_config.smart_defaults.tiers : try(t.recommended_model, null)], []),
+    ]) : trimsuffix(trimspace(tostring(m)), "[1m]")
+    if m != null && can(tostring(m))
+  ])
+  coding_agent_config_gateway_services = toset([
+    for m in local.coding_agent_config_models : split(".cap_gateway.", m)[1]
+    if length(split(".cap_gateway.", m)) == 2
+  ])
+  piloted_in_coding_agent_config = sort(tolist(setintersection(
+    keys(local.kit.pilot_model_service_users),
+    local.coding_agent_config_gateway_services,
+  )))
+}
+
 resource "restful_resource" "coding_agent_config" {
   path = "/api/ai-gateway/v2/coding-agent-configs"
   # base() keeps the last segment, so this works whether `name` is "<id>" or "coding-agent-configs/<id>".
@@ -40,7 +67,7 @@ resource "restful_resource" "coding_agent_config" {
   # the file omits (e.g. skills) are cleared, and the file stays the source of truth. Send the full body, not a merge patch.
   update_query         = { update_mask = ["default_agent,enabled_agents,mcp_servers,skills,smart_defaults"] }
   merge_patch_disabled = true
-  body                 = jsondecode(file("${path.module}/../../../config/${var.environment}/coding-agent-config.json"))
+  body                 = local.coding_agent_config
   # The API stamps each read with retrieved_time, which would change every plan and break dflook's
   # "apply exactly the approved plan" check. Export only stable attributes.
   output_attrs = ["name", "spec_version"]

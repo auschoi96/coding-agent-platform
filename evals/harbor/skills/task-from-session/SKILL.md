@@ -47,6 +47,7 @@ Copy `evals/harbor/task-template/from-session/` to `evals/harbor/tasks/<team-or-
 - **`solution/solve.sh`:** start with `cd "${CAP_APP:-/app}"` and use **relative paths only** (e.g. `git apply --whitespace=nowarn <<'PATCH' ... PATCH`) to reproduce the good session's fix.
 - **`solution/weak.sh`:** start with `cd "${CAP_APP:-/app}"` and use **relative paths only** to reproduce the weak session's flawed output (delete this file if no weak session was provided).
 - **`tests/expected_tests.json`:** `{"tests": [...]}` listing every test ID that passes under `solution/solve.sh`—for example `["tests.test_rate.T.test_positive"]` for `unittest` or `["tests/test_rate.py::T::test_positive"]` for `pytest`. You can auto-populate this on Linux via `--record-expected` in Step 3.
+- **`tests/metrics.json` (optional, required when `request.json` includes `"metrics"`):** maps 1–10 metric names (`^[a-z0-9][a-z0-9_]{0,63}$`) to `{"description": "<plain <=200 chars>", "tests": ["<test_id>", ...]}`. Group the hidden tests by what each metric measures; every metric must list at least one test ID present in `tests/expected_tests.json`. `tests/verify.sh` emits `"metric.<name>"` pass shares (`0.0..1.0`) beside `reward` and `integrity` (or omits them fail-closed if `integrity == 0` or `tests/metrics.json` is invalid).
 
 ## Step 3: Lint, AST solvability advisory, and 3-point proof
 1. **Lint:**
