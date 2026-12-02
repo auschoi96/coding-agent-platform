@@ -1118,4 +1118,69 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     const valueTsx = fs.readFileSync(path.resolve(QUERIES_DIR, '../../client/src/pages/Value.tsx'), 'utf8');
     expect(valueTsx).toMatch(/useSwrAnalyticsQuery\s*\(\s*'eval_run_metrics'/);
   });
+
+  it('forbids JOIN after LATERAL VIEW in any .obo.sql query (Spark SQL PARSE_SYNTAX_ERROR)', () => {
+    // In Spark SQL, LATERAL VIEW attaches to the end of the FROM relation list; placing JOIN after it
+    // fails at parse time (PARSE_SYNTAX_ERROR at INNER/LEFT/RIGHT/FULL/CROSS/JOIN).
+    const hasJoinAfterLateralView = (sql: string): boolean => {
+      const cleaned = stripSqlCommentsAndLiterals(sql);
+      const lateralRe = /\bLATERAL\s+VIEW\b/gi;
+      let m: RegExpExecArray | null;
+      while ((m = lateralRe.exec(cleaned)) !== null) {
+        // Walk from LATERAL VIEW at paren depth 0 until the enclosing subquery closes (depth < 0),
+        // a semicolon, or a depth-0 clause keyword (WHERE/GROUP BY/HAVING/QUALIFY/ORDER BY/LIMIT/UNION/SELECT).
+        let depth = 0;
+        let topLevel = '';
+        for (let i = m.index + m[0].length; i < cleaned.length; i++) {
+          const ch = cleaned[i];
+          if (ch === '(') {
+            depth++;
+            continue;
+          }
+          if (ch === ')') {
+            if (depth === 0) break;
+            depth--;
+            continue;
+          }
+          if (depth === 0) {
+            if (ch === ';') break;
+            topLevel += ch;
+          }
+        }
+        const endMatch = topLevel.search(/\b(WHERE|GROUP\s+BY|HAVING|QUALIFY|ORDER\s+BY|LIMIT|UNION|SELECT)\b/i);
+        const clause = endMatch === -1 ? topLevel : topLevel.slice(0, endMatch);
+        if (/\b(?:INNER|LEFT|RIGHT|FULL|CROSS|SEMI|ANTI)?\s*(?:OUTER\s+)?JOIN\b/i.test(clause)) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    // Guard against false negatives on the exact bug shape (including inside a CTE).
+    expect(
+      hasJoinAfterLateralView(
+        'WITH c AS (SELECT * FROM t LATERAL VIEW EXPLODE(t.rewards) AS k, v INNER JOIN g ON g.id = t.id WHERE true) SELECT * FROM c'
+      )
+    ).toBe(true);
+    expect(
+      hasJoinAfterLateralView(
+        'SELECT * FROM t INNER JOIN g ON g.id = t.id LATERAL VIEW EXPLODE(t.rewards) AS k, v WHERE true'
+      )
+    ).toBe(false);
+    expect(
+      hasJoinAfterLateralView(
+        'WITH a AS (SELECT * FROM t LATERAL VIEW EXPLODE(t.rewards) AS k, v), b AS (SELECT * FROM x JOIN y ON x.id = y.id) SELECT * FROM a'
+      )
+    ).toBe(false);
+
+    const sqlFiles = fs
+      .readdirSync(QUERIES_DIR)
+      .filter((f) => f.endsWith('.obo.sql'))
+      .sort();
+    expect(sqlFiles.length).toBeGreaterThan(0);
+    const offenders = sqlFiles.filter((file) =>
+      hasJoinAfterLateralView(fs.readFileSync(path.join(QUERIES_DIR, file), 'utf8'))
+    );
+    expect(offenders).toEqual([]);
+  });
 });
