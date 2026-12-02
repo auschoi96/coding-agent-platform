@@ -15,7 +15,8 @@
 # MAGIC   else made. With **account**, it takes the account ID when the workspace doesn't say it.
 # MAGIC - `reopen`: re-points an install that started and stopped partway to a fixed release, after a word.
 # MAGIC - `remove`: a dry run that lists what a removal would delete, then, with its word, the removal.
-# MAGIC - `approve` and `apply`: the fallbacks for cap-admin's Change sets page (**change**, **plan_run**).
+# MAGIC - `approve` and `apply`: the fallbacks for cap-admin's Change sets page (**change**, **plan_run**). With **verdict**, optional,
+# MAGIC   approve links the eval run you relied on (its `run_id` in `cap_evals.harbor_gate_results`) to the approval.
 # MAGIC - `approvals-table`: gives an install from before the approvals table its table and pin.
 # MAGIC - `repin`: moves the pin to a recreated approvals table.
 # MAGIC

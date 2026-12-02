@@ -53,8 +53,12 @@ function extractErrorFields(body: unknown, fallback: string): { error: string; n
   return { error: fallback, nextAction: null };
 }
 
+// The eval run an approval linked, as the server read it (the latest gate row of that run_id).
+type LinkedVerdict = { run_id: string; verdict: string | null; variant: string | null; gated_at: string | null };
+type ActionOut = { run?: number; verdict?: LinkedVerdict | null };
+
 // A POST to one of the change set's actions: its action in a header, so a cross-site form can't send it.
-async function post(id: string, action: 'plan' | 'approve' | 'apply', body: object): Promise<{ run?: number }> {
+async function post(id: string, action: 'plan' | 'approve' | 'apply', body: object): Promise<ActionOut> {
   const r = await fetch(`/api/cc/change-sets/${encodeURIComponent(id)}/${action}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-CC-Action': action },
@@ -65,7 +69,7 @@ async function post(id: string, action: 'plan' | 'approve' | 'apply', body: obje
     const parsed = extractErrorFields(out, `HTTP ${r.status}`);
     throw new ActionError(parsed.error, parsed.nextAction);
   }
-  return (out ?? {}) as { run?: number };
+  return (out ?? {}) as ActionOut;
 }
 
 function RunWatch({ id, run, onEnd }: { id: string; run: number; onEnd: (result: RunResult) => void }) {
@@ -252,6 +256,8 @@ export function ChangeSetPage() {
   const [problem, setProblem] = useState<{ error: string; nextAction: string | null } | null>(null);
   const [run, setRun] = useState<number | null>(null);
   const [runEndedWithIssue, setRunEndedWithIssue] = useState(false);
+  const [verdictId, setVerdictId] = useState('');
+  const [linked, setLinked] = useState<LinkedVerdict | null>(null);
   const reload = useCallback(() => setN((x) => x + 1), []);
 
   const planSummary = useMemo(
@@ -277,6 +283,7 @@ export function ChangeSetPage() {
     setProblem(null);
     try {
       const out = await post(id, action, body);
+      if (action === 'approve') setLinked(out.verdict ?? null);
       if (out.run) {
         setRunEndedWithIssue(false);
         setRun(out.run);
@@ -785,6 +792,28 @@ export function ChangeSetPage() {
                   )}
                 </div>
               ))}
+              {linked && (
+                <div className="text-xs text-muted-foreground break-words">
+                  Linked eval run <span className="font-mono">{linked.run_id}</span>: verdict{' '}
+                  {linked.verdict ?? 'none recorded'}, variant {linked.variant ?? 'as shipped'}
+                  {linked.gated_at ? `, gated ${linked.gated_at}` : ''}.
+                </div>
+              )}
+              <label className="block space-y-1">
+                <span className="text-xs font-medium">Eval run this approval relied on (optional)</span>
+                <input
+                  type="text"
+                  className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm font-mono"
+                  value={verdictId}
+                  onChange={(e) => setVerdictId(e.target.value)}
+                  placeholder="job-123456"
+                  disabled={busy}
+                />
+                <span className="block text-[11px] text-muted-foreground">
+                  The gate run&apos;s run_id, as the Evals page shows it. It&apos;s checked to exist and saved with your
+                  approval; leave it empty to approve without one.
+                </span>
+              </label>
               <div className="flex flex-wrap gap-2">
                 <Button
                   variant={can.apply === null && plan ? 'outline' : can.plan === null ? 'default' : 'outline'}
@@ -798,7 +827,14 @@ export function ChangeSetPage() {
                   variant={can.approve === null && plan?.envelopeSha ? 'default' : 'outline'}
                   disabled={busy || can.approve !== null || !plan?.envelopeSha}
                   title={can.approve ?? undefined}
-                  onClick={() => plan && void act('approve', { plan_run: String(plan.run), sha256: plan.envelopeSha })}
+                  onClick={() =>
+                    plan &&
+                    void act('approve', {
+                      plan_run: String(plan.run),
+                      sha256: plan.envelopeSha,
+                      ...(verdictId.trim() ? { verdict_id: verdictId.trim() } : {}),
+                    })
+                  }
                 >
                   Approve envelope {plan?.envelopeSha ? short(plan.envelopeSha) : ''}
                 </Button>

@@ -575,6 +575,11 @@ export function redactChangeFileContent(path: string, rawText: string): string {
   return out.join('\n');
 }
 const TABLE = 'cap_obs.change_approvals_v1';
+// The eval run an approval may link (change_approvals_v1.verdict_id): a harbor_gate_results run_id, checked to exist as the approver.
+// ops/bootstrap.py's VERDICT_ID and linked_verdict are the notebook's copy of this rule.
+const VERDICT_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
+const GATE_TABLE = 'cap_evals.harbor_gate_results';
+type LinkedVerdict = { run_id: string; verdict: string | null; variant: string | null; gated_at: string | null };
 const RECENT = 50; // the Job's runs read for each page: plan runs older than this many runs are planned again
 const ACTIVE = ['QUEUED', 'PENDING', 'RUNNING', 'BLOCKED', 'TERMINATING', 'WAITING'];
 
@@ -1522,15 +1527,55 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
       const body: Json = isObj(req.body) ? req.body : {};
       const planRun = text(body.plan_run);
       const sha = text(body.sha256);
+      const verdictId = text(body.verdict_id).trim();
       const malformed = bindingProblem({ run: Number(planRun), envelopeSha: sha }, planRun, sha);
       if (malformed) throw new Refused(malformed, 400, nextActionForReason(malformed));
+      if (verdictId && !VERDICT_ID.test(verdictId)) {
+        throw new Refused(
+          "the eval run isn't an eval run's id (letters, digits, '_', '.', ':' or '-', at most 128)",
+          400,
+          'Type the run_id of the gate run you relied on, as the Evals page shows it, or leave the field empty.'
+        );
+      }
       const d = await detail(req, id);
       startable(d, 'approve');
       const moved = bindingProblem(d.plan, planRun, sha);
       if (moved) throw new Refused(moved, 409, nextActionForReason(moved));
       const change = d.change;
       const prevCount = d.approvals.filter((a) => a.envelopeSha === sha).length;
+      let linked: LinkedVerdict | null = null;
       await asUser(req, async () => {
+        if (verdictId) {
+          // The latest gate row of that run (a repaired gate task appends a newer one), shown and never judged. Refused only when it
+          // can't be read or doesn't exist, by the error's kind: its text can quote the statement.
+          const gates = `${env.catalog}.${GATE_TABLE}`;
+          let found: (string | null)[][];
+          try {
+            found = await sql(
+              env.warehouse,
+              'SELECT verdict, variant, CAST(gated_at AS STRING) FROM IDENTIFIER(:gates) WHERE run_id = :run ' +
+                'QUALIFY row_number() OVER (PARTITION BY run_id ORDER BY gated_at DESC) = 1',
+              { gates, run: verdictId }
+            );
+          } catch (e) {
+            const kind = classifyDatabricksError(e);
+            throw new Refused(
+              `${gates} can't be read as you (${kind}), so the eval run ${verdictId} can't be checked`,
+              kind === 'permission_denied' ? 403 : 502,
+              'Leave the eval run empty to approve without it, or ask whoever manages the approvers group why its SELECT there is missing.'
+            );
+          }
+          const row = found[0];
+          if (!row) {
+            throw new Refused(
+              `no gate run in ${gates} has run_id ${verdictId}`,
+              400,
+              'Type a run_id the Evals page or the after-change card names, or leave the field empty.'
+            );
+          }
+          const cell = (v: string | null | undefined): string | null => (typeof v === 'string' ? v : null);
+          linked = { run_id: verdictId, verdict: cell(row[0]), variant: cell(row[1]), gated_at: cell(row[2]) };
+        }
         const params = {
           tbl: table,
           change_id: id,
@@ -1540,13 +1585,15 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
           tree_release: change.tree.release,
           tree_inputs: change.tree.inputs,
           sha,
+          verdict_id: verdictId,
           note: `plan run ${planRun}, approved in the command center`,
         };
         try {
           await sql(
             env.warehouse,
-            'INSERT INTO IDENTIFIER(:tbl) (change_id, env, base_release, base_inputs, tree_release, tree_inputs, envelope_sha256, note) ' +
-              'VALUES (:change_id, :env, :base_release, :base_inputs, :tree_release, :tree_inputs, :sha, :note)',
+            'INSERT INTO IDENTIFIER(:tbl) (change_id, env, base_release, base_inputs, tree_release, tree_inputs, envelope_sha256, ' +
+              'verdict_id, note) VALUES (:change_id, :env, :base_release, :base_inputs, :tree_release, :tree_inputs, :sha, ' +
+              "NULLIF(:verdict_id, ''), :note)",
             params
           );
         } catch (e) {
@@ -1576,7 +1623,7 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
           );
         }
       });
-      return { approved: id, plan_run: Number(planRun), sha256: sha };
+      return { approved: id, plan_run: Number(planRun), sha256: sha, verdict: linked };
     })
   );
 

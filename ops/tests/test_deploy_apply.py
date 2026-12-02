@@ -4,6 +4,7 @@ Terraform are faked; approvals.check is approvals.py's own (test_approvals.py), 
 import hashlib
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -884,6 +885,42 @@ def test_an_apply_writes_a_row_per_stage_with_the_counts_its_plans_showed(world)
     assert body["warehouse_id"] == "wh1" and ":ev" in body["statement"]
 
 
+def test_an_applys_rows_name_the_change_it_applied(world, capsys):
+    rc, _, client = world().run()
+    [body] = client.api_client.statements
+    assert rc == 0 and {x["name"]: x["value"] for x in body["parameters"]}["cid"] == ID
+    assert "plan_delete, url, change_id) SELECT" in body["statement"] and body["statement"].count(":url, :cid") == 5
+    [said] = steps(capsys.readouterr().out, "ci_run")
+    assert said["written"] is True and "change_id_dropped" not in said
+
+
+def test_rows_a_table_without_change_id_refused_are_written_once_more_without_it(world, capsys):
+    """An upgrade whose Terraform stage failed before it added the column: the statement naming change_id fails (FAILED, nothing
+    written), and the same rows go once more without it."""
+    w = world()
+    rc, _, client = w.run(api=lambda api: setattr(api, "statement_reply", [{"status": {"state": "FAILED"}}, {"status": {"state": "SUCCEEDED"}}]))
+    first, second = client.api_client.statements
+    assert rc == 0 and "change_id" in first["statement"] and "change_id" not in second["statement"] and ":cid" not in second["statement"]
+    assert "cid" not in {x["name"] for x in second["parameters"]} and ci_rows(SimpleNamespace(api_client=SimpleNamespace(statements=[second]))) == \
+        ci_rows(SimpleNamespace(api_client=SimpleNamespace(statements=[first])))
+    [said] = steps(capsys.readouterr().out, "ci_run")
+    assert said["ok"] is True and said["written"] is True and said["change_id_dropped"] is True and said["rows"] == 5
+
+
+@pytest.mark.parametrize("replies, says", [
+    ([{"status": {"state": "FAILED"}}, {"status": {"state": "FAILED"}}], "ended FAILED"),  # the retry failed too: once only
+    ([PermissionError("an SDK error, LEAKED-TEXT")], "PermissionError"),  # not a FAILED statement: a write may have landed, so no retry
+    ([{"status": {"state": "CANCELED"}}], "ended CANCELED"),  # nor a cancelled one (a timeout's cancel may come after the write)
+])
+def test_only_a_failed_statement_is_sent_again_and_only_once(world, capsys, replies, says):
+    w = world()
+    rc, _, client = w.run(api=lambda api: setattr(api, "statement_reply", list(replies)))  # the fake takes them in turn
+    out = capsys.readouterr().out
+    [said] = steps(out, "ci_run")
+    assert rc == 0 and len(client.api_client.statements) == len(replies) and said["written"] is False and says in said["warning"]
+    assert "LEAKED-TEXT" not in out
+
+
 def test_an_apply_stopped_inside_a_stage_leaves_that_stage_a_failure_and_none_after_it(world):
     w = world()
     runner = w.runner(core=[bundle_plan_json({**CORE, "resources.volumes.v": "delete"})])
@@ -949,6 +986,7 @@ def test_drift_check_plans_every_stage_and_records_its_counts_as_plan_rows(world
     [body] = client.api_client.statements
     p = {x["name"]: x["value"] for x in body["parameters"]}
     assert p["wf"] == "cap-deploy-plan" and p["ev"] == "workflow_dispatch"  # a run started by hand (ONE_TIME, or none)
+    assert "cid" not in p and "change_id" not in body["statement"]  # a drift check applies no change: change_id stays null
     done = steps(out, "done")[-1]
     assert done["ok"] is True and done["drift"] == ["core", "terraform"] and "drift:" in done["note"]
     # writes nothing else: no record, no inputs, no approval read, no deploy or apply

@@ -580,6 +580,28 @@ run "assistant_gateway_grant_skips_overlap_with_model_service_users" {
   }
 }
 
+run "approvers_read_the_gate_rows_an_approval_links" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/good-minimal.yaml"
+  }
+  assert {
+    condition     = length(databricks_grant.harbor_gate_results_approvers) == 1 && databricks_grant.harbor_gate_results_approvers[0].principal == local.approvers_group && databricks_grant.harbor_gate_results_approvers[0].privileges == toset(["SELECT"]) && !contains(keys(databricks_grant.harbor_gate_results_readers), local.approvers_group)
+    error_message = "The approvers group gets SELECT on harbor_gate_results (the approve's verdict check) from its own grant when it isn't an eval reader."
+  }
+}
+
+run "approvers_who_are_eval_readers_get_one_gate_grant" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/good-approvers-eval-reader.yaml"
+  }
+  assert {
+    condition     = length(databricks_grant.harbor_gate_results_approvers) == 0 && contains(keys(databricks_grant.harbor_gate_results_readers), local.approvers_group) && length(databricks_grant.approvers_evals) == 0
+    error_message = "When the approvers group is in eval_readers, its eval_readers grant gives it SELECT, and the approvers' own grant is skipped: two authoritative grants for one principal on one table would fight (#203)."
+  }
+}
+
 run "assistant_kill_switch_drops_execute_grant_alone" {
   command = plan
   variables {

@@ -152,6 +152,7 @@ class Workspace:
                                      "delta.logRetentionDuration": "interval 3650 days"}  # DESCRIBE DETAIL's, as Terraform makes it
         self.statements: list[tuple[str, dict]] = []  # every statement the notebook ran, with its parameters
         self.statement_states = ["SUCCEEDED"]  # the states execute_statement, then get_statement, answer in turn
+        self.gate_rows = [("job-77", "regression", "change:chg-7", "2026-12-01 10:00:00")]  # harbor_gate_results: run_id, verdict, variant, gated_at
         self.cancelled: list[str] = []
         self.statement_execution = SimpleNamespace(execute_statement=self.execute_statement, get_statement=self.get_statement,
                                                    cancel_execution=self.cancelled.append)
@@ -228,6 +229,10 @@ class Workspace:
             rows = [[str(sum(1 for r in self.approval_rows if r["change_id"] == params["change_id"] and r["sha"] == params["sha"]))]]
         elif statement.startswith("SELECT count(*) FROM IDENTIFIER(:tbl)"):
             rows = [[str(sum(1 for r in self.expiry_rows if r["secret_id"] == params["secret_id"]))]]
+        elif statement.startswith("SELECT verdict, variant, CAST(gated_at AS STRING) FROM IDENTIFIER(:gates)"):  # an approval's linked eval run
+            if "gates" in self.refused:
+                raise PermissionDenied("a response body, LEAKED-TEXT")
+            rows = [list(r[1:]) for r in self.gate_rows if r[0] == params["run"]][-1:]  # the fake's rows are each run's latest
         elif statement.startswith("INSERT INTO IDENTIFIER(:tbl) (change_id"):  # an approval (PR-2b-3b)
             self.approval_rows.append({k: v for k, v in params.items() if k != "tbl"})
         elif statement.startswith("INSERT INTO IDENTIFIER(:tbl)"):
@@ -3649,8 +3654,68 @@ def test_the_word_inserts_the_approval_as_you_and_reads_it_back(ws, kit):
     assert len(ws.run_now_params) == runs_before  # no second plan run
     [row] = ws.approval_rows
     assert row == {"change_id": CHG, "env": "prod", "base_release": BASE_REL, "base_inputs": BASE_IN, "tree_release": kit["anchor"],
-                   "tree_inputs": TREE_IN, "sha": step_["sha256"], "note": f"plan run {word.split()[-1]}, approved in the bootstrap notebook"}
-    assert out["approved"]["plan_run"] == int(word.split()[-1])
+                   "tree_inputs": TREE_IN, "sha": step_["sha256"], "verdict_id": "",
+                   "note": f"plan run {word.split()[-1]}, approved in the bootstrap notebook"}
+    assert out["approved"]["plan_run"] == int(word.split()[-1]) and out["approved"]["verdict"] is None
+    insert = next(st for st, _ in ws.statements if st.startswith("INSERT INTO IDENTIFIER(:tbl) (change_id"))
+    assert "NULLIF(:verdict_id, '')" in insert  # blank is NULL in the table, as before verdict_id was written
+    assert not [st for st, _ in ws.statements if "harbor_gate_results" in st or ":gates" in st]  # nothing linked: no gate read
+    assert "no eval run linked" in next(r["detail"] for r in out["rows"] if r["step"] == "approve" and r["result"] == "DONE")
+
+
+def test_an_approval_links_the_eval_run_it_relied_on_and_shows_what_that_run_said(ws, kit):
+    changed(ws, kit)
+    word = approve_word_of(approve_run(ws, kit)[0])
+    out, results = approve_run(ws, kit, confirm=word, verdict="job-77")
+    assert results["approve"] == "DONE", out["rows"]
+    [row] = ws.approval_rows
+    assert row["verdict_id"] == "job-77"
+    gate = next(p for st, p in ws.statements if st.startswith("SELECT verdict, variant"))
+    assert gate == {"gates": f"{CATALOG}.cap_evals.harbor_gate_results", "run": "job-77"}
+    read = next(st for st, _ in ws.statements if st.startswith("SELECT verdict, variant"))
+    assert "QUALIFY row_number() OVER (PARTITION BY run_id ORDER BY gated_at DESC) = 1" in read  # the latest row of a repaired gate
+    assert "WHERE run_id = :run " in read and "job-77" not in read  # bound as a parameter, never in the statement's text
+    assert out["approved"]["verdict"] == {"run_id": "job-77", "verdict": "regression", "variant": "change:chg-7",
+                                          "gated_at": "2026-12-01 10:00:00"}
+    done = next(r["detail"] for r in out["rows"] if r["step"] == "approve" and r["result"] == "DONE")
+    assert "linked eval run job-77: verdict regression, variant change:chg-7, gated 2026-12-01 10:00:00" in done  # shown, never judged
+
+
+@pytest.mark.parametrize("verdict, refused, says", [
+    ("job 77", None, "isn't an eval run's id"),
+    ("job-77'; DROP", None, "isn't an eval run's id"),
+    ("x" * 129, None, "isn't an eval run's id"),
+    ("job-404", None, f"no gate run in {CATALOG}.cap_evals.harbor_gate_results has run_id job-404"),
+    ("job-77", "gates", "can't be read as you (PermissionDenied)"),
+])
+def test_an_eval_run_that_isnt_one_or_cant_be_read_inserts_nothing(ws, kit, verdict, refused, says):
+    changed(ws, kit)
+    word = approve_word_of(approve_run(ws, kit)[0])
+    if refused:
+        ws.refused.add(refused)
+    out, results = approve_run(ws, kit, confirm=word, verdict=verdict)
+    assert results["stopped"] == "STOP" and says in out["rows"][-1]["detail"], out["rows"][-1]
+    assert ws.approval_rows == [] and "LEAKED-TEXT" not in json.dumps(out)
+    if "isn't an eval run's id" in says:  # refused by the regex before the gate table is read
+        assert not [st for st, _ in ws.statements if ":gates" in st]
+
+
+def test_a_non_approvers_eval_run_is_never_read(ws, kit):
+    """The approver check comes first: a person apply wouldn't count never gets the gate table read as them."""
+    changed(ws, kit)
+    word = not_a_member(ws, approve_word_of(approve_run(ws, kit)[0]))
+    out, results = approve_run(ws, kit, confirm=word, verdict="job-77")
+    assert results["stopped"] == "STOP" and "you aren't a direct member" in out["rows"][-1]["detail"], out["rows"][-1]
+    assert not [st for st, _ in ws.statements if ":gates" in st] and ws.approval_rows == []
+
+
+def test_a_gate_read_whose_statement_fails_is_refused_without_its_text(ws, kit):
+    changed(ws, kit)
+    word = approve_word_of(approve_run(ws, kit)[0])
+    ws.statement_states = ["FAILED"]
+    out, results = approve_run(ws, kit, confirm=word, verdict="job-77")
+    assert results["stopped"] == "STOP" and "can't be read as you (the statement didn't succeed)" in out["rows"][-1]["detail"]
+    assert "TABLE_OR_VIEW_NOT_FOUND" not in json.dumps(out) and ws.approval_rows == []
 
 
 def another_hash(ws, word):

@@ -1931,7 +1931,8 @@ def approvals_table(a, kit: Path, ci: str, client, host: str, bindir: Path, home
 # .github/actions/record-ci-run writes CI's (one Statement API INSERT with named parameters), as event workflow_dispatch so
 # latest_deploys.obo.sql shows the last of each. drift-check's rows are workflow cap-deploy-plan, which that query leaves out (they only
 # plan). The event is the run's trigger: schedule for the Job's schedule (PERIODIC), workflow_dispatch for any run a person or the command
-# center started. A plan, a dry run, a removal and approvals-table write none.
+# center started. A plan, a dry run, a removal and approvals-table write none. An apply's rows also name the change it applied (change_id,
+# Terraform's last column), which the command center joins with change_approvals_v1; CI's, a bootstrap's and a drift check's leave it null.
 CI_RUN_MODES = ("bootstrap", "apply", "drift-check")
 CI_RUNS_COLUMNS = "recorded_at, workflow, job, run_id, run_attempt, event, ref, commit_sha, conclusion, plan_add, plan_change, plan_delete, url"
 CI_RUNS_ROW = ("SELECT current_timestamp(), :wf, :job{n}, :run, 1, :ev, :ref, :sha, :con{n}, "
@@ -1939,12 +1940,14 @@ CI_RUNS_ROW = ("SELECT current_timestamp(), :wf, :job{n}, :run, 1, :ev, :ref, :s
 
 
 def record_ci_runs(client, mode: str, catalog: str | None, warehouse: str | None, release: str, commit: str, host: str, job_id: int | None,
-                   job_run: str | None, ran: list[dict], trigger: str | None = None) -> None:
+                   job_run: str | None, ran: list[dict], trigger: str | None = None, change_id: str | None = None) -> None:
     """The run's rows in cap_obs.ci_runs, in one statement, so the stages appear together or not at all. Never a stop: the run's own result
     stands, and a write that doesn't land is a step saying so. It says `ok: true` with `written: false`, never `ok: false`, because the
     notebook shows an `ok: false` step as FIX and ends an install's summary NEEDS YOU, and a feed row is nothing an admin can fix.
     A row holds the stage, its conclusion and its plan's counts, the Job run's id and URL, and the release and its commit: no error text,
-    token, host secret or run parameter. A bootstrap writes only once its Terraform stage has ended well, since that stage makes the table."""
+    token, host secret or run parameter. A bootstrap writes only once its Terraform stage has ended well, since that stage makes the table.
+    An apply's rows name its change_id. An upgrade whose Terraform stage failed before adding that column gets a statement that fails
+    (FAILED, so nothing was written): it's sent once more without the column, so the run that most needs its rows still has them."""
     if mode == "bootstrap" and not any(s["stage"] == "terraform" and s["conclusion"] == "success" for s in ran):
         say("ci_run", ok=True, written=False, reason="cap_obs.ci_runs is Terraform's table and its stage hasn't ended well: no rows")
         return
@@ -1960,14 +1963,25 @@ def record_ci_runs(client, mode: str, catalog: str | None, warehouse: str | None
             params.update({f"job{n}": stage["stage"], f"con{n}": stage["conclusion"]})
             params.update({f"{key}{n}": "" if stage.get(name) is None else str(stage[name])
                            for key, name in (("add", "add"), ("change", "change"), ("del", "delete"))})
-        statement = (f"INSERT INTO IDENTIFIER(:tbl) ({CI_RUNS_COLUMNS}) "
-                     + " UNION ALL ".join(CI_RUNS_ROW.format(n=n) for n in range(len(ran))))
-        approvals.sql(client, warehouse, statement, params)
+        def insert(linked: bool) -> None:
+            approvals.sql(client, warehouse, f"INSERT INTO IDENTIFIER(:tbl) ({CI_RUNS_COLUMNS}{', change_id' if linked else ''}) "
+                          + " UNION ALL ".join(CI_RUNS_ROW.format(n=n) + (", :cid" if linked else "") for n in range(len(ran))),
+                          {**params, "cid": change_id} if linked else params)
+
+        dropped = False
+        try:
+            insert(change_id is not None)
+        except RuntimeError as error:
+            if change_id is None or not str(error).endswith(" ended FAILED"):  # a timeout or a cancel may still land: never twice
+                raise
+            insert(False)
+            dropped = True
     except Exception as error:  # a statement's state (approvals.sql says no more), or an SDK error's class: its text can carry a body
         why = str(error) if isinstance(error, RuntimeError) else type(error).__name__
         say("ci_run", ok=True, written=False, warning=f"the ci_runs rows weren't written ({why}): the run's result stands")
         return
-    say("ci_run", ok=True, written=True, rows=len(ran), stages=[s["stage"] for s in ran])
+    say("ci_run", ok=True, written=True, rows=len(ran), stages=[s["stage"] for s in ran],
+        **({"change_id_dropped": True, "reason": "the first statement, with change_id, failed: written without it"} if dropped else {}))
 
 
 def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=download, tools: dict | None = None,
@@ -2243,5 +2257,6 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
                 ran.extend({"stage": s, "conclusion": "failure"} for s in missed)
                 say("not_reached", stages=missed, reason=f"not reached: {first} failed")
         if ran and a.mode in CI_RUN_MODES and not a.dry_run:  # a stage started, so the values are read: their catalog and warehouse
-            record_ci_runs(client, a.mode, catalog, warehouse, a.release, commit, host, job_id, a.job_run, ran, getattr(a, "run_trigger", None))
+            record_ci_runs(client, a.mode, catalog, warehouse, a.release, commit, host, job_id, a.job_run, ran, getattr(a, "run_trigger", None),
+                           a.change_id)  # only apply takes one: a bootstrap and a drift check refuse --change-id
         shutil.rmtree(work, ignore_errors=True)
