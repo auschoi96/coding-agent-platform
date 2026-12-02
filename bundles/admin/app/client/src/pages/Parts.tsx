@@ -247,9 +247,8 @@ function GuidedMcpDrawer({
 export function PartsPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const tabParam = searchParams.get('tab');
-  const initialTab: PartTabId =
+  const activeTab: PartTabId =
     tabParam === 'mcp' || tabParam === 'skills' || tabParam === 'harnesses' ? tabParam : 'models';
-  const [activeTab, setActiveTab] = useState<PartTabId>(initialTab);
 
   const partsRes = useJson<PartsOverviewResponse>('/api/cc/parts');
   const coverageRes = useJson<PartsCoverageResponse>('/api/cc/parts/coverage');
@@ -283,7 +282,6 @@ export function PartsPage() {
   }, [modelRows]);
 
   const switchTab = (next: PartTabId) => {
-    setActiveTab(next);
     const nextParams = new URLSearchParams(searchParams);
     if (next === 'models') nextParams.delete('tab');
     else nextParams.set('tab', next);
