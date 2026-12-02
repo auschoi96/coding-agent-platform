@@ -18,7 +18,22 @@ SELECT
   token_details.cache_read_input_tokens AS cache_read_input_tokens,
   token_details.cache_creation_input_tokens AS cache_creation_input_tokens,
   session_metadata.coding_agent AS coding_agent,
-  session_metadata.agent_version AS agent_version,
+  -- Native session_metadata.agent_version always takes precedence (trimmed; whitespace-only falls back).
+  -- Fallback parses only strict semver tokens matching session_metadata.coding_agent.
+  -- Never infers from databricks-sdk-go/aitools, untagged (coding_agent IS NULL) calls,
+  -- ucode/ wrapper version, placeholders (managed/unknown), or cross-request backfill;
+  -- does not touch gap 22 sandbox static UAs (harbor_trials.harness_version remains eval truth).
+  COALESCE(
+    NULLIF(TRIM(session_metadata.agent_version), ''),
+    NULLIF(CASE
+      WHEN lower(trim(session_metadata.coding_agent)) = 'claude-code'
+        THEN regexp_extract(user_agent, '(?:^|\\s)(?i:claude|claude-code|claude-cli)/([0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]*[0-9A-Za-z])?(?:\\+[0-9A-Za-z.-]*[0-9A-Za-z])?)(?:\\s|$)', 1)
+      WHEN lower(trim(session_metadata.coding_agent)) = 'codex'
+        THEN regexp_extract(user_agent, '(?:^|\\s)(?i:codex|codex_exec)/([0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]*[0-9A-Za-z])?(?:\\+[0-9A-Za-z.-]*[0-9A-Za-z])?)(?:\\s|$)', 1)
+      WHEN lower(trim(session_metadata.coding_agent)) = 'antigravity'
+        THEN regexp_extract(user_agent, '(?:^|\\s)(?i:antigravity)/([0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]*[0-9A-Za-z])?(?:\\+[0-9A-Za-z.-]*[0-9A-Za-z])?)(?:\\s|$)', 1)
+    END, '')
+  ) AS agent_version,
   session_metadata.client_session_id AS client_session_id,
   mcp_metadata.tool_name AS mcp_tool_name,
   mcp_metadata.json_rpc_method AS mcp_method,
