@@ -21,6 +21,7 @@ import {
   FlaskConical,
   Play,
 } from 'lucide-react';
+import { EvalLaunchOffPointer } from '@/components/EvalLaunchOffPointer';
 import { ExternalLink, Failed, Loading } from '@/components/ui';
 import type { CostPreviewResponse } from '../../../shared/benchmark-types';
 import { CODEX_MCP_SANDBOX_WARNING, UPGRADE_NOT_FINISHED_NOTE } from '../../../shared/parts-types';
@@ -542,6 +543,7 @@ export function MeasureCandidateModal({
             {guardrailRefusal && (
               <div className="space-y-2.5" data-testid="measure-guardrail-fallback">
                 <Failed error={guardrailRefusal} />
+                {!allowEvalLaunch && <EvalLaunchOffPointer onBeforeOpenAssistant={() => onOpenChange(false)} />}
                 <div className="rounded-md border border-border bg-muted/35 p-3 space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="font-medium text-foreground">1-click CLI fallback &amp; Workspace Job link</span>

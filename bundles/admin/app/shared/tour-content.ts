@@ -317,6 +317,7 @@ export interface StartChangeSetCopy {
     buttonLabel: string;
     prefillPrompt: string;
     unavailableSummary: string;
+    manualLine: string;
   };
   outsideRows: readonly StartChangeSetOutsideRow[];
 }
@@ -593,12 +594,14 @@ export const PAGE_PLAIN_COPY: PagePlainCopyMap = {
       assistantRow: {
         title: 'Anything else, or not sure',
         availableSummary:
-          'Change rate limits, model prices, eval suites, smart defaults, or ask if you are unsure where a setting lives. The Assistant builds a preview card and changes nothing until you confirm it. Next: click Ask the assistant to help me draft it, review the preview card, and confirm to draft the change set.',
+          'Turn eval launches from the app on or off, change rate limits, model prices, eval suites, smart defaults, or ask if you are unsure where a setting lives. The Assistant builds a preview card and changes nothing until you confirm it. Next: click Ask the assistant to help me draft it, review the preview card, and confirm to draft the change set.',
         buttonLabel: 'Ask the assistant to help me draft it',
         prefillPrompt:
-          'Help me draft a change set for a kit setting (for example: rate limits, model prices, eval suites, or smart defaults). Ask me what I want to change first, show a preview card, and do not draft anything until I confirm.',
+          'Help me draft a change set for a kit setting (for example: turn eval launches from the app on or off, rate limits, model prices, eval suites, or smart defaults). Ask me what I want to change first, show a preview card, and do not draft anything until I confirm.',
         unavailableSummary:
-          "The assistant isn't available to you here. Use the `kit-admin` skill in your coding agent for rate limits, model prices, eval suites, or smart defaults (see `docs/admin-playbook.md`). Next: draft the change with `kit-admin`, then return to Change sets to click Plan.",
+          "The assistant isn't available to you here, so draft it by hand: turning eval launches from the app on or off, rate limits, model prices, eval suites, or smart defaults. Next: draft the change by hand (below), then return to Change sets to click Plan.",
+        manualLine:
+          'By hand: use the `kit-admin` skill in your coding agent, or run the `cap-draft-change` Job (for a `kit.yaml` setting, `action` = `edit_inputs`; see `docs/admin-playbook.md`).',
       },
       outsideRows: [
         {
@@ -859,6 +862,18 @@ export const HELP_MENU_UI_COPY = {
   glossaryDialogSubtitle: 'Quick definitions of terms used across the Command Center and setup guides.',
   glossaryWherePrefix: 'Where you meet it:',
   glossaryCloseButton: 'Close glossary',
+} as const;
+
+/** Shown wherever in-app eval launch is off (Harnesses & policy, Measure it first). The manual way always shows. */
+export const EVAL_LAUNCH_OFF_COPY = {
+  lead: 'To turn it on, draft a change set that sets `bundles.admin.allow_eval_launch` to "true". Two ways:',
+  assistantLabel: 'Ask the assistant to draft it',
+  assistantPrompt:
+    'Draft a change set that sets bundles.admin.allow_eval_launch to "true" in kit.yaml. Change nothing else.',
+  manual:
+    'By hand: run the `kit-admin` skill in your coding agent, or run the `cap-draft-change` Job with `action` = `edit_inputs` (see `docs/admin-playbook.md`).',
+  after:
+    "Either way, it's a normal change set: Plan, Approve, Apply. The launch caps ($25 a launch, $30 a day by default) stay in force.",
 } as const;
 
 export type GettingStartedItemId =

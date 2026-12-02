@@ -38,6 +38,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import { AddModelServiceForm } from '@/components/AddModelServiceForm';
+import { EvalLaunchOffPointer } from '@/components/EvalLaunchOffPointer';
 import { MeasureCandidateModal, type MeasureCandidateTarget } from '@/components/MeasureCandidateModal';
 import { QuickEditDraftDialog, type QuickEditInitialState } from '@/components/QuickEditDraftDialog';
 import { RollbackPartDialog, type RollbackTarget } from '@/components/RollbackPartDialog';
@@ -1370,6 +1371,7 @@ export function PartsPage() {
                   <Badge variant={allowEvalLaunch ? 'secondary' : 'outline'}>
                     {allowEvalLaunch ? 'Enabled' : 'Disabled (allow_eval_launch=false)'}
                   </Badge>
+                  {parts && !allowEvalLaunch && <EvalLaunchOffPointer />}
                 </div>
               </div>
             </Panel>

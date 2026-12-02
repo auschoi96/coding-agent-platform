@@ -562,6 +562,8 @@ describe('ChangeSetsPage SWR caching', () => {
     const assistantBtn = findByTestId(dialog!, 'start-change-set-assistant-btn');
     expect(assistantBtn).not.toBeNull();
     expect(assistantBtn?.textContent).toContain('Ask the assistant to help me draft it');
+    // The manual way stays visible beside the assistant, never replaced by it.
+    expect(findByTestId(dialog!, 'start-change-set-assistant-manual')?.textContent).toContain('kit-admin');
     clickNode(assistantBtn);
     expect(dispatched).toHaveLength(1);
     expect(dispatched[0]).toContain('rate limits');
@@ -608,8 +610,9 @@ describe('ChangeSetsPage SWR caching', () => {
     expect(viewerDialog).not.toBeNull();
     expect(findByTestId(viewerDialog!, 'start-change-set-assistant-btn')).toBeNull();
     expect(findByTestId(viewerDialog!, 'start-change-set-row-assistant')?.textContent).toContain(
-      "The assistant isn't available to you here."
+      "The assistant isn't available to you here"
     );
+    expect(findByTestId(viewerDialog!, 'start-change-set-assistant-manual')?.textContent).toContain('cap-draft-change');
     expect(findByTestId(viewerDialog!, 'start-change-set-permission-callout')?.textContent).toContain(
       'approvers group'
     );

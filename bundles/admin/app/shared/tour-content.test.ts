@@ -327,7 +327,14 @@ describe('shared/tour-content — plain-language prose lint (zero internal jargo
     expect(start.dialogTitle).toBe('What do you want to change?');
     expect(start.rows).toHaveLength(6);
     expect(start.outsideRows).toHaveLength(2);
-    expect(start.assistantRow.unavailableSummary).toContain("The assistant isn't available to you here.");
+    expect(start.assistantRow.unavailableSummary).toContain("The assistant isn't available to you here");
+    expect(start.assistantRow.availableSummary).toContain('Turn eval launches from the app on or off');
+    expect(start.assistantRow.unavailableSummary).toContain('turning eval launches from the app on or off');
+    expect(start.assistantRow.prefillPrompt).toContain('turn eval launches from the app on or off');
+    expect(start.assistantRow.manualLine).toContain('`kit-admin`');
+    expect(start.assistantRow.manualLine).toContain('`cap-draft-change`');
+    expect(start.assistantRow.manualLine).toContain('`edit_inputs`');
+    expect(start.assistantRow.manualLine).toContain('docs/admin-playbook.md');
     expect(start.outsideRows[0].summary).toContain('`cap-bootstrap-<release>`');
     expect(start.outsideRows[0].summary).toContain('click Run all');
     expect(start.outsideRows[0].linkLabel).toBe('Check installed release');

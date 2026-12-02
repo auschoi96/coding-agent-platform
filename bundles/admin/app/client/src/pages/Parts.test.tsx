@@ -186,6 +186,10 @@ function findElements(root: DomLike, pred: (el: DomLike) => boolean): DomLike[] 
   return out;
 }
 
+function byTestId(root: DomLike, id: string): DomLike | null {
+  return findElements(root, (el) => el.getAttribute?.('data-testid') === id)[0] ?? null;
+}
+
 function findButton(root: DomLike, textSubstring: string): DomLike {
   const hit = findElements(
     root,
@@ -524,7 +528,33 @@ describe('PartsPage (/parts) — fresh install, drift badge, zero-token form, Me
     expect(dom.container.textContent).toContain('0.166.0');
     expect(dom.container.textContent).toContain('standard (default)');
     expect(dom.container.textContent).toContain('Disabled (allow_eval_launch=false)');
+    // N: where it's off, the page says how to turn it on, and the manual way shows even without the assistant.
+    const pointer = byTestId(dom.container, 'eval-launch-off-pointer');
+    expect(pointer?.textContent).toContain('bundles.admin.allow_eval_launch');
+    expect(pointer?.textContent).toContain('cap-draft-change');
+    expect(byTestId(dom.container, 'eval-launch-off-ask-assistant')).toBeNull();
 
+    mounted.unmount();
+  });
+
+  it('shows no turn-it-on pointer on Harnesses & policy when in-app eval launch is on', () => {
+    const overview = makeFreshInstallOverview();
+    jsonFixtures.set('/api/cc/parts', {
+      loading: false,
+      error: null,
+      data: { ...overview, harnesses: { ...overview.harnesses, allowEvalLaunch: true } },
+    });
+    jsonFixtures.set('/api/cc/parts/coverage', { loading: false, error: null, data: EMPTY_COVERAGE });
+    const mounted = mountReact(
+      <MemoryRouter initialEntries={['/parts']}>
+        <PartsPage />
+      </MemoryRouter>,
+      dom.container
+    );
+    clickEl(findButton(dom.container, 'Harnesses & policy'));
+    expect(dom.container.textContent).toContain('In-app eval launch:');
+    expect(dom.container.textContent).toContain('Enabled');
+    expect(byTestId(dom.container, 'eval-launch-off-pointer')).toBeNull();
     mounted.unmount();
   });
 
@@ -592,6 +622,8 @@ describe('PartsPage (/parts) — fresh install, drift badge, zero-token form, Me
     // Since allowEvalLaunch is false on fresh install, guardrail refusal + 1-click CLI fallback is shown AND Propose button is disabled (T7!):
     expect(dom.container.textContent).toContain('allow_eval_launch is "false"');
     expect(dom.container.textContent).toContain('databricks jobs run-now --json');
+    const fallback = byTestId(dom.container, 'measure-guardrail-fallback');
+    expect(fallback && byTestId(fallback, 'eval-launch-off-pointer')).not.toBeNull();
     const proposeBtn = findButton(dom.container, 'Propose 2-arm evaluation');
     const proposeProps = Object.entries(proposeBtn).find(([k]) => k.startsWith('__reactProps$'))?.[1] as
       | { disabled?: boolean }

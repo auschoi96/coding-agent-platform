@@ -120,6 +120,12 @@ export function StartChangeSetDialog({
                   </Button>
                 </div>
               )}
+              <p
+                data-testid="start-change-set-assistant-manual"
+                className="text-xs leading-relaxed text-muted-foreground"
+              >
+                <PlainInlineCode text={copy.assistantRow.manualLine} />
+              </p>
             </div>
           </section>
 
