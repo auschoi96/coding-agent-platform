@@ -4,6 +4,8 @@ import { MemoryRouter } from 'react-router';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const queryState = new Map<string, Record<string, unknown>>();
+const autoStartCalls = new Map<string, Array<boolean | undefined>>();
+const retainedSnapshots = new Map<string, Record<string, unknown>>();
 let mockBundles: Array<{ bundle: string; deployed: boolean; ids: Record<string, string> }> = [
   { bundle: 'cap-telemetry', deployed: true, ids: { 'genie_spaces.value_what_improved': 'space-123' } },
 ];
@@ -68,15 +70,18 @@ vi.mock('@/lib/kit', () => ({
 
 vi.mock('@/lib/swr-query', () => ({
   useSwrAnalyticsQuery: (queryKey: string, _params?: unknown, options?: { autoStart?: boolean }) => {
+    autoStartCalls.set(queryKey, [...(autoStartCalls.get(queryKey) ?? []), options?.autoStart]);
     if (options?.autoStart === false) {
-      return {
-        data: null,
-        loading: false,
-        warming: false,
-        refreshing: false,
-        asOf: null,
-        error: null,
-      };
+      return (
+        retainedSnapshots.get(queryKey) ?? {
+          data: null,
+          loading: false,
+          warming: false,
+          refreshing: false,
+          asOf: null,
+          error: null,
+        }
+      );
     }
     return (
       queryState.get(queryKey) ?? {
@@ -101,6 +106,8 @@ function ok<T>(data: T[]) {
 describe('ValuePage', () => {
   beforeEach(() => {
     queryState.clear();
+    autoStartCalls.clear();
+    retainedSnapshots.clear();
     mockBundles = [
       { bundle: 'cap-telemetry', deployed: true, ids: { 'genie_spaces.value_what_improved': 'space-123' } },
     ];
@@ -793,5 +800,71 @@ describe('ValuePage', () => {
     expect(html).toContain('s&lt;U+200B&gt;');
     expect(html).toContain('sc&lt;U+200B&gt;');
     expect(html).toContain('u&lt;U+200B&gt;');
+  });
+
+  it('passes exact autoStart flags for linked vs unlinked change-effects queries based on ci_runs_change_id presence', () => {
+    // Absent: value_change_effects must not start ([false]); value_change_effects_unlinked must start ([true]).
+    queryState.set('value_table_presence', ok([{ table_name: 'session_review' }]));
+    renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+    expect(autoStartCalls.get('value_change_effects')).toEqual([false]);
+    expect(autoStartCalls.get('value_change_effects_unlinked')).toEqual([true]);
+
+    // Present: value_change_effects starts ([true]); value_change_effects_unlinked does not ([false]).
+    autoStartCalls.clear();
+    queryState.set('value_table_presence', ok([{ table_name: 'ci_runs_change_id' }]));
+    renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+    expect(autoStartCalls.get('value_change_effects')).toEqual([true]);
+    expect(autoStartCalls.get('value_change_effects_unlinked')).toEqual([false]);
+
+    // Presence still loading: neither query starts.
+    autoStartCalls.clear();
+    queryState.set('value_table_presence', {
+      data: null,
+      loading: true,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: null,
+    });
+    renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+    expect(autoStartCalls.get('value_change_effects')).toEqual([false]);
+    expect(autoStartCalls.get('value_change_effects_unlinked')).toEqual([false]);
+  });
+
+  it('hides retained errored snapshots when autoStart is false and optional tables are absent (M13-M15)', () => {
+    queryState.set('value_table_presence', ok([{ table_name: 'ci_runs_change_id' }]));
+    const retainedError = {
+      data: null,
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: 'Query execution failed',
+    };
+
+    for (const key of ['session_failure_clusters', 'custom_metrics', 'value_session_outcomes', 'value_work_types']) {
+      retainedSnapshots.clear();
+      retainedSnapshots.set(key, retainedError);
+      const html = renderToStaticMarkup(
+        <MemoryRouter>
+          <ValuePage />
+        </MemoryRouter>
+      );
+      expect(html, `retained error for ${key} must not render when optional table is absent`).not.toContain(
+        'Query execution failed'
+      );
+    }
   });
 });

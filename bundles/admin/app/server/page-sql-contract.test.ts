@@ -901,6 +901,8 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       expect([...columns].sort()).toEqual(dtsCols);
     }
 
+    const collapseWs = (s: string) => s.replace(/\s+/g, ' ').trim();
+
     // N02: pin all 4 cap_evals table names and the ci_runs.change_id column check in value_table_presence.obo.sql.
     const presenceSql = stripSqlComments(
       fs.readFileSync(path.join(QUERIES_DIR, 'value_table_presence.obo.sql'), 'utf8')
@@ -914,8 +916,10 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     ]) {
       expect(presenceSql).toContain(`'${expectedName}'`);
     }
-
-    const collapseWs = (s: string) => s.replace(/\s+/g, ' ').trim();
+    // P01, P02: pin the exact second UNION ALL branch checking cap_obs.ci_runs.change_id in information_schema.columns.
+    expect(collapseWs(presenceSql)).toContain(
+      "UNION ALL SELECT 'ci_runs_change_id' AS table_name FROM IDENTIFIER(:catalog || '.information_schema.columns') WHERE table_schema = 'cap_obs' AND table_name = 'ci_runs' AND column_name = 'change_id'"
+    );
 
     const changeEffectsSql = stripSqlComments(
       fs.readFileSync(path.join(QUERIES_DIR, 'value_change_effects.obo.sql'), 'utf8')
@@ -923,6 +927,7 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     const { ctes: ceCtes } = parseTopLevelCtes(changeEffectsSql, schemas);
     const deploysCte = ceCtes.get('deploys')?.bodyRaw ?? '';
     expect(deploysCte).toMatch(/\bmax\s*\(\s*change_id\s*\)\s+AS\s+ci_change_id\b/i);
+    expect(deploysCte).toContain("array_join(array_sort(collect_set(job)), ', ') AS target");
     expect(deploysCte).toMatch(/\bworkflow\s*<>\s*'cap-deploy-plan'/i);
     expect(deploysCte).toMatch(/\bevent\s*<>\s*'pull_request'/i);
     expect(deploysCte).toMatch(/\brecorded_at\s*>=\s*current_timestamp\(\)\s*-\s*INTERVAL\s+90\s+DAYS\b/i);
@@ -956,10 +961,18 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     const { ctes: unlinkedCtes } = parseTopLevelCtes(unlinkedSql, schemas);
     const unlinkedDeploys = unlinkedCtes.get('deploys')?.bodyRaw ?? '';
     expect(unlinkedDeploys).toMatch(/\bCAST\s*\(\s*NULL\s+AS\s+STRING\s*\)\s+AS\s+ci_change_id\b/i);
+    expect(unlinkedDeploys).toContain("array_join(array_sort(collect_set(job)), ', ') AS target");
     expect(unlinkedDeploys).toMatch(/\bevent\s*<>\s*'pull_request'/i);
     expect(unlinkedDeploys).toMatch(/\bHAVING\s+count_if\s*\(\s*conclusion\s*<>\s*'success'\s*\)\s*=\s*0\b/i);
     expect(unlinkedDeploys).not.toMatch(/\bmax\s*\(\s*change_id\s*\)/i);
+    expect(unlinkedDeploys).not.toMatch(/\bchange_id\b/i);
     expect(unlinkedCtes.get('human_sessions')?.bodyRaw ?? '').toMatch(/\brequester_type\s*=\s*'USER'/i);
+    // P16: validate unlinked SQL against a schema copy where cap_obs.ci_runs has no change_id column.
+    const schemasWithoutChangeId = new Map(schemas);
+    const ciRunsWithoutChangeId = new Set(schemas.get('cap_obs.ci_runs'));
+    ciRunsWithoutChangeId.delete('change_id');
+    schemasWithoutChangeId.set('cap_obs.ci_runs', ciRunsWithoutChangeId);
+    expect(validatePageSqlAgainstTerraform(unlinkedSql, schemasWithoutChangeId)).toEqual([]);
 
     const outcomesSql = stripSqlComments(
       fs.readFileSync(path.join(QUERIES_DIR, 'value_session_outcomes.obo.sql'), 'utf8')
@@ -981,6 +994,9 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     expect(adoptionCtes.get('human_unpriced')?.bodyRaw ?? '').toMatch(/\bc\.usage_date\s*<\s*current_date\(\)/i);
     expect(adoptionCtes.get('human_unpriced')?.bodyRaw ?? '').toMatch(
       /\bcount_if\s*\(\s*c\.list_cost\s+IS\s+NULL\s*\)\s+AS\s+unpriced_cost_rows_7d\b/i
+    );
+    expect(adoptionCtes.get('summary_7d')?.bodyRaw ?? '').toMatch(
+      /\bcoalesce\s*\(\s*max\s*\(\s*u\.unpriced_cost_rows_7d\s*\)\s*,\s*0\s*\)\s+AS\s+unpriced_cost_rows_7d\b/i
     );
     expect(adoptionSql).toMatch(/\bevent_date\s*<\s*current_date\(\)/i);
     expect(adoptionSql).toMatch(/\bc\.list_cost\s+IS\s+NOT\s+NULL\b/i);
