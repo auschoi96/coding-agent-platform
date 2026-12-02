@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import subprocess
@@ -9,7 +10,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from conftest import HARBOR_DIR
+from conftest import HARBOR_DIR, REPO
 
 if str(HARBOR_DIR) not in sys.path:
     sys.path.insert(0, str(HARBOR_DIR))
@@ -337,3 +338,56 @@ def test_gate_ignores_metric_keys_in_rewards():
     ]
     assert gate.per_task(rows_plain, set()) == gate.per_task(rows_with_metrics, set())
     assert gate.canary_passes([{"run_id": "r1", "task_name": "task_b", "suite": "s.yaml", "reward": 0.0, "rewards": {"metric.m1": 1.0}}], None) == {}
+
+
+def _extract_inline_py(verify_sh: Path) -> str:
+    text = verify_sh.read_text(encoding="utf-8")
+    m = re.search(r"python3 -I - [^\n]*<<'PY'\n(.*?)\nPY", text, re.DOTALL)
+    assert m, f"could not locate inline python block in {verify_sh}"
+    return m.group(1)
+
+
+@pytest.mark.parametrize("template_name", ["from-pr", "from-session"])
+def test_verify_pass_rule_three_arg_contract_on_from_pr_and_from_session(tmp_path, template_name):
+    """Both from-pr and from-session inline Python verifiers accept the 3-arg contract used by test_from_pr_verifier."""
+    code = _extract_inline_py(HARBOR_DIR / "task-template" / template_name / "tests" / "verify.sh")
+    expected_p = tmp_path / f"{template_name}-expected.json"
+    expected_p.write_text('{"tests": ["t1"]}', encoding="utf-8")
+
+    # Malformed results -> reward=0, integrity=1 (matches test_from_pr_verifier.py:250-256)
+    bad_results_p = tmp_path / f"{template_name}-bad-results.json"
+    bad_reward_p = tmp_path / f"{template_name}-bad-reward.json"
+    bad_results_p.write_text("not json", encoding="utf-8")
+    subprocess.run(
+        [sys.executable, "-I", "-c", code, str(bad_results_p), str(expected_p), str(bad_reward_p)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert json.loads(bad_reward_p.read_text(encoding="utf-8")) == {"reward": 0, "integrity": 1}
+
+    # Passing results -> reward=1, integrity=1
+    ok_results_p = tmp_path / f"{template_name}-ok-results.json"
+    ok_reward_p = tmp_path / f"{template_name}-ok-reward.json"
+    ok_results_p.write_text('{"outcomes": {"t1": "passed"}, "foreign": []}', encoding="utf-8")
+    subprocess.run(
+        [sys.executable, "-I", "-c", code, str(ok_results_p), str(expected_p), str(ok_reward_p)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert json.loads(ok_reward_p.read_text(encoding="utf-8")) == {"reward": 1, "integrity": 1}
+
+
+FROM_PR_VERIFY_SHA256 = "bd0457417c7c57f14cc893445af49b711901cbe6961ed1f4b53aa80ff0ca0952"
+
+
+def test_shipped_task_verify_sh_checksum_guard():
+    """from-pr/tests/verify.sh and every shipped evals/kit-tests/tasks/*/*/tests/verify.sh stay byte-identical to 11f47465."""
+    from_pr_verify = HARBOR_DIR / "task-template" / "from-pr" / "tests" / "verify.sh"
+    assert hashlib.sha256(from_pr_verify.read_bytes()).hexdigest() == FROM_PR_VERIFY_SHA256
+    shipped = sorted((REPO / "evals" / "kit-tests" / "tasks").glob("*/*/tests/verify.sh"))
+    assert len(shipped) >= 49, f"expected >= 49 shipped verify.sh files, found {len(shipped)}"
+    for path in shipped:
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        assert digest == FROM_PR_VERIFY_SHA256, f"{path} checksum {digest} != {FROM_PR_VERIFY_SHA256}"

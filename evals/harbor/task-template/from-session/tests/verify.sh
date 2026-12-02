@@ -118,7 +118,8 @@ def _plain(val, max_len=200):
     return bool(cleaned) and len(cleaned) <= max_len
 
 
-results_path, expected_path, reward_path, metrics_path = sys.argv[1:5]
+results_path, expected_path, reward_path = sys.argv[1:4]
+metrics_path = sys.argv[4] if len(sys.argv) > 4 else ""
 try:
     with open(results_path) as f:
         results = json.load(f)
@@ -149,7 +150,7 @@ else:
         for t in (missing + [t for t in failed if t not in missing])[:20]:
             print(f"  {outcomes.get(t, 'missing')}: {t}")
         reward = int(not missing and not failed)
-        if os.path.exists(metrics_path) or os.path.islink(metrics_path):
+        if metrics_path and (os.path.exists(metrics_path) or os.path.islink(metrics_path)):
             expected_set = set(expected)
             err = None
             doc = None
