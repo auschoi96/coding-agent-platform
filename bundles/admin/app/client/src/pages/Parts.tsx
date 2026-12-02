@@ -686,7 +686,7 @@ export function PartsPage() {
                 </div>
               </div>
             ) : (
-              <Table>
+              <Table data-testid="mcp-services-table">
                 <TableHeader>
                   <TableRow className="bg-muted/35 hover:bg-muted/35">
                     <TableHead className="pl-4">MCP service</TableHead>
@@ -694,7 +694,12 @@ export function PartsPage() {
                     <TableHead>Who can use ({CONFIG_ACCESS_SOURCE_LABEL})</TableHead>
                     <TableHead>Connection &amp; tool selectors</TableHead>
                     <TableHead>30d benchmark coverage</TableHead>
-                    <TableHead className="pr-4 text-right">Actions</TableHead>
+                    <TableHead
+                      data-testid="mcp-actions-header"
+                      className="sticky right-0 z-10 bg-muted/95 backdrop-blur-xs pr-4 text-right whitespace-nowrap shadow-[-6px_0_8px_-6px_rgba(0,0,0,0.12)]"
+                    >
+                      Actions
+                    </TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -709,12 +714,12 @@ export function PartsPage() {
                     const cfgUsers = parts!.mcp.whoCanUse?.modelServiceUsers ?? [];
                     return (
                       <TableRow key={mcp.fqn} className="align-top">
-                        <TableCell className="pl-4 space-y-1">
+                        <TableCell className="pl-4 space-y-1 max-w-[175px] whitespace-normal break-words">
                           <div className="font-mono text-xs font-semibold">{mcp.fqn}</div>
                           {mcp.owner && <div className="text-xs text-muted-foreground">owner {mcp.owner}</div>}
                           {mcp.mdmNote && <div className="text-[11px] text-warning-foreground">{mcp.mdmNote}</div>}
                         </TableCell>
-                        <TableCell>
+                        <TableCell className="max-w-[95px] whitespace-normal">
                           <Badge
                             variant={
                               mcp.status === 'live'
@@ -733,7 +738,7 @@ export function PartsPage() {
                                   : 'Unlisted'}
                           </Badge>
                         </TableCell>
-                        <TableCell className="text-xs space-y-0.5">
+                        <TableCell className="text-xs space-y-0.5 max-w-[170px] whitespace-normal break-words">
                           <div className="font-mono">{cfgUsers.length > 0 ? cfgUsers.map(who).join(', ') : '—'}</div>
                           {matchingPolicies.map((pol) => (
                             <div key={pol.name} className="text-[11px] text-muted-foreground">
@@ -742,7 +747,7 @@ export function PartsPage() {
                           ))}
                           <div className="text-[10.5px] text-muted-foreground">{CONFIG_ACCESS_SOURCE_LABEL}</div>
                         </TableCell>
-                        <TableCell className="text-xs space-y-0.5">
+                        <TableCell className="text-xs space-y-0.5 max-w-[175px] whitespace-normal break-words">
                           <div>{mcp.sourceConnection ? `connection: ${mcp.sourceConnection}` : 'managed service'}</div>
                           {mcp.includeToolSelectors.length > 0 && (
                             <div className="font-mono text-[11px] text-muted-foreground">
@@ -750,7 +755,7 @@ export function PartsPage() {
                             </div>
                           )}
                         </TableCell>
-                        <TableCell className="text-xs space-y-1">
+                        <TableCell className="text-xs space-y-1 max-w-[150px] whitespace-normal break-words">
                           <Badge variant="outline" className="font-mono text-[11px]">
                             {formatCoverageBadge(cov, totalTrials30d)}
                           </Badge>
@@ -760,7 +765,10 @@ export function PartsPage() {
                             </Link>
                           </div>
                         </TableCell>
-                        <TableCell className="pr-4 text-right">
+                        <TableCell
+                          data-testid={`mcp-actions-cell-${mcp.shortName}`}
+                          className="sticky right-0 z-10 bg-card pr-4 text-right min-w-[165px] max-w-[205px] whitespace-normal shadow-[-6px_0_8px_-6px_rgba(0,0,0,0.12)]"
+                        >
                           <div className="flex flex-wrap items-center justify-end gap-1.5">
                             <Button
                               type="button"
@@ -881,7 +889,7 @@ export function PartsPage() {
             ) : (parts?.skills.rows.length ?? 0) === 0 ? (
               <Nothing title="No skills published yet. Drop a skill folder (SKILL.md + files) into the upload card below to stage and draft skills/<name>/v1/<name>/SKILL.md." />
             ) : (
-              <Table>
+              <Table data-testid="skills-table">
                 <TableHeader>
                   <TableRow className="bg-muted/35 hover:bg-muted/35">
                     <TableHead className="pl-4">Skill &amp; version</TableHead>
@@ -889,7 +897,12 @@ export function PartsPage() {
                     <TableHead>Who can use ({CONFIG_ACCESS_SOURCE_LABEL})</TableHead>
                     <TableHead>Finalized</TableHead>
                     <TableHead>30d benchmark coverage</TableHead>
-                    <TableHead className="pr-4 text-right">Actions</TableHead>
+                    <TableHead
+                      data-testid="skills-actions-header"
+                      className="sticky right-0 z-10 bg-muted/95 backdrop-blur-xs pr-4 text-right whitespace-nowrap shadow-[-6px_0_8px_-6px_rgba(0,0,0,0.12)]"
+                    >
+                      Actions
+                    </TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -903,7 +916,7 @@ export function PartsPage() {
                         : (parts!.skills.whoCanUse?.stableReaders ?? []);
                     return (
                       <TableRow key={sk.fqn} className="align-top">
-                        <TableCell className="pl-4 space-y-0.5">
+                        <TableCell className="pl-4 space-y-0.5 max-w-[195px] whitespace-normal break-words">
                           <div className="flex flex-wrap items-center gap-1.5">
                             <span className="font-mono text-xs font-semibold">{sk.skillName}</span>
                             {sk.version && <Badge variant="outline">{sk.version}</Badge>}
@@ -911,7 +924,7 @@ export function PartsPage() {
                           <div className="font-mono text-[11px] text-muted-foreground">{sk.fqn}</div>
                           {sk.description && <div className="text-xs text-muted-foreground">{sk.description}</div>}
                         </TableCell>
-                        <TableCell className="space-y-1">
+                        <TableCell className="space-y-1 max-w-[125px] whitespace-normal">
                           <div className="flex flex-wrap items-center gap-1">
                             <Badge variant={sk.channel === 'stable' ? 'secondary' : 'outline'}>{sk.channel}</Badge>
                             {sk.driftStatus === 'in_sync' ? (
@@ -934,16 +947,16 @@ export function PartsPage() {
                             )}
                           </div>
                         </TableCell>
-                        <TableCell className="text-xs space-y-0.5">
+                        <TableCell className="text-xs space-y-0.5 max-w-[155px] whitespace-normal break-words">
                           <div className="font-mono">
                             {readersForChannel.length > 0 ? readersForChannel.map(who).join(', ') : '—'}
                           </div>
                           <div className="text-[10.5px] text-muted-foreground">{CONFIG_ACCESS_SOURCE_LABEL}</div>
                         </TableCell>
-                        <TableCell className="text-xs text-muted-foreground">
+                        <TableCell className="text-xs text-muted-foreground max-w-[130px] whitespace-normal break-words">
                           {sk.finalizeTime ? utc(sk.finalizeTime) : '—'}
                         </TableCell>
-                        <TableCell className="text-xs space-y-1">
+                        <TableCell className="text-xs space-y-1 max-w-[160px] whitespace-normal break-words">
                           <Badge variant="outline" className="font-mono text-[11px]">
                             {formatCoverageBadge(cov, totalTrials30d)}
                           </Badge>
@@ -955,7 +968,10 @@ export function PartsPage() {
                             </div>
                           )}
                         </TableCell>
-                        <TableCell className="pr-4 text-right">
+                        <TableCell
+                          data-testid={`skills-actions-cell-${sk.skillName}`}
+                          className="sticky right-0 z-10 bg-card pr-4 text-right min-w-[165px] max-w-[205px] whitespace-normal shadow-[-6px_0_8px_-6px_rgba(0,0,0,0.12)]"
+                        >
                           <div className="flex flex-wrap items-center justify-end gap-1.5">
                             <Button
                               type="button"
