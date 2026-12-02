@@ -1514,6 +1514,7 @@ describe('PR-I1 Express route wiring (authz, TOCTOU, prices.yaml, sessions)', ()
     const genRes = await invoke('POST', '/api/cc/benchmarks/generate', {
       headers: { 'x-cc-action': 'generate', 'content-type': 'application/json' },
       body: {
+        confirmed: true,
         primaryExampleId: 'ex_1',
         exampleIds: ['ex_1'],
         taskSlug: 'my-bench-task',
