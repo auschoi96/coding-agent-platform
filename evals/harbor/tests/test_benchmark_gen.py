@@ -1171,3 +1171,31 @@ def test_integrity_private_helper_contracts():
         "Bash",
     )
     assert extra_raw is not None and "cat /tests/x" in extra_raw and "prose" not in extra_raw
+
+
+# ---- the Job scripts as cap_kit_evals.run runs them (N-0) ----
+# Only the script's folder is on sys.path (conftest's run_like_job), as in the Jobs, so an import that only works in-process fails here.
+# session_review.py and review.py import pyspark and mlflow at load, which only the Databricks runtime has; their cap_harbor imports
+# run after main() adds --code-dir.
+JOB_SCRIPTS = ("benchmark_gen", "draft_change", "integrity", "quality", "results", "session_intake")
+
+
+@pytest.mark.parametrize("name", JOB_SCRIPTS)
+def test_job_script_loads_with_the_jobs_sys_path(run_like_job, name):
+    proc = run_like_job(HARBOR_DIR / "cap_harbor" / f"{name}.py", "--help")
+    assert proc.returncode == 0, proc.stderr[-1500:]
+    assert "No module named" not in proc.stderr
+
+
+def test_benchmark_gen_job_run_passes_its_imports_before_its_first_check(tmp_path, run_like_job):
+    (tmp_path / "vol").mkdir()
+    metrics = [{"name": "handles_empty_input", "description": "Returns normally when the input is empty."}]
+    proc = run_like_job(
+        HARBOR_DIR / "cap_harbor" / "benchmark_gen.py", "--code-dir", str(HARBOR_DIR), "--volume", str(tmp_path / "vol"),
+        "--primary-example-id", "ex-missing", "--gen-id", "gen-path-1", "--task-slug", "path-check",
+        "--model", "anthropic/test_cat.cap_gateway.coding_default", "--trial-secret", "unused", "--trial-client-id", "unused",
+        "--developer-settings", "{}", "--metrics-json", json.dumps(metrics),
+    )
+    assert proc.returncode != 0
+    assert "No module named" not in proc.stderr, proc.stderr[-1500:]
+    assert "example 'ex-missing' is missing trajectory.json or metadata.json" in proc.stderr

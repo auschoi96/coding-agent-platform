@@ -433,6 +433,137 @@ export function ValuePage() {
         </AlertDescription>
       </Alert>
 
+      {/* Panel (c): Adoption & spend (top panel per N-3) */}
+      <Panel
+        title="Adoption & spend"
+        description="Active human developers, 7-day sessions, observed gateway list cost per active developer-day, model mix, and 30-day skill & MCP adoption."
+        source="cap_obs.gateway_daily, cap_obs.gateway_cost_daily, cap_obs.gateway_requests, cap_obs.agent_sessions"
+        icon={<TrendingUp />}
+        iconTone="primary"
+        asOf={adoption.asOf}
+        refreshing={adoption.refreshing}
+      >
+        <DataState
+          data={adoptionStats.hasAnyActivity ? [adoptionStats] : []}
+          loading={adoption.loading || serviceUsage.loading || gateway24h.loading}
+          warming={adoption.warming}
+          error={adoption.error || serviceUsage.error || gateway24h.error}
+          empty="No developer activity yet (usage rows arrive ~25–27 min after first request). Share your generated developer guide so your pilot pod can launch with ug claude."
+        >
+          {() => (
+            <div className="space-y-4">
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                <KpiCard
+                  label="Active devs (7d)"
+                  value={count(adoptionStats.activeDevs7d)}
+                  sub="Human developers (requester_type = USER)"
+                  source="cap_obs.gateway_daily"
+                />
+                <KpiCard
+                  label="Sessions (7d)"
+                  value={count(adoptionStats.humanSessions7d)}
+                  sub="Completed & in-flight developer sessions"
+                  source="cap_obs.agent_sessions"
+                />
+                <KpiCard
+                  label="Spend / active dev / day"
+                  value={
+                    adoptionStats.costPerActiveDevDay !== null ? money(adoptionStats.costPerActiveDevDay) : 'unknown'
+                  }
+                  sub={
+                    adoptionStats.partlyPriced
+                      ? 'Observed gateway list cost (7d completed UTC days, partly priced)'
+                      : 'Observed gateway list cost (7d completed UTC days)'
+                  }
+                  source="cap_obs.gateway_cost_daily"
+                />
+                <KpiCard
+                  label="24h gateway success"
+                  value={adoptionStats.gwSuccessRate !== null ? pct(adoptionStats.gwSuccessRate) : '—'}
+                  sub={`${count(adoptionStats.gwReqs)} requests (24h)`}
+                  source="cap_obs.gateway_requests"
+                />
+              </div>
+
+              {adoptionStats.silentHarnesses.length > 0 && (
+                <div className="space-y-1">
+                  {adoptionStats.silentHarnesses.map((h) => (
+                    <p key={h.harness} className="text-xs text-muted-foreground">
+                      Sessions not reported by {escapeInvisibleChars(h.harness)} ({count(h.requests)} requests carry no
+                      session id). Requests and active developers still count.
+                    </p>
+                  ))}
+                </div>
+              )}
+
+              <div className="grid gap-4 md:grid-cols-2">
+                <div className="rounded-md border border-border/80 p-3 space-y-2.5">
+                  <div className="text-xs font-semibold text-foreground">Model mix (7d)</div>
+                  {adoptionStats.services.length === 0 ? (
+                    <div className="text-xs text-muted-foreground">No model service usage in the last 7 days.</div>
+                  ) : (
+                    <div className="space-y-2">
+                      {adoptionStats.services.map((s) => {
+                        const share =
+                          adoptionStats.totalServiceReqs > 0 ? (s.requests ?? 0) / adoptionStats.totalServiceReqs : 0;
+                        return (
+                          <div key={s.service_name} className="space-y-1">
+                            <div className="flex items-center justify-between text-xs">
+                              <span className="font-mono truncate">{shortModel(s.service_name)}</span>
+                              <span className="text-muted-foreground tabular-nums shrink-0">
+                                {pct(share)} ·{' '}
+                                {s.list_cost !== null && s.list_cost !== undefined ? money(s.list_cost) : 'unknown'}
+                              </span>
+                            </div>
+                            <div className="h-1.5 rounded-full bg-muted overflow-hidden">
+                              <div
+                                className="h-full rounded-full bg-primary"
+                                style={{ width: `${Math.max(4, Math.round(share * 100))}%` }}
+                              />
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                <div className="rounded-md border border-border/80 p-3 space-y-2.5">
+                  <div className="text-xs font-semibold text-foreground">Skill & MCP adoption (30d)</div>
+                  {adoptionStats.components.length === 0 ? (
+                    <div className="text-xs text-muted-foreground">
+                      No shipped skill or MCP calls recorded in human sessions over the last 30 days.
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      {adoptionStats.components.map((c) => {
+                        const share = adoptionStats.total30d > 0 ? c.sessions_30d / adoptionStats.total30d : 0;
+                        return (
+                          <div key={c.component} className="space-y-1">
+                            <div className="flex items-center justify-between text-xs">
+                              <span className="font-mono truncate">{c.component}</span>
+                              <span className="text-muted-foreground tabular-nums shrink-0">
+                                {count(c.sessions_30d)} sessions ({pct(share)})
+                              </span>
+                            </div>
+                            <div className="h-1.5 rounded-full bg-muted overflow-hidden">
+                              <div
+                                className="h-full rounded-full bg-success"
+                                style={{ width: `${Math.max(4, Math.round(share * 100))}%` }}
+                              />
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+        </DataState>
+      </Panel>
+
       {/* Panel (a): Change, then effect */}
       <Panel
         title="Change, then effect"
@@ -655,137 +786,6 @@ export function ValuePage() {
                   </Card>
                 );
               })}
-            </div>
-          )}
-        </DataState>
-      </Panel>
-
-      {/* Panel (c): Adoption & spend */}
-      <Panel
-        title="Adoption & spend"
-        description="Active human developers, 7-day sessions, observed gateway list cost per active developer-day, model mix, and 30-day skill & MCP adoption."
-        source="cap_obs.gateway_daily, cap_obs.gateway_cost_daily, cap_obs.gateway_requests, cap_obs.agent_sessions"
-        icon={<TrendingUp />}
-        iconTone="primary"
-        asOf={adoption.asOf}
-        refreshing={adoption.refreshing}
-      >
-        <DataState
-          data={adoptionStats.hasAnyActivity ? [adoptionStats] : []}
-          loading={adoption.loading || serviceUsage.loading || gateway24h.loading}
-          warming={adoption.warming}
-          error={adoption.error || serviceUsage.error || gateway24h.error}
-          empty="No developer activity yet (usage rows arrive ~25–27 min after first request). Share your generated developer guide so your pilot pod can launch with ug claude."
-        >
-          {() => (
-            <div className="space-y-4">
-              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-                <KpiCard
-                  label="Active devs (7d)"
-                  value={count(adoptionStats.activeDevs7d)}
-                  sub="Human developers (requester_type = USER)"
-                  source="cap_obs.gateway_daily"
-                />
-                <KpiCard
-                  label="Sessions (7d)"
-                  value={count(adoptionStats.humanSessions7d)}
-                  sub="Completed & in-flight developer sessions"
-                  source="cap_obs.agent_sessions"
-                />
-                <KpiCard
-                  label="Spend / active dev / day"
-                  value={
-                    adoptionStats.costPerActiveDevDay !== null ? money(adoptionStats.costPerActiveDevDay) : 'unknown'
-                  }
-                  sub={
-                    adoptionStats.partlyPriced
-                      ? 'Observed gateway list cost (7d completed UTC days, partly priced)'
-                      : 'Observed gateway list cost (7d completed UTC days)'
-                  }
-                  source="cap_obs.gateway_cost_daily"
-                />
-                <KpiCard
-                  label="24h gateway success"
-                  value={adoptionStats.gwSuccessRate !== null ? pct(adoptionStats.gwSuccessRate) : '—'}
-                  sub={`${count(adoptionStats.gwReqs)} requests (24h)`}
-                  source="cap_obs.gateway_requests"
-                />
-              </div>
-
-              {adoptionStats.silentHarnesses.length > 0 && (
-                <div className="space-y-1">
-                  {adoptionStats.silentHarnesses.map((h) => (
-                    <p key={h.harness} className="text-xs text-muted-foreground">
-                      Sessions not reported by {escapeInvisibleChars(h.harness)} ({count(h.requests)} requests carry no
-                      session id). Requests and active developers still count.
-                    </p>
-                  ))}
-                </div>
-              )}
-
-              <div className="grid gap-4 md:grid-cols-2">
-                <div className="rounded-md border border-border/80 p-3 space-y-2.5">
-                  <div className="text-xs font-semibold text-foreground">Model mix (7d)</div>
-                  {adoptionStats.services.length === 0 ? (
-                    <div className="text-xs text-muted-foreground">No model service usage in the last 7 days.</div>
-                  ) : (
-                    <div className="space-y-2">
-                      {adoptionStats.services.map((s) => {
-                        const share =
-                          adoptionStats.totalServiceReqs > 0 ? (s.requests ?? 0) / adoptionStats.totalServiceReqs : 0;
-                        return (
-                          <div key={s.service_name} className="space-y-1">
-                            <div className="flex items-center justify-between text-xs">
-                              <span className="font-mono truncate">{shortModel(s.service_name)}</span>
-                              <span className="text-muted-foreground tabular-nums shrink-0">
-                                {pct(share)} ·{' '}
-                                {s.list_cost !== null && s.list_cost !== undefined ? money(s.list_cost) : 'unknown'}
-                              </span>
-                            </div>
-                            <div className="h-1.5 rounded-full bg-muted overflow-hidden">
-                              <div
-                                className="h-full rounded-full bg-primary"
-                                style={{ width: `${Math.max(4, Math.round(share * 100))}%` }}
-                              />
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-
-                <div className="rounded-md border border-border/80 p-3 space-y-2.5">
-                  <div className="text-xs font-semibold text-foreground">Skill & MCP adoption (30d)</div>
-                  {adoptionStats.components.length === 0 ? (
-                    <div className="text-xs text-muted-foreground">
-                      No shipped skill or MCP calls recorded in human sessions over the last 30 days.
-                    </div>
-                  ) : (
-                    <div className="space-y-2">
-                      {adoptionStats.components.map((c) => {
-                        const share = adoptionStats.total30d > 0 ? c.sessions_30d / adoptionStats.total30d : 0;
-                        return (
-                          <div key={c.component} className="space-y-1">
-                            <div className="flex items-center justify-between text-xs">
-                              <span className="font-mono truncate">{c.component}</span>
-                              <span className="text-muted-foreground tabular-nums shrink-0">
-                                {count(c.sessions_30d)} sessions ({pct(share)})
-                              </span>
-                            </div>
-                            <div className="h-1.5 rounded-full bg-muted overflow-hidden">
-                              <div
-                                className="h-full rounded-full bg-success"
-                                style={{ width: `${Math.max(4, Math.round(share * 100))}%` }}
-                              />
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              </div>
             </div>
           )}
         </DataState>

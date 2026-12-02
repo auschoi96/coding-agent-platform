@@ -285,6 +285,43 @@ export type ChangeSetNextStepKey =
   | 'unreadable'
   | 'upgrade';
 
+export interface StartChangeSetGuidedRow {
+  id: 'models' | 'harnesses' | 'mcp' | 'skills' | 'benchmarks' | 'evals';
+  title: string;
+  to: string;
+  summary: string;
+}
+
+export interface StartChangeSetOutsideRow {
+  id: 'upgrade' | 'outside';
+  title: string;
+  summary: string;
+  linkLabel?: string;
+  linkTo?: string;
+}
+
+export interface StartChangeSetCopy {
+  buttonLabel: string;
+  emptyStateTitle: string;
+  emptyStateBody: string;
+  dialogTitle: string;
+  dialogSubtitle: string;
+  permissionNotice: string;
+  guidedHeading: string;
+  otherHeading: string;
+  outsideHeading: string;
+  rows: readonly StartChangeSetGuidedRow[];
+  assistantRow: {
+    title: string;
+    availableSummary: string;
+    buttonLabel: string;
+    prefillPrompt: string;
+    unavailableSummary: string;
+    manualLine: string;
+  };
+  outsideRows: readonly StartChangeSetOutsideRow[];
+}
+
 export interface ChangeSetsPagePlainCopy extends PagePlainCopyEntry {
   panelSubtitle: string;
   howItWorks: {
@@ -294,6 +331,7 @@ export interface ChangeSetsPagePlainCopy extends PagePlainCopyEntry {
     hideLabel: string;
     steps: readonly ChangeSetHowStep[];
   };
+  startChangeSet: StartChangeSetCopy;
   nextStepLabel: string;
   upgradeExtraNote: string;
   nextStep: Record<ChangeSetNextStepKey, string>;
@@ -464,7 +502,7 @@ export const PAGE_PLAIN_COPY: PagePlainCopyMap = {
           title: 'Draft',
           who: 'You (from Parts & access, Benchmarks, Evals, the upgrade notebook, or the Assistant)',
           summary:
-            'You propose one change to the kit. The app writes your proposal as files in a draft change set. Next: open the draft and click Plan.',
+            'You propose one or more changes to the kit. The app writes your proposal as files in a draft change set. Next: open the draft and click Plan.',
         },
         {
           id: 'plan',
@@ -493,6 +531,92 @@ export const PAGE_PLAIN_COPY: PagePlainCopyMap = {
           who: '`cap-ci` re-checks as it goes, and you can confirm',
           summary:
             'After each stage, `cap-ci` plans that stage again and records the result in the Job run. Next: nothing more to do. Open the Changes log for the record.',
+        },
+      ],
+    },
+    startChangeSet: {
+      buttonLabel: 'Start a change set',
+      emptyStateTitle: 'No change sets drafted yet.',
+      emptyStateBody:
+        'Every kit change starts as a draft so you can inspect the exact plan before anything moves. Click Start a change set to pick what you want to change.',
+      dialogTitle: 'What do you want to change?',
+      dialogSubtitle:
+        'Pick what you want to change. This dialog changes nothing by itself—it takes you to the right screen so you can review live settings first.',
+      permissionNotice:
+        'Anyone with app access can inspect these pages. Drafting, approving, and applying a change set requires membership in the workspace approvers group.',
+      guidedHeading: 'Guided forms in this app',
+      otherHeading: 'Other kit settings',
+      outsideHeading: 'Changes that start outside this app',
+      rows: [
+        {
+          id: 'models',
+          title: 'Models',
+          to: '/parts',
+          summary:
+            'Add, turn off, restore, or roll back a model service. Next: open Parts & access (Models), then click Add model service, Kill / Restore, or Roll back to earlier version.',
+        },
+        {
+          id: 'harnesses',
+          title: 'Harnesses, model lists & access',
+          to: '/parts?tab=harnesses',
+          summary:
+            'Choose who may use models, which harnesses and models are on, edit harness settings, or offer a `system.ai` model. Next: open Parts & access (Harnesses & policy), then click Edit model access, Edit harnesses, Edit models, Edit harness settings, or Offer system.ai model.',
+        },
+        {
+          id: 'mcp',
+          title: 'Tools (MCP)',
+          to: '/parts?tab=mcp',
+          summary:
+            'Add, turn off, or roll back a workspace MCP server. Next: open Parts & access (Tools (MCP)), then click Add MCP server, Kill MCP server, or Roll back.',
+        },
+        {
+          id: 'skills',
+          title: 'Skills',
+          to: '/parts?tab=skills',
+          summary:
+            'Upload a new skill version or change which skills are on for developers. Next: open Parts & access (Skills), then upload files or click Edit enabled skills.',
+        },
+        {
+          id: 'benchmarks',
+          title: 'Benchmarks',
+          to: '/benchmarks',
+          summary:
+            'Adopt a proved benchmark task from your own work into the eval suite. Next: open Benchmarks, finish a verified task, and click Draft Change in Databricks.',
+        },
+        {
+          id: 'evals',
+          title: 'Evaluations',
+          to: '/evals',
+          summary:
+            'Make a passed evaluation run the new comparison baseline. Next: open Evaluations, pick a passed run, and click Promote to Baseline.',
+        },
+      ],
+      assistantRow: {
+        title: 'Anything else, or not sure',
+        availableSummary:
+          'Turn eval launches from the app on or off, change rate limits, model prices, eval suites, smart defaults, or ask if you are unsure where a setting lives. The Assistant builds a preview card and changes nothing until you confirm it. Next: click Ask the assistant to help me draft it, review the preview card, and confirm to draft the change set.',
+        buttonLabel: 'Ask the assistant to help me draft it',
+        prefillPrompt:
+          'Help me draft a change set for a kit setting (for example: turn eval launches from the app on or off, rate limits, model prices, eval suites, or smart defaults). Ask me what I want to change first, show a preview card, and do not draft anything until I confirm.',
+        unavailableSummary:
+          "The assistant isn't available to you here, so draft it by hand: turning eval launches from the app on or off, rate limits, model prices, eval suites, or smart defaults. Next: draft the change by hand (below), then return to Change sets to click Plan.",
+        manualLine:
+          'By hand: use the `kit-admin` skill in your coding agent, or run the `cap-draft-change` Job (for a `kit.yaml` setting, `action` = `edit_inputs`; see `docs/admin-playbook.md`).',
+      },
+      outsideRows: [
+        {
+          id: 'upgrade',
+          title: 'Upgrade the kit release',
+          summary:
+            "Release upgrades update the kit code itself and run in the workspace bootstrap notebook, not from this app. Next: in your workspace, open the bootstrap notebook (`cap-bootstrap-<release>`), set `mode` to `upgrade` and `release` to the new release's anchor, click Run all, then come back here to approve and apply the upgrade it drafts.",
+          linkLabel: 'Check installed release',
+          linkTo: '/deployments',
+        },
+        {
+          id: 'outside',
+          title: 'Account, metastore, device policy, or custom code',
+          summary:
+            'Workspace-outside settings and custom code changes are prepared outside the app. Next: follow `docs/admin-playbook.md` or run `kit-admin` in your coding agent.',
         },
       ],
     },
@@ -738,6 +862,18 @@ export const HELP_MENU_UI_COPY = {
   glossaryDialogSubtitle: 'Quick definitions of terms used across the Command Center and setup guides.',
   glossaryWherePrefix: 'Where you meet it:',
   glossaryCloseButton: 'Close glossary',
+} as const;
+
+/** Shown wherever in-app eval launch is off (Harnesses & policy, Measure it first). The manual way always shows. */
+export const EVAL_LAUNCH_OFF_COPY = {
+  lead: 'To turn it on, draft a change set that sets `bundles.admin.allow_eval_launch` to "true". Two ways:',
+  assistantLabel: 'Ask the assistant to draft it',
+  assistantPrompt:
+    'Draft a change set that sets bundles.admin.allow_eval_launch to "true" in kit.yaml. Change nothing else.',
+  manual:
+    'By hand: run the `kit-admin` skill in your coding agent, or run the `cap-draft-change` Job with `action` = `edit_inputs` (see `docs/admin-playbook.md`).',
+  after:
+    "Either way, it's a normal change set: Plan, Approve, Apply. The launch caps ($25 a launch, $30 a day by default) stay in force.",
 } as const;
 
 export type GettingStartedItemId =

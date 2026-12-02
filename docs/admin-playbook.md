@@ -189,6 +189,11 @@ has no error-code column), or the budget block (its response is undocumented). T
   caps one launch's estimate and `bundles.admin.eval_daily_usd_cap` (default `"30.00"`) caps a day's; each is a quoted number up to 1000.
   The estimate comes from your prices file (`evals/harbor/envs/<env>/prices.yaml`): an arm with no price counts as `max_launch_usd`.
   Starting a launch needs an approver.
+  To turn it on, draft that change set and then Plan, Approve and Apply it on **Change sets**. Ask the assistant (**Ask Assistant**), use the
+  `kit-admin` skill, or run the `cap-draft-change` Job by hand with **Run now with different parameters**: `action` `edit_inputs`, a new
+  `change_id`, `base_release` and `installed_digest` set to the install record's `release` and `inputs_digest`
+  (`<kit folder>/.cap-deploy/install.json`), a `note`, and `edits_json`
+  `[{"file": "kit.yaml", "op": "set", "path": ["bundles", "admin", "allow_eval_launch"], "value": "true"}]` (`"false"` turns it off).
 - **Roll out a new skill or MCP server version.** The eval Jobs give a run's agent the candidate (Job parameters `skills`, a version
   folder relative to the repository root, and `mcp_servers`, Unity Catalog names) and record it with each trial (`harbor_trials.skills`,
   `harbor_trials.mcp_servers`). A run with either needs a `variant` that names the candidate, so it never becomes the as-shipped

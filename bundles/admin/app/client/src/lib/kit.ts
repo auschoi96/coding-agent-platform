@@ -47,13 +47,17 @@ export interface Fetched<T> {
   loading: boolean;
   error: string | null;
   nextAction: string | null;
+  /** The HTTP status of a failed response; null when the request itself failed (network). */
+  errorStatus?: number | null;
 }
 
 class FetchError extends Error {
   readonly nextAction: string | null;
-  constructor(message: string, nextAction: string | null = null) {
+  readonly status: number | null;
+  constructor(message: string, nextAction: string | null = null, status: number | null = null) {
     super(message);
     this.nextAction = nextAction;
+    this.status = status;
   }
 }
 
@@ -85,7 +89,7 @@ export function useJson<T>(path: string | null): Fetched<T> & { reload: () => vo
           const obj = body && typeof body === 'object' ? (body as Record<string, unknown>) : null;
           const msg = obj && 'error' in obj ? String(obj.error) : `HTTP ${r.status}`;
           const nextAction = obj && typeof obj.nextAction === 'string' && obj.nextAction ? obj.nextAction : null;
-          throw new FetchError(msg, nextAction);
+          throw new FetchError(msg, nextAction, r.status);
         }
         return body as T;
       })
@@ -98,6 +102,7 @@ export function useJson<T>(path: string | null): Fetched<T> & { reload: () => vo
             loading: false,
             error: e instanceof Error ? e.message : String(e),
             nextAction: e instanceof FetchError ? e.nextAction : null,
+            errorStatus: e instanceof FetchError ? e.status : null,
           })
       );
     return () => {

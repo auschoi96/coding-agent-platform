@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { act, type ReactNode } from 'react';
-import { MemoryRouter, Navigate, Route, Routes, useLocation } from 'react-router';
+import { MemoryRouter, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const jsonFixtures = new Map<string, { loading: boolean; error: string | null; data: unknown }>();
@@ -184,6 +184,10 @@ function findElements(root: DomLike, pred: (el: DomLike) => boolean): DomLike[] 
   };
   walk(root);
   return out;
+}
+
+function byTestId(root: DomLike, id: string): DomLike | null {
+  return findElements(root, (el) => el.getAttribute?.('data-testid') === id)[0] ?? null;
 }
 
 function findButton(root: DomLike, textSubstring: string): DomLike {
@@ -524,7 +528,33 @@ describe('PartsPage (/parts) — fresh install, drift badge, zero-token form, Me
     expect(dom.container.textContent).toContain('0.166.0');
     expect(dom.container.textContent).toContain('standard (default)');
     expect(dom.container.textContent).toContain('Disabled (allow_eval_launch=false)');
+    // N: where it's off, the page says how to turn it on, and the manual way shows even without the assistant.
+    const pointer = byTestId(dom.container, 'eval-launch-off-pointer');
+    expect(pointer?.textContent).toContain('bundles.admin.allow_eval_launch');
+    expect(pointer?.textContent).toContain('cap-draft-change');
+    expect(byTestId(dom.container, 'eval-launch-off-ask-assistant')).toBeNull();
 
+    mounted.unmount();
+  });
+
+  it('shows no turn-it-on pointer on Harnesses & policy when in-app eval launch is on', () => {
+    const overview = makeFreshInstallOverview();
+    jsonFixtures.set('/api/cc/parts', {
+      loading: false,
+      error: null,
+      data: { ...overview, harnesses: { ...overview.harnesses, allowEvalLaunch: true } },
+    });
+    jsonFixtures.set('/api/cc/parts/coverage', { loading: false, error: null, data: EMPTY_COVERAGE });
+    const mounted = mountReact(
+      <MemoryRouter initialEntries={['/parts']}>
+        <PartsPage />
+      </MemoryRouter>,
+      dom.container
+    );
+    clickEl(findButton(dom.container, 'Harnesses & policy'));
+    expect(dom.container.textContent).toContain('In-app eval launch:');
+    expect(dom.container.textContent).toContain('Enabled');
+    expect(byTestId(dom.container, 'eval-launch-off-pointer')).toBeNull();
     mounted.unmount();
   });
 
@@ -592,6 +622,8 @@ describe('PartsPage (/parts) — fresh install, drift badge, zero-token form, Me
     // Since allowEvalLaunch is false on fresh install, guardrail refusal + 1-click CLI fallback is shown AND Propose button is disabled (T7!):
     expect(dom.container.textContent).toContain('allow_eval_launch is "false"');
     expect(dom.container.textContent).toContain('databricks jobs run-now --json');
+    const fallback = byTestId(dom.container, 'measure-guardrail-fallback');
+    expect(fallback && byTestId(fallback, 'eval-launch-off-pointer')).not.toBeNull();
     const proposeBtn = findButton(dom.container, 'Propose 2-arm evaluation');
     const proposeProps = Object.entries(proposeBtn).find(([k]) => k.startsWith('__reactProps$'))?.[1] as
       | { disabled?: boolean }
@@ -1062,6 +1094,183 @@ describe('PartsPage (/parts) — fresh install, drift badge, zero-token form, Me
     // Moved controls still open their dialogs cleanly
     clickEl(findButton(harnessesTab, 'Edit model access'));
     expect(findElements(dom.container, (el) => el.getAttribute?.('role') === 'dialog').length).toBeGreaterThan(0);
+
+    mounted.unmount();
+  });
+
+  it('N-4: keeps Tools (MCP) and Skills tables bounded to 1280px with sticky visible Actions columns', () => {
+    const overview = makeFreshInstallOverview();
+    overview.mcp.rows = [
+      {
+        fqn: 'prod_cat.mcp_tools.github_enterprise_issues_server',
+        shortName: 'github_enterprise_issues_server',
+        status: 'live',
+        owner: 'platform-admins',
+        sourceConnection: 'github_enterprise_oauth_connection',
+        includeToolSelectors: ['list_issues', 'create_pull_request', 'get_file_contents'],
+        mdmNote: null,
+        updateTime: null,
+        isSystemAi: false,
+        isExternalConnector: false,
+      },
+    ];
+    overview.skills.rows = [
+      {
+        fqn: 'prod_cat.cap_skills_stable.databricks_sql_optimizer',
+        skillName: 'databricks_sql_optimizer',
+        version: 'v3',
+        channel: 'stable',
+        driftStatus: 'in_sync',
+        finalizeTime: '2026-12-01T12:00:00Z',
+        description: 'Audits Databricks SQL queries and proposes indexless partition improvements.',
+        inConfig: true,
+        inRepoOverlay: true,
+        livePresent: true,
+        owner: 'platform-admins',
+      },
+    ];
+    jsonFixtures.set('/api/cc/parts', { loading: false, error: null, data: overview });
+    jsonFixtures.set('/api/cc/parts/coverage', { loading: false, error: null, data: EMPTY_COVERAGE });
+
+    // 1. Tools (MCP) tab layout check
+    const mountedMcp = mountReact(
+      <MemoryRouter initialEntries={['/parts?tab=mcp']}>
+        <PartsPage />
+      </MemoryRouter>,
+      dom.container
+    );
+    const mcpTab = findElements(dom.container, (el) => el.getAttribute?.('data-testid') === 'parts-tab-mcp')[0];
+    expect(mcpTab).toBeDefined();
+    expect(mcpTab.textContent).toContain('Add MCP server');
+    expect(mcpTab.textContent).toContain('Kill MCP server');
+
+    const mcpTable = findElements(mcpTab, (el) => el.getAttribute?.('data-testid') === 'mcp-services-table')[0];
+    expect(mcpTable).toBeDefined();
+    const mcpActionsHeader = findElements(
+      mcpTable,
+      (el) => el.getAttribute?.('data-testid') === 'mcp-actions-header'
+    )[0];
+    expect(mcpActionsHeader.getAttribute?.('class')).toContain('sticky');
+    expect(mcpActionsHeader.getAttribute?.('class')).toContain('right-0');
+
+    const mcpActionsCell = findElements(
+      mcpTable,
+      (el) => el.getAttribute?.('data-testid') === 'mcp-actions-cell-github_enterprise_issues_server'
+    )[0];
+    expect(mcpActionsCell).toBeDefined();
+    expect(mcpActionsCell.getAttribute?.('class')).toContain('sticky');
+    expect(mcpActionsCell.getAttribute?.('class')).toContain('right-0');
+    expect(mcpActionsCell.getAttribute?.('class')).toContain('bg-card');
+    expect(
+      findElements(mcpActionsCell, (el) => el.tagName === 'BUTTON').map((b) => (b.textContent ?? '').trim())
+    ).toEqual(['Measure it first', 'Roll back']);
+
+    const mcpCells = findElements(findElements(mcpTable, (el) => el.tagName === 'TR')[1], (el) => el.tagName === 'TD');
+    expect(mcpCells).toHaveLength(6);
+    const mcpTotalMaxPx = mcpCells.reduce((sum, td) => {
+      const cls = td.getAttribute?.('class') ?? '';
+      expect(cls).toContain('whitespace-normal');
+      const m = /max-w-\[(\d+)px\]/.exec(cls);
+      expect(m, 'every MCP table column should cap width so Actions stay visible at 1280px').not.toBeNull();
+      return sum + Number(m![1]);
+    }, 0);
+    expect(mcpTotalMaxPx).toBeLessThanOrEqual(980);
+    mountedMcp.unmount();
+
+    // 2. Skills tab layout check
+    const mountedSkills = mountReact(
+      <MemoryRouter initialEntries={['/parts?tab=skills']}>
+        <PartsPage />
+      </MemoryRouter>,
+      dom.container
+    );
+    const skillsTab = findElements(dom.container, (el) => el.getAttribute?.('data-testid') === 'parts-tab-skills')[0];
+    expect(skillsTab).toBeDefined();
+
+    const skillsTable = findElements(skillsTab, (el) => el.getAttribute?.('data-testid') === 'skills-table')[0];
+    expect(skillsTable).toBeDefined();
+    const skillsActionsHeader = findElements(
+      skillsTable,
+      (el) => el.getAttribute?.('data-testid') === 'skills-actions-header'
+    )[0];
+    expect(skillsActionsHeader.getAttribute?.('class')).toContain('sticky');
+    expect(skillsActionsHeader.getAttribute?.('class')).toContain('right-0');
+
+    const skillsActionsCell = findElements(
+      skillsTable,
+      (el) => el.getAttribute?.('data-testid') === 'skills-actions-cell-databricks_sql_optimizer'
+    )[0];
+    expect(skillsActionsCell).toBeDefined();
+    expect(skillsActionsCell.getAttribute?.('class')).toContain('sticky');
+    expect(skillsActionsCell.getAttribute?.('class')).toContain('right-0');
+    expect(skillsActionsCell.getAttribute?.('class')).toContain('bg-card');
+    expect(
+      findElements(skillsActionsCell, (el) => el.tagName === 'BUTTON').map((b) => (b.textContent ?? '').trim())
+    ).toEqual(['Measure it first', 'Roll back']);
+
+    const skillsCells = findElements(
+      findElements(skillsTable, (el) => el.tagName === 'TR')[1],
+      (el) => el.tagName === 'TD'
+    );
+    expect(skillsCells).toHaveLength(6);
+    const skillsTotalMaxPx = skillsCells.reduce((sum, td) => {
+      const cls = td.getAttribute?.('class') ?? '';
+      expect(cls).toContain('whitespace-normal');
+      const m = /max-w-\[(\d+)px\]/.exec(cls);
+      expect(m, 'every Skills table column should cap width so Actions stay visible at 1280px').not.toBeNull();
+      return sum + Number(m![1]);
+    }, 0);
+    expect(skillsTotalMaxPx).toBeLessThanOrEqual(980);
+    mountedSkills.unmount();
+  });
+
+  it('N-1: syncs active tab when URL ?tab= changes after initial mount (back/forward & deep links)', () => {
+    const overview = makeFreshInstallOverview();
+    jsonFixtures.set('/api/cc/parts', { loading: false, error: null, data: overview });
+    jsonFixtures.set('/api/cc/parts/coverage', { loading: false, error: null, data: EMPTY_COVERAGE });
+
+    function NavHarness() {
+      const navigate = useNavigate();
+      return (
+        <>
+          <button type="button" data-testid="nav-mcp" onClick={() => void navigate('/parts?tab=mcp')} />
+          <button type="button" data-testid="nav-skills" onClick={() => void navigate('/parts?tab=skills')} />
+          <button type="button" data-testid="nav-harnesses" onClick={() => void navigate('/parts?tab=harnesses')} />
+          <button type="button" data-testid="nav-back" onClick={() => void navigate(-1)} />
+          <PartsPage />
+        </>
+      );
+    }
+
+    const mounted = mountReact(
+      <MemoryRouter initialEntries={['/parts']}>
+        <NavHarness />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    const hasTab = (id: string) =>
+      findElements(dom.container, (el) => el.getAttribute?.('data-testid') === `parts-tab-${id}`).length === 1;
+    const triggerNav = (testId: string) => {
+      const btn = findElements(dom.container, (el) => el.getAttribute?.('data-testid') === testId)[0];
+      expect(btn).toBeDefined();
+      clickEl(btn);
+    };
+
+    expect(hasTab('models')).toBe(true);
+    triggerNav('nav-mcp');
+    expect(hasTab('mcp')).toBe(true);
+    triggerNav('nav-skills');
+    expect(hasTab('skills')).toBe(true);
+    triggerNav('nav-harnesses');
+    expect(hasTab('harnesses')).toBe(true);
+    // Browser back from harnesses -> skills -> mcp -> models
+    triggerNav('nav-back');
+    expect(hasTab('skills')).toBe(true);
+    triggerNav('nav-back');
+    expect(hasTab('mcp')).toBe(true);
+    triggerNav('nav-back');
+    expect(hasTab('models')).toBe(true);
 
     mounted.unmount();
   });
