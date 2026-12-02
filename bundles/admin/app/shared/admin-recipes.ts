@@ -56,7 +56,7 @@ export const ADMIN_RECIPES: readonly AdminRecipe[] = [
       '2. Plan (Who: cap-ci service account): you click Plan, and cap-ci runs a dry run that changes nothing. It builds the list of changes (the envelope) and its fingerprint. Next: read the list of changes before you click Approve envelope <fingerprint>.',
       '3. Approve (Who: you, as yourself): you review the list of changes and click Approve envelope <fingerprint>. Approve authorizes ONLY that exact list of changes and its fingerprint; nobody else can sign for you (not the assistant, not an agent, and not another admin), and nothing changes in the workspace until Apply. Next: click Apply.',
       '4. Apply (Who: cap-ci service account): you click Apply, and cap-ci runs the approved list stage by stage (core, admin, terraform, telemetry, evals), stopping if anything outside your approved list appears. The page may blink when the app restarts at the admin stage. Next: wait for Apply to finish, then Check.',
-      '5. Check (Who: cap-ci re-checks as it goes, and you can confirm): after each stage, cap-ci plans again and records the result. Next: click Plan again any time on a draft (or check the Changes log after apply); 0 changes means the workspace matches your change set.',
+      '5. Check (Who: cap-ci re-checks as it goes, and you can confirm): after each stage, cap-ci plans that stage again and records the result in the Job run. Next: nothing more to do. Open the Changes log for the record.',
     ],
     doc_links: [
       { path: 'docs/start-here.md', heading: 'Changing things later' },

@@ -278,7 +278,8 @@ describe('ChangeSetsPage SWR caching', () => {
     }
     expect(stepsText).toContain('cap-ci');
     expect(stepsText).toContain('Approve envelope <fingerprint>');
-    expect(stepsText).toContain('0 changes means the workspace matches your change set.');
+    expect(stepsText).toContain('Open the Changes log for the record.');
+    expect(stepsText).not.toContain('click Plan again');
     expect(stepsText).not.toContain('`cap-ci`'); // inline backticks rendered as <code>, never raw backticks
 
     clickNode(toggle);

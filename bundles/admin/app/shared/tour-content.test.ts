@@ -290,7 +290,10 @@ describe('shared/tour-content — plain-language prose lint (zero internal jargo
     }
     expect(cs.howItWorks.steps[1].summary).toContain('the list of changes (the envelope)');
     expect(cs.howItWorks.steps[2].summary).toContain('Approve envelope <fingerprint>');
-    expect(cs.howItWorks.steps[4].summary).toContain('0 changes means the workspace matches your change set.');
+    expect(cs.howItWorks.steps[4].summary).toBe(
+      'After each stage, `cap-ci` plans that stage again and records the result in the Job run. Next: nothing more to do. Open the Changes log for the record.'
+    );
+    expect(cs.howItWorks.steps[4].summary).not.toContain('click Plan');
 
     expect(Object.keys(cs.nextStep).sort()).toEqual([
       'applied',

@@ -492,7 +492,7 @@ export const PAGE_PLAIN_COPY: PagePlainCopyMap = {
           title: 'Check',
           who: '`cap-ci` re-checks as it goes, and you can confirm',
           summary:
-            'After each stage, `cap-ci` plans again and records the result. Next: click Plan again any time. 0 changes means the workspace matches your change set.',
+            'After each stage, `cap-ci` plans that stage again and records the result in the Job run. Next: nothing more to do. Open the Changes log for the record.',
         },
       ],
     },

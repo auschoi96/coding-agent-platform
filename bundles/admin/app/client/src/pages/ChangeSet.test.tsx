@@ -62,6 +62,7 @@ vi.mock('@/lib/kit', () => ({
 
 import { CAP_OPEN_ASSISTANT_EVENT } from '@/components/GettingStartedCard';
 import { installTestDom, mountReact } from '@/lib/test-dom';
+import { PAGE_PLAIN_COPY } from '../../../shared/tour-content';
 import { ChangeSetPage, MAX_FILE_DISPLAY_LINES, detectInvisibleUnicode, renderWithVisibleUnicode } from './ChangeSet';
 
 const SAMPLE_SHA = '11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff';
@@ -759,6 +760,86 @@ describe('ChangeSetPage full applied inputs digest', () => {
         expect(html, `${tc.label}: link "${tc.control.label}" -> ${tc.control.href}`).toMatch(
           new RegExp(`<a[^>]*href="${escapedHref}"[^>]*>[\\s\\S]*?${escapedLabel}[\\s\\S]*?</a>`)
         );
+      }
+    }
+
+    // Also verify EVERY Next: directive in Piece 1's five "How a change set works" step summaries
+    // names a control that is actually enabled / rendered in the corresponding ChangeSetPage state.
+    const stateHtmlByStepId: Record<string, ChangeDetail> = {
+      draft: {
+        ...BASE_DETAIL,
+        change: { ...BASE_DETAIL.change, status: 'drafted' },
+        plan: null,
+        can: { plan: null, approve: 'plan it first', apply: 'plan it first' },
+      },
+      plan: BASE_DETAIL,
+      approve: {
+        ...BASE_DETAIL,
+        change: { ...BASE_DETAIL.change, status: 'approved' },
+        can: { plan: null, approve: 'approved already', apply: null },
+      },
+      apply: {
+        ...BASE_DETAIL,
+        change: { ...BASE_DETAIL.change, status: 'running' },
+        active: [{ run: 201, mode: 'apply', change: 'chg-skill-1', state: 'RUNNING', result: null, url: null }],
+        can: { plan: 'busy', approve: 'busy', apply: 'busy' },
+      },
+      check: {
+        ...BASE_DETAIL,
+        change: { ...BASE_DETAIL.change, status: 'applied' },
+        can: { plan: 'already applied', approve: 'already applied', apply: 'already applied' },
+      },
+    };
+
+    for (const step of PAGE_PLAIN_COPY.changeSets.howItWorks.steps) {
+      const detail = stateHtmlByStepId[step.id];
+      expect(detail, `Missing rendered state mapping for Piece 1 step "${step.id}"`).toBeDefined();
+
+      jsonState.clear();
+      jsonState.set('/api/cc/change-sets/chg-skill-1?n=0', {
+        data: detail,
+        loading: false,
+        error: null,
+        nextAction: null,
+      });
+      jsonState.set('/api/cc/changes/chg-skill-1/files', {
+        data: {
+          changeId: 'chg-skill-1',
+          totalBytes: 0,
+          truncatedFileList: false,
+          files: [],
+        } satisfies ChangeSetFilesResponse,
+        loading: false,
+        error: null,
+        nextAction: null,
+      });
+      const html = renderPage('chg-skill-1');
+
+      const nextIdx = step.summary.indexOf('Next:');
+      expect(nextIdx, `Piece 1 step "${step.id}" must include "Next:"`).toBeGreaterThan(-1);
+      const nextClause = step.summary.slice(nextIdx);
+
+      // Every "click <Label>" in Next: must correspond to an enabled <button> in this state.
+      const clickMatches = Array.from(nextClause.matchAll(/\bclick\s+(Approve envelope <fingerprint>|Plan|Apply)\b/g));
+      for (const m of clickMatches) {
+        const expectedBtn = m[1].replace('<fingerprint>', SHA12);
+        const escapedBtn = expectedBtn.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        expect(html, `Piece 1 "${step.id}" Next: names disabled/missing button "${expectedBtn}"`).toMatch(
+          new RegExp(`<button type="button">${escapedBtn}</button>`)
+        );
+      }
+
+      // Every "Open the Changes log" in Next: must correspond to a rendered <a href="/changes"> link.
+      if (/\bOpen the Changes log\b/i.test(nextClause)) {
+        expect(html, `Piece 1 "${step.id}" Next: names missing Changes log link`).toMatch(
+          /<a[^>]*href="\/changes"[^>]*>[\s\S]*?Changes log[\s\S]*?<\/a>/
+        );
+      }
+
+      // Specifically guarantee Check (applied state, where Plan is disabled) never tells people to click Plan.
+      if (step.id === 'check') {
+        expect(nextClause).not.toMatch(/\bclick\s+Plan\b/i);
+        expect(nextClause).toContain('Open the Changes log');
       }
     }
   });
