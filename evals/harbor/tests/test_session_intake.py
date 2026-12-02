@@ -469,6 +469,7 @@ def test_storage_infra_grants_mutability_and_schema_parity(tmp_path):
     assert 'resource "databricks_grant" "benchmark_sessions_approvers"' in block
     assert 'resource "databricks_grant" "approvers_evals"' in block
     assert 'resource "databricks_grant" "benchmark_examples_approvers"' in block
+    assert 'resource "databricks_grant" "harbor_gate_results_approvers"' in block
     # cap-eval volume grant must list exact READ_VOLUME and WRITE_VOLUME; approvers grant must be WRITE_VOLUME only.
     eval_vol_block = block[block.index('resource "databricks_grant" "benchmark_sessions_eval"'):block.index('resource "databricks_grant" "benchmark_sessions_approvers"')]
     assert 'privileges = ["READ_VOLUME", "WRITE_VOLUME"]' in eval_vol_block
@@ -477,7 +478,7 @@ def test_storage_infra_grants_mutability_and_schema_parity(tmp_path):
     assert "READ_VOLUME" not in approvers_vol_block
     for forbidden in ("trial.application_id", '"admins"', "admin_app_sp", "session_reviewers", "transcript_readers"):
         assert forbidden not in block
-    assert block.count('resource "databricks_grant"') == 5
+    assert block.count('resource "databricks_grant"') == 6
 
     tf_cols = re.findall(r'column\s*\{\s*name\s*=\s*"([^"]+)"', block)
     traj = si.convert_agent_turns([{"time": "2026-11-28T12:00:00Z", "prompt": "Hi", "reply": "Hello"}])
