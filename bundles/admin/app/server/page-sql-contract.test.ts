@@ -586,6 +586,15 @@ function validateSelectBlock(
     if (ref.alias) aliasMap.set(ref.alias, cols);
     aliasMap.set(ref.table, cols);
   }
+  const lateralRe =
+    /\bLATERAL\s+VIEW\s+(?:OUTER\s+)?[A-Za-z_][A-Za-z0-9_]*\s*\([^)]*\)\s+(?:[A-Za-z_][A-Za-z0-9_]*\s+)?AS\s+([A-Za-z_][A-Za-z0-9_]*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*)*)/gi;
+  let latMatch: RegExpExecArray | null;
+  while ((latMatch = lateralRe.exec(rawFromSlice)) !== null) {
+    for (const col of latMatch[1].split(',')) {
+      const trimmed = col.trim();
+      if (trimmed) unionCols.add(trimmed);
+    }
+  }
 
   const allowedAliases = new Set(aliasMap.keys());
 
@@ -1017,5 +1026,89 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       fs.readFileSync(path.join(QUERIES_DIR, 'value_work_type_chips.obo.sql'), 'utf8')
     );
     expect(workTypeChipsSql).toMatch(/\bWHERE\s+active\s*=\s*true\b/i);
+  });
+
+  it('pins eval_run_metrics.obo.sql to aggregate-only metric.* schema and Terraform contract', () => {
+    const rawSql = fs.readFileSync(path.join(QUERIES_DIR, 'eval_run_metrics.obo.sql'), 'utf8');
+    const sql = stripSqlComments(rawSql);
+    expect(rawSql).toContain("IDENTIFIER(:catalog || '.cap_evals.harbor_trials')");
+    expect(rawSql).toContain("IDENTIFIER(:catalog || '.cap_evals.harbor_integrity')");
+    expect(rawSql).toContain("IDENTIFIER(:catalog || '.cap_evals.harbor_gate_results')");
+    expect(validatePageSqlAgainstTerraform(rawSql, schemas)).toEqual([]);
+
+    const { columns, hasWildcard } = extractSelectOutputColumns(rawSql, schemas);
+    expect(hasWildcard).toBe(false);
+    const sqlCols = [...columns].sort();
+
+    const analyticsDts = fs.readFileSync(path.resolve(QUERIES_DIR, '../../shared/appkit-types/analytics.d.ts'), 'utf8');
+    const blockMatch = analyticsDts.match(/eval_run_metrics:\s*\{[\s\S]*?result:\s*Array<\{([\s\S]*?)\}>;/);
+    expect(blockMatch).not.toBeNull();
+    const dtsCols = [...blockMatch![1].matchAll(/^\s*([a-zA-Z_][a-zA-Z0-9_]*):/gm)].map((m) => m[1]).sort();
+
+    expect(sqlCols).toEqual(['avg_score', 'metric_name', 'run_id', 'trial_count']);
+    expect(sqlCols).toEqual(dtsCols);
+    expect(sql).toMatch(/LATERAL\s+VIEW\s+EXPLODE/i);
+    expect(sql).not.toMatch(/\b(prompt|transcript|requester|user_email|exception_message)\b/i);
+  });
+
+  it('eval_run_metrics.obo.sql (a) excludes scan-flagged hacks via harbor_integrity', () => {
+    const sql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'eval_run_metrics.obo.sql'), 'utf8'));
+    expect(sql).toMatch(/PARTITION\s+BY\s+trial_id\s+ORDER\s+BY\s+scanned_at\s+DESC/i);
+    expect(sql).toMatch(/COALESCE\(\s*li\.verdict\s*,\s*''\s*\)\s*(<>|!=)\s*'hack'/i);
+  });
+
+  it('eval_run_metrics.obo.sql (b) excludes gate-recorded and reviewer-marked hacks via latest_gate', () => {
+    const sql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'eval_run_metrics.obo.sql'), 'utf8'));
+    expect(sql).toMatch(
+      /NOT\s+EXISTS\s*\(\s*COALESCE\(\s*lg\.reasons\s*,\s*ARRAY\(\)\s*\)\s*,\s*r\s*->\s*r\s+LIKE\s+'a hack in %'\s*\)/i
+    );
+    expect(sql).toMatch(/try_element_at\(\s*lg\.labels\s*,\s*'card\.broken'\s*\)[\s\S]*?NOT\s+LIKE\s+'%a hack in %'/i);
+  });
+
+  it('eval_run_metrics.obo.sql (c) fails closed on integrity=0 and on missing integrity key', () => {
+    const sql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'eval_run_metrics.obo.sql'), 'utf8'));
+    expect(sql).toMatch(/\bCOALESCE\(\s*try_element_at\(\s*t\.rewards\s*,\s*'integrity'\s*\)\s*,\s*0\s*\)\s*=\s*1\b/i);
+    // Missing 'integrity' key must NOT be admitted via OR / default 1.
+    expect(sql).not.toMatch(/NOT\s+array_contains\(\s*map_keys\(\s*t\.rewards\s*\)\s*,\s*'integrity'\s*\)/i);
+    expect(sql).not.toMatch(/COALESCE\(\s*try_element_at\(\s*t\.rewards\s*,\s*'integrity'\s*\)\s*,\s*1\s*\)/i);
+  });
+
+  it('eval_run_metrics.obo.sql (c2) contract: a metric row with NO integrity key in t.rewards is EXCLUDED', () => {
+    const sql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'eval_run_metrics.obo.sql'), 'utf8'));
+    const evalIntegrity = (rewards: Record<string, number>) => {
+      const val = Object.prototype.hasOwnProperty.call(rewards, 'integrity') ? rewards.integrity : undefined;
+      return (val ?? 0) === 1;
+    };
+    expect(sql).toMatch(/\bCOALESCE\(\s*try_element_at\(\s*t\.rewards\s*,\s*'integrity'\s*\)\s*,\s*0\s*\)\s*=\s*1\b/i);
+    expect(evalIntegrity({ 'metric.schema_ok': 1 })).toBe(false);
+    expect(evalIntegrity({ 'metric.schema_ok': 1, integrity: 0 })).toBe(false);
+    expect(evalIntegrity({ 'metric.schema_ok': 1, integrity: 1 })).toBe(true);
+  });
+
+  it('eval_run_metrics.obo.sql (d) excludes canary-passed runs via latest_gate', () => {
+    const sql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'eval_run_metrics.obo.sql'), 'utf8'));
+    expect(sql).toMatch(
+      /NOT\s+EXISTS\s*\(\s*COALESCE\(\s*lg\.reasons\s*,\s*ARRAY\(\)\s*\)\s*,\s*r\s*->\s*r\s+LIKE\s+'canary % passed:%'\s*\)/i
+    );
+    expect(sql).toMatch(
+      /try_element_at\(\s*lg\.labels\s*,\s*'card\.broken'\s*\)[\s\S]*?NOT\s+LIKE\s+'%canary % passed:%'/i
+    );
+  });
+
+  it('eval_run_metrics.obo.sql (e) requires reward_valid = true', () => {
+    const sql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'eval_run_metrics.obo.sql'), 'utf8'));
+    expect(sql).toMatch(/\bt\.reward_valid\s*=\s*true\b/i);
+  });
+
+  it('eval_run_metrics.obo.sql (f) fails closed on ungated runs via INNER JOIN latest_gate', () => {
+    const sql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'eval_run_metrics.obo.sql'), 'utf8'));
+    expect(sql).toMatch(/PARTITION\s+BY\s+run_id\s+ORDER\s+BY\s+gated_at\s+DESC/i);
+    expect(sql).toMatch(/\bINNER\s+JOIN\s+latest_gate\s+lg\s+ON\s+lg\.run_id\s*=\s*t\.run_id\b/i);
+    expect(sql).not.toMatch(/\bLEFT\s+(?:OUTER\s+)?JOIN\s+latest_gate\b/i);
+  });
+
+  it('eval_run_metrics.obo.sql (g) restricts exploded keys to metric.%', () => {
+    const sql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'eval_run_metrics.obo.sql'), 'utf8'));
+    expect(sql).toMatch(/\breward_key\s+LIKE\s+'metric\.%'/i);
   });
 });

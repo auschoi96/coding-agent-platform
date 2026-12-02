@@ -235,7 +235,167 @@ describe('EvalsPage (III-4 & III-6)', () => {
     expect(html).toContain('Deterministic Failure Clusters');
     expect(html).toContain('No flagged session clusters recorded yet');
     expect(html).not.toContain('$0');
+    expect(html).not.toContain('metric.');
   });
+
+  it('renders arm metric.* scores with n=<trial_count> and uses "measured on <n> trials" (never "improved") when verdict is not Better/Safe', () => {
+    queryState.set('integrity_summary', okState([]));
+    queryState.set('quality_summary', okState([]));
+    queryState.set('eval_arm_latency', okState([]));
+    queryState.set('eval_runs', okState([]));
+    queryState.set('session_failure_clusters', okState([]));
+    queryState.set(
+      'gate_results',
+      okState([
+        {
+          run_id: 'job-100',
+          harness: 'claude-code',
+          model: 'anthropic/cat.cap_gateway.coding_default',
+          variant: null,
+          suite: 'suites/own.yaml',
+          trigger: 'one_time',
+          verdict: 'no_baseline',
+          reasons: [],
+          mde: null,
+          pass_at_1: 0.5,
+          baseline_pass_at_1: null,
+          delta: null,
+          valid_trials: 4,
+          excluded_trials: 0,
+          est_list_cost_per_success: null,
+          gated_at: '2026-12-01T00:00:00Z',
+          card_verdict: 'incomplete',
+          card_better: 'false',
+          card_costs_more: null,
+          card_margin: '0.1',
+          card_comparison: 'job-100',
+          card_arm: 'current',
+        },
+        {
+          run_id: 'job-100-cand',
+          harness: 'claude-code',
+          model: 'anthropic/cat.cap_gateway.coding_default',
+          variant: 'arm:cand',
+          suite: 'suites/own.yaml',
+          trigger: 'one_time',
+          verdict: 'no_detectable_change',
+          reasons: [],
+          mde: 0.25,
+          pass_at_1: 0.75,
+          baseline_pass_at_1: 0.5,
+          delta: 0.25,
+          valid_trials: 4,
+          excluded_trials: 0,
+          est_list_cost_per_success: null,
+          gated_at: '2026-12-01T00:01:00Z',
+          card_verdict: 'worse',
+          card_better: 'false',
+          card_costs_more: null,
+          card_margin: '0.1',
+          card_comparison: 'job-100',
+          card_arm: 'cand',
+        },
+      ])
+    );
+    queryState.set(
+      'eval_run_metrics',
+      okState([
+        { run_id: 'job-100', metric_name: 'schema_ok', avg_score: 0.5, trial_count: 4 },
+        { run_id: 'job-100-cand', metric_name: 'schema_ok', avg_score: 0.75, trial_count: 4 },
+      ])
+    );
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <EvalsPage />
+      </MemoryRouter>
+    );
+
+    expect(html).toContain('metric.schema_ok');
+    expect(html).toContain('(n=4)');
+    expect(html).toContain('measured on 4 trials');
+    expect(html).not.toContain('improved (n=4)');
+  });
+
+  it.each(['no_breakage', 'inconclusive', 'incomplete'] as const)(
+    'uses "measured on <n> trials" and never "improved" when verdict is %s',
+    (cardVerdict) => {
+      queryState.set('integrity_summary', okState([]));
+      queryState.set('quality_summary', okState([]));
+      queryState.set('eval_arm_latency', okState([]));
+      queryState.set('eval_runs', okState([]));
+      queryState.set('session_failure_clusters', okState([]));
+      queryState.set(
+        'gate_results',
+        okState([
+          {
+            run_id: 'job-200',
+            harness: 'claude-code',
+            model: 'anthropic/cat.cap_gateway.coding_default',
+            variant: null,
+            suite: 'suites/own.yaml',
+            trigger: 'one_time',
+            verdict: 'no_baseline',
+            reasons: [],
+            mde: null,
+            pass_at_1: 0.5,
+            baseline_pass_at_1: null,
+            delta: null,
+            valid_trials: 6,
+            excluded_trials: 0,
+            est_list_cost_per_success: null,
+            gated_at: '2026-12-01T00:00:00Z',
+            card_verdict: 'incomplete',
+            card_better: 'false',
+            card_costs_more: null,
+            card_margin: '0.1',
+            card_comparison: 'job-200',
+            card_arm: 'current',
+          },
+          {
+            run_id: 'job-200-cand',
+            harness: 'claude-code',
+            model: 'anthropic/cat.cap_gateway.coding_default',
+            variant: 'arm:cand',
+            suite: 'suites/own.yaml',
+            trigger: 'one_time',
+            verdict: 'no_detectable_change',
+            reasons: [],
+            mde: 0.25,
+            pass_at_1: 0.75,
+            baseline_pass_at_1: 0.5,
+            delta: 0.25,
+            valid_trials: 6,
+            excluded_trials: 0,
+            est_list_cost_per_success: null,
+            gated_at: '2026-12-01T00:01:00Z',
+            card_verdict: cardVerdict,
+            card_better: 'false',
+            card_costs_more: null,
+            card_margin: '0.1',
+            card_comparison: 'job-200',
+            card_arm: 'cand',
+          },
+        ])
+      );
+      queryState.set(
+        'eval_run_metrics',
+        okState([
+          { run_id: 'job-200', metric_name: 'schema_ok', avg_score: 0.5, trial_count: 6 },
+          { run_id: 'job-200-cand', metric_name: 'schema_ok', avg_score: 0.75, trial_count: 6 },
+        ])
+      );
+
+      const html = renderToStaticMarkup(
+        <MemoryRouter>
+          <EvalsPage />
+        </MemoryRouter>
+      );
+
+      expect(html).toContain('measured on 6 trials');
+      expect(html).not.toContain('improved');
+    }
+  );
 });
 
 import { escapeInvisibleChars as _escapeInvisibleLensCf } from '../lib/format';

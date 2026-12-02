@@ -204,8 +204,14 @@ def test_zero_false_warnings_across_all_repo_tasks():
 def test_s3a_template_skill_and_evals_md_contracts():
     from_pr = HARBOR_DIR / "task-template" / "from-pr" / "tests"
     from_sess = HARBOR_DIR / "task-template" / "from-session" / "tests"
-    for name in ("verify.sh", "run_tests.py"):
-        assert (from_sess / name).read_bytes() == (from_pr / name).read_bytes()
+    assert (from_sess / "run_tests.py").read_bytes() == (from_pr / "run_tests.py").read_bytes()
+    runner_marker = 'python3 -I "$here/run_tests.py" "${CAP_TEST_RUNNER:-}" "$app" "$results" "${targets[@]}"\n'
+    pr_text = (from_pr / "verify.sh").read_text(encoding="utf-8")
+    sess_text = (from_sess / "verify.sh").read_text(encoding="utf-8")
+    assert runner_marker in pr_text and runner_marker in sess_text
+    assert (
+        sess_text.split(runner_marker, 1)[0] + runner_marker
+    ).replace(" metrics=${CAP_METRICS:-$here/metrics.json}\n", "\n", 1) == pr_text.split(runner_marker, 1)[0] + runner_marker
 
     toml_text = (HARBOR_DIR / "task-template" / "from-session" / "task.toml").read_text(encoding="utf-8")
     parsed = tomllib.loads(toml_text)

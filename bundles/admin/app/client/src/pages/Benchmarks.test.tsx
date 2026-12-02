@@ -4,11 +4,28 @@ import { MemoryRouter } from 'react-router';
 import { describe, expect, it, vi } from 'vitest';
 
 const jsonState = new Map<string, Record<string, unknown>>();
+const capturedButtons: Array<{ onClick?: () => unknown; disabled?: boolean; text: string }> = [];
+
+function extractNodeText(node: ReactNode): string {
+  if (typeof node === 'string' || typeof node === 'number') return String(node);
+  if (Array.isArray(node)) return node.map(extractNodeText).join('');
+  if (node && typeof node === 'object' && 'props' in node) {
+    return extractNodeText((node as { props?: { children?: ReactNode } }).props?.children);
+  }
+  return '';
+}
 
 vi.mock('@databricks/appkit-ui/react', () => {
   const passthrough = (tag: 'div' | 'span' | 'button' | 'table' | 'thead' | 'tbody' | 'tr' | 'th' | 'td') => {
-    function MockUi({ children }: { children?: ReactNode; [k: string]: unknown }) {
-      if (tag === 'button') return <button type="button">{children}</button>;
+    function MockUi({ children, ...rest }: { children?: ReactNode; [k: string]: unknown }) {
+      if (tag === 'button') {
+        capturedButtons.push({
+          onClick: typeof rest.onClick === 'function' ? (rest.onClick as () => unknown) : undefined,
+          disabled: typeof rest.disabled === 'boolean' ? rest.disabled : undefined,
+          text: extractNodeText(children),
+        });
+        return <button type="button">{children}</button>;
+      }
       if (tag === 'span') return <span>{children}</span>;
       if (tag === 'table') return <table>{children}</table>;
       if (tag === 'thead') return <thead>{children}</thead>;
@@ -169,5 +186,169 @@ describe('BenchmarksPage (III-6 cluster deep-link)', () => {
     );
 
     expect(html).toContain('Choose a session source');
+  });
+
+  it('renders Step 2 named metrics controls and Step 4 proof table when step=2/4', () => {
+    jsonState.set('sessions', { data: { sessions: [], notes: [] }, loading: false, error: null });
+    jsonState.set('examples', {
+      data: {
+        user: 'admin',
+        examples: [
+          {
+            exampleId: 'ex-1',
+            sourceKind: 'claude_code',
+            harness: 'claude-code',
+            label: 'good',
+            suiteGoal: 'Test goal',
+            workType: 'coding',
+            notes: null,
+            volumePath: '/Volumes/cat/cap_evals/benchmark_sessions/ex-1',
+            stepCount: 5,
+            createdAt: '2026-12-01T00:00:00Z',
+            createdBy: 'admin',
+            adoptedAt: null,
+            retentionExpiresAt: null,
+          },
+        ],
+        runs: [],
+        installBaseRelease: null,
+        installInputsDigest: null,
+        problem: null,
+      },
+      loading: false,
+      error: null,
+    });
+
+    // Step 2 check via window.location.search mock
+    const origWin = globalThis.window;
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: {
+        location: { search: '?step=2&exampleId=ex-1' },
+        sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+      },
+    });
+    try {
+      const htmlStep2 = renderToStaticMarkup(
+        <MemoryRouter>
+          <BenchmarksPage />
+        </MemoryRouter>
+      );
+      expect(htmlStep2).toContain('What should this benchmark measure?');
+      expect(htmlStep2).toContain('Ask assistant to suggest metrics');
+      expect(htmlStep2).toContain('Add metric (0/5)');
+    } finally {
+      Object.defineProperty(globalThis, 'window', { configurable: true, value: origWin });
+    }
+  });
+
+  it('blocks launch when a metric has a validation error and never calls fetch', async () => {
+    capturedButtons.length = 0;
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const html = renderToStaticMarkup(
+        <MemoryRouter>
+          <BenchmarksPage
+            initialState={{
+              step: 3,
+              metrics: [{ name: 'Bad-Name', description: 'ok' }],
+              costConfirmed: true,
+              previewData: {
+                previewDigest: 'a'.repeat(64),
+                pricesNote: null,
+                pricesWarning: null,
+                preview: {
+                  model: 'anthropic/test_cat.cap_gateway.coding_default',
+                  destination_model: 'claude-sonnet',
+                  suite: null,
+                  tasks: 1,
+                  attempts: 1,
+                  planned_trials: 1,
+                  sample_trials: 5,
+                  history_scope: 'model_all_suites',
+                  timing: null,
+                  known: true,
+                  per_trial_median_usd: 1.25,
+                  per_trial_p75_usd: 1.5,
+                  estimated_median_usd: 1.25,
+                  estimated_p75_usd: 1.5,
+                  price_kind: 'list',
+                  price_source: 'prices.yaml',
+                  display: '$1.25',
+                  reason: '',
+                },
+              },
+            }}
+          />
+        </MemoryRouter>
+      );
+      expect(html).toContain('Fix the named metric validation errors in Step 2 before starting generation.');
+      const launchBtn = capturedButtons.find((b) => b.text.includes('Start generation'));
+      expect(launchBtn).toBeDefined();
+      expect(launchBtn?.disabled).toBe(true);
+      await launchBtn?.onClick?.();
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('shows a one-line note in Step 4 when a metric nop score is 1.0', () => {
+    const htmlNopPass = renderToStaticMarkup(
+      <MemoryRouter>
+        <BenchmarksPage
+          initialState={{
+            step: 4,
+            genSummary: {
+              genId: 'gen-1',
+              taskSlug: 'fix-schema',
+              status: 'passed',
+              proofPassed: true,
+              advisories: 0,
+              metrics: [
+                {
+                  name: 'always_pass',
+                  description: 'Always passes on nop',
+                  tests: ['t1'],
+                  good: 1.0,
+                  weak: 1.0,
+                  nop: 1.0,
+                },
+              ],
+            },
+          }}
+        />
+      </MemoryRouter>
+    );
+    expect(htmlNopPass).toContain('this metric passes even with no change');
+
+    const htmlNopFail = renderToStaticMarkup(
+      <MemoryRouter>
+        <BenchmarksPage
+          initialState={{
+            step: 4,
+            genSummary: {
+              genId: 'gen-1',
+              taskSlug: 'fix-schema',
+              status: 'passed',
+              proofPassed: true,
+              advisories: 0,
+              metrics: [
+                {
+                  name: 'discriminating',
+                  description: 'Fails on nop',
+                  tests: ['t1'],
+                  good: 1.0,
+                  weak: 0.0,
+                  nop: 0.0,
+                },
+              ],
+            },
+          }}
+        />
+      </MemoryRouter>
+    );
+    expect(htmlNopFail).not.toContain('this metric passes even with no change');
   });
 });

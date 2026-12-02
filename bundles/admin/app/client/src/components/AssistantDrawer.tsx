@@ -564,15 +564,26 @@ export function AssistantDrawer({
   open,
   onOpenChange,
   nonModal = false,
+  prefillPrompt = null,
+  onPrefillConsumed,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   nonModal?: boolean;
+  prefillPrompt?: string | null;
+  onPrefillConsumed?: () => void;
 }) {
   const kit = useContext(KitContext);
   const { pathname, search } = useLocation();
   const pageContext = useMemo(() => extractPageContext(pathname, search), [pathname, search]);
   const [setupRevision, setSetupRevision] = useState(0);
+
+  useEffect(() => {
+    if (open && prefillPrompt) {
+      setInput(prefillPrompt);
+      onPrefillConsumed?.();
+    }
+  }, [open, prefillPrompt, onPrefillConsumed]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;

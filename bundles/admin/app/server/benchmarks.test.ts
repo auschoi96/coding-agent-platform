@@ -1533,4 +1533,125 @@ describe('PR-I1 Express route wiring (authz, TOCTOU, prices.yaml, sessions)', ()
     expect(fetchSpy).not.toHaveBeenCalled();
     expect(requestMock.mock.calls.some(([arg]) => arg.path.includes('/jobs/'))).toBe(false);
   });
+
+  it('validates and forwards named metrics in POST /api/cc/benchmarks/generate and parses metrics_json in logs', () => {
+    const valid = validateGenerateInput('generate', {
+      confirmed: true,
+      previewDigest: 'a'.repeat(64),
+      primaryExampleId: 'ex-1',
+      exampleIds: ['ex-1'],
+      taskSlug: 'fix-schema',
+      model: 'anthropic/cat.cap_gateway.coding_default',
+      metrics: [{ name: 'schema_ok', description: 'Checks UC view schema' }],
+    });
+    expect(valid.ok).toBe(true);
+    if (valid.ok) {
+      expect(valid.value.metrics).toEqual([{ name: 'schema_ok', description: 'Checks UC view schema' }]);
+    }
+
+    const badName = validateGenerateInput('generate', {
+      confirmed: true,
+      previewDigest: 'a'.repeat(64),
+      primaryExampleId: 'ex-1',
+      taskSlug: 'fix-schema',
+      model: 'anthropic/cat.cap_gateway.coding_default',
+      metrics: [{ name: 'Bad-Name', description: 'ok' }],
+    });
+    expect(badName.ok).toBe(false);
+
+    const tooManyMetrics = validateGenerateInput('generate', {
+      confirmed: true,
+      previewDigest: 'a'.repeat(64),
+      primaryExampleId: 'ex-1',
+      taskSlug: 'fix-schema',
+      model: 'anthropic/cat.cap_gateway.coding_default',
+      metrics: Array.from({ length: 6 }, (_, i) => ({ name: `m_${i}`, description: `desc ${i}` })),
+    });
+    expect(tooManyMetrics.ok).toBe(false);
+
+    const parsed = parseGenerateLogs(
+      [
+        'gen_id=gen-1 task_slug=fix-schema status=passed proof_passed=True advisories=0',
+        'metrics_json=[{"description":"Checks UC view schema","good":1.0,"name":"schema_ok","nop":0.0,"tests":["t1"],"weak":0.5}]',
+      ].join('\n')
+    );
+    expect(parsed).toEqual({
+      genId: 'gen-1',
+      taskSlug: 'fix-schema',
+      status: 'passed',
+      proofPassed: true,
+      advisories: 0,
+      metrics: [
+        {
+          name: 'schema_ok',
+          description: 'Checks UC view schema',
+          tests: ['t1'],
+          good: 1.0,
+          weak: 0.5,
+          nop: 0.0,
+        },
+      ],
+    });
+  });
+
+  it('POST /api/cc/benchmarks/generate forwards metrics_json in cap-benchmark-generate job_parameters', async () => {
+    let runNowParams: Record<string, string> | undefined;
+    const requestMock = vi.fn<(arg: MockRequestArg) => Promise<unknown>>().mockImplementation(({ path, payload }) => {
+      if (path === '/api/2.0/sql/statements' && payload?.statement === 'SELECT current_user()') {
+        return Promise.resolve(sqlSucceeded([['alice@example.invalid']]));
+      }
+      if (path === '/api/2.0/sql/statements' && payload?.statement?.includes('is_account_group_member')) {
+        return Promise.resolve(sqlSucceeded([['true']]));
+      }
+      if (path === '/api/2.0/sql/statements' && payload?.statement?.includes('FROM IDENTIFIER(:tbl)')) {
+        if (payload.statement.includes('example_id IN')) {
+          return Promise.resolve(sqlSucceeded([['ex-1']]));
+        }
+        return Promise.resolve(sqlSucceeded([]));
+      }
+      if (path === '/api/2.0/workspace/export') {
+        return Promise.resolve(
+          encodeInstallRecord({ release: SAMPLE_RELEASE, status: 'finished', inputs_digest: null })
+        );
+      }
+      if (path === '/api/2.2/jobs/list') {
+        return Promise.resolve({ jobs: [{ job_id: 902, settings: { name: 'cap-benchmark-generate' } }] });
+      }
+      if (path === '/api/2.2/jobs/run-now') {
+        runNowParams = (payload as { job_parameters?: Record<string, string> } | undefined)?.job_parameters;
+        return Promise.resolve({ run_id: 777 });
+      }
+      return Promise.reject(new Error(`Unexpected call: ${path} ${payload?.statement ?? ''}`));
+    });
+    getExecutionContextMock.mockReturnValue({
+      client: { apiClient: { request: requestMock }, config: { authenticate: vi.fn() } },
+    });
+
+    const { app, invoke } = createTestRouter();
+    registerBenchmarks(app, async (_req, fn) => fn(), env);
+
+    const previewRes = await invoke('GET', '/api/cc/benchmarks/cost-preview', {
+      query: { model: 'anthropic/example_cat.cap_gateway.coding_default' },
+    });
+    expect(previewRes.status).toBe(200);
+    const previewDigest = (previewRes.json as { previewDigest: string }).previewDigest;
+
+    const genRes = await invoke('POST', '/api/cc/benchmarks/generate', {
+      headers: { 'x-cc-action': 'generate', 'content-type': 'application/json' },
+      body: {
+        confirmed: true,
+        previewDigest,
+        primaryExampleId: 'ex-1',
+        exampleIds: ['ex-1'],
+        taskSlug: 'fix-schema',
+        model: 'anthropic/example_cat.cap_gateway.coding_default',
+        metrics: [{ name: 'schema_ok', description: 'Checks UC view schema' }],
+      },
+    });
+    expect(genRes.status).toBe(200);
+    expect(runNowParams).toBeDefined();
+    expect(runNowParams?.metrics_json).toBe(
+      JSON.stringify([{ name: 'schema_ok', description: 'Checks UC view schema' }])
+    );
+  });
 });

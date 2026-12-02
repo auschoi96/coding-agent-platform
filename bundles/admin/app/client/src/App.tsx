@@ -113,6 +113,7 @@ function Layout() {
   const { pathname } = useLocation();
   const crumb = crumbFor(pathname);
   const [assistantOpen, setAssistantOpen] = useState(false);
+  const [assistantPrefill, setAssistantPrefill] = useState<string | null>(null);
   const [tourActive, setTourActive] = useState(false);
 
   useEffect(() => {
@@ -123,7 +124,16 @@ function Layout() {
         setAssistantOpen((prev) => !prev);
       }
     };
-    const onOpenAssistant = () => setAssistantOpen(true);
+    const onOpenAssistant = (ev: Event) => {
+      const detail =
+        typeof CustomEvent !== 'undefined' && ev instanceof CustomEvent && ev.detail && typeof ev.detail === 'object'
+          ? (ev.detail as Record<string, unknown>)
+          : null;
+      if (detail && typeof detail.prompt === 'string') {
+        setAssistantPrefill(detail.prompt);
+      }
+      setAssistantOpen(true);
+    };
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener(CAP_OPEN_ASSISTANT_EVENT, onOpenAssistant);
     return () => {
@@ -264,7 +274,13 @@ function Layout() {
           <main className="flex-1 px-4 py-5 md:px-6 md:py-6 w-full max-w-[1600px] mx-auto">
             <Outlet />
           </main>
-          <AssistantDrawer open={assistantOpen} onOpenChange={setAssistantOpen} nonModal={tourActive} />
+          <AssistantDrawer
+            open={assistantOpen}
+            onOpenChange={setAssistantOpen}
+            nonModal={tourActive}
+            prefillPrompt={assistantPrefill}
+            onPrefillConsumed={() => setAssistantPrefill(null)}
+          />
           <GuidedTour onOpenAssistant={setAssistantOpen} onTourActiveChange={setTourActive} />
         </SidebarInset>
       </SidebarProvider>

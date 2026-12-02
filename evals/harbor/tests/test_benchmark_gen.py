@@ -594,7 +594,7 @@ def test_cap_benchmark_generate_job_contract_and_cli_arg_parity():
     assert job["email_notifications"] == reg["email_notifications"]
     assert job["environments"] == [{"environment_key": "harbor", "spec": reg["environments"][1]["spec"]}]
     assert [p["name"] for p in job["parameters"]] == [
-        "primary_example_id", "example_ids", "gen_id", "task_slug", "model", "work_type", "suite_goal",
+        "primary_example_id", "example_ids", "gen_id", "task_slug", "model", "work_type", "suite_goal", "metrics_json",
     ]
     [task] = job["tasks"]
     assert task["task_key"] == "generate_and_prove" and task["environment_key"] == "harbor"
