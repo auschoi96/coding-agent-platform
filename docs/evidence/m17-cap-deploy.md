@@ -3969,3 +3969,271 @@ The new Assistant drawer then answers through `cap_gateway.cap_assistant` and ke
 - No saved session: both chats were deleted from the drawer. The table, its row filter and its grants stay.
 - The new change manifest on the clients volume (the old one was replaced).
 - `cap_ops/changes/up-66ff37063984-0f5d23060dc4` was deleted, read back as gone.
+
+## Release L: Value first, the change link, named metrics, Parts & access and app speed, the upgrade applied from the page, and two defects the click-through found, on harness-sandbox-test (2026-12-02; the owner's plan, Austin's notebook runs and clicks)
+**Claim, as it runs:** the install moves from K to main after #325 as an upgrade alone, started from the main notebook with
+`mode = upgrade` and the anchor only, and approved and applied from cap-admin's Change sets page. L makes Value the command center's
+first page, links every apply row to its change set (`ci_runs.change_id`) and an approval to the eval run it relied on, adds named
+metrics to the Benchmarks wizard, Parts & access, the eval-launch broker (off by default), Codex's per-environment allowlist,
+`command_center_group`, the nightly drift check (shipped paused) and the app-speed changes. The plan is read against a prediction
+the owner signed off before approve. Script `~/.cap-dev/tmp/m17/release-l/rl.sh` (release K's `rk.sh`, adapted).
+
+**The result, in one line:**
+- **Passed:** the plan matched the prediction on every create, update and access entry, and its three unpredicted drift notes are explained
+  and harmless; the apply, the empty re-plan with no drift notes, and five deploy-history rows that each name the upgrade's change.
+- **Found live:** two defects the gates missed, `eval_run_metrics.obo.sql`'s `PARSE_SYNTAX_ERROR` and Skills' "parent is required". Both
+  are fixed in Release M, and a query check now runs before approve.
+- **Not shown:** the seed and every token-spending step of the proof (no eval run, benchmark generation or assistant turn), and no change
+  set after the upgrade.
+
+### Before staging
+1. **The commit:** `62c5e41ffb9b6cb1e42ef410f973b2c35afe9e75`, PR #325's merge commit (merged 07:12:15Z, parents `82e56c42` and
+   `9886e452`). It's a merge commit and not a squash, so every reviewed head's SHA stays reachable from main. The owner and M17 each
+   checked that its tree equals `9886e452^{tree}`, so the gate below stands for the cut.
+2. **The local gate, on `9886e452`** (hosted Actions were unavailable on billing, and Austin's rule for the day was "just use local
+   gates"):
+   - ruff 0.15.0 clean;
+   - `kit.tftest` 79/79, `env_kit` (dev) 1/1, bundle-vars 31/31, client-files 15/15. The gate script's own Terraform step didn't run
+     (zsh doesn't word-split an `env -i` held in a variable), so all four were rerun by hand at 06:38Z with an explicit `env -i`;
+   - the admin app: typecheck, ast-grep, format and build pass; vitest 852/852; lint 0 errors (the base's 3 warnings);
+   - `ops/tests` on Python 3.12 in 15 chunks: 1767 passed, none failed;
+   - `test_bootstrap.py` on Python 3.10: 543/543;
+   - `evals/harbor/tests`: 1416 passed, 65 skipped (Linux only), none failed;
+   - the tree equalled the gated patch at the end.
+3. **A pre-cut check of cc-group's explicit `admins` entry** (06:40Z, with Austin's yes; the owner's throwaway app and warehouse
+   `cap-probe-acl-064008`, both deleted and read back as gone): `Permissions.Set` accepted `admins` `CAN_USE` on both. The re-read
+   returns `admins` `CAN_USE` direct plus `CAN_MANAGE` inherited, and the CLI direct engine's read skips inherited entries, so state
+   equals config and the re-plan stays clean. L shipped cc-group's default as is.
+4. **Austin's decisions** (06:36Z): "1a, approved budget, tag name v0.0.1".
+   - **1a:** `coding_default` goes back to the repository's routing at the apply, undoing the 2026-12-01 switch to Opus 5.5 made on the
+     gateway directly. A change set can't keep Opus there, because the overlay refuses to redefine the kit's own services. A
+     `coding_opus` service for him alone was to follow by a change set.
+   - The seed budget, about $10, was approved one step at a time. None of it was spent (Part 3).
+5. **The predicted envelope**, sent to the owner before staging and re-derived for each merged head:
+   - core: `update coding_default` (the revert) and `update cap_evals_warehouse.permissions` (cc-group's explicit `admins` entry; effective
+     access unchanged);
+   - admin: `update cap_admin` (new `config.env` with the launch flag and caps) and its permissions. That includes removing `account users`
+     `CAN_USE`, which was on the app as a direct entry but in no bundle (red on the card, for Austin to confirm). Because `config.env`
+     changes, the admin stage redeploys the app, so L's code goes live there, and `admin_code` confirms it;
+   - Terraform: creates `databricks_sql_table.app_actions` (`cap_obs.app_actions_v1`) and its grant, the app's two skills-schema grants,
+     `harbor_gate_results_approvers[0]` and Codex's `policies/codex/prod/requirements.toml`; updates `ci_runs` (the new last column
+     `change_id`, in place, never a replace), the `gateway_requests` view and `install.sh`;
+   - telemetry: creates the Genie space "[cap] Value: what improved" and its `CAN_RUN` entry;
+   - evals: every Job updates, credited to the eval wheel's hash of `evals/harbor`, plus one `CAN_MANAGE_RUN` for
+     `cap-benchmark-runners-prod` on `cap_harbor_regression` and `cap_harbor_codex` each. (Release M's plan showed that the three Harbor Jobs
+     also move with `kit_commit` on every upgrade: see Release M.)
+   - **Anything else, a replace or an unpredicted access entry, was a stop.**
+6. **`rl.sh validate`** (Austin), before staging: the cached config equals the applied inputs' (`fc9f19d6…`); the telemetry bundle's log
+   reads rc 0 (07:13:16Z).
+
+### Part 1: the upgrade, from the main notebook
+1. **`stage`** (Austin, 07:14Z): `cap-kit-62c5e41ffb9b.zip`, 1267 files (cap-deploy's `release` step), anchor
+   `9bb75c69d0181112fb78619b2225d2a86a23de495b2b01598013464079a821e6`; `grants before` saved at 07:14:53Z.
+2. **The upgrade** (Austin, `mode` `upgrade` and the anchor): change `up-0f5d23060dc4-9bb75c69d018`, base
+   `(0f5d23060dc4…, fc9f19d6…)`, tree `(9bb75c69d018…, fc9f19d6…)`, files `[]`, "upgrade only: no input changes"; plan run
+   `1116917123391311`, SUCCESS in 80 s (07:18:04Z to 07:19:24Z).
+3. **The plan, against the prediction.** Envelope `4ffb423c7bb030b596a0b6cfa7c8de5493ec2662f8857a27aef4400bc6d370ea`, approvable, no
+   problems, 28 changes, nothing destructive:
+   - core {update 2, skip 21}, admin {update 2}, Terraform {create 6, update 3, 115 unchanged}, telemetry {create 2, skip 8}, evals
+     {update 13, skip 19}: the 10 Jobs, the two Job permissions and the evals dashboard (which L itself changed, in `05129e02` and
+     `5ad45090`). Every name matched the prediction, read from the run's output by the owner;
+   - the red access entries: core's two, admin's permissions, Terraform's 4 grant creates, the Genie `CAN_RUN` and the two Job
+     permissions, all predicted.
+4. **The drift notes the card showed** ("This undoes a change made outside the kit…"):
+   - **core, predicted (decision 1a):** `coding_default`'s routing, live `system.ai.databricks-claude-opus-5-5` back to the repository's
+     `claude-sonnet-5-5`, its traffic split, and its fallback back to `claude-sonnet-5`.
+   - **admin, `account users` `CAN_USE`, predicted:** the direct entry is removed.
+   - **admin, the admin's own direct entry on cap-admin, `CAN_MANAGE` to `CAN_USE`. Not predicted, and harmless:** the admin keeps
+     `CAN_MANAGE`, inherited as a workspace admin.
+   - **admin, `config.env`. Not predicted, and harmless:** cap-ci last updated the app at K's apply (2026-11-30 20:12:59Z), and the Apps API
+     never returns `env`, so the note is how the live value reads, not an outside change.
+   - **evals, the dashboard's `serialized_dashboard` hash. Not predicted:** a save in the UI or Lakeview's normalization; the apply sets
+     L's dashboard either way.
+   - **The test both last notes set for the re-plan:** if `config.env` or the dashboard planned an update again after the apply, that would
+     be perpetual drift. It didn't (Part 2).
+
+### Part 2: approve and apply from the page, then the checks
+1. **Approve:** version 14, approved 07:24:06Z, expiring 24 h later, by the admin. The eval-run field was left empty, since no eval measured
+   L.
+2. **Apply,** run `1025547682667610`, SUCCESS in 292 s (07:24:17Z to 07:29:10Z):
+   - `approved_plan` is that plan run, changes 2/2/9/2/13 (core, admin, Terraform, telemetry, evals);
+   - no `EXTERNAL_USE_SCHEMA` holder on `cap_obs`;
+   - core deployed and re-planned skip 23; admin deployed (the app's redeploy, about 96 s of the run) and re-planned skip 2; Terraform
+     applied {create 6, update 3}, with no retry step, and its final plan read "No changes"; telemetry deployed and re-planned skip 10;
+     evals deployed and re-planned skip 32;
+   - inputs reused `fc9f19d6…`; `admin_code` SUCCEEDED with the source the bundle's own (`admin_code_at` 07:29:02Z); 5 deploy-history rows
+     written.
+3. **After:**
+   - **`state upgraded`** (07:32Z): on L, `up-0f5d23060dc4-9bb75c69d018` applied at 07:27:30Z, `admin_code_at` 07:29:02Z (K's was
+     2026-11-30 20:14:10Z), inputs `fc9f19d6…` kept. The app's active deployment changed from K's (created 2026-11-30 20:12:59Z) to a new
+     SUCCEEDED one created 07:27:31Z, from the bundle's source.
+   - **The re-plan,** run `201286321894460` (07:32:19Z to 07:33:18Z): core skip 23, admin skip 2, Terraform "No changes" (124 unchanged),
+     telemetry skip 10, evals skip 32, and **no drift notes**. So `config.env` and the dashboard don't drift for ever: the "empty second
+     plan".
+   - **The deploy history:** 5 `cap_obs.ci_runs` rows for the apply run, `workflow` `cap-deploy`, `event` `workflow_dispatch`, `ref`
+     `release 9bb75c69d018`, conclusion success, and **`change_id` `up-0f5d23060dc4-9bb75c69d018` on all five**. The counts equal the
+     envelope's: core change 2, admin change 2, Terraform add 6 and change 3, telemetry add 2, evals change 13. That's the change link,
+     live.
+   - **A correction to the helper:** the first `output … noop` read stopped, because it was given the apply's run id where `noop` needs the
+     re-plan's. `rl.sh replan` now prints the exact `output <its own run id> noop` line, and `output … noop` refuses a run whose `mode`
+     isn't `plan`, with the right command. Both were tested on these runs: the apply's id is refused, and the re-plan's reads "OK: no change
+     anywhere".
+
+### Part 3: the click-through (Austin in cap-admin; 0 model tokens)
+1. **Two defects, both missed by the gates:**
+   - **Value → Your metrics failed with `PARSE_SYNTAX_ERROR`.** `eval_run_metrics.obo.sql` put its `LATERAL VIEW` before its joins. The
+     owner ran the reordered query on the warehouse (EXPLAIN and a real run).
+   - **Parts & access → Skills failed with "parent is required".** `server/parts.ts:1066` sent `catalog_name` and `schema_name`, and the API
+     wants `parent=schemas/<catalog>.<schema>`. The app's test mocks matched the wrong shape.
+   - Both went into Release M1, which also removes Value's "Explore in Genie" button at Austin's request.
+2. **What the gates now add, from those misses:** an `EXPLAIN` of every new or changed `.obo.sql` on the kit warehouse, before approve
+   (`rl.sh validate` ends with it; `rl.sh explain <commit> pre|post`). A parse error or any other failure is a stop. A table or column the
+   release itself adds is "needs the apply" before the apply, and a stop after it.
+   - The sweep supplies `:workspaceId` as AppKit does (`dist/plugins/analytics/query.js:13-15`). The owner's first sweep had reported it
+     unbound in `eval_runs.obo.sql`.
+   - Proved on L's own cut: 29 of 30 queries ok, and `eval_run_metrics` a stop with `PARSE_SYNTAX_ERROR near 'INNER'`.
+   - **What it can't see:** what the app sends to a REST API. So an app test must assert the real request shape, and Release M's Skills test
+     does (`parent` required, `catalog_name` and `schema_name` refused).
+3. **Not run:** the seed and every token step of the proof:
+   - **No eval run:** `cap-harbor-regression`'s newest runs are the two smoke runs of 2026-11-28.
+   - **No benchmark generation:** `cap-benchmark-generate` has 0 runs.
+   - **No assistant turn:** no request to `cap_gateway.cap_assistant` in the gateway's usage table from 07:25Z to 14:58Z.
+   - **No change set after the upgrade:** the applied inputs stayed `fc9f19d6…` until Release M's apply. So there was no kill and restore,
+     no access edit, no `coding_opus` and no skill published to Unity Catalog.
+   - **Who else may open cap-admin** (after `account users` was removed) wasn't settled in L. Release M's plan at 14:32Z shows no admin drift,
+     so the entry wasn't re-added by hand either.
+4. **Not captured:** the notebook's printed output; the `imported`, `state before`, `grants after`, `state runs` and `assistant` outputs (the
+   owner called the post-apply reads "clean"); the core, admin and evals validate results before staging (their logs on disk are from a
+   later rerun at 07:23Z, whose evals log holds only its header); and which click-through rows besides the two defects Austin read.
+
+### What the proof shows
+- **The upgrade from the main notebook:** the plan matched a prediction re-derived for every merged head, with three drift notes explained;
+  the apply held every stage to it, and the re-plan is empty with no drift notes.
+- **The change link, live:** every apply row in the deploy history names its change set.
+- **Not shown:** the seed and every token step (eval launch, generation and named metrics, the assistant), kill and restore live, Measure it
+  first, the drift check's run, and a skill published to Unity Catalog.
+
+### What stays
+- Approval row version 14 (append-only).
+- L's stored release in `cap_ops/releases/`, and the install's inputs unchanged (`fc9f19d6…`).
+- `cap_obs.app_actions_v1` and its grant, the app's two skills-schema grants, the approvers' `SELECT` on `harbor_gate_results`, Codex's
+  `prod/requirements.toml`, `ci_runs.change_id`, and the Genie space "[cap] Value: what improved".
+- `coding_default` back on the repository's routing (Sonnet 5.5, fallback Sonnet 5), and cap-admin without the `account users` entry.
+
+## Release M: L's two defects fixed, change-set help, a tidier Parts & access and Fleet's live view, and a `kit_commit` update the prediction missed, on harness-sandbox-test (2026-12-02; the owner's plan, Austin's notebook runs and clicks)
+**Claim, as it runs:** the install moves from L to main after #326 as an upgrade alone, the same loop as L. M is app code only:
+- **M1:** L's two defects fixed, Value's "Explore in Genie" removed, a "How a change set works" panel with a "What happens next" line per
+  state, and "Ask the assistant to explain this", with the assistant reading a change set's plan from its plan run's card.
+- **M2:** model access and rate limits moved under Harnesses & policy, the Models table's Actions column kept visible, and Fleet's "Active in
+  the last hour (as of ~25 min ago)" section.
+
+M1 alone (`96c88558`) was gated as the fallback. Austin cut the full M. Scripts `~/.cap-dev/tmp/m17/release-m/rl-m.sh` (L's `rl.sh`,
+retargeted to L as the installed release) and `~/.cap-dev/tmp/m17/ship/release-m.sh`.
+
+**The result, in one line:**
+- **Passed:** the local gate on the exact head; every query parses and resolves before and after the apply; the plan, with one correction to
+  the prediction below; the apply and the empty re-plan; five deploy-history rows naming the change; and Austin's click-through, "Click
+  through all green". Then the tag `v0.0.1`.
+- **Not shown:** the one token step (the assistant explaining a plan), and the release page, since the release workflow is blocked on
+  billing.
+
+**A correction to the prediction:** it said every stage plans 0. Evals planned 3 updates, below.
+
+### Before staging
+1. **The commit:** `4f55259cda3a0c376f352998e8fe26abbeed82f3`, PR #326's merge commit (merged 14:09:12Z, parents `62c5e41f` and
+   `9987eeb0`). Its tree equals the gated `9987eeb0^{tree}`.
+2. **The local gate, on both candidates** (hosted Actions still unavailable; the same gate as L's, with an envelope-path diff and the
+   EXPLAIN sweep added):
+
+   | | M-full `9987eeb0` (the cut) | M1 `96c88558` (the fallback) |
+   |---|---|---|
+   | ruff; `kit.tftest`, `env_kit`, bundle-vars, client-files | clean; 79, 1, 31, 15 passed | clean; 79, 1, 31, 15 passed |
+   | the app: typecheck, lint, ast-grep, format, build | pass (lint: the base's 3 warnings) | pass (the same) |
+   | the app's tests | 874/874 | 869/869 |
+   | `ops/tests` on 3.12; `test_bootstrap.py` on 3.10 | 1767; 543 | 1767; 543 |
+   | `evals/harbor/tests` | 1416 passed, 65 skipped | 1416 passed, 65 skipped |
+   | envelope paths changed since L's cut | none | none |
+   | EXPLAIN of new or changed queries | `eval_run_metrics`, `fleet_active_1h`: ok | `eval_run_metrics`: ok |
+   | the tree against the frozen patch | equal | equal |
+
+   - **The envelope-path diff:** `git diff --stat 62c5e41f <head>` over every bundle's `databricks.yml` and resources, `infra`, `config`,
+     `clients`, `policies`, `skills`, `evals/harbor`, and the app's `package.json` and `app.yml`.
+   - **The full EXPLAIN sweep of the cut's tree** against the live schema, before the apply: 31 of 31 parse and resolve.
+3. **The prediction, sent before staging:** an upgrade alone, app code only, so every stage plans 0 and Terraform says "No changes". The
+   app's code goes live at `admin_code`, since nothing in `app.yml` or `databricks.yml` changes. **It was wrong on evals** (Part 1).
+4. **`rl-m.sh validate`** (Austin, 14:10Z): core, admin and telemetry rc 0. Evals' only warning is the scratch folder's own ACL ("workspace
+   folder has permissions not configured in bundle", which strict mode counts as an error), as in K.
+
+### Part 1: the upgrade, from the main notebook
+1. **`stage`** (Austin, 14:11Z): `cap-kit-4f55259cda3a.zip`, 1268 files (cap-deploy's `release` step), anchor
+   `0da5a43be29c09df2abbbcb3a55f24bb153d619d972b035ced703088a4beefa3`; `grants before` saved at 14:11:44Z.
+2. **The upgrade** (Austin, `mode` `upgrade` and the anchor): change `up-9bb75c69d018-0da5a43be29c`, files `[]`, "upgrade only: no input
+   changes"; plan run `335774684076782`, SUCCESS in 58 s (14:32:41Z to 14:33:39Z).
+3. **The plan.** Envelope `acc143d5ae89c71ac27e12105ecb929335d99a4000d178626f7ebdc5d42ada48`, approvable, no problems, no drift notes:
+   - core {skip 23}, admin {skip 2}, Terraform "No changes" (124 unchanged), telemetry {skip 10};
+   - **evals {update 3, skip 29}:** `cap_harbor_codex`, `cap_harbor_regression` and `cap_harbor_terminus`; no access entry, no delete or
+     replace.
+4. **The miss, and why it's harmless.**
+   - In the owner's words: "the L plan's evals updates, and M's three, come from `kit_commit`; the prediction rule is in
+     `upgrade-plan-always-moves-kit-commit`".
+   - The three Jobs pass `--kit-commit ${var.kit_commit}` (`bundles/evals/resources/jobs.yml:217-218, 498-499, 657-658`), and cap-deploy
+     sets that variable to the release's commit (`bundles/evals/databricks.yml:60-64`; `deploy.py:559`, `-var=kit_commit={commit}`). The
+     commit is new on every upgrade between two commits, so the three Jobs update every time.
+   - It's a parameter value that each trial records (`harbor_trials.kit_commit`), not a resource or access change. L's evals updates were
+     this plus the eval wheel's hash and the dashboard.
+   - **The prediction's lesson, for the next release:** for an upgrade between two commits, predict evals = at least those three
+     `kit_commit` updates, plus every Job and the dashboard when `evals/harbor` or the dashboard's source changes. The envelope-path diff
+     can't see values cap-deploy injects.
+   - **Not edited:** PR #326's description still says every stage should plan nothing. It's merged, and editing it is an outward-facing
+     change that wasn't worth it; this section is the correction.
+
+### Part 2: approve and apply from the page, then the checks
+1. **Approve:** version 15, approved 14:36:06Z, by the admin. The eval-run field was left empty.
+2. **Apply,** run `294088558767305`, SUCCESS in 182 s (14:36:18Z to 14:39:21Z):
+   - `approved_plan` is that plan run, changes 0/0/0/0/3;
+   - core, admin and telemetry planned all skip and synced files only ("upgrade, plan all skip"), each re-planned skip; Terraform's apply
+     was skipped ("nothing to create"), and its final plan read "No changes";
+   - evals deployed {update 3} and re-planned skip 32;
+   - inputs reused `fc9f19d6…`; `admin_code` SUCCEEDED with the source the bundle's own (`admin_code_at` 14:39:13Z); 5 deploy-history rows
+     written.
+3. **After:**
+   - **`state upgraded`** (14:42Z): on M, `up-9bb75c69d018-0da5a43be29c` applied at 14:37:52Z, `admin_code_at` 14:39:13Z (L's was 07:29:02Z),
+     inputs `fc9f19d6…` kept. The app's active deployment is a new SUCCEEDED one, created 14:37:52Z from the bundle's source (read after the apply).
+   - **The re-plan,** run `1109366855167947` (14:40:24Z to 14:41:19Z): core skip 23, admin skip 2, Terraform "No changes" (124 unchanged),
+     telemetry skip 10, evals skip 32. The three `kit_commit` updates are gone, because the Jobs' parameter now equals the installed
+     commit.
+   - **The deploy history:** 5 `ci_runs` rows for the apply run, `ref` `release 0da5a43be29c`, conclusion success, `change_id`
+     `up-9bb75c69d018-0da5a43be29c` on all five, with evals change 3 and every other count 0, equal to the envelope's.
+   - **EXPLAIN after the apply** (`explain 4f55259c post`, M17, 15:15Z): 31 of 31 queries parse and resolve.
+
+### Part 3: the click-through (Austin in cap-admin)
+1. **"Click through all green"** (Austin, relayed by the owner), in the order the owner set:
+   - L's two defects: Value's Your metrics no longer fails, and Skills lists;
+   - the "How a change set works" panel and the "Ask the assistant to explain this" button;
+   - the Models tab (the visible Actions column) and the new "Model service policies & rate limits" panel;
+   - Fleet's "Active in the last hour (as of ~25 min ago)".
+   - The labels were read from `9987eeb0`'s code beforehand (`release-m/click-through.md`).
+2. **The one token step wasn't shown.** Austin said yes to it (the assistant explaining a plan; about $0.07 to $0.16, at most about $0.35),
+   but the gateway's usage table has no request to `cap_gateway.cap_assistant` from 07:25Z to 14:58Z (read 15:16Z). If it ran after that,
+   it isn't recorded here.
+3. **The tag:** `v0.0.1`, pushed after the click-through and pointing at `4f55259c`. `ship/tag.sh` rebuilds the release from the commit and
+   pushes only if the anchor matches the staged one (`0da5a43b…`). The release workflow's run `46909671819` failed on the hosted-runner
+   billing annotation, so the release page publishes when billing returns and the workflow is re-run. The tag is the record either way.
+
+### Found live, handed to Release N
+- **"Ask the assistant to explain this" appears after the rest of the page,** once its availability check returns. Release N reads
+  availability once, app-wide, and holds the button's space.
+- **Value's "Adoption and spend" should be the first panel** (Austin).
+- **Value's "Your metrics" is blank, correctly:** no trial carries a `metric.*` reward, and `cap-benchmark-generate` has never run here.
+  It fills the real way, with a generated benchmark, its proof, adoption, one gated run and its gate row; no row is written by hand.
+
+### What the proof shows
+- **An app-only upgrade:** the plan, apply and re-plan as expected once `kit_commit` is counted, and every query checked against the live
+  schema before and after.
+- **L's defects fixed on the install,** and M's new screens clicked through by Austin.
+- **Not shown:** the assistant reading a plan live, and the GitHub release page.
+
+### What stays
+- Approval row version 15 (append-only).
+- M's stored release in `cap_ops/releases/`, the install's inputs unchanged (`fc9f19d6…`), and the tag `v0.0.1`.
+- PR #326's description as merged (its plan sentence is corrected here).
