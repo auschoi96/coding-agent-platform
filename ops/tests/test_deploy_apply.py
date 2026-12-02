@@ -900,7 +900,7 @@ def test_rows_a_table_without_change_id_refused_are_written_once_more_without_it
     w = world()
     rc, _, client = w.run(api=lambda api: setattr(api, "statement_reply", [{"status": {"state": "FAILED"}}, {"status": {"state": "SUCCEEDED"}}]))
     first, second = client.api_client.statements
-    assert rc == 0 and "change_id" in first["statement"] and "change_id" not in second["statement"]
+    assert rc == 0 and "change_id" in first["statement"] and "change_id" not in second["statement"] and ":cid" not in second["statement"]
     assert "cid" not in {x["name"] for x in second["parameters"]} and ci_rows(SimpleNamespace(api_client=SimpleNamespace(statements=[second]))) == \
         ci_rows(SimpleNamespace(api_client=SimpleNamespace(statements=[first])))
     [said] = steps(capsys.readouterr().out, "ci_run")

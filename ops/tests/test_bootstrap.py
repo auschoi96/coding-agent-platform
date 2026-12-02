@@ -3638,6 +3638,7 @@ def test_an_approval_links_the_eval_run_it_relied_on_and_shows_what_that_run_sai
     assert gate == {"gates": f"{CATALOG}.cap_evals.harbor_gate_results", "run": "job-77"}
     read = next(st for st, _ in ws.statements if st.startswith("SELECT verdict, variant"))
     assert "QUALIFY row_number() OVER (PARTITION BY run_id ORDER BY gated_at DESC) = 1" in read  # the latest row of a repaired gate
+    assert "WHERE run_id = :run " in read and "job-77" not in read  # bound as a parameter, never in the statement's text
     assert out["approved"]["verdict"] == {"run_id": "job-77", "verdict": "regression", "variant": "change:chg-7",
                                           "gated_at": "2026-12-01 10:00:00"}
     done = next(r["detail"] for r in out["rows"] if r["step"] == "approve" and r["result"] == "DONE")
@@ -3659,6 +3660,17 @@ def test_an_eval_run_that_isnt_one_or_cant_be_read_inserts_nothing(ws, kit, verd
     out, results = approve_run(ws, kit, confirm=word, verdict=verdict)
     assert results["stopped"] == "STOP" and says in out["rows"][-1]["detail"], out["rows"][-1]
     assert ws.approval_rows == [] and "LEAKED-TEXT" not in json.dumps(out)
+    if "isn't an eval run's id" in says:  # refused by the regex before the gate table is read
+        assert not [st for st, _ in ws.statements if ":gates" in st]
+
+
+def test_a_non_approvers_eval_run_is_never_read(ws, kit):
+    """The approver check comes first: a person apply wouldn't count never gets the gate table read as them."""
+    changed(ws, kit)
+    word = not_a_member(ws, approve_word_of(approve_run(ws, kit)[0]))
+    out, results = approve_run(ws, kit, confirm=word, verdict="job-77")
+    assert results["stopped"] == "STOP" and "you aren't a direct member" in out["rows"][-1]["detail"], out["rows"][-1]
+    assert not [st for st, _ in ws.statements if ":gates" in st] and ws.approval_rows == []
 
 
 def test_a_gate_read_whose_statement_fails_is_refused_without_its_text(ws, kit):

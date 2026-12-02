@@ -1077,6 +1077,8 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
         const read = sqlCalls.find(gateRead);
         expect(read?.params).toEqual({ gates: 'cap_cat.cap_evals.harbor_gate_results', run: 'job-77' });
         expect(read?.statement).toContain('QUALIFY row_number() OVER (PARTITION BY run_id ORDER BY gated_at DESC) = 1');
+        expect(read?.statement).toContain('run_id = :run');
+        expect(read?.statement).not.toContain('job-77');
         expect(read?.inUserContext).toBe(true);
         expect(inserted()[0]?.params.verdict_id).toBe('job-77');
       });
@@ -1116,6 +1118,15 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
           "cap_cat.cap_evals.harbor_gate_results can't be read as you (permission_denied), so the eval run job-77 can't be checked"
         );
         expect(JSON.stringify(res.body)).not.toContain('LEAKED-TEXT');
+        expect(inserted()).toHaveLength(0);
+      });
+
+      it("never reads a non-approver's eval run: the approver check comes first", async () => {
+        currentUser = 'not_an_approver@example.invalid';
+        const res = await approve('job-77');
+        expect(res.status).toBe(403);
+        expect((res.body as { error: string }).error).toContain("you aren't a direct member of the approvers group");
+        expect(sqlCalls.some((c) => c.statement.includes(':gates'))).toBe(false);
         expect(inserted()).toHaveLength(0);
       });
 

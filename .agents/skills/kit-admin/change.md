@@ -148,7 +148,8 @@ tree digest, and, on an upgrade, `admin_code_at` is a time. When `false`, in thi
    nothing until a person approves it.
 7. **In the command center** (cap-admin, on a release with M7's change-set pages): hand off its page address,
    `https://<app URL>/change-sets/<id>`, never an `/api/` one (the proxy answers those with 401 before sign-in). The admin presses
-   **Plan**, reads the plan, **Approve envelope `<sha12>`**, then **Apply**, and the page shows the result. Explain the plan's stages
+   **Plan**, reads the plan, **Approve envelope `<sha12>`** (optionally with "Eval run this approval relied on": the gate `run_id` the
+   admin relied on, checked to exist and kept with the approval), then **Apply**, and the page shows the result. Explain the plan's stages
    from the page's words or from the plan run's output (below). Steps 8 to 10 are the notebook's way, for an upgrade's plan, an older
    release, or when the page says "the command center can't start runs".
    **In the notebook, plan it:** hand off the notebook's `approve` with `release` (the anchor of the release it moves to), `change` (the
