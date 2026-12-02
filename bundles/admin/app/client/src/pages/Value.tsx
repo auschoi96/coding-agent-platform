@@ -332,8 +332,10 @@ export function ValuePage() {
         key: string;
         suiteSlug: string;
         suiteName: string;
+        suiteDigest: string | null;
         harness: string | null;
         model: string | null;
+        reasoningEffort: string | null;
         variant: string | null;
         metricName: string;
         workTypeTags: string[];
@@ -346,7 +348,7 @@ export function ValuePage() {
       const suiteSlug = wt ? wt.suite_slug || wt.suite || m.run_id : m.run_id;
       const suiteName = wt ? (wt.suite ? wt.suite.replace(/^suites\//, '') : suiteSlug) : m.run_id;
       const key = wt
-        ? `${suiteSlug}::${wt.harness ?? ''}::${wt.model ?? ''}::${wt.variant ?? ''}::${m.metric_name}`
+        ? `${suiteSlug}::${wt.suite_digest ?? ''}::${wt.harness ?? ''}::${wt.model ?? ''}::${wt.reasoning_effort ?? ''}::${wt.variant ?? ''}::${m.metric_name}`
         : `run::${m.run_id}::${m.metric_name}`;
       let entry = grouped.get(key);
       if (!entry) {
@@ -354,8 +356,10 @@ export function ValuePage() {
           key,
           suiteSlug,
           suiteName,
+          suiteDigest: wt?.suite_digest ?? null,
           harness: wt?.harness ?? null,
           model: wt?.model ?? null,
+          reasoningEffort: wt?.reasoning_effort ?? null,
           variant: wt?.variant ?? null,
           metricName: m.metric_name,
           workTypeTags: wt ? (chipsBySlug.get(wt.suite_slug) ?? []) : [],
@@ -391,8 +395,10 @@ export function ValuePage() {
           key: g.key,
           suiteSlug: g.suiteSlug,
           suiteName: g.suiteName,
+          suiteDigest: g.suiteDigest,
           harness: g.harness,
           model: g.model,
+          reasoningEffort: g.reasoningEffort,
           variant: g.variant,
           metricName: g.metricName,
           workTypeTags: g.workTypeTags,
@@ -935,6 +941,7 @@ export function ValuePage() {
                       const slotParts = [
                         m.harness ? escapeInvisibleChars(m.harness) : null,
                         m.model ? escapeInvisibleChars(shortModel(m.model)) : null,
+                        m.reasoningEffort ? escapeInvisibleChars(m.reasoningEffort) : null,
                         m.variant ? escapeInvisibleChars(m.variant) : null,
                       ].filter(Boolean);
                       return (

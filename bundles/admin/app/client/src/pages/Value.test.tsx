@@ -248,9 +248,11 @@ describe('ValuePage', () => {
         {
           suite: 'suites/core.yaml',
           suite_slug: 'core',
+          suite_digest: 'sha-1',
           run_id: 'job-1',
           harness: 'claude-code',
           model: 'coding_default',
+          reasoning_effort: null,
           variant: null,
           verdict: 'no_detectable_change',
           pass_at_1: 0.7,
@@ -267,9 +269,11 @@ describe('ValuePage', () => {
         {
           suite: 'suites/protein-fold.yaml',
           suite_slug: 'protein-fold',
+          suite_digest: 'sha-2',
           run_id: 'job-2',
           harness: 'claude-code',
           model: 'coding_default',
+          reasoning_effort: null,
           variant: null,
           verdict: 'improvement',
           pass_at_1: 0.9,
@@ -558,9 +562,11 @@ describe('ValuePage', () => {
         {
           suite: null,
           suite_slug: 'unassigned',
+          suite_digest: null,
           run_id: 'job-null',
           harness: 'claude-code',
           model: 'coding_default',
+          reasoning_effort: null,
           variant: null,
           verdict: 'no_baseline',
           pass_at_1: 0.5,
@@ -719,9 +725,11 @@ describe('ValuePage', () => {
         {
           suite: 'suites/s1.yaml',
           suite_slug: 's1',
+          suite_digest: 'sha-s1',
           run_id: 'job-s1',
           harness: 'claude-code',
           model: 'coding_default',
+          reasoning_effort: null,
           variant: null,
           verdict: 'safe',
           pass_at_1: 0.8,
@@ -832,9 +840,11 @@ describe('ValuePage', () => {
         {
           suite: 'suites/protein-fold.yaml',
           suite_slug: 'protein-fold',
+          suite_digest: 'sha-1',
           run_id: 'job-1',
           harness: 'claude-code',
           model: 'coding_default',
+          reasoning_effort: 'high',
           variant: null,
           verdict: 'no_detectable_change',
           pass_at_1: 0.6,
@@ -851,9 +861,11 @@ describe('ValuePage', () => {
         {
           suite: 'suites/protein-fold.yaml',
           suite_slug: 'protein-fold',
+          suite_digest: 'sha-1',
           run_id: 'job-2',
           harness: 'claude-code',
           model: 'coding_default',
+          reasoning_effort: 'high',
           variant: null,
           verdict: 'improvement',
           pass_at_1: 0.8,
@@ -886,6 +898,7 @@ describe('ValuePage', () => {
     expect(html).toContain('Your metrics');
     expect(html).toContain('schema&lt;U+200B&gt;_ok');
     expect(html).toContain('protein-fold.yaml');
+    expect(html).toContain('claude-code · coding_default · high');
     expect(html).toContain('protein-folding-deploy');
     expect(html).toContain('82% (n=10)');
     expect(html).toContain('<svg');
@@ -905,9 +918,11 @@ describe('ValuePage', () => {
           {
             suite: 'suites/core.yaml',
             suite_slug: 'core',
+            suite_digest: 'sha-1',
             run_id: 'job-prev',
             harness: 'claude-code',
             model: 'coding_default',
+            reasoning_effort: 'high',
             variant: null,
             verdict: 'no_detectable_change',
             pass_at_1: 0.5,
@@ -924,9 +939,11 @@ describe('ValuePage', () => {
           {
             suite: 'suites/core.yaml',
             suite_slug: 'core',
+            suite_digest: 'sha-1',
             run_id: 'job-latest',
             harness: 'claude-code',
             model: 'coding_default',
+            reasoning_effort: 'high',
             variant: null,
             verdict: cardVerdict,
             pass_at_1: 0.7,
@@ -963,72 +980,80 @@ describe('ValuePage', () => {
     }
   );
 
-  it('Panel (e) scopes trends and deltas to the full gate slot (suite_slug, harness, model, variant, metric_name) and never mixes across slots', () => {
-    queryState.set('value_table_presence', ok([{ table_name: 'harbor_gate_results' }]));
-    queryState.set(
-      'value_work_types',
-      ok([
-        {
-          suite: 'suites/protein-fold.yaml',
-          suite_slug: 'protein-fold',
-          run_id: 'job-slot-a',
-          harness: 'claude-code',
-          model: 'coding_default',
-          variant: 'baseline',
-          verdict: 'safe',
-          pass_at_1: 0.6,
-          baseline_pass_at_1: 0.6,
-          delta: 0,
-          est_list_cost_per_success: null,
-          gated_at: '2026-11-30T10:00:00Z',
-          card_verdict: 'Safe',
-          card_costs_more: 'false',
-          p50_sec: 45,
-          p95_sec: 120,
-          trial_count: 10,
-        },
-        {
-          suite: 'suites/protein-fold.yaml',
-          suite_slug: 'protein-fold',
-          run_id: 'job-slot-b',
-          harness: 'claude-code',
-          model: 'coding_default',
-          variant: 'candidate',
-          verdict: 'improvement',
-          pass_at_1: 0.9,
-          baseline_pass_at_1: 0.6,
-          delta: 0.3,
-          est_list_cost_per_success: null,
-          gated_at: '2026-12-01T10:00:00Z',
-          card_verdict: 'Better',
-          card_costs_more: 'false',
-          p50_sec: 40,
-          p95_sec: 100,
-          trial_count: 10,
-        },
-      ])
-    );
-    queryState.set(
-      'eval_run_metrics',
-      ok([
-        { run_id: 'job-slot-a', metric_name: 'schema_ok', avg_score: 0.6, trial_count: 10 },
-        { run_id: 'job-slot-b', metric_name: 'schema_ok', avg_score: 0.9, trial_count: 10 },
-      ])
-    );
+  it.each([
+    { field: 'harness', a: 'claude-code', b: 'codex' },
+    { field: 'model', a: 'coding_default', b: 'coding_fast' },
+    { field: 'variant', a: 'baseline', b: 'candidate' },
+    { field: 'reasoning_effort', a: 'medium', b: 'high' },
+    { field: 'suite_digest', a: 'sha-1', b: 'sha-2' },
+  ] as const)(
+    'Panel (e) scopes trends and deltas to the full gate slot and never mixes across $field',
+    ({ field, a, b }) => {
+      const base = {
+        suite: 'suites/protein-fold.yaml',
+        suite_slug: 'protein-fold',
+        suite_digest: 'sha-1',
+        harness: 'claude-code',
+        model: 'coding_default',
+        reasoning_effort: 'high',
+        variant: 'baseline',
+        est_list_cost_per_success: null,
+        card_costs_more: 'false',
+      };
+      queryState.set('value_table_presence', ok([{ table_name: 'harbor_gate_results' }]));
+      queryState.set(
+        'value_work_types',
+        ok([
+          {
+            ...base,
+            run_id: 'job-slot-a',
+            [field]: a,
+            verdict: 'safe',
+            pass_at_1: 0.6,
+            baseline_pass_at_1: 0.6,
+            delta: 0,
+            gated_at: '2026-11-30T10:00:00Z',
+            card_verdict: 'Safe',
+            p50_sec: 45,
+            p95_sec: 120,
+            trial_count: 10,
+          },
+          {
+            ...base,
+            run_id: 'job-slot-b',
+            [field]: b,
+            verdict: 'improvement',
+            pass_at_1: 0.9,
+            baseline_pass_at_1: 0.6,
+            delta: 0.3,
+            gated_at: '2026-12-01T10:00:00Z',
+            card_verdict: 'Better',
+            p50_sec: 40,
+            p95_sec: 100,
+            trial_count: 10,
+          },
+        ])
+      );
+      queryState.set(
+        'eval_run_metrics',
+        ok([
+          { run_id: 'job-slot-a', metric_name: 'schema_ok', avg_score: 0.6, trial_count: 10 },
+          { run_id: 'job-slot-b', metric_name: 'schema_ok', avg_score: 0.9, trial_count: 10 },
+        ])
+      );
 
-    const html = renderToStaticMarkup(
-      <MemoryRouter>
-        <ValuePage />
-      </MemoryRouter>
-    );
+      const html = renderToStaticMarkup(
+        <MemoryRouter>
+          <ValuePage />
+        </MemoryRouter>
+      );
 
-    expect(html).toContain('60% (n=10)');
-    expect(html).toContain('90% (n=10)');
-    expect(html).toContain('claude-code · coding_default · baseline');
-    expect(html).toContain('claude-code · coding_default · candidate');
-    expect(html).not.toContain('improved');
-    expect(html).not.toContain('+30.0 pp');
-  });
+      expect(html).toContain('60% (n=10)');
+      expect(html).toContain('90% (n=10)');
+      expect(html).not.toContain('improved');
+      expect(html).not.toMatch(/\bpp\b/);
+    }
+  );
 
   it('Panel (e) surfaces Query execution failed when harbor_gate_results is present and eval_run_metrics fails', () => {
     queryState.set('value_table_presence', ok([{ table_name: 'harbor_gate_results' }]));

@@ -773,11 +773,15 @@ declare module "@databricks/appkit-ui/react" {
           /** @sqlType STRING */
           suite_slug: string;
           /** @sqlType STRING */
+          suite_digest: string | null;
+          /** @sqlType STRING */
           run_id: string;
           /** @sqlType STRING */
           harness: string;
           /** @sqlType STRING */
           model: string;
+          /** @sqlType STRING */
+          reasoning_effort: string | null;
           /** @sqlType STRING */
           variant: string | null;
           /** @sqlType STRING */
