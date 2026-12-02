@@ -83,10 +83,31 @@ vi.mock('@databricks/appkit-ui/react', () => ({
   SelectTrigger: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
   SelectValue: () => <span />,
   Skeleton: () => <div>Loading…</div>,
-  Table: ({ children }: { children?: ReactNode }) => <table>{children}</table>,
+  Table: ({ children, ...rest }: { children?: ReactNode; [k: string]: unknown }) => (
+    <table
+      className={typeof rest.className === 'string' ? rest.className : undefined}
+      data-testid={typeof rest['data-testid'] === 'string' ? rest['data-testid'] : undefined}
+    >
+      {children}
+    </table>
+  ),
   TableBody: ({ children }: { children?: ReactNode }) => <tbody>{children}</tbody>,
-  TableCell: ({ children }: { children?: ReactNode }) => <td>{children}</td>,
-  TableHead: ({ children }: { children?: ReactNode }) => <th>{children}</th>,
+  TableCell: ({ children, ...rest }: { children?: ReactNode; [k: string]: unknown }) => (
+    <td
+      className={typeof rest.className === 'string' ? rest.className : undefined}
+      data-testid={typeof rest['data-testid'] === 'string' ? rest['data-testid'] : undefined}
+    >
+      {children}
+    </td>
+  ),
+  TableHead: ({ children, ...rest }: { children?: ReactNode; [k: string]: unknown }) => (
+    <th
+      className={typeof rest.className === 'string' ? rest.className : undefined}
+      data-testid={typeof rest['data-testid'] === 'string' ? rest['data-testid'] : undefined}
+    >
+      {children}
+    </th>
+  ),
   TableHeader: ({ children }: { children?: ReactNode }) => <thead>{children}</thead>,
   TableRow: ({ children }: { children?: ReactNode }) => <tr>{children}</tr>,
   Tabs: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
@@ -945,6 +966,103 @@ describe('PartsPage (/parts) — fresh install, drift badge, zero-token form, Me
       dom.container
     );
     expect(dom.container.textContent).toBe('safe<U+FE0F><U+034F><U+3164><U+200B><U+202E><U+F8FF><U+E0041>end');
+    mounted.unmount();
+  });
+
+  it('M2-1: consolidates harness/policy/rate-limit controls under Harnesses & policy and keeps 4-column Models table with sticky visible 3-button Actions fitting at 1280px', () => {
+    const overview = makeFreshInstallOverview();
+    overview.models.rows[0] = {
+      ...overview.models.rows[0],
+      live: {
+        ...overview.models.rows[0].live!,
+        rateLimits: [{ key: 'USER_DEFAULT', principal: null, requests: '60', period: 'MINUTE' }],
+        callers: [{ principal: 'devs-group', privilege: 'EXECUTE', inheritedFrom: null }],
+      },
+    };
+    jsonFixtures.set('/api/cc/parts', { loading: false, error: null, data: overview });
+    jsonFixtures.set('/api/cc/parts/coverage', { loading: false, error: null, data: EMPTY_COVERAGE });
+
+    const mounted = mountReact(
+      <MemoryRouter initialEntries={['/parts']}>
+        <PartsPage />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    // Models tab: duplicate harness panel & policy columns are gone
+    const modelsTab = findElements(dom.container, (el) => el.getAttribute?.('data-testid') === 'parts-tab-models')[0];
+    expect(modelsTab).toBeDefined();
+    expect(modelsTab.textContent).not.toContain('What each harness offers developers');
+    expect(modelsTab.textContent).not.toContain('Edit harnesses');
+    expect(modelsTab.textContent).not.toContain('Edit model access');
+    expect(modelsTab.textContent).not.toContain('Offer system.ai model');
+
+    // Models table has exact 4 columns and bounded widths so 3 visible buttons fit within 1280px without horizontal scroll
+    const modelsTable = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('data-testid') === 'models-services-table'
+    )[0];
+    expect(modelsTable).toBeDefined();
+    const headers = findElements(modelsTable, (el) => el.tagName === 'TH').map((el) => (el.textContent ?? '').trim());
+    expect(headers).toEqual(['Service & status', 'Live UC routing', 'Repo / applied routing', 'Actions']);
+
+    const actionsHeader = findElements(
+      modelsTable,
+      (el) => el.getAttribute?.('data-testid') === 'models-actions-header'
+    )[0];
+    expect(actionsHeader.getAttribute?.('class')).toContain('sticky');
+    expect(actionsHeader.getAttribute?.('class')).toContain('right-0');
+
+    const actionsCell = findElements(
+      modelsTable,
+      (el) => el.getAttribute?.('data-testid') === 'models-actions-cell-coding_default'
+    )[0];
+    expect(actionsCell).toBeDefined();
+    expect(actionsCell.getAttribute?.('class')).toContain('sticky');
+    expect(actionsCell.getAttribute?.('class')).toContain('right-0');
+    // All 3 action buttons rendered directly (no hidden row menu)
+    const rowActionLabels = findElements(actionsCell, (el) => el.tagName === 'BUTTON').map((b) =>
+      (b.textContent ?? '').trim()
+    );
+    expect(rowActionLabels).toEqual(['Kill / Restore', 'Roll back to earlier version', 'Measure it first']);
+
+    // Verify sum of max-widths across all 4 columns fits inside a 1280px viewport (~1010px content width with sidebar open)
+    const firstRowCells = findElements(
+      findElements(modelsTable, (el) => el.tagName === 'TR')[1],
+      (el) => el.tagName === 'TD'
+    );
+    expect(firstRowCells).toHaveLength(4);
+    const totalMaxPx = firstRowCells.reduce((sum, td) => {
+      const m = /max-w-\[(\d+)px\]/.exec(td.getAttribute?.('class') ?? '');
+      expect(m, 'every Models table column should cap width so Actions stay visible at 1280px').not.toBeNull();
+      return sum + Number(m![1]);
+    }, 0);
+    expect(totalMaxPx).toBeLessThanOrEqual(980);
+
+    // Clicking "Policies & rate limits" navigates cleanly to Harnesses & policy tab
+    clickEl(findButton(dom.container, 'Policies & rate limits'));
+    const harnessesTab = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('data-testid') === 'parts-tab-harnesses'
+    )[0];
+    expect(harnessesTab).toBeDefined();
+
+    // All consolidated controls live under Harnesses & policy (zero capability lost)
+    expect(harnessesTab.textContent).toContain('Edit harnesses');
+    expect(harnessesTab.textContent).toContain('Edit harness settings');
+    expect(harnessesTab.textContent).toContain('Offer system.ai model');
+    expect(harnessesTab.textContent).toContain('Edit models');
+    expect(harnessesTab.textContent).toContain('default agent');
+    expect(harnessesTab.textContent).toContain('static list');
+    expect(harnessesTab.textContent).toContain('Model service policies & rate limits');
+    expect(harnessesTab.textContent).toContain('Edit model access');
+    expect(harnessesTab.textContent).toContain('60/minute user default');
+    expect(harnessesTab.textContent).toContain('devs-group');
+
+    // Moved controls still open their dialogs cleanly
+    clickEl(findButton(harnessesTab, 'Edit model access'));
+    expect(findElements(dom.container, (el) => el.getAttribute?.('role') === 'dialog').length).toBeGreaterThan(0);
+
     mounted.unmount();
   });
 });

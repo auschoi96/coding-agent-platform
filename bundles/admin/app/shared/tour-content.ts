@@ -263,8 +263,40 @@ export interface ChangesPagePlainCopy extends PagePlainCopyEntry {
   secretsEmptyState: string;
 }
 
+export interface ChangeSetHowStep {
+  id: 'draft' | 'plan' | 'approve' | 'apply' | 'check';
+  title: string;
+  who: string;
+  summary: string;
+}
+
+export type ChangeSetNextStepKey =
+  | 'drafted'
+  | 'planning'
+  | 'planned'
+  | 'approval_expired'
+  | 'approved_older'
+  | 'approved'
+  | 'applying'
+  | 'applied'
+  | 'plan_expired'
+  | 'not_approvable'
+  | 'stale'
+  | 'unreadable'
+  | 'upgrade';
+
 export interface ChangeSetsPagePlainCopy extends PagePlainCopyEntry {
   panelSubtitle: string;
+  howItWorks: {
+    title: string;
+    subtitle: string;
+    showLabel: string;
+    hideLabel: string;
+    steps: readonly ChangeSetHowStep[];
+  };
+  nextStepLabel: string;
+  upgradeExtraNote: string;
+  nextStep: Record<ChangeSetNextStepKey, string>;
 }
 
 export interface DeploymentsPagePlainCopy extends PagePlainCopyEntry {
@@ -421,6 +453,78 @@ export const PAGE_PLAIN_COPY: PagePlainCopyMap = {
       'No change sets drafted yet. Draft a proposal from Parts & access (models, tools, skills, or access), Benchmarks (adopt a task), Evaluations (promote a baseline), an upgrade notebook run, or the Assistant.',
     panelSubtitle:
       'A change set writes down a proposed change and runs a dry-run plan first. Open any change set to read its plain-language impact summary, approve it as yourself, and apply it.',
+    howItWorks: {
+      title: 'How a change set works',
+      subtitle: 'Every change to the kit goes through five steps so you see the exact changes before anything moves.',
+      showLabel: 'Show steps',
+      hideLabel: 'Hide steps',
+      steps: [
+        {
+          id: 'draft',
+          title: 'Draft',
+          who: 'You (from Parts & access, Benchmarks, Evals, the upgrade notebook, or the Assistant)',
+          summary:
+            'You propose one change to the kit. The app writes your proposal as files in a draft change set. Next: open the draft and click Plan.',
+        },
+        {
+          id: 'plan',
+          title: 'Plan',
+          who: '`cap-ci` (service account)',
+          summary:
+            'You click Plan. The service account `cap-ci` runs a dry run and changes nothing. It builds the list of changes (the envelope) and its fingerprint. Next: read the list of changes before you click Approve envelope <fingerprint>.',
+        },
+        {
+          id: 'approve',
+          title: 'Approve',
+          who: 'You (as yourself)',
+          summary:
+            'You review the list of changes and click Approve envelope <fingerprint>. The kit records your own signature on that exact list and its fingerprint. No one else can sign for you—not the assistant, not an agent, and not another admin. Next: click Apply.',
+        },
+        {
+          id: 'apply',
+          title: 'Apply',
+          who: '`cap-ci` (service account)',
+          summary:
+            'You click Apply. The service account `cap-ci` runs the approved list stage by stage (`core`, `admin`, `terraform`, `telemetry`, `evals`). It stops if anything outside your approved list appears. Next: wait for Apply to finish, then Check.',
+        },
+        {
+          id: 'check',
+          title: 'Check',
+          who: '`cap-ci` re-checks as it goes, and you can confirm',
+          summary:
+            'After each stage, `cap-ci` plans that stage again and records the result in the Job run. Next: nothing more to do. Open the Changes log for the record.',
+        },
+      ],
+    },
+    nextStepLabel: 'What happens next',
+    upgradeExtraNote: 'This change set updates the kit release itself.',
+    nextStep: {
+      drafted:
+        'You have a draft. Nothing has changed in the workspace yet. Next: click Plan so `cap-ci` builds the list of changes.',
+      planning:
+        'The service account `cap-ci` is running a dry run now. Nothing changes during Plan. Next: wait for Plan to finish, then review the list of changes.',
+      planned:
+        'You are signing this list of changes. Nothing changes in the workspace until you click Apply. Next: read the list of changes below, then click Approve envelope.',
+      approved:
+        'You signed the list of changes. Nothing has changed in the workspace yet. Next: click Apply so `cap-ci` runs your approved list.',
+      applying:
+        'The service account `cap-ci` is running your approved list stage by stage (`core`, `admin`, `terraform`, `telemetry`, `evals`). The page may blink when the app restarts at the `admin` stage. Next: wait for Apply to finish, then open the Changes log for the record.',
+      applied: 'Your approved changes are live in this workspace. Next: open the Changes log for the record.',
+      plan_expired:
+        'This plan is older than 24 hours, so the kit will not let you Approve or Apply it. Next: click Plan to build a fresh list of changes.',
+      not_approvable:
+        'This plan failed or found problems, so the kit will not let you Approve it. Next: read the error below, fix the draft, and click Plan again.',
+      approval_expired:
+        'The earlier approval expired after 24 hours. Next: click Plan to build a fresh list of changes, then approve it again.',
+      approved_older:
+        'Your earlier approval signed an older list of changes. Next: review the newer list below, then click Approve envelope before you Apply.',
+      stale:
+        'Another change was applied after this draft was created, so its base is out of date. Next: return to All change sets and start a fresh draft from the current settings.',
+      unreadable:
+        'The app could not read the files in this change set. Next: return to All change sets and recreate the draft.',
+      upgrade:
+        'The deploy job still runs an earlier release, so this page cannot run Plan yet. Next: plan it in the bootstrap notebook to update the deploy job, then return to All change sets.',
+    },
   },
   deployments: {
     title: 'Deployments',

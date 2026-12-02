@@ -31,9 +31,9 @@ function extractMarkdownHeadings(markdown: string): string[] {
 }
 
 describe('shared/admin-recipes catalog & doc-link contract', () => {
-  it('covers all 11 required topics with non-empty fields, >=2 terminal_steps, and >=1 doc_links', () => {
-    expect(ADMIN_RECIPE_TOPICS).toHaveLength(11);
-    expect(ADMIN_RECIPES).toHaveLength(11);
+  it('covers all 12 required topics with non-empty fields, >=2 terminal_steps, and >=1 doc_links', () => {
+    expect(ADMIN_RECIPE_TOPICS).toHaveLength(12);
+    expect(ADMIN_RECIPES).toHaveLength(12);
 
     const seen = new Set<string>();
     for (const topic of ADMIN_RECIPE_TOPICS) {
@@ -53,7 +53,7 @@ describe('shared/admin-recipes catalog & doc-link contract', () => {
       expect(recipe.doc_links.length).toBeGreaterThanOrEqual(1);
     }
 
-    expect(listAdminRecipeSummaries()).toHaveLength(11);
+    expect(listAdminRecipeSummaries()).toHaveLength(12);
   });
 
   it('verifies EVERY doc_links path and heading resolves to a real file and markdown heading in the repo', () => {
@@ -78,6 +78,8 @@ describe('shared/admin-recipes catalog & doc-link contract', () => {
 
   it('matches expected recipes for representative admin keyword queries', () => {
     const cases: Array<{ query: string; expectedTop: AdminRecipeTopic }> = [
+      { query: 'what is a change set and what does approve authorize', expectedTop: 'how_change_sets_work' },
+      { query: 'Explain how a change set works, in plain words', expectedTop: 'how_change_sets_work' },
       { query: 'add a model', expectedTop: 'add_governed_model' },
       { query: 'rate limit', expectedTop: 'change_rate_limits' },
       { query: 'strict tier', expectedTop: 'policy_tiers' },

@@ -1626,11 +1626,16 @@ describe('Item (9) server/parts.ts — Repo contract, LIVE-vs-repo drift, parity
       if (pathStr === '/api/2.1/unity-catalog/mcp-services')
         return { mcp_services: [{ full_name: MCP, effective_owner: 'o' }] };
       if (pathStr === '/api/2.1/unity-catalog/skills') {
-        if (q?.schema_name === 'cap_skills_stable') {
-          return { skills: [{ name: 'release-notes-v1', full_name: SKILL, finalize_time: '2026-11-01T00:00:00Z' }] };
+        if (!q?.parent || q.catalog_name !== undefined || q.schema_name !== undefined) {
+          throw new Error(
+            "INVALID_PARAMETER_VALUE: parent is required and must be of the form 'schemas/{catalog}.{schema}'"
+          );
         }
-        if (q?.schema_name === 'cap_skills_beta') {
-          return { skills: [{ name: 'beta-notes-v1', full_name: BETA_SKILL, finalize_time: '2026-11-01T00:00:00Z' }] };
+        if (q.parent === 'schemas/cap_cat.cap_skills_stable') {
+          return { skills: [{ name: `skills/${SKILL}`, finalize_time: '2026-11-01T00:00:00Z' }] };
+        }
+        if (q.parent === 'schemas/cap_cat.cap_skills_beta') {
+          return { skills: [{ name: `skills/${BETA_SKILL}`, finalize_time: '2026-11-01T00:00:00Z' }] };
         }
       }
       return {};
@@ -2123,11 +2128,34 @@ describe('Item (9) server/parts.ts — Repo contract, LIVE-vs-repo drift, parity
         expect(r.mcp[MCP]).toBe('live');
       });
 
+      it('skills listing sends parent=schemas/<catalog>.<schema> (never catalog_name/schema_name) and parses skills/<fqn> names', async () => {
+        const seenQueries: Array<Record<string, string> | undefined> = [];
+        const h = makeProbeHarness({
+          sp: (m, p, q) => {
+            if (p === '/api/2.1/unity-catalog/skills') {
+              seenQueries.push(q);
+            }
+            return healthySp(m, p, q);
+          },
+          cfg: cfgAll,
+        });
+        const res = await h.invoke<PartsOverviewResponse>('GET', '/api/cc/parts');
+        expect(res.status).toBe(200);
+        expect(res.body.skills.upgradeNote).toBeNull();
+        expect(seenQueries).toEqual([
+          { parent: 'schemas/cap_cat.cap_skills_stable', page_size: '200' },
+          { parent: 'schemas/cap_cat.cap_skills_beta', page_size: '200' },
+        ]);
+        const r = rowsOf(res);
+        expect(r.skills[SKILL]).toBe('in_sync');
+        expect(r.skills[BETA_SKILL]).toBe('in_sync');
+      });
+
       it('skills stable schema 403 only: stable skill unknown, beta skill stays in_sync', async () => {
         const h = makeProbeHarness({
           sp: failOn(
             DENIED,
-            (_m, p, q) => p === '/api/2.1/unity-catalog/skills' && q?.schema_name === 'cap_skills_stable'
+            (_m, p, q) => p === '/api/2.1/unity-catalog/skills' && q?.parent === 'schemas/cap_cat.cap_skills_stable'
           ),
           cfg: cfgAll,
         });
@@ -2140,7 +2168,7 @@ describe('Item (9) server/parts.ts — Repo contract, LIVE-vs-repo drift, parity
         const h = makeProbeHarness({
           sp: failOn(
             MISSING,
-            (_m, p, q) => p === '/api/2.1/unity-catalog/skills' && q?.schema_name === 'cap_skills_beta'
+            (_m, p, q) => p === '/api/2.1/unity-catalog/skills' && q?.parent === 'schemas/cap_cat.cap_skills_beta'
           ),
           cfg: cfgAll,
         });
@@ -2163,11 +2191,11 @@ describe('Item (9) server/parts.ts — Repo contract, LIVE-vs-repo drift, parity
         let calls = 0;
         const h = makeProbeHarness({
           sp: (m, p, q) => {
-            if (p === '/api/2.1/unity-catalog/skills' && q?.schema_name === 'cap_skills_stable') {
+            if (p === '/api/2.1/unity-catalog/skills' && q?.parent === 'schemas/cap_cat.cap_skills_stable') {
               calls += 1;
               if (calls === 1) {
                 return {
-                  skills: [{ name: 'release-notes-v1', full_name: SKILL, finalize_time: '2026-11-01T00:00:00Z' }],
+                  skills: [{ name: `skills/${SKILL}`, finalize_time: '2026-11-01T00:00:00Z' }],
                   next_page_token: 'p2',
                 };
               }

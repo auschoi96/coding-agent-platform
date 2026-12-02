@@ -21,9 +21,9 @@ SELECT
   AVG(reward_val) AS avg_score,
   COUNT(*) AS trial_count
 FROM IDENTIFIER(:catalog || '.cap_evals.harbor_trials') t
-LATERAL VIEW EXPLODE(t.rewards) AS reward_key, reward_val
 INNER JOIN latest_gate lg ON lg.run_id = t.run_id
 LEFT JOIN latest_integrity li ON li.trial_id = t.trial_id
+LATERAL VIEW EXPLODE(t.rewards) AS reward_key, reward_val
 WHERE t.reward_valid = true
   AND COALESCE(try_element_at(t.rewards, 'integrity'), 0) = 1
   AND COALESCE(li.verdict, '') <> 'hack'

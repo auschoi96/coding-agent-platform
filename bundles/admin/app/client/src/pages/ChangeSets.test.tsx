@@ -66,6 +66,7 @@ vi.mock('@/lib/kit', async () => {
   };
 });
 
+import { CAP_OPEN_ASSISTANT_EVENT } from '@/components/GettingStartedCard';
 import { SWR_KEY_PREFIX, writeSwrCache } from '../lib/swr-cache';
 import { ChangeSetsPage } from './ChangeSets';
 
@@ -94,14 +95,41 @@ async function flushMicrotasks(): Promise<void> {
   });
 }
 
-function collectTitles(node: { childNodes?: unknown[]; getAttribute?: (k: string) => string | null }): string[] {
+type MiniDomNode = {
+  childNodes?: unknown[];
+  textContent?: string;
+  getAttribute?: (k: string) => string | null;
+};
+
+function collectTitles(node: MiniDomNode): string[] {
   const out: string[] = [];
   const t = node.getAttribute?.('title');
   if (t) out.push(t);
   for (const c of node.childNodes ?? []) {
-    if (c && typeof c === 'object') out.push(...collectTitles(c as typeof node));
+    if (c && typeof c === 'object') out.push(...collectTitles(c as MiniDomNode));
   }
   return out;
+}
+
+function findByTestId(node: MiniDomNode, id: string): MiniDomNode | null {
+  if (node.getAttribute?.('data-testid') === id) return node;
+  for (const c of node.childNodes ?? []) {
+    if (c && typeof c === 'object') {
+      const hit = findByTestId(c as MiniDomNode, id);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
+function clickNode(el: MiniDomNode | null): void {
+  expect(el).not.toBeNull();
+  const entry = Object.entries(el as Record<string, unknown>).find(([k]) => k.startsWith('__reactProps$'));
+  const props = entry?.[1] as { onClick?: () => void } | undefined;
+  expect(typeof props?.onClick).toBe('function');
+  act(() => {
+    props!.onClick!();
+  });
 }
 
 describe('ChangeSetsPage SWR caching', () => {
@@ -133,12 +161,19 @@ describe('ChangeSetsPage SWR caching', () => {
     });
 
     let resolveFetch!: (value: Response) => void;
-    const fetchMock = vi.fn(
-      () =>
-        new Promise<Response>((resolve) => {
-          resolveFetch = resolve;
-        })
-    );
+    const fetchMock = vi.fn((url: string) => {
+      if (url === '/api/cc/assistant/sessions') {
+        return Promise.resolve(
+          new Response(JSON.stringify({ error: 'Forbidden' }), {
+            status: 403,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        );
+      }
+      return new Promise<Response>((resolve) => {
+        resolveFetch = resolve;
+      });
+    });
     vi.stubGlobal('fetch', fetchMock);
 
     const mounted = mountReact(<ChangeSetsPage />, dom.container);
@@ -212,5 +247,146 @@ describe('ChangeSetsPage SWR caching', () => {
     expect(store.getItem('unrelated-key')).toBe('keep');
 
     mounted.unmount();
+  });
+
+  it('opens "How a change set works" by default when the list is empty, shows all 5 steps, and collapses on click', async () => {
+    const emptyList: ChangeList = { user: 'alice@example.com', problem: null, changes: [] };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() =>
+        Promise.resolve(
+          new Response(JSON.stringify(emptyList), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        )
+      )
+    );
+
+    const mounted = mountReact(<ChangeSetsPage />, dom.container);
+    await flushMicrotasks();
+
+    const toggle = findByTestId(dom.container, 'how-change-sets-work-toggle');
+    expect(toggle).not.toBeNull();
+    expect(toggle?.getAttribute?.('aria-expanded')).toBe('true');
+
+    const stepsList = findByTestId(dom.container, 'how-change-sets-work-steps');
+    expect(stepsList).not.toBeNull();
+    const stepsText = stepsList?.textContent ?? '';
+    for (const label of ['Draft', 'Plan', 'Approve', 'Apply', 'Check']) {
+      expect(stepsText).toContain(label);
+    }
+    expect(stepsText).toContain('cap-ci');
+    expect(stepsText).toContain('Approve envelope <fingerprint>');
+    expect(stepsText).toContain('Open the Changes log for the record.');
+    expect(stepsText).not.toContain('click Plan again');
+    expect(stepsText).not.toContain('`cap-ci`'); // inline backticks rendered as <code>, never raw backticks
+
+    clickNode(toggle);
+    expect(toggle?.getAttribute?.('aria-expanded')).toBe('false');
+    expect(findByTestId(dom.container, 'how-change-sets-work-steps')).toBeNull();
+
+    mounted.unmount();
+  });
+
+  it('collapses "How a change set works" by default when change sets exist, and expands on click', async () => {
+    const nonEmpty = makeChangeList('chg-1', 'Some change');
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() =>
+        Promise.resolve(
+          new Response(JSON.stringify(nonEmpty), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        )
+      )
+    );
+
+    const mounted = mountReact(<ChangeSetsPage />, dom.container);
+    await flushMicrotasks();
+
+    const toggle = findByTestId(dom.container, 'how-change-sets-work-toggle');
+    expect(toggle).not.toBeNull();
+    expect(toggle?.getAttribute?.('aria-expanded')).toBe('false');
+    expect(findByTestId(dom.container, 'how-change-sets-work-steps')).toBeNull();
+
+    clickNode(toggle);
+    expect(toggle?.getAttribute?.('aria-expanded')).toBe('true');
+    expect(findByTestId(dom.container, 'how-change-sets-work-steps')?.textContent).toContain('Check');
+
+    mounted.unmount();
+  });
+
+  it('shows "Ask the assistant to explain this" when assistant is available and dispatches CAP_OPEN_ASSISTANT_EVENT with the list prompt', async () => {
+    const emptyList: ChangeList = { user: 'alice@example.com', problem: null, changes: [] };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string) => {
+        if (url === '/api/cc/assistant/sessions') {
+          return Promise.resolve(
+            new Response(JSON.stringify({ sessions: [], tableMissing: false }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            })
+          );
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify(emptyList), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        );
+      })
+    );
+
+    const dispatched: Array<string | null> = [];
+    const onOpen = (ev: Event) => {
+      const detail = ev instanceof CustomEvent ? (ev.detail as { prompt?: string } | null) : null;
+      dispatched.push(detail?.prompt ?? null);
+    };
+    dom.windowTarget.addEventListener(CAP_OPEN_ASSISTANT_EVENT, onOpen);
+
+    const mounted = mountReact(<ChangeSetsPage />, dom.container);
+    await flushMicrotasks();
+
+    const askBtn = findByTestId(dom.container, 'ask-assistant-explain-change-sets');
+    expect(askBtn).not.toBeNull();
+    expect(askBtn?.textContent).toContain('Ask the assistant to explain this');
+
+    clickNode(askBtn);
+    expect(dispatched).toEqual(['Explain how a change set works, in plain words']);
+
+    dom.windowTarget.removeEventListener(CAP_OPEN_ASSISTANT_EVENT, onOpen);
+    mounted.unmount();
+  });
+
+  it('hides "Ask the assistant to explain this" for non-approvers (403) or when assistant is unavailable (tableMissing), keeping panel copy intact', async () => {
+    const emptyList: ChangeList = { user: 'viewer@example.com', problem: null, changes: [] };
+    for (const assistantResponse of [
+      () => new Response(JSON.stringify({ error: 'PERMISSION_DENIED' }), { status: 403 }),
+      () => new Response(JSON.stringify({ sessions: [], tableMissing: true }), { status: 200 }),
+    ]) {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn((url: string) =>
+          Promise.resolve(
+            url === '/api/cc/assistant/sessions'
+              ? assistantResponse()
+              : new Response(JSON.stringify(emptyList), {
+                  status: 200,
+                  headers: { 'Content-Type': 'application/json' },
+                })
+          )
+        )
+      );
+
+      const mounted = mountReact(<ChangeSetsPage />, dom.container);
+      await flushMicrotasks();
+
+      expect(findByTestId(dom.container, 'ask-assistant-explain-change-sets')).toBeNull();
+      expect(findByTestId(dom.container, 'how-change-sets-work-steps')?.textContent).toContain('Draft');
+      mounted.unmount();
+    }
   });
 });

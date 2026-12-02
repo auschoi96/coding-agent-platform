@@ -11,8 +11,13 @@ const FULL_BASE_DIGEST = '111111112222222233333333444444445555555566666666777777
 
 vi.mock('@databricks/appkit-ui/react', () => {
   const passthrough = (tag: 'div' | 'span' | 'button') => {
-    function MockUi({ children }: { children?: ReactNode; [k: string]: unknown }) {
-      if (tag === 'button') return <button type="button">{children}</button>;
+    function MockUi({ children, disabled }: { children?: ReactNode; disabled?: boolean; [k: string]: unknown }) {
+      if (tag === 'button')
+        return (
+          <button type="button" disabled={Boolean(disabled)}>
+            {children}
+          </button>
+        );
       if (tag === 'span') return <span>{children}</span>;
       return <div>{children}</div>;
     }
@@ -55,6 +60,9 @@ vi.mock('@/lib/kit', () => ({
   },
 }));
 
+import { CAP_OPEN_ASSISTANT_EVENT } from '@/components/GettingStartedCard';
+import { installTestDom, mountReact } from '@/lib/test-dom';
+import { PAGE_PLAIN_COPY } from '../../../shared/tour-content';
 import { ChangeSetPage, MAX_FILE_DISPLAY_LINES, detectInvisibleUnicode, renderWithVisibleUnicode } from './ChangeSet';
 
 const SAMPLE_SHA = '11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff';
@@ -545,5 +553,398 @@ describe('ChangeSetPage full applied inputs digest', () => {
     expect(html).toContain(FULL_APPLIED_DIGEST);
     expect(html).toContain('Copy full digest');
     expect(html).not.toMatch(/\bgap\s+\d+/i);
+  });
+
+  it('renders "What happens next" for every lifecycle state and verifies every Next: control exists and is enabled on the page', () => {
+    const SHA12 = 'ffffffffffff';
+    type ControlExpectation =
+      | { kind: 'enabled-button'; label: string }
+      | { kind: 'link'; href: string; label: string }
+      | { kind: 'wait' };
+
+    const cases: Array<{
+      label: string;
+      key: string;
+      detail: ChangeDetail;
+      expectedPhrase: string;
+      control: ControlExpectation;
+    }> = [
+      {
+        label: 'drafted',
+        key: 'drafted',
+        detail: {
+          ...BASE_DETAIL,
+          change: { ...BASE_DETAIL.change, status: 'drafted' },
+          plan: null,
+          can: { plan: null, approve: 'plan it first', apply: 'plan it first' },
+        },
+        expectedPhrase: 'click Plan',
+        control: { kind: 'enabled-button', label: 'Plan' },
+      },
+      {
+        label: 'planning',
+        key: 'planning',
+        detail: {
+          ...BASE_DETAIL,
+          change: { ...BASE_DETAIL.change, status: 'running' },
+          plan: null,
+          active: [{ run: 200, mode: 'plan', change: 'chg-skill-1', state: 'RUNNING', result: null, url: null }],
+          can: { plan: 'busy', approve: 'busy', apply: 'busy' },
+        },
+        expectedPhrase: 'wait for Plan to finish',
+        control: { kind: 'wait' },
+      },
+      {
+        label: 'planned',
+        key: 'planned',
+        detail: BASE_DETAIL,
+        expectedPhrase: `click Approve envelope ${SHA12}`,
+        control: { kind: 'enabled-button', label: `Approve envelope ${SHA12}` },
+      },
+      {
+        label: 'planned upgrade (arrived planned by notebook)',
+        key: 'planned',
+        detail: {
+          ...BASE_DETAIL,
+          change: { ...BASE_DETAIL.change, status: 'planned', upgrade: true },
+        },
+        expectedPhrase: 'This change set updates the kit release itself.',
+        control: { kind: 'enabled-button', label: `Approve envelope ${SHA12}` },
+      },
+      {
+        label: 'approved_older',
+        key: 'approved_older',
+        detail: {
+          ...BASE_DETAIL,
+          change: { ...BASE_DETAIL.change, status: 'approved_older' },
+          can: { plan: null, approve: null, apply: 'approve latest first' },
+        },
+        expectedPhrase: `click Approve envelope ${SHA12}`,
+        control: { kind: 'enabled-button', label: `Approve envelope ${SHA12}` },
+      },
+      {
+        label: 'approved',
+        key: 'approved',
+        detail: {
+          ...BASE_DETAIL,
+          change: { ...BASE_DETAIL.change, status: 'approved' },
+          can: { plan: null, approve: 'approved already', apply: null },
+        },
+        expectedPhrase: 'click Apply',
+        control: { kind: 'enabled-button', label: 'Apply' },
+      },
+      {
+        label: 'applying',
+        key: 'applying',
+        detail: {
+          ...BASE_DETAIL,
+          change: { ...BASE_DETAIL.change, status: 'running' },
+          active: [{ run: 201, mode: 'apply', change: 'chg-skill-1', state: 'RUNNING', result: null, url: null }],
+          can: { plan: 'busy', approve: 'busy', apply: 'busy' },
+        },
+        expectedPhrase: 'may blink',
+        control: { kind: 'link', href: '/changes', label: 'Changes log' },
+      },
+      {
+        label: 'applied',
+        key: 'applied',
+        detail: {
+          ...BASE_DETAIL,
+          change: { ...BASE_DETAIL.change, status: 'applied' },
+          can: { plan: 'already applied', approve: 'already applied', apply: 'already applied' },
+        },
+        expectedPhrase: 'open the Changes log',
+        control: { kind: 'link', href: '/changes', label: 'Changes log' },
+      },
+      {
+        label: 'plan_expired',
+        key: 'plan_expired',
+        detail: {
+          ...BASE_DETAIL,
+          change: { ...BASE_DETAIL.change, status: 'plan_expired' },
+          can: { plan: null, approve: 'expired', apply: 'expired' },
+        },
+        expectedPhrase: 'click Plan',
+        control: { kind: 'enabled-button', label: 'Plan' },
+      },
+      {
+        label: 'approval_expired',
+        key: 'approval_expired',
+        detail: {
+          ...BASE_DETAIL,
+          change: { ...BASE_DETAIL.change, status: 'approval_expired' },
+          can: { plan: null, approve: 'expired', apply: 'expired' },
+        },
+        expectedPhrase: 'click Plan',
+        control: { kind: 'enabled-button', label: 'Plan' },
+      },
+      {
+        label: 'not_approvable',
+        key: 'not_approvable',
+        detail: {
+          ...BASE_DETAIL,
+          change: { ...BASE_DETAIL.change, status: 'not_approvable' },
+          can: { plan: null, approve: 'refused', apply: 'refused' },
+        },
+        expectedPhrase: 'click Plan',
+        control: { kind: 'enabled-button', label: 'Plan' },
+      },
+      {
+        label: 'stale',
+        key: 'stale',
+        detail: {
+          ...BASE_DETAIL,
+          change: { ...BASE_DETAIL.change, status: 'stale' },
+          can: { plan: 'stale', approve: 'stale', apply: 'stale' },
+        },
+        expectedPhrase: 'return to All change sets',
+        control: { kind: 'link', href: '/change-sets', label: 'All change sets' },
+      },
+      {
+        label: 'unreadable',
+        key: 'unreadable',
+        detail: {
+          ...BASE_DETAIL,
+          change: { ...BASE_DETAIL.change, status: 'unreadable' },
+          can: { plan: 'unreadable', approve: 'unreadable', apply: 'unreadable' },
+        },
+        expectedPhrase: 'return to All change sets',
+        control: { kind: 'link', href: '/change-sets', label: 'All change sets' },
+      },
+      {
+        label: 'upgrade (job on earlier release)',
+        key: 'upgrade',
+        detail: {
+          ...BASE_DETAIL,
+          change: { ...BASE_DETAIL.change, status: 'upgrade', upgrade: true },
+          can: { plan: 'plan in notebook', approve: 'plan in notebook', apply: 'plan in notebook' },
+        },
+        expectedPhrase: 'return to All change sets',
+        control: { kind: 'link', href: '/change-sets', label: 'All change sets' },
+      },
+    ];
+
+    for (const tc of cases) {
+      jsonState.clear();
+      jsonState.set('/api/cc/change-sets/chg-skill-1?n=0', {
+        data: tc.detail,
+        loading: false,
+        error: null,
+        nextAction: null,
+      });
+      jsonState.set('/api/cc/changes/chg-skill-1/files', {
+        data: {
+          changeId: 'chg-skill-1',
+          totalBytes: 0,
+          truncatedFileList: false,
+          files: [],
+        } satisfies ChangeSetFilesResponse,
+        loading: false,
+        error: null,
+        nextAction: null,
+      });
+
+      const html = renderPage('chg-skill-1');
+      expect(html, `${tc.label}: next-step callout`).toContain(`data-next-step-key="${tc.key}"`);
+      expect(html, `${tc.label}: phrase`).toContain(tc.expectedPhrase);
+      expect(html, `${tc.label}: no raw backticks`).not.toContain('`cap-ci`');
+
+      if (tc.control.kind === 'enabled-button') {
+        const escaped = tc.control.label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        expect(html, `${tc.label}: enabled button "${tc.control.label}"`).toMatch(
+          new RegExp(`<button type="button">${escaped}</button>`)
+        );
+      } else if (tc.control.kind === 'link') {
+        const escapedHref = tc.control.href.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const escapedLabel = tc.control.label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        expect(html, `${tc.label}: link "${tc.control.label}" -> ${tc.control.href}`).toMatch(
+          new RegExp(`<a[^>]*href="${escapedHref}"[^>]*>[\\s\\S]*?${escapedLabel}[\\s\\S]*?</a>`)
+        );
+      }
+    }
+
+    // Also verify EVERY Next: directive in Piece 1's five "How a change set works" step summaries
+    // names a control that is actually enabled / rendered in the corresponding ChangeSetPage state.
+    const stateHtmlByStepId: Record<string, ChangeDetail> = {
+      draft: {
+        ...BASE_DETAIL,
+        change: { ...BASE_DETAIL.change, status: 'drafted' },
+        plan: null,
+        can: { plan: null, approve: 'plan it first', apply: 'plan it first' },
+      },
+      plan: BASE_DETAIL,
+      approve: {
+        ...BASE_DETAIL,
+        change: { ...BASE_DETAIL.change, status: 'approved' },
+        can: { plan: null, approve: 'approved already', apply: null },
+      },
+      apply: {
+        ...BASE_DETAIL,
+        change: { ...BASE_DETAIL.change, status: 'running' },
+        active: [{ run: 201, mode: 'apply', change: 'chg-skill-1', state: 'RUNNING', result: null, url: null }],
+        can: { plan: 'busy', approve: 'busy', apply: 'busy' },
+      },
+      check: {
+        ...BASE_DETAIL,
+        change: { ...BASE_DETAIL.change, status: 'applied' },
+        can: { plan: 'already applied', approve: 'already applied', apply: 'already applied' },
+      },
+    };
+
+    for (const step of PAGE_PLAIN_COPY.changeSets.howItWorks.steps) {
+      const detail = stateHtmlByStepId[step.id];
+      expect(detail, `Missing rendered state mapping for Piece 1 step "${step.id}"`).toBeDefined();
+
+      jsonState.clear();
+      jsonState.set('/api/cc/change-sets/chg-skill-1?n=0', {
+        data: detail,
+        loading: false,
+        error: null,
+        nextAction: null,
+      });
+      jsonState.set('/api/cc/changes/chg-skill-1/files', {
+        data: {
+          changeId: 'chg-skill-1',
+          totalBytes: 0,
+          truncatedFileList: false,
+          files: [],
+        } satisfies ChangeSetFilesResponse,
+        loading: false,
+        error: null,
+        nextAction: null,
+      });
+      const html = renderPage('chg-skill-1');
+
+      const nextIdx = step.summary.indexOf('Next:');
+      expect(nextIdx, `Piece 1 step "${step.id}" must include "Next:"`).toBeGreaterThan(-1);
+      const nextClause = step.summary.slice(nextIdx);
+
+      // Every "click <Label>" in Next: must correspond to an enabled <button> in this state.
+      const clickMatches = Array.from(nextClause.matchAll(/\bclick\s+(Approve envelope <fingerprint>|Plan|Apply)\b/g));
+      for (const m of clickMatches) {
+        const expectedBtn = m[1].replace('<fingerprint>', SHA12);
+        const escapedBtn = expectedBtn.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        expect(html, `Piece 1 "${step.id}" Next: names disabled/missing button "${expectedBtn}"`).toMatch(
+          new RegExp(`<button type="button">${escapedBtn}</button>`)
+        );
+      }
+
+      // Every "Open the Changes log" in Next: must correspond to a rendered <a href="/changes"> link.
+      if (/\bOpen the Changes log\b/i.test(nextClause)) {
+        expect(html, `Piece 1 "${step.id}" Next: names missing Changes log link`).toMatch(
+          /<a[^>]*href="\/changes"[^>]*>[\s\S]*?Changes log[\s\S]*?<\/a>/
+        );
+      }
+
+      // Specifically guarantee Check (applied state, where Plan is disabled) never tells people to click Plan.
+      if (step.id === 'check') {
+        expect(nextClause).not.toMatch(/\bclick\s+Plan\b/i);
+        expect(nextClause).toContain('Open the Changes log');
+      }
+    }
+  });
+
+  it('shows "Ask the assistant to explain this" for approvers when assistant is available, dispatches prompt with change id, and hides it for non-approvers or unavailable installs', () => {
+    jsonState.set('/api/cc/change-sets/chg-skill-1?n=0', {
+      data: BASE_DETAIL,
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+    jsonState.set('/api/cc/changes/chg-skill-1/files', {
+      data: {
+        changeId: 'chg-skill-1',
+        totalBytes: 0,
+        truncatedFileList: false,
+        files: [],
+      } satisfies ChangeSetFilesResponse,
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+
+    // Unavailable (403 / error / tableMissing): hidden
+    jsonState.set('/api/cc/assistant/sessions', {
+      data: null,
+      loading: false,
+      error: 'HTTP 403',
+      nextAction: null,
+    });
+    expect(renderPage('chg-skill-1')).not.toContain('ask-assistant-explain-change-set');
+
+    jsonState.set('/api/cc/assistant/sessions', {
+      data: { sessions: [], tableMissing: true },
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+    expect(renderPage('chg-skill-1')).not.toContain('ask-assistant-explain-change-set');
+
+    // Available, but user is not in plan.approvers: hidden
+    jsonState.set('/api/cc/assistant/sessions', {
+      data: { sessions: [], tableMissing: false },
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+    jsonState.set('/api/cc/change-sets/chg-skill-1?n=0', {
+      data: { ...BASE_DETAIL, user: 'viewer@example.invalid' },
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+    expect(renderPage('chg-skill-1')).not.toContain('ask-assistant-explain-change-set');
+
+    // Available + user is an approver: shown and dispatches exact prompt
+    jsonState.set('/api/cc/change-sets/chg-skill-1?n=0', {
+      data: BASE_DETAIL,
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+    const dom = installTestDom();
+    try {
+      const dispatched: Array<string | null> = [];
+      const onOpen = (ev: Event) => {
+        const detail = ev instanceof CustomEvent ? (ev.detail as { prompt?: string } | null) : null;
+        dispatched.push(detail?.prompt ?? null);
+      };
+      dom.windowTarget.addEventListener(CAP_OPEN_ASSISTANT_EVENT, onOpen);
+      const mounted = mountReact(
+        <MemoryRouter initialEntries={['/change-sets/chg-skill-1']}>
+          <Routes>
+            <Route path="/change-sets/:id" element={<ChangeSetPage />} />
+          </Routes>
+        </MemoryRouter>,
+        dom.container
+      );
+      const stack: Array<{
+        childNodes?: unknown[];
+        getAttribute?: (k: string) => string | null;
+        textContent?: string;
+      }> = [dom.container];
+      let askBtn: (typeof stack)[number] | null = null;
+      while (stack.length > 0) {
+        const node = stack.shift()!;
+        if (node.getAttribute?.('data-testid') === 'ask-assistant-explain-change-set') {
+          askBtn = node;
+          break;
+        }
+        for (const c of node.childNodes ?? []) {
+          if (c && typeof c === 'object') stack.push(c as (typeof stack)[number]);
+        }
+      }
+      expect(askBtn).not.toBeNull();
+      expect(askBtn?.textContent).toContain('Ask the assistant to explain this');
+      const propsEntry = Object.entries(askBtn as Record<string, unknown>).find(([k]) => k.startsWith('__reactProps$'));
+      const props = propsEntry?.[1] as { onClick?: () => void } | undefined;
+      expect(typeof props?.onClick).toBe('function');
+      props!.onClick!();
+      expect(dispatched).toEqual(["Explain this change set and what I'm approving: chg-skill-1"]);
+      dom.windowTarget.removeEventListener(CAP_OPEN_ASSISTANT_EVENT, onOpen);
+      mounted.unmount();
+    } finally {
+      dom.cleanup();
+    }
   });
 });

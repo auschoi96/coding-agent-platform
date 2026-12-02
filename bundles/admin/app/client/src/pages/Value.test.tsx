@@ -6,14 +6,6 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const queryState = new Map<string, Record<string, unknown>>();
 const autoStartCalls = new Map<string, Array<boolean | undefined>>();
 const retainedSnapshots = new Map<string, Record<string, unknown>>();
-let mockBundles: Array<{ bundle: string; deployed: boolean; ids: Record<string, string> }> = [
-  { bundle: 'cap-telemetry', deployed: true, ids: { 'genie_spaces.value_what_improved': 'space-123' } },
-];
-let mockKit: Record<string, unknown> = {
-  workspaceUrl: 'https://example.databricks.com',
-  catalog: 'test_cat',
-  target: 'dev',
-};
 
 vi.mock('@databricks/appkit-ui/react', () => {
   const passthrough = (tag: 'div' | 'span' | 'button' | 'table' | 'thead' | 'tbody' | 'tr' | 'th' | 'td') => {
@@ -63,9 +55,6 @@ vi.mock('@/lib/kit', () => ({
     catalog: { __sqlType: 'STRING', value: 'test_cat' },
     env: { __sqlType: 'STRING', value: 'dev' },
   }),
-  useJson: () => ({ data: mockBundles, loading: false, error: null, nextAction: null }),
-  useKit: () => mockKit,
-  workspaceLink: (_kit: unknown, p: string) => `https://example.databricks.com${p}`,
 }));
 
 vi.mock('@/lib/swr-query', () => ({
@@ -108,14 +97,6 @@ describe('ValuePage', () => {
     queryState.clear();
     autoStartCalls.clear();
     retainedSnapshots.clear();
-    mockBundles = [
-      { bundle: 'cap-telemetry', deployed: true, ids: { 'genie_spaces.value_what_improved': 'space-123' } },
-    ];
-    mockKit = {
-      workspaceUrl: 'https://example.databricks.com',
-      catalog: 'test_cat',
-      target: 'dev',
-    };
   });
 
   it('renders populated state across all 4 panels with causal vs observed labels and unknown for unpriced costs', () => {
@@ -450,7 +431,8 @@ describe('ValuePage', () => {
     expect(html).toContain(
       'Controlled eval verdicts in isolated Sandboxes prove whether a change caused an improvement.'
     );
-    expect(html).toContain('https://example.databricks.com/genie/rooms/space-123');
+    expect(html).not.toContain('Explore in Genie');
+    expect(html).not.toContain('/genie');
     // Row-scoped causal badge: exactly 1 row in <tbody> carries Causal · Sandbox eval (linked at approval)
     // (mismatched gate_run_id !== verdict_id row must NOT get the causal badge).
     const firstTbody = html.match(/<tbody>([\s\S]*?)<\/tbody>/)?.[1] ?? '';
@@ -495,15 +477,14 @@ describe('ValuePage', () => {
       asOf: null,
       error: 'Query execution failed',
     });
-    mockBundles = [];
-
     const html = renderToStaticMarkup(
       <MemoryRouter>
         <ValuePage />
       </MemoryRouter>
     );
 
-    expect(html).toContain('https://example.databricks.com/genie');
+    expect(html).not.toContain('Explore in Genie');
+    expect(html).not.toContain('/genie');
     expect(html).toContain('No applied changes with before/after sessions yet.');
     expect(html).toContain('No own-work benchmark suites measured yet.');
     expect(html).toContain('No developer activity yet (usage rows arrive ~25–27 min after first request).');

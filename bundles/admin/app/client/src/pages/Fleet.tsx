@@ -18,12 +18,120 @@ import { PAGE_PLAIN_COPY } from '../../../shared/tour-content';
 
 const who = (requesterType: string) => (requesterType === 'USER' ? 'developers' : 'kit service principals');
 
+interface ActiveHarnessEntry {
+  codingAgent: string;
+  agents: number;
+  requests: number;
+  nullSessionRequests: number;
+}
+
+interface ActiveRequesterRow {
+  requester: string;
+  requesterType: string;
+  totalAgents: number;
+  totalRequests: number;
+  hasUnreportedSessions: boolean;
+  lastSeenAt: string;
+  harnesses: ActiveHarnessEntry[];
+}
+
+function aggregateActiveRequesters(
+  rows: ReadonlyArray<{
+    requester: string;
+    requester_type: string;
+    coding_agent: string;
+    agents: number;
+    requests: number;
+    null_session_requests: number;
+    last_seen_at: string;
+  }>
+): ActiveRequesterRow[] {
+  const byKey = new Map<string, ActiveRequesterRow>();
+  for (const r of rows) {
+    const key = `${r.requester}::${r.requester_type}`;
+    const agents = Number(r.agents ?? 0);
+    const requests = Number(r.requests ?? 0);
+    const nullReqs = Number(r.null_session_requests ?? 0);
+    const unreported = agents === 0 && nullReqs > 0;
+    const existing = byKey.get(key);
+    if (!existing) {
+      byKey.set(key, {
+        requester: r.requester,
+        requesterType: r.requester_type,
+        totalAgents: agents,
+        totalRequests: requests,
+        hasUnreportedSessions: unreported,
+        lastSeenAt: r.last_seen_at,
+        harnesses: [
+          {
+            codingAgent: r.coding_agent,
+            agents,
+            requests,
+            nullSessionRequests: nullReqs,
+          },
+        ],
+      });
+    } else {
+      existing.totalAgents += agents;
+      existing.totalRequests += requests;
+      if (unreported) existing.hasUnreportedSessions = true;
+      if (r.last_seen_at && (!existing.lastSeenAt || r.last_seen_at > existing.lastSeenAt)) {
+        existing.lastSeenAt = r.last_seen_at;
+      }
+      existing.harnesses.push({
+        codingAgent: r.coding_agent,
+        agents,
+        requests,
+        nullSessionRequests: nullReqs,
+      });
+    }
+  }
+  const out = Array.from(byKey.values());
+  for (const row of out) {
+    row.harnesses.sort(
+      (a, b) => b.agents - a.agents || b.requests - a.requests || a.codingAgent.localeCompare(b.codingAgent)
+    );
+  }
+  out.sort((a, b) => {
+    const aRank = a.requesterType === 'USER' ? 0 : 1;
+    const bRank = b.requesterType === 'USER' ? 0 : 1;
+    return (
+      aRank - bRank ||
+      b.totalAgents - a.totalAgents ||
+      b.totalRequests - a.totalRequests ||
+      a.requester.localeCompare(b.requester)
+    );
+  });
+  return out;
+}
+
+function formatByHarness(harnesses: readonly ActiveHarnessEntry[]): string {
+  return harnesses
+    .map((h) => {
+      const name = escapeInvisibleChars(h.codingAgent);
+      if (h.agents === 0 && h.nullSessionRequests > 0) {
+        return `${name} (sessions not reported)`;
+      }
+      if (h.nullSessionRequests > 0) {
+        return `${name} ${count(h.agents)} (+ untagged)`;
+      }
+      return `${name} ${count(h.agents)}`;
+    })
+    .join(', ');
+}
+
 export function FleetPage() {
   const params = useCatalogParams();
+  const active1h = useSwrAnalyticsQuery('fleet_active_1h', params);
   const versions = useSwrAnalyticsQuery('harness_versions', params);
   const fastSessions = useSwrAnalyticsQuery('fleet_sessions_fast', params);
   const sessions = useSwrAnalyticsQuery('sessions_7d', params);
   const sessionReporting = useSwrAnalyticsQuery('harness_session_reporting_7d', params);
+
+  const activeRequesters = active1h.data ? aggregateActiveRequesters(active1h.data) : null;
+  const activeUsersCount = activeRequesters ? activeRequesters.filter((r) => r.requesterType === 'USER').length : 0;
+  const activeSpsCount = activeRequesters ? activeRequesters.filter((r) => r.requesterType !== 'USER').length : 0;
+  const activeReportedAgents = activeRequesters ? activeRequesters.reduce((sum, r) => sum + r.totalAgents, 0) : 0;
 
   const silentHarnesses = (sessionReporting.data ?? [])
     .filter((r) => (r.requests_7d ?? 0) > 0 && (r.null_session_requests_7d ?? 0) === (r.requests_7d ?? 0))
@@ -127,6 +235,86 @@ export function FleetPage() {
           ))}
         </div>
       )}
+
+      <Panel
+        title="Active in the last hour (as of ~25 min ago)"
+        description="Distinct agent sessions per user and service principal across a 60-minute window ending ~25 minutes ago. Gateway usage rows arrive 20 to 25 minutes behind; names are as reported by the gateway (no prompts)."
+        source="cap_obs.gateway_requests (gateway lag ~20–25 min; cached 5 min)"
+        icon={<Activity />}
+        iconTone="primary"
+        action={
+          activeRequesters && activeRequesters.length > 0 ? (
+            <div className="flex flex-wrap items-center gap-1.5 text-xs">
+              <Badge variant="secondary" className="tabular-nums">
+                {count(activeUsersCount)} {activeUsersCount === 1 ? 'user' : 'users'}
+              </Badge>
+              {activeSpsCount > 0 && (
+                <Badge variant="outline" className="tabular-nums">
+                  {count(activeSpsCount)} {activeSpsCount === 1 ? 'service principal' : 'service principals'}
+                </Badge>
+              )}
+              <Badge variant="outline" className="tabular-nums">
+                {count(activeReportedAgents)} {activeReportedAgents === 1 ? 'reported agent' : 'reported agents'}
+              </Badge>
+            </div>
+          ) : undefined
+        }
+        asOf={active1h.asOf}
+        refreshing={active1h.refreshing}
+        flush
+      >
+        <DataState
+          data={activeRequesters}
+          loading={active1h.loading}
+          warming={active1h.warming}
+          loadingMessage="Loading active users from the last hour…"
+          error={active1h.error}
+          empty="No gateway requests recorded in the last hour (usage rows arrive ~20–25 minutes behind)."
+        >
+          {(rows) => (
+            <Table data-testid="fleet-active-1h-table">
+              <TableHeader>
+                <TableRow className="bg-muted/35 hover:bg-muted/35">
+                  <TableHead className="pl-4">Who</TableHead>
+                  <TableHead>Type</TableHead>
+                  <TableHead className="text-right">Agents</TableHead>
+                  <TableHead>By harness</TableHead>
+                  <TableHead className="text-right">Requests</TableHead>
+                  <TableHead className="pr-4">Last seen</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {rows.map((r) => (
+                  <TableRow key={`${r.requester}-${r.requesterType}`}>
+                    <TableCell className="pl-4 font-mono text-xs font-medium">
+                      {escapeInvisibleChars(r.requester)}
+                    </TableCell>
+                    <TableCell>
+                      <Badge variant={r.requesterType === 'USER' ? 'secondary' : 'outline'}>
+                        {r.requesterType === 'USER' ? 'Developer' : 'Service principal'}
+                      </Badge>
+                    </TableCell>
+                    <TableCell className="text-right tabular-nums font-medium">
+                      {r.totalAgents === 0 && r.hasUnreportedSessions ? (
+                        <span className="font-normal text-muted-foreground">sessions not reported</span>
+                      ) : r.hasUnreportedSessions ? (
+                        <span title="Excludes harnesses that do not report session ids">{count(r.totalAgents)}+</span>
+                      ) : (
+                        count(r.totalAgents)
+                      )}
+                    </TableCell>
+                    <TableCell className="text-xs text-muted-foreground">{formatByHarness(r.harnesses)}</TableCell>
+                    <TableCell className="text-right tabular-nums">{count(r.totalRequests)}</TableCell>
+                    <TableCell className="pr-4 text-muted-foreground" title={utc(r.lastSeenAt)}>
+                      {ago(r.lastSeenAt)}
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          )}
+        </DataState>
+      </Panel>
 
       <Panel
         title="Harness versions at the gateway, last 7 days"

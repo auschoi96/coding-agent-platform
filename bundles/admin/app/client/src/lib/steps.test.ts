@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { STATUS } from './changes';
-import { changeSetSteps } from './steps';
+import { changeSetNextStep, changeSetSteps, plannedChangeCount } from './steps';
 import type { ApprovalView, ChangeStatus, PlanView, RecordView, RunView } from './types';
 
 const NOW = Date.parse('2026-11-29T21:00:00Z');
@@ -181,5 +181,172 @@ describe('changeSetSteps', () => {
     );
     expect(steps.map((s) => s.state)).toEqual(['done', 'warn', 'pending', 'pending']);
     expect(steps[1].sub).toBe('Plan in the notebook');
+  });
+});
+
+describe('changeSetNextStep', () => {
+  const SHA12 = SHA.slice(0, 12);
+
+  it('covers every lifecycle key without throwing and agrees with changeSetSteps on running plan vs apply', () => {
+    const all = Object.keys(STATUS) as ChangeStatus[];
+    for (const status of all) {
+      const next = changeSetNextStep({
+        change: { id: 'cs-1', status },
+        plan: null,
+        approvals: [],
+        active: [],
+        record: null,
+      });
+      expect(next.text).toContain('Next:');
+    }
+
+    const planActive: RunView[] = [
+      { run: 500, mode: 'plan', change: 'cs-1', state: 'RUNNING', result: null, url: null },
+    ];
+    expect(
+      changeSetNextStep({
+        change: { id: 'cs-1', status: 'running' },
+        plan: null,
+        approvals: [],
+        active: planActive,
+        record: null,
+      }).key
+    ).toBe('planning');
+
+    const applyActive: RunView[] = [
+      { run: 501, mode: 'apply', change: 'cs-1', state: 'RUNNING', result: null, url: null },
+    ];
+    expect(
+      changeSetNextStep({
+        change: { id: 'cs-1', status: 'running' },
+        plan: PLAN,
+        approvals: [APPROVAL],
+        active: applyActive,
+        record: null,
+      }).key
+    ).toBe('applying');
+  });
+
+  it('planned: shows singular/plural change count, fingerprint, and exact Approve envelope <sha12> label', () => {
+    const plan0: PlanView = { ...PLAN, stages: { core: { counts: {}, deletes_and_replaces: [], access: [] } } };
+    const plan1: PlanView = {
+      ...PLAN,
+      stages: { evals: { counts: { update: 1 }, deletes_and_replaces: [], access: [] } },
+    };
+    const plan3: PlanView = {
+      ...PLAN,
+      stages: {
+        core: { counts: { update: 1 }, deletes_and_replaces: [], access: [] },
+        terraform: { counts: { create: 2 }, deletes_and_replaces: [], access: [] },
+      },
+    };
+    expect(plannedChangeCount(null)).toBeNull();
+    expect(plannedChangeCount(plan0)).toBe(0);
+    expect(plannedChangeCount(plan1)).toBe(1);
+    expect(plannedChangeCount(plan3)).toBe(3);
+
+    const n0 = changeSetNextStep({
+      change: { id: 'cs-1', status: 'planned' },
+      plan: plan0,
+      approvals: [],
+      active: [],
+      record: null,
+    });
+    expect(n0.text).toContain(`You are signing 0 resource changes (fingerprint ${SHA12}).`);
+    expect(n0.text).toContain(`click Approve envelope ${SHA12}`);
+
+    const n1 = changeSetNextStep({
+      change: { id: 'cs-1', status: 'planned' },
+      plan: plan1,
+      approvals: [],
+      active: [],
+      record: null,
+    });
+    expect(n1.text).toContain(`You are signing this 1 change (fingerprint ${SHA12}).`);
+    expect(n1.text).toContain(`click Approve envelope ${SHA12}`);
+
+    const n3 = changeSetNextStep({
+      change: { id: 'cs-1', status: 'planned' },
+      plan: plan3,
+      approvals: [],
+      active: [],
+      record: null,
+    });
+    expect(n3.text).toContain(`You are signing these 3 changes (fingerprint ${SHA12}).`);
+    expect(n3.text).toContain('Nothing changes in the workspace until you click Apply.');
+
+    const noPlan = changeSetNextStep({
+      change: { id: 'cs-1', status: 'planned' },
+      plan: null,
+      approvals: [],
+      active: [],
+      record: null,
+    });
+    expect(noPlan.text).toContain('You are signing this list of changes.');
+  });
+
+  it('approved and approved_older include fingerprint and exact next button label', () => {
+    const approved = changeSetNextStep({
+      change: { id: 'cs-1', status: 'approved' },
+      plan: PLAN,
+      approvals: [APPROVAL],
+      active: [],
+      record: null,
+    });
+    expect(approved.text).toContain(`fingerprint ${SHA12}`);
+    expect(approved.text).toContain('click Apply');
+
+    const older = changeSetNextStep({
+      change: { id: 'cs-1', status: 'approved_older' },
+      plan: PLAN,
+      approvals: [],
+      active: [],
+      record: null,
+    });
+    expect(older.text).toContain(`click Approve envelope ${SHA12}`);
+  });
+
+  it('applying lists all 5 stages and uses "may blink" (never "will blink")', () => {
+    const active: RunView[] = [{ run: 501, mode: 'apply', change: 'cs-1', state: 'RUNNING', result: null, url: null }];
+    const next = changeSetNextStep({
+      change: { id: 'cs-1', status: 'running' },
+      plan: PLAN,
+      approvals: [APPROVAL],
+      active,
+      record: null,
+    });
+    expect(next.key).toBe('applying');
+    expect(next.text).toContain('`core`, `admin`, `terraform`, `telemetry`, `evals`');
+    expect(next.text).toContain('may blink');
+    expect(next.text).not.toMatch(/\bwill blink\b/i);
+  });
+
+  it('upgrade flag adds the release-update sentence onto the normal state line (e.g. notebook-planned upgrade)', () => {
+    const next = changeSetNextStep({
+      change: { id: 'cs-upg', status: 'planned', upgrade: true },
+      plan: { ...PLAN, stages: { admin: { counts: { update: 1 }, deletes_and_replaces: [], access: [] } } },
+      approvals: [],
+      active: [],
+      record: null,
+    });
+    expect(next.key).toBe('planned');
+    expect(next.text).toContain('This change set updates the kit release itself.');
+    expect(next.text).toContain(`You are signing this 1 change (fingerprint ${SHA12}).`);
+    expect(next.text).toContain(`click Approve envelope ${SHA12}`);
+    expect(next.text).not.toContain('run Plan');
+  });
+
+  it('applied directs to the Changes log and never tells the user to click disabled Plan', () => {
+    const next = changeSetNextStep({
+      change: { id: 'cs-1', status: 'applied' },
+      plan: PLAN,
+      approvals: [APPROVAL],
+      active: [],
+      record: RECORD,
+    });
+    expect(next.key).toBe('applied');
+    expect(next.text).toContain('open the Changes log');
+    expect(next.text).not.toContain('click Plan');
+    expect(next.text).not.toMatch(/drift check/i);
   });
 });
