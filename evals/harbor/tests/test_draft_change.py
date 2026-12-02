@@ -5,7 +5,9 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 import re
+import subprocess
 import sys
 import zipfile
 from pathlib import Path
@@ -7258,3 +7260,156 @@ def test_edit_inputs_command_center_group_rules(tmp_path: Path) -> None:
                 inputs_volume=env_bad["inputs_volume"],
                 changes_volume=env_bad["changes_volume"],
             )
+
+
+# ---- cap-draft-change as the Job runs it (N-0) ----
+# cap_kit_evals.run puts only cap_harbor/ on sys.path. Run 332967781729766 failed with ModuleNotFoundError: the note's sanitizer imported
+# cap_harbor.plain_yaml before anything set the path. These run the real script in a fresh interpreter with that path (conftest's
+# run_like_job), so an import the Job can't resolve fails here too.
+DRAFT_CHANGE_PY = HARBOR_ROOT / "cap_harbor" / "draft_change.py"
+
+
+def _volume_args(dirs: dict[str, Any]) -> list[str]:
+    args = [
+        "--releases-volume", str(dirs["releases_volume"]),
+        "--inputs-volume", str(dirs["inputs_volume"]),
+        "--changes-volume", str(dirs["changes_volume"]),
+    ]
+    if "sessions_volume" in dirs:
+        args += ["--sessions-volume", str(dirs["sessions_volume"])]
+    return args
+
+
+def _job_payload(proc: Any) -> dict[str, Any]:
+    assert "No module named" not in proc.stdout + proc.stderr, proc.stdout[-1500:] + proc.stderr[-1500:]
+    lines = [line for line in proc.stdout.splitlines() if line.strip()]
+    assert lines, proc.stderr[-1500:]
+    return json.loads(lines[-1])
+
+
+@pytest.mark.parametrize("action", draft_change.ACTIONS)
+def test_job_run_with_a_note_reaches_its_own_checks_for_every_action(tmp_path: Path, run_like_job: Any, action: str) -> None:
+    dirs = {f"{d}_volume": tmp_path / d for d in ("releases", "inputs", "changes", "sessions")}
+    for d in dirs.values():
+        d.mkdir()
+    proc = run_like_job(
+        DRAFT_CHANGE_PY, "--env", ENV, *_volume_args(dirs), "--action", action,
+        "--change-id", f"job-path-{action.replace('_', '-')}", "--base-release", "0" * 64, "--note", "Job path check",
+    )
+    payload = _job_payload(proc)
+    assert proc.returncode != 0
+    assert payload["step"] == "refused"
+    assert payload["reason"]
+
+
+def test_job_run_drafts_edit_inputs_with_a_note(tmp_path: Path, run_like_job: Any) -> None:
+    dirs = _setup_inputs_env(tmp_path)
+    ops = [{"file": "kit.yaml", "op": "set", "path": ["bundles", "admin", "allow_eval_launch"], "value": "true"}]
+    proc = run_like_job(
+        DRAFT_CHANGE_PY, "--env", ENV, *_volume_args(dirs), "--action", "edit_inputs", "--change-id", "job-edit-inputs",
+        "--base-release", dirs["base_release"], "--installed-digest", dirs["installed_digest"],
+        "--edits-json", json.dumps(ops), "--note", "Turn on in-app eval launches",
+    )
+    payload = _job_payload(proc)
+    assert proc.returncode == 0, proc.stderr[-1500:]
+    assert payload["ok"] is True
+    assert payload["files"] == [f"modify config/{ENV}/kit.yaml"]
+    change = json.loads((dirs["changes_volume"] / "job-edit-inputs" / "change.json").read_text(encoding="utf-8"))
+    assert change["note"] == "Turn on in-app eval launches"
+
+
+def test_job_run_drafts_edit_inputs_without_a_note(tmp_path: Path, run_like_job: Any) -> None:
+    """With no note, the first cap_harbor import is a later one, so this pins main()'s own path setup."""
+    dirs = _setup_inputs_env(tmp_path)
+    ops = [{"file": "kit.yaml", "op": "set", "path": ["bundles", "admin", "allow_eval_launch"], "value": "true"}]
+    proc = run_like_job(
+        DRAFT_CHANGE_PY, "--env", ENV, *_volume_args(dirs), "--action", "edit_inputs", "--change-id", "job-edit-inputs-no-note",
+        "--base-release", dirs["base_release"], "--installed-digest", dirs["installed_digest"], "--edits-json", json.dumps(ops),
+    )
+    payload = _job_payload(proc)
+    assert proc.returncode == 0, proc.stderr[-1500:]
+    assert payload["files"] == [f"modify config/{ENV}/kit.yaml"]
+
+
+def test_note_sanitizer_sets_its_own_path_without_main(tmp_path: Path) -> None:
+    """find_forbidden_config_unicode is called before main()'s checks and by other callers, so it sets the path itself."""
+    code = (
+        "import importlib.util, runpy, sys\n"
+        "assert importlib.util.find_spec('cap_harbor') is None\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "ns = runpy.run_path(sys.argv[2], run_name='draft_change_as_a_library')\n"
+        "print(ns['find_forbidden_config_unicode']('ok\\u200b'))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-I", "-c", code, str(DRAFT_CHANGE_PY.parent), str(DRAFT_CHANGE_PY)],
+        cwd=tmp_path, capture_output=True, text=True, timeout=60,
+        env={"PATH": os.environ.get("PATH", ""), "HOME": str(tmp_path)},
+    )
+    assert proc.returncode == 0, proc.stderr[-1500:]
+    assert proc.stdout.strip() == "U+200B"
+
+
+def test_job_run_drafts_set_harness_models(tmp_path: Path, run_like_job: Any) -> None:
+    dirs = _setup_inputs_env(tmp_path)
+    payload_in = {
+        "agent": "CODING_AGENT_CLAUDE_CODE",
+        "model_services": ["test_cat.cap_gateway.coding_default", "test_cat.cap_gateway.coding_fast"],
+        "default_models": {
+            "default_model": "test_cat.cap_gateway.coding_default",
+            "default_sonnet_model": "test_cat.cap_gateway.coding_default",
+            "default_haiku_model": "test_cat.cap_gateway.coding_fast",
+        },
+    }
+    proc = run_like_job(
+        DRAFT_CHANGE_PY, "--env", ENV, *_volume_args(dirs), "--action", "set_harness_models", "--change-id", "job-harness",
+        "--base-release", dirs["base_release"], "--installed-digest", dirs["installed_digest"],
+        "--edits-json", json.dumps(payload_in), "--note", "Drop coding_opus from Claude Code",
+    )
+    payload = _job_payload(proc)
+    assert proc.returncode == 0, proc.stderr[-1500:]
+    assert payload["files"] == [f"modify config/{ENV}/coding-agent-config.json"]
+
+
+def test_job_run_drafts_add_model_service(tmp_path: Path, run_like_job: Any) -> None:
+    kit_no_extra = _default_realistic_kit_yaml().replace('extra_model_services: ["coding_opus"]', "extra_model_services: []")
+    cfg = json.loads(_default_realistic_coding_agent_config())
+    for entry in cfg["enabled_agents"]:
+        if entry["agent"] == "CODING_AGENT_CLAUDE_CODE":
+            entry["config"]["models"]["model_services"] = [
+                m for m in entry["config"]["models"]["model_services"] if not m.endswith(".coding_opus")
+            ]
+            entry["config"]["default_models"]["default_opus_model"] = "test_cat.cap_gateway.coding_default"
+    dirs = _setup_inputs_env(tmp_path, env="prod", kit_yaml=kit_no_extra, coding_agent_config=json.dumps(cfg, indent=2) + "\n")
+    payload_in = {
+        "service_name": "coding_opus",
+        "primary_model": "system.ai.databricks-claude-opus-5-5",
+        "fallback_model": "system.ai.databricks-claude-sonnet-5-5",
+        "acknowledged_fallback_compatibility": True,
+        "comment": "Opt-in Opus 5.5 service",
+        "add_to_extra_model_services": True,
+        "add_to_claude_models": True,
+        "add_to_codex_models": False,
+        "model_label": "Opus 5.5",
+    }
+    proc = run_like_job(
+        DRAFT_CHANGE_PY, "--env", "prod", *_volume_args(dirs), "--action", "add_model_service", "--change-id", "job-add-opus",
+        "--base-release", dirs["base_release"], "--installed-digest", dirs["installed_digest"],
+        "--edits-json", json.dumps(payload_in), "--note", "Add coding_opus",
+    )
+    payload = _job_payload(proc)
+    assert proc.returncode == 0, proc.stderr[-1500:]
+    assert payload["ok"] is True
+    assert (dirs["changes_volume"] / "job-add-opus" / "files" / "bundles" / "core" / "resources" / "model_services_prod.yml").is_file()
+
+
+def test_job_run_drafts_adopt(tmp_path: Path, run_like_job: Any) -> None:
+    dirs = _setup_env(tmp_path)
+    proc = run_like_job(
+        DRAFT_CHANGE_PY, "--env", ENV, *_volume_args(dirs), "--action", "adopt", "--change-id", "job-adopt",
+        "--base-release", dirs["base_release"], "--installed-digest", dirs["installed_digest"],
+        "--primary-example-id", "ex-1", "--gen-id", "gen-1", "--task-slug", "sample-task", "--work-type", "bugfix",
+        "--note", "Adopt sample task",
+    )
+    payload = _job_payload(proc)
+    assert proc.returncode == 0, proc.stderr[-1500:]
+    assert "add evals/harbor/tasks/custom/sample-task/task.toml" in payload["files"]

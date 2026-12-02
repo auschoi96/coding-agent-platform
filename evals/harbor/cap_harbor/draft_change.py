@@ -128,6 +128,7 @@ def _reject_forbidden_config_unicode_recursive(obj: Any, where: str) -> None:
 
 def find_forbidden_config_unicode(value: str) -> str | None:
     """Return U+XXXX for the first forbidden control (Cc: C0/DEL/C1), Cf, Co, Tag, or pinned Unicode 15.1 Default_Ignorable character, else None."""
+    _ensure_harbor_path()
     from cap_harbor.plain_yaml import _is_pinned_unicode_15_1_cf_or_default_ignorable
 
     for ch in value:
@@ -5276,6 +5277,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> None:
+    # cap-draft-change runs this file through cap_kit_evals.run, which puts only this file's folder on sys.path.
+    _ensure_harbor_path()
     a = build_parser().parse_args(argv)
     try:
         result = draft_change(
