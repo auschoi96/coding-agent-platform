@@ -1183,4 +1183,35 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     );
     expect(offenders).toEqual([]);
   });
+
+  it('pins fleet_active_1h.obo.sql to gateway_requests only (INTERVAL 85 MINUTES, zero trace join, zero prompts, analytics.d.ts parity)', () => {
+    const rawSql = fs.readFileSync(path.join(QUERIES_DIR, 'fleet_active_1h.obo.sql'), 'utf8');
+    const sql = stripSqlComments(rawSql);
+    expect(sql).toMatch(/cap_obs\.gateway_requests/i);
+    expect(sql).not.toMatch(/agent_sessions|agent_turns|traces/i);
+    expect(sql).not.toMatch(/\b(prompt|transcript|user_agent|exception_message)\b/i);
+    expect(sql).toMatch(/INTERVAL\s+85\s+MINUTES/i);
+    expect(sql).toMatch(/COUNT\s*\(\s*DISTINCT\s+client_session_id\s*\)/i);
+    expect(sql).toMatch(/COUNT_IF\s*\(\s*client_session_id\s+IS\s+NULL\s*\)/i);
+    expect(sql).toMatch(/GROUP\s+BY\s+requester\s*,\s*requester_type\s*,\s*coding_agent/i);
+
+    const { columns, hasWildcard } = extractSelectOutputColumns(rawSql, schemas);
+    expect(hasWildcard).toBe(false);
+    const sqlCols = [...columns].sort();
+
+    const analyticsDts = fs.readFileSync(path.resolve(QUERIES_DIR, '../../shared/appkit-types/analytics.d.ts'), 'utf8');
+    const blockMatch = analyticsDts.match(/fleet_active_1h:\s*\{[\s\S]*?result:\s*Array<\{([\s\S]*?)\}>;/);
+    expect(blockMatch).not.toBeNull();
+    const dtsCols = [...blockMatch![1].matchAll(/^\s*([a-zA-Z_][a-zA-Z0-9_]*):/gm)].map((m) => m[1]).sort();
+    expect(sqlCols).toEqual([
+      'agents',
+      'coding_agent',
+      'last_seen_at',
+      'null_session_requests',
+      'requester',
+      'requester_type',
+      'requests',
+    ]);
+    expect(sqlCols).toEqual(dtsCols);
+  });
 });

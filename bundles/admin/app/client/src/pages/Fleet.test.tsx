@@ -326,4 +326,123 @@ describe('FleetPage', () => {
     // Session count stays 5 (no estimated sessions added).
     expect(html.match(/>5</g)?.length).toBe(2);
   });
+
+  it('M2-2: renders "Active in the last hour (as of ~25 min ago)" with one row per user, service principals, and gap-87 "sessions not reported"', () => {
+    queryState.clear();
+    queryState.set('fleet_active_1h', {
+      data: [
+        {
+          requester: 'alice@example.com',
+          requester_type: 'USER',
+          coding_agent: 'claude-code',
+          agents: 2,
+          requests: 30,
+          null_session_requests: 0,
+          last_seen_at: '2026-12-02T07:35:00Z',
+        },
+        {
+          requester: 'alice@example.com',
+          requester_type: 'USER',
+          coding_agent: 'codex',
+          agents: 1,
+          requests: 12,
+          null_session_requests: 0,
+          last_seen_at: '2026-12-02T07:30:00Z',
+        },
+        {
+          requester: 'bob@example.com',
+          requester_type: 'USER',
+          coding_agent: 'antigravity',
+          agents: 0,
+          requests: 18,
+          null_session_requests: 18,
+          last_seen_at: '2026-12-02T07:32:00Z',
+        },
+        {
+          requester: 'carol@example.com',
+          requester_type: 'USER',
+          coding_agent: 'claude-code',
+          agents: 2,
+          requests: 10,
+          null_session_requests: 0,
+          last_seen_at: '2026-12-02T07:34:00Z',
+        },
+        {
+          requester: 'carol@example.com',
+          requester_type: 'USER',
+          coding_agent: 'antigravity',
+          agents: 0,
+          requests: 7,
+          null_session_requests: 7,
+          last_seen_at: '2026-12-02T07:33:00Z',
+        },
+        {
+          requester: 'cap-probe-sp',
+          requester_type: 'SERVICE_PRINCIPAL',
+          coding_agent: 'claude-code',
+          agents: 1,
+          requests: 4,
+          null_session_requests: 0,
+          last_seen_at: '2026-12-02T07:25:00Z',
+        },
+      ],
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: 'as of just now',
+      error: null,
+    });
+    queryState.set('harness_versions', loadingState());
+    queryState.set('fleet_sessions_fast', loadingState());
+    queryState.set('sessions_7d', loadingState());
+
+    const html = renderToStaticMarkup(<FleetPage />);
+    expect(SWR_ALLOWED_QUERY_KEYS.has('fleet_active_1h')).toBe(true);
+    expect(html).toContain('Active in the last hour (as of ~25 min ago)');
+    expect(html).not.toMatch(/right now/i);
+    expect(html).toContain('cap_obs.gateway_requests (gateway lag ~20–25 min; cached 5 min)');
+    expect(html).toContain('3 users');
+    expect(html).toContain('1 service principal');
+    expect(html).toContain('6 reported agents');
+
+    // One row per user (alice appears once with total Agents = 3 and By harness = "claude-code 2, codex 1")
+    expect(html.match(/alice@example\.com/g)?.length).toBe(1);
+    expect(html).toContain('claude-code 2, codex 1');
+    expect(html).toContain('<td>42</td>'); // 30 + 12 requests aggregated
+
+    // Gap 87 Antigravity-only user shows "sessions not reported" (never a misleading 0)
+    expect(html.match(/bob@example\.com/g)?.length).toBe(1);
+    expect(html).toContain('antigravity (sessions not reported)');
+    expect(html).toMatch(
+      /bob@example\.com<\/td><td><span>Developer<\/span><\/td><td><span[^>]*>sessions not reported<\/span><\/td>/
+    );
+    expect(html).not.toMatch(/bob@example\.com<\/td><td><span>Developer<\/span><\/td><td>0<\/td>/);
+
+    // Mixed user (claude-code + antigravity) shows 2+ and both harnesses
+    expect(html.match(/carol@example\.com/g)?.length).toBe(1);
+    expect(html).toContain('claude-code 2, antigravity (sessions not reported)');
+    expect(html).toContain('>2+<');
+
+    // Service principal rendered on its own row with "Service principal" type
+    expect(html).toContain('cap-probe-sp');
+    expect(html).toContain('Service principal');
+  });
+
+  it('M2-2: renders honest empty state when no gateway requests occurred in the last hour', () => {
+    queryState.clear();
+    queryState.set('fleet_active_1h', {
+      data: [],
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: null,
+    });
+    queryState.set('harness_versions', loadingState());
+    queryState.set('fleet_sessions_fast', loadingState());
+    queryState.set('sessions_7d', loadingState());
+
+    const html = renderToStaticMarkup(<FleetPage />);
+    expect(html).toContain('No gateway requests recorded in the last hour (usage rows arrive ~20–25 minutes behind).');
+  });
 });

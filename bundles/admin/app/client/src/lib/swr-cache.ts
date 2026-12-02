@@ -19,6 +19,7 @@ export const SWR_ALLOWED_QUERY_KEYS: ReadonlySet<string> = new Set([
   'eval_arm_latency',
   'eval_run_metrics',
   'eval_runs',
+  'fleet_active_1h',
   'fleet_sessions_fast',
   'gate_results',
   'gateway_24h',
