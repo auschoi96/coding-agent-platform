@@ -1076,4 +1076,119 @@ describe('ValuePage', () => {
     expect(struggleIdx).toBeGreaterThan(workTypeIdx);
     expect(metricsIdx).toBeGreaterThan(struggleIdx);
   });
+
+  it('O-0: renders Better (not Safe) from card_better="true", parses reason-string card_costs_more via gateVerdict(), and uses valid_trials over raw trial_count', () => {
+    queryState.set(
+      'value_table_presence',
+      ok([{ table_name: 'harbor_gate_results' }, { table_name: 'ci_runs_change_id' }])
+    );
+    queryState.set(
+      'value_change_effects',
+      ok([
+        {
+          recorded_at: '2026-12-01T10:00:00Z',
+          workflow: 'cap-deploy',
+          target: 'evals',
+          conclusion: 'success',
+          plan_add: 1,
+          plan_change: 0,
+          plan_delete: 0,
+          commit_sha: 'abc1234',
+          url: null,
+          change_id: 'chg-better-1',
+          verdict_id: 'job-better-1',
+          note: 'Model swap',
+          gate_run_id: 'job-better-1',
+          suite: 'suites/bug-fixes.yaml',
+          verdict: 'improvement',
+          pass_at_1: 0.84,
+          baseline_pass_at_1: 0.58,
+          delta: 0.26,
+          est_list_cost_per_success: 0.18,
+          gated_at: '2026-12-01T09:00:00Z',
+          valid_trials: 24,
+          tasks: 8,
+          card_verdict: 'safe',
+          card_better: 'true',
+          card_costs_more: 'no rise in input tokens per trial',
+          pre_sessions: 10,
+          pre_active_devs: 4,
+          post_sessions: 14,
+          post_active_devs: 5,
+        },
+      ])
+    );
+    queryState.set(
+      'value_work_types',
+      ok([
+        {
+          suite: 'suites/bug-fixes.yaml',
+          suite_slug: 'bug-fixes',
+          suite_digest: 'sha-bf',
+          run_id: 'job-better-1',
+          harness: 'claude-code',
+          model: 'coding_default',
+          reasoning_effort: 'high',
+          variant: null,
+          verdict: 'improvement',
+          pass_at_1: 0.84,
+          baseline_pass_at_1: 0.58,
+          delta: 0.26,
+          est_list_cost_per_success: 0.18,
+          gated_at: '2026-12-01T09:00:00Z',
+          valid_trials: 24,
+          tasks: 8,
+          card_verdict: 'safe',
+          card_better: 'true',
+          card_costs_more: 'input tokens up 42% per trial',
+          p50_sec: 130,
+          p95_sec: 210,
+          trial_count: 27,
+        },
+        {
+          suite: 'suites/sql-migrations.yaml',
+          suite_slug: 'sql-migrations',
+          suite_digest: 'sha-sql',
+          run_id: 'job-safe-1',
+          harness: 'claude-code',
+          model: 'coding_default',
+          reasoning_effort: 'high',
+          variant: null,
+          verdict: 'no_detectable_change',
+          pass_at_1: 0.8,
+          baseline_pass_at_1: 0.78,
+          delta: 0.02,
+          est_list_cost_per_success: null,
+          gated_at: '2026-12-01T08:00:00Z',
+          valid_trials: 18,
+          tasks: 6,
+          card_verdict: 'safe',
+          card_better: 'false',
+          card_costs_more: 'no rise in input tokens per trial',
+          p50_sec: 95,
+          p95_sec: 150,
+          trial_count: 20,
+        },
+      ])
+    );
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+
+    // 1. card_verdict='safe' + card_better='true' renders "Better" (in both Change, then effect & By work type)
+    expect(html).toContain('Better');
+    // 2. card_verdict='safe' + card_better='false' renders "Safe"
+    expect(html).toContain('Safe');
+    // 3. Reason string "input tokens up 42% per trial" shows Costs more badge, while "no rise..." does NOT
+    const costsMoreMatches = html.match(/Costs more/g) ?? [];
+    expect(costsMoreMatches).toHaveLength(1);
+    // 4. Gate valid_trials (24, 18) takes precedence over raw harbor_trials count (27, 20)
+    expect(html).toContain('measured on 24 trials');
+    expect(html).toContain('measured on 18 trials');
+    expect(html).not.toContain('measured on 27 trials');
+    expect(html).not.toContain('measured on 20 trials');
+  });
 });

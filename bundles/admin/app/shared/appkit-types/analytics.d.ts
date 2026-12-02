@@ -662,8 +662,14 @@ declare module "@databricks/appkit-ui/react" {
           est_list_cost_per_success: number | null;
           /** @sqlType TIMESTAMP */
           gated_at: string | null;
+          /** @sqlType BIGINT */
+          valid_trials: number | null;
+          /** @sqlType BIGINT */
+          tasks: number | null;
           /** @sqlType STRING */
           card_verdict: string | null;
+          /** @sqlType STRING */
+          card_better: string | null;
           /** @sqlType STRING */
           card_costs_more: string | null;
           /** @sqlType BIGINT */
@@ -723,8 +729,14 @@ declare module "@databricks/appkit-ui/react" {
           est_list_cost_per_success: number | null;
           /** @sqlType TIMESTAMP */
           gated_at: string | null;
+          /** @sqlType BIGINT */
+          valid_trials: number | null;
+          /** @sqlType BIGINT */
+          tasks: number | null;
           /** @sqlType STRING */
           card_verdict: string | null;
+          /** @sqlType STRING */
+          card_better: string | null;
           /** @sqlType STRING */
           card_costs_more: string | null;
           /** @sqlType BIGINT */
@@ -819,8 +831,14 @@ declare module "@databricks/appkit-ui/react" {
           est_list_cost_per_success: number | null;
           /** @sqlType TIMESTAMP */
           gated_at: string;
+          /** @sqlType BIGINT */
+          valid_trials: number | null;
+          /** @sqlType BIGINT */
+          tasks: number | null;
           /** @sqlType STRING */
           card_verdict: string | null;
+          /** @sqlType STRING */
+          card_better: string | null;
           /** @sqlType STRING */
           card_costs_more: string | null;
           /** @sqlType DOUBLE */

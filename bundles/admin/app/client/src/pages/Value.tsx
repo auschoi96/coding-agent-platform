@@ -307,6 +307,7 @@ export function ValuePage() {
       trial_count: number;
       verdict: string | null;
       card_verdict: string | null;
+      card_better: string | null;
       trustedGate: boolean;
     };
 
@@ -358,6 +359,7 @@ export function ValuePage() {
         trial_count: m.trial_count,
         verdict: wt?.verdict ?? null,
         card_verdict: wt?.card_verdict ?? null,
+        card_better: wt?.card_better ?? null,
         trustedGate: Boolean(wt),
       });
     }
@@ -372,7 +374,11 @@ export function ValuePage() {
         const prev = sortedAsc.length >= 2 ? sortedAsc[sortedAsc.length - 2] : null;
         const delta = prev ? latest.avg_score - prev.avg_score : null;
         const v = latest.trustedGate
-          ? gateVerdict({ verdict: latest.verdict, card_verdict: latest.card_verdict })
+          ? gateVerdict({
+              verdict: latest.verdict,
+              card_verdict: latest.card_verdict,
+              card_better: latest.card_better,
+            })
           : null;
         const canSayImproved = delta !== null && delta > 0 && (v?.rung === 'better' || v?.rung === 'safe');
         return {
@@ -608,7 +614,12 @@ export function ValuePage() {
               <TableBody>
                 {rows.map((r) => {
                   const v = r.isCausallyLinked
-                    ? gateVerdict({ verdict: r.verdict, card_verdict: r.card_verdict })
+                    ? gateVerdict({
+                        verdict: r.verdict,
+                        card_verdict: r.card_verdict,
+                        card_better: r.card_better,
+                        card_costs_more: r.card_costs_more,
+                      })
                     : null;
                   const planSummary = [
                     r.plan_add !== null ? `+${r.plan_add}` : null,
@@ -729,8 +740,14 @@ export function ValuePage() {
           {(cards) => (
             <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
               {cards.map((card) => {
-                const v = gateVerdict({ verdict: card.latest.verdict, card_verdict: card.latest.card_verdict });
-                const costsMore = card.latest.card_costs_more === 'true' || card.latest.card_costs_more === 'yes';
+                const v = gateVerdict({
+                  verdict: card.latest.verdict,
+                  card_verdict: card.latest.card_verdict,
+                  card_better: card.latest.card_better,
+                  card_costs_more: card.latest.card_costs_more,
+                });
+                const costsMoreReason = v.costsMore;
+                const measuredTrials = card.latest.valid_trials ?? card.latest.trial_count;
                 return (
                   <Card key={card.suite} className="flex flex-col justify-between shadow-none border-border/80">
                     <CardHeader className="pb-2 pt-3 px-3.5">
@@ -762,12 +779,16 @@ export function ValuePage() {
                       </div>
                       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
                         <span>$/pass {costPerPass(card.latest.est_list_cost_per_success)}</span>
+                        {measuredTrials !== null && measuredTrials !== undefined && (
+                          <span>measured on {count(measuredTrials)} trials</span>
+                        )}
                         <span>
                           p50 / p95 {durationSec(card.latest.p50_sec)} / {durationSec(card.latest.p95_sec)}
                         </span>
-                        {costsMore && (
+                        {costsMoreReason && (
                           <Badge
                             variant="outline"
+                            title={costsMoreReason}
                             className="bg-warning/15 text-warning-foreground border-warning/35 text-[10px]"
                           >
                             Costs more
