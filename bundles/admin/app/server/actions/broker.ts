@@ -1475,7 +1475,7 @@ async function resolveAppliedInputsRoot(
   env: KitEnv,
   cache: { loaded: boolean; value: string | null }
 ): Promise<string | null> {
-  if (!PLAIN_CATALOG_RE.test(env.catalog)) return null;
+  if (!PLAIN_CATALOG_RE.test(env.catalog) || !SAFE_TARGET_RE.test(env.target)) return null;
   if (!cache.loaded) {
     cache.loaded = true;
     try {
@@ -1496,7 +1496,7 @@ async function resolveAppliedInputsRoot(
  * (same digest path as coding-agent-config.json / prices.yaml) so own-work suites are priced from
  * their real task count instead of failing closed as unknown-size.
  */
-async function resolveOwnWorkSuiteTaskCountObo(opts: {
+export async function resolveOwnWorkSuiteTaskCountObo(opts: {
   suite: string;
   env: KitEnv;
   oboRunSql: SqlRunner;
@@ -1701,21 +1701,10 @@ async function readSuiteProfileForBrokerObo(opts: {
     }
   }
 
-  if (rawText === null && PLAIN_CATALOG_RE.test(opts.env.catalog)) {
-    if (!opts.inputsRootCache.loaded) {
-      opts.inputsRootCache.loaded = true;
-      try {
-        const rec = await readInstallRecord(opts.spApiCall, opts.env.kitFolder, opts.env.catalog);
-        const digest = rec.ok ? rec.record?.inputsDigest : null;
-        if (digest && /^[0-9a-f]{64}$/.test(digest)) {
-          opts.inputsRootCache.value = `/Volumes/${opts.env.catalog}/cap_ops/inputs/${opts.env.target}/${digest}`;
-        }
-      } catch {
-        opts.inputsRootCache.value = null;
-      }
-    }
-    if (opts.inputsRootCache.value) {
-      const volPath = `${opts.inputsRootCache.value}/${repoRelPath}`;
+  if (rawText === null) {
+    const inputsRoot = await resolveAppliedInputsRoot(opts.spApiCall, opts.env, opts.inputsRootCache);
+    if (inputsRoot) {
+      const volPath = `${inputsRoot}/${repoRelPath}`;
       try {
         const rows = await opts.oboRunSql(
           `SELECT value FROM read_files('${volPath}', format => 'text', wholeText => true) LIMIT 1`

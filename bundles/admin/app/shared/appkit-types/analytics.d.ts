@@ -363,8 +363,6 @@ declare module "@databricks/appkit-ui/react" {
           card_tie_n_min: string;
           /** @sqlType STRING */
           card_tie_margin_points: string;
-          /** @sqlType STRING */
-          partial_launch_summary: string | null;
         }>;
       };
     gateway_24h: {
@@ -573,6 +571,19 @@ declare module "@databricks/appkit-ui/react" {
           list_cost: number;
           /** @sqlType STRING */
           currency_code: string;
+        }>;
+      };
+    partial_group_launches: {
+        name: "partial_group_launches";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+        };
+        result: Array<{
+          /** @sqlType STRING */
+          measurement_group: string;
+          /** @sqlType STRING */
+          partial_launch_summary: string | null;
         }>;
       };
     session_failure_clusters: {

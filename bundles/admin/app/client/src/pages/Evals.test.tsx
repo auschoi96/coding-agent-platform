@@ -631,6 +631,108 @@ describe('EvalsPage (III-4 & III-6)', () => {
     expect(html).toContain('3. Diagnostic:');
     expect(html).toContain('Approve-eligible');
   });
+
+  it('22:09Z OBO fail-soft: renders Evals cleanly when partial_group_launches fails with PERMISSION_DENIED, hides incomplete banner, and shows Waiting approver hint', () => {
+    queryState.clear();
+    queryState.set('integrity_summary', okState([{ trials_scanned: 4, hack: 0, suspicious: 0, no_trajectory: 0 }]));
+    queryState.set(
+      'quality_summary',
+      okState([{ trials: 4, lint_new: 0, security_new_high: 0, secrets_new: 0, trials_with_extra_files: 0 }])
+    );
+    queryState.set('partial_group_launches', {
+      data: null,
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: 'PERMISSION_DENIED: User does not have SELECT on cap_obs.app_actions_v1',
+    });
+    queryState.set(
+      'gate_results',
+      okState([
+        {
+          run_id: 'job-part-1',
+          harness: 'claude-code',
+          model: 'test_cat.cap_gateway.coding_default',
+          variant: 'candidate',
+          suite: 'suites/value.yaml',
+          trigger: 'one_time',
+          verdict: 'improvement',
+          reasons: [],
+          mde: 0.08,
+          pass_at_1: 0.85,
+          baseline_pass_at_1: 0.71,
+          delta: 0.14,
+          ci_low: 0.032,
+          ci_high: 0.248,
+          tasks: 20,
+          stable_tasks_broken: [],
+          valid_trials: 100,
+          excluded_trials: 0,
+          est_list_cost_per_success: 0.4,
+          gated_at: '2026-12-03T18:00:00Z',
+          card_verdict: 'safe',
+          card_better: 'true',
+          card_costs_more: null,
+          card_margin: '0.10',
+          card_broken: 'no',
+          card_broken_kinds: null,
+          card_comparison: null,
+          card_arm: null,
+          measurement_group: 'act-partial-obo',
+          suite_role: 'value',
+          launch_mode: 'measure_first',
+          pre_registered_claim: 'better',
+          planned_power: '0.85',
+          guard_catch_15pt: null,
+          sample_seed: 'seed-1',
+          sample_draws: '1',
+          measurement_group_roles: 'value,guard',
+          false_approve_rate: '0.01',
+          false_block_rate: '0.05',
+          guard_false_alarm_rate: '0.02',
+          card_tie_kind: null,
+          card_tie_task: null,
+          card_tie_score: null,
+          card_tie_n: null,
+          card_tie_n_min: null,
+          card_tie_margin_points: null,
+        },
+      ])
+    );
+
+    const htmlUnreadable = renderToStaticMarkup(
+      <MemoryRouter>
+        <EvalsPage />
+      </MemoryRouter>
+    );
+    expect(htmlUnreadable).toContain('act-partial-obo');
+    expect(htmlUnreadable).not.toContain('PERMISSION_DENIED');
+    expect(htmlUnreadable).not.toContain('Group incomplete:');
+    expect(htmlUnreadable).not.toContain('Approve-eligible');
+    expect(htmlUnreadable).toContain(
+      'Waiting: if this doesn&#x27;t change, an approver can see whether a suite failed to start'
+    );
+
+    // When an approver CAN read partial_group_launches, the exact partial-launch incomplete banner renders.
+    queryState.set(
+      'partial_group_launches',
+      okState([
+        {
+          measurement_group: 'act-partial-obo',
+          partial_launch_summary:
+            'partial_failed_role=guard partial_started_runs=job-part-1 partial_cancelled_runs=job-part-1 partial_cancel_failed=none',
+        },
+      ])
+    );
+    const htmlReadable = renderToStaticMarkup(
+      <MemoryRouter>
+        <EvalsPage />
+      </MemoryRouter>
+    );
+    expect(htmlReadable).toContain('Group incomplete: guard failed to start; job-part-1 cancelled.');
+    expect(htmlReadable).not.toContain('Approve-eligible');
+  });
 });
 
 import { escapeInvisibleChars as _escapeInvisibleLensCf } from '../lib/format';

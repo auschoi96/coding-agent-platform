@@ -1497,16 +1497,24 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     }
   });
 
-  it('P1: pins gate_results.obo.sql partial_launch_summary join and Value SQL exclusion of incomplete/cancelled measurement groups', () => {
+  it('22:09Z OBO fix: gate_results & Value SQL never read cap_obs.app_actions_v1; partial_group_launches.obo.sql isolates PARTIAL_GROUP_LAUNCH read', () => {
     const gateSql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'gate_results.obo.sql'), 'utf8'));
-    expect(gateSql).toMatch(/cap_obs\.app_actions_v1/i);
-    expect(gateSql).toContain("'PARTIAL_GROUP_LAUNCH'");
-    expect(gateSql).toMatch(/\bAS\s+partial_launch_summary\b/i);
+    expect(gateSql).not.toMatch(/cap_obs\.app_actions_v1/i);
+    expect(gateSql).not.toContain('PARTIAL_GROUP_LAUNCH');
+
+    const partialSql = stripSqlComments(
+      fs.readFileSync(path.join(QUERIES_DIR, 'partial_group_launches.obo.sql'), 'utf8')
+    );
+    expect(partialSql).toMatch(/cap_obs\.app_actions_v1/i);
+    expect(partialSql).toContain("'PARTIAL_GROUP_LAUNCH'");
+    expect(partialSql).toMatch(/\bAS\s+measurement_group\b/i);
+    expect(partialSql).toMatch(/\bAS\s+partial_launch_summary\b/i);
 
     for (const file of ['value_work_types.obo.sql', 'value_change_effects.obo.sql']) {
       const sql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, file), 'utf8'));
-      expect(sql, `${file} must read cap_obs.app_actions_v1 for cancelled groups`).toMatch(/cap_obs\.app_actions_v1/i);
-      expect(sql, `${file} must filter out PARTIAL_GROUP_LAUNCH`).toContain("'PARTIAL_GROUP_LAUNCH'");
+      expect(sql, `${file} must NOT read cap_obs.app_actions_v1 (breaks eval_readers OBO)`).not.toMatch(
+        /cap_obs\.app_actions_v1/i
+      );
       expect(sql, `${file} must check card.measurement_group`).toContain("'card.measurement_group'");
       expect(sql, `${file} must check card.measurement_group_roles`).toContain("'card.measurement_group_roles'");
       expect(sql, `${file} must exclude incomplete rows`).toContain("<> 'incomplete'");

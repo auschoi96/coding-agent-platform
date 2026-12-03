@@ -148,6 +148,8 @@ export const INCOMPLETE_RERUN_RULE =
   'One full re-run of the identical group is allowed only after an infrastructure Incomplete (report both group IDs). Never re-run Inconclusive.';
 export const MISSING_ROSTER_WAITING_TEXT = "Waiting: the group's full list of suites isn't recorded";
 export const ROSTER_DISAGREEMENT_WAITING_TEXT = "Waiting: child suites disagree on the group's list of suites";
+export const MISSING_ROLE_WAITING_APPROVER_HINT =
+  "Waiting: if this doesn't change, an approver can see whether a suite failed to start";
 export const GUARD_NO_BASELINE_TEXT = "Guard has no baseline: can't check for breakage";
 export const HAND_PICKED_VALUE_SUITE_TEXT = 'a hand-picked value suite (not a random sample)';
 export const UNFORMATTED_GATE_REASON_HEADING = 'Gate reason (unformatted)';
@@ -821,7 +823,10 @@ export function combineGroupVerdicts(input: {
  * Legacy rows without `measurement_group` are ignored so existing single-run
  * and comparison views remain untouched.
  */
-export function extractMeasurementGroups(rows: readonly MeasurementGroupChildRow[]): MeasurementGroupSummary[] {
+export function extractMeasurementGroups(
+  rows: readonly MeasurementGroupChildRow[],
+  partialLaunchByGroup?: ReadonlyMap<string, string | null | undefined>
+): MeasurementGroupSummary[] {
   const byGroup = new Map<string, MeasurementGroupChildRow[]>();
   const order: string[] = [];
   for (const row of rows) {
@@ -841,6 +846,7 @@ export function extractMeasurementGroups(rows: readonly MeasurementGroupChildRow
     combineGroupVerdicts({
       groupId,
       rows: byGroup.get(groupId) ?? [],
+      partialLaunchSummary: partialLaunchByGroup?.get(groupId) ?? null,
     })
   );
 }

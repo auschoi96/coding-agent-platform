@@ -9,6 +9,7 @@ import {
   HAND_PICKED_VALUE_SUITE_TEXT,
   HIGH_INVALID_TRIAL_WARNING,
   INCOMPLETE_RERUN_RULE,
+  MISSING_ROLE_WAITING_APPROVER_HINT,
   MISSING_ROSTER_WAITING_TEXT,
   ON_CHANGE_CROSS_TIME_CAVEAT,
   ROSTER_DISAGREEMENT_WAITING_TEXT,
@@ -196,6 +197,9 @@ export function MeasurementGroupCard({
                     ? MISSING_ROSTER_WAITING_TEXT
                     : `Measurement in progress — waiting for ${summary.runningRoles.join(', ')} to finish.`}
               </div>
+              {!summary.rosterDisagreed && !summary.rosterMissing && summary.runningRoles.length > 0 && (
+                <div data-testid="measurement-group-waiting-approver-hint">{MISSING_ROLE_WAITING_APPROVER_HINT}</div>
+              )}
               <div>No provisional verdict is shown until every child suite finishes (no peeking).</div>
             </div>
           </div>

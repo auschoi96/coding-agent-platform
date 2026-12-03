@@ -4,7 +4,12 @@ import { buildMeasureProposeRequest } from '../../client/src/lib/measure-candida
 import type { ConfirmActionResponse, PrepareActionResponse } from '../../shared/action-types';
 import { combineGroupVerdicts, type MeasurementGroupChildRow } from '../../shared/measurement-group';
 import type { ApiCall, SqlRunner } from '../install-record';
-import { ActionRefused, buildGroupChildJobParameters, createActionBroker } from './broker';
+import {
+  ActionRefused,
+  buildGroupChildJobParameters,
+  createActionBroker,
+  resolveOwnWorkSuiteTaskCountObo,
+} from './broker';
 import { ActionConfirmStore } from './confirm';
 import { registerActionRoutes } from './routes';
 
@@ -882,5 +887,62 @@ describe('E8-launch: Measure it first measurement-group broker', () => {
     expect(confirmed.child_runs).toHaveLength(2);
     expect(confirmed.measurement_group_roles).toBe('value,guard');
     expect(confirmed.partial_launch).toBe(false);
+  });
+
+  it('22:09Z defence in depth: SAFE_TARGET_RE refuses unsafe env.target before any read_files SQL runs for own-work suites', async () => {
+    const sqlCalls: string[] = [];
+    const oboRunSql: SqlRunner = vi.fn<SqlRunner>((sql) => {
+      sqlCalls.push(sql);
+      return Promise.resolve([]);
+    });
+    const spApiCall: ApiCall = vi.fn<ApiCall>(() =>
+      Promise.resolve({
+        content: Buffer.from(
+          JSON.stringify({
+            inputs_digest: 'a'.repeat(64),
+          })
+        ).toString('base64'),
+      })
+    );
+
+    // 1. Direct own-work suite reader returns null without issuing ANY read_files SQL when target fails SAFE_TARGET_RE.
+    const count = await resolveOwnWorkSuiteTaskCountObo({
+      suite: 'envs/prod/suites/my_value.yaml',
+      env: { ...BASE_ENV, target: "prod' OR '1'='1" },
+      oboRunSql,
+      spApiCall,
+      inputsRootCache: { loaded: false, value: null },
+    });
+    expect(count).toBeNull();
+    expect(sqlCalls).toEqual([]);
+    expect(spApiCall).not.toHaveBeenCalled();
+
+    // 2. End-to-end prepareLaunchEval refuses invalid env.target (400) before any read_files SQL runs.
+    const h = makeGroupHarness({ maxLaunchUsd: '50', dailyUsdCap: '200' });
+    const endToEndSqlCalls: string[] = [];
+    const trackedOboRunSql: SqlRunner = vi.fn<SqlRunner>((sql, params) => {
+      endToEndSqlCalls.push(sql);
+      return h.oboRunSql(sql, params);
+    });
+    const badBroker = createActionBroker({
+      env: { ...BASE_ENV, target: '../escape' },
+      confirmStore: h.confirmStore,
+      spApiCall: h.spApiCall,
+      actionsEnv: () => ({ allowEvalLaunchRaw: 'true', maxLaunchUsdRaw: '50', dailyUsdCapRaw: '200' }),
+      repoRoot: null,
+    });
+    await expect(
+      badBroker.prepareLaunchEval(trackedOboRunSql, {
+        action_name: 'launch_eval_run',
+        params: {
+          job_key: 'cap_harbor_regression',
+          suite: 'envs/prod/suites/my_value.yaml',
+          arms: [],
+          attempts: 1,
+          n_concurrent: 2,
+        },
+      })
+    ).rejects.toThrow(ActionRefused);
+    expect(endToEndSqlCalls.some((s) => s.includes('read_files'))).toBe(false);
   });
 });

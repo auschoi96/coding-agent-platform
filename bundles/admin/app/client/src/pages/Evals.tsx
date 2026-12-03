@@ -270,6 +270,8 @@ interface PromoteTarget {
 export function EvalsPage() {
   const params = useCatalogParams();
   const gate = useSwrAnalyticsQuery('gate_results', params);
+  // Best-effort OBO read of PARTIAL_GROUP_LAUNCH audit rows: fails soft when viewer lacks SELECT on cap_obs.app_actions_v1.
+  const partialLaunches = useSwrAnalyticsQuery('partial_group_launches', params);
   const latency = useSwrAnalyticsQuery('eval_arm_latency', params);
   const runMetrics = useSwrAnalyticsQuery('eval_run_metrics', params);
   const clusters = useSwrAnalyticsQuery('session_failure_clusters', params);
@@ -296,7 +298,20 @@ export function EvalsPage() {
   const latestVerdict = latest ? gateVerdict(latest) : null;
   const latestReasons = latest ? reasonLines(latest.reasons) : [];
   const latestMissable = latest && latestVerdict ? missableDrop(latestVerdict.rung, latest.mde) : null;
-  const measurementGroups = useMemo(() => extractMeasurementGroups(gate.data ?? []), [gate.data]);
+  const partialLaunchByGroup = useMemo(() => {
+    const map = new Map<string, string>();
+    if (partialLaunches.error || !partialLaunches.data) return map;
+    for (const row of partialLaunches.data) {
+      if (row.measurement_group && row.partial_launch_summary) {
+        map.set(row.measurement_group, row.partial_launch_summary);
+      }
+    }
+    return map;
+  }, [partialLaunches.data, partialLaunches.error]);
+  const measurementGroups = useMemo(
+    () => extractMeasurementGroups(gate.data ?? [], partialLaunchByGroup),
+    [gate.data, partialLaunchByGroup]
+  );
 
   const [promoteTarget, setPromoteTarget] = useState<PromoteTarget | null>(null);
   const [promoteChangeId, setPromoteChangeId] = useState('');

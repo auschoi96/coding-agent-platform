@@ -60,11 +60,6 @@ gate_raw AS (
   FROM IDENTIFIER(:catalog || '.cap_evals.harbor_gate_results')
   QUALIFY row_number() OVER (PARTITION BY run_id ORDER BY gated_at DESC) = 1
 ),
-cancelled_groups AS (
-  SELECT DISTINCT action_id AS measurement_group
-  FROM IDENTIFIER(:catalog || '.cap_obs.app_actions_v1')
-  WHERE error_code = 'PARTIAL_GROUP_LAUNCH'
-),
 complete_groups AS (
   SELECT measurement_group
   FROM gate_raw
@@ -104,10 +99,7 @@ gate_latest AS (
     AND (
       measurement_group IS NULL
       OR trim(measurement_group) = ''
-      OR (
-        measurement_group NOT IN (SELECT measurement_group FROM cancelled_groups)
-        AND measurement_group IN (SELECT measurement_group FROM complete_groups)
-      )
+      OR measurement_group IN (SELECT measurement_group FROM complete_groups)
     )
 ),
 human_sessions AS (

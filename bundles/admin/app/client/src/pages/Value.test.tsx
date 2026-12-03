@@ -1795,4 +1795,58 @@ describe('ValuePage', () => {
     expect(htmlNoSeed).not.toContain('random sample of your sessions (seed');
     expect(htmlNoSeed).not.toContain('Cross-time comparison against stored baseline');
   });
+
+  it('22:09Z OBO isolation: renders Value page cleanly when cap_obs.app_actions_v1 is unreadable (Value queries never read app_actions_v1)', () => {
+    queryState.set('value_table_presence', ok([{ table_name: 'harbor_gate_results' }]));
+    queryState.set('partial_group_launches', {
+      data: null,
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: 'PERMISSION_DENIED: User does not have SELECT on cap_obs.app_actions_v1',
+    });
+    queryState.set(
+      'value_work_types',
+      ok([
+        {
+          suite: 'suites/prod-value.yaml',
+          suite_slug: 'prod-value',
+          suite_digest: 'sha-val',
+          run_id: 'job-val-1',
+          harness: 'claude-code',
+          model: 'coding_default',
+          reasoning_effort: 'high',
+          variant: null,
+          verdict: 'improvement',
+          pass_at_1: 0.9,
+          baseline_pass_at_1: 0.75,
+          delta: 0.15,
+          est_list_cost_per_success: 0.25,
+          gated_at: '2026-12-03T12:00:00Z',
+          valid_trials: 40,
+          tasks: 20,
+          suite_role: 'value',
+          launch_mode: 'measure_first',
+          card_cross_time_caveat: null,
+          sample_seed: 'seed-42',
+          card_verdict: 'safe',
+          card_better: 'true',
+          card_costs_more: null,
+          p50_sec: 30,
+          p95_sec: 60,
+          trial_count: 40,
+        },
+      ])
+    );
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+    expect(html).toContain('prod-value.yaml');
+    expect(html).not.toContain('PERMISSION_DENIED');
+    expect(autoStartCalls.has('partial_group_launches')).toBe(false);
+  });
 });

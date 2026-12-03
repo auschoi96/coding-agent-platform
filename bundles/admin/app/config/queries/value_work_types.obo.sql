@@ -1,7 +1,8 @@
 -- @param catalog STRING = austin_choi_coding_agent_sandbox
 -- Recent harbor_gate_results for value suites only (suite_role = 'value', up to 10 points per suite for sparklines)
 -- joined to harbor_trials latency (limited to selected run_ids). Excludes guard, diagnostic, targeted, unlabelled,
--- and any value row from an incomplete or cancelled (PARTIAL_GROUP_LAUNCH) measurement group.
+-- and any value row from an incomplete measurement group (complete_groups also excludes partial-launch groups without
+-- reading cap_obs.app_actions_v1, so eval_readers OBO queries never fail).
 WITH gate_runs AS (
   SELECT
     run_id,
@@ -34,11 +35,6 @@ WITH gate_runs AS (
     try_element_at(labels, 'card.costs_more') AS card_costs_more
   FROM IDENTIFIER(:catalog || '.cap_evals.harbor_gate_results')
   QUALIFY row_number() OVER (PARTITION BY run_id ORDER BY gated_at DESC) = 1
-),
-cancelled_groups AS (
-  SELECT DISTINCT action_id AS measurement_group
-  FROM IDENTIFIER(:catalog || '.cap_obs.app_actions_v1')
-  WHERE error_code = 'PARTIAL_GROUP_LAUNCH'
 ),
 complete_groups AS (
   SELECT measurement_group
@@ -87,10 +83,7 @@ recent_per_suite AS (
     AND (
       measurement_group IS NULL
       OR trim(measurement_group) = ''
-      OR (
-        measurement_group NOT IN (SELECT measurement_group FROM cancelled_groups)
-        AND measurement_group IN (SELECT measurement_group FROM complete_groups)
-      )
+      OR measurement_group IN (SELECT measurement_group FROM complete_groups)
     )
   QUALIFY row_number() OVER (PARTITION BY suite ORDER BY gated_at DESC) <= 10
 ),
