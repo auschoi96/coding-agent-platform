@@ -116,9 +116,13 @@ rate only; operational goals never block a rollout):
 Below it, in a few lines: the number of tasks; the median/p75 cost preview per night, per after-change run, and for the one-time
 calibration run (`evals-reference.md`, "Cost preview", showing `unknown` and the reason whenever usage history or
 `envs/$KIT_ENV/prices.yaml` pricing is absent, never a hard-coded per-task guess) plus any `timeout_risk` warning; the suite planner's
-output (`PYTHONPATH=evals/harbor python3 -m cap_harbor.plan_suite --job decide|guard|safe|diagnose`) giving `n` and `k` for DECIDE
-(driven by workload effect-to-noise `theta_W / sigma_d`, with Stage 1 labelled `upper estimate (Stage 1)` and Stage 2 simulated through
-the installed `gate.py`), GUARD (anchor count and false-alarm trade-off), SAFE, and DIAGNOSE (never sized for a value decision); the
+output (`PYTHONPATH=evals/harbor python3 -m cap_harbor.plan_suite --job decide --target-gain 0.05 --margin 0.10 --power 0.80 --k 5`,
+or `--job guard|safe|diagnose`) giving `n` and `k` for DECIDE (driven by workload effect-to-noise `theta_W / sigma_d`, with Stage 1
+labelled `upper estimate (Stage 1)` and Stage 2 simulated through the installed `gate.py`), GUARD (anchor count and false-alarm
+trade-off), SAFE, and DIAGNOSE (never sized for a value decision) — **without `calibration_counts` yet**, run with `--pool WL93` (default)
+as a **labelled parametric preview only** (`preview_only` / planning estimate for your first E7 draw; a binding DECIDE sample size
+requires `>= 16` calibrated random tasks plus an E7 `sample_manifest`, and the planner warns whenever `n * k < ceil(ln(0.025)/ln(1-margin))`,
+e.g. `36` at margin `0.10` or `72` at `0.05`, where even an unchanged run cannot read Safe); the
 work types nothing fits, which go on the open list instead of into the suite with a weak task; and that a new suite starts a new
 baseline, so the gate compares from its second run on. Note that the admin can adjust any pass-rate `Risk margin` (with a non-empty
 `margin_rationale`) here, and ask for one yes for the plan.
