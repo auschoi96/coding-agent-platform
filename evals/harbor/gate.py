@@ -479,6 +479,32 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
                 + ("; better: the whole interval is above 0" if card["better"] else ""), *honesty_notes)
 
 
+def _first_label(rows, key: str):
+    return next(((getattr(r, "labels", None) or {}).get(key) for r in rows if (getattr(r, "labels", None) or {}).get(key)), None)
+
+
+def launch_card_labels(rows, profile: dict) -> dict[str, str]:
+    """Propagate design-E8 v3 §1a launch labels from harbor_trials.labels / suite profile onto harbor_gate_results.labels."""
+    manifest = profile.get("sample_manifest") if isinstance(profile.get("sample_manifest"), dict) else {}
+    launch_mode = _first_label(rows, "launch_mode")
+    pairs = (
+        ("measurement_group", _first_label(rows, "measurement_group")),
+        ("measurement_group_roles", _first_label(rows, "measurement_group_roles")),
+        ("suite_role", _first_label(rows, "suite_role") or profile.get("suite_role")),
+        ("launch_mode", launch_mode),
+        ("pre_registered_claim", _first_label(rows, "pre_registered_claim")),
+        ("planned_power", _first_label(rows, "planned_power") or profile.get("power")),
+        ("sample_seed", _first_label(rows, "sample_seed") or manifest.get("seed")),
+        ("sample_draws", _first_label(rows, "sample_draws") or manifest.get("draw_count")),
+        ("false_approve_rate", _first_label(rows, "false_approve_rate")),
+        ("false_block_rate", _first_label(rows, "false_block_rate")),
+        ("guard_false_alarm_rate", _first_label(rows, "guard_false_alarm_rate")),
+        ("guard_catch_15pt", _first_label(rows, "guard_catch_15pt")),
+        ("cross_time_caveat", "true" if launch_mode == "on_change" else None),
+    )
+    return {f"card.{k}": str(v) for k, v in pairs if v is not None and v != ""}
+
+
 def structured_card_labels(card: dict) -> dict[str, str]:
     """Structured card.* labels emitted on harbor_gate_results.labels so UI/app consumers never parse gate prose."""
     out: dict[str, str] = {}
@@ -1932,19 +1958,7 @@ def judge(a, spark, mlflow, F) -> dict:
         **({"card.signflip_p": f"{card['signflip_p']:.3g}"} if card["signflip_p"] is not None else {}),
         **structured_card_labels(card),
         **arm_labels,
-        **{
-            f"card.{k}": str(v)
-            for k, v in (
-                ("measurement_group", next(((getattr(r, "labels", None) or {}).get("measurement_group") for r in rows if (getattr(r, "labels", None) or {}).get("measurement_group")), None)),
-                ("suite_role", next(((getattr(r, "labels", None) or {}).get("suite_role") for r in rows if (getattr(r, "labels", None) or {}).get("suite_role")), None) or profile.get("suite_role")),
-                ("launch_mode", next(((getattr(r, "labels", None) or {}).get("launch_mode") for r in rows if (getattr(r, "labels", None) or {}).get("launch_mode")), None)),
-                ("pre_registered_claim", next(((getattr(r, "labels", None) or {}).get("pre_registered_claim") for r in rows if (getattr(r, "labels", None) or {}).get("pre_registered_claim")), None)),
-                ("planned_power", profile.get("power")),
-                ("sample_seed", (profile.get("sample_manifest") or {}).get("seed") if isinstance(profile.get("sample_manifest"), dict) else None),
-                ("sample_draw_count", (profile.get("sample_manifest") or {}).get("draw_count") if isinstance(profile.get("sample_manifest"), dict) else None),
-            )
-            if v is not None and v != ""
-        },
+        **launch_card_labels(rows, profile),
     }
 
     def rate(part, whole):

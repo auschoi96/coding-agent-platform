@@ -913,9 +913,16 @@ def main() -> int:
                         "name and any of model, skills, mcp_servers (overriding this run's) and variant (default arm:<name>, after this run's "
                         "own as <variant>+arm:<name>). Each candidate is run <run-id>-<name>; this setup stays <run-id> (cap_harbor/arms.py)")
     p.add_argument("--measurement-group", default="", help="E8 shared measurement_group ID linking 1..3 child suite runs")
+    p.add_argument("--measurement-group-roles", default="", help="E8 full roster of roles in this group, e.g. value,guard")
     p.add_argument("--suite-role", default="", help="E8 suite role: value, guard, or diagnostic")
     p.add_argument("--launch-mode", default="", help="E8 launch mode: measure_first (same-window) or on_change (cross-time)")
     p.add_argument("--pre-registered-claim", default="", help="E8 pre-registered claim: better or safe")
+    p.add_argument("--sample-seed", default="", help="E7 sample manifest seed (omitted for hand-written suites)")
+    p.add_argument("--sample-draws", default="", help="E7 sample manifest draw_count (omitted for hand-written suites)")
+    p.add_argument("--false-approve-rate", default="", help="E6 planner false-approve rate (omitted if not computed)")
+    p.add_argument("--false-block-rate", default="", help="E6 planner false-block rate (omitted if not computed)")
+    p.add_argument("--guard-false-alarm-rate", default="", help="E6 planner guard false-alarm rate (omitted if not computed)")
+    p.add_argument("--guard-catch-15pt", default="", help="E6 planner 15-pt guard detection rate (omitted if not computed)")
     a = p.parse_args()
     if a.agent == "terminus-2":
         # terminus-2 calls models from Harbor's process through litellm, which reads OPENAI_API_KEY (cap-eval's token) from os.environ.
@@ -1068,9 +1075,16 @@ def main() -> int:
             k: v
             for k, v in (
                 ("measurement_group", getattr(a, "measurement_group", "")),
+                ("measurement_group_roles", getattr(a, "measurement_group_roles", "")),
                 ("suite_role", getattr(a, "suite_role", "")),
                 ("launch_mode", getattr(a, "launch_mode", "")),
                 ("pre_registered_claim", getattr(a, "pre_registered_claim", "")),
+                ("sample_seed", getattr(a, "sample_seed", "")),
+                ("sample_draws", getattr(a, "sample_draws", "")),
+                ("false_approve_rate", getattr(a, "false_approve_rate", "")),
+                ("false_block_rate", getattr(a, "false_block_rate", "")),
+                ("guard_false_alarm_rate", getattr(a, "guard_false_alarm_rate", "")),
+                ("guard_catch_15pt", getattr(a, "guard_catch_15pt", "")),
             )
             if v
         }

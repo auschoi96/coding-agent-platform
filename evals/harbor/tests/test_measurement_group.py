@@ -192,9 +192,10 @@ def test_e8_resolve_on_change_suites_matches_covers_skills(tmp_path: Path):
         "value_suite": "envs/prod/suites/org-value.yaml",
         "guard_suite": "suites/calibrated.yaml",
         "targeted_suite": "envs/prod/suites/targeted-relnotes.yaml",
+        "measurement_group_roles": "value,guard,diagnostic",
     }
 
-    # Unrelated change leaves targeted_suite empty.
+    # Unrelated change leaves targeted_suite empty and narrows measurement_group_roles.
     plan_other = mg.resolve_on_change_suites(
         code,
         env="prod",
@@ -203,6 +204,92 @@ def test_e8_resolve_on_change_suites_matches_covers_skills(tmp_path: Path):
         guard_suite="suites/calibrated.yaml",
     )
     assert plan_other["targeted_suite"] == ""
+    assert plan_other["measurement_group_roles"] == "value,guard"
 
     with pytest.raises(ValueError, match="pre_registered_claim"):
         mg.combine_group_verdicts([_child("value", "safe")], pre_registered_claim="invalid")
+
+
+def test_e8_v3_launch_labels_flow_through_gate_jobs_and_on_change():
+    """Design-E8 v3 §1a: launch labels flow from jobs.yml/on_change.yml -> harbor_job.py -> gate.launch_card_labels."""
+    from types import SimpleNamespace
+
+    import gate
+    import yaml
+    from conftest import REPO
+
+    # 1. All v3 §1a launch labels propagate to card.* and omit empty/unset fields for hand-written suites.
+    rows = [
+        SimpleNamespace(
+            labels={
+                "measurement_group": "act-123",
+                "measurement_group_roles": "value,guard",
+                "suite_role": "value",
+                "launch_mode": "measure_first",
+                "pre_registered_claim": "better",
+                "sample_seed": "seed-2026",
+                "sample_draws": "1",
+                "false_approve_rate": "0.018",
+                "false_block_rate": "0.052",
+                "guard_false_alarm_rate": "0.021",
+                "guard_catch_15pt": "0.84",
+            }
+        )
+    ]
+    labels = gate.launch_card_labels(rows, {"power": 0.80})
+    assert labels == {
+        "card.measurement_group": "act-123",
+        "card.measurement_group_roles": "value,guard",
+        "card.suite_role": "value",
+        "card.launch_mode": "measure_first",
+        "card.pre_registered_claim": "better",
+        "card.planned_power": "0.8",
+        "card.sample_seed": "seed-2026",
+        "card.sample_draws": "1",
+        "card.false_approve_rate": "0.018",
+        "card.false_block_rate": "0.052",
+        "card.guard_false_alarm_rate": "0.021",
+        "card.guard_catch_15pt": "0.84",
+    }
+
+    # 2. on_change sets cross_time_caveat="true"; profile sample_manifest backfills sample_seed/sample_draws;
+    #    hand-written suites without sample_manifest omit sample_seed and sample_draws.
+    on_chg_rows = [SimpleNamespace(labels={"launch_mode": "on_change", "measurement_group_roles": "value,guard"})]
+    manifest_labels = gate.launch_card_labels(
+        on_chg_rows, {"suite_role": "value", "sample_manifest": {"seed": "s9", "draw_count": 2}}
+    )
+    assert manifest_labels["card.launch_mode"] == "on_change"
+    assert manifest_labels["card.cross_time_caveat"] == "true"
+    assert manifest_labels["card.sample_seed"] == "s9"
+    assert manifest_labels["card.sample_draws"] == "2"
+
+    hand_written = gate.launch_card_labels([SimpleNamespace(labels={"launch_mode": "measure_first"})], {})
+    assert "card.sample_seed" not in hand_written and "card.sample_draws" not in hand_written
+    assert "card.false_approve_rate" not in hand_written and "card.false_block_rate" not in hand_written
+    assert "card.guard_false_alarm_rate" not in hand_written and "card.cross_time_caveat" not in hand_written
+
+    # 3. jobs.yml and on_change.yml wire measurement_group_roles and all v3 launch parameters.
+    jobs_doc = yaml.safe_load((REPO / "bundles" / "evals" / "resources" / "jobs.yml").read_text(encoding="utf-8"))
+    reg_params = {p["name"] for p in jobs_doc["resources"]["jobs"]["cap_harbor_regression"]["parameters"]}
+    for needed in (
+        "measurement_group",
+        "measurement_group_roles",
+        "suite_role",
+        "launch_mode",
+        "pre_registered_claim",
+        "sample_seed",
+        "sample_draws",
+        "false_approve_rate",
+        "false_block_rate",
+        "guard_false_alarm_rate",
+        "guard_catch_15pt",
+    ):
+        assert needed in reg_params
+
+    on_change_doc = yaml.safe_load((REPO / "bundles" / "evals" / "resources" / "on_change.yml").read_text(encoding="utf-8"))
+    tasks = {t["task_key"]: t for t in on_change_doc["resources"]["jobs"]["cap_evals_on_change"]["tasks"]}
+    for tk in ("claude_code", "eval_value", "eval_targeted"):
+        jp = tasks[tk]["run_job_task"]["job_parameters"]
+        assert jp["launch_mode"] == "on_change"
+        assert jp["measurement_group_roles"] == "{{tasks.wait_for_deploy.values.measurement_group_roles}}"
+

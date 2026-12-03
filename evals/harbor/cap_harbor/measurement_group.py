@@ -394,8 +394,14 @@ def resolve_on_change_suites(
             targeted_suite = rel
             break
 
+    roles = [
+        role
+        for role, suite in (("value", value_suite), ("guard", resolved_guard), ("diagnostic", targeted_suite))
+        if suite
+    ]
     return {
         "value_suite": value_suite,
         "guard_suite": resolved_guard,
         "targeted_suite": targeted_suite,
+        "measurement_group_roles": ",".join(roles),
     }
