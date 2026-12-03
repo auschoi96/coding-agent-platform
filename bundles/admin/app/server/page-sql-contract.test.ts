@@ -1040,14 +1040,22 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       /try_element_at\s*\(\s*labels\s*,\s*'card\.cross_time_caveat'\s*\)\s+AS\s+card_cross_time_caveat/i
     );
 
-    // F1 (19:30Z): server-side non-value run counts dedupe latest per run_id and read strictly card.suite_role.
+    // F1 + F1a (19:30Z + 20:10Z): pin server-side non-value run counts SQL expressions (latest per run_id,
+    // strictly card.suite_role, exhaustive partition of unlabelled + guard/diagnostic/targeted + other_role_runs).
     const nonValueCountsSql = stripSqlComments(
       fs.readFileSync(path.join(QUERIES_DIR, 'value_non_value_counts.obo.sql'), 'utf8')
     );
     expect(nonValueCountsSql).toMatch(/try_element_at\s*\(\s*labels\s*,\s*'card\.suite_role'\s*\)\s+AS\s+suite_role/i);
     expect(nonValueCountsSql).toMatch(/PARTITION\s+BY\s+run_id\s+ORDER\s+BY\s+gated_at\s+DESC/i);
-    expect(nonValueCountsSql).toMatch(/\bAS\s+unlabelled_runs\b/i);
-    expect(nonValueCountsSql).toMatch(/\bAS\s+guard_or_diagnostic_runs\b/i);
+    expect(collapseWs(nonValueCountsSql)).toContain(
+      "count_if(suite_role IS NULL OR trim(suite_role) = '') AS unlabelled_runs"
+    );
+    expect(collapseWs(nonValueCountsSql)).toContain(
+      "count_if(lower(trim(suite_role)) IN ('guard', 'diagnostic', 'targeted')) AS guard_or_diagnostic_runs"
+    );
+    expect(collapseWs(nonValueCountsSql)).toContain(
+      "count_if( suite_role IS NOT NULL AND trim(suite_role) <> '' AND lower(trim(suite_role)) NOT IN ('value', 'guard', 'diagnostic', 'targeted') ) AS other_role_runs"
+    );
 
     // M27: value_work_type_chips filters active = true.
     const workTypeChipsSql = stripSqlComments(

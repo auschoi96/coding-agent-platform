@@ -30,6 +30,7 @@ import {
   HIGH_INVALID_TRIAL_WARNING,
   MISSING_ROSTER_WAITING_TEXT,
   ON_CHANGE_CROSS_TIME_CAVEAT,
+  ROSTER_DISAGREEMENT_WAITING_TEXT,
   UNFORMATTED_GATE_REASON_HEADING,
   combineGroupVerdicts,
   type MeasurementGroupChildRow,
@@ -162,6 +163,17 @@ describe('MeasurementGroupCard (E8 v2/v3 §3 UI contract + 19:14Z D1–D8)', () 
     const htmlRunning = renderToStaticMarkup(<MeasurementGroupCard summary={running} />);
     expect(htmlRunning).toContain('No provisional verdict is shown until every child suite finishes (no peeking).');
     expect(htmlRunning).not.toContain('1. Decision (value):');
+
+    const disagreed = combineGroupVerdicts({
+      groupId: 'grp-disagree-ui',
+      rows: [
+        makeChild({ run_id: 'job-v', suite_role: 'value', measurement_group_roles: 'value' }),
+        makeChild({ run_id: 'job-g', suite_role: 'guard', measurement_group_roles: 'value,guard' }),
+      ],
+    });
+    const htmlDisagreed = renderToStaticMarkup(<MeasurementGroupCard summary={disagreed} />);
+    expect(htmlDisagreed).toContain(ROSTER_DISAGREEMENT_WAITING_TEXT.replace(/'/g, '&#x27;'));
+    expect(htmlDisagreed).not.toContain('1. Decision (value):');
   });
 
   it('D3, D4, D5, D6, D7: renders structured tie texts & unformatted fallback, hand-picked frame without seed, not-recorded rates, guard no-baseline block, and missing launch_mode caveat', () => {

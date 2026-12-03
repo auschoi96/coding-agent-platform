@@ -110,6 +110,7 @@ export interface MeasurementGroupSummary {
   status: GroupVerdictStatus;
   canApprove: boolean;
   rosterMissing: boolean;
+  rosterDisagreed: boolean;
   claim: PreRegisteredClaim;
   launchMode: MeasurementLaunchMode;
   showCrossTimeCaveat: boolean;
@@ -136,6 +137,7 @@ export const HIGH_INVALID_TRIAL_WARNING = 'Above 10% invalid trials — exclusio
 export const INCOMPLETE_RERUN_RULE =
   'One full re-run of the identical group is allowed only after an infrastructure Incomplete (report both group IDs). Never re-run Inconclusive.';
 export const MISSING_ROSTER_WAITING_TEXT = "Waiting: the group's full list of suites isn't recorded";
+export const ROSTER_DISAGREEMENT_WAITING_TEXT = "Waiting: child suites disagree on the group's list of suites";
 export const GUARD_NO_BASELINE_TEXT = "Guard has no baseline: can't check for breakage";
 export const HAND_PICKED_VALUE_SUITE_TEXT = 'a hand-picked value suite (not a random sample)';
 export const UNFORMATTED_GATE_REASON_HEADING = 'Gate reason (unformatted)';
@@ -424,17 +426,32 @@ function summarizeChild(row: MeasurementGroupChildRow, role: MeasurementSuiteRol
   };
 }
 
-function parseExpectedRoles(rows: readonly MeasurementGroupChildRow[]): MeasurementSuiteRole[] {
+function parseExpectedRoles(rows: readonly MeasurementGroupChildRow[]): {
+  roles: MeasurementSuiteRole[];
+  disagreed: boolean;
+} {
+  const union = new Set<MeasurementSuiteRole>();
+  const distinctRosters = new Set<string>();
   for (const r of rows) {
     if (r.measurement_group_roles && r.measurement_group_roles.trim()) {
-      const roles = r.measurement_group_roles
-        .split(',')
-        .map((x) => normalizeSuiteRole(x))
-        .filter((x): x is MeasurementSuiteRole => x !== null);
-      if (roles.length > 0) return Array.from(new Set(roles));
+      const parsed = Array.from(
+        new Set(
+          r.measurement_group_roles
+            .split(',')
+            .map((x) => normalizeSuiteRole(x))
+            .filter((x): x is MeasurementSuiteRole => x !== null)
+        )
+      );
+      if (parsed.length > 0) {
+        for (const role of parsed) union.add(role);
+        distinctRosters.add([...parsed].sort().join(','));
+      }
     }
   }
-  return [];
+  return {
+    roles: Array.from(union),
+    disagreed: distinctRosters.size > 1,
+  };
 }
 
 /**
@@ -478,10 +495,12 @@ export function combineGroupVerdicts(input: {
   // 19:33Z rule 3: cross-time caveat shows strictly when card.cross_time_caveat is present OR launch_mode is missing.
   const showCrossTimeCaveat = rows.length === 0 || rows.some((r) => rowHasCrossTimeCaveat(r));
 
+  const parsedRoster = parseExpectedRoles(rows);
   const expected =
     input.expectedRoles && input.expectedRoles.length > 0
       ? Array.from(new Set(input.expectedRoles))
-      : parseExpectedRoles(rows);
+      : parsedRoster.roles;
+  const rosterDisagreed = !(input.expectedRoles && input.expectedRoles.length > 0) && parsedRoster.disagreed;
 
   const runningRoles = new Set<MeasurementSuiteRole>();
   const completedByRole = new Map<MeasurementSuiteRole, MeasurementChildSummary>();
@@ -554,13 +573,14 @@ export function combineGroupVerdicts(input: {
     }
   }
 
-  // D2 (blocking): no-peeking fails closed when measurement_group_roles roster is missing.
-  if (expected.length === 0) {
+  // D2 (blocking): no-peeking fails closed when measurement_group_roles roster is missing or child rosters disagree.
+  if (expected.length === 0 || rosterDisagreed) {
     return {
       groupId,
       status: 'running',
       canApprove: false,
-      rosterMissing: true,
+      rosterMissing: expected.length === 0,
+      rosterDisagreed,
       claim,
       launchMode,
       showCrossTimeCaveat,
@@ -571,7 +591,7 @@ export function combineGroupVerdicts(input: {
       rejectHelpfulLabel,
       highInvalidTrialWarning,
       runningRoles: [],
-      blockingReasons: [MISSING_ROSTER_WAITING_TEXT],
+      blockingReasons: [rosterDisagreed ? ROSTER_DISAGREEMENT_WAITING_TEXT : MISSING_ROSTER_WAITING_TEXT],
       valueChild,
       guardChild,
       diagnosticChild,
@@ -586,6 +606,7 @@ export function combineGroupVerdicts(input: {
       status: 'running',
       canApprove: false,
       rosterMissing: false,
+      rosterDisagreed: false,
       claim,
       launchMode,
       showCrossTimeCaveat,
@@ -612,6 +633,7 @@ export function combineGroupVerdicts(input: {
       status: 'incomplete',
       canApprove: false,
       rosterMissing: false,
+      rosterDisagreed: false,
       claim,
       launchMode,
       showCrossTimeCaveat,
@@ -663,6 +685,7 @@ export function combineGroupVerdicts(input: {
       status,
       canApprove: false,
       rosterMissing: false,
+      rosterDisagreed: false,
       claim,
       launchMode,
       showCrossTimeCaveat,
@@ -696,6 +719,7 @@ export function combineGroupVerdicts(input: {
     status: canApprove ? 'approve' : 'blocked',
     canApprove,
     rosterMissing: false,
+    rosterDisagreed: false,
     claim,
     launchMode,
     showCrossTimeCaveat,

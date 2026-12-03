@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   GUARD_NO_BASELINE_TEXT,
   MISSING_ROSTER_WAITING_TEXT,
+  ROSTER_DISAGREEMENT_WAITING_TEXT,
   combineGroupVerdicts,
   extractMeasurementGroups,
   formatDeltaInPoints,
@@ -441,5 +442,74 @@ describe('measurement-group (E8 v2/v3 pre-registered combination rule & 19:14Z D
     expect(rowHasCrossTimeCaveat({ card_cross_time_caveat: null, launch_mode: 'on_change' })).toBe(false);
     expect(rowHasCrossTimeCaveat({ card_cross_time_caveat: 'false', launch_mode: 'measure_first' })).toBe(false);
     expect(rowHasCrossTimeCaveat({ card_cross_time_caveat: 'false', launch_mode: null })).toBe(true);
+  });
+
+  it('20:10Z polish: takes union of rosters across rows and fails closed to Waiting when any two rosters disagree', () => {
+    // Union: first row missing roster, second row carries 'value,guard' -> uses union ['value', 'guard'] and approves when both are present
+    const unionFromLaterRow = combineGroupVerdicts({
+      groupId: 'grp-union-later',
+      rows: [
+        makeChild({
+          run_id: 'job-v',
+          suite_role: 'value',
+          measurement_group_roles: null,
+          card_verdict: 'safe',
+          card_better: 'true',
+        }),
+        makeChild({
+          run_id: 'job-g',
+          suite_role: 'guard',
+          measurement_group_roles: 'value,guard',
+          card_verdict: 'safe',
+          card_better: 'false',
+        }),
+      ],
+    });
+    expect(unionFromLaterRow.status).toBe('approve');
+    expect(unionFromLaterRow.canApprove).toBe(true);
+    expect(unionFromLaterRow.rosterDisagreed).toBe(false);
+
+    // Same roster in different order agrees
+    const sameSetDifferentOrder = combineGroupVerdicts({
+      groupId: 'grp-order',
+      rows: [
+        makeChild({ run_id: 'job-v', suite_role: 'value', measurement_group_roles: 'value,guard' }),
+        makeChild({
+          run_id: 'job-g',
+          suite_role: 'guard',
+          measurement_group_roles: 'guard,value',
+          card_verdict: 'safe',
+          card_better: 'false',
+        }),
+      ],
+    });
+    expect(sameSetDifferentOrder.status).toBe('approve');
+    expect(sameSetDifferentOrder.canApprove).toBe(true);
+    expect(sameSetDifferentOrder.rosterDisagreed).toBe(false);
+
+    // Disagreement: two rows report different rosters ('value' vs 'value,guard') -> fail closed to Waiting, NEVER approve!
+    const disagreed = combineGroupVerdicts({
+      groupId: 'grp-disagree',
+      rows: [
+        makeChild({
+          run_id: 'job-v',
+          suite_role: 'value',
+          measurement_group_roles: 'value',
+          card_verdict: 'safe',
+          card_better: 'true',
+        }),
+        makeChild({
+          run_id: 'job-g',
+          suite_role: 'guard',
+          measurement_group_roles: 'value,guard',
+          card_verdict: 'safe',
+          card_better: 'false',
+        }),
+      ],
+    });
+    expect(disagreed.status).toBe('running');
+    expect(disagreed.canApprove).toBe(false);
+    expect(disagreed.rosterDisagreed).toBe(true);
+    expect(disagreed.blockingReasons).toContain(ROSTER_DISAGREEMENT_WAITING_TEXT);
   });
 });

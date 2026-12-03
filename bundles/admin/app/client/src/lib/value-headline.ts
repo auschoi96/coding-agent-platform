@@ -11,6 +11,7 @@ export const VALUE_SUITES_ONLY = true;
 export interface ValueNonValueCounts {
   unlabelledRuns: number;
   guardOrDiagnosticRuns: number;
+  otherRoleRuns?: number;
 }
 
 function normalizeNonNegativeCount(raw: number | string | null | undefined): number {
@@ -23,40 +24,49 @@ export function normalizeNonValueCounts(
     | {
         unlabelled_runs?: number | string | null;
         guard_or_diagnostic_runs?: number | string | null;
+        other_role_runs?: number | string | null;
       }
     | ValueNonValueCounts
     | null
     | undefined
-): ValueNonValueCounts {
-  if (!row) return { unlabelledRuns: 0, guardOrDiagnosticRuns: 0 };
+): Required<ValueNonValueCounts> {
+  if (!row) return { unlabelledRuns: 0, guardOrDiagnosticRuns: 0, otherRoleRuns: 0 };
   if ('unlabelledRuns' in row) {
     return {
       unlabelledRuns: normalizeNonNegativeCount(row.unlabelledRuns),
       guardOrDiagnosticRuns: normalizeNonNegativeCount(row.guardOrDiagnosticRuns),
+      otherRoleRuns: normalizeNonNegativeCount(row.otherRoleRuns),
     };
   }
   return {
     unlabelledRuns: normalizeNonNegativeCount(row.unlabelled_runs),
     guardOrDiagnosticRuns: normalizeNonNegativeCount(row.guard_or_diagnostic_runs),
+    otherRoleRuns: normalizeNonNegativeCount(row.other_role_runs),
   };
 }
 
-/**
- * F1 (19:30Z): Exact verbatim empty-state copy sourced from `value_non_value_counts.obo.sql`.
- */
-export function formatNonValueEmptyCopy(counts: ValueNonValueCounts): string {
+function formatNonValueCountsClause(counts: ValueNonValueCounts): string {
   const a = normalizeNonNegativeCount(counts.unlabelledRuns);
   const b = normalizeNonNegativeCount(counts.guardOrDiagnosticRuns);
-  return `No value suite has run yet, so this page makes no value claim. ${a} earlier eval runs and ${b} guard or diagnostic runs are on the Evals page; they check for breakage or diagnose a change, and they aren't a random sample of your work.`;
+  const c = normalizeNonNegativeCount(counts.otherRoleRuns);
+  if (c > 0) {
+    return `${a} earlier eval runs, ${b} guard or diagnostic runs, and ${c} other-role runs (all time) are on the Evals page; they check for breakage or diagnose a change, and they aren't a random sample of your work.`;
+  }
+  return `${a} earlier eval runs and ${b} guard or diagnostic runs (all time) are on the Evals page; they check for breakage or diagnose a change, and they aren't a random sample of your work.`;
 }
 
 /**
- * F1 + F3 (19:30Z): Counts line rendered under the headline when value rows exist.
+ * F1 (19:30Z + 20:10Z): Exact empty-state copy sourced from `value_non_value_counts.obo.sql` (all time).
+ */
+export function formatNonValueEmptyCopy(counts: ValueNonValueCounts): string {
+  return `No value suite has run yet, so this page makes no value claim. ${formatNonValueCountsClause(counts)}`;
+}
+
+/**
+ * F1 + F3 (19:30Z + 20:10Z): Counts line rendered under the headline when value rows exist (all time).
  */
 export function formatNonValuePopulatedCopy(counts: ValueNonValueCounts): string {
-  const a = normalizeNonNegativeCount(counts.unlabelledRuns);
-  const b = normalizeNonNegativeCount(counts.guardOrDiagnosticRuns);
-  return `Only suites labelled value appear here. ${a} earlier eval runs and ${b} guard or diagnostic runs are on the Evals page; they check for breakage or diagnose a change, and they aren't a random sample of your work.`;
+  return `Only suites labelled value appear here. ${formatNonValueCountsClause(counts)}`;
 }
 
 export function isValueSuiteRole(

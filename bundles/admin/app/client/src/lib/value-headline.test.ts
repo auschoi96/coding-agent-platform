@@ -614,18 +614,25 @@ describe('E10 value-suites-only filtering, sample size (n), cost, and on_change 
     });
     expect(excludedModel.state).toBe('empty');
     if (excludedModel.state === 'empty') {
-      // F1: counts come strictly from the server-side count query (7, 3), NEVER from gateRows.length (4).
-      expect(excludedModel.nonValueCounts).toEqual({ unlabelledRuns: 7, guardOrDiagnosticRuns: 3 });
+      // F1: counts come strictly from the server-side count query (7, 3, 0), NEVER from gateRows.length (4).
+      expect(excludedModel.nonValueCounts).toEqual({
+        unlabelledRuns: 7,
+        guardOrDiagnosticRuns: 3,
+        otherRoleRuns: 0,
+      });
       expect(excludedModel.nonValueEmptyCopy).toBe(
-        "No value suite has run yet, so this page makes no value claim. 7 earlier eval runs and 3 guard or diagnostic runs are on the Evals page; they check for breakage or diagnose a change, and they aren't a random sample of your work."
+        "No value suite has run yet, so this page makes no value claim. 7 earlier eval runs and 3 guard or diagnostic runs (all time) are on the Evals page; they check for breakage or diagnose a change, and they aren't a random sample of your work."
       );
     }
-    // F1: both zero case
-    expect(formatNonValueEmptyCopy({ unlabelledRuns: 0, guardOrDiagnosticRuns: 0 })).toBe(
-      "No value suite has run yet, so this page makes no value claim. 0 earlier eval runs and 0 guard or diagnostic runs are on the Evals page; they check for breakage or diagnose a change, and they aren't a random sample of your work."
+    // F1: both zero case + third other_role_runs bucket so nothing goes uncounted
+    expect(formatNonValueEmptyCopy({ unlabelledRuns: 0, guardOrDiagnosticRuns: 0, otherRoleRuns: 0 })).toBe(
+      "No value suite has run yet, so this page makes no value claim. 0 earlier eval runs and 0 guard or diagnostic runs (all time) are on the Evals page; they check for breakage or diagnose a change, and they aren't a random sample of your work."
     );
-    expect(formatNonValuePopulatedCopy({ unlabelledRuns: 5, guardOrDiagnosticRuns: 2 })).toBe(
-      "Only suites labelled value appear here. 5 earlier eval runs and 2 guard or diagnostic runs are on the Evals page; they check for breakage or diagnose a change, and they aren't a random sample of your work."
+    expect(formatNonValueEmptyCopy({ unlabelledRuns: 2, guardOrDiagnosticRuns: 4, otherRoleRuns: 1 })).toBe(
+      "No value suite has run yet, so this page makes no value claim. 2 earlier eval runs, 4 guard or diagnostic runs, and 1 other-role runs (all time) are on the Evals page; they check for breakage or diagnose a change, and they aren't a random sample of your work."
+    );
+    expect(formatNonValuePopulatedCopy({ unlabelledRuns: 5, guardOrDiagnosticRuns: 2, otherRoleRuns: 0 })).toBe(
+      "Only suites labelled value appear here. 5 earlier eval runs and 2 guard or diagnostic runs (all time) are on the Evals page; they check for breakage or diagnose a change, and they aren't a random sample of your work."
     );
 
     const withFlagOff = buildValueHeadlineModel({

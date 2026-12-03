@@ -1029,7 +1029,7 @@ async function verifyHarnessModelsOfferedObo(opts: {
     throw new ActionRefused(
       `Cannot verify whether model ${firstFqn} is live and offered by ${HARNESS_AGENT_ID[jobKey]} (install record inputs digest unavailable)`,
       409,
-      'Ensure the workspace install record is readable, or omit model to use the job default.'
+      'Ensure the workspace install record is readable and retry.'
     );
   }
 
@@ -1116,7 +1116,7 @@ async function verifyHarnessModelsOfferedObo(opts: {
       throw new ActionRefused(
         `Permission denied reading applied coding-agent-config.json to verify model ${firstFqn}`,
         403,
-        'Grant READ_VOLUME on cap_ops to approvers, or omit model to use the job default.'
+        'Grant READ_VOLUME on cap_ops to approvers and retry.'
       );
     }
     rawJson = null;
@@ -1126,7 +1126,7 @@ async function verifyHarnessModelsOfferedObo(opts: {
     throw new ActionRefused(
       `Applied coding-agent-config.json could not be read to verify model ${firstFqn}`,
       409,
-      'Apply a valid coding-agent-config.json first, or omit model to use the job default.'
+      'Apply a valid coding-agent-config.json first and retry.'
     );
   }
 
@@ -1137,7 +1137,7 @@ async function verifyHarnessModelsOfferedObo(opts: {
     throw new ActionRefused(
       `Applied coding-agent-config.json is invalid JSON; cannot verify model ${firstFqn}`,
       409,
-      'Fix coding-agent-config.json in applied inputs, or omit model to use the job default.'
+      'Fix coding-agent-config.json in applied inputs and retry.'
     );
   }
 
@@ -1146,7 +1146,7 @@ async function verifyHarnessModelsOfferedObo(opts: {
     throw new ActionRefused(
       `${HARNESS_AGENT_ID[jobKey]} has no offered model_services list in applied coding-agent-config.json`,
       400,
-      'Enable this harness and list its offered model_services in coding-agent-config.json, or omit model to use the job default.'
+      'Enable this harness and list its offered model_services in coding-agent-config.json.'
     );
   }
 

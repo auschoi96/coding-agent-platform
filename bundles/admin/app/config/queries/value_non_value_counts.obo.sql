@@ -1,7 +1,8 @@
 -- @param catalog STRING = austin_choi_coding_agent_sandbox
--- Server-side counts of gated runs excluded from the Value page (latest row per run_id):
+-- Server-side all-time counts of gated runs excluded from the Value page (latest row per run_id):
 --   unlabelled_runs: runs missing card.suite_role ("before suite roles")
 --   guard_or_diagnostic_runs: runs whose card.suite_role is guard, diagnostic, or targeted
+--   other_role_runs: runs whose card.suite_role is non-empty and outside value/guard/diagnostic/targeted
 WITH latest_runs AS (
   SELECT
     run_id,
@@ -11,5 +12,10 @@ WITH latest_runs AS (
 )
 SELECT
   count_if(suite_role IS NULL OR trim(suite_role) = '') AS unlabelled_runs,
-  count_if(lower(trim(suite_role)) IN ('guard', 'diagnostic', 'targeted')) AS guard_or_diagnostic_runs
+  count_if(lower(trim(suite_role)) IN ('guard', 'diagnostic', 'targeted')) AS guard_or_diagnostic_runs,
+  count_if(
+    suite_role IS NOT NULL
+    AND trim(suite_role) <> ''
+    AND lower(trim(suite_role)) NOT IN ('value', 'guard', 'diagnostic', 'targeted')
+  ) AS other_role_runs
 FROM latest_runs

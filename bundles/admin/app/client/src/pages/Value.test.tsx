@@ -1689,10 +1689,10 @@ describe('ValuePage', () => {
     expect(html).toContain(
       'Cross-time comparison against stored baseline; unbiased value claims require a same-window Measure it first launch.'
     );
-    // F1 + F3: populated headline also shows the query-sourced non-value counts line and never overclaims random sampling
+    // F1 + F3: populated headline also shows the query-sourced non-value counts line (all time) and never overclaims random sampling
     expect(html).toContain('Only suites labelled value appear here.');
     expect(html).not.toContain('Only random-sampled value suites appear');
-    expect(html).toContain('11 earlier eval runs and 6 guard or diagnostic runs are on the Evals page');
+    expect(html).toContain('11 earlier eval runs and 6 guard or diagnostic runs (all time) are on the Evals page');
 
     // Panel (a) shows diagnostic linked change honestly as Non-value suite (diagnostic), never a causal value claim
     const changeEffectHtml = html.slice(html.indexOf('Change, then effect'), html.indexOf('By work type'));
@@ -1715,7 +1715,7 @@ describe('ValuePage', () => {
     );
 
     expect(htmlNonZero).toContain(
-      'No value suite has run yet, so this page makes no value claim. 14 earlier eval runs and 5 guard or diagnostic runs are on the Evals page; they check for breakage or diagnose a change, and they aren&#x27;t a random sample of your work.'
+      'No value suite has run yet, so this page makes no value claim. 14 earlier eval runs and 5 guard or diagnostic runs (all time) are on the Evals page; they check for breakage or diagnose a change, and they aren&#x27;t a random sample of your work.'
     );
     expect(htmlNonZero).toContain('Only suites labelled value appear on this page.');
     expect(htmlNonZero).not.toContain('Only random-sampled value suites appear');
@@ -1725,14 +1725,31 @@ describe('ValuePage', () => {
     expect(htmlNonZero.match(/data-testid="value-headline-build-value-suite"/g)).toHaveLength(1);
 
     // Case 2: Both counts zero (fresh install with empty harbor_gate_results)
-    queryState.set('value_non_value_counts', ok([{ unlabelled_runs: 0, guard_or_diagnostic_runs: 0 }]));
+    queryState.set(
+      'value_non_value_counts',
+      ok([{ unlabelled_runs: 0, guard_or_diagnostic_runs: 0, other_role_runs: 0 }])
+    );
     const htmlZero = renderToStaticMarkup(
       <MemoryRouter>
         <ValuePage />
       </MemoryRouter>
     );
     expect(htmlZero).toContain(
-      'No value suite has run yet, so this page makes no value claim. 0 earlier eval runs and 0 guard or diagnostic runs are on the Evals page; they check for breakage or diagnose a change, and they aren&#x27;t a random sample of your work.'
+      'No value suite has run yet, so this page makes no value claim. 0 earlier eval runs and 0 guard or diagnostic runs (all time) are on the Evals page; they check for breakage or diagnose a change, and they aren&#x27;t a random sample of your work.'
+    );
+
+    // Case 2b: Unknown role outside value/guard/diagnostic/targeted is counted in other_role_runs
+    queryState.set(
+      'value_non_value_counts',
+      ok([{ unlabelled_runs: 2, guard_or_diagnostic_runs: 3, other_role_runs: 1 }])
+    );
+    const htmlOtherRole = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+    expect(htmlOtherRole).toContain(
+      'No value suite has run yet, so this page makes no value claim. 2 earlier eval runs, 3 guard or diagnostic runs, and 1 other-role runs (all time) are on the Evals page; they check for breakage or diagnose a change, and they aren&#x27;t a random sample of your work.'
     );
 
     // Case 3: Value row WITHOUT sample_seed must NOT claim "random sample of your sessions (seed ...)"

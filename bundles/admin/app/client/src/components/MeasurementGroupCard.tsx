@@ -11,6 +11,7 @@ import {
   INCOMPLETE_RERUN_RULE,
   MISSING_ROSTER_WAITING_TEXT,
   ON_CHANGE_CROSS_TIME_CAVEAT,
+  ROSTER_DISAGREEMENT_WAITING_TEXT,
   UNFORMATTED_GATE_REASON_HEADING,
   formatDeltaInPoints,
   formatDiagnosticMove,
@@ -189,9 +190,11 @@ export function MeasurementGroupCard({
             <Clock className="size-4 shrink-0 mt-0.5 text-primary" aria-hidden="true" />
             <div className="space-y-1">
               <div className="font-medium text-foreground">
-                {summary.rosterMissing
-                  ? MISSING_ROSTER_WAITING_TEXT
-                  : `Measurement in progress — waiting for ${summary.runningRoles.join(', ')} to finish.`}
+                {summary.rosterDisagreed
+                  ? ROSTER_DISAGREEMENT_WAITING_TEXT
+                  : summary.rosterMissing
+                    ? MISSING_ROSTER_WAITING_TEXT
+                    : `Measurement in progress — waiting for ${summary.runningRoles.join(', ')} to finish.`}
               </div>
               <div>No provisional verdict is shown until every child suite finishes (no peeking).</div>
             </div>

@@ -834,6 +834,8 @@ declare module "@databricks/appkit-ui/react" {
           unlabelled_runs: number;
           /** @sqlType BIGINT */
           guard_or_diagnostic_runs: number;
+          /** @sqlType BIGINT */
+          other_role_runs: number;
         }>;
       };
     value_session_outcomes: {
