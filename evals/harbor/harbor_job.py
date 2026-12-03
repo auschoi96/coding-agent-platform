@@ -206,10 +206,14 @@ def write_trial_settings(developer_dir: Path, out: Path, token_command: str, mcp
     on record), plus:
     - 57-trial-mcp.json, an MCP allowlist entry for each of the trial's servers: the developer allowlist names the published servers only,
       and a candidate (a component suite's server) must not be filtered out. Allowlists concatenate across drop-ins.
-    - 58-trial-model.json, env ANTHROPIC_MODEL = the run's model. On default-image Sandboxes the platform's own
-      /etc/claude-code/managed-settings.json sets env ANTHROPIC_MODEL to the published config's default, and managed env outranks the
-      process env Harbor sets, so every trial there ran the default (2026-11-20). Drop-ins load after that file and merge env per key,
-      so this one wins without touching the other env keys. Subagents keep Harbor's own CLAUDE_CODE_SUBAGENT_MODEL (process env).
+    - 58-trial-model.json, availableModels: [model] and env ANTHROPIC_MODEL = the run's model. On default-image Sandboxes the platform's
+      own /etc/claude-code/managed-settings.json sets env ANTHROPIC_MODEL to the published config's default, and managed env outranks the
+      process env Harbor sets, so every trial there ran the default (2026-11-20). Drop-ins load after that file, merge env per key, and
+      concatenate arrays within managed settings (E11 proof, Claude Code 2.1.312: availableModels concatenates across base + drop-ins without
+      narrowing developers' lists), so a trial can measure an installed candidate model that isn't offered to developers yet while developers'
+      lists stay unchanged. Harbor v0.26.0 sets CLAUDE_CODE_SUBAGENT_MODEL to the exact arm model (harbor-framework/harbor@3cb6273
+      src/harbor/agents/installed/claude_code.py:1965-1981, 2118-2119), so listing [model] covers both the session and its subagents; the
+      post-run model_mismatches check stays as the backstop.
     """
     out.mkdir(parents=True, exist_ok=True)
     files = sorted(developer_dir.glob("*.json"))
@@ -221,7 +225,9 @@ def write_trial_settings(developer_dir: Path, out: Path, token_command: str, mcp
         allowed = {"allowedMcpServers": [{"serverName": name} for name in mcp_servers]}
         (out / "57-trial-mcp.json").write_text(json.dumps(allowed, indent=2) + "\n")
     if model:
-        (out / "58-trial-model.json").write_text(json.dumps({"env": {"ANTHROPIC_MODEL": model}}, indent=2) + "\n")
+        (out / "58-trial-model.json").write_text(
+            json.dumps({"availableModels": [model], "env": {"ANTHROPIC_MODEL": model}}, indent=2) + "\n"
+        )
     return out
 
 

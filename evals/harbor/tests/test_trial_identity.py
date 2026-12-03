@@ -67,11 +67,35 @@ def test_write_trial_settings_allows_the_trials_mcp_servers(tmp_path):
 
 
 def test_write_trial_settings_pins_the_runs_model_over_the_platforms(tmp_path):
-    # The platform's managed file on default-image Sandboxes sets env ANTHROPIC_MODEL to the published default; a later drop-in wins.
+    # E11: 58-trial-model.json adds the run's model to availableModels (arrays concatenate across managed drop-ins)
+    # and pins env ANTHROPIC_MODEL over the platform's managed default, without altering developers' 50-cap-gateway.json.
     out = harbor_job.write_trial_settings(DEV, tmp_path / "t", SANDBOX_TOKEN_COMMAND, model="c.cap_gateway.coding_fast")
-    assert json.loads((out / "58-trial-model.json").read_text()) == {"env": {"ANTHROPIC_MODEL": "c.cap_gateway.coding_fast"}}
+    assert json.loads((out / "58-trial-model.json").read_text()) == {
+        "availableModels": ["c.cap_gateway.coding_fast"],
+        "env": {"ANTHROPIC_MODEL": "c.cap_gateway.coding_fast"},
+    }
     assert sorted(f.name for f in out.glob("*.json"))[-1] == "58-trial-model.json"  # after every developer drop-in
     assert not (harbor_job.write_trial_settings(DEV, tmp_path / "u", SANDBOX_TOKEN_COMMAND) / "58-trial-model.json").exists()
+
+    # Unlisted candidate model: allowed for this trial via 58-trial-model.json while 50-cap-gateway.json stays unchanged.
+    cand = "c.cap_gateway.coding_candidate_unlisted"
+    out_cand = harbor_job.write_trial_settings(DEV, tmp_path / "cand", SANDBOX_TOKEN_COMMAND, model=cand)
+    assert json.loads((out_cand / "58-trial-model.json").read_text()) == {
+        "availableModels": [cand],
+        "env": {"ANTHROPIC_MODEL": cand},
+    }
+    dev_models = json.loads((DEV / "50-cap-gateway.json").read_text())["availableModels"]
+    assert json.loads((out_cand / "50-cap-gateway.json").read_text())["availableModels"] == dev_models
+    assert cand not in dev_models
+
+    # Current arm with an already-listed model is unaffected beyond listing its own model in 58-trial-model.json.
+    cur = dev_models[0]
+    out_cur = harbor_job.write_trial_settings(DEV, tmp_path / "cur", SANDBOX_TOKEN_COMMAND, model=cur)
+    assert json.loads((out_cur / "58-trial-model.json").read_text()) == {
+        "availableModels": [cur],
+        "env": {"ANTHROPIC_MODEL": cur},
+    }
+    assert json.loads((out_cur / "50-cap-gateway.json").read_text())["availableModels"] == dev_models
 
 
 def test_write_trial_settings_refuses_a_folder_that_is_not_the_developer_drop_ins(tmp_path):
