@@ -1211,4 +1211,237 @@ describe('ValuePage', () => {
     );
     expect(html).toContain('Est. list cost per solved task: unknown');
   });
+
+  it('O-4b: drops weighted pass@1 and prints verdict numbers when bases disagree on Change-then-effect and By-work-type (both real fixtures), while keeping agreeing rows', () => {
+    queryState.set(
+      'value_table_presence',
+      ok([{ table_name: 'harbor_gate_results' }, { table_name: 'ci_runs_change_id' }])
+    );
+    queryState.set('value_adoption_7d', ok([]));
+    queryState.set('value_session_outcomes', ok([]));
+    queryState.set('session_failure_clusters', ok([]));
+    queryState.set('eval_run_metrics', ok([]));
+    queryState.set('value_work_type_chips', ok([]));
+
+    queryState.set(
+      'value_change_effects',
+      ok([
+        // Repaired S10 row (0.7500 / 0.7167 / +0.040): 75.0 - 71.7 = +3.3 != +4.0
+        {
+          recorded_at: '2026-12-03T00:40:00Z',
+          workflow: 'cap-deploy',
+          target: 'bundles',
+          conclusion: 'success',
+          plan_add: 0,
+          plan_change: 1,
+          plan_delete: 0,
+          commit_sha: 'aaaaaaa1111111',
+          url: null,
+          change_id: 'chg-s10-repaired',
+          verdict_id: 'job-1048432619638479',
+          note: 'Opus 5.5 switch',
+          gate_run_id: 'job-1048432619638479',
+          suite: 'suites/calibrated.yaml',
+          verdict: 'no_detectable_change',
+          pass_at_1: 0.75,
+          baseline_pass_at_1: 0.7167,
+          delta: 0.04,
+          est_list_cost_per_success: 0.42,
+          gated_at: '2026-12-03T00:35:00Z',
+          valid_trials: 18,
+          tasks: 6,
+          card_verdict: 'safe',
+          card_better: 'false',
+          card_costs_more: 'no rise in input tokens per trial',
+          pre_sessions: 4,
+          pre_active_devs: 1,
+          post_sessions: 5,
+          post_active_devs: 1,
+        },
+        // Broken-run row (0.7167 / 0.7167 / +0.020): 71.7 - 71.7 = 0 != +2.0
+        {
+          recorded_at: '2026-12-03T00:14:00Z',
+          workflow: 'cap-deploy',
+          target: 'bundles',
+          conclusion: 'success',
+          plan_add: 0,
+          plan_change: 1,
+          plan_delete: 0,
+          commit_sha: 'bbbbbbb2222222',
+          url: null,
+          change_id: 'chg-broken-row',
+          verdict_id: 'job-broken-opus',
+          note: 'Broken Opus run',
+          gate_run_id: 'job-broken-opus',
+          suite: 'suites/calibrated.yaml',
+          verdict: 'broken',
+          pass_at_1: 0.7167,
+          baseline_pass_at_1: 0.7167,
+          delta: 0.02,
+          est_list_cost_per_success: 0.41,
+          gated_at: '2026-12-03T00:14:00Z',
+          valid_trials: 18,
+          tasks: 6,
+          card_verdict: 'broken',
+          card_better: 'false',
+          card_costs_more: null,
+          pre_sessions: 4,
+          pre_active_devs: 1,
+          post_sessions: 4,
+          post_active_devs: 1,
+        },
+        // Agreeing row (0.84 / 0.76 / +0.08): bases agree -> keep pass@1 84.0% (+8.0 pts)
+        {
+          recorded_at: '2026-12-01T12:00:00Z',
+          workflow: 'cap-deploy',
+          target: 'bundles',
+          conclusion: 'success',
+          plan_add: 0,
+          plan_change: 1,
+          plan_delete: 0,
+          commit_sha: 'ccccccc3333333',
+          url: null,
+          change_id: 'chg-agreeing',
+          verdict_id: 'job-agree',
+          note: 'Agreeing run',
+          gate_run_id: 'job-agree',
+          suite: 'suites/agree.yaml',
+          verdict: 'improvement',
+          pass_at_1: 0.84,
+          baseline_pass_at_1: 0.76,
+          delta: 0.08,
+          est_list_cost_per_success: 0.25,
+          gated_at: '2026-12-01T11:00:00Z',
+          valid_trials: 20,
+          tasks: 5,
+          card_verdict: 'safe',
+          card_better: 'true',
+          card_costs_more: null,
+          pre_sessions: 3,
+          pre_active_devs: 1,
+          post_sessions: 4,
+          post_active_devs: 1,
+        },
+      ])
+    );
+
+    queryState.set(
+      'value_work_types',
+      ok([
+        // Repaired S10 row with CI [-0.073, +0.153], MDE 0.155
+        {
+          suite: 'suites/s10-repaired.yaml',
+          suite_slug: 's10-repaired',
+          suite_digest: 'sha-s10',
+          run_id: 'job-1048432619638479',
+          harness: 'claude-code',
+          model: 'coding_default',
+          reasoning_effort: 'high',
+          variant: null,
+          verdict: 'no_detectable_change',
+          pass_at_1: 0.75,
+          baseline_pass_at_1: 0.7167,
+          delta: 0.04,
+          ci_low: -0.073,
+          ci_high: 0.153,
+          mde: 0.155,
+          est_list_cost_per_success: 0.42,
+          gated_at: '2026-12-03T00:35:00Z',
+          valid_trials: 18,
+          tasks: 6,
+          card_verdict: 'safe',
+          card_better: 'false',
+          card_costs_more: null,
+          p50_sec: 80,
+          p95_sec: 140,
+          trial_count: 18,
+        },
+        // Broken-run row with CI [-0.105, +0.145], MDE 0.172
+        {
+          suite: 'suites/broken-opus.yaml',
+          suite_slug: 'broken-opus',
+          suite_digest: 'sha-broken',
+          run_id: 'job-broken-opus',
+          harness: 'claude-code',
+          model: 'coding_default',
+          reasoning_effort: 'high',
+          variant: null,
+          verdict: 'broken',
+          pass_at_1: 0.7167,
+          baseline_pass_at_1: 0.7167,
+          delta: 0.02,
+          ci_low: -0.105,
+          ci_high: 0.145,
+          mde: 0.172,
+          est_list_cost_per_success: 0.41,
+          gated_at: '2026-12-03T00:14:00Z',
+          valid_trials: 18,
+          tasks: 6,
+          card_verdict: 'broken',
+          card_better: 'false',
+          card_costs_more: null,
+          p50_sec: 85,
+          p95_sec: 150,
+          trial_count: 18,
+        },
+        // Agreeing suite card (0.84 / 0.76 / +0.08)
+        {
+          suite: 'suites/agree.yaml',
+          suite_slug: 'agree',
+          suite_digest: 'sha-agree',
+          run_id: 'job-agree',
+          harness: 'claude-code',
+          model: 'coding_default',
+          reasoning_effort: 'high',
+          variant: null,
+          verdict: 'improvement',
+          pass_at_1: 0.84,
+          baseline_pass_at_1: 0.76,
+          delta: 0.08,
+          ci_low: 0.01,
+          ci_high: 0.15,
+          mde: 0.07,
+          est_list_cost_per_success: 0.25,
+          gated_at: '2026-12-01T11:00:00Z',
+          valid_trials: 20,
+          tasks: 5,
+          card_verdict: 'safe',
+          card_better: 'true',
+          card_costs_more: null,
+          p50_sec: 60,
+          p95_sec: 110,
+          trial_count: 20,
+        },
+      ])
+    );
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+
+    const changeEffectHtml = html.slice(html.indexOf('Change, then effect'), html.indexOf('By work type'));
+    // Mixed-basis rows in "Change, then effect" must NEVER print weighted 75% or 72% beside +4.0 / +2.0 pts
+    expect(changeEffectHtml).not.toContain('75%');
+    expect(changeEffectHtml).not.toContain('72%');
+    expect(changeEffectHtml).toContain('+4.0 pts vs baseline (per-task mean)');
+    expect(changeEffectHtml).toContain('+2.0 pts vs baseline (per-task mean)');
+    // Agreeing row preserves pass@1 84% (+0.08)
+    expect(changeEffectHtml).toContain('pass@1 84% (+0.08)');
+
+    const byWorkTypeHtml = html.slice(html.indexOf('By work type'));
+    // Mixed-basis cards in "By work type" drop 75% and 72% and show delta, 95% interval, and smallest detectable change
+    expect(byWorkTypeHtml).not.toContain('75%');
+    expect(byWorkTypeHtml).not.toContain('72%');
+    expect(byWorkTypeHtml).toContain('+4.0 pts');
+    expect(byWorkTypeHtml).toContain('95% interval -7.3 pts to +15.3 pts');
+    expect(byWorkTypeHtml).toContain('smallest detectable ±15.5 pts');
+    expect(byWorkTypeHtml).toContain('+2.0 pts');
+    expect(byWorkTypeHtml).toContain('95% interval -10.5 pts to +14.5 pts');
+    expect(byWorkTypeHtml).toContain('smallest detectable ±17.2 pts');
+    // Agreeing suite card preserves 84% and +0.08 vs baseline
+    expect(byWorkTypeHtml).toContain('84%');
+    expect(byWorkTypeHtml).toContain('+0.08 vs baseline');
+  });
 });

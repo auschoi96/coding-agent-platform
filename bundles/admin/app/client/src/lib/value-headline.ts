@@ -105,6 +105,20 @@ export function headlineBasesAgree(passAt1: number, baselinePassAt1: number, del
   return true;
 }
 
+/**
+ * Returns true when a row has both weighted pass rates (pass_at_1, baseline_pass_at_1) and an unweighted
+ * per-task delta that disagree beyond HEADLINE_BASIS_TOLERANCE. Callers must omit the weighted pass@1 and
+ * display the verdict's own numbers (delta, interval, smallest detectable change) instead.
+ */
+export function hasMixedBasis(
+  passAt1: number | null | undefined,
+  baselinePassAt1: number | null | undefined,
+  delta: number | null | undefined
+): boolean {
+  if (passAt1 == null || baselinePassAt1 == null || delta == null) return false;
+  return !headlineBasesAgree(passAt1, baselinePassAt1, delta);
+}
+
 function formatSignedPts(delta: number): string {
   const pts = Math.round(delta * 100);
   if (pts > 0) return `+${pts} pts`;
@@ -112,11 +126,38 @@ function formatSignedPts(delta: number): string {
   return '0 pts';
 }
 
-function formatSignedPtsOneDecimal(value: number): string {
+export function formatSignedPtsOneDecimal(value: number): string {
   const pts = value * 100;
   const normalized = Math.abs(pts) < 0.05 ? 0 : pts;
   const sign = normalized > 0 ? '+' : '';
   return `${sign}${normalized.toFixed(1)} pts`;
+}
+
+/**
+ * Plain-word summary of the verdict's unweighted 95% interval and smallest detectable change (MDE)
+ * for cells/cards that omit the weighted pass@1 because bases disagree.
+ */
+export function formatVerdictBasisDetail(opts: {
+  delta?: number | null;
+  ci_low?: number | null;
+  ci_high?: number | null;
+  mde?: number | null;
+}): string | null {
+  const parts: string[] = [];
+  if (
+    opts.ci_low !== null &&
+    opts.ci_low !== undefined &&
+    opts.ci_high !== null &&
+    opts.ci_high !== undefined &&
+    Number.isFinite(opts.ci_low) &&
+    Number.isFinite(opts.ci_high)
+  ) {
+    parts.push(`95% interval ${formatSignedPtsOneDecimal(opts.ci_low)} to ${formatSignedPtsOneDecimal(opts.ci_high)}`);
+  }
+  if (opts.mde !== null && opts.mde !== undefined && Number.isFinite(opts.mde) && opts.mde > 0) {
+    parts.push(`smallest detectable ±${(opts.mde * 100).toFixed(1)} pts`);
+  }
+  return parts.length > 0 ? parts.join(' · ') : null;
 }
 
 function formatPtsOneDecimal(value: number): string {

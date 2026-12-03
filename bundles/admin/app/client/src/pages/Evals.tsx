@@ -40,6 +40,7 @@ import { PAGE_PLAIN_COPY } from '../../../shared/tour-content';
 import { NO_PARAMS, useCatalogParams, useKit, workspaceLink } from '@/lib/kit';
 import { useSwrAnalyticsQuery, useSwrReviewQueue } from '@/lib/swr-query';
 import { cn } from '@/lib/utils';
+import { formatSignedPtsOneDecimal, formatVerdictBasisDetail, hasMixedBasis } from '@/lib/value-headline';
 import {
   ago,
   conclusionTone,
@@ -407,7 +408,14 @@ export function EvalsPage() {
         </TableCell>
         <TableCell className="text-muted-foreground">{r.trigger === 'periodic' ? 'canary' : r.trigger}</TableCell>
         <TableCell className="text-right font-medium tabular-nums">
-          <div>{pct(r.pass_at_1)}</div>
+          {hasMixedBasis(r.pass_at_1, r.baseline_pass_at_1, r.delta) ? (
+            <>
+              <div>—</div>
+              <div className="text-[11px] font-normal text-muted-foreground">different basis</div>
+            </>
+          ) : (
+            <div>{pct(r.pass_at_1)}</div>
+          )}
           {rowMetrics.length > 0 && (
             <div className="mt-1 space-y-0.5 text-[11px] font-normal text-muted-foreground">
               {rowMetrics.map((m) => (
@@ -419,8 +427,24 @@ export function EvalsPage() {
           )}
         </TableCell>
         <TableCell className="text-right tabular-nums">
-          <div>{signed(r.delta)}</div>
-          {armMeta && !armMeta.isCurrent && <div className="text-xs text-muted-foreground">vs current</div>}
+          {r.delta !== null && hasMixedBasis(r.pass_at_1, r.baseline_pass_at_1, r.delta) ? (
+            <>
+              <div>{formatSignedPtsOneDecimal(r.delta)}</div>
+              <div className="text-xs text-muted-foreground">
+                {[
+                  armMeta && !armMeta.isCurrent ? 'vs current · per-task mean' : 'per-task mean',
+                  formatVerdictBasisDetail({ mde: r.mde }),
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
+              </div>
+            </>
+          ) : (
+            <>
+              <div>{signed(r.delta)}</div>
+              {armMeta && !armMeta.isCurrent && <div className="text-xs text-muted-foreground">vs current</div>}
+            </>
+          )}
           {armMeta && !armMeta.isCurrent && rowMetrics.length > 0 && (
             <div className="mt-1 space-y-0.5 text-[11px] text-muted-foreground">
               {rowMetrics.map((m) => {
@@ -544,8 +568,21 @@ export function EvalsPage() {
           </CardHeader>
           <CardContent className="px-4 py-3.5 space-y-3">
             <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5">
-              <Stat label="pass@1" value={pct(latest.pass_at_1)} />
-              <Stat label="vs baseline" value={signed(latest.delta)} sub={latestMissable ?? undefined} />
+              {latest.delta !== null && hasMixedBasis(latest.pass_at_1, latest.baseline_pass_at_1, latest.delta) ? (
+                <>
+                  <Stat label="vs baseline (per-task mean)" value={formatSignedPtsOneDecimal(latest.delta)} />
+                  <Stat
+                    label="Smallest detectable change"
+                    value={latest.mde !== null && latest.mde > 0 ? `±${(latest.mde * 100).toFixed(1)} pts` : '—'}
+                    sub={latestMissable ?? undefined}
+                  />
+                </>
+              ) : (
+                <>
+                  <Stat label="pass@1" value={pct(latest.pass_at_1)} />
+                  <Stat label="vs baseline" value={signed(latest.delta)} sub={latestMissable ?? undefined} />
+                </>
+              )}
               <Stat label="Valid trials" value={count(latest.valid_trials)} />
               <Stat label="Excluded trials" value={count(latest.excluded_trials)} />
             </div>

@@ -22,7 +22,12 @@ import { DataState, KpiCard, PageHeader, Panel, StatusBadge } from '@/components
 import { ValueHeadlineCard } from '@/components/ValueHeadlineCard';
 import { useCatalogAndEnvParams, useCatalogParams } from '@/lib/kit';
 import { useSwrAnalyticsQuery } from '@/lib/swr-query';
-import { buildValueHeadlineModel } from '@/lib/value-headline';
+import {
+  buildValueHeadlineModel,
+  formatSignedPtsOneDecimal,
+  formatVerdictBasisDetail,
+  hasMixedBasis,
+} from '@/lib/value-headline';
 import {
   ago,
   costPerPass,
@@ -697,10 +702,14 @@ export function ValuePage() {
                               </Badge>
                             </div>
                             <div className="text-[11px] text-muted-foreground flex flex-wrap gap-x-2.5">
-                              <span>
-                                pass@1 {pct(r.pass_at_1)}
-                                {r.delta !== null ? ` (${signed(r.delta)})` : ''}
-                              </span>
+                              {r.delta !== null && hasMixedBasis(r.pass_at_1, r.baseline_pass_at_1, r.delta) ? (
+                                <span>{formatSignedPtsOneDecimal(r.delta)} vs baseline (per-task mean)</span>
+                              ) : (
+                                <span>
+                                  pass@1 {pct(r.pass_at_1)}
+                                  {r.delta !== null ? ` (${signed(r.delta)})` : ''}
+                                </span>
+                              )}
                               <span>$/pass {costPerPass(r.est_list_cost_per_success)}</span>
                             </div>
                           </div>
@@ -811,14 +820,28 @@ export function ValuePage() {
                     </CardHeader>
                     <CardContent className="px-3.5 py-2 space-y-2">
                       <div className="flex items-center justify-between gap-3">
-                        <div>
-                          <div className="text-lg font-semibold tabular-nums leading-none">
-                            {pct(card.latest.pass_at_1)}
+                        {card.latest.delta !== null &&
+                        hasMixedBasis(card.latest.pass_at_1, card.latest.baseline_pass_at_1, card.latest.delta) ? (
+                          <div>
+                            <div className="text-lg font-semibold tabular-nums leading-none">
+                              {formatSignedPtsOneDecimal(card.latest.delta)}
+                            </div>
+                            <div className="text-[11px] text-muted-foreground mt-1">
+                              {['vs baseline (per-task mean)', formatVerdictBasisDetail(card.latest)]
+                                .filter(Boolean)
+                                .join(' · ')}
+                            </div>
                           </div>
-                          <div className="text-[11px] text-muted-foreground mt-1">
-                            {card.latest.delta !== null ? `${signed(card.latest.delta)} vs baseline` : 'no baseline'}
+                        ) : (
+                          <div>
+                            <div className="text-lg font-semibold tabular-nums leading-none">
+                              {pct(card.latest.pass_at_1)}
+                            </div>
+                            <div className="text-[11px] text-muted-foreground mt-1">
+                              {card.latest.delta !== null ? `${signed(card.latest.delta)} vs baseline` : 'no baseline'}
+                            </div>
                           </div>
-                        </div>
+                        )}
                         <Sparkline values={card.sparkline} />
                       </div>
                       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
