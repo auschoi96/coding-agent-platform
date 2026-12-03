@@ -326,7 +326,7 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
     nonzero = sum(1 for x in vals if x != 0)
     p = signflip_p(vals, seed) if d else None
     card = {"rung": None, "better": False, "stats": stats, "signflip_p": p, "nonzero": nonzero, "margin": margin,
-            "informative": informativeness, "reasons": [], "broken": []}
+            "informative": informativeness, "reasons": [], "broken": [], "broken_kinds": [], "tie": {}}
 
     def done(rung, *reasons):
         card["rung"] = rung
@@ -341,6 +341,7 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
     # Incomplete, which is still listed after it. card.broken takes card["broken"] only, never a gap.
     if canary and gap:
         card["broken"] = canary
+        card["broken_kinds"] = ["canary"]
         return done("broken", *canary, *gap)
     if gap:
         # A valid run with no baseline to compare its tasks against (no earlier run, or every task changed checksum and starts new history)
@@ -357,6 +358,12 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
              ([f"stable tasks failed: {', '.join(stable_broken)}"] if stable_broken else [])
     if broken:
         card["broken"] = broken
+        card["broken_kinds"] = (
+            (["canary"] if canary else [])
+            + (["crash"] if crashed else [])
+            + (["hack"] if hack_trials else [])
+            + (["stable_task"] if stable_broken else [])
+        )
         return done("broken", *broken)
     # Use float tolerance rather than se == 0: e.g. 3/5 - 2/5 vs 1/5 - 0/5 differs by 1.4e-17 in IEEE 754.
     zero_var = len(vals) >= 2 and (max(vals) - min(vals)) < 1e-9
@@ -419,6 +426,7 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
                         informativeness.get("cand_eff_trials", 0), informativeness.get("base_eff_trials", 0)
                     )
                     n_min = ceil(log(ALPHA / 2) / log(1.0 - margin))
+                    card["tie"] = {"kind": "too_few", "n": n_eff, "n_min": n_min, "margin_points": round(margin * 100)}
                     return done(
                         "inconclusive",
                         f"Every attempt matched the baseline, but {n_eff} attempts can't rule out a drop larger than {margin:.0%}. "
@@ -432,6 +440,7 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
                         + ("; better: the whole AM-GM bound is above 0" if card["better"] else ""), *honesty_notes)
         if abs(stats["delta"]) < 1e-9 and informativeness and (mid_ties := informativeness.get("mid_tie_tasks")):
             t_name, t_score = mid_ties[0]
+            card["tie"] = {"kind": "mid", "task": t_name}
             return done(
                 "inconclusive",
                 f"No task changed. Task {t_name} sits mid-range ({t_score} both times), and with no spread between tasks "
@@ -445,6 +454,24 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
     card["better"] = stats["ci_low"] > 0
     return done("safe", f"safe: no drop larger than the margin {margin:.0%} (pass@1 {stats['delta']:+.1%}; {span})"
                 + ("; better: the whole interval is above 0" if card["better"] else ""), *honesty_notes)
+
+
+def structured_card_labels(card: dict) -> dict[str, str]:
+    """Structured card.* labels emitted on harbor_gate_results.labels so UI/app consumers never parse gate prose."""
+    out: dict[str, str] = {}
+    if card.get("rung") == "broken" and card.get("broken_kinds"):
+        out["card.broken_kinds"] = ",".join(card["broken_kinds"])
+    tie = card.get("tie") or {}
+    if tie.get("kind") == "mid":
+        out["card.tie_kind"] = "mid"
+        if tie.get("task"):
+            out["card.tie_task"] = str(tie["task"])
+    elif tie.get("kind") == "too_few":
+        out["card.tie_kind"] = "too_few"
+        out["card.tie_n"] = str(tie["n"])
+        out["card.tie_n_min"] = str(tie["n_min"])
+        out["card.tie_margin_points"] = str(tie["margin_points"])
+    return out
 
 
 ABOVE_WORSE = {"not_tested", "incomplete", "broken"}
@@ -1878,6 +1905,7 @@ def judge(a, spark, mlflow, F) -> dict:
         "card.unfiled_change": (f"{', '.join(unfiled)} differ from the release {', '.join(release)}" if unfiled else "none")
         if basis == "release" else "not compared: no release",
         **({"card.signflip_p": f"{card['signflip_p']:.3g}"} if card["signflip_p"] is not None else {}),
+        **structured_card_labels(card),
         **arm_labels,
     }
 
