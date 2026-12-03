@@ -479,15 +479,60 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
                 + ("; better: the whole interval is above 0" if card["better"] else ""), *honesty_notes)
 
 
+# Canonical set of every card.* key emitted by gate.py on harbor_gate_results.labels (design-E8 v3.1 §1c, 37 keys).
+# Launch labels stay bare on harbor_trials.labels; every gate-row card label is strictly card.<name>.
+CARD_LABEL_KEYS: frozenset[str] = frozenset({
+    "card.arm",
+    "card.baseline",
+    "card.better",
+    "card.broken",
+    "card.broken_kinds",
+    "card.comparison",
+    "card.costs_more",
+    "card.cross_time_caveat",
+    "card.false_approve_rate",
+    "card.false_block_rate",
+    "card.guard_catch_15pt",
+    "card.guard_false_alarm_rate",
+    "card.informative_tasks",
+    "card.launch_mode",
+    "card.margin",
+    "card.margin_note",
+    "card.measurement_group",
+    "card.measurement_group_roles",
+    "card.new_tasks",
+    "card.planned_power",
+    "card.pre_registered_claim",
+    "card.process",
+    "card.sample_draws",
+    "card.sample_seed",
+    "card.segment",
+    "card.signflip_p",
+    "card.suite_role",
+    "card.tested",
+    "card.tie_kind",
+    "card.tie_margin_points",
+    "card.tie_n",
+    "card.tie_n_min",
+    "card.tie_score",
+    "card.tie_task",
+    "card.unfiled_change",
+    "card.verdict",
+    "card.worse",
+})
+
+
 def _first_label(rows, key: str):
     return next(((getattr(r, "labels", None) or {}).get(key) for r in rows if (getattr(r, "labels", None) or {}).get(key)), None)
 
 
 def launch_card_labels(rows, profile: dict) -> dict[str, str]:
-    """Propagate design-E8 v3 §1a launch labels and bare `suite_role` (E10) onto harbor_gate_results.labels.
+    """Propagate design-E8 v3.1 §1a launch labels onto harbor_gate_results.labels strictly as `card.<name>`.
 
-    Refuses when a launch-time `suite_role` label disagrees with the suite profile's declared `suite_role` so a
-    value claim cannot be relabelled at launch. Omits `suite_role` / `card.suite_role` when undeclared."""
+    - Refuses when a launch-time `suite_role` label disagrees with the suite profile's declared `suite_role`.
+    - Omits `card.suite_role` when undeclared (excluded from Value page by design).
+    - Emits `card.cross_time_caveat = "true"` whenever `launch_mode == "on_change"` OR `launch_mode` is missing
+      (fail closed); omitted only when `launch_mode == "measure_first"`."""
     manifest = profile.get("sample_manifest") if isinstance(profile.get("sample_manifest"), dict) else {}
     launch_mode = _first_label(rows, "launch_mode")
     launch_role = _first_label(rows, "suite_role")
@@ -498,6 +543,7 @@ def launch_card_labels(rows, profile: dict) -> dict[str, str]:
             "refusing to relabel suite_role at launch"
         )
     effective_role = profile_role or launch_role
+    cross_time = "true" if str(launch_mode or "") != "measure_first" else None
     pairs = (
         ("measurement_group", _first_label(rows, "measurement_group")),
         ("measurement_group_roles", _first_label(rows, "measurement_group_roles")),
@@ -511,12 +557,9 @@ def launch_card_labels(rows, profile: dict) -> dict[str, str]:
         ("false_block_rate", _first_label(rows, "false_block_rate")),
         ("guard_false_alarm_rate", _first_label(rows, "guard_false_alarm_rate")),
         ("guard_catch_15pt", _first_label(rows, "guard_catch_15pt")),
-        ("cross_time_caveat", "true" if launch_mode == "on_change" else None),
+        ("cross_time_caveat", cross_time),
     )
-    out = {f"card.{k}": str(v) for k, v in pairs if v is not None and v != ""}
-    if effective_role is not None and effective_role != "":
-        out["suite_role"] = str(effective_role)
-    return out
+    return {f"card.{k}": str(v) for k, v in pairs if v is not None and v != ""}
 
 
 def structured_card_labels(card: dict) -> dict[str, str]:

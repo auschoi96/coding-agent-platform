@@ -238,7 +238,6 @@ def test_e8_v3_launch_labels_flow_through_gate_jobs_and_on_change():
     ]
     labels = gate.launch_card_labels(rows, {"power": 0.80, "suite_role": "value"})
     assert labels == {
-        "suite_role": "value",
         "card.measurement_group": "act-123",
         "card.measurement_group_roles": "value,guard",
         "card.suite_role": "value",
@@ -252,31 +251,36 @@ def test_e8_v3_launch_labels_flow_through_gate_jobs_and_on_change():
         "card.guard_false_alarm_rate": "0.021",
         "card.guard_catch_15pt": "0.84",
     }
+    assert "suite_role" not in labels and "card.cross_time_caveat" not in labels
 
-    # 2. All three launch paths write bare labels['suite_role'] (E10):
-    #    (a) Nightly schedule (no launch labels, profile declares suite_role -> copied to labels['suite_role'] and card.suite_role)
+    # 2. Exact key sets across all three launch paths (design-E8 v3.1):
+    #    (a) Nightly schedule (missing launch_mode -> fail-closed card.cross_time_caveat="true", profile suite_role copied to card.suite_role)
     nightly_labels = gate.launch_card_labels([SimpleNamespace(labels={})], {"suite_role": "value"})
-    assert nightly_labels["suite_role"] == "value" and nightly_labels["card.suite_role"] == "value"
+    assert nightly_labels == {"card.suite_role": "value", "card.cross_time_caveat": "true"}
 
-    #    (b) on_change sets cross_time_caveat="true" + suite_role; profile sample_manifest backfills sample_seed/sample_draws.
+    #    (b) on_change sets card.cross_time_caveat="true" + card.suite_role; profile sample_manifest backfills sample_seed/sample_draws.
     on_chg_rows = [SimpleNamespace(labels={"launch_mode": "on_change", "suite_role": "value", "measurement_group_roles": "value,guard"})]
     manifest_labels = gate.launch_card_labels(
         on_chg_rows, {"suite_role": "value", "sample_manifest": {"seed": "s9", "draw_count": 2}}
     )
-    assert manifest_labels["suite_role"] == "value"
-    assert manifest_labels["card.launch_mode"] == "on_change"
-    assert manifest_labels["card.cross_time_caveat"] == "true"
-    assert manifest_labels["card.sample_seed"] == "s9"
-    assert manifest_labels["card.sample_draws"] == "2"
+    assert manifest_labels == {
+        "card.measurement_group_roles": "value,guard",
+        "card.suite_role": "value",
+        "card.launch_mode": "on_change",
+        "card.sample_seed": "s9",
+        "card.sample_draws": "2",
+        "card.cross_time_caveat": "true",
+    }
 
-    #    (c) Profile without suite_role (and no launch suite_role) writes NO suite_role label (excluded from Value by design).
+    #    (c) Profile without suite_role (and no launch suite_role) writes NO card.suite_role (excluded from Value by design).
     hand_written = gate.launch_card_labels([SimpleNamespace(labels={"launch_mode": "measure_first"})], {})
-    assert "suite_role" not in hand_written and "card.suite_role" not in hand_written
-    assert "card.sample_seed" not in hand_written and "card.sample_draws" not in hand_written
-    assert "card.false_approve_rate" not in hand_written and "card.false_block_rate" not in hand_written
-    assert "card.guard_false_alarm_rate" not in hand_written and "card.cross_time_caveat" not in hand_written
+    assert hand_written == {"card.launch_mode": "measure_first"}
 
-    #    (d) Mismatch between launch suite_role and profile suite_role is refused so a value claim cannot be relabelled.
+    #    (d) Missing launch_mode with no profile still fails closed on card.cross_time_caveat="true".
+    bare_missing = gate.launch_card_labels([SimpleNamespace(labels={})], {})
+    assert bare_missing == {"card.cross_time_caveat": "true"}
+
+    #    (e) Mismatch between launch suite_role and profile suite_role is refused so a value claim cannot be relabelled.
     with pytest.raises(ValueError, match="disagrees with suite profile suite_role"):
         gate.launch_card_labels([SimpleNamespace(labels={"suite_role": "value"})], {"suite_role": "diagnostic"})
 
@@ -304,4 +308,66 @@ def test_e8_v3_launch_labels_flow_through_gate_jobs_and_on_change():
         jp = tasks[tk]["run_job_task"]["job_parameters"]
         assert jp["launch_mode"] == "on_change"
         assert jp["measurement_group_roles"] == "{{tasks.wait_for_deploy.values.measurement_group_roles}}"
+
+
+def test_e8_v31_card_label_keys_exact_equality_with_gate_source():
+    """Design-E8 v3.1 §1c: gate.CARD_LABEL_KEYS equals the exact 37-key v3.1 list AND every card.* key emitted in gate.py."""
+    import re
+    from pathlib import Path
+
+    import gate
+
+    expected_v31 = frozenset({
+        "card.arm",
+        "card.baseline",
+        "card.better",
+        "card.broken",
+        "card.broken_kinds",
+        "card.comparison",
+        "card.costs_more",
+        "card.cross_time_caveat",
+        "card.false_approve_rate",
+        "card.false_block_rate",
+        "card.guard_catch_15pt",
+        "card.guard_false_alarm_rate",
+        "card.informative_tasks",
+        "card.launch_mode",
+        "card.margin",
+        "card.margin_note",
+        "card.measurement_group",
+        "card.measurement_group_roles",
+        "card.new_tasks",
+        "card.planned_power",
+        "card.pre_registered_claim",
+        "card.process",
+        "card.sample_draws",
+        "card.sample_seed",
+        "card.segment",
+        "card.signflip_p",
+        "card.suite_role",
+        "card.tested",
+        "card.tie_kind",
+        "card.tie_margin_points",
+        "card.tie_n",
+        "card.tie_n_min",
+        "card.tie_score",
+        "card.tie_task",
+        "card.unfiled_change",
+        "card.verdict",
+        "card.worse",
+    })
+    assert gate.CARD_LABEL_KEYS == expected_v31
+    assert len(gate.CARD_LABEL_KEYS) == 37
+
+    # Parse gate.py directly to verify every emitted literal "card.<x>" and dynamic f"card.{k}" pair equals CARD_LABEL_KEYS.
+    src = Path(gate.__file__).read_text(encoding="utf-8")
+    # Strip the CARD_LABEL_KEYS constant definition itself before scanning emissions.
+    body = re.sub(r"CARD_LABEL_KEYS:.*?^\}\)", "", src, flags=re.M | re.S)
+    emitted_literals = set(re.findall(r'"(card\.[a-z0-9_]+)"', body))
+    # Extract the dynamic launch_card_labels tuple keys ("measurement_group", ...).
+    m = re.search(r"def launch_card_labels.*?pairs = \((.*?)\n    \)", body, flags=re.S)
+    assert m is not None
+    dynamic_keys = {f"card.{k}" for k in re.findall(r'\("([a-z0-9_]+)",', m.group(1))}
+    emitted = emitted_literals | dynamic_keys
+    assert emitted == gate.CARD_LABEL_KEYS
 
