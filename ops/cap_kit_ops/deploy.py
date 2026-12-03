@@ -111,6 +111,7 @@ KEPT_IN_PLACE = {
     "databricks_sql_table.ci_runs": "prevent_destroy: core's schema delete takes it",
     "databricks_sql_table.secret_expiry": "prevent_destroy: core's schema delete takes it",
     "databricks_sql_table.benchmark_examples": "prevent_destroy: core's schema delete takes it",
+    "databricks_sql_table.value_sample_draws": "prevent_destroy: core's schema delete takes it",
     "databricks_sql_table.change_approvals": "prevent_destroy (append-only; its history is the approvals' proof): core's schema delete takes it",
     "databricks_sql_table.app_actions": "prevent_destroy (append-only; its history is the app actions' audit log): core's schema delete takes it",
     "databricks_sql_table.assistant_sessions": "prevent_destroy: core's schema delete takes it",
