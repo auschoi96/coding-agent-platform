@@ -38,7 +38,7 @@ export interface AdoptedValueSuiteSummary {
 }
 
 export const PLAN_SUITE_CLI_COMMAND =
-  'python3 -m cap_harbor.plan_suite decide --target-gain 0.15 --margin 0.10 --power 0.80';
+  'PYTHONPATH=evals/harbor python3 -m cap_harbor.plan_suite --job decide --target-gain <g> --margin <m> --power 0.80';
 
 export function buildDrawRunNowCommand(sessionReviewJobId: string | null): string {
   const jobIdLiteral = sessionReviewJobId && /^\d+$/.test(sessionReviewJobId) ? sessionReviewJobId : '"<job_id>"';
@@ -47,7 +47,7 @@ export function buildDrawRunNowCommand(sessionReviewJobId: string | null): strin
 
 export function buildAdoptCommandHint(draftChangeJobId: string | null): string {
   const jobIdLiteral = draftChangeJobId && /^\d+$/.test(draftChangeJobId) ? draftChangeJobId : '"<job_id>"';
-  return `databricks jobs run-now --json '{"job_id": ${jobIdLiteral}, "job_parameters": {"action": "adopt_benchmark", "suite_name": "<name>", "margin": "<m>", "task_slug": "<slug>"}}'`;
+  return `databricks jobs run-now --json '{"job_id": ${jobIdLiteral}, "job_parameters": {"action": "adopt", "primary_example_id": "<example_id>", "gen_id": "<gen_id>", "task_repo": "<task_repo>", "task_slug": "<slug>", "suite_name": "<name>", "work_type": "<work_type>", "margin": "<m>"}}'`;
 }
 
 export function resolveValueSuiteBuilderLinks(

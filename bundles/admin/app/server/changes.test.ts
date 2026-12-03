@@ -1205,7 +1205,7 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
           expect(inserted()).toHaveLength(0);
         });
 
-        it('fails closed (409) on legacy rows lacking card.verdict OR broken rows lacking card.broken_kinds', async () => {
+        it('fails closed (409) on legacy rows lacking card.verdict, broken lacking card.broken_kinds, or incomplete lacking card.incomplete_kinds', async () => {
           // Legacy row with no card.verdict
           mockGateRow(['improvement', null, '2026-11-01 10:00:00', '[]', null, null, null]);
           const resLegacy = await approve('job-e9');
@@ -1223,6 +1223,73 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
             'eval run job-e9 predates structured integrity labels; re-gate it by repairing its gate task, then approve.'
           );
           expect(inserted()).toHaveLength(0);
+
+          // Incomplete row with missing card.incomplete_kinds (fail closed per 20:57Z)
+          mockGateRow(['incomplete', null, '2026-11-01 10:00:00', '["incomplete"]', 'incomplete', null, null]);
+          const resIncompleteNoKinds = await approve('job-e9');
+          expect(resIncompleteNoKinds.status).toBe(409);
+          expect((resIncompleteNoKinds.body as { error: string }).error).toBe(
+            'eval run job-e9 predates structured integrity labels; re-gate it by repairing its gate task, then approve.'
+          );
+          expect(inserted()).toHaveLength(0);
+        });
+
+        it('blocks (409) under incomplete when card.incomplete_kinds has hack, crash, mixed trial_gap+crash, or any unknown kind (e.g. infra_timeout)', async () => {
+          // incomplete + hack -> 409
+          mockGateRow([
+            'incomplete',
+            null,
+            '2026-12-03 19:00:00',
+            JSON.stringify(['a hack in t-inc-1']),
+            'incomplete',
+            null,
+            'hack',
+          ]);
+          const resHack = await approve('job-e9');
+          expect(resHack.status).toBe(409);
+          expect((resHack.body as { error: string }).error).toContain(
+            'eval run job-e9 is blocked by an integrity hack'
+          );
+          expect(inserted()).toHaveLength(0);
+
+          // incomplete + crash -> 409 with verbatim 20:32Z crash message
+          mockGateRow([
+            'incomplete',
+            null,
+            '2026-12-03 19:00:00',
+            JSON.stringify(['the harness failed in 2 of 5 trials']),
+            'incomplete',
+            null,
+            'crash',
+          ]);
+          const resCrash = await approve('job-e9');
+          expect(resCrash.status).toBe(409);
+          expect((resCrash.body as { error: string }).error).toBe(
+            'eval run job-e9 is broken: the harness failed in too many trials (the harness failed in 2 of 5 trials). Fix the cause and re-run the eval, then approve.'
+          );
+          expect(inserted()).toHaveLength(0);
+
+          // incomplete + trial_gap,crash -> 409 (mixed blocks!)
+          mockGateRow([
+            'incomplete',
+            null,
+            '2026-12-03 19:00:00',
+            JSON.stringify(['trial gap and crash']),
+            'incomplete',
+            null,
+            'trial_gap,crash',
+          ]);
+          const resMixed = await approve('job-e9');
+          expect(resMixed.status).toBe(409);
+          expect((resMixed.body as { error: string }).error).toContain('the harness failed in too many trials');
+          expect(inserted()).toHaveLength(0);
+
+          // incomplete + unknown kind (`infra_timeout`, outside v3.2's six) -> 409 (fail closed!)
+          mockGateRow(['incomplete', null, '2026-12-03 19:00:00', '[]', 'incomplete', null, 'infra_timeout']);
+          const resUnknown = await approve('job-e9');
+          expect(resUnknown.status).toBe(409);
+          expect((resUnknown.body as { error: string }).error).toContain('unrecognized kind (infra_timeout)');
+          expect(inserted()).toHaveLength(0);
         });
 
         it.each([
@@ -1231,10 +1298,11 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
           ['worse', 'regression', null, null],
           ['no_breakage', 'no_detectable_change', null, null],
           ['inconclusive', 'no_detectable_change', null, null],
-          ['incomplete', 'incomplete', null, 'infra_timeout'],
+          ['incomplete', 'incomplete', null, 'trial_gap'],
+          ['incomplete', 'incomplete', null, 'no_baseline,insufficient_tasks'],
           ['no_baseline', 'no_baseline', null, null],
         ])(
-          'allows (200) clean structured rung card.verdict=%s (legacy=%s)',
+          'allows (200) clean structured rung card.verdict=%s (legacy=%s, incomplete_kinds=%s)',
           async (cardVerdict, legacyVerdict, brokenKinds, incompleteKinds) => {
             mockGateRow([legacyVerdict, null, '2026-12-03 19:00:00', '[]', cardVerdict, brokenKinds, incompleteKinds]);
             const res = await approve('job-e9');

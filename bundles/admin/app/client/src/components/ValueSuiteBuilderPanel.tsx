@@ -93,7 +93,7 @@ export function ValueSuiteBuilderPanel() {
     <section id="build-value-suite" data-testid="value-suite-builder-panel">
       <Panel
         title="Build a value suite"
-        description="Six-step workflow to build an unbiased, pre-registered value suite from a uniform random sample of your developer sessions. Links and copyable commands only."
+        description="Six-step workflow to build a pre-registered value suite from a seeded random sample of your developer sessions, then filtered to offline-testable sessions with a proved task. Links and copyable commands only."
         source="cap_evals.value_sample_draws, cap_evals.session_review (when readable OBO), cap_evals.harbor_gate_results (card.suite_role = value)"
         icon={<Compass />}
         iconTone="primary"
@@ -218,22 +218,33 @@ export function ValueSuiteBuilderPanel() {
               <code className="font-mono text-foreground">offline_testable</code> (yes / no / unsure) and outcome. Plan
               for about 1–2 min per session.
             </p>
-            {reviewStatus && (
-              <div
-                data-testid="e7-step-3-status"
-                className="rounded-md border border-border/60 bg-background/80 px-2.5 py-1.5 text-[11px] text-muted-foreground flex flex-wrap items-center gap-x-2 gap-y-1"
-              >
-                <span className="font-medium text-foreground">Review queue status:</span>
-                <span>{count(reviewStatus.labelled)} labelled</span>
-                <span aria-hidden="true">·</span>
-                <span>{count(reviewStatus.unlabelled)} unlabelled</span>
-                <span aria-hidden="true">·</span>
-                <span>
-                  {count(reviewStatus.offline_testable_yes)} offline-testable (of {count(reviewStatus.total_drawn)}{' '}
-                  drawn)
-                </span>
-              </div>
-            )}
+            <div
+              data-testid="e7-step-3-status"
+              className="rounded-md border border-border/60 bg-background/80 px-2.5 py-1.5 text-[11px] text-muted-foreground flex flex-wrap items-center gap-x-2 gap-y-1"
+            >
+              {reviewStatus ? (
+                <>
+                  <span className="font-medium text-foreground">Review queue status (queued sessions only):</span>
+                  <span>{count(reviewStatus.labelled)} labelled</span>
+                  <span aria-hidden="true">·</span>
+                  <span>{count(reviewStatus.unlabelled)} unlabelled</span>
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    {count(reviewStatus.offline_testable_yes)} offline-testable (of {count(reviewStatus.total_drawn)}{' '}
+                    queued)
+                  </span>
+                </>
+              ) : (
+                <>
+                  <span className="font-medium text-foreground">Review queue status:</span>
+                  <span>
+                    {!hasSessionReview || reviewStatusQuery.error
+                      ? 'not readable by you'
+                      : 'no queued sessions recorded yet (queued sessions only)'}
+                  </span>
+                </>
+              )}
+            </div>
           </li>
 
           {/* Step 4: Export + generate + prove + scan */}
@@ -294,7 +305,7 @@ export function ValueSuiteBuilderPanel() {
               <div className="font-semibold text-foreground">5. Adopt</div>
               <div className="flex flex-wrap items-center gap-1.5">
                 <Badge variant="outline" className="text-[10.5px]">
-                  Admin → Approver · cap-draft-change (adopt_benchmark)
+                  Admin → Approver · cap-draft-change (adopt)
                 </Badge>
                 <Button asChild size="sm" variant="outline" className="h-7 text-xs">
                   <ExternalLink href={links.draftChangeJobUrl}>
@@ -319,11 +330,10 @@ export function ValueSuiteBuilderPanel() {
               <code className="font-mono text-foreground">anchors: []</code>, planner margin, and{' '}
               <code className="font-mono text-foreground">sample_manifest</code>) with{' '}
               <code className="font-mono text-foreground">cap-draft-change</code> (
-              <code className="font-mono text-foreground">adopt_benchmark</code>), then approve and apply the change
-              set.
+              <code className="font-mono text-foreground">action=adopt</code>), then approve and apply the change set.
             </p>
             <CopyableCommand
-              label="Copyable run-now JSON (cap-draft-change, adopt_benchmark)"
+              label="Copyable run-now JSON (cap-draft-change, action=adopt)"
               command={adoptCommand}
               testId="e7-step-5-command"
             />

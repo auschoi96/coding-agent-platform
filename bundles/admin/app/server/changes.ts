@@ -625,13 +625,25 @@ function parseStructuredKindList(raw: string | null | undefined): string[] {
     .filter(Boolean);
 }
 
+const V32_INCOMPLETE_KINDS = new Set([
+  'awaiting_integrity_review',
+  'hack',
+  'crash',
+  'trial_gap',
+  'no_baseline',
+  'insufficient_tasks',
+]);
+const NON_BLOCKING_INCOMPLETE_KINDS = new Set(['trial_gap', 'no_baseline', 'insufficient_tasks']);
+
 /**
- * E9 (20:28Z + 20:32Z Austin decision): Pure structured-label integrity gate for Approve.
+ * E9 (20:28Z + 20:32Z Austin decision + 20:57Z M17 incomplete fail-closed):
+ * Pure structured-label integrity gate for Approve.
  * Never parses gate prose to make a decision; `reasons` is used strictly for display text.
  * Blocks (HTTP 409) on:
- * - legacy rows without `card.verdict`, or `broken` without `card.broken_kinds` (fail closed);
+ * - legacy rows without `card.verdict`, `broken` without `card.broken_kinds`, or `incomplete` without `card.incomplete_kinds` (fail closed);
  * - `card.verdict === 'broken'` with `hack`, `canary`, `crash`, or any unknown kind (ONLY `stable_task` alone passes);
- * - `card.verdict === 'incomplete'` with `card.incomplete_kinds` containing `awaiting_integrity_review`.
+ * - `card.verdict === 'incomplete'` with `awaiting_integrity_review`, `hack`, `crash`, or any kind outside v3.2's six
+ *   (ONLY `trial_gap`, `no_baseline`, and `insufficient_tasks`, alone or together, pass).
  */
 export function evaluateLinkedVerdictBlock(
   runId: string,
@@ -649,7 +661,11 @@ export function evaluateLinkedVerdictBlock(
   const displayReason = reasons.join('; ') || brokenKinds.join(', ') || incompleteKinds.join(', ') || 'see Evals page';
 
   // Fail closed on legacy rows lacking structured integrity labels.
-  if (!cardVerdict || (cardVerdict === 'broken' && brokenKinds.length === 0)) {
+  if (
+    !cardVerdict ||
+    (cardVerdict === 'broken' && brokenKinds.length === 0) ||
+    (cardVerdict === 'incomplete' && incompleteKinds.length === 0)
+  ) {
     return {
       message: `eval run ${runId} predates structured integrity labels; re-gate it by repairing its gate task, then approve.`,
       nextAction:
@@ -687,12 +703,36 @@ export function evaluateLinkedVerdictBlock(
     return null;
   }
 
-  if (cardVerdict === 'incomplete' && incompleteKinds.includes('awaiting_integrity_review')) {
-    return {
-      message: `eval run ${runId} is awaiting integrity review (${displayReason}): resolve the Integrity Review queue item for those trial(s), then re-gate by repairing the gate task before approving`,
-      nextAction:
-        'Resolve the Integrity Review queue item for the flagged trial(s), repair the gate task to re-gate, then retry Approve.',
-    };
+  if (cardVerdict === 'incomplete') {
+    if (incompleteKinds.includes('hack')) {
+      return {
+        message: `eval run ${runId} is blocked by an integrity hack (${displayReason}): resolve the Integrity Review queue item for those trial(s), then re-gate by repairing the gate task before approving`,
+        nextAction:
+          'Resolve the Integrity Review queue item for the flagged trial(s), repair the gate task to re-gate, then retry Approve.',
+      };
+    }
+    if (incompleteKinds.includes('awaiting_integrity_review')) {
+      return {
+        message: `eval run ${runId} is awaiting integrity review (${displayReason}): resolve the Integrity Review queue item for those trial(s), then re-gate by repairing the gate task before approving`,
+        nextAction:
+          'Resolve the Integrity Review queue item for the flagged trial(s), repair the gate task to re-gate, then retry Approve.',
+      };
+    }
+    if (incompleteKinds.includes('crash')) {
+      return {
+        message: `eval run ${runId} is broken: the harness failed in too many trials (${displayReason}). Fix the cause and re-run the eval, then approve.`,
+        nextAction: 'Fix the harness failure cause, re-run the eval, then retry Approve.',
+      };
+    }
+    const unknownKinds = incompleteKinds.filter((k) => !V32_INCOMPLETE_KINDS.has(k));
+    if (unknownKinds.length > 0 || !incompleteKinds.every((k) => NON_BLOCKING_INCOMPLETE_KINDS.has(k))) {
+      return {
+        message: `eval run ${runId} is incomplete with unrecognized kind (${(unknownKinds.length > 0 ? unknownKinds : incompleteKinds).join(', ')}): re-gate or re-run the eval before approving.`,
+        nextAction: 'Inspect the eval run on the Evals page and re-gate or re-run before approving.',
+      };
+    }
+    // ONLY `trial_gap`, `no_baseline`, and `insufficient_tasks` (alone or together) pass.
+    return null;
   }
 
   return null;

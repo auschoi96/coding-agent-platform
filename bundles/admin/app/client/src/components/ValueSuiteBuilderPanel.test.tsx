@@ -165,9 +165,17 @@ describe('ValueSuiteBuilderPanel (E7-app 6-step Build a value suite panel)', () 
     expect(SWR_ALLOWED_QUERY_KEYS.has('value_sample_draws_latest')).toBe(true);
     expect(SWR_ALLOWED_QUERY_KEYS.has('value_sample_review_status')).toBe(true);
 
-    // Step 1: Plan N
+    // Step 1: Plan N (A1 exact CLI string + A3 seeded random sample wording)
     expect(html).toContain('1. Plan N');
-    expect(html).toContain(PLAN_SUITE_CLI_COMMAND);
+    expect(PLAN_SUITE_CLI_COMMAND).toBe(
+      'PYTHONPATH=evals/harbor python3 -m cap_harbor.plan_suite --job decide --target-gain <g> --margin <m> --power 0.80'
+    );
+    expect(html).toContain(
+      'PYTHONPATH=evals/harbor python3 -m cap_harbor.plan_suite --job decide --target-gain &lt;g&gt; --margin &lt;m&gt; --power 0.80'
+    );
+    expect(html).toContain('seeded random sample');
+    expect(html).toContain('then filtered to offline-testable sessions with a proved task');
+    expect(html.toLowerCase()).not.toContain('uniform random sample');
     expect(html).toContain('kit-admin');
 
     // Step 2: Draw (Job link + run-now JSON + status + draw_count > 1 warning)
@@ -181,13 +189,14 @@ describe('ValueSuiteBuilderPanel (E7-app 6-step Build a value suite panel)', () 
     expect(html).toContain('2 draws recorded for prod-value-q4');
     expect(html).toContain('data-testid="e7-step-2-redraw-warning"');
 
-    // Step 3: Label (MLflow queue link + 1-2 min/session + OBO labelled/unlabelled counts)
+    // Step 3: Label (MLflow queue link + 1-2 min/session + A4 "queued sessions only" label)
     expect(html).toContain('3. Label');
     expect(html).toContain('href="https://example.databricks.com/ml/experiments/808"');
     expect(html).toContain('about 1–2 min per session');
+    expect(html).toContain('Review queue status (queued sessions only):');
     expect(html).toContain('18 labelled');
     expect(html).toContain('12 unlabelled');
-    expect(html).toContain('14 offline-testable (of 30 drawn)');
+    expect(html).toContain('14 offline-testable (of 30 queued)');
 
     // Step 4: Export (4a coming-in-this-release placeholder) + Generate (4b Job link + /benchmarks)
     expect(html).toContain('4. Export + generate + prove + scan');
@@ -196,10 +205,18 @@ describe('ValueSuiteBuilderPanel (E7-app 6-step Build a value suite panel)', () 
     expect(html).toContain('href="https://example.databricks.com/jobs/702"');
     expect(html).toContain('href="/benchmarks"');
 
-    // Step 5: Adopt (cap-draft-change Job link + adopt_benchmark + /changes + /change-sets + adopted value suites)
+    // Step 5: Adopt (A2 exact adopt command with full required param set + /changes + /change-sets + adopted value suites)
     expect(html).toContain('5. Adopt');
     expect(html).toContain('href="https://example.databricks.com/jobs/703"');
-    expect(html).toContain('&quot;action&quot;: &quot;adopt_benchmark&quot;');
+    expect(buildAdoptCommandHint('703')).toBe(
+      `databricks jobs run-now --json '{"job_id": 703, "job_parameters": {"action": "adopt", "primary_example_id": "<example_id>", "gen_id": "<gen_id>", "task_repo": "<task_repo>", "task_slug": "<slug>", "suite_name": "<name>", "work_type": "<work_type>", "margin": "<m>"}}'`
+    );
+    expect(html).toContain('&quot;action&quot;: &quot;adopt&quot;');
+    expect(html).toContain('&quot;primary_example_id&quot;: &quot;&lt;example_id&gt;&quot;');
+    expect(html).toContain('&quot;gen_id&quot;: &quot;&lt;gen_id&gt;&quot;');
+    expect(html).toContain('&quot;task_repo&quot;: &quot;&lt;task_repo&gt;&quot;');
+    expect(html).toContain('&quot;work_type&quot;: &quot;&lt;work_type&gt;&quot;');
+    expect(html).not.toContain('adopt_benchmark');
     expect(html).toContain('href="/changes"');
     expect(html).toContain('href="/change-sets"');
     expect(html).toContain('prod-value-q4.yaml · seed seed-99');
@@ -211,7 +228,7 @@ describe('ValueSuiteBuilderPanel (E7-app 6-step Build a value suite panel)', () 
     expect(html).toContain('href="https://example.databricks.com/jobs/704"');
   });
 
-  it('degrades cleanly when tables are unreadable OBO (link-only for Step 3, no redraw warning on draw_count=1, fallback URLs)', () => {
+  it('degrades cleanly when tables are unreadable OBO (A5 "not readable by you" for Step 3, no redraw warning on draw_count=1, fallback URLs)', () => {
     mockBundlesData = [];
     // Only value_sample_draws present (draw_count = 1); session_review NOT readable OBO -> autoStart=false
     queryState.set('value_suite_builder_presence', ok([{ table_name: 'value_sample_draws' }]));
@@ -242,13 +259,32 @@ describe('ValueSuiteBuilderPanel (E7-app 6-step Build a value suite panel)', () 
     expect(autoStartCalls.get('value_work_types')).toEqual([false]);
     expect(html).toContain('1 draw');
     expect(html).not.toContain('data-testid="e7-step-2-redraw-warning"');
-    // Step 3 shows link only when session_review isn't readable OBO
+    // Step 3 shows link + A5 explicit "not readable by you" when session_review isn't readable OBO
     expect(html).toContain('href="https://example.databricks.com/ml/experiments"');
-    expect(html).not.toContain('data-testid="e7-step-3-status"');
+    expect(html).toContain('data-testid="e7-step-3-status"');
+    expect(html).toContain('not readable by you');
     // Fallback URLs and <job_id> placeholders when bundle IDs are absent
     expect(html).toContain('href="https://example.databricks.com/jobs"');
     expect(buildDrawRunNowCommand(null)).toContain('"<job_id>"');
     expect(buildAdoptCommandHint(null)).toContain('"<job_id>"');
+
+    // Also shows "not readable by you" when session_review query returns an OBO permission error
+    queryState.set('value_suite_builder_presence', ok([{ table_name: 'session_review' }]));
+    queryState.set('value_sample_review_status', {
+      data: null,
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: 'PERMISSION_DENIED',
+    });
+    const htmlErr = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValueSuiteBuilderPanel />
+      </MemoryRouter>
+    );
+    expect(htmlErr).toContain('data-testid="e7-step-3-status"');
+    expect(htmlErr).toContain('not readable by you');
   });
 
   it('pure helpers resolve links and deduplicate adopted value suites deterministically', () => {
