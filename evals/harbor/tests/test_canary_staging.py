@@ -198,6 +198,88 @@ def test_e4_suite_digest_invariant_under_canary_rotation(tmp_path: Path):
     )
     assert rows1[0]["suite_digest"] == rows2[0]["suite_digest"]
 
+
+def test_e4_backfill_and_harbor_job_suite_digest_parity(tmp_path: Path, monkeypatch):
+    """cap-record-trials backfill (results.py:main) and harbor_job.py produce the exact same canary-excluded
+    suite_digest on canary-bearing runs, and jobs.yml wires --code-dir @kit/evals/harbor into cap_record_trials."""
+    import sys
+    import types
+    from importlib.metadata import version
+
+    from cap_harbor import results
+
+    suite = "../kit-tests/suites/cap-kit.yaml"
+    harbor_ver = version("harbor")
+    for run_name, canary_checksum in (("job-101", "canary-chk-a"), ("job-102", "canary-chk-b")):
+        run_dir = tmp_path / run_name
+        job = run_dir / "2026-12-03__00-00-00"
+        for trial_name, task_name, chk in (
+            ("t1__1", "cap-kit/real-task-1", "real-chk-1"),
+            ("c1__1", "cap-kit/canary-release-anchor", canary_checksum),
+        ):
+            tdir = job / trial_name
+            tdir.mkdir(parents=True)
+            (tdir / "result.json").write_text(_fake_trial(trial_name, task_name, chk).model_dump_json(), encoding="utf-8")
+        (job / "lock.json").write_text(f'{{"harbor": {{"version": "{harbor_ver}"}}}}', encoding="utf-8")
+
+    # 1. harbor_job writer path (explicit canaries + code_dir)
+    hj_r1 = trial_rows(tmp_path / "job-101", "job-101", suite, "a" * 40, "pd",
+                       canaries={"cap-kit/canary-release-anchor"}, code_dir=HARBOR_DIR)
+    hj_r2 = trial_rows(tmp_path / "job-102", "job-102", suite, "a" * 40, "pd",
+                       canaries={"cap-kit/canary-release-anchor"}, code_dir=HARBOR_DIR)
+    assert hj_r1[0]["suite_digest"] == hj_r2[0]["suite_digest"]
+
+    # 2. results.py:main() backfill writer path (no explicit canaries, resolves from --code-dir profile)
+    captured: dict[str, list[dict]] = {}
+
+    class _FakeJobs:
+        def get_run(self, _run_id):
+            return SimpleNamespace(job_parameters=[SimpleNamespace(name="suite", value=suite, default=None)])
+
+    class _FakeWS:
+        jobs = _FakeJobs()
+
+    class _FakeSparkBuilder:
+        @staticmethod
+        def getOrCreate():
+            return object()
+
+    class _FakeSparkSession:
+        builder = _FakeSparkBuilder()
+
+    fake_sdk = types.ModuleType("databricks.sdk")
+    fake_sdk.WorkspaceClient = _FakeWS
+    fake_pyspark_sql = types.ModuleType("pyspark.sql")
+    fake_pyspark_sql.SparkSession = _FakeSparkSession
+    monkeypatch.setitem(sys.modules, "databricks", types.ModuleType("databricks"))
+    monkeypatch.setitem(sys.modules, "databricks.sdk", fake_sdk)
+    monkeypatch.setitem(sys.modules, "pyspark", types.ModuleType("pyspark"))
+    monkeypatch.setitem(sys.modules, "pyspark.sql", fake_pyspark_sql)
+    monkeypatch.setattr(results, "append", lambda _sp, _tbl, rows: captured.setdefault(rows[0]["run_id"], rows) and len(rows))
+    monkeypatch.setattr(
+        sys, "argv",
+        ["results.py", "--run-ids", "job-101 job-102", "--volume", str(tmp_path),
+         "--table", "cat.cap_evals.harbor_trials", "--code-dir", str(HARBOR_DIR)],
+    )
+    results.main()
+
+    assert set(captured) == {"job-101", "job-102"}
+    assert captured["job-101"][0]["suite_digest"] == hj_r1[0]["suite_digest"]
+    assert captured["job-102"][0]["suite_digest"] == hj_r2[0]["suite_digest"]
+
+    # Negative check: without --code-dir (or canaries), the two runs diverge on rotated canary checksums.
+    raw_r1 = trial_rows(tmp_path / "job-101", "job-101", suite, None, None)
+    raw_r2 = trial_rows(tmp_path / "job-102", "job-102", suite, None, None)
+    assert raw_r1[0]["suite_digest"] != raw_r2[0]["suite_digest"]
+    assert raw_r1[0]["suite_digest"] != hj_r1[0]["suite_digest"]
+
+    # 3. jobs.yml cap_record_trials passes --code-dir @kit/evals/harbor
+    jobs_doc = yaml.safe_load((REPO / "bundles" / "evals" / "resources" / "jobs.yml").read_text(encoding="utf-8"))
+    rec_params = jobs_doc["resources"]["jobs"]["cap_record_trials"]["tasks"][0]["python_wheel_task"]["parameters"]
+    assert "--code-dir" in rec_params
+    assert rec_params[rec_params.index("--code-dir") + 1] == "@kit/evals/harbor"
+
+
     # Canary-only suite falls back cleanly to hashing the canary checksum (never None).
     only_dir = tmp_path / "job-only" / "2026-12-03__00-00-00" / "c1__1"
     only_dir.mkdir(parents=True)

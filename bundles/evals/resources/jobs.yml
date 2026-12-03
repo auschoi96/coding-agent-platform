@@ -762,6 +762,8 @@ resources:
               - /Volumes/${var.catalog}/cap_evals/harbor_runs
               - --table
               - ${var.catalog}.cap_evals.harbor_trials
+              - --code-dir
+              - "@kit/evals/harbor"
 
     cap_session_review:
       name: cap-session-review

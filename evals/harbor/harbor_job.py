@@ -1053,15 +1053,12 @@ def main() -> int:
         from pyspark.sql import SparkSession
 
         canary_names = set(canary_secrets)
-        if loaded_profile:
-            from gate import canaries_of
-            canary_names |= canaries_of(loaded_profile, list(canary_names))
         spark = SparkSession.builder.getOrCreate()
         for plan in recordable:
             rows = trial_rows(Path(a.volume) / plan.arm.run_id, plan.arm.run_id, a.suite or a.dataset or a.task_path or a.task, a.kit_commit,
                               digest([Path(d) for d in plan.settings_dirs]), variant=plan.arm.variant or None,
                               labels={"arm": plan.arm.name, "comparison": a.run_id} if multi else None,
-                              canaries=canary_names or None)
+                              canaries=canary_names or None, code_dir=a.code_dir)
             # fresh: this run's first write, so any row already there for it came from somewhere else (a trial with table access).
             recorded = append(spark, a.results_table, rows, fresh=True)
             print(f"{plan.prefix}recorded {recorded} of {len(rows)} trials in {a.results_table}")
