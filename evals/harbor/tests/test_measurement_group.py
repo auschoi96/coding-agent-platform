@@ -310,14 +310,14 @@ def test_e8_v3_launch_labels_flow_through_gate_jobs_and_on_change():
         assert jp["measurement_group_roles"] == "{{tasks.wait_for_deploy.values.measurement_group_roles}}"
 
 
-def test_e8_v31_card_label_keys_exact_equality_with_gate_source():
-    """Design-E8 v3.1 §1c: gate.CARD_LABEL_KEYS equals the exact 37-key v3.1 list AND every card.* key emitted in gate.py."""
+def test_e8_v32_card_label_keys_exact_equality_with_gate_source():
+    """Design-E8 v3.2 §1c: gate.CARD_LABEL_KEYS equals the exact 38-key v3.2 list AND every card.* key emitted in gate.py."""
     import re
     from pathlib import Path
 
     import gate
 
-    expected_v31 = frozenset({
+    expected_v32 = frozenset({
         "card.arm",
         "card.baseline",
         "card.better",
@@ -330,6 +330,7 @@ def test_e8_v31_card_label_keys_exact_equality_with_gate_source():
         "card.false_block_rate",
         "card.guard_catch_15pt",
         "card.guard_false_alarm_rate",
+        "card.incomplete_kinds",
         "card.informative_tasks",
         "card.launch_mode",
         "card.margin",
@@ -356,8 +357,24 @@ def test_e8_v31_card_label_keys_exact_equality_with_gate_source():
         "card.verdict",
         "card.worse",
     })
-    assert gate.CARD_LABEL_KEYS == expected_v31
-    assert len(gate.CARD_LABEL_KEYS) == 37
+    assert gate.CARD_LABEL_KEYS == expected_v32
+    assert len(gate.CARD_LABEL_KEYS) == 38
+
+    # Verify structured_card_labels emits card.incomplete_kinds on every incomplete cause.
+    c_nobase = gate.ladder(gaps=[], has_baseline=False, hack_trials=0, stable_broken=[], d={}, seed=1, margin=0.1)
+    assert gate.structured_card_labels(c_nobase) == {"card.incomplete_kinds": "no_baseline"}
+    c_gap_hack = gate.ladder(
+        gaps=["incomplete: 10 of 30 planned trials are valid"],
+        has_baseline=True,
+        hack_trials=1,
+        stable_broken=[],
+        d={"t1": 0.0, "t2": 0.0},
+        seed=1,
+        margin=0.1,
+    )
+    assert gate.structured_card_labels(c_gap_hack) == {"card.incomplete_kinds": "hack,trial_gap"}
+    c_short = gate.ladder(gaps=[], has_baseline=True, hack_trials=0, stable_broken=[], d={"t1": 0.0}, seed=1, margin=0.1)
+    assert gate.structured_card_labels(c_short) == {"card.incomplete_kinds": "insufficient_tasks"}
 
     # Parse gate.py directly to verify every emitted literal "card.<x>" and dynamic f"card.{k}" pair equals CARD_LABEL_KEYS.
     src = Path(gate.__file__).read_text(encoding="utf-8")

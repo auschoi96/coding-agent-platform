@@ -349,7 +349,7 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
     else:
         p = signflip_p(vals, seed)
     card = {"rung": None, "better": False, "stats": stats, "signflip_p": p, "nonzero": nonzero, "margin": margin,
-            "informative": informativeness, "reasons": [], "broken": [], "broken_kinds": [], "tie": {}}
+            "informative": informativeness, "reasons": [], "broken": [], "broken_kinds": [], "incomplete_kinds": [], "tie": {}}
 
     def done(rung, *reasons):
         card["rung"] = rung
@@ -371,6 +371,13 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
         # still reads Incomplete on the ladder, while its legacy verdict stays no_baseline so it isn't permanently excluded from future
         # rolling pools or from serving as `current` in an arms comparison — unless it has a hack or harness crash, which keeps it excluded.
         card["no_baseline"] = not gaps and not hack_trials and not crashed and (not has_baseline or not d)
+        card["incomplete_kinds"] = (
+            (["hack"] if hack_trials else [])
+            + (["crash"] if crashed else [])
+            + (["trial_gap"] if gaps else [])
+            + (["no_baseline"] if not gaps and not has_baseline else [])
+            + (["insufficient_tasks"] if not gaps and has_baseline and (not d or len(d) < 2) else [])
+        )
         extra = (
             ([f"a hack in {hack_trials} trial{'s' if hack_trials != 1 else ''} (integrity scan, review or the verifier)"] if hack_trials else [])
             + ([crashed] if crashed else [])
@@ -479,7 +486,7 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
                 + ("; better: the whole interval is above 0" if card["better"] else ""), *honesty_notes)
 
 
-# Canonical set of every card.* key emitted by gate.py on harbor_gate_results.labels (design-E8 v3.1 §1c, 37 keys).
+# Canonical set of every card.* key emitted by gate.py on harbor_gate_results.labels (design-E8 v3.2 §1c, 38 keys).
 # Launch labels stay bare on harbor_trials.labels; every gate-row card label is strictly card.<name>.
 CARD_LABEL_KEYS: frozenset[str] = frozenset({
     "card.arm",
@@ -494,6 +501,7 @@ CARD_LABEL_KEYS: frozenset[str] = frozenset({
     "card.false_block_rate",
     "card.guard_catch_15pt",
     "card.guard_false_alarm_rate",
+    "card.incomplete_kinds",
     "card.informative_tasks",
     "card.launch_mode",
     "card.margin",
@@ -567,6 +575,8 @@ def structured_card_labels(card: dict) -> dict[str, str]:
     out: dict[str, str] = {}
     if card.get("rung") == "broken" and card.get("broken_kinds"):
         out["card.broken_kinds"] = ",".join(card["broken_kinds"])
+    if card.get("rung") == "incomplete" and card.get("incomplete_kinds"):
+        out["card.incomplete_kinds"] = ",".join(card["incomplete_kinds"])
     tie = card.get("tie") or {}
     if tie.get("kind") == "mid":
         out["card.tie_kind"] = "mid"
