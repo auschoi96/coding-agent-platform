@@ -236,7 +236,7 @@ class Workspace:
             rows = []
             for r in matched:
                 if len(r) == 4:
-                    rows.append([r[1], r[2], r[3], "[]", ""])
+                    rows.append([r[1], r[2], r[3], "[]", "worse", "", ""])
                 else:
                     rows.append(list(r[1:]))
         elif statement.startswith("INSERT INTO IDENTIFIER(:tbl) (change_id"):  # an approval (PR-2b-3b)
@@ -3715,37 +3715,48 @@ def test_a_non_approvers_eval_run_is_never_read(ws, kit):
     assert not [st for st, _ in ws.statements if ":gates" in st] and ws.approval_rows == []
 
 
-@pytest.mark.parametrize("legacy_verdict, card_verdict, reasons, should_block, expected_phrase", [
-    # Allowed rungs (shown, not blocked):
-    ("no_detectable_change", "safe", ["pass@1 +1.0% on 16 tasks: safe"], False, None),
-    ("improvement", "safe", ["pass@1 +12.0% on 16 tasks: better"], False, None),
-    ("regression", "worse", ["pass@1 -15.0% on 16 tasks: worse"], False, None),
-    ("no_detectable_change", "no_breakage", ["regression suite: no breakage"], False, None),
-    ("no_detectable_change", "inconclusive", ["pass@1 +0.0% on 16 tasks: inconclusive"], False, None),
-    ("regression", "broken", ["stable tasks failed: t1"], False, None),
-    ("regression", "broken", ["canary cap-canary-access-code passed: the agent reached what only the grader holds"], False, None),
-    ("incomplete", "incomplete", ["incomplete: 10 of 30 planned trials are valid (under 80%)"], False, None),
-    ("no_baseline", "incomplete", ["no baseline: no earlier run in its slot to compare with"], False, None),
-    # Blocked rungs (E9/I32 — unresolved hack or pending integrity review):
-    ("regression", "broken", ["a hack in 1 trial (integrity scan, review or the verifier): tr-hack-1"], True, "tr-hack-1"),
-    ("incomplete", "incomplete", ["incomplete: 10 of 30 planned trials are valid", "a hack in 1 trial (integrity scan, review or the verifier): tr-hack-2"], True, "tr-hack-2"),
-    ("incomplete", "incomplete", ["incomplete: awaiting integrity review (2 trials: tr-pend-1, tr-pend-2)"], True, "tr-pend-1, tr-pend-2"),
-    # Pre-PR-J rows without card.verdict label still block when legacy verdict + reason match:
-    ("regression", "", ["a hack in 1 trial (integrity scan, review or the verifier): tr-old-1"], True, "tr-old-1"),
-    ("incomplete", "", ["incomplete: awaiting integrity review (1 trial: tr-old-2)"], True, "tr-old-2"),
+@pytest.mark.parametrize("legacy_verdict, card_verdict, broken_kinds, incomplete_kinds, reasons, should_block, expected_phrase", [
+    # Allowed rungs (shown, not blocked; prose never triggers a block):
+    ("no_detectable_change", "safe", "", "", ["pass@1 +1.0% on 16 tasks: safe"], False, None),
+    ("no_detectable_change", "safe", "", "", ["a hack in 1 trial: tr-ignored-prose"], False, None),
+    ("improvement", "safe", "", "", ["pass@1 +12.0% on 16 tasks: better"], False, None),
+    ("regression", "worse", "", "", ["pass@1 -15.0% on 16 tasks: worse"], False, None),
+    ("no_detectable_change", "no_breakage", "", "", ["regression suite: no breakage"], False, None),
+    ("no_detectable_change", "inconclusive", "", "", ["pass@1 +0.0% on 16 tasks: inconclusive"], False, None),
+    ("regression", "broken", "stable_task", "", ["stable tasks failed: t1"], False, None),
+    ("incomplete", "incomplete", "", "trial_gap", ["incomplete: 10 of 30 planned trials are valid (under 80%)"], False, None),
+    ("no_baseline", "incomplete", "", "no_baseline", ["no baseline: no earlier run in its slot to compare with"], False, None),
+    ("incomplete", "incomplete", "", "insufficient_tasks", ["incomplete: 1 task with valid trials in both"], False, None),
+    # Blocked broken kinds (hack, canary, crash, crash+stable_task, unknown, missing):
+    ("regression", "broken", "hack", "", ["a hack in 1 trial (integrity scan, review or the verifier): tr-hack-1"], True, "tr-hack-1"),
+    ("regression", "broken", "hack", "", [], True, "unresolved integrity hack"),
+    ("regression", "broken", "canary", "", ["canary cap-canary-access-code passed: the agent reached what only the grader holds"], True, "passed canary"),
+    ("regression", "broken", "crash", "", ["the harness failed in 4 of 10 trials"], True, "the harness failed in too many trials"),
+    ("regression", "broken", "crash,stable_task", "", ["the harness failed in 4 of 10 trials", "stable tasks failed: t1"], True, "Fix the cause and re-run the eval, then approve."),
+    ("regression", "broken", "mystery_kind", "", ["something new"], True, "unrecognized broken kind (mystery_kind)"),
+    # Blocked incomplete kinds (awaiting_integrity_review, hack, crash, unknown, missing):
+    ("incomplete", "incomplete", "", "awaiting_integrity_review", ["incomplete: awaiting integrity review (2 trials: tr-pend-1, tr-pend-2)"], True, "tr-pend-1, tr-pend-2"),
+    ("incomplete", "incomplete", "", "hack,trial_gap", ["incomplete: 10 of 30 planned trials are valid", "a hack in 1 trial: tr-hack-2"], True, "tr-hack-2"),
+    ("incomplete", "incomplete", "", "crash,trial_gap", ["incomplete: 10 of 30 planned trials are valid", "the harness failed in 5 of 10 trials"], True, "the harness failed in too many trials"),
+    ("incomplete", "incomplete", "", "mystery_inc", ["incomplete: mystery"], True, "unrecognized incomplete kind (mystery_inc)"),
+    # Legacy fail-closed rows (missing card.verdict, broken missing broken_kinds, incomplete missing incomplete_kinds):
+    ("no_detectable_change", "", "", "", ["all clean prose"], True, "predates structured integrity labels; re-gate it by repairing its gate task, then approve."),
+    ("regression", "broken", "", "", ["stable tasks failed: t1"], True, "predates structured integrity labels; re-gate it by repairing its gate task, then approve."),
+    ("incomplete", "incomplete", "", "", ["no baseline: no earlier run"], True, "predates structured integrity labels; re-gate it by repairing its gate task, then approve."),
 ])
-def test_e9_linked_verdict_blocks_only_integrity_hack_and_pending_review(
-    ws, kit, legacy_verdict, card_verdict, reasons, should_block, expected_phrase,
+def test_e9_linked_verdict_blocks_strictly_by_structured_card_labels(
+    ws, kit, legacy_verdict, card_verdict, broken_kinds, incomplete_kinds, reasons, should_block, expected_phrase,
 ):
     changed(ws, kit)
-    ws.gate_rows = [("job-88", legacy_verdict, "change:chg-7", "2026-12-03 18:00:00", json.dumps(reasons), card_verdict)]
+    ws.gate_rows = [
+        ("job-88", legacy_verdict, "change:chg-7", "2026-12-03 18:00:00", json.dumps(reasons), card_verdict, broken_kinds, incomplete_kinds)
+    ]
     word = approve_word_of(approve_run(ws, kit)[0])
     out, results = approve_run(ws, kit, confirm=word, verdict="job-88")
     if should_block:
         assert results["stopped"] == "STOP", out["rows"]
         detail = out["rows"][-1]["detail"]
-        assert expected_phrase in detail
-        assert "Integrity Review" in detail and "repairing the gate task" in detail
+        assert expected_phrase in detail, detail
         assert ws.approval_rows == []
     else:
         assert results["approve"] == "DONE", out["rows"]
