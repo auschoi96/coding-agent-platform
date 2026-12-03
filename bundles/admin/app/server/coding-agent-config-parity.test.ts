@@ -1,4 +1,5 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { AGENT_NATIVE_OWNERSHIP_SPEC } from '../shared/agent-native-ownership';
@@ -90,27 +91,20 @@ describe('Python-to-TS source parity for coding-agent-config & draft_change.py',
     expect(new Set(HARNESS_SETTING_KEYS)).toEqual(pySet);
   });
 
-  it('E13: pins shared/agent-native-ownership.json byte-for-byte against ops/cap_kit_ops/data/agent_native_ownership.json (or verifies design-E13 §1.2+§6 counts pre-rebase)', () => {
+  it('E13: pins shared/agent-native-ownership.json byte-for-byte against ops/cap_kit_ops/data/agent_native_ownership.json', () => {
     const appBytes = readFileSync(APP_OWNERSHIP_JSON_PATH, 'utf8');
-    if (existsSync(PY_OWNERSHIP_JSON_PATH)) {
-      const pyBytes = readFileSync(PY_OWNERSHIP_JSON_PATH, 'utf8');
-      expect(appBytes).toBe(pyBytes);
-      expect(JSON.parse(appBytes) as unknown).toEqual(JSON.parse(pyBytes) as unknown);
-    } else {
-      // Pre-rebase placeholder verification against design-E13.md §1.2 & §6 exact table sizes
-      expect(AGENT_NATIVE_OWNERSHIP_SPEC.provenance.commit).toBe('1d6e0abe3494aa05fae02c587fd49265e382755a');
-      expect(AGENT_NATIVE_OWNERSHIP_SPEC.claude.ugReserved).toHaveLength(26);
-      const claudeCondTotal =
-        AGENT_NATIVE_OWNERSHIP_SPEC.claude.ugConditionallyReserved.smart_routing.length +
-        AGENT_NATIVE_OWNERSHIP_SPEC.claude.ugConditionallyReserved.models.length +
-        AGENT_NATIVE_OWNERSHIP_SPEC.claude.ugConditionallyReserved.tracing.length;
-      expect(claudeCondTotal).toBe(12);
-      expect(AGENT_NATIVE_OWNERSHIP_SPEC.claude.ugDefault).toHaveLength(2);
-      expect(AGENT_NATIVE_OWNERSHIP_SPEC.claude.ugSharedList).toHaveLength(3);
-      expect(AGENT_NATIVE_OWNERSHIP_SPEC.claude.kitRefusedArrays).toHaveLength(9);
-      expect(AGENT_NATIVE_OWNERSHIP_SPEC.codex.requirements.ugReserved).toHaveLength(5);
-      expect(AGENT_NATIVE_OWNERSHIP_SPEC.codex.config.ugReserved).toHaveLength(4);
-    }
+    const pyBytes = readFileSync(PY_OWNERSHIP_JSON_PATH, 'utf8');
+    expect(appBytes).toBe(pyBytes);
+    expect(JSON.parse(appBytes) as unknown).toEqual(JSON.parse(pyBytes) as unknown);
+    const sha = createHash('sha256').update(appBytes, 'utf8').digest('hex');
+    expect(sha).toBe(createHash('sha256').update(pyBytes, 'utf8').digest('hex'));
+    expect(AGENT_NATIVE_OWNERSHIP_SPEC.schema_version).toBe(1);
+    expect(AGENT_NATIVE_OWNERSHIP_SPEC.upstream_commit).toBe('1d6e0abe3494aa05fae02c587fd49265e382755a');
+    expect(AGENT_NATIVE_OWNERSHIP_SPEC.ug_ownership.claude_code.managed_settings).toHaveLength(43);
+    expect(AGENT_NATIVE_OWNERSHIP_SPEC.ug_ownership.codex.requirements).toHaveLength(9);
+    expect(AGENT_NATIVE_OWNERSHIP_SPEC.ug_ownership.codex.config).toHaveLength(5);
+    expect(AGENT_NATIVE_OWNERSHIP_SPEC.kit_policy.claude_code.managed_settings.refused_arrays).toHaveLength(9);
+    expect(AGENT_NATIVE_OWNERSHIP_SPEC.kit_policy.claude_code.managed_settings.allowed_add_only_arrays).toHaveLength(6);
   });
 
   it('matches MAX_MCP_SERVER_FQN_LEN (255) in coding_agent_config.py 100%', () => {

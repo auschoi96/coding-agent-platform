@@ -1,58 +1,81 @@
 // E13: Unity Gateway `agent_native_config` ownership & kit policy precedence specification.
 //
-// Loaded from `shared/agent-native-ownership.json` (synced from canonical
-// `ops/cap_kit_ops/data/agent_native_ownership.json`; pinned byte-for-byte by
+// Loaded from `shared/agent-native-ownership.json` — a byte-for-byte mirror of canonical
+// `ops/cap_kit_ops/data/agent_native_ownership.json` (pinned by
 // `server/coding-agent-config-parity.test.ts`).
 
 import ownershipSpecJson from './agent-native-ownership.json';
 
+export type UgOwnershipClass = 'reserved' | 'conditionally_reserved' | 'default' | 'shared_list' | 'shared_table';
+
+export type UgOwnershipFeature = 'models' | 'tracing' | 'smart_routing';
+
+export interface UgOwnershipEntry {
+  readonly path: string;
+  readonly class: string;
+  readonly feature: string | null;
+  readonly in_managed_file: boolean;
+  readonly note: string;
+}
+
+export interface KitTieredRule {
+  readonly path: string;
+  readonly tier: string;
+  readonly reason: string;
+}
+
+export interface KitPathRule {
+  readonly path: string;
+  readonly reason: string;
+}
+
 export interface AgentNativeOwnershipSpec {
-  readonly provenance: {
-    readonly repo: string;
-    readonly commit: string;
-  };
-  readonly limits: {
-    readonly maxBytes: number;
-    readonly codexMaxTableDepth: number;
-  };
-  readonly claude: {
-    readonly ugReserved: readonly string[];
-    readonly ugConditionallyReserved: {
-      readonly smart_routing: readonly string[];
-      readonly models: readonly string[];
-      readonly tracing: readonly string[];
+  readonly schema_version: number;
+  readonly upstream_repo: string;
+  readonly upstream_commit: string;
+  readonly max_bytes: number;
+  readonly codex_max_depth: number;
+  readonly codex_bare_key_regex: string;
+  readonly legacy_key: string;
+  readonly legacy_migration_message: string;
+  readonly agents: Readonly<
+    Record<
+      string,
+      {
+        readonly variant: string;
+        readonly sections: readonly string[];
+      }
+    >
+  >;
+  readonly ug_ownership: {
+    readonly claude_code: {
+      readonly managed_settings: readonly UgOwnershipEntry[];
     };
-    readonly ugDefault: readonly string[];
-    readonly ugSharedList: readonly string[];
-    readonly kitOwnedScalars: {
-      readonly gateway: readonly string[];
-      readonly standard: readonly string[];
-      readonly tracing: readonly string[];
-      readonly strict: readonly string[];
+    readonly codex: {
+      readonly requirements: readonly UgOwnershipEntry[];
+      readonly config: readonly UgOwnershipEntry[];
     };
-    readonly kitRefusedArrays: readonly string[];
-    readonly kitAllowedDenyArrays: readonly string[];
-    readonly ugNotes: Readonly<Record<string, string>>;
   };
-  readonly codex: {
-    readonly requirements: {
-      readonly ugReserved: readonly string[];
-      readonly ugConditionallyReserved: {
-        readonly tracing: readonly string[];
-        readonly smart_routing: readonly string[];
+  readonly kit_policy: {
+    readonly claude_code: {
+      readonly managed_settings: {
+        readonly refused_scalars: readonly KitTieredRule[];
+        readonly strict_tier_scalars: readonly KitTieredRule[];
+        readonly refused_tables: readonly KitTieredRule[];
+        readonly refused_arrays: readonly KitPathRule[];
+        readonly allowed_add_only_arrays: readonly KitPathRule[];
       };
-      readonly ugSharedTable: readonly string[];
-      readonly kitRefusedKeys: readonly string[];
-      readonly kitRefusedTables: readonly string[];
-      readonly bareKeyPattern: string;
-      readonly forbiddenSubstrings: readonly string[];
-      readonly ugNotes: Readonly<Record<string, string>>;
     };
-    readonly config: {
-      readonly ugReserved: readonly string[];
-      readonly ugSharedTable: readonly string[];
-      readonly kitRefusedTables: readonly string[];
-      readonly ugNotes: Readonly<Record<string, string>>;
+    readonly codex: {
+      readonly requirements: {
+        readonly refused_top_level_keys: readonly KitPathRule[];
+        readonly refused_tables: readonly KitPathRule[];
+        readonly forbidden_value_substrings: readonly string[];
+        readonly require_bare_keys: boolean;
+      };
+      readonly config: {
+        readonly refused_tables: readonly KitPathRule[];
+      };
     };
   };
 }
@@ -62,5 +85,5 @@ export const AGENT_NATIVE_OWNERSHIP_SPEC: AgentNativeOwnershipSpec = ownershipSp
 export const LEGACY_AGENT_NATIVE_SETTINGS_REMOVED_PREFIX = 'agent_native_settings is removed';
 
 export function legacyAgentNativeSettingsError(where: string): string {
-  return `${where}.config.agent_native_settings is removed; move its keys under agent_native_config.claude_code.managed_settings`;
+  return `${where}.config.${AGENT_NATIVE_OWNERSHIP_SPEC.legacy_migration_message}`;
 }

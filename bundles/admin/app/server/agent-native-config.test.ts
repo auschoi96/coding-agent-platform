@@ -26,6 +26,15 @@ function runValidate(opts: {
   });
 }
 
+function buildNestedObj(path: string, leafVal: unknown): Record<string, unknown> {
+  const parts = path.split('.');
+  let current: unknown = leafVal;
+  for (let i = parts.length - 1; i >= 0; i--) {
+    current = { [parts[i]]: current };
+  }
+  return current as Record<string, unknown>;
+}
+
 describe('E13 validateAgentNativeConfig (design-E13.md §1.2, §3(a), §6)', () => {
   describe('wrapper, oneof variant, and size limits', () => {
     it('refuses non-object, empty object, mismatched variant, multiple variants, and > 16384 bytes', () => {
@@ -95,20 +104,21 @@ describe('E13 validateAgentNativeConfig (design-E13.md §1.2, §3(a), §6)', () 
     });
 
     it('refuses every UG reserved Claude key (26 entries) using ug verbatim note as reason', () => {
-      for (const path of AGENT_NATIVE_OWNERSHIP_SPEC.claude.ugReserved) {
-        const parts = path.split('.');
-        const leaf: Record<string, unknown> =
-          parts.length === 1 ? { [parts[0]]: 'x' } : { [parts[0]]: { [parts[1]]: 'x' } };
-        const expectedNote = AGENT_NATIVE_OWNERSHIP_SPEC.claude.ugNotes[path];
-        expect(expectedNote, `missing ugNote for ${path}`).toBeTruthy();
+      const reservedEntries = AGENT_NATIVE_OWNERSHIP_SPEC.ug_ownership.claude_code.managed_settings.filter(
+        (e) => e.class === 'reserved'
+      );
+      expect(reservedEntries).toHaveLength(26);
+      for (const entry of reservedEntries) {
+        const leaf = buildNestedObj(entry.path, 'x');
+        expect(entry.note, `missing note for ${entry.path}`).toBeTruthy();
         expect(
           () =>
             runValidate({
               agent: 'CODING_AGENT_CLAUDE_CODE',
               value: { claude_code: { managed_settings: leaf } },
             }),
-          `expected UG reserved key ${path} to be refused`
-        ).toThrow(expectedNote);
+          `expected UG reserved key ${entry.path} to be refused`
+        ).toThrow(entry.note);
       }
     });
 
@@ -179,17 +189,19 @@ describe('E13 validateAgentNativeConfig (design-E13.md §1.2, §3(a), §6)', () 
         })
       ).not.toThrow();
 
-      // tracing active (or tracing policy tier active) -> refuses otelHeadersHelper
+      // tracing active (or tracing policy tier active) -> refuses otelHeadersHelper with verbatim UG note
       expect(() =>
         runValidate({
           agent: 'CODING_AGENT_CLAUDE_CODE',
           value: { claude_code: { managed_settings: { otelHeadersHelper: '/bin/helper' } } },
           activeFeatures: { models: true, tracing: true, smartRouting: false },
         })
-      ).toThrow(/while tracing is active/);
+      ).toThrow(
+        "Claude Code applies this helper to every OTEL signal, so your exporters would get Unity Gateway's headers."
+      );
     });
 
-    it('refuses kit-owned scalars (50-, 60-, 65/66-) and refuses/warns 70-cap-strict based on policyTiers', () => {
+    it('refuses kit-owned scalars/tables (50-, 60-, 65/66-) and refuses/warns 70-cap-strict based on policyTiers', () => {
       expect(() =>
         runValidate({
           agent: 'CODING_AGENT_CLAUDE_CODE',
@@ -209,7 +221,14 @@ describe('E13 validateAgentNativeConfig (design-E13.md §1.2, §3(a), §6)', () 
           agent: 'CODING_AGENT_CLAUDE_CODE',
           value: { claude_code: { managed_settings: { env: { MLFLOW_EXPERIMENT_NAME: '/Shared/x' } } } },
         })
-      ).toThrow(/65-\/66-cap-mlflow-tracing/);
+      ).toThrow(/66-cap-mlflow-tracing/);
+
+      expect(() =>
+        runValidate({
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          value: { claude_code: { managed_settings: { extraKnownMarketplaces: { custom: {} } } } },
+        })
+      ).toThrow(/60-cap-standard\.json/);
 
       // strict tier active -> refused
       expect(() =>
@@ -231,12 +250,10 @@ describe('E13 validateAgentNativeConfig (design-E13.md §1.2, §3(a), §6)', () 
     });
 
     it('refuses all 9 Claude allow/expansion arrays (§6.1B)', () => {
-      for (const path of AGENT_NATIVE_OWNERSHIP_SPEC.claude.kitRefusedArrays) {
-        const parts = path.split('.');
-        let nested: unknown = ['entry'];
-        for (let i = parts.length - 1; i >= 0; i--) {
-          nested = { [parts[i]]: nested };
-        }
+      const refusedArrays = AGENT_NATIVE_OWNERSHIP_SPEC.kit_policy.claude_code.managed_settings.refused_arrays;
+      expect(refusedArrays).toHaveLength(9);
+      for (const rule of refusedArrays) {
+        const nested = buildNestedObj(rule.path, ['entry']);
         expect(
           () =>
             runValidate({
@@ -244,14 +261,14 @@ describe('E13 validateAgentNativeConfig (design-E13.md §1.2, §3(a), §6)', () 
               value: { claude_code: { managed_settings: nested } },
               activeFeatures: { models: false, tracing: false, smartRouting: false },
             }),
-          `expected expansion array ${path} to be refused`
-        ).toThrow(/concatenates arrays across managed drop-ins/);
+          `expected expansion array ${rule.path} to be refused`
+        ).toThrow(rule.reason);
       }
     });
   });
 
   describe('Codex ownership, disjoint merge & pure-HCL TOML rules (§1.2, §6.2, §6.3)', () => {
-    it('allows valid depth <= 3 config & bare-key requirements (including quoted keys in config)', () => {
+    it('allows valid depth <= 3 config & bare-key requirements (including quoted keys in config and newlines/tabs)', () => {
       const res = runValidate({
         agent: 'CODING_AGENT_CODEX',
         value: {
@@ -259,7 +276,7 @@ describe('E13 validateAgentNativeConfig (design-E13.md §1.2, §3(a), §6)', () 
             config: {
               features: { fast_mode: true },
               history: { max_bytes: 1048576 },
-              'quoted.key': { sub: { leaf: { scalar_ok: 'café 日本語 🚀', list: ['a', 'b'] } } },
+              'quoted.key': { sub: { leaf: { scalar_ok: 'café\t日本語\n🚀', list: ['a', 'b'] } } },
             },
             requirements: {
               enforce_residency: 'us',
@@ -269,6 +286,32 @@ describe('E13 validateAgentNativeConfig (design-E13.md §1.2, §3(a), §6)', () 
         },
       });
       expect(res.warnings).toEqual([]);
+    });
+
+    it('refuses every UG reserved Codex requirements (5) and config (4) key with verbatim ug note', () => {
+      const reqReserved = AGENT_NATIVE_OWNERSHIP_SPEC.ug_ownership.codex.requirements.filter(
+        (e) => e.class === 'reserved'
+      );
+      expect(reqReserved).toHaveLength(5);
+      for (const entry of reqReserved) {
+        expect(() =>
+          runValidate({
+            agent: 'CODING_AGENT_CODEX',
+            value: { codex: { requirements: buildNestedObj(entry.path, 'x') } },
+          })
+        ).toThrow(entry.note);
+      }
+
+      const cfgReserved = AGENT_NATIVE_OWNERSHIP_SPEC.ug_ownership.codex.config.filter((e) => e.class === 'reserved');
+      expect(cfgReserved).toHaveLength(4);
+      for (const entry of cfgReserved) {
+        expect(() =>
+          runValidate({
+            agent: 'CODING_AGENT_CODEX',
+            value: { codex: { config: buildNestedObj(entry.path, 'x') } },
+          })
+        ).toThrow(entry.note);
+      }
     });
 
     it('refuses null, arrays-of-objects, depth > 3 tables, and DEL/control chars in both config and requirements', () => {
@@ -338,7 +381,7 @@ describe('E13 validateAgentNativeConfig (design-E13.md §1.2, §3(a), §6)', () 
             agent: 'CODING_AGENT_CODEX',
             value: { codex: { requirements: reqCase } },
           })
-        ).toThrow(/(reserved by Unity Gateway|codex-requirements\.toml\.tftpl)/);
+        ).toThrow(/(reserved by Unity Gateway|codex-requirements\.toml\.tftpl|mcp_servers)/);
       }
 
       for (const cfgCase of [
@@ -353,7 +396,7 @@ describe('E13 validateAgentNativeConfig (design-E13.md §1.2, §3(a), §6)', () 
             agent: 'CODING_AGENT_CODEX',
             value: { codex: { config: cfgCase } },
           })
-        ).toThrow(/(reserved by Unity Gateway|managed_config\.toml\.tftpl)/);
+        ).toThrow(/(reserved by Unity Gateway|managed_config\.toml)/);
       }
     });
   });

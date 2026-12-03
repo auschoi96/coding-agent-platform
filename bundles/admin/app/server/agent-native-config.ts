@@ -1,7 +1,14 @@
 // E13: Validator for `enabled_agents[].config.agent_native_config` (Claude Code & Codex).
-// Implements `design-E13.md` §1.2, §3(a), and §6 backed by `shared/agent-native-ownership.ts`.
+// Implements `design-E13.md` §1.2, §3(a), and §6 backed by the canonical
+// `shared/agent-native-ownership.json` (byte-for-byte mirror of `ops/cap_kit_ops/data/agent_native_ownership.json`).
 
-import { AGENT_NATIVE_OWNERSHIP_SPEC, type AgentNativeOwnershipSpec } from '../shared/agent-native-ownership';
+import {
+  AGENT_NATIVE_OWNERSHIP_SPEC,
+  type AgentNativeOwnershipSpec,
+  type KitPathRule,
+  type KitTieredRule,
+  type UgOwnershipEntry,
+} from '../shared/agent-native-ownership';
 
 export interface AgentNativeActiveFeatures {
   models: boolean;
@@ -33,10 +40,13 @@ function isPlainRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v) && Object.getPrototypeOf(v) === Object.prototype;
 }
 
-function hasDelOrUnpairedSurrogate(s: string): boolean {
+function hasForbiddenControlOrSurrogate(s: string, allowTabNewlineCr: boolean): boolean {
   for (let i = 0; i < s.length; i++) {
     const code = s.charCodeAt(i);
-    if (code === 0x7f || code < 0x20) return true;
+    if (code === 0x7f) return true;
+    if (code < 0x20 && !(allowTabNewlineCr && (code === 0x09 || code === 0x0a || code === 0x0d))) {
+      return true;
+    }
     if (code >= 0xd800 && code <= 0xdbff) {
       const next = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
       if (next < 0xdc00 || next > 0xdfff) return true;
@@ -49,15 +59,18 @@ function hasDelOrUnpairedSurrogate(s: string): boolean {
 }
 
 /**
- * Matches an exact dot-path or any parent/child overlap with a banned path.
+ * Matches an exact dot-path or any parent/child overlap with a rule path.
  * For example, banning `env.ANTHROPIC_BASE_URL` matches `env.ANTHROPIC_BASE_URL` and any
  * sub-key under it, while banning `extraKnownMarketplaces` matches both `extraKnownMarketplaces`
  * and `extraKnownMarketplaces.foo`.
  */
-function findMatchingPath(candidatePath: string, bannedPaths: readonly string[]): string | null {
-  for (const banned of bannedPaths) {
-    if (candidatePath === banned || candidatePath.startsWith(`${banned}.`)) {
-      return banned;
+function findMatchingEntry<T extends { readonly path: string }>(
+  candidatePath: string,
+  entries: readonly T[]
+): T | null {
+  for (const entry of entries) {
+    if (candidatePath === entry.path || candidatePath.startsWith(`${entry.path}.`)) {
+      return entry;
     }
   }
   return null;
@@ -71,6 +84,24 @@ function collectObjectPaths(obj: Record<string, unknown>, prefix: string, out: s
       collectObjectPaths(v, dotPath, out);
     }
   }
+}
+
+function isFeatureActive(
+  feature: string | null,
+  activeFeatures: AgentNativeActiveFeatures,
+  tracingActive: boolean
+): boolean {
+  if (feature === 'smart_routing') return activeFeatures.smartRouting;
+  if (feature === 'models') return activeFeatures.models;
+  if (feature === 'tracing') return tracingActive;
+  return false;
+}
+
+function featureLabel(feature: string | null): string {
+  if (feature === 'smart_routing') return 'smart_routing is enabled';
+  if (feature === 'models') return 'models are configured';
+  if (feature === 'tracing') return 'tracing is active';
+  return `${feature ?? 'feature'} is active`;
 }
 
 function validateCodexTomlShape(opts: {
@@ -89,7 +120,7 @@ function validateCodexTomlShape(opts: {
       onError(`${loc} cannot be null (TOML has no null type; remove the key instead)`);
     }
     if (typeof val === 'string') {
-      if (hasDelOrUnpairedSurrogate(val)) {
+      if (hasForbiddenControlOrSurrogate(val, true)) {
         onError(`${loc} contains forbidden control character or unpaired surrogate`);
       }
       for (const bad of forbiddenSubstrings) {
@@ -142,7 +173,7 @@ function validateCodexTomlShape(opts: {
   };
 
   for (const [key, val] of Object.entries(obj)) {
-    if (!key || hasDelOrUnpairedSurrogate(key)) {
+    if (!key || hasForbiddenControlOrSurrogate(key, false)) {
       onError(`${where} contains invalid key ${JSON.stringify(key)}`);
     }
     if (bareKeyRe && !bareKeyRe.test(key)) {
@@ -152,6 +183,51 @@ function validateCodexTomlShape(opts: {
     }
     checkScalarOrArray(val, `${where}.${key}`, false);
   }
+}
+
+function checkUgReservedPass(
+  paths: readonly string[],
+  entries: readonly UgOwnershipEntry[],
+  prefix: string,
+  onError: (msg: string) => never
+): void {
+  const reservedEntries = entries.filter((e) => e.class === 'reserved');
+  for (const dotPath of paths) {
+    const hit = findMatchingEntry(dotPath, reservedEntries);
+    if (hit) {
+      onError(`${prefix}.${dotPath} is reserved by Unity Gateway — ${hit.note}`);
+    }
+  }
+}
+
+function checkUgConditionallyReserved(
+  dotPath: string,
+  entries: readonly UgOwnershipEntry[],
+  activeFeatures: AgentNativeActiveFeatures,
+  tracingActive: boolean,
+  prefix: string,
+  onError: (msg: string) => never
+): void {
+  const condEntries = entries.filter(
+    (e) => e.class === 'conditionally_reserved' && isFeatureActive(e.feature, activeFeatures, tracingActive)
+  );
+  const hit = findMatchingEntry(dotPath, condEntries);
+  if (hit) {
+    onError(`${prefix}.${dotPath} is reserved by Unity Gateway while ${featureLabel(hit.feature)} — ${hit.note}`);
+  }
+}
+
+function isTierRuleActive(
+  rule: KitTieredRule,
+  standardActive: boolean,
+  tracingActive: boolean,
+  strictActive: boolean
+): boolean {
+  if (rule.tier === 'gateway') return true;
+  if (rule.tier === 'standard') return standardActive;
+  if (rule.tier === 'tracing') return tracingActive;
+  if (rule.tier === 'strict') return strictActive;
+  return true;
 }
 
 export function validateAgentNativeConfig(opts: ValidateAgentNativeConfigOpts): ValidateAgentNativeConfigResult {
@@ -169,8 +245,8 @@ export function validateAgentNativeConfig(opts: ValidateAgentNativeConfigOpts): 
   }
 
   const byteLen = Buffer.byteLength(JSON.stringify(value), 'utf8');
-  if (byteLen > spec.limits.maxBytes) {
-    return onError(`${where} (${byteLen} bytes) exceeds ${spec.limits.maxBytes} bytes`);
+  if (byteLen > spec.max_bytes) {
+    return onError(`${where} (${byteLen} bytes) exceeds ${spec.max_bytes} bytes`);
   }
 
   const topKeys = Object.keys(value).sort();
@@ -200,91 +276,40 @@ export function validateAgentNativeConfig(opts: ValidateAgentNativeConfigOpts): 
     const standardActive = policyTiers.has('standard') || policyTiers.has('strict');
     const tracingActive = activeFeatures.tracing || policyTiers.has('tracing');
     const strictActive = policyTiers.has('strict');
+    const ugEntries = spec.ug_ownership.claude_code.managed_settings;
+    const kitClaude = spec.kit_policy.claude_code.managed_settings;
+    const prefix = `${where}.claude_code.managed_settings`;
 
-    const ugNoteSuffix = (key: string): string => {
-      const note = spec.claude.ugNotes[key];
-      return note ? ` — ${note}` : ` (${key})`;
-    };
+    // Pass 1: UG reserved keys always report their exact verbatim Unity Gateway note first
+    checkUgReservedPass(paths, ugEntries, prefix, onError);
 
-    // Pass 1: UG reserved keys always report their exact Unity Gateway note first
+    // Pass 2: UG conditionally_reserved, kit-owned scalars/tables, strict-tier scalars, and refused arrays
     for (const dotPath of paths) {
-      const ugReserved = findMatchingPath(dotPath, spec.claude.ugReserved);
-      if (ugReserved) {
-        return onError(
-          `${where}.claude_code.managed_settings.${dotPath} is reserved by Unity Gateway${ugNoteSuffix(ugReserved)}`
-        );
-      }
-    }
+      checkUgConditionallyReserved(dotPath, ugEntries, activeFeatures, tracingActive, prefix, onError);
 
-    // Pass 2: UG conditionally_reserved, kit-owned scalars, and refused Claude expansion arrays
-    for (const dotPath of paths) {
-      if (activeFeatures.smartRouting) {
-        const cond = findMatchingPath(dotPath, spec.claude.ugConditionallyReserved.smart_routing);
-        if (cond) {
-          return onError(
-            `${where}.claude_code.managed_settings.${dotPath} is reserved by Unity Gateway while smart_routing is enabled${ugNoteSuffix(cond)}`
-          );
-        }
-      }
-      if (activeFeatures.models) {
-        const cond = findMatchingPath(dotPath, spec.claude.ugConditionallyReserved.models);
-        if (cond) {
-          return onError(
-            `${where}.claude_code.managed_settings.${dotPath} is reserved by Unity Gateway while models are configured${ugNoteSuffix(cond)}`
-          );
-        }
-      }
-      if (tracingActive) {
-        const cond = findMatchingPath(dotPath, spec.claude.ugConditionallyReserved.tracing);
-        if (cond) {
-          return onError(
-            `${where}.claude_code.managed_settings.${dotPath} is reserved by Unity Gateway while tracing is active${ugNoteSuffix(cond)}`
-          );
-        }
+      const scalarHit = findMatchingEntry(dotPath, kitClaude.refused_scalars);
+      if (scalarHit && isTierRuleActive(scalarHit, standardActive, tracingActive, strictActive)) {
+        return onError(`${prefix}.${dotPath} is refused (${scalarHit.path}): ${scalarHit.reason}`);
       }
 
-      // Kit-owned scalars (§6.1A)
-      const gwOwned = findMatchingPath(dotPath, spec.claude.kitOwnedScalars.gateway);
-      if (gwOwned) {
-        onError(
-          `${where}.claude_code.managed_settings.${dotPath} is owned by 50-cap-gateway.json (set default_models.default_model instead)`
-        );
+      const tableHit = findMatchingEntry(dotPath, kitClaude.refused_tables);
+      if (tableHit && (standardActive || tracingActive)) {
+        return onError(`${prefix}.${dotPath} is refused (${tableHit.path}): ${tableHit.reason}`);
       }
-      if (standardActive) {
-        const stdOwned = findMatchingPath(dotPath, spec.claude.kitOwnedScalars.standard);
-        if (stdOwned) {
-          onError(
-            `${where}.claude_code.managed_settings.${dotPath} is owned by kit policy 60-cap-standard.json (${stdOwned})`
-          );
-        }
-      }
-      if (standardActive || tracingActive) {
-        const trOwned = findMatchingPath(dotPath, spec.claude.kitOwnedScalars.tracing);
-        if (trOwned) {
-          onError(
-            `${where}.claude_code.managed_settings.${dotPath} is owned by kit tracing/marketplace policy 65-/66-cap-mlflow-tracing (${trOwned})`
-          );
-        }
-      }
-      const strictOwned = findMatchingPath(dotPath, spec.claude.kitOwnedScalars.strict);
-      if (strictOwned) {
+
+      const strictHit = findMatchingEntry(dotPath, kitClaude.strict_tier_scalars);
+      if (strictHit) {
         if (strictActive) {
-          onError(
-            `${where}.claude_code.managed_settings.${dotPath} is owned by kit policy 70-cap-strict.json (${strictOwned})`
-          );
-        } else {
-          warnings.push(
-            `${where}.claude_code.managed_settings.${dotPath} overlaps 70-cap-strict.json (${strictOwned}); enabling the strict tier later will override it.`
-          );
+          return onError(`${prefix}.${dotPath} is refused (${strictHit.path}): ${strictHit.reason}`);
         }
+        warnings.push(
+          `${prefix}.${dotPath} overlaps ${strictHit.path} (${strictHit.reason}); enabling the strict tier later will override it.`
+        );
       }
 
-      // Refused Claude expansion/allow arrays (§6.1B)
-      const refusedArr = findMatchingPath(dotPath, spec.claude.kitRefusedArrays);
-      if (refusedArr) {
-        onError(
-          `${where}.claude_code.managed_settings.${dotPath} is refused (${refusedArr}): Claude Code concatenates arrays across managed drop-ins, which would loosen kit policy tiers`
-        );
+      const arrHit: KitPathRule | null = findMatchingEntry(dotPath, kitClaude.refused_arrays);
+      if (arrHit) {
+        return onError(`${prefix}.${dotPath} is refused (${arrHit.path}): ${arrHit.reason}`);
       }
     }
 
@@ -311,7 +336,8 @@ export function validateAgentNativeConfig(opts: ValidateAgentNativeConfigOpts): 
     }
 
     const tracingActive = activeFeatures.tracing || policyTiers.has('tracing');
-    const bareKeyRe = new RegExp(spec.codex.requirements.bareKeyPattern);
+    const kitCodexReq = spec.kit_policy.codex.requirements;
+    const bareKeyRe = kitCodexReq.require_bare_keys ? new RegExp(spec.codex_bare_key_regex) : null;
 
     if ('requirements' in codexObj && codexObj.requirements !== undefined) {
       const reqObj = codexObj.requirements;
@@ -321,53 +347,30 @@ export function validateAgentNativeConfig(opts: ValidateAgentNativeConfigOpts): 
       validateCodexTomlShape({
         obj: reqObj,
         where: `${where}.codex.requirements`,
-        maxTableDepth: spec.limits.codexMaxTableDepth,
+        maxTableDepth: spec.codex_max_depth,
         tableDepth: 0,
         bareKeyRe,
-        forbiddenSubstrings: spec.codex.requirements.forbiddenSubstrings,
+        forbiddenSubstrings: kitCodexReq.forbidden_value_substrings,
         onError,
       });
 
       const reqPaths: string[] = [];
       collectObjectPaths(reqObj, '', reqPaths);
-      const reqNoteSuffix = (key: string): string => {
-        const note = spec.codex.requirements.ugNotes[key];
-        return note ? ` — ${note}` : ` (${key})`;
-      };
+      const ugReqEntries = spec.ug_ownership.codex.requirements;
+      const reqPrefix = `${where}.codex.requirements`;
+
+      checkUgReservedPass(reqPaths, ugReqEntries, reqPrefix, onError);
+
       for (const dotPath of reqPaths) {
-        const ugReserved = findMatchingPath(dotPath, spec.codex.requirements.ugReserved);
-        if (ugReserved) {
-          return onError(
-            `${where}.codex.requirements.${dotPath} is reserved by Unity Gateway${reqNoteSuffix(ugReserved)}`
-          );
+        checkUgConditionallyReserved(dotPath, ugReqEntries, activeFeatures, tracingActive, reqPrefix, onError);
+
+        const kitKeyHit = findMatchingEntry(dotPath, kitCodexReq.refused_top_level_keys);
+        if (kitKeyHit) {
+          return onError(`${reqPrefix}.${dotPath} is refused (${kitKeyHit.path}): ${kitKeyHit.reason}`);
         }
-        if (tracingActive) {
-          const cond = findMatchingPath(dotPath, spec.codex.requirements.ugConditionallyReserved.tracing);
-          if (cond) {
-            return onError(
-              `${where}.codex.requirements.${dotPath} is reserved by Unity Gateway while tracing is active${reqNoteSuffix(cond)}`
-            );
-          }
-        }
-        if (activeFeatures.smartRouting) {
-          const cond = findMatchingPath(dotPath, spec.codex.requirements.ugConditionallyReserved.smart_routing);
-          if (cond) {
-            return onError(
-              `${where}.codex.requirements.${dotPath} is reserved by Unity Gateway while smart_routing is enabled${reqNoteSuffix(cond)}`
-            );
-          }
-        }
-        const kitKey = findMatchingPath(dotPath, spec.codex.requirements.kitRefusedKeys);
-        if (kitKey) {
-          return onError(
-            `${where}.codex.requirements.${dotPath} is owned by kit codex-requirements.toml.tftpl (${kitKey})`
-          );
-        }
-        const kitTable = findMatchingPath(dotPath, spec.codex.requirements.kitRefusedTables);
-        if (kitTable) {
-          return onError(
-            `${where}.codex.requirements.${dotPath} is owned by kit codex-requirements.toml.tftpl table [${kitTable}]`
-          );
+        const kitTableHit = findMatchingEntry(dotPath, kitCodexReq.refused_tables);
+        if (kitTableHit) {
+          return onError(`${reqPrefix}.${dotPath} is refused ([${kitTableHit.path}]): ${kitTableHit.reason}`);
         }
       }
     }
@@ -380,7 +383,7 @@ export function validateAgentNativeConfig(opts: ValidateAgentNativeConfigOpts): 
       validateCodexTomlShape({
         obj: cfgObj,
         where: `${where}.codex.config`,
-        maxTableDepth: spec.limits.codexMaxTableDepth,
+        maxTableDepth: spec.codex_max_depth,
         tableDepth: 0,
         bareKeyRe: null,
         forbiddenSubstrings: [],
@@ -389,20 +392,16 @@ export function validateAgentNativeConfig(opts: ValidateAgentNativeConfigOpts): 
 
       const cfgPaths: string[] = [];
       collectObjectPaths(cfgObj, '', cfgPaths);
-      const cfgNoteSuffix = (key: string): string => {
-        const note = spec.codex.config.ugNotes[key];
-        return note ? ` — ${note}` : ` (${key})`;
-      };
+      const ugCfgEntries = spec.ug_ownership.codex.config;
+      const kitCodexCfg = spec.kit_policy.codex.config;
+      const cfgPrefix = `${where}.codex.config`;
+
+      checkUgReservedPass(cfgPaths, ugCfgEntries, cfgPrefix, onError);
+
       for (const dotPath of cfgPaths) {
-        const ugReserved = findMatchingPath(dotPath, spec.codex.config.ugReserved);
-        if (ugReserved) {
-          return onError(`${where}.codex.config.${dotPath} is reserved by Unity Gateway${cfgNoteSuffix(ugReserved)}`);
-        }
-        const kitTable = findMatchingPath(dotPath, spec.codex.config.kitRefusedTables);
-        if (kitTable) {
-          return onError(
-            `${where}.codex.config.${dotPath} is owned by kit managed_config.toml.tftpl table [${kitTable}]`
-          );
+        const kitTableHit = findMatchingEntry(dotPath, kitCodexCfg.refused_tables);
+        if (kitTableHit) {
+          return onError(`${cfgPrefix}.${dotPath} is refused ([${kitTableHit.path}]): ${kitTableHit.reason}`);
         }
       }
     }

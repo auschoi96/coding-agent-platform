@@ -1179,7 +1179,7 @@ describe('applyEditCodingAgentConfigAndDiff (Family B)', () => {
           value: { claude_code: { managed_settings: { permissions: { allow: ['Bash(*)'] } } } },
         },
       ])
-    ).toThrow(/concatenates arrays/);
+    ).toThrow(/Arrays concatenate across managed drop-ins/);
 
     expect(() =>
       applyEditCodingAgentConfigAndDiff(snap, [
