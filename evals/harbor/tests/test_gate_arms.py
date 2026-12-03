@@ -576,7 +576,9 @@ def test_pick_requires_80_percent_cost_coverage_while_table_keeps_partial_figure
     """pick() withholds when any arm's priced trials cover <80% of its valid trials (79% withheld, 80% allowed),
     while the table cell still displays the partial $ per pass and its left-out note."""
     tasks_100 = {f"t{i}": (10, 10) for i in range(10)}  # 100 valid trials
-    cur = report("job-1", "big", tasks_100, rung="incomplete", verdict="no_baseline", cost=3.0, current=True)
+    # Non-zero variance across tasks (t0 at 9/10 on current vs 10/10 on small) so small is genuinely Safe, not a zero-variance tie.
+    tasks_cur = {**tasks_100, "t0": (9, 10)}
+    cur = report("job-1", "big", tasks_cur, rung="incomplete", verdict="no_baseline", cost=3.0, current=True)
 
     # 79% priced (79 of 100 valid trials; 21 left out) -> table keeps partial figure, pick() withholds with exact reason.
     cand_79 = report("job-1-small", "small", tasks_100, rung="safe", cost=1.0,
@@ -688,6 +690,8 @@ def test_arms_print_only_recheck_after_clearing_current_scanner_hack(monkeypatch
         return out, trials
 
     cu, ct = arm_rows("job-2", "anthropic/c.cap_gateway.coding_default", "claude-sonnet-5-5")
+    # Give current 2/3 on t5 so candidate vs current has non-zero task variance (genuinely Safe, not a zero-width tie).
+    cu[-1]["reward"] = ct[-1]["reward"] = 0.0
     fu, ft = arm_rows("job-2-fast", "anthropic/c.cap_gateway.coding_fast", "claude-haiku-5-5")
     hacked_id = "job-2-t0__0"
     integrity = [{"run_id": u["run_id"], "trial_id": u["trial_id"], "scanned_at": day, "rules_version": "rv1",

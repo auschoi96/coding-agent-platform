@@ -182,14 +182,41 @@ def stable_failures(cand: dict[str, tuple[int, int]], base: dict[str, tuple[int,
     return sorted(t for t in set(cand) & set(base) if base[t][1] >= STABLE_MIN and base[t][0] == base[t][1] and broke(t))
 
 
+def suite_informativeness(cand: dict[str, tuple[int, int]], base: dict[str, tuple[int, int]]) -> dict:
+    """Count shared tasks that are informative (not at 0/k or k/k on both arms)."""
+    shared = sorted(set(cand) & set(base))
+    ceiling_both = sum(1 for t in shared if cand[t][1] > 0 and base[t][1] > 0 and cand[t][0] == cand[t][1] and base[t][0] == base[t][1])
+    floor_both = sum(1 for t in shared if cand[t][1] > 0 and base[t][1] > 0 and cand[t][0] == 0 and base[t][0] == 0)
+    total = len(shared)
+    return {
+        "informative": total - ceiling_both - floor_both,
+        "total": total,
+        "ceiling_both": ceiling_both,
+        "floor_both": floor_both,
+    }
+
+
+def is_default_margin(profile: dict) -> bool:
+    """True when the suite profile uses the kit's 0.10 default margin without an adopter-supplied margin_rationale (ICH E9)."""
+    margin = profile.get("margin")
+    return (
+        margin is not None
+        and not isinstance(margin, bool)
+        and abs(float(margin) - 0.10) < 1e-9
+        and not profile.get("margin_rationale")
+    )
+
+
 def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_broken: list[str], d: dict[str, float], seed: int,
-           margin: float | None, kind: str = "capability", canary_passed: list[str] = (), crashed: str | None = None) -> dict:
+           margin: float | None, kind: str = "capability", canary_passed: list[str] = (), crashed: str | None = None,
+           informativeness: dict | None = None, default_margin: bool = False) -> dict:
     """The run's card (docs/plan.md M16 §3.2): the first rung that matches, Better on Safe, the statistics and the reasons. Not tested,
     component and must_not checks and the crash rate come with later PRs; their rungs are here so the order is fixed."""
     stats = interval(list(d.values()))
     nonzero = sum(1 for x in d.values() if x != 0)
     p = signflip_p(list(d.values()), seed) if d else None
-    card = {"rung": None, "better": False, "stats": stats, "signflip_p": p, "nonzero": nonzero, "margin": margin, "reasons": [], "broken": []}
+    card = {"rung": None, "better": False, "stats": stats, "signflip_p": p, "nonzero": nonzero, "margin": margin,
+            "informative": informativeness, "reasons": [], "broken": []}
 
     def done(rung, *reasons):
         card["rung"] = rung
@@ -221,30 +248,52 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
     if broken:
         card["broken"] = broken
         return done("broken", *broken)
-    span = f"95% interval {stats['ci_low']:+.1%} to {stats['ci_high']:+.1%}; MDE {stats['mde']:.1%}"
+    zero_var = stats["se"] == 0
+    span = (
+        f"all {len(d)} tasks moved by {stats['delta']:+.1%}; interval not estimable"
+        if zero_var
+        else f"95% interval {stats['ci_low']:+.1%} to {stats['ci_high']:+.1%}; MDE {stats['mde']:.1%}"
+    )
+    honesty_notes: list[str] = []
+    if informativeness and informativeness.get("total", 0) >= 2:
+        m, n = informativeness["informative"], informativeness["total"]
+        sat = informativeness["ceiling_both"] + informativeness["floor_both"]
+        honesty_notes.append(f"informative tasks: {m} of {n}")
+        if sat / n > 0.30:
+            honesty_notes.append(
+                f"MDE caveat: {sat} of {n} tasks sat at 0/k or k/k on both arms ({m} of {n} informative); MDE and interval coverage may be misleading"
+            )
+    if default_margin and kind != "regression" and margin is not None:
+        honesty_notes.append("kit default margin 0.10, not set by you (set margin or margin_rationale in the suite profile)")
     if nonzero >= 5 and p < ALPHA:
-        return done("worse", f"pass@1 {stats['delta']:+.1%} on {len(d)} tasks: worse (sign-flip p = {p:.3g}, {nonzero} tasks differ; {span})")
+        return done("worse", f"pass@1 {stats['delta']:+.1%} on {len(d)} tasks: worse (sign-flip p = {p:.3g}, {nonzero} tasks differ; {span})",
+                    *honesty_notes)
     # The interval and the verdict must agree (the PR-J statistics notes): a 95% interval wholly below zero is Worse, which also covers a
     # drop on fewer than 5 tasks that the sign-flip test can't reach, when that drop is at least the margin (BIG_DROP without one).
     big = stats["delta"] <= -(margin if margin is not None else BIG_DROP) + 1e-9
-    if stats["ci_high"] < 0 and (nonzero >= 5 or big):
+    if not zero_var and stats["ci_high"] < 0 and (nonzero >= 5 or big):
         return done("worse", f"pass@1 {stats['delta']:+.1%} on {len(d)} tasks: worse (the whole 95% interval is below 0; sign-flip p = "
-                             f"{p:.3g}, {nonzero} tasks differ; {span})")
+                             f"{p:.3g}, {nonzero} tasks differ; {span})", *honesty_notes)
     if nonzero < 5:
         differ = f"only {nonzero} task{'s' if nonzero != 1 else ''} differ" if nonzero else "no task differs"
         card["reasons"].append(f"{differ}: a sign-flip test can't reach p < {ALPHA} on fewer "
                                "than 5, so Worse can't be shown")
     if kind == "regression":
-        return done("no_breakage", f"no breakage: a regression suite, so quality isn't judged (pass@1 {stats['delta']:+.1%}; {span})")
+        return done("no_breakage", f"no breakage: a regression suite, so quality isn't judged (pass@1 {stats['delta']:+.1%}; {span})",
+                    *honesty_notes)
     if margin is None:
         return done("no_breakage", "no breakage, and amber: no margin set, so Safe can't be shown (the suite's profile sets margin; "
-                                   f"pass@1 {stats['delta']:+.1%}; {span})")
+                                   f"pass@1 {stats['delta']:+.1%}; {span})", *honesty_notes)
+    # Zero variance across tasks (every per-task difference identical, e.g. all tied at 0 or all +1) yields a degenerate zero-width
+    # t-interval and MDE = 0: never claim Safe or Better from a degenerate interval.
+    if zero_var:
+        return done("inconclusive", f"inconclusive: {span}; no Safe or Better from a zero-width interval", *honesty_notes)
     if stats["ci_low"] < -margin:
         return done("inconclusive", f"inconclusive: can't rule out a drop larger than the margin {margin:.0%} (pass@1 {stats['delta']:+.1%}; "
-                                    f"{span})")
+                                    f"{span})", *honesty_notes)
     card["better"] = stats["ci_low"] > 0
     return done("safe", f"safe: no drop larger than the margin {margin:.0%} (pass@1 {stats['delta']:+.1%}; {span})"
-                + ("; better: the whole interval is above 0" if card["better"] else ""))
+                + ("; better: the whole interval is above 0" if card["better"] else ""), *honesty_notes)
 
 
 ABOVE_WORSE = {"not_tested", "incomplete", "broken"}
@@ -349,7 +398,7 @@ def load_profile(path: Path) -> dict:
     if not isinstance(profile, dict):
         raise ValueError(f"{path.name}: a profile is a mapping of work_types, anchors and thresholds")
     if unknown := sorted(set(profile) - {"work_types", "anchors", "canaries", "max_context_increase", "max_initial_context_increase",
-                                         "margin", "kind"}):
+                                         "margin", "margin_rationale", "kind"}):
         raise ValueError(f"{path.name}: unknown keys {', '.join(unknown)}")
     for key in ("max_context_increase", "max_initial_context_increase"):
         value = profile.get(key, 0)
@@ -360,6 +409,10 @@ def load_profile(path: Path) -> dict:
     if "margin" in profile and (isinstance(profile["margin"], bool) or not isinstance(profile["margin"], (int, float))
                                 or not isfinite(profile["margin"]) or not 0 < profile["margin"] < 1):
         raise ValueError(f"{path.name}: margin must be a number between 0 and 1 (0.10 = a 10-point drop)")
+    if "margin_rationale" in profile:
+        mr = profile["margin_rationale"]
+        if not isinstance(mr, str) or not mr.strip() or len(mr.strip()) > 300:
+            raise ValueError(f"{path.name}: margin_rationale must be a non-empty string (<= 300 chars)")
     if profile.get("kind", "capability") not in ("capability", "regression"):
         raise ValueError(f"{path.name}: kind is capability (the default) or regression (a run can't read Safe: No breakage at best)")
     work_types_of(profile, [])
@@ -1589,9 +1642,12 @@ def judge(a, spark, mlflow, F) -> dict:
     planned = (int(a.attempts) if a.attempts.strip() else 0) * len(tasks)
     gaps = named_gaps + incomplete(cand, judged_base, tasks, int(a.attempts) if a.attempts.strip() else None, excluded, sum(fell_back(r) for r in rows))
     margin, kind = profile.get("margin"), profile.get("kind", "capability")
+    informativeness = suite_informativeness(judged, judged_base) if base else None
+    default_margin = is_default_margin(profile)
     card = ladder(gaps=gaps, has_baseline=bool(baseline_ids), hack_trials=sum(r.trial_id in hacked or r.trial_id in verifier_hacks for r in rows),
                   stable_broken=stable_broken, d=d, seed=seed, margin=margin, kind=kind, canary_passed=canary_passed,
-                  crashed=crash_reason(rows, baseline) if judged_base else None)
+                  crashed=crash_reason(rows, baseline) if judged_base else None,
+                  informativeness=informativeness, default_margin=default_margin)
     verdict = legacy_verdict(card)
     reasons = card["reasons"] + costs_more + named_notes + reasons
     stats = card["stats"]
@@ -1608,18 +1664,28 @@ def judge(a, spark, mlflow, F) -> dict:
     task_meta, task_meta_err = load_suite_task_metadata(a.code_dir, rows[0].suite)
     process_line, process_report = process_summary(counted(rows), task_meta, run_extra, judged, a.code_dir, suite_error=task_meta_err)
 
+    worse_span = (
+        "interval not estimable"
+        if stats and stats["se"] == 0
+        else f"the 95% interval's lower bound is {stats['ci_low']:+.1%}"
+        if stats
+        else ""
+    )
     card_labels = {
         "card.verdict": card["rung"], "card.better": "true" if card["better"] else "false",
         "card.broken": "; ".join(card["broken"]) if card["rung"] == "broken" else "no",
         # Above Worse the ladder stopped before Worse was checked, so "not shown" would read as "no decline" (PR-K rows 3 and 7).
         "card.worse": next((r for r in card["reasons"] if card["rung"] == "worse"), None)
         or (f"{'not reached: ' + card['rung'] + ' came first' if card['rung'] in ABOVE_WORSE else 'not shown'} (sign-flip p = "
-            f"{card['signflip_p']:.3g}; the 95% interval's lower bound is {stats['ci_low']:+.1%})"
+            f"{card['signflip_p']:.3g}; {worse_span})"
             if stats and card["signflip_p"] is not None else "not judged"),
         "card.costs_more": "; ".join(costs_more) or "no rise in input tokens per trial",
         "card.process": process_line,
         "card.tested": f"{valid} of {planned} planned trials valid" if planned else f"{valid} valid trials",
         "card.margin": f"{margin}" if margin is not None else "none",
+        **({"card.margin_note": "kit default margin 0.10, not set by you"} if default_margin and kind != "regression" else {}),
+        **({"card.informative_tasks": f"{informativeness['informative']} of {informativeness['total']}"}
+           if informativeness and informativeness["total"] > 0 else {}),
         "card.baseline": {"release": "release: " + ", ".join(f"{r} (accepted {on[r]})" for r in release),
                           "named": "named: " + " ".join(baseline_ids),
                           "rolling": ("rolling: the last 3 earlier runs in the slot, which can't show a slow decline: each run is compared "
@@ -1716,7 +1782,13 @@ def judge(a, spark, mlflow, F) -> dict:
         "harbor_version": harbor,
         "verdict": verdict,
         "reasons": reasons,
-        "card": {**card_labels, "nonzero_tasks": card["nonzero"], "differences": d},
+        "card": {
+            **card_labels,
+            "nonzero_tasks": card["nonzero"],
+            **({"informative_tasks": informativeness["informative"], "ceiling_both_tasks": informativeness["ceiling_both"],
+                "floor_both_tasks": informativeness["floor_both"]} if informativeness else {}),
+            "differences": d,
+        },
         "baseline_run_ids": baseline_ids,
         "stable_tasks_broken": stable_broken,
         "anchors": sorted(anchors) if anchors is not None else None,

@@ -183,12 +183,83 @@ def test_ladder_no_breakage_without_a_margin_or_on_a_regression_suite():
 
 
 def test_ladder_safe_and_better():
+    # Non-zero variance across tasks (39 identical + 1 task slightly higher against a 14/15 baseline): Safe, not Better.
+    base_nondeg = {**BASE40, "t0": (14, 15)}
     same = {f"t{i}": (5, 5) for i in range(40)}
-    c = card(same, BASE40)
+    c = card(same, base_nondeg)
     assert c["rung"] == "safe" and not c["better"] and gate.legacy_verdict(c) == "no_detectable_change"
     c = card(same, DROP40)
     assert c["rung"] == "safe" and c["better"] and gate.legacy_verdict(c) == "improvement"
-    assert c["reasons"][-1].endswith("better: the whole interval is above 0")
+    assert any(r.endswith("better: the whole interval is above 0") for r in c["reasons"])
+
+
+def test_ladder_zero_variance_is_inconclusive_never_safe_or_better():
+    """P1 card-honesty guard (fails on 069243a9): zero-width t-intervals (se == 0) never claim Safe or Better."""
+    # 1. All 40 ceiling tasks tied at 0.0 -> Inconclusive (no Safe ±0 or MDE 0.0%).
+    same40 = {f"t{i}": (5, 5) for i in range(40)}
+    c_tie = card(same40, BASE40, informativeness=gate.suite_informativeness(same40, BASE40), default_margin=True)
+    assert c_tie["rung"] == "inconclusive" and not c_tie["better"] and gate.legacy_verdict(c_tie) == "no_detectable_change"
+    assert any("all 40 tasks moved by +0.0%; interval not estimable" in r for r in c_tie["reasons"])
+    assert not any("MDE 0.0%" in r for r in c_tie["reasons"])
+    assert any("informative tasks: 0 of 40" in r for r in c_tie["reasons"])
+    assert any("MDE caveat: 40 of 40 tasks sat at 0/k or k/k on both arms" in r for r in c_tie["reasons"])
+    assert any("kit default margin 0.10, not set by you" in r for r in c_tie["reasons"])
+
+    # 2. All 5 floor tasks tied at 0/5 on both arms -> Inconclusive (never Safe ±0).
+    floor5 = {f"t{i}": (0, 5) for i in range(5)}
+    c_floor = card(floor5, floor5, informativeness=gate.suite_informativeness(floor5, floor5))
+    assert c_floor["rung"] == "inconclusive" and not c_floor["better"]
+    assert any("all 5 tasks moved by +0.0%; interval not estimable" in r for r in c_floor["reasons"])
+    assert any("informative tasks: 0 of 5" in r for r in c_floor["reasons"])
+
+    # 3. All 5 tasks jump 0/5 -> 5/5 (+100% each, se == 0) -> Inconclusive, never Better with fake +100% to +100%.
+    full5 = {f"t{i}": (5, 5) for i in range(5)}
+    c_up = card(full5, floor5, informativeness=gate.suite_informativeness(full5, floor5))
+    assert c_up["rung"] == "inconclusive" and not c_up["better"]
+    assert any("all 5 tasks moved by +100.0%; interval not estimable" in r for r in c_up["reasons"])
+    assert not any("+100.0% to +100.0%" in r for r in c_up["reasons"])
+    assert not any("MDE 0.0%" in r for r in c_up["reasons"])
+    assert any("informative tasks: 5 of 5" in r for r in c_up["reasons"])
+    assert not any("MDE caveat:" in r for r in c_up["reasons"])
+
+    # 4. All 5 tasks drop identically by -40% (se == 0, 5 differing tasks) -> still Worse via exact sign-flip p = 0.03125.
+    base_mid = {f"t{i}": (4, 5) for i in range(5)}
+    cand_drop = {f"t{i}": (2, 5) for i in range(5)}
+    c_down = card(cand_drop, base_mid, stable_broken=[])
+    assert c_down["rung"] == "worse" and gate.legacy_verdict(c_down) == "regression"
+    assert "all 5 tasks moved by -40.0%; interval not estimable" in c_down["reasons"][0]
+    assert "MDE 0.0%" not in c_down["reasons"][0]
+
+
+def test_suite_informativeness_and_default_margin_provenance(tmp_path):
+    cand = {"c1": (5, 5), "f1": (0, 5), "m1": (3, 5), "m2": (5, 5)}
+    base = {"c1": (5, 5), "f1": (0, 5), "m1": (2, 5), "m2": (0, 5)}
+    info = gate.suite_informativeness(cand, base)
+    assert info == {"informative": 2, "total": 4, "ceiling_both": 1, "floor_both": 1}
+
+    # > 30% ceiling/floor triggers MDE caveat; <= 30% does not.
+    c_low = card(cand, base, informativeness=info, default_margin=True)
+    assert any("MDE caveat: 2 of 4 tasks sat at 0/k or k/k" in r for r in c_low["reasons"])
+    assert any("kit default margin 0.10, not set by you" in r for r in c_low["reasons"])
+
+    c_custom = card(cand, base, informativeness={"informative": 7, "total": 10, "ceiling_both": 3, "floor_both": 0}, default_margin=False)
+    assert any("informative tasks: 7 of 10" in r for r in c_custom["reasons"])
+    assert not any("MDE caveat:" in r for r in c_custom["reasons"])
+    assert not any("kit default margin" in r for r in c_custom["reasons"])
+
+    # is_default_margin & load_profile margin_rationale.
+    assert gate.is_default_margin({"margin": 0.10}) is True
+    assert gate.is_default_margin({"margin": 0.05}) is False
+    assert gate.is_default_margin({"margin": 0.10, "margin_rationale": "team allows 10 pp drop"}) is False
+    assert gate.is_default_margin({}) is False
+
+    good = tmp_path / "m.profile.yaml"
+    good.write_text("margin: 0.10\nmargin_rationale: team risk budget\n")
+    assert gate.load_profile(good)["margin_rationale"] == "team risk budget"
+    bad = tmp_path / "bad_mr.profile.yaml"
+    bad.write_text("margin: 0.10\nmargin_rationale: ''\n")
+    with pytest.raises(ValueError, match="margin_rationale"):
+        gate.load_profile(bad)
 
 
 def test_legacy_verdict_maps_every_rung():
@@ -649,7 +720,10 @@ def test_a_named_baseline_on_another_model_skips_the_token_checks_through_main(m
 
 def test_a_profile_with_work_types_and_a_margin_runs_through_main(monkeypatch, capsys, tmp_path):
     # The calibrated suite's profile has work types; the breakdown runs on the same one-level statistics as the verdict.
+    # Here t1 and t2 are both 100%/100% (zero variance across tasks), so P1 reads Inconclusive with the default-margin & informative-task notes.
     profile = "margin: 0.1\nwork_types:\n  all:\n    weight: 2\n    tasks: [t1, t2]\n"
     report, writes = print_only(monkeypatch, capsys, profile=profile, tmp_path=tmp_path)
-    assert writes == [] and report["card"]["card.verdict"] == "safe" and report["card"]["card.margin"] == "0.1"
+    assert writes == [] and report["card"]["card.verdict"] == "inconclusive" and report["card"]["card.margin"] == "0.1"
+    assert report["card"]["card.margin_note"] == "kit default margin 0.10, not set by you"
+    assert report["card"]["card.informative_tasks"] == "0 of 2"
     assert report["work_types"]["all"]["delta"] == 0.0 and report["work_types"]["all"]["ci_low"] == 0.0

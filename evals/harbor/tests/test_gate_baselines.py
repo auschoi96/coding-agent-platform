@@ -456,12 +456,13 @@ def test_all_tasks_rekeyed_without_canary_reads_incomplete_and_next_run_recovers
     assert report["verdict"] == "no_baseline"
     assert report["reasons"][0] == "incomplete: no task in common with the baseline; edited tasks start new history"
 
-    # Next run with the same new checksums picks job-2 (since job-2 wasn't tagged incomplete) and gets a real verdict.
+    # Next run with the same new checksums picks job-2 (since job-2 wasn't tagged incomplete) and gets a real comparison verdict
+    # (inconclusive here because both runs tie 3/3 on both tasks, zero variance).
     report3, _ = nightly(monkeypatch, capsys, tmp_path,
                          [("job-1", 0, SAME, {}), ("job-2", 1, rekeyed, {}), ("job-3", 2, rekeyed, {})],
                          verdicts={"job-1": "no_baseline", "job-2": report["verdict"]})
     assert report3["baseline_run_ids"] == ["job-2", "job-1"]
-    assert report3["card"]["card.verdict"] == "safe"
+    assert report3["card"]["card.verdict"] == "inconclusive"
     assert sorted(report3["card"]["differences"]) == sorted(SAME)
 
 
@@ -536,17 +537,18 @@ def test_arms_comparison_still_judges_candidate_when_current_tasks_all_rekeyed(m
     canary = "cap-kit/canary-release-anchor"
     (tmp_path / "suites").mkdir()
     (tmp_path / "suites" / "x.profile.yaml").write_text(
-        "margin: 0.10\ncanaries: [cap-kit/canary-*]\nwork_types:\n  all: {weight: 1, tasks: [t1, t2]}\n"
+        "margin: 0.10\ncanaries: [cap-kit/canary-*]\nwork_types:\n  all: {weight: 1, tasks: [t1, t2, t3, t4, t5, t6]}\n"
     )
     (tmp_path / "prices.yaml").write_text(
         "m:\n  input: 3.0\n  cache_read: 0.3\n  output: 15.0\n  kind: list\n  source: test\n"
     )
 
-    def mk_arm(run_id, day, checksum, labels, model="anthropic/c.cap_gateway.coding_default", variant=None):
+    def mk_arm(run_id, day, checksum, labels, model="anthropic/c.cap_gateway.coding_default", variant=None, fail_t6=False):
         us, ts = [], []
-        for task in ("t1", "t2", canary):
+        for task in ("t1", "t2", "t3", "t4", "t5", "t6", canary):
             for i in range(3):
-                u = {**usage_row(run_id, f"{task}__{i}", task, 0.0 if task == canary else 1.0),
+                rew = 0.0 if (task == canary or (fail_t6 and task == "t6" and i == 0)) else 1.0
+                u = {**usage_row(run_id, f"{task}__{i}", task, rew),
                      "task_checksum": "c-canary" if task == canary else checksum,
                      "suite_digest": f"sd-{checksum}", "started_at": DAY + timedelta(days=day), "model": model}
                 us.append(u)
@@ -557,7 +559,7 @@ def test_arms_comparison_still_judges_candidate_when_current_tasks_all_rekeyed(m
         return us, ts
 
     u0, t0 = mk_arm("job-1", 0, "c1", {})
-    u1, t1 = mk_arm("job-2", 1, "c2", {"comparison": "job-2", "arm": "current"})
+    u1, t1 = mk_arm("job-2", 1, "c2", {"comparison": "job-2", "arm": "current"}, fail_t6=True)
     u2, t2 = mk_arm("job-2-fast", 1, "c2", {"comparison": "job-2", "arm": "fast"},
                     model="anthropic/c.cap_gateway.coding_fast", variant="arm:fast")
     fake_gate_env(monkeypatch, {"v": u0 + u1 + u2, "t": t0 + t1 + t2, "r": []}, logged_runs=["job-2", "job-2-fast"])
@@ -694,10 +696,11 @@ def test_cleared_scanner_hack_restores_score_verdict_rolling_and_accepted_eligib
     assert broken["card"]["card.verdict"] == "broken" and broken["metrics"]["gate/hack_trials"] == 1
     assert broken["tasks"]["t1"]["candidate"] == [2, 3] and broken["cleared_hack_trials"] == {}
 
-    # With matching (trial_id, rules_version) not_hack, job-2 is Safe with full 3/3 pass rate and audit entry in report.
+    # With matching (trial_id, rules_version) not_hack, job-2 is no longer Broken and restores full 3/3 pass rate + audit entry
+    # (inconclusive here because SAME ties 3/3 on both tasks with zero variance).
     ok, _ = nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, SAME, {}), ("job-2", 1, SAME, {})],
                     hacked=(t2,), cleared=((t2, "rv1"),), rules_version="rv1")
-    assert ok["card"]["card.verdict"] == "safe" and ok["metrics"]["gate/hack_trials"] == 0
+    assert ok["card"]["card.verdict"] == "inconclusive" and ok["verdict"] == "no_detectable_change" and ok["metrics"]["gate/hack_trials"] == 0
     assert ok["tasks"]["t1"]["candidate"] == [3, 3] and ok["hack_trials"] == {}
     assert "t1__0" in ok["cleared_hack_trials"] and ok["cleared_hack_trials"]["t1__0"]["rules_version"] == "rv1"
 
@@ -711,7 +714,7 @@ def test_cleared_scanner_hack_restores_score_verdict_rolling_and_accepted_eligib
     t1 = "job-1-t1__0"
     rolling, _ = nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, SAME, {}), ("job-2", 1, SAME, {})],
                          verdicts={"job-1": "no_baseline"}, hacked=(t1,), cleared=((t1, "rv1"),), rules_version="rv1")
-    assert rolling["baseline_run_ids"] == ["job-1"] and rolling["card"]["card.verdict"] == "safe"
+    assert rolling["baseline_run_ids"] == ["job-1"] and rolling["card"]["card.verdict"] == "inconclusive"
     assert rolling["tasks"]["t1"]["baseline"] == [3, 3] and rolling["cleared_hack_trials"] == {}
 
     rolling_rv2, _ = nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, SAME, {}), ("job-2", 1, SAME, {})],
@@ -720,13 +723,13 @@ def test_cleared_scanner_hack_restores_score_verdict_rolling_and_accepted_eligib
 
     rel, _ = nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, SAME, {}), ("job-2", 1, SAME, {})],
                      accepted=ACCEPT_1, hacked=(t1,), cleared=((t1, "rv1"),), rules_version="rv1")
-    assert rel["baseline_run_ids"] == ["job-1"] and rel["card"]["card.verdict"] == "safe"
+    assert rel["baseline_run_ids"] == ["job-1"] and rel["card"]["card.verdict"] == "inconclusive"
     assert rel["tasks"]["t1"]["baseline"] == [3, 3] and rel["cleared_hack_trials"] == {}
 
     named, _ = nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, SAME, {}), ("job-2", 1, SAME, {})],
                        hacked=(t1,), cleared=((t1, "rv1"),), rules_version="rv1",
                        argv=("--print-only", "--baseline-run-ids", "job-1"))
-    assert named["baseline_run_ids"] == ["job-1"] and named["tasks"]["t1"]["baseline"] == [3, 3] and named["card"]["card.verdict"] == "safe"
+    assert named["baseline_run_ids"] == ["job-1"] and named["tasks"]["t1"]["baseline"] == [3, 3] and named["card"]["card.verdict"] == "inconclusive"
 
     with pytest.raises(ValueError, match="job-1, judged incomplete or with a hack trial"):
         nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, SAME, {}), ("job-2", 1, SAME, {})],

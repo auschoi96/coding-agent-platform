@@ -341,7 +341,9 @@ def _run_two_arm_gate(monkeypatch, capsys, code_dir: Path | None, prices_path: P
                 })
         return usage_rows, trial_rows_list
 
-    cu, ct = make_rows("job-2", "anthropic/c.cap_gateway.coding_default", 15, None, "current", dest="model-big")
+    # Give current 14/18 (t4 passes 2/3, t5 0/3) and fast 15/18 (t4 3/3, t5 0/3) so fast vs current has non-zero task variance
+    # (genuinely Safe, not zero-width) while both arms still violate calibration on all 6 tasks (t0..t4 bad >=2/3, t5 good 0/3).
+    cu, ct = make_rows("job-2", "anthropic/c.cap_gateway.coding_default", 14, None, "current", dest="model-big")
     fu, ft = make_rows("job-2-fast", "anthropic/c.cap_gateway.coding_fast", 15, "arm:fast", "fast", dest="model-small")
     bu, bt = make_rows("job-1", "anthropic/c.cap_gateway.coding_default", 15, None, None, comparison=None, dest="model-big")
     fake_gate_env(monkeypatch, {"v": cu + fu + bu, "t": ct + ft + bt, "r": []}, logged_runs=["job-2", "job-2-fast"])
@@ -438,7 +440,8 @@ def test_full_invariance_with_and_without_process_metadata_across_cards_comparis
         assert "tools: 0/18 trials" in rm["labels"]["card.process"]
         assert "mcp: 0/18 trials" in rm["labels"]["card.process"]
         assert "budget: 0/6 tasks <= p90" in rm["labels"]["card.process"]
-        assert "calibration: 0/6 aligned" in rm["labels"]["card.process"]
+        expected_cal = "calibration: 0/6 aligned" if rm["run_id"] == "job-2-fast" else "calibration: 1/6 aligned"
+        assert expected_cal in rm["labels"]["card.process"]
 
         def strip_row(r):
             out = {k: v for k, v in r.items() if k != "gated_at"}
