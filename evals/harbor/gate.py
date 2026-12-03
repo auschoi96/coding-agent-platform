@@ -535,22 +535,20 @@ def _first_label(rows, key: str):
 
 
 def launch_card_labels(rows, profile: dict) -> dict[str, str]:
-    """Propagate design-E8 v3.1 §1a launch labels onto harbor_gate_results.labels strictly as `card.<name>`.
+    """Propagate design-E8 v3.2 §1a launch labels onto harbor_gate_results.labels strictly as `card.<name>`.
 
-    - Refuses when a launch-time `suite_role` label disagrees with the suite profile's declared `suite_role`.
+    - Refuses when a launch-time `suite_role` label disagrees with the suite profile's declared `suite_role`,
+      normalizing `targeted ≡ diagnostic` via `measurement_group.validate_suite_role_match`.
     - Omits `card.suite_role` when undeclared (excluded from Value page by design).
     - Emits `card.cross_time_caveat = "true"` whenever `launch_mode == "on_change"` OR `launch_mode` is missing
       (fail closed); omitted only when `launch_mode == "measure_first"`."""
+    from cap_harbor.measurement_group import validate_suite_role_match
+
     manifest = profile.get("sample_manifest") if isinstance(profile.get("sample_manifest"), dict) else {}
     launch_mode = _first_label(rows, "launch_mode")
     launch_role = _first_label(rows, "suite_role")
     profile_role = profile.get("suite_role")
-    if launch_role and profile_role and str(launch_role) != str(profile_role):
-        raise ValueError(
-            f"launch suite_role {launch_role!r} disagrees with suite profile suite_role {profile_role!r}: "
-            "refusing to relabel suite_role at launch"
-        )
-    effective_role = profile_role or launch_role
+    effective_role = validate_suite_role_match(launch_role, profile_role)
     cross_time = "true" if str(launch_mode or "") != "measure_first" else None
     pairs = (
         ("measurement_group", _first_label(rows, "measurement_group")),

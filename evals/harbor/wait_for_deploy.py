@@ -112,13 +112,12 @@ def _emit_suite_plan(a, changed_paths: list[str]) -> dict[str, str]:
     try:
         from pyspark.dbutils import DBUtils
         from pyspark.sql import SparkSession
-
-        dbutils = DBUtils(SparkSession.builder.getOrCreate())
-        for key, val in plan.items():
-            dbutils.jobs.taskValues.set(key=key, value=val)
-    except Exception:
+    except ImportError:
         # Local test / non-Databricks runtime: taskValues unavailable; plan is still returned and printed.
-        pass
+        return plan
+    dbutils = DBUtils(SparkSession.builder.getOrCreate())
+    for key, val in plan.items():
+        dbutils.jobs.taskValues.set(key=key, value=val)
     return plan
 
 

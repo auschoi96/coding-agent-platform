@@ -211,9 +211,10 @@ def write_trial_settings(developer_dir: Path, out: Path, token_command: str, mcp
       process env Harbor sets, so every trial there ran the default (2026-11-20). Drop-ins load after that file, merge env per key, and
       concatenate arrays within managed settings (E11 proof, Claude Code 2.1.312: availableModels concatenates across base + drop-ins without
       narrowing developers' lists), so a trial can measure an installed candidate model that isn't offered to developers yet while developers'
-      lists stay unchanged. Harbor v0.26.0 sets CLAUDE_CODE_SUBAGENT_MODEL to the exact arm model (harbor-framework/harbor@3cb6273
-      src/harbor/agents/installed/claude_code.py:1965-1981, 2118-2119), so listing [model] covers both the session and its subagents; the
-      post-run model_mismatches check stays as the backstop.
+      lists stay unchanged. Harbor v0.26.0 sets CLAUDE_CODE_SUBAGENT_MODEL to the exact arm model when Harbor's env has
+      ANTHROPIC_BASE_URL (harbor-framework/harbor@3cb6273 src/harbor/agents/installed/claude_code.py:1965-1981, 2118-2119); otherwise
+      it is unset and subagents inherit the main model. Listing [model] covers both the session and its subagents, and the post-run
+      model_mismatches check stays as the backstop.
     """
     out.mkdir(parents=True, exist_ok=True)
     files = sorted(developer_dir.glob("*.json"))
@@ -868,6 +869,40 @@ def run_arm(plan: ArmPlan, a, env: dict, secrets: tuple[str, ...], model_mismatc
     return ArmOutcome(returncode, resumed, model_mismatches(plan.local_out))
 
 
+def check_launch_suite_role(suite_role: str, profile: dict) -> str | None:
+    """Validate launch `--suite-role` against the suite profile's `suite_role` before any Sandbox or model spend.
+
+    Normalizes `targeted ≡ diagnostic` via `measurement_group.validate_suite_role_match`."""
+    from cap_harbor.measurement_group import validate_suite_role_match
+
+    return validate_suite_role_match(suite_role or None, profile.get("suite_role"))
+
+
+def build_group_labels(a) -> dict[str, str]:
+    """Assemble bare E8 launch labels written onto `harbor_trials.labels` (propagated as `card.*` by gate.py)."""
+    from cap_harbor.measurement_group import normalize_suite_role
+
+    norm_role = normalize_suite_role(getattr(a, "suite_role", "")) or ""
+    return {
+        k: v
+        for k, v in (
+            ("measurement_group", getattr(a, "measurement_group", "")),
+            ("measurement_group_roles", getattr(a, "measurement_group_roles", "")),
+            ("suite_role", norm_role),
+            ("launch_mode", getattr(a, "launch_mode", "")),
+            ("pre_registered_claim", getattr(a, "pre_registered_claim", "")),
+            ("planned_power", getattr(a, "planned_power", "")),
+            ("sample_seed", getattr(a, "sample_seed", "")),
+            ("sample_draws", getattr(a, "sample_draws", "")),
+            ("false_approve_rate", getattr(a, "false_approve_rate", "")),
+            ("false_block_rate", getattr(a, "false_block_rate", "")),
+            ("guard_false_alarm_rate", getattr(a, "guard_false_alarm_rate", "")),
+            ("guard_catch_15pt", getattr(a, "guard_catch_15pt", "")),
+        )
+        if v
+    }
+
+
 def main() -> int:
     p = argparse.ArgumentParser()
     p.add_argument("--suite", help="Harbor job config with datasets and tasks, relative to --code-dir (evals/harbor/suites)")
@@ -917,6 +952,7 @@ def main() -> int:
     p.add_argument("--suite-role", default="", help="E8 suite role: value, guard, or diagnostic")
     p.add_argument("--launch-mode", default="", help="E8 launch mode: measure_first (same-window) or on_change (cross-time)")
     p.add_argument("--pre-registered-claim", default="", help="E8 pre-registered claim: better or safe")
+    p.add_argument("--planned-power", default="", help="E6 planner planned power in (0, 1) (omitted if unset)")
     p.add_argument("--sample-seed", default="", help="E7 sample manifest seed (omitted for hand-written suites)")
     p.add_argument("--sample-draws", default="", help="E7 sample manifest draw_count (omitted for hand-written suites)")
     p.add_argument("--false-approve-rate", default="", help="E6 planner false-approve rate (omitted if not computed)")
@@ -958,13 +994,12 @@ def main() -> int:
         except ValueError as e:
             p.error(f"the suite's profile: {e}")
         print(f"profile {profile.name}: checked")
-    if a.suite_role and loaded_profile.get("suite_role") and a.suite_role != loaded_profile["suite_role"]:
-        p.error(
-            f"--suite-role {a.suite_role!r} disagrees with suite profile suite_role "
-            f"{loaded_profile['suite_role']!r}: refusing to relabel suite_role at launch"
-        )
-
     sys.path.insert(0, a.code_dir)
+    if a.suite_role or loaded_profile.get("suite_role"):
+        try:
+            check_launch_suite_role(a.suite_role, loaded_profile)
+        except ValueError as e:
+            p.error(str(e))
     from cap_harbor import arms as arms_
     from cap_harbor.databricks_sandbox import SANDBOX_TOKEN_COMMAND
     from cap_harbor.results import digest, model_mismatches
@@ -1076,23 +1111,7 @@ def main() -> int:
 
         canary_names = set(canary_secrets)
         spark = SparkSession.builder.getOrCreate()
-        group_labels = {
-            k: v
-            for k, v in (
-                ("measurement_group", getattr(a, "measurement_group", "")),
-                ("measurement_group_roles", getattr(a, "measurement_group_roles", "")),
-                ("suite_role", getattr(a, "suite_role", "")),
-                ("launch_mode", getattr(a, "launch_mode", "")),
-                ("pre_registered_claim", getattr(a, "pre_registered_claim", "")),
-                ("sample_seed", getattr(a, "sample_seed", "")),
-                ("sample_draws", getattr(a, "sample_draws", "")),
-                ("false_approve_rate", getattr(a, "false_approve_rate", "")),
-                ("false_block_rate", getattr(a, "false_block_rate", "")),
-                ("guard_false_alarm_rate", getattr(a, "guard_false_alarm_rate", "")),
-                ("guard_catch_15pt", getattr(a, "guard_catch_15pt", "")),
-            )
-            if v
-        }
+        group_labels = build_group_labels(a)
         for plan in recordable:
             run_labels = {**({"arm": plan.arm.name, "comparison": a.run_id} if multi else {}), **group_labels} or None
             rows = trial_rows(Path(a.volume) / plan.arm.run_id, plan.arm.run_id, a.suite or a.dataset or a.task_path or a.task, a.kit_commit,

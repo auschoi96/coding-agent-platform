@@ -85,6 +85,8 @@ resources:
           default: ""
         - name: pre_registered_claim
           default: ""
+        - name: planned_power
+          default: ""
         - name: sample_seed
           default: ""
         - name: sample_draws
@@ -242,6 +244,8 @@ resources:
               - "{{job.parameters.launch_mode}}"
               - --pre-registered-claim
               - "{{job.parameters.pre_registered_claim}}"
+              - --planned-power
+              - "{{job.parameters.planned_power}}"
               - --sample-seed
               - "{{job.parameters.sample_seed}}"
               - --sample-draws
@@ -453,6 +457,32 @@ resources:
           default: ""
         - name: shipped_components
           default: config
+        - name: arms
+          default: ""
+        - name: measurement_group
+          default: ""
+        - name: measurement_group_roles
+          default: ""
+        - name: suite_role
+          default: ""
+        - name: launch_mode
+          default: ""
+        - name: pre_registered_claim
+          default: ""
+        - name: planned_power
+          default: ""
+        - name: sample_seed
+          default: ""
+        - name: sample_draws
+          default: ""
+        - name: false_approve_rate
+          default: ""
+        - name: false_block_rate
+          default: ""
+        - name: guard_false_alarm_rate
+          default: ""
+        - name: guard_catch_15pt
+          default: ""
       environments:
         - environment_key: base
           spec: *base_env
@@ -519,6 +549,32 @@ resources:
               - "{{job.parameters.mcp_servers}}"
               - --shipped-components
               - "{{job.parameters.shipped_components}}"
+              - --arms
+              - "{{job.parameters.arms}}"
+              - --measurement-group
+              - "{{job.parameters.measurement_group}}"
+              - --measurement-group-roles
+              - "{{job.parameters.measurement_group_roles}}"
+              - --suite-role
+              - "{{job.parameters.suite_role}}"
+              - --launch-mode
+              - "{{job.parameters.launch_mode}}"
+              - --pre-registered-claim
+              - "{{job.parameters.pre_registered_claim}}"
+              - --planned-power
+              - "{{job.parameters.planned_power}}"
+              - --sample-seed
+              - "{{job.parameters.sample_seed}}"
+              - --sample-draws
+              - "{{job.parameters.sample_draws}}"
+              - --false-approve-rate
+              - "{{job.parameters.false_approve_rate}}"
+              - --false-block-rate
+              - "{{job.parameters.false_block_rate}}"
+              - --guard-false-alarm-rate
+              - "{{job.parameters.guard_false_alarm_rate}}"
+              - --guard-catch-15pt
+              - "{{job.parameters.guard_catch_15pt}}"
               - --attempts
               - "{{job.parameters.attempts}}"
               - --n-concurrent
@@ -646,6 +702,32 @@ resources:
         # Set by cap-evals-on-change (its run ID) when an applied change started this run; empty for the nightly canary and manual runs.
         - name: change_ref
           default: ""
+        - name: arms
+          default: ""
+        - name: measurement_group
+          default: ""
+        - name: measurement_group_roles
+          default: ""
+        - name: suite_role
+          default: ""
+        - name: launch_mode
+          default: ""
+        - name: pre_registered_claim
+          default: ""
+        - name: planned_power
+          default: ""
+        - name: sample_seed
+          default: ""
+        - name: sample_draws
+          default: ""
+        - name: false_approve_rate
+          default: ""
+        - name: false_block_rate
+          default: ""
+        - name: guard_false_alarm_rate
+          default: ""
+        - name: guard_catch_15pt
+          default: ""
       environments:
         - environment_key: harbor
           spec: *harbor_env
@@ -683,6 +765,32 @@ resources:
               # terminus-2's own, isn't), so harbor_trial_usage can join each trial's usage rows.
               - --agent-kwarg
               - 'session_id_headers=["X-Claude-Code-Session-Id"]'
+              - --arms
+              - "{{job.parameters.arms}}"
+              - --measurement-group
+              - "{{job.parameters.measurement_group}}"
+              - --measurement-group-roles
+              - "{{job.parameters.measurement_group_roles}}"
+              - --suite-role
+              - "{{job.parameters.suite_role}}"
+              - --launch-mode
+              - "{{job.parameters.launch_mode}}"
+              - --pre-registered-claim
+              - "{{job.parameters.pre_registered_claim}}"
+              - --planned-power
+              - "{{job.parameters.planned_power}}"
+              - --sample-seed
+              - "{{job.parameters.sample_seed}}"
+              - --sample-draws
+              - "{{job.parameters.sample_draws}}"
+              - --false-approve-rate
+              - "{{job.parameters.false_approve_rate}}"
+              - --false-block-rate
+              - "{{job.parameters.false_block_rate}}"
+              - --guard-false-alarm-rate
+              - "{{job.parameters.guard_false_alarm_rate}}"
+              - --guard-catch-15pt
+              - "{{job.parameters.guard_catch_15pt}}"
               - --attempts
               - "{{job.parameters.attempts}}"
               - --n-concurrent

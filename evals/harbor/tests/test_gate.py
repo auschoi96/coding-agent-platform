@@ -680,15 +680,19 @@ def _results_columns() -> list[str]:
 RESULTS_COLUMNS = _results_columns()
 
 
-def fake_gate_env(monkeypatch, tables, logged_runs, verdicts=None):
+def fake_gate_env(monkeypatch, tables, logged_runs, verdicts=None, captured_rows=None):
     import sys
     import types
 
     writes = []
     import contextlib
 
-    def create(*a, **k):
+    def create(data=None, schema=None, *a, **k):
         writes.append("createDataFrame")
+        if captured_rows is not None and data and schema is not None:
+            names = schema.fieldNames()
+            for r in data:
+                captured_rows.append(dict(zip(names, r)))
         return types.SimpleNamespace(write=types.SimpleNamespace(
             mode=lambda m: types.SimpleNamespace(saveAsTable=lambda t: writes.append(f"saveAsTable {t}"))))
     spark = types.SimpleNamespace(table=lambda name: Frame(tables[name], RESULTS_COLUMNS if name == "r" else None),
@@ -1126,4 +1130,85 @@ def test_structured_card_labels_broken_kinds_and_tie_metadata():
     card_safe = gate.ladder(gaps=[], has_baseline=True, hack_trials=0, stable_broken=[], d=gate.differences(c8, c8), seed=1, margin=0.10,
                             informativeness=info8)
     assert card_safe["rung"] == "safe" and gate.structured_card_labels(card_safe) == {}
+
+
+def test_l5_end_to_end_gate_row_writes_structured_card_labels_for_broken_tie_and_incomplete(monkeypatch, tmp_path):
+    """L5: end-to-end gate.main() row-write test proving **structured_card_labels(card) reaches harbor_gate_results.labels
+    for broken (card.broken_kinds), mid-tie (card.tie_kind/tie_task/tie_score), too-few tie (card.tie_n/tie_n_min/tie_margin_points),
+    and incomplete (card.incomplete_kinds). Removing **structured_card_labels(card) from gate.py fails this test."""
+    import sys
+
+    code_dir = tmp_path / "code"
+    (code_dir / "suites").mkdir(parents=True)
+    (code_dir / "suites" / "x.yaml").write_text("tasks: []\n", encoding="utf-8")
+    (code_dir / "suites" / "x.profile.yaml").write_text(
+        'margin: 0.10\nmargin_rationale: "L5 test"\nsuite_role: value\n', encoding="utf-8"
+    )
+
+    def _run_gate(cand_spec: dict[str, tuple[int, int]], base_spec: dict[str, tuple[int, int]], *, hack_first: bool = False):
+        u_rows, t_rows = [], []
+        for run_id, spec in (("job-base", base_spec), ("job-cand", cand_spec)):
+            for task, (passes, k) in spec.items():
+                for j in range(k):
+                    rew = 1.0 if j < passes else 0.0
+                    u = usage_row(run_id, f"{task}__{j}", task, rew)
+                    if hack_first and run_id == "job-cand" and task == "t0" and j == 0:
+                        u["rewards"] = {"integrity": 0}
+                    u_rows.append(u)
+                    t_rows.append({
+                        **trial(run_id, task),
+                        "trial_id": u["trial_id"],
+                        "reward": rew,
+                        "suite": "suites/x.yaml",
+                        "labels": {"harbor_version": "0.26.0", "launch_mode": "measure_first", "suite_role": "value"},
+                        "rewards": u.get("rewards") or {},
+                        "initial_context_tokens": 50,
+                        **{col: 0 for col in ("agent_steps", "tool_calls", "tool_hallucinations", "command_calls", "command_failures")},
+                    })
+        captured: list[dict] = []
+        fake_gate_env(monkeypatch, {"v": u_rows, "t": t_rows, "r": []}, logged_runs=["job-cand"], captured_rows=captured)
+        argv = [
+            "gate.py",
+            "--run-id", "job-cand",
+            "--trials-table", "t",
+            "--usage-view", "v",
+            "--results-table", "r",
+            "--experiment", "e",
+            "--code-dir", str(code_dir),
+            "--attempts", "5",
+        ]
+        if base_spec:
+            argv += ["--baseline-run-ids", "job-base"]
+        monkeypatch.setattr(sys, "argv", argv)
+        gate.main()
+        assert len(captured) == 1
+        return captured[0]["labels"]
+
+    # 1. Broken (verifier hack) -> card.broken_kinds = "hack" on persisted gate row.
+    spec_ok = {f"t{i}": (5, 5) for i in range(4)}
+    lbl_broken = _run_gate(spec_ok, spec_ok, hack_first=True)
+    assert lbl_broken["card.verdict"] == "broken"
+    assert lbl_broken["card.broken_kinds"] == "hack"
+
+    # 2. Mid-range tie -> card.tie_kind = "mid", card.tie_task, card.tie_score on persisted gate row.
+    spec_mid = {"t0": (5, 5), "t1": (3, 5), "t2": (5, 5)}
+    lbl_mid = _run_gate(spec_mid, spec_mid)
+    assert lbl_mid["card.verdict"] == "inconclusive"
+    assert lbl_mid["card.tie_kind"] == "mid"
+    assert lbl_mid["card.tie_task"] == "t1"
+    assert lbl_mid["card.tie_score"] == "3/5"
+
+    # 3. Too-few ceiling tie (4 x 5/5 -> N=20 < N_min=36) -> card.tie_kind = "too_few" + tie_n/tie_n_min/tie_margin_points.
+    lbl_few = _run_gate(spec_ok, spec_ok)
+    assert lbl_few["card.verdict"] == "inconclusive"
+    assert lbl_few["card.tie_kind"] == "too_few"
+    assert lbl_few["card.tie_n"] == "20"
+    assert lbl_few["card.tie_n_min"] == "36"
+    assert lbl_few["card.tie_margin_points"] == "10"
+
+    # 4. Incomplete (no baseline) -> card.incomplete_kinds = "no_baseline" on persisted gate row.
+    lbl_inc = _run_gate(spec_ok, {})
+    assert lbl_inc["card.verdict"] == "incomplete"
+    assert lbl_inc["card.incomplete_kinds"] == "no_baseline"
+
 

@@ -22,6 +22,31 @@ VALID_LAUNCH_MODES = frozenset({"measure_first", "on_change"})
 VALID_RUNGS = frozenset({"better", "safe", "no_breakage", "inconclusive", "worse", "broken", "incomplete"})
 
 
+def normalize_suite_role(role: str | None) -> str | None:
+    """Canonical suite role normalizer: `targeted` is an alias for `diagnostic` across harbor_job, gate, and on_change."""
+    raw = str(role or "").strip().lower()
+    if not raw:
+        return None
+    if raw == "targeted":
+        return "diagnostic"
+    return raw
+
+
+def validate_suite_role_match(launch_role: str | None, profile_role: str | None) -> str | None:
+    """Compare launch-time `suite_role` against a suite profile's `suite_role` using `targeted ≡ diagnostic`.
+
+    Raises ValueError on mismatch so a value claim can never be relabelled at launch; returns the canonical
+    normalized role (`value`, `guard`, `diagnostic`, or None when undeclared)."""
+    norm_launch = normalize_suite_role(launch_role)
+    norm_profile = normalize_suite_role(profile_role)
+    if norm_launch and norm_profile and norm_launch != norm_profile:
+        raise ValueError(
+            f"launch suite_role {launch_role!r} (normalized {norm_launch!r}) disagrees with suite profile "
+            f"suite_role {profile_role!r} (normalized {norm_profile!r}): refusing to relabel suite_role at launch"
+        )
+    return norm_profile or norm_launch
+
+
 def _fmt_points(val: float | None, *, signed: bool = True) -> str:
     if val is None:
         return "n/a"
@@ -343,6 +368,64 @@ def _suite_covers(code_dir: Path, suite_rel: str) -> dict[str, set[str]]:
     return out
 
 
+def _read_suite_profile(code_dir: Path, suite_rel: str) -> dict[str, Any]:
+    """Read a suite's optional `.profile.yaml`; fail closed (raise ValueError) on unreadable or invalid YAML."""
+    import yaml
+    from cap_harbor import plain_yaml
+
+    prof = code_dir / Path(suite_rel).with_suffix(".profile.yaml")
+    if not prof.is_file():
+        return {}
+    try:
+        text = prof.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ValueError(f"cannot read suite profile {prof}: {exc}") from exc
+    if problems := plain_yaml.problems(text):
+        raise ValueError(f"suite profile {prof.name} is not plain YAML: {'; '.join(problems)}")
+    try:
+        doc = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"suite profile {prof.name} is not valid YAML: {exc}") from exc
+    if doc is None:
+        return {}
+    if not isinstance(doc, dict):
+        raise ValueError(f"suite profile {prof.name} must be a YAML mapping")
+    return doc
+
+
+def _role_of(code_dir: Path, suite_rel: str) -> str:
+    """Return canonical normalized suite_role for `suite_rel`, or '' when unset; fails closed on bad profiles."""
+    doc = _read_suite_profile(code_dir, suite_rel)
+    return normalize_suite_role(doc.get("suite_role")) or ""
+
+
+def validate_on_change_plan(plan: Mapping[str, str], code_dir: Path) -> None:
+    """Enforce E8 on-change invariants: a suite holds at most one role per measurement group,
+    `targeted_suite` is never a value suite, and `guard_suite` never carries a non-guard role."""
+    value_suite = str(plan.get("value_suite") or "").strip()
+    guard_suite = str(plan.get("guard_suite") or "").strip()
+    targeted_suite = str(plan.get("targeted_suite") or "").strip()
+    assigned = [(role, s) for role, s in (("value", value_suite), ("guard", guard_suite), ("diagnostic", targeted_suite)) if s]
+    seen: dict[str, str] = {}
+    for role, suite in assigned:
+        if suite in seen:
+            raise ValueError(
+                f"suite {suite!r} cannot serve both {seen[suite]!r} and {role!r} in one measurement group: "
+                "a suite has one role per group"
+            )
+        seen[suite] = role
+    if targeted_suite and _role_of(code_dir, targeted_suite) == "value":
+        raise ValueError(
+            f"refusing to run value suite {targeted_suite!r} as targeted_suite: a value suite cannot be paired as targeted"
+        )
+    if guard_suite:
+        g_role = _role_of(code_dir, guard_suite)
+        if g_role and g_role != "guard":
+            raise ValueError(
+                f"refusing to run {guard_suite!r} (suite_role={g_role!r}) as guard_suite: guard child requires guard or unset role"
+            )
+
+
 def resolve_on_change_suites(
     code_dir: Path,
     *,
@@ -350,23 +433,11 @@ def resolve_on_change_suites(
     changed_paths: Sequence[str],
     default_suite: str = "suites/calibrated.yaml",
     guard_suite: str = "suites/calibrated.yaml",
+    targeted_suite: str = "",
 ) -> dict[str, str]:
-    """Resolve up to 3 suites (value_suite, guard_suite, targeted_suite) for cap-evals-on-change."""
-    import yaml
-
-    def _role_of(suite_rel: str) -> str:
-        prof = code_dir / Path(suite_rel).with_suffix(".profile.yaml")
-        if not prof.is_file():
-            return ""
-        try:
-            doc = yaml.safe_load(prof.read_text(encoding="utf-8")) or {}
-            return str(doc.get("suite_role") or "")
-        except Exception:
-            return ""
-
+    """Resolve up to 3 suites (value_suite, guard_suite, targeted_suite) + pre_registered_claim for cap-evals-on-change."""
     value_suite = ""
-    resolved_guard = guard_suite or default_suite
-    if _role_of(default_suite) == "value":
+    if _role_of(code_dir, default_suite) == "value":
         value_suite = default_suite
 
     env_suites_dir = code_dir / "envs" / env / "suites"
@@ -377,31 +448,58 @@ def resolve_on_change_suites(
                 continue
             rel = sf.relative_to(code_dir).as_posix()
             candidates.append(rel)
-            if not value_suite and _role_of(rel) == "value":
+            if not value_suite and _role_of(code_dir, rel) == "value":
                 value_suite = rel
 
-    changed = _changed_components_from_paths(changed_paths)
-    targeted_suite = ""
-    for rel in candidates:
-        if rel in (value_suite, resolved_guard):
-            continue
-        covers = _suite_covers(code_dir, rel)
-        if (
-            (changed["skills"] and (covers["skills"] & changed["skills"]))
-            or (changed["mcp_servers"] and (covers["mcp_servers"] & changed["mcp_servers"]))
-            or (changed["harnesses"] and (covers["harnesses"] & changed["harnesses"]))
-        ):
-            targeted_suite = rel
-            break
+    candidate_guard = (guard_suite or default_suite or "").strip()
+    resolved_guard = ""
+    if candidate_guard:
+        g_role = _role_of(code_dir, candidate_guard)
+        if g_role in ("", "guard") and candidate_guard != value_suite:
+            resolved_guard = candidate_guard
+        else:
+            print(
+                f"skipping guard child for {candidate_guard}: profile declares suite_role={g_role or 'value'!r}, "
+                "not guard (omitting guard from measurement_group_roles)"
+            )
+
+    resolved_targeted = str(targeted_suite or "").strip()
+    if not resolved_targeted:
+        changed = _changed_components_from_paths(changed_paths)
+        for rel in candidates:
+            if rel in (value_suite, resolved_guard):
+                continue
+            if _role_of(code_dir, rel) == "value":
+                continue
+            covers = _suite_covers(code_dir, rel)
+            if (
+                (changed["skills"] and (covers["skills"] & changed["skills"]))
+                or (changed["mcp_servers"] and (covers["mcp_servers"] & changed["mcp_servers"]))
+                or (changed["harnesses"] and (covers["harnesses"] & changed["harnesses"]))
+            ):
+                resolved_targeted = rel
+                break
+
+    claim = "better"
+    if value_suite:
+        v_prof = _read_suite_profile(code_dir, value_suite)
+        raw_claim = str(v_prof.get("pre_registered_claim") or "").strip().lower()
+        if raw_claim:
+            if raw_claim not in VALID_CLAIMS:
+                raise ValueError(f"invalid pre_registered_claim {raw_claim!r} in {value_suite}: expected 'better' or 'safe'")
+            claim = raw_claim
 
     roles = [
         role
-        for role, suite in (("value", value_suite), ("guard", resolved_guard), ("diagnostic", targeted_suite))
+        for role, suite in (("value", value_suite), ("guard", resolved_guard), ("diagnostic", resolved_targeted))
         if suite
     ]
-    return {
+    plan = {
         "value_suite": value_suite,
         "guard_suite": resolved_guard,
-        "targeted_suite": targeted_suite,
+        "targeted_suite": resolved_targeted,
         "measurement_group_roles": ",".join(roles),
+        "pre_registered_claim": claim,
     }
+    validate_on_change_plan(plan, code_dir)
+    return plan

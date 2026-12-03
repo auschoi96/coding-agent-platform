@@ -148,6 +148,13 @@ On the install's branch (or a new `evals-$KIT_ENV` branch after the install), af
   `integrity = 1`) **before** deploying in step 6—any task whose weak fixture passes is rejected until its hidden tests are tightened.
   Set `session_label` (`good`, `bad`, or `partly`) and optional report-only `expected_tools`, `expected_mcp_servers`, and
   `token_budget_p90` in `task.toml` `[metadata]` (never gated).
+- **Value suite from a uniform random sample of developer sessions (E7):**
+  1. Size & pre-register (`CLI`, pure local computation): `PYTHONPATH=evals/harbor python3 -m cap_harbor.plan_suite --job decide --target-gain <g> --margin <m> --power 0.80 --k 5` (add `--pool WL93` when no calibration counts exist yet for a labelled parametric preview) to get `n`, `k`, and `pre_registration_digest`.
+  2. Draw (`Job cap-session-review`, admin/benchmark-runner): pass `mode=value_sample`, `suite_name=<name>`, `value_sample_size=<N>`, `pre_registration_digest=<digest>`, `value_seed=<seed>` — draws uniformly across ALL eligible USER sessions (reviewed or not, reusing existing `offline_testable` labels without re-queuing) and appends to `cap_evals.value_sample_draws`.
+  3. Review (`MLflow Review Queue session-review`, reviewer): label every queued drawn session's `offline_testable` (`yes` / `no` / `unsure`).
+  4. Export rank-ordered manifest (`Job cap-session-review`, admin/benchmark-runner): pass `mode=value_export`, `suite_name=<name>`, `target_n=<n>` — refuses while any drawn session remains unlabelled, derives `draw_count` from `value_sample_draws`, and writes `/Volumes/<catalog>/cap_evals/benchmark_sessions/value_exports/<name>/ranked_manifest.json`.
+  5. Generate + 3-point prove + E2 scan (`Job cap-benchmark-generate`, admin/benchmark-runner): run in ascending `sample_rank` order with `primary_example_id`, `gen_id`, `task_slug`, `work_type`, `suite_goal`.
+  6. Adopt (`Job cap-draft-change`, admin/benchmark-runner -> Approve/Apply by approver): pass `action=adopt`, `change_id`, `base_release`, `installed_digest`, `primary_example_id`, `gen_id`, `task_repo`, `task_slug`, `suite_name`, `work_type`, `margin`, `note` (drafts the change set + `suite_role: value` profile with `sample_manifest`).
 - **From a public dataset:** `evals-reference.md`, "Task sources", with the task names listed, not a count, and the version quoted.
 - **For an MCP server or skill:** a component task (`evals-reference.md`, "Task sources", last row).
 - **The suite file and ~30% hold-out split:** `evals/harbor/suites/<name>.yaml`, with a header comment that says what it measures and

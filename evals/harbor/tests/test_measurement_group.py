@@ -193,6 +193,7 @@ def test_e8_resolve_on_change_suites_matches_covers_skills(tmp_path: Path):
         "guard_suite": "suites/calibrated.yaml",
         "targeted_suite": "envs/prod/suites/targeted-relnotes.yaml",
         "measurement_group_roles": "value,guard,diagnostic",
+        "pre_registered_claim": "better",
     }
 
     # Unrelated change leaves targeted_suite empty and narrows measurement_group_roles.
@@ -284,30 +285,47 @@ def test_e8_v3_launch_labels_flow_through_gate_jobs_and_on_change():
     with pytest.raises(ValueError, match="disagrees with suite profile suite_role"):
         gate.launch_card_labels([SimpleNamespace(labels={"suite_role": "value"})], {"suite_role": "diagnostic"})
 
-    # 3. jobs.yml and on_change.yml wire measurement_group_roles and all v3 launch parameters.
+    # 3. Param-parity across ALL 3 Harbor Jobs (cap_harbor_regression, cap_harbor_codex, cap_harbor_terminus):
+    #    every Harbor Job declares arms + the exact 12 E8 group params (including planned_power) and passes their flags.
     jobs_doc = yaml.safe_load((REPO / "bundles" / "evals" / "resources" / "jobs.yml").read_text(encoding="utf-8"))
-    reg_params = {p["name"] for p in jobs_doc["resources"]["jobs"]["cap_harbor_regression"]["parameters"]}
-    for needed in (
-        "measurement_group",
-        "measurement_group_roles",
-        "suite_role",
-        "launch_mode",
-        "pre_registered_claim",
-        "sample_seed",
-        "sample_draws",
-        "false_approve_rate",
-        "false_block_rate",
-        "guard_false_alarm_rate",
-        "guard_catch_15pt",
-    ):
-        assert needed in reg_params
+    e8_params = {
+        "arms": "--arms",
+        "measurement_group": "--measurement-group",
+        "measurement_group_roles": "--measurement-group-roles",
+        "suite_role": "--suite-role",
+        "launch_mode": "--launch-mode",
+        "pre_registered_claim": "--pre-registered-claim",
+        "planned_power": "--planned-power",
+        "sample_seed": "--sample-seed",
+        "sample_draws": "--sample-draws",
+        "false_approve_rate": "--false-approve-rate",
+        "false_block_rate": "--false-block-rate",
+        "guard_false_alarm_rate": "--guard-false-alarm-rate",
+        "guard_catch_15pt": "--guard-catch-15pt",
+    }
+    for job_key in ("cap_harbor_regression", "cap_harbor_codex", "cap_harbor_terminus"):
+        job = jobs_doc["resources"]["jobs"][job_key]
+        declared = {p["name"] for p in job["parameters"]}
+        assert set(e8_params) <= declared, (job_key, set(e8_params) - declared)
+        harbor_task = next(t for t in job["tasks"] if t["task_key"] == "harbor")
+        cli_params = harbor_task["python_wheel_task"]["parameters"]
+        for pname, flag in e8_params.items():
+            assert flag in cli_params, (job_key, flag)
+            assert cli_params[cli_params.index(flag) + 1] == f"{{{{job.parameters.{pname}}}}}", (job_key, pname)
 
     on_change_doc = yaml.safe_load((REPO / "bundles" / "evals" / "resources" / "on_change.yml").read_text(encoding="utf-8"))
     tasks = {t["task_key"]: t for t in on_change_doc["resources"]["jobs"]["cap_evals_on_change"]["tasks"]}
-    for tk in ("claude_code", "eval_value", "eval_targeted"):
+    # B8: on_change per-child params & condition guards (including has_guard_suite and pre_registered_claim).
+    assert tasks["has_guard_suite"]["condition_task"]["left"] == "{{tasks.wait_for_deploy.values.guard_suite}}"
+    assert tasks["claude_code"]["depends_on"] == [{"task_key": "has_guard_suite", "outcome": "true"}]
+    expected_child_roles = {"claude_code": "guard", "eval_value": "value", "eval_targeted": "diagnostic"}
+    for tk, role in expected_child_roles.items():
         jp = tasks[tk]["run_job_task"]["job_parameters"]
         assert jp["launch_mode"] == "on_change"
+        assert jp["suite_role"] == role
+        assert jp["measurement_group"] == "{{job.run_id}}"
         assert jp["measurement_group_roles"] == "{{tasks.wait_for_deploy.values.measurement_group_roles}}"
+        assert jp["pre_registered_claim"] == "{{tasks.wait_for_deploy.values.pre_registered_claim}}"
 
 
 def test_e8_v32_card_label_keys_exact_equality_with_gate_source():
@@ -387,4 +405,208 @@ def test_e8_v32_card_label_keys_exact_equality_with_gate_source():
     dynamic_keys = {f"card.{k}" for k in re.findall(r'\("([a-z0-9_]+)",', m.group(1))}
     emitted = emitted_literals | dynamic_keys
     assert emitted == gate.CARD_LABEL_KEYS
+
+
+def test_e8_targeted_diagnostic_normalizer_and_b6_harbor_job_refusal_before_spend(tmp_path: Path, monkeypatch):
+    """B6 + role normalizer: targeted ≡ diagnostic across harbor_job and gate; mismatch refuses BEFORE any spend."""
+    import sys
+    from types import SimpleNamespace
+
+    import gate
+    import harbor_job
+
+    # 1. Normalizer: targeted ≡ diagnostic in both harbor_job and gate.launch_card_labels.
+    assert mg.normalize_suite_role("targeted") == "diagnostic"
+    assert mg.normalize_suite_role("diagnostic") == "diagnostic"
+    assert harbor_job.check_launch_suite_role("diagnostic", {"suite_role": "targeted"}) == "diagnostic"
+    assert harbor_job.check_launch_suite_role("targeted", {"suite_role": "diagnostic"}) == "diagnostic"
+    lbl = gate.launch_card_labels([SimpleNamespace(labels={"suite_role": "diagnostic", "launch_mode": "on_change"})], {"suite_role": "targeted"})
+    assert lbl["card.suite_role"] == "diagnostic"
+    with pytest.raises(ValueError, match="disagrees with suite profile suite_role"):
+        harbor_job.check_launch_suite_role("diagnostic", {"suite_role": "value"})
+
+    # 2. B6: harbor_job.main() refuses role/profile mismatch BEFORE instantiating WorkspaceClient or spending anything.
+    code_dir = tmp_path / "code"
+    (code_dir / "suites").mkdir(parents=True)
+    (code_dir / "suites" / "org-val.yaml").write_text("tasks: []\n", encoding="utf-8")
+    (code_dir / "suites" / "org-val.profile.yaml").write_text("suite_role: value\n", encoding="utf-8")
+    dev_dir = tmp_path / "dev-settings"
+    dev_dir.mkdir()
+    monkeypatch.setattr(
+        harbor_job,
+        "WorkspaceClient",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("WorkspaceClient must not be called on role mismatch")),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "harbor_job.py",
+            "--code-dir",
+            str(code_dir),
+            "--suite",
+            "suites/org-val.yaml",
+            "--suite-role",
+            "diagnostic",
+            "--agent",
+            "claude-code",
+            "--developer-settings",
+            str(dev_dir),
+            "--model",
+            "anthropic/cat.cap_gateway.coding_default",
+            "--run-id",
+            "job-1",
+            "--volume",
+            str(tmp_path),
+            "--trial-client-id",
+            "cid",
+            "--trial-secret",
+            "sec",
+        ],
+    )
+    with pytest.raises(SystemExit) as exc:
+        harbor_job.main()
+    assert exc.value.code == 2
+
+
+def test_e8_b7_group_labels_reach_trial_rows_and_gate_card(tmp_path: Path):
+    """B7: harbor_job.build_group_labels flows end-to-end into results.trial_rows and gate.launch_card_labels."""
+    from types import SimpleNamespace
+
+    import gate
+    import harbor_job
+    from cap_harbor import results
+
+    args = SimpleNamespace(
+        measurement_group="grp-99",
+        measurement_group_roles="value,guard,diagnostic",
+        suite_role="targeted",  # normalized to diagnostic
+        launch_mode="on_change",
+        pre_registered_claim="better",
+        planned_power="0.82",
+        sample_seed="seed-7",
+        sample_draws="1",
+        false_approve_rate="0.019",
+        false_block_rate="0.051",
+        guard_false_alarm_rate="0.020",
+        guard_catch_15pt="0.83",
+    )
+    group_labels = harbor_job.build_group_labels(args)
+    assert group_labels["suite_role"] == "diagnostic"
+    assert group_labels["measurement_group"] == "grp-99"
+    assert group_labels["planned_power"] == "0.82"
+
+    # Build a minimal Harbor trial directory (<run>/<job>/<trial>/result.json) so results.trial_rows emits a real trial row carrying labels.
+    from test_arms import result as harbor_result
+    from test_arms import write as write_trial
+
+    run_dir = tmp_path / "job-99"
+    write_trial(run_dir / "job" / "t1__abc", harbor_result("t1__abc", "t1", "chk1", reward=1.0))
+    rows = results.trial_rows(run_dir, "job-99", "suites/diag.yaml", "a" * 40, "pol", labels=group_labels)
+    assert len(rows) == 1
+    row_labels = rows[0]["labels"]
+    for k, v in group_labels.items():
+        assert row_labels[k] == v
+
+    # And gate.launch_card_labels copies every one of them onto card.<name>.
+    card_labels = gate.launch_card_labels([SimpleNamespace(labels=row_labels)], {"suite_role": "targeted"})
+    assert card_labels["card.measurement_group"] == "grp-99"
+    assert card_labels["card.measurement_group_roles"] == "value,guard,diagnostic"
+    assert card_labels["card.suite_role"] == "diagnostic"
+    assert card_labels["card.launch_mode"] == "on_change"
+    assert card_labels["card.pre_registered_claim"] == "better"
+    assert card_labels["card.planned_power"] == "0.82"
+    assert card_labels["card.cross_time_caveat"] == "true"
+
+
+def test_e8_guard_skip_b9_value_as_targeted_refusal_bad_profile_and_wait_for_deploy_errors(tmp_path: Path, monkeypatch):
+    """B9 + guard role skip + _role_of fail closed + wait_for_deploy swallows ImportError only."""
+    import sys
+    import types
+    from types import SimpleNamespace
+
+    import wait_for_deploy
+
+    code_dir = tmp_path / "harbor"
+    env_suites = code_dir / "envs" / "prod" / "suites"
+    env_suites.mkdir(parents=True)
+    (code_dir / "suites").mkdir(parents=True)
+
+    # 1. When fallback guard_suite's profile declares suite_role: value, skip guard child & omit 'guard' from roster.
+    (code_dir / "suites" / "default-val.yaml").write_text("tasks: []\n", encoding="utf-8")
+    (code_dir / "suites" / "default-val.profile.yaml").write_text(
+        "suite_role: value\npre_registered_claim: safe\n", encoding="utf-8"
+    )
+    plan = mg.resolve_on_change_suites(
+        code_dir, env="prod", changed_paths=[], default_suite="suites/default-val.yaml", guard_suite="suites/default-val.yaml"
+    )
+    assert plan["value_suite"] == "suites/default-val.yaml"
+    assert plan["guard_suite"] == ""
+    assert plan["measurement_group_roles"] == "value"
+    assert plan["pre_registered_claim"] == "safe"
+
+    # 2. B9: a value suite can NEVER be picked or paired as targeted_suite (auto-discovery skips value suites; explicit pairing raises).
+    task_dir = code_dir / "tasks" / "sk1"
+    task_dir.mkdir(parents=True)
+    (task_dir / "task.toml").write_text('[metadata]\ncovers_skills = ["my-skill"]\n', encoding="utf-8")
+    (env_suites / "other-val.yaml").write_text("tasks:\n  - path: tasks/sk1\n", encoding="utf-8")
+    (env_suites / "other-val.profile.yaml").write_text("suite_role: value\n", encoding="utf-8")
+    plan_auto = mg.resolve_on_change_suites(
+        code_dir,
+        env="prod",
+        changed_paths=["skills/my-skill/SKILL.md"],
+        default_suite="suites/default-val.yaml",
+        guard_suite="suites/default-val.yaml",
+    )
+    assert plan_auto["targeted_suite"] == ""
+
+    with pytest.raises(ValueError, match="one role per group|value suite"):
+        mg.resolve_on_change_suites(
+            code_dir,
+            env="prod",
+            changed_paths=[],
+            default_suite="suites/default-val.yaml",
+            guard_suite="",
+            targeted_suite="suites/default-val.yaml",
+        )
+    with pytest.raises(ValueError, match="value suite"):
+        mg.resolve_on_change_suites(
+            code_dir,
+            env="prod",
+            changed_paths=[],
+            default_suite="suites/default-val.yaml",
+            guard_suite="",
+            targeted_suite="envs/prod/suites/other-val.yaml",
+        )
+
+    # 3. _role_of fails closed on malformed YAML profile instead of silently returning "".
+    (env_suites / "broken.yaml").write_text("tasks: []\n", encoding="utf-8")
+    (env_suites / "broken.profile.yaml").write_text("suite_role: [unclosed\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="not valid YAML|plain YAML"):
+        mg.resolve_on_change_suites(code_dir, env="prod", changed_paths=[], default_suite="suites/default-val.yaml")
+    (env_suites / "broken.profile.yaml").unlink()
+    (env_suites / "broken.yaml").unlink()
+
+    # 4. wait_for_deploy._emit_suite_plan swallows ONLY ImportError, NOT RuntimeError from dbutils.jobs.taskValues.set.
+    fake_pyspark = types.ModuleType("pyspark")
+    fake_dbutils_mod = types.ModuleType("pyspark.dbutils")
+    fake_sql_mod = types.ModuleType("pyspark.sql")
+
+    class _BoomDBUtils:
+        def __init__(self, _spark):
+            self.jobs = SimpleNamespace(
+                taskValues=SimpleNamespace(set=lambda **kw: (_ for _ in ()).throw(RuntimeError("taskValues failed")))
+            )
+
+    fake_dbutils_mod.DBUtils = _BoomDBUtils
+    fake_sql_mod.SparkSession = SimpleNamespace(builder=SimpleNamespace(getOrCreate=lambda: object()))
+    monkeypatch.setitem(sys.modules, "pyspark", fake_pyspark)
+    monkeypatch.setitem(sys.modules, "pyspark.dbutils", fake_dbutils_mod)
+    monkeypatch.setitem(sys.modules, "pyspark.sql", fake_sql_mod)
+    args = SimpleNamespace(
+        code_dir=str(code_dir), env="prod", eval_suite="suites/default-val.yaml", guard_suite="suites/default-val.yaml"
+    )
+    with pytest.raises(RuntimeError, match="taskValues failed"):
+        wait_for_deploy._emit_suite_plan(args, [])
+
 
