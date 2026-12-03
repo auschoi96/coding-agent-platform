@@ -75,6 +75,14 @@ resources:
         # suites/calibrated.yaml (MAX_DATASET_ARMS = 2, 2 arms total). Empty: no candidates.
         - name: arms
           default: ""
+        - name: measurement_group
+          default: ""
+        - name: suite_role
+          default: ""
+        - name: launch_mode
+          default: ""
+        - name: pre_registered_claim
+          default: ""
       environments:
         # Every environment installs the kit's wheel (artifact kit_evals in databricks.yml) from the evals_code volume: each task runs its
         # script from the installed copy (cap_kit_evals.run), so no task reads /Workspace, where serverless reads can fail for hours on a
@@ -210,6 +218,14 @@ resources:
               - "{{job.parameters.shipped_components}}"
               - --arms
               - "{{job.parameters.arms}}"
+              - --measurement-group
+              - "{{job.parameters.measurement_group}}"
+              - --suite-role
+              - "{{job.parameters.suite_role}}"
+              - --launch-mode
+              - "{{job.parameters.launch_mode}}"
+              - --pre-registered-claim
+              - "{{job.parameters.pre_registered_claim}}"
               - --run-id
               - job-{{job.run_id}}
               - --volume

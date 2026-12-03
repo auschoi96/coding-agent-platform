@@ -1932,6 +1932,19 @@ def judge(a, spark, mlflow, F) -> dict:
         **({"card.signflip_p": f"{card['signflip_p']:.3g}"} if card["signflip_p"] is not None else {}),
         **structured_card_labels(card),
         **arm_labels,
+        **{
+            f"card.{k}": str(v)
+            for k, v in (
+                ("measurement_group", next(((getattr(r, "labels", None) or {}).get("measurement_group") for r in rows if (getattr(r, "labels", None) or {}).get("measurement_group")), None)),
+                ("suite_role", next(((getattr(r, "labels", None) or {}).get("suite_role") for r in rows if (getattr(r, "labels", None) or {}).get("suite_role")), None) or profile.get("suite_role")),
+                ("launch_mode", next(((getattr(r, "labels", None) or {}).get("launch_mode") for r in rows if (getattr(r, "labels", None) or {}).get("launch_mode")), None)),
+                ("pre_registered_claim", next(((getattr(r, "labels", None) or {}).get("pre_registered_claim") for r in rows if (getattr(r, "labels", None) or {}).get("pre_registered_claim")), None)),
+                ("planned_power", profile.get("power")),
+                ("sample_seed", (profile.get("sample_manifest") or {}).get("seed") if isinstance(profile.get("sample_manifest"), dict) else None),
+                ("sample_draw_count", (profile.get("sample_manifest") or {}).get("draw_count") if isinstance(profile.get("sample_manifest"), dict) else None),
+            )
+            if v is not None and v != ""
+        },
     }
 
     def rate(part, whole):

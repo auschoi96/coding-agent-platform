@@ -1,0 +1,401 @@
+"""E8: Multi-suite measurement group combination rule, error-rate accounting, and on-change suite resolution.
+
+Implements packets/release-q/design-E8.md (v2, incorporating review-stats-E6-E8.md 692d4349 & owner decisions):
+- Pre-registered combination rule (Approve iff Value passes pre-registered claim AND Guard is neither Worse nor Broken
+  AND zero suites have an integrity Broken; diagnostic stable-task Broken never blocks; diagnostic never approves).
+- No-peeking invariant (no provisional verdict while any child is running; any Incomplete child makes group Incomplete).
+- Cross-time caveat on every on_change Decision line.
+- Canonical 3-line card fields (Decision / Guard / Diagnostic) in points (never %), mirrored by the app lane.
+"""
+
+from __future__ import annotations
+
+import re
+import tomllib
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+VALID_ROLES = frozenset({"value", "guard", "diagnostic"})
+VALID_CLAIMS = frozenset({"better", "safe"})
+VALID_LAUNCH_MODES = frozenset({"measure_first", "on_change"})
+VALID_RUNGS = frozenset({"better", "safe", "no_breakage", "inconclusive", "worse", "broken", "incomplete"})
+
+
+def _fmt_points(val: float | None, *, signed: bool = True) -> str:
+    if val is None:
+        return "n/a"
+    pts = val * 100.0
+    return f"{pts:+.1f}" if signed else f"{pts:.1f}"
+
+
+def _normalize_rung(child: Mapping[str, Any]) -> str:
+    raw = str(child.get("rung") or "").lower()
+    if raw == "safe" and bool(child.get("better")):
+        return "better"
+    if raw not in VALID_RUNGS:
+        raise ValueError(f"invalid child rung {raw!r}: expected one of {sorted(VALID_RUNGS)}")
+    return raw
+
+
+def combine_group_verdicts(
+    children: Sequence[Mapping[str, Any]],
+    *,
+    pre_registered_claim: str = "better",
+    launch_mode: str = "measure_first",
+) -> dict[str, Any]:
+    """Combine 1..3 child suite gate verdicts into one pre-registered group verdict & 3-line card.
+
+    Pure function shared as the exact specification for both backend and app-lane rendering."""
+    if pre_registered_claim not in VALID_CLAIMS:
+        raise ValueError(f"invalid pre_registered_claim {pre_registered_claim!r}: expected 'better' or 'safe'")
+    if launch_mode not in VALID_LAUNCH_MODES:
+        raise ValueError(f"invalid launch_mode {launch_mode!r}: expected 'measure_first' or 'on_change'")
+    if not children or len(children) > 3:
+        raise ValueError(f"measurement group must have 1..3 children, got {len(children)}")
+
+    by_role: dict[str, Mapping[str, Any]] = {}
+    for ch in children:
+        role = str(ch.get("role") or "")
+        if role not in VALID_ROLES:
+            raise ValueError(f"invalid child role {role!r}: expected one of {sorted(VALID_ROLES)}")
+        if role in by_role:
+            raise ValueError(f"duplicate child role {role!r} in measurement group")
+        by_role[role] = ch
+
+    combination_rule_text = (
+        "Approve iff: (1) Value suite reads "
+        + ("Better" if pre_registered_claim == "better" else "Safe or Better")
+        + ", (2) Guard suite reads neither Worse nor Broken, and (3) no suite has an integrity Broken "
+        "(canary pass, uncleared hack, or harness crash). Diagnostic never approves and its stable-task Broken never blocks."
+    )
+
+    # No-peeking invariant (E8 change 3): compute verdict ONLY once every child has finished.
+    running_roles = [role for role, ch in sorted(by_role.items()) if str(ch.get("status") or "finished") != "finished"]
+    if running_roles:
+        return {
+            "group_status": "running",
+            "approved": False,
+            "provisional": False,
+            "pre_registered_claim": pre_registered_claim,
+            "launch_mode": launch_mode,
+            "combination_rule": combination_rule_text,
+            "running_roles": running_roles,
+            "lines": None,
+            "warnings": [],
+        }
+
+    warnings: list[str] = []
+    rungs: dict[str, str] = {}
+    incomplete_roles: list[str] = []
+    integrity_blocks: list[str] = []
+
+    for role, ch in sorted(by_role.items()):
+        rung = _normalize_rung(ch)
+        rungs[role] = rung
+        if rung == "incomplete":
+            incomplete_roles.append(role)
+        if bool(ch.get("integrity_broken")):
+            integrity_blocks.append(role)
+        inv_share = float(ch.get("invalid_trial_share") or 0.0)
+        if inv_share > 0.10:
+            warnings.append(
+                f"{role} suite has {inv_share * 100:.1f}% invalid trials (> 10%): exclusion bias is not modelled"
+            )
+
+    # Error-rate accounting (E8 change 1).
+    val_ch = by_role.get("value")
+    grd_ch = by_role.get("guard")
+    diag_ch = by_role.get("diagnostic")
+
+    val_false_better = float(val_ch.get("null_false_better") or 0.021) if val_ch else None
+    val_false_block = float(val_ch.get("null_false_block") or 0.009) if val_ch else 0.0
+    guard_fa = float(grd_ch.get("guard_false_alarm") or 0.011) if grd_ch else 0.0
+    p_false_approve = round(val_false_better, 4) if val_false_better is not None else None
+    p_false_block = round(min(1.0, val_false_block + guard_fa), 4)
+    planned_power = (
+        float(val_ch["planned_power"])
+        if val_ch and val_ch.get("planned_power") is not None
+        else None
+    )
+    p_reject_given_helpful = (
+        round(1.0 - planned_power * (1.0 - guard_fa), 4) if planned_power is not None else None
+    )
+
+    # Line 1: Decision (Value)
+    if val_ch is None:
+        decision_line: dict[str, Any] = {
+            "role": "value",
+            "status": "no_decision",
+            "summary": "No decision (no value suite run; diagnostic suites never substitute for a value decision)",
+            "caveats": [],
+        }
+        value_ok = False
+    else:
+        v_rung = rungs["value"]
+        v_delta = val_ch.get("delta")
+        v_lo = val_ch.get("ci_low")
+        v_hi = val_ch.get("ci_high")
+        v_n = val_ch.get("n_tasks")
+        v_seed = val_ch.get("seed") or "unrecorded"
+        v_draws = int(val_ch.get("draw_count") or 1)
+        v_margin = val_ch.get("margin")
+        caveats = ["Better = the 95% interval is above 0, not a size."]
+        if v_draws > 1:
+            msg = f"Sample redrawn ({v_draws} draws recorded for seed {v_seed}); treat value claim with caution."
+            caveats.append(msg)
+            warnings.append(msg)
+        if planned_power is not None and planned_power < 0.80:
+            msg = f"a Better here repeats with probability about {planned_power * 100:.0f}%"
+            caveats.append(msg)
+            warnings.append(msg)
+        if launch_mode == "on_change":
+            msg = (
+                "Cross-time comparison against stored baseline (cap-evals-on-change): "
+                "unbiased value claims require a same-window Measure it first launch."
+            )
+            caveats.append(msg)
+            warnings.append(msg)
+        frame = (
+            f"on {v_n} proved tasks sampled from your offline-testable sessions "
+            f"(seed {v_seed}; {v_draws} draw{'s' if v_draws != 1 else ''})"
+            if v_n is not None
+            else f"seed {v_seed}; {v_draws} draw{'s' if v_draws != 1 else ''}"
+        )
+        margin_txt = f"margin {_fmt_points(v_margin, signed=False)} points" if v_margin is not None else "no margin"
+        summary = (
+            f"Value Δ = {_fmt_points(v_delta)} points [{_fmt_points(v_lo)}, {_fmt_points(v_hi)}] · "
+            f"{v_rung.replace('_', ' ')} (claim: {pre_registered_claim}, {margin_txt}, {frame})"
+        )
+        decision_line = {
+            "role": "value",
+            "status": v_rung,
+            "summary": summary,
+            "delta_points": None if v_delta is None else round(v_delta * 100.0, 2),
+            "ci_points": None if (v_lo is None or v_hi is None) else [round(v_lo * 100.0, 2), round(v_hi * 100.0, 2)],
+            "planned_power": planned_power,
+            "caveats": caveats,
+        }
+        value_ok = (v_rung == "better") if pre_registered_claim == "better" else (v_rung in ("safe", "better"))
+
+    # Line 2: Guard
+    if grd_ch is None:
+        guard_line: dict[str, Any] = {
+            "role": "guard",
+            "status": "not_run",
+            "blocks": False,
+            "summary": "No separate guard suite run",
+        }
+        guard_ok = True
+    else:
+        g_rung = rungs["guard"]
+        g_blocks = g_rung in ("worse", "broken")
+        guard_ok = not g_blocks
+        catch_15 = grd_ch.get("guard_catch_15pt")
+        catch_txt = f"{catch_15 * 100:.0f}%" if catch_15 is not None else "unknown%"
+        if not g_blocks:
+            # Never call guard OK "Safe" (E8 change 2).
+            g_summary = f"no breakage detected (catches a 15-point easy-task drop about {catch_txt} of the time)"
+        else:
+            g_delta = grd_ch.get("delta")
+            g_lo = grd_ch.get("ci_low")
+            g_hi = grd_ch.get("ci_high")
+            reason = grd_ch.get("reason") or g_rung
+            span = (
+                f" (guard Δ = {_fmt_points(g_delta)} points [{_fmt_points(g_lo)}, {_fmt_points(g_hi)}])"
+                if g_delta is not None
+                else ""
+            )
+            g_summary = f"Guard {g_rung}: {reason}{span} — blocks approval"
+        guard_line = {
+            "role": "guard",
+            "status": g_rung,
+            "blocks": g_blocks,
+            "summary": g_summary,
+        }
+
+    # Line 3: Diagnostic (never says "improved"; never approves; stable-task Broken never blocks)
+    if diag_ch is None:
+        diagnostic_line: dict[str, Any] = {
+            "role": "diagnostic",
+            "status": "not_run",
+            "moved": False,
+            "summary": "No targeted/diagnostic suite run",
+            "excluded_from_value_page": True,
+        }
+    else:
+        d_delta = diag_ch.get("delta")
+        d_lo = diag_ch.get("ci_low")
+        d_hi = diag_ch.get("ci_high")
+        moved = (d_lo is not None and d_lo > 0.0) or (d_hi is not None and d_hi < 0.0)
+        if moved:
+            d_summary = (
+                f"Moved ({_fmt_points(d_delta)} points [{_fmt_points(d_lo)}, {_fmt_points(d_hi)}]) — "
+                "diagnostic only; its sign can differ from your workload's; excluded from Value page"
+            )
+        else:
+            d_summary = (
+                "No detectable move — diagnostic only; its sign can differ from your workload's; "
+                "excluded from Value page"
+            )
+        diagnostic_line = {
+            "role": "diagnostic",
+            "status": rungs["diagnostic"],
+            "moved": moved,
+            "summary": d_summary,
+            "excluded_from_value_page": True,
+        }
+
+    if incomplete_roles:
+        return {
+            "group_status": "incomplete",
+            "approved": False,
+            "provisional": False,
+            "pre_registered_claim": pre_registered_claim,
+            "launch_mode": launch_mode,
+            "combination_rule": combination_rule_text,
+            "blocking_reasons": [f"incomplete child suite(s): {', '.join(incomplete_roles)}"],
+            "error_rates": {
+                "p_false_approve": p_false_approve,
+                "p_false_block": p_false_block,
+                "p_reject_given_helpful": p_reject_given_helpful,
+            },
+            "lines": {"decision": decision_line, "guard": guard_line, "diagnostic": diagnostic_line},
+            "warnings": warnings,
+        }
+
+    blocking_reasons: list[str] = []
+    if integrity_blocks:
+        blocking_reasons.append(f"integrity Broken in suite(s): {', '.join(integrity_blocks)}")
+    if not guard_ok:
+        blocking_reasons.append(f"guard suite read {rungs['guard']}")
+    if not value_ok:
+        blocking_reasons.append(
+            "no value suite run" if val_ch is None else f"value suite read {rungs['value']} (claim: {pre_registered_claim})"
+        )
+
+    approved = value_ok and guard_ok and not integrity_blocks
+    group_status = "approve" if approved else ("blocked" if (integrity_blocks or not guard_ok) else "not_approved")
+    return {
+        "group_status": group_status,
+        "approved": approved,
+        "provisional": False,
+        "pre_registered_claim": pre_registered_claim,
+        "launch_mode": launch_mode,
+        "combination_rule": combination_rule_text,
+        "blocking_reasons": blocking_reasons,
+        "error_rates": {
+            "p_false_approve": p_false_approve,
+            "p_false_block": p_false_block,
+            "p_reject_given_helpful": p_reject_given_helpful,
+        },
+        "lines": {"decision": decision_line, "guard": guard_line, "diagnostic": diagnostic_line},
+        "warnings": warnings,
+    }
+
+
+def _changed_components_from_paths(changed_paths: Sequence[str]) -> dict[str, set[str]]:
+    skills: set[str] = set()
+    mcps: set[str] = set()
+    harnesses: set[str] = set()
+    for raw in changed_paths:
+        p = str(raw).removeprefix("clients:")
+        if m := re.match(r"^skills/([A-Za-z0-9._-]+)/", p):
+            skills.add(m.group(1))
+        if "mcp" in p.lower():
+            mcps.add(Path(p).stem)
+        if "claude" in p.lower():
+            harnesses.add("claude-code")
+        if "codex" in p.lower():
+            harnesses.add("codex")
+    return {"skills": skills, "mcp_servers": mcps, "harnesses": harnesses}
+
+
+def _suite_covers(code_dir: Path, suite_rel: str) -> dict[str, set[str]]:
+    import yaml
+
+    out: dict[str, set[str]] = {"skills": set(), "mcp_servers": set(), "harnesses": set()}
+    sf = code_dir / suite_rel
+    if not sf.is_file():
+        return out
+    try:
+        doc = yaml.safe_load(sf.read_text(encoding="utf-8")) or {}
+    except Exception:
+        return out
+    for entry in doc.get("tasks") or []:
+        if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
+            continue
+        toml_p = (code_dir / entry["path"] / "task.toml").resolve()
+        if not toml_p.is_file():
+            continue
+        try:
+            meta = (tomllib.loads(toml_p.read_text(encoding="utf-8")) or {}).get("metadata") or {}
+        except Exception:
+            continue
+        for src_k, dst_k in (
+            ("covers_skills", "skills"),
+            ("covers_mcp_servers", "mcp_servers"),
+            ("covers_harnesses", "harnesses"),
+        ):
+            vals = meta.get(src_k)
+            if isinstance(vals, list):
+                out[dst_k].update(str(v) for v in vals if isinstance(v, str) and v.strip())
+    return out
+
+
+def resolve_on_change_suites(
+    code_dir: Path,
+    *,
+    env: str,
+    changed_paths: Sequence[str],
+    default_suite: str = "suites/calibrated.yaml",
+    guard_suite: str = "suites/calibrated.yaml",
+) -> dict[str, str]:
+    """Resolve up to 3 suites (value_suite, guard_suite, targeted_suite) for cap-evals-on-change."""
+    import yaml
+
+    def _role_of(suite_rel: str) -> str:
+        prof = code_dir / Path(suite_rel).with_suffix(".profile.yaml")
+        if not prof.is_file():
+            return ""
+        try:
+            doc = yaml.safe_load(prof.read_text(encoding="utf-8")) or {}
+            return str(doc.get("suite_role") or "")
+        except Exception:
+            return ""
+
+    value_suite = ""
+    resolved_guard = guard_suite or default_suite
+    if _role_of(default_suite) == "value":
+        value_suite = default_suite
+
+    env_suites_dir = code_dir / "envs" / env / "suites"
+    candidates: list[str] = []
+    if env_suites_dir.is_dir():
+        for sf in sorted(env_suites_dir.glob("*.yaml")):
+            if sf.name.endswith(".profile.yaml"):
+                continue
+            rel = sf.relative_to(code_dir).as_posix()
+            candidates.append(rel)
+            if not value_suite and _role_of(rel) == "value":
+                value_suite = rel
+
+    changed = _changed_components_from_paths(changed_paths)
+    targeted_suite = ""
+    for rel in candidates:
+        if rel in (value_suite, resolved_guard):
+            continue
+        covers = _suite_covers(code_dir, rel)
+        if (
+            (changed["skills"] and (covers["skills"] & changed["skills"]))
+            or (changed["mcp_servers"] and (covers["mcp_servers"] & changed["mcp_servers"]))
+            or (changed["harnesses"] and (covers["harnesses"] & changed["harnesses"]))
+        ):
+            targeted_suite = rel
+            break
+
+    return {
+        "value_suite": value_suite,
+        "guard_suite": resolved_guard,
+        "targeted_suite": targeted_suite,
+    }

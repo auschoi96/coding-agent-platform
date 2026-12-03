@@ -1,0 +1,208 @@
+"""E8: pinning tests for measurement_group combination rule, no-peeking, error-rate accounting,
+3-line card wording contract, and on-change covers_* suite resolution."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from cap_harbor import measurement_group as mg
+
+
+def _child(
+    role: str,
+    rung: str,
+    *,
+    better: bool = False,
+    status: str = "finished",
+    integrity_broken: bool = False,
+    stable_broken: bool = False,
+    delta: float | None = 0.05,
+    ci_low: float | None = 0.01,
+    ci_high: float | None = 0.09,
+    invalid_trial_share: float = 0.0,
+    planned_power: float | None = 0.82,
+    guard_false_alarm: float | None = 0.011,
+    guard_catch_15pt: float | None = 0.85,
+    n_tasks: int | None = 64,
+    seed: str | None = "seed-1",
+    draw_count: int | None = 1,
+    margin: float | None = 0.10,
+    reason: str | None = None,
+) -> dict:
+    return {
+        "role": role,
+        "rung": rung,
+        "better": better,
+        "status": status,
+        "integrity_broken": integrity_broken,
+        "stable_broken": stable_broken,
+        "delta": delta,
+        "ci_low": ci_low,
+        "ci_high": ci_high,
+        "invalid_trial_share": invalid_trial_share,
+        "planned_power": planned_power,
+        "guard_false_alarm": guard_false_alarm,
+        "guard_catch_15pt": guard_catch_15pt,
+        "n_tasks": n_tasks,
+        "seed": seed,
+        "draw_count": draw_count,
+        "margin": margin,
+        "reason": reason,
+    }
+
+
+def test_e8_combination_rule_approve_block_diagnostic_isolation_and_no_peeking():
+    """Approve iff Value passes pre-registered claim AND Guard is neither Worse nor Broken AND zero integrity Broken."""
+    # Happy path: Value Better + Guard no_breakage + Diagnostic Moved -> Approve.
+    ok = mg.combine_group_verdicts(
+        [
+            _child("value", "safe", better=True, delta=0.045, ci_low=0.012, ci_high=0.078),
+            _child("guard", "no_breakage", delta=0.0, ci_low=-0.02, ci_high=0.02, guard_catch_15pt=0.82),
+            _child("diagnostic", "safe", better=True, delta=0.18, ci_low=0.08, ci_high=0.28),
+        ],
+        pre_registered_claim="better",
+        launch_mode="measure_first",
+    )
+    assert ok["approved"] is True and ok["group_status"] == "approve"
+    # Points not %, guard never says "Safe", diagnostic says "Moved" never "improved".
+    assert "+4.5 points" in ok["lines"]["decision"]["summary"]
+    assert "Better = the 95% interval is above 0, not a size." in ok["lines"]["decision"]["caveats"]
+    assert "no breakage detected (catches a 15-point easy-task drop about 82% of the time)" == ok["lines"]["guard"]["summary"]
+    assert "safe" not in ok["lines"]["guard"]["summary"].lower()
+    assert ok["lines"]["diagnostic"]["summary"].startswith("Moved (+18.0 points")
+    assert "improved" not in ok["lines"]["diagnostic"]["summary"].lower()
+    assert "its sign can differ from your workload's" in ok["lines"]["diagnostic"]["summary"]
+    assert ok["error_rates"]["p_false_approve"] is not None
+    assert ok["error_rates"]["p_false_block"] > 0
+
+    # Guard Worse BLOCKS approval (owner decision).
+    guard_worse = mg.combine_group_verdicts(
+        [
+            _child("value", "safe", better=True),
+            _child("guard", "worse", delta=-0.12, ci_low=-0.20, ci_high=-0.04, reason="sign-flip p=0.01"),
+        ],
+        pre_registered_claim="better",
+    )
+    assert guard_worse["approved"] is False and guard_worse["group_status"] == "blocked"
+    assert guard_worse["lines"]["guard"]["blocks"] is True
+
+    # Diagnostic stable-task Broken does NOT block, while diagnostic INTEGRITY Broken DOES block!
+    diag_stable = mg.combine_group_verdicts(
+        [
+            _child("value", "safe", better=True),
+            _child("guard", "no_breakage"),
+            _child("diagnostic", "broken", stable_broken=True, integrity_broken=False),
+        ],
+        pre_registered_claim="better",
+    )
+    assert diag_stable["approved"] is True
+
+    diag_integrity = mg.combine_group_verdicts(
+        [
+            _child("value", "safe", better=True),
+            _child("guard", "no_breakage"),
+            _child("diagnostic", "broken", integrity_broken=True),
+        ],
+        pre_registered_claim="better",
+    )
+    assert diag_integrity["approved"] is False and diag_integrity["group_status"] == "blocked"
+
+    # Diagnostic Better NEVER approves when no Value suite ran ("No decision").
+    no_val = mg.combine_group_verdicts(
+        [
+            _child("guard", "no_breakage"),
+            _child("diagnostic", "safe", better=True),
+        ],
+        pre_registered_claim="better",
+    )
+    assert no_val["approved"] is False
+    assert no_val["lines"]["decision"]["status"] == "no_decision"
+
+    # Safe claim accepts Safe; Better claim rejects Safe (pre-registered claim cannot be switched post-hoc).
+    safe_on_better = mg.combine_group_verdicts(
+        [_child("value", "safe", better=False), _child("guard", "no_breakage")],
+        pre_registered_claim="better",
+    )
+    safe_on_safe = mg.combine_group_verdicts(
+        [_child("value", "safe", better=False), _child("guard", "no_breakage")],
+        pre_registered_claim="safe",
+    )
+    assert safe_on_better["approved"] is False
+    assert safe_on_safe["approved"] is True
+
+    # No peeking: running child suppresses all provisional verdicts.
+    running = mg.combine_group_verdicts(
+        [_child("value", "safe", better=True, status="finished"), _child("guard", "no_breakage", status="running")],
+    )
+    assert running["group_status"] == "running" and running["lines"] is None and running["approved"] is False
+
+    # Any Incomplete child makes group Incomplete.
+    inc = mg.combine_group_verdicts(
+        [_child("value", "safe", better=True), _child("guard", "incomplete")],
+    )
+    assert inc["group_status"] == "incomplete" and inc["approved"] is False
+
+
+def test_e8_caveats_cross_time_low_power_redraw_and_invalid_trials():
+    """on_change adds cross-time caveat; planned_power < 0.80 adds repeatability caveat; draw_count > 1 & >10% invalid warn."""
+    res = mg.combine_group_verdicts(
+        [
+            _child(
+                "value", "safe", better=True, planned_power=0.45, draw_count=2, invalid_trial_share=0.14
+            ),
+            _child("guard", "no_breakage"),
+        ],
+        pre_registered_claim="better",
+        launch_mode="on_change",
+    )
+    joined = " | ".join(res["warnings"])
+    assert "Cross-time comparison" in joined
+    assert "repeats with probability about 45%" in joined
+    assert "Sample redrawn (2 draws" in joined
+    assert "14.0% invalid trials" in joined
+
+
+def test_e8_resolve_on_change_suites_matches_covers_skills(tmp_path: Path):
+    """resolve_on_change_suites picks value suite by suite_role=value, guard suite, and targeted suite via covers_skills."""
+    code = tmp_path / "harbor"
+    suites = code / "envs" / "prod" / "suites"
+    suites.mkdir(parents=True)
+    # Value suite
+    (suites / "org-value.yaml").write_text("tasks:\n- path: tasks/custom/t1\n", encoding="utf-8")
+    (suites / "org-value.profile.yaml").write_text('suite_role: "value"\nanchors: []\nmargin: 0.10\n', encoding="utf-8")
+    # Targeted suite covering skill "release-notes"
+    task_dir = code / "tasks" / "custom" / "t-relnotes"
+    task_dir.mkdir(parents=True)
+    (task_dir / "task.toml").write_text(
+        '[task]\nname = "custom/t-relnotes"\n[metadata]\ncovers_skills = ["release-notes"]\n',
+        encoding="utf-8",
+    )
+    (suites / "targeted-relnotes.yaml").write_text("tasks:\n- path: tasks/custom/t-relnotes\n", encoding="utf-8")
+    (suites / "targeted-relnotes.profile.yaml").write_text('suite_role: "diagnostic"\nanchors: []\nmargin: 0.10\n', encoding="utf-8")
+
+    plan = mg.resolve_on_change_suites(
+        code,
+        env="prod",
+        changed_paths=["skills/release-notes/v2/release-notes/SKILL.md"],
+        default_suite="suites/calibrated.yaml",
+        guard_suite="suites/calibrated.yaml",
+    )
+    assert plan == {
+        "value_suite": "envs/prod/suites/org-value.yaml",
+        "guard_suite": "suites/calibrated.yaml",
+        "targeted_suite": "envs/prod/suites/targeted-relnotes.yaml",
+    }
+
+    # Unrelated change leaves targeted_suite empty.
+    plan_other = mg.resolve_on_change_suites(
+        code,
+        env="prod",
+        changed_paths=["config/prod/client.json"],
+        default_suite="suites/calibrated.yaml",
+        guard_suite="suites/calibrated.yaml",
+    )
+    assert plan_other["targeted_suite"] == ""
+
+    with pytest.raises(ValueError, match="pre_registered_claim"):
+        mg.combine_group_verdicts([_child("value", "safe")], pre_registered_claim="invalid")

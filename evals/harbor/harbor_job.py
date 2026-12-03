@@ -912,6 +912,10 @@ def main() -> int:
                    help='Candidate setups run beside this one, as a JSON list, e.g. [{"name": "v2", "skills": "release-notes/v2"}]: each has a '
                         "name and any of model, skills, mcp_servers (overriding this run's) and variant (default arm:<name>, after this run's "
                         "own as <variant>+arm:<name>). Each candidate is run <run-id>-<name>; this setup stays <run-id> (cap_harbor/arms.py)")
+    p.add_argument("--measurement-group", default="", help="E8 shared measurement_group ID linking 1..3 child suite runs")
+    p.add_argument("--suite-role", default="", help="E8 suite role: value, guard, or diagnostic")
+    p.add_argument("--launch-mode", default="", help="E8 launch mode: measure_first (same-window) or on_change (cross-time)")
+    p.add_argument("--pre-registered-claim", default="", help="E8 pre-registered claim: better or safe")
     a = p.parse_args()
     if a.agent == "terminus-2":
         # terminus-2 calls models from Harbor's process through litellm, which reads OPENAI_API_KEY (cap-eval's token) from os.environ.
@@ -1060,10 +1064,21 @@ def main() -> int:
 
         canary_names = set(canary_secrets)
         spark = SparkSession.builder.getOrCreate()
+        group_labels = {
+            k: v
+            for k, v in (
+                ("measurement_group", getattr(a, "measurement_group", "")),
+                ("suite_role", getattr(a, "suite_role", "")),
+                ("launch_mode", getattr(a, "launch_mode", "")),
+                ("pre_registered_claim", getattr(a, "pre_registered_claim", "")),
+            )
+            if v
+        }
         for plan in recordable:
+            run_labels = {**({"arm": plan.arm.name, "comparison": a.run_id} if multi else {}), **group_labels} or None
             rows = trial_rows(Path(a.volume) / plan.arm.run_id, plan.arm.run_id, a.suite or a.dataset or a.task_path or a.task, a.kit_commit,
                               digest([Path(d) for d in plan.settings_dirs]), variant=plan.arm.variant or None,
-                              labels={"arm": plan.arm.name, "comparison": a.run_id} if multi else None,
+                              labels=run_labels,
                               canaries=canary_names or None, code_dir=a.code_dir)
             # fresh: this run's first write, so any row already there for it came from somewhere else (a trial with table access).
             recorded = append(spark, a.results_table, rows, fresh=True)
