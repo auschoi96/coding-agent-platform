@@ -44,7 +44,10 @@ gate_latest AS (
     delta,
     est_list_cost_per_success,
     gated_at,
+    valid_trials,
+    tasks,
     try_element_at(labels, 'card.verdict') AS card_verdict,
+    try_element_at(labels, 'card.better') AS card_better,
     try_element_at(labels, 'card.costs_more') AS card_costs_more
   FROM IDENTIFIER(:catalog || '.cap_evals.harbor_gate_results')
   QUALIFY row_number() OVER (PARTITION BY run_id ORDER BY gated_at DESC) = 1
@@ -79,7 +82,10 @@ SELECT
   g.delta,
   g.est_list_cost_per_success,
   g.gated_at,
+  g.valid_trials,
+  g.tasks,
   g.card_verdict,
+  g.card_better,
   g.card_costs_more,
   COUNT(DISTINCT CASE WHEN s.started_at >= d.recorded_at - INTERVAL 7 DAYS AND s.started_at < d.recorded_at THEN s.client_session_id END) AS pre_sessions,
   COUNT(DISTINCT CASE WHEN s.started_at >= d.recorded_at - INTERVAL 7 DAYS AND s.started_at < d.recorded_at THEN s.requester END) AS pre_active_devs,
@@ -112,6 +118,9 @@ GROUP BY
   g.delta,
   g.est_list_cost_per_success,
   g.gated_at,
+  g.valid_trials,
+  g.tasks,
   g.card_verdict,
+  g.card_better,
   g.card_costs_more
 ORDER BY d.recorded_at DESC

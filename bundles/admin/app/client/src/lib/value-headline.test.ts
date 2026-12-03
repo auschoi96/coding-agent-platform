@@ -1,0 +1,581 @@
+import { describe, expect, it } from 'vitest';
+import {
+  buildValueHeadlineModel,
+  formatObservedUsageLine,
+  MAX_HEADLINE_ROWS,
+  type ValueHeadlineGateRow,
+} from './value-headline';
+
+function makeRow(overrides: Partial<ValueHeadlineGateRow> = {}): ValueHeadlineGateRow {
+  return {
+    suite: 'suites/bug-fixes.yaml',
+    suite_slug: 'bug-fixes',
+    run_id: 'job-1001',
+    verdict: 'improvement',
+    pass_at_1: 0.84,
+    baseline_pass_at_1: 0.58,
+    delta: 0.26,
+    est_list_cost_per_success: 0.18,
+    gated_at: '2026-12-01T10:00:00Z',
+    valid_trials: 24,
+    tasks: 8,
+    card_verdict: 'safe',
+    card_better: 'true',
+    card_costs_more: 'no rise in input tokens per trial',
+    p50_sec: 130,
+    trial_count: 27,
+    ...overrides,
+  };
+}
+
+describe('value-headline (O-1)', () => {
+  it('returns empty state when there are no gated runs, preserving Observed footer if live activity exists', () => {
+    const model = buildValueHeadlineModel({
+      gateRows: [],
+      workTypeChipsBySlug: new Map(),
+      linkedChangeByRunId: new Map(),
+      observedUsage: {
+        hasAnyActivity: true,
+        activeDevs7d: 14,
+        humanSessions7d: 112,
+        costPerActiveDevDay: 3.4,
+      },
+    });
+    expect(model.state).toBe('empty');
+    expect(model.observedLine).toBe(
+      'Observed (last 7 days): 14 active developers · 112 sessions · $3.40 per active developer-day.'
+    );
+  });
+
+  it('formats unpriced observed spend as unknown (never $0)', () => {
+    expect(
+      formatObservedUsageLine({
+        hasAnyActivity: true,
+        activeDevs7d: 1,
+        humanSessions7d: 1,
+        costPerActiveDevDay: null,
+      })
+    ).toBe('Observed (last 7 days): 1 active developer · 1 session · unknown spend per active developer-day.');
+  });
+
+  it('renders Better verdict with "improved", exact valid_trials & tasks, Est. list cost label, Median agent time label, and linked change', () => {
+    const model = buildValueHeadlineModel({
+      gateRows: [makeRow()],
+      workTypeChipsBySlug: new Map([['bug-fixes', ['bug-fix']]]),
+      linkedChangeByRunId: new Map([['job-1001', 'chg-swap-sonnet']]),
+    });
+    expect(model.state).toBe('ready');
+    if (model.state !== 'ready') return;
+    expect(model.items).toHaveLength(1);
+    const item = model.items[0];
+    expect(item.kind).toBe('better');
+    expect(item.sentence).toBe(
+      'On bug-fix tasks, agents improved from 58% to 84% (+26 pts), measured on 24 trials across 8 tasks.'
+    );
+    expect(item.estListCostLabel).toBe('Est. list cost per solved task: $0.18');
+    expect(item.medianTimeLabel).toBe('Median agent time per task: 2m 10s');
+    expect(item.linkedChangeId).toBe('chg-swap-sonnet');
+    expect(item.showVerdictInMeta).toBe(true);
+    expect(item.verdictLabel).toBe('Better');
+    expect(item.sentence).not.toMatch(/hours saved/i);
+  });
+
+  it('uses co-owner Safe wording (NEVER "improved") when Safe has a positive delta, and held-steady wording when delta <= 0', () => {
+    const model = buildValueHeadlineModel({
+      gateRows: [
+        makeRow({
+          suite: 'suites/bug-fixes.yaml',
+          suite_slug: 'bug-fixes',
+          run_id: 'job-safe-pos',
+          verdict: 'no_detectable_change',
+          pass_at_1: 0.78,
+          baseline_pass_at_1: 0.7,
+          delta: 0.08,
+          valid_trials: 18,
+          tasks: null,
+          card_verdict: 'safe',
+          card_better: 'false',
+          est_list_cost_per_success: null,
+        }),
+        makeRow({
+          suite: 'suites/sql-migrations.yaml',
+          suite_slug: 'sql-migrations',
+          run_id: 'job-safe-steady',
+          verdict: 'no_detectable_change',
+          pass_at_1: 0.8,
+          baseline_pass_at_1: 0.82,
+          delta: -0.02,
+          valid_trials: 20,
+          tasks: null,
+          card_verdict: 'safe',
+          card_better: 'false',
+          est_list_cost_per_success: 0.19,
+        }),
+      ],
+      workTypeChipsBySlug: new Map([
+        ['bug-fixes', ['bug-fix']],
+        ['sql-migrations', ['sql-migration']],
+      ]),
+      linkedChangeByRunId: new Map(),
+    });
+    expect(model.state).toBe('ready');
+    if (model.state !== 'ready') return;
+
+    const pos = model.items.find((i) => i.suiteSlug === 'bug-fixes')!;
+    expect(pos.kind).toBe('safe_positive');
+    expect(pos.sentence).toBe(
+      "On bug-fix tasks, the pass rate was 78% against 70% before (+8 pts), measured on 18 trials. That's within the margin, so it isn't a proven gain yet. Verdict: Safe (no worse)."
+    );
+    expect(pos.sentence).not.toMatch(/\bimproved\b/i);
+    expect(pos.estListCostLabel).toBe('Est. list cost per solved task: unknown');
+    expect(pos.estListCostLabel).not.toContain('$0');
+    expect(pos.showVerdictInMeta).toBe(false);
+
+    const steady = model.items.find((i) => i.suiteSlug === 'sql-migrations')!;
+    expect(steady.kind).toBe('safe_steady');
+    expect(steady.sentence).toBe(
+      'On sql-migration tasks, agents held steady at 80% (82% before, within the margin), measured on 20 trials.'
+    );
+    expect(steady.sentence).not.toMatch(/\bimproved\b/i);
+  });
+
+  it('never says "improved" on no_baseline, no_breakage, or inconclusive, and routes to Evaluations', () => {
+    const model = buildValueHeadlineModel({
+      gateRows: [
+        makeRow({
+          suite: 'suites/bug-fixes.yaml',
+          suite_slug: 'bug-fixes',
+          run_id: 'job-nb',
+          verdict: 'no_baseline',
+          pass_at_1: 0.75,
+          baseline_pass_at_1: null,
+          delta: null,
+          valid_trials: 12,
+          tasks: null,
+          card_verdict: 'incomplete',
+          card_better: 'false',
+        }),
+        makeRow({
+          suite: 'suites/refactors.yaml',
+          suite_slug: 'refactors',
+          run_id: 'job-inc',
+          verdict: 'no_detectable_change',
+          pass_at_1: 0.78,
+          baseline_pass_at_1: 0.7,
+          delta: 0.08,
+          valid_trials: 10,
+          tasks: null,
+          card_verdict: 'inconclusive',
+          card_better: 'false',
+        }),
+      ],
+      workTypeChipsBySlug: new Map(),
+      linkedChangeByRunId: new Map(),
+    });
+    expect(model.state).toBe('ready');
+    if (model.state !== 'ready') return;
+    for (const item of model.items) {
+      expect(item.sentence).not.toMatch(/\bimproved\b/i);
+      expect(item.nextActionLabel).toBe('Next: open Evaluations');
+      expect(item.nextActionTo).toBe('/evals');
+    }
+    expect(model.items.find((i) => i.suiteSlug === 'bug-fixes')?.sentence).toContain(
+      "There's no accepted baseline yet."
+    );
+    expect(model.items.find((i) => i.suiteSlug === 'refactors')?.sentence).toContain(
+      'More trials are needed to prove a change against the baseline.'
+    );
+  });
+
+  it('anti-cherry-picking: uses ONLY the latest gated run per suite and surfaces Worse/Broken ahead of Better wins', () => {
+    const model = buildValueHeadlineModel({
+      gateRows: [
+        // Older Better run on bug-fixes — MUST be ignored in favor of newer Broken run!
+        makeRow({
+          suite: 'suites/bug-fixes.yaml',
+          suite_slug: 'bug-fixes',
+          run_id: 'job-old-better',
+          gated_at: '2026-11-28T10:00:00Z',
+          card_verdict: 'safe',
+          card_better: 'true',
+          delta: 0.25,
+        }),
+        // Newer Broken run on bug-fixes
+        makeRow({
+          suite: 'suites/bug-fixes.yaml',
+          suite_slug: 'bug-fixes',
+          run_id: 'job-new-broken',
+          gated_at: '2026-12-01T12:00:00Z',
+          verdict: 'regression',
+          card_verdict: 'broken',
+          card_better: 'false',
+          valid_trials: 20,
+          tasks: null,
+        }),
+        // Separate suite that is Better
+        makeRow({
+          suite: 'suites/sql-migrations.yaml',
+          suite_slug: 'sql-migrations',
+          run_id: 'job-sql-better',
+          gated_at: '2026-12-01T11:00:00Z',
+          card_verdict: 'safe',
+          card_better: 'true',
+          pass_at_1: 0.9,
+          baseline_pass_at_1: 0.7,
+          delta: 0.2,
+          valid_trials: 15,
+          tasks: 5,
+        }),
+      ],
+      workTypeChipsBySlug: new Map([
+        ['bug-fixes', ['bug-fix']],
+        ['sql-migrations', ['sql-migration']],
+      ]),
+      linkedChangeByRunId: new Map(),
+    });
+
+    expect(model.state).toBe('ready');
+    if (model.state !== 'ready') return;
+    expect(model.items).toHaveLength(2);
+    // Broken suite surfaces FIRST ahead of Better win, never hidden behind old Better run
+    expect(model.items[0].suiteSlug).toBe('bug-fixes');
+    expect(model.items[0].kind).toBe('broken');
+    expect(model.items[0].runId).toBe('job-new-broken');
+    expect(model.items[0].sentence).toBe(
+      'The latest bug-fix evaluation failed a hard safety or stability check, measured on 20 trials.'
+    );
+    expect(model.items[0].sentence).not.toMatch(/\bimproved\b/i);
+
+    expect(model.items[1].suiteSlug).toBe('sql-migrations');
+    expect(model.items[1].kind).toBe('better');
+  });
+
+  it('shows starter_only state when only smoke/starter/calibrated runs exist without own-work tags, and caps ready rows at MAX_HEADLINE_ROWS', () => {
+    const starterModel = buildValueHeadlineModel({
+      gateRows: [
+        makeRow({
+          suite: 'suites/smoke.yaml',
+          suite_slug: 'smoke',
+          run_id: 'job-smoke-1',
+          pass_at_1: 0.8,
+          baseline_pass_at_1: null,
+          delta: null,
+          valid_trials: 5,
+          tasks: null,
+          card_verdict: 'incomplete',
+          card_better: 'false',
+          est_list_cost_per_success: null,
+        }),
+      ],
+      workTypeChipsBySlug: new Map(),
+      linkedChangeByRunId: new Map(),
+    });
+    expect(starterModel.state).toBe('starter_only');
+    if (starterModel.state === 'starter_only') {
+      expect(starterModel.sentence).toContain('Only starter checks have run so far (80% solved, measured on 5 trials)');
+      expect(starterModel.estListCostLabel).toBe('Est. list cost per solved task: unknown');
+    }
+
+    // 4 real suites -> capped at MAX_HEADLINE_ROWS (3) with overflowCount === 1
+    const fourSuites = ['s1', 's2', 's3', 's4'].map((slug, idx) =>
+      makeRow({
+        suite: `suites/${slug}.yaml`,
+        suite_slug: slug,
+        run_id: `job-${idx}`,
+        gated_at: `2026-12-0${idx + 1}T10:00:00Z`,
+      })
+    );
+    const capped = buildValueHeadlineModel({
+      gateRows: fourSuites,
+      workTypeChipsBySlug: new Map(),
+      linkedChangeByRunId: new Map(),
+    });
+    expect(capped.state).toBe('ready');
+    if (capped.state === 'ready') {
+      expect(capped.items).toHaveLength(MAX_HEADLINE_ROWS);
+      expect(capped.overflowCount).toBe(1);
+    }
+  });
+
+  it('escapes invisible Unicode characters in work_type tags and suite slugs', () => {
+    const model = buildValueHeadlineModel({
+      gateRows: [makeRow()],
+      workTypeChipsBySlug: new Map([['bug-fixes', ['bug\u200bfix']]]),
+      linkedChangeByRunId: new Map(),
+    });
+    expect(model.state).toBe('ready');
+    if (model.state === 'ready') {
+      expect(model.items[0].subject).toBe('bug<U+200B>fix');
+      expect(model.items[0].sentence).toContain('bug<U+200B>fix');
+    }
+  });
+});
+
+describe('value-headline basis invariant (O-4)', () => {
+  // Real Opus 5.5 vs Sonnet 5.5 gate row numbers: weighted pass@1 == weighted baseline == 0.7167,
+  // while unweighted per-task delta = +0.020, 95% CI = [-0.105, +0.145], MDE = 0.172.
+  const opusBase = {
+    suite: 'suites/opus-eval.yaml',
+    suite_slug: 'opus-eval',
+    run_id: 'job-opus-55',
+    pass_at_1: 0.7167,
+    baseline_pass_at_1: 0.7167,
+    delta: 0.02,
+    ci_low: -0.105,
+    ci_high: 0.145,
+    mde: 0.172,
+    valid_trials: 49,
+    tasks: 10,
+  };
+
+  it('drops weighted pass rates and prints verdict basis (delta, interval, MDE) on real Opus numbers for worse, safe, and better rungs', () => {
+    const cases: Array<{
+      name: string;
+      overrides: Partial<ValueHeadlineGateRow>;
+      expectedKind: string;
+      expectImproved: boolean;
+      expectSafeSuffix: boolean;
+    }> = [
+      {
+        name: 'worse',
+        overrides: {
+          ...opusBase,
+          verdict: 'regression',
+          card_verdict: 'worse',
+          card_better: 'false',
+        },
+        expectedKind: 'worse',
+        expectImproved: false,
+        expectSafeSuffix: false,
+      },
+      {
+        name: 'safe',
+        overrides: {
+          ...opusBase,
+          verdict: 'no_detectable_change',
+          card_verdict: 'safe',
+          card_better: 'false',
+        },
+        expectedKind: 'safe_positive',
+        expectImproved: false,
+        expectSafeSuffix: true,
+      },
+      {
+        name: 'better',
+        overrides: {
+          ...opusBase,
+          verdict: 'improvement',
+          card_verdict: 'safe',
+          card_better: 'true',
+        },
+        expectedKind: 'better',
+        expectImproved: true,
+        expectSafeSuffix: false,
+      },
+    ];
+
+    for (const c of cases) {
+      const model = buildValueHeadlineModel({
+        gateRows: [makeRow(c.overrides)],
+        workTypeChipsBySlug: new Map([['opus-eval', ['coding']]]),
+        linkedChangeByRunId: new Map(),
+      });
+      expect(model.state, c.name).toBe('ready');
+      if (model.state !== 'ready') continue;
+      const item = model.items[0];
+      expect(item.kind, c.name).toBe(c.expectedKind);
+      // Never mix weighted pass rates (72% / 71.7%) with unweighted delta (+2.0 pts).
+      expect(item.sentence, `${c.name}: must not print weighted 72%`).not.toContain('72%');
+      expect(item.sentence, `${c.name}: must not print weighted 71.7%`).not.toContain('71.7%');
+      // Must print the verdict's own basis: delta, 95% interval, and MDE.
+      expect(item.sentence, c.name).toContain('+2.0 pts');
+      expect(item.sentence, c.name).toContain('-10.5 pts to +14.5 pts');
+      expect(item.sentence, c.name).toContain('17.2 pts');
+      expect(item.sentence, c.name).toContain('measured on 49 trials across 10 tasks');
+      if (c.expectImproved) {
+        expect(item.sentence, c.name).toMatch(/improved/i);
+      } else {
+        expect(item.sentence, c.name).not.toMatch(/improved/i);
+      }
+      if (c.expectSafeSuffix) {
+        expect(item.sentence, c.name).toContain(
+          "That's within the margin, so it isn't a proven gain yet. Verdict: Safe (no worse)."
+        );
+      }
+    }
+  });
+
+  it('also drops weighted pass rates on mixed-basis rows when ci_low/ci_high/mde are omitted (current SQL shape) and on safe_steady', () => {
+    const safeNoCi = buildValueHeadlineModel({
+      gateRows: [
+        makeRow({
+          ...opusBase,
+          ci_low: undefined,
+          ci_high: undefined,
+          mde: undefined,
+          verdict: 'no_detectable_change',
+          card_verdict: 'safe',
+          card_better: 'false',
+        }),
+      ],
+      workTypeChipsBySlug: new Map([['opus-eval', ['coding']]]),
+      linkedChangeByRunId: new Map(),
+    });
+    expect(safeNoCi.state).toBe('ready');
+    if (safeNoCi.state === 'ready') {
+      const s = safeNoCi.items[0].sentence;
+      expect(s).not.toContain('72%');
+      expect(s).toContain('+2.0 pts');
+      expect(s).not.toContain('interval');
+      expect(s).toContain("That's within the margin, so it isn't a proven gain yet. Verdict: Safe (no worse).");
+    }
+
+    const steadyMixed = buildValueHeadlineModel({
+      gateRows: [
+        makeRow({
+          ...opusBase,
+          delta: -0.02,
+          ci_low: -0.145,
+          ci_high: 0.105,
+          verdict: 'no_detectable_change',
+          card_verdict: 'safe',
+          card_better: 'false',
+        }),
+      ],
+      workTypeChipsBySlug: new Map([['opus-eval', ['coding']]]),
+      linkedChangeByRunId: new Map(),
+    });
+    expect(steadyMixed.state).toBe('ready');
+    if (steadyMixed.state === 'ready') {
+      const s = steadyMixed.items[0].sentence;
+      expect(steadyMixed.items[0].kind).toBe('safe_steady');
+      expect(s).not.toContain('72%');
+      expect(s).toContain('-2.0 pts');
+      expect(s).toContain('-14.5 pts to +10.5 pts');
+      expect(s).toContain('17.2 pts');
+    }
+  });
+
+  it('keeps the original pass-rate sentence verbatim when bases agree', () => {
+    const model = buildValueHeadlineModel({
+      gateRows: [
+        makeRow({
+          suite: 'suites/bug-fixes.yaml',
+          suite_slug: 'bug-fixes',
+          verdict: 'improvement',
+          card_verdict: 'safe',
+          card_better: 'true',
+          pass_at_1: 0.84,
+          baseline_pass_at_1: 0.58,
+          delta: 0.26,
+        }),
+        makeRow({
+          suite: 'suites/sql-migrations.yaml',
+          suite_slug: 'sql-migrations',
+          verdict: 'regression',
+          card_verdict: 'worse',
+          card_better: 'false',
+          pass_at_1: 0.6,
+          baseline_pass_at_1: 0.8,
+          delta: -0.2,
+        }),
+      ],
+      workTypeChipsBySlug: new Map([
+        ['bug-fixes', ['bug-fix']],
+        ['sql-migrations', ['sql-migration']],
+      ]),
+      linkedChangeByRunId: new Map(),
+    });
+    expect(model.state).toBe('ready');
+    if (model.state !== 'ready') return;
+    const worse = model.items.find((i) => i.suiteSlug === 'sql-migrations')!;
+    const better = model.items.find((i) => i.suiteSlug === 'bug-fixes')!;
+    expect(worse.sentence).toBe(
+      'On sql-migration tasks, the pass rate dropped from 80% to 60% (-20 pts), measured on 24 trials across 8 tasks.'
+    );
+    expect(better.sentence).toBe(
+      'On bug-fix tasks, agents improved from 58% to 84% (+26 pts), measured on 24 trials across 8 tasks.'
+    );
+  });
+
+  it('handles rounding-edge cases: keeps sentence within rounding tolerance and switches to delta basis when past tolerance or printed digits contradict', () => {
+    // 1. Same basis (raw diff 0 <= 0.005), endpoints round 1 pt apart (50% -> 60%, +9 pts): keep sentence.
+    const sameBasisRounding = buildValueHeadlineModel({
+      gateRows: [
+        makeRow({
+          pass_at_1: 0.596,
+          baseline_pass_at_1: 0.504,
+          delta: 0.092,
+        }),
+      ],
+      workTypeChipsBySlug: new Map([['bug-fixes', ['bug-fix']]]),
+      linkedChangeByRunId: new Map(),
+    });
+    expect(sameBasisRounding.state).toBe('ready');
+    if (sameBasisRounding.state === 'ready') {
+      expect(sameBasisRounding.items[0].sentence).toBe(
+        'On bug-fix tasks, agents improved from 50% to 60% (+9 pts), measured on 24 trials across 8 tasks.'
+      );
+    }
+
+    // 2. Tiny drift within 0.5-pt tolerance (0.004 <= 0.005) and printed digits agree (70% -> 80%, +10 pts): keep sentence.
+    const withinTol = buildValueHeadlineModel({
+      gateRows: [
+        makeRow({
+          pass_at_1: 0.8,
+          baseline_pass_at_1: 0.7,
+          delta: 0.104,
+        }),
+      ],
+      workTypeChipsBySlug: new Map([['bug-fixes', ['bug-fix']]]),
+      linkedChangeByRunId: new Map(),
+    });
+    expect(withinTol.state).toBe('ready');
+    if (withinTol.state === 'ready') {
+      expect(withinTol.items[0].sentence).toBe(
+        'On bug-fix tasks, agents improved from 70% to 80% (+10 pts), measured on 24 trials across 8 tasks.'
+      );
+    }
+
+    // 3. Just past 0.5-pt tolerance (0.006 > 0.005): drop pass rates and print verdict delta.
+    const pastTol = buildValueHeadlineModel({
+      gateRows: [
+        makeRow({
+          pass_at_1: 0.8,
+          baseline_pass_at_1: 0.7,
+          delta: 0.106,
+        }),
+      ],
+      workTypeChipsBySlug: new Map([['bug-fixes', ['bug-fix']]]),
+      linkedChangeByRunId: new Map(),
+    });
+    expect(pastTol.state).toBe('ready');
+    if (pastTol.state === 'ready') {
+      expect(pastTol.items[0].sentence).not.toContain('70%');
+      expect(pastTol.items[0].sentence).not.toContain('80%');
+      expect(pastTol.items[0].sentence).toContain('+10.6 pts');
+    }
+
+    // 4. Printed-digit contradiction at tolerance edge (0.712 -> 0.714 both round to 71%, while delta 0.006 rounds to +1 pt):
+    // must NEVER print "71% against 71% before (+1 pts)".
+    const printedContradiction = buildValueHeadlineModel({
+      gateRows: [
+        makeRow({
+          verdict: 'no_detectable_change',
+          card_verdict: 'safe',
+          card_better: 'false',
+          pass_at_1: 0.714,
+          baseline_pass_at_1: 0.712,
+          delta: 0.006,
+        }),
+      ],
+      workTypeChipsBySlug: new Map([['bug-fixes', ['bug-fix']]]),
+      linkedChangeByRunId: new Map(),
+    });
+    expect(printedContradiction.state).toBe('ready');
+    if (printedContradiction.state === 'ready') {
+      expect(printedContradiction.items[0].sentence).not.toContain('71%');
+      expect(printedContradiction.items[0].sentence).toContain('+0.6 pts');
+    }
+  });
+});

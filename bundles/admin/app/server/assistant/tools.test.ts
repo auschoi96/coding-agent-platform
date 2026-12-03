@@ -532,6 +532,10 @@ describe('PR-8 Assistant Tools Catalog & Subagents', () => {
       'list_eval_runs'
     );
     expect(evalRuns.runs).toHaveLength(1);
+    expect((evalRuns.runs as Array<{ passAt1Basis?: string; deltaBasis?: string }>)[0]).toMatchObject({
+      passAt1Basis: 'work-type weighted',
+      deltaBasis: 'unweighted per-task mean',
+    });
     expect(sqlCalls.some((c) => c.params?.harness === 'claude_code')).toBe(true);
 
     // Rejects bad harness
@@ -544,7 +548,11 @@ describe('PR-8 Assistant Tools Catalog & Subagents', () => {
       'get_gate_verdict'
     );
     expect(verdict.runId).toBe('job-123');
-    expect((verdict.gate as { verdict: string; cardVerdict: string }).cardVerdict).toBe('safe');
+    expect(verdict.gate as Record<string, unknown>).toMatchObject({
+      cardVerdict: 'safe',
+      passAt1Basis: 'work-type weighted',
+      deltaBasis: 'unweighted per-task mean',
+    });
     expect(verdict.trials).toHaveLength(1);
     expect((verdict.trials as Array<{ taskName: string; agentSec: string }>)[0].taskName).toBe('task-a');
     expect(verdict.integrity).toHaveLength(1);

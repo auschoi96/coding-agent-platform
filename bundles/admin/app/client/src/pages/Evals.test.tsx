@@ -396,6 +396,113 @@ describe('EvalsPage (III-4 & III-6)', () => {
       expect(html).not.toContain('improved');
     }
   );
+
+  it('O-4b: drops weighted pass@1 in Latest Gate Verdict card and gate history rows when bases disagree (both real fixtures), while keeping agreeing rows', () => {
+    queryState.set('integrity_summary', okState([]));
+    queryState.set('quality_summary', okState([]));
+    queryState.set('eval_arm_latency', okState([]));
+    queryState.set('eval_runs', okState([]));
+    queryState.set('session_failure_clusters', okState([]));
+    queryState.set('eval_run_metrics', okState([]));
+    queryState.set(
+      'gate_results',
+      okState([
+        // Latest row: repaired S10 fixture (0.7500 / 0.7167 / +0.040, MDE 0.155)
+        {
+          run_id: 'job-1048432619638479',
+          harness: 'claude-code',
+          model: 'test_cat.cap_gateway.coding_default',
+          variant: null,
+          suite: 'suites/calibrated.yaml',
+          trigger: 'one_time',
+          verdict: 'no_detectable_change',
+          reasons: [],
+          mde: 0.155,
+          pass_at_1: 0.75,
+          baseline_pass_at_1: 0.7167,
+          delta: 0.04,
+          valid_trials: 18,
+          excluded_trials: 0,
+          est_list_cost_per_success: 0.42,
+          gated_at: '2026-12-03T00:35:00Z',
+          card_verdict: 'safe',
+          card_better: 'false',
+          card_costs_more: null,
+          card_margin: '0.10',
+          card_comparison: null,
+          card_arm: null,
+        },
+        // Broken-run fixture (0.7167 / 0.7167 / +0.020, MDE 0.172)
+        {
+          run_id: 'job-broken-opus',
+          harness: 'claude-code',
+          model: 'test_cat.cap_gateway.coding_default',
+          variant: null,
+          suite: 'suites/calibrated.yaml',
+          trigger: 'one_time',
+          verdict: 'broken',
+          reasons: ['grader_access'],
+          mde: 0.172,
+          pass_at_1: 0.7167,
+          baseline_pass_at_1: 0.7167,
+          delta: 0.02,
+          valid_trials: 18,
+          excluded_trials: 0,
+          est_list_cost_per_success: 0.41,
+          gated_at: '2026-12-03T00:14:00Z',
+          card_verdict: 'broken',
+          card_better: 'false',
+          card_costs_more: null,
+          card_margin: '0.10',
+          card_comparison: null,
+          card_arm: null,
+        },
+        // Agreeing fixture (0.9 / 0.8 / +0.1)
+        {
+          run_id: 'job-agree-eval',
+          harness: 'claude-code',
+          model: 'test_cat.cap_gateway.coding_default',
+          variant: null,
+          suite: 'suites/smoke.yaml',
+          trigger: 'one_time',
+          verdict: 'improvement',
+          reasons: [],
+          mde: 0.08,
+          pass_at_1: 0.9,
+          baseline_pass_at_1: 0.8,
+          delta: 0.1,
+          valid_trials: 20,
+          excluded_trials: 0,
+          est_list_cost_per_success: 0.3,
+          gated_at: '2026-12-01T10:00:00Z',
+          card_verdict: 'safe',
+          card_better: 'true',
+          card_costs_more: null,
+          card_margin: '0.10',
+          card_comparison: null,
+          card_arm: null,
+        },
+      ])
+    );
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <EvalsPage />
+      </MemoryRouter>
+    );
+
+    // Neither Latest Gate Verdict card nor table rows may show weighted 75% or 72% beside +4.0 / +2.0 pts
+    expect(html).not.toContain('75%');
+    expect(html).not.toContain('72%');
+    expect(html).toContain('vs baseline (per-task mean)');
+    expect(html).toContain('+4.0 pts');
+    expect(html).toContain('±15.5 pts');
+    expect(html).toContain('+2.0 pts');
+    expect(html).toContain('±17.2 pts');
+    // Agreeing row preserves 90% and +0.10
+    expect(html).toContain('90%');
+    expect(html).toContain('+0.10');
+  });
 });
 
 import { escapeInvisibleChars as _escapeInvisibleLensCf } from '../lib/format';

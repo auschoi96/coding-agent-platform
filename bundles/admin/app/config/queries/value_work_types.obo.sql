@@ -16,7 +16,10 @@ WITH gate_runs AS (
     delta,
     est_list_cost_per_success,
     gated_at,
+    valid_trials,
+    tasks,
     try_element_at(labels, 'card.verdict') AS card_verdict,
+    try_element_at(labels, 'card.better') AS card_better,
     try_element_at(labels, 'card.costs_more') AS card_costs_more
   FROM IDENTIFIER(:catalog || '.cap_evals.harbor_gate_results')
   QUALIFY row_number() OVER (PARTITION BY run_id ORDER BY gated_at DESC) = 1
@@ -37,7 +40,10 @@ recent_per_suite AS (
     delta,
     est_list_cost_per_success,
     gated_at,
+    valid_trials,
+    tasks,
     card_verdict,
+    card_better,
     card_costs_more
   FROM gate_runs
   QUALIFY row_number() OVER (PARTITION BY suite ORDER BY gated_at DESC) <= 10
@@ -71,7 +77,10 @@ SELECT
   g.delta,
   g.est_list_cost_per_success,
   g.gated_at,
+  g.valid_trials,
+  g.tasks,
   g.card_verdict,
+  g.card_better,
   g.card_costs_more,
   l.p50_sec,
   l.p95_sec,

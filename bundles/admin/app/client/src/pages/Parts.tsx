@@ -977,6 +977,12 @@ export function PartsPage() {
                               variant="outline"
                               size="sm"
                               className="h-7 px-2 text-xs"
+                              disabled={!sk.inRepoOverlay}
+                              title={
+                                sk.inRepoOverlay
+                                  ? 'Run a controlled comparison with this skill folder from the eval wheel'
+                                  : 'Not in the eval wheel yet — stage and apply this skill folder below (with coding-agent config unchecked) before measuring.'
+                              }
                               onClick={() =>
                                 setMeasureTarget({
                                   kind: 'skill',

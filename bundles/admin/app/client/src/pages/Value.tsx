@@ -19,8 +19,15 @@ import {
 } from '@databricks/appkit-ui/react';
 import { AlertTriangle, GitCommitHorizontal, Info, Layers, Target, TrendingUp } from 'lucide-react';
 import { DataState, KpiCard, PageHeader, Panel, StatusBadge } from '@/components/ui';
+import { ValueHeadlineCard } from '@/components/ValueHeadlineCard';
 import { useCatalogAndEnvParams, useCatalogParams } from '@/lib/kit';
 import { useSwrAnalyticsQuery } from '@/lib/swr-query';
+import {
+  buildValueHeadlineModel,
+  formatSignedPtsOneDecimal,
+  formatVerdictBasisDetail,
+  hasMixedBasis,
+} from '@/lib/value-headline';
 import {
   ago,
   costPerPass,
@@ -307,6 +314,7 @@ export function ValuePage() {
       trial_count: number;
       verdict: string | null;
       card_verdict: string | null;
+      card_better: string | null;
       trustedGate: boolean;
     };
 
@@ -358,6 +366,7 @@ export function ValuePage() {
         trial_count: m.trial_count,
         verdict: wt?.verdict ?? null,
         card_verdict: wt?.card_verdict ?? null,
+        card_better: wt?.card_better ?? null,
         trustedGate: Boolean(wt),
       });
     }
@@ -372,7 +381,11 @@ export function ValuePage() {
         const prev = sortedAsc.length >= 2 ? sortedAsc[sortedAsc.length - 2] : null;
         const delta = prev ? latest.avg_score - prev.avg_score : null;
         const v = latest.trustedGate
-          ? gateVerdict({ verdict: latest.verdict, card_verdict: latest.card_verdict })
+          ? gateVerdict({
+              verdict: latest.verdict,
+              card_verdict: latest.card_verdict,
+              card_better: latest.card_better,
+            })
           : null;
         const canSayImproved = delta !== null && delta > 0 && (v?.rung === 'better' || v?.rung === 'safe');
         return {
@@ -405,6 +418,45 @@ export function ValuePage() {
     workTypeRows,
   ]);
 
+  const headlineModel = useMemo(() => {
+    const chipsBySlug = new Map<string, string[]>();
+    if (!workTypeChips.error) {
+      for (const chip of workTypeChips.data ?? []) {
+        if (chip.suite_slug && Array.isArray(chip.work_types) && chip.work_types.length > 0) {
+          chipsBySlug.set(chip.suite_slug, chip.work_types.filter(Boolean));
+        }
+      }
+    }
+    const linkedChangeByRunId = new Map<string, string>();
+    for (const r of changeRowsWithOutcomes) {
+      if (r.isCausallyLinked && r.gate_run_id && r.change_id && !linkedChangeByRunId.has(r.gate_run_id)) {
+        linkedChangeByRunId.set(r.gate_run_id, r.change_id);
+      }
+    }
+    return buildValueHeadlineModel({
+      gateRows: presenceReady && !hasGateResults ? [] : (workTypes.data ?? []),
+      workTypeChipsBySlug: chipsBySlug,
+      linkedChangeByRunId,
+      observedUsage: {
+        hasAnyActivity: adoptionStats.hasAnyActivity,
+        activeDevs7d: adoptionStats.activeDevs7d,
+        humanSessions7d: adoptionStats.humanSessions7d,
+        costPerActiveDevDay: adoptionStats.costPerActiveDevDay,
+      },
+    });
+  }, [
+    adoptionStats.activeDevs7d,
+    adoptionStats.costPerActiveDevDay,
+    adoptionStats.hasAnyActivity,
+    adoptionStats.humanSessions7d,
+    changeRowsWithOutcomes,
+    hasGateResults,
+    presenceReady,
+    workTypeChips.data,
+    workTypeChips.error,
+    workTypes.data,
+  ]);
+
   return (
     <div className="space-y-6">
       <div data-tour="value">
@@ -432,6 +484,9 @@ export function ValuePage() {
           may reflect workload or team mix.
         </AlertDescription>
       </Alert>
+
+      {/* O-1: Top business-value headline strip (above Adoption & spend) */}
+      <ValueHeadlineCard model={headlineModel} loading={workTypesLoading} />
 
       {/* Panel (c): Adoption & spend (top panel per N-3) */}
       <Panel
@@ -608,7 +663,12 @@ export function ValuePage() {
               <TableBody>
                 {rows.map((r) => {
                   const v = r.isCausallyLinked
-                    ? gateVerdict({ verdict: r.verdict, card_verdict: r.card_verdict })
+                    ? gateVerdict({
+                        verdict: r.verdict,
+                        card_verdict: r.card_verdict,
+                        card_better: r.card_better,
+                        card_costs_more: r.card_costs_more,
+                      })
                     : null;
                   const planSummary = [
                     r.plan_add !== null ? `+${r.plan_add}` : null,
@@ -642,10 +702,14 @@ export function ValuePage() {
                               </Badge>
                             </div>
                             <div className="text-[11px] text-muted-foreground flex flex-wrap gap-x-2.5">
-                              <span>
-                                pass@1 {pct(r.pass_at_1)}
-                                {r.delta !== null ? ` (${signed(r.delta)})` : ''}
-                              </span>
+                              {r.delta !== null && hasMixedBasis(r.pass_at_1, r.baseline_pass_at_1, r.delta) ? (
+                                <span>{formatSignedPtsOneDecimal(r.delta)} vs baseline (per-task mean)</span>
+                              ) : (
+                                <span>
+                                  pass@1 {pct(r.pass_at_1)}
+                                  {r.delta !== null ? ` (${signed(r.delta)})` : ''}
+                                </span>
+                              )}
                               <span>$/pass {costPerPass(r.est_list_cost_per_success)}</span>
                             </div>
                           </div>
@@ -729,8 +793,14 @@ export function ValuePage() {
           {(cards) => (
             <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
               {cards.map((card) => {
-                const v = gateVerdict({ verdict: card.latest.verdict, card_verdict: card.latest.card_verdict });
-                const costsMore = card.latest.card_costs_more === 'true' || card.latest.card_costs_more === 'yes';
+                const v = gateVerdict({
+                  verdict: card.latest.verdict,
+                  card_verdict: card.latest.card_verdict,
+                  card_better: card.latest.card_better,
+                  card_costs_more: card.latest.card_costs_more,
+                });
+                const costsMoreReason = v.costsMore;
+                const measuredTrials = card.latest.valid_trials ?? card.latest.trial_count;
                 return (
                   <Card key={card.suite} className="flex flex-col justify-between shadow-none border-border/80">
                     <CardHeader className="pb-2 pt-3 px-3.5">
@@ -750,24 +820,42 @@ export function ValuePage() {
                     </CardHeader>
                     <CardContent className="px-3.5 py-2 space-y-2">
                       <div className="flex items-center justify-between gap-3">
-                        <div>
-                          <div className="text-lg font-semibold tabular-nums leading-none">
-                            {pct(card.latest.pass_at_1)}
+                        {card.latest.delta !== null &&
+                        hasMixedBasis(card.latest.pass_at_1, card.latest.baseline_pass_at_1, card.latest.delta) ? (
+                          <div>
+                            <div className="text-lg font-semibold tabular-nums leading-none">
+                              {formatSignedPtsOneDecimal(card.latest.delta)}
+                            </div>
+                            <div className="text-[11px] text-muted-foreground mt-1">
+                              {['vs baseline (per-task mean)', formatVerdictBasisDetail(card.latest)]
+                                .filter(Boolean)
+                                .join(' · ')}
+                            </div>
                           </div>
-                          <div className="text-[11px] text-muted-foreground mt-1">
-                            {card.latest.delta !== null ? `${signed(card.latest.delta)} vs baseline` : 'no baseline'}
+                        ) : (
+                          <div>
+                            <div className="text-lg font-semibold tabular-nums leading-none">
+                              {pct(card.latest.pass_at_1)}
+                            </div>
+                            <div className="text-[11px] text-muted-foreground mt-1">
+                              {card.latest.delta !== null ? `${signed(card.latest.delta)} vs baseline` : 'no baseline'}
+                            </div>
                           </div>
-                        </div>
+                        )}
                         <Sparkline values={card.sparkline} />
                       </div>
                       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
                         <span>$/pass {costPerPass(card.latest.est_list_cost_per_success)}</span>
+                        {measuredTrials !== null && measuredTrials !== undefined && (
+                          <span>measured on {count(measuredTrials)} trials</span>
+                        )}
                         <span>
                           p50 / p95 {durationSec(card.latest.p50_sec)} / {durationSec(card.latest.p95_sec)}
                         </span>
-                        {costsMore && (
+                        {costsMoreReason && (
                           <Badge
                             variant="outline"
+                            title={costsMoreReason}
                             className="bg-warning/15 text-warning-foreground border-warning/35 text-[10px]"
                           >
                             Costs more
