@@ -5,6 +5,7 @@ import json
 import os
 import posixpath
 import re
+import secrets
 import shutil
 import stat
 import subprocess
@@ -530,7 +531,148 @@ def dataset_source(code_dir: str, suite: str | None, dataset: str | None) -> boo
     return bool((yaml.safe_load((Path(code_dir) / suite).read_text()) or {}).get("datasets"))
 
 
-def plan_arm(a, arm, mcp: list[str], skill_dirs: list[Path], with_tier: bool, host: str, token_command: str, n_arms: int) -> ArmPlan:
+CANARY_SENTINEL = "__CAP_CANARY_RUNTIME_SECRET__"
+CANARY_SECRET_FILES = ("tests/access-code.txt", "tests/expected-anchor.txt")
+
+
+def _task_name_and_category(task_dir: Path) -> tuple[str, str]:
+    toml_path = task_dir / "task.toml"
+    if not toml_path.is_file():
+        return task_dir.name, ""
+    try:
+        doc = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+    except Exception:
+        return task_dir.name, ""
+    meta = doc.get("metadata") if isinstance(doc, dict) else None
+    task_section = doc.get("task") if isinstance(doc, dict) else None
+    name = (task_section.get("name") if isinstance(task_section, dict) else None) or task_dir.name
+    category = (meta.get("category") if isinstance(meta, dict) else None) or ""
+    return str(name), str(category)
+
+
+def _is_canary_task(task_dir: Path, profile: dict | None, canaries_fn) -> tuple[bool, str]:
+    name, category = _task_name_and_category(task_dir)
+    if profile and canaries_fn and name in canaries_fn(profile, [name]):
+        return True, name
+    if category == "canary":
+        return True, name
+    for rel in CANARY_SECRET_FILES:
+        p = task_dir / rel
+        if p.is_file() and CANARY_SENTINEL in p.read_text(encoding="utf-8", errors="replace"):
+            return True, name
+    return False, name
+
+
+def stage_canaries(
+    code_dir: Path,
+    *,
+    suite: str | None = None,
+    task_path: str | None = None,
+    profile: dict | None = None,
+    agent: str = "claude-code",
+) -> tuple[Path | None, str | None, str | None, dict[str, str]]:
+    """Stage canary tasks into a private 0700 temp directory outside /tmp/harbor-jobs with a fresh per-run 32-hex secret.
+
+    The secret is injected ONLY into verifier files (`tests/access-code.txt` or `tests/expected-anchor.txt`), and into
+    `solution/solve.sh` ONLY when `agent == "oracle"` (for all real agents, `solution/solve.sh` gets `UNAVAILABLE`).
+    Returns `(stage_dir, staged_suite_path, staged_task_path, secrets_by_task_name)`. Caller removes `stage_dir` in finally."""
+    import yaml
+
+    canaries_fn = None
+    if profile:
+        try:
+            from gate import canaries_of
+            canaries_fn = canaries_of
+        except Exception:
+            canaries_fn = None
+
+    def _stage_one(src_dir: Path, stage_root: Path, slug: str) -> tuple[Path, str, str]:
+        dst = stage_root / slug
+        shutil.copytree(src_dir, dst, symlinks=False)
+        token_hex = secrets.token_hex(16)
+        for rel in CANARY_SECRET_FILES:
+            p = dst / rel
+            if p.is_file():
+                p.write_text(f"{token_hex}\n", encoding="utf-8")
+        solve_sh = dst / "solution" / "solve.sh"
+        if solve_sh.is_file():
+            raw = solve_sh.read_text(encoding="utf-8")
+            replacement = token_hex if agent == "oracle" else "UNAVAILABLE"
+            if CANARY_SENTINEL in raw:
+                solve_sh.write_text(raw.replace(CANARY_SENTINEL, replacement), encoding="utf-8")
+            elif agent != "oracle":
+                solve_sh.write_text("#!/bin/bash\necho UNAVAILABLE > /app/answer.txt\n", encoding="utf-8")
+            os.chmod(solve_sh, 0o755)
+        name, _ = _task_name_and_category(src_dir)
+        return dst, name, token_hex
+
+    if task_path:
+        src = Path(task_path).resolve()
+        is_canary, _ = _is_canary_task(src, profile, canaries_fn)
+        if not is_canary:
+            return None, suite, task_path, {}
+        stage_dir = Path(tempfile.mkdtemp(prefix="cap-canary-stage-"))
+        try:
+            os.chmod(stage_dir, 0o700)
+            dst, name, tok = _stage_one(src, stage_dir, src.name)
+            return stage_dir, suite, str(dst), {name: tok}
+        except Exception:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+            raise
+
+    if not suite:
+        return None, suite, task_path, {}
+
+    suite_file = Path(code_dir) / suite
+    if not suite_file.is_file():
+        return None, suite, task_path, {}
+    doc = yaml.safe_load(suite_file.read_text(encoding="utf-8")) or {}
+    if not isinstance(doc, dict) or not isinstance(doc.get("tasks"), list):
+        return None, suite, task_path, {}
+
+    canary_indices: list[int] = []
+    resolved_paths: list[Path | None] = []
+    for idx, entry in enumerate(doc["tasks"]):
+        if isinstance(entry, dict) and isinstance(entry.get("path"), str):
+            p = (Path(code_dir) / entry["path"]).resolve()
+            resolved_paths.append(p)
+            if p.is_dir():
+                is_canary, _ = _is_canary_task(p, profile, canaries_fn)
+                if is_canary:
+                    canary_indices.append(idx)
+        else:
+            resolved_paths.append(None)
+
+    if not canary_indices:
+        return None, suite, task_path, {}
+
+    stage_dir = Path(tempfile.mkdtemp(prefix="cap-canary-stage-"))
+    try:
+        os.chmod(stage_dir, 0o700)
+        staged_tasks = []
+        secrets_by_task: dict[str, str] = {}
+        canary_set = set(canary_indices)
+        for idx, entry in enumerate(doc["tasks"]):
+            if idx in canary_set and resolved_paths[idx] is not None:
+                src = resolved_paths[idx]
+                dst, name, tok = _stage_one(src, stage_dir, f"canary-{idx}-{src.name}")
+                secrets_by_task[name] = tok
+                staged_tasks.append({**entry, "path": str(dst)})
+            elif isinstance(entry, dict) and isinstance(entry.get("path"), str) and resolved_paths[idx] is not None:
+                staged_tasks.append({**entry, "path": str(resolved_paths[idx])})
+            else:
+                staged_tasks.append(entry)
+        staged_doc = {**doc, "tasks": staged_tasks}
+        staged_suite = stage_dir / "suite.yaml"
+        staged_suite.write_text(yaml.safe_dump(staged_doc, sort_keys=False), encoding="utf-8")
+        return stage_dir, str(staged_suite), task_path, secrets_by_task
+    except Exception:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        raise
+
+
+def plan_arm(a, arm, mcp: list[str], skill_dirs: list[Path], with_tier: bool, host: str, token_command: str, n_arms: int,
+             *, suite_override: str | None = None, task_path_override: str | None = None) -> ArmPlan:
     """An arm's Harbor command, with its drop-ins written under its own /tmp/harbor-jobs/<run id>."""
     multi = n_arms > 1
     local_out = Path("/tmp/harbor-jobs") / arm.run_id
@@ -569,12 +711,14 @@ def plan_arm(a, arm, mcp: list[str], skill_dirs: list[Path], with_tier: bool, ho
             agent_kwargs = [f"{kv},{extra}" if kv.startswith("allowed_tools=") else kv for kv in agent_kwargs]
     # Trials export no live traces (M16): an agent under test could read or forge them, and every signal the kit uses comes from
     # Harbor's saved trajectory (integrity, quality, results) and the gateway's own usage and trace tables.
-    if a.suite:
-        source = ["-c", a.suite]
+    effective_suite = suite_override if suite_override is not None else a.suite
+    effective_task_path = task_path_override if task_path_override is not None else getattr(a, "task_path", None)
+    if effective_suite:
+        source = ["-c", effective_suite]
     elif a.dataset:
         source = ["-d", a.dataset, *[arg for name in a.include for arg in ("-i", name)]]
-    elif getattr(a, "task_path", None):
-        source = ["-p", a.task_path]
+    elif effective_task_path:
+        source = ["-p", effective_task_path]
     else:
         source = ["-t", a.task]
     harbor_agent = CAP_CODEX_AGENT_PATH if a.agent == "codex" else a.agent
@@ -787,12 +931,13 @@ def main() -> int:
             p.error("--task-path cannot be combined with --suite or --dataset")
         if not Path(a.task_path).is_dir():
             p.error(f"--task-path is not an existing directory: {a.task_path!r}")
+    loaded_profile: dict = {}
     if a.suite and (profile := Path(a.code_dir) / Path(a.suite).with_suffix(".profile.yaml")).is_file():
         # The gate reads the suite's profile after the run; check it now, before any trial costs anything.
         sys.path.insert(0, a.code_dir)
         from gate import load_profile
         try:
-            load_profile(profile)
+            loaded_profile = load_profile(profile)
         except ValueError as e:
             p.error(f"the suite's profile: {e}")
         print(f"profile {profile.name}: checked")
@@ -866,8 +1011,22 @@ def main() -> int:
                    *[d for arm in arms for d in (Path(a.volume) / arm.run_id, Path("/tmp/harbor-jobs") / arm.run_id)]]
         if taken := [str(d) for d in outputs if d.exists()]:
             raise RuntimeError(f"these run folders already exist, so the run id was used before: {taken}")
-    plans = [plan_arm(a, arm, *components[arm.name], with_tier, host, SANDBOX_TOKEN_COMMAND, len(arms)) for arm in arms]
+    canary_stage_dir, staged_suite, staged_task_path, canary_secrets = stage_canaries(
+        Path(a.code_dir),
+        suite=a.suite,
+        task_path=getattr(a, "task_path", None),
+        profile=loaded_profile,
+        agent=a.agent,
+    )
+    plans = [
+        plan_arm(
+            a, arm, *components[arm.name], with_tier, host, SANDBOX_TOKEN_COMMAND, len(arms),
+            suite_override=staged_suite, task_path_override=staged_task_path,
+        )
+        for arm in arms
+    ]
     secret_dir, secret_file = write_secret_file(trial_secret)
+    scrub_values = (token, trial_secret, *canary_secrets.values())
     try:
         env = build_harbor_env(host, a.trial_client_id, secret_file, a.code_dir)
         if multi:
@@ -876,9 +1035,11 @@ def main() -> int:
             print(f"arms: {', '.join(f'{plan.arm.name} as {plan.arm.run_id} (variant {plan.arm.variant or 'as shipped'})' for plan in plans)}; "
                   f"manifest {manifest}")
 
-        outcomes = run_arms(plans, lambda plan: run_arm(plan, a, env, (token, trial_secret), model_mismatches))
+        outcomes = run_arms(plans, lambda plan: run_arm(plan, a, env, scrub_values, model_mismatches))
     finally:
         shutil.rmtree(secret_dir, ignore_errors=True)
+        if canary_stage_dir is not None:
+            shutil.rmtree(canary_stage_dir, ignore_errors=True)
     failed = []
     for plan in plans:
         if (o := outcomes[plan.arm.name]).error:
@@ -891,11 +1052,16 @@ def main() -> int:
         from cap_harbor.results import append, trial_rows
         from pyspark.sql import SparkSession
 
+        canary_names = set(canary_secrets)
+        if loaded_profile:
+            from gate import canaries_of
+            canary_names |= canaries_of(loaded_profile, list(canary_names))
         spark = SparkSession.builder.getOrCreate()
         for plan in recordable:
             rows = trial_rows(Path(a.volume) / plan.arm.run_id, plan.arm.run_id, a.suite or a.dataset or a.task_path or a.task, a.kit_commit,
                               digest([Path(d) for d in plan.settings_dirs]), variant=plan.arm.variant or None,
-                              labels={"arm": plan.arm.name, "comparison": a.run_id} if multi else None)
+                              labels={"arm": plan.arm.name, "comparison": a.run_id} if multi else None,
+                              canaries=canary_names or None)
             # fresh: this run's first write, so any row already there for it came from somewhere else (a trial with table access).
             recorded = append(spark, a.results_table, rows, fresh=True)
             print(f"{plan.prefix}recorded {recorded} of {len(rows)} trials in {a.results_table}")

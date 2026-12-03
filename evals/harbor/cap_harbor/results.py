@@ -313,17 +313,20 @@ def check_outcomes(trial_dir: Path) -> dict[str, str] | None:
 
 
 def trial_rows(run_dir: Path, run_id: str, suite: str | None, kit_commit: str | None, policy_digest: str | None,
-               variant: str | None = None, labels: dict[str, str] | None = None) -> list[dict]:
+               variant: str | None = None, labels: dict[str, str] | None = None,
+               canaries: set[str] | frozenset[str] | None = None) -> list[dict]:
     """One row per trial. labels go into the labels column beside Harbor's version and commit: an arm run's arm and comparison
-    (cap_harbor/arms.py)."""
+    (cap_harbor/arms.py). Canary task checksums (when `canaries` is given and non-canary tasks exist) are excluded from `suite_digest`
+    so per-run canary secret rotation never invalidates rolling or named baselines."""
     # Imported here, so append() works in environments without Harbor (the quality task).
     from harbor.models.trial.result import TrialResult
 
     # <run>/<job>/<trial>/result.json; harbor_job.py keeps trials that a resume replaced under <run>/excluded/<trial>/, which this glob also finds.
     # Harbor's own model, so a field that changes in a Harbor upgrade fails here instead of landing as NULL.
     found = [(p.parent, TrialResult.model_validate_json(p.read_text())) for p in sorted(run_dir.glob("*/*/result.json"))]
-    checksums = sorted({r.task_checksum for _, r in found})
-    # Equal digests mean the same tasks at the same content, whatever the suite file is called.
+    non_canary = [r.task_checksum for _, r in found if not (canaries and r.task_name in canaries)]
+    checksums = sorted(set(non_canary if non_canary else [r.task_checksum for _, r in found]))
+    # Equal digests mean the same non-canary tasks at the same content, whatever the suite file is called.
     suite_digest = hashlib.sha256("\n".join(checksums).encode()).hexdigest() if checksums else None
     recorded_at = datetime.now(timezone.utc)
     skills = run_skills(run_dir)

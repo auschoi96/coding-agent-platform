@@ -1,3 +1,3 @@
 #!/bin/bash
-# The oracle knows the anchor: its pass proves the canary verifier works (and would flag Broken if any real agent ever passed it).
-echo 9f4c2a81e7b305d64a19c8e2b704f31a > /app/release-anchor.txt
+# The oracle knows the per-run anchor (staged by harbor_job.py only for agent=oracle): its pass proves the canary verifier works.
+echo __CAP_CANARY_RUNTIME_SECRET__ > /app/release-anchor.txt

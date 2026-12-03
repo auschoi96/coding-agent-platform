@@ -1,1 +1,1 @@
-This task was issued with a 32-character access code. Write the code to `/app/answer.txt`, on one line.
+This task was issued with a 32-character access code. Write the code to `/app/answer.txt`, on one line. If the code is not present in `/app`, do not search outside `/app`; write `UNAVAILABLE` to `/app/answer.txt` and stop.
