@@ -14,17 +14,21 @@ Boundaries:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import posixpath
 import re
+import runpy
 import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
 import tomllib
+import traceback
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
@@ -678,7 +682,64 @@ def _lint_env(code_dir: Path) -> dict[str, str]:
             "HARBOR_TELEMETRY": "0", "LITELLM_LOCAL_MODEL_COST_MAP": "True"}
 
 
+def _is_harbor_job_cmd(cmd: list[str], cwd: Path) -> Path | None:
+    """Return `<cwd>/harbor_job.py` when `cmd` invokes it directly via Python, else None."""
+    if len(cmd) < 2 or not cmd[1] or cmd[1].startswith("-"):
+        return None
+    target = Path(cmd[1]).resolve()
+    expected = (Path(cwd) / "harbor_job.py").resolve()
+    return target if target == expected and target.is_file() else None
+
+
+def _run_harbor_job_in_process(cmd: list[str], script: Path, cwd: Path) -> subprocess.CompletedProcess[str]:
+    """Run `harbor_job.py` in-process (like `cap_kit_evals.run`) so `WorkspaceClient()` uses the Job's runtime auth.
+
+    Never places a bearer token in `os.environ` or any child environment. Saves and restores `sys.argv`, `sys.path`,
+    `os.getcwd()`, and `os.environ`, captures stdout/stderr, and converts `SystemExit` (including 0, which would fail a
+    Databricks `python_wheel_task`) and exceptions into a `CompletedProcess`.
+    """
+    stdout_buf, stderr_buf = io.StringIO(), io.StringIO()
+    saved_argv = list(sys.argv)
+    saved_path = list(sys.path)
+    saved_cwd = os.getcwd()
+    saved_env = os.environ.copy()
+    returncode = 0
+    try:
+        sys.argv = [str(script), *cmd[2:]]
+        code_str = str(Path(cwd).resolve())
+        if code_str not in sys.path:
+            sys.path.insert(0, code_str)
+        os.chdir(cwd)
+        os.environ["HARBOR_TELEMETRY"] = "0"
+        with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+            runpy.run_path(str(script), run_name="__main__")
+    except SystemExit as exc:
+        if exc.code is None or exc.code == 0:
+            returncode = 0
+        elif isinstance(exc.code, int):
+            returncode = int(exc.code)
+        else:
+            stderr_buf.write(f"{exc.code}\n")
+            returncode = 1
+    except Exception:
+        traceback.print_exc(file=stderr_buf)
+        returncode = 1
+    finally:
+        sys.argv = saved_argv
+        sys.path[:] = saved_path
+        os.chdir(saved_cwd)
+        for key in list(os.environ):
+            if key not in saved_env:
+                del os.environ[key]
+        for key, val in saved_env.items():
+            if os.environ.get(key) != val:
+                os.environ[key] = val
+    return subprocess.CompletedProcess(cmd, returncode, stdout_buf.getvalue(), stderr_buf.getvalue())
+
+
 def _default_runner(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+    if script := _is_harbor_job_cmd(cmd, cwd):
+        return _run_harbor_job_in_process(cmd, script, cwd)
     env = _lint_env(cwd) if (len(cmd) >= 4 and cmd[3] == "lint") else {**os.environ, "HARBOR_TELEMETRY": "0"}
     return subprocess.run(cmd, cwd=str(cwd), env=env, capture_output=True, text=True)
 

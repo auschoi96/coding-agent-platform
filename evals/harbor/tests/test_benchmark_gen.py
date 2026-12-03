@@ -540,18 +540,57 @@ def test_fail_closed_on_gen_integrity_transient_failure_static_rejection_and_wea
 
 def test_benchmark_gen_wheel_dispatch_end_to_end_returns_none_and_prints_no_pii(tmp_path, monkeypatch, capsys):
     """Mirrors `cap_kit_evals.run()` (`sys.path = [script.parent]` + `runpy.run_path`) executing `main()` to completion."""
+    import os
+    import uuid
+    import databricks.sdk.credentials_provider as cp
+    from databricks.sdk.core import Config
+    from databricks.sdk.service.catalog import SecretsUcAPI
+    from databricks.sdk.service.iam import CurrentUserAPI
+
     vol = tmp_path / "benchmark_sessions"
     vol.mkdir()
     _make_example(vol, "ex-cli", label="good", prompt="SENSITIVE_USER_PROMPT_CASEY")
     sample_2pt = _build_valid_task_dir(tmp_path / "sample_cli", include_weak=False)
+    dev_settings = tmp_path / "dev_settings"
+    dev_settings.mkdir()
+    (dev_settings / "10-managed.json").write_text(json.dumps({"apiKeyHelper": "ug auth-token"}), encoding="utf-8")
+    empty_home = tmp_path / "empty_home"
+    empty_home.mkdir()
+    gen_id = f"gen-cli-{uuid.uuid4().hex[:8]}"
+
+    for key in list(os.environ):
+        if key.startswith("DATABRICKS_"):
+            monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("DATABRICKS_RUNTIME_VERSION", "client.4")
+    monkeypatch.setenv("HOME", str(empty_home))
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", "/dev/null")
+    fake_rt = types.ModuleType("databricks.sdk.runtime")
+    fake_rt.init_runtime_native_unified = lambda: (
+        "https://runtime-cli.invalid", "acct-cli", "ws-cli",
+        lambda: {"Authorization": "Bearer dapi_cli_runtime_token_123456"},
+    )
+    fake_rt.init_runtime_native_auth = None
+    fake_rt.init_runtime_repl_auth = None
+    fake_rt.init_runtime_legacy_auth = None
+    monkeypatch.setitem(sys.modules, "databricks.sdk.runtime", fake_rt)
+    monkeypatch.setattr(Config, "_resolve_host_metadata", lambda self: None)
+    monkeypatch.setattr(
+        cp.oauth_service_principal,
+        "_headers_provider",
+        lambda cfg: (lambda: {"Authorization": "Bearer fake_m2m"}) if (cfg.client_id and cfg.client_secret) else None,
+    )
+    monkeypatch.setattr(SecretsUcAPI, "get_secret", lambda self, full_name, include_value=False: types.SimpleNamespace(effective_value="sec"))
+    monkeypatch.setattr(CurrentUserAPI, "me", lambda self: types.SimpleNamespace(user_name="c"))
 
     def fake_subproc(cmd, **kwargs):
         if "lint" in cmd:
             return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
-        vol_arg = Path(_arg_value(cmd, "--volume"))
-        run_id = _arg_value(cmd, "--run-id")
-        trial_dir = vol_arg / run_id / "ts" / f"t__{run_id}"
-        if _arg_value(cmd, "--agent") == "claude-code":
+        local_out = Path(_arg_value(cmd, "-o"))
+        run_id = local_out.name
+        trial_dir = local_out / "ts" / f"t__{run_id}"
+        (local_out / "ts").mkdir(parents=True, exist_ok=True)
+        (local_out / "ts" / "config.json").write_text("{}", encoding="utf-8")
+        if _arg_value(cmd, "-a") == "claude-code":
             _write_clean_gen_trajectory(trial_dir, hack=False)
             _pack_task_into_artifacts_tar(sample_2pt, "cli-slug", trial_dir / "artifacts.tar.gz")
         else:
@@ -571,17 +610,21 @@ def test_benchmark_gen_wheel_dispatch_end_to_end_returns_none_and_prints_no_pii(
         sys, "argv",
         [
             str(script), "--code-dir", str(HARBOR_DIR), "--volume", str(vol),
-            "--primary-example-id", "ex-cli", "--gen-id", "gen-cli-1", "--task-slug", "cli-slug",
+            "--primary-example-id", "ex-cli", "--gen-id", gen_id, "--task-slug", "cli-slug",
             "--model", "anthropic/cat.cap_gateway.coding_default",
-            "--trial-secret", "s", "--trial-client-id", "c", "--developer-settings", "/dev/null",
+            "--trial-secret", "s", "--trial-client-id", "c", "--developer-settings", str(dev_settings),
         ],
     )
 
-    runpy.run_path(str(script), run_name="__main__")
+    try:
+        runpy.run_path(str(script), run_name="__main__")
+    finally:
+        for suffix in ("gen", "good", "nop"):
+            shutil.rmtree(Path("/tmp/harbor-jobs") / f"{gen_id}-{suffix}", ignore_errors=True)
     out = capsys.readouterr().out
-    assert "gen_id=gen-cli-1 task_slug=cli-slug status=passed proof_passed=True" in out
+    assert f"gen_id={gen_id} task_slug=cli-slug status=passed proof_passed=True" in out
     assert "SENSITIVE_USER_PROMPT_CASEY" not in out and "Private note" not in out
-    assert (vol / "ex-cli" / "generated" / "gen-cli-1" / "report.json").is_file()
+    assert (vol / "ex-cli" / "generated" / gen_id / "report.json").is_file()
 
 
 def test_cap_benchmark_generate_job_contract_and_cli_arg_parity():
@@ -1199,3 +1242,220 @@ def test_benchmark_gen_job_run_passes_its_imports_before_its_first_check(tmp_pat
     assert proc.returncode != 0
     assert "No module named" not in proc.stderr, proc.stderr[-1500:]
     assert "example 'ex-missing' is missing trajectory.json or metadata.json" in proc.stderr
+
+
+def test_default_runner_job_runtime_auth_seam_all_phases_and_no_secret_leak(tmp_path, monkeypatch):
+    """Job-path seam test (O-3): run the REAL `_default_runner` under Databricks Serverless conditions
+    (`DATABRICKS_RUNTIME_VERSION` set, no IPython kernel, no `DATABRICKS_*` auth vars).
+
+    Mirrors how Databricks Serverless provides runtime auth ONLY in-process: `sys.modules['databricks.sdk.runtime']`
+    is present in the Job's Python process and absent in any child subprocess. Stubs ONLY downstream network calls
+    (never `WorkspaceClient()` itself and never `_default_runner`), proving:
+      - Fails on subprocess `harbor_job.py` (`ValueError: default auth: runtime: ...`).
+      - Passes on in-process `harbor_job.py` across ALL 4 phases (gen, good/oracle, nop, weak/oracle).
+      - No bearer token or trial secret enters `argv`, `os.environ`, Harbor/lint env, `report.json`, or volume copies.
+    """
+    import os
+    import stat
+    import uuid
+    import databricks.sdk.credentials_provider as cp
+    from databricks.sdk.core import Config
+    from databricks.sdk.service.catalog import SecretsUcAPI
+    from databricks.sdk.service.iam import CurrentUserAPI
+
+    runtime_bearer = "dapi_seam_runtime_bearer_0123456789abcdef"
+    trial_secret_val = "cap_seam_trial_oauth_secret_9876543210"
+    trial_secret_name = "cat.cap_secrets.cap_trial_oauth"
+    trial_client_id = "sp-trial-seam"
+    gen_id = f"gen-o3-{uuid.uuid4().hex[:8]}"
+
+    vol = tmp_path / "benchmark_sessions"
+    vol.mkdir()
+    _make_example(vol, "ex-seam", label="good", prompt="Fix parser bug")
+    sample_3pt = _build_valid_task_dir(tmp_path / "sample_3pt", include_weak=True)
+    dev_settings = tmp_path / "dev_settings"
+    dev_settings.mkdir()
+    (dev_settings / "10-managed.json").write_text(json.dumps({"apiKeyHelper": "ug auth-token"}), encoding="utf-8")
+    empty_home = tmp_path / "empty_home"
+    empty_home.mkdir()
+
+    # Exact Job environment: DATABRICKS_RUNTIME_VERSION set, NO IPython kernel, NO DATABRICKS_* auth vars.
+    for key in list(os.environ):
+        if key.startswith("DATABRICKS_"):
+            monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("DATABRICKS_RUNTIME_VERSION", "client.4")
+    monkeypatch.setenv("HOME", str(empty_home))
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", "/dev/null")
+    monkeypatch.delitem(sys.modules, "IPython", raising=False)
+
+    # In-process Databricks runtime credential provider (absent in child subprocesses, mirroring Serverless IPython context).
+    fake_rt = types.ModuleType("databricks.sdk.runtime")
+    fake_rt.init_runtime_native_unified = lambda: (
+        "https://runtime-seam.invalid", "acct-seam", "ws-seam",
+        lambda: {"Authorization": f"Bearer {runtime_bearer}"},
+    )
+    fake_rt.init_runtime_native_auth = None
+    fake_rt.init_runtime_repl_auth = None
+    fake_rt.init_runtime_legacy_auth = None
+    monkeypatch.setitem(sys.modules, "databricks.sdk.runtime", fake_rt)
+
+    # Stub ONLY network/HTTP calls (prevents 90s DNS/OIDC hang on runtime-seam.invalid; WorkspaceClient() runs for real).
+    secret_lookups: list[tuple[str, str, str]] = []
+
+    def fake_get_secret(self, full_name: str, include_value: bool = False):
+        cfg = self._api._cfg
+        secret_lookups.append((full_name, cfg.auth_type, cfg.host))
+        assert include_value is True
+        return types.SimpleNamespace(effective_value=trial_secret_val)
+
+    monkeypatch.setattr(Config, "_resolve_host_metadata", lambda self: None)
+    monkeypatch.setattr(
+        cp.oauth_service_principal,
+        "_headers_provider",
+        lambda cfg: (lambda: {"Authorization": "Bearer fake_m2m"}) if (cfg.client_id and cfg.client_secret) else None,
+    )
+    monkeypatch.setattr(SecretsUcAPI, "get_secret", fake_get_secret)
+    monkeypatch.setattr(CurrentUserAPI, "me", lambda self: types.SimpleNamespace(user_name=trial_client_id))
+
+    orig_subprocess_run = subprocess.run
+    harbor_calls: list[tuple[list[str], dict[str, str]]] = []
+    lint_calls: list[tuple[list[str], dict[str, str]]] = []
+
+    def intercept_harbor_cli(cmd, *args, **kwargs):
+        # Intercept ONLY Harbor CLI invocations (`python -c "from harbor.cli.main import app; app()" ...`).
+        # Delegate everything else (including any `harbor_job.py` subprocess on pre-fix heads!) to real subprocess.run.
+        if isinstance(cmd, list) and len(cmd) >= 4 and cmd[1] == "-c" and "harbor.cli.main" in cmd[2]:
+            env = dict(kwargs.get("env") or {})
+            if cmd[3] == "lint":
+                lint_calls.append((list(cmd), env))
+                return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
+            if cmd[3] == "run":
+                harbor_calls.append((list(cmd), env))
+                # Verify secret hygiene on Harbor's subprocess env & argv.
+                assert runtime_bearer not in " ".join(cmd) and trial_secret_val not in " ".join(cmd)
+                assert runtime_bearer not in "\n".join(env.values())
+                assert trial_secret_val not in "\n".join(env.values())
+                assert "DATABRICKS_TOKEN" not in env and "DATABRICKS_RUNTIME_VERSION" not in env
+                secret_file = Path(env["CAP_TRIAL_CLIENT_SECRET_FILE"])
+                assert secret_file.is_file()
+                assert stat.S_IMODE(secret_file.stat().st_mode) == 0o600
+                assert secret_file.read_text(encoding="utf-8") == trial_secret_val
+
+                local_out = Path(_arg_value(cmd, "-o"))
+                run_id = local_out.name
+                agent = _arg_value(cmd, "-a")
+                trial_dir = local_out / "job-ts" / f"t__{run_id}"
+                (local_out / "job-ts").mkdir(parents=True, exist_ok=True)
+                (local_out / "job-ts" / "config.json").write_text("{}", encoding="utf-8")
+                # Plant both secrets in a trial output file to prove harbor_job.scrub() removes them before copy_out.
+                trial_dir.mkdir(parents=True, exist_ok=True)
+                (trial_dir / "debug.log").write_text(f"tok={runtime_bearer} sec={trial_secret_val}\n", encoding="utf-8")
+                if agent == "claude-code":
+                    _write_clean_gen_trajectory(trial_dir, hack=False)
+                    _pack_task_into_artifacts_tar(sample_3pt, "seam-slug", trial_dir / "artifacts.tar.gz")
+                else:
+                    reward = 1.0 if run_id.endswith("-good") else 0.0
+                    (trial_dir / "verifier").mkdir(parents=True, exist_ok=True)
+                    (trial_dir / "verifier" / "reward.json").write_text(
+                        json.dumps({"reward": reward, "integrity": 1.0}), encoding="utf-8",
+                    )
+                return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
+        return orig_subprocess_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", intercept_harbor_cli)
+
+    env_before = os.environ.copy()
+    argv_before = list(sys.argv)
+    path_before = list(sys.path)
+    cwd_before = os.getcwd()
+
+    try:
+        report = bg.generate_and_prove(
+            volume_root=vol, code_dir=HARBOR_DIR, primary_example_id="ex-seam", example_ids=["ex-seam"],
+            gen_id=gen_id, task_slug="seam-slug", model="anthropic/cat.cap_gateway.coding_default",
+            trial_secret=trial_secret_name, trial_client_id=trial_client_id,
+            developer_settings=str(dev_settings),
+        )
+    finally:
+        for suffix in ("gen", "good", "nop", "weak"):
+            shutil.rmtree(Path("/tmp/harbor-jobs") / f"{gen_id}-{suffix}", ignore_errors=True)
+
+    assert report["status"] == "passed", f"expected passed, got {report['status']}; error_tail={report['error_tail']}"
+    assert report["proof"]["passed"] is True
+    # All 4 phases (gen claude-code, proof good/oracle, nop, weak/oracle) reached real WorkspaceClient() with runtime auth.
+    assert len(secret_lookups) == 4
+    assert all(
+        (name, auth, host) == (trial_secret_name, "runtime", "https://runtime-seam.invalid")
+        for name, auth, host in secret_lookups
+    )
+    assert len(harbor_calls) == 4
+    assert len(lint_calls) == 1
+    lint_env = lint_calls[0][1]
+    assert not any(k.startswith("DATABRICKS_") for k in lint_env)
+    assert "CAP_TRIAL_CLIENT_SECRET_FILE" not in lint_env
+    assert runtime_bearer not in "\n".join(lint_env.values()) and trial_secret_val not in "\n".join(lint_env.values())
+
+    # Process state fully restored (no leaked tokens or mutated argv/path/cwd/env).
+    assert os.environ == env_before
+    assert sys.argv == argv_before
+    assert sys.path == path_before
+    assert os.getcwd() == cwd_before
+
+    # Neither runtime bearer nor trial secret appears anywhere in report.json or volume-copied run files.
+    gen_dir = vol / "ex-seam" / "generated" / gen_id
+    report_text = (gen_dir / "report.json").read_text(encoding="utf-8")
+    assert runtime_bearer not in report_text and trial_secret_val not in report_text
+    for f in (gen_dir / "runs").rglob("*"):
+        if f.is_file():
+            raw = f.read_bytes()
+            assert runtime_bearer.encode() not in raw, f"runtime bearer leaked in {f}"
+            assert trial_secret_val.encode() not in raw, f"trial secret leaked in {f}"
+
+
+def test_default_runner_in_process_restores_state_and_handles_system_exit(tmp_path):
+    """Verify Option B in-process runner restores argv/path/cwd/env, catches SystemExit(0)/non-zero/exceptions, and redacts secrets."""
+    import os
+
+    script = tmp_path / "harbor_job.py"
+    script.write_text(
+        "import os, sys\n"
+        "mode = sys.argv[1]\n"
+        "os.environ['O3_LEAKED_ENV'] = 'should_not_persist'\n"
+        "sys.path.insert(0, '/nonexistent/o3_leaked_path')\n"
+        "os.chdir('/')\n"
+        "if mode == 'exit0':\n"
+        "    print('ok-exit0')\n"
+        "    sys.exit(0)\n"
+        "elif mode == 'exit2':\n"
+        "    print('bad-flag', file=sys.stderr)\n"
+        "    sys.exit(2)\n"
+        "elif mode == 'exitstr':\n"
+        "    sys.exit('string-exit-reason')\n"
+        "elif mode == 'raise':\n"
+        "    raise RuntimeError('failed with Authorization: Bearer dapi_super_secret_token_xyz123456')\n",
+        encoding="utf-8",
+    )
+
+    env_before = os.environ.copy()
+    argv_before = list(sys.argv)
+    path_before = list(sys.path)
+    cwd_before = os.getcwd()
+
+    for mode, expected_rc in (("exit0", 0), ("exit2", 2), ("exitstr", 1), ("raise", 1)):
+        res = bg._default_runner([sys.executable, str(script), mode], tmp_path)
+        assert res.returncode == expected_rc, f"mode={mode}: {res}"
+        assert "O3_LEAKED_ENV" not in os.environ
+        assert os.environ == env_before
+        assert sys.argv == argv_before
+        assert sys.path == path_before
+        assert os.getcwd() == cwd_before
+        if mode == "exit0":
+            assert "ok-exit0" in res.stdout
+        elif mode == "exit2":
+            assert "bad-flag" in res.stderr
+        elif mode == "exitstr":
+            assert "string-exit-reason" in res.stderr
+        elif mode == "raise":
+            tail = bg._redact_tail(res.stdout, res.stderr, HARBOR_DIR)
+            assert any("RuntimeError:" in line for line in tail)
+            assert all("dapi_super_secret_token_xyz123456" not in line for line in tail)
