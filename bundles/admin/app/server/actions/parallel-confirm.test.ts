@@ -47,6 +47,7 @@ function world(opts: { priced: boolean }) {
     if (/is_account_group_member/i.test(statement)) return [['true']];
     if (/read_files\(/i.test(statement)) {
       if (statement.includes('prices.yaml') && opts.priced) return [[PRICES]];
+      if (statement.includes('kill-switch.json')) return [[JSON.stringify({ killed_model_services: [] })]];
       throw Object.assign(new Error('PATH_NOT_FOUND'), { errorCode: 'PATH_NOT_FOUND' });
     }
     if (/^INSERT/i.test(statement.trim())) {

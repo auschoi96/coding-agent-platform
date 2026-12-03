@@ -107,6 +107,7 @@ interface HarnessOptions {
   isAccountGroupMemberRaw?: unknown;
   isAccountGroupMemberError?: Error;
   killSwitchJson?: string | null;
+  killSwitchError?: Error;
   confirmStore?: ActionConfirmStore;
   now?: () => number;
   repoRoot?: string | null;
@@ -224,6 +225,7 @@ function startHarness(opts: HarnessOptions = {}) {
         return Promise.resolve([[opts.codingAgentConfigJson]]);
       }
       if (statement.includes('kill-switch.json')) {
+        if (opts.killSwitchError) return Promise.reject(opts.killSwitchError);
         if (opts.killSwitchJson === null) {
           return Promise.reject(Object.assign(new Error('PATH_NOT_FOUND'), { errorCode: 'PATH_NOT_FOUND' }));
         }
@@ -787,6 +789,9 @@ describe('App Actions Broker (launch_eval_run)', () => {
       oboRunSql: (sql) => {
         if (/current_user/i.test(sql)) return Promise.resolve([[currentUser]]);
         if (/is_account_group_member/i.test(sql)) return Promise.resolve([['true']]);
+        if (/read_files\(/i.test(sql) && sql.includes('kill-switch.json')) {
+          return Promise.resolve([[JSON.stringify({ killed_model_services: [] })]]);
+        }
         if (/FROM/i.test(sql)) return Promise.resolve([['0']]);
         return Promise.resolve([]);
       },
@@ -1100,6 +1105,9 @@ describe('App Actions Broker (launch_eval_run)', () => {
       oboRunSql: (sql) => {
         if (/current_user/i.test(sql)) return Promise.resolve([['approver@example.com']]);
         if (/is_account_group_member/i.test(sql)) return Promise.resolve([[isMember]]);
+        if (/read_files\(/i.test(sql) && sql.includes('kill-switch.json')) {
+          return Promise.resolve([[JSON.stringify({ killed_model_services: [] })]]);
+        }
         if (/FROM/i.test(sql)) return Promise.resolve([['0']]);
         return Promise.resolve([]);
       },
@@ -1142,6 +1150,9 @@ describe('App Actions Broker (launch_eval_run)', () => {
       oboRunSql: (sql) => {
         if (/current_user/i.test(sql)) return Promise.resolve([['approver@example.com']]);
         if (/is_account_group_member/i.test(sql)) return Promise.resolve([['true']]);
+        if (/read_files\(/i.test(sql) && sql.includes('kill-switch.json')) {
+          return Promise.resolve([[JSON.stringify({ killed_model_services: [] })]]);
+        }
         if (/FROM/i.test(sql)) return Promise.resolve([['0']]);
         return Promise.resolve([]);
       },
@@ -1712,5 +1723,57 @@ describe('App Actions Broker (launch_eval_run)', () => {
     expect(missingKsRes.status).toBe(409);
     expect(String(missingKsRes.body.error)).toContain('kill-switch.json could not be read');
     expect(missingKsHarness.calls.spApi.filter((c) => c.path.includes('run-now'))).toHaveLength(0);
+
+    // 8. 19:26Z: effective default model (coding_default) killed -> refused (400) even with no model or skills-only candidate
+    const killedDefaultNoModel = startHarness({
+      killSwitchJson: JSON.stringify({ killed_model_services: ['coding_default'] }),
+    });
+    const killedDefaultNoModelRes = await killedDefaultNoModel.request(
+      'POST',
+      '/api/cc/actions/prepare',
+      validLaunchBody()
+    );
+    expect(killedDefaultNoModelRes.status).toBe(400);
+    expect(String(killedDefaultNoModelRes.body.error)).toBe(
+      "test_cat.cap_gateway.coding_default is switched off by the kill switch, so eval trials can't call it. Restore it first (a change set that removes it from the kill switch, then apply), then measure it."
+    );
+    expect(killedDefaultNoModel.calls.spApi.filter((c) => c.path.includes('run-now'))).toHaveLength(0);
+
+    const killedDefaultSkillsOnly = startHarness({
+      killSwitchJson: JSON.stringify({ killed_model_services: ['coding_default'] }),
+    });
+    const killedDefaultSkillsOnlyRes = await killedDefaultSkillsOnly.request(
+      'POST',
+      '/api/cc/actions/prepare',
+      validLaunchBody({ arms: [{ name: 'cand-skill', skills: 'skills/release-notes/v2' }] })
+    );
+    expect(killedDefaultSkillsOnlyRes.status).toBe(400);
+    expect(String(killedDefaultSkillsOnlyRes.body.error)).toContain(
+      'coding_default is switched off by the kill switch'
+    );
+    expect(killedDefaultSkillsOnly.calls.spApi.filter((c) => c.path.includes('run-now'))).toHaveLength(0);
+
+    // 9. 19:26Z: fail-closed on invalid JSON (409), bad shapes (409), and PERMISSION_DENIED (403) reading kill-switch.json
+    const invalidJsonKs = startHarness({ killSwitchJson: '{not valid json' });
+    const invalidJsonKsRes = await invalidJsonKs.request('POST', '/api/cc/actions/prepare', validLaunchBody());
+    expect(invalidJsonKsRes.status).toBe(409);
+    expect(String(invalidJsonKsRes.body.error)).toContain('kill-switch.json is invalid JSON');
+    expect(invalidJsonKs.calls.spApi.filter((c) => c.path.includes('run-now'))).toHaveLength(0);
+
+    for (const badShape of [JSON.stringify({ killed: [] }), JSON.stringify({ killed_model_services: 'x' })]) {
+      const badShapeKs = startHarness({ killSwitchJson: badShape });
+      const badShapeRes = await badShapeKs.request('POST', '/api/cc/actions/prepare', validLaunchBody());
+      expect(badShapeRes.status).toBe(409);
+      expect(String(badShapeRes.body.error)).toContain('missing a valid killed_model_services array');
+      expect(badShapeKs.calls.spApi.filter((c) => c.path.includes('run-now'))).toHaveLength(0);
+    }
+
+    const deniedKs = startHarness({
+      killSwitchError: Object.assign(new Error('PERMISSION_DENIED'), { errorCode: 'PERMISSION_DENIED' }),
+    });
+    const deniedKsRes = await deniedKs.request('POST', '/api/cc/actions/prepare', validLaunchBody());
+    expect(deniedKsRes.status).toBe(403);
+    expect(String(deniedKsRes.body.error)).toContain('Permission denied reading applied kill-switch.json');
+    expect(deniedKs.calls.spApi.filter((c) => c.path.includes('run-now'))).toHaveLength(0);
   });
 });

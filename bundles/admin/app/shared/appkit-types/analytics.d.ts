@@ -326,6 +326,8 @@ declare module "@databricks/appkit-ui/react" {
           /** @sqlType STRING */
           card_arm: string;
           /** @sqlType STRING */
+          card_cross_time_caveat: string;
+          /** @sqlType STRING */
           measurement_group: string;
           /** @sqlType STRING */
           suite_role: string;

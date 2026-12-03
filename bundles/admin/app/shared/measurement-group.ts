@@ -34,6 +34,7 @@ export interface MeasurementGroupChildRow {
   suite_role: string | null | undefined;
   measurement_group?: string | null;
   launch_mode?: string | null;
+  card_cross_time_caveat?: string | null;
   pre_registered_claim?: string | null;
   planned_power?: string | number | null;
   guard_catch_15pt?: string | number | null;
@@ -140,7 +141,6 @@ export const HAND_PICKED_VALUE_SUITE_TEXT = 'a hand-picked value suite (not a ra
 export const UNFORMATTED_GATE_REASON_HEADING = 'Gate reason (unformatted)';
 
 const VALID_BROKEN_KINDS = new Set<string>(['canary', 'hack', 'crash', 'stable_task']);
-const NO_COSTS_MORE = 'no rise in input tokens per trial';
 const COSTS_MORE_PREFIX_RE = /^costs more:\s*/i;
 
 export function normalizeSuiteRole(raw: string | null | undefined): MeasurementSuiteRole | null {
@@ -192,9 +192,7 @@ export function parseCardCostsMore(cardCostsMore: string | null | undefined): {
 } {
   if (!cardCostsMore) return { costsMoreReason: null, neutralTokenNote: null };
   const raw = cardCostsMore.trim();
-  if (!raw) return { costsMoreReason: null, neutralTokenNote: null };
-  const lowerWhole = raw.toLowerCase();
-  if (lowerWhole === NO_COSTS_MORE || lowerWhole === 'false') {
+  if (!raw || raw.toLowerCase() === 'false') {
     return { costsMoreReason: null, neutralTokenNote: null };
   }
   const parts = raw
@@ -204,8 +202,7 @@ export function parseCardCostsMore(cardCostsMore: string | null | undefined): {
   const flagged: string[] = [];
   const neutral: string[] = [];
   for (const part of parts) {
-    const lower = part.toLowerCase();
-    if (lower === NO_COSTS_MORE || lower === 'false') continue;
+    if (part.toLowerCase() === 'false') continue;
     if (COSTS_MORE_PREFIX_RE.test(part)) {
       const stripped = part.replace(COSTS_MORE_PREFIX_RE, '').trim();
       if (stripped) flagged.push(stripped);
@@ -441,7 +438,23 @@ function parseExpectedRoles(rows: readonly MeasurementGroupChildRow[]): Measurem
 }
 
 /**
- * Pure pre-registered combination rule for a multi-suite measurement group (`design-E8.md` v2/v3 §2–3 + 19:14Z).
+ * Owner 19:33Z rule 3: show the cross-time caveat strictly when `card.cross_time_caveat`
+ * is present (non-empty and not `'false'`), OR when the row has no `card.launch_mode`
+ * (fail closed). Never derive it any other way.
+ */
+export function rowHasCrossTimeCaveat(row: {
+  card_cross_time_caveat?: string | null;
+  launch_mode?: string | null;
+}): boolean {
+  const caveatRaw = row.card_cross_time_caveat?.trim().toLowerCase() ?? '';
+  if (caveatRaw && caveatRaw !== 'false') return true;
+  const modeRaw = row.launch_mode?.trim() ?? '';
+  if (!modeRaw) return true;
+  return false;
+}
+
+/**
+ * Pure pre-registered combination rule for a multi-suite measurement group (`design-E8.md` v3.1 §2–3 + 19:14Z/19:33Z).
  */
 export function combineGroupVerdicts(input: {
   groupId: string;
@@ -456,14 +469,14 @@ export function combineGroupVerdicts(input: {
     .toLowerCase();
   const claim: PreRegisteredClaim = firstClaim === 'safe' ? 'safe' : 'better';
 
-  // D7: missing or unknown launch_mode fails closed to cross-time (only explicit 'measure_first' is same-window).
   const firstMode = rows
     .find((r) => r.launch_mode)
     ?.launch_mode?.trim()
     .toLowerCase();
   const launchMode: MeasurementLaunchMode =
     firstMode === 'measure_first' ? 'measure_first' : firstMode === 'on_change' ? 'on_change' : 'unknown';
-  const showCrossTimeCaveat = launchMode !== 'measure_first';
+  // 19:33Z rule 3: cross-time caveat shows strictly when card.cross_time_caveat is present OR launch_mode is missing.
+  const showCrossTimeCaveat = rows.length === 0 || rows.some((r) => rowHasCrossTimeCaveat(r));
 
   const expected =
     input.expectedRoles && input.expectedRoles.length > 0

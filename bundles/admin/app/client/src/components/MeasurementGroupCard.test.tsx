@@ -80,6 +80,7 @@ describe('MeasurementGroupCard (E8 v2/v3 §3 UI contract + 19:14Z D1–D8)', () 
           run_id: 'job-val-1',
           suite_role: 'value',
           launch_mode: 'on_change',
+          card_cross_time_caveat: 'true',
           card_costs_more: "Input tokens per trial: +17.0% (95% CI [lo, hi]); a rise past +10% isn't confirmed.",
         }),
         makeChild({

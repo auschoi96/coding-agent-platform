@@ -141,8 +141,6 @@ export function verdictTone(verdict: string | null | undefined): Tone {
 export const VERDICT_LEGEND =
   'Green: Safe (within margin) or Better. Amber: Inconclusive (interval wider than margin) or No breakage (no margin set), plus Costs more when token volume spikes. Red: Worse, Broken, or Incomplete. Grey: No baseline yet.';
 
-const NO_COSTS_MORE = 'no rise in input tokens per trial';
-
 export interface GateVerdictInput {
   verdict: string | null | undefined;
   card_verdict?: string | null;
@@ -163,10 +161,9 @@ export interface GateVerdictDisplay {
 const COSTS_MORE_PREFIX_RE = /^costs more:\s*/i;
 
 /**
- * Splits `card.costs_more` into confirmed Costs more reasons vs neutral token notes (D8):
+ * Splits `card.costs_more` into confirmed Costs more reasons vs neutral token notes (D8 / v3 §1b):
  * ONLY parts prefixed with `costs more:` count as a Costs more reason.
- * Every other non-empty token note (excluding `'no rise in input tokens per trial'` / `'false'`)
- * is returned as a neutral `tokenNote`.
+ * Every other non-empty token note (excluding boolean `'false'`) is returned as a neutral `tokenNote`.
  */
 export function splitCostsMoreNotes(cardCostsMore: string | null | undefined): {
   costsMore: string | null;
@@ -174,15 +171,10 @@ export function splitCostsMoreNotes(cardCostsMore: string | null | undefined): {
 } {
   if (!cardCostsMore) return { costsMore: null, tokenNote: null };
   const raw = cardCostsMore.trim();
-  if (!raw) return { costsMore: null, tokenNote: null };
-  const lowerWhole = raw.toLowerCase();
-  if (lowerWhole === NO_COSTS_MORE || lowerWhole === 'false') {
+  if (!raw || raw.toLowerCase() === 'false') {
     return { costsMore: null, tokenNote: null };
   }
 
-  // Split on `; ` only when a `costs more:` part appears; otherwise keep the full note intact
-  // so neutral messages containing internal semicolons (e.g. "...; a rise past +10% isn't confirmed.")
-  // stay unbroken.
   const parts = raw
     .split(/;\s+/)
     .map((p) => p.trim())
@@ -190,8 +182,7 @@ export function splitCostsMoreNotes(cardCostsMore: string | null | undefined): {
   const flagged: string[] = [];
   const neutral: string[] = [];
   for (const part of parts) {
-    const lower = part.toLowerCase();
-    if (lower === NO_COSTS_MORE || lower === 'false') continue;
+    if (part.toLowerCase() === 'false') continue;
     if (COSTS_MORE_PREFIX_RE.test(part)) {
       const stripped = part.replace(COSTS_MORE_PREFIX_RE, '').trim();
       if (stripped) flagged.push(stripped);

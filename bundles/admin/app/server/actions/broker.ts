@@ -990,6 +990,7 @@ async function verifyHarnessModelsOfferedObo(opts: {
   jobKey: EvalJobKey;
   currentModel?: string;
   candidateModels: readonly string[];
+  hasSkillsOnlyCandidateArm?: boolean;
 }): Promise<{ trialOnlyModelNotes: string[] }> {
   const { env, oboRunSql, spApiCall, jobKey, currentModel, candidateModels } = opts;
   const parseRef = (raw: string) => {
@@ -1002,12 +1003,18 @@ async function verifyHarnessModelsOfferedObo(opts: {
 
   const currentCheck = currentModel ? parseRef(currentModel) : null;
   const candidateChecks = candidateModels.map(parseRef);
-  const allChecks = currentCheck ? [currentCheck, ...candidateChecks] : candidateChecks;
-  if (allChecks.length === 0) {
-    return { trialOnlyModelNotes: [] };
-  }
+  // 19:26Z: ALWAYS check the effective model of every arm against kill-switch.json.
+  // When params.model is omitted, the job uses DEFAULT_GATEWAY_SERVICE[jobKey], which model-less
+  // (e.g., skills-only) candidate arms inherit.
+  const defaultShort = DEFAULT_GATEWAY_SERVICE[jobKey];
+  const effectiveCurrent = currentCheck ?? {
+    raw: defaultShort,
+    fqn: `${env.catalog}.cap_gateway.${defaultShort}`,
+    short: defaultShort,
+  };
+  const effectiveChecks = [effectiveCurrent, ...candidateChecks];
+  const firstFqn = effectiveChecks[0].fqn;
 
-  const firstFqn = allChecks[0].fqn;
   if (!PLAIN_CATALOG_RE.test(env.catalog) || !SAFE_TARGET_RE.test(env.target)) {
     throw new ActionRefused(
       `Cannot verify model ${firstFqn}: invalid catalog or target`,
@@ -1026,7 +1033,7 @@ async function verifyHarnessModelsOfferedObo(opts: {
     );
   }
 
-  // 1. Kill-switch check (fail-closed for BOTH current and candidate arms):
+  // 1. Kill-switch check (ALWAYS runs on the effective model of every arm, fail-closed):
   //    The installer always writes config/<env>/kill-switch.json (ops/bootstrap.py:191,1057;
   //    ops/cap_kit_ops/deploy.py:179; ops/cap_kit_ops/changes.py:40) and Terraform drops cap-trial's
   //    EXECUTE grant on every service in killed_model_services (infra/terraform/workspace/main.tf:14-15,365-367).
@@ -1078,7 +1085,7 @@ async function verifyHarnessModelsOfferedObo(opts: {
   }
 
   const killedSet = new Set(killedServices.map((ref) => (ref.includes('/') ? ref.slice(ref.indexOf('/') + 1) : ref)));
-  for (const check of allChecks) {
+  for (const check of effectiveChecks) {
     if (killedSet.has(check.short) || killedSet.has(check.fqn)) {
       throw new ActionRefused(
         `${check.fqn} is switched off by the kill switch, so eval trials can't call it. Restore it first (a change set that removes it from the kill switch, then apply), then measure it.`,
@@ -1086,6 +1093,11 @@ async function verifyHarnessModelsOfferedObo(opts: {
         `Restore ${check.short} (a change set that removes it from the kill switch, then apply), then measure it.`
       );
     }
+  }
+
+  // When neither currentModel nor any candidate arm explicitly names a model, skip the offered-list check.
+  if (!currentCheck && candidateChecks.length === 0) {
+    return { trialOnlyModelNotes: [] };
   }
 
   // 2. Applied coding-agent-config.json check (fail-closed 409 if unreadable for BOTH current and candidate arms):
@@ -1537,18 +1549,16 @@ export function createActionBroker(deps: ActionBrokerDeps) {
     const candidateModels = params.arms
       .map((a) => a.model)
       .filter((m): m is string => typeof m === 'string' && m.length > 0);
-    let trialOnlyModelNotes: string[] = [];
-    if (params.model || candidateModels.length > 0) {
-      const offerCheck = await verifyHarnessModelsOfferedObo({
-        env,
-        oboRunSql,
-        spApiCall,
-        jobKey: params.job_key,
-        currentModel: params.model,
-        candidateModels,
-      });
-      trialOnlyModelNotes = offerCheck.trialOnlyModelNotes;
-    }
+    // Always run kill-switch check on effective models of every arm (including default when model is omitted).
+    const offerCheck = await verifyHarnessModelsOfferedObo({
+      env,
+      oboRunSql,
+      spApiCall,
+      jobKey: params.job_key,
+      currentModel: params.model,
+      candidateModels,
+    });
+    const trialOnlyModelNotes = offerCheck.trialOnlyModelNotes;
 
     const { estimatedCostUsd, costBasisNote, unshippedSuite } = await estimateEvalCostServerSide({
       env,

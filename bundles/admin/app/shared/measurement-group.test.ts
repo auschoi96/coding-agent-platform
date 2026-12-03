@@ -10,6 +10,7 @@ import {
   formatTieNotice,
   isIntegrityBroken,
   parseCardCostsMore,
+  rowHasCrossTimeCaveat,
   type MeasurementGroupChildRow,
 } from './measurement-group';
 
@@ -398,7 +399,7 @@ describe('measurement-group (E8 v2/v3 pre-registered combination rule & 19:14Z D
     });
     expect(parseCardCostsMore('no rise in input tokens per trial')).toEqual({
       costsMoreReason: null,
-      neutralTokenNote: null,
+      neutralTokenNote: 'no rise in input tokens per trial',
     });
 
     // Formatting invariants: points (never %), diagnostic never "improved", guard clear never "Safe", >10% invalid warning
@@ -428,5 +429,17 @@ describe('measurement-group (E8 v2/v3 pre-registered combination rule & 19:14Z D
     expect(groups).toHaveLength(1);
     expect(groups[0].groupId).toBe('grp-A');
     expect(groups[0].children).toHaveLength(2);
+  });
+
+  it('19:33Z rule 3: shows cross-time caveat strictly when card.cross_time_caveat is present OR launch_mode is missing', () => {
+    expect(rowHasCrossTimeCaveat({ card_cross_time_caveat: 'true', launch_mode: 'on_change' })).toBe(true);
+    expect(rowHasCrossTimeCaveat({ card_cross_time_caveat: 'true', launch_mode: 'measure_first' })).toBe(true);
+    expect(rowHasCrossTimeCaveat({ card_cross_time_caveat: null, launch_mode: null })).toBe(true);
+    expect(rowHasCrossTimeCaveat({ card_cross_time_caveat: null, launch_mode: '   ' })).toBe(true);
+    expect(rowHasCrossTimeCaveat({ card_cross_time_caveat: null, launch_mode: 'measure_first' })).toBe(false);
+    // Not derived from launch_mode when card.cross_time_caveat is absent
+    expect(rowHasCrossTimeCaveat({ card_cross_time_caveat: null, launch_mode: 'on_change' })).toBe(false);
+    expect(rowHasCrossTimeCaveat({ card_cross_time_caveat: 'false', launch_mode: 'measure_first' })).toBe(false);
+    expect(rowHasCrossTimeCaveat({ card_cross_time_caveat: 'false', launch_mode: null })).toBe(true);
   });
 });
