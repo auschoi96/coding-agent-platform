@@ -11,6 +11,7 @@ import {
   SHIPPED_SUITE_COUNTS,
   buildJobParameters,
   buildParamsSummary,
+  buildTrialOnlyModelNotes,
   lookupShippedSuiteTaskCount,
   queryDailySpendUsdObo,
   resolveSuiteTaskCount,
@@ -105,6 +106,7 @@ interface HarnessOptions {
   jobsListOverride?: Array<Record<string, unknown>>;
   isAccountGroupMemberRaw?: unknown;
   isAccountGroupMemberError?: Error;
+  killSwitchJson?: string | null;
   confirmStore?: ActionConfirmStore;
   now?: () => number;
   repoRoot?: string | null;
@@ -220,6 +222,12 @@ function startHarness(opts: HarnessOptions = {}) {
           return Promise.reject(Object.assign(new Error('PATH_NOT_FOUND'), { errorCode: 'PATH_NOT_FOUND' }));
         }
         return Promise.resolve([[opts.codingAgentConfigJson]]);
+      }
+      if (statement.includes('kill-switch.json')) {
+        if (opts.killSwitchJson === null) {
+          return Promise.reject(Object.assign(new Error('PATH_NOT_FOUND'), { errorCode: 'PATH_NOT_FOUND' }));
+        }
+        return Promise.resolve([[opts.killSwitchJson ?? JSON.stringify({ killed_model_services: [] })]]);
       }
       return Promise.reject(Object.assign(new Error('PATH_NOT_FOUND'), { errorCode: 'PATH_NOT_FOUND' }));
     }
@@ -1184,6 +1192,9 @@ describe('App Actions Broker (launch_eval_run)', () => {
         if (/current_user/i.test(sql)) return Promise.resolve([['approver@example.com']]);
         if (/is_account_group_member/i.test(sql)) return Promise.resolve([['true']]);
         if (/read_files\(/i.test(sql) && sql.includes('prices.yaml')) return Promise.resolve([[DEFAULT_PRICES_YAML]]);
+        if (/read_files\(/i.test(sql) && sql.includes('kill-switch.json')) {
+          return Promise.resolve([[JSON.stringify({ killed_model_services: [] })]]);
+        }
         if (/read_files\(/i.test(sql) && sql.includes('coding-agent-config.json')) {
           return Promise.resolve([
             [
@@ -1544,7 +1555,7 @@ describe('App Actions Broker (launch_eval_run)', () => {
       "test_cat.cap_gateway.coding_fast isn't on Claude Code's model list. This run lists it for the eval trials only; developers won't see it until a change set adds it.",
     ]);
 
-    // Unlisted candidate still succeeds (200) when applied config is absent and params.model is omitted
+    // Unreadable applied coding-agent-config.json fails closed (409) for a candidate arm too (0 run-now calls)
     const candNoCfgHarness = startHarness({ codingAgentConfigJson: null });
     const candNoCfgRes = await candNoCfgHarness.request(
       'POST',
@@ -1553,8 +1564,55 @@ describe('App Actions Broker (launch_eval_run)', () => {
         arms: [{ name: 'cand-fast', model: 'anthropic/test_cat.cap_gateway.coding_fast' }],
       })
     );
-    expect(candNoCfgRes.status).toBe(200);
-    expect((candNoCfgRes.body.card as Record<string, unknown>).trial_only_model_notes).toBeUndefined();
+    expect(candNoCfgRes.status).toBe(409);
+    expect(String(candNoCfgRes.body.error)).toContain('coding-agent-config.json could not be read');
+    expect(candNoCfgHarness.calls.spApi.filter((c) => c.path.includes('run-now'))).toHaveLength(0);
+
+    // C2: candidate listed by short name (not FQN) in applied coding-agent-config.json gets NO trial-only note
+    const shortNameCfg = JSON.stringify({
+      default_agent: 'CODING_AGENT_CLAUDE_CODE',
+      enabled_agents: [
+        {
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          config: {
+            models: {
+              model_services: ['coding_default', 'coding_fast'],
+            },
+          },
+        },
+      ],
+    });
+    const candShortHarness = startHarness({ codingAgentConfigJson: shortNameCfg });
+    const candShortRes = await candShortHarness.request(
+      'POST',
+      '/api/cc/actions/prepare',
+      validLaunchBody({
+        arms: [{ name: 'cand-fast', model: 'anthropic/test_cat.cap_gateway.coding_fast' }],
+      })
+    );
+    expect(candShortRes.status).toBe(200);
+    expect((candShortRes.body.card as Record<string, unknown>).trial_only_model_notes).toBeUndefined();
+
+    // C2 + C4: buildTrialOnlyModelNotes matches short name OR fqn, and deduplicates two arms on one unlisted model
+    expect(
+      buildTrialOnlyModelNotes(
+        [{ fqn: 'test_cat.cap_gateway.coding_fast', short: 'coding_fast' }],
+        ['coding_fast'],
+        'Claude Code'
+      )
+    ).toEqual([]);
+    expect(
+      buildTrialOnlyModelNotes(
+        [
+          { fqn: 'test_cat.cap_gateway.coding_unlisted', short: 'coding_unlisted' },
+          { fqn: 'test_cat.cap_gateway.coding_unlisted', short: 'coding_unlisted' },
+        ],
+        ['test_cat.cap_gateway.coding_default'],
+        'Claude Code'
+      )
+    ).toEqual([
+      "test_cat.cap_gateway.coding_unlisted isn't on Claude Code's model list. This run lists it for the eval trials only; developers won't see it until a change set adds it.",
+    ]);
 
     // 6. Drafted-only candidate model service (404 from UC model-services) is refused (400) with 0 run-now calls
     const draftedOnlyApp = createFakeApp();
@@ -1565,6 +1623,9 @@ describe('App Actions Broker (launch_eval_run)', () => {
       oboRunSql: (sql) => {
         if (/current_user/i.test(sql)) return Promise.resolve([['approver@example.com']]);
         if (/is_account_group_member/i.test(sql)) return Promise.resolve([['true']]);
+        if (/read_files\(/i.test(sql) && sql.includes('kill-switch.json')) {
+          return Promise.resolve([[JSON.stringify({ killed_model_services: [] })]]);
+        }
         if (/read_files\(/i.test(sql) && sql.includes('coding-agent-config.json')) {
           return Promise.resolve([[appliedCfg]]);
         }
@@ -1602,5 +1663,54 @@ describe('App Actions Broker (launch_eval_run)', () => {
       "test_cat.cap_gateway.coding_drafted doesn't exist until the change set that creates it is applied. Apply it (it doesn't add the model to developers' lists), then measure it."
     );
     expect(draftedRunNowCalls).toBe(0);
+
+    // 7. Killed service in kill-switch.json (18:55Z): applied-but-killed candidate or current arm is refused (400)
+    //    with 0 run-now calls; unreadable/invalid kill-switch.json fails closed (409).
+    const killedCandHarness = startHarness({
+      codingAgentConfigJson: appliedCfg,
+      killSwitchJson: JSON.stringify({ killed_model_services: ['coding_fast'] }),
+    });
+    const killedCandRes = await killedCandHarness.request(
+      'POST',
+      '/api/cc/actions/prepare',
+      validLaunchBody({
+        arms: [{ name: 'cand-killed', model: 'anthropic/test_cat.cap_gateway.coding_fast' }],
+      })
+    );
+    expect(killedCandRes.status).toBe(400);
+    expect(String(killedCandRes.body.error)).toBe(
+      "test_cat.cap_gateway.coding_fast is switched off by the kill switch, so eval trials can't call it. Restore it first (a change set that removes it from the kill switch, then apply), then measure it."
+    );
+    expect(killedCandHarness.calls.spApi.filter((c) => c.path.includes('run-now'))).toHaveLength(0);
+
+    const killedCurrentHarness = startHarness({
+      codingAgentConfigJson: appliedCfg,
+      killSwitchJson: JSON.stringify({ killed_model_services: ['test_cat.cap_gateway.coding_opus'] }),
+    });
+    const killedCurrentRes = await killedCurrentHarness.request(
+      'POST',
+      '/api/cc/actions/prepare',
+      validLaunchBody({ model: 'anthropic/test_cat.cap_gateway.coding_opus' })
+    );
+    expect(killedCurrentRes.status).toBe(400);
+    expect(String(killedCurrentRes.body.error)).toBe(
+      "test_cat.cap_gateway.coding_opus is switched off by the kill switch, so eval trials can't call it. Restore it first (a change set that removes it from the kill switch, then apply), then measure it."
+    );
+    expect(killedCurrentHarness.calls.spApi.filter((c) => c.path.includes('run-now'))).toHaveLength(0);
+
+    const missingKsHarness = startHarness({
+      codingAgentConfigJson: appliedCfg,
+      killSwitchJson: null,
+    });
+    const missingKsRes = await missingKsHarness.request(
+      'POST',
+      '/api/cc/actions/prepare',
+      validLaunchBody({
+        arms: [{ name: 'cand-fast', model: 'anthropic/test_cat.cap_gateway.coding_fast' }],
+      })
+    );
+    expect(missingKsRes.status).toBe(409);
+    expect(String(missingKsRes.body.error)).toContain('kill-switch.json could not be read');
+    expect(missingKsHarness.calls.spApi.filter((c) => c.path.includes('run-now'))).toHaveLength(0);
   });
 });

@@ -2154,9 +2154,9 @@ describe('edit_prices (I-6) & edit_eval_suite (I-7) validation and diff', () => 
       )
     ).toThrow(/U\+200B/);
 
-    // K5: sample_manifest nesting depth cap (depth 8 accepted, depth > 8 refused)
+    // K5/K5b: sample_manifest nesting depth cap (exact depth 8 = 7 wraps around { leaf: 1 } accepted, depth 9 = 8 wraps refused)
     let depth8: Record<string, unknown> = { leaf: 1 };
-    for (let i = 0; i < 6; i++) depth8 = { nested: depth8 };
+    for (let i = 0; i < 7; i++) depth8 = { nested: depth8 };
     expect(
       parseEditEvalSuiteJson(JSON.stringify({ suite_name: 'ok', profile: { sample_manifest: depth8 } })).payload.profile
         ?.sample_manifest

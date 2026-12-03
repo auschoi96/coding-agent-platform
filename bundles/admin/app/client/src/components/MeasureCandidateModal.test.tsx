@@ -324,6 +324,9 @@ async function mountRealBrokerFetch(opts: RealBrokerHarnessOpts = {}) {
       if (opts.codingAgentConfigJson === null) return Promise.reject(new Error('PATH_NOT_FOUND'));
       return Promise.resolve([[opts.codingAgentConfigJson ?? DEFAULT_APPLIED_CONFIG_JSON]]);
     }
+    if (statement.includes('read_files(') && statement.includes('kill-switch.json')) {
+      return Promise.resolve([[JSON.stringify({ killed_model_services: [] })]]);
+    }
     if (statement.includes('COALESCE(SUM(')) {
       return Promise.resolve([[String(opts.dailySpentUsd ?? 0)]]);
     }

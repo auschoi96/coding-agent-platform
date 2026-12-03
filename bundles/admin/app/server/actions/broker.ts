@@ -937,6 +937,52 @@ const HARNESS_DISPLAY_NAME: Record<EvalJobKey, string> = {
   cap_harbor_codex: 'Codex',
 };
 
+/**
+ * Extracts killed model service names from an applied `kill-switch.json` document
+ * (`{ "killed_model_services": ["coding_fast", ...] }`). Returns `null` if invalid.
+ */
+export function extractKilledModelServices(cfg: unknown): string[] | null {
+  if (!isObj(cfg) || !Array.isArray(cfg.killed_model_services)) return null;
+  const out: string[] = [];
+  for (const item of cfg.killed_model_services) {
+    if (typeof item !== 'string') return null;
+    const trimmed = item.trim();
+    if (trimmed.length > 0) out.push(trimmed);
+  }
+  return out;
+}
+
+/**
+ * Builds deduplicated trial-only confirm-card notices for candidate arm models not offered on the
+ * harness's applied model list (matched by either short service name or FQN).
+ */
+export function buildTrialOnlyModelNotes(
+  candidateChecks: ReadonlyArray<{ fqn: string; short: string }>,
+  offered: readonly string[],
+  harnessName: string
+): string[] {
+  const offeredSet = new Set<string>();
+  for (const rawRef of offered) {
+    const stripped = rawRef.includes('/') ? rawRef.slice(rawRef.indexOf('/') + 1) : rawRef;
+    offeredSet.add(stripped);
+    const parts = stripped.split('.');
+    if (parts.length === 3 && parts[1] === 'cap_gateway' && parts[2]) {
+      offeredSet.add(parts[2]);
+    }
+  }
+  const notes: string[] = [];
+  const seen = new Set<string>();
+  for (const cand of candidateChecks) {
+    if (!offeredSet.has(cand.fqn) && !offeredSet.has(cand.short) && !seen.has(cand.fqn)) {
+      seen.add(cand.fqn);
+      notes.push(
+        `${cand.fqn} isn't on ${harnessName}'s model list. This run lists it for the eval trials only; developers won't see it until a change set adds it.`
+      );
+    }
+  }
+  return notes;
+}
+
 async function verifyHarnessModelsOfferedObo(opts: {
   env: KitEnv;
   oboRunSql: SqlRunner;
@@ -956,40 +1002,95 @@ async function verifyHarnessModelsOfferedObo(opts: {
 
   const currentCheck = currentModel ? parseRef(currentModel) : null;
   const candidateChecks = candidateModels.map(parseRef);
-  if (!currentCheck && candidateChecks.length === 0) {
+  const allChecks = currentCheck ? [currentCheck, ...candidateChecks] : candidateChecks;
+  if (allChecks.length === 0) {
     return { trialOnlyModelNotes: [] };
   }
 
-  // Current arm is fail-closed: it must be offered in applied coding-agent-config.json.
-  // Candidate arms use the installed-service check (estimateEvalCostServerSide) and only inspect
-  // applied coding-agent-config.json best-effort to add the trial-only notice on the confirm card.
-  const strict = Boolean(currentCheck);
-  const strictFqn = currentCheck?.fqn ?? candidateChecks[0].fqn;
-
+  const firstFqn = allChecks[0].fqn;
   if (!PLAIN_CATALOG_RE.test(env.catalog) || !SAFE_TARGET_RE.test(env.target)) {
-    if (strict) {
-      throw new ActionRefused(
-        `Cannot verify model ${strictFqn}: invalid catalog or target`,
-        400,
-        'Check kit catalog and target configuration.'
-      );
-    }
-    return { trialOnlyModelNotes: [] };
+    throw new ActionRefused(
+      `Cannot verify model ${firstFqn}: invalid catalog or target`,
+      400,
+      'Check kit catalog and target configuration.'
+    );
   }
 
   const recRes = await readInstallRecord(spApiCall, env.kitFolder, env.catalog);
   const digest = recRes.ok ? recRes.record?.inputsDigest : null;
   if (!recRes.ok || !digest || !SAFE_DIGEST_RE.test(digest)) {
-    if (strict) {
-      throw new ActionRefused(
-        `Cannot verify whether model ${strictFqn} is offered by ${HARNESS_AGENT_ID[jobKey]} (install record inputs digest unavailable)`,
-        409,
-        'Ensure the workspace install record is readable, or omit model to use the job default.'
-      );
-    }
-    return { trialOnlyModelNotes: [] };
+    throw new ActionRefused(
+      `Cannot verify whether model ${firstFqn} is live and offered by ${HARNESS_AGENT_ID[jobKey]} (install record inputs digest unavailable)`,
+      409,
+      'Ensure the workspace install record is readable, or omit model to use the job default.'
+    );
   }
 
+  // 1. Kill-switch check (fail-closed for BOTH current and candidate arms):
+  //    The installer always writes config/<env>/kill-switch.json (ops/bootstrap.py:191,1057;
+  //    ops/cap_kit_ops/deploy.py:179; ops/cap_kit_ops/changes.py:40) and Terraform drops cap-trial's
+  //    EXECUTE grant on every service in killed_model_services (infra/terraform/workspace/main.tf:14-15,365-367).
+  const ksPath = `/Volumes/${env.catalog}/cap_ops/inputs/${env.target}/${digest}/config/${env.target}/kill-switch.json`;
+  let rawKsJson: string | null = null;
+  try {
+    const rows = await oboRunSql(
+      `SELECT value FROM read_files('${ksPath}', format => 'text', wholeText => true) LIMIT 1`
+    );
+    rawKsJson = rows[0]?.[0] ?? null;
+  } catch (e) {
+    const kind = classifyDatabricksError(e);
+    if (kind === 'permission_denied') {
+      throw new ActionRefused(
+        `Permission denied reading applied kill-switch.json to verify whether model ${firstFqn} is live`,
+        403,
+        'Grant READ_VOLUME on cap_ops to approvers and retry.'
+      );
+    }
+    rawKsJson = null;
+  }
+
+  if (!rawKsJson || !rawKsJson.trim()) {
+    throw new ActionRefused(
+      `Applied kill-switch.json could not be read to verify whether model ${firstFqn} is live`,
+      409,
+      'Ensure config/<env>/kill-switch.json is present in applied inputs and retry.'
+    );
+  }
+
+  let parsedKs: unknown;
+  try {
+    parsedKs = JSON.parse(rawKsJson) as unknown;
+  } catch {
+    throw new ActionRefused(
+      `Applied kill-switch.json is invalid JSON; cannot verify whether model ${firstFqn} is live`,
+      409,
+      'Fix kill-switch.json in applied inputs and retry.'
+    );
+  }
+
+  const killedServices = extractKilledModelServices(parsedKs);
+  if (!killedServices) {
+    throw new ActionRefused(
+      `Applied kill-switch.json is missing a valid killed_model_services array; cannot verify whether model ${firstFqn} is live`,
+      409,
+      'Fix kill-switch.json in applied inputs and retry.'
+    );
+  }
+
+  const killedSet = new Set(killedServices.map((ref) => (ref.includes('/') ? ref.slice(ref.indexOf('/') + 1) : ref)));
+  for (const check of allChecks) {
+    if (killedSet.has(check.short) || killedSet.has(check.fqn)) {
+      throw new ActionRefused(
+        `${check.fqn} is switched off by the kill switch, so eval trials can't call it. Restore it first (a change set that removes it from the kill switch, then apply), then measure it.`,
+        400,
+        `Restore ${check.short} (a change set that removes it from the kill switch, then apply), then measure it.`
+      );
+    }
+  }
+
+  // 2. Applied coding-agent-config.json check (fail-closed 409 if unreadable for BOTH current and candidate arms):
+  //    - Current arm must be offered on the harness's applied model list (400 if unlisted).
+  //    - Candidate arms are allowed when applied & live, with a deduplicated trial-only confirm-card note if unlisted.
   const volPath = `/Volumes/${env.catalog}/cap_ops/inputs/${env.target}/${digest}/config/${env.target}/coding-agent-config.json`;
   let rawJson: string | null = null;
   try {
@@ -998,57 +1099,54 @@ async function verifyHarnessModelsOfferedObo(opts: {
     );
     rawJson = rows[0]?.[0] ?? null;
   } catch (e) {
-    if (strict) {
-      const kind = classifyDatabricksError(e);
-      if (kind === 'permission_denied') {
-        throw new ActionRefused(
-          `Permission denied reading applied coding-agent-config.json to verify model ${strictFqn}`,
-          403,
-          'Grant READ_VOLUME on cap_ops to approvers, or omit model to use the job default.'
-        );
-      }
+    const kind = classifyDatabricksError(e);
+    if (kind === 'permission_denied') {
+      throw new ActionRefused(
+        `Permission denied reading applied coding-agent-config.json to verify model ${firstFqn}`,
+        403,
+        'Grant READ_VOLUME on cap_ops to approvers, or omit model to use the job default.'
+      );
     }
     rawJson = null;
   }
 
   if (!rawJson || !rawJson.trim()) {
-    if (strict) {
-      throw new ActionRefused(
-        `Applied coding-agent-config.json could not be read to verify model ${strictFqn}`,
-        409,
-        'Apply a valid coding-agent-config.json first, or omit model to use the job default.'
-      );
-    }
-    return { trialOnlyModelNotes: [] };
+    throw new ActionRefused(
+      `Applied coding-agent-config.json could not be read to verify model ${firstFqn}`,
+      409,
+      'Apply a valid coding-agent-config.json first, or omit model to use the job default.'
+    );
   }
 
   let parsedCfg: unknown;
   try {
     parsedCfg = JSON.parse(rawJson) as unknown;
   } catch {
-    if (strict) {
-      throw new ActionRefused(
-        `Applied coding-agent-config.json is invalid JSON; cannot verify model ${strictFqn}`,
-        409,
-        'Fix coding-agent-config.json in applied inputs, or omit model to use the job default.'
-      );
-    }
-    return { trialOnlyModelNotes: [] };
+    throw new ActionRefused(
+      `Applied coding-agent-config.json is invalid JSON; cannot verify model ${firstFqn}`,
+      409,
+      'Fix coding-agent-config.json in applied inputs, or omit model to use the job default.'
+    );
   }
 
   const offered = extractHarnessOfferedModelsFromConfig(parsedCfg, jobKey);
   if (!offered) {
-    if (strict) {
-      throw new ActionRefused(
-        `${HARNESS_AGENT_ID[jobKey]} has no offered model_services list in applied coding-agent-config.json`,
-        400,
-        'Enable this harness and list its offered model_services in coding-agent-config.json, or omit model to use the job default.'
-      );
-    }
-    return { trialOnlyModelNotes: [] };
+    throw new ActionRefused(
+      `${HARNESS_AGENT_ID[jobKey]} has no offered model_services list in applied coding-agent-config.json`,
+      400,
+      'Enable this harness and list its offered model_services in coding-agent-config.json, or omit model to use the job default.'
+    );
   }
 
-  const offeredSet = new Set(offered.map((ref) => (ref.includes('/') ? ref.slice(ref.indexOf('/') + 1) : ref)));
+  const offeredSet = new Set<string>();
+  for (const rawRef of offered) {
+    const stripped = rawRef.includes('/') ? rawRef.slice(rawRef.indexOf('/') + 1) : rawRef;
+    offeredSet.add(stripped);
+    const parts = stripped.split('.');
+    if (parts.length === 3 && parts[1] === 'cap_gateway' && parts[2]) {
+      offeredSet.add(parts[2]);
+    }
+  }
   if (currentCheck && !offeredSet.has(currentCheck.fqn) && !offeredSet.has(currentCheck.short)) {
     throw new ActionRefused(
       `Refused: current-arm model ${currentCheck.fqn} is not offered by ${HARNESS_AGENT_ID[jobKey]} in applied coding-agent-config.json (an unlisted model silently runs coding_default)`,
@@ -1059,17 +1157,7 @@ async function verifyHarnessModelsOfferedObo(opts: {
     );
   }
 
-  const harnessName = HARNESS_DISPLAY_NAME[jobKey];
-  const trialOnlyModelNotes: string[] = [];
-  const seenNotes = new Set<string>();
-  for (const cand of candidateChecks) {
-    if (!offeredSet.has(cand.fqn) && !offeredSet.has(cand.short) && !seenNotes.has(cand.fqn)) {
-      seenNotes.add(cand.fqn);
-      trialOnlyModelNotes.push(
-        `${cand.fqn} isn't on ${harnessName}'s model list. This run lists it for the eval trials only; developers won't see it until a change set adds it.`
-      );
-    }
-  }
+  const trialOnlyModelNotes = buildTrialOnlyModelNotes(candidateChecks, offered, HARNESS_DISPLAY_NAME[jobKey]);
   return { trialOnlyModelNotes };
 }
 
