@@ -21,7 +21,7 @@ def test_every_file_but_commit_and_metadata_is_one_the_manifest_lists(kit):
     package = {n: d for n, d in files.items() if not n.startswith("cap_kit_ops-")}
 
     assert set(package) == {"cap_kit_ops/__init__.py", "cap_kit_ops/deploy.py", "cap_kit_ops/changes.py", "cap_kit_ops/approvals.py",
-                            "cap_kit_ops/coding_agent_config.py", "cap_kit_ops/envelope.py",
+                            "cap_kit_ops/coding_agent_config.py", "cap_kit_ops/data/agent_native_ownership.json", "cap_kit_ops/envelope.py",
                             "cap_kit_ops/skills_publish.py", "cap_kit_ops/model_services_overlay.py", "cap_kit_ops/tools.json",
                             "cap_kit_ops/build_wheel.py", "cap_kit_ops/COMMIT"}
     assert package["cap_kit_ops/COMMIT"].decode() == kit["commit"] + "\n"
