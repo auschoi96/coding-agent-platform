@@ -82,6 +82,7 @@ import {
 import { errorMessage, type KitEnv } from './kit';
 import { DRAFT_EXPIRED_ERROR, DraftConfirmStore } from './assistant/draft-confirm';
 import { StagedSkillStore, cleanupStagedSkillFilesObo, type StagedSkillRecord } from './skills-staging';
+import { StagedTaskStore, TASK_SAFE_ID_RE, parseActiveEvalSuiteFromKitYaml } from './tasks-staging';
 import {
   SKILL_ROLLOUT_CAVEATS,
   SKILL_UC_PUBLISH_NOTICE,
@@ -2285,6 +2286,446 @@ export async function prepareSetEnabledSkillsDraft(opts: {
     payload: { mode: 'set_enabled_skills', names: opts.names },
     note: opts.note,
   });
+}
+
+// ---- Governed "Bring Your Own Benchmark" (`draft_benchmark_task`: import_task | remove_task) ----
+
+const MAX_TASK_EDITS_BYTES = 64 * 1024;
+const TASK_WORK_TYPE_RE = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$/;
+const TASK_COVERS_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
+
+export interface ValidatedDraftBenchmarkTaskInput {
+  changeId: string;
+  editsJson: string;
+  note: string;
+  expectedInstalledDigest?: string;
+  expectedBaseRelease?: string;
+}
+
+export interface PreparedDraftBenchmarkTask {
+  changeId: string;
+  mode: 'import_task' | 'remove_task';
+  editsJson: string;
+  taskRepo: string;
+  taskSlug: string;
+  suiteName: string | null;
+  diffLines: InputEditDiffLine[];
+  caveats: string[];
+  touchesAccess: boolean;
+  kitYamlHasComments: boolean;
+  baseRelease: string;
+  installedDigest: string;
+  note: string;
+  summary: string;
+}
+
+export function validateDraftBenchmarkTaskInput(body: Json): DraftValidationResult<ValidatedDraftBenchmarkTaskInput> {
+  const changeIdErr = validateChangeIdField(body.changeId);
+  if (changeIdErr) {
+    return {
+      ok: false,
+      error: changeIdErr,
+      nextAction: "Enter a valid Change ID (letters, digits, '.', '_' or '-', starting with a letter/digit, no '..').",
+    };
+  }
+  if (typeof body.editsJson !== 'string' || !body.editsJson.trim()) {
+    return {
+      ok: false,
+      error: 'editsJson is required and must be a JSON object for draft_benchmark_task',
+      nextAction: 'Stage a benchmark task folder or select an installed custom task to remove and retry.',
+    };
+  }
+  if (Buffer.byteLength(body.editsJson, 'utf8') > MAX_TASK_EDITS_BYTES) {
+    return {
+      ok: false,
+      error: `edits_json exceeds maximum allowed size of ${MAX_TASK_EDITS_BYTES} bytes`,
+      nextAction: 'Reduce the number of files in the uploaded benchmark task and retry.',
+    };
+  }
+  let parsed: unknown;
+  try {
+    parsed = parseJsonStrict(body.editsJson, 'editsJson');
+  } catch (e) {
+    return {
+      ok: false,
+      error: errorMessage(e),
+      nextAction: 'Provide valid JSON for draft_benchmark_task.',
+    };
+  }
+  if (!isObj(parsed) || (parsed.mode !== 'import_task' && parsed.mode !== 'remove_task')) {
+    return {
+      ok: false,
+      error: "draft_benchmark_task mode must be 'import_task' or 'remove_task'",
+      nextAction: 'Retry from the Benchmarks page.',
+    };
+  }
+  if (typeof parsed.task_repo !== 'string' || !TASK_SAFE_ID_RE.test(parsed.task_repo)) {
+    return {
+      ok: false,
+      error: `invalid task_repo ${JSON.stringify(parsed.task_repo)}`,
+      nextAction: 'Use lowercase letters, digits, hyphens, or underscores for task repo.',
+    };
+  }
+  if (typeof parsed.task_slug !== 'string' || !TASK_SAFE_ID_RE.test(parsed.task_slug)) {
+    return {
+      ok: false,
+      error: `invalid task_slug ${JSON.stringify(parsed.task_slug)}`,
+      nextAction: 'Use lowercase letters, digits, hyphens, or underscores for task slug.',
+    };
+  }
+  const noteRes = sanitizeAuditText(body.note, 'note', false);
+  if (!noteRes.ok) {
+    return {
+      ok: false,
+      error: noteRes.error,
+      nextAction: `Keep the note under ${MAX_AUDIT_TEXT} characters and retry.`,
+    };
+  }
+  return {
+    ok: true,
+    value: {
+      changeId: body.changeId as string,
+      editsJson: JSON.stringify(parsed),
+      note: noteRes.value,
+      ...(typeof body.expectedInstalledDigest === 'string'
+        ? { expectedInstalledDigest: body.expectedInstalledDigest }
+        : {}),
+      ...(typeof body.expectedBaseRelease === 'string' ? { expectedBaseRelease: body.expectedBaseRelease } : {}),
+    },
+  };
+}
+
+function normalizeOptionalCoversList(raw: unknown, label: string): string[] | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!Array.isArray(raw)) {
+    throw new DraftRefused(
+      `${label} must be an array of strings`,
+      400,
+      `Provide a valid list of ${label} entries and retry.`
+    );
+  }
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string' || !TASK_COVERS_TOKEN_RE.test(item.trim())) {
+      throw new DraftRefused(
+        `invalid ${label} entry ${JSON.stringify(item)}`,
+        400,
+        `Fix the invalid ${label} entry and retry.`
+      );
+    }
+    const clean = item.trim();
+    if (!out.includes(clean)) out.push(clean);
+  }
+  return out;
+}
+
+export async function prepareDraftBenchmarkTask(opts: {
+  catalog: string;
+  target: string;
+  kitFolder: string;
+  apiCall: ApiCall;
+  runSql: SqlRunner;
+  stagedTaskStore: StagedTaskStore;
+  callerUserId: string;
+  changeId: unknown;
+  stagingId: unknown;
+  taskRepo: unknown;
+  taskSlug: unknown;
+  overwriteTask?: unknown;
+  suiteName?: unknown;
+  workType?: unknown;
+  margin?: unknown;
+  coversSkills?: unknown;
+  coversMcpServers?: unknown;
+  coversHarnesses?: unknown;
+  note?: unknown;
+}): Promise<PreparedDraftBenchmarkTask> {
+  const changeIdErr = validateChangeIdField(opts.changeId);
+  if (changeIdErr) {
+    throw new DraftRefused(
+      changeIdErr,
+      400,
+      "Enter a valid Change ID (letters, digits, '.', '_' or '-', starting with a letter/digit, no '..')."
+    );
+  }
+  if (typeof opts.stagingId !== 'string' || !opts.stagingId.trim()) {
+    throw new DraftRefused(
+      'stagingId is required — upload a benchmark task folder or .zip archive first',
+      400,
+      'Upload a UTF-8 text-only Harbor task folder or .zip archive before drafting.'
+    );
+  }
+  const lookup = opts.stagedTaskStore.getForUser(opts.stagingId.trim(), opts.callerUserId);
+  if (!lookup.ok) {
+    throw new DraftRefused(
+      lookup.error,
+      lookup.status,
+      'Re-upload the benchmark task folder or .zip archive under your signed-in account and retry.'
+    );
+  }
+  const staged = lookup.record;
+
+  const taskRepo = typeof opts.taskRepo === 'string' ? opts.taskRepo.trim() : '';
+  const taskSlug = typeof opts.taskSlug === 'string' ? opts.taskSlug.trim() : '';
+  if (!TASK_SAFE_ID_RE.test(taskRepo)) {
+    throw new DraftRefused(
+      `invalid taskRepo ${JSON.stringify(opts.taskRepo)}: expected lowercase letters, digits, hyphens, or underscores`,
+      400,
+      'Use lowercase letters, digits, hyphens, or underscores for taskRepo.'
+    );
+  }
+  if (!TASK_SAFE_ID_RE.test(taskSlug)) {
+    throw new DraftRefused(
+      `invalid taskSlug ${JSON.stringify(opts.taskSlug)}: expected lowercase letters, digits, hyphens, or underscores`,
+      400,
+      'Use lowercase letters, digits, hyphens, or underscores for taskSlug.'
+    );
+  }
+  const overwriteTask = Boolean(opts.overwriteTask);
+
+  let suiteName: string | null = null;
+  let workType = 'general';
+  let margin = 0.1;
+  if (typeof opts.suiteName === 'string' && opts.suiteName.trim()) {
+    const cleanSuite = opts.suiteName.trim();
+    if (!TASK_SAFE_ID_RE.test(cleanSuite)) {
+      throw new DraftRefused(
+        `invalid suiteName ${JSON.stringify(cleanSuite)}: expected lowercase letters, digits, hyphens, or underscores`,
+        400,
+        'Use lowercase letters, digits, hyphens, or underscores for suiteName.'
+      );
+    }
+    suiteName = cleanSuite;
+    if (typeof opts.workType === 'string' && opts.workType.trim()) {
+      const cleanWt = opts.workType.trim();
+      if (!TASK_WORK_TYPE_RE.test(cleanWt)) {
+        throw new DraftRefused(
+          `invalid workType ${JSON.stringify(cleanWt)}`,
+          400,
+          'Use plain letters, digits, spaces, dots, underscores, or hyphens for workType.'
+        );
+      }
+      workType = cleanWt;
+    }
+    if (opts.margin !== undefined && opts.margin !== null && opts.margin !== '') {
+      const mNum = Number(opts.margin);
+      if (!Number.isFinite(mNum) || mNum <= 0 || mNum >= 1) {
+        throw new DraftRefused(
+          'margin must be a finite number strictly between 0 and 1',
+          400,
+          'Enter a margin strictly between 0 and 1 (for example 0.10).'
+        );
+      }
+      margin = Math.round(mNum * 10000) / 10000;
+    }
+  }
+
+  const coversSkills = normalizeOptionalCoversList(opts.coversSkills, 'coversSkills');
+  const coversMcpServers = normalizeOptionalCoversList(opts.coversMcpServers, 'coversMcpServers');
+  const coversHarnesses = normalizeOptionalCoversList(opts.coversHarnesses, 'coversHarnesses');
+
+  const noteRes = sanitizeAuditText(opts.note, 'note', false);
+  if (!noteRes.ok) {
+    throw new DraftRefused(noteRes.error, 400, `Keep the note under ${MAX_AUDIT_TEXT} characters and retry.`);
+  }
+
+  let snapshot;
+  try {
+    snapshot = await readInstalledInputsObo({
+      catalog: opts.catalog,
+      target: opts.target,
+      kitFolder: opts.kitFolder,
+      apiCall: opts.apiCall,
+      runSql: opts.runSql,
+      includeKillSwitch: false,
+      includeCodingAgentConfig: false,
+    });
+  } catch (e) {
+    if (e instanceof InputEditError) {
+      throw new DraftRefused(e.message, e.status, e.nextAction);
+    }
+    throw e;
+  }
+
+  const activeEvalSuite = parseActiveEvalSuiteFromKitYaml(snapshot.kitYamlText);
+  const payloadObj: Record<string, unknown> = {
+    mode: 'import_task',
+    staging_user_hash: staged.stagingUserHash,
+    staging_id: staged.stagingId,
+    task_repo: taskRepo,
+    task_slug: taskSlug,
+    files_manifest: staged.filesManifest,
+    overwrite_task: overwriteTask,
+    ...(suiteName ? { suite_name: suiteName, work_type: workType, margin } : {}),
+    ...(coversSkills && coversSkills.length > 0 ? { covers_skills: coversSkills } : {}),
+    ...(coversMcpServers && coversMcpServers.length > 0 ? { covers_mcp_servers: coversMcpServers } : {}),
+    ...(coversHarnesses && coversHarnesses.length > 0 ? { covers_harnesses: coversHarnesses } : {}),
+  };
+
+  const editsJson = JSON.stringify(payloadObj);
+  if (Buffer.byteLength(editsJson, 'utf8') > MAX_TASK_EDITS_BYTES) {
+    throw new DraftRefused(
+      `edits_json exceeds ${MAX_TASK_EDITS_BYTES} bytes`,
+      400,
+      'Reduce the number of files in the benchmark task and retry.'
+    );
+  }
+
+  const taskRelPath = `evals/harbor/tasks/${taskRepo}/${taskSlug}`;
+  const diffLines: InputEditDiffLine[] = [
+    {
+      file: taskRelPath,
+      path: `${staged.files.length} UTF-8 text files (${staged.totalBytes} B)`,
+      op: overwriteTask ? 'set' : 'add',
+      oldValue: overwriteTask ? '(existing custom task)' : null,
+      newValue: staged.taskName ?? `${taskRepo}/${taskSlug}`,
+      accessImpact: false,
+    },
+  ];
+  const targetSuiteRel = suiteName ? `envs/${opts.target}/suites/${suiteName}.yaml` : null;
+  if (targetSuiteRel) {
+    diffLines.push({
+      file: `evals/harbor/${targetSuiteRel}`,
+      path: 'tasks',
+      op: 'add_unique',
+      oldValue: null,
+      newValue: `tasks/${taskRepo}/${taskSlug}`,
+      accessImpact: false,
+    });
+  }
+
+  const caveats: string[] = [
+    'Drafting runs static validation only (solvability_checked: false). This task will show "not proven" until oracle PASS and nop FAIL trials are recorded for its checksum in cap_evals.harbor_trials.',
+  ];
+  if (targetSuiteRel && targetSuiteRel === activeEvalSuite) {
+    caveats.push(
+      overwriteTask
+        ? `Overwriting a task in the active default suite (${activeEvalSuite}) changes its checksum: prior rolling baselines stop matching this task ("checksum changed") and older named --baseline-run-ids will not match suite_digest.`
+        : `Adding a task to the active default suite (${activeEvalSuite}) leaves it without a baseline on the first runs ("added", excluded from delta; below 2 shared tasks reads Incomplete) and older named --baseline-run-ids will not match the updated suite_digest.`
+    );
+  }
+
+  return {
+    changeId: opts.changeId as string,
+    mode: 'import_task',
+    editsJson,
+    taskRepo,
+    taskSlug,
+    suiteName,
+    diffLines,
+    caveats,
+    touchesAccess: false,
+    kitYamlHasComments: false,
+    baseRelease: snapshot.baseRelease,
+    installedDigest: snapshot.installedDigest,
+    note: noteRes.value,
+    summary: suiteName
+      ? `${overwriteTask ? 'Replace' : 'Add'} benchmark task ${taskRepo}/${taskSlug} and attach to suite ${suiteName}`
+      : `${overwriteTask ? 'Replace' : 'Add'} standalone benchmark task ${taskRepo}/${taskSlug}`,
+  };
+}
+
+export async function prepareRemoveBenchmarkTask(opts: {
+  catalog: string;
+  target: string;
+  kitFolder: string;
+  apiCall: ApiCall;
+  runSql: SqlRunner;
+  changeId: unknown;
+  taskRepo: unknown;
+  taskSlug: unknown;
+  detachFromSuites?: unknown;
+  note?: unknown;
+}): Promise<PreparedDraftBenchmarkTask> {
+  const changeIdErr = validateChangeIdField(opts.changeId);
+  if (changeIdErr) {
+    throw new DraftRefused(
+      changeIdErr,
+      400,
+      "Enter a valid Change ID (letters, digits, '.', '_' or '-', starting with a letter/digit, no '..')."
+    );
+  }
+  const taskRepo = typeof opts.taskRepo === 'string' ? opts.taskRepo.trim() : '';
+  const taskSlug = typeof opts.taskSlug === 'string' ? opts.taskSlug.trim() : '';
+  if (!TASK_SAFE_ID_RE.test(taskRepo) || !TASK_SAFE_ID_RE.test(taskSlug)) {
+    throw new DraftRefused(
+      'valid taskRepo and taskSlug are required for remove_benchmark_task',
+      400,
+      'Select an installed custom task to remove and retry.'
+    );
+  }
+  let detachFromSuites: 'all' | string[] = 'all';
+  if (Array.isArray(opts.detachFromSuites)) {
+    const cleanSuites: string[] = [];
+    for (const s of opts.detachFromSuites) {
+      if (typeof s !== 'string' || !TASK_SAFE_ID_RE.test(s.trim())) {
+        throw new DraftRefused(
+          `invalid suite name in detachFromSuites: ${JSON.stringify(s)}`,
+          400,
+          'Pass valid suite names or omit detachFromSuites to detach from all suites.'
+        );
+      }
+      cleanSuites.push(s.trim());
+    }
+    detachFromSuites = cleanSuites;
+  }
+  const noteRes = sanitizeAuditText(opts.note, 'note', false);
+  if (!noteRes.ok) {
+    throw new DraftRefused(noteRes.error, 400, `Keep the note under ${MAX_AUDIT_TEXT} characters and retry.`);
+  }
+
+  let snapshot;
+  try {
+    snapshot = await readInstalledInputsObo({
+      catalog: opts.catalog,
+      target: opts.target,
+      kitFolder: opts.kitFolder,
+      apiCall: opts.apiCall,
+      runSql: opts.runSql,
+      includeKillSwitch: false,
+      includeCodingAgentConfig: false,
+    });
+  } catch (e) {
+    if (e instanceof InputEditError) {
+      throw new DraftRefused(e.message, e.status, e.nextAction);
+    }
+    throw e;
+  }
+
+  const payloadObj = {
+    mode: 'remove_task',
+    task_repo: taskRepo,
+    task_slug: taskSlug,
+    detach_from_suites: detachFromSuites,
+  };
+
+  return {
+    changeId: opts.changeId as string,
+    mode: 'remove_task',
+    editsJson: JSON.stringify(payloadObj),
+    taskRepo,
+    taskSlug,
+    suiteName: null,
+    diffLines: [
+      {
+        file: `evals/harbor/tasks/${taskRepo}/${taskSlug}`,
+        path: 'task directory + referencing suite entries',
+        op: 'delete',
+        oldValue: `tasks/${taskRepo}/${taskSlug}`,
+        newValue: null,
+        accessImpact: false,
+      },
+    ],
+    caveats: [
+      'Non-active targeted suites that become empty are removed automatically; drafting refuses if removing this task would leave the active eval_suite empty.',
+    ],
+    touchesAccess: false,
+    kitYamlHasComments: false,
+    baseRelease: snapshot.baseRelease,
+    installedDigest: snapshot.installedDigest,
+    note: noteRes.value,
+    summary: `Remove custom benchmark task ${taskRepo}/${taskSlug} and detach from suites`,
+  };
 }
 
 // ---- L1c Typed Quick-Path Preparers & App-SP SCIM Existence Check ----
@@ -4727,6 +5168,48 @@ export function createDraftLauncher(env: KitEnv & { warehouse: string }, deps: D
     };
   };
 
+  const launchDraftBenchmarkTask = async (
+    req: Request,
+    asUser: AsUser,
+    v: ValidatedDraftBenchmarkTaskInput
+  ): Promise<LaunchedDraftRun> => {
+    assertReady();
+    if (Buffer.byteLength(v.editsJson, 'utf8') > MAX_TASK_EDITS_BYTES) {
+      throw new DraftRefused(
+        `edits_json exceeds maximum allowed size of ${MAX_TASK_EDITS_BYTES} bytes`,
+        400,
+        'Keep the benchmark task payload under 64 KB (and task files within 1 MB/file, 3 MB total) and retry.'
+      );
+    }
+
+    const { me, install } = await asUser(req, async () => {
+      const who = await readCurrentUserObo();
+      const rec = await readRequiredInstallRecordObo();
+      assertInputsDigestAndNoDrift(rec, v.expectedInstalledDigest, v.expectedBaseRelease);
+      return { me: who, install: rec };
+    });
+
+    const jobId = await findDraftJobId();
+    const started = await launchDraftJob(jobId, {
+      action: 'draft_benchmark_task',
+      change_id: v.changeId,
+      base_release: install.baseRelease,
+      installed_digest: install.installedDigest,
+      edits_json: v.editsJson,
+      note: v.note,
+      by: me,
+    });
+
+    return {
+      runId: started.run,
+      jobId,
+      url: started.url,
+      changeId: v.changeId,
+      action: 'draft_benchmark_task',
+      changeUrl: `/change-sets/${encodeURIComponent(v.changeId)}`,
+    };
+  };
+
   const launchAddModelService = async (
     req: Request,
     asUser: AsUser,
@@ -4826,6 +5309,7 @@ export function createDraftLauncher(env: KitEnv & { warehouse: string }, deps: D
     launchEditPrices,
     launchEditEvalSuite,
     launchDraftSkillVersion,
+    launchDraftBenchmarkTask,
     launchAddModelService,
     launchRollbackPart,
   };
@@ -4847,12 +5331,16 @@ export type QuickDraftKind =
   | 'set_smart_defaults'
   | 'draft_skill_version'
   | 'set_enabled_skills'
+  | 'edit_eval_suite'
+  | 'draft_benchmark_task'
+  | 'remove_benchmark_task'
   | 'add_model_service'
   | 'rollback_part';
 
 export interface DraftRoutesDeps {
   draftConfirmStore?: DraftConfirmStore;
   stagedSkillStore?: StagedSkillStore;
+  stagedTaskStore?: StagedTaskStore;
   releasePaths?: readonly string[];
   apiCall?: ApiCall;
   spApiCall?: ApiCall;
@@ -4881,6 +5369,7 @@ export function registerDraftRoutes(
   const launcher = createDraftLauncher(env, { apiCall: apiCallImpl, runSql: runSqlImpl });
   const draftConfirmStore = deps.draftConfirmStore ?? new DraftConfirmStore({ now: deps.now });
   const stagedSkillStore = deps.stagedSkillStore ?? new StagedSkillStore({ now: deps.now });
+  const stagedTaskStore = deps.stagedTaskStore ?? new StagedTaskStore({ now: deps.now });
 
   const send = async (res: Response, statusOnOk: number, fn: () => Promise<unknown>) => {
     try {
@@ -5008,6 +5497,9 @@ export function registerDraftRoutes(
         'set_smart_defaults',
         'draft_skill_version',
         'set_enabled_skills',
+        'edit_eval_suite',
+        'draft_benchmark_task',
+        'remove_benchmark_task',
         'add_model_service',
         'rollback_part',
       ]);
@@ -5456,6 +5948,123 @@ export function registerDraftRoutes(
         });
       }
 
+      if (kind === 'edit_eval_suite') {
+        const prepared = await prepareEditEvalSuiteDraft({
+          catalog: env.catalog,
+          target: env.target,
+          kitFolder: env.kitFolder,
+          apiCall: oboApiCall,
+          runSql: oboRunSql,
+          changeId: body.changeId,
+          payload: body.payload,
+          note: body.note,
+        });
+        return draftConfirmStore.signDraftProposal({
+          userId,
+          sessionId: QUICK_UI_SESSION_ID,
+          action: 'edit_eval_suite',
+          displayAction: 'edit_eval_suite',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: false,
+          params: {
+            changeId: prepared.changeId,
+            suiteName: prepared.payload.suite_name,
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          caveats: prepared.gateWeakeningWarnings,
+          kitYamlHasComments: false,
+        });
+      }
+
+      if (kind === 'draft_benchmark_task') {
+        const prepared = await prepareDraftBenchmarkTask({
+          catalog: env.catalog,
+          target: env.target,
+          kitFolder: env.kitFolder,
+          apiCall: oboApiCall,
+          runSql: oboRunSql,
+          stagedTaskStore,
+          callerUserId: oboUser,
+          changeId: body.changeId,
+          stagingId: body.stagingId,
+          taskRepo: body.taskRepo,
+          taskSlug: body.taskSlug,
+          overwriteTask: body.overwriteTask,
+          suiteName: body.suiteName,
+          workType: body.workType,
+          margin: body.margin,
+          coversSkills: body.coversSkills,
+          coversMcpServers: body.coversMcpServers,
+          coversHarnesses: body.coversHarnesses,
+          note: body.note,
+        });
+        return draftConfirmStore.signDraftProposal({
+          userId,
+          sessionId: QUICK_UI_SESSION_ID,
+          action: 'draft_benchmark_task',
+          displayAction: 'draft_benchmark_task',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          params: {
+            changeId: prepared.changeId,
+            mode: 'import_task',
+            taskRepo: prepared.taskRepo,
+            taskSlug: prepared.taskSlug,
+            ...(prepared.suiteName ? { suiteName: prepared.suiteName } : {}),
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          caveats: prepared.caveats,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+        });
+      }
+
+      if (kind === 'remove_benchmark_task') {
+        const prepared = await prepareRemoveBenchmarkTask({
+          catalog: env.catalog,
+          target: env.target,
+          kitFolder: env.kitFolder,
+          apiCall: oboApiCall,
+          runSql: oboRunSql,
+          changeId: body.changeId,
+          taskRepo: body.taskRepo,
+          taskSlug: body.taskSlug,
+          detachFromSuites: body.detachFromSuites,
+          note: body.note,
+        });
+        return draftConfirmStore.signDraftProposal({
+          userId,
+          sessionId: QUICK_UI_SESSION_ID,
+          action: 'draft_benchmark_task',
+          displayAction: 'remove_benchmark_task',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          params: {
+            changeId: prepared.changeId,
+            mode: 'remove_task',
+            taskRepo: prepared.taskRepo,
+            taskSlug: prepared.taskSlug,
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          caveats: prepared.caveats,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+        });
+      }
+
       if (kind === 'add_model_service') {
         const prepared = await prepareAddModelServiceDraft({
           catalog: env.catalog,
@@ -5757,6 +6366,55 @@ export function registerDraftRoutes(
         } catch {
           // Best-effort cleanup registration only.
         }
+      } else if (proposal.action === 'edit_eval_suite') {
+        const checked = validateEditEvalSuiteDraftInput({
+          changeId: proposal.changeId,
+          editsJson: proposal.editsJson,
+          note: typeof proposal.params.note === 'string' ? proposal.params.note : '',
+          expectedInstalledDigest: proposal.installedDigest,
+          expectedBaseRelease: proposal.baseRelease,
+        });
+        if (!checked.ok) {
+          throw new DraftRefused(checked.error, 400, checked.nextAction);
+        }
+        launched = await launcher.launchEditEvalSuite(req, asUser, checked.value);
+      } else if (proposal.action === 'draft_benchmark_task') {
+        const checked = validateDraftBenchmarkTaskInput({
+          changeId: proposal.changeId,
+          editsJson: proposal.editsJson,
+          note: typeof proposal.params.note === 'string' ? proposal.params.note : '',
+          expectedInstalledDigest: proposal.installedDigest,
+          expectedBaseRelease: proposal.baseRelease,
+        });
+        if (!checked.ok) {
+          throw new DraftRefused(checked.error, 400, checked.nextAction);
+        }
+        launched = await launcher.launchDraftBenchmarkTask(req, asUser, checked.value);
+        try {
+          const parsedEdits = JSON.parse(checked.value.editsJson) as Json;
+          if (
+            isObj(parsedEdits) &&
+            parsedEdits.mode === 'import_task' &&
+            typeof parsedEdits.staging_user_hash === 'string' &&
+            typeof parsedEdits.staging_id === 'string' &&
+            isObj(parsedEdits.files_manifest)
+          ) {
+            stagedTaskStore.registerRunCleanup({
+              runId: String(launched.runId),
+              stagingId: parsedEdits.staging_id,
+              userId,
+              stagingUserHash: parsedEdits.staging_user_hash,
+              catalog: env.catalog,
+              files: Object.keys(parsedEdits.files_manifest).map((relPath) => ({
+                relPath,
+                bytes: 0,
+                sha256: '',
+              })),
+            });
+          }
+        } catch {
+          // Best-effort memory cleanup registration only (cap-draft-change cleans volume in finally).
+        }
       } else if (proposal.action === 'add_model_service') {
         const checked = validateAddModelServiceDraftInput(
           {
@@ -5885,6 +6543,10 @@ export function registerDraftRoutes(
           } catch (e) {
             console.warn(`[draft] best-effort staged skill cleanup failed for ${runId}: ${errorMessage(e)}`);
           }
+        }
+        const pendingTaskCleanup = stagedTaskStore.takeRunCleanup(runId, oboUserId);
+        if (pendingTaskCleanup) {
+          stagedTaskStore.deleteForUser(pendingTaskCleanup.stagingId, oboUserId);
         }
       }
 

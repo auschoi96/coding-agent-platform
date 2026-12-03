@@ -141,3 +141,54 @@ export interface BenchmarkRunStatusResponse {
   generateSummary: ParsedGenerateSummary | null;
   error: string | null;
 }
+
+export type TaskProofStatus = 'proven' | 'not_proven';
+
+export type SuiteGroup = 'general' | 'targeted' | 'shipped';
+
+export interface CustomTaskEntry {
+  taskRepo: string;
+  taskSlug: string;
+  taskRelPath: string;
+  taskName: string | null;
+  taskChecksum: string;
+  proofStatus: TaskProofStatus;
+  oraclePassed: boolean;
+  nopFailed: boolean;
+  lastOracleAt: string | null;
+  lastNopAt: string | null;
+  suites: string[];
+}
+
+export interface BenchmarkSuiteSummary {
+  suitePath: string;
+  suiteName: string;
+  group: SuiteGroup;
+  isActiveDefault: boolean;
+  isEditable: boolean;
+  tasks: string[];
+  unprovenTasks: string[];
+}
+
+export interface BenchmarkSuitesResponse {
+  activeEvalSuite: string;
+  suites: BenchmarkSuiteSummary[];
+  customTasks: CustomTaskEntry[];
+  installInputsDigest: string | null;
+  proofQueryError: string | null;
+  problem: string | null;
+}
+
+export interface StagedBenchmarkTaskSummary {
+  stagingId: string;
+  suggestedRepo: string;
+  suggestedSlug: string;
+  taskName: string | null;
+  taskChecksum: string;
+  files: Array<{ relPath: string; bytes: number; sha256: string }>;
+  totalBytes: number;
+  hasMetricsJson: boolean;
+  usesFromSessionTemplate: boolean;
+  stagedAt: string;
+  expiresAt: string;
+}

@@ -30,7 +30,7 @@ import {
   type CandidatePartKind,
   type MeasureCandidateTarget,
 } from '@/lib/measure-candidate';
-import type { CostPreviewResponse } from '../../../shared/benchmark-types';
+import type { BenchmarkSuitesResponse, CostPreviewResponse } from '../../../shared/benchmark-types';
 import { CODEX_MCP_SANDBOX_WARNING, UPGRADE_NOT_FINISHED_NOTE } from '../../../shared/parts-types';
 
 export type { CandidatePartKind, MeasureCandidateTarget };
@@ -82,6 +82,7 @@ export function MeasureCandidateModal({
 }) {
   const [jobKey, setJobKey] = useState<'cap_harbor_regression' | 'cap_harbor_codex'>('cap_harbor_regression');
   const [suite, setSuite] = useState(defaultSuite);
+  const [suitesData, setSuitesData] = useState<BenchmarkSuitesResponse | null>(null);
   const [attempts, setAttempts] = useState(1);
   const [nConcurrent, setNConcurrent] = useState(2);
 
@@ -110,6 +111,36 @@ export function MeasureCandidateModal({
         : 'In-app evaluation launch is disabled by guardrail (bundles.admin.allow_eval_launch is "false"). Use the 1-click CLI command or Workspace Job UI link below, or draft a change set enabling allow_eval_launch.'
     );
   }, [open, target, defaultSuite, allowEvalLaunch]);
+
+  // Fetch grouped suites (general default vs opt-in targeted) + unproven task advisories
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    const ctrl = new AbortController();
+    fetch('/api/cc/benchmarks/suites', { signal: ctrl.signal })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((raw: unknown) => {
+        if (cancelled) return;
+        if (raw && typeof raw === 'object' && Array.isArray((raw as BenchmarkSuitesResponse).suites)) {
+          setSuitesData(raw as BenchmarkSuitesResponse);
+        }
+      })
+      .catch(() => {
+        // Fallback cleanly to manual suite path input
+      });
+    return () => {
+      cancelled = true;
+      ctrl.abort();
+    };
+  }, [open]);
+
+  const generalSuites = useMemo(() => (suitesData?.suites ?? []).filter((s) => s.group === 'general'), [suitesData]);
+  const targetedSuites = useMemo(() => (suitesData?.suites ?? []).filter((s) => s.group === 'targeted'), [suitesData]);
+  const shippedSuites = useMemo(() => (suitesData?.suites ?? []).filter((s) => s.group === 'shipped'), [suitesData]);
+  const selectedSuiteInfo = useMemo(
+    () => (suitesData?.suites ?? []).find((s) => s.suitePath === suite.trim()) ?? null,
+    [suitesData, suite]
+  );
 
   // Fetch 2-arm (`current` + `candidate`) cost preview strictly using LIVE destination models
   useEffect(() => {
@@ -399,6 +430,46 @@ export function MeasureCandidateModal({
 
               <label className="space-y-1">
                 <span className="font-medium text-foreground">Suite path</span>
+                {(generalSuites.length > 0 || targetedSuites.length > 0 || shippedSuites.length > 0) && (
+                  <select
+                    aria-label="Choose benchmark suite"
+                    className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
+                    value={selectedSuiteInfo ? selectedSuiteInfo.suitePath : '__custom__'}
+                    onChange={(e) => {
+                      if (e.target.value !== '__custom__') setSuite(e.target.value);
+                    }}
+                  >
+                    {generalSuites.length > 0 && (
+                      <optgroup label="Active default & general suites">
+                        {generalSuites.map((s) => (
+                          <option key={s.suitePath} value={s.suitePath}>
+                            {s.suitePath}
+                            {s.isActiveDefault ? ' (active default)' : ''}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                    {targetedSuites.length > 0 && (
+                      <optgroup label="Opt-in targeted suites">
+                        {targetedSuites.map((s) => (
+                          <option key={s.suitePath} value={s.suitePath}>
+                            {s.suitePath} ({s.tasks.length} {s.tasks.length === 1 ? 'task' : 'tasks'})
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                    {shippedSuites.length > 0 && (
+                      <optgroup label="Shipped release suites">
+                        {shippedSuites.map((s) => (
+                          <option key={s.suitePath} value={s.suitePath}>
+                            {s.suitePath}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                    <option value="__custom__">Custom suite path…</option>
+                  </select>
+                )}
                 <input
                   type="text"
                   aria-label="Evaluation suite path"
@@ -408,6 +479,24 @@ export function MeasureCandidateModal({
                 />
               </label>
             </div>
+
+            {selectedSuiteInfo && selectedSuiteInfo.unprovenTasks.length > 0 && (
+              <Alert className="border-warning/50 bg-warning/10 py-2" data-testid="unproven-suite-advisory">
+                <AlertTriangle className="size-4 text-warning-foreground" />
+                <AlertTitle className="text-xs font-semibold">
+                  Unproven custom task{selectedSuiteInfo.unprovenTasks.length === 1 ? '' : 's'} in selected suite
+                </AlertTitle>
+                <AlertDescription className="text-[11px] space-y-1">
+                  <div>
+                    The following task{selectedSuiteInfo.unprovenTasks.length === 1 ? '' : 's'} currently read{' '}
+                    <strong>not proven</strong> (no recorded <code>oracle</code> PASS + <code>nop</code> FAIL for this
+                    checksum in <code>cap_evals.harbor_trials</code>):{' '}
+                    <span className="font-mono">{selectedSuiteInfo.unprovenTasks.join(', ')}</span>.
+                  </div>
+                  <div>Advisory only — you can still launch, or run an oracle/nop proof first.</div>
+                </AlertDescription>
+              </Alert>
+            )}
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <label className="space-y-1">

@@ -17,6 +17,7 @@ export type AssistantDraftAction =
   | 'edit_prices'
   | 'edit_eval_suite'
   | 'draft_skill_version'
+  | 'draft_benchmark_task'
   | 'add_model_service'
   | 'rollback_part';
 

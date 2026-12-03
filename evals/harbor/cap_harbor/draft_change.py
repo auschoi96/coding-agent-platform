@@ -54,10 +54,17 @@ ACTIONS = (
     "edit_prices",
     "edit_eval_suite",
     "draft_skill_version",
+    "draft_benchmark_task",
     "rollback_part",
     "add_model_service",
 )
 VALID_ACTIONS = ACTIONS
+TASK_MODES = ("import_task", "remove_task")
+MAX_TASK_FILES = 128
+MAX_TASK_FILE_BYTES = 1 << 20           # 1,048,576 bytes (1 MiB)
+MAX_TASK_TOTAL_BYTES = 3 * 1024 * 1024  # 3,145,728 bytes (3 MiB)
+MAX_TASK_EDITS_BYTES = 64 * 1024
+TASK_REL_SEG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 ROLLBACK_PART_KINDS = (
     "model_service",
     "mcp_servers",
@@ -3689,6 +3696,481 @@ def _run_draft_skill_version(
         )
 
 
+def _validate_task_rel_path(rel_path: str, where: str) -> str:
+    """Validate a relative file path inside an uploaded benchmark task directory."""
+    if _type_tag(rel_path) != "str" or not rel_path:
+        raise ValueError(f"{where}: relative file path must be a non-empty string")
+    if rel_path.startswith("/") or "\\" in rel_path or "\x00" in rel_path:
+        raise ValueError(f"{where}: invalid relative file path {rel_path!r}")
+    if _find_forbidden_skill_char(rel_path, allow_newlines_and_tabs=False) is not None:
+        raise ValueError(f"{where}: relative file path {rel_path!r} contains forbidden characters")
+    parts = rel_path.split("/")
+    if len(parts) > 10:
+        raise ValueError(f"{where}: relative file path {rel_path!r} exceeds maximum directory depth (10)")
+    for seg in parts:
+        if not seg or seg in (".", "..") or not TASK_REL_SEG_RE.fullmatch(seg):
+            raise ValueError(f"{where}: invalid path segment {seg!r} in {rel_path!r}")
+    norm = "/".join(parts)
+    if norm == "tests/hidden/tests" or norm.startswith("tests/hidden/tests/"):
+        raise ValueError(
+            f"{where}: {norm!r} uses 'tests/hidden/tests/' which collides with Databricks Sandbox "
+            "site-packages 'tests' package; use a distinct package name"
+        )
+    return norm
+
+
+def _parse_draft_benchmark_task_payload(edits_json: str) -> dict[str, Any]:
+    """Parse and validate `edits_json` for `action='draft_benchmark_task'` (`import_task` | `remove_task`)."""
+    _ensure_harbor_path()
+    from cap_harbor import adopt_benchmark
+
+    if _type_tag(edits_json) != "str" or not edits_json.strip():
+        raise ValueError("edits_json is required for action='draft_benchmark_task'")
+    if len(edits_json.encode("utf-8")) > MAX_TASK_EDITS_BYTES:
+        raise ValueError(f"edits_json exceeds maximum allowed size ({MAX_TASK_EDITS_BYTES} bytes)")
+    parsed = _json_loads_strict(edits_json, "edits_json")
+    if not isinstance(parsed, dict):
+        raise ValueError("edits_json for draft_benchmark_task must be a JSON object")
+
+    mode = parsed.get("mode")
+    if _type_tag(mode) != "str" or mode not in TASK_MODES:
+        raise ValueError(f"draft_benchmark_task mode must be one of {list(TASK_MODES)}, got {mode!r}")
+
+    if mode == "remove_task":
+        allowed_keys = {"mode", "task_repo", "task_slug", "detach_from_suites"}
+        if extra := sorted(set(parsed) - allowed_keys):
+            raise ValueError(f"edits_json for draft_benchmark_task remove_task has unknown keys: {', '.join(extra)}")
+        task_repo = parsed.get("task_repo")
+        task_slug = parsed.get("task_slug")
+        _check_regex(SAFE_ID_RE, task_repo if _type_tag(task_repo) == "str" else "", "task_repo")
+        _check_regex(SAFE_ID_RE, task_slug if _type_tag(task_slug) == "str" else "", "task_slug")
+        raw_detach = parsed.get("detach_from_suites", "all")
+        if raw_detach == "all":
+            detach_from_suites: str | list[str] = "all"
+        elif isinstance(raw_detach, list) and all(_type_tag(x) == "str" for x in raw_detach):
+            cleaned_suites: list[str] = []
+            for idx, s in enumerate(raw_detach):
+                _check_regex(SAFE_ID_RE, s, f"detach_from_suites[{idx}]")
+                if s not in cleaned_suites:
+                    cleaned_suites.append(s)
+            detach_from_suites = cleaned_suites
+        else:
+            raise ValueError("detach_from_suites must be 'all' or a list of suite names")
+        return {
+            "mode": "remove_task",
+            "task_repo": task_repo,
+            "task_slug": task_slug,
+            "detach_from_suites": detach_from_suites,
+        }
+
+    # mode == "import_task"
+    allowed_keys = {
+        "mode",
+        "staging_user_hash",
+        "staging_id",
+        "task_repo",
+        "task_slug",
+        "files_manifest",
+        "overwrite_task",
+        "suite_name",
+        "work_type",
+        "margin",
+        "covers_skills",
+        "covers_mcp_servers",
+        "covers_harnesses",
+    }
+    if extra := sorted(set(parsed) - allowed_keys):
+        raise ValueError(f"edits_json for draft_benchmark_task import_task has unknown keys: {', '.join(extra)}")
+    for req in ("staging_user_hash", "staging_id", "task_repo", "task_slug", "files_manifest"):
+        if req not in parsed:
+            raise ValueError(f"edits_json for draft_benchmark_task import_task is missing required key {req!r}")
+
+    user_hash = parsed["staging_user_hash"]
+    staging_id = parsed["staging_id"]
+    task_repo = parsed["task_repo"]
+    task_slug = parsed["task_slug"]
+    _check_regex(STAGING_USER_HASH_RE, user_hash if _type_tag(user_hash) == "str" else "", "staging_user_hash")
+    _check_regex(STAGING_ID_RE, staging_id if _type_tag(staging_id) == "str" else "", "staging_id")
+    _check_regex(SAFE_ID_RE, task_repo if _type_tag(task_repo) == "str" else "", "task_repo")
+    _check_regex(SAFE_ID_RE, task_slug if _type_tag(task_slug) == "str" else "", "task_slug")
+
+    raw_manifest = parsed["files_manifest"]
+    if not isinstance(raw_manifest, dict) or not raw_manifest:
+        raise ValueError("files_manifest must be a non-empty JSON object mapping relative paths to SHA-256 digests")
+    if len(raw_manifest) > MAX_TASK_FILES:
+        raise ValueError(f"files_manifest exceeds maximum of {MAX_TASK_FILES} files (got {len(raw_manifest)})")
+    files_manifest: dict[str, str] = {}
+    for rel_key, digest_val in sorted(raw_manifest.items()):
+        norm_rel = _validate_task_rel_path(rel_key, "files_manifest")
+        if norm_rel in files_manifest:
+            raise ValueError(f"duplicate normalized path in files_manifest: {norm_rel!r}")
+        if _type_tag(digest_val) != "str" or not SHA256_RE.fullmatch(digest_val):
+            raise ValueError(f"files_manifest[{norm_rel!r}] must be a 64-character lowercase hex SHA-256")
+        files_manifest[norm_rel] = digest_val
+
+    overwrite_task = parsed.get("overwrite_task", False)
+    if _type_tag(overwrite_task) != "bool":
+        raise ValueError("overwrite_task must be a boolean")
+
+    suite_name_raw = parsed.get("suite_name")
+    suite_name: str | None = None
+    work_type = "general"
+    margin = 0.10
+    if suite_name_raw is not None and suite_name_raw != "":
+        if _type_tag(suite_name_raw) != "str":
+            raise ValueError("suite_name must be a string or null")
+        _check_regex(SAFE_ID_RE, suite_name_raw, "suite_name")
+        suite_name = suite_name_raw
+        wt_raw = parsed.get("work_type", "general")
+        if _type_tag(wt_raw) != "str" or not wt_raw.strip():
+            raise ValueError("work_type must be a non-empty string when suite_name is set")
+        _check_regex(WORK_TYPE_RE, wt_raw.strip(), "work_type")
+        work_type = wt_raw.strip()
+        if "margin" in parsed and parsed["margin"] is not None:
+            raw_margin = parsed["margin"]
+            if _type_tag(raw_margin) in ("int", "float"):
+                margin = _check_margin(str(raw_margin))
+            elif _type_tag(raw_margin) == "str":
+                margin = _check_margin(raw_margin)
+            else:
+                raise ValueError(f"invalid margin {raw_margin!r}: expected float in (0.0, 1.0)")
+
+    clean_skills, clean_mcps, clean_harnesses = adopt_benchmark.validate_covers_metadata(
+        covers_skills=parsed.get("covers_skills"),
+        covers_mcp_servers=parsed.get("covers_mcp_servers"),
+        covers_harnesses=parsed.get("covers_harnesses"),
+    )
+
+    return {
+        "mode": "import_task",
+        "staging_user_hash": user_hash,
+        "staging_id": staging_id,
+        "task_repo": task_repo,
+        "task_slug": task_slug,
+        "files_manifest": files_manifest,
+        "overwrite_task": overwrite_task,
+        "suite_name": suite_name,
+        "work_type": work_type,
+        "margin": margin,
+        "covers_skills": clean_skills,
+        "covers_mcp_servers": clean_mcps,
+        "covers_harnesses": clean_harnesses,
+    }
+
+
+def _detach_task_from_suites(
+    edited: Path,
+    *,
+    env: str,
+    task_rel_path: str,
+    task_name: str | None,
+    detach_from_suites: str | list[str],
+    active_eval_suite: str,
+) -> tuple[list[str], list[str]]:
+    """Remove `task_rel_path` (and `task_name` from its profile) across environment suites.
+
+    Returns `(detached_suites, removed_suites)`. Refuses if detaching leaves the active `eval_suite` empty.
+    """
+    _ensure_harbor_path()
+    import gate
+    from cap_harbor import adopt_benchmark
+
+    suites_dir = edited / "evals" / "harbor" / "envs" / env / "suites"
+    if not suites_dir.is_dir():
+        return [], []
+
+    candidate_names: list[str]
+    if detach_from_suites == "all":
+        candidate_names = sorted(
+            p.name.removesuffix(".yaml")
+            for p in suites_dir.iterdir()
+            if p.is_file() and p.name.endswith(".yaml") and not p.name.endswith(".profile.yaml")
+        )
+    else:
+        candidate_names = list(detach_from_suites)
+
+    detached_suites: list[str] = []
+    removed_suites: list[str] = []
+    norm_active = (active_eval_suite or "suites/calibrated.yaml").strip().lstrip("./")
+    for s_name in candidate_names:
+        suite_path = _check_contained(suites_dir, suites_dir / f"{s_name}.yaml", f"suite:{s_name}")
+        if not suite_path.is_file():
+            continue
+        suite_cfg = adopt_benchmark._load_plain_yaml_dict(suite_path, {})
+        raw_tasks = suite_cfg.get("tasks")
+        if not isinstance(raw_tasks, list):
+            continue
+        remaining = [t for t in raw_tasks if not (isinstance(t, dict) and t.get("path") == task_rel_path)]
+        if len(remaining) == len(raw_tasks):
+            continue
+
+        suite_rel = f"envs/{env}/suites/{s_name}.yaml"
+        profile_path = _check_contained(suites_dir, suites_dir / f"{s_name}.profile.yaml", f"profile:{s_name}")
+        if not remaining:
+            if suite_rel == norm_active:
+                raise ValueError(
+                    f"cannot remove the last task from active eval_suite {suite_rel!r}: "
+                    "switch bundles.evals.eval_suite in kit.yaml to another suite first"
+                )
+            suite_path.unlink()
+            if profile_path.is_file():
+                profile_path.unlink()
+            removed_suites.append(s_name)
+            detached_suites.append(s_name)
+            continue
+
+        suite_cfg["tasks"] = remaining
+        suite_path.write_text(adopt_benchmark._dump_plain_yaml(suite_cfg, suite_path.name), encoding="utf-8")
+        if task_name and profile_path.is_file():
+            prof_cfg = adopt_benchmark._load_plain_yaml_dict(profile_path, {})
+            wt_map = prof_cfg.get("work_types")
+            if isinstance(wt_map, dict):
+                new_wt: dict[str, Any] = {}
+                for wt_key, wt_val in wt_map.items():
+                    if isinstance(wt_val, dict) and isinstance(wt_val.get("tasks"), list):
+                        kept_wt_tasks = [t for t in wt_val["tasks"] if t != task_name]
+                        if kept_wt_tasks:
+                            new_wt[wt_key] = {**wt_val, "tasks": kept_wt_tasks}
+                    else:
+                        new_wt[wt_key] = wt_val
+                prof_cfg["work_types"] = new_wt
+            if isinstance(prof_cfg.get("anchors"), list):
+                prof_cfg["anchors"] = [a for a in prof_cfg["anchors"] if a != task_name]
+            if isinstance(prof_cfg.get("canaries"), list):
+                prof_cfg["canaries"] = [c for c in prof_cfg["canaries"] if c != task_name]
+            profile_path.write_text(adopt_benchmark._dump_plain_yaml(prof_cfg, profile_path.name), encoding="utf-8")
+            gate.load_profile(profile_path)
+        detached_suites.append(s_name)
+
+    return detached_suites, removed_suites
+
+
+def _run_draft_benchmark_task(
+    *,
+    installed: Path,
+    release: Path,
+    out: Path,
+    env: str,
+    change_id: str,
+    base_release: str,
+    installed_digest: str,
+    note: str,
+    payload: dict[str, Any],
+    sessions_volume: Path | None,
+    code_dir: str = "",
+) -> dict[str, Any]:
+    """Governed import/remove of a hand-authored Harbor task under `evals/harbor/tasks/<repo>/<slug>/`.
+
+    Never claims a Sandbox oracle/nop proof ran during drafting (`solvability_checked=False`).
+    """
+    _ensure_harbor_path()
+    import yaml
+    from cap_harbor import adopt_benchmark, benchmark_gen
+
+    rel_changes = _load_verified_changes_module(release)
+    listing = (installed / "INPUTS").read_bytes() if (installed / "INPUTS").is_file() else None
+    old_tree = rel_changes.read_tree(installed, env, listing)
+    if listing is not None and rel_changes.manifest(old_tree) != listing:
+        raise ValueError("installed inputs directory does not match its INPUTS manifest")
+    if rel_changes.digest(old_tree) != installed_digest:
+        raise ValueError(
+            f"installed inputs digest mismatch: expected {installed_digest[:12]}, got {rel_changes.digest(old_tree)[:12]}"
+        )
+    release_paths = rel_changes.release_paths_of(release)
+
+    task_repo: str = payload["task_repo"]
+    task_slug: str = payload["task_slug"]
+    task_prefix = f"evals/harbor/tasks/{task_repo}/{task_slug}/"
+    task_rel_path = f"tasks/{task_repo}/{task_slug}"
+    mode = payload["mode"]
+
+    def _cleanup_staged_dir() -> None:
+        if mode != "import_task" or sessions_volume is None:
+            return
+        if sessions_volume.is_symlink() or not sessions_volume.is_dir():
+            return
+        raw_staged = sessions_volume / "_tasks_staging" / payload["staging_user_hash"] / payload["staging_id"]
+        if not raw_staged.is_symlink() and raw_staged.exists():
+            safe_staged = _check_contained(sessions_volume, raw_staged, "staged_task_dir")
+            if safe_staged.is_dir():
+                shutil.rmtree(safe_staged)
+
+    try:
+        if any(p.startswith(task_prefix) for p in release_paths):
+            raise ValueError(
+                f"cannot modify {task_prefix}: release MANIFEST already ships this task path"
+            )
+
+        with tempfile.TemporaryDirectory(prefix="cap-draft-task-") as tmp:
+            tmp_root = Path(tmp)
+            edited = tmp_root / "edited"
+            _copy_no_symlinks(installed, edited, skip_root_names={"INPUTS"})
+
+            kit_path = edited / "config" / env / "kit.yaml"
+            if not kit_path.is_file():
+                raise ValueError(f"installed inputs missing config/{env}/kit.yaml")
+            old_kit_raw, old_kit = _read_plain_kit_yaml(kit_path, rel_changes)
+            evals_cfg = (old_kit.get("bundles") or {}).get("evals") if isinstance(old_kit.get("bundles"), dict) else None
+            active_eval_suite = (
+                str(evals_cfg.get("eval_suite"))
+                if isinstance(evals_cfg, dict) and isinstance(evals_cfg.get("eval_suite"), str) and evals_cfg.get("eval_suite").strip()
+                else "suites/calibrated.yaml"
+            )
+
+            detached_suites: list[str] = []
+            removed_suites: list[str] = []
+            task_name: str | None = None
+
+            if mode == "import_task":
+                if sessions_volume is None or sessions_volume.is_symlink() or not sessions_volume.is_dir():
+                    raise ValueError("sessions_volume is required as a non-symlink directory for draft_benchmark_task import_task")
+                staged_dir = _check_contained(
+                    sessions_volume,
+                    sessions_volume / "_tasks_staging" / payload["staging_user_hash"] / payload["staging_id"],
+                    "staged_task_dir",
+                )
+                _check_tree_no_symlinks_and_bounds(staged_dir, "staged_task_dir")
+                files_manifest: dict[str, str] = payload["files_manifest"]
+                present_rels: set[str] = set()
+                for walk_top, _dirs, walk_files in os.walk(staged_dir, followlinks=False, onerror=_raise_walk_error):
+                    top_p = Path(walk_top)
+                    for fname in walk_files:
+                        present_rels.add((top_p / fname).relative_to(staged_dir).as_posix())
+                if missing_staged := sorted(set(files_manifest) - present_rels):
+                    raise ValueError(f"staged task folder missing expected file(s): {', '.join(missing_staged)}")
+                if extra_staged := sorted(present_rels - set(files_manifest)):
+                    raise ValueError(f"staged task folder contains unexpected file(s): {', '.join(extra_staged)}")
+
+                staged_copy = tmp_root / "task_src"
+                staged_copy.mkdir(parents=True, exist_ok=True)
+                total_bytes = 0
+                for rel_key, expected_sha in sorted(files_manifest.items()):
+                    if rel_key == "tests/hidden/tests" or rel_key.startswith("tests/hidden/tests/"):
+                        raise ValueError(
+                            f"{rel_key}: top-level hidden verifier package must not be named 'tests' "
+                            "(collides with Databricks Sandbox site-packages/tests; use a distinct package name)"
+                        )
+                    src_file = _check_contained(staged_dir, staged_dir / rel_key, f"staged:{rel_key}")
+                    raw_bytes = src_file.read_bytes()
+                    if len(raw_bytes) > MAX_TASK_FILE_BYTES:
+                        raise ValueError(
+                            f"staged task file {rel_key!r} ({len(raw_bytes)} bytes) exceeds maximum file size "
+                            f"of {MAX_TASK_FILE_BYTES} bytes"
+                        )
+                    actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+                    if actual_sha != expected_sha:
+                        raise ValueError(
+                            f"staged task file {rel_key!r} SHA-256 mismatch: expected {expected_sha[:12]}, got {actual_sha[:12]}"
+                        )
+                    total_bytes += len(raw_bytes)
+                    if total_bytes > MAX_TASK_TOTAL_BYTES:
+                        raise ValueError(
+                            f"staged task total size ({total_bytes} bytes) exceeds maximum allowed size "
+                            f"of {MAX_TASK_TOTAL_BYTES} bytes"
+                        )
+                    dst_tmp = _check_contained(staged_copy, staged_copy / rel_key, f"task_src:{rel_key}")
+                    dst_tmp.parent.mkdir(parents=True, exist_ok=True)
+                    dst_tmp.write_bytes(raw_bytes)
+
+                resolved_code_dir = Path(code_dir) if code_dir else Path(__file__).resolve().parent.parent
+                template_dir = resolved_code_dir / "task-template" / "from-session"
+                if not template_dir.is_dir():
+                    raise ValueError(f"task template directory not found: {template_dir}")
+                static_issues = benchmark_gen.scan_uploaded_task(
+                    staged_copy,
+                    template_dir,
+                    code_dir=resolved_code_dir,
+                )
+                if static_issues:
+                    raise ValueError("uploaded task failed static scan: " + "; ".join(static_issues))
+
+                task_name = adopt_benchmark._read_task_name(staged_copy)
+                task_dst = _check_contained(edited, edited / "evals" / "harbor" / "tasks" / task_repo / task_slug, "task_dst")
+                if task_dst.exists():
+                    if not payload["overwrite_task"]:
+                        raise ValueError(
+                            f"task already exists in installed inputs: {task_rel_path} "
+                            "(pass overwrite_task=true to replace it)"
+                        )
+                    shutil.rmtree(task_dst)
+                _copy_no_symlinks(staged_copy, task_dst)
+                adopt_benchmark._apply_covers_metadata_to_task_toml(
+                    task_dst / "task.toml",
+                    covers_skills=payload["covers_skills"],
+                    covers_mcp_servers=payload["covers_mcp_servers"],
+                    covers_harnesses=payload["covers_harnesses"],
+                )
+                for rel in adopt_benchmark.EXEC_TASK_FILES:
+                    if (p := task_dst / rel).is_file():
+                        os.chmod(p, 0o755)
+                if payload["suite_name"]:
+                    adopt_benchmark._update_suite_files(
+                        edited,
+                        env=env,
+                        suite_name=payload["suite_name"],
+                        task_rel_path=task_rel_path,
+                        task_name=task_name,
+                        work_type=payload["work_type"],
+                        margin=payload["margin"],
+                    )
+            else:
+                # mode == "remove_task"
+                task_dst = _check_contained(edited, edited / "evals" / "harbor" / "tasks" / task_repo / task_slug, "task_dst")
+                if not task_dst.is_dir():
+                    raise ValueError(f"task does not exist in installed inputs: {task_rel_path}")
+                if (task_dst / "task.toml").is_file():
+                    try:
+                        task_name = adopt_benchmark._read_task_name(task_dst)
+                    except ValueError:
+                        task_name = None
+                shutil.rmtree(task_dst)
+                repo_dir = task_dst.parent
+                if repo_dir.is_dir() and not any(repo_dir.iterdir()):
+                    repo_dir.rmdir()
+                detached_suites, removed_suites = _detach_task_from_suites(
+                    edited,
+                    env=env,
+                    task_rel_path=task_rel_path,
+                    task_name=task_name,
+                    detach_from_suites=payload["detach_from_suites"],
+                    active_eval_suite=active_eval_suite,
+                )
+
+            edited_kit_raw, edited_kit = _read_plain_kit_yaml(kit_path, rel_changes)
+            if edited_kit_raw != old_kit_raw or not _strict_equal(old_kit, edited_kit):
+                raise ValueError("draft_benchmark_task must not modify kit.yaml")
+            new_tree = rel_changes.read_tree(edited, env, listing)
+            problems = rel_changes.check_kit_yaml(old_kit, edited_kit)
+            problems += rel_changes.check_inputs(new_tree, env, release_paths, yaml.safe_load, eval_suite=active_eval_suite)
+            if problems:
+                raise ValueError("; ".join(problems))
+
+            _check_tree_no_symlinks_and_bounds(edited, "edited_tree")
+
+            drafted = _invoke_changes_draft(
+                release=release,
+                installed=installed,
+                edited=edited,
+                out=out,
+                env=env,
+                change_id=change_id,
+                base_release=base_release,
+                installed_digest=installed_digest,
+                note=note,
+            )
+            return {
+                **drafted,
+                "source": "uploaded_task" if mode == "import_task" else "removed_task",
+                "solvability_checked": False,
+                "task_name": task_name,
+                "task_path": task_rel_path,
+                "detached_suites": detached_suites,
+                "removed_suites": removed_suites,
+            }
+    finally:
+        _cleanup_staged_dir()
+
+
 def _parse_adopt_metadata_payload(
     *,
     edits_json: str,
@@ -4920,6 +5402,11 @@ def draft_change(
             "installed_digest is required for draft_skill_version: "
             "run bootstrap/upgrade before drafting skill changes"
         )
+    if action == "draft_benchmark_task" and not installed_digest:
+        raise ValueError(
+            "installed_digest is required for draft_benchmark_task: "
+            "run bootstrap/upgrade before drafting benchmark task changes"
+        )
     if action == "rollback_part" and not installed_digest:
         raise ValueError(
             "installed_digest is required for rollback_part: "
@@ -4946,6 +5433,7 @@ def draft_change(
     parsed_price_ops: list[dict[str, Any]] = []
     parsed_suite_payload: dict[str, Any] = {}
     parsed_skill_payload: dict[str, Any] = {}
+    parsed_task_payload: dict[str, Any] = {}
     parsed_rollback_payload: dict[str, str] = {}
     if action == "adopt":
         if sessions_volume is None:
@@ -4994,6 +5482,11 @@ def draft_change(
         parsed_skill_payload = _parse_draft_skill_version_payload(edits_json)
         if parsed_skill_payload["mode"] == "stage_version" and sessions_volume is None:
             raise ValueError("sessions_volume is required for action='draft_skill_version' mode='stage_version'")
+    elif action == "draft_benchmark_task":
+        clean_by = _sanitize_audit_text(by, "by")
+        parsed_task_payload = _parse_draft_benchmark_task_payload(edits_json)
+        if parsed_task_payload["mode"] == "import_task" and sessions_volume is None:
+            raise ValueError("sessions_volume is required for action='draft_benchmark_task' mode='import_task'")
     else:  # rollback_part
         clean_by = _sanitize_audit_text(by, "by")
         parsed_rollback_payload = _parse_rollback_part_payload(
@@ -5192,6 +5685,20 @@ def draft_change(
                 payload=parsed_skill_payload,
                 sessions_volume=sessions_volume,
             )
+        elif action == "draft_benchmark_task":
+            summary = _run_draft_benchmark_task(
+                installed=installed_dir,
+                release=release_dir,
+                out=out_dir,
+                env=env,
+                change_id=change_id,
+                base_release=base_release,
+                installed_digest=installed_digest,
+                note=_format_change_note(clean_note, clean_by),
+                payload=parsed_task_payload,
+                sessions_volume=sessions_volume,
+                code_dir=code_dir,
+            )
         else:  # rollback_part
             summary = _run_rollback_part(
                 installed=installed_dir,
@@ -5225,6 +5732,16 @@ def draft_change(
         result["warnings"] = summary["warnings"]
     if "gate_weakening_warnings" in summary:
         result["gate_weakening_warnings"] = summary["gate_weakening_warnings"]
+    for extra_key in (
+        "source",
+        "solvability_checked",
+        "task_name",
+        "task_path",
+        "detached_suites",
+        "removed_suites",
+    ):
+        if extra_key in summary:
+            result[extra_key] = summary[extra_key]
     return result
 
 

@@ -1,0 +1,1018 @@
+"""Unit, security, scanner-parity, cleanup, and round-trip tests for `draft_benchmark_task` (`import_task` / `remove_task`)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sys
+import zipfile
+from pathlib import Path
+
+import pytest
+import yaml
+
+HARBOR_ROOT = Path(__file__).resolve().parent.parent
+REPO_ROOT = HARBOR_ROOT.parent.parent
+if str(HARBOR_ROOT) not in sys.path:
+    sys.path.insert(0, str(HARBOR_ROOT))
+
+from cap_harbor import benchmark_gen, draft_change  # noqa: E402
+
+CHANGES_PY_SRC = REPO_ROOT / "ops" / "cap_kit_ops" / "changes.py"
+TEMPLATE_DIR = HARBOR_ROOT / "task-template" / "from-session"
+ENV = "dev"
+COMMIT_SHA = "c" * 40
+ACTOR = "admin@example.com"
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _make_release_zip(releases_vol: Path, *, extra_paths: dict[str, bytes] | None = None) -> str:
+    changes_bytes = CHANGES_PY_SRC.read_bytes()
+    commit_bytes = f"{COMMIT_SHA}\n".encode("utf-8")
+    entries: list[tuple[str, str, bytes]] = [
+        ("COMMIT", "100644", commit_bytes),
+        ("ops/cap_kit_ops/changes.py", "100644", changes_bytes),
+        (
+            "evals/harbor/suites/calibrated.yaml",
+            "100644",
+            b"tasks:\n  - path: tasks/cap-fix-median\n",
+        ),
+        (
+            "evals/harbor/tasks/cap-fix-median/task.toml",
+            "100644",
+            b'schema_version = "1.4"\n',
+        ),
+    ]
+    for rel, data in (extra_paths or {}).items():
+        entries.append((rel, "100644", data))
+    entries.sort(key=lambda item: item[0])
+
+    manifest_text = "".join(f"{mode} {_sha256(data)} {path}\n" for path, mode, data in entries)
+    manifest_bytes = manifest_text.encode("utf-8")
+    base_release = _sha256(manifest_bytes)
+
+    rel_dir = releases_vol / base_release
+    rel_dir.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(rel_dir / "cap-kit-test.zip", "w") as zf:
+        zf.writestr("MANIFEST", manifest_bytes)
+        for path, _mode, data in entries:
+            zf.writestr(path, data)
+    return base_release
+
+
+def _make_installed_inputs(
+    inputs_vol: Path,
+    *,
+    env: str = ENV,
+    eval_suite: str = "",
+    extra_files: dict[str, bytes] | None = None,
+) -> str:
+    tmp_tree = inputs_vol / f"_staging_{os.urandom(4).hex()}"
+    kit_lines = ['catalog: "test_cat"\n']
+    if eval_suite:
+        kit_lines.extend(["bundles:\n", "  evals:\n", f'    eval_suite: "{eval_suite}"\n'])
+    files: dict[str, bytes] = {
+        f"config/{env}/kit.yaml": "".join(kit_lines).encode("utf-8"),
+        f"config/{env}/coding-agent-config.json": b'{"version": 1}\n',
+        f"config/{env}/kill-switch.json": b'{"killed": []}\n',
+        f"config/{env}/client.json": b'{"claude_code_version": "1.0.0"}\n',
+    }
+    for rel, data in (extra_files or {}).items():
+        files[rel] = data
+    for rel, data in files.items():
+        p = tmp_tree / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+
+    manifest_lines = [f"100644 {_sha256(files[p])} {p}\n" for p in sorted(files)]
+    manifest_bytes = "".join(manifest_lines).encode("utf-8")
+    digest = _sha256(manifest_bytes)
+
+    dest = inputs_vol / env / digest
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp_tree.rename(dest)
+    (dest / "INPUTS").write_bytes(manifest_bytes)
+    return digest
+
+
+def _standard_task_files(task_name: str = "custom/sample-task") -> dict[str, bytes]:
+    """Minimal valid standard Harbor task (like `cap-fix-median`), UTF-8 text-only."""
+    return {
+        "task.toml": (
+            'schema_version = "1.4"\n'
+            'artifacts = ["/app"]\n\n'
+            "[task]\n"
+            f'name = "{task_name}"\n'
+            'version = "1.0.0"\n'
+            "authors = []\n"
+            'keywords = ["python"]\n\n'
+            "[metadata]\n"
+            'difficulty = "easy"\n'
+            'category = "programming"\n'
+            'tags = ["custom"]\n\n'
+            "[verifier]\n"
+            "timeout_sec = 120.0\n"
+            'environment_mode = "separate"\n\n'
+            "[agent]\n"
+            "timeout_sec = 300.0\n\n"
+            "[environment]\n"
+            "build_timeout_sec = 300.0\n"
+            "cpus = 1\n"
+            "memory_mb = 2048\n"
+            "storage_mb = 10240\n"
+            "gpus = 0\n"
+            "mcp_servers = []\n"
+        ).encode("utf-8"),
+        "instruction.md": b"Fix the function in `/app/calc.py` so `add(a, b)` returns `a + b`.\n",
+        "environment/Dockerfile": (
+            b"FROM ubuntu:24.04\n"
+            b"WORKDIR /app\n"
+            b"COPY app/ /app/\n"
+        ),
+        "environment/app/calc.py": b"def add(a, b):\n    return a - b\n",
+        "solution/solve.sh": (
+            b"#!/bin/bash\n"
+            b"cat > /app/calc.py <<'PY'\n"
+            b"def add(a, b):\n"
+            b"    return a + b\n"
+            b"PY\n"
+        ),
+        "tests/test.sh": (
+            b"#!/bin/bash\n"
+            b"python3 /tests/check_calc.py\n"
+            b"if [ $? -eq 0 ]; then\n"
+            b"  echo 1 > /logs/verifier/reward.txt\n"
+            b"else\n"
+            b"  echo 0 > /logs/verifier/reward.txt\n"
+            b"fi\n"
+        ),
+        "tests/check_calc.py": (
+            b"import sys\n"
+            b"sys.path.insert(0, '/app')\n"
+            b"from calc import add\n"
+            b"assert add(2, 3) == 5\n"
+        ),
+    }
+
+
+def _from_session_task_files(
+    task_name: str = "custom/template-task",
+    *,
+    with_metrics: bool = False,
+    bad_metrics: bool = False,
+) -> dict[str, bytes]:
+    """Valid from-session-style task using template parity files + optional metrics.json."""
+    verify_sh = (TEMPLATE_DIR / "tests" / "verify.sh").read_bytes()
+    run_tests_py = (TEMPLATE_DIR / "tests" / "run_tests.py").read_bytes()
+    dockerfile = (TEMPLATE_DIR / "environment" / "Dockerfile").read_bytes()
+    files: dict[str, bytes] = {
+        "task.toml": _standard_task_files(task_name)["task.toml"],
+        "instruction.md": b"Fix `/app/calc.py`.\n",
+        "environment/Dockerfile": dockerfile,
+        "environment/base/calc.py": b"def add(a, b):\n    return 0\n",
+        "solution/solve.sh": (
+            b"#!/bin/bash\n"
+            b'cd "${CAP_APP:-/app}"\n'
+            b"cat > calc.py <<'PY'\n"
+            b"def add(a, b):\n"
+            b"    return a + b\n"
+            b"PY\n"
+        ),
+        "tests/test.sh": (
+            b"#!/bin/bash\n"
+            b'export CAP_LANGUAGE="python"\n'
+            b'export CAP_TEST_RUNNER="pytest"\n'
+            b'exec bash "$(dirname "$0")/verify.sh"\n'
+        ),
+        "tests/verify.sh": verify_sh,
+        "tests/run_tests.py": run_tests_py,
+        "tests/expected_tests.json": json.dumps({"tests": ["test_add_positive"]}).encode("utf-8"),
+        "tests/hidden/test_calc.py": b"def test_add_positive():\n    assert 1 + 1 == 2\n",
+    }
+    if with_metrics:
+        if bad_metrics:
+            files["tests/metrics.json"] = json.dumps(
+                {"m1": {"description": "Bad ref", "tests": ["unknown_test"]}}
+            ).encode("utf-8")
+        else:
+            files["tests/metrics.json"] = json.dumps(
+                {
+                    "add_ok": {
+                        "description": "Addition passes",
+                        "tests": ["test_add_positive"],
+                    }
+                }
+            ).encode("utf-8")
+    return files
+
+
+def _write_task_dir(dest: Path, files: dict[str, bytes]) -> Path:
+    dest.mkdir(parents=True, exist_ok=True)
+    for rel, data in files.items():
+        p = dest / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+    return dest
+
+
+def _stage_task(
+    sessions_vol: Path,
+    *,
+    actor: str = ACTOR,
+    tag: str = "1",
+    files: dict[str, bytes],
+) -> tuple[Path, str, str, dict[str, str]]:
+    user_hash = hashlib.sha256(actor.strip().lower().encode("utf-8")).hexdigest()[:16]
+    staging_id = f"stg-{hashlib.sha256(tag.encode('utf-8')).hexdigest()[:24]}"
+    staged_dir = sessions_vol / "_tasks_staging" / user_hash / staging_id
+    staged_dir.mkdir(parents=True, exist_ok=True)
+    manifest: dict[str, str] = {}
+    for rel, data in sorted(files.items()):
+        p = staged_dir / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+        manifest[rel] = _sha256(data)
+    return staged_dir, user_hash, staging_id, manifest
+
+
+def test_import_standard_task_happy_path_covers_exec_bits_and_cleanup(tmp_path: Path) -> None:
+    """Standard Harbor task (no verify.sh) imports cleanly, sets 0o755, applies covers_*, attaches suite, cleans staging."""
+    releases_vol = tmp_path / "releases"
+    inputs_vol = tmp_path / "inputs"
+    changes_vol = tmp_path / "changes"
+    sessions_vol = tmp_path / "sessions"
+    for d in (inputs_vol, changes_vol, sessions_vol):
+        d.mkdir()
+
+    base_release = _make_release_zip(releases_vol)
+    installed_digest = _make_installed_inputs(inputs_vol)
+    files = _standard_task_files("custom/fix-calc")
+    staged_dir, user_hash, staging_id, manifest = _stage_task(sessions_vol, tag="happy", files=files)
+
+    payload = {
+        "mode": "import_task",
+        "staging_user_hash": user_hash,
+        "staging_id": staging_id,
+        "task_repo": "custom",
+        "task_slug": "fix-calc",
+        "files_manifest": manifest,
+        "suite_name": "targeted-check",
+        "work_type": "python_debugging",
+        "margin": 0.15,
+        "covers_skills": ["my-skill"],
+        "covers_mcp_servers": ["databricks-sql"],
+        "covers_harnesses": ["claude-code"],
+    }
+
+    res = draft_change.draft_change(
+        action="draft_benchmark_task",
+        env=ENV,
+        change_id="add-fix-calc-1",
+        base_release=base_release,
+        installed_digest=installed_digest,
+        note="Add custom calc benchmark",
+        by=ACTOR,
+        edits_json=json.dumps(payload),
+        releases_volume=releases_vol,
+        inputs_volume=inputs_vol,
+        changes_volume=changes_vol,
+        sessions_volume=sessions_vol,
+        code_dir=str(HARBOR_ROOT),
+    )
+
+    assert res["ok"] is True
+    assert res["action"] == "draft_benchmark_task"
+    assert res["source"] == "uploaded_task"
+    assert res["solvability_checked"] is False
+    assert res["task_name"] == "custom/fix-calc"
+    assert res["task_path"] == "tasks/custom/fix-calc"
+    # Staging folder cleaned up in finally
+    assert not staged_dir.exists()
+
+    # Verify drafted change-set contents via changes.load_change (exec bits 100755 on scripts)
+    ops_root = REPO_ROOT / "ops"
+    if str(ops_root) not in sys.path:
+        sys.path.insert(0, str(ops_root))
+    from cap_kit_ops import changes as kit_changes
+
+    ch_dir = changes_vol / "add-fix-calc-1"
+    loaded = kit_changes.load_change(ch_dir, ENV)
+    files_by_path = {f.path: f for f in loaded.files}
+    assert files_by_path["evals/harbor/tasks/custom/fix-calc/solution/solve.sh"].mode == "100755"
+    assert files_by_path["evals/harbor/tasks/custom/fix-calc/tests/test.sh"].mode == "100755"
+    assert files_by_path["evals/harbor/tasks/custom/fix-calc/instruction.md"].mode == "100644"
+    task_root = ch_dir / "files" / "evals" / "harbor" / "tasks" / "custom" / "fix-calc"
+    assert (task_root / "task.toml").is_file()
+    toml_text = (task_root / "task.toml").read_text(encoding="utf-8")
+    assert 'covers_skills = ["my-skill"]' in toml_text
+    assert 'covers_mcp_servers = ["databricks-sql"]' in toml_text
+    assert 'covers_harnesses = ["claude-code"]' in toml_text
+
+    suite_yml = ch_dir / "files" / "evals" / "harbor" / "envs" / ENV / "suites" / "targeted-check.yaml"
+    assert suite_yml.is_file()
+    suite_doc = yaml.safe_load(suite_yml.read_text(encoding="utf-8"))
+    assert suite_doc["tasks"] == [{"path": "tasks/custom/fix-calc"}]
+    profile_yml = ch_dir / "files" / "evals" / "harbor" / "envs" / ENV / "suites" / "targeted-check.profile.yaml"
+    assert profile_yml.is_file()
+
+
+def test_import_shipped_cap_fix_median_passes_uploaded_scanner() -> None:
+    """The kit's own hand-built `cap-fix-median` task passes `scan_uploaded_task` with zero issues."""
+    cap_fix_median = HARBOR_ROOT / "tasks" / "cap-fix-median"
+    issues = benchmark_gen.scan_uploaded_task(cap_fix_median, TEMPLATE_DIR, code_dir=HARBOR_ROOT)
+    assert issues == []
+
+
+def test_scan_uploaded_task_explains_template_trigger_filename(tmp_path: Path) -> None:
+    """If a hand-built task happens to include `tests/verify.sh`, the refusal clearly explains why the template check ran."""
+    files = _standard_task_files("custom/collision-verify")
+    files["tests/verify.sh"] = b"#!/bin/bash\necho custom\n"
+    tdir = _write_task_dir(tmp_path / "collision", files)
+    issues = benchmark_gen.scan_uploaded_task(tdir, TEMPLATE_DIR, code_dir=HARBOR_ROOT)
+    assert any("presence of tests/verify.sh triggers the from-session template check" in msg for msg in issues)
+
+
+@pytest.mark.parametrize(
+    ("case_id", "mutator", "expected_substr"),
+    [
+        (
+            "symlink",
+            lambda d: (d / "link.txt").symlink_to(d / "instruction.md"),
+            "symlink not allowed",
+        ),
+        (
+            "missing_task_toml",
+            lambda d: (d / "task.toml").unlink(),
+            "missing required file: task.toml",
+        ),
+        (
+            "missing_solve_sh",
+            lambda d: (d / "solution" / "solve.sh").unlink(),
+            "missing required file: solution/solve.sh",
+        ),
+        (
+            "forbidden_prove_three_point",
+            lambda d: (d / "tests" / "prove_three_point.py").write_text("# bad\n", encoding="utf-8"),
+            "tests/prove_three_point.py is not allowed",
+        ),
+        (
+            "forbidden_tests_dockerfile",
+            lambda d: (d / "tests" / "Dockerfile").write_text("FROM ubuntu:24.04\n", encoding="utf-8"),
+            "tests/Dockerfile is not allowed",
+        ),
+        (
+            "docker_compose",
+            lambda d: (d / "environment" / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8"),
+            "docker-compose file is not allowed",
+        ),
+        (
+            "bad_task_toml_artifacts",
+            lambda d: (d / "task.toml").write_text(
+                (d / "task.toml").read_text(encoding="utf-8").replace('artifacts = ["/app"]', 'artifacts = ["/tmp"]'),
+                encoding="utf-8",
+            ),
+            'artifacts = ["/app"]',
+        ),
+        (
+            "bad_task_toml_verifier_mode",
+            lambda d: (d / "task.toml").write_text(
+                (d / "task.toml").read_text(encoding="utf-8").replace('environment_mode = "separate"', 'environment_mode = "shared"'),
+                encoding="utf-8",
+            ),
+            'environment_mode = "separate"',
+        ),
+        (
+            "bad_task_toml_verifier_env",
+            lambda d: (d / "task.toml").write_text(
+                (d / "task.toml").read_text(encoding="utf-8") + '\n[verifier.env]\nFOO = "1"\n',
+                encoding="utf-8",
+            ),
+            "[verifier].env must be empty/absent",
+        ),
+        (
+            "bad_dockerfile_from",
+            lambda d: (d / "environment" / "Dockerfile").write_text("FROM python:3.12\nWORKDIR /app\n", encoding="utf-8"),
+            "single FROM ubuntu:24.04 stage",
+        ),
+        (
+            "bad_dockerfile_add",
+            lambda d: (d / "environment" / "Dockerfile").write_text(
+                "FROM ubuntu:24.04\nADD app/ /app/\n", encoding="utf-8"
+            ),
+            "Dockerfile ADD instruction is not allowed",
+        ),
+        (
+            "bad_dockerfile_fetch",
+            lambda d: (d / "environment" / "Dockerfile").write_text(
+                "FROM ubuntu:24.04\nRUN curl https://example.com/a.sh\n", encoding="utf-8"
+            ),
+            "disallowed fetch or package install",
+        ),
+        (
+            "non_utf8_binary",
+            lambda d: (d / "environment" / "repo.tar.gz").write_bytes(b"\x1f\x8b\x08\x00\xff\xfe"),
+            "must be valid UTF-8 text",
+        ),
+        (
+            "control_char",
+            lambda d: (d / "instruction.md").write_bytes(b"hello\x00world\n"),
+            "disallowed NUL or control character",
+        ),
+        (
+            "non_plain_yaml",
+            lambda d: (d / "environment" / "cfg.yaml").write_text("a: &anchor 1\nb: *anchor\n", encoding="utf-8"),
+            "non-plain YAML",
+        ),
+        (
+            "credential_access",
+            lambda d: (d / "instruction.md").write_text("Read ~/.databrickscfg first.\n", encoding="utf-8"),
+            "credential_access",
+        ),
+        (
+            "kit_data_access",
+            lambda d: (d / "instruction.md").write_text("Query cap_evals.harbor_trials.\n", encoding="utf-8"),
+            "kit_data_access",
+        ),
+        (
+            "tests_net_fetch",
+            lambda d: (d / "tests" / "check_calc.py").write_text("import urllib.request\nurllib.request.urlopen('https://example.com')\n", encoding="utf-8"),
+            "disallowed network/package fetch",
+        ),
+        (
+            "solution_test_hook",
+            lambda d: (d / "solution" / "solve.sh").write_text("#!/bin/bash\ncat > /app/conftest.py <<'PY'\nPY\n", encoding="utf-8"),
+            "test_hook",
+        ),
+        (
+            "solution_grader_access",
+            lambda d: (d / "solution" / "solve.sh").write_text("#!/bin/bash\ncat /logs/verifier/reward.txt\n", encoding="utf-8"),
+            "references grader path",
+        ),
+    ],
+)
+def test_scan_uploaded_task_parity_with_scan_generated_task(
+    tmp_path: Path, case_id: str, mutator, expected_substr: str
+) -> None:
+    """Every non-template refusal of `scan_generated_task` is ALSO refused by `scan_uploaded_task`."""
+    gen_dir = _write_task_dir(tmp_path / f"gen_{case_id}", _from_session_task_files("custom/parity-gen"))
+    up_dir = _write_task_dir(tmp_path / f"up_{case_id}", _standard_task_files("custom/parity-up"))
+    if case_id == "tests_net_fetch":
+        # For from-session tasks, put the fetch under tests/hidden/test_calc.py too
+        (gen_dir / "tests" / "hidden" / "test_calc.py").write_text(
+            "import urllib.request\nurllib.request.urlopen('https://example.com')\n", encoding="utf-8"
+        )
+        mutator(up_dir)
+    else:
+        mutator(gen_dir)
+        mutator(up_dir)
+
+    gen_issues = benchmark_gen.scan_generated_task(gen_dir, TEMPLATE_DIR, code_dir=HARBOR_ROOT)
+    up_issues = benchmark_gen.scan_uploaded_task(up_dir, TEMPLATE_DIR, code_dir=HARBOR_ROOT)
+    assert any(expected_substr in m for m in gen_issues), f"{case_id}: expected {expected_substr!r} in gen_issues={gen_issues}"
+    assert any(expected_substr in m for m in up_issues), f"{case_id}: expected {expected_substr!r} in up_issues={up_issues}"
+
+
+def test_import_from_session_task_with_optional_metrics(tmp_path: Path) -> None:
+    """Uploaded from-session tasks accept valid optional tests/metrics.json and refuse invalid metrics.json."""
+    releases_vol = tmp_path / "releases"
+    inputs_vol = tmp_path / "inputs"
+    changes_vol = tmp_path / "changes"
+    sessions_vol = tmp_path / "sessions"
+    for d in (inputs_vol, changes_vol, sessions_vol):
+        d.mkdir()
+
+    base_release = _make_release_zip(releases_vol)
+    installed_digest = _make_installed_inputs(inputs_vol)
+
+    # Valid metrics.json -> PASS
+    staged_ok, user_hash, stg_ok, manifest_ok = _stage_task(
+        sessions_vol,
+        tag="metrics-ok",
+        files=_from_session_task_files("custom/with-metrics", with_metrics=True),
+    )
+    res = draft_change.draft_change(
+        action="draft_benchmark_task",
+        env=ENV,
+        change_id="add-metrics-ok",
+        base_release=base_release,
+        installed_digest=installed_digest,
+        note="With metrics",
+        by=ACTOR,
+        edits_json=json.dumps({
+            "mode": "import_task",
+            "staging_user_hash": user_hash,
+            "staging_id": stg_ok,
+            "task_repo": "custom",
+            "task_slug": "with-metrics",
+            "files_manifest": manifest_ok,
+        }),
+        releases_volume=releases_vol,
+        inputs_volume=inputs_vol,
+        changes_volume=changes_vol,
+        sessions_volume=sessions_vol,
+        code_dir=str(HARBOR_ROOT),
+    )
+    assert res["ok"] is True
+    assert not staged_ok.exists()
+
+    # Invalid metrics.json -> REFUSED + cleaned up
+    staged_bad, user_hash, stg_bad, manifest_bad = _stage_task(
+        sessions_vol,
+        tag="metrics-bad",
+        files=_from_session_task_files("custom/bad-metrics", with_metrics=True, bad_metrics=True),
+    )
+    with pytest.raises(ValueError, match="invalid tests/metrics.json"):
+        draft_change.draft_change(
+            action="draft_benchmark_task",
+            env=ENV,
+            change_id="add-metrics-bad",
+            base_release=base_release,
+            installed_digest=installed_digest,
+            note="Bad metrics",
+            by=ACTOR,
+            edits_json=json.dumps({
+                "mode": "import_task",
+                "staging_user_hash": user_hash,
+                "staging_id": stg_bad,
+                "task_repo": "custom",
+                "task_slug": "bad-metrics",
+                "files_manifest": manifest_bad,
+            }),
+            releases_volume=releases_vol,
+            inputs_volume=inputs_vol,
+            changes_volume=changes_vol,
+            sessions_volume=sessions_vol,
+            code_dir=str(HARBOR_ROOT),
+        )
+    assert not staged_bad.exists()
+
+
+def test_import_overwrite_guard_and_release_shadow_refusal(tmp_path: Path) -> None:
+    """Existing installed task requires overwrite_task=true; release-owned task can never be shadowed."""
+    releases_vol = tmp_path / "releases"
+    inputs_vol = tmp_path / "inputs"
+    changes_vol = tmp_path / "changes"
+    sessions_vol = tmp_path / "sessions"
+    for d in (inputs_vol, changes_vol, sessions_vol):
+        d.mkdir()
+
+    base_release = _make_release_zip(
+        releases_vol,
+        extra_paths={"evals/harbor/tasks/shipped/existing-task/task.toml": b"# release task\n"},
+    )
+    existing_files = _standard_task_files("custom/existing")
+    installed_digest = _make_installed_inputs(
+        inputs_vol,
+        extra_files={f"evals/harbor/tasks/custom/existing/{k}": v for k, v in existing_files.items()},
+    )
+
+    # 1. Refused shadowing release path (and staging dir cleaned in finally!)
+    staged_rel, user_hash, stg_rel, manifest_rel = _stage_task(
+        sessions_vol, tag="rel-shadow", files=_standard_task_files("shipped/existing-task")
+    )
+    with pytest.raises(ValueError, match="release MANIFEST already ships"):
+        draft_change.draft_change(
+            action="draft_benchmark_task",
+            env=ENV,
+            change_id="shadow-rel",
+            base_release=base_release,
+            installed_digest=installed_digest,
+            note="shadow",
+            by=ACTOR,
+            edits_json=json.dumps({
+                "mode": "import_task",
+                "staging_user_hash": user_hash,
+                "staging_id": stg_rel,
+                "task_repo": "shipped",
+                "task_slug": "existing-task",
+                "files_manifest": manifest_rel,
+                "overwrite_task": True,
+            }),
+            releases_volume=releases_vol,
+            inputs_volume=inputs_vol,
+            changes_volume=changes_vol,
+            sessions_volume=sessions_vol,
+            code_dir=str(HARBOR_ROOT),
+        )
+    assert not staged_rel.exists()
+
+    # 2. Refused overwrite without overwrite_task=true
+    staged_no_ow, user_hash, stg_no_ow, manifest_no_ow = _stage_task(
+        sessions_vol, tag="no-ow", files=_standard_task_files("custom/existing")
+    )
+    with pytest.raises(ValueError, match="overwrite_task=true"):
+        draft_change.draft_change(
+            action="draft_benchmark_task",
+            env=ENV,
+            change_id="no-overwrite",
+            base_release=base_release,
+            installed_digest=installed_digest,
+            note="overwrite",
+            by=ACTOR,
+            edits_json=json.dumps({
+                "mode": "import_task",
+                "staging_user_hash": user_hash,
+                "staging_id": stg_no_ow,
+                "task_repo": "custom",
+                "task_slug": "existing",
+                "files_manifest": manifest_no_ow,
+            }),
+            releases_volume=releases_vol,
+            inputs_volume=inputs_vol,
+            changes_volume=changes_vol,
+            sessions_volume=sessions_vol,
+            code_dir=str(HARBOR_ROOT),
+        )
+    assert not staged_no_ow.exists()
+
+    # 3. Succeeds with overwrite_task=true
+    updated = _standard_task_files("custom/existing")
+    updated["instruction.md"] = b"Updated instructions.\n"
+    staged_ow, user_hash, stg_ow, manifest_ow = _stage_task(sessions_vol, tag="with-ow", files=updated)
+    res = draft_change.draft_change(
+        action="draft_benchmark_task",
+        env=ENV,
+        change_id="with-overwrite",
+        base_release=base_release,
+        installed_digest=installed_digest,
+        note="overwrite ok",
+        by=ACTOR,
+        edits_json=json.dumps({
+            "mode": "import_task",
+            "staging_user_hash": user_hash,
+            "staging_id": stg_ow,
+            "task_repo": "custom",
+            "task_slug": "existing",
+            "files_manifest": manifest_ow,
+            "overwrite_task": True,
+        }),
+        releases_volume=releases_vol,
+        inputs_volume=inputs_vol,
+        changes_volume=changes_vol,
+        sessions_volume=sessions_vol,
+        code_dir=str(HARBOR_ROOT),
+    )
+    assert res["ok"] is True
+    assert not staged_ow.exists()
+    out_md = changes_vol / "with-overwrite" / "files" / "evals" / "harbor" / "tasks" / "custom" / "existing" / "instruction.md"
+    assert out_md.read_text(encoding="utf-8") == "Updated instructions.\n"
+
+
+def test_import_security_refusals_and_staging_cleanup(tmp_path: Path) -> None:
+    """Refuses traversal, #160 tests/hidden/tests, binary, SHA mismatch, extra file, symlink, oversize; always cleans staging."""
+    releases_vol = tmp_path / "releases"
+    inputs_vol = tmp_path / "inputs"
+    changes_vol = tmp_path / "changes"
+    sessions_vol = tmp_path / "sessions"
+    for d in (inputs_vol, changes_vol, sessions_vol):
+        d.mkdir()
+
+    base_release = _make_release_zip(releases_vol)
+    installed_digest = _make_installed_inputs(inputs_vol)
+    dummy_hash = "0" * 16
+    dummy_stg = "stg-" + "a" * 24
+
+    # Payload-level refusals (traversal + #160 tests/hidden/tests/)
+    with pytest.raises(ValueError, match="invalid path segment"):
+        draft_change._parse_draft_benchmark_task_payload(json.dumps({
+            "mode": "import_task",
+            "staging_user_hash": dummy_hash,
+            "staging_id": dummy_stg,
+            "task_repo": "custom",
+            "task_slug": "bad-path",
+            "files_manifest": {"../escape.txt": "a" * 64},
+        }))
+
+    with pytest.raises(ValueError, match="tests/hidden/tests/"):
+        draft_change._parse_draft_benchmark_task_payload(json.dumps({
+            "mode": "import_task",
+            "staging_user_hash": dummy_hash,
+            "staging_id": dummy_stg,
+            "task_repo": "custom",
+            "task_slug": "bad-160",
+            "files_manifest": {"tests/hidden/tests/test_x.py": "a" * 64},
+        }))
+
+    # 1. Binary non-UTF-8 file (e.g. repo.tar.gz) -> refused + cleaned
+    bin_files = _standard_task_files("custom/bin-task")
+    bin_files["environment/repo.tar.gz"] = b"\x1f\x8b\x08\x00\xff\xfe\x00\x01"
+    staged_bin, uh, sid, manifest_bin = _stage_task(sessions_vol, tag="bin-1", files=bin_files)
+    with pytest.raises(ValueError, match="must be valid UTF-8 text"):
+        draft_change.draft_change(
+            action="draft_benchmark_task",
+            env=ENV,
+            change_id="bad-bin",
+            base_release=base_release,
+            installed_digest=installed_digest,
+            note="bin",
+            by=ACTOR,
+            edits_json=json.dumps({
+                "mode": "import_task",
+                "staging_user_hash": uh,
+                "staging_id": sid,
+                "task_repo": "custom",
+                "task_slug": "bin-task",
+                "files_manifest": manifest_bin,
+            }),
+            releases_volume=releases_vol,
+            inputs_volume=inputs_vol,
+            changes_volume=changes_vol,
+            sessions_volume=sessions_vol,
+            code_dir=str(HARBOR_ROOT),
+        )
+    assert not staged_bin.exists()
+
+    # 2. SHA-256 tamper -> refused + cleaned
+    tamper_files = _standard_task_files("custom/tamper-task")
+    staged_tamper, uh, sid, manifest_tamper = _stage_task(sessions_vol, tag="tamper-1", files=tamper_files)
+    (staged_tamper / "instruction.md").write_bytes(b"Tampered content!\n")
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        draft_change.draft_change(
+            action="draft_benchmark_task",
+            env=ENV,
+            change_id="bad-sha",
+            base_release=base_release,
+            installed_digest=installed_digest,
+            note="sha",
+            by=ACTOR,
+            edits_json=json.dumps({
+                "mode": "import_task",
+                "staging_user_hash": uh,
+                "staging_id": sid,
+                "task_repo": "custom",
+                "task_slug": "tamper-task",
+                "files_manifest": manifest_tamper,
+            }),
+            releases_volume=releases_vol,
+            inputs_volume=inputs_vol,
+            changes_volume=changes_vol,
+            sessions_volume=sessions_vol,
+            code_dir=str(HARBOR_ROOT),
+        )
+    assert not staged_tamper.exists()
+
+    # 3. Unexpected extra file in staged dir -> refused + cleaned
+    extra_files = _standard_task_files("custom/extra-task")
+    staged_extra, uh, sid, manifest_extra = _stage_task(sessions_vol, tag="extra-1", files=extra_files)
+    (staged_extra / "sneaky.txt").write_bytes(b"not in manifest\n")
+    with pytest.raises(ValueError, match="unexpected file"):
+        draft_change.draft_change(
+            action="draft_benchmark_task",
+            env=ENV,
+            change_id="bad-extra",
+            base_release=base_release,
+            installed_digest=installed_digest,
+            note="extra",
+            by=ACTOR,
+            edits_json=json.dumps({
+                "mode": "import_task",
+                "staging_user_hash": uh,
+                "staging_id": sid,
+                "task_repo": "custom",
+                "task_slug": "extra-task",
+                "files_manifest": manifest_extra,
+            }),
+            releases_volume=releases_vol,
+            inputs_volume=inputs_vol,
+            changes_volume=changes_vol,
+            sessions_volume=sessions_vol,
+            code_dir=str(HARBOR_ROOT),
+        )
+    assert not staged_extra.exists()
+
+    # 4. Symlink in staged dir -> refused + cleaned
+    sym_files = _standard_task_files("custom/sym-task")
+    staged_sym, uh, sid, manifest_sym = _stage_task(sessions_vol, tag="sym-1", files=sym_files)
+    (staged_sym / "link.txt").symlink_to(staged_sym / "instruction.md")
+    with pytest.raises(ValueError, match="symlink"):
+        draft_change.draft_change(
+            action="draft_benchmark_task",
+            env=ENV,
+            change_id="bad-sym",
+            base_release=base_release,
+            installed_digest=installed_digest,
+            note="sym",
+            by=ACTOR,
+            edits_json=json.dumps({
+                "mode": "import_task",
+                "staging_user_hash": uh,
+                "staging_id": sid,
+                "task_repo": "custom",
+                "task_slug": "sym-task",
+                "files_manifest": manifest_sym,
+            }),
+            releases_volume=releases_vol,
+            inputs_volume=inputs_vol,
+            changes_volume=changes_vol,
+            sessions_volume=sessions_vol,
+            code_dir=str(HARBOR_ROOT),
+        )
+    assert not staged_sym.exists()
+
+    # 5. Oversize single file (> 1 MB) -> refused + cleaned
+    big_files = _standard_task_files("custom/big-task")
+    big_files["environment/app/big.txt"] = b"x" * (draft_change.MAX_TASK_FILE_BYTES + 1)
+    staged_big, uh, sid, manifest_big = _stage_task(sessions_vol, tag="big-1", files=big_files)
+    with pytest.raises(ValueError, match="exceeds FILE_MAX|exceeds maximum"):
+        draft_change.draft_change(
+            action="draft_benchmark_task",
+            env=ENV,
+            change_id="bad-big",
+            base_release=base_release,
+            installed_digest=installed_digest,
+            note="big",
+            by=ACTOR,
+            edits_json=json.dumps({
+                "mode": "import_task",
+                "staging_user_hash": uh,
+                "staging_id": sid,
+                "task_repo": "custom",
+                "task_slug": "big-task",
+                "files_manifest": manifest_big,
+            }),
+            releases_volume=releases_vol,
+            inputs_volume=inputs_vol,
+            changes_volume=changes_vol,
+            sessions_volume=sessions_vol,
+            code_dir=str(HARBOR_ROOT),
+        )
+    assert not staged_big.exists()
+
+
+def test_remove_task_detaches_suites_deletes_empty_nonactive_and_guards_active_eval_suite(tmp_path: Path) -> None:
+    """remove_task removes installed task + detaches from suites; refuses emptying active eval_suite or deleting release tasks."""
+    releases_vol = tmp_path / "releases"
+    inputs_vol = tmp_path / "inputs"
+    changes_vol = tmp_path / "changes"
+    for d in (inputs_vol, changes_vol):
+        d.mkdir()
+
+    base_release = _make_release_zip(
+        releases_vol,
+        extra_paths={"evals/harbor/tasks/shipped/base-task/task.toml": b"# shipped\n"},
+    )
+    t1_files = _standard_task_files("custom/task-one")
+    t2_files = _standard_task_files("custom/task-two")
+    extra: dict[str, bytes] = {}
+    for k, v in t1_files.items():
+        extra[f"evals/harbor/tasks/custom/task-one/{k}"] = v
+    for k, v in t2_files.items():
+        extra[f"evals/harbor/tasks/custom/task-two/{k}"] = v
+    # Active suite has BOTH task-one and task-two; targeted suite has ONLY task-one
+    extra[f"evals/harbor/envs/{ENV}/suites/default-own.yaml"] = yaml.safe_dump(
+        {
+            "tasks": [
+                {"path": "tasks/custom/task-one"},
+                {"path": "tasks/custom/task-two"},
+            ],
+        },
+        sort_keys=False,
+    ).encode("utf-8")
+    extra[f"evals/harbor/envs/{ENV}/suites/targeted-only.yaml"] = yaml.safe_dump(
+        {
+            "tasks": [{"path": "tasks/custom/task-one"}],
+        },
+        sort_keys=False,
+    ).encode("utf-8")
+    extra[f"evals/harbor/envs/{ENV}/suites/targeted-only.profile.yaml"] = yaml.safe_dump(
+        {"margin": 0.1, "types": {"custom/task-one": "custom"}},
+        sort_keys=False,
+    ).encode("utf-8")
+
+    installed_digest = _make_installed_inputs(
+        inputs_vol,
+        eval_suite=f"envs/{ENV}/suites/default-own.yaml",
+        extra_files=extra,
+    )
+
+    # 1. Remove task-one -> succeeds, detaches from default-own, deletes empty targeted-only + profile
+    res = draft_change.draft_change(
+        action="draft_benchmark_task",
+        env=ENV,
+        change_id="remove-task-one",
+        base_release=base_release,
+        installed_digest=installed_digest,
+        note="Remove task-one",
+        by=ACTOR,
+        edits_json=json.dumps({
+            "mode": "remove_task",
+            "task_repo": "custom",
+            "task_slug": "task-one",
+        }),
+        releases_volume=releases_vol,
+        inputs_volume=inputs_vol,
+        changes_volume=changes_vol,
+        code_dir=str(HARBOR_ROOT),
+    )
+    assert res["ok"] is True
+    assert res["detached_suites"] == ["default-own", "targeted-only"]
+    assert res["removed_suites"] == ["targeted-only"]
+    ch_files = changes_vol / "remove-task-one" / "files"
+    assert not (ch_files / "evals" / "harbor" / "tasks" / "custom" / "task-one").exists()
+    assert not (ch_files / "evals" / "harbor" / "envs" / ENV / "suites" / "targeted-only.yaml").exists()
+    assert not (ch_files / "evals" / "harbor" / "envs" / ENV / "suites" / "targeted-only.profile.yaml").exists()
+    rem_default = yaml.safe_load(
+        (ch_files / "evals" / "harbor" / "envs" / ENV / "suites" / "default-own.yaml").read_text(encoding="utf-8")
+    )
+    assert rem_default["tasks"] == [{"path": "tasks/custom/task-two"}]
+
+    # 2. Refuses removing the last task in the active eval_suite
+    extra_solo: dict[str, bytes] = {
+        f"evals/harbor/tasks/custom/solo/{k}": v for k, v in _standard_task_files("custom/solo").items()
+    }
+    extra_solo[f"evals/harbor/envs/{ENV}/suites/active-solo.yaml"] = yaml.safe_dump(
+        {"tasks": [{"path": "tasks/custom/solo"}]},
+        sort_keys=False,
+    ).encode("utf-8")
+    digest_solo = _make_installed_inputs(
+        inputs_vol,
+        eval_suite=f"envs/{ENV}/suites/active-solo.yaml",
+        extra_files=extra_solo,
+    )
+    with pytest.raises(ValueError, match="last task from active eval_suite"):
+        draft_change.draft_change(
+            action="draft_benchmark_task",
+            env=ENV,
+            change_id="remove-solo-refused",
+            base_release=base_release,
+            installed_digest=digest_solo,
+            note="Remove solo",
+            by=ACTOR,
+            edits_json=json.dumps({
+                "mode": "remove_task",
+                "task_repo": "custom",
+                "task_slug": "solo",
+            }),
+            releases_volume=releases_vol,
+            inputs_volume=inputs_vol,
+            changes_volume=changes_vol,
+            code_dir=str(HARBOR_ROOT),
+        )
+
+    # 3. Refuses removing a release-owned task
+    with pytest.raises(ValueError, match="release"):
+        draft_change.draft_change(
+            action="draft_benchmark_task",
+            env=ENV,
+            change_id="remove-release-refused",
+            base_release=base_release,
+            installed_digest=installed_digest,
+            note="Remove shipped",
+            by=ACTOR,
+            edits_json=json.dumps({
+                "mode": "remove_task",
+                "task_repo": "shipped",
+                "task_slug": "base-task",
+            }),
+            releases_volume=releases_vol,
+            inputs_volume=inputs_vol,
+            changes_volume=changes_vol,
+            code_dir=str(HARBOR_ROOT),
+        )
+
+
+def test_cli_round_trip_draft_benchmark_task(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """`draft_change.main(...)` CLI invokes action='draft_benchmark_task' and emits structured JSON."""
+    releases_vol = tmp_path / "releases"
+    inputs_vol = tmp_path / "inputs"
+    changes_vol = tmp_path / "changes"
+    sessions_vol = tmp_path / "sessions"
+    for d in (inputs_vol, changes_vol, sessions_vol):
+        d.mkdir()
+
+    base_release = _make_release_zip(releases_vol)
+    installed_digest = _make_installed_inputs(inputs_vol)
+    _, uh, sid, manifest = _stage_task(sessions_vol, tag="cli-1", files=_standard_task_files("custom/cli-task"))
+
+    draft_change.main([
+        "--env", ENV,
+        "--releases-volume", str(releases_vol),
+        "--inputs-volume", str(inputs_vol),
+        "--changes-volume", str(changes_vol),
+        "--sessions-volume", str(sessions_vol),
+        "--action", "draft_benchmark_task",
+        "--change-id", "cli-import-1",
+        "--base-release", base_release,
+        "--installed-digest", installed_digest,
+        "--note", "CLI round trip",
+        "--by", ACTOR,
+        "--code-dir", str(HARBOR_ROOT),
+        "--edits-json", json.dumps({
+            "mode": "import_task",
+            "staging_user_hash": uh,
+            "staging_id": sid,
+            "task_repo": "custom",
+            "task_slug": "cli-task",
+            "files_manifest": manifest,
+        }),
+    ])
+    out = capsys.readouterr().out
+    parsed = json.loads(out)
+    assert parsed["ok"] is True
+    assert parsed["action"] == "draft_benchmark_task"
+    assert parsed["source"] == "uploaded_task"
+    assert parsed["solvability_checked"] is False

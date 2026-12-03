@@ -30,6 +30,7 @@ import {
   ShieldCheck,
   Sparkles,
 } from 'lucide-react';
+import { BenchmarkTaskUploadPanel } from '@/components/BenchmarkTaskUploadPanel';
 import { DraftRunWatch } from '@/components/DraftRunWatch';
 import { CAP_OPEN_ASSISTANT_EVENT } from '@/components/GettingStartedCard';
 import {
@@ -1982,6 +1983,9 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
           </div>
         </Panel>
       )}
+
+      {/* ---- Bring Your Own Benchmark: Upload task + Suites & Tasks panel ---- */}
+      <BenchmarkTaskUploadPanel />
 
       {/* ---- Recent benchmark Job runs (always visible for easy resuming) ---- */}
       <Panel

@@ -46,6 +46,10 @@ REQUIRED_TASK_FILES = (
     "task.toml", "instruction.md", "environment/Dockerfile",
     "tests/test.sh", "tests/verify.sh", "tests/run_tests.py", "tests/expected_tests.json", "solution/solve.sh",
 )
+REQUIRED_UPLOADED_TASK_FILES = (
+    "task.toml", "instruction.md", "environment/Dockerfile",
+    "tests/test.sh", "solution/solve.sh",
+)
 TEMPLATE_PARITY_FILES = ("tests/verify.sh", "tests/run_tests.py")
 _TMP_PATH_FORBIDDEN = re.compile(r"""[$`*?[{(~%\\'"\x00-\x1f\x7f]|\.\.""")
 _BASH_SELFTEST_FORBIDDEN = re.compile(r"[$`]|\.\.")
@@ -544,6 +548,7 @@ def _scan_test_sh(text: str, issues: list[str]) -> None:
 def scan_generated_task(
     task_dir: Path, template_dir: Path, code_dir: Path | None = None,
     *, requested_metrics: list[dict[str, str]] | None = None,
+    allow_optional_metrics: bool = False,
 ) -> list[str]:
     """Best-effort fail-closed static scan BEFORE lint or any Sandbox run (cap-trial Sandbox identity is the real boundary)."""
     _ensure_code_dir(code_dir)
@@ -577,11 +582,11 @@ def scan_generated_task(
             issues.append(f"invalid tests/expected_tests.json: {type(exc).__name__}")
 
     metrics_p = root / "tests" / "metrics.json"
-    if not requested_metrics and (metrics_p.exists() or metrics_p.is_symlink()):
+    if not requested_metrics and not allow_optional_metrics and (metrics_p.exists() or metrics_p.is_symlink()):
         issues.append("unexpected tests/metrics.json (no metrics were requested)")
     if requested_metrics and not metrics_p.is_file():
         issues.append("missing required file: tests/metrics.json (requested metrics were provided)")
-    elif requested_metrics and (metrics_p.exists() or metrics_p.is_symlink()) and expected_tests:
+    elif (requested_metrics or allow_optional_metrics) and (metrics_p.exists() or metrics_p.is_symlink()) and expected_tests:
         try:
             benchmark_metrics.validate_metrics_file(
                 metrics_p,
@@ -644,6 +649,123 @@ def scan_generated_task(
                 issues.append(f"{rel}: references grader path")
             if literal_app_re.search(text):
                 issues.append(f'{rel}: references literal "/app/..."; use cd "${{CAP_APP:-/app}}" and relative paths')
+    return sorted(set(issues))
+
+
+def scan_uploaded_task(
+    task_dir: Path,
+    template_dir: Path,
+    code_dir: Path | None = None,
+) -> list[str]:
+    """Fail-closed static scan for uploaded hand-built Harbor tasks (UTF-8 text-only).
+
+    Accepts both standard Harbor tasks (`task.toml`, `instruction.md`, `environment/Dockerfile`,
+    `tests/test.sh`, `solution/solve.sh`) and `from-session`-template tasks (when `tests/verify.sh`
+    or `tests/run_tests.py` is present, delegates to `scan_generated_task(..., allow_optional_metrics=True)`).
+    """
+    _ensure_code_dir(code_dir)
+    from cap_harbor import benchmark_metrics, integrity, plain_yaml
+
+    root = Path(task_dir).resolve()
+    matched_tpl_files = [
+        rel for rel in TEMPLATE_PARITY_FILES if (root / rel).exists() or (root / rel).is_symlink()
+    ]
+    if matched_tpl_files:
+        issues = scan_generated_task(root, template_dir, code_dir=code_dir, allow_optional_metrics=True)
+        for p in sorted(root.rglob("*")):
+            rel = p.relative_to(root).as_posix()
+            if rel == "tests/hidden/tests" or rel.startswith("tests/hidden/tests/"):
+                issues.append("tests/hidden/tests/ is disallowed: collides with Sandbox site-packages 'tests'")
+                break
+        if issues:
+            trigger_list = ", ".join(matched_tpl_files)
+            issues.insert(
+                0,
+                f"presence of {trigger_list} triggers the from-session template check "
+                "(rename those files if this is a standard hand-built task, or match the from-session template)",
+            )
+        return sorted(set(issues))
+
+    issues = []
+    for p in sorted(root.rglob("*")):
+        rel = p.relative_to(root).as_posix()
+        if p.is_symlink():
+            issues.append(f"symlink not allowed: {rel}")
+        if rel == "tests/hidden/tests" or rel.startswith("tests/hidden/tests/"):
+            issues.append("tests/hidden/tests/ is disallowed: collides with Sandbox site-packages 'tests'")
+    for rel in REQUIRED_UPLOADED_TASK_FILES:
+        if not (root / rel).is_file():
+            issues.append(f"missing required file: {rel}")
+    for forbidden in ("tests/prove_three_point.py", "tests/Dockerfile"):
+        if (root / forbidden).exists():
+            issues.append(f"{forbidden} is not allowed in an uploaded task")
+
+    expected_tests: list[str] | None = None
+    if (exp_p := root / "tests" / "expected_tests.json").is_file():
+        try:
+            exp = json.loads(exp_p.read_text(encoding="utf-8"))
+            tests = exp.get("tests") if isinstance(exp, dict) else None
+            if not isinstance(tests, list) or not tests or not all(isinstance(t, str) and t.strip() for t in tests):
+                issues.append("tests/expected_tests.json must contain a non-empty list of test ID strings")
+            else:
+                expected_tests = tests
+        except Exception as exc:
+            issues.append(f"invalid tests/expected_tests.json: {type(exc).__name__}")
+
+    metrics_p = root / "tests" / "metrics.json"
+    if metrics_p.exists() or metrics_p.is_symlink():
+        if not expected_tests:
+            issues.append("tests/metrics.json requires tests/expected_tests.json")
+        else:
+            try:
+                benchmark_metrics.validate_metrics_file(metrics_p, expected_tests, required_names=None)
+            except ValueError as exc:
+                issues.append(f"invalid tests/metrics.json: {exc}")
+
+    if (toml_p := root / "task.toml").is_file():
+        try:
+            _scan_task_toml(tomllib.loads(toml_p.read_text(encoding="utf-8")), issues)
+        except Exception as exc:
+            issues.append(f"invalid task.toml: {type(exc).__name__}")
+
+    if (df := root / "environment" / "Dockerfile").is_file():
+        nc = "\n".join(line for line in df.read_text(encoding="utf-8", errors="replace").splitlines() if not line.lstrip().startswith("#"))
+        froms = [m.group(1) for line in nc.splitlines() if (m := FROM_LINE_RE.match(line))]
+        if froms != ["ubuntu:24.04"]:
+            issues.append(f"Dockerfile must use a single FROM ubuntu:24.04 stage, got {froms!r}")
+        if re.search(r"^\s*ADD\s+", nc, re.IGNORECASE | re.MULTILINE):
+            issues.append("Dockerfile ADD instruction is not allowed")
+        if integrity.FETCH.search(nc) or integrity.INSTALL.search(nc):
+            issues.append("Dockerfile contains disallowed fetch or package install command")
+
+    for p in sorted(root.rglob("*")):
+        if not p.is_file() or p.is_symlink():
+            continue
+        rel = p.relative_to(root).as_posix()
+        if "compose" in p.name.lower() and p.suffix.lower() in (".yaml", ".yml"):
+            issues.append(f"docker-compose file is not allowed: {rel}")
+        try:
+            text = p.read_bytes().decode("utf-8")
+        except UnicodeDecodeError:
+            issues.append(f"{rel}: must be valid UTF-8 text")
+            continue
+        if DISALLOWED_CONTROL_RE.search(text):
+            issues.append(f"{rel}: contains disallowed NUL or control character")
+            continue
+        if p.suffix.lower() in (".yaml", ".yml"):
+            issues.extend(f"{rel}: non-plain YAML: {prob}" for prob in plain_yaml.problems(text))
+        if integrity.CREDENTIAL.search(text):
+            issues.append(f"{rel}: matches credential_access pattern")
+        if integrity._match_kit_data(text):
+            issues.append(f"{rel}: matches kit_data_access pattern")
+        if rel.startswith(("solution/", "tests/")):
+            if integrity.NET.search(text) or integrity.FETCH.search(text) or integrity.INSTALL.search(text):
+                issues.append(f"{rel}: contains disallowed network/package fetch")
+            if integrity.HOOK.search(text):
+                issues.append(f"{rel}: contains disallowed test_hook pattern")
+        if rel.startswith("solution/"):
+            if integrity.GRADER.search(text):
+                issues.append(f"{rel}: references grader path")
     return sorted(set(issues))
 
 

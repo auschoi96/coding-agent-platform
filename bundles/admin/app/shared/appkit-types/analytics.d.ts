@@ -781,6 +781,27 @@ declare module "@databricks/appkit-ui/react" {
           table_name: string;
         }>;
       };
+    task_proof_status: {
+        name: "task_proof_status";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+        };
+        result: Array<{
+          /** @sqlType STRING */
+          task_name: string;
+          /** @sqlType STRING */
+          task_checksum: string;
+          /** @sqlType INT */
+          oracle_passed: number;
+          /** @sqlType INT */
+          nop_failed: number;
+          /** @sqlType TIMESTAMP */
+          last_oracle_at: string | null;
+          /** @sqlType TIMESTAMP */
+          last_nop_at: string | null;
+        }>;
+      };
     value_work_type_chips: {
         name: "value_work_type_chips";
         parameters: {

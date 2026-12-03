@@ -1,0 +1,346 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import type { Application, Request, Response } from 'express';
+import { describe, expect, it, vi } from 'vitest';
+import { prepareDraftBenchmarkTask, prepareRemoveBenchmarkTask } from './draft';
+import { sha256Hex } from './input-edits';
+import {
+  MAX_TASK_FILE_BYTES,
+  StagedTaskStore,
+  TaskStagingRefused,
+  computeHarborTaskChecksum,
+  listBenchmarkSuitesAndTasks,
+  normalizeUploadedTaskFiles,
+  parseActiveEvalSuiteFromKitYaml,
+  registerTaskStagingRoutes,
+  validateTaskRelPath,
+} from './tasks-staging';
+
+const REPO_ROOT = path.resolve(__dirname, '../../../..');
+
+function walkFilesSha256(rootDir: string, prefix = ''): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const entry of fs.readdirSync(rootDir, { withFileTypes: true })) {
+    const full = path.join(rootDir, entry.name);
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) {
+      for (const [k, v] of walkFilesSha256(full, rel)) {
+        out.set(k, v);
+      }
+    } else if (entry.isFile()) {
+      out.set(rel, sha256Hex(fs.readFileSync(full)));
+    }
+  }
+  return out;
+}
+
+function minimalTaskEntries(): Array<{ path: string; bytes: Buffer }> {
+  return [
+    {
+      path: 'my-task/task.toml',
+      bytes: Buffer.from(
+        'schema_version = "1.4"\nartifacts = ["/app"]\n\n[task]\nname = "custom/sample-task"\n\n[verifier]\nenvironment_mode = "separate"\n',
+        'utf8'
+      ),
+    },
+    { path: 'my-task/instruction.md', bytes: Buffer.from('Fix calc.\n', 'utf8') },
+    { path: 'my-task/environment/Dockerfile', bytes: Buffer.from('FROM ubuntu:24.04\nWORKDIR /app\n', 'utf8') },
+    { path: 'my-task/solution/solve.sh', bytes: Buffer.from('#!/bin/bash\necho ok\n', 'utf8') },
+    { path: 'my-task/tests/test.sh', bytes: Buffer.from('#!/bin/bash\necho 1 > /logs/verifier/reward.txt\n', 'utf8') },
+  ];
+}
+
+type RouteHandler = (req: Request, res: Response, next: () => void) => unknown;
+
+function makeMockApp() {
+  const routes = new Map<string, RouteHandler[]>();
+  const app: Application = Object.assign((() => {}) as never, {
+    get(p: string, ...handlers: RouteHandler[]) {
+      routes.set(`GET ${p}`, handlers);
+    },
+    post(p: string, ...handlers: RouteHandler[]) {
+      routes.set(`POST ${p}`, handlers);
+    },
+  });
+
+  async function invoke(method: 'GET' | 'POST', p: string, body: unknown = {}, headers: Record<string, string> = {}) {
+    const handlers = routes.get(`${method} ${p}`);
+    if (!handlers) throw new Error(`No handler for ${method} ${p}`);
+    let statusCode = 200;
+    let jsonBody: unknown = null;
+    const req: Request = {
+      body,
+      header: (k: string) => headers[k.toLowerCase()],
+    } as never;
+    const res: Response = {
+      status(code: number) {
+        statusCode = code;
+        return res;
+      },
+      json(data: unknown) {
+        jsonBody = data;
+        return res;
+      },
+    } as never;
+
+    for (const h of handlers) {
+      let nextCalled = false;
+      await h(req, res, () => {
+        nextCalled = true;
+      });
+      if (!nextCalled && jsonBody !== null) break;
+    }
+    return { status: statusCode, body: jsonBody };
+  }
+
+  return { app, invoke };
+}
+
+describe('computeHarborTaskChecksum', () => {
+  it('matches Harbor v0.26.0 dirhash Task.checksum on real evals/harbor/tasks/cap-fix-median', () => {
+    const taskDir = path.join(REPO_ROOT, 'evals/harbor/tasks/cap-fix-median');
+    const files = walkFilesSha256(taskDir);
+    expect(computeHarborTaskChecksum(files)).toBe('b341a6728fd2aa9c90acf5baa4f5c19c51541836efaa98fbac13b4b563f7adb6');
+  });
+});
+
+describe('validateTaskRelPath & normalizeUploadedTaskFiles', () => {
+  it('refuses path traversal and #160 tests/hidden/tests/ collision', () => {
+    expect(() => validateTaskRelPath('../escape.txt')).toThrow(TaskStagingRefused);
+    expect(() => validateTaskRelPath('/etc/passwd')).toThrow(TaskStagingRefused);
+    expect(() => validateTaskRelPath('tests/hidden/tests/test_a.py')).toThrow(/tests\/hidden\/tests/);
+  });
+
+  it('strips single wrapper directory and extracts task name and checksum', () => {
+    const norm = normalizeUploadedTaskFiles(minimalTaskEntries());
+    expect(norm.taskName).toBe('custom/sample-task');
+    expect(norm.suggestedRepo).toBe('custom');
+    expect(norm.suggestedSlug).toBe('sample-task');
+    expect(norm.files.map((f) => f.relPath)).toEqual([
+      'environment/Dockerfile',
+      'instruction.md',
+      'solution/solve.sh',
+      'task.toml',
+      'tests/test.sh',
+    ]);
+    expect(norm.taskChecksum).toMatch(/^[0-9a-f]{64}$/);
+    expect(norm.hasMetricsJson).toBe(false);
+    expect(norm.usesFromSessionTemplate).toBe(false);
+  });
+
+  it('refuses binary non-UTF-8 files (e.g. repo.tar.gz) with clear text-only message', () => {
+    const entries = [
+      ...minimalTaskEntries(),
+      { path: 'my-task/environment/repo.tar.gz', bytes: Buffer.from([0x1f, 0x8b, 0x08, 0x00, 0xff, 0xfe]) },
+    ];
+    expect(() => normalizeUploadedTaskFiles(entries)).toThrow(/UTF-8 text-only/);
+  });
+
+  it('refuses files over 1 MB and forbidden tests/prove_three_point.py', () => {
+    const big = [
+      ...minimalTaskEntries(),
+      { path: 'my-task/environment/big.txt', bytes: Buffer.alloc(MAX_TASK_FILE_BYTES + 1, 0x61) },
+    ];
+    expect(() => normalizeUploadedTaskFiles(big)).toThrow(/exceeds maximum file size/);
+
+    const forbidden = [
+      ...minimalTaskEntries(),
+      { path: 'my-task/tests/prove_three_point.py', bytes: Buffer.from('# bad\n', 'utf8') },
+    ];
+    expect(() => normalizeUploadedTaskFiles(forbidden)).toThrow(/prove_three_point\.py/);
+  });
+});
+
+describe('listBenchmarkSuitesAndTasks', () => {
+  it('separates active default general suite from opt-in targeted suites and reports honest proof status', async () => {
+    const taskOneFiles = new Map<string, string>([
+      ['task.toml', sha256Hex('[task]\nname = "custom/task-one"\n')],
+      ['instruction.md', sha256Hex('Do task 1\n')],
+    ]);
+    const taskTwoFiles = new Map<string, string>([
+      ['task.toml', sha256Hex('[task]\nname = "custom/task-two"\n')],
+      ['instruction.md', sha256Hex('Do task 2\n')],
+    ]);
+    const checksumOne = computeHarborTaskChecksum(taskOneFiles);
+    const checksumTwo = computeHarborTaskChecksum(taskTwoFiles);
+
+    const manifestLines = [
+      `100644 ${taskOneFiles.get('task.toml')} evals/harbor/tasks/custom/task-one/task.toml`,
+      `100644 ${taskOneFiles.get('instruction.md')} evals/harbor/tasks/custom/task-one/instruction.md`,
+      `100644 ${taskTwoFiles.get('task.toml')} evals/harbor/tasks/custom/task-two/task.toml`,
+      `100644 ${taskTwoFiles.get('instruction.md')} evals/harbor/tasks/custom/task-two/instruction.md`,
+      `100644 ${'a'.repeat(64)} evals/harbor/envs/prod/suites/own-work.yaml`,
+      `100644 ${'b'.repeat(64)} evals/harbor/envs/prod/suites/targeted-tool.yaml`,
+    ].join('\n');
+
+    const fakeInstallJson = Buffer.from(
+      JSON.stringify({
+        release: '1'.repeat(64),
+        status: 'installed',
+        inputs_digest: '2'.repeat(64),
+      }),
+      'utf8'
+    ).toString('base64');
+
+    const apiCall = vi.fn(() => Promise.resolve({ content: fakeInstallJson }));
+    const runSql = vi.fn((sql: string) => {
+      if (sql.includes('/kit.yaml')) {
+        return Promise.resolve([
+          ['catalog: "my_cat"\nbundles:\n  evals:\n    eval_suite: "envs/prod/suites/own-work.yaml"\n'],
+        ]);
+      }
+      if (sql.includes('/INPUTS')) {
+        return Promise.resolve([[manifestLines]]);
+      }
+      if (sql.includes('own-work.yaml')) {
+        return Promise.resolve([['tasks:\n  - path: tasks/custom/task-one\n']]);
+      }
+      if (sql.includes('targeted-tool.yaml')) {
+        return Promise.resolve([['tasks:\n  - path: tasks/custom/task-two\n']]);
+      }
+      if (sql.includes('task-one/task.toml')) {
+        return Promise.resolve([['[task]\nname = "custom/task-one"\n']]);
+      }
+      if (sql.includes('task-two/task.toml')) {
+        return Promise.resolve([['[task]\nname = "custom/task-two"\n']]);
+      }
+      if (sql.includes('cap_evals.harbor_trials')) {
+        return Promise.resolve([
+          ['custom/task-one', checksumOne, '1', '1', '2026-12-03T01:00:00Z', '2026-12-03T01:05:00Z'],
+          ['custom/task-two', checksumTwo, '1', '0', '2026-12-03T01:10:00Z', ''],
+        ]);
+      }
+      return Promise.resolve([]);
+    });
+
+    const res = await listBenchmarkSuitesAndTasks({
+      catalog: 'my_cat',
+      target: 'prod',
+      kitFolder: '/Workspace/cap/prod',
+      apiCall,
+      runSql,
+    });
+
+    expect(res.activeEvalSuite).toBe('envs/prod/suites/own-work.yaml');
+    expect(res.problem).toBeNull();
+    expect(res.proofQueryError).toBeNull();
+
+    const general = res.suites.find((s) => s.suitePath === 'envs/prod/suites/own-work.yaml');
+    const targeted = res.suites.find((s) => s.suitePath === 'envs/prod/suites/targeted-tool.yaml');
+    expect(general?.group).toBe('general');
+    expect(general?.isActiveDefault).toBe(true);
+    expect(general?.unprovenTasks).toEqual([]);
+    expect(targeted?.group).toBe('targeted');
+    expect(targeted?.isActiveDefault).toBe(false);
+    expect(targeted?.unprovenTasks).toEqual(['custom/task-two']);
+
+    const t1 = res.customTasks.find((t) => t.taskSlug === 'task-one');
+    const t2 = res.customTasks.find((t) => t.taskSlug === 'task-two');
+    expect(t1?.proofStatus).toBe('proven');
+    expect(t2?.proofStatus).toBe('not_proven');
+  });
+
+  it('parses active eval_suite from kit.yaml cleanly', () => {
+    expect(parseActiveEvalSuiteFromKitYaml('catalog: "c"\n')).toBe('suites/calibrated.yaml');
+    expect(
+      parseActiveEvalSuiteFromKitYaml(
+        'catalog: "c"\nbundles:\n  evals:\n    eval_suite: "envs/prod/suites/custom.yaml"\n'
+      )
+    ).toBe('envs/prod/suites/custom.yaml');
+  });
+});
+
+describe('POST /api/cc/benchmarks/stage-task route, StagedTaskStore & draft preparers', () => {
+  it('stages UTF-8 task via OBO putVolumeFile, enforces ownership, and prepares import/remove drafts with honest caveats', async () => {
+    const { app, invoke } = makeMockApp();
+    const putCalls: Array<{ path: string; overwrite?: boolean }> = [];
+    const store = new StagedTaskStore();
+
+    registerTaskStagingRoutes(
+      app,
+      async (_req, fn) => fn(),
+      {
+        catalog: 'my_cat',
+        target: 'prod',
+        kitFolder: '/Workspace/cap/prod',
+        workspaceUrl: 'https://x',
+        probeAppId: '',
+        warehouse: 'wh1',
+      },
+      {
+        stagedTaskStore: store,
+        oboRunSql: () => Promise.resolve([['alice@example.com']]),
+        putVolumeFile: (volPath, _bytes, opts) => {
+          putCalls.push({ path: volPath, overwrite: opts?.overwrite });
+          return Promise.resolve();
+        },
+      }
+    );
+
+    const body = {
+      files: minimalTaskEntries().map((e) => ({ path: e.path, contentBase64: e.bytes.toString('base64') })),
+    };
+    const resp = await invoke('POST', '/api/cc/benchmarks/stage-task', body);
+    expect(resp.status).toBe(201);
+    const data = resp.body as { staged: { stagingId: string; taskName: string } };
+    expect(data.staged.taskName).toBe('custom/sample-task');
+    expect(putCalls.length).toBe(5);
+    expect(putCalls.every((c) => c.overwrite === false && c.path.includes('/_tasks_staging/'))).toBe(true);
+
+    // Caller ownership enforced
+    expect(store.getForUser(data.staged.stagingId, 'alice@example.com').ok).toBe(true);
+    const wrongUser = store.getForUser(data.staged.stagingId, 'bob@example.com');
+    expect(wrongUser.ok).toBe(false);
+    if (!wrongUser.ok) expect(wrongUser.status).toBe(403);
+
+    // Prepare import_task targeting the active default suite -> includes both solvability_checked=false and active-suite baseline caveats
+    const fakeInstallJson = Buffer.from(
+      JSON.stringify({ release: '1'.repeat(64), status: 'installed', inputs_digest: '2'.repeat(64) }),
+      'utf8'
+    ).toString('base64');
+    const apiCall = vi.fn(() => Promise.resolve({ content: fakeInstallJson }));
+    const runSql = vi.fn(() =>
+      Promise.resolve([['catalog: "my_cat"\nbundles:\n  evals:\n    eval_suite: "envs/prod/suites/own-work.yaml"\n']])
+    );
+
+    const prepared = await prepareDraftBenchmarkTask({
+      catalog: 'my_cat',
+      target: 'prod',
+      kitFolder: '/Workspace/cap/prod',
+      apiCall,
+      runSql,
+      stagedTaskStore: store,
+      callerUserId: 'alice@example.com',
+      changeId: 'add-sample-task-1',
+      stagingId: data.staged.stagingId,
+      taskRepo: 'custom',
+      taskSlug: 'sample-task',
+      suiteName: 'own-work',
+      workType: 'general',
+      margin: 0.1,
+      note: 'Add custom task',
+    });
+    expect(prepared.mode).toBe('import_task');
+    expect(prepared.caveats.some((c) => c.includes('solvability_checked: false'))).toBe(true);
+    expect(prepared.caveats.some((c) => c.includes('active default suite'))).toBe(true);
+
+    const removed = await prepareRemoveBenchmarkTask({
+      catalog: 'my_cat',
+      target: 'prod',
+      kitFolder: '/Workspace/cap/prod',
+      apiCall,
+      runSql,
+      changeId: 'remove-sample-task-1',
+      taskRepo: 'custom',
+      taskSlug: 'sample-task',
+      note: 'Remove custom task',
+    });
+    expect(removed.mode).toBe('remove_task');
+    expect(JSON.parse(removed.editsJson)).toEqual({
+      mode: 'remove_task',
+      task_repo: 'custom',
+      task_slug: 'sample-task',
+      detach_from_suites: 'all',
+    });
+  });
+});

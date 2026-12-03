@@ -1214,4 +1214,31 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     ]);
     expect(sqlCols).toEqual(dtsCols);
   });
+
+  it('pins task_proof_status.obo.sql to harbor_trials oracle/nop aggregates only (zero prompts, analytics.d.ts parity)', () => {
+    const rawSql = fs.readFileSync(path.join(QUERIES_DIR, 'task_proof_status.obo.sql'), 'utf8');
+    const sql = stripSqlComments(rawSql);
+    expect(sql).toMatch(/cap_evals\.harbor_trials/i);
+    expect(sql).toMatch(/reward_valid\s*=\s*true/i);
+    expect(sql).toMatch(/harness\s+IN\s*\(\s*'oracle'\s*,\s*'nop'\s*\)/i);
+    expect(sql).not.toMatch(/\b(prompt|transcript|exception_message)\b/i);
+
+    const { columns, hasWildcard } = extractSelectOutputColumns(rawSql, schemas);
+    expect(hasWildcard).toBe(false);
+    const sqlCols = [...columns].sort();
+
+    const analyticsDts = fs.readFileSync(path.resolve(QUERIES_DIR, '../../shared/appkit-types/analytics.d.ts'), 'utf8');
+    const blockMatch = analyticsDts.match(/task_proof_status:\s*\{[\s\S]*?result:\s*Array<\{([\s\S]*?)\}>;/);
+    expect(blockMatch).not.toBeNull();
+    const dtsCols = [...blockMatch![1].matchAll(/^\s*([a-zA-Z_][a-zA-Z0-9_]*):/gm)].map((m) => m[1]).sort();
+    expect(sqlCols).toEqual([
+      'last_nop_at',
+      'last_oracle_at',
+      'nop_failed',
+      'oracle_passed',
+      'task_checksum',
+      'task_name',
+    ]);
+    expect(sqlCols).toEqual(dtsCols);
+  });
 });
