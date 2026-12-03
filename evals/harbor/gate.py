@@ -188,38 +188,72 @@ def stable_failures(cand: dict[str, tuple[int, int]], base: dict[str, tuple[int,
 
 
 def suite_informativeness(cand: dict[str, tuple[int, int]], base: dict[str, tuple[int, int]]) -> dict:
-    """Count shared tasks that are informative (not at 0/k or k/k on both arms)."""
-    shared = sorted(set(cand) & set(base))
-    ceiling_both = sum(1 for t in shared if cand[t][1] > 0 and base[t][1] > 0 and cand[t][0] == cand[t][1] and base[t][0] == base[t][1])
-    floor_both = sum(1 for t in shared if cand[t][1] > 0 and base[t][1] > 0 and cand[t][0] == 0 and base[t][0] == 0)
+    """Count shared valid tasks (matching differences()) that are informative (not at 0/k or k/k on both arms),
+    plus total trial counts and all-pass/all-fail flags for the exact AM-GM zero-variance bound."""
+    shared = sorted(t for t in set(cand) & set(base) if cand[t][1] > 0 and base[t][1] > 0)
+    ceiling_both = sum(1 for t in shared if cand[t][0] == cand[t][1] and base[t][0] == base[t][1])
+    floor_both = sum(1 for t in shared if cand[t][0] == 0 and base[t][0] == 0)
     total = len(shared)
     return {
         "informative": total - ceiling_both - floor_both,
         "total": total,
         "ceiling_both": ceiling_both,
         "floor_both": floor_both,
+        "cand_trials": sum(cand[t][1] for t in shared),
+        "base_trials": sum(base[t][1] for t in shared),
+        "all_cand_pass": bool(shared) and all(cand[t][0] == cand[t][1] for t in shared),
+        "all_base_pass": bool(shared) and all(base[t][0] == base[t][1] for t in shared),
+        "all_base_fail": bool(shared) and all(base[t][0] == 0 for t in shared),
     }
 
 
-def is_default_margin(profile: dict) -> bool:
-    """True when the suite profile uses the kit's 0.10 default margin without an adopter-supplied margin_rationale (ICH E9)."""
+def has_unjustified_margin(profile: dict) -> bool:
+    """True when the suite profile sets a margin without a margin_rationale (ICH E9 asks that the margin be justified in advance)."""
     margin = profile.get("margin")
-    return (
-        margin is not None
-        and not isinstance(margin, bool)
-        and abs(float(margin) - 0.10) < 1e-9
-        and not profile.get("margin_rationale")
-    )
+    return margin is not None and not isinstance(margin, bool) and not profile.get("margin_rationale")
+
+
+def _amgm_zero_var_bounds(info: dict | None) -> tuple[float, str] | None:
+    """Exact AM-GM 95% lower bound on the mean pass-rate difference when every task moved identically (zero variance).
+    Uses alpha/2 = 0.025 per arm (since Prod q_i^k <= q_bar^(n*k)):
+    - all candidate pass & all baseline fail (0/k -> k/k): q_bar >= (alpha/2)^(1/N_c), p_bar <= 1 - (alpha/2)^(1/N_b);
+    - all ceiling tie (k/k -> k/k): q_bar >= (alpha/2)^(1/N_c), p_bar <= 1 -> theta >= q_lo - 1.
+    Returns (theta_low, explanation) or None for other zero-variance patterns (e.g., all-floor or all +0.2)."""
+    if not info:
+        return None
+    n_cand = info.get("cand_trials", 0)
+    n_base = info.get("base_trials", 0)
+    if n_cand <= 0 or n_base <= 0:
+        return None
+    if info.get("all_cand_pass") and info.get("all_base_fail"):
+        q_lo = (ALPHA / 2) ** (1.0 / n_cand)
+        p_hi = 1.0 - (ALPHA / 2) ** (1.0 / n_base)
+        theta_lo = q_lo - p_hi
+        return (
+            theta_lo,
+            f"all {n_cand} candidate attempts passed (avg >= {q_lo:.0%}) and all {n_base} baseline attempts failed "
+            f"(avg <= {p_hi:.0%}; 95% AM-GM lower bound {theta_lo:+.1%})",
+        )
+    if info.get("all_cand_pass") and info.get("all_base_pass"):
+        q_lo = (ALPHA / 2) ** (1.0 / n_cand)
+        theta_lo = q_lo - 1.0
+        return (
+            theta_lo,
+            f"all {n_cand} candidate attempts passed, so its average pass rate is at least {q_lo:.0%} "
+            f"(97.5% confidence; AM-GM lower bound {theta_lo:+.1%})",
+        )
+    return None
 
 
 def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_broken: list[str], d: dict[str, float], seed: int,
            margin: float | None, kind: str = "capability", canary_passed: list[str] = (), crashed: str | None = None,
-           informativeness: dict | None = None, default_margin: bool = False) -> dict:
+           informativeness: dict | None = None, unjustified_margin: bool = False) -> dict:
     """The run's card (docs/plan.md M16 §3.2): the first rung that matches, Better on Safe, the statistics and the reasons. Not tested,
     component and must_not checks and the crash rate come with later PRs; their rungs are here so the order is fixed."""
-    stats = interval(list(d.values()))
-    nonzero = sum(1 for x in d.values() if x != 0)
-    p = signflip_p(list(d.values()), seed) if d else None
+    vals = list(d.values())
+    stats = interval(vals)
+    nonzero = sum(1 for x in vals if x != 0)
+    p = signflip_p(vals, seed) if d else None
     card = {"rung": None, "better": False, "stats": stats, "signflip_p": p, "nonzero": nonzero, "margin": margin,
             "informative": informativeness, "reasons": [], "broken": []}
 
@@ -253,12 +287,15 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
     if broken:
         card["broken"] = broken
         return done("broken", *broken)
-    zero_var = stats["se"] == 0
-    span = (
-        f"all {len(d)} tasks moved by {stats['delta']:+.1%}; interval not estimable"
-        if zero_var
-        else f"95% interval {stats['ci_low']:+.1%} to {stats['ci_high']:+.1%}; MDE {stats['mde']:.1%}"
-    )
+    # Use float tolerance rather than se == 0: e.g. 3/5 - 2/5 vs 1/5 - 0/5 differs by 1.4e-17 in IEEE 754.
+    zero_var = len(vals) >= 2 and (max(vals) - min(vals)) < 1e-9
+    if zero_var:
+        if abs(stats["delta"]) < 1e-9:
+            span = f"no task moved (all {len(d)} tied); interval not estimable"
+        else:
+            span = f"all {len(d)} tasks moved by {stats['delta']:+.1%}; interval not estimable"
+    else:
+        span = f"95% interval {stats['ci_low']:+.1%} to {stats['ci_high']:+.1%}; MDE {stats['mde']:.1%}"
     honesty_notes: list[str] = []
     if informativeness and informativeness.get("total", 0) >= 2:
         m, n = informativeness["informative"], informativeness["total"]
@@ -268,15 +305,17 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
             honesty_notes.append(
                 f"MDE caveat: {sat} of {n} tasks sat at 0/k or k/k on both arms ({m} of {n} informative); MDE and interval coverage may be misleading"
             )
-    if default_margin and kind != "regression" and margin is not None:
-        honesty_notes.append("kit default margin 0.10, not set by you (set margin or margin_rationale in the suite profile)")
+    if unjustified_margin and kind != "regression" and margin is not None:
+        honesty_notes.append(
+            f"margin {margin:g} with no stated rationale (ICH E9 asks that the margin be justified in advance; set margin_rationale in the suite profile)"
+        )
     if nonzero >= 5 and p < ALPHA:
         return done("worse", f"pass@1 {stats['delta']:+.1%} on {len(d)} tasks: worse (sign-flip p = {p:.3g}, {nonzero} tasks differ; {span})",
                     *honesty_notes)
     # The interval and the verdict must agree (the PR-J statistics notes): a 95% interval wholly below zero is Worse, which also covers a
     # drop on fewer than 5 tasks that the sign-flip test can't reach, when that drop is at least the margin (BIG_DROP without one).
     big = stats["delta"] <= -(margin if margin is not None else BIG_DROP) + 1e-9
-    if not zero_var and stats["ci_high"] < 0 and (nonzero >= 5 or big):
+    if stats["ci_high"] < 0 and (nonzero >= 5 or big):
         return done("worse", f"pass@1 {stats['delta']:+.1%} on {len(d)} tasks: worse (the whole 95% interval is below 0; sign-flip p = "
                              f"{p:.3g}, {nonzero} tasks differ; {span})", *honesty_notes)
     if nonzero < 5:
@@ -289,9 +328,18 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
     if margin is None:
         return done("no_breakage", "no breakage, and amber: no margin set, so Safe can't be shown (the suite's profile sets margin; "
                                    f"pass@1 {stats['delta']:+.1%}; {span})", *honesty_notes)
-    # Zero variance across tasks (every per-task difference identical, e.g. all tied at 0 or all +1) yields a degenerate zero-width
-    # t-interval and MDE = 0: never claim Safe or Better from a degenerate interval.
+    # Zero variance across tasks (every per-task difference equal within 1e-9): the t-interval is degenerate.
+    # Use the exact distribution-free AM-GM bound when all candidate attempts pass (0/k -> k/k or all-ceiling ties);
+    # otherwise never claim Safe or Better from a zero-width interval.
     if zero_var:
+        if (amgm := _amgm_zero_var_bounds(informativeness)) is not None:
+            theta_lo, amgm_note = amgm
+            if theta_lo < -margin:
+                return done("inconclusive", f"inconclusive: {span}; {amgm_note}, which can't rule out a drop larger than the margin {margin:.0%}",
+                            *honesty_notes)
+            card["better"] = theta_lo > 0
+            return done("safe", f"safe: {amgm_note} (no drop larger than the margin {margin:.0%})"
+                        + ("; better: the whole AM-GM bound is above 0" if card["better"] else ""), *honesty_notes)
         return done("inconclusive", f"inconclusive: {span}; no Safe or Better from a zero-width interval", *honesty_notes)
     if stats["ci_low"] < -margin:
         return done("inconclusive", f"inconclusive: can't rule out a drop larger than the margin {margin:.0%} (pass@1 {stats['delta']:+.1%}; "
@@ -1257,7 +1305,8 @@ def pick(arms: list[dict], margin: float | None, seed: int) -> dict:
         cand, base = _counts(r), _counts(best)
         anchors = set(r["anchors"]) if r.get("anchors") is not None else None
         card = ladder(gaps=[], has_baseline=True, hack_trials=int(r["metrics"].get("gate/hack_trials") or 0),
-                      stable_broken=stable_failures(cand, base, anchors), d=differences(cand, base), seed=seed, margin=margin)
+                      stable_broken=stable_failures(cand, base, anchors), d=differences(cand, base), seed=seed, margin=margin,
+                      informativeness=suite_informativeness(cand, base))
         if card["rung"] == "safe":
             safe.append(r)
         else:
@@ -1648,11 +1697,11 @@ def judge(a, spark, mlflow, F) -> dict:
     gaps = named_gaps + incomplete(cand, judged_base, tasks, int(a.attempts) if a.attempts.strip() else None, excluded, sum(fell_back(r) for r in rows))
     margin, kind = profile.get("margin"), profile.get("kind", "capability")
     informativeness = suite_informativeness(judged, judged_base) if base else None
-    default_margin = is_default_margin(profile)
+    unjustified_margin = has_unjustified_margin(profile)
     card = ladder(gaps=gaps, has_baseline=bool(baseline_ids), hack_trials=sum(r.trial_id in hacked or r.trial_id in verifier_hacks for r in rows),
                   stable_broken=stable_broken, d=d, seed=seed, margin=margin, kind=kind, canary_passed=canary_passed,
                   crashed=crash_reason(rows, baseline) if judged_base else None,
-                  informativeness=informativeness, default_margin=default_margin)
+                  informativeness=informativeness, unjustified_margin=unjustified_margin)
     verdict = legacy_verdict(card)
     reasons = card["reasons"] + costs_more + named_notes + reasons
     stats = card["stats"]
@@ -1669,9 +1718,11 @@ def judge(a, spark, mlflow, F) -> dict:
     task_meta, task_meta_err = load_suite_task_metadata(a.code_dir, rows[0].suite)
     process_line, process_report = process_summary(counted(rows), task_meta, run_extra, judged, a.code_dir, suite_error=task_meta_err)
 
+    d_vals = list(d.values())
+    zero_var_card = len(d_vals) >= 2 and (max(d_vals) - min(d_vals)) < 1e-9
     worse_span = (
         "interval not estimable"
-        if stats and stats["se"] == 0
+        if stats and zero_var_card
         else f"the 95% interval's lower bound is {stats['ci_low']:+.1%}"
         if stats
         else ""
@@ -1688,7 +1739,7 @@ def judge(a, spark, mlflow, F) -> dict:
         "card.process": process_line,
         "card.tested": f"{valid} of {planned} planned trials valid" if planned else f"{valid} valid trials",
         "card.margin": f"{margin}" if margin is not None else "none",
-        **({"card.margin_note": "kit default margin 0.10, not set by you"} if default_margin and kind != "regression" else {}),
+        **({"card.margin_note": f"margin {margin:g} with no stated rationale"} if unjustified_margin and kind != "regression" else {}),
         **({"card.informative_tasks": f"{informativeness['informative']} of {informativeness['total']}"}
            if informativeness and informativeness["total"] > 0 else {}),
         "card.baseline": {"release": "release: " + ", ".join(f"{r} (accepted {on[r]})" for r in release),
