@@ -83,6 +83,10 @@ SIGNALS = ("variant", "labels", "mcp_servers", "initial_context_tokens", "agent_
 
 STABLE_MIN = 3
 STABLE_FAILS = 2
+# When a suite profile omits `anchors` (anchors is None), the 2-of-k stable-task bar requires at least 15 passing baseline trials
+# (3 nights of 5, matching m15-calibration.md). On a thinner baseline such as a 5-v-5 arms run, a task at p=0.85 passes 5/5 44% of the
+# time and fails >=2/5 16.5% of the time, falsely reading Broken 9-30% of the time across an 8-10 task suite; fall back to all-fail.
+NO_ANCHOR_STABLE_MIN = 15
 # On fewer than 5 differing tasks an interval wholly below 0 is Worse only for a drop of at least the margin, or BIG_DROP without one:
 # the replay of recorded calibrated nights (docs/evidence/m16-gate.md) put the interval below 0 on about 1 unchanged night in 100 when
 # the near-zero tasks dipped together. What it gives up: a drop smaller than the margin on fewer than 5 tasks reads Safe or
@@ -172,13 +176,14 @@ def interval(d: list[float]) -> dict:
 
 def stable_failures(cand: dict[str, tuple[int, int]], base: dict[str, tuple[int, int]], anchors: set[str] | None = None) -> list[str]:
     """The stable tasks that broke: every valid baseline trial passed (at least STABLE_MIN of them), and at least STABLE_FAILS valid trials of
-    the run failed (all of them, if it has fewer). With anchors (the profile's), that bar holds for the anchors only; any other stable task
-    breaks only when every valid trial of the run failed (at least STABLE_FAILS): on a task that passes 90 to 97% of the time, 15 baseline
-    passes in a row are common and 2 failures of 5 aren't rare, but 5 of 5 are. Provisional (M16 §3.2: must-pass tasks set from each task's
-    record, once it has 15 clean trials)."""
+    the run failed (all of them, if it has fewer). With explicit anchors (the profile's), that 2-of-k bar holds for anchors only; when the
+    profile omits `anchors` (anchors is None), the 2-of-k bar applies only once the baseline has at least NO_ANCHOR_STABLE_MIN (15) passing
+    trials — on thinner baselines such as 5-v-5 arms runs it falls back to the all-fail rule (every valid trial failed, at least STABLE_FAILS)
+    so an unchanged p≈0.85 task does not false-flag Broken 9-30% of the time."""
     def broke(t):
         failed, n = cand[t][1] - cand[t][0], cand[t][1]
-        return failed >= min(STABLE_FAILS, n) if anchors is None or t in anchors else failed == n and failed >= STABLE_FAILS
+        use_two_fail_bar = (anchors is None and base[t][1] >= NO_ANCHOR_STABLE_MIN) or (anchors is not None and t in anchors)
+        return failed >= min(STABLE_FAILS, n) if use_two_fail_bar else failed == n and failed >= STABLE_FAILS
     return sorted(t for t in set(cand) & set(base) if base[t][1] >= STABLE_MIN and base[t][0] == base[t][1] and broke(t))
 
 

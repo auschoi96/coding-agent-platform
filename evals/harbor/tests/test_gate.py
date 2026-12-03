@@ -87,6 +87,19 @@ def test_anchors_two_bars():
     assert gate.stable_failures({"a": (3, 5), "b": (0, 5)}, b, anchors=set()) == ["b"]
 
 
+def test_no_anchors_thin_baseline_falls_back_to_all_fail_rule():
+    """P1 arms false-Broken guard (fails on 069243a9): when a profile omits `anchors` (anchors=None) and the baseline has
+    fewer than NO_ANCHOR_STABLE_MIN (15) trials (e.g. a 5-v-5 arms run), 2/5 failures must NOT break a task; only all-fail does."""
+    thin_base = {"a": (5, 5), "b": (5, 5), "c": (14, 14)}
+    cand = {"a": (3, 5), "b": (0, 5), "c": (3, 5)}
+    # On 069243a9 this returned ["a", "b", "c"] (9-30% false Broken on unchanged 5-v-5 arms runs).
+    assert gate.stable_failures(cand, thin_base, anchors=None) == ["b"]
+    # Explicit anchors still enforce the 2-of-5 bar even on a 5-trial baseline.
+    assert gate.stable_failures(cand, thin_base, anchors={"a"}) == ["a", "b"]
+    # A 15-trial rolling baseline with anchors=None keeps the 2-of-5 bar.
+    assert gate.stable_failures({"a": (3, 5)}, {"a": (15, 15)}, anchors=None) == ["a"]
+
+
 # The ladder (M16 §3.2), first match wins, and the verdict column it maps to.
 BASE40 = {f"t{i}": (15, 15) for i in range(40)}
 DROP40 = {f"t{i}": (2, 5) if i < 20 else (5, 5) for i in range(40)}
