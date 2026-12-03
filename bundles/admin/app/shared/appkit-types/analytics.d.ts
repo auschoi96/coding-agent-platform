@@ -320,6 +320,8 @@ declare module "@databricks/appkit-ui/react" {
           /** @sqlType STRING */
           card_broken: string;
           /** @sqlType STRING */
+          card_broken_kinds: string | null;
+          /** @sqlType STRING */
           card_comparison: string;
           /** @sqlType STRING */
           card_arm: string;
@@ -354,9 +356,11 @@ declare module "@databricks/appkit-ui/react" {
           /** @sqlType STRING */
           card_tie_score: string;
           /** @sqlType STRING */
-          card_tie_attempts: string;
+          card_tie_n: string;
           /** @sqlType STRING */
-          card_tie_min_attempts: string;
+          card_tie_n_min: string;
+          /** @sqlType STRING */
+          card_tie_margin_points: string;
         }>;
       };
     gateway_24h: {

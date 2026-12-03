@@ -7,6 +7,7 @@ SELECT run_id, harness, model, variant, suite, trigger, verdict, reasons, mde, p
   try_element_at(labels, 'card.costs_more') AS card_costs_more,
   try_element_at(labels, 'card.margin') AS card_margin,
   try_element_at(labels, 'card.broken') AS card_broken,
+  try_element_at(labels, 'card.broken_kinds') AS card_broken_kinds,
   try_element_at(labels, 'card.comparison') AS card_comparison,
   try_element_at(labels, 'card.arm') AS card_arm,
   try_element_at(labels, 'measurement_group') AS measurement_group,
@@ -24,8 +25,9 @@ SELECT run_id, harness, model, variant, suite, trigger, verdict, reasons, mde, p
   try_element_at(labels, 'card.tie_kind') AS card_tie_kind,
   try_element_at(labels, 'card.tie_task') AS card_tie_task,
   try_element_at(labels, 'card.tie_score') AS card_tie_score,
-  try_element_at(labels, 'card.tie_attempts') AS card_tie_attempts,
-  try_element_at(labels, 'card.tie_min_attempts') AS card_tie_min_attempts
+  try_element_at(labels, 'card.tie_n') AS card_tie_n,
+  try_element_at(labels, 'card.tie_n_min') AS card_tie_n_min,
+  try_element_at(labels, 'card.tie_margin_points') AS card_tie_margin_points
 FROM IDENTIFIER(:catalog || '.cap_evals.harbor_gate_results')
 QUALIFY row_number() OVER (PARTITION BY run_id ORDER BY gated_at DESC) = 1
 ORDER BY gated_at DESC

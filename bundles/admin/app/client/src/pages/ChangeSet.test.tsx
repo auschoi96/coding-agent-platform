@@ -1151,6 +1151,7 @@ describe('ChangeSetPage full applied inputs digest', () => {
           suite: 'suites/value-random-16.yaml',
           suite_role: 'value',
           measurement_group: 'grp-cs-1',
+          measurement_group_roles: 'value',
           launch_mode: 'measure_first',
           pre_registered_claim: 'better',
           verdict: 'improvement',

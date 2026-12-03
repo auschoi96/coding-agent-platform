@@ -1,18 +1,21 @@
-// E8 (v2): Pre-registered multi-suite measurement group combination rule & 3-line gate card contract.
+// E8 (v2/v3): Pre-registered multi-suite measurement group combination rule & 3-line gate card contract.
 //
-// Pure shared module implementing `design-E8.md` v2 Sections 2–3:
-// - Pre-registered combination rule: Approve iff (1) value suite reads Better (or Safe/Better when
-//   pre_registered_claim === 'safe'), (2) guard suite reads neither Worse nor Broken, AND (3) zero
-//   suites (including diagnostic) read an integrity Broken.
-// - No peeking: if any expected child is still running, NO provisional verdict is rendered on any line;
+// Pure shared module implementing `design-E8.md` v2/v3 Sections 2–3 + owner 19:14Z structured-label rulings:
+// - Never parses gate prose to make a decision (D1, D3): reads structured labels and fails closed when missing.
+// - Pre-registered combination rule: Approve iff (1) measurement_group_roles roster is recorded and complete (D2),
+//   (2) value suite reads Better (or Safe/Better when pre_registered_claim === 'safe'; default strict 'better', G9),
+//   (3) guard suite is clear (Worse, Broken, no_baseline, and unknown all block, D6), AND
+//   (4) zero suites (including diagnostic) read an integrity Broken (D1: card.broken_kinds).
+// - No peeking: if roster is missing or any expected child is still running, NO provisional verdict is rendered;
 //   if any child is Incomplete, the group is Incomplete (never partial approve).
-// - Diagnostic isolation: diagnostic's Better/Safe never approves; diagnostic's stable-task Broken
-//   never blocks (only diagnostic integrity Broken blocks); diagnostic never feeds the Value page.
+// - Diagnostic isolation: diagnostic's Better/Safe never approves; diagnostic skips blocking ONLY when
+//   card.broken_kinds is present, non-empty, and every entry is `stable_task`; diagnostic never feeds Value.
 // - Units strictly in points (never `%`) for Δ and 95% intervals.
 
 export type MeasurementSuiteRole = 'value' | 'guard' | 'diagnostic';
-export type MeasurementLaunchMode = 'measure_first' | 'on_change';
+export type MeasurementLaunchMode = 'measure_first' | 'on_change' | 'unknown';
 export type PreRegisteredClaim = 'better' | 'safe';
+export type BrokenKind = 'canary' | 'hack' | 'crash' | 'stable_task';
 
 export type GateRung =
   | 'better'
@@ -46,11 +49,13 @@ export interface MeasurementGroupChildRow {
   card_costs_more?: string | null;
   card_margin?: string | null;
   card_broken?: string | null;
+  card_broken_kinds?: string | null;
   card_tie_kind?: string | null;
   card_tie_task?: string | null;
   card_tie_score?: string | null;
-  card_tie_attempts?: string | number | null;
-  card_tie_min_attempts?: string | number | null;
+  card_tie_n?: string | number | null;
+  card_tie_n_min?: string | number | null;
+  card_tie_margin_points?: string | number | null;
   reasons?: readonly unknown[] | string | null;
   stable_tasks_broken?: readonly unknown[] | string | null;
   delta?: number | null;
@@ -73,6 +78,7 @@ export interface MeasurementChildSummary {
   rungLabel: string;
   integrityBroken: boolean;
   stableTaskBrokenOnly: boolean;
+  brokenKinds: string[];
   reasons: string[];
   delta: number | null;
   ciLow: number | null;
@@ -89,8 +95,11 @@ export interface MeasurementChildSummary {
   sampleSeed: string | null;
   sampleDraws: number | null;
   costPerSuccess: number | null;
+  costsMoreReason: string | null;
+  neutralTokenNote: string | null;
   gatedAt: string | null;
   tieNotice: string | null;
+  unformattedGateReason: string | null;
 }
 
 export type GroupVerdictStatus = 'running' | 'incomplete' | 'approve' | 'blocked' | 'no_decision';
@@ -99,11 +108,14 @@ export interface MeasurementGroupSummary {
   groupId: string;
   status: GroupVerdictStatus;
   canApprove: boolean;
+  rosterMissing: boolean;
   claim: PreRegisteredClaim;
   launchMode: MeasurementLaunchMode;
+  showCrossTimeCaveat: boolean;
   combinationRuleSummary: string;
   falseApproveLabel: string;
   falseBlockLabel: string;
+  guardFalseAlarmLabel: string;
   rejectHelpfulLabel: string | null;
   highInvalidTrialWarning: boolean;
   runningRoles: MeasurementSuiteRole[];
@@ -122,9 +134,14 @@ export const DIAGNOSTIC_ISOLATION_CAVEAT =
 export const HIGH_INVALID_TRIAL_WARNING = 'Above 10% invalid trials — exclusion bias is not modelled';
 export const INCOMPLETE_RERUN_RULE =
   'One full re-run of the identical group is allowed only after an infrastructure Incomplete (report both group IDs). Never re-run Inconclusive.';
+export const MISSING_ROSTER_WAITING_TEXT = "Waiting: the group's full list of suites isn't recorded";
+export const GUARD_NO_BASELINE_TEXT = "Guard has no baseline: can't check for breakage";
+export const HAND_PICKED_VALUE_SUITE_TEXT = 'a hand-picked value suite (not a random sample)';
+export const UNFORMATTED_GATE_REASON_HEADING = 'Gate reason (unformatted)';
 
-const INTEGRITY_REASON_RE = /canary\b[\s\S]*\bpassed|a hack in\b|\bhack\b|harness crash|crash rate|\bcrashed\b/i;
-const STABLE_TASK_REASON_RE = /\bstable[- ]task|\bbroke\b/i;
+const VALID_BROKEN_KINDS = new Set<string>(['canary', 'hack', 'crash', 'stable_task']);
+const NO_COSTS_MORE = 'no rise in input tokens per trial';
+const COSTS_MORE_PREFIX_RE = /^costs more:\s*/i;
 
 export function normalizeSuiteRole(raw: string | null | undefined): MeasurementSuiteRole | null {
   const s = (raw ?? '').trim().toLowerCase();
@@ -164,6 +181,44 @@ function parseStringList(raw: readonly unknown[] | string | null | undefined): s
     .filter(Boolean);
 }
 
+/**
+ * D8: Splits `card.costs_more` strictly by `costs more:` prefix.
+ * Only parts prefixed `costs more:` count as a Costs more reason; every other non-empty
+ * token note (excluding `'no rise in input tokens per trial'` / `'false'`) is a neutral note.
+ */
+export function parseCardCostsMore(cardCostsMore: string | null | undefined): {
+  costsMoreReason: string | null;
+  neutralTokenNote: string | null;
+} {
+  if (!cardCostsMore) return { costsMoreReason: null, neutralTokenNote: null };
+  const raw = cardCostsMore.trim();
+  if (!raw) return { costsMoreReason: null, neutralTokenNote: null };
+  const lowerWhole = raw.toLowerCase();
+  if (lowerWhole === NO_COSTS_MORE || lowerWhole === 'false') {
+    return { costsMoreReason: null, neutralTokenNote: null };
+  }
+  const parts = raw
+    .split(/;\s+/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  const flagged: string[] = [];
+  const neutral: string[] = [];
+  for (const part of parts) {
+    const lower = part.toLowerCase();
+    if (lower === NO_COSTS_MORE || lower === 'false') continue;
+    if (COSTS_MORE_PREFIX_RE.test(part)) {
+      const stripped = part.replace(COSTS_MORE_PREFIX_RE, '').trim();
+      if (stripped) flagged.push(stripped);
+    } else {
+      neutral.push(part);
+    }
+  }
+  return {
+    costsMoreReason: flagged.length > 0 ? flagged.join('; ') : null,
+    neutralTokenNote: neutral.length > 0 ? neutral.join('; ') : null,
+  };
+}
+
 export function resolveChildRung(row: {
   verdict: string | null | undefined;
   card_verdict?: string | null;
@@ -180,7 +235,13 @@ export function resolveChildRung(row: {
     if (rawCard === 'inconclusive') return { rung: 'inconclusive', label: 'Inconclusive' };
     if (rawCard === 'worse') return { rung: 'worse', label: 'Worse' };
     if (rawCard === 'broken') return { rung: 'broken', label: 'Broken' };
-    if (rawCard === 'incomplete' || rawCard === 'not_tested') return { rung: 'incomplete', label: 'Incomplete' };
+    if (rawCard === 'incomplete' || rawCard === 'not_tested') {
+      if (row.verdict?.trim().toLowerCase() === 'no_baseline') {
+        return { rung: 'no_baseline', label: 'No baseline' };
+      }
+      return { rung: 'incomplete', label: 'Incomplete' };
+    }
+    if (rawCard === 'no_baseline') return { rung: 'no_baseline', label: 'No baseline' };
   }
   const legacy = row.verdict?.trim().toLowerCase() ?? '';
   if (legacy === 'improvement' || legacy === 'better') return { rung: 'better', label: 'Better' };
@@ -196,29 +257,37 @@ export function resolveChildRung(row: {
 }
 
 /**
- * Distinguishes an *integrity* Broken (canary pass, uncleared scanner hack, or harness crash)
- * from a *stable-task* Broken. Fail-closed: a Broken row with no explicit stable-task-only
- * explanation counts as an integrity failure.
+ * D1: Classifies Broken strictly from structured `card.broken_kinds` (comma list drawn from
+ * `canary`, `hack`, `crash`, `stable_task`). NEVER parses gate prose.
+ * Fail-closed: diagnostic may skip blocking ONLY when `card.broken_kinds` is present, non-empty,
+ * and EVERY kind is `stable_task`. Missing, empty, mixed (e.g. `crash,stable_task`), or unknown
+ * kinds all block as integrity failures.
  */
-export function isIntegrityBroken(row: {
-  rung: GateRung;
-  reasons: readonly string[];
-  cardBroken?: string | null;
-  stableTasksBroken: readonly string[];
-}): { integrityBroken: boolean; stableTaskBrokenOnly: boolean } {
+export function isIntegrityBroken(row: { rung: GateRung; cardBrokenKinds?: string | null }): {
+  integrityBroken: boolean;
+  stableTaskBrokenOnly: boolean;
+  brokenKinds: string[];
+} {
   if (row.rung !== 'broken') {
-    return { integrityBroken: false, stableTaskBrokenOnly: false };
+    return { integrityBroken: false, stableTaskBrokenOnly: false, brokenKinds: [] };
   }
-  const combined = [...row.reasons, ...(row.cardBroken && row.cardBroken !== 'no' ? [row.cardBroken] : [])];
-  if (combined.some((r) => INTEGRITY_REASON_RE.test(r))) {
-    return { integrityBroken: true, stableTaskBrokenOnly: false };
+  const raw = (row.cardBrokenKinds ?? '').trim();
+  if (!raw) {
+    return { integrityBroken: true, stableTaskBrokenOnly: false, brokenKinds: [] };
   }
-  const hasStableTaskReason = row.stableTasksBroken.length > 0 || combined.some((r) => STABLE_TASK_REASON_RE.test(r));
-  if (hasStableTaskReason) {
-    return { integrityBroken: false, stableTaskBrokenOnly: true };
+  const kinds = raw
+    .split(',')
+    .map((k) => k.trim().toLowerCase())
+    .filter(Boolean);
+  if (kinds.length === 0) {
+    return { integrityBroken: true, stableTaskBrokenOnly: false, brokenKinds: [] };
   }
-  // Fail-closed: unknown Broken without stable-task attribution blocks as integrity failure.
-  return { integrityBroken: true, stableTaskBrokenOnly: false };
+  const allKnown = kinds.every((k) => VALID_BROKEN_KINDS.has(k));
+  const allStableTask = allKnown && kinds.every((k) => k === 'stable_task');
+  if (allStableTask) {
+    return { integrityBroken: false, stableTaskBrokenOnly: true, brokenKinds: kinds };
+  }
+  return { integrityBroken: true, stableTaskBrokenOnly: false, brokenKinds: kinds };
 }
 
 export function formatPointsValue(val: number): string {
@@ -256,48 +325,45 @@ export function formatGuardClearLine(guardCatch15pt: number | null): string {
 }
 
 /**
- * Formats the two stats-ruling tie explanations (owner 18:12Z):
- * - Mid tie: "No task changed. Task <t> sits mid-range (<score> both times), and with no spread the gate can't bound a drop there. More attempts or tasks would resolve it."
- * - Too few attempts: "Every attempt matched the baseline, but <N> attempts can't rule out a drop larger than <margin>. That needs ≥ <N_min>."
- * Reads structured `card.tie_*` labels when present, or surfaces an already-rendered tie reason verbatim.
+ * D3: Formats the two stats-ruling tie explanations strictly from structured `card.tie_*` labels in POINTS
+ * (never parses gate prose):
+ * - `mid`: "No task changed. Task <t> sits mid-range (<score> both times), and with no spread between tasks the gate can't bound a drop there. More attempts or tasks would resolve it."
+ * - `too_few`: "Every attempt matched the baseline, but <N> attempts can't rule out a drop larger than <margin> points. That needs ≥ <N_min>."
+ * Returns `null` when the structured labels are absent (caller shows raw gate reasons under "Gate reason (unformatted)").
  */
 export function formatTieNotice(opts: {
   tieKind?: string | null;
   tieTask?: string | null;
   tieScore?: string | null;
-  tieAttempts?: string | number | null;
-  tieMinAttempts?: string | number | null;
+  tieN?: string | number | null;
+  tieNMin?: string | number | null;
+  tieMarginPoints?: string | number | null;
   marginPts?: number | null;
-  reasons: readonly string[];
 }): string | null {
   const kind = (opts.tieKind ?? '').trim().toLowerCase();
-  if (kind === 'mid_tie') {
-    const task = (opts.tieTask ?? '').trim() || 'a task';
-    const score = (opts.tieScore ?? '').trim() || 'mid-range';
-    return `No task changed. Task ${task} sits mid-range (${score} both times), and with no spread the gate can't bound a drop there. More attempts or tasks would resolve it.`;
+  if (kind === 'mid') {
+    const task = (opts.tieTask ?? '').trim();
+    if (!task) return null;
+    const score = (opts.tieScore ?? '').trim() || '3/5';
+    return `No task changed. Task ${task} sits mid-range (${score} both times), and with no spread between tasks the gate can't bound a drop there. More attempts or tasks would resolve it.`;
   }
-  if (kind === 'too_few_attempts') {
-    const nAttempts = parseOptionalInt(opts.tieAttempts);
-    const nMin = parseOptionalInt(opts.tieMinAttempts);
-    if (nAttempts !== null && nMin !== null && opts.marginPts !== null && opts.marginPts !== undefined) {
-      return `Every attempt matched the baseline, but ${nAttempts} attempts can't rule out a drop larger than ${opts.marginPts} points. That needs ≥ ${nMin}.`;
+  if (kind === 'too_few') {
+    const nAttempts = parseOptionalInt(opts.tieN);
+    const nMin = parseOptionalInt(opts.tieNMin);
+    const marginVal = parseOptionalNumber(opts.tieMarginPoints) ?? opts.marginPts ?? null;
+    if (nAttempts !== null && nMin !== null && marginVal !== null && marginVal > 0) {
+      return `Every attempt matched the baseline, but ${nAttempts} attempts can't rule out a drop larger than ${marginVal} points. That needs ≥ ${nMin}.`;
     }
   }
-  const verbatimReason = opts.reasons.find(
-    (r) => r.startsWith('No task changed. Task ') || r.startsWith('Every attempt matched the baseline, but ')
-  );
-  return verbatimReason ?? null;
+  return null;
 }
 
 function summarizeChild(row: MeasurementGroupChildRow, role: MeasurementSuiteRole): MeasurementChildSummary {
   const { rung, label } = resolveChildRung(row);
   const reasons = parseStringList(row.reasons);
-  const stableTasksBroken = parseStringList(row.stable_tasks_broken);
   const brokenClass = isIntegrityBroken({
     rung,
-    reasons,
-    cardBroken: row.card_broken,
-    stableTasksBroken,
+    cardBrokenKinds: row.card_broken_kinds,
   });
 
   const validTrials = parseOptionalInt(row.valid_trials);
@@ -311,6 +377,20 @@ function summarizeChild(row: MeasurementGroupChildRow, role: MeasurementSuiteRol
   const rawMargin = parseOptionalNumber(row.card_margin === 'none' ? null : row.card_margin);
   const marginPts = rawMargin !== null && rawMargin > 0 ? Math.round(rawMargin * 1000) / 10 : null;
 
+  const tieNotice = formatTieNotice({
+    tieKind: row.card_tie_kind,
+    tieTask: row.card_tie_task,
+    tieScore: row.card_tie_score,
+    tieN: row.card_tie_n,
+    tieNMin: row.card_tie_n_min,
+    tieMarginPoints: row.card_tie_margin_points,
+    marginPts,
+  });
+
+  // D3: without structured tie labels, surface gate reasons as-is under "Gate reason (unformatted)".
+  const unformattedGateReason = tieNotice === null && reasons.length > 0 ? reasons.join('; ') : null;
+  const { costsMoreReason, neutralTokenNote } = parseCardCostsMore(row.card_costs_more);
+
   return {
     role,
     runId: row.run_id,
@@ -319,6 +399,7 @@ function summarizeChild(row: MeasurementGroupChildRow, role: MeasurementSuiteRol
     rungLabel: label,
     integrityBroken: brokenClass.integrityBroken,
     stableTaskBrokenOnly: brokenClass.stableTaskBrokenOnly,
+    brokenKinds: brokenClass.brokenKinds,
     reasons,
     delta: parseOptionalNumber(row.delta),
     ciLow: parseOptionalNumber(row.ci_low),
@@ -338,16 +419,11 @@ function summarizeChild(row: MeasurementGroupChildRow, role: MeasurementSuiteRol
         : null,
     sampleDraws: parseOptionalInt(row.sample_draws),
     costPerSuccess: parseOptionalNumber(row.est_list_cost_per_success),
+    costsMoreReason,
+    neutralTokenNote,
     gatedAt: row.gated_at ?? null,
-    tieNotice: formatTieNotice({
-      tieKind: row.card_tie_kind,
-      tieTask: row.card_tie_task,
-      tieScore: row.card_tie_score,
-      tieAttempts: row.card_tie_attempts,
-      tieMinAttempts: row.card_tie_min_attempts,
-      marginPts,
-      reasons,
-    }),
+    tieNotice,
+    unformattedGateReason,
   };
 }
 
@@ -365,7 +441,7 @@ function parseExpectedRoles(rows: readonly MeasurementGroupChildRow[]): Measurem
 }
 
 /**
- * Pure pre-registered combination rule for a multi-suite measurement group (`design-E8.md` v2 §2–3).
+ * Pure pre-registered combination rule for a multi-suite measurement group (`design-E8.md` v2/v3 §2–3 + 19:14Z).
  */
 export function combineGroupVerdicts(input: {
   groupId: string;
@@ -373,17 +449,21 @@ export function combineGroupVerdicts(input: {
   expectedRoles?: readonly MeasurementSuiteRole[];
 }): MeasurementGroupSummary {
   const { groupId, rows } = input;
+  // G9: missing pre_registered_claim defaults to strict ('better').
   const firstClaim = rows
     .find((r) => r.pre_registered_claim)
     ?.pre_registered_claim?.trim()
     .toLowerCase();
   const claim: PreRegisteredClaim = firstClaim === 'safe' ? 'safe' : 'better';
 
+  // D7: missing or unknown launch_mode fails closed to cross-time (only explicit 'measure_first' is same-window).
   const firstMode = rows
     .find((r) => r.launch_mode)
     ?.launch_mode?.trim()
     .toLowerCase();
-  const launchMode: MeasurementLaunchMode = firstMode === 'on_change' ? 'on_change' : 'measure_first';
+  const launchMode: MeasurementLaunchMode =
+    firstMode === 'measure_first' ? 'measure_first' : firstMode === 'on_change' ? 'on_change' : 'unknown';
+  const showCrossTimeCaveat = launchMode !== 'measure_first';
 
   const expected =
     input.expectedRoles && input.expectedRoles.length > 0
@@ -421,8 +501,9 @@ export function combineGroupVerdicts(input: {
   const highInvalidTrialWarning = children.some((c) => c.highInvalidTrialWarning);
 
   const claimRuleText = claim === 'safe' ? 'Value reads Safe or Better' : 'Value reads Better';
-  const combinationRuleSummary = `Pre-registered rule: Approve iff ${claimRuleText}, Guard reads neither Worse nor Broken, and zero suites read an integrity Broken (diagnostic never approves).`;
+  const combinationRuleSummary = `Pre-registered rule: Approve iff ${claimRuleText}, Guard is clear (neither Worse, Broken, nor missing baseline), and zero suites read an integrity Broken (diagnostic never approves).`;
 
+  // D5: never display hard-coded fallback percentages when rates are not recorded.
   const rawFalseApprove = parseOptionalNumber(
     rows.find((r) => r.false_approve_rate !== undefined && r.false_approve_rate !== null)?.false_approve_rate
   );
@@ -437,34 +518,68 @@ export function combineGroupVerdicts(input: {
   const falseApproveLabel =
     rawFalseApprove !== null
       ? `P(false approve) ≤ ${(rawFalseApprove * 100).toFixed(1)}%`
-      : 'P(false approve) ≤ value false-Better (~1.2–2.1% at no change; ≤ 0.7% when workload falls)';
+      : 'P(false approve): not recorded';
 
   const falseBlockLabel =
-    rawFalseBlock !== null
-      ? `P(false block) ≈ ${(rawFalseBlock * 100).toFixed(1)}%`
-      : guardChild
-        ? 'P(false block) ≈ 2.0% (2-anchor guard) to 5.5% (8-anchor guard)'
-        : 'P(false block) ≈ 0.7–0.9% (value suite only)';
+    rawFalseBlock !== null ? `P(false block) ≈ ${(rawFalseBlock * 100).toFixed(1)}%` : 'P(false block): not recorded';
+
+  const guardFalseAlarmLabel =
+    rawGuardFa !== null
+      ? `Guard false-alarm rate ≈ ${(rawGuardFa * 100).toFixed(1)}%`
+      : 'Guard false-alarm rate: not recorded';
 
   let rejectHelpfulLabel: string | null = null;
   const valuePower = valueChild?.plannedPower ?? null;
   if (valuePower !== null && valuePower > 0 && valuePower <= 1) {
-    const guardFa = rawGuardFa !== null ? rawGuardFa : guardChild ? 0.011 : 0;
-    const pRejectHelpful = 1 - valuePower * (1 - guardFa);
-    rejectHelpfulLabel = `P(reject | helpful) ≈ ${Math.round(pRejectHelpful * 100)}%`;
+    if (!guardChild) {
+      rejectHelpfulLabel = `P(reject | helpful) ≈ ${Math.round((1 - valuePower) * 100)}%`;
+    } else if (rawGuardFa !== null) {
+      const pRejectHelpful = 1 - valuePower * (1 - rawGuardFa);
+      rejectHelpfulLabel = `P(reject | helpful) ≈ ${Math.round(pRejectHelpful * 100)}%`;
+    } else {
+      rejectHelpfulLabel = 'P(reject | helpful): not recorded';
+    }
   }
 
-  // No peeking: while ANY child is running, never render a provisional verdict on any line.
+  // D2 (blocking): no-peeking fails closed when measurement_group_roles roster is missing.
+  if (expected.length === 0) {
+    return {
+      groupId,
+      status: 'running',
+      canApprove: false,
+      rosterMissing: true,
+      claim,
+      launchMode,
+      showCrossTimeCaveat,
+      combinationRuleSummary,
+      falseApproveLabel,
+      falseBlockLabel,
+      guardFalseAlarmLabel,
+      rejectHelpfulLabel,
+      highInvalidTrialWarning,
+      runningRoles: [],
+      blockingReasons: [MISSING_ROSTER_WAITING_TEXT],
+      valueChild,
+      guardChild,
+      diagnosticChild,
+      children,
+    };
+  }
+
+  // No peeking: while ANY expected child is running/missing, never render a provisional verdict on any line.
   if (runningRoles.size > 0) {
     return {
       groupId,
       status: 'running',
       canApprove: false,
+      rosterMissing: false,
       claim,
       launchMode,
+      showCrossTimeCaveat,
       combinationRuleSummary,
       falseApproveLabel,
       falseBlockLabel,
+      guardFalseAlarmLabel,
       rejectHelpfulLabel,
       highInvalidTrialWarning,
       runningRoles: Array.from(runningRoles),
@@ -483,11 +598,14 @@ export function combineGroupVerdicts(input: {
       groupId,
       status: 'incomplete',
       canApprove: false,
+      rosterMissing: false,
       claim,
       launchMode,
+      showCrossTimeCaveat,
       combinationRuleSummary,
       falseApproveLabel,
       falseBlockLabel,
+      guardFalseAlarmLabel,
       rejectHelpfulLabel,
       highInvalidTrialWarning,
       runningRoles: [],
@@ -501,19 +619,23 @@ export function combineGroupVerdicts(input: {
 
   const blockingReasons: string[] = [];
 
-  // Condition 3: Integrity Broken on ANY suite (including diagnostic) blocks approval.
+  // Condition 3 (D1): Integrity Broken on ANY suite (including diagnostic) blocks approval.
   for (const child of children) {
     if (child.integrityBroken) {
       blockingReasons.push(`${child.role} suite (${child.runId}) failed an integrity check (Broken)`);
     }
   }
 
-  // Condition 2: Guard Worse or Broken (including stable-task Broken on guard) blocks approval.
-  if (guardChild && (guardChild.rung === 'worse' || guardChild.rung === 'broken')) {
-    if (!guardChild.integrityBroken) {
-      blockingReasons.push(
-        `Guard suite (${guardChild.runId}) read ${guardChild.rungLabel}${guardChild.reasons[0] ? `: ${guardChild.reasons[0]}` : ''}`
-      );
+  // Condition 2 (D6): Guard Worse, Broken (including stable-task Broken), no_baseline, or unknown all block approval.
+  if (guardChild) {
+    if (guardChild.rung === 'no_baseline' || guardChild.rung === 'unknown') {
+      blockingReasons.push(GUARD_NO_BASELINE_TEXT);
+    } else if (guardChild.rung === 'worse' || guardChild.rung === 'broken') {
+      if (!guardChild.integrityBroken) {
+        blockingReasons.push(
+          `Guard suite (${guardChild.runId}) read ${guardChild.rungLabel}${guardChild.reasons[0] ? `: ${guardChild.reasons[0]}` : ''}`
+        );
+      }
     }
   }
 
@@ -527,11 +649,14 @@ export function combineGroupVerdicts(input: {
       groupId,
       status,
       canApprove: false,
+      rosterMissing: false,
       claim,
       launchMode,
+      showCrossTimeCaveat,
       combinationRuleSummary,
       falseApproveLabel,
       falseBlockLabel,
+      guardFalseAlarmLabel,
       rejectHelpfulLabel,
       highInvalidTrialWarning,
       runningRoles: [],
@@ -557,11 +682,14 @@ export function combineGroupVerdicts(input: {
     groupId,
     status: canApprove ? 'approve' : 'blocked',
     canApprove,
+    rosterMissing: false,
     claim,
     launchMode,
+    showCrossTimeCaveat,
     combinationRuleSummary,
     falseApproveLabel,
     falseBlockLabel,
+    guardFalseAlarmLabel,
     rejectHelpfulLabel,
     highInvalidTrialWarning,
     runningRoles: [],

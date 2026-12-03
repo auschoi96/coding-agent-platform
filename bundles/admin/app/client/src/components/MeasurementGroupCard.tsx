@@ -5,9 +5,13 @@ import { escapeInvisibleChars, type Tone } from '@/lib/format';
 import {
   BETTER_INTERVAL_CAVEAT,
   DIAGNOSTIC_ISOLATION_CAVEAT,
+  GUARD_NO_BASELINE_TEXT,
+  HAND_PICKED_VALUE_SUITE_TEXT,
   HIGH_INVALID_TRIAL_WARNING,
   INCOMPLETE_RERUN_RULE,
+  MISSING_ROSTER_WAITING_TEXT,
   ON_CHANGE_CROSS_TIME_CAVEAT,
+  UNFORMATTED_GATE_REASON_HEADING,
   formatDeltaInPoints,
   formatDiagnosticMove,
   formatGuardClearLine,
@@ -30,7 +34,7 @@ function groupHeaderMeta(status: MeasurementGroupSummary['status']): {
     case 'incomplete':
       return { label: 'Incomplete', tone: 'bad', borderClass: 'border-l-destructive' };
     case 'running':
-      return { label: 'Running', tone: 'neutral', borderClass: 'border-l-border' };
+      return { label: 'Waiting', tone: 'neutral', borderClass: 'border-l-border' };
     case 'no_decision':
       return { label: 'No decision', tone: 'warn', borderClass: 'border-l-warning' };
   }
@@ -51,13 +55,37 @@ function formatValidTrialShare(child: MeasurementChildSummary): string | null {
   return `${child.role}: ${child.validTrials}/${total} valid (${pctValid}%)`;
 }
 
+function renderChildCostAndTokenNotes(child: MeasurementChildSummary) {
+  if (!child.costsMoreReason && !child.neutralTokenNote) return null;
+  return (
+    <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[11px]">
+      {child.costsMoreReason && (
+        <Badge
+          variant="outline"
+          data-testid={`measurement-costs-more-${child.role}`}
+          title={child.costsMoreReason}
+          className="bg-warning/15 text-warning-foreground border-warning/35 text-[10px]"
+        >
+          Costs more: {escapeInvisibleChars(child.costsMoreReason)}
+        </Badge>
+      )}
+      {child.neutralTokenNote && (
+        <span data-testid={`measurement-token-note-${child.role}`} className="text-muted-foreground">
+          {escapeInvisibleChars(child.neutralTokenNote)}
+        </span>
+      )}
+    </div>
+  );
+}
+
 /**
- * E8 (v2) 3-line gate card: strictly renders Group Header +
+ * E8 (v2/v3) 3-line gate card: strictly renders Group Header +
  *   Line 1 — Decision (`value`)
  *   Line 2 — Guard (`guard`)
  *   Line 3 — Diagnostic (`diagnostic`)
- * Enforces no-peeking (zero provisional verdicts while any child is running) and all
- * statistical wording invariants from `design-E8.md` v2 Section 3.
+ * Enforces no-peeking (including missing roster fail-closed, D2), structured-label decisions
+ * (D1/D3), no hard-coded error rates (D5), guard no-baseline fail-closed (D6), missing
+ * launch_mode cross-time caveat (D7), and `costs more:` prefix separation (D8).
  */
 export function MeasurementGroupCard({
   summary,
@@ -72,6 +100,13 @@ export function MeasurementGroupCard({
   const valueChild = summary.valueChild;
   const guardChild = summary.guardChild;
   const diagChild = summary.diagnosticChild;
+
+  const launchModeBadge =
+    summary.launchMode === 'measure_first'
+      ? 'Measure it first (same-window)'
+      : summary.launchMode === 'on_change'
+        ? 'on-change (cross-time)'
+        : 'launch mode not recorded (cross-time)';
 
   return (
     <Card
@@ -94,7 +129,7 @@ export function MeasurementGroupCard({
                 Pre-registered claim: {summary.claim === 'safe' ? 'Safe' : 'Better'}
               </Badge>
               <Badge variant="outline" className="text-[11px]">
-                {summary.launchMode === 'on_change' ? 'on-change (cross-time)' : 'Measure it first (same-window)'}
+                {launchModeBadge}
               </Badge>
             </div>
             <p className="text-[11px] text-muted-foreground leading-snug">{summary.combinationRuleSummary}</p>
@@ -108,6 +143,8 @@ export function MeasurementGroupCard({
           <span>{summary.falseApproveLabel}</span>
           <span aria-hidden="true">·</span>
           <span>{summary.falseBlockLabel}</span>
+          <span aria-hidden="true">·</span>
+          <span>{summary.guardFalseAlarmLabel}</span>
           {summary.rejectHelpfulLabel && (
             <>
               <span aria-hidden="true">·</span>
@@ -152,7 +189,9 @@ export function MeasurementGroupCard({
             <Clock className="size-4 shrink-0 mt-0.5 text-primary" aria-hidden="true" />
             <div className="space-y-1">
               <div className="font-medium text-foreground">
-                Measurement in progress — waiting for {summary.runningRoles.join(', ')} to finish.
+                {summary.rosterMissing
+                  ? MISSING_ROSTER_WAITING_TEXT
+                  : `Measurement in progress — waiting for ${summary.runningRoles.join(', ')} to finish.`}
               </div>
               <div>No provisional verdict is shown until every child suite finishes (no peeking).</div>
             </div>
@@ -208,26 +247,41 @@ export function MeasurementGroupCard({
                         · Margin: <strong className="text-foreground">{valueChild.marginPts} points</strong>
                       </>
                     )}
-                    {valueChild.tasks !== null && (
+                    {valueChild.sampleSeed !== null ? (
                       <>
                         {' '}
-                        · on <strong className="text-foreground">{valueChild.tasks}</strong> proved{' '}
-                        {valueChild.tasks === 1 ? 'task' : 'tasks'} sampled from your offline-testable sessions
-                        {(valueChild.sampleSeed !== null || valueChild.sampleDraws !== null) && (
+                        ·{' '}
+                        {valueChild.tasks !== null ? (
                           <>
-                            {' '}
-                            (seed {escapeInvisibleChars(valueChild.sampleSeed ?? 'recorded')}
-                            {valueChild.sampleDraws !== null
-                              ? `; ${valueChild.sampleDraws} ${valueChild.sampleDraws === 1 ? 'draw' : 'draws'}`
-                              : ''}
-                            )
+                            on <strong className="text-foreground">{valueChild.tasks}</strong> proved{' '}
+                            {valueChild.tasks === 1 ? 'task' : 'tasks'} sampled from your offline-testable sessions
                           </>
+                        ) : (
+                          <>sampled from your offline-testable sessions</>
+                        )}{' '}
+                        (seed {escapeInvisibleChars(valueChild.sampleSeed)}
+                        {valueChild.sampleDraws !== null
+                          ? `; ${valueChild.sampleDraws} ${valueChild.sampleDraws === 1 ? 'draw' : 'draws'}`
+                          : ''}
+                        )
+                      </>
+                    ) : (
+                      <>
+                        {' '}
+                        ·{' '}
+                        {valueChild.tasks !== null ? (
+                          <>
+                            on <strong className="text-foreground">{valueChild.tasks}</strong>{' '}
+                            {valueChild.tasks === 1 ? 'task' : 'tasks'} from {HAND_PICKED_VALUE_SUITE_TEXT}
+                          </>
+                        ) : (
+                          HAND_PICKED_VALUE_SUITE_TEXT
                         )}
                       </>
                     )}
                   </div>
 
-                  {valueChild.sampleDraws !== null && valueChild.sampleDraws > 1 && (
+                  {valueChild.sampleSeed !== null && valueChild.sampleDraws !== null && valueChild.sampleDraws > 1 && (
                     <div data-testid="measurement-redraw-warning" className="text-warning-foreground font-medium">
                       Warning: {valueChild.sampleDraws} draws recorded for this value suite (multiple draws weaken
                       unbiasedness).
@@ -236,11 +290,16 @@ export function MeasurementGroupCard({
 
                   <div>{BETTER_INTERVAL_CAVEAT}</div>
 
-                  {valueChild.tieNotice && (
+                  {valueChild.tieNotice ? (
                     <div data-testid="measurement-tie-notice" className="text-foreground font-medium">
                       {escapeInvisibleChars(valueChild.tieNotice)}
                     </div>
-                  )}
+                  ) : valueChild.unformattedGateReason ? (
+                    <div data-testid="measurement-unformatted-reason" className="space-y-0.5">
+                      <div className="font-medium text-foreground">{UNFORMATTED_GATE_REASON_HEADING}</div>
+                      <div>{escapeInvisibleChars(valueChild.unformattedGateReason)}</div>
+                    </div>
+                  ) : null}
 
                   {valueChild.plannedPower !== null && valueChild.plannedPower < 0.8 && (
                     <div data-testid="measurement-low-power-note" className="text-warning-foreground">
@@ -249,11 +308,13 @@ export function MeasurementGroupCard({
                     </div>
                   )}
 
-                  {summary.launchMode === 'on_change' && (
+                  {summary.showCrossTimeCaveat && (
                     <div data-testid="measurement-on-change-caveat" className="text-warning-foreground font-medium">
                       {ON_CHANGE_CROSS_TIME_CAVEAT}
                     </div>
                   )}
+
+                  {renderChildCostAndTokenNotes(valueChild)}
                 </div>
               ) : (
                 <div className="text-[11px] text-muted-foreground">
@@ -272,6 +333,17 @@ export function MeasurementGroupCard({
                   <span className="font-semibold text-foreground">2. Guard:</span>
                   {!guardChild ? (
                     <span className="text-muted-foreground">No guard suite run</span>
+                  ) : guardChild.rung === 'no_baseline' || guardChild.rung === 'unknown' ? (
+                    <>
+                      <ShieldAlert className="size-3.5 text-destructive shrink-0" aria-hidden="true" />
+                      <StatusBadge tone="bad">{guardChild.rungLabel}</StatusBadge>
+                      <Badge
+                        variant="outline"
+                        className="border-destructive/40 bg-destructive/10 text-destructive text-[10px]"
+                      >
+                        Blocks approval
+                      </Badge>
+                    </>
                   ) : guardChild.rung === 'worse' || guardChild.rung === 'broken' ? (
                     <>
                       <ShieldAlert className="size-3.5 text-destructive shrink-0" aria-hidden="true" />
@@ -297,6 +369,12 @@ export function MeasurementGroupCard({
                 )}
               </div>
 
+              {guardChild && (guardChild.rung === 'no_baseline' || guardChild.rung === 'unknown') && (
+                <div data-testid="measurement-guard-no-baseline" className="text-[11px] text-destructive">
+                  {GUARD_NO_BASELINE_TEXT}
+                </div>
+              )}
+
               {guardChild && (guardChild.rung === 'worse' || guardChild.rung === 'broken') && (
                 <div className="space-y-0.5 text-[11px] text-destructive">
                   {formatDeltaInPoints(guardChild.delta, guardChild.ciLow, guardChild.ciHigh) && (
@@ -309,6 +387,8 @@ export function MeasurementGroupCard({
                   )}
                 </div>
               )}
+
+              {guardChild && renderChildCostAndTokenNotes(guardChild)}
             </div>
 
             {/* Line 3 — Diagnostic (diagnostic) */}
@@ -349,6 +429,7 @@ export function MeasurementGroupCard({
                 )}
               </div>
               <div className="text-[11px] text-muted-foreground">{DIAGNOSTIC_ISOLATION_CAVEAT}</div>
+              {diagChild && renderChildCostAndTokenNotes(diagChild)}
             </div>
 
             {summary.canApprove && (

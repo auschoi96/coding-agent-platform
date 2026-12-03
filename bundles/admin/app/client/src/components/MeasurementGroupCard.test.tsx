@@ -25,8 +25,12 @@ vi.mock('@databricks/appkit-ui/react', () => {
 import {
   BETTER_INTERVAL_CAVEAT,
   DIAGNOSTIC_ISOLATION_CAVEAT,
+  GUARD_NO_BASELINE_TEXT,
+  HAND_PICKED_VALUE_SUITE_TEXT,
   HIGH_INVALID_TRIAL_WARNING,
+  MISSING_ROSTER_WAITING_TEXT,
   ON_CHANGE_CROSS_TIME_CAVEAT,
+  UNFORMATTED_GATE_REASON_HEADING,
   combineGroupVerdicts,
   type MeasurementGroupChildRow,
 } from '../../../shared/measurement-group';
@@ -38,10 +42,14 @@ function makeChild(overrides: Partial<MeasurementGroupChildRow> = {}): Measureme
     suite: 'suites/value-random-16.yaml',
     suite_role: 'value',
     measurement_group: 'grp-ui-1',
+    measurement_group_roles: 'value,guard,diagnostic',
     launch_mode: 'measure_first',
     pre_registered_claim: 'better',
     planned_power: '0.65',
     guard_catch_15pt: '0.82',
+    false_approve_rate: '0.018',
+    false_block_rate: '0.045',
+    guard_false_alarm_rate: '0.045',
     sample_seed: '77',
     sample_draws: '2',
     verdict: 'improvement',
@@ -49,6 +57,7 @@ function makeChild(overrides: Partial<MeasurementGroupChildRow> = {}): Measureme
     card_better: 'true',
     card_margin: '0.10',
     card_broken: 'no',
+    card_broken_kinds: null,
     reasons: [],
     stable_tasks_broken: [],
     delta: 0.14,
@@ -62,12 +71,17 @@ function makeChild(overrides: Partial<MeasurementGroupChildRow> = {}): Measureme
   };
 }
 
-describe('MeasurementGroupCard (E8 v2 §3 UI contract)', () => {
-  it('renders all 3 lines with points units, frame, re-draw warning, low-power note, guard clear (never Safe), diagnostic Moved (never improved), and >10% invalid-trial warning', () => {
+describe('MeasurementGroupCard (E8 v2/v3 §3 UI contract + 19:14Z D1–D8)', () => {
+  it('renders all 3 lines with points units, seeded frame, re-draw warning, low-power note, guard clear (never Safe), diagnostic Moved (never improved), and >10% invalid-trial warning', () => {
     const summary = combineGroupVerdicts({
       groupId: 'grp-ui-1',
       rows: [
-        makeChild({ run_id: 'job-val-1', suite_role: 'value', launch_mode: 'on_change' }),
+        makeChild({
+          run_id: 'job-val-1',
+          suite_role: 'value',
+          launch_mode: 'on_change',
+          card_costs_more: "Input tokens per trial: +17.0% (95% CI [lo, hi]); a rise past +10% isn't confirmed.",
+        }),
         makeChild({
           run_id: 'job-grd-1',
           suite: 'suites/guard.yaml',
@@ -97,11 +111,11 @@ describe('MeasurementGroupCard (E8 v2 §3 UI contract)', () => {
 
     // Group header + >10% invalid trial warning
     expect(html).toContain('Pre-registered claim: Better');
-    expect(html).toContain('P(false approve)');
-    expect(html).toContain('P(false block)');
+    expect(html).toContain('P(false approve) ≤ 1.8%');
+    expect(html).toContain('P(false block) ≈ 4.5%');
     expect(html).toContain(HIGH_INVALID_TRIAL_WARNING);
 
-    // Line 1 — Decision (points, never %, frame, re-draw warning, Better caveat, low power note, on-change caveat)
+    // Line 1 — Decision (points, never %, seeded frame, re-draw warning, Better caveat, low power note, on-change caveat, D8 neutral token note without Costs more badge)
     const decisionSlice = html.slice(html.indexOf('1. Decision (value):'), html.indexOf('2. Guard:'));
     expect(decisionSlice).toContain('Value Δ = +14.0 points [+3.2, +24.8]');
     expect(decisionSlice).toContain('proved tasks sampled from your offline-testable sessions');
@@ -110,6 +124,10 @@ describe('MeasurementGroupCard (E8 v2 §3 UI contract)', () => {
     expect(decisionSlice).toContain(BETTER_INTERVAL_CAVEAT);
     expect(decisionSlice).toContain('a Better here repeats with probability about 0.65 (65%).');
     expect(decisionSlice).toContain(ON_CHANGE_CROSS_TIME_CAVEAT);
+    expect(decisionSlice).toContain(
+      'Input tokens per trial: +17.0% (95% CI [lo, hi]); a rise past +10% isn&#x27;t confirmed.'
+    );
+    expect(decisionSlice).not.toContain('Costs more:');
 
     // Line 2 — Guard (clear wording, NEVER says "Safe")
     const guardSlice = html.slice(html.indexOf('2. Guard:'), html.indexOf('3. Diagnostic:'));
@@ -123,7 +141,16 @@ describe('MeasurementGroupCard (E8 v2 §3 UI contract)', () => {
     expect(diagSlice).toContain(DIAGNOSTIC_ISOLATION_CAVEAT.replace("'", '&#x27;'));
   });
 
-  it('enforces no-peeking while any child is running: renders zero provisional verdicts on Lines 1–3', () => {
+  it('D2: enforces no-peeking when roster is missing OR when a child is still running', () => {
+    const missingRoster = combineGroupVerdicts({
+      groupId: 'grp-no-roster',
+      rows: [makeChild({ run_id: 'job-v', suite_role: 'value', measurement_group_roles: null })],
+    });
+    const htmlMissing = renderToStaticMarkup(<MeasurementGroupCard summary={missingRoster} />);
+    expect(htmlMissing).toContain(MISSING_ROSTER_WAITING_TEXT.replace(/'/g, '&#x27;'));
+    expect(htmlMissing).not.toContain('1. Decision (value):');
+    expect(htmlMissing).not.toContain('Value Δ =');
+
     const running = combineGroupVerdicts({
       groupId: 'grp-run',
       rows: [
@@ -131,60 +158,88 @@ describe('MeasurementGroupCard (E8 v2 §3 UI contract)', () => {
         makeChild({ run_id: 'job-g', suite_role: 'guard', status: 'running' }),
       ],
     });
-    const html = renderToStaticMarkup(<MeasurementGroupCard summary={running} />);
-    expect(html).toContain('No provisional verdict is shown until every child suite finishes (no peeking).');
-    expect(html).not.toContain('1. Decision (value):');
-    expect(html).not.toContain('Value Δ =');
+    const htmlRunning = renderToStaticMarkup(<MeasurementGroupCard summary={running} />);
+    expect(htmlRunning).toContain('No provisional verdict is shown until every child suite finishes (no peeking).');
+    expect(htmlRunning).not.toContain('1. Decision (value):');
   });
 
-  it('renders No decision when value suite is absent, Blocks approval on guard Worse, and exact stats tie notices', () => {
-    const guardWorseNoValue = combineGroupVerdicts({
-      groupId: 'grp-guard-block',
-      rows: [
-        makeChild({
-          run_id: 'job-g-worse',
-          suite_role: 'guard',
-          verdict: 'regression',
-          card_verdict: 'worse',
-          card_better: 'false',
-          delta: -0.18,
-          ci_low: -0.3,
-          ci_high: -0.06,
-          reasons: ['easy anchor dropped'],
-          valid_trials: 40,
-          excluded_trials: 0,
-        }),
-      ],
-    });
-    const htmlBlock = renderToStaticMarkup(<MeasurementGroupCard summary={guardWorseNoValue} />);
-    expect(htmlBlock).toContain('No decision');
-    expect(htmlBlock).toContain('Blocks approval');
-    expect(htmlBlock).toContain('Guard Δ = -18.0 points [-30.0, -6.0]');
-    expect(htmlBlock).toContain('easy anchor dropped');
-
-    const midTieSummary = combineGroupVerdicts({
-      groupId: 'grp-mid-tie',
+  it('D3, D4, D5, D6, D7: renders structured tie texts & unformatted fallback, hand-picked frame without seed, not-recorded rates, guard no-baseline block, and missing launch_mode caveat', () => {
+    // D3 structured Mid tie + D4 hand-picked (no sample_seed) + D5 not-recorded rates + D6 guard no_baseline + D7 missing launch_mode
+    const summary = combineGroupVerdicts({
+      groupId: 'grp-d3-d7',
       rows: [
         makeChild({
           run_id: 'job-v-tie',
           suite_role: 'value',
+          measurement_group_roles: 'value,guard',
+          launch_mode: null,
+          sample_seed: null,
+          sample_draws: null,
+          false_approve_rate: null,
+          false_block_rate: null,
+          guard_false_alarm_rate: null,
           verdict: 'no_detectable_change',
           card_verdict: 'inconclusive',
           card_better: 'false',
           delta: 0,
           ci_low: 0,
           ci_high: 0,
-          card_tie_kind: 'mid_tie',
+          card_tie_kind: 'mid',
           card_tie_task: 't-mid',
           card_tie_score: '3/5',
           valid_trials: 25,
           excluded_trials: 0,
         }),
+        makeChild({
+          run_id: 'job-g-nb',
+          suite_role: 'guard',
+          measurement_group_roles: 'value,guard',
+          launch_mode: null,
+          false_approve_rate: null,
+          false_block_rate: null,
+          guard_false_alarm_rate: null,
+          verdict: 'no_baseline',
+          card_verdict: 'incomplete',
+          card_better: 'false',
+          valid_trials: 20,
+          excluded_trials: 0,
+        }),
       ],
     });
-    const htmlTie = renderToStaticMarkup(<MeasurementGroupCard summary={midTieSummary} />);
-    expect(htmlTie).toContain(
-      'No task changed. Task t-mid sits mid-range (3/5 both times), and with no spread the gate can&#x27;t bound a drop there. More attempts or tasks would resolve it.'
+    const html = renderToStaticMarkup(<MeasurementGroupCard summary={summary} />);
+    expect(html).toContain(HAND_PICKED_VALUE_SUITE_TEXT);
+    expect(html).not.toContain('sampled from your offline-testable sessions');
+    expect(html).toContain('P(false approve): not recorded');
+    expect(html).toContain('P(false block): not recorded');
+    expect(html).toContain('Guard false-alarm rate: not recorded');
+    expect(html).toContain(ON_CHANGE_CROSS_TIME_CAVEAT);
+    expect(html).toContain(
+      'No task changed. Task t-mid sits mid-range (3/5 both times), and with no spread between tasks the gate can&#x27;t bound a drop there. More attempts or tasks would resolve it.'
     );
+    expect(html).toContain(GUARD_NO_BASELINE_TEXT.replace("'", '&#x27;'));
+    expect(html).toContain('Blocks approval');
+    expect(html).not.toContain('no breakage detected');
+
+    // D3 fallback without tie labels -> "Gate reason (unformatted)"
+    const unformatted = combineGroupVerdicts({
+      groupId: 'grp-unfmt',
+      rows: [
+        makeChild({
+          run_id: 'job-v-unfmt',
+          suite_role: 'value',
+          measurement_group_roles: 'value',
+          verdict: 'no_detectable_change',
+          card_verdict: 'inconclusive',
+          card_better: 'false',
+          card_tie_kind: null,
+          reasons: ['inconclusive: custom gate explanation'],
+          valid_trials: 25,
+          excluded_trials: 0,
+        }),
+      ],
+    });
+    const htmlUnfmt = renderToStaticMarkup(<MeasurementGroupCard summary={unformatted} />);
+    expect(htmlUnfmt).toContain(UNFORMATTED_GATE_REASON_HEADING);
+    expect(htmlUnfmt).toContain('inconclusive: custom gate explanation');
   });
 });

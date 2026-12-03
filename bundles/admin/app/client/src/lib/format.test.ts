@@ -16,7 +16,9 @@ import {
   reasonLines,
   runTiming,
   shortModel,
+  splitCostsMoreNotes,
   summarizeDriftCheck,
+  tokenUsageNote,
   verdictTone,
 } from './format';
 
@@ -92,7 +94,7 @@ describe('format', () => {
       card_verdict: 'safe',
       card_better: 'true',
       card_margin: '0.1',
-      card_costs_more: 'input tokens per trial +18% (+12% to +25%)',
+      card_costs_more: 'costs more: input tokens per trial +18% (+12% to +25%)',
     });
     expect(better).toMatchObject({
       rung: 'better',
@@ -198,7 +200,7 @@ describe('format', () => {
     });
   });
 
-  it('flags Costs more only when card_costs_more reports a real rise', () => {
+  it('D8: flags Costs more ONLY on parts prefixed "costs more:" and treats every other token note as neutral', () => {
     expect(costsMoreReason(null)).toBeNull();
     expect(costsMoreReason('')).toBeNull();
     expect(costsMoreReason('no rise in input tokens per trial')).toBeNull();
@@ -207,13 +209,31 @@ describe('format', () => {
     expect(
       costsMoreReason('token checks skipped: the named baseline runs coding_default, this run coding_fast')
     ).toBeNull();
+    expect(tokenUsageNote('token checks skipped: the named baseline runs coding_default, this run coding_fast')).toBe(
+      'token checks skipped: the named baseline runs coding_default, this run coding_fast'
+    );
+
+    // D8 new neutral text: NOT prefixed "costs more:", so costsMoreReason is null and tokenUsageNote preserves it verbatim.
+    const neutralText = "Input tokens per trial: +17.0% (95% CI [lo, hi]); a rise past +10% isn't confirmed.";
+    expect(costsMoreReason(neutralText)).toBeNull();
+    expect(tokenUsageNote(neutralText)).toBe(neutralText);
+    const vNeutral = gateVerdict({
+      verdict: 'improvement',
+      card_verdict: 'safe',
+      card_better: 'true',
+      card_costs_more: neutralText,
+    });
+    expect(vNeutral.costsMore).toBeNull();
+    expect(vNeutral.tokenNote).toBe(neutralText);
+
+    // Only parts prefixed "costs more:" count as Costs more.
     expect(
       costsMoreReason('costs more: input tokens per trial up 18% (95% interval +12% to +25%, threshold +10%)')
     ).toBe('input tokens per trial up 18% (95% interval +12% to +25%, threshold +10%)');
-    expect(
-      costsMoreReason('input tokens per trial up 18% (95% interval +12% to +25%, threshold +10%), with pass@1 up')
-    ).toBe('input tokens per trial up 18% (95% interval +12% to +25%, threshold +10%), with pass@1 up');
-    expect(costsMoreReason('initial context +14%')).toBe('initial context +14%');
+    expect(splitCostsMoreNotes(`costs more: input tokens up +22%; ${neutralText}`)).toEqual({
+      costsMore: 'input tokens up +22%',
+      tokenNote: neutralText,
+    });
   });
 
   it('groups multi-arm comparison rows with current first while keeping single runs flat', () => {
