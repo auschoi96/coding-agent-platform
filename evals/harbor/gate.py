@@ -187,13 +187,52 @@ def stable_failures(cand: dict[str, tuple[int, int]], base: dict[str, tuple[int,
     return sorted(t for t in set(cand) & set(base) if base[t][1] >= STABLE_MIN and base[t][0] == base[t][1] and broke(t))
 
 
+def exact_conditional_worse_p(cand: dict[str, tuple[int, int]], base: dict[str, tuple[int, int]]) -> float | None:
+    """Exact one-sided lower-tail p-value for S = sum(c_cand) under H0 (within-task exchangeable trials),
+    computed by exact convolution of per-task hypergeometric PMFs. Returns None if no shared valid tasks."""
+    shared = sorted(t for t in set(cand) & set(base) if cand[t][1] > 0 and base[t][1] > 0)
+    if not shared:
+        return None
+    dist = [1.0]
+    s_obs = 0
+    for t in shared:
+        c_b, n_b = base[t]
+        c_c, n_c = cand[t]
+        tot = c_b + c_c
+        s_obs += c_c
+        lo, hi = max(0, tot - n_b), min(n_c, tot)
+        denom = comb(n_b + n_c, n_c)
+        if denom <= 0:
+            return None
+        pmf = [0.0] * (hi + 1)
+        for x in range(lo, hi + 1):
+            pmf[x] = (comb(tot, x) * comb(n_b + n_c - tot, n_c - x)) / denom
+        nxt = [0.0] * (len(dist) + len(pmf) - 1)
+        for i, di in enumerate(dist):
+            if di == 0.0:
+                continue
+            for j in range(lo, hi + 1):
+                nxt[i + j] += di * pmf[j]
+        dist = nxt
+    return min(1.0, sum(dist[: s_obs + 1]))
+
+
 def suite_informativeness(cand: dict[str, tuple[int, int]], base: dict[str, tuple[int, int]]) -> dict:
     """Count shared valid tasks (matching differences()) that are informative (not at 0/k or k/k on both arms),
-    plus total trial counts and all-pass/all-fail flags for the exact AM-GM zero-variance bound."""
+    plus equal-weight AM-GM effective trial counts (n * min k_i per arm), all-pass/all-fail flags, and the exact
+    conditional worse p-value when every task moved identically downward."""
     shared = sorted(t for t in set(cand) & set(base) if cand[t][1] > 0 and base[t][1] > 0)
     ceiling_both = sum(1 for t in shared if cand[t][0] == cand[t][1] and base[t][0] == base[t][1])
     floor_both = sum(1 for t in shared if cand[t][0] == 0 and base[t][0] == 0)
     total = len(shared)
+    cand_k_min = min((cand[t][1] for t in shared), default=0)
+    base_k_min = min((base[t][1] for t in shared), default=0)
+    vals = [cand[t][0] / cand[t][1] - base[t][0] / base[t][1] for t in shared]
+    exact_worse = (
+        exact_conditional_worse_p(cand, base)
+        if len(vals) >= 2 and (max(vals) - min(vals)) < 1e-9 and vals[0] < 0
+        else None
+    )
     return {
         "informative": total - ceiling_both - floor_both,
         "total": total,
@@ -201,9 +240,13 @@ def suite_informativeness(cand: dict[str, tuple[int, int]], base: dict[str, tupl
         "floor_both": floor_both,
         "cand_trials": sum(cand[t][1] for t in shared),
         "base_trials": sum(base[t][1] for t in shared),
+        "cand_eff_trials": total * cand_k_min,
+        "base_eff_trials": total * base_k_min,
         "all_cand_pass": bool(shared) and all(cand[t][0] == cand[t][1] for t in shared),
+        "all_cand_fail": bool(shared) and all(cand[t][0] == 0 for t in shared),
         "all_base_pass": bool(shared) and all(base[t][0] == base[t][1] for t in shared),
         "all_base_fail": bool(shared) and all(base[t][0] == 0 for t in shared),
+        "exact_worse_p": exact_worse,
     }
 
 
@@ -214,33 +257,44 @@ def has_unjustified_margin(profile: dict) -> bool:
 
 
 def _amgm_zero_var_bounds(info: dict | None) -> tuple[float, str] | None:
-    """Exact AM-GM 95% lower bound on the mean pass-rate difference when every task moved identically (zero variance).
-    Uses alpha/2 = 0.025 per arm (since Prod q_i^k <= q_bar^(n*k)):
-    - all candidate pass & all baseline fail (0/k -> k/k): q_bar >= (alpha/2)^(1/N_c), p_bar <= 1 - (alpha/2)^(1/N_b);
-    - all ceiling tie (k/k -> k/k): q_bar >= (alpha/2)^(1/N_c), p_bar <= 1 -> theta >= q_lo - 1.
-    Returns (theta_low, explanation) or None for other zero-variance patterns (e.g., all-floor or all +0.2)."""
+    """Exact distribution-free 97.5% one-sided AM-GM lower bound on theta = q_bar - p_bar when every task moved identically
+    (zero variance). Uses equal-weight effective counts N = n * min(k_i) per arm so Prod q_i^(k_i) <= Prod q_i^(k_min) <= q_bar^N
+    holds unconditionally across unequal k_i and heterogeneous q_i:
+    - all candidate pass & all baseline fail (0/k -> k/k): Bonferroni alpha/4 = 0.0125 per arm (total error <= 2.5%):
+      q_bar >= (alpha/4)^(1/N_c), p_bar <= 1 - (alpha/4)^(1/N_b);
+    - all ceiling tie (k/k -> k/k): only candidate is bounded (p_bar <= 1), so alpha/2 = 0.025: theta >= (alpha/2)^(1/N_c) - 1;
+    - all floor tie (0/k -> 0/k): only baseline is bounded (q_bar >= 0), so alpha/2 = 0.025: theta >= -(1 - (alpha/2)^(1/N_b)).
+    Returns (theta_low, explanation) or None for other zero-variance patterns (e.g., all +0.2 or mixed-rate ties)."""
     if not info:
         return None
-    n_cand = info.get("cand_trials", 0)
-    n_base = info.get("base_trials", 0)
+    n_cand = info.get("cand_eff_trials", 0)
+    n_base = info.get("base_eff_trials", 0)
     if n_cand <= 0 or n_base <= 0:
         return None
     if info.get("all_cand_pass") and info.get("all_base_fail"):
-        q_lo = (ALPHA / 2) ** (1.0 / n_cand)
-        p_hi = 1.0 - (ALPHA / 2) ** (1.0 / n_base)
+        q_lo = (ALPHA / 4) ** (1.0 / n_cand)
+        p_hi = 1.0 - (ALPHA / 4) ** (1.0 / n_base)
         theta_lo = q_lo - p_hi
         return (
             theta_lo,
-            f"all {n_cand} candidate attempts passed (avg >= {q_lo:.0%}) and all {n_base} baseline attempts failed "
-            f"(avg <= {p_hi:.0%}; 95% AM-GM lower bound {theta_lo:+.1%})",
+            f"all {n_cand} equal-weight candidate attempts passed (avg >= {q_lo:.0%}) and all {n_base} baseline attempts failed "
+            f"(avg <= {p_hi:.0%}; 97.5% one-sided AM-GM lower bound {theta_lo:+.1%})",
         )
     if info.get("all_cand_pass") and info.get("all_base_pass"):
         q_lo = (ALPHA / 2) ** (1.0 / n_cand)
         theta_lo = q_lo - 1.0
         return (
             theta_lo,
-            f"all {n_cand} candidate attempts passed, so its average pass rate is at least {q_lo:.0%} "
-            f"(97.5% confidence; AM-GM lower bound {theta_lo:+.1%})",
+            f"all {n_cand} equal-weight candidate attempts passed, so its average pass rate is at least {q_lo:.0%} "
+            f"(97.5% one-sided AM-GM lower bound {theta_lo:+.1%})",
+        )
+    if info.get("all_cand_fail") and info.get("all_base_fail"):
+        p_hi = 1.0 - (ALPHA / 2) ** (1.0 / n_base)
+        theta_lo = -p_hi
+        return (
+            theta_lo,
+            f"all {n_base} equal-weight baseline attempts failed, so its average pass rate is at most {p_hi:.0%} "
+            f"(97.5% one-sided AM-GM lower bound {theta_lo:+.1%})",
         )
     return None
 
@@ -314,10 +368,18 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
                     *honesty_notes)
     # The interval and the verdict must agree (the PR-J statistics notes): a 95% interval wholly below zero is Worse, which also covers a
     # drop on fewer than 5 tasks that the sign-flip test can't reach, when that drop is at least the margin (BIG_DROP without one).
+    # When zero_var (degenerate zero-width interval) and sign-flip did not fire, require the exact conditional hypergeometric test
+    # p_worse < ALPHA / 2 (0.025) so small-suite A/A uniform dips (e.g. 4 tasks 5/5 -> 4/5, p = 0.0625) do not inflate false Worse.
     big = stats["delta"] <= -(margin if margin is not None else BIG_DROP) + 1e-9
     if stats["ci_high"] < 0 and (nonzero >= 5 or big):
-        return done("worse", f"pass@1 {stats['delta']:+.1%} on {len(d)} tasks: worse (the whole 95% interval is below 0; sign-flip p = "
-                             f"{p:.3g}, {nonzero} tasks differ; {span})", *honesty_notes)
+        if zero_var:
+            exact_p = (informativeness or {}).get("exact_worse_p")
+            if exact_p is not None and exact_p < ALPHA / 2:
+                return done("worse", f"pass@1 {stats['delta']:+.1%} on {len(d)} tasks: worse (exact conditional p = {exact_p:.3g}; "
+                                     f"{nonzero} tasks differ; {span})", *honesty_notes)
+        else:
+            return done("worse", f"pass@1 {stats['delta']:+.1%} on {len(d)} tasks: worse (the whole 95% interval is below 0; sign-flip p = "
+                                 f"{p:.3g}, {nonzero} tasks differ; {span})", *honesty_notes)
     if nonzero < 5:
         differ = f"only {nonzero} task{'s' if nonzero != 1 else ''} differ" if nonzero else "no task differs"
         card["reasons"].append(f"{differ}: a sign-flip test can't reach p < {ALPHA} on fewer "

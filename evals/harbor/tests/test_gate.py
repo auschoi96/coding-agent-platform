@@ -107,7 +107,8 @@ DROP40 = {f"t{i}": (2, 5) if i < 20 else (5, 5) for i in range(40)}
 
 def card(cand, base, **kw):
     args = dict(gaps=[], has_baseline=bool(base), hack_trials=0, stable_broken=gate.stable_failures(cand, base) if base else [],
-                d=gate.differences(cand, base) if base else {}, seed=1, margin=0.10)
+                d=gate.differences(cand, base) if base else {}, seed=1, margin=0.10,
+                informativeness=gate.suite_informativeness(cand, base) if base else None)
     return gate.ladder(**{**args, **kw})
 
 
@@ -207,18 +208,19 @@ def test_ladder_safe_and_better():
 
 
 def test_ladder_zero_variance_amgm_and_inconclusive_guards():
-    """P1 card-honesty + AM-GM exact zero-variance guard (fails on 069243a9):
-    - All-ceiling tie: Safe via AM-GM only when N_cand >= 36 at margin 0.10 (e.g. 40x5=200); Inconclusive below (e.g. 7x5=35).
-    - All-floor tie (0/5 -> 0/5): Inconclusive (never Safe ±0), says 'no task moved (all N tied); interval not estimable'.
-    - All 0/5 -> 5/5 (5x5 or 8x5): Better via exact AM-GM lower bound (never fake +100% to +100% or MDE 0.0%).
+    """P1 card-honesty + AM-GM exact zero-variance guard + exact conditional small-suite Worse guard (fails on 069243a9):
+    - All-ceiling tie: Safe via 97.5% one-sided AM-GM only when N_eff = n * min(k_i) >= 36 at margin 0.10 (40x5=200 Safe; 7x5=35 Inconclusive).
+    - Unequal valid attempts (Q2): 7 tasks 5/5 + 1 task 1/1 ceiling tie has total N=36 but N_eff=8 -> Inconclusive (never Safe).
+    - All-floor tie (Q4): 8x5 (N_eff=40) -> Safe (not Better); 5x5 (N_eff=25) -> Inconclusive (never Safe +/-0).
+    - All 0/5 -> 5/5 (Q1, Bonferroni alpha/4 per arm): 8x5 -> Safe + Better with theta_lo >= +79.2% (avg >= 90%, 97.5% one-sided).
     - Float-rounding uniform shift (M17 probe: [3,1,3,1,2,4,3,1]/5 vs [2,0,2,0,1,3,2,0]/5, se=1.4e-17): Inconclusive, never Safe/Better.
-    - Uniform drop on <5 tasks >= margin (M17 probe: 4 tasks 4/5 -> 0/5): stays Worse, never Inconclusive.
+    - Uniform drop on <5 tasks (Q3): 4 tasks 5/5 -> 4/5 (exact p = 0.0625 >= 0.025) is NOT Worse; 4 tasks 4/5 -> 0/5 (exact p = 3.21e-7) stays Worse.
     - Uniform drop on >=5 tasks: stays Worse via exact sign-flip p = 0.03125 without fake MDE 0.0%."""
-    # 1. All 40 ceiling tasks tied (N_cand = 200 >= 36) -> Safe via AM-GM (not Better), with honesty notes.
+    # 1. All 40 ceiling tasks tied (N_eff = 200 >= 36) -> Safe via AM-GM (not Better), with honesty notes.
     same40 = {f"t{i}": (5, 5) for i in range(40)}
-    c_tie40 = card(same40, BASE40, informativeness=gate.suite_informativeness(same40, BASE40), unjustified_margin=True)
+    c_tie40 = card(same40, BASE40, unjustified_margin=True)
     assert c_tie40["rung"] == "safe" and not c_tie40["better"] and gate.legacy_verdict(c_tie40) == "no_detectable_change"
-    assert any("all 200 candidate attempts passed" in r for r in c_tie40["reasons"])
+    assert any("all 200 equal-weight candidate attempts passed" in r and "97.5% one-sided" in r for r in c_tie40["reasons"])
     assert not any("MDE 0.0%" in r for r in c_tie40["reasons"])
     assert any("informative tasks: 0 of 40" in r for r in c_tie40["reasons"])
     assert any("MDE caveat: 40 of 40 tasks sat at 0/k or k/k on both arms" in r for r in c_tie40["reasons"])
@@ -226,23 +228,37 @@ def test_ladder_zero_variance_amgm_and_inconclusive_guards():
 
     # 1b. Small all-ceiling tie (7x5 = 35 < 36 at margin 0.10) -> Inconclusive (AM-GM lower bound -10.002% < -10%).
     ceil7 = {f"t{i}": (5, 5) for i in range(7)}
-    c_tie7 = card(ceil7, ceil7, informativeness=gate.suite_informativeness(ceil7, ceil7))
+    c_tie7 = card(ceil7, ceil7)
     assert c_tie7["rung"] == "inconclusive" and not c_tie7["better"]
     assert any("no task moved (all 7 tied); interval not estimable" in r for r in c_tie7["reasons"])
 
-    # 2. All 5 floor tasks tied at 0/5 on both arms -> Inconclusive (never Safe ±0).
-    floor5 = {f"t{i}": (0, 5) for i in range(5)}
-    c_floor = card(floor5, floor5, informativeness=gate.suite_informativeness(floor5, floor5))
-    assert c_floor["rung"] == "inconclusive" and not c_floor["better"]
-    assert any("no task moved (all 5 tied); interval not estimable" in r for r in c_floor["reasons"])
-    assert any("informative tasks: 0 of 5" in r for r in c_floor["reasons"])
+    # 1c. Q2 unequal valid attempts: 7 tasks 5/5 + 1 task 1/1 (total 36, but N_eff = 8 * 1 = 8) -> MUST read Inconclusive.
+    unequal_ceil = {**{f"t{i}": (5, 5) for i in range(7)}, "t7": (1, 1)}
+    info_unequal = gate.suite_informativeness(unequal_ceil, unequal_ceil)
+    assert info_unequal["cand_trials"] == 36 and info_unequal["cand_eff_trials"] == 8
+    c_unequal = card(unequal_ceil, unequal_ceil, informativeness=info_unequal)
+    assert c_unequal["rung"] == "inconclusive" and not c_unequal["better"]
 
-    # 3. All 8 tasks jump 0/5 -> 5/5 (N=40) -> Safe + Better via exact AM-GM lower bound (>= +82%, no fake +100% to +100%).
+    # 2. All-floor ties (Q4): 5x5 (N_eff=25 < 36) -> Inconclusive; 8x5 (N_eff=40 >= 36) -> Safe (not Better).
+    floor5 = {f"t{i}": (0, 5) for i in range(5)}
+    c_floor5 = card(floor5, floor5)
+    assert c_floor5["rung"] == "inconclusive" and not c_floor5["better"]
+    assert any("no task moved (all 5 tied); interval not estimable" in r for r in c_floor5["reasons"])
+    assert any("informative tasks: 0 of 5" in r for r in c_floor5["reasons"])
+
     floor8 = {f"t{i}": (0, 5) for i in range(8)}
+    c_floor8 = card(floor8, floor8)
+    assert c_floor8["rung"] == "safe" and not c_floor8["better"]
+    assert any("all 40 equal-weight baseline attempts failed" in r and "97.5% one-sided" in r for r in c_floor8["reasons"])
+
+    # 3. Q1: All 8 tasks jump 0/5 -> 5/5 (N_eff=40, Bonferroni alpha/4=0.0125 per arm) -> Safe + Better, theta_lo = +0.7925.
     full8 = {f"t{i}": (5, 5) for i in range(8)}
-    c_up = card(full8, floor8, informativeness=gate.suite_informativeness(full8, floor8))
+    theta_lo, amgm_text = gate._amgm_zero_var_bounds(gate.suite_informativeness(full8, floor8))
+    assert abs(theta_lo - (2 * (0.0125 ** (1.0 / 40)) - 1.0)) < 1e-12 and 0.792 < theta_lo < 0.793
+    assert "97.5% one-sided" in amgm_text
+    c_up = card(full8, floor8)
     assert c_up["rung"] == "safe" and c_up["better"] and gate.legacy_verdict(c_up) == "improvement"
-    assert any("all 40 candidate attempts passed (avg >= 91%)" in r for r in c_up["reasons"])
+    assert any("all 40 equal-weight candidate attempts passed (avg >= 90%)" in r and "+79.2%" in r for r in c_up["reasons"])
     assert not any("+100.0% to +100.0%" in r for r in c_up["reasons"])
     assert not any("MDE 0.0%" in r for r in c_up["reasons"])
     assert any("informative tasks: 8 of 8" in r for r in c_up["reasons"])
@@ -251,17 +267,26 @@ def test_ladder_zero_variance_amgm_and_inconclusive_guards():
     # 4. M17 float-rounding probe: every task moves by +1/5 from different counts (se = 1.4e-17) -> Inconclusive, never Safe/Better.
     cand_f = {f"t{i}": (c, 5) for i, c in enumerate((3, 1, 3, 1, 2, 4, 3, 1))}
     base_f = {f"t{i}": (c, 5) for i, c in enumerate((2, 0, 2, 0, 1, 3, 2, 0))}
-    c_flt = card(cand_f, base_f, stable_broken=[], informativeness=gate.suite_informativeness(cand_f, base_f))
+    c_flt = card(cand_f, base_f, stable_broken=[])
     assert c_flt["rung"] == "inconclusive" and not c_flt["better"]
     assert any("all 8 tasks moved by +20.0%; interval not estimable" in r for r in c_flt["reasons"])
     assert not any("MDE 0.0%" in r for r in c_flt["reasons"])
 
-    # 5. M17 Worse-under-5 probe: 4 tasks uniformly drop 4/5 -> 0/5 (-80% >= margin) -> MUST stay Worse, never Inconclusive.
+    # 5a. Q3 small-suite uniform dip: 4 tasks 5/5 -> 4/5 has exact conditional p = 0.0625 >= 0.025 -> NOT Worse.
+    base_5_4 = {f"t{i}": (5, 5) for i in range(4)}
+    cand_4_4 = {f"t{i}": (4, 5) for i in range(4)}
+    assert abs(gate.exact_conditional_worse_p(cand_4_4, base_5_4) - 0.0625) < 1e-12
+    c_dip4 = card(cand_4_4, base_5_4, stable_broken=[])
+    assert c_dip4["rung"] == "inconclusive" and not c_dip4["better"]
+
+    # 5b. Q3 + M17 Worse-under-5 probe: 4 tasks uniformly drop 4/5 -> 0/5 (exact p = (1/42)^4 = 3.21e-7 < 0.025) -> stays Worse.
     base_4 = {f"t{i}": (4, 5) for i in range(4)}
     cand_4 = {f"t{i}": (0, 5) for i in range(4)}
-    c_drop4 = card(cand_4, base_4, stable_broken=[], informativeness=gate.suite_informativeness(cand_4, base_4))
+    assert abs(gate.exact_conditional_worse_p(cand_4, base_4) - (1 / 42) ** 4) < 1e-12
+    c_drop4 = card(cand_4, base_4, stable_broken=[])
     assert c_drop4["rung"] == "worse" and gate.legacy_verdict(c_drop4) == "regression"
     assert "all 4 tasks moved by -80.0%; interval not estimable" in c_drop4["reasons"][0]
+    assert "exact conditional p =" in c_drop4["reasons"][0]
 
     # 6. Uniform drop on 5 tasks (4/5 -> 2/5, -40%) -> Worse via exact sign-flip p = 0.03125 without fake MDE 0.0%.
     base_mid = {f"t{i}": (4, 5) for i in range(5)}
