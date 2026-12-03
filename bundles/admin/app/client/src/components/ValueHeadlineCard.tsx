@@ -40,42 +40,47 @@ export function ValueHeadlineCard({ model, loading }: { model: ValueHeadlineMode
           <div data-testid="value-headline-empty" className="flex flex-wrap items-center justify-between gap-3">
             <div className="min-w-0 space-y-1">
               <div className="text-sm font-semibold text-foreground">{copy.emptyTitle}</div>
-              <p className="text-xs leading-relaxed text-muted-foreground">{copy.emptyBody}</p>
+              <p className="text-xs leading-relaxed text-muted-foreground" data-testid="value-non-value-empty-copy">
+                {model.nonValueEmptyCopy}
+              </p>
               <p className="text-[11px] text-muted-foreground" data-testid="value-suites-only-note">
-                {model.excludedNonValueCount > 0
-                  ? `Excluded ${model.excludedNonValueCount} non-value ${model.excludedNonValueCount === 1 ? 'run' : 'runs'} (guard, diagnostic, or unlabelled). Only random-sampled value suites appear on Value.`
-                  : 'Guard and diagnostic suites are excluded from Value; only random-sampled value suites appear here.'}
+                Only suites labelled value appear on this page.
               </p>
             </div>
             <Button asChild size="sm" className="shrink-0">
-              <Link to="/benchmarks" data-testid="value-headline-create-benchmark">
-                {copy.emptyCtaLabel}
+              <Link to="/evals" data-testid="value-headline-build-value-suite">
+                Build a value suite from your sessions
               </Link>
             </Button>
           </div>
         ) : model.state === 'starter_only' ? (
-          <div data-testid="value-headline-starter" className="flex flex-wrap items-center justify-between gap-3">
-            <div className="min-w-0 space-y-1">
-              <p className="text-sm font-medium leading-snug text-foreground">{model.sentence}</p>
-              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted-foreground">
-                <span>{model.estListCostLabel}</span>
-                {model.medianTimeLabel && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span>{model.medianTimeLabel}</span>
-                  </>
-                )}
-                <span aria-hidden="true">·</span>
-                <Link to="/evals" className="text-primary underline underline-offset-4 hover:text-primary/80">
-                  {model.evalMetaLabel}
-                </Link>
+          <div data-testid="value-headline-starter" className="space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="min-w-0 space-y-1">
+                <p className="text-sm font-medium leading-snug text-foreground">{model.sentence}</p>
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted-foreground">
+                  <span>{model.estListCostLabel}</span>
+                  {model.medianTimeLabel && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span>{model.medianTimeLabel}</span>
+                    </>
+                  )}
+                  <span aria-hidden="true">·</span>
+                  <Link to="/evals" className="text-primary underline underline-offset-4 hover:text-primary/80">
+                    {model.evalMetaLabel}
+                  </Link>
+                </div>
               </div>
+              <Button asChild size="sm" className="shrink-0">
+                <Link to="/evals" data-testid="value-headline-build-value-suite">
+                  Build a value suite from your sessions
+                </Link>
+              </Button>
             </div>
-            <Button asChild size="sm" className="shrink-0">
-              <Link to="/benchmarks" data-testid="value-headline-create-benchmark">
-                {copy.emptyCtaLabel}
-              </Link>
-            </Button>
+            <p className="text-[11px] text-muted-foreground" data-testid="value-non-value-counts-line">
+              {model.nonValueCountsLine}
+            </p>
           </div>
         ) : (
           <div className="space-y-2.5">
@@ -125,6 +130,14 @@ export function ValueHeadlineCard({ model, loading }: { model: ValueHeadlineMode
 
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-1 pl-6 text-[11px] text-muted-foreground">
                     <span data-testid={`value-headline-n-${item.suiteSlug}`}>{item.sampleSizeLabel}</span>
+                    {item.sampleBasisLabel && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span data-testid={`value-headline-sample-basis-${item.suiteSlug}`}>
+                          {item.sampleBasisLabel}
+                        </span>
+                      </>
+                    )}
                     <span aria-hidden="true">·</span>
                     <span>{item.estListCostLabel}</span>
                     {item.medianTimeLabel && (
@@ -176,6 +189,9 @@ export function ValueHeadlineCard({ model, loading }: { model: ValueHeadlineMode
                 </div>
               );
             })}
+            <p className="text-[11px] text-muted-foreground" data-testid="value-non-value-counts-line">
+              {model.nonValueCountsLine}
+            </p>
           </div>
         )}
 

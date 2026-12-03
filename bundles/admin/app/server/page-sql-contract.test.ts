@@ -466,7 +466,7 @@ function parseTopLevelCtes(
     }
     return i;
   };
-  let pos = rawSql.search(/\bWITH\b/i) + 4;
+  let pos = withMatch.index + withMatch[0].length;
   while (pos < rawSql.length) {
     pos = skipWsAndComments(pos);
     const nameMatch = /^([A-Za-z_][A-Za-z0-9_]*)\s+AS\s*\(/i.exec(rawSql.slice(pos));
@@ -886,6 +886,7 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     const valueQueries = [
       'value_change_effects',
       'value_change_effects_unlinked',
+      'value_non_value_counts',
       'value_session_outcomes',
       'value_work_types',
       'value_work_type_chips',
@@ -1019,17 +1020,34 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     expect(genieValueYml).toContain("AND a.env = '${var.environment}'");
 
     // Panel (b) non-approver safety & bounds: value_work_types excludes benchmark_examples, bounds trial_latency,
-    // and enforces E10 value-suites-only filtering (WHERE suite_role = 'value' after latest-per-run dedupe).
+    // and enforces E10 value-suites-only filtering (WHERE suite_role = 'value' after latest-per-run dedupe)
+    // using strictly card.* label keys (19:33Z/19:44Z).
     const workTypesSql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'value_work_types.obo.sql'), 'utf8'));
     expect(workTypesSql).not.toContain('benchmark_examples');
     expect(workTypesSql).toMatch(/\brun_id\s+IN\s*\(\s*SELECT\s+run_id\s+FROM\s+recent_per_suite\s*\)/i);
-    expect(workTypesSql).toMatch(/try_element_at\s*\(\s*labels\s*,\s*'suite_role'\s*\)\s+AS\s+suite_role/i);
-    expect(workTypesSql).toMatch(/try_element_at\s*\(\s*labels\s*,\s*'launch_mode'\s*\)\s+AS\s+launch_mode/i);
+    expect(workTypesSql).toMatch(/try_element_at\s*\(\s*labels\s*,\s*'card\.suite_role'\s*\)\s+AS\s+suite_role/i);
+    expect(workTypesSql).toMatch(/try_element_at\s*\(\s*labels\s*,\s*'card\.launch_mode'\s*\)\s+AS\s+launch_mode/i);
+    expect(workTypesSql).toMatch(
+      /try_element_at\s*\(\s*labels\s*,\s*'card\.cross_time_caveat'\s*\)\s+AS\s+card_cross_time_caveat/i
+    );
+    expect(workTypesSql).toMatch(/try_element_at\s*\(\s*labels\s*,\s*'card\.sample_seed'\s*\)\s+AS\s+sample_seed/i);
     const { ctes: wtCtes } = parseTopLevelCtes(workTypesSql, schemas);
     expect(wtCtes.get('recent_per_suite')?.bodyRaw ?? '').toMatch(/\bWHERE\s+suite_role\s*=\s*'value'/i);
-    // Panel (a) projects suite_role and launch_mode on linked gate rows so non-value linked verdicts never claim value.
-    expect(changeEffectsSql).toMatch(/try_element_at\s*\(\s*labels\s*,\s*'suite_role'\s*\)\s+AS\s+suite_role/i);
-    expect(changeEffectsSql).toMatch(/try_element_at\s*\(\s*labels\s*,\s*'launch_mode'\s*\)\s+AS\s+launch_mode/i);
+    // Panel (a) projects card.suite_role, card.launch_mode, and card.cross_time_caveat on linked gate rows.
+    expect(changeEffectsSql).toMatch(/try_element_at\s*\(\s*labels\s*,\s*'card\.suite_role'\s*\)\s+AS\s+suite_role/i);
+    expect(changeEffectsSql).toMatch(/try_element_at\s*\(\s*labels\s*,\s*'card\.launch_mode'\s*\)\s+AS\s+launch_mode/i);
+    expect(changeEffectsSql).toMatch(
+      /try_element_at\s*\(\s*labels\s*,\s*'card\.cross_time_caveat'\s*\)\s+AS\s+card_cross_time_caveat/i
+    );
+
+    // F1 (19:30Z): server-side non-value run counts dedupe latest per run_id and read strictly card.suite_role.
+    const nonValueCountsSql = stripSqlComments(
+      fs.readFileSync(path.join(QUERIES_DIR, 'value_non_value_counts.obo.sql'), 'utf8')
+    );
+    expect(nonValueCountsSql).toMatch(/try_element_at\s*\(\s*labels\s*,\s*'card\.suite_role'\s*\)\s+AS\s+suite_role/i);
+    expect(nonValueCountsSql).toMatch(/PARTITION\s+BY\s+run_id\s+ORDER\s+BY\s+gated_at\s+DESC/i);
+    expect(nonValueCountsSql).toMatch(/\bAS\s+unlabelled_runs\b/i);
+    expect(nonValueCountsSql).toMatch(/\bAS\s+guard_or_diagnostic_runs\b/i);
 
     // M27: value_work_type_chips filters active = true.
     const workTypeChipsSql = stripSqlComments(
@@ -1248,5 +1266,121 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       'task_name',
     ]);
     expect(sqlCols).toEqual(dtsCols);
+  });
+
+  it('pins every harbor_gate_results.labels read across all .obo.sql queries to design-E8.md v3.1 §1c (37 card.* keys, zero bare reads)', () => {
+    // Canonical 37-key list copied verbatim from design-E8.md v3.1 §1c
+    // (sha256: 48650acedc5d04957135dd97f5dfa0a8e209faed7b0e5106e213a0f8b3d7f33f).
+    // The only non-card.* key on harbor_gate_results.labels is the pre-existing `harbor_version`.
+    const DESIGN_E8_V31_CARD_LABEL_KEYS = [
+      'card.arm',
+      'card.baseline',
+      'card.better',
+      'card.broken',
+      'card.broken_kinds',
+      'card.comparison',
+      'card.costs_more',
+      'card.cross_time_caveat',
+      'card.false_approve_rate',
+      'card.false_block_rate',
+      'card.guard_catch_15pt',
+      'card.guard_false_alarm_rate',
+      'card.informative_tasks',
+      'card.launch_mode',
+      'card.margin',
+      'card.margin_note',
+      'card.measurement_group',
+      'card.measurement_group_roles',
+      'card.new_tasks',
+      'card.planned_power',
+      'card.pre_registered_claim',
+      'card.process',
+      'card.sample_draws',
+      'card.sample_seed',
+      'card.segment',
+      'card.signflip_p',
+      'card.suite_role',
+      'card.tested',
+      'card.tie_kind',
+      'card.tie_margin_points',
+      'card.tie_n',
+      'card.tie_n_min',
+      'card.tie_score',
+      'card.tie_task',
+      'card.unfiled_change',
+      'card.verdict',
+      'card.worse',
+    ] as const;
+
+    const allowedKeys = new Set<string>(DESIGN_E8_V31_CARD_LABEL_KEYS);
+    expect(allowedKeys.size).toBe(37);
+
+    const sqlFiles = fs
+      .readdirSync(QUERIES_DIR)
+      .filter((f) => f.endsWith('.obo.sql'))
+      .sort();
+    const observedKeys = new Set<string>();
+    const bareReads: string[] = [];
+    const unknownCardKeys: string[] = [];
+
+    for (const file of sqlFiles) {
+      const sql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, file), 'utf8'));
+      if (!/cap_evals\.harbor_gate_results/i.test(sql)) continue;
+
+      const tryAtMatches = sql.matchAll(
+        /try_element_at\s*\(\s*(?:[a-zA-Z_][a-zA-Z0-9_]*\.)?labels\s*,\s*'([^']+)'\s*\)/gi
+      );
+      for (const m of tryAtMatches) {
+        const key = m[1];
+        observedKeys.add(key);
+        if (!key.startsWith('card.')) {
+          bareReads.push(`${file}:${key}`);
+        } else if (!allowedKeys.has(key)) {
+          unknownCardKeys.push(`${file}:${key}`);
+        }
+      }
+
+      const subscriptMatches = sql.matchAll(/\b(?:[a-zA-Z_][a-zA-Z0-9_]*\.)?labels\s*\[\s*'([^']+)'\s*\]/gi);
+      for (const m of subscriptMatches) {
+        const key = m[1];
+        observedKeys.add(key);
+        if (!key.startsWith('card.')) {
+          bareReads.push(`${file}:${key}`);
+        } else if (!allowedKeys.has(key)) {
+          unknownCardKeys.push(`${file}:${key}`);
+        }
+      }
+    }
+
+    expect(bareReads).toEqual([]);
+    expect(unknownCardKeys).toEqual([]);
+    // Pin that the app actually reads the Release Q structured keys (guards against regex silently matching 0 files).
+    for (const requiredKey of [
+      'card.suite_role',
+      'card.launch_mode',
+      'card.cross_time_caveat',
+      'card.measurement_group',
+      'card.measurement_group_roles',
+      'card.pre_registered_claim',
+      'card.sample_seed',
+      'card.sample_draws',
+      'card.false_approve_rate',
+      'card.false_block_rate',
+      'card.guard_false_alarm_rate',
+      'card.planned_power',
+      'card.guard_catch_15pt',
+      'card.broken_kinds',
+      'card.tie_kind',
+      'card.tie_task',
+      'card.tie_score',
+      'card.tie_n',
+      'card.tie_n_min',
+      'card.tie_margin_points',
+      'card.verdict',
+      'card.better',
+      'card.costs_more',
+    ]) {
+      expect(observedKeys.has(requiredKey), `Expected ${requiredKey} to be read by an .obo.sql query`).toBe(true);
+    }
   });
 });

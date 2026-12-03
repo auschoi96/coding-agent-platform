@@ -29,9 +29,10 @@ import {
   formatVerdictBasisDetail,
   hasMixedBasis,
   isValueSuiteRole,
+  normalizeNonValueCounts,
   VALUE_SUITES_ONLY,
 } from '@/lib/value-headline';
-import { ON_CHANGE_CROSS_TIME_CAVEAT } from '../../../shared/measurement-group';
+import { ON_CHANGE_CROSS_TIME_CAVEAT, rowHasCrossTimeCaveat } from '../../../shared/measurement-group';
 import {
   ago,
   costPerPass,
@@ -107,6 +108,7 @@ export function ValuePage() {
   const activeChangeEffects = hasCiRunsChangeId ? changeEffects : changeEffectsUnlinked;
   const sessionOutcomes = useSwrAnalyticsQuery('value_session_outcomes', params, { autoStart: hasSessionReview });
   const workTypes = useSwrAnalyticsQuery('value_work_types', params, { autoStart: hasGateResults });
+  const nonValueCountsQuery = useSwrAnalyticsQuery('value_non_value_counts', params, { autoStart: hasGateResults });
   const workTypeChips = useSwrAnalyticsQuery('value_work_type_chips', params, { autoStart: hasBenchmarkExamples });
   const adoption = useSwrAnalyticsQuery('value_adoption_7d', params);
   const serviceUsage = useSwrAnalyticsQuery('service_usage_7d', params);
@@ -288,7 +290,8 @@ export function ValuePage() {
   const changeEffectsLoading = tablePresence.loading || activeChangeEffects.loading;
   const panelAError =
     tablePresence.error || activeChangeEffects.error || (hasSessionReview ? sessionOutcomes.error : null);
-  const workTypesLoading = tablePresence.loading || (hasGateResults && workTypes.loading);
+  const workTypesLoading =
+    tablePresence.loading || (hasGateResults && (workTypes.loading || nonValueCountsQuery.loading));
   const workTypesError = tablePresence.error || (hasGateResults ? workTypes.error : null);
   const failureClustersLoading = tablePresence.loading || (hasSessionReview && failureClusters.loading);
   const failureClustersEffectiveError = tablePresence.error || (hasSessionReview ? failureClusters.error : null);
@@ -447,10 +450,15 @@ export function ValuePage() {
         linkedChangeByRunId.set(r.gate_run_id, r.change_id);
       }
     }
+    const nonValueCounts =
+      presenceReady && !hasGateResults
+        ? normalizeNonValueCounts(null)
+        : normalizeNonValueCounts(nonValueCountsQuery.data?.[0]);
     return buildValueHeadlineModel({
       gateRows: presenceReady && !hasGateResults ? [] : (workTypes.data ?? []),
       workTypeChipsBySlug: chipsBySlug,
       linkedChangeByRunId,
+      nonValueCounts,
       valueSuitesOnly: VALUE_SUITES_ONLY,
       observedUsage: {
         hasAnyActivity: adoptionStats.hasAnyActivity,
@@ -466,6 +474,7 @@ export function ValuePage() {
     adoptionStats.humanSessions7d,
     changeRowsWithOutcomes,
     hasGateResults,
+    nonValueCountsQuery.data,
     presenceReady,
     workTypeChips.data,
     workTypeChips.error,
@@ -728,7 +737,7 @@ export function ValuePage() {
                               <span>{formatSampleSizeLabel(r.tasks, r.valid_trials)}</span>
                               <span>$/pass {costPerPass(r.est_list_cost_per_success)}</span>
                             </div>
-                            {r.launch_mode === 'on_change' && (
+                            {rowHasCrossTimeCaveat(r) && (
                               <div
                                 className="text-[11px] text-muted-foreground"
                                 data-testid={`change-effect-cross-time-${r.gate_run_id}`}
@@ -828,7 +837,7 @@ export function ValuePage() {
           loading={workTypesLoading}
           warming={workTypes.warming}
           error={workTypesError}
-          empty="No own-work benchmark suites measured yet. Guard and diagnostic suites are excluded from Value; build a random-sampled value suite in Benchmarks, then click Measure it first."
+          empty="No own-work benchmark suites measured yet. Only suites labelled value appear here; build a value suite from your sessions, then click Measure it first."
         >
           {(cards) => (
             <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
@@ -907,7 +916,12 @@ export function ValuePage() {
                           </Badge>
                         )}
                       </div>
-                      {card.latest.launch_mode === 'on_change' && (
+                      {card.latest.sample_seed && card.latest.sample_seed.trim() && (
+                        <p className="text-[11px] text-muted-foreground">
+                          random sample of your sessions (seed {escapeInvisibleChars(card.latest.sample_seed.trim())})
+                        </p>
+                      )}
+                      {rowHasCrossTimeCaveat(card.latest) && (
                         <p
                           className="text-[11px] text-muted-foreground"
                           data-testid={`work-type-cross-time-${card.latest.run_id}`}

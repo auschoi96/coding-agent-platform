@@ -1,12 +1,63 @@
 import { ago, costPerPass, count, durationSec, escapeInvisibleChars, gateVerdict, money, pct } from '@/lib/format';
-import { ON_CHANGE_CROSS_TIME_CAVEAT } from '../../../shared/measurement-group';
+import { ON_CHANGE_CROSS_TIME_CAVEAT, rowHasCrossTimeCaveat } from '../../../shared/measurement-group';
 
 /**
- * E10 flag: the Value page reads value suites only (`labels['suite_role'] = 'value'`).
+ * E10 flag: the Value page reads value suites only (`labels['card.suite_role'] = 'value'`).
  * Guard, diagnostic, targeted, and unlabelled suites are excluded so non-value suites never
  * feed business-value headlines, work-type cards, or Panel (e) metrics.
  */
 export const VALUE_SUITES_ONLY = true;
+
+export interface ValueNonValueCounts {
+  unlabelledRuns: number;
+  guardOrDiagnosticRuns: number;
+}
+
+function normalizeNonNegativeCount(raw: number | string | null | undefined): number {
+  const n = typeof raw === 'number' ? raw : raw !== null && raw !== undefined && raw !== '' ? Number(raw) : 0;
+  return Number.isFinite(n) && n >= 0 ? Math.trunc(n) : 0;
+}
+
+export function normalizeNonValueCounts(
+  row:
+    | {
+        unlabelled_runs?: number | string | null;
+        guard_or_diagnostic_runs?: number | string | null;
+      }
+    | ValueNonValueCounts
+    | null
+    | undefined
+): ValueNonValueCounts {
+  if (!row) return { unlabelledRuns: 0, guardOrDiagnosticRuns: 0 };
+  if ('unlabelledRuns' in row) {
+    return {
+      unlabelledRuns: normalizeNonNegativeCount(row.unlabelledRuns),
+      guardOrDiagnosticRuns: normalizeNonNegativeCount(row.guardOrDiagnosticRuns),
+    };
+  }
+  return {
+    unlabelledRuns: normalizeNonNegativeCount(row.unlabelled_runs),
+    guardOrDiagnosticRuns: normalizeNonNegativeCount(row.guard_or_diagnostic_runs),
+  };
+}
+
+/**
+ * F1 (19:30Z): Exact verbatim empty-state copy sourced from `value_non_value_counts.obo.sql`.
+ */
+export function formatNonValueEmptyCopy(counts: ValueNonValueCounts): string {
+  const a = normalizeNonNegativeCount(counts.unlabelledRuns);
+  const b = normalizeNonNegativeCount(counts.guardOrDiagnosticRuns);
+  return `No value suite has run yet, so this page makes no value claim. ${a} earlier eval runs and ${b} guard or diagnostic runs are on the Evals page; they check for breakage or diagnose a change, and they aren't a random sample of your work.`;
+}
+
+/**
+ * F1 + F3 (19:30Z): Counts line rendered under the headline when value rows exist.
+ */
+export function formatNonValuePopulatedCopy(counts: ValueNonValueCounts): string {
+  const a = normalizeNonNegativeCount(counts.unlabelledRuns);
+  const b = normalizeNonNegativeCount(counts.guardOrDiagnosticRuns);
+  return `Only suites labelled value appear here. ${a} earlier eval runs and ${b} guard or diagnostic runs are on the Evals page; they check for breakage or diagnose a change, and they aren't a random sample of your work.`;
+}
 
 export function isValueSuiteRole(
   suiteRole: string | null | undefined,
@@ -48,6 +99,8 @@ export interface ValueHeadlineGateRow {
   tasks?: number | null;
   suite_role?: string | null;
   launch_mode?: string | null;
+  card_cross_time_caveat?: string | null;
+  sample_seed?: string | null;
   card_verdict: string | null;
   card_better?: string | null;
   card_costs_more: string | null;
@@ -92,12 +145,15 @@ export interface ValueHeadlineItem {
   costsMoreReason: string | null;
   launchMode: string | null;
   crossTimeCaveat: string | null;
+  sampleSeed: string | null;
+  sampleBasisLabel: string | null;
 }
 
 export type ValueHeadlineModel =
   | {
       state: 'empty';
-      excludedNonValueCount: number;
+      nonValueCounts: ValueNonValueCounts;
+      nonValueEmptyCopy: string;
       observedLine: string | null;
     }
   | {
@@ -106,12 +162,16 @@ export type ValueHeadlineModel =
       estListCostLabel: string;
       medianTimeLabel: string | null;
       evalMetaLabel: string;
+      nonValueCounts: ValueNonValueCounts;
+      nonValueCountsLine: string;
       observedLine: string | null;
     }
   | {
       state: 'ready';
       items: ValueHeadlineItem[];
       overflowCount: number;
+      nonValueCounts: ValueNonValueCounts;
+      nonValueCountsLine: string;
       observedLine: string | null;
     };
 
@@ -297,7 +357,16 @@ function classifyLatestRun(
   const sampleSizeLabel = formatSampleSizeLabel(tasks, measuredTrials);
   const estListCostLabel = `Est. list cost per solved task: ${costPerPass(row.est_list_cost_per_success)}`;
   const launchMode = (row.launch_mode ?? '').trim().toLowerCase() || null;
-  const crossTimeCaveat = launchMode === 'on_change' ? ON_CHANGE_CROSS_TIME_CAVEAT : null;
+  // 19:33Z rule 3 / 19:44Z: show cross-time caveat strictly when card.cross_time_caveat is present OR launch_mode is absent.
+  const crossTimeCaveat = rowHasCrossTimeCaveat(row) ? ON_CHANGE_CROSS_TIME_CAVEAT : null;
+  // F3 (19:30Z): show "random sample of your sessions (seed <s>)" ONLY when sample_seed is recorded.
+  const sampleSeed =
+    row.sample_seed !== null && row.sample_seed !== undefined && String(row.sample_seed).trim()
+      ? String(row.sample_seed).trim()
+      : null;
+  const sampleBasisLabel = sampleSeed
+    ? `random sample of your sessions (seed ${escapeInvisibleChars(sampleSeed)})`
+    : null;
   const medianTimeLabel =
     row.p50_sec !== null && Number.isFinite(row.p50_sec)
       ? `Median agent time per task: ${durationSec(row.p50_sec)}`
@@ -393,29 +462,38 @@ function classifyLatestRun(
     costsMoreReason: v.costsMore,
     launchMode,
     crossTimeCaveat,
+    sampleSeed,
+    sampleBasisLabel,
   };
 }
 
 /**
  * Pure, deterministic selector for the Value page business-value headline.
- * Reads ONLY value suites (`suite_role = 'value'` when `valueSuitesOnly` is true) and
+ * Reads ONLY value suites (`card.suite_role = 'value'` when `valueSuitesOnly` is true) and
  * strictly the latest gated run per suite (anti-cherry-picking), prioritizes own-work
  * suites over starter/smoke checks, surfaces current Worse/Broken suites ahead of wins,
  * and allows "improved" ONLY on a Better verdict.
+ * Non-value counts come strictly from the server-side `value_non_value_counts` query (F1).
  */
 export function buildValueHeadlineModel(input: {
   gateRows: readonly ValueHeadlineGateRow[];
   workTypeChipsBySlug: ReadonlyMap<string, string[]>;
   linkedChangeByRunId: ReadonlyMap<string, string>;
   observedUsage?: ValueHeadlineObservedUsage | null;
+  nonValueCounts?: ValueNonValueCounts | null;
   valueSuitesOnly?: boolean;
 }): ValueHeadlineModel {
   const observedLine = formatObservedUsageLine(input.observedUsage);
+  const nonValueCounts = normalizeNonValueCounts(input.nonValueCounts);
   const valueSuitesOnly = input.valueSuitesOnly ?? VALUE_SUITES_ONLY;
   const eligibleRows = input.gateRows.filter((row) => isValueSuiteRole(row.suite_role, valueSuitesOnly));
-  const excludedNonValueCount = input.gateRows.length - eligibleRows.length;
   if (eligibleRows.length === 0) {
-    return { state: 'empty', excludedNonValueCount, observedLine };
+    return {
+      state: 'empty',
+      nonValueCounts,
+      nonValueEmptyCopy: formatNonValueEmptyCopy(nonValueCounts),
+      observedLine,
+    };
   }
 
   // Group by suite and pick strictly the latest gated run per suite (anti-cherry-picking).
@@ -458,6 +536,8 @@ export function buildValueHeadlineModel(input: {
           ? `Median agent time per task: ${durationSec(latestStarter.p50_sec)}`
           : null,
       evalMetaLabel: `eval ${escapeInvisibleChars(latestStarter.run_id)}, ${ago(latestStarter.gated_at)}`,
+      nonValueCounts,
+      nonValueCountsLine: formatNonValuePopulatedCopy(nonValueCounts),
       observedLine,
     };
   }
@@ -474,6 +554,8 @@ export function buildValueHeadlineModel(input: {
     state: 'ready',
     items: classified.slice(0, MAX_HEADLINE_ROWS),
     overflowCount: Math.max(0, classified.length - MAX_HEADLINE_ROWS),
+    nonValueCounts,
+    nonValueCountsLine: formatNonValuePopulatedCopy(nonValueCounts),
     observedLine,
   };
 }

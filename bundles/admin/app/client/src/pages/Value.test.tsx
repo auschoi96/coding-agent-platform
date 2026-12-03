@@ -424,6 +424,7 @@ describe('ValuePage', () => {
 
     expect(SWR_ALLOWED_QUERY_KEYS.has('value_change_effects')).toBe(true);
     expect(SWR_ALLOWED_QUERY_KEYS.has('value_change_effects_unlinked')).toBe(true);
+    expect(SWR_ALLOWED_QUERY_KEYS.has('value_non_value_counts')).toBe(true);
     expect(SWR_ALLOWED_QUERY_KEYS.has('value_table_presence')).toBe(true);
     expect(SWR_ALLOWED_QUERY_KEYS.has('value_work_type_chips')).toBe(true);
     expect(SWR_ALLOWED_QUERY_KEYS.has('harness_session_reporting_7d')).toBe(true);
@@ -1469,6 +1470,7 @@ describe('ValuePage', () => {
       'value_table_presence',
       ok([{ table_name: 'harbor_gate_results' }, { table_name: 'ci_runs_change_id' }])
     );
+    queryState.set('value_non_value_counts', ok([{ unlabelled_runs: 11, guard_or_diagnostic_runs: 6 }]));
     queryState.set(
       'value_change_effects',
       ok([
@@ -1497,6 +1499,7 @@ describe('ValuePage', () => {
           tasks: 16,
           suite_role: 'value',
           launch_mode: 'on_change',
+          card_cross_time_caveat: 'true',
           card_verdict: 'safe',
           card_better: 'true',
           card_costs_more: null,
@@ -1562,6 +1565,8 @@ describe('ValuePage', () => {
           tasks: 16,
           suite_role: 'value',
           launch_mode: 'on_change',
+          card_cross_time_caveat: 'true',
+          sample_seed: '42',
           card_verdict: 'safe',
           card_better: 'true',
           card_costs_more: null,
@@ -1671,18 +1676,23 @@ describe('ValuePage', () => {
     expect(html).not.toContain('diag_only_metric');
     expect(html).not.toContain('guard_only_metric');
 
-    // Value suite renders across Headline, Panel (a), Panel (b), and Panel (e) with explicit n, cost=unknown (never $0), and on_change caveat
+    // Value suite renders across Headline, Panel (a), Panel (b), and Panel (e) with explicit n, cost=unknown (never $0), seed note (F3), and cross-time caveat
     expect(html).toContain('prod-value.yaml');
     expect(html).toContain('value_metric_ok');
     expect(html).toContain('n=16 tasks (80 trials)');
     expect(html).toContain('n=16 tasks');
     expect(html).toContain('measured on 80 trials');
+    expect(html).toContain('random sample of your sessions (seed 42)');
     expect(html).toContain('Est. list cost per solved task: unknown');
     expect(html).toContain('$/pass unknown');
     expect(html).not.toContain('$0.00');
     expect(html).toContain(
       'Cross-time comparison against stored baseline; unbiased value claims require a same-window Measure it first launch.'
     );
+    // F1 + F3: populated headline also shows the query-sourced non-value counts line and never overclaims random sampling
+    expect(html).toContain('Only suites labelled value appear here.');
+    expect(html).not.toContain('Only random-sampled value suites appear');
+    expect(html).toContain('11 earlier eval runs and 6 guard or diagnostic runs are on the Evals page');
 
     // Panel (a) shows diagnostic linked change honestly as Non-value suite (diagnostic), never a causal value claim
     const changeEffectHtml = html.slice(html.indexOf('Change, then effect'), html.indexOf('By work type'));
@@ -1692,48 +1702,80 @@ describe('ValuePage', () => {
     expect(changeEffectHtml).not.toContain('95%');
   });
 
-  it('E10: ValueHeadlineCard renders honest non-value exclusion empty state when only guard/diagnostic runs exist', () => {
+  it('E10 F1 + F3: empty state reads real counts from value_non_value_counts query (both zero and both nonzero), links single CTA to /evals, and omits random-sample claim without seed', () => {
+    // Case 1: Production shape — value_work_types returns [] (filtered in SQL), while value_non_value_counts reports 14 earlier & 5 guard/diagnostic runs.
     queryState.set('value_table_presence', ok([{ table_name: 'harbor_gate_results' }]));
-    queryState.set(
-      'value_work_types',
-      ok([
-        {
-          suite: 'suites/guard-anchors.yaml',
-          suite_slug: 'guard-anchors',
-          suite_digest: 'sha-guard',
-          run_id: 'job-guard-only',
-          harness: 'claude-code',
-          model: 'coding_default',
-          reasoning_effort: 'high',
-          variant: null,
-          verdict: 'no_detectable_change',
-          pass_at_1: 1.0,
-          baseline_pass_at_1: 1.0,
-          delta: 0,
-          est_list_cost_per_success: 0.05,
-          gated_at: '2026-12-03T11:30:00Z',
-          valid_trials: 40,
-          tasks: 8,
-          suite_role: 'guard',
-          launch_mode: 'measure_first',
-          card_verdict: 'safe',
-          card_better: 'false',
-          card_costs_more: null,
-          p50_sec: 30,
-          p95_sec: 60,
-          trial_count: 40,
-        },
-      ])
-    );
+    queryState.set('value_work_types', ok([]));
+    queryState.set('value_non_value_counts', ok([{ unlabelled_runs: 14, guard_or_diagnostic_runs: 5 }]));
 
-    const html = renderToStaticMarkup(
+    const htmlNonZero = renderToStaticMarkup(
       <MemoryRouter>
         <ValuePage />
       </MemoryRouter>
     );
 
-    expect(html).toContain('No measured engineering outcome yet.');
-    expect(html).toContain('Excluded 1 non-value run (guard, diagnostic, or unlabelled).');
-    expect(html).not.toContain('guard-anchors.yaml');
+    expect(htmlNonZero).toContain(
+      'No value suite has run yet, so this page makes no value claim. 14 earlier eval runs and 5 guard or diagnostic runs are on the Evals page; they check for breakage or diagnose a change, and they aren&#x27;t a random sample of your work.'
+    );
+    expect(htmlNonZero).toContain('Only suites labelled value appear on this page.');
+    expect(htmlNonZero).not.toContain('Only random-sampled value suites appear');
+    // Single button in ValueHeadlineCard empty state: "Build a value suite from your sessions" -> /evals
+    expect(htmlNonZero).toContain('Build a value suite from your sessions');
+    expect(htmlNonZero).toMatch(/data-testid="value-headline-build-value-suite"[^>]*href="\/evals"/);
+    expect(htmlNonZero.match(/data-testid="value-headline-build-value-suite"/g)).toHaveLength(1);
+
+    // Case 2: Both counts zero (fresh install with empty harbor_gate_results)
+    queryState.set('value_non_value_counts', ok([{ unlabelled_runs: 0, guard_or_diagnostic_runs: 0 }]));
+    const htmlZero = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+    expect(htmlZero).toContain(
+      'No value suite has run yet, so this page makes no value claim. 0 earlier eval runs and 0 guard or diagnostic runs are on the Evals page; they check for breakage or diagnose a change, and they aren&#x27;t a random sample of your work.'
+    );
+
+    // Case 3: Value row WITHOUT sample_seed must NOT claim "random sample of your sessions (seed ...)"
+    queryState.set(
+      'value_work_types',
+      ok([
+        {
+          suite: 'suites/handpicked.yaml',
+          suite_slug: 'handpicked',
+          suite_digest: 'sha-hp',
+          run_id: 'job-hp-1',
+          harness: 'claude-code',
+          model: 'coding_default',
+          reasoning_effort: 'high',
+          variant: null,
+          verdict: 'improvement',
+          pass_at_1: 0.85,
+          baseline_pass_at_1: 0.7,
+          delta: 0.15,
+          est_list_cost_per_success: 0.3,
+          gated_at: '2026-12-03T11:30:00Z',
+          valid_trials: 40,
+          tasks: 8,
+          suite_role: 'value',
+          launch_mode: 'measure_first',
+          card_cross_time_caveat: null,
+          sample_seed: null,
+          card_verdict: 'safe',
+          card_better: 'true',
+          card_costs_more: null,
+          p50_sec: 45,
+          p95_sec: 90,
+          trial_count: 40,
+        },
+      ])
+    );
+    const htmlNoSeed = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+    expect(htmlNoSeed).toContain('handpicked.yaml');
+    expect(htmlNoSeed).not.toContain('random sample of your sessions (seed');
+    expect(htmlNoSeed).not.toContain('Cross-time comparison against stored baseline');
   });
 });

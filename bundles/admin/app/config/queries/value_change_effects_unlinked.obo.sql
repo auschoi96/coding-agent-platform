@@ -60,6 +60,7 @@ SELECT
   CAST(NULL AS BIGINT) AS tasks,
   CAST(NULL AS STRING) AS suite_role,
   CAST(NULL AS STRING) AS launch_mode,
+  CAST(NULL AS STRING) AS card_cross_time_caveat,
   CAST(NULL AS STRING) AS card_verdict,
   CAST(NULL AS STRING) AS card_better,
   CAST(NULL AS STRING) AS card_costs_more,

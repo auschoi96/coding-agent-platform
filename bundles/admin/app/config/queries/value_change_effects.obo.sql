@@ -49,8 +49,9 @@ gate_latest AS (
     gated_at,
     valid_trials,
     tasks,
-    try_element_at(labels, 'suite_role') AS suite_role,
-    try_element_at(labels, 'launch_mode') AS launch_mode,
+    try_element_at(labels, 'card.suite_role') AS suite_role,
+    try_element_at(labels, 'card.launch_mode') AS launch_mode,
+    try_element_at(labels, 'card.cross_time_caveat') AS card_cross_time_caveat,
     try_element_at(labels, 'card.verdict') AS card_verdict,
     try_element_at(labels, 'card.better') AS card_better,
     try_element_at(labels, 'card.costs_more') AS card_costs_more
@@ -94,6 +95,7 @@ SELECT
   g.tasks,
   g.suite_role,
   g.launch_mode,
+  g.card_cross_time_caveat,
   g.card_verdict,
   g.card_better,
   g.card_costs_more,
@@ -135,6 +137,7 @@ GROUP BY
   g.tasks,
   g.suite_role,
   g.launch_mode,
+  g.card_cross_time_caveat,
   g.card_verdict,
   g.card_better,
   g.card_costs_more

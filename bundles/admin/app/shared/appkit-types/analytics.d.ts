@@ -727,6 +727,8 @@ declare module "@databricks/appkit-ui/react" {
           /** @sqlType STRING */
           launch_mode: string | null;
           /** @sqlType STRING */
+          card_cross_time_caveat: string | null;
+          /** @sqlType STRING */
           card_verdict: string | null;
           /** @sqlType STRING */
           card_better: string | null;
@@ -804,6 +806,8 @@ declare module "@databricks/appkit-ui/react" {
           /** @sqlType STRING */
           launch_mode: string | null;
           /** @sqlType STRING */
+          card_cross_time_caveat: string | null;
+          /** @sqlType STRING */
           card_verdict: string | null;
           /** @sqlType STRING */
           card_better: string | null;
@@ -817,6 +821,19 @@ declare module "@databricks/appkit-ui/react" {
           post_sessions: number;
           /** @sqlType BIGINT */
           post_active_devs: number;
+        }>;
+      };
+    value_non_value_counts: {
+        name: "value_non_value_counts";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+        };
+        result: Array<{
+          /** @sqlType BIGINT */
+          unlabelled_runs: number;
+          /** @sqlType BIGINT */
+          guard_or_diagnostic_runs: number;
         }>;
       };
     value_session_outcomes: {
@@ -936,6 +953,10 @@ declare module "@databricks/appkit-ui/react" {
           suite_role: string | null;
           /** @sqlType STRING */
           launch_mode: string | null;
+          /** @sqlType STRING */
+          card_cross_time_caveat: string | null;
+          /** @sqlType STRING */
+          sample_seed: string | null;
           /** @sqlType STRING */
           card_verdict: string | null;
           /** @sqlType STRING */
