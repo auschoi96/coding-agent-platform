@@ -48,7 +48,7 @@ export const STAGED_TASK_TTL_MS = 30 * 60 * 1000;
 export const MAX_STAGED_TASKS_PER_USER = 8;
 
 export const TASK_SAFE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
-const TASK_REL_SEG_RE = /^[A-Za-z0-9._-]+$/;
+const TASK_REL_SEG_RE = /^[A-Za-z0-9._@+-]{1,128}$/;
 function hasDisallowedControlChar(text: string): boolean {
   for (let i = 0; i < text.length; i++) {
     const code = text.charCodeAt(i);
@@ -146,7 +146,14 @@ export function validateTaskRelPath(raw: string, where = 'task'): string {
     throw new TaskStagingRefused(`${where}: path ${JSON.stringify(raw)} exceeds maximum directory depth (10)`, 400);
   }
   for (const seg of parts) {
-    if (!seg || seg === '.' || seg === '..' || !TASK_REL_SEG_RE.test(seg)) {
+    if (
+      !seg ||
+      seg === '.' ||
+      seg === '..' ||
+      seg.startsWith('-') ||
+      seg.toLowerCase() === '.git' ||
+      !TASK_REL_SEG_RE.test(seg)
+    ) {
       throw new TaskStagingRefused(
         `${where}: invalid path segment ${JSON.stringify(seg)} in ${JSON.stringify(raw)}`,
         400

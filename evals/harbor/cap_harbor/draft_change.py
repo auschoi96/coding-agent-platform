@@ -64,7 +64,7 @@ MAX_TASK_FILES = 128
 MAX_TASK_FILE_BYTES = 1 << 20           # 1,048,576 bytes (1 MiB)
 MAX_TASK_TOTAL_BYTES = 3 * 1024 * 1024  # 3,145,728 bytes (3 MiB)
 MAX_TASK_EDITS_BYTES = 64 * 1024
-TASK_REL_SEG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+TASK_REL_SEG_RE = re.compile(r"^[A-Za-z0-9._@+-]{1,128}\Z")
 ROLLBACK_PART_KINDS = (
     "model_service",
     "mcp_servers",
@@ -3708,7 +3708,13 @@ def _validate_task_rel_path(rel_path: str, where: str) -> str:
     if len(parts) > 10:
         raise ValueError(f"{where}: relative file path {rel_path!r} exceeds maximum directory depth (10)")
     for seg in parts:
-        if not seg or seg in (".", "..") or not TASK_REL_SEG_RE.fullmatch(seg):
+        if (
+            not seg
+            or seg in (".", "..")
+            or seg.startswith("-")
+            or seg.lower() == ".git"
+            or not TASK_REL_SEG_RE.fullmatch(seg)
+        ):
             raise ValueError(f"{where}: invalid path segment {seg!r} in {rel_path!r}")
     norm = "/".join(parts)
     if norm == "tests/hidden/tests" or norm.startswith("tests/hidden/tests/"):

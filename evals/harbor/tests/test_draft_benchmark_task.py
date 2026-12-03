@@ -1016,3 +1016,272 @@ def test_cli_round_trip_draft_benchmark_task(tmp_path: Path, capsys: pytest.Capt
     assert parsed["action"] == "draft_benchmark_task"
     assert parsed["source"] == "uploaded_task"
     assert parsed["solvability_checked"] is False
+
+
+# Shared TS/Python path-rule parity table (kept equal to `bundles/admin/app/server/tasks-staging.test.ts`
+# and `ops/cap_kit_ops/changes.py:root_of` / `SEGMENT`).
+PATH_RULE_ACCEPTED: tuple[str, ...] = (
+    "tests/hidden/pkg/__init__.py",
+    "environment/base/src/app/__init__.py",
+    "environment/base/.python-version",
+    "environment/base/.gitkeep",
+    "tests/hidden/.gitkeep",
+    "tests/hidden/pkg/_vendor/x.py",
+    "environment/base/@scope/pkg+1.txt",
+)
+
+PATH_RULE_REFUSED: tuple[str, ...] = (
+    ".git/config",
+    ".GIT/HEAD",
+    "environment/base/.git/HEAD",
+    "tests/-rf",
+    "-leading/x.py",
+    "a/./b",
+    "a/../b",
+    "/abs",
+    "a\\b",
+    "tests/hidden/tests/x.py",
+    "a/bad\x01file.py",
+    "a/b/c/d/e/f/g/h/i/j/k",
+    "a/" + ("x" * 129),
+    "",
+)
+
+
+@pytest.mark.parametrize("rel", PATH_RULE_ACCEPTED)
+def test_ordinary_python_task_paths_are_accepted(rel: str) -> None:
+    assert draft_change._validate_task_rel_path(rel, "files_manifest") == rel
+
+
+@pytest.mark.parametrize("rel", PATH_RULE_REFUSED)
+def test_what_the_change_format_refuses_is_still_refused(rel: str) -> None:
+    with pytest.raises(ValueError):
+        draft_change._validate_task_rel_path(rel, "files_manifest")
+
+
+def test_task_with_python_package_dotfiles_and_template_gitkeep_imports_end_to_end(tmp_path: Path) -> None:
+    """End-to-end import: Python package (__init__.py, _vendor), .python-version, and from-session .gitkeep files."""
+    releases_vol, inputs_vol, changes_vol, sessions_vol = (tmp_path / n for n in ("releases", "inputs", "changes", "sessions"))
+    for d in (inputs_vol, changes_vol, sessions_vol):
+        d.mkdir()
+    base_release = _make_release_zip(releases_vol)
+    installed_digest = _make_installed_inputs(inputs_vol)
+
+    # 1. Standard custom task with __init__.py, _vendor, .python-version, and .gitkeep
+    files = {
+        **_standard_task_files("custom/pkg-task"),
+        "tests/hidden/pkg/__init__.py": b"",
+        "tests/hidden/pkg/_vendor/helper.py": b"VAL = 1\n",
+        "environment/base/.python-version": b"3.12\n",
+        "environment/base/.gitkeep": b"",
+        "tests/hidden/.gitkeep": b"",
+    }
+    _, user_hash, staging_id, manifest = _stage_task(sessions_vol, tag="pkg", files=files)
+    res = draft_change.draft_change(
+        action="draft_benchmark_task",
+        env=ENV,
+        change_id="add-pkg-task-1",
+        base_release=base_release,
+        installed_digest=installed_digest,
+        note="a task with a package",
+        by=ACTOR,
+        edits_json=json.dumps({
+            "mode": "import_task",
+            "staging_user_hash": user_hash,
+            "staging_id": staging_id,
+            "task_repo": "custom",
+            "task_slug": "pkg-task",
+            "files_manifest": manifest,
+        }),
+        releases_volume=releases_vol,
+        inputs_volume=inputs_vol,
+        changes_volume=changes_vol,
+        sessions_volume=sessions_vol,
+        code_dir=str(HARBOR_ROOT),
+    )
+    assert res["ok"] is True
+    root = changes_vol / "add-pkg-task-1" / "files" / "evals" / "harbor" / "tasks" / "custom" / "pkg-task"
+    assert (root / "tests/hidden/pkg/__init__.py").is_file()
+    assert (root / "environment/base/.python-version").is_file()
+    assert (root / "environment/base/.gitkeep").is_file()
+    assert (root / "tests/hidden/.gitkeep").is_file()
+
+    # 2. Kit's own `cap-fix-median` task imports end-to-end
+    fix_median_dir = HARBOR_ROOT / "tasks" / "cap-fix-median"
+    assert fix_median_dir.is_dir()
+    fm_files = {
+        p.relative_to(fix_median_dir).as_posix(): p.read_bytes()
+        for p in sorted(fix_median_dir.rglob("*"))
+        if p.is_file() and "__pycache__" not in p.parts
+    }
+    _, uh2, sid2, manifest2 = _stage_task(sessions_vol, tag="fm", files=fm_files)
+    res_fm = draft_change.draft_change(
+        action="draft_benchmark_task",
+        env=ENV,
+        change_id="add-cap-fix-median-1",
+        base_release=base_release,
+        installed_digest=installed_digest,
+        note="import cap-fix-median",
+        by=ACTOR,
+        edits_json=json.dumps({
+            "mode": "import_task",
+            "staging_user_hash": uh2,
+            "staging_id": sid2,
+            "task_repo": "custom",
+            "task_slug": "fix-median-copy",
+            "files_manifest": manifest2,
+        }),
+        releases_volume=releases_vol,
+        inputs_volume=inputs_vol,
+        changes_volume=changes_vol,
+        sessions_volume=sessions_vol,
+        code_dir=str(HARBOR_ROOT),
+    )
+    assert res_fm["ok"] is True
+
+    # 3. Kit's own `from-session` example task (`pii-detection`) plus template `.gitkeep` files imports end-to-end
+    pii_dir = HARBOR_ROOT.parent / "kit-tests" / "tasks" / "examples" / "pii-detection"
+    pii_files = {
+        p.relative_to(pii_dir).as_posix(): p.read_bytes()
+        for p in sorted(pii_dir.rglob("*"))
+        if p.is_file() and "__pycache__" not in p.parts and p.name != "README.md"
+    }
+    # Preserve the from-session template's two .gitkeep files alongside the real task files.
+    tmpl_dir = HARBOR_ROOT / "task-template" / "from-session"
+    for gk in ("environment/base/.gitkeep", "tests/hidden/.gitkeep"):
+        assert (tmpl_dir / gk).is_file()
+        pii_files.setdefault(gk, (tmpl_dir / gk).read_bytes())
+    _, uh3, sid3, manifest3 = _stage_task(sessions_vol, tag="pii", files=pii_files)
+    res_pii = draft_change.draft_change(
+        action="draft_benchmark_task",
+        env=ENV,
+        change_id="add-from-session-example-1",
+        base_release=base_release,
+        installed_digest=installed_digest,
+        note="import from-session example",
+        by=ACTOR,
+        edits_json=json.dumps({
+            "mode": "import_task",
+            "staging_user_hash": uh3,
+            "staging_id": sid3,
+            "task_repo": "custom",
+            "task_slug": "pii-copy",
+            "files_manifest": manifest3,
+        }),
+        releases_volume=releases_vol,
+        inputs_volume=inputs_vol,
+        changes_volume=changes_vol,
+        sessions_volume=sessions_vol,
+        code_dir=str(HARBOR_ROOT),
+    )
+    assert res_pii["ok"] is True
+
+
+def test_import_task_enforces_per_file_and_total_size_caps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Enforce both MAX_TASK_FILE_BYTES (1 MiB per file) and MAX_TASK_TOTAL_BYTES (3 MiB total) in cap-draft-change."""
+    releases_vol, inputs_vol, changes_vol, sessions_vol = (tmp_path / n for n in ("releases", "inputs", "changes", "sessions"))
+    for d in (inputs_vol, changes_vol, sessions_vol):
+        d.mkdir()
+    base_release = _make_release_zip(releases_vol)
+    installed_digest = _make_installed_inputs(inputs_vol)
+
+    # 1. Production 1 MiB per-file cap (> FILE_MAX / MAX_TASK_FILE_BYTES)
+    assert draft_change.MAX_TASK_FILE_BYTES == 1 << 20
+    big_file_task = {
+        **_standard_task_files("custom/too-big-file"),
+        "environment/base/big.txt": b"a" * (draft_change.MAX_TASK_FILE_BYTES + 1),
+    }
+    staged_big_file, uh_f, sid_f, manifest_f = _stage_task(sessions_vol, tag="bigf", files=big_file_task)
+    with pytest.raises(ValueError, match="exceeds (FILE_MAX|maximum file size)"):
+        draft_change.draft_change(
+            action="draft_benchmark_task",
+            env=ENV,
+            change_id="refuse-big-file-1",
+            base_release=base_release,
+            installed_digest=installed_digest,
+            note="over per-file cap",
+            by=ACTOR,
+            edits_json=json.dumps({
+                "mode": "import_task",
+                "staging_user_hash": uh_f,
+                "staging_id": sid_f,
+                "task_repo": "custom",
+                "task_slug": "too-big-file",
+                "files_manifest": manifest_f,
+            }),
+            releases_volume=releases_vol,
+            inputs_volume=inputs_vol,
+            changes_volume=changes_vol,
+            sessions_volume=sessions_vol,
+            code_dir=str(HARBOR_ROOT),
+        )
+    assert not staged_big_file.exists()
+
+    # 2. Directly exercise MAX_TASK_FILE_BYTES guard below FILE_MAX (boundary: cap passes, cap+1 fails)
+    monkeypatch.setattr(draft_change, "MAX_TASK_FILE_BYTES", 2048)
+    over_cap_task = {
+        **_standard_task_files("custom/over-small-cap"),
+        "environment/base/note.txt": b"x" * 2049,
+    }
+    staged_over, uh_s, sid_s, manifest_s = _stage_task(sessions_vol, tag="bigs", files=over_cap_task)
+    with pytest.raises(ValueError, match="exceeds maximum file size"):
+        draft_change.draft_change(
+            action="draft_benchmark_task",
+            env=ENV,
+            change_id="refuse-small-file-cap-1",
+            base_release=base_release,
+            installed_digest=installed_digest,
+            note="over small per-file cap",
+            by=ACTOR,
+            edits_json=json.dumps({
+                "mode": "import_task",
+                "staging_user_hash": uh_s,
+                "staging_id": sid_s,
+                "task_repo": "custom",
+                "task_slug": "over-small-cap",
+                "files_manifest": manifest_s,
+            }),
+            releases_volume=releases_vol,
+            inputs_volume=inputs_vol,
+            changes_volume=changes_vol,
+            sessions_volume=sessions_vol,
+            code_dir=str(HARBOR_ROOT),
+        )
+    assert not staged_over.exists()
+    monkeypatch.undo()
+
+    # 3. Total task size cap (> 3 MiB across files each under 1 MiB)
+    assert draft_change.MAX_TASK_TOTAL_BYTES == 3 * 1024 * 1024
+    chunk = b"b" * (900 * 1024)
+    big_total_task = {
+        **_standard_task_files("custom/too-big-total"),
+        "environment/base/part1.txt": chunk,
+        "environment/base/part2.txt": chunk,
+        "environment/base/part3.txt": chunk,
+        "environment/base/part4.txt": chunk,
+    }
+    staged_big_total, uh_t, sid_t, manifest_t = _stage_task(sessions_vol, tag="bigt", files=big_total_task)
+    with pytest.raises(ValueError, match="exceeds maximum allowed size"):
+        draft_change.draft_change(
+            action="draft_benchmark_task",
+            env=ENV,
+            change_id="refuse-big-total-1",
+            base_release=base_release,
+            installed_digest=installed_digest,
+            note="over total cap",
+            by=ACTOR,
+            edits_json=json.dumps({
+                "mode": "import_task",
+                "staging_user_hash": uh_t,
+                "staging_id": sid_t,
+                "task_repo": "custom",
+                "task_slug": "too-big-total",
+                "files_manifest": manifest_t,
+            }),
+            releases_volume=releases_vol,
+            inputs_volume=inputs_vol,
+            changes_volume=changes_vol,
+            sessions_volume=sessions_vol,
+            code_dir=str(HARBOR_ROOT),
+        )
+    assert not staged_big_total.exists()

@@ -643,6 +643,10 @@ export function BenchmarkTaskUploadPanel() {
             <div className="space-y-1">
               <Failed error={draftError.error} />
               {draftError.nextAction && <div className="text-xs text-muted-foreground">{draftError.nextAction}</div>}
+              <div className="text-[11px] text-muted-foreground">
+                If a draft is refused, the staging folder is cleaned automatically — fix the issue and re-upload your
+                task folder or <code>.zip</code> archive.
+              </div>
             </div>
           )}
 
@@ -695,6 +699,10 @@ export function BenchmarkTaskUploadPanel() {
                 initialUrl={launched.url}
                 onDone={() => void loadSuites()}
               />
+              <div className="text-[11px] text-muted-foreground">
+                If <code>cap-draft-change</code> refuses this upload, the staging folder is cleaned automatically — fix
+                the reported issue and re-upload your task folder or <code>.zip</code> archive.
+              </div>
               {safeRelativeChangeUrl(launched.changeUrl) && (
                 <div className="text-xs">
                   <Link to={safeRelativeChangeUrl(launched.changeUrl)!} className="underline font-medium text-primary">

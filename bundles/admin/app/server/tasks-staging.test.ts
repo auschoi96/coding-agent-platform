@@ -342,5 +342,66 @@ describe('POST /api/cc/benchmarks/stage-task route, StagedTaskStore & draft prep
       task_slug: 'sample-task',
       detach_from_suites: 'all',
     });
+
+    // StagedTaskStore.deleteForUser binds strictly to caller (another user cannot delete Alice's staged task)
+    expect(store.deleteForUser(data.staged.stagingId, 'bob@example.com')).toBe(false);
+    expect(store.deleteForUser(data.staged.stagingId, '')).toBe(false);
+    expect(store.getForUser(data.staged.stagingId, 'alice@example.com').ok).toBe(true);
+    expect(store.deleteForUser(data.staged.stagingId, 'alice@example.com')).toBe(true);
+    expect(store.getForUser(data.staged.stagingId, 'alice@example.com').ok).toBe(false);
+
+    // StagedTaskStore.takeRunCleanup binds strictly to caller (another user cannot consume Alice's pending cleanup)
+    store.registerRunCleanup({
+      runId: 'run-cleanup-1',
+      stagingId: data.staged.stagingId,
+      userId: 'alice@example.com',
+      stagingUserHash: 'a'.repeat(16),
+      catalog: 'my_cat',
+      files: [{ relPath: 'task.toml', bytes: 10, sha256: '0'.repeat(64) }],
+    });
+    expect(store.takeRunCleanup('run-cleanup-1', 'bob@example.com')).toBeNull();
+    expect(store.takeRunCleanup('run-cleanup-1', '')).toBeNull();
+    const taken = store.takeRunCleanup('run-cleanup-1', 'alice@example.com');
+    expect(taken?.runId).toBe('run-cleanup-1');
+    expect(store.takeRunCleanup('run-cleanup-1', 'alice@example.com')).toBeNull();
+  });
+});
+
+// Shared TS/Python path-rule parity table (kept equal to `evals/harbor/tests/test_draft_benchmark_task.py`
+// and `ops/cap_kit_ops/changes.py:root_of` / `SEGMENT`).
+describe('validateTaskRelPath parity with changes.root_of and cap-draft-change', () => {
+  const ACCEPTED = [
+    'tests/hidden/pkg/__init__.py',
+    'environment/base/src/app/__init__.py',
+    'environment/base/.python-version',
+    'environment/base/.gitkeep',
+    'tests/hidden/.gitkeep',
+    'tests/hidden/pkg/_vendor/x.py',
+    'environment/base/@scope/pkg+1.txt',
+  ];
+
+  const REFUSED = [
+    '.git/config',
+    '.GIT/HEAD',
+    'environment/base/.git/HEAD',
+    'tests/-rf',
+    '-leading/x.py',
+    'a/./b',
+    'a/../b',
+    '/abs',
+    'a\\b',
+    'tests/hidden/tests/x.py',
+    'a/bad\x01file.py',
+    'a/b/c/d/e/f/g/h/i/j/k',
+    `a/${'x'.repeat(129)}`,
+    '',
+  ];
+
+  it.each(ACCEPTED)('accepts %s', (rel) => {
+    expect(validateTaskRelPath(rel, 'files_manifest')).toBe(rel);
+  });
+
+  it.each(REFUSED)('refuses %j', (rel) => {
+    expect(() => validateTaskRelPath(rel, 'files_manifest')).toThrow(TaskStagingRefused);
   });
 });
