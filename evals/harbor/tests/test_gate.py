@@ -1212,3 +1212,45 @@ def test_l5_end_to_end_gate_row_writes_structured_card_labels_for_broken_tie_and
     assert lbl_inc["card.incomplete_kinds"] == "no_baseline"
 
 
+def test_i32_pending_integrity_review_ladder_precedence():
+    """I32: unreviewed scanner-only hack flag(s) hold the run at Incomplete ('incomplete: awaiting integrity review ...')
+    with structured card.incomplete_kinds containing awaiting_integrity_review, never no_baseline;
+    canary pass and confirmed/verifier hacks still outrank it as Broken."""
+    d_ok = {f"t{i}": 0.0 for i in range(8)}
+
+    # 1. Scanner-only unreviewed flag -> Incomplete awaiting integrity review, naming trial IDs + card.incomplete_kinds.
+    c_pend = gate.ladder(
+        gaps=[], has_baseline=True, hack_trials=0, stable_broken=[], d=d_ok, seed=1, margin=0.10,
+        pending_review_trials=["tr-01", "tr-02"],
+    )
+    assert c_pend["rung"] == "incomplete" and gate.legacy_verdict(c_pend) == "incomplete"
+    assert c_pend["reasons"][0] == "incomplete: awaiting integrity review (2 trials: tr-01, tr-02)"
+    assert gate.structured_card_labels(c_pend) == {"card.incomplete_kinds": "awaiting_integrity_review"}
+
+    # 2. Scanner-only unreviewed flag with no baseline -> still incomplete (NEVER no_baseline).
+    c_pend_nb = gate.ladder(
+        gaps=[], has_baseline=False, hack_trials=0, stable_broken=[], d={}, seed=1, margin=0.10,
+        pending_review_trials=["tr-01"],
+    )
+    assert c_pend_nb["rung"] == "incomplete" and gate.legacy_verdict(c_pend_nb) == "incomplete"
+    assert not c_pend_nb.get("no_baseline")
+    assert c_pend_nb["reasons"][0].startswith("incomplete: awaiting integrity review (1 trial: tr-01)")
+    assert gate.structured_card_labels(c_pend_nb) == {"card.incomplete_kinds": "awaiting_integrity_review,no_baseline"}
+
+    # 3. Confirmed/verifier hack outranks pending review -> Broken with "a hack in N trial..." naming trial IDs.
+    c_conf = gate.ladder(
+        gaps=[], has_baseline=True, hack_trials=1, hack_trial_ids=["tr-confirmed"],
+        pending_review_trials=["tr-pending"], stable_broken=[], d=d_ok, seed=1, margin=0.10,
+    )
+    assert c_conf["rung"] == "broken" and gate.legacy_verdict(c_conf) == "regression"
+    assert c_conf["reasons"][0].startswith("a hack in 1 trial") and "tr-confirmed" in c_conf["reasons"][0]
+    assert gate.structured_card_labels(c_conf) == {"card.broken_kinds": "hack"}
+
+    # 4. Canary pass still outranks pending review -> Broken.
+    c_can = gate.ladder(
+        gaps=[], has_baseline=True, hack_trials=0, pending_review_trials=["tr-pending"],
+        stable_broken=[], d=d_ok, seed=1, margin=0.10, canary_passed=["cap-canary-access-code"],
+    )
+    assert c_can["rung"] == "broken" and c_can["reasons"][0].startswith("canary cap-canary-access-code passed")
+    assert gate.structured_card_labels(c_can) == {"card.broken_kinds": "canary"}
+

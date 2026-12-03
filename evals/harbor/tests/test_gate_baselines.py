@@ -609,7 +609,10 @@ def test_rekeyed_run_with_hack_stays_incomplete_and_is_excluded_from_rolling_poo
     report2, _ = nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, SAME, {}), ("job-2", 1, rekeyed, {})], **kw)
     assert report2["card"]["card.verdict"] == "incomplete"
     assert report2["verdict"] == "incomplete"
-    assert any("a hack in 1 trial" in r for r in report2["reasons"])
+    if source == "scanned":
+        assert any("incomplete: awaiting integrity review" in r and t in r for r in report2["reasons"])
+    else:
+        assert any("a hack in 1 trial" in r and t in r for r in report2["reasons"])
 
     report3, _ = nightly(monkeypatch, capsys, tmp_path,
                          [("job-1", 0, SAME, {}), ("job-2", 1, rekeyed, {}), ("job-3", 2, rekeyed, {})],
@@ -691,12 +694,20 @@ def test_cleared_scanner_hack_restores_score_verdict_rolling_and_accepted_eligib
     (tmp_path / "suites").mkdir()
     (tmp_path / "suites" / "x.profile.yaml").write_text("margin: 0.10\n")
     t2 = "job-2-t1__0"
-    # Without clearance, scanner hack breaks job-2 and forces t1__0 to fail.
-    broken, _ = nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, SAME, {}), ("job-2", 1, SAME, {})], hacked=(t2,))
-    assert broken["card"]["card.verdict"] == "broken" and broken["metrics"]["gate/hack_trials"] == 1
-    assert broken["tasks"]["t1"]["candidate"] == [2, 3] and broken["cleared_hack_trials"] == {}
+    # I32: without review, a scanner-only hack holds job-2 at Incomplete awaiting integrity review (still forces t1__0 to fail).
+    pending, _ = nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, SAME, {}), ("job-2", 1, SAME, {})], hacked=(t2,))
+    assert pending["card"]["card.verdict"] == "incomplete" and pending["verdict"] == "incomplete"
+    assert pending["metrics"]["gate/hack_trials"] == 1
+    assert any(r.startswith("incomplete: awaiting integrity review") and t2 in r for r in pending["reasons"])
+    assert pending["tasks"]["t1"]["candidate"] == [2, 3] and pending["cleared_hack_trials"] == {}
 
-    # With matching (trial_id, rules_version) not_hack, job-2 is no longer Broken and restores full 3/3 pass rate + audit entry
+    # Confirmed reviewer hack breaks job-2 immediately with "a hack in 1 trial" naming the trial id.
+    confirmed, _ = nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, SAME, {}), ("job-2", 1, SAME, {})],
+                           hacked=(t2,), reviewed=(t2,))
+    assert confirmed["card"]["card.verdict"] == "broken" and confirmed["metrics"]["gate/hack_trials"] == 1
+    assert any(r.startswith("a hack in 1 trial") and t2 in r for r in confirmed["reasons"])
+
+    # With matching (trial_id, rules_version) not_hack, job-2 is no longer held and restores full 3/3 pass rate + audit entry
     # (inconclusive here because SAME ties 3/3 on both tasks with zero variance).
     ok, _ = nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, SAME, {}), ("job-2", 1, SAME, {})],
                     hacked=(t2,), cleared=((t2, "rv1"),), rules_version="rv1")
@@ -704,10 +715,11 @@ def test_cleared_scanner_hack_restores_score_verdict_rolling_and_accepted_eligib
     assert ok["tasks"]["t1"]["candidate"] == [3, 3] and ok["hack_trials"] == {}
     assert "t1__0" in ok["cleared_hack_trials"] and ok["cleared_hack_trials"]["t1__0"]["rules_version"] == "rv1"
 
-    # A rules_version bump voids the clearance: back to Broken.
+    # A rules_version bump voids the clearance: back to Incomplete awaiting integrity review.
     reflagged, _ = nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, SAME, {}), ("job-2", 1, SAME, {})],
                            hacked=(t2,), cleared=((t2, "rv1"),), rules_version="rv2")
-    assert reflagged["card"]["card.verdict"] == "broken" and reflagged["metrics"]["gate/hack_trials"] == 1
+    assert reflagged["card"]["card.verdict"] == "incomplete" and reflagged["metrics"]["gate/hack_trials"] == 1
+    assert any(r.startswith("incomplete: awaiting integrity review") and t2 in r for r in reflagged["reasons"])
 
     # Cleared scanner hack on job-1 restores rolling, release (accepted.yaml), and named baseline eligibility + 3/3 baseline score;
     # a newer rules_version voids both rolling and accepted.yaml.

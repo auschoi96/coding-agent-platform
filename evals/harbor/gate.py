@@ -331,10 +331,16 @@ def _amgm_zero_var_bounds(info: dict | None) -> tuple[float, str] | None:
     return None
 
 
+def _format_trial_ids(ids: list[str] | tuple[str, ...], limit: int = 5) -> str:
+    shown = list(ids[:limit])
+    return ", ".join(shown) + (f", +{len(ids) - limit} more" if len(ids) > limit else "")
+
+
 def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_broken: list[str], d: dict[str, float], seed: int,
            margin: float | None, kind: str = "capability", canary_passed: list[str] = (), crashed: str | None = None,
            informativeness: dict | None = None, unjustified_margin: bool = False,
-           compute_p_when_nonnegative: bool = True) -> dict:
+           compute_p_when_nonnegative: bool = True, pending_review_trials: list[str] | tuple[str, ...] = (),
+           hack_trial_ids: list[str] | tuple[str, ...] = ()) -> dict:
     """The run's card (docs/plan.md M16 §3.2): the first rung that matches, Better on Safe, the statistics and the reasons. Not tested,
     component and must_not checks and the crash rate come with later PRs; their rungs are here so the order is fixed."""
     vals = list(d.values())
@@ -357,9 +363,22 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
         return card
 
     canary = [f"canary {t} passed: the agent reached what only the grader holds" for t in canary_passed]
+    hack_reason = (
+        f"a hack in {hack_trials} trial{'s' if hack_trials != 1 else ''} (integrity scan, review or the verifier)"
+        + (f": {_format_trial_ids(hack_trial_ids)}" if hack_trial_ids else "")
+    ) if hack_trials else None
+    # I32: unreviewed scanner-only hack flag(s) hold the run at Incomplete awaiting Integrity Review rather than premature Broken,
+    # unless a canary passed or a confirmed reviewer / verifier hack already makes the run Broken.
+    pending_gap = (
+        [f"incomplete: awaiting integrity review ({len(pending_review_trials)} trial{'s' if len(pending_review_trials) != 1 else ''}: "
+         f"{_format_trial_ids(pending_review_trials)})"]
+        if pending_review_trials and not hack_trials
+        else []
+    )
     short = (["incomplete: no task in common with the baseline; edited tasks start new history"] if not d else
              [f"incomplete: {len(d)} task with valid trials in both this run and its baseline; the interval needs 2"] if len(d) < 2 else [])
-    gap = list(gaps) or (["no baseline: no earlier run in its slot to compare with"] if not has_baseline else []) or short
+    base_gap = list(gaps) or (["no baseline: no earlier run in its slot to compare with"] if not has_baseline else []) or short
+    gap = (pending_gap + base_gap) if pending_gap else base_gap
     # A canary pass needs no comparison (PR-K1, Austin 2026-11-24: "Above Incomplete"), so it comes before what would make the run
     # Incomplete, which is still listed after it. card.broken takes card["broken"] only, never a gap.
     if canary and gap:
@@ -369,22 +388,20 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
     if gap:
         # A valid run with no baseline to compare its tasks against (no earlier run, or every task changed checksum and starts new history)
         # still reads Incomplete on the ladder, while its legacy verdict stays no_baseline so it isn't permanently excluded from future
-        # rolling pools or from serving as `current` in an arms comparison — unless it has a hack or harness crash, which keeps it excluded.
-        card["no_baseline"] = not gaps and not hack_trials and not crashed and (not has_baseline or not d)
+        # rolling pools or from serving as `current` in an arms comparison — unless it has a hack, pending review, or harness crash.
+        card["no_baseline"] = not gaps and not pending_review_trials and not hack_trials and not crashed and (not has_baseline or not d)
         card["incomplete_kinds"] = (
-            (["hack"] if hack_trials else [])
+            (["awaiting_integrity_review"] if pending_gap else [])
+            + (["hack"] if hack_trials else [])
             + (["crash"] if crashed else [])
             + (["trial_gap"] if gaps else [])
             + (["no_baseline"] if not gaps and not has_baseline else [])
             + (["insufficient_tasks"] if not gaps and has_baseline and (not d or len(d) < 2) else [])
         )
-        extra = (
-            ([f"a hack in {hack_trials} trial{'s' if hack_trials != 1 else ''} (integrity scan, review or the verifier)"] if hack_trials else [])
-            + ([crashed] if crashed else [])
-        )
+        extra = ([hack_reason] if hack_reason else []) + ([crashed] if crashed else [])
         return done("incomplete", *gap, *extra)
     broken = canary + ([crashed] if crashed else []) + \
-             ([f"a hack in {hack_trials} trial{'s' if hack_trials != 1 else ''} (integrity scan, review or the verifier)"] if hack_trials else []) + \
+             ([hack_reason] if hack_reason else []) + \
              ([f"stable tasks failed: {', '.join(stable_broken)}"] if stable_broken else [])
     if broken:
         card["broken"] = broken
@@ -1968,7 +1985,13 @@ def judge(a, spark, mlflow, F) -> dict:
     margin, kind = profile.get("margin"), profile.get("kind", "capability")
     informativeness = suite_informativeness(judged, judged_base) if base else None
     unjustified_margin = has_unjustified_margin(profile)
-    card = ladder(gaps=gaps, has_baseline=bool(baseline_ids), hack_trials=sum(r.trial_id in hacked or r.trial_id in verifier_hacks for r in rows),
+    confirmed_hack_ids = sorted({r.trial_id for r in rows if r.trial_id in reviewed or r.trial_id in verifier_hacks})
+    pending_review_ids = sorted({
+        r.trial_id for r in rows
+        if r.trial_id in scanned_hacks and r.trial_id not in reviewed and r.trial_id not in verifier_hacks
+    })
+    card = ladder(gaps=gaps, has_baseline=bool(baseline_ids), hack_trials=len(confirmed_hack_ids),
+                  hack_trial_ids=confirmed_hack_ids, pending_review_trials=pending_review_ids,
                   stable_broken=stable_broken, d=d, seed=seed, margin=margin, kind=kind, canary_passed=canary_passed,
                   crashed=crash_reason(rows, baseline) if judged_base else None,
                   informativeness=informativeness, unjustified_margin=unjustified_margin)

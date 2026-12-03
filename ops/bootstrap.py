@@ -2450,18 +2450,38 @@ def plan_change(client, me, catalog: str, env: str, change_id: str, change: dict
     return run_id, step_, flags
 
 
+def _parse_gate_reasons(raw) -> list[str]:
+    """Decode to_json(reasons) from Statement Execution (JSON array string, Python list, or raw string)."""
+    if raw is None or raw == "":
+        return []
+    if isinstance(raw, list):
+        return [str(x) for x in raw]
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                return [str(x) for x in parsed]
+        except ValueError:
+            pass
+        return [raw]
+    return [str(raw)]
+
+
 def linked_verdict(client, warehouse: str, catalog: str, verdict: str, sleep) -> dict | None:
     """The eval run an approval links, by its run_id: the latest gate row of it (a repaired gate task appends a newer one), read as you.
-    Blank links nothing. What the row says is shown, never judged: an approver may rely on any verdict. Refused only when the id isn't
-    one, no gate row has it, or the table can't be read (by the error's class: its text can quote the statement)."""
+    Blank links nothing. Refused when the id isn't one, no gate row has it, the table can't be read, OR (E9/I32) the latest gate row
+    reports an unresolved integrity hack (broken/incomplete with 'a hack in ...') or a pending integrity review
+    ('incomplete: awaiting integrity review...'). All other rungs are shown and allowed."""
     if not verdict:
         return None
     if not VERDICT_ID.fullmatch(verdict):
         raise Stop(f"verdict {verdict[:140]!r} isn't an eval run's id (letters, digits, '_', '.', ':' or '-', at most 128): type the run_id "
                    "of the gate run you relied on, or leave verdict blank")
     try:
-        found = run_sql(client, warehouse, "SELECT verdict, variant, CAST(gated_at AS STRING) FROM IDENTIFIER(:gates) WHERE run_id = :run "
-                                           "QUALIFY row_number() OVER (PARTITION BY run_id ORDER BY gated_at DESC) = 1",
+        found = run_sql(client, warehouse,
+                        "SELECT verdict, variant, CAST(gated_at AS STRING), to_json(reasons), element_at(labels, 'card.verdict') "
+                        "FROM IDENTIFIER(:gates) WHERE run_id = :run "
+                        "QUALIFY row_number() OVER (PARTITION BY run_id ORDER BY gated_at DESC) = 1",
                         {"gates": f"{catalog}.{GATE_TABLE}", "run": verdict}, sleep)
     except Stop:
         raise Stop(f"{catalog}.{GATE_TABLE} can't be read as you (the statement didn't succeed), so verdict {verdict} can't be checked: "
@@ -2473,6 +2493,21 @@ def linked_verdict(client, warehouse: str, catalog: str, verdict: str, sleep) ->
         raise Stop(f"no gate run in {catalog}.{GATE_TABLE} has run_id {verdict}: type one the Evals page or the after-change card names, "
                    "or leave verdict blank")
     row = found[0]
+    reasons = _parse_gate_reasons(row[3] if len(row) > 3 else None)
+    rung = str((row[4] if len(row) > 4 else None) or "").strip().lower()
+    legacy = str(row[0] or "").strip().lower()
+    hack_reason = next((r for r in reasons if r.startswith("a hack in ")), None)
+    if hack_reason and (rung in ("broken", "incomplete") or (not rung and legacy in ("regression", "incomplete"))):
+        raise Stop(
+            f"eval run {verdict} is blocked by an integrity hack ({hack_reason}): resolve the Integrity Review queue item for "
+            "those trial(s), then re-gate by repairing the gate task before approving"
+        )
+    pending_reason = next((r for r in reasons if r.startswith("incomplete: awaiting integrity review")), None)
+    if pending_reason and (rung == "incomplete" or (not rung and legacy == "incomplete")):
+        raise Stop(
+            f"eval run {verdict} is awaiting integrity review ({pending_reason}): resolve the Integrity Review queue item for "
+            "those trial(s), then re-gate by repairing the gate task before approving"
+        )
     return {"run_id": verdict, "verdict": row[0], "variant": row[1], "gated_at": row[2]}
 
 
