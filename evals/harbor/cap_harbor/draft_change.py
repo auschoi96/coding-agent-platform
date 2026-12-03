@@ -2514,7 +2514,7 @@ def _run_offer_system_ai_model(
             f"installed inputs digest mismatch: expected {installed_digest[:12]}, got {rel_changes.digest(old_tree)[:12]}"
         )
 
-    defined_services = _load_anchored_model_services(release, env)
+    defined_services = _load_anchored_model_services(release, env, installed_dir=installed)
     release_paths = rel_changes.release_paths_of(release)
 
     with tempfile.TemporaryDirectory(prefix="cap-offer-sysai-") as tmp:
@@ -3486,7 +3486,7 @@ def _run_draft_skill_version(
             f"installed inputs digest mismatch: expected {installed_digest[:12]}, got {rel_changes.digest(old_tree)[:12]}"
         )
 
-    defined_services = _load_anchored_model_services(release, env)
+    defined_services = _load_anchored_model_services(release, env, installed_dir=installed)
     release_paths = rel_changes.release_paths_of(release)
 
     with tempfile.TemporaryDirectory(prefix="cap-draft-skill-") as tmp:
