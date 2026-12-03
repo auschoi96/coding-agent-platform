@@ -752,4 +752,14 @@ describe('Tier 2 offer_system_ai_model dialog & high-risk confirmation card', ()
       "This weakens the gate: kind capability → regression — Safe and Better can't be shown; regression suites only catch Worse and Broken"
     );
   });
+
+  it('E13: offers agent_native_config (never legacy agent_native_settings) in set_harness_settings dialog', () => {
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <QuickEditDraftDialog open onOpenChange={vi.fn()} initial={{ kind: 'set_harness_settings' }} />
+      </MemoryRouter>
+    );
+    expect(html).toContain('agent_native_config');
+    expect(html).not.toContain('agent_native_settings');
+  });
 });

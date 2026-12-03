@@ -1732,11 +1732,11 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
 
   const proposeDraftSetHarnessSettings = tool(
     'propose_draft_set_harness_settings',
-    'Propose drafting a change set that sets or clears a per-harness setting (http_headers, smart_routing, tracing, or agent_native_settings) on an enabled harness in coding-agent-config.json (requires human click-to-confirm). Confirm card warns that the kit has not tested this setting (and for tracing, that a metastore admin workspace tracing configuration is required).',
+    'Propose drafting a change set that sets or clears a per-harness setting (http_headers, smart_routing, tracing, or agent_native_config) on an enabled harness in coding-agent-config.json (requires human click-to-confirm). For agent_native_config, pass {"claude_code":{"managed_settings":{...}}} for Claude Code or {"codex":{"config":{...},"requirements":{...}}} for Codex (validated against Unity Gateway ownership and kit policy precedence).',
     {
       changeId: z.string().min(1).max(64),
       agent: z.string().min(1).max(64),
-      key: z.enum(['http_headers', 'smart_routing', 'tracing', 'agent_native_settings']),
+      key: z.enum(['http_headers', 'smart_routing', 'tracing', 'agent_native_config']),
       clear: z.boolean().optional(),
       value: z.record(z.string(), z.unknown()).optional(),
       note: z.string().max(500).optional(),

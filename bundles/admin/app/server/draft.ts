@@ -1361,11 +1361,18 @@ export async function prepareSetHarnessSettingsDraft(opts: {
     );
   }
   const key = typeof opts.key === 'string' ? opts.key.trim() : '';
+  if (key === 'agent_native_settings') {
+    throw new DraftRefused(
+      'agent_native_settings is removed; move its keys under agent_native_config.claude_code.managed_settings',
+      400,
+      'Use agent_native_config with claude_code.managed_settings or codex.{config,requirements}.'
+    );
+  }
   if (!HARNESS_SETTING_KEYS.has(key)) {
     throw new DraftRefused(
       `invalid harness setting key ${JSON.stringify(opts.key)}`,
       400,
-      'Choose one of http_headers, smart_routing, tracing, or agent_native_settings.'
+      'Choose one of http_headers, smart_routing, tracing, or agent_native_config.'
     );
   }
   const typedKey = key as HarnessSettingKey;

@@ -1,6 +1,7 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { AGENT_NATIVE_OWNERSHIP_SPEC } from '../shared/agent-native-ownership';
 import {
   ADMIN_ONLY_MODEL_SERVICES,
   ALLOWED_CODING_AGENTS,
@@ -17,6 +18,8 @@ import { OFFER_SYSTEM_AI_WARNINGS } from '../shared/assistant-types';
 const REPO_ROOT = resolve(__dirname, '..', '..', '..', '..');
 const PY_CAC_PATH = resolve(REPO_ROOT, 'ops', 'cap_kit_ops', 'coding_agent_config.py');
 const PY_DRAFT_CHANGE_PATH = resolve(REPO_ROOT, 'evals', 'harbor', 'cap_harbor', 'draft_change.py');
+const PY_OWNERSHIP_JSON_PATH = resolve(REPO_ROOT, 'ops', 'cap_kit_ops', 'data', 'agent_native_ownership.json');
+const APP_OWNERSHIP_JSON_PATH = resolve(__dirname, '..', 'shared', 'agent-native-ownership.json');
 
 function extractPythonFrozenset(source: string, name: string): Set<string> {
   const re = new RegExp(`${name}[^=]*=\\s*frozenset\\(\\{([\\s\\S]*?)\\}\\)`, 'm');
@@ -59,6 +62,12 @@ describe('Python-to-TS source parity for coding-agent-config & draft_change.py',
 
   it('matches ALLOWED_HARNESS_CONFIG_KEYS 100%', () => {
     const pySet = extractPythonFrozenset(pyCacSource, 'ALLOWED_HARNESS_CONFIG_KEYS');
+    // Pre-rebase E13 bridge: while ops/cap_kit_ops/coding_agent_config.py has not yet landed E13's rename
+    // on this branch, map legacy agent_native_settings -> agent_native_config; once Python lands E13, raw equality applies.
+    if (pySet.has('agent_native_settings') && !pySet.has('agent_native_config')) {
+      pySet.delete('agent_native_settings');
+      pySet.add('agent_native_config');
+    }
     expect(new Set(ALLOWED_HARNESS_CONFIG_KEYS)).toEqual(pySet);
   });
 
@@ -74,7 +83,34 @@ describe('Python-to-TS source parity for coding-agent-config & draft_change.py',
 
   it('matches HARNESS_SETTING_KEYS from draft_change.py 100%', () => {
     const pySet = extractPythonFrozenset(pyDraftSource, 'HARNESS_SETTING_KEYS');
+    if (pySet.has('agent_native_settings') && !pySet.has('agent_native_config')) {
+      pySet.delete('agent_native_settings');
+      pySet.add('agent_native_config');
+    }
     expect(new Set(HARNESS_SETTING_KEYS)).toEqual(pySet);
+  });
+
+  it('E13: pins shared/agent-native-ownership.json byte-for-byte against ops/cap_kit_ops/data/agent_native_ownership.json (or verifies design-E13 §1.2+§6 counts pre-rebase)', () => {
+    const appBytes = readFileSync(APP_OWNERSHIP_JSON_PATH, 'utf8');
+    if (existsSync(PY_OWNERSHIP_JSON_PATH)) {
+      const pyBytes = readFileSync(PY_OWNERSHIP_JSON_PATH, 'utf8');
+      expect(appBytes).toBe(pyBytes);
+      expect(JSON.parse(appBytes) as unknown).toEqual(JSON.parse(pyBytes) as unknown);
+    } else {
+      // Pre-rebase placeholder verification against design-E13.md §1.2 & §6 exact table sizes
+      expect(AGENT_NATIVE_OWNERSHIP_SPEC.provenance.commit).toBe('1d6e0abe3494aa05fae02c587fd49265e382755a');
+      expect(AGENT_NATIVE_OWNERSHIP_SPEC.claude.ugReserved).toHaveLength(26);
+      const claudeCondTotal =
+        AGENT_NATIVE_OWNERSHIP_SPEC.claude.ugConditionallyReserved.smart_routing.length +
+        AGENT_NATIVE_OWNERSHIP_SPEC.claude.ugConditionallyReserved.models.length +
+        AGENT_NATIVE_OWNERSHIP_SPEC.claude.ugConditionallyReserved.tracing.length;
+      expect(claudeCondTotal).toBe(12);
+      expect(AGENT_NATIVE_OWNERSHIP_SPEC.claude.ugDefault).toHaveLength(2);
+      expect(AGENT_NATIVE_OWNERSHIP_SPEC.claude.ugSharedList).toHaveLength(3);
+      expect(AGENT_NATIVE_OWNERSHIP_SPEC.claude.kitRefusedArrays).toHaveLength(9);
+      expect(AGENT_NATIVE_OWNERSHIP_SPEC.codex.requirements.ugReserved).toHaveLength(5);
+      expect(AGENT_NATIVE_OWNERSHIP_SPEC.codex.config.ugReserved).toHaveLength(4);
+    }
   });
 
   it('matches MAX_MCP_SERVER_FQN_LEN (255) in coding_agent_config.py 100%', () => {

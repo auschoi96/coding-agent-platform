@@ -91,7 +91,13 @@ const FILE_OPS = new Set<ChangeFileOp>(['add', 'modify', 'delete']);
 const UTF8_STRICT = new TextDecoder('utf-8', { fatal: true });
 const SECRET_KEY_HINT_RE =
   /(?:secret|token|password|passwd|passphrase|api_key|apikey|access_key|private_key|signing_key|session_token|auth_key|authorization|authentication|cookie|credential|bearer|header|(?:^|_)(?:auth|pw|pwd|jwt)(?:$|_))/;
-const FREEFORM_SECRET_MAP_KEYS = new Set(['http_headers', 'agent_native_settings', 'env', 'headers']);
+const FREEFORM_SECRET_MAP_KEYS = new Set([
+  'http_headers',
+  'agent_native_config',
+  'agent_native_settings',
+  'env',
+  'headers',
+]);
 // Note: keep case sensitivity for dapi/sk-/AKIA/ghp_/xox/eyJ, case-insensitive only for Bearer
 const SECRET_VALUE_PARTS = [
   /\bdapi[A-Za-z0-9_-]{6,}/g,
@@ -376,7 +382,11 @@ function redactRawJsonText(rawText: string): string | null {
         skipWs();
         const kNorm = normalizeSecretKey(keyTok.decoded);
         const isHeaderObj =
-          kNorm === 'http_headers' || kNorm === 'headers' || kNorm === 'agent_native_settings' || kNorm === 'env';
+          kNorm === 'http_headers' ||
+          kNorm === 'headers' ||
+          kNorm === 'agent_native_config' ||
+          kNorm === 'agent_native_settings' ||
+          kNorm === 'env';
         let childRedact = redactSubtree || isHeaderObj;
         if (!childRedact) {
           if (rawText[i] === '"') {

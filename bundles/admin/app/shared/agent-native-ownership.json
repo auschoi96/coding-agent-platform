@@ -1,0 +1,129 @@
+{
+  "provenance": {
+    "repo": "databricks/unity-gateway",
+    "commit": "1d6e0abe3494aa05fae02c587fd49265e382755a"
+  },
+  "limits": {
+    "maxBytes": 16384,
+    "codexMaxTableDepth": 3
+  },
+  "claude": {
+    "ugReserved": [
+      "apiKeyHelper",
+      "env.ANTHROPIC_BASE_URL",
+      "env.ANTHROPIC_CUSTOM_HEADERS",
+      "env.CLAUDE_CODE_USE_GATEWAY",
+      "env.CLAUDE_CODE_API_KEY_HELPER_TTL_MS",
+      "env.ANTHROPIC_AUTH_TOKEN",
+      "env.ANTHROPIC_API_KEY",
+      "env.CLAUDE_CODE_USE_BEDROCK",
+      "env.CLAUDE_CODE_USE_VERTEX",
+      "awsAuthRefresh",
+      "awsCredentialExport",
+      "gcpAuthRefresh",
+      "forceLoginMethod",
+      "env.ANTHROPIC_DEFAULT_FABLE_MODEL",
+      "env.ANTHROPIC_DEFAULT_OPUS_MODEL",
+      "env.ANTHROPIC_DEFAULT_SONNET_MODEL",
+      "env.ANTHROPIC_DEFAULT_HAIKU_MODEL",
+      "env.ANTHROPIC_DEFAULT_FABLE_MODEL_NAME",
+      "env.ANTHROPIC_DEFAULT_OPUS_MODEL_NAME",
+      "env.ANTHROPIC_DEFAULT_SONNET_MODEL_NAME",
+      "env.ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME",
+      "env.CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS",
+      "env.CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY",
+      "managedMcpServers",
+      "extraKnownMarketplaces.ucode-managed",
+      "enabledPlugins.ug-smart-router-recipe@ucode-managed"
+    ],
+    "ugConditionallyReserved": {
+      "smart_routing": ["env.ANTHROPIC_MODEL"],
+      "models": ["availableModels", "enforceAvailableModels", "modelPicker"],
+      "tracing": [
+        "env.CLAUDE_CODE_ENABLE_TELEMETRY",
+        "env.CLAUDE_CODE_ENHANCED_TELEMETRY_BETA",
+        "env.OTEL_TRACES_EXPORTER",
+        "env.OTEL_EXPORTER_OTLP_TRACES_PROTOCOL",
+        "env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+        "env.CLAUDE_CODE_OTEL_HEADERS_HELPER_DEBOUNCE_MS",
+        "env.CLAUDE_CODE_PROPAGATE_TRACEPARENT",
+        "otelHeadersHelper"
+      ]
+    },
+    "ugDefault": ["env.ENABLE_PROMPT_CACHING_1H", "env.ENABLE_TOOL_SEARCH"],
+    "ugSharedList": ["allowedMcpServers", "permissions.deny", "prependPlugins"],
+    "kitOwnedScalars": {
+      "gateway": ["model"],
+      "standard": [
+        "permissions.disableBypassPermissionsMode",
+        "allowManagedHooksOnly",
+        "allowManagedMcpServersOnly",
+        "disableSideloadFlags",
+        "disableClaudeAiConnectors",
+        "disableBundledSkills",
+        "env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+        "env.DISABLE_AUTOUPDATER"
+      ],
+      "tracing": [
+        "env.MLFLOW_CLAUDE_TRACING_ENABLED",
+        "env.MLFLOW_TRACKING_URI",
+        "env.MLFLOW_EXPERIMENT_NAME",
+        "env.MLFLOW_TRACE_LOCATION",
+        "extraKnownMarketplaces",
+        "enabledPlugins"
+      ],
+      "strict": [
+        "allowManagedPermissionRulesOnly",
+        "disableRemoteControl",
+        "remoteControlAtStartup",
+        "autoUploadSessions",
+        "enableArtifact"
+      ]
+    },
+    "kitRefusedArrays": [
+      "permissions.allow",
+      "permissions.additionalDirectories",
+      "allowedMcpServers",
+      "strictKnownMarketplaces",
+      "prependPlugins",
+      "availableModels",
+      "sandbox.excludedCommands",
+      "sandbox.network.allowedDomains",
+      "sandbox.filesystem.allowWrite"
+    ],
+    "kitAllowedDenyArrays": [
+      "permissions.deny",
+      "permissions.ask",
+      "deniedMcpServers",
+      "blockedMarketplaces",
+      "sandbox.filesystem.denyRead",
+      "sandbox.filesystem.denyWrite"
+    ]
+  },
+  "codex": {
+    "requirements": {
+      "ugReserved": ["model_provider", "model_providers", "model_catalog_json", "models.new_thread", "config_server"],
+      "ugConditionallyReserved": {
+        "tracing": ["otel.trace_exporter"],
+        "smart_routing": ["allow_managed_hooks_only", "features.hooks"]
+      },
+      "ugSharedTable": ["mcp_servers"],
+      "kitRefusedKeys": [
+        "model_catalog_json",
+        "allowed_approval_policies",
+        "allowed_sandbox_modes",
+        "allow_managed_hooks_only",
+        "allow_remote_control",
+        "check_for_update_on_startup"
+      ],
+      "kitRefusedTables": ["mcp_servers", "marketplaces", "otel", "feedback"],
+      "bareKeyPattern": "^[A-Za-z0-9_-]+$",
+      "forbiddenSubstrings": ["\"\"\"", "'''", "danger-full-access"]
+    },
+    "config": {
+      "ugReserved": ["model_provider", "model_providers.Databricks", "model", "model_catalog_json"],
+      "ugSharedTable": ["mcp_servers"],
+      "kitRefusedTables": ["analytics", "mcp_servers"]
+    }
+  }
+}

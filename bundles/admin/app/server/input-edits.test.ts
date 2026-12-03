@@ -1102,17 +1102,84 @@ describe('applyEditCodingAgentConfigAndDiff (Family B)', () => {
       ).toThrow(/U\+[0-9A-F]{4,}/);
     }
 
-    // Invisible Unicode refused in agent_native_settings & smart_defaults.budget_id
+    // Invisible Unicode refused in agent_native_config & smart_defaults.budget_id
     expect(() =>
       applyEditCodingAgentConfigAndDiff(snap, [
         {
           op: 'set_harness_setting',
           agent: 'CODING_AGENT_CLAUDE_CODE',
-          key: 'agent_native_settings',
-          value: { note: 'hidden\u200Btext' },
+          key: 'agent_native_config',
+          value: { claude_code: { managed_settings: { note: 'hidden\u200Btext' } } },
         },
       ])
     ).toThrow(/U\+200B/);
+
+    // E13: legacy agent_native_settings is explicitly refused with migration error (both op parsing and full config validation)
+    expect(() =>
+      parseEditCodingAgentConfigJson(
+        JSON.stringify({
+          ops: [
+            {
+              op: 'set_harness_setting',
+              agent: 'CODING_AGENT_CLAUDE_CODE',
+              key: 'agent_native_settings',
+              value: { cleanupPeriodDays: 14 },
+            },
+          ],
+        })
+      )
+    ).toThrow(/agent_native_settings is removed/);
+
+    const legacySnap = makeSnapshot({
+      codingAgentConfigDoc: {
+        default_agent: 'CODING_AGENT_CLAUDE_CODE',
+        enabled_agents: [
+          {
+            agent: 'CODING_AGENT_CLAUDE_CODE',
+            config: {
+              models: { model_services: ['cap_cat.cap_gateway.coding_default'] },
+              default_models: { default_model: 'cap_cat.cap_gateway.coding_default' },
+              agent_native_settings: { cleanupPeriodDays: 14 },
+            },
+          },
+        ],
+      },
+    });
+    expect(() =>
+      applyEditCodingAgentConfigAndDiff(legacySnap, [
+        {
+          op: 'set_harness_setting',
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          key: 'http_headers',
+          value: { 'X-Team': 'eng' },
+        },
+      ])
+    ).toThrow(
+      /agent_native_settings is removed; move its keys under agent_native_config\.claude_code\.managed_settings/
+    );
+
+    // E13: valid Claude agent_native_config edit succeeds end-to-end
+    const validNative = applyEditCodingAgentConfigAndDiff(snap, [
+      {
+        op: 'set_harness_setting',
+        agent: 'CODING_AGENT_CLAUDE_CODE',
+        key: 'agent_native_config',
+        value: { claude_code: { managed_settings: { cleanupPeriodDays: 14, env: { ENABLE_PROMPT_CACHING_1H: '0' } } } },
+      },
+    ]);
+    expect(validNative.diffLines[0].path).toBe('enabled_agents[CODING_AGENT_CLAUDE_CODE].config.agent_native_config');
+
+    // E13: UG-reserved and kit-owned keys inside agent_native_config are refused by applyEditCodingAgentConfigAndDiff
+    expect(() =>
+      applyEditCodingAgentConfigAndDiff(snap, [
+        {
+          op: 'set_harness_setting',
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          key: 'agent_native_config',
+          value: { claude_code: { managed_settings: { permissions: { allow: ['Bash(*)'] } } } },
+        },
+      ])
+    ).toThrow(/concatenates arrays/);
 
     expect(() =>
       applyEditCodingAgentConfigAndDiff(snap, [
