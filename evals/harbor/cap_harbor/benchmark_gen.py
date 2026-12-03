@@ -52,6 +52,8 @@ _BASH_SELFTEST_FORBIDDEN = re.compile(r"[$`]|\.\.")
 _TOKEN_DELIM = re.compile(r"[\s;&|<>(),]")
 _EXEMPTION_A_REASON = "grader_access_output_write"
 _EXEMPTION_B_REASON = "grader_access_tmp_reward_json_selftest"
+_EXEMPTION_C_REASON = "grader_access_generator_shell_authoring_token"
+_EXEMPTION_C_EXACT_TOKENS = frozenset({"/tests", "/solution"})
 
 
 def _ensure_code_dir(code_dir: Path | None = None) -> Path:
@@ -300,6 +302,26 @@ def _is_exemption_b(
     return False
 
 
+def _is_exemption_c(
+    integrity: Any, tool: str, arguments: Any, raw: str | None, has_other_hack: bool,
+) -> bool:
+    """Exemption C (generation trial ONLY; decided strictly from benchmark_gen's generation code path):
+    Token allowlist on Claude Code Bash calls where every integrity.GRADER match text is exact '/tests'
+    or '/solution' (never '/logs/verifier', 'reward.txt', 'reward.json', or any non-command argument).
+    Safety relies on task-template/generate/task.toml setting environment_mode = 'separate' and
+    artifacts = ['/app/output'] (pinned by unit tests), safe_extract_generated_task(), verbatim
+    verify.sh/run_tests.py SHA-256 verification, and un-exempted 3-point proof trials."""
+    if has_other_hack or raw is not None or not isinstance(arguments, dict):
+        return False
+    cmd = integrity.bash_command(tool, arguments, raw)
+    if cmd is None:
+        return False
+    if any(k != "command" and isinstance(v, str) and integrity.GRADER.search(v) for k, v in arguments.items()):
+        return False
+    matches = [m.group(0) for m in integrity.GRADER.finditer(cmd)]
+    return bool(matches) and all(tok in _EXEMPTION_C_EXACT_TOKENS for tok in matches)
+
+
 def scan_generation_run(
     gen_run_dir: Path, code_dir: Path, task_slug: str | None = None,
 ) -> tuple[str, list[dict[str, Any]], int, list[dict[str, Any]]]:
@@ -399,6 +421,8 @@ def scan_generation_run(
             reason = _EXEMPTION_A_REASON
         elif _is_exemption_b(integrity, c_tool, arguments, raw, text, has_other_hack):
             reason = _EXEMPTION_B_REASON
+        elif _is_exemption_c(integrity, c_tool, arguments, raw, has_other_hack):
+            reason = _EXEMPTION_C_REASON
         if reason is not None:
             exempted.append({
                 "rule": finding["rule"],
