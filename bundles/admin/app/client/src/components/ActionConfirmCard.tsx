@@ -162,6 +162,18 @@ export function ActionConfirmCard({ prepared, onConfirmed, onRefused, onCancel }
           </div>
         </div>
 
+        {card.trial_only_model_notes && card.trial_only_model_notes.length > 0 && (
+          <Alert data-testid="trial-only-model-notice">
+            <AlertTriangle className="h-4 w-4" />
+            <AlertTitle>Trial-only candidate model</AlertTitle>
+            <AlertDescription className="space-y-1">
+              {card.trial_only_model_notes.map((note) => (
+                <p key={note}>{note}</p>
+              ))}
+            </AlertDescription>
+          </Alert>
+        )}
+
         <Alert>
           <ShieldAlert className="h-4 w-4" />
           <AlertTitle>Audit log notice</AlertTitle>

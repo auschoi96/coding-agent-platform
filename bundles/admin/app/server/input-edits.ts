@@ -4585,11 +4585,11 @@ export function parseEditEvalSuiteJson(editsJson: string): { payload: EditEvalSu
     }
 
     if (profileRaw.margin_rationale !== undefined && profileRaw.margin_rationale !== null) {
-      const mr = assertSafeText(profileRaw.margin_rationale, 'profile.margin_rationale', 300).trim();
-      if (!mr) {
-        throw new InputEditError('profile.margin_rationale must be a non-empty string (<= 300 chars)');
-      }
-      cleanProfile.margin_rationale = mr;
+      cleanProfile.margin_rationale = assertSafeText(
+        profileRaw.margin_rationale,
+        'profile.margin_rationale',
+        300
+      ).trim();
     }
 
     for (const unitKey of ['target_gain', 'power'] as const) {

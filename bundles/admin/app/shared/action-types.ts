@@ -99,6 +99,7 @@ export interface ActionConfirmCardData {
   max_launch_usd: number;
   has_invisible_unicode: boolean;
   expires_at: string;
+  trial_only_model_notes?: string[];
 }
 
 export interface PrepareActionResponse {

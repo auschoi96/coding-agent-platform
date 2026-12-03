@@ -2117,10 +2117,17 @@ describe('edit_prices (I-6) & edit_eval_suite (I-7) validation and diff', () => 
     expect(diff.newProfileYaml).toContain('sample_manifest:');
     expect(checkPlainYamlProblems(diff.newProfileYaml!)).toEqual([]);
 
-    // Reject invalid values for each of the 6 keys
+    // K4: whitespace-only margin_rationale is refused; valid text is trimmed
     expect(() =>
       parseEditEvalSuiteJson(JSON.stringify({ suite_name: 'ok', profile: { margin_rationale: '   ' } }))
     ).toThrow(/margin_rationale/);
+    expect(() =>
+      parseEditEvalSuiteJson(JSON.stringify({ suite_name: 'ok', profile: { margin_rationale: '\t\n  ' } }))
+    ).toThrow(/margin_rationale/);
+    expect(
+      parseEditEvalSuiteJson(JSON.stringify({ suite_name: 'ok', profile: { margin_rationale: '  8-pt margin  ' } }))
+        .payload.profile?.margin_rationale
+    ).toBe('8-pt margin');
     expect(() =>
       parseEditEvalSuiteJson(JSON.stringify({ suite_name: 'ok', profile: { margin_rationale: 'x'.repeat(301) } }))
     ).toThrow(/margin_rationale/);
@@ -2146,6 +2153,19 @@ describe('edit_prices (I-6) & edit_eval_suite (I-7) validation and diff', () => 
         JSON.stringify({ suite_name: 'ok', profile: { sample_manifest: { note: 'bad\u200bchar' } } })
       )
     ).toThrow(/U\+200B/);
+
+    // K5: sample_manifest nesting depth cap (depth 8 accepted, depth > 8 refused)
+    let depth8: Record<string, unknown> = { leaf: 1 };
+    for (let i = 0; i < 6; i++) depth8 = { nested: depth8 };
+    expect(
+      parseEditEvalSuiteJson(JSON.stringify({ suite_name: 'ok', profile: { sample_manifest: depth8 } })).payload.profile
+        ?.sample_manifest
+    ).toBeDefined();
+    let depth9: Record<string, unknown> = { leaf: 1 };
+    for (let i = 0; i < 8; i++) depth9 = { nested: depth9 };
+    expect(() =>
+      parseEditEvalSuiteJson(JSON.stringify({ suite_name: 'ok', profile: { sample_manifest: depth9 } }))
+    ).toThrow(/maximum nesting depth \(8\)/);
 
     // Cross-language parity with ops/cap_kit_ops/changes.py PROFILE_KEYS
     const changesPy = fs.readFileSync(CHANGES_PY_PATH, 'utf8');

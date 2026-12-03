@@ -203,4 +203,17 @@ describe('ActionConfirmCard', () => {
     expect(html).toContain('&lt;U+3164&gt;');
     expect(html).toContain('&lt;U+FFA0&gt;');
   });
+
+  it('renders trial-only candidate model notice verbatim when card.trial_only_model_notes is present', () => {
+    const note =
+      "test_cat.cap_gateway.coding_fast isn't on Claude Code's model list. This run lists it for the eval trials only; developers won't see it until a change set adds it.";
+    const html = renderToStaticMarkup(
+      <ActionConfirmCard prepared={makePrepared({ trial_only_model_notes: [note] })} />
+    );
+    expect(html).toContain('Trial-only candidate model');
+    expect(html).toContain('test_cat.cap_gateway.coding_fast isn&#x27;t on Claude Code&#x27;s model list.');
+    expect(html).toContain(
+      'This run lists it for the eval trials only; developers won&#x27;t see it until a change set adds it.'
+    );
+  });
 });

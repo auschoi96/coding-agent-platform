@@ -2727,6 +2727,36 @@ describe('I-6 read_eval_prices & propose_draft_edit_prices + I-7 list_eval_suite
         profile: { pre_registration_digest: 'not-a-sha' },
       }).success
     ).toBe(false);
+    // K4: whitespace-only margin_rationale refused by Zod schema
+    expect(
+      schema.safeParse({
+        changeId: 'chg-e1-ws-mr',
+        suiteName: 'value-suite',
+        profile: { margin_rationale: '   ' },
+      }).success
+    ).toBe(false);
+    // K6: power upper bound (.lt(1)): 1.0 and 0 refused, 0.99 accepted
+    expect(
+      schema.safeParse({
+        changeId: 'chg-e1-power-1',
+        suiteName: 'value-suite',
+        profile: { power: 1.0 },
+      }).success
+    ).toBe(false);
+    expect(
+      schema.safeParse({
+        changeId: 'chg-e1-power-0',
+        suiteName: 'value-suite',
+        profile: { power: 0 },
+      }).success
+    ).toBe(false);
+    expect(
+      schema.safeParse({
+        changeId: 'chg-e1-power-ok',
+        suiteName: 'value-suite',
+        profile: { power: 0.99 },
+      }).success
+    ).toBe(true);
 
     const res = await callTool(tools, 'propose_draft_edit_eval_suite', {
       changeId: 'chg-e1-1',
