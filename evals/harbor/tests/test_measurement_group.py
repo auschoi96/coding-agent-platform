@@ -610,3 +610,97 @@ def test_e8_guard_skip_b9_value_as_targeted_refusal_bad_profile_and_wait_for_dep
         wait_for_deploy._emit_suite_plan(args, [])
 
 
+def test_e8_b7_harbor_job_main_recording_path_writes_group_labels_to_trial_rows(tmp_path: Path, monkeypatch):
+    """B7 (kills N5): executes harbor_job.main()'s recording path with E8 group CLI params and asserts that
+    measurement_group, measurement_group_roles, suite_role, launch_mode, pre_registered_claim, and planned_power
+    land verbatim on the persisted trial row. Mutating group_labels = {} in harbor_job.py fails this test."""
+    import json
+    import shutil
+    import sys
+    import types
+    from types import SimpleNamespace
+
+    import harbor_job
+    from cap_harbor import results
+    from test_arms import result as harbor_result
+    from test_arms import write as write_trial
+
+    code_dir = tmp_path / "code"
+    (code_dir / "suites").mkdir(parents=True)
+    (code_dir / "suites" / "val.yaml").write_text("tasks: []\n", encoding="utf-8")
+    (code_dir / "suites" / "val.profile.yaml").write_text("suite_role: value\n", encoding="utf-8")
+    dev_dir = tmp_path / "dev-settings"
+    dev_dir.mkdir()
+    (dev_dir / "50-cap.json").write_text(json.dumps({"apiKeyHelper": "ug auth-token"}) + "\n", encoding="utf-8")
+
+    run_id = f"job-b7-{tmp_path.name}"
+    vol_dir = tmp_path / "vol"
+    write_trial(vol_dir / run_id / "j" / "t1__abc", harbor_result("t1__abc", "t1", "chk1", reward=1.0))
+
+    class _FakeWS:
+        def __init__(self, *a, **k):
+            self.config = SimpleNamespace(
+                host="https://fake.example.invalid",
+                authenticate=lambda: {"Authorization": "Bearer fake-token"},
+            )
+            self.secrets_uc = SimpleNamespace(
+                get_secret=lambda *a, **k: SimpleNamespace(effective_value="fake-trial-secret")
+            )
+            self.current_user = SimpleNamespace(me=lambda: SimpleNamespace(user_name="cid"))
+
+    captured: list[dict] = []
+
+    def _fake_append(spark, table, rows, *, fresh=False):
+        captured.extend(rows)
+        return len(rows)
+
+    fake_pyspark = types.ModuleType("pyspark")
+    fake_sql = types.ModuleType("pyspark.sql")
+    fake_sql.SparkSession = SimpleNamespace(builder=SimpleNamespace(getOrCreate=lambda: object()))
+    monkeypatch.setitem(sys.modules, "pyspark", fake_pyspark)
+    monkeypatch.setitem(sys.modules, "pyspark.sql", fake_sql)
+    monkeypatch.setattr(harbor_job, "WorkspaceClient", _FakeWS)
+    monkeypatch.setattr(harbor_job, "Config", lambda **k: SimpleNamespace(**k))
+    monkeypatch.setattr(harbor_job, "run_arm", lambda *a, **k: harbor_job.ArmOutcome(returncode=0, resumed=0))
+    monkeypatch.setattr(results, "append", _fake_append)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "harbor_job.py",
+            "--code-dir", str(code_dir),
+            "--suite", "suites/val.yaml",
+            "--agent", "claude-code",
+            "--developer-settings", str(dev_dir),
+            "--shipped-components", "none",
+            "--model", "anthropic/cat.cap_gateway.coding_default",
+            "--run-id", run_id,
+            "--volume", str(vol_dir),
+            "--results-table", "cat.cap_evals.harbor_trials",
+            "--kit-commit", "a" * 40,
+            "--trial-client-id", "cid",
+            "--trial-secret", "sec",
+            "--measurement-group", "grp-b7-42",
+            "--measurement-group-roles", "value,guard",
+            "--suite-role", "value",
+            "--launch-mode", "measure_first",
+            "--pre-registered-claim", "better",
+            "--planned-power", "0.84",
+        ],
+    )
+    try:
+        rc = harbor_job.main()
+    finally:
+        shutil.rmtree(Path("/tmp/harbor-jobs") / run_id, ignore_errors=True)
+    assert rc == 0
+    assert len(captured) == 1
+    labels = captured[0]["labels"]
+    assert labels["measurement_group"] == "grp-b7-42"
+    assert labels["measurement_group_roles"] == "value,guard"
+    assert labels["suite_role"] == "value"
+    assert labels["launch_mode"] == "measure_first"
+    assert labels["pre_registered_claim"] == "better"
+    assert labels["planned_power"] == "0.84"
+
+
+
