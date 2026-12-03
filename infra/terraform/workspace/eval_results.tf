@@ -221,6 +221,12 @@ resource "databricks_sql_table" "harbor_trials" {
     type    = "map<string,string>"
     comment = "Facts about the trial as name -> value: arm, task version, Harbor version, components used. Null for trials recorded before the column existed."
   }
+  # Last, so the provider adds it in place (Release Q E3): per-check outcomes from the verifier's test-results.json.
+  column {
+    name    = "check_outcomes"
+    type    = "map<string,string>"
+    comment = "Per-check verifier outcomes (check_id -> passed/failed/error/skipped) from verifier/test-results.json. Null when the verifier wrote none."
+  }
 
   # The provider creates managed Delta tables with CREATE OR REPLACE, so a replacement would swap the history for an empty table. If state
   # is lost, import the table instead of applying (README).

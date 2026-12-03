@@ -295,6 +295,23 @@ def model_mismatches(run_dir: Path) -> list[str]:
     return wrong
 
 
+def check_outcomes(trial_dir: Path) -> dict[str, str] | None:
+    """Per-check verifier outcomes from <trial>/verifier/test-results.json (run_tests.py:139-140).
+    Returns None (SQL NULL, never 0) when the file is missing, unreadable, malformed, or has no outcomes."""
+    path = trial_dir / "verifier" / "test-results.json"
+    if not path.is_file():
+        return None
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    raw = doc.get("outcomes") if isinstance(doc, dict) else None
+    if not isinstance(raw, dict):
+        return None
+    cleaned = {k: v for k, v in raw.items() if isinstance(k, str) and isinstance(v, str)}
+    return cleaned or None
+
+
 def trial_rows(run_dir: Path, run_id: str, suite: str | None, kit_commit: str | None, policy_digest: str | None,
                variant: str | None = None, labels: dict[str, str] | None = None) -> list[dict]:
     """One row per trial. labels go into the labels column beside Harbor's version and commit: an arm run's arm and comparison
@@ -356,6 +373,7 @@ def trial_rows(run_dir: Path, run_id: str, suite: str | None, kit_commit: str | 
             "skills": skills,
             "mcp_servers": mcp_servers(r.config.agent, r.config.environment),
             "labels": trial_labels,
+            "check_outcomes": check_outcomes(trial_dir),
             **trajectory_signals(trial_dir),
         })
     return rows
