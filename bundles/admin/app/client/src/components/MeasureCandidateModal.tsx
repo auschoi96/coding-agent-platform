@@ -21,8 +21,10 @@ import {
   FlaskConical,
   Play,
 } from 'lucide-react';
+import { ActionConfirmCard } from '@/components/ActionConfirmCard';
 import { EvalLaunchOffPointer } from '@/components/EvalLaunchOffPointer';
 import { ExternalLink, Failed, Loading } from '@/components/ui';
+import { AppActionError, prepareAppAction } from '@/lib/actions';
 import {
   buildCandidateArmSpec,
   buildMeasureCliCommand,
@@ -30,6 +32,12 @@ import {
   type CandidatePartKind,
   type MeasureCandidateTarget,
 } from '@/lib/measure-candidate';
+import {
+  MAX_EVAL_ATTEMPTS,
+  MAX_EVAL_CONCURRENT,
+  type ConfirmActionResponse,
+  type PrepareActionResponse,
+} from '../../../shared/action-types';
 import type { BenchmarkSuitesResponse, CostPreviewResponse } from '../../../shared/benchmark-types';
 import { CODEX_MCP_SANDBOX_WARNING, UPGRADE_NOT_FINISHED_NOTE } from '../../../shared/parts-types';
 
@@ -48,17 +56,16 @@ function formatUsdRange(preview: CostPreviewResponse['preview'] | null): string 
   return pt;
 }
 
-interface ProposedActionResult {
-  proposalToken: string;
-  summary: string;
-  estimatedCostUsd: number | null;
-  expiresAt?: string;
+interface RefusalBannerState {
+  error: string;
+  nextAction: string | null;
 }
 
 interface ConfirmedActionResult {
-  runId: number;
-  jobId?: number;
+  runId: string;
+  jobId?: string;
   runUrl?: string | null;
+  auditWarning?: string;
 }
 
 export function MeasureCandidateModal({
@@ -91,10 +98,10 @@ export function MeasureCandidateModal({
   const [candidateCost, setCandidateCost] = useState<CostPreviewResponse | null>(null);
 
   const [proposeBusy, setProposeBusy] = useState(false);
-  const [confirmBusy, setConfirmBusy] = useState(false);
-  const [proposed, setProposed] = useState<ProposedActionResult | null>(null);
+  const [prepared, setPrepared] = useState<PrepareActionResponse | null>(null);
+  const [confirmRefused, setConfirmRefused] = useState(false);
   const [launched, setLaunched] = useState<ConfirmedActionResult | null>(null);
-  const [guardrailRefusal, setGuardrailRefusal] = useState<string | null>(null);
+  const [guardrailRefusal, setGuardrailRefusal] = useState<RefusalBannerState | null>(null);
   const [copiedCli, setCopiedCli] = useState(false);
 
   useEffect(() => {
@@ -103,12 +110,17 @@ export function MeasureCandidateModal({
     setSuite(defaultSuite);
     setAttempts(1);
     setNConcurrent(2);
-    setProposed(null);
+    setPrepared(null);
+    setConfirmRefused(false);
     setLaunched(null);
     setGuardrailRefusal(
       allowEvalLaunch
         ? null
-        : 'In-app evaluation launch is disabled by guardrail (bundles.admin.allow_eval_launch is "false"). Use the 1-click CLI command or Workspace Job UI link below, or draft a change set enabling allow_eval_launch.'
+        : {
+            error: 'In-app evaluation launch is disabled by guardrail (bundles.admin.allow_eval_launch is "false").',
+            nextAction:
+              'Use the 1-click CLI command or Workspace Job UI link below, or draft a change set enabling allow_eval_launch.',
+          }
     );
   }, [open, target, defaultSuite, allowEvalLaunch]);
 
@@ -227,6 +239,8 @@ export function MeasureCandidateModal({
   const handlePropose = async () => {
     if (!target || !armSpec) return;
     setGuardrailRefusal(null);
+    setConfirmRefused(false);
+    setPrepared(null);
     setProposeBusy(true);
     try {
       const requestBody = buildMeasureProposeRequest({
@@ -236,91 +250,40 @@ export function MeasureCandidateModal({
         attempts,
         nConcurrent,
       });
-      const headers = {
-        'Content-Type': 'application/json',
-        'X-CAP-Request': '1',
-        'X-CC-Action': 'actions-propose',
-      };
-      let res = await fetch('/api/cc/actions/propose', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(requestBody),
-      });
-      if (res.status === 404) {
-        res = await fetch('/api/cc/actions/prepare', {
-          method: 'POST',
-          headers,
-          body: JSON.stringify(requestBody),
+      const res = await prepareAppAction(requestBody);
+      if (
+        !res ||
+        typeof res.confirm_token !== 'string' ||
+        !res.confirm_token.trim() ||
+        !res.card ||
+        typeof res.card !== 'object'
+      ) {
+        setGuardrailRefusal({
+          error: 'Action broker returned no confirmation token; use the CLI fallback below.',
+          nextAction: null,
+        });
+        return;
+      }
+      setPrepared(res);
+    } catch (e) {
+      if (e instanceof AppActionError && e.status === 404) {
+        setGuardrailRefusal({
+          error: `${UPGRADE_NOT_FINISHED_NOTE} (in-app action broker route is not active yet).`,
+          nextAction: 'Use the 1-click CLI command or Workspace Job UI link below.',
+        });
+      } else if (e instanceof AppActionError) {
+        setGuardrailRefusal({
+          error: e.message,
+          nextAction: e.nextAction,
+        });
+      } else {
+        setGuardrailRefusal({
+          error: e instanceof Error ? e.message : String(e),
+          nextAction: null,
         });
       }
-      const raw: unknown = await res.json().catch(() => null);
-      const rec = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : null;
-      if (!res.ok || !rec) {
-        const reason =
-          res.status === 404
-            ? `${UPGRADE_NOT_FINISHED_NOTE} (in-app action broker route is not active yet). Use the 1-click CLI command or Workspace Job UI link below.`
-            : typeof rec?.error === 'string' && rec.error.trim()
-              ? rec.error.trim()
-              : `Guardrail refused launch (HTTP ${res.status}).`;
-        setGuardrailRefusal(reason);
-        return;
-      }
-      const token =
-        typeof rec.proposalToken === 'string' ? rec.proposalToken : typeof rec.token === 'string' ? rec.token : '';
-      if (!token) {
-        setGuardrailRefusal('Action broker returned no confirmation token; use the CLI fallback below.');
-        return;
-      }
-      setProposed({
-        proposalToken: token,
-        summary:
-          typeof rec.summary === 'string'
-            ? rec.summary
-            : `Launch ${jobKey} on ${suite.trim() || defaultSuite} (current vs ${String(armSpec.name)})`,
-        estimatedCostUsd: typeof rec.estimatedCostUsd === 'number' ? rec.estimatedCostUsd : null,
-        expiresAt: typeof rec.expiresAt === 'string' ? rec.expiresAt : undefined,
-      });
-    } catch (e) {
-      setGuardrailRefusal(e instanceof Error ? e.message : String(e));
     } finally {
       setProposeBusy(false);
-    }
-  };
-
-  const handleConfirm = async () => {
-    if (!proposed) return;
-    setGuardrailRefusal(null);
-    setConfirmBusy(true);
-    try {
-      const res = await fetch('/api/cc/actions/confirm', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-CAP-Request': '1',
-          'X-CC-Action': 'actions-confirm',
-        },
-        body: JSON.stringify({ proposalToken: proposed.proposalToken, token: proposed.proposalToken }),
-      });
-      const raw: unknown = await res.json().catch(() => null);
-      const rec = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : null;
-      if (!res.ok || !rec) {
-        setGuardrailRefusal(
-          typeof rec?.error === 'string' && rec.error.trim()
-            ? rec.error.trim()
-            : `Launch confirmation refused (HTTP ${res.status}).`
-        );
-        return;
-      }
-      const runId = Number(rec.runId ?? rec.run_id ?? 0);
-      setLaunched({
-        runId,
-        jobId: typeof rec.jobId === 'number' ? rec.jobId : undefined,
-        runUrl: typeof rec.runUrl === 'string' ? rec.runUrl : typeof rec.url === 'string' ? rec.url : null,
-      });
-    } catch (e) {
-      setGuardrailRefusal(e instanceof Error ? e.message : String(e));
-    } finally {
-      setConfirmBusy(false);
     }
   };
 
@@ -364,6 +327,7 @@ export function MeasureCandidateModal({
                     <ExternalLink href={launched.runUrl}>Open Databricks Job run {launched.runId}</ExternalLink>
                   </div>
                 )}
+                {launched.auditWarning && <div className="text-amber-600">{launched.auditWarning}</div>}
                 <div>
                   Track gate verdicts on{' '}
                   <Link to="/evals" className="underline font-medium">
@@ -421,7 +385,11 @@ export function MeasureCandidateModal({
                   aria-label="Evaluation Job harness"
                   className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
                   value={jobKey}
-                  onChange={(e) => setJobKey(e.target.value as 'cap_harbor_regression' | 'cap_harbor_codex')}
+                  onChange={(e) => {
+                    setJobKey(e.target.value as 'cap_harbor_regression' | 'cap_harbor_codex');
+                    setPrepared(null);
+                    setConfirmRefused(false);
+                  }}
                 >
                   <option value="cap_harbor_regression">cap_harbor_regression (Claude Code)</option>
                   <option value="cap_harbor_codex">cap_harbor_codex (Codex)</option>
@@ -436,7 +404,11 @@ export function MeasureCandidateModal({
                     className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
                     value={selectedSuiteInfo ? selectedSuiteInfo.suitePath : '__custom__'}
                     onChange={(e) => {
-                      if (e.target.value !== '__custom__') setSuite(e.target.value);
+                      if (e.target.value !== '__custom__') {
+                        setSuite(e.target.value);
+                        setPrepared(null);
+                        setConfirmRefused(false);
+                      }
                     }}
                   >
                     {generalSuites.length > 0 && (
@@ -475,7 +447,11 @@ export function MeasureCandidateModal({
                   aria-label="Evaluation suite path"
                   className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
                   value={suite}
-                  onChange={(e) => setSuite(e.target.value)}
+                  onChange={(e) => {
+                    setSuite(e.target.value);
+                    setPrepared(null);
+                    setConfirmRefused(false);
+                  }}
                 />
               </label>
             </div>
@@ -500,27 +476,35 @@ export function MeasureCandidateModal({
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <label className="space-y-1">
-                <span className="font-medium text-foreground">Attempts per task (1–5)</span>
+                <span className="font-medium text-foreground">Attempts per task (1–{MAX_EVAL_ATTEMPTS})</span>
                 <input
                   type="number"
                   min={1}
-                  max={5}
+                  max={MAX_EVAL_ATTEMPTS}
                   aria-label="Attempts per task"
                   className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
                   value={attempts}
-                  onChange={(e) => setAttempts(Math.max(1, Math.min(5, Number(e.target.value) || 1)))}
+                  onChange={(e) => {
+                    setAttempts(Math.max(1, Math.min(MAX_EVAL_ATTEMPTS, Number(e.target.value) || 1)));
+                    setPrepared(null);
+                    setConfirmRefused(false);
+                  }}
                 />
               </label>
               <label className="space-y-1">
-                <span className="font-medium text-foreground">Concurrency (1–8)</span>
+                <span className="font-medium text-foreground">Concurrency (1–{MAX_EVAL_CONCURRENT})</span>
                 <input
                   type="number"
                   min={1}
-                  max={8}
+                  max={MAX_EVAL_CONCURRENT}
                   aria-label="Trial concurrency"
                   className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
                   value={nConcurrent}
-                  onChange={(e) => setNConcurrent(Math.max(1, Math.min(8, Number(e.target.value) || 1)))}
+                  onChange={(e) => {
+                    setNConcurrent(Math.max(1, Math.min(MAX_EVAL_CONCURRENT, Number(e.target.value) || 1)));
+                    setPrepared(null);
+                    setConfirmRefused(false);
+                  }}
                 />
               </label>
             </div>
@@ -572,29 +556,31 @@ export function MeasureCandidateModal({
               )}
             </div>
 
-            {proposed && (
-              <div className="rounded-md border border-primary/50 bg-primary/5 p-3 space-y-2">
-                <div className="font-semibold text-foreground">{proposed.summary}</div>
-                {proposed.estimatedCostUsd !== null && (
-                  <div className="text-[11px] text-muted-foreground">
-                    Server-computed spend cap check: <code>${proposed.estimatedCostUsd.toFixed(2)}</code>
-                  </div>
-                )}
-                <div className="flex items-center justify-end gap-2">
-                  <Button type="button" variant="outline" size="sm" onClick={() => setProposed(null)}>
-                    Back
-                  </Button>
-                  <Button type="button" size="sm" disabled={confirmBusy} onClick={() => void handleConfirm()}>
-                    <CheckCircle2 className="size-3.5 mr-1.5" />
-                    {confirmBusy ? 'Starting run…' : 'Confirm & Launch Run'}
-                  </Button>
-                </div>
-              </div>
+            {prepared && (
+              <ActionConfirmCard
+                key={prepared.confirm_token_id}
+                prepared={prepared}
+                onCancel={() => {
+                  setPrepared(null);
+                  setConfirmRefused(false);
+                }}
+                onRefused={() => setConfirmRefused(true)}
+                onConfirmed={(res: ConfirmActionResponse) => {
+                  setPrepared(null);
+                  setConfirmRefused(false);
+                  setLaunched({
+                    runId: res.run_id,
+                    jobId: res.job_id,
+                    runUrl: res.result_ref,
+                    auditWarning: res.audit_warning,
+                  });
+                }}
+              />
             )}
 
-            {guardrailRefusal && (
+            {(guardrailRefusal || confirmRefused) && (
               <div className="space-y-2.5" data-testid="measure-guardrail-fallback">
-                <Failed error={guardrailRefusal} />
+                {guardrailRefusal && <Failed error={guardrailRefusal.error} nextAction={guardrailRefusal.nextAction} />}
                 {!allowEvalLaunch && <EvalLaunchOffPointer onBeforeOpenAssistant={() => onOpenChange(false)} />}
                 <div className="rounded-md border border-border bg-muted/35 p-3 space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -628,7 +614,7 @@ export function MeasureCandidateModal({
               <Button type="button" variant="outline" size="sm" onClick={() => onOpenChange(false)}>
                 Close
               </Button>
-              {!proposed && (
+              {!prepared && (
                 <Button
                   type="button"
                   size="sm"

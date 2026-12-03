@@ -23,7 +23,7 @@ import {
   type ConfirmActionResponse,
   type PrepareActionResponse,
 } from '../../../shared/action-types';
-import { confirmAppAction } from '@/lib/actions';
+import { AppActionError, confirmAppAction } from '@/lib/actions';
 
 export function VisibleUnicodeText({ text }: { text: string }) {
   const segments = segmentInvisibleUnicode(text);
@@ -59,14 +59,15 @@ export function VisibleUnicodeText({ text }: { text: string }) {
 export interface ActionConfirmCardProps {
   prepared: PrepareActionResponse;
   onConfirmed?: (result: ConfirmActionResponse) => void;
+  onRefused?: (err: { error: string; nextAction: string | null }) => void;
   onCancel?: () => void;
 }
 
-export function ActionConfirmCard({ prepared, onConfirmed, onCancel }: ActionConfirmCardProps) {
+export function ActionConfirmCard({ prepared, onConfirmed, onRefused, onCancel }: ActionConfirmCardProps) {
   const { card } = prepared;
   const [ackUnknownCost, setAckUnknownCost] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<{ message: string; nextAction: string | null } | null>(null);
   const [result, setResult] = useState<ConfirmActionResponse | null>(null);
 
   const hasInvisible =
@@ -88,7 +89,10 @@ export function ActionConfirmCard({ prepared, onConfirmed, onCancel }: ActionCon
       setResult(res);
       onConfirmed?.(res);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      const message = e instanceof Error ? e.message : String(e);
+      const nextAction = e instanceof AppActionError ? e.nextAction : null;
+      setError({ message, nextAction });
+      onRefused?.({ error: message, nextAction });
     } finally {
       setSubmitting(false);
     }
@@ -185,10 +189,17 @@ export function ActionConfirmCard({ prepared, onConfirmed, onCancel }: ActionCon
         )}
 
         {error && (
-          <Alert variant="destructive">
+          <Alert variant="destructive" data-testid="action-confirm-error">
             <AlertTriangle className="h-4 w-4" />
             <AlertTitle>Launch refused</AlertTitle>
-            <AlertDescription>{error}</AlertDescription>
+            <AlertDescription className="space-y-1">
+              <p className="break-words">{error.message}</p>
+              {error.nextAction && (
+                <p className="font-medium break-words">
+                  Next step: <span className="font-normal">{error.nextAction}</span>
+                </p>
+              )}
+            </AlertDescription>
           </Alert>
         )}
 

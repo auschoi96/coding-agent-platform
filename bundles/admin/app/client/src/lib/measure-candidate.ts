@@ -79,7 +79,7 @@ export interface MeasureProposeRequest {
 }
 
 /**
- * Builds the exact JSON body sent to `POST /api/cc/actions/propose` (and
+ * Builds the exact JSON body sent to `POST /api/cc/actions/prepare` (and
  * validated by `validatePrepareRequest` in `server/actions/broker.ts`).
  */
 export function buildMeasureProposeRequest(opts: {

@@ -1,0 +1,888 @@
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { act, type ReactNode } from 'react';
+import { MemoryRouter } from 'react-router';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+vi.mock('@databricks/appkit-ui/react', () => ({
+  Alert: ({ children, ...rest }: { children?: ReactNode; [k: string]: unknown }) => (
+    <div data-testid={typeof rest['data-testid'] === 'string' ? rest['data-testid'] : undefined}>{children}</div>
+  ),
+  AlertDescription: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  AlertTitle: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  Badge: ({ children, ...rest }: { children?: ReactNode; [k: string]: unknown }) => (
+    <span data-testid={typeof rest['data-testid'] === 'string' ? rest['data-testid'] : undefined}>{children}</span>
+  ),
+  Button: ({
+    children,
+    onClick,
+    disabled,
+    ...rest
+  }: {
+    children?: ReactNode;
+    onClick?: () => void;
+    disabled?: boolean;
+    [k: string]: unknown;
+  }) => (
+    <button
+      type="button"
+      disabled={Boolean(disabled)}
+      aria-label={typeof rest['aria-label'] === 'string' ? rest['aria-label'] : undefined}
+      onClick={onClick}
+    >
+      {children}
+    </button>
+  ),
+  Card: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  CardContent: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  CardFooter: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  CardHeader: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  CardTitle: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  Checkbox: ({
+    id,
+    checked,
+    onCheckedChange,
+  }: {
+    id?: string;
+    checked?: boolean;
+    onCheckedChange?: (v: boolean) => void;
+  }) => <input id={id} type="checkbox" checked={Boolean(checked)} onChange={() => onCheckedChange?.(!checked)} />,
+  Dialog: ({ open, children }: { open?: boolean; children?: ReactNode }) =>
+    open ? <div role="dialog">{children}</div> : null,
+  DialogContent: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  DialogDescription: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  DialogFooter: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  DialogHeader: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  DialogTitle: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  Label: ({ children, htmlFor }: { children?: ReactNode; htmlFor?: string }) => (
+    <label htmlFor={htmlFor}>{children}</label>
+  ),
+  Skeleton: () => <div>Loading…</div>,
+}));
+
+import { installTestDom, mountReact } from '@/lib/test-dom';
+import { MeasureCandidateModal, type MeasureCandidateTarget } from './MeasureCandidateModal';
+
+interface AppActionsEnvLike {
+  allowEvalLaunchRaw?: string;
+  maxLaunchUsdRaw?: string;
+  dailyUsdCapRaw?: string;
+}
+
+type SqlRunnerLike = (statement: string, params?: Record<string, string>) => Promise<Array<Array<unknown>>>;
+type ApiCallLike = (
+  method: string,
+  apiPath: string,
+  query?: Record<string, string>,
+  body?: unknown
+) => Promise<unknown>;
+type AsUserLike = <T>(req: unknown, fn: () => Promise<T>) => Promise<T>;
+
+interface RealActionServerModules {
+  ActionConfirmStore: new () => unknown;
+  registerActionRoutes: (
+    app: unknown,
+    asUser: AsUserLike,
+    env: Record<string, string>,
+    deps: {
+      confirmStore: unknown;
+      spApiCall: ApiCallLike;
+      oboRunSql: SqlRunnerLike;
+      actionsEnv: () => AppActionsEnvLike;
+      repoRoot: string;
+    }
+  ) => void;
+}
+
+const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(THIS_DIR, '../../../../../..');
+const SERVER_ACTIONS_DIR = path.resolve(THIS_DIR, '../../../server/actions');
+
+async function loadRealActionServerModules(): Promise<RealActionServerModules> {
+  // Load real server route handlers dynamically so tsconfig.client.json does not compile server/ under erasableSyntaxOnly.
+  const confirmUrl = path.join(SERVER_ACTIONS_DIR, 'confirm.ts');
+  const routesUrl = path.join(SERVER_ACTIONS_DIR, 'routes.ts');
+  const confirmMod = (await import(/* @vite-ignore */ confirmUrl)) as {
+    ActionConfirmStore: RealActionServerModules['ActionConfirmStore'];
+  };
+  const routesMod = (await import(/* @vite-ignore */ routesUrl)) as {
+    registerActionRoutes: RealActionServerModules['registerActionRoutes'];
+  };
+  return {
+    ActionConfirmStore: confirmMod.ActionConfirmStore,
+    registerActionRoutes: routesMod.registerActionRoutes,
+  };
+}
+
+const EVAL_APP_ID = '11111111-2222-3333-4444-555555555555';
+
+const TEST_ENV = {
+  catalog: 'cap_cat',
+  kitFolder: '/Workspace/kit',
+  target: 'prod',
+  probeAppId: 'probe-1',
+  evalAppId: EVAL_APP_ID,
+  workspaceUrl: 'https://workspace.example.invalid',
+  warehouse: 'wh-1',
+  workspaceId: '7474655965767547',
+};
+
+const PRICED_YAML = [
+  'claude-sonnet-5-5:',
+  '  input: 4.2965',
+  '  cache_read: 0.1190',
+  '  output: 10.8822',
+  '  kind: list',
+  '  source: "Databricks list rate"',
+].join('\n');
+
+interface DomLike {
+  nodeType: number;
+  tagName?: string;
+  childNodes?: DomLike[];
+  textContent?: string;
+  getAttribute?: (name: string) => string | null;
+}
+
+function findElements(root: DomLike, pred: (el: DomLike) => boolean): DomLike[] {
+  const out: DomLike[] = [];
+  const walk = (node: DomLike | undefined) => {
+    if (!node) return;
+    if (node.nodeType === 1 && pred(node)) out.push(node);
+    for (const child of node.childNodes ?? []) walk(child);
+  };
+  walk(root);
+  return out;
+}
+
+function findButton(root: DomLike, labelIncludes: string): DomLike {
+  const hits = findElements(root, (el) => el.tagName === 'BUTTON' && (el.textContent ?? '').includes(labelIncludes));
+  if (hits.length === 0) {
+    throw new Error(`Button containing ${JSON.stringify(labelIncludes)} not found`);
+  }
+  return hits[0];
+}
+
+function reactPropsOf(el: DomLike): Record<string, unknown> {
+  const entry = Object.entries(el).find(([k]) => k.startsWith('__reactProps$'));
+  const found: unknown = entry ? entry[1] : undefined;
+  return found && typeof found === 'object' ? (found as Record<string, unknown>) : {};
+}
+
+function isBtnDisabled(btn: DomLike): boolean {
+  return Boolean(reactPropsOf(btn).disabled);
+}
+
+function clickEl(el: DomLike): void {
+  const onClick = reactPropsOf(el).onClick as (() => void) | undefined;
+  if (!onClick) throw new Error('Element has no React onClick handler');
+  onClick();
+}
+
+function changeInputValue(el: DomLike, value: string): void {
+  const onChange = reactPropsOf(el).onChange as ((e: unknown) => void) | undefined;
+  if (!onChange) throw new Error('Input has no React onChange handler');
+  onChange({ target: { value } });
+}
+
+interface RealBrokerHarnessOpts {
+  actionsEnv?: () => AppActionsEnvLike;
+  isApprover?: boolean;
+  dailySpentUsd?: number;
+  pricesYaml?: string | null;
+  activeRuns?: Array<Record<string, unknown>> | Array<Array<Record<string, unknown>>>;
+  modelDestinations?: Record<string, string[]>;
+  runNowRunId?: string;
+}
+
+type RouteHandler = (req: unknown, res: unknown) => unknown;
+
+async function mountRealBrokerFetch(opts: RealBrokerHarnessOpts = {}) {
+  const { ActionConfirmStore, registerActionRoutes } = await loadRealActionServerModules();
+  const routes = new Map<string, RouteHandler>();
+  const appStub = {
+    get: (p: string, h: RouteHandler) => {
+      routes.set(`GET ${p}`, h);
+    },
+    post: (p: string, h: RouteHandler) => {
+      routes.set(`POST ${p}`, h);
+    },
+  };
+
+  const auditInserts: Array<{ sql: string; params: Record<string, string> }> = [];
+  const runNowCalls: Array<Record<string, unknown>> = [];
+  const fetchedRequests: Array<{ method: string; url: string; body: unknown }> = [];
+
+  let activeRunsCallIdx = 0;
+  const resolveActiveRuns = (): Array<Record<string, unknown>> => {
+    if (!opts.activeRuns) return [];
+    if (Array.isArray(opts.activeRuns[0])) {
+      const seq = opts.activeRuns as Array<Array<Record<string, unknown>>>;
+      const hit = seq[Math.min(activeRunsCallIdx, seq.length - 1)] ?? [];
+      activeRunsCallIdx += 1;
+      return hit;
+    }
+    return opts.activeRuns as Array<Record<string, unknown>>;
+  };
+
+  const spApiCall: ApiCallLike = vi.fn<ApiCallLike>((method, apiPath, query, body) => {
+    if (method === 'GET' && apiPath === '/api/2.0/workspace/export') {
+      return Promise.resolve({
+        content: Buffer.from(
+          JSON.stringify({
+            environment: 'prod',
+            release: 'a'.repeat(64),
+            status: 'finished',
+            inputs_digest: 'b'.repeat(64),
+          }),
+          'utf8'
+        ).toString('base64'),
+      });
+    }
+    if (method === 'GET' && apiPath.startsWith('/api/2.1/unity-catalog/model-services/')) {
+      const fqn = decodeURIComponent(apiPath.slice('/api/2.1/unity-catalog/model-services/'.length));
+      const destMap: Record<string, string> = {
+        'cap_cat.cap_gateway.coding_default': 'models/claude-sonnet-5-5',
+        'cap_cat.cap_gateway.coding_fast': 'models/unpriced-fast-model',
+        ...(opts.modelDestinations
+          ? Object.fromEntries(Object.entries(opts.modelDestinations).map(([k, v]) => [k, v[0] ?? '']))
+          : {}),
+      };
+      const dest = destMap[fqn];
+      if (!dest) {
+        return Promise.reject(
+          Object.assign(new Error('RESOURCE_DOES_NOT_EXIST'), { errorCode: 'RESOURCE_DOES_NOT_EXIST' })
+        );
+      }
+      return Promise.resolve({ config: { routing: { destinations: [{ name: dest }] } } });
+    }
+    if (method === 'GET' && apiPath === '/api/2.2/jobs/list') {
+      return Promise.resolve({ jobs: [{ job_id: 799899133131954, settings: { name: 'cap-harbor-regression' } }] });
+    }
+    if (method === 'GET' && apiPath === '/api/2.2/jobs/get') {
+      return Promise.resolve({
+        job_id: Number(query?.job_id ?? 799899133131954),
+        settings: {
+          name: 'cap-harbor-regression',
+          run_as: { service_principal_name: EVAL_APP_ID },
+        },
+      });
+    }
+    if (method === 'GET' && apiPath === '/api/2.2/jobs/runs/list') {
+      return Promise.resolve({ runs: resolveActiveRuns() });
+    }
+    if (method === 'POST' && apiPath === '/api/2.2/jobs/run-now') {
+      runNowCalls.push((body ?? {}) as Record<string, unknown>);
+      return Promise.resolve({ run_id: opts.runNowRunId ?? '987654321' });
+    }
+    return Promise.resolve({});
+  });
+
+  const oboRunSql: SqlRunnerLike = vi.fn<SqlRunnerLike>((statement, params = {}) => {
+    if (statement.includes('SELECT current_user()')) return Promise.resolve([['approver@example.com']]);
+    if (statement.includes('is_account_group_member')) {
+      return Promise.resolve([[opts.isApprover === false ? 'false' : 'true']]);
+    }
+    if (statement.includes('read_files(') && statement.includes('prices.yaml')) {
+      if (opts.pricesYaml === null) return Promise.reject(new Error('PATH_NOT_FOUND'));
+      return Promise.resolve([[opts.pricesYaml ?? PRICED_YAML]]);
+    }
+    if (statement.includes('COALESCE(SUM(')) {
+      return Promise.resolve([[String(opts.dailySpentUsd ?? 0)]]);
+    }
+    if (statement.includes('INSERT INTO')) {
+      auditInserts.push({ sql: statement, params });
+      return Promise.resolve([]);
+    }
+    return Promise.resolve([]);
+  });
+
+  const asUser: AsUserLike = (_req, fn) => fn();
+  registerActionRoutes(appStub, asUser, TEST_ENV, {
+    confirmStore: new ActionConfirmStore(),
+    spApiCall,
+    oboRunSql,
+    actionsEnv:
+      opts.actionsEnv ??
+      (() => ({
+        allowEvalLaunchRaw: 'true',
+        maxLaunchUsdRaw: '15',
+        dailyUsdCapRaw: '30',
+      })),
+    repoRoot: REPO_ROOT,
+  });
+
+  const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const method = (init?.method ?? 'GET').toUpperCase();
+    const parsedBody: unknown = typeof init?.body === 'string' ? (JSON.parse(init.body) as unknown) : undefined;
+    fetchedRequests.push({ method, url, body: parsedBody });
+
+    if (url.startsWith('/api/cc/benchmarks/cost-preview')) {
+      return new Response(
+        JSON.stringify({
+          preview: {
+            known: false,
+            estimated_median_usd: null,
+            estimated_p75_usd: null,
+            display: 'unknown',
+            reason: 'unpriced',
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    if (url.startsWith('/api/cc/benchmarks/suites')) {
+      return new Response(JSON.stringify({ suites: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    const handler = routes.get(`${method} ${url}`);
+    if (!handler) {
+      return new Response(JSON.stringify({ error: `No route for ${method} ${url}` }), {
+        status: 404,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    const rawHeaders = new Map<string, string>();
+    const initHeaders = init?.headers;
+    if (initHeaders && typeof initHeaders === 'object' && !Array.isArray(initHeaders)) {
+      for (const [k, v] of Object.entries(initHeaders as Record<string, string>)) {
+        rawHeaders.set(k.toLowerCase(), v);
+      }
+    }
+    const req = {
+      method,
+      path: url,
+      body: parsedBody,
+      header: (name: string) => rawHeaders.get(name.toLowerCase()),
+      is: (mime: string) => (rawHeaders.get('content-type') ?? '').toLowerCase().includes(mime.toLowerCase()),
+    };
+
+    let resStatus = 200;
+    let resBody: unknown = null;
+    const res = {
+      status(code: number) {
+        resStatus = code;
+        return this;
+      },
+      json(payload: unknown) {
+        resBody = payload;
+        return this;
+      },
+    };
+
+    await handler(req, res);
+    return new Response(JSON.stringify(resBody), {
+      status: resStatus,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  });
+
+  globalThis.fetch = fetchMock;
+  return { fetchMock, fetchedRequests, runNowCalls, auditInserts };
+}
+
+async function flushMicrotasks(): Promise<void> {
+  for (let i = 0; i < 4; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+describe('E5 end-to-end: MeasureCandidateModal <-> real registerActionRoutes (/api/cc/actions/prepare & /confirm)', () => {
+  let dom: ReturnType<typeof installTestDom>;
+  let origFetch: typeof globalThis.fetch;
+
+  beforeEach(() => {
+    dom = installTestDom();
+    origFetch = globalThis.fetch;
+  });
+
+  afterEach(() => {
+    globalThis.fetch = origFetch;
+    dom.cleanup();
+  });
+
+  const pricedTarget: MeasureCandidateTarget = {
+    kind: 'skill',
+    name: 'team-bundle-guide',
+    candidateValue: 'cap_cat.cap_skills_stable.team-bundle-guide-v1',
+    livePricingModel: 'system.ai.databricks-claude-sonnet-5-5',
+    currentLivePricingModel: 'system.ai.databricks-claude-sonnet-5-5',
+    declaredTaskCount: 1,
+    declaredTasks: ['task-a'],
+  };
+
+  const unpricedFastTarget: MeasureCandidateTarget = {
+    kind: 'model',
+    name: 'coding_fast',
+    candidateValue: 'cap_cat.cap_gateway.coding_fast',
+    livePricingModel: 'system.ai.unpriced-fast-model',
+    currentLivePricingModel: 'system.ai.databricks-claude-sonnet-5-5',
+    declaredTaskCount: 0,
+    declaredTasks: [],
+  };
+
+  it('pins confirm_token across modal -> real broker prepare -> ActionConfirmCard -> real broker confirm (known cost)', async () => {
+    const h = await mountRealBrokerFetch({ runNowRunId: '555001' });
+
+    const mounted = mountReact(
+      <MemoryRouter>
+        <MeasureCandidateModal
+          open
+          onOpenChange={() => undefined}
+          target={pricedTarget}
+          defaultSuite="suites/smoke.yaml"
+          allowEvalLaunch
+          workspaceUrl="https://workspace.example.invalid"
+          regressionJobId="799899133131954"
+          codexJobId="123"
+        />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    await act(async () => {
+      await flushMicrotasks();
+    });
+
+    await act(async () => {
+      clickEl(findButton(dom.container, 'Propose 2-arm evaluation'));
+      await flushMicrotasks();
+    });
+
+    // Must call /api/cc/actions/prepare directly (never dead /api/cc/actions/propose)
+    expect(h.fetchedRequests.some((r) => r.url === '/api/cc/actions/propose')).toBe(false);
+    expect(h.fetchedRequests.some((r) => r.method === 'POST' && r.url === '/api/cc/actions/prepare')).toBe(true);
+
+    // Real broker prepare returned confirm_token + card -> ActionConfirmCard rendered
+    expect(dom.container.textContent).not.toContain('Action broker returned no confirmation token');
+    expect(dom.container.textContent).toContain('Confirm Eval Launch (cap_harbor_regression)');
+    expect(dom.container.textContent).toContain('suites/smoke.yaml');
+    expect(dom.container.textContent).toContain('approver@example.com');
+
+    const confirmBtn = findButton(dom.container, 'Confirm & Launch');
+    expect(isBtnDisabled(confirmBtn)).toBe(false);
+
+    await act(async () => {
+      clickEl(confirmBtn);
+      await flushMicrotasks();
+    });
+
+    const confirmReq = h.fetchedRequests.find((r) => r.method === 'POST' && r.url === '/api/cc/actions/confirm');
+    expect(confirmReq).toBeDefined();
+    const confirmPayload = confirmReq!.body as Record<string, unknown>;
+    expect(typeof confirmPayload.confirm_token).toBe('string');
+    expect((confirmPayload.confirm_token as string).length).toBeGreaterThan(10);
+    expect('proposalToken' in confirmPayload).toBe(false);
+    expect('token' in confirmPayload).toBe(false);
+
+    expect(h.runNowCalls).toHaveLength(1);
+    expect(h.auditInserts).toHaveLength(2);
+    expect(dom.container.textContent).toContain('Evaluation run started');
+    expect(dom.container.textContent).toContain('555001');
+    expect(dom.container.textContent).toContain('Open Databricks Job run 555001');
+
+    mounted.unmount();
+  });
+
+  it('click-through 2.2 shape (coding_fast, suites/smoke.yaml, unknown cost): renders unknown_cost_warning, blocks confirm until ack checked, sends acknowledge_unknown_cost: true', async () => {
+    const h = await mountRealBrokerFetch({ runNowRunId: '555002' });
+
+    const mounted = mountReact(
+      <MemoryRouter>
+        <MeasureCandidateModal
+          open
+          onOpenChange={() => undefined}
+          target={unpricedFastTarget}
+          defaultSuite="suites/smoke.yaml"
+          allowEvalLaunch
+          workspaceUrl="https://workspace.example.invalid"
+          regressionJobId="799899133131954"
+          codexJobId="123"
+        />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    await act(async () => {
+      await flushMicrotasks();
+    });
+
+    await act(async () => {
+      clickEl(findButton(dom.container, 'Propose 2-arm evaluation'));
+      await flushMicrotasks();
+    });
+
+    expect(dom.container.textContent).not.toContain('Action broker returned no confirmation token');
+    expect(dom.container.textContent).toContain('Confirm Eval Launch (cap_harbor_regression)');
+    expect(dom.container.textContent).toContain('Cost unknown: counted as $15');
+    expect(isBtnDisabled(findButton(dom.container, 'Confirm & Launch'))).toBe(true);
+
+    const ackCheckbox = findElements(
+      dom.container,
+      (el) => el.tagName === 'INPUT' && el.getAttribute?.('id') === 'ack-unknown-cost'
+    )[0];
+    expect(ackCheckbox).toBeDefined();
+
+    await act(async () => {
+      const onChange = reactPropsOf(ackCheckbox).onChange as (() => void) | undefined;
+      onChange!();
+      await flushMicrotasks();
+    });
+
+    expect(isBtnDisabled(findButton(dom.container, 'Confirm & Launch'))).toBe(false);
+
+    await act(async () => {
+      clickEl(findButton(dom.container, 'Confirm & Launch'));
+      await flushMicrotasks();
+    });
+
+    const confirmReq = h.fetchedRequests.find((r) => r.method === 'POST' && r.url === '/api/cc/actions/confirm');
+    expect(confirmReq).toBeDefined();
+    const confirmPayload = confirmReq!.body as Record<string, unknown>;
+    expect(typeof confirmPayload.confirm_token).toBe('string');
+    expect(confirmPayload.acknowledge_unknown_cost).toBe(true);
+    expect(h.runNowCalls).toHaveLength(1);
+    expect(dom.container.textContent).toContain('Evaluation run started');
+    expect(dom.container.textContent).toContain('555002');
+
+    mounted.unmount();
+  });
+
+  const prepareRefusalCases: Array<{
+    name: string;
+    harness: RealBrokerHarnessOpts;
+    expectedError: string;
+    expectedHint: string;
+  }> = [
+    {
+      name: 'allow_eval_launch disabled on server (403)',
+      harness: {
+        actionsEnv: () => ({ allowEvalLaunchRaw: 'false', maxLaunchUsdRaw: '15', dailyUsdCapRaw: '30' }),
+      },
+      expectedError:
+        'Eval launch is disabled (bundles.admin.allow_eval_launch is "false" — enable it via a change set in config/prod/kit.yaml before launching from the app).',
+      expectedHint: 'Set bundles.admin.allow_eval_launch: "true" in config/prod/kit.yaml via a change set.',
+    },
+    {
+      name: 'caller not in approvers group (403)',
+      harness: { isApprover: false },
+      expectedError: 'You are not a member of the approvers group for this environment.',
+      expectedHint: 'Ask a workspace admin to add your account to cap-approvers-7474655965767547-prod.',
+    },
+    {
+      name: 'active run already in progress (409)',
+      harness: { activeRuns: [{ run_id: 777 }] },
+      expectedError: 'Refused: cap_harbor_regression already has an active run (777, state ACTIVE)',
+      expectedHint: 'Wait for active run 777 to finish before launching another.',
+    },
+    {
+      name: '24h daily spend cap exceeded (403)',
+      harness: {
+        dailySpentUsd: 29.9,
+        actionsEnv: () => ({ allowEvalLaunchRaw: 'true', maxLaunchUsdRaw: '15', dailyUsdCapRaw: '30' }),
+      },
+      expectedError: '24h eval spend limit exceeded:',
+      expectedHint: 'Wait for the 24h window to roll over or raise bundles.admin.eval_daily_usd_cap via a change set.',
+    },
+    {
+      name: 'single-launch spend cap exceeded (403)',
+      harness: {
+        actionsEnv: () => ({ allowEvalLaunchRaw: 'true', maxLaunchUsdRaw: '0.01', dailyUsdCapRaw: '30' }),
+      },
+      expectedError: 'exceeds per-launch cap ($0.01)',
+      expectedHint: 'Reduce attempts or suite scope, or raise bundles.admin.max_launch_usd via a change set.',
+    },
+  ];
+
+  for (const tc of prepareRefusalCases) {
+    it(`surfaces broker prepare refusal message and nextAction hint verbatim: ${tc.name}`, async () => {
+      await mountRealBrokerFetch(tc.harness);
+
+      const mounted = mountReact(
+        <MemoryRouter>
+          <MeasureCandidateModal
+            open
+            onOpenChange={() => undefined}
+            target={pricedTarget}
+            defaultSuite="suites/smoke.yaml"
+            allowEvalLaunch
+            workspaceUrl="https://workspace.example.invalid"
+            regressionJobId="799899133131954"
+            codexJobId="123"
+          />
+        </MemoryRouter>,
+        dom.container
+      );
+
+      await act(async () => {
+        await flushMicrotasks();
+      });
+
+      await act(async () => {
+        clickEl(findButton(dom.container, 'Propose 2-arm evaluation'));
+        await flushMicrotasks();
+      });
+
+      expect(dom.container.textContent).toContain(tc.expectedError);
+      expect(dom.container.textContent).toContain(tc.expectedHint);
+      expect(dom.container.textContent).toContain('1-click CLI fallback');
+      expect(dom.container.textContent).not.toContain('Action broker returned no confirmation token');
+
+      mounted.unmount();
+    });
+  }
+
+  it('surfaces real broker confirm refusal (409 active-run race) with verbatim error + nextAction AND CLI fallback', async () => {
+    const h = await mountRealBrokerFetch({
+      activeRuns: [[], [{ run_id: 888 }]],
+    });
+
+    const mounted = mountReact(
+      <MemoryRouter>
+        <MeasureCandidateModal
+          open
+          onOpenChange={() => undefined}
+          target={pricedTarget}
+          defaultSuite="suites/smoke.yaml"
+          allowEvalLaunch
+          workspaceUrl="https://workspace.example.invalid"
+          regressionJobId="799899133131954"
+          codexJobId="123"
+        />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    await act(async () => {
+      await flushMicrotasks();
+    });
+
+    await act(async () => {
+      clickEl(findButton(dom.container, 'Propose 2-arm evaluation'));
+      await flushMicrotasks();
+    });
+
+    await act(async () => {
+      clickEl(findButton(dom.container, 'Confirm & Launch'));
+      await flushMicrotasks();
+    });
+
+    expect(h.runNowCalls).toHaveLength(0);
+    expect(dom.container.textContent).toContain(
+      'Refused: cap_harbor_regression already has an active run (888, state ACTIVE)'
+    );
+    expect(dom.container.textContent).toContain('Wait for active run 888 to finish before launching another.');
+    expect(dom.container.textContent).toContain('1-click CLI fallback');
+
+    mounted.unmount();
+  });
+
+  it('clears the prepared confirm card when modal inputs change after prepare', async () => {
+    await mountRealBrokerFetch();
+
+    const mounted = mountReact(
+      <MemoryRouter>
+        <MeasureCandidateModal
+          open
+          onOpenChange={() => undefined}
+          target={pricedTarget}
+          defaultSuite="suites/smoke.yaml"
+          allowEvalLaunch
+          workspaceUrl="https://workspace.example.invalid"
+          regressionJobId="799899133131954"
+          codexJobId="123"
+        />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    await act(async () => {
+      await flushMicrotasks();
+    });
+
+    await act(async () => {
+      clickEl(findButton(dom.container, 'Propose 2-arm evaluation'));
+      await flushMicrotasks();
+    });
+
+    expect(dom.container.textContent).toContain('Confirm Eval Launch (cap_harbor_regression)');
+
+    const suiteInput = findElements(
+      dom.container,
+      (el) => el.tagName === 'INPUT' && el.getAttribute?.('aria-label') === 'Evaluation suite path'
+    )[0];
+    await act(async () => {
+      changeInputValue(suiteInput, 'suites/calibrated.yaml');
+      await flushMicrotasks();
+    });
+
+    expect(dom.container.textContent).not.toContain('Confirm Eval Launch (cap_harbor_regression)');
+    expect(findButton(dom.container, 'Propose 2-arm evaluation')).toBeDefined();
+
+    mounted.unmount();
+  });
+
+  it('T2: refuses a 200 prepare response missing confirm_token with the "no confirmation token" banner and CLI fallback', async () => {
+    globalThis.fetch = vi.fn<typeof fetch>((input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === '/api/cc/actions/prepare') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              confirm_token_id: 'tok-missing',
+              expires_at: '2026-12-03T18:00:00Z',
+              card: {
+                action: 'launch_eval',
+                title: 'Confirm Eval Launch (cap_harbor_regression)',
+                summary: 'Launch',
+                details: [],
+                warnings: [],
+              },
+              requires_unknown_cost_ack: false,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          )
+        );
+      }
+      return Promise.resolve(new Response(JSON.stringify({ suites: [] }), { status: 200 }));
+    });
+
+    const mounted = mountReact(
+      <MemoryRouter>
+        <MeasureCandidateModal
+          open
+          onOpenChange={() => undefined}
+          target={pricedTarget}
+          defaultSuite="suites/smoke.yaml"
+          allowEvalLaunch
+          workspaceUrl="https://workspace.example.invalid"
+          regressionJobId="799899133131954"
+          codexJobId="123"
+        />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    await act(async () => {
+      await flushMicrotasks();
+    });
+
+    await act(async () => {
+      clickEl(findButton(dom.container, 'Propose 2-arm evaluation'));
+      await flushMicrotasks();
+    });
+
+    expect(dom.container.textContent).toContain(
+      'Action broker returned no confirmation token; use the CLI fallback below.'
+    );
+    expect(dom.container.textContent).toContain('1-click CLI fallback');
+    expect(dom.container.textContent).not.toContain('Confirm Eval Launch (cap_harbor_regression)');
+
+    mounted.unmount();
+  });
+
+  it('T3: refuses a 200 prepare response missing card with the "no confirmation token" banner and CLI fallback', async () => {
+    globalThis.fetch = vi.fn<typeof fetch>((input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === '/api/cc/actions/prepare') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              confirm_token: 'signed-tok-without-card',
+              confirm_token_id: 'tok-no-card',
+              expires_at: '2026-12-03T18:00:00Z',
+              requires_unknown_cost_ack: false,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          )
+        );
+      }
+      return Promise.resolve(new Response(JSON.stringify({ suites: [] }), { status: 200 }));
+    });
+
+    const mounted = mountReact(
+      <MemoryRouter>
+        <MeasureCandidateModal
+          open
+          onOpenChange={() => undefined}
+          target={pricedTarget}
+          defaultSuite="suites/smoke.yaml"
+          allowEvalLaunch
+          workspaceUrl="https://workspace.example.invalid"
+          regressionJobId="799899133131954"
+          codexJobId="123"
+        />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    await act(async () => {
+      await flushMicrotasks();
+    });
+
+    await act(async () => {
+      clickEl(findButton(dom.container, 'Propose 2-arm evaluation'));
+      await flushMicrotasks();
+    });
+
+    expect(dom.container.textContent).toContain(
+      'Action broker returned no confirmation token; use the CLI fallback below.'
+    );
+    expect(dom.container.textContent).toContain('1-click CLI fallback');
+    expect(dom.container.textContent).not.toContain('Confirm & Launch');
+
+    mounted.unmount();
+  });
+
+  it('T4: renders the upgrade-not-finished message and CLI fallback when prepare returns 404', async () => {
+    globalThis.fetch = vi.fn<typeof fetch>((input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === '/api/cc/actions/prepare') {
+        return Promise.resolve(
+          new Response(JSON.stringify({ error: 'Not Found' }), {
+            status: 404,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        );
+      }
+      return Promise.resolve(new Response(JSON.stringify({ suites: [] }), { status: 200 }));
+    });
+
+    const mounted = mountReact(
+      <MemoryRouter>
+        <MeasureCandidateModal
+          open
+          onOpenChange={() => undefined}
+          target={pricedTarget}
+          defaultSuite="suites/smoke.yaml"
+          allowEvalLaunch
+          workspaceUrl="https://workspace.example.invalid"
+          regressionJobId="799899133131954"
+          codexJobId="123"
+        />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    await act(async () => {
+      await flushMicrotasks();
+    });
+
+    await act(async () => {
+      clickEl(findButton(dom.container, 'Propose 2-arm evaluation'));
+      await flushMicrotasks();
+    });
+
+    expect(dom.container.textContent).toContain('in-app action broker route is not active yet');
+    expect(dom.container.textContent).toContain('Use the 1-click CLI command or Workspace Job UI link below.');
+    expect(dom.container.textContent).toContain('1-click CLI fallback');
+
+    mounted.unmount();
+  });
+});
