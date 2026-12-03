@@ -786,6 +786,16 @@ resources:
           default: "72"
         - name: sample
           default: ${var.session_review_sample}
+        - name: mode
+          default: "online"
+        - name: value_sample_size
+          default: "0"
+        - name: suite_name
+          default: ""
+        - name: pre_registration_digest
+          default: ""
+        - name: value_seed
+          default: ""
       environments:
         - environment_key: review
           spec: *review_env
@@ -816,8 +826,18 @@ resources:
               - "{{job.parameters.hours}}"
               - --sample
               - "{{job.parameters.sample}}"
+              - --mode
+              - "{{job.parameters.mode}}"
+              - --value-sample-size
+              - "{{job.parameters.value_sample_size}}"
+              - --suite-name
+              - "{{job.parameters.suite_name}}"
+              - --pre-registration-digest
+              - "{{job.parameters.pre_registration_digest}}"
+              - --draws-table
+              - ${var.catalog}.cap_evals.value_sample_draws
               - --seed
-              - job-{{job.run_id}}
+              - "{{job.parameters.value_seed}}"
 
     cap_benchmark_retention:
       name: cap-benchmark-retention

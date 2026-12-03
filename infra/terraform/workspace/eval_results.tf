@@ -828,6 +828,95 @@ resource "databricks_grant" "harbor_trial_sessions_readers" {
   privileges = ["SELECT"]
 }
 
+# Append-only log of every E7 value_sample draw (seed, time, N, actor, pre_registration_digest) so re-draws are visible on the gate card.
+resource "databricks_sql_table" "value_sample_draws" {
+  catalog_name       = local.kit.catalog
+  schema_name        = "cap_evals"
+  name               = "value_sample_draws"
+  table_type         = "MANAGED"
+  data_source_format = "DELTA"
+  warehouse_id       = local.kit.warehouse_id
+  comment            = "Append-only log of every E7 value-suite uniform random session draw (seed, suite_name, N, actor, pre_registration_digest). Multiple draws for one suite trigger a card warning."
+  properties = {
+    "delta.appendOnly" = "true"
+  }
+
+  column {
+    name     = "draw_id"
+    type     = "string"
+    nullable = false
+    comment  = "Unique identifier of this draw (e.g. job run ID or UUID)."
+  }
+  column {
+    name     = "suite_name"
+    type     = "string"
+    nullable = false
+    comment  = "Target value suite name this draw feeds."
+  }
+  column {
+    name     = "seed"
+    type     = "string"
+    nullable = false
+    comment  = "Pre-registered RNG seed used for the uniform permutation without replacement."
+  }
+  column {
+    name     = "drawn_at"
+    type     = "timestamp"
+    nullable = false
+    comment  = "UTC timestamp when the draw ran."
+  }
+  column {
+    name     = "requested_n"
+    type     = "bigint"
+    nullable = false
+    comment  = "Requested sample size N."
+  }
+  column {
+    name     = "eligible_n"
+    type     = "bigint"
+    nullable = false
+    comment  = "Count of eligible unreviewed USER sessions in the window."
+  }
+  column {
+    name     = "sampled_n"
+    type     = "bigint"
+    nullable = false
+    comment  = "Count of sessions actually sampled (min(requested_n, eligible_n))."
+  }
+  column {
+    name    = "actor"
+    type    = "string"
+    comment = "Admin or Job principal that initiated the draw."
+  }
+  column {
+    name    = "pre_registration_digest"
+    type    = "string"
+    comment = "SHA-256 pre_registration_digest from E6 suite planner, when linked."
+  }
+  column {
+    name    = "window_hours"
+    type    = "double"
+    comment = "Lookback window in hours used for the draw."
+  }
+
+  lifecycle {
+    prevent_destroy = true
+  }
+  depends_on = [databricks_grant.evals_ci]
+}
+
+resource "databricks_grant" "value_sample_draws_eval" {
+  table      = databricks_sql_table.value_sample_draws.id
+  principal  = data.databricks_service_principal.eval.application_id
+  privileges = ["SELECT", "MODIFY"]
+}
+
+resource "databricks_grant" "value_sample_draws_approvers" {
+  table      = databricks_sql_table.value_sample_draws.id
+  principal  = local.approvers_group
+  privileges = ["SELECT"]
+}
+
 # Customer example sessions registered for benchmark derivation (S2, evals/harbor/cap_harbor/session_intake.py). Mutable (not append-only)
 # so adoption timestamps and on-demand / 30-day-retention deletes update rows in place (clearing notes and source_session_id to NULL).
 # Owned by cap-ci (catalog admin holds MANAGE); granted to cap-eval only — never cap-trial, eval_readers, session_reviewers, or transcript_readers.

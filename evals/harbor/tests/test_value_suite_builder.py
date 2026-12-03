@@ -1,0 +1,177 @@
+"""E7 (Value-Suite Builder): pinning tests for uniform random session sampling (ignoring flags),
+append-only value_sample_draws logging & TF schema parity, rank-order adoption (never first-to-finish),
+one-task-per-session & near-duplicate drop, full attrition manifest, planner margin, and gate.load_profile."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+import gate
+import pytest
+import yaml
+from cap_harbor import plain_yaml, session_intake, session_review
+from conftest import REPO
+
+
+def _fake_session(sid: str, *, flagged: bool = False) -> dict:
+    return {
+        "client_session_id": sid,
+        "coding_agent": "claude-code",
+        "agent_version": "2.1.312",
+        "requester": "dev@example.invalid",
+        "started_at": "2026-12-03T00:00:00Z",
+        "last_request_at": "2026-12-03T01:00:00Z",
+        "touched_credentials": flagged,
+        "looped": False,
+        "tool_denials": 0,
+        "tool_hallucinations": 0,
+        "tool_results": 10,
+        "tool_errors": 0,
+    }
+
+
+def _review_rec(sid: str, rank: int, ans: str | None, prompt: str, *, reasons: list[str] | None = None) -> dict:
+    rec = session_review.record(
+        _fake_session(sid),
+        reasons if reasons is not None else ["value_sample"],
+        [{"time": "2026-12-03T00:01:00Z", "prompt": prompt, "tool_calls": [], "tool_results": [], "reply": "done"}],
+        max_turns=10,
+        limit=500,
+        sample_seed="seed-2026-12-03",
+        sample_rank=rank,
+        suite_name="org-value",
+    )
+    rec["expectations"] = {"offline_testable": ans} if ans is not None else {}
+    return rec
+
+
+def test_e7_pick_value_sample_is_uniform_ignoring_flags_and_deterministic():
+    """value_sample draws uniformly WITHOUT replacement across flagged and unflagged sessions (zero oversampling of flagged)."""
+    sessions = [_fake_session(f"flag-{i:03d}", flagged=True) for i in range(50)] + [
+        _fake_session(f"clean-{i:03d}", flagged=False) for i in range(50)
+    ]
+    p1 = session_review.pick_value_sample(sessions, sample=20, seed="pre-reg-seed-1")
+    p2 = session_review.pick_value_sample(sessions, sample=20, seed="pre-reg-seed-1")
+    assert [(s["client_session_id"], r) for s, _, r in p1] == [(s["client_session_id"], r) for s, _, r in p2]
+    assert [r for _, _, r in p1] == list(range(20))
+    assert all(why == ["value_sample"] for _, why, _ in p1)
+    # In online mode, all 50 flagged sessions would always be picked; in uniform value_sample mode,
+    # flagged share out of 20 is near 50% (strictly < 20 and > 0).
+    flagged_picked = sum(1 for s, _, _ in p1 if s["touched_credentials"])
+    assert 3 <= flagged_picked <= 17
+
+    with pytest.raises(ValueError, match="pre-registered seed"):
+        session_review.pick_value_sample(sessions, sample=5, seed="   ")
+
+
+def test_e7_value_sample_draws_row_matches_terraform_schema():
+    """draw_log_row emits exact columns declared in infra/terraform/workspace/eval_results.tf value_sample_draws."""
+    row = session_review.draw_log_row(
+        draw_id="job-12345",
+        suite_name="org-value",
+        seed="a" * 64,
+        requested_n=40,
+        eligible_n=120,
+        sampled_n=40,
+        actor="admin@example.invalid",
+        pre_registration_digest="a" * 64,
+        window_hours=72.0,
+    )
+    tf_text = (REPO / "infra" / "terraform" / "workspace" / "eval_results.tf").read_text(encoding="utf-8")
+    block = re.search(r'resource "databricks_sql_table" "value_sample_draws" \{(.*?)\n\}', tf_text, re.S)
+    assert block is not None
+    assert '"delta.appendOnly" = "true"' in block.group(1)
+    tf_cols = set(re.findall(r'column\s*\{\s*name\s*=\s*"([^"]+)"', block.group(1)))
+    assert set(row.keys()) == tf_cols
+
+
+def test_e7_export_value_sample_rank_order_dedup_full_exit_manifest_and_redraw_warning():
+    """export_value_sample adopts strictly by ascending sample_rank (not completion order), enforces 1 task/session,
+    drops near-duplicate prompts keeping lower rank, records all exit counters, and flags draw_count > 1."""
+    # Deliberately supply records OUT OF RANK ORDER to prove rank-order sorting.
+    records = [
+        _review_rec("s-rank-5", 5, "yes", "Write a binary search utility for sorted timestamps in python"),
+        _review_rec("s-rank-1", 1, "no", "Deploy to production AWS cluster right now"),
+        _review_rec("s-rank-0", 0, "yes", "Fix the CSV parser escaping bug when quotes appear in middle of field"),
+        _review_rec("s-rank-2", 2, "yes", "Fix the CSV parser escaping bug when quotes appear in middle of field please"),  # near-dup of rank 0
+        _review_rec("s-rank-0", 9, "yes", "Duplicate session_id must be dropped"),
+        _review_rec("s-rank-3", 3, "unsure", "Help debug flaky integration test"),
+        _review_rec("s-rank-4", 4, "yes", "Add sliding window rate limiter to middleware handler"),
+        _review_rec("s-rank-6", 6, "yes", "Implement SQLite connection pool retry with backoff"),
+        _review_rec("s-rank-7", 7, "yes", "Refactor markdown table renderer to support alignment"),
+        _review_rec("s-online", 0, "yes", "Not a value sample record", reasons=["sampled"]),
+    ]
+    # Note: generation_outcomes has s-rank-5, s-rank-6, s-rank-7 passing; rank 4 fails E2, rank 6 fails proof.
+    # With target_n = 2, rank 0 and rank 5 MUST be adopted (NOT rank 7 ahead of rank 0!).
+    outcomes = {
+        "s-rank-7": "passed",
+        "s-rank-5": "passed",
+        "s-rank-4": "E2_fail",
+        "s-rank-6": "proof_fail",
+        "s-rank-0": "passed",
+    }
+    res = session_intake.export_value_sample(
+        records,
+        target_n=2,
+        seed="seed-2026-12-03",
+        draw_count=2,
+        eligible_n=100,
+        generation_outcomes=outcomes,
+    )
+    m = res["sample_manifest"]
+    assert m["selection_rule"] == "uniform_without_replacement_by_rank"
+    assert m["draw_count"] == 2 and m["draw_warning"] is True
+    assert m["eligible_n"] == 100
+    assert m["sampled"] == 8  # s-online excluded; duplicate s-rank-0 counted separately
+    assert m["duplicate_session_dropped"] == 1
+    assert m["reviewed"] == 8
+    assert (m["yes"], m["no"], m["unsure"]) == (6, 1, 1)
+    assert m["near_duplicate_dropped"] == 1
+    assert m["generated"] == 5
+    assert m["E2_fail"] == 1
+    assert m["proof_fail"] == 1
+    assert m["adopted"] == 2
+    assert m["adopted_session_ids"] == ["s-rank-0", "s-rank-5"]
+
+
+def test_e7_value_suite_profile_uses_planner_margin_and_loads_via_gate(tmp_path: Path):
+    """Profile takes margin + rationale from E6 planner (never hard-coded 0.10) and passes gate.load_profile."""
+    manifest = {
+        "seed": "seed-2026-12-03",
+        "draw_count": 1,
+        "draw_warning": False,
+        "selection_rule": "uniform_without_replacement_by_rank",
+        "sampled": 40,
+        "adopted": 28,
+    }
+    prof = session_intake.build_value_suite_profile(
+        margin=0.07,
+        margin_rationale="Planner-registered 7-point bound for Q4 rollout.",
+        target_gain=0.04,
+        power=0.80,
+        pre_registration_digest="b" * 64,
+        sample_manifest=manifest,
+        guard_anchors=[],
+    )
+    rendered = yaml.safe_dump(prof, sort_keys=False)
+    assert plain_yaml.problems(rendered) == []
+    p = tmp_path / "org-value.profile.yaml"
+    p.write_text(rendered, encoding="utf-8")
+    loaded = gate.load_profile(p)
+    assert loaded["suite_role"] == "value"
+    assert loaded["anchors"] == []
+    assert loaded["margin"] == 0.07
+    assert loaded["margin_rationale"] == "Planner-registered 7-point bound for Q4 rollout."
+    assert loaded["sample_manifest"]["seed"] == "seed-2026-12-03"
+
+    # Empty margin_rationale refused.
+    with pytest.raises(ValueError, match="margin_rationale"):
+        session_intake.build_value_suite_profile(
+            margin=0.07,
+            margin_rationale="  ",
+            target_gain=0.04,
+            power=0.80,
+            pre_registration_digest="b" * 64,
+            sample_manifest=manifest,
+        )
