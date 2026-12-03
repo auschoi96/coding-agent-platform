@@ -1,4 +1,35 @@
 import { ago, costPerPass, count, durationSec, escapeInvisibleChars, gateVerdict, money, pct } from '@/lib/format';
+import { ON_CHANGE_CROSS_TIME_CAVEAT } from '../../../shared/measurement-group';
+
+/**
+ * E10 flag: the Value page reads value suites only (`labels['suite_role'] = 'value'`).
+ * Guard, diagnostic, targeted, and unlabelled suites are excluded so non-value suites never
+ * feed business-value headlines, work-type cards, or Panel (e) metrics.
+ */
+export const VALUE_SUITES_ONLY = true;
+
+export function isValueSuiteRole(
+  suiteRole: string | null | undefined,
+  valueSuitesOnly: boolean = VALUE_SUITES_ONLY
+): boolean {
+  if (!valueSuitesOnly) return true;
+  return (suiteRole ?? '').trim().toLowerCase() === 'value';
+}
+
+export function formatSampleSizeLabel(tasks: number | null | undefined, trials: number | null | undefined): string {
+  const hasTasks = tasks !== null && tasks !== undefined && Number.isFinite(tasks) && tasks > 0;
+  const hasTrials = trials !== null && trials !== undefined && Number.isFinite(trials);
+  if (hasTasks && hasTrials) {
+    return `n=${count(tasks)} ${tasks === 1 ? 'task' : 'tasks'} (${count(trials)} ${trials === 1 ? 'trial' : 'trials'})`;
+  }
+  if (hasTrials) {
+    return `n=${count(trials)} ${trials === 1 ? 'trial' : 'trials'}`;
+  }
+  if (hasTasks) {
+    return `n=${count(tasks)} ${tasks === 1 ? 'task' : 'tasks'}`;
+  }
+  return 'n unavailable';
+}
 
 export interface ValueHeadlineGateRow {
   suite: string | null;
@@ -15,6 +46,8 @@ export interface ValueHeadlineGateRow {
   gated_at: string;
   valid_trials?: number | null;
   tasks?: number | null;
+  suite_role?: string | null;
+  launch_mode?: string | null;
   card_verdict: string | null;
   card_better?: string | null;
   card_costs_more: string | null;
@@ -50,17 +83,21 @@ export interface ValueHeadlineItem {
   sentence: string;
   nextActionLabel: string | null;
   nextActionTo: string | null;
+  sampleSizeLabel: string;
   estListCostLabel: string;
   medianTimeLabel: string | null;
   showVerdictInMeta: boolean;
   evalMetaLabel: string;
   linkedChangeId: string | null;
   costsMoreReason: string | null;
+  launchMode: string | null;
+  crossTimeCaveat: string | null;
 }
 
 export type ValueHeadlineModel =
   | {
       state: 'empty';
+      excludedNonValueCount: number;
       observedLine: string | null;
     }
   | {
@@ -257,7 +294,10 @@ function classifyLatestRun(
   const deltaDetailParens = deltaPts1
     ? ` (${[`per-task change ${deltaPts1}`, ...uncertainty].join('; ')})`
     : uncertaintyParens;
+  const sampleSizeLabel = formatSampleSizeLabel(tasks, measuredTrials);
   const estListCostLabel = `Est. list cost per solved task: ${costPerPass(row.est_list_cost_per_success)}`;
+  const launchMode = (row.launch_mode ?? '').trim().toLowerCase() || null;
+  const crossTimeCaveat = launchMode === 'on_change' ? ON_CHANGE_CROSS_TIME_CAVEAT : null;
   const medianTimeLabel =
     row.p50_sec !== null && Number.isFinite(row.p50_sec)
       ? `Median agent time per task: ${durationSec(row.p50_sec)}`
@@ -344,35 +384,43 @@ function classifyLatestRun(
     sentence,
     nextActionLabel,
     nextActionTo,
+    sampleSizeLabel,
     estListCostLabel,
     medianTimeLabel,
     showVerdictInMeta,
     evalMetaLabel,
     linkedChangeId,
     costsMoreReason: v.costsMore,
+    launchMode,
+    crossTimeCaveat,
   };
 }
 
 /**
  * Pure, deterministic selector for the Value page business-value headline.
- * Reads ONLY the latest gated run per suite (anti-cherry-picking), prioritizes
- * own-work suites over starter/smoke checks, surfaces current Worse/Broken
- * suites ahead of wins, and allows "improved" ONLY on a Better verdict.
+ * Reads ONLY value suites (`suite_role = 'value'` when `valueSuitesOnly` is true) and
+ * strictly the latest gated run per suite (anti-cherry-picking), prioritizes own-work
+ * suites over starter/smoke checks, surfaces current Worse/Broken suites ahead of wins,
+ * and allows "improved" ONLY on a Better verdict.
  */
 export function buildValueHeadlineModel(input: {
   gateRows: readonly ValueHeadlineGateRow[];
   workTypeChipsBySlug: ReadonlyMap<string, string[]>;
   linkedChangeByRunId: ReadonlyMap<string, string>;
   observedUsage?: ValueHeadlineObservedUsage | null;
+  valueSuitesOnly?: boolean;
 }): ValueHeadlineModel {
   const observedLine = formatObservedUsageLine(input.observedUsage);
-  if (input.gateRows.length === 0) {
-    return { state: 'empty', observedLine };
+  const valueSuitesOnly = input.valueSuitesOnly ?? VALUE_SUITES_ONLY;
+  const eligibleRows = input.gateRows.filter((row) => isValueSuiteRole(row.suite_role, valueSuitesOnly));
+  const excludedNonValueCount = input.gateRows.length - eligibleRows.length;
+  if (eligibleRows.length === 0) {
+    return { state: 'empty', excludedNonValueCount, observedLine };
   }
 
   // Group by suite and pick strictly the latest gated run per suite (anti-cherry-picking).
   const latestBySuite = new Map<string, ValueHeadlineGateRow>();
-  for (const row of input.gateRows) {
+  for (const row of eligibleRows) {
     const key = row.suite ?? row.suite_slug;
     const prev = latestBySuite.get(key);
     if (!prev) {

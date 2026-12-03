@@ -1018,10 +1018,18 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     expect(genieValueYml).toContain("HAVING count_if(conclusion <> 'success') = 0");
     expect(genieValueYml).toContain("AND a.env = '${var.environment}'");
 
-    // Panel (b) non-approver safety & bounds: value_work_types excludes benchmark_examples and bounds trial_latency.
+    // Panel (b) non-approver safety & bounds: value_work_types excludes benchmark_examples, bounds trial_latency,
+    // and enforces E10 value-suites-only filtering (WHERE suite_role = 'value' after latest-per-run dedupe).
     const workTypesSql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'value_work_types.obo.sql'), 'utf8'));
     expect(workTypesSql).not.toContain('benchmark_examples');
     expect(workTypesSql).toMatch(/\brun_id\s+IN\s*\(\s*SELECT\s+run_id\s+FROM\s+recent_per_suite\s*\)/i);
+    expect(workTypesSql).toMatch(/try_element_at\s*\(\s*labels\s*,\s*'suite_role'\s*\)\s+AS\s+suite_role/i);
+    expect(workTypesSql).toMatch(/try_element_at\s*\(\s*labels\s*,\s*'launch_mode'\s*\)\s+AS\s+launch_mode/i);
+    const { ctes: wtCtes } = parseTopLevelCtes(workTypesSql, schemas);
+    expect(wtCtes.get('recent_per_suite')?.bodyRaw ?? '').toMatch(/\bWHERE\s+suite_role\s*=\s*'value'/i);
+    // Panel (a) projects suite_role and launch_mode on linked gate rows so non-value linked verdicts never claim value.
+    expect(changeEffectsSql).toMatch(/try_element_at\s*\(\s*labels\s*,\s*'suite_role'\s*\)\s+AS\s+suite_role/i);
+    expect(changeEffectsSql).toMatch(/try_element_at\s*\(\s*labels\s*,\s*'launch_mode'\s*\)\s+AS\s+launch_mode/i);
 
     // M27: value_work_type_chips filters active = true.
     const workTypeChipsSql = stripSqlComments(

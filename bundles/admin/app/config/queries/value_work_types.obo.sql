@@ -1,5 +1,6 @@
 -- @param catalog STRING = austin_choi_coding_agent_sandbox
--- Recent harbor_gate_results per suite (up to 10 points for sparklines) joined to harbor_trials latency (limited to selected run_ids).
+-- Recent harbor_gate_results for value suites only (suite_role = 'value', up to 10 points per suite for sparklines)
+-- joined to harbor_trials latency (limited to selected run_ids). Excludes guard, diagnostic, targeted, and unlabelled suites.
 WITH gate_runs AS (
   SELECT
     run_id,
@@ -14,10 +15,15 @@ WITH gate_runs AS (
     pass_at_1,
     baseline_pass_at_1,
     delta,
+    ci_low,
+    ci_high,
+    mde,
     est_list_cost_per_success,
     gated_at,
     valid_trials,
     tasks,
+    try_element_at(labels, 'suite_role') AS suite_role,
+    try_element_at(labels, 'launch_mode') AS launch_mode,
     try_element_at(labels, 'card.verdict') AS card_verdict,
     try_element_at(labels, 'card.better') AS card_better,
     try_element_at(labels, 'card.costs_more') AS card_costs_more
@@ -38,14 +44,20 @@ recent_per_suite AS (
     pass_at_1,
     baseline_pass_at_1,
     delta,
+    ci_low,
+    ci_high,
+    mde,
     est_list_cost_per_success,
     gated_at,
     valid_trials,
     tasks,
+    suite_role,
+    launch_mode,
     card_verdict,
     card_better,
     card_costs_more
   FROM gate_runs
+  WHERE suite_role = 'value'
   QUALIFY row_number() OVER (PARTITION BY suite ORDER BY gated_at DESC) <= 10
 ),
 trial_latency AS (
@@ -75,10 +87,15 @@ SELECT
   g.pass_at_1,
   g.baseline_pass_at_1,
   g.delta,
+  g.ci_low,
+  g.ci_high,
+  g.mde,
   g.est_list_cost_per_success,
   g.gated_at,
   g.valid_trials,
   g.tasks,
+  g.suite_role,
+  g.launch_mode,
   g.card_verdict,
   g.card_better,
   g.card_costs_more,

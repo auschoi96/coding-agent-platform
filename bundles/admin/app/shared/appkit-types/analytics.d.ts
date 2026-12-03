@@ -707,6 +707,12 @@ declare module "@databricks/appkit-ui/react" {
           /** @sqlType DOUBLE */
           delta: number | null;
           /** @sqlType DOUBLE */
+          ci_low: number | null;
+          /** @sqlType DOUBLE */
+          ci_high: number | null;
+          /** @sqlType DOUBLE */
+          mde: number | null;
+          /** @sqlType DOUBLE */
           est_list_cost_per_success: number | null;
           /** @sqlType TIMESTAMP */
           gated_at: string | null;
@@ -714,6 +720,10 @@ declare module "@databricks/appkit-ui/react" {
           valid_trials: number | null;
           /** @sqlType BIGINT */
           tasks: number | null;
+          /** @sqlType STRING */
+          suite_role: string | null;
+          /** @sqlType STRING */
+          launch_mode: string | null;
           /** @sqlType STRING */
           card_verdict: string | null;
           /** @sqlType STRING */
@@ -774,6 +784,12 @@ declare module "@databricks/appkit-ui/react" {
           /** @sqlType DOUBLE */
           delta: number | null;
           /** @sqlType DOUBLE */
+          ci_low: number | null;
+          /** @sqlType DOUBLE */
+          ci_high: number | null;
+          /** @sqlType DOUBLE */
+          mde: number | null;
+          /** @sqlType DOUBLE */
           est_list_cost_per_success: number | null;
           /** @sqlType TIMESTAMP */
           gated_at: string | null;
@@ -781,6 +797,10 @@ declare module "@databricks/appkit-ui/react" {
           valid_trials: number | null;
           /** @sqlType BIGINT */
           tasks: number | null;
+          /** @sqlType STRING */
+          suite_role: string | null;
+          /** @sqlType STRING */
+          launch_mode: string | null;
           /** @sqlType STRING */
           card_verdict: string | null;
           /** @sqlType STRING */
@@ -897,6 +917,12 @@ declare module "@databricks/appkit-ui/react" {
           /** @sqlType DOUBLE */
           delta: number | null;
           /** @sqlType DOUBLE */
+          ci_low: number | null;
+          /** @sqlType DOUBLE */
+          ci_high: number | null;
+          /** @sqlType DOUBLE */
+          mde: number | null;
+          /** @sqlType DOUBLE */
           est_list_cost_per_success: number | null;
           /** @sqlType TIMESTAMP */
           gated_at: string;
@@ -904,6 +930,10 @@ declare module "@databricks/appkit-ui/react" {
           valid_trials: number | null;
           /** @sqlType BIGINT */
           tasks: number | null;
+          /** @sqlType STRING */
+          suite_role: string | null;
+          /** @sqlType STRING */
+          launch_mode: string | null;
           /** @sqlType STRING */
           card_verdict: string | null;
           /** @sqlType STRING */

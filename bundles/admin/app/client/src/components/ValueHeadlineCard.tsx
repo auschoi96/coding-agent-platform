@@ -41,6 +41,11 @@ export function ValueHeadlineCard({ model, loading }: { model: ValueHeadlineMode
             <div className="min-w-0 space-y-1">
               <div className="text-sm font-semibold text-foreground">{copy.emptyTitle}</div>
               <p className="text-xs leading-relaxed text-muted-foreground">{copy.emptyBody}</p>
+              <p className="text-[11px] text-muted-foreground" data-testid="value-suites-only-note">
+                {model.excludedNonValueCount > 0
+                  ? `Excluded ${model.excludedNonValueCount} non-value ${model.excludedNonValueCount === 1 ? 'run' : 'runs'} (guard, diagnostic, or unlabelled). Only random-sampled value suites appear on Value.`
+                  : 'Guard and diagnostic suites are excluded from Value; only random-sampled value suites appear here.'}
+              </p>
             </div>
             <Button asChild size="sm" className="shrink-0">
               <Link to="/benchmarks" data-testid="value-headline-create-benchmark">
@@ -119,6 +124,8 @@ export function ValueHeadlineCard({ model, loading }: { model: ValueHeadlineMode
                   </div>
 
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-1 pl-6 text-[11px] text-muted-foreground">
+                    <span data-testid={`value-headline-n-${item.suiteSlug}`}>{item.sampleSizeLabel}</span>
+                    <span aria-hidden="true">·</span>
                     <span>{item.estListCostLabel}</span>
                     {item.medianTimeLabel && (
                       <>
@@ -158,6 +165,14 @@ export function ValueHeadlineCard({ model, loading }: { model: ValueHeadlineMode
                       </Badge>
                     )}
                   </div>
+                  {item.crossTimeCaveat && (
+                    <p
+                      data-testid={`value-headline-cross-time-${item.suiteSlug}`}
+                      className="pl-6 text-[11px] text-muted-foreground"
+                    >
+                      {item.crossTimeCaveat}
+                    </p>
+                  )}
                 </div>
               );
             })}
