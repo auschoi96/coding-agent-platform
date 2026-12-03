@@ -103,7 +103,7 @@ def test_standard_and_template_invariants_match() -> None:
 
     # Render the template with zero MCP servers by stripping the HCL for-loop block.
     tpl_text = TEMPLATE_TFTPL.read_text(encoding="utf-8")
-    tpl_text = tpl_text.replace("${environment}", "standard")
+    tpl_text = tpl_text.replace("${environment}", "standard").replace("${admin_top}", "").replace("${admin_tables}", "")
     tpl_no_mcp = re.sub(r"%\{ for s in servers \}.*?%\{ endfor \}", "", tpl_text, flags=re.DOTALL)
     template_data = tomllib.loads(tpl_no_mcp)
 
@@ -173,6 +173,8 @@ def _run_install_sh_with_fake_cli(
     tmp_path: Path,
     *,
     per_env_behavior: str,
+    codex_config_present: bool = False,
+    codex_ls_behavior: str | None = None,
     extra_args: list[str] | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
     """Run clients/install.sh against a fake databricks CLI in an isolated temp HOME."""
@@ -370,6 +372,20 @@ def _run_install_sh_with_fake_cli(
             encoding="utf-8",
         )
 
+    # Determine what `fs ls .../policies/codex/dev` reports for this scenario.
+    # Presence of config.toml and requirements.toml is decided strictly by listing, never CLI error text.
+    effective_ls = codex_ls_behavior or (
+        per_env_behavior
+        if per_env_behavior in ("permission_denied", "dns_no_such_host", "user_does_not_exist", "request_id_with_404")
+        else "ok"
+    )
+    codex_ls_entries = ["managed_config.toml", "model-catalog.json"]
+    if codex_config_present:
+        codex_ls_entries.append("config.toml")
+    if per_env_behavior not in ("does_not_exist", "not_found_404", "cli_v126_missing"):
+        codex_ls_entries.append("requirements.toml")
+    codex_ls_output = "\\n".join(codex_ls_entries)
+
     fake_db = fake_bin / "databricks"
     fake_db.write_text(
         f"""#!/usr/bin/env bash
@@ -384,8 +400,36 @@ if [ "$1" = "api" ] && [ "$2" = "get" ]; then
   exit 0
 fi
 if [ "$1" = "fs" ] && [ "$2" = "ls" ]; then
-  echo "RESOURCE_DOES_NOT_EXIST: path does not exist" >&2
-  exit 1
+  case "$3" in
+    */policies/codex/dev)
+      case "{effective_ls}" in
+        ok)
+          printf '{codex_ls_output}\\n'
+          exit 0
+          ;;
+        permission_denied)
+          echo "Error: 403 PERMISSION_DENIED" >&2
+          exit 1
+          ;;
+        dns_no_such_host)
+          echo "Error: dial tcp: lookup example.cloud.databricks.com: no such host" >&2
+          exit 1
+          ;;
+        user_does_not_exist)
+          echo "Error: User does not exist or is not authorized" >&2
+          exit 1
+          ;;
+        request_id_with_404)
+          echo "Error: PERMISSION_DENIED: request id 7a404b1c" >&2
+          exit 1
+          ;;
+      esac
+      ;;
+    *)
+      echo "Error: file does not exist: $3" >&2
+      exit 1
+      ;;
+  esac
 fi
 if [ "$1" = "fs" ] && [ "$2" = "cat" ]; then
   src="$3"
@@ -405,34 +449,24 @@ if [ "$1" = "fs" ] && [ "$2" = "cat" ]; then
       echo '{{"models":[]}}'
       exit 0
       ;;
+    */policies/codex/dev/config.toml)
+      if [ "{"1" if codex_config_present else "0"}" = "1" ]; then
+        echo 'model_reasoning_effort = "high"'
+        exit 0
+      fi
+      # Databricks CLI v1.26.0 exact missing-file error text (proves install.sh never calls fs cat when absent from ls)
+      echo "Error: file does not exist: /Volumes/cat/cap_gateway/clients/policies/codex/dev/config.toml" >&2
+      exit 1
+      ;;
     */policies/codex/dev/requirements.toml)
       case "{per_env_behavior}" in
         valid|empty|whitespace|missing_invariants|missing_hooks_only|missing_approval_policies|danger_full_access|hooks_only_false|missing_feedback|feedback_enabled_true|hooks_under_table|dup_hooks_only|dup_sandbox_modes|dup_feedback_header|dup_feedback_enabled|dotted_feedback_key|indented_table_header|indented_dup_hooks|multiline_danger_full_access|multiline_triple_dquote|multiline_triple_squote|quoted_key_dquote|quoted_key_squote)
           cat "{per_env_file}"
           exit 0
           ;;
-        does_not_exist)
-          echo "RESOURCE_DOES_NOT_EXIST: path does not exist" >&2
-          exit 1
-          ;;
-        not_found_404)
-          echo "Error: 404 Not Found" >&2
-          exit 1
-          ;;
-        permission_denied)
-          echo "Error: 403 PERMISSION_DENIED" >&2
-          exit 1
-          ;;
-        dns_no_such_host)
-          echo "Error: dial tcp: lookup example.cloud.databricks.com: no such host" >&2
-          exit 1
-          ;;
-        user_does_not_exist)
-          echo "Error: User does not exist or is not authorized" >&2
-          exit 1
-          ;;
-        request_id_with_404)
-          echo "Error: PERMISSION_DENIED: request id 7a404b1c" >&2
+        *)
+          # Databricks CLI v1.26.0 exact missing-file error text
+          echo "Error: file does not exist: /Volumes/cat/cap_gateway/clients/policies/codex/dev/requirements.toml" >&2
           exit 1
           ;;
       esac
@@ -495,8 +529,66 @@ def test_install_sh_missing_per_env_falls_back_to_standard(tmp_path: Path) -> No
     out = res.stdout + res.stderr
     assert "refusing" not in out
     assert "can't read" not in out
-    assert any("policies/codex/dev/requirements.toml" in c for c in calls)
-    assert any("policies/codex/standard/requirements.toml" in c for c in calls)
+    assert any("fs ls" in c and "policies/codex/dev" in c for c in calls)
+    # Never attempts fs cat on missing per-env requirements.toml (presence decided by fs ls)
+    assert not any("fs cat" in c and "policies/codex/dev/requirements.toml" in c for c in calls)
+    assert any("fs cat" in c and "policies/codex/standard/requirements.toml" in c for c in calls)
+
+
+def test_install_sh_codex_config_fetch_uses_fs_ls_not_cli_error_text(tmp_path: Path) -> None:
+    # (a) Listing lacks config.toml -> skipped, install & --update continue cleanly, direct fs cat never called
+    res_absent, calls_absent = _run_install_sh_with_fake_cli(
+        tmp_path / "absent", per_env_behavior="valid", codex_config_present=False
+    )
+    out_absent = res_absent.stdout + res_absent.stderr
+    assert "can't read" not in out_absent
+    assert any("fs ls" in c and "policies/codex/dev" in c for c in calls_absent)
+    assert not any("fs cat" in c and "policies/codex/dev/config.toml" in c for c in calls_absent)
+
+    res_absent_upd, calls_absent_upd = _run_install_sh_with_fake_cli(
+        tmp_path / "absent-upd", per_env_behavior="valid", codex_config_present=False, extra_args=["--update"]
+    )
+    out_absent_upd = res_absent_upd.stdout + res_absent_upd.stderr
+    assert "Sign in again" not in out_absent_upd
+    assert "Can't read" not in out_absent_upd
+    assert not any("fs cat" in c and "policies/codex/dev/config.toml" in c for c in calls_absent_upd)
+
+    # (b) Listing has config.toml -> fetched
+    res_present, calls_present = _run_install_sh_with_fake_cli(
+        tmp_path / "present", per_env_behavior="valid", codex_config_present=True
+    )
+    out_present = res_present.stdout + res_present.stderr
+    assert "can't read" not in out_present
+    assert any("fs cat" in c and "policies/codex/dev/config.toml" in c for c in calls_present)
+
+    # (c) Listing fails -> normal error path (install dies, --update exits 0 without fallback)
+    res_ls_fail, calls_ls_fail = _run_install_sh_with_fake_cli(
+        tmp_path / "ls-fail", per_env_behavior="valid", codex_ls_behavior="permission_denied"
+    )
+    assert res_ls_fail.returncode != 0
+    assert "can't read" in (res_ls_fail.stdout + res_ls_fail.stderr)
+    assert not any("policies/codex/dev/config.toml" in c for c in calls_ls_fail)
+    assert not any("policies/codex/standard/requirements.toml" in c for c in calls_ls_fail)
+
+    res_ls_fail_upd, calls_ls_fail_upd = _run_install_sh_with_fake_cli(
+        tmp_path / "ls-fail-upd",
+        per_env_behavior="valid",
+        codex_ls_behavior="permission_denied",
+        extra_args=["--update"],
+    )
+    assert res_ls_fail_upd.returncode == 0
+    assert not any("policies/codex/standard/requirements.toml" in c for c in calls_ls_fail_upd)
+
+    # (d) Stub emitting CLI v1.26's exact "Error: file does not exist: <path>" on direct fs cat proves nothing parses error text
+    res_v126, calls_v126 = _run_install_sh_with_fake_cli(
+        tmp_path / "v126", per_env_behavior="cli_v126_missing", codex_config_present=False, extra_args=["--update"]
+    )
+    out_v126 = res_v126.stdout + res_v126.stderr
+    assert "Sign in again" not in out_v126
+    assert "Can't read" not in out_v126
+    assert not any("fs cat" in c and "policies/codex/dev/config.toml" in c for c in calls_v126)
+    assert not any("fs cat" in c and "policies/codex/dev/requirements.toml" in c for c in calls_v126)
+    assert any("fs cat" in c and "policies/codex/standard/requirements.toml" in c for c in calls_v126)
 
 
 def test_install_sh_404_not_found_falls_back_cleanly(tmp_path: Path) -> None:

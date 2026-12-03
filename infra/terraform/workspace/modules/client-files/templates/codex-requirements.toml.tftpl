@@ -10,7 +10,7 @@ allowed_sandbox_modes = ["read-only", "workspace-write"]
 allow_managed_hooks_only = true
 allow_remote_control = false
 check_for_update_on_startup = false
-
+${admin_top}
 # MCP allowlist: any server not listed is disabled ("disabled: requirements"). Codex matches the command string exactly, and ug
 # writes a per-user absolute path to itself, so the workspace file (<env>/managed_config.toml) defines the ug-delivered servers
 # with command = "ug" and this list matches that.
@@ -28,3 +28,4 @@ metrics_exporter = "none"
 # turns it off.
 [feedback]
 enabled = false
+${admin_tables}
