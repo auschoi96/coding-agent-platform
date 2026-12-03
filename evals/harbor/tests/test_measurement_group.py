@@ -236,8 +236,9 @@ def test_e8_v3_launch_labels_flow_through_gate_jobs_and_on_change():
             }
         )
     ]
-    labels = gate.launch_card_labels(rows, {"power": 0.80})
+    labels = gate.launch_card_labels(rows, {"power": 0.80, "suite_role": "value"})
     assert labels == {
+        "suite_role": "value",
         "card.measurement_group": "act-123",
         "card.measurement_group_roles": "value,guard",
         "card.suite_role": "value",
@@ -252,21 +253,32 @@ def test_e8_v3_launch_labels_flow_through_gate_jobs_and_on_change():
         "card.guard_catch_15pt": "0.84",
     }
 
-    # 2. on_change sets cross_time_caveat="true"; profile sample_manifest backfills sample_seed/sample_draws;
-    #    hand-written suites without sample_manifest omit sample_seed and sample_draws.
-    on_chg_rows = [SimpleNamespace(labels={"launch_mode": "on_change", "measurement_group_roles": "value,guard"})]
+    # 2. All three launch paths write bare labels['suite_role'] (E10):
+    #    (a) Nightly schedule (no launch labels, profile declares suite_role -> copied to labels['suite_role'] and card.suite_role)
+    nightly_labels = gate.launch_card_labels([SimpleNamespace(labels={})], {"suite_role": "value"})
+    assert nightly_labels["suite_role"] == "value" and nightly_labels["card.suite_role"] == "value"
+
+    #    (b) on_change sets cross_time_caveat="true" + suite_role; profile sample_manifest backfills sample_seed/sample_draws.
+    on_chg_rows = [SimpleNamespace(labels={"launch_mode": "on_change", "suite_role": "value", "measurement_group_roles": "value,guard"})]
     manifest_labels = gate.launch_card_labels(
         on_chg_rows, {"suite_role": "value", "sample_manifest": {"seed": "s9", "draw_count": 2}}
     )
+    assert manifest_labels["suite_role"] == "value"
     assert manifest_labels["card.launch_mode"] == "on_change"
     assert manifest_labels["card.cross_time_caveat"] == "true"
     assert manifest_labels["card.sample_seed"] == "s9"
     assert manifest_labels["card.sample_draws"] == "2"
 
+    #    (c) Profile without suite_role (and no launch suite_role) writes NO suite_role label (excluded from Value by design).
     hand_written = gate.launch_card_labels([SimpleNamespace(labels={"launch_mode": "measure_first"})], {})
+    assert "suite_role" not in hand_written and "card.suite_role" not in hand_written
     assert "card.sample_seed" not in hand_written and "card.sample_draws" not in hand_written
     assert "card.false_approve_rate" not in hand_written and "card.false_block_rate" not in hand_written
     assert "card.guard_false_alarm_rate" not in hand_written and "card.cross_time_caveat" not in hand_written
+
+    #    (d) Mismatch between launch suite_role and profile suite_role is refused so a value claim cannot be relabelled.
+    with pytest.raises(ValueError, match="disagrees with suite profile suite_role"):
+        gate.launch_card_labels([SimpleNamespace(labels={"suite_role": "value"})], {"suite_role": "diagnostic"})
 
     # 3. jobs.yml and on_change.yml wire measurement_group_roles and all v3 launch parameters.
     jobs_doc = yaml.safe_load((REPO / "bundles" / "evals" / "resources" / "jobs.yml").read_text(encoding="utf-8"))

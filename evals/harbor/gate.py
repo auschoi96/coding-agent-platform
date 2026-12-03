@@ -484,13 +484,24 @@ def _first_label(rows, key: str):
 
 
 def launch_card_labels(rows, profile: dict) -> dict[str, str]:
-    """Propagate design-E8 v3 §1a launch labels from harbor_trials.labels / suite profile onto harbor_gate_results.labels."""
+    """Propagate design-E8 v3 §1a launch labels and bare `suite_role` (E10) onto harbor_gate_results.labels.
+
+    Refuses when a launch-time `suite_role` label disagrees with the suite profile's declared `suite_role` so a
+    value claim cannot be relabelled at launch. Omits `suite_role` / `card.suite_role` when undeclared."""
     manifest = profile.get("sample_manifest") if isinstance(profile.get("sample_manifest"), dict) else {}
     launch_mode = _first_label(rows, "launch_mode")
+    launch_role = _first_label(rows, "suite_role")
+    profile_role = profile.get("suite_role")
+    if launch_role and profile_role and str(launch_role) != str(profile_role):
+        raise ValueError(
+            f"launch suite_role {launch_role!r} disagrees with suite profile suite_role {profile_role!r}: "
+            "refusing to relabel suite_role at launch"
+        )
+    effective_role = profile_role or launch_role
     pairs = (
         ("measurement_group", _first_label(rows, "measurement_group")),
         ("measurement_group_roles", _first_label(rows, "measurement_group_roles")),
-        ("suite_role", _first_label(rows, "suite_role") or profile.get("suite_role")),
+        ("suite_role", effective_role),
         ("launch_mode", launch_mode),
         ("pre_registered_claim", _first_label(rows, "pre_registered_claim")),
         ("planned_power", _first_label(rows, "planned_power") or profile.get("power")),
@@ -502,7 +513,10 @@ def launch_card_labels(rows, profile: dict) -> dict[str, str]:
         ("guard_catch_15pt", _first_label(rows, "guard_catch_15pt")),
         ("cross_time_caveat", "true" if launch_mode == "on_change" else None),
     )
-    return {f"card.{k}": str(v) for k, v in pairs if v is not None and v != ""}
+    out = {f"card.{k}": str(v) for k, v in pairs if v is not None and v != ""}
+    if effective_role is not None and effective_role != "":
+        out["suite_role"] = str(effective_role)
+    return out
 
 
 def structured_card_labels(card: dict) -> dict[str, str]:

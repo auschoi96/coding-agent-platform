@@ -958,6 +958,11 @@ def main() -> int:
         except ValueError as e:
             p.error(f"the suite's profile: {e}")
         print(f"profile {profile.name}: checked")
+    if a.suite_role and loaded_profile.get("suite_role") and a.suite_role != loaded_profile["suite_role"]:
+        p.error(
+            f"--suite-role {a.suite_role!r} disagrees with suite profile suite_role "
+            f"{loaded_profile['suite_role']!r}: refusing to relabel suite_role at launch"
+        )
 
     sys.path.insert(0, a.code_dir)
     from cap_harbor import arms as arms_
