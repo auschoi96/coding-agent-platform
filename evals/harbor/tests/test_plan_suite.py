@@ -140,11 +140,9 @@ def test_g8_and_g9_guard_anchors_conditioned_5_of_5():
 
 
 def test_g10_and_g11_safe_null_random_16_full_ladder():
-    """G10: SAFE, null, random-16, WL93, margin=0.10 -> 90.0% (+/-1.6%) on 069243a9; under Q-4's stricter zero-var
-    guard, ~1.8% mixed ceiling+floor all-tie null runs read Inconclusive instead of Safe, giving ~88.2% (+/-1.6%).
-    G11: SAFE, null, random-16, MX, margin=0.10 -> P(Safe or Better) = 62.8% (+/-1.6%)."""
-    import random
-
+    """planner-spec-v1.1.md (259799e5) re-pins under Q-4 pooled boundary-tie gate:
+    G10: SAFE, null, random-16, WL93, margin=0.10 -> P(Safe or Better) = 88.8% (+/-1.6%).
+    G11: SAFE, null, random-16, MX, margin=0.10 -> P(Safe or Better) = 63.5% (+/-1.6%)."""
     g10 = ps.plan_safe(
         margin=0.10,
         margin_rationale="Pre-registered 10-point non-inferiority bound.",
@@ -154,20 +152,7 @@ def test_g10_and_g11_safe_null_random_16_full_ladder():
         B=B_TIGHT,
         seed=PINNED_SEED + 10,
     )
-    # Q-4 gate reads ~88.2% (+/-1.6%); verify mixed ceiling+floor all-tie share accounts for the exact ~1.8pp delta to 90.0%.
-    assert abs(g10["p_safe_or_better"] - 0.882) <= 0.016, f"G10={g10['p_safe_or_better']}"
-    rng = random.Random(PINNED_SEED + 10 + 707)
-    mixed_zero_ties = 0
-    for _ in range(B_TIGHT):
-        xs_a = []
-        xs_b = []
-        for _i in range(16):
-            p = ps.POOL_WL93.sample(rng)
-            xs_a.append(ps._binom_draw(rng, 5, p))
-            xs_b.append(ps._binom_draw(rng, 5, p))
-        if all(a == b for a, b in zip(xs_a, xs_b)) and not all(a == 5 for a in xs_a) and not all(a == 0 for a in xs_a):
-            mixed_zero_ties += 1
-    assert abs((g10["p_safe_or_better"] + mixed_zero_ties / B_TIGHT) - 0.900) <= 0.016
+    assert abs(g10["p_safe_or_better"] - 0.888) <= 0.016, f"G10={g10['p_safe_or_better']}"
 
     g11 = ps.plan_safe(
         margin=0.10,
@@ -178,7 +163,23 @@ def test_g10_and_g11_safe_null_random_16_full_ladder():
         B=B_TIGHT,
         seed=PINNED_SEED + 11,
     )
-    assert abs(g11["p_safe_or_better"] - 0.628) <= 0.016, f"G11={g11['p_safe_or_better']}"
+    assert abs(g11["p_safe_or_better"] - 0.635) <= 0.016, f"G11={g11['p_safe_or_better']}"
+
+    # §4 warning row (planner-spec-v1.1.md 259799e5): n*k < ceil(ln(0.025)/ln(1-margin)) warns.
+    assert ps.min_boundary_tie_attempts(0.10) == 36
+    assert ps.min_boundary_tie_attempts(0.05) == 72
+    small_10 = ps.plan_safe(
+        margin=0.10, margin_rationale="10pp bound", pool_mixture=ps.POOL_WL93, k=5, eval_at_n=6, B=200, pilot_draws=2000
+    )
+    assert any("cannot read Safe" in w and "36" in w for w in small_10["warnings"])
+    ok_10 = ps.plan_safe(
+        margin=0.10, margin_rationale="10pp bound", pool_mixture=ps.POOL_WL93, k=5, eval_at_n=8, B=200, pilot_draws=2000
+    )
+    assert not any("cannot read Safe" in w for w in ok_10["warnings"])
+    small_05 = ps.plan_safe(
+        margin=0.05, margin_rationale="5pp bound", pool_mixture=ps.POOL_WL93, k=5, eval_at_n=14, B=200, pilot_draws=2000
+    )
+    assert any("cannot read Safe" in w and "72" in w for w in small_05["warnings"])
 
 
 def test_e6_signflip_meet_in_the_middle_and_fast_sim_exact_equivalence():

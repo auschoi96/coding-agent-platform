@@ -266,6 +266,11 @@ def _check_sample_manifest(sample_manifest: dict[str, Any] | None) -> bool:
     )
 
 
+def min_boundary_tie_attempts(margin: float, alpha: float = 0.05) -> int:
+    """Minimum pooled attempts N = n * k_min for an all-boundary tie to read Safe (planner-spec-v1.1.md §4)."""
+    return math.ceil(math.log(alpha / 2.0) / math.log(1.0 - margin))
+
+
 def _eval_gate_at_grid(
     grid_n: Sequence[int],
     *,
@@ -589,6 +594,12 @@ def plan_decide(
             warnings.append(f"a Better here repeats with probability about {p_at_budget:.1%}")
 
     n_for_null = n_stage2 if n_stage2 is not None else upper
+    n_min_tie = min_boundary_tie_attempts(margin, alpha=alpha)
+    n_check_tie = budget_report["n_at_budget"] if budget_report is not None else n_for_null
+    if n_check_tie * k < n_min_tie:
+        warnings.append(
+            f"n*k={n_check_tie * k} < {n_min_tie} (at margin {margin:g}): a perfectly unchanged run cannot read Safe"
+        )
     null_false_better = _eval_gate_at_grid(
         [n_for_null], k=k, B=B, margin=margin, seed=seed + 606, cal_counts=cal_norm, pool_mixture=pool_mixture, q_fn=None, mode="better"
     )[n_for_null]
@@ -812,7 +823,12 @@ def plan_safe(
     nk_stage1 = math.ceil((z_sum ** 2) * e_2p1mp / (margin ** 2))
     n_stage1 = max(2, math.ceil(nk_stage1 / k))
 
+    n_min_tie = min_boundary_tie_attempts(margin, alpha=alpha)
     if eval_at_n is not None:
+        if eval_at_n * k < n_min_tie:
+            warnings.append(
+                f"n*k={eval_at_n * k} < {n_min_tie} (at margin {margin:g}): a perfectly unchanged run cannot read Safe"
+            )
         p_safe = _eval_gate_at_grid(
             [eval_at_n], k=k, B=B, margin=margin, seed=seed + 707, cal_counts=cal_norm, pool_mixture=pool_mixture, q_fn=None, mode="safe"
         )[eval_at_n]
@@ -856,6 +872,10 @@ def plan_safe(
     ci_low, ci_high = _bootstrap_n_ci(curve, B=B, target_power=power, seed=seed + 909) if reached else (None, None)
     if n_stage2 is not None and n_stage2 <= 10:
         warnings.append(f"small n={n_stage2}: t-quantile inflates required attempts per arm vs large-n formula")
+    if n_stage2 is not None and n_stage2 * k < n_min_tie:
+        warnings.append(
+            f"n*k={n_stage2 * k} < {n_min_tie} (at margin {margin:g}): a perfectly unchanged run cannot read Safe"
+        )
     return {
         "job": "safe",
         "reached": reached,
