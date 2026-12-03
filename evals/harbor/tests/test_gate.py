@@ -903,3 +903,81 @@ def test_e1_extended_profile_metadata_keys_leave_verdicts_identical(tmp_path):
         d=d, seed=7, margin=prof_meta["margin"], informativeness=info,
     )
     assert card_bare == card_meta
+
+
+def test_e1_q4_mutant_killers_i1_i2_p1_q3_and_profile_key_validation(tmp_path):
+    """Kill M17 surviving mutants I1/I2 (30% caveat boundary), P1 (pick() informativeness),
+    Q3 (exact conditional Worse at alpha/2=0.025), and E1a/b/c (new profile-key validation)."""
+    # I1/I2: strictly > 0.30 saturated triggers MDE caveat (3/10 -> no caveat; 4/10 -> caveat).
+    for sat_n, expect_caveat in ((3, False), (4, True)):
+        cand = {f"t{i}": (5 if i < sat_n else 3, 5) for i in range(10)}
+        base = {f"t{i}": (5 if i < sat_n else 2, 5) for i in range(10)}
+        card = gate.ladder(
+            gaps=[], has_baseline=True, hack_trials=0, stable_broken=[],
+            d=gate.differences(cand, base), seed=1, margin=0.10,
+            informativeness=gate.suite_informativeness(cand, base),
+        )
+        has_caveat = any("MDE caveat:" in r for r in card["reasons"])
+        assert has_caveat is expect_caveat, (sat_n, card["reasons"])
+
+    # Q3: exact conditional hypergeometric Worse threshold is ALPHA / 2 (0.025), NOT ALPHA (0.05).
+    # 2 tasks 5/5 -> 3/5: nonzero=2 (<5 so signflip skipped), delta=-0.40 <= -0.10, exact_p=(56/252)^2=0.0494 in (0.025, 0.05) -> NOT Worse.
+    c2 = {"t1": (3, 5), "t2": (3, 5)}
+    b2 = {"t1": (5, 5), "t2": (5, 5)}
+    info2 = gate.suite_informativeness(c2, b2)
+    assert 0.025 < info2["exact_worse_p"] < 0.05
+    card2 = gate.ladder(
+        gaps=[], has_baseline=True, hack_trials=0, stable_broken=[],
+        d=gate.differences(c2, b2), seed=1, margin=0.10, informativeness=info2,
+    )
+    assert card2["rung"] == "inconclusive"
+
+    # 3 tasks 5/5 -> 3/5: nonzero=3 (<5), exact_p=(56/252)^3=0.0110 < 0.025 -> Worse.
+    c3 = {"t1": (3, 5), "t2": (3, 5), "t3": (3, 5)}
+    b3 = {"t1": (5, 5), "t2": (5, 5), "t3": (5, 5)}
+    info3 = gate.suite_informativeness(c3, b3)
+    assert info3["exact_worse_p"] < 0.025
+    card3 = gate.ladder(
+        gaps=[], has_baseline=True, hack_trials=0, stable_broken=[],
+        d=gate.differences(c3, b3), seed=1, margin=0.10, informativeness=info3,
+    )
+    assert card3["rung"] == "worse"
+
+    # P1: gate.pick() MUST pass informativeness to ladder() so a cheaper arm tied 5/5 on 20 tasks (N_eff=100, AM-GM -3.6% >= -10%)
+    # is recognized as Safe and picked instead of falling into not_safe (Inconclusive).
+    tasks_20 = {f"t{i}": {"candidate": [5, 5]} for i in range(20)}
+
+    def _arm(run_id: str, cost: float, *, current: bool = False) -> dict:
+        return {
+            "run_id": run_id,
+            "current": current,
+            "anchors": [],
+            "harbor_version": "0.26.0",
+            "slot": {"suite_digest": "same-digest"},
+            "metrics": {"gate/hack_trials": 0},
+            "card": {"card.verdict": "safe"},
+            "summary": {"pass": 100, "fail": 0, "fallback": 0, "cost": cost, "cost_per_pass": cost / 100, "cost_priced": 100},
+            "tasks": tasks_20,
+        }
+
+    picked = gate.pick([_arm("job-best", 20.0, current=True), _arm("job-cheap", 10.0)], margin=0.10, seed=1)
+    assert picked["arm"] == "job-cheap" and picked["not_safe"] == []
+
+    # E1a/b/c: load_profile rejects bad target_gain, power, pre_registration_digest, suite_role, and sample_manifest.
+    bad_profiles = [
+        ("target_gain: 0\n", "target_gain"),
+        ("target_gain: 1.0\n", "target_gain"),
+        ("target_gain: true\n", "target_gain"),
+        ("power: 0\n", "power"),
+        ("power: 1.0\n", "power"),
+        ("power: false\n", "power"),
+        ('pre_registration_digest: "not-hex"\n', "pre_registration_digest"),
+        (f'pre_registration_digest: "{"A" * 64}"\n', "pre_registration_digest"),
+        ('suite_role: "bogus"\n', "suite_role"),
+        ("sample_manifest: [1, 2]\n", "sample_manifest"),
+    ]
+    for idx, (body, match) in enumerate(bad_profiles):
+        p = tmp_path / f"bad-{idx}.profile.yaml"
+        p.write_text(body, encoding="utf-8")
+        with pytest.raises(ValueError, match=match):
+            gate.load_profile(p)
