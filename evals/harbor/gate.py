@@ -298,14 +298,14 @@ def _amgm_zero_var_bounds(info: dict | None) -> tuple[float, str] | None:
             q_lo = 1.0 + theta_lo
             return (
                 theta_lo,
-                f"all {n_eff} equal-weight candidate attempts passed, so its average pass rate is at least {q_lo:.0%} "
+                f"all {n_eff} equal-weight attempts passed, so the candidate's average pass rate is at least {q_lo:.0%} "
                 f"(97.5% one-sided AM-GM lower bound {theta_lo:+.1%})",
             )
         if info.get("all_cand_fail") and info.get("all_base_fail"):
             p_hi = -theta_lo
             return (
                 theta_lo,
-                f"all {n_eff} equal-weight baseline attempts failed, so its average pass rate is at most {p_hi:.0%} "
+                f"all {n_eff} equal-weight attempts failed, so the baseline's average pass rate is at most {p_hi:.0%} "
                 f"(97.5% one-sided AM-GM lower bound {theta_lo:+.1%})",
             )
         return (
@@ -925,6 +925,20 @@ def decide_tokens(context: dict, initial: float | None, stats: dict, max_context
     if stats and stats["ci_low"] > 0:
         return [], [f"{f}, with pass@1 up" for f in found]
     return found, []
+
+
+def format_costs_more_card(costs_more: list[str], context: dict, max_context: float, has_baseline: bool = True) -> str:
+    """Card text for card.costs_more: states the point estimate and 95% CI when a rise past max_context isn't confirmed,
+    never claiming 'no rise' when tokens may have risen."""
+    if costs_more:
+        return "; ".join(costs_more)
+    if context and all(k in context for k in ("ratio", "ci_low", "ci_high")):
+        return (
+            f"Input tokens per trial: {context['ratio'] - 1:+.1%} "
+            f"(95% CI [{context['ci_low'] - 1:+.1%}, {context['ci_high'] - 1:+.1%}]); "
+            f"a rise past +{max_context:.0%} isn't confirmed."
+        )
+    return "Input tokens per trial: not compared (no baseline)." if not has_baseline else "Input tokens per trial: not compared."
 
 
 # What a named baseline (--baseline-run-ids) must share with the run it judges: M16's "must match" fields as far as harbor_trials records them
@@ -1848,7 +1862,7 @@ def judge(a, spark, mlflow, F) -> dict:
         or (f"{'not reached: ' + card['rung'] + ' came first' if card['rung'] in ABOVE_WORSE else 'not shown'} (sign-flip p = "
             f"{card['signflip_p']:.3g}; {worse_span})"
             if stats and card["signflip_p"] is not None else "not judged"),
-        "card.costs_more": "; ".join(costs_more) or "no rise in input tokens per trial",
+        "card.costs_more": format_costs_more_card(costs_more, context, max_context, has_baseline=bool(baseline_ids)),
         "card.process": process_line,
         "card.tested": f"{valid} of {planned} planned trials valid" if planned else f"{valid} valid trials",
         "card.margin": f"{margin}" if margin is not None else "none",

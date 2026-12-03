@@ -220,7 +220,7 @@ def test_ladder_zero_variance_amgm_and_inconclusive_guards():
     same40 = {f"t{i}": (5, 5) for i in range(40)}
     c_tie40 = card(same40, BASE40, unjustified_margin=True)
     assert c_tie40["rung"] == "safe" and not c_tie40["better"] and gate.legacy_verdict(c_tie40) == "no_detectable_change"
-    assert any("all 200 equal-weight candidate attempts passed" in r and "97.5% one-sided" in r for r in c_tie40["reasons"])
+    assert any("all 200 equal-weight attempts passed" in r and "97.5% one-sided" in r for r in c_tie40["reasons"])
     assert not any("MDE 0.0%" in r for r in c_tie40["reasons"])
     assert any("informative tasks: 0 of 40" in r for r in c_tie40["reasons"])
     assert any("MDE caveat: 40 of 40 tasks sat at 0/k or k/k on both arms" in r for r in c_tie40["reasons"])
@@ -249,7 +249,7 @@ def test_ladder_zero_variance_amgm_and_inconclusive_guards():
     floor8 = {f"t{i}": (0, 5) for i in range(8)}
     c_floor8 = card(floor8, floor8)
     assert c_floor8["rung"] == "safe" and not c_floor8["better"]
-    assert any("all 40 equal-weight baseline attempts failed" in r and "97.5% one-sided" in r for r in c_floor8["reasons"])
+    assert any("all 40 equal-weight attempts failed" in r and "97.5% one-sided" in r for r in c_floor8["reasons"])
 
     # 3. Q1: All 8 tasks jump 0/5 -> 5/5 (N_eff=40, Bonferroni alpha/4=0.0125 per arm) -> Safe + Better, theta_lo = +0.7925.
     full8 = {f"t{i}": (5, 5) for i in range(8)}
@@ -1051,7 +1051,35 @@ def test_q4_mixed_boundary_ties_ruling_all_7_pins():
         if abs(n_eff - math.log(gate.ALPHA / 2) / math.log(1.0 - margin)) > 1e-3:
             assert (card["rung"] == "safe") is (n_eff >= n_min)
 
-    # (7) Coverage: 1 ceiling (p=q=1) + 15 floor (q=0, p=0.0481) -> P(all tied) = (1 - p)^75 = 0.0249 <= 0.025.
-    p_adv = 0.0481
-    p_all_tied = (1.0 - p_adv) ** (15 * 5)
-    assert abs(p_all_tied - 0.0249) < 0.0002 and p_all_tied <= 0.025
+    # (4b) T4 mutant killer (unequal k between arms): cand 8x(5/5) vs base 8x(3/3) -> N = 24 (NOT 40), theta_lo = -0.1425, Inconclusive.
+    cand_8x5 = {f"t{i}": (5, 5) for i in range(8)}
+    base_8x3 = {f"t{i}": (3, 3) for i in range(8)}
+    card_t4, amgm_t4 = _run_tie(cand_8x5, base_8x3, margin=0.10)
+    assert card_t4["rung"] == "inconclusive" and amgm_t4 is not None
+    assert abs(amgm_t4[0] - (-0.1425)) < 1e-3
+    assert "all 24 equal-weight attempts passed" in amgm_t4[1] and "candidate attempts" not in amgm_t4[1]
+
+    # (7) Coverage tied directly to the gate's own theta_lo on 1 ceiling + 15 floor (c2): p* = -16 * theta_lo / 15 -> (1 - p*)^75 <= 0.025.
+    p_star = -16.0 * amgm2[0] / 15.0
+    p_all_tied = (1.0 - p_star) ** (15 * 5)
+    assert abs(p_star - 0.0481) < 0.0005 and p_all_tied <= 0.025
+
+
+def test_costs_more_card_states_point_estimate_and_ci_instead_of_no_rise():
+    """Token card never claims 'no rise in input tokens per trial' when tokens rose +17% with CI low below +10%."""
+    ctx = {"ratio": 1.17, "ci_low": 1.02, "ci_high": 1.34}
+    regs, notes = gate.decide_tokens(ctx, initial=None, stats={}, max_context=0.10, max_initial=0.02)
+    assert regs == [] and notes == []
+    line = gate.format_costs_more_card([], ctx, max_context=0.10, has_baseline=True)
+    assert line == "Input tokens per trial: +17.0% (95% CI [+2.0%, +34.0%]); a rise past +10% isn't confirmed."
+    assert "no rise in input tokens per trial" not in line.lower()
+
+    # No baseline / skipped cases remain honest and never claim "no rise".
+    assert gate.format_costs_more_card([], {}, 0.10, has_baseline=False) == "Input tokens per trial: not compared (no baseline)."
+    assert gate.format_costs_more_card(["costs more: input tokens per trial up 18%"], ctx, 0.10) == "costs more: input tokens per trial up 18%"
+
+    # Pin that the misleading old phrase is completely gone from gate.py.
+    from pathlib import Path
+
+    gate_src = Path(gate.__file__).read_text(encoding="utf-8")
+    assert "no rise in input tokens per trial" not in gate_src
