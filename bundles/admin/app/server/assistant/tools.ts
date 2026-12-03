@@ -2487,6 +2487,15 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
           max_context_increase: z.number().nonnegative().optional(),
           max_initial_context_increase: z.number().nonnegative().optional(),
           margin: z.number().min(0.001).lt(1).optional(),
+          margin_rationale: z.string().min(1).max(300).optional(),
+          target_gain: z.number().gt(0).lt(1).optional(),
+          power: z.number().gt(0).lt(1).optional(),
+          pre_registration_digest: z
+            .string()
+            .regex(/^[0-9a-f]{64}$/)
+            .optional(),
+          suite_role: z.enum(['value', 'guard', 'diagnostic', 'targeted']).optional(),
+          sample_manifest: z.record(z.string(), z.unknown()).optional(),
           kind: z.enum(['capability', 'regression']).optional(),
         })
         .optional(),

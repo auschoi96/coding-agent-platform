@@ -4259,17 +4259,27 @@ const EVAL_SUITE_KEYS = new Set(['tasks', 'datasets', 'environment']);
 const EVAL_TASK_KEYS = new Set(['path', 'name']);
 const EVAL_DATASET_KEYS = new Set(['name', 'version', 'task_names']);
 const EVAL_ENVIRONMENT_KEYS = new Set(['force_build']);
-const EVAL_PROFILE_KEYS = new Set([
+export const EVAL_PROFILE_KEYS = new Set([
   'work_types',
   'anchors',
   'canaries',
   'max_context_increase',
   'max_initial_context_increase',
   'margin',
+  'margin_rationale',
+  'target_gain',
+  'power',
+  'pre_registration_digest',
+  'suite_role',
+  'sample_manifest',
   'kind',
 ]);
+export const EVAL_SUITE_ROLES = new Set(['value', 'guard', 'diagnostic', 'targeted'] as const);
 const EVAL_WORK_TYPE_KEYS = new Set(['weight', 'tasks']);
 const EVAL_PROFILE_KINDS = new Set(['capability', 'regression']);
+const PROFILE_SHA256_RE = /^[0-9a-f]{64}$/;
+
+export type EvalSuiteRole = 'value' | 'guard' | 'diagnostic' | 'targeted';
 
 export interface EditEvalSuiteTask {
   path?: string;
@@ -4295,6 +4305,12 @@ export interface EditEvalProfileSpec {
   max_context_increase?: number;
   max_initial_context_increase?: number;
   margin?: number;
+  margin_rationale?: string;
+  target_gain?: number;
+  power?: number;
+  pre_registration_digest?: string;
+  suite_role?: EvalSuiteRole;
+  sample_manifest?: Record<string, unknown>;
   kind?: 'capability' | 'regression';
 }
 
@@ -4302,6 +4318,40 @@ export interface EditEvalSuitePayload {
   suite_name: string;
   suite: EditEvalSuiteSpec | null;
   profile: EditEvalProfileSpec | null;
+}
+
+function assertPlainManifestTree(value: unknown, label: string, depth = 0): void {
+  if (depth > 8) {
+    throw new InputEditError(`${label} exceeds maximum nesting depth (8)`);
+  }
+  if (typeof value === 'string') {
+    assertNoForbiddenUnicode(value, label);
+    return;
+  }
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) {
+      throw new InputEditError(`${label} must be a finite number`);
+    }
+    return;
+  }
+  if (typeof value === 'boolean' || value === null) return;
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      assertPlainManifestTree(value[i], `${label}[${i}]`, depth + 1);
+    }
+    return;
+  }
+  if (isPlainObject(value)) {
+    for (const [k, v] of Object.entries(value)) {
+      assertNoForbiddenUnicode(k, `${label}.${k}`);
+      if (YAML_UNSAFE_KEY_RE.test(k)) {
+        throw new InputEditError(`${label} key ${JSON.stringify(k)} is a reserved YAML keyword`);
+      }
+      assertPlainManifestTree(v, `${label}.${k}`, depth + 1);
+    }
+    return;
+  }
+  throw new InputEditError(`${label} contains an unsupported value type`);
 }
 
 function assertSafeText(value: unknown, label: string, maxLen = 256): string {
@@ -4515,6 +4565,9 @@ export function parseEditEvalSuiteJson(editsJson: string): { payload: EditEvalSu
         cleanProfile[listKey] = items.map((p, j) => assertSafeText(p, `profile.${listKey}[${j}]`));
       }
     }
+    if (cleanProfile.anchors === undefined) {
+      cleanProfile.anchors = [];
+    }
 
     for (const numKey of ['max_context_increase', 'max_initial_context_increase'] as const) {
       const val = profileRaw[numKey];
@@ -4529,6 +4582,50 @@ export function parseEditEvalSuiteJson(editsJson: string): { payload: EditEvalSu
         throw new InputEditError('profile.margin must be between 0.001 (inclusive) and 1 (exclusive)');
       }
       cleanProfile.margin = m;
+    }
+
+    if (profileRaw.margin_rationale !== undefined && profileRaw.margin_rationale !== null) {
+      const mr = assertSafeText(profileRaw.margin_rationale, 'profile.margin_rationale', 300).trim();
+      if (!mr) {
+        throw new InputEditError('profile.margin_rationale must be a non-empty string (<= 300 chars)');
+      }
+      cleanProfile.margin_rationale = mr;
+    }
+
+    for (const unitKey of ['target_gain', 'power'] as const) {
+      const val = profileRaw[unitKey];
+      if (val !== undefined && val !== null) {
+        const v = assertFiniteNum(val, `profile.${unitKey}`, true);
+        if (!(v > 0 && v < 1)) {
+          throw new InputEditError(`profile.${unitKey} must be between 0 (exclusive) and 1 (exclusive)`);
+        }
+        cleanProfile[unitKey] = v;
+      }
+    }
+
+    if (profileRaw.pre_registration_digest !== undefined && profileRaw.pre_registration_digest !== null) {
+      const prd = profileRaw.pre_registration_digest;
+      if (typeof prd !== 'string' || !PROFILE_SHA256_RE.test(prd)) {
+        throw new InputEditError('profile.pre_registration_digest must be a 64-character lowercase hex SHA-256');
+      }
+      cleanProfile.pre_registration_digest = prd;
+    }
+
+    if (profileRaw.suite_role !== undefined && profileRaw.suite_role !== null) {
+      const sr = profileRaw.suite_role;
+      if (typeof sr !== 'string' || !EVAL_SUITE_ROLES.has(sr as EvalSuiteRole)) {
+        throw new InputEditError('profile.suite_role must be value, guard, diagnostic, or targeted');
+      }
+      cleanProfile.suite_role = sr as EvalSuiteRole;
+    }
+
+    if (profileRaw.sample_manifest !== undefined && profileRaw.sample_manifest !== null) {
+      const sm = profileRaw.sample_manifest;
+      if (!isPlainObject(sm)) {
+        throw new InputEditError('profile.sample_manifest must be a mapping');
+      }
+      assertPlainManifestTree(sm, 'profile.sample_manifest');
+      cleanProfile.sample_manifest = sm;
     }
 
     if ('kind' in profileRaw && profileRaw.kind !== undefined) {

@@ -2687,6 +2687,63 @@ describe('I-6 read_eval_prices & propose_draft_edit_prices + I-7 list_eval_suite
     );
     expect(schema.safeParse({ changeId: 'chg-m-ok', suiteName: 's1', profile: { margin: 0.05 } }).success).toBe(true);
   });
+
+  it('E1: propose_draft_edit_eval_suite accepts all 6 Release Q profile keys in Zod schema and end-to-end tool call', async () => {
+    const { deps } = makeDeps();
+    const tools = createAssistantTools(deps);
+    const suiteTool = tools.find((t) => t.name === 'propose_draft_edit_eval_suite')!;
+    const schema = z.object(suiteTool.inputSchema as z.ZodRawShape);
+    const digest = 'b'.repeat(64);
+
+    const validProfile = {
+      anchors: [] as string[],
+      margin: 0.08,
+      margin_rationale: 'Planner margin for n=16 value suite',
+      target_gain: 0.12,
+      power: 0.8,
+      pre_registration_digest: digest,
+      suite_role: 'value' as const,
+      sample_manifest: {
+        seed: 7,
+        draw_count: 1,
+        selection_rule: 'uniform_without_replacement_by_rank',
+        adopted: 16,
+      },
+    };
+    expect(schema.safeParse({ changeId: 'chg-e1-1', suiteName: 'value-suite', profile: validProfile }).success).toBe(
+      true
+    );
+    expect(
+      schema.safeParse({
+        changeId: 'chg-e1-bad-role',
+        suiteName: 'value-suite',
+        profile: { suite_role: 'invalid' },
+      }).success
+    ).toBe(false);
+    expect(
+      schema.safeParse({
+        changeId: 'chg-e1-bad-sha',
+        suiteName: 'value-suite',
+        profile: { pre_registration_digest: 'not-a-sha' },
+      }).success
+    ).toBe(false);
+
+    const res = await callTool(tools, 'propose_draft_edit_eval_suite', {
+      changeId: 'chg-e1-1',
+      suiteName: 'value-suite',
+      profile: validProfile,
+    });
+    expect(res.isError).toBeUndefined();
+    const prop = unwrapUntrusted(res, 'propose_draft_edit_eval_suite').proposal as PendingDraftProposal;
+    expect(prop.action).toBe('edit_eval_suite');
+    const profileDiff = (prop.diffLines ?? []).find((d) => d.file.endsWith('value-suite.profile.yaml'));
+    expect(profileDiff?.newValue).toContain('margin_rationale:');
+    expect(profileDiff?.newValue).toContain('target_gain: 0.12');
+    expect(profileDiff?.newValue).toContain('power: 0.8');
+    expect(profileDiff?.newValue).toContain(`pre_registration_digest: "${digest}"`);
+    expect(profileDiff?.newValue).toContain('suite_role: "value"');
+    expect(profileDiff?.newValue).toContain('sample_manifest:');
+  });
 });
 
 describe('Family C Skills Overlay Assistant Tools (read_staged_skill, propose_draft_skill_version, propose_draft_set_skills)', () => {
