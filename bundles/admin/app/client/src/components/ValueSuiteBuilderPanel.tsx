@@ -10,6 +10,7 @@ import type { BundleRow } from '@/lib/types';
 import {
   buildAdoptCommandHint,
   buildDrawRunNowCommand,
+  buildExportRunNowCommand,
   extractAdoptedValueSuites,
   PLAN_SUITE_CLI_COMMAND,
   resolveValueSuiteBuilderLinks,
@@ -73,17 +74,19 @@ export function ValueSuiteBuilderPanel() {
 
   const latestDrawQuery = useSwrAnalyticsQuery('value_sample_draws_latest', params, { autoStart: hasDrawsTable });
   const reviewStatusQuery = useSwrAnalyticsQuery('value_sample_review_status', params, {
-    autoStart: hasSessionReview,
+    autoStart: hasSessionReview && hasDrawsTable,
   });
   const valueSuitesQuery = useSwrAnalyticsQuery('value_work_types', params, { autoStart: hasGateResults });
 
   const links = resolveValueSuiteBuilderLinks(kit, bundles.data);
   const drawCommand = buildDrawRunNowCommand(links.sessionReviewJobId);
+  const exportCommand = buildExportRunNowCommand(links.sessionReviewJobId);
   const adoptCommand = buildAdoptCommandHint(links.draftChangeJobId);
 
   const latestDraw = hasDrawsTable ? (latestDrawQuery.data?.[0] ?? null) : null;
   const drawCount = latestDraw ? Number(latestDraw.draw_count ?? 0) : 0;
-  const reviewStatus = hasSessionReview && !reviewStatusQuery.error ? (reviewStatusQuery.data?.[0] ?? null) : null;
+  const reviewStatus =
+    hasSessionReview && hasDrawsTable && !reviewStatusQuery.error ? (reviewStatusQuery.data?.[0] ?? null) : null;
   const adoptedValueSuites = useMemo(
     () => (hasGateResults ? extractAdoptedValueSuites(valueSuitesQuery.data) : []),
     [hasGateResults, valueSuitesQuery.data]
@@ -224,23 +227,23 @@ export function ValueSuiteBuilderPanel() {
             >
               {reviewStatus ? (
                 <>
-                  <span className="font-medium text-foreground">Review queue status (queued sessions only):</span>
+                  <span className="font-medium text-foreground">Review queue status:</span>
                   <span>{count(reviewStatus.labelled)} labelled</span>
                   <span aria-hidden="true">·</span>
                   <span>{count(reviewStatus.unlabelled)} unlabelled</span>
                   <span aria-hidden="true">·</span>
                   <span>
                     {count(reviewStatus.offline_testable_yes)} offline-testable (of {count(reviewStatus.total_drawn)}{' '}
-                    queued)
+                    drawn)
                   </span>
                 </>
               ) : (
                 <>
                   <span className="font-medium text-foreground">Review queue status:</span>
                   <span>
-                    {!hasSessionReview || reviewStatusQuery.error
+                    {!hasSessionReview || !hasDrawsTable || reviewStatusQuery.error
                       ? 'not readable by you'
-                      : 'no queued sessions recorded yet (queued sessions only)'}
+                      : 'no drawn sessions recorded yet'}
                   </span>
                 </>
               )}
@@ -252,25 +255,36 @@ export function ValueSuiteBuilderPanel() {
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="font-semibold text-foreground">4. Export + generate + prove + scan</div>
               <Badge variant="outline" className="text-[10.5px]">
-                Admin · value_export + cap-benchmark-generate
+                Admin · cap-session-review (mode=value_export) + cap-benchmark-generate
               </Badge>
             </div>
             <div
-              data-testid="e7-step-4a-placeholder"
-              className="rounded-md border border-border/60 bg-background/80 px-2.5 py-2 space-y-1"
+              data-testid="e7-step-4a-export"
+              className="rounded-md border border-border/60 bg-background/80 px-2.5 py-2 space-y-2"
             >
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="font-medium text-foreground">4a. Export ranked manifest (value_export)</span>
-                <Badge variant="secondary" className="text-[10px]">
-                  Coming in this release
-                </Badge>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-medium text-foreground">
+                  4a. Export ranked manifest (cap-session-review, mode=value_export)
+                </span>
+                <Button asChild size="sm" variant="outline" className="h-7 text-xs">
+                  <ExternalLink href={links.sessionReviewJobUrl}>
+                    Open cap-session-review Job
+                    <ExternalLinkIcon className="size-3 ml-1 inline" aria-hidden="true" />
+                  </ExternalLink>
+                </Button>
               </div>
               <p className="text-[11px] text-muted-foreground">
-                The <code className="font-mono text-foreground">value_export</code> Job mode is coming in this release
-                and will export <code className="font-mono">yes</code>-labelled sessions strictly in seeded{' '}
-                <code className="font-mono">sample_rank</code> order with the 10-exit{' '}
-                <code className="font-mono">sample_manifest</code>.
+                Run <code className="font-mono text-foreground">cap-session-review</code> with{' '}
+                <code className="font-mono text-foreground">mode=value_export</code> once every drawn session is
+                labelled (refuses while unlabelled drawn sessions remain) to write{' '}
+                <code className="font-mono">benchmark_sessions/value_exports/&lt;name&gt;/ranked_manifest.json</code> in
+                strict seeded <code className="font-mono">sample_rank</code> order.
               </p>
+              <CopyableCommand
+                label="Copyable run-now JSON (cap-session-review, mode=value_export)"
+                command={exportCommand}
+                testId="e7-step-4a-command"
+              />
             </div>
             <div
               data-testid="e7-step-4b-generate"

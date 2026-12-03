@@ -403,7 +403,7 @@ function parseTerraformSchemas(): Map<string, Set<string>> {
     }
   }
 
-  // Release Q E7 (02dc4d59:infra/terraform/workspace/eval_results.tf:832-907) adds cap_evals.value_sample_draws
+  // Release Q E7 (d78d6d8a:infra/terraform/workspace/eval_results.tf:835-912) adds cap_evals.value_sample_draws
   // on the backend train; once this app branch rebases onto E7, the real Terraform schema above wins automatically.
   if (!schemas.has('cap_evals.value_sample_draws')) {
     schemas.set(
@@ -419,6 +419,8 @@ function parseTerraformSchemas(): Map<string, Set<string>> {
         'actor',
         'pre_registration_digest',
         'window_hours',
+        'eligible_population_digest',
+        'drawn_session_ids',
       ])
     );
   }
@@ -1314,6 +1316,8 @@ describe('page-sql-contract (Terraform schema twin)', () => {
           'actor',
           'pre_registration_digest',
           'window_hours',
+          'eligible_population_digest',
+          'drawn_session_ids',
         ])
       );
     }
@@ -1352,12 +1356,17 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     const reviewSql = stripSqlComments(
       fs.readFileSync(path.join(QUERIES_DIR, 'value_sample_review_status.obo.sql'), 'utf8')
     );
+    expect(reviewSql).toMatch(/cap_evals\.value_sample_draws/i);
+    expect(reviewSql).toMatch(/drawn_session_ids/i);
     expect(reviewSql).toMatch(/cap_evals\.session_review/i);
-    expect(reviewSql).toContain("'value_sample'");
+    // A4 proper (21:35Z): join ALL drawn_session_ids to session_review without filtering to 'value_sample'
+    // so reused existing labels are counted alongside newly queued sessions.
+    expect(reviewSql).not.toContain("'value_sample'");
     expect(reviewSql).toContain('$.offline_testable.value');
     expect(reviewSql).toMatch(
       /PARTITION\s+BY\s+get_json_object\s*\(\s*inputs\s*,\s*'\$\.session_id'\s*\)\s+ORDER\s+BY\s+last_update_time\s+DESC/i
     );
+    expect(reviewSql).toMatch(/\bAS\s+total_drawn\b/i);
     expect(reviewSql).toMatch(/\bAS\s+labelled\b/i);
     expect(reviewSql).toMatch(/\bAS\s+unlabelled\b/i);
   });

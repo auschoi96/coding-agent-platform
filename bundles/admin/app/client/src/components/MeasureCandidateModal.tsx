@@ -25,6 +25,7 @@ import { ActionConfirmCard } from '@/components/ActionConfirmCard';
 import { EvalLaunchOffPointer } from '@/components/EvalLaunchOffPointer';
 import { ExternalLink, Failed, Loading } from '@/components/ui';
 import { AppActionError, prepareAppAction } from '@/lib/actions';
+import { buildE6BannerState } from '@/lib/e6-banner';
 import {
   buildCandidateArmSpec,
   buildMeasureCliCommand,
@@ -390,6 +391,24 @@ export function MeasureCandidateModal({
     'diagnostic',
     new Set([groupValueSuite, groupGuardSuite].filter(Boolean))
   );
+
+  const bannerSuiteInfo =
+    (groupValueSuite.trim() ? allSuites.find((s) => s.suitePath === groupValueSuite.trim()) : null) ??
+    (selectedGroupSuites[0] ? allSuites.find((s) => s.suitePath === selectedGroupSuites[0].suite) : null) ??
+    selectedSuiteInfo;
+  const bannerTaskCount = bannerSuiteInfo
+    ? bannerSuiteInfo.tasks.length > 0
+      ? bannerSuiteInfo.tasks.length
+      : shippedTaskCount(bannerSuiteInfo.suitePath)
+    : null;
+  const e6Banner = bannerSuiteInfo?.profile
+    ? buildE6BannerState({
+        profile: bannerSuiteInfo.profile,
+        taskCount: bannerTaskCount,
+        attempts,
+        claim: preRegisteredClaim,
+      })
+    : null;
 
   const handlePropose = async () => {
     if (!target || !armSpec) return;
@@ -780,7 +799,8 @@ export function MeasureCandidateModal({
                     </span>
                     <select
                       aria-label="Pre-registered claim"
-                      className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-[11px]"
+                      disabled={Boolean(e6Banner?.disableClaim)}
+                      className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-[11px] disabled:opacity-60"
                       value={preRegisteredClaim}
                       onChange={(e) => {
                         setPreRegisteredClaim(e.target.value === 'safe' ? 'safe' : 'better');
@@ -837,6 +857,66 @@ export function MeasureCandidateModal({
                 </>
               )}
             </div>
+
+            {e6Banner && bannerSuiteInfo && (
+              <div
+                data-testid="e6-prelaunch-banner"
+                className="rounded-md border border-border/70 bg-muted/20 p-3 space-y-2 text-[11px]"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-medium text-foreground">
+                    Pre-launch power &amp; pre-registration (<code>{bannerSuiteInfo.suitePath}</code>)
+                  </span>
+                  <Badge variant={e6Banner.disableClaim ? 'destructive' : 'outline'} className="font-mono text-[10px]">
+                    {e6Banner.disableClaim
+                      ? 'Claims disabled (missing margin)'
+                      : `Pre-registered claim: ${e6Banner.claimLabel}`}
+                  </Badge>
+                </div>
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-muted-foreground">
+                  <span>
+                    <strong className="text-foreground">Margin:</strong>{' '}
+                    {e6Banner.marginPoints !== null ? `${e6Banner.marginPoints} pts` : 'missing'}
+                    {e6Banner.marginRationale ? ` (${e6Banner.marginRationale})` : ''}
+                  </span>
+                  {e6Banner.targetGainPoints !== null && (
+                    <span>
+                      <strong className="text-foreground">Target gain:</strong> +{e6Banner.targetGainPoints} pts
+                    </span>
+                  )}
+                  {e6Banner.plannedPower !== null && (
+                    <span>
+                      <strong className="text-foreground">Planned power:</strong> about{' '}
+                      {e6Banner.plannedPower.toFixed(2)} ({Math.round(e6Banner.plannedPower * 100)}%)
+                    </span>
+                  )}
+                  {e6Banner.preRegistrationDigestPrefix && (
+                    <span>
+                      <strong className="text-foreground">Pre-reg digest:</strong>{' '}
+                      <code className="font-mono text-foreground">{e6Banner.preRegistrationDigestPrefix}</code>
+                    </span>
+                  )}
+                </div>
+                {e6Banner.warnings.length > 0 && (
+                  <ul className="space-y-1 pt-0.5" data-testid="e6-prelaunch-warnings">
+                    {e6Banner.warnings.map((w) => (
+                      <li
+                        key={w.id}
+                        data-testid={`e6-warning-${w.id}`}
+                        className={
+                          w.severity === 'error'
+                            ? 'flex items-start gap-1.5 text-destructive font-medium'
+                            : 'flex items-start gap-1.5 text-amber-700 dark:text-amber-400'
+                        }
+                      >
+                        <AlertTriangle className="size-3.5 shrink-0 mt-0.5" aria-hidden="true" />
+                        <span>{w.message}</span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
 
             <label className="block space-y-1">
               <span className="font-medium text-foreground">Current (baseline) model</span>

@@ -38,16 +38,21 @@ export interface AdoptedValueSuiteSummary {
 }
 
 export const PLAN_SUITE_CLI_COMMAND =
-  'PYTHONPATH=evals/harbor python3 -m cap_harbor.plan_suite --job decide --target-gain <g> --margin <m> --power 0.80';
+  'PYTHONPATH=evals/harbor python3 -m cap_harbor.plan_suite --job decide --target-gain 0.05 --margin 0.10 --power 0.80 --k 5';
 
 export function buildDrawRunNowCommand(sessionReviewJobId: string | null): string {
   const jobIdLiteral = sessionReviewJobId && /^\d+$/.test(sessionReviewJobId) ? sessionReviewJobId : '"<job_id>"';
   return `databricks jobs run-now --json '{"job_id": ${jobIdLiteral}, "job_parameters": {"mode": "value_sample", "value_sample_size": "<N>", "suite_name": "<name>", "value_seed": "<seed>", "pre_registration_digest": "<digest>", "hours": "168"}}'`;
 }
 
+export function buildExportRunNowCommand(sessionReviewJobId: string | null): string {
+  const jobIdLiteral = sessionReviewJobId && /^\d+$/.test(sessionReviewJobId) ? sessionReviewJobId : '"<job_id>"';
+  return `databricks jobs run-now --json '{"job_id": ${jobIdLiteral}, "job_parameters": {"mode": "value_export", "suite_name": "<name>", "target_n": "<n>"}}'`;
+}
+
 export function buildAdoptCommandHint(draftChangeJobId: string | null): string {
   const jobIdLiteral = draftChangeJobId && /^\d+$/.test(draftChangeJobId) ? draftChangeJobId : '"<job_id>"';
-  return `databricks jobs run-now --json '{"job_id": ${jobIdLiteral}, "job_parameters": {"action": "adopt", "primary_example_id": "<example_id>", "gen_id": "<gen_id>", "task_repo": "<task_repo>", "task_slug": "<slug>", "suite_name": "<name>", "work_type": "<work_type>", "margin": "<m>"}}'`;
+  return `databricks jobs run-now --json '{"job_id": ${jobIdLiteral}, "job_parameters": {"action": "adopt", "change_id": "<change_id>", "base_release": "<base_release>", "installed_digest": "<installed_digest>", "primary_example_id": "<example_id>", "gen_id": "<gen_id>", "task_repo": "<task_repo>", "task_slug": "<slug>", "suite_name": "<name>", "work_type": "<work_type>", "margin": "<m>", "note": "<note>"}}'`;
 }
 
 export function resolveValueSuiteBuilderLinks(

@@ -1313,4 +1313,118 @@ describe('E5 end-to-end: MeasureCandidateModal <-> real registerActionRoutes (/a
 
     mounted.unmount();
   });
+
+  it('E6 banner: renders pre-registered claim, margin + rationale, target_gain + power ("about"), 12-hex digest, Spec §4 warnings, and disables claim on missing margin', async () => {
+    await mountRealBrokerFetch({
+      suitesList: [
+        {
+          suitePath: 'suites/calibrated.yaml',
+          suiteName: 'calibrated',
+          group: 'shipped',
+          isActiveDefault: false,
+          isEditable: false,
+          tasks: [],
+          unprovenTasks: [],
+          profile: {
+            suite_role: 'value',
+            raw_suite_role: 'value',
+            margin: 0.1,
+            margin_rationale: '10pt business tolerance',
+            power: 0.62,
+            target_gain: 0.12,
+            pre_registration_digest: 'abcdef0123456789'.repeat(4),
+            anchors: [],
+            sample_manifest: { seed: null, draw_count: 2, selection_rule: null },
+            guard_catch_15pt: null,
+            false_approve_rate: 0.02,
+            false_block_rate: 0.05,
+            guard_false_alarm_rate: null,
+          },
+        },
+        {
+          suitePath: 'suites/no-margin.yaml',
+          suiteName: 'no-margin',
+          group: 'general',
+          isActiveDefault: false,
+          isEditable: false,
+          tasks: ['t1', 't2', 't3'],
+          unprovenTasks: [],
+          profile: {
+            suite_role: 'value',
+            raw_suite_role: 'value',
+            margin: null,
+            margin_rationale: null,
+            power: null,
+            target_gain: null,
+            pre_registration_digest: null,
+            anchors: [],
+            sample_manifest: null,
+            guard_catch_15pt: null,
+            false_approve_rate: null,
+            false_block_rate: null,
+            guard_false_alarm_rate: null,
+          },
+        },
+      ],
+    });
+
+    const mounted = mountReact(
+      <MemoryRouter>
+        <MeasureCandidateModal
+          open
+          onOpenChange={() => undefined}
+          target={pricedTarget}
+          defaultSuite="suites/calibrated.yaml"
+          allowEvalLaunch
+          workspaceUrl="https://workspace.example.invalid"
+          regressionJobId="799899133131954"
+          codexJobId="200"
+        />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    await act(async () => {
+      await flushMicrotasks();
+    });
+
+    // 1. Healthy margin suite with low power, small total attempts (10 * 1 = 10 < 36), missing manifest, redraw, k != 5
+    expect(dom.container.textContent).toContain('Pre-launch power & pre-registration (suites/calibrated.yaml)');
+    expect(dom.container.textContent).toContain('Pre-registered claim: Better');
+    expect(dom.container.textContent).toContain('10 pts (10pt business tolerance)');
+    expect(dom.container.textContent).toContain('+12 pts');
+    expect(dom.container.textContent).toContain('about 0.62 (62%)');
+    expect(dom.container.textContent).toContain('abcdef012345');
+    expect(dom.container.textContent).toContain(
+      'With 10 attempts, even an unchanged run cannot read Safe (needs ≥ 36).'
+    );
+    expect(dom.container.textContent).toContain(
+      'Under-powered: a Better here repeats with probability about 0.62 (62%).'
+    );
+    expect(dom.container.textContent).toContain('Labelled preview only — missing E7 random sample manifest');
+    expect(dom.container.textContent).toContain('Re-draw warning: sampled 2 times; report all draws.');
+    expect(dom.container.textContent).toContain('At a fixed budget, more tasks beat more attempts (recommended k=5).');
+
+    // 2. Selecting a suite missing margin in the group picker disables Better/Safe claim selector & shows error warning
+    const valueSelect = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('aria-label') === 'Measurement group value suite'
+    )[0];
+    await act(async () => {
+      changeInputValue(valueSelect, 'suites/no-margin.yaml');
+      await flushMicrotasks();
+    });
+
+    expect(dom.container.textContent).toContain('Claims disabled (missing margin)');
+    expect(dom.container.textContent).toContain(
+      'Missing margin in suite profile — Better/Safe claims are disabled (gate reads No breakage at best).'
+    );
+    const claimSelect = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('aria-label') === 'Pre-registered claim'
+    )[0];
+    expect(reactPropsOf(claimSelect)?.disabled).toBe(true);
+
+    mounted.unmount();
+  });
 });

@@ -66,6 +66,7 @@ import { SWR_ALLOWED_QUERY_KEYS } from '@/lib/swr-cache';
 import {
   buildAdoptCommandHint,
   buildDrawRunNowCommand,
+  buildExportRunNowCommand,
   extractAdoptedValueSuites,
   PLAN_SUITE_CLI_COMMAND,
   resolveValueSuiteBuilderLinks,
@@ -165,13 +166,13 @@ describe('ValueSuiteBuilderPanel (E7-app 6-step Build a value suite panel)', () 
     expect(SWR_ALLOWED_QUERY_KEYS.has('value_sample_draws_latest')).toBe(true);
     expect(SWR_ALLOWED_QUERY_KEYS.has('value_sample_review_status')).toBe(true);
 
-    // Step 1: Plan N (A1 exact CLI string + A3 seeded random sample wording)
+    // Step 1: Plan N (E7 runbook §4 exact CLI string + A3 seeded random sample wording)
     expect(html).toContain('1. Plan N');
     expect(PLAN_SUITE_CLI_COMMAND).toBe(
-      'PYTHONPATH=evals/harbor python3 -m cap_harbor.plan_suite --job decide --target-gain <g> --margin <m> --power 0.80'
+      'PYTHONPATH=evals/harbor python3 -m cap_harbor.plan_suite --job decide --target-gain 0.05 --margin 0.10 --power 0.80 --k 5'
     );
     expect(html).toContain(
-      'PYTHONPATH=evals/harbor python3 -m cap_harbor.plan_suite --job decide --target-gain &lt;g&gt; --margin &lt;m&gt; --power 0.80'
+      'PYTHONPATH=evals/harbor python3 -m cap_harbor.plan_suite --job decide --target-gain 0.05 --margin 0.10 --power 0.80 --k 5'
     );
     expect(html).toContain('seeded random sample');
     expect(html).toContain('then filtered to offline-testable sessions with a proved task');
@@ -189,33 +190,43 @@ describe('ValueSuiteBuilderPanel (E7-app 6-step Build a value suite panel)', () 
     expect(html).toContain('2 draws recorded for prod-value-q4');
     expect(html).toContain('data-testid="e7-step-2-redraw-warning"');
 
-    // Step 3: Label (MLflow queue link + 1-2 min/session + A4 "queued sessions only" label)
+    // Step 3: Label (MLflow queue link + 1-2 min/session + A4 proper drawn_session_ids count — no "queued sessions only" caveat)
     expect(html).toContain('3. Label');
     expect(html).toContain('href="https://example.databricks.com/ml/experiments/808"');
     expect(html).toContain('about 1–2 min per session');
-    expect(html).toContain('Review queue status (queued sessions only):');
+    expect(html).toContain('Review queue status:');
+    expect(html).not.toContain('queued sessions only');
     expect(html).toContain('18 labelled');
     expect(html).toContain('12 unlabelled');
-    expect(html).toContain('14 offline-testable (of 30 queued)');
+    expect(html).toContain('14 offline-testable (of 30 drawn)');
 
-    // Step 4: Export (4a coming-in-this-release placeholder) + Generate (4b Job link + /benchmarks)
+    // Step 4: Export (4a real cap-session-review mode=value_export command + Job link) + Generate (4b Job link + /benchmarks)
     expect(html).toContain('4. Export + generate + prove + scan');
-    expect(html).toContain('Coming in this release');
-    expect(html).toContain('value_export');
+    expect(html).not.toContain('Coming in this release');
+    expect(html).toContain('data-testid="e7-step-4a-export"');
+    expect(buildExportRunNowCommand('701')).toBe(
+      `databricks jobs run-now --json '{"job_id": 701, "job_parameters": {"mode": "value_export", "suite_name": "<name>", "target_n": "<n>"}}'`
+    );
+    expect(html).toContain('&quot;mode&quot;: &quot;value_export&quot;');
+    expect(html).toContain('&quot;target_n&quot;: &quot;&lt;n&gt;&quot;');
     expect(html).toContain('href="https://example.databricks.com/jobs/702"');
     expect(html).toContain('href="/benchmarks"');
 
-    // Step 5: Adopt (A2 exact adopt command with full required param set + /changes + /change-sets + adopted value suites)
+    // Step 5: Adopt (verified §4 adopt command with full param set + /changes + /change-sets + adopted value suites)
     expect(html).toContain('5. Adopt');
     expect(html).toContain('href="https://example.databricks.com/jobs/703"');
     expect(buildAdoptCommandHint('703')).toBe(
-      `databricks jobs run-now --json '{"job_id": 703, "job_parameters": {"action": "adopt", "primary_example_id": "<example_id>", "gen_id": "<gen_id>", "task_repo": "<task_repo>", "task_slug": "<slug>", "suite_name": "<name>", "work_type": "<work_type>", "margin": "<m>"}}'`
+      `databricks jobs run-now --json '{"job_id": 703, "job_parameters": {"action": "adopt", "change_id": "<change_id>", "base_release": "<base_release>", "installed_digest": "<installed_digest>", "primary_example_id": "<example_id>", "gen_id": "<gen_id>", "task_repo": "<task_repo>", "task_slug": "<slug>", "suite_name": "<name>", "work_type": "<work_type>", "margin": "<m>", "note": "<note>"}}'`
     );
     expect(html).toContain('&quot;action&quot;: &quot;adopt&quot;');
+    expect(html).toContain('&quot;change_id&quot;: &quot;&lt;change_id&gt;&quot;');
+    expect(html).toContain('&quot;base_release&quot;: &quot;&lt;base_release&gt;&quot;');
+    expect(html).toContain('&quot;installed_digest&quot;: &quot;&lt;installed_digest&gt;&quot;');
     expect(html).toContain('&quot;primary_example_id&quot;: &quot;&lt;example_id&gt;&quot;');
     expect(html).toContain('&quot;gen_id&quot;: &quot;&lt;gen_id&gt;&quot;');
     expect(html).toContain('&quot;task_repo&quot;: &quot;&lt;task_repo&gt;&quot;');
     expect(html).toContain('&quot;work_type&quot;: &quot;&lt;work_type&gt;&quot;');
+    expect(html).toContain('&quot;note&quot;: &quot;&lt;note&gt;&quot;');
     expect(html).not.toContain('adopt_benchmark');
     expect(html).toContain('href="/changes"');
     expect(html).toContain('href="/change-sets"');
@@ -266,10 +277,14 @@ describe('ValueSuiteBuilderPanel (E7-app 6-step Build a value suite panel)', () 
     // Fallback URLs and <job_id> placeholders when bundle IDs are absent
     expect(html).toContain('href="https://example.databricks.com/jobs"');
     expect(buildDrawRunNowCommand(null)).toContain('"<job_id>"');
+    expect(buildExportRunNowCommand(null)).toContain('"<job_id>"');
     expect(buildAdoptCommandHint(null)).toContain('"<job_id>"');
 
     // Also shows "not readable by you" when session_review query returns an OBO permission error
-    queryState.set('value_suite_builder_presence', ok([{ table_name: 'session_review' }]));
+    queryState.set(
+      'value_suite_builder_presence',
+      ok([{ table_name: 'value_sample_draws' }, { table_name: 'session_review' }])
+    );
     queryState.set('value_sample_review_status', {
       data: null,
       loading: false,
