@@ -147,17 +147,32 @@ def differences(cand: dict[str, tuple[int, int]], base: dict[str, tuple[int, int
 def signflip_p(d: list[float], seed: int) -> float:
     """One-sided p that the run is worse: the share of sign patterns of |d| whose sum is at most the observed one (an exact permutation
     test of paired differences; scipy.stats.permutation_test(..., permutation_type="samples", alternative="less") gives the same). Exact
-    up to 2^16 patterns of the nonzero differences, else SIGNFLIP_DRAWS seeded draws."""
+    up to 2^16 patterns of the nonzero differences (meet-in-the-middle, bit-identical to enumerating all 2^m masks), else SIGNFLIP_DRAWS
+    seeded draws."""
     mags = [abs(x) for x in d if x != 0]
     if not mags:
         return 1.0
     observed, eps = sum(x for x in d if x != 0), 1e-12
     if len(mags) <= SIGNFLIP_EXACT_MAX:
+        mid = len(mags) // 2
+        left_sums = [0.0]
+        for m in mags[:mid]:
+            left_sums = [s - m for s in left_sums] + [s + m for s in left_sums]
+        right_sums = [0.0]
+        for m in mags[mid:]:
+            right_sums = [s - m for s in right_sums] + [s + m for s in right_sums]
+        left_sums.sort()
+        right_sums.sort()
+        limit = observed + eps
         hits = 0
-        for mask in range(2 ** len(mags)):
-            if sum(-m if mask >> i & 1 else m for i, m in enumerate(mags)) <= observed + eps:
-                hits += 1
-        return hits / 2 ** len(mags)
+        j = len(right_sums) - 1
+        for a in left_sums:
+            while j >= 0 and a + right_sums[j] > limit:
+                j -= 1
+            if j < 0:
+                break
+            hits += j + 1
+        return hits / (1 << len(mags))
     rng = random.Random(seed)
     hits = sum(sum(m if rng.random() < 0.5 else -m for m in mags) <= observed + eps for _ in range(SIGNFLIP_DRAWS))
     return (hits + 1) / (SIGNFLIP_DRAWS + 1)
@@ -318,13 +333,21 @@ def _amgm_zero_var_bounds(info: dict | None) -> tuple[float, str] | None:
 
 def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_broken: list[str], d: dict[str, float], seed: int,
            margin: float | None, kind: str = "capability", canary_passed: list[str] = (), crashed: str | None = None,
-           informativeness: dict | None = None, unjustified_margin: bool = False) -> dict:
+           informativeness: dict | None = None, unjustified_margin: bool = False,
+           compute_p_when_nonnegative: bool = True) -> dict:
     """The run's card (docs/plan.md M16 §3.2): the first rung that matches, Better on Safe, the statistics and the reasons. Not tested,
     component and must_not checks and the crash rate come with later PRs; their rungs are here so the order is fixed."""
     vals = list(d.values())
     stats = interval(vals)
     nonzero = sum(1 for x in vals if x != 0)
-    p = signflip_p(vals, seed) if d else None
+    # By sign-flip symmetry around 0, when sum(vals) >= 0 the one-sided lower-tail p is >= 0.5 > ALPHA; callers simulating
+    # thousands of draws for Stage 2 power sizing can pass compute_p_when_nonnegative=False for identical rung & better verdicts.
+    if not d:
+        p = None
+    elif not compute_p_when_nonnegative and (nonzero < 5 or sum(vals) >= 0.0):
+        p = 1.0
+    else:
+        p = signflip_p(vals, seed)
     card = {"rung": None, "better": False, "stats": stats, "signflip_p": p, "nonzero": nonzero, "margin": margin,
             "informative": informativeness, "reasons": [], "broken": [], "broken_kinds": [], "tie": {}}
 

@@ -1,0 +1,983 @@
+"""Suite planner (Release Q, E6) implementing packets/harnessops-paper/planner-spec-v1.1.md.
+
+Turns an adopter's goal and random calibration sample into a suite design for DECIDE, GUARD, SAFE, and DIAGNOSE,
+and writes plain-YAML suite profile fields accepted by evals/harbor/gate.py:load_profile.
+
+Stage 2 simulations call the installed gate functions directly (gate.differences, gate.stable_failures,
+gate.suite_informativeness, gate.ladder) — never a re-implementation.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import random
+import sys
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+# Ensure evals/harbor is importable for `import gate` when invoked as a standalone script.
+_HARBOR_DIR = str(Path(__file__).resolve().parent.parent)
+if _HARBOR_DIR not in sys.path:
+    sys.path.insert(0, _HARBOR_DIR)
+
+# Per-task build cost benchmarks from engineering-appendix.md §7.
+BUILD_MINUTES_LOW = 19
+BUILD_MINUTES_HIGH = 26
+BUILD_OPUS_USD_PER_TASK = 2.81
+DEFAULT_PILOT_DRAWS = 200_000
+DEFAULT_STAGE2_B = 2000
+DEFAULT_GRID_POINTS = 6
+DEFAULT_BOOTSTRAPS = 1000
+NO_ANCHOR_STABLE_MIN = 15
+
+
+@dataclass(frozen=True)
+class PoolComponent:
+    """One uniform component of a pass-rate mixture: weight w on U(low, high)."""
+
+    weight: float
+    low: float
+    high: float
+
+
+@dataclass(frozen=True)
+class PoolMixture:
+    """Mixture of uniform pass-rate components (used in tests and labelled parametric previews)."""
+
+    components: tuple[PoolComponent, ...]
+
+    def __post_init__(self) -> None:
+        if not self.components:
+            raise ValueError("pool_mixture must have at least one component")
+        total = sum(c.weight for c in self.components)
+        if total <= 0 or not math.isfinite(total):
+            raise ValueError("pool_mixture weights must sum to a positive finite number")
+        for c in self.components:
+            if c.weight < 0 or not (0.0 <= c.low <= c.high <= 1.0):
+                raise ValueError(f"invalid pool_mixture component: {c!r}")
+
+    def sample(self, rng: random.Random) -> float:
+        total = sum(c.weight for c in self.components)
+        u = rng.random() * total
+        acc = 0.0
+        for c in self.components:
+            acc += c.weight
+            if u <= acc:
+                return c.low if c.low == c.high else rng.uniform(c.low, c.high)
+        last = self.components[-1]
+        return last.low if last.low == last.high else rng.uniform(last.low, last.high)
+
+    def ceiling_component(self) -> PoolComponent:
+        return max(self.components, key=lambda c: (c.high, c.low))
+
+
+# Named benchmark mixtures from planner-spec-v1.1.md §3.
+POOL_WL93 = PoolMixture((
+    PoolComponent(0.93, 0.95, 1.00),
+    PoolComponent(0.04, 0.00, 0.10),
+    PoolComponent(0.03, 0.20, 0.80),
+))
+POOL_ALLCEIL = PoolMixture((PoolComponent(1.00, 0.95, 1.00),))
+POOL_WL93_CEIL1 = PoolMixture((
+    PoolComponent(0.93, 1.00, 1.00),
+    PoolComponent(0.04, 0.00, 0.10),
+    PoolComponent(0.03, 0.20, 0.80),
+))
+POOL_M2 = PoolMixture((
+    PoolComponent(0.60, 0.95, 1.00),
+    PoolComponent(0.30, 0.00, 0.10),
+    PoolComponent(0.10, 0.20, 0.80),
+))
+POOL_MX = PoolMixture((
+    PoolComponent(0.65, 0.95, 1.00),
+    PoolComponent(0.12, 0.00, 0.10),
+    PoolComponent(0.23, 0.20, 0.80),
+))
+
+NAMED_POOLS: dict[str, PoolMixture] = {
+    "WL93": POOL_WL93,
+    "ALLCEIL": POOL_ALLCEIL,
+    "WL93_CEIL1": POOL_WL93_CEIL1,
+    "M2": POOL_M2,
+    "MX": POOL_MX,
+}
+
+
+def _norm_ppf(p: float) -> float:
+    """Inverse standard normal CDF (Acklam rational approximation, |err| < 1.15e-9)."""
+    if not (0.0 < p < 1.0):
+        raise ValueError(f"probability must be in (0, 1), got {p!r}")
+    a = (
+        -3.969683028665376e01, 2.209460984245205e02, -2.759285104469687e02,
+        1.383577518672690e02, -3.066479806614716e01, 2.506628277459239e00,
+    )
+    b = (
+        -5.447609879822406e01, 1.615858368580409e02, -1.556989798598866e02,
+        6.680131188771972e01, -1.328068155288572e01,
+    )
+    c = (
+        -7.784894002430293e-03, -3.223964580411365e-01, -2.400758277161838e00,
+        -2.549732539343734e00, 4.374664141464968e00, 2.938163982698783e00,
+    )
+    d = (7.784695709041462e-03, 3.224671290700398e-01, 2.445134137142996e00, 3.754408661907416e00)
+    p_low = 0.02425
+    p_high = 1.0 - p_low
+    if p < p_low:
+        q = math.sqrt(-2.0 * math.log(p))
+        return (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / (
+            (((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0
+        )
+    if p <= p_high:
+        q = p - 0.5
+        r = q * q
+        return (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q / (
+            ((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1.0
+        )
+    q = math.sqrt(-2.0 * math.log(1.0 - p))
+    return -(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / (
+        (((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0
+    )
+
+
+def _binom_draw(rng: random.Random, k: int, p: float) -> int:
+    if p <= 0.0:
+        return 0
+    if p >= 1.0:
+        return k
+    if k <= 25:
+        r = rng.random
+        return sum(1 for _ in range(k) if r() < p)
+    # Normal/direct fallback for larger k (B >= 2000 bootstrap counts).
+    if k * p >= 15.0 and k * (1.0 - p) >= 15.0:
+        x = round(rng.gauss(k * p, math.sqrt(k * p * (1.0 - p))))
+        return max(0, min(k, x))
+    r = rng.random
+    return sum(1 for _ in range(k) if r() < p)
+
+
+def _normalize_calibration_counts(
+    calibration_counts: Sequence[int | tuple[int, int]],
+    k_c: int = 5,
+) -> list[tuple[int, int]]:
+    out: list[tuple[int, int]] = []
+    for item in calibration_counts:
+        if isinstance(item, tuple):
+            x, n = int(item[0]), int(item[1])
+        else:
+            x, n = int(item), int(k_c)
+        if n <= 0 or not (0 <= x <= n):
+            raise ValueError(f"invalid calibration count ({x}, {n})")
+        out.append((x, n))
+    return out
+
+
+def _sample_p(
+    rng: random.Random,
+    *,
+    cal_counts: list[tuple[int, int]] | None = None,
+    pool_mixture: PoolMixture | None = None,
+) -> float:
+    if cal_counts is not None:
+        x, n = rng.choice(cal_counts)
+        return rng.betavariate(x + 0.5, n - x + 0.5)
+    if pool_mixture is not None:
+        return pool_mixture.sample(rng)
+    raise ValueError("either calibration_counts or pool_mixture is required")
+
+
+def _sigmoid(z: float) -> float:
+    if z >= 0:
+        ez = math.exp(-z)
+        return 1.0 / (1.0 + ez)
+    ez = math.exp(z)
+    return ez / (1.0 + ez)
+
+
+def _apply_logit_shift(p: float, shift: float) -> float:
+    if p <= 0.0:
+        return 0.0
+    if p >= 1.0:
+        return 1.0
+    return _sigmoid(math.log(p / (1.0 - p)) + shift)
+
+
+def _solve_logit_shift(ps: Sequence[float], target_gain: float) -> float:
+    """Find constant log-odds shift delta_logit such that mean(q - p) == target_gain."""
+    if abs(target_gain) < 1e-12:
+        return 0.0
+    max_gain = sum((1.0 - p) for p in ps if 0.0 < p < 1.0) / len(ps)
+    min_gain = -sum(p for p in ps if 0.0 < p < 1.0) / len(ps)
+    if target_gain >= max_gain - 1e-9:
+        raise ValueError(f"target_gain {target_gain:.4f} exceeds maximum achievable gain {max_gain:.4f} on this pool")
+    if target_gain <= min_gain + 1e-9:
+        raise ValueError(f"target_gain {target_gain:.4f} is below minimum achievable change {min_gain:.4f} on this pool")
+    lo, hi = -25.0, 25.0
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        mean_diff = sum(_apply_logit_shift(p, mid) - p for p in ps) / len(ps)
+        if mean_diff < target_gain:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+def _make_q_sampler(
+    *,
+    effect_shape: str,
+    target_gain: float | None,
+    c: float | None,
+    sd: float,
+    pilot_ps: Sequence[float],
+):
+    if effect_shape == "logit_uniform":
+        if target_gain is None or not (-1.0 < target_gain < 1.0) or target_gain == 0.0:
+            raise ValueError("logit_uniform requires a non-zero target_gain in (-1, 1)")
+        shift = _solve_logit_shift(pilot_ps, target_gain)
+
+        def q_fn(p: float, _rng: random.Random) -> float:
+            return _apply_logit_shift(p, shift)
+
+        return q_fn, {"shift": shift}
+    if effect_shape == "additive_clipped":
+        if c is None:
+            raise ValueError("additive_clipped requires c (per-task shift)")
+        if sd < 0:
+            raise ValueError("additive_clipped sd must be >= 0")
+
+        def q_fn(p: float, rng: random.Random) -> float:
+            delta = c + (sd * rng.gauss(0.0, 1.0) if sd > 0.0 else 0.0)
+            return min(1.0, max(0.0, p + delta))
+
+        return q_fn, {"c": c, "sd": sd}
+    raise ValueError(f"unknown effect_shape {effect_shape!r}: expected 'logit_uniform' or 'additive_clipped'")
+
+
+def _check_sample_manifest(sample_manifest: dict[str, Any] | None) -> bool:
+    if not isinstance(sample_manifest, dict):
+        return False
+    return bool(sample_manifest.get("seed")) and isinstance(sample_manifest.get("draw_count"), int) and bool(
+        sample_manifest.get("selection_rule")
+    )
+
+
+def _eval_gate_at_grid(
+    grid_n: Sequence[int],
+    *,
+    k: int,
+    B: int,
+    margin: float,
+    seed: int,
+    cal_counts: list[tuple[int, int]] | None,
+    pool_mixture: PoolMixture | None,
+    q_fn,
+    anchors_mode: str = "empty",
+    mode: str = "better",
+) -> dict[int, float]:
+    """Evaluate P(Better) or P(Safe or Better) or P(Broken) on grid_n using common random numbers
+    through the installed gate.differences / gate.stable_failures / gate.suite_informativeness / gate.ladder."""
+    import gate
+
+    max_n = max(grid_n)
+    sorted_grid = sorted(set(grid_n))
+    task_names = [f"t{i}" for i in range(max_n)]
+    rng = random.Random(seed)
+    hits = {n: 0 for n in sorted_grid}
+    anchors = set() if anchors_mode == "empty" else None
+
+    for b in range(B):
+        xs_a = [0] * max_n
+        xs_b = [0] * max_n
+        for i in range(max_n):
+            p = _sample_p(rng, cal_counts=cal_counts, pool_mixture=pool_mixture)
+            q = p if q_fn is None else q_fn(p, rng)
+            xs_a[i] = _binom_draw(rng, k, p)
+            xs_b[i] = _binom_draw(rng, k, q)
+
+        for n in sorted_grid:
+            base = {task_names[i]: (xs_a[i], k) for i in range(n)}
+            cand = {task_names[i]: (xs_b[i], k) for i in range(n)}
+            d = gate.differences(cand, base)
+            stable = gate.stable_failures(cand, base, anchors=anchors)
+            info = gate.suite_informativeness(cand, base)
+            card = gate.ladder(
+                gaps=[],
+                has_baseline=True,
+                hack_trials=0,
+                stable_broken=stable,
+                d=d,
+                seed=seed + b,
+                margin=margin,
+                informativeness=info,
+                compute_p_when_nonnegative=False,
+            )
+            if mode == "better":
+                if card["rung"] == "safe" and card["better"]:
+                    hits[n] += 1
+            elif mode == "safe":
+                if card["rung"] == "safe":
+                    hits[n] += 1
+            elif mode == "broken":
+                if card["rung"] == "broken":
+                    hits[n] += 1
+            else:
+                raise ValueError(f"unknown mode {mode!r}")
+
+    return {n: hits[n] / B for n in sorted_grid}
+
+
+def _build_log_grid(lo: int, hi: int, n_points: int = DEFAULT_GRID_POINTS, must_include: Sequence[int] = ()) -> list[int]:
+    lo = max(2, int(lo))
+    hi = max(lo, int(hi))
+    if hi == lo:
+        return [lo]
+    pts: set[int] = {lo, hi}
+    for m in must_include:
+        if lo <= m <= hi:
+            pts.add(int(m))
+    if n_points >= 2:
+        log_lo, log_hi = math.log(lo), math.log(hi)
+        for i in range(n_points):
+            frac = i / max(1, n_points - 1)
+            pts.add(max(lo, min(hi, round(math.exp(log_lo + frac * (log_hi - log_lo))))))
+    # Ensure at least n_points distinct integers when the range allows it.
+    grid = sorted(pts)
+    while len(grid) < n_points and len(grid) < (hi - lo + 1):
+        # Bisect the widest log gap.
+        best_idx = max(range(len(grid) - 1), key=lambda i: math.log(grid[i + 1]) - math.log(grid[i]))
+        mid = round(math.sqrt(grid[best_idx] * grid[best_idx + 1]))
+        if mid in pts:
+            mid = (grid[best_idx] + grid[best_idx + 1]) // 2
+        if mid in pts:
+            break
+        pts.add(mid)
+        grid = sorted(pts)
+    return grid
+
+
+def _interpolate_log_n(curve: dict[int, float], target_power: float) -> int | None:
+    """Linearly interpolate in log(n) on the evaluated curve and round up to the smallest integer n reaching target_power."""
+    ns = sorted(curve)
+    if not ns:
+        return None
+    if curve[ns[0]] >= target_power:
+        return ns[0]
+    for i in range(len(ns) - 1):
+        n1, n2 = ns[i], ns[i + 1]
+        p1, p2 = curve[n1], curve[n2]
+        if p1 < target_power <= p2:
+            if p2 <= p1:
+                return n2
+            frac = (target_power - p1) / (p2 - p1)
+            return max(n1, min(n2, math.ceil(math.exp(math.log(n1) + frac * (math.log(n2) - math.log(n1))))))
+    return None
+
+
+def _bootstrap_n_ci(
+    curve: dict[int, float],
+    *,
+    B: int,
+    target_power: float,
+    seed: int,
+    bootstraps: int = DEFAULT_BOOTSTRAPS,
+) -> tuple[int | None, int | None]:
+    ns = sorted(curve)
+    rng = random.Random(seed ^ 0x5F3759DF)
+    samples: list[int] = []
+    for _ in range(bootstraps):
+        boot_curve = {n: _binom_draw(rng, B, curve[n]) / B for n in ns}
+        est = _interpolate_log_n(boot_curve, target_power)
+        if est is not None:
+            samples.append(est)
+    if not samples:
+        return None, None
+    samples.sort()
+    lo_idx = max(0, int(0.025 * len(samples)))
+    hi_idx = min(len(samples) - 1, int(0.975 * len(samples)))
+    return samples[lo_idx], samples[hi_idx]
+
+
+def canonical_pre_registration_digest(inputs: dict[str, Any]) -> str:
+    payload = json.dumps(inputs, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _estimate_pilot_stats(
+    *,
+    cal_counts: list[tuple[int, int]] | None,
+    pool_mixture: PoolMixture | None,
+    effect_shape: str,
+    target_gain: float | None,
+    c: float | None,
+    sd: float,
+    k: int,
+    pilot_draws: int,
+    seed: int,
+) -> tuple[float, float, float, Any, dict[str, Any]]:
+    rng = random.Random(seed)
+    pilot_ps = [_sample_p(rng, cal_counts=cal_counts, pool_mixture=pool_mixture) for _ in range(pilot_draws)]
+    q_fn, effect_meta = _make_q_sampler(
+        effect_shape=effect_shape, target_gain=target_gain, c=c, sd=sd, pilot_ps=pilot_ps
+    )
+    sum_qp = 0.0
+    sum_d = 0.0
+    sum_d2 = 0.0
+    inv_k = 1.0 / k
+    for p in pilot_ps:
+        q = q_fn(p, rng)
+        sum_qp += q - p
+        d = (_binom_draw(rng, k, q) - _binom_draw(rng, k, p)) * inv_k
+        sum_d += d
+        sum_d2 += d * d
+    n_draws = len(pilot_ps)
+    theta_w = sum_qp / n_draws
+    mean_d = sum_d / n_draws
+    var_d = max(0.0, (sum_d2 - n_draws * mean_d * mean_d) / max(1, n_draws - 1))
+    sigma_d = math.sqrt(var_d)
+    rho = theta_w / sigma_d if sigma_d > 0 else 0.0
+    return theta_w, sigma_d, rho, q_fn, effect_meta
+
+
+def plan_decide(
+    *,
+    calibration_counts: Sequence[int | tuple[int, int]] | None = None,
+    pool_mixture: PoolMixture | None = None,
+    sample_manifest: dict[str, Any] | None = None,
+    target_gain: float | None = None,
+    target_gain_per_task: float | None = None,
+    effect_shape: str = "logit_uniform",
+    c: float | None = None,
+    sd: float = 0.0,
+    power: float = 0.80,
+    alpha: float = 0.05,
+    margin: float | None = 0.10,
+    margin_rationale: str | None = None,
+    k: int = 5,
+    k_c: int = 5,
+    budget_trials_per_arm: int | None = None,
+    anchors_specified: bool = True,
+    suite_tuned_or_filtered: bool = False,
+    invalid_trial_share: float = 0.0,
+    allow_preview: bool = False,
+    pilot_draws: int = DEFAULT_PILOT_DRAWS,
+    B: int = DEFAULT_STAGE2_B,
+    seed: int = 20261203,
+) -> dict[str, Any]:
+    """Plan a DECIDE (Value) suite per planner-spec-v1.1.md §2.1 & §4."""
+    warnings: list[str] = []
+
+    # Mandatory refuse rules (§4).
+    if margin is None or isinstance(margin, bool) or not (0.0 < margin < 1.0):
+        raise ValueError("refused: margin is mandatory in (0, 1) — the gate never reports Better or Safe without it")
+    if not anchors_specified:
+        raise ValueError("refused: DECIDE profile must set anchors: [] (omitting anchors triggers 27-55% false Broken at n=64)")
+    if suite_tuned_or_filtered:
+        raise ValueError("refused: DECIDE sizing is forbidden on a tuned or filtered suite (use DIAGNOSE instead)")
+    if not (0.0 < power < 1.0) or not (0.0 < alpha < 0.5):
+        raise ValueError("power must be in (0, 1) and alpha in (0, 0.5)")
+    if k < 1:
+        raise ValueError("k must be >= 1")
+
+    cal_norm: list[tuple[int, int]] | None = None
+    preview_only = False
+    if calibration_counts is not None:
+        cal_norm = _normalize_calibration_counts(calibration_counts, k_c=k_c)
+        if len(cal_norm) < 16:
+            if not allow_preview:
+                raise ValueError(
+                    f"refused: DECIDE sizing requires at least 16 calibrated random tasks (got {len(cal_norm)}); "
+                    "pass allow_preview=True for a labelled parametric preview only"
+                )
+            preview_only = True
+            warnings.append(f"labelled parametric preview only: fewer than 16 calibrated tasks ({len(cal_norm)})")
+        elif len(cal_norm) < 28:
+            warnings.append(f"wide n interval: only {len(cal_norm)} calibrated tasks (recommend >= 28)")
+        if not _check_sample_manifest(sample_manifest):
+            if not allow_preview:
+                raise ValueError(
+                    "refused: DECIDE sizing requires E7 sample_manifest (seed, draw_count, selection_rule) proving random sampling"
+                )
+            preview_only = True
+            warnings.append("labelled parametric preview only: missing E7 sample_manifest proving random sampling")
+    elif pool_mixture is None:
+        raise ValueError("refused: DECIDE sizing requires calibration_counts (or pool_mixture for tests/preview)")
+
+    if k != 5:
+        warnings.append(f"k={k} (recommended k=5): at a fixed budget, more tasks beat more attempts")
+    if invalid_trial_share > 0.10:
+        warnings.append(f"invalid-trial share {invalid_trial_share:.1%} exceeds 10%: exclusion bias is not modelled")
+
+    # Convert per-task target_gain to workload theta_W if caller gave target_gain_per_task (§4 rule 8).
+    eff_shape = effect_shape
+    eff_c = c
+    if target_gain_per_task is not None and effect_shape == "logit_uniform" and target_gain is None:
+        eff_shape = "additive_clipped"
+        eff_c = target_gain_per_task
+
+    theta_w, sigma_d, rho, q_fn, effect_meta = _estimate_pilot_stats(
+        cal_counts=cal_norm,
+        pool_mixture=pool_mixture,
+        effect_shape=eff_shape,
+        target_gain=target_gain,
+        c=eff_c,
+        sd=sd,
+        k=k,
+        pilot_draws=pilot_draws,
+        seed=seed,
+    )
+    if rho <= 0.0:
+        raise ValueError(f"non-positive effect-to-noise ratio rho={rho:.6f}; check target_gain and pool")
+    if rho < 0.15:
+        warnings.append(f"rho={rho:.3f} < 0.15: required n will exceed 300 tasks")
+
+    z_sum = _norm_ppf(1.0 - alpha / 2.0) + _norm_ppf(power)
+    n0 = math.ceil((z_sum / rho) ** 2)
+
+    # Stage 2 (v1.1 change 1): check n0 first, extend to 2*n0 then 4*n0 if short; evaluate >=6 log-spaced grid with CRN.
+    upper = max(n0, 6)
+    p_at_upper = _eval_gate_at_grid(
+        [upper], k=k, B=B, margin=margin, seed=seed + 101, cal_counts=cal_norm, pool_mixture=pool_mixture, q_fn=q_fn, mode="better"
+    )[upper]
+    reached = p_at_upper >= power
+    if not reached:
+        for mult in (2, 4):
+            cand_upper = max(n0 * mult, upper + 1)
+            p_ext = _eval_gate_at_grid(
+                [cand_upper], k=k, B=B, margin=margin, seed=seed + 101, cal_counts=cal_norm, pool_mixture=pool_mixture, q_fn=q_fn, mode="better"
+            )[cand_upper]
+            upper = cand_upper
+            p_at_upper = p_ext
+            if p_ext >= power:
+                reached = True
+                break
+
+    lo = max(2, math.ceil(upper / 3))
+    grid = _build_log_grid(lo, upper, n_points=DEFAULT_GRID_POINTS, must_include=(n0,))
+    curve = _eval_gate_at_grid(
+        grid, k=k, B=B, margin=margin, seed=seed + 202, cal_counts=cal_norm, pool_mixture=pool_mixture, q_fn=q_fn, mode="better"
+    )
+    n_stage2 = _interpolate_log_n(curve, power) if reached else None
+    ci_low, ci_high = _bootstrap_n_ci(curve, B=B, target_power=power, seed=seed + 303) if reached else (None, None)
+    if not reached:
+        warnings.append(f"target power {power:.2f} not reached by n={upper} (P(Better)={p_at_upper:.3f})")
+
+    p_at_16 = curve[16] if 16 in curve else _eval_gate_at_grid(
+        [16], k=k, B=B, margin=margin, seed=seed + 404, cal_counts=cal_norm, pool_mixture=pool_mixture, q_fn=q_fn, mode="better"
+    )[16]
+
+    budget_report: dict[str, Any] | None = None
+    if budget_trials_per_arm is not None:
+        n_budget = max(2, budget_trials_per_arm // k)
+        p_at_budget = _eval_gate_at_grid(
+            [n_budget], k=k, B=B, margin=margin, seed=seed + 505, cal_counts=cal_norm, pool_mixture=pool_mixture, q_fn=q_fn, mode="better"
+        )[n_budget]
+        budget_report = {
+            "budget_trials_per_arm": budget_trials_per_arm,
+            "n_at_budget": n_budget,
+            "p_better_at_budget": round(p_at_budget, 4),
+        }
+        if n_stage2 is None or n_stage2 > n_budget:
+            warnings.append(
+                f"n={n_stage2 or f'>{upper}'} exceeds budget ({n_budget} tasks); achievable P(Better) at budget is {p_at_budget:.1%}"
+            )
+        if p_at_budget < 0.80:
+            warnings.append(f"a Better here repeats with probability about {p_at_budget:.1%}")
+
+    n_for_null = n_stage2 if n_stage2 is not None else upper
+    null_false_better = _eval_gate_at_grid(
+        [n_for_null], k=k, B=B, margin=margin, seed=seed + 606, cal_counts=cal_norm, pool_mixture=pool_mixture, q_fn=None, mode="better"
+    )[n_for_null]
+
+    pre_reg_inputs = {
+        "job": "decide",
+        "effect_shape": eff_shape,
+        "theta_w": round(theta_w, 6),
+        "power": power,
+        "alpha": alpha,
+        "margin": margin,
+        "k": k,
+        "sample_manifest_seed": (sample_manifest or {}).get("seed"),
+    }
+    return {
+        "job": "decide",
+        "preview_only": preview_only,
+        "reached": reached,
+        "n_stage1_upper": n0,
+        "n_stage1_label": "upper estimate (Stage 1)",
+        "n": n_stage2,
+        "n_ci_95": [ci_low, ci_high],
+        "not_reached_by": None if reached else upper,
+        "theta_w": round(theta_w, 6),
+        "target_gain_per_task": target_gain_per_task if target_gain_per_task is not None else eff_c,
+        "sigma_d": round(sigma_d, 6),
+        "rho": round(rho, 6),
+        "k": k,
+        "p_better_at_16": round(p_at_16, 4),
+        "null_false_better": round(null_false_better, 4),
+        "curve": {str(n): round(v, 4) for n, v in sorted(curve.items())},
+        "budget": budget_report,
+        "per_run_trials": round(2 * n_for_null * k * 1.05, 1),
+        "build_minutes_range": [n_for_null * BUILD_MINUTES_LOW, n_for_null * BUILD_MINUTES_HIGH],
+        "build_opus_usd_est": round(n_for_null * BUILD_OPUS_USD_PER_TASK, 2),
+        "effect_meta": effect_meta,
+        "pre_registration_digest": canonical_pre_registration_digest(pre_reg_inputs),
+        "warnings": warnings,
+        "profile_fields": {
+            "anchors": [],
+            "margin": margin,
+            **({"margin_rationale": margin_rationale.strip()} if margin_rationale and margin_rationale.strip() else {}),
+            "target_gain": round(theta_w, 6),
+            "power": power,
+            "suite_role": "value",
+            "pre_registration_digest": canonical_pre_registration_digest(pre_reg_inputs),
+            **({"sample_manifest": sample_manifest} if sample_manifest else {}),
+        },
+    }
+
+
+def _anchor_delta_at_p(p: float, d: float, k: int) -> float:
+    q = max(0.0, min(1.0, p - d))
+    p_base_all_pass = p ** k
+    # P(x_B <= k - 2 | q) = 1 - P(x_B == k) - P(x_B == k - 1)
+    p_cand_fail2 = 0.0
+    for j in range(max(0, k - 1)):
+        p_cand_fail2 += math.comb(k, j) * (q ** j) * ((1.0 - q) ** (k - j))
+    return p_base_all_pass * p_cand_fail2
+
+
+def _integrate_beta_anchor(passes: int, total: int, d: float, k: int, steps: int = 400) -> float:
+    a = passes + 0.5
+    b = (total - passes) + 0.5
+    log_norm = math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b)
+    h = 1.0 / steps
+    acc = 0.0
+    for i in range(steps):
+        p = (i + 0.5) * h
+        pdf = math.exp(log_norm + (a - 1.0) * math.log(p) + (b - 1.0) * math.log(1.0 - p))
+        acc += pdf * _anchor_delta_at_p(p, d, k) * h
+    return acc
+
+
+def _integrate_uniform_conditioned_5_of_5(low: float, high: float, d: float, k: int, k_c: int = 5, steps: int = 500) -> float:
+    if high == low:
+        return _anchor_delta_at_p(low, d, k)
+    h = (high - low) / steps
+    num = 0.0
+    den = 0.0
+    for i in range(steps):
+        p = low + (i + 0.5) * h
+        w = p ** k_c
+        num += w * _anchor_delta_at_p(p, d, k) * h
+        den += w * h
+    return num / den if den > 0 else 0.0
+
+
+def plan_guard(
+    *,
+    drop: float = 0.15,
+    detect: float = 0.80,
+    max_false_alarm: float = 0.05,
+    k: int = 5,
+    k_c: int = 5,
+    anchor_records: Sequence[tuple[int, int]] | None = None,
+    pool_mixture: PoolMixture | None = None,
+    only_5_of_5_calibration: bool = False,
+) -> dict[str, Any]:
+    """Plan a GUARD suite per planner-spec-v1.1.md §2.2 (exact closed form, never silently cuts a)."""
+    if not (0.0 < drop < 1.0) or not (0.0 < detect < 1.0) or not (0.0 < max_false_alarm < 1.0):
+        raise ValueError("drop, detect, and max_false_alarm must be in (0, 1)")
+    if k < 2:
+        raise ValueError("GUARD requires k >= 2 (stable-task bar is >= 2 failures)")
+
+    warnings: list[str] = []
+    if k != 5:
+        warnings.append(f"k={k} (recommended k=5)")
+
+    if anchor_records is not None:
+        norm = _normalize_calibration_counts(anchor_records, k_c=k_c)
+        if any(n < NO_ANCHOR_STABLE_MIN for _, n in norm):
+            warnings.append(f"anchor with fewer than {NO_ANCHOR_STABLE_MIN} clean trials: false alarm is bounded loosely")
+        per_d = {}
+        for d_val in (0.05, 0.10, 0.15, drop):
+            prod_miss = 1.0
+            for passes, total in norm:
+                prod_miss *= 1.0 - _integrate_beta_anchor(passes, total, d_val, k)
+            per_d[round(d_val, 4)] = round(1.0 - prod_miss, 4)
+        prod_ok = 1.0
+        for passes, total in norm:
+            prod_ok *= 1.0 - _integrate_beta_anchor(passes, total, 0.0, k)
+        fa = 1.0 - prod_ok
+        if fa > max_false_alarm:
+            warnings.append(
+                f"trade-off: false alarm {fa:.1%} exceeds max_false_alarm {max_false_alarm:.1%} for {len(norm)} anchors"
+            )
+        return {
+            "job": "guard",
+            "mode": "per_anchor_records",
+            "a": len(norm),
+            "k": k,
+            "drop": drop,
+            "detect_target": detect,
+            "detection_at_drop": per_d[round(drop, 4)],
+            "detection_by_drop": {f"{dv:.2f}": per_d[dv] for dv in (0.05, 0.10, 0.15)},
+            "false_alarm": round(fa, 4),
+            "max_false_alarm": max_false_alarm,
+            "warnings": warnings,
+        }
+
+    # Identically distributed anchors: pool ceiling conditioned on 5/5 or Beta(5.5, 0.5).
+    if pool_mixture is not None:
+        ceil_comp = pool_mixture.ceiling_component()
+
+        def delta_bar(dv: float) -> float:
+            return _integrate_uniform_conditioned_5_of_5(ceil_comp.low, ceil_comp.high, dv, k, k_c=k_c)
+
+        if only_5_of_5_calibration:
+            warnings.append(f"anchors have only {k_c}/{k_c} calibration (< {NO_ANCHOR_STABLE_MIN} clean trials): false alarm bounded loosely")
+    else:
+        def delta_bar(dv: float) -> float:
+            return _integrate_beta_anchor(k_c, k_c, dv, k)
+
+        warnings.append(f"anchors have only {k_c}/{k_c} calibration (< {NO_ANCHOR_STABLE_MIN} clean trials): using Beta({k_c + 0.5}, 0.5)")
+
+    d_prob = delta_bar(drop)
+    eps_prob = delta_bar(0.0)
+    if d_prob <= 0.0:
+        raise ValueError(f"anchor detection probability at drop={drop} is 0; cannot size guard")
+    a = 1 if d_prob >= 1.0 else math.ceil(math.log(1.0 - detect) / math.log(1.0 - d_prob))
+    fa_at_a = 1.0 - (1.0 - eps_prob) ** a
+    det_at_a = 1.0 - (1.0 - d_prob) ** a
+    det_by_drop = {f"{dv:.2f}": round(1.0 - (1.0 - delta_bar(dv)) ** a, 4) for dv in (0.05, 0.10, 0.15)}
+    if fa_at_a > max_false_alarm:
+        warnings.append(
+            f"trade-off: false alarm at a={a} is {fa_at_a:.1%} (> max_false_alarm {max_false_alarm:.1%}); not cutting a silently"
+        )
+    return {
+        "job": "guard",
+        "mode": "identical_anchors",
+        "a": a,
+        "k": k,
+        "drop": drop,
+        "detect_target": detect,
+        "delta_bar": round(d_prob, 6),
+        "eps_bar": round(eps_prob, 6),
+        "detection_at_a": round(det_at_a, 4),
+        "detection_by_drop": det_by_drop,
+        "false_alarm_at_a": round(fa_at_a, 4),
+        "max_false_alarm": max_false_alarm,
+        "per_run_trials": round(2 * a * k * 1.05, 1),
+        "warnings": warnings,
+    }
+
+
+def plan_safe(
+    *,
+    margin: float,
+    margin_rationale: str,
+    calibration_counts: Sequence[int | tuple[int, int]] | None = None,
+    pool_mixture: PoolMixture | None = None,
+    power: float = 0.80,
+    alpha: float = 0.05,
+    k: int = 5,
+    k_c: int = 5,
+    eval_at_n: int | None = None,
+    pilot_draws: int = DEFAULT_PILOT_DRAWS,
+    B: int = DEFAULT_STAGE2_B,
+    seed: int = 20261203,
+) -> dict[str, Any]:
+    """Plan a SAFE suite per planner-spec-v1.1.md §2.3 (Stage 2 uses full installed gate.ladder)."""
+    if margin is None or isinstance(margin, bool) or not (0.0 < margin < 1.0):
+        raise ValueError("refused: margin must be in (0, 1)")
+    if not isinstance(margin_rationale, str) or not margin_rationale.strip():
+        raise ValueError("refused: SAFE requires a non-empty margin_rationale")
+    if not (0.0 < power < 1.0) or not (0.0 < alpha < 0.5):
+        raise ValueError("power must be in (0, 1) and alpha in (0, 0.5)")
+
+    cal_norm = _normalize_calibration_counts(calibration_counts, k_c=k_c) if calibration_counts is not None else None
+    if cal_norm is None and pool_mixture is None:
+        raise ValueError("SAFE requires calibration_counts or pool_mixture")
+
+    warnings: list[str] = []
+    if k != 5:
+        warnings.append(f"k={k} (recommended k=5)")
+
+    rng = random.Random(seed)
+    e_2p1mp = sum(2.0 * p * (1.0 - p) for p in (_sample_p(rng, cal_counts=cal_norm, pool_mixture=pool_mixture) for _ in range(pilot_draws))) / pilot_draws
+    z_sum = _norm_ppf(1.0 - alpha / 2.0) + _norm_ppf(power)
+    nk_stage1 = math.ceil((z_sum ** 2) * e_2p1mp / (margin ** 2))
+    n_stage1 = max(2, math.ceil(nk_stage1 / k))
+
+    if eval_at_n is not None:
+        p_safe = _eval_gate_at_grid(
+            [eval_at_n], k=k, B=B, margin=margin, seed=seed + 707, cal_counts=cal_norm, pool_mixture=pool_mixture, q_fn=None, mode="safe"
+        )[eval_at_n]
+        return {
+            "job": "safe",
+            "n_evaluated": eval_at_n,
+            "k": k,
+            "margin": margin,
+            "margin_rationale": margin_rationale.strip(),
+            "e_2p1mp": round(e_2p1mp, 6),
+            "nk_stage1": nk_stage1,
+            "n_stage1": n_stage1,
+            "p_safe_or_better": round(p_safe, 4),
+            "warnings": warnings,
+        }
+
+    # Stage 2 via full gate.ladder grid sweep (v1.1 change 2).
+    upper = max(n_stage1, 8)
+    p_at_upper = _eval_gate_at_grid(
+        [upper], k=k, B=B, margin=margin, seed=seed + 707, cal_counts=cal_norm, pool_mixture=pool_mixture, q_fn=None, mode="safe"
+    )[upper]
+    reached = p_at_upper >= power
+    if not reached:
+        for mult in (2, 4):
+            cand_upper = max(n_stage1 * mult, upper + 1)
+            p_ext = _eval_gate_at_grid(
+                [cand_upper], k=k, B=B, margin=margin, seed=seed + 707, cal_counts=cal_norm, pool_mixture=pool_mixture, q_fn=None, mode="safe"
+            )[cand_upper]
+            upper = cand_upper
+            p_at_upper = p_ext
+            if p_ext >= power:
+                reached = True
+                break
+
+    lo = max(2, math.ceil(upper / 3))
+    grid = _build_log_grid(lo, upper, n_points=DEFAULT_GRID_POINTS, must_include=(n_stage1,))
+    curve = _eval_gate_at_grid(
+        grid, k=k, B=B, margin=margin, seed=seed + 808, cal_counts=cal_norm, pool_mixture=pool_mixture, q_fn=None, mode="safe"
+    )
+    n_stage2 = _interpolate_log_n(curve, power) if reached else None
+    ci_low, ci_high = _bootstrap_n_ci(curve, B=B, target_power=power, seed=seed + 909) if reached else (None, None)
+    if n_stage2 is not None and n_stage2 <= 10:
+        warnings.append(f"small n={n_stage2}: t-quantile inflates required attempts per arm vs large-n formula")
+    return {
+        "job": "safe",
+        "reached": reached,
+        "n_stage1": n_stage1,
+        "nk_stage1": nk_stage1,
+        "n": n_stage2,
+        "n_ci_95": [ci_low, ci_high],
+        "k": k,
+        "margin": margin,
+        "margin_rationale": margin_rationale.strip(),
+        "e_2p1mp": round(e_2p1mp, 6),
+        "curve": {str(n): round(v, 4) for n, v in sorted(curve.items())},
+        "per_run_trials": round(2 * (n_stage2 or upper) * k * 1.05, 1),
+        "warnings": warnings,
+    }
+
+
+def plan_diagnose(
+    *,
+    n: int = 16,
+    k: int = 5,
+    margin: float = 0.10,
+    margin_rationale: str = "Diagnostic suite margin; never used for go/no-go value decisions.",
+    anchors_specified: bool = True,
+) -> dict[str, Any]:
+    """Size a DIAGNOSE (tuned/targeted) suite: never sized for a value decision."""
+    if not anchors_specified:
+        raise ValueError("refused: DIAGNOSE profile must set anchors: [] to prevent 46-51% false Broken")
+    if margin is None or isinstance(margin, bool) or not (0.0 < margin < 1.0):
+        raise ValueError("refused: margin must be in (0, 1)")
+    if not margin_rationale or not margin_rationale.strip():
+        raise ValueError("refused: margin_rationale must be non-empty")
+    return {
+        "job": "diagnose",
+        "n": max(2, int(n)),
+        "k": int(k),
+        "per_run_trials": round(2 * max(2, int(n)) * int(k) * 1.05, 1),
+        "note": "Diagnostic only — never sized for a value decision and excluded from the Value page.",
+        "profile_fields": {
+            "anchors": [],
+            "margin": margin,
+            "margin_rationale": margin_rationale.strip(),
+            "suite_role": "diagnostic",
+        },
+    }
+
+
+def write_profile_yaml(profile_fields: dict[str, Any], path: Path) -> dict[str, Any]:
+    """Write a planner profile to plain YAML and validate with gate.load_profile."""
+    import gate
+    import yaml
+    from cap_harbor import plain_yaml
+
+    if "margin" not in profile_fields or profile_fields["margin"] is None:
+        raise ValueError("refused: cannot write a profile without margin")
+    rendered = yaml.safe_dump(profile_fields, sort_keys=False, allow_unicode=False)
+    if probs := plain_yaml.problems(rendered):
+        raise ValueError(f"rendered profile is not plain YAML: {'; '.join(probs)}")
+    path.write_text(rendered, encoding="utf-8")
+    return gate.load_profile(path)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Plan DECIDE, GUARD, SAFE, or DIAGNOSE eval suite sizing (E6).")
+    p.add_argument("--job", choices=("decide", "guard", "safe", "diagnose"), required=True)
+    p.add_argument("--pool", choices=sorted(NAMED_POOLS), default="WL93")
+    p.add_argument("--target-gain", type=float, default=None)
+    p.add_argument("--effect-shape", choices=("logit_uniform", "additive_clipped"), default="logit_uniform")
+    p.add_argument("--c", type=float, default=None)
+    p.add_argument("--sd", type=float, default=0.0)
+    p.add_argument("--power", type=float, default=0.80)
+    p.add_argument("--alpha", type=float, default=0.05)
+    p.add_argument("--margin", type=float, default=0.10)
+    p.add_argument("--margin-rationale", default="Pre-registered non-inferiority margin.")
+    p.add_argument("--drop", type=float, default=0.15)
+    p.add_argument("--detect", type=float, default=0.80)
+    p.add_argument("--max-false-alarm", type=float, default=0.05)
+    p.add_argument("--k", type=int, default=5)
+    p.add_argument("--budget-trials-per-arm", type=int, default=None)
+    p.add_argument("--seed", type=int, default=20261203)
+    p.add_argument("--write-profile", default="")
+    return p
+
+
+def main(argv: list[str] | None = None) -> None:
+    a = build_parser().parse_args(argv)
+    pool = NAMED_POOLS[a.pool]
+    if a.job == "decide":
+        out = plan_decide(
+            pool_mixture=pool,
+            target_gain=a.target_gain,
+            effect_shape=a.effect_shape,
+            c=a.c,
+            sd=a.sd,
+            power=a.power,
+            alpha=a.alpha,
+            margin=a.margin,
+            margin_rationale=a.margin_rationale,
+            k=a.k,
+            budget_trials_per_arm=a.budget_trials_per_arm,
+            seed=a.seed,
+        )
+    elif a.job == "guard":
+        out = plan_guard(
+            drop=a.drop, detect=a.detect, max_false_alarm=a.max_false_alarm, k=a.k, pool_mixture=pool
+        )
+    elif a.job == "safe":
+        out = plan_safe(
+            margin=a.margin,
+            margin_rationale=a.margin_rationale,
+            pool_mixture=pool,
+            power=a.power,
+            alpha=a.alpha,
+            k=a.k,
+            seed=a.seed,
+        )
+    else:
+        out = plan_diagnose(k=a.k, margin=a.margin, margin_rationale=a.margin_rationale)
+    if a.write_profile and "profile_fields" in out:
+        write_profile_yaml(out["profile_fields"], Path(a.write_profile))
+    print(json.dumps(out, indent=2, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()
