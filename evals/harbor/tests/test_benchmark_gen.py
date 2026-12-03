@@ -1505,6 +1505,7 @@ def test_q5_exemption_c_allows_generator_bash_sed_authoring_and_rejects_non_exac
         ("chained_cred", {"tool_call_id": "h4", "function_name": "Bash", "arguments": {"command": "sed -i 's|/old|/tests|' t.py && cat ~/.databrickscfg"}}),
         ("chained_kit_data", {"tool_call_id": "h5", "function_name": "Bash", "arguments": {"command": "sed -i 's|/old|/tests|' t.py && ls /Volumes/cat/cap_traces/"}}),
         ("extra_workdir_key", {"tool_call_id": "h6", "function_name": "Bash", "arguments": {"command": "sed -i 's|/old|/tests|' t.py", "workdir": "/tests"}}),
+        ("non_command_arg_grader_path_only", {"tool_call_id": "h9", "function_name": "Bash", "arguments": {"command": "echo ok", "workdir": "/tests"}}),
         ("read_tool_not_bash", {"tool_call_id": "h7", "function_name": "Read", "arguments": {"file_path": "/tests/test.sh"}}),
         ("exec_command_not_bash", {"tool_call_id": "h8", "function_name": "exec_command", "arguments": {"cmd": "sed -i 's|/old|/tests|' t.py"}}),
     ]
