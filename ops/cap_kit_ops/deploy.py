@@ -443,12 +443,14 @@ def inputs_folder(folder: Path, digest: str, env: str) -> dict:
 
 
 def planned_change(a, kit: Path, record: dict | None, record_at: str | None, catalog: str, work: Path, env: dict[str, str],
-                   runner, installed: dict | None = None) -> tuple[changes.Change, dict]:
+                   runner, installed: dict | None = None, staged: list[Path] = ()) -> tuple[changes.Change, dict]:
     """--change in plan mode: the change set checked against the environment's applied inputs and printed as the `change` step (the
     approver's diff), then its config/<env>/ put in place of --config's, which the stages plan with. Refused with every problem named.
     The other inputs (envs/, tasks, skills) and INPUTS, their manifest, are written into the release folder too (PR-10c), so the evals
     stage's wheel ships them (build_wheel.py input_files); `in_wheel` lists every input it ships. `installed` is the applied inputs tree
-    main read for the record's inputs_digest (PR-2b-3a-2), so the change is checked against the very tree the values were read from."""
+    main read for the record's inputs_digest (PR-2b-3a-2), so the change is checked against the very tree the values were read from.
+    `staged` are the applied inputs main put in the release folder for its first read of the values: they go out before the change's
+    whole tree comes in, so a change that edits or deletes one leaves no stale copy."""
     if record_at is None:
         refuse(f"--change plans a change to a finished install, and config/{a.env}/kit.yaml names no kit_folder, where its record is")
     if record is None or record["status"] != "finished" or record["environment"] != a.env:
@@ -525,30 +527,37 @@ def planned_change(a, kit: Path, record: dict | None, record_at: str | None, cat
         diff=diff, in_wheel=sorted(path for path in new if build_wheel.wanted(path, build_wheel.ROOTS)), problems=problems)
     if problems:
         refuse(f"--change {a.change}: " + "; ".join(problems))
+    for path in staged:
+        path.unlink()
     put_inputs(kit, a.env, new, f"--change {a.change}")
     return change, new
 
 
-def put_inputs(kit: Path, env: str, tree: dict, what: str, rest: bool = True) -> None:
+def put_inputs(kit: Path, env: str, tree: dict, what: str, rest: bool = True) -> list[Path]:
     """An inputs tree put in the release folder in place of --config's: config/<env>/'s four inputs and, with `rest`, every other input
     it holds (envs/, tasks, skills) plus INPUTS, their manifest, which the evals stage's wheel ships (PR-10c; build_wheel.py
-    input_files). Nothing it writes may shadow the release."""
+    input_files). Nothing it writes may shadow the release. Without `rest`, only what the first read of the values needs besides the
+    four: the bundles' own input (the model-services overlay, which bundle-vars reads with the release's). Those files are returned,
+    for the change's whole tree to replace once it is checked."""
     if rest and ((kit / build_wheel.INPUTS_FILE).exists() or (kit / build_wheel.INPUTS_FILE).is_symlink()):
         refuse(f"the release carries a {build_wheel.INPUTS_FILE} of its own, which cap-deploy writes")
     for name in INPUTS:
         (kit / "config" / env / name).write_bytes(tree[f"config/{env}/{name}"][1])
-    if not rest:
-        return
+    staged = []
     for path, (mode, data) in sorted(tree.items()):
         target = kit / path
-        if changes.root_of(path, env) == "config":
+        root = changes.root_of(path, env)
+        if root == "config" or (not rest and root != "bundles"):
             continue
         if target.exists() or target.is_symlink():  # apply_change refused shadowing the release; this is the write's own guard
             refuse(f"{what}: {path} is in the release already")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
         target.chmod(0o755 if mode == "100755" else 0o644)
-    (kit / build_wheel.INPUTS_FILE).write_bytes(changes.manifest(tree))
+        staged.append(target)
+    if rest:
+        (kit / build_wheel.INPUTS_FILE).write_bytes(changes.manifest(tree))
+    return staged
 
 
 def module_values(kit: Path, environment: str, commit: str, env: dict[str, str], runner) -> dict:
@@ -2125,7 +2134,7 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
         if record is not None and record["environment"] != a.env and a.mode == "plan" and a.change is None and a.change_id is None:
             refuse(f"{record_at} records environment {record['environment']}'s install, and this run is --env {a.env}: one kit folder holds "
                    f"one environment's install, so give {a.env} a kit_folder of its own in its kit.yaml")  # the other modes refuse it too
-        installed = None
+        installed, staged = None, []
         if record is not None and record["environment"] == a.env and record.get(INPUTS_DIGEST) is not None:
             digest = record[INPUTS_DIGEST]
             if a.config is None:
@@ -2135,7 +2144,7 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
                 refuse(f"config/{a.env}/kit.yaml names no catalog, whose cap_ops.inputs volume holds the applied inputs {digest[:12]}")
             installed = applied_inputs(record, a.env, catalog, kit / "config" / a.env)
             # with --change, planned_change puts the change's whole tree in place; the values are read from the applied kit.yaml first
-            put_inputs(kit, a.env, installed, f"the applied inputs {digest[:12]}", rest=a.change is None and a.change_id is None)
+            staged = put_inputs(kit, a.env, installed, f"the applied inputs {digest[:12]}", rest=a.change is None and a.change_id is None)
             located = module_values(kit, a.env, commit, clean_env(bindir, home, host), runner)
             moved = [k for k, v in (("catalog", catalog), ("kit_folder", kit_folder)) if located["vars"].get("core", {}).get(k) != v]
             if moved:
@@ -2175,7 +2184,8 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
             return approvals_table(a, kit, ci, client, host, bindir, home, work, runner, values, catalog, record_at, record, commit)
         if a.change is not None:  # the applied inputs passed; the change's are read the same way, and the stages plan with them
             before = record
-            change, new_tree = planned_change(a, kit, before, record_at, catalog, work, clean_env(bindir, home, host), runner, installed)
+            change, new_tree = planned_change(a, kit, before, record_at, catalog, work, clean_env(bindir, home, host), runner, installed,
+                                              staged)
             values, ci = checked_values(" after the change")
             if a.mode == "apply":
                 approved = approved_envelope(client, a, job_id, change)
