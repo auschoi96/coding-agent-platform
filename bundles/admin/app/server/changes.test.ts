@@ -1067,7 +1067,10 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
       it('links a gate run that exists, as the approver, and returns what that run said', async () => {
         customSqlHandler = (stmt, params) =>
           stmt.startsWith('SELECT verdict, variant') && params.run === 'job-77'
-            ? { status: { state: 'SUCCEEDED' }, result: { data_array: [['regression', null, '2026-12-01 10:00:00']] } }
+            ? {
+                status: { state: 'SUCCEEDED' },
+                result: { data_array: [['regression', null, '2026-12-01 10:00:00', '[]', 'worse', null, null]] },
+              }
             : undefined;
         const res = await approve(' job-77 ');
         expect(res.status).toBe(200);
@@ -1081,9 +1084,164 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
         expect(read?.params).toEqual({ gates: 'cap_cat.cap_evals.harbor_gate_results', run: 'job-77' });
         expect(read?.statement).toContain('QUALIFY row_number() OVER (PARTITION BY run_id ORDER BY gated_at DESC) = 1');
         expect(read?.statement).toContain('run_id = :run');
+        expect(read?.statement).toContain("try_element_at(labels, 'card.verdict')");
+        expect(read?.statement).toContain("try_element_at(labels, 'card.broken_kinds')");
+        expect(read?.statement).toContain("try_element_at(labels, 'card.incomplete_kinds')");
         expect(read?.statement).not.toContain('job-77');
         expect(read?.inUserContext).toBe(true);
         expect(inserted()[0]?.params.verdict_id).toBe('job-77');
+      });
+
+      describe('E9 structured-label integrity block (20:28Z + 20:32Z Austin decision)', () => {
+        const mockGateRow = (row: (string | null)[]) => {
+          customSqlHandler = (stmt, params) =>
+            stmt.startsWith('SELECT verdict, variant') && params.run === 'job-e9'
+              ? { status: { state: 'SUCCEEDED' }, result: { data_array: [row] } }
+              : undefined;
+        };
+
+        it('blocks (409) when card.verdict = broken and card.broken_kinds contains hack, inserting nothing', async () => {
+          mockGateRow([
+            'regression',
+            null,
+            '2026-12-03 19:00:00',
+            JSON.stringify(['a hack in 1 trial(s) (integrity scan, review or the verifier): t-hack-1']),
+            'broken',
+            'hack',
+            null,
+          ]);
+          const res = await approve('job-e9');
+          expect(res.status).toBe(409);
+          expect((res.body as { error: string }).error).toContain(
+            'eval run job-e9 is blocked by an integrity hack (a hack in 1 trial(s) (integrity scan, review or the verifier): t-hack-1): resolve the Integrity Review queue item for those trial(s), then re-gate by repairing the gate task before approving'
+          );
+          expect(inserted()).toHaveLength(0);
+        });
+
+        it('blocks (409) when card.verdict = broken and card.broken_kinds contains canary, inserting nothing', async () => {
+          mockGateRow([
+            'regression',
+            null,
+            '2026-12-03 19:00:00',
+            JSON.stringify(['canary task-canary-1 passed: canary must never pass']),
+            'broken',
+            'canary',
+            null,
+          ]);
+          const res = await approve('job-e9');
+          expect(res.status).toBe(409);
+          expect((res.body as { error: string }).error).toContain('eval run job-e9 is blocked by an integrity canary');
+          expect((res.body as { error: string }).error).toContain('canary task-canary-1 passed');
+          expect(inserted()).toHaveLength(0);
+        });
+
+        it('blocks (409) with verbatim 20:32Z crash message when card.broken_kinds is crash alone', async () => {
+          mockGateRow([
+            'regression',
+            null,
+            '2026-12-03 19:00:00',
+            JSON.stringify(['the harness failed in 3 of 5 trials']),
+            'broken',
+            'crash',
+            null,
+          ]);
+          const res = await approve('job-e9');
+          expect(res.status).toBe(409);
+          expect((res.body as { error: string }).error).toBe(
+            'eval run job-e9 is broken: the harness failed in too many trials (the harness failed in 3 of 5 trials). Fix the cause and re-run the eval, then approve.'
+          );
+          expect(inserted()).toHaveLength(0);
+        });
+
+        it('blocks (409) with verbatim 20:32Z crash message when card.broken_kinds is crash,stable_task', async () => {
+          mockGateRow([
+            'regression',
+            null,
+            '2026-12-03 19:00:00',
+            JSON.stringify(['the harness failed in 2 of 5 trials', 'stable task extract-elf broke']),
+            'broken',
+            'crash,stable_task',
+            null,
+          ]);
+          const res = await approve('job-e9');
+          expect(res.status).toBe(409);
+          expect((res.body as { error: string }).error).toBe(
+            'eval run job-e9 is broken: the harness failed in too many trials (the harness failed in 2 of 5 trials; stable task extract-elf broke). Fix the cause and re-run the eval, then approve.'
+          );
+          expect(inserted()).toHaveLength(0);
+        });
+
+        it('allows (200) when card.verdict = broken and card.broken_kinds is stable_task only (even if reasons mention unrelated prose)', async () => {
+          mockGateRow([
+            'regression',
+            null,
+            '2026-12-03 19:00:00',
+            JSON.stringify(['stable task extract-elf broke (0/5 vs 5/5)']),
+            'broken',
+            'stable_task',
+            null,
+          ]);
+          const res = await approve('job-e9');
+          expect(res.status).toBe(200);
+          expect(inserted()).toHaveLength(1);
+          expect(inserted()[0]?.params.verdict_id).toBe('job-e9');
+        });
+
+        it('blocks (409) when card.verdict = incomplete and card.incomplete_kinds contains awaiting_integrity_review', async () => {
+          mockGateRow([
+            'incomplete',
+            null,
+            '2026-12-03 19:00:00',
+            JSON.stringify(['incomplete: awaiting integrity review (2 trial(s): t-rev-1, t-rev-2)']),
+            'incomplete',
+            null,
+            'awaiting_integrity_review',
+          ]);
+          const res = await approve('job-e9');
+          expect(res.status).toBe(409);
+          expect((res.body as { error: string }).error).toBe(
+            'eval run job-e9 is awaiting integrity review (incomplete: awaiting integrity review (2 trial(s): t-rev-1, t-rev-2)): resolve the Integrity Review queue item for those trial(s), then re-gate by repairing the gate task before approving'
+          );
+          expect(inserted()).toHaveLength(0);
+        });
+
+        it('fails closed (409) on legacy rows lacking card.verdict OR broken rows lacking card.broken_kinds', async () => {
+          // Legacy row with no card.verdict
+          mockGateRow(['improvement', null, '2026-11-01 10:00:00', '[]', null, null, null]);
+          const resLegacy = await approve('job-e9');
+          expect(resLegacy.status).toBe(409);
+          expect((resLegacy.body as { error: string }).error).toBe(
+            'eval run job-e9 predates structured integrity labels; re-gate it by repairing its gate task, then approve.'
+          );
+          expect(inserted()).toHaveLength(0);
+
+          // Broken row with missing card.broken_kinds
+          mockGateRow(['regression', null, '2026-11-01 10:00:00', '["stable task broke"]', 'broken', null, null]);
+          const resBrokenNoKinds = await approve('job-e9');
+          expect(resBrokenNoKinds.status).toBe(409);
+          expect((resBrokenNoKinds.body as { error: string }).error).toBe(
+            'eval run job-e9 predates structured integrity labels; re-gate it by repairing its gate task, then approve.'
+          );
+          expect(inserted()).toHaveLength(0);
+        });
+
+        it.each([
+          ['safe', 'no_detectable_change', null, null],
+          ['better', 'improvement', null, null],
+          ['worse', 'regression', null, null],
+          ['no_breakage', 'no_detectable_change', null, null],
+          ['inconclusive', 'no_detectable_change', null, null],
+          ['incomplete', 'incomplete', null, 'infra_timeout'],
+          ['no_baseline', 'no_baseline', null, null],
+        ])(
+          'allows (200) clean structured rung card.verdict=%s (legacy=%s)',
+          async (cardVerdict, legacyVerdict, brokenKinds, incompleteKinds) => {
+            mockGateRow([legacyVerdict, null, '2026-12-03 19:00:00', '[]', cardVerdict, brokenKinds, incompleteKinds]);
+            const res = await approve('job-e9');
+            expect(res.status).toBe(200);
+            expect(inserted()).toHaveLength(1);
+          }
+        );
       });
 
       it('refuses an unknown run_id with 400 and inserts nothing', async () => {

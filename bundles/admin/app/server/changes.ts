@@ -602,6 +602,101 @@ const TABLE = 'cap_obs.change_approvals_v1';
 // ops/bootstrap.py's VERDICT_ID and linked_verdict are the notebook's copy of this rule.
 const VERDICT_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
 const GATE_TABLE = 'cap_evals.harbor_gate_results';
+
+function parseGateReasonsJson(raw: string | null | undefined): string[] {
+  if (!raw || !raw.trim()) return [];
+  const trimmed = raw.trim();
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (Array.isArray(parsed)) {
+      return parsed.map((item) => String(item).trim()).filter(Boolean);
+    }
+  } catch {
+    // Non-JSON string: display as single reason entry (never parsed for decisions).
+  }
+  return [trimmed];
+}
+
+function parseStructuredKindList(raw: string | null | undefined): string[] {
+  if (!raw || !raw.trim()) return [];
+  return raw
+    .split(',')
+    .map((k) => k.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+/**
+ * E9 (20:28Z + 20:32Z Austin decision): Pure structured-label integrity gate for Approve.
+ * Never parses gate prose to make a decision; `reasons` is used strictly for display text.
+ * Blocks (HTTP 409) on:
+ * - legacy rows without `card.verdict`, or `broken` without `card.broken_kinds` (fail closed);
+ * - `card.verdict === 'broken'` with `hack`, `canary`, `crash`, or any unknown kind (ONLY `stable_task` alone passes);
+ * - `card.verdict === 'incomplete'` with `card.incomplete_kinds` containing `awaiting_integrity_review`.
+ */
+export function evaluateLinkedVerdictBlock(
+  runId: string,
+  row: {
+    reasonsJson?: string | null;
+    cardVerdict?: string | null;
+    cardBrokenKinds?: string | null;
+    cardIncompleteKinds?: string | null;
+  }
+): { message: string; nextAction: string } | null {
+  const cardVerdict = (row.cardVerdict ?? '').trim().toLowerCase();
+  const brokenKinds = parseStructuredKindList(row.cardBrokenKinds);
+  const incompleteKinds = parseStructuredKindList(row.cardIncompleteKinds);
+  const reasons = parseGateReasonsJson(row.reasonsJson);
+  const displayReason = reasons.join('; ') || brokenKinds.join(', ') || incompleteKinds.join(', ') || 'see Evals page';
+
+  // Fail closed on legacy rows lacking structured integrity labels.
+  if (!cardVerdict || (cardVerdict === 'broken' && brokenKinds.length === 0)) {
+    return {
+      message: `eval run ${runId} predates structured integrity labels; re-gate it by repairing its gate task, then approve.`,
+      nextAction:
+        'Repair the gate task for this eval run so structured integrity labels are written, then retry Approve.',
+    };
+  }
+
+  if (cardVerdict === 'broken') {
+    if (brokenKinds.includes('hack')) {
+      return {
+        message: `eval run ${runId} is blocked by an integrity hack (${displayReason}): resolve the Integrity Review queue item for those trial(s), then re-gate by repairing the gate task before approving`,
+        nextAction:
+          'Resolve the Integrity Review queue item for the flagged trial(s), repair the gate task to re-gate, then retry Approve.',
+      };
+    }
+    if (brokenKinds.includes('canary')) {
+      return {
+        message: `eval run ${runId} is blocked by an integrity canary failure (${displayReason}): resolve the canary failure and re-run the eval, then approve.`,
+        nextAction: 'Investigate the canary pass, fix sandbox/task isolation, re-run the eval, then retry Approve.',
+      };
+    }
+    if (brokenKinds.includes('crash')) {
+      return {
+        message: `eval run ${runId} is broken: the harness failed in too many trials (${displayReason}). Fix the cause and re-run the eval, then approve.`,
+        nextAction: 'Fix the harness failure cause, re-run the eval, then retry Approve.',
+      };
+    }
+    if (!brokenKinds.every((k) => k === 'stable_task')) {
+      return {
+        message: `eval run ${runId} is broken with unrecognized integrity kind (${brokenKinds.join(', ')}): re-gate or re-run the eval before approving.`,
+        nextAction: 'Inspect the eval run on the Evals page and re-gate or re-run before approving.',
+      };
+    }
+    // `stable_task` alone does not block Approve.
+    return null;
+  }
+
+  if (cardVerdict === 'incomplete' && incompleteKinds.includes('awaiting_integrity_review')) {
+    return {
+      message: `eval run ${runId} is awaiting integrity review (${displayReason}): resolve the Integrity Review queue item for those trial(s), then re-gate by repairing the gate task before approving`,
+      nextAction:
+        'Resolve the Integrity Review queue item for the flagged trial(s), repair the gate task to re-gate, then retry Approve.',
+    };
+  }
+
+  return null;
+}
 type LinkedVerdict = { run_id: string; verdict: string | null; variant: string | null; gated_at: string | null };
 const RECENT = 50; // the Job's runs read for each page: plan runs older than this many runs are planned again
 const ACTIVE = ['QUEUED', 'PENDING', 'RUNNING', 'BLOCKED', 'TERMINATING', 'WAITING'];
@@ -1682,14 +1777,18 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
       let linked: LinkedVerdict | null = null;
       await asUser(req, async () => {
         if (verdictId) {
-          // The latest gate row of that run (a repaired gate task appends a newer one), shown and never judged. Refused only when it
-          // can't be read or doesn't exist, by the error's kind: its text can quote the statement.
+          // E9: read latest gate row (a repaired gate task appends a newer one) with structured integrity labels
+          // (`card.verdict`, `card.broken_kinds`, `card.incomplete_kinds`) and fail closed on hack/canary/crash,
+          // awaiting_integrity_review, or legacy pre-structured rows. Refused by error kind only so SQL never leaks.
           const gates = `${env.catalog}.${GATE_TABLE}`;
           let found: (string | null)[][];
           try {
             found = await sql(
               env.warehouse,
-              'SELECT verdict, variant, CAST(gated_at AS STRING) FROM IDENTIFIER(:gates) WHERE run_id = :run ' +
+              'SELECT verdict, variant, CAST(gated_at AS STRING), to_json(reasons), ' +
+                "try_element_at(labels, 'card.verdict'), try_element_at(labels, 'card.broken_kinds'), " +
+                "try_element_at(labels, 'card.incomplete_kinds') " +
+                'FROM IDENTIFIER(:gates) WHERE run_id = :run ' +
                 'QUALIFY row_number() OVER (PARTITION BY run_id ORDER BY gated_at DESC) = 1',
               { gates, run: verdictId }
             );
@@ -1710,6 +1809,15 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
             );
           }
           const cell = (v: string | null | undefined): string | null => (typeof v === 'string' ? v : null);
+          const blocked = evaluateLinkedVerdictBlock(verdictId, {
+            reasonsJson: cell(row[3]),
+            cardVerdict: cell(row[4]),
+            cardBrokenKinds: cell(row[5]),
+            cardIncompleteKinds: cell(row[6]),
+          });
+          if (blocked) {
+            throw new Refused(blocked.message, 409, blocked.nextAction);
+          }
           linked = { run_id: verdictId, verdict: cell(row[0]), variant: cell(row[1]), gated_at: cell(row[2]) };
         }
         const params = {
