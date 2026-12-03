@@ -273,11 +273,13 @@ def test_e4_backfill_and_harbor_job_suite_digest_parity(tmp_path: Path, monkeypa
     assert raw_r1[0]["suite_digest"] != raw_r2[0]["suite_digest"]
     assert raw_r1[0]["suite_digest"] != hj_r1[0]["suite_digest"]
 
-    # 3. jobs.yml cap_record_trials passes --code-dir @kit/evals/harbor
+    # 3. jobs.yml cap_record_trials passes --code-dir @kit/evals/harbor, and harbor_job passes code_dir=a.code_dir to trial_rows.
     jobs_doc = yaml.safe_load((REPO / "bundles" / "evals" / "resources" / "jobs.yml").read_text(encoding="utf-8"))
     rec_params = jobs_doc["resources"]["jobs"]["cap_record_trials"]["tasks"][0]["python_wheel_task"]["parameters"]
     assert "--code-dir" in rec_params
     assert rec_params[rec_params.index("--code-dir") + 1] == "@kit/evals/harbor"
+    hj_src = (HARBOR_DIR / "harbor_job.py").read_text(encoding="utf-8")
+    assert "code_dir=a.code_dir" in hj_src
 
 
     # Canary-only suite falls back cleanly to hashing the canary checksum (never None).

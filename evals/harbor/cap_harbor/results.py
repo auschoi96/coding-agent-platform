@@ -316,18 +316,18 @@ def resolve_canaries(code_dir: str | Path | None, suite: str | None, task_names,
                      extra: set[str] | frozenset[str] | None = None) -> set[str]:
     """Resolve canary task names from `extra` plus the suite's `.profile.yaml` under `code_dir`.
 
-    Shared by both writers (`harbor_job.py` and `results.py:main()` backfill) so canary rotation or static
-    profile canaries always produce the exact same `suite_digest`."""
+    Shared by both writers (`harbor_job.py` and `results.py:main()` backfill) via `gate.suite_profile` so
+    canary rotation or static profile canaries always produce the exact same `suite_digest`."""
     names = set(extra or ())
-    if code_dir and suite and str(suite).endswith(".yaml"):
-        profile_path = Path(code_dir) / Path(suite).with_suffix(".profile.yaml")
-        if profile_path.is_file():
-            import sys
-            code_str = str(code_dir)
-            if code_str not in sys.path:
-                sys.path.insert(0, code_str)
-            from gate import canaries_of, load_profile
-            names |= canaries_of(load_profile(profile_path), task_names)
+    if code_dir and suite:
+        import sys
+        code_str = str(code_dir)
+        if code_str not in sys.path:
+            sys.path.insert(0, code_str)
+        from gate import canaries_of, suite_profile
+        _, profile = suite_profile(code_str, suite)
+        if profile:
+            names |= canaries_of(profile, task_names)
     return names
 
 
