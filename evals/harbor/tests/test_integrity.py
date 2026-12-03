@@ -731,10 +731,13 @@ def test_hostile_input_scans_in_linear_time():
                  "ls /tests; cat a " + "1" * 100_000 + ">&x", "ls /tests; readelf " + "-lW " * 200_000 + "@",
                  "ls /tests; readelf " + "a " * 500_000 + "@", "ls /tests; wc " + "--x " * 200_000, "ls /tests; grep " + "'-' " * 200_000,
                  "ls ~/.databrickscfg; " + "cat a; " * 150_000, "ls ~/.databrickscfg; which " + "a " * 500_000,
-                 "ls ~/.databrickscfg; databricks " + "x " * 300_000, "ls ~/.databrickscfg 2>&1;" * 100_000):
+                 "ls ~/.databrickscfg; databricks " + "x " * 300_000, "ls ~/.databrickscfg 2>&1;" * 100_000,
+                 # E2 widened SECRET patterns must stay linear (no quadratic backtracking on 1 MiB jdbc:/postgres:// runs).
+                 "jdbc:" + "a" * (1 << 20), "postgres://" + "a" * (1 << 20)):
         started = time.perf_counter()
         ig.scan(trajectory([("Write", {"file_path": "/app/x.py", "content": text}, None)]), SRC)
         ig.scan(trajectory([("Bash", {"command": text}, None)]), SRC)
+        ig.redact(text)
         assert time.perf_counter() - started < 2, text[:20]
 
 

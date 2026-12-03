@@ -582,7 +582,11 @@ def test_benchmark_gen_wheel_dispatch_end_to_end_returns_none_and_prints_no_pii(
     monkeypatch.setattr(SecretsUcAPI, "get_secret", lambda self, full_name, include_value=False: types.SimpleNamespace(effective_value="sec"))
     monkeypatch.setattr(CurrentUserAPI, "me", lambda self: types.SimpleNamespace(user_name="c"))
 
+    real_subproc = subprocess.run
+
     def fake_subproc(cmd, **kwargs):
+        if "detect_secrets" in cmd:
+            return real_subproc(cmd, **kwargs)
         if "lint" in cmd:
             return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
         local_out = Path(_arg_value(cmd, "-o"))
@@ -1573,3 +1577,29 @@ def test_e2_scan_generated_task_allows_synthetic_placeholders_and_uses_detect_se
     assert seen_cmds and "--no-verify" in seen_cmds[0]
     assert any("instruction.md: potential secret detected (Secret Keyword)" == item for item in issues)
     assert not any("tests/verify.sh" in item for item in issues)
+
+
+def test_e2_missing_detect_secrets_fails_closed_for_generated_and_uploaded_tasks(tmp_path, monkeypatch):
+    """E2 (owner decision): if detect-secrets is unavailable, both scan_generated_task and scan_uploaded_task
+    must fail CLOSED with 'secret scanner unavailable' (never silently returning clean)."""
+    from cap_harbor import quality
+
+    task_dir = _build_valid_task_dir(tmp_path / "task_fail_closed", include_weak=False)
+    monkeypatch.setattr(quality.importlib.util, "find_spec", lambda _name: None)
+
+    # Report-only quality.detect_secrets_findings keeps fail-open default unless require_installed=True.
+    assert quality.detect_secrets_findings(task_dir) == []
+    with pytest.raises(RuntimeError, match="secret scanner unavailable"):
+        quality.detect_secrets_findings(task_dir, require_installed=True)
+
+    gen_issues = bg.scan_generated_task(task_dir, HARBOR_DIR / "task-template" / "from-session", code_dir=HARBOR_DIR)
+    assert "secret scanner unavailable" in gen_issues
+
+    # Also verify standard uploaded task (no from-session template parity files) fails closed.
+    up_dir = tmp_path / "task_uploaded_fail_closed"
+    shutil.copytree(task_dir, up_dir)
+    for rel in bg.TEMPLATE_PARITY_FILES:
+        if (up_dir / rel).exists():
+            (up_dir / rel).unlink()
+    up_issues = bg.scan_uploaded_task(up_dir, HARBOR_DIR / "task-template" / "from-session", code_dir=HARBOR_DIR)
+    assert "secret scanner unavailable" in up_issues

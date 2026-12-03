@@ -576,26 +576,44 @@ def _pii_findings(text: str) -> list[str]:
     return found
 
 
+_CHECKSUM_KEY_RE = re.compile(r"(?i)\b[a-z0-9_.-]*(?:sha256|sha_256|checksum|digest|commit_sha|git_sha)\b")
+
+
+def _is_checksum_hex_line(path: Path, line_number: int | None) -> bool:
+    if not line_number or line_number < 1 or not path.is_file():
+        return False
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return False
+    if line_number > len(lines):
+        return False
+    line = lines[line_number - 1]
+    return bool(_CHECKSUM_KEY_RE.search(line))
+
+
 def _scan_task_secrets_and_pii(
     root: Path,
     issues: list[str],
     *,
     skip_rel: frozenset[str] | tuple[str, ...] = (),
 ) -> None:
-    """E2: run detect-secrets (--no-verify, via quality.py) across task files; never print matched values."""
+    """E2: run detect-secrets (--no-verify, via quality.py) across task files; fail CLOSED if unavailable."""
     from cap_harbor import quality
 
     skipped = set(skip_rel)
     try:
-        secret_hits = quality.detect_secrets_findings(root)
-    except Exception as exc:
-        issues.append(f"secret scanner failed: {type(exc).__name__}")
+        secret_hits = quality.detect_secrets_findings(root, require_installed=True)
+    except Exception:
+        issues.append("secret scanner unavailable")
         return
     for hit in secret_hits:
         rel = str(hit.get("file", "")).lstrip("./")
         if rel in skipped:
             continue
         rule = hit.get("rule") or "Secret"
+        if rule == "Hex High Entropy String" and _is_checksum_hex_line(root / rel, hit.get("line")):
+            continue
         issues.append(f"{rel}: potential secret detected ({rule})")
 
 

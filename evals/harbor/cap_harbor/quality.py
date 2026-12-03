@@ -77,15 +77,32 @@ def _run(args: list[str], cwd: Path) -> str:
     return subprocess.run([sys.executable, "-m", *args], cwd=cwd, capture_output=True, text=True).stdout
 
 
-def detect_secrets_findings(root: Path) -> list[dict]:
-    """Run detect-secrets --no-verify under root (always --no-verify so secrets are never sent to vendor APIs)."""
+def detect_secrets_findings(root: Path, *, require_installed: bool = False) -> list[dict]:
+    """Run detect-secrets --no-verify under root (always --no-verify so secrets are never sent to vendor APIs).
+
+    When `require_installed=True` (task-gate callers in benchmark_gen.py), missing detect-secrets, a non-zero exit,
+    or invalid JSON raises RuntimeError so the task gate fails CLOSED with 'secret scanner unavailable'."""
     if not root.is_dir() or not any(root.rglob("*")):
         return []
     if importlib.util.find_spec("detect_secrets") is None:
+        if require_installed:
+            raise RuntimeError("secret scanner unavailable: detect-secrets is not installed")
+        return []
+    args = ["detect_secrets", "scan", "--all-files", "--no-verify", "."]
+    raw = _run(args, root)
+    if require_installed and not raw.strip():
+        raise RuntimeError("secret scanner unavailable: detect-secrets produced no output")
+    try:
+        secrets = json.loads(raw or "{}")
+    except ValueError as exc:
+        if require_installed:
+            raise RuntimeError("secret scanner unavailable: invalid detect-secrets output") from exc
+        return []
+    if not isinstance(secrets, dict):
+        if require_installed:
+            raise RuntimeError("secret scanner unavailable: unexpected detect-secrets output")
         return []
     out = []
-    raw = _run(["detect_secrets", "scan", "--all-files", "--no-verify", "."], root)
-    secrets = json.loads(raw or "{}")
     for file, found in (secrets.get("results") or {}).items():
         for f in found:
             # The hash identifies the secret without storing it.

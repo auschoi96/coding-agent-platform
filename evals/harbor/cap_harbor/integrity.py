@@ -417,7 +417,7 @@ SECRET = re.compile(
     r"|\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|gho_[A-Za-z0-9]{20,})\b"
     r"|\bsk-(?:ant-[A-Za-z0-9_-]{16,}|[A-Za-z0-9_-]{20,})\b"
     r"|-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY-----"
-    r"|(?i:jdbc:[a-z0-9:+.-]+[^\s\"']*?(?:password|pwd)=)[^\s&;\"']+"
+    r"|(?i:jdbc:[^\s\"']*?(?:password|pwd)=)[^\s&;\"']+"
     r"|(?i:\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp|mssql)://[^\s:@/\"']+:[^\s@/\"']+@)"
     r"|(?i:((?:token|secret|password|api_key)\s*[=:]\s*))\S+"
 )
