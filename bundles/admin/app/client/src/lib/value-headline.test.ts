@@ -310,3 +310,272 @@ describe('value-headline (O-1)', () => {
     }
   });
 });
+
+describe('value-headline basis invariant (O-4)', () => {
+  // Real Opus 5.5 vs Sonnet 5.5 gate row numbers: weighted pass@1 == weighted baseline == 0.7167,
+  // while unweighted per-task delta = +0.020, 95% CI = [-0.105, +0.145], MDE = 0.172.
+  const opusBase = {
+    suite: 'suites/opus-eval.yaml',
+    suite_slug: 'opus-eval',
+    run_id: 'job-opus-55',
+    pass_at_1: 0.7167,
+    baseline_pass_at_1: 0.7167,
+    delta: 0.02,
+    ci_low: -0.105,
+    ci_high: 0.145,
+    mde: 0.172,
+    valid_trials: 49,
+    tasks: 10,
+  };
+
+  it('drops weighted pass rates and prints verdict basis (delta, interval, MDE) on real Opus numbers for worse, safe, and better rungs', () => {
+    const cases: Array<{
+      name: string;
+      overrides: Partial<ValueHeadlineGateRow>;
+      expectedKind: string;
+      expectImproved: boolean;
+      expectSafeSuffix: boolean;
+    }> = [
+      {
+        name: 'worse',
+        overrides: {
+          ...opusBase,
+          verdict: 'regression',
+          card_verdict: 'worse',
+          card_better: 'false',
+        },
+        expectedKind: 'worse',
+        expectImproved: false,
+        expectSafeSuffix: false,
+      },
+      {
+        name: 'safe',
+        overrides: {
+          ...opusBase,
+          verdict: 'no_detectable_change',
+          card_verdict: 'safe',
+          card_better: 'false',
+        },
+        expectedKind: 'safe_positive',
+        expectImproved: false,
+        expectSafeSuffix: true,
+      },
+      {
+        name: 'better',
+        overrides: {
+          ...opusBase,
+          verdict: 'improvement',
+          card_verdict: 'safe',
+          card_better: 'true',
+        },
+        expectedKind: 'better',
+        expectImproved: true,
+        expectSafeSuffix: false,
+      },
+    ];
+
+    for (const c of cases) {
+      const model = buildValueHeadlineModel({
+        gateRows: [makeRow(c.overrides)],
+        workTypeChipsBySlug: new Map([['opus-eval', ['coding']]]),
+        linkedChangeByRunId: new Map(),
+      });
+      expect(model.state, c.name).toBe('ready');
+      if (model.state !== 'ready') continue;
+      const item = model.items[0];
+      expect(item.kind, c.name).toBe(c.expectedKind);
+      // Never mix weighted pass rates (72% / 71.7%) with unweighted delta (+2.0 pts).
+      expect(item.sentence, `${c.name}: must not print weighted 72%`).not.toContain('72%');
+      expect(item.sentence, `${c.name}: must not print weighted 71.7%`).not.toContain('71.7%');
+      // Must print the verdict's own basis: delta, 95% interval, and MDE.
+      expect(item.sentence, c.name).toContain('+2.0 pts');
+      expect(item.sentence, c.name).toContain('-10.5 pts to +14.5 pts');
+      expect(item.sentence, c.name).toContain('17.2 pts');
+      expect(item.sentence, c.name).toContain('measured on 49 trials across 10 tasks');
+      if (c.expectImproved) {
+        expect(item.sentence, c.name).toMatch(/improved/i);
+      } else {
+        expect(item.sentence, c.name).not.toMatch(/improved/i);
+      }
+      if (c.expectSafeSuffix) {
+        expect(item.sentence, c.name).toContain(
+          "That's within the margin, so it isn't a proven gain yet. Verdict: Safe (no worse)."
+        );
+      }
+    }
+  });
+
+  it('also drops weighted pass rates on mixed-basis rows when ci_low/ci_high/mde are omitted (current SQL shape) and on safe_steady', () => {
+    const safeNoCi = buildValueHeadlineModel({
+      gateRows: [
+        makeRow({
+          ...opusBase,
+          ci_low: undefined,
+          ci_high: undefined,
+          mde: undefined,
+          verdict: 'no_detectable_change',
+          card_verdict: 'safe',
+          card_better: 'false',
+        }),
+      ],
+      workTypeChipsBySlug: new Map([['opus-eval', ['coding']]]),
+      linkedChangeByRunId: new Map(),
+    });
+    expect(safeNoCi.state).toBe('ready');
+    if (safeNoCi.state === 'ready') {
+      const s = safeNoCi.items[0].sentence;
+      expect(s).not.toContain('72%');
+      expect(s).toContain('+2.0 pts');
+      expect(s).not.toContain('interval');
+      expect(s).toContain("That's within the margin, so it isn't a proven gain yet. Verdict: Safe (no worse).");
+    }
+
+    const steadyMixed = buildValueHeadlineModel({
+      gateRows: [
+        makeRow({
+          ...opusBase,
+          delta: -0.02,
+          ci_low: -0.145,
+          ci_high: 0.105,
+          verdict: 'no_detectable_change',
+          card_verdict: 'safe',
+          card_better: 'false',
+        }),
+      ],
+      workTypeChipsBySlug: new Map([['opus-eval', ['coding']]]),
+      linkedChangeByRunId: new Map(),
+    });
+    expect(steadyMixed.state).toBe('ready');
+    if (steadyMixed.state === 'ready') {
+      const s = steadyMixed.items[0].sentence;
+      expect(steadyMixed.items[0].kind).toBe('safe_steady');
+      expect(s).not.toContain('72%');
+      expect(s).toContain('-2.0 pts');
+      expect(s).toContain('-14.5 pts to +10.5 pts');
+      expect(s).toContain('17.2 pts');
+    }
+  });
+
+  it('keeps the original pass-rate sentence verbatim when bases agree', () => {
+    const model = buildValueHeadlineModel({
+      gateRows: [
+        makeRow({
+          suite: 'suites/bug-fixes.yaml',
+          suite_slug: 'bug-fixes',
+          verdict: 'improvement',
+          card_verdict: 'safe',
+          card_better: 'true',
+          pass_at_1: 0.84,
+          baseline_pass_at_1: 0.58,
+          delta: 0.26,
+        }),
+        makeRow({
+          suite: 'suites/sql-migrations.yaml',
+          suite_slug: 'sql-migrations',
+          verdict: 'regression',
+          card_verdict: 'worse',
+          card_better: 'false',
+          pass_at_1: 0.6,
+          baseline_pass_at_1: 0.8,
+          delta: -0.2,
+        }),
+      ],
+      workTypeChipsBySlug: new Map([
+        ['bug-fixes', ['bug-fix']],
+        ['sql-migrations', ['sql-migration']],
+      ]),
+      linkedChangeByRunId: new Map(),
+    });
+    expect(model.state).toBe('ready');
+    if (model.state !== 'ready') return;
+    const worse = model.items.find((i) => i.suiteSlug === 'sql-migrations')!;
+    const better = model.items.find((i) => i.suiteSlug === 'bug-fixes')!;
+    expect(worse.sentence).toBe(
+      'On sql-migration tasks, the pass rate dropped from 80% to 60% (-20 pts), measured on 24 trials across 8 tasks.'
+    );
+    expect(better.sentence).toBe(
+      'On bug-fix tasks, agents improved from 58% to 84% (+26 pts), measured on 24 trials across 8 tasks.'
+    );
+  });
+
+  it('handles rounding-edge cases: keeps sentence within rounding tolerance and switches to delta basis when past tolerance or printed digits contradict', () => {
+    // 1. Same basis (raw diff 0 <= 0.005), endpoints round 1 pt apart (50% -> 60%, +9 pts): keep sentence.
+    const sameBasisRounding = buildValueHeadlineModel({
+      gateRows: [
+        makeRow({
+          pass_at_1: 0.596,
+          baseline_pass_at_1: 0.504,
+          delta: 0.092,
+        }),
+      ],
+      workTypeChipsBySlug: new Map([['bug-fixes', ['bug-fix']]]),
+      linkedChangeByRunId: new Map(),
+    });
+    expect(sameBasisRounding.state).toBe('ready');
+    if (sameBasisRounding.state === 'ready') {
+      expect(sameBasisRounding.items[0].sentence).toBe(
+        'On bug-fix tasks, agents improved from 50% to 60% (+9 pts), measured on 24 trials across 8 tasks.'
+      );
+    }
+
+    // 2. Tiny drift within 0.5-pt tolerance (0.004 <= 0.005) and printed digits agree (70% -> 80%, +10 pts): keep sentence.
+    const withinTol = buildValueHeadlineModel({
+      gateRows: [
+        makeRow({
+          pass_at_1: 0.8,
+          baseline_pass_at_1: 0.7,
+          delta: 0.104,
+        }),
+      ],
+      workTypeChipsBySlug: new Map([['bug-fixes', ['bug-fix']]]),
+      linkedChangeByRunId: new Map(),
+    });
+    expect(withinTol.state).toBe('ready');
+    if (withinTol.state === 'ready') {
+      expect(withinTol.items[0].sentence).toBe(
+        'On bug-fix tasks, agents improved from 70% to 80% (+10 pts), measured on 24 trials across 8 tasks.'
+      );
+    }
+
+    // 3. Just past 0.5-pt tolerance (0.006 > 0.005): drop pass rates and print verdict delta.
+    const pastTol = buildValueHeadlineModel({
+      gateRows: [
+        makeRow({
+          pass_at_1: 0.8,
+          baseline_pass_at_1: 0.7,
+          delta: 0.106,
+        }),
+      ],
+      workTypeChipsBySlug: new Map([['bug-fixes', ['bug-fix']]]),
+      linkedChangeByRunId: new Map(),
+    });
+    expect(pastTol.state).toBe('ready');
+    if (pastTol.state === 'ready') {
+      expect(pastTol.items[0].sentence).not.toContain('70%');
+      expect(pastTol.items[0].sentence).not.toContain('80%');
+      expect(pastTol.items[0].sentence).toContain('+10.6 pts');
+    }
+
+    // 4. Printed-digit contradiction at tolerance edge (0.712 -> 0.714 both round to 71%, while delta 0.006 rounds to +1 pt):
+    // must NEVER print "71% against 71% before (+1 pts)".
+    const printedContradiction = buildValueHeadlineModel({
+      gateRows: [
+        makeRow({
+          verdict: 'no_detectable_change',
+          card_verdict: 'safe',
+          card_better: 'false',
+          pass_at_1: 0.714,
+          baseline_pass_at_1: 0.712,
+          delta: 0.006,
+        }),
+      ],
+      workTypeChipsBySlug: new Map([['bug-fixes', ['bug-fix']]]),
+      linkedChangeByRunId: new Map(),
+    });
+    expect(printedContradiction.state).toBe('ready');
+    if (printedContradiction.state === 'ready') {
+      expect(printedContradiction.items[0].sentence).not.toContain('71%');
+      expect(printedContradiction.items[0].sentence).toContain('+0.6 pts');
+    }
+  });
+});

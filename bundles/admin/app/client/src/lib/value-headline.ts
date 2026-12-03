@@ -8,6 +8,9 @@ export interface ValueHeadlineGateRow {
   pass_at_1: number;
   baseline_pass_at_1: number | null;
   delta: number | null;
+  ci_low?: number | null;
+  ci_high?: number | null;
+  mde?: number | null;
   est_list_cost_per_success: number | null;
   gated_at: string;
   valid_trials?: number | null;
@@ -79,11 +82,63 @@ const STARTER_SUITE_RE = /^(?:smoke|starter|canary|calibrated|core|default)(?:[-
 
 export const MAX_HEADLINE_ROWS = 3;
 
+/**
+ * Half of one printed percentage point (0.5 pts = 0.005) for 0-decimal `%` / `pts` headlines.
+ * When `|pass_at_1 - baseline_pass_at_1 - delta|` exceeds this (e.g. work-type-weighted pass rates vs
+ * unweighted per-task delta in `gate.py`), a sentence must never mix both bases.
+ */
+export const HEADLINE_BASIS_TOLERANCE = 0.005;
+
+export function headlineBasesAgree(passAt1: number, baselinePassAt1: number, delta: number): boolean {
+  if (!Number.isFinite(passAt1) || !Number.isFinite(baselinePassAt1) || !Number.isFinite(delta)) {
+    return false;
+  }
+  if (Math.abs(passAt1 - baselinePassAt1 - delta) > HEADLINE_BASIS_TOLERANCE + 1e-9) {
+    return false;
+  }
+  // Guard against printed-digit contradictions at the rounding boundary (e.g. "71% against 71% before (+1 pts)"
+  // or printed rates moving opposite to the printed delta).
+  const printedGap = Math.round(passAt1 * 100) - Math.round(baselinePassAt1 * 100);
+  const printedDelta = Math.round(delta * 100);
+  if (printedGap === 0 && printedDelta !== 0) return false;
+  if (printedGap !== 0 && printedDelta !== 0 && Math.sign(printedGap) !== Math.sign(printedDelta)) return false;
+  return true;
+}
+
 function formatSignedPts(delta: number): string {
   const pts = Math.round(delta * 100);
   if (pts > 0) return `+${pts} pts`;
   if (pts < 0) return `${pts} pts`;
   return '0 pts';
+}
+
+function formatSignedPtsOneDecimal(value: number): string {
+  const pts = value * 100;
+  const normalized = Math.abs(pts) < 0.05 ? 0 : pts;
+  const sign = normalized > 0 ? '+' : '';
+  return `${sign}${normalized.toFixed(1)} pts`;
+}
+
+function formatPtsOneDecimal(value: number): string {
+  return `${(Math.abs(value) * 100).toFixed(1)} pts`;
+}
+
+function verdictUncertaintyParts(row: ValueHeadlineGateRow): string[] {
+  const parts: string[] = [];
+  if (
+    row.ci_low !== undefined &&
+    row.ci_low !== null &&
+    Number.isFinite(row.ci_low) &&
+    row.ci_high !== undefined &&
+    row.ci_high !== null &&
+    Number.isFinite(row.ci_high)
+  ) {
+    parts.push(`95% interval ${formatSignedPtsOneDecimal(row.ci_low)} to ${formatSignedPtsOneDecimal(row.ci_high)}`);
+  }
+  if (row.mde !== undefined && row.mde !== null && Number.isFinite(row.mde)) {
+    parts.push(`smallest detectable change ${formatPtsOneDecimal(row.mde)}`);
+  }
+  return parts;
 }
 
 function formatMeasuredTrials(trials: number | null, tasks: number | null): string {
@@ -153,6 +208,14 @@ function classifyLatestRun(
   const baselineText = hasBaseline ? pct(row.baseline_pass_at_1) : null;
   const hasDelta = row.delta !== null && Number.isFinite(row.delta);
   const deltaPts = hasDelta ? formatSignedPts(row.delta!) : null;
+  const basesAgree =
+    hasBaseline && hasDelta ? headlineBasesAgree(row.pass_at_1, row.baseline_pass_at_1!, row.delta!) : true;
+  const deltaPts1 = hasDelta ? formatSignedPtsOneDecimal(row.delta!) : null;
+  const uncertainty = verdictUncertaintyParts(row);
+  const uncertaintyParens = uncertainty.length > 0 ? ` (${uncertainty.join('; ')})` : '';
+  const deltaDetailParens = deltaPts1
+    ? ` (${[`per-task change ${deltaPts1}`, ...uncertainty].join('; ')})`
+    : uncertaintyParens;
   const estListCostLabel = `Est. list cost per solved task: ${costPerPass(row.est_list_cost_per_success)}`;
   const medianTimeLabel =
     row.p50_sec !== null && Number.isFinite(row.p50_sec)
@@ -182,7 +245,9 @@ function classifyLatestRun(
     verdictLabel = 'Worse';
     sentence =
       hasBaseline && deltaPts
-        ? `On ${subject} tasks, the pass rate dropped from ${baselineText} to ${passText} (${deltaPts}), ${trialsText}.`
+        ? basesAgree
+          ? `On ${subject} tasks, the pass rate dropped from ${baselineText} to ${passText} (${deltaPts}), ${trialsText}.`
+          : `On ${subject} tasks, the evaluation was worse than baseline${deltaDetailParens}, ${trialsText}.`
         : `On ${subject} tasks, the pass rate dropped to ${passText}, ${trialsText}.`;
     nextActionLabel = 'Next: open Evaluations';
     nextActionTo = '/evals';
@@ -191,18 +256,25 @@ function classifyLatestRun(
     kind = 'better';
     tone = 'good';
     verdictLabel = 'Better';
-    sentence = `On ${subject} tasks, agents improved from ${baselineText} to ${passText} (${deltaPts}), ${trialsText}.`;
+    sentence = basesAgree
+      ? `On ${subject} tasks, agents improved from ${baselineText} to ${passText} (${deltaPts}), ${trialsText}.`
+      : `On ${subject} tasks, per-task pass rate improved by ${deltaPts1} against baseline${uncertaintyParens}, ${trialsText}.`;
   } else if (v.rung === 'safe' && hasBaseline && hasDelta && row.delta! > 0) {
     kind = 'safe_positive';
     tone = 'good';
     verdictLabel = 'Safe (no worse)';
     showVerdictInMeta = false;
-    sentence = `On ${subject} tasks, the pass rate was ${passText} against ${baselineText} before (${deltaPts}), ${trialsText}. That's within the margin, so it isn't a proven gain yet. Verdict: Safe (no worse).`;
+    sentence = basesAgree
+      ? `On ${subject} tasks, the pass rate was ${passText} against ${baselineText} before (${deltaPts}), ${trialsText}. That's within the margin, so it isn't a proven gain yet. Verdict: Safe (no worse).`
+      : `On ${subject} tasks, per-task change vs baseline was ${deltaPts1}${uncertaintyParens}, ${trialsText}. That's within the margin, so it isn't a proven gain yet. Verdict: Safe (no worse).`;
   } else if (v.rung === 'safe' && hasBaseline) {
     kind = 'safe_steady';
     tone = 'good';
     verdictLabel = 'Safe (no worse)';
-    sentence = `On ${subject} tasks, agents held steady at ${passText} (${baselineText} before, within the margin), ${trialsText}.`;
+    sentence =
+      hasDelta && !basesAgree
+        ? `On ${subject} tasks, agents held steady within the margin${deltaDetailParens}, ${trialsText}.`
+        : `On ${subject} tasks, agents held steady at ${passText} (${baselineText} before, within the margin), ${trialsText}.`;
   } else if (v.rung === 'no_baseline' || !hasBaseline) {
     kind = 'no_baseline';
     tone = 'neutral';
