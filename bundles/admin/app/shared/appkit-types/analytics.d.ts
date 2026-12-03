@@ -293,6 +293,14 @@ declare module "@databricks/appkit-ui/react" {
           baseline_pass_at_1: number;
           /** Mean per-task difference in pass rate against the baseline. */
           delta: number;
+          /** @sqlType DOUBLE */
+          ci_low: number;
+          /** @sqlType DOUBLE */
+          ci_high: number;
+          /** Tasks with at least one counted trial: valid, with a reward, and no fallback. */
+          tasks: number;
+          /** Tasks that passed every valid baseline trial and failed in this run. */
+          stable_tasks_broken: unknown[];
           /** @sqlType BIGINT */
           valid_trials: number;
           /** Trials whose reward doesn't measure the agent, first attempts of re-run trials included. */
@@ -310,9 +318,45 @@ declare module "@databricks/appkit-ui/react" {
           /** @sqlType STRING */
           card_margin: string;
           /** @sqlType STRING */
+          card_broken: string;
+          /** @sqlType STRING */
           card_comparison: string;
           /** @sqlType STRING */
           card_arm: string;
+          /** @sqlType STRING */
+          measurement_group: string;
+          /** @sqlType STRING */
+          suite_role: string;
+          /** @sqlType STRING */
+          launch_mode: string;
+          /** @sqlType STRING */
+          pre_registered_claim: string;
+          /** @sqlType STRING */
+          planned_power: string;
+          /** @sqlType STRING */
+          guard_catch_15pt: string;
+          /** @sqlType STRING */
+          sample_seed: string;
+          /** @sqlType STRING */
+          sample_draws: string;
+          /** @sqlType STRING */
+          measurement_group_roles: string;
+          /** @sqlType STRING */
+          false_approve_rate: string;
+          /** @sqlType STRING */
+          false_block_rate: string;
+          /** @sqlType STRING */
+          guard_false_alarm_rate: string;
+          /** @sqlType STRING */
+          card_tie_kind: string;
+          /** @sqlType STRING */
+          card_tie_task: string;
+          /** @sqlType STRING */
+          card_tie_score: string;
+          /** @sqlType STRING */
+          card_tie_attempts: string;
+          /** @sqlType STRING */
+          card_tie_min_attempts: string;
         }>;
       };
     gateway_24h: {

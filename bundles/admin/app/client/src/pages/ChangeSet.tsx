@@ -3,6 +3,7 @@ import { Link, useParams } from 'react-router';
 import { Badge, Button } from '@databricks/appkit-ui/react';
 import { ArrowLeft, ChevronDown, Sparkles } from 'lucide-react';
 import { CAP_OPEN_ASSISTANT_EVENT } from '@/components/GettingStartedCard';
+import { MeasurementGroupCard } from '@/components/MeasurementGroupCard';
 import {
   ExternalLink,
   Failed,
@@ -28,6 +29,7 @@ import {
 import { changeSetNextStep, changeSetSteps } from '@/lib/steps';
 import { cn } from '@/lib/utils';
 import { summarizePlanCard } from '../../../shared/plain-card';
+import type { MeasurementGroupSummary } from '../../../shared/measurement-group';
 import { detectInvisibleUnicode, formatInvisibleCodePoint, isInvisibleDisplayChar } from '../../../shared/change-types';
 import { PAGE_PLAIN_COPY } from '../../../shared/tour-content';
 export { detectInvisibleUnicode };
@@ -73,7 +75,13 @@ function extractErrorFields(body: unknown, fallback: string): { error: string; n
 }
 
 // The eval run an approval linked, as the server read it (the latest gate row of that run_id).
-type LinkedVerdict = { run_id: string; verdict: string | null; variant: string | null; gated_at: string | null };
+type LinkedVerdict = {
+  run_id: string;
+  verdict: string | null;
+  variant: string | null;
+  gated_at: string | null;
+  measurementGroup?: MeasurementGroupSummary | null;
+};
 type ActionOut = { run?: number; verdict?: LinkedVerdict | null };
 
 // A POST to one of the change set's actions: its action in a header, so a cross-site form can't send it.
@@ -885,6 +893,9 @@ export function ChangeSetPage() {
                   {linked.verdict ?? 'none recorded'}, variant {linked.variant ?? 'as shipped'}
                   {linked.gated_at ? `, gated ${linked.gated_at}` : ''}.
                 </div>
+              )}
+              {(linked?.measurementGroup ?? data.linkedMeasurementGroup) && (
+                <MeasurementGroupCard summary={(linked?.measurementGroup ?? data.linkedMeasurementGroup)!} compact />
               )}
               <label className="block space-y-1">
                 <span className="text-xs font-medium">Eval run this approval relied on (optional)</span>

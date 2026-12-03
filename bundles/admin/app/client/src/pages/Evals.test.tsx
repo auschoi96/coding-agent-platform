@@ -21,6 +21,8 @@ vi.mock('@databricks/appkit-ui/react', () => {
     return MockUi;
   };
   return {
+    Alert: passthrough('div'),
+    AlertDescription: passthrough('div'),
     Badge: passthrough('span'),
     Button: passthrough('button'),
     Card: passthrough('div'),
@@ -502,6 +504,127 @@ describe('EvalsPage (III-4 & III-6)', () => {
     // Agreeing row preserves 90% and +0.10
     expect(html).toContain('90%');
     expect(html).toContain('+0.10');
+  });
+
+  it('E8: renders the 3-line MeasurementGroupCard on EvalsPage when gate_results rows carry measurement_group + suite_role', () => {
+    queryState.set('integrity_summary', okState([{ trials_scanned: 40, hack: 0, suspicious: 0, no_trajectory: 0 }]));
+    queryState.set(
+      'quality_summary',
+      okState([{ trials: 0, lint_new: 0, security_new_high: 0, secrets_new: 0, trials_with_extra_files: 0 }])
+    );
+    queryState.set('eval_arm_latency', okState([]));
+    queryState.set('eval_run_metrics', okState([]));
+    queryState.set('session_failure_clusters', okState([]));
+    queryState.set(
+      'gate_results',
+      okState([
+        {
+          run_id: 'job-e8-val',
+          harness: 'claude-code',
+          model: 'test_cat.cap_gateway.coding_opus',
+          variant: '',
+          suite: 'suites/value-random-16.yaml',
+          trigger: 'one_time',
+          verdict: 'improvement',
+          reasons: [],
+          mde: 0.08,
+          pass_at_1: 0.84,
+          baseline_pass_at_1: 0.7,
+          delta: 0.14,
+          ci_low: 0.032,
+          ci_high: 0.248,
+          tasks: 16,
+          stable_tasks_broken: [],
+          valid_trials: 80,
+          excluded_trials: 0,
+          est_list_cost_per_success: 0.25,
+          gated_at: '2026-12-03T18:00:00Z',
+          card_verdict: 'safe',
+          card_better: 'true',
+          card_costs_more: null,
+          card_margin: '0.10',
+          card_broken: 'no',
+          card_comparison: null,
+          card_arm: null,
+          measurement_group: 'act-e8-1',
+          suite_role: 'value',
+          launch_mode: 'measure_first',
+          pre_registered_claim: 'better',
+          planned_power: '0.82',
+          guard_catch_15pt: null,
+          sample_seed: '42',
+          sample_draws: '1',
+          measurement_group_roles: 'value,guard',
+          false_approve_rate: null,
+          false_block_rate: null,
+          guard_false_alarm_rate: null,
+          card_tie_kind: null,
+          card_tie_task: null,
+          card_tie_score: null,
+          card_tie_attempts: null,
+          card_tie_min_attempts: null,
+        },
+        {
+          run_id: 'job-e8-grd',
+          harness: 'claude-code',
+          model: 'test_cat.cap_gateway.coding_opus',
+          variant: '',
+          suite: 'suites/guard.yaml',
+          trigger: 'one_time',
+          verdict: 'no_detectable_change',
+          reasons: [],
+          mde: 0.05,
+          pass_at_1: 1.0,
+          baseline_pass_at_1: 1.0,
+          delta: 0,
+          ci_low: -0.02,
+          ci_high: 0.02,
+          tasks: 8,
+          stable_tasks_broken: [],
+          valid_trials: 40,
+          excluded_trials: 0,
+          est_list_cost_per_success: 0.1,
+          gated_at: '2026-12-03T17:59:00Z',
+          card_verdict: 'safe',
+          card_better: 'false',
+          card_costs_more: null,
+          card_margin: '0.10',
+          card_broken: 'no',
+          card_comparison: null,
+          card_arm: null,
+          measurement_group: 'act-e8-1',
+          suite_role: 'guard',
+          launch_mode: 'measure_first',
+          pre_registered_claim: 'better',
+          planned_power: null,
+          guard_catch_15pt: '0.82',
+          sample_seed: null,
+          sample_draws: null,
+          measurement_group_roles: 'value,guard',
+          false_approve_rate: null,
+          false_block_rate: null,
+          guard_false_alarm_rate: null,
+          card_tie_kind: null,
+          card_tie_task: null,
+          card_tie_score: null,
+          card_tie_attempts: null,
+          card_tie_min_attempts: null,
+        },
+      ])
+    );
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <EvalsPage />
+      </MemoryRouter>
+    );
+    expect(html).toContain('act-e8-1');
+    expect(html).toContain('1. Decision (value):');
+    expect(html).toContain('Value Δ = +14.0 points [+3.2, +24.8]');
+    expect(html).toContain('2. Guard:');
+    expect(html).toContain('no breakage detected (catches a 15-point easy-task drop about 82% of the time)');
+    expect(html).toContain('3. Diagnostic:');
+    expect(html).toContain('Approve-eligible');
   });
 });
 

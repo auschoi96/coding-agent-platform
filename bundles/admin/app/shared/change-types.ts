@@ -1,6 +1,8 @@
 // What the change-set routes (server/changes.ts, M7 + Finding 0) send the pages: plan envelopes, summaries, approvals,
 // and OBO-verified verbatim text files for approval-time inspection (binary files and tampered hashes refused).
 
+import type { MeasurementGroupSummary } from './measurement-group';
+
 export interface StageCard {
   counts: Record<string, number>;
   deletes_and_replaces: string[];
@@ -89,6 +91,7 @@ export interface ChangeDetail {
   jobRelease: string | null;
   active: RunView[];
   can: { plan: string | null; approve: string | null; apply: string | null }; // null: allowed; else why not
+  linkedMeasurementGroup?: MeasurementGroupSummary | null;
 }
 
 export interface ChangeList {

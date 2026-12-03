@@ -73,6 +73,7 @@ import { CAP_OPEN_ASSISTANT_EVENT } from '@/components/GettingStartedCard';
 import { installTestDom, mountReact } from '@/lib/test-dom';
 import { PAGE_PLAIN_COPY } from '../../../shared/tour-content';
 import { extractEvalRunIdFromNote } from '@/lib/changes';
+import { combineGroupVerdicts } from '../../../shared/measurement-group';
 import { ChangeSetPage, MAX_FILE_DISPLAY_LINES, detectInvisibleUnicode, renderWithVisibleUnicode } from './ChangeSet';
 
 const SAMPLE_SHA = '11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff';
@@ -1139,5 +1140,59 @@ describe('ChangeSetPage full applied inputs digest', () => {
     } finally {
       dom.cleanup();
     }
+  });
+
+  it('E8: renders the 3-line MeasurementGroupCard on ChangeSetPage when linkedMeasurementGroup is present', () => {
+    const groupSummary = combineGroupVerdicts({
+      groupId: 'grp-cs-1',
+      rows: [
+        {
+          run_id: 'job-cs-val',
+          suite: 'suites/value-random-16.yaml',
+          suite_role: 'value',
+          measurement_group: 'grp-cs-1',
+          launch_mode: 'measure_first',
+          pre_registered_claim: 'better',
+          verdict: 'improvement',
+          card_verdict: 'safe',
+          card_better: 'true',
+          card_margin: '0.10',
+          delta: 0.14,
+          ci_low: 0.032,
+          ci_high: 0.248,
+          tasks: 16,
+          valid_trials: 80,
+          excluded_trials: 0,
+        },
+      ],
+    });
+    jsonState.set('/api/cc/change-sets/chg-e8-group?n=0', {
+      data: {
+        ...BASE_DETAIL,
+        change: { ...BASE_DETAIL.change, id: 'chg-e8-group' },
+        linkedMeasurementGroup: groupSummary,
+      },
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+    jsonState.set('/api/cc/changes/chg-e8-group/files', {
+      data: null,
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/change-sets/chg-e8-group']}>
+        <Routes>
+          <Route path="/change-sets/:id" element={<ChangeSetPage />} />
+        </Routes>
+      </MemoryRouter>
+    );
+    expect(html).toContain('grp-cs-1');
+    expect(html).toContain('1. Decision (value):');
+    expect(html).toContain('Value Δ = +14.0 points [+3.2, +24.8]');
+    expect(html).toContain('Better = the 95% interval is above 0, not a size.');
   });
 });

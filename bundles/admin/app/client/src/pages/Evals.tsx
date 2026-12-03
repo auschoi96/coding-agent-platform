@@ -24,6 +24,7 @@ import {
 } from '@databricks/appkit-ui/react';
 import { Award, ClipboardCheck, FileCheck2, HelpCircle, Rocket, ShieldCheck, X } from 'lucide-react';
 import { DraftRunWatch } from '@/components/DraftRunWatch';
+import { MeasurementGroupCard } from '@/components/MeasurementGroupCard';
 import {
   DataState,
   ExternalLink,
@@ -36,6 +37,7 @@ import {
   SwrBadge,
 } from '@/components/ui';
 import type { DraftStartResponse } from '../../../shared/draft-types';
+import { extractMeasurementGroups } from '../../../shared/measurement-group';
 import { PAGE_PLAIN_COPY } from '../../../shared/tour-content';
 import { NO_PARAMS, useCatalogParams, useKit, workspaceLink } from '@/lib/kit';
 import { useSwrAnalyticsQuery, useSwrReviewQueue } from '@/lib/swr-query';
@@ -293,6 +295,7 @@ export function EvalsPage() {
   const latestVerdict = latest ? gateVerdict(latest) : null;
   const latestReasons = latest ? reasonLines(latest.reasons) : [];
   const latestMissable = latest && latestVerdict ? missableDrop(latestVerdict.rung, latest.mde) : null;
+  const measurementGroups = useMemo(() => extractMeasurementGroups(gate.data ?? []), [gate.data]);
 
   const [promoteTarget, setPromoteTarget] = useState<PromoteTarget | null>(null);
   const [promoteChangeId, setPromoteChangeId] = useState('');
@@ -532,6 +535,14 @@ export function EvalsPage() {
       </div>
 
       <Integrity />
+
+      {measurementGroups.length > 0 && (
+        <div className="space-y-3" data-testid="evals-measurement-groups">
+          {measurementGroups.map((group) => (
+            <MeasurementGroupCard key={group.groupId} summary={group} />
+          ))}
+        </div>
+      )}
 
       {latest && latestVerdict && (
         <Card className={cn('gap-0 py-0 overflow-hidden shadow-xs border-l-4', borderByTone[latestVerdict.tone])}>
