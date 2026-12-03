@@ -17,6 +17,7 @@ versions; without --table it prints the rows.
 import argparse
 import difflib
 import fnmatch
+import importlib.util
 import json
 import re
 import subprocess
@@ -76,6 +77,23 @@ def _run(args: list[str], cwd: Path) -> str:
     return subprocess.run([sys.executable, "-m", *args], cwd=cwd, capture_output=True, text=True).stdout
 
 
+def detect_secrets_findings(root: Path) -> list[dict]:
+    """Run detect-secrets --no-verify under root (always --no-verify so secrets are never sent to vendor APIs)."""
+    if not root.is_dir() or not any(root.rglob("*")):
+        return []
+    if importlib.util.find_spec("detect_secrets") is None:
+        return []
+    out = []
+    raw = _run(["detect_secrets", "scan", "--all-files", "--no-verify", "."], root)
+    secrets = json.loads(raw or "{}")
+    for file, found in (secrets.get("results") or {}).items():
+        for f in found:
+            # The hash identifies the secret without storing it.
+            out.append({"tool": "detect-secrets", "rule": f["type"], "file": file, "line": f.get("line_number"),
+                        "message": f.get("hashed_secret", ""), "severity": None})
+    return out
+
+
 def findings(root: Path) -> list[dict]:
     """ruff, Bandit and detect-secrets findings under root: tool, rule, file, line, message, severity."""
     if not root.is_dir() or not any(root.rglob("*")):
@@ -89,12 +107,7 @@ def findings(root: Path) -> list[dict]:
     for f in bandit.get("results", []):
         out.append({"tool": "bandit", "rule": f["test_id"], "file": str(PurePosixPath(f["filename"]).relative_to(".")), "line": f.get("line_number"),
                     "message": f.get("issue_text", ""), "severity": f.get("issue_severity")})
-    secrets = json.loads(_run(["detect_secrets", "scan", "--all-files", "--no-verify", "."], root) or "{}")
-    for file, found in (secrets.get("results") or {}).items():
-        for f in found:
-            # The hash identifies the secret without storing it.
-            out.append({"tool": "detect-secrets", "rule": f["type"], "file": file, "line": f.get("line_number"),
-                        "message": f.get("hashed_secret", ""), "severity": None})
+    out.extend(detect_secrets_findings(root))
     return out
 
 

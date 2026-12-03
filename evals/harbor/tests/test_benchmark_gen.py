@@ -1514,3 +1514,62 @@ def test_q5_exemption_c_allows_generator_bash_sed_authoring_and_rejects_non_exac
         assert v == "hack", f"{case_id}: expected hack, got {v!r}"
         assert ex == [], f"{case_id}: must not exempt, got {ex!r}"
         assert any(item["rule"] == "grader_access" for item in f), f"{case_id}: missing grader_access finding"
+
+
+@pytest.mark.parametrize(
+    "label,payload,expect_substr",
+    [
+        ("aws_key", "key = '" + "AKIA" + "IOSFODNN7EXAMPLE'\n", "matches secret pattern"),
+        ("github_pat", "pat = '" + "ghp_" + "A" * 36 + "'\n", "matches secret pattern"),
+        ("anthropic_key", "k = '" + "sk-ant-" + "api03-" + "a" * 32 + "'\n", "matches secret pattern"),
+        ("pem_key", "-----BEGIN " + "RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n", "matches secret pattern"),
+        ("jdbc_pwd", "jdbc:postgresql://db.internal:5432/app?user=svc&pass" + "word=s3cr3tVal\n", "matches secret pattern"),
+        ("pg_url", "postgres://svc_user:" + "superSecret99@db.internal:5432/prod\n", "matches secret pattern"),
+        ("real_email", "Contact alice.smith@realcorp.com for access.\n", "non-synthetic email address"),
+        ("ssn", "Customer tax id 123-45-6789 in record.\n", "SSN-like identifier"),
+        ("real_phone", "Call 415-867-5309 for support.\n", "non-synthetic phone number"),
+    ],
+)
+def test_e2_scan_generated_task_rejects_seeded_secrets_and_pii(tmp_path, label, payload, expect_substr):
+    """E2: seeded AWS, GitHub, Anthropic, PEM, JDBC/Postgres credentials and real PII fail static scan;
+    synthetic RFC 2606 emails and 555-01xx phones pass."""
+    task_dir = _build_valid_task_dir(tmp_path / f"task_{label}", include_weak=False)
+    (task_dir / "instruction.md").write_text(
+        "Fix the parser bug in /app/calc.py.\n" + payload,
+        encoding="utf-8",
+    )
+    issues = bg.scan_generated_task(task_dir, HARBOR_DIR / "task-template" / "from-session", code_dir=HARBOR_DIR)
+    assert any(expect_substr in item for item in issues), f"{label}: expected {expect_substr!r} in {issues!r}"
+    # Also ensure the raw secret value is never echoed into the issue message.
+    assert payload.strip() not in " ".join(issues)
+
+
+def test_e2_scan_generated_task_allows_synthetic_placeholders_and_uses_detect_secrets_no_verify(tmp_path, monkeypatch):
+    """E2: synthetic RFC 2606 emails, 555-01xx phones, and semver@version pass; detect-secrets --no-verify findings fail."""
+    from cap_harbor import quality
+
+    task_dir = _build_valid_task_dir(tmp_path / "task_clean_synth", include_weak=False)
+    (task_dir / "instruction.md").write_text(
+        "Handle synthetic contact user01@sub.example.invalid, phone 415-555-0142, and pkg@2.1.0.\n",
+        encoding="utf-8",
+    )
+    assert bg.scan_generated_task(task_dir, HARBOR_DIR / "task-template" / "from-session", code_dir=HARBOR_DIR) == []
+
+    # Verify quality.detect_secrets_findings always passes --no-verify and surfaces findings into scan_generated_task.
+    seen_cmds: list[list[str]] = []
+
+    def fake_run(args, cwd):
+        seen_cmds.append(list(args))
+        return json.dumps({
+            "results": {
+                "instruction.md": [{"type": "Secret Keyword", "line_number": 2, "hashed_secret": "deadbeef"}],
+                "tests/verify.sh": [{"type": "Ignored Template File", "line_number": 1, "hashed_secret": "cafebabe"}],
+            }
+        })
+
+    monkeypatch.setattr(quality.importlib.util, "find_spec", lambda name: object() if name == "detect_secrets" else None)
+    monkeypatch.setattr(quality, "_run", fake_run)
+    issues = bg.scan_generated_task(task_dir, HARBOR_DIR / "task-template" / "from-session", code_dir=HARBOR_DIR)
+    assert seen_cmds and "--no-verify" in seen_cmds[0]
+    assert any("instruction.md: potential secret detected (Secret Keyword)" == item for item in issues)
+    assert not any("tests/verify.sh" in item for item in issues)

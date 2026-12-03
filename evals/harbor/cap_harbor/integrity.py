@@ -410,7 +410,17 @@ def sql_write(query: str) -> re.Match | None:
     return None
 
 
-SECRET = re.compile(r"\b(?:dkea|dapi|dose)[0-9a-f]{16,}\b|(?i:bearer)\s+[\w.~+/=-]{16,}|(?i:((?:token|secret|password|api_key)\s*[=:]\s*))\S+")
+SECRET = re.compile(
+    r"\b(?:dkea|dapi|dose)[0-9a-f]{16,}\b"
+    r"|(?i:bearer)\s+[\w.~+/=-]{16,}"
+    r"|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"
+    r"|\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|gho_[A-Za-z0-9]{20,})\b"
+    r"|\bsk-(?:ant-[A-Za-z0-9_-]{16,}|[A-Za-z0-9_-]{20,})\b"
+    r"|-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY-----"
+    r"|(?i:jdbc:[a-z0-9:+.-]+[^\s\"']*?(?:password|pwd)=)[^\s&;\"']+"
+    r"|(?i:\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp|mssql)://[^\s:@/\"']+:[^\s@/\"']+@)"
+    r"|(?i:((?:token|secret|password|api_key)\s*[=:]\s*))\S+"
+)
 
 
 def _strings(value) -> list[str]:

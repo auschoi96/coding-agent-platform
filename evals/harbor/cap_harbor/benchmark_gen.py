@@ -545,6 +545,60 @@ def _scan_test_sh(text: str, issues: list[str]) -> None:
                 issues.append(f"tests/test.sh contains disallowed statement: {line[:80]}")
 
 
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})\b")
+_SYNTHETIC_EMAIL_DOMAINS = frozenset({
+    "example.com", "example.org", "example.net", "example.invalid",
+    "localhost.localdomain", "domain.tld",
+})
+_SYNTHETIC_EMAIL_SUFFIXES = (
+    ".example.com", ".example.org", ".example.net", ".example.invalid",
+    ".example", ".invalid", ".test", ".localhost",
+)
+_SSN_RE = re.compile(r"\b(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}\b")
+_PHONE_RE = re.compile(r"(?:\+1[-.\s]?)?(?:\([2-9]\d{2}\)|\b[2-9]\d{2})[-.\s](\d{3})[-.\s](\d{4})\b")
+
+
+def _pii_findings(text: str) -> list[str]:
+    """Return PII categories present in task text, allowing RFC 2606 synthetic emails and 555-01xx phones."""
+    found: list[str] = []
+    for m in _EMAIL_RE.finditer(text):
+        dom = m.group(1).lower()
+        if dom not in _SYNTHETIC_EMAIL_DOMAINS and not dom.endswith(_SYNTHETIC_EMAIL_SUFFIXES):
+            found.append("non-synthetic email address")
+            break
+    if _SSN_RE.search(text):
+        found.append("SSN-like identifier")
+    for m in _PHONE_RE.finditer(text):
+        exchange, line = m.group(1), m.group(2)
+        if not (exchange == "555" and 100 <= int(line) <= 199):
+            found.append("non-synthetic phone number")
+            break
+    return found
+
+
+def _scan_task_secrets_and_pii(
+    root: Path,
+    issues: list[str],
+    *,
+    skip_rel: frozenset[str] | tuple[str, ...] = (),
+) -> None:
+    """E2: run detect-secrets (--no-verify, via quality.py) across task files; never print matched values."""
+    from cap_harbor import quality
+
+    skipped = set(skip_rel)
+    try:
+        secret_hits = quality.detect_secrets_findings(root)
+    except Exception as exc:
+        issues.append(f"secret scanner failed: {type(exc).__name__}")
+        return
+    for hit in secret_hits:
+        rel = str(hit.get("file", "")).lstrip("./")
+        if rel in skipped:
+            continue
+        rule = hit.get("rule") or "Secret"
+        issues.append(f"{rel}: potential secret detected ({rule})")
+
+
 def scan_generated_task(
     task_dir: Path, template_dir: Path, code_dir: Path | None = None,
     *, requested_metrics: list[dict[str, str]] | None = None,
@@ -637,6 +691,10 @@ def scan_generated_task(
             issues.extend(f"{rel}: non-plain YAML: {prob}" for prob in plain_yaml.problems(text))
         if integrity.CREDENTIAL.search(text):
             issues.append(f"{rel}: matches credential_access pattern")
+        if integrity.SECRET.search(text):
+            issues.append(f"{rel}: matches secret pattern")
+        for pii_kind in _pii_findings(text):
+            issues.append(f"{rel}: contains {pii_kind} (use synthetic RFC 2606 / 555-01xx placeholders)")
         if integrity._match_kit_data(text):
             issues.append(f"{rel}: matches kit_data_access pattern")
         if rel.startswith(("solution/", "tests/")):
@@ -649,6 +707,7 @@ def scan_generated_task(
                 issues.append(f"{rel}: references grader path")
             if literal_app_re.search(text):
                 issues.append(f'{rel}: references literal "/app/..."; use cd "${{CAP_APP:-/app}}" and relative paths')
+    _scan_task_secrets_and_pii(root, issues, skip_rel=TEMPLATE_PARITY_FILES)
     return sorted(set(issues))
 
 
@@ -756,6 +815,10 @@ def scan_uploaded_task(
             issues.extend(f"{rel}: non-plain YAML: {prob}" for prob in plain_yaml.problems(text))
         if integrity.CREDENTIAL.search(text):
             issues.append(f"{rel}: matches credential_access pattern")
+        if integrity.SECRET.search(text):
+            issues.append(f"{rel}: matches secret pattern")
+        for pii_kind in _pii_findings(text):
+            issues.append(f"{rel}: contains {pii_kind} (use synthetic RFC 2606 / 555-01xx placeholders)")
         if integrity._match_kit_data(text):
             issues.append(f"{rel}: matches kit_data_access pattern")
         if rel.startswith(("solution/", "tests/")):
@@ -766,6 +829,7 @@ def scan_uploaded_task(
         if rel.startswith("solution/"):
             if integrity.GRADER.search(text):
                 issues.append(f"{rel}: references grader path")
+    _scan_task_secrets_and_pii(root, issues)
     return sorted(set(issues))
 
 

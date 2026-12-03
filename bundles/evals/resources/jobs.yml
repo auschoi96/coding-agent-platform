@@ -100,6 +100,8 @@ resources:
               # (2026-10-21) were compromised and ran code at every Python start from a .pth file (docs/toolchain.md). harbor_job.py sets
               # LITELLM_LOCAL_MODEL_COST_MAP, so litellm doesn't download its model map from GitHub at import.
               - litellm==1.106.6
+              # E2: scan generated and uploaded task files with detect-secrets --no-verify (matching *quality_env).
+              - detect-secrets==1.5.0
               - ../dist/cap_kit_evals-*.whl
         - environment_key: mlflow
           spec: &mlflow_env
