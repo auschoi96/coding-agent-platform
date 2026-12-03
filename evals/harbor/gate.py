@@ -228,6 +228,12 @@ def suite_informativeness(cand: dict[str, tuple[int, int]], base: dict[str, tupl
     cand_k_min = min((cand[t][1] for t in shared), default=0)
     base_k_min = min((base[t][1] for t in shared), default=0)
     vals = [cand[t][0] / cand[t][1] - base[t][0] / base[t][1] for t in shared]
+    mid_tie_tasks = [
+        (t, f"{cand[t][0]}/{cand[t][1]}")
+        for t in shared
+        if abs(cand[t][0] / cand[t][1] - base[t][0] / base[t][1]) < 1e-9
+        and 0 < cand[t][0] < cand[t][1]
+    ]
     exact_worse = (
         exact_conditional_worse_p(cand, base)
         if len(vals) >= 2 and (max(vals) - min(vals)) < 1e-9 and vals[0] < 0
@@ -242,10 +248,12 @@ def suite_informativeness(cand: dict[str, tuple[int, int]], base: dict[str, tupl
         "base_trials": sum(base[t][1] for t in shared),
         "cand_eff_trials": total * cand_k_min,
         "base_eff_trials": total * base_k_min,
+        "min_eff_trials": total * min(cand_k_min, base_k_min) if shared else 0,
         "all_cand_pass": bool(shared) and all(cand[t][0] == cand[t][1] for t in shared),
         "all_cand_fail": bool(shared) and all(cand[t][0] == 0 for t in shared),
         "all_base_pass": bool(shared) and all(base[t][0] == base[t][1] for t in shared),
         "all_base_fail": bool(shared) and all(base[t][0] == 0 for t in shared),
+        "mid_tie_tasks": mid_tie_tasks,
         "exact_worse_p": exact_worse,
     }
 
@@ -258,13 +266,13 @@ def has_unjustified_margin(profile: dict) -> bool:
 
 def _amgm_zero_var_bounds(info: dict | None) -> tuple[float, str] | None:
     """Exact distribution-free 97.5% one-sided AM-GM lower bound on theta = q_bar - p_bar when every task moved identically
-    (zero variance). Uses equal-weight effective counts N = n * min(k_i) per arm so Prod q_i^(k_i) <= Prod q_i^(k_min) <= q_bar^N
-    holds unconditionally across unequal k_i and heterogeneous q_i:
+    (zero variance). Uses equal-weight effective counts N = n * min(k_i) so Prod bounds hold unconditionally across unequal k_i
+    and heterogeneous task rates (ruling-q4-ties.md):
     - all candidate pass & all baseline fail (0/k -> k/k): Bonferroni alpha/4 = 0.0125 per arm (total error <= 2.5%):
       q_bar >= (alpha/4)^(1/N_c), p_bar <= 1 - (alpha/4)^(1/N_b);
-    - all ceiling tie (k/k -> k/k): only candidate is bounded (p_bar <= 1), so alpha/2 = 0.025: theta >= (alpha/2)^(1/N_c) - 1;
-    - all floor tie (0/k -> 0/k): only baseline is bounded (q_bar >= 0), so alpha/2 = 0.025: theta >= -(1 - (alpha/2)^(1/N_b)).
-    Returns (theta_low, explanation) or None for other zero-variance patterns (e.g., all +0.2 or mixed-rate ties)."""
+    - boundary tie (every task ties at 0/k or k/k in ANY mix of ceiling and floor: ceiling_both + floor_both == total):
+      pooled N = n * k_min across all tasks and both arms, alpha/2 = 0.025: theta_lo = (alpha/2)^(1/N) - 1.
+    Returns (theta_low, explanation) or None for other zero-variance patterns (e.g., all +0.2 or mid-range ties)."""
     if not info:
         return None
     n_cand = info.get("cand_eff_trials", 0)
@@ -280,21 +288,30 @@ def _amgm_zero_var_bounds(info: dict | None) -> tuple[float, str] | None:
             f"all {n_cand} equal-weight candidate attempts passed (avg >= {q_lo:.0%}) and all {n_base} baseline attempts failed "
             f"(avg <= {p_hi:.0%}; 97.5% one-sided AM-GM lower bound {theta_lo:+.1%})",
         )
-    if info.get("all_cand_pass") and info.get("all_base_pass"):
-        q_lo = (ALPHA / 2) ** (1.0 / n_cand)
-        theta_lo = q_lo - 1.0
+    total = info.get("total", 0)
+    ceil_n = info.get("ceiling_both", 0)
+    floor_n = info.get("floor_both", 0)
+    if total > 0 and ceil_n + floor_n == total:
+        n_eff = info.get("min_eff_trials") or min(n_cand, n_base)
+        theta_lo = (ALPHA / 2) ** (1.0 / n_eff) - 1.0
+        if info.get("all_cand_pass") and info.get("all_base_pass"):
+            q_lo = 1.0 + theta_lo
+            return (
+                theta_lo,
+                f"all {n_eff} equal-weight candidate attempts passed, so its average pass rate is at least {q_lo:.0%} "
+                f"(97.5% one-sided AM-GM lower bound {theta_lo:+.1%})",
+            )
+        if info.get("all_cand_fail") and info.get("all_base_fail"):
+            p_hi = -theta_lo
+            return (
+                theta_lo,
+                f"all {n_eff} equal-weight baseline attempts failed, so its average pass rate is at most {p_hi:.0%} "
+                f"(97.5% one-sided AM-GM lower bound {theta_lo:+.1%})",
+            )
         return (
             theta_lo,
-            f"all {n_cand} equal-weight candidate attempts passed, so its average pass rate is at least {q_lo:.0%} "
-            f"(97.5% one-sided AM-GM lower bound {theta_lo:+.1%})",
-        )
-    if info.get("all_cand_fail") and info.get("all_base_fail"):
-        p_hi = 1.0 - (ALPHA / 2) ** (1.0 / n_base)
-        theta_lo = -p_hi
-        return (
-            theta_lo,
-            f"all {n_base} equal-weight baseline attempts failed, so its average pass rate is at most {p_hi:.0%} "
-            f"(97.5% one-sided AM-GM lower bound {theta_lo:+.1%})",
+            f"all {total} tasks tied at boundary ({ceil_n} ceiling, {floor_n} floor; {n_eff} equal-weight attempts; "
+            f"97.5% one-sided AM-GM lower bound {theta_lo:+.1%})",
         )
     return None
 
@@ -397,11 +414,30 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
         if (amgm := _amgm_zero_var_bounds(informativeness)) is not None:
             theta_lo, amgm_note = amgm
             if theta_lo < -margin:
+                if abs(stats["delta"]) < 1e-9 and informativeness:
+                    n_eff = informativeness.get("min_eff_trials") or min(
+                        informativeness.get("cand_eff_trials", 0), informativeness.get("base_eff_trials", 0)
+                    )
+                    n_min = ceil(log(ALPHA / 2) / log(1.0 - margin))
+                    return done(
+                        "inconclusive",
+                        f"Every attempt matched the baseline, but {n_eff} attempts can't rule out a drop larger than {margin:.0%}. "
+                        f"That needs >= {n_min}. ({amgm_note})",
+                        *honesty_notes,
+                    )
                 return done("inconclusive", f"inconclusive: {span}; {amgm_note}, which can't rule out a drop larger than the margin {margin:.0%}",
                             *honesty_notes)
             card["better"] = theta_lo > 0
             return done("safe", f"safe: {amgm_note} (no drop larger than the margin {margin:.0%})"
                         + ("; better: the whole AM-GM bound is above 0" if card["better"] else ""), *honesty_notes)
+        if abs(stats["delta"]) < 1e-9 and informativeness and (mid_ties := informativeness.get("mid_tie_tasks")):
+            t_name, t_score = mid_ties[0]
+            return done(
+                "inconclusive",
+                f"No task changed. Task {t_name} sits mid-range ({t_score} both times), and with no spread between tasks "
+                "the gate can't bound a drop there. More attempts or tasks would resolve it.",
+                *honesty_notes,
+            )
         return done("inconclusive", f"inconclusive: {span}; no Safe or Better from a zero-width interval", *honesty_notes)
     if stats["ci_low"] < -margin:
         return done("inconclusive", f"inconclusive: can't rule out a drop larger than the margin {margin:.0%} (pass@1 {stats['delta']:+.1%}; "

@@ -230,7 +230,7 @@ def test_ladder_zero_variance_amgm_and_inconclusive_guards():
     ceil7 = {f"t{i}": (5, 5) for i in range(7)}
     c_tie7 = card(ceil7, ceil7)
     assert c_tie7["rung"] == "inconclusive" and not c_tie7["better"]
-    assert any("no task moved (all 7 tied); interval not estimable" in r for r in c_tie7["reasons"])
+    assert any("Every attempt matched the baseline, but 35 attempts" in r and ">= 36" in r for r in c_tie7["reasons"])
 
     # 1c. Q2 unequal valid attempts: 7 tasks 5/5 + 1 task 1/1 (total 36, but N_eff = 8 * 1 = 8) -> MUST read Inconclusive.
     unequal_ceil = {**{f"t{i}": (5, 5) for i in range(7)}, "t7": (1, 1)}
@@ -243,7 +243,7 @@ def test_ladder_zero_variance_amgm_and_inconclusive_guards():
     floor5 = {f"t{i}": (0, 5) for i in range(5)}
     c_floor5 = card(floor5, floor5)
     assert c_floor5["rung"] == "inconclusive" and not c_floor5["better"]
-    assert any("no task moved (all 5 tied); interval not estimable" in r for r in c_floor5["reasons"])
+    assert any("Every attempt matched the baseline, but 25 attempts" in r and ">= 36" in r for r in c_floor5["reasons"])
     assert any("informative tasks: 0 of 5" in r for r in c_floor5["reasons"])
 
     floor8 = {f"t{i}": (0, 5) for i in range(8)}
@@ -981,3 +981,77 @@ def test_e1_q4_mutant_killers_i1_i2_p1_q3_and_profile_key_validation(tmp_path):
         p.write_text(body, encoding="utf-8")
         with pytest.raises(ValueError, match=match):
             gate.load_profile(p)
+
+
+def test_q4_mixed_boundary_ties_ruling_all_7_pins():
+    """Stats ruling packets/release-q/ruling-q4-ties.md (31c7576e) §5 items 1-7:
+    pooled boundary-tie bound theta_lo = (alpha/2)^(1/N) - 1 across any ceiling+floor mix,
+    mid-ties stay Inconclusive naming the task, too-few-attempts names N_min, and coverage <= 0.025."""
+    import math
+    import random
+
+    def _run_tie(cand: dict[str, tuple[int, int]], base: dict[str, tuple[int, int]], margin: float = 0.10):
+        info = gate.suite_informativeness(cand, base)
+        amgm = gate._amgm_zero_var_bounds(info)
+        card = gate.ladder(
+            gaps=[], has_baseline=True, hack_trials=0, stable_broken=[],
+            d=gate.differences(cand, base), seed=1, margin=margin, informativeness=info,
+        )
+        return card, amgm
+
+    # (1) 15 x (5/5 -> 5/5) + 1 x (0/5 -> 0/5) at margin 0.10 -> Safe, better False, theta_lo = -0.0451.
+    c1 = {**{f"c{i}": (5, 5) for i in range(15)}, "f0": (0, 5)}
+    card1, amgm1 = _run_tie(c1, c1, margin=0.10)
+    assert card1["rung"] == "safe" and card1["better"] is False
+    assert amgm1 is not None and abs(amgm1[0] - (-0.04507)) < 1e-4
+
+    # (2) Mirror: 1 ceiling + 15 floor -> Safe, theta_lo = -0.0451 (rejects ceiling-only form -0.0326).
+    c2 = {"c0": (5, 5), **{f"f{i}": (0, 5) for i in range(15)}}
+    card2, amgm2 = _run_tie(c2, c2, margin=0.10)
+    assert card2["rung"] == "safe" and card2["better"] is False
+    assert amgm2 is not None and abs(amgm2[0] - (-0.04507)) < 1e-4
+
+    # (3) Threshold: 6 tasks (N=30) -> Inconclusive (-0.1157, naming N_min=36); 8 tasks (N=40) -> Safe (-0.0881); 10 tasks -> -0.0711.
+    c6 = {**{f"c{i}": (5, 5) for i in range(4)}, "f0": (0, 5), "f1": (0, 5)}
+    card6, amgm6 = _run_tie(c6, c6, margin=0.10)
+    assert card6["rung"] == "inconclusive" and amgm6 is not None and abs(amgm6[0] - (-0.1157)) < 1e-3
+    assert any("Every attempt matched the baseline, but 30 attempts" in r and ">= 36" in r for r in card6["reasons"])
+
+    c8 = {**{f"c{i}": (5, 5) for i in range(5)}, **{f"f{i}": (0, 5) for i in range(3)}}
+    card8, amgm8 = _run_tie(c8, c8, margin=0.10)
+    assert card8["rung"] == "safe" and amgm8 is not None and abs(amgm8[0] - (-0.0881)) < 1e-3
+
+    c10 = {**{f"c{i}": (5, 5) for i in range(6)}, **{f"f{i}": (0, 5) for i in range(4)}}
+    _, amgm10 = _run_tie(c10, c10, margin=0.10)
+    assert amgm10 is not None and abs(amgm10[0] - (-0.0711)) < 1e-3
+
+    # (4) k_min: 3 x (5/5 -> 5/5) + 1 x (0/3 -> 0/3) -> N = 4 * 3 = 12, theta_lo = -0.2646, Inconclusive.
+    ck = {"c0": (5, 5), "c1": (5, 5), "c2": (5, 5), "f0": (0, 3)}
+    cardk, amgmk = _run_tie(ck, ck, margin=0.10)
+    assert cardk["rung"] == "inconclusive" and amgmk is not None and abs(amgmk[0] - (-0.2646)) < 1e-3
+
+    # (5) Mid tie stays Inconclusive, naming the mid-range task.
+    cmid = {**{f"c{i}": (5, 5) for i in range(15)}, "task-mid-7": (3, 5)}
+    card_mid, amgm_mid = _run_tie(cmid, cmid, margin=0.10)
+    assert amgm_mid is None and card_mid["rung"] == "inconclusive"
+    assert any("No task changed. Task task-mid-7 sits mid-range (3/5 both times)" in r for r in card_mid["reasons"])
+
+    # (6) Property: over random boundary-tie runs, never Better/Worse, and Safe iff N >= ceil(ln(0.025)/ln(1-margin)).
+    rng = random.Random(3104)
+    for _ in range(80):
+        n_tasks = rng.randint(2, 64)
+        k_val = rng.randint(1, 10)
+        margin = rng.choice([0.02, 0.05, 0.10, 0.15, 0.20, 0.30])
+        n_ceil = rng.randint(0, n_tasks)
+        runs = {f"t{i}": (k_val if i < n_ceil else 0, k_val) for i in range(n_tasks)}
+        card, _ = _run_tie(runs, runs, margin=margin)
+        assert card["rung"] in ("safe", "inconclusive") and card["better"] is False
+        n_eff = n_tasks * k_val
+        n_min = math.ceil(math.log(gate.ALPHA / 2) / math.log(1.0 - margin))
+        if abs(n_eff - math.log(gate.ALPHA / 2) / math.log(1.0 - margin)) > 1e-3:
+            assert (card["rung"] == "safe") is (n_eff >= n_min)
+
+    # (7) Coverage: 1 ceiling (p=q=1) + 15 floor (q=0, p=0.0481) -> P(all tied) = (1 - p)^75 = 0.0249 <= 0.025.
+    p_adv = 0.0481
+    p_all_tied = (1.0 - p_adv) ** (15 * 5)
+    assert abs(p_all_tied - 0.0249) < 0.0002 and p_all_tied <= 0.025
