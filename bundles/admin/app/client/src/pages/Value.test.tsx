@@ -1719,9 +1719,9 @@ describe('ValuePage', () => {
     );
     expect(htmlNonZero).toContain('Only suites labelled value appear on this page.');
     expect(htmlNonZero).not.toContain('Only random-sampled value suites appear');
-    // Single button in ValueHeadlineCard empty state: "Build a value suite from your sessions" -> /evals
+    // Single button in ValueHeadlineCard empty state: "Build a value suite from your sessions" -> /evals#build-value-suite
     expect(htmlNonZero).toContain('Build a value suite from your sessions');
-    expect(htmlNonZero).toMatch(/data-testid="value-headline-build-value-suite"[^>]*href="\/evals"/);
+    expect(htmlNonZero).toMatch(/data-testid="value-headline-build-value-suite"[^>]*href="\/evals#build-value-suite"/);
     expect(htmlNonZero.match(/data-testid="value-headline-build-value-suite"/g)).toHaveLength(1);
 
     // Case 2: Both counts zero (fresh install with empty harbor_gate_results)

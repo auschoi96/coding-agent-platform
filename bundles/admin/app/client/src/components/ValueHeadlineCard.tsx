@@ -48,7 +48,7 @@ export function ValueHeadlineCard({ model, loading }: { model: ValueHeadlineMode
               </p>
             </div>
             <Button asChild size="sm" className="shrink-0">
-              <Link to="/evals" data-testid="value-headline-build-value-suite">
+              <Link to="/evals#build-value-suite" data-testid="value-headline-build-value-suite">
                 Build a value suite from your sessions
               </Link>
             </Button>
@@ -73,7 +73,7 @@ export function ValueHeadlineCard({ model, loading }: { model: ValueHeadlineMode
                 </div>
               </div>
               <Button asChild size="sm" className="shrink-0">
-                <Link to="/evals" data-testid="value-headline-build-value-suite">
+                <Link to="/evals#build-value-suite" data-testid="value-headline-build-value-suite">
                   Build a value suite from your sessions
                 </Link>
               </Button>

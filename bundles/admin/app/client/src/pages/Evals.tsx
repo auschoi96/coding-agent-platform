@@ -25,6 +25,7 @@ import {
 import { Award, ClipboardCheck, FileCheck2, HelpCircle, Rocket, ShieldCheck, X } from 'lucide-react';
 import { DraftRunWatch } from '@/components/DraftRunWatch';
 import { MeasurementGroupCard } from '@/components/MeasurementGroupCard';
+import { ValueSuiteBuilderPanel } from '@/components/ValueSuiteBuilderPanel';
 import {
   DataState,
   ExternalLink,
@@ -535,6 +536,8 @@ export function EvalsPage() {
       </div>
 
       <Integrity />
+
+      <ValueSuiteBuilderPanel />
 
       {measurementGroups.length > 0 && (
         <div className="space-y-3" data-testid="evals-measurement-groups">

@@ -838,6 +838,50 @@ declare module "@databricks/appkit-ui/react" {
           other_role_runs: number;
         }>;
       };
+    value_sample_draws_latest: {
+        name: "value_sample_draws_latest";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+        };
+        result: Array<{
+          /** @sqlType STRING */
+          draw_id: string;
+          /** @sqlType STRING */
+          suite_name: string;
+          /** @sqlType STRING */
+          seed: string;
+          /** @sqlType TIMESTAMP */
+          drawn_at: string;
+          /** @sqlType BIGINT */
+          requested_n: number;
+          /** @sqlType BIGINT */
+          eligible_n: number;
+          /** @sqlType BIGINT */
+          sampled_n: number;
+          /** @sqlType STRING */
+          pre_registration_digest: string | null;
+          /** @sqlType BIGINT */
+          draw_count: number;
+        }>;
+      };
+    value_sample_review_status: {
+        name: "value_sample_review_status";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+        };
+        result: Array<{
+          /** @sqlType BIGINT */
+          total_drawn: number;
+          /** @sqlType BIGINT */
+          labelled: number;
+          /** @sqlType BIGINT */
+          unlabelled: number;
+          /** @sqlType BIGINT */
+          offline_testable_yes: number;
+        }>;
+      };
     value_session_outcomes: {
         name: "value_session_outcomes";
         parameters: {
@@ -857,6 +901,17 @@ declare module "@databricks/appkit-ui/react" {
           sampled_done: number;
           /** @sqlType INT */
           sampled_judged: number;
+        }>;
+      };
+    value_suite_builder_presence: {
+        name: "value_suite_builder_presence";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+        };
+        result: Array<{
+          /** @sqlType STRING */
+          table_name: string;
         }>;
       };
     value_table_presence: {

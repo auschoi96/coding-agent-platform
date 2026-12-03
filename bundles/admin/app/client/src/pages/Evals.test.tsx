@@ -56,6 +56,7 @@ vi.mock('@/lib/kit', () => ({
   NO_PARAMS: {},
   useCatalogParams: () => ({ catalog: { __sqlType: 'STRING', value: 'test_cat' } }),
   useKit: () => ({ workspaceUrl: 'https://example.databricks.com', catalog: 'test_cat', target: 'dev' }),
+  useJson: () => ({ data: [], loading: false, error: null, nextAction: null, reload: () => {} }),
   workspaceLink: (_kit: unknown, p: string) => `https://example.databricks.com${p}`,
 }));
 

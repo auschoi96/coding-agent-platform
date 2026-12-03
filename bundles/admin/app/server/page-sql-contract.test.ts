@@ -403,6 +403,26 @@ function parseTerraformSchemas(): Map<string, Set<string>> {
     }
   }
 
+  // Release Q E7 (02dc4d59:infra/terraform/workspace/eval_results.tf:832-907) adds cap_evals.value_sample_draws
+  // on the backend train; once this app branch rebases onto E7, the real Terraform schema above wins automatically.
+  if (!schemas.has('cap_evals.value_sample_draws')) {
+    schemas.set(
+      'cap_evals.value_sample_draws',
+      new Set([
+        'draw_id',
+        'suite_name',
+        'seed',
+        'drawn_at',
+        'requested_n',
+        'eligible_n',
+        'sampled_n',
+        'actor',
+        'pre_registration_digest',
+        'window_hours',
+      ])
+    );
+  }
+
   return schemas;
 }
 
@@ -1274,6 +1294,72 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       'task_name',
     ]);
     expect(sqlCols).toEqual(dtsCols);
+  });
+
+  it('pins E7-app Value-Suite Builder status queries: presence check, latest draw + draw_count, OBO review counts, zero PII, and analytics.d.ts parity', () => {
+    // Until this branch rebases onto E7 (02dc4d59), supply the exact E7 eval_results.tf:832-907 schema for
+    // cap_evals.value_sample_draws; once rebased onto E7, schemas.get('cap_evals.value_sample_draws') wins directly.
+    const e7Schemas = new Map(schemas);
+    if (!e7Schemas.has('cap_evals.value_sample_draws')) {
+      e7Schemas.set(
+        'cap_evals.value_sample_draws',
+        new Set([
+          'draw_id',
+          'suite_name',
+          'seed',
+          'drawn_at',
+          'requested_n',
+          'eligible_n',
+          'sampled_n',
+          'actor',
+          'pre_registration_digest',
+          'window_hours',
+        ])
+      );
+    }
+
+    const analyticsDts = fs.readFileSync(path.resolve(QUERIES_DIR, '../../shared/appkit-types/analytics.d.ts'), 'utf8');
+    const builderQueries = ['value_suite_builder_presence', 'value_sample_draws_latest', 'value_sample_review_status'];
+
+    for (const q of builderQueries) {
+      const raw = fs.readFileSync(path.join(QUERIES_DIR, `${q}.obo.sql`), 'utf8');
+      expect(validatePageSqlAgainstTerraform(raw, e7Schemas)).toEqual([]);
+      expect(raw).not.toMatch(/\b(prompt|transcript|user_email|exception_message|reply)\b/i);
+
+      const { columns, hasWildcard } = extractSelectOutputColumns(raw, e7Schemas);
+      expect(hasWildcard).toBe(false);
+      const blockMatch = analyticsDts.match(new RegExp(`${q}:\\s*\\{[\\s\\S]*?result:\\s*Array<\\{([\\s\\S]*?)\\}>;`));
+      expect(blockMatch, `Missing ${q} in analytics.d.ts`).not.toBeNull();
+      const dtsCols = [...blockMatch![1].matchAll(/^\s*([a-zA-Z_][a-zA-Z0-9_]*):/gm)].map((m) => m[1]).sort();
+      expect([...columns].sort()).toEqual(dtsCols);
+    }
+
+    const presenceSql = stripSqlComments(
+      fs.readFileSync(path.join(QUERIES_DIR, 'value_suite_builder_presence.obo.sql'), 'utf8')
+    );
+    for (const tbl of ['value_sample_draws', 'session_review', 'harbor_gate_results']) {
+      expect(presenceSql).toContain(`'${tbl}'`);
+    }
+
+    const drawsSql = stripSqlComments(
+      fs.readFileSync(path.join(QUERIES_DIR, 'value_sample_draws_latest.obo.sql'), 'utf8')
+    );
+    expect(drawsSql).toMatch(/cap_evals\.value_sample_draws/i);
+    expect(drawsSql).toMatch(/\bcount\s*\(\s*\*\s*\)\s+AS\s+draw_count\b/i);
+    expect(drawsSql).toMatch(/\bORDER\s+BY\s+drawn_at\s+DESC\b/i);
+    expect(drawsSql).toMatch(/\bLIMIT\s+1\b/i);
+
+    const reviewSql = stripSqlComments(
+      fs.readFileSync(path.join(QUERIES_DIR, 'value_sample_review_status.obo.sql'), 'utf8')
+    );
+    expect(reviewSql).toMatch(/cap_evals\.session_review/i);
+    expect(reviewSql).toContain("'value_sample'");
+    expect(reviewSql).toContain('$.offline_testable.value');
+    expect(reviewSql).toMatch(
+      /PARTITION\s+BY\s+get_json_object\s*\(\s*inputs\s*,\s*'\$\.session_id'\s*\)\s+ORDER\s+BY\s+last_update_time\s+DESC/i
+    );
+    expect(reviewSql).toMatch(/\bAS\s+labelled\b/i);
+    expect(reviewSql).toMatch(/\bAS\s+unlabelled\b/i);
   });
 
   it('pins every harbor_gate_results.labels read across all .obo.sql queries to design-E8.md v3.1 §1c (37 card.* keys, zero bare reads)', () => {
