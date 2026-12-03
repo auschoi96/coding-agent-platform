@@ -175,3 +175,85 @@ def test_e7_value_suite_profile_uses_planner_margin_and_loads_via_gate(tmp_path:
             pre_registration_digest="b" * 64,
             sample_manifest=manifest,
         )
+
+
+def test_e7_value_export_mode_rank_order_refuses_unlabelled_and_writes_manifest(tmp_path: Path):
+    """E7 step 4a: cap-session-review --mode value_export refuses while drawn sessions are unlabelled,
+    exports strictly in sample_rank order once labelled, writes ranked_manifest.json + sample_manifest + draw_warning,
+    and is wired in jobs.yml cap_session_review."""
+    import json
+
+    from conftest import REPO
+
+    # 1. jobs.yml cap_session_review wires mode, target_n, suite_name, and --export-volume benchmark_sessions.
+    jobs_doc = yaml.safe_load((REPO / "bundles" / "evals" / "resources" / "jobs.yml").read_text(encoding="utf-8"))
+    sr_job = jobs_doc["resources"]["jobs"]["cap_session_review"]
+    sr_param_names = {p["name"] for p in sr_job["parameters"]}
+    assert {"mode", "value_sample_size", "target_n", "suite_name", "value_seed", "pre_registration_digest"} <= sr_param_names
+    task_params = sr_job["tasks"][0]["python_wheel_task"]["parameters"]
+    assert "--target-n" in task_params and "{{job.parameters.target_n}}" in task_params
+    assert "--export-volume" in task_params
+    assert task_params[task_params.index("--export-volume") + 1] == "/Volumes/${var.catalog}/cap_evals/benchmark_sessions"
+
+    draws = [
+        {"suite_name": "org-value", "seed": "seed-1", "eligible_n": 100, "drawn_at": "2026-12-01T00:00:00Z"},
+        {"suite_name": "org-value", "seed": "seed-2", "eligible_n": 120, "drawn_at": "2026-12-03T00:00:00Z"},
+    ]
+
+    def _rec(sid: str, rank: int, prompt: str, label: str | None) -> dict:
+        exp = {"offline_testable": {"value": label}} if label is not None else {}
+        return {
+            "inputs": {
+                "session_id": sid,
+                "suite_name": "org-value",
+                "sample_seed": "seed-2",
+                "sample_rank": rank,
+                "reasons": ["value_sample"],
+                "transcript": [{"role": "user", "text": prompt}],
+            },
+            "expectations": exp,
+        }
+
+    # 2. Refuses while unlabelled drawn sessions remain, stating the exact remaining count, and writes nothing.
+    partial_records = [
+        _rec("s-2", 2, "Fix parquet schema evolution in pipeline", "yes"),
+        _rec("s-0", 0, "Add retry backoff to gateway client", None),
+        _rec("s-3", 3, "Write unit test for delta merge", "no"),
+        _rec("s-1", 1, "Refactor warehouse query helper", None),
+    ]
+    with pytest.raises(ValueError, match="2 of 4 drawn sessions.*still unlabelled"):
+        session_review.export_value_draw(
+            partial_records, suite_name="org-value", target_n=2, draw_rows=draws, export_dir=tmp_path
+        )
+    assert not (tmp_path / "value_exports" / "org-value" / "ranked_manifest.json").exists()
+
+    # 3. Traversal suite_name is refused.
+    with pytest.raises(ValueError, match="invalid suite_name"):
+        session_review.export_value_draw(
+            partial_records, suite_name="../escape", target_n=2, draw_rows=draws, export_dir=tmp_path
+        )
+
+    # 4. Once all drawn sessions are labelled, exports strictly by ascending sample_rank (s-0, s-1 — NOT s-2),
+    #    flags draw_warning=True (draw_count=2), and writes ranked_manifest.json to benchmark_sessions.
+    complete_records = [
+        _rec("s-2", 2, "Fix parquet schema evolution in pipeline", "yes"),
+        _rec("s-0", 0, "Add retry backoff to gateway client", "yes"),
+        _rec("s-3", 3, "Write unit test for delta merge", "no"),
+        _rec("s-1", 1, "Refactor warehouse query helper", "yes"),
+    ]
+    out = session_review.export_value_draw(
+        complete_records, suite_name="org-value", target_n=2, draw_rows=draws, export_dir=tmp_path
+    )
+    manifest_file = tmp_path / "value_exports" / "org-value" / "ranked_manifest.json"
+    assert manifest_file.is_file()
+    written = json.loads(manifest_file.read_text(encoding="utf-8"))
+    assert written["suite_name"] == "org-value"
+    assert written["seed"] == "seed-2"
+    assert written["draw_count"] == 2
+    assert written["draw_warning"] is True
+    assert written["sample_manifest"]["draw_count"] == 2
+    assert written["sample_manifest"]["draw_warning"] is True
+    assert [x["session_id"] for x in written["adopted"]] == ["s-0", "s-1"]
+    assert written["sample_manifest"]["adopted_session_ids"] == ["s-0", "s-1"]
+    assert out["manifest_path"] == str(manifest_file)
+

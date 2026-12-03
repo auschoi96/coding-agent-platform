@@ -374,7 +374,10 @@ def export_value_sample(
         counts["sampled"] += 1
 
         exp = rec.get("expectations") if isinstance(rec.get("expectations"), dict) else {}
-        ans = exp.get("offline_testable")
+        raw_ans = exp.get("offline_testable")
+        if isinstance(raw_ans, dict):
+            raw_ans = raw_ans.get("value")
+        ans = str(raw_ans).strip().lower() if isinstance(raw_ans, str) else ""
         if ans in ("yes", "no", "unsure"):
             counts["reviewed"] += 1
             counts[ans] += 1

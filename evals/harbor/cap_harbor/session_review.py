@@ -14,8 +14,10 @@ Run as a script with --print to see what a run would queue without writing anyth
 import argparse
 import json
 import random
+import re
 import sys
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 QUEUE = "session-review"
 QUESTIONS = (
@@ -186,6 +188,99 @@ def record(
     return {"inputs": inputs}
 
 
+_SUITE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,79}$")
+_OFFLINE_LABELS = frozenset({"yes", "no", "unsure"})
+
+
+def _offline_label_of(rec: dict) -> str:
+    exp = rec.get("expectations") if isinstance(rec, dict) else None
+    if not isinstance(exp, dict):
+        return ""
+    val = exp.get("offline_testable")
+    if isinstance(val, dict):
+        val = val.get("value")
+    return str(val or "").strip().lower()
+
+
+def export_value_draw(
+    records: list[dict],
+    *,
+    suite_name: str,
+    target_n: int,
+    draw_rows: list[dict],
+    export_dir: Path | None = None,
+) -> dict:
+    """E7 step 4a (`cap-session-review --mode value_export`): validate that every drawn session in the suite's
+    active draw has been labelled in `session-review`, then export the rank-ordered manifest (`adopted`,
+    `eligible_yes`, `sample_manifest`, `draw_warning`) to `<export_dir>/value_exports/<suite_name>/ranked_manifest.json`."""
+    from cap_harbor import session_intake
+
+    suite = suite_name.strip()
+    if not _SUITE_SLUG_RE.fullmatch(suite):
+        raise ValueError(f"invalid suite_name {suite_name!r}: expected lowercase slug matching ^[a-z0-9][a-z0-9._-]{{0,79}}$")
+    if target_n <= 0:
+        raise ValueError("target_n must be > 0")
+    suite_draws = [r for r in draw_rows if str(r.get("suite_name") or "").strip() == suite]
+    if not suite_draws:
+        raise ValueError(f"no draw rows found in value_sample_draws for suite {suite!r}; run --mode value_sample first")
+    suite_draws.sort(key=lambda r: str(r.get("drawn_at") or ""))
+    latest = suite_draws[-1]
+    seed = str(latest.get("seed") or "").strip()
+    if not seed:
+        raise ValueError(f"latest value_sample_draws row for suite {suite!r} has an empty seed")
+    draw_count = len(suite_draws)
+    eligible_n = latest.get("eligible_n")
+
+    matching = []
+    for rec in records:
+        inputs = rec.get("inputs") if isinstance(rec, dict) else None
+        if not isinstance(inputs, dict):
+            continue
+        if "value_sample" not in (inputs.get("reasons") or []):
+            continue
+        if str(inputs.get("suite_name") or "").strip() != suite:
+            continue
+        rec_seed = str(inputs.get("sample_seed") or "").strip()
+        if rec_seed and rec_seed != seed:
+            continue
+        matching.append(rec)
+    if not matching:
+        raise ValueError(f"no value_sample records found in session_review for suite {suite!r} (seed {seed!r})")
+
+    unlabelled = [
+        str((rec.get("inputs") or {}).get("session_id") or "<unknown>")
+        for rec in matching
+        if _offline_label_of(rec) not in _OFFLINE_LABELS
+    ]
+    if unlabelled:
+        shown = ", ".join(unlabelled[:5]) + (f", +{len(unlabelled) - 5} more" if len(unlabelled) > 5 else "")
+        raise ValueError(
+            f"{len(unlabelled)} of {len(matching)} drawn sessions for suite {suite!r} are still unlabelled in "
+            f"session-review ({shown}); label all drawn sessions before running --mode value_export"
+        )
+
+    exported = session_intake.export_value_sample(
+        matching,
+        target_n=target_n,
+        seed=seed,
+        draw_count=draw_count,
+        eligible_n=int(eligible_n) if eligible_n is not None else None,
+    )
+    out = {
+        **exported,
+        "suite_name": suite,
+        "seed": seed,
+        "draw_count": draw_count,
+        "draw_warning": draw_count > 1,
+    }
+    if export_dir is not None:
+        dest = Path(export_dir) / "value_exports" / suite / "ranked_manifest.json"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(json.dumps(out, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        out["manifest_path"] = str(dest)
+    return out
+
+
 def main() -> None:
     from pyspark.sql import SparkSession
     from pyspark.sql import functions as F
@@ -201,10 +296,12 @@ def main() -> None:
     p.add_argument("--settle-minutes", type=float, default=60, help="Skip sessions active in the last this many minutes (maybe unfinished)")
     p.add_argument("--sample", type=int, default=5, help="Unflagged sessions to sample")
     p.add_argument("--seed", default="", help="Seed of the sample (the Job passes its run ID); empty: the window's end")
-    p.add_argument("--mode", choices=("online", "value_sample"), default="online",
-                   help="online (daily flagged + sampled review) or value_sample (E7 uniform random draw without replacement)")
+    p.add_argument("--mode", choices=("online", "value_sample", "value_export"), default="online",
+                   help="online (daily flagged + sampled review), value_sample (E7 uniform random draw), or value_export (E7 ranked manifest export)")
     p.add_argument("--value-sample-size", type=int, default=0, help="Requested sample size N in value_sample mode")
-    p.add_argument("--suite-name", default="", help="Target value suite name in value_sample mode")
+    p.add_argument("--target-n", type=int, default=0, help="Target adopted task count N in value_export mode")
+    p.add_argument("--export-volume", default="", help="Volume root for value_export ranked_manifest.json (cap_evals/benchmark_sessions)")
+    p.add_argument("--suite-name", default="", help="Target value suite name in value_sample / value_export mode")
     p.add_argument("--pre-registration-digest", default="", help="E6 planner pre_registration_digest (also default seed if --seed empty)")
     p.add_argument("--draws-table", default="", help="Append-only <catalog>.cap_evals.value_sample_draws table")
     p.add_argument("--actor", default="", help="Actor recorded on value_sample_draws")
@@ -219,6 +316,42 @@ def main() -> None:
     end = datetime.now(timezone.utc) - timedelta(minutes=a.settle_minutes)
     start = end - timedelta(hours=a.hours)
     spark = SparkSession.builder.getOrCreate()
+    if a.mode == "value_export":
+        if not a.suite_name.strip():
+            p.error("--mode value_export requires --suite-name")
+        if a.target_n <= 0:
+            p.error("--mode value_export requires --target-n > 0")
+        if not a.draws_table:
+            p.error("--mode value_export requires --draws-table")
+        if not a.dataset:
+            p.error("--mode value_export requires --dataset")
+        if not a.print and not a.export_volume:
+            p.error("--mode value_export requires --export-volume unless --print")
+        draw_rows = [r.asDict(recursive=True) for r in spark.table(a.draws_table).collect()]
+        raw_records = []
+        if spark.catalog.tableExists(a.dataset):
+            for r in spark.table(a.dataset).select("inputs", "expectations").collect():
+                raw_records.append({
+                    "inputs": json.loads(r.inputs) if isinstance(r.inputs, str) else (r.inputs or {}),
+                    "expectations": json.loads(r.expectations) if isinstance(r.expectations, str) else (r.expectations or {}),
+                })
+        exported = export_value_draw(
+            raw_records,
+            suite_name=a.suite_name,
+            target_n=a.target_n,
+            draw_rows=draw_rows,
+            export_dir=None if a.print else Path(a.export_volume),
+        )
+        print(json.dumps({
+            "suite_name": exported["suite_name"],
+            "seed": exported["seed"],
+            "draw_count": exported["draw_count"],
+            "draw_warning": exported["draw_warning"],
+            "adopted_count": len(exported.get("adopted") or []),
+            "manifest_path": exported.get("manifest_path"),
+        }, sort_keys=True))
+        return
+
     sessions = [r.asDict(recursive=True) for r in spark.table(a.sessions_view)
                 .where((F.col("requester_type") == "USER") & (F.col("last_request_at") >= start) & (F.col("last_request_at") < end))
                 .collect()]

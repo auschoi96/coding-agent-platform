@@ -790,6 +790,8 @@ resources:
           default: "online"
         - name: value_sample_size
           default: "0"
+        - name: target_n
+          default: "0"
         - name: suite_name
           default: ""
         - name: pre_registration_digest
@@ -830,6 +832,10 @@ resources:
               - "{{job.parameters.mode}}"
               - --value-sample-size
               - "{{job.parameters.value_sample_size}}"
+              - --target-n
+              - "{{job.parameters.target_n}}"
+              - --export-volume
+              - /Volumes/${var.catalog}/cap_evals/benchmark_sessions
               - --suite-name
               - "{{job.parameters.suite_name}}"
               - --pre-registration-digest
