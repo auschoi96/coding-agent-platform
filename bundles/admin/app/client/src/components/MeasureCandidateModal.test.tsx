@@ -315,6 +315,9 @@ async function mountRealBrokerFetch(opts: RealBrokerHarnessOpts = {}) {
       }
       return Promise.resolve({ run_id: opts.runNowRunId ?? '987654321' });
     }
+    if (method === 'POST' && apiPath === '/api/2.2/jobs/runs/cancel') {
+      return Promise.resolve({});
+    }
     return Promise.resolve({});
   });
 
@@ -1273,6 +1276,10 @@ describe('E5 end-to-end: MeasureCandidateModal <-> real registerActionRoutes (/a
       (el) => el.getAttribute?.('aria-label') === 'Pre-registered claim'
     )[0];
     expect(claimSelect).toBeDefined();
+    // P2: modal renders spend-cap arithmetic BEFORE clicking Propose!
+    expect(dom.container.textContent).toContain('Spend-cap arithmetic before prepare');
+    expect(dom.container.textContent).toContain('value (suites/calibrated.yaml, 10 tasks)');
+    expect(dom.container.textContent).toContain('guard (suites/smoke.yaml, 1 tasks)');
     await act(async () => {
       changeInputValue(claimSelect, 'safe');
       await flushMicrotasks();
@@ -1295,12 +1302,14 @@ describe('E5 end-to-end: MeasureCandidateModal <-> real registerActionRoutes (/a
       await flushMicrotasks();
     });
 
-    // Partial launch: child 1 started (5501), child 2 failed, zero silent retries (2 run-now calls total).
+    // P1: partial launch stops immediately (2 run-now calls, zero silent retries), cancels child 1 (5501),
+    // and marks group Incomplete (cannot approve).
     expect(broker.runNowCalls).toHaveLength(2);
     expect(dom.container.textContent).toContain('Partial measurement-group launch (1 started, 1 failed)');
     expect(dom.container.textContent).toContain('5501');
     expect(dom.container.textContent).toContain('503 guard child failed');
-    expect(dom.container.textContent).toContain('stays Waiting and cannot approve');
+    expect(dom.container.textContent).toContain('value run 5501 cancelled');
+    expect(dom.container.textContent).toContain('Group incomplete: cannot approve');
 
     mounted.unmount();
   });

@@ -1130,8 +1130,9 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
           ]);
           const res = await approve('job-e9');
           expect(res.status).toBe(409);
-          expect((res.body as { error: string }).error).toContain('eval run job-e9 is blocked by an integrity canary');
-          expect((res.body as { error: string }).error).toContain('canary task-canary-1 passed');
+          expect((res.body as { error: string }).error).toBe(
+            'eval run job-e9 is blocked by a passed canary (canary task-canary-1 passed: canary must never pass): investigate how the agent reached the canary verifier before re-running and approving'
+          );
           expect(inserted()).toHaveLength(0);
         });
 

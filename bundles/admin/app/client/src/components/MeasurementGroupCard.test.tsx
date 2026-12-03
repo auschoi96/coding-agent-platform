@@ -255,4 +255,30 @@ describe('MeasurementGroupCard (E8 v2/v3 §3 UI contract + 19:14Z D1–D8)', () 
     expect(htmlUnfmt).toContain(UNFORMATTED_GATE_REASON_HEADING);
     expect(htmlUnfmt).toContain('inconclusive: custom gate explanation');
   });
+
+  it('P1: renders Incomplete banner from PARTIAL_GROUP_LAUNCH audit summary (never approves, never Waiting forever)', () => {
+    const summary = combineGroupVerdicts({
+      groupId: 'grp-partial-1',
+      rows: [
+        makeChild({
+          run_id: 'job-901',
+          suite_role: 'value',
+          measurement_group_roles: 'value,guard',
+          verdict: 'improvement',
+          card_verdict: 'better',
+          card_better: 'true',
+          partial_launch_summary:
+            'job=cap_harbor_regression partial_failed_role=guard partial_started_runs=901 partial_cancelled_runs=901 partial_cancel_failed=none',
+        }),
+      ],
+    });
+    expect(summary.status).toBe('incomplete');
+    expect(summary.canApprove).toBe(false);
+    const html = renderToStaticMarkup(<MeasurementGroupCard summary={summary} />);
+    expect(html).toContain('data-testid="measurement-group-incomplete-notice"');
+    expect(html).toContain('Incomplete');
+    expect(html).toContain('Group incomplete: guard failed to start; 901 cancelled.');
+    expect(html).not.toContain('Approve-eligible');
+    expect(html).not.toContain('data-testid="measurement-group-running"');
+  });
 });

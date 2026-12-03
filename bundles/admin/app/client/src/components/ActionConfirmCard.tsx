@@ -277,9 +277,19 @@ export function ActionConfirmCard({ prepared, onConfirmed, onRefused, onCancel }
                         <strong>Failed to start (no silent retry):</strong>{' '}
                         {result.failed_children.map((f) => `${f.role} (${f.suite}): ${f.error}`).join('; ')}
                       </div>
-                      <div>
-                        The measurement group card stays Waiting and cannot approve while any listed role is missing.
-                      </div>
+                      {result.cancel_results && result.cancel_results.length > 0 && (
+                        <div>
+                          <strong>Cleanup cancellations:</strong>{' '}
+                          {result.cancel_results
+                            .map((c) =>
+                              c.cancelled
+                                ? `${c.role} run ${c.run_id} cancelled`
+                                : `${c.role} run ${c.run_id} CANCEL FAILED (${c.error ?? 'error'})`
+                            )
+                            .join('; ')}
+                        </div>
+                      )}
+                      <div>Group incomplete: cannot approve. Check the Evaluations page for the incomplete status.</div>
                     </div>
                   )}
                 </>

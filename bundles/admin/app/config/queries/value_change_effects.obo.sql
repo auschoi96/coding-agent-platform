@@ -34,7 +34,7 @@ approvals AS (
   FROM IDENTIFIER(:catalog || '.cap_obs.change_approvals_v1')
   QUALIFY row_number() OVER (PARTITION BY change_id, env ORDER BY _metadata.row_commit_version DESC) = 1
 ),
-gate_latest AS (
+gate_raw AS (
   SELECT
     run_id,
     suite,
@@ -50,6 +50,8 @@ gate_latest AS (
     valid_trials,
     tasks,
     try_element_at(labels, 'card.suite_role') AS suite_role,
+    try_element_at(labels, 'card.measurement_group') AS measurement_group,
+    try_element_at(labels, 'card.measurement_group_roles') AS measurement_group_roles,
     try_element_at(labels, 'card.launch_mode') AS launch_mode,
     try_element_at(labels, 'card.cross_time_caveat') AS card_cross_time_caveat,
     try_element_at(labels, 'card.verdict') AS card_verdict,
@@ -57,6 +59,56 @@ gate_latest AS (
     try_element_at(labels, 'card.costs_more') AS card_costs_more
   FROM IDENTIFIER(:catalog || '.cap_evals.harbor_gate_results')
   QUALIFY row_number() OVER (PARTITION BY run_id ORDER BY gated_at DESC) = 1
+),
+cancelled_groups AS (
+  SELECT DISTINCT action_id AS measurement_group
+  FROM IDENTIFIER(:catalog || '.cap_obs.app_actions_v1')
+  WHERE error_code = 'PARTIAL_GROUP_LAUNCH'
+),
+complete_groups AS (
+  SELECT measurement_group
+  FROM gate_raw
+  WHERE measurement_group IS NOT NULL AND trim(measurement_group) <> ''
+  GROUP BY measurement_group
+  HAVING count_if(lower(coalesce(card_verdict, verdict, '')) = 'incomplete') = 0
+    AND count(DISTINCT nullif(lower(trim(measurement_group_roles)), '')) = 1
+    AND count_if(nullif(lower(trim(measurement_group_roles)), '') IS NULL) = 0
+    AND size(array_except(
+      split(min(lower(trim(measurement_group_roles))), ','),
+      collect_set(CASE WHEN lower(trim(suite_role)) = 'targeted' THEN 'diagnostic' ELSE lower(trim(suite_role)) END)
+    )) = 0
+),
+gate_latest AS (
+  SELECT
+    run_id,
+    suite,
+    verdict,
+    pass_at_1,
+    baseline_pass_at_1,
+    delta,
+    ci_low,
+    ci_high,
+    mde,
+    est_list_cost_per_success,
+    gated_at,
+    valid_trials,
+    tasks,
+    suite_role,
+    launch_mode,
+    card_cross_time_caveat,
+    card_verdict,
+    card_better,
+    card_costs_more
+  FROM gate_raw
+  WHERE lower(coalesce(card_verdict, verdict, '')) <> 'incomplete'
+    AND (
+      measurement_group IS NULL
+      OR trim(measurement_group) = ''
+      OR (
+        measurement_group NOT IN (SELECT measurement_group FROM cancelled_groups)
+        AND measurement_group IN (SELECT measurement_group FROM complete_groups)
+      )
+    )
 ),
 human_sessions AS (
   SELECT

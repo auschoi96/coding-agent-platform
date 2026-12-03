@@ -1362,9 +1362,9 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     expect(reviewSql).toMatch(/\bAS\s+unlabelled\b/i);
   });
 
-  it('pins every harbor_gate_results.labels read across all .obo.sql queries and server/changes.ts to design-E8.md v3.2 §1c (38 card.* keys, zero bare reads)', () => {
-    // Canonical 38-key list copied verbatim from design-E8.md v3.2 §1c
-    // (sha256: 1c6f45f9f4847c3a58bdeb7c1b1e652ee03b5abac8005ddfa7af19e34da20994).
+  it('pins every harbor_gate_results.labels read across all .obo.sql queries and server/changes.ts to design-E8.md v3.3 §1c (38 card.* keys, zero bare reads)', () => {
+    // Canonical 38-key list copied verbatim from design-E8.md v3.3 §1c
+    // (sha256: 28f36c1f7db4f845ea1b9d51ee08e8639952e6c4aaba265276c3d81a3ab6fefd).
     // The only non-card.* key on harbor_gate_results.labels is the pre-existing `harbor_version`.
     const DESIGN_E8_V32_CARD_LABEL_KEYS = [
       'card.arm',
@@ -1494,6 +1494,23 @@ describe('page-sql-contract (Terraform schema twin)', () => {
         observedKeys.has(requiredKey),
         `Expected ${requiredKey} to be read by an .obo.sql query or changes.ts`
       ).toBe(true);
+    }
+  });
+
+  it('P1: pins gate_results.obo.sql partial_launch_summary join and Value SQL exclusion of incomplete/cancelled measurement groups', () => {
+    const gateSql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'gate_results.obo.sql'), 'utf8'));
+    expect(gateSql).toMatch(/cap_obs\.app_actions_v1/i);
+    expect(gateSql).toContain("'PARTIAL_GROUP_LAUNCH'");
+    expect(gateSql).toMatch(/\bAS\s+partial_launch_summary\b/i);
+
+    for (const file of ['value_work_types.obo.sql', 'value_change_effects.obo.sql']) {
+      const sql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, file), 'utf8'));
+      expect(sql, `${file} must read cap_obs.app_actions_v1 for cancelled groups`).toMatch(/cap_obs\.app_actions_v1/i);
+      expect(sql, `${file} must filter out PARTIAL_GROUP_LAUNCH`).toContain("'PARTIAL_GROUP_LAUNCH'");
+      expect(sql, `${file} must check card.measurement_group`).toContain("'card.measurement_group'");
+      expect(sql, `${file} must check card.measurement_group_roles`).toContain("'card.measurement_group_roles'");
+      expect(sql, `${file} must exclude incomplete rows`).toContain("<> 'incomplete'");
+      expect(sql, `${file} must require complete_groups`).toMatch(/\bcomplete_groups\b/i);
     }
   });
 });

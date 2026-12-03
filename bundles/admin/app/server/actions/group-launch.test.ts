@@ -60,14 +60,18 @@ interface HarnessOpts {
   killedServices?: string[];
   missingModelServices?: string[];
   profiles?: Record<string, string>;
+  suiteYamls?: Record<string, string>;
   runNowHandler?: (callIndex: number, body: Record<string, unknown>) => Promise<unknown>;
+  cancelHandler?: (runId: string) => Promise<unknown>;
   pricesYaml?: string;
 }
 
 function makeGroupHarness(opts: HarnessOpts = {}) {
   const auditInserts: Array<{ sql: string; params: Record<string, string> }> = [];
   const runNowCalls: Array<Record<string, unknown>> = [];
+  const cancelCalls: Array<Record<string, unknown>> = [];
   const profiles = opts.profiles ?? {};
+  const suiteYamls = opts.suiteYamls ?? {};
   const missingModels = new Set(opts.missingModelServices ?? []);
   const killed = opts.killedServices ?? [];
   const installRecordB64 = Buffer.from(
@@ -89,11 +93,12 @@ function makeGroupHarness(opts: HarnessOpts = {}) {
       if (missingModels.has(fqn)) {
         throw new Error(`404 RESOURCE_DOES_NOT_EXIST: ${fqn}`);
       }
+      const destName = fqn.includes('unpriced') ? 'models/unpriced-model-x' : 'models/claude-sonnet-5-5';
       return {
         name: fqn,
         config: {
           routing: {
-            destinations: [{ name: 'models/claude-sonnet-5-5' }],
+            destinations: [{ name: destName }],
           },
         },
       };
@@ -126,6 +131,15 @@ function makeGroupHarness(opts: HarnessOpts = {}) {
       }
       return { run_id: 900 + idx };
     }
+    if (method === 'POST' && apiPath === '/api/2.2/jobs/runs/cancel') {
+      const rec = (body ?? {}) as Record<string, unknown>;
+      cancelCalls.push(rec);
+      if (opts.cancelHandler) {
+        const rid = typeof rec.run_id === 'number' || typeof rec.run_id === 'string' ? String(rec.run_id) : '';
+        return await opts.cancelHandler(rid);
+      }
+      return {};
+    }
     throw new Error(`Unexpected spApiCall ${method} ${apiPath}`);
   });
 
@@ -141,6 +155,12 @@ function makeGroupHarness(opts: HarnessOpts = {}) {
     }
     if (sql.includes('.profile.yaml')) {
       for (const [key, content] of Object.entries(profiles)) {
+        if (sql.includes(key)) return Promise.resolve([[content]]);
+      }
+      return Promise.resolve([]);
+    }
+    if (sql.includes('.yaml')) {
+      for (const [key, content] of Object.entries(suiteYamls)) {
         if (sql.includes(key)) return Promise.resolve([[content]]);
       }
       return Promise.resolve([]);
@@ -169,7 +189,7 @@ function makeGroupHarness(opts: HarnessOpts = {}) {
     repoRoot: null,
   });
 
-  return { broker, confirmStore, spApiCall, oboRunSql, auditInserts, runNowCalls };
+  return { broker, confirmStore, spApiCall, oboRunSql, auditInserts, runNowCalls, cancelCalls };
 }
 
 describe('E8-launch: Measure it first measurement-group broker', () => {
@@ -338,6 +358,7 @@ describe('E8-launch: Measure it first measurement-group broker', () => {
       suite_role: 'value',
       launch_mode: 'measure_first',
       pre_registered_claim: 'safe',
+      planned_power: '0.84',
       sample_seed: 'seed-42',
       sample_draws: '1',
       false_approve_rate: '0.018',
@@ -356,8 +377,7 @@ describe('E8-launch: Measure it first measurement-group broker', () => {
       guard_false_alarm_rate: '0.02',
       guard_catch_15pt: '0.91',
     });
-    // planned_power is NOT a declared Job param yet (omitted until jobs.yml adds it).
-    expect('planned_power' in p0).toBe(false);
+    // Guard child has no `power` in profile, so `planned_power` is omitted on child 1.
     expect('planned_power' in p1).toBe(false);
   });
 
@@ -421,25 +441,45 @@ describe('E8-launch: Measure it first measurement-group broker', () => {
     expect(h.runNowCalls).toHaveLength(0);
   });
 
-  it('interim refuses measurement groups on cap_harbor_codex (400) while keeping a generic param builder for all Jobs', async () => {
-    const h = makeGroupHarness();
-    await expect(
-      h.broker.prepareLaunchEval(h.oboRunSql, {
-        action_name: 'launch_eval_run',
-        params: {
-          job_key: 'cap_harbor_codex',
-          suite: 'suites/smoke.yaml',
-          suites: [{ suite: 'suites/smoke.yaml', role: 'guard' }],
-          pre_registered_claim: 'better',
-          arms: [],
-          attempts: 1,
-          n_concurrent: 1,
-        },
-      })
-    ).rejects.toMatchObject({ status: 400 });
-    expect(h.runNowCalls).toHaveLength(0);
+  it('launches a cap_harbor_codex measurement group with generic param builder (21:31Z parity contract)', async () => {
+    const h = makeGroupHarness({
+      maxLaunchUsd: '50',
+      dailyUsdCap: '200',
+      profiles: {
+        'suites/calibrated.profile.yaml': 'suite_role: value\nmargin: 0.10\nmargin_rationale: "10pt"\npower: 0.82\n',
+        'suites/smoke.profile.yaml': 'suite_role: guard\nmargin: 0.10\nguard_catch_15pt: 0.88\n',
+      },
+    });
+    const prepared = await h.broker.prepareLaunchEval(h.oboRunSql, {
+      action_name: 'launch_eval_run',
+      params: {
+        job_key: 'cap_harbor_codex',
+        suite: 'suites/calibrated.yaml',
+        suites: [
+          { suite: 'suites/calibrated.yaml', role: 'value' },
+          { suite: 'suites/smoke.yaml', role: 'guard' },
+        ],
+        pre_registered_claim: 'safe',
+        reasoning_effort: 'high',
+        arms: [],
+        attempts: 1,
+        n_concurrent: 2,
+      },
+    });
+    expect(prepared.card.measurement_group_roles).toBe('value,guard');
+    const confirmed = await h.broker.confirmLaunchEval(h.oboRunSql, { confirm_token: prepared.confirm_token });
+    expect(confirmed.child_runs).toHaveLength(2);
+    expect(h.runNowCalls).toHaveLength(2);
+    const p0 = h.runNowCalls[0].job_parameters as Record<string, string>;
+    expect(p0.reasoning_effort).toBe('high');
+    expect(p0.measurement_group).toBe(confirmed.action_id);
+    expect(p0.measurement_group_roles).toBe('value,guard');
+    expect(p0.suite_role).toBe('value');
+    expect(p0.launch_mode).toBe('measure_first');
+    expect(p0.pre_registered_claim).toBe('safe');
+    expect(p0.planned_power).toBe('0.82');
 
-    // Generic builder produces valid params for codex too (ready once jobs.yml adds group params).
+    // Generic builder produces valid params directly as well.
     const codexParams = buildGroupChildJobParameters(
       {
         job_key: 'cap_harbor_codex',
@@ -456,6 +496,115 @@ describe('E8-launch: Measure it first measurement-group broker', () => {
     expect(codexParams.reasoning_effort).toBe('high');
     expect(codexParams.measurement_group).toBe('grp-1');
     expect(codexParams.launch_mode).toBe('measure_first');
+  });
+
+  it('P2: prices own-work suites from applied inputs volume task count and names unknown children + fixes on cap refusal', async () => {
+    // 1. Own-work suite exists in applied inputs volume with 4 tasks -> priced accurately (NOT counted as maxLaunchUsd!)
+    const hOwnPriced = makeGroupHarness({
+      maxLaunchUsd: '50',
+      dailyUsdCap: '200',
+      profiles: {
+        'envs/prod/suites/val.profile.yaml': 'suite_role: value\nmargin: 0.10\nmargin_rationale: "10pt"\n',
+        'suites/smoke.profile.yaml': 'suite_role: guard\nmargin: 0.10\n',
+      },
+      suiteYamls: {
+        'envs/prod/suites/val.yaml': [
+          'tasks:',
+          '  - path: tasks/custom/t1',
+          '  - path: tasks/custom/t2',
+          '  - path: tasks/custom/t3',
+          '  - path: tasks/custom/t4',
+        ].join('\n'),
+      },
+    });
+    const prepOwn = await hOwnPriced.broker.prepareLaunchEval(hOwnPriced.oboRunSql, {
+      action_name: 'launch_eval_run',
+      params: {
+        job_key: 'cap_harbor_regression',
+        suite: 'envs/prod/suites/val.yaml',
+        suites: [
+          { suite: 'envs/prod/suites/val.yaml', role: 'value' },
+          { suite: 'suites/smoke.yaml', role: 'guard' },
+        ],
+        pre_registered_claim: 'better',
+        arms: [{ name: 'cand-fast', model: 'anthropic/cap_cat.cap_gateway.coding_fast' }],
+        attempts: 1,
+        n_concurrent: 2,
+      },
+    });
+    expect(prepOwn.card.estimated_cost_usd).not.toBeNull();
+    expect(prepOwn.card.estimated_cost_usd!).toBeGreaterThan(0);
+    expect(prepOwn.card.estimated_cost_usd!).toBeLessThan(5);
+
+    // 2. Own-work suite missing from volume (unknown size) + smoke -> refusal names the unknown child + kit.yaml cap fix.
+    const hUnknownSize = makeGroupHarness({
+      maxLaunchUsd: '50',
+      dailyUsdCap: '200',
+      profiles: {
+        'envs/prod/suites/val.profile.yaml': 'suite_role: value\nmargin: 0.10\nmargin_rationale: "10pt"\n',
+        'suites/smoke.profile.yaml': 'suite_role: guard\nmargin: 0.10\n',
+      },
+    });
+    let sizeErr: ActionRefused | null = null;
+    try {
+      await hUnknownSize.broker.prepareLaunchEval(hUnknownSize.oboRunSql, {
+        action_name: 'launch_eval_run',
+        params: {
+          job_key: 'cap_harbor_regression',
+          suite: 'envs/prod/suites/val.yaml',
+          suites: [
+            { suite: 'envs/prod/suites/val.yaml', role: 'value' },
+            { suite: 'suites/smoke.yaml', role: 'guard' },
+          ],
+          pre_registered_claim: 'better',
+          arms: [{ name: 'cand-fast', model: 'anthropic/cap_cat.cap_gateway.coding_fast' }],
+          attempts: 1,
+          n_concurrent: 2,
+        },
+      });
+    } catch (e) {
+      sizeErr = e as ActionRefused;
+    }
+    expect(sizeErr).toBeInstanceOf(ActionRefused);
+    expect(sizeErr?.status).toBe(403);
+    expect(sizeErr?.message).toContain('value (envs/prod/suites/val.yaml)');
+    expect(sizeErr?.message).toContain('unknown task count');
+    expect(sizeErr?.nextAction).toContain('Raise max_launch_usd / the daily cap in kit.yaml');
+
+    // 3. Unpriced candidate model -> refusal names every child + unpriced model + "Add prices for ... to prices.yaml in a change set".
+    const hUnpricedModel = makeGroupHarness({
+      maxLaunchUsd: '50',
+      dailyUsdCap: '200',
+      profiles: {
+        'suites/calibrated.profile.yaml': 'suite_role: value\nmargin: 0.10\nmargin_rationale: "10pt"\n',
+        'suites/smoke.profile.yaml': 'suite_role: guard\nmargin: 0.10\n',
+      },
+    });
+    let priceErr: ActionRefused | null = null;
+    try {
+      await hUnpricedModel.broker.prepareLaunchEval(hUnpricedModel.oboRunSql, {
+        action_name: 'launch_eval_run',
+        params: {
+          job_key: 'cap_harbor_regression',
+          suite: 'suites/calibrated.yaml',
+          suites: [
+            { suite: 'suites/calibrated.yaml', role: 'value' },
+            { suite: 'suites/smoke.yaml', role: 'guard' },
+          ],
+          pre_registered_claim: 'better',
+          arms: [{ name: 'cand-u', model: 'anthropic/cap_cat.cap_gateway.coding_unpriced' }],
+          attempts: 1,
+          n_concurrent: 2,
+        },
+      });
+    } catch (e) {
+      priceErr = e as ActionRefused;
+    }
+    expect(priceErr).toBeInstanceOf(ActionRefused);
+    expect(priceErr?.status).toBe(403);
+    expect(priceErr?.message).toContain('value (suites/calibrated.yaml)');
+    expect(priceErr?.message).toContain('guard (suites/smoke.yaml)');
+    expect(priceErr?.nextAction).toContain('Add prices for unpriced-model-x to prices.yaml in a change set');
   });
 
   it('runs every existing check (kill switch, drafted-only refusal, unlisted-candidate note) on group launches', async () => {
@@ -495,7 +644,7 @@ describe('E8-launch: Measure it first measurement-group broker', () => {
     expect(prep.card.trial_only_model_notes?.[0]).toContain('coding_unlisted');
   });
 
-  it('stops immediately on partial launch failure (child 2 of 3 fails), never retries silently, and keeps E8 card Waiting', async () => {
+  it('P1: cancels already-started children on partial launch failure, records audit + response, marks group Incomplete, and surfaces cancel failures', async () => {
     const h = makeGroupHarness({
       maxLaunchUsd: '50',
       dailyUsdCap: '200',
@@ -531,8 +680,10 @@ describe('E8-launch: Measure it first measurement-group broker', () => {
       confirm_token: prepared.confirm_token,
     });
 
-    // Stopped immediately on child 2 failure: exactly 2 run-now calls (ZERO retries, child 3 NOT called!).
+    // Stopped immediately on child 2 failure: exactly 2 run-now calls (ZERO retries, child 3 NOT called!)
+    // AND cancelled child 1 (run 901) via POST /api/2.2/jobs/runs/cancel!
     expect(h.runNowCalls).toHaveLength(2);
+    expect(h.cancelCalls).toEqual([{ run_id: 901 }]);
     expect(confirmed.partial_launch).toBe(true);
     expect(confirmed.measurement_group).toBe(confirmed.action_id);
     expect(confirmed.measurement_group_roles).toBe('value,guard,diagnostic');
@@ -547,12 +698,19 @@ describe('E8-launch: Measure it first measurement-group broker', () => {
       role: 'guard',
       suite: 'suites/smoke.yaml',
     });
-    expect(confirmed.failed_children?.[0].error).toContain('503 Jobs API temporary outage');
+    expect(confirmed.cancel_results).toEqual([
+      { suite: 'suites/calibrated.yaml', role: 'value', run_id: '901', cancelled: true },
+    ]);
 
     const failedAudit = h.auditInserts.find((r) => r.params.status === 'failed');
     expect(failedAudit?.params.error_code).toBe('PARTIAL_GROUP_LAUNCH');
+    expect(failedAudit?.params.params_summary).toContain('partial_failed_role=guard');
+    expect(failedAudit?.params.params_summary).toContain('partial_started_runs=901');
+    expect(failedAudit?.params.params_summary).toContain('partial_cancelled_runs=901');
+    expect(failedAudit?.params.params_summary).toContain('partial_cancel_failed=none');
 
-    // Feed child 1's finished gate row into combineGroupVerdicts: missing guard & diagnostic -> Waiting, canApprove=false!
+    // Feed child 1's gate row + PARTIAL_GROUP_LAUNCH audit summary into combineGroupVerdicts:
+    // Group card immediately shows Incomplete (never approves, never stays Waiting forever!).
     const child1Row: MeasurementGroupChildRow = {
       run_id: 'job-901',
       suite: 'suites/calibrated.yaml',
@@ -567,14 +725,69 @@ describe('E8-launch: Measure it first measurement-group broker', () => {
       delta: 0.15,
       ci_low: 0.05,
       ci_high: 0.25,
+      partial_launch_summary: failedAudit?.params.params_summary ?? null,
     };
     const combined = combineGroupVerdicts({
       groupId: confirmed.measurement_group ?? 'grp-partial',
       rows: [child1Row],
     });
-    expect(combined.status).toBe('running');
+    expect(combined.status).toBe('incomplete');
     expect(combined.canApprove).toBe(false);
-    expect(combined.runningRoles).toEqual(['guard', 'diagnostic']);
+    expect(combined.partialLaunchNotice).toBe('Group incomplete: guard failed to start; 901 cancelled.');
+
+    // Now test cancel failure: surfaced in response, audit_warning, audit row, AND group card!
+    const hCancelFail = makeGroupHarness({
+      maxLaunchUsd: '50',
+      dailyUsdCap: '200',
+      profiles: {
+        'suites/calibrated.profile.yaml': 'suite_role: value\nmargin: 0.10\nmargin_rationale: "10pt"\n',
+        'suites/smoke.profile.yaml': 'suite_role: guard\nmargin: 0.10\n',
+      },
+      runNowHandler: (idx) => {
+        if (idx === 0) return Promise.resolve({ run_id: 955 });
+        return Promise.reject(new Error('503 guard failed'));
+      },
+      cancelHandler: () => Promise.reject(new Error('403 cancel permission denied')),
+    });
+    const prep2 = await hCancelFail.broker.prepareLaunchEval(hCancelFail.oboRunSql, {
+      action_name: 'launch_eval_run',
+      params: {
+        job_key: 'cap_harbor_regression',
+        suite: 'suites/calibrated.yaml',
+        suites: [
+          { suite: 'suites/calibrated.yaml', role: 'value' },
+          { suite: 'suites/smoke.yaml', role: 'guard' },
+        ],
+        pre_registered_claim: 'better',
+        arms: [],
+        attempts: 1,
+        n_concurrent: 2,
+      },
+    });
+    const conf2 = await hCancelFail.broker.confirmLaunchEval(hCancelFail.oboRunSql, {
+      confirm_token: prep2.confirm_token,
+    });
+    expect(conf2.cancel_results).toEqual([
+      {
+        suite: 'suites/calibrated.yaml',
+        role: 'value',
+        run_id: '955',
+        cancelled: false,
+        error: '403 cancel permission denied',
+      },
+    ]);
+    expect(conf2.audit_warning).toContain('Cancel failed for started child run(s)');
+    expect(conf2.audit_warning).toContain('955');
+    const failAudit2 = hCancelFail.auditInserts.find((r) => r.params.status === 'failed');
+    expect(failAudit2?.params.params_summary).toContain('partial_cancel_failed=955');
+    const card2 = combineGroupVerdicts({
+      groupId: conf2.measurement_group ?? 'grp-2',
+      rows: [],
+      partialLaunchSummary: failAudit2?.params.params_summary ?? null,
+    });
+    expect(card2.status).toBe('incomplete');
+    expect(card2.canApprove).toBe(false);
+    expect(card2.partialLaunchNotice).toContain('cancel failed for 955');
   });
 
   it('end-to-end field-name test through real Express /api/cc/actions/prepare and /api/cc/actions/confirm routes', async () => {

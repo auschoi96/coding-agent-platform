@@ -683,7 +683,7 @@ export function evaluateLinkedVerdictBlock(
     }
     if (brokenKinds.includes('canary')) {
       return {
-        message: `eval run ${runId} is blocked by an integrity canary failure (${displayReason}): resolve the canary failure and re-run the eval, then approve.`,
+        message: `eval run ${runId} is blocked by a passed canary (${displayReason}): investigate how the agent reached the canary verifier before re-running and approving`,
         nextAction: 'Investigate the canary pass, fix sandbox/task isolation, re-run the eval, then retry Approve.',
       };
     }

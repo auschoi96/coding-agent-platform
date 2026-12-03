@@ -41,6 +41,8 @@ import {
 import {
   MAX_EVAL_ATTEMPTS,
   MAX_EVAL_CONCURRENT,
+  type AppActionsStatusResponse,
+  type ChildCancelResult,
   type ChildRunResult,
   type ConfirmActionResponse,
   type EvalPreRegisteredClaim,
@@ -80,6 +82,7 @@ interface ConfirmedActionResult {
   measurementGroupRoles?: string;
   childRuns?: ChildRunResult[];
   failedChildren?: FailedChildLaunch[];
+  cancelResults?: ChildCancelResult[];
   partialLaunch?: boolean;
 }
 
@@ -116,6 +119,7 @@ export function MeasureCandidateModal({
   const [groupDiagnosticSuite, setGroupDiagnosticSuite] = useState('');
   const [preRegisteredClaim, setPreRegisteredClaim] = useState<EvalPreRegisteredClaim>('better');
   const [suitesData, setSuitesData] = useState<BenchmarkSuitesResponse | null>(null);
+  const [actionsStatus, setActionsStatus] = useState<AppActionsStatusResponse | null>(null);
   const [attempts, setAttempts] = useState(1);
   const [nConcurrent, setNConcurrent] = useState(2);
 
@@ -211,6 +215,17 @@ export function MeasureCandidateModal({
       })
       .catch(() => {
         // Fallback cleanly to manual suite path input
+      });
+    fetch('/api/cc/actions/status', { signal: ctrl.signal })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((raw: unknown) => {
+        if (cancelled) return;
+        if (raw && typeof raw === 'object' && 'dailySpentUsd' in raw) {
+          setActionsStatus(raw as AppActionsStatusResponse);
+        }
+      })
+      .catch(() => {
+        // Cap status preview is advisory; server enforces caps at prepare/confirm.
       });
     return () => {
       cancelled = true;
@@ -320,13 +335,46 @@ export function MeasureCandidateModal({
 
   const allSuites = suitesData?.suites ?? [];
   const selectedGroupSuites: SuiteLaunchSpec[] = [];
-  if (jobKey === 'cap_harbor_regression') {
-    if (groupValueSuite.trim()) selectedGroupSuites.push({ suite: groupValueSuite.trim(), role: 'value' });
-    if (groupGuardSuite.trim()) selectedGroupSuites.push({ suite: groupGuardSuite.trim(), role: 'guard' });
-    if (groupDiagnosticSuite.trim()) {
-      selectedGroupSuites.push({ suite: groupDiagnosticSuite.trim(), role: 'diagnostic' });
-    }
+  if (groupValueSuite.trim()) selectedGroupSuites.push({ suite: groupValueSuite.trim(), role: 'value' });
+  if (groupGuardSuite.trim()) selectedGroupSuites.push({ suite: groupGuardSuite.trim(), role: 'guard' });
+  if (groupDiagnosticSuite.trim()) {
+    selectedGroupSuites.push({ suite: groupDiagnosticSuite.trim(), role: 'diagnostic' });
   }
+
+  const shippedTaskCount = (suitePath: string): number | null => {
+    if (suitePath === 'suites/calibrated.yaml') return 10;
+    if (suitePath === 'suites/smoke.yaml') return 1;
+    return null;
+  };
+  const perTrialCombinedUsd =
+    currentCost?.preview?.known &&
+    currentCost.preview.per_trial_median_usd !== null &&
+    (jobKey === 'cap_harbor_codex' ||
+      (candidateCost?.preview?.known && candidateCost.preview.per_trial_median_usd !== null))
+      ? currentCost.preview.per_trial_median_usd +
+        (jobKey === 'cap_harbor_codex' ? 0 : (candidateCost?.preview?.per_trial_median_usd ?? 0))
+      : null;
+
+  const capMaxLaunch = actionsStatus?.maxLaunchUsd ?? null;
+  const groupCapRows = selectedGroupSuites.map((spec) => {
+    const info = allSuites.find((s) => s.suitePath === spec.suite) ?? null;
+    const taskCount = info && info.tasks.length > 0 ? info.tasks.length : shippedTaskCount(spec.suite);
+    const estUsd =
+      taskCount !== null && perTrialCombinedUsd !== null
+        ? Math.round(perTrialCombinedUsd * taskCount * attempts * 100) / 100
+        : null;
+    return {
+      role: spec.role,
+      suite: spec.suite,
+      taskCount,
+      estUsd,
+      countedUsd: estUsd ?? capMaxLaunch,
+    };
+  });
+  const groupCapSumKnown =
+    groupCapRows.length > 0 && groupCapRows.every((r) => r.countedUsd !== null)
+      ? Math.round(groupCapRows.reduce((acc, r) => acc + (r.countedUsd ?? 0), 0) * 100) / 100
+      : null;
   const valueRoleSuites = filterSuitesForRole(
     allSuites,
     'value',
@@ -464,9 +512,20 @@ export function MeasureCandidateModal({
                           <strong>Failed to start (no silent retry):</strong>{' '}
                           {launched.failedChildren.map((f) => `${f.role} (${f.suite}): ${f.error}`).join('; ')}
                         </div>
+                        {launched.cancelResults && launched.cancelResults.length > 0 && (
+                          <div data-testid="measure-partial-launch-cancellations">
+                            <strong>Cleanup cancellations:</strong>{' '}
+                            {launched.cancelResults
+                              .map((c) =>
+                                c.cancelled
+                                  ? `${c.role} run ${c.run_id} cancelled`
+                                  : `${c.role} run ${c.run_id} CANCEL FAILED (${c.error ?? 'error'})`
+                              )
+                              .join('; ')}
+                          </div>
+                        )}
                         <div>
-                          The group card on Evaluations stays Waiting and cannot approve until all suites in the roster
-                          have finished.
+                          Group incomplete: cannot approve. Check the Evaluations page for the incomplete status.
                         </div>
                       </div>
                     )}
@@ -632,89 +691,89 @@ export function MeasureCandidateModal({
               </Alert>
             )}
 
-            {jobKey === 'cap_harbor_regression' && (
-              <div
-                className="rounded-md border border-border/70 bg-muted/20 p-3 space-y-2.5"
-                data-testid="measurement-group-picker"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="font-medium text-foreground">
-                    Same-window measurement group (1–3 suites, optional)
-                  </span>
-                  {selectedGroupSuites.length > 0 && (
-                    <Badge variant="outline" className="font-mono text-[10px]">
-                      {selectedGroupSuites.map((s) => s.role).join(',')}
-                    </Badge>
-                  )}
-                </div>
-                <p className="text-[11px] text-muted-foreground">
-                  Pick 1–3 suites tagged by their profile role (<code>value</code>, <code>guard</code>,{' '}
-                  <code>diagnostic</code>) to launch them in one same-window group with a fixed pre-registered claim.
-                  Suites whose <code>.profile.yaml</code> disagrees with a role cannot take that tag.
-                </p>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                  <label className="space-y-1">
-                    <span className="text-[11px] font-medium text-foreground">Value suite</span>
-                    <select
-                      aria-label="Measurement group value suite"
-                      className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-[11px]"
-                      value={groupValueSuite}
-                      onChange={(e) => {
-                        setGroupValueSuite(e.target.value);
-                        setPrepared(null);
-                        setConfirmRefused(false);
-                      }}
-                    >
-                      <option value="">None</option>
-                      {valueRoleSuites.map((s) => (
-                        <option key={s.suitePath} value={s.suitePath}>
-                          {s.suitePath}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <label className="space-y-1">
-                    <span className="text-[11px] font-medium text-foreground">Guard suite</span>
-                    <select
-                      aria-label="Measurement group guard suite"
-                      className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-[11px]"
-                      value={groupGuardSuite}
-                      onChange={(e) => {
-                        setGroupGuardSuite(e.target.value);
-                        setPrepared(null);
-                        setConfirmRefused(false);
-                      }}
-                    >
-                      <option value="">None</option>
-                      {guardRoleSuites.map((s) => (
-                        <option key={s.suitePath} value={s.suitePath}>
-                          {s.suitePath}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <label className="space-y-1">
-                    <span className="text-[11px] font-medium text-foreground">Diagnostic suite</span>
-                    <select
-                      aria-label="Measurement group diagnostic suite"
-                      className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-[11px]"
-                      value={groupDiagnosticSuite}
-                      onChange={(e) => {
-                        setGroupDiagnosticSuite(e.target.value);
-                        setPrepared(null);
-                        setConfirmRefused(false);
-                      }}
-                    >
-                      <option value="">None</option>
-                      {diagnosticRoleSuites.map((s) => (
-                        <option key={s.suitePath} value={s.suitePath}>
-                          {s.suitePath}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                </div>
+            <div
+              className="rounded-md border border-border/70 bg-muted/20 p-3 space-y-2.5"
+              data-testid="measurement-group-picker"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-medium text-foreground">
+                  Same-window measurement group (1–3 suites, optional)
+                </span>
                 {selectedGroupSuites.length > 0 && (
+                  <Badge variant="outline" className="font-mono text-[10px]">
+                    {selectedGroupSuites.map((s) => s.role).join(',')}
+                  </Badge>
+                )}
+              </div>
+              <p className="text-[11px] text-muted-foreground">
+                Pick 1–3 suites tagged by their profile role (<code>value</code>, <code>guard</code>,{' '}
+                <code>diagnostic</code>) to launch them in one same-window group with a fixed pre-registered claim.
+                Suites whose <code>.profile.yaml</code> disagrees with a role cannot take that tag.
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <label className="space-y-1">
+                  <span className="text-[11px] font-medium text-foreground">Value suite</span>
+                  <select
+                    aria-label="Measurement group value suite"
+                    className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-[11px]"
+                    value={groupValueSuite}
+                    onChange={(e) => {
+                      setGroupValueSuite(e.target.value);
+                      setPrepared(null);
+                      setConfirmRefused(false);
+                    }}
+                  >
+                    <option value="">None</option>
+                    {valueRoleSuites.map((s) => (
+                      <option key={s.suitePath} value={s.suitePath}>
+                        {s.suitePath}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="space-y-1">
+                  <span className="text-[11px] font-medium text-foreground">Guard suite</span>
+                  <select
+                    aria-label="Measurement group guard suite"
+                    className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-[11px]"
+                    value={groupGuardSuite}
+                    onChange={(e) => {
+                      setGroupGuardSuite(e.target.value);
+                      setPrepared(null);
+                      setConfirmRefused(false);
+                    }}
+                  >
+                    <option value="">None</option>
+                    {guardRoleSuites.map((s) => (
+                      <option key={s.suitePath} value={s.suitePath}>
+                        {s.suitePath}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="space-y-1">
+                  <span className="text-[11px] font-medium text-foreground">Diagnostic suite</span>
+                  <select
+                    aria-label="Measurement group diagnostic suite"
+                    className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-[11px]"
+                    value={groupDiagnosticSuite}
+                    onChange={(e) => {
+                      setGroupDiagnosticSuite(e.target.value);
+                      setPrepared(null);
+                      setConfirmRefused(false);
+                    }}
+                  >
+                    <option value="">None</option>
+                    {diagnosticRoleSuites.map((s) => (
+                      <option key={s.suitePath} value={s.suitePath}>
+                        {s.suitePath}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+              {selectedGroupSuites.length > 0 && (
+                <>
                   <label className="block space-y-1">
                     <span className="text-[11px] font-medium text-foreground">
                       Pre-registered claim (fixed before launch)
@@ -733,9 +792,51 @@ export function MeasureCandidateModal({
                       <option value="safe">safe (value suite must read Safe or Better)</option>
                     </select>
                   </label>
-                )}
-              </div>
-            )}
+                  <div
+                    data-testid="group-cap-arithmetic"
+                    className="rounded border border-border/60 bg-background/80 px-2.5 py-2 space-y-1 text-[11px]"
+                  >
+                    <div className="font-medium text-foreground">
+                      Spend-cap arithmetic before prepare (unpriced children count as max launch cap, never $0)
+                    </div>
+                    <ul className="space-y-0.5 font-mono text-muted-foreground">
+                      {groupCapRows.map((row) => (
+                        <li key={`${row.role}:${row.suite}`}>
+                          {row.role} ({row.suite}
+                          {row.taskCount !== null ? `, ${row.taskCount} tasks` : ', unknown size'}):{' '}
+                          {row.estUsd !== null
+                            ? `$${row.estUsd.toFixed(2)}`
+                            : capMaxLaunch !== null
+                              ? `unknown (counts as $${capMaxLaunch.toFixed(2)} max)`
+                              : 'unknown (counts as max_launch_usd)'}
+                        </li>
+                      ))}
+                    </ul>
+                    <div className="text-muted-foreground">
+                      Combined cap total:{' '}
+                      <strong className="font-mono text-foreground">
+                        {groupCapSumKnown !== null ? `$${groupCapSumKnown.toFixed(2)}` : 'unknown'}
+                      </strong>
+                      {capMaxLaunch !== null && (
+                        <>
+                          {' '}
+                          · per-launch cap <span className="font-mono">${capMaxLaunch.toFixed(2)}</span>
+                        </>
+                      )}
+                      {actionsStatus?.dailyUsdCap !== null && actionsStatus?.dailyUsdCap !== undefined && (
+                        <>
+                          {' '}
+                          · 24h spend{' '}
+                          <span className="font-mono">
+                            ${actionsStatus.dailySpentUsd.toFixed(2)} / ${actionsStatus.dailyUsdCap.toFixed(2)}
+                          </span>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
 
             <label className="block space-y-1">
               <span className="font-medium text-foreground">Current (baseline) model</span>
@@ -882,6 +983,7 @@ export function MeasureCandidateModal({
                     measurementGroupRoles: res.measurement_group_roles,
                     childRuns: res.child_runs,
                     failedChildren: res.failed_children,
+                    cancelResults: res.cancel_results,
                     partialLaunch: res.partial_launch,
                   });
                 }}

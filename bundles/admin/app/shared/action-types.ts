@@ -152,6 +152,14 @@ export interface FailedChildLaunch {
   error: string;
 }
 
+export interface ChildCancelResult {
+  suite: string;
+  role: EvalSuiteRole;
+  run_id: string;
+  cancelled: boolean;
+  error?: string;
+}
+
 export interface ConfirmActionResponse {
   action_id: string;
   action_name: AppActionName;
@@ -165,6 +173,7 @@ export interface ConfirmActionResponse {
   measurement_group_roles?: string;
   child_runs?: ChildRunResult[];
   failed_children?: FailedChildLaunch[];
+  cancel_results?: ChildCancelResult[];
   partial_launch?: boolean;
 }
 

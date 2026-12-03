@@ -208,7 +208,16 @@ export function MeasurementGroupCard({
               >
                 <XCircle className="size-3.5 text-destructive" aria-hidden="true" />
                 <AlertDescription className="text-[11px]">
-                  <strong>Group Incomplete</strong> — no partial approval allowed. {INCOMPLETE_RERUN_RULE}
+                  {summary.partialLaunchNotice ? (
+                    <>
+                      <strong>{escapeInvisibleChars(summary.partialLaunchNotice)}</strong> No partial approval allowed.{' '}
+                      {INCOMPLETE_RERUN_RULE}
+                    </>
+                  ) : (
+                    <>
+                      <strong>Group Incomplete</strong> — no partial approval allowed. {INCOMPLETE_RERUN_RULE}
+                    </>
+                  )}
                 </AlertDescription>
               </Alert>
             )}

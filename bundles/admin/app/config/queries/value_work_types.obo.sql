@@ -1,6 +1,7 @@
 -- @param catalog STRING = austin_choi_coding_agent_sandbox
 -- Recent harbor_gate_results for value suites only (suite_role = 'value', up to 10 points per suite for sparklines)
--- joined to harbor_trials latency (limited to selected run_ids). Excludes guard, diagnostic, targeted, and unlabelled suites.
+-- joined to harbor_trials latency (limited to selected run_ids). Excludes guard, diagnostic, targeted, unlabelled,
+-- and any value row from an incomplete or cancelled (PARTIAL_GROUP_LAUNCH) measurement group.
 WITH gate_runs AS (
   SELECT
     run_id,
@@ -23,6 +24,8 @@ WITH gate_runs AS (
     valid_trials,
     tasks,
     try_element_at(labels, 'card.suite_role') AS suite_role,
+    try_element_at(labels, 'card.measurement_group') AS measurement_group,
+    try_element_at(labels, 'card.measurement_group_roles') AS measurement_group_roles,
     try_element_at(labels, 'card.launch_mode') AS launch_mode,
     try_element_at(labels, 'card.cross_time_caveat') AS card_cross_time_caveat,
     try_element_at(labels, 'card.sample_seed') AS sample_seed,
@@ -31,6 +34,24 @@ WITH gate_runs AS (
     try_element_at(labels, 'card.costs_more') AS card_costs_more
   FROM IDENTIFIER(:catalog || '.cap_evals.harbor_gate_results')
   QUALIFY row_number() OVER (PARTITION BY run_id ORDER BY gated_at DESC) = 1
+),
+cancelled_groups AS (
+  SELECT DISTINCT action_id AS measurement_group
+  FROM IDENTIFIER(:catalog || '.cap_obs.app_actions_v1')
+  WHERE error_code = 'PARTIAL_GROUP_LAUNCH'
+),
+complete_groups AS (
+  SELECT measurement_group
+  FROM gate_runs
+  WHERE measurement_group IS NOT NULL AND trim(measurement_group) <> ''
+  GROUP BY measurement_group
+  HAVING count_if(lower(coalesce(card_verdict, verdict, '')) = 'incomplete') = 0
+    AND count(DISTINCT nullif(lower(trim(measurement_group_roles)), '')) = 1
+    AND count_if(nullif(lower(trim(measurement_group_roles)), '') IS NULL) = 0
+    AND size(array_except(
+      split(min(lower(trim(measurement_group_roles))), ','),
+      collect_set(CASE WHEN lower(trim(suite_role)) = 'targeted' THEN 'diagnostic' ELSE lower(trim(suite_role)) END)
+    )) = 0
 ),
 recent_per_suite AS (
   SELECT
@@ -62,6 +83,15 @@ recent_per_suite AS (
     card_costs_more
   FROM gate_runs
   WHERE suite_role = 'value'
+    AND lower(coalesce(card_verdict, verdict, '')) <> 'incomplete'
+    AND (
+      measurement_group IS NULL
+      OR trim(measurement_group) = ''
+      OR (
+        measurement_group NOT IN (SELECT measurement_group FROM cancelled_groups)
+        AND measurement_group IN (SELECT measurement_group FROM complete_groups)
+      )
+    )
   QUALIFY row_number() OVER (PARTITION BY suite ORDER BY gated_at DESC) <= 10
 ),
 trial_latency AS (

@@ -69,6 +69,15 @@ export interface MeasurementGroupChildRow {
   gated_at?: string | null;
   /** Optional explicit runtime state when a child Job is still in flight. */
   status?: 'running' | 'completed';
+  /** Optional `cap_obs.app_actions_v1.params_summary` from a `PARTIAL_GROUP_LAUNCH` audit row for this group (P1). */
+  partial_launch_summary?: string | null;
+}
+
+export interface PartialLaunchAuditInfo {
+  failedRole: string;
+  startedRuns: string[];
+  cancelledRuns: string[];
+  cancelFailedRuns: string[];
 }
 
 export interface MeasurementChildSummary {
@@ -122,6 +131,7 @@ export interface MeasurementGroupSummary {
   highInvalidTrialWarning: boolean;
   runningRoles: MeasurementSuiteRole[];
   blockingReasons: string[];
+  partialLaunchNotice?: string | null;
   valueChild: MeasurementChildSummary | null;
   guardChild: MeasurementChildSummary | null;
   diagnosticChild: MeasurementChildSummary | null;
@@ -473,10 +483,45 @@ export function rowHasCrossTimeCaveat(row: {
 /**
  * Pure pre-registered combination rule for a multi-suite measurement group (`design-E8.md` v3.1 §2–3 + 19:14Z/19:33Z).
  */
+export function parsePartialLaunchSummary(raw: string | null | undefined): PartialLaunchAuditInfo | null {
+  if (!raw || !raw.trim()) return null;
+  const tokens = new Map<string, string>();
+  for (const part of raw.trim().split(/\s+/)) {
+    const eq = part.indexOf('=');
+    if (eq > 0) {
+      tokens.set(part.slice(0, eq), part.slice(eq + 1));
+    }
+  }
+  const failedRole = tokens.get('partial_failed_role');
+  if (!failedRole) return null;
+  const splitList = (v: string | undefined): string[] => {
+    if (!v || v === 'none') return [];
+    return v
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+  };
+  return {
+    failedRole,
+    startedRuns: splitList(tokens.get('partial_started_runs')),
+    cancelledRuns: splitList(tokens.get('partial_cancelled_runs')),
+    cancelFailedRuns: splitList(tokens.get('partial_cancel_failed')),
+  };
+}
+
+export function formatPartialLaunchNotice(info: PartialLaunchAuditInfo): string {
+  const cancelledText = info.cancelledRuns.length > 0 ? `${info.cancelledRuns.join(', ')} cancelled` : 'none cancelled';
+  if (info.cancelFailedRuns.length > 0) {
+    return `Group incomplete: ${info.failedRole} failed to start; ${cancelledText}; cancel failed for ${info.cancelFailedRuns.join(', ')} (check Jobs UI).`;
+  }
+  return `Group incomplete: ${info.failedRole} failed to start; ${cancelledText}.`;
+}
+
 export function combineGroupVerdicts(input: {
   groupId: string;
   rows: readonly MeasurementGroupChildRow[];
   expectedRoles?: readonly MeasurementSuiteRole[];
+  partialLaunchSummary?: string | null;
 }): MeasurementGroupSummary {
   const { groupId, rows } = input;
   // G9: missing pre_registered_claim defaults to strict ('better').
@@ -571,6 +616,38 @@ export function combineGroupVerdicts(input: {
     } else {
       rejectHelpfulLabel = 'P(reject | helpful): not recorded';
     }
+  }
+
+  // P1 (21:28Z): If a PARTIAL_GROUP_LAUNCH audit row exists for this group, show Incomplete immediately
+  // (never approves and never stays Waiting forever).
+  const rawPartialSummary =
+    input.partialLaunchSummary ?? rows.find((r) => Boolean(r.partial_launch_summary))?.partial_launch_summary ?? null;
+  const partialLaunchInfo = parsePartialLaunchSummary(rawPartialSummary);
+  if (partialLaunchInfo) {
+    const notice = formatPartialLaunchNotice(partialLaunchInfo);
+    return {
+      groupId,
+      status: 'incomplete',
+      canApprove: false,
+      rosterMissing: false,
+      rosterDisagreed: false,
+      claim,
+      launchMode,
+      showCrossTimeCaveat,
+      combinationRuleSummary,
+      falseApproveLabel,
+      falseBlockLabel,
+      guardFalseAlarmLabel,
+      rejectHelpfulLabel,
+      highInvalidTrialWarning,
+      runningRoles: [],
+      blockingReasons: [notice],
+      partialLaunchNotice: notice,
+      valueChild,
+      guardChild,
+      diagnosticChild,
+      children,
+    };
   }
 
   // D2 (blocking): no-peeking fails closed when measurement_group_roles roster is missing or child rosters disagree.

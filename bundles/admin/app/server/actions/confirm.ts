@@ -51,6 +51,7 @@ const SUITE_SPEC_KEYS = new Set([
 export interface SignedChildProfileMeta {
   suite: string;
   role: EvalSuiteRole;
+  planned_power?: number;
   sample_seed?: string;
   sample_draws?: number;
   guard_catch_15pt?: number;
@@ -103,6 +104,7 @@ function parseChildMetaList(raw: unknown): SignedChildProfileMeta[] | null {
       meta.sample_draws = item.sample_draws;
     }
     for (const numKey of [
+      'planned_power',
       'guard_catch_15pt',
       'false_approve_rate',
       'false_block_rate',
