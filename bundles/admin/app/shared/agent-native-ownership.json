@@ -98,7 +98,52 @@
       "blockedMarketplaces",
       "sandbox.filesystem.denyRead",
       "sandbox.filesystem.denyWrite"
-    ]
+    ],
+    "ugNotes": {
+      "apiKeyHelper": "Runs `ug auth-token`, which signs in as the developer.",
+      "env.ANTHROPIC_BASE_URL": "The AI Gateway endpoint.",
+      "env.ANTHROPIC_CUSTOM_HEADERS": "Use `http_headers` in the agent configuration.",
+      "env.CLAUDE_CODE_USE_GATEWAY": "Routes Claude Code through the gateway.",
+      "env.CLAUDE_CODE_API_KEY_HELPER_TTL_MS": "It matches the token lifetime.",
+      "env.ANTHROPIC_AUTH_TOKEN": "Unity Gateway writes it blank, so a credential in the shell can't replace the gateway sign-in.",
+      "env.ANTHROPIC_API_KEY": "Unity Gateway writes it blank, so a credential in the shell can't replace the gateway sign-in.",
+      "env.CLAUDE_CODE_USE_BEDROCK": "Unity Gateway writes it blank, so developers can't bypass the gateway.",
+      "env.CLAUDE_CODE_USE_VERTEX": "Unity Gateway writes it blank, so developers can't bypass the gateway.",
+      "awsAuthRefresh": "It has no effect while `env.CLAUDE_CODE_USE_BEDROCK` is blank.",
+      "awsCredentialExport": "It has no effect while `env.CLAUDE_CODE_USE_BEDROCK` is blank.",
+      "gcpAuthRefresh": "It has no effect while `env.CLAUDE_CODE_USE_VERTEX` is blank.",
+      "forceLoginMethod": "The gateway handles sign-in.",
+      "env.ANTHROPIC_DEFAULT_FABLE_MODEL": "Use `default_models`. Unity Gateway writes it when the agent configuration pins the family.",
+      "env.ANTHROPIC_DEFAULT_OPUS_MODEL": "Use `default_models`. Unity Gateway writes it when the agent configuration pins the family.",
+      "env.ANTHROPIC_DEFAULT_SONNET_MODEL": "Use `default_models`. Unity Gateway writes it when the agent configuration pins the family.",
+      "env.ANTHROPIC_DEFAULT_HAIKU_MODEL": "Use `default_models`. Unity Gateway writes it when the agent configuration pins the family.",
+      "env.ANTHROPIC_DEFAULT_FABLE_MODEL_NAME": "The model picker shows the routable model ID.",
+      "env.ANTHROPIC_DEFAULT_OPUS_MODEL_NAME": "The model picker shows the routable model ID.",
+      "env.ANTHROPIC_DEFAULT_SONNET_MODEL_NAME": "The model picker shows the routable model ID.",
+      "env.ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME": "The model picker shows the routable model ID.",
+      "env.CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "It would turn off 1-hour prompt caching.",
+      "env.CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "`ug claude` sets it per launch when the developer opts in.",
+      "env.ANTHROPIC_MODEL": "`ug claude` sets it per launch while smart routing is on.",
+      "availableModels": "Use `models`. Unity Gateway writes it when `models.sources` or `models.model_services` lists the models.",
+      "enforceAvailableModels": "Use `models`. Unity Gateway writes it when `models.sources` or `models.model_services` lists the models.",
+      "modelPicker": "Use `models`. Unity Gateway writes it when `models.sources` or `models.model_services` lists the models.",
+      "env.CLAUDE_CODE_ENABLE_TELEMETRY": "Unity Gateway tracing and your own OTEL export can't run together.",
+      "env.CLAUDE_CODE_ENHANCED_TELEMETRY_BETA": "Unity Gateway tracing and your own OTEL export can't run together.",
+      "env.OTEL_TRACES_EXPORTER": "Unity Gateway tracing and your own OTEL export can't run together.",
+      "env.OTEL_EXPORTER_OTLP_TRACES_PROTOCOL": "Unity Gateway tracing and your own OTEL export can't run together.",
+      "env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "Unity Gateway tracing and your own OTEL export can't run together.",
+      "env.CLAUDE_CODE_OTEL_HEADERS_HELPER_DEBOUNCE_MS": "Unity Gateway tracing and your own OTEL export can't run together.",
+      "env.CLAUDE_CODE_PROPAGATE_TRACEPARENT": "Unity Gateway tracing and your own OTEL export can't run together.",
+      "otelHeadersHelper": "Claude Code applies this helper to every OTEL signal, so your exporters would get Unity Gateway's headers.",
+      "managedMcpServers": "Unity Gateway writes the Databricks MCP servers from `mcp_servers` in the agent configuration.",
+      "allowedMcpServers": "When you set an allowlist, Unity Gateway adds its MCP servers to it.",
+      "env.ENABLE_PROMPT_CACHING_1H": "1-hour prompt caching.",
+      "env.ENABLE_TOOL_SEARCH": "Loads MCP tools on demand.",
+      "permissions.deny": "Unity Gateway adds `WebSearch`, because the gateway rejects Claude's hosted web search.",
+      "extraKnownMarketplaces.ucode-managed": "Unity Gateway's managed marketplace: the directory its recipe mod loads from.",
+      "enabledPlugins.ug-smart-router-recipe@ucode-managed": "Unity Gateway's recipe mod, which writes the smart-router recipe from the policy tier.",
+      "prependPlugins": "Unity Gateway prepends its recipe mod, which runs ahead of every mod a user installs; the built-in guard stays in the list."
+    }
   },
   "codex": {
     "requirements": {
@@ -118,12 +163,30 @@
       ],
       "kitRefusedTables": ["mcp_servers", "marketplaces", "otel", "feedback"],
       "bareKeyPattern": "^[A-Za-z0-9_-]+$",
-      "forbiddenSubstrings": ["\"\"\"", "'''", "danger-full-access"]
+      "forbiddenSubstrings": ["\"\"\"", "'''", "danger-full-access"],
+      "ugNotes": {
+        "model_provider": "Unity Gateway locks the provider to the gateway.",
+        "model_providers": "Unity Gateway defines the gateway provider.",
+        "model_catalog_json": "Use `models.sources`. Unity Gateway names its model catalog in managed_config.toml.",
+        "models.new_thread": "The default model comes from `default_models.default_model`.",
+        "config_server": "It would let another server outrank Unity Gateway's requirements.",
+        "otel.trace_exporter": "It would replace the exporter `ug codex` points at its tracing proxy.",
+        "allow_managed_hooks_only": "It would turn off the hooks that smart routing installs.",
+        "features.hooks": "It would turn off the hooks that smart routing installs.",
+        "mcp_servers": "When you set an allowlist, Unity Gateway adds its MCP servers to it."
+      }
     },
     "config": {
       "ugReserved": ["model_provider", "model_providers.Databricks", "model", "model_catalog_json"],
       "ugSharedTable": ["mcp_servers"],
-      "kitRefusedTables": ["analytics", "mcp_servers"]
+      "kitRefusedTables": ["analytics", "mcp_servers"],
+      "ugNotes": {
+        "model_provider": "Unity Gateway sets it in requirements.toml, so a value here has no effect.",
+        "model_providers.Databricks": "Unity Gateway sets it in requirements.toml, so a value here has no effect.",
+        "model": "The default model comes from `default_models.default_model`.",
+        "model_catalog_json": "Use `models.sources`. Unity Gateway names its model catalog in managed_config.toml.",
+        "mcp_servers": "Unity Gateway registers its MCP servers for each developer. Your entries with the same names are dropped."
+      }
     }
   }
 }

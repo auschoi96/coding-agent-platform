@@ -201,11 +201,18 @@ export function validateAgentNativeConfig(opts: ValidateAgentNativeConfigOpts): 
     const tracingActive = activeFeatures.tracing || policyTiers.has('tracing');
     const strictActive = policyTiers.has('strict');
 
-    // Pass 1: UG reserved keys always report their exact Unity Gateway reason first
+    const ugNoteSuffix = (key: string): string => {
+      const note = spec.claude.ugNotes[key];
+      return note ? ` — ${note}` : ` (${key})`;
+    };
+
+    // Pass 1: UG reserved keys always report their exact Unity Gateway note first
     for (const dotPath of paths) {
       const ugReserved = findMatchingPath(dotPath, spec.claude.ugReserved);
       if (ugReserved) {
-        return onError(`${where}.claude_code.managed_settings.${dotPath} is reserved by Unity Gateway (${ugReserved})`);
+        return onError(
+          `${where}.claude_code.managed_settings.${dotPath} is reserved by Unity Gateway${ugNoteSuffix(ugReserved)}`
+        );
       }
     }
 
@@ -214,24 +221,24 @@ export function validateAgentNativeConfig(opts: ValidateAgentNativeConfigOpts): 
       if (activeFeatures.smartRouting) {
         const cond = findMatchingPath(dotPath, spec.claude.ugConditionallyReserved.smart_routing);
         if (cond) {
-          onError(
-            `${where}.claude_code.managed_settings.${dotPath} is reserved by Unity Gateway while smart_routing is enabled (${cond})`
+          return onError(
+            `${where}.claude_code.managed_settings.${dotPath} is reserved by Unity Gateway while smart_routing is enabled${ugNoteSuffix(cond)}`
           );
         }
       }
       if (activeFeatures.models) {
         const cond = findMatchingPath(dotPath, spec.claude.ugConditionallyReserved.models);
         if (cond) {
-          onError(
-            `${where}.claude_code.managed_settings.${dotPath} is reserved by Unity Gateway while models are configured (${cond})`
+          return onError(
+            `${where}.claude_code.managed_settings.${dotPath} is reserved by Unity Gateway while models are configured${ugNoteSuffix(cond)}`
           );
         }
       }
       if (tracingActive) {
         const cond = findMatchingPath(dotPath, spec.claude.ugConditionallyReserved.tracing);
         if (cond) {
-          onError(
-            `${where}.claude_code.managed_settings.${dotPath} is reserved by Unity Gateway while tracing is active (${cond})`
+          return onError(
+            `${where}.claude_code.managed_settings.${dotPath} is reserved by Unity Gateway while tracing is active${ugNoteSuffix(cond)}`
           );
         }
       }
@@ -323,34 +330,42 @@ export function validateAgentNativeConfig(opts: ValidateAgentNativeConfigOpts): 
 
       const reqPaths: string[] = [];
       collectObjectPaths(reqObj, '', reqPaths);
+      const reqNoteSuffix = (key: string): string => {
+        const note = spec.codex.requirements.ugNotes[key];
+        return note ? ` — ${note}` : ` (${key})`;
+      };
       for (const dotPath of reqPaths) {
         const ugReserved = findMatchingPath(dotPath, spec.codex.requirements.ugReserved);
         if (ugReserved) {
-          onError(`${where}.codex.requirements.${dotPath} is reserved by Unity Gateway (${ugReserved})`);
+          return onError(
+            `${where}.codex.requirements.${dotPath} is reserved by Unity Gateway${reqNoteSuffix(ugReserved)}`
+          );
         }
         if (tracingActive) {
           const cond = findMatchingPath(dotPath, spec.codex.requirements.ugConditionallyReserved.tracing);
           if (cond) {
-            onError(
-              `${where}.codex.requirements.${dotPath} is reserved by Unity Gateway while tracing is active (${cond})`
+            return onError(
+              `${where}.codex.requirements.${dotPath} is reserved by Unity Gateway while tracing is active${reqNoteSuffix(cond)}`
             );
           }
         }
         if (activeFeatures.smartRouting) {
           const cond = findMatchingPath(dotPath, spec.codex.requirements.ugConditionallyReserved.smart_routing);
           if (cond) {
-            onError(
-              `${where}.codex.requirements.${dotPath} is reserved by Unity Gateway while smart_routing is enabled (${cond})`
+            return onError(
+              `${where}.codex.requirements.${dotPath} is reserved by Unity Gateway while smart_routing is enabled${reqNoteSuffix(cond)}`
             );
           }
         }
         const kitKey = findMatchingPath(dotPath, spec.codex.requirements.kitRefusedKeys);
         if (kitKey) {
-          onError(`${where}.codex.requirements.${dotPath} is owned by kit codex-requirements.toml.tftpl (${kitKey})`);
+          return onError(
+            `${where}.codex.requirements.${dotPath} is owned by kit codex-requirements.toml.tftpl (${kitKey})`
+          );
         }
         const kitTable = findMatchingPath(dotPath, spec.codex.requirements.kitRefusedTables);
         if (kitTable) {
-          onError(
+          return onError(
             `${where}.codex.requirements.${dotPath} is owned by kit codex-requirements.toml.tftpl table [${kitTable}]`
           );
         }
@@ -374,14 +389,20 @@ export function validateAgentNativeConfig(opts: ValidateAgentNativeConfigOpts): 
 
       const cfgPaths: string[] = [];
       collectObjectPaths(cfgObj, '', cfgPaths);
+      const cfgNoteSuffix = (key: string): string => {
+        const note = spec.codex.config.ugNotes[key];
+        return note ? ` — ${note}` : ` (${key})`;
+      };
       for (const dotPath of cfgPaths) {
         const ugReserved = findMatchingPath(dotPath, spec.codex.config.ugReserved);
         if (ugReserved) {
-          onError(`${where}.codex.config.${dotPath} is reserved by Unity Gateway (${ugReserved})`);
+          return onError(`${where}.codex.config.${dotPath} is reserved by Unity Gateway${cfgNoteSuffix(ugReserved)}`);
         }
         const kitTable = findMatchingPath(dotPath, spec.codex.config.kitRefusedTables);
         if (kitTable) {
-          onError(`${where}.codex.config.${dotPath} is owned by kit managed_config.toml.tftpl table [${kitTable}]`);
+          return onError(
+            `${where}.codex.config.${dotPath} is owned by kit managed_config.toml.tftpl table [${kitTable}]`
+          );
         }
       }
     }

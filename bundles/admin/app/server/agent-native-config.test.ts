@@ -94,11 +94,13 @@ describe('E13 validateAgentNativeConfig (design-E13.md §1.2, §3(a), §6)', () 
       expect(res.warnings).toEqual([]);
     });
 
-    it('refuses every UG reserved Claude key (26 entries)', () => {
+    it('refuses every UG reserved Claude key (26 entries) using ug verbatim note as reason', () => {
       for (const path of AGENT_NATIVE_OWNERSHIP_SPEC.claude.ugReserved) {
         const parts = path.split('.');
         const leaf: Record<string, unknown> =
           parts.length === 1 ? { [parts[0]]: 'x' } : { [parts[0]]: { [parts[1]]: 'x' } };
+        const expectedNote = AGENT_NATIVE_OWNERSHIP_SPEC.claude.ugNotes[path];
+        expect(expectedNote, `missing ugNote for ${path}`).toBeTruthy();
         expect(
           () =>
             runValidate({
@@ -106,8 +108,49 @@ describe('E13 validateAgentNativeConfig (design-E13.md §1.2, §3(a), §6)', () 
               value: { claude_code: { managed_settings: leaf } },
             }),
           `expected UG reserved key ${path} to be refused`
-        ).toThrow(/reserved by Unity Gateway/);
+        ).toThrow(expectedNote);
       }
+    });
+
+    it('matches M17 real-ug golden case (a) (ug@1d6e0abe3494): refuses [skipped] apiKeyHelper with verbatim ug note and accepts [applied] permissions.deny + alwaysThinkingEnabled', () => {
+      // Verbatim agent_native_config from M17 golden drafts/a-claude-managed-settings.json:
+      //   [applied] permissions.deny
+      //   [applied] alwaysThinkingEnabled
+      //   [skipped] apiKeyHelper — Runs `ug auth-token`, which signs in as the developer.
+      const goldenCaseA = {
+        claude_code: {
+          managed_settings: {
+            permissions: {
+              deny: ['Bash(rm -rf:*)', 'Read(./.env)'],
+            },
+            alwaysThinkingEnabled: true,
+            apiKeyHelper: '/usr/local/bin/not-the-gateway-helper',
+          },
+        },
+      };
+      expect(() =>
+        runValidate({
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          value: goldenCaseA,
+        })
+      ).toThrow('Runs `ug auth-token`, which signs in as the developer.');
+
+      // Removing the [skipped] key leaves only the two [applied] keys -> ACCEPTED.
+      const goldenCaseAAppliedOnly = {
+        claude_code: {
+          managed_settings: {
+            permissions: {
+              deny: ['Bash(rm -rf:*)', 'Read(./.env)'],
+            },
+            alwaysThinkingEnabled: true,
+          },
+        },
+      };
+      const res = runValidate({
+        agent: 'CODING_AGENT_CLAUDE_CODE',
+        value: goldenCaseAAppliedOnly,
+      });
+      expect(res.warnings).toEqual([]);
     });
 
     it('enforces UG conditionally_reserved keys based on active features (models, tracing, smart_routing)', () => {

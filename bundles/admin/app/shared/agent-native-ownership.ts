@@ -32,6 +32,7 @@ export interface AgentNativeOwnershipSpec {
     };
     readonly kitRefusedArrays: readonly string[];
     readonly kitAllowedDenyArrays: readonly string[];
+    readonly ugNotes: Readonly<Record<string, string>>;
   };
   readonly codex: {
     readonly requirements: {
@@ -45,11 +46,13 @@ export interface AgentNativeOwnershipSpec {
       readonly kitRefusedTables: readonly string[];
       readonly bareKeyPattern: string;
       readonly forbiddenSubstrings: readonly string[];
+      readonly ugNotes: Readonly<Record<string, string>>;
     };
     readonly config: {
       readonly ugReserved: readonly string[];
       readonly ugSharedTable: readonly string[];
       readonly kitRefusedTables: readonly string[];
+      readonly ugNotes: Readonly<Record<string, string>>;
     };
   };
 }
