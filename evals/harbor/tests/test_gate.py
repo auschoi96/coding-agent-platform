@@ -1113,12 +1113,12 @@ def test_structured_card_labels_broken_kinds_and_tie_metadata():
         "card.tie_margin_points": "10",
     }
 
-    # 3. card.tie_kind == "mid" emits tie_task only (no tie_n / tie_n_min / tie_margin_points).
+    # 3. card.tie_kind == "mid" emits tie_task and tie_score only (no tie_n / tie_n_min / tie_margin_points).
     cmid = {**{f"c{i}": (5, 5) for i in range(15)}, "task-mid-7": (3, 5)}
     info_mid = gate.suite_informativeness(cmid, cmid)
     card_mid = gate.ladder(gaps=[], has_baseline=True, hack_trials=0, stable_broken=[], d=gate.differences(cmid, cmid), seed=1, margin=0.10,
                            informativeness=info_mid)
-    assert gate.structured_card_labels(card_mid) == {"card.tie_kind": "mid", "card.tie_task": "task-mid-7"}
+    assert gate.structured_card_labels(card_mid) == {"card.tie_kind": "mid", "card.tie_task": "task-mid-7", "card.tie_score": "3/5"}
 
     # 4. Safe boundary tie emits neither broken_kinds nor tie_*.
     c8 = {f"t{i}": (5, 5) for i in range(8)}

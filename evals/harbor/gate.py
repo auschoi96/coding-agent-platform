@@ -440,7 +440,7 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
                         + ("; better: the whole AM-GM bound is above 0" if card["better"] else ""), *honesty_notes)
         if abs(stats["delta"]) < 1e-9 and informativeness and (mid_ties := informativeness.get("mid_tie_tasks")):
             t_name, t_score = mid_ties[0]
-            card["tie"] = {"kind": "mid", "task": t_name}
+            card["tie"] = {"kind": "mid", "task": t_name, "score": t_score}
             return done(
                 "inconclusive",
                 f"No task changed. Task {t_name} sits mid-range ({t_score} both times), and with no spread between tasks "
@@ -466,6 +466,8 @@ def structured_card_labels(card: dict) -> dict[str, str]:
         out["card.tie_kind"] = "mid"
         if tie.get("task"):
             out["card.tie_task"] = str(tie["task"])
+        if tie.get("score"):
+            out["card.tie_score"] = str(tie["score"])
     elif tie.get("kind") == "too_few":
         out["card.tie_kind"] = "too_few"
         out["card.tie_n"] = str(tie["n"])
