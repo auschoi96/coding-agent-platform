@@ -1068,7 +1068,7 @@ SECRET_KEY_HINT = re.compile(
     r"authorization|authentication|cookie|credential|bearer|header|"
     r"(?:^|_)(?:auth|pw|pwd|jwt)(?:$|_))"
 )
-FREEFORM_SECRET_MAP_KEYS = frozenset({"http_headers", "agent_native_settings", "env", "headers"})
+FREEFORM_SECRET_MAP_KEYS = frozenset({"http_headers", "agent_native_config", "agent_native_settings", "env", "headers"})
 SECRET_VALUE_RE = re.compile(
     r"\bdapi[A-Za-z0-9_-]{6,}"
     r"|\bsk-[A-Za-z0-9_-]{4,}"
@@ -2004,6 +2004,11 @@ def _report_coding_agent_config_flags(
             flags.append(f"{a_label} smart_routing: {_format_mapping_diff(oc_d.get('smart_routing'), nc_d.get('smart_routing'))}")
         if oc_d.get("tracing") != nc_d.get("tracing"):
             flags.append(f"{a_label} tracing: {_format_mapping_diff(oc_d.get('tracing'), nc_d.get('tracing'))}")
+        if oc_d.get("agent_native_config") != nc_d.get("agent_native_config"):
+            flags.append(
+                f"{a_label} agent_native_config: "
+                f"{_format_mapping_diff(oc_d.get('agent_native_config'), nc_d.get('agent_native_config'), redact_all_values=True)}"
+            )
         if oc_d.get("agent_native_settings") != nc_d.get("agent_native_settings"):
             flags.append(
                 f"{a_label} agent_native_settings: "
@@ -2020,7 +2025,10 @@ def _report_coding_agent_config_flags(
                 f"added=({', '.join(h_added) or 'none'}), removed=({', '.join(h_removed) or 'none'}), "
                 f"updated=({', '.join(h_updated) or 'none'})"
             )
-        known_agent_keys = {"models", "default_models", "smart_routing", "tracing", "agent_native_settings", "http_headers"}
+        known_agent_keys = {
+            "models", "default_models", "smart_routing", "tracing",
+            "agent_native_config", "agent_native_settings", "http_headers",
+        }
         other_oc = {k: v for k, v in oc_d.items() if k not in known_agent_keys}
         other_nc = {k: v for k, v in nc_d.items() if k not in known_agent_keys}
         if other_oc != other_nc:
@@ -2139,7 +2147,7 @@ def _report_spend_permission(flat_new: dict) -> str:
 REMOTE_DRIFT_TEXT = "This undoes a change made outside the kit"
 DRIFT_EXACT_SENSITIVE_SEGMENTS = frozenset({
     "comment", "description", "env", "spark_env_vars", "environment",
-    "headers", "http_headers", "agent_native_settings", "provider_secret", "plaintext", "oauth",
+    "headers", "http_headers", "agent_native_config", "agent_native_settings", "provider_secret", "plaintext", "oauth",
 })
 
 

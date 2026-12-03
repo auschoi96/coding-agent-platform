@@ -261,7 +261,9 @@ MODEL_SERVICES_MEMBER_RE = re.compile(r"^bundles/core/resources/model_services[^
 CODEX_MODEL_TEMPLATE_PREFIX = "infra/terraform/workspace/modules/client-files/templates/codex-models/"
 CODEX_MODEL_TEMPLATE_SUFFIX = ".json.tftpl"
 CODEX_REQUIREMENTS_MEMBER = "policies/codex/standard/requirements.toml"
-HARNESS_SETTING_KEYS = frozenset({"http_headers", "smart_routing", "tracing", "agent_native_settings"})
+AGENT_NATIVE_OWNERSHIP_MEMBER = "ops/cap_kit_ops/data/agent_native_ownership.json"
+HARNESS_SETTING_KEYS = frozenset({"http_headers", "smart_routing", "tracing", "agent_native_config"})
+LEGACY_AGENT_NATIVE_KEY = "agent_native_settings"
 SKILL_MD_PATH_RE = re.compile(r"^skills/([a-z0-9][a-z0-9-]*)/v([1-9][0-9]*)/([a-z0-9][a-z0-9-]*)/SKILL\.md$")
 MAX_MCP_SERVER_FQN_LEN = 255
 KIT_DEFAULT_MODEL_SERVICES = frozenset({"coding_default", "coding_fast", "coding_codex"})
@@ -672,7 +674,8 @@ def _extract_verified_release(
             anchored_files[overlay_member] = _anchored(zf, manifest_bytes, overlay_member)
 
         # Also verify and stage every anchored bundles/core/resources/model_services*.yml
-        # and (if listed in MANIFEST) policies/codex/standard/requirements.toml
+        # and (if listed in MANIFEST) policies/codex/standard/requirements.toml and
+        # ops/cap_kit_ops/data/agent_native_ownership.json
         # (plus ops/cap_kit_ops/coding_agent_config.py when optional).
         optional_anchored: list[str] = []
         for line in manifest_bytes.decode("utf-8", errors="replace").splitlines():
@@ -683,6 +686,7 @@ def _extract_verified_release(
             if (
                 MODEL_SERVICES_MEMBER_RE.fullmatch(member_name)
                 or member_name == CODEX_REQUIREMENTS_MEMBER
+                or member_name == AGENT_NATIVE_OWNERSHIP_MEMBER
                 or (not require_coding_agent_config and member_name == "ops/cap_kit_ops/coding_agent_config.py")
             ):
                 if member_name not in optional_anchored:
@@ -729,6 +733,7 @@ def _load_verified_coding_agent_config_module(release_dir: Path) -> types.Module
     source = cac_py.read_bytes()
     name = "cap_release_coding_agent_config"
     module = types.ModuleType(name)
+    module.__file__ = str(cac_py)
     sys.modules[name] = module
     try:
         exec(compile(source, str(cac_py), "exec"), module.__dict__)
@@ -2122,6 +2127,11 @@ def _parse_edit_coding_agent_config_payload(edits_json: str) -> list[dict[str, A
                 raise ValueError(f"{where}: 'set_harness_setting' requires exact keys op, agent, key, value")
             if not isinstance(entry["agent"], str) or not AGENT_NAME_RE.fullmatch(entry["agent"]):
                 raise ValueError(f"{where}: invalid agent {entry['agent']!r}")
+            if entry["key"] == LEGACY_AGENT_NATIVE_KEY:
+                raise ValueError(
+                    f"{where}: agent_native_settings is removed; use key 'agent_native_config' with "
+                    f"{{'claude_code': {{'managed_settings': ...}}}}"
+                )
             if entry["key"] not in HARNESS_SETTING_KEYS:
                 raise ValueError(f"{where}: invalid setting key {entry['key']!r}; expected {sorted(HARNESS_SETTING_KEYS)}")
             if _type_tag(entry["value"]) != "dict":
@@ -2132,6 +2142,10 @@ def _parse_edit_coding_agent_config_payload(edits_json: str) -> list[dict[str, A
                 raise ValueError(f"{where}: 'clear_harness_setting' requires exact keys op, agent, key")
             if not isinstance(entry["agent"], str) or not AGENT_NAME_RE.fullmatch(entry["agent"]):
                 raise ValueError(f"{where}: invalid agent {entry['agent']!r}")
+            if entry["key"] == LEGACY_AGENT_NATIVE_KEY:
+                raise ValueError(
+                    f"{where}: agent_native_settings is removed; use key 'agent_native_config'"
+                )
             if entry["key"] not in HARNESS_SETTING_KEYS:
                 raise ValueError(f"{where}: invalid setting key {entry['key']!r}; expected {sorted(HARNESS_SETTING_KEYS)}")
         elif op in ("add_mcp_server", "remove_mcp_server", "add_skill", "remove_skill"):

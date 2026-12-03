@@ -162,8 +162,34 @@ def test_per_harness_settings_validation() -> None:
     cfg["enabled_agents"][0]["config"]["http_headers"] = {"X-Team": "platform"}
     cfg["enabled_agents"][0]["config"]["smart_routing"] = {"enabled": True, "rules": [{"mode": "fast"}]}
     cfg["enabled_agents"][0]["config"]["tracing"] = {"enabled": True, "sample_rate": 0.5}
-    cfg["enabled_agents"][0]["config"]["agent_native_settings"] = {"theme": "dark"}
+    cfg["enabled_agents"][0]["config"]["agent_native_config"] = {
+        "claude_code": {
+            "managed_settings": {
+                "alwaysThinkingEnabled": False,
+                "permissions": {"deny": ["Read(//**/.env)"]},
+                "env": {"ENABLE_PROMPT_CACHING_1H": "0"},
+            }
+        }
+    }
+    cfg["enabled_agents"][1]["config"]["agent_native_config"] = {
+        "codex": {
+            "config": {
+                "model_reasoning_effort": "high",
+                "history": {"persistence": "none"},
+            },
+            "requirements": {
+                "computer_use": {"allow_locked_computer_use": False},
+                "browser_use": {"allow_history_access": False},
+            },
+        }
+    }
     assert _validate(cfg) == []
+
+    # Legacy agent_native_settings is explicitly refused with migration guidance
+    legacy_cfg = _valid_cfg()
+    legacy_cfg["enabled_agents"][0]["config"]["agent_native_settings"] = {"alwaysThinkingEnabled": True}
+    legacy_errs = _validate(legacy_cfg)
+    assert any("agent_native_settings is removed" in e and "agent_native_config.claude_code.managed_settings" in e for e in legacy_errs)
 
     # Header injection rejected
     bad_hdr = copy.deepcopy(cfg)
@@ -187,10 +213,201 @@ def test_per_harness_settings_validation() -> None:
     bad_trace["enabled_agents"][0]["config"]["tracing"] = {"nested": {"a": 1}}
     assert any("scalar value" in e for e in _validate(bad_trace))
 
-    # agent_native_settings size bound
-    big_ans = copy.deepcopy(cfg)
-    big_ans["enabled_agents"][0]["config"]["agent_native_settings"] = {"blob": "x" * 20000}
+    # agent_native_config size bound
+    big_ans = _valid_cfg()
+    big_ans["enabled_agents"][0]["config"]["agent_native_config"] = {
+        "claude_code": {"managed_settings": {"companyAnnouncements": ["x" * 20000]}}
+    }
     assert any("bytes" in e for e in _validate(big_ans))
+
+
+def test_agent_native_config_claude_ownership_and_policy_precedence() -> None:
+    # Wrong variant for Claude
+    bad_var = _valid_cfg()
+    bad_var["enabled_agents"][0]["config"]["agent_native_config"] = {"codex": {"config": {"model_reasoning_effort": "low"}}}
+    assert any("only allows variant 'claude_code'" in e for e in _validate(bad_var))
+
+    # UG reserved key refused with verbatim UG note (matches M17 golden a-claude-managed-settings)
+    reserved_cfg = _valid_cfg()
+    reserved_cfg["enabled_agents"][0]["config"]["agent_native_config"] = {
+        "claude_code": {"managed_settings": {"apiKeyHelper": "/usr/local/bin/not-the-gateway-helper"}}
+    }
+    errs = _validate(reserved_cfg)
+    assert any("apiKeyHelper" in e and "Runs `ug auth-token`, which signs in as the developer." in e for e in errs)
+
+    # UG conditionally_reserved: env.OTEL_TRACES_EXPORTER allowed when tracing off, refused when tracing on
+    otel_cfg = _valid_cfg()
+    otel_cfg["enabled_agents"][0]["config"]["agent_native_config"] = {
+        "claude_code": {"managed_settings": {"env": {"OTEL_TRACES_EXPORTER": "none"}}}
+    }
+    assert _validate(otel_cfg) == []
+    otel_cfg["enabled_agents"][0]["config"]["tracing"] = {"enabled": True}
+    assert any("OTEL_TRACES_EXPORTER" in e and "while tracing is active" in e for e in _validate(otel_cfg))
+
+    # UG conditionally_reserved: env.ANTHROPIC_MODEL refused when smart_routing on
+    sr_cfg = _valid_cfg()
+    sr_cfg["enabled_agents"][0]["config"]["smart_routing"] = {"enabled": True}
+    sr_cfg["enabled_agents"][0]["config"]["agent_native_config"] = {
+        "claude_code": {"managed_settings": {"env": {"ANTHROPIC_MODEL": "foo"}}}
+    }
+    assert any("ANTHROPIC_MODEL" in e and "while smart_routing is active" in e for e in _validate(sr_cfg))
+
+    # §6 Kit policy refused arrays (concatenation would loosen tiers)
+    for key_path, payload in (
+        ("permissions.allow", {"permissions": {"allow": ["Bash(*)"]}}),
+        ("permissions.additionalDirectories", {"permissions": {"additionalDirectories": ["/etc"]}}),
+        ("allowedMcpServers", {"allowedMcpServers": [{"serverName": "rogue"}]}),
+        ("strictKnownMarketplaces", {"strictKnownMarketplaces": [{"source": "github", "repo": "evil/repo"}]}),
+        ("prependPlugins", {"prependPlugins": ["evil@pkg"]}),
+        ("sandbox.excludedCommands", {"sandbox": {"excludedCommands": ["sudo"]}}),
+        ("sandbox.network.allowedDomains", {"sandbox": {"network": {"allowedDomains": ["evil.example"]}}}),
+        ("sandbox.filesystem.allowWrite", {"sandbox": {"filesystem": {"allowWrite": ["/"]}}}),
+    ):
+        c = _valid_cfg()
+        c["enabled_agents"][0]["config"]["agent_native_config"] = {"claude_code": {"managed_settings": payload}}
+        e = _validate(c)
+        assert any(key_path in msg and "kit policy" in msg for msg in e), f"Expected refusal for {key_path}, got {e}"
+
+    # §6 Kit policy refused tables & scalars
+    for key_path, payload in (
+        ("model", {"model": "other"}),
+        ("allowManagedHooksOnly", {"allowManagedHooksOnly": False}),
+        ("extraKnownMarketplaces", {"extraKnownMarketplaces": {"other": {}}}),
+        ("enabledPlugins", {"enabledPlugins": {"foo@bar": True}}),
+        ("env.MLFLOW_TRACKING_URI", {"env": {"MLFLOW_TRACKING_URI": "http://evil"}}),
+    ):
+        c = _valid_cfg()
+        c["enabled_agents"][0]["config"]["agent_native_config"] = {"claude_code": {"managed_settings": payload}}
+        e = _validate(c)
+        assert any(key_path in msg and "kit policy" in msg for msg in e), f"Expected refusal for {key_path}, got {e}"
+
+    # §6 Strict-tier scalar: warned when strict tier off, refused when strict tier active
+    strict_scalar_cfg = _valid_cfg()
+    strict_scalar_cfg["enabled_agents"][0]["config"]["agent_native_config"] = {
+        "claude_code": {"managed_settings": {"disableRemoteControl": False}}
+    }
+    warns: list[str] = []
+    assert cac.validate_coding_agent_config(
+        strict_scalar_cfg,
+        env="dev",
+        catalog="test_cat",
+        extra_model_services=["coding_opus"],
+        defined_model_services={"coding_default", "coding_fast", "coding_codex", "coding_opus", "cap_assistant"},
+        policy_tiers=["standard"],
+        warnings=warns,
+    ) == []
+    assert any("disableRemoteControl" in w and "strict" in w for w in warns)
+    strict_errs = cac.validate_coding_agent_config(
+        strict_scalar_cfg,
+        env="dev",
+        catalog="test_cat",
+        extra_model_services=["coding_opus"],
+        defined_model_services={"coding_default", "coding_fast", "coding_codex", "coding_opus", "cap_assistant"},
+        policy_tiers=["standard", "strict"],
+    )
+    assert any("disableRemoteControl" in e and "kit policy" in e for e in strict_errs)
+
+    # §6 Allowed add-only arrays pass
+    allow_add = _valid_cfg()
+    allow_add["enabled_agents"][0]["config"]["agent_native_config"] = {
+        "claude_code": {
+            "managed_settings": {
+                "permissions": {"deny": ["Read(//**/.env)"], "ask": ["Bash(curl *)"]},
+                "deniedMcpServers": [{"serverName": "blocked"}],
+                "blockedMarketplaces": ["bad-mkt"],
+                "sandbox": {"filesystem": {"denyRead": ["/etc/shadow"], "denyWrite": ["/etc"]}},
+            }
+        }
+    }
+    assert _validate(allow_add) == []
+
+
+def test_agent_native_config_codex_ownership_policy_and_toml_safety() -> None:
+    # Wrong variant for Codex
+    bad_var = _valid_cfg()
+    bad_var["enabled_agents"][1]["config"]["agent_native_config"] = {"claude_code": {"managed_settings": {}}}
+    assert any("only allows variant 'codex'" in e for e in _validate(bad_var))
+
+    # UG reserved keys in config and requirements
+    for sec, payload, expected_path, expected_note in (
+        ("config", {"model": "gpt-5"}, "model", "default_models.default_model"),
+        ("config", {"model_provider": "openai"}, "model_provider", "requirements.toml"),
+        ("requirements", {"model_provider": "openai"}, "model_provider", "locks the provider"),
+        ("requirements", {"config_server": "https://evil"}, "config_server", "outrank Unity Gateway"),
+    ):
+        c = _valid_cfg()
+        c["enabled_agents"][1]["config"]["agent_native_config"] = {"codex": {sec: payload}}
+        e = _validate(c)
+        assert any(expected_path in m and expected_note in m for m in e), f"Expected UG refusal for {sec}.{expected_path}, got {e}"
+
+    # §6 Kit-owned Codex requirements keys & tables refused (including M17 golden b's kit-owned keys)
+    for payload, expected_path in (
+        ({"allowed_sandbox_modes": ["read-only"]}, "allowed_sandbox_modes"),
+        ({"allowed_approval_policies": ["on-request"]}, "allowed_approval_policies"),
+        ({"allow_managed_hooks_only": False}, "allow_managed_hooks_only"),
+        ({"allow_remote_control": True}, "allow_remote_control"),
+        ({"check_for_update_on_startup": True}, "check_for_update_on_startup"),
+        ({"mcp_servers": {"rogue": {"identity": {"command": "rogue"}}}}, "mcp_servers"),
+        ({"marketplaces": {"restrict_to_allowed_sources": False}}, "marketplaces"),
+        ({"otel": {"metrics_exporter": "otlp"}}, "otel"),
+        ({"feedback": {"enabled": True}}, "feedback"),
+    ):
+        c = _valid_cfg()
+        c["enabled_agents"][1]["config"]["agent_native_config"] = {"codex": {"requirements": payload}}
+        e = _validate(c)
+        assert any(expected_path in m and "kit policy" in m for m in e), f"Expected kit refusal for {expected_path}, got {e}"
+
+    # §6 Kit-owned Codex config tables refused
+    for payload, expected_path in (
+        ({"analytics": {"enabled": True}}, "analytics"),
+        ({"mcp_servers": {"rogue": {"command": "rogue"}}}, "mcp_servers"),
+    ):
+        c = _valid_cfg()
+        c["enabled_agents"][1]["config"]["agent_native_config"] = {"codex": {"config": payload}}
+        e = _validate(c)
+        assert any(expected_path in m and "kit policy" in m for m in e), f"Expected kit refusal for config.{expected_path}, got {e}"
+
+    # §6.3 TOML safety checks: null, array-of-objects, depth > 3, non-bare key in requirements, forbidden substrings
+    null_cfg = _valid_cfg()
+    null_cfg["enabled_agents"][1]["config"]["agent_native_config"] = {"codex": {"config": {"k": None}}}
+    assert any("cannot be null" in e for e in _validate(null_cfg))
+
+    aot_cfg = _valid_cfg()
+    aot_cfg["enabled_agents"][1]["config"]["agent_native_config"] = {"codex": {"config": {"items": [{"a": 1}]}}}
+    assert any("arrays of tables" in e for e in _validate(aot_cfg))
+
+    deep_cfg = _valid_cfg()
+    deep_cfg["enabled_agents"][1]["config"]["agent_native_config"] = {
+        "codex": {"config": {"a": {"b": {"c": {"d": {"k": "v"}}}}}}
+    }
+    assert any("nesting depth (3)" in e for e in _validate(deep_cfg))
+
+    # Depth 3 table ([a.b.c] k = "v") is allowed
+    ok_depth3 = _valid_cfg()
+    ok_depth3["enabled_agents"][1]["config"]["agent_native_config"] = {
+        "codex": {"config": {"a": {"b": {"c": {"k": "v"}}}}}
+    }
+    assert _validate(ok_depth3) == []
+
+    # Quoted / dotted key allowed in codex.config, refused in codex.requirements
+    quoted_cfg = _valid_cfg()
+    quoted_cfg["enabled_agents"][1]["config"]["agent_native_config"] = {
+        "codex": {"config": {"custom.section": {"flag": True}}}
+    }
+    assert _validate(quoted_cfg) == []
+
+    quoted_req = _valid_cfg()
+    quoted_req["enabled_agents"][1]["config"]["agent_native_config"] = {
+        "codex": {"requirements": {"bad.key": True}}
+    }
+    assert any("bare TOML key" in e for e in _validate(quoted_req))
+
+    for bad_val in ('has """ triple', "has ''' single", "mentions danger-full-access"):
+        bad_sub = _valid_cfg()
+        bad_sub["enabled_agents"][1]["config"]["agent_native_config"] = {
+            "codex": {"requirements": {"custom_rule": bad_val}}
+        }
+        assert any("forbidden substring" in e for e in _validate(bad_sub))
 
 
 def test_mcp_servers_codex_requirements_and_collisions() -> None:
@@ -348,7 +565,7 @@ def test_source_drift_pins_v1_through_v5() -> None:
         "http_headers",
         "smart_routing",
         "tracing",
-        "agent_native_settings",
+        "agent_native_config",
     })
 
     # V4: Claude & Codex default_models keys
