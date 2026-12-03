@@ -1285,3 +1285,92 @@ def test_import_task_enforces_per_file_and_total_size_caps(tmp_path: Path, monke
             code_dir=str(HARBOR_ROOT),
         )
     assert not staged_big_total.exists()
+
+
+def test_import_task_refuses_staged_dir_missing_manifest_file(tmp_path: Path) -> None:
+    """Mutant P3: a staged dir lacking a file listed in files_manifest fails closed with ValueError."""
+    releases_vol, inputs_vol, changes_vol, sessions_vol = (tmp_path / n for n in ("releases", "inputs", "changes", "sessions"))
+    for d in (inputs_vol, changes_vol, sessions_vol):
+        d.mkdir()
+    base_release = _make_release_zip(releases_vol)
+    installed_digest = _make_installed_inputs(inputs_vol)
+
+    staged_dir, uh, sid, manifest = _stage_task(
+        sessions_vol, tag="missing", files=_standard_task_files("custom/missing-file")
+    )
+    (staged_dir / "instruction.md").unlink()
+
+    with pytest.raises(ValueError, match=r"missing expected file\(s\): instruction\.md"):
+        draft_change.draft_change(
+            action="draft_benchmark_task",
+            env=ENV,
+            change_id="refuse-missing-staged-1",
+            base_release=base_release,
+            installed_digest=installed_digest,
+            note="staged dir missing manifest file",
+            by=ACTOR,
+            edits_json=json.dumps({
+                "mode": "import_task",
+                "staging_user_hash": uh,
+                "staging_id": sid,
+                "task_repo": "custom",
+                "task_slug": "missing-file",
+                "files_manifest": manifest,
+            }),
+            releases_volume=releases_vol,
+            inputs_volume=inputs_vol,
+            changes_volume=changes_vol,
+            sessions_volume=sessions_vol,
+            code_dir=str(HARBOR_ROOT),
+        )
+    assert not staged_dir.exists()
+
+
+def test_draft_benchmark_task_refuses_kit_yaml_modification(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Mutant P7: any modification to config/<env>/kit.yaml during draft_benchmark_task fails closed."""
+    from cap_harbor import adopt_benchmark
+
+    releases_vol, inputs_vol, changes_vol, sessions_vol = (tmp_path / n for n in ("releases", "inputs", "changes", "sessions"))
+    for d in (inputs_vol, changes_vol, sessions_vol):
+        d.mkdir()
+    base_release = _make_release_zip(releases_vol)
+    installed_digest = _make_installed_inputs(inputs_vol)
+
+    staged_dir, uh, sid, manifest = _stage_task(
+        sessions_vol, tag="kityaml", files=_standard_task_files("custom/kit-yaml-guard")
+    )
+    orig_update_suite = adopt_benchmark._update_suite_files
+
+    def _mutating_update_suite(edited: Path, **kwargs):
+        res = orig_update_suite(edited, **kwargs)
+        kit_yaml = edited / "config" / ENV / "kit.yaml"
+        kit_yaml.write_text(kit_yaml.read_text(encoding="utf-8") + "\n# unintended mutation\n", encoding="utf-8")
+        return res
+
+    monkeypatch.setattr(adopt_benchmark, "_update_suite_files", _mutating_update_suite)
+    with pytest.raises(ValueError, match="draft_benchmark_task must not modify kit\\.yaml"):
+        draft_change.draft_change(
+            action="draft_benchmark_task",
+            env=ENV,
+            change_id="refuse-kit-yaml-mutation-1",
+            base_release=base_release,
+            installed_digest=installed_digest,
+            note="must not touch kit.yaml",
+            by=ACTOR,
+            edits_json=json.dumps({
+                "mode": "import_task",
+                "staging_user_hash": uh,
+                "staging_id": sid,
+                "task_repo": "custom",
+                "task_slug": "kit-yaml-guard",
+                "files_manifest": manifest,
+                "suite_name": "targeted-suite",
+                "work_type": "custom_work",
+            }),
+            releases_volume=releases_vol,
+            inputs_volume=inputs_vol,
+            changes_volume=changes_vol,
+            sessions_volume=sessions_vol,
+            code_dir=str(HARBOR_ROOT),
+        )
+    assert not staged_dir.exists()
