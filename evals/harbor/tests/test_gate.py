@@ -806,3 +806,100 @@ def test_a_profile_with_work_types_and_a_margin_runs_through_main(monkeypatch, c
     assert report["card"]["card.margin_note"] == "margin 0.1 with no stated rationale"
     assert report["card"]["card.informative_tasks"] == "0 of 2"
     assert report["work_types"]["all"]["delta"] == 0.0 and report["work_types"]["all"]["ci_low"] == 0.0
+
+
+def test_e1_no_change_64_task_random_suite_with_default_profile_reads_no_false_broken():
+    """E1 (Referee 5 F1 / Paper v9 Table N): a no-change 64-task random suite with E1's default profile
+    (`anchors: []`, `margin: 0.10`, `margin_rationale`) reads zero false Broken across 100 simulated runs,
+    including against a 15-trial rolling baseline where omitting `anchors` triggers false Broken."""
+    import random
+
+    rng = random.Random(20261203)
+    profile = {
+        "anchors": [],
+        "margin": 0.10,
+        "margin_rationale": "Default non-inferiority margin (0.1 pass-rate drop); refine with suite planner before go/no-go.",
+    }
+    task_names = [f"task-{i:02d}" for i in range(64)]
+    anchors = gate.anchors_of(profile, task_names)
+    assert anchors == set()
+    assert not gate.has_unjustified_margin(profile)
+
+    broken_with_e1 = 0
+    broken_without_anchors = 0
+    for _ in range(100):
+        # Realistic ceiling-heavy pool (93% U(0.95, 1.0), 4% U(0, 0.10), 3% U(0.20, 0.80)) at no change (q = p),
+        # with a 15-trial rolling baseline (3 nights x 5) and 5-attempt candidate run.
+        base: dict[str, tuple[int, int]] = {}
+        cand: dict[str, tuple[int, int]] = {}
+        for t in task_names:
+            u = rng.random()
+            if u < 0.93:
+                p = rng.uniform(0.95, 1.0)
+            elif u < 0.97:
+                p = rng.uniform(0.0, 0.10)
+            else:
+                p = rng.uniform(0.20, 0.80)
+            base[t] = (sum(1 for _ in range(15) if rng.random() < p), 15)
+            cand[t] = (sum(1 for _ in range(5) if rng.random() < p), 5)
+
+        diffs = gate.differences(cand, base)
+        info = gate.suite_informativeness(cand, base)
+        stable_e1 = gate.stable_failures(cand, base, anchors=anchors)
+        card_e1 = gate.ladder(
+            gaps=[], has_baseline=True, hack_trials=0, stable_broken=stable_e1, d=diffs, seed=1,
+            margin=profile["margin"], informativeness=info,
+            unjustified_margin=gate.has_unjustified_margin(profile),
+        )
+        if card_e1["rung"] == "broken" and stable_e1:
+            broken_with_e1 += 1
+
+        # Contrast: omitting `anchors` (anchors=None) on the exact same 15-trial baseline produces false Broken.
+        stable_omitted = gate.stable_failures(cand, base, anchors=None)
+        if stable_omitted:
+            broken_without_anchors += 1
+
+    assert broken_with_e1 == 0
+    assert broken_without_anchors >= 10
+
+
+def test_e1_extended_profile_metadata_keys_leave_verdicts_identical(tmp_path):
+    """E1/E6(4): gate.load_profile accepts margin_rationale, target_gain, power, pre_registration_digest,
+    suite_role, and sample_manifest, and gate verdicts are identical with and without those metadata keys."""
+    p_bare = tmp_path / "bare.profile.yaml"
+    p_bare.write_text("anchors: []\nmargin: 0.10\n", encoding="utf-8")
+    p_meta = tmp_path / "meta.profile.yaml"
+    p_meta.write_text(
+        "anchors: []\n"
+        "margin: 0.10\n"
+        'margin_rationale: "Pre-registered 10-point non-inferiority bound"\n'
+        "target_gain: 0.05\n"
+        "power: 0.80\n"
+        f'pre_registration_digest: "{"a" * 64}"\n'
+        'suite_role: "value"\n'
+        "sample_manifest:\n"
+        '  seed: "2026-12-03"\n'
+        "  sampled: 40\n",
+        encoding="utf-8",
+    )
+    prof_bare = gate.load_profile(p_bare)
+    prof_meta = gate.load_profile(p_meta)
+    assert prof_meta["suite_role"] == "value"
+    assert prof_meta["target_gain"] == 0.05
+    assert prof_meta["power"] == 0.80
+
+    cand = {f"t{i}": (4 if i < 6 else 5, 5) for i in range(10)}
+    base = {f"t{i}": (3 if i < 6 else 5, 5) for i in range(10)}
+    d = gate.differences(cand, base)
+    info = gate.suite_informativeness(cand, base)
+    card_bare = gate.ladder(
+        gaps=[], has_baseline=True, hack_trials=0,
+        stable_broken=gate.stable_failures(cand, base, gate.anchors_of(prof_bare, cand)),
+        d=d, seed=7, margin=prof_bare["margin"], informativeness=info,
+    )
+    card_meta = gate.ladder(
+        gaps=[], has_baseline=True, hack_trials=0,
+        stable_broken=gate.stable_failures(cand, base, gate.anchors_of(prof_meta, cand)),
+        d=d, seed=7, margin=prof_meta["margin"], informativeness=info,
+    )
+    assert card_bare == card_meta

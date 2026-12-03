@@ -513,7 +513,8 @@ def load_profile(path: Path) -> dict:
     if not isinstance(profile, dict):
         raise ValueError(f"{path.name}: a profile is a mapping of work_types, anchors and thresholds")
     if unknown := sorted(set(profile) - {"work_types", "anchors", "canaries", "max_context_increase", "max_initial_context_increase",
-                                         "margin", "margin_rationale", "kind"}):
+                                         "margin", "margin_rationale", "target_gain", "power", "pre_registration_digest",
+                                         "suite_role", "sample_manifest", "kind"}):
         raise ValueError(f"{path.name}: unknown keys {', '.join(unknown)}")
     for key in ("max_context_increase", "max_initial_context_increase"):
         value = profile.get(key, 0)
@@ -528,6 +529,20 @@ def load_profile(path: Path) -> dict:
         mr = profile["margin_rationale"]
         if not isinstance(mr, str) or not mr.strip() or len(mr.strip()) > 300:
             raise ValueError(f"{path.name}: margin_rationale must be a non-empty string (<= 300 chars)")
+    for unit_key in ("target_gain", "power"):
+        if unit_key in profile:
+            val = profile[unit_key]
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not isfinite(val) or not 0 < val < 1:
+                raise ValueError(f"{path.name}: {unit_key} must be a number between 0 and 1")
+    if "pre_registration_digest" in profile:
+        prd = profile["pre_registration_digest"]
+        if not isinstance(prd, str) or len(prd) != 64 or any(c not in "0123456789abcdef" for c in prd):
+            raise ValueError(f"{path.name}: pre_registration_digest must be a 64-char lowercase hex sha256")
+    if "suite_role" in profile:
+        if profile["suite_role"] not in ("value", "guard", "diagnostic", "targeted"):
+            raise ValueError(f"{path.name}: suite_role must be value, guard, diagnostic, or targeted")
+    if "sample_manifest" in profile and not isinstance(profile["sample_manifest"], dict):
+        raise ValueError(f"{path.name}: sample_manifest must be a mapping")
     if profile.get("kind", "capability") not in ("capability", "regression"):
         raise ValueError(f"{path.name}: kind is capability (the default) or regression (a run can't read Safe: No breakage at best)")
     work_types_of(profile, [])

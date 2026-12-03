@@ -4334,6 +4334,28 @@ def test_edit_prices_and_eval_suite_kind_required_gate_weakening_and_bounds() ->
     ]
     assert draft_change.detect_gate_weakening_warnings({"margin": 0.1}, {"margin": 0.05}) == []
 
+    # E1: edit_eval_suite defaults anchors: [] and validates margin_rationale.
+    parsed_profile = draft_change._parse_edit_eval_suite_payload(
+        json.dumps({"suite_name": "s1", "profile": {"margin": 0.08, "margin_rationale": "Pre-registered 8pp limit"}})
+    )
+    assert parsed_profile["profile"]["anchors"] == []
+    assert parsed_profile["profile"]["margin"] == 0.08
+    assert parsed_profile["profile"]["margin_rationale"] == "Pre-registered 8pp limit"
+
+    parsed_anchored = draft_change._parse_edit_eval_suite_payload(
+        json.dumps({"suite_name": "s1", "profile": {"anchors": ["t1"], "margin": 0.1}})
+    )
+    assert parsed_anchored["profile"]["anchors"] == ["t1"]
+
+    with pytest.raises(ValueError, match=r"margin_rationale"):
+        draft_change._parse_edit_eval_suite_payload(
+            json.dumps({"suite_name": "s1", "profile": {"margin": 0.1, "margin_rationale": "   "}})
+        )
+    with pytest.raises(ValueError, match=r"margin_rationale"):
+        draft_change._parse_edit_eval_suite_payload(
+            json.dumps({"suite_name": "s1", "profile": {"margin": 0.1, "margin_rationale": "x" * 301}})
+        )
+
 
 
 # ==============================================================================

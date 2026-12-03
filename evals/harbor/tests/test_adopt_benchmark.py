@@ -366,3 +366,68 @@ def test_adopt_benchmark_standalone_wheel_dispatch_without_evals_harbor_on_sys_p
     parsed = json.loads(capsys.readouterr().out)
     assert parsed["id"] == "adopt-cli-task"
     assert (out / "change.json").is_file()
+
+
+def test_e1_adopt_writes_empty_anchors_margin_and_rationale_and_preserves_explicit_anchors(tmp_path: Path) -> None:
+    """E1: every adopted suite profile writes anchors: [] (unless anchors are explicitly listed), margin, and margin_rationale."""
+    gen_dir = _make_passed_gen(tmp_path / "gen", slug="e1-task")
+    release, installed, base_release, installed_digest = _make_release_and_installed(tmp_path / "env1")
+    out = tmp_path / "out-new"
+
+    ab.adopt_benchmark(
+        gen_dir=gen_dir,
+        installed=installed,
+        release=release,
+        out=out,
+        env="prod",
+        change_id="adopt-e1-default",
+        base_release=base_release,
+        task_repo="custom",
+        task_slug="e1-task",
+        suite_name="e1-suite",
+        work_type="billing",
+        margin=0.08,
+        installed_digest=installed_digest,
+        note="- E1 default profile",
+    )
+    profile_file = out / "files" / "evals" / "harbor" / "envs" / "prod" / "suites" / "e1-suite.profile.yaml"
+    assert plain_yaml.problems(profile_file.read_text(encoding="utf-8")) == []
+    prof = gate.load_profile(profile_file)
+    assert prof["anchors"] == []
+    assert prof["margin"] == 0.08
+    assert isinstance(prof["margin_rationale"], str) and prof["margin_rationale"].strip()
+    assert not gate.has_unjustified_margin(prof)
+
+    # Explicit anchors and custom margin_rationale are preserved when present or passed.
+    release2, installed2, base_release2, _ = _make_release_and_installed(tmp_path / "env2")
+    suites_dir = installed2 / "evals" / "harbor" / "envs" / "prod" / "suites"
+    suites_dir.mkdir(parents=True, exist_ok=True)
+    (suites_dir / "e1-anchored.profile.yaml").write_text(
+        'anchors:\n- "custom/anchor-1"\nmargin: 0.12\nwork_types:\n  billing:\n    weight: 1\n    tasks:\n    - "custom/anchor-1"\n',
+        encoding="utf-8",
+    )
+    tree2 = kit_changes.read_tree(installed2, "prod")
+    (installed2 / "INPUTS").write_bytes(kit_changes.manifest(tree2))
+    out2 = tmp_path / "out-anchored"
+    installed_digest2 = kit_changes.digest(tree2)
+    ab.adopt_benchmark(
+        gen_dir=gen_dir,
+        installed=installed2,
+        release=release2,
+        out=out2,
+        env="prod",
+        change_id="adopt-e1-anchored",
+        base_release=base_release2,
+        task_repo="custom",
+        task_slug="e1-task",
+        suite_name="e1-anchored",
+        work_type="billing",
+        margin=0.10,
+        margin_rationale="Pre-registered 12-point guard margin for billing release.",
+        installed_digest=installed_digest2,
+        note="- E1 explicit anchors",
+    )
+    prof2 = gate.load_profile(out2 / "files" / "evals" / "harbor" / "envs" / "prod" / "suites" / "e1-anchored.profile.yaml")
+    assert prof2["anchors"] == ["custom/anchor-1"]
+    assert prof2["margin"] == 0.12
+    assert prof2["margin_rationale"] == "Pre-registered 12-point guard margin for billing release."

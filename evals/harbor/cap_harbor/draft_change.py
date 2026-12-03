@@ -309,8 +309,15 @@ EVAL_PROFILE_KEYS = frozenset({
     "max_context_increase",
     "max_initial_context_increase",
     "margin",
+    "margin_rationale",
+    "target_gain",
+    "power",
+    "pre_registration_digest",
+    "suite_role",
+    "sample_manifest",
     "kind",
 })
+EVAL_SUITE_ROLES = frozenset({"value", "guard", "diagnostic", "targeted"})
 EVAL_WORK_TYPE_KEYS = frozenset({"weight", "tasks"})
 EVAL_PROFILE_KINDS = frozenset({"capability", "regression"})
 MIN_PROFILE_MARGIN = 0.001
@@ -2994,6 +3001,7 @@ def _parse_edit_eval_suite_payload(edits_json: str) -> dict[str, Any]:
                 if not isinstance(items, list):
                     raise ValueError(f"profile.{list_key} must be a list of strings")
                 clean_profile[list_key] = [_check_safe_text(p, f"profile.{list_key}[{j}]") for j, p in enumerate(items)]
+        clean_profile.setdefault("anchors", [])
 
         for num_key in ("max_context_increase", "max_initial_context_increase"):
             if num_key in profile_raw and profile_raw[num_key] is not None:
@@ -3004,6 +3012,37 @@ def _parse_edit_eval_suite_payload(edits_json: str) -> dict[str, Any]:
             if not (MIN_PROFILE_MARGIN <= m < 1.0):
                 raise ValueError("profile.margin must be between 0.001 (inclusive) and 1 (exclusive)")
             clean_profile["margin"] = m
+
+        if "margin_rationale" in profile_raw and profile_raw["margin_rationale"] is not None:
+            mr = _check_safe_text(profile_raw["margin_rationale"], "profile.margin_rationale", max_len=300)
+            if not mr.strip():
+                raise ValueError("profile.margin_rationale must be a non-empty string (<= 300 chars)")
+            clean_profile["margin_rationale"] = mr.strip()
+
+        for unit_key in ("target_gain", "power"):
+            if unit_key in profile_raw and profile_raw[unit_key] is not None:
+                v = _check_finite_number(profile_raw[unit_key], f"profile.{unit_key}", positive=True)
+                if not (0.0 < v < 1.0):
+                    raise ValueError(f"profile.{unit_key} must be between 0 (exclusive) and 1 (exclusive)")
+                clean_profile[unit_key] = v
+
+        if "pre_registration_digest" in profile_raw and profile_raw["pre_registration_digest"] is not None:
+            prd = profile_raw["pre_registration_digest"]
+            if _type_tag(prd) != "str" or not SHA256_RE.fullmatch(prd):
+                raise ValueError("profile.pre_registration_digest must be a 64-character lowercase hex SHA-256")
+            clean_profile["pre_registration_digest"] = prd
+
+        if "suite_role" in profile_raw and profile_raw["suite_role"] is not None:
+            sr = profile_raw["suite_role"]
+            if not isinstance(sr, str) or sr not in EVAL_SUITE_ROLES:
+                raise ValueError("profile.suite_role must be value, guard, diagnostic, or targeted")
+            clean_profile["suite_role"] = sr
+
+        if "sample_manifest" in profile_raw and profile_raw["sample_manifest"] is not None:
+            sm = profile_raw["sample_manifest"]
+            if not isinstance(sm, dict):
+                raise ValueError("profile.sample_manifest must be a mapping")
+            clean_profile["sample_manifest"] = sm
 
         if "kind" in profile_raw:
             k = profile_raw["kind"]
@@ -3100,8 +3139,10 @@ def _run_edit_eval_suite(
                 raise ValueError(f"rendered {suite_path.name} is not plain YAML: {'; '.join(problems)}")
             suite_path.write_text(rendered_suite, encoding="utf-8")
 
+        profile_path = _check_contained(suites_dir, suites_dir / f"{suite_name}.profile.yaml", "profile_path")
+        from cap_harbor import adopt_benchmark
+
         if payload["profile"] is not None:
-            profile_path = _check_contained(suites_dir, suites_dir / f"{suite_name}.profile.yaml", "profile_path")
             old_profile: dict[str, Any] | None = None
             if profile_path.is_file():
                 old_raw_text = profile_path.read_text(encoding="utf-8")
@@ -3110,8 +3151,25 @@ def _run_edit_eval_suite(
                 loaded_old = yaml.safe_load(old_raw_text)
                 if isinstance(loaded_old, dict):
                     old_profile = loaded_old
-            gate_weakening_warnings = detect_gate_weakening_warnings(old_profile, payload["profile"])
-            rendered_profile = dump_plain_yaml(payload["profile"]) if payload["profile"] else "{}\n"
+            profile_to_write = dict(payload["profile"])
+            profile_to_write.setdefault("anchors", [])
+            if old_profile is None and "margin" not in profile_to_write and profile_to_write.get("kind") != "regression":
+                profile_to_write["margin"] = adopt_benchmark.DEFAULT_MARGIN
+            if "margin" in profile_to_write and "margin_rationale" not in profile_to_write:
+                profile_to_write["margin_rationale"] = adopt_benchmark.default_margin_rationale(float(profile_to_write["margin"]))
+            gate_weakening_warnings = detect_gate_weakening_warnings(old_profile, profile_to_write)
+            rendered_profile = dump_plain_yaml(profile_to_write) if profile_to_write else "{}\n"
+            if problems := plain_yaml.problems(rendered_profile):
+                raise ValueError(f"rendered {profile_path.name} is not plain YAML: {'; '.join(problems)}")
+            profile_path.write_text(rendered_profile, encoding="utf-8")
+            gate.load_profile(profile_path)
+        elif payload["suite"] is not None and not profile_path.is_file():
+            default_profile = {
+                "anchors": [],
+                "margin": adopt_benchmark.DEFAULT_MARGIN,
+                "margin_rationale": adopt_benchmark.default_margin_rationale(adopt_benchmark.DEFAULT_MARGIN),
+            }
+            rendered_profile = dump_plain_yaml(default_profile)
             if problems := plain_yaml.problems(rendered_profile):
                 raise ValueError(f"rendered {profile_path.name} is not plain YAML: {'; '.join(problems)}")
             profile_path.write_text(rendered_profile, encoding="utf-8")
@@ -3822,6 +3880,7 @@ def _parse_draft_benchmark_task_payload(edits_json: str) -> dict[str, Any]:
     suite_name: str | None = None
     work_type = "general"
     margin = 0.10
+    margin_rationale: str | None = None
     if suite_name_raw is not None and suite_name_raw != "":
         if _type_tag(suite_name_raw) != "str":
             raise ValueError("suite_name must be a string or null")
@@ -3840,6 +3899,11 @@ def _parse_draft_benchmark_task_payload(edits_json: str) -> dict[str, Any]:
                 margin = _check_margin(raw_margin)
             else:
                 raise ValueError(f"invalid margin {raw_margin!r}: expected float in (0.0, 1.0)")
+        if "margin_rationale" in parsed and parsed["margin_rationale"] is not None:
+            raw_mr = _check_safe_text(parsed["margin_rationale"], "margin_rationale", max_len=300)
+            if not raw_mr.strip():
+                raise ValueError("margin_rationale must be a non-empty string (<= 300 chars)")
+            margin_rationale = raw_mr.strip()
 
     clean_skills, clean_mcps, clean_harnesses = adopt_benchmark.validate_covers_metadata(
         covers_skills=parsed.get("covers_skills"),
@@ -3858,6 +3922,7 @@ def _parse_draft_benchmark_task_payload(edits_json: str) -> dict[str, Any]:
         "suite_name": suite_name,
         "work_type": work_type,
         "margin": margin,
+        "margin_rationale": margin_rationale,
         "covers_skills": clean_skills,
         "covers_mcp_servers": clean_mcps,
         "covers_harnesses": clean_harnesses,
@@ -4118,6 +4183,7 @@ def _run_draft_benchmark_task(
                         task_name=task_name,
                         work_type=payload["work_type"],
                         margin=payload["margin"],
+                        margin_rationale=payload.get("margin_rationale"),
                     )
             else:
                 # mode == "remove_task"
@@ -5362,6 +5428,7 @@ def draft_change(
     suite_name: str = "own-work",
     work_type: str = "",
     margin: str = "0.10",
+    margin_rationale: str = "",
     covers_skills: list[str] | tuple[str, ...] | None = None,
     covers_mcp_servers: list[str] | tuple[str, ...] | None = None,
     covers_harnesses: list[str] | tuple[str, ...] | None = None,
@@ -5567,6 +5634,7 @@ def draft_change(
                 suite_name=suite_name,
                 work_type=work_type,
                 margin=checked_margin,
+                margin_rationale=margin_rationale or None,
                 installed_digest=installed_digest or None,
                 note=clean_note,
                 covers_skills=clean_covers_skills,
@@ -5778,6 +5846,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--suite-name", default="own-work")
     p.add_argument("--work-type", default="")
     p.add_argument("--margin", default="0.10")
+    p.add_argument("--margin-rationale", default="")
     p.add_argument("--covers-skills", default="")
     p.add_argument("--covers-mcp-servers", default="")
     p.add_argument("--covers-harnesses", default="")
@@ -5823,6 +5892,7 @@ def main(argv: list[str] | None = None) -> None:
             suite_name=a.suite_name,
             work_type=a.work_type,
             margin=a.margin,
+            margin_rationale=a.margin_rationale,
             covers_skills=_split_csv_arg(a.covers_skills),
             covers_mcp_servers=_split_csv_arg(a.covers_mcp_servers),
             covers_harnesses=_split_csv_arg(a.covers_harnesses),

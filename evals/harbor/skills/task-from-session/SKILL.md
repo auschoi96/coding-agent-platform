@@ -71,5 +71,5 @@ Copy `evals/harbor/task-template/from-session/` to `evals/harbor/tasks/<team-or-
 
 ## Step 4: Suite profile, margin, and hold-out split
 When adding session-derived tasks to a suite under `evals/harbor/suites/<name>.yaml`:
-- Always create `<name>.profile.yaml` next to it with an explicit `margin` (default `0.10`) and `work_types` matching every task's `[task] name`. Without `margin`, candidate runs cap at amber `No breakage` and can never reach `Safe` or `Better`.
+- Always create `<name>.profile.yaml` next to it with `anchors: []` (unless explicit regression anchors are listed), an explicit `margin` (default `0.10`), a non-empty `margin_rationale`, and `work_types` matching every task's `[task] name`. Without `margin`, candidate runs cap at amber `No breakage` and can never reach `Safe` or `Better`; omitting `anchors` applies the 2-fail bar to every task on 15+ trial baselines.
 - Hold out roughly **30%** of your tasks (at least **2 tasks**, so `gate.py` can compute a confidence interval) in a sibling hold-out suite (`<name>-holdout.yaml` + `<name>-holdout.profile.yaml`) that you do **not** inspect while tuning prompts, skills, or rules—run the hold-out only for final rollout sign-off to prevent overfitting.
