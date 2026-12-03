@@ -28,6 +28,7 @@ export interface E6BannerState {
   nMinForSafe: number | null;
   totalAttempts: number | null;
   disableClaim: boolean;
+  disableSafeClaim: boolean;
   warnings: E6BannerWarning[];
 }
 
@@ -67,21 +68,26 @@ export function buildE6BannerState(opts: {
 
   const warnings: E6BannerWarning[] = [];
   let disableClaim = false;
+  let disableSafeClaim = false;
 
-  // 1. Missing margin disables Better/Safe claim; empty margin_rationale on Safe warns/requires rationale.
+  // 1. Missing margin disables Better/Safe claims; empty margin_rationale disables Safe claim (B1, Spec §4).
   if (!hasValidMargin) {
     disableClaim = true;
+    disableSafeClaim = true;
     warnings.push({
       id: 'missing_margin',
       severity: 'error',
       message: 'Missing margin in suite profile — Better/Safe claims are disabled (gate reads No breakage at best).',
     });
-  } else if (claim === 'safe' && !marginRationale) {
-    warnings.push({
-      id: 'missing_margin_rationale',
-      severity: 'warn',
-      message: 'Safe claim requires a non-empty margin_rationale in the suite profile.',
-    });
+  } else if (!marginRationale) {
+    disableSafeClaim = true;
+    if (claim === 'safe') {
+      warnings.push({
+        id: 'missing_margin_rationale',
+        severity: 'error',
+        message: 'Safe claim is disabled — add a non-empty margin_rationale in the suite profile to claim Safe.',
+      });
+    }
   }
 
   // 2. n * k < ceil(ln(0.025) / ln(1 - margin))
@@ -108,7 +114,7 @@ export function buildE6BannerState(opts: {
       id: 'value_preview_only',
       severity: 'warn',
       message:
-        'Labelled preview only — missing E7 random sample manifest; unbiased value claims require a seeded session sample.',
+        'Labelled preview only — missing E7 random sample manifest; value claims require a seeded random sample of your sessions.',
     });
   }
   if (
@@ -142,6 +148,7 @@ export function buildE6BannerState(opts: {
     nMinForSafe,
     totalAttempts,
     disableClaim,
+    disableSafeClaim,
     warnings,
   };
 }

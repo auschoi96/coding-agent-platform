@@ -803,13 +803,19 @@ export function MeasureCandidateModal({
                       className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-[11px] disabled:opacity-60"
                       value={preRegisteredClaim}
                       onChange={(e) => {
-                        setPreRegisteredClaim(e.target.value === 'safe' ? 'safe' : 'better');
+                        const nextClaim = e.target.value === 'safe' ? 'safe' : 'better';
+                        if (nextClaim === 'safe' && e6Banner?.disableSafeClaim) return;
+                        setPreRegisteredClaim(nextClaim);
                         setPrepared(null);
                         setConfirmRefused(false);
                       }}
                     >
                       <option value="better">better (value suite must read Better)</option>
-                      <option value="safe">safe (value suite must read Safe or Better)</option>
+                      <option value="safe" disabled={Boolean(e6Banner?.disableSafeClaim)}>
+                        {e6Banner?.disableSafeClaim
+                          ? 'safe (disabled — requires margin_rationale in suite profile)'
+                          : 'safe (value suite must read Safe or Better)'}
+                      </option>
                     </select>
                   </label>
                   <div
@@ -1110,7 +1116,13 @@ export function MeasureCandidateModal({
                 <Button
                   type="button"
                   size="sm"
-                  disabled={!allowEvalLaunch || proposeBusy}
+                  disabled={
+                    !allowEvalLaunch ||
+                    proposeBusy ||
+                    Boolean(
+                      selectedGroupSuites.length > 0 && preRegisteredClaim === 'safe' && e6Banner?.disableSafeClaim
+                    )
+                  }
                   onClick={() => void handlePropose()}
                 >
                   <Play className="size-3.5 mr-1.5" />

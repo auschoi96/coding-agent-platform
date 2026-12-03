@@ -47,10 +47,54 @@ describe('E6 power & pre-registration banner helper (20:21Z §2 + 20:28Z)', () =
     expect(state.plannedPower).toBe(0.84);
     expect(state.preRegistrationDigestPrefix).toBe('abcdef012345');
     expect(state.disableClaim).toBe(false);
+    expect(state.disableSafeClaim).toBe(false);
     expect(state.warnings).toEqual([]);
   });
 
-  it('triggers all 5 Spec §4 warnings cleanly', () => {
+  it('kills the < vs <= boundary mutant: n * k === N_min does NOT warn while n * k === N_min - 1 warns', () => {
+    // At margin = 0.10, N_min = 36: 9 * 4 = 36 must NOT warn; 7 * 5 = 35 MUST warn.
+    const exact36 = buildE6BannerState({
+      profile: makeProfile({ margin: 0.1 }),
+      taskCount: 9,
+      attempts: 4,
+      claim: 'safe',
+    });
+    expect(exact36.nMinForSafe).toBe(36);
+    expect(exact36.totalAttempts).toBe(36);
+    expect(exact36.warnings.map((w) => w.id)).not.toContain('attempts_below_n_min');
+
+    const below36 = buildE6BannerState({
+      profile: makeProfile({ margin: 0.1 }),
+      taskCount: 7,
+      attempts: 5,
+      claim: 'safe',
+    });
+    expect(below36.totalAttempts).toBe(35);
+    expect(below36.warnings.map((w) => w.id)).toContain('attempts_below_n_min');
+    expect(below36.warnings.find((w) => w.id === 'attempts_below_n_min')?.message).toBe(
+      'With 35 attempts, even an unchanged run cannot read Safe (needs ≥ 36).'
+    );
+
+    // At margin = 0.05, N_min = 72: 18 * 4 = 72 must NOT warn; 71 * 1 = 71 MUST warn.
+    const exact72 = buildE6BannerState({
+      profile: makeProfile({ margin: 0.05 }),
+      taskCount: 18,
+      attempts: 4,
+      claim: 'safe',
+    });
+    expect(exact72.nMinForSafe).toBe(72);
+    expect(exact72.warnings.map((w) => w.id)).not.toContain('attempts_below_n_min');
+
+    const below72 = buildE6BannerState({
+      profile: makeProfile({ margin: 0.05 }),
+      taskCount: 71,
+      attempts: 1,
+      claim: 'safe',
+    });
+    expect(below72.warnings.map((w) => w.id)).toContain('attempts_below_n_min');
+  });
+
+  it('triggers all 5 Spec §4 warnings cleanly and refuses Safe claim when margin_rationale is empty (B1)', () => {
     // 1a. Missing margin disables Better/Safe claims
     const noMargin = buildE6BannerState({
       profile: makeProfile({ margin: null, margin_rationale: null }),
@@ -59,17 +103,28 @@ describe('E6 power & pre-registration banner helper (20:21Z §2 + 20:28Z)', () =
       claim: 'better',
     });
     expect(noMargin.disableClaim).toBe(true);
+    expect(noMargin.disableSafeClaim).toBe(true);
     expect(noMargin.warnings.map((w) => w.id)).toContain('missing_margin');
 
-    // 1b. Safe claim without margin_rationale warns
-    const noRationale = buildE6BannerState({
+    // 1b. B1: Empty margin_rationale disables Safe claim (even when Better is currently selected)
+    const noRationaleBetter = buildE6BannerState({
+      profile: makeProfile({ margin_rationale: '   ' }),
+      taskCount: 20,
+      attempts: 5,
+      claim: 'better',
+    });
+    expect(noRationaleBetter.disableClaim).toBe(false);
+    expect(noRationaleBetter.disableSafeClaim).toBe(true);
+
+    const noRationaleSafe = buildE6BannerState({
       profile: makeProfile({ margin_rationale: null }),
       taskCount: 20,
       attempts: 5,
       claim: 'safe',
     });
-    expect(noRationale.disableClaim).toBe(false);
-    expect(noRationale.warnings.map((w) => w.id)).toContain('missing_margin_rationale');
+    expect(noRationaleSafe.disableClaim).toBe(false);
+    expect(noRationaleSafe.disableSafeClaim).toBe(true);
+    expect(noRationaleSafe.warnings.find((w) => w.id === 'missing_margin_rationale')?.severity).toBe('error');
 
     // 2, 3, 4, 5 together: small taskCount (6), k=3 (18 < 36), power=0.62, missing sample_manifest, draw_count=2
     const multiWarn = buildE6BannerState({
@@ -95,7 +150,7 @@ describe('E6 power & pre-registration banner helper (20:21Z §2 + 20:28Z)', () =
       'Under-powered: a Better here repeats with probability about 0.62 (62%).'
     );
     expect(multiWarn.warnings[2].message).toBe(
-      'Labelled preview only — missing E7 random sample manifest; unbiased value claims require a seeded session sample.'
+      'Labelled preview only — missing E7 random sample manifest; value claims require a seeded random sample of your sessions.'
     );
     expect(multiWarn.warnings[3].message).toBe('Re-draw warning: sampled 2 times; report all draws.');
     expect(multiWarn.warnings[4].message).toBe('At a fixed budget, more tasks beat more attempts (recommended k=5).');

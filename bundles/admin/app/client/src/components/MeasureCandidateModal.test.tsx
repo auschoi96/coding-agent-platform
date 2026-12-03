@@ -1342,6 +1342,30 @@ describe('E5 end-to-end: MeasureCandidateModal <-> real registerActionRoutes (/a
           },
         },
         {
+          suitePath: 'suites/no-rationale.yaml',
+          suiteName: 'no-rationale',
+          group: 'general',
+          isActiveDefault: false,
+          isEditable: false,
+          tasks: ['t1', 't2', 't3'],
+          unprovenTasks: [],
+          profile: {
+            suite_role: 'value',
+            raw_suite_role: 'value',
+            margin: 0.1,
+            margin_rationale: null,
+            power: 0.85,
+            target_gain: 0.1,
+            pre_registration_digest: null,
+            anchors: [],
+            sample_manifest: { seed: 'seed-1', draw_count: 1, selection_rule: 'rank' },
+            guard_catch_15pt: null,
+            false_approve_rate: null,
+            false_block_rate: null,
+            guard_false_alarm_rate: null,
+          },
+        },
+        {
           suitePath: 'suites/no-margin.yaml',
           suiteName: 'no-margin',
           group: 'general',
@@ -1401,15 +1425,33 @@ describe('E5 end-to-end: MeasureCandidateModal <-> real registerActionRoutes (/a
     expect(dom.container.textContent).toContain(
       'Under-powered: a Better here repeats with probability about 0.62 (62%).'
     );
-    expect(dom.container.textContent).toContain('Labelled preview only — missing E7 random sample manifest');
+    expect(dom.container.textContent).toContain(
+      'Labelled preview only — missing E7 random sample manifest; value claims require a seeded random sample of your sessions.'
+    );
     expect(dom.container.textContent).toContain('Re-draw warning: sampled 2 times; report all draws.');
     expect(dom.container.textContent).toContain('At a fixed budget, more tasks beat more attempts (recommended k=5).');
 
-    // 2. Selecting a suite missing margin in the group picker disables Better/Safe claim selector & shows error warning
+    // 2. B1: Selecting a suite with margin but empty margin_rationale disables the Safe option (while Better remains selectable)
     const valueSelect = findElements(
       dom.container,
       (el) => el.getAttribute?.('aria-label') === 'Measurement group value suite'
     )[0];
+    await act(async () => {
+      changeInputValue(valueSelect, 'suites/no-rationale.yaml');
+      await flushMicrotasks();
+    });
+    const claimSelectNoRat = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('aria-label') === 'Pre-registered claim'
+    )[0];
+    expect(reactPropsOf(claimSelectNoRat)?.disabled).toBe(false);
+    const safeOptNoRat = findElements(
+      claimSelectNoRat,
+      (el) => el.tagName === 'OPTION' && reactPropsOf(el)?.value === 'safe'
+    )[0];
+    expect(reactPropsOf(safeOptNoRat)?.disabled).toBe(true);
+
+    // 3. Selecting a suite missing margin in the group picker disables Better/Safe claim selector & shows error warning
     await act(async () => {
       changeInputValue(valueSelect, 'suites/no-margin.yaml');
       await flushMicrotasks();
