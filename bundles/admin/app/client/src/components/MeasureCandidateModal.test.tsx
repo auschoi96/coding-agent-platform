@@ -194,6 +194,9 @@ interface RealBrokerHarnessOpts {
   modelDestinations?: Record<string, string[]>;
   codingAgentConfigJson?: string | null;
   runNowRunId?: string;
+  runNowHandler?: (callIndex: number, body: Record<string, unknown>) => Promise<unknown>;
+  suitesList?: Array<Record<string, unknown>>;
+  profilesByPath?: Record<string, string>;
 }
 
 const DEFAULT_APPLIED_CONFIG_JSON = JSON.stringify({
@@ -305,7 +308,11 @@ async function mountRealBrokerFetch(opts: RealBrokerHarnessOpts = {}) {
       return Promise.resolve({ runs: resolveActiveRuns() });
     }
     if (method === 'POST' && apiPath === '/api/2.2/jobs/run-now') {
-      runNowCalls.push((body ?? {}) as Record<string, unknown>);
+      const rec = (body ?? {}) as Record<string, unknown>;
+      runNowCalls.push(rec);
+      if (opts.runNowHandler) {
+        return opts.runNowHandler(runNowCalls.length - 1, rec);
+      }
       return Promise.resolve({ run_id: opts.runNowRunId ?? '987654321' });
     }
     return Promise.resolve({});
@@ -326,6 +333,12 @@ async function mountRealBrokerFetch(opts: RealBrokerHarnessOpts = {}) {
     }
     if (statement.includes('read_files(') && statement.includes('kill-switch.json')) {
       return Promise.resolve([[JSON.stringify({ killed_model_services: [] })]]);
+    }
+    if (statement.includes('read_files(') && statement.includes('.profile.yaml') && opts.profilesByPath) {
+      for (const [k, v] of Object.entries(opts.profilesByPath)) {
+        if (statement.includes(k)) return Promise.resolve([[v]]);
+      }
+      return Promise.resolve([]);
     }
     if (statement.includes('COALESCE(SUM(')) {
       return Promise.resolve([[String(opts.dailySpentUsd ?? 0)]]);
@@ -374,7 +387,7 @@ async function mountRealBrokerFetch(opts: RealBrokerHarnessOpts = {}) {
     }
 
     if (url.startsWith('/api/cc/benchmarks/suites')) {
-      return new Response(JSON.stringify({ suites: [] }), {
+      return new Response(JSON.stringify({ suites: opts.suitesList ?? [] }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
       });
@@ -1139,6 +1152,155 @@ describe('E5 end-to-end: MeasureCandidateModal <-> real registerActionRoutes (/a
       return typeof val === 'string' ? val : '';
     });
     expect(codexOptionValues).toEqual(['cap_cat.cap_gateway.coding_codex']);
+
+    mounted.unmount();
+  });
+
+  it('E8-launch end-to-end: filters role pickers by profile suite_role, submits suites + pre_registered_claim through real routes, and shows partial-launch warning cleanly', async () => {
+    const broker = await mountRealBrokerFetch({
+      actionsEnv: () => ({ allowEvalLaunchRaw: 'true', maxLaunchUsdRaw: '50', dailyUsdCapRaw: '200' }),
+      suitesList: [
+        {
+          suitePath: 'suites/calibrated.yaml',
+          suiteName: 'calibrated',
+          group: 'general',
+          isActiveDefault: true,
+          isEditable: false,
+          tasks: [],
+          unprovenTasks: [],
+          profile: {
+            suite_role: 'value',
+            raw_suite_role: 'value',
+            margin: 0.1,
+            margin_rationale: '10pt',
+            power: 0.85,
+            target_gain: 0.12,
+            pre_registration_digest: 'a'.repeat(64),
+            anchors: [],
+            sample_manifest: { seed: 's-1', draw_count: 1, selection_rule: 'rank' },
+            guard_catch_15pt: null,
+            false_approve_rate: 0.02,
+            false_block_rate: 0.05,
+            guard_false_alarm_rate: null,
+          },
+        },
+        {
+          suitePath: 'suites/smoke.yaml',
+          suiteName: 'smoke',
+          group: 'shipped',
+          isActiveDefault: false,
+          isEditable: false,
+          tasks: [],
+          unprovenTasks: [],
+          profile: {
+            suite_role: 'guard',
+            raw_suite_role: 'guard',
+            margin: 0.1,
+            margin_rationale: null,
+            power: null,
+            target_gain: null,
+            pre_registration_digest: null,
+            anchors: ['a1'],
+            sample_manifest: null,
+            guard_catch_15pt: 0.9,
+            false_approve_rate: null,
+            false_block_rate: null,
+            guard_false_alarm_rate: 0.02,
+          },
+        },
+      ],
+      profilesByPath: {
+        'calibrated.profile.yaml': 'suite_role: value\nmargin: 0.10\nmargin_rationale: "10pt"\n',
+        'smoke.profile.yaml': 'suite_role: guard\nmargin: 0.10\nguard_catch_15pt: 0.90\n',
+      },
+      runNowHandler: (idx) => {
+        if (idx === 0) return Promise.resolve({ run_id: '5501' });
+        return Promise.reject(new Error('503 guard child failed'));
+      },
+    });
+
+    const mounted = mountReact(
+      <MemoryRouter>
+        <MeasureCandidateModal
+          open
+          onOpenChange={() => undefined}
+          target={pricedTarget}
+          defaultSuite="suites/smoke.yaml"
+          allowEvalLaunch
+          workspaceUrl="https://workspace.example.invalid"
+          regressionJobId="799899133131954"
+          codexJobId="200"
+        />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    await act(async () => {
+      await flushMicrotasks();
+    });
+
+    const valueSelect = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('aria-label') === 'Measurement group value suite'
+    )[0];
+    const guardSelect = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('aria-label') === 'Measurement group guard suite'
+    )[0];
+    expect(valueSelect).toBeDefined();
+    expect(guardSelect).toBeDefined();
+
+    // Guard suite cannot appear in Value dropdown; Value suite cannot appear in Guard dropdown.
+    const valueOpts = findElements(valueSelect, (el) => el.tagName === 'OPTION').map((o) => {
+      const val = reactPropsOf(o)?.value;
+      return typeof val === 'string' ? val : '';
+    });
+    const guardOpts = findElements(guardSelect, (el) => el.tagName === 'OPTION').map((o) => {
+      const val = reactPropsOf(o)?.value;
+      return typeof val === 'string' ? val : '';
+    });
+    expect(valueOpts).toEqual(['', 'suites/calibrated.yaml']);
+    expect(guardOpts).toEqual(['', 'suites/smoke.yaml']);
+
+    await act(async () => {
+      changeInputValue(valueSelect, 'suites/calibrated.yaml');
+      changeInputValue(guardSelect, 'suites/smoke.yaml');
+      await flushMicrotasks();
+    });
+
+    const claimSelect = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('aria-label') === 'Pre-registered claim'
+    )[0];
+    expect(claimSelect).toBeDefined();
+    await act(async () => {
+      changeInputValue(claimSelect, 'safe');
+      await flushMicrotasks();
+    });
+
+    const proposeBtn = findButton(dom.container, 'Propose measurement group (2 suites)');
+    await act(async () => {
+      clickEl(proposeBtn);
+      await flushMicrotasks();
+    });
+
+    // Confirm card displays group suites & pre-registered claim.
+    expect(dom.container.textContent).toContain('value:suites/calibrated.yaml');
+    expect(dom.container.textContent).toContain('guard:suites/smoke.yaml');
+    expect(dom.container.textContent).toContain('value,guard');
+
+    const confirmBtn = findButton(dom.container, 'Confirm & Launch');
+    await act(async () => {
+      clickEl(confirmBtn);
+      await flushMicrotasks();
+    });
+
+    // Partial launch: child 1 started (5501), child 2 failed, zero silent retries (2 run-now calls total).
+    expect(broker.runNowCalls).toHaveLength(2);
+    expect(dom.container.textContent).toContain('Partial measurement-group launch (1 started, 1 failed)');
+    expect(dom.container.textContent).toContain('5501');
+    expect(dom.container.textContent).toContain('503 guard child failed');
+    expect(dom.container.textContent).toContain('stays Waiting and cannot approve');
 
     mounted.unmount();
   });

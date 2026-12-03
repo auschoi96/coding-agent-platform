@@ -16,13 +16,21 @@ import { inflateRawSync } from 'node:zlib';
 import { getExecutionContext } from '@databricks/appkit';
 import type { Application, NextFunction, Request, Response } from 'express';
 import type {
+  BenchmarkSuiteProfileSummary,
   BenchmarkSuiteSummary,
   BenchmarkSuitesResponse,
   CustomTaskEntry,
   StagedBenchmarkTaskSummary,
 } from '../shared/benchmark-types';
 import { putVolumeFileAsUser } from './benchmarks';
-import { ENV_NAME_RE, SHA256_RE, STAGING_ID_RE, STAGING_USER_HASH_RE, sha256Hex } from './input-edits';
+import {
+  ENV_NAME_RE,
+  SHA256_RE,
+  STAGING_ID_RE,
+  STAGING_USER_HASH_RE,
+  parsePlainKitYaml,
+  sha256Hex,
+} from './input-edits';
 import {
   PLAIN_CATALOG_RE,
   classifyDatabricksError,
@@ -709,6 +717,86 @@ export function parseSimpleSuiteTaskPaths(yamlText: string): string[] {
   return paths;
 }
 
+function asFiniteNumber(v: unknown): number | null {
+  if (typeof v === 'number' && Number.isFinite(v)) return v;
+  if (typeof v === 'string' && v.trim()) {
+    const n = Number(v.trim());
+    if (Number.isFinite(n)) return n;
+  }
+  return null;
+}
+
+function asTrimmedString(v: unknown): string | null {
+  if (typeof v === 'string') {
+    const t = v.trim();
+    return t ? t : null;
+  }
+  if (typeof v === 'number' && Number.isFinite(v)) {
+    return String(v);
+  }
+  return null;
+}
+
+export function normalizeProfileSuiteRole(raw: string | null): 'value' | 'guard' | 'diagnostic' | null {
+  if (!raw) return null;
+  const lower = raw.trim().toLowerCase();
+  if (lower === 'value') return 'value';
+  if (lower === 'guard') return 'guard';
+  if (lower === 'diagnostic' || lower === 'targeted') return 'diagnostic';
+  return null;
+}
+
+export function parseSuiteProfileYamlStrict(raw: string): BenchmarkSuiteProfileSummary {
+  const doc = parsePlainKitYaml(raw);
+  const rawRole = asTrimmedString(doc.suite_role);
+  const suiteRole = normalizeProfileSuiteRole(rawRole);
+  const margin = asFiniteNumber(doc.margin);
+  const marginRationale = asTrimmedString(doc.margin_rationale);
+  const power = asFiniteNumber(doc.power) ?? asFiniteNumber(doc.planned_power);
+  const targetGain = asFiniteNumber(doc.target_gain);
+  const preRegDigest = asTrimmedString(doc.pre_registration_digest);
+  const anchors = Array.isArray(doc.anchors)
+    ? doc.anchors
+        .filter((x): x is string => typeof x === 'string')
+        .map((x) => x.trim())
+        .filter(Boolean)
+    : null;
+
+  let sampleManifest: BenchmarkSuiteProfileSummary['sample_manifest'] = null;
+  if (isObj(doc.sample_manifest)) {
+    const drawCountRaw = asFiniteNumber(doc.sample_manifest.draw_count);
+    sampleManifest = {
+      seed: asTrimmedString(doc.sample_manifest.seed),
+      draw_count: drawCountRaw !== null && Number.isInteger(drawCountRaw) ? drawCountRaw : null,
+      selection_rule: asTrimmedString(doc.sample_manifest.selection_rule),
+    };
+  }
+
+  return {
+    suite_role: suiteRole,
+    raw_suite_role: rawRole,
+    margin,
+    margin_rationale: marginRationale,
+    power,
+    target_gain: targetGain,
+    pre_registration_digest: preRegDigest,
+    anchors,
+    sample_manifest: sampleManifest,
+    guard_catch_15pt: asFiniteNumber(doc.guard_catch_15pt),
+    false_approve_rate: asFiniteNumber(doc.false_approve_rate),
+    false_block_rate: asFiniteNumber(doc.false_block_rate),
+    guard_false_alarm_rate: asFiniteNumber(doc.guard_false_alarm_rate),
+  };
+}
+
+export function parseSuiteProfileYaml(raw: string): BenchmarkSuiteProfileSummary | null {
+  try {
+    return parseSuiteProfileYamlStrict(raw);
+  } catch {
+    return null;
+  }
+}
+
 export function parseActiveEvalSuiteFromKitYaml(kitYamlText: string): string {
   const lines = kitYamlText.split(/\r?\n/);
   let inBundles = false;
@@ -877,11 +965,27 @@ export async function listBenchmarkSuitesAndTasks(opts: {
   }
   customSuitePaths.sort();
 
-  // Parallel reads: custom suite YAMLs, custom task.tomls (for [task].name), and harbor_trials proof status.
+  // Parallel reads: custom suite YAMLs + optional .profile.yaml, shipped .profile.yaml, custom task.tomls, and harbor_trials proof status.
   const suiteReadPromise = Promise.all(
     customSuitePaths.map(async (relSuite) => {
-      const txt = await readVolText(`${inputsRoot}/evals/harbor/${relSuite}`);
-      return { relSuite, tasks: txt ? parseSimpleSuiteTaskPaths(txt) : [] };
+      const profileRel = relSuite.replace(/\.yaml$/, '.profile.yaml');
+      const [txt, profileTxt] = await Promise.all([
+        readVolText(`${inputsRoot}/evals/harbor/${relSuite}`),
+        readVolText(`${inputsRoot}/evals/harbor/${profileRel}`),
+      ]);
+      return {
+        relSuite,
+        tasks: txt ? parseSimpleSuiteTaskPaths(txt) : [],
+        profile: profileTxt ? parseSuiteProfileYaml(profileTxt) : null,
+      };
+    })
+  );
+
+  const shippedProfilePromise = Promise.all(
+    SHIPPED_DEFAULT_SUITES.map(async (shipped) => {
+      const profileRel = shipped.suitePath.replace(/\.yaml$/, '.profile.yaml');
+      const profileTxt = await readVolText(`${inputsRoot}/evals/harbor/${profileRel}`);
+      return [shipped.suitePath, profileTxt ? parseSuiteProfileYaml(profileTxt) : null] as const;
     })
   );
 
@@ -922,7 +1026,13 @@ export async function listBenchmarkSuitesAndTasks(opts: {
     }
   })();
 
-  const [suiteContents, tomlContents] = await Promise.all([suiteReadPromise, tomlReadPromise, proofPromise]);
+  const [suiteContents, shippedProfileEntries, tomlContents] = await Promise.all([
+    suiteReadPromise,
+    shippedProfilePromise,
+    tomlReadPromise,
+    proofPromise,
+  ]);
+  const shippedProfileByPath = new Map(shippedProfileEntries);
   const taskNameByKey = new Map(tomlContents.map((x) => [x.key, x.taskName]));
 
   // Map taskRelPath -> suites containing it
@@ -982,6 +1092,7 @@ export async function listBenchmarkSuitesAndTasks(opts: {
       isEditable: true,
       tasks: sc.tasks,
       unprovenTasks,
+      profile: sc.profile,
     });
     seenSuitePaths.add(sc.relSuite);
   }
@@ -997,6 +1108,7 @@ export async function listBenchmarkSuitesAndTasks(opts: {
       isEditable: false,
       tasks: [],
       unprovenTasks: [],
+      profile: shippedProfileByPath.get(shipped.suitePath) ?? null,
     });
   }
 

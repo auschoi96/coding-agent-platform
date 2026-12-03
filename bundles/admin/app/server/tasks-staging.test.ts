@@ -12,6 +12,7 @@ import {
   listBenchmarkSuitesAndTasks,
   normalizeUploadedTaskFiles,
   parseActiveEvalSuiteFromKitYaml,
+  parseSuiteProfileYaml,
   registerTaskStagingRoutes,
   validateTaskRelPath,
 } from './tasks-staging';
@@ -247,6 +248,48 @@ describe('listBenchmarkSuitesAndTasks', () => {
         'catalog: "c"\nbundles:\n  evals:\n    eval_suite: "envs/prod/suites/custom.yaml"\n'
       )
     ).toBe('envs/prod/suites/custom.yaml');
+  });
+
+  it('parses suite .profile.yaml fields cleanly and normalizes targeted -> diagnostic', () => {
+    const valProfile = parseSuiteProfileYaml(
+      [
+        'suite_role: value',
+        'margin: 0.10',
+        'margin_rationale: "10pt tolerance"',
+        'power: 0.84',
+        'target_gain: 0.15',
+        `pre_registration_digest: "${'a'.repeat(64)}"`,
+        'anchors: []',
+        'guard_catch_15pt: 0.92',
+        'sample_manifest:',
+        '  seed: "seed-99"',
+        '  draw_count: 2',
+        '  selection_rule: "rank-order"',
+      ].join('\n')
+    );
+    expect(valProfile).toEqual({
+      suite_role: 'value',
+      raw_suite_role: 'value',
+      margin: 0.1,
+      margin_rationale: '10pt tolerance',
+      power: 0.84,
+      target_gain: 0.15,
+      pre_registration_digest: 'a'.repeat(64),
+      anchors: [],
+      sample_manifest: {
+        seed: 'seed-99',
+        draw_count: 2,
+        selection_rule: 'rank-order',
+      },
+      guard_catch_15pt: 0.92,
+      false_approve_rate: null,
+      false_block_rate: null,
+      guard_false_alarm_rate: null,
+    });
+
+    const diagProfile = parseSuiteProfileYaml('suite_role: targeted\nmargin: 0.05\n');
+    expect(diagProfile?.suite_role).toBe('diagnostic');
+    expect(diagProfile?.raw_suite_role).toBe('targeted');
   });
 });
 

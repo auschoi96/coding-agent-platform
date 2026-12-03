@@ -12,12 +12,18 @@ import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypt
 import {
   ALLOWED_APP_ACTIONS,
   ALLOWED_EVAL_JOB_KEYS,
+  ALLOWED_EVAL_SUITE_ROLES,
+  ALLOWED_PRE_REGISTERED_CLAIMS,
   ALLOWED_REASONING_EFFORTS,
+  MAX_MEASUREMENT_GROUP_SUITES,
   type AppActionName,
   type EvalArmSpec,
   type EvalJobKey,
+  type EvalPreRegisteredClaim,
+  type EvalSuiteRole,
   type LaunchEvalRunInput,
   type ReasoningEffort,
+  type SuiteLaunchSpec,
 } from '../../shared/action-types';
 
 export const ACTION_CONFIRM_TTL_MS = 10 * 60 * 1000;
@@ -30,7 +36,87 @@ const MAX_CONSUMED_TOKENS = 10_000;
 const VALID_ACTIONS: ReadonlySet<string> = new Set(ALLOWED_APP_ACTIONS);
 const VALID_JOB_KEYS: ReadonlySet<string> = new Set(ALLOWED_EVAL_JOB_KEYS);
 const VALID_EFFORTS: ReadonlySet<string> = new Set(ALLOWED_REASONING_EFFORTS);
+const VALID_SUITE_ROLES: ReadonlySet<string> = new Set(ALLOWED_EVAL_SUITE_ROLES);
+const VALID_CLAIMS: ReadonlySet<string> = new Set(ALLOWED_PRE_REGISTERED_CLAIMS);
 const ARM_KEYS = new Set(['name', 'model', 'skills', 'mcp_servers', 'variant']);
+const SUITE_SPEC_KEYS = new Set([
+  'suite',
+  'role',
+  'guard_catch_15pt',
+  'false_approve_rate',
+  'false_block_rate',
+  'guard_false_alarm_rate',
+]);
+
+export interface SignedChildProfileMeta {
+  suite: string;
+  role: EvalSuiteRole;
+  sample_seed?: string;
+  sample_draws?: number;
+  guard_catch_15pt?: number;
+  false_approve_rate?: number;
+  false_block_rate?: number;
+  guard_false_alarm_rate?: number;
+}
+
+function parseSuiteSpecs(rawSuites: unknown): SuiteLaunchSpec[] | null {
+  if (!Array.isArray(rawSuites) || rawSuites.length < 1 || rawSuites.length > MAX_MEASUREMENT_GROUP_SUITES) {
+    return null;
+  }
+  const out: SuiteLaunchSpec[] = [];
+  for (const item of rawSuites) {
+    if (!isPlainObject(item) || typeof item.suite !== 'string' || !item.suite) return null;
+    if (typeof item.role !== 'string' || !VALID_SUITE_ROLES.has(item.role)) return null;
+    for (const k of Object.keys(item)) {
+      if (!SUITE_SPEC_KEYS.has(k)) return null;
+    }
+    const spec: SuiteLaunchSpec = { suite: item.suite, role: item.role as EvalSuiteRole };
+    for (const numKey of [
+      'guard_catch_15pt',
+      'false_approve_rate',
+      'false_block_rate',
+      'guard_false_alarm_rate',
+    ] as const) {
+      if (item[numKey] !== undefined) {
+        if (typeof item[numKey] !== 'number' || !Number.isFinite(item[numKey])) return null;
+        spec[numKey] = item[numKey];
+      }
+    }
+    out.push(spec);
+  }
+  return out;
+}
+
+function parseChildMetaList(raw: unknown): SignedChildProfileMeta[] | null {
+  if (!Array.isArray(raw) || raw.length < 1 || raw.length > MAX_MEASUREMENT_GROUP_SUITES) return null;
+  const out: SignedChildProfileMeta[] = [];
+  for (const item of raw) {
+    if (!isPlainObject(item) || typeof item.suite !== 'string' || !item.suite) return null;
+    if (typeof item.role !== 'string' || !VALID_SUITE_ROLES.has(item.role)) return null;
+    const meta: SignedChildProfileMeta = { suite: item.suite, role: item.role as EvalSuiteRole };
+    if (item.sample_seed !== undefined) {
+      if (typeof item.sample_seed !== 'string') return null;
+      meta.sample_seed = item.sample_seed;
+    }
+    if (item.sample_draws !== undefined) {
+      if (typeof item.sample_draws !== 'number' || !Number.isInteger(item.sample_draws)) return null;
+      meta.sample_draws = item.sample_draws;
+    }
+    for (const numKey of [
+      'guard_catch_15pt',
+      'false_approve_rate',
+      'false_block_rate',
+      'guard_false_alarm_rate',
+    ] as const) {
+      if (item[numKey] !== undefined) {
+        if (typeof item[numKey] !== 'number' || !Number.isFinite(item[numKey])) return null;
+        meta[numKey] = item[numKey];
+      }
+    }
+    out.push(meta);
+  }
+  return out;
+}
 
 function parseArmSpecs(rawArms: unknown): EvalArmSpec[] | null {
   if (!Array.isArray(rawArms) || rawArms.length > 1) return null;
@@ -60,6 +146,10 @@ export interface SignActionConfirmInput {
   params_sha256: string;
   params_summary: string;
   estimated_cost_usd: number | null;
+  /** Effective combined cost used for spend-cap checks (each unpriced child counts as maxLaunchUsd). */
+  effective_cap_cost_usd?: number;
+  /** Per-child resolved profile metadata for E8 multi-suite group launches. */
+  child_metadata?: SignedChildProfileMeta[];
   validated_params: LaunchEvalRunInput;
 }
 
@@ -123,6 +213,28 @@ function parseSignedPayload(raw: unknown): SignedActionConfirmPayload | null {
   ) {
     return null;
   }
+  const parsedSuites = vp.suites !== undefined ? parseSuiteSpecs(vp.suites) : undefined;
+  if (vp.suites !== undefined && parsedSuites === null) {
+    return null;
+  }
+  if (
+    vp.pre_registered_claim !== undefined &&
+    (typeof vp.pre_registered_claim !== 'string' || !VALID_CLAIMS.has(vp.pre_registered_claim))
+  ) {
+    return null;
+  }
+  if (
+    raw.effective_cap_cost_usd !== undefined &&
+    (typeof raw.effective_cap_cost_usd !== 'number' ||
+      !Number.isFinite(raw.effective_cap_cost_usd) ||
+      raw.effective_cap_cost_usd < 0)
+  ) {
+    return null;
+  }
+  const parsedChildMeta = raw.child_metadata !== undefined ? parseChildMetaList(raw.child_metadata) : undefined;
+  if (raw.child_metadata !== undefined && parsedChildMeta === null) {
+    return null;
+  }
 
   return {
     v: 1,
@@ -135,9 +247,15 @@ function parseSignedPayload(raw: unknown): SignedActionConfirmPayload | null {
     params_sha256: raw.params_sha256,
     params_summary: raw.params_summary,
     estimated_cost_usd: raw.estimated_cost_usd,
+    ...(typeof raw.effective_cap_cost_usd === 'number' ? { effective_cap_cost_usd: raw.effective_cap_cost_usd } : {}),
+    ...(parsedChildMeta ? { child_metadata: parsedChildMeta } : {}),
     validated_params: {
       job_key: vp.job_key as EvalJobKey,
       suite: vp.suite,
+      ...(parsedSuites ? { suites: parsedSuites } : {}),
+      ...(typeof vp.pre_registered_claim === 'string'
+        ? { pre_registered_claim: vp.pre_registered_claim as EvalPreRegisteredClaim }
+        : {}),
       arms: parsedArms,
       attempts: vp.attempts,
       n_concurrent: vp.n_concurrent,
@@ -187,6 +305,8 @@ export class ActionConfirmStore {
       params_sha256: input.params_sha256,
       params_summary: input.params_summary,
       estimated_cost_usd: input.estimated_cost_usd,
+      ...(input.effective_cap_cost_usd !== undefined ? { effective_cap_cost_usd: input.effective_cap_cost_usd } : {}),
+      ...(input.child_metadata !== undefined ? { child_metadata: input.child_metadata } : {}),
       validated_params: input.validated_params,
       expires_at: expiresAt,
     };

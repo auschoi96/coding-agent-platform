@@ -31,6 +31,7 @@ import {
   buildMeasureProposeRequest,
   describeArmModels,
   filterHarnessOfferedModels,
+  filterSuitesForRole,
   type CandidatePartKind,
   type HarnessAgentDefaultsInput,
   type HarnessModelOption,
@@ -40,8 +41,12 @@ import {
 import {
   MAX_EVAL_ATTEMPTS,
   MAX_EVAL_CONCURRENT,
+  type ChildRunResult,
   type ConfirmActionResponse,
+  type EvalPreRegisteredClaim,
+  type FailedChildLaunch,
   type PrepareActionResponse,
+  type SuiteLaunchSpec,
 } from '../../../shared/action-types';
 import type { BenchmarkSuitesResponse, CostPreviewResponse } from '../../../shared/benchmark-types';
 import { CODEX_MCP_SANDBOX_WARNING, UPGRADE_NOT_FINISHED_NOTE } from '../../../shared/parts-types';
@@ -71,6 +76,11 @@ interface ConfirmedActionResult {
   jobId?: string;
   runUrl?: string | null;
   auditWarning?: string;
+  measurementGroup?: string;
+  measurementGroupRoles?: string;
+  childRuns?: ChildRunResult[];
+  failedChildren?: FailedChildLaunch[];
+  partialLaunch?: boolean;
 }
 
 export function MeasureCandidateModal({
@@ -101,6 +111,10 @@ export function MeasureCandidateModal({
   const [jobKey, setJobKey] = useState<'cap_harbor_regression' | 'cap_harbor_codex'>('cap_harbor_regression');
   const [currentModel, setCurrentModel] = useState<string>('');
   const [suite, setSuite] = useState(defaultSuite);
+  const [groupValueSuite, setGroupValueSuite] = useState('');
+  const [groupGuardSuite, setGroupGuardSuite] = useState('');
+  const [groupDiagnosticSuite, setGroupDiagnosticSuite] = useState('');
+  const [preRegisteredClaim, setPreRegisteredClaim] = useState<EvalPreRegisteredClaim>('better');
   const [suitesData, setSuitesData] = useState<BenchmarkSuitesResponse | null>(null);
   const [attempts, setAttempts] = useState(1);
   const [nConcurrent, setNConcurrent] = useState(2);
@@ -146,6 +160,10 @@ export function MeasureCandidateModal({
     setJobKey('cap_harbor_regression');
     setCurrentModel(defaultModelForJob('cap_harbor_regression'));
     setSuite(defaultSuite);
+    setGroupValueSuite('');
+    setGroupGuardSuite('');
+    setGroupDiagnosticSuite('');
+    setPreRegisteredClaim('better');
     setAttempts(1);
     setNConcurrent(2);
     setPrepared(null);
@@ -300,6 +318,31 @@ export function MeasureCandidateModal({
     return `$${(p1.estimated_median_usd + p2.estimated_median_usd).toFixed(2)} across 2 arms (current + candidate)`;
   }, [currentCost, candidateCost]);
 
+  const allSuites = suitesData?.suites ?? [];
+  const selectedGroupSuites: SuiteLaunchSpec[] = [];
+  if (jobKey === 'cap_harbor_regression') {
+    if (groupValueSuite.trim()) selectedGroupSuites.push({ suite: groupValueSuite.trim(), role: 'value' });
+    if (groupGuardSuite.trim()) selectedGroupSuites.push({ suite: groupGuardSuite.trim(), role: 'guard' });
+    if (groupDiagnosticSuite.trim()) {
+      selectedGroupSuites.push({ suite: groupDiagnosticSuite.trim(), role: 'diagnostic' });
+    }
+  }
+  const valueRoleSuites = filterSuitesForRole(
+    allSuites,
+    'value',
+    new Set([groupGuardSuite, groupDiagnosticSuite].filter(Boolean))
+  );
+  const guardRoleSuites = filterSuitesForRole(
+    allSuites,
+    'guard',
+    new Set([groupValueSuite, groupDiagnosticSuite].filter(Boolean))
+  );
+  const diagnosticRoleSuites = filterSuitesForRole(
+    allSuites,
+    'diagnostic',
+    new Set([groupValueSuite, groupGuardSuite].filter(Boolean))
+  );
+
   const handlePropose = async () => {
     if (!target || !armSpec) return;
     setGuardrailRefusal(null);
@@ -311,6 +354,7 @@ export function MeasureCandidateModal({
         target,
         jobKey,
         suite: suite.trim() || defaultSuite,
+        ...(selectedGroupSuites.length > 0 ? { suites: selectedGroupSuites, preRegisteredClaim } : {}),
         attempts,
         nConcurrent,
         currentModel: currentModel || null,
@@ -379,18 +423,65 @@ export function MeasureCandidateModal({
         </DialogHeader>
 
         {launched ? (
-          <div className="space-y-3 text-xs">
-            <Alert>
-              <CheckCircle2 className="size-4 text-primary" />
-              <AlertTitle className="text-xs font-semibold">Evaluation run started</AlertTitle>
+          <div className="space-y-3 text-xs" data-testid="measure-launched-summary">
+            <Alert variant={launched.partialLaunch ? 'destructive' : 'default'}>
+              {launched.partialLaunch ? (
+                <AlertTriangle className="size-4" />
+              ) : (
+                <CheckCircle2 className="size-4 text-primary" />
+              )}
+              <AlertTitle className="text-xs font-semibold">
+                {launched.partialLaunch
+                  ? `Partial measurement-group launch (${launched.childRuns?.length ?? 0} started, ${launched.failedChildren?.length ?? 0} failed)`
+                  : launched.childRuns && launched.childRuns.length > 0
+                    ? `Measurement group started (${launched.childRuns.length} child runs)`
+                    : 'Evaluation run started'}
+              </AlertTitle>
               <AlertDescription className="space-y-1 text-xs">
-                <div>
-                  Started 2-arm comparison run <code>{launched.runId}</code>.
-                </div>
-                {launched.runUrl && (
-                  <div>
-                    <ExternalLink href={launched.runUrl}>Open Databricks Job run {launched.runId}</ExternalLink>
-                  </div>
+                {launched.childRuns && launched.childRuns.length > 0 ? (
+                  <>
+                    {launched.measurementGroup && (
+                      <div>
+                        Group <code>{launched.measurementGroup}</code> · roster{' '}
+                        <code>{launched.measurementGroupRoles}</code>.
+                      </div>
+                    )}
+                    <ul className="list-disc pl-4 space-y-0.5">
+                      {launched.childRuns.map((c) => (
+                        <li key={`${c.role}:${c.run_id}`}>
+                          <strong>{c.role}</strong> (<code>{c.suite}</code>):{' '}
+                          {c.result_ref ? (
+                            <ExternalLink href={c.result_ref}>Open Databricks Job run {c.run_id}</ExternalLink>
+                          ) : (
+                            <code>{c.run_id}</code>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                    {launched.partialLaunch && launched.failedChildren && launched.failedChildren.length > 0 && (
+                      <div className="space-y-0.5 pt-1" data-testid="measure-partial-launch-warning">
+                        <div>
+                          <strong>Failed to start (no silent retry):</strong>{' '}
+                          {launched.failedChildren.map((f) => `${f.role} (${f.suite}): ${f.error}`).join('; ')}
+                        </div>
+                        <div>
+                          The group card on Evaluations stays Waiting and cannot approve until all suites in the roster
+                          have finished.
+                        </div>
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    <div>
+                      Started 2-arm comparison run <code>{launched.runId}</code>.
+                    </div>
+                    {launched.runUrl && (
+                      <div>
+                        <ExternalLink href={launched.runUrl}>Open Databricks Job run {launched.runId}</ExternalLink>
+                      </div>
+                    )}
+                  </>
                 )}
                 {launched.auditWarning && <div className="text-amber-600">{launched.auditWarning}</div>}
                 <div>
@@ -541,6 +632,111 @@ export function MeasureCandidateModal({
               </Alert>
             )}
 
+            {jobKey === 'cap_harbor_regression' && (
+              <div
+                className="rounded-md border border-border/70 bg-muted/20 p-3 space-y-2.5"
+                data-testid="measurement-group-picker"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-medium text-foreground">
+                    Same-window measurement group (1–3 suites, optional)
+                  </span>
+                  {selectedGroupSuites.length > 0 && (
+                    <Badge variant="outline" className="font-mono text-[10px]">
+                      {selectedGroupSuites.map((s) => s.role).join(',')}
+                    </Badge>
+                  )}
+                </div>
+                <p className="text-[11px] text-muted-foreground">
+                  Pick 1–3 suites tagged by their profile role (<code>value</code>, <code>guard</code>,{' '}
+                  <code>diagnostic</code>) to launch them in one same-window group with a fixed pre-registered claim.
+                  Suites whose <code>.profile.yaml</code> disagrees with a role cannot take that tag.
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <label className="space-y-1">
+                    <span className="text-[11px] font-medium text-foreground">Value suite</span>
+                    <select
+                      aria-label="Measurement group value suite"
+                      className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-[11px]"
+                      value={groupValueSuite}
+                      onChange={(e) => {
+                        setGroupValueSuite(e.target.value);
+                        setPrepared(null);
+                        setConfirmRefused(false);
+                      }}
+                    >
+                      <option value="">None</option>
+                      {valueRoleSuites.map((s) => (
+                        <option key={s.suitePath} value={s.suitePath}>
+                          {s.suitePath}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-[11px] font-medium text-foreground">Guard suite</span>
+                    <select
+                      aria-label="Measurement group guard suite"
+                      className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-[11px]"
+                      value={groupGuardSuite}
+                      onChange={(e) => {
+                        setGroupGuardSuite(e.target.value);
+                        setPrepared(null);
+                        setConfirmRefused(false);
+                      }}
+                    >
+                      <option value="">None</option>
+                      {guardRoleSuites.map((s) => (
+                        <option key={s.suitePath} value={s.suitePath}>
+                          {s.suitePath}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-[11px] font-medium text-foreground">Diagnostic suite</span>
+                    <select
+                      aria-label="Measurement group diagnostic suite"
+                      className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-[11px]"
+                      value={groupDiagnosticSuite}
+                      onChange={(e) => {
+                        setGroupDiagnosticSuite(e.target.value);
+                        setPrepared(null);
+                        setConfirmRefused(false);
+                      }}
+                    >
+                      <option value="">None</option>
+                      {diagnosticRoleSuites.map((s) => (
+                        <option key={s.suitePath} value={s.suitePath}>
+                          {s.suitePath}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+                {selectedGroupSuites.length > 0 && (
+                  <label className="block space-y-1">
+                    <span className="text-[11px] font-medium text-foreground">
+                      Pre-registered claim (fixed before launch)
+                    </span>
+                    <select
+                      aria-label="Pre-registered claim"
+                      className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-[11px]"
+                      value={preRegisteredClaim}
+                      onChange={(e) => {
+                        setPreRegisteredClaim(e.target.value === 'safe' ? 'safe' : 'better');
+                        setPrepared(null);
+                        setConfirmRefused(false);
+                      }}
+                    >
+                      <option value="better">better (value suite must read Better)</option>
+                      <option value="safe">safe (value suite must read Safe or Better)</option>
+                    </select>
+                  </label>
+                )}
+              </div>
+            )}
+
             <label className="block space-y-1">
               <span className="font-medium text-foreground">Current (baseline) model</span>
               <select
@@ -682,6 +878,11 @@ export function MeasureCandidateModal({
                     jobId: res.job_id,
                     runUrl: res.result_ref,
                     auditWarning: res.audit_warning,
+                    measurementGroup: res.measurement_group,
+                    measurementGroupRoles: res.measurement_group_roles,
+                    childRuns: res.child_runs,
+                    failedChildren: res.failed_children,
+                    partialLaunch: res.partial_launch,
                   });
                 }}
               />
@@ -731,7 +932,11 @@ export function MeasureCandidateModal({
                   onClick={() => void handlePropose()}
                 >
                   <Play className="size-3.5 mr-1.5" />
-                  {proposeBusy ? 'Checking guardrails…' : 'Propose 2-arm evaluation'}
+                  {proposeBusy
+                    ? 'Checking guardrails…'
+                    : selectedGroupSuites.length > 0
+                      ? `Propose measurement group (${selectedGroupSuites.length} ${selectedGroupSuites.length === 1 ? 'suite' : 'suites'})`
+                      : 'Propose 2-arm evaluation'}
                 </Button>
               )}
             </DialogFooter>

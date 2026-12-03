@@ -160,6 +160,26 @@ export interface CustomTaskEntry {
   suites: string[];
 }
 
+export interface BenchmarkSuiteProfileSummary {
+  suite_role: 'value' | 'guard' | 'diagnostic' | null;
+  raw_suite_role: string | null;
+  margin: number | null;
+  margin_rationale: string | null;
+  power: number | null;
+  target_gain: number | null;
+  pre_registration_digest: string | null;
+  anchors: string[] | null;
+  sample_manifest: {
+    seed: string | null;
+    draw_count: number | null;
+    selection_rule: string | null;
+  } | null;
+  guard_catch_15pt: number | null;
+  false_approve_rate: number | null;
+  false_block_rate: number | null;
+  guard_false_alarm_rate: number | null;
+}
+
 export interface BenchmarkSuiteSummary {
   suitePath: string;
   suiteName: string;
@@ -168,6 +188,7 @@ export interface BenchmarkSuiteSummary {
   isEditable: boolean;
   tasks: string[];
   unprovenTasks: string[];
+  profile?: BenchmarkSuiteProfileSummary | null;
 }
 
 export interface BenchmarkSuitesResponse {

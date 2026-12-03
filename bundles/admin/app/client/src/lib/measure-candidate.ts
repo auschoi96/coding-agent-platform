@@ -1,4 +1,11 @@
-import type { EvalArmSpec, EvalJobKey } from '../../../shared/action-types';
+import type {
+  EvalArmSpec,
+  EvalJobKey,
+  EvalPreRegisteredClaim,
+  EvalSuiteRole,
+  SuiteLaunchSpec,
+} from '../../../shared/action-types';
+import type { BenchmarkSuiteSummary } from '../../../shared/benchmark-types';
 
 export type CandidatePartKind = 'model' | 'mcp' | 'skill';
 
@@ -201,11 +208,35 @@ export function buildCandidateArmSpec(
   return { name, skills: ucSkillFqnToFolder(target.candidateValue) };
 }
 
+export function suiteRoleMismatchReason(suiteInfo: BenchmarkSuiteSummary | null, role: EvalSuiteRole): string | null {
+  const profile = suiteInfo?.profile ?? null;
+  if (profile?.raw_suite_role && !profile.suite_role) {
+    return `Profile declares unrecognized suite_role "${profile.raw_suite_role}".`;
+  }
+  if (profile?.suite_role && profile.suite_role !== role) {
+    return `Profile declares suite_role "${profile.raw_suite_role ?? profile.suite_role}", which cannot be tagged as "${role}".`;
+  }
+  if (role === 'value' && profile?.suite_role !== 'value') {
+    return 'Value slot requires a suite whose .profile.yaml declares suite_role: value.';
+  }
+  return null;
+}
+
+export function filterSuitesForRole(
+  suites: ReadonlyArray<BenchmarkSuiteSummary>,
+  role: EvalSuiteRole,
+  excludePaths: ReadonlySet<string> = new Set()
+): BenchmarkSuiteSummary[] {
+  return suites.filter((s) => !excludePaths.has(s.suitePath) && suiteRoleMismatchReason(s, role) === null);
+}
+
 export interface MeasureProposeRequest {
   action_name: 'launch_eval_run';
   params: {
     job_key: EvalJobKey;
     suite: string;
+    suites?: SuiteLaunchSpec[];
+    pre_registered_claim?: EvalPreRegisteredClaim;
     arms: EvalArmSpec[];
     attempts: number;
     n_concurrent: number;
@@ -221,17 +252,22 @@ export function buildMeasureProposeRequest(opts: {
   target: MeasureCandidateTarget;
   jobKey: EvalJobKey;
   suite: string;
+  suites?: ReadonlyArray<SuiteLaunchSpec>;
+  preRegisteredClaim?: EvalPreRegisteredClaim;
   attempts: number;
   nConcurrent: number;
   currentModel?: string | null;
 }): MeasureProposeRequest {
   const armSpec = buildCandidateArmSpec(opts.target, opts.jobKey);
   const formattedModel = opts.currentModel?.trim() ? formatHarborModelParam(opts.currentModel, opts.jobKey) : undefined;
+  const groupSuites = opts.suites && opts.suites.length > 0 ? [...opts.suites] : undefined;
   return {
     action_name: 'launch_eval_run',
     params: {
       job_key: opts.jobKey,
-      suite: opts.suite,
+      suite: groupSuites ? groupSuites[0].suite : opts.suite,
+      ...(groupSuites ? { suites: groupSuites } : {}),
+      ...(groupSuites && opts.preRegisteredClaim ? { pre_registered_claim: opts.preRegisteredClaim } : {}),
       arms: opts.jobKey === 'cap_harbor_codex' ? [] : [armSpec],
       attempts: opts.attempts,
       n_concurrent: opts.nConcurrent,

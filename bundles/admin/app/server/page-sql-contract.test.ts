@@ -1362,11 +1362,11 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     expect(reviewSql).toMatch(/\bAS\s+unlabelled\b/i);
   });
 
-  it('pins every harbor_gate_results.labels read across all .obo.sql queries to design-E8.md v3.1 §1c (37 card.* keys, zero bare reads)', () => {
-    // Canonical 37-key list copied verbatim from design-E8.md v3.1 §1c
-    // (sha256: 48650acedc5d04957135dd97f5dfa0a8e209faed7b0e5106e213a0f8b3d7f33f).
+  it('pins every harbor_gate_results.labels read across all .obo.sql queries and server/changes.ts to design-E8.md v3.2 §1c (38 card.* keys, zero bare reads)', () => {
+    // Canonical 38-key list copied verbatim from design-E8.md v3.2 §1c
+    // (sha256: 1c6f45f9f4847c3a58bdeb7c1b1e652ee03b5abac8005ddfa7af19e34da20994).
     // The only non-card.* key on harbor_gate_results.labels is the pre-existing `harbor_version`.
-    const DESIGN_E8_V31_CARD_LABEL_KEYS = [
+    const DESIGN_E8_V32_CARD_LABEL_KEYS = [
       'card.arm',
       'card.baseline',
       'card.better',
@@ -1379,6 +1379,7 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       'card.false_block_rate',
       'card.guard_catch_15pt',
       'card.guard_false_alarm_rate',
+      'card.incomplete_kinds',
       'card.informative_tasks',
       'card.launch_mode',
       'card.margin',
@@ -1406,8 +1407,8 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       'card.worse',
     ] as const;
 
-    const allowedKeys = new Set<string>(DESIGN_E8_V31_CARD_LABEL_KEYS);
-    expect(allowedKeys.size).toBe(37);
+    const allowedKeys = new Set<string>(DESIGN_E8_V32_CARD_LABEL_KEYS);
+    expect(allowedKeys.size).toBe(38);
 
     const sqlFiles = fs
       .readdirSync(QUERIES_DIR)
@@ -1446,6 +1447,20 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       }
     }
 
+    // Also scan server/changes.ts (E9 linked-verdict Approve block queries harbor_gate_results.labels directly).
+    const changesSrc = fs.readFileSync(path.resolve(QUERIES_DIR, '../../server/changes.ts'), 'utf8');
+    for (const m of changesSrc.matchAll(
+      /try_element_at\s*\(\s*(?:[a-zA-Z_][a-zA-Z0-9_]*\.)?labels\s*,\s*'([^']+)'\s*\)/gi
+    )) {
+      const key = m[1];
+      observedKeys.add(key);
+      if (!key.startsWith('card.')) {
+        bareReads.push(`server/changes.ts:${key}`);
+      } else if (!allowedKeys.has(key)) {
+        unknownCardKeys.push(`server/changes.ts:${key}`);
+      }
+    }
+
     expect(bareReads).toEqual([]);
     expect(unknownCardKeys).toEqual([]);
     // Pin that the app actually reads the Release Q structured keys (guards against regex silently matching 0 files).
@@ -1464,6 +1479,7 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       'card.planned_power',
       'card.guard_catch_15pt',
       'card.broken_kinds',
+      'card.incomplete_kinds',
       'card.tie_kind',
       'card.tie_task',
       'card.tie_score',
@@ -1474,7 +1490,10 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       'card.better',
       'card.costs_more',
     ]) {
-      expect(observedKeys.has(requiredKey), `Expected ${requiredKey} to be read by an .obo.sql query`).toBe(true);
+      expect(
+        observedKeys.has(requiredKey),
+        `Expected ${requiredKey} to be read by an .obo.sql query or changes.ts`
+      ).toBe(true);
     }
   });
 });

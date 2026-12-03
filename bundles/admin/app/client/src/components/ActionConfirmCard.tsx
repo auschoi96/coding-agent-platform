@@ -116,9 +116,28 @@ export function ActionConfirmCard({ prepared, onConfirmed, onRefused, onCancel }
 
       <CardContent className="space-y-3 text-sm">
         <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 rounded-md border bg-muted/30 p-3">
-          <div>
-            <span className="text-muted-foreground">Suite:</span> <code className="text-xs">{card.suite}</code>
-          </div>
+          {card.suites && card.suites.length > 0 ? (
+            <>
+              <div className="col-span-2" data-testid="confirm-card-group-suites">
+                <span className="text-muted-foreground">Measurement group ({card.suites.length} suites):</span>{' '}
+                <code className="text-xs">{card.suites.map((s) => `${s.role}:${s.suite}`).join(' · ')}</code>
+              </div>
+              <div>
+                <span className="text-muted-foreground">Pre-registered claim:</span>{' '}
+                <code className="text-xs">{card.pre_registered_claim ?? 'better'}</code>
+              </div>
+              <div>
+                <span className="text-muted-foreground">Group roster:</span>{' '}
+                <code className="text-xs">
+                  {card.measurement_group_roles ?? card.suites.map((s) => s.role).join(',')}
+                </code>
+              </div>
+            </>
+          ) : (
+            <div>
+              <span className="text-muted-foreground">Suite:</span> <code className="text-xs">{card.suite}</code>
+            </div>
+          )}
           <div>
             <span className="text-muted-foreground">Arms:</span>{' '}
             <code className="text-xs">
@@ -216,11 +235,55 @@ export function ActionConfirmCard({ prepared, onConfirmed, onRefused, onCancel }
         )}
 
         {result && (
-          <Alert>
-            <CheckCircle2 className="h-4 w-4 text-emerald-600" />
-            <AlertTitle>Eval run started (run {result.run_id})</AlertTitle>
-            <AlertDescription>
-              {result.result_ref ? (
+          <Alert variant={result.partial_launch ? 'destructive' : 'default'} data-testid="action-confirm-result">
+            {result.partial_launch ? (
+              <AlertTriangle className="h-4 w-4" />
+            ) : (
+              <CheckCircle2 className="h-4 w-4 text-emerald-600" />
+            )}
+            <AlertTitle>
+              {result.partial_launch
+                ? `Partial measurement-group launch (${result.child_runs?.length ?? 0} started, ${result.failed_children?.length ?? 0} failed)`
+                : result.child_runs && result.child_runs.length > 0
+                  ? `Measurement group started (${result.child_runs.length} child runs)`
+                  : `Eval run started (run ${result.run_id})`}
+            </AlertTitle>
+            <AlertDescription className="space-y-1">
+              {result.child_runs && result.child_runs.length > 0 ? (
+                <>
+                  {result.measurement_group && (
+                    <div className="text-xs">
+                      Group <code>{result.measurement_group}</code> · roster{' '}
+                      <code>{result.measurement_group_roles}</code>
+                    </div>
+                  )}
+                  <ul className="list-disc pl-4 text-xs space-y-0.5">
+                    {result.child_runs.map((c) => (
+                      <li key={`${c.role}:${c.run_id}`}>
+                        <strong>{c.role}</strong> (<code>{c.suite}</code>):{' '}
+                        {c.result_ref ? (
+                          <a href={c.result_ref} target="_blank" rel="noreferrer" className="underline">
+                            run {c.run_id}
+                          </a>
+                        ) : (
+                          <span>run {c.run_id}</span>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                  {result.partial_launch && result.failed_children && result.failed_children.length > 0 && (
+                    <div className="text-xs space-y-0.5 pt-1">
+                      <div>
+                        <strong>Failed to start (no silent retry):</strong>{' '}
+                        {result.failed_children.map((f) => `${f.role} (${f.suite}): ${f.error}`).join('; ')}
+                      </div>
+                      <div>
+                        The measurement group card stays Waiting and cannot approve while any listed role is missing.
+                      </div>
+                    </div>
+                  )}
+                </>
+              ) : result.result_ref ? (
                 <a href={result.result_ref} target="_blank" rel="noreferrer" className="underline">
                   Open Databricks Job run {result.run_id}
                 </a>
