@@ -875,13 +875,24 @@ resource "databricks_sql_table" "value_sample_draws" {
     name     = "eligible_n"
     type     = "bigint"
     nullable = false
-    comment  = "Count of eligible unreviewed USER sessions in the window."
+    comment  = "Count of all eligible USER sessions in the window (reviewed and unreviewed, so flagged sessions are never under-sampled)."
+  }
+  column {
+    name     = "eligible_population_digest"
+    type     = "string"
+    nullable = false
+    comment  = "SHA-256 of the sorted eligible USER session IDs in the window."
   }
   column {
     name     = "sampled_n"
     type     = "bigint"
     nullable = false
     comment  = "Count of sessions actually sampled (min(requested_n, eligible_n))."
+  }
+  column {
+    name    = "drawn_session_ids"
+    type    = "array<string>"
+    comment = "Drawn session IDs in ascending sample_rank order (0..sampled_n-1), covering both reused existing labels and newly queued sessions."
   }
   column {
     name    = "actor"

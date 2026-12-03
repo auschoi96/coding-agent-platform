@@ -307,16 +307,18 @@ def _jaccard(a: set[tuple[str, ...]], b: set[tuple[str, ...]]) -> float:
 def export_value_sample(
     records: list[dict[str, Any]],
     *,
+    suite_name: str,
     target_n: int,
-    seed: str,
-    draw_count: int = 1,
-    eligible_n: int | None = None,
+    draw_rows: list[dict[str, Any]],
     near_dup_threshold: float = 0.85,
     generation_outcomes: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """E7: filter and rank-order `value_sample` session_review records for unbiased Value-suite building.
 
-    - Processes ONLY records tagged `value_sample`, sorted strictly by ascending `sample_rank` (never completion order).
+    - Derives `draw_count`, `seed`, `eligible_n`, and `eligible_population_digest` strictly from `draw_rows`
+      (`cap_evals.value_sample_draws` rows for `suite_name`) so callers can never fail open to `draw_count=1`.
+    - Processes ONLY records tagged `value_sample`, sorted strictly by ascending `sample_rank` (never completion order),
+      preserving `label_source` (`"existing"` when reusing a prior `offline_testable` label vs `"queued"`).
     - Enforces at most ONE task per session_id and drops near-duplicate prompts (Jaccard >= threshold), keeping lower rank.
     - Tracks EVERY attrition exit (`sampled`, `reviewed`, `yes`, `no`, `unsure`, `near_duplicate_dropped`,
       `generated`, `E2_fail`, `proof_fail`, `adopted`) and sets `draw_warning = (draw_count > 1)`.
@@ -324,10 +326,20 @@ def export_value_sample(
       adopts strictly the first `target_n` passing sessions in ascending `sample_rank` order (no top-up draws)."""
     if target_n <= 0:
         raise ValueError("target_n must be > 0")
-    if not seed or not str(seed).strip():
-        raise ValueError("seed must be non-empty")
-    if draw_count < 1:
-        raise ValueError("draw_count must be >= 1")
+    suite = str(suite_name or "").strip()
+    if not suite:
+        raise ValueError("suite_name must be non-empty")
+    suite_draws = [r for r in draw_rows if str(r.get("suite_name") or "").strip() == suite]
+    if not suite_draws:
+        raise ValueError(f"no value_sample_draws rows found for suite {suite!r}; draw_count must come from value_sample_draws")
+    suite_draws.sort(key=lambda r: str(r.get("drawn_at") or ""))
+    latest = suite_draws[-1]
+    seed = str(latest.get("seed") or "").strip()
+    if not seed:
+        raise ValueError(f"latest value_sample_draws row for suite {suite!r} has an empty seed")
+    draw_count = len(suite_draws)
+    eligible_n = latest.get("eligible_n")
+    pop_digest = str(latest.get("eligible_population_digest") or "").strip()
 
     tagged = []
     for idx, rec in enumerate(records):
@@ -350,6 +362,7 @@ def export_value_sample(
     counts = {
         "sampled": 0,
         "reviewed": 0,
+        "reused_existing_labels": 0,
         "yes": 0,
         "no": 0,
         "unsure": 0,
@@ -372,6 +385,9 @@ def export_value_sample(
             continue
         seen_sessions.add(sid)
         counts["sampled"] += 1
+        label_source = str(inputs.get("label_source") or "queued")
+        if label_source == "existing":
+            counts["reused_existing_labels"] += 1
 
         exp = rec.get("expectations") if isinstance(rec.get("expectations"), dict) else {}
         raw_ans = exp.get("offline_testable")
@@ -390,7 +406,7 @@ def export_value_sample(
             continue
         if shingles:
             kept_shingles.append(shingles)
-        eligible_yes.append({"session_id": sid, "sample_rank": rank_val, "record": rec})
+        eligible_yes.append({"session_id": sid, "sample_rank": rank_val, "label_source": label_source, "record": rec})
 
     adopted: list[dict[str, Any]] = []
     if generation_outcomes is not None:
@@ -415,7 +431,7 @@ def export_value_sample(
         counts["adopted"] = len(adopted)
 
     manifest = {
-        "seed": str(seed),
+        "seed": seed,
         "draw_count": int(draw_count),
         "draw_warning": draw_count > 1,
         "selection_rule": "uniform_without_replacement_by_rank",
@@ -425,6 +441,7 @@ def export_value_sample(
         ),
         "target_n": int(target_n),
         "eligible_n": int(eligible_n) if eligible_n is not None else counts["sampled"],
+        **({"eligible_population_digest": pop_digest} if pop_digest else {}),
         **counts,
         "adopted_session_ids": [item["session_id"] for item in adopted],
     }

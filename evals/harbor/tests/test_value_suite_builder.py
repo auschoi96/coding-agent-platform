@@ -46,34 +46,65 @@ def _review_rec(sid: str, rank: int, ans: str | None, prompt: str, *, reasons: l
     return rec
 
 
-def test_e7_pick_value_sample_is_uniform_ignoring_flags_and_deterministic():
-    """value_sample draws uniformly WITHOUT replacement across flagged and unflagged sessions (zero oversampling of flagged)."""
+def test_e7_pick_value_sample_is_uniform_ignoring_flags_and_reuses_existing_labels():
+    """S1: value_sample draws uniformly WITHOUT replacement over ALL eligible USER sessions (reviewed or not),
+    so flagged + already-reviewed sessions are never under-sampled. Existing offline_testable labels are reused
+    as label_source='existing' (not re-queued); existing records lacking offline_testable are queued again."""
     sessions = [_fake_session(f"flag-{i:03d}", flagged=True) for i in range(50)] + [
         _fake_session(f"clean-{i:03d}", flagged=False) for i in range(50)
     ]
-    p1 = session_review.pick_value_sample(sessions, sample=20, seed="pre-reg-seed-1")
-    p2 = session_review.pick_value_sample(sessions, sample=20, seed="pre-reg-seed-1")
-    assert [(s["client_session_id"], r) for s, _, r in p1] == [(s["client_session_id"], r) for s, _, r in p2]
-    assert [r for _, _, r in p1] == list(range(20))
-    assert all(why == ["value_sample"] for _, why, _ in p1)
-    # In online mode, all 50 flagged sessions would always be picked; in uniform value_sample mode,
-    # flagged share out of 20 is near 50% (strictly < 20 and > 0).
-    flagged_picked = sum(1 for s, _, _ in p1 if s["touched_credentials"])
-    assert 3 <= flagged_picked <= 17
+    # Mark ALL 50 flagged sessions as previously reviewed: half with offline_testable='yes', half lacking it.
+    existing_labels = {f"flag-{i:03d}": "yes" for i in range(25)}
+    # Sessions flag-025..flag-049 were reviewed in online mode with only session_outcome (no offline_testable -> absent from existing_labels).
+    p1 = session_review.pick_value_sample(sessions, sample=20, seed="pre-reg-seed-1", existing_labels=existing_labels)
+    p2 = session_review.pick_value_sample(sessions, sample=20, seed="pre-reg-seed-1", existing_labels=existing_labels)
+    assert [(s["client_session_id"], r, src) for s, _, r, src in p1] == [
+        (s["client_session_id"], r, src) for s, _, r, src in p2
+    ]
+    assert [r for _, _, r, _ in p1] == list(range(20))
+    assert all(why == ["value_sample"] for _, why, _, _ in p1)
+    # In online mode, all 50 flagged sessions would always be picked; if reviewed were dropped, 0 of the 25 labelled
+    # flagged sessions could ever be drawn. Uniform draw across all 100 picks both flagged and clean sessions, and
+    # reuses existing offline_testable labels without re-queuing.
+    flagged_picked = [s["client_session_id"] for s, _, _, _ in p1 if s["touched_credentials"]]
+    assert 3 <= len(flagged_picked) <= 17
+    for s, _, _, src in p1:
+        sid = s["client_session_id"]
+        if sid in existing_labels:
+            assert src == "existing"
+        else:
+            assert src == "queued"
+    assert any(src == "existing" for _, _, _, src in p1)
+    # Existing record with non-offline_testable / invalid value is queued again.
+    p_missing = session_review.pick_value_sample(
+        [_fake_session("flag-001", flagged=True)], sample=1, seed="s1", existing_labels={"flag-001": ""}
+    )
+    assert p_missing[0][3] == "queued"
 
     with pytest.raises(ValueError, match="pre-registered seed"):
         session_review.pick_value_sample(sessions, sample=5, seed="   ")
 
 
-def test_e7_value_sample_draws_row_matches_terraform_schema():
-    """draw_log_row emits exact columns declared in infra/terraform/workspace/eval_results.tf value_sample_draws."""
+def test_e7_value_sample_draws_row_matches_terraform_schema_and_refuses_unknown_keys():
+    """S3 & Minor: draw_id uses job/task run IDs, eligible_population_digest is sha256 of sorted eligible IDs,
+    draw_log_row matches eval_results.tf exactly, and validate_draw_row refuses unknown columns."""
+    import hashlib
+
+    sessions = [_fake_session("s-b"), _fake_session("s-a")]
+    pop_digest = session_review.eligible_population_digest(sessions)
+    assert pop_digest == hashlib.sha256(b"s-a\ns-b").hexdigest()
+    assert session_review.make_draw_id("111", "222") == "111:222"
+    assert session_review.make_draw_id("", "") != session_review.make_draw_id("", "")
+
     row = session_review.draw_log_row(
-        draw_id="job-12345",
+        draw_id=session_review.make_draw_id("111", "222"),
         suite_name="org-value",
         seed="a" * 64,
         requested_n=40,
         eligible_n=120,
-        sampled_n=40,
+        eligible_population_digest=pop_digest,
+        sampled_n=2,
+        drawn_session_ids=["s-b", "s-a"],
         actor="admin@example.invalid",
         pre_registration_digest="a" * 64,
         window_hours=72.0,
@@ -85,10 +116,16 @@ def test_e7_value_sample_draws_row_matches_terraform_schema():
     tf_cols = set(re.findall(r'column\s*\{\s*name\s*=\s*"([^"]+)"', block.group(1)))
     assert set(row.keys()) == tf_cols
 
+    # validate_draw_row passes on exact schema and refuses any unknown key.
+    session_review.validate_draw_row(row, tf_cols, "cat.cap_evals.value_sample_draws")
+    with pytest.raises(RuntimeError, match="has no column for \\['rogue_col'\\]"):
+        session_review.validate_draw_row({**row, "rogue_col": 1}, tf_cols, "cat.cap_evals.value_sample_draws")
+
 
 def test_e7_export_value_sample_rank_order_dedup_full_exit_manifest_and_redraw_warning():
-    """export_value_sample adopts strictly by ascending sample_rank (not completion order), enforces 1 task/session,
-    drops near-duplicate prompts keeping lower rank, records all exit counters, and flags draw_count > 1."""
+    """S2: export_value_sample derives draw_count strictly from value_sample_draws (no caller override),
+    adopts strictly by ascending sample_rank, enforces 1 task/session, drops near-duplicate prompts keeping
+    lower rank, records all exit counters + eligible_population_digest, and flags draw_count > 1."""
     # Deliberately supply records OUT OF RANK ORDER to prove rank-order sorting.
     records = [
         _review_rec("s-rank-5", 5, "yes", "Write a binary search utility for sorted timestamps in python"),
@@ -111,18 +148,36 @@ def test_e7_export_value_sample_rank_order_dedup_full_exit_manifest_and_redraw_w
         "s-rank-6": "proof_fail",
         "s-rank-0": "passed",
     }
+    draws = [
+        {
+            "draw_id": "10:1",
+            "suite_name": "org-value",
+            "seed": "seed-old",
+            "eligible_n": 95,
+            "eligible_population_digest": "1" * 64,
+            "drawn_at": "2026-12-01T00:00:00Z",
+        },
+        {
+            "draw_id": "11:1",
+            "suite_name": "org-value",
+            "seed": "seed-2026-12-03",
+            "eligible_n": 100,
+            "eligible_population_digest": "2" * 64,
+            "drawn_at": "2026-12-03T00:00:00Z",
+        },
+    ]
     res = session_intake.export_value_sample(
         records,
+        suite_name="org-value",
         target_n=2,
-        seed="seed-2026-12-03",
-        draw_count=2,
-        eligible_n=100,
+        draw_rows=draws,
         generation_outcomes=outcomes,
     )
     m = res["sample_manifest"]
     assert m["selection_rule"] == "uniform_without_replacement_by_rank"
     assert m["draw_count"] == 2 and m["draw_warning"] is True
     assert m["eligible_n"] == 100
+    assert m["eligible_population_digest"] == "2" * 64
     assert m["sampled"] == 8  # s-online excluded; duplicate s-rank-0 counted separately
     assert m["duplicate_session_dropped"] == 1
     assert m["reviewed"] == 8
@@ -133,6 +188,10 @@ def test_e7_export_value_sample_rank_order_dedup_full_exit_manifest_and_redraw_w
     assert m["proof_fail"] == 1
     assert m["adopted"] == 2
     assert m["adopted_session_ids"] == ["s-rank-0", "s-rank-5"]
+
+    # Missing draw_rows for the suite fails closed (never defaults to draw_count=1).
+    with pytest.raises(ValueError, match="no value_sample_draws rows"):
+        session_intake.export_value_sample(records, suite_name="unknown-suite", target_n=2, draw_rows=draws)
 
 
 def test_e7_value_suite_profile_uses_planner_margin_and_loads_via_gate(tmp_path: Path):
@@ -185,23 +244,50 @@ def test_e7_value_export_mode_rank_order_refuses_unlabelled_and_writes_manifest(
 
     from conftest import REPO
 
-    # 1. jobs.yml cap_session_review wires mode, target_n, suite_name, and --export-volume benchmark_sessions.
+    # 1. jobs.yml cap_session_review wires mode, target_n, suite_name, job/task run IDs, and --export-volume benchmark_sessions.
     jobs_doc = yaml.safe_load((REPO / "bundles" / "evals" / "resources" / "jobs.yml").read_text(encoding="utf-8"))
     sr_job = jobs_doc["resources"]["jobs"]["cap_session_review"]
     sr_param_names = {p["name"] for p in sr_job["parameters"]}
     assert {"mode", "value_sample_size", "target_n", "suite_name", "value_seed", "pre_registration_digest"} <= sr_param_names
     task_params = sr_job["tasks"][0]["python_wheel_task"]["parameters"]
     assert "--target-n" in task_params and "{{job.parameters.target_n}}" in task_params
+    assert "--job-run-id" in task_params and "{{job.run_id}}" in task_params
+    assert "--task-run-id" in task_params and "{{task.run_id}}" in task_params
     assert "--export-volume" in task_params
     assert task_params[task_params.index("--export-volume") + 1] == "/Volumes/${var.catalog}/cap_evals/benchmark_sessions"
 
     draws = [
-        {"suite_name": "org-value", "seed": "seed-1", "eligible_n": 100, "drawn_at": "2026-12-01T00:00:00Z"},
-        {"suite_name": "org-value", "seed": "seed-2", "eligible_n": 120, "drawn_at": "2026-12-03T00:00:00Z"},
+        {
+            "draw_id": "100:1",
+            "suite_name": "org-value",
+            "seed": "seed-1",
+            "eligible_n": 100,
+            "eligible_population_digest": "a" * 64,
+            "drawn_session_ids": ["s-old"],
+            "drawn_at": "2026-12-01T00:00:00Z",
+        },
+        {
+            "draw_id": "200:1",
+            "suite_name": "org-value",
+            "seed": "seed-2",
+            "eligible_n": 120,
+            "eligible_population_digest": "b" * 64,
+            "drawn_session_ids": ["s-0", "s-1", "s-2", "s-3"],
+            "drawn_at": "2026-12-03T00:00:00Z",
+        },
     ]
 
-    def _rec(sid: str, rank: int, prompt: str, label: str | None) -> dict:
+    def _rec(sid: str, rank: int, prompt: str, label: str | None, *, existing_daily: bool = False) -> dict:
         exp = {"offline_testable": {"value": label}} if label is not None else {}
+        if existing_daily:
+            return {
+                "inputs": {
+                    "session_id": sid,
+                    "reasons": ["tool_hallucination"],
+                    "transcript": [{"role": "user", "text": prompt}],
+                },
+                "expectations": exp,
+            }
         return {
             "inputs": {
                 "session_id": sid,
@@ -233,11 +319,12 @@ def test_e7_value_export_mode_rank_order_refuses_unlabelled_and_writes_manifest(
             partial_records, suite_name="../escape", target_n=2, draw_rows=draws, export_dir=tmp_path
         )
 
-    # 4. Once all drawn sessions are labelled, exports strictly by ascending sample_rank (s-0, s-1 — NOT s-2),
-    #    flags draw_warning=True (draw_count=2), and writes ranked_manifest.json to benchmark_sessions.
+    # 4. Once all drawn sessions are labelled (including s-0 reused from prior daily review as label_source='existing'),
+    #    exports strictly by ascending sample_rank (s-0, s-1 — NOT s-2), flags draw_warning=True (draw_count=2),
+    #    propagates eligible_population_digest, and writes ranked_manifest.json to benchmark_sessions.
     complete_records = [
         _rec("s-2", 2, "Fix parquet schema evolution in pipeline", "yes"),
-        _rec("s-0", 0, "Add retry backoff to gateway client", "yes"),
+        _rec("s-0", 0, "Add retry backoff to gateway client", "yes", existing_daily=True),
         _rec("s-3", 3, "Write unit test for delta merge", "no"),
         _rec("s-1", 1, "Refactor warehouse query helper", "yes"),
     ]
@@ -253,7 +340,10 @@ def test_e7_value_export_mode_rank_order_refuses_unlabelled_and_writes_manifest(
     assert written["draw_warning"] is True
     assert written["sample_manifest"]["draw_count"] == 2
     assert written["sample_manifest"]["draw_warning"] is True
+    assert written["sample_manifest"]["eligible_population_digest"] == "b" * 64
+    assert written["sample_manifest"]["reused_existing_labels"] == 1
     assert [x["session_id"] for x in written["adopted"]] == ["s-0", "s-1"]
+    assert [x["label_source"] for x in written["adopted"]] == ["existing", "queued"]
     assert written["sample_manifest"]["adopted_session_ids"] == ["s-0", "s-1"]
     assert out["manifest_path"] == str(manifest_file)
 

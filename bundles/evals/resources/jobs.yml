@@ -842,6 +842,10 @@ resources:
               - "{{job.parameters.pre_registration_digest}}"
               - --draws-table
               - ${var.catalog}.cap_evals.value_sample_draws
+              - --job-run-id
+              - "{{job.run_id}}"
+              - --task-run-id
+              - "{{task.run_id}}"
               - --seed
               - "{{job.parameters.value_seed}}"
 
