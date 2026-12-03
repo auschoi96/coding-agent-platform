@@ -29,7 +29,12 @@ import {
   buildCandidateArmSpec,
   buildMeasureCliCommand,
   buildMeasureProposeRequest,
+  describeArmModels,
+  filterHarnessOfferedModels,
   type CandidatePartKind,
+  type HarnessAgentDefaultsInput,
+  type HarnessModelOption,
+  type InstalledHarnessDefaults,
   type MeasureCandidateTarget,
 } from '@/lib/measure-candidate';
 import {
@@ -77,6 +82,9 @@ export function MeasureCandidateModal({
   workspaceUrl,
   regressionJobId,
   codexJobId,
+  modelOptions = [],
+  enabledAgents,
+  installedHarnessDefaults,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -86,8 +94,12 @@ export function MeasureCandidateModal({
   workspaceUrl: string;
   regressionJobId: string | null;
   codexJobId: string | null;
+  modelOptions?: ReadonlyArray<HarnessModelOption>;
+  enabledAgents?: ReadonlyArray<HarnessAgentDefaultsInput>;
+  installedHarnessDefaults?: InstalledHarnessDefaults;
 }) {
   const [jobKey, setJobKey] = useState<'cap_harbor_regression' | 'cap_harbor_codex'>('cap_harbor_regression');
+  const [currentModel, setCurrentModel] = useState<string>('');
   const [suite, setSuite] = useState(defaultSuite);
   const [suitesData, setSuitesData] = useState<BenchmarkSuitesResponse | null>(null);
   const [attempts, setAttempts] = useState(1);
@@ -104,9 +116,35 @@ export function MeasureCandidateModal({
   const [guardrailRefusal, setGuardrailRefusal] = useState<RefusalBannerState | null>(null);
   const [copiedCli, setCopiedCli] = useState(false);
 
+  const selectableModels = useMemo(
+    () => filterHarnessOfferedModels({ jobKey, enabledAgents, modelOptions }),
+    [jobKey, enabledAgents, modelOptions]
+  );
+
+  const defaultModelForJob = (jk: 'cap_harbor_regression' | 'cap_harbor_codex'): string => {
+    const offered = filterHarnessOfferedModels({ jobKey: jk, enabledAgents, modelOptions });
+    const installed = installedHarnessDefaults?.[jk]?.trim();
+    if (installed) {
+      if (
+        !enabledAgents ||
+        offered.length === 0 ||
+        offered.some((m) => m.fqn === installed || m.shortName === installed)
+      ) {
+        const matched = offered.find((m) => m.fqn === installed || m.shortName === installed);
+        if (matched) return matched.fqn;
+        if (!enabledAgents) return installed;
+      }
+    }
+    const fallbackShort = jk === 'cap_harbor_codex' ? 'coding_codex' : 'coding_default';
+    const row = offered.find((m) => m.shortName === fallbackShort);
+    if (row) return row.fqn;
+    return offered[0]?.fqn ?? '';
+  };
+
   useEffect(() => {
     if (!open || !target) return;
     setJobKey('cap_harbor_regression');
+    setCurrentModel(defaultModelForJob('cap_harbor_regression'));
     setSuite(defaultSuite);
     setAttempts(1);
     setNConcurrent(2);
@@ -122,7 +160,23 @@ export function MeasureCandidateModal({
               'Use the 1-click CLI command or Workspace Job UI link below, or draft a change set enabling allow_eval_launch.',
           }
     );
-  }, [open, target, defaultSuite, allowEvalLaunch]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, target, defaultSuite, allowEvalLaunch, installedHarnessDefaults, enabledAgents]);
+
+  const effectiveCurrentLivePricingModel = useMemo(() => {
+    if (currentModel) {
+      const stripped = currentModel.includes('/') ? currentModel.slice(currentModel.indexOf('/') + 1) : currentModel;
+      const match = selectableModels.find((m) => m.fqn === stripped || m.shortName === stripped);
+      if (match?.pricingDestinationModel) return match.pricingDestinationModel;
+    }
+    return target?.currentLivePricingModel ?? null;
+  }, [currentModel, selectableModels, target?.currentLivePricingModel]);
+
+  const effectiveCandidateLivePricingModel = useMemo(() => {
+    if (!target) return null;
+    if (target.kind === 'model') return target.livePricingModel ?? effectiveCurrentLivePricingModel;
+    return effectiveCurrentLivePricingModel ?? target.livePricingModel;
+  }, [target, effectiveCurrentLivePricingModel]);
 
   // Fetch grouped suites (general default vs opt-in targeted) + unproven task advisories
   useEffect(() => {
@@ -177,10 +231,7 @@ export function MeasureCandidateModal({
     };
 
     setCostLoading(true);
-    Promise.all([
-      loadOne(target.currentLivePricingModel),
-      loadOne(target.livePricingModel ?? target.currentLivePricingModel),
-    ])
+    Promise.all([loadOne(effectiveCurrentLivePricingModel), loadOne(effectiveCandidateLivePricingModel)])
       .then(([cur, cand]) => {
         if (cancelled) return;
         setCurrentCost(cur);
@@ -200,9 +251,21 @@ export function MeasureCandidateModal({
       cancelled = true;
       ctrl.abort();
     };
-  }, [open, target, suite, attempts, defaultSuite]);
+  }, [
+    open,
+    target,
+    suite,
+    attempts,
+    defaultSuite,
+    effectiveCurrentLivePricingModel,
+    effectiveCandidateLivePricingModel,
+  ]);
 
-  const armSpec = useMemo(() => (target ? buildCandidateArmSpec(target) : null), [target]);
+  const armSpec = useMemo(() => (target ? buildCandidateArmSpec(target, jobKey) : null), [target, jobKey]);
+  const armLabels = useMemo(
+    () => (target ? describeArmModels({ target, jobKey, currentModel }) : null),
+    [target, jobKey, currentModel]
+  );
   const showCodexMcpWarning = target?.kind === 'mcp' && jobKey === 'cap_harbor_codex';
   const benchmarkDeepLink = target
     ? `/benchmarks?part=${encodeURIComponent(`${target.kind}:${target.name}`)}`
@@ -224,8 +287,9 @@ export function MeasureCandidateModal({
       suite: suite.trim() || defaultSuite,
       attempts,
       nConcurrent,
+      currentModel: currentModel || null,
     });
-  }, [target, jobKey, selectedJobId, suite, defaultSuite, attempts, nConcurrent]);
+  }, [target, jobKey, selectedJobId, suite, defaultSuite, attempts, nConcurrent, currentModel]);
 
   const combinedCostDisplay = useMemo(() => {
     const p1 = currentCost?.preview;
@@ -249,6 +313,7 @@ export function MeasureCandidateModal({
         suite: suite.trim() || defaultSuite,
         attempts,
         nConcurrent,
+        currentModel: currentModel || null,
       });
       const res = await prepareAppAction(requestBody);
       if (
@@ -386,7 +451,9 @@ export function MeasureCandidateModal({
                   className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
                   value={jobKey}
                   onChange={(e) => {
-                    setJobKey(e.target.value as 'cap_harbor_regression' | 'cap_harbor_codex');
+                    const nextJobKey = e.target.value as 'cap_harbor_regression' | 'cap_harbor_codex';
+                    setJobKey(nextJobKey);
+                    setCurrentModel(defaultModelForJob(nextJobKey));
                     setPrepared(null);
                     setConfirmRefused(false);
                   }}
@@ -474,6 +541,36 @@ export function MeasureCandidateModal({
               </Alert>
             )}
 
+            <label className="block space-y-1">
+              <span className="font-medium text-foreground">Current (baseline) model</span>
+              <select
+                aria-label="Current baseline model"
+                className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
+                value={currentModel}
+                onChange={(e) => {
+                  setCurrentModel(e.target.value);
+                  setPrepared(null);
+                  setConfirmRefused(false);
+                }}
+              >
+                {!enabledAgents && currentModel && !selectableModels.some((m) => m.fqn === currentModel) && (
+                  <option value={currentModel}>{currentModel}</option>
+                )}
+                {selectableModels.map((m) => (
+                  <option key={m.fqn} value={m.fqn}>
+                    {m.shortName} ({m.fqn})
+                  </option>
+                ))}
+                {!currentModel && selectableModels.length === 0 && (
+                  <option value="">Job default (coding_default)</option>
+                )}
+              </select>
+              <span className="block text-[11px] text-muted-foreground">
+                Defaults to this harness&apos;s installed default from <code>coding-agent-config.json</code>. Nightly
+                canary Jobs stay pinned on <code>coding_default</code>.
+              </span>
+            </label>
+
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <label className="space-y-1">
                 <span className="font-medium text-foreground">Attempts per task (1–{MAX_EVAL_ATTEMPTS})</span>
@@ -518,13 +615,24 @@ export function MeasureCandidateModal({
             )}
 
             {armSpec && (
-              <div className="rounded-md border border-border/70 bg-muted/20 p-2.5 space-y-1">
+              <div className="rounded-md border border-border/70 bg-muted/20 p-2.5 space-y-1.5">
                 <div className="flex items-center justify-between">
                   <span className="font-medium text-foreground">2-arm comparison spec (current vs candidate)</span>
                   <Badge variant="outline" className="font-mono text-[10px]">
                     {String(armSpec.name)}
                   </Badge>
                 </div>
+                {armLabels && (
+                  <div className="space-y-0.5 text-[11px] text-muted-foreground" data-testid="measure-arm-models">
+                    <div>
+                      <strong>current:</strong> <code className="text-foreground">{armLabels.currentModelLabel}</code>
+                    </div>
+                    <div>
+                      <strong>candidate:</strong>{' '}
+                      <code className="text-foreground">{armLabels.candidateModelLabel}</code>
+                    </div>
+                  </div>
+                )}
                 <pre className="overflow-x-auto font-mono text-[11px] text-muted-foreground">
                   {JSON.stringify(armSpec)}
                 </pre>
@@ -540,12 +648,13 @@ export function MeasureCandidateModal({
               ) : (
                 <div className="space-y-1 text-[11px]">
                   <div>
-                    <strong>Current arm</strong> ({target?.currentLivePricingModel ?? 'live destination unavailable'}):{' '}
+                    <strong>Current arm</strong> (<code>{armLabels?.currentModelLabel ?? 'default'}</code> ·{' '}
+                    {effectiveCurrentLivePricingModel ?? 'live destination unavailable'}):{' '}
                     <span className="font-mono">{formatUsdRange(currentCost?.preview ?? null)}</span>
                   </div>
                   <div>
-                    <strong>Candidate arm</strong> (
-                    {target?.livePricingModel ?? target?.currentLivePricingModel ?? 'live destination unavailable'}):{' '}
+                    <strong>Candidate arm</strong> (<code>{armLabels?.candidateModelLabel ?? 'candidate'}</code> ·{' '}
+                    {effectiveCandidateLivePricingModel ?? 'live destination unavailable'}):{' '}
                     <span className="font-mono">{formatUsdRange(candidateCost?.preview ?? null)}</span>
                   </div>
                   <div className="pt-0.5 text-muted-foreground">

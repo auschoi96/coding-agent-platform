@@ -192,8 +192,41 @@ interface RealBrokerHarnessOpts {
   pricesYaml?: string | null;
   activeRuns?: Array<Record<string, unknown>> | Array<Array<Record<string, unknown>>>;
   modelDestinations?: Record<string, string[]>;
+  codingAgentConfigJson?: string | null;
   runNowRunId?: string;
 }
+
+const DEFAULT_APPLIED_CONFIG_JSON = JSON.stringify({
+  default_agent: 'CODING_AGENT_CLAUDE_CODE',
+  enabled_agents: [
+    {
+      agent: 'CODING_AGENT_CLAUDE_CODE',
+      config: {
+        models: {
+          model_services: [
+            'cap_cat.cap_gateway.coding_default',
+            'cap_cat.cap_gateway.coding_opus',
+            'cap_cat.cap_gateway.coding_fast',
+          ],
+        },
+        default_models: {
+          default_model: 'cap_cat.cap_gateway.coding_opus',
+        },
+      },
+    },
+    {
+      agent: 'CODING_AGENT_CODEX',
+      config: {
+        models: {
+          model_services: ['cap_cat.cap_gateway.coding_codex'],
+        },
+        default_models: {
+          default_model: 'cap_cat.cap_gateway.coding_codex',
+        },
+      },
+    },
+  ],
+});
 
 type RouteHandler = (req: unknown, res: unknown) => unknown;
 
@@ -286,6 +319,10 @@ async function mountRealBrokerFetch(opts: RealBrokerHarnessOpts = {}) {
     if (statement.includes('read_files(') && statement.includes('prices.yaml')) {
       if (opts.pricesYaml === null) return Promise.reject(new Error('PATH_NOT_FOUND'));
       return Promise.resolve([[opts.pricesYaml ?? PRICED_YAML]]);
+    }
+    if (statement.includes('read_files(') && statement.includes('coding-agent-config.json')) {
+      if (opts.codingAgentConfigJson === null) return Promise.reject(new Error('PATH_NOT_FOUND'));
+      return Promise.resolve([[opts.codingAgentConfigJson ?? DEFAULT_APPLIED_CONFIG_JSON]]);
     }
     if (statement.includes('COALESCE(SUM(')) {
       return Promise.resolve([[String(opts.dailySpentUsd ?? 0)]]);
@@ -882,6 +919,223 @@ describe('E5 end-to-end: MeasureCandidateModal <-> real registerActionRoutes (/a
     expect(dom.container.textContent).toContain('in-app action broker route is not active yet');
     expect(dom.container.textContent).toContain('Use the 1-click CLI command or Workspace Job UI link below.');
     expect(dom.container.textContent).toContain('1-click CLI fallback');
+
+    mounted.unmount();
+  });
+
+  it('Q-3: defaults current arm to installed harness default, labels both arms real models, sends params.model to /prepare, and switches/clears on jobKey or model change', async () => {
+    const h = await mountRealBrokerFetch({
+      runNowRunId: '555099',
+      modelDestinations: {
+        'cap_cat.cap_gateway.coding_opus': ['models/claude-sonnet-5-5'],
+      },
+    });
+
+    const mounted = mountReact(
+      <MemoryRouter>
+        <MeasureCandidateModal
+          open
+          onOpenChange={() => undefined}
+          target={{
+            kind: 'skill',
+            name: 'release-notes',
+            candidateValue: 'cap_cat.cap_skills_beta.release-notes-v2',
+            livePricingModel: 'system.ai.databricks-claude-sonnet-5-5',
+            currentLivePricingModel: 'system.ai.databricks-claude-sonnet-5-5',
+            declaredTaskCount: 2,
+            declaredTasks: ['custom/t1'],
+          }}
+          defaultSuite="suites/smoke.yaml"
+          allowEvalLaunch
+          workspaceUrl="https://workspace.example.invalid"
+          regressionJobId="799899133131954"
+          codexJobId="200"
+          modelOptions={[
+            {
+              fqn: 'cap_cat.cap_gateway.coding_default',
+              shortName: 'coding_default',
+              pricingDestinationModel: 'system.ai.databricks-claude-sonnet-5-5',
+            },
+            {
+              fqn: 'cap_cat.cap_gateway.coding_opus',
+              shortName: 'coding_opus',
+              pricingDestinationModel: 'system.ai.databricks-claude-sonnet-5-5',
+            },
+            {
+              fqn: 'cap_cat.cap_gateway.coding_codex',
+              shortName: 'coding_codex',
+              pricingDestinationModel: 'system.ai.databricks-claude-sonnet-5-5',
+            },
+          ]}
+          installedHarnessDefaults={{
+            cap_harbor_regression: 'cap_cat.cap_gateway.coding_opus',
+            cap_harbor_codex: 'cap_cat.cap_gateway.coding_codex',
+          }}
+        />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    await act(async () => {
+      await flushMicrotasks();
+    });
+
+    // Default current model is Claude Code's installed default (coding_opus, NOT coding_default)
+    const modelSelect = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('aria-label') === 'Current baseline model'
+    )[0];
+    expect(modelSelect).toBeDefined();
+    expect(reactPropsOf(modelSelect)?.value).toBe('cap_cat.cap_gateway.coding_opus');
+
+    // Both arms' real models appear explicitly
+    const armModelsBox = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('data-testid') === 'measure-arm-models'
+    )[0];
+    expect(armModelsBox?.textContent).toContain('cap_cat.cap_gateway.coding_opus');
+    expect(armModelsBox?.textContent).toContain('cap_cat.cap_gateway.coding_opus + skill release-notes');
+
+    // Clicking Propose sends params.model = anthropic/cap_cat.cap_gateway.coding_opus to real /api/cc/actions/prepare
+    await act(async () => {
+      clickEl(findButton(dom.container, 'Propose 2-arm evaluation'));
+      await flushMicrotasks();
+    });
+
+    const prepareCall = h.fetchedRequests.find((r) => r.method === 'POST' && r.url === '/api/cc/actions/prepare');
+    expect(prepareCall).toBeDefined();
+    const sentBody = prepareCall?.body as { params?: { model?: string } };
+    expect(sentBody.params?.model).toBe('anthropic/cap_cat.cap_gateway.coding_opus');
+    expect(dom.container.textContent).toContain('Confirm Eval Launch (cap_harbor_regression)');
+
+    // Changing current model clears the prepared confirm card
+    await act(async () => {
+      changeInputValue(modelSelect, 'cap_cat.cap_gateway.coding_default');
+      await flushMicrotasks();
+    });
+    expect(dom.container.textContent).not.toContain('Confirm Eval Launch (cap_harbor_regression)');
+    expect(reactPropsOf(modelSelect)?.value).toBe('cap_cat.cap_gateway.coding_default');
+
+    // Switching Evaluation Job harness to Codex switches default current model to coding_codex
+    const jobSelect = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('aria-label') === 'Evaluation Job harness'
+    )[0];
+    expect(jobSelect).toBeDefined();
+    await act(async () => {
+      changeInputValue(jobSelect, 'cap_harbor_codex');
+      await flushMicrotasks();
+    });
+
+    const updatedModelSelect = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('aria-label') === 'Current baseline model'
+    )[0];
+    expect(reactPropsOf(updatedModelSelect)?.value).toBe('cap_cat.cap_gateway.coding_codex');
+
+    mounted.unmount();
+  });
+
+  it('Q-3 (M5 + applied-config filter): excludes admin-only models and models not offered by the harness applied config from the current-arm dropdown', async () => {
+    await mountRealBrokerFetch();
+
+    const mounted = mountReact(
+      <MemoryRouter>
+        <MeasureCandidateModal
+          open
+          onOpenChange={() => undefined}
+          target={pricedTarget}
+          defaultSuite="suites/smoke.yaml"
+          allowEvalLaunch
+          workspaceUrl="https://workspace.example.invalid"
+          regressionJobId="799899133131954"
+          codexJobId="200"
+          modelOptions={[
+            {
+              fqn: 'cap_cat.cap_gateway.coding_default',
+              shortName: 'coding_default',
+              pricingDestinationModel: 'system.ai.databricks-claude-sonnet-5-5',
+            },
+            {
+              fqn: 'cap_cat.cap_gateway.coding_opus',
+              shortName: 'coding_opus',
+              pricingDestinationModel: 'system.ai.databricks-claude-opus-5-5',
+            },
+            {
+              fqn: 'cap_cat.cap_gateway.coding_unlisted',
+              shortName: 'coding_unlisted',
+              pricingDestinationModel: 'system.ai.databricks-claude-sonnet-5-5',
+            },
+            {
+              fqn: 'cap_cat.cap_gateway.cap_assistant',
+              shortName: 'cap_assistant',
+              pricingDestinationModel: 'system.ai.databricks-claude-sonnet-5-5',
+              isAdminOnly: true,
+            },
+            {
+              fqn: 'cap_cat.cap_gateway.coding_codex',
+              shortName: 'coding_codex',
+              pricingDestinationModel: 'system.ai.databricks-gpt-6-1-sol',
+            },
+          ]}
+          enabledAgents={[
+            {
+              agent: 'CODING_AGENT_CLAUDE_CODE',
+              defaults: { default_model: 'cap_cat.cap_gateway.coding_opus' },
+              models: ['cap_cat.cap_gateway.coding_default', 'cap_cat.cap_gateway.coding_opus'],
+            },
+            {
+              agent: 'CODING_AGENT_CODEX',
+              defaults: { default_model: 'cap_cat.cap_gateway.coding_codex' },
+              models: ['cap_cat.cap_gateway.coding_codex'],
+            },
+          ]}
+          installedHarnessDefaults={{
+            cap_harbor_regression: 'cap_cat.cap_gateway.coding_opus',
+            cap_harbor_codex: 'cap_cat.cap_gateway.coding_codex',
+          }}
+        />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    await act(async () => {
+      await flushMicrotasks();
+    });
+
+    const modelSelect = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('aria-label') === 'Current baseline model'
+    )[0];
+    expect(modelSelect).toBeDefined();
+    const claudeOptionValues = findElements(modelSelect, (el) => el.tagName === 'OPTION').map((o) => {
+      const val = reactPropsOf(o)?.value;
+      return typeof val === 'string' ? val : '';
+    });
+    expect(claudeOptionValues).toEqual(['cap_cat.cap_gateway.coding_default', 'cap_cat.cap_gateway.coding_opus']);
+    expect(claudeOptionValues.includes('cap_cat.cap_gateway.coding_unlisted')).toBe(false);
+    expect(claudeOptionValues.includes('cap_cat.cap_gateway.cap_assistant')).toBe(false);
+    expect(claudeOptionValues.includes('cap_cat.cap_gateway.coding_codex')).toBe(false);
+
+    // Switching to Codex updates dropdown strictly to Codex's offered models
+    const jobSelect = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('aria-label') === 'Evaluation Job harness'
+    )[0];
+    await act(async () => {
+      changeInputValue(jobSelect, 'cap_harbor_codex');
+      await flushMicrotasks();
+    });
+
+    const codexSelect = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('aria-label') === 'Current baseline model'
+    )[0];
+    const codexOptionValues = findElements(codexSelect, (el) => el.tagName === 'OPTION').map((o) => {
+      const val = reactPropsOf(o)?.value;
+      return typeof val === 'string' ? val : '';
+    });
+    expect(codexOptionValues).toEqual(['cap_cat.cap_gateway.coding_codex']);
 
     mounted.unmount();
   });

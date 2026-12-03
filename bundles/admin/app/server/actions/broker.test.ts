@@ -90,6 +90,7 @@ interface HarnessOptions {
   dailySpentUsd?: number | number[];
   dailySpentRawCell?: string | null;
   pricesYaml?: string | null;
+  codingAgentConfigJson?: string | null;
   inputsDigest?: string;
   modelDestination?: string | null;
   activeRuns?: Array<Record<string, unknown>> | Array<Array<Record<string, unknown>>>;
@@ -212,6 +213,12 @@ function startHarness(opts: HarnessOptions = {}) {
           return Promise.reject(Object.assign(new Error('PATH_NOT_FOUND'), { errorCode: 'PATH_NOT_FOUND' }));
         }
         return Promise.resolve([[opts.pricesYaml ?? DEFAULT_PRICES_YAML]]);
+      }
+      if (statement.includes('coding-agent-config.json')) {
+        if (opts.codingAgentConfigJson === null || opts.codingAgentConfigJson === undefined) {
+          return Promise.reject(Object.assign(new Error('PATH_NOT_FOUND'), { errorCode: 'PATH_NOT_FOUND' }));
+        }
+        return Promise.resolve([[opts.codingAgentConfigJson]]);
       }
       return Promise.reject(Object.assign(new Error('PATH_NOT_FOUND'), { errorCode: 'PATH_NOT_FOUND' }));
     }
@@ -1385,5 +1392,87 @@ describe('App Actions Broker (launch_eval_run)', () => {
     ]) {
       await expect(resolveSuiteTaskCount(otherPath, { repoRoot: null })).resolves.toBeNull();
     }
+  });
+
+  it('buildParamsSummary names both current params.model and effective candidate arm_model for skill and model candidates', () => {
+    const skillRun = buildParamsSummary(
+      {
+        job_key: 'cap_harbor_regression',
+        suite: 'suites/calibrated.yaml',
+        model: 'anthropic/my_cat.cap_gateway.coding_opus',
+        arms: [{ name: 'cand-release-notes', skills: 'skills/release-notes/v2' }],
+        attempts: 5,
+        n_concurrent: 4,
+      },
+      12.2
+    );
+    expect(skillRun.summary).toContain('model=anthropic/my_cat.cap_gateway.coding_opus');
+    expect(skillRun.summary).toContain('arm_model=anthropic/my_cat.cap_gateway.coding_opus');
+    expect(skillRun.summary).toContain('arm_skills=skills/release-notes/v2');
+
+    const modelSwap = buildParamsSummary(
+      {
+        job_key: 'cap_harbor_regression',
+        suite: 'suites/calibrated.yaml',
+        model: 'anthropic/my_cat.cap_gateway.coding_opus',
+        arms: [{ name: 'cand-sonnet-next', model: 'anthropic/my_cat.cap_gateway.coding_sonnet_next' }],
+        attempts: 5,
+        n_concurrent: 4,
+      },
+      9.5
+    );
+    expect(modelSwap.summary).toContain('model=anthropic/my_cat.cap_gateway.coding_opus');
+    expect(modelSwap.summary).toContain('arm_model=anthropic/my_cat.cap_gateway.coding_sonnet_next');
+  });
+
+  it('Q-3: refuses an unlisted current-arm model (400), accepts an offered model (200), and fails closed (409) when coding-agent-config.json is unreadable', async () => {
+    const appliedCfg = JSON.stringify({
+      default_agent: 'CODING_AGENT_CLAUDE_CODE',
+      enabled_agents: [
+        {
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          config: {
+            models: {
+              model_services: ['test_cat.cap_gateway.coding_default', 'test_cat.cap_gateway.coding_opus'],
+            },
+            default_models: {
+              default_model: 'test_cat.cap_gateway.coding_opus',
+            },
+          },
+        },
+      ],
+    });
+
+    // 1. Offered current-arm model succeeds (200)
+    const okHarness = startHarness({ codingAgentConfigJson: appliedCfg });
+    const okRes = await okHarness.request(
+      'POST',
+      '/api/cc/actions/prepare',
+      validLaunchBody({ model: 'anthropic/test_cat.cap_gateway.coding_opus' })
+    );
+    expect(okRes.status).toBe(200);
+    expect(typeof okRes.body.confirm_token).toBe('string');
+
+    // 2. Installed but unlisted current-arm model is refused (400) because it would silently run coding_default
+    const unlistedHarness = startHarness({ codingAgentConfigJson: appliedCfg });
+    const unlistedRes = await unlistedHarness.request(
+      'POST',
+      '/api/cc/actions/prepare',
+      validLaunchBody({ model: 'anthropic/test_cat.cap_gateway.coding_fast' })
+    );
+    expect(unlistedRes.status).toBe(400);
+    expect(String(unlistedRes.body.error)).toContain('not offered by CODING_AGENT_CLAUDE_CODE');
+    expect(String(unlistedRes.body.error)).toContain('coding-agent-config.json');
+    expect(String(unlistedRes.body.nextAction)).toContain('test_cat.cap_gateway.coding_opus');
+
+    // 3. Missing applied coding-agent-config.json fails closed (409) when explicit model is passed
+    const missingCfgHarness = startHarness({ codingAgentConfigJson: null });
+    const missingRes = await missingCfgHarness.request(
+      'POST',
+      '/api/cc/actions/prepare',
+      validLaunchBody({ model: 'anthropic/test_cat.cap_gateway.coding_opus' })
+    );
+    expect(missingRes.status).toBe(409);
+    expect(String(missingRes.body.error)).toContain('coding-agent-config.json could not be read');
   });
 });

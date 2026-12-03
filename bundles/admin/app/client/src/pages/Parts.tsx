@@ -40,6 +40,7 @@ import {
 import { AddModelServiceForm } from '@/components/AddModelServiceForm';
 import { EvalLaunchOffPointer } from '@/components/EvalLaunchOffPointer';
 import { MeasureCandidateModal, type MeasureCandidateTarget } from '@/components/MeasureCandidateModal';
+import { resolveInstalledHarnessDefaultModel, type InstalledHarnessDefaults } from '@/lib/measure-candidate';
 import { QuickEditDraftDialog, type QuickEditInitialState } from '@/components/QuickEditDraftDialog';
 import { RollbackPartDialog, type RollbackTarget } from '@/components/RollbackPartDialog';
 import { SkillsUploadCard } from '@/components/SkillsUploadCard';
@@ -277,28 +278,6 @@ export function PartsPage() {
   const principals = parts?.models.principals ?? legacyServices.data?.principals ?? {};
   const who = (p: string) => principals[p] ?? p;
 
-  const currentDefaultLiveModel = useMemo(() => {
-    const def = modelRows.find((r) => r.shortName === 'coding_default');
-    return def?.pricingDestinationModel ?? modelRows[0]?.pricingDestinationModel ?? null;
-  }, [modelRows]);
-
-  const switchTab = (next: PartTabId) => {
-    const nextParams = new URLSearchParams(searchParams);
-    if (next === 'models') nextParams.delete('tab');
-    else nextParams.set('tab', next);
-    setSearchParams(nextParams, { replace: true });
-  };
-
-  const openQuickEdit = (init: QuickEditInitialState) => {
-    setSignedProposal(null);
-    setQuickEdit(init);
-  };
-
-  const openSignedConfirmCard = (proposal: PendingDraftProposal) => {
-    setQuickEdit({ kind: 'add_model_service' });
-    setSignedProposal(proposal);
-  };
-
   const publishedAgents = useMemo(() => {
     if (parts && parts.harnesses.enabledAgents.length > 0) {
       return parts.harnesses.enabledAgents.map((a) => ({
@@ -328,6 +307,53 @@ export function PartsPage() {
     }
     return [];
   }, [parts, legacyConfig.data]);
+
+  const installedHarnessDefaults: InstalledHarnessDefaults = useMemo(
+    () => ({
+      cap_harbor_regression: resolveInstalledHarnessDefaultModel({
+        jobKey: 'cap_harbor_regression',
+        enabledAgents: publishedAgents,
+        modelRows,
+        catalog,
+      }).fqn,
+      cap_harbor_codex: resolveInstalledHarnessDefaultModel({
+        jobKey: 'cap_harbor_codex',
+        enabledAgents: publishedAgents,
+        modelRows,
+        catalog,
+      }).fqn,
+    }),
+    [publishedAgents, modelRows, catalog]
+  );
+
+  const currentDefaultLiveModel = useMemo(() => {
+    const resolved = resolveInstalledHarnessDefaultModel({
+      jobKey: 'cap_harbor_regression',
+      enabledAgents: publishedAgents,
+      modelRows,
+      catalog,
+    });
+    if (resolved.pricingDestinationModel) return resolved.pricingDestinationModel;
+    const def = modelRows.find((r) => r.shortName === 'coding_default');
+    return def?.pricingDestinationModel ?? modelRows[0]?.pricingDestinationModel ?? null;
+  }, [publishedAgents, modelRows, catalog]);
+
+  const switchTab = (next: PartTabId) => {
+    const nextParams = new URLSearchParams(searchParams);
+    if (next === 'models') nextParams.delete('tab');
+    else nextParams.set('tab', next);
+    setSearchParams(nextParams, { replace: true });
+  };
+
+  const openQuickEdit = (init: QuickEditInitialState) => {
+    setSignedProposal(null);
+    setQuickEdit(init);
+  };
+
+  const openSignedConfirmCard = (proposal: PendingDraftProposal) => {
+    setQuickEdit({ kind: 'add_model_service' });
+    setSignedProposal(proposal);
+  };
 
   const defaultSuite = parts?.harnesses.evalSuite ?? `envs/${target}/suites/own-work.yaml`;
   const allowEvalLaunch = parts?.harnesses.allowEvalLaunch ?? false;
@@ -1416,6 +1442,9 @@ export function PartsPage() {
         workspaceUrl={workspaceUrl}
         regressionJobId={parts?.harnesses.regressionJobId ?? null}
         codexJobId={parts?.harnesses.codexJobId ?? null}
+        modelOptions={modelRows}
+        enabledAgents={publishedAgents}
+        installedHarnessDefaults={installedHarnessDefaults}
       />
 
       <GuidedMcpDrawer open={mcpGuideOpen} onOpenChange={setMcpGuideOpen} catalog={catalog} />

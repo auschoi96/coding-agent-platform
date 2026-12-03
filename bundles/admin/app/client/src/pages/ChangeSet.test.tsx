@@ -11,10 +11,19 @@ const FULL_BASE_DIGEST = '111111112222222233333333444444445555555566666666777777
 
 vi.mock('@databricks/appkit-ui/react', () => {
   const passthrough = (tag: 'div' | 'span' | 'button') => {
-    function MockUi({ children, disabled }: { children?: ReactNode; disabled?: boolean; [k: string]: unknown }) {
+    function MockUi({
+      children,
+      disabled,
+      onClick,
+    }: {
+      children?: ReactNode;
+      disabled?: boolean;
+      onClick?: () => void;
+      [k: string]: unknown;
+    }) {
       if (tag === 'button')
         return (
-          <button type="button" disabled={Boolean(disabled)}>
+          <button type="button" disabled={Boolean(disabled)} onClick={onClick}>
             {children}
           </button>
         );
@@ -63,6 +72,7 @@ vi.mock('@/lib/kit', () => ({
 import { CAP_OPEN_ASSISTANT_EVENT } from '@/components/GettingStartedCard';
 import { installTestDom, mountReact } from '@/lib/test-dom';
 import { PAGE_PLAIN_COPY } from '../../../shared/tour-content';
+import { extractEvalRunIdFromNote } from '@/lib/changes';
 import { ChangeSetPage, MAX_FILE_DISPLAY_LINES, detectInvisibleUnicode, renderWithVisibleUnicode } from './ChangeSet';
 
 const SAMPLE_SHA = '11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff';
@@ -942,6 +952,189 @@ describe('ChangeSetPage full applied inputs digest', () => {
       props!.onClick!();
       expect(dispatched).toEqual(["Explain this change set and what I'm approving: chg-skill-1"]);
       dom.windowTarget.removeEventListener(CAP_OPEN_ASSISTANT_EVENT, onOpen);
+      mounted.unmount();
+    } finally {
+      dom.cleanup();
+    }
+  });
+
+  it('pre-fills verdict_id when change note names a job-<digits> run and sends verdict_id in Approve POST body', async () => {
+    expect(extractEvalRunIdFromNote('Switch default to coding_opus (job-1048432619638479, Safe)')).toBe(
+      'job-1048432619638479'
+    );
+    expect(extractEvalRunIdFromNote('Routine config update with no eval run')).toBeNull();
+    expect(extractEvalRunIdFromNote(null)).toBeNull();
+
+    const detailWithRunNote: ChangeDetail = {
+      ...BASE_DETAIL,
+      change: {
+        ...BASE_DETAIL.change,
+        id: 'chg-eval-link-1',
+        note: 'Set Claude Code default to coding_opus (evaluated in job-1048432619638479)',
+      },
+    };
+    jsonState.set('/api/cc/change-sets/chg-eval-link-1?n=0', {
+      data: detailWithRunNote,
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+    jsonState.set('/api/cc/changes/chg-eval-link-1/files', {
+      data: null,
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+
+    const fetchCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn<typeof fetch>((url, init) => {
+      const rawUrl = typeof url === 'string' ? url : url instanceof URL ? url.toString() : url.url;
+      const bodyStr = typeof init?.body === 'string' ? init.body : '';
+      const parsed = bodyStr ? (JSON.parse(bodyStr) as Record<string, unknown>) : {};
+      fetchCalls.push({ url: rawUrl, body: parsed });
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            verdict: { run_id: 'job-1048432619638479', verdict: 'no_detectable_change', variant: null, gated_at: null },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      );
+    });
+
+    const dom = installTestDom();
+    try {
+      const mounted = mountReact(
+        <MemoryRouter initialEntries={['/change-sets/chg-eval-link-1']}>
+          <Routes>
+            <Route path="/change-sets/:id" element={<ChangeSetPage />} />
+          </Routes>
+        </MemoryRouter>,
+        dom.container
+      );
+      await new Promise((r) => setTimeout(r, 15));
+
+      const stack: Array<{
+        tagName?: string;
+        childNodes?: unknown[];
+        getAttribute?: (k: string) => string | null;
+        textContent?: string;
+      }> = [dom.container];
+      let verdictInput: (typeof stack)[number] | null = null;
+      let approveBtn: (typeof stack)[number] | null = null;
+      while (stack.length > 0) {
+        const node = stack.shift()!;
+        if (node.tagName === 'INPUT' && node.getAttribute?.('placeholder') === 'job-123456') {
+          verdictInput = node;
+        }
+        if (node.tagName === 'BUTTON' && (node.textContent ?? '').includes('Approve envelope')) {
+          approveBtn = node;
+        }
+        for (const c of node.childNodes ?? []) {
+          if (c && typeof c === 'object') stack.push(c as (typeof stack)[number]);
+        }
+      }
+
+      expect(verdictInput).not.toBeNull();
+      const inputProps = Object.entries(verdictInput as Record<string, unknown>).find(([k]) =>
+        k.startsWith('__reactProps$')
+      )?.[1] as { value?: string } | undefined;
+      expect(inputProps?.value).toBe('job-1048432619638479');
+
+      expect(approveBtn).not.toBeNull();
+      const btnProps = Object.entries(approveBtn as Record<string, unknown>).find(([k]) =>
+        k.startsWith('__reactProps$')
+      )?.[1] as { onClick?: () => void } | undefined;
+      expect(typeof btnProps?.onClick).toBe('function');
+      btnProps!.onClick!();
+      await new Promise((r) => setTimeout(r, 15));
+
+      const approveCall = fetchCalls.find((c) => c.url.includes('/approve'));
+      expect(approveCall).toBeDefined();
+      expect(approveCall?.body.verdict_id).toBe('job-1048432619638479');
+      expect(approveCall?.body.sha256).toBe(BASE_DETAIL.plan!.envelopeSha);
+
+      mounted.unmount();
+    } finally {
+      globalThis.fetch = origFetch;
+      dom.cleanup();
+    }
+  });
+
+  it('M8 + arm-suffixed verdict prefill: pre-fills full arm-suffixed run_id and never overwrites an approver-edited verdict', async () => {
+    jsonState.set('/api/cc/change-sets/chg-eval-link-arm?n=0', {
+      data: {
+        ...BASE_DETAIL,
+        change: {
+          ...BASE_DETAIL.change,
+          id: 'chg-eval-link-arm',
+          note: 'Measured candidate arm via job-80884747357907-cand-skill-v1 (Better).',
+        },
+        approvals: [],
+        can: { plan: null, approve: null, apply: 'approve first' },
+      },
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+    jsonState.set('/api/cc/changes/chg-eval-link-arm/files', {
+      data: null,
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+
+    const dom = installTestDom();
+    try {
+      const mounted = mountReact(
+        <MemoryRouter initialEntries={['/change-sets/chg-eval-link-arm']}>
+          <Routes>
+            <Route path="/change-sets/:id" element={<ChangeSetPage />} />
+          </Routes>
+        </MemoryRouter>,
+        dom.container
+      );
+      await new Promise((r) => setTimeout(r, 15));
+
+      const findVerdictInput = () => {
+        const stack: Array<{
+          tagName?: string;
+          childNodes?: unknown[];
+          getAttribute?: (k: string) => string | null;
+        }> = [dom.container];
+        while (stack.length > 0) {
+          const node = stack.shift()!;
+          if (node.tagName === 'INPUT' && node.getAttribute?.('placeholder') === 'job-123456') {
+            return node;
+          }
+          for (const c of node.childNodes ?? []) {
+            if (c && typeof c === 'object') stack.push(c as (typeof stack)[number]);
+          }
+        }
+        return null;
+      };
+
+      const getInputProps = (node: unknown) =>
+        Object.entries(node as Record<string, unknown>).find(([k]) => k.startsWith('__reactProps$'))?.[1] as
+          | { value?: string; onChange?: (e: { target: { value: string } }) => void }
+          | undefined;
+
+      // 1. Pre-fills full arm-suffixed candidate run ID (NOT truncated to job-80884747357907)
+      const initialInput = findVerdictInput();
+      expect(initialInput).not.toBeNull();
+      expect(getInputProps(initialInput)?.value).toBe('job-80884747357907-cand-skill-v1');
+
+      // 2. Approver clears the field (edits it to '') -> effect MUST NOT re-overwrite it with suggestedVerdictId
+      getInputProps(initialInput)?.onChange?.({ target: { value: '' } });
+      await new Promise((r) => setTimeout(r, 15));
+      expect(getInputProps(findVerdictInput())?.value).toBe('');
+
+      // 3. Approver types a custom verdict ID -> preserved cleanly
+      getInputProps(findVerdictInput())?.onChange?.({ target: { value: 'job-999999-custom-arm' } });
+      await new Promise((r) => setTimeout(r, 15));
+      expect(getInputProps(findVerdictInput())?.value).toBe('job-999999-custom-arm');
+
       mounted.unmount();
     } finally {
       dom.cleanup();

@@ -46,7 +46,13 @@ import {
 } from '../../shared/action-types';
 import { lookupPrice } from '../assistant/runtime';
 import { loadPricesAsUser } from '../benchmarks';
-import { PLAIN_CATALOG_RE, classifyDatabricksError, type ApiCall, type SqlRunner } from '../install-record';
+import {
+  PLAIN_CATALOG_RE,
+  classifyDatabricksError,
+  readInstallRecord,
+  type ApiCall,
+  type SqlRunner,
+} from '../install-record';
 import { errorMessage, isEvalLaunchAllowed, summarizeService, type AppActionsEnv, type KitEnv } from '../kit';
 import { ActionConfirmStore } from './confirm';
 import {
@@ -655,7 +661,8 @@ export function buildParamsSummary(
   if (params.mcp_servers) parts.push(`mcp=${params.mcp_servers}`);
   if (params.arms[0]) {
     const a = params.arms[0];
-    if (a.model) parts.push(`arm_model=${a.model}`);
+    const effectiveArmModel = a.model ?? params.model;
+    if (effectiveArmModel) parts.push(`arm_model=${effectiveArmModel}`);
     if (a.variant) parts.push(`arm_variant=${a.variant}`);
     if (a.skills) parts.push(`arm_skills=${a.skills}`);
     if (a.mcp_servers) parts.push(`arm_mcp=${a.mcp_servers}`);
@@ -897,6 +904,123 @@ async function verifyJobByIdSp(
     );
   }
   verifyJobIdentity(jobGet, jobKey, jobId, evalAppId);
+}
+
+const HARNESS_AGENT_ID: Record<EvalJobKey, string> = {
+  cap_harbor_regression: 'CODING_AGENT_CLAUDE_CODE',
+  cap_harbor_codex: 'CODING_AGENT_CODEX',
+};
+
+const SAFE_DIGEST_RE = /^[0-9a-f]{64}$/;
+const SAFE_TARGET_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+/**
+ * Extracts the non-admin model service references offered by a harness in an
+ * applied `coding-agent-config.json` document (`enabled_agents[].config.models.model_services`).
+ */
+export function extractHarnessOfferedModelsFromConfig(cfg: unknown, jobKey: EvalJobKey): string[] | null {
+  if (!isObj(cfg) || !Array.isArray(cfg.enabled_agents)) return null;
+  const agentId = HARNESS_AGENT_ID[jobKey];
+  const agents: unknown[] = cfg.enabled_agents;
+  const entry = agents.find((item) => isObj(item) && item.agent === agentId);
+  if (!isObj(entry) || !isObj(entry.config) || !isObj(entry.config.models)) return null;
+  const rawList = entry.config.models.model_services;
+  if (!Array.isArray(rawList)) return null;
+  return rawList
+    .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    .map((v) => v.trim())
+    .filter((v) => v !== 'cap_assistant' && !v.endsWith('.cap_assistant'));
+}
+
+async function verifyCurrentArmModelOfferedObo(opts: {
+  env: KitEnv;
+  oboRunSql: SqlRunner;
+  spApiCall: ApiCall;
+  jobKey: EvalJobKey;
+  modelFqn: string;
+}): Promise<void> {
+  const { env, oboRunSql, spApiCall, jobKey, modelFqn } = opts;
+  const parsed = MODEL_FQN_RE.exec(modelFqn);
+  if (!parsed) {
+    throw new ActionRefused(`Invalid model ${modelFqn}`, 400, 'Select an installed gateway model.');
+  }
+  const requestedFqn = `${parsed[2]}.cap_gateway.${parsed[3]}`;
+  const requestedShort = parsed[3];
+
+  const recRes = await readInstallRecord(spApiCall, env.kitFolder, env.catalog);
+  const digest = recRes.ok ? recRes.record?.inputsDigest : null;
+  if (!recRes.ok || !digest || !SAFE_DIGEST_RE.test(digest)) {
+    throw new ActionRefused(
+      `Cannot verify whether current-arm model ${requestedFqn} is offered by ${HARNESS_AGENT_ID[jobKey]} (install record inputs digest unavailable)`,
+      409,
+      'Ensure the workspace install record is readable, or omit model to use the job default.'
+    );
+  }
+  if (!PLAIN_CATALOG_RE.test(env.catalog) || !SAFE_TARGET_RE.test(env.target)) {
+    throw new ActionRefused(
+      `Cannot verify current-arm model ${requestedFqn}: invalid catalog or target`,
+      400,
+      'Check kit catalog and target configuration.'
+    );
+  }
+
+  const volPath = `/Volumes/${env.catalog}/cap_ops/inputs/${env.target}/${digest}/config/${env.target}/coding-agent-config.json`;
+  let rawJson: string | null = null;
+  try {
+    const rows = await oboRunSql(
+      `SELECT value FROM read_files('${volPath}', format => 'text', wholeText => true) LIMIT 1`
+    );
+    rawJson = rows[0]?.[0] ?? null;
+  } catch (e) {
+    const kind = classifyDatabricksError(e);
+    if (kind === 'permission_denied') {
+      throw new ActionRefused(
+        `Permission denied reading applied coding-agent-config.json to verify current-arm model ${requestedFqn}`,
+        403,
+        'Grant READ_VOLUME on cap_ops to approvers, or omit model to use the job default.'
+      );
+    }
+    rawJson = null;
+  }
+
+  if (!rawJson || !rawJson.trim()) {
+    throw new ActionRefused(
+      `Applied coding-agent-config.json could not be read to verify current-arm model ${requestedFqn}`,
+      409,
+      'Apply a valid coding-agent-config.json first, or omit model to use the job default.'
+    );
+  }
+
+  let parsedCfg: unknown;
+  try {
+    parsedCfg = JSON.parse(rawJson) as unknown;
+  } catch {
+    throw new ActionRefused(
+      `Applied coding-agent-config.json is invalid JSON; cannot verify current-arm model ${requestedFqn}`,
+      409,
+      'Fix coding-agent-config.json in applied inputs, or omit model to use the job default.'
+    );
+  }
+
+  const offered = extractHarnessOfferedModelsFromConfig(parsedCfg, jobKey);
+  if (!offered) {
+    throw new ActionRefused(
+      `${HARNESS_AGENT_ID[jobKey]} has no offered model_services list in applied coding-agent-config.json`,
+      400,
+      'Enable this harness and list its offered model_services in coding-agent-config.json, or omit model to use the job default.'
+    );
+  }
+
+  const offeredSet = new Set(offered.map((ref) => (ref.includes('/') ? ref.slice(ref.indexOf('/') + 1) : ref)));
+  if (!offeredSet.has(requestedFqn) && !offeredSet.has(requestedShort)) {
+    throw new ActionRefused(
+      `Refused: current-arm model ${requestedFqn} is not offered by ${HARNESS_AGENT_ID[jobKey]} in applied coding-agent-config.json (an unlisted model silently runs coding_default)`,
+      400,
+      offered.length > 0
+        ? `Select one of the models offered by ${HARNESS_AGENT_ID[jobKey]} (${offered.join(', ')}), or omit model to use the job default.`
+        : `Add ${requestedFqn} to ${HARNESS_AGENT_ID[jobKey]} in coding-agent-config.json first, or omit model to use the job default.`
+    );
+  }
 }
 
 async function resolveModelDestinationSp(
@@ -1256,6 +1380,16 @@ export function createActionBroker(deps: ActionBrokerDeps) {
     const guardrails = parseGuardrailsOrThrow(actionsEnv(), env.target);
     const clickedBy = await resolveCurrentUserObo(oboRunSql);
     await verifyApproverObo(oboRunSql, env.workspaceId, env.target);
+
+    if (params.model) {
+      await verifyCurrentArmModelOfferedObo({
+        env,
+        oboRunSql,
+        spApiCall,
+        jobKey: params.job_key,
+        modelFqn: params.model,
+      });
+    }
 
     const { estimatedCostUsd, costBasisNote, unshippedSuite } = await estimateEvalCostServerSide({
       env,

@@ -17,7 +17,14 @@ import { useAssistantAvailability } from '@/lib/assistant-availability';
 import { useJson } from '@/lib/kit';
 import { ago, utc } from '@/lib/format';
 import type { ChangeDetail, ChangeFileOp, ChangeSetFilesResponse, RunResult, StageCard } from '@/lib/types';
-import { STATUS, isTransientHttpStatus, runIssues, short, shouldKeepRunVisible } from '@/lib/changes';
+import {
+  STATUS,
+  extractEvalRunIdFromNote,
+  isTransientHttpStatus,
+  runIssues,
+  short,
+  shouldKeepRunVisible,
+} from '@/lib/changes';
 import { changeSetNextStep, changeSetSteps } from '@/lib/steps';
 import { cn } from '@/lib/utils';
 import { summarizePlanCard } from '../../../shared/plain-card';
@@ -271,8 +278,22 @@ export function ChangeSetPage() {
   const [run, setRun] = useState<number | null>(null);
   const [runEndedWithIssue, setRunEndedWithIssue] = useState(false);
   const [verdictId, setVerdictId] = useState('');
+  const [verdictTouched, setVerdictTouched] = useState(false);
   const [linked, setLinked] = useState<LinkedVerdict | null>(null);
   const reload = useCallback(() => setN((x) => x + 1), []);
+
+  const suggestedVerdictId = useMemo(() => extractEvalRunIdFromNote(data?.change?.note), [data?.change?.note]);
+
+  useEffect(() => {
+    setVerdictId('');
+    setVerdictTouched(false);
+  }, [id]);
+
+  useEffect(() => {
+    if (!verdictTouched && suggestedVerdictId && !verdictId) {
+      setVerdictId(suggestedVerdictId);
+    }
+  }, [verdictTouched, suggestedVerdictId, verdictId]);
 
   const planSummary = useMemo(
     () =>
@@ -871,10 +892,19 @@ export function ChangeSetPage() {
                   type="text"
                   className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm font-mono"
                   value={verdictId}
-                  onChange={(e) => setVerdictId(e.target.value)}
+                  onChange={(e) => {
+                    setVerdictTouched(true);
+                    setVerdictId(e.target.value);
+                  }}
                   placeholder="job-123456"
                   disabled={busy}
                 />
+                {suggestedVerdictId && verdictId.trim() === suggestedVerdictId && (
+                  <span className="block text-[11px] text-primary">
+                    Pre-filled from this change set&apos;s note (<code>{suggestedVerdictId}</code>). Clear it to approve
+                    without linking an eval run.
+                  </span>
+                )}
                 <span className="block text-[11px] text-muted-foreground">
                   The gate run&apos;s run_id, as the Evals page shows it. It&apos;s checked to exist and saved with your
                   approval; leave it empty to approve without one.
