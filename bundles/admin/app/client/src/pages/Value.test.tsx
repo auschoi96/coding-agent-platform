@@ -2145,4 +2145,51 @@ describe('ValuePage', () => {
     expect(html).not.toMatch(/<details open=""[^>]*data-testid="unevaluated-changes-collapse"/);
     expect(html).toContain('2 changes not yet evaluated');
   });
+
+  it('F2: unevaluatedNoLive is the exact complement of evaluatedOrLive so a NaN or negative-count row can never fall out of both lists', () => {
+    queryState.set('value_table_presence', ok([{ table_name: 'ci_runs_change_id' }]));
+    queryState.set(
+      'value_change_effects',
+      ok([
+        {
+          recorded_at: '2026-12-03T10:00:00Z',
+          workflow: 'cap-deploy',
+          target: 'prod',
+          change_id: 'chg-nan-odd',
+          commit_sha: '3333333',
+          plan_add: 0,
+          plan_change: 1,
+          plan_delete: 0,
+          note: null,
+          verdict_id: null,
+          gate_run_id: null,
+          verdict: null,
+          card_verdict: null,
+          card_better: null,
+          card_costs_more: null,
+          suite_role: null,
+          pass_at_1: null,
+          baseline_pass_at_1: null,
+          delta: null,
+          est_list_cost_per_success: null,
+          valid_trials: null,
+          tasks: null,
+          pre_sessions: Number.NaN,
+          pre_active_devs: -1,
+          post_sessions: Number.NaN,
+          post_active_devs: 0,
+        },
+      ])
+    );
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+
+    expect(html).toContain('data-testid="unevaluated-changes-collapse"');
+    expect(html).toContain('1 change not yet evaluated');
+    expect(html).toContain('chg-nan-odd');
+  });
 });

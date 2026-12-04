@@ -862,17 +862,7 @@ export function ValuePage() {
                   (r.pre_active_devs ?? 0) > 0 ||
                   (r.post_active_devs ?? 0) > 0
               );
-              const unevaluatedNoLive = rows.filter(
-                (r) =>
-                  !r.isCausallyLinked &&
-                  !r.isNonValueLinked &&
-                  r.preJudged === 0 &&
-                  r.postJudged === 0 &&
-                  (r.pre_sessions ?? 0) === 0 &&
-                  (r.post_sessions ?? 0) === 0 &&
-                  (r.pre_active_devs ?? 0) === 0 &&
-                  (r.post_active_devs ?? 0) === 0
-              );
+              const unevaluatedNoLive = rows.filter((r) => !evaluatedOrLive.includes(r));
               return (
                 <div>
                   {evaluatedOrLive.length > 0 && renderChangeEffectTable(evaluatedOrLive)}
