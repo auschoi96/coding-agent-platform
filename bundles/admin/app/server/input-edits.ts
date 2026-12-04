@@ -3246,7 +3246,7 @@ function validateResultingCodingAgentConfig(
       const smartRoutingObj = isPlainObject(agentCfg.smart_routing) ? agentCfg.smart_routing : null;
       const hasSmartRouting = Boolean(smartRoutingObj && smartRoutingObj.enabled === true);
       const tracingObj = isPlainObject(agentCfg.tracing) ? agentCfg.tracing : null;
-      const hasTracing = Boolean(tracingObj && Object.keys(tracingObj).length > 0);
+      const hasTracing = Boolean(tracingObj && tracingObj.enabled === true);
       validateAgentNativeConfig({
         agent,
         value: agentCfg.agent_native_config,

@@ -1440,6 +1440,34 @@ export function PartsPage() {
                       <span className="text-muted-foreground">({parts.harnesses.tracing.traceViewDays}d window)</span>
                     )}
                 </div>
+                <div data-testid="mlflow-plugin-tier-status">
+                  <span className="text-muted-foreground">MLflow plugin tier:</span>{' '}
+                  <Badge
+                    variant={
+                      parts?.harnesses.tracing.mlflowPluginTierEnabled ||
+                      (parts?.harnesses.tracing.traceWritersCount ?? 0) > 0
+                        ? 'secondary'
+                        : 'outline'
+                    }
+                  >
+                    {parts?.harnesses.tracing.mlflowPluginTierEnabled ||
+                    (parts?.harnesses.tracing.traceWritersCount ?? 0) > 0
+                      ? 'On'
+                      : 'Off (separate-storage only)'}
+                  </Badge>
+                </div>
+                {publishedAgents.some((a) => a.tracingEnabled === true) &&
+                  (parts?.harnesses.tracing.mlflowPluginTierEnabled ||
+                    (parts?.harnesses.tracing.traceWritersCount ?? 0) > 0) && (
+                    <div
+                      className="rounded-md border border-warning/40 bg-warning/10 px-2.5 py-1.5 text-xs text-foreground"
+                      role="alert"
+                      data-testid="tracing-double-storage-warning"
+                    >
+                      Unity Gateway tracing and the MLflow plugin tier are both on — sessions are stored twice. Turn off
+                      the MLflow plugin tier unless traces need a separate table.
+                    </div>
+                  )}
                 <div>
                   <span className="text-muted-foreground">Evaluation suite:</span>{' '}
                   <code className="font-mono">{defaultSuite}</code> ·{' '}

@@ -340,7 +340,7 @@ describe('QuickEditDraftDialog', () => {
     expect(addHtml).toContain(MCP_ADD_MDM_CAVEAT);
     expect(addHtml).toContain('[mcp_servers.system-ai-genie_one_mcp.identity]');
 
-    const settingsHtml = renderToStaticMarkup(
+    const tracingHtml = renderToStaticMarkup(
       <MemoryRouter>
         <QuickEditDraftDialog
           open
@@ -349,8 +349,22 @@ describe('QuickEditDraftDialog', () => {
         />
       </MemoryRouter>
     ).replace(/&#x27;|&#39;/g, "'");
-    expect(settingsHtml).toContain(HARNESS_SETTING_UNTESTED_WARNING);
-    expect(settingsHtml).toContain(HARNESS_TRACING_METASTORE_WARNING);
+    expect(tracingHtml).toContain('quick-tracing-control');
+    expect(tracingHtml).toContain('Stores prompts, tool inputs/outputs, and replies');
+    expect(tracingHtml).toContain(HARNESS_TRACING_METASTORE_WARNING);
+    expect(tracingHtml).not.toContain('Experimental / Untested Setting');
+    expect(tracingHtml).not.toContain('X-Custom-Header');
+
+    const headersHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <QuickEditDraftDialog
+          open
+          onOpenChange={vi.fn()}
+          initial={{ kind: 'set_harness_settings', agent: 'CODING_AGENT_CLAUDE_CODE', settingKey: 'http_headers' }}
+        />
+      </MemoryRouter>
+    ).replace(/&#x27;|&#39;/g, "'");
+    expect(headersHtml).toContain(HARNESS_SETTING_UNTESTED_WARNING);
   });
 });
 

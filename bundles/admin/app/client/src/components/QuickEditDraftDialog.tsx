@@ -220,6 +220,7 @@ export function QuickEditDraftDialog({
   const [settingKey, setSettingKey] = useState(initial?.settingKey ?? 'http_headers');
   const [settingClear, setSettingClear] = useState(false);
   const [settingValueText, setSettingValueText] = useState('{}');
+  const [tracingEnabled, setTracingEnabled] = useState(true);
   const [mcpFqn, setMcpFqn] = useState(initial?.mcpFqn ?? '');
   const [mcpServicesMenu, setMcpServicesMenu] = useState<McpServiceOption[]>(initialMcpServices);
   const [mcpServicesWarning, setMcpServicesWarning] = useState<string | null>(initialMcpServicesWarning);
@@ -292,6 +293,7 @@ export function QuickEditDraftDialog({
     setSettingKey(initial.settingKey ?? 'http_headers');
     setSettingClear(false);
     setSettingValueText('{}');
+    setTracingEnabled(true);
     setMcpFqn(initial.mcpFqn ?? '');
     setMcpServicesMenu([]);
     setMcpServicesWarning(null);
@@ -411,7 +413,10 @@ export function QuickEditDraftDialog({
         defaultAgent,
         settingKey,
         settingClear,
-        settingValueText,
+        settingValueText:
+          kind === 'set_harness_settings' && settingKey === 'tracing' && !settingClear
+            ? JSON.stringify({ enabled: tracingEnabled })
+            : settingValueText,
         mcpFqn,
         systemAiModel,
         acknowledgedRisks: formRiskAck,
@@ -945,14 +950,26 @@ export function QuickEditDraftDialog({
 
             {kind === 'set_harness_settings' && (
               <div className="space-y-3">
-                <Alert className="border-warning/50 bg-warning/10 py-2">
-                  <AlertTriangle className="size-4 text-warning-foreground" />
-                  <AlertTitle className="text-xs font-semibold">Experimental / Untested Setting</AlertTitle>
-                  <AlertDescription className="text-[11px] space-y-1">
-                    <p>{HARNESS_SETTING_UNTESTED_WARNING}</p>
-                    {settingKey === 'tracing' && <p>{HARNESS_TRACING_METASTORE_WARNING}</p>}
-                  </AlertDescription>
-                </Alert>
+                {settingKey === 'tracing' ? (
+                  <Alert className="border-border bg-muted/40 py-2">
+                    <AlertTitle className="text-xs font-semibold">Tracing</AlertTitle>
+                    <AlertDescription className="text-[11px] space-y-1">
+                      <p>
+                        Stores prompts, tool inputs/outputs, and replies in the workspace unified trace table for
+                        ug-launched sessions.
+                      </p>
+                      <p>{HARNESS_TRACING_METASTORE_WARNING}</p>
+                    </AlertDescription>
+                  </Alert>
+                ) : (
+                  <Alert className="border-warning/50 bg-warning/10 py-2">
+                    <AlertTriangle className="size-4 text-warning-foreground" />
+                    <AlertTitle className="text-xs font-semibold">Experimental / Untested Setting</AlertTitle>
+                    <AlertDescription className="text-[11px] space-y-1">
+                      <p>{HARNESS_SETTING_UNTESTED_WARNING}</p>
+                    </AlertDescription>
+                  </Alert>
+                )}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div className="space-y-1.5">
                     <Label htmlFor="quick-setting-agent">Harness</Label>
@@ -991,25 +1008,42 @@ export function QuickEditDraftDialog({
                   <Checkbox checked={settingClear} onCheckedChange={(c) => setSettingClear(Boolean(c))} />
                   <span>Clear this setting from the harness config</span>
                 </label>
-                {!settingClear && (
-                  <div className="space-y-1.5">
-                    <Label htmlFor="quick-setting-value">JSON object value</Label>
-                    <Textarea
-                      id="quick-setting-value"
-                      value={settingValueText}
-                      onChange={(e) => setSettingValueText(e.target.value)}
-                      rows={4}
-                      className="font-mono text-xs"
-                      placeholder={
-                        settingKey === 'agent_native_config'
-                          ? agent === 'CODING_AGENT_CODEX'
-                            ? '{"codex": {"config": {"features": {"fast_mode": true}}}}'
-                            : '{"claude_code": {"managed_settings": {"cleanupPeriodDays": 14}}}'
-                          : '{"X-Custom-Header": "value"}'
-                      }
-                    />
-                  </div>
-                )}
+                {!settingClear &&
+                  (settingKey === 'tracing' ? (
+                    <div className="space-y-1.5" data-testid="quick-tracing-control">
+                      <Label htmlFor="quick-tracing-enabled">Tracing</Label>
+                      <Select
+                        value={tracingEnabled ? 'true' : 'false'}
+                        onValueChange={(v) => setTracingEnabled(v === 'true')}
+                      >
+                        <SelectTrigger id="quick-tracing-enabled">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="true">On</SelectItem>
+                          <SelectItem value="false">Off</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5">
+                      <Label htmlFor="quick-setting-value">JSON object value</Label>
+                      <Textarea
+                        id="quick-setting-value"
+                        value={settingValueText}
+                        onChange={(e) => setSettingValueText(e.target.value)}
+                        rows={4}
+                        className="font-mono text-xs"
+                        placeholder={
+                          settingKey === 'agent_native_config'
+                            ? agent === 'CODING_AGENT_CODEX'
+                              ? '{"codex": {"config": {"features": {"fast_mode": true}}}}'
+                              : '{"claude_code": {"managed_settings": {"cleanupPeriodDays": 14}}}'
+                            : '{"X-Custom-Header": "value"}'
+                        }
+                      />
+                    </div>
+                  ))}
               </div>
             )}
 

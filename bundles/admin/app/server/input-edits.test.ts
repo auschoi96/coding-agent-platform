@@ -2557,4 +2557,45 @@ describe('Ext 1 v3: pilot_model_service_users bidirectional check & listed-and-g
       ).toThrow(/"account users" is every user in the account/);
     }
   });
+
+  it('TR1: treats tracing as active only when config.tracing.enabled === true (never for { enabled: false })', () => {
+    const mkSnap = (tracing: Record<string, unknown>) => ({
+      kitDoc: { catalog: 'cap_cat', terraform: { extra_model_services: [] } },
+      codingAgentConfigDoc: {
+        default_agent: 'CODING_AGENT_CLAUDE_CODE',
+        enabled_agents: [
+          {
+            agent: 'CODING_AGENT_CLAUDE_CODE',
+            config: {
+              models: { model_services: ['cap_cat.cap_gateway.coding_default'] },
+              default_models: { default_model: 'cap_cat.cap_gateway.coding_default' },
+              tracing,
+            },
+          },
+        ],
+      },
+      codingAgentConfigRaw: '{}',
+    });
+
+    const otelNativeOp = [
+      {
+        op: 'set_harness_setting' as const,
+        agent: 'CODING_AGENT_CLAUDE_CODE',
+        key: 'agent_native_config' as const,
+        value: {
+          claude_code: {
+            managed_settings: {
+              env: { OTEL_TRACES_EXPORTER: 'otlp' },
+            },
+          },
+        },
+      },
+    ];
+
+    // With tracing.enabled === false, tracing is NOT active, so custom OTEL native config is allowed.
+    expect(() => applyEditCodingAgentConfigAndDiff(mkSnap({ enabled: false }), otelNativeOp)).not.toThrow();
+
+    // With tracing.enabled === true, tracing IS active, so conditionally-reserved OTEL keys are refused.
+    expect(() => applyEditCodingAgentConfigAndDiff(mkSnap({ enabled: true }), otelNativeOp)).toThrow(/tracing/i);
+  });
 });
