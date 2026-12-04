@@ -189,7 +189,8 @@ describe('E13 validateAgentNativeConfig (design-E13.md §1.2, §3(a), §6)', () 
         })
       ).not.toThrow();
 
-      // tracing active (or tracing policy tier active) -> refuses otelHeadersHelper with verbatim UG note
+      // tracing feature active -> refuses otelHeadersHelper with verbatim UG note;
+      // tracing feature off -> allows otelHeadersHelper even when kit MLflow tracing tier is active
       expect(() =>
         runValidate({
           agent: 'CODING_AGENT_CLAUDE_CODE',
@@ -199,6 +200,22 @@ describe('E13 validateAgentNativeConfig (design-E13.md §1.2, §3(a), §6)', () 
       ).toThrow(
         "Claude Code applies this helper to every OTEL signal, so your exporters would get Unity Gateway's headers."
       );
+      expect(() =>
+        runValidate({
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          value: { claude_code: { managed_settings: { otelHeadersHelper: '/bin/helper' } } },
+          activeFeatures: { models: true, tracing: false, smartRouting: false },
+          policyTiers: new Set(['standard', 'tracing']),
+        })
+      ).not.toThrow();
+
+      // Allowed add-only arrays must be JSON arrays when set (matches coding_agent_config.py:323)
+      expect(() =>
+        runValidate({
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          value: { claude_code: { managed_settings: { permissions: { deny: 'Bash(rm *)' } } } },
+        })
+      ).toThrow(/must be a JSON array/);
     });
 
     it('refuses kit-owned scalars/tables (50-, 60-, 65/66-) and refuses/warns 70-cap-strict based on policyTiers', () => {

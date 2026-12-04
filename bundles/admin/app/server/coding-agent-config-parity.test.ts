@@ -63,12 +63,6 @@ describe('Python-to-TS source parity for coding-agent-config & draft_change.py',
 
   it('matches ALLOWED_HARNESS_CONFIG_KEYS 100%', () => {
     const pySet = extractPythonFrozenset(pyCacSource, 'ALLOWED_HARNESS_CONFIG_KEYS');
-    // Pre-rebase E13 bridge: while ops/cap_kit_ops/coding_agent_config.py has not yet landed E13's rename
-    // on this branch, map legacy agent_native_settings -> agent_native_config; once Python lands E13, raw equality applies.
-    if (pySet.has('agent_native_settings') && !pySet.has('agent_native_config')) {
-      pySet.delete('agent_native_settings');
-      pySet.add('agent_native_config');
-    }
     expect(new Set(ALLOWED_HARNESS_CONFIG_KEYS)).toEqual(pySet);
   });
 
@@ -84,10 +78,6 @@ describe('Python-to-TS source parity for coding-agent-config & draft_change.py',
 
   it('matches HARNESS_SETTING_KEYS from draft_change.py 100%', () => {
     const pySet = extractPythonFrozenset(pyDraftSource, 'HARNESS_SETTING_KEYS');
-    if (pySet.has('agent_native_settings') && !pySet.has('agent_native_config')) {
-      pySet.delete('agent_native_settings');
-      pySet.add('agent_native_config');
-    }
     expect(new Set(HARNESS_SETTING_KEYS)).toEqual(pySet);
   });
 
