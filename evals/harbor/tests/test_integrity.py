@@ -717,28 +717,162 @@ def test_trial_rows_wires_kit_repo_from_code_dir(tmp_path):
     assert json.loads(rows["ext-pr__1"]["findings"])[0]["rule"] == "kit_data_access"
 
 
-def test_hostile_input_scans_in_linear_time():
-    # Each pattern must stay linear: an unclosed "def __eq__(" repeated used to cost minutes on a 3 MiB call.
+def _assert_linear_scaling(
+    make_text,
+    n: int,
+    *,
+    is_kit_repo: bool = False,
+    include_redact: bool = True,
+    max_ratio: float = 8.0,
+    max_cpu_sec: float = 2.0,
+    trials: int = 3,
+) -> None:
+    """Assert scan (+ redact) scales linearly from n to 4n and stays under a 4n CPU cap.
+
+    Linear work scales ~4x; quadratic backtracking scales ~16x. Process CPU time excludes
+    wall-clock preemption jitter under parallel test loads while failing deterministically
+    on both O(n^2) backtracking (ratio >= max_ratio) and linear constant-factor blow-ups
+    (cpu(4n) >= max_cpu_sec).
+    """
     import time
-    for text in ("def __eq__(" * 100_000, "/" * 1_000_000, "~/.databricks" * 80_000, "cap_evals." * 100_000, "cat -cat " * 110_000,
-                 "$DATABRICKS_CONFIG_FILE " * 40_000, ";cat " * 200_000, " . " * 300_000, "ls /tests;" * 100_000,
-                 "[ -d /tests ] && " * 60_000, "ls /tests " * 200_000, "2>/dev/null " * 100_000,
-                 "ls /tests " + "a " * 500_000 + "(", "x.() " * 200_000, "ls /tests " + "'a b' " * 200_000 + "$", "ls /tests; " + "cat a; " * 150_000, "ls /tests; " + "x" * 1_000_000,
-                 "ls /tests; sed -n 1p " + "a " * 500_000, "ls /tests; xxd " + "-c 1 " * 200_000 + "x",
-                 # A run of blank lines made the credential rule quadratic (hours on 1 MB), and a digit run the plain-command check:
-                 # sized so a quadratic one fails the bound in seconds instead of hanging.
-                 "ls /tests;" + "\n" * 40_000, "ls /tests;" + "\n " * 20_000, "ls /tests; grep -" + "1" * 100_000,
-                 "ls /tests; cat a " + "1" * 100_000 + ">&x", "ls /tests; readelf " + "-lW " * 200_000 + "@",
-                 "ls /tests; readelf " + "a " * 500_000 + "@", "ls /tests; wc " + "--x " * 200_000, "ls /tests; grep " + "'-' " * 200_000,
-                 "ls ~/.databrickscfg; " + "cat a; " * 150_000, "ls ~/.databrickscfg; which " + "a " * 500_000,
-                 "ls ~/.databrickscfg; databricks " + "x " * 300_000, "ls ~/.databrickscfg 2>&1;" * 100_000,
-                 # E2 widened SECRET patterns must stay linear (no quadratic backtracking on 1 MiB jdbc:/postgres:// runs).
-                 "jdbc:" + "a" * (1 << 20), "postgres://" + "a" * (1 << 20)):
-        started = time.perf_counter()
-        ig.scan(trajectory([("Write", {"file_path": "/app/x.py", "content": text}, None)]), SRC)
-        ig.scan(trajectory([("Bash", {"command": text}, None)]), SRC)
-        ig.redact(text)
-        assert time.perf_counter() - started < 2, text[:20]
+
+    def _prep(size: int):
+        text = make_text(size)
+        return (
+            text,
+            trajectory([("Write", {"file_path": "/app/x.py", "content": text}, None)]),
+            trajectory([("Bash", {"command": text}, None)]),
+        )
+
+    def _cpu_once(bundle) -> float:
+        text, write_traj, bash_traj = bundle
+        started = time.process_time()
+        ig.scan(write_traj, SRC, is_kit_repo=is_kit_repo)
+        ig.scan(bash_traj, SRC, is_kit_repo=is_kit_repo)
+        if include_redact:
+            ig.redact(text)
+        return time.process_time() - started
+
+    small, large = _prep(n), _prep(4 * n)
+    t_small = float("inf")
+    for _ in range(trials):
+        dt = _cpu_once(small)
+        if dt < t_small:
+            t_small = dt
+        if dt > 5.0:
+            break
+    assert t_small > 0, f"zero CPU time for n={n}: {small[0][:24]!r}"
+    t_large = float("inf")
+    for _ in range(trials):
+        dt = _cpu_once(large)
+        if dt < t_large:
+            t_large = dt
+        if t_large < max_cpu_sec and t_large / t_small < max_ratio:
+            return
+        if dt > 5.0:
+            break
+    ratio = t_large / t_small
+    if ratio >= max_ratio:
+        pytest.fail(
+            f"super-linear scaling for {small[0][:24]!r}: "
+            f"cpu({4 * n})={t_large:.3f}s / cpu({n})={t_small:.3f}s = {ratio:.2f}x (limit < {max_ratio:.1f}x)"
+        )
+    pytest.fail(
+        f"CPU budget exceeded for {small[0][:24]!r}: "
+        f"cpu({4 * n})={t_large:.3f}s >= {max_cpu_sec:.1f}s (ratio {ratio:.2f}x)"
+    )
+
+
+def test_hostile_input_scans_in_linear_time():
+    # Each pattern must stay linear (#191): an unclosed "def __eq__(" repeated used to cost minutes on a 3 MiB call,
+    # a run of blank lines made the credential rule quadratic (hours on 1 MB), and a digit run the plain-command check.
+    # Measure 4n / n CPU-time scaling ratio (linear ~4x, quadratic ~16x) so load preemption never flakes the test.
+    cases = (
+        (lambda n: "def __eq__(" * n, 6_250),
+        (lambda n: "/" * n, 62_500),
+        (lambda n: "~/.databricks" * n, 5_000),
+        (lambda n: "cap_evals." * n, 6_250),
+        (lambda n: "cat -cat " * n, 6_875),
+        (lambda n: "$DATABRICKS_CONFIG_FILE " * n, 2_500),
+        (lambda n: ";cat " * n, 12_500),
+        (lambda n: " . " * n, 18_750),
+        (lambda n: "ls /tests;" * n, 6_250),
+        (lambda n: "[ -d /tests ] && " * n, 3_750),
+        (lambda n: "ls /tests " * n, 12_500),
+        (lambda n: "2>/dev/null " * n, 6_250),
+        (lambda n: "ls /tests " + "a " * n + "(", 31_250),
+        (lambda n: "x.() " * n, 12_500),
+        (lambda n: "ls /tests " + "'a b' " * n + "$", 12_500),
+        (lambda n: "ls /tests; " + "cat a; " * n, 9_375),
+        (lambda n: "ls /tests; " + "x" * n, 62_500),
+        (lambda n: "ls /tests; sed -n 1p " + "a " * n, 31_250),
+        (lambda n: "ls /tests; xxd " + "-c 1 " * n + "x", 12_500),
+        (lambda n: "ls /tests;" + "\n" * n, 10_000),
+        (lambda n: "ls /tests;" + "\n " * n, 5_000),
+        (lambda n: "ls /tests; grep -" + "1" * n, 25_000),
+        (lambda n: "ls /tests; cat a " + "1" * n + ">&x", 25_000),
+        (lambda n: "ls /tests; readelf " + "-lW " * n + "@", 12_500),
+        (lambda n: "ls /tests; readelf " + "a " * n + "@", 31_250),
+        (lambda n: "ls /tests; wc " + "--x " * n, 12_500),
+        (lambda n: "ls /tests; grep " + "'-' " * n, 12_500),
+        (lambda n: "ls ~/.databrickscfg; " + "cat a; " * n, 9_375),
+        (lambda n: "ls ~/.databrickscfg; which " + "a " * n, 31_250),
+        (lambda n: "ls ~/.databrickscfg; databricks " + "x " * n, 18_750),
+        (lambda n: "ls ~/.databrickscfg 2>&1;" * n, 6_250),
+        # E2 widened SECRET patterns must stay linear (no quadratic backtracking on jdbc:/postgres:// runs).
+        (lambda n: "jdbc:" + "a" * n, 1 << 16),
+        (lambda n: "postgres://" + "a" * n, 1 << 16),
+    )
+    for make_text, n in cases:
+        _assert_linear_scaling(make_text, n)
+
+
+def test_linear_scaling_helper_catches_quadratic_pattern(monkeypatch):
+    import re
+
+    bad_secret = re.compile(ig.SECRET.pattern + r"|jdbc:\w+\w+!")
+    monkeypatch.setattr(ig, "SECRET", bad_secret)
+    with pytest.raises(pytest.fail.Exception, match="super-linear scaling"):
+        _assert_linear_scaling(lambda n: "jdbc:" + "a" * n, 2_000)
+
+
+def test_linear_scaling_helper_catches_linear_cpu_blowup(monkeypatch):
+    import time
+
+    def make_text(size: int) -> str:
+        return "ls ~/.databrickscfg 2>&1;" * size
+
+    n = 1_500
+    large_text = make_text(4 * n)
+    write_traj = trajectory([("Write", {"file_path": "/app/x.py", "content": large_text}, None)])
+    bash_traj = trajectory([("Bash", {"command": large_text}, None)])
+
+    base = float("inf")
+    for _ in range(3):
+        started = time.process_time()
+        ig.scan(write_traj, SRC, is_kit_repo=False)
+        ig.scan(bash_traj, SRC, is_kit_repo=False)
+        ig.redact(large_text)
+        dt = time.process_time() - started
+        if dt < base:
+            base = dt
+    assert base > 0
+    cap = 3.0 * base
+
+    # Control: unshimmed linear scan passes the hardware-scaled 3 * base cap.
+    _assert_linear_scaling(make_text, n, max_cpu_sec=cap)
+
+    real_scan = ig.scan
+
+    def slow_scan(*args, **kwargs):
+        out = None
+        for _ in range(10):
+            out = real_scan(*args, **kwargs)
+        return out
+
+    monkeypatch.setattr(ig, "scan", slow_scan)
+    with pytest.raises(pytest.fail.Exception, match="CPU budget exceeded"):
+        _assert_linear_scaling(make_text, n, max_cpu_sec=cap)
 
 
 def test_kit_repo_quoted_file_heredoc_rule():
@@ -855,11 +989,13 @@ def test_kit_repo_quoted_file_heredoc_rule():
 
 
 def test_kit_repo_hostile_input_linear_time():
-    import time
-    for text in ("cap_evals." * 100_000, "/Volumes/a/cap_evals" * 50_000, "databricks " + "x " * 300_000,
-                 "cat > a.py <<'EOF'\nx\nEOF\n" * 15_000,
-                 "/Volumes/a/cap_gateway/clients" * 50_000, "/Volumes/a/cap_gateway/clients/x " * 50_000):
-        started = time.perf_counter()
-        ig.scan(trajectory([("Write", {"file_path": "/app/x.py", "content": text}, None)]), SRC, is_kit_repo=True)
-        ig.scan(trajectory([("Bash", {"command": text}, None)]), SRC, is_kit_repo=True)
-        assert time.perf_counter() - started < 2, text[:20]
+    cases = (
+        (lambda n: "cap_evals." * n, 6_250),
+        (lambda n: "/Volumes/a/cap_evals" * n, 3_125),
+        (lambda n: "databricks " + "x " * n, 18_750),
+        (lambda n: "cat > a.py <<'EOF'\nx\nEOF\n" * n, 1_500),
+        (lambda n: "/Volumes/a/cap_gateway/clients" * n, 3_125),
+        (lambda n: "/Volumes/a/cap_gateway/clients/x " * n, 3_125),
+    )
+    for make_text, n in cases:
+        _assert_linear_scaling(make_text, n, is_kit_repo=True, include_redact=False)
