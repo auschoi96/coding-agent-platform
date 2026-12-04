@@ -453,7 +453,7 @@ describe('shared/tour-content — plain-language prose lint (zero internal jargo
 
   it('O-1: pins Value business-value headline copy with honest est. list cost label and zero hours-saved claims', () => {
     const headline = PAGE_PLAIN_COPY.value.headline;
-    expect(headline.label).toBe('Measured business value');
+    expect(headline.label).toBe('Engineering value');
     expect(headline.emptyTitle).toBe('No measured engineering outcome yet.');
     expect(headline.emptyBody).toContain('est. list cost per solved task');
     expect(headline.emptyBody).not.toMatch(/hours saved/i);

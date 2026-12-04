@@ -16,6 +16,7 @@ export interface DailyServiceActivityRow {
   denied: number | null;
   server_errors: number | null;
   list_cost: number | null;
+  unpriced_rows?: number | null;
   currency_code: string | null;
 }
 
@@ -26,6 +27,7 @@ export interface AggregateServiceActivityRow {
   denied: number | null;
   server_errors: number | null;
   list_cost: number | null;
+  unpriced_rows?: number | null;
   currency_code: string | null;
 }
 
@@ -36,6 +38,9 @@ const ORDERED_RAMP_VARS = [
   'var(--chart-ordered-4)',
   'var(--chart-ordered-5)',
 ] as const;
+
+const UNPRICED_HATCH_BG =
+  'repeating-linear-gradient(-45deg, var(--color-muted) 0px, var(--color-muted) 4px, var(--color-border) 4px, var(--color-border) 8px)';
 
 const METRIC_META: Record<
   SpendChartMetric,
@@ -48,17 +53,17 @@ const METRIC_META: Record<
   spend: {
     title: 'Spend',
     tabLabel: 'Spend',
-    subtitle: 'last 7 days, list price',
+    subtitle: 'last 7 completed UTC days, list price',
   },
   requests: {
     title: 'Requests',
     tabLabel: 'Requests',
-    subtitle: 'last 7 days',
+    subtitle: 'last 7 completed UTC days',
   },
   errors: {
     title: 'Errors',
     tabLabel: 'Errors',
-    subtitle: 'last 7 days (429, 403, 5xx)',
+    subtitle: 'last 7 completed UTC days (429, 403, 5xx)',
   },
 };
 
@@ -93,6 +98,16 @@ function rowMetricValue(
   return err;
 }
 
+function rowHasUnpricedSpend(row: {
+  requests: number | null;
+  list_cost: number | null;
+  unpriced_rows?: number | null;
+}): boolean {
+  if ((row.unpriced_rows ?? 0) > 0) return true;
+  if (row.list_cost === null && (row.requests ?? 0) > 0) return true;
+  return false;
+}
+
 function formatMetricTotal(value: number | null, metric: SpendChartMetric, currency: string | null): string {
   if (value === null) return 'Unknown';
   if (metric === 'spend') return money(value, currency);
@@ -102,8 +117,9 @@ function formatMetricTotal(value: number | null, metric: SpendChartMetric, curre
 /**
  * Kit §9.1 Spend / Requests / Errors daily stacked bar chart card for Home.
  * - Uses kit ordered ramp (`--chart-ordered-1..5`), top 4 services + "N others" (no Lava in charts).
+ * - Windows daily rows to the same 7 completed UTC days before computing bars, legend totals, and headline total.
+ * - Displays kit Partial marker + hatched Unknown segments when any model traffic is unpriced (never $0 or height 0).
  * - Displays change markers under days that had applied changes.
- * - Never renders `$0` when cost data is unpriced (shows "Unknown").
  * - Gracefully falls back to a 7-day proportional breakdown when only aggregate `service_usage_7d` rows exist.
  */
 export function HomeSpendCard({
@@ -112,6 +128,7 @@ export function HomeSpendCard({
   changeDates,
   loading,
   error,
+  suppressErrorBanner = false,
   className,
 }: {
   dailyRows: ReadonlyArray<DailyServiceActivityRow> | null;
@@ -120,6 +137,8 @@ export function HomeSpendCard({
   changeDates: ReadonlyArray<string>;
   loading: boolean;
   error: string | null;
+  /** Suppress the inline Maroon banner when Home renders one consolidated error banner (4c S2). */
+  suppressErrorBanner?: boolean;
   className?: string;
 }) {
   const [metric, setMetric] = useState<SpendChartMetric>('spend');
@@ -136,17 +155,32 @@ export function HomeSpendCard({
 
   const model = useMemo(() => {
     const hasDaily = (dailyRows?.length ?? 0) > 0;
-    const sourceRows = hasDaily ? (dailyRows ?? []) : (aggregateRows ?? []);
+    // M17 S1: keep bars, legend totals, and card headline total strictly on the exact same 7-day window.
+    let windowedDaily: ReadonlyArray<DailyServiceActivityRow> = [];
+    if (hasDaily) {
+      const uniqueDates = Array.from(new Set((dailyRows ?? []).map((r) => r.event_date.slice(0, 10))))
+        .sort((a, b) => a.localeCompare(b))
+        .slice(-7);
+      const allowedDates = new Set(uniqueDates);
+      windowedDaily = (dailyRows ?? []).filter((r) => allowedDates.has(r.event_date.slice(0, 10)));
+    }
+    const sourceRows: ReadonlyArray<AggregateServiceActivityRow> = hasDaily ? windowedDaily : (aggregateRows ?? []);
     const currency = sourceRows.find((r) => r.currency_code)?.currency_code ?? 'USD';
 
     // Aggregate totals per service for top-4 + others ranking.
-    const perService = new Map<string, { value: number; hasPriced: boolean }>();
+    const perService = new Map<string, { value: number; hasPriced: boolean; hasUnpriced: boolean }>();
     let anyPricedSpend = false;
+    let anyUnpricedSpend = false;
     let totalValue = 0;
 
     for (const r of sourceRows) {
       const v = rowMetricValue(r, metric);
-      const cur = perService.get(r.service_name) ?? { value: 0, hasPriced: false };
+      const unpriced = rowHasUnpricedSpend(r);
+      const cur = perService.get(r.service_name) ?? { value: 0, hasPriced: false, hasUnpriced: false };
+      if (unpriced) {
+        cur.hasUnpriced = true;
+        anyUnpricedSpend = true;
+      }
       if (v !== null) {
         cur.value += v;
         cur.hasPriced = true;
@@ -161,6 +195,7 @@ export function HomeSpendCard({
         service,
         label: escapeInvisibleChars(shortModel(service)),
         value: metric === 'spend' && !info.hasPriced ? null : info.value,
+        hasUnpriced: metric === 'spend' && info.hasUnpriced,
         sortVal: info.value,
       }))
       .sort((a, b) => b.sortVal - a.sortVal || a.service.localeCompare(b.service));
@@ -173,17 +208,20 @@ export function HomeSpendCard({
           ? null
           : otherServices.reduce((acc, s) => acc + (s.value ?? 0), 0)
         : 0;
+    const otherHasUnpriced = metric === 'spend' && otherServices.some((s) => s.hasUnpriced);
 
     const topSet = new Set(topServices.map((s) => s.service));
     const legendEntries: Array<{
       key: string;
       label: string;
       value: number | null;
+      hasUnpriced: boolean;
       colorVar: string;
     }> = topServices.map((s, idx) => ({
       key: s.service,
       label: s.label,
       value: s.value,
+      hasUnpriced: s.hasUnpriced,
       colorVar: ORDERED_RAMP_VARS[idx] ?? ORDERED_RAMP_VARS[4],
     }));
 
@@ -192,30 +230,35 @@ export function HomeSpendCard({
         key: '__others__',
         label: `${otherServices.length} ${otherServices.length === 1 ? 'other' : 'others'}`,
         value: otherValue,
+        hasUnpriced: otherHasUnpriced,
         colorVar: ORDERED_RAMP_VARS[4],
       });
     }
 
-    // Build daily stacks (up to last 7 UTC dates) when dailyRows are present.
-    const dayMap = new Map<string, Map<string, number>>();
+    // Build daily stacks over the exact 7-day window when dailyRows are present.
+    const dayMap = new Map<string, { buckets: Map<string, number>; unpricedLabels: Set<string> }>();
     if (hasDaily) {
-      for (const r of dailyRows ?? []) {
+      for (const r of windowedDaily) {
         const dayKey = r.event_date.slice(0, 10);
         const bucketKey = topSet.has(r.service_name) ? r.service_name : '__others__';
-        const val = rowMetricValue(r, metric) ?? 0;
-        let buckets = dayMap.get(dayKey);
-        if (!buckets) {
-          buckets = new Map<string, number>();
-          dayMap.set(dayKey, buckets);
+        const val = rowMetricValue(r, metric);
+        let entry = dayMap.get(dayKey);
+        if (!entry) {
+          entry = { buckets: new Map<string, number>(), unpricedLabels: new Set<string>() };
+          dayMap.set(dayKey, entry);
         }
-        buckets.set(bucketKey, (buckets.get(bucketKey) ?? 0) + val);
+        if (val !== null) {
+          entry.buckets.set(bucketKey, (entry.buckets.get(bucketKey) ?? 0) + val);
+        }
+        if (metric === 'spend' && rowHasUnpricedSpend(r)) {
+          entry.unpricedLabels.add(escapeInvisibleChars(shortModel(r.service_name)));
+        }
       }
     }
 
     const days = Array.from(dayMap.entries())
       .sort(([a], [b]) => a.localeCompare(b))
-      .slice(-7)
-      .map(([date, buckets]) => {
+      .map(([date, { buckets, unpricedLabels }]) => {
         const segments = legendEntries.map((entry) => ({
           key: entry.key,
           label: entry.label,
@@ -228,6 +271,7 @@ export function HomeSpendCard({
           label: formatShortUtcDate(date),
           segments,
           total,
+          unpricedServices: Array.from(unpricedLabels),
           changeCount: changeCountsByDay.get(date) ?? 0,
         };
       });
@@ -235,12 +279,14 @@ export function HomeSpendCard({
     const maxDayTotal = days.reduce((max, d) => Math.max(max, d.total), 0);
     const hasAnyChangesOnChart = days.some((d) => d.changeCount > 0);
     const displayTotal = sourceRows.length === 0 ? null : metric === 'spend' && !anyPricedSpend ? null : totalValue;
+    const hasPartialPricing = metric === 'spend' && anyUnpricedSpend;
 
     return {
       hasDaily,
       hasAnyData: sourceRows.length > 0,
       currency,
       displayTotal,
+      hasPartialPricing,
       legendEntries,
       days,
       maxDayTotal,
@@ -261,24 +307,37 @@ export function HomeSpendCard({
           <div className="flex items-center gap-1.5">
             <h3 className="text-[15px] font-semibold leading-snug text-foreground">{meta.title}</h3>
             <SourceInfoPopover
-              source="cap_obs.gateway_daily, cap_obs.gateway_cost_daily, cap_obs.ci_runs (last 7 days)"
+              source="cap_obs.gateway_daily, cap_obs.gateway_cost_daily, cap_obs.ci_runs (last 7 completed UTC days)"
               compact
             />
           </div>
           {loading ? (
             <Skeleton className="h-8 w-32" aria-label={`Loading ${meta.title}`} />
+          ) : error ? (
+            <div className="text-[28px] font-semibold tracking-tight leading-tight text-muted-foreground">Unknown</div>
           ) : (
-            <div className="flex flex-wrap items-baseline gap-2">
-              <span
-                data-testid="home-spend-total"
-                className={cn(
-                  'text-[28px] font-semibold tracking-tight leading-tight tabular-nums',
-                  model.displayTotal === null ? 'text-muted-foreground' : 'text-foreground'
-                )}
-              >
-                {formatMetricTotal(model.displayTotal, metric, model.currency)}
-              </span>
-              <span className="text-xs text-muted-foreground">{meta.subtitle}</span>
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-baseline gap-2">
+                <span
+                  data-testid="home-spend-total"
+                  className={cn(
+                    'text-[28px] font-semibold tracking-tight leading-tight tabular-nums',
+                    model.displayTotal === null ? 'text-muted-foreground' : 'text-foreground'
+                  )}
+                >
+                  {formatMetricTotal(model.displayTotal, metric, model.currency)}
+                </span>
+                <span className="text-xs text-muted-foreground">{meta.subtitle}</span>
+              </div>
+              {model.hasPartialPricing && (
+                <div
+                  data-testid="home-spend-partial"
+                  className="inline-flex items-center gap-1.5 text-xs text-muted-foreground"
+                >
+                  <span className="size-2 shrink-0 rounded-full bg-warning" aria-hidden="true" />
+                  <span>Partial: some models unpriced</span>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -312,7 +371,13 @@ export function HomeSpendCard({
       </div>
 
       {error ? (
-        <KitBanner variant="risk" title={`Gateway activity failed to load: ${error}`} />
+        suppressErrorBanner ? (
+          <p className="text-sm text-muted-foreground py-4" data-testid="home-spend-unavailable">
+            Gateway activity is unavailable. Retry above to reload.
+          </p>
+        ) : (
+          <KitBanner variant="risk" title={`Gateway activity failed to load: ${error}`} />
+        )
       ) : loading ? (
         <div className="grid grid-cols-7 items-end gap-3 h-44 pt-4" role="status" aria-label="Loading daily activity">
           {[55, 72, 48, 86, 94, 80, 62].map((pctHeight) => (
@@ -324,14 +389,14 @@ export function HomeSpendCard({
         </div>
       ) : !model.hasAnyData ? (
         <p className="text-sm text-muted-foreground py-6" data-testid="home-spend-empty">
-          No model service activity in the last 7 days.{' '}
+          No model service activity in the last 7 completed UTC days.{' '}
           <Link to="/usage" className="font-medium text-link underline-offset-4 hover:underline">
             Open usage
           </Link>
         </p>
       ) : model.displayTotal === null ? (
         <p className="text-sm text-muted-foreground py-6" data-testid="home-spend-unpriced">
-          No priced cost rows in the last 7 days. Switch to Requests or Errors to inspect traffic volume.
+          No priced cost rows in the last 7 completed UTC days. Switch to Requests or Errors to inspect traffic volume.
         </p>
       ) : model.hasDaily && model.days.length > 0 ? (
         <div className="space-y-4">
@@ -339,14 +404,35 @@ export function HomeSpendCard({
             {model.days.map((day) => {
               const barHeightPct =
                 model.maxDayTotal > 0 ? Math.max(4, Math.round((day.total / model.maxDayTotal) * 100)) : 0;
+              const hasUnpriced = day.unpricedServices.length > 0;
+              const unpricedNames = day.unpricedServices.join(', ');
+              const dayTooltip =
+                day.total > 0
+                  ? hasUnpriced
+                    ? `${day.label}: ${formatMetricTotal(day.total, metric, model.currency)} + Unknown (${unpricedNames} unpriced)`
+                    : `${day.label}: ${formatMetricTotal(day.total, metric, model.currency)}`
+                  : hasUnpriced
+                    ? `${day.label}: Unknown (${unpricedNames} unpriced)`
+                    : `${day.label}: ${formatMetricTotal(0, metric, model.currency)}`;
+
               return (
                 <div key={day.date} className="flex flex-col items-center gap-2 min-w-0">
-                  <div className="flex h-40 w-full items-end justify-center">
+                  <div className="flex h-40 w-full flex-col items-center justify-end gap-1">
+                    {hasUnpriced && (
+                      <div
+                        data-testid={`home-spend-unpriced-segment-${day.date}`}
+                        className="w-full max-w-12 rounded-sm border border-dashed border-muted-foreground/60 px-1 text-center text-xs font-medium leading-4 text-muted-foreground truncate"
+                        style={{ backgroundImage: UNPRICED_HATCH_BG }}
+                        title={`${day.label}: Unknown (${unpricedNames} unpriced)`}
+                      >
+                        ?
+                      </div>
+                    )}
                     {day.total > 0 ? (
                       <div
                         className="flex w-full max-w-12 flex-col-reverse overflow-hidden rounded-t-sm"
                         style={{ height: `${barHeightPct}%` }}
-                        title={`${day.label}: ${formatMetricTotal(day.total, metric, model.currency)}`}
+                        title={dayTooltip}
                       >
                         {day.segments
                           .filter((seg) => seg.value > 0)
@@ -365,9 +451,9 @@ export function HomeSpendCard({
                             );
                           })}
                       </div>
-                    ) : (
+                    ) : !hasUnpriced ? (
                       <div className="h-0.5 w-full max-w-12 rounded-full bg-border" aria-hidden="true" />
-                    )}
+                    ) : null}
                   </div>
                   <span className="text-xs text-muted-foreground whitespace-nowrap">{day.label}</span>
                   <div className="h-6 flex items-center justify-center">
@@ -404,10 +490,22 @@ export function HomeSpendCard({
                       width: `${Math.max(2, share)}%`,
                       backgroundColor: entry.colorVar,
                     }}
-                    title={`${entry.label}: ${formatMetricTotal(entry.value, metric, model.currency)}`}
+                    title={
+                      entry.hasUnpriced
+                        ? `${entry.label}: ${formatMetricTotal(entry.value, metric, model.currency)} (partly unpriced)`
+                        : `${entry.label}: ${formatMetricTotal(entry.value, metric, model.currency)}`
+                    }
                   />
                 );
               })}
+            {model.hasPartialPricing && (
+              <div
+                data-testid="home-spend-unpriced-aggregate"
+                className="h-full min-w-6 border-l border-dashed border-muted-foreground/60"
+                style={{ backgroundImage: UNPRICED_HATCH_BG }}
+                title="Unknown (some models unpriced)"
+              />
+            )}
           </div>
           <p className="text-xs text-muted-foreground">7-day totals by model service (daily breakdown unavailable).</p>
         </div>
@@ -419,13 +517,30 @@ export function HomeSpendCard({
             <span key={entry.key} className="inline-flex items-center gap-1.5">
               <span
                 className="size-2.5 shrink-0 rounded-[2px]"
-                style={{ backgroundColor: entry.colorVar }}
+                style={
+                  entry.value === null
+                    ? { backgroundImage: UNPRICED_HATCH_BG, border: '1px dashed var(--color-muted-foreground)' }
+                    : { backgroundColor: entry.colorVar }
+                }
                 aria-hidden="true"
               />
               <span className="font-mono text-foreground">{entry.label}</span>
-              <span className="tabular-nums">{formatMetricTotal(entry.value, metric, model.currency)}</span>
+              <span className="tabular-nums">
+                {formatMetricTotal(entry.value, metric, model.currency)}
+                {entry.value !== null && entry.hasUnpriced ? ' (partial)' : ''}
+              </span>
             </span>
           ))}
+          {model.hasPartialPricing && (
+            <span className="inline-flex items-center gap-1.5">
+              <span
+                className="size-2.5 shrink-0 rounded-[2px] border border-dashed border-muted-foreground/60"
+                style={{ backgroundImage: UNPRICED_HATCH_BG }}
+                aria-hidden="true"
+              />
+              <span>Unpriced (Unknown)</span>
+            </span>
+          )}
           {model.hasAnyChangesOnChart && (
             <span className="inline-flex items-center gap-1.5">
               <span className="size-1.5 rotate-45 bg-foreground" aria-hidden="true" />

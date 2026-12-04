@@ -128,7 +128,7 @@ describe('HomeSpendCard', () => {
     );
 
     expect(html).toContain('$365.75');
-    expect(html).toContain('last 7 days, list price');
+    expect(html).toContain('last 7 completed UTC days, list price');
     expect(html).toContain('data-testid="home-spend-daily-bars"');
     expect(html).toContain('var(--chart-ordered-1)');
     expect(html).toContain('svc_a');
@@ -237,5 +237,72 @@ describe('HomeSpendCard', () => {
       </MemoryRouter>
     );
     expect(errorHtml).toContain('Query failed');
+  });
+
+  it('M17 S1: windows bars, legend totals, and headline total to the exact same 7 days when >7 dates are supplied', () => {
+    const eightDays: DailyServiceActivityRow[] = Array.from({ length: 8 }, (_, idx) => ({
+      event_date: `2026-11-${String(23 + idx).padStart(2, '0')}`,
+      service_name: 'cat.cap_gateway.svc_a',
+      requests: 100,
+      throttled: 0,
+      denied: 0,
+      server_errors: 0,
+      list_cost: idx === 0 ? 500 : 10, // day 0 ($500) falls outside the 7-day window; last 7 days = $70
+      unpriced_rows: 0,
+      currency_code: 'USD',
+    }));
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <HomeSpendCard dailyRows={eightDays} aggregateRows={null} changeDates={[]} loading={false} error={null} />
+      </MemoryRouter>
+    );
+
+    // Headline total and legend must both sum only the 7 plotted days ($70), never including the 8th day ($570).
+    expect(html).toContain('$70.00');
+    expect(html).not.toContain('$570');
+    expect(html).not.toContain('Nov 23');
+    expect(html).toContain('Nov 24');
+    expect(html).toContain('Nov 30');
+  });
+
+  it('M17 S2: shows kit Partial marker and hatched Unknown segment (never height 0 or $0) when any rows are unpriced', () => {
+    const mixedRows: DailyServiceActivityRow[] = [
+      {
+        event_date: '2026-12-01',
+        service_name: 'cat.cap_gateway.priced_svc',
+        requests: 200,
+        throttled: 0,
+        denied: 0,
+        server_errors: 0,
+        list_cost: 42.5,
+        unpriced_rows: 1,
+        currency_code: 'USD',
+      },
+      {
+        event_date: '2026-12-02',
+        service_name: 'cat.cap_gateway.unpriced_svc',
+        requests: 150,
+        throttled: 0,
+        denied: 0,
+        server_errors: 0,
+        list_cost: null,
+        unpriced_rows: 2,
+        currency_code: 'USD',
+      },
+    ];
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <HomeSpendCard dailyRows={mixedRows} aggregateRows={null} changeDates={[]} loading={false} error={null} />
+      </MemoryRouter>
+    );
+
+    expect(html).toContain('data-testid="home-spend-partial"');
+    expect(html).toContain('Partial: some models unpriced');
+    expect(html).toContain('data-testid="home-spend-unpriced-segment-2026-12-01"');
+    expect(html).toContain('data-testid="home-spend-unpriced-segment-2026-12-02"');
+    expect(html).toContain('Unknown (unpriced_svc unpriced)');
+    expect(html).toContain('Unpriced (Unknown)');
+    expect(html).toContain('(partial)');
+    expect(html).not.toContain('$0');
   });
 });

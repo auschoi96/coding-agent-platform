@@ -58,7 +58,7 @@ export const QUERY_NUMERIC_COLUMNS: Record<CoercibleQueryKey, readonly string[]>
     'requesters',
     'list_cost',
   ],
-  service_usage_daily_7d: ['requests', 'throttled', 'denied', 'server_errors', 'list_cost'],
+  service_usage_daily_7d: ['requests', 'throttled', 'denied', 'server_errors', 'list_cost', 'unpriced_rows'],
   session_failure_clusters: ['session_count'],
   sessions_7d: ['sessions', 'looped', 'touched_credentials', 'tool_errors', 'model_errors'],
   task_proof_status: ['oracle_passed', 'nop_failed'],

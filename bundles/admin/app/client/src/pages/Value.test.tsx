@@ -27,7 +27,15 @@ vi.mock('@databricks/appkit-ui/react', () => {
     return MockUi;
   };
   return {
-    Alert: passthrough('div'),
+    Alert: ({ children, ...rest }: { children?: ReactNode; [k: string]: unknown }) => (
+      <div
+        role={rest.role as string | undefined}
+        data-testid={rest['data-testid'] as string | undefined}
+        data-banner-variant={rest['data-banner-variant'] as string | undefined}
+      >
+        {children}
+      </div>
+    ),
     AlertDescription: passthrough('div'),
     AlertTitle: passthrough('div'),
     Badge: passthrough('span'),
@@ -105,6 +113,38 @@ vi.mock('@/lib/swr-query', async () => {
     useSwrJson: (path: string, cacheKey?: string) => {
       const entry = jsonState.get(cacheKey ?? path) ?? jsonState.get(path);
       if (entry) return entry;
+      if (path === '/api/cc/change-sets') {
+        return {
+          data: { user: 'admin@example.com', problem: null, changes: [] },
+          loading: false,
+          warming: false,
+          refreshing: false,
+          asOf: null,
+          error: null,
+          nextAction: null,
+          reload: () => {},
+        };
+      }
+      if (path === '/api/cc/actions/status') {
+        return {
+          data: {
+            allowEvalLaunch: true,
+            maxLaunchUsd: 25,
+            dailyUsdCap: 100,
+            dailySpentUsd: 0,
+            dailyRemainingUsd: 100,
+            auditTableReady: true,
+            problem: null,
+          },
+          loading: false,
+          warming: false,
+          refreshing: false,
+          asOf: null,
+          error: null,
+          nextAction: null,
+          reload: () => {},
+        };
+      }
       return {
         data: null,
         loading: false,
@@ -1264,7 +1304,8 @@ describe('ValuePage', () => {
       </MemoryRouter>
     );
 
-    expect(html).toContain('Your metrics');
+    expect(html).toContain('data-testid="home-error-banner"');
+    expect(html).toContain('named metrics');
     expect(html).toContain('Query execution failed');
   });
 
@@ -1414,7 +1455,7 @@ describe('ValuePage', () => {
     expect(html).not.toContain('measured on 20 trials');
 
     // 5. O-1 Headline renders Better with "improved", Safe with co-owner non-proven wording, exact cost/time labels, and linked change
-    expect(html).toContain('Measured business value');
+    expect(html).toContain('Engineering value');
     expect(html).toContain('agents improved from 58% to 84% (+26 pts), measured on 24 trials across 8 tasks.');
     expect(html).toContain('Est. list cost per solved task: $0.18');
     expect(html).toContain('Median agent time per task: 2m 10s');
@@ -2223,7 +2264,7 @@ describe('ValuePage', () => {
 
     expect(html).not.toContain('<table');
     expect(html).toContain('2 changes shipped without a measurement');
-    expect(html).toContain('href="/changes/chg-empty-1"');
+    expect(html).toContain('href="/changes#change-then-effect"');
     // Single-run named metric prints "First run" instead of "—" (4c Step 4 item)
     const metricsHtml = html.slice(html.indexOf('data-testid="home-your-metrics"'));
     expect(metricsHtml).toContain('First run');
@@ -2492,9 +2533,9 @@ describe('ValuePage', () => {
     const pricedSpendIdx = pricedHtml.indexOf('Spend per developer-day');
     const pricedGwIdx = pricedHtml.indexOf('Gateway success');
     expect(pricedHtml.slice(pricedSpendIdx, pricedGwIdx)).not.toContain('bg-warning');
-    // R1: 5 silent harnesses -> top 3 ranked by request count (500, 400, 200), total badge = 5, "2 more" -> /usage?view=fleet
+    // R1 & 4c S1: 5 silent harnesses -> top 3 ranked by request count (500, 400, 200), total badge = 5, in-place "2 more" disclosure
     expect(pricedHtml).toContain('>5<');
-    expect(pricedHtml).toContain('href="/usage?view=fleet"');
+    expect(pricedHtml).toContain('data-testid="attention-overflow-toggle"');
     expect(pricedHtml).toContain('2 more');
     const topIdx = pricedHtml.indexOf('harness-top (500 requests');
     const secondIdx = pricedHtml.indexOf('harness-second (400 requests');
@@ -2534,5 +2575,154 @@ describe('ValuePage', () => {
     expect(spendStatHtml).toContain('bg-warning');
     expect(spendStatHtml).toContain('some models unpriced');
     expect(spendStatHtml).toContain('partly priced');
+  });
+
+  it('R1: Needs attention never prints a false all-clear when any check is loading, failed, or not permitted', () => {
+    // 1. All checks ok & empty -> says "Nothing needs you right now."
+    const allOkHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+    expect(allOkHtml).toContain('Nothing needs you right now.');
+    expect(allOkHtml).not.toContain('data-testid="attention-unchecked"');
+
+    // 2. Any check loading -> shows skeleton, NEVER the all-clear
+    jsonState.set('cc_actions_status', {
+      data: null,
+      loading: true,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: null,
+      nextAction: null,
+      reload: () => {},
+    });
+    const loadingHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+    expect(loadingHtml).toContain('aria-label="Loading Needs attention"');
+    expect(loadingHtml).not.toContain('Nothing needs you right now.');
+
+    // 3. Failed + not-permitted checks with 0 items -> muted "Couldn't check: ..." + Retry, NEVER the all-clear
+    jsonState.set('cc_actions_status', {
+      data: null,
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: 'SQL warehouse timeout',
+      nextAction: null,
+      reload: () => {},
+    });
+    jsonState.set('cc_change_sets', {
+      data: { user: 'viewer@example.com', problem: '403 Permission denied reading cap_ops/changes', changes: [] },
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: null,
+      nextAction: null,
+      reload: () => {},
+    });
+    const failedEmptyHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+    expect(failedEmptyHtml).not.toContain('Nothing needs you right now.');
+    expect(failedEmptyHtml).toContain('data-testid="attention-unchecked"');
+    expect(failedEmptyHtml).toContain('Couldn&#x27;t check: spend cap, approvals (not permitted)');
+    expect(failedEmptyHtml).toContain('Retry');
+
+    // 4. Failed check + >=1 attention item -> shows item AND "Couldn't check: ..."
+    queryState.set(
+      'drift_check_latest',
+      ok([{ stage: 'workspace', conclusion: 'success', plan_add: 2, plan_change: 0, plan_delete: 0 }])
+    );
+    const failedWithItemsHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+    expect(failedWithItemsHtml).toContain('Live workspace differs from the repo');
+    expect(failedWithItemsHtml).toContain('data-testid="attention-unchecked"');
+    expect(failedWithItemsHtml).toContain('Couldn&#x27;t check: spend cap, approvals (not permitted)');
+  });
+
+  it('4c H1 + S2 + S4: failed queries omit 0-step/0-run fabrications, show ONE consolidated risk banner with Retry + disclosure, and keep ONE group source info popover on Adoption and spend', () => {
+    const err = {
+      data: null,
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: 'Warehouse 503 unavailable',
+    };
+    queryState.set('value_table_presence', err);
+    queryState.set('value_adoption_7d', err);
+    queryState.set('service_usage_7d', err);
+    queryState.set('service_usage_daily_7d', err);
+    queryState.set('gateway_24h', err);
+    queryState.set('sessions_7d', err);
+    queryState.set('eval_run_metrics', err);
+
+    const errHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+
+    // 4c H1 (setup panel): says "Setup progress unavailable", neutral ring (no border-brand), and NO "0 of 3 steps done"
+    const setupIdx = errHtml.indexOf('data-testid="value-setup-progress"');
+    const bannerIdx = errHtml.indexOf('data-testid="home-error-banner"');
+    const setupHtml = errHtml.slice(setupIdx, bannerIdx);
+    expect(setupHtml).toContain('Setup progress unavailable');
+    expect(setupHtml).not.toContain('0 of 3 steps done');
+    expect(setupHtml).not.toContain('border-brand');
+
+    // 4c H1 (hero): omits "0 earlier eval runs and 0 guard or diagnostic runs (all time)", shows "Couldn't check for value runs" + Retry
+    expect(errHtml).toContain('Couldn&#x27;t check for value runs');
+    expect(errHtml).toContain('data-testid="value-runs-check-failed"');
+    expect(errHtml).not.toContain('0 earlier eval runs');
+    expect(errHtml).not.toContain('0 guard or diagnostic runs');
+
+    // 4c S2: exactly ONE Maroon risk banner with Retry and raw error text behind a <details> disclosure
+    expect((errHtml.match(/data-banner-variant="risk"/g) ?? []).length).toBe(1);
+    expect(errHtml).toContain('data-testid="home-error-banner"');
+    expect(errHtml).toContain('data-testid="home-error-details"');
+    expect(errHtml).toContain('Show technical details');
+    expect(errHtml).toContain('Warehouse 503 unavailable');
+
+    // 4c S4: populated Adoption and spend section has exactly ONE info popover (on the section header, not one per stat)
+    queryState.clear();
+    queryState.set(
+      'value_adoption_7d',
+      ok([
+        {
+          kind: 'summary',
+          active_devs_7d: '3',
+          requests_7d: '500',
+          cost_per_active_dev_day: '20.00',
+          unpriced_cost_rows_7d: '0',
+          priced_dev_days_7d: '3',
+          active_dev_days_7d: '3',
+        },
+      ])
+    );
+    queryState.set('service_usage_7d', ok([{ service_name: 'coding_default', requests: '500', list_cost: '60.00' }]));
+    queryState.set('gateway_24h', ok([{ requests: '500', succeeded: '498' }]));
+    queryState.set('sessions_7d', ok([{ session_date: '2026-12-03', requester_type: 'USER', sessions: '12' }]));
+    const okHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+    const adoptionStart = okHtml.indexOf('data-testid="home-adoption-section"');
+    const spendCardStart = okHtml.indexOf('data-testid="home-spend-card"');
+    const adoptionHtml = okHtml.slice(adoptionStart, spendCardStart);
+    expect((adoptionHtml.match(/data-testid="source-popover"/g) ?? []).length).toBe(1);
   });
 });

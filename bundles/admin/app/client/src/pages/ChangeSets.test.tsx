@@ -3,6 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { installTestDom, MemoryStorage, mountReact } from '../lib/test-dom';
 import type { ChangeList } from '../lib/types';
 
+const analyticsQueryState = new Map<string, { data: unknown[] | null; loading: boolean; error: string | null }>();
+
 vi.mock('@databricks/appkit-ui/react', () => {
   const passthrough = (tag: 'div' | 'span' | 'table' | 'thead' | 'tbody' | 'tr' | 'th' | 'td') => {
     function MockUi({ children }: { children?: ReactNode; [k: string]: unknown }) {
@@ -55,6 +57,19 @@ vi.mock('@databricks/appkit-ui/react', () => {
     TableHead: passthrough('th'),
     TableHeader: passthrough('thead'),
     TableRow: passthrough('tr'),
+    useAnalyticsQuery: (queryKey: string, _params?: unknown, options?: { autoStart?: boolean }) => {
+      if (options?.autoStart === false) {
+        return { data: null, loading: false, error: null, errorCode: null, warehouseStatus: null };
+      }
+      const entry = analyticsQueryState.get(queryKey);
+      return {
+        data: entry ? entry.data : null,
+        loading: entry ? entry.loading : false,
+        error: entry ? entry.error : null,
+        errorCode: null,
+        warehouseStatus: null,
+      };
+    },
   };
 });
 
@@ -84,6 +99,11 @@ vi.mock('@/lib/kit', async () => {
   const actual = await vi.importActual<typeof import('../lib/kit')>('../lib/kit');
   return {
     ...actual,
+    useCatalogParams: () => ({ catalog: { __sqlType: 'STRING', value: 'prod_cat' } }),
+    useCatalogAndEnvParams: () => ({
+      catalog: { __sqlType: 'STRING', value: 'prod_cat' },
+      env: { __sqlType: 'STRING', value: 'prod' },
+    }),
     useKit: () => ({
       catalog: 'prod_cat',
       kitFolder: '/Workspace/kit',
@@ -171,6 +191,7 @@ describe('ChangeSetsPage SWR caching', () => {
   let dom: ReturnType<typeof installTestDom>;
 
   beforeEach(() => {
+    analyticsQueryState.clear();
     resetAssistantAvailabilityCache();
     store = new MemoryStorage();
     vi.stubGlobal('sessionStorage', store);
@@ -626,5 +647,85 @@ describe('ChangeSetsPage SWR caching', () => {
 
     dom.windowTarget.removeEventListener(CAP_OPEN_ASSISTANT_EVENT, onOpen);
     mountedEmpty.unmount();
+  });
+
+  it('R2: renders relocated Change, then effect panel collapsed to its one-line summary with causal vs observed labels', async () => {
+    analyticsQueryState.set('value_table_presence', {
+      data: [{ table_name: 'ci_runs_change_id' }, { table_name: 'session_review' }],
+      loading: false,
+      error: null,
+    });
+    analyticsQueryState.set('value_change_effects', {
+      data: [
+        {
+          recorded_at: '2026-12-01T12:00:00Z',
+          workflow: 'cap-deploy',
+          target: 'chg-101',
+          conclusion: 'success',
+          plan_add: 1,
+          plan_change: 0,
+          plan_delete: 0,
+          commit_sha: 'abcdef1234567',
+          url: null,
+          change_id: 'chg-101',
+          verdict_id: 'job-999',
+          note: 'Enable domain skill',
+          gate_run_id: 'job-999',
+          suite: 'suites/own-work.yaml',
+          verdict: 'improvement',
+          pass_at_1: 0.85,
+          baseline_pass_at_1: 0.72,
+          delta: 0.13,
+          est_list_cost_per_success: null,
+          gated_at: '2026-12-01T11:30:00Z',
+          suite_role: 'value',
+          card_verdict: 'Better',
+          card_costs_more: 'false',
+          pre_sessions: 40,
+          pre_active_devs: 8,
+          post_sessions: 52,
+          post_active_devs: 10,
+        },
+      ],
+      loading: false,
+      error: null,
+    });
+    analyticsQueryState.set('value_session_outcomes', { data: [], loading: false, error: null });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() =>
+        Promise.resolve(
+          new Response(JSON.stringify(makeChangeList('chg-101', 'Enable domain skill')), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        )
+      )
+    );
+
+    const mounted = mountReact(
+      <AssistantAvailabilityProvider initialStatus="unavailable">
+        <ChangeSetsPage />
+      </AssistantAvailabilityProvider>,
+      dom.container
+    );
+    await flushMicrotasks();
+
+    const section = findByTestId(dom.container, 'change-effect-section');
+    expect(section).not.toBeNull();
+    const collapse = findByTestId(dom.container, 'change-effect-collapse');
+    expect(collapse).not.toBeNull();
+    // Collapsed by default to its one-line summary
+    expect(collapse!.getAttribute?.('open')).toBeNull();
+    const text = section!.textContent ?? '';
+    expect(text).toContain('Change, then effect');
+    expect(text).toContain('1 applied change (1 with linked eval or live session data)');
+    expect(text).toContain('Causal · Sandbox eval');
+    expect(text).toContain('Observed · may be confounded');
+    expect(text).toContain('unknown');
+    expect(text).not.toContain('$0');
+
+    mounted.unmount();
   });
 });

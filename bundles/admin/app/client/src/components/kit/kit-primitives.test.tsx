@@ -334,6 +334,60 @@ describe('Kit Step 3 shared pieces (§6, §8.1, §8.2)', () => {
     );
     expect(errorHtml).toContain('Gateway telemetry failed.');
     expect(errorHtml).toContain('Retry');
+
+    // R1: unchecked sources suppress "Nothing needs you right now." and show muted "Couldn't check: ..." + Retry
+    const uncheckedEmptyHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <AttentionList
+          items={[]}
+          uncheckedLabels={['spend cap', 'approvals (not permitted)']}
+          onRetryUnchecked={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+    expect(uncheckedEmptyHtml).not.toContain('Nothing needs you right now.');
+    expect(uncheckedEmptyHtml).toContain('data-testid="attention-unchecked"');
+    expect(uncheckedEmptyHtml).toContain('Couldn&#x27;t check: spend cap, approvals (not permitted)');
+    expect(uncheckedEmptyHtml).toContain('Retry');
+
+    // 4c S1: default in-place disclosure expands remaining items without navigating away
+    const dom = installTestDom();
+    const { unmount } = mountReact(
+      <MemoryRouter>
+        <AttentionList items={items} />
+      </MemoryRouter>,
+      dom.container
+    );
+    try {
+      expect(dom.container.textContent).toContain('Item one with 1 error.');
+      expect(dom.container.textContent).not.toContain('Item four with 4 rows.');
+      expect(dom.container.textContent).toContain('2 more');
+
+      const findTestId = (root: unknown, id: string): Record<string, unknown> | null => {
+        if (!root || typeof root !== 'object') return null;
+        const n = root as { getAttribute?: (k: string) => string | null; childNodes?: unknown[] };
+        if (n.getAttribute?.('data-testid') === id) return root as Record<string, unknown>;
+        for (const c of n.childNodes ?? []) {
+          const hit = findTestId(c, id);
+          if (hit) return hit;
+        }
+        return null;
+      };
+      const toggleBtn = findTestId(dom.container, 'attention-overflow-toggle');
+      expect(toggleBtn).not.toBeNull();
+      const propsEntry = Object.entries(toggleBtn!).find(([k]) => k.startsWith('__reactProps$'));
+      const onClick = (propsEntry?.[1] as { onClick?: () => void } | undefined)?.onClick;
+      expect(typeof onClick).toBe('function');
+      act(() => {
+        onClick!();
+      });
+      expect(dom.container.textContent).toContain('Item four with 4 rows.');
+      expect(dom.container.textContent).toContain('Item five with 5 rows.');
+      expect(dom.container.textContent).toContain('Show fewer');
+    } finally {
+      unmount();
+      dom.cleanup();
+    }
   });
 
   it('KitBanner: renders icon, sentence-case bold title (no uppercase), optional single action, and non-collapsible risk', () => {

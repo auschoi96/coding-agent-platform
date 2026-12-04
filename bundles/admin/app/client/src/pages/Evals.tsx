@@ -1,5 +1,4 @@
 import { Fragment, useMemo, useState } from 'react';
-import { Link } from 'react-router';
 import {
   Badge,
   Button,
@@ -34,6 +33,7 @@ import {
   X,
 } from 'lucide-react';
 import { DraftRunWatch } from '@/components/DraftRunWatch';
+import { FailureClustersSection } from '@/components/FailureClustersSection';
 import { MeasurementGroupCard } from '@/components/MeasurementGroupCard';
 import { ValueSuiteBuilderPanel } from '@/components/ValueSuiteBuilderPanel';
 import {
@@ -831,18 +831,7 @@ export function EvalsPage() {
         </TabsContent>
       </Tabs>
 
-      <div
-        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-card px-4 py-2.5 text-xs text-muted-foreground"
-        data-testid="evals-failure-clusters-link"
-      >
-        <span>
-          <span className="font-medium text-foreground">Deterministic failure clusters</span> — grouped by rule,
-          harness, and tool signature on the Value page.
-        </span>
-        <Link to="/" className="font-medium text-primary hover:underline whitespace-nowrap">
-          View on Value →
-        </Link>
-      </div>
+      <FailureClustersSection />
     </div>
   );
 }

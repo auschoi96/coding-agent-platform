@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildHomeAttentionItems,
+  classifyCheckError,
   HOME_RATE_LIMIT_THRESHOLD,
   HOME_SPEND_CAP_THRESHOLD,
+  summarizeAttentionChecks,
   type HomeAttentionInputs,
 } from './home-attention';
 
@@ -108,5 +110,56 @@ describe('buildHomeAttentionItems (Austin default thresholds, docs/plan.md)', ()
     expect(approvalItem.to).toBe('/changes/chg-planned');
     const unmeasuredItem = items.find((i) => i.id === 'unmeasured-changes')!;
     expect(unmeasuredItem.to).toBe('/changes/chg-unmeasured');
+    const rateItem = items.find((i) => i.id === 'rate-limit-cat.cap_gateway.coding_fast')!;
+    expect(rateItem.to).toBe('/usage#adoption-breakdown');
+  });
+
+  it('R2: links multiple/unidentified unmeasured changes and failure clusters directly at the moved panels', () => {
+    const items = buildHomeAttentionItems({
+      ...EMPTY_INPUTS,
+      changes: [
+        { change_id: null, recorded_at: '2026-12-03T12:00:00Z', isCausallyLinked: false },
+        { change_id: 'chg-2', recorded_at: '2026-12-02T12:00:00Z', isCausallyLinked: false },
+      ],
+      failureClusters: [{ rule: 'tool_loop', session_count: 4 }],
+    });
+    const unmeasured = items.find((i) => i.id === 'unmeasured-changes')!;
+    expect(unmeasured.to).toBe('/changes#change-then-effect');
+    const clusters = items.find((i) => i.id === 'flagged-session-clusters')!;
+    expect(clusters.to).toBe('/evals#where-agents-struggle');
+  });
+
+  it('R1: classifies permission errors vs generic failures and summarizes per-check attention status', () => {
+    expect(classifyCheckError('HTTP 403 Forbidden')).toBe('not_permitted');
+    expect(classifyCheckError('PERMISSION_DENIED on cap_ops')).toBe('not_permitted');
+    expect(classifyCheckError('Access denied for approvers group')).toBe('not_permitted');
+    expect(classifyCheckError('SQL warehouse timeout')).toBe('failed');
+
+    const okSummary = summarizeAttentionChecks([
+      { id: 'spend_cap', label: 'spend cap', status: 'ok' },
+      { id: 'approvals', label: 'approvals', status: 'ok' },
+    ]);
+    expect(okSummary).toEqual({
+      anyLoading: false,
+      uncheckedLabels: [],
+      failedLabels: [],
+      notPermittedLabels: [],
+      allOk: true,
+    });
+
+    const loadingSummary = summarizeAttentionChecks([
+      { id: 'spend_cap', label: 'spend cap', status: 'loading' },
+      { id: 'approvals', label: 'approvals', status: 'ok' },
+    ]);
+    expect(loadingSummary.anyLoading).toBe(true);
+    expect(loadingSummary.allOk).toBe(false);
+
+    const mixedSummary = summarizeAttentionChecks([
+      { id: 'spend_cap', label: 'spend cap', status: 'failed' },
+      { id: 'approvals', label: 'approvals', status: 'not_permitted' },
+    ]);
+    expect(mixedSummary.anyLoading).toBe(false);
+    expect(mixedSummary.allOk).toBe(false);
+    expect(mixedSummary.uncheckedLabels).toEqual(['spend cap', 'approvals (not permitted)']);
   });
 });

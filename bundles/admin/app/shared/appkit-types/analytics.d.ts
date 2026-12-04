@@ -594,6 +594,8 @@ declare module "@databricks/appkit-ui/react" {
           server_errors: number;
           /** @sqlType DOUBLE */
           list_cost: number | null;
+          /** @sqlType BIGINT */
+          unpriced_rows: number;
           /** @sqlType STRING */
           currency_code: string | null;
         }>;

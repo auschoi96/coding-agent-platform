@@ -29,19 +29,26 @@ export interface HomeWorkTypeBar {
 function ValueSetupProgress({
   sessions7dCount,
   sessionsLoading,
+  unavailable,
+  sessionsFailed,
 }: {
   sessions7dCount: number | null;
   sessionsLoading: boolean;
+  unavailable: boolean;
+  sessionsFailed: boolean;
 }) {
-  const sessionsCollected = sessions7dCount !== null && sessions7dCount > 0;
+  const isUnavailable = unavailable || (!sessionsLoading && sessions7dCount === null);
+  const sessionsCollected = !isUnavailable && sessions7dCount !== null && sessions7dCount > 0;
   const doneCount = sessionsCollected ? 1 : 0;
-  const step1Detail = sessionsCollected
-    ? `${count(sessions7dCount)} in the last 7 days`
+  const step1Detail = isUnavailable
+    ? sessionsFailed
+      ? 'Sessions query failed'
+      : 'Sessions unavailable'
     : sessionsLoading
       ? 'Loading sessions…'
-      : sessions7dCount === 0
-        ? 'No sessions recorded yet'
-        : 'Sessions unavailable';
+      : sessionsCollected
+        ? `${count(sessions7dCount)} in the last 7 days`
+        : 'No sessions recorded yet';
 
   const steps: ReadonlyArray<{
     num: number;
@@ -53,13 +60,13 @@ function ValueSetupProgress({
       num: 1,
       title: 'Sessions collected',
       detail: step1Detail,
-      status: sessionsCollected ? 'done' : 'current',
+      status: isUnavailable || sessionsLoading ? 'later' : sessionsCollected ? 'done' : 'current',
     },
     {
       num: 2,
       title: 'Build a value suite',
       detail: 'Pick tasks from those sessions',
-      status: sessionsCollected ? 'current' : 'later',
+      status: isUnavailable || sessionsLoading ? 'later' : sessionsCollected ? 'current' : 'later',
     },
     {
       num: 3,
@@ -69,9 +76,19 @@ function ValueSetupProgress({
     },
   ];
 
+  const headerText = isUnavailable
+    ? 'Setup progress unavailable'
+    : sessionsLoading
+      ? 'Checking setup progress…'
+      : `${doneCount} of 3 steps done`;
+
   return (
-    <div data-testid="value-setup-progress" className="rounded-lg border border-rule bg-background/80 p-4 space-y-3">
-      <div className="text-xs font-medium text-muted-foreground">{doneCount} of 3 steps done</div>
+    <div
+      data-testid="value-setup-progress"
+      data-setup-state={isUnavailable ? 'unavailable' : sessionsLoading ? 'loading' : 'ready'}
+      className="rounded-lg border border-rule bg-background/80 p-4 space-y-3"
+    >
+      <div className="text-xs font-medium text-muted-foreground">{headerText}</div>
       <ol className="space-y-3">
         {steps.map((step) => (
           <li
@@ -172,12 +189,18 @@ export function ValueHeadlineCard({
   loading,
   sessions7dCount = null,
   sessionsLoading = false,
+  sessionsFailed = false,
+  valueRunsFailed = false,
+  onRetryValueRuns,
   workTypeBars = [],
 }: {
   model: ValueHeadlineModel;
   loading: boolean;
   sessions7dCount?: number | null;
   sessionsLoading?: boolean;
+  sessionsFailed?: boolean;
+  valueRunsFailed?: boolean;
+  onRetryValueRuns?: () => void;
   workTypeBars?: ReadonlyArray<HomeWorkTypeBar>;
 }) {
   const copy = PAGE_PLAIN_COPY.value.headline;
@@ -210,36 +233,61 @@ export function ValueHeadlineCard({
           <div className="min-w-0 space-y-3">
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-[13px] font-medium text-muted-foreground">{copy.label}</span>
-              <Chip variant="neutral">Not measured yet</Chip>
+              <Chip variant={valueRunsFailed ? 'caution' : 'neutral'}>
+                {valueRunsFailed ? 'Status unavailable' : 'Not measured yet'}
+              </Chip>
               <SourceInfoPopover
                 source="cap_evals.harbor_gate_results, cap_evals.harbor_trials, cap_evals.benchmark_examples"
                 compact
               />
             </div>
             <h2 className="text-[28px] font-semibold tracking-tight leading-tight text-foreground">
-              {copy.emptyTitle}
+              {valueRunsFailed ? "Couldn't check for value runs" : copy.emptyTitle}
             </h2>
-            <p
-              className="text-sm leading-relaxed text-muted-foreground max-w-[60ch]"
-              data-testid="value-non-value-empty-copy"
-            >
-              {model.nonValueEmptyCopy}
-            </p>
-            <p className="text-xs text-muted-foreground" data-testid="value-suites-only-note">
-              Only suites labelled value appear on this page.
-            </p>
-            <div className="flex flex-wrap items-center gap-4 pt-1">
-              <Button asChild size="default">
-                <Link to="/evals#build-value-suite" data-testid="value-headline-build-value-suite">
-                  Build a value suite
-                </Link>
-              </Button>
-              <Link to="/evals" className="text-sm font-medium text-link underline underline-offset-4 hover:opacity-80">
-                How measurement works
-              </Link>
-            </div>
+            {valueRunsFailed ? (
+              <div className="flex flex-wrap items-center gap-3" data-testid="value-runs-check-failed">
+                <p className="text-sm leading-relaxed text-muted-foreground max-w-[60ch]">
+                  Couldn&apos;t check for value runs right now. Retry to check whether a value suite has been measured.
+                </p>
+                {onRetryValueRuns && (
+                  <Button type="button" variant="outline" size="sm" onClick={onRetryValueRuns}>
+                    Retry
+                  </Button>
+                )}
+              </div>
+            ) : (
+              <>
+                <p
+                  className="text-sm leading-relaxed text-muted-foreground max-w-[60ch]"
+                  data-testid="value-non-value-empty-copy"
+                >
+                  {model.nonValueEmptyCopy}
+                </p>
+                <p className="text-xs text-muted-foreground" data-testid="value-suites-only-note">
+                  Only suites labelled value appear on this page.
+                </p>
+                <div className="flex flex-wrap items-center gap-4 pt-1">
+                  <Button asChild size="default">
+                    <Link to="/evals#build-value-suite" data-testid="value-headline-build-value-suite">
+                      Build a value suite
+                    </Link>
+                  </Button>
+                  <Link
+                    to="/evals"
+                    className="text-sm font-medium text-link underline underline-offset-4 hover:opacity-80"
+                  >
+                    How measurement works
+                  </Link>
+                </div>
+              </>
+            )}
           </div>
-          <ValueSetupProgress sessions7dCount={sessions7dCount} sessionsLoading={sessionsLoading} />
+          <ValueSetupProgress
+            sessions7dCount={sessions7dCount}
+            sessionsLoading={sessionsLoading}
+            unavailable={sessionsFailed || valueRunsFailed}
+            sessionsFailed={sessionsFailed}
+          />
         </div>
       ) : model.state === 'starter_only' ? (
         <div data-testid="value-headline-starter" className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_320px] items-start">
@@ -271,7 +319,12 @@ export function ValueHeadlineCard({
               </Link>
             </div>
           </div>
-          <ValueSetupProgress sessions7dCount={sessions7dCount} sessionsLoading={sessionsLoading} />
+          <ValueSetupProgress
+            sessions7dCount={sessions7dCount}
+            sessionsLoading={sessionsLoading}
+            unavailable={sessionsFailed || valueRunsFailed}
+            sessionsFailed={sessionsFailed}
+          />
         </div>
       ) : (
         <div

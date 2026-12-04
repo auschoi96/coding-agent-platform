@@ -60,6 +60,58 @@ export interface HomeAttentionFailureCluster {
   session_count: number | null;
 }
 
+export type AttentionCheckStatus = 'ok' | 'loading' | 'failed' | 'not_permitted';
+
+export interface HomeAttentionCheck {
+  id: string;
+  label: string;
+  status: AttentionCheckStatus;
+}
+
+export interface HomeAttentionCheckSummary {
+  anyLoading: boolean;
+  uncheckedLabels: string[];
+  failedLabels: string[];
+  notPermittedLabels: string[];
+  allOk: boolean;
+}
+
+const NOT_PERMITTED_RE =
+  /(?:^|\b)(?:401|403|PERMISSION_DENIED|FORBIDDEN|UNAUTHORIZED)(?:\b|$)|not permitted|not authorized|permission denied|access denied|not allowed/i;
+
+export function classifyCheckError(
+  error: string | null | undefined,
+  errorCode?: string | null
+): 'failed' | 'not_permitted' {
+  const hay = `${errorCode ?? ''} ${error ?? ''}`;
+  return NOT_PERMITTED_RE.test(hay) ? 'not_permitted' : 'failed';
+}
+
+export function summarizeAttentionChecks(checks: ReadonlyArray<HomeAttentionCheck>): HomeAttentionCheckSummary {
+  let anyLoading = false;
+  const uncheckedLabels: string[] = [];
+  const failedLabels: string[] = [];
+  const notPermittedLabels: string[] = [];
+  for (const check of checks) {
+    if (check.status === 'loading') {
+      anyLoading = true;
+    } else if (check.status === 'failed') {
+      failedLabels.push(check.label);
+      uncheckedLabels.push(check.label);
+    } else if (check.status === 'not_permitted') {
+      notPermittedLabels.push(check.label);
+      uncheckedLabels.push(`${check.label} (not permitted)`);
+    }
+  }
+  return {
+    anyLoading,
+    uncheckedLabels,
+    failedLabels,
+    notPermittedLabels,
+    allOk: !anyLoading && uncheckedLabels.length === 0,
+  };
+}
+
 export interface HomeAttentionInputs {
   services: ReadonlyArray<HomeAttentionServiceRow>;
   changes: ReadonlyArray<HomeAttentionChangeRow>;
@@ -152,7 +204,7 @@ export function buildHomeAttentionItems(inputs: HomeAttentionInputs): AttentionI
       sentence: `${name} is hitting rate limits`,
       detail: `${count(s.throttled)} of ${count(s.requests)} requests were refused (429) in the last 7 days.`,
       linkLabel: 'See usage',
-      to: '/usage',
+      to: '/usage#adoption-breakdown',
     });
   }
 
@@ -166,8 +218,12 @@ export function buildHomeAttentionItems(inputs: HomeAttentionInputs): AttentionI
       rank: 60,
       sentence: `${count(unmeasuredChanges.length)} ${unmeasuredChanges.length === 1 ? 'change' : 'changes'} shipped without a measurement`,
       detail: 'No value measurement is linked yet, so their effect on engineering work is unknown.',
-      linkLabel: 'Measure the latest change',
-      to: latestWithId?.change_id ? `/changes/${encodeURIComponent(latestWithId.change_id)}` : '/changes',
+      linkLabel:
+        unmeasuredChanges.length === 1 && latestWithId?.change_id ? 'Measure the latest change' : 'Review changes',
+      to:
+        unmeasuredChanges.length === 1 && latestWithId?.change_id
+          ? `/changes/${encodeURIComponent(latestWithId.change_id)}`
+          : '/changes#change-then-effect',
     });
   }
 
@@ -210,7 +266,7 @@ export function buildHomeAttentionItems(inputs: HomeAttentionInputs): AttentionI
         sentence: `${count(totalFlagged)} ${totalFlagged === 1 ? 'session' : 'sessions'} flagged in review`,
         detail: `${count(inputs.failureClusters.length)} failure ${inputs.failureClusters.length === 1 ? 'cluster' : 'clusters'} ready to turn into a benchmark.`,
         linkLabel: 'Review clusters',
-        to: '/evals?view=benchmarks',
+        to: '/evals#where-agents-struggle',
       });
     }
   }

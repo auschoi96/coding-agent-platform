@@ -1,12 +1,18 @@
-import { useMemo } from 'react';
-import { Badge } from '@databricks/appkit-ui/react';
+import { useCallback, useMemo, useState } from 'react';
+import { Badge, Button } from '@databricks/appkit-ui/react';
 import { KpiCard, SourceInfoPopover, SwrBadge } from '@/components/ui';
 import { AttentionList } from '@/components/kit/AttentionList';
 import { SectionEvidenceHeader } from '@/components/kit/EvidenceChip';
 import { KitBanner } from '@/components/kit/KitBanner';
 import { HomeSpendCard } from '@/components/HomeSpendCard';
 import { ValueHeadlineCard, type HomeWorkTypeBar } from '@/components/ValueHeadlineCard';
-import { buildHomeAttentionItems } from '@/lib/home-attention';
+import {
+  buildHomeAttentionItems,
+  classifyCheckError,
+  summarizeAttentionChecks,
+  type AttentionCheckStatus,
+  type HomeAttentionCheck,
+} from '@/lib/home-attention';
 import { useCatalogAndEnvParams, useCatalogParams } from '@/lib/kit';
 import { useSwrAnalyticsQuery, useSwrJson } from '@/lib/swr-query';
 import {
@@ -56,8 +62,14 @@ function Sparkline({ values, className }: { values: number[]; className?: string
 }
 
 export function ValuePage() {
-  const params = useCatalogParams();
-  const catalogAndEnvParams = useCatalogAndEnvParams();
+  const baseParams = useCatalogParams();
+  const baseCatalogAndEnvParams = useCatalogAndEnvParams();
+  const [sqlRetryNonce, setSqlRetryNonce] = useState(0);
+  const params = useMemo(() => (sqlRetryNonce === 0 ? baseParams : { ...baseParams }), [baseParams, sqlRetryNonce]);
+  const catalogAndEnvParams = useMemo(
+    () => (sqlRetryNonce === 0 ? baseCatalogAndEnvParams : { ...baseCatalogAndEnvParams }),
+    [baseCatalogAndEnvParams, sqlRetryNonce]
+  );
 
   const tablePresence = useSwrAnalyticsQuery('value_table_presence', params);
   const presenceReady = tablePresence.data !== null && !tablePresence.error;
@@ -89,8 +101,8 @@ export function ValuePage() {
   const benchmarkMetrics = useSwrAnalyticsQuery('eval_run_metrics', params, { autoStart: hasGateResults });
   const driftLatest = useSwrAnalyticsQuery('drift_check_latest', params);
 
-  // Best-effort JSON fetches for Needs-attention checks (approvals waiting + daily eval spend cap).
-  // Errors never block or fail the Home page (OBO-isolated).
+  // Needs-attention JSON checks (approvals waiting + daily eval spend cap).
+  // Per-check status is tracked explicitly so failures or permission denials never produce a false all-clear.
   const changeSetsList = useSwrJson<ChangeList>('/api/cc/change-sets', 'cc_change_sets');
   const actionsStatus = useSwrJson<AppActionsStatusResponse>('/api/cc/actions/status', 'cc_actions_status');
 
@@ -376,7 +388,7 @@ export function ValuePage() {
 
   const attentionItems = useMemo(() => {
     const spendCap =
-      actionsStatus.data && !actionsStatus.error && !actionsStatus.data.problem
+      actionsStatus.data && !actionsStatus.error && !actionsStatus.data.problem && actionsStatus.data.auditTableReady
         ? {
             dailyUsdCap: actionsStatus.data.dailyUsdCap,
             dailySpentUsd: actionsStatus.data.dailySpentUsd,
@@ -390,18 +402,20 @@ export function ValuePage() {
     const driftRows = !driftLatest.error ? (driftLatest.data ?? []) : [];
 
     return buildHomeAttentionItems({
-      services: adoptionStats.services,
-      changes: changeRows,
-      sessions: sessions7d.data ?? [],
+      services: serviceUsage.error ? [] : adoptionStats.services,
+      changes: tablePresence.error || activeChangeEffects.error ? [] : changeRows,
+      sessions: sessions7d.error ? [] : (sessions7d.data ?? []),
       failureClusters: clusters,
       driftRows,
       pendingChanges,
       spendCap,
-      silentHarnesses: adoptionStats.silentHarnesses,
+      silentHarnesses: adoption.error ? [] : adoptionStats.silentHarnesses,
     });
   }, [
     actionsStatus.data,
     actionsStatus.error,
+    activeChangeEffects.error,
+    adoption.error,
     adoptionStats.services,
     adoptionStats.silentHarnesses,
     changeRows,
@@ -413,16 +427,154 @@ export function ValuePage() {
     failureClusters.error,
     hasSessionReview,
     presenceReady,
+    serviceUsage.error,
     sessions7d.data,
+    sessions7d.error,
+    tablePresence.error,
   ]);
+
+  const attentionChecks = useMemo<HomeAttentionCheck[]>(() => {
+    const sqlStatus = (q: {
+      data: unknown;
+      loading: boolean;
+      error: string | null;
+      errorCode?: string | null;
+    }): AttentionCheckStatus => {
+      if (q.error) return classifyCheckError(q.error, q.errorCode);
+      if (q.loading) return 'loading';
+      return q.data === null ? 'failed' : 'ok';
+    };
+
+    const spendCapStatus: AttentionCheckStatus = actionsStatus.error
+      ? classifyCheckError(actionsStatus.error)
+      : actionsStatus.loading
+        ? 'loading'
+        : !actionsStatus.data
+          ? 'failed'
+          : actionsStatus.data.problem
+            ? classifyCheckError(actionsStatus.data.problem)
+            : !actionsStatus.data.auditTableReady
+              ? 'failed'
+              : 'ok';
+
+    const approvalsStatus: AttentionCheckStatus = changeSetsList.error
+      ? classifyCheckError(changeSetsList.error)
+      : changeSetsList.loading
+        ? 'loading'
+        : !changeSetsList.data
+          ? 'failed'
+          : changeSetsList.data.problem
+            ? classifyCheckError(changeSetsList.data.problem)
+            : 'ok';
+
+    const changesStatus: AttentionCheckStatus = tablePresence.error
+      ? classifyCheckError(tablePresence.error, tablePresence.errorCode)
+      : tablePresence.loading
+        ? 'loading'
+        : !presenceReady
+          ? 'failed'
+          : sqlStatus(activeChangeEffects);
+
+    const sessionsStatus: AttentionCheckStatus = sessions7d.error
+      ? classifyCheckError(sessions7d.error, sessions7d.errorCode)
+      : tablePresence.error
+        ? classifyCheckError(tablePresence.error, tablePresence.errorCode)
+        : hasSessionReview && failureClusters.error
+          ? classifyCheckError(failureClusters.error, failureClusters.errorCode)
+          : sessions7d.loading || tablePresence.loading || (hasSessionReview && failureClusters.loading)
+            ? 'loading'
+            : sessions7d.data === null || !presenceReady || (hasSessionReview && failureClusters.data === null)
+              ? 'failed'
+              : 'ok';
+
+    return [
+      { id: 'drift', label: 'workspace drift', status: sqlStatus(driftLatest) },
+      { id: 'spend_cap', label: 'spend cap', status: spendCapStatus },
+      { id: 'approvals', label: 'approvals', status: approvalsStatus },
+      { id: 'rate_limits', label: 'rate limits', status: sqlStatus(serviceUsage) },
+      { id: 'changes', label: 'changes', status: changesStatus },
+      { id: 'sessions', label: 'sessions', status: sessionsStatus },
+      { id: 'silent_harnesses', label: 'silent harnesses', status: sqlStatus(adoption) },
+    ];
+  }, [
+    actionsStatus.data,
+    actionsStatus.error,
+    actionsStatus.loading,
+    activeChangeEffects,
+    adoption,
+    changeSetsList.data,
+    changeSetsList.error,
+    changeSetsList.loading,
+    driftLatest,
+    failureClusters.data,
+    failureClusters.error,
+    failureClusters.errorCode,
+    failureClusters.loading,
+    hasSessionReview,
+    presenceReady,
+    serviceUsage,
+    sessions7d.data,
+    sessions7d.error,
+    sessions7d.errorCode,
+    sessions7d.loading,
+    tablePresence.error,
+    tablePresence.errorCode,
+    tablePresence.loading,
+  ]);
+
+  const attentionCheckSummary = useMemo(() => summarizeAttentionChecks(attentionChecks), [attentionChecks]);
+
+  const handleRetryUnchecked = useCallback(() => {
+    let needsSqlRetry = false;
+    for (const check of attentionChecks) {
+      if (check.status !== 'failed' && check.status !== 'not_permitted') continue;
+      if (check.id === 'spend_cap') {
+        actionsStatus.reload();
+      } else if (check.id === 'approvals') {
+        changeSetsList.reload();
+      } else {
+        needsSqlRetry = true;
+      }
+    }
+    if (needsSqlRetry) {
+      setSqlRetryNonce((n) => n + 1);
+    }
+  }, [actionsStatus, attentionChecks, changeSetsList]);
+
+  const handleRetrySql = useCallback(() => {
+    setSqlRetryNonce((n) => n + 1);
+  }, []);
 
   const coreAdoptionLoading = adoption.loading || serviceUsage.loading || gateway24h.loading;
   const coreAdoptionError = adoption.error || serviceUsage.error || gateway24h.error;
   const spendCardLoading = serviceUsageDaily.loading && serviceUsage.loading;
   const spendCardError = serviceUsageDaily.error && serviceUsage.error ? serviceUsage.error : null;
-  const attentionLoading =
-    attentionItems.length === 0 && (coreAdoptionLoading || sessions7d.loading || activeChangeEffects.loading);
   const changeDates = useMemo(() => changeRows.map((r) => r.recorded_at).filter(Boolean), [changeRows]);
+
+  // 4c S2: consolidate failed Home SQL query groups into ONE error banner with one Retry and raw details behind a disclosure.
+  const homeErrorGroup = useMemo(() => {
+    const failed: Array<{ id: string; label: string; raw: string }> = [];
+    if (workTypesError) failed.push({ id: 'value_runs', label: 'value evaluations', raw: workTypesError });
+    if (coreAdoptionError) failed.push({ id: 'adoption', label: 'adoption and spend', raw: coreAdoptionError });
+    if (sessions7d.error) failed.push({ id: 'sessions', label: 'sessions', raw: sessions7d.error });
+    if (spendCardError && !coreAdoptionError) {
+      failed.push({ id: 'gateway_activity', label: 'gateway activity', raw: spendCardError });
+    }
+    if (
+      benchmarkMetricsEffectiveError &&
+      !(tablePresence.error && benchmarkMetricsEffectiveError === tablePresence.error)
+    ) {
+      failed.push({ id: 'metrics', label: 'named metrics', raw: benchmarkMetricsEffectiveError });
+    }
+    return failed;
+  }, [
+    benchmarkMetricsEffectiveError,
+    coreAdoptionError,
+    sessions7d.error,
+    spendCardError,
+    tablePresence.error,
+    workTypesError,
+  ]);
 
   const silentNamesText = useMemo(() => {
     const names = adoptionStats.silentHarnesses.slice(0, 2).map((h) => escapeInvisibleChars(h.harness));
@@ -443,8 +595,10 @@ export function ValuePage() {
     : 'List price. Billing lags about a day.';
 
   const showMetricsSection =
-    Boolean(benchmarkMetricsEffectiveError) ||
-    (!benchmarkMetricsLoading && benchmarkMetricRows !== null && benchmarkMetricRows.length > 0);
+    !benchmarkMetricsLoading &&
+    !benchmarkMetricsEffectiveError &&
+    benchmarkMetricRows !== null &&
+    benchmarkMetricRows.length > 0;
 
   return (
     <div className="space-y-7">
@@ -455,13 +609,40 @@ export function ValuePage() {
           loading={workTypesLoading}
           sessions7dCount={adoptionStats.humanSessions7d}
           sessionsLoading={sessions7d.loading}
+          sessionsFailed={Boolean(sessions7d.error) && adoptionStats.humanSessions7d === null}
+          valueRunsFailed={Boolean(workTypesError)}
+          onRetryValueRuns={handleRetrySql}
           workTypeBars={workTypeBars}
         />
       </div>
 
-      {workTypesError && <KitBanner variant="risk" title={`Value evaluation query failed: ${workTypesError}`} />}
+      {/* Single consolidated error banner for failed Home query groups (4c S2, kit §8.2) */}
+      {homeErrorGroup.length > 0 && (
+        <div data-testid="home-error-banner">
+          <KitBanner
+            variant="risk"
+            title={`Couldn't load: ${homeErrorGroup.map((g) => g.label).join(', ')}.`}
+            action={
+              <Button type="button" variant="outline" size="sm" onClick={handleRetrySql}>
+                Retry
+              </Button>
+            }
+          >
+            <details data-testid="home-error-details" className="text-xs text-destructive">
+              <summary className="cursor-pointer font-medium">Show technical details</summary>
+              <ul className="mt-1.5 space-y-1 font-mono text-xs">
+                {homeErrorGroup.map((g) => (
+                  <li key={g.id}>
+                    {g.label}: {g.raw}
+                  </li>
+                ))}
+              </ul>
+            </details>
+          </KitBanner>
+        </div>
+      )}
 
-      {/* 2. Adoption and spend: 4 headline stats on the page background (no card wrapper, kit §9.1) */}
+      {/* 2. Adoption and spend: 4 headline stats on the page background (no card wrapper, one ⓘ for the group per 4c S4) */}
       <section aria-label="Adoption and spend" data-testid="home-adoption-section" className="space-y-4">
         <SectionEvidenceHeader
           title="Adoption and spend"
@@ -472,7 +653,9 @@ export function ValuePage() {
         />
 
         {coreAdoptionError && !adoptionStats.hasAnyActivity ? (
-          <KitBanner variant="risk" title={`Adoption query failed: ${coreAdoptionError}`} />
+          <p className="text-sm text-muted-foreground" data-testid="home-adoption-unavailable">
+            Adoption and spend data is unavailable. Retry above to reload.
+          </p>
         ) : !coreAdoptionLoading && !sessions7d.loading && !sessions7d.error && !adoptionStats.hasAnyActivity ? (
           <p className="text-sm text-muted-foreground" data-testid="value-empty-adoption">
             No developer activity yet. Usage rows arrive about 25 minutes after the first request.
@@ -486,7 +669,6 @@ export function ValuePage() {
               unknown={adoptionStats.activeDevs7d === null && !adoption.loading}
               unknownReason={adoption.error ? 'Adoption query unavailable' : 'No active developers in the last 7 days'}
               sub="Human developers, last 7 days"
-              source="cap_obs.gateway_daily"
             />
             <KpiCard
               label="Sessions"
@@ -509,7 +691,6 @@ export function ValuePage() {
                       : 'Loading sessions…'
                     : 'Sessions query unavailable'
               }
-              source="cap_obs.agent_sessions"
               asOf={sessions7d.asOf}
               refreshing={sessions7d.refreshing}
             />
@@ -521,7 +702,6 @@ export function ValuePage() {
               unknown={adoptionStats.costPerActiveDevDay === null && !adoption.loading}
               unknownReason={spendUnknownReason}
               sub={spendSubLine}
-              source="cap_obs.gateway_cost_daily"
             />
             <KpiCard
               label="Gateway success"
@@ -540,7 +720,6 @@ export function ValuePage() {
                   ? `Last 24 hours, ${count(adoptionStats.gwReqs)} requests`
                   : 'Requests unavailable'
               }
-              source="cap_obs.gateway_requests"
             />
           </div>
         )}
@@ -555,19 +734,21 @@ export function ValuePage() {
           changeDates={changeDates}
           loading={spendCardLoading}
           error={spendCardError}
+          suppressErrorBanner={homeErrorGroup.length > 0}
         />
         <AttentionList
           className="lg:col-span-5"
           title="Needs attention"
           items={attentionItems}
-          loading={attentionLoading}
+          loading={attentionCheckSummary.anyLoading}
           error={null}
+          uncheckedLabels={attentionCheckSummary.uncheckedLabels}
+          onRetryUnchecked={handleRetryUnchecked}
           emptyText="Nothing needs you right now."
-          overflowTo="/usage?view=fleet"
         />
       </div>
 
-      {/* 4. Your metrics (full-width non-table list, shown only when named metrics exist or query errored) */}
+      {/* 4. Your metrics (full-width non-table list, shown only when named metrics exist) */}
       {showMetricsSection && (
         <section
           aria-label="Your metrics"
@@ -585,68 +766,60 @@ export function ValuePage() {
             <SwrBadge asOf={benchmarkMetrics.asOf} refreshing={benchmarkMetrics.refreshing} />
           </div>
 
-          {benchmarkMetricsEffectiveError ? (
-            <div className="p-5">
-              <KitBanner variant="risk" title={`Named metrics failed to load: ${benchmarkMetricsEffectiveError}`} />
-            </div>
-          ) : (
-            <>
-              <ul className="divide-y divide-rule">
-                {(benchmarkMetricRows ?? []).map((m) => {
-                  const pp = m.delta !== null ? m.delta * 100 : null;
-                  const ppText = pp !== null ? `${pp > 0 ? '+' : ''}${pp.toFixed(1)} pp` : null;
-                  const changeLabel =
-                    ppText === null ? 'First run' : `${ppText} on ${count(m.latest.trial_count)} trials (report-only)`;
-                  const slotParts = [
-                    m.harness ? { key: 'harness', value: escapeInvisibleChars(m.harness) } : null,
-                    m.model ? { key: 'model', value: escapeInvisibleChars(shortModel(m.model)) } : null,
-                    m.reasoningEffort ? { key: 'reasoning', value: escapeInvisibleChars(m.reasoningEffort) } : null,
-                    m.variant ? { key: 'variant', value: escapeInvisibleChars(m.variant) } : null,
-                  ].filter((p): p is { key: string; value: string } => p !== null);
+          <ul className="divide-y divide-rule">
+            {(benchmarkMetricRows ?? []).map((m) => {
+              const pp = m.delta !== null ? m.delta * 100 : null;
+              const ppText = pp !== null ? `${pp > 0 ? '+' : ''}${pp.toFixed(1)} pp` : null;
+              const changeLabel =
+                ppText === null ? 'First run' : `${ppText} on ${count(m.latest.trial_count)} trials (report-only)`;
+              const slotParts = [
+                m.harness ? { key: 'harness', value: escapeInvisibleChars(m.harness) } : null,
+                m.model ? { key: 'model', value: escapeInvisibleChars(shortModel(m.model)) } : null,
+                m.reasoningEffort ? { key: 'reasoning', value: escapeInvisibleChars(m.reasoningEffort) } : null,
+                m.variant ? { key: 'variant', value: escapeInvisibleChars(m.variant) } : null,
+              ].filter((p): p is { key: string; value: string } => p !== null);
 
-                  return (
-                    <li key={m.key} className="flex flex-wrap items-start justify-between gap-4 px-5 py-3.5">
-                      <div className="min-w-0 flex-1 space-y-1">
-                        <div className="font-mono text-xs font-medium text-foreground">
-                          {escapeInvisibleChars(m.metricName)}
-                        </div>
-                        <div className="text-xs text-muted-foreground">{escapeInvisibleChars(m.suiteName)}</div>
-                        {slotParts.length > 0 && (
-                          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-xs text-muted-foreground">
-                            {slotParts.map((part) => (
-                              <span key={part.key}>{part.value}</span>
-                            ))}
-                          </div>
-                        )}
-                        {m.workTypeTags.length > 0 && (
-                          <div className="flex flex-wrap gap-1 pt-0.5">
-                            {m.workTypeTags.map((wt) => (
-                              <Badge key={wt} variant="secondary" className="text-xs font-mono">
-                                {escapeInvisibleChars(wt)}
-                              </Badge>
-                            ))}
-                          </div>
-                        )}
+              return (
+                <li key={m.key} className="flex flex-wrap items-start justify-between gap-4 px-5 py-3.5">
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="font-mono text-xs font-medium text-foreground">
+                      {escapeInvisibleChars(m.metricName)}
+                    </div>
+                    <div className="text-xs text-muted-foreground">{escapeInvisibleChars(m.suiteName)}</div>
+                    {slotParts.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-xs text-muted-foreground">
+                        {slotParts.map((part) => (
+                          <span key={part.key}>{part.value}</span>
+                        ))}
                       </div>
+                    )}
+                    {m.workTypeTags.length > 0 && (
+                      <div className="flex flex-wrap gap-1 pt-0.5">
+                        {m.workTypeTags.map((wt) => (
+                          <Badge key={wt} variant="secondary" className="text-xs font-mono">
+                            {escapeInvisibleChars(wt)}
+                          </Badge>
+                        ))}
+                      </div>
+                    )}
+                  </div>
 
-                      <div className="shrink-0 text-right space-y-1">
-                        <div className="flex items-center justify-end gap-2 tabular-nums">
-                          <Sparkline values={m.sparkline} />
-                          <span className="text-sm font-semibold text-foreground">
-                            {pct(m.latest.avg_score)} (n={count(m.latest.trial_count)})
-                          </span>
-                        </div>
-                        <div className="text-xs tabular-nums text-muted-foreground">{changeLabel}</div>
-                      </div>
-                    </li>
-                  );
-                })}
-              </ul>
-              <p className="border-t border-rule px-5 py-2.5 text-xs text-muted-foreground">
-                Hack marks made in review after a run was gated apply from that run&apos;s next gate.
-              </p>
-            </>
-          )}
+                  <div className="shrink-0 text-right space-y-1">
+                    <div className="flex items-center justify-end gap-2 tabular-nums">
+                      <Sparkline values={m.sparkline} />
+                      <span className="text-sm font-semibold text-foreground">
+                        {pct(m.latest.avg_score)} (n={count(m.latest.trial_count)})
+                      </span>
+                    </div>
+                    <div className="text-xs tabular-nums text-muted-foreground">{changeLabel}</div>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+          <p className="border-t border-rule px-5 py-2.5 text-xs text-muted-foreground">
+            Hack marks made in review after a run was gated apply from that run&apos;s next gate.
+          </p>
         </section>
       )}
     </div>
