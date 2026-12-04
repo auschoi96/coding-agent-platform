@@ -5,7 +5,7 @@ type TerminationCodeCode = jobs.TerminationCodeCode;
 
 export interface RunStatusDisplay {
   label: string;
-  tone: Tone;
+  tone: Tone | 'info';
 }
 
 const FAILED: RunStatusDisplay = { label: 'Failed', tone: 'bad' };
@@ -75,7 +75,7 @@ export function formatRunStatus(state: string, result: string | null): RunStatus
     return { label: 'Unknown', tone: 'neutral' };
   }
   if (Object.hasOwn(NON_TERMINAL_LABELS, state)) {
-    return { label: NON_TERMINAL_LABELS[state], tone: 'warn' };
+    return { label: NON_TERMINAL_LABELS[state], tone: 'info' };
   }
   return { label: 'Unknown', tone: 'neutral' };
 }

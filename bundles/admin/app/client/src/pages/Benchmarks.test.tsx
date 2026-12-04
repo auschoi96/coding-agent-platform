@@ -550,9 +550,10 @@ describe('BenchmarksPage (III-6 cluster deep-link)', () => {
     expect(html).toContain('Not run');
     expect(html).toContain('Unknown');
     // Non-error terminal states (USER_CANCELED, SKIPPED, CANCELED) must NOT render with destructive (red) classes,
-    // and non-terminal states (RUNNING) render with amber (warn) until Step 3's info chip.
+    // and non-terminal active states (RUNNING) render with the info tone (blue), not warn (amber).
     expect(html).toMatch(/bg-secondary[^>]*>Canceled</);
-    expect(html).toMatch(/bg-warning\/15[^>]*>.*?Running</);
+    expect(html).toMatch(/bg-info-subtle[^>]*>.*?Running</);
+    expect(html).not.toMatch(/bg-warning\/15[^>]*>.*?Running</);
     expect(html).toMatch(/bg-warning\/15[^>]*>.*?Not run</);
     expect(html).toMatch(/bg-warning\/15[^>]*>.*?Canceled by Databricks</);
     expect(html).toMatch(/bg-destructive\/12[^>]*>.*?Failed</);

@@ -335,10 +335,6 @@ export function ValuePage() {
       gated_at: string;
       avg_score: number;
       trial_count: number;
-      verdict: string | null;
-      card_verdict: string | null;
-      card_better: string | null;
-      trustedGate: boolean;
     };
 
     const grouped = new Map<
@@ -388,10 +384,6 @@ export function ValuePage() {
         gated_at: wt?.gated_at ?? '',
         avg_score: m.avg_score,
         trial_count: m.trial_count,
-        verdict: wt?.verdict ?? null,
-        card_verdict: wt?.card_verdict ?? null,
-        card_better: wt?.card_better ?? null,
-        trustedGate: Boolean(wt),
       });
     }
 
@@ -404,14 +396,6 @@ export function ValuePage() {
         const latest = sortedAsc[sortedAsc.length - 1];
         const prev = sortedAsc.length >= 2 ? sortedAsc[sortedAsc.length - 2] : null;
         const delta = prev ? latest.avg_score - prev.avg_score : null;
-        const v = latest.trustedGate
-          ? gateVerdict({
-              verdict: latest.verdict,
-              card_verdict: latest.card_verdict,
-              card_better: latest.card_better,
-            })
-          : null;
-        const canSayImproved = delta !== null && delta > 0 && (v?.rung === 'better' || v?.rung === 'safe');
         return {
           key: g.key,
           suiteSlug: g.suiteSlug,
@@ -426,7 +410,6 @@ export function ValuePage() {
           sparkline: sortedAsc.map((p) => p.avg_score),
           latest,
           delta,
-          canSayImproved,
         };
       })
       .sort((a, b) => {
@@ -712,13 +695,7 @@ export function ValuePage() {
       ) : (
         <Panel
           title="Adoption & spend"
-          evidenceChip={
-            adoptionStats.partlyPriced ? (
-              <EvidenceChip level="Partial" note="some models unpriced" />
-            ) : (
-              <EvidenceChip level="Observed" />
-            )
-          }
+          evidenceChip={<EvidenceChip level="Observed" />}
           description="Active human developers, 7-day sessions, observed gateway list cost per active developer-day, model mix, and 30-day skill & MCP use."
           source="cap_obs.gateway_daily, cap_obs.gateway_cost_daily, cap_obs.gateway_requests, cap_obs.agent_sessions"
           icon={<TrendingUp />}
@@ -768,15 +745,16 @@ export function ValuePage() {
                   <KpiCard
                     label="Spend / active dev / day"
                     value={adoptionStats.costPerActiveDevDay !== null ? money(adoptionStats.costPerActiveDevDay) : null}
+                    partial={adoptionStats.partlyPriced}
                     unknown={adoptionStats.costPerActiveDevDay === null}
                     unknownReason={
                       adoptionStats.partlyPriced
-                        ? 'Observed gateway list cost (7d completed UTC days, partly priced)'
+                        ? 'Observed gateway list cost (7d completed UTC days, partly priced: some models unpriced)'
                         : 'Observed gateway list cost (7d completed UTC days)'
                     }
                     sub={
                       adoptionStats.partlyPriced
-                        ? 'Observed gateway list cost (7d completed UTC days, partly priced)'
+                        ? 'Observed gateway list cost (7d completed UTC days, partly priced: some models unpriced)'
                         : 'Observed gateway list cost (7d completed UTC days)'
                     }
                     source="cap_obs.gateway_cost_daily"
@@ -1191,7 +1169,7 @@ export function ValuePage() {
           <Panel
             title="Your metrics"
             description="Custom capability metrics from gated value-suite runs (the overall gate verdict still uses task scores and integrity checks)."
-            source="cap_evals.harbor_trials (metric.*)"
+            source="cap_evals.harbor_trials (metric.*). Named metrics are report-only. The gate judges the pass rate, not this metric. The change is from the previous run of this group."
             icon={<Target />}
             iconTone="good"
             asOf={benchmarkMetrics.asOf}
@@ -1226,17 +1204,15 @@ export function ValuePage() {
                         const pp = m.delta !== null ? m.delta * 100 : null;
                         const ppText = pp !== null ? `${pp > 0 ? '+' : ''}${pp.toFixed(1)} pp` : null;
                         const changeLabel =
-                          ppText === null
-                            ? '—'
-                            : m.canSayImproved
-                              ? `improved ${ppText} (n=${count(m.latest.trial_count)})`
-                              : `${ppText} — measured on ${count(m.latest.trial_count)} trials`;
+                          ppText === null ? '—' : `${ppText} on ${count(m.latest.trial_count)} trials (report-only)`;
                         const slotParts = [
-                          m.harness ? escapeInvisibleChars(m.harness) : null,
-                          m.model ? escapeInvisibleChars(shortModel(m.model)) : null,
-                          m.reasoningEffort ? escapeInvisibleChars(m.reasoningEffort) : null,
-                          m.variant ? escapeInvisibleChars(m.variant) : null,
-                        ].filter(Boolean);
+                          m.harness ? { key: 'harness', value: escapeInvisibleChars(m.harness) } : null,
+                          m.model ? { key: 'model', value: escapeInvisibleChars(shortModel(m.model)) } : null,
+                          m.reasoningEffort
+                            ? { key: 'reasoning', value: escapeInvisibleChars(m.reasoningEffort) }
+                            : null,
+                          m.variant ? { key: 'variant', value: escapeInvisibleChars(m.variant) } : null,
+                        ].filter((p): p is { key: string; value: string } => p !== null);
                         return (
                           <TableRow key={m.key}>
                             <TableCell className="pl-4 align-top">
@@ -1247,8 +1223,10 @@ export function ValuePage() {
                             <TableCell className="align-top">
                               <div className="text-xs text-foreground">{escapeInvisibleChars(m.suiteName)}</div>
                               {slotParts.length > 0 && (
-                                <div className="mt-0.5 font-mono text-[11px] text-muted-foreground">
-                                  {slotParts.join(' · ')}
+                                <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px] text-muted-foreground">
+                                  {slotParts.map((part) => (
+                                    <span key={part.key}>{part.value}</span>
+                                  ))}
                                 </div>
                               )}
                               {m.workTypeTags.length > 0 && (

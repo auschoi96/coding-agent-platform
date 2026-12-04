@@ -62,7 +62,7 @@ describe('formatRunStatus (Jobs 2.2 label + tone table)', () => {
     expect(formatRunStatus('TERMINATED', '')).toEqual({ label: 'Unknown', tone: 'neutral' });
   });
 
-  it('maps all non-terminal states to plain labels with warn tone and unmapped states to Unknown (neutral)', () => {
+  it('maps all non-terminal states to plain labels with info tone and unmapped states to Unknown (neutral)', () => {
     const nonTerminal: ReadonlyArray<readonly [string, string]> = [
       ['QUEUED', 'Queued'],
       ['PENDING', 'Pending'],
@@ -72,7 +72,7 @@ describe('formatRunStatus (Jobs 2.2 label + tone table)', () => {
       ['TERMINATING', 'Finishing'],
     ];
     for (const [state, label] of nonTerminal) {
-      expect(formatRunStatus(state, null), state).toEqual({ label, tone: 'warn' });
+      expect(formatRunStatus(state, null), state).toEqual({ label, tone: 'info' });
     }
     expect(formatRunStatus('FUTURE_STATE', 'SOME_CODE')).toEqual({ label: 'Unknown', tone: 'neutral' });
   });
