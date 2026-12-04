@@ -64,7 +64,7 @@ export function formatRunStatus(state: string, result: string | null): RunStatus
     if (Object.hasOwn(TERMINATION_CODE_DISPLAY, result)) {
       return TERMINATION_CODE_DISPLAY[result as TerminationCodeCode];
     }
-    return FAILED;
+    return { label: 'Unknown', tone: 'neutral' };
   }
   if (Object.hasOwn(NON_TERMINAL_LABELS, state)) {
     return { label: NON_TERMINAL_LABELS[state], tone: 'warn' };

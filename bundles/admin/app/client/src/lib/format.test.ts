@@ -471,4 +471,38 @@ describe('format', () => {
     expect(noJobWithRows?.headline).not.toMatch(/\bon\b/i);
     expect(noJobWithRows?.headline).not.toContain('Nightly check: on');
   });
+
+  it('S1: handles undefined, null, and non-string label/row cells defensively without throwing', () => {
+    // Malformed comparison row where run_id or labels arrive undefined / non-string from analytics JSON_ARRAY
+    const malformedRows = [
+      {
+        run_id: undefined as unknown as string,
+        card_comparison: 'cmp-1',
+        card_arm: null,
+      },
+      {
+        run_id: 'cmp-1-cand',
+        card_comparison: 'cmp-1',
+        card_arm: { bad: true } as unknown as string,
+      },
+    ];
+    const grouped = groupGateRows(malformedRows);
+    expect(grouped).toHaveLength(1);
+    expect(grouped[0].kind).toBe('comparison');
+    if (grouped[0].kind === 'comparison') {
+      expect(grouped[0].rows.map((r) => r.arm)).toEqual(['—', 'cand']);
+    }
+
+    const v = gateVerdict({
+      verdict: { bad: 1 } as unknown as string,
+      card_verdict: 42 as unknown as string,
+      card_better: true as unknown as string,
+      card_costs_more: ['bad'] as unknown as string,
+      card_margin: null,
+    });
+    expect(v.label).toBe('—');
+    expect(v.tone).toBe('neutral');
+    expect(shortModel(123 as unknown as string)).toBe('—');
+    expect(ago({} as unknown as string)).toBe('never');
+  });
 });

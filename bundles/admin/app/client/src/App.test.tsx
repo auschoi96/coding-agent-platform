@@ -15,17 +15,25 @@ const TEST_KIT: ContextView = {
   user: 'admin@example.com',
 };
 
+interface CapturedRoute {
+  path?: string;
+  element?: ReactNode;
+  errorElement?: ReactNode;
+  children?: CapturedRoute[];
+}
+
 const mockLocation = vi.hoisted(() => ({ pathname: '/', search: '', hash: '' }));
 const mockParams = vi.hoisted(() => ({ id: 'chg-demo-1' }));
-const capturedRoutes = vi.hoisted(() => [] as Array<{ children?: Array<{ path?: string; element?: ReactNode }> }>);
+const mockNavigate = vi.hoisted(() => vi.fn());
+const capturedRoutes = vi.hoisted(() => [] as CapturedRoute[]);
 const capturedNavLinks = vi.hoisted(() => [] as Array<{ to: string; label: string }>);
 
 vi.mock('react-router', () => ({
-  createBrowserRouter: (routes: Array<{ children?: Array<{ path?: string; element?: ReactNode }> }>) => {
+  createBrowserRouter: (routes: CapturedRoute[]) => {
     capturedRoutes.splice(0, capturedRoutes.length, ...routes);
     return routes;
   },
-  RouterProvider: ({ router }: { router: Array<{ element: ReactNode }> }) => router[0]?.element ?? null,
+  RouterProvider: ({ router }: { router: CapturedRoute[] }) => router[0]?.element ?? null,
   Navigate: ({
     to,
     replace,
@@ -46,18 +54,18 @@ vi.mock('react-router', () => ({
   },
   Outlet: () => <div data-testid="outlet" />,
   useLocation: () => mockLocation,
-  useNavigate: () => vi.fn(),
+  useNavigate: () => mockNavigate,
   useParams: () => mockParams,
   useSearchParams: () => [new URLSearchParams(mockLocation.search), vi.fn()],
 }));
 
 vi.mock('@databricks/appkit-ui/react', () => {
-  const passthrough = (tag: 'div' | 'span' | 'button') =>
+  const passthrough = (tag: 'div' | 'span' | 'button' | 'main') =>
     function MockUi({ children, ...rest }: { children?: ReactNode; [k: string]: unknown }) {
       const Tag = tag;
       const domProps: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(rest)) {
-        if (k === 'className' || k.startsWith('data-') || k.startsWith('aria-')) {
+        if (k === 'className' || k.startsWith('data-') || k.startsWith('aria-') || k === 'onClick') {
           domProps[k] = v;
         }
       }
@@ -87,7 +95,7 @@ vi.mock('@databricks/appkit-ui/react', () => {
     SidebarContent: passthrough('div'),
     SidebarFooter: passthrough('div'),
     SidebarHeader: passthrough('div'),
-    SidebarInset: passthrough('div'),
+    SidebarInset: passthrough('main'),
     SidebarMenu: passthrough('div'),
     SidebarMenuButton: passthrough('button'),
     SidebarMenuItem: passthrough('div'),
@@ -129,7 +137,12 @@ vi.mock('lucide-react', () => {
 });
 
 vi.mock('@/components/ui', () => ({
-  Failed: () => <div>failed</div>,
+  Failed: ({ error, nextAction }: { error?: string; nextAction?: string }) => (
+    <div data-testid="failed-alert">
+      <span>{error ?? 'failed'}</span>
+      {nextAction && <span>{nextAction}</span>}
+    </div>
+  ),
   Loading: () => <div>loading</div>,
 }));
 
@@ -162,7 +175,7 @@ vi.mock('./pages/ChangeSets', () => ({ ChangeSetsPage: () => <div data-page="cha
 vi.mock('./pages/ChangeSet', () => ({ ChangeSetPage: () => <div data-page="change-set-detail" /> }));
 vi.mock('./pages/Benchmarks', () => ({ BenchmarksPage: () => <div data-page="benchmarks" /> }));
 
-import App from './App';
+import App, { RouteErrorFallback } from './App';
 
 describe('App shell, 5-item nav, redirects, and warehouse warm-up wiring', () => {
   let dom: ReturnType<typeof installTestDom>;
@@ -235,6 +248,29 @@ describe('App shell, 5-item nav, redirects, and warehouse warm-up wiring', () =>
     expect(headerMatch![0]).toContain('Switch to dark theme');
     expect(headerMatch![0]).toContain('Replay tour');
     expect(headerMatch![0]).toContain('tables, config and deploy state are read as you');
+    // Single <main> landmark: AppKit's SidebarInset owns <main>; no nested <main> inside Layout.
+    expect(html.match(/<main\b/g)?.length).toBe(1);
+  });
+
+  it('S1: configures a shell-preserving route errorElement showing "This page failed to load" with Retry and no stack trace', () => {
+    renderToStaticMarkup(<App />);
+    const layoutRoute = capturedRoutes[0];
+    expect(layoutRoute?.errorElement).toBeDefined();
+    const boundaryRoute = layoutRoute?.children?.[0];
+    expect(boundaryRoute?.errorElement).toBeDefined();
+    expect(boundaryRoute?.children?.length).toBeGreaterThan(0);
+
+    const html = renderToStaticMarkup(<>{boundaryRoute!.errorElement}</>);
+    expect(html).toContain('This page failed to load');
+    expect(html).toContain('Retry');
+    expect(html).not.toContain('Unexpected Application Error');
+    expect(html).not.toContain('Hey developer');
+    expect(html).not.toContain('Error:');
+
+    const retryFn = vi.fn();
+    const fallbackHtml = renderToStaticMarkup(<RouteErrorFallback onRetry={retryFn} />);
+    expect(fallbackHtml).toContain('This page failed to load');
+    expect(fallbackHtml).toContain('Retry');
   });
 
   it('B5/Q3: renders env target and catalog once in sidebar footer only, with no unverified approver claim', () => {
@@ -251,7 +287,7 @@ describe('App shell, 5-item nav, redirects, and warehouse warm-up wiring', () =>
 
   it('maps every hub route to its expected default view (preserving old /evals and /changes landing views) and supports ?view= switching', () => {
     renderToStaticMarkup(<App />);
-    const children = capturedRoutes[0]?.children ?? [];
+    const children = capturedRoutes[0]?.children?.[0]?.children ?? [];
 
     const renderRoute = (path: string, search = '') => {
       mockLocation.pathname = path;
@@ -282,7 +318,7 @@ describe('App shell, 5-item nav, redirects, and warehouse warm-up wiring', () =>
 
   it('B11: redirects every old route while preserving search params and hash', () => {
     renderToStaticMarkup(<App />);
-    const children = capturedRoutes[0]?.children ?? [];
+    const children = capturedRoutes[0]?.children?.[0]?.children ?? [];
 
     const checkRedirect = (from: string, search: string, hash: string, expected: string) => {
       mockLocation.pathname = from;

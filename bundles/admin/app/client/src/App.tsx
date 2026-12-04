@@ -6,6 +6,7 @@ import {
   Outlet,
   RouterProvider,
   useLocation,
+  useNavigate,
   useParams,
   useSearchParams,
 } from 'react-router';
@@ -301,9 +302,9 @@ function Layout() {
             </div>
           </header>
 
-          <main className="flex-1 w-full max-w-[1160px] mx-auto px-4 py-6 md:px-8">
+          <div className="flex-1 w-full max-w-[1160px] mx-auto px-4 py-6 md:px-8">
             <Outlet />
-          </main>
+          </div>
 
           <CommandPalette open={paletteOpen} onOpenChange={setPaletteOpen} onAskAssistant={openAssistantWithPrompt} />
           <AssistantDrawer
@@ -320,21 +321,46 @@ function Layout() {
   );
 }
 
+/**
+ * Route-level error fallback rendered inside the Layout shell so any unexpected page render
+ * exception keeps navigation intact and never exposes React Router's raw stack-trace page.
+ */
+export function RouteErrorFallback({ onRetry }: { onRetry?: () => void }) {
+  const navigate = useNavigate();
+  const handleRetry = onRetry ?? (() => navigate(0));
+  return (
+    <div className="space-y-4" role="alert" data-testid="route-error-fallback">
+      <Failed error="This page failed to load" nextAction="Try again, or pick another view from the sidebar." />
+      <div>
+        <Button type="button" variant="outline" size="sm" onClick={handleRetry}>
+          Retry
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 const router = createBrowserRouter([
   {
     element: <Layout />,
+    errorElement: <RouteErrorFallback />,
     children: [
-      { path: '/', element: <ValuePage /> },
-      { path: '/usage', element: <UsageHub /> },
-      { path: '/catalog', element: <PartsPage /> },
-      { path: '/evals', element: <EvalsHub /> },
-      { path: '/changes', element: <ChangesHub /> },
-      { path: '/changes/:id', element: <ChangeSetPage /> },
-      ...OLD_ROUTE_REDIRECTS.map(({ from, toPath, defaultParams }) => ({
-        path: from,
-        element: <PreserveRedirect toPath={toPath} defaultParams={defaultParams} />,
-      })),
-      { path: '/change-sets/:id', element: <RedirectChangeSetDetail /> },
+      {
+        errorElement: <RouteErrorFallback />,
+        children: [
+          { path: '/', element: <ValuePage /> },
+          { path: '/usage', element: <UsageHub /> },
+          { path: '/catalog', element: <PartsPage /> },
+          { path: '/evals', element: <EvalsHub /> },
+          { path: '/changes', element: <ChangesHub /> },
+          { path: '/changes/:id', element: <ChangeSetPage /> },
+          ...OLD_ROUTE_REDIRECTS.map(({ from, toPath, defaultParams }) => ({
+            path: from,
+            element: <PreserveRedirect toPath={toPath} defaultParams={defaultParams} />,
+          })),
+          { path: '/change-sets/:id', element: <RedirectChangeSetDetail /> },
+        ],
+      },
     ],
   },
 ]);

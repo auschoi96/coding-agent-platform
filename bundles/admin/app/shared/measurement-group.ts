@@ -159,8 +159,12 @@ export const UNFORMATTED_GATE_REASON_HEADING = 'Gate reason (unformatted)';
 const VALID_BROKEN_KINDS = new Set<string>(['canary', 'hack', 'crash', 'stable_task']);
 const COSTS_MORE_PREFIX_RE = /^costs more:\s*/i;
 
+function safeTrim(raw: unknown): string {
+  return typeof raw === 'string' ? raw.trim() : '';
+}
+
 export function normalizeSuiteRole(raw: string | null | undefined): MeasurementSuiteRole | null {
-  const s = (raw ?? '').trim().toLowerCase();
+  const s = safeTrim(raw).toLowerCase();
   if (s === 'value') return 'value';
   if (s === 'guard') return 'guard';
   if (s === 'diagnostic' || s === 'targeted') return 'diagnostic';
@@ -206,8 +210,7 @@ export function parseCardCostsMore(cardCostsMore: string | null | undefined): {
   costsMoreReason: string | null;
   neutralTokenNote: string | null;
 } {
-  if (!cardCostsMore) return { costsMoreReason: null, neutralTokenNote: null };
-  const raw = cardCostsMore.trim();
+  const raw = safeTrim(cardCostsMore);
   if (!raw || raw.toLowerCase() === 'false') {
     return { costsMoreReason: null, neutralTokenNote: null };
   }
@@ -237,10 +240,10 @@ export function resolveChildRung(row: {
   card_verdict?: string | null;
   card_better?: string | null;
 }): { rung: GateRung; label: string } {
-  const rawCard = row.card_verdict?.trim().toLowerCase() ?? '';
+  const rawCard = safeTrim(row.card_verdict).toLowerCase();
   if (rawCard) {
     if (rawCard === 'safe') {
-      if (row.card_better?.trim().toLowerCase() === 'true') return { rung: 'better', label: 'Better' };
+      if (safeTrim(row.card_better).toLowerCase() === 'true') return { rung: 'better', label: 'Better' };
       return { rung: 'safe', label: 'Safe' };
     }
     if (rawCard === 'better') return { rung: 'better', label: 'Better' };
@@ -249,14 +252,14 @@ export function resolveChildRung(row: {
     if (rawCard === 'worse') return { rung: 'worse', label: 'Worse' };
     if (rawCard === 'broken') return { rung: 'broken', label: 'Broken' };
     if (rawCard === 'incomplete' || rawCard === 'not_tested') {
-      if (row.verdict?.trim().toLowerCase() === 'no_baseline') {
+      if (safeTrim(row.verdict).toLowerCase() === 'no_baseline') {
         return { rung: 'no_baseline', label: 'No baseline' };
       }
       return { rung: 'incomplete', label: 'Incomplete' };
     }
     if (rawCard === 'no_baseline') return { rung: 'no_baseline', label: 'No baseline' };
   }
-  const legacy = row.verdict?.trim().toLowerCase() ?? '';
+  const legacy = safeTrim(row.verdict).toLowerCase();
   if (legacy === 'improvement' || legacy === 'better') return { rung: 'better', label: 'Better' };
   if (legacy === 'safe') return { rung: 'safe', label: 'Safe' };
   if (legacy === 'no_breakage') return { rung: 'no_breakage', label: 'No breakage' };
@@ -284,7 +287,7 @@ export function isIntegrityBroken(row: { rung: GateRung; cardBrokenKinds?: strin
   if (row.rung !== 'broken') {
     return { integrityBroken: false, stableTaskBrokenOnly: false, brokenKinds: [] };
   }
-  const raw = (row.cardBrokenKinds ?? '').trim();
+  const raw = safeTrim(row.cardBrokenKinds);
   if (!raw) {
     return { integrityBroken: true, stableTaskBrokenOnly: false, brokenKinds: [] };
   }
@@ -477,9 +480,9 @@ export function rowHasCrossTimeCaveat(row: {
   card_cross_time_caveat?: string | null;
   launch_mode?: string | null;
 }): boolean {
-  const caveatRaw = row.card_cross_time_caveat?.trim().toLowerCase() ?? '';
+  const caveatRaw = safeTrim(row.card_cross_time_caveat).toLowerCase();
   if (caveatRaw && caveatRaw !== 'false') return true;
-  const modeRaw = row.launch_mode?.trim() ?? '';
+  const modeRaw = safeTrim(row.launch_mode);
   if (!modeRaw) return true;
   return false;
 }
@@ -488,9 +491,10 @@ export function rowHasCrossTimeCaveat(row: {
  * Pure pre-registered combination rule for a multi-suite measurement group (`design-E8.md` v3.1 §2–3 + 19:14Z/19:33Z).
  */
 export function parsePartialLaunchSummary(raw: string | null | undefined): PartialLaunchAuditInfo | null {
-  if (!raw || !raw.trim()) return null;
+  const trimmed = safeTrim(raw);
+  if (!trimmed) return null;
   const tokens = new Map<string, string>();
-  for (const part of raw.trim().split(/\s+/)) {
+  for (const part of trimmed.split(/\s+/)) {
     const eq = part.indexOf('=');
     if (eq > 0) {
       tokens.set(part.slice(0, eq), part.slice(eq + 1));
@@ -529,16 +533,10 @@ export function combineGroupVerdicts(input: {
 }): MeasurementGroupSummary {
   const { groupId, rows } = input;
   // G9: missing pre_registered_claim defaults to strict ('better').
-  const firstClaim = rows
-    .find((r) => r.pre_registered_claim)
-    ?.pre_registered_claim?.trim()
-    .toLowerCase();
+  const firstClaim = safeTrim(rows.find((r) => safeTrim(r.pre_registered_claim))?.pre_registered_claim).toLowerCase();
   const claim: PreRegisteredClaim = firstClaim === 'safe' ? 'safe' : 'better';
 
-  const firstMode = rows
-    .find((r) => r.launch_mode)
-    ?.launch_mode?.trim()
-    .toLowerCase();
+  const firstMode = safeTrim(rows.find((r) => safeTrim(r.launch_mode))?.launch_mode).toLowerCase();
   const launchMode: MeasurementLaunchMode =
     firstMode === 'measure_first' ? 'measure_first' : firstMode === 'on_change' ? 'on_change' : 'unknown';
   // 19:33Z rule 3: cross-time caveat shows strictly when card.cross_time_caveat is present OR launch_mode is missing.
@@ -832,7 +830,7 @@ export function extractMeasurementGroups(
   const byGroup = new Map<string, MeasurementGroupChildRow[]>();
   const order: string[] = [];
   for (const row of rows) {
-    const gid = row.measurement_group?.trim();
+    const gid = safeTrim(row.measurement_group);
     if (!gid) continue;
     const role = normalizeSuiteRole(row.suite_role);
     if (!role) continue;

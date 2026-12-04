@@ -207,7 +207,7 @@ describe('GuidedTour contract tests — every TOUR_STOPS target exists on its pa
   });
 });
 
-describe('GuidedTour & HelpMenu behavioural tests (createRoot + act)', () => {
+describe('GuidedTour & AccountMenu behavioural tests (createRoot + act)', () => {
   let store: MemoryStorage;
   let dom: ReturnType<typeof installTestDom>;
 

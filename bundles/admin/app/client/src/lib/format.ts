@@ -37,13 +37,13 @@ export function signed(v: unknown, digits = 2): string {
 }
 
 export function utc(ts: string | null | undefined): string {
-  if (!ts) return '—';
+  if (typeof ts !== 'string' || !ts) return '—';
   const d = new Date(ts);
   return Number.isNaN(d.getTime()) ? ts : `${d.toISOString().slice(0, 16).replace('T', ' ')}Z`;
 }
 
 export function ago(ts: string | null | undefined, now: number = Date.now()): string {
-  if (!ts) return 'never';
+  if (typeof ts !== 'string' || !ts) return 'never';
   const t = new Date(ts).getTime();
   if (Number.isNaN(t)) return ts;
   const min = Math.round((now - t) / 60000);
@@ -113,16 +113,16 @@ export function runTiming(r: RunTimes, now: string = new Date().toISOString()) {
   return { duration: first, state: r.result_state, note: `repaired; first ${firstResult}` };
 }
 
-export const sha = (v: string | null | undefined): string => (v ? v.slice(0, 7) : '—');
+export const sha = (v: string | null | undefined): string => (typeof v === 'string' && v ? v.slice(0, 7) : '—');
 
 // "<catalog>.cap_gateway.coding_default" → "coding_default"; "system.ai.x" stays as is.
 export function shortModel(v: string | null | undefined): string {
-  if (!v) return '—';
+  if (typeof v !== 'string' || !v) return '—';
   return v.includes('.cap_gateway.') ? v.slice(v.lastIndexOf('.') + 1) : v;
 }
 
 export function agentLabel(v: string | null | undefined): string {
-  if (!v) return '—';
+  if (typeof v !== 'string' || !v) return '—';
   return v
     .replace(/^CODING_AGENT_/, '')
     .toLowerCase()
@@ -169,7 +169,7 @@ export function splitCostsMoreNotes(cardCostsMore: string | null | undefined): {
   costsMore: string | null;
   tokenNote: string | null;
 } {
-  if (!cardCostsMore) return { costsMore: null, tokenNote: null };
+  if (typeof cardCostsMore !== 'string' || !cardCostsMore) return { costsMore: null, tokenNote: null };
   const raw = cardCostsMore.trim();
   if (!raw || raw.toLowerCase() === 'false') {
     return { costsMore: null, tokenNote: null };
@@ -213,14 +213,14 @@ function marginPoints(cardMargin: string | null | undefined): number | null {
 // Resolve a gate row's M16 ladder rung (labels['card.*']), with null-safe fallback to legacy harbor_gate_results.verdict for older rows.
 export function gateVerdict(row: GateVerdictInput): GateVerdictDisplay {
   const { costsMore, tokenNote } = splitCostsMoreNotes(row.card_costs_more);
-  const rawRung = row.card_verdict?.trim().toLowerCase() || null;
+  const rawRung = typeof row.card_verdict === 'string' ? row.card_verdict.trim().toLowerCase() || null : null;
   const marginPts = marginPoints(row.card_margin);
   const attach = (d: Omit<GateVerdictDisplay, 'tokenNote'>): GateVerdictDisplay =>
     tokenNote ? { ...d, tokenNote } : d;
 
   if (rawRung) {
     if (rawRung === 'safe') {
-      if (row.card_better?.trim().toLowerCase() === 'true') {
+      if (typeof row.card_better === 'string' && row.card_better.trim().toLowerCase() === 'true') {
         return attach({
           rung: 'better',
           label: 'Better',
@@ -318,7 +318,7 @@ export function gateVerdict(row: GateVerdictInput): GateVerdictDisplay {
   }
 
   // Legacy rows written before M16 PR-J have no card.* labels.
-  const legacy = row.verdict ?? '';
+  const legacy = typeof row.verdict === 'string' ? row.verdict : '';
   const legacyLabels: Record<string, { label: string; tooltip: string }> = {
     improvement: { label: 'Improvement', tooltip: 'Pass rate improved over baseline (legacy verdict).' },
     no_detectable_change: {
@@ -349,8 +349,9 @@ export type GateDisplayEntry<T extends ComparisonRowLike> =
   | { kind: 'single'; row: T }
   | { kind: 'comparison'; comparisonId: string; rows: Array<{ row: T; arm: string; isCurrent: boolean }> };
 
-function presentLabel(v: string | null | undefined): string | null {
-  const trimmed = v?.trim();
+function presentLabel(v: unknown): string | null {
+  if (typeof v !== 'string') return null;
+  const trimmed = v.trim();
   if (!trimmed || trimmed.toLowerCase() === 'none') return null;
   return trimmed;
 }
@@ -367,7 +368,7 @@ export function groupGateRows<T extends ComparisonRowLike>(rows: readonly T[]): 
   const groupIdOf = (r: T): string | null => {
     const comp = presentLabel(r.card_comparison);
     if (comp) return comp;
-    if (referencedParents.has(r.run_id)) return r.run_id;
+    if (typeof r.run_id === 'string' && referencedParents.has(r.run_id)) return r.run_id;
     return null;
   };
 
@@ -397,14 +398,15 @@ export function groupGateRows<T extends ComparisonRowLike>(rows: readonly T[]): 
     }
     const members = buckets.get(item.comparisonId) ?? [];
     const annotated = members.map((row) => {
+      const runId = typeof row.run_id === 'string' ? row.run_id : '';
       const explicitArm = presentLabel(row.card_arm);
-      const isCurrent = explicitArm === 'current' || (!explicitArm && row.run_id === item.comparisonId);
+      const isCurrent = explicitArm === 'current' || (!explicitArm && runId === item.comparisonId);
       const fallbackArm =
-        row.run_id === item.comparisonId
+        runId === item.comparisonId
           ? 'current'
-          : row.run_id.startsWith(`${item.comparisonId}-`)
-            ? row.run_id.slice(item.comparisonId.length + 1)
-            : row.run_id;
+          : runId.startsWith(`${item.comparisonId}-`)
+            ? runId.slice(item.comparisonId.length + 1)
+            : runId || '—';
       return { row, arm: explicitArm || fallbackArm, isCurrent };
     });
     annotated.sort((a, b) => {

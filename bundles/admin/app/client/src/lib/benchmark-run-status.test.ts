@@ -37,7 +37,7 @@ const ALL_SDK_TERMINATION_CODES: ReadonlyArray<readonly [string, RunStatusDispla
 ];
 
 describe('formatRunStatus (Jobs 2.2 label + tone table)', () => {
-  it('maps all 25 SDK TerminationCodeCode values plus BREAKING_CHANGE and an unknown code to exact label and tone', () => {
+  it('maps all 25 SDK TerminationCodeCode values to exact label and tone, and unknown runtime codes to Unknown (neutral)', () => {
     expect(ALL_SDK_TERMINATION_CODES).toHaveLength(25);
     expect(Object.keys(TERMINATION_CODE_DISPLAY).sort()).toEqual(
       ALL_SDK_TERMINATION_CODES.map(([code]) => code).sort()
@@ -45,8 +45,8 @@ describe('formatRunStatus (Jobs 2.2 label + tone table)', () => {
 
     const cases: ReadonlyArray<readonly [string, RunStatusDisplay]> = [
       ...ALL_SDK_TERMINATION_CODES,
-      ['BREAKING_CHANGE', { label: 'Failed', tone: 'bad' }],
-      ['SOME_FUTURE_TERMINATION_CODE', { label: 'Failed', tone: 'bad' }],
+      ['BREAKING_CHANGE', { label: 'Unknown', tone: 'neutral' }],
+      ['SOME_FUTURE_TERMINATION_CODE', { label: 'Unknown', tone: 'neutral' }],
     ];
 
     for (const [code, expected] of cases) {
