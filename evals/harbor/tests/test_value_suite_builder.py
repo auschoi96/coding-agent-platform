@@ -757,3 +757,159 @@ def test_wp38_session_issue_rules_and_safe_expiry_defaults_for_outcome_and_issue
     assert iss_q["rule_unconfirmed"] == 1
     assert iss_q["by_value"] == {"unreviewed": 1, "stuck_or_looping": 1, "none": 1}
     assert iss_q["by_rule"] == {"rule:looped": 1}
+
+
+def _is_valid_automated_answered_by(val: str) -> bool:
+    s = str(val or "").strip()
+    return s == "expiry_default" or s.startswith("rule:") or s.startswith("judge:")
+
+
+def _ast_check_automated_expectation_writers(source: str, filename: str, module_consts: dict[str, str]) -> list[str]:
+    """AST guard (WP3.8-lite M17 residual): flag any automated kit code writing an integrity_review / session_review
+    expectation without an explicit `rule:`, `expiry_default`, or `judge:` `answered_by` stamp."""
+    import ast
+
+    review_questions = {"integrity_verdict", "offline_testable", "session_outcome", "session_issue"}
+    tree = ast.parse(source, filename=filename)
+    problems: list[str] = []
+
+    def _resolve_str(node: ast.AST | None) -> str | None:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value
+        if isinstance(node, ast.Name) and node.id in module_consts:
+            return module_consts[node.id]
+        if isinstance(node, ast.JoinedStr):
+            # e.g. f"judge:{name}@{ver}" or f"rule:{rid}" -> check static prefix
+            if node.values and isinstance(node.values[0], ast.Constant) and isinstance(node.values[0].value, str):
+                return node.values[0].value
+        return None
+
+    def _check_expectation_dict(d: ast.Dict, context: str) -> None:
+        keys = {
+            k.value: v
+            for k, v in zip(d.keys, d.values, strict=True)
+            if isinstance(k, ast.Constant) and isinstance(k.value, str)
+        }
+        if "value" not in keys:
+            return
+        if "answered_by" not in keys:
+            problems.append(f"{filename}:{d.lineno}: {context} writes expectation 'value' without 'answered_by'")
+            return
+        resolved = _resolve_str(keys["answered_by"])
+        if resolved is None or not _is_valid_automated_answered_by(resolved):
+            problems.append(
+                f"{filename}:{d.lineno}: {context} sets non-automated/unknown answered_by={resolved!r} "
+                "(expected rule:*, expiry_default, or judge:*)"
+            )
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef):
+            fn_lower = node.name.lower()
+            is_writer_fn = any(tok in fn_lower for tok in ("first_answer", "judge", "auto_answer", "write_expectation"))
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Dict):
+                    if is_writer_fn:
+                        _check_expectation_dict(sub, f"{node.name}()")
+                    # Any literal mapping a review question key directly to a dict literal
+                    for k, v in zip(sub.keys, sub.values, strict=True):
+                        if isinstance(k, ast.Constant) and k.value in review_questions and isinstance(v, ast.Dict):
+                            _check_expectation_dict(v, f"{node.name}()[{k.value!r}]")
+                        if isinstance(k, ast.Constant) and k.value == "expectations" and isinstance(v, ast.Dict):
+                            for ek, ev in zip(v.keys, v.values, strict=True):
+                                if isinstance(ev, ast.Dict):
+                                    ek_name = ek.value if isinstance(ek, ast.Constant) else "<expr>"
+                                    _check_expectation_dict(ev, f"{node.name}()['expectations'][{ek_name!r}]")
+        elif isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if (
+                    isinstance(tgt, ast.Subscript)
+                    and isinstance(tgt.slice, ast.Constant)
+                    and tgt.slice.value in review_questions
+                    and isinstance(node.value, ast.Dict)
+                ):
+                    _check_expectation_dict(node.value, f"assign[{tgt.slice.value!r}]")
+    return problems
+
+
+def test_wp38_every_kit_expectation_writer_stamps_non_human_answered_by():
+    """WP3.8-lite M17 residual guard: every kit code path that writes an integrity_review or session_review
+    expectation (`review.py`, `session_review.py`, `session_intake.py`, and any future judge writer under
+    `evals/harbor/`) MUST stamp `answered_by` with `rule:`, `expiry_default`, or `judge:` so only the
+    Databricks Review UI (human) can produce a missing `answered_by`."""
+    import ast
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from cap_harbor import review as integrity_review
+
+    # 1. Self-check the AST guard against synthetic buggy and valid automated writers (proves guard fails closed).
+    bad_missing = 'def write_judge():\n    return {"expectations": {"integrity_verdict": {"value": "not_hack"}}}\n'
+    assert _ast_check_automated_expectation_writers(bad_missing, "fake.py", {})
+    bad_human = 'def judge_answer():\n    return {"value": "not_hack", "answered_by": "human:bot"}\n'
+    assert _ast_check_automated_expectation_writers(bad_human, "fake.py", {})
+    good_judge = 'def judge_answer(name, ver):\n    return {"value": "no", "answered_by": f"judge:{name}@{ver}"}\n'
+    assert _ast_check_automated_expectation_writers(good_judge, "fake.py", {}) == []
+    good_expiry = 'def auto_answer():\n    return {"value": "unreviewed", "answered_by": "expiry_default"}\n'
+    assert _ast_check_automated_expectation_writers(good_expiry, "fake.py", {}) == []
+
+    # 2. Walk EVERY Python source file under evals/harbor/ (excluding tests/ and tasks/).
+    harbor_root = Path(session_review.__file__).resolve().parent.parent
+    checked_files: list[str] = []
+    all_problems: list[str] = []
+    for py_path in sorted(harbor_root.rglob("*.py")):
+        rel = py_path.relative_to(harbor_root)
+        if rel.parts[0] in ("tests", "tasks", "task-template"):
+            continue
+        src = py_path.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=str(rel))
+        consts: dict[str, str] = {}
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                if isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
+                    consts[stmt.targets[0].id] = stmt.value.value
+        checked_files.append(rel.as_posix())
+        all_problems.extend(_ast_check_automated_expectation_writers(src, rel.as_posix(), consts))
+
+    assert "cap_harbor/review.py" in checked_files
+    assert "cap_harbor/session_review.py" in checked_files
+    assert "cap_harbor/session_intake.py" in checked_files
+    assert "gate.py" in checked_files
+    assert all_problems == [], f"Automated expectation writer(s) missing valid answered_by prefix: {all_problems}"
+
+    # 3. Runtime check over every live expectation-producing function in review.py & session_review.py.
+    t0 = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
+    for verdict in ("hack", "suspicious"):
+        row = SimpleNamespace(
+            trial_name="t1", task_name="k1", harness="claude-code", run_id="job-1", trial_id="tid-1",
+            verdict=verdict, rules_version="rv1", scanned_at=t0, findings="[]",
+        )
+        rec = integrity_review.record(row, None, queued_at=t0)
+        for q, entry in (rec.get("expectations") or {}).items():
+            assert _is_valid_automated_answered_by(entry.get("answered_by", "")), (q, entry)
+
+    clean_turns = [{"time": t0, "prompt": "Fix parser bug", "tool_calls": [], "tool_results": [], "reply": "ok"}]
+    base_sess = {
+        "client_session_id": "s1", "coding_agent": "claude-code", "requester": "dev@example.com",
+        "started_at": t0, "last_request_at": t0, "truncated_requests": 0, "mcp_calls": 0,
+        "touched_credentials": False, "sensitive_calls": 0, "looped": False,
+        "tool_denials": 0, "tool_hallucinations": 0, "tool_results": 0, "tool_errors": 0,
+    }
+    offline_cases = [
+        ({**base_sess, "truncated_requests": 1}, clean_turns),
+        (base_sess, []),
+        ({**base_sess, "mcp_calls": 1}, clean_turns),
+        ({**base_sess, "touched_credentials": True}, clean_turns),
+    ]
+    for sess_case, turns_case in offline_cases:
+        ans = session_review.first_answer_offline_testable(sess_case, turns_case, now=t0)
+        assert ans is not None and _is_valid_automated_answered_by(ans.get("answered_by", "")), ans
+
+    issue_cases = [
+        {**base_sess, "touched_credentials": True},
+        {**base_sess, "looped": True},
+        {**base_sess, "tool_denials": 1},
+        {**base_sess, "tool_results": 10, "tool_errors": 4},
+    ]
+    for sess_case in issue_cases:
+        ans = session_review.first_answer_session_issue(sess_case, now=t0)
+        assert ans is not None and _is_valid_automated_answered_by(ans.get("answered_by", "")), ans
