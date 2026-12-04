@@ -51,7 +51,8 @@ interface MiniContainer extends MiniNode {
 interface MiniDocument {
   nodeType: number;
   defaultView: unknown;
-  activeElement: null;
+  activeElement: MiniElement | null;
+  rootContainer?: MiniElement;
   addEventListener: EventTarget['addEventListener'];
   removeEventListener: EventTarget['removeEventListener'];
   dispatchEvent: EventTarget['dispatchEvent'];
@@ -147,6 +148,34 @@ class MiniElement extends EventTarget implements MiniContainer {
       this.appendChild(this.ownerDocument.createTextNode(value));
     }
   }
+
+  get isConnected(): boolean {
+    const root = this.ownerDocument.rootContainer;
+    if (!root || this === root) return true;
+    let cur: MiniNode | null = this.parentNode;
+    while (cur) {
+      if (cur === root) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+
+  focus(): void {
+    if (this.isConnected) {
+      this.ownerDocument.activeElement = this;
+    }
+  }
+
+  closest(selector: string): MiniElement | null {
+    const targetTag = selector.trim().toUpperCase();
+    if (this.tagName === targetTag) return this;
+    let cur: MiniNode | null = this.parentNode;
+    while (cur) {
+      if (cur instanceof MiniElement && cur.tagName === targetTag) return cur;
+      cur = cur.parentNode;
+    }
+    return null;
+  }
 }
 
 export function installTestDom(): {
@@ -232,6 +261,7 @@ export function installTestDom(): {
   (globalThis as Record<string, unknown>).Node = Object;
 
   const container = doc.createElement('div');
+  doc.rootContainer = container;
 
   return {
     windowTarget,

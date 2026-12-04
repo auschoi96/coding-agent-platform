@@ -21,8 +21,8 @@ function extractError(raw: unknown, fallback: string): { message: string; nextAc
   return { message: fallback, nextAction: null };
 }
 
-function draftTone(seen: DraftRunStatusResponse): Tone {
-  if (ACTIVE_STATES.includes(seen.state)) return 'warn';
+function draftTone(seen: DraftRunStatusResponse): Tone | 'info' {
+  if (ACTIVE_STATES.includes(seen.state)) return 'info';
   if (seen.result === 'SUCCESS' && !seen.refusedReason && seen.changeUrl) return 'good';
   if (seen.refusedReason || seen.result) return 'bad';
   return 'neutral';
@@ -145,7 +145,9 @@ export function DraftRunWatch({
               {activeSeen.result ? ` · ${activeSeen.result}` : ''}
             </StatusBadge>
           ) : (
-            <StatusBadge tone="warn">{activeRetrying > 0 ? 'RETRYING' : 'STARTING'}</StatusBadge>
+            <StatusBadge tone={activeRetrying > 0 ? 'warn' : 'info'}>
+              {activeRetrying > 0 ? 'RETRYING' : 'STARTING'}
+            </StatusBadge>
           )}
           <span className="text-xs text-muted-foreground">
             Run <ExternalLink href={runUrl}>{run}</ExternalLink> (<code>cap-draft-change</code>)

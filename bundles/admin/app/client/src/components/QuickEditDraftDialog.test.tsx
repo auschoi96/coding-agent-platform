@@ -362,7 +362,8 @@ describe('QuickEditDraftDialog', () => {
     expect(tracingHtml).toContain('Stores prompts, tool I/O, and replies in the workspace trace table');
     expect(tracingHtml).toContain('ug claude');
     expect(tracingHtml).toContain('bare <code>codex</code>, and the Codex app');
-    expect(tracingHtml).toContain("Copilot CLI isn't traced on <code>ug</code> v0.2.1");
+    expect(tracingHtml).toContain("Copilot CLI isn't traced on this kit's <code>ug</code> release");
+    expect(tracingHtml).not.toContain('v0.2.1');
     expect(tracingHtml).toContain(HARNESS_TRACING_METASTORE_WARNING);
     expect(tracingHtml).not.toContain('Experimental / Untested Setting');
     expect(tracingHtml).not.toContain('X-Custom-Header');

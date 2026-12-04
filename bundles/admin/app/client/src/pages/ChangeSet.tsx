@@ -3,6 +3,7 @@ import { Link, useParams } from 'react-router';
 import { Badge, Button } from '@databricks/appkit-ui/react';
 import { ArrowLeft, ChevronDown, Sparkles } from 'lucide-react';
 import { CAP_OPEN_ASSISTANT_EVENT } from '@/components/GettingStartedCard';
+import { KitBanner } from '@/components/kit/KitBanner';
 import { MeasurementGroupCard } from '@/components/MeasurementGroupCard';
 import {
   ExternalLink,
@@ -494,12 +495,13 @@ export function ChangeSetPage() {
           >
             {plan?.stages && planSummary ? (
               <div className="space-y-3 text-sm">
-                {/* RED BANNERS FIRST, UNHEDGED */}
+                {/* RED BANNERS FIRST, UNHEDGED (Kit §6 Banner, sentence case, never collapsed) */}
                 {planSummary.accessChanges.length > 0 && (
-                  <div className="rounded-md border border-destructive/50 bg-destructive/10 px-3.5 py-2.5 space-y-1.5">
-                    <div className="text-xs font-semibold uppercase tracking-wide text-destructive">
-                      Changes who can do what ({planSummary.accessChanges.length})
-                    </div>
+                  <KitBanner
+                    variant="risk"
+                    title={`Changes who can do what (${planSummary.accessChanges.length})`}
+                    testId="plan-banner-access"
+                  >
                     <ul className="list-disc pl-5 space-y-0.5 text-xs text-destructive break-words font-mono">
                       {planSummary.accessChanges.map((item) => (
                         <li key={`${item.stage}-${item.raw}`}>
@@ -507,14 +509,15 @@ export function ChangeSetPage() {
                         </li>
                       ))}
                     </ul>
-                  </div>
+                  </KitBanner>
                 )}
 
                 {planSummary.destructiveChanges.length > 0 && (
-                  <div className="rounded-md border border-destructive/50 bg-destructive/10 px-3.5 py-2.5 space-y-1.5">
-                    <div className="text-xs font-semibold uppercase tracking-wide text-destructive">
-                      Deletes or replaces ({planSummary.destructiveChanges.length})
-                    </div>
+                  <KitBanner
+                    variant="risk"
+                    title={`Deletes or replaces (${planSummary.destructiveChanges.length})`}
+                    testId="plan-banner-destructive"
+                  >
                     <ul className="list-disc pl-5 space-y-0.5 text-xs text-destructive break-words font-mono">
                       {planSummary.destructiveChanges.map((item) => (
                         <li key={`${item.stage}-${item.raw}`}>
@@ -522,66 +525,61 @@ export function ChangeSetPage() {
                         </li>
                       ))}
                     </ul>
-                  </div>
+                  </KitBanner>
                 )}
 
                 {planSummary.gateWeakeningWarnings.length > 0 && (
-                  <div className="rounded-md border border-destructive/50 bg-destructive/10 px-3.5 py-2.5 space-y-1.5">
-                    <div className="text-xs font-semibold uppercase tracking-wide text-destructive">
-                      Weakens eval quality gate ({planSummary.gateWeakeningWarnings.length})
-                    </div>
+                  <KitBanner
+                    variant="risk"
+                    title={`Weakens eval quality gate (${planSummary.gateWeakeningWarnings.length})`}
+                    testId="plan-banner-gate-weakening"
+                  >
                     <ul className="list-disc pl-5 space-y-0.5 text-xs text-destructive break-words font-mono">
                       {planSummary.gateWeakeningWarnings.map((warning) => (
                         <li key={warning}>{warning}</li>
                       ))}
                     </ul>
-                  </div>
+                  </KitBanner>
                 )}
 
                 {planSummary.remoteDriftWarnings.length > 0 && (
-                  <div className="rounded-md border border-destructive/50 bg-destructive/10 px-3.5 py-2.5 space-y-1.5">
-                    <div className="text-xs font-semibold uppercase tracking-wide text-destructive">
-                      This undoes a change made outside the kit ({planSummary.remoteDriftWarnings.length})
-                    </div>
+                  <KitBanner
+                    variant="risk"
+                    title={`This undoes a change made outside the kit (${planSummary.remoteDriftWarnings.length})`}
+                    testId="plan-banner-remote-drift"
+                  >
                     <ul className="list-disc pl-5 space-y-0.5 text-xs text-destructive break-words font-mono">
                       {planSummary.remoteDriftWarnings.map((warning) => (
                         <li key={warning}>{warning}</li>
                       ))}
                     </ul>
-                    <div className="text-xs text-foreground">
+                    <div className="mt-1.5 text-xs text-foreground">
                       Applying this plan overwrites live workspace edits back to the kit&apos;s configuration. If an
                       earlier approved apply stopped at a bundle stage (&quot;beyond the approved envelope&quot;), a
                       remote edit after that plan is why a fresh plan and approval are required.
                     </div>
-                  </div>
+                  </KitBanner>
                 )}
 
                 {/* UNCLASSIFIED CATCH-ALL WARNING (BLOCKS BOTH REASSURANCE LINES) */}
-                {planSummary.unclassifiedNote && (
-                  <div className="rounded-md border border-warning/40 bg-warning/15 px-3.5 py-2 text-xs text-warning-foreground">
-                    {planSummary.unclassifiedNote}
-                  </div>
-                )}
+                {planSummary.unclassifiedNote && <KitBanner variant="caution" title={planSummary.unclassifiedNote} />}
 
                 {/* ACCURATELY HEDGED ALL-CLEAR LINES */}
                 {(planSummary.noAccessChangesLine || planSummary.noDeveloperChangesLine) && (
-                  <div
-                    className="rounded-md border border-success/30 bg-success/10 px-3.5 py-2 space-y-1 text-xs"
-                    title={planSummary.reassuranceSource}
+                  <KitBanner
+                    variant="success"
+                    title={planSummary.noAccessChangesLine ?? planSummary.noDeveloperChangesLine}
+                    titleAttr={planSummary.reassuranceSource}
                   >
-                    {planSummary.noAccessChangesLine && (
-                      <div className="font-medium text-success">{planSummary.noAccessChangesLine}</div>
+                    {planSummary.noAccessChangesLine && planSummary.noDeveloperChangesLine && (
+                      <div className="font-medium text-foreground">{planSummary.noDeveloperChangesLine}</div>
                     )}
-                    {planSummary.noDeveloperChangesLine && (
-                      <div className="font-medium text-success">{planSummary.noDeveloperChangesLine}</div>
-                    )}
-                    <div className="text-[11px] text-muted-foreground">{planSummary.reassuranceSource}</div>
-                  </div>
+                    <div className="text-xs text-muted-foreground">{planSummary.reassuranceSource}</div>
+                  </KitBanner>
                 )}
 
                 {planSummary.developerFacingFlags.length > 0 && (
-                  <div className="rounded-md border border-warning/35 bg-warning/10 px-3.5 py-2 space-y-1 text-xs">
-                    <div className="font-medium text-warning-foreground">Developer-facing inputs changed</div>
+                  <KitBanner variant="caution" title="Developer-facing inputs changed">
                     <ul className="list-disc pl-5 space-y-0.5 text-muted-foreground">
                       {planSummary.developerFacingFlags.map((f) => (
                         <li key={f} className="break-words">
@@ -589,7 +587,7 @@ export function ChangeSetPage() {
                         </li>
                       ))}
                     </ul>
-                  </div>
+                  </KitBanner>
                 )}
 
                 {/* PLAIN-LANGUAGE RESOURCE BUCKETS */}

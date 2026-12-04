@@ -40,6 +40,8 @@ import { BenchmarkTaskUploadPanel } from '@/components/BenchmarkTaskUploadPanel'
 import { DraftRunWatch } from '@/components/DraftRunWatch';
 import { CAP_OPEN_ASSISTANT_EVENT } from '@/components/GettingStartedCard';
 import { ValueSuiteBuilderPanel } from '@/components/ValueSuiteBuilderPanel';
+import { SidePanel } from '@/components/kit/SidePanel';
+import { KitTableRow, TableRowOverflowMenu } from '@/components/kit/TableConventions';
 import {
   ExternalLink,
   Failed,
@@ -263,6 +265,9 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
     return hasWizardDeepLink ? 'create' : 'suites';
   });
   const [runbookOpen, setRunbookOpen] = useState(false);
+  const [selectedRun, setSelectedRun] = useState<BenchmarkExamplesResponse['runs'][number] | null>(null);
+  const [runTriggerEl, setRunTriggerEl] = useState<HTMLElement | null>(null);
+  const runRowRefs = useRef<Map<number, HTMLTableRowElement>>(new Map());
   const handleTabChange = useCallback(
     (next: string) => {
       if (!isBenchmarksTab(next)) return;
@@ -2099,55 +2104,180 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {examplesRes.data?.runs.slice(0, 10).map((r) => (
-                      <TableRow key={r.run}>
-                        <TableCell className="pl-4 font-mono text-xs whitespace-nowrap">
-                          <ExternalLink href={r.url}>{r.run}</ExternalLink>
-                        </TableCell>
-                        <TableCell className="whitespace-nowrap">
-                          <Badge
-                            variant="secondary"
-                            className="text-[11px]"
-                            title={r.job === 'intake' ? 'cap-benchmark-intake' : 'cap-benchmark-generate'}
-                          >
-                            {r.job === 'intake' ? 'Intake' : 'Generate'}
-                          </Badge>
-                        </TableCell>
-                        <TableCell className="font-mono text-xs whitespace-normal break-words [overflow-wrap:anywhere] min-w-0 max-w-[220px]">
-                          {r.job === 'intake'
-                            ? r.params.example_id || '—'
-                            : `${r.params.task_slug || '—'} (${r.params.primary_example_id || '—'})`}
-                        </TableCell>
-                        <TableCell
-                          className="whitespace-nowrap"
-                          title={r.result ? `${r.state} · ${r.result}` : r.state}
+                    {examplesRes.data?.runs.slice(0, 10).map((r) => {
+                      const status = formatRunStatus(r.state, r.result);
+                      const targetLabel =
+                        r.job === 'intake'
+                          ? r.params.example_id || '—'
+                          : `${r.params.task_slug || '—'} (${r.params.primary_example_id || '—'})`;
+                      return (
+                        <KitTableRow
+                          key={r.run}
+                          twoLine={false}
+                          rowRef={(el) => {
+                            if (el) runRowRefs.current.set(r.run, el);
+                            else runRowRefs.current.delete(r.run);
+                          }}
+                          selected={selectedRun?.run === r.run}
+                          onOpenDetail={(rowEl) => {
+                            setRunTriggerEl(rowEl);
+                            setSelectedRun(r);
+                          }}
                         >
-                          {(() => {
-                            const status = formatRunStatus(r.state, r.result);
-                            return <StatusBadge tone={status.tone}>{status.label}</StatusBadge>;
-                          })()}
-                        </TableCell>
-                        <TableCell className="text-xs text-muted-foreground whitespace-nowrap">
-                          {r.startedAt ? ago(new Date(r.startedAt).toISOString()) : '—'}
-                        </TableCell>
-                        <TableCell className="pr-4 text-right whitespace-nowrap">
-                          {r.job === 'generate' && (
-                            <Button
-                              size="sm"
-                              variant="outline"
-                              onClick={() => inspectExistingGenerateRun(r.run, r.params)}
+                          <TableCell className="pl-4 font-mono text-xs whitespace-nowrap">
+                            <span onClick={(e) => e.stopPropagation()}>
+                              <ExternalLink href={r.url}>{r.run}</ExternalLink>
+                            </span>
+                          </TableCell>
+                          <TableCell className="whitespace-nowrap">
+                            <Badge
+                              variant="secondary"
+                              className="text-xs"
+                              title={r.job === 'intake' ? 'cap-benchmark-intake' : 'cap-benchmark-generate'}
                             >
-                              Review
-                            </Button>
-                          )}
-                        </TableCell>
-                      </TableRow>
-                    ))}
+                              {r.job === 'intake' ? 'Intake' : 'Generate'}
+                            </Badge>
+                          </TableCell>
+                          <TableCell className="font-mono text-xs whitespace-normal break-words [overflow-wrap:anywhere] min-w-0 max-w-[220px]">
+                            {targetLabel}
+                          </TableCell>
+                          <TableCell
+                            className="whitespace-nowrap"
+                            title={r.result ? `${r.state} · ${r.result}` : r.state}
+                          >
+                            <StatusBadge tone={status.tone}>{status.label}</StatusBadge>
+                          </TableCell>
+                          <TableCell className="text-xs text-muted-foreground whitespace-nowrap">
+                            {r.startedAt ? ago(new Date(r.startedAt).toISOString()) : '—'}
+                          </TableCell>
+                          <TableCell className="pr-4 text-right whitespace-nowrap">
+                            <TableRowOverflowMenu
+                              rowLabel={`run ${r.run}`}
+                              actions={[
+                                {
+                                  id: 'inspect',
+                                  label: 'Inspect details',
+                                  onSelect: (triggerEl) => {
+                                    const rowEl =
+                                      runRowRefs.current.get(r.run) ?? triggerEl?.closest?.('tr') ?? triggerEl ?? null;
+                                    setRunTriggerEl(rowEl);
+                                    setSelectedRun(r);
+                                  },
+                                },
+                                ...(r.job === 'generate'
+                                  ? [
+                                      {
+                                        id: 'review',
+                                        label: 'Review',
+                                        onSelect: () => inspectExistingGenerateRun(r.run, r.params),
+                                      },
+                                    ]
+                                  : []),
+                                ...(r.url
+                                  ? (() => {
+                                      const runUrl = r.url;
+                                      return [
+                                        {
+                                          id: 'open-databricks',
+                                          label: 'Open in Databricks',
+                                          onSelect: () => {
+                                            window.open(runUrl, '_blank', 'noopener,noreferrer');
+                                          },
+                                        },
+                                      ];
+                                    })()
+                                  : []),
+                              ]}
+                            />
+                          </TableCell>
+                        </KitTableRow>
+                      );
+                    })}
                   </TableBody>
                 </Table>
               </div>
             )}
           </Panel>
+          <SidePanel
+            open={selectedRun !== null}
+            onOpenChange={(open) => {
+              if (!open) setSelectedRun(null);
+            }}
+            returnFocusTo={runTriggerEl}
+            title={selectedRun ? `Run ${selectedRun.run}` : 'Run details'}
+            titleMono
+            statusChip={
+              selectedRun
+                ? (() => {
+                    const s = formatRunStatus(selectedRun.state, selectedRun.result);
+                    return <StatusBadge tone={s.tone}>{s.label}</StatusBadge>;
+                  })()
+                : undefined
+            }
+            subtitle={
+              selectedRun
+                ? selectedRun.job === 'intake'
+                  ? 'cap-benchmark-intake'
+                  : 'cap-benchmark-generate'
+                : undefined
+            }
+            primaryAction={
+              selectedRun?.job === 'generate' ? (
+                <Button
+                  type="button"
+                  className="w-full"
+                  onClick={() => {
+                    const runToInspect = selectedRun;
+                    setSelectedRun(null);
+                    inspectExistingGenerateRun(runToInspect.run, runToInspect.params);
+                  }}
+                >
+                  Review generated task
+                </Button>
+              ) : undefined
+            }
+            secondaryActions={
+              selectedRun?.url ? (
+                <Button asChild variant="outline" className="w-full">
+                  <a href={selectedRun.url} target="_blank" rel="noopener noreferrer">
+                    Open run in Databricks
+                  </a>
+                </Button>
+              ) : undefined
+            }
+          >
+            {selectedRun && (
+              <div className="space-y-4">
+                <dl className="space-y-2.5 text-sm">
+                  <div className="flex items-baseline justify-between gap-4 border-b border-rule pb-2">
+                    <dt className="text-xs text-muted-foreground">Started</dt>
+                    <dd className="m-0 font-mono text-xs text-foreground">
+                      {selectedRun.startedAt ? utc(new Date(selectedRun.startedAt).toISOString()) : 'Unknown'}
+                    </dd>
+                  </div>
+                  <div className="flex items-baseline justify-between gap-4 border-b border-rule pb-2">
+                    <dt className="text-xs text-muted-foreground">Databricks state</dt>
+                    <dd className="m-0 font-mono text-xs text-foreground">
+                      {selectedRun.result ? `${selectedRun.state} (${selectedRun.result})` : selectedRun.state}
+                    </dd>
+                  </div>
+                </dl>
+                {Object.keys(selectedRun.params).length > 0 && (
+                  <div className="space-y-2">
+                    <div className="text-xs font-semibold text-foreground">Run parameters</div>
+                    <dl className="rounded-lg border border-border bg-background/60 p-3 space-y-2 text-xs">
+                      {Object.entries(selectedRun.params).map(([k, v]) => (
+                        <div key={k} className="flex flex-col gap-0.5">
+                          <dt className="text-muted-foreground">{k}</dt>
+                          <dd className="m-0 font-mono text-foreground break-all">{v || '—'}</dd>
+                        </div>
+                      ))}
+                    </dl>
+                  </div>
+                )}
+              </div>
+            )}
+          </SidePanel>
         </TabsContent>
       </Tabs>
     </div>

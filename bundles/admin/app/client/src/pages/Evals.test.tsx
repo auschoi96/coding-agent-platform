@@ -221,7 +221,7 @@ describe('EvalsPage (III-4 & III-6)', () => {
     expect(html).not.toContain('metric.');
   });
 
-  it('renders arm metric.* scores with n=<trial_count> and uses "measured on <n> trials" (never "improved") when verdict is not Better/Safe', () => {
+  it('renders arm metric.* scores with n=<trial_count> and "<diff> vs current on <n> trials (report-only)" (never "improved" or "measured on")', () => {
     queryState.set('integrity_summary', okState([]));
     queryState.set('quality_summary', okState([]));
     queryState.set('eval_arm_latency', okState([]));
@@ -296,13 +296,20 @@ describe('EvalsPage (III-4 & III-6)', () => {
 
     expect(html).toContain('metric.schema_ok');
     expect(html).toContain('(n=4)');
-    expect(html).toContain('measured on 4 trials');
-    expect(html).not.toContain('improved (n=4)');
+    expect(html).toContain('+0.25 vs current on 4 trials (report-only)');
+    expect(html).not.toContain('measured on 4 trials');
+    expect(html).not.toMatch(/improved/i);
   });
 
-  it.each(['no_breakage', 'inconclusive', 'incomplete'] as const)(
-    'uses "measured on <n> trials" and never "improved" when verdict is %s',
-    (cardVerdict) => {
+  it.each([
+    { label: 'Better', verdict: 'improvement', cardVerdict: 'better', cardBetter: 'true' },
+    { label: 'Safe', verdict: 'no_detectable_change', cardVerdict: 'safe', cardBetter: 'false' },
+    { label: 'no_breakage', verdict: 'no_detectable_change', cardVerdict: 'no_breakage', cardBetter: 'false' },
+    { label: 'inconclusive', verdict: 'no_detectable_change', cardVerdict: 'inconclusive', cardBetter: 'false' },
+    { label: 'incomplete', verdict: 'no_detectable_change', cardVerdict: 'incomplete', cardBetter: 'false' },
+  ] as const)(
+    'uses "<diff> vs current on <n> trials (report-only)" and never "improved" for positive and negative diffs when verdict is $label',
+    ({ verdict, cardVerdict, cardBetter }) => {
       queryState.set('integrity_summary', okState([]));
       queryState.set('quality_summary', okState([]));
       queryState.set('eval_arm_latency', okState([]));
@@ -342,7 +349,7 @@ describe('EvalsPage (III-4 & III-6)', () => {
             variant: 'arm:cand',
             suite: 'suites/own.yaml',
             trigger: 'one_time',
-            verdict: 'no_detectable_change',
+            verdict,
             reasons: [],
             mde: 0.25,
             pass_at_1: 0.75,
@@ -353,7 +360,7 @@ describe('EvalsPage (III-4 & III-6)', () => {
             est_list_cost_per_success: null,
             gated_at: '2026-12-01T00:01:00Z',
             card_verdict: cardVerdict,
-            card_better: 'false',
+            card_better: cardBetter,
             card_costs_more: null,
             card_margin: '0.1',
             card_comparison: 'job-200',
@@ -366,6 +373,8 @@ describe('EvalsPage (III-4 & III-6)', () => {
         okState([
           { run_id: 'job-200', metric_name: 'schema_ok', avg_score: 0.5, trial_count: 6 },
           { run_id: 'job-200-cand', metric_name: 'schema_ok', avg_score: 0.75, trial_count: 6 },
+          { run_id: 'job-200', metric_name: 'lint_ok', avg_score: 0.8, trial_count: 6 },
+          { run_id: 'job-200-cand', metric_name: 'lint_ok', avg_score: 0.7, trial_count: 6 },
         ])
       );
 
@@ -375,8 +384,10 @@ describe('EvalsPage (III-4 & III-6)', () => {
         </MemoryRouter>
       );
 
-      expect(html).toContain('measured on 6 trials');
-      expect(html).not.toContain('improved');
+      expect(html).toContain('+0.25 vs current on 6 trials (report-only)');
+      expect(html).toContain('-0.10 vs current on 6 trials (report-only)');
+      expect(html).not.toContain('measured on 6 trials');
+      expect(html).not.toMatch(/improved/i);
     }
   );
 

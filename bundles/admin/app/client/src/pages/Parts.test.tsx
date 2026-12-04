@@ -59,6 +59,15 @@ vi.mock('@databricks/appkit-ui/react', () => ({
   DialogFooter: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
   DialogHeader: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
   DialogTitle: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  DropdownMenu: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  DropdownMenuContent: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  DropdownMenuItem: ({ children, onSelect }: { children?: ReactNode; onSelect?: () => void }) => (
+    <button type="button" onClick={onSelect}>
+      {children}
+    </button>
+  ),
+  DropdownMenuSeparator: () => <hr />,
+  DropdownMenuTrigger: ({ children }: { children?: ReactNode }) => <>{children}</>,
   Empty: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
   EmptyDescription: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
   EmptyHeader: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
@@ -66,6 +75,13 @@ vi.mock('@databricks/appkit-ui/react', () => ({
   Popover: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
   PopoverContent: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
   PopoverTrigger: ({ children }: { children?: ReactNode }) => <>{children}</>,
+  Sheet: ({ open, children }: { open?: boolean; children?: ReactNode }) =>
+    open ? <div role="dialog">{children}</div> : null,
+  SheetContent: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  SheetDescription: ({ asChild, children }: { asChild?: boolean; children?: ReactNode }) =>
+    asChild ? <>{children}</> : <div>{children}</div>,
+  SheetHeader: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  SheetTitle: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
   Input: ({
     value,
     onChange,

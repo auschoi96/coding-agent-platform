@@ -1,7 +1,8 @@
-import type { ReactNode } from 'react';
+import { act, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { MemoryRouter } from 'react-router';
 import { describe, expect, it, vi } from 'vitest';
+import { installTestDom, mountReact } from '@/lib/test-dom';
 
 const jsonState = new Map<string, Record<string, unknown>>();
 const capturedButtons: Array<{ onClick?: () => unknown; disabled?: boolean; text: string }> = [];
@@ -17,30 +18,45 @@ function extractNodeText(node: ReactNode): string {
 
 vi.mock('@databricks/appkit-ui/react', () => {
   const passthrough = (tag: 'div' | 'span' | 'button' | 'table' | 'thead' | 'tbody' | 'tr' | 'th' | 'td') => {
-    function MockUi({ children, ...rest }: { children?: ReactNode; [k: string]: unknown }) {
+    function MockUi({ children, ref, ...rest }: { children?: ReactNode; ref?: unknown; [k: string]: unknown }) {
+      const attrs: Record<string, unknown> = {};
+      if (typeof rest.className === 'string') attrs.className = rest.className;
+      if (typeof rest.title === 'string') attrs.title = rest.title;
+      if (typeof rest.tabIndex === 'number') attrs.tabIndex = rest.tabIndex;
+      for (const [k, v] of Object.entries(rest)) {
+        if (k === 'role' || k.startsWith('aria-') || k.startsWith('data-')) attrs[k] = v;
+      }
       if (tag === 'button') {
+        const handler =
+          typeof rest.onClick === 'function'
+            ? (rest.onClick as () => unknown)
+            : typeof rest.onSelect === 'function'
+              ? (rest.onSelect as () => unknown)
+              : undefined;
         capturedButtons.push({
-          onClick: typeof rest.onClick === 'function' ? (rest.onClick as () => unknown) : undefined,
+          onClick: handler,
           disabled: typeof rest.disabled === 'boolean' ? rest.disabled : undefined,
           text: extractNodeText(children),
         });
-        return <button type="button">{children}</button>;
-      }
-      const cn = typeof rest.className === 'string' ? rest.className : undefined;
-      const ttl = typeof rest.title === 'string' ? rest.title : undefined;
-      if (tag === 'span')
         return (
-          <span className={cn} title={ttl}>
+          <button type="button" ref={ref as never} onClick={handler as never} {...attrs}>
             {children}
-          </span>
+          </button>
         );
-      if (tag === 'table') return <table className={cn}>{children}</table>;
-      if (tag === 'thead') return <thead className={cn}>{children}</thead>;
-      if (tag === 'tbody') return <tbody className={cn}>{children}</tbody>;
-      if (tag === 'tr') return <tr className={cn}>{children}</tr>;
-      if (tag === 'th') return <th className={cn}>{children}</th>;
-      if (tag === 'td') return <td className={cn}>{children}</td>;
-      return <div className={cn}>{children}</div>;
+      }
+      if (tag === 'span') return <span {...attrs}>{children}</span>;
+      if (tag === 'table') return <table {...attrs}>{children}</table>;
+      if (tag === 'thead') return <thead {...attrs}>{children}</thead>;
+      if (tag === 'tbody') return <tbody {...attrs}>{children}</tbody>;
+      if (tag === 'tr')
+        return (
+          <tr ref={ref as never} onClick={rest.onClick as never} onKeyDown={rest.onKeyDown as never} {...attrs}>
+            {children}
+          </tr>
+        );
+      if (tag === 'th') return <th {...attrs}>{children}</th>;
+      if (tag === 'td') return <td {...attrs}>{children}</td>;
+      return <div {...attrs}>{children}</div>;
     }
     return MockUi;
   };
@@ -62,6 +78,11 @@ vi.mock('@databricks/appkit-ui/react', () => {
     DialogDescription: passthrough('div'),
     DialogHeader: passthrough('div'),
     DialogTitle: passthrough('div'),
+    DropdownMenu: passthrough('div'),
+    DropdownMenuContent: passthrough('div'),
+    DropdownMenuItem: passthrough('button'),
+    DropdownMenuSeparator: () => <hr />,
+    DropdownMenuTrigger: ({ children }: { children?: ReactNode }) => <>{children}</>,
     Empty: passthrough('div'),
     EmptyDescription: passthrough('div'),
     EmptyHeader: passthrough('div'),
@@ -69,6 +90,28 @@ vi.mock('@databricks/appkit-ui/react', () => {
     Popover: passthrough('div'),
     PopoverContent: passthrough('div'),
     PopoverTrigger: ({ children }: { children?: ReactNode }) => <>{children}</>,
+    Sheet: ({
+      open,
+      onOpenChange,
+      children,
+    }: {
+      open?: boolean;
+      onOpenChange?: (open: boolean) => void;
+      children?: ReactNode;
+    }) =>
+      open ? (
+        <div role="dialog" data-testid="mock-sheet-dialog">
+          <button type="button" data-testid="mock-sheet-close" onClick={() => onOpenChange?.(false)}>
+            Close
+          </button>
+          {children}
+        </div>
+      ) : null,
+    SheetContent: passthrough('div'),
+    SheetDescription: ({ asChild, children }: { asChild?: boolean; children?: ReactNode }) =>
+      asChild ? <>{children}</> : <div>{children}</div>,
+    SheetHeader: passthrough('div'),
+    SheetTitle: passthrough('div'),
     Skeleton: passthrough('div'),
     Table: passthrough('table'),
     TableBody: passthrough('tbody'),
@@ -251,6 +294,7 @@ describe('BenchmarksPage (III-6 cluster deep-link)', () => {
     const origWin = globalThis.window;
     Object.defineProperty(globalThis, 'window', {
       configurable: true,
+      writable: true,
       value: {
         location: { search: '?step=2&exampleId=ex-1' },
         sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
@@ -266,7 +310,7 @@ describe('BenchmarksPage (III-6 cluster deep-link)', () => {
       expect(htmlStep2).toContain('Ask assistant to suggest metrics');
       expect(htmlStep2).toContain('Add metric (0/5)');
     } finally {
-      Object.defineProperty(globalThis, 'window', { configurable: true, value: origWin });
+      Object.defineProperty(globalThis, 'window', { configurable: true, writable: true, value: origWin });
     }
   });
 
@@ -506,9 +550,10 @@ describe('BenchmarksPage (III-6 cluster deep-link)', () => {
     expect(html).toContain('Not run');
     expect(html).toContain('Unknown');
     // Non-error terminal states (USER_CANCELED, SKIPPED, CANCELED) must NOT render with destructive (red) classes,
-    // and non-terminal states (RUNNING) render with amber (warn) until Step 3's info chip.
+    // and non-terminal active states (RUNNING) render with the info tone (blue), not warn (amber).
     expect(html).toMatch(/bg-secondary[^>]*>Canceled</);
-    expect(html).toMatch(/bg-warning\/15[^>]*>.*?Running</);
+    expect(html).toMatch(/bg-info-subtle[^>]*>.*?Running</);
+    expect(html).not.toMatch(/bg-warning\/15[^>]*>.*?Running</);
     expect(html).toMatch(/bg-warning\/15[^>]*>.*?Not run</);
     expect(html).toMatch(/bg-warning\/15[^>]*>.*?Canceled by Databricks</);
     expect(html).toMatch(/bg-destructive\/12[^>]*>.*?Failed</);
@@ -520,5 +565,157 @@ describe('BenchmarksPage (III-6 cluster deep-link)', () => {
       /\b(?:TERMINATED|RUN_EXECUTION_ERROR|USER_CANCELED|SKIPPED|CANCELED|FUTURE_STATE|SOME_CODE)\b/
     );
     expect(html).not.toContain('min-w-[200px]');
+  });
+
+  it('Step 3 S1 & S2: real-DOM Benchmarks Recent runs opens SidePanel via row click/Enter and overflow menu Inspect, restores focus to connected row on close, and never hijacks child keydowns', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() =>
+        Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () =>
+            Promise.resolve({
+              activeEvalSuite: 'envs/dev/suites/own-work.yaml',
+              suites: [],
+              customTasks: [],
+              installInputsDigest: null,
+              proofQueryError: null,
+              problem: null,
+            }),
+        })
+      )
+    );
+    jsonState.set('examples', {
+      data: {
+        user: 'admin',
+        examples: [],
+        runs: [
+          {
+            run: 245546066856025,
+            job: 'generate',
+            state: 'TERMINATED',
+            result: 'SUCCESS',
+            startedAt: Date.now() - 3600_000,
+            url: 'https://example.databricks.com/jobs/20/runs/245546066856025',
+            params: { task_slug: 'bench-orders-pipeline-2', primary_example_id: 'orders-pipeline-2' },
+          },
+        ],
+        installBaseRelease: null,
+        installInputsDigest: null,
+        problem: null,
+      },
+      loading: false,
+      error: null,
+    });
+
+    type TreeNode = {
+      tagName?: string;
+      textContent?: string;
+      isConnected?: boolean;
+      childNodes?: ReadonlyArray<unknown>;
+      getAttribute?: (name: string) => string | null;
+    };
+    const isTreeNode = (v: unknown): v is TreeNode => typeof v === 'object' && v !== null;
+    const findAll = (root: unknown, pred: (el: TreeNode) => boolean, out: TreeNode[] = []): TreeNode[] => {
+      if (!isTreeNode(root)) return out;
+      if (pred(root)) out.push(root);
+      for (const child of root.childNodes ?? []) findAll(child, pred, out);
+      return out;
+    };
+    const reactPropsOf = (el: TreeNode): { onClick?: (e: unknown) => void; onKeyDown?: (e: unknown) => void } => {
+      const entry = Object.entries(el).find(([k]) => k.startsWith('__reactProps$'));
+      return entry ? (entry[1] as { onClick?: (e: unknown) => void; onKeyDown?: (e: unknown) => void }) : {};
+    };
+
+    const dom = installTestDom();
+    const mounted = mountReact(
+      <MemoryRouter initialEntries={['/benchmarks?tab=runs']}>
+        <BenchmarksPage />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    const table = findAll(dom.container, (el) => el.getAttribute?.('data-testid') === 'recent-benchmark-runs-table')[0];
+    expect(table).toBeDefined();
+    const bodyRows = findAll(
+      table,
+      (el) =>
+        (el.tagName === 'TR' && el.getAttribute?.('tabindex') !== null) ||
+        (el.tagName === 'TR' && typeof reactPropsOf(el).onKeyDown === 'function')
+    );
+    expect(bodyRows.length).toBeGreaterThanOrEqual(1);
+    const runRow = bodyRows[0];
+    expect(runRow.isConnected).toBe(true);
+
+    // S1: Enter on child run-id <a> link must NOT be prevented and must NOT open SidePanel
+    const runLink = findAll(runRow, (el) => el.tagName === 'A')[0];
+    expect(runLink).toBeDefined();
+    const linkPrevent = vi.fn();
+    act(() => {
+      reactPropsOf(runRow).onKeyDown?.({
+        key: 'Enter',
+        target: runLink,
+        currentTarget: runRow,
+        preventDefault: linkPrevent,
+      });
+    });
+    expect(linkPrevent).not.toHaveBeenCalled();
+    expect(findAll(dom.container, (el) => el.getAttribute?.('data-testid') === 'mock-sheet-dialog')).toHaveLength(0);
+
+    // S2 Path 1: Enter directly on the row opens SidePanel; closing restores focus to the real connected <tr>
+    const rowPrevent = vi.fn();
+    act(() => {
+      reactPropsOf(runRow).onKeyDown?.({
+        key: 'Enter',
+        target: runRow,
+        currentTarget: runRow,
+        preventDefault: rowPrevent,
+      });
+    });
+    expect(rowPrevent).toHaveBeenCalledTimes(1);
+    const dialog1 = findAll(dom.container, (el) => el.getAttribute?.('data-testid') === 'mock-sheet-dialog')[0];
+    expect(dialog1).toBeDefined();
+    expect(dialog1.textContent).toContain('Run 245546066856025');
+    const closeBtn1 = findAll(dialog1, (el) => el.getAttribute?.('data-testid') === 'mock-sheet-close')[0];
+    dom.document.activeElement = null;
+    act(() => {
+      reactPropsOf(closeBtn1).onClick?.({});
+    });
+    expect(findAll(dom.container, (el) => el.getAttribute?.('data-testid') === 'mock-sheet-dialog')).toHaveLength(0);
+    expect(dom.document.activeElement).toBe(runRow);
+
+    // S2 Path 2: Overflow menu -> "Inspect details" when active menu item unmounts (Radix behavior) still restores focus to connected <tr>
+    const unmountedMenuItem = dom.document.createElement('button');
+    dom.container.appendChild(unmountedMenuItem);
+    unmountedMenuItem.focus();
+    dom.container.removeChild(unmountedMenuItem);
+    expect(unmountedMenuItem.isConnected).toBe(false);
+
+    const inspectBtn = findAll(
+      runRow,
+      (el) => el.tagName === 'BUTTON' && (el.textContent ?? '').includes('Inspect details')
+    )[0];
+    expect(inspectBtn).toBeDefined();
+    act(() => {
+      reactPropsOf(inspectBtn).onClick?.({});
+    });
+    const dialog2 = findAll(dom.container, (el) => el.getAttribute?.('data-testid') === 'mock-sheet-dialog')[0];
+    expect(dialog2).toBeDefined();
+    expect(dialog2.textContent).toContain('Run 245546066856025');
+    const closeBtn2 = findAll(dialog2, (el) => el.getAttribute?.('data-testid') === 'mock-sheet-close')[0];
+    act(() => {
+      reactPropsOf(closeBtn2).onClick?.({});
+    });
+    expect(findAll(dom.container, (el) => el.getAttribute?.('data-testid') === 'mock-sheet-dialog')).toHaveLength(0);
+    expect(dom.document.activeElement).toBe(runRow);
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    mounted.unmount();
+    dom.cleanup();
+    vi.unstubAllGlobals();
   });
 });

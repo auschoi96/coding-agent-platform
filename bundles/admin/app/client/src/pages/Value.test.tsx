@@ -1,3 +1,6 @@
+import { readdirSync, readFileSync } from 'node:fs';
+import { relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { MemoryRouter } from 'react-router';
@@ -828,7 +831,7 @@ describe('ValuePage', () => {
     }
   });
 
-  it('renders populated Panel (e) with suite, work-type chips, n= beside score, sparkline, Fold-in 2 note, invisible-char escaping, and improved on Better/Safe', () => {
+  it('renders populated Panel (e) with suite, work-type chips, n= beside score, sparkline, Fold-in 2 note, invisible-char escaping, report-only source, and never "improved"', () => {
     queryState.set(
       'value_table_presence',
       ok([{ table_name: 'harbor_gate_results' }, { table_name: 'benchmark_examples' }])
@@ -879,6 +882,7 @@ describe('ValuePage', () => {
           gated_at: '2026-12-01T10:00:00Z',
           suite_role: 'value',
           card_verdict: 'Better',
+          card_better: 'true',
           card_costs_more: 'false',
           p50_sec: 40,
           p95_sec: 100,
@@ -900,22 +904,159 @@ describe('ValuePage', () => {
       </MemoryRouter>
     );
 
-    expect(html).toContain('Your metrics');
-    expect(html).toContain('schema&lt;U+200B&gt;_ok');
-    expect(html).toContain('protein-fold.yaml');
-    expect(html).toContain('claude-code · coding_default · high');
-    expect(html).toContain('protein-folding-deploy');
-    expect(html).toContain('82% (n=10)');
-    expect(html).toContain('<svg');
-    expect(html).toContain('improved +12.0 pp (n=10)');
-    expect(html).toMatch(
+    const panelEHtml = html.slice(html.indexOf('Your metrics'));
+    expect(panelEHtml).toContain('Your metrics');
+    expect(panelEHtml).toContain(
+      'Named metrics are report-only. The gate judges the pass rate, not this metric. The change is from the previous run of this group.'
+    );
+    expect(panelEHtml).toContain('schema&lt;U+200B&gt;_ok');
+    expect(panelEHtml).toContain('protein-fold.yaml');
+    expect(panelEHtml).toContain('<span>claude-code</span>');
+    expect(panelEHtml).toContain('<span>coding_default</span>');
+    expect(panelEHtml).toContain('<span>high</span>');
+    expect(panelEHtml).not.toContain('·');
+    expect(panelEHtml).toContain('protein-folding-deploy');
+    expect(panelEHtml).toContain('82% (n=10)');
+    expect(panelEHtml).toContain('<svg');
+    expect(panelEHtml).toContain('+12.0 pp on 10 trials (report-only)');
+    expect(panelEHtml).not.toMatch(/improved/i);
+    expect(panelEHtml).toMatch(
       /Hack marks made in review after a run was gated apply from that run(?:&#x27;|&#39;|')s next gate\./
     );
   });
 
-  it.each(['no_breakage', 'inconclusive', 'incomplete', 'worse', 'broken'])(
-    'Panel (e) labels positive delta as "measured on <n> trials" and NEVER "improved" when verdict is %s',
-    (cardVerdict) => {
+  it('Panel (e) renders Better-rung and Safe-rung named-metric rows as "(report-only)" and never "improved"', () => {
+    queryState.set('value_table_presence', ok([{ table_name: 'harbor_gate_results' }]));
+    queryState.set(
+      'value_work_types',
+      ok([
+        {
+          suite: 'suites/core.yaml',
+          suite_slug: 'core',
+          suite_digest: 'sha-1',
+          run_id: 'job-better-prev',
+          harness: 'claude-code',
+          model: 'coding_default',
+          reasoning_effort: 'high',
+          variant: 'a',
+          verdict: 'no_detectable_change',
+          pass_at_1: 0.6,
+          baseline_pass_at_1: 0.6,
+          delta: 0,
+          est_list_cost_per_success: null,
+          gated_at: '2026-11-30T10:00:00Z',
+          suite_role: 'value',
+          card_verdict: 'Safe',
+          card_better: 'false',
+          card_costs_more: 'false',
+          p50_sec: 45,
+          p95_sec: 120,
+          trial_count: 10,
+        },
+        {
+          suite: 'suites/core.yaml',
+          suite_slug: 'core',
+          suite_digest: 'sha-1',
+          run_id: 'job-better-latest',
+          harness: 'claude-code',
+          model: 'coding_default',
+          reasoning_effort: 'high',
+          variant: 'a',
+          verdict: 'improvement',
+          pass_at_1: 0.85,
+          baseline_pass_at_1: 0.6,
+          delta: 0.25,
+          est_list_cost_per_success: null,
+          gated_at: '2026-12-01T10:00:00Z',
+          suite_role: 'value',
+          card_verdict: 'Better',
+          card_better: 'true',
+          card_costs_more: 'false',
+          p50_sec: 40,
+          p95_sec: 100,
+          trial_count: 12,
+        },
+        {
+          suite: 'suites/core.yaml',
+          suite_slug: 'core',
+          suite_digest: 'sha-1',
+          run_id: 'job-safe-prev',
+          harness: 'codex',
+          model: 'coding_fast',
+          reasoning_effort: 'medium',
+          variant: 'b',
+          verdict: 'no_detectable_change',
+          pass_at_1: 0.7,
+          baseline_pass_at_1: 0.7,
+          delta: 0,
+          est_list_cost_per_success: null,
+          gated_at: '2026-11-30T11:00:00Z',
+          suite_role: 'value',
+          card_verdict: 'Safe',
+          card_better: 'false',
+          card_costs_more: 'false',
+          p50_sec: 35,
+          p95_sec: 90,
+          trial_count: 8,
+        },
+        {
+          suite: 'suites/core.yaml',
+          suite_slug: 'core',
+          suite_digest: 'sha-1',
+          run_id: 'job-safe-latest',
+          harness: 'codex',
+          model: 'coding_fast',
+          reasoning_effort: 'medium',
+          variant: 'b',
+          verdict: 'no_detectable_change',
+          pass_at_1: 0.75,
+          baseline_pass_at_1: 0.7,
+          delta: 0.05,
+          est_list_cost_per_success: null,
+          gated_at: '2026-12-01T11:00:00Z',
+          suite_role: 'value',
+          card_verdict: 'Safe',
+          card_better: 'false',
+          card_costs_more: 'false',
+          p50_sec: 34,
+          p95_sec: 88,
+          trial_count: 15,
+        },
+      ])
+    );
+    queryState.set(
+      'eval_run_metrics',
+      ok([
+        { run_id: 'job-better-prev', metric_name: 'sql_valid', avg_score: 0.5, trial_count: 10 },
+        { run_id: 'job-better-latest', metric_name: 'sql_valid', avg_score: 0.75, trial_count: 12 },
+        { run_id: 'job-safe-prev', metric_name: 'lint_clean', avg_score: 0.6, trial_count: 8 },
+        { run_id: 'job-safe-latest', metric_name: 'lint_clean', avg_score: 0.74, trial_count: 15 },
+      ])
+    );
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+
+    const panelEHtml = html.slice(html.indexOf('Your metrics'));
+    expect(panelEHtml).toContain('+25.0 pp on 12 trials (report-only)');
+    expect(panelEHtml).toContain('+14.0 pp on 15 trials (report-only)');
+    expect(panelEHtml).not.toMatch(/improved/i);
+  });
+
+  it.each([
+    { label: 'Better', verdict: 'improvement', cardVerdict: 'Better', cardBetter: 'true' },
+    { label: 'Safe', verdict: 'no_detectable_change', cardVerdict: 'Safe', cardBetter: 'false' },
+    { label: 'no_breakage', verdict: 'no_breakage', cardVerdict: 'no_breakage', cardBetter: 'false' },
+    { label: 'inconclusive', verdict: 'inconclusive', cardVerdict: 'inconclusive', cardBetter: 'false' },
+    { label: 'incomplete', verdict: 'incomplete', cardVerdict: 'incomplete', cardBetter: 'false' },
+    { label: 'worse', verdict: 'worse', cardVerdict: 'worse', cardBetter: 'false' },
+    { label: 'broken', verdict: 'broken', cardVerdict: 'broken', cardBetter: 'false' },
+  ])(
+    'Panel (e) always renders "<delta> on <n> trials (report-only)" and NEVER "improved" when verdict is $label',
+    ({ verdict, cardVerdict, cardBetter }) => {
       queryState.set('value_table_presence', ok([{ table_name: 'harbor_gate_results' }]));
       queryState.set(
         'value_work_types',
@@ -937,6 +1078,7 @@ describe('ValuePage', () => {
             gated_at: '2026-11-30T10:00:00Z',
             suite_role: 'value',
             card_verdict: 'no_breakage',
+            card_better: 'false',
             card_costs_more: 'false',
             p50_sec: 45,
             p95_sec: 120,
@@ -951,7 +1093,7 @@ describe('ValuePage', () => {
             model: 'coding_default',
             reasoning_effort: 'high',
             variant: null,
-            verdict: cardVerdict,
+            verdict,
             pass_at_1: 0.7,
             baseline_pass_at_1: 0.5,
             delta: 0.2,
@@ -959,6 +1101,7 @@ describe('ValuePage', () => {
             gated_at: '2026-12-01T10:00:00Z',
             suite_role: 'value',
             card_verdict: cardVerdict,
+            card_better: cardBetter,
             card_costs_more: 'false',
             p50_sec: 40,
             p95_sec: 100,
@@ -980,12 +1123,41 @@ describe('ValuePage', () => {
         </MemoryRouter>
       );
 
-      expect(html).toContain('72% (n=10)');
-      expect(html).toContain('+12.0 pp — measured on 10 trials');
-      expect(html).not.toContain('improved +12.0 pp');
-      expect(html).not.toMatch(/improved\s+\+/);
+      const panelEHtml = html.slice(html.indexOf('Your metrics'));
+      expect(panelEHtml).toContain('72% (n=10)');
+      expect(panelEHtml).toContain('+12.0 pp on 10 trials (report-only)');
+      expect(panelEHtml).not.toMatch(/improved/i);
     }
   );
+
+  it('guard: the string "improved" appears only in value-headline.ts (Better pass-rate path) and format.ts (pass-rate tooltips), never in Value.tsx, Evals.tsx, or any other client source file', () => {
+    const clientSrcRoot = fileURLToPath(new URL('..', import.meta.url));
+    const walk = (dir: string): string[] => {
+      const files: string[] = [];
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = resolve(dir, entry.name);
+        if (entry.isDirectory()) {
+          files.push(...walk(full));
+        } else if (/\.(?:ts|tsx)$/.test(entry.name) && !/\.test\.(?:ts|tsx)$/.test(entry.name)) {
+          files.push(full);
+        }
+      }
+      return files;
+    };
+
+    const hits = walk(clientSrcRoot)
+      .filter((file) => /improved/i.test(readFileSync(file, 'utf8')))
+      .map((file) => relative(clientSrcRoot, file).replace(/\\/g, '/'))
+      .sort();
+
+    expect(hits).toEqual(['lib/format.ts', 'lib/value-headline.ts']);
+
+    const valueSrc = readFileSync(new URL('./Value.tsx', import.meta.url), 'utf8');
+    const evalsSrc = readFileSync(new URL('./Evals.tsx', import.meta.url), 'utf8');
+    expect(valueSrc).not.toContain('canSayImproved');
+    expect(valueSrc).not.toMatch(/improved/i);
+    expect(evalsSrc).not.toMatch(/improved/i);
+  });
 
   it.each([
     { field: 'harness', a: 'claude-code', b: 'codex' },
@@ -2356,12 +2528,12 @@ describe('ValuePage', () => {
       </MemoryRouter>
     );
 
-    // A failed sessions_7d query must render unknown, never fabricate 0.
+    // A failed sessions_7d query must render Unknown (kit Stat), never fabricate 0.
     expect(html).not.toContain('1 active developer · 0 sessions');
     expect(html).not.toMatch(/Sessions \(7d\)[\s\S]*?>0</);
     expect(html).toContain('1 active developer · sessions unknown');
     expect(html).toContain('Sessions query unavailable');
-    expect(html).toContain('unknown');
+    expect(html).toContain('>Unknown<');
   });
 
   it('sessions_7d error with SWR cache: KPI tile and observed headline agree on cached count with as-of freshness', () => {
@@ -2409,5 +2581,86 @@ describe('ValuePage', () => {
     expect(html).toContain('Showing cached sessions (refresh failed)');
     expect(html).not.toMatch(/Sessions \(7d\)[\s\S]*?>unknown</);
     expect(html).not.toContain('sessions unknown');
+  });
+
+  it('Step 3 R1 & N1: ranks silent harnesses by request count without undercounting total/overflow, keeps Adoption & spend chip Observed always, and shows Partial caution dot + "some models unpriced" under the spend stat only when partly priced', () => {
+    // Branch 1: fully priced (unpriced_cost_rows_7d = 0) + 5 silent harnesses out of order
+    queryState.set(
+      'value_adoption_7d',
+      ok([
+        {
+          kind: 'summary',
+          active_devs_7d: '2',
+          requests_7d: '1000',
+          cost_per_active_dev_day: '50.00',
+          unpriced_cost_rows_7d: '0',
+          priced_dev_days_7d: '2',
+          active_dev_days_7d: '2',
+        },
+        { kind: 'harness_reporting', component: 'harness-low', requests_7d: '10', null_session_requests_7d: '10' },
+        { kind: 'harness_reporting', component: 'harness-top', requests_7d: '500', null_session_requests_7d: '500' },
+        { kind: 'harness_reporting', component: 'harness-mid', requests_7d: '200', null_session_requests_7d: '200' },
+        { kind: 'harness_reporting', component: 'harness-second', requests_7d: '400', null_session_requests_7d: '400' },
+        { kind: 'harness_reporting', component: 'harness-tiny', requests_7d: '5', null_session_requests_7d: '5' },
+      ])
+    );
+    queryState.set('service_usage_7d', ok([{ service_name: 'coding_default', requests: '1000', list_cost: '100.00' }]));
+    queryState.set('gateway_24h', ok([{ requests: '100', succeeded: '100' }]));
+    queryState.set('sessions_7d', ok([{ session_date: '2026-12-03', requester_type: 'USER', sessions: '5' }]));
+
+    const pricedHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+    // N1: fully priced -> Observed section chip, no Partial chip, no caution dot under Spend stat
+    expect(pricedHtml).toContain('<span>Observed</span>');
+    expect(pricedHtml).not.toContain('Partial: some models unpriced');
+    expect(pricedHtml).not.toContain('some models unpriced');
+    const pricedSpendIdx = pricedHtml.indexOf('Spend / active dev / day');
+    const pricedGwIdx = pricedHtml.indexOf('24h gateway success');
+    expect(pricedHtml.slice(pricedSpendIdx, pricedGwIdx)).not.toContain('bg-warning');
+    // R1: 5 silent harnesses -> top 3 ranked by request count (500, 400, 200), total badge = 5, "2 more" -> /usage?view=fleet
+    expect(pricedHtml).toContain('>5<');
+    expect(pricedHtml).toContain('href="/usage?view=fleet"');
+    expect(pricedHtml).toContain('2 more');
+    const topIdx = pricedHtml.indexOf('harness-top (500 requests');
+    const secondIdx = pricedHtml.indexOf('harness-second (400 requests');
+    const midIdx = pricedHtml.indexOf('harness-mid (200 requests');
+    expect(topIdx).toBeGreaterThan(-1);
+    expect(secondIdx).toBeGreaterThan(topIdx);
+    expect(midIdx).toBeGreaterThan(secondIdx);
+    expect(pricedHtml).not.toContain('harness-low');
+    expect(pricedHtml).not.toContain('harness-tiny');
+
+    // Branch 2: partly priced (unpriced_cost_rows_7d > 0) -> section chip STAYS Observed;
+    // Partial caution dot + "some models unpriced" renders under the Spend stat only.
+    queryState.set(
+      'value_adoption_7d',
+      ok([
+        {
+          kind: 'summary',
+          active_devs_7d: '2',
+          requests_7d: '1000',
+          cost_per_active_dev_day: '50.00',
+          unpriced_cost_rows_7d: '3',
+          priced_dev_days_7d: '2',
+          active_dev_days_7d: '2',
+        },
+      ])
+    );
+    const partlyPricedHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+    expect(partlyPricedHtml).toContain('<span>Observed</span>');
+    expect(partlyPricedHtml).not.toContain('Partial: some models unpriced');
+    const spendIdx = partlyPricedHtml.indexOf('Spend / active dev / day');
+    const gwIdx = partlyPricedHtml.indexOf('24h gateway success');
+    const spendStatHtml = partlyPricedHtml.slice(spendIdx, gwIdx);
+    expect(spendStatHtml).toContain('bg-warning');
+    expect(spendStatHtml).toContain('some models unpriced');
+    expect(spendStatHtml).toContain('partly priced');
   });
 });
