@@ -54,6 +54,7 @@ import {
   type SuiteLaunchSpec,
 } from '../../shared/action-types';
 import type { BenchmarkSuiteProfileSummary } from '../../shared/benchmark-types';
+import { getClaimRefusalReason, hasValidSuiteMargin } from '../../shared/claim-eligibility';
 import { lookupPrice } from '../assistant/runtime';
 import { loadPricesAsUser } from '../benchmarks';
 import {
@@ -1744,16 +1745,11 @@ export const CLAIM_MISSING_MARGIN_NEXT_ACTION =
 export const SAFE_CLAIM_MISSING_RATIONALE_NEXT_ACTION =
   'Add a non-empty margin_rationale to the suite .profile.yaml via a change set, or choose the "better" claim.';
 
-/**
- * Exact server-side mirror of `e6-banner.ts` `hasValidMargin` (`margin > 0 && margin < 1`).
- */
-export function hasValidSuiteMargin(margin: number | null | undefined): boolean {
-  return margin !== null && margin !== undefined && Number.isFinite(margin) && margin > 0 && margin < 1;
-}
+export { hasValidSuiteMargin };
 
 /**
- * Exact server-side mirror of `e6-banner.ts` Spec §4 claim guard:
- * - Missing or invalid `margin` (not finite or outside `(0, 1)`) refuses BOTH `better` and `safe`.
+ * Server-side enforcement of the shared `shared/claim-eligibility.ts` Spec §4 rule:
+ * - Missing or invalid `margin` refuses BOTH `better` and `safe`.
  * - Empty/whitespace/missing `margin_rationale` refuses `safe` (while `better` remains allowed).
  */
 export function assertPreRegisteredClaimProfile(
@@ -1761,23 +1757,21 @@ export function assertPreRegisteredClaimProfile(
   claim: EvalPreRegisteredClaim,
   profile: BenchmarkSuiteProfileSummary | null
 ): void {
-  const claimLabel = claim === 'safe' ? 'Safe' : 'Better';
-  if (!hasValidSuiteMargin(profile?.margin)) {
+  const refusal = getClaimRefusalReason(profile, claim);
+  if (refusal === 'missing_margin') {
+    const claimLabel = claim === 'safe' ? 'Safe' : 'Better';
     throw new ActionRefused(
       `${claimLabel} claim refused for ${suite}: the suite profile has no valid margin (must be between 0 and 1). Better and Safe claims are disabled without a valid margin (gate reads No breakage at best).`,
       400,
       CLAIM_MISSING_MARGIN_NEXT_ACTION
     );
   }
-  if (claim === 'safe') {
-    const rationale = profile?.margin_rationale?.trim() ?? '';
-    if (!rationale) {
-      throw new ActionRefused(
-        `Safe claim refused for ${suite}: the suite profile has no non-empty margin_rationale. Add a plain-English reason for the acceptable drop margin in the suite profile before claiming Safe.`,
-        400,
-        SAFE_CLAIM_MISSING_RATIONALE_NEXT_ACTION
-      );
-    }
+  if (refusal === 'missing_margin_rationale') {
+    throw new ActionRefused(
+      `Safe claim refused for ${suite}: the suite profile has no non-empty margin_rationale. Add a plain-English reason for the acceptable drop margin in the suite profile before claiming Safe.`,
+      400,
+      SAFE_CLAIM_MISSING_RATIONALE_NEXT_ACTION
+    );
   }
 }
 
