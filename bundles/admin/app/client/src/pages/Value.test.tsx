@@ -1,4 +1,6 @@
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
+import { relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { MemoryRouter } from 'react-router';
@@ -1128,17 +1130,33 @@ describe('ValuePage', () => {
     }
   );
 
-  it('guard: Value named-metric source and rendering never contain the string "improved"', () => {
-    const src = readFileSync(new URL('./Value.tsx', import.meta.url), 'utf8');
-    const metricsMemoStart = src.indexOf('const benchmarkMetricRows = useMemo');
-    const metricsMemoEnd = src.indexOf('const headlineModel = useMemo');
-    const panelEStart = src.indexOf('{/* Panel (e): Your metrics */}');
-    expect(metricsMemoStart).toBeGreaterThan(-1);
-    expect(metricsMemoEnd).toBeGreaterThan(metricsMemoStart);
-    expect(panelEStart).toBeGreaterThan(-1);
-    expect(src.slice(metricsMemoStart, metricsMemoEnd)).not.toMatch(/improved/i);
-    expect(src.slice(panelEStart)).not.toMatch(/improved/i);
-    expect(src).not.toContain('canSayImproved');
+  it('guard: the string "improved" appears only in value-headline.ts (Better pass-rate path) and format.ts (pass-rate tooltips), never in Value.tsx, Evals.tsx, or any other client source file', () => {
+    const clientSrcRoot = fileURLToPath(new URL('..', import.meta.url));
+    const walk = (dir: string): string[] => {
+      const files: string[] = [];
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = resolve(dir, entry.name);
+        if (entry.isDirectory()) {
+          files.push(...walk(full));
+        } else if (/\.(?:ts|tsx)$/.test(entry.name) && !/\.test\.(?:ts|tsx)$/.test(entry.name)) {
+          files.push(full);
+        }
+      }
+      return files;
+    };
+
+    const hits = walk(clientSrcRoot)
+      .filter((file) => /improved/i.test(readFileSync(file, 'utf8')))
+      .map((file) => relative(clientSrcRoot, file).replace(/\\/g, '/'))
+      .sort();
+
+    expect(hits).toEqual(['lib/format.ts', 'lib/value-headline.ts']);
+
+    const valueSrc = readFileSync(new URL('./Value.tsx', import.meta.url), 'utf8');
+    const evalsSrc = readFileSync(new URL('./Evals.tsx', import.meta.url), 'utf8');
+    expect(valueSrc).not.toContain('canSayImproved');
+    expect(valueSrc).not.toMatch(/improved/i);
+    expect(evalsSrc).not.toMatch(/improved/i);
   });
 
   it.each([

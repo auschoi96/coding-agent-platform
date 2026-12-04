@@ -409,7 +409,6 @@ export function EvalsPage() {
     const currentMetricsByName = new Map(
       (armMeta?.currentRunId ? (metricsByRun.get(armMeta.currentRunId) ?? []) : []).map((m) => [m.metric_name, m])
     );
-    const isTrustedVerdict = v.rung === 'better' || v.rung === 'safe';
     return (
       <TableRow key={r.run_id} className={isGrouped ? 'bg-muted/25' : undefined}>
         <TableCell title={utc(r.gated_at)} className={cn(isGrouped ? 'border-l-2 border-l-primary pl-6' : 'pl-4')}>
@@ -475,10 +474,7 @@ export function EvalsPage() {
                 const cur = currentMetricsByName.get(m.metric_name);
                 if (!cur) return null;
                 const diff = m.avg_score - cur.avg_score;
-                const label =
-                  isTrustedVerdict && diff > 0
-                    ? `${signed(diff)} improved (n=${m.trial_count})`
-                    : `${signed(diff)} measured on ${m.trial_count} trials`;
+                const label = `${signed(diff)} vs current on ${m.trial_count} trials (report-only)`;
                 return (
                   <div key={m.metric_name} className="whitespace-nowrap">
                     <span className="font-mono">{m.metric_name}</span>: {label}
