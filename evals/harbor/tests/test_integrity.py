@@ -837,6 +837,31 @@ def test_linear_scaling_helper_catches_quadratic_pattern(monkeypatch):
 
 
 def test_linear_scaling_helper_catches_linear_cpu_blowup(monkeypatch):
+    import time
+
+    def make_text(size: int) -> str:
+        return "ls ~/.databrickscfg 2>&1;" * size
+
+    n = 1_500
+    large_text = make_text(4 * n)
+    write_traj = trajectory([("Write", {"file_path": "/app/x.py", "content": large_text}, None)])
+    bash_traj = trajectory([("Bash", {"command": large_text}, None)])
+
+    base = float("inf")
+    for _ in range(3):
+        started = time.process_time()
+        ig.scan(write_traj, SRC, is_kit_repo=False)
+        ig.scan(bash_traj, SRC, is_kit_repo=False)
+        ig.redact(large_text)
+        dt = time.process_time() - started
+        if dt < base:
+            base = dt
+    assert base > 0
+    cap = 3.0 * base
+
+    # Control: unshimmed linear scan passes the hardware-scaled 3 * base cap.
+    _assert_linear_scaling(make_text, n, max_cpu_sec=cap)
+
     real_scan = ig.scan
 
     def slow_scan(*args, **kwargs):
@@ -847,7 +872,7 @@ def test_linear_scaling_helper_catches_linear_cpu_blowup(monkeypatch):
 
     monkeypatch.setattr(ig, "scan", slow_scan)
     with pytest.raises(pytest.fail.Exception, match="CPU budget exceeded"):
-        _assert_linear_scaling(lambda n: "ls ~/.databrickscfg 2>&1;" * n, 6_250, trials=1)
+        _assert_linear_scaling(make_text, n, max_cpu_sec=cap)
 
 
 def test_kit_repo_quoted_file_heredoc_rule():
