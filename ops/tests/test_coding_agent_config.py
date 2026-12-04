@@ -242,7 +242,7 @@ def test_agent_native_config_claude_ownership_and_policy_precedence() -> None:
     }
     assert _validate(otel_cfg) == []
     otel_cfg["enabled_agents"][0]["config"]["tracing"] = {"enabled": True}
-    assert any("OTEL_TRACES_EXPORTER" in e and "while tracing is active" in e for e in _validate(otel_cfg))
+    assert any("OTEL_TRACES_EXPORTER" in e and "while tracing is on" in e for e in _validate(otel_cfg))
 
     # UG conditionally_reserved: env.ANTHROPIC_MODEL refused when smart_routing on
     sr_cfg = _valid_cfg()
@@ -250,7 +250,7 @@ def test_agent_native_config_claude_ownership_and_policy_precedence() -> None:
     sr_cfg["enabled_agents"][0]["config"]["agent_native_config"] = {
         "claude_code": {"managed_settings": {"env": {"ANTHROPIC_MODEL": "foo"}}}
     }
-    assert any("ANTHROPIC_MODEL" in e and "while smart_routing is active" in e for e in _validate(sr_cfg))
+    assert any("ANTHROPIC_MODEL" in e and "while smart routing is on" in e for e in _validate(sr_cfg))
 
     # §6 Kit policy refused arrays (concatenation would loosen tiers)
     for key_path, payload in (
@@ -266,7 +266,7 @@ def test_agent_native_config_claude_ownership_and_policy_precedence() -> None:
         c = _valid_cfg()
         c["enabled_agents"][0]["config"]["agent_native_config"] = {"claude_code": {"managed_settings": payload}}
         e = _validate(c)
-        assert any(key_path in msg and "kit policy" in msg for msg in e), f"Expected refusal for {key_path}, got {e}"
+        assert any(key_path in msg and "widen the kit's" in msg for msg in e), f"Expected refusal for {key_path}, got {e}"
 
     # §6 Kit policy refused tables & scalars
     for key_path, payload in (
@@ -279,7 +279,7 @@ def test_agent_native_config_claude_ownership_and_policy_precedence() -> None:
         c = _valid_cfg()
         c["enabled_agents"][0]["config"]["agent_native_config"] = {"claude_code": {"managed_settings": payload}}
         e = _validate(c)
-        assert any(key_path in msg and "kit policy" in msg for msg in e), f"Expected refusal for {key_path}, got {e}"
+        assert any(key_path in msg and "owned by the kit's" in msg for msg in e), f"Expected refusal for {key_path}, got {e}"
 
     # §6 Strict-tier scalar: warned when strict tier off, refused when strict tier active
     strict_scalar_cfg = _valid_cfg()
@@ -296,7 +296,7 @@ def test_agent_native_config_claude_ownership_and_policy_precedence() -> None:
         policy_tiers=["standard"],
         warnings=warns,
     ) == []
-    assert any("disableRemoteControl" in w and "strict" in w for w in warns)
+    assert any("disableRemoteControl" in w and "70-cap-strict.json" in w for w in warns)
     strict_errs = cac.validate_coding_agent_config(
         strict_scalar_cfg,
         env="dev",
@@ -305,7 +305,7 @@ def test_agent_native_config_claude_ownership_and_policy_precedence() -> None:
         defined_model_services={"coding_default", "coding_fast", "coding_codex", "coding_opus", "cap_assistant"},
         policy_tiers=["standard", "strict"],
     )
-    assert any("disableRemoteControl" in e and "kit policy" in e for e in strict_errs)
+    assert any("disableRemoteControl" in e and "owned by the kit's 70-cap-strict.json" in e for e in strict_errs)
 
     # §6 Allowed add-only arrays pass
     allow_add = _valid_cfg()
@@ -355,7 +355,9 @@ def test_agent_native_config_codex_ownership_policy_and_toml_safety() -> None:
         c = _valid_cfg()
         c["enabled_agents"][1]["config"]["agent_native_config"] = {"codex": {"requirements": payload}}
         e = _validate(c)
-        assert any(expected_path in m and "kit policy" in m for m in e), f"Expected kit refusal for {expected_path}, got {e}"
+        assert any(expected_path in m and "owned by the kit's codex-requirements.toml.tftpl" in m for m in e), (
+            f"Expected kit refusal for {expected_path}, got {e}"
+        )
 
     # §6 Kit-owned Codex config tables refused
     for payload, expected_path in (
@@ -365,7 +367,9 @@ def test_agent_native_config_codex_ownership_policy_and_toml_safety() -> None:
         c = _valid_cfg()
         c["enabled_agents"][1]["config"]["agent_native_config"] = {"codex": {"config": payload}}
         e = _validate(c)
-        assert any(expected_path in m and "kit policy" in m for m in e), f"Expected kit refusal for config.{expected_path}, got {e}"
+        assert any(expected_path in m and "owned by the kit's managed_config.toml.tftpl" in m for m in e), (
+            f"Expected kit refusal for config.{expected_path}, got {e}"
+        )
 
     # §6.3 TOML safety checks: null, array-of-objects, depth > 3, non-bare key in requirements, forbidden substrings
     null_cfg = _valid_cfg()
@@ -970,3 +974,33 @@ def test_validate_kill_switch_services_refuses_undefined_service_m28() -> None:
         kill_switch_services=("coding_ghost",),
     )
     assert any("coding_ghost" in e and "not a defined model service in bundles/core" in e for e in cfg_errs)
+
+
+def test_codex_agent_native_config_hardening_no_duplicate_errors() -> None:
+    """End-to-end validate_coding_agent_config checks |v|>=2^63, depth>3, aliases, unknown nested keys, and array-of-tables once each."""
+    cfg = _valid_cfg()
+    codex_entry = next(a for a in cfg["enabled_agents"] if a["agent"] == "CODING_AGENT_CODEX")
+    codex_entry["config"]["agent_native_config"] = {
+        "codex": {
+            "config": {
+                "history": {"max_bytes": 1e300},
+                "a": {"b": {"c": {"d": {"leaf": True}}}},
+            },
+            "requirements": {
+                "feature_requirements": {"hooks": False},
+                "experimental_network": {"enabled": True},
+                "computer_use": {"bogus_flag": True},
+                "remote_sandbox_config": [
+                    {"hostname_patterns": ["*"], "allowed_sandbox_modes": ["read-only"]}
+                ],
+            },
+        }
+    }
+    errs = _validate(cfg)
+    assert len(errs) == 6, errs
+    assert any("history.max_bytes must be a finite number with |value| < 2^63" in e for e in errs)
+    assert any("a.b.c.d exceeds maximum Codex TOML table nesting depth (3)" in e for e in errs)
+    assert any("feature_requirements is a legacy alias in Codex 0.166.0; use `features` instead" in e for e in errs)
+    assert any("experimental_network is a legacy alias in Codex 0.166.0; use `network_proxy` instead" in e for e in errs)
+    assert any("Codex 0.166.0 doesn't recognize computer_use.bogus_flag" in e for e in errs)
+    assert any("remote_sandbox_config has invalid value for Codex 0.166.0: expected array of tables" in e for e in errs)

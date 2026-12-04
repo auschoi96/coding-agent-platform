@@ -40,7 +40,9 @@ def test_metadata_and_limits() -> None:
     assert re.compile(data["codex_bare_key_regex"]).fullmatch("fast_mode")
     assert not re.compile(data["codex_bare_key_regex"]).fullmatch("bad.key")
     assert data["legacy_key"] == "agent_native_settings"
-    assert "agent_native_config.claude_code.managed_settings" in data["legacy_migration_message"]
+    assert "legacy_migration_message" not in data
+    assert "agent_native_config.claude_code.managed_settings" in data["reason_templates"]["legacy"]
+    assert data["codex_number_abs_limit_exclusive"] == 2**63
     assert data["agents"] == {
         "CODING_AGENT_CLAUDE_CODE": {"variant": "claude_code", "sections": ["managed_settings"]},
         "CODING_AGENT_CODEX": {"variant": "codex", "sections": ["config", "requirements"]},
@@ -155,3 +157,137 @@ def test_kit_policy_codex_covers_requirements_and_managed_config() -> None:
 
     cfg_refused_tbl = {e["path"] for e in codex_cfg_policy["refused_tables"]}
     assert {"analytics", "mcp_servers"} <= cfg_refused_tbl
+
+
+def test_reason_templates_and_shared_parity_case_table() -> None:
+    """Exact-string parity contract shared by Python (ops/evals) and TypeScript (Admin App)."""
+    import importlib.util
+
+    cac_path = REPO / "ops" / "cap_kit_ops" / "coding_agent_config.py"
+    spec_obj = importlib.util.spec_from_file_location("_test_cac_parity", cac_path)
+    assert spec_obj and spec_obj.loader
+    cac = importlib.util.module_from_spec(spec_obj)
+    spec_obj.loader.exec_module(cac)
+
+    data = _load()
+    assert set(data["reason_templates"]) == {
+        "ug_reserved",
+        "ug_conditional",
+        "kit_owned",
+        "kit_refused_array",
+        "legacy",
+        "codex_alias",
+        "codex_unknown_key",
+        "codex_type_error",
+        "codex_number_range",
+        "codex_max_depth",
+    }
+    assert set(data["feature_labels"]) == {"models", "tracing", "smart_routing"}
+    assert "legacy_migration_message" not in data
+
+    # Every kit-owned rule carries `file`, and every refused_arrays rule carries `tier`.
+    claude_kp = data["kit_policy"]["claude_code"]["managed_settings"]
+    for bucket in ("refused_scalars", "strict_tier_scalars", "refused_tables"):
+        for rule in claude_kp[bucket]:
+            assert isinstance(rule.get("file"), str) and rule["file"].strip(), rule
+    for rule in claude_kp["refused_arrays"]:
+        assert isinstance(rule.get("tier"), str) and rule["tier"].strip(), rule
+    for rule in data["kit_policy"]["codex"]["requirements"]["refused_top_level_keys"]:
+        assert isinstance(rule.get("file"), str) and rule["file"].strip(), rule
+    for rule in data["kit_policy"]["codex"]["requirements"]["refused_tables"]:
+        assert isinstance(rule.get("file"), str) and rule["file"].strip(), rule
+    for rule in data["kit_policy"]["codex"]["config"]["refused_tables"]:
+        assert isinstance(rule.get("file"), str) and rule["file"].strip(), rule
+
+    cases_path = REPO / "ops" / "tests" / "fixtures" / "agent_native_parity_cases.json"
+    cases_doc = json.loads(cases_path.read_text(encoding="utf-8"))
+    cases = cases_doc["cases"]
+    assert len(cases) >= 30
+
+    def _nest(dot_path: str, value: object) -> dict:
+        cur: object = value
+        for seg in reversed(dot_path.split(".")):
+            cur = {seg: cur}
+        assert isinstance(cur, dict)
+        return cur
+
+    for case in cases:
+        cid = case["id"]
+        if case["variant"] == "legacy":
+            assert case["expected_decision"] == "refuse"
+            assert case["expected_reason"] == data["reason_templates"]["legacy"]
+            continue
+        payload = _nest(case["path"], case["value"])
+        errs, warns = cac.check_agent_native_section(
+            case["variant"],
+            case["section"],
+            payload,
+            active_features=set(case["active_features"]),
+            policy_tiers=set(case["policy_tiers"]),
+        )
+        if case["expected_decision"] == "allow":
+            assert errs == [] and warns == [], f"{cid}: expected allow, got errs={errs}, warns={warns}"
+            assert case["expected_reason"] is None
+        elif case["expected_decision"] == "refuse":
+            assert errs == [case["expected_reason"]] and warns == [], f"{cid}: got errs={errs}, warns={warns}"
+        elif case["expected_decision"] == "warn":
+            assert errs == [] and warns == [case["expected_reason"]], f"{cid}: got errs={errs}, warns={warns}"
+        else:
+            raise AssertionError(f"{cid}: unknown expected_decision {case['expected_decision']!r}")
+
+
+def test_codex_requirements_schema_pinned_to_client_json_and_commit() -> None:
+    """Codex requirements schema must stay pinned to client.json's Codex version and upstream commit."""
+    data = _load()
+    schema = data["codex_requirements_schema"]
+    assert schema["upstream_repo"] == "openai/codex"
+    assert schema["upstream_tag"] == "rust-v0.166.0"
+    assert schema["upstream_commit"] == "6ff1e1ca3b30fc8b914720681fcf5fe62e95f856"
+    assert schema["source_file"] == "codex-rs/config/src/config_requirements.rs"
+    assert schema["source_sha256"].startswith("24c05757c9345a4c")
+    assert schema["aliases"] == {
+        "feature_requirements": "features",
+        "experimental_network": "network_proxy",
+    }
+    assert len(schema["fields"]) == 46
+    # Every canonical alias target must be a real field in the schema, and aliases themselves must NOT be fields.
+    for alias_key, canonical in schema["aliases"].items():
+        assert alias_key not in schema["fields"]
+        assert canonical in schema["fields"]
+
+    client_files = sorted((REPO / "config").glob("*/client.json"))
+    assert client_files, "expected at least one config/<env>/client.json"
+    for cf in client_files:
+        client = json.loads(cf.read_text(encoding="utf-8"))
+        assert client["codex"] == schema["codex_version"], (
+            f"{cf.relative_to(REPO)} pins codex={client['codex']!r} but codex_requirements_schema is pinned to "
+            f"{schema['codex_version']!r}: update codex_requirements_schema and codex_config_aliases provenance together."
+        )
+        assert client["codex"] == data["codex_config_aliases"]["codex_version"]
+
+
+def test_codex_config_aliases_do_not_collide_with_owned_or_refused_paths() -> None:
+    """Audit Codex config.toml aliases so a Codex bump cannot silently open an ownership bypass."""
+    data = _load()
+    aliases_block = data["codex_config_aliases"]
+    assert aliases_block["upstream_commit"] == "6ff1e1ca3b30fc8b914720681fcf5fe62e95f856"
+    aliases = aliases_block["aliases"]
+    assert len(aliases) >= 5
+
+    ug_cfg_owned = [
+        r["path"]
+        for r in data["ug_ownership"]["codex"]["config"]
+        if r["class"] in ("reserved", "conditionally_reserved")
+    ]
+    kit_cfg_refused = [r["path"] for r in data["kit_policy"]["codex"]["config"]["refused_tables"]]
+    protected = ug_cfg_owned + kit_cfg_refused
+
+    def _overlaps(a: str, b: str) -> bool:
+        return a == b or a.startswith(f"{b}.") or b.startswith(f"{a}.")
+
+    for entry in aliases:
+        legacy = entry["legacy"]
+        canonical = entry["canonical"]
+        for p in protected:
+            assert not _overlaps(legacy, p), f"Codex config alias {legacy!r} collides with protected path {p!r}"
+            assert not _overlaps(canonical, p), f"Codex config alias target {canonical!r} collides with protected path {p!r}"
