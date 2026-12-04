@@ -2001,53 +2001,55 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
         ) : (examplesRes.data?.runs.length ?? 0) === 0 ? (
           <Nothing title={PAGE_PLAIN_COPY.benchmarks.runsEmptyState} />
         ) : (
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>Run</TableHead>
-                <TableHead>Job</TableHead>
-                <TableHead>Target</TableHead>
-                <TableHead>Status</TableHead>
-                <TableHead>Started</TableHead>
-                <TableHead />
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {examplesRes.data?.runs.slice(0, 10).map((r) => (
-                <TableRow key={r.run}>
-                  <TableCell className="font-mono text-xs">
-                    <ExternalLink href={r.url}>{r.run}</ExternalLink>
-                  </TableCell>
-                  <TableCell>
-                    <Badge variant="secondary" className="text-[11px]">
-                      {r.job === 'intake' ? 'cap-benchmark-intake' : 'cap-benchmark-generate'}
-                    </Badge>
-                  </TableCell>
-                  <TableCell className="font-mono text-xs whitespace-normal break-all">
-                    {r.job === 'intake'
-                      ? r.params.example_id || '—'
-                      : `${r.params.task_slug || '—'} (${r.params.primary_example_id || '—'})`}
-                  </TableCell>
-                  <TableCell>
-                    <StatusBadge tone={runTone(r.state, r.result)}>
-                      {r.state}
-                      {r.result ? ` · ${r.result}` : ''}
-                    </StatusBadge>
-                  </TableCell>
-                  <TableCell className="text-xs text-muted-foreground">
-                    {r.startedAt ? ago(new Date(r.startedAt).toISOString()) : '—'}
-                  </TableCell>
-                  <TableCell className="text-right">
-                    {r.job === 'generate' && (
-                      <Button size="sm" variant="outline" onClick={() => inspectExistingGenerateRun(r.run, r.params)}>
-                        Review
-                      </Button>
-                    )}
-                  </TableCell>
+          <div className="w-full overflow-x-auto">
+            <Table data-testid="recent-benchmark-runs-table">
+              <TableHeader>
+                <TableRow>
+                  <TableHead className="pl-4">Run</TableHead>
+                  <TableHead>Job</TableHead>
+                  <TableHead>Target</TableHead>
+                  <TableHead>Status</TableHead>
+                  <TableHead>Started</TableHead>
+                  <TableHead className="pr-4" />
                 </TableRow>
-              ))}
-            </TableBody>
-          </Table>
+              </TableHeader>
+              <TableBody>
+                {examplesRes.data?.runs.slice(0, 10).map((r) => (
+                  <TableRow key={r.run}>
+                    <TableCell className="pl-4 font-mono text-xs whitespace-nowrap">
+                      <ExternalLink href={r.url}>{r.run}</ExternalLink>
+                    </TableCell>
+                    <TableCell className="whitespace-nowrap">
+                      <Badge variant="secondary" className="text-[11px]">
+                        {r.job === 'intake' ? 'cap-benchmark-intake' : 'cap-benchmark-generate'}
+                      </Badge>
+                    </TableCell>
+                    <TableCell className="font-mono text-xs whitespace-normal break-words min-w-[200px] max-w-[320px]">
+                      {r.job === 'intake'
+                        ? r.params.example_id || '—'
+                        : `${r.params.task_slug || '—'} (${r.params.primary_example_id || '—'})`}
+                    </TableCell>
+                    <TableCell className="whitespace-nowrap">
+                      <StatusBadge tone={runTone(r.state, r.result)}>
+                        {r.state}
+                        {r.result ? ` · ${r.result}` : ''}
+                      </StatusBadge>
+                    </TableCell>
+                    <TableCell className="text-xs text-muted-foreground whitespace-nowrap">
+                      {r.startedAt ? ago(new Date(r.startedAt).toISOString()) : '—'}
+                    </TableCell>
+                    <TableCell className="pr-4 text-right whitespace-nowrap">
+                      {r.job === 'generate' && (
+                        <Button size="sm" variant="outline" onClick={() => inspectExistingGenerateRun(r.run, r.params)}>
+                          Review
+                        </Button>
+                      )}
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </div>
         )}
       </Panel>
     </div>
