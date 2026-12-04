@@ -174,6 +174,103 @@ def _iso(value) -> str | None:
     return value.isoformat() if isinstance(value, datetime) else value
 
 
+def parse_utc_timestamp(value: str, label: str = "timestamp") -> datetime:
+    """Parse an explicit timezone-aware ISO-8601 timestamp and normalize it to UTC."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{label} must be a non-empty ISO-8601 UTC timestamp")
+    raw = value.strip()
+    if raw.endswith(("Z", "z")):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError as exc:
+        raise ValueError(f"invalid {label} {value!r}: expected ISO-8601 UTC timestamp (e.g. 2026-12-01T00:00:00Z)") from exc
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        raise ValueError(f"{label} {value!r} must include an explicit UTC timezone (e.g. 'Z' or '+00:00')")
+    return dt.astimezone(timezone.utc)
+
+
+def format_utc_timestamp(dt: datetime) -> str:
+    """Format a timezone-aware datetime as canonical ISO-8601 UTC with trailing 'Z'."""
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        raise ValueError("datetime must be timezone-aware")
+    return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def resolve_sample_window(
+    *,
+    mode: str,
+    start_raw: str = "",
+    end_raw: str = "",
+    hours: float = 72.0,
+    settle_minutes: float = 60.0,
+    now: datetime | None = None,
+) -> tuple[datetime, datetime, float]:
+    """Resolve `(start_utc, end_utc, window_hours)` for `session_review`.
+
+    - `value_sample` REQUIRES explicit `--start` and `--end` UTC timestamps so the eligible population
+      window is fixed and reproducible (never a rolling `--hours` window relative to wall-clock `now()`).
+    - `online` accepts explicit `--start`/`--end` or falls back to rolling `--hours` before `--settle-minutes`.
+    """
+    has_start = bool((start_raw or "").strip())
+    has_end = bool((end_raw or "").strip())
+    if has_start != has_end:
+        raise ValueError("both --start and --end UTC timestamps must be provided together")
+    if has_start and has_end:
+        start_dt = parse_utc_timestamp(start_raw, "--start")
+        end_dt = parse_utc_timestamp(end_raw, "--end")
+        if start_dt >= end_dt:
+            raise ValueError(f"--start ({format_utc_timestamp(start_dt)}) must be strictly before --end ({format_utc_timestamp(end_dt)})")
+        return start_dt, end_dt, (end_dt - start_dt).total_seconds() / 3600.0
+    if mode == "value_sample":
+        raise ValueError(
+            "--mode value_sample requires explicit --start and --end UTC timestamps "
+            "(rolling --hours is refused so the sampled population window is fixed and reproducible)"
+        )
+    ref_now = now.astimezone(timezone.utc) if now is not None else datetime.now(timezone.utc)
+    end_dt = ref_now - timedelta(minutes=settle_minutes)
+    start_dt = end_dt - timedelta(hours=hours)
+    return start_dt, end_dt, float(hours)
+
+
+VALID_GENERATION_OUTCOMES = frozenset({"passed", "E2_fail", "proof_fail", "gen_fail"})
+
+
+def load_generation_outcomes_file(path: Path) -> dict[str, str]:
+    """Load and validate a `session_id -> outcome` mapping from a JSON or plain-YAML file (fail-closed)."""
+    import yaml
+    from cap_harbor import plain_yaml
+
+    p = Path(path)
+    if p.is_symlink() or not p.is_file():
+        raise ValueError(f"generation_outcomes file not found or is a symlink: {p}")
+    raw = p.read_text(encoding="utf-8")
+    if p.suffix.lower() == ".json":
+        try:
+            doc = json.loads(raw)
+        except ValueError as exc:
+            raise ValueError(f"generation_outcomes is not valid JSON: {exc}") from exc
+    else:
+        if probs := plain_yaml.problems(raw):
+            raise ValueError(f"generation_outcomes is not plain YAML: {'; '.join(probs)}")
+        try:
+            doc = yaml.safe_load(raw)
+        except yaml.YAMLError as exc:
+            raise ValueError(f"generation_outcomes is not valid YAML: {exc}") from exc
+    if not isinstance(doc, dict):
+        raise ValueError("generation_outcomes must be a mapping of session_id -> outcome")
+    out: dict[str, str] = {}
+    for sid, outcome in doc.items():
+        if not isinstance(sid, str) or not sid.strip():
+            raise ValueError(f"generation_outcomes session_id key must be a non-empty string, got {sid!r}")
+        if not isinstance(outcome, str) or outcome not in VALID_GENERATION_OUTCOMES:
+            raise ValueError(
+                f"invalid generation outcome {outcome!r} for session {sid!r}: expected one of {sorted(VALID_GENERATION_OUTCOMES)}"
+            )
+        out[sid.strip()] = outcome
+    return out
+
+
 def transcript(turns: list[dict], max_turns: int, limit: int) -> list[dict]:
     """The session's turns in order, each text redacted and cut to `limit` characters; a session longer than `max_turns` keeps its first
     HEAD turns and its last ones, with a marker for those in between."""
@@ -211,6 +308,8 @@ def record(
     sample_seed: str | None = None,
     sample_rank: int | None = None,
     suite_name: str | None = None,
+    window_start: str | None = None,
+    window_end: str | None = None,
 ) -> dict:
     inputs = {
         "session_id": s["client_session_id"],
@@ -229,6 +328,10 @@ def record(
         inputs["sample_rank"] = int(sample_rank)
     if suite_name:
         inputs["suite_name"] = suite_name
+    if window_start:
+        inputs["window_start"] = str(window_start)
+    if window_end:
+        inputs["window_end"] = str(window_end)
     return {"inputs": inputs}
 
 
@@ -253,6 +356,9 @@ def export_value_draw(
     target_n: int,
     draw_rows: list[dict],
     export_dir: Path | None = None,
+    generation_outcomes: dict[str, str] | None = None,
+    window_start: str | None = None,
+    window_end: str | None = None,
 ) -> dict:
     """E7 step 4a (`cap-session-review --mode value_export`): validate that every drawn session in the suite's
     active draw has been labelled in `session-review` (reusing existing `offline_testable` labels as
@@ -352,6 +458,9 @@ def export_value_draw(
         suite_name=suite,
         target_n=target_n,
         draw_rows=draw_rows,
+        generation_outcomes=generation_outcomes,
+        window_start=window_start,
+        window_end=window_end,
     )
     out = {
         **exported,
@@ -368,7 +477,99 @@ def export_value_draw(
     return out
 
 
+VALUE_SAMPLE_QUEUE_BATCH = 100
+
+
+def _is_resource_exhausted_timeout(exc: BaseException) -> bool:
+    return isinstance(exc, TimeoutError) and getattr(exc.__cause__, "error_code", None) == "RESOURCE_EXHAUSTED"
+
+
+def enqueue_value_sample_batched(
+    dataset,
+    records: list[dict],
+    wanted,
+    experiment_id: str,
+    reviewers: list[str],
+    *,
+    base_queue_name: str = QUEUE,
+    batch_size: int = VALUE_SAMPLE_QUEUE_BATCH,
+    rq=None,
+    queue_for_fn=None,
+) -> tuple[int, int, list[tuple[str, str, int]]]:
+    """Merge `records` into `dataset` once and queue all `wanted` session IDs in rank order across batches.
+
+    Databricks Review Queues enforce a 150-item cap (`429 RESOURCE_EXHAUSTED`, `docs/evidence/m16-review-queue.md`),
+    so a large value draw (e.g. 200 sessions) cannot fit in a single queue call. This helper chunks adds into
+    `<= batch_size` slices and, whenever a queue refuses with `RESOURCE_EXHAUSTED`, spills remaining items to
+    overflow queues (`<base_queue_name>-batch-2`, `<base_queue_name>-batch-3`, ...) sharing the same dataset and
+    `VALUE_SAMPLE_QUESTIONS`.
+    """
+    if batch_size <= 0:
+        raise ValueError(f"batch_size must be positive, got {batch_size}")
+    if rq is None:
+        from mlflow.genai.databricks import review_queues as rq
+    if queue_for_fn is None:
+        from cap_harbor.review import queue_for as queue_for_fn
+
+    dataset = dataset.merge_records(records)
+    want = set(wanted)
+    picked = [rec for _, rec in dataset.to_df().iterrows() if rec["inputs"].get("session_id") in want]
+    picked.sort(key=lambda rec: (
+        rec["inputs"].get("sample_rank") if isinstance(rec["inputs"].get("sample_rank"), int) else 10**9,
+        str(rec["inputs"].get("session_id") or ""),
+    ))
+    ids = [rec["dataset_record_id"] for rec in picked]
+    if not ids:
+        return 0, 0, []
+
+    total_added = 0
+    queues_used: list[tuple[str, str, int]] = []
+    batch_num = 1
+    current_name = base_queue_name
+    current_qid = queue_for_fn(experiment_id, reviewers, name=current_name, questions=VALUE_SAMPLE_QUESTIONS)
+    current_added = 0
+    idx = 0
+    chunk_limit = batch_size
+
+    while idx < len(ids):
+        chunk = ids[idx : idx + chunk_limit]
+        try:
+            items = rq.add_review_queue_items(
+                experiment_id, current_qid, dataset_id=dataset.dataset_id, dataset_record_ids=chunk
+            )
+            added = len(items)
+            total_added += added
+            current_added += added
+            idx += len(chunk)
+        except TimeoutError as exc:
+            if not _is_resource_exhausted_timeout(exc):
+                raise
+            # Queue is full for this chunk: if chunk > 1, try a smaller slice to pack remaining slots;
+            # once even a single item is refused, spill to the next overflow batch queue.
+            if len(chunk) > 1:
+                chunk_limit = max(1, len(chunk) // 2)
+                continue
+            if current_added > 0:
+                queues_used.append((current_name, current_qid, current_added))
+            batch_num += 1
+            if batch_num > 50:
+                raise RuntimeError(
+                    f"unable to queue remaining {len(ids) - idx} value_sample items after {batch_num - 1} overflow queues"
+                ) from exc
+            current_name = f"{base_queue_name}-batch-{batch_num}"
+            current_qid = queue_for_fn(experiment_id, reviewers, name=current_name, questions=VALUE_SAMPLE_QUESTIONS)
+            current_added = 0
+            chunk_limit = batch_size
+
+    if current_added > 0:
+        queues_used.append((current_name, current_qid, current_added))
+    return total_added, len(ids), queues_used
+
+
 def main() -> None:
+    from cap_harbor.review import bound_retries
+
+    bound_retries()
     from pyspark.sql import SparkSession
     from pyspark.sql import functions as F
 
@@ -379,8 +580,10 @@ def main() -> None:
     p.add_argument("--dataset", help="UC table of the review dataset, e.g. <catalog>.cap_evals.session_review; required without --print")
     p.add_argument("--experiment", help="The eval experiment; required without --print")
     p.add_argument("--reviewers", default="", help="Comma-separated users assigned to the review queue")
-    p.add_argument("--hours", type=float, default=72, help="Consider the sessions whose last request is in this many hours (not yet reviewed)")
-    p.add_argument("--settle-minutes", type=float, default=60, help="Skip sessions active in the last this many minutes (maybe unfinished)")
+    p.add_argument("--hours", type=float, default=72, help="Consider the sessions whose last request is in this many hours (online mode only)")
+    p.add_argument("--settle-minutes", type=float, default=60, help="Skip sessions active in the last this many minutes (online mode only)")
+    p.add_argument("--start", default="", help="Explicit UTC ISO-8601 window start (required for --mode value_sample)")
+    p.add_argument("--end", default="", help="Explicit UTC ISO-8601 window end (required for --mode value_sample)")
     p.add_argument("--sample", type=int, default=5, help="Unflagged sessions to sample")
     p.add_argument("--seed", default="", help="Seed of the sample (the Job passes its run ID); empty: the window's end")
     p.add_argument("--mode", choices=("online", "value_sample", "value_export"), default="online",
@@ -388,6 +591,7 @@ def main() -> None:
     p.add_argument("--value-sample-size", type=int, default=0, help="Requested sample size N in value_sample mode")
     p.add_argument("--target-n", type=int, default=0, help="Target adopted task count N in value_export mode")
     p.add_argument("--export-volume", default="", help="Volume root for value_export ranked_manifest.json (cap_evals/benchmark_sessions)")
+    p.add_argument("--generation-outcomes", default="", help="JSON or plain-YAML file mapping session_id -> passed|E2_fail|proof_fail|gen_fail for value_export")
     p.add_argument("--suite-name", default="", help="Target value suite name in value_sample / value_export mode")
     p.add_argument("--pre-registration-digest", default="", help="E6 planner pre_registration_digest (also default seed if --seed empty)")
     p.add_argument("--draws-table", default="", help="Append-only <catalog>.cap_evals.value_sample_draws table")
@@ -402,8 +606,18 @@ def main() -> None:
         p.error("--dataset and --experiment are required unless --print")
     sys.path.insert(0, a.code_dir)
 
-    end = datetime.now(timezone.utc) - timedelta(minutes=a.settle_minutes)
-    start = end - timedelta(hours=a.hours)
+    try:
+        start, end, window_hours = resolve_sample_window(
+            mode=a.mode,
+            start_raw=a.start,
+            end_raw=a.end,
+            hours=a.hours,
+            settle_minutes=a.settle_minutes,
+        )
+    except ValueError as exc:
+        p.error(str(exc))
+    window_start_iso = format_utc_timestamp(start) if a.start.strip() else None
+    window_end_iso = format_utc_timestamp(end) if a.end.strip() else None
     spark = SparkSession.builder.getOrCreate()
     if a.mode == "value_export":
         if not a.suite_name.strip():
@@ -416,6 +630,7 @@ def main() -> None:
             p.error("--mode value_export requires --dataset")
         if not a.print and not a.export_volume:
             p.error("--mode value_export requires --export-volume unless --print")
+        generation_outcomes = load_generation_outcomes_file(Path(a.generation_outcomes)) if a.generation_outcomes else None
         draw_rows = [r.asDict(recursive=True) for r in spark.table(a.draws_table).collect()]
         raw_records = []
         if spark.catalog.tableExists(a.dataset):
@@ -430,6 +645,9 @@ def main() -> None:
             target_n=a.target_n,
             draw_rows=draw_rows,
             export_dir=None if a.print else Path(a.export_volume),
+            generation_outcomes=generation_outcomes,
+            window_start=window_start_iso,
+            window_end=window_end_iso,
         )
         print(json.dumps({
             "suite_name": exported["suite_name"],
@@ -474,9 +692,9 @@ def main() -> None:
         reused_n = sum(1 for _, _, _, src in picked_ranked if src == "existing")
         queued_items = [(s, why, rank) for s, why, rank, src in picked_ranked if src == "queued"]
         print(
-            f"value_sample ({a.suite_name}, seed={eff_seed}): {eligible_n} eligible developer sessions "
-            f"(digest {pop_digest[:12]}), {len(picked_ranked)} sampled ({reused_n} existing labels reused, "
-            f"{len(queued_items)} to queue)"
+            f"value_sample ({a.suite_name}, seed={eff_seed}, window={window_start_iso}..{window_end_iso}): "
+            f"{eligible_n} eligible developer sessions (digest {pop_digest[:12]}), "
+            f"{len(picked_ranked)} sampled ({reused_n} existing labels reused, {len(queued_items)} to queue)"
         )
         if a.print:
             for s, why, rank, src in picked_ranked:
@@ -486,6 +704,8 @@ def main() -> None:
                     "reasons": why,
                     "sample_rank": rank,
                     "label_source": src,
+                    "window_start": window_start_iso,
+                    "window_end": window_end_iso,
                 }))
             return
         if a.draws_table:
@@ -500,21 +720,21 @@ def main() -> None:
                 drawn_session_ids=[str(s["client_session_id"]) for s, _, _, _ in picked_ranked],
                 actor=a.actor,
                 pre_registration_digest=a.pre_registration_digest,
-                window_hours=a.hours,
+                window_hours=window_hours,
                 drawn_at=datetime.now(timezone.utc),
             )
             schema = spark.table(a.draws_table).schema
             validate_draw_row(row, schema.fieldNames(), a.draws_table)
             spark.createDataFrame([tuple(row.get(f) for f in schema.fieldNames())], schema).write.mode("append").saveAsTable(a.draws_table)
         import mlflow
-        from cap_harbor.review import dataset_for, enqueue, queue_for
+        from cap_harbor.review import dataset_for, queue_for
 
         mlflow.set_tracking_uri("databricks")
         experiment_id = mlflow.set_experiment(a.experiment).experiment_id
         reviewers = [u.strip() for u in a.reviewers.split(",") if u.strip()]
         dataset = dataset_for(a.dataset, experiment_id, spark, reviewers)
-        queue_id = queue_for(experiment_id, reviewers, name=QUEUE, questions=VALUE_SAMPLE_QUESTIONS)
         if not queued_items:
+            queue_for(experiment_id, reviewers, name=QUEUE, questions=VALUE_SAMPLE_QUESTIONS)
             return
         ids = [s["client_session_id"] for s, _, _ in queued_items]
         turns: dict[str, list[dict]] = {}
@@ -524,11 +744,15 @@ def main() -> None:
             record(
                 s, why, turns.get(s["client_session_id"], []), a.max_turns, a.text_limit,
                 sample_seed=eff_seed, sample_rank=rank, suite_name=a.suite_name.strip(),
+                window_start=window_start_iso, window_end=window_end_iso,
             )
             for s, why, rank in queued_items
         ]
-        added, n = enqueue(dataset, records, "session_id", set(ids), experiment_id, queue_id)
-        print(f"queue {QUEUE} ({queue_id}): {added} value_sample items for {n} records ({reused_n} existing labels reused)")
+        added, n, queues_used = enqueue_value_sample_batched(
+            dataset, records, set(ids), experiment_id, reviewers, base_queue_name=QUEUE,
+        )
+        queue_summary = ", ".join(f"{name} ({qid}): {cnt}" for name, qid, cnt in queues_used)
+        print(f"queued {added} value_sample items for {n} records across [{queue_summary}] ({reused_n} existing labels reused)")
         return
 
     picked = pick(sessions, a.sample, a.seed or end.isoformat(), reviewed)

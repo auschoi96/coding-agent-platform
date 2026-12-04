@@ -261,8 +261,17 @@ def _make_q_sampler(
 def _check_sample_manifest(sample_manifest: dict[str, Any] | None) -> bool:
     if not isinstance(sample_manifest, dict):
         return False
-    return bool(sample_manifest.get("seed")) and isinstance(sample_manifest.get("draw_count"), int) and bool(
-        sample_manifest.get("selection_rule")
+    seed = sample_manifest.get("seed")
+    draw_count = sample_manifest.get("draw_count")
+    selection_rule = sample_manifest.get("selection_rule")
+    return (
+        isinstance(seed, str)
+        and bool(seed.strip())
+        and isinstance(draw_count, int)
+        and not isinstance(draw_count, bool)
+        and draw_count >= 1
+        and isinstance(selection_rule, str)
+        and bool(selection_rule.strip())
     )
 
 
@@ -480,7 +489,10 @@ def plan_decide(
     if margin is None or isinstance(margin, bool) or not (0.0 < margin < 1.0):
         raise ValueError("refused: margin is mandatory in (0, 1) — the gate never reports Better or Safe without it")
     if not anchors_specified:
-        raise ValueError("refused: DECIDE profile must set anchors: [] (omitting anchors triggers 27-55% false Broken at n=64)")
+        raise ValueError(
+            "refused: DECIDE profile must set anchors: [] "
+            "(omitting anchors applies the 2-of-5 stable-task rule to every task once baselines reach 15 clean attempts)"
+        )
     if suite_tuned_or_filtered:
         raise ValueError("refused: DECIDE sizing is forbidden on a tuned or filtered suite (use DIAGNOSE instead)")
     if not (0.0 < power < 1.0) or not (0.0 < alpha < 0.5):
@@ -511,6 +523,11 @@ def plan_decide(
             warnings.append("labelled parametric preview only: missing E7 sample_manifest proving random sampling")
     elif pool_mixture is None:
         raise ValueError("refused: DECIDE sizing requires calibration_counts (or pool_mixture for tests/preview)")
+    else:
+        preview_only = True
+        warnings.append(
+            "labelled parametric preview only: sized from a named stand-in pool mixture, not real calibration counts"
+        )
 
     if k != 5:
         warnings.append(f"k={k} (recommended k=5): at a fixed budget, more tasks beat more attempts")
@@ -698,16 +715,39 @@ def plan_guard(
     anchor_records: Sequence[tuple[int, int]] | None = None,
     pool_mixture: PoolMixture | None = None,
     only_5_of_5_calibration: bool = False,
+    margin: float = 0.10,
+    margin_rationale: str = "Pre-registered guard non-inferiority margin.",
+    anchors: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Plan a GUARD suite per planner-spec-v1.1.md §2.2 (exact closed form, never silently cuts a)."""
     if not (0.0 < drop < 1.0) or not (0.0 < detect < 1.0) or not (0.0 < max_false_alarm < 1.0):
         raise ValueError("drop, detect, and max_false_alarm must be in (0, 1)")
     if k < 2:
         raise ValueError("GUARD requires k >= 2 (stable-task bar is >= 2 failures)")
+    if isinstance(margin, bool) or not isinstance(margin, (int, float)) or not math.isfinite(margin) or not (0.0 < margin < 1.0):
+        raise ValueError("refused: margin must be in (0, 1)")
+    if not isinstance(margin_rationale, str) or not margin_rationale.strip() or len(margin_rationale.strip()) > 300:
+        raise ValueError("refused: margin_rationale must be a non-empty string (<= 300 chars)")
 
     warnings: list[str] = []
+    preview_only = anchor_records is None and pool_mixture is not None
+    if preview_only:
+        warnings.append(
+            "labelled parametric preview only: sized from a named stand-in pool mixture, not real anchor calibration records"
+        )
     if k != 5:
         warnings.append(f"k={k} (recommended k=5)")
+
+    def _guard_profile_fields(mode: str, digest: str) -> dict[str, Any]:
+        fields: dict[str, Any] = {
+            "margin": float(margin),
+            "margin_rationale": margin_rationale.strip(),
+            "suite_role": "guard",
+            "pre_registration_digest": digest,
+        }
+        if anchors is not None:
+            fields["anchors"] = list(anchors)
+        return fields
 
     if anchor_records is not None:
         norm = _normalize_calibration_counts(anchor_records, k_c=k_c)
@@ -727,6 +767,16 @@ def plan_guard(
             warnings.append(
                 f"trade-off: false alarm {fa:.1%} exceeds max_false_alarm {max_false_alarm:.1%} for {len(norm)} anchors"
             )
+        pre_reg_digest = canonical_pre_registration_digest({
+            "job": "guard",
+            "mode": "per_anchor_records",
+            "drop": drop,
+            "detect": detect,
+            "max_false_alarm": max_false_alarm,
+            "k": k,
+            "margin": float(margin),
+            "anchor_count": len(norm),
+        })
         return {
             "job": "guard",
             "mode": "per_anchor_records",
@@ -738,7 +788,9 @@ def plan_guard(
             "detection_by_drop": {f"{dv:.2f}": per_d[dv] for dv in (0.05, 0.10, 0.15)},
             "false_alarm": round(fa, 4),
             "max_false_alarm": max_false_alarm,
+            "pre_registration_digest": pre_reg_digest,
             "warnings": warnings,
+            "profile_fields": _guard_profile_fields("per_anchor_records", pre_reg_digest),
         }
 
     # Identically distributed anchors: pool ceiling conditioned on 5/5 or Beta(5.5, 0.5).
@@ -768,6 +820,16 @@ def plan_guard(
         warnings.append(
             f"trade-off: false alarm at a={a} is {fa_at_a:.1%} (> max_false_alarm {max_false_alarm:.1%}); not cutting a silently"
         )
+    pre_reg_digest = canonical_pre_registration_digest({
+        "job": "guard",
+        "mode": "identical_anchors",
+        "drop": drop,
+        "detect": detect,
+        "max_false_alarm": max_false_alarm,
+        "k": k,
+        "margin": float(margin),
+        "a": a,
+    })
     return {
         "job": "guard",
         "mode": "identical_anchors",
@@ -782,7 +844,9 @@ def plan_guard(
         "false_alarm_at_a": round(fa_at_a, 4),
         "max_false_alarm": max_false_alarm,
         "per_run_trials": round(2 * a * k * 1.05, 1),
+        "pre_registration_digest": pre_reg_digest,
         "warnings": warnings,
+        "profile_fields": _guard_profile_fields("identical_anchors", pre_reg_digest),
     }
 
 
@@ -792,6 +856,7 @@ def plan_safe(
     margin_rationale: str,
     calibration_counts: Sequence[int | tuple[int, int]] | None = None,
     pool_mixture: PoolMixture | None = None,
+    sample_manifest: dict[str, Any] | None = None,
     power: float = 0.80,
     alpha: float = 0.05,
     k: int = 5,
@@ -814,8 +879,31 @@ def plan_safe(
         raise ValueError("SAFE requires calibration_counts or pool_mixture")
 
     warnings: list[str] = []
+    preview_only = cal_norm is None
+    if preview_only:
+        warnings.append(
+            "labelled parametric preview only: sized from a named stand-in pool mixture, not real calibration counts"
+        )
     if k != 5:
         warnings.append(f"k={k} (recommended k=5)")
+
+    safe_pre_reg = canonical_pre_registration_digest({
+        "job": "safe",
+        "margin": float(margin),
+        "power": power,
+        "alpha": alpha,
+        "k": k,
+        "sample_manifest_seed": (sample_manifest or {}).get("seed"),
+    })
+    safe_profile_fields: dict[str, Any] = {
+        "anchors": [],
+        "margin": float(margin),
+        "margin_rationale": margin_rationale.strip(),
+        "power": power,
+        "suite_role": "value",
+        "pre_registration_digest": safe_pre_reg,
+        **({"sample_manifest": sample_manifest} if sample_manifest else {}),
+    }
 
     rng = random.Random(seed)
     e_2p1mp = sum(2.0 * p * (1.0 - p) for p in (_sample_p(rng, cal_counts=cal_norm, pool_mixture=pool_mixture) for _ in range(pilot_draws))) / pilot_draws
@@ -834,6 +922,7 @@ def plan_safe(
         )[eval_at_n]
         return {
             "job": "safe",
+            "preview_only": preview_only,
             "n_evaluated": eval_at_n,
             "k": k,
             "margin": margin,
@@ -842,7 +931,9 @@ def plan_safe(
             "nk_stage1": nk_stage1,
             "n_stage1": n_stage1,
             "p_safe_or_better": round(p_safe, 4),
+            "pre_registration_digest": safe_pre_reg,
             "warnings": warnings,
+            "profile_fields": safe_profile_fields,
         }
 
     # Stage 2 via full gate.ladder grid sweep (v1.1 change 2).
@@ -878,6 +969,7 @@ def plan_safe(
         )
     return {
         "job": "safe",
+        "preview_only": preview_only,
         "reached": reached,
         "n_stage1": n_stage1,
         "nk_stage1": nk_stage1,
@@ -889,7 +981,9 @@ def plan_safe(
         "e_2p1mp": round(e_2p1mp, 6),
         "curve": {str(n): round(v, 4) for n, v in sorted(curve.items())},
         "per_run_trials": round(2 * (n_stage2 or upper) * k * 1.05, 1),
+        "pre_registration_digest": safe_pre_reg,
         "warnings": warnings,
+        "profile_fields": safe_profile_fields,
     }
 
 
@@ -903,7 +997,9 @@ def plan_diagnose(
 ) -> dict[str, Any]:
     """Size a DIAGNOSE (tuned/targeted) suite: never sized for a value decision."""
     if not anchors_specified:
-        raise ValueError("refused: DIAGNOSE profile must set anchors: [] to prevent 46-51% false Broken")
+        raise ValueError(
+            "refused: DIAGNOSE profile must set anchors: [] so the 2-of-5 stable-task rule is not applied to every task"
+        )
     if margin is None or isinstance(margin, bool) or not (0.0 < margin < 1.0):
         raise ValueError("refused: margin must be in (0, 1)")
     if not margin_rationale or not margin_rationale.strip():
@@ -924,24 +1020,123 @@ def plan_diagnose(
 
 
 def write_profile_yaml(profile_fields: dict[str, Any], path: Path) -> dict[str, Any]:
-    """Write a planner profile to plain YAML and validate with gate.load_profile."""
+    """Write a planner profile to plain YAML (quoting strings via `draft_change.dump_plain_yaml`) and validate with gate.load_profile."""
     import gate
-    import yaml
     from cap_harbor import plain_yaml
+    from cap_harbor.draft_change import dump_plain_yaml
 
     if "margin" not in profile_fields or profile_fields["margin"] is None:
         raise ValueError("refused: cannot write a profile without margin")
-    rendered = yaml.safe_dump(profile_fields, sort_keys=False, allow_unicode=False)
+    if profile_fields.get("suite_role") == "value" and not _check_sample_manifest(profile_fields.get("sample_manifest")):
+        raise ValueError(
+            "refused: cannot write a suite_role=value profile without a seeded sample_manifest "
+            "(run cap-session-review --mode value_sample / value_export first and pass --sample-manifest)"
+        )
+    rendered = dump_plain_yaml(profile_fields)
     if probs := plain_yaml.problems(rendered):
         raise ValueError(f"rendered profile is not plain YAML: {'; '.join(probs)}")
     path.write_text(rendered, encoding="utf-8")
     return gate.load_profile(path)
 
 
+def _load_plain_data_file(path: Path, label: str) -> Any:
+    """Load a non-symlink JSON or plain-YAML file (fail-closed on non-plain YAML)."""
+    import yaml
+    from cap_harbor import plain_yaml
+
+    p = Path(path)
+    if p.is_symlink() or not p.is_file():
+        raise ValueError(f"{label} file not found or is a symlink: {p}")
+    raw = p.read_text(encoding="utf-8")
+    if p.suffix.lower() == ".json":
+        try:
+            return json.loads(raw)
+        except ValueError as exc:
+            raise ValueError(f"{label} is not valid JSON: {exc}") from exc
+    if probs := plain_yaml.problems(raw):
+        raise ValueError(f"{label} is not plain YAML: {'; '.join(probs)}")
+    try:
+        return yaml.safe_load(raw)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"{label} is not valid YAML: {exc}") from exc
+
+
+def load_calibration_counts_file(path: Path, *, default_k_c: int = 5) -> tuple[list[tuple[int, int]], int]:
+    """Load and validate calibration counts from a JSON or plain-YAML file.
+
+    Accepts either:
+    - a list of integer pass counts `[5, 4, 3, ...]` (using `default_k_c`) or `[passes, total]` pairs `[[5, 5], [3, 5], ...]`;
+    - a mapping `{"counts": [...], "k_c": 5}` (optional `k_c`).
+    """
+    if isinstance(default_k_c, bool) or not isinstance(default_k_c, int) or default_k_c <= 0:
+        raise ValueError(f"k_c must be a positive integer, got {default_k_c!r}")
+    doc = _load_plain_data_file(path, "calibration_counts")
+    k_c = default_k_c
+    if isinstance(doc, dict):
+        unknown = sorted(set(doc) - {"counts", "k_c"})
+        if unknown:
+            raise ValueError(f"calibration_counts mapping has unknown key(s): {', '.join(unknown)}")
+        if "counts" not in doc:
+            raise ValueError("calibration_counts mapping must contain 'counts'")
+        if "k_c" in doc:
+            raw_kc = doc["k_c"]
+            if isinstance(raw_kc, bool) or not isinstance(raw_kc, int) or raw_kc <= 0:
+                raise ValueError(f"calibration_counts.k_c must be a positive integer, got {raw_kc!r}")
+            k_c = raw_kc
+        raw_counts = doc["counts"]
+    else:
+        raw_counts = doc
+
+    if not isinstance(raw_counts, list) or not raw_counts:
+        raise ValueError("calibration_counts must be a non-empty list")
+
+    parsed: list[tuple[int, int]] = []
+    for idx, item in enumerate(raw_counts):
+        if isinstance(item, bool):
+            raise ValueError(f"calibration_counts[{idx}] must be an int or [passes, total] pair, got bool")
+        if isinstance(item, int):
+            x, n = item, k_c
+        elif isinstance(item, (list, tuple)) and len(item) == 2:
+            if isinstance(item[0], bool) or isinstance(item[1], bool) or not isinstance(item[0], int) or not isinstance(item[1], int):
+                raise ValueError(f"calibration_counts[{idx}] pair must contain integers, got {item!r}")
+            x, n = item[0], item[1]
+        else:
+            raise ValueError(f"calibration_counts[{idx}] must be an int or [passes, total] pair, got {item!r}")
+        if n <= 0 or not (0 <= x <= n):
+            raise ValueError(f"invalid calibration_counts[{idx}] ({x}, {n}): require 0 <= passes <= total and total > 0")
+        parsed.append((x, n))
+    return parsed, k_c
+
+
+def load_sample_manifest_file(path: Path) -> dict[str, Any]:
+    """Load a validated E7 `sample_manifest` from a JSON or plain-YAML file (or `ranked_manifest.json`)."""
+    doc = _load_plain_data_file(path, "sample_manifest")
+    if not isinstance(doc, dict):
+        raise ValueError("sample_manifest file must contain a mapping")
+    manifest = doc.get("sample_manifest") if isinstance(doc.get("sample_manifest"), dict) else doc
+    if not _check_sample_manifest(manifest):
+        raise ValueError(
+            "invalid sample_manifest: requires non-empty string 'seed', positive int 'draw_count', and non-empty string 'selection_rule'"
+        )
+    return dict(manifest)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Plan DECIDE, GUARD, SAFE, or DIAGNOSE eval suite sizing (E6).")
     p.add_argument("--job", choices=("decide", "guard", "safe", "diagnose"), required=True)
     p.add_argument("--pool", choices=sorted(NAMED_POOLS), default="WL93")
+    p.add_argument(
+        "--calibration-counts",
+        default="",
+        help="Path to JSON or plain-YAML file of real pilot pass counts (overrides --pool)",
+    )
+    p.add_argument("--k-c", type=int, default=5, help="Attempts per task for bare integer calibration counts (default: 5)")
+    p.add_argument(
+        "--sample-manifest",
+        default="",
+        help="Path to JSON or plain-YAML E7 sample_manifest (or ranked_manifest.json) required for suite_role=value profiles",
+    )
+    p.add_argument("--allow-preview", action="store_true", help="Allow labelled parametric preview with <16 calibrated tasks or no manifest")
     p.add_argument("--target-gain", type=float, default=None)
     p.add_argument("--effect-shape", choices=("logit_uniform", "additive_clipped"), default="logit_uniform")
     p.add_argument("--c", type=float, default=None)
@@ -962,10 +1157,18 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> None:
     a = build_parser().parse_args(argv)
-    pool = NAMED_POOLS[a.pool]
+    cal_counts: list[tuple[int, int]] | None = None
+    cal_k_c = a.k_c
+    if a.calibration_counts:
+        cal_counts, cal_k_c = load_calibration_counts_file(Path(a.calibration_counts), default_k_c=a.k_c)
+    sample_manifest = load_sample_manifest_file(Path(a.sample_manifest)) if a.sample_manifest else None
+    pool = None if cal_counts is not None else NAMED_POOLS[a.pool]
+
     if a.job == "decide":
         out = plan_decide(
+            calibration_counts=cal_counts,
             pool_mixture=pool,
+            sample_manifest=sample_manifest,
             target_gain=a.target_gain,
             effect_shape=a.effect_shape,
             c=a.c,
@@ -975,26 +1178,45 @@ def main(argv: list[str] | None = None) -> None:
             margin=a.margin,
             margin_rationale=a.margin_rationale,
             k=a.k,
+            k_c=cal_k_c,
             budget_trials_per_arm=a.budget_trials_per_arm,
+            allow_preview=a.allow_preview,
+            pilot_draws=DEFAULT_PILOT_DRAWS,
+            B=DEFAULT_STAGE2_B,
             seed=a.seed,
         )
     elif a.job == "guard":
         out = plan_guard(
-            drop=a.drop, detect=a.detect, max_false_alarm=a.max_false_alarm, k=a.k, pool_mixture=pool
+            drop=a.drop,
+            detect=a.detect,
+            max_false_alarm=a.max_false_alarm,
+            k=a.k,
+            k_c=cal_k_c,
+            anchor_records=cal_counts,
+            pool_mixture=pool,
+            margin=a.margin,
+            margin_rationale=a.margin_rationale,
         )
     elif a.job == "safe":
         out = plan_safe(
             margin=a.margin,
             margin_rationale=a.margin_rationale,
+            calibration_counts=cal_counts,
             pool_mixture=pool,
+            sample_manifest=sample_manifest,
             power=a.power,
             alpha=a.alpha,
             k=a.k,
+            k_c=cal_k_c,
+            pilot_draws=DEFAULT_PILOT_DRAWS,
+            B=DEFAULT_STAGE2_B,
             seed=a.seed,
         )
     else:
         out = plan_diagnose(k=a.k, margin=a.margin, margin_rationale=a.margin_rationale)
-    if a.write_profile and "profile_fields" in out:
+    if a.write_profile:
+        if "profile_fields" not in out:
+            raise ValueError(f"internal error: job {a.job!r} returned no profile_fields for --write-profile")
         write_profile_yaml(out["profile_fields"], Path(a.write_profile))
     print(json.dumps(out, indent=2, sort_keys=True))
 

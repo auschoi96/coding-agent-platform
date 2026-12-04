@@ -431,3 +431,127 @@ def test_e1_adopt_writes_empty_anchors_margin_and_rationale_and_preserves_explic
     assert prof2["anchors"] == ["custom/anchor-1"]
     assert prof2["margin"] == 0.12
     assert prof2["margin_rationale"] == "Pre-registered 12-point guard margin for billing release."
+
+
+def test_adopt_benchmark_from_value_export_builds_value_profile_and_quotes_all_16_hex_prefixes(tmp_path: Path) -> None:
+    """WP0.1 + WP0.2: adopting from a value export + plan uses session_intake.build_value_suite_profile
+    (writing suite_role=value, seed, draw_count, selection_rule, and quoted digests across all 16 hex prefixes 0-9a-f),
+    while plain adoption leaves suite_role unset."""
+    gen_dir = _make_passed_gen(tmp_path / "gen", slug="val-task")
+    release, installed, base_release, installed_digest = _make_release_and_installed(tmp_path / "env1")
+
+    # 1. Plain adopt without value_export / value_plan leaves suite_role unset.
+    out_plain = tmp_path / "out-plain"
+    ab.adopt_benchmark(
+        gen_dir=gen_dir,
+        installed=installed,
+        release=release,
+        out=out_plain,
+        env="prod",
+        change_id="adopt-plain-1",
+        base_release=base_release,
+        task_repo="custom",
+        task_slug="val-task",
+        suite_name="plain-adopted",
+        work_type="billing",
+        margin=0.10,
+        installed_digest=installed_digest,
+    )
+    plain_prof = gate.load_profile(out_plain / "files" / "evals" / "harbor" / "envs" / "prod" / "suites" / "plain-adopted.profile.yaml")
+    assert "suite_role" not in plain_prof
+
+    # 2. _dump_plain_yaml reuses draft_change.dump_plain_yaml so all 16 hex first chars pass plain_yaml.problems.
+    for ch in "0123456789abcdef":
+        digest = ch + "849702cd8f821cdc215599b46bb07c7a31e134f263aaa7986f16ac849a72695"
+        rendered = ab._dump_plain_yaml({"pre_registration_digest": digest, "seed": f"{ch}001"}, "profile.yaml")
+        assert plain_yaml.problems(rendered) == []
+        assert f'pre_registration_digest: "{digest}"' in rendered
+
+    # 3. Adopting from value_export + value_plan writes suite_role=value + sample_manifest + plan fields via build_value_suite_profile.
+    value_export = tmp_path / "ranked_manifest.json"
+    value_export.write_text(
+        json.dumps({
+            "suite_name": "org-val",
+            "sample_manifest": {
+                "seed": "6026-12-04-seed",
+                "draw_count": 1,
+                "selection_rule": "uniform_without_replacement_by_rank",
+                "window_start": "2026-12-01T00:00:00Z",
+                "window_end": "2026-12-04T00:00:00Z",
+                "eligible_population_digest": "6" + "a" * 63,
+            },
+        }),
+        encoding="utf-8",
+    )
+    digit_digest = "6849702cd8f821cdc215599b46bb07c7a31e134f263aaa7986f16ac849a72695"
+    value_plan = tmp_path / "plan.json"
+    value_plan.write_text(
+        json.dumps({
+            "job": "decide",
+            "preview_only": False,
+            "theta_w": 0.05,
+            "pre_registration_digest": digit_digest,
+            "profile_fields": {
+                "anchors": [],
+                "margin": 0.08,
+                "margin_rationale": "Pre-registered 8-point value bound.",
+                "target_gain": 0.05,
+                "power": 0.80,
+                "suite_role": "value",
+                "pre_registration_digest": digit_digest,
+            },
+        }),
+        encoding="utf-8",
+    )
+    out_val = tmp_path / "out-val"
+    ab.adopt_benchmark(
+        gen_dir=gen_dir,
+        installed=installed,
+        release=release,
+        out=out_val,
+        env="prod",
+        change_id="adopt-val-1",
+        base_release=base_release,
+        task_repo="custom",
+        task_slug="val-task",
+        suite_name="org-val",
+        work_type="billing",
+        margin=0.10,
+        installed_digest=installed_digest,
+        value_export=value_export,
+        value_plan=value_plan,
+    )
+    val_prof_path = out_val / "files" / "evals" / "harbor" / "envs" / "prod" / "suites" / "org-val.profile.yaml"
+    assert plain_yaml.problems(val_prof_path.read_text(encoding="utf-8")) == []
+    val_prof = gate.load_profile(val_prof_path)
+    assert val_prof["suite_role"] == "value"
+    assert val_prof["margin"] == 0.08
+    assert val_prof["target_gain"] == 0.05
+    assert val_prof["power"] == 0.80
+    assert val_prof["pre_registration_digest"] == digit_digest
+    assert val_prof["sample_manifest"]["seed"] == "6026-12-04-seed"
+    assert val_prof["sample_manifest"]["draw_count"] == 1
+    assert val_prof["sample_manifest"]["selection_rule"] == "uniform_without_replacement_by_rank"
+    assert "custom/val-task" in val_prof["work_types"]["billing"]["tasks"]
+
+    # 4. Partial pair or preview_only stand-in plan is refused fail-closed.
+    with pytest.raises(ValueError, match="provided together"):
+        ab.adopt_benchmark(
+            gen_dir=gen_dir, installed=installed, release=release, out=tmp_path / "out-half",
+            env="prod", change_id="adopt-half", base_release=base_release, task_repo="custom",
+            task_slug="val-task", suite_name="org-val", work_type="billing",
+            installed_digest=installed_digest, value_export=value_export,
+        )
+
+    preview_plan = tmp_path / "preview_plan.json"
+    preview_plan.write_text(
+        json.dumps({"job": "decide", "preview_only": True, "pre_registration_digest": digit_digest}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="preview_only"):
+        ab.adopt_benchmark(
+            gen_dir=gen_dir, installed=installed, release=release, out=tmp_path / "out-prev",
+            env="prod", change_id="adopt-prev", base_release=base_release, task_repo="custom",
+            task_slug="val-task", suite_name="org-val", work_type="billing",
+            installed_digest=installed_digest, value_export=value_export, value_plan=preview_plan,
+        )

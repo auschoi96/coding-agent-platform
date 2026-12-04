@@ -290,8 +290,9 @@ def _copy_no_symlinks(src: Path, dst: Path, *, skip_root_names: set[str] | None 
 def _dump_plain_yaml(data: dict[str, Any], label: str) -> str:
     _ensure_harbor_path()
     from cap_harbor import plain_yaml
+    from cap_harbor.draft_change import dump_plain_yaml
 
-    text = yaml.safe_dump(data, sort_keys=False, default_flow_style=False, allow_unicode=False)
+    text = dump_plain_yaml(data)
     if problems := plain_yaml.problems(text):
         raise ValueError(f"rendered {label} is not plain YAML: {'; '.join(problems)}")
     return text
@@ -314,12 +315,101 @@ def _load_plain_yaml_dict(path: Path, default: dict[str, Any]) -> dict[str, Any]
     return loaded
 
 
+def _load_plain_data_file(path: Path, label: str) -> Any:
+    _ensure_harbor_path()
+    from cap_harbor import plain_yaml
+
+    p = Path(path)
+    if p.is_symlink() or not p.is_file():
+        raise ValueError(f"{label} file not found or is a symlink: {p}")
+    raw = p.read_text(encoding="utf-8")
+    if p.suffix.lower() == ".json":
+        try:
+            return json.loads(raw)
+        except ValueError as exc:
+            raise ValueError(f"{label} is not valid JSON: {exc}") from exc
+    if problems := plain_yaml.problems(raw):
+        raise ValueError(f"{label} is not plain YAML: {'; '.join(problems)}")
+    try:
+        return yaml.safe_load(raw)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"{label} is not valid YAML: {exc}") from exc
+
+
+def _resolve_value_profile_inputs(
+    value_export: Path | None,
+    value_plan: Path | None,
+) -> dict[str, Any] | None:
+    """Validate optional (`value_export`, `value_plan`) pair and extract arguments for `build_value_suite_profile`."""
+    if value_export is None and value_plan is None:
+        return None
+    if value_export is None or value_plan is None:
+        raise ValueError("--value-export and --value-plan must be provided together when adopting a value suite")
+    export_doc = _load_plain_data_file(value_export, "value_export")
+    if not isinstance(export_doc, dict):
+        raise ValueError("value_export must be a JSON/YAML mapping")
+    manifest = export_doc.get("sample_manifest") if isinstance(export_doc.get("sample_manifest"), dict) else export_doc
+    if not isinstance(manifest, dict):
+        raise ValueError("value_export must contain a sample_manifest mapping")
+    seed = manifest.get("seed")
+    draw_count = manifest.get("draw_count")
+    selection_rule = manifest.get("selection_rule")
+    if (
+        not isinstance(seed, str)
+        or not seed.strip()
+        or isinstance(draw_count, bool)
+        or not isinstance(draw_count, int)
+        or draw_count < 1
+        or not isinstance(selection_rule, str)
+        or not selection_rule.strip()
+    ):
+        raise ValueError(
+            "value_export sample_manifest requires non-empty string 'seed', positive int 'draw_count', and non-empty 'selection_rule'"
+        )
+
+    plan_doc = _load_plain_data_file(value_plan, "value_plan")
+    if not isinstance(plan_doc, dict):
+        raise ValueError("value_plan must be a JSON/YAML mapping")
+    if plan_doc.get("preview_only") is True:
+        raise ValueError("refused: cannot adopt a value suite from a preview_only stand-in plan")
+    pf = plan_doc.get("profile_fields") if isinstance(plan_doc.get("profile_fields"), dict) else {}
+    raw_margin = pf.get("margin", plan_doc.get("margin"))
+    raw_rationale = pf.get("margin_rationale", plan_doc.get("margin_rationale"))
+    raw_target_gain = pf.get("target_gain", plan_doc.get("target_gain", plan_doc.get("theta_w")))
+    raw_power = pf.get("power", plan_doc.get("power"))
+    raw_digest = pf.get("pre_registration_digest", plan_doc.get("pre_registration_digest"))
+    raw_anchors = pf.get("anchors")
+    if raw_margin is None or isinstance(raw_margin, bool) or not isinstance(raw_margin, (int, float)) or not (0.0 < raw_margin < 1.0):
+        raise ValueError("value_plan requires a valid numeric margin in (0, 1)")
+    if not isinstance(raw_rationale, str) or not raw_rationale.strip():
+        raise ValueError("value_plan requires a non-empty margin_rationale")
+    if raw_target_gain is None or isinstance(raw_target_gain, bool) or not isinstance(raw_target_gain, (int, float)) or not (0.0 < raw_target_gain < 1.0):
+        raise ValueError("value_plan requires a valid target_gain / theta_w in (0, 1)")
+    if raw_power is None or isinstance(raw_power, bool) or not isinstance(raw_power, (int, float)) or not (0.0 < raw_power < 1.0):
+        raise ValueError("value_plan requires a valid power in (0, 1)")
+    if not isinstance(raw_digest, str) or len(raw_digest) != 64 or any(c not in "0123456789abcdef" for c in raw_digest):
+        raise ValueError("value_plan requires a 64-char lowercase hex pre_registration_digest")
+    if raw_anchors is not None and (not isinstance(raw_anchors, list) or not all(isinstance(x, str) for x in raw_anchors)):
+        raise ValueError("value_plan anchors must be a list of strings when present")
+    return {
+        "margin": float(raw_margin),
+        "margin_rationale": raw_rationale.strip(),
+        "target_gain": float(raw_target_gain),
+        "power": float(raw_power),
+        "pre_registration_digest": raw_digest,
+        "sample_manifest": dict(manifest),
+        "guard_anchors": list(raw_anchors) if raw_anchors is not None else [],
+    }
+
+
 def _update_suite_files(
     edited: Path, *, env: str, suite_name: str, task_rel_path: str, task_name: str, work_type: str, margin: float,
     margin_rationale: str | None = None,
+    value_profile_inputs: dict[str, Any] | None = None,
 ) -> None:
     _ensure_harbor_path()
     import gate
+    from cap_harbor import session_intake
 
     suites_dir = edited / "evals" / "harbor" / "envs" / env / "suites"
     suites_dir.mkdir(parents=True, exist_ok=True)
@@ -337,22 +427,8 @@ def _update_suite_files(
 
     resolved_rationale = _check_margin_rationale(margin_rationale)
     profile_path = suites_dir / f"{suite_name}.profile.yaml"
-    profile_cfg = _load_plain_yaml_dict(
-        profile_path,
-        {
-            "anchors": [],
-            "margin": margin,
-            "margin_rationale": resolved_rationale or default_margin_rationale(margin),
-            "work_types": {},
-        },
-    )
-    profile_cfg.setdefault("anchors", [])
-    profile_cfg.setdefault("margin", margin)
-    if resolved_rationale is not None:
-        profile_cfg["margin_rationale"] = resolved_rationale
-    else:
-        profile_cfg.setdefault("margin_rationale", default_margin_rationale(float(profile_cfg["margin"])))
-    raw_wt = profile_cfg.get("work_types", {})
+    existing_profile = _load_plain_yaml_dict(profile_path, {})
+    raw_wt = existing_profile.get("work_types", {})
     if not isinstance(raw_wt, dict):
         raise ValueError(f"{profile_path.name} work_types must be a mapping")
     work_types = dict(raw_wt)
@@ -368,7 +444,32 @@ def _update_suite_files(
         wt_tasks.append(task_name)
     entry["tasks"] = wt_tasks
     work_types[work_type] = entry
-    profile_cfg["work_types"] = work_types
+
+    if value_profile_inputs is not None:
+        profile_cfg = session_intake.build_value_suite_profile(
+            margin=value_profile_inputs["margin"],
+            margin_rationale=resolved_rationale or value_profile_inputs["margin_rationale"],
+            target_gain=value_profile_inputs["target_gain"],
+            power=value_profile_inputs["power"],
+            pre_registration_digest=value_profile_inputs["pre_registration_digest"],
+            sample_manifest=value_profile_inputs["sample_manifest"],
+            guard_anchors=value_profile_inputs["guard_anchors"],
+            work_types=work_types,
+        )
+    else:
+        profile_cfg = dict(existing_profile) if existing_profile else {
+            "anchors": [],
+            "margin": margin,
+            "margin_rationale": resolved_rationale or default_margin_rationale(margin),
+            "work_types": {},
+        }
+        profile_cfg.setdefault("anchors", [])
+        profile_cfg.setdefault("margin", margin)
+        if resolved_rationale is not None:
+            profile_cfg["margin_rationale"] = resolved_rationale
+        else:
+            profile_cfg.setdefault("margin_rationale", default_margin_rationale(float(profile_cfg["margin"])))
+        profile_cfg["work_types"] = work_types
     profile_path.write_text(_dump_plain_yaml(profile_cfg, profile_path.name), encoding="utf-8")
     gate.load_profile(profile_path)
 
@@ -408,6 +509,7 @@ def _stage_adopted_tree(
     covers_skills: list[str] | None = None,
     covers_mcp_servers: list[str] | None = None,
     covers_harnesses: list[str] | None = None,
+    value_profile_inputs: dict[str, Any] | None = None,
 ) -> None:
     _copy_no_symlinks(installed, edited, skip_root_names={"INPUTS"})
     task_dst = edited / "evals" / "harbor" / "tasks" / task_repo / task_slug
@@ -428,6 +530,7 @@ def _stage_adopted_tree(
     _update_suite_files(
         edited, env=env, suite_name=suite_name, task_rel_path=f"tasks/{task_repo}/{task_slug}",
         task_name=task_name, work_type=work_type, margin=margin, margin_rationale=margin_rationale,
+        value_profile_inputs=value_profile_inputs,
     )
 
 
@@ -479,6 +582,8 @@ def adopt_benchmark(
     covers_skills: list[str] | tuple[str, ...] | None = None,
     covers_mcp_servers: list[str] | tuple[str, ...] | None = None,
     covers_harnesses: list[str] | tuple[str, ...] | None = None,
+    value_export: Path | None = None,
+    value_plan: Path | None = None,
 ) -> dict[str, Any]:
     """Overlay a passed generated task into a copy of `installed` and invoke `<release>/ops/cap_kit_ops/changes.py draft`."""
     _check_regex(ENV_RE, env, "env")
@@ -489,6 +594,7 @@ def adopt_benchmark(
     _check_regex(WORK_TYPE_RE, work_type, "work_type")
     checked_margin = _check_margin(margin)
     checked_rationale = _check_margin_rationale(margin_rationale)
+    value_profile_inputs = _resolve_value_profile_inputs(value_export, value_plan)
     clean_skills, clean_mcps, clean_harnesses = validate_covers_metadata(
         covers_skills=covers_skills,
         covers_mcp_servers=covers_mcp_servers,
@@ -523,6 +629,7 @@ def adopt_benchmark(
             covers_skills=clean_skills,
             covers_mcp_servers=clean_mcps,
             covers_harnesses=clean_harnesses,
+            value_profile_inputs=value_profile_inputs,
         )
         return _run_changes_draft(
             changes_py, installed=Path(installed), edited=edited, release=Path(release), out=Path(out),
@@ -543,6 +650,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--covers-skills", default="")
     p.add_argument("--covers-mcp-servers", default="")
     p.add_argument("--covers-harnesses", default="")
+    p.add_argument("--value-export", default="", help="Path to ranked_manifest.json from value_export (requires --value-plan)")
+    p.add_argument("--value-plan", default="", help="Path to plan_suite --job decide JSON/YAML output (requires --value-export)")
     return p
 
 
@@ -557,6 +666,8 @@ def main(argv: list[str] | None = None) -> None:
         covers_skills=_parse_csv_list(a.covers_skills),
         covers_mcp_servers=_parse_csv_list(a.covers_mcp_servers),
         covers_harnesses=_parse_csv_list(a.covers_harnesses),
+        value_export=Path(a.value_export) if a.value_export else None,
+        value_plan=Path(a.value_plan) if a.value_plan else None,
     )
     print(json.dumps(summary, indent=1, sort_keys=True))
 

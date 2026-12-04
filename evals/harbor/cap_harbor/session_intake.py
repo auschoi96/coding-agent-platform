@@ -312,6 +312,8 @@ def export_value_sample(
     draw_rows: list[dict[str, Any]],
     near_dup_threshold: float = 0.85,
     generation_outcomes: dict[str, str] | None = None,
+    window_start: str | None = None,
+    window_end: str | None = None,
 ) -> dict[str, Any]:
     """E7: filter and rank-order `value_sample` session_review records for unbiased Value-suite building.
 
@@ -430,6 +432,32 @@ def export_value_sample(
         adopted = eligible_yes[:target_n]
         counts["adopted"] = len(adopted)
 
+    rec_window_starts: set[str] = set()
+    rec_window_ends: set[str] = set()
+    for _, _, rec in tagged:
+        inputs = rec["inputs"]
+        ws = str(inputs.get("window_start") or "").strip()
+        we = str(inputs.get("window_end") or "").strip()
+        if ws:
+            rec_window_starts.add(ws)
+        if we:
+            rec_window_ends.add(we)
+    if len(rec_window_starts) > 1 or len(rec_window_ends) > 1:
+        raise ValueError(
+            f"conflicting sample window bounds across value_sample records: "
+            f"starts={sorted(rec_window_starts)}, ends={sorted(rec_window_ends)}"
+        )
+    resolved_window_start = (
+        str(window_start).strip()
+        if window_start is not None and str(window_start).strip()
+        else (str(latest.get("window_start") or "").strip() or (next(iter(rec_window_starts)) if rec_window_starts else ""))
+    )
+    resolved_window_end = (
+        str(window_end).strip()
+        if window_end is not None and str(window_end).strip()
+        else (str(latest.get("window_end") or "").strip() or (next(iter(rec_window_ends)) if rec_window_ends else ""))
+    )
+
     manifest = {
         "seed": seed,
         "draw_count": int(draw_count),
@@ -442,6 +470,8 @@ def export_value_sample(
         "target_n": int(target_n),
         "eligible_n": int(eligible_n) if eligible_n is not None else counts["sampled"],
         **({"eligible_population_digest": pop_digest} if pop_digest else {}),
+        **({"window_start": resolved_window_start} if resolved_window_start else {}),
+        **({"window_end": resolved_window_end} if resolved_window_end else {}),
         **counts,
         "adopted_session_ids": [item["session_id"] for item in adopted],
     }
