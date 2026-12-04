@@ -57,33 +57,46 @@ vi.mock('@/lib/kit', () => ({
   }),
 }));
 
-vi.mock('@/lib/swr-query', () => ({
-  useSwrAnalyticsQuery: (queryKey: string, _params?: unknown, options?: { autoStart?: boolean }) => {
-    autoStartCalls.set(queryKey, [...(autoStartCalls.get(queryKey) ?? []), options?.autoStart]);
-    if (options?.autoStart === false) {
-      return (
-        retainedSnapshots.get(queryKey) ?? {
-          data: null,
+vi.mock('@/lib/swr-query', async () => {
+  const { coerceAnalyticsRows } = await import('@/lib/query-coercion');
+  return {
+    useSwrAnalyticsQuery: (queryKey: string, _params?: unknown, options?: { autoStart?: boolean }) => {
+      autoStartCalls.set(queryKey, [...(autoStartCalls.get(queryKey) ?? []), options?.autoStart]);
+      if (options?.autoStart === false) {
+        const snap = retainedSnapshots.get(queryKey);
+        if (!snap) {
+          return {
+            data: null,
+            loading: false,
+            warming: false,
+            refreshing: false,
+            asOf: null,
+            error: null,
+          };
+        }
+        return {
+          ...snap,
+          data: coerceAnalyticsRows(queryKey as never, snap.data as never),
+        };
+      }
+      const entry = queryState.get(queryKey);
+      if (!entry) {
+        return {
+          data: [],
           loading: false,
           warming: false,
           refreshing: false,
           asOf: null,
           error: null,
-        }
-      );
-    }
-    return (
-      queryState.get(queryKey) ?? {
-        data: [],
-        loading: false,
-        warming: false,
-        refreshing: false,
-        asOf: null,
-        error: null,
+        };
       }
-    );
-  },
-}));
+      return {
+        ...entry,
+        data: coerceAnalyticsRows(queryKey as never, entry.data as never),
+      };
+    },
+  };
+});
 
 import { SWR_ALLOWED_QUERY_KEYS } from '@/lib/swr-cache';
 import { ValuePage } from './Value';
@@ -1879,7 +1892,7 @@ describe('ValuePage', () => {
       ])
     );
     queryState.set(
-      'value_adoption',
+      'value_adoption_7d',
       ok([
         {
           kind: 'summary',
@@ -1914,5 +1927,135 @@ describe('ValuePage', () => {
     expect(html).toContain('4,622');
     expect(html).toContain('8,767 requests (24h)');
     expect(html).toContain('95%');
+  });
+
+  it('D5b: computes Change, then effect pre/post n, Done share, and Cost / done when value_session_outcomes arrives as JSON_ARRAY strings', () => {
+    queryState.set(
+      'value_table_presence',
+      ok([{ table_name: 'ci_runs_change_id' }, { table_name: 'harbor_gate_results' }, { table_name: 'session_review' }])
+    );
+    queryState.set(
+      'value_change_effects',
+      ok([
+        {
+          recorded_at: '2026-12-02T12:00:00Z',
+          workflow: 'cap-deploy',
+          target: 'prod',
+          change_id: 'chg-string-outcomes',
+          commit_sha: 'abcdef1234567',
+          plan_add: '1',
+          plan_change: '2',
+          plan_delete: '0',
+          note: null,
+          verdict_id: null,
+          gate_run_id: null,
+          verdict: null,
+          card_verdict: null,
+          card_better: null,
+          card_costs_more: null,
+          suite_role: null,
+          pass_at_1: null,
+          baseline_pass_at_1: null,
+          delta: null,
+          est_list_cost_per_success: null,
+          valid_trials: null,
+          tasks: null,
+          pre_sessions: '12',
+          pre_active_devs: '3',
+          post_sessions: '15',
+          post_active_devs: '4',
+        },
+      ])
+    );
+    // Real Databricks JSON_ARRAY wire shape: INT/DOUBLE columns arrive as strings!
+    queryState.set(
+      'value_session_outcomes',
+      ok([
+        // Pre-window (2 rows -> 3 + 2 = 5 judged, 2 + 2 = 4 done -> 80%, cost 4.50 + 3.50 = 8.00 -> $2.00/done)
+        { started_at: '2026-11-30T10:00:00Z', sampled_judged: '3', sampled_done: '2', sampled_cost: '4.50' },
+        { started_at: '2026-12-01T10:00:00Z', sampled_judged: '2', sampled_done: '2', sampled_cost: '3.50' },
+        // Post-window (2 rows -> 6 + 4 = 10 judged, 5 + 4 = 9 done -> 90%, cost 9.00 + 9.00 = 18.00 -> $2.00/done)
+        { started_at: '2026-12-03T10:00:00Z', sampled_judged: '6', sampled_done: '5', sampled_cost: '9.00' },
+        { started_at: '2026-12-04T10:00:00Z', sampled_judged: '4', sampled_done: '4', sampled_cost: '9.00' },
+      ])
+    );
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+
+    // Must sum numerically (5 and 10, NOT "032" / "064") and compute cost ($2.00, NOT "unknown")
+    expect(html).toContain('n=5 → 10');
+    expect(html).toContain('80% → 90%');
+    expect(html).toContain('$2.00 → $2.00');
+    expect(html).not.toContain('unknown → unknown');
+  });
+
+  it('D5b: keeps null, empty-string, and non-numeric cost cells as "unknown" (never $0.00)', () => {
+    queryState.set(
+      'service_usage_7d',
+      ok([
+        { service_name: 'system.ai.unpriced-null', requests: '100', list_cost: null, currency_code: null },
+        { service_name: 'system.ai.unpriced-empty', requests: '100', list_cost: '', currency_code: null },
+        { service_name: 'system.ai.unpriced-bad', requests: '100', list_cost: 'N/A', currency_code: null },
+      ])
+    );
+    queryState.set(
+      'value_table_presence',
+      ok([{ table_name: 'ci_runs_change_id' }, { table_name: 'harbor_gate_results' }, { table_name: 'session_review' }])
+    );
+    queryState.set(
+      'value_change_effects',
+      ok([
+        {
+          recorded_at: '2026-12-02T12:00:00Z',
+          workflow: 'cap-deploy',
+          target: 'prod',
+          change_id: 'chg-null-cost',
+          commit_sha: 'abcdef1234567',
+          plan_add: '0',
+          plan_change: '1',
+          plan_delete: '0',
+          note: null,
+          verdict_id: null,
+          gate_run_id: null,
+          verdict: null,
+          card_verdict: null,
+          card_better: null,
+          card_costs_more: null,
+          suite_role: null,
+          pass_at_1: null,
+          baseline_pass_at_1: null,
+          delta: null,
+          est_list_cost_per_success: null,
+          valid_trials: null,
+          tasks: null,
+          pre_sessions: '2',
+          pre_active_devs: '1',
+          post_sessions: '2',
+          post_active_devs: '1',
+        },
+      ])
+    );
+    queryState.set(
+      'value_session_outcomes',
+      ok([
+        { started_at: '2026-12-01T10:00:00Z', sampled_judged: '2', sampled_done: '2', sampled_cost: null },
+        { started_at: '2026-12-03T10:00:00Z', sampled_judged: '2', sampled_done: '2', sampled_cost: '' },
+      ])
+    );
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+
+    expect(html).toContain('33% · unknown');
+    expect(html).not.toContain('$0.00');
+    expect(html).toContain('n=2 → 2');
+    expect(html).toContain('unknown → unknown');
   });
 });

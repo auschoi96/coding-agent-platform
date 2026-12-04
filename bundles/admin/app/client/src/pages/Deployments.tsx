@@ -275,11 +275,8 @@ function LastPlanRecordedPanel({
     planChange !== null &&
     planChange !== undefined &&
     planDelete !== null &&
-    planDelete !== undefined &&
-    Number.isFinite(Number(planAdd)) &&
-    Number.isFinite(Number(planChange)) &&
-    Number.isFinite(Number(planDelete));
-  const pendingCount = hasPlanCounts ? Number(planAdd) + Number(planChange) + Number(planDelete) : null;
+    planDelete !== undefined;
+  const pendingCount = hasPlanCounts ? planAdd + planChange + planDelete : null;
 
   const ageHours = latest ? hoursSince(latest.recorded_at) : null;
   const isStale = latest !== null && (ageHours === null || ageHours > STALE_PLAN_HOURS);

@@ -84,12 +84,6 @@ function Sparkline({ values, className }: { values: number[]; className?: string
   );
 }
 
-function toFiniteNumber(v: unknown): number {
-  if (v === null || v === undefined || v === '') return 0;
-  const x = typeof v === 'number' ? v : Number(v);
-  return Number.isFinite(x) ? x : 0;
-}
-
 export function ValuePage() {
   const params = useCatalogParams();
   const catalogAndEnvParams = useCatalogAndEnvParams();
@@ -149,14 +143,14 @@ export function ValuePage() {
           if (ts >= deployMs - windowMs && ts < deployMs) {
             preJudged += o.sampled_judged ?? 0;
             preDone += o.sampled_done ?? 0;
-            if (o.sampled_cost !== null && o.sampled_cost !== undefined && Number.isFinite(o.sampled_cost)) {
+            if (o.sampled_cost !== null && o.sampled_cost !== undefined) {
               preCost += o.sampled_cost;
               preCostCount += 1;
             }
           } else if (ts >= deployMs && ts < deployMs + windowMs) {
             postJudged += o.sampled_judged ?? 0;
             postDone += o.sampled_done ?? 0;
-            if (o.sampled_cost !== null && o.sampled_cost !== undefined && Number.isFinite(o.sampled_cost)) {
+            if (o.sampled_cost !== null && o.sampled_cost !== undefined) {
               postCost += o.sampled_cost;
               postCostCount += 1;
             }
@@ -230,52 +224,49 @@ export function ValuePage() {
     });
   }, [hasGateResults, presenceReady, valueWorkTypeRows, workTypeChips.data, workTypeChips.error]);
 
-  // Adoption & spend aggregation.
-  // Databricks SQL Statement Execution API (format: JSON_ARRAY) returns BIGINT/DOUBLE cells as strings;
-  // coerce every numeric column via toFiniteNumber() before summing/comparing so `+` never concatenates strings.
+  // Adoption & spend aggregation (numeric SQL columns are coerced once at useSwrAnalyticsQuery).
   const adoptionStats = useMemo(() => {
-    const num = toFiniteNumber;
     const rows = adoption.data ?? [];
     const summary = rows.find((r) => r.kind === 'summary');
-    const total30d = num(rows.find((r) => r.kind === 'total_30d')?.sessions_30d);
+    const total30d = rows.find((r) => r.kind === 'total_30d')?.sessions_30d ?? 0;
     const components = rows
-      .filter((r) => r.kind === 'component' && num(r.sessions_30d) > 0)
-      .sort((a, b) => num(b.sessions_30d) - num(a.sessions_30d))
+      .filter((r) => r.kind === 'component' && (r.sessions_30d ?? 0) > 0)
+      .sort((a, b) => (b.sessions_30d ?? 0) - (a.sessions_30d ?? 0))
       .slice(0, 8);
     const silentHarnesses = rows
       .filter(
         (r) =>
           r.kind === 'harness_reporting' &&
-          num(r.requests_7d) > 0 &&
-          num(r.null_session_requests_7d) === num(r.requests_7d)
+          (r.requests_7d ?? 0) > 0 &&
+          (r.null_session_requests_7d ?? 0) === (r.requests_7d ?? 0)
       )
       .map((r) => ({
         harness: r.component,
-        requests: num(r.requests_7d),
+        requests: r.requests_7d ?? 0,
       }));
     const humanSessions7d = (sessions7d.data ?? [])
       .filter((r) => r.requester_type === 'USER')
-      .reduce((acc, r) => acc + num(r.sessions), 0);
+      .reduce((acc, r) => acc + (r.sessions ?? 0), 0);
 
     const gwRows = gateway24h.data ?? [];
     let gwReqs = 0;
     let gwSucc = 0;
     for (const r of gwRows) {
-      gwReqs += num(r.requests);
-      gwSucc += num(r.succeeded);
+      gwReqs += r.requests ?? 0;
+      gwSucc += r.succeeded ?? 0;
     }
     const gwSuccessRate = gwReqs > 0 ? gwSucc / gwReqs : null;
 
     const services = (serviceUsage.data ?? []).slice(0, 6);
-    const totalServiceReqs = services.reduce((acc, s) => acc + num(s.requests), 0);
+    const totalServiceReqs = services.reduce((acc, s) => acc + (s.requests ?? 0), 0);
 
-    const unpricedCostRows7d = num(summary?.unpriced_cost_rows_7d);
-    const pricedDevDays7d = num(summary?.priced_dev_days_7d);
-    const activeDevDays7d = num(summary?.active_dev_days_7d);
+    const unpricedCostRows7d = summary?.unpriced_cost_rows_7d ?? 0;
+    const pricedDevDays7d = summary?.priced_dev_days_7d ?? 0;
+    const activeDevDays7d = summary?.active_dev_days_7d ?? 0;
     const partlyPriced = unpricedCostRows7d > 0 || (pricedDevDays7d > 0 && pricedDevDays7d < activeDevDays7d);
 
     return {
-      activeDevs7d: num(summary?.active_devs_7d),
+      activeDevs7d: summary?.active_devs_7d ?? 0,
       humanSessions7d,
       costPerActiveDevDay: summary?.cost_per_active_dev_day ?? null,
       partlyPriced,
@@ -287,8 +278,8 @@ export function ValuePage() {
       services,
       totalServiceReqs,
       hasAnyActivity:
-        num(summary?.active_devs_7d) > 0 ||
-        num(summary?.requests_7d) > 0 ||
+        (summary?.active_devs_7d ?? 0) > 0 ||
+        (summary?.requests_7d ?? 0) > 0 ||
         humanSessions7d > 0 ||
         services.length > 0 ||
         components.length > 0 ||
@@ -593,9 +584,7 @@ export function ValuePage() {
                     <div className="space-y-2">
                       {adoptionStats.services.map((s) => {
                         const share =
-                          adoptionStats.totalServiceReqs > 0
-                            ? toFiniteNumber(s.requests) / adoptionStats.totalServiceReqs
-                            : 0;
+                          adoptionStats.totalServiceReqs > 0 ? (s.requests ?? 0) / adoptionStats.totalServiceReqs : 0;
                         return (
                           <div key={s.service_name} className="space-y-1">
                             <div className="flex items-center justify-between text-xs">
@@ -627,8 +616,7 @@ export function ValuePage() {
                   ) : (
                     <div className="space-y-2">
                       {adoptionStats.components.map((c) => {
-                        const share =
-                          adoptionStats.total30d > 0 ? toFiniteNumber(c.sessions_30d) / adoptionStats.total30d : 0;
+                        const share = adoptionStats.total30d > 0 ? (c.sessions_30d ?? 0) / adoptionStats.total30d : 0;
                         return (
                           <div key={c.component} className="space-y-1">
                             <div className="flex items-center justify-between text-xs">

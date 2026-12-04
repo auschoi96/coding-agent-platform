@@ -275,4 +275,43 @@ describe('useSwrAnalyticsQuery behavioural tests (H1-H6)', () => {
 
     hook.unmount();
   });
+
+  it('D5b: coerces JSON_ARRAY string numeric cells at the useSwrAnalyticsQuery boundary (live and cached)', () => {
+    // 1. Pre-existing cached row with uncoerced string cells must be coerced on read
+    writeSwrCache({
+      catalog: 'prod_cat',
+      user: 'alice@example.com',
+      queryKey: 'gateway_24h',
+      params: { catalog: 'prod_cat' },
+      data: [{ requests: '120', succeeded: '115', denied: '2', throttled: '1', server_errors: '2', failed: '5' }],
+      storage: store,
+    });
+    liveState = {
+      data: null,
+      loading: true,
+      error: null,
+      errorCode: null,
+      warehouseStatus: null,
+    };
+    const hook = renderSwrHook();
+    expect(hook.current.isStale).toBe(true);
+    expect(hook.current.data).toEqual([
+      { requests: 120, succeeded: 115, denied: 2, throttled: 1, server_errors: 2, failed: 5 },
+    ]);
+
+    // 2. Live JSON_ARRAY string rows are coerced (and non-numeric strings become null, never NaN or 0)
+    liveState = {
+      data: [{ requests: '500', succeeded: '490', denied: '0', throttled: '', server_errors: 'N/A', failed: null }],
+      loading: false,
+      error: null,
+      errorCode: null,
+      warehouseStatus: null,
+    };
+    hook.rerender();
+    expect(hook.current.isStale).toBe(false);
+    expect(hook.current.data).toEqual([
+      { requests: 500, succeeded: 490, denied: 0, throttled: null, server_errors: null, failed: null },
+    ]);
+    hook.unmount();
+  });
 });

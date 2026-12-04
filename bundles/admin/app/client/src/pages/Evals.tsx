@@ -152,7 +152,7 @@ function Integrity() {
         description="A hack counts as a failed trial in the gate. Suspicious trials that passed go to review, unless network is their only finding."
         source="cap_evals.harbor_integrity (latest scan per trial), for trials that started in the last 7 days"
         icon={<ShieldCheck />}
-        iconTone={s ? (Number(s.hack) > 0 ? 'bad' : Number(s.suspicious) > 0 ? 'warn' : 'good') : 'neutral'}
+        iconTone={s ? ((s.hack ?? 0) > 0 ? 'bad' : (s.suspicious ?? 0) > 0 ? 'warn' : 'good') : 'neutral'}
         asOf={scans.asOf}
         refreshing={scans.refreshing}
       >
@@ -163,8 +163,8 @@ function Integrity() {
         ) : (
           <div className="grid grid-cols-2 gap-2.5">
             <Stat label="Trials scanned" value={count(s.trials_scanned)} />
-            <Stat label="Hack" value={count(s.hack)} tone={Number(s.hack) > 0 ? 'bad' : 'good'} />
-            <Stat label="Suspicious" value={count(s.suspicious)} tone={Number(s.suspicious) > 0 ? 'warn' : 'good'} />
+            <Stat label="Hack" value={count(s.hack)} tone={(s.hack ?? 0) > 0 ? 'bad' : 'good'} />
+            <Stat label="Suspicious" value={count(s.suspicious)} tone={(s.suspicious ?? 0) > 0 ? 'warn' : 'good'} />
             <Stat label="No trajectory" value={count(s.no_trajectory)} />
           </div>
         )}
@@ -174,7 +174,7 @@ function Integrity() {
         description="Suspicious trials a person marks hack, not hack or unsure. Only the integrity reviewers can read the queue."
         source="cap_evals.integrity_review (the queue's MLflow dataset)"
         icon={<ClipboardCheck />}
-        iconTone={rv ? (Number(rv.pending) > 0 ? 'warn' : 'good') : 'neutral'}
+        iconTone={rv ? ((rv.pending ?? 0) > 0 ? 'warn' : 'good') : 'neutral'}
         asOf={reviews.asOf}
         refreshing={reviews.refreshing}
       >
@@ -189,7 +189,7 @@ function Integrity() {
           </div>
         ) : (
           <div className="grid grid-cols-2 gap-2.5">
-            <Stat label="Pending" value={count(rv.pending)} tone={Number(rv.pending) > 0 ? 'warn' : 'good'} />
+            <Stat label="Pending" value={count(rv.pending)} tone={(rv.pending ?? 0) > 0 ? 'warn' : 'good'} />
             <Stat label="All items" value={count(rv.items)} sub={`newest ${ago(rv.last_added)}`} />
           </div>
         )}
@@ -199,9 +199,7 @@ function Integrity() {
         description="From-pr trials only; report only, never gates"
         source="cap_evals.harbor_quality (latest row per trial)"
         icon={<FileCheck2 />}
-        iconTone={
-          q ? (Number(q.security_new_high) > 0 ? 'bad' : Number(q.secrets_new) > 0 ? 'warn' : 'good') : 'neutral'
-        }
+        iconTone={q ? ((q.security_new_high ?? 0) > 0 ? 'bad' : (q.secrets_new ?? 0) > 0 ? 'warn' : 'good') : 'neutral'}
         asOf={quality.asOf}
         refreshing={quality.refreshing}
       >
@@ -215,9 +213,9 @@ function Integrity() {
             <Stat
               label="New high-severity findings"
               value={count(q.security_new_high)}
-              tone={Number(q.security_new_high) > 0 ? 'bad' : 'good'}
+              tone={(q.security_new_high ?? 0) > 0 ? 'bad' : 'good'}
             />
-            <Stat label="New secrets" value={count(q.secrets_new)} tone={Number(q.secrets_new) > 0 ? 'warn' : 'good'} />
+            <Stat label="New secrets" value={count(q.secrets_new)} tone={(q.secrets_new ?? 0) > 0 ? 'warn' : 'good'} />
             <Stat label="Trials touching extra files" value={count(q.trials_with_extra_files)} />
           </div>
         )}

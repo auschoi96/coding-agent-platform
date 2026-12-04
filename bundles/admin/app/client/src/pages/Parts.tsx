@@ -165,7 +165,7 @@ function ModelUsagePanel() {
                     </TableCell>
                     <TableCell
                       className={
-                        Number(r.throttled) > 0
+                        (r.throttled ?? 0) > 0
                           ? 'px-2 text-right text-xs tabular-nums font-medium text-warning-foreground'
                           : 'px-2 text-right text-xs tabular-nums text-muted-foreground'
                       }
@@ -174,7 +174,7 @@ function ModelUsagePanel() {
                     </TableCell>
                     <TableCell
                       className={
-                        Number(r.server_errors) > 0
+                        (r.server_errors ?? 0) > 0
                           ? 'px-2 text-right text-xs tabular-nums font-medium text-destructive'
                           : 'px-2 text-right text-xs tabular-nums text-muted-foreground'
                       }
@@ -182,7 +182,9 @@ function ModelUsagePanel() {
                       {count(r.server_errors)}
                     </TableCell>
                     <TableCell className="px-2 text-right text-xs tabular-nums">
-                      {r.worst_daily_p95_ms === null ? '—' : `${(Number(r.worst_daily_p95_ms) / 1000).toFixed(1)} s`}
+                      {r.worst_daily_p95_ms === null || r.worst_daily_p95_ms === undefined
+                        ? '—'
+                        : `${(r.worst_daily_p95_ms / 1000).toFixed(1)} s`}
                     </TableCell>
                     <TableCell className="px-2 text-right text-xs tabular-nums">{count(r.requesters)}</TableCell>
                     <TableCell className="pl-2 pr-4 text-right text-xs font-medium tabular-nums">

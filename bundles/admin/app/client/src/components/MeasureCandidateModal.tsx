@@ -481,7 +481,9 @@ export function MeasureCandidateModal({
         <DialogHeader className="min-w-0">
           <DialogTitle className="flex items-center gap-2 min-w-0">
             <FlaskConical className="size-4 shrink-0 text-primary" />
-            <span className="truncate">Measure it first{target ? `: ${target.name}` : ''}</span>
+            <span className="truncate" title={target ? `Measure it first: ${target.name}` : 'Measure it first'}>
+              Measure it first{target ? `: ${target.name}` : ''}
+            </span>
           </DialogTitle>
           <DialogDescription className="break-words">
             Compare a <code>candidate</code> arm against <code>current</code> on your benchmark suite before promoting

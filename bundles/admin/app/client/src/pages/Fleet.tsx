@@ -49,9 +49,9 @@ function aggregateActiveRequesters(
   const byKey = new Map<string, ActiveRequesterRow>();
   for (const r of rows) {
     const key = `${r.requester}::${r.requester_type}`;
-    const agents = Number(r.agents ?? 0);
-    const requests = Number(r.requests ?? 0);
-    const nullReqs = Number(r.null_session_requests ?? 0);
+    const agents = r.agents ?? 0;
+    const requests = r.requests ?? 0;
+    const nullReqs = r.null_session_requests ?? 0;
     const unreported = agents === 0 && nullReqs > 0;
     const existing = byKey.get(key);
     if (!existing) {
@@ -144,9 +144,9 @@ export function FleetPage() {
   const traceFailedWithFast = Boolean(sessions.error) && hasFastData;
 
   const devPrincipals = versions.data
-    ? versions.data.filter((r) => r.requester_type === 'USER').reduce((sum, r) => sum + Number(r.principals ?? 0), 0)
+    ? versions.data.filter((r) => r.requester_type === 'USER').reduce((sum, r) => sum + (r.principals ?? 0), 0)
     : null;
-  const totalSessions = fastRows ? fastRows.reduce((sum, r) => sum + Number(r.sessions ?? 0), 0) : null;
+  const totalSessions = fastRows ? fastRows.reduce((sum, r) => sum + (r.sessions ?? 0), 0) : null;
   const traceByKey = new Map((traceRows ?? []).map((r) => [`${r.session_date}::${r.requester_type}`, r]));
   const flaggedSessions =
     hasTraceData && fastRows
@@ -154,10 +154,10 @@ export function FleetPage() {
           const traceRow = traceByKey.get(`${r.session_date}::${r.requester_type}`);
           return (
             sum +
-            Number(traceRow?.looped ?? 0) +
-            Number(traceRow?.touched_credentials ?? 0) +
-            Number(traceRow?.tool_errors ?? 0) +
-            Number(r.model_errors ?? 0)
+            (traceRow?.looped ?? 0) +
+            (traceRow?.touched_credentials ?? 0) +
+            (traceRow?.tool_errors ?? 0) +
+            (r.model_errors ?? 0)
           );
         }, 0)
       : null;

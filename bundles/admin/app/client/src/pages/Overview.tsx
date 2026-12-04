@@ -147,8 +147,8 @@ function Gateway({ onQuickKillRestore }: { onQuickKillRestore: () => void }) {
   const params = useCatalogParams();
   const { data, loading, error, asOf, refreshing, warming } = useSwrAnalyticsQuery('gateway_24h', params);
   const r = data?.[0];
-  const judged = r ? Number(r.requests) - Number(r.denied) - Number(r.throttled) : 0;
-  const rate = r && judged > 0 ? Number(r.succeeded) / judged : null;
+  const judged = r ? (r.requests ?? 0) - (r.denied ?? 0) - (r.throttled ?? 0) : 0;
+  const rate = r && judged > 0 ? (r.succeeded ?? 0) / judged : null;
   const tone: Tone = rate === null ? 'neutral' : rate >= 0.99 ? 'good' : rate >= 0.95 ? 'warn' : 'bad';
   return (
     <Panel
@@ -177,7 +177,7 @@ function Gateway({ onQuickKillRestore }: { onQuickKillRestore: () => void }) {
             <Stat label="Throttled (429)" value={count(r.throttled)} />
             <Stat label="Server errors (5xx)" value={count(r.server_errors)} />
           </div>
-          {Number(r.requests) === 0 && (
+          {(r.requests ?? 0) === 0 && (
             <p className="text-xs text-muted-foreground leading-relaxed">
               {PAGE_PLAIN_COPY.overview.cards.gateway24h.emptyState}
             </p>
@@ -217,7 +217,7 @@ function Probes({ query }: { query: ReturnType<typeof useSwrAnalyticsQuery<'prob
             />
             <Stat label="Newest usage row" value={ago(r.last_usage_row)} sub="the feed itself lags about 25 minutes" />
           </div>
-          {Number(r.probe_requests) === 0 && (
+          {(r.probe_requests ?? 0) === 0 && (
             <p className="text-xs text-muted-foreground leading-relaxed">
               {PAGE_PLAIN_COPY.overview.cards.scheduledProbes.emptyState}
             </p>
@@ -270,7 +270,7 @@ function Secrets() {
                   </div>
                 </div>
                 <StatusBadge tone={expiryTone(r.days_left)}>
-                  {Number(r.days_left) < 0 ? 'expired' : `${count(r.days_left)} days`}
+                  {r.days_left !== null && r.days_left < 0 ? 'expired' : `${count(r.days_left)} days`}
                 </StatusBadge>
               </div>
             ))}
@@ -286,7 +286,7 @@ function EvalsNow() {
   const reviews = useSwrReviewQueue();
   const running = runs.data?.filter((r) => !r.result_state) ?? [];
   const failed = runs.data?.filter((r) => r.result_state && r.result_state !== 'SUCCEEDED') ?? [];
-  const pendingCount = reviews.created ? Number(reviews.row?.pending ?? 0) : 0;
+  const pendingCount = reviews.created ? (reviews.row?.pending ?? 0) : 0;
   return (
     <Panel
       title={PAGE_PLAIN_COPY.overview.cards.evalsNow.title}
@@ -639,7 +639,7 @@ export function OverviewPage() {
     Boolean(ws.data?.record) &&
     !probeQuery.loading &&
     !probeQuery.error &&
-    Number(probeQuery.data?.[0]?.probe_requests ?? 0) === 0;
+    (probeQuery.data?.[0]?.probe_requests ?? 0) === 0;
   return (
     <div className="space-y-5">
       <div data-tour="overview">

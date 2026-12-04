@@ -1,6 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { sql } from '@databricks/appkit-ui/js';
 import { useAnalyticsQuery } from '@databricks/appkit-ui/react';
+import { coerceAnalyticsRows } from './query-coercion';
 import type { ContextView } from './types';
 
 type Kit = ContextView;
@@ -34,12 +35,14 @@ export function useCatalogAndEnvParams() {
 export function useReviewQueue() {
   const params = useCatalogParams();
   const dataset = useAnalyticsQuery('review_dataset', params);
-  const created = Number(dataset.data?.[0]?.present ?? 0) > 0;
+  const datasetRows = useMemo(() => coerceAnalyticsRows('review_dataset', dataset.data), [dataset.data]);
+  const created = (datasetRows?.[0]?.present ?? 0) > 0;
   const queue = useAnalyticsQuery('review_pending', params, { autoStart: created });
+  const queueRows = useMemo(() => coerceAnalyticsRows('review_pending', queue.data), [queue.data]);
   if (dataset.error) return { error: dataset.error, loading: false, created, row: undefined };
-  if (dataset.loading || !dataset.data) return { error: null, loading: true, created, row: undefined };
+  if (dataset.loading || !datasetRows) return { error: null, loading: true, created, row: undefined };
   if (!created) return { error: null, loading: false, created, row: undefined };
-  return { error: queue.error, loading: queue.loading || !queue.data, created, row: queue.data?.[0] };
+  return { error: queue.error, loading: queue.loading || !queueRows, created, row: queueRows?.[0] };
 }
 
 export interface Fetched<T> {
