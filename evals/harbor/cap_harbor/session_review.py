@@ -557,6 +557,9 @@ def enqueue_value_sample_batched(
                     f"unable to queue remaining {len(ids) - idx} value_sample items after {batch_num - 1} overflow queues"
                 ) from exc
             current_name = f"{base_queue_name}-batch-{batch_num}"
+            print(
+                f"queue spill -> {current_name} (chunk_size={len(chunk)}, remaining={len(ids) - idx}, reason=429 RESOURCE_EXHAUSTED)"
+            )
             current_qid = queue_for_fn(experiment_id, reviewers, name=current_name, questions=VALUE_SAMPLE_QUESTIONS)
             current_added = 0
             chunk_limit = batch_size
@@ -630,7 +633,9 @@ def main() -> None:
             p.error("--mode value_export requires --dataset")
         if not a.print and not a.export_volume:
             p.error("--mode value_export requires --export-volume unless --print")
-        generation_outcomes = load_generation_outcomes_file(Path(a.generation_outcomes)) if a.generation_outcomes else None
+        generation_outcomes = (
+            load_generation_outcomes_file(Path(a.generation_outcomes.strip())) if a.generation_outcomes.strip() else None
+        )
         draw_rows = [r.asDict(recursive=True) for r in spark.table(a.draws_table).collect()]
         raw_records = []
         if spark.catalog.tableExists(a.dataset):

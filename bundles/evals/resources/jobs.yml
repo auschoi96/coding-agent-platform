@@ -952,6 +952,12 @@ resources:
           default: ""
         - name: value_seed
           default: ""
+        - name: start
+          default: ""
+        - name: end
+          default: ""
+        - name: generation_outcomes
+          default: ""
       environments:
         - environment_key: review
           spec: *review_env
@@ -1002,6 +1008,12 @@ resources:
               - "{{task.run_id}}"
               - --seed
               - "{{job.parameters.value_seed}}"
+              - --start
+              - "{{job.parameters.start}}"
+              - --end
+              - "{{job.parameters.end}}"
+              - --generation-outcomes
+              - "{{job.parameters.generation_outcomes}}"
 
     cap_benchmark_retention:
       name: cap-benchmark-retention

@@ -450,9 +450,10 @@ def test_e7_value_sample_requires_explicit_utc_window_and_export_records_window_
         session_review.load_generation_outcomes_file(bad_yaml)
 
 
-def test_e7_enqueue_value_sample_batched_queues_200_sessions_across_150_cap_queues():
+def test_e7_enqueue_value_sample_batched_queues_200_sessions_across_150_cap_queues(capsys):
     """WP0.4: a 200-session value draw is fully queued in rank order against a fake 150-item-capped queue
-    (both empty and partially filled), spilling past the cap into overflow batch queues without dropping items."""
+    (both empty and partially filled), spilling past the cap into overflow batch queues without dropping items
+    and logging one line per spill."""
 
     class _ResourceExhausted(Exception):
         error_code = "RESOURCE_EXHAUSTED"
@@ -525,4 +526,46 @@ def test_e7_enqueue_value_sample_batched_queues_200_sessions_across_150_cap_queu
     assert len(rq2.queues["qid-session-review-batch-2"]) == 120
     new_items2 = rq2.queues["qid-session-review"][70:] + rq2.queues["qid-session-review-batch-2"]
     assert new_items2 == [f"rec-{i:03d}" for i in range(200)]
+
+    spill_out = capsys.readouterr().out
+    assert "queue spill -> session-review-batch-2" in spill_out
+    assert "chunk_size=" in spill_out
+    assert "RESOURCE_EXHAUSTED" in spill_out
+
+
+def test_e7_jobs_yml_wires_start_end_and_generation_outcomes_with_empty_online_fallback():
+    """B1 fix: cap_session_review in bundles/evals/resources/jobs.yml declares start, end, and
+    generation_outcomes (default ''), passes --start/--end/--generation-outcomes to the review task,
+    and empty parameter values keep mode=online's rolling --hours fallback working."""
+    jobs_doc = yaml.safe_load((REPO / "bundles" / "evals" / "resources" / "jobs.yml").read_text(encoding="utf-8"))
+    sr_job = jobs_doc["resources"]["jobs"]["cap_session_review"]
+    params_by_name = {p["name"]: p["default"] for p in sr_job["parameters"]}
+    for pname in ("start", "end", "generation_outcomes"):
+        assert pname in params_by_name, f"missing job parameter {pname!r} on cap_session_review"
+        assert params_by_name[pname] == "", f"expected empty default for {pname!r}, got {params_by_name[pname]!r}"
+
+    task_params = sr_job["tasks"][0]["python_wheel_task"]["parameters"]
+    for flag, placeholder in (
+        ("--start", "{{job.parameters.start}}"),
+        ("--end", "{{job.parameters.end}}"),
+        ("--generation-outcomes", "{{job.parameters.generation_outcomes}}"),
+    ):
+        assert flag in task_params, f"missing {flag} in cap_session_review task parameters"
+        assert task_params[task_params.index(flag) + 1] == placeholder
+
+    # Empty defaults keep mode=online rolling --hours working cleanly while value_sample refuses empty start/end.
+    start_dt, end_dt, window_hours = session_review.resolve_sample_window(
+        mode="online",
+        start_raw=params_by_name["start"],
+        end_raw=params_by_name["end"],
+        hours=float(params_by_name["hours"]),
+    )
+    assert window_hours == 72.0 and (end_dt - start_dt).total_seconds() == 72.0 * 3600.0
+    with pytest.raises(ValueError, match="explicit --start and --end"):
+        session_review.resolve_sample_window(
+            mode="value_sample",
+            start_raw=params_by_name["start"],
+            end_raw=params_by_name["end"],
+            hours=float(params_by_name["hours"]),
+        )
 
