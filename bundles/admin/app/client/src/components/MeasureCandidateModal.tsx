@@ -477,20 +477,20 @@ export function MeasureCandidateModal({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-2xl max-h-[85vh] overflow-y-auto">
-        <DialogHeader>
-          <DialogTitle className="flex items-center gap-2">
-            <FlaskConical className="size-4 text-primary" />
-            <span>Measure it first{target ? `: ${target.name}` : ''}</span>
+      <DialogContent className="sm:max-w-2xl max-h-[85vh] overflow-y-auto overflow-x-hidden">
+        <DialogHeader className="min-w-0">
+          <DialogTitle className="flex items-center gap-2 min-w-0">
+            <FlaskConical className="size-4 shrink-0 text-primary" />
+            <span className="truncate">Measure it first{target ? `: ${target.name}` : ''}</span>
           </DialogTitle>
-          <DialogDescription>
+          <DialogDescription className="break-words">
             Compare a <code>candidate</code> arm against <code>current</code> on your benchmark suite before promoting
             the change for everyone.
           </DialogDescription>
         </DialogHeader>
 
         {launched ? (
-          <div className="space-y-3 text-xs" data-testid="measure-launched-summary">
+          <div className="min-w-0 space-y-3 text-xs" data-testid="measure-launched-summary">
             <Alert variant={launched.partialLaunch ? 'destructive' : 'default'}>
               {launched.partialLaunch ? (
                 <AlertTriangle className="size-4" />
@@ -578,7 +578,7 @@ export function MeasureCandidateModal({
             </DialogFooter>
           </div>
         ) : (
-          <div className="space-y-3.5 text-xs" data-testid="measure-candidate-modal">
+          <div className="min-w-0 space-y-3.5 text-xs" data-testid="measure-candidate-modal">
             {target && target.declaredTaskCount === 0 ? (
               <Alert className="border-warning/50 bg-warning/10 py-2">
                 <AlertTriangle className="size-4 text-warning-foreground" />
@@ -592,7 +592,7 @@ export function MeasureCandidateModal({
                   <div>
                     <Link
                       to={benchmarkDeepLink}
-                      className="inline-flex items-center gap-1 font-semibold text-primary underline"
+                      className="inline-flex items-center gap-1 font-semibold text-primary underline break-all"
                       onClick={() => onOpenChange(false)}
                     >
                       Build test from sessions using this part ({benchmarkDeepLink})
@@ -612,12 +612,12 @@ export function MeasureCandidateModal({
               </div>
             ) : null}
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <label className="space-y-1">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 min-w-0">
+              <label className="min-w-0 space-y-1">
                 <span className="font-medium text-foreground">Evaluation Job (harness)</span>
                 <select
                   aria-label="Evaluation Job harness"
-                  className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
+                  className="w-full min-w-0 rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
                   value={jobKey}
                   onChange={(e) => {
                     const nextJobKey = e.target.value as 'cap_harbor_regression' | 'cap_harbor_codex';
@@ -632,7 +632,7 @@ export function MeasureCandidateModal({
                 </select>
               </label>
 
-              <label className="space-y-1">
+              <label className="min-w-0 space-y-1">
                 <span className="font-medium text-foreground">Suite path</span>
                 {(generalSuites.length > 0 || targetedSuites.length > 0 || shippedSuites.length > 0) && (
                   <select
@@ -711,7 +711,7 @@ export function MeasureCandidateModal({
             )}
 
             <div
-              className="rounded-md border border-border/70 bg-muted/20 p-3 space-y-2.5"
+              className="min-w-0 rounded-md border border-border/70 bg-muted/20 p-3 space-y-2.5"
               data-testid="measurement-group-picker"
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -998,15 +998,18 @@ export function MeasureCandidateModal({
             )}
 
             {armSpec && (
-              <div className="rounded-md border border-border/70 bg-muted/20 p-2.5 space-y-1.5">
-                <div className="flex items-center justify-between">
+              <div className="min-w-0 rounded-md border border-border/70 bg-muted/20 p-2.5 space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-medium text-foreground">2-arm comparison spec (current vs candidate)</span>
-                  <Badge variant="outline" className="font-mono text-[10px]">
+                  <Badge variant="outline" className="font-mono text-[10px] max-w-full truncate">
                     {String(armSpec.name)}
                   </Badge>
                 </div>
                 {armLabels && (
-                  <div className="space-y-0.5 text-[11px] text-muted-foreground" data-testid="measure-arm-models">
+                  <div
+                    className="space-y-0.5 text-[11px] text-muted-foreground break-all"
+                    data-testid="measure-arm-models"
+                  >
                     <div>
                       <strong>current:</strong> <code className="text-foreground">{armLabels.currentModelLabel}</code>
                     </div>
@@ -1016,13 +1019,13 @@ export function MeasureCandidateModal({
                     </div>
                   </div>
                 )}
-                <pre className="overflow-x-auto font-mono text-[11px] text-muted-foreground">
+                <pre className="w-full max-w-full overflow-x-auto whitespace-pre-wrap break-all font-mono text-[11px] text-muted-foreground">
                   {JSON.stringify(armSpec)}
                 </pre>
               </div>
             )}
 
-            <div className="rounded-md border border-border/70 bg-background p-3 space-y-1.5">
+            <div className="min-w-0 rounded-md border border-border/70 bg-background p-3 space-y-1.5 break-words">
               <div className="font-medium text-foreground">
                 Estimated 2-arm token cost (from LIVE destination routing)
               </div>

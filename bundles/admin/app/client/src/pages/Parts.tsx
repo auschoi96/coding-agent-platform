@@ -136,54 +136,63 @@ function ModelUsagePanel() {
         empty={PAGE_PLAIN_COPY.models.usageEmptyState}
       >
         {(rows) => (
-          <Table>
-            <TableHeader>
-              <TableRow className="bg-muted/35 hover:bg-muted/35">
-                <TableHead className="pl-4">Service</TableHead>
-                <TableHead className="text-right">Requests</TableHead>
-                <TableHead className="text-right">2xx</TableHead>
-                <TableHead className="text-right">429</TableHead>
-                <TableHead className="text-right">5xx</TableHead>
-                <TableHead className="text-right">Worst daily p95</TableHead>
-                <TableHead className="text-right">Callers</TableHead>
-                <TableHead className="pr-4 text-right">List cost</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {rows.map((r) => (
-                <TableRow key={r.service_name}>
-                  <TableCell className="pl-4 font-mono text-xs font-medium">{shortModel(r.service_name)}</TableCell>
-                  <TableCell className="text-right tabular-nums">{count(r.requests)}</TableCell>
-                  <TableCell className="text-right tabular-nums">{ratio(r.succeeded, r.requests)}</TableCell>
-                  <TableCell
-                    className={
-                      Number(r.throttled) > 0
-                        ? 'text-right tabular-nums font-medium text-warning-foreground'
-                        : 'text-right tabular-nums text-muted-foreground'
-                    }
-                  >
-                    {count(r.throttled)}
-                  </TableCell>
-                  <TableCell
-                    className={
-                      Number(r.server_errors) > 0
-                        ? 'text-right tabular-nums font-medium text-destructive'
-                        : 'text-right tabular-nums text-muted-foreground'
-                    }
-                  >
-                    {count(r.server_errors)}
-                  </TableCell>
-                  <TableCell className="text-right tabular-nums">
-                    {r.worst_daily_p95_ms === null ? '—' : `${(Number(r.worst_daily_p95_ms) / 1000).toFixed(1)} s`}
-                  </TableCell>
-                  <TableCell className="text-right tabular-nums">{count(r.requesters)}</TableCell>
-                  <TableCell className="pr-4 text-right font-medium tabular-nums">
-                    {money(r.list_cost, r.currency_code)}
-                  </TableCell>
+          <div className="w-full overflow-x-auto">
+            <Table data-testid="model-usage-table">
+              <TableHeader>
+                <TableRow className="bg-muted/35 hover:bg-muted/35">
+                  <TableHead className="pl-4 text-xs">Service</TableHead>
+                  <TableHead className="px-2 text-right text-xs">Requests</TableHead>
+                  <TableHead className="px-2 text-right text-xs">2xx</TableHead>
+                  <TableHead className="px-2 text-right text-xs">429</TableHead>
+                  <TableHead className="px-2 text-right text-xs">5xx</TableHead>
+                  <TableHead className="px-2 text-right text-xs">Worst p95</TableHead>
+                  <TableHead className="px-2 text-right text-xs">Callers</TableHead>
+                  <TableHead className="pl-2 pr-4 text-right text-xs">List cost</TableHead>
                 </TableRow>
-              ))}
-            </TableBody>
-          </Table>
+              </TableHeader>
+              <TableBody>
+                {rows.map((r) => (
+                  <TableRow key={r.service_name}>
+                    <TableCell
+                      className="pl-4 pr-2 font-mono text-xs font-medium max-w-[200px] truncate"
+                      title={r.service_name}
+                    >
+                      {shortModel(r.service_name)}
+                    </TableCell>
+                    <TableCell className="px-2 text-right text-xs tabular-nums">{count(r.requests)}</TableCell>
+                    <TableCell className="px-2 text-right text-xs tabular-nums">
+                      {ratio(r.succeeded, r.requests)}
+                    </TableCell>
+                    <TableCell
+                      className={
+                        Number(r.throttled) > 0
+                          ? 'px-2 text-right text-xs tabular-nums font-medium text-warning-foreground'
+                          : 'px-2 text-right text-xs tabular-nums text-muted-foreground'
+                      }
+                    >
+                      {count(r.throttled)}
+                    </TableCell>
+                    <TableCell
+                      className={
+                        Number(r.server_errors) > 0
+                          ? 'px-2 text-right text-xs tabular-nums font-medium text-destructive'
+                          : 'px-2 text-right text-xs tabular-nums text-muted-foreground'
+                      }
+                    >
+                      {count(r.server_errors)}
+                    </TableCell>
+                    <TableCell className="px-2 text-right text-xs tabular-nums">
+                      {r.worst_daily_p95_ms === null ? '—' : `${(Number(r.worst_daily_p95_ms) / 1000).toFixed(1)} s`}
+                    </TableCell>
+                    <TableCell className="px-2 text-right text-xs tabular-nums">{count(r.requesters)}</TableCell>
+                    <TableCell className="pl-2 pr-4 text-right text-xs font-medium tabular-nums">
+                      {money(r.list_cost, r.currency_code)}
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </div>
         )}
       </DataState>
     </Panel>

@@ -802,87 +802,91 @@ export function BenchmarkTaskUploadPanel() {
             {suitesRes.customTasks.length === 0 ? (
               <Nothing title="No custom benchmark tasks are installed yet." />
             ) : (
-              <Table>
-                <TableHeader>
-                  <TableRow>
-                    <TableHead>Task</TableHead>
-                    <TableHead>Checksum</TableHead>
-                    <TableHead>Proof status</TableHead>
-                    <TableHead>Suites (toggle on/off)</TableHead>
-                    <TableHead className="text-right">Actions</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {suitesRes.customTasks.map((task) => (
-                    <TableRow key={task.taskRelPath}>
-                      <TableCell className="text-xs">
-                        <div className="font-mono font-medium text-foreground">{task.taskName ?? task.taskRelPath}</div>
-                        <div className="font-mono text-[11px] text-muted-foreground">{task.taskRelPath}</div>
-                      </TableCell>
-                      <TableCell className="font-mono text-[11px] text-muted-foreground">
-                        {task.taskChecksum.slice(0, 12)}
-                      </TableCell>
-                      <TableCell>
-                        {task.proofStatus === 'proven' ? (
-                          <StatusBadge tone="good">Proven (oracle + nop)</StatusBadge>
-                        ) : (
-                          <div className="space-y-0.5">
-                            <StatusBadge tone="warn">Not proven</StatusBadge>
-                            <div className="text-[10px] text-muted-foreground">
-                              oracle {task.oraclePassed ? 'pass' : 'missing'} · nop{' '}
-                              {task.nopFailed ? 'fail' : 'missing'}
-                            </div>
-                          </div>
-                        )}
-                      </TableCell>
-                      <TableCell className="text-xs">
-                        <div className="flex flex-wrap gap-1.5">
-                          {editableSuites.length === 0 ? (
-                            <span className="text-muted-foreground">No editable env suites</span>
-                          ) : (
-                            editableSuites.map((s) => {
-                              const included = s.tasks.includes(task.taskRelPath);
-                              const isLastInActive = included && s.isActiveDefault && s.tasks.length <= 1;
-                              return (
-                                <Button
-                                  key={`${task.taskRelPath}-${s.suitePath}`}
-                                  type="button"
-                                  size="sm"
-                                  variant={included ? 'secondary' : 'outline'}
-                                  className="h-6 px-2 text-[11px] font-mono"
-                                  disabled={previewBusy || isLastInActive}
-                                  title={
-                                    isLastInActive
-                                      ? 'Cannot disable the last remaining task in the active default suite'
-                                      : included
-                                        ? `Disable ${task.taskSlug} in ${s.suiteName}`
-                                        : `Enable ${task.taskSlug} in ${s.suiteName}`
-                                  }
-                                  onClick={() => void handleToggleTaskInSuite(task, s, !included)}
-                                >
-                                  {included ? `Disable in ${s.suiteName}` : `Enable in ${s.suiteName}`}
-                                </Button>
-                              );
-                            })
-                          )}
-                        </div>
-                      </TableCell>
-                      <TableCell className="text-right">
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="outline"
-                          disabled={previewBusy}
-                          onClick={() => void handleRemoveTask(task)}
-                        >
-                          <Trash2 className="size-3.5 mr-1" />
-                          Remove task
-                        </Button>
-                      </TableCell>
+              <div className="w-full overflow-x-auto">
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>Task</TableHead>
+                      <TableHead>Checksum</TableHead>
+                      <TableHead>Proof status</TableHead>
+                      <TableHead>Suites (toggle on/off)</TableHead>
+                      <TableHead className="text-right">Actions</TableHead>
                     </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
+                  </TableHeader>
+                  <TableBody>
+                    {suitesRes.customTasks.map((task) => (
+                      <TableRow key={task.taskRelPath}>
+                        <TableCell className="text-xs whitespace-normal break-words max-w-[240px]">
+                          <div className="font-mono font-medium text-foreground">
+                            {task.taskName ?? task.taskRelPath}
+                          </div>
+                          <div className="font-mono text-[11px] text-muted-foreground">{task.taskRelPath}</div>
+                        </TableCell>
+                        <TableCell className="font-mono text-[11px] text-muted-foreground">
+                          {task.taskChecksum.slice(0, 12)}
+                        </TableCell>
+                        <TableCell className="whitespace-normal">
+                          {task.proofStatus === 'proven' ? (
+                            <StatusBadge tone="good">Proven (oracle + nop)</StatusBadge>
+                          ) : (
+                            <div className="space-y-0.5">
+                              <StatusBadge tone="warn">Not proven</StatusBadge>
+                              <div className="text-[10px] text-muted-foreground">
+                                oracle {task.oraclePassed ? 'pass' : 'missing'} · nop{' '}
+                                {task.nopFailed ? 'fail' : 'missing'}
+                              </div>
+                            </div>
+                          )}
+                        </TableCell>
+                        <TableCell className="text-xs whitespace-normal max-w-[240px]">
+                          <div className="flex flex-wrap gap-1.5">
+                            {editableSuites.length === 0 ? (
+                              <span className="text-muted-foreground">No editable env suites</span>
+                            ) : (
+                              editableSuites.map((s) => {
+                                const included = s.tasks.includes(task.taskRelPath);
+                                const isLastInActive = included && s.isActiveDefault && s.tasks.length <= 1;
+                                return (
+                                  <Button
+                                    key={`${task.taskRelPath}-${s.suitePath}`}
+                                    type="button"
+                                    size="sm"
+                                    variant={included ? 'secondary' : 'outline'}
+                                    className="h-auto min-h-6 py-0.5 px-2 text-[11px] font-mono whitespace-normal text-left"
+                                    disabled={previewBusy || isLastInActive}
+                                    title={
+                                      isLastInActive
+                                        ? 'Cannot disable the last remaining task in the active default suite'
+                                        : included
+                                          ? `Disable ${task.taskSlug} in ${s.suiteName}`
+                                          : `Enable ${task.taskSlug} in ${s.suiteName}`
+                                    }
+                                    onClick={() => void handleToggleTaskInSuite(task, s, !included)}
+                                  >
+                                    {included ? `Disable in ${s.suiteName}` : `Enable in ${s.suiteName}`}
+                                  </Button>
+                                );
+                              })
+                            )}
+                          </div>
+                        </TableCell>
+                        <TableCell className="text-right whitespace-nowrap">
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            disabled={previewBusy}
+                            onClick={() => void handleRemoveTask(task)}
+                          >
+                            <Trash2 className="size-3.5 mr-1" />
+                            Remove task
+                          </Button>
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </div>
             )}
           </div>
         )}
