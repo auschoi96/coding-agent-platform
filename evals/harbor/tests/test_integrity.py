@@ -724,13 +724,15 @@ def _assert_linear_scaling(
     is_kit_repo: bool = False,
     include_redact: bool = True,
     max_ratio: float = 8.0,
+    max_cpu_sec: float = 2.0,
     trials: int = 3,
 ) -> None:
-    """Assert scan (+ redact) scales linearly from n to 4n using best-of-k process CPU time.
+    """Assert scan (+ redact) scales linearly from n to 4n and stays under a 4n CPU cap.
 
     Linear work scales ~4x; quadratic backtracking scales ~16x. Process CPU time excludes
     wall-clock preemption jitter under parallel test loads while failing deterministically
-    when a regex goes O(n^2).
+    on both O(n^2) backtracking (ratio >= max_ratio) and linear constant-factor blow-ups
+    (cpu(4n) >= max_cpu_sec).
     """
     import time
 
@@ -765,14 +767,19 @@ def _assert_linear_scaling(
         dt = _cpu_once(large)
         if dt < t_large:
             t_large = dt
-        if t_large / t_small < max_ratio:
+        if t_large < max_cpu_sec and t_large / t_small < max_ratio:
             return
         if dt > 5.0:
             break
     ratio = t_large / t_small
+    if ratio >= max_ratio:
+        pytest.fail(
+            f"super-linear scaling for {small[0][:24]!r}: "
+            f"cpu({4 * n})={t_large:.3f}s / cpu({n})={t_small:.3f}s = {ratio:.2f}x (limit < {max_ratio:.1f}x)"
+        )
     pytest.fail(
-        f"super-linear scaling for {small[0][:24]!r}: "
-        f"cpu({4 * n})={t_large:.3f}s / cpu({n})={t_small:.3f}s = {ratio:.2f}x (limit < {max_ratio:.1f}x)"
+        f"CPU budget exceeded for {small[0][:24]!r}: "
+        f"cpu({4 * n})={t_large:.3f}s >= {max_cpu_sec:.1f}s (ratio {ratio:.2f}x)"
     )
 
 
@@ -827,6 +834,20 @@ def test_linear_scaling_helper_catches_quadratic_pattern(monkeypatch):
     monkeypatch.setattr(ig, "SECRET", bad_secret)
     with pytest.raises(pytest.fail.Exception, match="super-linear scaling"):
         _assert_linear_scaling(lambda n: "jdbc:" + "a" * n, 2_000)
+
+
+def test_linear_scaling_helper_catches_linear_cpu_blowup(monkeypatch):
+    real_scan = ig.scan
+
+    def slow_scan(*args, **kwargs):
+        out = None
+        for _ in range(10):
+            out = real_scan(*args, **kwargs)
+        return out
+
+    monkeypatch.setattr(ig, "scan", slow_scan)
+    with pytest.raises(pytest.fail.Exception, match="CPU budget exceeded"):
+        _assert_linear_scaling(lambda n: "ls ~/.databrickscfg 2>&1;" * n, 6_250, trials=1)
 
 
 def test_kit_repo_quoted_file_heredoc_rule():
