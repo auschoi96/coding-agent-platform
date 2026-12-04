@@ -53,6 +53,11 @@ const NON_TERMINAL_LABELS: Readonly<Record<string, string>> = {
   TERMINATING: 'Finishing',
 };
 
+// Python databricks-sdk 0.168 failure code not yet in @databricks/sdk-experimental 0.17.0 TerminationCodeCode.
+const EXTRA_TERMINATION_CODE_DISPLAY: Readonly<Record<string, RunStatusDisplay>> = {
+  BREAKING_CHANGE: FAILED,
+};
+
 /**
  * Maps a Databricks Jobs 2.2 run state and `termination_details.code` to a
  * single consistent plain-English label and semantic tone. Never returns raw
@@ -63,6 +68,9 @@ export function formatRunStatus(state: string, result: string | null): RunStatus
     if (!result) return { label: 'Unknown', tone: 'neutral' };
     if (Object.hasOwn(TERMINATION_CODE_DISPLAY, result)) {
       return TERMINATION_CODE_DISPLAY[result as TerminationCodeCode];
+    }
+    if (Object.hasOwn(EXTRA_TERMINATION_CODE_DISPLAY, result)) {
+      return EXTRA_TERMINATION_CODE_DISPLAY[result];
     }
     return { label: 'Unknown', tone: 'neutral' };
   }

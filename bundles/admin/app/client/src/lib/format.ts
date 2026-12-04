@@ -26,9 +26,13 @@ export function ratio(part: unknown, whole: unknown, digits = 1): string {
 
 export function money(v: unknown, currency: string | null = 'USD'): string {
   const x = n(v);
-  return x === null
-    ? '—'
-    : x.toLocaleString('en-US', { style: 'currency', currency: currency || 'USD', maximumFractionDigits: 2 });
+  if (x === null) return '—';
+  const code = typeof currency === 'string' && currency.trim() ? currency.trim() : 'USD';
+  try {
+    return x.toLocaleString('en-US', { style: 'currency', currency: code, maximumFractionDigits: 2 });
+  } catch {
+    return `${x.toLocaleString('en-US', { maximumFractionDigits: 2 })} ${code}`;
+  }
 }
 
 export function signed(v: unknown, digits = 2): string {

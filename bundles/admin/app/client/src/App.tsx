@@ -11,6 +11,7 @@ import {
   useSearchParams,
 } from 'react-router';
 import {
+  Alert,
   Button,
   Kbd,
   Sidebar,
@@ -326,17 +327,21 @@ function Layout() {
  * exception keeps navigation intact and never exposes React Router's raw stack-trace page.
  */
 export function RouteErrorFallback({ onRetry }: { onRetry?: () => void }) {
+  const location = useLocation();
   const navigate = useNavigate();
+  const hubTitle = topBarInfoFor(location.pathname).title;
   const handleRetry = onRetry ?? (() => navigate(0));
   return (
-    <div className="space-y-4" role="alert" data-testid="route-error-fallback">
-      <Failed error="This page failed to load" nextAction="Try again, or pick another view from the sidebar." />
-      <div>
+    <Alert variant="destructive" className="max-w-xl" data-testid="route-error-fallback">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <p className="text-sm font-medium text-foreground">
+          {hubTitle} couldn&apos;t load. Retry, or pick another view from the sidebar.
+        </p>
         <Button type="button" variant="outline" size="sm" onClick={handleRetry}>
           Retry
         </Button>
       </div>
-    </div>
+    </Alert>
   );
 }
 

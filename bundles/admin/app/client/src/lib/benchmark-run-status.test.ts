@@ -45,7 +45,7 @@ describe('formatRunStatus (Jobs 2.2 label + tone table)', () => {
 
     const cases: ReadonlyArray<readonly [string, RunStatusDisplay]> = [
       ...ALL_SDK_TERMINATION_CODES,
-      ['BREAKING_CHANGE', { label: 'Unknown', tone: 'neutral' }],
+      ['BREAKING_CHANGE', { label: 'Failed', tone: 'bad' }],
       ['SOME_FUTURE_TERMINATION_CODE', { label: 'Unknown', tone: 'neutral' }],
     ];
 

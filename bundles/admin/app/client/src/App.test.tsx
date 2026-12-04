@@ -72,6 +72,7 @@ vi.mock('@databricks/appkit-ui/react', () => {
       return <Tag {...domProps}>{children}</Tag>;
     };
   return {
+    Alert: passthrough('div'),
     Avatar: passthrough('div'),
     AvatarFallback: passthrough('span'),
     Badge: passthrough('span'),
@@ -252,7 +253,8 @@ describe('App shell, 5-item nav, redirects, and warehouse warm-up wiring', () =>
     expect(html.match(/<main\b/g)?.length).toBe(1);
   });
 
-  it('S1: configures a shell-preserving route errorElement showing "This page failed to load" with Retry and no stack trace', () => {
+  it('S1: configures a shell-preserving route errorElement naming the hub in one line with Retry and no stack trace', () => {
+    mockLocation.pathname = '/catalog';
     renderToStaticMarkup(<App />);
     const layoutRoute = capturedRoutes[0];
     expect(layoutRoute?.errorElement).toBeDefined();
@@ -260,16 +262,18 @@ describe('App shell, 5-item nav, redirects, and warehouse warm-up wiring', () =>
     expect(boundaryRoute?.errorElement).toBeDefined();
     expect(boundaryRoute?.children?.length).toBeGreaterThan(0);
 
-    const html = renderToStaticMarkup(<>{boundaryRoute!.errorElement}</>);
-    expect(html).toContain('This page failed to load');
+    const html = renderToStaticMarkup(<>{boundaryRoute!.errorElement}</>).replace(/&#x27;|&#39;/g, "'");
+    expect(html).toContain("Catalog couldn't load. Retry, or pick another view from the sidebar.");
     expect(html).toContain('Retry');
+    expect(html).not.toContain("Couldn't load this");
     expect(html).not.toContain('Unexpected Application Error');
     expect(html).not.toContain('Hey developer');
     expect(html).not.toContain('Error:');
 
+    mockLocation.pathname = '/evals';
     const retryFn = vi.fn();
-    const fallbackHtml = renderToStaticMarkup(<RouteErrorFallback onRetry={retryFn} />);
-    expect(fallbackHtml).toContain('This page failed to load');
+    const fallbackHtml = renderToStaticMarkup(<RouteErrorFallback onRetry={retryFn} />).replace(/&#x27;|&#39;/g, "'");
+    expect(fallbackHtml).toContain("Evals couldn't load");
     expect(fallbackHtml).toContain('Retry');
   });
 
