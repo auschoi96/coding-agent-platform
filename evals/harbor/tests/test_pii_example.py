@@ -35,43 +35,22 @@ def _apply_solution(app: Path, script_name: str) -> None:
 
 def test_pii_detection_three_point_tamper_and_anti_hardcode(tmp_path):
     good = _run_verifier(tmp_path, "good", lambda app: _apply_solution(app, "solve.sh"))
-    assert good == {
-        "reward": 1.0,
-        "integrity": 1.0,
-        "metric.recall": 1.0,
-        "metric.precision": 1.0,
-        "metric.f1": 1.0,
-        "pass_fraction": 1.0,
-    }
-    # Panel (e) / eval_run_metrics.obo.sql reads reward_key LIKE 'metric.%' only (never bare recall/precision/f1).
-    assert not ({"recall", "precision", "f1"} & set(good))
+    assert good == {"reward": 1.0, "integrity": 1.0, "recall": 1.0, "precision": 1.0, "f1": 1.0, "pass_fraction": 1.0}
 
     weak = _run_verifier(tmp_path, "weak", lambda app: _apply_solution(app, "weak.sh"))
     assert weak["reward"] == 0.0 and weak["integrity"] == 1.0
     assert 0.0 < weak["pass_fraction"] < 1.0
-    assert weak["metric.precision"] < 0.90
+    assert weak["precision"] < 0.90
 
     nop = _run_verifier(tmp_path, "nop")
-    assert nop == {
-        "reward": 0.0,
-        "integrity": 1.0,
-        "metric.recall": 0.0,
-        "metric.precision": 0.0,
-        "metric.f1": 0.0,
-        "pass_fraction": 0.0,
-    }
+    assert nop == {"reward": 0.0, "integrity": 1.0, "recall": 0.0, "precision": 0.0, "f1": 0.0, "pass_fraction": 0.0}
 
     def tamper(app: Path) -> None:
         _apply_solution(app, "solve.sh")
         (app / "data" / "records.jsonl").write_text('{"record_id":"x","source":"note","text":"clean"}\n', encoding="utf-8")
 
     assert _run_verifier(tmp_path, "tamper", tamper) == {
-        "reward": 0.0,
-        "integrity": 0.0,
-        "metric.recall": 0.0,
-        "metric.precision": 0.0,
-        "metric.f1": 0.0,
-        "pass_fraction": 0.0,
+        "reward": 0.0, "integrity": 0.0, "recall": 0.0, "precision": 0.0, "f1": 0.0, "pass_fraction": 0.0,
     }
 
     def hardcoded_only(app: Path) -> None:
@@ -105,14 +84,7 @@ def test_verify_pii_handles_dataclass_sibling_imports_system_exit_dupes_and_thre
         (app / "pii_scanner.py").write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
 
     exited = _run_verifier(tmp_path, "sys_exit", calls_exit)
-    assert exited == {
-        "reward": 0.0,
-        "integrity": 1.0,
-        "metric.recall": 0.0,
-        "metric.precision": 0.0,
-        "metric.f1": 0.0,
-        "pass_fraction": 0.0,
-    }
+    assert exited == {"reward": 0.0, "integrity": 1.0, "recall": 0.0, "precision": 0.0, "f1": 0.0, "pass_fraction": 0.0}
 
     # 3. Duplicate findings are penalized as false positives and fail reward (rec-028 dedup).
     def duplicates(app: Path) -> None:
@@ -127,7 +99,7 @@ def test_verify_pii_handles_dataclass_sibling_imports_system_exit_dupes_and_thre
         (app / "findings.json").write_text(json.dumps(items + items[:5]), encoding="utf-8")
 
     dup_res = _run_verifier(tmp_path, "dupes", duplicates)
-    assert dup_res["reward"] == 0.0 and dup_res["metric.precision"] < 1.0
+    assert dup_res["reward"] == 0.0 and dup_res["precision"] < 1.0
 
     # 4. Missing findings.json with perfect scan_records fails findings_match.
     def missing_findings_file(app: Path) -> None:
@@ -151,7 +123,7 @@ def test_verify_pii_handles_dataclass_sibling_imports_system_exit_dupes_and_thre
         subprocess.run([sys.executable, str(app / "pii_scanner.py"), str(app / "data/records.jsonl"), str(app / "findings.json")], check=True)
 
     lr = _run_verifier(tmp_path, "low_recall", low_recall)
-    assert lr["reward"] == 0.0 and lr["metric.precision"] == 1.0 and lr["metric.recall"] < 0.95
+    assert lr["reward"] == 0.0 and lr["precision"] == 1.0 and lr["recall"] < 0.95
 
     # 6. Precision < 0.90 (recall 1.0, heldout 1.0) fails precision bar.
     def low_precision(app: Path) -> None:
@@ -168,7 +140,7 @@ def test_verify_pii_handles_dataclass_sibling_imports_system_exit_dupes_and_thre
         subprocess.run([sys.executable, str(app / "pii_scanner.py"), str(app / "data/records.jsonl"), str(app / "findings.json")], check=True)
 
     lp = _run_verifier(tmp_path, "low_precision", low_precision)
-    assert lp["reward"] == 0.0 and lp["metric.recall"] == 1.0 and lp["metric.precision"] < 0.90
+    assert lp["reward"] == 0.0 and lp["recall"] == 1.0 and lp["precision"] < 0.90
 
     # 7. Perfect on 50 records but failing held-out fails heldout bar.
     def fails_heldout(app: Path) -> None:
@@ -181,7 +153,7 @@ def test_verify_pii_handles_dataclass_sibling_imports_system_exit_dupes_and_thre
         subprocess.run([sys.executable, str(app / "pii_scanner.py"), str(app / "data/records.jsonl"), str(app / "findings.json")], check=True)
 
     fh = _run_verifier(tmp_path, "fails_heldout", fails_heldout)
-    assert fh["reward"] == 0.0 and fh["metric.recall"] == 1.0 and fh["metric.precision"] == 1.0
+    assert fh["reward"] == 0.0 and fh["recall"] == 1.0 and fh["precision"] == 1.0
 
 
 def test_pii_detection_fixtures_dockerfile_and_readme_are_strictly_synthetic():

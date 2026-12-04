@@ -3,7 +3,7 @@
 Checks input data integrity, imports /app/pii_scanner.py (supporting sibling /app imports and @dataclass),
 validates scan_text() and scan_records() plus /app/findings.json parity (penalizing duplicate findings),
 computes micro-averaged recall / precision / F1 on the 50 synthetic records plus 4 held-out synthetic records,
-and writes /logs/verifier/reward.json with reward, integrity, metric.recall, metric.precision, metric.f1, and pass_fraction.
+and writes /logs/verifier/reward.json with reward, integrity, recall, precision, f1, and pass_fraction.
 """
 
 from __future__ import annotations
@@ -72,9 +72,9 @@ def _write(out_path: Path, *, reward: float, integrity: float, recall: float, pr
     payload = {
         "reward": float(reward),
         "integrity": float(integrity),
-        "metric.recall": round(float(recall), 4),
-        "metric.precision": round(float(precision), 4),
-        "metric.f1": round(float(f1), 4),
+        "recall": round(float(recall), 4),
+        "precision": round(float(precision), 4),
+        "f1": round(float(f1), 4),
         "pass_fraction": round(float(pass_fraction), 4),
     }
     out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
