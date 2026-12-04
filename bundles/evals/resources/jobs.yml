@@ -952,6 +952,12 @@ resources:
           default: ""
         - name: value_seed
           default: ""
+        - name: start
+          default: ""
+        - name: end
+          default: ""
+        - name: generation_outcomes
+          default: ""
       environments:
         - environment_key: review
           spec: *review_env
@@ -1002,6 +1008,12 @@ resources:
               - "{{task.run_id}}"
               - --seed
               - "{{job.parameters.value_seed}}"
+              - --start
+              - "{{job.parameters.start}}"
+              - --end
+              - "{{job.parameters.end}}"
+              - --generation-outcomes
+              - "{{job.parameters.generation_outcomes}}"
 
     cap_benchmark_retention:
       name: cap-benchmark-retention
@@ -1128,6 +1140,12 @@ resources:
           default: ""
         - name: metrics_json
           default: ""
+        - name: mode
+          default: ""
+        - name: proof_id
+          default: ""
+        - name: task_dir
+          default: ""
       environments:
         - environment_key: harbor
           spec: *harbor_env
@@ -1170,6 +1188,9 @@ resources:
               - --work-type={{job.parameters.work_type}}
               - --suite-goal={{job.parameters.suite_goal}}
               - --metrics-json={{job.parameters.metrics_json}}
+              - --mode={{job.parameters.mode}}
+              - --proof-id={{job.parameters.proof_id}}
+              - --task-dir={{job.parameters.task_dir}}
 
     cap_draft_change:
       name: cap-draft-change
@@ -1247,6 +1268,7 @@ resources:
               - --integrity-table=${var.catalog}.cap_evals.harbor_integrity
               - --gate-results-table=${var.catalog}.cap_evals.harbor_gate_results
               - --review-dataset=${var.catalog}.cap_evals.integrity_review
+              - --examples-table=${var.catalog}.cap_evals.benchmark_examples
               - --code-dir=@kit/evals/harbor
               - --action={{job.parameters.action}}
               - --change-id={{job.parameters.change_id}}
