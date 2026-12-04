@@ -26,14 +26,21 @@ vi.mock('@databricks/appkit-ui/react', () => {
         });
         return <button type="button">{children}</button>;
       }
-      if (tag === 'span') return <span>{children}</span>;
-      if (tag === 'table') return <table>{children}</table>;
-      if (tag === 'thead') return <thead>{children}</thead>;
-      if (tag === 'tbody') return <tbody>{children}</tbody>;
-      if (tag === 'tr') return <tr>{children}</tr>;
-      if (tag === 'th') return <th>{children}</th>;
-      if (tag === 'td') return <td>{children}</td>;
-      return <div>{children}</div>;
+      const cn = typeof rest.className === 'string' ? rest.className : undefined;
+      const ttl = typeof rest.title === 'string' ? rest.title : undefined;
+      if (tag === 'span')
+        return (
+          <span className={cn} title={ttl}>
+            {children}
+          </span>
+        );
+      if (tag === 'table') return <table className={cn}>{children}</table>;
+      if (tag === 'thead') return <thead className={cn}>{children}</thead>;
+      if (tag === 'tbody') return <tbody className={cn}>{children}</tbody>;
+      if (tag === 'tr') return <tr className={cn}>{children}</tr>;
+      if (tag === 'th') return <th className={cn}>{children}</th>;
+      if (tag === 'td') return <td className={cn}>{children}</td>;
+      return <div className={cn}>{children}</div>;
     }
     return MockUi;
   };
@@ -401,5 +408,55 @@ describe('BenchmarksPage (III-6 cluster deep-link)', () => {
       </MemoryRouter>
     );
     expect(htmlPart).toContain('data-active-tab="create"');
+  });
+
+  it('T1: Recent runs table uses compact Job and Status labels without wide min-w floors so Started and Review stay visible', () => {
+    jsonState.set('examples', {
+      data: {
+        user: 'admin',
+        examples: [],
+        runs: [
+          {
+            run: 245546066856025,
+            job: 'generate',
+            state: 'TERMINATED',
+            result: 'SUCCESS',
+            startedAt: Date.now() - 3600_000,
+            url: 'https://example.databricks.com/jobs/20/runs/245546066856025',
+            params: { task_slug: 'bench-orders-pipeline-2', primary_example_id: 'orders-pipeline-2' },
+          },
+          {
+            run: 254829128118530,
+            job: 'intake',
+            state: 'RUNNING',
+            result: null,
+            startedAt: Date.now() - 120_000,
+            url: 'https://example.databricks.com/jobs/10/runs/254829128118530',
+            params: { example_id: 'orders-pipeline-2' },
+          },
+        ],
+        installBaseRelease: null,
+        installInputsDigest: null,
+        problem: null,
+      },
+      loading: false,
+      error: null,
+    });
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/benchmarks?tab=runs']}>
+        <BenchmarksPage />
+      </MemoryRouter>
+    );
+
+    expect(html).toContain('Started');
+    expect(html).toContain('Review');
+    expect(html).toContain('Generate');
+    expect(html).toContain('Intake');
+    expect(html).toContain('Succeeded');
+    expect(html).toContain('Running');
+    // Wide raw strings must not bloat table columns and push Started/Review off the right edge.
+    expect(html).not.toContain('TERMINATED · SUCCESS');
+    expect(html).not.toContain('min-w-[200px]');
   });
 });

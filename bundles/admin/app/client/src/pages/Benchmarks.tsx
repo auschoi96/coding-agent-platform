@@ -159,6 +159,19 @@ function runTone(state: string, result: string | null): Tone {
   return 'neutral';
 }
 
+function formatRunStatusLabel(state: string, result: string | null): string {
+  if (state === 'TERMINATED') {
+    if (result === 'SUCCESS') return 'Succeeded';
+    if (result === 'FAILED') return 'Failed';
+    if (result === 'CANCELED') return 'Canceled';
+    if (result === 'TIMEDOUT') return 'Timed out';
+  }
+  if (state === 'RUNNING') return 'Running';
+  if (state === 'QUEUED') return 'Queued';
+  if (state === 'PENDING') return 'Pending';
+  return result ? `${state} · ${result}` : state;
+}
+
 function BenchmarkRunWatch({ run, onDone }: { run: number; onDone: (status: BenchmarkRunStatusResponse) => void }) {
   const [seen, setSeen] = useState<BenchmarkRunStatusResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -2101,7 +2114,7 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
                       <TableHead>Target</TableHead>
                       <TableHead>Status</TableHead>
                       <TableHead>Started</TableHead>
-                      <TableHead className="pr-4" />
+                      <TableHead className="pr-4 text-right">Action</TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
@@ -2111,19 +2124,25 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
                           <ExternalLink href={r.url}>{r.run}</ExternalLink>
                         </TableCell>
                         <TableCell className="whitespace-nowrap">
-                          <Badge variant="secondary" className="text-[11px]">
-                            {r.job === 'intake' ? 'cap-benchmark-intake' : 'cap-benchmark-generate'}
+                          <Badge
+                            variant="secondary"
+                            className="text-[11px]"
+                            title={r.job === 'intake' ? 'cap-benchmark-intake' : 'cap-benchmark-generate'}
+                          >
+                            {r.job === 'intake' ? 'Intake' : 'Generate'}
                           </Badge>
                         </TableCell>
-                        <TableCell className="font-mono text-xs whitespace-normal break-words min-w-[200px] max-w-[320px]">
+                        <TableCell className="font-mono text-xs whitespace-normal break-words [overflow-wrap:anywhere] min-w-0 max-w-[220px]">
                           {r.job === 'intake'
                             ? r.params.example_id || '—'
                             : `${r.params.task_slug || '—'} (${r.params.primary_example_id || '—'})`}
                         </TableCell>
-                        <TableCell className="whitespace-nowrap">
+                        <TableCell
+                          className="whitespace-nowrap"
+                          title={r.result ? `${r.state} · ${r.result}` : r.state}
+                        >
                           <StatusBadge tone={runTone(r.state, r.result)}>
-                            {r.state}
-                            {r.result ? ` · ${r.result}` : ''}
+                            {formatRunStatusLabel(r.state, r.result)}
                           </StatusBadge>
                         </TableCell>
                         <TableCell className="text-xs text-muted-foreground whitespace-nowrap">
