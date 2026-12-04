@@ -117,4 +117,30 @@ describe('Command Center theme & shell contracts (Release T Step 2)', () => {
       expect(sub12Re.exec(src), `${rel} contains sub-12px text class`).toBeNull();
     }
   });
+
+  it('T3 & Nit 3: good StatusBadge uses Navy text on success-subtle with bg-success dot, and --chart-seq-1..8 ramps are monotonic', () => {
+    const uiSrc = fs.readFileSync(path.join(CLIENT_SRC, 'components/ui.tsx'), 'utf8');
+    const badgeBlock = uiSrc.slice(uiSrc.indexOf('const toneClass'), uiSrc.indexOf('export function PageHeader'));
+    expect(badgeBlock).toContain("good: 'bg-success-subtle text-foreground border-success-line'");
+    expect(badgeBlock).toContain("good: 'bg-success'");
+    expect(badgeBlock).not.toContain('text-success');
+
+    const themeCss = fs.readFileSync(path.join(CLIENT_SRC, 'styles/command-center-theme.css'), 'utf8');
+    const lightBlock = themeCss.slice(themeCss.indexOf(':root {'), themeCss.indexOf(':root.dark {'));
+    const darkBlock = themeCss.slice(themeCss.indexOf(':root.dark {'), themeCss.indexOf('@theme inline {'));
+    for (const [label, block] of [
+      ['light', lightBlock],
+      ['dark', darkBlock],
+    ] as const) {
+      const pcts: number[] = [];
+      for (let i = 1; i <= 7; i++) {
+        const m = new RegExp(`--chart-seq-${i}:[^;]*?(\\d+)%`).exec(block);
+        expect(m, `${label} --chart-seq-${i} must have percentage stop`).not.toBeNull();
+        pcts.push(Number(m![1]));
+      }
+      for (let i = 1; i < pcts.length; i++) {
+        expect(pcts[i], `${label} --chart-seq-${i + 1} > --chart-seq-${i}`).toBeGreaterThan(pcts[i - 1]);
+      }
+    }
+  });
 });

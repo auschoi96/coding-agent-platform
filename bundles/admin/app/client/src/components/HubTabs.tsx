@@ -3,9 +3,9 @@ import { cn } from '@/lib/utils';
 import type { HubTabDef } from '@/lib/navigation';
 
 /**
- * Underline hub tabs using the `?view=` query parameter (B10: never `?tab=`,
+ * Underline hub navigation using the `?view=` query parameter (B10: never `?tab=`,
  * so wrapped legacy pages like Parts and Benchmarks keep their own `?tab=`).
- * Active tab carries a 2px Lava underline (`border-brand`) and Navy 900 text (`text-foreground`).
+ * Active item carries a 2px Lava underline (`border-brand`) and Navy 900 text (`text-foreground`).
  */
 export function HubTabs({
   tabs,
@@ -29,8 +29,7 @@ export function HubTabs({
   };
 
   return (
-    <div
-      role="tablist"
+    <nav
       aria-label={ariaLabel}
       className="flex flex-wrap items-center gap-6 border-b border-border mb-6"
       data-testid="hub-tabs"
@@ -41,8 +40,7 @@ export function HubTabs({
           <button
             key={tab.view}
             type="button"
-            role="tab"
-            aria-selected={selected}
+            aria-current={selected ? 'page' : undefined}
             data-hub-tab={tab.view}
             onClick={() => selectView(tab)}
             className={cn(
@@ -56,6 +54,6 @@ export function HubTabs({
           </button>
         );
       })}
-    </div>
+    </nav>
   );
 }

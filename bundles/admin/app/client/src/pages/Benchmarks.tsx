@@ -61,7 +61,7 @@ import {
   type ResumePlan,
   type WizardStep,
 } from '@/lib/benchmark-resume';
-import { formatRunStatus } from '@/lib/benchmark-run-status';
+import { formatRunEndedMessage, formatRunStatus } from '@/lib/benchmark-run-status';
 import { ago, count, parseClusterFilterParams, type Tone, utc } from '@/lib/format';
 import { useJson, useKit } from '@/lib/kit';
 import type {
@@ -612,7 +612,7 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
         setGenSuiteGoal(suiteGoal.trim());
         setStep(3);
       } else {
-        setIntakeError(status.error ?? `cap-benchmark-intake ended ${status.result ?? status.state}`);
+        setIntakeError(status.error ?? formatRunEndedMessage('cap-benchmark-intake', status.state, status.result));
       }
     },
     [exampleId, workType, suiteGoal, reload]

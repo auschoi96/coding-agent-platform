@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { formatRunStatus, type RunStatusDisplay } from './benchmark-run-status';
+import {
+  formatRunEndedMessage,
+  formatRunStatus,
+  TERMINATION_CODE_DISPLAY,
+  type RunStatusDisplay,
+} from './benchmark-run-status';
 
 // Exhaustive list of all 25 Jobs 2.2 TerminationCodeCode members from @databricks/sdk-experimental 0.17.0
 // plus BREAKING_CHANGE and an unmapped future code.
@@ -34,6 +39,9 @@ const ALL_SDK_TERMINATION_CODES: ReadonlyArray<readonly [string, RunStatusDispla
 describe('formatRunStatus (Jobs 2.2 label + tone table)', () => {
   it('maps all 25 SDK TerminationCodeCode values plus BREAKING_CHANGE and an unknown code to exact label and tone', () => {
     expect(ALL_SDK_TERMINATION_CODES).toHaveLength(25);
+    expect(Object.keys(TERMINATION_CODE_DISPLAY).sort()).toEqual(
+      ALL_SDK_TERMINATION_CODES.map(([code]) => code).sort()
+    );
 
     const cases: ReadonlyArray<readonly [string, RunStatusDisplay]> = [
       ...ALL_SDK_TERMINATION_CODES,
@@ -54,7 +62,7 @@ describe('formatRunStatus (Jobs 2.2 label + tone table)', () => {
     expect(formatRunStatus('TERMINATED', '')).toEqual({ label: 'Unknown', tone: 'neutral' });
   });
 
-  it('maps all non-terminal states to plain labels with neutral tone and unmapped states to Unknown (neutral)', () => {
+  it('maps all non-terminal states to plain labels with warn tone and unmapped states to Unknown (neutral)', () => {
     const nonTerminal: ReadonlyArray<readonly [string, string]> = [
       ['QUEUED', 'Queued'],
       ['PENDING', 'Pending'],
@@ -64,8 +72,23 @@ describe('formatRunStatus (Jobs 2.2 label + tone table)', () => {
       ['TERMINATING', 'Finishing'],
     ];
     for (const [state, label] of nonTerminal) {
-      expect(formatRunStatus(state, null), state).toEqual({ label, tone: 'neutral' });
+      expect(formatRunStatus(state, null), state).toEqual({ label, tone: 'warn' });
     }
     expect(formatRunStatus('FUTURE_STATE', 'SOME_CODE')).toEqual({ label: 'Unknown', tone: 'neutral' });
+  });
+
+  it('formats fallback job-ended error messages with plain label and raw code in parentheses', () => {
+    expect(formatRunEndedMessage('cap-benchmark-intake', 'TERMINATED', 'RUN_EXECUTION_ERROR')).toBe(
+      'cap-benchmark-intake ended: Failed (RUN_EXECUTION_ERROR)'
+    );
+    expect(formatRunEndedMessage('cap-benchmark-intake', 'TERMINATED', 'SKIPPED')).toBe(
+      'cap-benchmark-intake ended: Not run (SKIPPED)'
+    );
+    expect(formatRunEndedMessage('cap-benchmark-intake', 'TERMINATED', 'CANCELED')).toBe(
+      'cap-benchmark-intake ended: Canceled by Databricks (CANCELED)'
+    );
+    expect(formatRunEndedMessage('cap-benchmark-intake', 'TERMINATED', null)).toBe(
+      'cap-benchmark-intake ended: Unknown (TERMINATED)'
+    );
   });
 });

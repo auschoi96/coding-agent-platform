@@ -224,12 +224,13 @@ describe('App shell, 5-item nav, redirects, and warehouse warm-up wiring', () =>
     expect(html).not.toContain('>Monitor<');
     expect(html).not.toContain('>Operate<');
 
-    // Top bar has Search or ask (⌘K), time range on Home, and Account menu (holding help, theme, signed-in note)
+    // Top bar has Search or ask (⌘K) and Account menu (holding help, theme, signed-in note),
+    // and NO fake static "Last 7 days" pill (T2).
     const headerMatch = html.match(/<header\b[^>]*>[\s\S]*?<\/header>/);
     expect(headerMatch).not.toBeNull();
     expect(headerMatch![0]).toContain('Search or ask');
     expect(headerMatch![0]).toContain('⌘K');
-    expect(headerMatch![0]).toContain('Last 7 days');
+    expect(headerMatch![0]).not.toContain('Last 7 days');
     expect(headerMatch![0]).toContain('data-testid="account-menu-trigger"');
     expect(headerMatch![0]).toContain('Switch to dark theme');
     expect(headerMatch![0]).toContain('Replay tour');
@@ -267,8 +268,13 @@ describe('App shell, 5-item nav, redirects, and warehouse warm-up wiring', () =>
     // B11: /evals defaults to EvalsPage so /evals#build-value-suite lands cleanly
     expect(renderRoute('/evals')).toContain('data-page="evals"');
     expect(renderRoute('/evals', '?view=benchmarks')).toContain('data-page="benchmarks"');
-    // B11: /changes defaults to ChangesPage so old /changes bookmarks stay on history
-    expect(renderRoute('/changes')).toContain('data-page="changes"');
+    // B11: /changes defaults to ChangesPage so old /changes bookmarks stay on history,
+    // and its default hub tab is labelled "History" (Nit 1) with aria-current="page" (Nit 4).
+    const changesDefaultHtml = renderRoute('/changes');
+    expect(changesDefaultHtml).toContain('data-page="changes"');
+    expect(changesDefaultHtml).toContain('aria-current="page"');
+    expect(changesDefaultHtml).toContain('>History<');
+    expect(changesDefaultHtml).not.toContain('role="tab"');
     expect(renderRoute('/changes', '?view=change-sets')).toContain('data-page="change-sets"');
     expect(renderRoute('/changes', '?view=deployments')).toContain('data-page="deployments"');
     expect(renderRoute('/changes/:id')).toContain('data-page="change-set-detail"');

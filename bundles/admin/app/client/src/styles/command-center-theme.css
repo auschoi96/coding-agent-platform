@@ -101,13 +101,14 @@
   --chart-cat-7: var(--chart-7);
   --chart-cat-8: var(--chart-8);
 
-  --chart-seq-1: var(--chart-ordered-5);
-  --chart-seq-2: var(--chart-ordered-4);
-  --chart-seq-3: var(--chart-ordered-3);
-  --chart-seq-4: var(--chart-ordered-2);
-  --chart-seq-5: var(--chart-ordered-1);
-  --chart-seq-6: var(--db-navy-800);
-  --chart-seq-7: var(--db-navy-900);
+  /* Strictly monotonic light sequential ramp (lightest -> darkest) */
+  --chart-seq-1: color-mix(in srgb, var(--db-navy-900) 12%, var(--card));
+  --chart-seq-2: color-mix(in srgb, var(--db-navy-900) 24%, var(--card));
+  --chart-seq-3: color-mix(in srgb, var(--db-navy-900) 36%, var(--card));
+  --chart-seq-4: color-mix(in srgb, var(--db-navy-900) 50%, var(--card));
+  --chart-seq-5: color-mix(in srgb, var(--db-navy-900) 64%, var(--card));
+  --chart-seq-6: color-mix(in srgb, var(--db-navy-900) 78%, var(--card));
+  --chart-seq-7: color-mix(in srgb, var(--db-navy-900) 90%, var(--card));
   --chart-seq-8: var(--db-navy-900);
 
   --chart-div-1: var(--db-blue-600);
@@ -188,14 +189,15 @@
   --chart-cat-7: var(--chart-7);
   --chart-cat-8: var(--chart-8);
 
-  --chart-seq-1: var(--chart-ordered-5);
-  --chart-seq-2: var(--chart-ordered-4);
-  --chart-seq-3: var(--chart-ordered-3);
-  --chart-seq-4: var(--chart-ordered-2);
-  --chart-seq-5: var(--chart-ordered-1);
-  --chart-seq-6: var(--db-oat-medium);
-  --chart-seq-7: var(--db-oat-light);
-  --chart-seq-8: var(--db-white);
+  /* Strictly monotonic dark sequential ramp (darkest -> lightest) */
+  --chart-seq-1: color-mix(in srgb, var(--db-oat-light) 14%, var(--card));
+  --chart-seq-2: color-mix(in srgb, var(--db-oat-light) 26%, var(--card));
+  --chart-seq-3: color-mix(in srgb, var(--db-oat-light) 38%, var(--card));
+  --chart-seq-4: color-mix(in srgb, var(--db-oat-light) 52%, var(--card));
+  --chart-seq-5: color-mix(in srgb, var(--db-oat-light) 66%, var(--card));
+  --chart-seq-6: color-mix(in srgb, var(--db-oat-light) 78%, var(--card));
+  --chart-seq-7: color-mix(in srgb, var(--db-oat-light) 90%, var(--card));
+  --chart-seq-8: var(--db-oat-light);
 
   --chart-div-1: var(--link);
   --chart-div-2: color-mix(in srgb, var(--link) 70%, var(--card));

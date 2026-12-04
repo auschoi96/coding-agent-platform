@@ -283,15 +283,6 @@ function Layout() {
             </div>
 
             <div className="flex shrink-0 items-center gap-2">
-              {topBar.hasTimeRange && (
-                <span
-                  data-testid="header-time-range"
-                  title="Observed telemetry uses a 7-day window"
-                  className="hidden sm:inline-flex h-9 items-center rounded-md border border-border bg-card px-3 text-xs text-text-on-muted whitespace-nowrap"
-                >
-                  Last 7 days
-                </span>
-              )}
               <Button
                 type="button"
                 variant="outline"

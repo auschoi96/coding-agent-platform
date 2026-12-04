@@ -1,17 +1,48 @@
+import type { jobs } from '@databricks/sdk-experimental';
 import type { Tone } from '@/lib/format';
+
+type TerminationCodeCode = jobs.TerminationCodeCode;
 
 export interface RunStatusDisplay {
   label: string;
   tone: Tone;
 }
 
-const NOT_RUN_CODES: ReadonlySet<string> = new Set([
-  'SKIPPED',
-  'DISABLED',
-  'MAX_JOB_QUEUE_SIZE_EXCEEDED',
-  'WORKSPACE_RUN_LIMIT_EXCEEDED',
-  'MAX_CONCURRENT_RUNS_EXCEEDED',
-]);
+const FAILED: RunStatusDisplay = { label: 'Failed', tone: 'bad' };
+const NOT_RUN: RunStatusDisplay = { label: 'Not run', tone: 'warn' };
+
+/**
+ * Exhaustive mapping for all Jobs 2.2 `TerminationCodeCode` values in
+ * `@databricks/sdk-experimental`. An SDK bump that adds a new code fails
+ * typecheck instead of silently falling through to "Failed".
+ */
+export const TERMINATION_CODE_DISPLAY = {
+  SUCCESS: { label: 'Succeeded', tone: 'good' },
+  SUCCESS_WITH_FAILURES: { label: 'Succeeded with failures', tone: 'warn' },
+  USER_CANCELED: { label: 'Canceled', tone: 'neutral' },
+  CANCELED: { label: 'Canceled by Databricks', tone: 'warn' },
+  SKIPPED: NOT_RUN,
+  DISABLED: NOT_RUN,
+  MAX_JOB_QUEUE_SIZE_EXCEEDED: NOT_RUN,
+  WORKSPACE_RUN_LIMIT_EXCEEDED: NOT_RUN,
+  MAX_CONCURRENT_RUNS_EXCEEDED: NOT_RUN,
+  BUDGET_POLICY_LIMIT_EXCEEDED: FAILED,
+  CLOUD_FAILURE: FAILED,
+  CLUSTER_ERROR: FAILED,
+  CLUSTER_REQUEST_LIMIT_EXCEEDED: FAILED,
+  DRIVER_ERROR: FAILED,
+  FEATURE_DISABLED: FAILED,
+  INTERNAL_ERROR: FAILED,
+  INVALID_CLUSTER_REQUEST: FAILED,
+  INVALID_RUN_CONFIGURATION: FAILED,
+  LIBRARY_INSTALLATION_ERROR: FAILED,
+  MAX_SPARK_CONTEXTS_EXCEEDED: FAILED,
+  REPOSITORY_CHECKOUT_FAILED: FAILED,
+  RESOURCE_NOT_FOUND: FAILED,
+  RUN_EXECUTION_ERROR: FAILED,
+  STORAGE_ACCESS_ERROR: FAILED,
+  UNAUTHORIZED_ERROR: FAILED,
+} as const satisfies Record<TerminationCodeCode, RunStatusDisplay>;
 
 const NON_TERMINAL_LABELS: Readonly<Record<string, string>> = {
   QUEUED: 'Queued',
@@ -30,14 +61,24 @@ const NON_TERMINAL_LABELS: Readonly<Record<string, string>> = {
 export function formatRunStatus(state: string, result: string | null): RunStatusDisplay {
   if (state === 'TERMINATED') {
     if (!result) return { label: 'Unknown', tone: 'neutral' };
-    if (result === 'SUCCESS') return { label: 'Succeeded', tone: 'good' };
-    if (result === 'SUCCESS_WITH_FAILURES') return { label: 'Succeeded with failures', tone: 'warn' };
-    if (result === 'USER_CANCELED') return { label: 'Canceled', tone: 'neutral' };
-    if (result === 'CANCELED') return { label: 'Canceled by Databricks', tone: 'warn' };
-    if (NOT_RUN_CODES.has(result)) return { label: 'Not run', tone: 'warn' };
-    return { label: 'Failed', tone: 'bad' };
+    if (Object.hasOwn(TERMINATION_CODE_DISPLAY, result)) {
+      return TERMINATION_CODE_DISPLAY[result as TerminationCodeCode];
+    }
+    return FAILED;
   }
-  const nonTerminal = NON_TERMINAL_LABELS[state];
-  if (nonTerminal) return { label: nonTerminal, tone: 'neutral' };
+  if (Object.hasOwn(NON_TERMINAL_LABELS, state)) {
+    return { label: NON_TERMINAL_LABELS[state], tone: 'warn' };
+  }
   return { label: 'Unknown', tone: 'neutral' };
+}
+
+/**
+ * Formats a fallback error message when a job ends without an explicit error
+ * string, leading with the plain-English label and keeping the raw code in
+ * parentheses for troubleshooting.
+ */
+export function formatRunEndedMessage(jobName: string, state: string, result: string | null): string {
+  const { label } = formatRunStatus(state, result);
+  const raw = result || state;
+  return `${jobName} ended: ${label} (${raw})`;
 }

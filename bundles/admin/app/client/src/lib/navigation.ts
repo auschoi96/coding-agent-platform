@@ -7,15 +7,14 @@ export interface PrimaryNavItem {
   id: NavId;
   path: string;
   label: string;
-  hasTimeRange: boolean;
 }
 
 export const PRIMARY_NAV_ITEMS: readonly PrimaryNavItem[] = [
-  { id: 'home', path: '/', label: 'Home', hasTimeRange: true },
-  { id: 'usage', path: '/usage', label: 'Usage', hasTimeRange: true },
-  { id: 'catalog', path: '/catalog', label: 'Catalog', hasTimeRange: false },
-  { id: 'evals', path: '/evals', label: 'Evals', hasTimeRange: false },
-  { id: 'changes', path: '/changes', label: 'Changes', hasTimeRange: false },
+  { id: 'home', path: '/', label: 'Home' },
+  { id: 'usage', path: '/usage', label: 'Usage' },
+  { id: 'catalog', path: '/catalog', label: 'Catalog' },
+  { id: 'evals', path: '/evals', label: 'Evals' },
+  { id: 'changes', path: '/changes', label: 'Changes' },
 ] as const;
 
 export interface HubTabDef {
@@ -39,7 +38,7 @@ export const EVALS_HUB_TABS: readonly HubTabDef[] = [
 export const CHANGES_HUB_TABS: readonly HubTabDef[] = [
   { view: 'change-sets', label: 'Change sets' },
   { view: 'deployments', label: 'Deployments' },
-  { view: 'history', label: 'Changes', isDefault: true },
+  { view: 'history', label: 'History', isDefault: true },
 ] as const;
 
 export interface CommandPaletteDestination {
@@ -200,7 +199,7 @@ export function resolveHubView(
   return fallbackView;
 }
 
-export function topBarInfoFor(pathname: string): { title: string; detail?: string; hasTimeRange: boolean } {
+export function topBarInfoFor(pathname: string): { title: string; detail?: string } {
   if (pathname.startsWith('/changes/') && pathname.length > '/changes/'.length) {
     const raw = pathname.slice('/changes/'.length);
     let detail = raw;
@@ -209,8 +208,8 @@ export function topBarInfoFor(pathname: string): { title: string; detail?: strin
     } catch {
       // Keep raw segment if malformed.
     }
-    return { title: 'Changes', detail, hasTimeRange: false };
+    return { title: 'Changes', detail };
   }
   const item = PRIMARY_NAV_ITEMS.find((p) => isNavItemActive(p.path, pathname));
-  return item ? { title: item.label, hasTimeRange: item.hasTimeRange } : { title: 'Home', hasTimeRange: true };
+  return item ? { title: item.label } : { title: 'Home' };
 }

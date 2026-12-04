@@ -5,6 +5,8 @@ import { MemoryRouter, useLocation } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('@databricks/appkit-ui/react', () => ({
+  Avatar: ({ children }: { children?: ReactNode }) => <span>{children}</span>,
+  AvatarFallback: ({ children }: { children?: ReactNode }) => <span>{children}</span>,
   Badge: ({ children }: { children?: ReactNode }) => <span>{children}</span>,
   Button: ({
     children,
@@ -27,6 +29,20 @@ vi.mock('@databricks/appkit-ui/react', () => ({
       {children}
     </button>
   ),
+  DropdownMenu: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  DropdownMenuContent: ({ children }: { children?: ReactNode }) => <div role="menu">{children}</div>,
+  DropdownMenuItem: ({ children, onSelect }: { children?: ReactNode; onSelect?: () => void }) => (
+    <button type="button" role="menuitem" onClick={onSelect}>
+      {children}
+    </button>
+  ),
+  DropdownMenuLabel: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  DropdownMenuSeparator: () => <hr />,
+  DropdownMenuTrigger: ({ children }: { children?: ReactNode }) => <>{children}</>,
+}));
+
+vi.mock('next-themes', () => ({
+  useTheme: () => ({ resolvedTheme: 'light', setTheme: vi.fn() }),
 }));
 
 vi.mock('@databricks/appkit-ui/js', () => ({
@@ -45,9 +61,9 @@ import {
   type TourStopId,
 } from '../../../shared/tour-content';
 import { findBannedProseViolations } from '../../../shared/tour-content.test';
+import { AccountMenu } from './AccountMenu';
 import { CAP_RECHECK_SETUP_EVENT } from './GettingStartedCard';
 import { clearTourSeen, GuidedTour, hasSeenTour, markTourSeen, tourStorageKey } from './GuidedTour';
-import { HelpMenu } from './HelpMenu';
 
 const CLIENT_SRC_DIR = path.resolve(__dirname, '..');
 
@@ -94,14 +110,6 @@ function findButtonByText(root: TestDomNode, label: string): TestDomNode {
   const matches = findElements(root, (el) => el.tagName === 'BUTTON' && (el.textContent ?? '').trim() === label.trim());
   if (matches.length === 0) {
     throw new Error(`Could not find <button> with exact text "${label}" in "${root.textContent}"`);
-  }
-  return matches[0];
-}
-
-function findButtonByAriaLabel(root: TestDomNode, ariaLabel: string): TestDomNode {
-  const matches = findElements(root, (el) => el.tagName === 'BUTTON' && el.getAttribute?.('aria-label') === ariaLabel);
-  if (matches.length === 0) {
-    throw new Error(`Could not find <button aria-label="${ariaLabel}">`);
   }
   return matches[0];
 }
@@ -167,8 +175,8 @@ describe('GuidedTour contract tests — every TOUR_STOPS target exists on its pa
     expect(drawerMatches).toHaveLength(0);
   });
 
-  it('keeps 100% of tour, checklist, and help-menu user copy imported from shared/tour-content.ts with zero banned prose in UI components', () => {
-    const uiFiles = ['components/GuidedTour.tsx', 'components/GettingStartedCard.tsx', 'components/HelpMenu.tsx'];
+  it('keeps 100% of tour, checklist, and account-menu user copy imported from shared/tour-content.ts with zero banned prose in UI components', () => {
+    const uiFiles = ['components/GuidedTour.tsx', 'components/GettingStartedCard.tsx', 'components/AccountMenu.tsx'];
     for (const relPath of uiFiles) {
       const source = fs.readFileSync(path.join(CLIENT_SRC_DIR, relPath), 'utf8');
       expect(source, `${relPath} must import shared/tour-content`).toContain('shared/tour-content');
@@ -236,7 +244,7 @@ describe('GuidedTour & HelpMenu behavioural tests (createRoot + act)', () => {
     return mountReact(
       <KitContext.Provider value={ctx}>
         <MemoryRouter initialEntries={[opts.initialEntry ?? '/']}>
-          <HelpMenu />
+          <AccountMenu />
           <PathObserver />
           <GuidedTour onOpenAssistant={opts.onOpenAssistant} />
         </MemoryRouter>
@@ -371,8 +379,7 @@ describe('GuidedTour & HelpMenu behavioural tests (createRoot + act)', () => {
     // Initially dismissed -> no dialog open
     expect(findElements(dom.container, (el) => el.getAttribute?.('role') === 'dialog')).toHaveLength(0);
 
-    // Open Help (?) menu -> click "Replay tour" -> clears storage key & opens Welcome immediately
-    clickElement(findButtonByAriaLabel(dom.container, HELP_MENU_UI_COPY.buttonAriaLabel));
+    // Click "Replay tour" in AccountMenu -> clears storage key & opens Welcome immediately
     const replayItem = findElements(
       dom.container,
       (el) =>
@@ -383,9 +390,8 @@ describe('GuidedTour & HelpMenu behavioural tests (createRoot + act)', () => {
     expect(hasSeenTour('prod_cat', 'alice@example.com', store)).toBe(false);
     expect(dom.container.textContent).toContain(TOUR_UI_COPY.welcomeTitle);
 
-    // Dismiss again, open Glossary from Help (?) menu -> renders GLOSSARY_TERMS
+    // Dismiss again, open Glossary from AccountMenu -> renders GLOSSARY_TERMS
     clickElement(findButtonByText(dom.container, TOUR_UI_COPY.skipWelcomeButton));
-    clickElement(findButtonByAriaLabel(dom.container, HELP_MENU_UI_COPY.buttonAriaLabel));
     const glossaryItem = findElements(
       dom.container,
       (el) =>
@@ -397,8 +403,7 @@ describe('GuidedTour & HelpMenu behavioural tests (createRoot + act)', () => {
     expect(dom.container.textContent).toContain(GLOSSARY_TERMS.gateway.meaning);
     expect(dom.container.textContent).toContain(GLOSSARY_TERMS.change_set.meaning);
 
-    // Open Help (?) menu -> click "Re-check setup" from /models -> dispatches CAP_RECHECK_SETUP_EVENT and navigates to /
-    clickElement(findButtonByAriaLabel(dom.container, HELP_MENU_UI_COPY.buttonAriaLabel));
+    // Click "Re-check setup" from /models -> dispatches CAP_RECHECK_SETUP_EVENT and navigates to /usage
     const recheckItem = findElements(
       dom.container,
       (el) =>
