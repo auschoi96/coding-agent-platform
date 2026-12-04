@@ -198,6 +198,10 @@ export function coerceSqlNumber(value: unknown): number | null {
   return null;
 }
 
+function isUnknownArray(value: unknown): value is unknown[] {
+  return Array.isArray(value);
+}
+
 /**
  * Coerce a single SQL JSON_ARRAY cell in an ARRAY column to a JS array, or `null`.
  * Already-parsed arrays pass through unchanged; JSON-encoded array strings are parsed;
@@ -205,13 +209,13 @@ export function coerceSqlNumber(value: unknown): number | null {
  */
 export function coerceSqlArray(value: unknown): unknown[] | null {
   if (value === null || value === undefined) return null;
-  if (Array.isArray(value)) return value;
+  if (isUnknownArray(value)) return value;
   if (typeof value === 'string') {
     const trimmed = value.trim();
     if (trimmed === '') return null;
     try {
       const parsed: unknown = JSON.parse(trimmed);
-      return Array.isArray(parsed) ? parsed : null;
+      return isUnknownArray(parsed) ? parsed : null;
     } catch {
       return null;
     }
