@@ -214,29 +214,47 @@ function Layout() {
 
         <SidebarInset className="min-w-0 bg-background">
           <header className="sticky top-0 z-20 flex h-14 shrink-0 items-center justify-between gap-3 border-b border-border bg-card/90 px-4 md:px-6 backdrop-blur-md">
-            <div className="flex min-w-0 items-center gap-2.5">
-              <SidebarTrigger className="size-8" />
-              <Separator orientation="vertical" className="h-4" />
-              <nav aria-label="Breadcrumb" className="flex min-w-0 items-center gap-1.5 text-sm">
-                <span className="text-muted-foreground hidden sm:inline">{crumb.group}</span>
-                <span className="text-muted-foreground hidden sm:inline">/</span>
-                <span className={crumb.detail ? 'text-muted-foreground' : 'font-semibold text-foreground truncate'}>
+            <div
+              className="flex flex-1 min-w-0 overflow-hidden items-center gap-2.5"
+              data-testid="header-breadcrumb-group"
+            >
+              <SidebarTrigger className="size-8 shrink-0" />
+              <Separator orientation="vertical" className="h-4 shrink-0" />
+              <nav aria-label="Breadcrumb" className="flex min-w-0 flex-1 items-center gap-1.5 text-sm overflow-hidden">
+                <span className="text-muted-foreground hidden xl:inline shrink-0 whitespace-nowrap">{crumb.group}</span>
+                <span className="text-muted-foreground hidden xl:inline shrink-0">/</span>
+                <span
+                  className={
+                    crumb.detail
+                      ? 'text-muted-foreground shrink-0 whitespace-nowrap'
+                      : 'font-semibold text-foreground truncate whitespace-nowrap'
+                  }
+                >
                   {crumb.page}
                 </span>
                 {crumb.detail && (
                   <>
-                    <span className="text-muted-foreground">/</span>
-                    <span className="font-mono text-xs font-semibold text-foreground truncate">{crumb.detail}</span>
+                    <span className="text-muted-foreground shrink-0">/</span>
+                    <span
+                      className="min-w-0 font-mono text-xs font-semibold text-foreground truncate"
+                      title={crumb.detail}
+                    >
+                      {crumb.detail}
+                    </span>
                   </>
                 )}
               </nav>
             </div>
 
             <div className="flex shrink-0 items-center gap-2">
-              <Badge variant="secondary" className="hidden md:inline-flex font-mono text-[11px]">
+              <Badge
+                variant="secondary"
+                className="hidden xl:inline-flex max-w-44 truncate font-mono text-[11px]"
+                title={kit.catalog}
+              >
                 {kit.catalog}
               </Badge>
-              <Badge variant="outline" className="hidden lg:inline-flex text-[11px]">
+              <Badge variant="outline" className="hidden 2xl:inline-flex shrink-0 whitespace-nowrap text-[11px]">
                 approvals are yours
               </Badge>
               <Tooltip>
