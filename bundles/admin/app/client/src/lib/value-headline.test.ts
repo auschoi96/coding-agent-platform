@@ -506,8 +506,8 @@ describe('value-headline basis invariant (O-4)', () => {
     );
   });
 
-  it('handles rounding-edge cases: keeps sentence within rounding tolerance and switches to delta basis when past tolerance or printed digits contradict', () => {
-    // 1. Same basis (raw diff 0 <= 0.005), endpoints round 1 pt apart (50% -> 60%, +9 pts): keep sentence.
+  it('handles rounding-edge cases: keeps sentence with printed-rate-consistent delta within tolerance and switches to delta basis when past tolerance or printed digits contradict', () => {
+    // 1. Same basis (raw diff 0 <= 0.005), endpoints round to 50% and 60%: derive printed delta (+10 pts) from printed rates.
     const sameBasisRounding = buildValueHeadlineModel({
       gateRows: [
         makeRow({
@@ -522,7 +522,7 @@ describe('value-headline basis invariant (O-4)', () => {
     expect(sameBasisRounding.state).toBe('ready');
     if (sameBasisRounding.state === 'ready') {
       expect(sameBasisRounding.items[0].sentence).toBe(
-        'On bug-fix tasks, agents improved from 50% to 60% (+9 pts), measured on 24 trials across 8 tasks.'
+        'On bug-fix tasks, agents improved from 50% to 60% (+10 pts), measured on 24 trials across 8 tasks.'
       );
     }
 
@@ -720,5 +720,147 @@ describe('E10 value-suites-only filtering, sample size (n), cost, and on_change 
     expect(formatSampleSizeLabel(null, 18)).toBe('n=18 trials');
     expect(formatSampleSizeLabel(10, null)).toBe('n=10 tasks');
     expect(formatSampleSizeLabel(null, null)).toBe('n unavailable');
+  });
+
+  it('WP0.8: 78.7% -> 84.3% (and reversed) prints self-consistent rates and change (+5 pts / -5 pts, never +6 / -6)', () => {
+    const better = buildValueHeadlineModel({
+      gateRows: [
+        makeRow({
+          verdict: 'improvement',
+          card_verdict: 'better',
+          card_better: 'true',
+          baseline_pass_at_1: 0.787,
+          pass_at_1: 0.843,
+          delta: 0.843 - 0.787,
+        }),
+      ],
+      workTypeChipsBySlug: new Map([['bug-fixes', ['bug-fix']]]),
+      linkedChangeByRunId: new Map(),
+    });
+    expect(better.state).toBe('ready');
+    if (better.state === 'ready') {
+      expect(better.items[0].sentence).toBe(
+        'On bug-fix tasks, agents improved from 79% to 84% (+5 pts), measured on 24 trials across 8 tasks.'
+      );
+    }
+
+    const safe = buildValueHeadlineModel({
+      gateRows: [
+        makeRow({
+          verdict: 'no_detectable_change',
+          card_verdict: 'safe',
+          card_better: 'false',
+          baseline_pass_at_1: 0.787,
+          pass_at_1: 0.843,
+          delta: 0.843 - 0.787,
+        }),
+      ],
+      workTypeChipsBySlug: new Map([['bug-fixes', ['bug-fix']]]),
+      linkedChangeByRunId: new Map(),
+    });
+    expect(safe.state).toBe('ready');
+    if (safe.state === 'ready') {
+      expect(safe.items[0].sentence).toBe(
+        "On bug-fix tasks, the pass rate was 84% against 79% before (+5 pts), measured on 24 trials across 8 tasks. That's within the margin, so it isn't a proven gain yet. Verdict: Safe (no worse)."
+      );
+    }
+
+    const worse = buildValueHeadlineModel({
+      gateRows: [
+        makeRow({
+          verdict: 'regression',
+          card_verdict: 'worse',
+          card_better: 'false',
+          baseline_pass_at_1: 0.843,
+          pass_at_1: 0.787,
+          delta: 0.787 - 0.843,
+        }),
+      ],
+      workTypeChipsBySlug: new Map([['bug-fixes', ['bug-fix']]]),
+      linkedChangeByRunId: new Map(),
+    });
+    expect(worse.state).toBe('ready');
+    if (worse.state === 'ready') {
+      expect(worse.items[0].sentence).toBe(
+        'On bug-fix tasks, the pass rate dropped from 84% to 79% (-5 pts), measured on 24 trials across 8 tasks.'
+      );
+    }
+  });
+
+  it('WP0.8 property: across a dense grid of rate pairs and verdicts, printed rates and printed pts change always agree exactly', () => {
+    // Include .xx0, .xx2, .xx4, .xx5, .xx6, .xx7 rounding boundaries across [0, 1],
+    // including same-rounded-integer pairs (e.g. 0.712 -> 0.714) and IEEE-754 half-boundaries (0.145, 0.285, 0.355).
+    const grid: number[] = [];
+    for (let pctWhole = 0; pctWhole <= 90; pctWhole += 15) {
+      for (const frac of [0, 0.002, 0.004, 0.005, 0.006, 0.007]) {
+        const rate = Number((pctWhole / 100 + frac).toFixed(4));
+        if (rate <= 1) grid.push(rate);
+      }
+    }
+    grid.push(0.145, 0.285, 0.355, 0.504, 0.596, 0.712, 0.714, 0.787, 0.843, 0.996, 1.0);
+
+    const configs = [
+      { kind: 'better', verdict: 'improvement', card_verdict: 'better', card_better: 'true' },
+      { kind: 'safe', verdict: 'no_detectable_change', card_verdict: 'safe', card_better: 'false' },
+      { kind: 'worse', verdict: 'regression', card_verdict: 'worse', card_better: 'false' },
+    ] as const;
+
+    let checkedRatePairSentences = 0;
+    let checkedFallbackSentences = 0;
+
+    for (const base of grid) {
+      for (const pass of grid) {
+        if (pass === base) continue;
+        const delta = Number((pass - base).toFixed(6));
+        for (const cfg of configs) {
+          if (cfg.kind === 'worse' && delta >= 0) continue;
+          if (cfg.kind !== 'worse' && delta <= 0) continue;
+          const model = buildValueHeadlineModel({
+            gateRows: [
+              makeRow({
+                verdict: cfg.verdict,
+                card_verdict: cfg.card_verdict,
+                card_better: cfg.card_better,
+                baseline_pass_at_1: base,
+                pass_at_1: pass,
+                delta,
+              }),
+            ],
+            workTypeChipsBySlug: new Map([['bug-fixes', ['bug-fix']]]),
+            linkedChangeByRunId: new Map(),
+          });
+          expect(model.state).toBe('ready');
+          if (model.state !== 'ready') continue;
+          const s = model.items[0].sentence;
+
+          const fromTo = s.match(/(?:improved|dropped) from (\d+)% to (\d+)% \(([+-]?\d+) pts\)/);
+          const against = s.match(/was (\d+)% against (\d+)% before \(([+-]?\d+) pts\)/);
+          if (fromTo) {
+            const b = Number(fromTo[1]);
+            const p = Number(fromTo[2]);
+            const d = Number(fromTo[3]);
+            expect(p - b, `fromTo mismatch for ${base} -> ${pass}: ${s}`).toBe(d);
+            expect(d, `zero printed delta for ${base} -> ${pass}: ${s}`).not.toBe(0);
+            expect(Math.sign(d), `sign mismatch for ${base} -> ${pass}: ${s}`).toBe(Math.sign(delta));
+            checkedRatePairSentences += 1;
+          } else if (against) {
+            const p = Number(against[1]);
+            const b = Number(against[2]);
+            const d = Number(against[3]);
+            expect(p - b, `against mismatch for ${base} -> ${pass}: ${s}`).toBe(d);
+            expect(d, `zero printed delta for ${base} -> ${pass}: ${s}`).not.toBe(0);
+            expect(Math.sign(d), `sign mismatch for ${base} -> ${pass}: ${s}`).toBe(Math.sign(delta));
+            checkedRatePairSentences += 1;
+          } else {
+            // Same rounded integer rate despite non-zero raw delta: must never print a contradictory (0 pts) rate pair.
+            expect(s).not.toContain('(0 pts)');
+            checkedFallbackSentences += 1;
+          }
+        }
+      }
+    }
+
+    expect(checkedRatePairSentences).toBeGreaterThan(1000);
+    expect(checkedFallbackSentences).toBeGreaterThan(0);
   });
 });
