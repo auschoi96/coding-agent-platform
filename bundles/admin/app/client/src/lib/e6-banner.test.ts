@@ -95,16 +95,18 @@ describe('E6 power & pre-registration banner helper (20:21Z §2 + 20:28Z)', () =
   });
 
   it('triggers all 5 Spec §4 warnings cleanly and refuses Safe claim when margin_rationale is empty (B1)', () => {
-    // 1a. Missing margin disables Better/Safe claims
-    const noMargin = buildE6BannerState({
-      profile: makeProfile({ margin: null, margin_rationale: null }),
-      taskCount: 20,
-      attempts: 5,
-      claim: 'better',
-    });
-    expect(noMargin.disableClaim).toBe(true);
-    expect(noMargin.disableSafeClaim).toBe(true);
-    expect(noMargin.warnings.map((w) => w.id)).toContain('missing_margin');
+    // 1a. Missing or out-of-range margin (null, 0, 1) disables Better/Safe claims
+    for (const badMargin of [null, 0, 1]) {
+      const state = buildE6BannerState({
+        profile: makeProfile({ margin: badMargin, margin_rationale: '10pt' }),
+        taskCount: 20,
+        attempts: 5,
+        claim: 'better',
+      });
+      expect(state.disableClaim).toBe(true);
+      expect(state.disableSafeClaim).toBe(true);
+      expect(state.warnings.map((w) => w.id)).toContain('missing_margin');
+    }
 
     // 1b. B1: Empty margin_rationale disables Safe claim (even when Better is currently selected)
     const noRationaleBetter = buildE6BannerState({

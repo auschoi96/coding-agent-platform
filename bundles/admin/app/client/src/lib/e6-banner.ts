@@ -4,6 +4,7 @@
 
 import type { EvalPreRegisteredClaim } from '../../../shared/action-types';
 import type { BenchmarkSuiteProfileSummary } from '../../../shared/benchmark-types';
+import { evaluateSuiteClaimEligibility } from '../../../shared/claim-eligibility';
 
 export interface E6BannerWarning {
   id:
@@ -49,10 +50,8 @@ export function buildE6BannerState(opts: {
 }): E6BannerState {
   const { profile, taskCount, attempts, claim } = opts;
   const claimLabel: 'Better' | 'Safe' = claim === 'safe' ? 'Safe' : 'Better';
-  const hasValidMargin =
-    profile.margin !== null && Number.isFinite(profile.margin) && profile.margin > 0 && profile.margin < 1;
+  const { hasValidMargin, marginRationale, disableClaim, disableSafeClaim } = evaluateSuiteClaimEligibility(profile);
   const marginPoints = hasValidMargin && profile.margin !== null ? Math.round(profile.margin * 100) : null;
-  const marginRationale = profile.margin_rationale?.trim() ? profile.margin_rationale.trim() : null;
   const targetGainPoints =
     profile.target_gain !== null && Number.isFinite(profile.target_gain) ? Math.round(profile.target_gain * 100) : null;
   const plannedPower =
@@ -67,27 +66,20 @@ export function buildE6BannerState(opts: {
   const totalAttempts = taskCount !== null && taskCount > 0 ? taskCount * attempts : null;
 
   const warnings: E6BannerWarning[] = [];
-  let disableClaim = false;
-  let disableSafeClaim = false;
 
   // 1. Missing margin disables Better/Safe claims; empty margin_rationale disables Safe claim (B1, Spec §4).
-  if (!hasValidMargin) {
-    disableClaim = true;
-    disableSafeClaim = true;
+  if (disableClaim) {
     warnings.push({
       id: 'missing_margin',
       severity: 'error',
       message: 'Missing margin in suite profile — Better/Safe claims are disabled (gate reads No breakage at best).',
     });
-  } else if (!marginRationale) {
-    disableSafeClaim = true;
-    if (claim === 'safe') {
-      warnings.push({
-        id: 'missing_margin_rationale',
-        severity: 'error',
-        message: 'Safe claim is disabled — add a non-empty margin_rationale in the suite profile to claim Safe.',
-      });
-    }
+  } else if (disableSafeClaim && claim === 'safe') {
+    warnings.push({
+      id: 'missing_margin_rationale',
+      severity: 'error',
+      message: 'Safe claim is disabled — add a non-empty margin_rationale in the suite profile to claim Safe.',
+    });
   }
 
   // 2. n * k < ceil(ln(0.025) / ln(1 - margin))

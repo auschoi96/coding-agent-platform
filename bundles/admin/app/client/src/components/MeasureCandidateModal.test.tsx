@@ -1450,8 +1450,12 @@ describe('E5 end-to-end: MeasureCandidateModal <-> real registerActionRoutes (/a
       (el) => el.tagName === 'OPTION' && reactPropsOf(el)?.value === 'safe'
     )[0];
     expect(reactPropsOf(safeOptNoRat)?.disabled).toBe(true);
+    const proposeGroupNoRat = findButton(dom.container, 'Propose measurement group (1 suite)');
+    expect(proposeGroupNoRat).toBeDefined();
+    expect(reactPropsOf(proposeGroupNoRat)?.disabled).toBe(false);
 
-    // 3. Selecting a suite missing margin in the group picker disables Better/Safe claim selector & shows error warning
+    // 3. Selecting a suite missing margin in the group picker disables Better/Safe claim selector,
+    //    disables "Propose measurement group" (agreeing with the server), and keeps the E6 banner reason visible.
     await act(async () => {
       changeInputValue(valueSelect, 'suites/no-margin.yaml');
       await flushMicrotasks();
@@ -1466,6 +1470,9 @@ describe('E5 end-to-end: MeasureCandidateModal <-> real registerActionRoutes (/a
       (el) => el.getAttribute?.('aria-label') === 'Pre-registered claim'
     )[0];
     expect(reactPropsOf(claimSelect)?.disabled).toBe(true);
+    const proposeGroupNoMargin = findButton(dom.container, 'Propose measurement group (1 suite)');
+    expect(proposeGroupNoMargin).toBeDefined();
+    expect(reactPropsOf(proposeGroupNoMargin)?.disabled).toBe(true);
 
     // Q5: Advanced options accordion is collapsed by default, while E6 banner + spend-cap arithmetic stay OUTSIDE it
     const advancedDetails = findElements(
@@ -1497,6 +1504,15 @@ describe('E5 end-to-end: MeasureCandidateModal <-> real registerActionRoutes (/a
     expect(
       findElements(advancedDetails, (el) => el.getAttribute?.('data-testid') === 'measurement-group-picker')
     ).toHaveLength(1);
+
+    // 4. Clearing the group selection returns to single-suite 2-arm launch, which remains enabled.
+    await act(async () => {
+      changeInputValue(valueSelect, '');
+      await flushMicrotasks();
+    });
+    const proposeSingle = findButton(dom.container, 'Propose 2-arm evaluation');
+    expect(proposeSingle).toBeDefined();
+    expect(reactPropsOf(proposeSingle)?.disabled).toBe(false);
 
     mounted.unmount();
   });
