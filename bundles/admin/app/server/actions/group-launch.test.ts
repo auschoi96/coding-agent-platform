@@ -2,14 +2,18 @@ import type { Application, Request, Response } from 'express';
 import { describe, expect, it, vi } from 'vitest';
 import { buildE6BannerState, computeMinAttemptsForSafe } from '../../client/src/lib/e6-banner';
 import { buildMeasureProposeRequest } from '../../client/src/lib/measure-candidate';
-import type { ConfirmActionResponse, PrepareActionResponse } from '../../shared/action-types';
+import type { ConfirmActionResponse, EvalPreRegisteredClaim, PrepareActionResponse } from '../../shared/action-types';
 import { combineGroupVerdicts, type MeasurementGroupChildRow } from '../../shared/measurement-group';
 import type { ApiCall, SqlRunner } from '../install-record';
+import { parseSuiteProfileYamlStrict } from '../tasks-staging';
 import {
   ActionRefused,
+  CLAIM_MISSING_MARGIN_NEXT_ACTION,
   SAFE_CLAIM_MISSING_RATIONALE_NEXT_ACTION,
+  assertPreRegisteredClaimProfile,
   buildGroupChildJobParameters,
   createActionBroker,
+  hasValidSuiteMargin,
   resolveOwnWorkSuiteTaskCountObo,
 } from './broker';
 import { ActionConfirmStore } from './confirm';
@@ -1079,10 +1083,30 @@ describe('B1 server-side Safe claim margin_rationale guard (prepare AND confirm)
 
   it('refuses Safe single-suite launches at both prepare and confirm when profile or rationale is missing, blank, or whitespace-only, and passes with a valid rationale', async () => {
     const singleInvalidCases = [
-      { label: 'missing profile file', yaml: null },
-      { label: 'missing margin_rationale', yaml: 'margin: 0.10\n' },
-      { label: 'blank margin_rationale', yaml: 'margin: 0.10\nmargin_rationale: ""\n' },
-      { label: 'whitespace-only margin_rationale', yaml: 'margin: 0.10\nmargin_rationale: "   "\n' },
+      {
+        label: 'missing profile file',
+        yaml: null,
+        expectedSubstr: 'no valid margin',
+        expectedNextAction: CLAIM_MISSING_MARGIN_NEXT_ACTION,
+      },
+      {
+        label: 'missing margin_rationale',
+        yaml: 'margin: 0.10\n',
+        expectedSubstr: 'margin_rationale',
+        expectedNextAction: SAFE_CLAIM_MISSING_RATIONALE_NEXT_ACTION,
+      },
+      {
+        label: 'blank margin_rationale',
+        yaml: 'margin: 0.10\nmargin_rationale: ""\n',
+        expectedSubstr: 'margin_rationale',
+        expectedNextAction: SAFE_CLAIM_MISSING_RATIONALE_NEXT_ACTION,
+      },
+      {
+        label: 'whitespace-only margin_rationale',
+        yaml: 'margin: 0.10\nmargin_rationale: "   "\n',
+        expectedSubstr: 'margin_rationale',
+        expectedNextAction: SAFE_CLAIM_MISSING_RATIONALE_NEXT_ACTION,
+      },
     ];
 
     for (const c of singleInvalidCases) {
@@ -1110,8 +1134,8 @@ describe('B1 server-side Safe claim margin_rationale guard (prepare AND confirm)
       expect(prepErr).toBeInstanceOf(ActionRefused);
       expect(prepErr?.status).toBe(400);
       expect(prepErr?.message).toContain('Safe claim refused');
-      expect(prepErr?.message).toContain('margin_rationale');
-      expect(prepErr?.nextAction).toBe(SAFE_CLAIM_MISSING_RATIONALE_NEXT_ACTION);
+      expect(prepErr?.message).toContain(c.expectedSubstr);
+      expect(prepErr?.nextAction).toBe(c.expectedNextAction);
 
       // 2. Refused at confirm even if a signed token reaches confirm directly.
       const directToken = h.confirmStore.sign({
@@ -1141,8 +1165,8 @@ describe('B1 server-side Safe claim margin_rationale guard (prepare AND confirm)
       expect(confErr).toBeInstanceOf(ActionRefused);
       expect(confErr?.status).toBe(400);
       expect(confErr?.message).toContain('Safe claim refused');
-      expect(confErr?.message).toContain('margin_rationale');
-      expect(confErr?.nextAction).toBe(SAFE_CLAIM_MISSING_RATIONALE_NEXT_ACTION);
+      expect(confErr?.message).toContain(c.expectedSubstr);
+      expect(confErr?.nextAction).toBe(c.expectedNextAction);
       expect(h.auditInserts).toHaveLength(0);
       expect(h.runNowCalls).toHaveLength(0);
     }
@@ -1237,5 +1261,246 @@ describe('B1 server-side Safe claim margin_rationale guard (prepare AND confirm)
     const conf = await h.broker.confirmLaunchEval(h.oboRunSql, { confirm_token: prep.confirm_token });
     expect(conf.child_runs).toHaveLength(1);
     expect(h.runNowCalls).toHaveLength(1);
+  });
+
+  const INVALID_MARGIN_CASES: ReadonlyArray<{ label: string; profileYaml: string }> = [
+    { label: 'missing margin key', profileYaml: 'suite_role: value\nmargin_rationale: "10pt"\n' },
+    { label: 'null margin', profileYaml: 'suite_role: value\nmargin: null\nmargin_rationale: "10pt"\n' },
+    { label: 'margin = 0', profileYaml: 'suite_role: value\nmargin: 0\nmargin_rationale: "10pt"\n' },
+    { label: 'negative margin', profileYaml: 'suite_role: value\nmargin: -0.05\nmargin_rationale: "10pt"\n' },
+    { label: 'margin = 1', profileYaml: 'suite_role: value\nmargin: 1\nmargin_rationale: "10pt"\n' },
+    { label: 'margin > 1', profileYaml: 'suite_role: value\nmargin: 1.25\nmargin_rationale: "10pt"\n' },
+    { label: 'non-numeric margin', profileYaml: 'suite_role: value\nmargin: "abc"\nmargin_rationale: "10pt"\n' },
+  ];
+
+  it.each(INVALID_MARGIN_CASES)(
+    'refuses BOTH Better and Safe group claims at prepare and confirm (TOCTOU + direct token) when margin is $label',
+    async ({ profileYaml }) => {
+      for (const claim of ['better', 'safe'] as const) {
+        // 1. Prepare refusal (even when guard suite has a valid margin).
+        const hPrep = makeGroupHarness({
+          maxLaunchUsd: '50',
+          dailyUsdCap: '200',
+          profiles: {
+            'suites/calibrated.profile.yaml': profileYaml,
+            'suites/smoke.profile.yaml': 'suite_role: guard\nmargin: 0.10\n',
+          },
+        });
+        let prepErr: ActionRefused | null = null;
+        try {
+          await hPrep.broker.prepareLaunchEval(hPrep.oboRunSql, {
+            action_name: 'launch_eval_run',
+            params: {
+              job_key: 'cap_harbor_regression',
+              suite: 'suites/calibrated.yaml',
+              suites: [
+                { suite: 'suites/calibrated.yaml', role: 'value' },
+                { suite: 'suites/smoke.yaml', role: 'guard' },
+              ],
+              pre_registered_claim: claim,
+              arms: [],
+              attempts: 1,
+              n_concurrent: 2,
+            },
+          });
+        } catch (e) {
+          prepErr = e as ActionRefused;
+        }
+        expect(prepErr).toBeInstanceOf(ActionRefused);
+        expect(prepErr?.status).toBe(400);
+        expect(prepErr?.message).toContain(claim === 'safe' ? 'Safe claim refused' : 'Better claim refused');
+        expect(prepErr?.message).toContain('no valid margin');
+        expect(prepErr?.nextAction).toBe(CLAIM_MISSING_MARGIN_NEXT_ACTION);
+        expect(hPrep.auditInserts).toHaveLength(0);
+        expect(hPrep.runNowCalls).toHaveLength(0);
+
+        // 2. Confirm refusal after TOCTOU profile edit between prepare and confirm.
+        const toctouProfiles: Record<string, string> = {
+          'suites/calibrated.profile.yaml': 'suite_role: value\nmargin: 0.10\nmargin_rationale: "10pt tolerance"\n',
+          'suites/smoke.profile.yaml': 'suite_role: guard\nmargin: 0.10\n',
+        };
+        const hConf = makeGroupHarness({ maxLaunchUsd: '50', dailyUsdCap: '200', profiles: toctouProfiles });
+        const prepared = await hConf.broker.prepareLaunchEval(hConf.oboRunSql, {
+          action_name: 'launch_eval_run',
+          params: {
+            job_key: 'cap_harbor_regression',
+            suite: 'suites/calibrated.yaml',
+            suites: [
+              { suite: 'suites/calibrated.yaml', role: 'value' },
+              { suite: 'suites/smoke.yaml', role: 'guard' },
+            ],
+            pre_registered_claim: claim,
+            arms: [],
+            attempts: 1,
+            n_concurrent: 2,
+          },
+        });
+        toctouProfiles['suites/calibrated.profile.yaml'] = profileYaml;
+        let confErr: ActionRefused | null = null;
+        try {
+          await hConf.broker.confirmLaunchEval(hConf.oboRunSql, { confirm_token: prepared.confirm_token });
+        } catch (e) {
+          confErr = e as ActionRefused;
+        }
+        expect(confErr).toBeInstanceOf(ActionRefused);
+        expect(confErr?.status).toBe(400);
+        expect(confErr?.message).toContain('no valid margin');
+        expect(confErr?.nextAction).toBe(CLAIM_MISSING_MARGIN_NEXT_ACTION);
+        expect(hConf.auditInserts).toHaveLength(0);
+        expect(hConf.runNowCalls).toHaveLength(0);
+
+        // 3. Direct-token confirm refusal for single-suite launch with no valid margin.
+        const hSingle = makeGroupHarness({
+          maxLaunchUsd: '50',
+          dailyUsdCap: '200',
+          profiles: { 'suites/calibrated.profile.yaml': profileYaml },
+        });
+        const directToken = hSingle.confirmStore.sign({
+          clicked_by: 'approver@example.com',
+          action_name: 'launch_eval_run',
+          job_key: 'cap_harbor_regression',
+          target_resource: 'cap_harbor_regression:101',
+          job_id: '101',
+          params_sha256: 'd'.repeat(64),
+          params_summary: `job=cap_harbor_regression suite=suites/calibrated.yaml claim=${claim}`,
+          estimated_cost_usd: 1.5,
+          validated_params: {
+            job_key: 'cap_harbor_regression',
+            suite: 'suites/calibrated.yaml',
+            pre_registered_claim: claim,
+            arms: [],
+            attempts: 1,
+            n_concurrent: 2,
+          },
+        });
+        let directErr: ActionRefused | null = null;
+        try {
+          await hSingle.broker.confirmLaunchEval(hSingle.oboRunSql, { confirm_token: directToken.confirmToken });
+        } catch (e) {
+          directErr = e as ActionRefused;
+        }
+        expect(directErr).toBeInstanceOf(ActionRefused);
+        expect(directErr?.status).toBe(400);
+        expect(directErr?.message).toContain('no valid margin');
+        expect(hSingle.auditInserts).toHaveLength(0);
+        expect(hSingle.runNowCalls).toHaveLength(0);
+      }
+    }
+  );
+
+  it('client e6-banner.ts and server broker.ts claim-eligibility parity across identical profiles and both claims', async () => {
+    expect(hasValidSuiteMargin(0.1)).toBe(true);
+    expect(hasValidSuiteMargin(0)).toBe(false);
+    expect(hasValidSuiteMargin(1)).toBe(false);
+    expect(hasValidSuiteMargin(-0.01)).toBe(false);
+    expect(hasValidSuiteMargin(Number.NaN)).toBe(false);
+    expect(hasValidSuiteMargin(Number.POSITIVE_INFINITY)).toBe(false);
+    expect(hasValidSuiteMargin(null)).toBe(false);
+
+    const PARITY_PROFILES: ReadonlyArray<{ label: string; yaml: string }> = [
+      {
+        label: 'valid margin + rationale',
+        yaml: 'suite_role: value\nmargin: 0.10\nmargin_rationale: "10pt tolerance"\n',
+      },
+      {
+        label: 'valid 0.05 margin + rationale',
+        yaml: 'suite_role: value\nmargin: 0.05\nmargin_rationale: "5pt strict tolerance"\n',
+      },
+      { label: 'valid margin + missing rationale', yaml: 'suite_role: value\nmargin: 0.10\n' },
+      { label: 'valid margin + blank rationale', yaml: 'suite_role: value\nmargin: 0.10\nmargin_rationale: ""\n' },
+      {
+        label: 'valid margin + whitespace rationale',
+        yaml: 'suite_role: value\nmargin: 0.10\nmargin_rationale: "   "\n',
+      },
+      { label: 'missing margin + valid rationale', yaml: 'suite_role: value\nmargin_rationale: "10pt tolerance"\n' },
+      { label: 'missing margin + missing rationale', yaml: 'suite_role: value\n' },
+      { label: 'margin 0 + valid rationale', yaml: 'suite_role: value\nmargin: 0\nmargin_rationale: "10pt"\n' },
+      { label: 'margin -0.1 + valid rationale', yaml: 'suite_role: value\nmargin: -0.1\nmargin_rationale: "10pt"\n' },
+      { label: 'margin 1 + valid rationale', yaml: 'suite_role: value\nmargin: 1\nmargin_rationale: "10pt"\n' },
+      { label: 'margin 1.5 + valid rationale', yaml: 'suite_role: value\nmargin: 1.5\nmargin_rationale: "10pt"\n' },
+    ];
+
+    const claims: ReadonlyArray<EvalPreRegisteredClaim> = ['better', 'safe'];
+    for (const entry of PARITY_PROFILES) {
+      const parsedProfile = parseSuiteProfileYamlStrict(entry.yaml);
+      for (const claim of claims) {
+        // Client rule (`e6-banner.ts`):
+        const banner = buildE6BannerState({
+          profile: parsedProfile,
+          taskCount: 20,
+          attempts: 5,
+          claim,
+        });
+        const clientAllows = claim === 'safe' ? !banner.disableClaim && !banner.disableSafeClaim : !banner.disableClaim;
+
+        // Server pure rule (`assertPreRegisteredClaimProfile`):
+        let helperAllows = true;
+        try {
+          assertPreRegisteredClaimProfile('suites/calibrated.yaml', claim, parsedProfile);
+        } catch (e) {
+          expect(e).toBeInstanceOf(ActionRefused);
+          helperAllows = false;
+        }
+        expect(helperAllows, `${entry.label} [${claim}] helper parity`).toBe(clientAllows);
+
+        // Server end-to-end prepare + direct-token confirm:
+        const h = makeGroupHarness({
+          maxLaunchUsd: '50',
+          dailyUsdCap: '200',
+          profiles: { 'suites/calibrated.profile.yaml': entry.yaml },
+        });
+        let prepareAllows = true;
+        try {
+          await h.broker.prepareLaunchEval(h.oboRunSql, {
+            action_name: 'launch_eval_run',
+            params: {
+              job_key: 'cap_harbor_regression',
+              suite: 'suites/calibrated.yaml',
+              suites: [{ suite: 'suites/calibrated.yaml', role: 'value' }],
+              pre_registered_claim: claim,
+              arms: [],
+              attempts: 1,
+              n_concurrent: 2,
+            },
+          });
+        } catch (e) {
+          expect(e).toBeInstanceOf(ActionRefused);
+          prepareAllows = false;
+        }
+        expect(prepareAllows, `${entry.label} [${claim}] prepare parity`).toBe(clientAllows);
+
+        const directToken = h.confirmStore.sign({
+          clicked_by: 'approver@example.com',
+          action_name: 'launch_eval_run',
+          job_key: 'cap_harbor_regression',
+          target_resource: 'cap_harbor_regression:101',
+          job_id: '101',
+          params_sha256: 'e'.repeat(64),
+          params_summary: `job=cap_harbor_regression suites=value:suites/calibrated.yaml claim=${claim}`,
+          estimated_cost_usd: 1.5,
+          validated_params: {
+            job_key: 'cap_harbor_regression',
+            suite: 'suites/calibrated.yaml',
+            suites: [{ suite: 'suites/calibrated.yaml', role: 'value' }],
+            pre_registered_claim: claim,
+            arms: [],
+            attempts: 1,
+            n_concurrent: 2,
+          },
+        });
+        let confirmAllows = true;
+        try {
+          await h.broker.confirmLaunchEval(h.oboRunSql, { confirm_token: directToken.confirmToken });
+        } catch (e) {
+          expect(e).toBeInstanceOf(ActionRefused);
+          confirmAllows = false;
+        }
+        expect(confirmAllows, `${entry.label} [${claim}] confirm parity`).toBe(clientAllows);
+        if (!clientAllows) {
+          expect(h.auditInserts).toHaveLength(0);
+          expect(h.runNowCalls).toHaveLength(0);
+        }
+      }
+    }
   });
 });

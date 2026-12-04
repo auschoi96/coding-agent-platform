@@ -1738,22 +1738,52 @@ async function readSuiteProfileForBrokerObo(opts: {
   }
 }
 
+export const CLAIM_MISSING_MARGIN_NEXT_ACTION =
+  'Add a valid margin between 0 and 1 (for example margin: 0.10) to the suite .profile.yaml via a change set before claiming Better or Safe.';
+
 export const SAFE_CLAIM_MISSING_RATIONALE_NEXT_ACTION =
   'Add a non-empty margin_rationale to the suite .profile.yaml via a change set, or choose the "better" claim.';
 
-function assertSafeClaimMarginRationale(suite: string, profile: BenchmarkSuiteProfileSummary | null): void {
-  const rationale = profile?.margin_rationale?.trim() ?? '';
-  if (!rationale) {
+/**
+ * Exact server-side mirror of `e6-banner.ts` `hasValidMargin` (`margin > 0 && margin < 1`).
+ */
+export function hasValidSuiteMargin(margin: number | null | undefined): boolean {
+  return margin !== null && margin !== undefined && Number.isFinite(margin) && margin > 0 && margin < 1;
+}
+
+/**
+ * Exact server-side mirror of `e6-banner.ts` Spec §4 claim guard:
+ * - Missing or invalid `margin` (not finite or outside `(0, 1)`) refuses BOTH `better` and `safe`.
+ * - Empty/whitespace/missing `margin_rationale` refuses `safe` (while `better` remains allowed).
+ */
+export function assertPreRegisteredClaimProfile(
+  suite: string,
+  claim: EvalPreRegisteredClaim,
+  profile: BenchmarkSuiteProfileSummary | null
+): void {
+  const claimLabel = claim === 'safe' ? 'Safe' : 'Better';
+  if (!hasValidSuiteMargin(profile?.margin)) {
     throw new ActionRefused(
-      `Safe claim refused for ${suite}: the suite profile has no non-empty margin_rationale. Add a plain-English reason for the acceptable drop margin in the suite profile before claiming Safe.`,
+      `${claimLabel} claim refused for ${suite}: the suite profile has no valid margin (must be between 0 and 1). Better and Safe claims are disabled without a valid margin (gate reads No breakage at best).`,
       400,
-      SAFE_CLAIM_MISSING_RATIONALE_NEXT_ACTION
+      CLAIM_MISSING_MARGIN_NEXT_ACTION
     );
+  }
+  if (claim === 'safe') {
+    const rationale = profile?.margin_rationale?.trim() ?? '';
+    if (!rationale) {
+      throw new ActionRefused(
+        `Safe claim refused for ${suite}: the suite profile has no non-empty margin_rationale. Add a plain-English reason for the acceptable drop margin in the suite profile before claiming Safe.`,
+        400,
+        SAFE_CLAIM_MISSING_RATIONALE_NEXT_ACTION
+      );
+    }
   }
 }
 
-async function verifySingleSuiteSafeRationaleObo(opts: {
+async function verifySingleSuiteClaimProfileObo(opts: {
   suite: string;
+  claim: EvalPreRegisteredClaim;
   env: KitEnv;
   oboRunSql: SqlRunner;
   spApiCall: ApiCall;
@@ -1769,7 +1799,7 @@ async function verifySingleSuiteSafeRationaleObo(opts: {
     readSuiteBytes: opts.readSuiteBytes,
     inputsRootCache: { loaded: false, value: null },
   });
-  assertSafeClaimMarginRationale(opts.suite, profile);
+  assertPreRegisteredClaimProfile(opts.suite, opts.claim, profile);
 }
 
 async function verifyGroupSuiteProfilesObo(opts: {
@@ -1783,8 +1813,8 @@ async function verifyGroupSuiteProfilesObo(opts: {
 }): Promise<SignedChildProfileMeta[]> {
   const inputsRootCache = { loaded: false, value: null as string | null };
   const metadata: SignedChildProfileMeta[] = [];
-  const safeTargetSuite =
-    opts.claim === 'safe' ? (opts.suites.find((s) => s.role === 'value') ?? opts.suites[0])?.suite : undefined;
+  const effectiveClaim: EvalPreRegisteredClaim = opts.claim ?? 'better';
+  const claimTargetSuite = (opts.suites.find((s) => s.role === 'value') ?? opts.suites[0])?.suite;
 
   for (const spec of opts.suites) {
     const profile = await readSuiteProfileForBrokerObo({
@@ -1821,8 +1851,8 @@ async function verifyGroupSuiteProfilesObo(opts: {
       );
     }
 
-    if (safeTargetSuite && spec.suite === safeTargetSuite) {
-      assertSafeClaimMarginRationale(spec.suite, profile);
+    if (claimTargetSuite && spec.suite === claimTargetSuite) {
+      assertPreRegisteredClaimProfile(spec.suite, effectiveClaim, profile);
     }
 
     const plannedPower = profile?.power ?? undefined;
@@ -2217,9 +2247,10 @@ export function createActionBroker(deps: ActionBrokerDeps) {
       unshippedSuite = groupCost.unshippedSuite;
       childBreakdowns = groupCost.childBreakdowns;
     } else {
-      if (params.pre_registered_claim === 'safe') {
-        await verifySingleSuiteSafeRationaleObo({
+      if (params.pre_registered_claim !== undefined) {
+        await verifySingleSuiteClaimProfileObo({
           suite: params.suite,
+          claim: params.pre_registered_claim,
           env,
           oboRunSql,
           spApiCall,
@@ -2352,29 +2383,29 @@ export function createActionBroker(deps: ActionBrokerDeps) {
         payload.validated_params.suites && payload.validated_params.suites.length > 0
           ? payload.validated_params.suites
           : null;
-      // B1 server-side guard at confirm (re-reads live profile to block TOCTOU and direct-token bypasses
-      // before any spend check, 'started' audit insert, or jobs/run-now call).
-      if (payload.validated_params.pre_registered_claim === 'safe') {
-        if (groupSuites) {
-          await verifyGroupSuiteProfilesObo({
-            suites: groupSuites,
-            claim: 'safe',
-            env,
-            oboRunSql,
-            spApiCall,
-            repoRoot: effectiveRepoRoot,
-            readSuiteBytes: deps.readSuiteBytes,
-          });
-        } else {
-          await verifySingleSuiteSafeRationaleObo({
-            suite: payload.validated_params.suite,
-            env,
-            oboRunSql,
-            spApiCall,
-            repoRoot: effectiveRepoRoot,
-            readSuiteBytes: deps.readSuiteBytes,
-          });
-        }
+      // B1 server-side claim guard at confirm (mirrors e6-banner.ts Spec §4: valid margin for Better/Safe
+      // and non-empty margin_rationale for Safe; re-reads live profile to block TOCTOU and direct-token
+      // bypasses before any spend check, 'started' audit insert, or jobs/run-now call).
+      if (groupSuites) {
+        await verifyGroupSuiteProfilesObo({
+          suites: groupSuites,
+          claim: payload.validated_params.pre_registered_claim ?? 'better',
+          env,
+          oboRunSql,
+          spApiCall,
+          repoRoot: effectiveRepoRoot,
+          readSuiteBytes: deps.readSuiteBytes,
+        });
+      } else if (payload.validated_params.pre_registered_claim !== undefined) {
+        await verifySingleSuiteClaimProfileObo({
+          suite: payload.validated_params.suite,
+          claim: payload.validated_params.pre_registered_claim,
+          env,
+          oboRunSql,
+          spApiCall,
+          repoRoot: effectiveRepoRoot,
+          readSuiteBytes: deps.readSuiteBytes,
+        });
       }
       const table = tableName(env.catalog);
       const dailySpentUsd = await queryDailySpendUsdObo(oboRunSql, table, guardrails.maxLaunchUsd);
