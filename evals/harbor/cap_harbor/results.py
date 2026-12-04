@@ -295,18 +295,59 @@ def model_mismatches(run_dir: Path) -> list[str]:
     return wrong
 
 
+def check_outcomes(trial_dir: Path) -> dict[str, str] | None:
+    """Per-check verifier outcomes from <trial>/verifier/test-results.json (run_tests.py:139-140).
+    Returns None (SQL NULL, never 0) when the file is missing, unreadable, malformed, or has no outcomes."""
+    path = trial_dir / "verifier" / "test-results.json"
+    if not path.is_file():
+        return None
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    raw = doc.get("outcomes") if isinstance(doc, dict) else None
+    if not isinstance(raw, dict):
+        return None
+    cleaned = {k: v for k, v in raw.items() if isinstance(k, str) and isinstance(v, str)}
+    return cleaned or None
+
+
+def resolve_canaries(code_dir: str | Path | None, suite: str | None, task_names,
+                     extra: set[str] | frozenset[str] | None = None) -> set[str]:
+    """Resolve canary task names from `extra` plus the suite's `.profile.yaml` under `code_dir`.
+
+    Shared by both writers (`harbor_job.py` and `results.py:main()` backfill) via `gate.suite_profile` so
+    canary rotation or static profile canaries always produce the exact same `suite_digest`."""
+    names = set(extra or ())
+    if code_dir and suite:
+        import sys
+        code_str = str(code_dir)
+        if code_str not in sys.path:
+            sys.path.insert(0, code_str)
+        from gate import canaries_of, suite_profile
+        _, profile = suite_profile(code_str, suite)
+        if profile:
+            names |= canaries_of(profile, task_names)
+    return names
+
+
 def trial_rows(run_dir: Path, run_id: str, suite: str | None, kit_commit: str | None, policy_digest: str | None,
-               variant: str | None = None, labels: dict[str, str] | None = None) -> list[dict]:
+               variant: str | None = None, labels: dict[str, str] | None = None,
+               canaries: set[str] | frozenset[str] | None = None,
+               code_dir: str | Path | None = None) -> list[dict]:
     """One row per trial. labels go into the labels column beside Harbor's version and commit: an arm run's arm and comparison
-    (cap_harbor/arms.py)."""
+    (cap_harbor/arms.py). Canary task checksums (when `canaries` or `code_dir`'s suite profile names them, and non-canary tasks exist)
+    are excluded from `suite_digest` so per-run canary secret rotation never invalidates rolling or named baselines."""
     # Imported here, so append() works in environments without Harbor (the quality task).
     from harbor.models.trial.result import TrialResult
 
     # <run>/<job>/<trial>/result.json; harbor_job.py keeps trials that a resume replaced under <run>/excluded/<trial>/, which this glob also finds.
     # Harbor's own model, so a field that changes in a Harbor upgrade fails here instead of landing as NULL.
     found = [(p.parent, TrialResult.model_validate_json(p.read_text())) for p in sorted(run_dir.glob("*/*/result.json"))]
-    checksums = sorted({r.task_checksum for _, r in found})
-    # Equal digests mean the same tasks at the same content, whatever the suite file is called.
+    resolved_canaries = resolve_canaries(code_dir, suite, [r.task_name for _, r in found], extra=canaries)
+    non_canary = [r.task_checksum for _, r in found if r.task_name not in resolved_canaries]
+    checksums = sorted(set(non_canary if non_canary else [r.task_checksum for _, r in found]))
+    # Equal digests mean the same non-canary tasks at the same content, whatever the suite file is called.
     suite_digest = hashlib.sha256("\n".join(checksums).encode()).hexdigest() if checksums else None
     recorded_at = datetime.now(timezone.utc)
     skills = run_skills(run_dir)
@@ -356,6 +397,7 @@ def trial_rows(run_dir: Path, run_id: str, suite: str | None, kit_commit: str | 
             "skills": skills,
             "mcp_servers": mcp_servers(r.config.agent, r.config.environment),
             "labels": trial_labels,
+            "check_outcomes": check_outcomes(trial_dir),
             **trajectory_signals(trial_dir),
         })
     return rows
@@ -406,6 +448,8 @@ def main() -> None:
     p.add_argument("--run-ids", default="", help="Space-separated job-<id> run directories; empty records every run in the volume")
     p.add_argument("--volume", required=True)
     p.add_argument("--table", help="cap_evals.harbor_trials (required unless --print-only)")
+    p.add_argument("--code-dir", default="",
+                   help="Directory holding suite profiles (evals/harbor) so backfill excludes suite canaries from suite_digest")
     p.add_argument("--print-only", action="store_true",
                    help="Read trial rows from the volume and print their labels (including tools_used) without writing to any table")
     a = p.parse_args()
@@ -446,7 +490,9 @@ def main() -> None:
             continue
         # A control run recorded as shipped would become a later product run's baseline.
         rows = trial_rows(Path(a.volume) / run_id, run_id, suite=params.get("suite"), kit_commit=None, policy_digest=None,
-                          variant=params.get("variant") or None, labels={"arm": arm, "comparison": comparison} if comparison else None)
+                          variant=params.get("variant") or None,
+                          labels={"arm": arm, "comparison": comparison} if comparison else None,
+                          code_dir=a.code_dir or None)
         if a.print_only:
             for r in rows:
                 tools = (r.get("labels") or {}).get("tools_used")

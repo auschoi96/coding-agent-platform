@@ -1,0 +1,330 @@
+import type { ReactNode } from 'react';
+import { act } from 'react';
+import { MemoryRouter } from 'react-router';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { installTestDom, mountReact } from '@/lib/test-dom';
+import type { BenchmarkSuitesResponse } from '../../../shared/benchmark-types';
+
+const capturedButtons: Array<{ onClick?: () => unknown; disabled?: boolean; text: string }> = [];
+
+function extractNodeText(node: ReactNode): string {
+  if (typeof node === 'string' || typeof node === 'number') return String(node);
+  if (Array.isArray(node)) return node.map(extractNodeText).join('');
+  if (node && typeof node === 'object' && 'props' in node) {
+    return extractNodeText((node as { props?: { children?: ReactNode } }).props?.children);
+  }
+  return '';
+}
+
+vi.mock('@databricks/appkit-ui/react', () => {
+  const mk = (tag: 'div' | 'span' | 'button' | 'table' | 'thead' | 'tbody' | 'tr' | 'th' | 'td') => {
+    function MockUi({ children, ...rest }: { children?: ReactNode; [k: string]: unknown }) {
+      const domProps: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(rest)) {
+        if (
+          k === 'onClick' ||
+          k === 'disabled' ||
+          k === 'title' ||
+          k === 'className' ||
+          k.startsWith('data-') ||
+          k.startsWith('aria-')
+        ) {
+          domProps[k] = v;
+        }
+      }
+      if (tag === 'button') {
+        capturedButtons.push({
+          onClick: typeof rest.onClick === 'function' ? (rest.onClick as () => unknown) : undefined,
+          disabled: typeof rest.disabled === 'boolean' ? rest.disabled : undefined,
+          text: extractNodeText(children),
+        });
+        return (
+          <button type="button" {...domProps}>
+            {children}
+          </button>
+        );
+      }
+      if (tag === 'span') return <span {...domProps}>{children}</span>;
+      if (tag === 'table') return <table {...domProps}>{children}</table>;
+      if (tag === 'thead') return <thead {...domProps}>{children}</thead>;
+      if (tag === 'tbody') return <tbody {...domProps}>{children}</tbody>;
+      if (tag === 'tr') return <tr {...domProps}>{children}</tr>;
+      if (tag === 'th') return <th {...domProps}>{children}</th>;
+      if (tag === 'td') return <td {...domProps}>{children}</td>;
+      return <div {...domProps}>{children}</div>;
+    }
+    return MockUi;
+  };
+  return {
+    Alert: mk('div'),
+    AlertDescription: mk('div'),
+    AlertTitle: mk('div'),
+    Badge: mk('span'),
+    Button: mk('button'),
+    Card: mk('div'),
+    CardContent: mk('div'),
+    CardDescription: mk('div'),
+    CardFooter: mk('div'),
+    CardHeader: mk('div'),
+    CardTitle: mk('div'),
+    Dialog: ({ open, children }: { open?: boolean; children?: ReactNode }) => (open ? <div>{children}</div> : null),
+    DialogContent: mk('div'),
+    DialogDescription: mk('div'),
+    DialogFooter: mk('div'),
+    DialogHeader: mk('div'),
+    DialogTitle: mk('div'),
+    Empty: mk('div'),
+    EmptyDescription: mk('div'),
+    EmptyHeader: mk('div'),
+    EmptyTitle: mk('div'),
+    Skeleton: mk('div'),
+    Table: mk('table'),
+    TableBody: mk('tbody'),
+    TableCell: mk('td'),
+    TableHead: mk('th'),
+    TableHeader: mk('thead'),
+    TableRow: mk('tr'),
+  };
+});
+
+import { BenchmarkTaskUploadPanel } from './BenchmarkTaskUploadPanel';
+import { MeasureCandidateModal } from './MeasureCandidateModal';
+
+const SAMPLE_SUITES_RESPONSE: BenchmarkSuitesResponse = {
+  activeEvalSuite: 'envs/prod/suites/own-work.yaml',
+  installInputsDigest: 'a'.repeat(64),
+  proofQueryError: null,
+  problem: null,
+  suites: [
+    {
+      suitePath: 'envs/prod/suites/own-work.yaml',
+      suiteName: 'own-work',
+      group: 'general',
+      isActiveDefault: true,
+      isEditable: true,
+      tasks: ['tasks/custom/general-task'],
+      unprovenTasks: [],
+    },
+    {
+      suitePath: 'envs/prod/suites/targeted-tool.yaml',
+      suiteName: 'targeted-tool',
+      group: 'targeted',
+      isActiveDefault: false,
+      isEditable: true,
+      tasks: ['tasks/custom/tool-check'],
+      unprovenTasks: ['custom/tool-check'],
+    },
+    {
+      suitePath: 'suites/calibrated.yaml',
+      suiteName: 'calibrated',
+      group: 'shipped',
+      isActiveDefault: false,
+      isEditable: false,
+      tasks: [],
+      unprovenTasks: [],
+    },
+  ],
+  customTasks: [
+    {
+      taskRepo: 'custom',
+      taskSlug: 'general-task',
+      taskRelPath: 'tasks/custom/general-task',
+      taskName: 'custom/general-task',
+      taskChecksum: '1111111111111111111111111111111111111111111111111111111111111111',
+      proofStatus: 'proven',
+      oraclePassed: true,
+      nopFailed: true,
+      lastOracleAt: '2026-12-03T01:00:00Z',
+      lastNopAt: '2026-12-03T01:05:00Z',
+      suites: ['envs/prod/suites/own-work.yaml'],
+    },
+    {
+      taskRepo: 'custom',
+      taskSlug: 'tool-check',
+      taskRelPath: 'tasks/custom/tool-check',
+      taskName: 'custom/tool-check',
+      taskChecksum: '2222222222222222222222222222222222222222222222222222222222222222',
+      proofStatus: 'not_proven',
+      oraclePassed: false,
+      nopFailed: false,
+      lastOracleAt: null,
+      lastNopAt: null,
+      suites: ['envs/prod/suites/targeted-tool.yaml'],
+    },
+  ],
+};
+
+function collectOptgroupLabels(root: object): string[] {
+  const out: string[] = [];
+  const visit = (n: object) => {
+    if ('tagName' in n && n.tagName === 'OPTGROUP' && 'getAttribute' in n && typeof n.getAttribute === 'function') {
+      const lbl: unknown = (n as { getAttribute: (name: string) => unknown }).getAttribute('label');
+      if (typeof lbl === 'string') out.push(lbl);
+    }
+    if ('childNodes' in n && Array.isArray(n.childNodes)) {
+      const children: unknown[] = n.childNodes;
+      for (const c of children) {
+        if (c && typeof c === 'object') visit(c);
+      }
+    }
+  };
+  visit(root);
+  return out;
+}
+
+afterEach(() => {
+  capturedButtons.length = 0;
+  vi.restoreAllMocks();
+});
+
+describe('BenchmarkTaskUploadPanel', () => {
+  it('shows up-front UTF-8 text-only notice, honest proof badges, guards last active task, and wires edit_eval_suite + remove_benchmark_task', async () => {
+    const fetchCalls: Array<{ url: string; body?: Record<string, unknown> }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: string | URL, init?: RequestInit) => {
+        const url = String(input);
+        const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : undefined;
+        fetchCalls.push({ url, body });
+        if (url === '/api/cc/benchmarks/suites') {
+          return Promise.resolve(new Response(JSON.stringify(SAMPLE_SUITES_RESPONSE), { status: 200 }));
+        }
+        if (url === '/api/cc/draft/quick-preview') {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                proposalToken: 'tok-1',
+                changeId: body?.changeId ?? 'chg-1',
+                action: body?.kind === 'edit_eval_suite' ? 'edit_eval_suite' : 'draft_benchmark_task',
+                summary: 'Preview ok',
+                diffLines: [],
+                caveats: [],
+              }),
+              { status: 200 }
+            )
+          );
+        }
+        return Promise.resolve(new Response('{}', { status: 404 }));
+      })
+    );
+
+    const dom = installTestDom();
+    const mounted = mountReact(
+      <MemoryRouter>
+        <BenchmarkTaskUploadPanel />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    try {
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const txt = dom.container.textContent ?? '';
+      // Condition 2: up-front UTF-8 text-only notice including repo.tar.gz example
+      expect(txt).toContain('UTF-8 text-only tasks (no binary files)');
+      expect(txt).toContain('repo.tar.gz');
+
+      // Honest proof status badges
+      expect(txt).toContain('Proven (oracle + nop)');
+      expect(txt).toContain('Not proven');
+      expect(txt).toContain('Active default & general suites');
+      expect(txt).toContain('Opt-in targeted suites');
+
+      // Last remaining task in active default suite `own-work` must be disabled
+      const disableOwnWork = [...capturedButtons].reverse().find((b) => b.text.trim() === 'Disable in own-work');
+      expect(disableOwnWork?.disabled).toBe(true);
+
+      // Disabling in opt-in targeted suite calls quick-preview with kind='edit_eval_suite'
+      const disableTargeted = [...capturedButtons].reverse().find((b) => b.text.trim() === 'Disable in targeted-tool');
+      expect(disableTargeted?.disabled).toBe(false);
+      await act(async () => {
+        await disableTargeted?.onClick?.();
+        await Promise.resolve();
+      });
+      const editCall = fetchCalls.find(
+        (c) => c.url === '/api/cc/draft/quick-preview' && c.body?.kind === 'edit_eval_suite'
+      );
+      expect(editCall).toBeDefined();
+
+      // Remove task calls quick-preview with kind='remove_benchmark_task'
+      const removeButtons = capturedButtons.filter((b) => b.text.includes('Remove task'));
+      expect(removeButtons.length).toBeGreaterThanOrEqual(2);
+      const lastRemove = removeButtons[removeButtons.length - 1];
+      await act(async () => {
+        await lastRemove.onClick?.();
+        await Promise.resolve();
+      });
+      const removeCall = fetchCalls.find(
+        (c) => c.url === '/api/cc/draft/quick-preview' && c.body?.kind === 'remove_benchmark_task'
+      );
+      expect(removeCall?.body?.taskSlug).toBe('tool-check');
+    } finally {
+      mounted.unmount();
+      dom.cleanup();
+    }
+  });
+});
+
+describe('MeasureCandidateModal grouped suite picker & unproven advisory', () => {
+  it('groups general vs opt-in targeted suites and shows unproven task advisory when targeted suite has unproven tasks', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: string | URL) => {
+        const url = String(input);
+        if (url === '/api/cc/benchmarks/suites') {
+          return Promise.resolve(new Response(JSON.stringify(SAMPLE_SUITES_RESPONSE), { status: 200 }));
+        }
+        return Promise.resolve(new Response(JSON.stringify({ preview: null }), { status: 200 }));
+      })
+    );
+
+    const dom = installTestDom();
+    const mounted = mountReact(
+      <MemoryRouter>
+        <MeasureCandidateModal
+          open
+          onOpenChange={() => {}}
+          target={{
+            kind: 'skill',
+            name: 'my-skill',
+            candidateValue: 'cat.cap_skills_beta.my-skill-v1',
+            livePricingModel: null,
+            currentLivePricingModel: null,
+            declaredTaskCount: 1,
+            declaredTasks: ['custom/tool-check'],
+          }}
+          defaultSuite="envs/prod/suites/targeted-tool.yaml"
+          allowEvalLaunch
+          workspaceUrl="https://example.databricks.com"
+          regressionJobId="101"
+          codexJobId="102"
+        />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    try {
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const optgroups = collectOptgroupLabels(dom.container);
+      expect(optgroups.includes('Active default & general suites')).toBe(true);
+      expect(optgroups.includes('Opt-in targeted suites')).toBe(true);
+
+      const txt = dom.container.textContent ?? '';
+      expect(txt).toContain('Unproven custom task');
+      expect(txt).toContain('custom/tool-check');
+      expect(txt).toContain('not proven');
+    } finally {
+      mounted.unmount();
+      dom.cleanup();
+    }
+  });
+});

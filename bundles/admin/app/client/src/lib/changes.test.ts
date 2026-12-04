@@ -1,6 +1,6 @@
 // Tests for client/src/lib/changes.ts RunWatch resilience helpers (PR-I2b).
 import { describe, expect, it } from 'vitest';
-import { isTransientHttpStatus, runIssues, shouldKeepRunVisible } from './changes';
+import { extractEvalRunIdFromNote, isTransientHttpStatus, runIssues, shouldKeepRunVisible } from './changes';
 import type { RunResult } from './types';
 
 describe('RunWatch helpers', () => {
@@ -64,5 +64,17 @@ describe('RunWatch helpers', () => {
     expect(shouldKeepRunVisible({ ...base, result: 'FAILED' })).toBe(true);
     expect(shouldKeepRunVisible({ ...base, steps: [{ step: 'refused', reason: 'rebase needed' }] })).toBe(true);
     expect(shouldKeepRunVisible({ ...base, steps: [{ step: 'admin_code', ok: false, reason: 'timeout' }] })).toBe(true);
+  });
+
+  it('extractEvalRunIdFromNote extracts both plain and arm-suffixed candidate run IDs without truncating at the hyphen', () => {
+    expect(extractEvalRunIdFromNote('Measured via job-80884747357907-cand-skill-v1 (Better).')).toBe(
+      'job-80884747357907-cand-skill-v1'
+    );
+    expect(extractEvalRunIdFromNote('Baseline run job-1048432619638479 passed.')).toBe('job-1048432619638479');
+    expect(extractEvalRunIdFromNote('See (job-999-arm-a2)!')).toBe('job-999-arm-a2');
+    // Must not partially match an id followed by extra identifier characters
+    expect(extractEvalRunIdFromNote('Ref job-12345_extra or job-12345:suffix')).toBeNull();
+    expect(extractEvalRunIdFromNote(null)).toBeNull();
+    expect(extractEvalRunIdFromNote('')).toBeNull();
   });
 });

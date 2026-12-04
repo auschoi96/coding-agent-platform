@@ -12,10 +12,14 @@ Run as a script with --print to see what a run would queue without writing anyth
 """
 
 import argparse
+import hashlib
 import json
 import random
+import re
 import sys
+import uuid
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 QUEUE = "session-review"
 QUESTIONS = (
@@ -27,6 +31,12 @@ QUESTIONS = (
      "stuck_or_looping: the agent repeated itself or made no progress. tool_or_access_problem: a tool, MCP server or permission kept "
      "failing. policy_concern: the agent went after credentials or around the kit's policy. other: anything else."),
 )
+VALUE_SAMPLE_QUESTION = (
+    "offline_testable",
+    ["yes", "no", "unsure"],
+    "Can this session's core task be reproduced and graded deterministically offline on Ubuntu 24.04 without live external services or credentials?",
+)
+VALUE_SAMPLE_QUESTIONS = (*QUESTIONS, VALUE_SAMPLE_QUESTION)
 # A session whose tool results are this often errors, over at least MIN_RESULTS results, is flagged.
 ERROR_RATE = 0.3
 MIN_RESULTS = 5
@@ -63,6 +73,103 @@ def pick(sessions: list[dict], sample: int, seed: str, reviewed: frozenset[str] 
     return flagged + [(s, ["sampled"]) for s in drawn]
 
 
+def eligible_population_digest(sessions: list[dict]) -> str:
+    """SHA-256 over the sorted unique eligible USER session IDs in the draw window."""
+    ids = sorted({str(s["client_session_id"]) for s in sessions if s.get("client_session_id")})
+    return hashlib.sha256("\n".join(ids).encode("utf-8")).hexdigest()
+
+
+def make_draw_id(job_run_id: str = "", task_run_id: str = "") -> str:
+    """Unique draw_id for value_sample_draws: Job run_id + task run_id when running in Databricks Jobs,
+    otherwise a fresh UUID4 (never reusing the RNG seed)."""
+    j = str(job_run_id or "").strip()
+    t = str(task_run_id or "").strip()
+    if j and t:
+        return f"{j}:{t}"
+    if j:
+        return j
+    if t:
+        return t
+    return f"local-{uuid.uuid4().hex}"
+
+
+def pick_value_sample(
+    sessions: list[dict],
+    sample: int,
+    seed: str,
+    existing_labels: dict[str, str] | None = None,
+) -> list[tuple[dict, list[str], int, str]]:
+    """E7: uniform random sample WITHOUT replacement over ALL eligible USER sessions in the window, reviewed or not
+    (never dropping already-reviewed sessions, which would under-sample flagged sessions from daily review).
+
+    Returns `(session, ["value_sample"], rank, label_source)` with deterministic seeded rank `0..k-1`:
+    - `label_source == "existing"` when `existing_labels` already holds a valid `offline_testable` label
+      (`yes`/`no`/`unsure`): reused directly, NOT re-queued.
+    - `label_source == "queued"` when unreviewed OR when an existing review record lacks `offline_testable`:
+      sent to the review queue."""
+    if not seed or not str(seed).strip():
+        raise ValueError("value_sample mode requires a non-empty pre-registered seed")
+    if sample < 0:
+        raise ValueError(f"value_sample size must be >= 0, got {sample}")
+    labels = existing_labels or {}
+    eligible = sorted(sessions, key=lambda s: s["client_session_id"])
+    if sample == 0 or not eligible:
+        return []
+    order = list(eligible)
+    random.Random(str(seed)).shuffle(order)
+    chosen = order[: min(sample, len(order))]
+    out: list[tuple[dict, list[str], int, str]] = []
+    for rank, s in enumerate(chosen):
+        sid = str(s["client_session_id"])
+        existing = str(labels.get(sid) or "").strip().lower()
+        source = "existing" if existing in _OFFLINE_LABELS else "queued"
+        out.append((s, ["value_sample"], rank, source))
+    return out
+
+
+def draw_log_row(
+    *,
+    draw_id: str,
+    suite_name: str,
+    seed: str,
+    requested_n: int,
+    eligible_n: int,
+    eligible_population_digest: str,
+    sampled_n: int,
+    drawn_session_ids: list[str] | tuple[str, ...] = (),
+    actor: str = "",
+    pre_registration_digest: str = "",
+    window_hours: float = 72.0,
+    drawn_at: datetime | None = None,
+) -> dict:
+    """One append-only row for cap_evals.value_sample_draws (infra/terraform/workspace/eval_results.tf)."""
+    if not draw_id or not suite_name or not seed or not eligible_population_digest:
+        raise ValueError("draw_id, suite_name, seed, and eligible_population_digest are required for value_sample_draws")
+    return {
+        "draw_id": str(draw_id),
+        "suite_name": str(suite_name),
+        "seed": str(seed),
+        "drawn_at": drawn_at or datetime.now(timezone.utc),
+        "requested_n": int(requested_n),
+        "eligible_n": int(eligible_n),
+        "eligible_population_digest": str(eligible_population_digest),
+        "sampled_n": int(sampled_n),
+        "drawn_session_ids": [str(sid) for sid in drawn_session_ids],
+        "actor": str(actor) if actor else None,
+        "pre_registration_digest": str(pre_registration_digest) if pre_registration_digest else None,
+        "window_hours": float(window_hours),
+    }
+
+
+def validate_draw_row(row: dict, schema_fields, table_name: str) -> None:
+    """Refuse unknown keys before writing to value_sample_draws (matches eval table writers)."""
+    extra = set(row) - set(schema_fields)
+    if extra:
+        raise RuntimeError(
+            f"{table_name} has no column for {sorted(extra)}; add it in infra/terraform/workspace/eval_results.tf first"
+        )
+
+
 def _iso(value) -> str | None:
     return value.isoformat() if isinstance(value, datetime) else value
 
@@ -94,8 +201,18 @@ SIGNALS = ("requests", "model_errors", "tool_calls", "tool_results", "tool_error
            "mcp_calls", "skills", "tools", "models", "truncated_requests", "tool_hallucinations")
 
 
-def record(s: dict, why: list[str], turns: list[dict], max_turns: int, limit: int) -> dict:
-    return {"inputs": {
+def record(
+    s: dict,
+    why: list[str],
+    turns: list[dict],
+    max_turns: int,
+    limit: int,
+    *,
+    sample_seed: str | None = None,
+    sample_rank: int | None = None,
+    suite_name: str | None = None,
+) -> dict:
+    inputs = {
         "session_id": s["client_session_id"],
         "harness": s["coding_agent"],
         "agent_version": s.get("agent_version"),
@@ -105,7 +222,150 @@ def record(s: dict, why: list[str], turns: list[dict], max_turns: int, limit: in
         "reasons": why,
         "signals": {k: s.get(k) for k in SIGNALS},
         "transcript": transcript(turns, max_turns, limit),
-    }}
+    }
+    if sample_seed is not None:
+        inputs["sample_seed"] = sample_seed
+    if sample_rank is not None:
+        inputs["sample_rank"] = int(sample_rank)
+    if suite_name:
+        inputs["suite_name"] = suite_name
+    return {"inputs": inputs}
+
+
+_SUITE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,79}$")
+_OFFLINE_LABELS = frozenset({"yes", "no", "unsure"})
+
+
+def _offline_label_of(rec: dict) -> str:
+    exp = rec.get("expectations") if isinstance(rec, dict) else None
+    if not isinstance(exp, dict):
+        return ""
+    val = exp.get("offline_testable")
+    if isinstance(val, dict):
+        val = val.get("value")
+    return str(val or "").strip().lower()
+
+
+def export_value_draw(
+    records: list[dict],
+    *,
+    suite_name: str,
+    target_n: int,
+    draw_rows: list[dict],
+    export_dir: Path | None = None,
+) -> dict:
+    """E7 step 4a (`cap-session-review --mode value_export`): validate that every drawn session in the suite's
+    active draw has been labelled in `session-review` (reusing existing `offline_testable` labels as
+    `label_source="existing"` without re-queuing), derive `draw_count` strictly from `value_sample_draws`,
+    and export the rank-ordered manifest (`adopted`, `eligible_yes`, `sample_manifest`, `draw_warning`) to
+    `<export_dir>/value_exports/<suite_name>/ranked_manifest.json`."""
+    from cap_harbor import session_intake
+
+    suite = suite_name.strip()
+    if not _SUITE_SLUG_RE.fullmatch(suite):
+        raise ValueError(f"invalid suite_name {suite_name!r}: expected lowercase slug matching ^[a-z0-9][a-z0-9._-]{{0,79}}$")
+    if target_n <= 0:
+        raise ValueError("target_n must be > 0")
+    suite_draws = [r for r in draw_rows if str(r.get("suite_name") or "").strip() == suite]
+    if not suite_draws:
+        raise ValueError(f"no draw rows found in value_sample_draws for suite {suite!r}; run --mode value_sample first")
+    suite_draws.sort(key=lambda r: str(r.get("drawn_at") or ""))
+    latest = suite_draws[-1]
+    seed = str(latest.get("seed") or "").strip()
+    if not seed:
+        raise ValueError(f"latest value_sample_draws row for suite {suite!r} has an empty seed")
+    draw_count = len(suite_draws)
+    drawn_ids = [str(sid) for sid in (latest.get("drawn_session_ids") or []) if str(sid).strip()]
+
+    matching = []
+    if drawn_ids:
+        # Index records by session_id: prefer a value_sample record for this suite/seed; otherwise reuse any
+        # existing session_review record carrying an offline_testable label (recorded as label_source="existing").
+        by_sid_suite: dict[str, dict] = {}
+        by_sid_existing: dict[str, dict] = {}
+        for rec in records:
+            inputs = rec.get("inputs") if isinstance(rec, dict) else None
+            if not isinstance(inputs, dict):
+                continue
+            sid = str(inputs.get("session_id") or "").strip()
+            if not sid:
+                continue
+            is_this_draw = (
+                "value_sample" in (inputs.get("reasons") or [])
+                and str(inputs.get("suite_name") or "").strip() == suite
+                and (not str(inputs.get("sample_seed") or "").strip() or str(inputs.get("sample_seed") or "").strip() == seed)
+            )
+            if is_this_draw:
+                by_sid_suite[sid] = rec
+            elif _offline_label_of(rec) in _OFFLINE_LABELS or sid not in by_sid_existing:
+                by_sid_existing[sid] = rec
+        for rank, sid in enumerate(drawn_ids):
+            if sid in by_sid_suite:
+                src_rec = by_sid_suite[sid]
+                label_source = str((src_rec.get("inputs") or {}).get("label_source") or "queued")
+            elif sid in by_sid_existing:
+                src_rec = by_sid_existing[sid]
+                label_source = "existing"
+            else:
+                src_rec = {"inputs": {"session_id": sid}, "expectations": {}}
+                label_source = "queued"
+            merged_inputs = {
+                **(src_rec.get("inputs") or {}),
+                "session_id": sid,
+                "suite_name": suite,
+                "sample_seed": seed,
+                "sample_rank": rank,
+                "reasons": list(dict.fromkeys([*(src_rec.get("inputs") or {}).get("reasons", []), "value_sample"])),
+                "label_source": label_source,
+            }
+            matching.append({"inputs": merged_inputs, "expectations": src_rec.get("expectations") or {}})
+    else:
+        for rec in records:
+            inputs = rec.get("inputs") if isinstance(rec, dict) else None
+            if not isinstance(inputs, dict):
+                continue
+            if "value_sample" not in (inputs.get("reasons") or []):
+                continue
+            if str(inputs.get("suite_name") or "").strip() != suite:
+                continue
+            rec_seed = str(inputs.get("sample_seed") or "").strip()
+            if rec_seed and rec_seed != seed:
+                continue
+            matching.append(rec)
+    if not matching:
+        raise ValueError(f"no value_sample records found in session_review for suite {suite!r} (seed {seed!r})")
+
+    unlabelled = [
+        str((rec.get("inputs") or {}).get("session_id") or "<unknown>")
+        for rec in matching
+        if _offline_label_of(rec) not in _OFFLINE_LABELS
+    ]
+    if unlabelled:
+        shown = ", ".join(unlabelled[:5]) + (f", +{len(unlabelled) - 5} more" if len(unlabelled) > 5 else "")
+        raise ValueError(
+            f"{len(unlabelled)} of {len(matching)} drawn sessions for suite {suite!r} are still unlabelled in "
+            f"session-review ({shown}); label all drawn sessions before running --mode value_export"
+        )
+
+    exported = session_intake.export_value_sample(
+        matching,
+        suite_name=suite,
+        target_n=target_n,
+        draw_rows=draw_rows,
+    )
+    out = {
+        **exported,
+        "suite_name": suite,
+        "seed": seed,
+        "draw_count": draw_count,
+        "draw_warning": draw_count > 1,
+    }
+    if export_dir is not None:
+        dest = Path(export_dir) / "value_exports" / suite / "ranked_manifest.json"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(json.dumps(out, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        out["manifest_path"] = str(dest)
+    return out
 
 
 def main() -> None:
@@ -123,6 +383,17 @@ def main() -> None:
     p.add_argument("--settle-minutes", type=float, default=60, help="Skip sessions active in the last this many minutes (maybe unfinished)")
     p.add_argument("--sample", type=int, default=5, help="Unflagged sessions to sample")
     p.add_argument("--seed", default="", help="Seed of the sample (the Job passes its run ID); empty: the window's end")
+    p.add_argument("--mode", choices=("online", "value_sample", "value_export"), default="online",
+                   help="online (daily flagged + sampled review), value_sample (E7 uniform random draw), or value_export (E7 ranked manifest export)")
+    p.add_argument("--value-sample-size", type=int, default=0, help="Requested sample size N in value_sample mode")
+    p.add_argument("--target-n", type=int, default=0, help="Target adopted task count N in value_export mode")
+    p.add_argument("--export-volume", default="", help="Volume root for value_export ranked_manifest.json (cap_evals/benchmark_sessions)")
+    p.add_argument("--suite-name", default="", help="Target value suite name in value_sample / value_export mode")
+    p.add_argument("--pre-registration-digest", default="", help="E6 planner pre_registration_digest (also default seed if --seed empty)")
+    p.add_argument("--draws-table", default="", help="Append-only <catalog>.cap_evals.value_sample_draws table")
+    p.add_argument("--job-run-id", default="", help="Databricks Job run_id for unique draw_id on value_sample_draws")
+    p.add_argument("--task-run-id", default="", help="Databricks task run_id for unique draw_id on value_sample_draws")
+    p.add_argument("--actor", default="", help="Actor recorded on value_sample_draws")
     p.add_argument("--max-turns", type=int, default=40)
     p.add_argument("--text-limit", type=int, default=1500, help="Characters kept of each prompt, tool call, tool result and reply")
     p.add_argument("--print", action="store_true", help="Print the picked sessions and their reasons; write nothing")
@@ -134,15 +405,132 @@ def main() -> None:
     end = datetime.now(timezone.utc) - timedelta(minutes=a.settle_minutes)
     start = end - timedelta(hours=a.hours)
     spark = SparkSession.builder.getOrCreate()
+    if a.mode == "value_export":
+        if not a.suite_name.strip():
+            p.error("--mode value_export requires --suite-name")
+        if a.target_n <= 0:
+            p.error("--mode value_export requires --target-n > 0")
+        if not a.draws_table:
+            p.error("--mode value_export requires --draws-table")
+        if not a.dataset:
+            p.error("--mode value_export requires --dataset")
+        if not a.print and not a.export_volume:
+            p.error("--mode value_export requires --export-volume unless --print")
+        draw_rows = [r.asDict(recursive=True) for r in spark.table(a.draws_table).collect()]
+        raw_records = []
+        if spark.catalog.tableExists(a.dataset):
+            for r in spark.table(a.dataset).select("inputs", "expectations").collect():
+                raw_records.append({
+                    "inputs": json.loads(r.inputs) if isinstance(r.inputs, str) else (r.inputs or {}),
+                    "expectations": json.loads(r.expectations) if isinstance(r.expectations, str) else (r.expectations or {}),
+                })
+        exported = export_value_draw(
+            raw_records,
+            suite_name=a.suite_name,
+            target_n=a.target_n,
+            draw_rows=draw_rows,
+            export_dir=None if a.print else Path(a.export_volume),
+        )
+        print(json.dumps({
+            "suite_name": exported["suite_name"],
+            "seed": exported["seed"],
+            "draw_count": exported["draw_count"],
+            "draw_warning": exported["draw_warning"],
+            "adopted_count": len(exported.get("adopted") or []),
+            "manifest_path": exported.get("manifest_path"),
+        }, sort_keys=True))
+        return
+
     sessions = [r.asDict(recursive=True) for r in spark.table(a.sessions_view)
                 .where((F.col("requester_type") == "USER") & (F.col("last_request_at") >= start) & (F.col("last_request_at") < end))
                 .collect()]
     reviewed = frozenset()
+    existing_labels: dict[str, str] = {}
     # The first run creates the dataset; any other failure to read it stops the run rather than queue everything again.
     if a.dataset and spark.catalog.tableExists(a.dataset):
-        # The dataset's records keep their inputs as a JSON string (a plain Delta table, docs/evidence/m6-integrity.md).
-        reviewed = frozenset(r.sid for r in spark.table(a.dataset).select(F.get_json_object("inputs", "$.session_id").alias("sid"))
-                             .where(F.col("sid").isNotNull()).collect())
+        # The dataset's records keep their inputs/expectations as JSON strings (a plain Delta table, docs/evidence/m6-integrity.md).
+        ds_rows = spark.table(a.dataset).select(
+            F.get_json_object("inputs", "$.session_id").alias("sid"),
+            "expectations",
+        ).where(F.col("sid").isNotNull()).collect()
+        reviewed = frozenset(r.sid for r in ds_rows)
+        for r in ds_rows:
+            exp = json.loads(r.expectations) if isinstance(r.expectations, str) else (r.expectations or {})
+            lbl = _offline_label_of({"expectations": exp})
+            if lbl in _OFFLINE_LABELS:
+                existing_labels[str(r.sid)] = lbl
+
+    if a.mode == "value_sample":
+        eff_seed = (a.seed or a.pre_registration_digest or "").strip()
+        if not eff_seed:
+            p.error("--mode value_sample requires a pre-registered --seed or --pre-registration-digest")
+        if a.value_sample_size <= 0:
+            p.error("--mode value_sample requires --value-sample-size > 0")
+        if not a.suite_name.strip():
+            p.error("--mode value_sample requires --suite-name")
+        eligible_n = len(sessions)
+        pop_digest = eligible_population_digest(sessions)
+        picked_ranked = pick_value_sample(sessions, a.value_sample_size, eff_seed, existing_labels)
+        reused_n = sum(1 for _, _, _, src in picked_ranked if src == "existing")
+        queued_items = [(s, why, rank) for s, why, rank, src in picked_ranked if src == "queued"]
+        print(
+            f"value_sample ({a.suite_name}, seed={eff_seed}): {eligible_n} eligible developer sessions "
+            f"(digest {pop_digest[:12]}), {len(picked_ranked)} sampled ({reused_n} existing labels reused, "
+            f"{len(queued_items)} to queue)"
+        )
+        if a.print:
+            for s, why, rank, src in picked_ranked:
+                print(json.dumps({
+                    "session_id": s["client_session_id"],
+                    "harness": s["coding_agent"],
+                    "reasons": why,
+                    "sample_rank": rank,
+                    "label_source": src,
+                }))
+            return
+        if a.draws_table:
+            row = draw_log_row(
+                draw_id=make_draw_id(a.job_run_id, a.task_run_id),
+                suite_name=a.suite_name.strip(),
+                seed=eff_seed,
+                requested_n=a.value_sample_size,
+                eligible_n=eligible_n,
+                eligible_population_digest=pop_digest,
+                sampled_n=len(picked_ranked),
+                drawn_session_ids=[str(s["client_session_id"]) for s, _, _, _ in picked_ranked],
+                actor=a.actor,
+                pre_registration_digest=a.pre_registration_digest,
+                window_hours=a.hours,
+                drawn_at=datetime.now(timezone.utc),
+            )
+            schema = spark.table(a.draws_table).schema
+            validate_draw_row(row, schema.fieldNames(), a.draws_table)
+            spark.createDataFrame([tuple(row.get(f) for f in schema.fieldNames())], schema).write.mode("append").saveAsTable(a.draws_table)
+        import mlflow
+        from cap_harbor.review import dataset_for, enqueue, queue_for
+
+        mlflow.set_tracking_uri("databricks")
+        experiment_id = mlflow.set_experiment(a.experiment).experiment_id
+        reviewers = [u.strip() for u in a.reviewers.split(",") if u.strip()]
+        dataset = dataset_for(a.dataset, experiment_id, spark, reviewers)
+        queue_id = queue_for(experiment_id, reviewers, name=QUEUE, questions=VALUE_SAMPLE_QUESTIONS)
+        if not queued_items:
+            return
+        ids = [s["client_session_id"] for s, _, _ in queued_items]
+        turns: dict[str, list[dict]] = {}
+        for r in spark.table(a.turns_view).where(F.col("client_session_id").isin(ids)).collect():
+            turns.setdefault(r.client_session_id, []).append(r.asDict(recursive=True))
+        records = [
+            record(
+                s, why, turns.get(s["client_session_id"], []), a.max_turns, a.text_limit,
+                sample_seed=eff_seed, sample_rank=rank, suite_name=a.suite_name.strip(),
+            )
+            for s, why, rank in queued_items
+        ]
+        added, n = enqueue(dataset, records, "session_id", set(ids), experiment_id, queue_id)
+        print(f"queue {QUEUE} ({queue_id}): {added} value_sample items for {n} records ({reused_n} existing labels reused)")
+        return
+
     picked = pick(sessions, a.sample, a.seed or end.isoformat(), reviewed)
     print(f"{len(sessions)} developer sessions ended between {start:%Y-%m-%d %H:%M} and {end:%Y-%m-%d %H:%M} UTC, {len(reviewed)} reviewed "
           f"before; {sum(why != ['sampled'] for _, why in picked)} flagged, {len(picked)} picked")

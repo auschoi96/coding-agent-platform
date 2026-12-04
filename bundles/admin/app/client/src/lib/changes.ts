@@ -78,3 +78,9 @@ export function shouldKeepRunVisible(run: RunResult): boolean {
   if (run.result !== 'SUCCESS') return true;
   return runIssues(run.steps).length > 0;
 }
+
+export function extractEvalRunIdFromNote(note: string | null | undefined): string | null {
+  if (!note) return null;
+  const match = /\b(job-[0-9]{1,32}(?:-[a-z][a-z0-9-]{0,39})?)(?![A-Za-z0-9_.:-])/.exec(note);
+  return match ? match[1] : null;
+}

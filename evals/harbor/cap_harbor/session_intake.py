@@ -278,6 +278,213 @@ def convert_session_review(record: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+def _first_prompt_text(record: dict[str, Any]) -> str:
+    inputs = record.get("inputs") if isinstance(record, dict) else None
+    if not isinstance(inputs, dict):
+        return ""
+    for turn in inputs.get("transcript") or []:
+        if isinstance(turn, dict) and isinstance(turn.get("prompt"), str) and turn["prompt"].strip():
+            return turn["prompt"].strip()
+    return ""
+
+
+def _prompt_shingles(text: str, k: int = 3) -> set[tuple[str, ...]]:
+    tokens = re.findall(r"[a-z0-9]+", text.lower())
+    if not tokens:
+        return set()
+    if len(tokens) < k:
+        return {tuple(tokens)}
+    return {tuple(tokens[i : i + k]) for i in range(len(tokens) - k + 1)}
+
+
+def _jaccard(a: set[tuple[str, ...]], b: set[tuple[str, ...]]) -> float:
+    if not a and not b:
+        return 0.0
+    union = len(a | b)
+    return len(a & b) / union if union else 0.0
+
+
+def export_value_sample(
+    records: list[dict[str, Any]],
+    *,
+    suite_name: str,
+    target_n: int,
+    draw_rows: list[dict[str, Any]],
+    near_dup_threshold: float = 0.85,
+    generation_outcomes: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """E7: filter and rank-order `value_sample` session_review records for unbiased Value-suite building.
+
+    - Derives `draw_count`, `seed`, `eligible_n`, and `eligible_population_digest` strictly from `draw_rows`
+      (`cap_evals.value_sample_draws` rows for `suite_name`) so callers can never fail open to `draw_count=1`.
+    - Processes ONLY records tagged `value_sample`, sorted strictly by ascending `sample_rank` (never completion order),
+      preserving `label_source` (`"existing"` when reusing a prior `offline_testable` label vs `"queued"`).
+    - Enforces at most ONE task per session_id and drops near-duplicate prompts (Jaccard >= threshold), keeping lower rank.
+    - Tracks EVERY attrition exit (`sampled`, `reviewed`, `yes`, `no`, `unsure`, `near_duplicate_dropped`,
+      `generated`, `E2_fail`, `proof_fail`, `adopted`) and sets `draw_warning = (draw_count > 1)`.
+    - When `generation_outcomes` (`session_id -> "passed" | "E2_fail" | "proof_fail" | "gen_fail"`) is supplied,
+      adopts strictly the first `target_n` passing sessions in ascending `sample_rank` order (no top-up draws)."""
+    if target_n <= 0:
+        raise ValueError("target_n must be > 0")
+    suite = str(suite_name or "").strip()
+    if not suite:
+        raise ValueError("suite_name must be non-empty")
+    suite_draws = [r for r in draw_rows if str(r.get("suite_name") or "").strip() == suite]
+    if not suite_draws:
+        raise ValueError(f"no value_sample_draws rows found for suite {suite!r}; draw_count must come from value_sample_draws")
+    suite_draws.sort(key=lambda r: str(r.get("drawn_at") or ""))
+    latest = suite_draws[-1]
+    seed = str(latest.get("seed") or "").strip()
+    if not seed:
+        raise ValueError(f"latest value_sample_draws row for suite {suite!r} has an empty seed")
+    draw_count = len(suite_draws)
+    eligible_n = latest.get("eligible_n")
+    pop_digest = str(latest.get("eligible_population_digest") or "").strip()
+
+    tagged = []
+    for idx, rec in enumerate(records):
+        inputs = rec.get("inputs") if isinstance(rec, dict) else None
+        if not isinstance(inputs, dict):
+            continue
+        reasons = inputs.get("reasons") or []
+        if "value_sample" not in reasons:
+            continue
+        rank = inputs.get("sample_rank")
+        rank_val = int(rank) if isinstance(rank, int) and not isinstance(rank, bool) else idx
+        tagged.append((rank_val, idx, rec))
+
+    tagged.sort(key=lambda item: (item[0], item[1]))
+
+    seen_sessions: set[str] = set()
+    kept_shingles: list[set[tuple[str, ...]]] = []
+    eligible_yes: list[dict[str, Any]] = []
+
+    counts = {
+        "sampled": 0,
+        "reviewed": 0,
+        "reused_existing_labels": 0,
+        "yes": 0,
+        "no": 0,
+        "unsure": 0,
+        "duplicate_session_dropped": 0,
+        "near_duplicate_dropped": 0,
+        "generated": 0,
+        "E2_fail": 0,
+        "proof_fail": 0,
+        "gen_fail": 0,
+        "adopted": 0,
+    }
+
+    for rank_val, _, rec in tagged:
+        inputs = rec["inputs"]
+        sid = str(inputs.get("session_id") or "")
+        if not sid:
+            continue
+        if sid in seen_sessions:
+            counts["duplicate_session_dropped"] += 1
+            continue
+        seen_sessions.add(sid)
+        counts["sampled"] += 1
+        label_source = str(inputs.get("label_source") or "queued")
+        if label_source == "existing":
+            counts["reused_existing_labels"] += 1
+
+        exp = rec.get("expectations") if isinstance(rec.get("expectations"), dict) else {}
+        raw_ans = exp.get("offline_testable")
+        if isinstance(raw_ans, dict):
+            raw_ans = raw_ans.get("value")
+        ans = str(raw_ans).strip().lower() if isinstance(raw_ans, str) else ""
+        if ans in ("yes", "no", "unsure"):
+            counts["reviewed"] += 1
+            counts[ans] += 1
+        if ans != "yes":
+            continue
+
+        shingles = _prompt_shingles(_first_prompt_text(rec))
+        if shingles and any(_jaccard(shingles, prev) >= near_dup_threshold for prev in kept_shingles):
+            counts["near_duplicate_dropped"] += 1
+            continue
+        if shingles:
+            kept_shingles.append(shingles)
+        eligible_yes.append({"session_id": sid, "sample_rank": rank_val, "label_source": label_source, "record": rec})
+
+    adopted: list[dict[str, Any]] = []
+    if generation_outcomes is not None:
+        for item in eligible_yes:
+            sid = item["session_id"]
+            if sid not in generation_outcomes:
+                continue
+            outcome = generation_outcomes[sid]
+            counts["generated"] += 1
+            if outcome == "passed":
+                if len(adopted) < target_n:
+                    adopted.append(item)
+            elif outcome == "E2_fail":
+                counts["E2_fail"] += 1
+            elif outcome == "proof_fail":
+                counts["proof_fail"] += 1
+            else:
+                counts["gen_fail"] += 1
+        counts["adopted"] = len(adopted)
+    else:
+        adopted = eligible_yes[:target_n]
+        counts["adopted"] = len(adopted)
+
+    manifest = {
+        "seed": seed,
+        "draw_count": int(draw_count),
+        "draw_warning": draw_count > 1,
+        "selection_rule": "uniform_without_replacement_by_rank",
+        "estimand_frame": (
+            "uniform random sample of developer sessions equally weighted (heavy users weigh more) "
+            "judged offline-testable and yielding a 3-point-proved task"
+        ),
+        "target_n": int(target_n),
+        "eligible_n": int(eligible_n) if eligible_n is not None else counts["sampled"],
+        **({"eligible_population_digest": pop_digest} if pop_digest else {}),
+        **counts,
+        "adopted_session_ids": [item["session_id"] for item in adopted],
+    }
+    return {
+        "eligible_yes": eligible_yes,
+        "adopted": adopted,
+        "sample_manifest": manifest,
+    }
+
+
+def build_value_suite_profile(
+    *,
+    margin: float,
+    margin_rationale: str,
+    target_gain: float,
+    power: float,
+    pre_registration_digest: str,
+    sample_manifest: dict[str, Any],
+    guard_anchors: list[str] | None = None,
+    work_types: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """E7: assemble a Value suite profile using the planner's margin (never hard-coded 0.10) and explicit guard composition."""
+    if isinstance(margin, bool) or not isinstance(margin, (int, float)) or not (0.0 < margin < 1.0):
+        raise ValueError("margin from E6 planner is required and must be in (0, 1)")
+    if not isinstance(margin_rationale, str) or not margin_rationale.strip() or len(margin_rationale.strip()) > 300:
+        raise ValueError("non-empty margin_rationale from E6 planner is required (<= 300 chars)")
+    if not isinstance(sample_manifest, dict) or not sample_manifest.get("seed"):
+        raise ValueError("sample_manifest with seed is required for a value suite profile")
+    profile: dict[str, Any] = {
+        "suite_role": "value",
+        "anchors": list(guard_anchors) if guard_anchors else [],
+        "margin": float(margin),
+        "margin_rationale": margin_rationale.strip(),
+        "target_gain": float(target_gain),
+        "power": float(power),
+        "pre_registration_digest": str(pre_registration_digest),
+        "sample_manifest": dict(sample_manifest),
+    }
+    if work_types:
+        profile["work_types"] = work_types
+    return profile
+
+
 def _mlflow_messages(raw: Any) -> list[dict[str, Any]]:
     if isinstance(raw, str) and raw.strip():
         try:

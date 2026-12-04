@@ -1,8 +1,14 @@
 import { describe, expect, it } from 'vitest';
+import { ON_CHANGE_CROSS_TIME_CAVEAT } from '../../../shared/measurement-group';
 import {
   buildValueHeadlineModel,
+  formatNonValueEmptyCopy,
+  formatNonValuePopulatedCopy,
   formatObservedUsageLine,
+  formatSampleSizeLabel,
+  isValueSuiteRole,
   MAX_HEADLINE_ROWS,
+  VALUE_SUITES_ONLY,
   type ValueHeadlineGateRow,
 } from './value-headline';
 
@@ -19,6 +25,8 @@ function makeRow(overrides: Partial<ValueHeadlineGateRow> = {}): ValueHeadlineGa
     gated_at: '2026-12-01T10:00:00Z',
     valid_trials: 24,
     tasks: 8,
+    suite_role: 'value',
+    launch_mode: 'measure_first',
     card_verdict: 'safe',
     card_better: 'true',
     card_costs_more: 'no rise in input tokens per trial',
@@ -577,5 +585,140 @@ describe('value-headline basis invariant (O-4)', () => {
       expect(printedContradiction.items[0].sentence).not.toContain('71%');
       expect(printedContradiction.items[0].sentence).toContain('+0.6 pts');
     }
+  });
+});
+
+describe('E10 value-suites-only filtering, sample size (n), cost, and on_change caveat', () => {
+  it('excludes guard, diagnostic, targeted, and unlabelled suites by default (VALUE_SUITES_ONLY = true), and admits them only when valueSuitesOnly is false', () => {
+    expect(VALUE_SUITES_ONLY).toBe(true);
+    expect(isValueSuiteRole('value')).toBe(true);
+    expect(isValueSuiteRole('guard')).toBe(false);
+    expect(isValueSuiteRole('diagnostic')).toBe(false);
+    expect(isValueSuiteRole('targeted')).toBe(false);
+    expect(isValueSuiteRole(null)).toBe(false);
+    expect(isValueSuiteRole(undefined)).toBe(false);
+    expect(isValueSuiteRole('diagnostic', false)).toBe(true);
+
+    const nonValueRows: ValueHeadlineGateRow[] = [
+      makeRow({ suite: 'suites/guard.yaml', suite_slug: 'guard', run_id: 'job-g', suite_role: 'guard' }),
+      makeRow({ suite: 'suites/diag.yaml', suite_slug: 'diag', run_id: 'job-d', suite_role: 'diagnostic' }),
+      makeRow({ suite: 'suites/targ.yaml', suite_slug: 'targ', run_id: 'job-t', suite_role: 'targeted' }),
+      makeRow({ suite: 'suites/legacy.yaml', suite_slug: 'legacy', run_id: 'job-u', suite_role: null }),
+    ];
+
+    const excludedModel = buildValueHeadlineModel({
+      gateRows: nonValueRows,
+      workTypeChipsBySlug: new Map(),
+      linkedChangeByRunId: new Map(),
+      nonValueCounts: { unlabelledRuns: 7, guardOrDiagnosticRuns: 3 },
+    });
+    expect(excludedModel.state).toBe('empty');
+    if (excludedModel.state === 'empty') {
+      // F1: counts come strictly from the server-side count query (7, 3, 0), NEVER from gateRows.length (4).
+      expect(excludedModel.nonValueCounts).toEqual({
+        unlabelledRuns: 7,
+        guardOrDiagnosticRuns: 3,
+        otherRoleRuns: 0,
+      });
+      expect(excludedModel.nonValueEmptyCopy).toBe(
+        "No value suite has run yet, so this page makes no value claim. 7 earlier eval runs and 3 guard or diagnostic runs (all time) are on the Evals page; they check for breakage or diagnose a change, and they aren't a random sample of your work."
+      );
+    }
+    // F1: both zero case + third other_role_runs bucket so nothing goes uncounted
+    expect(formatNonValueEmptyCopy({ unlabelledRuns: 0, guardOrDiagnosticRuns: 0, otherRoleRuns: 0 })).toBe(
+      "No value suite has run yet, so this page makes no value claim. 0 earlier eval runs and 0 guard or diagnostic runs (all time) are on the Evals page; they check for breakage or diagnose a change, and they aren't a random sample of your work."
+    );
+    expect(formatNonValueEmptyCopy({ unlabelledRuns: 2, guardOrDiagnosticRuns: 4, otherRoleRuns: 1 })).toBe(
+      "No value suite has run yet, so this page makes no value claim. 2 earlier eval runs, 4 guard or diagnostic runs, and 1 other-role runs (all time) are on the Evals page; they check for breakage or diagnose a change, and they aren't a random sample of your work."
+    );
+    expect(formatNonValuePopulatedCopy({ unlabelledRuns: 5, guardOrDiagnosticRuns: 2, otherRoleRuns: 0 })).toBe(
+      "Only suites labelled value appear here. 5 earlier eval runs and 2 guard or diagnostic runs (all time) are on the Evals page; they check for breakage or diagnose a change, and they aren't a random sample of your work."
+    );
+
+    const withFlagOff = buildValueHeadlineModel({
+      gateRows: nonValueRows,
+      workTypeChipsBySlug: new Map(),
+      linkedChangeByRunId: new Map(),
+      valueSuitesOnly: false,
+    });
+    expect(withFlagOff.state).toBe('ready');
+
+    const mixedModel = buildValueHeadlineModel({
+      gateRows: [
+        ...nonValueRows,
+        makeRow({
+          suite: 'suites/prod-value.yaml',
+          suite_slug: 'prod-value',
+          run_id: 'job-val',
+          suite_role: 'value',
+          launch_mode: 'on_change',
+          card_cross_time_caveat: 'true',
+          sample_seed: '42',
+          tasks: 16,
+          valid_trials: 80,
+          est_list_cost_per_success: null,
+        }),
+        makeRow({
+          suite: 'suites/handpicked-value.yaml',
+          suite_slug: 'handpicked-value',
+          run_id: 'job-val-2',
+          suite_role: 'value',
+          launch_mode: 'measure_first',
+          card_cross_time_caveat: null,
+          sample_seed: null,
+          tasks: 12,
+          valid_trials: 60,
+          est_list_cost_per_success: 0.25,
+        }),
+      ],
+      workTypeChipsBySlug: new Map([['prod-value', ['api-fixes']]]),
+      linkedChangeByRunId: new Map(),
+      nonValueCounts: { unlabelledRuns: 9, guardOrDiagnosticRuns: 4 },
+    });
+    expect(mixedModel.state).toBe('ready');
+    if (mixedModel.state === 'ready') {
+      expect(mixedModel.items).toHaveLength(2);
+      const seeded = mixedModel.items.find((i) => i.suiteSlug === 'prod-value')!;
+      expect(seeded.sampleSizeLabel).toBe('n=16 tasks (80 trials)');
+      expect(seeded.estListCostLabel).toBe('Est. list cost per solved task: unknown');
+      expect(seeded.crossTimeCaveat).toBe(ON_CHANGE_CROSS_TIME_CAVEAT);
+      // F3: seeded value suite shows "random sample of your sessions (seed <s>)"
+      expect(seeded.sampleBasisLabel).toBe('random sample of your sessions (seed 42)');
+
+      // F3 + 19:33Z: hand-picked measure_first suite omits random-sample claim and cross-time caveat
+      const handpicked = mixedModel.items.find((i) => i.suiteSlug === 'handpicked-value')!;
+      expect(handpicked.sampleBasisLabel).toBeNull();
+      expect(handpicked.crossTimeCaveat).toBeNull();
+      expect(mixedModel.nonValueCountsLine).toContain('Only suites labelled value appear here.');
+      expect(mixedModel.nonValueCountsLine).toContain('9 earlier eval runs and 4 guard or diagnostic runs');
+    }
+
+    // 19:33Z rule 3 / 19:44Z: pre-Release Q row with missing launch_mode & missing card_cross_time_caveat fails closed
+    const preRqModel = buildValueHeadlineModel({
+      gateRows: [
+        makeRow({
+          suite: 'suites/legacy-val.yaml',
+          suite_slug: 'legacy-val',
+          run_id: 'job-prerq',
+          suite_role: 'value',
+          launch_mode: null,
+          card_cross_time_caveat: null,
+        }),
+      ],
+      workTypeChipsBySlug: new Map(),
+      linkedChangeByRunId: new Map(),
+    });
+    expect(preRqModel.state).toBe('ready');
+    if (preRqModel.state === 'ready') {
+      expect(preRqModel.items[0].crossTimeCaveat).toBe(ON_CHANGE_CROSS_TIME_CAVEAT);
+    }
+  });
+
+  it('formats sample size (n) cleanly across tasks+trials, trials-only, tasks-only, and missing', () => {
+    expect(formatSampleSizeLabel(8, 24)).toBe('n=8 tasks (24 trials)');
+    expect(formatSampleSizeLabel(1, 1)).toBe('n=1 task (1 trial)');
+    expect(formatSampleSizeLabel(null, 18)).toBe('n=18 trials');
+    expect(formatSampleSizeLabel(10, null)).toBe('n=10 tasks');
+    expect(formatSampleSizeLabel(null, null)).toBe('n unavailable');
   });
 });

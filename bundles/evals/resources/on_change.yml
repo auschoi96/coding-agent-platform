@@ -57,10 +57,73 @@ resources:
               - /Volumes/${var.catalog}/cap_gateway/clients/changes
               - --jobs
               - ${resources.jobs.cap_harbor_regression.id}
-        - task_key: claude_code
+              - --code-dir
+              - "@kit/evals/harbor"
+              - --env
+              - ${var.environment}
+              - --eval-suite
+              - ${var.eval_suite}
+              - --emit-suite-plan
+        - task_key: has_guard_suite
           depends_on:
             - task_key: wait_for_deploy
+          condition_task:
+            op: NOT_EQUAL
+            left: "{{tasks.wait_for_deploy.values.guard_suite}}"
+            right: ""
+        - task_key: claude_code
+          depends_on:
+            - task_key: has_guard_suite
+              outcome: "true"
           run_job_task:
             job_id: ${resources.jobs.cap_harbor_regression.id}
             job_parameters:
+              suite: "{{tasks.wait_for_deploy.values.guard_suite}}"
               change_ref: "{{job.run_id}}"
+              measurement_group: "{{job.run_id}}"
+              measurement_group_roles: "{{tasks.wait_for_deploy.values.measurement_group_roles}}"
+              suite_role: "guard"
+              launch_mode: "on_change"
+              pre_registered_claim: "{{tasks.wait_for_deploy.values.pre_registered_claim}}"
+        - task_key: has_value_suite
+          depends_on:
+            - task_key: wait_for_deploy
+          condition_task:
+            op: NOT_EQUAL
+            left: "{{tasks.wait_for_deploy.values.value_suite}}"
+            right: ""
+        - task_key: eval_value
+          depends_on:
+            - task_key: has_value_suite
+              outcome: "true"
+          run_job_task:
+            job_id: ${resources.jobs.cap_harbor_regression.id}
+            job_parameters:
+              suite: "{{tasks.wait_for_deploy.values.value_suite}}"
+              change_ref: "{{job.run_id}}"
+              measurement_group: "{{job.run_id}}"
+              measurement_group_roles: "{{tasks.wait_for_deploy.values.measurement_group_roles}}"
+              suite_role: "value"
+              launch_mode: "on_change"
+              pre_registered_claim: "{{tasks.wait_for_deploy.values.pre_registered_claim}}"
+        - task_key: has_targeted_suite
+          depends_on:
+            - task_key: wait_for_deploy
+          condition_task:
+            op: NOT_EQUAL
+            left: "{{tasks.wait_for_deploy.values.targeted_suite}}"
+            right: ""
+        - task_key: eval_targeted
+          depends_on:
+            - task_key: has_targeted_suite
+              outcome: "true"
+          run_job_task:
+            job_id: ${resources.jobs.cap_harbor_regression.id}
+            job_parameters:
+              suite: "{{tasks.wait_for_deploy.values.targeted_suite}}"
+              change_ref: "{{job.run_id}}"
+              measurement_group: "{{job.run_id}}"
+              measurement_group_roles: "{{tasks.wait_for_deploy.values.measurement_group_roles}}"
+              suite_role: "diagnostic"
+              launch_mode: "on_change"
+              pre_registered_claim: "{{tasks.wait_for_deploy.values.pre_registered_claim}}"

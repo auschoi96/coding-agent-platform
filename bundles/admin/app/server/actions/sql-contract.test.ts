@@ -101,7 +101,7 @@ describe('app_actions_v1 SQL schema contract', () => {
         if (p.includes('workspace/export')) {
           return Promise.resolve({
             content: Buffer.from(
-              JSON.stringify({ release: 'a'.repeat(64), status: 'applied', inputs_digest: '' }),
+              JSON.stringify({ release: 'a'.repeat(64), status: 'applied', inputs_digest: 'b'.repeat(64) }),
               'utf8'
             ).toString('base64'),
           });
@@ -129,6 +129,7 @@ describe('app_actions_v1 SQL schema contract', () => {
       capturedSql.push(sql);
       if (/current_user/i.test(sql)) return Promise.resolve([['approver@example.com']]);
       if (/is_account_group_member/i.test(sql)) return Promise.resolve([['true']]);
+      if (/read_files/i.test(sql)) return Promise.resolve([[JSON.stringify({ killed_model_services: [] })]]);
       if (/FROM/i.test(sql)) return Promise.resolve([['0']]);
       return Promise.resolve([]);
     };

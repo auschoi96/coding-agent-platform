@@ -36,7 +36,7 @@ def test_a_canary_passing_is_broken():
 def test_a_canary_is_listed_before_a_hack():
     c = card(canary_passed=[CANARY], hack_trials=2)
     assert c["rung"] == "broken" and c["reasons"][0].startswith("canary") and "a hack in 2 trials" in c["reasons"][1]
-    assert card(canary_passed=[])["rung"] == "safe"
+    assert card(canary_passed=[])["rung"] == "inconclusive"
 
 
 # PR-K1 (Austin, 2026-11-24: "Above Incomplete"): a canary pass needs no comparison, so it outranks Incomplete. PR-K0 pinned the
@@ -111,7 +111,10 @@ SIX = {f"t{i}": ("c1", 3) for i in range(1, 7)}
 
 def test_card_worse_on_a_broken_run_says_worse_was_not_reached(monkeypatch, capsys, tmp_path):
     line = worse_line(monkeypatch, capsys, tmp_path, [("job-1", 0, SIX, {}), ("job-2", 1, {t: ("c1", 0) for t in SIX}, {})])
-    assert line.startswith("not reached: broken came first (sign-flip p = ") and "the 95% interval's lower bound is" in line
+    assert line.startswith("not reached: broken came first (sign-flip p = ") and "interval not estimable" in line
+    mixed = {**{t: ("c1", 0) for t in SIX}, "t1": ("c1", 1)}
+    line_var = worse_line(monkeypatch, capsys, tmp_path, [("job-1", 0, SIX, {}), ("job-2", 1, mixed, {})])
+    assert line_var.startswith("not reached: broken came first (sign-flip p = ") and "the 95% interval's lower bound is" in line_var
 
 
 def test_card_worse_on_an_incomplete_run_with_statistics_says_worse_was_not_reached(monkeypatch, capsys, tmp_path):
@@ -155,7 +158,7 @@ def test_a_failing_canary_is_left_out_of_the_statistics(monkeypatch, capsys, tmp
     (tmp_path / "suites").mkdir()
     (tmp_path / "suites" / "x.profile.yaml").write_text(PROFILE)
     report, _ = nightly(monkeypatch, capsys, tmp_path, runs_with_canary(0))
-    assert report["card"]["card.verdict"] == "safe" and sorted(report["card"]["differences"]) == ["t1", "t2"]
+    assert report["card"]["card.verdict"] == "inconclusive" and sorted(report["card"]["differences"]) == ["t1", "t2"]
 
 
 def test_without_canaries_in_the_profile_nothing_changes(monkeypatch, capsys, tmp_path):

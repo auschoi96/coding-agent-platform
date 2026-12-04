@@ -2226,4 +2226,15 @@ describe('Assistant cost footer 3-tier resolution (observed SSE model -> UC prim
     expect(prompt).toContain('how_change_sets_work');
     expect(prompt).toContain("I can't see this change set's plan from here, so read the card on this page.");
   });
+
+  it('includes generic harness-quality defaults vs customer business value eval guidance in buildAssistantSystemPrompt', () => {
+    const prompt = buildAssistantSystemPrompt(ENV);
+    expect(prompt).toContain('generic harness-quality defaults, NOT business value on their own');
+    expect(prompt).toContain('define their own definition of "good"');
+    expect(prompt).toContain('zero kit LLM judges');
+    expect(prompt).toContain("For a value claim ('did it help our work'), use a random sample of your own tasks");
+    expect(prompt).toContain('size it with the planner');
+    expect(prompt).toContain('tasks at mid difficulty (about 20–80% baseline pass rate) are most sensitive');
+    expect(prompt).toContain('a low baseline (0–15%) plus a solvability proof is expected');
+  });
 });

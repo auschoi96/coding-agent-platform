@@ -25,7 +25,8 @@ import { registerAssistantRoutes } from './assistant/routes';
 import { registerGettingStarted } from './getting-started';
 import { registerActionRoutes } from './actions/routes';
 import { registerPartsRoutes } from './parts';
-import { MAX_STAGE_JSON_BODY, StagedSkillStore, registerSkillStagingRoutes } from './skills-staging';
+import { StagedSkillStore, registerSkillStagingRoutes } from './skills-staging';
+import { MAX_TASK_JSON_BODY, StagedTaskStore, registerTaskStagingRoutes } from './tasks-staging';
 
 const env = kitEnv();
 
@@ -92,7 +93,7 @@ async function kitServices(): Promise<ServicesResponse> {
 }
 
 createApp({
-  plugins: [server({ bodyLimit: MAX_STAGE_JSON_BODY }), analytics(ANALYTICS_PLUGIN_CONFIG)],
+  plugins: [server({ bodyLimit: MAX_TASK_JSON_BODY }), analytics(ANALYTICS_PLUGIN_CONFIG)],
   disableInternalTelemetry: true,
   onPluginsReady(appkit) {
     const asUser = <T>(req: Request, fn: () => Promise<T>) => appkit.asUser(req).run(() => fn());
@@ -120,11 +121,13 @@ createApp({
       const warehouse = process.env.DATABRICKS_WAREHOUSE_ID ?? '';
       const draftConfirmStore = new DraftConfirmStore();
       const stagedSkillStore = new StagedSkillStore();
+      const stagedTaskStore = new StagedTaskStore();
       registerChanges(app, asUser, { ...env, warehouse }); // M7: plan, approve, apply
       registerWorkspaceStatus(app, asUser, { ...env, warehouse }, { spApiCall: (_m, path, query) => get(path, query) }); // Clean Room 4a: workspace-mode deploy visibility
       registerBenchmarks(app, asUser, { ...env, warehouse }); // S6b: benchmark wizard
       registerSkillStagingRoutes(app, asUser, { ...env, warehouse }, { stagedSkillStore }); // Family C: OBO skill overlay staging
-      registerDraftRoutes(app, asUser, { ...env, warehouse }, { draftConfirmStore, stagedSkillStore }); // Option A + L1c: cap-draft-change
+      registerTaskStagingRoutes(app, asUser, { ...env, warehouse }, { stagedTaskStore }); // Governed bring-your-own-benchmark task staging + suites list
+      registerDraftRoutes(app, asUser, { ...env, warehouse }, { draftConfirmStore, stagedSkillStore, stagedTaskStore }); // Option A + L1c: cap-draft-change
       registerViewerReadiness(app, asUser, { ...env, warehouse }, { spApiCall: (_m, path, query) => get(path, query) }); // Ext 3: read-only viewer readiness check
       registerAssistantRoutes(app, asUser, { ...env, warehouse }, { draftConfirmStore, stagedSkillStore, spGet: get }); // M17 Phase 2: In-App Kit Assistant
       registerGettingStarted(app, asUser, { ...env, warehouse }); // M2: First-Time Experience checklist

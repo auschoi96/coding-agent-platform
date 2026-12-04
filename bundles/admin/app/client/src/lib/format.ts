@@ -141,8 +141,6 @@ export function verdictTone(verdict: string | null | undefined): Tone {
 export const VERDICT_LEGEND =
   'Green: Safe (within margin) or Better. Amber: Inconclusive (interval wider than margin) or No breakage (no margin set), plus Costs more when token volume spikes. Red: Worse, Broken, or Incomplete. Grey: No baseline yet.';
 
-const NO_COSTS_MORE = 'no rise in input tokens per trial';
-
 export interface GateVerdictInput {
   verdict: string | null | undefined;
   card_verdict?: string | null;
@@ -157,21 +155,53 @@ export interface GateVerdictDisplay {
   tone: Tone;
   tooltip: string;
   costsMore: string | null;
+  tokenNote?: string | null;
+}
+
+const COSTS_MORE_PREFIX_RE = /^costs more:\s*/i;
+
+/**
+ * Splits `card.costs_more` into confirmed Costs more reasons vs neutral token notes (D8 / v3 §1b):
+ * ONLY parts prefixed with `costs more:` count as a Costs more reason.
+ * Every other non-empty token note (excluding boolean `'false'`) is returned as a neutral `tokenNote`.
+ */
+export function splitCostsMoreNotes(cardCostsMore: string | null | undefined): {
+  costsMore: string | null;
+  tokenNote: string | null;
+} {
+  if (!cardCostsMore) return { costsMore: null, tokenNote: null };
+  const raw = cardCostsMore.trim();
+  if (!raw || raw.toLowerCase() === 'false') {
+    return { costsMore: null, tokenNote: null };
+  }
+
+  const parts = raw
+    .split(/;\s+/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  const flagged: string[] = [];
+  const neutral: string[] = [];
+  for (const part of parts) {
+    if (part.toLowerCase() === 'false') continue;
+    if (COSTS_MORE_PREFIX_RE.test(part)) {
+      const stripped = part.replace(COSTS_MORE_PREFIX_RE, '').trim();
+      if (stripped) flagged.push(stripped);
+    } else {
+      neutral.push(part);
+    }
+  }
+  return {
+    costsMore: flagged.length > 0 ? flagged.join('; ') : null,
+    tokenNote: neutral.length > 0 ? neutral.join('; ') : null,
+  };
 }
 
 export function costsMoreReason(cardCostsMore: string | null | undefined): string | null {
-  if (!cardCostsMore) return null;
-  const kept = cardCostsMore
-    .split('; ')
-    .map((part) => part.trim())
-    .filter((part) => {
-      if (!part) return false;
-      const lower = part.toLowerCase();
-      return lower !== NO_COSTS_MORE && !lower.startsWith('token checks skipped');
-    })
-    .map((part) => part.replace(/^costs more:\s*/i, '').trim())
-    .filter(Boolean);
-  return kept.length ? kept.join('; ') : null;
+  return splitCostsMoreNotes(cardCostsMore).costsMore;
+}
+
+export function tokenUsageNote(cardCostsMore: string | null | undefined): string | null {
+  return splitCostsMoreNotes(cardCostsMore).tokenNote;
 }
 
 function marginPoints(cardMargin: string | null | undefined): number | null {
@@ -182,22 +212,24 @@ function marginPoints(cardMargin: string | null | undefined): number | null {
 
 // Resolve a gate row's M16 ladder rung (labels['card.*']), with null-safe fallback to legacy harbor_gate_results.verdict for older rows.
 export function gateVerdict(row: GateVerdictInput): GateVerdictDisplay {
-  const costsMore = costsMoreReason(row.card_costs_more);
+  const { costsMore, tokenNote } = splitCostsMoreNotes(row.card_costs_more);
   const rawRung = row.card_verdict?.trim().toLowerCase() || null;
   const marginPts = marginPoints(row.card_margin);
+  const attach = (d: Omit<GateVerdictDisplay, 'tokenNote'>): GateVerdictDisplay =>
+    tokenNote ? { ...d, tokenNote } : d;
 
   if (rawRung) {
     if (rawRung === 'safe') {
       if (row.card_better?.trim().toLowerCase() === 'true') {
-        return {
+        return attach({
           rung: 'better',
           label: 'Better',
           tone: 'good',
           tooltip: 'Pass rate improved: the entire 95% confidence interval is above 0.',
           costsMore,
-        };
+        });
       }
-      return {
+      return attach({
         rung: 'safe',
         label: 'Safe',
         tone: 'good',
@@ -206,20 +238,20 @@ export function gateVerdict(row: GateVerdictInput): GateVerdictDisplay {
             ? `Within margin: the 95% interval rules out a drop larger than ${marginPts} pts.`
             : 'No breakage and within the suite margin.',
         costsMore,
-      };
+      });
     }
     if (rawRung === 'no_breakage') {
-      return {
+      return attach({
         rung: 'no_breakage',
         label: 'No breakage',
         tone: 'warn',
         tooltip:
           'No hard failure or detected regression, but this suite has no margin (or is regression-only), so Safe cannot be proved.',
         costsMore,
-      };
+      });
     }
     if (rawRung === 'inconclusive') {
-      return {
+      return attach({
         rung: 'inconclusive',
         label: 'Inconclusive',
         tone: 'warn',
@@ -228,61 +260,61 @@ export function gateVerdict(row: GateVerdictInput): GateVerdictDisplay {
             ? `Interval too wide: cannot rule out a drop larger than the ${marginPts}-pt margin.`
             : 'Interval too wide to rule out a drop larger than the suite margin.',
         costsMore,
-      };
+      });
     }
     if (rawRung === 'worse') {
-      return {
+      return attach({
         rung: 'worse',
         label: 'Worse',
         tone: 'bad',
         tooltip: 'Statistically significant drop in pass rate compared to baseline.',
         costsMore,
-      };
+      });
     }
     if (rawRung === 'broken') {
-      return {
+      return attach({
         rung: 'broken',
         label: 'Broken',
         tone: 'bad',
         tooltip:
           'Hard failure: canary passed, reward hack detected, harness crash rate spiked, or a stable task broke.',
         costsMore,
-      };
+      });
     }
     if (rawRung === 'incomplete') {
       if (row.verdict === 'no_baseline') {
-        return {
+        return attach({
           rung: 'no_baseline',
           label: 'No baseline',
           tone: 'neutral',
           tooltip: 'No earlier baseline run in this slot yet.',
           costsMore,
-        };
+        });
       }
-      return {
+      return attach({
         rung: 'incomplete',
         label: 'Incomplete',
         tone: 'bad',
         tooltip: 'Too few valid or shared trials to judge reliably.',
         costsMore,
-      };
+      });
     }
     if (rawRung === 'not_tested') {
-      return {
+      return attach({
         rung: 'not_tested',
         label: 'Not tested',
         tone: 'neutral',
         tooltip: 'This run did not test the target setup.',
         costsMore,
-      };
+      });
     }
-    return {
+    return attach({
       rung: rawRung,
       label: rawRung.replace(/_/g, ' '),
       tone: verdictTone(rawRung),
       tooltip: `Gate verdict: ${rawRung.replace(/_/g, ' ')}.`,
       costsMore,
-    };
+    });
   }
 
   // Legacy rows written before M16 PR-J have no card.* labels.

@@ -1,0 +1,1316 @@
+// Server-side OBO upload staging, .zip/folder normalization, Harbor v0.26.0 dirhash checksum,
+// caller-bound StagedTaskStore, and Suites & Tasks listing with honest proof status for
+// governed "Bring Your Own Benchmark" (`draft_benchmark_task`).
+//
+// Security & UC grant invariants:
+// - Approvers hold `WRITE_VOLUME` ONLY (NEVER `READ_VOLUME`) on `cap_evals.benchmark_sessions`,
+//   whereas `cap-eval` (`cap-draft-change`) holds `READ_VOLUME` + `WRITE_VOLUME`.
+// - Every uploaded task file is written as the signed-in user (OBO `putVolumeFileAsUser`, `overwrite=false`)
+//   to `/Volumes/<catalog>/cap_evals/benchmark_sessions/_tasks_staging/<userHash>/<stagingId>/<relPath>`.
+// - The validated bundle + SHA-256 manifest is cached in `StagedTaskStore` bound strictly to OBO `SELECT current_user()`.
+// - Proof status is read-only from existing `cap_evals.harbor_trials` (`harness IN ('oracle', 'nop')`);
+//   zero new tables, zero Terraform changes, zero grant changes.
+
+import { createHash, randomBytes } from 'node:crypto';
+import { inflateRawSync } from 'node:zlib';
+import { getExecutionContext } from '@databricks/appkit';
+import type { Application, NextFunction, Request, Response } from 'express';
+import type {
+  BenchmarkSuiteProfileSummary,
+  BenchmarkSuiteSummary,
+  BenchmarkSuitesResponse,
+  CustomTaskEntry,
+  StagedBenchmarkTaskSummary,
+} from '../shared/benchmark-types';
+import { putVolumeFileAsUser } from './benchmarks';
+import {
+  ENV_NAME_RE,
+  SHA256_RE,
+  STAGING_ID_RE,
+  STAGING_USER_HASH_RE,
+  parsePlainKitYaml,
+  sha256Hex,
+} from './input-edits';
+import {
+  PLAIN_CATALOG_RE,
+  classifyDatabricksError,
+  databricksRequest,
+  installRecordPath,
+  nextActionForPermission,
+  readInstallRecord,
+  runSqlStatement,
+  type ApiCall,
+  type AsUser,
+  type SqlRunner,
+} from './install-record';
+import { errorMessage, type KitEnv } from './kit';
+import { normalizeStagingUserId, stagingUserHashOf } from './skills-staging';
+
+export const MAX_TASK_FILES = 128;
+export const MAX_TASK_FILE_BYTES = 1024 * 1024; // 1 MB (matches draft_change.py FILE_MAX)
+export const MAX_TASK_TOTAL_BYTES = 3 * 1024 * 1024; // 3 MB
+export const MAX_TASK_ZIP_BYTES = 4 * 1024 * 1024; // 4 MB
+export const MAX_TASK_JSON_BODY = '6mb';
+export const MAX_TASK_JSON_BODY_BYTES = 6 * 1024 * 1024;
+export const STAGED_TASK_TTL_MS = 30 * 60 * 1000;
+export const MAX_STAGED_TASKS_PER_USER = 8;
+
+export const TASK_SAFE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const TASK_REL_SEG_RE = /^[A-Za-z0-9._@+-]{1,128}$/;
+function hasDisallowedControlChar(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code <= 0x08 || code === 0x0b || code === 0x0c || (code >= 0x0e && code <= 0x1f) || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+const REQUIRED_CORE_TASK_FILES = [
+  'task.toml',
+  'instruction.md',
+  'environment/Dockerfile',
+  'tests/test.sh',
+  'solution/solve.sh',
+] as const;
+
+const SHIPPED_DEFAULT_SUITES: ReadonlyArray<{ suitePath: string; suiteName: string }> = [
+  { suitePath: 'suites/calibrated.yaml', suiteName: 'calibrated' },
+  { suitePath: 'suites/smoke.yaml', suiteName: 'smoke' },
+];
+
+type Json = Record<string, unknown>;
+const isObj = (v: unknown): v is Json => typeof v === 'object' && v !== null && !Array.isArray(v);
+
+export class TaskStagingRefused extends Error {
+  constructor(
+    message: string,
+    readonly status = 400,
+    readonly nextAction = 'Fix the uploaded benchmark task files and retry.'
+  ) {
+    super(message);
+    this.name = 'TaskStagingRefused';
+  }
+}
+
+export interface StagedTaskFileEntry {
+  relPath: string;
+  bytes: number;
+  sha256: string;
+}
+
+export interface StagedTaskRecord {
+  stagingId: string;
+  userId: string;
+  stagingUserHash: string;
+  catalog: string;
+  target: string;
+  suggestedRepo: string;
+  suggestedSlug: string;
+  taskName: string | null;
+  taskChecksum: string;
+  files: StagedTaskFileEntry[];
+  filesManifest: Record<string, string>;
+  totalBytes: number;
+  hasMetricsJson: boolean;
+  usesFromSessionTemplate: boolean;
+  volumePrefix: string;
+  stagedAt: string;
+  expiresAt: string;
+}
+
+export type GetStagedTaskResult =
+  | { ok: true; record: StagedTaskRecord }
+  | { ok: false; status: 400 | 403 | 404; error: string };
+
+export interface PendingTaskRunCleanup {
+  runId: string;
+  stagingId: string;
+  userId: string;
+  stagingUserHash: string;
+  catalog: string;
+  files: StagedTaskFileEntry[];
+}
+
+export interface StagedTaskStoreOptions {
+  ttlMs?: number;
+  maxPerUser?: number;
+  now?: () => number;
+}
+
+export function generateTaskStagingId(): string {
+  return `stg-${randomBytes(12).toString('hex')}`;
+}
+
+export function validateTaskRelPath(raw: string, where = 'task'): string {
+  if (typeof raw !== 'string' || !raw) {
+    throw new TaskStagingRefused(`${where}: relative file path must be a non-empty string`, 400);
+  }
+  if (raw.startsWith('/') || raw.includes('\\') || raw.includes('\0') || hasDisallowedControlChar(raw)) {
+    throw new TaskStagingRefused(`${where}: invalid relative file path ${JSON.stringify(raw)}`, 400);
+  }
+  const parts = raw.split('/');
+  if (parts.length > 10) {
+    throw new TaskStagingRefused(`${where}: path ${JSON.stringify(raw)} exceeds maximum directory depth (10)`, 400);
+  }
+  for (const seg of parts) {
+    if (
+      !seg ||
+      seg === '.' ||
+      seg === '..' ||
+      seg.startsWith('-') ||
+      seg.toLowerCase() === '.git' ||
+      !TASK_REL_SEG_RE.test(seg)
+    ) {
+      throw new TaskStagingRefused(
+        `${where}: invalid path segment ${JSON.stringify(seg)} in ${JSON.stringify(raw)}`,
+        400
+      );
+    }
+  }
+  const norm = parts.join('/');
+  if (norm === 'tests/hidden/tests' || norm.startsWith('tests/hidden/tests/')) {
+    throw new TaskStagingRefused(
+      `${where}: ${JSON.stringify(norm)} uses 'tests/hidden/tests/' which collides with Databricks Sandbox site-packages 'tests'; use a distinct package name`,
+      400
+    );
+  }
+  return norm;
+}
+
+export function taskStagingVolumePath(
+  catalog: string,
+  stagingUserHash: string,
+  stagingId: string,
+  relPath: string
+): string {
+  if (!PLAIN_CATALOG_RE.test(catalog)) {
+    throw new TaskStagingRefused(`invalid catalog ${JSON.stringify(catalog)}`, 400);
+  }
+  if (!STAGING_USER_HASH_RE.test(stagingUserHash)) {
+    throw new TaskStagingRefused(`invalid staging_user_hash ${JSON.stringify(stagingUserHash)}`, 400);
+  }
+  if (!STAGING_ID_RE.test(stagingId)) {
+    throw new TaskStagingRefused(`invalid staging_id ${JSON.stringify(stagingId)}`, 400);
+  }
+  const checkedRel = validateTaskRelPath(relPath, 'staging');
+  return `/Volumes/${catalog}/cap_evals/benchmark_sessions/_tasks_staging/${stagingUserHash}/${stagingId}/${checkedRel}`;
+}
+
+/**
+ * Exact Harbor v0.26.0 `Task.checksum` (`dirhash.dirhash_impl(dir, "sha256")` with default
+ * `Protocol(entry_properties=("name", "data"))`):
+ *   - file entry descriptor: `data:<fileSha256>\0name:<fileName>`
+ *   - subdir entry descriptor: `dirhash:<subDirSha256>\0name:<dirName>`
+ *   - directory descriptor: sorted entry descriptors joined by `\0\0`
+ *   - directory hash: `sha256(utf8(descriptor)).hexdigest()`
+ */
+export function computeHarborTaskChecksum(
+  filesByRelPath: ReadonlyMap<string, string> | Readonly<Record<string, string>>
+): string {
+  interface DirNode {
+    files: Map<string, string>;
+    dirs: Map<string, DirNode>;
+  }
+  const newNode = (): DirNode => ({ files: new Map(), dirs: new Map() });
+  const root = newNode();
+
+  const entries: Array<[string, string]> = [];
+  if (filesByRelPath instanceof Map) {
+    for (const [k, v] of filesByRelPath.entries()) {
+      entries.push([String(k), String(v)]);
+    }
+  } else {
+    for (const [k, v] of Object.entries(filesByRelPath)) {
+      entries.push([k, String(v)]);
+    }
+  }
+
+  for (const [rawRel, sha] of entries) {
+    const cleanRel = rawRel.replace(/^\/+/, '');
+    if (!cleanRel) continue;
+    const parts = cleanRel.split('/');
+    let cur = root;
+    for (let i = 0; i < parts.length - 1; i++) {
+      const seg = parts[i];
+      let child = cur.dirs.get(seg);
+      if (!child) {
+        child = newNode();
+        cur.dirs.set(seg, child);
+      }
+      cur = child;
+    }
+    cur.files.set(parts[parts.length - 1], sha.toLowerCase());
+  }
+
+  const cmpLex = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+
+  const hashDir = (node: DirNode): string => {
+    const descriptors: string[] = [];
+    for (const [name, fileSha] of node.files.entries()) {
+      descriptors.push(`data:${fileSha}\0name:${name}`);
+    }
+    for (const [name, child] of node.dirs.entries()) {
+      if (child.files.size === 0 && child.dirs.size === 0) continue;
+      const subHash = hashDir(child);
+      descriptors.push(`dirhash:${subHash}\0name:${name}`);
+    }
+    descriptors.sort(cmpLex);
+    return createHash('sha256').update(descriptors.join('\0\0'), 'utf8').digest('hex');
+  };
+
+  return hashDir(root);
+}
+
+export class StagedTaskStore {
+  private readonly ttlMs: number;
+  private readonly maxPerUser: number;
+  private readonly now: () => number;
+  private readonly records = new Map<string, StagedTaskRecord>();
+  private readonly runCleanups = new Map<string, PendingTaskRunCleanup>();
+
+  constructor(opts: StagedTaskStoreOptions = {}) {
+    this.ttlMs = opts.ttlMs ?? STAGED_TASK_TTL_MS;
+    this.maxPerUser = opts.maxPerUser ?? MAX_STAGED_TASKS_PER_USER;
+    this.now = opts.now ?? (() => Date.now());
+  }
+
+  put(record: Omit<StagedTaskRecord, 'stagedAt' | 'expiresAt'>): StagedTaskRecord {
+    this.pruneExpired();
+    const normUser = normalizeStagingUserId(record.userId);
+    const nowMs = this.now();
+    const full: StagedTaskRecord = {
+      ...record,
+      userId: normUser,
+      stagedAt: new Date(nowMs).toISOString(),
+      expiresAt: new Date(nowMs + this.ttlMs).toISOString(),
+    };
+    const userRecords = Array.from(this.records.values())
+      .filter((r) => r.userId === normUser)
+      .sort((a, b) => Date.parse(a.stagedAt) - Date.parse(b.stagedAt));
+    while (userRecords.length >= this.maxPerUser) {
+      const oldest = userRecords.shift();
+      if (oldest) this.records.delete(oldest.stagingId);
+    }
+    this.records.set(full.stagingId, full);
+    return full;
+  }
+
+  getForUser(stagingId: string, callerUserId: string): GetStagedTaskResult {
+    this.pruneExpired();
+    if (!STAGING_ID_RE.test(stagingId)) {
+      return { ok: false, status: 400, error: `invalid stagingId ${JSON.stringify(stagingId)}` };
+    }
+    const rec = this.records.get(stagingId);
+    if (!rec) {
+      return {
+        ok: false,
+        status: 404,
+        error: 'staged benchmark task not found or expired — re-upload the task folder or .zip archive',
+      };
+    }
+    const normCaller = normalizeStagingUserId(callerUserId);
+    if (!normCaller || rec.userId !== normCaller) {
+      return {
+        ok: false,
+        status: 403,
+        error: 'staged benchmark task belongs to a different signed-in user',
+      };
+    }
+    return { ok: true, record: rec };
+  }
+
+  deleteForUser(stagingId: string, callerUserId: string): boolean {
+    const rec = this.records.get(stagingId);
+    if (!rec) return false;
+    const normCaller = normalizeStagingUserId(callerUserId);
+    if (!normCaller || rec.userId !== normCaller) return false;
+    return this.records.delete(stagingId);
+  }
+
+  registerRunCleanup(entry: PendingTaskRunCleanup): void {
+    this.runCleanups.set(entry.runId, {
+      ...entry,
+      userId: normalizeStagingUserId(entry.userId),
+    });
+  }
+
+  takeRunCleanup(runId: string, callerUserId: string): PendingTaskRunCleanup | null {
+    const entry = this.runCleanups.get(runId);
+    if (!entry) return null;
+    const normCaller = normalizeStagingUserId(callerUserId);
+    if (!normCaller || entry.userId !== normCaller) return null;
+    this.runCleanups.delete(runId);
+    return entry;
+  }
+
+  private pruneExpired(): void {
+    const nowMs = this.now();
+    for (const [id, rec] of this.records.entries()) {
+      if (nowMs > Date.parse(rec.expiresAt)) {
+        this.records.delete(id);
+      }
+    }
+  }
+}
+
+export function toStagedTaskSummary(rec: StagedTaskRecord): StagedBenchmarkTaskSummary {
+  return {
+    stagingId: rec.stagingId,
+    suggestedRepo: rec.suggestedRepo,
+    suggestedSlug: rec.suggestedSlug,
+    taskName: rec.taskName,
+    taskChecksum: rec.taskChecksum,
+    files: rec.files.map((f) => ({ relPath: f.relPath, bytes: f.bytes, sha256: f.sha256 })),
+    totalBytes: rec.totalBytes,
+    hasMetricsJson: rec.hasMetricsJson,
+    usesFromSessionTemplate: rec.usesFromSessionTemplate,
+    stagedAt: rec.stagedAt,
+    expiresAt: rec.expiresAt,
+  };
+}
+
+// ---- Pure .zip central-directory parser & task folder normalizer ----
+
+const ZIP_EOCD_SIG = 0x06054b50;
+const ZIP_CEN_SIG = 0x02014b50;
+const ZIP_LOC_SIG = 0x04034b50;
+const MAX_ZIP_ENTRIES = 256;
+
+function isIgnoredOsNoisePath(rawPath: string): boolean {
+  const norm = rawPath.replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!norm) return true;
+  const parts = norm.split('/');
+  if (parts[0] === '__MACOSX') return true;
+  const base = parts[parts.length - 1];
+  return base === '.DS_Store' || base === 'Thumbs.db' || base.startsWith('._');
+}
+
+export function extractTaskZipEntries(zipBytes: Buffer): Array<{ path: string; bytes: Buffer }> {
+  if (zipBytes.byteLength === 0) {
+    throw new TaskStagingRefused('uploaded .zip archive is empty', 400);
+  }
+  if (zipBytes.byteLength > MAX_TASK_ZIP_BYTES) {
+    throw new TaskStagingRefused(
+      `uploaded .zip archive (${zipBytes.byteLength} bytes) exceeds maximum allowed size of ${MAX_TASK_ZIP_BYTES} bytes`,
+      400
+    );
+  }
+  if (zipBytes.byteLength < 22) {
+    throw new TaskStagingRefused('invalid .zip archive: truncated header', 400);
+  }
+
+  const minEocdOffset = Math.max(0, zipBytes.byteLength - (22 + 0xffff));
+  let eocdOffset = -1;
+  for (let off = zipBytes.byteLength - 22; off >= minEocdOffset; off--) {
+    if (zipBytes.readUInt32LE(off) === ZIP_EOCD_SIG) {
+      eocdOffset = off;
+      break;
+    }
+  }
+  if (eocdOffset === -1) {
+    throw new TaskStagingRefused('invalid .zip archive: End of Central Directory record not found', 400);
+  }
+
+  const diskNum = zipBytes.readUInt16LE(eocdOffset + 4);
+  const cdStartDisk = zipBytes.readUInt16LE(eocdOffset + 6);
+  const totalEntries = zipBytes.readUInt16LE(eocdOffset + 10);
+  const cdSize = zipBytes.readUInt32LE(eocdOffset + 12);
+  const cdOffset = zipBytes.readUInt32LE(eocdOffset + 16);
+
+  if (diskNum !== 0 || cdStartDisk !== 0 || totalEntries === 0xffff || cdOffset === 0xffffffff) {
+    throw new TaskStagingRefused('multi-disk or Zip64 archives are not supported for benchmark tasks', 400);
+  }
+  if (totalEntries > MAX_ZIP_ENTRIES) {
+    throw new TaskStagingRefused(
+      `.zip archive contains ${totalEntries} entries; maximum allowed is ${MAX_ZIP_ENTRIES}`,
+      400
+    );
+  }
+  if (cdOffset + cdSize > eocdOffset) {
+    throw new TaskStagingRefused('invalid .zip archive: corrupt central directory bounds', 400);
+  }
+
+  const out: Array<{ path: string; bytes: Buffer }> = [];
+  let cursor = cdOffset;
+  let totalUncompressed = 0;
+  let totalInflated = 0;
+
+  for (let i = 0; i < totalEntries; i++) {
+    if (cursor + 46 > eocdOffset || zipBytes.readUInt32LE(cursor) !== ZIP_CEN_SIG) {
+      throw new TaskStagingRefused('invalid .zip archive: corrupt central directory entry', 400);
+    }
+    const flags = zipBytes.readUInt16LE(cursor + 8);
+    const method = zipBytes.readUInt16LE(cursor + 10);
+    const compSize = zipBytes.readUInt32LE(cursor + 20);
+    const uncompSize = zipBytes.readUInt32LE(cursor + 24);
+    const nameLen = zipBytes.readUInt16LE(cursor + 28);
+    const extraLen = zipBytes.readUInt16LE(cursor + 30);
+    const commentLen = zipBytes.readUInt16LE(cursor + 32);
+    const externalAttr = zipBytes.readUInt32LE(cursor + 38);
+    const localHeaderOffset = zipBytes.readUInt32LE(cursor + 42);
+
+    if ((flags & 0x01) !== 0) {
+      throw new TaskStagingRefused('encrypted .zip entries are forbidden in benchmark tasks', 400);
+    }
+
+    const nameEnd = cursor + 46 + nameLen;
+    const entryEnd = nameEnd + extraLen + commentLen;
+    if (entryEnd > eocdOffset) {
+      throw new TaskStagingRefused('invalid .zip archive: truncated entry metadata', 400);
+    }
+    const entryName = zipBytes.subarray(cursor + 46, nameEnd).toString('utf8');
+    cursor = entryEnd;
+
+    const unixFileType = (externalAttr >>> 16) & 0xf000;
+    if (unixFileType === 0xa000) {
+      throw new TaskStagingRefused(
+        `symbolic link entry ${JSON.stringify(entryName)} is forbidden in benchmark tasks`,
+        400
+      );
+    }
+    if (entryName.endsWith('/') || unixFileType === 0x4000) continue;
+    if (isIgnoredOsNoisePath(entryName)) continue;
+
+    if (uncompSize > MAX_TASK_FILE_BYTES) {
+      throw new TaskStagingRefused(
+        `invalid ${entryName}: file size (${uncompSize} bytes) exceeds maximum allowed size of ${MAX_TASK_FILE_BYTES} bytes`,
+        400
+      );
+    }
+    totalUncompressed += uncompSize;
+    if (totalUncompressed > MAX_TASK_TOTAL_BYTES) {
+      throw new TaskStagingRefused(
+        `benchmark task total size (${totalUncompressed} bytes) exceeds maximum allowed size of ${MAX_TASK_TOTAL_BYTES} bytes`,
+        400
+      );
+    }
+
+    if (localHeaderOffset + 30 > zipBytes.byteLength || zipBytes.readUInt32LE(localHeaderOffset) !== ZIP_LOC_SIG) {
+      throw new TaskStagingRefused(`invalid .zip archive: corrupt local header for ${JSON.stringify(entryName)}`, 400);
+    }
+    const locNameLen = zipBytes.readUInt16LE(localHeaderOffset + 26);
+    const locExtraLen = zipBytes.readUInt16LE(localHeaderOffset + 28);
+    const dataStart = localHeaderOffset + 30 + locNameLen + locExtraLen;
+    const dataEnd = dataStart + compSize;
+    if (dataEnd > zipBytes.byteLength) {
+      throw new TaskStagingRefused(`invalid .zip archive: truncated file data for ${JSON.stringify(entryName)}`, 400);
+    }
+    const compData = zipBytes.subarray(dataStart, dataEnd);
+    let data: Buffer;
+    if (method === 0) {
+      data = Buffer.from(compData);
+    } else if (method === 8) {
+      try {
+        data = inflateRawSync(compData, { maxOutputLength: MAX_TASK_FILE_BYTES });
+      } catch {
+        throw new TaskStagingRefused(`invalid .zip archive: failed to decompress ${JSON.stringify(entryName)}`, 400);
+      }
+    } else {
+      throw new TaskStagingRefused(
+        `unsupported .zip compression method ${method} for ${JSON.stringify(entryName)} (only stored/deflate allowed)`,
+        400
+      );
+    }
+    totalInflated += data.byteLength;
+    if (totalInflated > MAX_TASK_TOTAL_BYTES) {
+      throw new TaskStagingRefused(
+        `benchmark task decompressed size (${totalInflated} bytes) exceeds maximum allowed size of ${MAX_TASK_TOTAL_BYTES} bytes`,
+        400
+      );
+    }
+    out.push({ path: entryName, bytes: data });
+  }
+  return out;
+}
+
+const utf8StrictDecoder = new TextDecoder('utf-8', { fatal: true });
+
+export function parseTaskNameFromToml(tomlText: string): string | null {
+  const lines = tomlText.split(/\r?\n/);
+  let inTask = false;
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    if (line.startsWith('[')) {
+      inTask = /^\[task\]\s*(#.*)?$/.test(line);
+      continue;
+    }
+    if (inTask) {
+      const m = /^name\s*=\s*"([^"]+)"\s*(#.*)?$/.exec(line) ?? /^name\s*=\s*'([^']+)'\s*(#.*)?$/.exec(line);
+      if (m) return m[1].trim() || null;
+    }
+  }
+  return null;
+}
+
+function slugifySafeId(raw: string, fallback: string): string {
+  const cleaned = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^[^a-z0-9]+/, '')
+    .replace(/-+/g, '-')
+    .replace(/-+$/, '')
+    .slice(0, 64);
+  return cleaned && TASK_SAFE_ID_RE.test(cleaned) ? cleaned : fallback;
+}
+
+export interface NormalizedUploadedTask {
+  files: Array<{ relPath: string; bytes: Buffer; sha256: string }>;
+  filesManifest: Record<string, string>;
+  totalBytes: number;
+  taskName: string | null;
+  suggestedRepo: string;
+  suggestedSlug: string;
+  taskChecksum: string;
+  hasMetricsJson: boolean;
+  usesFromSessionTemplate: boolean;
+}
+
+export function normalizeUploadedTaskFiles(
+  rawFiles: ReadonlyArray<{ path: string; bytes: Buffer }>
+): NormalizedUploadedTask {
+  const filtered = rawFiles
+    .filter((f) => !isIgnoredOsNoisePath(f.path))
+    .map((f) => ({ path: f.path.replace(/\\/g, '/').replace(/^\.\//, ''), bytes: f.bytes }));
+
+  if (filtered.length === 0) {
+    throw new TaskStagingRefused('uploaded benchmark task contains no files', 400);
+  }
+
+  // Strip a single common wrapper directory (e.g. `my-task/task.toml` -> `task.toml`) when present.
+  let rootPrefix = '';
+  const hasRootToml = filtered.some((f) => f.path === 'task.toml');
+  if (!hasRootToml) {
+    const firstSegments = new Set(filtered.map((f) => (f.path.includes('/') ? f.path.split('/', 1)[0] : '')));
+    if (firstSegments.size === 1) {
+      const sole = Array.from(firstSegments)[0];
+      if (sole && filtered.some((f) => f.path === `${sole}/task.toml`)) {
+        rootPrefix = `${sole}/`;
+      }
+    }
+  }
+
+  const normalized: Array<{ relPath: string; bytes: Buffer; sha256: string }> = [];
+  const seen = new Set<string>();
+  let totalBytes = 0;
+
+  for (const item of filtered) {
+    const stripped = rootPrefix && item.path.startsWith(rootPrefix) ? item.path.slice(rootPrefix.length) : item.path;
+    const relPath = validateTaskRelPath(stripped, 'uploaded task');
+    if (seen.has(relPath)) {
+      throw new TaskStagingRefused(`duplicate file path in uploaded task: ${relPath}`, 400);
+    }
+    seen.add(relPath);
+    if (item.bytes.byteLength > MAX_TASK_FILE_BYTES) {
+      throw new TaskStagingRefused(
+        `file ${JSON.stringify(relPath)} (${item.bytes.byteLength} bytes) exceeds maximum file size of ${MAX_TASK_FILE_BYTES} bytes`,
+        400
+      );
+    }
+    totalBytes += item.bytes.byteLength;
+    if (totalBytes > MAX_TASK_TOTAL_BYTES) {
+      throw new TaskStagingRefused(
+        `uploaded task total size (${totalBytes} bytes) exceeds maximum allowed size of ${MAX_TASK_TOTAL_BYTES} bytes`,
+        400
+      );
+    }
+
+    // Condition 2: uploaded tasks are UTF-8 text-only by design (matches benchmark_gen.py:598).
+    let text: string;
+    try {
+      text = utf8StrictDecoder.decode(item.bytes);
+    } catch {
+      throw new TaskStagingRefused(
+        `${relPath}: binary or non-UTF-8 files are not supported — uploaded benchmark tasks are UTF-8 text-only (construct binary fixtures inside environment/Dockerfile instead)`,
+        400
+      );
+    }
+    if (hasDisallowedControlChar(text)) {
+      throw new TaskStagingRefused(`${relPath}: contains disallowed NUL or control characters (UTF-8 text-only)`, 400);
+    }
+
+    const baseName = relPath.split('/').pop()?.toLowerCase() ?? '';
+    if (baseName.includes('compose') && (baseName.endsWith('.yml') || baseName.endsWith('.yaml'))) {
+      throw new TaskStagingRefused(`docker-compose file is not allowed in an uploaded task: ${relPath}`, 400);
+    }
+
+    normalized.push({ relPath, bytes: item.bytes, sha256: sha256Hex(item.bytes) });
+  }
+
+  if (normalized.length > MAX_TASK_FILES) {
+    throw new TaskStagingRefused(
+      `uploaded task has ${normalized.length} files; maximum allowed is ${MAX_TASK_FILES}`,
+      400
+    );
+  }
+
+  for (const req of REQUIRED_CORE_TASK_FILES) {
+    if (!seen.has(req)) {
+      throw new TaskStagingRefused(`uploaded task is missing required file: ${req}`, 400);
+    }
+  }
+  for (const forbidden of ['tests/prove_three_point.py', 'tests/Dockerfile']) {
+    if (seen.has(forbidden)) {
+      throw new TaskStagingRefused(`${forbidden} is not allowed in an uploaded task`, 400);
+    }
+  }
+
+  normalized.sort((a, b) => (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0));
+  const filesManifest: Record<string, string> = {};
+  for (const f of normalized) {
+    filesManifest[f.relPath] = f.sha256;
+  }
+
+  const tomlEntry = normalized.find((f) => f.relPath === 'task.toml');
+  const taskName = tomlEntry ? parseTaskNameFromToml(tomlEntry.bytes.toString('utf8')) : null;
+
+  let suggestedRepo = 'custom';
+  let suggestedSlug = rootPrefix ? slugifySafeId(rootPrefix.slice(0, -1), 'custom-task') : 'custom-task';
+  if (taskName && taskName.includes('/')) {
+    const [rawRepo, rawSlug] = taskName.split('/', 2);
+    suggestedRepo = slugifySafeId(rawRepo, 'custom');
+    suggestedSlug = slugifySafeId(rawSlug, suggestedSlug);
+  } else if (taskName) {
+    suggestedSlug = slugifySafeId(taskName, suggestedSlug);
+  }
+
+  return {
+    files: normalized,
+    filesManifest,
+    totalBytes,
+    taskName,
+    suggestedRepo,
+    suggestedSlug,
+    taskChecksum: computeHarborTaskChecksum(filesManifest),
+    hasMetricsJson: seen.has('tests/metrics.json'),
+    usesFromSessionTemplate: seen.has('tests/verify.sh') || seen.has('tests/run_tests.py'),
+  };
+}
+
+// ---- Suites & Custom Tasks listing (with honest proof status from harbor_trials) ----
+
+export function parseInputsManifestEntries(raw: string): Array<{ mode: string; sha256: string; path: string }> {
+  const out: Array<{ mode: string; sha256: string; path: string }> = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const m = /^(\d{6})\s+([0-9a-f]{64})\s+(.+)$/.exec(trimmed);
+    if (m) {
+      out.push({ mode: m[1], sha256: m[2], path: m[3] });
+    }
+  }
+  return out;
+}
+
+export function parseSimpleSuiteTaskPaths(yamlText: string): string[] {
+  const paths: string[] = [];
+  for (const rawLine of yamlText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const m = /^(?:-\s*)?path\s*:\s*(?:"([^"]+)"|'([^']+)'|([^\s#]+))/.exec(line);
+    if (m) {
+      const val = (m[1] ?? m[2] ?? m[3] ?? '').trim();
+      if (val && !paths.includes(val)) paths.push(val);
+    }
+  }
+  return paths;
+}
+
+function asFiniteNumber(v: unknown): number | null {
+  if (typeof v === 'number' && Number.isFinite(v)) return v;
+  if (typeof v === 'string' && v.trim()) {
+    const n = Number(v.trim());
+    if (Number.isFinite(n)) return n;
+  }
+  return null;
+}
+
+function asTrimmedString(v: unknown): string | null {
+  if (typeof v === 'string') {
+    const t = v.trim();
+    return t ? t : null;
+  }
+  if (typeof v === 'number' && Number.isFinite(v)) {
+    return String(v);
+  }
+  return null;
+}
+
+export function normalizeProfileSuiteRole(raw: string | null): 'value' | 'guard' | 'diagnostic' | null {
+  if (!raw) return null;
+  const lower = raw.trim().toLowerCase();
+  if (lower === 'value') return 'value';
+  if (lower === 'guard') return 'guard';
+  if (lower === 'diagnostic' || lower === 'targeted') return 'diagnostic';
+  return null;
+}
+
+export function parseSuiteProfileYamlStrict(raw: string): BenchmarkSuiteProfileSummary {
+  const doc = parsePlainKitYaml(raw);
+  const rawRole = asTrimmedString(doc.suite_role);
+  const suiteRole = normalizeProfileSuiteRole(rawRole);
+  const margin = asFiniteNumber(doc.margin);
+  const marginRationale = asTrimmedString(doc.margin_rationale);
+  const power = asFiniteNumber(doc.power) ?? asFiniteNumber(doc.planned_power);
+  const targetGain = asFiniteNumber(doc.target_gain);
+  const preRegDigest = asTrimmedString(doc.pre_registration_digest);
+  const anchors = Array.isArray(doc.anchors)
+    ? doc.anchors
+        .filter((x): x is string => typeof x === 'string')
+        .map((x) => x.trim())
+        .filter(Boolean)
+    : null;
+
+  let sampleManifest: BenchmarkSuiteProfileSummary['sample_manifest'] = null;
+  if (isObj(doc.sample_manifest)) {
+    const drawCountRaw = asFiniteNumber(doc.sample_manifest.draw_count);
+    sampleManifest = {
+      seed: asTrimmedString(doc.sample_manifest.seed),
+      draw_count: drawCountRaw !== null && Number.isInteger(drawCountRaw) ? drawCountRaw : null,
+      selection_rule: asTrimmedString(doc.sample_manifest.selection_rule),
+    };
+  }
+
+  return {
+    suite_role: suiteRole,
+    raw_suite_role: rawRole,
+    margin,
+    margin_rationale: marginRationale,
+    power,
+    target_gain: targetGain,
+    pre_registration_digest: preRegDigest,
+    anchors,
+    sample_manifest: sampleManifest,
+    guard_catch_15pt: asFiniteNumber(doc.guard_catch_15pt),
+    false_approve_rate: asFiniteNumber(doc.false_approve_rate),
+    false_block_rate: asFiniteNumber(doc.false_block_rate),
+    guard_false_alarm_rate: asFiniteNumber(doc.guard_false_alarm_rate),
+  };
+}
+
+export function parseSuiteProfileYaml(raw: string): BenchmarkSuiteProfileSummary | null {
+  try {
+    return parseSuiteProfileYamlStrict(raw);
+  } catch {
+    return null;
+  }
+}
+
+export function parseActiveEvalSuiteFromKitYaml(kitYamlText: string): string {
+  const lines = kitYamlText.split(/\r?\n/);
+  let inBundles = false;
+  let inEvals = false;
+  for (const rawLine of lines) {
+    if (!rawLine.trim() || rawLine.trim().startsWith('#')) continue;
+    const indent = rawLine.length - rawLine.trimStart().length;
+    const trimmed = rawLine.trim();
+    if (indent === 0) {
+      inBundles = trimmed === 'bundles:';
+      inEvals = false;
+      continue;
+    }
+    if (inBundles && indent === 2) {
+      inEvals = trimmed === 'evals:';
+      continue;
+    }
+    if (inEvals && indent >= 4) {
+      const m = /^eval_suite\s*:\s*(?:"([^"]+)"|'([^']+)'|([^\s#]+))/.exec(trimmed);
+      if (m) {
+        const val = (m[1] ?? m[2] ?? m[3] ?? '').trim();
+        if (val) return val;
+      }
+    }
+  }
+  return 'suites/calibrated.yaml';
+}
+
+export interface ProofStatusRow {
+  taskName: string;
+  taskChecksum: string;
+  oraclePassed: boolean;
+  nopFailed: boolean;
+  lastOracleAt: string | null;
+  lastNopAt: string | null;
+}
+
+export const TASK_PROOF_STATUS_SQL =
+  'SELECT task_name, task_checksum, ' +
+  "max(CASE WHEN harness = 'oracle' AND reward >= 1.0 THEN 1 ELSE 0 END) AS oracle_passed, " +
+  "max(CASE WHEN harness = 'nop' AND reward <= 0.0 THEN 1 ELSE 0 END) AS nop_failed, " +
+  "CAST(max(CASE WHEN harness = 'oracle' THEN finished_at END) AS STRING) AS last_oracle_at, " +
+  "CAST(max(CASE WHEN harness = 'nop' THEN finished_at END) AS STRING) AS last_nop_at " +
+  "FROM IDENTIFIER(:catalog || '.cap_evals.harbor_trials') " +
+  "WHERE reward_valid = true AND harness IN ('oracle', 'nop') " +
+  'AND task_name IS NOT NULL AND task_checksum IS NOT NULL ' +
+  'GROUP BY task_name, task_checksum';
+
+export async function listBenchmarkSuitesAndTasks(opts: {
+  catalog: string;
+  target: string;
+  kitFolder: string;
+  apiCall: ApiCall;
+  runSql: SqlRunner;
+}): Promise<BenchmarkSuitesResponse> {
+  if (!PLAIN_CATALOG_RE.test(opts.catalog) || !ENV_NAME_RE.test(opts.target)) {
+    return {
+      activeEvalSuite: 'suites/calibrated.yaml',
+      suites: SHIPPED_DEFAULT_SUITES.map((s) => ({
+        suitePath: s.suitePath,
+        suiteName: s.suiteName,
+        group: s.suitePath === 'suites/calibrated.yaml' ? 'general' : 'shipped',
+        isActiveDefault: s.suitePath === 'suites/calibrated.yaml',
+        isEditable: false,
+        tasks: [],
+        unprovenTasks: [],
+      })),
+      customTasks: [],
+      installInputsDigest: null,
+      proofQueryError: null,
+      problem: `Invalid catalog or target environment (${opts.catalog}/${opts.target}).`,
+    };
+  }
+
+  const recRes = await readInstallRecord(opts.apiCall, opts.kitFolder, opts.catalog);
+  if (!recRes.ok || recRes.record === null) {
+    return {
+      activeEvalSuite: 'suites/calibrated.yaml',
+      suites: SHIPPED_DEFAULT_SUITES.map((s) => ({
+        suitePath: s.suitePath,
+        suiteName: s.suiteName,
+        group: s.suitePath === 'suites/calibrated.yaml' ? 'general' : 'shipped',
+        isActiveDefault: s.suitePath === 'suites/calibrated.yaml',
+        isEditable: false,
+        tasks: [],
+        unprovenTasks: [],
+      })),
+      customTasks: [],
+      installInputsDigest: null,
+      proofQueryError: null,
+      problem: recRes.ok ? `Install record not found at ${installRecordPath(opts.kitFolder)}.` : recRes.error,
+    };
+  }
+
+  const installedDigest = recRes.record.inputsDigest;
+  if (!installedDigest || !SHA256_RE.test(installedDigest)) {
+    return {
+      activeEvalSuite: 'suites/calibrated.yaml',
+      suites: SHIPPED_DEFAULT_SUITES.map((s) => ({
+        suitePath: s.suitePath,
+        suiteName: s.suiteName,
+        group: s.suitePath === 'suites/calibrated.yaml' ? 'general' : 'shipped',
+        isActiveDefault: s.suitePath === 'suites/calibrated.yaml',
+        isEditable: false,
+        tasks: [],
+        unprovenTasks: [],
+      })),
+      customTasks: [],
+      installInputsDigest: null,
+      proofQueryError: null,
+      problem: null,
+    };
+  }
+
+  const inputsRoot = `/Volumes/${opts.catalog}/cap_ops/inputs/${opts.target}/${installedDigest}`;
+  const readVolText = async (volPath: string): Promise<string | null> => {
+    try {
+      const rows = await opts.runSql(
+        `SELECT value FROM read_files('${volPath}', format => 'text', wholeText => true) LIMIT 1`
+      );
+      return typeof rows[0]?.[0] === 'string' ? rows[0][0] : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const [kitYamlText, manifestText] = await Promise.all([
+    readVolText(`${inputsRoot}/config/${opts.target}/kit.yaml`),
+    readVolText(`${inputsRoot}/INPUTS`),
+  ]);
+
+  const activeEvalSuite = kitYamlText ? parseActiveEvalSuiteFromKitYaml(kitYamlText) : 'suites/calibrated.yaml';
+  const manifestEntries = manifestText ? parseInputsManifestEntries(manifestText) : [];
+
+  // Group installed custom tasks by `<repo>/<slug>` and collect their file SHA-256 maps directly from INPUTS.
+  const taskFilesByKey = new Map<string, { taskRepo: string; taskSlug: string; files: Map<string, string> }>();
+  const customSuitePaths: string[] = [];
+  const suitePrefix = `evals/harbor/envs/${opts.target}/suites/`;
+
+  for (const entry of manifestEntries) {
+    if (entry.path.startsWith('evals/harbor/tasks/')) {
+      const rest = entry.path.slice('evals/harbor/tasks/'.length);
+      const parts = rest.split('/');
+      if (parts.length >= 3) {
+        const [taskRepo, taskSlug, ...fileParts] = parts;
+        if (TASK_SAFE_ID_RE.test(taskRepo) && TASK_SAFE_ID_RE.test(taskSlug)) {
+          const key = `${taskRepo}/${taskSlug}`;
+          let bucket = taskFilesByKey.get(key);
+          if (!bucket) {
+            bucket = { taskRepo, taskSlug, files: new Map() };
+            taskFilesByKey.set(key, bucket);
+          }
+          bucket.files.set(fileParts.join('/'), entry.sha256);
+        }
+      }
+    } else if (
+      entry.path.startsWith(suitePrefix) &&
+      entry.path.endsWith('.yaml') &&
+      !entry.path.endsWith('.profile.yaml')
+    ) {
+      const relSuite = entry.path.slice('evals/harbor/'.length);
+      if (!customSuitePaths.includes(relSuite)) {
+        customSuitePaths.push(relSuite);
+      }
+    }
+  }
+  customSuitePaths.sort();
+
+  // Parallel reads: custom suite YAMLs + optional .profile.yaml, shipped .profile.yaml, custom task.tomls, and harbor_trials proof status.
+  const suiteReadPromise = Promise.all(
+    customSuitePaths.map(async (relSuite) => {
+      const profileRel = relSuite.replace(/\.yaml$/, '.profile.yaml');
+      const [txt, profileTxt] = await Promise.all([
+        readVolText(`${inputsRoot}/evals/harbor/${relSuite}`),
+        readVolText(`${inputsRoot}/evals/harbor/${profileRel}`),
+      ]);
+      return {
+        relSuite,
+        tasks: txt ? parseSimpleSuiteTaskPaths(txt) : [],
+        profile: profileTxt ? parseSuiteProfileYaml(profileTxt) : null,
+      };
+    })
+  );
+
+  const shippedProfilePromise = Promise.all(
+    SHIPPED_DEFAULT_SUITES.map(async (shipped) => {
+      const profileRel = shipped.suitePath.replace(/\.yaml$/, '.profile.yaml');
+      const profileTxt = await readVolText(`${inputsRoot}/evals/harbor/${profileRel}`);
+      return [shipped.suitePath, profileTxt ? parseSuiteProfileYaml(profileTxt) : null] as const;
+    })
+  );
+
+  const taskKeys = Array.from(taskFilesByKey.keys()).sort();
+  const tomlReadPromise = Promise.all(
+    taskKeys.map(async (key) => {
+      const txt = await readVolText(`${inputsRoot}/evals/harbor/tasks/${key}/task.toml`);
+      return { key, taskName: txt ? parseTaskNameFromToml(txt) : null };
+    })
+  );
+
+  let proofQueryError: string | null = null;
+  const proofMap = new Map<string, ProofStatusRow>();
+  const proofPromise = (async () => {
+    if (taskKeys.length === 0) return;
+    try {
+      const rows = await opts.runSql(TASK_PROOF_STATUS_SQL, { catalog: opts.catalog });
+      for (const r of rows) {
+        const tName = (r[0] ?? '').trim();
+        const tChecksum = (r[1] ?? '').trim().toLowerCase();
+        if (!tName || !tChecksum) continue;
+        const row: ProofStatusRow = {
+          taskName: tName,
+          taskChecksum: tChecksum,
+          oraclePassed: Number(r[2] ?? 0) >= 1,
+          nopFailed: Number(r[3] ?? 0) >= 1,
+          lastOracleAt: r[4] && String(r[4]).trim() ? String(r[4]).trim() : null,
+          lastNopAt: r[5] && String(r[5]).trim() ? String(r[5]).trim() : null,
+        };
+        proofMap.set(`${tName}\0${tChecksum}`, row);
+        // Also index by checksum alone in case task_name differs slightly in display
+        if (!proofMap.has(`\0${tChecksum}`)) {
+          proofMap.set(`\0${tChecksum}`, row);
+        }
+      }
+    } catch (e) {
+      proofQueryError = `Could not query oracle/nop proof status from harbor_trials: ${errorMessage(e)}`;
+    }
+  })();
+
+  const [suiteContents, shippedProfileEntries, tomlContents] = await Promise.all([
+    suiteReadPromise,
+    shippedProfilePromise,
+    tomlReadPromise,
+    proofPromise,
+  ]);
+  const shippedProfileByPath = new Map(shippedProfileEntries);
+  const taskNameByKey = new Map(tomlContents.map((x) => [x.key, x.taskName]));
+
+  // Map taskRelPath -> suites containing it
+  const suitesByTaskRel = new Map<string, string[]>();
+  for (const sc of suiteContents) {
+    for (const tp of sc.tasks) {
+      const list = suitesByTaskRel.get(tp) ?? [];
+      if (!list.includes(sc.relSuite)) list.push(sc.relSuite);
+      suitesByTaskRel.set(tp, list);
+    }
+  }
+
+  const customTasks: CustomTaskEntry[] = [];
+  const customTaskByRel = new Map<string, CustomTaskEntry>();
+  for (const key of taskKeys) {
+    const bucket = taskFilesByKey.get(key)!;
+    const taskRelPath = `tasks/${bucket.taskRepo}/${bucket.taskSlug}`;
+    const taskName = taskNameByKey.get(key) ?? null;
+    const taskChecksum = computeHarborTaskChecksum(bucket.files);
+    const proof =
+      (taskName ? proofMap.get(`${taskName}\0${taskChecksum}`) : undefined) ?? proofMap.get(`\0${taskChecksum}`);
+    const oraclePassed = proof?.oraclePassed ?? false;
+    const nopFailed = proof?.nopFailed ?? false;
+    const entry: CustomTaskEntry = {
+      taskRepo: bucket.taskRepo,
+      taskSlug: bucket.taskSlug,
+      taskRelPath,
+      taskName,
+      taskChecksum,
+      proofStatus: oraclePassed && nopFailed ? 'proven' : 'not_proven',
+      oraclePassed,
+      nopFailed,
+      lastOracleAt: proof?.lastOracleAt ?? null,
+      lastNopAt: proof?.lastNopAt ?? null,
+      suites: suitesByTaskRel.get(taskRelPath) ?? [],
+    };
+    customTasks.push(entry);
+    customTaskByRel.set(taskRelPath, entry);
+  }
+
+  const suites: BenchmarkSuiteSummary[] = [];
+  const seenSuitePaths = new Set<string>();
+
+  for (const sc of suiteContents) {
+    const fileName = sc.relSuite.split('/').pop() ?? sc.relSuite;
+    const suiteName = fileName.endsWith('.yaml') ? fileName.slice(0, -'.yaml'.length) : fileName;
+    const isActiveDefault = sc.relSuite === activeEvalSuite;
+    const unprovenTasks = sc.tasks
+      .map((tp) => customTaskByRel.get(tp))
+      .filter((t): t is CustomTaskEntry => Boolean(t && t.proofStatus === 'not_proven'))
+      .map((t) => t.taskName ?? t.taskRelPath);
+    suites.push({
+      suitePath: sc.relSuite,
+      suiteName,
+      group: isActiveDefault ? 'general' : 'targeted',
+      isActiveDefault,
+      isEditable: true,
+      tasks: sc.tasks,
+      unprovenTasks,
+      profile: sc.profile,
+    });
+    seenSuitePaths.add(sc.relSuite);
+  }
+
+  for (const shipped of SHIPPED_DEFAULT_SUITES) {
+    if (seenSuitePaths.has(shipped.suitePath)) continue;
+    const isActiveDefault = shipped.suitePath === activeEvalSuite;
+    suites.push({
+      suitePath: shipped.suitePath,
+      suiteName: shipped.suiteName,
+      group: isActiveDefault ? 'general' : 'shipped',
+      isActiveDefault,
+      isEditable: false,
+      tasks: [],
+      unprovenTasks: [],
+      profile: shippedProfileByPath.get(shipped.suitePath) ?? null,
+    });
+  }
+
+  // Sort: Active default first, then general, then targeted, then shipped.
+  const groupOrder: Record<BenchmarkSuiteSummary['group'], number> = { general: 0, targeted: 1, shipped: 2 };
+  suites.sort((a, b) => {
+    if (a.isActiveDefault !== b.isActiveDefault) return a.isActiveDefault ? -1 : 1;
+    if (groupOrder[a.group] !== groupOrder[b.group]) return groupOrder[a.group] - groupOrder[b.group];
+    return a.suitePath < b.suitePath ? -1 : a.suitePath > b.suitePath ? 1 : 0;
+  });
+
+  return {
+    activeEvalSuite,
+    suites,
+    customTasks,
+    installInputsDigest: installedDigest,
+    proofQueryError,
+    problem: null,
+  };
+}
+
+// ---- Express route registration ----
+
+export interface TaskStagingRouteDeps {
+  stagedTaskStore?: StagedTaskStore;
+  oboApiCall?: ApiCall;
+  oboRunSql?: SqlRunner;
+  putVolumeFile?: (volumePath: string, bytes: Buffer, opts?: { overwrite?: boolean }) => Promise<void>;
+  getCurrentUser?: (runSql: SqlRunner, req: Request) => Promise<string>;
+}
+
+async function resolveOboUser(runSql: SqlRunner, req: Request): Promise<string> {
+  try {
+    const rows = await runSql('SELECT current_user()');
+    const u = (rows[0]?.[0] ?? '').trim();
+    if (u) return u;
+  } catch {
+    // Fall back to verified proxy header only if SQL unavailable
+  }
+  const hdr = (req.header('x-forwarded-email') ?? '').trim();
+  if (hdr) return hdr;
+  throw new TaskStagingRefused('signed-in user identity could not be verified for task staging', 401);
+}
+
+function sameOriginGuard(req: Request, res: Response, next: NextFunction): void {
+  const origin = req.header('origin');
+  const host = req.header('host');
+  if (origin && host) {
+    try {
+      const originHost = new URL(origin).host;
+      if (originHost !== host) {
+        res.status(403).json({ error: 'Cross-origin POST rejected.' });
+        return;
+      }
+    } catch {
+      res.status(403).json({ error: 'Invalid Origin header.' });
+      return;
+    }
+  }
+  next();
+}
+
+export function registerTaskStagingRoutes(
+  app: Application,
+  asUser: AsUser,
+  env: KitEnv & { warehouse: string },
+  deps: TaskStagingRouteDeps = {}
+): { stagedTaskStore: StagedTaskStore } {
+  const stagedTaskStore = deps.stagedTaskStore ?? new StagedTaskStore();
+
+  const makeOboApiCall = (): ApiCall =>
+    deps.oboApiCall ?? ((method, path, query, body) => databricksRequest(method, path, query, body));
+
+  const makeOboRunSql = (): SqlRunner =>
+    deps.oboRunSql ??
+    ((statement, params) => {
+      if (!env.warehouse) {
+        throw new TaskStagingRefused('DATABRICKS_WAREHOUSE_ID is not configured', 503);
+      }
+      return runSqlStatement(env.warehouse, statement, params, makeOboApiCall());
+    });
+
+  app.get('/api/cc/benchmarks/suites', async (req, res) => {
+    try {
+      const payload = await asUser(req, () =>
+        listBenchmarkSuitesAndTasks({
+          catalog: env.catalog,
+          target: env.target,
+          kitFolder: env.kitFolder,
+          apiCall: makeOboApiCall(),
+          runSql: makeOboRunSql(),
+        })
+      );
+      res.json(payload);
+    } catch (e) {
+      if (e instanceof TaskStagingRefused) {
+        res.status(e.status).json({ error: e.message, nextAction: e.nextAction });
+        return;
+      }
+      const kind = classifyDatabricksError(e);
+      res.status(kind === 'permission_denied' ? 403 : 502).json({
+        error: errorMessage(e),
+        nextAction:
+          kind === 'permission_denied'
+            ? nextActionForPermission(e, { catalog: env.catalog, kitFolder: env.kitFolder })
+            : undefined,
+      });
+    }
+  });
+
+  app.post('/api/cc/benchmarks/stage-task', sameOriginGuard, async (req, res) => {
+    try {
+      const body = req.body as unknown;
+      if (!isObj(body)) {
+        throw new TaskStagingRefused('request body must be a JSON object', 400);
+      }
+      if (!PLAIN_CATALOG_RE.test(env.catalog)) {
+        throw new TaskStagingRefused(`invalid catalog ${JSON.stringify(env.catalog)}`, 400);
+      }
+
+      let rawEntries: Array<{ path: string; bytes: Buffer }>;
+      if (typeof body.zipBase64 === 'string' && body.zipBase64.trim()) {
+        const zipBuf = Buffer.from(body.zipBase64.trim(), 'base64');
+        rawEntries = extractTaskZipEntries(zipBuf);
+      } else if (Array.isArray(body.files) && body.files.length > 0) {
+        if (body.files.length > MAX_TASK_FILES) {
+          throw new TaskStagingRefused(
+            `uploaded task has ${body.files.length} files; maximum allowed is ${MAX_TASK_FILES}`,
+            400
+          );
+        }
+        rawEntries = [];
+        for (const item of body.files) {
+          if (!isObj(item) || typeof item.path !== 'string' || typeof item.contentBase64 !== 'string') {
+            throw new TaskStagingRefused('each file entry must have string path and contentBase64', 400);
+          }
+          rawEntries.push({ path: item.path, bytes: Buffer.from(item.contentBase64, 'base64') });
+        }
+      } else {
+        throw new TaskStagingRefused('provide either zipBase64 or a non-empty files array', 400);
+      }
+
+      const normalized = normalizeUploadedTaskFiles(rawEntries);
+
+      const staged = await asUser(req, async () => {
+        const runSql = makeOboRunSql();
+        const userId = deps.getCurrentUser ? await deps.getCurrentUser(runSql, req) : await resolveOboUser(runSql, req);
+        const userHash = stagingUserHashOf(userId);
+        const stagingId = generateTaskStagingId();
+        const putFile =
+          deps.putVolumeFile ??
+          ((volumePath: string, bytes: Buffer) =>
+            putVolumeFileAsUser({
+              workspaceUrl: env.workspaceUrl,
+              volumePath,
+              catalog: env.catalog,
+              body: bytes,
+              authenticate: (headers) => getExecutionContext().client.config.authenticate(headers),
+            }));
+
+        for (const f of normalized.files) {
+          const volPath = taskStagingVolumePath(env.catalog, userHash, stagingId, f.relPath);
+          await putFile(volPath, f.bytes, { overwrite: false });
+        }
+
+        const volumePrefix = `/Volumes/${env.catalog}/cap_evals/benchmark_sessions/_tasks_staging/${userHash}/${stagingId}`;
+        return stagedTaskStore.put({
+          stagingId,
+          userId,
+          stagingUserHash: userHash,
+          catalog: env.catalog,
+          target: env.target,
+          suggestedRepo: normalized.suggestedRepo,
+          suggestedSlug: normalized.suggestedSlug,
+          taskName: normalized.taskName,
+          taskChecksum: normalized.taskChecksum,
+          files: normalized.files.map((f) => ({ relPath: f.relPath, bytes: f.bytes.byteLength, sha256: f.sha256 })),
+          filesManifest: normalized.filesManifest,
+          totalBytes: normalized.totalBytes,
+          hasMetricsJson: normalized.hasMetricsJson,
+          usesFromSessionTemplate: normalized.usesFromSessionTemplate,
+          volumePrefix,
+        });
+      });
+
+      res.status(201).json({ staged: toStagedTaskSummary(staged) });
+    } catch (e) {
+      if (e instanceof TaskStagingRefused) {
+        res.status(e.status).json({ error: e.message, nextAction: e.nextAction });
+        return;
+      }
+      const kind = classifyDatabricksError(e);
+      if (kind === 'permission_denied') {
+        res.status(403).json({
+          error: `Permission denied staging benchmark task: ${errorMessage(e)}`,
+          nextAction: `Ask a workspace admin to add your account to the approvers group (grants WRITE_VOLUME on ${env.catalog}.cap_evals.benchmark_sessions).`,
+        });
+        return;
+      }
+      res.status(502).json({ error: errorMessage(e) });
+    }
+  });
+
+  return { stagedTaskStore };
+}

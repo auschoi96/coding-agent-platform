@@ -293,6 +293,14 @@ declare module "@databricks/appkit-ui/react" {
           baseline_pass_at_1: number;
           /** Mean per-task difference in pass rate against the baseline. */
           delta: number;
+          /** @sqlType DOUBLE */
+          ci_low: number;
+          /** @sqlType DOUBLE */
+          ci_high: number;
+          /** Tasks with at least one counted trial: valid, with a reward, and no fallback. */
+          tasks: number;
+          /** Tasks that passed every valid baseline trial and failed in this run. */
+          stable_tasks_broken: unknown[];
           /** @sqlType BIGINT */
           valid_trials: number;
           /** Trials whose reward doesn't measure the agent, first attempts of re-run trials included. */
@@ -310,9 +318,51 @@ declare module "@databricks/appkit-ui/react" {
           /** @sqlType STRING */
           card_margin: string;
           /** @sqlType STRING */
+          card_broken: string;
+          /** @sqlType STRING */
+          card_broken_kinds: string | null;
+          /** @sqlType STRING */
           card_comparison: string;
           /** @sqlType STRING */
           card_arm: string;
+          /** @sqlType STRING */
+          card_cross_time_caveat: string;
+          /** @sqlType STRING */
+          measurement_group: string;
+          /** @sqlType STRING */
+          suite_role: string;
+          /** @sqlType STRING */
+          launch_mode: string;
+          /** @sqlType STRING */
+          pre_registered_claim: string;
+          /** @sqlType STRING */
+          planned_power: string;
+          /** @sqlType STRING */
+          guard_catch_15pt: string;
+          /** @sqlType STRING */
+          sample_seed: string;
+          /** @sqlType STRING */
+          sample_draws: string;
+          /** @sqlType STRING */
+          measurement_group_roles: string;
+          /** @sqlType STRING */
+          false_approve_rate: string;
+          /** @sqlType STRING */
+          false_block_rate: string;
+          /** @sqlType STRING */
+          guard_false_alarm_rate: string;
+          /** @sqlType STRING */
+          card_tie_kind: string;
+          /** @sqlType STRING */
+          card_tie_task: string;
+          /** @sqlType STRING */
+          card_tie_score: string;
+          /** @sqlType STRING */
+          card_tie_n: string;
+          /** @sqlType STRING */
+          card_tie_n_min: string;
+          /** @sqlType STRING */
+          card_tie_margin_points: string;
         }>;
       };
     gateway_24h: {
@@ -523,6 +573,19 @@ declare module "@databricks/appkit-ui/react" {
           currency_code: string;
         }>;
       };
+    partial_group_launches: {
+        name: "partial_group_launches";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+        };
+        result: Array<{
+          /** @sqlType STRING */
+          measurement_group: string;
+          /** @sqlType STRING */
+          partial_launch_summary: string | null;
+        }>;
+      };
     session_failure_clusters: {
         name: "session_failure_clusters";
         parameters: {
@@ -659,6 +722,12 @@ declare module "@databricks/appkit-ui/react" {
           /** @sqlType DOUBLE */
           delta: number | null;
           /** @sqlType DOUBLE */
+          ci_low: number | null;
+          /** @sqlType DOUBLE */
+          ci_high: number | null;
+          /** @sqlType DOUBLE */
+          mde: number | null;
+          /** @sqlType DOUBLE */
           est_list_cost_per_success: number | null;
           /** @sqlType TIMESTAMP */
           gated_at: string | null;
@@ -666,6 +735,12 @@ declare module "@databricks/appkit-ui/react" {
           valid_trials: number | null;
           /** @sqlType BIGINT */
           tasks: number | null;
+          /** @sqlType STRING */
+          suite_role: string | null;
+          /** @sqlType STRING */
+          launch_mode: string | null;
+          /** @sqlType STRING */
+          card_cross_time_caveat: string | null;
           /** @sqlType STRING */
           card_verdict: string | null;
           /** @sqlType STRING */
@@ -726,6 +801,12 @@ declare module "@databricks/appkit-ui/react" {
           /** @sqlType DOUBLE */
           delta: number | null;
           /** @sqlType DOUBLE */
+          ci_low: number | null;
+          /** @sqlType DOUBLE */
+          ci_high: number | null;
+          /** @sqlType DOUBLE */
+          mde: number | null;
+          /** @sqlType DOUBLE */
           est_list_cost_per_success: number | null;
           /** @sqlType TIMESTAMP */
           gated_at: string | null;
@@ -733,6 +814,12 @@ declare module "@databricks/appkit-ui/react" {
           valid_trials: number | null;
           /** @sqlType BIGINT */
           tasks: number | null;
+          /** @sqlType STRING */
+          suite_role: string | null;
+          /** @sqlType STRING */
+          launch_mode: string | null;
+          /** @sqlType STRING */
+          card_cross_time_caveat: string | null;
           /** @sqlType STRING */
           card_verdict: string | null;
           /** @sqlType STRING */
@@ -747,6 +834,65 @@ declare module "@databricks/appkit-ui/react" {
           post_sessions: number;
           /** @sqlType BIGINT */
           post_active_devs: number;
+        }>;
+      };
+    value_non_value_counts: {
+        name: "value_non_value_counts";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+        };
+        result: Array<{
+          /** @sqlType BIGINT */
+          unlabelled_runs: number;
+          /** @sqlType BIGINT */
+          guard_or_diagnostic_runs: number;
+          /** @sqlType BIGINT */
+          other_role_runs: number;
+        }>;
+      };
+    value_sample_draws_latest: {
+        name: "value_sample_draws_latest";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+        };
+        result: Array<{
+          /** @sqlType STRING */
+          draw_id: string;
+          /** @sqlType STRING */
+          suite_name: string;
+          /** @sqlType STRING */
+          seed: string;
+          /** @sqlType TIMESTAMP */
+          drawn_at: string;
+          /** @sqlType BIGINT */
+          requested_n: number;
+          /** @sqlType BIGINT */
+          eligible_n: number;
+          /** @sqlType BIGINT */
+          sampled_n: number;
+          /** @sqlType STRING */
+          pre_registration_digest: string | null;
+          /** @sqlType BIGINT */
+          draw_count: number;
+        }>;
+      };
+    value_sample_review_status: {
+        name: "value_sample_review_status";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+        };
+        result: Array<{
+          /** @sqlType BIGINT */
+          total_drawn: number;
+          /** @sqlType BIGINT */
+          labelled: number;
+          /** @sqlType BIGINT */
+          unlabelled: number;
+          /** @sqlType BIGINT */
+          offline_testable_yes: number;
         }>;
       };
     value_session_outcomes: {
@@ -770,6 +916,17 @@ declare module "@databricks/appkit-ui/react" {
           sampled_judged: number;
         }>;
       };
+    value_suite_builder_presence: {
+        name: "value_suite_builder_presence";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+        };
+        result: Array<{
+          /** @sqlType STRING */
+          table_name: string;
+        }>;
+      };
     value_table_presence: {
         name: "value_table_presence";
         parameters: {
@@ -779,6 +936,27 @@ declare module "@databricks/appkit-ui/react" {
         result: Array<{
           /** @sqlType STRING */
           table_name: string;
+        }>;
+      };
+    task_proof_status: {
+        name: "task_proof_status";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+        };
+        result: Array<{
+          /** @sqlType STRING */
+          task_name: string;
+          /** @sqlType STRING */
+          task_checksum: string;
+          /** @sqlType INT */
+          oracle_passed: number;
+          /** @sqlType INT */
+          nop_failed: number;
+          /** @sqlType TIMESTAMP */
+          last_oracle_at: string | null;
+          /** @sqlType TIMESTAMP */
+          last_nop_at: string | null;
         }>;
       };
     value_work_type_chips: {
@@ -828,6 +1006,12 @@ declare module "@databricks/appkit-ui/react" {
           /** @sqlType DOUBLE */
           delta: number | null;
           /** @sqlType DOUBLE */
+          ci_low: number | null;
+          /** @sqlType DOUBLE */
+          ci_high: number | null;
+          /** @sqlType DOUBLE */
+          mde: number | null;
+          /** @sqlType DOUBLE */
           est_list_cost_per_success: number | null;
           /** @sqlType TIMESTAMP */
           gated_at: string;
@@ -835,6 +1019,14 @@ declare module "@databricks/appkit-ui/react" {
           valid_trials: number | null;
           /** @sqlType BIGINT */
           tasks: number | null;
+          /** @sqlType STRING */
+          suite_role: string | null;
+          /** @sqlType STRING */
+          launch_mode: string | null;
+          /** @sqlType STRING */
+          card_cross_time_caveat: string | null;
+          /** @sqlType STRING */
+          sample_seed: string | null;
           /** @sqlType STRING */
           card_verdict: string | null;
           /** @sqlType STRING */

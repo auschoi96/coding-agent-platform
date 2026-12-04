@@ -104,7 +104,40 @@ export const BASE_REPO_MODEL_SERVICES: Readonly<
 };
 
 const SKILL_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const SKILL_VERSION_RE = /^v[1-9][0-9]*$/;
 const SKILL_FQN_RE = /^([A-Za-z0-9_]+)\.(cap_skills_(?:beta|stable))\.([a-z0-9][a-z0-9._-]*)-(v[0-9]+)$/;
+
+/**
+ * Applied skill overlay glob suffix matching the canonical layout written by
+ * `SkillsUploadCard` / `input-edits.ts` / `draft_change.py` and documented in
+ * `skills/README.md`: `skills/<name>/v<N>/<name>/SKILL.md`.
+ */
+export const APPLIED_SKILLS_GLOB_SUFFIX = 'skills/*/*/*/SKILL.md';
+
+/**
+ * Parses an applied skill `SKILL.md` path (`.../skills/<name>/v<N>/<name>/SKILL.md`)
+ * into `{ skillName, version }`, returning `null` for non-canonical layouts or
+ * mismatched inner folder names.
+ */
+export function parseAppliedSkillPath(filePath: string): { skillName: string; version: string } | null {
+  const parts = filePath.split('/');
+  if (parts.length < 5) return null;
+  const fileName = parts[parts.length - 1] ?? '';
+  const innerName = parts[parts.length - 2] ?? '';
+  const ver = parts[parts.length - 3] ?? '';
+  const sName = parts[parts.length - 4] ?? '';
+  const skillsSeg = parts[parts.length - 5] ?? '';
+  if (
+    fileName !== 'SKILL.md' ||
+    skillsSeg !== 'skills' ||
+    innerName !== sName ||
+    !SKILL_NAME_RE.test(sName) ||
+    !SKILL_VERSION_RE.test(ver)
+  ) {
+    return null;
+  }
+  return { skillName: sName, version: ver };
+}
 const ROLLBACK_KIND_SET: ReadonlySet<string> = new Set<string>(ROLLBACK_PART_KINDS);
 
 class PartsHttpError extends Error {
@@ -723,8 +756,8 @@ export function registerPartsRoutes(
           }
           overlayYamlText = overlayRaw;
 
-          // Optional applied skills/<name>/v<N>/SKILL.md discovery
-          const skillsGlob = `/Volumes/${env.catalog}/cap_ops/inputs/${env.target}/${installedDigest}/skills/*/*/SKILL.md`;
+          // Optional applied skills/<name>/v<N>/<name>/SKILL.md discovery
+          const skillsGlob = `/Volumes/${env.catalog}/cap_ops/inputs/${env.target}/${installedDigest}/${APPLIED_SKILLS_GLOB_SUFFIX}`;
           try {
             const skillRows = await runSqlImpl(
               `SELECT _metadata.file_path, value FROM read_files('${skillsGlob}', format => 'text', wholeText => true) LIMIT 200`
@@ -732,14 +765,12 @@ export function registerPartsRoutes(
             for (const row of skillRows) {
               const filePath = text(row[0]);
               const body = text(row[1]);
-              const parts = filePath.split('/');
-              const ver = parts[parts.length - 2] ?? '';
-              const sName = parts[parts.length - 3] ?? '';
-              if (SKILL_NAME_RE.test(sName) && /^v[0-9]+$/.test(ver)) {
+              const parsed = parseAppliedSkillPath(filePath);
+              if (parsed) {
                 const descMatch = /^description:\s*(.+)$/m.exec(body);
-                repoSkills.set(`${sName}:${ver}`, {
-                  skillName: sName,
-                  version: ver,
+                repoSkills.set(`${parsed.skillName}:${parsed.version}`, {
+                  skillName: parsed.skillName,
+                  version: parsed.version,
                   description: descMatch ? descMatch[1].trim().replace(/^["']|["']$/g, '') : null,
                 });
               }

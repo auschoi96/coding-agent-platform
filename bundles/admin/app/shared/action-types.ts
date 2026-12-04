@@ -10,13 +10,22 @@ export type EvalJobKey = (typeof ALLOWED_EVAL_JOB_KEYS)[number];
 export const ALLOWED_REASONING_EFFORTS = ['low', 'medium', 'high'] as const;
 export type ReasoningEffort = (typeof ALLOWED_REASONING_EFFORTS)[number];
 
+export const ALLOWED_EVAL_SUITE_ROLES = ['value', 'guard', 'diagnostic'] as const;
+export type EvalSuiteRole = (typeof ALLOWED_EVAL_SUITE_ROLES)[number];
+
+export const ALLOWED_PRE_REGISTERED_CLAIMS = ['better', 'safe'] as const;
+export type EvalPreRegisteredClaim = (typeof ALLOWED_PRE_REGISTERED_CLAIMS)[number];
+
+export const MAX_MEASUREMENT_GROUP_SUITES = 3;
+
 export type AppActionErrorCode =
   | 'RUN_NOW_FAILED'
   | 'MISSING_RUN_ID'
   | 'DAILY_CAP_RACE'
   | 'ACTIVE_RUN_RACE'
   | 'ACTIVE_RUN_CHECK_FAILED'
-  | 'JOB_IDENTITY_MISMATCH';
+  | 'JOB_IDENTITY_MISMATCH'
+  | 'PARTIAL_GROUP_LAUNCH';
 
 export const MAX_EVAL_ATTEMPTS = 5;
 export const MAX_EVAL_CONCURRENT = 4;
@@ -55,9 +64,22 @@ export interface EvalArmSpec {
   variant?: string;
 }
 
+export interface SuiteLaunchSpec {
+  suite: string;
+  role: EvalSuiteRole;
+  guard_catch_15pt?: number;
+  false_approve_rate?: number;
+  false_block_rate?: number;
+  guard_false_alarm_rate?: number;
+}
+
 export interface LaunchEvalRunInput {
   job_key: EvalJobKey;
   suite: string;
+  /** E8-launch: 1..3 suites launched as one same-window measurement group (`launch_mode = measure_first`). */
+  suites?: SuiteLaunchSpec[];
+  /** E8-launch: pre-registered claim fixed before launch (`better` | `safe`; defaults to `better`). */
+  pre_registered_claim?: EvalPreRegisteredClaim;
   arms: EvalArmSpec[];
   attempts: number;
   n_concurrent: number;
@@ -99,6 +121,10 @@ export interface ActionConfirmCardData {
   max_launch_usd: number;
   has_invisible_unicode: boolean;
   expires_at: string;
+  trial_only_model_notes?: string[];
+  suites?: SuiteLaunchSpec[];
+  pre_registered_claim?: EvalPreRegisteredClaim;
+  measurement_group_roles?: string;
 }
 
 export interface PrepareActionResponse {
@@ -113,6 +139,27 @@ export interface ConfirmActionRequest {
   acknowledge_unknown_cost?: boolean;
 }
 
+export interface ChildRunResult {
+  suite: string;
+  role: EvalSuiteRole;
+  run_id: string;
+  result_ref: string | null;
+}
+
+export interface FailedChildLaunch {
+  suite: string;
+  role: EvalSuiteRole;
+  error: string;
+}
+
+export interface ChildCancelResult {
+  suite: string;
+  role: EvalSuiteRole;
+  run_id: string;
+  cancelled: boolean;
+  error?: string;
+}
+
 export interface ConfirmActionResponse {
   action_id: string;
   action_name: AppActionName;
@@ -122,6 +169,12 @@ export interface ConfirmActionResponse {
   result_ref: string | null;
   estimated_cost_usd: number | null;
   audit_warning?: string;
+  measurement_group?: string;
+  measurement_group_roles?: string;
+  child_runs?: ChildRunResult[];
+  failed_children?: FailedChildLaunch[];
+  cancel_results?: ChildCancelResult[];
+  partial_launch?: boolean;
 }
 
 export interface AppActionsStatusResponse {

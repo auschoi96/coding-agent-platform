@@ -24,10 +24,15 @@ import { useCatalogAndEnvParams, useCatalogParams } from '@/lib/kit';
 import { useSwrAnalyticsQuery } from '@/lib/swr-query';
 import {
   buildValueHeadlineModel,
+  formatSampleSizeLabel,
   formatSignedPtsOneDecimal,
   formatVerdictBasisDetail,
   hasMixedBasis,
+  isValueSuiteRole,
+  normalizeNonValueCounts,
+  VALUE_SUITES_ONLY,
 } from '@/lib/value-headline';
+import { ON_CHANGE_CROSS_TIME_CAVEAT, rowHasCrossTimeCaveat } from '../../../shared/measurement-group';
 import {
   ago,
   costPerPass,
@@ -103,6 +108,7 @@ export function ValuePage() {
   const activeChangeEffects = hasCiRunsChangeId ? changeEffects : changeEffectsUnlinked;
   const sessionOutcomes = useSwrAnalyticsQuery('value_session_outcomes', params, { autoStart: hasSessionReview });
   const workTypes = useSwrAnalyticsQuery('value_work_types', params, { autoStart: hasGateResults });
+  const nonValueCountsQuery = useSwrAnalyticsQuery('value_non_value_counts', params, { autoStart: hasGateResults });
   const workTypeChips = useSwrAnalyticsQuery('value_work_type_chips', params, { autoStart: hasBenchmarkExamples });
   const adoption = useSwrAnalyticsQuery('value_adoption_7d', params);
   const serviceUsage = useSwrAnalyticsQuery('service_usage_7d', params);
@@ -152,10 +158,13 @@ export function ValuePage() {
         }
       }
 
-      const isCausallyLinked = Boolean(r.verdict_id && r.gate_run_id && r.verdict_id === r.gate_run_id && r.verdict);
+      const isLinkedGateRow = Boolean(r.verdict_id && r.gate_run_id && r.verdict_id === r.gate_run_id && r.verdict);
+      const isCausallyLinked = isLinkedGateRow && isValueSuiteRole(r.suite_role, VALUE_SUITES_ONLY);
+      const isNonValueLinked = isLinkedGateRow && !isCausallyLinked;
       return {
         ...r,
         isCausallyLinked,
+        isNonValueLinked,
         preJudged,
         preDoneShare: preJudged > 0 ? preDone / preJudged : null,
         preCostPerDone: preDone > 0 && preCostCount > 0 ? preCost / preDone : null,
@@ -165,6 +174,12 @@ export function ValuePage() {
       };
     });
   }, [activeChangeEffects.data, outcomeRows]);
+
+  // E10: defensively filter workTypes rows to value suites only (matching value_work_types.obo.sql WHERE suite_role = 'value').
+  const valueWorkTypeRows = useMemo(() => {
+    if (presenceReady && !hasGateResults) return [];
+    return (workTypes.data ?? []).filter((r) => isValueSuiteRole(r.suite_role, VALUE_SUITES_ONLY));
+  }, [hasGateResults, presenceReady, workTypes.data]);
 
   // Group work-type suites (own-work suites sorted first).
   // benchmark_examples is approver-only; if workTypeChips errors or isn't readable, render suites without chips.
@@ -178,7 +193,7 @@ export function ValuePage() {
         }
       }
     }
-    const rows = workTypes.data ?? [];
+    const rows = valueWorkTypeRows;
     const bySuite = new Map<string, typeof rows>();
     for (const r of rows) {
       const suiteKey = r.suite ?? '';
@@ -207,7 +222,7 @@ export function ValuePage() {
       if (a.hasOwnWork !== b.hasOwnWork) return a.hasOwnWork ? -1 : 1;
       return b.latest.gated_at.localeCompare(a.latest.gated_at);
     });
-  }, [hasGateResults, presenceReady, workTypeChips.data, workTypeChips.error, workTypes.data]);
+  }, [hasGateResults, presenceReady, valueWorkTypeRows, workTypeChips.data, workTypeChips.error]);
 
   // Adoption & spend aggregation.
   const adoptionStats = useMemo(() => {
@@ -275,7 +290,8 @@ export function ValuePage() {
   const changeEffectsLoading = tablePresence.loading || activeChangeEffects.loading;
   const panelAError =
     tablePresence.error || activeChangeEffects.error || (hasSessionReview ? sessionOutcomes.error : null);
-  const workTypesLoading = tablePresence.loading || (hasGateResults && workTypes.loading);
+  const workTypesLoading =
+    tablePresence.loading || (hasGateResults && (workTypes.loading || nonValueCountsQuery.loading));
   const workTypesError = tablePresence.error || (hasGateResults ? workTypes.error : null);
   const failureClustersLoading = tablePresence.loading || (hasSessionReview && failureClusters.loading);
   const failureClustersEffectiveError = tablePresence.error || (hasSessionReview ? failureClusters.error : null);
@@ -288,7 +304,7 @@ export function ValuePage() {
   );
 
   // Panel (e): Named benchmark capability metrics from eval_run_metrics joined with value_work_types on run_id.
-  const workTypeRows = workTypes.data;
+  // E10: when VALUE_SUITES_ONLY is active, exclude metric rows from non-value (guard/diagnostic/targeted/unlabelled) runs.
   const benchmarkMetricRows = useMemo(() => {
     if (presenceReady && !hasGateResults) return [];
     if (benchmarkMetricsEffectiveData === null) return null;
@@ -302,8 +318,8 @@ export function ValuePage() {
       }
     }
 
-    const workTypeByRunId = new Map<string, NonNullable<typeof workTypeRows>[number]>();
-    for (const wt of workTypeRows ?? []) {
+    const workTypeByRunId = new Map<string, (typeof valueWorkTypeRows)[number]>();
+    for (const wt of valueWorkTypeRows) {
       if (wt.run_id) workTypeByRunId.set(wt.run_id, wt);
     }
 
@@ -337,6 +353,7 @@ export function ValuePage() {
 
     for (const m of benchmarkMetricsEffectiveData) {
       const wt = workTypeByRunId.get(m.run_id);
+      if (VALUE_SUITES_ONLY && !wt) continue;
       const suiteSlug = wt ? wt.suite_slug || wt.suite || m.run_id : m.run_id;
       const suiteName = wt ? (wt.suite ? wt.suite.replace(/^suites\//, '') : suiteSlug) : m.run_id;
       const key = wt
@@ -413,9 +430,9 @@ export function ValuePage() {
     benchmarkMetricsEffectiveData,
     hasGateResults,
     presenceReady,
+    valueWorkTypeRows,
     workTypeChips.data,
     workTypeChips.error,
-    workTypeRows,
   ]);
 
   const headlineModel = useMemo(() => {
@@ -433,10 +450,16 @@ export function ValuePage() {
         linkedChangeByRunId.set(r.gate_run_id, r.change_id);
       }
     }
+    const nonValueCounts =
+      presenceReady && !hasGateResults
+        ? normalizeNonValueCounts(null)
+        : normalizeNonValueCounts(nonValueCountsQuery.data?.[0]);
     return buildValueHeadlineModel({
       gateRows: presenceReady && !hasGateResults ? [] : (workTypes.data ?? []),
       workTypeChipsBySlug: chipsBySlug,
       linkedChangeByRunId,
+      nonValueCounts,
+      valueSuitesOnly: VALUE_SUITES_ONLY,
       observedUsage: {
         hasAnyActivity: adoptionStats.hasAnyActivity,
         activeDevs7d: adoptionStats.activeDevs7d,
@@ -451,6 +474,7 @@ export function ValuePage() {
     adoptionStats.humanSessions7d,
     changeRowsWithOutcomes,
     hasGateResults,
+    nonValueCountsQuery.data,
     presenceReady,
     workTypeChips.data,
     workTypeChips.error,
@@ -710,7 +734,32 @@ export function ValuePage() {
                                   {r.delta !== null ? ` (${signed(r.delta)})` : ''}
                                 </span>
                               )}
+                              <span>{formatSampleSizeLabel(r.tasks, r.valid_trials)}</span>
                               <span>$/pass {costPerPass(r.est_list_cost_per_success)}</span>
+                            </div>
+                            {rowHasCrossTimeCaveat(r) && (
+                              <div
+                                className="text-[11px] text-muted-foreground"
+                                data-testid={`change-effect-cross-time-${r.gate_run_id}`}
+                              >
+                                {ON_CHANGE_CROSS_TIME_CAVEAT}
+                              </div>
+                            )}
+                          </div>
+                        ) : r.isNonValueLinked ? (
+                          <div className="space-y-1" data-testid={`change-effect-non-value-${r.gate_run_id}`}>
+                            <StatusBadge tone="neutral">
+                              Non-value suite (
+                              {escapeInvisibleChars((r.suite_role ?? 'unlabelled').trim() || 'unlabelled')})
+                            </StatusBadge>
+                            <div className="text-[11px] text-muted-foreground">
+                              Excluded from Value page —{' '}
+                              <Link
+                                to="/evals"
+                                className="text-primary underline underline-offset-4 hover:text-primary/80"
+                              >
+                                view in Evaluations
+                              </Link>
                             </div>
                           </div>
                         ) : (
@@ -776,7 +825,7 @@ export function ValuePage() {
       {/* Panel (b): By work type */}
       <Panel
         title="By work type"
-        description="Controlled eval pass rates, trend, cost per pass, and latency per suite — own-work suites sorted first."
+        description="Controlled value-suite eval pass rates, trend, sample size (n), cost per pass, and latency — guard and diagnostic suites are excluded."
         source="cap_evals.harbor_gate_results, cap_evals.harbor_trials, cap_evals.benchmark_examples"
         icon={<Layers />}
         iconTone="good"
@@ -788,7 +837,7 @@ export function ValuePage() {
           loading={workTypesLoading}
           warming={workTypes.warming}
           error={workTypesError}
-          empty="No own-work benchmark suites measured yet. Run your first benchmark by turning real sessions into a work_type suite in Benchmarks, then click Measure it first."
+          empty="No own-work benchmark suites measured yet. Only suites labelled value appear here; build a value suite from your sessions, then click Measure it first."
         >
           {(cards) => (
             <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
@@ -846,6 +895,11 @@ export function ValuePage() {
                       </div>
                       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
                         <span>$/pass {costPerPass(card.latest.est_list_cost_per_success)}</span>
+                        {card.latest.tasks !== null && card.latest.tasks !== undefined && card.latest.tasks > 0 && (
+                          <span>
+                            n={count(card.latest.tasks)} {card.latest.tasks === 1 ? 'task' : 'tasks'}
+                          </span>
+                        )}
                         {measuredTrials !== null && measuredTrials !== undefined && (
                           <span>measured on {count(measuredTrials)} trials</span>
                         )}
@@ -862,6 +916,19 @@ export function ValuePage() {
                           </Badge>
                         )}
                       </div>
+                      {card.latest.sample_seed && card.latest.sample_seed.trim() && (
+                        <p className="text-[11px] text-muted-foreground">
+                          random sample of your sessions (seed {escapeInvisibleChars(card.latest.sample_seed.trim())})
+                        </p>
+                      )}
+                      {rowHasCrossTimeCaveat(card.latest) && (
+                        <p
+                          className="text-[11px] text-muted-foreground"
+                          data-testid={`work-type-cross-time-${card.latest.run_id}`}
+                        >
+                          {ON_CHANGE_CROSS_TIME_CAVEAT}
+                        </p>
+                      )}
                     </CardContent>
                     <CardFooter className="border-t border-border/60 px-3.5 py-2 flex items-center justify-between text-xs">
                       <Link to="/evals" className="text-primary hover:underline font-medium">
@@ -957,7 +1024,7 @@ export function ValuePage() {
         {/* Panel (e): Your metrics */}
         <Panel
           title="Your metrics"
-          description="Named benchmark capability metrics from gated runs (overall gate verdict still uses reward and integrity)."
+          description="Named benchmark capability metrics from gated value-suite runs (overall gate verdict still uses reward and integrity)."
           source="cap_evals.harbor_trials (metric.*)"
           icon={<Target />}
           iconTone="good"

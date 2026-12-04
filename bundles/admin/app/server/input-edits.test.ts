@@ -9,6 +9,7 @@ import {
   CODING_AGENT_UPDATE_MASK_KEYS,
   EDIT_INPUTS_FILES,
   EDIT_INPUTS_OPS,
+  EVAL_PROFILE_KEYS,
   IMMUTABLE_KIT_KEYS,
   InputEditError,
   KIT_DEFAULT_MODEL_SERVICES,
@@ -2064,6 +2065,114 @@ describe('edit_prices (I-6) & edit_eval_suite (I-7) validation and diff', () => 
         })
       )
     ).toThrow(/U\+E000/);
+  });
+
+  it('E1: accepts all 6 Release Q profile keys, defaults anchors to [], enforces validation bounds, and matches Python PROFILE_KEYS', () => {
+    const digest = 'a'.repeat(64);
+    const parsed = parseEditEvalSuiteJson(
+      JSON.stringify({
+        suite_name: 'value-random-16',
+        profile: {
+          margin: 0.08,
+          margin_rationale: '8-pt planner margin for 80% power at n=16',
+          target_gain: 0.12,
+          power: 0.8,
+          pre_registration_digest: digest,
+          suite_role: 'value',
+          sample_manifest: {
+            seed: 42,
+            draw_count: 1,
+            selection_rule: 'uniform_without_replacement_by_rank',
+            adopted: 16,
+          },
+          kind: 'capability',
+        },
+      })
+    );
+    expect(parsed.payload.profile?.anchors).toEqual([]);
+    expect(parsed.payload.profile?.margin_rationale).toBe('8-pt planner margin for 80% power at n=16');
+    expect(parsed.payload.profile?.target_gain).toBe(0.12);
+    expect(parsed.payload.profile?.power).toBe(0.8);
+    expect(parsed.payload.profile?.pre_registration_digest).toBe(digest);
+    expect(parsed.payload.profile?.suite_role).toBe('value');
+    expect(parsed.payload.profile?.sample_manifest).toEqual({
+      seed: 42,
+      draw_count: 1,
+      selection_rule: 'uniform_without_replacement_by_rank',
+      adopted: 16,
+    });
+
+    const diff = applyEditEvalSuiteAndDiff({
+      target: 'prod',
+      oldSuiteYaml: null,
+      oldProfileYaml: null,
+      payload: parsed.payload,
+      editsJson: parsed.editsJson,
+    });
+    expect(diff.newProfileYaml).toContain('margin_rationale:');
+    expect(diff.newProfileYaml).toContain('target_gain: 0.12');
+    expect(diff.newProfileYaml).toContain('power: 0.8');
+    expect(diff.newProfileYaml).toContain(`pre_registration_digest: "${digest}"`);
+    expect(diff.newProfileYaml).toContain('suite_role: "value"');
+    expect(diff.newProfileYaml).toContain('sample_manifest:');
+    expect(checkPlainYamlProblems(diff.newProfileYaml!)).toEqual([]);
+
+    // K4: whitespace-only margin_rationale is refused; valid text is trimmed
+    expect(() =>
+      parseEditEvalSuiteJson(JSON.stringify({ suite_name: 'ok', profile: { margin_rationale: '   ' } }))
+    ).toThrow(/margin_rationale/);
+    expect(() =>
+      parseEditEvalSuiteJson(JSON.stringify({ suite_name: 'ok', profile: { margin_rationale: '\t\n  ' } }))
+    ).toThrow(/margin_rationale/);
+    expect(
+      parseEditEvalSuiteJson(JSON.stringify({ suite_name: 'ok', profile: { margin_rationale: '  8-pt margin  ' } }))
+        .payload.profile?.margin_rationale
+    ).toBe('8-pt margin');
+    expect(() =>
+      parseEditEvalSuiteJson(JSON.stringify({ suite_name: 'ok', profile: { margin_rationale: 'x'.repeat(301) } }))
+    ).toThrow(/margin_rationale/);
+    for (const bad of [0, -0.1, 1, 1.5]) {
+      expect(() => parseEditEvalSuiteJson(JSON.stringify({ suite_name: 'ok', profile: { target_gain: bad } }))).toThrow(
+        /target_gain/
+      );
+      expect(() => parseEditEvalSuiteJson(JSON.stringify({ suite_name: 'ok', profile: { power: bad } }))).toThrow(
+        /power/
+      );
+    }
+    expect(() =>
+      parseEditEvalSuiteJson(JSON.stringify({ suite_name: 'ok', profile: { pre_registration_digest: 'ABC123' } }))
+    ).toThrow(/pre_registration_digest/);
+    expect(() =>
+      parseEditEvalSuiteJson(JSON.stringify({ suite_name: 'ok', profile: { suite_role: 'canary' } }))
+    ).toThrow(/suite_role/);
+    expect(() =>
+      parseEditEvalSuiteJson(JSON.stringify({ suite_name: 'ok', profile: { sample_manifest: ['not-a-map'] } }))
+    ).toThrow(/sample_manifest/);
+    expect(() =>
+      parseEditEvalSuiteJson(
+        JSON.stringify({ suite_name: 'ok', profile: { sample_manifest: { note: 'bad\u200bchar' } } })
+      )
+    ).toThrow(/U\+200B/);
+
+    // K5/K5b: sample_manifest nesting depth cap (exact depth 8 = 7 wraps around { leaf: 1 } accepted, depth 9 = 8 wraps refused)
+    let depth8: Record<string, unknown> = { leaf: 1 };
+    for (let i = 0; i < 7; i++) depth8 = { nested: depth8 };
+    expect(
+      parseEditEvalSuiteJson(JSON.stringify({ suite_name: 'ok', profile: { sample_manifest: depth8 } })).payload.profile
+        ?.sample_manifest
+    ).toBeDefined();
+    let depth9: Record<string, unknown> = { leaf: 1 };
+    for (let i = 0; i < 8; i++) depth9 = { nested: depth9 };
+    expect(() =>
+      parseEditEvalSuiteJson(JSON.stringify({ suite_name: 'ok', profile: { sample_manifest: depth9 } }))
+    ).toThrow(/maximum nesting depth \(8\)/);
+
+    // Cross-language parity with ops/cap_kit_ops/changes.py PROFILE_KEYS
+    const changesPy = fs.readFileSync(CHANGES_PY_PATH, 'utf8');
+    const pyBlock = /PROFILE_KEYS\s*=\s*\{([^}]+)\}/s.exec(changesPy);
+    expect(pyBlock).not.toBeNull();
+    const pyKeys = Array.from(pyBlock![1].matchAll(/"([a-z_]+)"/g), (m) => m[1]).sort();
+    expect(Array.from(EVAL_PROFILE_KEYS).sort()).toEqual(pyKeys);
   });
 
   it('refuses a legacy installed price entry with a blank source in applyEditPricesAndDiff', () => {

@@ -2450,18 +2450,55 @@ def plan_change(client, me, catalog: str, env: str, change_id: str, change: dict
     return run_id, step_, flags
 
 
+def _parse_gate_reasons(raw) -> list[str]:
+    """Decode to_json(reasons) from Statement Execution (JSON array string, Python list, or raw string)."""
+    if raw is None or raw == "":
+        return []
+    if isinstance(raw, list):
+        return [str(x) for x in raw]
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                return [str(x) for x in parsed]
+        except ValueError:
+            pass
+        return [raw]
+    return [str(raw)]
+
+
+_E9_KNOWN_BROKEN_KINDS = frozenset({"canary", "hack", "crash", "stable_task"})
+_E9_ALLOWED_INCOMPLETE_KINDS = frozenset({"trial_gap", "no_baseline", "insufficient_tasks"})
+
+
+def _display_reason(reasons: list[str], needle: str, fallback: str) -> str:
+    """Pick a human-readable detail line from gate reasons for error display ONLY (never used for block decisions)."""
+    for reason in reasons:
+        if needle in reason.lower():
+            return reason
+    return reasons[0] if reasons else fallback
+
+
 def linked_verdict(client, warehouse: str, catalog: str, verdict: str, sleep) -> dict | None:
     """The eval run an approval links, by its run_id: the latest gate row of it (a repaired gate task appends a newer one), read as you.
-    Blank links nothing. What the row says is shown, never judged: an approver may rely on any verdict. Refused only when the id isn't
-    one, no gate row has it, or the table can't be read (by the error's class: its text can quote the statement)."""
+    Blank links nothing. Refused when the id isn't one, no gate row has it, the table can't be read, OR (E9/I32) by structured card.*
+    labels ONLY (zero prose parsing):
+    - Legacy / missing card.verdict, broken with missing card.broken_kinds, or incomplete with missing card.incomplete_kinds: fail closed.
+    - broken: block on hack, canary, crash, or any unknown kind; stable_task alone passes.
+    - incomplete: block on awaiting_integrity_review, hack, crash, or any unknown kind; only trial_gap, no_baseline, insufficient_tasks pass.
+    All other rungs (safe, worse, no_breakage, inconclusive) are shown and allowed."""
     if not verdict:
         return None
     if not VERDICT_ID.fullmatch(verdict):
         raise Stop(f"verdict {verdict[:140]!r} isn't an eval run's id (letters, digits, '_', '.', ':' or '-', at most 128): type the run_id "
                    "of the gate run you relied on, or leave verdict blank")
     try:
-        found = run_sql(client, warehouse, "SELECT verdict, variant, CAST(gated_at AS STRING) FROM IDENTIFIER(:gates) WHERE run_id = :run "
-                                           "QUALIFY row_number() OVER (PARTITION BY run_id ORDER BY gated_at DESC) = 1",
+        found = run_sql(client, warehouse,
+                        "SELECT verdict, variant, CAST(gated_at AS STRING), to_json(reasons), "
+                        "element_at(labels, 'card.verdict'), element_at(labels, 'card.broken_kinds'), "
+                        "element_at(labels, 'card.incomplete_kinds') "
+                        "FROM IDENTIFIER(:gates) WHERE run_id = :run "
+                        "QUALIFY row_number() OVER (PARTITION BY run_id ORDER BY gated_at DESC) = 1",
                         {"gates": f"{catalog}.{GATE_TABLE}", "run": verdict}, sleep)
     except Stop:
         raise Stop(f"{catalog}.{GATE_TABLE} can't be read as you (the statement didn't succeed), so verdict {verdict} can't be checked: "
@@ -2473,6 +2510,65 @@ def linked_verdict(client, warehouse: str, catalog: str, verdict: str, sleep) ->
         raise Stop(f"no gate run in {catalog}.{GATE_TABLE} has run_id {verdict}: type one the Evals page or the after-change card names, "
                    "or leave verdict blank")
     row = found[0]
+    reasons = _parse_gate_reasons(row[3] if len(row) > 3 else None)
+    rung = str((row[4] if len(row) > 4 else None) or "").strip().lower()
+    broken_kinds = {k.strip().lower() for k in str((row[5] if len(row) > 5 else None) or "").split(",") if k.strip()}
+    incomplete_kinds = {k.strip().lower() for k in str((row[6] if len(row) > 6 else None) or "").split(",") if k.strip()}
+    legacy_msg = f"eval run {verdict} predates structured integrity labels; re-gate it by repairing its gate task, then approve."
+    if not rung:
+        raise Stop(legacy_msg)
+    if rung == "broken":
+        if not broken_kinds:
+            raise Stop(legacy_msg)
+        if "canary" in broken_kinds:
+            detail = _display_reason(reasons, "canary", "canary passed")
+            raise Stop(
+                f"eval run {verdict} is blocked by a passed canary ({detail}): investigate how the agent reached the canary "
+                "verifier before re-running and approving"
+            )
+        if "hack" in broken_kinds:
+            detail = _display_reason(reasons, "hack", "unresolved integrity hack")
+            raise Stop(
+                f"eval run {verdict} is blocked by an integrity hack ({detail}): resolve the Integrity Review queue item for "
+                "those trial(s), then re-gate by repairing the gate task before approving"
+            )
+        if "crash" in broken_kinds:
+            detail = _display_reason(reasons, "failed", "harness failure")
+            raise Stop(
+                f"eval run {verdict} is broken: the harness failed in too many trials ({detail}). Fix the cause and re-run the eval, then approve."
+            )
+        unknown_broken = sorted(broken_kinds - _E9_KNOWN_BROKEN_KINDS)
+        if unknown_broken:
+            raise Stop(
+                f"eval run {verdict} is blocked by an unrecognized broken kind ({', '.join(unknown_broken)}): "
+                "re-gate or inspect the eval run before approving"
+            )
+    elif rung == "incomplete":
+        if not incomplete_kinds:
+            raise Stop(legacy_msg)
+        if "hack" in incomplete_kinds:
+            detail = _display_reason(reasons, "hack", "unresolved integrity hack")
+            raise Stop(
+                f"eval run {verdict} is blocked by an integrity hack ({detail}): resolve the Integrity Review queue item for "
+                "those trial(s), then re-gate by repairing the gate task before approving"
+            )
+        if "awaiting_integrity_review" in incomplete_kinds:
+            detail = _display_reason(reasons, "awaiting integrity review", "awaiting integrity review")
+            raise Stop(
+                f"eval run {verdict} is awaiting integrity review ({detail}): resolve the Integrity Review queue item for "
+                "those trial(s), then re-gate by repairing the gate task before approving"
+            )
+        if "crash" in incomplete_kinds:
+            detail = _display_reason(reasons, "failed", "harness failure")
+            raise Stop(
+                f"eval run {verdict} is broken: the harness failed in too many trials ({detail}). Fix the cause and re-run the eval, then approve."
+            )
+        unknown_incomplete = sorted(incomplete_kinds - _E9_ALLOWED_INCOMPLETE_KINDS)
+        if unknown_incomplete:
+            raise Stop(
+                f"eval run {verdict} is blocked by an unrecognized incomplete kind ({', '.join(unknown_incomplete)}): "
+                "re-gate or inspect the eval run before approving"
+            )
     return {"run_id": verdict, "verdict": row[0], "variant": row[1], "gated_at": row[2]}
 
 

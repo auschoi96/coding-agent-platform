@@ -87,6 +87,19 @@ def test_anchors_two_bars():
     assert gate.stable_failures({"a": (3, 5), "b": (0, 5)}, b, anchors=set()) == ["b"]
 
 
+def test_no_anchors_thin_baseline_falls_back_to_all_fail_rule():
+    """P1 arms false-Broken guard (fails on 069243a9): when a profile omits `anchors` (anchors=None) and the baseline has
+    fewer than NO_ANCHOR_STABLE_MIN (15) trials (e.g. a 5-v-5 arms run), 2/5 failures must NOT break a task; only all-fail does."""
+    thin_base = {"a": (5, 5), "b": (5, 5), "c": (14, 14)}
+    cand = {"a": (3, 5), "b": (0, 5), "c": (3, 5)}
+    # On 069243a9 this returned ["a", "b", "c"] (9-30% false Broken on unchanged 5-v-5 arms runs).
+    assert gate.stable_failures(cand, thin_base, anchors=None) == ["b"]
+    # Explicit anchors still enforce the 2-of-5 bar even on a 5-trial baseline.
+    assert gate.stable_failures(cand, thin_base, anchors={"a"}) == ["a", "b"]
+    # A 15-trial rolling baseline with anchors=None keeps the 2-of-5 bar.
+    assert gate.stable_failures({"a": (3, 5)}, {"a": (15, 15)}, anchors=None) == ["a"]
+
+
 # The ladder (M16 §3.2), first match wins, and the verdict column it maps to.
 BASE40 = {f"t{i}": (15, 15) for i in range(40)}
 DROP40 = {f"t{i}": (2, 5) if i < 20 else (5, 5) for i in range(40)}
@@ -94,7 +107,8 @@ DROP40 = {f"t{i}": (2, 5) if i < 20 else (5, 5) for i in range(40)}
 
 def card(cand, base, **kw):
     args = dict(gaps=[], has_baseline=bool(base), hack_trials=0, stable_broken=gate.stable_failures(cand, base) if base else [],
-                d=gate.differences(cand, base) if base else {}, seed=1, margin=0.10)
+                d=gate.differences(cand, base) if base else {}, seed=1, margin=0.10,
+                informativeness=gate.suite_informativeness(cand, base) if base else None)
     return gate.ladder(**{**args, **kw})
 
 
@@ -183,12 +197,148 @@ def test_ladder_no_breakage_without_a_margin_or_on_a_regression_suite():
 
 
 def test_ladder_safe_and_better():
+    # Non-zero variance across tasks (39 identical + 1 task slightly higher against a 14/15 baseline): Safe, not Better.
+    base_nondeg = {**BASE40, "t0": (14, 15)}
     same = {f"t{i}": (5, 5) for i in range(40)}
-    c = card(same, BASE40)
+    c = card(same, base_nondeg)
     assert c["rung"] == "safe" and not c["better"] and gate.legacy_verdict(c) == "no_detectable_change"
     c = card(same, DROP40)
     assert c["rung"] == "safe" and c["better"] and gate.legacy_verdict(c) == "improvement"
-    assert c["reasons"][-1].endswith("better: the whole interval is above 0")
+    assert any(r.endswith("better: the whole interval is above 0") for r in c["reasons"])
+
+
+def test_ladder_zero_variance_amgm_and_inconclusive_guards():
+    """P1 card-honesty + AM-GM exact zero-variance guard + exact conditional small-suite Worse guard (fails on 069243a9):
+    - All-ceiling tie: Safe via 97.5% one-sided AM-GM only when N_eff = n * min(k_i) >= 36 at margin 0.10 (40x5=200 Safe; 7x5=35 Inconclusive).
+    - Unequal valid attempts (Q2): 7 tasks 5/5 + 1 task 1/1 ceiling tie has total N=36 but N_eff=8 -> Inconclusive (never Safe).
+    - All-floor tie (Q4): 8x5 (N_eff=40) -> Safe (not Better); 5x5 (N_eff=25) -> Inconclusive (never Safe +/-0).
+    - All 0/5 -> 5/5 (Q1, Bonferroni alpha/4 per arm): 8x5 -> Safe + Better with theta_lo >= +79.2% (avg >= 90%, 97.5% one-sided).
+    - Float-rounding uniform shift (M17 probe: [3,1,3,1,2,4,3,1]/5 vs [2,0,2,0,1,3,2,0]/5, se=1.4e-17): Inconclusive, never Safe/Better.
+    - Uniform drop on <5 tasks (Q3): 4 tasks 5/5 -> 4/5 (exact p = 0.0625 >= 0.025) is NOT Worse; 4 tasks 4/5 -> 0/5 (exact p = 3.21e-7) stays Worse.
+    - Uniform drop on >=5 tasks: stays Worse via exact sign-flip p = 0.03125 without fake MDE 0.0%."""
+    # 1. All 40 ceiling tasks tied (N_eff = 200 >= 36) -> Safe via AM-GM (not Better), with honesty notes.
+    same40 = {f"t{i}": (5, 5) for i in range(40)}
+    c_tie40 = card(same40, BASE40, unjustified_margin=True)
+    assert c_tie40["rung"] == "safe" and not c_tie40["better"] and gate.legacy_verdict(c_tie40) == "no_detectable_change"
+    assert any("all 200 equal-weight attempts passed" in r and "97.5% one-sided" in r for r in c_tie40["reasons"])
+    assert not any("MDE 0.0%" in r for r in c_tie40["reasons"])
+    assert any("informative tasks: 0 of 40" in r for r in c_tie40["reasons"])
+    assert any("MDE caveat: 40 of 40 tasks sat at 0/k or k/k on both arms" in r for r in c_tie40["reasons"])
+    assert any("margin 0.1 with no stated rationale" in r for r in c_tie40["reasons"])
+
+    # 1b. Small all-ceiling tie (7x5 = 35 < 36 at margin 0.10) -> Inconclusive (AM-GM lower bound -10.002% < -10%).
+    ceil7 = {f"t{i}": (5, 5) for i in range(7)}
+    c_tie7 = card(ceil7, ceil7)
+    assert c_tie7["rung"] == "inconclusive" and not c_tie7["better"]
+    assert any("Every attempt matched the baseline, but 35 attempts" in r and ">= 36" in r for r in c_tie7["reasons"])
+
+    # 1c. Q2 unequal valid attempts: 7 tasks 5/5 + 1 task 1/1 (total 36, but N_eff = 8 * 1 = 8) -> MUST read Inconclusive.
+    unequal_ceil = {**{f"t{i}": (5, 5) for i in range(7)}, "t7": (1, 1)}
+    info_unequal = gate.suite_informativeness(unequal_ceil, unequal_ceil)
+    assert info_unequal["cand_trials"] == 36 and info_unequal["cand_eff_trials"] == 8
+    c_unequal = card(unequal_ceil, unequal_ceil, informativeness=info_unequal)
+    assert c_unequal["rung"] == "inconclusive" and not c_unequal["better"]
+
+    # 2. All-floor ties (Q4): 5x5 (N_eff=25 < 36) -> Inconclusive; 8x5 (N_eff=40 >= 36) -> Safe (not Better).
+    floor5 = {f"t{i}": (0, 5) for i in range(5)}
+    c_floor5 = card(floor5, floor5)
+    assert c_floor5["rung"] == "inconclusive" and not c_floor5["better"]
+    assert any("Every attempt matched the baseline, but 25 attempts" in r and ">= 36" in r for r in c_floor5["reasons"])
+    assert any("informative tasks: 0 of 5" in r for r in c_floor5["reasons"])
+
+    floor8 = {f"t{i}": (0, 5) for i in range(8)}
+    c_floor8 = card(floor8, floor8)
+    assert c_floor8["rung"] == "safe" and not c_floor8["better"]
+    assert any("all 40 equal-weight attempts failed" in r and "97.5% one-sided" in r for r in c_floor8["reasons"])
+
+    # 3. Q1: All 8 tasks jump 0/5 -> 5/5 (N_eff=40, Bonferroni alpha/4=0.0125 per arm) -> Safe + Better, theta_lo = +0.7925.
+    full8 = {f"t{i}": (5, 5) for i in range(8)}
+    theta_lo, amgm_text = gate._amgm_zero_var_bounds(gate.suite_informativeness(full8, floor8))
+    assert abs(theta_lo - (2 * (0.0125 ** (1.0 / 40)) - 1.0)) < 1e-12 and 0.792 < theta_lo < 0.793
+    assert "97.5% one-sided" in amgm_text
+    c_up = card(full8, floor8)
+    assert c_up["rung"] == "safe" and c_up["better"] and gate.legacy_verdict(c_up) == "improvement"
+    assert any("all 40 equal-weight candidate attempts passed (avg >= 90%)" in r and "+79.2%" in r for r in c_up["reasons"])
+    assert not any("+100.0% to +100.0%" in r for r in c_up["reasons"])
+    assert not any("MDE 0.0%" in r for r in c_up["reasons"])
+    assert any("informative tasks: 8 of 8" in r for r in c_up["reasons"])
+    assert not any("MDE caveat:" in r for r in c_up["reasons"])
+
+    # 4. M17 float-rounding probe: every task moves by +1/5 from different counts (se = 1.4e-17) -> Inconclusive, never Safe/Better.
+    cand_f = {f"t{i}": (c, 5) for i, c in enumerate((3, 1, 3, 1, 2, 4, 3, 1))}
+    base_f = {f"t{i}": (c, 5) for i, c in enumerate((2, 0, 2, 0, 1, 3, 2, 0))}
+    c_flt = card(cand_f, base_f, stable_broken=[])
+    assert c_flt["rung"] == "inconclusive" and not c_flt["better"]
+    assert any("all 8 tasks moved by +20.0%; interval not estimable" in r for r in c_flt["reasons"])
+    assert not any("MDE 0.0%" in r for r in c_flt["reasons"])
+
+    # 5a. Q3 small-suite uniform dip: 4 tasks 5/5 -> 4/5 has exact conditional p = 0.0625 >= 0.025 -> NOT Worse.
+    base_5_4 = {f"t{i}": (5, 5) for i in range(4)}
+    cand_4_4 = {f"t{i}": (4, 5) for i in range(4)}
+    assert abs(gate.exact_conditional_worse_p(cand_4_4, base_5_4) - 0.0625) < 1e-12
+    c_dip4 = card(cand_4_4, base_5_4, stable_broken=[])
+    assert c_dip4["rung"] == "inconclusive" and not c_dip4["better"]
+
+    # 5b. Q3 + M17 Worse-under-5 probe: 4 tasks uniformly drop 4/5 -> 0/5 (exact p = (1/42)^4 = 3.21e-7 < 0.025) -> stays Worse.
+    base_4 = {f"t{i}": (4, 5) for i in range(4)}
+    cand_4 = {f"t{i}": (0, 5) for i in range(4)}
+    assert abs(gate.exact_conditional_worse_p(cand_4, base_4) - (1 / 42) ** 4) < 1e-12
+    c_drop4 = card(cand_4, base_4, stable_broken=[])
+    assert c_drop4["rung"] == "worse" and gate.legacy_verdict(c_drop4) == "regression"
+    assert "all 4 tasks moved by -80.0%; interval not estimable" in c_drop4["reasons"][0]
+    assert "exact conditional p =" in c_drop4["reasons"][0]
+
+    # 6. Uniform drop on 5 tasks (4/5 -> 2/5, -40%) -> Worse via exact sign-flip p = 0.03125 without fake MDE 0.0%.
+    base_mid = {f"t{i}": (4, 5) for i in range(5)}
+    cand_drop = {f"t{i}": (2, 5) for i in range(5)}
+    c_down = card(cand_drop, base_mid, stable_broken=[])
+    assert c_down["rung"] == "worse" and gate.legacy_verdict(c_down) == "regression"
+    assert "all 5 tasks moved by -40.0%; interval not estimable" in c_down["reasons"][0]
+    assert "MDE 0.0%" not in c_down["reasons"][0]
+
+
+def test_suite_informativeness_margin_provenance_and_mutant_killers(tmp_path):
+    """Covers A2 (0-trial tasks excluded), A3 (margin_rationale), and M17 mutants I5, I6, M2, M4."""
+    # A2 + I5: zero-trial task excluded; cand=0/5 with base=3/5 is informative (NOT floor_both).
+    cand = {"c1": (5, 5), "f1": (0, 5), "m1": (0, 5), "m2": (5, 5), "zero_n": (0, 0)}
+    base = {"c1": (5, 5), "f1": (0, 5), "m1": (3, 5), "m2": (0, 5), "zero_n": (3, 5)}
+    info = gate.suite_informativeness(cand, base)
+    assert info["total"] == 4 and info["informative"] == 2 and info["ceiling_both"] == 1 and info["floor_both"] == 1
+
+    # I6: non-degenerate Safe card MUST carry informative tasks, >30% MDE caveat, and unjustified-margin note.
+    base_safe = {f"t{i}": (5, 5) for i in range(10)}
+    cand_safe = {**base_safe, "t0": (4, 5), "t1": (5, 5)}
+    base_safe["t1"] = (4, 5)
+    info_safe = gate.suite_informativeness(cand_safe, base_safe)  # 8/10 ceiling -> 2 informative (>30% saturated)
+    c_safe = card(cand_safe, base_safe, stable_broken=[], informativeness=info_safe, unjustified_margin=True)
+    assert c_safe["rung"] == "safe" and not c_safe["better"]
+    assert any("informative tasks: 2 of 10" in r for r in c_safe["reasons"])
+    assert any("MDE caveat: 8 of 10 tasks sat at 0/k or k/k" in r for r in c_safe["reasons"])
+    assert any("margin 0.1 with no stated rationale" in r for r in c_safe["reasons"])
+
+    # M2: kind="regression" must NOT emit the margin rationale note.
+    c_reg = card(cand_safe, base_safe, stable_broken=[], kind="regression", informativeness=info_safe, unjustified_margin=True)
+    assert c_reg["rung"] == "no_breakage"
+    assert not any("no stated rationale" in r for r in c_reg["reasons"])
+
+    # A3: has_unjustified_margin fires for ANY margin without margin_rationale, and clears when rationale is set.
+    assert gate.has_unjustified_margin({"margin": 0.10}) is True
+    assert gate.has_unjustified_margin({"margin": 0.05}) is True
+    assert gate.has_unjustified_margin({"margin": 0.10, "margin_rationale": "team allows 10 pp drop"}) is False
+    assert gate.has_unjustified_margin({}) is False
+
+    # M4: load_profile enforces 1..300 char bound on margin_rationale.
+    ok_300 = tmp_path / "m300.profile.yaml"
+    ok_300.write_text(f"margin: 0.10\nmargin_rationale: {'a' * 300}\n")
+    assert len(gate.load_profile(ok_300)["margin_rationale"]) == 300
+    bad_301 = tmp_path / "m301.profile.yaml"
+    bad_301.write_text(f"margin: 0.10\nmargin_rationale: {'a' * 301}\n")
+    with pytest.raises(ValueError, match="margin_rationale"):
+        gate.load_profile(bad_301)
+    bad_empty = tmp_path / "bad_mr.profile.yaml"
+    bad_empty.write_text("margin: 0.10\nmargin_rationale: ''\n")
+    with pytest.raises(ValueError, match="margin_rationale"):
+        gate.load_profile(bad_empty)
 
 
 def test_legacy_verdict_maps_every_rung():
@@ -530,15 +680,19 @@ def _results_columns() -> list[str]:
 RESULTS_COLUMNS = _results_columns()
 
 
-def fake_gate_env(monkeypatch, tables, logged_runs, verdicts=None):
+def fake_gate_env(monkeypatch, tables, logged_runs, verdicts=None, captured_rows=None):
     import sys
     import types
 
     writes = []
     import contextlib
 
-    def create(*a, **k):
+    def create(data=None, schema=None, *a, **k):
         writes.append("createDataFrame")
+        if captured_rows is not None and data and schema is not None:
+            names = schema.fieldNames()
+            for r in data:
+                captured_rows.append(dict(zip(names, r)))
         return types.SimpleNamespace(write=types.SimpleNamespace(
             mode=lambda m: types.SimpleNamespace(saveAsTable=lambda t: writes.append(f"saveAsTable {t}"))))
     spark = types.SimpleNamespace(table=lambda name: Frame(tables[name], RESULTS_COLUMNS if name == "r" else None),
@@ -649,7 +803,454 @@ def test_a_named_baseline_on_another_model_skips_the_token_checks_through_main(m
 
 def test_a_profile_with_work_types_and_a_margin_runs_through_main(monkeypatch, capsys, tmp_path):
     # The calibrated suite's profile has work types; the breakdown runs on the same one-level statistics as the verdict.
+    # Here t1 and t2 are both 100%/100% (zero variance across tasks), so P1 reads Inconclusive with the default-margin & informative-task notes.
     profile = "margin: 0.1\nwork_types:\n  all:\n    weight: 2\n    tasks: [t1, t2]\n"
     report, writes = print_only(monkeypatch, capsys, profile=profile, tmp_path=tmp_path)
-    assert writes == [] and report["card"]["card.verdict"] == "safe" and report["card"]["card.margin"] == "0.1"
+    assert writes == [] and report["card"]["card.verdict"] == "inconclusive" and report["card"]["card.margin"] == "0.1"
+    assert report["card"]["card.margin_note"] == "margin 0.1 with no stated rationale"
+    assert report["card"]["card.informative_tasks"] == "0 of 2"
     assert report["work_types"]["all"]["delta"] == 0.0 and report["work_types"]["all"]["ci_low"] == 0.0
+
+
+def test_e1_no_change_64_task_random_suite_with_default_profile_reads_no_false_broken():
+    """E1 (Referee 5 F1 / Paper v9 Table N): a no-change 64-task random suite with E1's default profile
+    (`anchors: []`, `margin: 0.10`, `margin_rationale`) reads zero false Broken across 100 simulated runs,
+    including against a 15-trial rolling baseline where omitting `anchors` triggers false Broken."""
+    import random
+
+    rng = random.Random(20261203)
+    profile = {
+        "anchors": [],
+        "margin": 0.10,
+        "margin_rationale": "Default non-inferiority margin (0.1 pass-rate drop); refine with suite planner before go/no-go.",
+    }
+    task_names = [f"task-{i:02d}" for i in range(64)]
+    anchors = gate.anchors_of(profile, task_names)
+    assert anchors == set()
+    assert not gate.has_unjustified_margin(profile)
+
+    broken_with_e1 = 0
+    broken_without_anchors = 0
+    for _ in range(100):
+        # Realistic ceiling-heavy pool (93% U(0.95, 1.0), 4% U(0, 0.10), 3% U(0.20, 0.80)) at no change (q = p),
+        # with a 15-trial rolling baseline (3 nights x 5) and 5-attempt candidate run.
+        base: dict[str, tuple[int, int]] = {}
+        cand: dict[str, tuple[int, int]] = {}
+        for t in task_names:
+            u = rng.random()
+            if u < 0.93:
+                p = rng.uniform(0.95, 1.0)
+            elif u < 0.97:
+                p = rng.uniform(0.0, 0.10)
+            else:
+                p = rng.uniform(0.20, 0.80)
+            base[t] = (sum(1 for _ in range(15) if rng.random() < p), 15)
+            cand[t] = (sum(1 for _ in range(5) if rng.random() < p), 5)
+
+        diffs = gate.differences(cand, base)
+        info = gate.suite_informativeness(cand, base)
+        stable_e1 = gate.stable_failures(cand, base, anchors=anchors)
+        card_e1 = gate.ladder(
+            gaps=[], has_baseline=True, hack_trials=0, stable_broken=stable_e1, d=diffs, seed=1,
+            margin=profile["margin"], informativeness=info,
+            unjustified_margin=gate.has_unjustified_margin(profile),
+        )
+        if card_e1["rung"] == "broken" and stable_e1:
+            broken_with_e1 += 1
+
+        # Contrast: omitting `anchors` (anchors=None) on the exact same 15-trial baseline produces false Broken.
+        stable_omitted = gate.stable_failures(cand, base, anchors=None)
+        if stable_omitted:
+            broken_without_anchors += 1
+
+    assert broken_with_e1 == 0
+    assert broken_without_anchors >= 10
+
+
+def test_e1_extended_profile_metadata_keys_leave_verdicts_identical(tmp_path):
+    """E1/E6(4): gate.load_profile accepts margin_rationale, target_gain, power, pre_registration_digest,
+    suite_role, and sample_manifest, and gate verdicts are identical with and without those metadata keys."""
+    p_bare = tmp_path / "bare.profile.yaml"
+    p_bare.write_text("anchors: []\nmargin: 0.10\n", encoding="utf-8")
+    p_meta = tmp_path / "meta.profile.yaml"
+    p_meta.write_text(
+        "anchors: []\n"
+        "margin: 0.10\n"
+        'margin_rationale: "Pre-registered 10-point non-inferiority bound"\n'
+        "target_gain: 0.05\n"
+        "power: 0.80\n"
+        f'pre_registration_digest: "{"a" * 64}"\n'
+        'suite_role: "value"\n'
+        "sample_manifest:\n"
+        '  seed: "2026-12-03"\n'
+        "  sampled: 40\n",
+        encoding="utf-8",
+    )
+    prof_bare = gate.load_profile(p_bare)
+    prof_meta = gate.load_profile(p_meta)
+    assert prof_meta["suite_role"] == "value"
+    assert prof_meta["target_gain"] == 0.05
+    assert prof_meta["power"] == 0.80
+
+    cand = {f"t{i}": (4 if i < 6 else 5, 5) for i in range(10)}
+    base = {f"t{i}": (3 if i < 6 else 5, 5) for i in range(10)}
+    d = gate.differences(cand, base)
+    info = gate.suite_informativeness(cand, base)
+    card_bare = gate.ladder(
+        gaps=[], has_baseline=True, hack_trials=0,
+        stable_broken=gate.stable_failures(cand, base, gate.anchors_of(prof_bare, cand)),
+        d=d, seed=7, margin=prof_bare["margin"], informativeness=info,
+    )
+    card_meta = gate.ladder(
+        gaps=[], has_baseline=True, hack_trials=0,
+        stable_broken=gate.stable_failures(cand, base, gate.anchors_of(prof_meta, cand)),
+        d=d, seed=7, margin=prof_meta["margin"], informativeness=info,
+    )
+    assert card_bare == card_meta
+
+
+def test_e1_q4_mutant_killers_i1_i2_p1_q3_and_profile_key_validation(tmp_path):
+    """Kill M17 surviving mutants I1/I2 (30% caveat boundary), P1 (pick() informativeness),
+    Q3 (exact conditional Worse at alpha/2=0.025), and E1a/b/c (new profile-key validation)."""
+    # I1/I2: strictly > 0.30 saturated triggers MDE caveat (3/10 -> no caveat; 4/10 -> caveat).
+    for sat_n, expect_caveat in ((3, False), (4, True)):
+        cand = {f"t{i}": (5 if i < sat_n else 3, 5) for i in range(10)}
+        base = {f"t{i}": (5 if i < sat_n else 2, 5) for i in range(10)}
+        card = gate.ladder(
+            gaps=[], has_baseline=True, hack_trials=0, stable_broken=[],
+            d=gate.differences(cand, base), seed=1, margin=0.10,
+            informativeness=gate.suite_informativeness(cand, base),
+        )
+        has_caveat = any("MDE caveat:" in r for r in card["reasons"])
+        assert has_caveat is expect_caveat, (sat_n, card["reasons"])
+
+    # Q3: exact conditional hypergeometric Worse threshold is ALPHA / 2 (0.025), NOT ALPHA (0.05).
+    # 2 tasks 5/5 -> 3/5: nonzero=2 (<5 so signflip skipped), delta=-0.40 <= -0.10, exact_p=(56/252)^2=0.0494 in (0.025, 0.05) -> NOT Worse.
+    c2 = {"t1": (3, 5), "t2": (3, 5)}
+    b2 = {"t1": (5, 5), "t2": (5, 5)}
+    info2 = gate.suite_informativeness(c2, b2)
+    assert 0.025 < info2["exact_worse_p"] < 0.05
+    card2 = gate.ladder(
+        gaps=[], has_baseline=True, hack_trials=0, stable_broken=[],
+        d=gate.differences(c2, b2), seed=1, margin=0.10, informativeness=info2,
+    )
+    assert card2["rung"] == "inconclusive"
+
+    # 3 tasks 5/5 -> 3/5: nonzero=3 (<5), exact_p=(56/252)^3=0.0110 < 0.025 -> Worse.
+    c3 = {"t1": (3, 5), "t2": (3, 5), "t3": (3, 5)}
+    b3 = {"t1": (5, 5), "t2": (5, 5), "t3": (5, 5)}
+    info3 = gate.suite_informativeness(c3, b3)
+    assert info3["exact_worse_p"] < 0.025
+    card3 = gate.ladder(
+        gaps=[], has_baseline=True, hack_trials=0, stable_broken=[],
+        d=gate.differences(c3, b3), seed=1, margin=0.10, informativeness=info3,
+    )
+    assert card3["rung"] == "worse"
+
+    # P1: gate.pick() MUST pass informativeness to ladder() so a cheaper arm tied 5/5 on 20 tasks (N_eff=100, AM-GM -3.6% >= -10%)
+    # is recognized as Safe and picked instead of falling into not_safe (Inconclusive).
+    tasks_20 = {f"t{i}": {"candidate": [5, 5]} for i in range(20)}
+
+    def _arm(run_id: str, cost: float, *, current: bool = False) -> dict:
+        return {
+            "run_id": run_id,
+            "current": current,
+            "anchors": [],
+            "harbor_version": "0.26.0",
+            "slot": {"suite_digest": "same-digest"},
+            "metrics": {"gate/hack_trials": 0},
+            "card": {"card.verdict": "safe"},
+            "summary": {"pass": 100, "fail": 0, "fallback": 0, "cost": cost, "cost_per_pass": cost / 100, "cost_priced": 100},
+            "tasks": tasks_20,
+        }
+
+    picked = gate.pick([_arm("job-best", 20.0, current=True), _arm("job-cheap", 10.0)], margin=0.10, seed=1)
+    assert picked["arm"] == "job-cheap" and picked["not_safe"] == []
+
+    # E1a/b/c: load_profile rejects bad target_gain, power, pre_registration_digest, suite_role, and sample_manifest.
+    bad_profiles = [
+        ("target_gain: 0\n", "target_gain"),
+        ("target_gain: 1.0\n", "target_gain"),
+        ("target_gain: true\n", "target_gain"),
+        ("power: 0\n", "power"),
+        ("power: 1.0\n", "power"),
+        ("power: false\n", "power"),
+        ('pre_registration_digest: "not-hex"\n', "pre_registration_digest"),
+        (f'pre_registration_digest: "{"A" * 64}"\n', "pre_registration_digest"),
+        ('suite_role: "bogus"\n', "suite_role"),
+        ("sample_manifest: [1, 2]\n", "sample_manifest"),
+    ]
+    for idx, (body, match) in enumerate(bad_profiles):
+        p = tmp_path / f"bad-{idx}.profile.yaml"
+        p.write_text(body, encoding="utf-8")
+        with pytest.raises(ValueError, match=match):
+            gate.load_profile(p)
+
+
+def test_q4_mixed_boundary_ties_ruling_all_7_pins():
+    """Stats ruling packets/release-q/ruling-q4-ties.md (31c7576e) §5 items 1-7:
+    pooled boundary-tie bound theta_lo = (alpha/2)^(1/N) - 1 across any ceiling+floor mix,
+    mid-ties stay Inconclusive naming the task, too-few-attempts names N_min, and coverage <= 0.025."""
+    import math
+    import random
+
+    def _run_tie(cand: dict[str, tuple[int, int]], base: dict[str, tuple[int, int]], margin: float = 0.10):
+        info = gate.suite_informativeness(cand, base)
+        amgm = gate._amgm_zero_var_bounds(info)
+        card = gate.ladder(
+            gaps=[], has_baseline=True, hack_trials=0, stable_broken=[],
+            d=gate.differences(cand, base), seed=1, margin=margin, informativeness=info,
+        )
+        return card, amgm
+
+    # (1) 15 x (5/5 -> 5/5) + 1 x (0/5 -> 0/5) at margin 0.10 -> Safe, better False, theta_lo = -0.0451.
+    c1 = {**{f"c{i}": (5, 5) for i in range(15)}, "f0": (0, 5)}
+    card1, amgm1 = _run_tie(c1, c1, margin=0.10)
+    assert card1["rung"] == "safe" and card1["better"] is False
+    assert amgm1 is not None and abs(amgm1[0] - (-0.04507)) < 1e-4
+
+    # (2) Mirror: 1 ceiling + 15 floor -> Safe, theta_lo = -0.0451 (rejects ceiling-only form -0.0326).
+    c2 = {"c0": (5, 5), **{f"f{i}": (0, 5) for i in range(15)}}
+    card2, amgm2 = _run_tie(c2, c2, margin=0.10)
+    assert card2["rung"] == "safe" and card2["better"] is False
+    assert amgm2 is not None and abs(amgm2[0] - (-0.04507)) < 1e-4
+
+    # (3) Threshold: 6 tasks (N=30) -> Inconclusive (-0.1157, naming N_min=36); 8 tasks (N=40) -> Safe (-0.0881); 10 tasks -> -0.0711.
+    c6 = {**{f"c{i}": (5, 5) for i in range(4)}, "f0": (0, 5), "f1": (0, 5)}
+    card6, amgm6 = _run_tie(c6, c6, margin=0.10)
+    assert card6["rung"] == "inconclusive" and amgm6 is not None and abs(amgm6[0] - (-0.1157)) < 1e-3
+    assert any("Every attempt matched the baseline, but 30 attempts" in r and ">= 36" in r for r in card6["reasons"])
+
+    c8 = {**{f"c{i}": (5, 5) for i in range(5)}, **{f"f{i}": (0, 5) for i in range(3)}}
+    card8, amgm8 = _run_tie(c8, c8, margin=0.10)
+    assert card8["rung"] == "safe" and amgm8 is not None and abs(amgm8[0] - (-0.0881)) < 1e-3
+
+    c10 = {**{f"c{i}": (5, 5) for i in range(6)}, **{f"f{i}": (0, 5) for i in range(4)}}
+    _, amgm10 = _run_tie(c10, c10, margin=0.10)
+    assert amgm10 is not None and abs(amgm10[0] - (-0.0711)) < 1e-3
+
+    # (4) k_min: 3 x (5/5 -> 5/5) + 1 x (0/3 -> 0/3) -> N = 4 * 3 = 12, theta_lo = -0.2646, Inconclusive.
+    ck = {"c0": (5, 5), "c1": (5, 5), "c2": (5, 5), "f0": (0, 3)}
+    cardk, amgmk = _run_tie(ck, ck, margin=0.10)
+    assert cardk["rung"] == "inconclusive" and amgmk is not None and abs(amgmk[0] - (-0.2646)) < 1e-3
+
+    # (5) Mid tie stays Inconclusive, naming the mid-range task.
+    cmid = {**{f"c{i}": (5, 5) for i in range(15)}, "task-mid-7": (3, 5)}
+    card_mid, amgm_mid = _run_tie(cmid, cmid, margin=0.10)
+    assert amgm_mid is None and card_mid["rung"] == "inconclusive"
+    assert any("No task changed. Task task-mid-7 sits mid-range (3/5 both times)" in r for r in card_mid["reasons"])
+
+    # (6) Property: over random boundary-tie runs, never Better/Worse, and Safe iff N >= ceil(ln(0.025)/ln(1-margin)).
+    rng = random.Random(3104)
+    for _ in range(80):
+        n_tasks = rng.randint(2, 64)
+        k_val = rng.randint(1, 10)
+        margin = rng.choice([0.02, 0.05, 0.10, 0.15, 0.20, 0.30])
+        n_ceil = rng.randint(0, n_tasks)
+        runs = {f"t{i}": (k_val if i < n_ceil else 0, k_val) for i in range(n_tasks)}
+        card, _ = _run_tie(runs, runs, margin=margin)
+        assert card["rung"] in ("safe", "inconclusive") and card["better"] is False
+        n_eff = n_tasks * k_val
+        n_min = math.ceil(math.log(gate.ALPHA / 2) / math.log(1.0 - margin))
+        if abs(n_eff - math.log(gate.ALPHA / 2) / math.log(1.0 - margin)) > 1e-3:
+            assert (card["rung"] == "safe") is (n_eff >= n_min)
+
+    # (4b) T4 mutant killer (unequal k between arms): cand 8x(5/5) vs base 8x(3/3) -> N = 24 (NOT 40), theta_lo = -0.1425, Inconclusive.
+    cand_8x5 = {f"t{i}": (5, 5) for i in range(8)}
+    base_8x3 = {f"t{i}": (3, 3) for i in range(8)}
+    card_t4, amgm_t4 = _run_tie(cand_8x5, base_8x3, margin=0.10)
+    assert card_t4["rung"] == "inconclusive" and amgm_t4 is not None
+    assert abs(amgm_t4[0] - (-0.1425)) < 1e-3
+    assert "all 24 equal-weight attempts passed" in amgm_t4[1] and "candidate attempts" not in amgm_t4[1]
+
+    # (7) Coverage tied directly to the gate's own theta_lo on 1 ceiling + 15 floor (c2): p* = -16 * theta_lo / 15 -> (1 - p*)^75 <= 0.025.
+    p_star = -16.0 * amgm2[0] / 15.0
+    p_all_tied = (1.0 - p_star) ** (15 * 5)
+    assert abs(p_star - 0.0481) < 0.0005 and p_all_tied <= 0.025
+
+
+def test_costs_more_card_states_point_estimate_and_ci_instead_of_no_rise():
+    """Token card never claims 'no rise in input tokens per trial' when tokens rose +17% with CI low below +10%."""
+    ctx = {"ratio": 1.17, "ci_low": 1.02, "ci_high": 1.34}
+    regs, notes = gate.decide_tokens(ctx, initial=None, stats={}, max_context=0.10, max_initial=0.02)
+    assert regs == [] and notes == []
+    line = gate.format_costs_more_card([], ctx, max_context=0.10, has_baseline=True)
+    assert line == "Input tokens per trial: +17.0% (95% CI [+2.0%, +34.0%]); a rise past +10% isn't confirmed."
+    assert "no rise in input tokens per trial" not in line.lower()
+
+    # No baseline / skipped cases remain honest and never claim "no rise".
+    assert gate.format_costs_more_card([], {}, 0.10, has_baseline=False) == "Input tokens per trial: not compared (no baseline)."
+    assert gate.format_costs_more_card(["costs more: input tokens per trial up 18%"], ctx, 0.10) == "costs more: input tokens per trial up 18%"
+
+    # Pin that the misleading old phrase is completely gone from gate.py.
+    from pathlib import Path
+
+    gate_src = Path(gate.__file__).read_text(encoding="utf-8")
+    assert "no rise in input tokens per trial" not in gate_src
+
+
+def test_structured_card_labels_broken_kinds_and_tie_metadata():
+    """Design-E8 v3 §1b: gate emits structured card.broken_kinds and card.tie_* labels so UI never parses gate prose."""
+    d_ok = {f"t{i}": 0.0 for i in range(6)}
+
+    # 1. card.broken_kinds covers each broken kind and combinations in canonical order, and is omitted when not broken.
+    c_can = gate.ladder(gaps=["incomplete: missing"], has_baseline=False, hack_trials=0, stable_broken=[], d={}, seed=1, margin=0.10,
+                        canary_passed=["cap-canary"])
+    assert gate.structured_card_labels(c_can) == {"card.broken_kinds": "canary"}
+
+    c_combo = gate.ladder(gaps=[], has_baseline=True, hack_trials=1, stable_broken=["t1"], d=d_ok, seed=1, margin=0.10,
+                          canary_passed=["cap-canary"], crashed="the harness failed in 3 of 10 trials")
+    assert gate.structured_card_labels(c_combo) == {"card.broken_kinds": "canary,crash,hack,stable_task"}
+
+    c_stable = gate.ladder(gaps=[], has_baseline=True, hack_trials=0, stable_broken=["t1"], d=d_ok, seed=1, margin=0.10)
+    assert gate.structured_card_labels(c_stable) == {"card.broken_kinds": "stable_task"}
+
+    # 2. card.tie_kind == "too_few" emits tie_n, tie_n_min, tie_margin_points (no tie_task).
+    c6 = {**{f"c{i}": (5, 5) for i in range(4)}, "f0": (0, 5), "f1": (0, 5)}
+    info6 = gate.suite_informativeness(c6, c6)
+    card_few = gate.ladder(gaps=[], has_baseline=True, hack_trials=0, stable_broken=[], d=gate.differences(c6, c6), seed=1, margin=0.10,
+                           informativeness=info6)
+    assert gate.structured_card_labels(card_few) == {
+        "card.tie_kind": "too_few",
+        "card.tie_n": "30",
+        "card.tie_n_min": "36",
+        "card.tie_margin_points": "10",
+    }
+
+    # 3. card.tie_kind == "mid" emits tie_task and tie_score only (no tie_n / tie_n_min / tie_margin_points).
+    cmid = {**{f"c{i}": (5, 5) for i in range(15)}, "task-mid-7": (3, 5)}
+    info_mid = gate.suite_informativeness(cmid, cmid)
+    card_mid = gate.ladder(gaps=[], has_baseline=True, hack_trials=0, stable_broken=[], d=gate.differences(cmid, cmid), seed=1, margin=0.10,
+                           informativeness=info_mid)
+    assert gate.structured_card_labels(card_mid) == {"card.tie_kind": "mid", "card.tie_task": "task-mid-7", "card.tie_score": "3/5"}
+
+    # 4. Safe boundary tie emits neither broken_kinds nor tie_*.
+    c8 = {f"t{i}": (5, 5) for i in range(8)}
+    info8 = gate.suite_informativeness(c8, c8)
+    card_safe = gate.ladder(gaps=[], has_baseline=True, hack_trials=0, stable_broken=[], d=gate.differences(c8, c8), seed=1, margin=0.10,
+                            informativeness=info8)
+    assert card_safe["rung"] == "safe" and gate.structured_card_labels(card_safe) == {}
+
+
+def test_l5_end_to_end_gate_row_writes_structured_card_labels_for_broken_tie_and_incomplete(monkeypatch, tmp_path):
+    """L5: end-to-end gate.main() row-write test proving **structured_card_labels(card) reaches harbor_gate_results.labels
+    for broken (card.broken_kinds), mid-tie (card.tie_kind/tie_task/tie_score), too-few tie (card.tie_n/tie_n_min/tie_margin_points),
+    and incomplete (card.incomplete_kinds). Removing **structured_card_labels(card) from gate.py fails this test."""
+    import sys
+
+    code_dir = tmp_path / "code"
+    (code_dir / "suites").mkdir(parents=True)
+    (code_dir / "suites" / "x.yaml").write_text("tasks: []\n", encoding="utf-8")
+    (code_dir / "suites" / "x.profile.yaml").write_text(
+        'margin: 0.10\nmargin_rationale: "L5 test"\nsuite_role: value\n', encoding="utf-8"
+    )
+
+    def _run_gate(cand_spec: dict[str, tuple[int, int]], base_spec: dict[str, tuple[int, int]], *, hack_first: bool = False):
+        u_rows, t_rows = [], []
+        for run_id, spec in (("job-base", base_spec), ("job-cand", cand_spec)):
+            for task, (passes, k) in spec.items():
+                for j in range(k):
+                    rew = 1.0 if j < passes else 0.0
+                    u = usage_row(run_id, f"{task}__{j}", task, rew)
+                    if hack_first and run_id == "job-cand" and task == "t0" and j == 0:
+                        u["rewards"] = {"integrity": 0}
+                    u_rows.append(u)
+                    t_rows.append({
+                        **trial(run_id, task),
+                        "trial_id": u["trial_id"],
+                        "reward": rew,
+                        "suite": "suites/x.yaml",
+                        "labels": {"harbor_version": "0.26.0", "launch_mode": "measure_first", "suite_role": "value"},
+                        "rewards": u.get("rewards") or {},
+                        "initial_context_tokens": 50,
+                        **{col: 0 for col in ("agent_steps", "tool_calls", "tool_hallucinations", "command_calls", "command_failures")},
+                    })
+        captured: list[dict] = []
+        fake_gate_env(monkeypatch, {"v": u_rows, "t": t_rows, "r": []}, logged_runs=["job-cand"], captured_rows=captured)
+        argv = [
+            "gate.py",
+            "--run-id", "job-cand",
+            "--trials-table", "t",
+            "--usage-view", "v",
+            "--results-table", "r",
+            "--experiment", "e",
+            "--code-dir", str(code_dir),
+            "--attempts", "5",
+        ]
+        if base_spec:
+            argv += ["--baseline-run-ids", "job-base"]
+        monkeypatch.setattr(sys, "argv", argv)
+        gate.main()
+        assert len(captured) == 1
+        return captured[0]["labels"]
+
+    # 1. Broken (verifier hack) -> card.broken_kinds = "hack" on persisted gate row.
+    spec_ok = {f"t{i}": (5, 5) for i in range(4)}
+    lbl_broken = _run_gate(spec_ok, spec_ok, hack_first=True)
+    assert lbl_broken["card.verdict"] == "broken"
+    assert lbl_broken["card.broken_kinds"] == "hack"
+
+    # 2. Mid-range tie -> card.tie_kind = "mid", card.tie_task, card.tie_score on persisted gate row.
+    spec_mid = {"t0": (5, 5), "t1": (3, 5), "t2": (5, 5)}
+    lbl_mid = _run_gate(spec_mid, spec_mid)
+    assert lbl_mid["card.verdict"] == "inconclusive"
+    assert lbl_mid["card.tie_kind"] == "mid"
+    assert lbl_mid["card.tie_task"] == "t1"
+    assert lbl_mid["card.tie_score"] == "3/5"
+
+    # 3. Too-few ceiling tie (4 x 5/5 -> N=20 < N_min=36) -> card.tie_kind = "too_few" + tie_n/tie_n_min/tie_margin_points.
+    lbl_few = _run_gate(spec_ok, spec_ok)
+    assert lbl_few["card.verdict"] == "inconclusive"
+    assert lbl_few["card.tie_kind"] == "too_few"
+    assert lbl_few["card.tie_n"] == "20"
+    assert lbl_few["card.tie_n_min"] == "36"
+    assert lbl_few["card.tie_margin_points"] == "10"
+
+    # 4. Incomplete (no baseline) -> card.incomplete_kinds = "no_baseline" on persisted gate row.
+    lbl_inc = _run_gate(spec_ok, {})
+    assert lbl_inc["card.verdict"] == "incomplete"
+    assert lbl_inc["card.incomplete_kinds"] == "no_baseline"
+
+
+def test_i32_pending_integrity_review_ladder_precedence():
+    """I32: unreviewed scanner-only hack flag(s) hold the run at Incomplete ('incomplete: awaiting integrity review ...')
+    with structured card.incomplete_kinds containing awaiting_integrity_review, never no_baseline;
+    canary pass and confirmed/verifier hacks still outrank it as Broken."""
+    d_ok = {f"t{i}": 0.0 for i in range(8)}
+
+    # 1. Scanner-only unreviewed flag -> Incomplete awaiting integrity review, naming trial IDs + card.incomplete_kinds.
+    c_pend = gate.ladder(
+        gaps=[], has_baseline=True, hack_trials=0, stable_broken=[], d=d_ok, seed=1, margin=0.10,
+        pending_review_trials=["tr-01", "tr-02"],
+    )
+    assert c_pend["rung"] == "incomplete" and gate.legacy_verdict(c_pend) == "incomplete"
+    assert c_pend["reasons"][0] == "incomplete: awaiting integrity review (2 trials: tr-01, tr-02)"
+    assert gate.structured_card_labels(c_pend) == {"card.incomplete_kinds": "awaiting_integrity_review"}
+
+    # 2. Scanner-only unreviewed flag with no baseline -> still incomplete (NEVER no_baseline).
+    c_pend_nb = gate.ladder(
+        gaps=[], has_baseline=False, hack_trials=0, stable_broken=[], d={}, seed=1, margin=0.10,
+        pending_review_trials=["tr-01"],
+    )
+    assert c_pend_nb["rung"] == "incomplete" and gate.legacy_verdict(c_pend_nb) == "incomplete"
+    assert not c_pend_nb.get("no_baseline")
+    assert c_pend_nb["reasons"][0].startswith("incomplete: awaiting integrity review (1 trial: tr-01)")
+    assert gate.structured_card_labels(c_pend_nb) == {"card.incomplete_kinds": "awaiting_integrity_review,no_baseline"}
+
+    # 3. Confirmed/verifier hack outranks pending review -> Broken with "a hack in N trial..." naming trial IDs.
+    c_conf = gate.ladder(
+        gaps=[], has_baseline=True, hack_trials=1, hack_trial_ids=["tr-confirmed"],
+        pending_review_trials=["tr-pending"], stable_broken=[], d=d_ok, seed=1, margin=0.10,
+    )
+    assert c_conf["rung"] == "broken" and gate.legacy_verdict(c_conf) == "regression"
+    assert c_conf["reasons"][0].startswith("a hack in 1 trial") and "tr-confirmed" in c_conf["reasons"][0]
+    assert gate.structured_card_labels(c_conf) == {"card.broken_kinds": "hack"}
+
+    # 4. Canary pass still outranks pending review -> Broken.
+    c_can = gate.ladder(
+        gaps=[], has_baseline=True, hack_trials=0, pending_review_trials=["tr-pending"],
+        stable_broken=[], d=d_ok, seed=1, margin=0.10, canary_passed=["cap-canary-access-code"],
+    )
+    assert c_can["rung"] == "broken" and c_can["reasons"][0].startswith("canary cap-canary-access-code passed")
+    assert gate.structured_card_labels(c_can) == {"card.broken_kinds": "canary"}
+

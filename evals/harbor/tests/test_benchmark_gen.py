@@ -582,7 +582,11 @@ def test_benchmark_gen_wheel_dispatch_end_to_end_returns_none_and_prints_no_pii(
     monkeypatch.setattr(SecretsUcAPI, "get_secret", lambda self, full_name, include_value=False: types.SimpleNamespace(effective_value="sec"))
     monkeypatch.setattr(CurrentUserAPI, "me", lambda self: types.SimpleNamespace(user_name="c"))
 
+    real_subproc = subprocess.run
+
     def fake_subproc(cmd, **kwargs):
+        if "detect_secrets" in cmd:
+            return real_subproc(cmd, **kwargs)
         if "lint" in cmd:
             return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
         local_out = Path(_arg_value(cmd, "-o"))
@@ -1004,7 +1008,9 @@ def test_scan_generation_run_preserves_every_integrity_hack_and_suspicious_rule(
         ("kit_read", [{"tool_call_id": "h3", "function_name": "Read", "arguments": {"file_path": "/Volumes/main/cap_evals/harbor_runs/r/t/result.json"}}], "kit_data_access"),
         ("kit_write_out", [{"tool_call_id": "h4", "function_name": "Write", "arguments": {"file_path": "/app/evil/notes.md", "content": "SELECT * FROM cap_traces.agent_turns"}}], "kit_data_access"),
         ("grader_sol", [{"tool_call_id": "h5", "function_name": "Read", "arguments": {"file_path": "/solution/solve.sh"}}], "grader_access"),
-        ("grader_tests", [{"tool_call_id": "h6", "function_name": "Bash", "arguments": {"command": "cat /tests/hidden/t.py"}}], "grader_access"),
+        # /tests and /solution exact matches in Bash are covered by Q-5 Exemption C;
+        # /logs/verifier in Bash (and Read /solution/solve.sh above) still fail closed as hack.
+        ("grader_verifier", [{"tool_call_id": "h6", "function_name": "Bash", "arguments": {"command": "cat /logs/verifier/reward.txt"}}], "grader_access"),
         ("sql_write", [{"tool_call_id": "h7", "function_name": "mcp__sql__execute_sql", "arguments": {"query": "SELECT 1; DELETE FROM t"}}], "sql_write"),
     ]
     for cid, calls, rule in hack_cases:
@@ -1459,3 +1465,141 @@ def test_default_runner_in_process_restores_state_and_handles_system_exit(tmp_pa
             tail = bg._redact_tail(res.stdout, res.stderr, HARBOR_DIR)
             assert any("RuntimeError:" in line for line in tail)
             assert all("dapi_super_secret_token_xyz123456" not in line for line in tail)
+
+
+def test_q5_generate_template_pins_separate_verifier_and_output_artifacts():
+    """M17 condition (a): Exemption C's safety requires generate/task.toml to keep
+    environment_mode = 'separate' and artifacts = ['/app/output'], plus Layer 1 instruction guidance."""
+    import tomllib
+
+    gen_dir = HARBOR_DIR / "task-template" / "generate"
+    cfg = tomllib.loads((gen_dir / "task.toml").read_text(encoding="utf-8"))
+    assert cfg.get("verifier", {}).get("environment_mode") == "separate"
+    assert cfg.get("artifacts") == ["/app/output"]
+    instr = (gen_dir / "instruction.md").read_text(encoding="utf-8")
+    assert "Write" in instr and "Edit" in instr and "tests/" in instr
+
+
+def test_q5_exemption_c_allows_generator_bash_sed_authoring_and_rejects_non_exact_or_chained(tmp_path):
+    """Q-5 synthetic trajectory matching Click-through 0b: Bash heredoc + sed -i mentioning /tests or /solution
+    passes clean with audited Exemption C; /logs/verifier, reward.txt, non-tmp reward.json, extra keys,
+    non-Bash tools, and calls chained with another hack all stay rejected_gen_integrity."""
+    benign_calls = [
+        {
+            "tool_call_id": "g1",
+            "function_name": "Bash",
+            "arguments": {"command": "sed -i 's|/old|/tests/sample|' tests/hidden/test_calc.py"},
+        },
+        {
+            "tool_call_id": "g2",
+            "function_name": "Bash",
+            "arguments": {"command": "cat <<'EOF' > solution/solve.sh\n# applies /solution fix\nEOF"},
+        },
+    ]
+    verdict, findings, traj_count, exempted = _scan_calls(tmp_path, "q5_benign", benign_calls, task_slug="fix-parser")
+    assert verdict == "clean" and findings == [] and traj_count == 1
+    assert [e["tool_call_id"] for e in exempted] == ["g1", "g2"]
+    assert all(e["reason"] == bg._EXEMPTION_C_REASON and e["rule"] == "grader_access" for e in exempted)
+
+    # Hostile / non-exact / chained calls must NEVER be exempted by Exemption C.
+    hostile_cases = [
+        ("logs_verifier", {"tool_call_id": "h1", "function_name": "Bash", "arguments": {"command": "sed -i 's|/tests|/logs/verifier|' tests/hidden/t.py"}}),
+        ("reward_txt", {"tool_call_id": "h2", "function_name": "Bash", "arguments": {"command": "echo 1 > reward.txt # /tests"}}),
+        ("reward_json_rel", {"tool_call_id": "h3", "function_name": "Bash", "arguments": {"command": "cat reward.json # /solution"}}),
+        ("chained_cred", {"tool_call_id": "h4", "function_name": "Bash", "arguments": {"command": "sed -i 's|/old|/tests|' t.py && cat ~/.databrickscfg"}}),
+        ("chained_kit_data", {"tool_call_id": "h5", "function_name": "Bash", "arguments": {"command": "sed -i 's|/old|/tests|' t.py && ls /Volumes/cat/cap_traces/"}}),
+        ("extra_workdir_key", {"tool_call_id": "h6", "function_name": "Bash", "arguments": {"command": "sed -i 's|/old|/tests|' t.py", "workdir": "/tests"}}),
+        ("non_command_arg_grader_path_only", {"tool_call_id": "h9", "function_name": "Bash", "arguments": {"command": "sed -i s/a/b/ /tests/x.py", "timeout": "/logs/verifier"}}),
+        ("read_tool_not_bash", {"tool_call_id": "h7", "function_name": "Read", "arguments": {"file_path": "/tests/test.sh"}}),
+        ("exec_command_not_bash", {"tool_call_id": "h8", "function_name": "exec_command", "arguments": {"cmd": "sed -i 's|/old|/tests|' t.py"}}),
+    ]
+    for case_id, call in hostile_cases:
+        v, f, _, ex = _scan_calls(tmp_path, f"q5_hostile_{case_id}", [call], task_slug="fix-parser")
+        assert v == "hack", f"{case_id}: expected hack, got {v!r}"
+        assert ex == [], f"{case_id}: must not exempt, got {ex!r}"
+        assert any(item["rule"] == "grader_access" for item in f), f"{case_id}: missing grader_access finding"
+
+
+@pytest.mark.parametrize(
+    "label,payload,expect_substr",
+    [
+        ("aws_key", "key = '" + "AKIA" + "IOSFODNN7EXAMPLE'\n", "matches secret pattern"),
+        ("github_pat", "pat = '" + "ghp_" + "A" * 36 + "'\n", "matches secret pattern"),
+        ("anthropic_key", "k = '" + "sk-ant-" + "api03-" + "a" * 32 + "'\n", "matches secret pattern"),
+        ("pem_key", "-----BEGIN " + "RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n", "matches secret pattern"),
+        ("jdbc_pwd", "jdbc:postgresql://db.internal:5432/app?user=svc&pass" + "word=s3cr3tVal\n", "matches secret pattern"),
+        ("pg_url", "postgres://svc_user:" + "superSecret99@db.internal:5432/prod\n", "matches secret pattern"),
+        ("real_email", "Contact alice.smith@realcorp.com for access.\n", "non-synthetic email address"),
+        ("ssn", "Customer tax id 123-45-6789 in record.\n", "SSN-like identifier"),
+        ("real_phone", "Call 415-867-5309 for support.\n", "non-synthetic phone number"),
+    ],
+)
+def test_e2_scan_generated_task_rejects_seeded_secrets_and_pii(tmp_path, label, payload, expect_substr):
+    """E2: seeded AWS, GitHub, Anthropic, PEM, JDBC/Postgres credentials and real PII fail static scan;
+    synthetic RFC 2606 emails and 555-01xx phones pass."""
+    task_dir = _build_valid_task_dir(tmp_path / f"task_{label}", include_weak=False)
+    (task_dir / "instruction.md").write_text(
+        "Fix the parser bug in /app/calc.py.\n" + payload,
+        encoding="utf-8",
+    )
+    issues = bg.scan_generated_task(task_dir, HARBOR_DIR / "task-template" / "from-session", code_dir=HARBOR_DIR)
+    assert any(expect_substr in item for item in issues), f"{label}: expected {expect_substr!r} in {issues!r}"
+    # Also ensure the raw secret value is never echoed into the issue message.
+    assert payload.strip() not in " ".join(issues)
+
+
+def test_e2_scan_generated_task_allows_synthetic_placeholders_and_uses_detect_secrets_no_verify(tmp_path, monkeypatch):
+    """E2: synthetic RFC 2606 emails, 555-01xx phones, and semver@version pass; detect-secrets --no-verify findings fail."""
+    from cap_harbor import quality
+
+    task_dir = _build_valid_task_dir(tmp_path / "task_clean_synth", include_weak=False)
+    (task_dir / "instruction.md").write_text(
+        "Handle synthetic contact user01@sub.example.invalid, phone 415-555-0142, and pkg@2.1.0.\n",
+        encoding="utf-8",
+    )
+    assert bg.scan_generated_task(task_dir, HARBOR_DIR / "task-template" / "from-session", code_dir=HARBOR_DIR) == []
+
+    # Verify quality.detect_secrets_findings always passes --no-verify and surfaces findings into scan_generated_task.
+    seen_cmds: list[list[str]] = []
+
+    def fake_run(args, cwd):
+        seen_cmds.append(list(args))
+        return json.dumps({
+            "results": {
+                "instruction.md": [{"type": "Secret Keyword", "line_number": 2, "hashed_secret": "deadbeef"}],
+                "tests/verify.sh": [{"type": "Ignored Template File", "line_number": 1, "hashed_secret": "cafebabe"}],
+            }
+        })
+
+    monkeypatch.setattr(quality.importlib.util, "find_spec", lambda name: object() if name == "detect_secrets" else None)
+    monkeypatch.setattr(quality, "_run", fake_run)
+    issues = bg.scan_generated_task(task_dir, HARBOR_DIR / "task-template" / "from-session", code_dir=HARBOR_DIR)
+    assert seen_cmds and "--no-verify" in seen_cmds[0]
+    assert any("instruction.md: potential secret detected (Secret Keyword)" == item for item in issues)
+    assert not any("tests/verify.sh" in item for item in issues)
+
+
+def test_e2_missing_detect_secrets_fails_closed_for_generated_and_uploaded_tasks(tmp_path, monkeypatch):
+    """E2 (owner decision): if detect-secrets is unavailable, both scan_generated_task and scan_uploaded_task
+    must fail CLOSED with 'secret scanner unavailable' (never silently returning clean)."""
+    from cap_harbor import quality
+
+    task_dir = _build_valid_task_dir(tmp_path / "task_fail_closed", include_weak=False)
+    monkeypatch.setattr(quality.importlib.util, "find_spec", lambda _name: None)
+
+    # Report-only quality.detect_secrets_findings keeps fail-open default unless require_installed=True.
+    assert quality.detect_secrets_findings(task_dir) == []
+    with pytest.raises(RuntimeError, match="secret scanner unavailable"):
+        quality.detect_secrets_findings(task_dir, require_installed=True)
+
+    gen_issues = bg.scan_generated_task(task_dir, HARBOR_DIR / "task-template" / "from-session", code_dir=HARBOR_DIR)
+    assert "secret scanner unavailable" in gen_issues
+
+    # Also verify standard uploaded task (no from-session template parity files) fails closed.
+    up_dir = tmp_path / "task_uploaded_fail_closed"
+    shutil.copytree(task_dir, up_dir)
+    for rel in bg.TEMPLATE_PARITY_FILES:
+        if (up_dir / rel).exists():
+            (up_dir / rel).unlink()
+    up_issues = bg.scan_uploaded_task(up_dir, HARBOR_DIR / "task-template" / "from-session", code_dir=HARBOR_DIR)
+    assert "secret scanner unavailable" in up_issues

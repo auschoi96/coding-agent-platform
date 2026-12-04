@@ -141,3 +141,75 @@ export interface BenchmarkRunStatusResponse {
   generateSummary: ParsedGenerateSummary | null;
   error: string | null;
 }
+
+export type TaskProofStatus = 'proven' | 'not_proven';
+
+export type SuiteGroup = 'general' | 'targeted' | 'shipped';
+
+export interface CustomTaskEntry {
+  taskRepo: string;
+  taskSlug: string;
+  taskRelPath: string;
+  taskName: string | null;
+  taskChecksum: string;
+  proofStatus: TaskProofStatus;
+  oraclePassed: boolean;
+  nopFailed: boolean;
+  lastOracleAt: string | null;
+  lastNopAt: string | null;
+  suites: string[];
+}
+
+export interface BenchmarkSuiteProfileSummary {
+  suite_role: 'value' | 'guard' | 'diagnostic' | null;
+  raw_suite_role: string | null;
+  margin: number | null;
+  margin_rationale: string | null;
+  power: number | null;
+  target_gain: number | null;
+  pre_registration_digest: string | null;
+  anchors: string[] | null;
+  sample_manifest: {
+    seed: string | null;
+    draw_count: number | null;
+    selection_rule: string | null;
+  } | null;
+  guard_catch_15pt: number | null;
+  false_approve_rate: number | null;
+  false_block_rate: number | null;
+  guard_false_alarm_rate: number | null;
+}
+
+export interface BenchmarkSuiteSummary {
+  suitePath: string;
+  suiteName: string;
+  group: SuiteGroup;
+  isActiveDefault: boolean;
+  isEditable: boolean;
+  tasks: string[];
+  unprovenTasks: string[];
+  profile?: BenchmarkSuiteProfileSummary | null;
+}
+
+export interface BenchmarkSuitesResponse {
+  activeEvalSuite: string;
+  suites: BenchmarkSuiteSummary[];
+  customTasks: CustomTaskEntry[];
+  installInputsDigest: string | null;
+  proofQueryError: string | null;
+  problem: string | null;
+}
+
+export interface StagedBenchmarkTaskSummary {
+  stagingId: string;
+  suggestedRepo: string;
+  suggestedSlug: string;
+  taskName: string | null;
+  taskChecksum: string;
+  files: Array<{ relPath: string; bytes: number; sha256: string }>;
+  totalBytes: number;
+  hasMetricsJson: boolean;
+  usesFromSessionTemplate: boolean;
+  stagedAt: string;
+  expiresAt: string;
+}

@@ -768,6 +768,23 @@ echo "latest oracle run per suite (suite, run, trials, reward 1, no reward, star
 row about 25 minutes after the ping means the call didn't reach the gateway: its status code is in `system.ai_gateway.usage`. Trials
 without a reward are the ones the dashboard's Reliability page shows as excluded; any other is a verifier or setup problem to look at first.
 
+### Optional: build a value suite from your own sessions
+The Value page in the Command Center makes no value claim until a suite declared with `suite_role: value` has run. To build a value suite from a seeded random sample of your sessions:
+
+1. **Size the suite and pre-register** (local CLI — pure computation, no workspace calls):
+   ```bash
+   PYTHONPATH=evals/harbor python3 -m cap_harbor.plan_suite \
+     --job decide --target-gain 0.05 --margin 0.10 --power 0.80 --k 5
+   ```
+   Without calibration counts yet, add `--pool WL93` for a labelled parametric preview. Note the output's `n`, `k`, and `pre_registration_digest`.
+2. **Draw a seeded random sample** (Databricks Job `cap-session-review`): run with `mode=value_sample`, `suite_name=<name>`, `value_sample_size=<N>`, `pre_registration_digest=<digest>`, and `value_seed=<seed>`. Draw a seeded random sample of all eligible developer sessions, then keep the ones reviewers mark offline-testable that yield a proved task; existing `offline_testable` labels are reused without re-queuing, and the draw is logged to `<catalog>.cap_evals.value_sample_draws`.
+3. **Review the queued sessions** (MLflow Review Queue `session-review` in the `cap-evals` experiment): label every queued drawn session's `offline_testable` question (`yes`, `no`, or `unsure`).
+4. **Export the rank-ordered manifest** (Databricks Job `cap-session-review`): run with `mode=value_export`, `suite_name=<name>`, and `target_n=<n>`. This refuses while any drawn session remains unlabelled and writes `/Volumes/<catalog>/cap_evals/benchmark_sessions/value_exports/<name>/ranked_manifest.json`.
+5. **Generate and 3-point prove tasks** (Databricks Job `cap-benchmark-generate`): work through the exported `yes` sessions strictly in ascending `sample_rank` order with `primary_example_id`, `gen_id`, `task_slug`, `work_type`, and `suite_goal` until you have `n` proved tasks (`good = 1`, `weak < 1`, `nop = 0`, passing the secret/PII scan).
+6. **Adopt as a value suite** (Databricks Job `cap-draft-change` -> Plan, Approve, and Apply on **Change sets**): run with `action=adopt`, `change_id`, `base_release`, `installed_digest`, `primary_example_id`, `gen_id`, `task_repo`, `task_slug`, `suite_name`, `work_type`, `margin`, and `note`, then approve and apply the change set.
+
+**Before your first value measurement (cost note):** price your models in `evals/harbor/envs/<env>/prices.yaml` and raise `bundles.admin.max_launch_usd` and `bundles.admin.eval_daily_usd_cap` in `config/<env>/kit.yaml` through a governed change set. A sized two-arm value measurement plus a guard suite is on the order of **~600 trials** (for example, ~50 tasks × 5 attempts × 2 arms plus guard trials); estimate the cost from your own model rates and typical tokens per trial before raising the cap. See [`docs/release-notes.md`](release-notes.md) for the full list of eval-experience changes.
+
 ## 7. Optional: task images for the evals
 `.github/workflows/sandbox-images.yml` builds `-sandbox` images from the public task images and pushes them to your workspace's
 Artifact Registry as `cap-image-publisher` (manual dispatch; `push=true` publishes). It needs:

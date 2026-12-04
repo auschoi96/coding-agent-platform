@@ -100,7 +100,11 @@ REGISTRY_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")  # a dataset in Harbor
 DATASET_KEYS = {"name", "version", "task_names"}
 ENVIRONMENT_KEYS = {"force_build"}
 # gate.py load_profile's keys, kept equal by ops/tests.
-PROFILE_KEYS = {"work_types", "anchors", "canaries", "max_context_increase", "max_initial_context_increase", "margin", "kind"}
+PROFILE_KEYS = {
+    "work_types", "anchors", "canaries", "max_context_increase", "max_initial_context_increase",
+    "margin", "margin_rationale", "target_gain", "power", "pre_registration_digest",
+    "suite_role", "sample_manifest", "kind",
+}
 # Where a suite's task paths may lead, from evals/harbor (the code folder the eval Jobs run in): the release's task folders, and the
 # overlay's own.
 TASK_ROOTS = ("evals/harbor/tasks/", "evals/kit-tests/tasks/")

@@ -182,11 +182,29 @@ def _finite_number(value: Any) -> float | None:
     return float(value)
 
 
+DEFAULT_MARGIN = 0.10
+
+
+def default_margin_rationale(margin: float) -> str:
+    return f"Default non-inferiority margin ({margin:g} pass-rate drop); refine with suite planner before go/no-go."
+
+
 def _check_margin(margin: float) -> float:
     val = _finite_number(margin)
     if val is None or not (0.0 < val < 1.0):
         raise ValueError(f"margin must be a finite float strictly between 0 and 1, got {margin!r}")
     return round(val, 4)
+
+
+def _check_margin_rationale(value: str | None) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip() or len(value.strip()) > 300:
+        raise ValueError("margin_rationale must be a non-empty string (<= 300 chars)")
+    cleaned = value.strip()
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        raise ValueError("margin_rationale must not contain control characters")
+    return cleaned
 
 
 def _check_proof_entry(entry: Any, label: str, *, require_pass: bool = False, require_zero: bool = False, require_below_one: bool = False) -> None:
@@ -298,6 +316,7 @@ def _load_plain_yaml_dict(path: Path, default: dict[str, Any]) -> dict[str, Any]
 
 def _update_suite_files(
     edited: Path, *, env: str, suite_name: str, task_rel_path: str, task_name: str, work_type: str, margin: float,
+    margin_rationale: str | None = None,
 ) -> None:
     _ensure_harbor_path()
     import gate
@@ -316,9 +335,23 @@ def _update_suite_files(
     suite_cfg["tasks"] = tasks
     suite_path.write_text(_dump_plain_yaml(suite_cfg, suite_path.name), encoding="utf-8")
 
+    resolved_rationale = _check_margin_rationale(margin_rationale)
     profile_path = suites_dir / f"{suite_name}.profile.yaml"
-    profile_cfg = _load_plain_yaml_dict(profile_path, {"margin": margin, "work_types": {}})
+    profile_cfg = _load_plain_yaml_dict(
+        profile_path,
+        {
+            "anchors": [],
+            "margin": margin,
+            "margin_rationale": resolved_rationale or default_margin_rationale(margin),
+            "work_types": {},
+        },
+    )
+    profile_cfg.setdefault("anchors", [])
     profile_cfg.setdefault("margin", margin)
+    if resolved_rationale is not None:
+        profile_cfg["margin_rationale"] = resolved_rationale
+    else:
+        profile_cfg.setdefault("margin_rationale", default_margin_rationale(float(profile_cfg["margin"])))
     raw_wt = profile_cfg.get("work_types", {})
     if not isinstance(raw_wt, dict):
         raise ValueError(f"{profile_path.name} work_types must be a mapping")
@@ -371,6 +404,7 @@ def _stage_adopted_tree(
     installed: Path, task_src: Path, edited: Path, *,
     env: str, task_repo: str, task_slug: str, suite_name: str, task_name: str,
     work_type: str, margin: float, overwrite_task: bool,
+    margin_rationale: str | None = None,
     covers_skills: list[str] | None = None,
     covers_mcp_servers: list[str] | None = None,
     covers_harnesses: list[str] | None = None,
@@ -393,7 +427,7 @@ def _stage_adopted_tree(
             os.chmod(p, 0o755)
     _update_suite_files(
         edited, env=env, suite_name=suite_name, task_rel_path=f"tasks/{task_repo}/{task_slug}",
-        task_name=task_name, work_type=work_type, margin=margin,
+        task_name=task_name, work_type=work_type, margin=margin, margin_rationale=margin_rationale,
     )
 
 
@@ -438,6 +472,7 @@ def adopt_benchmark(
     suite_name: str,
     work_type: str,
     margin: float = 0.10,
+    margin_rationale: str | None = None,
     installed_digest: str | None = None,
     note: str = "",
     overwrite_task: bool = False,
@@ -453,6 +488,7 @@ def adopt_benchmark(
     _check_regex(SLUG_RE, suite_name, "suite_name")
     _check_regex(WORK_TYPE_RE, work_type, "work_type")
     checked_margin = _check_margin(margin)
+    checked_rationale = _check_margin_rationale(margin_rationale)
     clean_skills, clean_mcps, clean_harnesses = validate_covers_metadata(
         covers_skills=covers_skills,
         covers_mcp_servers=covers_mcp_servers,
@@ -482,6 +518,7 @@ def adopt_benchmark(
         _stage_adopted_tree(
             Path(installed), task_src, edited, env=env, task_repo=task_repo, task_slug=task_slug,
             suite_name=suite_name, task_name=task_name, work_type=work_type, margin=checked_margin,
+            margin_rationale=checked_rationale,
             overwrite_task=overwrite_task,
             covers_skills=clean_skills,
             covers_mcp_servers=clean_mcps,
@@ -499,6 +536,7 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument(flag, required=True)
     p.add_argument("--task-repo", default="custom")
     p.add_argument("--margin", type=float, default=0.10)
+    p.add_argument("--margin-rationale", default="")
     p.add_argument("--installed-digest", default="")
     p.add_argument("--note", default="")
     p.add_argument("--overwrite-task", action="store_true")
@@ -514,6 +552,7 @@ def main(argv: list[str] | None = None) -> None:
         gen_dir=Path(a.gen_dir), installed=Path(a.installed), release=Path(a.release), out=Path(a.out),
         env=a.env, change_id=a.id, base_release=a.base_release, task_repo=a.task_repo, task_slug=a.task_slug,
         suite_name=a.suite, work_type=a.work_type, margin=a.margin,
+        margin_rationale=a.margin_rationale or None,
         installed_digest=a.installed_digest or None, note=a.note, overwrite_task=a.overwrite_task,
         covers_skills=_parse_csv_list(a.covers_skills),
         covers_mcp_servers=_parse_csv_list(a.covers_mcp_servers),

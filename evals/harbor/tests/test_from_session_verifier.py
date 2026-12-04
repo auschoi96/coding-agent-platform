@@ -122,16 +122,16 @@ def test_component_suite_profiles_have_margin_and_reach_safe_or_better(suite_nam
     work_types, unassigned = gate.work_types_of(profile, task_names)
     assert work_types and not unassigned, f"{suite_name}: unassigned tasks {unassigned}"
 
-    # An unchanged candidate (all deltas 0.0) reaches Safe with this profile's margin.
-    d_same = {t: 0.0 for t in task_names}
+    # A near-unchanged candidate with small non-zero task variance reaches Safe (not Better) with this profile's margin.
+    d_safe = {t: (0.01 if i == 0 else 0.0) for i, t in enumerate(task_names)}
     card_safe = gate.ladder(
-        gaps=[], has_baseline=True, hack_trials=0, stable_broken=[], d=d_same, seed=1,
+        gaps=[], has_baseline=True, hack_trials=0, stable_broken=[], d=d_safe, seed=1,
         margin=profile["margin"], kind=profile.get("kind", "capability"),
     )
     assert card_safe["rung"] == "safe" and not card_safe["better"]
 
-    # A clearly improved candidate reaches Safe + Better.
-    d_better = {t: 0.5 for t in task_names}
+    # A clearly improved candidate with non-zero task variance reaches Safe + Better.
+    d_better = {t: (0.50 if i == 0 else 0.55) for i, t in enumerate(task_names)}
     card_better = gate.ladder(
         gaps=[], has_baseline=True, hack_trials=0, stable_broken=[], d=d_better, seed=1,
         margin=profile["margin"], kind=profile.get("kind", "capability"),

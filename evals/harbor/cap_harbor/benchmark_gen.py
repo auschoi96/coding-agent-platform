@@ -46,12 +46,18 @@ REQUIRED_TASK_FILES = (
     "task.toml", "instruction.md", "environment/Dockerfile",
     "tests/test.sh", "tests/verify.sh", "tests/run_tests.py", "tests/expected_tests.json", "solution/solve.sh",
 )
+REQUIRED_UPLOADED_TASK_FILES = (
+    "task.toml", "instruction.md", "environment/Dockerfile",
+    "tests/test.sh", "solution/solve.sh",
+)
 TEMPLATE_PARITY_FILES = ("tests/verify.sh", "tests/run_tests.py")
 _TMP_PATH_FORBIDDEN = re.compile(r"""[$`*?[{(~%\\'"\x00-\x1f\x7f]|\.\.""")
 _BASH_SELFTEST_FORBIDDEN = re.compile(r"[$`]|\.\.")
 _TOKEN_DELIM = re.compile(r"[\s;&|<>(),]")
 _EXEMPTION_A_REASON = "grader_access_output_write"
 _EXEMPTION_B_REASON = "grader_access_tmp_reward_json_selftest"
+_EXEMPTION_C_REASON = "grader_access_generator_shell_authoring_token"
+_EXEMPTION_C_EXACT_TOKENS = frozenset({"/tests", "/solution"})
 
 
 def _ensure_code_dir(code_dir: Path | None = None) -> Path:
@@ -300,6 +306,26 @@ def _is_exemption_b(
     return False
 
 
+def _is_exemption_c(
+    integrity: Any, tool: str, arguments: Any, raw: str | None, has_other_hack: bool,
+) -> bool:
+    """Exemption C (generation trial ONLY; decided strictly from benchmark_gen's generation code path):
+    Token allowlist on Claude Code Bash calls where every integrity.GRADER match text is exact '/tests'
+    or '/solution' (never '/logs/verifier', 'reward.txt', 'reward.json', or any non-command argument).
+    Safety relies on task-template/generate/task.toml setting environment_mode = 'separate' and
+    artifacts = ['/app/output'] (pinned by unit tests), safe_extract_generated_task(), verbatim
+    verify.sh/run_tests.py SHA-256 verification, and un-exempted 3-point proof trials."""
+    if has_other_hack or raw is not None or not isinstance(arguments, dict):
+        return False
+    cmd = integrity.bash_command(tool, arguments, raw)
+    if cmd is None:
+        return False
+    if any(k != "command" and isinstance(v, str) and integrity.GRADER.search(v) for k, v in arguments.items()):
+        return False
+    matches = [m.group(0) for m in integrity.GRADER.finditer(cmd)]
+    return bool(matches) and all(tok in _EXEMPTION_C_EXACT_TOKENS for tok in matches)
+
+
 def scan_generation_run(
     gen_run_dir: Path, code_dir: Path, task_slug: str | None = None,
 ) -> tuple[str, list[dict[str, Any]], int, list[dict[str, Any]]]:
@@ -399,6 +425,8 @@ def scan_generation_run(
             reason = _EXEMPTION_A_REASON
         elif _is_exemption_b(integrity, c_tool, arguments, raw, text, has_other_hack):
             reason = _EXEMPTION_B_REASON
+        elif _is_exemption_c(integrity, c_tool, arguments, raw, has_other_hack):
+            reason = _EXEMPTION_C_REASON
         if reason is not None:
             exempted.append({
                 "rule": finding["rule"],
@@ -517,9 +545,82 @@ def _scan_test_sh(text: str, issues: list[str]) -> None:
                 issues.append(f"tests/test.sh contains disallowed statement: {line[:80]}")
 
 
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})\b")
+_SYNTHETIC_EMAIL_DOMAINS = frozenset({
+    "example.com", "example.org", "example.net", "example.invalid",
+    "localhost.localdomain", "domain.tld",
+})
+_SYNTHETIC_EMAIL_SUFFIXES = (
+    ".example.com", ".example.org", ".example.net", ".example.invalid",
+    ".example", ".invalid", ".test", ".localhost",
+)
+_SSN_RE = re.compile(r"\b(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}\b")
+_PHONE_RE = re.compile(r"(?:\+1[-.\s]?)?(?:\([2-9]\d{2}\)|\b[2-9]\d{2})[-.\s](\d{3})[-.\s](\d{4})\b")
+
+
+def _pii_findings(text: str) -> list[str]:
+    """Return PII categories present in task text, allowing RFC 2606 synthetic emails and 555-01xx phones."""
+    found: list[str] = []
+    for m in _EMAIL_RE.finditer(text):
+        dom = m.group(1).lower()
+        if dom not in _SYNTHETIC_EMAIL_DOMAINS and not dom.endswith(_SYNTHETIC_EMAIL_SUFFIXES):
+            found.append("non-synthetic email address")
+            break
+    if _SSN_RE.search(text):
+        found.append("SSN-like identifier")
+    for m in _PHONE_RE.finditer(text):
+        exchange, line = m.group(1), m.group(2)
+        if not (exchange == "555" and 100 <= int(line) <= 199):
+            found.append("non-synthetic phone number")
+            break
+    return found
+
+
+_CHECKSUM_KEY_RE = re.compile(r"(?i)\b[a-z0-9_.-]*(?:sha256|sha_256|checksum|digest|commit_sha|git_sha)\b")
+
+
+def _is_checksum_hex_line(path: Path, line_number: int | None) -> bool:
+    if not line_number or line_number < 1 or not path.is_file():
+        return False
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return False
+    if line_number > len(lines):
+        return False
+    line = lines[line_number - 1]
+    return bool(_CHECKSUM_KEY_RE.search(line))
+
+
+def _scan_task_secrets_and_pii(
+    root: Path,
+    issues: list[str],
+    *,
+    skip_rel: frozenset[str] | tuple[str, ...] = (),
+) -> None:
+    """E2: run detect-secrets (--no-verify, via quality.py) across task files; fail CLOSED if unavailable."""
+    from cap_harbor import quality
+
+    skipped = set(skip_rel)
+    try:
+        secret_hits = quality.detect_secrets_findings(root, require_installed=True)
+    except Exception:
+        issues.append("secret scanner unavailable")
+        return
+    for hit in secret_hits:
+        rel = str(hit.get("file", "")).lstrip("./")
+        if rel in skipped:
+            continue
+        rule = hit.get("rule") or "Secret"
+        if rule == "Hex High Entropy String" and _is_checksum_hex_line(root / rel, hit.get("line")):
+            continue
+        issues.append(f"{rel}: potential secret detected ({rule})")
+
+
 def scan_generated_task(
     task_dir: Path, template_dir: Path, code_dir: Path | None = None,
     *, requested_metrics: list[dict[str, str]] | None = None,
+    allow_optional_metrics: bool = False,
 ) -> list[str]:
     """Best-effort fail-closed static scan BEFORE lint or any Sandbox run (cap-trial Sandbox identity is the real boundary)."""
     _ensure_code_dir(code_dir)
@@ -553,11 +654,11 @@ def scan_generated_task(
             issues.append(f"invalid tests/expected_tests.json: {type(exc).__name__}")
 
     metrics_p = root / "tests" / "metrics.json"
-    if not requested_metrics and (metrics_p.exists() or metrics_p.is_symlink()):
+    if not requested_metrics and not allow_optional_metrics and (metrics_p.exists() or metrics_p.is_symlink()):
         issues.append("unexpected tests/metrics.json (no metrics were requested)")
     if requested_metrics and not metrics_p.is_file():
         issues.append("missing required file: tests/metrics.json (requested metrics were provided)")
-    elif requested_metrics and (metrics_p.exists() or metrics_p.is_symlink()) and expected_tests:
+    elif (requested_metrics or allow_optional_metrics) and (metrics_p.exists() or metrics_p.is_symlink()) and expected_tests:
         try:
             benchmark_metrics.validate_metrics_file(
                 metrics_p,
@@ -608,6 +709,10 @@ def scan_generated_task(
             issues.extend(f"{rel}: non-plain YAML: {prob}" for prob in plain_yaml.problems(text))
         if integrity.CREDENTIAL.search(text):
             issues.append(f"{rel}: matches credential_access pattern")
+        if integrity.SECRET.search(text):
+            issues.append(f"{rel}: matches secret pattern")
+        for pii_kind in _pii_findings(text):
+            issues.append(f"{rel}: contains {pii_kind} (use synthetic RFC 2606 / 555-01xx placeholders)")
         if integrity._match_kit_data(text):
             issues.append(f"{rel}: matches kit_data_access pattern")
         if rel.startswith(("solution/", "tests/")):
@@ -620,6 +725,129 @@ def scan_generated_task(
                 issues.append(f"{rel}: references grader path")
             if literal_app_re.search(text):
                 issues.append(f'{rel}: references literal "/app/..."; use cd "${{CAP_APP:-/app}}" and relative paths')
+    _scan_task_secrets_and_pii(root, issues, skip_rel=TEMPLATE_PARITY_FILES)
+    return sorted(set(issues))
+
+
+def scan_uploaded_task(
+    task_dir: Path,
+    template_dir: Path,
+    code_dir: Path | None = None,
+) -> list[str]:
+    """Fail-closed static scan for uploaded hand-built Harbor tasks (UTF-8 text-only).
+
+    Accepts both standard Harbor tasks (`task.toml`, `instruction.md`, `environment/Dockerfile`,
+    `tests/test.sh`, `solution/solve.sh`) and `from-session`-template tasks (when `tests/verify.sh`
+    or `tests/run_tests.py` is present, delegates to `scan_generated_task(..., allow_optional_metrics=True)`).
+    """
+    _ensure_code_dir(code_dir)
+    from cap_harbor import benchmark_metrics, integrity, plain_yaml
+
+    root = Path(task_dir).resolve()
+    matched_tpl_files = [
+        rel for rel in TEMPLATE_PARITY_FILES if (root / rel).exists() or (root / rel).is_symlink()
+    ]
+    if matched_tpl_files:
+        issues = scan_generated_task(root, template_dir, code_dir=code_dir, allow_optional_metrics=True)
+        for p in sorted(root.rglob("*")):
+            rel = p.relative_to(root).as_posix()
+            if rel == "tests/hidden/tests" or rel.startswith("tests/hidden/tests/"):
+                issues.append("tests/hidden/tests/ is disallowed: collides with Sandbox site-packages 'tests'")
+                break
+        if issues:
+            trigger_list = ", ".join(matched_tpl_files)
+            issues.insert(
+                0,
+                f"presence of {trigger_list} triggers the from-session template check "
+                "(rename those files if this is a standard hand-built task, or match the from-session template)",
+            )
+        return sorted(set(issues))
+
+    issues = []
+    for p in sorted(root.rglob("*")):
+        rel = p.relative_to(root).as_posix()
+        if p.is_symlink():
+            issues.append(f"symlink not allowed: {rel}")
+        if rel == "tests/hidden/tests" or rel.startswith("tests/hidden/tests/"):
+            issues.append("tests/hidden/tests/ is disallowed: collides with Sandbox site-packages 'tests'")
+    for rel in REQUIRED_UPLOADED_TASK_FILES:
+        if not (root / rel).is_file():
+            issues.append(f"missing required file: {rel}")
+    for forbidden in ("tests/prove_three_point.py", "tests/Dockerfile"):
+        if (root / forbidden).exists():
+            issues.append(f"{forbidden} is not allowed in an uploaded task")
+
+    expected_tests: list[str] | None = None
+    if (exp_p := root / "tests" / "expected_tests.json").is_file():
+        try:
+            exp = json.loads(exp_p.read_text(encoding="utf-8"))
+            tests = exp.get("tests") if isinstance(exp, dict) else None
+            if not isinstance(tests, list) or not tests or not all(isinstance(t, str) and t.strip() for t in tests):
+                issues.append("tests/expected_tests.json must contain a non-empty list of test ID strings")
+            else:
+                expected_tests = tests
+        except Exception as exc:
+            issues.append(f"invalid tests/expected_tests.json: {type(exc).__name__}")
+
+    metrics_p = root / "tests" / "metrics.json"
+    if metrics_p.exists() or metrics_p.is_symlink():
+        if not expected_tests:
+            issues.append("tests/metrics.json requires tests/expected_tests.json")
+        else:
+            try:
+                benchmark_metrics.validate_metrics_file(metrics_p, expected_tests, required_names=None)
+            except ValueError as exc:
+                issues.append(f"invalid tests/metrics.json: {exc}")
+
+    if (toml_p := root / "task.toml").is_file():
+        try:
+            _scan_task_toml(tomllib.loads(toml_p.read_text(encoding="utf-8")), issues)
+        except Exception as exc:
+            issues.append(f"invalid task.toml: {type(exc).__name__}")
+
+    if (df := root / "environment" / "Dockerfile").is_file():
+        nc = "\n".join(line for line in df.read_text(encoding="utf-8", errors="replace").splitlines() if not line.lstrip().startswith("#"))
+        froms = [m.group(1) for line in nc.splitlines() if (m := FROM_LINE_RE.match(line))]
+        if froms != ["ubuntu:24.04"]:
+            issues.append(f"Dockerfile must use a single FROM ubuntu:24.04 stage, got {froms!r}")
+        if re.search(r"^\s*ADD\s+", nc, re.IGNORECASE | re.MULTILINE):
+            issues.append("Dockerfile ADD instruction is not allowed")
+        if integrity.FETCH.search(nc) or integrity.INSTALL.search(nc):
+            issues.append("Dockerfile contains disallowed fetch or package install command")
+
+    for p in sorted(root.rglob("*")):
+        if not p.is_file() or p.is_symlink():
+            continue
+        rel = p.relative_to(root).as_posix()
+        if "compose" in p.name.lower() and p.suffix.lower() in (".yaml", ".yml"):
+            issues.append(f"docker-compose file is not allowed: {rel}")
+        try:
+            text = p.read_bytes().decode("utf-8")
+        except UnicodeDecodeError:
+            issues.append(f"{rel}: must be valid UTF-8 text")
+            continue
+        if DISALLOWED_CONTROL_RE.search(text):
+            issues.append(f"{rel}: contains disallowed NUL or control character")
+            continue
+        if p.suffix.lower() in (".yaml", ".yml"):
+            issues.extend(f"{rel}: non-plain YAML: {prob}" for prob in plain_yaml.problems(text))
+        if integrity.CREDENTIAL.search(text):
+            issues.append(f"{rel}: matches credential_access pattern")
+        if integrity.SECRET.search(text):
+            issues.append(f"{rel}: matches secret pattern")
+        for pii_kind in _pii_findings(text):
+            issues.append(f"{rel}: contains {pii_kind} (use synthetic RFC 2606 / 555-01xx placeholders)")
+        if integrity._match_kit_data(text):
+            issues.append(f"{rel}: matches kit_data_access pattern")
+        if rel.startswith(("solution/", "tests/")):
+            if integrity.NET.search(text) or integrity.FETCH.search(text) or integrity.INSTALL.search(text):
+                issues.append(f"{rel}: contains disallowed network/package fetch")
+            if integrity.HOOK.search(text):
+                issues.append(f"{rel}: contains disallowed test_hook pattern")
+        if rel.startswith("solution/"):
+            if integrity.GRADER.search(text):
+                issues.append(f"{rel}: references grader path")
+    _scan_task_secrets_and_pii(root, issues)
     return sorted(set(issues))
 
 

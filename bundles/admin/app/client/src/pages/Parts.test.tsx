@@ -49,8 +49,8 @@ vi.mock('@databricks/appkit-ui/react', () => ({
   CardFooter: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
   CardHeader: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
   CardTitle: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
-  Checkbox: ({ checked, onCheckedChange }: { checked?: boolean; onCheckedChange?: () => void }) => (
-    <input type="checkbox" checked={Boolean(checked)} onChange={() => onCheckedChange?.()} />
+  Checkbox: ({ checked, onCheckedChange }: { checked?: boolean; onCheckedChange?: (v: boolean) => void }) => (
+    <input type="checkbox" checked={Boolean(checked)} onChange={() => onCheckedChange?.(!checked)} />
   ),
   Dialog: ({ open, children }: { open?: boolean; children?: ReactNode }) =>
     open ? <div role="dialog">{children}</div> : null,
@@ -1343,6 +1343,58 @@ describe('PartsPage (/parts) — fresh install, drift badge, zero-token form, Me
     expect(s1Note.textContent).toContain('leave coding-agent config unchecked');
     expect(s1Note.textContent).toContain('Measure it first');
     expect(s1Note.textContent).toContain('Edit enabled skills');
+
+    mounted.unmount();
+  });
+
+  it('E5: lists a staged repo_only skill in the Skills tab with Measure it first enabled and opens modal with skills/<name>/v<N>', async () => {
+    const overview = makeFreshInstallOverview();
+    overview.harnesses.allowEvalLaunch = true;
+    overview.skills.rows = [
+      {
+        fqn: 'cap_cat.cap_skills_stable.team-bundle-guide-v1',
+        skillName: 'team-bundle-guide',
+        version: 'v1',
+        channel: 'repo_only',
+        driftStatus: 'unpublished_in_uc',
+        finalizeTime: null,
+        description: 'Staged overlay skill awaiting measurement.',
+        inConfig: false,
+        inRepoOverlay: true,
+        livePresent: false,
+        owner: null,
+      },
+    ];
+    jsonFixtures.set('/api/cc/parts', { loading: false, error: null, data: overview });
+    jsonFixtures.set('/api/cc/parts/coverage', { loading: false, error: null, data: EMPTY_COVERAGE });
+
+    const mounted = mountReact(
+      <MemoryRouter initialEntries={['/parts?tab=skills']}>
+        <PartsPage />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    const skillsTab = findElements(dom.container, (el) => el.getAttribute?.('data-testid') === 'parts-tab-skills')[0];
+    expect(skillsTab.textContent).toContain('team-bundle-guide');
+    expect(skillsTab.textContent).toContain('repo_only');
+    expect(skillsTab.textContent).toContain('Staged overlay skill awaiting measurement.');
+
+    const actionsCell = findElements(
+      skillsTab,
+      (el) => el.getAttribute?.('data-testid') === 'skills-actions-cell-team-bundle-guide'
+    )[0];
+    const measureBtn = findButton(actionsCell, 'Measure it first');
+    expect(measureBtn.getAttribute?.('disabled')).toBeNull();
+
+    await act(async () => {
+      clickEl(measureBtn);
+      await Promise.resolve();
+    });
+
+    const modal = byTestId(dom.container, 'measure-candidate-modal');
+    expect(modal).not.toBeNull();
+    expect(modal?.textContent).toContain('skills/team-bundle-guide/v1');
 
     mounted.unmount();
   });

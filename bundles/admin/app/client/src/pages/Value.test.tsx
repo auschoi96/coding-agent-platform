@@ -133,6 +133,7 @@ describe('ValuePage', () => {
           delta: 0.13,
           est_list_cost_per_success: null,
           gated_at: '2026-12-01T11:30:00Z',
+          suite_role: 'value',
           card_verdict: 'Better',
           card_costs_more: 'false',
           pre_sessions: 40,
@@ -241,6 +242,7 @@ describe('ValuePage', () => {
           delta: 0,
           est_list_cost_per_success: 0.42,
           gated_at: '2026-12-01T10:00:00Z',
+          suite_role: 'value',
           card_verdict: 'Safe',
           card_costs_more: 'false',
           p50_sec: 45,
@@ -262,8 +264,9 @@ describe('ValuePage', () => {
           delta: 0.15,
           est_list_cost_per_success: null,
           gated_at: '2026-11-30T10:00:00Z',
+          suite_role: 'value',
           card_verdict: 'Better',
-          card_costs_more: 'true',
+          card_costs_more: 'costs more: input tokens up 30% per trial',
           p50_sec: 60,
           p95_sec: 180,
           trial_count: 15,
@@ -421,6 +424,7 @@ describe('ValuePage', () => {
 
     expect(SWR_ALLOWED_QUERY_KEYS.has('value_change_effects')).toBe(true);
     expect(SWR_ALLOWED_QUERY_KEYS.has('value_change_effects_unlinked')).toBe(true);
+    expect(SWR_ALLOWED_QUERY_KEYS.has('value_non_value_counts')).toBe(true);
     expect(SWR_ALLOWED_QUERY_KEYS.has('value_table_presence')).toBe(true);
     expect(SWR_ALLOWED_QUERY_KEYS.has('value_work_type_chips')).toBe(true);
     expect(SWR_ALLOWED_QUERY_KEYS.has('harness_session_reporting_7d')).toBe(true);
@@ -555,6 +559,7 @@ describe('ValuePage', () => {
           delta: null,
           est_list_cost_per_success: null,
           gated_at: '2026-12-01T10:00:00Z',
+          suite_role: 'value',
           card_verdict: null,
           card_costs_more: null,
           p50_sec: 10,
@@ -718,6 +723,7 @@ describe('ValuePage', () => {
           delta: 0,
           est_list_cost_per_success: null,
           gated_at: '2026-12-01T10:00:00Z',
+          suite_role: 'value',
           card_verdict: 'Safe',
           card_costs_more: 'false',
           p50_sec: 10,
@@ -833,6 +839,7 @@ describe('ValuePage', () => {
           delta: 0,
           est_list_cost_per_success: null,
           gated_at: '2026-11-30T10:00:00Z',
+          suite_role: 'value',
           card_verdict: 'Safe',
           card_costs_more: 'false',
           p50_sec: 45,
@@ -854,6 +861,7 @@ describe('ValuePage', () => {
           delta: 0.2,
           est_list_cost_per_success: null,
           gated_at: '2026-12-01T10:00:00Z',
+          suite_role: 'value',
           card_verdict: 'Better',
           card_costs_more: 'false',
           p50_sec: 40,
@@ -911,6 +919,7 @@ describe('ValuePage', () => {
             delta: 0,
             est_list_cost_per_success: null,
             gated_at: '2026-11-30T10:00:00Z',
+            suite_role: 'value',
             card_verdict: 'no_breakage',
             card_costs_more: 'false',
             p50_sec: 45,
@@ -932,6 +941,7 @@ describe('ValuePage', () => {
             delta: 0.2,
             est_list_cost_per_success: null,
             gated_at: '2026-12-01T10:00:00Z',
+            suite_role: 'value',
             card_verdict: cardVerdict,
             card_costs_more: 'false',
             p50_sec: 40,
@@ -979,6 +989,7 @@ describe('ValuePage', () => {
         reasoning_effort: 'high',
         variant: 'baseline',
         est_list_cost_per_success: null,
+        suite_role: 'value',
         card_costs_more: 'false',
       };
       queryState.set('value_table_presence', ok([{ table_name: 'harbor_gate_results' }]));
@@ -1114,6 +1125,7 @@ describe('ValuePage', () => {
           gated_at: '2026-12-01T09:00:00Z',
           valid_trials: 24,
           tasks: 8,
+          suite_role: 'value',
           card_verdict: 'safe',
           card_better: 'true',
           card_costs_more: 'no rise in input tokens per trial',
@@ -1144,9 +1156,10 @@ describe('ValuePage', () => {
           gated_at: '2026-12-01T09:00:00Z',
           valid_trials: 24,
           tasks: 8,
+          suite_role: 'value',
           card_verdict: 'safe',
           card_better: 'true',
-          card_costs_more: 'input tokens up 42% per trial',
+          card_costs_more: 'costs more: input tokens up 42% per trial',
           p50_sec: 130,
           p95_sec: 210,
           trial_count: 27,
@@ -1168,6 +1181,7 @@ describe('ValuePage', () => {
           gated_at: '2026-12-01T08:00:00Z',
           valid_trials: 18,
           tasks: 6,
+          suite_role: 'value',
           card_verdict: 'safe',
           card_better: 'false',
           card_costs_more: 'no rise in input tokens per trial',
@@ -1250,6 +1264,7 @@ describe('ValuePage', () => {
           gated_at: '2026-12-03T00:35:00Z',
           valid_trials: 18,
           tasks: 6,
+          suite_role: 'value',
           card_verdict: 'safe',
           card_better: 'false',
           card_costs_more: 'no rise in input tokens per trial',
@@ -1282,6 +1297,7 @@ describe('ValuePage', () => {
           gated_at: '2026-12-03T00:14:00Z',
           valid_trials: 18,
           tasks: 6,
+          suite_role: 'value',
           card_verdict: 'broken',
           card_better: 'false',
           card_costs_more: null,
@@ -1314,6 +1330,7 @@ describe('ValuePage', () => {
           gated_at: '2026-12-01T11:00:00Z',
           valid_trials: 20,
           tasks: 5,
+          suite_role: 'value',
           card_verdict: 'safe',
           card_better: 'true',
           card_costs_more: null,
@@ -1349,6 +1366,7 @@ describe('ValuePage', () => {
           gated_at: '2026-12-03T00:35:00Z',
           valid_trials: 18,
           tasks: 6,
+          suite_role: 'value',
           card_verdict: 'safe',
           card_better: 'false',
           card_costs_more: null,
@@ -1377,6 +1395,7 @@ describe('ValuePage', () => {
           gated_at: '2026-12-03T00:14:00Z',
           valid_trials: 18,
           tasks: 6,
+          suite_role: 'value',
           card_verdict: 'broken',
           card_better: 'false',
           card_costs_more: null,
@@ -1405,6 +1424,7 @@ describe('ValuePage', () => {
           gated_at: '2026-12-01T11:00:00Z',
           valid_trials: 20,
           tasks: 5,
+          suite_role: 'value',
           card_verdict: 'safe',
           card_better: 'true',
           card_costs_more: null,
@@ -1443,5 +1463,390 @@ describe('ValuePage', () => {
     // Agreeing suite card preserves 84% and +0.08 vs baseline
     expect(byWorkTypeHtml).toContain('84%');
     expect(byWorkTypeHtml).toContain('+0.08 vs baseline');
+  });
+
+  it('E10: Value page reads value suites only (excludes guard, diagnostic, targeted, unlabelled across Headline, Panel a, Panel b, Panel e), displays n & cost, and shows on_change caveat', () => {
+    queryState.set(
+      'value_table_presence',
+      ok([{ table_name: 'harbor_gate_results' }, { table_name: 'ci_runs_change_id' }])
+    );
+    queryState.set('value_non_value_counts', ok([{ unlabelled_runs: 11, guard_or_diagnostic_runs: 6 }]));
+    queryState.set(
+      'value_change_effects',
+      ok([
+        {
+          recorded_at: '2026-12-03T12:00:00Z',
+          workflow: 'cap-deploy',
+          target: 'chg-value-1',
+          conclusion: 'success',
+          plan_add: 0,
+          plan_change: 1,
+          plan_delete: 0,
+          commit_sha: '1111111aaaaaaa',
+          url: null,
+          change_id: 'chg-value-1',
+          verdict_id: 'job-value-1',
+          note: 'Value change',
+          gate_run_id: 'job-value-1',
+          suite: 'suites/prod-value.yaml',
+          verdict: 'improvement',
+          pass_at_1: 0.85,
+          baseline_pass_at_1: 0.7,
+          delta: 0.15,
+          est_list_cost_per_success: null,
+          gated_at: '2026-12-03T11:30:00Z',
+          valid_trials: 80,
+          tasks: 16,
+          suite_role: 'value',
+          launch_mode: 'on_change',
+          card_cross_time_caveat: 'true',
+          card_verdict: 'safe',
+          card_better: 'true',
+          card_costs_more: null,
+          pre_sessions: 10,
+          pre_active_devs: 3,
+          post_sessions: 12,
+          post_active_devs: 4,
+        },
+        {
+          recorded_at: '2026-12-03T10:00:00Z',
+          workflow: 'cap-deploy',
+          target: 'chg-diag-1',
+          conclusion: 'success',
+          plan_add: 0,
+          plan_change: 1,
+          plan_delete: 0,
+          commit_sha: '2222222bbbbbbb',
+          url: null,
+          change_id: 'chg-diag-1',
+          verdict_id: 'job-diag-1',
+          note: 'Diagnostic-only change',
+          gate_run_id: 'job-diag-1',
+          suite: 'suites/skill-diag.yaml',
+          verdict: 'improvement',
+          pass_at_1: 0.95,
+          baseline_pass_at_1: 0.1,
+          delta: 0.85,
+          est_list_cost_per_success: 0.12,
+          gated_at: '2026-12-03T09:30:00Z',
+          valid_trials: 25,
+          tasks: 5,
+          suite_role: 'diagnostic',
+          launch_mode: 'measure_first',
+          card_verdict: 'safe',
+          card_better: 'true',
+          card_costs_more: null,
+          pre_sessions: 5,
+          pre_active_devs: 2,
+          post_sessions: 6,
+          post_active_devs: 2,
+        },
+      ])
+    );
+    queryState.set(
+      'value_work_types',
+      ok([
+        {
+          suite: 'suites/prod-value.yaml',
+          suite_slug: 'prod-value',
+          suite_digest: 'sha-val',
+          run_id: 'job-value-1',
+          harness: 'claude-code',
+          model: 'coding_default',
+          reasoning_effort: 'high',
+          variant: null,
+          verdict: 'improvement',
+          pass_at_1: 0.85,
+          baseline_pass_at_1: 0.7,
+          delta: 0.15,
+          est_list_cost_per_success: null,
+          gated_at: '2026-12-03T11:30:00Z',
+          valid_trials: 80,
+          tasks: 16,
+          suite_role: 'value',
+          launch_mode: 'on_change',
+          card_cross_time_caveat: 'true',
+          sample_seed: '42',
+          card_verdict: 'safe',
+          card_better: 'true',
+          card_costs_more: null,
+          p50_sec: 90,
+          p95_sec: 180,
+          trial_count: 80,
+        },
+        {
+          suite: 'suites/guard-anchors.yaml',
+          suite_slug: 'guard-anchors',
+          suite_digest: 'sha-guard',
+          run_id: 'job-guard-1',
+          harness: 'claude-code',
+          model: 'coding_default',
+          reasoning_effort: 'high',
+          variant: null,
+          verdict: 'no_detectable_change',
+          pass_at_1: 1.0,
+          baseline_pass_at_1: 1.0,
+          delta: 0,
+          est_list_cost_per_success: 0.05,
+          gated_at: '2026-12-03T11:30:00Z',
+          valid_trials: 40,
+          tasks: 8,
+          suite_role: 'guard',
+          launch_mode: 'measure_first',
+          card_verdict: 'safe',
+          card_better: 'false',
+          card_costs_more: null,
+          p50_sec: 30,
+          p95_sec: 60,
+          trial_count: 40,
+        },
+        {
+          suite: 'suites/skill-diag.yaml',
+          suite_slug: 'skill-diag',
+          suite_digest: 'sha-diag',
+          run_id: 'job-diag-1',
+          harness: 'claude-code',
+          model: 'coding_default',
+          reasoning_effort: 'high',
+          variant: null,
+          verdict: 'improvement',
+          pass_at_1: 0.95,
+          baseline_pass_at_1: 0.1,
+          delta: 0.85,
+          est_list_cost_per_success: 0.12,
+          gated_at: '2026-12-03T09:30:00Z',
+          valid_trials: 25,
+          tasks: 5,
+          suite_role: 'diagnostic',
+          launch_mode: 'measure_first',
+          card_verdict: 'safe',
+          card_better: 'true',
+          card_costs_more: null,
+          p50_sec: 50,
+          p95_sec: 90,
+          trial_count: 25,
+        },
+        {
+          suite: 'suites/legacy-unlabelled.yaml',
+          suite_slug: 'legacy-unlabelled',
+          suite_digest: 'sha-leg',
+          run_id: 'job-leg-1',
+          harness: 'claude-code',
+          model: 'coding_default',
+          reasoning_effort: 'high',
+          variant: null,
+          verdict: 'improvement',
+          pass_at_1: 0.9,
+          baseline_pass_at_1: 0.5,
+          delta: 0.4,
+          est_list_cost_per_success: 0.2,
+          gated_at: '2026-12-03T08:00:00Z',
+          valid_trials: 20,
+          tasks: 4,
+          suite_role: null,
+          launch_mode: null,
+          card_verdict: 'safe',
+          card_better: 'true',
+          card_costs_more: null,
+          p50_sec: 40,
+          p95_sec: 80,
+          trial_count: 20,
+        },
+      ])
+    );
+    queryState.set(
+      'eval_run_metrics',
+      ok([
+        { run_id: 'job-value-1', metric_name: 'value_metric_ok', avg_score: 0.88, trial_count: 80 },
+        { run_id: 'job-diag-1', metric_name: 'diag_only_metric', avg_score: 0.99, trial_count: 25 },
+        { run_id: 'job-guard-1', metric_name: 'guard_only_metric', avg_score: 1.0, trial_count: 40 },
+      ])
+    );
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+
+    // Non-value suites MUST NOT appear in Headline, Panel (b), or Panel (e)
+    expect(html).not.toContain('guard-anchors.yaml');
+    expect(html).not.toContain('skill-diag.yaml');
+    expect(html).not.toContain('legacy-unlabelled.yaml');
+    expect(html).not.toContain('diag_only_metric');
+    expect(html).not.toContain('guard_only_metric');
+
+    // Value suite renders across Headline, Panel (a), Panel (b), and Panel (e) with explicit n, cost=unknown (never $0), seed note (F3), and cross-time caveat
+    expect(html).toContain('prod-value.yaml');
+    expect(html).toContain('value_metric_ok');
+    expect(html).toContain('n=16 tasks (80 trials)');
+    expect(html).toContain('n=16 tasks');
+    expect(html).toContain('measured on 80 trials');
+    expect(html).toContain('random sample of your sessions (seed 42)');
+    expect(html).toContain('Est. list cost per solved task: unknown');
+    expect(html).toContain('$/pass unknown');
+    expect(html).not.toContain('$0.00');
+    expect(html).toContain(
+      'Cross-time comparison against stored baseline; unbiased value claims require a same-window Measure it first launch.'
+    );
+    // F1 + F3: populated headline also shows the query-sourced non-value counts line (all time) and never overclaims random sampling
+    expect(html).toContain('Only suites labelled value appear here.');
+    expect(html).not.toContain('Only random-sampled value suites appear');
+    expect(html).toContain('11 earlier eval runs and 6 guard or diagnostic runs (all time) are on the Evals page');
+
+    // Panel (a) shows diagnostic linked change honestly as Non-value suite (diagnostic), never a causal value claim
+    const changeEffectHtml = html.slice(html.indexOf('Change, then effect'), html.indexOf('By work type'));
+    expect(changeEffectHtml.match(/Causal · Sandbox eval \(linked at approval\)/g)).toHaveLength(1);
+    expect(changeEffectHtml).toContain('Non-value suite (diagnostic)');
+    expect(changeEffectHtml).toContain('Excluded from Value page');
+    expect(changeEffectHtml).not.toContain('95%');
+  });
+
+  it('E10 F1 + F3: empty state reads real counts from value_non_value_counts query (both zero and both nonzero), links single CTA to /evals, and omits random-sample claim without seed', () => {
+    // Case 1: Production shape — value_work_types returns [] (filtered in SQL), while value_non_value_counts reports 14 earlier & 5 guard/diagnostic runs.
+    queryState.set('value_table_presence', ok([{ table_name: 'harbor_gate_results' }]));
+    queryState.set('value_work_types', ok([]));
+    queryState.set('value_non_value_counts', ok([{ unlabelled_runs: 14, guard_or_diagnostic_runs: 5 }]));
+
+    const htmlNonZero = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+
+    expect(htmlNonZero).toContain(
+      'No value suite has run yet, so this page makes no value claim. 14 earlier eval runs and 5 guard or diagnostic runs (all time) are on the Evals page; they check for breakage or diagnose a change, and they aren&#x27;t a random sample of your work.'
+    );
+    expect(htmlNonZero).toContain('Only suites labelled value appear on this page.');
+    expect(htmlNonZero).not.toContain('Only random-sampled value suites appear');
+    // Single button in ValueHeadlineCard empty state: "Build a value suite from your sessions" -> /evals#build-value-suite
+    expect(htmlNonZero).toContain('Build a value suite from your sessions');
+    expect(htmlNonZero).toMatch(/data-testid="value-headline-build-value-suite"[^>]*href="\/evals#build-value-suite"/);
+    expect(htmlNonZero.match(/data-testid="value-headline-build-value-suite"/g)).toHaveLength(1);
+
+    // Case 2: Both counts zero (fresh install with empty harbor_gate_results)
+    queryState.set(
+      'value_non_value_counts',
+      ok([{ unlabelled_runs: 0, guard_or_diagnostic_runs: 0, other_role_runs: 0 }])
+    );
+    const htmlZero = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+    expect(htmlZero).toContain(
+      'No value suite has run yet, so this page makes no value claim. 0 earlier eval runs and 0 guard or diagnostic runs (all time) are on the Evals page; they check for breakage or diagnose a change, and they aren&#x27;t a random sample of your work.'
+    );
+
+    // Case 2b: Unknown role outside value/guard/diagnostic/targeted is counted in other_role_runs
+    queryState.set(
+      'value_non_value_counts',
+      ok([{ unlabelled_runs: 2, guard_or_diagnostic_runs: 3, other_role_runs: 1 }])
+    );
+    const htmlOtherRole = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+    expect(htmlOtherRole).toContain(
+      'No value suite has run yet, so this page makes no value claim. 2 earlier eval runs, 3 guard or diagnostic runs, and 1 other-role runs (all time) are on the Evals page; they check for breakage or diagnose a change, and they aren&#x27;t a random sample of your work.'
+    );
+
+    // Case 3: Value row WITHOUT sample_seed must NOT claim "random sample of your sessions (seed ...)"
+    queryState.set(
+      'value_work_types',
+      ok([
+        {
+          suite: 'suites/handpicked.yaml',
+          suite_slug: 'handpicked',
+          suite_digest: 'sha-hp',
+          run_id: 'job-hp-1',
+          harness: 'claude-code',
+          model: 'coding_default',
+          reasoning_effort: 'high',
+          variant: null,
+          verdict: 'improvement',
+          pass_at_1: 0.85,
+          baseline_pass_at_1: 0.7,
+          delta: 0.15,
+          est_list_cost_per_success: 0.3,
+          gated_at: '2026-12-03T11:30:00Z',
+          valid_trials: 40,
+          tasks: 8,
+          suite_role: 'value',
+          launch_mode: 'measure_first',
+          card_cross_time_caveat: null,
+          sample_seed: null,
+          card_verdict: 'safe',
+          card_better: 'true',
+          card_costs_more: null,
+          p50_sec: 45,
+          p95_sec: 90,
+          trial_count: 40,
+        },
+      ])
+    );
+    const htmlNoSeed = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+    expect(htmlNoSeed).toContain('handpicked.yaml');
+    expect(htmlNoSeed).not.toContain('random sample of your sessions (seed');
+    expect(htmlNoSeed).not.toContain('Cross-time comparison against stored baseline');
+  });
+
+  it('22:09Z OBO isolation: renders Value page cleanly when cap_obs.app_actions_v1 is unreadable (Value queries never read app_actions_v1)', () => {
+    queryState.set('value_table_presence', ok([{ table_name: 'harbor_gate_results' }]));
+    queryState.set('partial_group_launches', {
+      data: null,
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: 'PERMISSION_DENIED: User does not have SELECT on cap_obs.app_actions_v1',
+    });
+    queryState.set(
+      'value_work_types',
+      ok([
+        {
+          suite: 'suites/prod-value.yaml',
+          suite_slug: 'prod-value',
+          suite_digest: 'sha-val',
+          run_id: 'job-val-1',
+          harness: 'claude-code',
+          model: 'coding_default',
+          reasoning_effort: 'high',
+          variant: null,
+          verdict: 'improvement',
+          pass_at_1: 0.9,
+          baseline_pass_at_1: 0.75,
+          delta: 0.15,
+          est_list_cost_per_success: 0.25,
+          gated_at: '2026-12-03T12:00:00Z',
+          valid_trials: 40,
+          tasks: 20,
+          suite_role: 'value',
+          launch_mode: 'measure_first',
+          card_cross_time_caveat: null,
+          sample_seed: 'seed-42',
+          card_verdict: 'safe',
+          card_better: 'true',
+          card_costs_more: null,
+          p50_sec: 30,
+          p95_sec: 60,
+          trial_count: 40,
+        },
+      ])
+    );
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+    expect(html).toContain('prod-value.yaml');
+    expect(html).not.toContain('PERMISSION_DENIED');
+    expect(autoStartCalls.has('partial_group_launches')).toBe(false);
   });
 });

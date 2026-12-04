@@ -93,7 +93,35 @@ def check_installed(a) -> None:
     print(f"deployed from the change in {manifest.name} ({len(expected)} files match)")
 
 
-def wait_for_jobs(a) -> None:
+def _emit_suite_plan(a, changed_paths: list[str]) -> dict[str, str]:
+    import sys
+
+    code_dir = Path(a.code_dir).resolve()
+    if str(code_dir) not in sys.path:
+        sys.path.insert(0, str(code_dir))
+    from cap_harbor.measurement_group import resolve_on_change_suites
+
+    plan = resolve_on_change_suites(
+        code_dir,
+        env=a.env,
+        changed_paths=changed_paths,
+        default_suite=a.eval_suite,
+        guard_suite=a.guard_suite or a.eval_suite,
+    )
+    print(f"on_change suite plan: {json.dumps(plan, sort_keys=True)}")
+    try:
+        from pyspark.dbutils import DBUtils
+        from pyspark.sql import SparkSession
+    except ImportError:
+        # Local test / non-Databricks runtime: taskValues unavailable; plan is still returned and printed.
+        return plan
+    dbutils = DBUtils(SparkSession.builder.getOrCreate())
+    for key, val in plan.items():
+        dbutils.jobs.taskValues.set(key=key, value=val)
+    return plan
+
+
+def wait_for_jobs(a) -> list[str]:
     job_ids = [int(j) for j in a.jobs.split(",") if j.strip()]
     deadline = time.monotonic() + a.timeout_minutes * 60
     while True:
@@ -117,7 +145,7 @@ def wait_for_jobs(a) -> None:
                     differ[job_id] = [f"{wheel}: {e}"]
         if differ == {}:
             print(f"the eval Jobs' wheels match the change in {manifest.name} ({len(expected)} files)")
-            return
+            return sorted(expected.keys())
         if time.monotonic() > deadline:
             if differ is None:
                 raise RuntimeError(f"No readable change manifest in {a.manifests} after {a.timeout_minutes:g} minutes: has Terraform applied clients.tf?")
@@ -137,12 +165,19 @@ def main() -> None:
     where.add_argument("--jobs", help="Comma-separated eval Job IDs: wait until the wheel each names matches")
     p.add_argument("--timeout-minutes", type=float, default=30)
     p.add_argument("--poll-seconds", type=float, default=30)
+    p.add_argument("--code-dir", default="", help="evals/harbor path for E8 on-change multi-suite resolution")
+    p.add_argument("--env", default="", help="Kit environment name for E8 suite resolution")
+    p.add_argument("--eval-suite", default="suites/calibrated.yaml")
+    p.add_argument("--guard-suite", default="")
+    p.add_argument("--emit-suite-plan", action="store_true", help="Emit E8 value_suite/guard_suite/targeted_suite task values")
     a = p.parse_args()
     if not a.change_ref.strip():
         print("not a change run")
         return
     if a.jobs:
-        wait_for_jobs(a)
+        changed = wait_for_jobs(a)
+        if a.emit_suite_plan and a.code_dir and a.env:
+            _emit_suite_plan(a, changed)
     else:
         check_installed(a)
 

@@ -24,6 +24,8 @@ import {
 } from '@databricks/appkit-ui/react';
 import { Award, ClipboardCheck, FileCheck2, HelpCircle, Rocket, ShieldCheck, X } from 'lucide-react';
 import { DraftRunWatch } from '@/components/DraftRunWatch';
+import { MeasurementGroupCard } from '@/components/MeasurementGroupCard';
+import { ValueSuiteBuilderPanel } from '@/components/ValueSuiteBuilderPanel';
 import {
   DataState,
   ExternalLink,
@@ -36,6 +38,7 @@ import {
   SwrBadge,
 } from '@/components/ui';
 import type { DraftStartResponse } from '../../../shared/draft-types';
+import { extractMeasurementGroups } from '../../../shared/measurement-group';
 import { PAGE_PLAIN_COPY } from '../../../shared/tour-content';
 import { NO_PARAMS, useCatalogParams, useKit, workspaceLink } from '@/lib/kit';
 import { useSwrAnalyticsQuery, useSwrReviewQueue } from '@/lib/swr-query';
@@ -267,6 +270,8 @@ interface PromoteTarget {
 export function EvalsPage() {
   const params = useCatalogParams();
   const gate = useSwrAnalyticsQuery('gate_results', params);
+  // Best-effort OBO read of PARTIAL_GROUP_LAUNCH audit rows: fails soft when viewer lacks SELECT on cap_obs.app_actions_v1.
+  const partialLaunches = useSwrAnalyticsQuery('partial_group_launches', params);
   const latency = useSwrAnalyticsQuery('eval_arm_latency', params);
   const runMetrics = useSwrAnalyticsQuery('eval_run_metrics', params);
   const clusters = useSwrAnalyticsQuery('session_failure_clusters', params);
@@ -293,6 +298,20 @@ export function EvalsPage() {
   const latestVerdict = latest ? gateVerdict(latest) : null;
   const latestReasons = latest ? reasonLines(latest.reasons) : [];
   const latestMissable = latest && latestVerdict ? missableDrop(latestVerdict.rung, latest.mde) : null;
+  const partialLaunchByGroup = useMemo(() => {
+    const map = new Map<string, string>();
+    if (partialLaunches.error || !partialLaunches.data) return map;
+    for (const row of partialLaunches.data) {
+      if (row.measurement_group && row.partial_launch_summary) {
+        map.set(row.measurement_group, row.partial_launch_summary);
+      }
+    }
+    return map;
+  }, [partialLaunches.data, partialLaunches.error]);
+  const measurementGroups = useMemo(
+    () => extractMeasurementGroups(gate.data ?? [], partialLaunchByGroup),
+    [gate.data, partialLaunchByGroup]
+  );
 
   const [promoteTarget, setPromoteTarget] = useState<PromoteTarget | null>(null);
   const [promoteChangeId, setPromoteChangeId] = useState('');
@@ -532,6 +551,16 @@ export function EvalsPage() {
       </div>
 
       <Integrity />
+
+      <ValueSuiteBuilderPanel />
+
+      {measurementGroups.length > 0 && (
+        <div className="space-y-3" data-testid="evals-measurement-groups">
+          {measurementGroups.map((group) => (
+            <MeasurementGroupCard key={group.groupId} summary={group} />
+          ))}
+        </div>
+      )}
 
       {latest && latestVerdict && (
         <Card className={cn('gap-0 py-0 overflow-hidden shadow-xs border-l-4', borderByTone[latestVerdict.tone])}>

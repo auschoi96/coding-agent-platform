@@ -23,7 +23,7 @@ import {
   type ConfirmActionResponse,
   type PrepareActionResponse,
 } from '../../../shared/action-types';
-import { confirmAppAction } from '@/lib/actions';
+import { AppActionError, confirmAppAction } from '@/lib/actions';
 
 export function VisibleUnicodeText({ text }: { text: string }) {
   const segments = segmentInvisibleUnicode(text);
@@ -59,14 +59,15 @@ export function VisibleUnicodeText({ text }: { text: string }) {
 export interface ActionConfirmCardProps {
   prepared: PrepareActionResponse;
   onConfirmed?: (result: ConfirmActionResponse) => void;
+  onRefused?: (err: { error: string; nextAction: string | null }) => void;
   onCancel?: () => void;
 }
 
-export function ActionConfirmCard({ prepared, onConfirmed, onCancel }: ActionConfirmCardProps) {
+export function ActionConfirmCard({ prepared, onConfirmed, onRefused, onCancel }: ActionConfirmCardProps) {
   const { card } = prepared;
   const [ackUnknownCost, setAckUnknownCost] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<{ message: string; nextAction: string | null } | null>(null);
   const [result, setResult] = useState<ConfirmActionResponse | null>(null);
 
   const hasInvisible =
@@ -88,7 +89,10 @@ export function ActionConfirmCard({ prepared, onConfirmed, onCancel }: ActionCon
       setResult(res);
       onConfirmed?.(res);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      const message = e instanceof Error ? e.message : String(e);
+      const nextAction = e instanceof AppActionError ? e.nextAction : null;
+      setError({ message, nextAction });
+      onRefused?.({ error: message, nextAction });
     } finally {
       setSubmitting(false);
     }
@@ -112,9 +116,28 @@ export function ActionConfirmCard({ prepared, onConfirmed, onCancel }: ActionCon
 
       <CardContent className="space-y-3 text-sm">
         <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 rounded-md border bg-muted/30 p-3">
-          <div>
-            <span className="text-muted-foreground">Suite:</span> <code className="text-xs">{card.suite}</code>
-          </div>
+          {card.suites && card.suites.length > 0 ? (
+            <>
+              <div className="col-span-2" data-testid="confirm-card-group-suites">
+                <span className="text-muted-foreground">Measurement group ({card.suites.length} suites):</span>{' '}
+                <code className="text-xs">{card.suites.map((s) => `${s.role}:${s.suite}`).join(' · ')}</code>
+              </div>
+              <div>
+                <span className="text-muted-foreground">Pre-registered claim:</span>{' '}
+                <code className="text-xs">{card.pre_registered_claim ?? 'better'}</code>
+              </div>
+              <div>
+                <span className="text-muted-foreground">Group roster:</span>{' '}
+                <code className="text-xs">
+                  {card.measurement_group_roles ?? card.suites.map((s) => s.role).join(',')}
+                </code>
+              </div>
+            </>
+          ) : (
+            <div>
+              <span className="text-muted-foreground">Suite:</span> <code className="text-xs">{card.suite}</code>
+            </div>
+          )}
           <div>
             <span className="text-muted-foreground">Arms:</span>{' '}
             <code className="text-xs">
@@ -158,6 +181,18 @@ export function ActionConfirmCard({ prepared, onConfirmed, onCancel }: ActionCon
           </div>
         </div>
 
+        {card.trial_only_model_notes && card.trial_only_model_notes.length > 0 && (
+          <Alert data-testid="trial-only-model-notice">
+            <AlertTriangle className="h-4 w-4" />
+            <AlertTitle>Trial-only candidate model</AlertTitle>
+            <AlertDescription className="space-y-1">
+              {card.trial_only_model_notes.map((note) => (
+                <p key={note}>{note}</p>
+              ))}
+            </AlertDescription>
+          </Alert>
+        )}
+
         <Alert>
           <ShieldAlert className="h-4 w-4" />
           <AlertTitle>Audit log notice</AlertTitle>
@@ -185,19 +220,80 @@ export function ActionConfirmCard({ prepared, onConfirmed, onCancel }: ActionCon
         )}
 
         {error && (
-          <Alert variant="destructive">
+          <Alert variant="destructive" data-testid="action-confirm-error">
             <AlertTriangle className="h-4 w-4" />
             <AlertTitle>Launch refused</AlertTitle>
-            <AlertDescription>{error}</AlertDescription>
+            <AlertDescription className="space-y-1">
+              <p className="break-words">{error.message}</p>
+              {error.nextAction && (
+                <p className="font-medium break-words">
+                  Next step: <span className="font-normal">{error.nextAction}</span>
+                </p>
+              )}
+            </AlertDescription>
           </Alert>
         )}
 
         {result && (
-          <Alert>
-            <CheckCircle2 className="h-4 w-4 text-emerald-600" />
-            <AlertTitle>Eval run started (run {result.run_id})</AlertTitle>
-            <AlertDescription>
-              {result.result_ref ? (
+          <Alert variant={result.partial_launch ? 'destructive' : 'default'} data-testid="action-confirm-result">
+            {result.partial_launch ? (
+              <AlertTriangle className="h-4 w-4" />
+            ) : (
+              <CheckCircle2 className="h-4 w-4 text-emerald-600" />
+            )}
+            <AlertTitle>
+              {result.partial_launch
+                ? `Partial measurement-group launch (${result.child_runs?.length ?? 0} started, ${result.failed_children?.length ?? 0} failed)`
+                : result.child_runs && result.child_runs.length > 0
+                  ? `Measurement group started (${result.child_runs.length} child runs)`
+                  : `Eval run started (run ${result.run_id})`}
+            </AlertTitle>
+            <AlertDescription className="space-y-1">
+              {result.child_runs && result.child_runs.length > 0 ? (
+                <>
+                  {result.measurement_group && (
+                    <div className="text-xs">
+                      Group <code>{result.measurement_group}</code> · roster{' '}
+                      <code>{result.measurement_group_roles}</code>
+                    </div>
+                  )}
+                  <ul className="list-disc pl-4 text-xs space-y-0.5">
+                    {result.child_runs.map((c) => (
+                      <li key={`${c.role}:${c.run_id}`}>
+                        <strong>{c.role}</strong> (<code>{c.suite}</code>):{' '}
+                        {c.result_ref ? (
+                          <a href={c.result_ref} target="_blank" rel="noreferrer" className="underline">
+                            run {c.run_id}
+                          </a>
+                        ) : (
+                          <span>run {c.run_id}</span>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                  {result.partial_launch && result.failed_children && result.failed_children.length > 0 && (
+                    <div className="text-xs space-y-0.5 pt-1">
+                      <div>
+                        <strong>Failed to start (no silent retry):</strong>{' '}
+                        {result.failed_children.map((f) => `${f.role} (${f.suite}): ${f.error}`).join('; ')}
+                      </div>
+                      {result.cancel_results && result.cancel_results.length > 0 && (
+                        <div>
+                          <strong>Cleanup cancellations:</strong>{' '}
+                          {result.cancel_results
+                            .map((c) =>
+                              c.cancelled
+                                ? `${c.role} run ${c.run_id} cancelled`
+                                : `${c.role} run ${c.run_id} CANCEL FAILED (${c.error ?? 'error'})`
+                            )
+                            .join('; ')}
+                        </div>
+                      )}
+                      <div>Group incomplete: cannot approve. Check the Evaluations page for the incomplete status.</div>
+                    </div>
+                  )}
+                </>
+              ) : result.result_ref ? (
                 <a href={result.result_ref} target="_blank" rel="noreferrer" className="underline">
                   Open Databricks Job run {result.run_id}
                 </a>

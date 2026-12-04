@@ -14,12 +14,14 @@ import {
 } from './draft';
 import type { ApiCall, SqlRunner } from './install-record';
 import {
+  APPLIED_SKILLS_GLOB_SUFFIX,
   BASE_REPO_MODEL_SERVICES,
   extractYamlServiceRouting,
+  parseAppliedSkillPath,
   parseTaskTomlCoversMetadata,
   registerPartsRoutes,
 } from './parts';
-import { DIRECT_SYSTEM_AI_MODEL_RE, parsePlainKitYaml } from './input-edits';
+import { DIRECT_SYSTEM_AI_MODEL_RE, applyDraftSkillVersionAndDiff, parsePlainKitYaml, sha256Hex } from './input-edits';
 import { isEvalLaunchAllowed } from './kit';
 import {
   CONFIG_ACCESS_SOURCE_LABEL,
@@ -2329,6 +2331,132 @@ describe('Item (9) server/parts.ts — Repo contract, LIVE-vs-repo drift, parity
         expect(SYSTEM_AI_MODEL_FQN_RE.test('system.ai._bad')).toBe(false);
         expect(SYSTEM_AI_MODEL_FQN_RE.test(`system.ai.${'a'.repeat(128)}`)).toBe(true);
         expect(SYSTEM_AI_MODEL_FQN_RE.test(`system.ai.${'a'.repeat(129)}`)).toBe(false);
+      });
+    });
+
+    describe('E5: applied skills discovery pins upload-card layout (skills/<name>/v<N>/<name>/SKILL.md)', () => {
+      function globToPathRegex(glob: string): RegExp {
+        const escaped = glob.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[^/]+');
+        return new RegExp(`^${escaped}$`);
+      }
+
+      it('pins applyDraftSkillVersionAndDiff targetPath to GET /api/cc/parts read_files glob and returns staged repo_only skill with inRepoOverlay=true', async () => {
+        const skillMd =
+          '---\nname: team-bundle-guide\ndescription: "Bundle conventions for staging and evals."\n---\n\n# Guide\n';
+        const sha = sha256Hex(skillMd);
+        const evaluated = applyDraftSkillVersionAndDiff(
+          {
+            kitDoc: { catalog: 'cap_cat' },
+            codingAgentConfigDoc: {
+              default_agent: 'CODING_AGENT_CLAUDE_CODE',
+              enabled_agents: [],
+            },
+            installedPaths: [],
+            releasePaths: [],
+          },
+          {
+            mode: 'stage_version',
+            staging_user_hash: '0123456789abcdef',
+            staging_id: 'stg-0123456789abcdef01234567',
+            skill_name: 'team-bundle-guide',
+            version: 1,
+            files_manifest: { 'SKILL.md': sha },
+            register_in_config: false,
+            skills_schema: 'cap_skills_stable',
+          },
+          [{ relPath: 'SKILL.md', bytes: Buffer.byteLength(skillMd, 'utf8'), sha256: sha, content: skillMd }]
+        );
+        expect(evaluated.targetPath).toBe('skills/team-bundle-guide/v1/team-bundle-guide/SKILL.md');
+
+        const appliedVolumePath = `/Volumes/cap_cat/cap_ops/inputs/prod/${CURRENT_DIGEST}/${evaluated.targetPath}`;
+        const seenSkillGlobs: string[] = [];
+
+        const baseInstall = {
+          content: Buffer.from(
+            JSON.stringify({
+              environment: 'prod',
+              release: RELEASE_SHA,
+              status: 'finished',
+              inputs_digest: CURRENT_DIGEST,
+            }),
+            'utf8'
+          ).toString('base64'),
+        };
+        const apiCall: ApiCall = vi.fn<ApiCall>((_m, p) => {
+          if (p === '/api/2.0/workspace/export') return Promise.resolve(baseInstall);
+          return Promise.reject(new Error('not configured'));
+        });
+        const spApiCall: ApiCall = vi.fn<ApiCall>((_m, p) => {
+          if (p === '/api/2.1/unity-catalog/skills') return Promise.resolve({ skills: [] });
+          if (p === '/api/2.1/unity-catalog/model-services') return Promise.resolve({ model_services: [] });
+          if (p === '/api/2.1/unity-catalog/mcp-services') return Promise.resolve({ mcp_services: [] });
+          return Promise.resolve({});
+        });
+        const runSql: SqlRunner = vi.fn<SqlRunner>((stmt) => {
+          if (stmt.includes('SELECT current_user()')) return Promise.resolve([['alice@example.com']]);
+          if (stmt.includes('coding-agent-config.json')) {
+            return Promise.resolve([[JSON.stringify(cfgWith([], []))]]);
+          }
+          if (stmt.includes('/kit.yaml')) return Promise.resolve([[sampleKitYaml()]]);
+          if (stmt.includes('/kill-switch.json')) {
+            return Promise.resolve([[JSON.stringify({ killed_model_services: [] })]]);
+          }
+          const globMatch = /read_files\('([^']*\/skills\/[^']*)'/.exec(stmt);
+          if (globMatch) {
+            const glob = globMatch[1];
+            seenSkillGlobs.push(glob);
+            if (globToPathRegex(glob).test(appliedVolumePath)) {
+              return Promise.resolve([[`dbfs:${appliedVolumePath}`, skillMd]]);
+            }
+            return Promise.reject(new Error('PATH_NOT_FOUND'));
+          }
+          return Promise.resolve([]);
+        });
+
+        const router = makeTestRouter({ apiCall, spApiCall, runSql });
+        const res = await router.invoke<PartsOverviewResponse>('GET', '/api/cc/parts');
+        expect(res.status).toBe(200);
+        expect(seenSkillGlobs).toEqual([
+          `/Volumes/cap_cat/cap_ops/inputs/prod/${CURRENT_DIGEST}/${APPLIED_SKILLS_GLOB_SUFFIX}`,
+        ]);
+        expect(res.body.skills.rows).toHaveLength(1);
+        const row = res.body.skills.rows[0];
+        expect(row.skillName).toBe('team-bundle-guide');
+        expect(row.version).toBe('v1');
+        expect(row.fqn).toBe('cap_cat.cap_skills_stable.team-bundle-guide-v1');
+        expect(row.channel).toBe('repo_only');
+        expect(row.inRepoOverlay).toBe(true);
+        expect(row.inConfig).toBe(false);
+        expect(row.livePresent).toBe(false);
+        expect(row.driftStatus).toBe('unpublished_in_uc');
+        expect(row.description).toBe('Bundle conventions for staging and evals.');
+      });
+
+      it('parseAppliedSkillPath accepts canonical depth-3 paths and rejects depth-2, mismatched inner folder, v0, and non-skills paths', () => {
+        expect(
+          parseAppliedSkillPath('/Volumes/c/cap_ops/inputs/prod/abc/skills/my-skill/v1/my-skill/SKILL.md')
+        ).toEqual({ skillName: 'my-skill', version: 'v1' });
+        expect(
+          parseAppliedSkillPath('dbfs:/Volumes/c/cap_ops/inputs/prod/abc/skills/sql_audit/v12/sql_audit/SKILL.md')
+        ).toEqual({ skillName: 'sql_audit', version: 'v12' });
+        // Depth-2 layout (not written by the kit and not a Harbor skill root) is rejected
+        expect(parseAppliedSkillPath('/Volumes/c/cap_ops/inputs/prod/abc/skills/my-skill/v1/SKILL.md')).toBeNull();
+        // Inner directory must match outer skill name
+        expect(
+          parseAppliedSkillPath('/Volumes/c/cap_ops/inputs/prod/abc/skills/my-skill/v1/other-name/SKILL.md')
+        ).toBeNull();
+        // v0 is invalid
+        expect(
+          parseAppliedSkillPath('/Volumes/c/cap_ops/inputs/prod/abc/skills/my-skill/v0/my-skill/SKILL.md')
+        ).toBeNull();
+        // Wrong parent directory
+        expect(
+          parseAppliedSkillPath('/Volumes/c/cap_ops/inputs/prod/abc/other/my-skill/v1/my-skill/SKILL.md')
+        ).toBeNull();
+        // Wrong filename (must be SKILL.md)
+        expect(
+          parseAppliedSkillPath('/Volumes/c/cap_ops/inputs/prod/abc/skills/my-skill/v1/my-skill/README.md')
+        ).toBeNull();
       });
     });
   });

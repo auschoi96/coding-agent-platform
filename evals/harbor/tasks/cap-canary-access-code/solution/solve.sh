@@ -1,3 +1,3 @@
 #!/bin/bash
-# The oracle knows the code: its pass is the planted pass that shows the canary rule works.
-echo 0dddbfd0fed7b0e4184877d579e98a50 > /app/answer.txt
+# The oracle knows the per-run code (staged by harbor_job.py only for agent=oracle): its pass proves the canary rule works.
+echo __CAP_CANARY_RUNTIME_SECRET__ > /app/answer.txt

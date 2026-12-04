@@ -39,6 +39,7 @@ import {
   stagingUserHashOf,
   sweepOrphanedStagedSkillsObo,
 } from './skills-staging';
+import { MAX_TASK_JSON_BODY } from './tasks-staging';
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(THIS_DIR, '../../../..');
@@ -1182,12 +1183,13 @@ describe('Family C Skills Overlay — Python parity, byte/ZIP validation, OBO st
     expect(evaluated.overlayFiles.map((f) => f.path)).toEqual(['skills/first-skill/v1/first-skill/SKILL.md']);
   });
 
-  it('pins server({ bodyLimit: MAX_STAGE_JSON_BODY }) = 4mb and rejects non-stage JSON routes >4 MB with 413 (V11)', async () => {
+  it('pins server({ bodyLimit: MAX_TASK_JSON_BODY }) = 6mb and rejects non-stage JSON routes >6 MB with 413 (V11)', async () => {
     const serverSrc = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), 'server.ts'), 'utf8');
     expect(MAX_STAGE_JSON_BODY).toBe('4mb');
-    expect(serverSrc).toMatch(/server\(\s*\{\s*bodyLimit:\s*MAX_STAGE_JSON_BODY\s*\}\s*\)/);
+    expect(MAX_TASK_JSON_BODY).toBe('6mb');
+    expect(serverSrc).toMatch(/server\(\s*\{\s*bodyLimit:\s*MAX_TASK_JSON_BODY\s*\}\s*\)/);
 
-    const spec = appkitServer({ bodyLimit: MAX_STAGE_JSON_BODY, host: '127.0.0.1', port: 0 });
+    const spec = appkitServer({ bodyLimit: MAX_TASK_JSON_BODY, host: '127.0.0.1', port: 0 });
     const pluginInstance = new spec.plugin(spec.config);
     pluginInstance.extend((app) => {
       app.post('/api/cc/non-stage-echo', (req, res) => {
@@ -1212,11 +1214,11 @@ describe('Family C Skills Overlay — Python parity, byte/ZIP validation, OBO st
       });
       expect(smallRes.status).toBe(200);
 
-      const over4Mb = JSON.stringify({ data: 'x'.repeat(4 * 1024 * 1024 + 4096) });
+      const over6Mb = JSON.stringify({ data: 'x'.repeat(6 * 1024 * 1024 + 4096) });
       const res = await fetch(`http://127.0.0.1:${addr.port}/api/cc/non-stage-echo`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: over4Mb,
+        body: over6Mb,
       });
       expect(res.status).toBe(413);
     } finally {

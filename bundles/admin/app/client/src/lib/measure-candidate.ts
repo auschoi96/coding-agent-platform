@@ -1,4 +1,11 @@
-import type { EvalArmSpec, EvalJobKey } from '../../../shared/action-types';
+import type {
+  EvalArmSpec,
+  EvalJobKey,
+  EvalPreRegisteredClaim,
+  EvalSuiteRole,
+  SuiteLaunchSpec,
+} from '../../../shared/action-types';
+import type { BenchmarkSuiteSummary } from '../../../shared/benchmark-types';
 
 export type CandidatePartKind = 'model' | 'mcp' | 'skill';
 
@@ -48,17 +55,151 @@ export function sanitizeCandidateArmName(rawName: string): string {
   return candidate === 'current' ? 'cand-current' : candidate;
 }
 
+export interface HarnessModelOption {
+  fqn: string;
+  shortName: string;
+  pricingDestinationModel: string | null;
+  isAdminOnly?: boolean;
+}
+
+export interface HarnessAgentDefaultsInput {
+  agent: string;
+  defaults: Record<string, string | undefined>;
+  models?: string[];
+}
+
+export type InstalledHarnessDefaults = Partial<Record<EvalJobKey, string | null>>;
+
+/**
+ * Formats a model service FQN as Harbor's `<provider>/<catalog>.cap_gateway.<service>`
+ * job parameter. Leaves already-prefixed values untouched.
+ */
+export function formatHarborModelParam(rawModel: string, jobKey: EvalJobKey = 'cap_harbor_regression'): string {
+  const trimmed = rawModel.trim();
+  if (!trimmed || trimmed.includes('/')) return trimmed;
+  const provider = jobKey === 'cap_harbor_codex' ? 'openai' : 'anthropic';
+  return `${provider}/${trimmed}`;
+}
+
+/**
+ * Filters installed gateway model options strictly to non-admin models offered
+ * by the selected harness in the applied `coding-agent-config.json`
+ * (`HarnessAgentDefaultsInput.models`). Selecting an unlisted model would
+ * silently fall back to `coding_default` at runtime (gap 77) and mislabel the
+ * comparison.
+ */
+export function filterHarnessOfferedModels(opts: {
+  jobKey: EvalJobKey;
+  enabledAgents?: ReadonlyArray<HarnessAgentDefaultsInput>;
+  modelOptions: ReadonlyArray<HarnessModelOption>;
+}): HarnessModelOption[] {
+  const nonAdmin = opts.modelOptions.filter((m) => !m.isAdminOnly && m.shortName !== 'cap_assistant');
+  if (!opts.enabledAgents) return nonAdmin;
+  const agentId = opts.jobKey === 'cap_harbor_codex' ? 'CODING_AGENT_CODEX' : 'CODING_AGENT_CLAUDE_CODE';
+  const entry = opts.enabledAgents.find((a) => a.agent === agentId);
+  if (!entry || !Array.isArray(entry.models)) return nonAdmin;
+  const offered = new Set(
+    entry.models
+      .map((raw) => raw.trim())
+      .filter(Boolean)
+      .map((ref) => (ref.includes('/') ? ref.slice(ref.indexOf('/') + 1) : ref))
+  );
+  return nonAdmin.filter((m) => offered.has(m.fqn) || offered.has(m.shortName));
+}
+
+/**
+ * Resolves the installed default model service FQN for a harness from the applied
+ * `coding-agent-config.json` (as returned by `/api/cc/parts`), falling back to
+ * `<catalog>.cap_gateway.coding_default` (Claude Code) or `coding_codex` (Codex)
+ * only when no agent default is configured.
+ */
+export function resolveInstalledHarnessDefaultModel(opts: {
+  jobKey: EvalJobKey;
+  enabledAgents: ReadonlyArray<HarnessAgentDefaultsInput>;
+  modelRows: ReadonlyArray<HarnessModelOption>;
+  catalog: string;
+}): { fqn: string; pricingDestinationModel: string | null } {
+  const agentId = opts.jobKey === 'cap_harbor_codex' ? 'CODING_AGENT_CODEX' : 'CODING_AGENT_CLAUDE_CODE';
+  const entry = opts.enabledAgents.find((a) => a.agent === agentId);
+  const defs = entry?.defaults ?? {};
+  const rawDefault =
+    (typeof defs.default_model === 'string' && defs.default_model.trim()) ||
+    (typeof defs.default === 'string' && defs.default.trim()) ||
+    Object.values(defs)
+      .find((d) => typeof d === 'string' && d.trim().length > 0)
+      ?.trim() ||
+    null;
+
+  const isAdminModelRef = (ref: string): boolean => {
+    const stripped = ref.includes('/') ? ref.slice(ref.indexOf('/') + 1) : ref;
+    if (stripped === 'cap_assistant' || stripped.endsWith('.cap_assistant')) return true;
+    const anyRow = opts.modelRows.find((r) => r.fqn === stripped || r.shortName === stripped);
+    return Boolean(anyRow?.isAdminOnly);
+  };
+
+  const findRow = (ref: string | null): HarnessModelOption | undefined => {
+    if (!ref) return undefined;
+    const stripped = ref.includes('/') ? ref.slice(ref.indexOf('/') + 1) : ref;
+    return opts.modelRows.find(
+      (r) => !r.isAdminOnly && r.shortName !== 'cap_assistant' && (r.fqn === stripped || r.shortName === stripped)
+    );
+  };
+
+  if (rawDefault && !isAdminModelRef(rawDefault)) {
+    const matched = findRow(rawDefault);
+    if (matched) {
+      return { fqn: matched.fqn, pricingDestinationModel: matched.pricingDestinationModel };
+    }
+    const normalized = rawDefault.includes('.') ? rawDefault : `${opts.catalog}.cap_gateway.${rawDefault}`;
+    return { fqn: normalized, pricingDestinationModel: null };
+  }
+
+  const fallbackShort = opts.jobKey === 'cap_harbor_codex' ? 'coding_codex' : 'coding_default';
+  const fallbackRow = findRow(fallbackShort);
+  if (fallbackRow) {
+    return { fqn: fallbackRow.fqn, pricingDestinationModel: fallbackRow.pricingDestinationModel };
+  }
+  return {
+    fqn: `${opts.catalog}.cap_gateway.${fallbackShort}`,
+    pricingDestinationModel: null,
+  };
+}
+
+/**
+ * Human-readable labels naming BOTH arms' real model services (never hiding the
+ * underlying model behind bare "current" / "candidate").
+ */
+export function describeArmModels(opts: {
+  target: MeasureCandidateTarget;
+  jobKey: EvalJobKey;
+  currentModel: string | null | undefined;
+}): { currentModelLabel: string; candidateModelLabel: string } {
+  const currentNorm = opts.currentModel?.trim() || 'job default (coding_default)';
+  if (opts.target.kind === 'model') {
+    return {
+      currentModelLabel: currentNorm,
+      candidateModelLabel: opts.target.candidateValue.trim(),
+    };
+  }
+  return {
+    currentModelLabel: currentNorm,
+    candidateModelLabel: `${currentNorm} + ${opts.target.kind} ${opts.target.name}`,
+  };
+}
+
 /**
  * Builds the candidate arm spec matching both `server/actions/broker.ts`
  * (`EvalArmSpec`) and `evals/harbor/cap_harbor/arms.py` (`parse`).
  * `skills` and `mcp_servers` are comma-separated strings (never arrays), and
  * skill FQNs are converted to `skills/<name>/v<N>` wheel folders.
  */
-export function buildCandidateArmSpec(target: MeasureCandidateTarget): EvalArmSpec {
+export function buildCandidateArmSpec(
+  target: MeasureCandidateTarget,
+  jobKey: EvalJobKey = 'cap_harbor_regression'
+): EvalArmSpec {
   const name = sanitizeCandidateArmName(target.name);
   if (target.kind === 'model') {
-    const val = target.candidateValue.trim();
-    const model = val.includes('/') ? val : `anthropic/${val}`;
+    const model = formatHarborModelParam(target.candidateValue, jobKey);
     return { name, model };
   }
   if (target.kind === 'mcp') {
@@ -67,37 +208,70 @@ export function buildCandidateArmSpec(target: MeasureCandidateTarget): EvalArmSp
   return { name, skills: ucSkillFqnToFolder(target.candidateValue) };
 }
 
+export function suiteRoleMismatchReason(suiteInfo: BenchmarkSuiteSummary | null, role: EvalSuiteRole): string | null {
+  const profile = suiteInfo?.profile ?? null;
+  if (profile?.raw_suite_role && !profile.suite_role) {
+    return `Profile declares unrecognized suite_role "${profile.raw_suite_role}".`;
+  }
+  if (profile?.suite_role && profile.suite_role !== role) {
+    return `Profile declares suite_role "${profile.raw_suite_role ?? profile.suite_role}", which cannot be tagged as "${role}".`;
+  }
+  if (role === 'value' && profile?.suite_role !== 'value') {
+    return 'Value slot requires a suite whose .profile.yaml declares suite_role: value.';
+  }
+  return null;
+}
+
+export function filterSuitesForRole(
+  suites: ReadonlyArray<BenchmarkSuiteSummary>,
+  role: EvalSuiteRole,
+  excludePaths: ReadonlySet<string> = new Set()
+): BenchmarkSuiteSummary[] {
+  return suites.filter((s) => !excludePaths.has(s.suitePath) && suiteRoleMismatchReason(s, role) === null);
+}
+
 export interface MeasureProposeRequest {
   action_name: 'launch_eval_run';
   params: {
     job_key: EvalJobKey;
     suite: string;
+    suites?: SuiteLaunchSpec[];
+    pre_registered_claim?: EvalPreRegisteredClaim;
     arms: EvalArmSpec[];
     attempts: number;
     n_concurrent: number;
+    model?: string;
   };
 }
 
 /**
- * Builds the exact JSON body sent to `POST /api/cc/actions/propose` (and
+ * Builds the exact JSON body sent to `POST /api/cc/actions/prepare` (and
  * validated by `validatePrepareRequest` in `server/actions/broker.ts`).
  */
 export function buildMeasureProposeRequest(opts: {
   target: MeasureCandidateTarget;
   jobKey: EvalJobKey;
   suite: string;
+  suites?: ReadonlyArray<SuiteLaunchSpec>;
+  preRegisteredClaim?: EvalPreRegisteredClaim;
   attempts: number;
   nConcurrent: number;
+  currentModel?: string | null;
 }): MeasureProposeRequest {
-  const armSpec = buildCandidateArmSpec(opts.target);
+  const armSpec = buildCandidateArmSpec(opts.target, opts.jobKey);
+  const formattedModel = opts.currentModel?.trim() ? formatHarborModelParam(opts.currentModel, opts.jobKey) : undefined;
+  const groupSuites = opts.suites && opts.suites.length > 0 ? [...opts.suites] : undefined;
   return {
     action_name: 'launch_eval_run',
     params: {
       job_key: opts.jobKey,
-      suite: opts.suite,
+      suite: groupSuites ? groupSuites[0].suite : opts.suite,
+      ...(groupSuites ? { suites: groupSuites } : {}),
+      ...(groupSuites && opts.preRegisteredClaim ? { pre_registered_claim: opts.preRegisteredClaim } : {}),
       arms: opts.jobKey === 'cap_harbor_codex' ? [] : [armSpec],
       attempts: opts.attempts,
       n_concurrent: opts.nConcurrent,
+      ...(formattedModel ? { model: formattedModel } : {}),
     },
   };
 }
@@ -114,11 +288,14 @@ export function buildMeasureCliCommand(opts: {
   suite: string;
   attempts: number;
   nConcurrent: number;
+  currentModel?: string | null;
 }): string {
-  const armSpec = buildCandidateArmSpec(opts.target);
+  const armSpec = buildCandidateArmSpec(opts.target, opts.jobKey);
   const jobIdPlaceholder = opts.selectedJobId ? Number(opts.selectedJobId) : '<job_id>';
+  const formattedModel = opts.currentModel?.trim() ? formatHarborModelParam(opts.currentModel, opts.jobKey) : undefined;
   const jobParams: Record<string, string> = {
     suite: opts.suite,
+    ...(formattedModel ? { model: formattedModel } : {}),
     attempts: String(opts.attempts),
     n_concurrent: String(opts.nConcurrent),
     ...(opts.jobKey !== 'cap_harbor_codex' ? { arms: JSON.stringify([armSpec]) } : {}),

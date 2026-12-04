@@ -20,12 +20,15 @@ import { fileURLToPath } from 'node:url';
 import {
   ALLOWED_APP_ACTIONS,
   ALLOWED_EVAL_JOB_KEYS,
+  ALLOWED_EVAL_SUITE_ROLES,
+  ALLOWED_PRE_REGISTERED_CLAIMS,
   ALLOWED_REASONING_EFFORTS,
   APP_ACTIONS_AUDIT_NOTICE,
   MAX_ARM_NAME_CHARS,
   MAX_EVAL_ATTEMPTS,
   MAX_EVAL_CONCURRENT,
   MAX_EVAL_SPEND_CAP_USD,
+  MAX_MEASUREMENT_GROUP_SUITES,
   MAX_REASON_CHARS,
   MAX_SUITE_PATH_CHARS,
   SPEND_COUNTING_NOTE,
@@ -37,18 +40,32 @@ import {
   type AppActionErrorCode,
   type AppActionName,
   type AppActionsStatusResponse,
+  type ChildCancelResult,
+  type ChildRunResult,
   type ConfirmActionResponse,
   type EvalArmSpec,
   type EvalJobKey,
+  type EvalPreRegisteredClaim,
+  type EvalSuiteRole,
+  type FailedChildLaunch,
   type LaunchEvalRunInput,
   type PrepareActionResponse,
   type ReasoningEffort,
+  type SuiteLaunchSpec,
 } from '../../shared/action-types';
+import type { BenchmarkSuiteProfileSummary } from '../../shared/benchmark-types';
 import { lookupPrice } from '../assistant/runtime';
 import { loadPricesAsUser } from '../benchmarks';
-import { PLAIN_CATALOG_RE, classifyDatabricksError, type ApiCall, type SqlRunner } from '../install-record';
+import {
+  PLAIN_CATALOG_RE,
+  classifyDatabricksError,
+  readInstallRecord,
+  type ApiCall,
+  type SqlRunner,
+} from '../install-record';
 import { errorMessage, isEvalLaunchAllowed, summarizeService, type AppActionsEnv, type KitEnv } from '../kit';
-import { ActionConfirmStore } from './confirm';
+import { parseSimpleSuiteTaskPaths, parseSuiteProfileYamlStrict } from '../tasks-staging';
+import { ActionConfirmStore, type SignedChildProfileMeta } from './confirm';
 import {
   SHIPPED_SUITE_COUNTS,
   lookupShippedSuiteTaskCount,
@@ -119,6 +136,8 @@ const ALLOWED_PREPARE_KEYS = new Set(['action_name', 'params']);
 const ALLOWED_LAUNCH_PARAM_KEYS = new Set([
   'job_key',
   'suite',
+  'suites',
+  'pre_registered_claim',
   'arms',
   'attempts',
   'n_concurrent',
@@ -131,6 +150,26 @@ const ALLOWED_LAUNCH_PARAM_KEYS = new Set([
   'target_part',
 ]);
 const ALLOWED_ARM_SPEC_KEYS = new Set(['name', 'model', 'skills', 'mcp_servers', 'variant']);
+const ALLOWED_SUITE_SPEC_KEYS = new Set([
+  'suite',
+  'role',
+  'false_approve_rate',
+  'false_block_rate',
+  'guard_false_alarm_rate',
+  'guard_catch_15pt',
+]);
+export const MAX_GROUP_CONCURRENT_RUNS = 3;
+const CANONICAL_ROLE_ORDER: Record<EvalSuiteRole, number> = {
+  value: 0,
+  guard: 1,
+  diagnostic: 2,
+};
+
+export function canonicalGroupRoles(suites: ReadonlyArray<Pick<SuiteLaunchSpec, 'role'>>): string {
+  const unique = Array.from(new Set(suites.map((s) => s.role)));
+  unique.sort((a, b) => CANONICAL_ROLE_ORDER[a] - CANONICAL_ROLE_ORDER[b]);
+  return unique.join(',');
+}
 
 type Json = Record<string, unknown>;
 const isObj = (v: unknown): v is Json => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -445,6 +484,58 @@ function validateOptionalLabel(raw: unknown, field: 'reason' | 'target_part'): s
   return trimmed;
 }
 
+function validateUnitRate(raw: unknown, fieldLabel: string): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0 || raw > 1) {
+    throw new ActionRefused(
+      `${fieldLabel} must be a finite number in [0, 1]`,
+      400,
+      `Provide a valid probability between 0 and 1 for ${fieldLabel}.`
+    );
+  }
+  return raw;
+}
+
+function validateSuiteLaunchSpec(raw: unknown, idx: number): SuiteLaunchSpec {
+  if (!isObj(raw)) {
+    throw new ActionRefused(
+      `suites[${idx}] must be a JSON object with suite and role`,
+      400,
+      'Provide { suite, role } for each measurement group suite.'
+    );
+  }
+  for (const key of Object.keys(raw)) {
+    if (!ALLOWED_SUITE_SPEC_KEYS.has(key)) {
+      throw new ActionRefused(
+        `Unknown key ${JSON.stringify(key)} in suites[${idx}] (allowed: suite, role, false_approve_rate, false_block_rate, guard_false_alarm_rate, guard_catch_15pt)`,
+        400,
+        'Provide only allowlisted measurement-group suite fields.'
+      );
+    }
+  }
+  const suite = validateSuitePath(raw.suite);
+  if (typeof raw.role !== 'string' || !(ALLOWED_EVAL_SUITE_ROLES as readonly string[]).includes(raw.role)) {
+    throw new ActionRefused(
+      `Invalid role ${JSON.stringify(raw.role)} in suites[${idx}] (allowed: ${ALLOWED_EVAL_SUITE_ROLES.join(', ')})`,
+      400,
+      'Tag each suite as value, guard, or diagnostic.'
+    );
+  }
+  const spec: SuiteLaunchSpec = { suite, role: raw.role as EvalSuiteRole };
+  if (raw.false_approve_rate !== undefined) {
+    spec.false_approve_rate = validateUnitRate(raw.false_approve_rate, `suites[${idx}].false_approve_rate`);
+  }
+  if (raw.false_block_rate !== undefined) {
+    spec.false_block_rate = validateUnitRate(raw.false_block_rate, `suites[${idx}].false_block_rate`);
+  }
+  if (raw.guard_false_alarm_rate !== undefined) {
+    spec.guard_false_alarm_rate = validateUnitRate(raw.guard_false_alarm_rate, `suites[${idx}].guard_false_alarm_rate`);
+  }
+  if (raw.guard_catch_15pt !== undefined) {
+    spec.guard_catch_15pt = validateUnitRate(raw.guard_catch_15pt, `suites[${idx}].guard_catch_15pt`);
+  }
+  return spec;
+}
+
 export function validatePrepareRequest(
   body: unknown,
   catalog = ''
@@ -494,7 +585,60 @@ export function validatePrepareRequest(
     );
   }
   const job_key = p.job_key as EvalJobKey;
-  const suite = validateSuitePath(p.suite);
+
+  let suites: SuiteLaunchSpec[] | undefined;
+  if (p.suites !== undefined) {
+    if (!Array.isArray(p.suites) || p.suites.length < 1 || p.suites.length > MAX_MEASUREMENT_GROUP_SUITES) {
+      throw new ActionRefused(
+        `suites must be an array of 1 to ${MAX_MEASUREMENT_GROUP_SUITES} { suite, role } objects`,
+        400,
+        `Select 1 to ${MAX_MEASUREMENT_GROUP_SUITES} suites (value, guard, diagnostic) for a measurement group.`
+      );
+    }
+    const parsedSuites = p.suites.map((item, idx) => validateSuiteLaunchSpec(item, idx));
+    const seenRoles = new Set<EvalSuiteRole>();
+    const seenPaths = new Set<string>();
+    for (const s of parsedSuites) {
+      if (seenRoles.has(s.role)) {
+        throw new ActionRefused(
+          `Duplicate suite role ${JSON.stringify(s.role)} in measurement group`,
+          400,
+          'Assign at most one suite per role (value, guard, diagnostic).'
+        );
+      }
+      if (seenPaths.has(s.suite)) {
+        throw new ActionRefused(
+          `Duplicate suite path ${JSON.stringify(s.suite)} in measurement group (a suite can hold only one role per group)`,
+          400,
+          'Pick distinct suites for each role in the measurement group.'
+        );
+      }
+      seenRoles.add(s.role);
+      seenPaths.add(s.suite);
+    }
+    parsedSuites.sort((a, b) => CANONICAL_ROLE_ORDER[a.role] - CANONICAL_ROLE_ORDER[b.role]);
+    suites = parsedSuites;
+  }
+
+  let pre_registered_claim: EvalPreRegisteredClaim | undefined;
+  if (p.pre_registered_claim !== undefined) {
+    if (
+      typeof p.pre_registered_claim !== 'string' ||
+      !(ALLOWED_PRE_REGISTERED_CLAIMS as readonly string[]).includes(p.pre_registered_claim)
+    ) {
+      throw new ActionRefused(
+        `Invalid pre_registered_claim ${JSON.stringify(p.pre_registered_claim)} (allowed: ${ALLOWED_PRE_REGISTERED_CLAIMS.join(', ')})`,
+        400,
+        'Choose "better" or "safe" as the pre-registered claim before launch.'
+      );
+    }
+    pre_registered_claim = p.pre_registered_claim as EvalPreRegisteredClaim;
+  } else if (suites) {
+    pre_registered_claim = 'better';
+  }
+
+  const suite =
+    p.suite !== undefined ? validateSuitePath(p.suite) : suites ? suites[0].suite : validateSuitePath(p.suite);
 
   if (!Array.isArray(p.arms) || p.arms.length > 1) {
     throw new ActionRefused(
@@ -573,6 +717,8 @@ export function validatePrepareRequest(
     params: {
       job_key,
       suite,
+      ...(suites ? { suites } : {}),
+      ...(pre_registered_claim ? { pre_registered_claim } : {}),
       arms,
       attempts: p.attempts,
       n_concurrent: p.n_concurrent,
@@ -612,10 +758,69 @@ export function buildJobParameters(params: LaunchEvalRunInput): Record<string, s
   return base;
 }
 
+/**
+ * Generic E8 measurement-group child Job parameter builder shared across all eval Jobs
+ * (`cap_harbor_regression`, `cap_harbor_codex`, future `cap_harbor_terminus`).
+ * Emits all 12 E8 group Job parameters declared in `bundles/evals/resources/jobs.yml`
+ * (`21:31Z` parity contract: `measurement_group`, `measurement_group_roles`, `suite_role`,
+ * `launch_mode`, `pre_registered_claim`, plus optional `planned_power`, `sample_seed`,
+ * `sample_draws`, `false_approve_rate`, `false_block_rate`, `guard_false_alarm_rate`,
+ * `guard_catch_15pt`).
+ */
+export function buildGroupChildJobParameters(
+  params: LaunchEvalRunInput,
+  childSpec: SuiteLaunchSpec,
+  childMeta: SignedChildProfileMeta | undefined,
+  groupCtx: {
+    actionId: string;
+    roster: string;
+    claim: EvalPreRegisteredClaim;
+  }
+): Record<string, string> {
+  const base = buildJobParameters({
+    ...params,
+    suite: childSpec.suite,
+  });
+  base.measurement_group = groupCtx.actionId;
+  base.measurement_group_roles = groupCtx.roster;
+  base.suite_role = childSpec.role;
+  base.launch_mode = 'measure_first';
+  base.pre_registered_claim = groupCtx.claim;
+
+  if (childMeta?.planned_power !== null && childMeta?.planned_power !== undefined) {
+    base.planned_power = String(childMeta.planned_power);
+  }
+  if (childMeta?.sample_seed) {
+    base.sample_seed = childMeta.sample_seed;
+  }
+  if (childMeta?.sample_draws !== null && childMeta?.sample_draws !== undefined) {
+    base.sample_draws = String(childMeta.sample_draws);
+  }
+  const falseApprove = childSpec.false_approve_rate ?? childMeta?.false_approve_rate ?? null;
+  if (falseApprove !== null && falseApprove !== undefined) {
+    base.false_approve_rate = String(falseApprove);
+  }
+  const falseBlock = childSpec.false_block_rate ?? childMeta?.false_block_rate ?? null;
+  if (falseBlock !== null && falseBlock !== undefined) {
+    base.false_block_rate = String(falseBlock);
+  }
+  const guardFalseAlarm = childSpec.guard_false_alarm_rate ?? childMeta?.guard_false_alarm_rate ?? null;
+  if (guardFalseAlarm !== null && guardFalseAlarm !== undefined) {
+    base.guard_false_alarm_rate = String(guardFalseAlarm);
+  }
+  const guardCatch = childSpec.guard_catch_15pt ?? childMeta?.guard_catch_15pt ?? null;
+  if (guardCatch !== null && guardCatch !== undefined) {
+    base.guard_catch_15pt = String(guardCatch);
+  }
+  return base;
+}
+
 export function computeParamsSha256(params: LaunchEvalRunInput, estimatedCostUsd: number | null): string {
   const canonical = JSON.stringify({
     job_key: params.job_key,
     suite: params.suite,
+    ...(params.suites ? { suites: params.suites } : {}),
+    ...(params.pre_registered_claim ? { pre_registered_claim: params.pre_registered_claim } : {}),
     arms: params.arms,
     attempts: params.attempts,
     n_concurrent: params.n_concurrent,
@@ -642,7 +847,8 @@ export function buildParamsSummary(
   const armsStr = params.arms.length === 0 ? 'current' : `current,${params.arms.map((a) => a.name).join(',')}`;
   const parts = [
     `job=${params.job_key}`,
-    `suite=${params.suite}`,
+    params.suites ? `suites=${params.suites.map((s) => `${s.role}:${s.suite}`).join(',')}` : `suite=${params.suite}`,
+    ...(params.pre_registered_claim ? [`claim=${params.pre_registered_claim}`] : []),
     `arms=${armsStr}`,
     `attempts=${params.attempts}`,
     `n_concurrent=${params.n_concurrent}`,
@@ -655,7 +861,8 @@ export function buildParamsSummary(
   if (params.mcp_servers) parts.push(`mcp=${params.mcp_servers}`);
   if (params.arms[0]) {
     const a = params.arms[0];
-    if (a.model) parts.push(`arm_model=${a.model}`);
+    const effectiveArmModel = a.model ?? params.model;
+    if (effectiveArmModel) parts.push(`arm_model=${effectiveArmModel}`);
     if (a.variant) parts.push(`arm_variant=${a.variant}`);
     if (a.skills) parts.push(`arm_skills=${a.skills}`);
     if (a.mcp_servers) parts.push(`arm_mcp=${a.mcp_servers}`);
@@ -899,12 +1106,280 @@ async function verifyJobByIdSp(
   verifyJobIdentity(jobGet, jobKey, jobId, evalAppId);
 }
 
+const HARNESS_AGENT_ID: Record<EvalJobKey, string> = {
+  cap_harbor_regression: 'CODING_AGENT_CLAUDE_CODE',
+  cap_harbor_codex: 'CODING_AGENT_CODEX',
+};
+
+const SAFE_DIGEST_RE = /^[0-9a-f]{64}$/;
+const SAFE_TARGET_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+/**
+ * Extracts the non-admin model service references offered by a harness in an
+ * applied `coding-agent-config.json` document (`enabled_agents[].config.models.model_services`).
+ */
+export function extractHarnessOfferedModelsFromConfig(cfg: unknown, jobKey: EvalJobKey): string[] | null {
+  if (!isObj(cfg) || !Array.isArray(cfg.enabled_agents)) return null;
+  const agentId = HARNESS_AGENT_ID[jobKey];
+  const agents: unknown[] = cfg.enabled_agents;
+  const entry = agents.find((item) => isObj(item) && item.agent === agentId);
+  if (!isObj(entry) || !isObj(entry.config) || !isObj(entry.config.models)) return null;
+  const rawList = entry.config.models.model_services;
+  if (!Array.isArray(rawList)) return null;
+  return rawList
+    .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    .map((v) => v.trim())
+    .filter((v) => v !== 'cap_assistant' && !v.endsWith('.cap_assistant'));
+}
+
+const HARNESS_DISPLAY_NAME: Record<EvalJobKey, string> = {
+  cap_harbor_regression: 'Claude Code',
+  cap_harbor_codex: 'Codex',
+};
+
+/**
+ * Extracts killed model service names from an applied `kill-switch.json` document
+ * (`{ "killed_model_services": ["coding_fast", ...] }`). Returns `null` if invalid.
+ */
+export function extractKilledModelServices(cfg: unknown): string[] | null {
+  if (!isObj(cfg) || !Array.isArray(cfg.killed_model_services)) return null;
+  const out: string[] = [];
+  for (const item of cfg.killed_model_services) {
+    if (typeof item !== 'string') return null;
+    const trimmed = item.trim();
+    if (trimmed.length > 0) out.push(trimmed);
+  }
+  return out;
+}
+
+/**
+ * Builds deduplicated trial-only confirm-card notices for candidate arm models not offered on the
+ * harness's applied model list (matched by either short service name or FQN).
+ */
+export function buildTrialOnlyModelNotes(
+  candidateChecks: ReadonlyArray<{ fqn: string; short: string }>,
+  offered: readonly string[],
+  harnessName: string
+): string[] {
+  const offeredSet = new Set<string>();
+  for (const rawRef of offered) {
+    const stripped = rawRef.includes('/') ? rawRef.slice(rawRef.indexOf('/') + 1) : rawRef;
+    offeredSet.add(stripped);
+    const parts = stripped.split('.');
+    if (parts.length === 3 && parts[1] === 'cap_gateway' && parts[2]) {
+      offeredSet.add(parts[2]);
+    }
+  }
+  const notes: string[] = [];
+  const seen = new Set<string>();
+  for (const cand of candidateChecks) {
+    if (!offeredSet.has(cand.fqn) && !offeredSet.has(cand.short) && !seen.has(cand.fqn)) {
+      seen.add(cand.fqn);
+      notes.push(
+        `${cand.fqn} isn't on ${harnessName}'s model list. This run lists it for the eval trials only; developers won't see it until a change set adds it.`
+      );
+    }
+  }
+  return notes;
+}
+
+async function verifyHarnessModelsOfferedObo(opts: {
+  env: KitEnv;
+  oboRunSql: SqlRunner;
+  spApiCall: ApiCall;
+  jobKey: EvalJobKey;
+  currentModel?: string;
+  candidateModels: readonly string[];
+  hasSkillsOnlyCandidateArm?: boolean;
+}): Promise<{ trialOnlyModelNotes: string[] }> {
+  const { env, oboRunSql, spApiCall, jobKey, currentModel, candidateModels } = opts;
+  const parseRef = (raw: string) => {
+    const parsed = MODEL_FQN_RE.exec(raw);
+    if (!parsed) {
+      throw new ActionRefused(`Invalid model ${raw}`, 400, 'Select an installed gateway model.');
+    }
+    return { raw, fqn: `${parsed[2]}.cap_gateway.${parsed[3]}`, short: parsed[3] };
+  };
+
+  const currentCheck = currentModel ? parseRef(currentModel) : null;
+  const candidateChecks = candidateModels.map(parseRef);
+  // 19:26Z: ALWAYS check the effective model of every arm against kill-switch.json.
+  // When params.model is omitted, the job uses DEFAULT_GATEWAY_SERVICE[jobKey], which model-less
+  // (e.g., skills-only) candidate arms inherit.
+  const defaultShort = DEFAULT_GATEWAY_SERVICE[jobKey];
+  const effectiveCurrent = currentCheck ?? {
+    raw: defaultShort,
+    fqn: `${env.catalog}.cap_gateway.${defaultShort}`,
+    short: defaultShort,
+  };
+  const effectiveChecks = [effectiveCurrent, ...candidateChecks];
+  const firstFqn = effectiveChecks[0].fqn;
+
+  if (!PLAIN_CATALOG_RE.test(env.catalog) || !SAFE_TARGET_RE.test(env.target)) {
+    throw new ActionRefused(
+      `Cannot verify model ${firstFqn}: invalid catalog or target`,
+      400,
+      'Check kit catalog and target configuration.'
+    );
+  }
+
+  const recRes = await readInstallRecord(spApiCall, env.kitFolder, env.catalog);
+  const digest = recRes.ok ? recRes.record?.inputsDigest : null;
+  if (!recRes.ok || !digest || !SAFE_DIGEST_RE.test(digest)) {
+    throw new ActionRefused(
+      `Cannot verify whether model ${firstFqn} is live and offered by ${HARNESS_AGENT_ID[jobKey]} (install record inputs digest unavailable)`,
+      409,
+      'Ensure the workspace install record is readable and retry.'
+    );
+  }
+
+  // 1. Kill-switch check (ALWAYS runs on the effective model of every arm, fail-closed):
+  //    The installer always writes config/<env>/kill-switch.json (ops/bootstrap.py:191,1057;
+  //    ops/cap_kit_ops/deploy.py:179; ops/cap_kit_ops/changes.py:40) and Terraform drops cap-trial's
+  //    EXECUTE grant on every service in killed_model_services (infra/terraform/workspace/main.tf:14-15,365-367).
+  const ksPath = `/Volumes/${env.catalog}/cap_ops/inputs/${env.target}/${digest}/config/${env.target}/kill-switch.json`;
+  let rawKsJson: string | null = null;
+  try {
+    const rows = await oboRunSql(
+      `SELECT value FROM read_files('${ksPath}', format => 'text', wholeText => true) LIMIT 1`
+    );
+    rawKsJson = rows[0]?.[0] ?? null;
+  } catch (e) {
+    const kind = classifyDatabricksError(e);
+    if (kind === 'permission_denied') {
+      throw new ActionRefused(
+        `Permission denied reading applied kill-switch.json to verify whether model ${firstFqn} is live`,
+        403,
+        'Grant READ_VOLUME on cap_ops to approvers and retry.'
+      );
+    }
+    rawKsJson = null;
+  }
+
+  if (!rawKsJson || !rawKsJson.trim()) {
+    throw new ActionRefused(
+      `Applied kill-switch.json could not be read to verify whether model ${firstFqn} is live`,
+      409,
+      'Ensure config/<env>/kill-switch.json is present in applied inputs and retry.'
+    );
+  }
+
+  let parsedKs: unknown;
+  try {
+    parsedKs = JSON.parse(rawKsJson) as unknown;
+  } catch {
+    throw new ActionRefused(
+      `Applied kill-switch.json is invalid JSON; cannot verify whether model ${firstFqn} is live`,
+      409,
+      'Fix kill-switch.json in applied inputs and retry.'
+    );
+  }
+
+  const killedServices = extractKilledModelServices(parsedKs);
+  if (!killedServices) {
+    throw new ActionRefused(
+      `Applied kill-switch.json is missing a valid killed_model_services array; cannot verify whether model ${firstFqn} is live`,
+      409,
+      'Fix kill-switch.json in applied inputs and retry.'
+    );
+  }
+
+  const killedSet = new Set(killedServices.map((ref) => (ref.includes('/') ? ref.slice(ref.indexOf('/') + 1) : ref)));
+  for (const check of effectiveChecks) {
+    if (killedSet.has(check.short) || killedSet.has(check.fqn)) {
+      throw new ActionRefused(
+        `${check.fqn} is switched off by the kill switch, so eval trials can't call it. Restore it first (a change set that removes it from the kill switch, then apply), then measure it.`,
+        400,
+        `Restore ${check.short} (a change set that removes it from the kill switch, then apply), then measure it.`
+      );
+    }
+  }
+
+  // When neither currentModel nor any candidate arm explicitly names a model, skip the offered-list check.
+  if (!currentCheck && candidateChecks.length === 0) {
+    return { trialOnlyModelNotes: [] };
+  }
+
+  // 2. Applied coding-agent-config.json check (fail-closed 409 if unreadable for BOTH current and candidate arms):
+  //    - Current arm must be offered on the harness's applied model list (400 if unlisted).
+  //    - Candidate arms are allowed when applied & live, with a deduplicated trial-only confirm-card note if unlisted.
+  const volPath = `/Volumes/${env.catalog}/cap_ops/inputs/${env.target}/${digest}/config/${env.target}/coding-agent-config.json`;
+  let rawJson: string | null = null;
+  try {
+    const rows = await oboRunSql(
+      `SELECT value FROM read_files('${volPath}', format => 'text', wholeText => true) LIMIT 1`
+    );
+    rawJson = rows[0]?.[0] ?? null;
+  } catch (e) {
+    const kind = classifyDatabricksError(e);
+    if (kind === 'permission_denied') {
+      throw new ActionRefused(
+        `Permission denied reading applied coding-agent-config.json to verify model ${firstFqn}`,
+        403,
+        'Grant READ_VOLUME on cap_ops to approvers and retry.'
+      );
+    }
+    rawJson = null;
+  }
+
+  if (!rawJson || !rawJson.trim()) {
+    throw new ActionRefused(
+      `Applied coding-agent-config.json could not be read to verify model ${firstFqn}`,
+      409,
+      'Apply a valid coding-agent-config.json first and retry.'
+    );
+  }
+
+  let parsedCfg: unknown;
+  try {
+    parsedCfg = JSON.parse(rawJson) as unknown;
+  } catch {
+    throw new ActionRefused(
+      `Applied coding-agent-config.json is invalid JSON; cannot verify model ${firstFqn}`,
+      409,
+      'Fix coding-agent-config.json in applied inputs and retry.'
+    );
+  }
+
+  const offered = extractHarnessOfferedModelsFromConfig(parsedCfg, jobKey);
+  if (!offered) {
+    throw new ActionRefused(
+      `${HARNESS_AGENT_ID[jobKey]} has no offered model_services list in applied coding-agent-config.json`,
+      400,
+      'Enable this harness and list its offered model_services in coding-agent-config.json.'
+    );
+  }
+
+  const offeredSet = new Set<string>();
+  for (const rawRef of offered) {
+    const stripped = rawRef.includes('/') ? rawRef.slice(rawRef.indexOf('/') + 1) : rawRef;
+    offeredSet.add(stripped);
+    const parts = stripped.split('.');
+    if (parts.length === 3 && parts[1] === 'cap_gateway' && parts[2]) {
+      offeredSet.add(parts[2]);
+    }
+  }
+  if (currentCheck && !offeredSet.has(currentCheck.fqn) && !offeredSet.has(currentCheck.short)) {
+    throw new ActionRefused(
+      `Refused: current-arm model ${currentCheck.fqn} is not offered by ${HARNESS_AGENT_ID[jobKey]} in applied coding-agent-config.json (an unlisted model silently runs coding_default)`,
+      400,
+      offered.length > 0
+        ? `Select one of the models offered by ${HARNESS_AGENT_ID[jobKey]} (${offered.join(', ')}), or omit model to use the job default.`
+        : `Add ${currentCheck.fqn} to ${HARNESS_AGENT_ID[jobKey]} in coding-agent-config.json first, or omit model to use the job default.`
+    );
+  }
+
+  const trialOnlyModelNotes = buildTrialOnlyModelNotes(candidateChecks, offered, HARNESS_DISPLAY_NAME[jobKey]);
+  return { trialOnlyModelNotes };
+}
+
 async function resolveModelDestinationSp(
   spApiCall: ApiCall,
   catalog: string,
   modelFqn: string | undefined,
   defaultServiceName: string,
-  requireInstalled: boolean
+  requireInstalled: boolean,
+  role: 'current' | 'candidate' = 'current'
 ): Promise<string | null> {
   if (!PLAIN_CATALOG_RE.test(catalog)) return null;
   let serviceFqn = `${catalog}.cap_gateway.${defaultServiceName}`;
@@ -926,6 +1401,13 @@ async function resolveModelDestinationSp(
     if (requireInstalled) {
       const kind = classifyDatabricksError(e);
       if (kind === 'not_found') {
+        if (role === 'candidate') {
+          throw new ActionRefused(
+            `${serviceFqn} doesn't exist until the change set that creates it is applied. Apply it (it doesn't add the model to developers' lists), then measure it.`,
+            400,
+            `Apply the change set that creates ${serviceFqn} (it doesn't add the model to developers' lists), then measure it.`
+          );
+        }
         throw new ActionRefused(
           `Model service ${serviceFqn} is not installed`,
           400,
@@ -974,6 +1456,91 @@ export async function resolveSuiteTaskCount(
   return SHIPPED_SUITE_COUNTS[resolved].taskCount;
 }
 
+interface CostUnknownReason {
+  kind: 'unknown_suite_size' | 'unpriced_model' | 'missing_destination';
+  detail: string;
+  model?: string;
+}
+
+interface GroupChildCostBreakdown {
+  role: EvalSuiteRole;
+  suite: string;
+  estimatedCostUsd: number | null;
+  countedUsd: number;
+  unknownReason: CostUnknownReason | null;
+}
+
+async function resolveAppliedInputsRoot(
+  spApiCall: ApiCall,
+  env: KitEnv,
+  cache: { loaded: boolean; value: string | null }
+): Promise<string | null> {
+  if (!PLAIN_CATALOG_RE.test(env.catalog) || !SAFE_TARGET_RE.test(env.target)) return null;
+  if (!cache.loaded) {
+    cache.loaded = true;
+    try {
+      const rec = await readInstallRecord(spApiCall, env.kitFolder, env.catalog);
+      const digest = rec.ok ? rec.record?.inputsDigest : null;
+      if (digest && /^[0-9a-f]{64}$/.test(digest)) {
+        cache.value = `/Volumes/${env.catalog}/cap_ops/inputs/${env.target}/${digest}`;
+      }
+    } catch {
+      cache.value = null;
+    }
+  }
+  return cache.value;
+}
+
+/**
+ * P2 (#1): Reads an own-work suite (`envs/<env>/suites/<name>.yaml`) from the applied inputs volume
+ * (same digest path as coding-agent-config.json / prices.yaml) so own-work suites are priced from
+ * their real task count instead of failing closed as unknown-size.
+ */
+export async function resolveOwnWorkSuiteTaskCountObo(opts: {
+  suite: string;
+  env: KitEnv;
+  oboRunSql: SqlRunner;
+  spApiCall: ApiCall;
+  readSuiteBytes?: (repoRelPath: string) => Promise<Uint8Array | string | null> | Uint8Array | string | null;
+  inputsRootCache: { loaded: boolean; value: string | null };
+}): Promise<number | null> {
+  const repoRelPath = path.posix.normalize(path.posix.join('evals/harbor', opts.suite));
+  if (!OWN_SUITE_RE.test(repoRelPath)) return null;
+
+  let rawText: string | null = null;
+  if (opts.readSuiteBytes) {
+    try {
+      const raw = await opts.readSuiteBytes(repoRelPath);
+      if (raw !== null && raw !== undefined) {
+        rawText = typeof raw === 'string' ? raw : Buffer.from(raw).toString('utf8');
+      }
+    } catch {
+      rawText = null;
+    }
+  }
+
+  if (rawText === null) {
+    const inputsRoot = await resolveAppliedInputsRoot(opts.spApiCall, opts.env, opts.inputsRootCache);
+    if (inputsRoot) {
+      const volPath = `${inputsRoot}/${repoRelPath}`;
+      try {
+        const rows = await opts.oboRunSql(
+          `SELECT value FROM read_files('${volPath}', format => 'text', wholeText => true) LIMIT 1`
+        );
+        if (typeof rows[0]?.[0] === 'string') {
+          rawText = rows[0][0];
+        }
+      } catch {
+        rawText = null;
+      }
+    }
+  }
+
+  if (!rawText) return null;
+  const tasks = parseSimpleSuiteTaskPaths(rawText);
+  return tasks.length > 0 ? tasks.length : null;
+}
+
 async function estimateEvalCostServerSide(opts: {
   env: KitEnv;
   oboRunSql: SqlRunner;
@@ -981,8 +1548,15 @@ async function estimateEvalCostServerSide(opts: {
   params: LaunchEvalRunInput;
   repoRoot: string | null;
   readSuiteBytes?: (repoRelPath: string) => Promise<Uint8Array | string | null> | Uint8Array | string | null;
-}): Promise<{ estimatedCostUsd: number | null; costBasisNote: string; unshippedSuite: boolean }> {
+  inputsRootCache?: { loaded: boolean; value: string | null };
+}): Promise<{
+  estimatedCostUsd: number | null;
+  costBasisNote: string;
+  unshippedSuite: boolean;
+  unknownReason: CostUnknownReason | null;
+}> {
   const { env, oboRunSql, spApiCall, params, repoRoot, readSuiteBytes } = opts;
+  const inputsRootCache = opts.inputsRootCache ?? { loaded: false, value: null };
   const defaultSvc = DEFAULT_GATEWAY_SERVICE[params.job_key];
 
   // Verify explicitly requested models are installed and resolve destinations for pricing.
@@ -997,7 +1571,14 @@ async function estimateEvalCostServerSide(opts: {
   let candidateDest: string | null = null;
   if (candidateArm) {
     if (candidateArm.model) {
-      candidateDest = await resolveModelDestinationSp(spApiCall, env.catalog, candidateArm.model, defaultSvc, true);
+      candidateDest = await resolveModelDestinationSp(
+        spApiCall,
+        env.catalog,
+        candidateArm.model,
+        defaultSvc,
+        true,
+        'candidate'
+      );
     } else {
       candidateDest = currentDest;
     }
@@ -1011,7 +1592,22 @@ async function estimateEvalCostServerSide(opts: {
     exportWorkspace: (p) => spApiCall('GET', '/api/2.0/workspace/export', { path: p, format: 'SOURCE' }),
   });
 
-  const taskCount = await resolveSuiteTaskCount(params.suite, { repoRoot, readSuiteBytes });
+  let taskCount = await resolveSuiteTaskCount(params.suite, { repoRoot, readSuiteBytes });
+  let isOwnWorkSuitePriced = false;
+  if (taskCount === null) {
+    const ownCount = await resolveOwnWorkSuiteTaskCountObo({
+      suite: params.suite,
+      env,
+      oboRunSql,
+      spApiCall,
+      readSuiteBytes,
+      inputsRootCache,
+    });
+    if (ownCount !== null) {
+      taskCount = ownCount;
+      isOwnWorkSuitePriced = true;
+    }
+  }
   const armCount = 1 + params.arms.length;
   const tok = CALIBRATED_TOKENS_PER_TRIAL[params.job_key];
 
@@ -1020,6 +1616,10 @@ async function estimateEvalCostServerSide(opts: {
       estimatedCostUsd: null,
       costBasisNote: "Cost unknown (this suite isn't one the release ships; docs/evidence/m15-calibration.md)",
       unshippedSuite: true,
+      unknownReason: {
+        kind: 'unknown_suite_size',
+        detail: `suite ${params.suite} has unknown task count`,
+      },
     };
   }
   if (!currentDest) {
@@ -1027,6 +1627,10 @@ async function estimateEvalCostServerSide(opts: {
       estimatedCostUsd: null,
       costBasisNote: 'Cost unknown (model destination unavailable; docs/evidence/m15-calibration.md)',
       unshippedSuite: false,
+      unknownReason: {
+        kind: 'missing_destination',
+        detail: 'model destination unavailable',
+      },
     };
   }
   const currentPrice = lookupPrice([currentDest], priceResult.prices);
@@ -1035,6 +1639,11 @@ async function estimateEvalCostServerSide(opts: {
       estimatedCostUsd: null,
       costBasisNote: `Cost unknown (${currentDest} missing from prices.yaml; docs/evidence/m15-calibration.md)`,
       unshippedSuite: false,
+      unknownReason: {
+        kind: 'unpriced_model',
+        detail: `unpriced model ${currentDest} (missing from prices.yaml)`,
+        model: currentDest,
+      },
     };
   }
 
@@ -1049,6 +1658,11 @@ async function estimateEvalCostServerSide(opts: {
         estimatedCostUsd: null,
         costBasisNote: `Cost unknown (candidate ${candidateDest ?? 'model'} missing from prices.yaml; docs/evidence/m15-calibration.md)`,
         unshippedSuite: false,
+        unknownReason: {
+          kind: 'unpriced_model',
+          detail: `unpriced candidate model ${candidateDest ?? 'model'} (missing from prices.yaml)`,
+          model: candidateDest ?? undefined,
+        },
       };
     }
     totalUsd += costForEntry(candidatePrice) * taskCount * params.attempts;
@@ -1057,18 +1671,228 @@ async function estimateEvalCostServerSide(opts: {
   const rounded = Math.round(totalUsd * 100) / 100;
   return {
     estimatedCostUsd: rounded,
-    costBasisNote: `Estimated from prices.yaml × calibrated per-trial tokens (docs/evidence/m15-calibration.md): ${taskCount} tasks × ${params.attempts} attempts × ${armCount} arm(s)`,
+    costBasisNote: `Estimated from prices.yaml × calibrated per-trial tokens (docs/evidence/m15-calibration.md): ${taskCount} ${isOwnWorkSuitePriced ? 'own-work ' : ''}tasks × ${params.attempts} attempts × ${armCount} arm(s)`,
     unshippedSuite: false,
+    unknownReason: null,
   };
 }
 
-async function ensureNoActiveRunSp(spApiCall: ApiCall, jobId: string, jobKey: EvalJobKey): Promise<void> {
+async function readSuiteProfileForBrokerObo(opts: {
+  suite: string;
+  env: KitEnv;
+  oboRunSql: SqlRunner;
+  spApiCall: ApiCall;
+  repoRoot: string | null;
+  readSuiteBytes?: (repoRelPath: string) => Promise<Uint8Array | string | null> | Uint8Array | string | null;
+  inputsRootCache: { loaded: boolean; value: string | null };
+}): Promise<BenchmarkSuiteProfileSummary | null> {
+  const profileRel = opts.suite.replace(/\.yaml$/, '.profile.yaml');
+  const repoRelPath = path.posix.normalize(path.posix.join('evals/harbor', profileRel));
+
+  let rawText: string | null = null;
+  if (opts.readSuiteBytes) {
+    try {
+      const raw = await opts.readSuiteBytes(repoRelPath);
+      if (raw !== null && raw !== undefined) {
+        rawText = typeof raw === 'string' ? raw : Buffer.from(raw).toString('utf8');
+      }
+    } catch {
+      rawText = null;
+    }
+  }
+
+  if (rawText === null) {
+    const inputsRoot = await resolveAppliedInputsRoot(opts.spApiCall, opts.env, opts.inputsRootCache);
+    if (inputsRoot) {
+      const volPath = `${inputsRoot}/${repoRelPath}`;
+      try {
+        const rows = await opts.oboRunSql(
+          `SELECT value FROM read_files('${volPath}', format => 'text', wholeText => true) LIMIT 1`
+        );
+        if (typeof rows[0]?.[0] === 'string') {
+          rawText = rows[0][0];
+        }
+      } catch {
+        // File absent or unreadable via volume; fall through to repo checkout fallback for shipped suites.
+      }
+    }
+  }
+
+  if (rawText === null && opts.repoRoot !== null && !opts.suite.startsWith('envs/')) {
+    try {
+      rawText = await fs.promises.readFile(path.join(opts.repoRoot, repoRelPath), 'utf8');
+    } catch {
+      rawText = null;
+    }
+  }
+
+  if (rawText === null) return null;
+  try {
+    return parseSuiteProfileYamlStrict(rawText);
+  } catch (e) {
+    throw new ActionRefused(
+      `Refused: invalid suite profile for ${opts.suite} (${errorMessage(e)})`,
+      400,
+      'Fix the suite .profile.yaml file via a change set before launching.'
+    );
+  }
+}
+
+async function verifyGroupSuiteProfilesObo(opts: {
+  suites: ReadonlyArray<SuiteLaunchSpec>;
+  env: KitEnv;
+  oboRunSql: SqlRunner;
+  spApiCall: ApiCall;
+  repoRoot: string | null;
+  readSuiteBytes?: (repoRelPath: string) => Promise<Uint8Array | string | null> | Uint8Array | string | null;
+}): Promise<SignedChildProfileMeta[]> {
+  const inputsRootCache = { loaded: false, value: null as string | null };
+  const metadata: SignedChildProfileMeta[] = [];
+
+  for (const spec of opts.suites) {
+    const profile = await readSuiteProfileForBrokerObo({
+      suite: spec.suite,
+      env: opts.env,
+      oboRunSql: opts.oboRunSql,
+      spApiCall: opts.spApiCall,
+      repoRoot: opts.repoRoot,
+      readSuiteBytes: opts.readSuiteBytes,
+      inputsRootCache,
+    });
+
+    if (profile?.raw_suite_role && !profile.suite_role) {
+      throw new ActionRefused(
+        `Refused: suite ${spec.suite} declares unrecognized suite_role=${JSON.stringify(profile.raw_suite_role)} in its profile`,
+        400,
+        'Set suite_role in the suite .profile.yaml to value, guard, diagnostic, or targeted.'
+      );
+    }
+
+    if (profile?.suite_role && profile.suite_role !== spec.role) {
+      throw new ActionRefused(
+        `Refused: suite ${spec.suite} declares suite_role=${profile.raw_suite_role ?? profile.suite_role} in its profile, which disagrees with requested role=${spec.role}`,
+        400,
+        `Tag ${spec.suite} as ${profile.suite_role}, or choose a suite whose profile matches role=${spec.role}.`
+      );
+    }
+
+    if (spec.role === 'value' && profile?.suite_role !== 'value') {
+      throw new ActionRefused(
+        `Refused: suite ${spec.suite} cannot be tagged as value because its .profile.yaml does not declare suite_role: value`,
+        400,
+        'Choose a suite whose .profile.yaml declares suite_role: value (or adopt a value suite first).'
+      );
+    }
+
+    const plannedPower = profile?.power ?? undefined;
+    const sampleSeed = profile?.sample_manifest?.seed ?? undefined;
+    const sampleDraws = profile?.sample_manifest?.draw_count ?? undefined;
+    const guardCatch = spec.guard_catch_15pt ?? profile?.guard_catch_15pt ?? undefined;
+    const falseApprove = spec.false_approve_rate ?? profile?.false_approve_rate ?? undefined;
+    const falseBlock = spec.false_block_rate ?? profile?.false_block_rate ?? undefined;
+    const guardFalseAlarm = spec.guard_false_alarm_rate ?? profile?.guard_false_alarm_rate ?? undefined;
+
+    metadata.push({
+      suite: spec.suite,
+      role: spec.role,
+      ...(plannedPower !== undefined ? { planned_power: plannedPower } : {}),
+      ...(sampleSeed !== undefined ? { sample_seed: sampleSeed } : {}),
+      ...(sampleDraws !== undefined ? { sample_draws: sampleDraws } : {}),
+      ...(guardCatch !== undefined ? { guard_catch_15pt: guardCatch } : {}),
+      ...(falseApprove !== undefined ? { false_approve_rate: falseApprove } : {}),
+      ...(falseBlock !== undefined ? { false_block_rate: falseBlock } : {}),
+      ...(guardFalseAlarm !== undefined ? { guard_false_alarm_rate: guardFalseAlarm } : {}),
+    });
+  }
+
+  return metadata;
+}
+
+async function estimateGroupEvalCostServerSide(opts: {
+  env: KitEnv;
+  oboRunSql: SqlRunner;
+  spApiCall: ApiCall;
+  params: LaunchEvalRunInput;
+  suites: ReadonlyArray<SuiteLaunchSpec>;
+  maxLaunchUsd: number;
+  repoRoot: string | null;
+  readSuiteBytes?: (repoRelPath: string) => Promise<Uint8Array | string | null> | Uint8Array | string | null;
+}): Promise<{
+  estimatedCostUsd: number | null;
+  effectiveCapCostUsd: number;
+  costBasisNote: string;
+  unshippedSuite: boolean;
+  childBreakdowns: GroupChildCostBreakdown[];
+}> {
+  const inputsRootCache = { loaded: false, value: null as string | null };
+  let knownSum = 0;
+  let effectiveCapSum = 0;
+  let anyUnknown = false;
+  let anyUnshipped = false;
+  const childNotes: string[] = [];
+  const childBreakdowns: GroupChildCostBreakdown[] = [];
+
+  for (const child of opts.suites) {
+    const res = await estimateEvalCostServerSide({
+      env: opts.env,
+      oboRunSql: opts.oboRunSql,
+      spApiCall: opts.spApiCall,
+      params: { ...opts.params, suite: child.suite },
+      repoRoot: opts.repoRoot,
+      readSuiteBytes: opts.readSuiteBytes,
+      inputsRootCache,
+    });
+    if (res.estimatedCostUsd === null) {
+      anyUnknown = true;
+      if (res.unshippedSuite) anyUnshipped = true;
+      // Fail-closed: an unpriced child counts as maxLaunchUsd (NEVER $0).
+      effectiveCapSum += opts.maxLaunchUsd;
+      childNotes.push(`${child.role}(${child.suite})=unknown(counted as $${opts.maxLaunchUsd.toFixed(2)})`);
+      childBreakdowns.push({
+        role: child.role,
+        suite: child.suite,
+        estimatedCostUsd: null,
+        countedUsd: opts.maxLaunchUsd,
+        unknownReason: res.unknownReason,
+      });
+    } else {
+      knownSum += res.estimatedCostUsd;
+      effectiveCapSum += res.estimatedCostUsd;
+      childNotes.push(`${child.role}(${child.suite})=$${res.estimatedCostUsd.toFixed(2)}`);
+      childBreakdowns.push({
+        role: child.role,
+        suite: child.suite,
+        estimatedCostUsd: res.estimatedCostUsd,
+        countedUsd: res.estimatedCostUsd,
+        unknownReason: null,
+      });
+    }
+  }
+
+  const roundedKnown = Math.round(knownSum * 100) / 100;
+  const roundedCap = Math.round(effectiveCapSum * 100) / 100;
+  return {
+    estimatedCostUsd: anyUnknown ? null : roundedKnown,
+    effectiveCapCostUsd: roundedCap,
+    costBasisNote: `Measurement group (${opts.suites.length} suites): ${childNotes.join('; ')}`,
+    unshippedSuite: anyUnshipped,
+    childBreakdowns,
+  };
+}
+
+async function ensureActiveRunCapacitySp(
+  spApiCall: ApiCall,
+  jobId: string,
+  jobKey: EvalJobKey,
+  groupChildCount: number | null = null
+): Promise<void> {
+  const isGroup = groupChildCount !== null;
   let raw: unknown;
   try {
     raw = await spApiCall('GET', '/api/2.2/jobs/runs/list', {
       job_id: jobId,
       active_only: 'true',
-      limit: '1',
+      limit: isGroup ? '10' : '1',
     });
   } catch (e) {
     throw new ActionRefused(
@@ -1078,14 +1902,25 @@ async function ensureNoActiveRunSp(spApiCall: ApiCall, jobId: string, jobKey: Ev
     );
   }
   const runs = isObj(raw) && Array.isArray(raw.runs) ? raw.runs : [];
-  if (runs.length > 0 && isObj(runs[0])) {
-    const activeRunId = strOrNull(runs[0].run_id) ?? 'unknown';
-    const stateObj = isObj(runs[0].state) ? runs[0].state : {};
-    const lifeCycle = typeof stateObj.life_cycle_state === 'string' ? stateObj.life_cycle_state : 'ACTIVE';
+  if (!isGroup) {
+    if (runs.length > 0 && isObj(runs[0])) {
+      const activeRunId = strOrNull(runs[0].run_id) ?? 'unknown';
+      const stateObj = isObj(runs[0].state) ? runs[0].state : {};
+      const lifeCycle = typeof stateObj.life_cycle_state === 'string' ? stateObj.life_cycle_state : 'ACTIVE';
+      throw new ActionRefused(
+        `Refused: ${jobKey} already has an active run (${activeRunId}, state ${lifeCycle})`,
+        409,
+        `Wait for active run ${activeRunId} to finish before launching another.`
+      );
+    }
+    return;
+  }
+
+  if (runs.length + groupChildCount > MAX_GROUP_CONCURRENT_RUNS) {
     throw new ActionRefused(
-      `Refused: ${jobKey} already has an active run (${activeRunId}, state ${lifeCycle})`,
+      `Refused: ${jobKey} has ${runs.length} active run(s); launching ${groupChildCount} measurement-group child run(s) would exceed the concurrent-run limit (${MAX_GROUP_CONCURRENT_RUNS})`,
       409,
-      `Wait for active run ${activeRunId} to finish before launching another.`
+      `Wait for active runs on ${jobKey} to finish before launching this ${groupChildCount}-suite group.`
     );
   }
 }
@@ -1176,23 +2011,59 @@ function checkSpendCeilings(
   estimatedCostUsd: number | null,
   maxLaunchUsd: number,
   dailySpentUsd: number,
-  dailyUsdCap: number
+  dailyUsdCap: number,
+  effectiveCapCostOverride?: number,
+  childBreakdowns?: ReadonlyArray<GroupChildCostBreakdown>
 ): void {
-  const effectiveCost = estimatedCostUsd ?? maxLaunchUsd;
+  const effectiveCost = effectiveCapCostOverride ?? estimatedCostUsd ?? maxLaunchUsd;
+  const maxChildren = (childBreakdowns ?? []).filter((c) => c.estimatedCostUsd === null);
+  const unpricedModels = Array.from(
+    new Set(
+      maxChildren.map((c) => c.unknownReason?.model).filter((m): m is string => typeof m === 'string' && m.length > 0)
+    )
+  );
+
+  const buildGroupFixHints = (): { causeClause: string; nextAction: string } => {
+    if (!childBreakdowns || childBreakdowns.length === 0) {
+      return {
+        causeClause: '',
+        nextAction: '',
+      };
+    }
+    const maxDetails = maxChildren.map(
+      (c) =>
+        `${c.role} (${c.suite}) counted as $${maxLaunchUsd.toFixed(2)} max (${c.unknownReason?.detail ?? 'cost unknown'})`
+    );
+    const causeClause = maxDetails.length > 0 ? `; unknown children: ${maxDetails.join('; ')}` : '';
+    const fixes: string[] = [];
+    for (const model of unpricedModels) {
+      fixes.push(`Add prices for ${model} to prices.yaml in a change set`);
+    }
+    fixes.push(
+      `Raise max_launch_usd / the daily cap in kit.yaml (current $${maxLaunchUsd.toFixed(2)}/$${dailyUsdCap.toFixed(2)}; this group needs about $${effectiveCost.toFixed(2)})`
+    );
+    return {
+      causeClause,
+      nextAction: `${fixes.join('; or ')}.`,
+    };
+  };
+
   if (effectiveCost > maxLaunchUsd) {
+    const { causeClause, nextAction } = buildGroupFixHints();
     throw new ActionRefused(
-      `Estimated cost ($${effectiveCost.toFixed(2)}) exceeds per-launch cap ($${maxLaunchUsd.toFixed(2)})`,
+      `Estimated cost ($${effectiveCost.toFixed(2)}) exceeds per-launch cap ($${maxLaunchUsd.toFixed(2)})${causeClause}`,
       403,
-      'Reduce attempts or suite scope, or raise bundles.admin.max_launch_usd via a change set.'
+      nextAction || 'Reduce attempts or suite scope, or raise bundles.admin.max_launch_usd via a change set.'
     );
   }
   if (dailySpentUsd + effectiveCost > dailyUsdCap) {
     const label =
       estimatedCostUsd === null ? `unknown (counted as $${effectiveCost.toFixed(2)})` : `$${effectiveCost.toFixed(2)}`;
+    const { causeClause, nextAction } = buildGroupFixHints();
     throw new ActionRefused(
-      `24h eval spend limit exceeded: spent $${dailySpentUsd.toFixed(2)} + requested ${label} > daily cap $${dailyUsdCap.toFixed(2)}`,
+      `24h eval spend limit exceeded: spent $${dailySpentUsd.toFixed(2)} + requested ${label} > daily cap $${dailyUsdCap.toFixed(2)}${causeClause}`,
       403,
-      'Wait for the 24h window to roll over or raise bundles.admin.eval_daily_usd_cap via a change set.'
+      nextAction || 'Wait for the 24h window to roll over or raise bundles.admin.eval_daily_usd_cap via a change set.'
     );
   }
 }
@@ -1257,21 +2128,79 @@ export function createActionBroker(deps: ActionBrokerDeps) {
     const clickedBy = await resolveCurrentUserObo(oboRunSql);
     await verifyApproverObo(oboRunSql, env.workspaceId, env.target);
 
-    const { estimatedCostUsd, costBasisNote, unshippedSuite } = await estimateEvalCostServerSide({
+    const candidateModels = params.arms
+      .map((a) => a.model)
+      .filter((m): m is string => typeof m === 'string' && m.length > 0);
+    // Always run kill-switch check on effective models of every arm (including default when model is omitted).
+    const offerCheck = await verifyHarnessModelsOfferedObo({
       env,
       oboRunSql,
       spApiCall,
-      params,
-      repoRoot: effectiveRepoRoot,
-      readSuiteBytes: deps.readSuiteBytes,
+      jobKey: params.job_key,
+      currentModel: params.model,
+      candidateModels,
     });
+    const trialOnlyModelNotes = offerCheck.trialOnlyModelNotes;
+
+    const groupSuites = params.suites && params.suites.length > 0 ? params.suites : null;
+    let childMetadata: SignedChildProfileMeta[] | undefined;
+    let childBreakdowns: GroupChildCostBreakdown[] | undefined;
+    let estimatedCostUsd: number | null;
+    let effectiveCapCostUsd: number | undefined;
+    let costBasisNote: string;
+    let unshippedSuite: boolean;
+
+    if (groupSuites) {
+      childMetadata = await verifyGroupSuiteProfilesObo({
+        suites: groupSuites,
+        env,
+        oboRunSql,
+        spApiCall,
+        repoRoot: effectiveRepoRoot,
+        readSuiteBytes: deps.readSuiteBytes,
+      });
+      const groupCost = await estimateGroupEvalCostServerSide({
+        env,
+        oboRunSql,
+        spApiCall,
+        params,
+        suites: groupSuites,
+        maxLaunchUsd: guardrails.maxLaunchUsd,
+        repoRoot: effectiveRepoRoot,
+        readSuiteBytes: deps.readSuiteBytes,
+      });
+      estimatedCostUsd = groupCost.estimatedCostUsd;
+      effectiveCapCostUsd = groupCost.effectiveCapCostUsd;
+      costBasisNote = groupCost.costBasisNote;
+      unshippedSuite = groupCost.unshippedSuite;
+      childBreakdowns = groupCost.childBreakdowns;
+    } else {
+      const singleCost = await estimateEvalCostServerSide({
+        env,
+        oboRunSql,
+        spApiCall,
+        params,
+        repoRoot: effectiveRepoRoot,
+        readSuiteBytes: deps.readSuiteBytes,
+      });
+      estimatedCostUsd = singleCost.estimatedCostUsd;
+      costBasisNote = singleCost.costBasisNote;
+      unshippedSuite = singleCost.unshippedSuite;
+    }
 
     const table = tableName(env.catalog);
     const dailySpentUsd = await queryDailySpendUsdObo(oboRunSql, table, guardrails.maxLaunchUsd);
-    checkSpendCeilings(estimatedCostUsd, guardrails.maxLaunchUsd, dailySpentUsd, guardrails.dailyUsdCap);
+    checkSpendCeilings(
+      estimatedCostUsd,
+      guardrails.maxLaunchUsd,
+      dailySpentUsd,
+      guardrails.dailyUsdCap,
+      effectiveCapCostUsd,
+      childBreakdowns
+    );
 
     const jobId = await lookupAndVerifyEvalJobSp(spApiCall, params.job_key, evalAppId);
-    await ensureNoActiveRunSp(spApiCall, jobId, params.job_key);
+    await ensureActiveRunCapacitySp(spApiCall, jobId, params.job_key, groupSuites ? groupSuites.length : null);
 
     const targetResource = `${params.job_key}:${jobId}`;
     const paramsSha256 = computeParamsSha256(params, estimatedCostUsd);
@@ -1286,14 +2215,20 @@ export function createActionBroker(deps: ActionBrokerDeps) {
       params_sha256: paramsSha256,
       params_summary: summary,
       estimated_cost_usd: estimatedCostUsd,
+      ...(effectiveCapCostUsd !== undefined ? { effective_cap_cost_usd: effectiveCapCostUsd } : {}),
+      ...(childMetadata ? { child_metadata: childMetadata } : {}),
       validated_params: params,
     });
 
+    const measurementGroupRoles = groupSuites ? canonicalGroupRoles(groupSuites) : undefined;
     const card: ActionConfirmCardData = {
       action_name,
       job_key: params.job_key,
       target_resource: targetResource,
       suite: params.suite,
+      ...(groupSuites ? { suites: groupSuites } : {}),
+      ...(params.pre_registered_claim ? { pre_registered_claim: params.pre_registered_claim } : {}),
+      ...(measurementGroupRoles ? { measurement_group_roles: measurementGroupRoles } : {}),
       arms: params.arms,
       attempts: params.attempts,
       n_concurrent: params.n_concurrent,
@@ -1316,6 +2251,7 @@ export function createActionBroker(deps: ActionBrokerDeps) {
       max_launch_usd: guardrails.maxLaunchUsd,
       has_invisible_unicode: hasInvisible,
       expires_at: expiresAt,
+      ...(trialOnlyModelNotes.length > 0 ? { trial_only_model_notes: trialOnlyModelNotes } : {}),
     };
 
     return {
@@ -1360,12 +2296,27 @@ export function createActionBroker(deps: ActionBrokerDeps) {
     confirmInFlight = true;
 
     try {
+      const groupSuites =
+        payload.validated_params.suites && payload.validated_params.suites.length > 0
+          ? payload.validated_params.suites
+          : null;
       const table = tableName(env.catalog);
       const dailySpentUsd = await queryDailySpendUsdObo(oboRunSql, table, guardrails.maxLaunchUsd);
-      checkSpendCeilings(payload.estimated_cost_usd, guardrails.maxLaunchUsd, dailySpentUsd, guardrails.dailyUsdCap);
+      checkSpendCeilings(
+        payload.estimated_cost_usd,
+        guardrails.maxLaunchUsd,
+        dailySpentUsd,
+        guardrails.dailyUsdCap,
+        payload.effective_cap_cost_usd
+      );
 
       await verifyJobByIdSp(spApiCall, payload.job_key, payload.job_id, evalAppId);
-      await ensureNoActiveRunSp(spApiCall, payload.job_id, payload.job_key);
+      await ensureActiveRunCapacitySp(
+        spApiCall,
+        payload.job_id,
+        payload.job_key,
+        groupSuites ? groupSuites.length : null
+      );
 
       const actionId = randomUUID();
 
@@ -1410,7 +2361,12 @@ export function createActionBroker(deps: ActionBrokerDeps) {
       }
 
       try {
-        await ensureNoActiveRunSp(spApiCall, payload.job_id, payload.job_key);
+        await ensureActiveRunCapacitySp(
+          spApiCall,
+          payload.job_id,
+          payload.job_key,
+          groupSuites ? groupSuites.length : null
+        );
       } catch (e) {
         const errCode: AppActionErrorCode =
           e instanceof ActionRefused && e.status === 409 ? 'ACTIVE_RUN_RACE' : 'ACTIVE_RUN_CHECK_FAILED';
@@ -1427,6 +2383,187 @@ export function createActionBroker(deps: ActionBrokerDeps) {
           error_code: errCode,
         }).catch(() => undefined);
         throw e;
+      }
+
+      const baseHost = env.workspaceUrl.replace(/\/+$/, '');
+
+      if (groupSuites) {
+        const roster = canonicalGroupRoles(groupSuites);
+        const claim: EvalPreRegisteredClaim = payload.validated_params.pre_registered_claim ?? 'better';
+        const metaByKey = new Map((payload.child_metadata ?? []).map((m) => [`${m.role}\0${m.suite}`, m] as const));
+        const startedRuns: ChildRunResult[] = [];
+        const failedChildren: FailedChildLaunch[] = [];
+
+        // Launch children sequentially; NEVER retry silently on failure.
+        for (const childSpec of groupSuites) {
+          const childMeta = metaByKey.get(`${childSpec.role}\0${childSpec.suite}`);
+          const childJobParams = buildGroupChildJobParameters(payload.validated_params, childSpec, childMeta, {
+            actionId,
+            roster,
+            claim,
+          });
+          let childRunId = '';
+          let childErrCode: AppActionErrorCode = 'RUN_NOW_FAILED';
+          try {
+            const launched = (await spApiCall('POST', '/api/2.2/jobs/run-now', undefined, {
+              job_id: Number(payload.job_id) || payload.job_id,
+              job_parameters: childJobParams,
+            })) as Json;
+            childRunId = isObj(launched) ? (strOrNull(launched.run_id) ?? '') : '';
+            if (!childRunId) {
+              childErrCode = 'MISSING_RUN_ID';
+              throw new Error('jobs/run-now returned no run_id');
+            }
+            const childRef = baseHost ? `${baseHost}/jobs/${payload.job_id}/runs/${childRunId}` : null;
+            startedRuns.push({
+              suite: childSpec.suite,
+              role: childSpec.role,
+              run_id: childRunId,
+              result_ref: childRef,
+            });
+          } catch (e) {
+            const errMsg = errorMessage(e);
+            failedChildren.push({
+              suite: childSpec.suite,
+              role: childSpec.role,
+              error: errMsg,
+            });
+            if (startedRuns.length === 0) {
+              await insertAuditRowObo(oboRunSql, table, {
+                action_id: actionId,
+                clicked_by: clickedBy,
+                action_name: payload.action_name,
+                target_resource: payload.target_resource,
+                params_sha256: payload.params_sha256,
+                params_summary: payload.params_summary,
+                confirm_token_id: payload.confirm_token_id,
+                estimated_cost_usd: payload.estimated_cost_usd,
+                status: 'failed',
+                error_code: childErrCode,
+              }).catch(() => undefined);
+              throw new ActionRefused(
+                `Failed to launch ${payload.job_key} (${childSpec.role}: ${childSpec.suite}): ${errMsg}`,
+                502,
+                'Check the job permissions and retry.'
+              );
+            }
+            // P1 (21:28Z): Partial group launch failure -> stop immediately (ZERO silent retry) AND cancel
+            // every already-started child run via POST /api/2.2/jobs/runs/cancel, surfacing any cancel error.
+            const cancelResults: ChildCancelResult[] = [];
+            for (const started of startedRuns) {
+              try {
+                await spApiCall('POST', '/api/2.2/jobs/runs/cancel', undefined, {
+                  run_id: Number(started.run_id) || started.run_id,
+                });
+                cancelResults.push({
+                  suite: started.suite,
+                  role: started.role,
+                  run_id: started.run_id,
+                  cancelled: true,
+                });
+              } catch (cancelErr) {
+                cancelResults.push({
+                  suite: started.suite,
+                  role: started.role,
+                  run_id: started.run_id,
+                  cancelled: false,
+                  error: errorMessage(cancelErr),
+                });
+              }
+            }
+
+            const startedRunIds = startedRuns.map((r) => r.run_id);
+            const cancelledRunIds = cancelResults.filter((c) => c.cancelled).map((c) => c.run_id);
+            const failedCancelEntries = cancelResults.filter((c) => !c.cancelled);
+            const failedCancelRunIds = failedCancelEntries.map((c) => c.run_id);
+
+            const partialAuditSummary = [
+              payload.params_summary,
+              `partial_failed_role=${childSpec.role}`,
+              `partial_started_runs=${startedRunIds.join(',')}`,
+              `partial_cancelled_runs=${cancelledRunIds.length > 0 ? cancelledRunIds.join(',') : 'none'}`,
+              `partial_cancel_failed=${failedCancelRunIds.length > 0 ? failedCancelRunIds.join(',') : 'none'}`,
+            ].join(' ');
+
+            const warnings: string[] = [];
+            if (failedCancelEntries.length > 0) {
+              warnings.push(
+                `Cancel failed for started child run(s): ${failedCancelEntries.map((c) => `${c.role} run ${c.run_id} (${c.error ?? 'cancel failed'})`).join('; ')}`
+              );
+            }
+            try {
+              await insertAuditRowObo(oboRunSql, table, {
+                action_id: actionId,
+                clicked_by: clickedBy,
+                action_name: payload.action_name,
+                target_resource: payload.target_resource,
+                params_sha256: payload.params_sha256,
+                params_summary: partialAuditSummary,
+                confirm_token_id: payload.confirm_token_id,
+                estimated_cost_usd: payload.estimated_cost_usd,
+                status: 'failed',
+                result_run_id: startedRuns[0].run_id,
+                result_ref: startedRuns[0].result_ref,
+                error_code: 'PARTIAL_GROUP_LAUNCH',
+              });
+            } catch (auditErr) {
+              warnings.push(
+                `Partial group launch recorded; post-failure audit write failed: ${errorMessage(auditErr)}`
+              );
+            }
+            return {
+              action_id: actionId,
+              action_name: payload.action_name,
+              job_key: payload.job_key,
+              job_id: payload.job_id,
+              run_id: startedRuns[0].run_id,
+              result_ref: startedRuns[0].result_ref,
+              estimated_cost_usd: payload.estimated_cost_usd,
+              measurement_group: actionId,
+              measurement_group_roles: roster,
+              child_runs: startedRuns,
+              failed_children: failedChildren,
+              cancel_results: cancelResults,
+              partial_launch: true,
+              ...(warnings.length > 0 ? { audit_warning: warnings.join(' | ') } : {}),
+            };
+          }
+        }
+
+        const primaryChild = startedRuns[0];
+        let auditWarning: string | undefined;
+        try {
+          await insertAuditRowObo(oboRunSql, table, {
+            action_id: actionId,
+            clicked_by: clickedBy,
+            action_name: payload.action_name,
+            target_resource: payload.target_resource,
+            params_sha256: payload.params_sha256,
+            params_summary: payload.params_summary,
+            confirm_token_id: payload.confirm_token_id,
+            estimated_cost_usd: payload.estimated_cost_usd,
+            status: 'succeeded',
+            result_run_id: primaryChild.run_id,
+            result_ref: primaryChild.result_ref,
+          });
+        } catch (e) {
+          auditWarning = `Group ${actionId} launched and 'started' row is recorded, but post-launch 'succeeded' audit write failed: ${errorMessage(e)}`;
+        }
+
+        return {
+          action_id: actionId,
+          action_name: payload.action_name,
+          job_key: payload.job_key,
+          job_id: payload.job_id,
+          run_id: primaryChild.run_id,
+          result_ref: primaryChild.result_ref,
+          estimated_cost_usd: payload.estimated_cost_usd,
+          measurement_group: actionId,
+          measurement_group_roles: roster,
+          child_runs: startedRuns,
+          partial_launch: false,
+          ...(auditWarning ? { audit_warning: auditWarning } : {}),
+        };
       }
 
       const jobParams = buildJobParameters(payload.validated_params);
@@ -1464,7 +2601,6 @@ export function createActionBroker(deps: ActionBrokerDeps) {
         );
       }
 
-      const baseHost = env.workspaceUrl.replace(/\/+$/, '');
       const resultRef = baseHost ? `${baseHost}/jobs/${payload.job_id}/runs/${runId}` : null;
 
       let auditWarning: string | undefined;

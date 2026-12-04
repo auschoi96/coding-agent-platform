@@ -6,19 +6,34 @@ import type {
   PrepareActionResponse,
 } from '../../../shared/action-types';
 
-function extractError(raw: unknown, fallback: string): string {
-  if (typeof raw === 'object' && raw !== null && 'error' in raw) {
-    const err = (raw as { error?: unknown }).error;
-    if (typeof err === 'string' && err) return err;
+export class AppActionError extends Error {
+  readonly status: number;
+  readonly nextAction: string | null;
+
+  constructor(message: string, status: number, nextAction: string | null = null) {
+    super(message);
+    this.name = 'AppActionError';
+    this.status = status;
+    this.nextAction = nextAction;
   }
-  return fallback;
+}
+
+export function extractActionError(raw: unknown, fallback: string): { error: string; nextAction: string | null } {
+  if (typeof raw === 'object' && raw !== null) {
+    const rec = raw as { error?: unknown; nextAction?: unknown };
+    const error = typeof rec.error === 'string' && rec.error.trim() ? rec.error.trim() : fallback;
+    const nextAction = typeof rec.nextAction === 'string' && rec.nextAction.trim() ? rec.nextAction.trim() : null;
+    return { error, nextAction };
+  }
+  return { error: fallback, nextAction: null };
 }
 
 export async function getAppActionsStatus(): Promise<AppActionsStatusResponse> {
   const res = await fetch('/api/cc/actions/status');
   const body: unknown = await res.json().catch(() => null);
   if (!res.ok) {
-    throw new Error(extractError(body, `Status failed (${res.status})`));
+    const parsed = extractActionError(body, `Status failed (${res.status})`);
+    throw new AppActionError(parsed.error, res.status, parsed.nextAction);
   }
   return body as AppActionsStatusResponse;
 }
@@ -34,7 +49,8 @@ export async function prepareAppAction(req: PrepareActionRequest): Promise<Prepa
   });
   const body: unknown = await res.json().catch(() => null);
   if (!res.ok) {
-    throw new Error(extractError(body, `Prepare failed (${res.status})`));
+    const parsed = extractActionError(body, `Prepare failed (${res.status})`);
+    throw new AppActionError(parsed.error, res.status, parsed.nextAction);
   }
   return body as PrepareActionResponse;
 }
@@ -50,7 +66,8 @@ export async function confirmAppAction(req: ConfirmActionRequest): Promise<Confi
   });
   const body: unknown = await res.json().catch(() => null);
   if (!res.ok) {
-    throw new Error(extractError(body, `Confirm failed (${res.status})`));
+    const parsed = extractActionError(body, `Confirm failed (${res.status})`);
+    throw new AppActionError(parsed.error, res.status, parsed.nextAction);
   }
   return body as ConfirmActionResponse;
 }

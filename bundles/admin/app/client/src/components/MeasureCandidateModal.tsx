@@ -21,16 +21,37 @@ import {
   FlaskConical,
   Play,
 } from 'lucide-react';
+import { ActionConfirmCard } from '@/components/ActionConfirmCard';
 import { EvalLaunchOffPointer } from '@/components/EvalLaunchOffPointer';
 import { ExternalLink, Failed, Loading } from '@/components/ui';
+import { AppActionError, prepareAppAction } from '@/lib/actions';
+import { buildE6BannerState } from '@/lib/e6-banner';
 import {
   buildCandidateArmSpec,
   buildMeasureCliCommand,
   buildMeasureProposeRequest,
+  describeArmModels,
+  filterHarnessOfferedModels,
+  filterSuitesForRole,
   type CandidatePartKind,
+  type HarnessAgentDefaultsInput,
+  type HarnessModelOption,
+  type InstalledHarnessDefaults,
   type MeasureCandidateTarget,
 } from '@/lib/measure-candidate';
-import type { CostPreviewResponse } from '../../../shared/benchmark-types';
+import {
+  MAX_EVAL_ATTEMPTS,
+  MAX_EVAL_CONCURRENT,
+  type AppActionsStatusResponse,
+  type ChildCancelResult,
+  type ChildRunResult,
+  type ConfirmActionResponse,
+  type EvalPreRegisteredClaim,
+  type FailedChildLaunch,
+  type PrepareActionResponse,
+  type SuiteLaunchSpec,
+} from '../../../shared/action-types';
+import type { BenchmarkSuitesResponse, CostPreviewResponse } from '../../../shared/benchmark-types';
 import { CODEX_MCP_SANDBOX_WARNING, UPGRADE_NOT_FINISHED_NOTE } from '../../../shared/parts-types';
 
 export type { CandidatePartKind, MeasureCandidateTarget };
@@ -48,17 +69,22 @@ function formatUsdRange(preview: CostPreviewResponse['preview'] | null): string 
   return pt;
 }
 
-interface ProposedActionResult {
-  proposalToken: string;
-  summary: string;
-  estimatedCostUsd: number | null;
-  expiresAt?: string;
+interface RefusalBannerState {
+  error: string;
+  nextAction: string | null;
 }
 
 interface ConfirmedActionResult {
-  runId: number;
-  jobId?: number;
+  runId: string;
+  jobId?: string;
   runUrl?: string | null;
+  auditWarning?: string;
+  measurementGroup?: string;
+  measurementGroupRoles?: string;
+  childRuns?: ChildRunResult[];
+  failedChildren?: FailedChildLaunch[];
+  cancelResults?: ChildCancelResult[];
+  partialLaunch?: boolean;
 }
 
 export function MeasureCandidateModal({
@@ -70,6 +96,9 @@ export function MeasureCandidateModal({
   workspaceUrl,
   regressionJobId,
   codexJobId,
+  modelOptions = [],
+  enabledAgents,
+  installedHarnessDefaults,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -79,9 +108,19 @@ export function MeasureCandidateModal({
   workspaceUrl: string;
   regressionJobId: string | null;
   codexJobId: string | null;
+  modelOptions?: ReadonlyArray<HarnessModelOption>;
+  enabledAgents?: ReadonlyArray<HarnessAgentDefaultsInput>;
+  installedHarnessDefaults?: InstalledHarnessDefaults;
 }) {
   const [jobKey, setJobKey] = useState<'cap_harbor_regression' | 'cap_harbor_codex'>('cap_harbor_regression');
+  const [currentModel, setCurrentModel] = useState<string>('');
   const [suite, setSuite] = useState(defaultSuite);
+  const [groupValueSuite, setGroupValueSuite] = useState('');
+  const [groupGuardSuite, setGroupGuardSuite] = useState('');
+  const [groupDiagnosticSuite, setGroupDiagnosticSuite] = useState('');
+  const [preRegisteredClaim, setPreRegisteredClaim] = useState<EvalPreRegisteredClaim>('better');
+  const [suitesData, setSuitesData] = useState<BenchmarkSuitesResponse | null>(null);
+  const [actionsStatus, setActionsStatus] = useState<AppActionsStatusResponse | null>(null);
   const [attempts, setAttempts] = useState(1);
   const [nConcurrent, setNConcurrent] = useState(2);
 
@@ -90,26 +129,118 @@ export function MeasureCandidateModal({
   const [candidateCost, setCandidateCost] = useState<CostPreviewResponse | null>(null);
 
   const [proposeBusy, setProposeBusy] = useState(false);
-  const [confirmBusy, setConfirmBusy] = useState(false);
-  const [proposed, setProposed] = useState<ProposedActionResult | null>(null);
+  const [prepared, setPrepared] = useState<PrepareActionResponse | null>(null);
+  const [confirmRefused, setConfirmRefused] = useState(false);
   const [launched, setLaunched] = useState<ConfirmedActionResult | null>(null);
-  const [guardrailRefusal, setGuardrailRefusal] = useState<string | null>(null);
+  const [guardrailRefusal, setGuardrailRefusal] = useState<RefusalBannerState | null>(null);
   const [copiedCli, setCopiedCli] = useState(false);
+
+  const selectableModels = useMemo(
+    () => filterHarnessOfferedModels({ jobKey, enabledAgents, modelOptions }),
+    [jobKey, enabledAgents, modelOptions]
+  );
+
+  const defaultModelForJob = (jk: 'cap_harbor_regression' | 'cap_harbor_codex'): string => {
+    const offered = filterHarnessOfferedModels({ jobKey: jk, enabledAgents, modelOptions });
+    const installed = installedHarnessDefaults?.[jk]?.trim();
+    if (installed) {
+      if (
+        !enabledAgents ||
+        offered.length === 0 ||
+        offered.some((m) => m.fqn === installed || m.shortName === installed)
+      ) {
+        const matched = offered.find((m) => m.fqn === installed || m.shortName === installed);
+        if (matched) return matched.fqn;
+        if (!enabledAgents) return installed;
+      }
+    }
+    const fallbackShort = jk === 'cap_harbor_codex' ? 'coding_codex' : 'coding_default';
+    const row = offered.find((m) => m.shortName === fallbackShort);
+    if (row) return row.fqn;
+    return offered[0]?.fqn ?? '';
+  };
 
   useEffect(() => {
     if (!open || !target) return;
     setJobKey('cap_harbor_regression');
+    setCurrentModel(defaultModelForJob('cap_harbor_regression'));
     setSuite(defaultSuite);
+    setGroupValueSuite('');
+    setGroupGuardSuite('');
+    setGroupDiagnosticSuite('');
+    setPreRegisteredClaim('better');
     setAttempts(1);
     setNConcurrent(2);
-    setProposed(null);
+    setPrepared(null);
+    setConfirmRefused(false);
     setLaunched(null);
     setGuardrailRefusal(
       allowEvalLaunch
         ? null
-        : 'In-app evaluation launch is disabled by guardrail (bundles.admin.allow_eval_launch is "false"). Use the 1-click CLI command or Workspace Job UI link below, or draft a change set enabling allow_eval_launch.'
+        : {
+            error: 'In-app evaluation launch is disabled by guardrail (bundles.admin.allow_eval_launch is "false").',
+            nextAction:
+              'Use the 1-click CLI command or Workspace Job UI link below, or draft a change set enabling allow_eval_launch.',
+          }
     );
-  }, [open, target, defaultSuite, allowEvalLaunch]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, target, defaultSuite, allowEvalLaunch, installedHarnessDefaults, enabledAgents]);
+
+  const effectiveCurrentLivePricingModel = useMemo(() => {
+    if (currentModel) {
+      const stripped = currentModel.includes('/') ? currentModel.slice(currentModel.indexOf('/') + 1) : currentModel;
+      const match = selectableModels.find((m) => m.fqn === stripped || m.shortName === stripped);
+      if (match?.pricingDestinationModel) return match.pricingDestinationModel;
+    }
+    return target?.currentLivePricingModel ?? null;
+  }, [currentModel, selectableModels, target?.currentLivePricingModel]);
+
+  const effectiveCandidateLivePricingModel = useMemo(() => {
+    if (!target) return null;
+    if (target.kind === 'model') return target.livePricingModel ?? effectiveCurrentLivePricingModel;
+    return effectiveCurrentLivePricingModel ?? target.livePricingModel;
+  }, [target, effectiveCurrentLivePricingModel]);
+
+  // Fetch grouped suites (general default vs opt-in targeted) + unproven task advisories
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    const ctrl = new AbortController();
+    fetch('/api/cc/benchmarks/suites', { signal: ctrl.signal })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((raw: unknown) => {
+        if (cancelled) return;
+        if (raw && typeof raw === 'object' && Array.isArray((raw as BenchmarkSuitesResponse).suites)) {
+          setSuitesData(raw as BenchmarkSuitesResponse);
+        }
+      })
+      .catch(() => {
+        // Fallback cleanly to manual suite path input
+      });
+    fetch('/api/cc/actions/status', { signal: ctrl.signal })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((raw: unknown) => {
+        if (cancelled) return;
+        if (raw && typeof raw === 'object' && 'dailySpentUsd' in raw) {
+          setActionsStatus(raw as AppActionsStatusResponse);
+        }
+      })
+      .catch(() => {
+        // Cap status preview is advisory; server enforces caps at prepare/confirm.
+      });
+    return () => {
+      cancelled = true;
+      ctrl.abort();
+    };
+  }, [open]);
+
+  const generalSuites = useMemo(() => (suitesData?.suites ?? []).filter((s) => s.group === 'general'), [suitesData]);
+  const targetedSuites = useMemo(() => (suitesData?.suites ?? []).filter((s) => s.group === 'targeted'), [suitesData]);
+  const shippedSuites = useMemo(() => (suitesData?.suites ?? []).filter((s) => s.group === 'shipped'), [suitesData]);
+  const selectedSuiteInfo = useMemo(
+    () => (suitesData?.suites ?? []).find((s) => s.suitePath === suite.trim()) ?? null,
+    [suitesData, suite]
+  );
 
   // Fetch 2-arm (`current` + `candidate`) cost preview strictly using LIVE destination models
   useEffect(() => {
@@ -134,10 +265,7 @@ export function MeasureCandidateModal({
     };
 
     setCostLoading(true);
-    Promise.all([
-      loadOne(target.currentLivePricingModel),
-      loadOne(target.livePricingModel ?? target.currentLivePricingModel),
-    ])
+    Promise.all([loadOne(effectiveCurrentLivePricingModel), loadOne(effectiveCandidateLivePricingModel)])
       .then(([cur, cand]) => {
         if (cancelled) return;
         setCurrentCost(cur);
@@ -157,9 +285,21 @@ export function MeasureCandidateModal({
       cancelled = true;
       ctrl.abort();
     };
-  }, [open, target, suite, attempts, defaultSuite]);
+  }, [
+    open,
+    target,
+    suite,
+    attempts,
+    defaultSuite,
+    effectiveCurrentLivePricingModel,
+    effectiveCandidateLivePricingModel,
+  ]);
 
-  const armSpec = useMemo(() => (target ? buildCandidateArmSpec(target) : null), [target]);
+  const armSpec = useMemo(() => (target ? buildCandidateArmSpec(target, jobKey) : null), [target, jobKey]);
+  const armLabels = useMemo(
+    () => (target ? describeArmModels({ target, jobKey, currentModel }) : null),
+    [target, jobKey, currentModel]
+  );
   const showCodexMcpWarning = target?.kind === 'mcp' && jobKey === 'cap_harbor_codex';
   const benchmarkDeepLink = target
     ? `/benchmarks?part=${encodeURIComponent(`${target.kind}:${target.name}`)}`
@@ -181,8 +321,9 @@ export function MeasureCandidateModal({
       suite: suite.trim() || defaultSuite,
       attempts,
       nConcurrent,
+      currentModel: currentModel || null,
     });
-  }, [target, jobKey, selectedJobId, suite, defaultSuite, attempts, nConcurrent]);
+  }, [target, jobKey, selectedJobId, suite, defaultSuite, attempts, nConcurrent, currentModel]);
 
   const combinedCostDisplay = useMemo(() => {
     const p1 = currentCost?.preview;
@@ -193,103 +334,132 @@ export function MeasureCandidateModal({
     return `$${(p1.estimated_median_usd + p2.estimated_median_usd).toFixed(2)} across 2 arms (current + candidate)`;
   }, [currentCost, candidateCost]);
 
+  const allSuites = suitesData?.suites ?? [];
+  const selectedGroupSuites: SuiteLaunchSpec[] = [];
+  if (groupValueSuite.trim()) selectedGroupSuites.push({ suite: groupValueSuite.trim(), role: 'value' });
+  if (groupGuardSuite.trim()) selectedGroupSuites.push({ suite: groupGuardSuite.trim(), role: 'guard' });
+  if (groupDiagnosticSuite.trim()) {
+    selectedGroupSuites.push({ suite: groupDiagnosticSuite.trim(), role: 'diagnostic' });
+  }
+
+  const shippedTaskCount = (suitePath: string): number | null => {
+    if (suitePath === 'suites/calibrated.yaml') return 10;
+    if (suitePath === 'suites/smoke.yaml') return 1;
+    return null;
+  };
+  const perTrialCombinedUsd =
+    currentCost?.preview?.known &&
+    currentCost.preview.per_trial_median_usd !== null &&
+    (jobKey === 'cap_harbor_codex' ||
+      (candidateCost?.preview?.known && candidateCost.preview.per_trial_median_usd !== null))
+      ? currentCost.preview.per_trial_median_usd +
+        (jobKey === 'cap_harbor_codex' ? 0 : (candidateCost?.preview?.per_trial_median_usd ?? 0))
+      : null;
+
+  const capMaxLaunch = actionsStatus?.maxLaunchUsd ?? null;
+  const groupCapRows = selectedGroupSuites.map((spec) => {
+    const info = allSuites.find((s) => s.suitePath === spec.suite) ?? null;
+    const taskCount = info && info.tasks.length > 0 ? info.tasks.length : shippedTaskCount(spec.suite);
+    const estUsd =
+      taskCount !== null && perTrialCombinedUsd !== null
+        ? Math.round(perTrialCombinedUsd * taskCount * attempts * 100) / 100
+        : null;
+    return {
+      role: spec.role,
+      suite: spec.suite,
+      taskCount,
+      estUsd,
+      countedUsd: estUsd ?? capMaxLaunch,
+    };
+  });
+  const groupCapSumKnown =
+    groupCapRows.length > 0 && groupCapRows.every((r) => r.countedUsd !== null)
+      ? Math.round(groupCapRows.reduce((acc, r) => acc + (r.countedUsd ?? 0), 0) * 100) / 100
+      : null;
+  const valueRoleSuites = filterSuitesForRole(
+    allSuites,
+    'value',
+    new Set([groupGuardSuite, groupDiagnosticSuite].filter(Boolean))
+  );
+  const guardRoleSuites = filterSuitesForRole(
+    allSuites,
+    'guard',
+    new Set([groupValueSuite, groupDiagnosticSuite].filter(Boolean))
+  );
+  const diagnosticRoleSuites = filterSuitesForRole(
+    allSuites,
+    'diagnostic',
+    new Set([groupValueSuite, groupGuardSuite].filter(Boolean))
+  );
+
+  const bannerSuiteInfo =
+    (groupValueSuite.trim() ? allSuites.find((s) => s.suitePath === groupValueSuite.trim()) : null) ??
+    (selectedGroupSuites[0] ? allSuites.find((s) => s.suitePath === selectedGroupSuites[0].suite) : null) ??
+    selectedSuiteInfo;
+  const bannerTaskCount = bannerSuiteInfo
+    ? bannerSuiteInfo.tasks.length > 0
+      ? bannerSuiteInfo.tasks.length
+      : shippedTaskCount(bannerSuiteInfo.suitePath)
+    : null;
+  const e6Banner = bannerSuiteInfo?.profile
+    ? buildE6BannerState({
+        profile: bannerSuiteInfo.profile,
+        taskCount: bannerTaskCount,
+        attempts,
+        claim: preRegisteredClaim,
+      })
+    : null;
+
   const handlePropose = async () => {
     if (!target || !armSpec) return;
     setGuardrailRefusal(null);
+    setConfirmRefused(false);
+    setPrepared(null);
     setProposeBusy(true);
     try {
       const requestBody = buildMeasureProposeRequest({
         target,
         jobKey,
         suite: suite.trim() || defaultSuite,
+        ...(selectedGroupSuites.length > 0 ? { suites: selectedGroupSuites, preRegisteredClaim } : {}),
         attempts,
         nConcurrent,
+        currentModel: currentModel || null,
       });
-      const headers = {
-        'Content-Type': 'application/json',
-        'X-CAP-Request': '1',
-        'X-CC-Action': 'actions-propose',
-      };
-      let res = await fetch('/api/cc/actions/propose', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(requestBody),
-      });
-      if (res.status === 404) {
-        res = await fetch('/api/cc/actions/prepare', {
-          method: 'POST',
-          headers,
-          body: JSON.stringify(requestBody),
+      const res = await prepareAppAction(requestBody);
+      if (
+        !res ||
+        typeof res.confirm_token !== 'string' ||
+        !res.confirm_token.trim() ||
+        !res.card ||
+        typeof res.card !== 'object'
+      ) {
+        setGuardrailRefusal({
+          error: 'Action broker returned no confirmation token; use the CLI fallback below.',
+          nextAction: null,
+        });
+        return;
+      }
+      setPrepared(res);
+    } catch (e) {
+      if (e instanceof AppActionError && e.status === 404) {
+        setGuardrailRefusal({
+          error: `${UPGRADE_NOT_FINISHED_NOTE} (in-app action broker route is not active yet).`,
+          nextAction: 'Use the 1-click CLI command or Workspace Job UI link below.',
+        });
+      } else if (e instanceof AppActionError) {
+        setGuardrailRefusal({
+          error: e.message,
+          nextAction: e.nextAction,
+        });
+      } else {
+        setGuardrailRefusal({
+          error: e instanceof Error ? e.message : String(e),
+          nextAction: null,
         });
       }
-      const raw: unknown = await res.json().catch(() => null);
-      const rec = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : null;
-      if (!res.ok || !rec) {
-        const reason =
-          res.status === 404
-            ? `${UPGRADE_NOT_FINISHED_NOTE} (in-app action broker route is not active yet). Use the 1-click CLI command or Workspace Job UI link below.`
-            : typeof rec?.error === 'string' && rec.error.trim()
-              ? rec.error.trim()
-              : `Guardrail refused launch (HTTP ${res.status}).`;
-        setGuardrailRefusal(reason);
-        return;
-      }
-      const token =
-        typeof rec.proposalToken === 'string' ? rec.proposalToken : typeof rec.token === 'string' ? rec.token : '';
-      if (!token) {
-        setGuardrailRefusal('Action broker returned no confirmation token; use the CLI fallback below.');
-        return;
-      }
-      setProposed({
-        proposalToken: token,
-        summary:
-          typeof rec.summary === 'string'
-            ? rec.summary
-            : `Launch ${jobKey} on ${suite.trim() || defaultSuite} (current vs ${String(armSpec.name)})`,
-        estimatedCostUsd: typeof rec.estimatedCostUsd === 'number' ? rec.estimatedCostUsd : null,
-        expiresAt: typeof rec.expiresAt === 'string' ? rec.expiresAt : undefined,
-      });
-    } catch (e) {
-      setGuardrailRefusal(e instanceof Error ? e.message : String(e));
     } finally {
       setProposeBusy(false);
-    }
-  };
-
-  const handleConfirm = async () => {
-    if (!proposed) return;
-    setGuardrailRefusal(null);
-    setConfirmBusy(true);
-    try {
-      const res = await fetch('/api/cc/actions/confirm', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-CAP-Request': '1',
-          'X-CC-Action': 'actions-confirm',
-        },
-        body: JSON.stringify({ proposalToken: proposed.proposalToken, token: proposed.proposalToken }),
-      });
-      const raw: unknown = await res.json().catch(() => null);
-      const rec = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : null;
-      if (!res.ok || !rec) {
-        setGuardrailRefusal(
-          typeof rec?.error === 'string' && rec.error.trim()
-            ? rec.error.trim()
-            : `Launch confirmation refused (HTTP ${res.status}).`
-        );
-        return;
-      }
-      const runId = Number(rec.runId ?? rec.run_id ?? 0);
-      setLaunched({
-        runId,
-        jobId: typeof rec.jobId === 'number' ? rec.jobId : undefined,
-        runUrl: typeof rec.runUrl === 'string' ? rec.runUrl : typeof rec.url === 'string' ? rec.url : null,
-      });
-    } catch (e) {
-      setGuardrailRefusal(e instanceof Error ? e.message : String(e));
-    } finally {
-      setConfirmBusy(false);
     }
   };
 
@@ -320,19 +490,78 @@ export function MeasureCandidateModal({
         </DialogHeader>
 
         {launched ? (
-          <div className="space-y-3 text-xs">
-            <Alert>
-              <CheckCircle2 className="size-4 text-primary" />
-              <AlertTitle className="text-xs font-semibold">Evaluation run started</AlertTitle>
+          <div className="space-y-3 text-xs" data-testid="measure-launched-summary">
+            <Alert variant={launched.partialLaunch ? 'destructive' : 'default'}>
+              {launched.partialLaunch ? (
+                <AlertTriangle className="size-4" />
+              ) : (
+                <CheckCircle2 className="size-4 text-primary" />
+              )}
+              <AlertTitle className="text-xs font-semibold">
+                {launched.partialLaunch
+                  ? `Partial measurement-group launch (${launched.childRuns?.length ?? 0} started, ${launched.failedChildren?.length ?? 0} failed)`
+                  : launched.childRuns && launched.childRuns.length > 0
+                    ? `Measurement group started (${launched.childRuns.length} child runs)`
+                    : 'Evaluation run started'}
+              </AlertTitle>
               <AlertDescription className="space-y-1 text-xs">
-                <div>
-                  Started 2-arm comparison run <code>{launched.runId}</code>.
-                </div>
-                {launched.runUrl && (
-                  <div>
-                    <ExternalLink href={launched.runUrl}>Open Databricks Job run {launched.runId}</ExternalLink>
-                  </div>
+                {launched.childRuns && launched.childRuns.length > 0 ? (
+                  <>
+                    {launched.measurementGroup && (
+                      <div>
+                        Group <code>{launched.measurementGroup}</code> · roster{' '}
+                        <code>{launched.measurementGroupRoles}</code>.
+                      </div>
+                    )}
+                    <ul className="list-disc pl-4 space-y-0.5">
+                      {launched.childRuns.map((c) => (
+                        <li key={`${c.role}:${c.run_id}`}>
+                          <strong>{c.role}</strong> (<code>{c.suite}</code>):{' '}
+                          {c.result_ref ? (
+                            <ExternalLink href={c.result_ref}>Open Databricks Job run {c.run_id}</ExternalLink>
+                          ) : (
+                            <code>{c.run_id}</code>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                    {launched.partialLaunch && launched.failedChildren && launched.failedChildren.length > 0 && (
+                      <div className="space-y-0.5 pt-1" data-testid="measure-partial-launch-warning">
+                        <div>
+                          <strong>Failed to start (no silent retry):</strong>{' '}
+                          {launched.failedChildren.map((f) => `${f.role} (${f.suite}): ${f.error}`).join('; ')}
+                        </div>
+                        {launched.cancelResults && launched.cancelResults.length > 0 && (
+                          <div data-testid="measure-partial-launch-cancellations">
+                            <strong>Cleanup cancellations:</strong>{' '}
+                            {launched.cancelResults
+                              .map((c) =>
+                                c.cancelled
+                                  ? `${c.role} run ${c.run_id} cancelled`
+                                  : `${c.role} run ${c.run_id} CANCEL FAILED (${c.error ?? 'error'})`
+                              )
+                              .join('; ')}
+                          </div>
+                        )}
+                        <div>
+                          Group incomplete: cannot approve. Check the Evaluations page for the incomplete status.
+                        </div>
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    <div>
+                      Started 2-arm comparison run <code>{launched.runId}</code>.
+                    </div>
+                    {launched.runUrl && (
+                      <div>
+                        <ExternalLink href={launched.runUrl}>Open Databricks Job run {launched.runId}</ExternalLink>
+                      </div>
+                    )}
+                  </>
                 )}
+                {launched.auditWarning && <div className="text-amber-600">{launched.auditWarning}</div>}
                 <div>
                   Track gate verdicts on{' '}
                   <Link to="/evals" className="underline font-medium">
@@ -390,7 +619,13 @@ export function MeasureCandidateModal({
                   aria-label="Evaluation Job harness"
                   className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
                   value={jobKey}
-                  onChange={(e) => setJobKey(e.target.value as 'cap_harbor_regression' | 'cap_harbor_codex')}
+                  onChange={(e) => {
+                    const nextJobKey = e.target.value as 'cap_harbor_regression' | 'cap_harbor_codex';
+                    setJobKey(nextJobKey);
+                    setCurrentModel(defaultModelForJob(nextJobKey));
+                    setPrepared(null);
+                    setConfirmRefused(false);
+                  }}
                 >
                   <option value="cap_harbor_regression">cap_harbor_regression (Claude Code)</option>
                   <option value="cap_harbor_codex">cap_harbor_codex (Codex)</option>
@@ -399,39 +634,357 @@ export function MeasureCandidateModal({
 
               <label className="space-y-1">
                 <span className="font-medium text-foreground">Suite path</span>
+                {(generalSuites.length > 0 || targetedSuites.length > 0 || shippedSuites.length > 0) && (
+                  <select
+                    aria-label="Choose benchmark suite"
+                    className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
+                    value={selectedSuiteInfo ? selectedSuiteInfo.suitePath : '__custom__'}
+                    onChange={(e) => {
+                      if (e.target.value !== '__custom__') {
+                        setSuite(e.target.value);
+                        setPrepared(null);
+                        setConfirmRefused(false);
+                      }
+                    }}
+                  >
+                    {generalSuites.length > 0 && (
+                      <optgroup label="Active default & general suites">
+                        {generalSuites.map((s) => (
+                          <option key={s.suitePath} value={s.suitePath}>
+                            {s.suitePath}
+                            {s.isActiveDefault ? ' (active default)' : ''}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                    {targetedSuites.length > 0 && (
+                      <optgroup label="Opt-in targeted suites">
+                        {targetedSuites.map((s) => (
+                          <option key={s.suitePath} value={s.suitePath}>
+                            {s.suitePath} ({s.tasks.length} {s.tasks.length === 1 ? 'task' : 'tasks'})
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                    {shippedSuites.length > 0 && (
+                      <optgroup label="Shipped release suites">
+                        {shippedSuites.map((s) => (
+                          <option key={s.suitePath} value={s.suitePath}>
+                            {s.suitePath}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                    <option value="__custom__">Custom suite path…</option>
+                  </select>
+                )}
                 <input
                   type="text"
                   aria-label="Evaluation suite path"
                   className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
                   value={suite}
-                  onChange={(e) => setSuite(e.target.value)}
+                  onChange={(e) => {
+                    setSuite(e.target.value);
+                    setPrepared(null);
+                    setConfirmRefused(false);
+                  }}
                 />
               </label>
             </div>
 
+            {selectedSuiteInfo && selectedSuiteInfo.unprovenTasks.length > 0 && (
+              <Alert className="border-warning/50 bg-warning/10 py-2" data-testid="unproven-suite-advisory">
+                <AlertTriangle className="size-4 text-warning-foreground" />
+                <AlertTitle className="text-xs font-semibold">
+                  Unproven custom task{selectedSuiteInfo.unprovenTasks.length === 1 ? '' : 's'} in selected suite
+                </AlertTitle>
+                <AlertDescription className="text-[11px] space-y-1">
+                  <div>
+                    The following task{selectedSuiteInfo.unprovenTasks.length === 1 ? '' : 's'} currently read{' '}
+                    <strong>not proven</strong> (no recorded <code>oracle</code> PASS + <code>nop</code> FAIL for this
+                    checksum in <code>cap_evals.harbor_trials</code>):{' '}
+                    <span className="font-mono">{selectedSuiteInfo.unprovenTasks.join(', ')}</span>.
+                  </div>
+                  <div>Advisory only — you can still launch, or run an oracle/nop proof first.</div>
+                </AlertDescription>
+              </Alert>
+            )}
+
+            <div
+              className="rounded-md border border-border/70 bg-muted/20 p-3 space-y-2.5"
+              data-testid="measurement-group-picker"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-medium text-foreground">
+                  Same-window measurement group (1–3 suites, optional)
+                </span>
+                {selectedGroupSuites.length > 0 && (
+                  <Badge variant="outline" className="font-mono text-[10px]">
+                    {selectedGroupSuites.map((s) => s.role).join(',')}
+                  </Badge>
+                )}
+              </div>
+              <p className="text-[11px] text-muted-foreground">
+                Pick 1–3 suites tagged by their profile role (<code>value</code>, <code>guard</code>,{' '}
+                <code>diagnostic</code>) to launch them in one same-window group with a fixed pre-registered claim.
+                Suites whose <code>.profile.yaml</code> disagrees with a role cannot take that tag.
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <label className="space-y-1">
+                  <span className="text-[11px] font-medium text-foreground">Value suite</span>
+                  <select
+                    aria-label="Measurement group value suite"
+                    className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-[11px]"
+                    value={groupValueSuite}
+                    onChange={(e) => {
+                      setGroupValueSuite(e.target.value);
+                      setPrepared(null);
+                      setConfirmRefused(false);
+                    }}
+                  >
+                    <option value="">None</option>
+                    {valueRoleSuites.map((s) => (
+                      <option key={s.suitePath} value={s.suitePath}>
+                        {s.suitePath}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="space-y-1">
+                  <span className="text-[11px] font-medium text-foreground">Guard suite</span>
+                  <select
+                    aria-label="Measurement group guard suite"
+                    className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-[11px]"
+                    value={groupGuardSuite}
+                    onChange={(e) => {
+                      setGroupGuardSuite(e.target.value);
+                      setPrepared(null);
+                      setConfirmRefused(false);
+                    }}
+                  >
+                    <option value="">None</option>
+                    {guardRoleSuites.map((s) => (
+                      <option key={s.suitePath} value={s.suitePath}>
+                        {s.suitePath}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="space-y-1">
+                  <span className="text-[11px] font-medium text-foreground">Diagnostic suite</span>
+                  <select
+                    aria-label="Measurement group diagnostic suite"
+                    className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-[11px]"
+                    value={groupDiagnosticSuite}
+                    onChange={(e) => {
+                      setGroupDiagnosticSuite(e.target.value);
+                      setPrepared(null);
+                      setConfirmRefused(false);
+                    }}
+                  >
+                    <option value="">None</option>
+                    {diagnosticRoleSuites.map((s) => (
+                      <option key={s.suitePath} value={s.suitePath}>
+                        {s.suitePath}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+              {selectedGroupSuites.length > 0 && (
+                <>
+                  <label className="block space-y-1">
+                    <span className="text-[11px] font-medium text-foreground">
+                      Pre-registered claim (fixed before launch)
+                    </span>
+                    <select
+                      aria-label="Pre-registered claim"
+                      disabled={Boolean(e6Banner?.disableClaim)}
+                      className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-[11px] disabled:opacity-60"
+                      value={preRegisteredClaim}
+                      onChange={(e) => {
+                        const nextClaim = e.target.value === 'safe' ? 'safe' : 'better';
+                        if (nextClaim === 'safe' && e6Banner?.disableSafeClaim) return;
+                        setPreRegisteredClaim(nextClaim);
+                        setPrepared(null);
+                        setConfirmRefused(false);
+                      }}
+                    >
+                      <option value="better">better (value suite must read Better)</option>
+                      <option value="safe" disabled={Boolean(e6Banner?.disableSafeClaim)}>
+                        {e6Banner?.disableSafeClaim
+                          ? 'safe (disabled — requires margin_rationale in suite profile)'
+                          : 'safe (value suite must read Safe or Better)'}
+                      </option>
+                    </select>
+                  </label>
+                  <div
+                    data-testid="group-cap-arithmetic"
+                    className="rounded border border-border/60 bg-background/80 px-2.5 py-2 space-y-1 text-[11px]"
+                  >
+                    <div className="font-medium text-foreground">
+                      Spend-cap arithmetic before prepare (unpriced children count as max launch cap, never $0)
+                    </div>
+                    <ul className="space-y-0.5 font-mono text-muted-foreground">
+                      {groupCapRows.map((row) => (
+                        <li key={`${row.role}:${row.suite}`}>
+                          {row.role} ({row.suite}
+                          {row.taskCount !== null ? `, ${row.taskCount} tasks` : ', unknown size'}):{' '}
+                          {row.estUsd !== null
+                            ? `$${row.estUsd.toFixed(2)}`
+                            : capMaxLaunch !== null
+                              ? `unknown (counts as $${capMaxLaunch.toFixed(2)} max)`
+                              : 'unknown (counts as max_launch_usd)'}
+                        </li>
+                      ))}
+                    </ul>
+                    <div className="text-muted-foreground">
+                      Combined cap total:{' '}
+                      <strong className="font-mono text-foreground">
+                        {groupCapSumKnown !== null ? `$${groupCapSumKnown.toFixed(2)}` : 'unknown'}
+                      </strong>
+                      {capMaxLaunch !== null && (
+                        <>
+                          {' '}
+                          · per-launch cap <span className="font-mono">${capMaxLaunch.toFixed(2)}</span>
+                        </>
+                      )}
+                      {actionsStatus?.dailyUsdCap !== null && actionsStatus?.dailyUsdCap !== undefined && (
+                        <>
+                          {' '}
+                          · 24h spend{' '}
+                          <span className="font-mono">
+                            ${actionsStatus.dailySpentUsd.toFixed(2)} / ${actionsStatus.dailyUsdCap.toFixed(2)}
+                          </span>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
+
+            {e6Banner && bannerSuiteInfo && (
+              <div
+                data-testid="e6-prelaunch-banner"
+                className="rounded-md border border-border/70 bg-muted/20 p-3 space-y-2 text-[11px]"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-medium text-foreground">
+                    Pre-launch power &amp; pre-registration (<code>{bannerSuiteInfo.suitePath}</code>)
+                  </span>
+                  <Badge variant={e6Banner.disableClaim ? 'destructive' : 'outline'} className="font-mono text-[10px]">
+                    {e6Banner.disableClaim
+                      ? 'Claims disabled (missing margin)'
+                      : `Pre-registered claim: ${e6Banner.claimLabel}`}
+                  </Badge>
+                </div>
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-muted-foreground">
+                  <span>
+                    <strong className="text-foreground">Margin:</strong>{' '}
+                    {e6Banner.marginPoints !== null ? `${e6Banner.marginPoints} pts` : 'missing'}
+                    {e6Banner.marginRationale ? ` (${e6Banner.marginRationale})` : ''}
+                  </span>
+                  {e6Banner.targetGainPoints !== null && (
+                    <span>
+                      <strong className="text-foreground">Target gain:</strong> +{e6Banner.targetGainPoints} pts
+                    </span>
+                  )}
+                  {e6Banner.plannedPower !== null && (
+                    <span>
+                      <strong className="text-foreground">Planned power:</strong> about{' '}
+                      {e6Banner.plannedPower.toFixed(2)} ({Math.round(e6Banner.plannedPower * 100)}%)
+                    </span>
+                  )}
+                  {e6Banner.preRegistrationDigestPrefix && (
+                    <span>
+                      <strong className="text-foreground">Pre-reg digest:</strong>{' '}
+                      <code className="font-mono text-foreground">{e6Banner.preRegistrationDigestPrefix}</code>
+                    </span>
+                  )}
+                </div>
+                {e6Banner.warnings.length > 0 && (
+                  <ul className="space-y-1 pt-0.5" data-testid="e6-prelaunch-warnings">
+                    {e6Banner.warnings.map((w) => (
+                      <li
+                        key={w.id}
+                        data-testid={`e6-warning-${w.id}`}
+                        className={
+                          w.severity === 'error'
+                            ? 'flex items-start gap-1.5 text-destructive font-medium'
+                            : 'flex items-start gap-1.5 text-amber-700 dark:text-amber-400'
+                        }
+                      >
+                        <AlertTriangle className="size-3.5 shrink-0 mt-0.5" aria-hidden="true" />
+                        <span>{w.message}</span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
+
+            <label className="block space-y-1">
+              <span className="font-medium text-foreground">Current (baseline) model</span>
+              <select
+                aria-label="Current baseline model"
+                className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
+                value={currentModel}
+                onChange={(e) => {
+                  setCurrentModel(e.target.value);
+                  setPrepared(null);
+                  setConfirmRefused(false);
+                }}
+              >
+                {!enabledAgents && currentModel && !selectableModels.some((m) => m.fqn === currentModel) && (
+                  <option value={currentModel}>{currentModel}</option>
+                )}
+                {selectableModels.map((m) => (
+                  <option key={m.fqn} value={m.fqn}>
+                    {m.shortName} ({m.fqn})
+                  </option>
+                ))}
+                {!currentModel && selectableModels.length === 0 && (
+                  <option value="">Job default (coding_default)</option>
+                )}
+              </select>
+              <span className="block text-[11px] text-muted-foreground">
+                Defaults to this harness&apos;s installed default from <code>coding-agent-config.json</code>. Nightly
+                canary Jobs stay pinned on <code>coding_default</code>.
+              </span>
+            </label>
+
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <label className="space-y-1">
-                <span className="font-medium text-foreground">Attempts per task (1–5)</span>
+                <span className="font-medium text-foreground">Attempts per task (1–{MAX_EVAL_ATTEMPTS})</span>
                 <input
                   type="number"
                   min={1}
-                  max={5}
+                  max={MAX_EVAL_ATTEMPTS}
                   aria-label="Attempts per task"
                   className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
                   value={attempts}
-                  onChange={(e) => setAttempts(Math.max(1, Math.min(5, Number(e.target.value) || 1)))}
+                  onChange={(e) => {
+                    setAttempts(Math.max(1, Math.min(MAX_EVAL_ATTEMPTS, Number(e.target.value) || 1)));
+                    setPrepared(null);
+                    setConfirmRefused(false);
+                  }}
                 />
               </label>
               <label className="space-y-1">
-                <span className="font-medium text-foreground">Concurrency (1–8)</span>
+                <span className="font-medium text-foreground">Concurrency (1–{MAX_EVAL_CONCURRENT})</span>
                 <input
                   type="number"
                   min={1}
-                  max={8}
+                  max={MAX_EVAL_CONCURRENT}
                   aria-label="Trial concurrency"
                   className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
                   value={nConcurrent}
-                  onChange={(e) => setNConcurrent(Math.max(1, Math.min(8, Number(e.target.value) || 1)))}
+                  onChange={(e) => {
+                    setNConcurrent(Math.max(1, Math.min(MAX_EVAL_CONCURRENT, Number(e.target.value) || 1)));
+                    setPrepared(null);
+                    setConfirmRefused(false);
+                  }}
                 />
               </label>
             </div>
@@ -445,13 +998,24 @@ export function MeasureCandidateModal({
             )}
 
             {armSpec && (
-              <div className="rounded-md border border-border/70 bg-muted/20 p-2.5 space-y-1">
+              <div className="rounded-md border border-border/70 bg-muted/20 p-2.5 space-y-1.5">
                 <div className="flex items-center justify-between">
                   <span className="font-medium text-foreground">2-arm comparison spec (current vs candidate)</span>
                   <Badge variant="outline" className="font-mono text-[10px]">
                     {String(armSpec.name)}
                   </Badge>
                 </div>
+                {armLabels && (
+                  <div className="space-y-0.5 text-[11px] text-muted-foreground" data-testid="measure-arm-models">
+                    <div>
+                      <strong>current:</strong> <code className="text-foreground">{armLabels.currentModelLabel}</code>
+                    </div>
+                    <div>
+                      <strong>candidate:</strong>{' '}
+                      <code className="text-foreground">{armLabels.candidateModelLabel}</code>
+                    </div>
+                  </div>
+                )}
                 <pre className="overflow-x-auto font-mono text-[11px] text-muted-foreground">
                   {JSON.stringify(armSpec)}
                 </pre>
@@ -467,12 +1031,13 @@ export function MeasureCandidateModal({
               ) : (
                 <div className="space-y-1 text-[11px]">
                   <div>
-                    <strong>Current arm</strong> ({target?.currentLivePricingModel ?? 'live destination unavailable'}):{' '}
+                    <strong>Current arm</strong> (<code>{armLabels?.currentModelLabel ?? 'default'}</code> ·{' '}
+                    {effectiveCurrentLivePricingModel ?? 'live destination unavailable'}):{' '}
                     <span className="font-mono">{formatUsdRange(currentCost?.preview ?? null)}</span>
                   </div>
                   <div>
-                    <strong>Candidate arm</strong> (
-                    {target?.livePricingModel ?? target?.currentLivePricingModel ?? 'live destination unavailable'}):{' '}
+                    <strong>Candidate arm</strong> (<code>{armLabels?.candidateModelLabel ?? 'candidate'}</code> ·{' '}
+                    {effectiveCandidateLivePricingModel ?? 'live destination unavailable'}):{' '}
                     <span className="font-mono">{formatUsdRange(candidateCost?.preview ?? null)}</span>
                   </div>
                   <div className="pt-0.5 text-muted-foreground">
@@ -483,29 +1048,37 @@ export function MeasureCandidateModal({
               )}
             </div>
 
-            {proposed && (
-              <div className="rounded-md border border-primary/50 bg-primary/5 p-3 space-y-2">
-                <div className="font-semibold text-foreground">{proposed.summary}</div>
-                {proposed.estimatedCostUsd !== null && (
-                  <div className="text-[11px] text-muted-foreground">
-                    Server-computed spend cap check: <code>${proposed.estimatedCostUsd.toFixed(2)}</code>
-                  </div>
-                )}
-                <div className="flex items-center justify-end gap-2">
-                  <Button type="button" variant="outline" size="sm" onClick={() => setProposed(null)}>
-                    Back
-                  </Button>
-                  <Button type="button" size="sm" disabled={confirmBusy} onClick={() => void handleConfirm()}>
-                    <CheckCircle2 className="size-3.5 mr-1.5" />
-                    {confirmBusy ? 'Starting run…' : 'Confirm & Launch Run'}
-                  </Button>
-                </div>
-              </div>
+            {prepared && (
+              <ActionConfirmCard
+                key={prepared.confirm_token_id}
+                prepared={prepared}
+                onCancel={() => {
+                  setPrepared(null);
+                  setConfirmRefused(false);
+                }}
+                onRefused={() => setConfirmRefused(true)}
+                onConfirmed={(res: ConfirmActionResponse) => {
+                  setPrepared(null);
+                  setConfirmRefused(false);
+                  setLaunched({
+                    runId: res.run_id,
+                    jobId: res.job_id,
+                    runUrl: res.result_ref,
+                    auditWarning: res.audit_warning,
+                    measurementGroup: res.measurement_group,
+                    measurementGroupRoles: res.measurement_group_roles,
+                    childRuns: res.child_runs,
+                    failedChildren: res.failed_children,
+                    cancelResults: res.cancel_results,
+                    partialLaunch: res.partial_launch,
+                  });
+                }}
+              />
             )}
 
-            {guardrailRefusal && (
+            {(guardrailRefusal || confirmRefused) && (
               <div className="space-y-2.5" data-testid="measure-guardrail-fallback">
-                <Failed error={guardrailRefusal} />
+                {guardrailRefusal && <Failed error={guardrailRefusal.error} nextAction={guardrailRefusal.nextAction} />}
                 {!allowEvalLaunch && <EvalLaunchOffPointer onBeforeOpenAssistant={() => onOpenChange(false)} />}
                 <div className="rounded-md border border-border bg-muted/35 p-3 space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -539,15 +1112,25 @@ export function MeasureCandidateModal({
               <Button type="button" variant="outline" size="sm" onClick={() => onOpenChange(false)}>
                 Close
               </Button>
-              {!proposed && (
+              {!prepared && (
                 <Button
                   type="button"
                   size="sm"
-                  disabled={!allowEvalLaunch || proposeBusy}
+                  disabled={
+                    !allowEvalLaunch ||
+                    proposeBusy ||
+                    Boolean(
+                      selectedGroupSuites.length > 0 && preRegisteredClaim === 'safe' && e6Banner?.disableSafeClaim
+                    )
+                  }
                   onClick={() => void handlePropose()}
                 >
                   <Play className="size-3.5 mr-1.5" />
-                  {proposeBusy ? 'Checking guardrails…' : 'Propose 2-arm evaluation'}
+                  {proposeBusy
+                    ? 'Checking guardrails…'
+                    : selectedGroupSuites.length > 0
+                      ? `Propose measurement group (${selectedGroupSuites.length} ${selectedGroupSuites.length === 1 ? 'suite' : 'suites'})`
+                      : 'Propose 2-arm evaluation'}
                 </Button>
               )}
             </DialogFooter>

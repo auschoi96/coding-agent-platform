@@ -115,10 +115,17 @@ rate only; operational goals never block a rollout):
 
 Below it, in a few lines: the number of tasks; the median/p75 cost preview per night, per after-change run, and for the one-time
 calibration run (`evals-reference.md`, "Cost preview", showing `unknown` and the reason whenever usage history or
-`envs/$KIT_ENV/prices.yaml` pricing is absent, never a hard-coded per-task guess) plus any `timeout_risk` warning; what the gate can
-detect at this size (about 10 tasks: drops of 16 to 19 points; 20 or more: smaller ones); the work types nothing fits, which go on the
-open list instead of into the suite with a weak task; and that a new suite starts a new baseline, so the gate compares from its second
-run on. Note that the admin can adjust any pass-rate `Risk margin` here, and ask for one yes for the plan.
+`envs/$KIT_ENV/prices.yaml` pricing is absent, never a hard-coded per-task guess) plus any `timeout_risk` warning; the suite planner's
+output (`PYTHONPATH=evals/harbor python3 -m cap_harbor.plan_suite --job decide --target-gain 0.05 --margin 0.10 --power 0.80 --k 5`,
+or `--job guard|safe|diagnose`) giving `n` and `k` for DECIDE (driven by workload effect-to-noise `theta_W / sigma_d`, with Stage 1
+labelled `upper estimate (Stage 1)` and Stage 2 simulated through the installed `gate.py`), GUARD (anchor count and false-alarm
+trade-off), SAFE, and DIAGNOSE (never sized for a value decision) — **without `calibration_counts` yet**, run with `--pool WL93` (default)
+as a **labelled parametric preview only** (`preview_only` / planning estimate for your first E7 draw; a binding DECIDE sample size
+requires `>= 16` calibrated random tasks plus an E7 `sample_manifest`, and the planner warns whenever `n * k < ceil(ln(0.025)/ln(1-margin))`,
+e.g. `36` at margin `0.10` or `72` at `0.05`, where even an unchanged run cannot read Safe); the
+work types nothing fits, which go on the open list instead of into the suite with a weak task; and that a new suite starts a new
+baseline, so the gate compares from its second run on. Note that the admin can adjust any pass-rate `Risk margin` (with a non-empty
+`margin_rationale`) here, and ask for one yes for the plan.
 
 ## 5. Build the tasks and the suite
 On the install's branch (or a new `evals-$KIT_ENV` branch after the install), after the yes:
@@ -141,6 +148,13 @@ On the install's branch (or a new `evals-$KIT_ENV` branch after the install), af
   `integrity = 1`) **before** deploying in step 6—any task whose weak fixture passes is rejected until its hidden tests are tightened.
   Set `session_label` (`good`, `bad`, or `partly`) and optional report-only `expected_tools`, `expected_mcp_servers`, and
   `token_budget_p90` in `task.toml` `[metadata]` (never gated).
+- **Value suite from a uniform random sample of developer sessions (E7):**
+  1. Size & pre-register (`CLI`, pure local computation): `PYTHONPATH=evals/harbor python3 -m cap_harbor.plan_suite --job decide --target-gain <g> --margin <m> --power 0.80 --k 5` (add `--pool WL93` when no calibration counts exist yet for a labelled parametric preview) to get `n`, `k`, and `pre_registration_digest`.
+  2. Draw (`Job cap-session-review`, admin/benchmark-runner): pass `mode=value_sample`, `suite_name=<name>`, `value_sample_size=<N>`, `pre_registration_digest=<digest>`, `value_seed=<seed>` — draws uniformly across ALL eligible USER sessions (reviewed or not, reusing existing `offline_testable` labels without re-queuing) and appends to `cap_evals.value_sample_draws`.
+  3. Review (`MLflow Review Queue session-review`, reviewer): label every queued drawn session's `offline_testable` (`yes` / `no` / `unsure`).
+  4. Export rank-ordered manifest (`Job cap-session-review`, admin/benchmark-runner): pass `mode=value_export`, `suite_name=<name>`, `target_n=<n>` — refuses while any drawn session remains unlabelled, derives `draw_count` from `value_sample_draws`, and writes `/Volumes/<catalog>/cap_evals/benchmark_sessions/value_exports/<name>/ranked_manifest.json`.
+  5. Generate + 3-point prove + E2 scan (`Job cap-benchmark-generate`, admin/benchmark-runner): run in ascending `sample_rank` order with `primary_example_id`, `gen_id`, `task_slug`, `work_type`, `suite_goal`.
+  6. Adopt (`Job cap-draft-change`, admin/benchmark-runner -> Approve/Apply by approver): pass `action=adopt`, `change_id`, `base_release`, `installed_digest`, `primary_example_id`, `gen_id`, `task_repo`, `task_slug`, `suite_name`, `work_type`, `margin`, `note` (drafts the change set + `suite_role: value` profile with `sample_manifest`).
 - **From a public dataset:** `evals-reference.md`, "Task sources", with the task names listed, not a count, and the version quoted.
 - **For an MCP server or skill:** a component task (`evals-reference.md`, "Task sources", last row).
 - **The suite file and ~30% hold-out split:** `evals/harbor/suites/<name>.yaml`, with a header comment that says what it measures and
@@ -148,9 +162,11 @@ On the install's branch (or a new `evals-$KIT_ENV` branch after the install), af
   gate's minimum for confidence intervals) into a sibling hold-out suite (`evals/harbor/suites/<name>-holdout.yaml`, with its own
   `<name>-holdout.profile.yaml` carrying the same `margin`) kept out of prompt/skill iteration and run only before promotion so the team
   does not overfit to dev tasks.
-- **Always generate `<name>.profile.yaml` with `margin`:** beside every new suite, write `<name>.profile.yaml` with `work_types`
-  covering every task and an explicit `margin` (default `0.10`, matching `calibrated.profile.yaml`). Explain that without `margin`,
-  candidate runs can read `No breakage` (amber) at best and can never reach `Safe` or `Better`.
+- **Always generate `<name>.profile.yaml` with `anchors: []`, `margin`, and `margin_rationale`:** beside every new suite, write
+  `<name>.profile.yaml` (or pass `--write-profile` to `cap_harbor.plan_suite`) with `anchors: []` (unless explicit regression anchors
+  are listed), `work_types` covering every task, an explicit `margin` (from the planner, default `0.10`), and a non-empty
+  `margin_rationale`. Explain that without `margin`, candidate runs can read `No breakage` (amber) at best and can never reach `Safe`
+  or `Better`, and that omitting `anchors` applies the 2-fail bar to every task on 15+ trial baselines.
 
 **Review every task with the admin before it counts.** For each one, print its instruction in full and one line on what its tests
 check, then ask the admin to confirm it reads like their developers' work. Apply the checklist in `evals-reference.md`, "Review", and

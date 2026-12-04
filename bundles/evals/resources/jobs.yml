@@ -75,6 +75,30 @@ resources:
         # suites/calibrated.yaml (MAX_DATASET_ARMS = 2, 2 arms total). Empty: no candidates.
         - name: arms
           default: ""
+        - name: measurement_group
+          default: ""
+        - name: measurement_group_roles
+          default: ""
+        - name: suite_role
+          default: ""
+        - name: launch_mode
+          default: ""
+        - name: pre_registered_claim
+          default: ""
+        - name: planned_power
+          default: ""
+        - name: sample_seed
+          default: ""
+        - name: sample_draws
+          default: ""
+        - name: false_approve_rate
+          default: ""
+        - name: false_block_rate
+          default: ""
+        - name: guard_false_alarm_rate
+          default: ""
+        - name: guard_catch_15pt
+          default: ""
       environments:
         # Every environment installs the kit's wheel (artifact kit_evals in databricks.yml) from the evals_code volume: each task runs its
         # script from the installed copy (cap_kit_evals.run), so no task reads /Workspace, where serverless reads can fail for hours on a
@@ -100,6 +124,8 @@ resources:
               # (2026-10-21) were compromised and ran code at every Python start from a .pth file (docs/toolchain.md). harbor_job.py sets
               # LITELLM_LOCAL_MODEL_COST_MAP, so litellm doesn't download its model map from GitHub at import.
               - litellm==1.106.6
+              # E2: scan generated and uploaded task files with detect-secrets --no-verify (matching *quality_env).
+              - detect-secrets==1.5.0
               - ../dist/cap_kit_evals-*.whl
         - environment_key: mlflow
           spec: &mlflow_env
@@ -208,6 +234,30 @@ resources:
               - "{{job.parameters.shipped_components}}"
               - --arms
               - "{{job.parameters.arms}}"
+              - --measurement-group
+              - "{{job.parameters.measurement_group}}"
+              - --measurement-group-roles
+              - "{{job.parameters.measurement_group_roles}}"
+              - --suite-role
+              - "{{job.parameters.suite_role}}"
+              - --launch-mode
+              - "{{job.parameters.launch_mode}}"
+              - --pre-registered-claim
+              - "{{job.parameters.pre_registered_claim}}"
+              - --planned-power
+              - "{{job.parameters.planned_power}}"
+              - --sample-seed
+              - "{{job.parameters.sample_seed}}"
+              - --sample-draws
+              - "{{job.parameters.sample_draws}}"
+              - --false-approve-rate
+              - "{{job.parameters.false_approve_rate}}"
+              - --false-block-rate
+              - "{{job.parameters.false_block_rate}}"
+              - --guard-false-alarm-rate
+              - "{{job.parameters.guard_false_alarm_rate}}"
+              - --guard-catch-15pt
+              - "{{job.parameters.guard_catch_15pt}}"
               - --run-id
               - job-{{job.run_id}}
               - --volume
@@ -407,6 +457,32 @@ resources:
           default: ""
         - name: shipped_components
           default: config
+        - name: arms
+          default: ""
+        - name: measurement_group
+          default: ""
+        - name: measurement_group_roles
+          default: ""
+        - name: suite_role
+          default: ""
+        - name: launch_mode
+          default: ""
+        - name: pre_registered_claim
+          default: ""
+        - name: planned_power
+          default: ""
+        - name: sample_seed
+          default: ""
+        - name: sample_draws
+          default: ""
+        - name: false_approve_rate
+          default: ""
+        - name: false_block_rate
+          default: ""
+        - name: guard_false_alarm_rate
+          default: ""
+        - name: guard_catch_15pt
+          default: ""
       environments:
         - environment_key: base
           spec: *base_env
@@ -473,6 +549,32 @@ resources:
               - "{{job.parameters.mcp_servers}}"
               - --shipped-components
               - "{{job.parameters.shipped_components}}"
+              - --arms
+              - "{{job.parameters.arms}}"
+              - --measurement-group
+              - "{{job.parameters.measurement_group}}"
+              - --measurement-group-roles
+              - "{{job.parameters.measurement_group_roles}}"
+              - --suite-role
+              - "{{job.parameters.suite_role}}"
+              - --launch-mode
+              - "{{job.parameters.launch_mode}}"
+              - --pre-registered-claim
+              - "{{job.parameters.pre_registered_claim}}"
+              - --planned-power
+              - "{{job.parameters.planned_power}}"
+              - --sample-seed
+              - "{{job.parameters.sample_seed}}"
+              - --sample-draws
+              - "{{job.parameters.sample_draws}}"
+              - --false-approve-rate
+              - "{{job.parameters.false_approve_rate}}"
+              - --false-block-rate
+              - "{{job.parameters.false_block_rate}}"
+              - --guard-false-alarm-rate
+              - "{{job.parameters.guard_false_alarm_rate}}"
+              - --guard-catch-15pt
+              - "{{job.parameters.guard_catch_15pt}}"
               - --attempts
               - "{{job.parameters.attempts}}"
               - --n-concurrent
@@ -600,6 +702,32 @@ resources:
         # Set by cap-evals-on-change (its run ID) when an applied change started this run; empty for the nightly canary and manual runs.
         - name: change_ref
           default: ""
+        - name: arms
+          default: ""
+        - name: measurement_group
+          default: ""
+        - name: measurement_group_roles
+          default: ""
+        - name: suite_role
+          default: ""
+        - name: launch_mode
+          default: ""
+        - name: pre_registered_claim
+          default: ""
+        - name: planned_power
+          default: ""
+        - name: sample_seed
+          default: ""
+        - name: sample_draws
+          default: ""
+        - name: false_approve_rate
+          default: ""
+        - name: false_block_rate
+          default: ""
+        - name: guard_false_alarm_rate
+          default: ""
+        - name: guard_catch_15pt
+          default: ""
       environments:
         - environment_key: harbor
           spec: *harbor_env
@@ -637,6 +765,32 @@ resources:
               # terminus-2's own, isn't), so harbor_trial_usage can join each trial's usage rows.
               - --agent-kwarg
               - 'session_id_headers=["X-Claude-Code-Session-Id"]'
+              - --arms
+              - "{{job.parameters.arms}}"
+              - --measurement-group
+              - "{{job.parameters.measurement_group}}"
+              - --measurement-group-roles
+              - "{{job.parameters.measurement_group_roles}}"
+              - --suite-role
+              - "{{job.parameters.suite_role}}"
+              - --launch-mode
+              - "{{job.parameters.launch_mode}}"
+              - --pre-registered-claim
+              - "{{job.parameters.pre_registered_claim}}"
+              - --planned-power
+              - "{{job.parameters.planned_power}}"
+              - --sample-seed
+              - "{{job.parameters.sample_seed}}"
+              - --sample-draws
+              - "{{job.parameters.sample_draws}}"
+              - --false-approve-rate
+              - "{{job.parameters.false_approve_rate}}"
+              - --false-block-rate
+              - "{{job.parameters.false_block_rate}}"
+              - --guard-false-alarm-rate
+              - "{{job.parameters.guard_false_alarm_rate}}"
+              - --guard-catch-15pt
+              - "{{job.parameters.guard_catch_15pt}}"
               - --attempts
               - "{{job.parameters.attempts}}"
               - --n-concurrent
@@ -760,6 +914,8 @@ resources:
               - /Volumes/${var.catalog}/cap_evals/harbor_runs
               - --table
               - ${var.catalog}.cap_evals.harbor_trials
+              - --code-dir
+              - "@kit/evals/harbor"
 
     cap_session_review:
       name: cap-session-review
@@ -782,6 +938,18 @@ resources:
           default: "72"
         - name: sample
           default: ${var.session_review_sample}
+        - name: mode
+          default: "online"
+        - name: value_sample_size
+          default: "0"
+        - name: target_n
+          default: "0"
+        - name: suite_name
+          default: ""
+        - name: pre_registration_digest
+          default: ""
+        - name: value_seed
+          default: ""
       environments:
         - environment_key: review
           spec: *review_env
@@ -812,8 +980,26 @@ resources:
               - "{{job.parameters.hours}}"
               - --sample
               - "{{job.parameters.sample}}"
+              - --mode
+              - "{{job.parameters.mode}}"
+              - --value-sample-size
+              - "{{job.parameters.value_sample_size}}"
+              - --target-n
+              - "{{job.parameters.target_n}}"
+              - --export-volume
+              - /Volumes/${var.catalog}/cap_evals/benchmark_sessions
+              - --suite-name
+              - "{{job.parameters.suite_name}}"
+              - --pre-registration-digest
+              - "{{job.parameters.pre_registration_digest}}"
+              - --draws-table
+              - ${var.catalog}.cap_evals.value_sample_draws
+              - --job-run-id
+              - "{{job.run_id}}"
+              - --task-run-id
+              - "{{task.run_id}}"
               - --seed
-              - job-{{job.run_id}}
+              - "{{job.parameters.value_seed}}"
 
     cap_benchmark_retention:
       name: cap-benchmark-retention

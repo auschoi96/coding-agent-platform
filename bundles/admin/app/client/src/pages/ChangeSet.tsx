@@ -3,6 +3,7 @@ import { Link, useParams } from 'react-router';
 import { Badge, Button } from '@databricks/appkit-ui/react';
 import { ArrowLeft, ChevronDown, Sparkles } from 'lucide-react';
 import { CAP_OPEN_ASSISTANT_EVENT } from '@/components/GettingStartedCard';
+import { MeasurementGroupCard } from '@/components/MeasurementGroupCard';
 import {
   ExternalLink,
   Failed,
@@ -17,10 +18,18 @@ import { useAssistantAvailability } from '@/lib/assistant-availability';
 import { useJson } from '@/lib/kit';
 import { ago, utc } from '@/lib/format';
 import type { ChangeDetail, ChangeFileOp, ChangeSetFilesResponse, RunResult, StageCard } from '@/lib/types';
-import { STATUS, isTransientHttpStatus, runIssues, short, shouldKeepRunVisible } from '@/lib/changes';
+import {
+  STATUS,
+  extractEvalRunIdFromNote,
+  isTransientHttpStatus,
+  runIssues,
+  short,
+  shouldKeepRunVisible,
+} from '@/lib/changes';
 import { changeSetNextStep, changeSetSteps } from '@/lib/steps';
 import { cn } from '@/lib/utils';
 import { summarizePlanCard } from '../../../shared/plain-card';
+import type { MeasurementGroupSummary } from '../../../shared/measurement-group';
 import { detectInvisibleUnicode, formatInvisibleCodePoint, isInvisibleDisplayChar } from '../../../shared/change-types';
 import { PAGE_PLAIN_COPY } from '../../../shared/tour-content';
 export { detectInvisibleUnicode };
@@ -66,7 +75,13 @@ function extractErrorFields(body: unknown, fallback: string): { error: string; n
 }
 
 // The eval run an approval linked, as the server read it (the latest gate row of that run_id).
-type LinkedVerdict = { run_id: string; verdict: string | null; variant: string | null; gated_at: string | null };
+type LinkedVerdict = {
+  run_id: string;
+  verdict: string | null;
+  variant: string | null;
+  gated_at: string | null;
+  measurementGroup?: MeasurementGroupSummary | null;
+};
 type ActionOut = { run?: number; verdict?: LinkedVerdict | null };
 
 // A POST to one of the change set's actions: its action in a header, so a cross-site form can't send it.
@@ -271,8 +286,22 @@ export function ChangeSetPage() {
   const [run, setRun] = useState<number | null>(null);
   const [runEndedWithIssue, setRunEndedWithIssue] = useState(false);
   const [verdictId, setVerdictId] = useState('');
+  const [verdictTouched, setVerdictTouched] = useState(false);
   const [linked, setLinked] = useState<LinkedVerdict | null>(null);
   const reload = useCallback(() => setN((x) => x + 1), []);
+
+  const suggestedVerdictId = useMemo(() => extractEvalRunIdFromNote(data?.change?.note), [data?.change?.note]);
+
+  useEffect(() => {
+    setVerdictId('');
+    setVerdictTouched(false);
+  }, [id]);
+
+  useEffect(() => {
+    if (!verdictTouched && suggestedVerdictId && !verdictId) {
+      setVerdictId(suggestedVerdictId);
+    }
+  }, [verdictTouched, suggestedVerdictId, verdictId]);
 
   const planSummary = useMemo(
     () =>
@@ -865,16 +894,28 @@ export function ChangeSetPage() {
                   {linked.gated_at ? `, gated ${linked.gated_at}` : ''}.
                 </div>
               )}
+              {(linked?.measurementGroup ?? data.linkedMeasurementGroup) && (
+                <MeasurementGroupCard summary={(linked?.measurementGroup ?? data.linkedMeasurementGroup)!} compact />
+              )}
               <label className="block space-y-1">
                 <span className="text-xs font-medium">Eval run this approval relied on (optional)</span>
                 <input
                   type="text"
                   className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm font-mono"
                   value={verdictId}
-                  onChange={(e) => setVerdictId(e.target.value)}
+                  onChange={(e) => {
+                    setVerdictTouched(true);
+                    setVerdictId(e.target.value);
+                  }}
                   placeholder="job-123456"
                   disabled={busy}
                 />
+                {suggestedVerdictId && verdictId.trim() === suggestedVerdictId && (
+                  <span className="block text-[11px] text-primary">
+                    Pre-filled from this change set&apos;s note (<code>{suggestedVerdictId}</code>). Clear it to approve
+                    without linking an eval run.
+                  </span>
+                )}
                 <span className="block text-[11px] text-muted-foreground">
                   The gate run&apos;s run_id, as the Evals page shows it. It&apos;s checked to exist and saved with your
                   approval; leave it empty to approve without one.

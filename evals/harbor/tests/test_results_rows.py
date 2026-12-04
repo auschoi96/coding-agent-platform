@@ -206,3 +206,36 @@ def test_an_empty_kit_commit_stops_the_job_before_anything_runs(monkeypatch, cap
     with pytest.raises(SystemExit) as stop:
         harbor_job.main()
     assert stop.value.code == 2 and "isn't a full 40-character commit SHA" in capsys.readouterr().err
+
+
+def test_e3_check_outcomes_ingested_missing_is_none_and_tf_schema_matches(tmp_path):
+    """E3: trial_rows reads verifier/test-results.json outcomes into check_outcomes (missing/malformed -> None, never 0),
+    and every emitted key exists in infra/terraform/workspace/eval_results.tf harbor_trials with check_outcomes last."""
+    import re
+    from pathlib import Path
+
+    run, job = tmp_path / "job-e3", tmp_path / "job-e3" / "2026-12-03__00-00-00"
+    write(job / "with_checks__1", result("with_checks__1", "task-a", "c-a", reward=0.5))
+    (job / "with_checks__1" / "verifier").mkdir(parents=True)
+    (job / "with_checks__1" / "verifier" / "test-results.json").write_text(
+        json.dumps({"outcomes": {"test_ok": "passed", "test_bad": "failed"}, "foreign": []}),
+        encoding="utf-8",
+    )
+    write(job / "no_file__1", result("no_file__1", "task-b", "c-b", reward=1.0))
+    write(job / "bad_json__1", result("bad_json__1", "task-c", "c-c", reward=0.0))
+    (job / "bad_json__1" / "verifier").mkdir(parents=True)
+    (job / "bad_json__1" / "verifier" / "test-results.json").write_text("{not json", encoding="utf-8")
+
+    rows = trial_rows(run, "job-e3", "suites/x.yaml", "abc123", "pd")
+    by = {r["trial_name"]: r for r in rows}
+    assert by["with_checks__1"]["check_outcomes"] == {"test_ok": "passed", "test_bad": "failed"}
+    assert by["no_file__1"]["check_outcomes"] is None
+    assert by["bad_json__1"]["check_outcomes"] is None
+
+    # Schema parity against infra/terraform/workspace/eval_results.tf harbor_trials.
+    tf_text = (Path(__file__).resolve().parents[3] / "infra" / "terraform" / "workspace" / "eval_results.tf").read_text(encoding="utf-8")
+    block_match = re.search(r'resource "databricks_sql_table" "harbor_trials" \{(.*?)\n\}', tf_text, re.S)
+    assert block_match is not None
+    col_names = re.findall(r'column\s*\{\s*name\s*=\s*"([^"]+)"', block_match.group(1))
+    assert col_names[-1] == "check_outcomes"
+    assert set(rows[0].keys()) <= set(col_names), f"unknown keys: {set(rows[0].keys()) - set(col_names)}"

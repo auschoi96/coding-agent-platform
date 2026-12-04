@@ -4334,6 +4334,28 @@ def test_edit_prices_and_eval_suite_kind_required_gate_weakening_and_bounds() ->
     ]
     assert draft_change.detect_gate_weakening_warnings({"margin": 0.1}, {"margin": 0.05}) == []
 
+    # E1: edit_eval_suite defaults anchors: [] and validates margin_rationale.
+    parsed_profile = draft_change._parse_edit_eval_suite_payload(
+        json.dumps({"suite_name": "s1", "profile": {"margin": 0.08, "margin_rationale": "Pre-registered 8pp limit"}})
+    )
+    assert parsed_profile["profile"]["anchors"] == []
+    assert parsed_profile["profile"]["margin"] == 0.08
+    assert parsed_profile["profile"]["margin_rationale"] == "Pre-registered 8pp limit"
+
+    parsed_anchored = draft_change._parse_edit_eval_suite_payload(
+        json.dumps({"suite_name": "s1", "profile": {"anchors": ["t1"], "margin": 0.1}})
+    )
+    assert parsed_anchored["profile"]["anchors"] == ["t1"]
+
+    with pytest.raises(ValueError, match=r"margin_rationale"):
+        draft_change._parse_edit_eval_suite_payload(
+            json.dumps({"suite_name": "s1", "profile": {"margin": 0.1, "margin_rationale": "   "}})
+        )
+    with pytest.raises(ValueError, match=r"margin_rationale"):
+        draft_change._parse_edit_eval_suite_payload(
+            json.dumps({"suite_name": "s1", "profile": {"margin": 0.1, "margin_rationale": "x" * 301}})
+        )
+
 
 
 # ==============================================================================
@@ -7413,3 +7435,122 @@ def test_job_run_drafts_adopt(tmp_path: Path, run_like_job: Any) -> None:
     payload = _job_payload(proc)
     assert proc.returncode == 0, proc.stderr[-1500:]
     assert "add evals/harbor/tasks/custom/sample-task/task.toml" in payload["files"]
+
+
+# ==============================================================================
+# Q-1: Installed model_services_<env>.yml overlay in offer_system_ai_model & draft_skill_version
+# ==============================================================================
+
+_PROD_OPUS_OVERLAY_BYTES = (
+    "targets:\n"
+    "  kit:\n"
+    "    resources:\n"
+    "      model_services:\n"
+    "        coding_opus:\n"
+    "          parent: schemas/${resources.schemas.cap_gateway.id}\n"
+    "          model_service_id: coding_opus\n"
+    "          config:\n"
+    "            routing:\n"
+    "              destinations:\n"
+    "                - name: claude-opus-5-5\n"
+    "                  destination_type: DESTINATION_TYPE_PAY_PER_TOKEN_FOUNDATION_MODEL\n"
+    "                  pay_per_token_config:\n"
+    "                    model: models/system.ai.databricks-claude-opus-5-5\n"
+    "            rate_limits:\n"
+    "              - key: RATE_LIMIT_KEY_USER_DEFAULT\n"
+    "                renewal_period: RATE_LIMIT_RENEWAL_PERIOD_MINUTE\n"
+    "                requests: ${var.user_requests_per_minute}\n"
+    "              - key: RATE_LIMIT_KEY_SERVICE_PRINCIPAL\n"
+    "                principal: ${var.probe_application_id}\n"
+    "                renewal_period: RATE_LIMIT_RENEWAL_PERIOD_MINUTE\n"
+    "                requests: ${var.probe_requests_per_minute}\n"
+).encode("utf-8")
+
+
+def _setup_prod_with_opus_overlay(tmp_path: Path) -> dict[str, Any]:
+    return _setup_skills_env(
+        tmp_path,
+        env="prod",
+        extra_installed_files={
+            "bundles/core/resources/model_services_prod.yml": _PROD_OPUS_OVERLAY_BYTES,
+        },
+    )
+
+
+def test_offer_system_ai_model_accepts_installed_model_services_overlay(tmp_path: Path) -> None:
+    dirs = _setup_prod_with_opus_overlay(tmp_path)
+    res = draft_change.draft_change(
+        action="offer_system_ai_model",
+        env="prod",
+        change_id="offer-sysai-with-overlay",
+        base_release=dirs["base_release"],
+        installed_digest=dirs["installed_digest"],
+        edits_json=json.dumps({
+            "agent": "CODING_AGENT_CLAUDE_CODE",
+            "model": "system.ai.databricks-claude-sonnet-4-5",
+            "acknowledged_risks": True,
+        }),
+        by="admin@example.com",
+        note="Offer system.ai model while coding_opus lives in model_services_prod.yml",
+        releases_volume=dirs["releases_volume"],
+        inputs_volume=dirs["inputs_volume"],
+        changes_volume=dirs["changes_volume"],
+    )
+    assert res["ok"] is True
+    assert res["files"] == ["modify config/prod/coding-agent-config.json"]
+
+
+def test_draft_skill_version_stage_register_accepts_installed_model_services_overlay(tmp_path: Path) -> None:
+    dirs = _setup_prod_with_opus_overlay(tmp_path)
+    _, manifest = _stage_skill_files(
+        dirs["sessions_volume"],
+        {"SKILL.md": _make_skill_md_bytes("code-review", "Review code changes", "# Code review")},
+    )
+    res = draft_change.draft_change(
+        action="draft_skill_version",
+        env="prod",
+        change_id="skill-stage-register-with-overlay",
+        base_release=dirs["base_release"],
+        installed_digest=dirs["installed_digest"],
+        edits_json=json.dumps({
+            "mode": "stage_version",
+            "staging_user_hash": SAMPLE_USER_HASH,
+            "staging_id": SAMPLE_STAGING_ID,
+            "skill_name": "code-review",
+            "version": 1,
+            "files_manifest": manifest,
+            "register_in_config": True,
+            "skills_schema": "cap_skills_beta",
+        }),
+        by="admin@example.com",
+        note="Stage and register skill while coding_opus lives in model_services_prod.yml",
+        releases_volume=dirs["releases_volume"],
+        inputs_volume=dirs["inputs_volume"],
+        changes_volume=dirs["changes_volume"],
+        sessions_volume=dirs["sessions_volume"],
+    )
+    assert res["ok"] is True
+    assert "add skills/code-review/v1/code-review/SKILL.md" in res["files"]
+    assert "modify config/prod/coding-agent-config.json" in res["files"]
+
+
+def test_draft_skill_version_set_enabled_skills_accepts_installed_model_services_overlay(tmp_path: Path) -> None:
+    dirs = _setup_prod_with_opus_overlay(tmp_path)
+    res = draft_change.draft_change(
+        action="draft_skill_version",
+        env="prod",
+        change_id="skill-enable-with-overlay",
+        base_release=dirs["base_release"],
+        installed_digest=dirs["installed_digest"],
+        edits_json=json.dumps({
+            "mode": "set_enabled_skills",
+            "names": ["test_cat.cap_skills_beta.release-notes-v1"],
+        }),
+        by="admin@example.com",
+        note="Enable skill while coding_opus lives in model_services_prod.yml",
+        releases_volume=dirs["releases_volume"],
+        inputs_volume=dirs["inputs_volume"],
+        changes_volume=dirs["changes_volume"],
+    )
+    assert res["ok"] is True
+    assert res["files"] == ["modify config/prod/coding-agent-config.json"]

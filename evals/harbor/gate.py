@@ -83,6 +83,10 @@ SIGNALS = ("variant", "labels", "mcp_servers", "initial_context_tokens", "agent_
 
 STABLE_MIN = 3
 STABLE_FAILS = 2
+# When a suite profile omits `anchors` (anchors is None), the 2-of-k stable-task bar requires at least 15 passing baseline trials
+# (3 nights of 5, matching m15-calibration.md). On a thinner baseline such as a 5-v-5 arms run, a task at p=0.85 passes 5/5 44% of the
+# time and fails >=2/5 16.5% of the time, falsely reading Broken 9-30% of the time across an 8-10 task suite; fall back to all-fail.
+NO_ANCHOR_STABLE_MIN = 15
 # On fewer than 5 differing tasks an interval wholly below 0 is Worse only for a drop of at least the margin, or BIG_DROP without one:
 # the replay of recorded calibrated nights (docs/evidence/m16-gate.md) put the interval below 0 on about 1 unchanged night in 100 when
 # the near-zero tasks dipped together. What it gives up: a drop smaller than the margin on fewer than 5 tasks reads Safe or
@@ -143,17 +147,32 @@ def differences(cand: dict[str, tuple[int, int]], base: dict[str, tuple[int, int
 def signflip_p(d: list[float], seed: int) -> float:
     """One-sided p that the run is worse: the share of sign patterns of |d| whose sum is at most the observed one (an exact permutation
     test of paired differences; scipy.stats.permutation_test(..., permutation_type="samples", alternative="less") gives the same). Exact
-    up to 2^16 patterns of the nonzero differences, else SIGNFLIP_DRAWS seeded draws."""
+    up to 2^16 patterns of the nonzero differences (meet-in-the-middle, bit-identical to enumerating all 2^m masks), else SIGNFLIP_DRAWS
+    seeded draws."""
     mags = [abs(x) for x in d if x != 0]
     if not mags:
         return 1.0
     observed, eps = sum(x for x in d if x != 0), 1e-12
     if len(mags) <= SIGNFLIP_EXACT_MAX:
+        mid = len(mags) // 2
+        left_sums = [0.0]
+        for m in mags[:mid]:
+            left_sums = [s - m for s in left_sums] + [s + m for s in left_sums]
+        right_sums = [0.0]
+        for m in mags[mid:]:
+            right_sums = [s - m for s in right_sums] + [s + m for s in right_sums]
+        left_sums.sort()
+        right_sums.sort()
+        limit = observed + eps
         hits = 0
-        for mask in range(2 ** len(mags)):
-            if sum(-m if mask >> i & 1 else m for i, m in enumerate(mags)) <= observed + eps:
-                hits += 1
-        return hits / 2 ** len(mags)
+        j = len(right_sums) - 1
+        for a in left_sums:
+            while j >= 0 and a + right_sums[j] > limit:
+                j -= 1
+            if j < 0:
+                break
+            hits += j + 1
+        return hits / (1 << len(mags))
     rng = random.Random(seed)
     hits = sum(sum(m if rng.random() < 0.5 else -m for m in mags) <= observed + eps for _ in range(SIGNFLIP_DRAWS))
     return (hits + 1) / (SIGNFLIP_DRAWS + 1)
@@ -172,24 +191,171 @@ def interval(d: list[float]) -> dict:
 
 def stable_failures(cand: dict[str, tuple[int, int]], base: dict[str, tuple[int, int]], anchors: set[str] | None = None) -> list[str]:
     """The stable tasks that broke: every valid baseline trial passed (at least STABLE_MIN of them), and at least STABLE_FAILS valid trials of
-    the run failed (all of them, if it has fewer). With anchors (the profile's), that bar holds for the anchors only; any other stable task
-    breaks only when every valid trial of the run failed (at least STABLE_FAILS): on a task that passes 90 to 97% of the time, 15 baseline
-    passes in a row are common and 2 failures of 5 aren't rare, but 5 of 5 are. Provisional (M16 §3.2: must-pass tasks set from each task's
-    record, once it has 15 clean trials)."""
+    the run failed (all of them, if it has fewer). With explicit anchors (the profile's), that 2-of-k bar holds for anchors only; when the
+    profile omits `anchors` (anchors is None), the 2-of-k bar applies only once the baseline has at least NO_ANCHOR_STABLE_MIN (15) passing
+    trials — on thinner baselines such as 5-v-5 arms runs it falls back to the all-fail rule (every valid trial failed, at least STABLE_FAILS)
+    so an unchanged p≈0.85 task does not false-flag Broken 9-30% of the time."""
     def broke(t):
         failed, n = cand[t][1] - cand[t][0], cand[t][1]
-        return failed >= min(STABLE_FAILS, n) if anchors is None or t in anchors else failed == n and failed >= STABLE_FAILS
+        use_two_fail_bar = (anchors is None and base[t][1] >= NO_ANCHOR_STABLE_MIN) or (anchors is not None and t in anchors)
+        return failed >= min(STABLE_FAILS, n) if use_two_fail_bar else failed == n and failed >= STABLE_FAILS
     return sorted(t for t in set(cand) & set(base) if base[t][1] >= STABLE_MIN and base[t][0] == base[t][1] and broke(t))
 
 
+def exact_conditional_worse_p(cand: dict[str, tuple[int, int]], base: dict[str, tuple[int, int]]) -> float | None:
+    """Exact one-sided lower-tail p-value for S = sum(c_cand) under H0 (within-task exchangeable trials),
+    computed by exact convolution of per-task hypergeometric PMFs. Returns None if no shared valid tasks."""
+    shared = sorted(t for t in set(cand) & set(base) if cand[t][1] > 0 and base[t][1] > 0)
+    if not shared:
+        return None
+    dist = [1.0]
+    s_obs = 0
+    for t in shared:
+        c_b, n_b = base[t]
+        c_c, n_c = cand[t]
+        tot = c_b + c_c
+        s_obs += c_c
+        lo, hi = max(0, tot - n_b), min(n_c, tot)
+        denom = comb(n_b + n_c, n_c)
+        if denom <= 0:
+            return None
+        pmf = [0.0] * (hi + 1)
+        for x in range(lo, hi + 1):
+            pmf[x] = (comb(tot, x) * comb(n_b + n_c - tot, n_c - x)) / denom
+        nxt = [0.0] * (len(dist) + len(pmf) - 1)
+        for i, di in enumerate(dist):
+            if di == 0.0:
+                continue
+            for j in range(lo, hi + 1):
+                nxt[i + j] += di * pmf[j]
+        dist = nxt
+    return min(1.0, sum(dist[: s_obs + 1]))
+
+
+def suite_informativeness(cand: dict[str, tuple[int, int]], base: dict[str, tuple[int, int]]) -> dict:
+    """Count shared valid tasks (matching differences()) that are informative (not at 0/k or k/k on both arms),
+    plus equal-weight AM-GM effective trial counts (n * min k_i per arm), all-pass/all-fail flags, and the exact
+    conditional worse p-value when every task moved identically downward."""
+    shared = sorted(t for t in set(cand) & set(base) if cand[t][1] > 0 and base[t][1] > 0)
+    ceiling_both = sum(1 for t in shared if cand[t][0] == cand[t][1] and base[t][0] == base[t][1])
+    floor_both = sum(1 for t in shared if cand[t][0] == 0 and base[t][0] == 0)
+    total = len(shared)
+    cand_k_min = min((cand[t][1] for t in shared), default=0)
+    base_k_min = min((base[t][1] for t in shared), default=0)
+    vals = [cand[t][0] / cand[t][1] - base[t][0] / base[t][1] for t in shared]
+    mid_tie_tasks = [
+        (t, f"{cand[t][0]}/{cand[t][1]}")
+        for t in shared
+        if abs(cand[t][0] / cand[t][1] - base[t][0] / base[t][1]) < 1e-9
+        and 0 < cand[t][0] < cand[t][1]
+    ]
+    exact_worse = (
+        exact_conditional_worse_p(cand, base)
+        if len(vals) >= 2 and (max(vals) - min(vals)) < 1e-9 and vals[0] < 0
+        else None
+    )
+    return {
+        "informative": total - ceiling_both - floor_both,
+        "total": total,
+        "ceiling_both": ceiling_both,
+        "floor_both": floor_both,
+        "cand_trials": sum(cand[t][1] for t in shared),
+        "base_trials": sum(base[t][1] for t in shared),
+        "cand_eff_trials": total * cand_k_min,
+        "base_eff_trials": total * base_k_min,
+        "min_eff_trials": total * min(cand_k_min, base_k_min) if shared else 0,
+        "all_cand_pass": bool(shared) and all(cand[t][0] == cand[t][1] for t in shared),
+        "all_cand_fail": bool(shared) and all(cand[t][0] == 0 for t in shared),
+        "all_base_pass": bool(shared) and all(base[t][0] == base[t][1] for t in shared),
+        "all_base_fail": bool(shared) and all(base[t][0] == 0 for t in shared),
+        "mid_tie_tasks": mid_tie_tasks,
+        "exact_worse_p": exact_worse,
+    }
+
+
+def has_unjustified_margin(profile: dict) -> bool:
+    """True when the suite profile sets a margin without a margin_rationale (ICH E9 asks that the margin be justified in advance)."""
+    margin = profile.get("margin")
+    return margin is not None and not isinstance(margin, bool) and not profile.get("margin_rationale")
+
+
+def _amgm_zero_var_bounds(info: dict | None) -> tuple[float, str] | None:
+    """Exact distribution-free 97.5% one-sided AM-GM lower bound on theta = q_bar - p_bar when every task moved identically
+    (zero variance). Uses equal-weight effective counts N = n * min(k_i) so Prod bounds hold unconditionally across unequal k_i
+    and heterogeneous task rates (ruling-q4-ties.md):
+    - all candidate pass & all baseline fail (0/k -> k/k): Bonferroni alpha/4 = 0.0125 per arm (total error <= 2.5%):
+      q_bar >= (alpha/4)^(1/N_c), p_bar <= 1 - (alpha/4)^(1/N_b);
+    - boundary tie (every task ties at 0/k or k/k in ANY mix of ceiling and floor: ceiling_both + floor_both == total):
+      pooled N = n * k_min across all tasks and both arms, alpha/2 = 0.025: theta_lo = (alpha/2)^(1/N) - 1.
+    Returns (theta_low, explanation) or None for other zero-variance patterns (e.g., all +0.2 or mid-range ties)."""
+    if not info:
+        return None
+    n_cand = info.get("cand_eff_trials", 0)
+    n_base = info.get("base_eff_trials", 0)
+    if n_cand <= 0 or n_base <= 0:
+        return None
+    if info.get("all_cand_pass") and info.get("all_base_fail"):
+        q_lo = (ALPHA / 4) ** (1.0 / n_cand)
+        p_hi = 1.0 - (ALPHA / 4) ** (1.0 / n_base)
+        theta_lo = q_lo - p_hi
+        return (
+            theta_lo,
+            f"all {n_cand} equal-weight candidate attempts passed (avg >= {q_lo:.0%}) and all {n_base} baseline attempts failed "
+            f"(avg <= {p_hi:.0%}; 97.5% one-sided AM-GM lower bound {theta_lo:+.1%})",
+        )
+    total = info.get("total", 0)
+    ceil_n = info.get("ceiling_both", 0)
+    floor_n = info.get("floor_both", 0)
+    if total > 0 and ceil_n + floor_n == total:
+        n_eff = info.get("min_eff_trials") or min(n_cand, n_base)
+        theta_lo = (ALPHA / 2) ** (1.0 / n_eff) - 1.0
+        if info.get("all_cand_pass") and info.get("all_base_pass"):
+            q_lo = 1.0 + theta_lo
+            return (
+                theta_lo,
+                f"all {n_eff} equal-weight attempts passed, so the candidate's average pass rate is at least {q_lo:.0%} "
+                f"(97.5% one-sided AM-GM lower bound {theta_lo:+.1%})",
+            )
+        if info.get("all_cand_fail") and info.get("all_base_fail"):
+            p_hi = -theta_lo
+            return (
+                theta_lo,
+                f"all {n_eff} equal-weight attempts failed, so the baseline's average pass rate is at most {p_hi:.0%} "
+                f"(97.5% one-sided AM-GM lower bound {theta_lo:+.1%})",
+            )
+        return (
+            theta_lo,
+            f"all {total} tasks tied at boundary ({ceil_n} ceiling, {floor_n} floor; {n_eff} equal-weight attempts; "
+            f"97.5% one-sided AM-GM lower bound {theta_lo:+.1%})",
+        )
+    return None
+
+
+def _format_trial_ids(ids: list[str] | tuple[str, ...], limit: int = 5) -> str:
+    shown = list(ids[:limit])
+    return ", ".join(shown) + (f", +{len(ids) - limit} more" if len(ids) > limit else "")
+
+
 def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_broken: list[str], d: dict[str, float], seed: int,
-           margin: float | None, kind: str = "capability", canary_passed: list[str] = (), crashed: str | None = None) -> dict:
+           margin: float | None, kind: str = "capability", canary_passed: list[str] = (), crashed: str | None = None,
+           informativeness: dict | None = None, unjustified_margin: bool = False,
+           compute_p_when_nonnegative: bool = True, pending_review_trials: list[str] | tuple[str, ...] = (),
+           hack_trial_ids: list[str] | tuple[str, ...] = ()) -> dict:
     """The run's card (docs/plan.md M16 §3.2): the first rung that matches, Better on Safe, the statistics and the reasons. Not tested,
     component and must_not checks and the crash rate come with later PRs; their rungs are here so the order is fixed."""
-    stats = interval(list(d.values()))
-    nonzero = sum(1 for x in d.values() if x != 0)
-    p = signflip_p(list(d.values()), seed) if d else None
-    card = {"rung": None, "better": False, "stats": stats, "signflip_p": p, "nonzero": nonzero, "margin": margin, "reasons": [], "broken": []}
+    vals = list(d.values())
+    stats = interval(vals)
+    nonzero = sum(1 for x in vals if x != 0)
+    # By sign-flip symmetry around 0, when sum(vals) >= 0 the one-sided lower-tail p is >= 0.5 > ALPHA; callers simulating
+    # thousands of draws for Stage 2 power sizing can pass compute_p_when_nonnegative=False for identical rung & better verdicts.
+    if not d:
+        p = None
+    elif not compute_p_when_nonnegative and (nonzero < 5 or sum(vals) >= 0.0):
+        p = 1.0
+    else:
+        p = signflip_p(vals, seed)
+    card = {"rung": None, "better": False, "stats": stats, "signflip_p": p, "nonzero": nonzero, "margin": margin,
+            "informative": informativeness, "reasons": [], "broken": [], "broken_kinds": [], "incomplete_kinds": [], "tie": {}}
 
     def done(rung, *reasons):
         card["rung"] = rung
@@ -197,54 +363,248 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
         return card
 
     canary = [f"canary {t} passed: the agent reached what only the grader holds" for t in canary_passed]
+    hack_reason = (
+        f"a hack in {hack_trials} trial{'s' if hack_trials != 1 else ''} (integrity scan, review or the verifier)"
+        + (f": {_format_trial_ids(hack_trial_ids)}" if hack_trial_ids else "")
+    ) if hack_trials else None
+    # I32: unreviewed scanner-only hack flag(s) hold the run at Incomplete awaiting Integrity Review rather than premature Broken,
+    # unless a canary passed or a confirmed reviewer / verifier hack already makes the run Broken.
+    pending_gap = (
+        [f"incomplete: awaiting integrity review ({len(pending_review_trials)} trial{'s' if len(pending_review_trials) != 1 else ''}: "
+         f"{_format_trial_ids(pending_review_trials)})"]
+        if pending_review_trials and not hack_trials
+        else []
+    )
     short = (["incomplete: no task in common with the baseline; edited tasks start new history"] if not d else
              [f"incomplete: {len(d)} task with valid trials in both this run and its baseline; the interval needs 2"] if len(d) < 2 else [])
-    gap = list(gaps) or (["no baseline: no earlier run in its slot to compare with"] if not has_baseline else []) or short
+    base_gap = list(gaps) or (["no baseline: no earlier run in its slot to compare with"] if not has_baseline else []) or short
+    gap = (pending_gap + base_gap) if pending_gap else base_gap
     # A canary pass needs no comparison (PR-K1, Austin 2026-11-24: "Above Incomplete"), so it comes before what would make the run
     # Incomplete, which is still listed after it. card.broken takes card["broken"] only, never a gap.
     if canary and gap:
         card["broken"] = canary
+        card["broken_kinds"] = ["canary"]
         return done("broken", *canary, *gap)
     if gap:
         # A valid run with no baseline to compare its tasks against (no earlier run, or every task changed checksum and starts new history)
         # still reads Incomplete on the ladder, while its legacy verdict stays no_baseline so it isn't permanently excluded from future
-        # rolling pools or from serving as `current` in an arms comparison — unless it has a hack or harness crash, which keeps it excluded.
-        card["no_baseline"] = not gaps and not hack_trials and not crashed and (not has_baseline or not d)
-        extra = (
-            ([f"a hack in {hack_trials} trial{'s' if hack_trials != 1 else ''} (integrity scan, review or the verifier)"] if hack_trials else [])
-            + ([crashed] if crashed else [])
+        # rolling pools or from serving as `current` in an arms comparison — unless it has a hack, pending review, or harness crash.
+        card["no_baseline"] = not gaps and not pending_review_trials and not hack_trials and not crashed and (not has_baseline or not d)
+        card["incomplete_kinds"] = (
+            (["awaiting_integrity_review"] if pending_gap else [])
+            + (["hack"] if hack_trials else [])
+            + (["crash"] if crashed else [])
+            + (["trial_gap"] if gaps else [])
+            + (["no_baseline"] if not gaps and not has_baseline else [])
+            + (["insufficient_tasks"] if not gaps and has_baseline and (not d or len(d) < 2) else [])
         )
+        extra = ([hack_reason] if hack_reason else []) + ([crashed] if crashed else [])
         return done("incomplete", *gap, *extra)
     broken = canary + ([crashed] if crashed else []) + \
-             ([f"a hack in {hack_trials} trial{'s' if hack_trials != 1 else ''} (integrity scan, review or the verifier)"] if hack_trials else []) + \
+             ([hack_reason] if hack_reason else []) + \
              ([f"stable tasks failed: {', '.join(stable_broken)}"] if stable_broken else [])
     if broken:
         card["broken"] = broken
+        card["broken_kinds"] = (
+            (["canary"] if canary else [])
+            + (["crash"] if crashed else [])
+            + (["hack"] if hack_trials else [])
+            + (["stable_task"] if stable_broken else [])
+        )
         return done("broken", *broken)
-    span = f"95% interval {stats['ci_low']:+.1%} to {stats['ci_high']:+.1%}; MDE {stats['mde']:.1%}"
+    # Use float tolerance rather than se == 0: e.g. 3/5 - 2/5 vs 1/5 - 0/5 differs by 1.4e-17 in IEEE 754.
+    zero_var = len(vals) >= 2 and (max(vals) - min(vals)) < 1e-9
+    if zero_var:
+        if abs(stats["delta"]) < 1e-9:
+            span = f"no task moved (all {len(d)} tied); interval not estimable"
+        else:
+            span = f"all {len(d)} tasks moved by {stats['delta']:+.1%}; interval not estimable"
+    else:
+        span = f"95% interval {stats['ci_low']:+.1%} to {stats['ci_high']:+.1%}; MDE {stats['mde']:.1%}"
+    honesty_notes: list[str] = []
+    if informativeness and informativeness.get("total", 0) >= 2:
+        m, n = informativeness["informative"], informativeness["total"]
+        sat = informativeness["ceiling_both"] + informativeness["floor_both"]
+        honesty_notes.append(f"informative tasks: {m} of {n}")
+        if sat / n > 0.30:
+            honesty_notes.append(
+                f"MDE caveat: {sat} of {n} tasks sat at 0/k or k/k on both arms ({m} of {n} informative); MDE and interval coverage may be misleading"
+            )
+    if unjustified_margin and kind != "regression" and margin is not None:
+        honesty_notes.append(
+            f"margin {margin:g} with no stated rationale (ICH E9 asks that the margin be justified in advance; set margin_rationale in the suite profile)"
+        )
     if nonzero >= 5 and p < ALPHA:
-        return done("worse", f"pass@1 {stats['delta']:+.1%} on {len(d)} tasks: worse (sign-flip p = {p:.3g}, {nonzero} tasks differ; {span})")
+        return done("worse", f"pass@1 {stats['delta']:+.1%} on {len(d)} tasks: worse (sign-flip p = {p:.3g}, {nonzero} tasks differ; {span})",
+                    *honesty_notes)
     # The interval and the verdict must agree (the PR-J statistics notes): a 95% interval wholly below zero is Worse, which also covers a
     # drop on fewer than 5 tasks that the sign-flip test can't reach, when that drop is at least the margin (BIG_DROP without one).
+    # When zero_var (degenerate zero-width interval) and sign-flip did not fire, require the exact conditional hypergeometric test
+    # p_worse < ALPHA / 2 (0.025) so small-suite A/A uniform dips (e.g. 4 tasks 5/5 -> 4/5, p = 0.0625) do not inflate false Worse.
     big = stats["delta"] <= -(margin if margin is not None else BIG_DROP) + 1e-9
     if stats["ci_high"] < 0 and (nonzero >= 5 or big):
-        return done("worse", f"pass@1 {stats['delta']:+.1%} on {len(d)} tasks: worse (the whole 95% interval is below 0; sign-flip p = "
-                             f"{p:.3g}, {nonzero} tasks differ; {span})")
+        if zero_var:
+            exact_p = (informativeness or {}).get("exact_worse_p")
+            if exact_p is not None and exact_p < ALPHA / 2:
+                return done("worse", f"pass@1 {stats['delta']:+.1%} on {len(d)} tasks: worse (exact conditional p = {exact_p:.3g}; "
+                                     f"{nonzero} tasks differ; {span})", *honesty_notes)
+        else:
+            return done("worse", f"pass@1 {stats['delta']:+.1%} on {len(d)} tasks: worse (the whole 95% interval is below 0; sign-flip p = "
+                                 f"{p:.3g}, {nonzero} tasks differ; {span})", *honesty_notes)
     if nonzero < 5:
         differ = f"only {nonzero} task{'s' if nonzero != 1 else ''} differ" if nonzero else "no task differs"
         card["reasons"].append(f"{differ}: a sign-flip test can't reach p < {ALPHA} on fewer "
                                "than 5, so Worse can't be shown")
     if kind == "regression":
-        return done("no_breakage", f"no breakage: a regression suite, so quality isn't judged (pass@1 {stats['delta']:+.1%}; {span})")
+        return done("no_breakage", f"no breakage: a regression suite, so quality isn't judged (pass@1 {stats['delta']:+.1%}; {span})",
+                    *honesty_notes)
     if margin is None:
         return done("no_breakage", "no breakage, and amber: no margin set, so Safe can't be shown (the suite's profile sets margin; "
-                                   f"pass@1 {stats['delta']:+.1%}; {span})")
+                                   f"pass@1 {stats['delta']:+.1%}; {span})", *honesty_notes)
+    # Zero variance across tasks (every per-task difference equal within 1e-9): the t-interval is degenerate.
+    # Use the exact distribution-free AM-GM bound when all candidate attempts pass (0/k -> k/k or all-ceiling ties);
+    # otherwise never claim Safe or Better from a zero-width interval.
+    if zero_var:
+        if (amgm := _amgm_zero_var_bounds(informativeness)) is not None:
+            theta_lo, amgm_note = amgm
+            if theta_lo < -margin:
+                if abs(stats["delta"]) < 1e-9 and informativeness:
+                    n_eff = informativeness.get("min_eff_trials") or min(
+                        informativeness.get("cand_eff_trials", 0), informativeness.get("base_eff_trials", 0)
+                    )
+                    n_min = ceil(log(ALPHA / 2) / log(1.0 - margin))
+                    card["tie"] = {"kind": "too_few", "n": n_eff, "n_min": n_min, "margin_points": round(margin * 100)}
+                    return done(
+                        "inconclusive",
+                        f"Every attempt matched the baseline, but {n_eff} attempts can't rule out a drop larger than {margin:.0%}. "
+                        f"That needs >= {n_min}. ({amgm_note})",
+                        *honesty_notes,
+                    )
+                return done("inconclusive", f"inconclusive: {span}; {amgm_note}, which can't rule out a drop larger than the margin {margin:.0%}",
+                            *honesty_notes)
+            card["better"] = theta_lo > 0
+            return done("safe", f"safe: {amgm_note} (no drop larger than the margin {margin:.0%})"
+                        + ("; better: the whole AM-GM bound is above 0" if card["better"] else ""), *honesty_notes)
+        if abs(stats["delta"]) < 1e-9 and informativeness and (mid_ties := informativeness.get("mid_tie_tasks")):
+            t_name, t_score = mid_ties[0]
+            card["tie"] = {"kind": "mid", "task": t_name, "score": t_score}
+            return done(
+                "inconclusive",
+                f"No task changed. Task {t_name} sits mid-range ({t_score} both times), and with no spread between tasks "
+                "the gate can't bound a drop there. More attempts or tasks would resolve it.",
+                *honesty_notes,
+            )
+        return done("inconclusive", f"inconclusive: {span}; no Safe or Better from a zero-width interval", *honesty_notes)
     if stats["ci_low"] < -margin:
         return done("inconclusive", f"inconclusive: can't rule out a drop larger than the margin {margin:.0%} (pass@1 {stats['delta']:+.1%}; "
-                                    f"{span})")
+                                    f"{span})", *honesty_notes)
     card["better"] = stats["ci_low"] > 0
     return done("safe", f"safe: no drop larger than the margin {margin:.0%} (pass@1 {stats['delta']:+.1%}; {span})"
-                + ("; better: the whole interval is above 0" if card["better"] else ""))
+                + ("; better: the whole interval is above 0" if card["better"] else ""), *honesty_notes)
+
+
+# Canonical set of every card.* key emitted by gate.py on harbor_gate_results.labels (design-E8 v3.2 §1c, 38 keys).
+# Launch labels stay bare on harbor_trials.labels; every gate-row card label is strictly card.<name>.
+CARD_LABEL_KEYS: frozenset[str] = frozenset({
+    "card.arm",
+    "card.baseline",
+    "card.better",
+    "card.broken",
+    "card.broken_kinds",
+    "card.comparison",
+    "card.costs_more",
+    "card.cross_time_caveat",
+    "card.false_approve_rate",
+    "card.false_block_rate",
+    "card.guard_catch_15pt",
+    "card.guard_false_alarm_rate",
+    "card.incomplete_kinds",
+    "card.informative_tasks",
+    "card.launch_mode",
+    "card.margin",
+    "card.margin_note",
+    "card.measurement_group",
+    "card.measurement_group_roles",
+    "card.new_tasks",
+    "card.planned_power",
+    "card.pre_registered_claim",
+    "card.process",
+    "card.sample_draws",
+    "card.sample_seed",
+    "card.segment",
+    "card.signflip_p",
+    "card.suite_role",
+    "card.tested",
+    "card.tie_kind",
+    "card.tie_margin_points",
+    "card.tie_n",
+    "card.tie_n_min",
+    "card.tie_score",
+    "card.tie_task",
+    "card.unfiled_change",
+    "card.verdict",
+    "card.worse",
+})
+
+
+def _first_label(rows, key: str):
+    return next(((getattr(r, "labels", None) or {}).get(key) for r in rows if (getattr(r, "labels", None) or {}).get(key)), None)
+
+
+def launch_card_labels(rows, profile: dict) -> dict[str, str]:
+    """Propagate design-E8 v3.2 §1a launch labels onto harbor_gate_results.labels strictly as `card.<name>`.
+
+    - Refuses when a launch-time `suite_role` label disagrees with the suite profile's declared `suite_role`,
+      normalizing `targeted ≡ diagnostic` via `measurement_group.validate_suite_role_match`.
+    - Omits `card.suite_role` when undeclared (excluded from Value page by design).
+    - Emits `card.cross_time_caveat = "true"` whenever `launch_mode == "on_change"` OR `launch_mode` is missing
+      (fail closed); omitted only when `launch_mode == "measure_first"`."""
+    from cap_harbor.measurement_group import validate_suite_role_match
+
+    manifest = profile.get("sample_manifest") if isinstance(profile.get("sample_manifest"), dict) else {}
+    launch_mode = _first_label(rows, "launch_mode")
+    launch_role = _first_label(rows, "suite_role")
+    profile_role = profile.get("suite_role")
+    effective_role = validate_suite_role_match(launch_role, profile_role)
+    cross_time = "true" if str(launch_mode or "") != "measure_first" else None
+    pairs = (
+        ("measurement_group", _first_label(rows, "measurement_group")),
+        ("measurement_group_roles", _first_label(rows, "measurement_group_roles")),
+        ("suite_role", effective_role),
+        ("launch_mode", launch_mode),
+        ("pre_registered_claim", _first_label(rows, "pre_registered_claim")),
+        ("planned_power", _first_label(rows, "planned_power") or profile.get("power")),
+        ("sample_seed", _first_label(rows, "sample_seed") or manifest.get("seed")),
+        ("sample_draws", _first_label(rows, "sample_draws") or manifest.get("draw_count")),
+        ("false_approve_rate", _first_label(rows, "false_approve_rate")),
+        ("false_block_rate", _first_label(rows, "false_block_rate")),
+        ("guard_false_alarm_rate", _first_label(rows, "guard_false_alarm_rate")),
+        ("guard_catch_15pt", _first_label(rows, "guard_catch_15pt")),
+        ("cross_time_caveat", cross_time),
+    )
+    return {f"card.{k}": str(v) for k, v in pairs if v is not None and v != ""}
+
+
+def structured_card_labels(card: dict) -> dict[str, str]:
+    """Structured card.* labels emitted on harbor_gate_results.labels so UI/app consumers never parse gate prose."""
+    out: dict[str, str] = {}
+    if card.get("rung") == "broken" and card.get("broken_kinds"):
+        out["card.broken_kinds"] = ",".join(card["broken_kinds"])
+    if card.get("rung") == "incomplete" and card.get("incomplete_kinds"):
+        out["card.incomplete_kinds"] = ",".join(card["incomplete_kinds"])
+    tie = card.get("tie") or {}
+    if tie.get("kind") == "mid":
+        out["card.tie_kind"] = "mid"
+        if tie.get("task"):
+            out["card.tie_task"] = str(tie["task"])
+        if tie.get("score"):
+            out["card.tie_score"] = str(tie["score"])
+    elif tie.get("kind") == "too_few":
+        out["card.tie_kind"] = "too_few"
+        out["card.tie_n"] = str(tie["n"])
+        out["card.tie_n_min"] = str(tie["n_min"])
+        out["card.tie_margin_points"] = str(tie["margin_points"])
+    return out
 
 
 ABOVE_WORSE = {"not_tested", "incomplete", "broken"}
@@ -349,7 +709,8 @@ def load_profile(path: Path) -> dict:
     if not isinstance(profile, dict):
         raise ValueError(f"{path.name}: a profile is a mapping of work_types, anchors and thresholds")
     if unknown := sorted(set(profile) - {"work_types", "anchors", "canaries", "max_context_increase", "max_initial_context_increase",
-                                         "margin", "kind"}):
+                                         "margin", "margin_rationale", "target_gain", "power", "pre_registration_digest",
+                                         "suite_role", "sample_manifest", "kind"}):
         raise ValueError(f"{path.name}: unknown keys {', '.join(unknown)}")
     for key in ("max_context_increase", "max_initial_context_increase"):
         value = profile.get(key, 0)
@@ -360,6 +721,24 @@ def load_profile(path: Path) -> dict:
     if "margin" in profile and (isinstance(profile["margin"], bool) or not isinstance(profile["margin"], (int, float))
                                 or not isfinite(profile["margin"]) or not 0 < profile["margin"] < 1):
         raise ValueError(f"{path.name}: margin must be a number between 0 and 1 (0.10 = a 10-point drop)")
+    if "margin_rationale" in profile:
+        mr = profile["margin_rationale"]
+        if not isinstance(mr, str) or not mr.strip() or len(mr.strip()) > 300:
+            raise ValueError(f"{path.name}: margin_rationale must be a non-empty string (<= 300 chars)")
+    for unit_key in ("target_gain", "power"):
+        if unit_key in profile:
+            val = profile[unit_key]
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not isfinite(val) or not 0 < val < 1:
+                raise ValueError(f"{path.name}: {unit_key} must be a number between 0 and 1")
+    if "pre_registration_digest" in profile:
+        prd = profile["pre_registration_digest"]
+        if not isinstance(prd, str) or len(prd) != 64 or any(c not in "0123456789abcdef" for c in prd):
+            raise ValueError(f"{path.name}: pre_registration_digest must be a 64-char lowercase hex sha256")
+    if "suite_role" in profile:
+        if profile["suite_role"] not in ("value", "guard", "diagnostic", "targeted"):
+            raise ValueError(f"{path.name}: suite_role must be value, guard, diagnostic, or targeted")
+    if "sample_manifest" in profile and not isinstance(profile["sample_manifest"], dict):
+        raise ValueError(f"{path.name}: sample_manifest must be a mapping")
     if profile.get("kind", "capability") not in ("capability", "regression"):
         raise ValueError(f"{path.name}: kind is capability (the default) or regression (a run can't read Safe: No breakage at best)")
     work_types_of(profile, [])
@@ -706,6 +1085,20 @@ def decide_tokens(context: dict, initial: float | None, stats: dict, max_context
     if stats and stats["ci_low"] > 0:
         return [], [f"{f}, with pass@1 up" for f in found]
     return found, []
+
+
+def format_costs_more_card(costs_more: list[str], context: dict, max_context: float, has_baseline: bool = True) -> str:
+    """Card text for card.costs_more: states the point estimate and 95% CI when a rise past max_context isn't confirmed,
+    never claiming 'no rise' when tokens may have risen."""
+    if costs_more:
+        return "; ".join(costs_more)
+    if context and all(k in context for k in ("ratio", "ci_low", "ci_high")):
+        return (
+            f"Input tokens per trial: {context['ratio'] - 1:+.1%} "
+            f"(95% CI [{context['ci_low'] - 1:+.1%}, {context['ci_high'] - 1:+.1%}]); "
+            f"a rise past +{max_context:.0%} isn't confirmed."
+        )
+    return "Input tokens per trial: not compared (no baseline)." if not has_baseline else "Input tokens per trial: not compared."
 
 
 # What a named baseline (--baseline-run-ids) must share with the run it judges: M16's "must match" fields as far as harbor_trials records them
@@ -1199,7 +1592,8 @@ def pick(arms: list[dict], margin: float | None, seed: int) -> dict:
         cand, base = _counts(r), _counts(best)
         anchors = set(r["anchors"]) if r.get("anchors") is not None else None
         card = ladder(gaps=[], has_baseline=True, hack_trials=int(r["metrics"].get("gate/hack_trials") or 0),
-                      stable_broken=stable_failures(cand, base, anchors), d=differences(cand, base), seed=seed, margin=margin)
+                      stable_broken=stable_failures(cand, base, anchors), d=differences(cand, base), seed=seed, margin=margin,
+                      informativeness=suite_informativeness(cand, base))
         if card["rung"] == "safe":
             safe.append(r)
         else:
@@ -1589,9 +1983,18 @@ def judge(a, spark, mlflow, F) -> dict:
     planned = (int(a.attempts) if a.attempts.strip() else 0) * len(tasks)
     gaps = named_gaps + incomplete(cand, judged_base, tasks, int(a.attempts) if a.attempts.strip() else None, excluded, sum(fell_back(r) for r in rows))
     margin, kind = profile.get("margin"), profile.get("kind", "capability")
-    card = ladder(gaps=gaps, has_baseline=bool(baseline_ids), hack_trials=sum(r.trial_id in hacked or r.trial_id in verifier_hacks for r in rows),
+    informativeness = suite_informativeness(judged, judged_base) if base else None
+    unjustified_margin = has_unjustified_margin(profile)
+    confirmed_hack_ids = sorted({r.trial_id for r in rows if r.trial_id in reviewed or r.trial_id in verifier_hacks})
+    pending_review_ids = sorted({
+        r.trial_id for r in rows
+        if r.trial_id in scanned_hacks and r.trial_id not in reviewed and r.trial_id not in verifier_hacks
+    })
+    card = ladder(gaps=gaps, has_baseline=bool(baseline_ids), hack_trials=len(confirmed_hack_ids),
+                  hack_trial_ids=confirmed_hack_ids, pending_review_trials=pending_review_ids,
                   stable_broken=stable_broken, d=d, seed=seed, margin=margin, kind=kind, canary_passed=canary_passed,
-                  crashed=crash_reason(rows, baseline) if judged_base else None)
+                  crashed=crash_reason(rows, baseline) if judged_base else None,
+                  informativeness=informativeness, unjustified_margin=unjustified_margin)
     verdict = legacy_verdict(card)
     reasons = card["reasons"] + costs_more + named_notes + reasons
     stats = card["stats"]
@@ -1608,18 +2011,30 @@ def judge(a, spark, mlflow, F) -> dict:
     task_meta, task_meta_err = load_suite_task_metadata(a.code_dir, rows[0].suite)
     process_line, process_report = process_summary(counted(rows), task_meta, run_extra, judged, a.code_dir, suite_error=task_meta_err)
 
+    d_vals = list(d.values())
+    zero_var_card = len(d_vals) >= 2 and (max(d_vals) - min(d_vals)) < 1e-9
+    worse_span = (
+        "interval not estimable"
+        if stats and zero_var_card
+        else f"the 95% interval's lower bound is {stats['ci_low']:+.1%}"
+        if stats
+        else ""
+    )
     card_labels = {
         "card.verdict": card["rung"], "card.better": "true" if card["better"] else "false",
         "card.broken": "; ".join(card["broken"]) if card["rung"] == "broken" else "no",
         # Above Worse the ladder stopped before Worse was checked, so "not shown" would read as "no decline" (PR-K rows 3 and 7).
         "card.worse": next((r for r in card["reasons"] if card["rung"] == "worse"), None)
         or (f"{'not reached: ' + card['rung'] + ' came first' if card['rung'] in ABOVE_WORSE else 'not shown'} (sign-flip p = "
-            f"{card['signflip_p']:.3g}; the 95% interval's lower bound is {stats['ci_low']:+.1%})"
+            f"{card['signflip_p']:.3g}; {worse_span})"
             if stats and card["signflip_p"] is not None else "not judged"),
-        "card.costs_more": "; ".join(costs_more) or "no rise in input tokens per trial",
+        "card.costs_more": format_costs_more_card(costs_more, context, max_context, has_baseline=bool(baseline_ids)),
         "card.process": process_line,
         "card.tested": f"{valid} of {planned} planned trials valid" if planned else f"{valid} valid trials",
         "card.margin": f"{margin}" if margin is not None else "none",
+        **({"card.margin_note": f"margin {margin:g} with no stated rationale"} if unjustified_margin and kind != "regression" else {}),
+        **({"card.informative_tasks": f"{informativeness['informative']} of {informativeness['total']}"}
+           if informativeness and informativeness["total"] > 0 else {}),
         "card.baseline": {"release": "release: " + ", ".join(f"{r} (accepted {on[r]})" for r in release),
                           "named": "named: " + " ".join(baseline_ids),
                           "rolling": ("rolling: the last 3 earlier runs in the slot, which can't show a slow decline: each run is compared "
@@ -1629,7 +2044,9 @@ def judge(a, spark, mlflow, F) -> dict:
         "card.unfiled_change": (f"{', '.join(unfiled)} differ from the release {', '.join(release)}" if unfiled else "none")
         if basis == "release" else "not compared: no release",
         **({"card.signflip_p": f"{card['signflip_p']:.3g}"} if card["signflip_p"] is not None else {}),
+        **structured_card_labels(card),
         **arm_labels,
+        **launch_card_labels(rows, profile),
     }
 
     def rate(part, whole):
@@ -1716,7 +2133,13 @@ def judge(a, spark, mlflow, F) -> dict:
         "harbor_version": harbor,
         "verdict": verdict,
         "reasons": reasons,
-        "card": {**card_labels, "nonzero_tasks": card["nonzero"], "differences": d},
+        "card": {
+            **card_labels,
+            "nonzero_tasks": card["nonzero"],
+            **({"informative_tasks": informativeness["informative"], "ceiling_both_tasks": informativeness["ceiling_both"],
+                "floor_both_tasks": informativeness["floor_both"]} if informativeness else {}),
+            "differences": d,
+        },
         "baseline_run_ids": baseline_ids,
         "stable_tasks_broken": stable_broken,
         "anchors": sorted(anchors) if anchors is not None else None,
