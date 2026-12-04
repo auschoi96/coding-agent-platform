@@ -3,7 +3,6 @@ import { createBrowserRouter, Navigate, NavLink, Outlet, RouterProvider, useLoca
 import {
   Avatar,
   AvatarFallback,
-  Badge,
   Button,
   Kbd,
   Separator,
@@ -247,16 +246,6 @@ function Layout() {
             </div>
 
             <div className="flex shrink-0 items-center gap-2">
-              <Badge
-                variant="secondary"
-                className="hidden xl:inline-flex max-w-44 truncate font-mono text-[11px]"
-                title={kit.catalog}
-              >
-                {kit.catalog}
-              </Badge>
-              <Badge variant="outline" className="hidden 2xl:inline-flex shrink-0 whitespace-nowrap text-[11px]">
-                approvals are yours
-              </Badge>
               <Tooltip>
                 <TooltipTrigger asChild>
                   <div className="inline-flex items-center gap-2 rounded-full border border-border bg-muted/40 py-0.5 pl-1 pr-2.5 text-xs text-foreground cursor-default">

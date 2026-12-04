@@ -50,7 +50,6 @@ import {
   costPerPass,
   count,
   durationSec,
-  escapeInvisibleChars,
   firstReason,
   gateVerdict,
   groupGateRows,
@@ -58,7 +57,6 @@ import {
   pct,
   reasonLines,
   runTiming,
-  sanitizeClusterParam,
   shortModel,
   signed,
   utc,
@@ -272,7 +270,6 @@ export function EvalsPage() {
   const partialLaunches = useSwrAnalyticsQuery('partial_group_launches', params);
   const latency = useSwrAnalyticsQuery('eval_arm_latency', params);
   const runMetrics = useSwrAnalyticsQuery('eval_run_metrics', params);
-  const clusters = useSwrAnalyticsQuery('session_failure_clusters', params);
   const latencyByRun = useMemo(() => {
     const map = new Map<string, { p50_sec: number | null; p95_sec: number | null; trial_count: number }>();
     for (const row of latency.data ?? []) {
@@ -809,84 +806,18 @@ export function EvalsPage() {
         </TabsContent>
       </Tabs>
 
-      <Panel
-        title="Deterministic Failure Clusters"
-        description="Flagged sessions grouped deterministically by rule, harness, and tool signature (zero LLM calls, zero raw transcripts or emails)."
-        source="cap_evals.session_review (aggregate counts only)"
-        asOf={clusters.asOf}
-        refreshing={clusters.refreshing}
-        flush
+      <div
+        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-card px-4 py-2.5 text-xs text-muted-foreground"
+        data-testid="evals-failure-clusters-link"
       >
-        <DataState
-          data={clusters.data}
-          loading={clusters.loading}
-          warming={clusters.warming}
-          error={clusters.error}
-          empty="No flagged session clusters recorded yet. Clusters appear after cap-session-review flags developer sessions."
-          hint="Reading session review clusters requires SELECT on cap_evals.session_review (session_reviewers)."
-        >
-          {(rows) => (
-            <Table>
-              <TableHeader>
-                <TableRow className="bg-muted/35 hover:bg-muted/35">
-                  <TableHead className="pl-4">Rule / Flag</TableHead>
-                  <TableHead>Harness</TableHead>
-                  <TableHead>Tool signature</TableHead>
-                  <TableHead className="text-right">Sessions</TableHead>
-                  <TableHead>Latest</TableHead>
-                  <TableHead className="pr-4 text-right">Action</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {rows.map((c) => {
-                  const safeRule = escapeInvisibleChars(c.rule);
-                  const safeHarness = escapeInvisibleChars(c.harness);
-                  const safeSig = escapeInvisibleChars(c.tool_signature);
-                  const safeRuleParam = sanitizeClusterParam(c.rule);
-                  const safeHarnessParam = sanitizeClusterParam(c.harness);
-                  const wizardUrl = safeRuleParam
-                    ? `/benchmarks?rule=${encodeURIComponent(safeRuleParam)}${safeHarnessParam ? `&harness=${encodeURIComponent(safeHarnessParam)}` : ''}`
-                    : null;
-                  return (
-                    <TableRow key={`${c.rule}::${c.harness}::${c.tool_signature}`}>
-                      <TableCell className="pl-4 font-mono text-xs font-medium">{safeRule}</TableCell>
-                      <TableCell className="text-xs">{safeHarness}</TableCell>
-                      <TableCell className="font-mono text-xs text-muted-foreground max-w-64 truncate" title={safeSig}>
-                        {safeSig}
-                      </TableCell>
-                      <TableCell className="text-right tabular-nums font-medium">{count(c.session_count)}</TableCell>
-                      <TableCell className="text-xs text-muted-foreground" title={utc(c.latest_at)}>
-                        {ago(c.latest_at)}
-                      </TableCell>
-                      <TableCell className="pr-4 text-right whitespace-nowrap">
-                        {wizardUrl ? (
-                          <Button size="sm" variant="outline" asChild>
-                            <Link to={wizardUrl}>Send to Benchmarks wizard</Link>
-                          </Button>
-                        ) : (
-                          <div>
-                            <Button
-                              size="sm"
-                              variant="outline"
-                              disabled
-                              title="Rule name contains unsupported characters"
-                            >
-                              Send to Benchmarks wizard
-                            </Button>
-                            <div className="mt-0.5 text-[11px] text-muted-foreground">
-                              Rule name contains unsupported characters
-                            </div>
-                          </div>
-                        )}
-                      </TableCell>
-                    </TableRow>
-                  );
-                })}
-              </TableBody>
-            </Table>
-          )}
-        </DataState>
-      </Panel>
+        <span>
+          <span className="font-medium text-foreground">Deterministic failure clusters</span> — grouped by rule,
+          harness, and tool signature on the Value page.
+        </span>
+        <Link to="/" className="font-medium text-primary hover:underline whitespace-nowrap">
+          View on Value →
+        </Link>
+      </div>
     </div>
   );
 }

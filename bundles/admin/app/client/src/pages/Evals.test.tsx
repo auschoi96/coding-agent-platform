@@ -176,7 +176,7 @@ describe('EvalsPage (III-4 & III-6)', () => {
     expect(html.toLowerCase()).not.toContain('pareto');
   });
 
-  it('renders Deterministic Failure Clusters with <U+XXXX> escaping and Send to Benchmarks wizard link', () => {
+  it('Q3: replaces duplicate Deterministic Failure Clusters table with a one-line link to Value', () => {
     queryState.set('integrity_summary', okState([{ trials_scanned: 0, hack: 0, suspicious: 0, no_trajectory: 0 }]));
     queryState.set(
       'quality_summary',
@@ -185,25 +185,6 @@ describe('EvalsPage (III-4 & III-6)', () => {
     queryState.set('gate_results', okState([]));
     queryState.set('eval_arm_latency', okState([]));
     queryState.set('eval_runs', okState([]));
-    queryState.set(
-      'session_failure_clusters',
-      okState([
-        {
-          rule: 'tool_error',
-          harness: 'claude-code',
-          tool_signature: 'Bash',
-          session_count: 12,
-          latest_at: '2026-11-30T02:00:00Z',
-        },
-        {
-          rule: 'looped\u200B',
-          harness: 'claude-code',
-          tool_signature: 'Bash, Read\uE001',
-          session_count: 7,
-          latest_at: '2026-11-30T01:00:00Z',
-        },
-      ])
-    );
 
     const html = renderToStaticMarkup(
       <MemoryRouter>
@@ -211,23 +192,20 @@ describe('EvalsPage (III-4 & III-6)', () => {
       </MemoryRouter>
     );
 
-    expect(html).toContain('Deterministic Failure Clusters');
-    expect(html).toContain('/benchmarks?rule=tool_error&amp;harness=claude-code');
-    expect(html).toContain('>Send to Benchmarks wizard</a>');
-    expect(html).toContain('looped&lt;U+200B&gt;');
-    expect(html).toContain('Read&lt;U+E001&gt;');
-    expect(html).toContain('Send to Benchmarks wizard');
-    expect(html).toContain('Rule name contains unsupported characters');
-    expect(html).not.toContain('%E2%80%8B');
+    expect(html).toContain('data-testid="evals-failure-clusters-link"');
+    expect(html).toContain('Deterministic failure clusters');
+    expect(html).toContain('href="/"');
+    expect(html).toContain('View on Value');
+    expect(html).not.toContain('Send to Benchmarks wizard');
+    expect(html).not.toContain('Tool signature');
   });
 
-  it('fresh install, no data: renders clean empty states for empty harbor_trials, harbor_gate_results, and session_review clusters', () => {
+  it('fresh install, no data: renders clean empty states for empty harbor_trials and harbor_gate_results', () => {
     queryState.set('integrity_summary', okState([]));
     queryState.set('quality_summary', okState([]));
     queryState.set('gate_results', okState([]));
     queryState.set('eval_arm_latency', okState([]));
     queryState.set('eval_runs', okState([]));
-    queryState.set('session_failure_clusters', okState([]));
 
     const html = renderToStaticMarkup(
       <MemoryRouter>
@@ -235,8 +213,7 @@ describe('EvalsPage (III-4 & III-6)', () => {
       </MemoryRouter>
     );
 
-    expect(html).toContain('Deterministic Failure Clusters');
-    expect(html).toContain('No flagged session clusters recorded yet');
+    expect(html).toContain('View on Value');
     expect(html).not.toContain('$0');
     expect(html).not.toContain('metric.');
   });
