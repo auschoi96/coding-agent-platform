@@ -1,0 +1,39 @@
+%{ for k1 in sort(keys(doc)) ~}
+%{ if can(keys(doc[k1])) ~}
+%{ if length(keys(doc[k1])) == 0 || length([for k2 in keys(doc[k1]) : k2 if !can(keys(doc[k1][k2]))]) > 0 ~}
+
+[${can(regex("^[A-Za-z0-9_-]+$", k1)) ? k1 : jsonencode(k1)}]
+%{ for k2 in sort(keys(doc[k1])) ~}
+%{ if !can(keys(doc[k1][k2])) ~}
+${can(regex("^[A-Za-z0-9_-]+$", k2)) ? k2 : jsonencode(k2)} = ${jsonencode(doc[k1][k2])}
+%{ endif ~}
+%{ endfor ~}
+%{ endif ~}
+%{ for k2 in sort(keys(doc[k1])) ~}
+%{ if can(keys(doc[k1][k2])) ~}
+%{ if length(keys(doc[k1][k2])) == 0 || length([for k3 in keys(doc[k1][k2]) : k3 if !can(keys(doc[k1][k2][k3]))]) > 0 ~}
+
+[${can(regex("^[A-Za-z0-9_-]+$", k1)) ? k1 : jsonencode(k1)}.${can(regex("^[A-Za-z0-9_-]+$", k2)) ? k2 : jsonencode(k2)}]
+%{ for k3 in sort(keys(doc[k1][k2])) ~}
+%{ if !can(keys(doc[k1][k2][k3])) ~}
+${can(regex("^[A-Za-z0-9_-]+$", k3)) ? k3 : jsonencode(k3)} = ${jsonencode(doc[k1][k2][k3])}
+%{ endif ~}
+%{ endfor ~}
+%{ endif ~}
+%{ for k3 in sort(keys(doc[k1][k2])) ~}
+%{ if can(keys(doc[k1][k2][k3])) ~}
+
+[${can(regex("^[A-Za-z0-9_-]+$", k1)) ? k1 : jsonencode(k1)}.${can(regex("^[A-Za-z0-9_-]+$", k2)) ? k2 : jsonencode(k2)}.${can(regex("^[A-Za-z0-9_-]+$", k3)) ? k3 : jsonencode(k3)}]
+%{ for k4 in sort(keys(doc[k1][k2][k3])) ~}
+%{ if can(keys(doc[k1][k2][k3][k4])) ~}
+${file("ERROR: Codex TOML table ${k1}.${k2}.${k3}.${k4} exceeds maximum supported nesting depth (3)")}
+%{ else ~}
+${can(regex("^[A-Za-z0-9_-]+$", k4)) ? k4 : jsonencode(k4)} = ${jsonencode(doc[k1][k2][k3][k4])}
+%{ endif ~}
+%{ endfor ~}
+%{ endif ~}
+%{ endfor ~}
+%{ endif ~}
+%{ endfor ~}
+%{ endif ~}
+%{ endfor ~}

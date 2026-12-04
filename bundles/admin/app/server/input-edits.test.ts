@@ -1102,17 +1102,108 @@ describe('applyEditCodingAgentConfigAndDiff (Family B)', () => {
       ).toThrow(/U\+[0-9A-F]{4,}/);
     }
 
-    // Invisible Unicode refused in agent_native_settings & smart_defaults.budget_id
+    // Invisible Unicode refused in agent_native_config & smart_defaults.budget_id
     expect(() =>
       applyEditCodingAgentConfigAndDiff(snap, [
         {
           op: 'set_harness_setting',
           agent: 'CODING_AGENT_CLAUDE_CODE',
-          key: 'agent_native_settings',
-          value: { note: 'hidden\u200Btext' },
+          key: 'agent_native_config',
+          value: { claude_code: { managed_settings: { note: 'hidden\u200Btext' } } },
         },
       ])
     ).toThrow(/U\+200B/);
+
+    // E13: legacy agent_native_settings is explicitly refused with migration error (both op parsing and full config validation)
+    expect(() =>
+      parseEditCodingAgentConfigJson(
+        JSON.stringify({
+          ops: [
+            {
+              op: 'set_harness_setting',
+              agent: 'CODING_AGENT_CLAUDE_CODE',
+              key: 'agent_native_settings',
+              value: { cleanupPeriodDays: 14 },
+            },
+          ],
+        })
+      )
+    ).toThrow(/agent_native_settings is removed/);
+
+    const legacySnap = makeSnapshot({
+      codingAgentConfigDoc: {
+        default_agent: 'CODING_AGENT_CLAUDE_CODE',
+        enabled_agents: [
+          {
+            agent: 'CODING_AGENT_CLAUDE_CODE',
+            config: {
+              models: { model_services: ['cap_cat.cap_gateway.coding_default'] },
+              default_models: { default_model: 'cap_cat.cap_gateway.coding_default' },
+              agent_native_settings: { cleanupPeriodDays: 14 },
+            },
+          },
+        ],
+      },
+    });
+    expect(() =>
+      applyEditCodingAgentConfigAndDiff(legacySnap, [
+        {
+          op: 'set_harness_setting',
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          key: 'http_headers',
+          value: { 'X-Team': 'eng' },
+        },
+      ])
+    ).toThrow(
+      /agent_native_settings is removed; move its keys under agent_native_config\.claude_code\.managed_settings/
+    );
+
+    // E13: valid Claude agent_native_config edit succeeds end-to-end
+    const validNative = applyEditCodingAgentConfigAndDiff(snap, [
+      {
+        op: 'set_harness_setting',
+        agent: 'CODING_AGENT_CLAUDE_CODE',
+        key: 'agent_native_config',
+        value: { claude_code: { managed_settings: { cleanupPeriodDays: 14, env: { ENABLE_PROMPT_CACHING_1H: '0' } } } },
+      },
+    ]);
+    expect(validNative.diffLines[0].path).toBe('enabled_agents[CODING_AGENT_CLAUDE_CODE].config.agent_native_config');
+
+    // E13: UG-reserved and kit-owned keys inside agent_native_config are refused by applyEditCodingAgentConfigAndDiff
+    expect(() =>
+      applyEditCodingAgentConfigAndDiff(snap, [
+        {
+          op: 'set_harness_setting',
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          key: 'agent_native_config',
+          value: { claude_code: { managed_settings: { permissions: { allow: ['Bash(*)'] } } } },
+        },
+      ])
+    ).toThrow(/Arrays concatenate across managed drop-ins/);
+
+    // E13 (01:06Z M17 rule): |v| <= 2^53 - 1 (9007199254740991) enforced BEFORE JSON.stringify on raw JSON inputs
+    // so JS Number rounding (e.g. 9007199254740993 -> 9007199254740992, 9223372036854775807 -> 2^63) never ships silently.
+    const okMaxSafe = parseEditCodingAgentConfigJson(
+      '{"ops":[{"op":"set_harness_setting","agent":"CODING_AGENT_CODEX","key":"agent_native_config","value":{"codex":{"config":{"history":{"max_bytes":9007199254740991}}}}}]}'
+    );
+    expect(okMaxSafe.editsJson).toContain('9007199254740991');
+    for (const badNumLiteral of ['9007199254740992', '-9007199254740992', '9007199254740993', '9223372036854775807']) {
+      expect(() =>
+        parseEditCodingAgentConfigJson(
+          `{"ops":[{"op":"set_harness_setting","agent":"CODING_AGENT_CODEX","key":"agent_native_config","value":{"codex":{"config":{"history":{"max_bytes":${badNumLiteral}}}}}}]}`
+        )
+      ).toThrow(/\|value\| <= 2\^53 - 1 \(9007199254740991\)/);
+    }
+    expect(() =>
+      parseEditInputsJson(
+        '[{"file":"kit.yaml","op":"set","path":["bundles","admin","max_launch_usd"],"value":9007199254740993}]'
+      )
+    ).toThrow(/\|value\| <= 2\^53 - 1 \(9007199254740991\)/);
+    expect(() =>
+      parseEditCodingAgentConfigJson(
+        '{"ops":[{"op":"clear_harness_setting","agent":"CODING_AGENT_CLAUDE_CODE","key":"agent_native_settings"}]}'
+      )
+    ).toThrow('agent_native_settings is removed; move its keys under agent_native_config.claude_code.managed_settings');
 
     expect(() =>
       applyEditCodingAgentConfigAndDiff(snap, [

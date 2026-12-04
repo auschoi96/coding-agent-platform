@@ -244,9 +244,13 @@ def test_report_coding_agent_config_names_changed_fields_and_redacts_http_header
                     },
                     "smart_routing": {"enabled": True},
                     "tracing": {"enabled": True},
-                    "agent_native_settings": {
-                        "sandbox_mode": "workspace-write",
-                        "api_token_override": "SECRET-NATIVE-TOKEN-777",
+                    "agent_native_config": {
+                        "claude_code": {
+                            "managed_settings": {
+                                "alwaysThinkingEnabled": False,
+                                "api_token_override": "SECRET-NATIVE-TOKEN-777",
+                            }
+                        }
                     },
                     "http_headers": {
                         "X-Org-Team": "SUPER-SECRET-HEADER-VALUE-12345",
@@ -299,10 +303,10 @@ def test_report_coding_agent_config_names_changed_fields_and_redacts_http_header
     assert "default_model: cap_cat.cap_gateway.coding_default -> cap_cat.cap_gateway.coding_opus" in line
     assert "CODING_AGENT_CLAUDE_CODE smart_routing: enabled=added true" in line
     assert "CODING_AGENT_CLAUDE_CODE tracing: enabled=added true" in line
-    assert "CODING_AGENT_CLAUDE_CODE agent_native_settings:" in line
-    assert "workspace-write" not in line
-    assert "sandbox_mode=added <redacted>" in line
-    assert "api_token_override=added <redacted>" in line
+    assert "CODING_AGENT_CLAUDE_CODE agent_native_config:" in line
+    assert "SECRET-NATIVE-TOKEN-777" not in line
+    assert "alwaysThinkingEnabled=<redacted>" in line
+    assert "api_token_override=<redacted>" in line
     assert (
         "mcp_servers.names: added=(system.ai.dbsql, cap_cat.cap_gateway.jira_mcp), "
         "removed=(system.ai.genie_one_mcp)"

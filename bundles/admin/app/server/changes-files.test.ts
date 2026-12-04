@@ -815,12 +815,24 @@ describe('GET /api/cc/changes/:id/files (Finding 0 verbatim approval content)', 
     expect(redactedPemMd).toContain('<redacted>');
   });
 
-  it('redacts non-secret leaf keys inside JSON and YAML http_headers, agent_native_settings, env, and headers blocks (T02 + M26)', () => {
+  it('redacts non-secret leaf keys inside JSON and YAML http_headers, agent_native_config, agent_native_settings, env, and headers blocks (T02 + M26 + E13)', () => {
     const rawJson = JSON.stringify(
       {
         Authorization: 'Basic dXNlcjpwYXNz',
         authorization: 'custom-val',
         http_headers: { 'X-Trace-Id': 'plain-123' },
+        agent_native_config: {
+          claude_code: {
+            managed_settings: {
+              cleanupPeriodDays: 14,
+              env: { CUSTOM_KEY: 'plain-e13-claude-val' },
+            },
+          },
+          codex: {
+            config: { features: { fast_mode: true } },
+            requirements: { enforce_residency: 'plain-e13-codex-val' },
+          },
+        },
         agent_native_settings: { sandbox_mode: 'workspace-write', nested: { FOO: 'plain-native-456', retries: 3 } },
         mcp_servers: {
           srv1: {
@@ -836,6 +848,10 @@ describe('GET /api/cc/changes/:id/files (Finding 0 verbatim approval content)', 
     expect(outJson).toContain('"Authorization": "<redacted>"');
     expect(outJson).toContain('"authorization": "<redacted>"');
     expect(outJson).toContain('"X-Trace-Id": "<redacted>"');
+    expect(outJson).toContain('"cleanupPeriodDays": "<redacted>"');
+    expect(outJson).toContain('"CUSTOM_KEY": "<redacted>"');
+    expect(outJson).toContain('"fast_mode": "<redacted>"');
+    expect(outJson).toContain('"enforce_residency": "<redacted>"');
     expect(outJson).toContain('"sandbox_mode": "<redacted>"');
     expect(outJson).toContain('"FOO": "<redacted>"');
     expect(outJson).toContain('"retries": "<redacted>"');
@@ -845,6 +861,8 @@ describe('GET /api/cc/changes/:id/files (Finding 0 verbatim approval content)', 
       'dXNlcjpwYXNz',
       'custom-val',
       'plain-123',
+      'plain-e13-claude-val',
+      'plain-e13-codex-val',
       'workspace-write',
       'plain-native-456',
       'plain-env-789',
@@ -857,6 +875,10 @@ describe('GET /api/cc/changes/:id/files (Finding 0 verbatim approval content)', 
     const rawYaml = [
       'http_headers:',
       '  X-Trace-Id: plain-yaml-hdr-123',
+      'agent_native_config:',
+      '  claude_code:',
+      '    managed_settings:',
+      '      note: plain-yaml-e13-val',
       'agent_native_settings:',
       '  sandbox_mode: plain-yaml-native-456',
       '  nested:',
@@ -869,12 +891,14 @@ describe('GET /api/cc/changes/:id/files (Finding 0 verbatim approval content)', 
     ].join('\n');
     const outYaml = redactChangeFileContent('config/prod/extra.yaml', rawYaml);
     expect(outYaml).toContain('X-Trace-Id: <redacted>');
+    expect(outYaml).toContain('note: <redacted>');
     expect(outYaml).toContain('sandbox_mode: <redacted>');
     expect(outYaml).toContain('FOO: <redacted>');
     expect(outYaml).toContain('headers: {X-Custom: <redacted>}');
     expect(outYaml).toContain('safe_top: visible-yaml-value');
     for (const leaked of [
       'plain-yaml-hdr-123',
+      'plain-yaml-e13-val',
       'plain-yaml-native-456',
       'plain-yaml-nested-789',
       'plain-yaml-env-000',

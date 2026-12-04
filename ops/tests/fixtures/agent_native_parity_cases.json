@@ -1,0 +1,1036 @@
+{
+  "description": "Shared Python + App exact decision and exact reason parity cases for agent_native_config (pinned to ops/cap_kit_ops/data/agent_native_ownership.json).",
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "claude_ug_reserved_api_key_helper",
+      "agent": "CODING_AGENT_CLAUDE_CODE",
+      "variant": "claude_code",
+      "section": "managed_settings",
+      "path": "apiKeyHelper",
+      "value": "/usr/local/bin/not-the-gateway-helper",
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "refuse",
+      "expected_reason": "apiKeyHelper is reserved by Unity Gateway: Runs `ug auth-token`, which signs in as the developer."
+    },
+    {
+      "id": "claude_ug_reserved_base_url",
+      "agent": "CODING_AGENT_CLAUDE_CODE",
+      "variant": "claude_code",
+      "section": "managed_settings",
+      "path": "env.ANTHROPIC_BASE_URL",
+      "value": "https://other.invalid",
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "refuse",
+      "expected_reason": "env.ANTHROPIC_BASE_URL is reserved by Unity Gateway: The AI Gateway endpoint."
+    },
+    {
+      "id": "claude_ug_reserved_most_specific_marketplace_beats_kit_table",
+      "agent": "CODING_AGENT_CLAUDE_CODE",
+      "variant": "claude_code",
+      "section": "managed_settings",
+      "path": "extraKnownMarketplaces.ucode-managed",
+      "value": {
+        "source": {
+          "source": "directory",
+          "path": "/tmp/x"
+        }
+      },
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "refuse",
+      "expected_reason": "extraKnownMarketplaces.ucode-managed is reserved by Unity Gateway: Unity Gateway's managed marketplace: the directory its recipe mod loads from."
+    },
+    {
+      "id": "claude_ug_reserved_most_specific_plugin_beats_kit_table",
+      "agent": "CODING_AGENT_CLAUDE_CODE",
+      "variant": "claude_code",
+      "section": "managed_settings",
+      "path": "enabledPlugins.ug-smart-router-recipe@ucode-managed",
+      "value": false,
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "refuse",
+      "expected_reason": "enabledPlugins.ug-smart-router-recipe@ucode-managed is reserved by Unity Gateway: Unity Gateway's recipe mod, which writes the smart-router recipe from the policy tier."
+    },
+    {
+      "id": "claude_ug_reserved_managed_mcp_servers",
+      "agent": "CODING_AGENT_CLAUDE_CODE",
+      "variant": "claude_code",
+      "section": "managed_settings",
+      "path": "managedMcpServers",
+      "value": {},
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "refuse",
+      "expected_reason": "managedMcpServers is reserved by Unity Gateway: Unity Gateway writes the Databricks MCP servers from `mcp_servers` in the agent configuration."
+    },
+    {
+      "id": "claude_ug_cond_available_models_on",
+      "agent": "CODING_AGENT_CLAUDE_CODE",
+      "variant": "claude_code",
+      "section": "managed_settings",
+      "path": "availableModels",
+      "value": [
+        "system.ai.claude-sonnet-5-5"
+      ],
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "refuse",
+      "expected_reason": "availableModels is reserved by Unity Gateway while model configuration is on: Use `models`. Unity Gateway writes it when `models.sources` or `models.model_services` lists the models."
+    },
+    {
+      "id": "claude_ug_cond_otel_tracing_on",
+      "agent": "CODING_AGENT_CLAUDE_CODE",
+      "variant": "claude_code",
+      "section": "managed_settings",
+      "path": "env.OTEL_TRACES_EXPORTER",
+      "value": "otlp",
+      "active_features": [
+        "models",
+        "tracing"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "refuse",
+      "expected_reason": "env.OTEL_TRACES_EXPORTER is reserved by Unity Gateway while tracing is on: Unity Gateway tracing and your own OTEL export can't run together."
+    },
+    {
+      "id": "claude_ug_cond_otel_tracing_off",
+      "agent": "CODING_AGENT_CLAUDE_CODE",
+      "variant": "claude_code",
+      "section": "managed_settings",
+      "path": "env.OTEL_TRACES_EXPORTER",
+      "value": "none",
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "allow",
+      "expected_reason": null
+    },
+    {
+      "id": "claude_ug_cond_anthropic_model_smart_routing_on",
+      "agent": "CODING_AGENT_CLAUDE_CODE",
+      "variant": "claude_code",
+      "section": "managed_settings",
+      "path": "env.ANTHROPIC_MODEL",
+      "value": "system.ai.claude-opus-5-5",
+      "active_features": [
+        "models",
+        "smart_routing"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "refuse",
+      "expected_reason": "env.ANTHROPIC_MODEL is reserved by Unity Gateway while smart routing is on: `ug claude` sets it per launch while smart routing is on."
+    },
+    {
+      "id": "claude_ug_cond_anthropic_model_smart_routing_off",
+      "agent": "CODING_AGENT_CLAUDE_CODE",
+      "variant": "claude_code",
+      "section": "managed_settings",
+      "path": "env.ANTHROPIC_MODEL",
+      "value": "system.ai.claude-opus-5-5",
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "allow",
+      "expected_reason": null
+    },
+    {
+      "id": "claude_kit_owned_model",
+      "agent": "CODING_AGENT_CLAUDE_CODE",
+      "variant": "claude_code",
+      "section": "managed_settings",
+      "path": "model",
+      "value": "other-model",
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "refuse",
+      "expected_reason": "model is owned by the kit's 50-cap-gateway.json: Owned by default_models.default_model (rendered into 50-cap-gateway.json)."
+    },
+    {
+      "id": "claude_kit_owned_standard_hooks",
+      "agent": "CODING_AGENT_CLAUDE_CODE",
+      "variant": "claude_code",
+      "section": "managed_settings",
+      "path": "allowManagedHooksOnly",
+      "value": false,
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "refuse",
+      "expected_reason": "allowManagedHooksOnly is owned by the kit's 60-cap-standard.json: Enforced by the kit's 60-cap-standard.json policy tier (cannot be loosened or silently overridden)."
+    },
+    {
+      "id": "claude_kit_owned_tracing_uri",
+      "agent": "CODING_AGENT_CLAUDE_CODE",
+      "variant": "claude_code",
+      "section": "managed_settings",
+      "path": "env.MLFLOW_TRACKING_URI",
+      "value": "http://other.invalid",
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard",
+        "tracing"
+      ],
+      "expected_decision": "refuse",
+      "expected_reason": "env.MLFLOW_TRACKING_URI is owned by the kit's 65-cap-mlflow-tracing.json: Enforced by the kit's 65-cap-mlflow-tracing.json policy tier."
+    },
+    {
+      "id": "claude_kit_owned_custom_marketplace_table",
+      "agent": "CODING_AGENT_CLAUDE_CODE",
+      "variant": "claude_code",
+      "section": "managed_settings",
+      "path": "extraKnownMarketplaces.custom-mkt",
+      "value": {
+        "source": {
+          "source": "github",
+          "repo": "org/repo"
+        }
+      },
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "refuse",
+      "expected_reason": "extraKnownMarketplaces is owned by the kit's 60-cap-standard.json: Plugin marketplaces are locked by 60-cap-standard.json and 65-cap-mlflow-tracing.json."
+    },
+    {
+      "id": "claude_kit_strict_scalar_refused_when_strict_on",
+      "agent": "CODING_AGENT_CLAUDE_CODE",
+      "variant": "claude_code",
+      "section": "managed_settings",
+      "path": "disableRemoteControl",
+      "value": false,
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard",
+        "strict"
+      ],
+      "expected_decision": "refuse",
+      "expected_reason": "disableRemoteControl is owned by the kit's 70-cap-strict.json: Enforced by the kit's 70-cap-strict.json policy tier."
+    },
+    {
+      "id": "claude_kit_strict_scalar_warned_when_strict_off",
+      "agent": "CODING_AGENT_CLAUDE_CODE",
+      "variant": "claude_code",
+      "section": "managed_settings",
+      "path": "disableRemoteControl",
+      "value": false,
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "warn",
+      "expected_reason": "disableRemoteControl is owned by the kit's 70-cap-strict.json: Enforced by the kit's 70-cap-strict.json policy tier."
+    },
+    {
+      "id": "claude_kit_refused_array_permissions_allow",
+      "agent": "CODING_AGENT_CLAUDE_CODE",
+      "variant": "claude_code",
+      "section": "managed_settings",
+      "path": "permissions.allow",
+      "value": [
+        "Bash(*)"
+      ],
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "refuse",
+      "expected_reason": "permissions.allow can't be set here, because it would widen the kit's standard/strict policy: Arrays concatenate across managed drop-ins; setting permissions.allow would pre-approve tools and loosen standard/strict tiers."
+    },
+    {
+      "id": "claude_kit_refused_array_allowed_mcp",
+      "agent": "CODING_AGENT_CLAUDE_CODE",
+      "variant": "claude_code",
+      "section": "managed_settings",
+      "path": "allowedMcpServers",
+      "value": [
+        {
+          "serverName": "rogue"
+        }
+      ],
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "refuse",
+      "expected_reason": "allowedMcpServers can't be set here, because it would widen the kit's gateway MCP policy: Arrays concatenate with 55-cap-mcp.json; manage MCP servers through top-level mcp_servers instead so the governed MCP allowlist cannot be bypassed."
+    },
+    {
+      "id": "claude_kit_refused_array_strict_marketplaces",
+      "agent": "CODING_AGENT_CLAUDE_CODE",
+      "variant": "claude_code",
+      "section": "managed_settings",
+      "path": "strictKnownMarketplaces",
+      "value": [
+        {
+          "source": "github",
+          "repo": "org/repo"
+        }
+      ],
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "refuse",
+      "expected_reason": "strictKnownMarketplaces can't be set here, because it would widen the kit's standard policy: Arrays concatenate with 60-cap-standard.json ([]); adding entries would silently unlock external plugin marketplaces."
+    },
+    {
+      "id": "claude_allowed_always_thinking",
+      "agent": "CODING_AGENT_CLAUDE_CODE",
+      "variant": "claude_code",
+      "section": "managed_settings",
+      "path": "alwaysThinkingEnabled",
+      "value": true,
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "allow",
+      "expected_reason": null
+    },
+    {
+      "id": "claude_allowed_permissions_deny",
+      "agent": "CODING_AGENT_CLAUDE_CODE",
+      "variant": "claude_code",
+      "section": "managed_settings",
+      "path": "permissions.deny",
+      "value": [
+        "Bash(rm -rf:*)",
+        "Read(./.env)"
+      ],
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "allow",
+      "expected_reason": null
+    },
+    {
+      "id": "claude_allowed_default_override_prompt_caching",
+      "agent": "CODING_AGENT_CLAUDE_CODE",
+      "variant": "claude_code",
+      "section": "managed_settings",
+      "path": "env.ENABLE_PROMPT_CACHING_1H",
+      "value": "0",
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "allow",
+      "expected_reason": null
+    },
+    {
+      "id": "codex_ug_reserved_config_model",
+      "agent": "CODING_AGENT_CODEX",
+      "variant": "codex",
+      "section": "config",
+      "path": "model",
+      "value": "gpt-5",
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "refuse",
+      "expected_reason": "model is reserved by Unity Gateway: The default model comes from `default_models.default_model`."
+    },
+    {
+      "id": "codex_ug_reserved_req_provider",
+      "agent": "CODING_AGENT_CODEX",
+      "variant": "codex",
+      "section": "requirements",
+      "path": "model_provider",
+      "value": "openai",
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "refuse",
+      "expected_reason": "model_provider is reserved by Unity Gateway: Unity Gateway locks the provider to the gateway."
+    },
+    {
+      "id": "codex_ug_cond_req_otel_tracing_on_beats_kit_table",
+      "agent": "CODING_AGENT_CODEX",
+      "variant": "codex",
+      "section": "requirements",
+      "path": "otel.trace_exporter",
+      "value": "otlp",
+      "active_features": [
+        "models",
+        "tracing"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "refuse",
+      "expected_reason": "otel.trace_exporter is reserved by Unity Gateway while tracing is on: It would replace the exporter `ug codex` points at its tracing proxy."
+    },
+    {
+      "id": "codex_kit_owned_req_otel_tracing_off",
+      "agent": "CODING_AGENT_CODEX",
+      "variant": "codex",
+      "section": "requirements",
+      "path": "otel.trace_exporter",
+      "value": "otlp",
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "refuse",
+      "expected_reason": "otel is owned by the kit's codex-requirements.toml.tftpl: Kit standard-tier invariant in codex-requirements.toml.tftpl ([otel] metrics_exporter = \"none\")."
+    },
+    {
+      "id": "codex_kit_owned_req_allowed_sandbox_modes_golden_b",
+      "agent": "CODING_AGENT_CODEX",
+      "variant": "codex",
+      "section": "requirements",
+      "path": "allowed_sandbox_modes",
+      "value": [
+        "read-only",
+        "workspace-write"
+      ],
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "refuse",
+      "expected_reason": "allowed_sandbox_modes is owned by the kit's codex-requirements.toml.tftpl: Kit standard-tier invariant in codex-requirements.toml.tftpl (verified by clients/install.sh)."
+    },
+    {
+      "id": "codex_kit_owned_req_allowed_approval_policies_golden_b",
+      "agent": "CODING_AGENT_CODEX",
+      "variant": "codex",
+      "section": "requirements",
+      "path": "allowed_approval_policies",
+      "value": [
+        "on-request",
+        "never"
+      ],
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "refuse",
+      "expected_reason": "allowed_approval_policies is owned by the kit's codex-requirements.toml.tftpl: Kit standard-tier invariant in codex-requirements.toml.tftpl (verified by clients/install.sh)."
+    },
+    {
+      "id": "codex_kit_owned_config_analytics",
+      "agent": "CODING_AGENT_CODEX",
+      "variant": "codex",
+      "section": "config",
+      "path": "analytics.enabled",
+      "value": true,
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "refuse",
+      "expected_reason": "analytics is owned by the kit's managed_config.toml.tftpl: Kit enforces [analytics] enabled = false in managed_config.toml (which outranks config.toml)."
+    },
+    {
+      "id": "codex_allowed_config_reasoning_effort_golden_b",
+      "agent": "CODING_AGENT_CODEX",
+      "variant": "codex",
+      "section": "config",
+      "path": "model_reasoning_effort",
+      "value": "high",
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "allow",
+      "expected_reason": null
+    },
+    {
+      "id": "codex_allowed_config_history_persistence_golden_b",
+      "agent": "CODING_AGENT_CODEX",
+      "variant": "codex",
+      "section": "config",
+      "path": "history.persistence",
+      "value": "none",
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "allow",
+      "expected_reason": null
+    },
+    {
+      "id": "codex_allowed_req_allow_login_shell_golden_b2",
+      "agent": "CODING_AGENT_CODEX",
+      "variant": "codex",
+      "section": "requirements",
+      "path": "allow_login_shell",
+      "value": false,
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "allow",
+      "expected_reason": null
+    },
+    {
+      "id": "codex_allowed_req_allow_appshots_golden_b2",
+      "agent": "CODING_AGENT_CODEX",
+      "variant": "codex",
+      "section": "requirements",
+      "path": "allow_appshots",
+      "value": false,
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "allow",
+      "expected_reason": null
+    },
+    {
+      "id": "legacy_agent_native_settings_refused",
+      "agent": "CODING_AGENT_CLAUDE_CODE",
+      "variant": "legacy",
+      "section": "agent_native_settings",
+      "path": "agent_native_settings",
+      "value": {
+        "alwaysThinkingEnabled": true
+      },
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "refuse",
+      "expected_reason": "agent_native_settings is removed; move its keys under agent_native_config.claude_code.managed_settings"
+    },
+    {
+      "id": "claude_kit_refused_array_prepend_plugins",
+      "agent": "CODING_AGENT_CLAUDE_CODE",
+      "variant": "claude_code",
+      "section": "managed_settings",
+      "path": "prependPlugins",
+      "value": [
+        "rogue@mkt"
+      ],
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "refuse",
+      "expected_reason": "prependPlugins can't be set here, because it would widen the kit's standard policy: Arrays concatenate across managed drop-ins; injecting plugins conflicts with 60-cap-standard.json's locked marketplace policy."
+    },
+    {
+      "id": "codex_ug_reserved_config_model_providers_databricks",
+      "agent": "CODING_AGENT_CODEX",
+      "variant": "codex",
+      "section": "config",
+      "path": "model_providers.Databricks.base_url",
+      "value": "https://other.invalid",
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "refuse",
+      "expected_reason": "model_providers.Databricks is reserved by Unity Gateway: Unity Gateway sets it in requirements.toml, so a value here has no effect."
+    },
+    {
+      "id": "codex_config_depth4_refused",
+      "agent": "CODING_AGENT_CODEX",
+      "variant": "codex",
+      "section": "config",
+      "path": "a.b.c.d.leaf",
+      "value": true,
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "refuse",
+      "expected_reason": "a.b.c.d exceeds maximum Codex TOML table nesting depth (3)"
+    },
+    {
+      "id": "codex_req_alias_feature_requirements_refused",
+      "agent": "CODING_AGENT_CODEX",
+      "variant": "codex",
+      "section": "requirements",
+      "path": "feature_requirements.hooks",
+      "value": false,
+      "active_features": [
+        "models",
+        "smart_routing"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "refuse",
+      "expected_reason": "feature_requirements is a legacy alias in Codex 0.166.0; use `features` instead"
+    },
+    {
+      "id": "codex_req_alias_experimental_network_refused",
+      "agent": "CODING_AGENT_CODEX",
+      "variant": "codex",
+      "section": "requirements",
+      "path": "experimental_network.enabled",
+      "value": true,
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "refuse",
+      "expected_reason": "experimental_network is a legacy alias in Codex 0.166.0; use `network_proxy` instead"
+    },
+    {
+      "id": "codex_req_unknown_top_level_key_refused",
+      "agent": "CODING_AGENT_CODEX",
+      "variant": "codex",
+      "section": "requirements",
+      "path": "bogus_requirement",
+      "value": true,
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "refuse",
+      "expected_reason": "Codex 0.166.0 doesn't recognize bogus_requirement"
+    },
+    {
+      "id": "codex_req_unknown_nested_key_refused",
+      "agent": "CODING_AGENT_CODEX",
+      "variant": "codex",
+      "section": "requirements",
+      "path": "computer_use.bogus_flag",
+      "value": true,
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "refuse",
+      "expected_reason": "Codex 0.166.0 doesn't recognize computer_use.bogus_flag"
+    },
+    {
+      "id": "codex_req_unknown_deny_unknown_fields_nested_key_refused",
+      "agent": "CODING_AGENT_CODEX",
+      "variant": "codex",
+      "section": "requirements",
+      "path": "application.storage.unknown_field",
+      "value": "/tmp",
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "refuse",
+      "expected_reason": "Codex 0.166.0 doesn't recognize application.storage.unknown_field"
+    },
+    {
+      "id": "codex_req_wrong_bool_type_refused",
+      "agent": "CODING_AGENT_CODEX",
+      "variant": "codex",
+      "section": "requirements",
+      "path": "allow_login_shell",
+      "value": "yes",
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "refuse",
+      "expected_reason": "allow_login_shell has invalid value for Codex 0.166.0: expected boolean"
+    },
+    {
+      "id": "codex_req_wrong_enum_value_refused",
+      "agent": "CODING_AGENT_CODEX",
+      "variant": "codex",
+      "section": "requirements",
+      "path": "enforce_residency",
+      "value": "eu",
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "refuse",
+      "expected_reason": "enforce_residency has invalid value for Codex 0.166.0: expected one of: us"
+    },
+    {
+      "id": "codex_req_wrong_list_enum_refused",
+      "agent": "CODING_AGENT_CODEX",
+      "variant": "codex",
+      "section": "requirements",
+      "path": "allowed_web_search_modes",
+      "value": [
+        "live",
+        "bogus"
+      ],
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "refuse",
+      "expected_reason": "allowed_web_search_modes has invalid value for Codex 0.166.0: expected array of one of: disabled, cached, indexed, live"
+    },
+    {
+      "id": "codex_req_wrong_u16_range_refused",
+      "agent": "CODING_AGENT_CODEX",
+      "variant": "codex",
+      "section": "requirements",
+      "path": "network_proxy.http_port",
+      "value": 70000,
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "refuse",
+      "expected_reason": "network_proxy.http_port has invalid value for Codex 0.166.0: expected integer (0..65535)"
+    },
+    {
+      "id": "codex_req_wrong_map_value_refused",
+      "agent": "CODING_AGENT_CODEX",
+      "variant": "codex",
+      "section": "requirements",
+      "path": "features.fast_mode",
+      "value": "yes",
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "refuse",
+      "expected_reason": "features.fast_mode has invalid value for Codex 0.166.0: expected boolean"
+    },
+    {
+      "id": "codex_req_remote_sandbox_config_array_of_tables_refused",
+      "agent": "CODING_AGENT_CODEX",
+      "variant": "codex",
+      "section": "requirements",
+      "path": "remote_sandbox_config",
+      "value": [
+        {
+          "hostname_patterns": [
+            "*.example.com"
+          ],
+          "allowed_sandbox_modes": [
+            "read-only"
+          ]
+        }
+      ],
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "refuse",
+      "expected_reason": "remote_sandbox_config has invalid value for Codex 0.166.0: expected array of tables (not supported by the kit's TOML renderer)"
+    },
+    {
+      "id": "codex_req_header_injections_array_of_tables_refused",
+      "agent": "CODING_AGENT_CODEX",
+      "variant": "codex",
+      "section": "requirements",
+      "path": "network_proxy.header_injections",
+      "value": [
+        {
+          "host": "api.example.com",
+          "methods": [
+            "GET"
+          ],
+          "path_prefixes": [
+            "/"
+          ],
+          "headers": {
+            "X-A": "1"
+          }
+        }
+      ],
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "refuse",
+      "expected_reason": "network_proxy.header_injections has invalid value for Codex 0.166.0: expected array of tables (not supported by the kit's TOML renderer)"
+    },
+    {
+      "id": "codex_req_valid_nested_computer_use_allowed",
+      "agent": "CODING_AGENT_CODEX",
+      "variant": "codex",
+      "section": "requirements",
+      "path": "computer_use.allow_locked_computer_use",
+      "value": false,
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "allow",
+      "expected_reason": null
+    },
+    {
+      "id": "codex_req_valid_network_proxy_port_allowed",
+      "agent": "CODING_AGENT_CODEX",
+      "variant": "codex",
+      "section": "requirements",
+      "path": "network_proxy.http_port",
+      "value": 8080,
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "allow",
+      "expected_reason": null
+    },
+    {
+      "id": "codex_req_valid_web_search_modes_allowed",
+      "agent": "CODING_AGENT_CODEX",
+      "variant": "codex",
+      "section": "requirements",
+      "path": "allowed_web_search_modes",
+      "value": [
+        "disabled",
+        "cached"
+      ],
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "allow",
+      "expected_reason": null
+    },
+    {
+      "id": "codex_config_number_range_max_safe_int_allowed",
+      "agent": "CODING_AGENT_CODEX",
+      "variant": "codex",
+      "section": "config",
+      "path": "history.max_bytes",
+      "value": 9007199254740991,
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "allow",
+      "expected_reason": null
+    },
+    {
+      "id": "codex_config_number_range_min_safe_int_allowed",
+      "agent": "CODING_AGENT_CODEX",
+      "variant": "codex",
+      "section": "config",
+      "path": "history.max_bytes",
+      "value": -9007199254740991,
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "allow",
+      "expected_reason": null
+    },
+    {
+      "id": "codex_config_number_range_2pow53_refused",
+      "agent": "CODING_AGENT_CODEX",
+      "variant": "codex",
+      "section": "config",
+      "path": "history.max_bytes",
+      "value": 9007199254740992,
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "refuse",
+      "expected_reason": "history.max_bytes must be a finite number with |value| <= 2^53 - 1 (9007199254740991)"
+    },
+    {
+      "id": "codex_config_number_range_neg_2pow53_refused",
+      "agent": "CODING_AGENT_CODEX",
+      "variant": "codex",
+      "section": "config",
+      "path": "history.max_bytes",
+      "value": -9007199254740992,
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "refuse",
+      "expected_reason": "history.max_bytes must be a finite number with |value| <= 2^53 - 1 (9007199254740991)"
+    },
+    {
+      "id": "codex_config_number_range_2pow63_minus_1_refused",
+      "agent": "CODING_AGENT_CODEX",
+      "variant": "codex",
+      "section": "config",
+      "path": "history.max_bytes",
+      "value": 9223372036854775807,
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "refuse",
+      "expected_reason": "history.max_bytes must be a finite number with |value| <= 2^53 - 1 (9007199254740991)"
+    },
+    {
+      "id": "codex_config_number_range_float_above_2pow53_refused",
+      "agent": "CODING_AGENT_CODEX",
+      "variant": "codex",
+      "section": "config",
+      "path": "history.max_bytes",
+      "value": 1e+16,
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "refuse",
+      "expected_reason": "history.max_bytes must be a finite number with |value| <= 2^53 - 1 (9007199254740991)"
+    },
+    {
+      "id": "codex_config_number_range_float_1e300_refused",
+      "agent": "CODING_AGENT_CODEX",
+      "variant": "codex",
+      "section": "config",
+      "path": "history.max_bytes",
+      "value": 1e+300,
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "refuse",
+      "expected_reason": "history.max_bytes must be a finite number with |value| <= 2^53 - 1 (9007199254740991)"
+    },
+    {
+      "id": "codex_config_integral_float_allowed",
+      "agent": "CODING_AGENT_CODEX",
+      "variant": "codex",
+      "section": "config",
+      "path": "history.max_bytes",
+      "value": 2.0,
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "allow",
+      "expected_reason": null
+    }
+  ]
+}

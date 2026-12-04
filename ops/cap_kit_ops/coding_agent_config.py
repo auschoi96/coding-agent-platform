@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import bisect
+import functools
 import json
 import math
 import re
@@ -80,7 +81,7 @@ ALLOWED_HARNESS_CONFIG_KEYS: frozenset[str] = frozenset({
     "http_headers",
     "smart_routing",
     "tracing",
-    "agent_native_settings",
+    "agent_native_config",
 })
 KIT_DEFAULT_MODEL_SERVICES: frozenset[str] = frozenset({
     "coding_default",
@@ -114,8 +115,525 @@ HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 MAX_HTTP_HEADERS = 32
 MAX_HTTP_HEADER_VALUE_LEN = 1024
 MAX_SETTING_DEPTH = 16
-MAX_AGENT_NATIVE_SETTINGS_BYTES = 16384
+MAX_AGENT_NATIVE_CONFIG_BYTES = 16384
+MAX_AGENT_NATIVE_SETTINGS_BYTES = MAX_AGENT_NATIVE_CONFIG_BYTES
 MAX_MCP_SERVER_FQN_LEN = 255
+AGENT_NATIVE_OWNERSHIP_RELPATH = Path("data") / "agent_native_ownership.json"
+
+
+@functools.lru_cache(maxsize=1)
+def load_agent_native_ownership() -> dict[str, Any]:
+    """Load ops/cap_kit_ops/data/agent_native_ownership.json (pinned to databricks/unity-gateway)."""
+    spec_path = Path(__file__).resolve().parent / AGENT_NATIVE_OWNERSHIP_RELPATH
+    return json.loads(spec_path.read_text(encoding="utf-8"))
+
+
+def _active_ug_features(agent_cfg: dict[str, Any]) -> set[str]:
+    """Return active Unity Gateway feature names ('models', 'tracing', 'smart_routing') for an agent config."""
+    active: set[str] = set()
+    models_obj = agent_cfg.get("models")
+    if isinstance(models_obj, dict) and any(
+        models_obj.get(k) for k in ("model_services", "sources", "model_provider_service", "unity_catalog_location")
+    ):
+        active.add("models")
+    tracing_obj = agent_cfg.get("tracing")
+    if isinstance(tracing_obj, dict) and tracing_obj.get("enabled") is True:
+        active.add("tracing")
+    sr_obj = agent_cfg.get("smart_routing")
+    if isinstance(sr_obj, dict) and sr_obj.get("enabled") is True:
+        active.add("smart_routing")
+    return active
+
+
+def _iter_leaf_segments(obj: dict[str, Any], prefix: tuple[str, ...] = ()) -> list[tuple[tuple[str, ...], Any]]:
+    """Yield every leaf (key_segments, value) in a nested dict (including empty dicts as leaves)."""
+    items: list[tuple[tuple[str, ...], Any]] = []
+    for k, v in obj.items():
+        if not isinstance(k, str):
+            continue
+        segs = (*prefix, k)
+        if isinstance(v, dict) and v:
+            items.extend(_iter_leaf_segments(v, segs))
+        else:
+            items.append((segs, v))
+    return items
+
+
+def _has_out_of_range_codex_number(val: Any, limit: int) -> bool:
+    """Return True if val (or any nested list item) is a number with |v| >= limit or non-finite."""
+    if type(val) is bool:
+        return False
+    if type(val) is int or type(val) is float:
+        return (not math.isfinite(val)) or abs(val) >= limit
+    if isinstance(val, list):
+        return any(_has_out_of_range_codex_number(item, limit) for item in val)
+    return False
+
+
+def _describe_codex_schema_type(node: dict[str, Any]) -> str:
+    kind = node["type"]
+    if kind == "bool":
+        return "boolean"
+    if kind == "string":
+        return "string"
+    if kind == "int":
+        lo = node.get("min")
+        hi = node.get("max")
+        if lo is not None and hi is not None:
+            return f"integer ({lo}..{hi})"
+        if lo is not None:
+            return f"integer (>= {lo})"
+        return "integer"
+    if kind == "enum":
+        return "one of: " + ", ".join(node["values"])
+    if kind == "list":
+        return "array of " + _describe_codex_schema_type(node["items"])
+    if kind in ("object", "map"):
+        return "table (object)"
+    if kind == "array_of_tables":
+        return "array of tables (not supported by the kit's TOML renderer)"
+    return str(kind)
+
+
+def _check_codex_schema_value(val: Any, node: dict[str, Any]) -> bool:
+    kind = node["type"]
+    if kind == "bool":
+        return type(val) is bool
+    if kind == "string":
+        return isinstance(val, str)
+    if kind == "int":
+        if type(val) is not int:
+            return False
+        if "min" in node and val < node["min"]:
+            return False
+        if "max" in node and val > node["max"]:
+            return False
+        return True
+    if kind == "enum":
+        return isinstance(val, str) and val in node["values"]
+    if kind == "list":
+        return isinstance(val, list) and all(_check_codex_schema_value(item, node["items"]) for item in val)
+    if kind in ("object", "map"):
+        return isinstance(val, dict)
+    if kind == "array_of_tables":
+        return False
+    return False
+
+
+def _most_specific_rule(path: str, rules: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Return the matching rule with the longest `path` (most specific path wins)."""
+    best: dict[str, Any] | None = None
+    best_len = -1
+    for rule in rules:
+        rpath = rule["path"]
+        if _path_matches_rule(path, rpath) and len(rpath) > best_len:
+            best = rule
+            best_len = len(rpath)
+    return best
+
+
+def check_agent_native_section(
+    variant: str,
+    section: str,
+    payload: dict[str, Any],
+    *,
+    active_features: set[str],
+    policy_tiers: set[str] | None = None,
+) -> tuple[list[str], list[str]]:
+    """Evaluate one agent_native_config section in strict priority order using reason_templates.
+
+    Priority order (stop at first matching tier per leaf, deduplicated to one error per matched rule):
+      0. Codex requirements legacy aliases (`feature_requirements`, `experimental_network`);
+      1. UG `reserved` (most specific path);
+      2. UG `conditionally_reserved` (when its feature is active, most specific path);
+      3. Kit-owned scalar or table (most specific path; strict-tier scalars refuse if strict active else warn);
+      4. Kit-refused array (most specific path);
+      5. Allowed add-only array type check (`claude_code.managed_settings`);
+      6. Codex TOML max depth (> 3) and 64-bit number bound (|v| >= 2^63, int or float);
+      7. Pinned Codex 0.166 requirements schema (unknown keys at every level, wrong types/enums).
+    Returns `(errors, warnings)` with exact unprefixed strings from `agent_native_ownership.json:reason_templates`.
+    """
+    spec = load_agent_native_ownership()
+    templates = spec["reason_templates"]
+    feature_labels = spec["feature_labels"]
+    ug_rules = ((spec.get("ug_ownership") or {}).get(variant) or {}).get(section) or []
+    kit_rules = ((spec.get("kit_policy") or {}).get(variant) or {}).get(section) or {}
+    req_schema = spec.get("codex_requirements_schema") or {}
+    codex_version = str(req_schema.get("codex_version", "0.166.0"))
+    req_aliases = req_schema.get("aliases") or {}
+    max_depth = int(spec.get("codex_max_depth", 3))
+    num_limit = int(spec.get("codex_number_abs_limit_exclusive", 2**53))
+
+    ug_reserved_rules = [r for r in ug_rules if r["class"] == "reserved"]
+    ug_cond_rules = [
+        r for r in ug_rules if r["class"] == "conditionally_reserved" and r.get("feature") in active_features
+    ]
+
+    kit_owned_rules: list[dict[str, Any]] = []
+    strict_scalar_rules: list[dict[str, Any]] = []
+    if variant == "claude_code" and section == "managed_settings":
+        for r in kit_rules.get("refused_scalars") or []:
+            if r.get("tier") != "tracing" or policy_tiers is None or "tracing" in policy_tiers:
+                kit_owned_rules.append(r)
+        for r in kit_rules.get("refused_tables") or []:
+            kit_owned_rules.append(r)
+        for r in kit_rules.get("strict_tier_scalars") or []:
+            if policy_tiers is not None and "strict" in policy_tiers:
+                kit_owned_rules.append(r)
+            else:
+                strict_scalar_rules.append(r)
+    elif variant == "codex":
+        kit_owned_rules.extend(kit_rules.get("refused_top_level_keys") or [])
+        kit_owned_rules.extend(kit_rules.get("refused_tables") or [])
+
+    kit_refused_arrays = kit_rules.get("refused_arrays") or []
+    allowed_arrays = {e["path"] for e in (kit_rules.get("allowed_add_only_arrays") or [])}
+
+    errors: list[str] = []
+    warnings: list[str] = []
+    emitted: set[tuple[str, str]] = set()
+
+    for segments, val in _iter_leaf_segments(payload):
+        leaf_path = ".".join(segments)
+
+        # 0. Codex requirements legacy aliases must be refused outright so they can't bypass ownership checks.
+        if variant == "codex" and section == "requirements" and segments[0] in req_aliases:
+            top_key = segments[0]
+            key = ("codex_alias", top_key)
+            if key not in emitted:
+                emitted.add(key)
+                errors.append(
+                    templates["codex_alias"].format(
+                        path=top_key,
+                        canonical=req_aliases[top_key],
+                        version=codex_version,
+                    )
+                )
+            continue
+
+        # 1. UG reserved (most specific path).
+        if (rule := _most_specific_rule(leaf_path, ug_reserved_rules)) is not None:
+            key = ("ug_reserved", rule["path"])
+            if key not in emitted:
+                emitted.add(key)
+                errors.append(templates["ug_reserved"].format(path=rule["path"], note=rule["note"]))
+            continue
+
+        # 2. UG conditionally_reserved (active feature, most specific path).
+        if (rule := _most_specific_rule(leaf_path, ug_cond_rules)) is not None:
+            key = ("ug_conditional", rule["path"])
+            if key not in emitted:
+                emitted.add(key)
+                feat = str(rule["feature"])
+                errors.append(
+                    templates["ug_conditional"].format(
+                        path=rule["path"],
+                        feature=feature_labels.get(feat, feat),
+                        note=rule["note"],
+                    )
+                )
+            continue
+
+        # 3. Kit-owned scalar or table (exact scalar or table prefix match, most specific path).
+        if (rule := _most_specific_rule(leaf_path, kit_owned_rules)) is not None:
+            key = ("kit_owned", rule["path"])
+            if key not in emitted:
+                emitted.add(key)
+                errors.append(
+                    templates["kit_owned"].format(
+                        path=rule["path"], file=rule["file"], reason=rule["reason"]
+                    )
+                )
+            continue
+
+        # 3b. Strict-tier scalar when strict tier is not active -> warn with kit_owned template.
+        if (rule := _most_specific_rule(leaf_path, strict_scalar_rules)) is not None:
+            key = ("kit_owned_warn", rule["path"])
+            if key not in emitted:
+                emitted.add(key)
+                warnings.append(
+                    templates["kit_owned"].format(
+                        path=rule["path"], file=rule["file"], reason=rule["reason"]
+                    )
+                )
+            continue
+
+        # 4. Kit-refused array (most specific path).
+        if (rule := _most_specific_rule(leaf_path, kit_refused_arrays)) is not None:
+            key = ("kit_refused_array", rule["path"])
+            if key not in emitted:
+                emitted.add(key)
+                errors.append(
+                    templates["kit_refused_array"].format(
+                        path=rule["path"], tier=rule["tier"], reason=rule["reason"]
+                    )
+                )
+            continue
+
+        # 5. Allowed add-only arrays must be lists when set.
+        if leaf_path in allowed_arrays and not isinstance(val, list):
+            key = ("array_type", leaf_path)
+            if key not in emitted:
+                emitted.add(key)
+                errors.append(f"{leaf_path} must be a JSON array")
+            continue
+
+        # 6. Codex TOML structural depth and 64-bit number range bounds.
+        if variant == "codex":
+            table_depth = len(segments) if isinstance(val, dict) else len(segments) - 1
+            if table_depth > max_depth:
+                offending = ".".join(segments[: max_depth + 1])
+                key = ("codex_max_depth", offending)
+                if key not in emitted:
+                    emitted.add(key)
+                    errors.append(templates["codex_max_depth"].format(path=offending, max_depth=max_depth))
+                continue
+            if _has_out_of_range_codex_number(val, num_limit):
+                key = ("codex_number_range", leaf_path)
+                if key not in emitted:
+                    emitted.add(key)
+                    errors.append(templates["codex_number_range"].format(path=leaf_path))
+                continue
+
+        # 7. Pinned Codex requirements schema check (refuse unknown keys at every level and wrong types/enums).
+        if variant == "codex" and section == "requirements":
+            node: dict[str, Any] = {"type": "object", "fields": req_schema.get("fields") or {}}
+            schema_failed = False
+            for idx, seg in enumerate(segments):
+                ntype = node["type"]
+                if ntype == "object":
+                    fields = node.get("fields") or {}
+                    if seg in fields:
+                        node = fields[seg]
+                    elif "extra_values" in node:
+                        node = node["extra_values"]
+                    else:
+                        unknown_path = ".".join(segments[: idx + 1])
+                        key = ("codex_unknown_key", unknown_path)
+                        if key not in emitted:
+                            emitted.add(key)
+                            errors.append(
+                                templates["codex_unknown_key"].format(version=codex_version, path=unknown_path)
+                            )
+                        schema_failed = True
+                        break
+                elif ntype == "map":
+                    node = node["values"]
+                else:
+                    parent_path = ".".join(segments[:idx])
+                    key = ("codex_type_error", parent_path)
+                    if key not in emitted:
+                        emitted.add(key)
+                        errors.append(
+                            templates["codex_type_error"].format(
+                                path=parent_path,
+                                version=codex_version,
+                                expected=_describe_codex_schema_type(node),
+                            )
+                        )
+                    schema_failed = True
+                    break
+            if not schema_failed and not _check_codex_schema_value(val, node):
+                key = ("codex_type_error", leaf_path)
+                if key not in emitted:
+                    emitted.add(key)
+                    errors.append(
+                        templates["codex_type_error"].format(
+                            path=leaf_path,
+                            version=codex_version,
+                            expected=_describe_codex_schema_type(node),
+                        )
+                    )
+
+    return errors, warnings
+
+
+def _check_codex_toml_value(
+    value: Any,
+    where: str,
+    *,
+    bare_key_re: re.Pattern[str] | None,
+    forbidden_substrings: tuple[str, ...],
+    allow_array_of_objects_to_schema: bool = False,
+    errors: list[str],
+) -> None:
+    """Validate that a Codex native JSON value can be safely serialized as TOML 1.0 by pure HCL."""
+    if value is None:
+        errors.append(f"{where} cannot be null (TOML has no null value)")
+        return
+    if type(value) is bool or type(value) is int or type(value) is float:
+        return
+    if isinstance(value, str):
+        for bad in forbidden_substrings:
+            if bad in value:
+                errors.append(f"{where} contains forbidden substring {bad!r} for Codex requirements.toml")
+        return
+    if isinstance(value, list):
+        for idx, item in enumerate(value):
+            if item is None:
+                errors.append(f"{where}[{idx}] cannot be null (TOML has no null value)")
+            elif isinstance(item, dict):
+                if not allow_array_of_objects_to_schema:
+                    errors.append(
+                        f"{where}[{idx}] cannot be an object inside an array (arrays of tables are not supported by the kit's TOML renderer)"
+                    )
+            else:
+                _check_codex_toml_value(
+                    item,
+                    f"{where}[{idx}]",
+                    bare_key_re=bare_key_re,
+                    forbidden_substrings=forbidden_substrings,
+                    allow_array_of_objects_to_schema=allow_array_of_objects_to_schema,
+                    errors=errors,
+                )
+        return
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if not isinstance(k, str) or not k:
+                continue
+            if bare_key_re is not None and not bare_key_re.fullmatch(k):
+                errors.append(
+                    f"{where}.{k}: key {k!r} must match {bare_key_re.pattern} (bare TOML key required by clients/install.sh)"
+                )
+            _check_codex_toml_value(
+                v,
+                f"{where}.{k}",
+                bare_key_re=bare_key_re,
+                forbidden_substrings=forbidden_substrings,
+                allow_array_of_objects_to_schema=allow_array_of_objects_to_schema,
+                errors=errors,
+            )
+
+
+def _path_matches_rule(path: str, rule_path: str) -> bool:
+    return path == rule_path or path.startswith(f"{rule_path}.")
+
+
+def validate_agent_native_config(
+    anc: Any,
+    *,
+    agent: str,
+    agent_cfg: dict[str, Any],
+    where: str,
+    env: str,
+    policy_tiers: set[str] | None = None,
+    errors: list[str],
+    warnings: list[str] | None = None,
+) -> None:
+    """Validate `enabled_agents[].config.agent_native_config` against UG ownership and kit policy precedence."""
+    spec = load_agent_native_ownership()
+    agent_meta = (spec.get("agents") or {}).get(agent)
+    if agent_meta is None:
+        errors.append(f"{env}: {where}.config.agent_native_config is not supported for {agent}")
+        return
+    if not isinstance(anc, dict):
+        errors.append(f"{env}: {where}.config.agent_native_config must be a JSON object")
+        return
+
+    _check_plain_json_value(anc, f"{where}.config.agent_native_config", allow_nested=True, errors=errors)
+    max_bytes = int(spec.get("max_bytes", MAX_AGENT_NATIVE_CONFIG_BYTES))
+    try:
+        encoded_len = len(json.dumps(anc, ensure_ascii=False).encode("utf-8"))
+    except (TypeError, ValueError):
+        encoded_len = 0
+    if encoded_len > max_bytes:
+        errors.append(
+            f"{env}: {where}.config.agent_native_config ({encoded_len} bytes) exceeds {max_bytes} bytes"
+        )
+
+    expected_variant = str(agent_meta["variant"])
+    allowed_sections = set(agent_meta["sections"])
+    if not anc:
+        errors.append(
+            f"{env}: {where}.config.agent_native_config must specify {expected_variant!r} (or clear agent_native_config)"
+        )
+        return
+    if extra_variants := sorted(set(anc.keys()) - {expected_variant}):
+        errors.append(
+            f"{env}: {where}.config.agent_native_config for {agent} only allows variant {expected_variant!r}, "
+            f"not {', '.join(extra_variants)}"
+        )
+    if expected_variant not in anc:
+        return
+
+    variant_obj = anc[expected_variant]
+    variant_where = f"{where}.config.agent_native_config.{expected_variant}"
+    if not isinstance(variant_obj, dict):
+        errors.append(f"{env}: {variant_where} must be a JSON object")
+        return
+    if not variant_obj:
+        errors.append(
+            f"{env}: {variant_where} must specify at least one of {sorted(allowed_sections)}"
+        )
+        return
+    if extra_sections := sorted(set(variant_obj.keys()) - allowed_sections):
+        errors.append(
+            f"{env}: {variant_where} has unsupported keys: {', '.join(extra_sections)} "
+            f"(allowed: {sorted(allowed_sections)})"
+        )
+
+    active_features = _active_ug_features(agent_cfg)
+    kit_sections = (spec.get("kit_policy") or {}).get(expected_variant) or {}
+
+    if expected_variant == "claude_code":
+        ms = variant_obj.get("managed_settings")
+        if ms is None:
+            return
+        sec_where = f"{variant_where}.managed_settings"
+        if not isinstance(ms, dict):
+            errors.append(f"{env}: {sec_where} must be a JSON object")
+            return
+        sec_errs, sec_warns = check_agent_native_section(
+            "claude_code",
+            "managed_settings",
+            ms,
+            active_features=active_features,
+            policy_tiers=policy_tiers,
+        )
+        for msg in sec_errs:
+            errors.append(f"{env}: {sec_where}: {msg}")
+        if warnings is not None:
+            for msg in sec_warns:
+                warnings.append(f"{env}: {sec_where}: {msg}")
+
+    elif expected_variant == "codex":
+        bare_re = re.compile(str(spec.get("codex_bare_key_regex", r"^[A-Za-z0-9_-]+$")))
+
+        for sec_name in ("config", "requirements"):
+            if sec_name not in variant_obj:
+                continue
+            sec_val = variant_obj[sec_name]
+            sec_where = f"{variant_where}.{sec_name}"
+            if not isinstance(sec_val, dict):
+                errors.append(f"{env}: {sec_where} must be a JSON object")
+                continue
+
+            kit_sec = kit_sections.get(sec_name) or {}
+            req_bare = bool(kit_sec.get("require_bare_keys", False))
+            forbidden_subs = tuple(kit_sec.get("forbidden_value_substrings") or ())
+
+            # TOML 1.0 / pure-HCL safety checks (no null, no arrays-of-objects, bare keys/substrings).
+            _check_codex_toml_value(
+                sec_val,
+                f"{env}: {sec_where}",
+                bare_key_re=bare_re if req_bare else None,
+                forbidden_substrings=forbidden_subs,
+                allow_array_of_objects_to_schema=(sec_name == "requirements"),
+                errors=errors,
+            )
+
+            sec_errs, sec_warns = check_agent_native_section(
+                "codex",
+                sec_name,
+                sec_val,
+                active_features=active_features,
+                policy_tiers=policy_tiers,
+            )
+            for msg in sec_errs:
+                errors.append(f"{env}: {sec_where}: {msg}")
+            if warnings is not None:
+                for msg in sec_warns:
+                    warnings.append(f"{env}: {sec_where}: {msg}")
 
 
 def load_json_no_duplicates(text: str, *, label: str = "coding-agent-config.json") -> Any:
@@ -344,6 +862,7 @@ def validate_coding_agent_config(
     codex_requirements_text: str | None = None,
     available_skills: Iterable[tuple[str, int] | str] | None = None,
     kill_switch_services: Iterable[str] | None = None,
+    policy_tiers: Iterable[str] | None = None,
     warnings: list[str] | None = None,
 ) -> list[str]:
     """Validate `coding-agent-config.json` against kit rules and return a list of human-readable errors."""
@@ -415,7 +934,11 @@ def validate_coding_agent_config(
                 errors.append(f"{env}: {where}.config must be a JSON object")
                 agent_static_models[agent] = None
                 continue
-            if extra_cfg_keys := sorted(set(agent_cfg.keys()) - ALLOWED_HARNESS_CONFIG_KEYS):
+            policy_tier_set = {str(t) for t in policy_tiers} if policy_tiers is not None else None
+            if "agent_native_settings" in agent_cfg:
+                legacy_msg = load_agent_native_ownership()["reason_templates"]["legacy"]
+                errors.append(f"{env}: {where}.config.{legacy_msg}")
+            if extra_cfg_keys := sorted(set(agent_cfg.keys()) - ALLOWED_HARNESS_CONFIG_KEYS - {"agent_native_settings"}):
                 errors.append(
                     f"{env}: {where}.config has unsupported keys: {', '.join(extra_cfg_keys)}"
                 )
@@ -529,24 +1052,18 @@ def validate_coding_agent_config(
                             tv, f"{where}.config.tracing.{tk}", allow_nested=False, errors=errors
                         )
 
-            # Per-harness agent_native_settings.
-            if "agent_native_settings" in agent_cfg:
-                ans = agent_cfg["agent_native_settings"]
-                if not isinstance(ans, dict):
-                    errors.append(f"{env}: {where}.config.agent_native_settings must be a JSON object")
-                else:
-                    _check_plain_json_value(
-                        ans, f"{where}.config.agent_native_settings", allow_nested=True, errors=errors
-                    )
-                    try:
-                        encoded_len = len(json.dumps(ans, ensure_ascii=False).encode("utf-8"))
-                    except (TypeError, ValueError):
-                        encoded_len = 0
-                    if encoded_len > MAX_AGENT_NATIVE_SETTINGS_BYTES:
-                        errors.append(
-                            f"{env}: {where}.config.agent_native_settings ({encoded_len} bytes) "
-                            f"exceeds {MAX_AGENT_NATIVE_SETTINGS_BYTES} bytes"
-                        )
+            # Per-harness agent_native_config (Unity Gateway managed native settings).
+            if "agent_native_config" in agent_cfg:
+                validate_agent_native_config(
+                    agent_cfg["agent_native_config"],
+                    agent=agent,
+                    agent_cfg=agent_cfg,
+                    where=where,
+                    env=env,
+                    policy_tiers=policy_tier_set,
+                    errors=errors,
+                    warnings=warnings,
+                )
 
     # Validate default_agent (optional; if present, must be allowed and enabled).
     if "default_agent" in cfg:
@@ -898,6 +1415,16 @@ def validate_repo_env(repo: Path, env: str, *, warnings: list[str] | None = None
         if isinstance(ks_doc, dict) and isinstance(ks_doc.get("killed_model_services"), list):
             kill_switch_services = [str(x) for x in ks_doc["killed_model_services"]]
 
+    client_path = repo / "config" / env / "client.json"
+    policy_tiers: list[str] | None = None
+    if client_path.is_file():
+        try:
+            client_doc = load_json_no_duplicates(client_path.read_text(encoding="utf-8"), label=str(client_path))
+        except ValueError:
+            client_doc = None
+        if isinstance(client_doc, dict) and isinstance(client_doc.get("policy_tiers"), list):
+            policy_tiers = [str(t) for t in client_doc["policy_tiers"]]
+
     req_path = repo / "policies" / "codex" / "standard" / "requirements.toml"
     codex_req = req_path.read_text(encoding="utf-8") if req_path.is_file() else None
     avail_skills = _collect_repo_skills(repo)
@@ -912,6 +1439,7 @@ def validate_repo_env(repo: Path, env: str, *, warnings: list[str] | None = None
         codex_requirements_text=codex_req,
         available_skills=avail_skills,
         kill_switch_services=kill_switch_services,
+        policy_tiers=policy_tiers,
         warnings=warnings,
     )
 

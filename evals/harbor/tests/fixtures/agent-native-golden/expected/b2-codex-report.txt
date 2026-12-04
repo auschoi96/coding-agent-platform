@@ -1,0 +1,7 @@
+Codex: would write
+  /etc/codex/requirements.toml
+    [applied] allow_login_shell
+    [applied] allow_appshots
+  /etc/codex/config.toml
+    [applied] model_reasoning_effort
+    [applied] history.persistence

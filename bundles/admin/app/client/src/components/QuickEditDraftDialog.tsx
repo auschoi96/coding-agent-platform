@@ -982,7 +982,7 @@ export function QuickEditDraftDialog({
                         <SelectItem value="http_headers">http_headers</SelectItem>
                         <SelectItem value="smart_routing">smart_routing</SelectItem>
                         <SelectItem value="tracing">tracing</SelectItem>
-                        <SelectItem value="agent_native_settings">agent_native_settings</SelectItem>
+                        <SelectItem value="agent_native_config">agent_native_config</SelectItem>
                       </SelectContent>
                     </Select>
                   </div>
@@ -1000,7 +1000,13 @@ export function QuickEditDraftDialog({
                       onChange={(e) => setSettingValueText(e.target.value)}
                       rows={4}
                       className="font-mono text-xs"
-                      placeholder='{"X-Custom-Header": "value"}'
+                      placeholder={
+                        settingKey === 'agent_native_config'
+                          ? agent === 'CODING_AGENT_CODEX'
+                            ? '{"codex": {"config": {"features": {"fast_mode": true}}}}'
+                            : '{"claude_code": {"managed_settings": {"cleanupPeriodDays": 14}}}'
+                          : '{"X-Custom-Header": "value"}'
+                      }
                     />
                   </div>
                 )}

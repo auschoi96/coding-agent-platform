@@ -4,6 +4,25 @@
 
 ---
 
+## Release R — Agent-native managed configuration
+
+### What's new
+- **Nested `agent_native_config` for Claude Code and Codex:** Publish harness-native settings directly inside `enabled_agents[].config.agent_native_config` — `claude_code.managed_settings` for Claude Code and `codex.config` / `codex.requirements` for Codex — through governed change sets with leaf-value secret redaction on approval cards.
+- **Automatic delivery on kit-installed machines (no `ug` re-pin required):** Terraform `modules/client-files` renders `claude_code.managed_settings` into `52-cap-agent-native.json` (loading after `50-cap-gateway.json` so Unity Gateway default overrides work, and before `55-`/`60-`/`65-`/`66-`/`70-`), renders `codex.config` into `policies/codex/<env>/config.toml` (`/etc/codex/config.toml`), and merges disjoint `codex.requirements` into `policies/codex/<env>/requirements.toml` (`/etc/codex/requirements.toml`). The existing installer and 15-minute updater deliver and clean up these files under `/etc/cap-kit/record`.
+- **Eval parity for Claude Code and Codex trials:** `52-cap-agent-native.json` flows automatically into Claude Code Harbor trials, and `cap-harbor-codex` now installs each environment's rendered `requirements.toml` and optional `config.toml` into every Databricks Sandbox trial (cleaning up stale `/etc/codex/config.toml` when unset).
+- **Shared Unity Gateway ownership, kit policy-precedence, and Codex 0.166.0 schema validation:** A single pinned spec validates both CLI/CI and Command Center edits in a fixed priority order, refusing Unity Gateway reserved keys (with Unity Gateway's own reason text), active conditionally reserved keys, kit-owned scalars/tables/Codex invariants, expanding Claude arrays (`permissions.allow`, `allowedMcpServers`, `strictKnownMarketplaces`, etc.), Codex numbers with `|v| > 2^53 - 1` (int or float, matching JSON/JS `Number.MAX_SAFE_INTEGER`), Codex tables deeper than 3 levels (which also fail Terraform rendering), Codex arrays of tables (such as `remote_sandbox_config` and `network_proxy.header_injections`), Codex requirements legacy aliases (`feature_requirements`, `experimental_network`), and unknown or mistyped Codex requirements keys at every nesting level against the pinned Codex 0.166.0 schema — while allowing append-only Claude deny/tightening arrays (`permissions.deny`, etc.).
+- **Pre-write Codex `config.toml` safety net in `clients/install.sh`:** Before writing changed Codex policy files, the installer stages the new `config.toml` into an isolated temporary `CODEX_HOME` and verifies it with the pinned Codex binary (`codex mcp list` from an empty working directory, skipping with a log line if Codex is not yet runnable). If Codex rejects the file, no Codex policy files are written, previous settings remain untouched, and a single notice is printed.
+
+### Behaviour changes
+- **Legacy `agent_native_settings` is removed:** Any config or change set using the untested flat `agent_native_settings` key is now refused with a migration message pointing to `agent_native_config.claude_code.managed_settings`.
+- **Codex eval Job reads per-environment requirements:** `cap-harbor-codex` now reads `policies/codex/<env>/requirements.toml` and optional `policies/codex/<env>/config.toml` from the clients volume instead of the static `policies/codex/standard` directory.
+- **Listing-based Codex policy fetch in `clients/install.sh`:** Presence of optional per-environment `config.toml` and fallback `requirements.toml` is now decided via `databricks fs ls` rather than parsing CLI error text.
+
+### Prerequisites
+- Nothing new to turn on: the **Unity Gateway Managed Configuration** preview is already a kit prerequisite (`docs/prerequisites.md`).
+
+---
+
 ## Release Q — Eval experience
 
 ### What's new

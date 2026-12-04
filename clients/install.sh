@@ -450,11 +450,12 @@ if [ -z "$VOLUME" ]; then
 fi
 CONFIG_TIME=$(json '((d.coding_agent_configs||[])[0]||{}).update_time' < "$STAGE/config.json")
 
+fetch_fail() {  # fetch_fail <volume path>: report an error already saved in $STAGE/err
+  if [ "$MODE" = update ]; then signin_notice "Can't read the admin's files ($1); sign in again: databricks auth login ${PROFILE:+--profile $PROFILE}"; exit 0; fi
+  die "can't read $VOLUME/$1: $(head -c 300 "$STAGE/err")"
+}
 fetch() {  # fetch <volume path> <local file>
-  if ! "${DB[@]}" fs cat "dbfs:$VOLUME/$1" > "$2" 2>"$STAGE/err"; then
-    if [ "$MODE" = update ]; then signin_notice "Can't read the admin's files ($1); sign in again: databricks auth login ${PROFILE:+--profile $PROFILE}"; exit 0; fi
-    die "can't read $VOLUME/$1: $(head -c 300 "$STAGE/err")"
-  fi
+  "${DB[@]}" fs cat "dbfs:$VOLUME/$1" > "$2" 2>"$STAGE/err" || fetch_fail "$1"
 }
 
 if [ -z "$SELF_DONE" ]; then self_update; fi
@@ -561,15 +562,21 @@ plan_policies() {
     done
     fetch "policies/codex/$ENV_NAME/managed_config.toml" "$STAGE/codex/managed_config.toml"
     fetch "policies/codex/$ENV_NAME/model-catalog.json" "$STAGE/codex/model-catalog.json"
-    local req_src="policies/codex/$ENV_NAME/requirements.toml"
-    if "${DB[@]}" fs cat "dbfs:$VOLUME/$req_src" > "$STAGE/codex/requirements.toml" 2>"$STAGE/err"; then
-      :
-    elif grep -q -E 'RESOURCE_DOES_NOT_EXIST|[Nn]o such file or directory|(^|[^0-9A-Za-z])404([^0-9A-Za-z]|$)|NOT_FOUND' "$STAGE/err"; then
-      req_src="policies/codex/standard/requirements.toml"
-      fetch "$req_src" "$STAGE/codex/requirements.toml"
-    else
-      fetch "$req_src" "$STAGE/codex/requirements.toml"
+    if ! "${DB[@]}" fs ls "dbfs:$VOLUME/policies/codex/$ENV_NAME" > "$STAGE/codex_ls" 2>"$STAGE/err"; then
+      fetch_fail "policies/codex/$ENV_NAME"
     fi
+    if grep -qx 'config\.toml' "$STAGE/codex_ls"; then
+      fetch "policies/codex/$ENV_NAME/config.toml" "$STAGE/codex/config.toml"
+    else
+      rm -f "$STAGE/codex/config.toml"
+    fi
+    local req_src
+    if grep -qx 'requirements\.toml' "$STAGE/codex_ls"; then
+      req_src="policies/codex/$ENV_NAME/requirements.toml"
+    else
+      req_src="policies/codex/standard/requirements.toml"
+    fi
+    fetch "$req_src" "$STAGE/codex/requirements.toml"
     verify_codex_requirements "$STAGE/codex/requirements.toml" "$req_src"
     local f
     for f in "$STAGE"/claude/*; do [ -e "$f" ] || continue; add_policy "$f" "$CLAUDE_DIR/$(basename "$f")"; done
@@ -763,10 +770,115 @@ if [ "$(state_get config)" != "at:$CONFIG_TIME" ]; then
   state_set config "at:$CONFIG_TIME"
 fi
 
+filter_not_prefix() {  # filter_not_prefix <|-led list> <prefix>: drop items starting with <prefix>
+  local out="" item
+  while IFS= read -r item; do
+    [ -n "$item" ] || continue
+    case "$item" in "$2"*) ;; *) out="$out|$item" ;; esac
+  done <<< "$(printf '%s\n' "$1" | tr '|' '\n')"
+  printf '%s' "$out"
+}
+verify_codex_config() {  # verify_codex_config <staged config.toml>: pre-write check via pinned codex; 0=ok/skipped, 1=rejected
+  local cfg="$1" codex_bin="$LOCAL/bin/codex" ver_out ver probe_home probe_cwd rc err_line
+  CODEX_CHECK_ERR=""
+  if [ ! -x "$codex_bin" ]; then
+    log "skipping Codex config.toml check: $codex_bin is not executable"
+    return 0
+  fi
+  if ! ver_out=$("$codex_bin" --version 2>/dev/null); then
+    log "skipping Codex config.toml check: $codex_bin --version failed"
+    return 0
+  fi
+  ver=$(printf '%s\n' "$ver_out" | grep -o -E '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
+  [ -n "$ver" ] || ver="${CODEX:-unknown}"
+  probe_home=$(mktemp -d "${STAGE}/codex-home.XXXXXX")
+  probe_cwd=$(mktemp -d "${STAGE}/codex-cwd.XXXXXX")
+  cp "$cfg" "$probe_home/config.toml"
+  rc=0
+  (cd "$probe_cwd" && CODEX_HOME="$probe_home" "$codex_bin" mcp list >/dev/null 2>"$STAGE/codex-check.err") || rc=$?
+  rm -rf "$probe_home" "$probe_cwd"
+  if [ "$rc" != 0 ]; then
+    err_line=$(awk -v probe="$probe_home" '
+      function clean(s, idx) {
+        sub(/^[0-9]+:[[:space:]]*/, "", s)
+        sub(/^[^[:space:]]*config\.toml:[0-9]+:[0-9]+:[[:space:]]*/, "", s)
+        if (probe != "") {
+          while ((idx = index(s, probe "/")) > 0) s = substr(s, 1, idx - 1) substr(s, idx + length(probe) + 1)
+          while ((idx = index(s, probe)) > 0) s = substr(s, 1, idx - 1) substr(s, idx + length(probe))
+        }
+        gsub(/\/tmp\/[^[:space:]:,;"\047]+/, "", s)
+        sub(/^[[:space:]]+/, "", s)
+        sub(/[[:space:]]+$/, "", s)
+        return s
+      }
+      { sub(/\r$/, ""); sub(/^[[:space:]]+/, "") }
+      /^WARNING:/ { next }
+      /^$/ { in_caused = 0; taking = 0; next }
+      /^Caused by:/ {
+        rest = $0
+        sub(/^Caused by:[[:space:]]*/, "", rest)
+        if (rest != "") { caused = clean(rest); in_caused = 0; taking = 0 }
+        else { in_caused = 1; taking = 0 }
+        next
+      }
+      in_caused {
+        if ($0 ~ /^[0-9]+:[[:space:]]*/) {
+          if (caused == "") {
+            caused = clean($0)
+            taking = 1
+          } else {
+            taking = 0
+            in_caused = 0
+          }
+          next
+        }
+        if ($0 ~ /^\|/ || $0 ~ /^[0-9]+[[:space:]]*\|/) {
+          taking = 0
+          next
+        }
+        if (caused == "") {
+          caused = clean($0)
+          taking = 1
+        } else if (taking) {
+          c = clean($0)
+          if (c != "") caused = caused " " c
+        }
+        next
+      }
+      !first { first = clean($0) }
+      END { if (caused != "") print caused; else if (first != "") print first }
+    ' "$STAGE/codex-check.err" | head -c 300)
+    [ -n "$err_line" ] || err_line="exit status $rc"
+    CODEX_CHECK_ERR="the admin's Codex settings were rejected by Codex $ver: $err_line; kept the previous settings"
+    return 1
+  fi
+  return 0
+}
 # The policy files, written under the machine lock with the record read again. Every file a takeover replaces is kept under a name of
 # its own; the record keeps the newest.
 write_policies() {
-  local t s sha bak name stamp
+  local t s sha bak name stamp codex_rejected=0
+  if [ -f "$STAGE/codex/config.toml" ]; then
+    case "$P_CHANGED|$P_STALE|" in
+      *"|/etc/codex/"*)
+        if ! verify_codex_config "$STAGE/codex/config.toml"; then
+          codex_rejected=1
+          P_WANTED=$(filter_not_prefix "$P_WANTED" "/etc/codex/")
+          P_CHANGED=$(filter_not_prefix "$P_CHANGED" "/etc/codex/")
+          P_STALE=$(filter_not_prefix "$P_STALE" "/etc/codex/")
+          P_FOREIGN=$(filter_not_prefix "$P_FOREIGN" "/etc/codex/")
+          if [ "$MODE" = update ]; then
+            notify_once notified "codex-rejected:$P_DIGEST" "$CODEX_CHECK_ERR"
+          else
+            notify "$CODEX_CHECK_ERR"
+          fi
+        fi
+        ;;
+    esac
+  fi
+  if [ -z "$P_CHANGED$P_STALE$P_FOREIGN" ]; then
+    return 0
+  fi
   SUDO=$(machine_sudo) || die "the policy files need sudo, which this run doesn't have: run the installer again in a terminal (the tools are installed)"
   machine_lock || die "the machine-wide record is being changed by another run: run the installer again later"
   rec_load
@@ -800,7 +912,7 @@ write_policies() {
   done <<< "$(printf '%s\n' "$P_STALE" | tr '|' '\n')"
   rec_commit
   machine_unlock
-  state_set notified ""
+  if [ "$codex_rejected" = 0 ]; then state_set notified ""; fi
 }
 # Identical files the record doesn't know yet: recorded, when sudo is cached or we're root. Never a prompt, and a failure is a
 # warning, not an exit (the install is done by now).

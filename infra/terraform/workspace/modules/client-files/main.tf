@@ -41,10 +41,13 @@ locals {
   claude = lookup(local.agents, "CODING_AGENT_CLAUDE_CODE", null)
   codex  = lookup(local.agents, "CODING_AGENT_CODEX", null)
 
-  claude_models   = try(local.claude.models.model_services, [])
-  claude_defaults = try(local.claude.default_models, {})
-  codex_models    = try(local.codex.models.model_services, [])
-  mcp_servers     = try(local.config.mcp_servers.names, [])
+  claude_models             = try(local.claude.models.model_services, [])
+  claude_defaults           = try(local.claude.default_models, {})
+  claude_native_settings    = try(local.claude.agent_native_config.claude_code.managed_settings, {})
+  codex_models              = try(local.codex.models.model_services, [])
+  codex_native_config       = try(local.codex.agent_native_config.codex.config, {})
+  codex_native_requirements = try(local.codex.agent_native_config.codex.requirements, {})
+  mcp_servers               = try(local.config.mcp_servers.names, [])
 
   # A service's picker label: model_labels by its short name, else the name itself ("coding_default" becomes "Coding default").
   short = { for m in distinct(concat(local.claude_models, local.codex_models)) : m => reverse(split(".", m))[0] }
@@ -80,45 +83,91 @@ locals {
     [for d in distinct(local.mcp_dashed) : "${d} (two servers share it once dots become dashes)" if length([for x in local.mcp_dashed : x if x == d]) > 1],
   )
 
+  # The pure-HCL Codex TOML renderer supports table nesting up to depth 3; deeper tables must fail rendering rather than silently drop.
+  codex_native_problems = concat(
+    flatten([
+      for k1 in try(keys(local.codex_native_config), []) : [
+        for k2 in try(keys(local.codex_native_config[k1]), []) : [
+          for k3 in try(keys(local.codex_native_config[k1][k2]), []) : [
+            for k4 in try(keys(local.codex_native_config[k1][k2][k3]), []) :
+            "codex.config.${k1}.${k2}.${k3}.${k4} (exceeds maximum Codex TOML table nesting depth of 3)"
+            if can(keys(local.codex_native_config[k1][k2][k3][k4]))
+          ]
+        ]
+      ]
+    ]),
+    flatten([
+      for k1 in try(keys(local.codex_native_requirements), []) : [
+        for k2 in try(keys(local.codex_native_requirements[k1]), []) : [
+          for k3 in try(keys(local.codex_native_requirements[k1][k2]), []) : [
+            for k4 in try(keys(local.codex_native_requirements[k1][k2][k3]), []) :
+            "codex.requirements.${k1}.${k2}.${k3}.${k4} (exceeds maximum Codex TOML table nesting depth of 3)"
+            if can(keys(local.codex_native_requirements[k1][k2][k3][k4]))
+          ]
+        ]
+      ]
+    ]),
+  )
+
   default_env = [for k in ["opus", "sonnet", "haiku"] : {
     key   = "ANTHROPIC_DEFAULT_${upper(k)}_MODEL"
     value = local.claude_defaults["default_${k}_model"]
   } if lookup(local.claude_defaults, "default_${k}_model", null) != null]
 
-  claude_files = local.claude == null ? {} : {
-    "policies/claude/${var.environment}/managed-settings.d/50-cap-gateway.json" = templatefile("${path.module}/templates/50-cap-gateway.json.tftpl", {
-      host        = local.host
-      model       = lookup(local.claude_defaults, "default_model", try(local.claude_models[0], ""))
-      default_env = local.default_env
-      models      = local.claude_models
-      labels      = local.label
-    })
-    "policies/claude/${var.environment}/managed-settings.d/55-cap-mcp.json" = templatefile("${path.module}/templates/55-cap-mcp.json.tftpl", {
-      servers = [for n in local.mcp_servers : replace(n, ".", "-")]
-    })
-    "policies/claude/tracing/${var.environment}/managed-settings.d/66-cap-mlflow-tracing-${var.environment}.json" = templatefile(
-      "${path.module}/templates/66-cap-mlflow-tracing.json.tftpl", { kit_folder = local.kit_folder, catalog = local.catalog }
-    )
-  }
+  claude_files = local.claude == null ? {} : merge(
+    {
+      "policies/claude/${var.environment}/managed-settings.d/50-cap-gateway.json" = templatefile("${path.module}/templates/50-cap-gateway.json.tftpl", {
+        host        = local.host
+        model       = lookup(local.claude_defaults, "default_model", try(local.claude_models[0], ""))
+        default_env = local.default_env
+        models      = local.claude_models
+        labels      = local.label
+      })
+      "policies/claude/${var.environment}/managed-settings.d/55-cap-mcp.json" = templatefile("${path.module}/templates/55-cap-mcp.json.tftpl", {
+        servers = [for n in local.mcp_servers : replace(n, ".", "-")]
+      })
+      "policies/claude/tracing/${var.environment}/managed-settings.d/66-cap-mlflow-tracing-${var.environment}.json" = templatefile(
+        "${path.module}/templates/66-cap-mlflow-tracing.json.tftpl", { kit_folder = local.kit_folder, catalog = local.catalog }
+      )
+    },
+    can(keys(local.claude_native_settings)) && length(keys(local.claude_native_settings)) > 0 ? {
+      "policies/claude/${var.environment}/managed-settings.d/52-cap-agent-native.json" = "${jsonencode(local.claude_native_settings)}\n"
+    } : {},
+  )
   files = merge(local.claude_files, local.codex_files)
-  codex_files = local.codex == null || length(local.codex_uncovered) > 0 || length(local.mcp_problems) > 0 ? {} : {
-    "policies/codex/${var.environment}/managed_config.toml" = templatefile("${path.module}/templates/managed_config.toml.tftpl", {
-      environment = var.environment
-      host        = local.host
-      servers     = [for n in local.mcp_servers : { name = replace(n, ".", "-"), uc_name = n }]
-    })
-    "policies/codex/${var.environment}/model-catalog.json" = templatefile("${path.module}/templates/model-catalog.json.tftpl", {
-      entries = [for e in local.codex_entries : templatefile("${path.module}/templates/codex-models/${e.backing}.json.tftpl", {
-        slug    = e.model
-        label   = local.label[e.model]
-        service = e.service
-      })]
-    })
-    "policies/codex/${var.environment}/requirements.toml" = templatefile("${path.module}/templates/codex-requirements.toml.tftpl", {
-      environment = var.environment
-      servers     = sort(local.mcp_dashed)
-    })
-  }
+  codex_files = local.codex == null || length(local.codex_uncovered) > 0 || length(local.mcp_problems) > 0 ? {} : merge(
+    {
+      "policies/codex/${var.environment}/managed_config.toml" = templatefile("${path.module}/templates/managed_config.toml.tftpl", {
+        environment = var.environment
+        host        = local.host
+        servers     = [for n in local.mcp_servers : { name = replace(n, ".", "-"), uc_name = n }]
+      })
+      "policies/codex/${var.environment}/model-catalog.json" = templatefile("${path.module}/templates/model-catalog.json.tftpl", {
+        entries = [for e in local.codex_entries : templatefile("${path.module}/templates/codex-models/${e.backing}.json.tftpl", {
+          slug    = e.model
+          label   = local.label[e.model]
+          service = e.service
+        })]
+      })
+      "policies/codex/${var.environment}/requirements.toml" = templatefile("${path.module}/templates/codex-requirements.toml.tftpl", {
+        environment = var.environment
+        servers     = sort(local.mcp_dashed)
+        admin_top = can(keys(local.codex_native_requirements)) && length(keys(local.codex_native_requirements)) > 0 ? templatefile(
+          "${path.module}/templates/codex-toml-top.tftpl", { doc = local.codex_native_requirements }
+        ) : ""
+        admin_tables = can(keys(local.codex_native_requirements)) && length(keys(local.codex_native_requirements)) > 0 ? templatefile(
+          "${path.module}/templates/codex-toml-tables.tftpl", { doc = local.codex_native_requirements }
+        ) : ""
+      })
+    },
+    can(keys(local.codex_native_config)) && length(keys(local.codex_native_config)) > 0 ? {
+      "policies/codex/${var.environment}/config.toml" = templatefile("${path.module}/templates/codex-config.toml.tftpl", {
+        environment  = var.environment
+        admin_top    = templatefile("${path.module}/templates/codex-toml-top.tftpl", { doc = local.codex_native_config })
+        admin_tables = templatefile("${path.module}/templates/codex-toml-tables.tftpl", { doc = local.codex_native_config })
+      })
+    } : {},
+  )
 }
 
 output "files" {
@@ -134,4 +183,9 @@ output "mcp_problems" {
 output "codex_uncovered" {
   description = "Codex services whose backing model has no catalog entry template; the workspace module fails the plan on any."
   value       = local.codex_uncovered
+}
+
+output "codex_native_problems" {
+  description = "Codex agent_native_config entries the pure-HCL TOML renderer cannot safely serialize (such as depth > 3 tables); the workspace module fails the plan on any."
+  value       = local.codex_native_problems
 }

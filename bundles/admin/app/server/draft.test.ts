@@ -35,6 +35,7 @@ import {
   prepareKillModelServiceDraft,
   prepareRestoreModelServiceDraft,
   prepareSetHarnessModelsDraft,
+  prepareSetHarnessSettingsDraft,
   prepareSetModelServiceUsersDraft,
   registerDraftRoutes,
   validateEditEvalSuiteDraftInput,
@@ -2814,5 +2815,48 @@ describe('Ext 1 v3 draft preparers: pilot_model_service_users bidirectional & li
         },
       })
     ).rejects.toThrow(/add_to_extra_model_services=true/);
+  });
+
+  it('E13: prepareSetHarnessSettingsDraft refuses legacy agent_native_settings with migration error and accepts valid agent_native_config', async () => {
+    const kitYaml = 'catalog: "cat"\nterraform:\n  extra_model_services: []\n';
+    const cacJson = JSON.stringify({
+      default_agent: 'CODING_AGENT_CLAUDE_CODE',
+      enabled_agents: [
+        {
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          config: {
+            models: { model_services: ['cat.cap_gateway.coding_default'] },
+            default_models: { default_model: 'cat.cap_gateway.coding_default' },
+          },
+        },
+      ],
+    });
+    await expect(
+      prepareSetHarnessSettingsDraft({
+        catalog: 'cat',
+        target: 'prod',
+        kitFolder: '/Workspace/kit',
+        apiCall: makeExt1Api(),
+        runSql: makeExt1Sql(kitYaml, cacJson),
+        changeId: 'e13-legacy-refused',
+        agent: 'CODING_AGENT_CLAUDE_CODE',
+        key: 'agent_native_settings',
+        value: { cleanupPeriodDays: 14 },
+      })
+    ).rejects.toThrow(/agent_native_settings is removed; move its keys under agent_native_config/);
+
+    const ok = await prepareSetHarnessSettingsDraft({
+      catalog: 'cat',
+      target: 'prod',
+      kitFolder: '/Workspace/kit',
+      apiCall: makeExt1Api(),
+      runSql: makeExt1Sql(kitYaml, cacJson),
+      changeId: 'e13-valid-native',
+      agent: 'CODING_AGENT_CLAUDE_CODE',
+      key: 'agent_native_config',
+      value: { claude_code: { managed_settings: { cleanupPeriodDays: 14 } } },
+    });
+    expect(ok.changeId).toBe('e13-valid-native');
+    expect(ok.diffLines[0].path).toBe('enabled_agents[CODING_AGENT_CLAUDE_CODE].config.agent_native_config');
   });
 });

@@ -290,10 +290,10 @@ def codex_managed_config(host: str, token_command: str, mcp_servers: list[dict[s
 
 
 def codex_trial_requirements(tier_file: Path, mcp_servers: list[dict[str, str]]) -> str:
-    """Adapt policies/codex/standard/requirements.toml for trials: keep every policy requirement intact and replace developer `ug`
+    """Adapt policies/codex/<env>/requirements.toml for trials: keep every policy requirement intact and replace developer `ug`
     MCP identities with exact Streamable HTTP URL identities for the trial's MCP servers (or an empty allowlist when none)."""
     if not tier_file.is_file():
-        raise ValueError(f"{tier_file} is missing: has Terraform published policies/codex/standard to the clients volume?")
+        raise ValueError(f"{tier_file} is missing: has Terraform published policies/codex/<env> to the clients volume?")
     raw = tier_file.read_text(encoding="utf-8")
     tomllib.loads(raw)
     kept: list[str] = []
@@ -331,8 +331,9 @@ def write_codex_trial_settings(
     token_command: str,
     model_catalog: Path,
     mcp_servers: list[dict[str, str]],
+    codex_config: Path | None = None,
 ) -> Path:
-    """Write Codex's trial managed_config.toml and snapshot model-catalog.json once for the run."""
+    """Write Codex's trial managed_config.toml, snapshot model-catalog.json, and (when published) snapshot config.toml once for the run."""
     if not model_catalog.is_file():
         raise ValueError(f"{model_catalog} is missing: has Terraform published policies/codex/<env>/model-catalog.json?")
     catalog_bytes = model_catalog.read_bytes()
@@ -342,6 +343,11 @@ def write_codex_trial_settings(
     out.mkdir(parents=True, exist_ok=True)
     (out / "managed_config.toml").write_text(codex_managed_config(host, token_command, mcp_servers), encoding="utf-8")
     (out / "model-catalog.json").write_bytes(catalog_bytes)
+    cfg_src = codex_config if codex_config is not None else (model_catalog.parent / "config.toml")
+    if cfg_src.is_file():
+        cfg_text = cfg_src.read_text(encoding="utf-8")
+        tomllib.loads(cfg_text)
+        (out / "config.toml").write_text(cfg_text, encoding="utf-8")
     return out
 
 
@@ -688,14 +694,22 @@ def plan_arm(a, arm, mcp: list[str], skill_dirs: list[Path], with_tier: bool, ho
     extra_eks: list[str] = []
     if a.agent == "codex":
         trial_servers = trial_mcp(host, mcp)
+        codex_cfg_arg = Path(a.codex_config) if getattr(a, "codex_config", None) else None
         codex_out = write_codex_trial_settings(
-            local_out / "codex-settings", host, token_command, Path(a.codex_model_catalog), trial_servers
+            local_out / "codex-settings",
+            host,
+            token_command,
+            Path(a.codex_model_catalog),
+            trial_servers,
+            codex_config=codex_cfg_arg,
         )
         settings_dirs.append(str(codex_out))
         extra_eks += [
             f"codex_managed_config={codex_out / 'managed_config.toml'}",
             f"codex_model_catalog={codex_out / 'model-catalog.json'}",
         ]
+        if (codex_out / "config.toml").is_file():
+            extra_eks.append(f"codex_config={codex_out / 'config.toml'}")
         if with_tier:
             tier_out = write_codex_policy_tier(Path(a.policy_tier), local_out / "codex-policy-tier", trial_servers)
             settings_dirs.append(str(tier_out))
@@ -917,6 +931,8 @@ def main() -> int:
                                                 "the developer sign-in")
     p.add_argument("--codex-model-catalog", help="The environment's rendered Codex model-catalog.json on the clients volume "
                                                  "(policies/codex/<env>/model-catalog.json); required for codex trials")
+    p.add_argument("--codex-config", help="Optional path to the environment's rendered Codex config.toml on the clients volume "
+                                          "(policies/codex/<env>/config.toml); installed at /etc/codex/config.toml when present")
     p.add_argument("--trial-secret", required=True, help="Full name of the UC secret with cap-trial's OAuth secret: trials' Sandboxes are created as cap-trial")
     p.add_argument("--trial-client-id", required=True, help="cap-trial's application ID")
     p.add_argument("--policy-tier", help="Directory of the kit policy tier (Claude Code drop-ins or Codex requirements.toml), installed unless the variant drops it")

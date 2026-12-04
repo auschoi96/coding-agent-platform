@@ -15,9 +15,11 @@
 
 import { createHash } from 'node:crypto';
 import posixPath from 'node:path/posix';
+import { AGENT_NATIVE_OWNERSHIP_SPEC, legacyAgentNativeSettingsError } from '../shared/agent-native-ownership';
 import { isForbiddenUnicodeCodePoint } from '../shared/change-types';
 import type { PriceEntry } from '../shared/cost-preview';
 import type { InputEditDiffLine, SkillOverlayFilePreview } from '../shared/assistant-types';
+import { validateAgentNativeConfig } from './agent-native-config';
 import {
   PLAIN_CATALOG_RE,
   classifyDatabricksError,
@@ -187,15 +189,15 @@ export const ALLOWED_HARNESS_CONFIG_KEYS: ReadonlySet<string> = new Set([
   'http_headers',
   'smart_routing',
   'tracing',
-  'agent_native_settings',
+  'agent_native_config',
 ]);
 export const HARNESS_SETTING_KEYS: ReadonlySet<string> = new Set([
   'http_headers',
   'smart_routing',
   'tracing',
-  'agent_native_settings',
+  'agent_native_config',
 ]);
-export type HarnessSettingKey = 'http_headers' | 'smart_routing' | 'tracing' | 'agent_native_settings';
+export type HarnessSettingKey = 'http_headers' | 'smart_routing' | 'tracing' | 'agent_native_config';
 
 export const CLAUDE_DEFAULT_MODEL_KEYS: ReadonlySet<string> = new Set([
   'default_model',
@@ -498,7 +500,9 @@ export function typeTag(value: unknown): string {
 
 export function isJsonScalar(value: unknown): value is JsonScalar {
   if (typeof value === 'string' || typeof value === 'boolean') return true;
-  if (typeof value === 'number') return Number.isFinite(value);
+  if (typeof value === 'number') {
+    return Number.isFinite(value) && Math.abs(value) < AGENT_NATIVE_OWNERSHIP_SPEC.codex_number_abs_limit_exclusive;
+  }
   return false;
 }
 
@@ -527,8 +531,10 @@ function checkFiniteAndSafeKeys(obj: unknown, where: string): void {
     return;
   }
   if (typeof obj === 'number') {
-    if (!Number.isFinite(obj)) {
-      throw new InputEditError(`non-finite number at ${where}`);
+    if (!Number.isFinite(obj) || Math.abs(obj) >= AGENT_NATIVE_OWNERSHIP_SPEC.codex_number_abs_limit_exclusive) {
+      throw new InputEditError(
+        AGENT_NATIVE_OWNERSHIP_SPEC.reason_templates.codex_number_range.replace('{path}', where)
+      );
     }
     return;
   }
@@ -2903,6 +2909,9 @@ export function validateEditCodingAgentConfigOps(rawPayload: unknown): {
       if (typeof entry.agent !== 'string' || !AGENT_NAME_RE.test(entry.agent)) {
         throw new InputEditError(`${where}: invalid agent ${JSON.stringify(entry.agent)}`);
       }
+      if (entry.key === AGENT_NATIVE_OWNERSHIP_SPEC.legacy_key) {
+        throw new InputEditError(`${where}: ${AGENT_NATIVE_OWNERSHIP_SPEC.reason_templates.legacy}`);
+      }
       if (typeof entry.key !== 'string' || !HARNESS_SETTING_KEYS.has(entry.key)) {
         throw new InputEditError(
           `${where}: invalid setting key ${JSON.stringify(entry.key)}; expected ${[...HARNESS_SETTING_KEYS].sort().join(', ')}`
@@ -2924,6 +2933,9 @@ export function validateEditCodingAgentConfigOps(rawPayload: unknown): {
       }
       if (typeof entry.agent !== 'string' || !AGENT_NAME_RE.test(entry.agent)) {
         throw new InputEditError(`${where}: invalid agent ${JSON.stringify(entry.agent)}`);
+      }
+      if (entry.key === AGENT_NATIVE_OWNERSHIP_SPEC.legacy_key) {
+        throw new InputEditError(`${where}: ${AGENT_NATIVE_OWNERSHIP_SPEC.reason_templates.legacy}`);
       }
       if (typeof entry.key !== 'string' || !HARNESS_SETTING_KEYS.has(entry.key)) {
         throw new InputEditError(
@@ -3098,6 +3110,9 @@ function validateResultingCodingAgentConfig(
     if (!isPlainObject(agentCfg)) {
       throw new InputEditError(`${where}.config must be a JSON object`);
     }
+    if (AGENT_NATIVE_OWNERSHIP_SPEC.legacy_key in agentCfg) {
+      throw new InputEditError(legacyAgentNativeSettingsError(where));
+    }
     const extraCfgKeys = Object.keys(agentCfg)
       .filter((k) => !ALLOWED_HARNESS_CONFIG_KEYS.has(k))
       .sort();
@@ -3223,17 +3238,29 @@ function validateResultingCodingAgentConfig(
       }
     }
 
-    if ('agent_native_settings' in agentCfg && agentCfg.agent_native_settings !== undefined) {
-      if (!isPlainObject(agentCfg.agent_native_settings)) {
-        throw new InputEditError(`${where}.config.agent_native_settings must be a JSON object`);
-      }
-      checkPlainJsonValue(agentCfg.agent_native_settings, `${where}.config.agent_native_settings`, true);
-      const byteLen = Buffer.byteLength(JSON.stringify(agentCfg.agent_native_settings), 'utf8');
-      if (byteLen > MAX_AGENT_NATIVE_SETTINGS_BYTES) {
-        throw new InputEditError(
-          `${where}.config.agent_native_settings (${byteLen} bytes) exceeds ${MAX_AGENT_NATIVE_SETTINGS_BYTES} bytes`
-        );
-      }
+    if ('agent_native_config' in agentCfg && agentCfg.agent_native_config !== undefined) {
+      const modelsObj = isPlainObject(agentCfg.models) ? agentCfg.models : null;
+      const hasModels =
+        (modelsObj && Array.isArray(modelsObj.model_services) && modelsObj.model_services.length > 0) ||
+        (modelsObj && Array.isArray(modelsObj.sources) && modelsObj.sources.length > 0);
+      const smartRoutingObj = isPlainObject(agentCfg.smart_routing) ? agentCfg.smart_routing : null;
+      const hasSmartRouting = Boolean(smartRoutingObj && smartRoutingObj.enabled === true);
+      const tracingObj = isPlainObject(agentCfg.tracing) ? agentCfg.tracing : null;
+      const hasTracing = Boolean(tracingObj && Object.keys(tracingObj).length > 0);
+      validateAgentNativeConfig({
+        agent,
+        value: agentCfg.agent_native_config,
+        where: `${where}.config.agent_native_config`,
+        activeFeatures: {
+          models: Boolean(hasModels),
+          tracing: hasTracing,
+          smartRouting: hasSmartRouting,
+        },
+        checkPlainJson: checkPlainJsonValue,
+        onError: (msg) => {
+          throw new InputEditError(msg);
+        },
+      });
     }
   }
 

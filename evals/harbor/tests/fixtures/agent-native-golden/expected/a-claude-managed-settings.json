@@ -1,0 +1,64 @@
+{
+  "alwaysThinkingEnabled": true,
+  "apiKeyHelper": "/opt/ugtools/bin/ug auth-token --host https://example.invalid",
+  "availableModels": [
+    "austin_choi_coding_agent_sandbox.cap_gateway.coding_default",
+    "austin_choi_coding_agent_sandbox.cap_gateway.coding_fast",
+    "austin_choi_coding_agent_sandbox.cap_gateway.coding_opus"
+  ],
+  "enabledPlugins": {
+    "ug-smart-router-recipe@ucode-managed": true
+  },
+  "enforceAvailableModels": true,
+  "env": {
+    "ANTHROPIC_API_KEY": "",
+    "ANTHROPIC_AUTH_TOKEN": "",
+    "ANTHROPIC_BASE_URL": "https://example.invalid/ai-gateway/anthropic",
+    "ANTHROPIC_CUSTOM_HEADERS": "x-databricks-use-coding-agent-mode: true\nUser-Agent: ucode/0.2.1+383.g1d6e0ab claude/2.1.312 (linux ubuntu-24.04; arm64)",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "austin_choi_coding_agent_sandbox.cap_gateway.coding_fast",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "austin_choi_coding_agent_sandbox.cap_gateway.coding_opus",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "austin_choi_coding_agent_sandbox.cap_gateway.coding_default",
+    "CLAUDE_CODE_API_KEY_HELPER_TTL_MS": "900000",
+    "CLAUDE_CODE_USE_BEDROCK": "",
+    "CLAUDE_CODE_USE_GATEWAY": "1",
+    "CLAUDE_CODE_USE_VERTEX": "",
+    "ENABLE_PROMPT_CACHING_1H": "1",
+    "ENABLE_TOOL_SEARCH": "true"
+  },
+  "extraKnownMarketplaces": {
+    "ucode-managed": {
+      "source": {
+        "path": "/etc/claude-code/ucode-plugins",
+        "source": "directory"
+      }
+    }
+  },
+  "modelPicker": {
+    "options": [
+      {
+        "label": "Coding_Default",
+        "model": "austin_choi_coding_agent_sandbox.cap_gateway.coding_default"
+      },
+      {
+        "label": "Coding_Fast",
+        "model": "austin_choi_coding_agent_sandbox.cap_gateway.coding_fast"
+      },
+      {
+        "label": "Coding_Opus",
+        "model": "austin_choi_coding_agent_sandbox.cap_gateway.coding_opus"
+      }
+    ],
+    "replaceBuiltInOptions": true
+  },
+  "permissions": {
+    "deny": [
+      "Bash(rm -rf:*)",
+      "Read(./.env)",
+      "WebSearch"
+    ]
+  },
+  "prependPlugins": [
+    "ug-smart-router-recipe@ucode-managed",
+    "sec-default@builtin"
+  ]
+}

@@ -1,0 +1,5 @@
+Claude Code: would write
+  /etc/claude-code/managed-settings.json
+    [applied] permissions.deny
+    [applied] alwaysThinkingEnabled
+    [skipped] apiKeyHelper — Runs `ug auth-token`, which signs in as the developer.

@@ -39,12 +39,14 @@ def _make_release_zip(releases_vol: Path, *, extra_paths: list[str] | None = Non
     """Create a valid release zip under `<releases_vol>/<base_release>/cap-kit-test.zip` and return `base_release`."""
     changes_bytes = CHANGES_PY_SRC.read_bytes()
     cac_bytes = CODING_AGENT_CONFIG_PY_SRC.read_bytes()
+    ownership_bytes = (REPO_ROOT / "ops" / "cap_kit_ops" / "data" / "agent_native_ownership.json").read_bytes()
     overlay_bytes = (REPO_ROOT / "ops" / "cap_kit_ops" / "model_services_overlay.py").read_bytes()
     commit_bytes = f"{COMMIT_SHA}\n".encode("utf-8")
     entries: list[tuple[str, str, bytes]] = [
         ("COMMIT", "100644", commit_bytes),
         ("ops/cap_kit_ops/changes.py", "100644", changes_bytes),
         ("ops/cap_kit_ops/coding_agent_config.py", "100644", cac_bytes),
+        ("ops/cap_kit_ops/data/agent_native_ownership.json", "100644", ownership_bytes),
         ("ops/cap_kit_ops/model_services_overlay.py", "100644", overlay_bytes),
     ]
     for rel in extra_paths or []:
@@ -1159,6 +1161,9 @@ def _make_full_release_zip(
         "COMMIT": f"{COMMIT_SHA}\n".encode("utf-8"),
         "ops/cap_kit_ops/changes.py": CHANGES_PY_SRC.read_bytes(),
         "ops/cap_kit_ops/coding_agent_config.py": CODING_AGENT_CONFIG_PY_SRC.read_bytes(),
+        "ops/cap_kit_ops/data/agent_native_ownership.json": (
+            REPO_ROOT / "ops" / "cap_kit_ops" / "data" / "agent_native_ownership.json"
+        ).read_bytes(),
         "ops/cap_kit_ops/model_services_overlay.py": MODEL_SERVICES_OVERLAY_PY_SRC.read_bytes(),
         "bundles/core/resources/model_services.yml": MODEL_SERVICES_YML_SRC.read_bytes(),
         "bundles/core/resources/model_services_dev.yml": MODEL_SERVICES_DEV_YML_SRC.read_bytes(),
@@ -2009,7 +2014,7 @@ def test_coding_agent_update_mask_matches_terraform_drift_check() -> None:
         "http_headers",
         "smart_routing",
         "tracing",
-        "agent_native_settings",
+        "agent_native_config",
     })
     assert cac.CLAUDE_DEFAULT_MODEL_KEYS == frozenset({
         "default_model",
@@ -2279,8 +2284,12 @@ def test_dump_json_preserving_format_non_ascii_and_unicode_escapes(tmp_path: Pat
 
     # End-to-end set_harness_models with an em-dash in an untouched field of coding-agent-config.json.
     cfg_doc = json.loads(_default_realistic_coding_agent_config())
-    cfg_doc["enabled_agents"][0]["config"]["agent_native_settings"] = {
-        "description": "Default — everyday coding",
+    cfg_doc["enabled_agents"][0]["config"]["agent_native_config"] = {
+        "claude_code": {
+            "managed_settings": {
+                "companyAnnouncements": ["Default — everyday coding"],
+            }
+        }
     }
     raw_cfg = json.dumps(cfg_doc, indent=2, sort_keys=False, ensure_ascii=False) + "\n"
     assert "Default — everyday coding" in raw_cfg
@@ -2650,8 +2659,19 @@ def test_edit_coding_agent_config_all_14_ops_happy_paths(tmp_path: Path) -> None
             {
                 "op": "set_harness_setting",
                 "agent": "CODING_AGENT_CLAUDE_CODE",
-                "key": "agent_native_settings",
-                "value": {"theme": "dark"},
+                "key": "agent_native_config",
+                "value": {"claude_code": {"managed_settings": {"alwaysThinkingEnabled": False}}},
+            },
+            {
+                "op": "set_harness_setting",
+                "agent": "CODING_AGENT_CODEX",
+                "key": "agent_native_config",
+                "value": {
+                    "codex": {
+                        "config": {"model_reasoning_effort": "high"},
+                        "requirements": {"computer_use": {"allow_locked_computer_use": False}},
+                    }
+                },
             },
             {"op": "add_mcp_server", "name": "system.ai.extra_mcp"},
             {"op": "add_skill", "name": "test_cat.cap_skills.release-notes-v1"},
@@ -2698,7 +2718,38 @@ def test_edit_coding_agent_config_all_14_ops_happy_paths(tmp_path: Path) -> None
     assert claude_cfg["http_headers"] == {"X-Team": "platform"}
     assert claude_cfg["smart_routing"] == {"enabled": True}
     assert claude_cfg["tracing"] == {"enabled": True}
-    assert claude_cfg["agent_native_settings"] == {"theme": "dark"}
+    assert claude_cfg["agent_native_config"] == {"claude_code": {"managed_settings": {"alwaysThinkingEnabled": False}}}
+    codex_cfg = cfg_1["enabled_agents"][1]["config"]
+    assert codex_cfg["agent_native_config"] == {
+        "codex": {
+            "config": {"model_reasoning_effort": "high"},
+            "requirements": {"computer_use": {"allow_locked_computer_use": False}},
+        }
+    }
+
+    # Legacy agent_native_settings key is refused with exact reason_templates.legacy for set and clear
+    expected_legacy = draft_change._legacy_agent_native_message()
+    assert expected_legacy == (
+        "agent_native_settings is removed; move its keys under agent_native_config.claude_code.managed_settings"
+    )
+    for bad_op in (
+        {"op": "set_harness_setting", "agent": "CODING_AGENT_CLAUDE_CODE", "key": "agent_native_settings", "value": {"a": 1}},
+        {"op": "clear_harness_setting", "agent": "CODING_AGENT_CLAUDE_CODE", "key": "agent_native_settings"},
+    ):
+        with pytest.raises(ValueError, match=re.escape(expected_legacy)):
+            draft_change.draft_change(
+                action="edit_coding_agent_config",
+                env=ENV,
+                change_id="cac-legacy-refused",
+                base_release=env_dirs["base_release"],
+                installed_digest=env_dirs["installed_digest"],
+                edits_json=json.dumps({"ops": [bad_op]}),
+                by="admin@example.com",
+                note="Legacy refused",
+                releases_volume=env_dirs["releases_volume"],
+                inputs_volume=env_dirs["inputs_volume"],
+                changes_volume=env_dirs["changes_volume"],
+            )
 
     # 2. clear_harness_setting, remove_mcp_server (MCP kill), set_mcp_servers, remove_skill, set_skills,
     #    clear_smart_defaults, disable_agent, enable_agent

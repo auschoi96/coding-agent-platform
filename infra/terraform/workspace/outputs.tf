@@ -34,6 +34,10 @@ output "killed_model_services" {
     condition     = length(module.client_files.codex_uncovered) == 0
     error_message = "config/${var.environment}/coding-agent-config.json gives Codex a model service whose backing model has no Codex catalog entry here (infra/terraform/workspace/modules/client-files/templates/codex-models/<model>.json.tftpl): ${join(", ", module.client_files.codex_uncovered)}."
   }
+  precondition {
+    condition     = length(module.client_files.codex_native_problems) == 0
+    error_message = "config/${var.environment}/coding-agent-config.json has Codex agent_native_config that cannot be rendered as TOML: ${join(", ", module.client_files.codex_native_problems)}."
+  }
 
   # kit.yaml's shape.
   precondition {

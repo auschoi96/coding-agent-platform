@@ -586,11 +586,13 @@ resources:
               - ${var.trial_secret}
               - --trial-client-id
               - ${var.trial_application_id}
-              # Trials install the rendered model catalog and Codex standard tier published to the clients volume (clients.tf).
+              # Trials install the rendered model catalog, optional Codex config.toml, and per-environment requirements.toml published to the clients volume (clients.tf).
               - --codex-model-catalog
               - /Volumes/${var.catalog}/cap_gateway/clients/policies/codex/${var.environment}/model-catalog.json
+              - --codex-config
+              - /Volumes/${var.catalog}/cap_gateway/clients/policies/codex/${var.environment}/config.toml
               - --policy-tier
-              - /Volumes/${var.catalog}/cap_gateway/clients/policies/codex/standard
+              - /Volumes/${var.catalog}/cap_gateway/clients/policies/codex/${var.environment}
               - --run-id
               - job-{{job.run_id}}
               - --volume

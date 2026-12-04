@@ -1,0 +1,7 @@
+Codex: would write
+  /etc/codex/requirements.toml
+    [applied] allowed_sandbox_modes
+    [applied] allowed_approval_policies
+  /etc/codex/config.toml
+    [applied] model_reasoning_effort
+    [applied] history.persistence

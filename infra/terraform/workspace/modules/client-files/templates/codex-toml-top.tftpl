@@ -1,0 +1,5 @@
+%{ for k in sort(keys(doc)) ~}
+%{ if !can(keys(doc[k])) ~}
+${can(regex("^[A-Za-z0-9_-]+$", k)) ? k : jsonencode(k)} = ${jsonencode(doc[k])}
+%{ endif ~}
+%{ endfor ~}

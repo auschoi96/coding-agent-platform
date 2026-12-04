@@ -14,6 +14,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Application, Request, Response } from 'express';
+import { AGENT_NATIVE_OWNERSHIP_SPEC } from '../shared/agent-native-ownership';
 import { loadPricesAsUser } from './benchmarks';
 import { isValidChangeId, runParams, runState, stepsOf, type Step } from './change-binding';
 import {
@@ -1361,11 +1362,18 @@ export async function prepareSetHarnessSettingsDraft(opts: {
     );
   }
   const key = typeof opts.key === 'string' ? opts.key.trim() : '';
+  if (key === AGENT_NATIVE_OWNERSHIP_SPEC.legacy_key) {
+    throw new DraftRefused(
+      AGENT_NATIVE_OWNERSHIP_SPEC.reason_templates.legacy,
+      400,
+      'Use agent_native_config with claude_code.managed_settings or codex.{config,requirements}.'
+    );
+  }
   if (!HARNESS_SETTING_KEYS.has(key)) {
     throw new DraftRefused(
       `invalid harness setting key ${JSON.stringify(opts.key)}`,
       400,
-      'Choose one of http_headers, smart_routing, tracing, or agent_native_settings.'
+      'Choose one of http_headers, smart_routing, tracing, or agent_native_config.'
     );
   }
   const typedKey = key as HarnessSettingKey;
