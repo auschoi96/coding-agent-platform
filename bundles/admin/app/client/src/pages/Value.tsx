@@ -672,7 +672,7 @@ export function ValuePage() {
     <div className="space-y-6">
       <div data-tour="value">
         <PageHeader
-          title="Value"
+          title="Home"
           description="Did your coding-agent harness improve real engineering work — and at what cost?"
           actions={
             <>

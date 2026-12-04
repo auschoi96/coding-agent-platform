@@ -61,6 +61,7 @@ import {
   type ResumePlan,
   type WizardStep,
 } from '@/lib/benchmark-resume';
+import { formatRunStatus } from '@/lib/benchmark-run-status';
 import { ago, count, parseClusterFilterParams, type Tone, utc } from '@/lib/format';
 import { useJson, useKit } from '@/lib/kit';
 import type {
@@ -152,30 +153,6 @@ function labelTone(label: string): Tone {
   return 'neutral';
 }
 
-function runTone(state: string, result: string | null): Tone {
-  if (ACTIVE_STATES.includes(state)) return 'warn';
-  if (result === 'SUCCESS') return 'good';
-  if (result) return 'bad';
-  return 'neutral';
-}
-
-function formatRunStatusLabel(state: string, result: string | null): string {
-  if (state === 'TERMINATED') {
-    if (result === 'SUCCESS') return 'Succeeded';
-    if (result === 'SUCCESS_WITH_FAILURES') return 'Succeeded with failures';
-    if (result === 'CANCELED' || result === 'USER_CANCELED') return 'Canceled';
-    if (result === 'SKIPPED') return 'Skipped';
-    return 'Failed';
-  }
-  if (state === 'QUEUED') return 'Queued';
-  if (state === 'PENDING') return 'Pending';
-  if (state === 'RUNNING') return 'Running';
-  if (state === 'BLOCKED') return 'Blocked';
-  if (state === 'WAITING') return 'Waiting';
-  if (state === 'TERMINATING') return 'Finishing';
-  return 'Unknown';
-}
-
 function BenchmarkRunWatch({ run, onDone }: { run: number; onDone: (status: BenchmarkRunStatusResponse) => void }) {
   const [seen, setSeen] = useState<BenchmarkRunStatusResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -211,13 +188,13 @@ function BenchmarkRunWatch({ run, onDone }: { run: number; onDone: (status: Benc
 
   if (error) return <Failed error={error} />;
   if (!seen) return <Loading rows={1} />;
+  const runStatus = formatRunStatus(seen.state, seen.result);
   return (
     <div className="space-y-1.5 text-sm">
       <div className="flex flex-wrap items-center gap-2">
-        <StatusBadge tone={runTone(seen.state, seen.result)}>
-          {seen.state}
-          {seen.result ? ` · ${seen.result}` : ''}
-        </StatusBadge>
+        <span title={seen.result ? `${seen.state} · ${seen.result}` : seen.state}>
+          <StatusBadge tone={runStatus.tone}>{runStatus.label}</StatusBadge>
+        </span>
         <span>
           Run <ExternalLink href={seen.url}>{seen.run}</ExternalLink> (
           {seen.job === 'intake' ? 'cap-benchmark-intake' : 'cap-benchmark-generate'})
@@ -2145,9 +2122,10 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
                           className="whitespace-nowrap"
                           title={r.result ? `${r.state} · ${r.result}` : r.state}
                         >
-                          <StatusBadge tone={runTone(r.state, r.result)}>
-                            {formatRunStatusLabel(r.state, r.result)}
-                          </StatusBadge>
+                          {(() => {
+                            const status = formatRunStatus(r.state, r.result);
+                            return <StatusBadge tone={status.tone}>{status.label}</StatusBadge>;
+                          })()}
                         </TableCell>
                         <TableCell className="text-xs text-muted-foreground whitespace-nowrap">
                           {r.startedAt ? ago(new Date(r.startedAt).toISOString()) : '—'}

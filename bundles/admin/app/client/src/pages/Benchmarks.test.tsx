@@ -453,6 +453,24 @@ describe('BenchmarksPage (III-6 cluster deep-link)', () => {
             params: { example_id: 'ex-cancel' },
           },
           {
+            run: 254829128118534,
+            job: 'intake',
+            state: 'TERMINATED',
+            result: 'SKIPPED',
+            startedAt: Date.now() - 420_000,
+            url: 'https://example.databricks.com/jobs/10/runs/254829128118534',
+            params: { example_id: 'ex-skipped' },
+          },
+          {
+            run: 254829128118535,
+            job: 'intake',
+            state: 'TERMINATED',
+            result: 'CANCELED',
+            startedAt: Date.now() - 450_000,
+            url: 'https://example.databricks.com/jobs/10/runs/254829128118535',
+            params: { example_id: 'ex-platform-cancel' },
+          },
+          {
             run: 254829128118533,
             job: 'intake',
             state: 'FUTURE_STATE',
@@ -484,12 +502,21 @@ describe('BenchmarksPage (III-6 cluster deep-link)', () => {
     expect(html).toContain('Running');
     expect(html).toContain('Failed');
     expect(html).toContain('Canceled');
+    expect(html).toContain('Canceled by Databricks');
+    expect(html).toContain('Not run');
     expect(html).toContain('Unknown');
+    // Non-error terminal states (USER_CANCELED, SKIPPED, CANCELED) must NOT render with destructive (red) classes.
+    expect(html).toMatch(/bg-secondary[^>]*>Canceled</);
+    expect(html).toMatch(/bg-warning\/15[^>]*>.*?Not run</);
+    expect(html).toMatch(/bg-warning\/15[^>]*>.*?Canceled by Databricks</);
+    expect(html).toMatch(/bg-destructive\/12[^>]*>.*?Failed</);
     // Raw Jobs 2.2 codes stay in title attributes, never as visible table status text.
     const runsTableMatch = html.match(/<table[^>]*>[\s\S]*?<\/table>/g)?.pop() ?? '';
     const visibleTableText = runsTableMatch.replace(/<[^>]+>/g, ' ');
     expect(visibleTableText).not.toContain('·');
-    expect(visibleTableText).not.toMatch(/\b(?:TERMINATED|RUN_EXECUTION_ERROR|USER_CANCELED|FUTURE_STATE|SOME_CODE)\b/);
+    expect(visibleTableText).not.toMatch(
+      /\b(?:TERMINATED|RUN_EXECUTION_ERROR|USER_CANCELED|SKIPPED|CANCELED|FUTURE_STATE|SOME_CODE)\b/
+    );
     expect(html).not.toContain('min-w-[200px]');
   });
 });

@@ -143,7 +143,7 @@ export const BETTER_INTERVAL_CAVEAT =
 export const ON_CHANGE_CROSS_TIME_CAVEAT =
   'Cross-time comparison against stored baseline; unbiased value claims require a same-window Measure it first launch.';
 export const DIAGNOSTIC_ISOLATION_CAVEAT =
-  "Diagnostic only — its sign can differ from your workload's; excluded from Value page and never approves.";
+  "Diagnostic only — its sign can differ from your workload's; excluded from Home and never approves.";
 export const HIGH_INVALID_TRIAL_WARNING =
   "Over 10% of trials were invalid and left out; the verdict doesn't correct for what those trials might have shown.";
 export const INCOMPLETE_RERUN_RULE =
