@@ -101,7 +101,7 @@ describe('Python-to-TS source parity for coding-agent-config & draft_change.py',
     expect(Object.keys(AGENT_NATIVE_OWNERSHIP_SPEC.codex_requirements_schema.fields)).toHaveLength(46);
   });
 
-  it('E13-2b: matches every case in ops/tests/fixtures/agent_native_parity_cases.json (56 cases) with EXACT decision and reason string', () => {
+  it('E13-2b: matches every case in ops/tests/fixtures/agent_native_parity_cases.json (60 cases) with EXACT decision and reason string', () => {
     interface ParityCase {
       id: string;
       agent: string;
@@ -115,7 +115,7 @@ describe('Python-to-TS source parity for coding-agent-config & draft_change.py',
       expected_reason: string | null;
     }
     const fixture = JSON.parse(readFileSync(PY_PARITY_CASES_PATH, 'utf8')) as { cases: ParityCase[] };
-    expect(fixture.cases.length).toBeGreaterThanOrEqual(56);
+    expect(fixture.cases.length).toBeGreaterThanOrEqual(60);
 
     const nest = (dotPath: string, value: unknown): Record<string, unknown> => {
       let cur: unknown = value;

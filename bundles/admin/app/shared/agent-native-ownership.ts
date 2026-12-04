@@ -141,8 +141,6 @@ export interface AgentNativeOwnershipSpec {
 
 export const AGENT_NATIVE_OWNERSHIP_SPEC: AgentNativeOwnershipSpec = ownershipSpecJson;
 
-export const LEGACY_AGENT_NATIVE_SETTINGS_REMOVED_PREFIX = 'agent_native_settings is removed';
-
 export function legacyAgentNativeSettingsError(where: string): string {
   return `${where}.config.${AGENT_NATIVE_OWNERSHIP_SPEC.reason_templates.legacy}`;
 }

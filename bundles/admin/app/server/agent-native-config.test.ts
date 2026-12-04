@@ -362,29 +362,40 @@ describe('E13 validateAgentNativeConfig (design-E13.md §1.2, §3(a), §6)', () 
         })
       ).toThrow(/control character/);
 
-      // Codex TOML 64-bit number range |v| < 2^63 (int or float, M17 00:11Z/00:19Z rule)
+      // Codex TOML safe number range |v| <= 2^53 - 1 (9007199254740991) (int or float, M17 01:06Z rule)
       expect(() =>
         runValidate({
           agent: 'CODING_AGENT_CODEX',
-          value: { codex: { config: { history: { max_bytes: 2 ** 63 } } } },
+          value: { codex: { config: { history: { max_bytes: 2 ** 53 } } } },
         })
-      ).toThrow(/\|value\| < 2\^63/);
+      ).toThrow(/\|value\| <= 2\^53 - 1/);
       expect(() =>
         runValidate({
           agent: 'CODING_AGENT_CODEX',
-          value: { codex: { config: { history: { max_bytes: -(2 ** 63) } } } },
+          value: { codex: { config: { history: { max_bytes: -(2 ** 53) } } } },
         })
-      ).toThrow(/\|value\| < 2\^63/);
+      ).toThrow(/\|value\| <= 2\^53 - 1/);
       expect(() =>
         runValidate({
           agent: 'CODING_AGENT_CODEX',
           value: { codex: { config: { history: { max_bytes: 1e300 } } } },
         })
-      ).toThrow(/\|value\| < 2\^63/);
+      ).toThrow(/\|value\| <= 2\^53 - 1/);
       expect(() =>
         runValidate({
           agent: 'CODING_AGENT_CODEX',
-          value: { codex: { config: { history: { min_ok: -(2 ** 52), float_ok: 3.14, integral_float: 2.0 } } } },
+          value: {
+            codex: {
+              config: {
+                history: {
+                  max_ok: Number.MAX_SAFE_INTEGER,
+                  min_ok: -Number.MAX_SAFE_INTEGER,
+                  float_ok: 3.14,
+                  integral_float: 2.0,
+                },
+              },
+            },
+          },
         })
       ).not.toThrow();
     });

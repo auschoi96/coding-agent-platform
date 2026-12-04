@@ -1181,6 +1181,30 @@ describe('applyEditCodingAgentConfigAndDiff (Family B)', () => {
       ])
     ).toThrow(/Arrays concatenate across managed drop-ins/);
 
+    // E13 (01:06Z M17 rule): |v| <= 2^53 - 1 (9007199254740991) enforced BEFORE JSON.stringify on raw JSON inputs
+    // so JS Number rounding (e.g. 9007199254740993 -> 9007199254740992, 9223372036854775807 -> 2^63) never ships silently.
+    const okMaxSafe = parseEditCodingAgentConfigJson(
+      '{"ops":[{"op":"set_harness_setting","agent":"CODING_AGENT_CODEX","key":"agent_native_config","value":{"codex":{"config":{"history":{"max_bytes":9007199254740991}}}}}]}'
+    );
+    expect(okMaxSafe.editsJson).toContain('9007199254740991');
+    for (const badNumLiteral of ['9007199254740992', '-9007199254740992', '9007199254740993', '9223372036854775807']) {
+      expect(() =>
+        parseEditCodingAgentConfigJson(
+          `{"ops":[{"op":"set_harness_setting","agent":"CODING_AGENT_CODEX","key":"agent_native_config","value":{"codex":{"config":{"history":{"max_bytes":${badNumLiteral}}}}}}]}`
+        )
+      ).toThrow(/\|value\| <= 2\^53 - 1 \(9007199254740991\)/);
+    }
+    expect(() =>
+      parseEditInputsJson(
+        '[{"file":"kit.yaml","op":"set","path":["bundles","admin","max_launch_usd"],"value":9007199254740993}]'
+      )
+    ).toThrow(/\|value\| <= 2\^53 - 1 \(9007199254740991\)/);
+    expect(() =>
+      parseEditCodingAgentConfigJson(
+        '{"ops":[{"op":"clear_harness_setting","agent":"CODING_AGENT_CLAUDE_CODE","key":"agent_native_settings"}]}'
+      )
+    ).toThrow('agent_native_settings is removed; move its keys under agent_native_config.claude_code.managed_settings');
+
     expect(() =>
       applyEditCodingAgentConfigAndDiff(snap, [
         {

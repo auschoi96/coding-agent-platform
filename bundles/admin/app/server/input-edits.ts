@@ -15,7 +15,7 @@
 
 import { createHash } from 'node:crypto';
 import posixPath from 'node:path/posix';
-import { legacyAgentNativeSettingsError } from '../shared/agent-native-ownership';
+import { AGENT_NATIVE_OWNERSHIP_SPEC, legacyAgentNativeSettingsError } from '../shared/agent-native-ownership';
 import { isForbiddenUnicodeCodePoint } from '../shared/change-types';
 import type { PriceEntry } from '../shared/cost-preview';
 import type { InputEditDiffLine, SkillOverlayFilePreview } from '../shared/assistant-types';
@@ -500,7 +500,9 @@ export function typeTag(value: unknown): string {
 
 export function isJsonScalar(value: unknown): value is JsonScalar {
   if (typeof value === 'string' || typeof value === 'boolean') return true;
-  if (typeof value === 'number') return Number.isFinite(value);
+  if (typeof value === 'number') {
+    return Number.isFinite(value) && Math.abs(value) < AGENT_NATIVE_OWNERSHIP_SPEC.codex_number_abs_limit_exclusive;
+  }
   return false;
 }
 
@@ -529,8 +531,10 @@ function checkFiniteAndSafeKeys(obj: unknown, where: string): void {
     return;
   }
   if (typeof obj === 'number') {
-    if (!Number.isFinite(obj)) {
-      throw new InputEditError(`non-finite number at ${where}`);
+    if (!Number.isFinite(obj) || Math.abs(obj) >= AGENT_NATIVE_OWNERSHIP_SPEC.codex_number_abs_limit_exclusive) {
+      throw new InputEditError(
+        AGENT_NATIVE_OWNERSHIP_SPEC.reason_templates.codex_number_range.replace('{path}', where)
+      );
     }
     return;
   }
@@ -2905,10 +2909,8 @@ export function validateEditCodingAgentConfigOps(rawPayload: unknown): {
       if (typeof entry.agent !== 'string' || !AGENT_NAME_RE.test(entry.agent)) {
         throw new InputEditError(`${where}: invalid agent ${JSON.stringify(entry.agent)}`);
       }
-      if (entry.key === 'agent_native_settings') {
-        throw new InputEditError(
-          `${where}: agent_native_settings is removed; use agent_native_config (with claude_code.managed_settings or codex.{config,requirements})`
-        );
+      if (entry.key === AGENT_NATIVE_OWNERSHIP_SPEC.legacy_key) {
+        throw new InputEditError(`${where}: ${AGENT_NATIVE_OWNERSHIP_SPEC.reason_templates.legacy}`);
       }
       if (typeof entry.key !== 'string' || !HARNESS_SETTING_KEYS.has(entry.key)) {
         throw new InputEditError(
@@ -2932,10 +2934,8 @@ export function validateEditCodingAgentConfigOps(rawPayload: unknown): {
       if (typeof entry.agent !== 'string' || !AGENT_NAME_RE.test(entry.agent)) {
         throw new InputEditError(`${where}: invalid agent ${JSON.stringify(entry.agent)}`);
       }
-      if (entry.key === 'agent_native_settings') {
-        throw new InputEditError(
-          `${where}: agent_native_settings is removed; use agent_native_config (with claude_code.managed_settings or codex.{config,requirements})`
-        );
+      if (entry.key === AGENT_NATIVE_OWNERSHIP_SPEC.legacy_key) {
+        throw new InputEditError(`${where}: ${AGENT_NATIVE_OWNERSHIP_SPEC.reason_templates.legacy}`);
       }
       if (typeof entry.key !== 'string' || !HARNESS_SETTING_KEYS.has(entry.key)) {
         throw new InputEditError(
@@ -3110,7 +3110,7 @@ function validateResultingCodingAgentConfig(
     if (!isPlainObject(agentCfg)) {
       throw new InputEditError(`${where}.config must be a JSON object`);
     }
-    if ('agent_native_settings' in agentCfg) {
+    if (AGENT_NATIVE_OWNERSHIP_SPEC.legacy_key in agentCfg) {
       throw new InputEditError(legacyAgentNativeSettingsError(where));
     }
     const extraCfgKeys = Object.keys(agentCfg)
