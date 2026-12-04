@@ -120,8 +120,11 @@ export interface ValueHeadlineGateRow {
 
 export interface ValueHeadlineObservedUsage {
   hasAnyActivity: boolean;
-  activeDevs7d: number;
-  humanSessions7d: number;
+  activeDevs7d: number | null;
+  humanSessions7d: number | null;
+  sessionsLoading?: boolean;
+  sessionsError?: boolean;
+  sessionsAsOf?: string | null;
   costPerActiveDevDay: number | null;
 }
 
@@ -299,13 +302,21 @@ function formatMeasuredTrials(trials: number | null, tasks: number | null): stri
 
 export function formatObservedUsageLine(usage: ValueHeadlineObservedUsage | null | undefined): string | null {
   if (!usage || !usage.hasAnyActivity) return null;
-  const devLabel = usage.activeDevs7d === 1 ? 'active developer' : 'active developers';
-  const sessionLabel = usage.humanSessions7d === 1 ? 'session' : 'sessions';
+  const devPart =
+    usage.activeDevs7d !== null
+      ? `${count(usage.activeDevs7d)} ${usage.activeDevs7d === 1 ? 'active developer' : 'active developers'}`
+      : 'active developers unknown';
+  const sessionsPart =
+    usage.humanSessions7d !== null
+      ? `${count(usage.humanSessions7d)} ${usage.humanSessions7d === 1 ? 'session' : 'sessions'}${usage.sessionsAsOf ? ` (${usage.sessionsAsOf})` : ''}`
+      : usage.sessionsLoading
+        ? 'loading sessions…'
+        : 'sessions unknown';
   const spendPart =
     usage.costPerActiveDevDay !== null
       ? `${money(usage.costPerActiveDevDay)} per active developer-day`
       : 'unknown spend per active developer-day';
-  return `Observed (last 7 days): ${count(usage.activeDevs7d)} ${devLabel} · ${count(usage.humanSessions7d)} ${sessionLabel} · ${spendPart}.`;
+  return `Observed (last 7 days): ${devPart} · ${sessionsPart} · ${spendPart}.`;
 }
 
 function isStarterSuite(suiteSlug: string, workTypeTags: string[]): boolean {
