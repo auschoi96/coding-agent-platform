@@ -8,7 +8,6 @@ import {
   Card,
   CardContent,
   CardDescription,
-  CardFooter,
   CardHeader,
   CardTitle,
   Empty,
@@ -17,7 +16,7 @@ import {
   EmptyTitle,
   Skeleton,
 } from '@databricks/appkit-ui/react';
-import { AlertCircle, Check, Loader2, Moon, RefreshCw, Sun } from 'lucide-react';
+import { AlertCircle, Check, Info, Loader2, Moon, RefreshCw, Sun } from 'lucide-react';
 import { useTheme } from 'next-themes';
 import { cn } from '@/lib/utils';
 import type { Tone } from '@/lib/format';
@@ -95,7 +94,28 @@ export function SwrBadge({ asOf, refreshing = false }: { asOf: string | null | u
   );
 }
 
-// A card whose title states the point, with the data's source and lag in the footer.
+export function SourceInfoPopover({ source, compact = false }: { source: ReactNode; compact?: boolean }) {
+  return (
+    <details className="relative inline-block" data-testid="source-popover">
+      <summary
+        className="list-none [&::-webkit-details-marker]:hidden inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-muted-foreground hover:text-foreground hover:bg-muted/70 cursor-pointer select-none whitespace-nowrap"
+        title="Show data source"
+        aria-label="Show data source"
+      >
+        <Info className="size-3.5 shrink-0" aria-hidden="true" />
+        {!compact && <span>Source</span>}
+      </summary>
+      <div
+        role="note"
+        className="absolute right-0 z-30 mt-1 w-72 max-w-[80vw] rounded-md border border-border bg-popover p-2.5 text-[11px] leading-relaxed text-popover-foreground shadow-md break-words"
+      >
+        Source: {source}
+      </div>
+    </details>
+  );
+}
+
+// A card whose title states the point, with the data's source tucked into a 1-click popover.
 export function Panel({
   title,
   description,
@@ -122,13 +142,15 @@ export function Panel({
   children: ReactNode;
 }) {
   return (
-    <Card className={cn('flex flex-col min-w-0 gap-0 py-0 overflow-hidden shadow-xs', className)}>
+    <Card className={cn('flex flex-col min-w-0 gap-0 py-0 overflow-visible shadow-xs', className)}>
       <CardHeader className="flex flex-row items-start justify-between gap-3 border-b border-border/60 px-4 py-3">
         <div className="min-w-0 space-y-0.5">
           <CardTitle className="text-sm font-semibold tracking-tight">{title}</CardTitle>
           {description && <CardDescription className="text-xs leading-relaxed">{description}</CardDescription>}
         </div>
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="flex shrink-0 items-center gap-1.5">
+          <SwrBadge asOf={asOf} refreshing={refreshing} />
+          <SourceInfoPopover source={source} />
           {action}
           {icon && (
             <span
@@ -144,10 +166,6 @@ export function Panel({
         </div>
       </CardHeader>
       <CardContent className={cn('flex-1 min-w-0', flush ? 'p-0' : 'px-4 py-3.5')}>{children}</CardContent>
-      <CardFooter className="flex items-center justify-between gap-2 border-t border-border/60 bg-muted/35 px-4 py-2 text-[11px] text-muted-foreground">
-        <span className="truncate">Source: {source}</span>
-        <SwrBadge asOf={asOf} refreshing={refreshing} />
-      </CardFooter>
     </Card>
   );
 }
@@ -176,21 +194,25 @@ export function KpiCard({
   className?: string;
 }) {
   return (
-    <Card className={cn('flex flex-col min-w-0 gap-0 py-0 overflow-hidden shadow-xs', className)}>
+    <Card className={cn('flex flex-col min-w-0 gap-0 py-0 overflow-visible shadow-xs', className)}>
       <CardContent className="flex-1 px-4 pt-3.5 pb-3">
         <div className="flex items-center justify-between gap-2 mb-2">
           <span className="text-xs font-medium text-muted-foreground">{label}</span>
-          {icon && (
-            <span
-              className={cn(
-                'inline-flex size-7 shrink-0 items-center justify-center rounded-md [&_svg]:size-4',
-                iconToneClass[iconTone]
-              )}
-              aria-hidden="true"
-            >
-              {icon}
-            </span>
-          )}
+          <div className="flex shrink-0 items-center gap-1">
+            <SwrBadge asOf={asOf} refreshing={refreshing} />
+            <SourceInfoPopover source={source} compact />
+            {icon && (
+              <span
+                className={cn(
+                  'inline-flex size-7 shrink-0 items-center justify-center rounded-md [&_svg]:size-4',
+                  iconToneClass[iconTone]
+                )}
+                aria-hidden="true"
+              >
+                {icon}
+              </span>
+            )}
+          </div>
         </div>
         <div className="flex flex-wrap items-baseline gap-2 mb-1">
           <span className="text-2xl font-semibold tracking-tight tabular-nums text-foreground">{value}</span>
@@ -198,10 +220,6 @@ export function KpiCard({
         </div>
         {sub && <div className="text-xs text-muted-foreground truncate">{sub}</div>}
       </CardContent>
-      <CardFooter className="flex items-center justify-between gap-2 border-t border-border/60 bg-muted/35 px-4 py-1.5 text-[11px] text-muted-foreground">
-        <span className="truncate">Source: {source}</span>
-        <SwrBadge asOf={asOf} refreshing={refreshing} />
-      </CardFooter>
     </Card>
   );
 }
