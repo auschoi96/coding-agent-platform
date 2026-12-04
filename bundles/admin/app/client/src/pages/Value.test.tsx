@@ -2356,12 +2356,12 @@ describe('ValuePage', () => {
       </MemoryRouter>
     );
 
-    // A failed sessions_7d query must render unknown, never fabricate 0.
+    // A failed sessions_7d query must render Unknown (kit Stat), never fabricate 0.
     expect(html).not.toContain('1 active developer · 0 sessions');
     expect(html).not.toMatch(/Sessions \(7d\)[\s\S]*?>0</);
     expect(html).toContain('1 active developer · sessions unknown');
     expect(html).toContain('Sessions query unavailable');
-    expect(html).toContain('unknown');
+    expect(html).toContain('>Unknown<');
   });
 
   it('sessions_7d error with SWR cache: KPI tile and observed headline agree on cached count with as-of freshness', () => {
@@ -2409,5 +2409,75 @@ describe('ValuePage', () => {
     expect(html).toContain('Showing cached sessions (refresh failed)');
     expect(html).not.toMatch(/Sessions \(7d\)[\s\S]*?>unknown</);
     expect(html).not.toContain('sessions unknown');
+  });
+
+  it('Step 3 R1 & R2: ranks silent harnesses by request count without undercounting total/overflow, and switches Adoption & spend chip between Observed and Partial (some models unpriced)', () => {
+    // Branch 1: fully priced (unpriced_cost_rows_7d = 0) + 5 silent harnesses out of order
+    queryState.set(
+      'value_adoption_7d',
+      ok([
+        {
+          kind: 'summary',
+          active_devs_7d: '2',
+          requests_7d: '1000',
+          cost_per_active_dev_day: '50.00',
+          unpriced_cost_rows_7d: '0',
+          priced_dev_days_7d: '2',
+          active_dev_days_7d: '2',
+        },
+        { kind: 'harness_reporting', component: 'harness-low', requests_7d: '10', null_session_requests_7d: '10' },
+        { kind: 'harness_reporting', component: 'harness-top', requests_7d: '500', null_session_requests_7d: '500' },
+        { kind: 'harness_reporting', component: 'harness-mid', requests_7d: '200', null_session_requests_7d: '200' },
+        { kind: 'harness_reporting', component: 'harness-second', requests_7d: '400', null_session_requests_7d: '400' },
+        { kind: 'harness_reporting', component: 'harness-tiny', requests_7d: '5', null_session_requests_7d: '5' },
+      ])
+    );
+    queryState.set('service_usage_7d', ok([{ service_name: 'coding_default', requests: '1000', list_cost: '100.00' }]));
+    queryState.set('gateway_24h', ok([{ requests: '100', succeeded: '100' }]));
+    queryState.set('sessions_7d', ok([{ session_date: '2026-12-03', requester_type: 'USER', sessions: '5' }]));
+
+    const pricedHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+    // R2: fully priced -> Observed chip, not Partial
+    expect(pricedHtml).toContain('<span>Observed</span>');
+    expect(pricedHtml).not.toContain('Partial: some models unpriced');
+    // R1: 5 silent harnesses -> top 3 ranked by request count (500, 400, 200), total badge = 5, "2 more" -> /usage?view=fleet
+    expect(pricedHtml).toContain('>5<');
+    expect(pricedHtml).toContain('href="/usage?view=fleet"');
+    expect(pricedHtml).toContain('2 more');
+    const topIdx = pricedHtml.indexOf('harness-top (500 requests');
+    const secondIdx = pricedHtml.indexOf('harness-second (400 requests');
+    const midIdx = pricedHtml.indexOf('harness-mid (200 requests');
+    expect(topIdx).toBeGreaterThan(-1);
+    expect(secondIdx).toBeGreaterThan(topIdx);
+    expect(midIdx).toBeGreaterThan(secondIdx);
+    expect(pricedHtml).not.toContain('harness-low');
+    expect(pricedHtml).not.toContain('harness-tiny');
+
+    // Branch 2: partly priced (unpriced_cost_rows_7d > 0) -> Partial chip with note "some models unpriced"
+    queryState.set(
+      'value_adoption_7d',
+      ok([
+        {
+          kind: 'summary',
+          active_devs_7d: '2',
+          requests_7d: '1000',
+          cost_per_active_dev_day: '50.00',
+          unpriced_cost_rows_7d: '3',
+          priced_dev_days_7d: '2',
+          active_dev_days_7d: '2',
+        },
+      ])
+    );
+    const partlyPricedHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+    expect(partlyPricedHtml).toContain('Partial: some models unpriced');
+    expect(partlyPricedHtml).toContain('Observed gateway list cost (7d completed UTC days, partly priced)');
   });
 });

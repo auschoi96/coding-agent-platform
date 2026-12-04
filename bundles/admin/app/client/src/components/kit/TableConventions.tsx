@@ -1,4 +1,4 @@
-import type { KeyboardEvent, MouseEvent, ReactNode } from 'react';
+import { useRef, type KeyboardEvent, type MouseEvent, type ReactNode, type Ref } from 'react';
 import {
   Button,
   DropdownMenu,
@@ -17,7 +17,7 @@ import { cn } from '@/lib/utils';
 export interface TableOverflowAction {
   id: string;
   label: string;
-  onSelect: () => void;
+  onSelect: (triggerEl?: HTMLElement | null) => void;
   destructive?: boolean;
   disabled?: boolean;
 }
@@ -25,6 +25,8 @@ export interface TableOverflowAction {
 /**
  * Kit §5.2 Table overflow menu: one `...` button per row using AppKit DropdownMenu.
  * Stops click propagation so clicking the menu never triggers the row's SidePanel click.
+ * Passes the connected trigger element into `onSelect` so opening a SidePanel from a
+ * menu item can return focus to the row or trigger after Radix unmounts the menu item.
  */
 export function TableRowOverflowMenu({
   rowLabel,
@@ -33,6 +35,7 @@ export function TableRowOverflowMenu({
   rowLabel: string;
   actions: ReadonlyArray<TableOverflowAction>;
 }) {
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
   if (actions.length === 0) return null;
   const standard = actions.filter((a) => !a.destructive);
   const destructive = actions.filter((a) => a.destructive);
@@ -46,6 +49,7 @@ export function TableRowOverflowMenu({
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
           <Button
+            ref={triggerRef}
             type="button"
             variant="ghost"
             size="icon"
@@ -63,7 +67,7 @@ export function TableRowOverflowMenu({
               key={action.id}
               disabled={action.disabled}
               onSelect={() => {
-                action.onSelect();
+                action.onSelect(triggerRef.current);
               }}
             >
               {action.label}
@@ -76,7 +80,7 @@ export function TableRowOverflowMenu({
               disabled={action.disabled}
               className="text-destructive focus:bg-destructive-subtle focus:text-destructive"
               onSelect={() => {
-                action.onSelect();
+                action.onSelect(triggerRef.current);
               }}
             >
               {action.label}
@@ -90,16 +94,19 @@ export function TableRowOverflowMenu({
 
 /**
  * Kit §5.2 Interactive table row: Oat Medium divider (border-rule), no zebra,
- * at least 56px tall for two-line rows, opens the detail SidePanel on click or Enter/Space.
+ * at least 56px tall for two-line rows, opens the detail SidePanel on click or
+ * Enter/Space directly on the row (never hijacking keys from child links/buttons).
  */
 export function KitTableRow({
   onOpenDetail,
+  rowRef,
   selected = false,
   twoLine = true,
   className,
   children,
 }: {
   onOpenDetail?: (rowEl: HTMLTableRowElement) => void;
+  rowRef?: Ref<HTMLTableRowElement>;
   selected?: boolean;
   twoLine?: boolean;
   className?: string;
@@ -108,6 +115,7 @@ export function KitTableRow({
   const interactive = Boolean(onOpenDetail);
   const handleKeyDown = (e: KeyboardEvent<HTMLTableRowElement>) => {
     if (!onOpenDetail) return;
+    if (e.target !== e.currentTarget) return;
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault();
       onOpenDetail(e.currentTarget);
@@ -116,6 +124,7 @@ export function KitTableRow({
 
   return (
     <TableRow
+      ref={rowRef}
       tabIndex={interactive ? 0 : undefined}
       aria-selected={selected || undefined}
       data-selected={selected ? 'true' : undefined}

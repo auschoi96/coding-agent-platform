@@ -712,7 +712,13 @@ export function ValuePage() {
       ) : (
         <Panel
           title="Adoption & spend"
-          evidenceChip={<EvidenceChip level="Observed" />}
+          evidenceChip={
+            adoptionStats.partlyPriced ? (
+              <EvidenceChip level="Partial" note="some models unpriced" />
+            ) : (
+              <EvidenceChip level="Observed" />
+            )
+          }
           description="Active human developers, 7-day sessions, observed gateway list cost per active developer-day, model mix, and 30-day skill & MCP use."
           source="cap_obs.gateway_daily, cap_obs.gateway_cost_daily, cap_obs.gateway_requests, cap_obs.agent_sessions"
           icon={<TrendingUp />}
@@ -732,19 +738,18 @@ export function ValuePage() {
                 <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
                   <KpiCard
                     label="Active devs (7d)"
-                    value={adoptionStats.activeDevs7d !== null ? count(adoptionStats.activeDevs7d) : 'unknown'}
+                    value={adoptionStats.activeDevs7d !== null ? count(adoptionStats.activeDevs7d) : null}
+                    unknown={adoptionStats.activeDevs7d === null}
+                    unknownReason="Active developer count unavailable"
                     sub="Human developers (requester_type = USER)"
                     source="cap_obs.gateway_daily"
                   />
                   <KpiCard
                     label="Sessions (7d)"
-                    value={
-                      adoptionStats.humanSessions7d !== null
-                        ? count(adoptionStats.humanSessions7d)
-                        : sessions7d.loading
-                          ? '…'
-                          : 'unknown'
-                    }
+                    value={adoptionStats.humanSessions7d !== null ? count(adoptionStats.humanSessions7d) : null}
+                    loading={adoptionStats.humanSessions7d === null && sessions7d.loading}
+                    unknown={adoptionStats.humanSessions7d === null && !sessions7d.loading}
+                    unknownReason="Sessions query unavailable"
                     sub={
                       adoptionStats.humanSessions7d !== null
                         ? sessions7d.error
@@ -762,8 +767,12 @@ export function ValuePage() {
                   />
                   <KpiCard
                     label="Spend / active dev / day"
-                    value={
-                      adoptionStats.costPerActiveDevDay !== null ? money(adoptionStats.costPerActiveDevDay) : 'unknown'
+                    value={adoptionStats.costPerActiveDevDay !== null ? money(adoptionStats.costPerActiveDevDay) : null}
+                    unknown={adoptionStats.costPerActiveDevDay === null}
+                    unknownReason={
+                      adoptionStats.partlyPriced
+                        ? 'Observed gateway list cost (7d completed UTC days, partly priced)'
+                        : 'Observed gateway list cost (7d completed UTC days)'
                     }
                     sub={
                       adoptionStats.partlyPriced
@@ -774,7 +783,13 @@ export function ValuePage() {
                   />
                   <KpiCard
                     label="24h gateway success"
-                    value={adoptionStats.gwSuccessRate !== null ? pct(adoptionStats.gwSuccessRate) : '—'}
+                    value={adoptionStats.gwSuccessRate !== null ? pct(adoptionStats.gwSuccessRate) : null}
+                    unknown={adoptionStats.gwSuccessRate === null}
+                    unknownReason={
+                      adoptionStats.gwReqs !== null
+                        ? `${count(adoptionStats.gwReqs)} requests (24h)`
+                        : 'Requests unavailable'
+                    }
                     sub={
                       adoptionStats.gwReqs !== null
                         ? `${count(adoptionStats.gwReqs)} requests (24h)`
@@ -787,16 +802,19 @@ export function ValuePage() {
                 {adoptionStats.silentHarnesses.length > 0 && (
                   <AttentionList
                     title="Needs attention"
-                    items={adoptionStats.silentHarnesses.map(
-                      (h, idx): AttentionItemData => ({
-                        id: `silent-harness-${h.harness}`,
-                        severity: 'caution',
-                        rank: idx,
-                        sentence: `Sessions not reported by ${escapeInvisibleChars(h.harness)} (${count(h.requests)} requests carry no session id). Requests and active developers still count.`,
-                        linkLabel: 'See fleet sessions',
-                        to: '/usage?view=fleet',
-                      })
-                    )}
+                    overflowTo="/usage?view=fleet"
+                    items={[...adoptionStats.silentHarnesses]
+                      .sort((a, b) => b.requests - a.requests)
+                      .map(
+                        (h, idx): AttentionItemData => ({
+                          id: `silent-harness-${h.harness}`,
+                          severity: 'caution',
+                          rank: idx,
+                          sentence: `Sessions not reported by ${escapeInvisibleChars(h.harness)} (${count(h.requests)} requests carry no session id). Requests and active developers still count.`,
+                          linkLabel: 'See fleet sessions',
+                          to: '/usage?view=fleet',
+                        })
+                      )}
                   />
                 )}
 

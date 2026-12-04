@@ -292,9 +292,13 @@ export function KpiCard({
         {!loading && !isUnknown && badge}
       </dd>
       {loading ? (
-        <dd className="m-0 pt-0.5">
-          <Skeleton className="h-3.5 w-28" />
-        </dd>
+        line ? (
+          <dd className="m-0 text-xs leading-snug text-muted-foreground break-words">{line}</dd>
+        ) : (
+          <dd className="m-0 pt-0.5">
+            <Skeleton className="h-3.5 w-28" />
+          </dd>
+        )
       ) : line ? (
         <dd className="m-0 flex items-start gap-1.5 text-xs leading-snug text-muted-foreground break-words">
           {partial && <span className="mt-1 size-2 shrink-0 rounded-full bg-warning" aria-hidden="true" />}

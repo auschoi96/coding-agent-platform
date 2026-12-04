@@ -53,8 +53,9 @@ export function AttentionItem({ item }: { item: AttentionItemData }) {
 }
 
 /**
- * Kit §6 & §9.1 Attention list: ranked, capped at 3 items.
- * Handles loading (skeleton keeping title), error (with Retry), and empty ("Nothing needs you right now.").
+ * Kit §6 & §9.1 Attention list: ranked, showing at most 3 items while showing
+ * the true total count and a "N more" link when additional items exist (never
+ * silently undercounting per kit §8.2). Handles loading, error, and empty states.
  */
 export function AttentionList({
   title = 'Needs attention',
@@ -63,6 +64,8 @@ export function AttentionList({
   error = null,
   onRetry,
   emptyText = 'Nothing needs you right now.',
+  overflowTo,
+  onOverflowAction,
   className,
 }: {
   title?: string;
@@ -71,9 +74,15 @@ export function AttentionList({
   error?: string | null;
   onRetry?: () => void;
   emptyText?: string;
+  /** Route for the "N more" link when items.length > 3. */
+  overflowTo?: string;
+  /** Click handler for "N more" when no route is provided. */
+  onOverflowAction?: () => void;
   className?: string;
 }) {
   const ranked = rankAttentionItems(items);
+  const totalCount = items.length;
+  const overflowCount = Math.max(0, totalCount - ranked.length);
 
   return (
     <section
@@ -83,12 +92,12 @@ export function AttentionList({
     >
       <div className="flex items-center gap-2">
         <h3 className="text-[15px] font-semibold leading-snug text-foreground">{title}</h3>
-        {!loading && !error && ranked.length > 0 && (
+        {!loading && !error && totalCount > 0 && (
           <span
             className="inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-muted px-1.5 text-xs font-medium text-text-on-muted tabular-nums"
             data-testid="attention-count"
           >
-            {ranked.length}
+            {totalCount}
           </span>
         )}
       </div>
@@ -122,11 +131,32 @@ export function AttentionList({
           {emptyText}
         </p>
       ) : (
-        <ul className="divide-y divide-rule">
-          {ranked.map((item) => (
-            <AttentionItem key={item.id} item={item} />
-          ))}
-        </ul>
+        <>
+          <ul className="divide-y divide-rule">
+            {ranked.map((item) => (
+              <AttentionItem key={item.id} item={item} />
+            ))}
+          </ul>
+          {overflowCount > 0 && (
+            <div className="border-t border-rule pt-2.5 text-xs" data-testid="attention-overflow">
+              {overflowTo ? (
+                <Link to={overflowTo} className="font-medium text-link underline-offset-4 hover:underline">
+                  {overflowCount} more
+                </Link>
+              ) : onOverflowAction ? (
+                <button
+                  type="button"
+                  onClick={onOverflowAction}
+                  className="font-medium text-link underline-offset-4 hover:underline cursor-pointer"
+                >
+                  {overflowCount} more
+                </button>
+              ) : (
+                <span className="text-muted-foreground">{overflowCount} more</span>
+              )}
+            </div>
+          )}
+        </>
       )}
     </section>
   );

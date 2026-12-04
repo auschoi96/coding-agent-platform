@@ -259,9 +259,10 @@ describe('Kit Step 3 shared pieces (§6, §8.1, §8.2)', () => {
     expect(partialAndUnknown).toContain('text-muted-foreground');
   });
 
-  it('AttentionList: ranks items, caps at 3, and handles loading, empty, and error states', () => {
+  it('AttentionList: ranks items, shows at most 3 without undercounting total or hiding overflow, and handles loading, empty, and error states', () => {
     expect(MAX_ATTENTION_ITEMS).toBe(3);
     const items: AttentionItemData[] = [
+      { id: 'e', severity: 'info', rank: 5, sentence: 'Item five with 5 rows.', linkLabel: 'Open five', to: '/usage' },
       { id: 'd', severity: 'info', rank: 4, sentence: 'Item four with 4 rows.', linkLabel: 'Open four', to: '/usage' },
       {
         id: 'b',
@@ -290,13 +291,26 @@ describe('Kit Step 3 shared pieces (§6, §8.1, §8.2)', () => {
     ];
     const html = renderToStaticMarkup(
       <MemoryRouter>
-        <AttentionList items={items} />
+        <AttentionList items={items} overflowTo="/usage?view=fleet" />
       </MemoryRouter>
     );
-    expect(html).toContain('data-testid="attention-count">3<');
+    // 5 items -> 3 shown, badge shows total (5), and "2 more" link points to /usage?view=fleet (no silent undercount)
+    expect(html).toContain('data-testid="attention-count">5<');
     expect(html.indexOf('Item one with 1 error.')).toBeLessThan(html.indexOf('Item two with 2 flags.'));
     expect(html.indexOf('Item two with 2 flags.')).toBeLessThan(html.indexOf('Item three with 3 runs.'));
     expect(html).not.toContain('Item four with 4 rows.');
+    expect(html).not.toContain('Item five with 5 rows.');
+    expect(html).toContain('data-testid="attention-overflow"');
+    expect(html).toContain('href="/usage?view=fleet"');
+    expect(html).toContain('2 more');
+
+    const threeHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <AttentionList items={items.slice(2)} overflowTo="/usage?view=fleet" />
+      </MemoryRouter>
+    );
+    expect(threeHtml).toContain('data-testid="attention-count">3<');
+    expect(threeHtml).not.toContain('data-testid="attention-overflow"');
 
     const emptyHtml = renderToStaticMarkup(
       <MemoryRouter>
@@ -411,17 +425,21 @@ describe('Kit Step 3 shared pieces (§6, §8.1, §8.2)', () => {
     expect(fullHtml).toContain('border-t border-rule');
     expect(fullHtml).toContain('Turn off');
 
-    // Interactive focus return test: closing the SidePanel restores focus to the triggering row.
+    // Interactive real-DOM focus return test: closing the SidePanel restores focus to a real connected <tr>.
     dom = installTestDom();
-    const focusSpy = vi.fn();
-    const triggerRow = { focus: focusSpy, isConnected: true };
+    const triggerRow = dom.document.createElement('tr');
+    dom.container.appendChild(triggerRow);
+    expect(triggerRow.isConnected).toBe(true);
+    const panelContainer = dom.document.createElement('div');
+    dom.container.appendChild(panelContainer);
 
     const mounted = mountReact(
       <SidePanel open onOpenChange={vi.fn()} returnFocusTo={triggerRow} title="Run 101">
         <div>Details</div>
       </SidePanel>,
-      dom.container
+      panelContainer
     );
+    dom.document.activeElement = null;
     act(() => {
       mounted.rerender(
         <SidePanel open={false} onOpenChange={vi.fn()} returnFocusTo={triggerRow} title="Run 101">
@@ -429,11 +447,11 @@ describe('Kit Step 3 shared pieces (§6, §8.1, §8.2)', () => {
         </SidePanel>
       );
     });
-    expect(focusSpy).toHaveBeenCalledTimes(1);
+    expect(dom.document.activeElement).toBe(triggerRow);
     mounted.unmount();
   });
 
-  it('TableConventions: renders overflow-x-auto card, handles loading/empty/unknown without 0, and overflow menu stops row click propagation', () => {
+  it('TableConventions: renders overflow-x-auto card, handles loading/empty/unknown without 0, guards child keydown (S1), and overflow menu stops row click propagation', () => {
     const shellEmpty = renderToStaticMarkup(
       <TableCardShell
         title="Model services"
@@ -461,6 +479,11 @@ describe('Kit Step 3 shared pieces (§6, §8.1, §8.2)', () => {
         <table>
           <tbody>
             <KitTableRow onOpenDetail={onOpenDetail}>
+              <td>
+                <a href="https://example.invalid/run/1" data-testid="child-run-link">
+                  101
+                </a>
+              </td>
               <TableNameCell name="coding_default" secondary="sonnet, then fallback" mono />
               <TableNumericCell value={null} unknown />
               <TableNumericCell loading />
@@ -485,7 +508,7 @@ describe('Kit Step 3 shared pieces (§6, §8.1, §8.2)', () => {
     expect(staticTableHtml).toContain('aria-label="Loading value"');
     expect(staticTableHtml).toContain('data-testid="dropdown-separator"');
 
-    // Interactive click propagation test using MiniElement tree + React props
+    // Interactive click propagation & S1 keydown target guard test using MiniElement tree + React props
     type TreeNode = {
       tagName?: string;
       childNodes?: ReadonlyArray<unknown>;
@@ -514,7 +537,10 @@ describe('Kit Step 3 shared pieces (§6, §8.1, §8.2)', () => {
       dom.container,
       (el) => el.getAttribute?.('data-testid') === 'row-overflow-coding_default'
     );
+    const childLink = findNode(dom.container, (el) => el.getAttribute?.('data-testid') === 'child-run-link');
     expect(overflowBtn).not.toBeNull();
+    expect(childLink).not.toBeNull();
+
     const stopPropagation = vi.fn();
     act(() => {
       reactPropsOf(overflowBtn!).onClick?.({ stopPropagation });
@@ -522,18 +548,49 @@ describe('Kit Step 3 shared pieces (§6, §8.1, §8.2)', () => {
     expect(stopPropagation).toHaveBeenCalledTimes(1);
     expect(onOpenDetail).not.toHaveBeenCalled();
 
-    // Clicking the row (or pressing Enter) opens the SidePanel detail handler
     const row = findNode(dom.container, (el) => el.tagName === 'TR');
     expect(row).not.toBeNull();
+
+    // S1: Enter on child <a> link or Enter/Space on child overflow button must NOT open row panel or call preventDefault
+    const linkPrevent = vi.fn();
+    act(() => {
+      reactPropsOf(row!).onKeyDown?.({
+        key: 'Enter',
+        target: childLink,
+        currentTarget: row,
+        preventDefault: linkPrevent,
+      });
+    });
+    expect(linkPrevent).not.toHaveBeenCalled();
+    expect(onOpenDetail).not.toHaveBeenCalled();
+
+    const btnPrevent = vi.fn();
+    act(() => {
+      reactPropsOf(row!).onKeyDown?.({
+        key: ' ',
+        target: overflowBtn,
+        currentTarget: row,
+        preventDefault: btnPrevent,
+      });
+    });
+    expect(btnPrevent).not.toHaveBeenCalled();
+    expect(onOpenDetail).not.toHaveBeenCalled();
+
+    // Clicking the row or pressing Enter/Space directly on the row (target === currentTarget) opens the SidePanel
     act(() => {
       reactPropsOf(row!).onClick?.({ currentTarget: row });
     });
     expect(onOpenDetail).toHaveBeenCalledTimes(1);
-    const preventDefault = vi.fn();
+    const rowPrevent = vi.fn();
     act(() => {
-      reactPropsOf(row!).onKeyDown?.({ key: 'Enter', preventDefault, currentTarget: row });
+      reactPropsOf(row!).onKeyDown?.({
+        key: 'Enter',
+        target: row,
+        currentTarget: row,
+        preventDefault: rowPrevent,
+      });
     });
-    expect(preventDefault).toHaveBeenCalledTimes(1);
+    expect(rowPrevent).toHaveBeenCalledTimes(1);
     expect(onOpenDetail).toHaveBeenCalledTimes(2);
     mounted.unmount();
   });

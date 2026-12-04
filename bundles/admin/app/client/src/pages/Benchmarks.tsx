@@ -267,6 +267,7 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
   const [runbookOpen, setRunbookOpen] = useState(false);
   const [selectedRun, setSelectedRun] = useState<BenchmarkExamplesResponse['runs'][number] | null>(null);
   const [runTriggerEl, setRunTriggerEl] = useState<HTMLElement | null>(null);
+  const runRowRefs = useRef<Map<number, HTMLTableRowElement>>(new Map());
   const handleTabChange = useCallback(
     (next: string) => {
       if (!isBenchmarksTab(next)) return;
@@ -2113,6 +2114,10 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
                         <KitTableRow
                           key={r.run}
                           twoLine={false}
+                          rowRef={(el) => {
+                            if (el) runRowRefs.current.set(r.run, el);
+                            else runRowRefs.current.delete(r.run);
+                          }}
                           selected={selectedRun?.run === r.run}
                           onOpenDetail={(rowEl) => {
                             setRunTriggerEl(rowEl);
@@ -2152,10 +2157,10 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
                                 {
                                   id: 'inspect',
                                   label: 'Inspect details',
-                                  onSelect: () => {
-                                    setRunTriggerEl(
-                                      document.activeElement instanceof HTMLElement ? document.activeElement : null
-                                    );
+                                  onSelect: (triggerEl) => {
+                                    const rowEl =
+                                      runRowRefs.current.get(r.run) ?? triggerEl?.closest?.('tr') ?? triggerEl ?? null;
+                                    setRunTriggerEl(rowEl);
                                     setSelectedRun(r);
                                   },
                                 },
