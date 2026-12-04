@@ -329,7 +329,7 @@ export function HomeSpendCard({
                 </span>
                 <span className="text-xs text-muted-foreground">{meta.subtitle}</span>
               </div>
-              {model.hasPartialPricing && (
+              {model.hasPartialPricing && model.displayTotal !== null && (
                 <div
                   data-testid="home-spend-partial"
                   className="inline-flex items-center gap-1.5 text-xs text-muted-foreground"
@@ -531,7 +531,7 @@ export function HomeSpendCard({
               </span>
             </span>
           ))}
-          {model.hasPartialPricing && (
+          {model.hasPartialPricing && model.displayTotal !== null && (
             <span className="inline-flex items-center gap-1.5">
               <span
                 className="size-2.5 shrink-0 rounded-[2px] border border-dashed border-muted-foreground/60"

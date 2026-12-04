@@ -159,6 +159,7 @@ export interface ValueHeadlineItem {
   sentence: string;
   nextActionLabel: string | null;
   nextActionTo: string | null;
+  intervalLabel: string | null;
   sampleSizeLabel: string;
   estListCostLabel: string;
   medianTimeLabel: string | null;
@@ -393,6 +394,15 @@ function classifyLatestRun(
     printedGapPts !== 0 &&
     Math.sign(printedGapPts) === Math.sign(row.delta!);
   const deltaPts1 = hasDelta ? formatSignedPtsOneDecimal(row.delta!) : null;
+  const intervalLabel =
+    row.ci_low !== undefined &&
+    row.ci_low !== null &&
+    Number.isFinite(row.ci_low) &&
+    row.ci_high !== undefined &&
+    row.ci_high !== null &&
+    Number.isFinite(row.ci_high)
+      ? `95% interval ${formatSignedPtsOneDecimal(row.ci_low)} to ${formatSignedPtsOneDecimal(row.ci_high)}`
+      : null;
   const uncertainty = verdictUncertaintyParts(row);
   const uncertaintyParens = uncertainty.length > 0 ? ` (${uncertainty.join('; ')})` : '';
   const deltaDetailParens = deltaPts1
@@ -499,6 +509,7 @@ function classifyLatestRun(
     sentence,
     nextActionLabel,
     nextActionTo,
+    intervalLabel,
     sampleSizeLabel,
     estListCostLabel,
     medianTimeLabel,

@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react';
+import { useId, useState, type ReactNode } from 'react';
 import { Link } from 'react-router';
 import { Button, Skeleton } from '@databricks/appkit-ui/react';
 import { AlertCircle, AlertTriangle, Info } from 'lucide-react';
@@ -86,6 +86,7 @@ export function AttentionList({
   onOverflowAction?: () => void;
   className?: string;
 }) {
+  const listId = useId();
   const [expanded, setExpanded] = useState(false);
   const sorted = sortAttentionItems(items);
   const visibleItems = expanded ? sorted : sorted.slice(0, MAX_ATTENTION_ITEMS);
@@ -144,7 +145,7 @@ export function AttentionList({
       ) : (
         <>
           {visibleItems.length > 0 && (
-            <ul className="divide-y divide-rule">
+            <ul id={listId} className="divide-y divide-rule">
               {visibleItems.map((item) => (
                 <AttentionItem key={item.id} item={item} />
               ))}
@@ -168,6 +169,7 @@ export function AttentionList({
                 <button
                   type="button"
                   aria-expanded={expanded}
+                  aria-controls={listId}
                   data-testid="attention-overflow-toggle"
                   onClick={() => setExpanded((prev) => !prev)}
                   className="font-medium text-link underline-offset-4 hover:underline cursor-pointer"

@@ -1437,10 +1437,17 @@ describe('ValuePage', () => {
       </MemoryRouter>
     );
 
-    // 1. card_verdict='safe' + card_better='true' renders "Better"
+    // 1. card_verdict='safe' + card_better='true' renders "Better" as the primary hero headline
     expect(html).toContain('Better');
-    // 2. card_verdict='safe' + card_better='false' renders "Safe"
-    expect(html).toContain('Safe');
+    // 2. H2: second suite (sql-migrations) appears ONLY in the right-side bars, never as a second stacked headline
+    expect(html).toContain('data-testid="value-headline-row-bug-fixes"');
+    expect(html).not.toContain('data-testid="value-headline-row-sql-migrations"');
+    const barsHtml = html.slice(
+      html.indexOf('data-testid="home-work-type-bars"'),
+      html.indexOf('data-testid="home-adoption-section"')
+    );
+    expect(barsHtml).toContain('sql-migrations.yaml');
+    expect(barsHtml).toContain('80%');
     // 3. Reason string "input tokens up 42% per trial" shows Costs more badge once in headline,
     //    while "no rise in input tokens per trial" does NOT
     const headlineHtml = html.slice(
@@ -1448,22 +1455,59 @@ describe('ValuePage', () => {
       html.indexOf('data-testid="home-adoption-section"')
     );
     expect(headlineHtml.match(/Costs more/g) ?? []).toHaveLength(1);
-    // 4. Gate valid_trials (24, 18) takes precedence over raw harbor_trials count (27, 20)
+    // 4. Gate valid_trials (24) takes precedence over raw harbor_trials count (27)
     expect(html).toContain('measured on 24 trials');
-    expect(html).toContain('measured on 18 trials');
     expect(html).not.toContain('measured on 27 trials');
-    expect(html).not.toContain('measured on 20 trials');
 
-    // 5. O-1 Headline renders Better with "improved", Safe with co-owner non-proven wording, exact cost/time labels, and linked change
+    // 5. O-1 Headline renders Better with "improved", exact cost/time labels, and linked change
     expect(html).toContain('Engineering value');
     expect(html).toContain('agents improved from 58% to 84% (+26 pts), measured on 24 trials across 8 tasks.');
     expect(html).toContain('Est. list cost per solved task: $0.18');
     expect(html).toContain('Median agent time per task: 2m 10s');
     expect(html).toContain('Linked to change chg-better-1');
-    expect(html).toContain(
+
+    // 6. Single-suite Safe (no worse) fixture still renders verbatim co-owner wording + unknown cost
+    queryState.set(
+      'value_work_types',
+      ok([
+        {
+          suite: 'suites/sql-migrations.yaml',
+          suite_slug: 'sql-migrations',
+          suite_digest: 'sha-sql',
+          run_id: 'job-safe-1',
+          harness: 'claude-code',
+          model: 'coding_default',
+          reasoning_effort: 'high',
+          variant: null,
+          verdict: 'no_detectable_change',
+          pass_at_1: 0.8,
+          baseline_pass_at_1: 0.78,
+          delta: 0.02,
+          est_list_cost_per_success: null,
+          gated_at: '2026-12-01T08:00:00Z',
+          valid_trials: 18,
+          tasks: 6,
+          suite_role: 'value',
+          card_verdict: 'safe',
+          card_better: 'false',
+          card_costs_more: 'no rise in input tokens per trial',
+          p50_sec: 95,
+          p95_sec: 150,
+          trial_count: 20,
+        },
+      ])
+    );
+    const safeHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+    expect(safeHtml).toContain('measured on 18 trials');
+    expect(safeHtml).not.toContain('measured on 20 trials');
+    expect(safeHtml).toContain(
       'the pass rate was 80% against 78% before (+2 pts), measured on 18 trials across 6 tasks. That&#x27;s within the margin, so it isn&#x27;t a proven gain yet. Verdict: Safe (no worse).'
     );
-    expect(html).toContain('Est. list cost per solved task: unknown');
+    expect(safeHtml).toContain('Est. list cost per solved task: unknown');
   });
 
   it('O-4b: drops weighted pass@1 and prints verdict numbers when bases disagree on Change-then-effect and By-work-type (both real fixtures), while keeping agreeing rows', () => {
@@ -2683,9 +2727,12 @@ describe('ValuePage', () => {
     expect(setupHtml).not.toContain('0 of 3 steps done');
     expect(setupHtml).not.toContain('border-brand');
 
-    // 4c H1 (hero): omits "0 earlier eval runs and 0 guard or diagnostic runs (all time)", shows "Couldn't check for value runs" + Retry
+    // 4c H1 (hero) & Nit 2: omits 0-run clause, shows "Couldn't check for value runs" once (not duplicated in body) + Retry
     expect(errHtml).toContain('Couldn&#x27;t check for value runs');
     expect(errHtml).toContain('data-testid="value-runs-check-failed"');
+    const failedBodyIdx = errHtml.indexOf('data-testid="value-runs-check-failed"');
+    const failedBodySlice = errHtml.slice(failedBodyIdx, errHtml.indexOf('data-testid="value-setup-progress"'));
+    expect(failedBodySlice).not.toContain('Couldn&#x27;t check for value runs');
     expect(errHtml).not.toContain('0 earlier eval runs');
     expect(errHtml).not.toContain('0 guard or diagnostic runs');
 
@@ -2724,5 +2771,138 @@ describe('ValuePage', () => {
     const spendCardStart = okHtml.indexOf('data-testid="home-spend-card"');
     const adoptionHtml = okHtml.slice(adoptionStart, spendCardStart);
     expect((adoptionHtml.match(/data-testid="source-popover"/g) ?? []).length).toBe(1);
+  });
+
+  it('Fixup 2 (H2): measured hero has ONE headline + ONE summary line with interval, E6 caveat visible by default, seed/time/run behind See the evidence, wrapping bars with By suite title, and < 90 visible words', () => {
+    queryState.set('value_table_presence', ok([{ table_name: 'harbor_gate_results' }]));
+    queryState.set('value_non_value_counts', ok([{ unlabelled_runs: 3, guard_or_diagnostic_runs: 2 }]));
+    queryState.set(
+      'value_work_types',
+      ok([
+        {
+          suite: 'suites/sql-authoring-suite.yaml',
+          suite_slug: 'sql-authoring-suite',
+          suite_digest: 'sha-1',
+          run_id: 'job-h2-1',
+          harness: 'claude-code',
+          model: 'coding_default',
+          reasoning_effort: 'high',
+          variant: null,
+          verdict: 'improvement',
+          pass_at_1: 0.84,
+          baseline_pass_at_1: 0.58,
+          delta: 0.26,
+          ci_low: 0.12,
+          ci_high: 0.4,
+          mde: 0.14,
+          est_list_cost_per_success: 0.18,
+          gated_at: '2026-12-04T20:00:00Z',
+          valid_trials: 24,
+          tasks: 8,
+          suite_role: 'value',
+          launch_mode: 'on_change',
+          card_cross_time_caveat: 'true',
+          sample_seed: '42',
+          card_verdict: 'safe',
+          card_better: 'true',
+          card_costs_more: null,
+          p50_sec: 130,
+          p95_sec: 210,
+          trial_count: 24,
+        },
+        {
+          suite: 'suites/long-second-suite-name.yaml',
+          suite_slug: 'long-second-suite-name',
+          suite_digest: 'sha-2',
+          run_id: 'job-h2-2',
+          harness: 'claude-code',
+          model: 'coding_default',
+          reasoning_effort: 'high',
+          variant: null,
+          verdict: 'no_detectable_change',
+          pass_at_1: 0.75,
+          baseline_pass_at_1: 0.75,
+          delta: 0,
+          est_list_cost_per_success: 0.25,
+          gated_at: '2026-12-04T19:00:00Z',
+          valid_trials: 12,
+          tasks: 4,
+          suite_role: 'value',
+          launch_mode: 'measure_first',
+          card_verdict: 'safe',
+          card_better: 'false',
+          card_costs_more: null,
+          p50_sec: 80,
+          p95_sec: 120,
+          trial_count: 12,
+        },
+      ])
+    );
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+    const heroHtml = html.slice(
+      html.indexOf('data-testid="value-headline-card"'),
+      html.indexOf('data-testid="home-adoption-section"')
+    );
+
+    // 1. Primary suite headline + ONE supporting line with 95% interval, tasks, cost
+    expect(heroHtml).toContain('data-testid="value-headline-row-sql-authoring-suite"');
+    expect(heroHtml).not.toContain('data-testid="value-headline-row-long-second-suite-name"');
+    expect(heroHtml).toContain('data-testid="value-headline-summary-line"');
+    expect(heroHtml).toContain('95% interval +12.0 pts to +40.0 pts');
+    expect(heroHtml).toContain('n=8 tasks (24 trials)');
+    expect(heroHtml).toContain('Est. list cost per solved task: $0.18');
+
+    // 2. E6 cross-time caveat stays visible OUTSIDE <details> (never hidden behind See the evidence)
+    const evidenceStart = heroHtml.indexOf('<details data-testid="value-headline-evidence"');
+    expect(evidenceStart).toBeGreaterThan(-1);
+    const beforeEvidence = heroHtml.slice(0, evidenceStart);
+    const evidenceBlock = heroHtml.slice(evidenceStart, heroHtml.indexOf('</details>', evidenceStart) + 10);
+    expect(beforeEvidence).toContain(
+      'Cross-time comparison against stored baseline; unbiased value claims require a same-window Measure it first launch.'
+    );
+
+    // 3. Seed, median time, and run link live inside collapsed <details> (See the evidence)
+    expect(evidenceBlock).not.toMatch(/<details[^>]*\bopen\b/);
+    expect(evidenceBlock).toContain('random sample of your sessions (seed 42)');
+    expect(evidenceBlock).toContain('Median agent time per task: 2m 10s');
+    expect(evidenceBlock).toContain('eval job-h2-1');
+    expect(beforeEvidence).not.toContain('random sample of your sessions (seed 42)');
+    expect(beforeEvidence).not.toContain('Median agent time per task');
+
+    // 4. Work-type bars: "By suite" when no chips, labels wrap (no truncate)
+    const barsHtml = heroHtml.slice(heroHtml.indexOf('data-testid="home-work-type-bars"'));
+    expect(barsHtml).toContain('data-testid="home-work-type-bars-title">By suite<');
+    expect(barsHtml).toContain('long-second-suite-name.yaml');
+    expect(barsHtml).toContain('break-words');
+    expect(barsHtml).not.toContain('truncate');
+
+    // 5. Visible word count (excluding collapsed <details> body and hidden popover text) is strictly < 90 words
+    const visibleHtml = heroHtml
+      .replace(/<details[\s\S]*?<\/summary>[\s\S]*?<\/details>/g, ' See the evidence ')
+      .replace(/<div>Source:[\s\S]*?<\/div>/g, ' ')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/&[a-z#0-9]+;/gi, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const visibleWords = visibleHtml.split(' ').filter(Boolean);
+    expect(visibleWords.length).toBeLessThan(90);
+
+    // 6. When work-type chips exist, bar panel title switches to "Pass rate by work type"
+    queryState.set(
+      'value_table_presence',
+      ok([{ table_name: 'harbor_gate_results' }, { table_name: 'benchmark_examples' }])
+    );
+    queryState.set('value_work_type_chips', ok([{ suite_slug: 'sql-authoring-suite', work_types: ['SQL authoring'] }]));
+    const chipsHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+    expect(chipsHtml).toContain('data-testid="home-work-type-bars-title">Pass rate by work type<');
   });
 });

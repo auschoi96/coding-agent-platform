@@ -1,6 +1,6 @@
 import { Link } from 'react-router';
 import { Badge, Button, Skeleton } from '@databricks/appkit-ui/react';
-import { AlertTriangle, Check, CheckCircle2, Sparkles } from 'lucide-react';
+import { Check, ChevronDown } from 'lucide-react';
 import { SourceInfoPopover, StatusBadge } from '@/components/ui';
 import { Chip, EvidenceChip } from '@/components/kit/EvidenceChip';
 import { ago, count, escapeInvisibleChars, pct, pctInt } from '@/lib/format';
@@ -24,6 +24,7 @@ export interface HomeWorkTypeBar {
   mde: number | null;
   tasks: number | null;
   gatedAt: string;
+  hasWorkTypeChips?: boolean;
 }
 
 function ValueSetupProgress({
@@ -132,10 +133,14 @@ function WorkTypeBarsPanel({ bars }: { bars: ReadonlyArray<HomeWorkTypeBar> }) {
   if (shown.length === 0) return null;
   const totalTasks = shown.reduce((acc, b) => acc + (b.tasks && b.tasks > 0 ? b.tasks : 0), 0);
   const latestGatedAt = shown[0]?.gatedAt ?? null;
+  const hasAnyChips = shown.some((b) => Boolean(b.hasWorkTypeChips));
+  const title = hasAnyChips ? 'Pass rate by work type' : 'By suite';
 
   return (
     <div data-testid="home-work-type-bars" className="rounded-lg border border-rule bg-background/80 p-4 space-y-3">
-      <div className="text-xs font-semibold text-muted-foreground">Pass rate by work type</div>
+      <div className="text-xs font-semibold text-muted-foreground" data-testid="home-work-type-bars-title">
+        {title}
+      </div>
       <div className="space-y-2.5">
         {shown.map((bar) => {
           const mixed = bar.delta !== null && hasMixedBasis(bar.passAt1, bar.baselinePassAt1, bar.delta);
@@ -145,14 +150,18 @@ function WorkTypeBarsPanel({ bars }: { bars: ReadonlyArray<HomeWorkTypeBar> }) {
             <div key={bar.suite} className="space-y-1">
               {mixed ? (
                 <div className="flex items-baseline justify-between gap-2 text-xs">
-                  <span className="font-medium text-foreground truncate">{escapeInvisibleChars(bar.label)}</span>
+                  <span className="font-medium text-foreground break-words leading-snug">
+                    {escapeInvisibleChars(bar.label)}
+                  </span>
                   <span className="shrink-0 font-semibold tabular-nums text-foreground">
                     {formatSignedPtsOneDecimal(bar.delta!)}
                   </span>
                 </div>
               ) : (
-                <div className="grid grid-cols-[minmax(0,1fr)_minmax(80px,1.2fr)_auto] items-center gap-3 text-xs">
-                  <span className="font-medium text-foreground truncate">{escapeInvisibleChars(bar.label)}</span>
+                <div className="grid grid-cols-[minmax(0,1fr)_minmax(72px,1.1fr)_auto] items-center gap-3 text-xs">
+                  <span className="font-medium text-foreground break-words leading-snug">
+                    {escapeInvisibleChars(bar.label)}
+                  </span>
                   <div className="h-2 rounded-full bg-muted overflow-hidden" aria-hidden="true">
                     <div className="h-full rounded-full bg-link" style={{ width: `${widthPct}%` }} />
                   </div>
@@ -247,7 +256,7 @@ export function ValueHeadlineCard({
             {valueRunsFailed ? (
               <div className="flex flex-wrap items-center gap-3" data-testid="value-runs-check-failed">
                 <p className="text-sm leading-relaxed text-muted-foreground max-w-[60ch]">
-                  Couldn&apos;t check for value runs right now. Retry to check whether a value suite has been measured.
+                  Retry to check whether a value suite has been measured.
                 </p>
                 {onRetryValueRuns && (
                   <Button type="button" variant="outline" size="sm" onClick={onRetryValueRuns}>
@@ -327,136 +336,128 @@ export function ValueHeadlineCard({
           />
         </div>
       ) : (
-        <div
-          className={cn(
-            'grid gap-6 items-start',
-            workTypeBars.length > 0 ? 'lg:grid-cols-[minmax(0,1fr)_340px]' : undefined
-          )}
-        >
-          <div className="min-w-0 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="text-[13px] font-medium text-muted-foreground">{copy.label}</span>
-                <EvidenceChip level="Measured" />
-                <SourceInfoPopover
-                  source="cap_evals.harbor_gate_results, cap_evals.harbor_trials, cap_evals.benchmark_examples"
-                  compact
-                />
-              </div>
-              {model.overflowCount > 0 && (
-                <Link to="/evals" className="text-xs font-medium text-link underline-offset-4 hover:underline">
-                  {model.overflowCount} more in Evals
-                </Link>
+        (() => {
+          const primary = model.items[0];
+          if (!primary) return null;
+          const showIntervalOnLine = Boolean(
+            primary.intervalLabel && !primary.sentence.includes(primary.intervalLabel)
+          );
+          return (
+            <div
+              className={cn(
+                'grid gap-6 items-start',
+                workTypeBars.length > 0 ? 'lg:grid-cols-[minmax(0,1fr)_340px]' : undefined
               )}
-            </div>
+            >
+              <div
+                className="min-w-0 space-y-3"
+                data-testid={`value-headline-row-${primary.suiteSlug}`}
+                data-headline-kind={primary.kind}
+              >
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[13px] font-medium text-muted-foreground">{copy.label}</span>
+                  <EvidenceChip level="Measured" />
+                  <StatusBadge tone={primary.tone}>{primary.verdictLabel}</StatusBadge>
+                  {primary.costsMoreReason && (
+                    <Badge
+                      variant="outline"
+                      title={primary.costsMoreReason}
+                      className="bg-warning/15 text-warning-foreground border-warning/35 text-xs"
+                    >
+                      Costs more
+                    </Badge>
+                  )}
+                  <SourceInfoPopover
+                    source="cap_evals.harbor_gate_results, cap_evals.harbor_trials, cap_evals.benchmark_examples"
+                    compact
+                  />
+                </div>
 
-            <div className="divide-y divide-rule">
-              {model.items.map((item, idx) => {
-                const isAlert = item.kind === 'broken' || item.kind === 'worse';
-                const isWin = item.kind === 'better';
-                return (
+                {/* H2: ONE verbatim approved headline for the primary suite; other suites appear only in the bars */}
+                <h2 className="text-[22px] font-semibold tracking-tight leading-snug text-foreground">
+                  {primary.sentence}
+                  {primary.nextActionLabel && primary.nextActionTo && (
+                    <>
+                      {' '}
+                      <Link
+                        to={primary.nextActionTo}
+                        className="text-sm font-medium text-link underline underline-offset-4 hover:opacity-80"
+                      >
+                        {primary.nextActionLabel}
+                      </Link>
+                      .
+                    </>
+                  )}
+                </h2>
+
+                {/* H2: ONE supporting line (interval, tasks/trials, cost per solved task) */}
+                <div
+                  data-testid="value-headline-summary-line"
+                  className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground tabular-nums"
+                >
+                  {showIntervalOnLine && (
+                    <span data-testid={`value-headline-interval-${primary.suiteSlug}`}>{primary.intervalLabel}</span>
+                  )}
+                  <span data-testid={`value-headline-n-${primary.suiteSlug}`}>{primary.sampleSizeLabel}</span>
+                  <span>{primary.estListCostLabel}</span>
+                </div>
+
+                {/* HANDOFF §7: E6 / cross-time caveat stays visible by default as one sentence with its ⓘ */}
+                {primary.crossTimeCaveat && (
                   <div
-                    key={item.suite}
-                    data-testid={`value-headline-row-${item.suiteSlug}`}
-                    data-headline-kind={item.kind}
-                    className="py-3 first:pt-0 last:pb-0 space-y-2"
+                    data-testid={`value-headline-cross-time-${primary.suiteSlug}`}
+                    className="flex items-start gap-2 rounded-md border border-warning-line bg-warning-subtle px-3 py-2 text-xs text-foreground"
                   >
-                    <div className="flex flex-wrap items-start justify-between gap-3">
-                      <div className="flex items-start gap-2 min-w-0 flex-1">
-                        {isAlert ? (
-                          <AlertTriangle className="size-4 shrink-0 text-destructive mt-1" aria-hidden="true" />
-                        ) : isWin ? (
-                          <Sparkles className="size-4 shrink-0 text-success mt-1" aria-hidden="true" />
-                        ) : (
-                          <CheckCircle2 className="size-4 shrink-0 text-muted-foreground mt-1" aria-hidden="true" />
-                        )}
-                        <p
-                          className={cn(
-                            'leading-snug text-foreground',
-                            idx === 0 ? 'text-[20px] font-semibold tracking-tight' : 'text-sm font-semibold'
-                          )}
-                        >
-                          {item.sentence}
-                          {item.nextActionLabel && item.nextActionTo && (
-                            <>
-                              {' '}
-                              <Link
-                                to={item.nextActionTo}
-                                className="text-sm font-medium text-link underline underline-offset-4 hover:opacity-80"
-                              >
-                                {item.nextActionLabel}
-                              </Link>
-                              .
-                            </>
-                          )}
-                        </p>
-                      </div>
-                      <StatusBadge tone={item.tone}>{item.verdictLabel}</StatusBadge>
-                    </div>
+                    <span className="mt-1.5 size-2 shrink-0 rounded-full bg-warning" aria-hidden="true" />
+                    <span className="min-w-0 flex-1 leading-snug">{primary.crossTimeCaveat}</span>
+                    <SourceInfoPopover source={primary.crossTimeCaveat} compact />
+                  </div>
+                )}
 
-                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pl-6 text-xs text-muted-foreground">
-                      <span data-testid={`value-headline-n-${item.suiteSlug}`}>{item.sampleSizeLabel}</span>
-                      {item.sampleBasisLabel && (
-                        <span data-testid={`value-headline-sample-basis-${item.suiteSlug}`}>
-                          {item.sampleBasisLabel}
+                {/* H2: Seed, median time, run link, linked change, and non-value counts live behind "See the evidence" */}
+                <details data-testid="value-headline-evidence" className="pt-1">
+                  <summary
+                    data-testid="value-headline-see-evidence"
+                    className="inline-flex cursor-pointer list-none items-center gap-1.5 rounded-md border border-border bg-card px-3 py-1.5 text-xs font-medium text-foreground hover:bg-muted/50 [&::-webkit-details-marker]:hidden"
+                  >
+                    <span>See the evidence</span>
+                    <ChevronDown className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                  </summary>
+                  <div className="mt-3 space-y-2 rounded-lg border border-rule bg-background/80 p-3.5 text-xs text-muted-foreground">
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+                      {primary.sampleBasisLabel && (
+                        <span data-testid={`value-headline-sample-basis-${primary.suiteSlug}`}>
+                          {primary.sampleBasisLabel}
                         </span>
                       )}
-                      <span>{item.estListCostLabel}</span>
-                      {item.medianTimeLabel && <span>{item.medianTimeLabel}</span>}
-                      {item.showVerdictInMeta && <span>Verdict: {item.verdictLabel}</span>}
+                      {primary.medianTimeLabel && <span>{primary.medianTimeLabel}</span>}
                       <Link to="/evals" className="font-medium text-link underline underline-offset-4 hover:opacity-80">
-                        {item.evalMetaLabel}
+                        {primary.evalMetaLabel}
                       </Link>
-                      {item.linkedChangeId && (
+                      {primary.linkedChangeId && (
                         <Link
-                          to={`/changes/${encodeURIComponent(item.linkedChangeId)}`}
-                          data-testid={`value-headline-change-${item.linkedChangeId}`}
-                          className="inline-flex items-center rounded border border-border bg-background px-1.5 py-0.5 font-mono text-xs text-link hover:underline"
+                          to={`/changes/${encodeURIComponent(primary.linkedChangeId)}`}
+                          data-testid={`value-headline-change-${primary.linkedChangeId}`}
+                          className="inline-flex items-center rounded border border-border bg-card px-1.5 py-0.5 font-mono text-xs text-link hover:underline"
                         >
-                          Linked to change {item.linkedChangeId}
+                          Linked to change {primary.linkedChangeId}
                         </Link>
                       )}
-                      {item.costsMoreReason && (
-                        <Badge
-                          variant="outline"
-                          title={item.costsMoreReason}
-                          className="bg-warning/15 text-warning-foreground border-warning/35 text-xs"
-                        >
-                          Costs more
-                        </Badge>
-                      )}
                     </div>
-                    {item.crossTimeCaveat && (
-                      <p
-                        data-testid={`value-headline-cross-time-${item.suiteSlug}`}
-                        className="pl-6 text-xs text-muted-foreground"
-                      >
-                        {item.crossTimeCaveat}
-                      </p>
-                    )}
+                    <p data-testid="value-non-value-counts-line">{model.nonValueCountsLine}</p>
+                    <div>
+                      <Link to="/evals" className="font-medium text-link underline underline-offset-4 hover:opacity-80">
+                        Open Evaluations
+                      </Link>
+                    </div>
                   </div>
-                );
-              })}
+                </details>
+              </div>
+
+              {workTypeBars.length > 0 && <WorkTypeBarsPanel bars={workTypeBars} />}
             </div>
-
-            <p className="text-xs text-muted-foreground" data-testid="value-non-value-counts-line">
-              {model.nonValueCountsLine}
-            </p>
-
-            <div className="flex flex-wrap items-center gap-4 pt-1">
-              <Button asChild variant="outline" size="sm">
-                <Link to="/evals" data-testid="value-headline-see-evidence">
-                  See the evidence
-                </Link>
-              </Button>
-              <Link to="/evals" className="text-sm font-medium text-link underline underline-offset-4 hover:opacity-80">
-                How measurement works
-              </Link>
-            </div>
-          </div>
-
-          {workTypeBars.length > 0 && <WorkTypeBarsPanel bars={workTypeBars} />}
-        </div>
+          );
+        })()
       )}
     </section>
   );

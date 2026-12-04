@@ -163,15 +163,13 @@ export function ValuePage() {
         mde: latest.mde ?? null,
         tasks: latest.tasks ?? null,
         gatedAt: latest.gated_at,
-        hasOwnWork: tags.length > 0,
+        hasWorkTypeChips: tags.length > 0,
       };
     });
-    return items
-      .sort((a, b) => {
-        if (a.hasOwnWork !== b.hasOwnWork) return a.hasOwnWork ? -1 : 1;
-        return b.gatedAt.localeCompare(a.gatedAt);
-      })
-      .map(({ hasOwnWork: _hasOwnWork, ...rest }) => rest);
+    return items.sort((a, b) => {
+      if (a.hasWorkTypeChips !== b.hasWorkTypeChips) return a.hasWorkTypeChips ? -1 : 1;
+      return b.gatedAt.localeCompare(a.gatedAt);
+    });
   }, [chipsBySlug, hasGateResults, presenceReady, valueWorkTypeRows]);
 
   // Adoption & spend aggregation (numeric SQL columns are coerced once at useSwrAnalyticsQuery).

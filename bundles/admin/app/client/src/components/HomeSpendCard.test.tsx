@@ -214,6 +214,8 @@ describe('HomeSpendCard', () => {
       </MemoryRouter>
     );
     expect(unpricedHtml).toContain('>Unknown<');
+    expect(unpricedHtml).not.toContain('Partial: some models unpriced');
+    expect(unpricedHtml).not.toContain('Unpriced (Unknown)');
     expect(unpricedHtml).not.toContain('$0');
 
     const loadingHtml = renderToStaticMarkup(

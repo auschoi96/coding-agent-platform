@@ -375,6 +375,16 @@ describe('Kit Step 3 shared pieces (§6, §8.1, §8.2)', () => {
       };
       const toggleBtn = findTestId(dom.container, 'attention-overflow-toggle');
       expect(toggleBtn).not.toBeNull();
+      // 4c Nit 3: disclosure toggle wires aria-controls to the attention <ul> id
+      const controlsId = (toggleBtn as { getAttribute?: (k: string) => string | null }).getAttribute?.('aria-controls');
+      expect(controlsId).toBeTruthy();
+      const findById = (root: unknown, id: string): boolean => {
+        if (!root || typeof root !== 'object') return false;
+        const n = root as { getAttribute?: (k: string) => string | null; childNodes?: unknown[] };
+        if (n.getAttribute?.('id') === id) return true;
+        return (n.childNodes ?? []).some((c) => findById(c, id));
+      };
+      expect(findById(dom.container, controlsId!)).toBe(true);
       const propsEntry = Object.entries(toggleBtn!).find(([k]) => k.startsWith('__reactProps$'));
       const onClick = (propsEntry?.[1] as { onClick?: () => void } | undefined)?.onClick;
       expect(typeof onClick).toBe('function');
