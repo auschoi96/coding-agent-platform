@@ -67,7 +67,10 @@ vi.mock('@databricks/appkit-ui/react', () => {
       onCheckedChange?: (checked: boolean | 'indeterminate') => void;
       [k: string]: unknown;
     }) {
-      const attrs = variant ? { 'data-variant': variant } : {};
+      const attrs: Record<string, string> = {};
+      if (variant) attrs['data-variant'] = variant;
+      if (typeof value === 'string') attrs['data-value'] = value;
+      if (typeof rest.className === 'string') attrs.className = rest.className;
       if (tag === 'textarea') return <textarea readOnly value={typeof value === 'string' ? value : ''} />;
       if (tag === 'checkbox') {
         const ariaLabel = typeof rest['aria-label'] === 'string' ? rest['aria-label'] : undefined;
@@ -345,16 +348,43 @@ describe('QuickEditDraftDialog', () => {
         <QuickEditDraftDialog
           open
           onOpenChange={vi.fn()}
-          initial={{ kind: 'set_harness_settings', agent: 'CODING_AGENT_CLAUDE_CODE', settingKey: 'tracing' }}
+          initial={{
+            kind: 'set_harness_settings',
+            agent: 'CODING_AGENT_CLAUDE_CODE',
+            settingKey: 'tracing',
+            tracingEnabled: false,
+          }}
         />
       </MemoryRouter>
     ).replace(/&#x27;|&#39;/g, "'");
     expect(tracingHtml).toContain('quick-tracing-control');
-    expect(tracingHtml).toContain('Stores prompts, tool inputs/outputs, and replies');
+    expect(tracingHtml).toContain('class="text-xs"');
+    expect(tracingHtml).toContain('Stores prompts, tool I/O, and replies in the workspace trace table');
+    expect(tracingHtml).toContain('ug claude');
     expect(tracingHtml).toContain('bare <code>codex</code>, and the Codex app');
+    expect(tracingHtml).toContain("Copilot CLI isn't traced on <code>ug</code> v0.2.1");
     expect(tracingHtml).toContain(HARNESS_TRACING_METASTORE_WARNING);
     expect(tracingHtml).not.toContain('Experimental / Untested Setting');
     expect(tracingHtml).not.toContain('X-Custom-Header');
+    expect(tracingHtml).toContain('data-testid="quick-tracing-control"><label>Tracing</label><div data-value="false">');
+
+    const tracingOnHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <QuickEditDraftDialog
+          open
+          onOpenChange={vi.fn()}
+          initial={{
+            kind: 'set_harness_settings',
+            agent: 'CODING_AGENT_CLAUDE_CODE',
+            settingKey: 'tracing',
+            tracingEnabled: true,
+          }}
+        />
+      </MemoryRouter>
+    );
+    expect(tracingOnHtml).toContain(
+      'data-testid="quick-tracing-control"><label>Tracing</label><div data-value="true">'
+    );
 
     const headersHtml = renderToStaticMarkup(
       <MemoryRouter>

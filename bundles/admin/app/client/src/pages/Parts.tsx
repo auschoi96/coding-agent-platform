@@ -12,6 +12,9 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
   Table,
   TableBody,
   TableCell,
@@ -26,6 +29,7 @@ import {
   Cpu,
   FlaskConical,
   History,
+  Info,
   Pencil,
   Plus,
   Power,
@@ -1226,7 +1230,9 @@ export function PartsPage() {
                         Smart routing:{' '}
                         <code>{h.smartRoutingEnabled === null ? 'default' : h.smartRoutingEnabled ? 'on' : 'off'}</code>{' '}
                         · Tracing:{' '}
-                        <code>{h.tracingEnabled === null ? 'default' : h.tracingEnabled ? 'on' : 'off'}</code>
+                        <code>
+                          {h.tracingEnabled === true ? 'On' : h.tracingEnabled === false ? 'Off' : 'Off (not set)'}
+                        </code>
                       </div>
                       {h.httpHeaderKeys.length > 0 && (
                         <div className="text-muted-foreground">
@@ -1440,8 +1446,8 @@ export function PartsPage() {
                       <span className="text-muted-foreground">({parts.harnesses.tracing.traceViewDays}d window)</span>
                     )}
                 </div>
-                <div data-testid="mlflow-plugin-tier-status">
-                  <span className="text-muted-foreground">MLflow plugin tier:</span>{' '}
+                <div className="flex flex-wrap items-center gap-1.5" data-testid="mlflow-plugin-tier-status">
+                  <span className="text-muted-foreground">MLflow plugin tier:</span>
                   <Badge
                     variant={
                       parts?.harnesses.tracing.mlflowPluginTierEnabled ||
@@ -1453,19 +1459,35 @@ export function PartsPage() {
                     {parts?.harnesses.tracing.mlflowPluginTierEnabled ||
                     (parts?.harnesses.tracing.traceWritersCount ?? 0) > 0
                       ? 'On'
-                      : 'Off (separate-storage only)'}
+                      : 'Off'}
                   </Badge>
+                  <Popover>
+                    <PopoverTrigger asChild>
+                      <button
+                        type="button"
+                        aria-label="About MLflow plugin tier"
+                        title="Separate-storage only; off by default."
+                        className="inline-flex size-4 items-center justify-center rounded-full text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      >
+                        <Info className="size-3.5" aria-hidden="true" />
+                      </button>
+                    </PopoverTrigger>
+                    <PopoverContent className="w-64 text-xs">Separate-storage only; off by default.</PopoverContent>
+                  </Popover>
                 </div>
-                {publishedAgents.some((a) => a.tracingEnabled === true) &&
+                {publishedAgents.some((a) => a.agent === 'CODING_AGENT_CLAUDE_CODE' && a.tracingEnabled === true) &&
                   (parts?.harnesses.tracing.mlflowPluginTierEnabled ||
                     (parts?.harnesses.tracing.traceWritersCount ?? 0) > 0) && (
                     <div
-                      className="rounded-md border border-warning/40 bg-warning/10 px-2.5 py-1.5 text-xs text-foreground"
+                      className="flex items-start gap-2 rounded-md border border-warning/40 bg-warning/10 px-2.5 py-1.5 text-xs text-foreground"
                       role="alert"
                       data-testid="tracing-double-storage-warning"
                     >
-                      Unity Gateway tracing and the MLflow plugin tier are both on — sessions are stored twice. Turn off
-                      the MLflow plugin tier unless traces need a separate table.
+                      <AlertTriangle className="size-4 shrink-0 text-warning-foreground mt-0.5" aria-hidden="true" />
+                      <span>
+                        Unity Gateway tracing and the MLflow plugin tier are both on — Claude Code sessions are stored
+                        twice. Turn off the MLflow plugin tier unless traces need a separate table.
+                      </span>
                     </div>
                   )}
                 <div>

@@ -531,7 +531,11 @@ describe('PartsPage (/parts) — fresh install, drift badge, zero-token form, Me
     expect(dom.container.textContent).toContain('0.166.0');
     expect(dom.container.textContent).toContain('standard (default)');
     expect(dom.container.textContent).toContain('Disabled (allow_eval_launch=false)');
-    expect(byTestId(dom.container, 'mlflow-plugin-tier-status')?.textContent).toContain('Off (separate-storage only)');
+    expect(dom.container.textContent).toContain('Tracing: On');
+    expect(dom.container.textContent).toContain('Tracing: Off (not set)');
+    const mlflowStatus = byTestId(dom.container, 'mlflow-plugin-tier-status');
+    expect(mlflowStatus?.textContent).toContain('Off');
+    expect(mlflowStatus?.textContent).toContain('Separate-storage only; off by default.');
     expect(byTestId(dom.container, 'tracing-double-storage-warning')).toBeNull();
     // N: where it's off, the page says how to turn it on, and the manual way shows even without the assistant.
     const pointer = byTestId(dom.container, 'eval-launch-off-pointer');
@@ -542,7 +546,7 @@ describe('PartsPage (/parts) — fresh install, drift badge, zero-token form, Me
     mounted.unmount();
   });
 
-  it('TR1: shows double-storage warning when Unity Gateway tracing and the MLflow plugin tier are both on', () => {
+  it('TR1: shows double-storage warning when Claude Code Unity Gateway tracing and the MLflow plugin tier are both on, and hides it when only Codex tracing is on', () => {
     const overview = makeFreshInstallOverview();
     jsonFixtures.set('/api/cc/parts', {
       loading: false,
@@ -568,9 +572,36 @@ describe('PartsPage (/parts) — fresh install, drift badge, zero-token form, Me
     clickEl(findButton(dom.container, 'Harnesses & policy'));
     expect(byTestId(dom.container, 'mlflow-plugin-tier-status')?.textContent).toContain('On');
     const warn = byTestId(dom.container, 'tracing-double-storage-warning');
-    expect(warn?.textContent).toContain('stored twice');
+    expect(warn?.textContent).toContain('Claude Code sessions are stored twice');
     expect(warn?.textContent).toContain('separate table');
     mounted.unmount();
+
+    // Negative case (R1): Codex tracing on + Claude Code tracing unset + MLflow plugin tier on -> no double-storage warning.
+    const codexOnly = makeFreshInstallOverview();
+    codexOnly.harnesses.enabledAgents = codexOnly.harnesses.enabledAgents.map((a) => ({
+      ...a,
+      tracingEnabled: a.agent === 'CODING_AGENT_CODEX' ? true : null,
+    }));
+    codexOnly.harnesses.tracing = {
+      ...codexOnly.harnesses.tracing,
+      mlflowPluginTierEnabled: true,
+      traceWritersCount: 1,
+    };
+    jsonFixtures.set('/api/cc/parts', {
+      loading: false,
+      error: null,
+      data: codexOnly,
+    });
+    const mountedCodexOnly = mountReact(
+      <MemoryRouter initialEntries={['/parts']}>
+        <PartsPage />
+      </MemoryRouter>,
+      dom.container
+    );
+    clickEl(findButton(dom.container, 'Harnesses & policy'));
+    expect(byTestId(dom.container, 'mlflow-plugin-tier-status')?.textContent).toContain('On');
+    expect(byTestId(dom.container, 'tracing-double-storage-warning')).toBeNull();
+    mountedCodexOnly.unmount();
   });
 
   it('shows no turn-it-on pointer on Harnesses & policy when in-app eval launch is on', () => {
