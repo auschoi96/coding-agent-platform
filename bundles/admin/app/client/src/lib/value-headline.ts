@@ -124,6 +124,7 @@ export interface ValueHeadlineObservedUsage {
   humanSessions7d: number | null;
   sessionsLoading?: boolean;
   sessionsError?: boolean;
+  sessionsAsOf?: string | null;
   costPerActiveDevDay: number | null;
 }
 
@@ -307,7 +308,7 @@ export function formatObservedUsageLine(usage: ValueHeadlineObservedUsage | null
       : 'active developers unknown';
   const sessionsPart =
     usage.humanSessions7d !== null
-      ? `${count(usage.humanSessions7d)} ${usage.humanSessions7d === 1 ? 'session' : 'sessions'}`
+      ? `${count(usage.humanSessions7d)} ${usage.humanSessions7d === 1 ? 'session' : 'sessions'}${usage.sessionsAsOf ? ` (${usage.sessionsAsOf})` : ''}`
       : usage.sessionsLoading
         ? 'loading sessions…'
         : 'sessions unknown';

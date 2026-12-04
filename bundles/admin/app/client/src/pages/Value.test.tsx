@@ -2363,4 +2363,51 @@ describe('ValuePage', () => {
     expect(html).toContain('Sessions query unavailable');
     expect(html).toContain('unknown');
   });
+
+  it('sessions_7d error with SWR cache: KPI tile and observed headline agree on cached count with as-of freshness', () => {
+    queryState.set(
+      'value_adoption_7d',
+      ok([
+        {
+          kind: 'summary',
+          active_devs_7d: '1',
+          requests_7d: '48379',
+          cost_per_active_dev_day: '677.44',
+          unpriced_cost_rows_7d: '0',
+          priced_dev_days_7d: '1',
+          active_dev_days_7d: '1',
+        },
+      ])
+    );
+    queryState.set('service_usage_7d', ok([{ service_name: 'coding_default', requests: '7593', list_cost: '820.94' }]));
+    queryState.set('gateway_24h', ok([{ requests: '8273', succeeded: '7859' }]));
+    queryState.set('sessions_7d', {
+      data: [
+        { session_date: '2026-12-02', requester_type: 'USER', sessions: '4' },
+        { session_date: '2026-12-01', requester_type: 'USER', sessions: '6' },
+        { session_date: '2026-11-30', requester_type: 'USER', sessions: '2' },
+        { session_date: '2026-11-29', requester_type: 'USER', sessions: '2' },
+      ],
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: 'as of 4m ago',
+      error: 'SQL warehouse timeout on background refresh',
+    });
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+
+    // Both headline and Sessions (7d) KPI tile agree on the cached count (14) with its "as of 4m ago" freshness.
+    expect(html).toContain(
+      'Observed (last 7 days): 1 active developer · 14 sessions (as of 4m ago) · $677.44 per active developer-day.'
+    );
+    expect(html).toMatch(/Sessions \(7d\)[\s\S]*?as of 4m ago[\s\S]*?>14</);
+    expect(html).toContain('Showing cached sessions (refresh failed)');
+    expect(html).not.toMatch(/Sessions \(7d\)[\s\S]*?>unknown</);
+    expect(html).not.toContain('sessions unknown');
+  });
 });

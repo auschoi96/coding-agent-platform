@@ -470,6 +470,7 @@ export function ValuePage() {
         humanSessions7d: adoptionStats.humanSessions7d,
         sessionsLoading: sessions7d.loading,
         sessionsError: Boolean(sessions7d.error),
+        sessionsAsOf: sessions7d.asOf,
         costPerActiveDevDay: adoptionStats.costPerActiveDevDay,
       },
     });
@@ -482,6 +483,7 @@ export function ValuePage() {
     hasGateResults,
     nonValueCountsQuery.data,
     presenceReady,
+    sessions7d.asOf,
     sessions7d.error,
     sessions7d.loading,
     workTypeChips.data,
@@ -733,22 +735,26 @@ export function ValuePage() {
                   <KpiCard
                     label="Sessions (7d)"
                     value={
-                      sessions7d.loading && adoptionStats.humanSessions7d === null
-                        ? '…'
-                        : sessions7d.error || adoptionStats.humanSessions7d === null
-                          ? 'unknown'
-                          : count(adoptionStats.humanSessions7d)
+                      adoptionStats.humanSessions7d !== null
+                        ? count(adoptionStats.humanSessions7d)
+                        : sessions7d.loading
+                          ? '…'
+                          : 'unknown'
                     }
                     sub={
-                      sessions7d.loading && adoptionStats.humanSessions7d === null
-                        ? sessions7d.warming
-                          ? 'Warming the SQL warehouse…'
-                          : 'Loading sessions…'
-                        : sessions7d.error || adoptionStats.humanSessions7d === null
-                          ? 'Sessions query unavailable'
+                      adoptionStats.humanSessions7d !== null
+                        ? sessions7d.error
+                          ? 'Showing cached sessions (refresh failed)'
                           : 'Completed & in-flight developer sessions'
+                        : sessions7d.loading
+                          ? sessions7d.warming
+                            ? 'Warming the SQL warehouse…'
+                            : 'Loading sessions…'
+                          : 'Sessions query unavailable'
                     }
                     source="cap_obs.agent_sessions"
+                    asOf={sessions7d.asOf}
+                    refreshing={sessions7d.refreshing}
                   />
                   <KpiCard
                     label="Spend / active dev / day"
