@@ -515,6 +515,8 @@ export interface PartHarnessesView {
     traceTableConfigured: boolean;
     rowFilterConfigured: boolean;
     traceViewDays: number | null;
+    mlflowPluginTierEnabled?: boolean;
+    traceWritersCount?: number;
   };
   evalSuite: string;
   allowEvalLaunch: boolean;

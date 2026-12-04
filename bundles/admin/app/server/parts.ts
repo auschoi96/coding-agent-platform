@@ -168,6 +168,8 @@ function emptyHarnessesView(target: string): PartHarnessesView {
       traceTableConfigured: false,
       rowFilterConfigured: false,
       traceViewDays: null,
+      mlflowPluginTierEnabled: false,
+      traceWritersCount: 0,
     },
     evalSuite: `envs/${target || 'prod'}/suites/own-work.yaml`,
     allowEvalLaunch: false,
@@ -1228,6 +1230,9 @@ export function registerPartsRoutes(
       const allowEvalLaunch = isEvalLaunchAllowed(deps.processEnv);
 
       const clientPinsObj = oboState.clientDoc ?? {};
+      const clientPolicyTiers = strArray(clientPinsObj.policy_tiers);
+      const traceWritersCount = strArray(tfSection.trace_writers).length;
+      const mlflowPluginTierEnabled = clientPolicyTiers.includes('tracing') || traceWritersCount > 0;
       const traceViewDaysRaw = tfSection.trace_view_days;
       const traceViewDays =
         typeof traceViewDaysRaw === 'number' && Number.isFinite(traceViewDaysRaw) ? traceViewDaysRaw : null;
@@ -1249,6 +1254,8 @@ export function registerPartsRoutes(
           traceTableConfigured: Boolean(strOrNull(tfSection.trace_table)),
           rowFilterConfigured: Boolean(strOrNull(tfSection.trace_row_filter_function)),
           traceViewDays,
+          mlflowPluginTierEnabled,
+          traceWritersCount,
         },
         evalSuite,
         allowEvalLaunch,

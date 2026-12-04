@@ -52,6 +52,37 @@ def test_trial_settings_leave_a_drop_in_without_a_key_helper_alone_but_for_the_t
     assert {k: v for k, v in trial.items() if k != "env"} == developer
 
 
+def test_trial_settings_strip_client_telemetry_and_otel_keys_for_147():
+    developer = {
+        "apiKeyHelper": "ug auth-token",
+        "model": "cat.cap_gateway.coding_default",
+        "otelHeadersHelper": "ug otel-headers --host https://ws.example",
+        "permissions": {"deny": ["WebFetch"]},
+        "env": {
+            "ANTHROPIC_BASE_URL": "https://ws.example/ai-gateway/anthropic",
+            "KEEP_ME": "1",
+            "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
+            "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA": "1",
+            "CLAUDE_CODE_OTEL_HEADERS_HELPER_DEBOUNCE_MS": "900000",
+            "CLAUDE_CODE_PROPAGATE_TRACEPARENT": "1",
+            "OTEL_TRACES_EXPORTER": "otlp",
+            "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL": "http/protobuf",
+            "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "https://ws.example/ai-gateway/otel/v1/traces",
+            "OTEL_LOG_USER_PROMPTS": "1",
+        },
+    }
+    trial = harbor_job.trial_settings(developer, SANDBOX_TOKEN_COMMAND)
+    assert "otelHeadersHelper" not in trial
+    assert "model" not in trial
+    assert trial["apiKeyHelper"] == SANDBOX_TOKEN_COMMAND
+    assert trial["permissions"] == developer["permissions"]
+    assert trial["env"] == {
+        "ANTHROPIC_BASE_URL": "https://ws.example/ai-gateway/anthropic",
+        "KEEP_ME": "1",
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+    }
+
+
 def test_write_trial_settings_covers_every_developer_drop_in(tmp_path):
     out = harbor_job.write_trial_settings(DEV, tmp_path / "trial-settings", SANDBOX_TOKEN_COMMAND)
     assert sorted(f.name for f in out.glob("*.json")) == sorted(f.name for f in DEV.glob("*.json"))
