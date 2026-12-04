@@ -1,6 +1,17 @@
 // Known-answer & safety-invariant tests for shared/plain-card.ts (PR-I2b, Co-owner Conditions 1, 2, 3).
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { NO_ACCESS_CHANGES_TEXT, NO_DEVELOPER_CHANGES_TEXT, isAccessEntry, summarizePlanCard } from './plain-card';
+import {
+  ACCESS_TYPES_SOURCE,
+  DESTRUCTIVE_ACTION_NAMES,
+  NO_ACCESS_CHANGES_TEXT,
+  NO_DEVELOPER_CHANGES_TEXT,
+  isAccessEntry,
+  isDestructiveEntry,
+  summarizePlanCard,
+} from './plain-card';
 import type { StageCard } from './change-types';
 
 const emptyStage = (): StageCard => ({ counts: {}, deletes_and_replaces: [], access: [] });
@@ -360,4 +371,142 @@ describe('plain-card: Release L4 cap_assistant admin-only vs developer-facing mo
     });
     expect(tightened.gateWeakeningWarnings).toEqual([]);
   });
+});
+
+describe('plain-card: D6 databricks_file classification & ops/envelope.py parity', () => {
+  it('criterion 1 & 7: classifies real Release R plan line update databricks_file.clients["clients/install.sh"] as developer_config with developerFacing=true and zero unclassified warning', () => {
+    const summary = summarizePlanCard({
+      cardStages: {
+        core: emptyStage(),
+        admin: emptyStage(),
+        terraform: { counts: { update: 1 }, deletes_and_replaces: [], access: [] },
+        telemetry: emptyStage(),
+        evals: { counts: { update: 10 }, deletes_and_replaces: [], access: [] },
+      },
+      envelopeStages: {
+        core: [],
+        admin: [],
+        terraform: ['update databricks_file.clients["clients/install.sh"]'],
+        telemetry: [],
+        evals: [
+          'update resources.jobs.cap_benchmark_generate',
+          'update resources.jobs.cap_benchmark_intake',
+          'update resources.jobs.cap_benchmark_retention',
+          'update resources.jobs.cap_draft_change',
+          'update resources.jobs.cap_evals_on_change',
+          'update resources.jobs.cap_harbor_codex',
+          'update resources.jobs.cap_harbor_regression',
+          'update resources.jobs.cap_harbor_terminus',
+          'update resources.jobs.cap_record_trials',
+          'update resources.jobs.cap_session_review',
+        ],
+      },
+    });
+
+    expect(summary.unknownCount).toBe(0);
+    expect(summary.unclassifiedNote).toBeNull();
+    expect(summary.totalChanges).toBe(11);
+    expect(summary.buckets.reduce((sum, b) => sum + b.count, 0)).toBe(11);
+
+    const devBucket = summary.buckets.find((b) => b.id === 'developer_config');
+    expect(devBucket).toBeDefined();
+    expect(devBucket?.items.map((i) => i.raw)).toEqual(['update databricks_file.clients["clients/install.sh"]']);
+    expect(summary.buckets.find((b) => b.id === 'storage_tables')).toBeUndefined();
+    expect(summary.buckets.find((b) => b.id === 'other')).toBeUndefined();
+
+    // Must tell approvers developer machines change (blocks noDeveloperChangesLine), while not being an access change
+    expect(summary.developerFacingCount).toBe(1);
+    expect(summary.noDeveloperChangesLine).toBeNull();
+    expect(summary.accessChanges).toEqual([]);
+    expect(summary.noAccessChangesLine).toBe(NO_ACCESS_CHANGES_TEXT);
+    expect(summary.expandRawByDefault).toBe(false);
+  });
+
+  it('criterion 2: classifies databricks_file.change_manifest as eval_jobs (zero unclassified warning)', () => {
+    const summary = summarizePlanCard({
+      cardStages: {
+        terraform: { counts: { update: 1 }, deletes_and_replaces: [], access: [] },
+      },
+      envelopeStages: {
+        terraform: ['update databricks_file.change_manifest'],
+      },
+    });
+
+    expect(summary.unknownCount).toBe(0);
+    expect(summary.unclassifiedNote).toBeNull();
+    const evalBucket = summary.buckets.find((b) => b.id === 'eval_jobs');
+    expect(evalBucket).toBeDefined();
+    expect(evalBucket?.items.map((i) => i.raw)).toEqual(['update databricks_file.change_manifest']);
+    expect(summary.accessChanges).toEqual([]);
+  });
+
+  it('criterion 3 & 6: unknown types (databricks_foo.x) and substring lookalikes (module.x.databricks_file_foo) still warn as unclassified', () => {
+    const summary = summarizePlanCard({
+      cardStages: {
+        terraform: { counts: { create: 2 }, deletes_and_replaces: [], access: [] },
+      },
+      envelopeStages: {
+        terraform: ['create databricks_foo.x', 'update module.x.databricks_file_foo.clients["clients/install.sh"]'],
+      },
+    });
+
+    expect(summary.unknownCount).toBe(2);
+    expect(summary.unclassifiedNote).toMatch(/2 unclassified resources/i);
+    expect(summary.noAccessChangesLine).toBeNull();
+    expect(summary.noDeveloperChangesLine).toBeNull();
+    expect(summary.expandRawByDefault).toBe(true);
+    const otherBucket = summary.buckets.find((b) => b.id === 'other');
+    expect(otherBucket?.count).toBe(2);
+  });
+
+  it('criterion 4: databricks_file is NOT in ACCESS_TYPES on either app or ops/cap_kit_ops/envelope.py, and ops<->app parity is exact', () => {
+    expect(isAccessEntry('update databricks_file.clients["clients/install.sh"]')).toBe(false);
+    expect(isAccessEntry('delete databricks_file.clients["policies/claude/prod/52-cap-agent-native.json"]')).toBe(
+      false
+    );
+    expect(isAccessEntry('update databricks_file.change_manifest')).toBe(false);
+
+    const here = dirname(fileURLToPath(import.meta.url));
+    const envelopePy = readFileSync(resolve(here, '../../../../ops/cap_kit_ops/envelope.py'), 'utf8');
+
+    // Extract Python ACCESS_TYPES = re.compile(r"..." r"...")
+    const pyAccessBlock = /ACCESS_TYPES\s*=\s*re\.compile\(([\s\S]*?)\)\n/.exec(envelopePy);
+    expect(pyAccessBlock, 'envelope.py must define ACCESS_TYPES').not.toBeNull();
+    const pyAccessPattern = Array.from(pyAccessBlock![1].matchAll(/r"([^"]+)"/g))
+      .map((m) => m[1])
+      .join('');
+    expect(pyAccessPattern).not.toContain('databricks_file');
+    expect(ACCESS_TYPES_SOURCE).toBe(`^(?:${pyAccessPattern})$`);
+
+    // Extract Python DESTRUCTIVE = (...)
+    const pyDestructiveBlock = /DESTRUCTIVE\s*=\s*\(([^)]+)\)/.exec(envelopePy);
+    expect(pyDestructiveBlock, 'envelope.py must define DESTRUCTIVE').not.toBeNull();
+    const pyDestructive = Array.from(pyDestructiveBlock![1].matchAll(/"([^"]+)"/g)).map((m) => m[1]);
+    expect([...DESTRUCTIVE_ACTION_NAMES].sort()).toEqual([...pyDestructive].sort());
+  });
+
+  it.each(['delete', 'replace', 'recreate'])(
+    'criterion 5: %s of databricks_file.clients[...] counts as destructive, expands raw envelope, and blocks BOTH reassurance lines',
+    (action) => {
+      const raw = `${action} databricks_file.clients["policies/claude/prod/52-cap-agent-native.json"]`;
+      expect(isDestructiveEntry(raw)).toBe(true);
+      expect(isAccessEntry(raw)).toBe(false);
+
+      const summary = summarizePlanCard({
+        cardStages: {
+          terraform: { counts: { [action]: 1 }, deletes_and_replaces: [raw], access: [] },
+        },
+        envelopeStages: {
+          terraform: [raw],
+        },
+      });
+
+      expect(summary.unknownCount).toBe(0);
+      expect(summary.destructiveChanges.map((d) => d.raw)).toEqual([raw]);
+      expect(summary.developerFacingCount).toBe(1);
+      expect(summary.noAccessChangesLine).toBeNull();
+      expect(summary.noDeveloperChangesLine).toBeNull();
+      expect(summary.expandRawByDefault).toBe(true);
+    }
+  );
 });
