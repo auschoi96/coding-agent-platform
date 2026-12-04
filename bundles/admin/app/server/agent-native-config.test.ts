@@ -297,7 +297,8 @@ describe('E13 validateAgentNativeConfig (design-E13.md §1.2, §3(a), §6)', () 
             },
             requirements: {
               enforce_residency: 'us',
-              web_search_policy: { allow_domains: ['docs.databricks.com'] },
+              allow_login_shell: false,
+              network_proxy: { allowed_domains: ['docs.databricks.com'] },
             },
           },
         },
@@ -361,23 +362,29 @@ describe('E13 validateAgentNativeConfig (design-E13.md §1.2, §3(a), §6)', () 
         })
       ).toThrow(/control character/);
 
-      // Codex TOML 64-bit signed integer range [-2^63, 2^63) (M17 00:11Z rule)
+      // Codex TOML 64-bit number range |v| < 2^63 (int or float, M17 00:11Z/00:19Z rule)
       expect(() =>
         runValidate({
           agent: 'CODING_AGENT_CODEX',
           value: { codex: { config: { history: { max_bytes: 2 ** 63 } } } },
         })
-      ).toThrow(/64-bit signed integer range/);
+      ).toThrow(/\|value\| < 2\^63/);
       expect(() =>
         runValidate({
           agent: 'CODING_AGENT_CODEX',
-          value: { codex: { requirements: { custom_limit: -1e20 } } },
+          value: { codex: { config: { history: { max_bytes: -(2 ** 63) } } } },
         })
-      ).toThrow(/64-bit signed integer range/);
+      ).toThrow(/\|value\| < 2\^63/);
       expect(() =>
         runValidate({
           agent: 'CODING_AGENT_CODEX',
-          value: { codex: { config: { history: { min_ok: -(2 ** 63), float_ok: 3.14 } } } },
+          value: { codex: { config: { history: { max_bytes: 1e300 } } } },
+        })
+      ).toThrow(/\|value\| < 2\^63/);
+      expect(() =>
+        runValidate({
+          agent: 'CODING_AGENT_CODEX',
+          value: { codex: { config: { history: { min_ok: -(2 ** 52), float_ok: 3.14, integral_float: 2.0 } } } },
         })
       ).not.toThrow();
     });
@@ -394,7 +401,7 @@ describe('E13 validateAgentNativeConfig (design-E13.md §1.2, §3(a), §6)', () 
         expect(() =>
           runValidate({
             agent: 'CODING_AGENT_CODEX',
-            value: { codex: { requirements: { custom_rule: bad } } },
+            value: { codex: { requirements: { additional_developer_instructions: bad } } },
           })
         ).toThrow(/forbidden substring/);
       }

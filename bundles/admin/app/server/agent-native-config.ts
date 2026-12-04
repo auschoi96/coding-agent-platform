@@ -1,11 +1,13 @@
 // E13: Validator for `enabled_agents[].config.agent_native_config` (Claude Code & Codex).
-// Implements `design-E13.md` §1.2, §3(a), §6 and E13-2b unified `reason_templates` + 4-tier
-// priority order backed by `shared/agent-native-ownership.json` (byte-for-byte mirror of
-// `ops/cap_kit_ops/data/agent_native_ownership.json`).
+// Implements `design-E13.md` §1.2, §3(a), §6 and E13-2b unified `reason_templates`,
+// 8-tier priority order, Codex 0.166.0 requirements schema, alias refusals, and
+// 64-bit number/depth bounds backed by `shared/agent-native-ownership.json`
+// (byte-for-byte mirror of `ops/cap_kit_ops/data/agent_native_ownership.json`).
 
 import {
   AGENT_NATIVE_OWNERSHIP_SPEC,
   type AgentNativeOwnershipSpec,
+  type CodexSchemaNode,
   type KitOwnedRule,
   type KitRefusedArrayRule,
   type UgOwnershipEntry,
@@ -48,9 +50,6 @@ export interface ValidateAgentNativeConfigResult {
 }
 
 const DEFAULT_POLICY_TIERS: ReadonlySet<string> = new Set(['standard', 'tracing']);
-// TOML 1.0 64-bit signed integer bounds: -2^63 <= v < 2^63 (both endpoints exact in IEEE-754).
-const CODEX_TOML_INT64_MIN = -(2 ** 63);
-const CODEX_TOML_INT64_MAX_EXCL = 2 ** 63;
 
 function isPlainRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v) && Object.getPrototypeOf(v) === Object.prototype;
@@ -90,15 +89,75 @@ function mostSpecificRule<T extends { readonly path: string }>(candidatePath: st
   return best;
 }
 
-function iterLeafPaths(obj: Record<string, unknown>, prefix: string, out: Array<[string, unknown]>): void {
+function iterLeafSegments(
+  obj: Record<string, unknown>,
+  prefix: readonly string[],
+  out: Array<[readonly string[], unknown]>
+): void {
   for (const [k, v] of Object.entries(obj)) {
-    const dotPath = prefix ? `${prefix}.${k}` : k;
+    const segs = [...prefix, k];
     if (isPlainRecord(v) && Object.keys(v).length > 0) {
-      iterLeafPaths(v, dotPath, out);
+      iterLeafSegments(v, segs, out);
     } else {
-      out.push([dotPath, v]);
+      out.push([segs, v]);
     }
   }
+}
+
+function hasOutOfRangeCodexNumber(val: unknown, limit: number): boolean {
+  if (typeof val === 'boolean') return false;
+  if (typeof val === 'number') {
+    return !Number.isFinite(val) || Math.abs(val) >= limit;
+  }
+  if (Array.isArray(val)) {
+    return val.some((item) => hasOutOfRangeCodexNumber(item, limit));
+  }
+  return false;
+}
+
+function describeCodexSchemaType(node: CodexSchemaNode): string {
+  const kind = node.type;
+  if (kind === 'bool') return 'boolean';
+  if (kind === 'string') return 'string';
+  if (kind === 'int') {
+    const lo = node.min;
+    const hi = node.max;
+    if (lo !== undefined && hi !== undefined) return `integer (${lo}..${hi})`;
+    if (lo !== undefined) return `integer (>= ${lo})`;
+    return 'integer';
+  }
+  if (kind === 'enum') {
+    const vals = Array.isArray(node.values) ? node.values : [];
+    return `one of: ${vals.join(', ')}`;
+  }
+  if (kind === 'list') {
+    return `array of ${node.items ? describeCodexSchemaType(node.items) : 'unknown'}`;
+  }
+  if (kind === 'object' || kind === 'map') return 'table (object)';
+  if (kind === 'array_of_tables') return "array of tables (not supported by the kit's TOML renderer)";
+  return kind;
+}
+
+function checkCodexSchemaValue(val: unknown, node: CodexSchemaNode): boolean {
+  const kind = node.type;
+  if (kind === 'bool') return typeof val === 'boolean';
+  if (kind === 'string') return typeof val === 'string';
+  if (kind === 'int') {
+    if (typeof val !== 'number' || !Number.isInteger(val)) return false;
+    if (node.min !== undefined && val < node.min) return false;
+    if (node.max !== undefined && val > node.max) return false;
+    return true;
+  }
+  if (kind === 'enum') {
+    return typeof val === 'string' && Array.isArray(node.values) && node.values.includes(val);
+  }
+  if (kind === 'list') {
+    const itemNode = node.items;
+    return Array.isArray(val) && itemNode !== undefined && val.every((item) => checkCodexSchemaValue(item, itemNode));
+  }
+  if (kind === 'object' || kind === 'map') return isPlainRecord(val);
+  if (kind === 'array_of_tables') return false;
+  return false;
 }
 
 function isFeatureActive(feature: string | null, activeFeatures: AgentNativeActiveFeatures): boolean {
@@ -115,15 +174,19 @@ function formatTemplate(template: string, vars: Readonly<Record<string, string>>
 }
 
 /**
- * Evaluates one `agent_native_config` section in strict 4-tier priority order using
+ * Evaluates one `agent_native_config` section in strict priority order using
  * `agent-native-ownership.json:reason_templates` (exact parity with Python
  * `ops/cap_kit_ops/coding_agent_config.py:check_agent_native_section`).
  *
  * Priority order (stop at first matching tier per leaf, deduplicated to one error per matched rule):
+ *   0. Codex requirements legacy aliases (`feature_requirements`, `experimental_network`);
  *   1. UG `reserved` (most specific path);
  *   2. UG `conditionally_reserved` (when its feature is active, most specific path);
  *   3. Kit-owned scalar or table (most specific path; strict-tier scalars refuse if strict active else warn);
- *   4. Kit-refused array (most specific path).
+ *   4. Kit-refused array (most specific path);
+ *   5. Allowed add-only array type check (`claude_code.managed_settings`);
+ *   6. Codex TOML max depth (> 3) and 64-bit number bound (|v| >= 2^63, int or float);
+ *   7. Pinned Codex requirements schema (unknown keys at every level, wrong types/enums).
  */
 export function checkAgentNativeSection(
   variant: 'claude_code' | 'codex',
@@ -135,6 +198,11 @@ export function checkAgentNativeSection(
   const templates = spec.reason_templates;
   const featureLabels = spec.feature_labels;
   const policyTiers = opts.policyTiers ?? DEFAULT_POLICY_TIERS;
+  const reqSchema = spec.codex_requirements_schema;
+  const codexVersion = reqSchema.codex_version;
+  const reqAliases = reqSchema.aliases;
+  const maxDepth = spec.codex_max_depth;
+  const numLimit = spec.codex_number_abs_limit_exclusive;
 
   let ugRules: readonly UgOwnershipEntry[] = [];
   const kitOwnedRules: KitOwnedRule[] = [];
@@ -180,10 +248,33 @@ export function checkAgentNativeSection(
   const errors: string[] = [];
   const warnings: string[] = [];
   const emitted = new Set<string>();
-  const leaves: Array<[string, unknown]> = [];
-  iterLeafPaths(payload, '', leaves);
+  const leaves: Array<[readonly string[], unknown]> = [];
+  iterLeafSegments(payload, [], leaves);
 
-  for (const [leafPath, val] of leaves) {
+  for (const [segments, val] of leaves) {
+    const leafPath = segments.join('.');
+
+    // 0. Codex requirements legacy aliases must be refused outright so they can't bypass ownership checks.
+    if (
+      variant === 'codex' &&
+      section === 'requirements' &&
+      Object.prototype.hasOwnProperty.call(reqAliases, segments[0])
+    ) {
+      const topKey = segments[0];
+      const key = `codex_alias:${topKey}`;
+      if (!emitted.has(key)) {
+        emitted.add(key);
+        errors.push(
+          formatTemplate(templates.codex_alias, {
+            path: topKey,
+            canonical: reqAliases[topKey],
+            version: codexVersion,
+          })
+        );
+      }
+      continue;
+    }
+
     // 1. UG reserved (most specific path).
     const ugRes = mostSpecificRule(leafPath, ugReservedRules);
     if (ugRes) {
@@ -271,6 +362,85 @@ export function checkAgentNativeSection(
         emitted.add(key);
         errors.push(`${leafPath} must be a JSON array`);
       }
+      continue;
+    }
+
+    // 6. Codex TOML structural depth and 64-bit number range bounds.
+    if (variant === 'codex') {
+      const tableDepth = isPlainRecord(val) ? segments.length : segments.length - 1;
+      if (tableDepth > maxDepth) {
+        const offending = segments.slice(0, maxDepth + 1).join('.');
+        const key = `codex_max_depth:${offending}`;
+        if (!emitted.has(key)) {
+          emitted.add(key);
+          errors.push(formatTemplate(templates.codex_max_depth, { path: offending, max_depth: String(maxDepth) }));
+        }
+        continue;
+      }
+      if (hasOutOfRangeCodexNumber(val, numLimit)) {
+        const key = `codex_number_range:${leafPath}`;
+        if (!emitted.has(key)) {
+          emitted.add(key);
+          errors.push(formatTemplate(templates.codex_number_range, { path: leafPath }));
+        }
+        continue;
+      }
+    }
+
+    // 7. Pinned Codex requirements schema check (refuse unknown keys at every level and wrong types/enums).
+    if (variant === 'codex' && section === 'requirements') {
+      let node: CodexSchemaNode = { type: 'object', fields: reqSchema.fields };
+      let schemaFailed = false;
+      for (let idx = 0; idx < segments.length; idx++) {
+        const seg = segments[idx];
+        if (node.type === 'object') {
+          const fields = node.fields;
+          if (fields && Object.prototype.hasOwnProperty.call(fields, seg)) {
+            node = fields[seg];
+          } else if (node.extra_values) {
+            node = node.extra_values;
+          } else {
+            const unknownPath = segments.slice(0, idx + 1).join('.');
+            const key = `codex_unknown_key:${unknownPath}`;
+            if (!emitted.has(key)) {
+              emitted.add(key);
+              errors.push(formatTemplate(templates.codex_unknown_key, { version: codexVersion, path: unknownPath }));
+            }
+            schemaFailed = true;
+            break;
+          }
+        } else if (node.type === 'map' && node.values && !Array.isArray(node.values) && 'type' in node.values) {
+          node = node.values;
+        } else {
+          const parentPath = segments.slice(0, idx).join('.');
+          const key = `codex_type_error:${parentPath}`;
+          if (!emitted.has(key)) {
+            emitted.add(key);
+            errors.push(
+              formatTemplate(templates.codex_type_error, {
+                path: parentPath,
+                version: codexVersion,
+                expected: describeCodexSchemaType(node),
+              })
+            );
+          }
+          schemaFailed = true;
+          break;
+        }
+      }
+      if (!schemaFailed && !checkCodexSchemaValue(val, node)) {
+        const key = `codex_type_error:${leafPath}`;
+        if (!emitted.has(key)) {
+          emitted.add(key);
+          errors.push(
+            formatTemplate(templates.codex_type_error, {
+              path: leafPath,
+              version: codexVersion,
+              expected: describeCodexSchemaType(node),
+            })
+          );
+        }
+      }
     }
   }
 
@@ -280,13 +450,12 @@ export function checkAgentNativeSection(
 function validateCodexTomlShape(opts: {
   obj: Record<string, unknown>;
   where: string;
-  maxTableDepth: number;
-  tableDepth: number;
   bareKeyRe: RegExp | null;
   forbiddenSubstrings: readonly string[];
+  allowArrayOfObjectsToSchema: boolean;
   onError: (msg: string) => never;
 }): void {
-  const { obj, where, maxTableDepth, tableDepth, bareKeyRe, forbiddenSubstrings, onError } = opts;
+  const { obj, where, bareKeyRe, forbiddenSubstrings, allowArrayOfObjectsToSchema, onError } = opts;
 
   const checkScalarOrArray = (val: unknown, loc: string, insideArray: boolean): void => {
     if (val === null) {
@@ -303,15 +472,7 @@ function validateCodexTomlShape(opts: {
       }
       return;
     }
-    if (typeof val === 'number') {
-      if (!Number.isFinite(val)) {
-        onError(`${loc} must be a finite number`);
-      }
-      if (Number.isInteger(val) && (val < CODEX_TOML_INT64_MIN || val >= CODEX_TOML_INT64_MAX_EXCL)) {
-        onError(`${loc} integer ${val} is outside TOML 64-bit signed integer range [-2^63, 2^63)`);
-      }
-      return;
-    }
+    if (typeof val === 'number') return;
     if (typeof val === 'boolean') return;
     if (Array.isArray(val)) {
       for (let i = 0; i < val.length; i++) {
@@ -320,7 +481,10 @@ function validateCodexTomlShape(opts: {
           onError(`${loc}[${i}] cannot be null (TOML has no null type)`);
         }
         if (isPlainRecord(item)) {
-          onError(`${loc}[${i}] is an object inside an array (arrays of tables/objects are not supported in TOML)`);
+          if (!allowArrayOfObjectsToSchema) {
+            onError(`${loc}[${i}] is an object inside an array (arrays of tables/objects are not supported in TOML)`);
+          }
+          continue;
         }
         checkScalarOrArray(item, `${loc}[${i}]`, true);
       }
@@ -328,19 +492,17 @@ function validateCodexTomlShape(opts: {
     }
     if (isPlainRecord(val)) {
       if (insideArray) {
-        onError(`${loc} is an object inside an array (arrays of tables/objects are not supported in TOML)`);
-      }
-      const nextDepth = tableDepth + 1;
-      if (nextDepth > maxTableDepth) {
-        onError(`${loc} exceeds maximum Codex TOML table nesting depth (${maxTableDepth})`);
+        if (!allowArrayOfObjectsToSchema) {
+          onError(`${loc} is an object inside an array (arrays of tables/objects are not supported in TOML)`);
+        }
+        return;
       }
       validateCodexTomlShape({
         obj: val,
         where: loc,
-        maxTableDepth,
-        tableDepth: nextDepth,
         bareKeyRe,
         forbiddenSubstrings,
+        allowArrayOfObjectsToSchema,
         onError,
       });
       return;
@@ -448,10 +610,9 @@ export function validateAgentNativeConfig(opts: ValidateAgentNativeConfigOpts): 
       validateCodexTomlShape({
         obj: reqObj,
         where: reqWhere,
-        maxTableDepth: spec.codex_max_depth,
-        tableDepth: 0,
         bareKeyRe,
         forbiddenSubstrings: kitCodexReq.forbidden_value_substrings,
+        allowArrayOfObjectsToSchema: true,
         onError,
       });
 
@@ -477,10 +638,9 @@ export function validateAgentNativeConfig(opts: ValidateAgentNativeConfigOpts): 
       validateCodexTomlShape({
         obj: cfgObj,
         where: cfgWhere,
-        maxTableDepth: spec.codex_max_depth,
-        tableDepth: 0,
         bareKeyRe: null,
         forbiddenSubstrings: [],
+        allowArrayOfObjectsToSchema: false,
         onError,
       });
 

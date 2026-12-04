@@ -42,6 +42,46 @@ export interface AgentNativeReasonTemplates {
   readonly kit_owned: string;
   readonly kit_refused_array: string;
   readonly legacy: string;
+  readonly codex_alias: string;
+  readonly codex_unknown_key: string;
+  readonly codex_type_error: string;
+  readonly codex_number_range: string;
+  readonly codex_max_depth: string;
+}
+
+export interface CodexSchemaNode {
+  readonly type: string;
+  readonly min?: number;
+  readonly max?: number;
+  readonly values?: readonly string[] | CodexSchemaNode;
+  readonly items?: CodexSchemaNode;
+  readonly fields?: Readonly<Record<string, CodexSchemaNode>>;
+  readonly extra_values?: CodexSchemaNode;
+}
+
+export interface CodexConfigAliasEntry {
+  readonly legacy: string;
+  readonly canonical: string;
+  readonly source: string;
+}
+
+export interface CodexConfigAliasesSpec {
+  readonly codex_version: string;
+  readonly upstream_repo: string;
+  readonly upstream_commit: string;
+  readonly sources: readonly string[];
+  readonly aliases: readonly CodexConfigAliasEntry[];
+}
+
+export interface CodexRequirementsSchemaSpec {
+  readonly codex_version: string;
+  readonly upstream_repo: string;
+  readonly upstream_tag: string;
+  readonly upstream_commit: string;
+  readonly source_file: string;
+  readonly source_sha256: string;
+  readonly aliases: Readonly<Record<string, string>>;
+  readonly fields: Readonly<Record<string, CodexSchemaNode>>;
 }
 
 export interface AgentNativeOwnershipSpec {
@@ -51,8 +91,8 @@ export interface AgentNativeOwnershipSpec {
   readonly max_bytes: number;
   readonly codex_max_depth: number;
   readonly codex_bare_key_regex: string;
+  readonly codex_number_abs_limit_exclusive: number;
   readonly legacy_key: string;
-  readonly legacy_migration_message: string;
   readonly agents: Readonly<
     Record<
       string,
@@ -95,6 +135,8 @@ export interface AgentNativeOwnershipSpec {
   };
   readonly reason_templates: AgentNativeReasonTemplates;
   readonly feature_labels: Readonly<Record<string, string>>;
+  readonly codex_config_aliases: CodexConfigAliasesSpec;
+  readonly codex_requirements_schema: CodexRequirementsSchemaSpec;
 }
 
 export const AGENT_NATIVE_OWNERSHIP_SPEC: AgentNativeOwnershipSpec = ownershipSpecJson;

@@ -6,7 +6,6 @@
   "codex_max_depth": 3,
   "codex_bare_key_regex": "^[A-Za-z0-9_-]+$",
   "legacy_key": "agent_native_settings",
-  "legacy_migration_message": "agent_native_settings is removed; move its keys under agent_native_config.claude_code.managed_settings",
   "agents": {
     "CODING_AGENT_CLAUDE_CODE": {
       "variant": "claude_code",
@@ -721,11 +720,973 @@
     "ug_conditional": "{path} is reserved by Unity Gateway while {feature} is on: {note}",
     "kit_owned": "{path} is owned by the kit's {file}: {reason}",
     "kit_refused_array": "{path} can't be set here, because it would widen the kit's {tier} policy: {reason}",
-    "legacy": "agent_native_settings is removed; move its keys under agent_native_config.claude_code.managed_settings"
+    "legacy": "agent_native_settings is removed; move its keys under agent_native_config.claude_code.managed_settings",
+    "codex_alias": "{path} is a legacy alias in Codex {version}; use `{canonical}` instead",
+    "codex_unknown_key": "Codex {version} doesn't recognize {path}",
+    "codex_type_error": "{path} has invalid value for Codex {version}: expected {expected}",
+    "codex_number_range": "{path} must be a finite number with |value| < 2^63 (Codex TOML 64-bit integer bound)",
+    "codex_max_depth": "{path} exceeds maximum Codex TOML table nesting depth ({max_depth})"
   },
   "feature_labels": {
     "models": "model configuration",
     "tracing": "tracing",
     "smart_routing": "smart routing"
+  },
+  "codex_number_abs_limit_exclusive": 9223372036854775808,
+  "codex_config_aliases": {
+    "codex_version": "0.166.0",
+    "upstream_repo": "openai/codex",
+    "upstream_commit": "6ff1e1ca3b30fc8b914720681fcf5fe62e95f856",
+    "sources": [
+      "codex-rs/config/src/key_aliases.rs",
+      "codex-rs/config/src/config_toml.rs"
+    ],
+    "aliases": [
+      {
+        "legacy": "tui.whimsy",
+        "canonical": "tui.effects.starfield",
+        "source": "key_aliases.rs:14"
+      },
+      {
+        "legacy": "memories.no_memories_if_mcp_or_web_search",
+        "canonical": "memories.disable_on_external_context",
+        "source": "key_aliases.rs:18"
+      },
+      {
+        "legacy": "agents.max_threads",
+        "canonical": "agents.max_concurrent_threads_per_session",
+        "source": "key_aliases.rs:22,config_toml.rs:772"
+      },
+      {
+        "legacy": "ghost_snapshot.ignore_untracked_files_over_bytes",
+        "canonical": "ghost_snapshot.ignore_large_untracked_files",
+        "source": "config_toml.rs:820"
+      },
+      {
+        "legacy": "ghost_snapshot.large_untracked_dir_warning_threshold",
+        "canonical": "ghost_snapshot.ignore_large_untracked_dirs",
+        "source": "config_toml.rs:823"
+      }
+    ]
+  },
+  "codex_requirements_schema": {
+    "codex_version": "0.166.0",
+    "upstream_repo": "openai/codex",
+    "upstream_tag": "rust-v0.166.0",
+    "upstream_commit": "6ff1e1ca3b30fc8b914720681fcf5fe62e95f856",
+    "source_file": "codex-rs/config/src/config_requirements.rs",
+    "source_sha256": "24c05757c9345a4c3547bda750b47494af82bf60b2e3811161cb28f74b070ac4",
+    "aliases": {
+      "feature_requirements": "features",
+      "experimental_network": "network_proxy"
+    },
+    "fields": {
+      "config_server": {
+        "type": "object",
+        "fields": {
+          "base_url": {
+            "type": "string"
+          },
+          "oauth": {
+            "type": "object",
+            "fields": {
+              "authorization_url": {
+                "type": "string"
+              },
+              "token_url": {
+                "type": "string"
+              },
+              "device_authorization_url": {
+                "type": "string"
+              },
+              "client_id": {
+                "type": "string"
+              },
+              "resource": {
+                "type": "string"
+              },
+              "scopes": {
+                "type": "list",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "redirect_port": {
+                "type": "int",
+                "min": 1,
+                "max": 65535
+              }
+            }
+          }
+        }
+      },
+      "allowed_login_methods": {
+        "type": "list",
+        "items": {
+          "type": "enum",
+          "values": [
+            "chatgpt",
+            "api"
+          ]
+        }
+      },
+      "allowed_chatgpt_workspaces": {
+        "type": "list",
+        "items": {
+          "type": "string"
+        }
+      },
+      "cli_auth_credentials_store": {
+        "type": "enum",
+        "values": [
+          "file",
+          "keyring",
+          "auto",
+          "ephemeral"
+        ]
+      },
+      "chatgpt_base_url": {
+        "type": "string"
+      },
+      "sqlite_home": {
+        "type": "string"
+      },
+      "unsafe_enforce_sqlite_journal_mode": {
+        "type": "bool"
+      },
+      "log_dir": {
+        "type": "string"
+      },
+      "model_catalog_json": {
+        "type": "string"
+      },
+      "model_provider": {
+        "type": "string"
+      },
+      "model_providers": {
+        "type": "map",
+        "values": {
+          "type": "object",
+          "fields": {}
+        }
+      },
+      "check_for_update_on_startup": {
+        "type": "bool"
+      },
+      "allow_login_shell": {
+        "type": "bool"
+      },
+      "feedback": {
+        "type": "object",
+        "fields": {
+          "enabled": {
+            "type": "bool"
+          }
+        }
+      },
+      "allowed_approval_policies": {
+        "type": "list",
+        "items": {
+          "type": "enum",
+          "values": [
+            "untrusted",
+            "on-request",
+            "on-failure",
+            "never"
+          ]
+        }
+      },
+      "allowed_approvals_reviewers": {
+        "type": "list",
+        "items": {
+          "type": "enum",
+          "values": [
+            "user",
+            "auto_review",
+            "guardian_subagent"
+          ]
+        }
+      },
+      "allowed_sandbox_modes": {
+        "type": "list",
+        "items": {
+          "type": "enum",
+          "values": [
+            "read-only",
+            "workspace-write",
+            "danger-full-access",
+            "external-sandbox"
+          ]
+        }
+      },
+      "allowed_permission_profiles": {
+        "type": "map",
+        "values": {
+          "type": "bool"
+        }
+      },
+      "default_permissions": {
+        "type": "string"
+      },
+      "remote_sandbox_config": {
+        "type": "array_of_tables"
+      },
+      "allowed_web_search_modes": {
+        "type": "list",
+        "items": {
+          "type": "enum",
+          "values": [
+            "disabled",
+            "cached",
+            "indexed",
+            "live"
+          ]
+        }
+      },
+      "allow_managed_hooks_only": {
+        "type": "bool"
+      },
+      "allow_browser_and_computer_use": {
+        "type": "bool"
+      },
+      "allow_appshots": {
+        "type": "bool"
+      },
+      "allow_remote_control": {
+        "type": "bool"
+      },
+      "computer_use": {
+        "type": "object",
+        "fields": {
+          "allow_locked_computer_use": {
+            "type": "bool"
+          },
+          "allow_persistent_approval": {
+            "type": "bool"
+          },
+          "default_app_access": {
+            "type": "enum",
+            "values": [
+              "allow",
+              "deny"
+            ]
+          },
+          "macos": {
+            "type": "object",
+            "fields": {
+              "bundle_ids": {
+                "type": "map",
+                "values": {
+                  "type": "enum",
+                  "values": [
+                    "allow",
+                    "deny"
+                  ]
+                }
+              }
+            }
+          },
+          "windows": {
+            "type": "object",
+            "fields": {
+              "aumids": {
+                "type": "map",
+                "values": {
+                  "type": "enum",
+                  "values": [
+                    "allow",
+                    "deny"
+                  ]
+                }
+              },
+              "exes": {
+                "type": "array_of_tables"
+              }
+            }
+          }
+        }
+      },
+      "browser_use": {
+        "type": "object",
+        "fields": {
+          "extension": {
+            "type": "object",
+            "fields": {
+              "request_headers": {
+                "type": "array_of_tables"
+              }
+            }
+          },
+          "allow_webmcp": {
+            "type": "bool"
+          },
+          "allow_history_access": {
+            "type": "bool"
+          },
+          "disable_auto_review": {
+            "type": "bool"
+          },
+          "allow_global_persistent_approval": {
+            "type": "bool"
+          },
+          "default_origin_policy": {
+            "type": "object",
+            "fields": {
+              "access": {
+                "type": "enum",
+                "values": [
+                  "allow",
+                  "deny"
+                ]
+              },
+              "downloads": {
+                "type": "enum",
+                "values": [
+                  "allow",
+                  "deny"
+                ]
+              },
+              "uploads": {
+                "type": "enum",
+                "values": [
+                  "allow",
+                  "deny"
+                ]
+              },
+              "full_cdp_access": {
+                "type": "enum",
+                "values": [
+                  "allow",
+                  "deny"
+                ]
+              },
+              "auto_review": {
+                "type": "enum",
+                "values": [
+                  "allow",
+                  "deny"
+                ]
+              },
+              "persistent_approval": {
+                "type": "bool"
+              },
+              "access_approval_lifetime": {
+                "type": "enum",
+                "values": [
+                  "turn",
+                  "thread"
+                ]
+              }
+            }
+          },
+          "origins": {
+            "type": "map",
+            "values": {
+              "type": "object",
+              "fields": {
+                "access": {
+                  "type": "enum",
+                  "values": [
+                    "allow",
+                    "deny"
+                  ]
+                },
+                "downloads": {
+                  "type": "enum",
+                  "values": [
+                    "allow",
+                    "deny"
+                  ]
+                },
+                "uploads": {
+                  "type": "enum",
+                  "values": [
+                    "allow",
+                    "deny"
+                  ]
+                },
+                "full_cdp_access": {
+                  "type": "enum",
+                  "values": [
+                    "allow",
+                    "deny"
+                  ]
+                },
+                "auto_review": {
+                  "type": "enum",
+                  "values": [
+                    "allow",
+                    "deny"
+                  ]
+                },
+                "persistent_approval": {
+                  "type": "bool"
+                },
+                "access_approval_lifetime": {
+                  "type": "enum",
+                  "values": [
+                    "turn",
+                    "thread"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      },
+      "in_app_browser": {
+        "type": "object",
+        "fields": {
+          "allow_external_browser_settings_import": {
+            "type": "bool"
+          }
+        }
+      },
+      "windows": {
+        "type": "object",
+        "fields": {
+          "allowed_sandbox_implementations": {
+            "type": "list",
+            "items": {
+              "type": "enum",
+              "values": [
+                "elevated",
+                "unelevated"
+              ]
+            }
+          },
+          "allow_mxc": {
+            "type": "bool"
+          },
+          "require_mxc": {
+            "type": "bool"
+          }
+        }
+      },
+      "features": {
+        "type": "map",
+        "values": {
+          "type": "bool"
+        }
+      },
+      "hooks": {
+        "type": "object",
+        "fields": {
+          "managed_dir": {
+            "type": "string"
+          },
+          "windows_managed_dir": {
+            "type": "string"
+          },
+          "PreModelRequest": {
+            "type": "array_of_tables"
+          },
+          "PostModelRequest": {
+            "type": "array_of_tables"
+          },
+          "PreToolUse": {
+            "type": "array_of_tables"
+          },
+          "PermissionRequest": {
+            "type": "array_of_tables"
+          },
+          "PostToolUse": {
+            "type": "array_of_tables"
+          },
+          "PreCompact": {
+            "type": "array_of_tables"
+          },
+          "PostCompact": {
+            "type": "array_of_tables"
+          },
+          "SessionStart": {
+            "type": "array_of_tables"
+          },
+          "SessionEnd": {
+            "type": "array_of_tables"
+          },
+          "UserPromptSubmit": {
+            "type": "array_of_tables"
+          },
+          "SubagentStart": {
+            "type": "array_of_tables"
+          },
+          "SubagentStop": {
+            "type": "array_of_tables"
+          },
+          "Stop": {
+            "type": "array_of_tables"
+          },
+          "Interrupt": {
+            "type": "array_of_tables"
+          }
+        }
+      },
+      "mcp_servers": {
+        "type": "map",
+        "values": {
+          "type": "object",
+          "fields": {
+            "identity": {
+              "type": "object",
+              "fields": {
+                "command": {
+                  "type": "string"
+                },
+                "url": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "plugins": {
+        "type": "map",
+        "values": {
+          "type": "object",
+          "fields": {
+            "mcp_servers": {
+              "type": "map",
+              "values": {
+                "type": "object",
+                "fields": {
+                  "identity": {
+                    "type": "object",
+                    "fields": {
+                      "command": {
+                        "type": "string"
+                      },
+                      "url": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "marketplaces": {
+        "type": "object",
+        "fields": {
+          "restrict_to_allowed_sources": {
+            "type": "bool"
+          },
+          "allowed_sources": {
+            "type": "map",
+            "values": {
+              "type": "object",
+              "fields": {
+                "source": {
+                  "type": "enum",
+                  "values": [
+                    "git",
+                    "host_pattern",
+                    "local"
+                  ]
+                },
+                "url": {
+                  "type": "string"
+                },
+                "ref": {
+                  "type": "string"
+                },
+                "host_pattern": {
+                  "type": "string"
+                },
+                "path": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "otel": {
+        "type": "object",
+        "fields": {
+          "tool_result": {
+            "type": "object",
+            "fields": {
+              "max_bytes": {
+                "type": "int",
+                "min": 1
+              }
+            }
+          },
+          "log_user_prompt": {
+            "type": "bool"
+          },
+          "log_agent_responses": {
+            "type": "bool"
+          },
+          "log_guardian_assessments": {
+            "type": "bool"
+          },
+          "environment": {
+            "type": "string"
+          },
+          "exporter": {
+            "type": "enum",
+            "values": [
+              "none",
+              "statsig"
+            ]
+          },
+          "trace_exporter": {
+            "type": "enum",
+            "values": [
+              "none",
+              "statsig"
+            ]
+          },
+          "metrics_exporter": {
+            "type": "enum",
+            "values": [
+              "none",
+              "statsig"
+            ]
+          },
+          "span_attributes": {
+            "type": "map",
+            "values": {
+              "type": "string"
+            }
+          },
+          "tracestate": {
+            "type": "map",
+            "values": {
+              "type": "map",
+              "values": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      },
+      "apps": {
+        "type": "map",
+        "values": {
+          "type": "object",
+          "fields": {
+            "enabled": {
+              "type": "bool"
+            },
+            "tools": {
+              "type": "map",
+              "values": {
+                "type": "object",
+                "fields": {
+                  "approval_mode": {
+                    "type": "enum",
+                    "values": [
+                      "auto",
+                      "prompt",
+                      "writes",
+                      "approve"
+                    ]
+                  },
+                  "analytics_result_source": {
+                    "type": "object",
+                    "fields": {
+                      "format": {
+                        "type": "string"
+                      },
+                      "type": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "rules": {
+        "type": "object",
+        "fields": {
+          "prefix_rules": {
+            "type": "array_of_tables"
+          }
+        }
+      },
+      "enforce_residency": {
+        "type": "enum",
+        "values": [
+          "us"
+        ]
+      },
+      "network_proxy": {
+        "type": "object",
+        "fields": {
+          "enabled": {
+            "type": "bool"
+          },
+          "http_port": {
+            "type": "int",
+            "min": 0,
+            "max": 65535
+          },
+          "socks_port": {
+            "type": "int",
+            "min": 0,
+            "max": 65535
+          },
+          "allow_upstream_proxy": {
+            "type": "bool"
+          },
+          "dangerously_allow_non_loopback_proxy": {
+            "type": "bool"
+          },
+          "dangerously_allow_all_unix_sockets": {
+            "type": "bool"
+          },
+          "domains": {
+            "type": "map",
+            "values": {
+              "type": "enum",
+              "values": [
+                "allow",
+                "deny"
+              ]
+            }
+          },
+          "review_domains": {
+            "type": "list",
+            "items": {
+              "type": "string"
+            }
+          },
+          "allowed_domains": {
+            "type": "list",
+            "items": {
+              "type": "string"
+            }
+          },
+          "managed_allowed_domains_only": {
+            "type": "bool"
+          },
+          "denied_domains": {
+            "type": "list",
+            "items": {
+              "type": "string"
+            }
+          },
+          "unix_sockets": {
+            "type": "map",
+            "values": {
+              "type": "enum",
+              "values": [
+                "allow",
+                "deny"
+              ]
+            }
+          },
+          "allow_unix_sockets": {
+            "type": "list",
+            "items": {
+              "type": "string"
+            }
+          },
+          "allow_local_binding": {
+            "type": "bool"
+          },
+          "header_injections": {
+            "type": "array_of_tables"
+          }
+        }
+      },
+      "application": {
+        "type": "object",
+        "fields": {
+          "network": {
+            "type": "object",
+            "fields": {
+              "enabled": {
+                "type": "bool"
+              },
+              "domains": {
+                "type": "map",
+                "values": {
+                  "type": "enum",
+                  "values": [
+                    "allow",
+                    "deny"
+                  ]
+                }
+              }
+            }
+          },
+          "storage": {
+            "type": "object",
+            "fields": {
+              "default_project_parent": {
+                "type": "string"
+              },
+              "projectless_workspace_root": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      },
+      "permissions": {
+        "type": "object",
+        "fields": {
+          "filesystem": {
+            "type": "object",
+            "fields": {
+              "deny_read": {
+                "type": "list",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "extra_values": {
+          "type": "object",
+          "fields": {
+            "description": {
+              "type": "string"
+            },
+            "extends": {
+              "type": "string"
+            },
+            "workspace_roots": {
+              "type": "map",
+              "values": {
+                "type": "bool"
+              }
+            },
+            "filesystem": {
+              "type": "object",
+              "fields": {
+                "glob_scan_max_depth": {
+                  "type": "int",
+                  "min": 1
+                }
+              },
+              "extra_values": {
+                "type": "enum",
+                "values": [
+                  "none",
+                  "read",
+                  "write"
+                ]
+              }
+            },
+            "network": {
+              "type": "object",
+              "fields": {
+                "enabled": {
+                  "type": "bool"
+                },
+                "proxy_url": {
+                  "type": "string"
+                },
+                "enable_socks5": {
+                  "type": "bool"
+                },
+                "socks_url": {
+                  "type": "string"
+                },
+                "enable_socks5_udp": {
+                  "type": "bool"
+                },
+                "allow_upstream_proxy": {
+                  "type": "bool"
+                },
+                "dangerously_allow_non_loopback_proxy": {
+                  "type": "bool"
+                },
+                "dangerously_allow_all_unix_sockets": {
+                  "type": "bool"
+                },
+                "mode": {
+                  "type": "enum",
+                  "values": [
+                    "limited",
+                    "full"
+                  ]
+                },
+                "domains": {
+                  "type": "map",
+                  "values": {
+                    "type": "enum",
+                    "values": [
+                      "allow",
+                      "deny"
+                    ]
+                  }
+                },
+                "unix_sockets": {
+                  "type": "map",
+                  "values": {
+                    "type": "enum",
+                    "values": [
+                      "allow",
+                      "deny"
+                    ]
+                  }
+                },
+                "allow_local_binding": {
+                  "type": "bool"
+                }
+              }
+            }
+          }
+        }
+      },
+      "auto_review": {
+        "type": "object",
+        "fields": {
+          "required_on_models": {
+            "type": "list",
+            "items": {
+              "type": "string"
+            }
+          },
+          "ignore_rules": {
+            "type": "list",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "models": {
+        "type": "object",
+        "fields": {
+          "new_thread": {
+            "type": "object",
+            "fields": {
+              "model": {
+                "type": "string"
+              },
+              "model_reasoning_effort": {
+                "type": "string"
+              },
+              "service_tier": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      },
+      "additional_developer_instructions": {
+        "type": "string"
+      },
+      "guardian_policy_config": {
+        "type": "string"
+      },
+      "guardian_extra_policy": {
+        "type": "string"
+      }
+    }
   }
 }
