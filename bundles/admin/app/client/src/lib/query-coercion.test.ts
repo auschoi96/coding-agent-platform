@@ -1,12 +1,34 @@
 import { readdirSync, readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { dirname, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { coerceAnalyticsRows, coerceSqlNumber, QUERY_NUMERIC_COLUMNS, type CoercibleQueryKey } from './query-coercion';
+import {
+  coerceAnalyticsRows,
+  coerceSqlArray,
+  coerceSqlNumber,
+  QUERY_ARRAY_COLUMNS,
+  QUERY_NUMERIC_COLUMNS,
+  type CoercibleQueryKey,
+} from './query-coercion';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const APP_ROOT = resolve(HERE, '../../..');
 const ANALYTICS_DTS = readFileSync(resolve(APP_ROOT, 'shared/appkit-types/analytics.d.ts'), 'utf8');
+
+function walkTsFiles(dir: string): string[] {
+  const out: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = resolve(dir, entry.name);
+    if (entry.isDirectory()) {
+      out.push(...walkTsFiles(full));
+    } else if (entry.isFile() && (entry.name.endsWith('.ts') || entry.name.endsWith('.tsx'))) {
+      if (!entry.name.endsWith('.test.ts') && !entry.name.endsWith('.test.tsx')) {
+        out.push(full);
+      }
+    }
+  }
+  return out;
+}
 
 function extractAnalyticsNumericColumns(dts: string): Record<string, string[]> {
   const out: Record<string, string[]> = {};
@@ -24,6 +46,40 @@ function extractAnalyticsNumericColumns(dts: string): Record<string, string[]> {
         const typeExpr = fm[2].trim();
         if (typeExpr === 'number' || typeExpr === 'number | null') {
           cols.push(fm[1]);
+        }
+      }
+    }
+    out[queryKey] = cols;
+  }
+  return out;
+}
+
+function extractAnalyticsArrayColumns(dts: string): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  const queryRe = /^ {4}([a-z0-9_]+): \{\n([\s\S]*?)^ {6}\};/gm;
+  let m: RegExpExecArray | null;
+  while ((m = queryRe.exec(dts)) !== null) {
+    const queryKey = m[1];
+    const body = m[2];
+    const resultMatch = /result: Array<\{([\s\S]*?)\}>/.exec(body);
+    const cols: string[] = [];
+    if (resultMatch) {
+      const lines = resultMatch[1].split('\n');
+      let sawSqlArrayComment = false;
+      for (const line of lines) {
+        if (/@sqlType\s+ARRAY\b/i.test(line)) {
+          sawSqlArrayComment = true;
+          continue;
+        }
+        const fm = /^\s+(\w+):\s*([^;]+);/.exec(line);
+        if (fm) {
+          const typeExpr = fm[2].trim();
+          if (sawSqlArrayComment || /\[\](\s*\|\s*null)?$/.test(typeExpr)) {
+            cols.push(fm[1]);
+          }
+          sawSqlArrayComment = false;
+        } else if (line.trim() !== '' && !line.trim().startsWith('/**') && !line.trim().startsWith('*')) {
+          sawSqlArrayComment = false;
         }
       }
     }
@@ -130,29 +186,106 @@ describe('D5b: query-coercion boundary', () => {
     }
   });
 
-  it('(c) guards against bypassing the coerced useSwrAnalyticsQuery boundary or re-adding ad-hoc numeric coercion on SQL rows in pages/components', () => {
-    const dirs = [resolve(APP_ROOT, 'client/src/pages'), resolve(APP_ROOT, 'client/src/components')];
+  it('(c) D5c(a): scans ALL of client/src recursively; allowlists exactly lib/swr-query.ts and lib/kit.ts for useAnalyticsQuery and asserts both call coerceAnalyticsRows', () => {
+    const clientSrcRoot = resolve(APP_ROOT, 'client/src');
+    const allowlisted = new Set(['lib/swr-query.ts', 'lib/kit.ts']);
+    const seenAllowlisted = new Set<string>();
     const violations: string[] = [];
 
-    for (const dir of dirs) {
-      for (const file of readdirSync(dir)) {
-        if (!file.endsWith('.ts') && !file.endsWith('.tsx')) continue;
-        if (file.endsWith('.test.ts') || file.endsWith('.test.tsx')) continue;
-        const src = readFileSync(resolve(dir, file), 'utf8');
-        if (/\buseAnalyticsQuery\b/.test(src)) {
-          violations.push(`${file}: direct useAnalyticsQuery call bypasses coerced useSwrAnalyticsQuery boundary`);
+    for (const fullPath of walkTsFiles(clientSrcRoot)) {
+      const rel = relative(clientSrcRoot, fullPath).replace(/\\/g, '/');
+      const src = readFileSync(fullPath, 'utf8');
+
+      if (/\buseAnalyticsQuery\b/.test(src)) {
+        if (allowlisted.has(rel)) {
+          seenAllowlisted.add(rel);
+          if (!/\bcoerceAnalyticsRows\s*\(/.test(src)) {
+            violations.push(`${rel}: allowlisted useAnalyticsQuery wrapper must call coerceAnalyticsRows(...)`);
+          }
+        } else {
+          violations.push(`${rel}: direct useAnalyticsQuery bypasses coerced boundary`);
         }
-        if (/\btoFiniteNumber\b/.test(src)) {
-          violations.push(`${file}: per-site toFiniteNumber helper must not mask uncoerced SQL cells`);
-        }
-        if (/Number\.isFinite\(\s*[a-zA-Z_$][\w$]*\.sampled_cost\b/.test(src)) {
-          violations.push(
-            `${file}: Number.isFinite on sampled_cost fails on raw SQL strings; rely on boundary coercion`
-          );
-        }
+      }
+
+      if (/\btoFiniteNumber\b/.test(src)) {
+        violations.push(`${rel}: per-site toFiniteNumber helper must not mask uncoerced SQL cells`);
+      }
+
+      if (/Number\.isFinite\(\s*[a-zA-Z_$][\w$]*\.sampled_cost\b/.test(src)) {
+        violations.push(`${rel}: Number.isFinite on sampled_cost fails on raw SQL strings; rely on boundary coercion`);
       }
     }
 
+    for (const rel of allowlisted) {
+      expect(seenAllowlisted.has(rel), `expected allowlisted wrapper ${rel} to exist and wrap useAnalyticsQuery`).toBe(
+        true
+      );
+    }
     expect(violations).toEqual([]);
+  });
+
+  it('D5c(b): pins QUERY_ARRAY_COLUMNS 100% key-for-key and column-for-column against shared/appkit-types/analytics.d.ts', () => {
+    const expected = extractAnalyticsArrayColumns(ANALYTICS_DTS);
+    const expectedKeys = Object.keys(expected).sort();
+    const actualKeys = Object.keys(QUERY_ARRAY_COLUMNS).sort();
+    expect(actualKeys).toEqual(expectedKeys);
+
+    for (const key of expectedKeys) {
+      const actualCols = [...QUERY_ARRAY_COLUMNS[key as CoercibleQueryKey]].sort();
+      const expectedCols = [...expected[key]].sort();
+      expect(actualCols, `array columns mismatch for query "${key}"`).toEqual(expectedCols);
+    }
+
+    // Explicitly pin the 4 known ARRAY<STRING> columns
+    expect(QUERY_ARRAY_COLUMNS.canary_latest).toEqual(['reasons']);
+    expect(QUERY_ARRAY_COLUMNS.gate_results).toEqual(['reasons', 'stable_tasks_broken']);
+    expect(QUERY_ARRAY_COLUMNS.value_work_type_chips).toEqual(['work_types']);
+  });
+
+  it('D5c(b): parses JSON-text ARRAY cells cleanly, passes through real arrays, and returns null (never crashes) on malformed JSON', () => {
+    expect(coerceSqlArray('["alpha","beta"]')).toEqual(['alpha', 'beta']);
+    expect(coerceSqlArray('[]')).toEqual([]);
+    const existing = ['already', 'parsed'];
+    expect(coerceSqlArray(existing)).toBe(existing);
+    expect(coerceSqlArray(null)).toBeNull();
+    expect(coerceSqlArray(undefined)).toBeNull();
+    expect(coerceSqlArray('')).toBeNull();
+    expect(coerceSqlArray('   ')).toBeNull();
+    expect(coerceSqlArray('["unterminated')).toBeNull();
+    expect(coerceSqlArray('not-json')).toBeNull();
+    expect(coerceSqlArray('{"not":"an-array"}')).toBeNull();
+    expect(coerceSqlArray('42')).toBeNull();
+
+    // Test every one of the 4 declared ARRAY columns via coerceAnalyticsRows
+    const canary = coerceAnalyticsRows('canary_latest', [
+      { harness: 'claude-code', reasons: '["pass@1 dropped 20pp","canary failed"]', pass_at_1: '0.50' },
+    ] as never);
+    expect(canary?.[0]?.reasons).toEqual(['pass@1 dropped 20pp', 'canary failed']);
+    expect(canary?.[0]?.pass_at_1).toBe(0.5);
+
+    const gate = coerceAnalyticsRows('gate_results', [
+      {
+        run_id: 'job-1',
+        reasons: '["stable task extract-elf failed","delta -12pp"]',
+        stable_tasks_broken: '["extract-elf","regex-log"]',
+        pass_at_1: '0.75',
+      },
+      {
+        run_id: 'job-2',
+        reasons: '["broken-json',
+        stable_tasks_broken: ['already-parsed'],
+        pass_at_1: '0.90',
+      },
+    ] as never);
+    expect(gate?.[0]?.reasons).toEqual(['stable task extract-elf failed', 'delta -12pp']);
+    expect(gate?.[0]?.stable_tasks_broken).toEqual(['extract-elf', 'regex-log']);
+    expect(gate?.[1]?.reasons).toBeNull();
+    expect(gate?.[1]?.stable_tasks_broken).toEqual(['already-parsed']);
+
+    const chips = coerceAnalyticsRows('value_work_type_chips', [
+      { suite_slug: 'sql-val', work_types: '["sql-migration","bugfix"]', example_count: '4' },
+    ] as never);
+    expect(chips?.[0]?.work_types).toEqual(['sql-migration', 'bugfix']);
+    expect(chips?.[0]?.example_count).toBe(4);
   });
 });

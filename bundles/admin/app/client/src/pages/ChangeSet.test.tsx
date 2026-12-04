@@ -73,7 +73,8 @@ import { CAP_OPEN_ASSISTANT_EVENT } from '@/components/GettingStartedCard';
 import { installTestDom, mountReact } from '@/lib/test-dom';
 import { PAGE_PLAIN_COPY } from '../../../shared/tour-content';
 import { extractEvalRunIdFromNote } from '@/lib/changes';
-import { combineGroupVerdicts } from '../../../shared/measurement-group';
+import { coerceAnalyticsRows } from '@/lib/query-coercion';
+import { combineGroupVerdicts, extractMeasurementGroups } from '../../../shared/measurement-group';
 import { ChangeSetPage, MAX_FILE_DISPLAY_LINES, detectInvisibleUnicode, renderWithVisibleUnicode } from './ChangeSet';
 
 const SAMPLE_SHA = '11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff';
@@ -1314,5 +1315,56 @@ describe('ChangeSetPage full applied inputs digest', () => {
     const html = renderPage('chg-q4-alert');
     expect(html).toMatch(/<details open=""[^>]*data-testid="change-set-files-details"/);
     expect(html).toContain('Attention required');
+  });
+
+  it('D5c(b): Approve view renders MeasurementGroupCard guard reasons cleanly from JSON-text ARRAY cells (not raw ["..."])', () => {
+    const coercedGate = coerceAnalyticsRows('gate_results', [
+      {
+        run_id: 'job-approve-guard-1',
+        suite: 'suites/guard-starter.yaml',
+        suite_role: 'guard',
+        measurement_group: 'grp-approve-json',
+        measurement_group_roles: 'guard',
+        launch_mode: 'measure_first',
+        pre_registered_claim: 'safe',
+        verdict: 'regression',
+        reasons: '["stable task extract-elf failed","pass@1 dropped 20pp"]',
+        stable_tasks_broken: '["extract-elf"]',
+        card_verdict: 'broken',
+        card_broken_kinds: 'stable_task',
+        card_better: 'false',
+        card_margin: '0.10',
+        delta: '-0.20',
+        ci_low: '-0.35',
+        ci_high: '-0.05',
+        tasks: '10',
+        valid_trials: '30',
+        excluded_trials: '0',
+      },
+    ] as never);
+    const [groupSummary] = extractMeasurementGroups(coercedGate ?? []);
+    expect(groupSummary).toBeDefined();
+
+    jsonState.set('/api/cc/change-sets/chg-d5c?n=0', {
+      data: {
+        ...BASE_DETAIL,
+        change: { ...BASE_DETAIL.change, id: 'chg-d5c' },
+        linkedMeasurementGroup: groupSummary,
+      },
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+    jsonState.set('/api/cc/changes/chg-d5c/files', {
+      data: null,
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+
+    const html = renderPage('chg-d5c');
+    expect(html).toContain('stable task extract-elf failed');
+    expect(html).not.toContain('[&quot;stable task');
+    expect(html).not.toContain('["stable task');
   });
 });

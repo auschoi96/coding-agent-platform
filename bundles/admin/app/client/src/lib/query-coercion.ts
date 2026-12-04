@@ -133,6 +133,55 @@ export const QUERY_NUMERIC_COLUMNS: Record<CoercibleQueryKey, readonly string[]>
 };
 
 /**
+ * Array SQL columns per analytics query, matching `shared/appkit-types/analytics.d.ts`.
+ * Pinned 100% column-for-column against `analytics.d.ts` by `query-coercion.test.ts`.
+ *
+ * With `format: "JSON_ARRAY"`, `@databricks/appkit` only JSON.parses `type_name === "STRING"`
+ * cells, so `ARRAY<STRING>` columns arrive as JSON text (`'["reason 1","reason 2"]'`).
+ * Coercing once at the query boundary parses them into JS arrays (and malformed JSON into
+ * `null`, never crashing) before any page or helper reads them.
+ */
+export const QUERY_ARRAY_COLUMNS: Record<CoercibleQueryKey, readonly string[]> = {
+  canary_latest: ['reasons'],
+  changes: [],
+  ci_runs: [],
+  drift_check_history: [],
+  drift_check_latest: [],
+  eval_arm_latency: [],
+  eval_run_metrics: [],
+  eval_runs: [],
+  fleet_active_1h: [],
+  fleet_sessions_fast: [],
+  gate_results: ['reasons', 'stable_tasks_broken'],
+  gateway_24h: [],
+  harness_session_reporting_7d: [],
+  harness_versions: [],
+  integrity_summary: [],
+  latest_deploys: [],
+  partial_group_launches: [],
+  probe_freshness: [],
+  quality_summary: [],
+  review_dataset: [],
+  review_pending: [],
+  secret_expiry: [],
+  service_usage_7d: [],
+  session_failure_clusters: [],
+  sessions_7d: [],
+  task_proof_status: [],
+  value_adoption_7d: [],
+  value_change_effects: [],
+  value_change_effects_unlinked: [],
+  value_non_value_counts: [],
+  value_sample_draws_latest: [],
+  value_sample_review_status: [],
+  value_session_outcomes: [],
+  value_suite_builder_presence: [],
+  value_table_presence: [],
+  value_work_type_chips: ['work_types'],
+  value_work_types: [],
+};
+
+/**
  * Coerce a single SQL JSON_ARRAY cell in a numeric column to a finite JS number, or `null`.
  * Non-numeric strings (`""`, `"N/A"`, `"NaN"`, `"Infinity"`) become `null` — never `NaN` or `0` —
  * so unknown / missing values stay honest across the UI.
@@ -150,9 +199,30 @@ export function coerceSqlNumber(value: unknown): number | null {
 }
 
 /**
- * Coerce every declared numeric column on each row of an analytics query result.
- * Returns a new array only when rows are present and the query declares numeric columns;
- * leaves non-numeric columns and `null`/`undefined` untouched.
+ * Coerce a single SQL JSON_ARRAY cell in an ARRAY column to a JS array, or `null`.
+ * Already-parsed arrays pass through unchanged; JSON-encoded array strings are parsed;
+ * malformed JSON or non-array values become `null` (never crashing).
+ */
+export function coerceSqlArray(value: unknown): unknown[] | null {
+  if (value === null || value === undefined) return null;
+  if (Array.isArray(value)) return value;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed === '') return null;
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      return Array.isArray(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/**
+ * Coerce every declared numeric and array column on each row of an analytics query result.
+ * Returns a new array only when rows are present and the query declares numeric or array columns;
+ * leaves all other columns and `null`/`undefined` untouched.
  */
 export function coerceAnalyticsRows<K extends CoercibleQueryKey>(
   queryKey: K,
@@ -160,18 +230,32 @@ export function coerceAnalyticsRows<K extends CoercibleQueryKey>(
 ): QueryRegistry[K]['result'] | null {
   if (rows === null || rows === undefined) return null;
   if (!Array.isArray(rows)) return rows;
-  const cols = QUERY_NUMERIC_COLUMNS[queryKey];
-  if (!cols || cols.length === 0) return rows;
+  const numCols = QUERY_NUMERIC_COLUMNS[queryKey];
+  const arrCols = QUERY_ARRAY_COLUMNS[queryKey];
+  if ((!numCols || numCols.length === 0) && (!arrCols || arrCols.length === 0)) return rows;
   const out = rows.map((row) => {
     if (typeof row !== 'object' || row === null) return row;
     const record: Record<string, unknown> = { ...row };
     let changed = false;
-    for (const col of cols) {
-      if (col in record) {
-        const coerced = coerceSqlNumber(record[col]);
-        if (coerced !== record[col]) {
-          record[col] = coerced;
-          changed = true;
+    if (numCols) {
+      for (const col of numCols) {
+        if (col in record) {
+          const coerced = coerceSqlNumber(record[col]);
+          if (coerced !== record[col]) {
+            record[col] = coerced;
+            changed = true;
+          }
+        }
+      }
+    }
+    if (arrCols) {
+      for (const col of arrCols) {
+        if (col in record) {
+          const coerced = coerceSqlArray(record[col]);
+          if (coerced !== record[col]) {
+            record[col] = coerced;
+            changed = true;
+          }
         }
       }
     }
