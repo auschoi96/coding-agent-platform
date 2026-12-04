@@ -798,26 +798,54 @@ verify_codex_config() {  # verify_codex_config <staged config.toml>: pre-write c
   (cd "$probe_cwd" && CODEX_HOME="$probe_home" "$codex_bin" mcp list >/dev/null 2>"$STAGE/codex-check.err") || rc=$?
   rm -rf "$probe_home" "$probe_cwd"
   if [ "$rc" != 0 ]; then
-    err_line=$(awk '
+    err_line=$(awk -v probe="$probe_home" '
+      function clean(s, idx) {
+        sub(/^[0-9]+:[[:space:]]*/, "", s)
+        sub(/^[^[:space:]]*config\.toml:[0-9]+:[0-9]+:[[:space:]]*/, "", s)
+        if (probe != "") {
+          while ((idx = index(s, probe "/")) > 0) s = substr(s, 1, idx - 1) substr(s, idx + length(probe) + 1)
+          while ((idx = index(s, probe)) > 0) s = substr(s, 1, idx - 1) substr(s, idx + length(probe))
+        }
+        gsub(/\/tmp\/[^[:space:]:,;"\047]+/, "", s)
+        sub(/^[[:space:]]+/, "", s)
+        sub(/[[:space:]]+$/, "", s)
+        return s
+      }
       { sub(/\r$/, ""); sub(/^[[:space:]]+/, "") }
       /^WARNING:/ { next }
-      /^$/ { in_caused = 0; next }
+      /^$/ { in_caused = 0; taking = 0; next }
       /^Caused by:/ {
         rest = $0
         sub(/^Caused by:[[:space:]]*/, "", rest)
-        if (rest != "") { caused = rest; in_caused = 0 }
-        else { in_caused = 1 }
+        if (rest != "") { caused = clean(rest); in_caused = 0; taking = 0 }
+        else { in_caused = 1; taking = 0 }
         next
       }
       in_caused {
-        if (caused == "" || $0 ~ /^[0-9]+:[[:space:]]*/) {
-          line = $0
-          sub(/^[0-9]+:[[:space:]]*/, "", line)
-          caused = line
+        if ($0 ~ /^[0-9]+:[[:space:]]*/) {
+          if (caused == "") {
+            caused = clean($0)
+            taking = 1
+          } else {
+            taking = 0
+            in_caused = 0
+          }
+          next
+        }
+        if ($0 ~ /^\|/ || $0 ~ /^[0-9]+[[:space:]]*\|/) {
+          taking = 0
+          next
+        }
+        if (caused == "") {
+          caused = clean($0)
+          taking = 1
+        } else if (taking) {
+          c = clean($0)
+          if (c != "") caused = caused " " c
         }
         next
       }
-      !first { first = $0 }
+      !first { first = clean($0) }
       END { if (caused != "") print caused; else if (first != "") print first }
     ' "$STAGE/codex-check.err" | head -c 300)
     [ -n "$err_line" ] || err_line="exit status $rc"

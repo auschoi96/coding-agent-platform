@@ -290,49 +290,71 @@ exit 0
     probe_txt = (tmp_path / "pass" / "probe.log").read_text(encoding="utf-8").strip()
     assert probe_txt == "ARGS=mcp list CWD_COUNT=0 HAS_CFG=1", probe_txt
 
-    # 2. Failing codex with /tmp WARNING first + Caused by: block -> skips WARNING and quotes the real error
+    # 2. Failing codex with /tmp WARNING first + multi-line Caused by: block -> joins key name, skips WARNING, strips /tmp
     res_fail = _run_case(
         "fail",
         """#!/usr/bin/env bash
 if [ "${{1:-}}" = "--version" ]; then echo "codex-cli 0.166.0"; exit 0; fi
 echo 'WARNING: proceeding, even though we could not create PATH aliases under temporary dir "/tmp/probe"' >&2
-echo 'Error loading config.toml' >&2
+echo 'Error: failed to load bootstrap configuration' >&2
 echo '' >&2
 echo 'Caused by:' >&2
 echo '    invalid type: integer `42`, expected a string' >&2
+echo '    in `model_reasoning_effort`' >&2
 exit 1
 """,
     )
     assert (
         "NOTIFY:the admin's Codex settings were rejected by Codex 0.166.0: "
-        "invalid type: integer `42`, expected a string; kept the previous settings"
+        "invalid type: integer `42`, expected a string in `model_reasoning_effort`; kept the previous settings"
         in res_fail.stdout
     ), res_fail.stdout
     assert "WARNING:" not in res_fail.stdout
+    assert "/tmp/" not in res_fail.stdout
     assert "AFTER_WANTED=|/etc/claude-code/managed-settings.d/52-cap-agent-native.json" in res_fail.stdout
     assert "AFTER_CHANGED=|/etc/claude-code/managed-settings.d/52-cap-agent-native.json" in res_fail.stdout
     assert "AFTER_STALE=\n" in res_fail.stdout
 
-    # 2a. Multi-cause numbered chain after WARNING: picks the deepest root cause line
-    res_chain = _run_case(
-        "fail_chain",
-        """#!/usr/bin/env bash
-if [ "${{1:-}}" = "--version" ]; then echo "codex-cli 0.166.0"; exit 0; fi
+    # 2a. Numbered parse-error chain (int-over-i64, int-under-i64, 1e300): prefers entry 0 and strips <path>:L:C: prefix
+    for tag, entry0, entry1, expected_substr in (
+        (
+            "fail_over_i64",
+            '    0: /tmp/stage.123/codex-home.abc/config.toml:4:7: u64 value was too large',
+            '    1: TOML parse error at line 4, column 7',
+            "u64 value was too large",
+        ),
+        (
+            "fail_under_i64",
+            '    0: /tmp/stage.123/codex-home.abc/config.toml:4:9: invalid type: integer `-9223372036854775809` as i128, expected i64',
+            '    1: TOML parse error at line 4, column 9',
+            "invalid type: integer `-9223372036854775809` as i128",
+        ),
+        (
+            "fail_1e300",
+            '    0: /tmp/stage.123/codex-home.abc/config.toml:5:13: integer number overflowed',
+            '    1: TOML parse error at line 5, column 13',
+            "integer number overflowed",
+        ),
+    ):
+        res_num = _run_case(
+            tag,
+            f"""#!/usr/bin/env bash
+if [ "${{{{1:-}}}}" = "--version" ]; then echo "codex-cli 0.166.0"; exit 0; fi
 echo 'WARNING: proceeding, even though we could not create PATH aliases under "/tmp"' >&2
-echo 'Error: failed to load config' >&2
+echo 'Error: failed to load bootstrap configuration' >&2
 echo '' >&2
 echo 'Caused by:' >&2
-echo '    0: could not parse /tmp/config.toml' >&2
-echo '    1: invalid type: integer `42`, expected enum ReasoningEffort' >&2
+echo '{entry0}' >&2
+echo '{entry1}' >&2
+echo '      |' >&2
+echo '    4 | big = 999' >&2
 exit 1
 """,
-    )
-    assert (
-        "NOTIFY:the admin's Codex settings were rejected by Codex 0.166.0: "
-        "invalid type: integer `42`, expected enum ReasoningEffort; kept the previous settings"
-        in res_chain.stdout
-    ), res_chain.stdout
-    assert "WARNING:" not in res_chain.stdout
+        )
+        assert expected_substr in res_num.stdout, f"{tag}: {res_num.stdout}"
+        assert "TOML parse error at line" not in res_num.stdout, f"{tag}: {res_num.stdout}"
+        assert "/tmp/" not in res_num.stdout, f"{tag}: {res_num.stdout}"
+        assert "WARNING:" not in res_num.stdout, f"{tag}: {res_num.stdout}"
 
     # 2aa. Fallback when there is WARNING + non-Caused-by error: skips WARNING and uses first non-WARNING line
     res_fallback = _run_case(
