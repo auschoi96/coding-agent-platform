@@ -337,33 +337,40 @@ def verify_uploaded_proof_report(
     return report
 
 
+PROVE_UPLOADED_GUIDANCE = (
+    "prove it: run cap-benchmark-generate with job_parameters "
+    "mode=prove_uploaded, proof_id=<id>, task_dir=<staged path>, task_slug=<slug>, "
+    "then re-run the adopt with proof_id=<id>"
+)
+
+
 def assert_unproven_suite_allowed(profile: dict[str, Any], *, suite_name: str) -> None:
     """Fail closed: an unproven uploaded task may sit ONLY in a non-gating diagnostic suite."""
     role = str(profile.get("suite_role") or "").strip().lower()
     if role in ("value", "guard"):
         raise ValueError(
             f"cannot attach unproven uploaded task to suite {suite_name!r} with suite_role={role!r}: "
-            "prove the task first (oracle PASS, nop FAIL) or target a diagnostic suite"
+            f"{PROVE_UPLOADED_GUIDANCE}, or target a diagnostic suite"
         )
     if role not in ("diagnostic", "targeted"):
         raise ValueError(
             f"cannot attach unproven uploaded task to suite {suite_name!r} without suite_role='diagnostic': "
-            "unproven uploaded tasks cannot enter value, guard, or undeclared gating suites"
+            f"unproven uploaded tasks cannot enter value, guard, or undeclared gating suites ({PROVE_UPLOADED_GUIDANCE})"
         )
     if "margin" in profile and profile.get("margin") is not None:
         raise ValueError(
             f"cannot attach unproven uploaded task to gating suite {suite_name!r} (profile sets margin={profile.get('margin')!r}): "
-            "prove the task first or target a non-gating diagnostic suite"
+            f"{PROVE_UPLOADED_GUIDANCE}, or target a non-gating diagnostic suite"
         )
     if profile.get("anchors"):
         raise ValueError(
             f"cannot attach unproven uploaded task to suite {suite_name!r} with anchors configured: "
-            "prove the task first or target a non-gating diagnostic suite"
+            f"{PROVE_UPLOADED_GUIDANCE}, or target a non-gating diagnostic suite"
         )
     if str(profile.get("kind") or "capability").strip().lower() != "regression":
         raise ValueError(
             f"cannot attach unproven uploaded task to capability suite {suite_name!r}: "
-            "diagnostic suites holding unproven tasks must set kind='regression' with no margin"
+            f"diagnostic suites holding unproven tasks must set kind='regression' with no margin ({PROVE_UPLOADED_GUIDANCE})"
         )
 
 
@@ -576,7 +583,9 @@ def _update_suite_files(
     existing_profile = _load_plain_yaml_dict(profile_path, {})
     if diagnostic_unproven:
         if value_profile_inputs is not None:
-            raise ValueError(f"cannot attach unproven uploaded task to value suite {suite_name!r}")
+            raise ValueError(
+                f"cannot attach unproven uploaded task to value suite {suite_name!r}: {PROVE_UPLOADED_GUIDANCE}"
+            )
         if existing_profile:
             assert_unproven_suite_allowed(existing_profile, suite_name=suite_name)
     raw_wt = existing_profile.get("work_types", {})
@@ -834,6 +843,15 @@ def adopt_benchmark(
             now=retention_now,
         )
         drafted = {**drafted, "retention_marked_example_ids": marked_ids}
+        if marked_ids:
+            from datetime import timedelta
+
+            purge_date = (session_intake._utc_now(retention_now) + timedelta(days=session_intake.RETENTION_DAYS)).date().isoformat()
+            drafted["retention_purge_date"] = purge_date
+            drafted["retention_notice"] = (
+                f"source sessions for {', '.join(marked_ids)} purge on {purge_date} "
+                f"({session_intake.RETENTION_DAYS} days); re-generation needs them before then"
+            )
 
     return drafted
 
@@ -874,6 +892,8 @@ def main(argv: list[str] | None = None) -> None:
         examples_table=a.examples_table.strip() or None,
         sessions_volume=Path(a.sessions_volume) if a.sessions_volume.strip() else None,
     )
+    if summary.get("retention_notice"):
+        print(summary["retention_notice"], file=sys.stderr)
     print(json.dumps(summary, indent=1, sort_keys=True))
 
 

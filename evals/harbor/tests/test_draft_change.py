@@ -7687,9 +7687,62 @@ def test_draft_change_adopt_wires_mark_adopted_retention_clock_on_source_example
     )
     assert res["ok"] is True
     assert res["retention_marked_example_ids"] == ["ex-1", "ex-2"]
+    assert isinstance(res["retention_purge_date"], str) and len(res["retention_purge_date"]) == 10
+    expected_notice = (
+        f"source sessions for ex-1, ex-2 purge on {res['retention_purge_date']} "
+        "(30 days); re-generation needs them before then"
+    )
+    assert res["retention_notice"] == expected_notice
     for eid in ("ex-1", "ex-2"):
         assert spark.rows[eid]["adopted_at"] is not None
         assert spark.rows[eid]["retention_expires_at"] is not None
         meta = json.loads((sessions_vol / eid / "metadata.json").read_text(encoding="utf-8"))
         assert meta["adopted_at"] is not None
         assert meta["retention_expires_at"] is not None
+
+
+def test_draft_change_main_adopt_prints_retention_notice(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """D1: CLI adopt output prints the explicit 30-day purge notice while keeping the last stdout line JSON."""
+    env_dirs = _setup_env(tmp_path)
+    sessions_vol = env_dirs["sessions_volume"]
+    (sessions_vol / "ex-1" / "metadata.json").write_text(
+        json.dumps({"example_id": "ex-1", "active": True, "adopted_at": None, "retention_expires_at": None}),
+        encoding="utf-8",
+    )
+    rep_path = sessions_vol / "ex-1" / "generated" / "gen-1" / "report.json"
+    rep = json.loads(rep_path.read_text(encoding="utf-8"))
+    rep["primary_example_id"] = "ex-1"
+    rep["example_ids"] = ["ex-1"]
+    rep_path.write_text(json.dumps(rep), encoding="utf-8")
+    ret = draft_change.main([
+        "--action", "adopt",
+        "--env", ENV,
+        "--change-id", "adopt-retention-cli",
+        "--base-release", env_dirs["base_release"],
+        "--installed-digest", env_dirs["installed_digest"],
+        "--releases-volume", str(env_dirs["releases_volume"]),
+        "--inputs-volume", str(env_dirs["inputs_volume"]),
+        "--changes-volume", str(env_dirs["changes_volume"]),
+        "--sessions-volume", str(sessions_vol),
+        "--primary-example-id", "ex-1",
+        "--gen-id", "gen-1",
+        "--task-repo", "custom",
+        "--task-slug", "cli-ret-task",
+        "--suite-name", "own-work",
+        "--work-type", "bugfix",
+        "--margin", "0.10",
+        "--note", "CLI retention notice check",
+    ])
+    assert ret is None
+    out_lines = [line for line in capsys.readouterr().out.strip().splitlines() if line.strip()]
+    payload = json.loads(out_lines[-1])
+    assert payload["ok"] is True
+    assert payload["retention_marked_example_ids"] == ["ex-1"]
+    expected = (
+        f"source sessions for ex-1 purge on {payload['retention_purge_date']} "
+        "(30 days); re-generation needs them before then"
+    )
+    assert payload["retention_notice"] == expected
+    assert expected in out_lines[:-1]

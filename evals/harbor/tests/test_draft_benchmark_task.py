@@ -1432,7 +1432,7 @@ def test_unproven_uploaded_task_refused_in_value_guard_active_or_gating_suites(t
         staged_dir, uh, sid, manifest = _stage_task(
             sessions_vol, tag=f"refuse-{tag}", files=_standard_task_files(f"custom/refuse-{idx}")
         )
-        with pytest.raises(ValueError, match=match):
+        with pytest.raises(ValueError, match=match) as exc_info:
             draft_change.draft_change(
                 action="draft_benchmark_task",
                 env=ENV,
@@ -1456,10 +1456,13 @@ def test_unproven_uploaded_task_refused_in_value_guard_active_or_gating_suites(t
                 sessions_volume=sessions_vol,
                 code_dir=str(HARBOR_ROOT),
             )
+        assert "mode=prove_uploaded" in str(exc_info.value)
+        assert "cap-benchmark-generate" in str(exc_info.value)
+        assert "proof_id=" in str(exc_info.value)
         assert not staged_dir.exists()
 
     # Backdoor check: edit_eval_suite cannot promote a diagnostic suite with an unproven task to a gating/value profile.
-    with pytest.raises(ValueError, match="suite_role='value'|gating suite"):
+    with pytest.raises(ValueError, match="suite_role='value'|gating suite") as promote_exc:
         draft_change.draft_change(
             action="edit_eval_suite",
             env=ENV,
@@ -1483,6 +1486,19 @@ def test_unproven_uploaded_task_refused_in_value_guard_active_or_gating_suites(t
             sessions_volume=sessions_vol,
             code_dir=str(HARBOR_ROOT),
         )
+    assert "mode=prove_uploaded" in str(promote_exc.value)
+    assert "cap-benchmark-generate" in str(promote_exc.value)
+
+    # Every remaining assert_unproven_suite_allowed branch (anchors + capability kind) must also state mode=prove_uploaded.
+    from cap_harbor import adopt_benchmark as ab
+
+    for bad_prof in (
+        {"suite_role": "diagnostic", "kind": "regression", "margin": 0.10},
+        {"suite_role": "diagnostic", "kind": "regression", "anchors": ["tasks/custom/x"]},
+        {"suite_role": "diagnostic", "kind": "capability"},
+    ):
+        with pytest.raises(ValueError, match="mode=prove_uploaded"):
+            ab.assert_unproven_suite_allowed(bad_prof, suite_name="diag-check")
 
 
 def test_proven_uploaded_task_with_proof_id_adopts_into_gating_suite_and_rejects_tamper(tmp_path: Path) -> None:

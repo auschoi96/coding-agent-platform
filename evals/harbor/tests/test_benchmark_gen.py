@@ -1666,7 +1666,7 @@ def test_prove_uploaded_task_reuses_proof_step_and_fails_main_on_failed_proof(tm
     for standard uploaded tasks (reward.txt) and fails main() on failed_proof."""
     vol = tmp_path / "benchmark_sessions"
     vol.mkdir()
-    task_dir = tmp_path / "byob_task"
+    task_dir = vol / "_tasks_staging" / "userhash" / "byob-calc"
     (task_dir / "environment" / "app").mkdir(parents=True)
     (task_dir / "solution").mkdir()
     (task_dir / "tests").mkdir()
@@ -1749,3 +1749,91 @@ def test_prove_uploaded_task_reuses_proof_step_and_fails_main_on_failed_proof(tm
     assert "proof_id=proof-byob-fail task_slug=byob-calc status=failed_proof proof_passed=False" in out_fail
 
 
+
+def test_s1_prove_uploaded_task_confines_task_dir_and_refuses_traversal_outside_and_symlinks(tmp_path, monkeypatch):
+    """S1 (security): --task-dir in prove_uploaded mode is confined to @kit/evals/harbor/tasks/**,
+    @kit/evals/kit-tests/tasks/**, and <volume_root>/_tasks_staging/**. Refuses @kit/../ traversal,
+    paths outside the allowlist (including raw _staging/ sessions and harbor_runs), relative paths,
+    and symlinks anywhere along or inside the task path before any runner call."""
+    vol = tmp_path / "benchmark_sessions"
+    valid_staged = vol / "_tasks_staging" / "u1" / "stg1"
+    valid_staged.mkdir(parents=True)
+    raw_session = vol / "_staging" / "raw-session-1"
+    raw_session.mkdir(parents=True)
+    example_dir = vol / "ex-1"
+    example_dir.mkdir(parents=True)
+    outside = tmp_path / "outside_harbor_runs"
+    (outside / "nested").mkdir(parents=True)
+    (outside / "secret.txt").write_text("sensitive\n", encoding="utf-8")
+
+    # Symlink attack shapes:
+    # (a) symlink directly inside _tasks_staging pointing outside
+    sym_direct = vol / "_tasks_staging" / "link_out"
+    sym_direct.symlink_to(outside)
+    # (b) intermediate symlink parent inside _tasks_staging pointing outside
+    sym_parent = vol / "_tasks_staging" / "link_parent"
+    sym_parent.symlink_to(outside)
+    # (c) symlink outside _tasks_staging pointing INTO _tasks_staging
+    sym_from_outside = tmp_path / "outside_link_in"
+    sym_from_outside.symlink_to(valid_staged)
+
+    # Positive cases: @kit/evals/harbor/tasks/cap-fix-median and <volume>/_tasks_staging/u1/stg1
+    resolved_kit = bg.resolve_allowed_uploaded_task_dir(
+        "@kit/evals/harbor/tasks/cap-fix-median", code_dir=HARBOR_DIR, volume_root=vol
+    )
+    assert resolved_kit == (HARBOR_DIR / "tasks" / "cap-fix-median").resolve()
+
+    resolved_staged = bg.resolve_allowed_uploaded_task_dir(
+        str(valid_staged), code_dir=HARBOR_DIR, volume_root=vol
+    )
+    assert resolved_staged == valid_staged.resolve()
+
+    # Negative cases: every shape must fail closed with ValueError and ZERO runner invocations.
+    bad_inputs = [
+        "@kit/../evals/harbor/tasks/cap-fix-median",
+        "@kit/../../etc",
+        "@kit/evals/harbor/tasks/../kit-tests/tasks",
+        "@kit/evals/harbor/tasks",
+        "@kit/evals/harbor/cap_harbor",
+        str(outside),
+        str(raw_session),
+        str(example_dir),
+        str(vol / "_tasks_staging"),
+        str(sym_direct),
+        str(sym_parent / "nested"),
+        str(sym_from_outside),
+        "tasks/cap-fix-median",
+    ]
+    runner_calls: list[list[str]] = []
+    monkeypatch.setattr(bg, "_default_runner", lambda cmd, cwd: runner_calls.append(cmd))
+
+    for idx, bad in enumerate(bad_inputs):
+        with pytest.raises(ValueError):
+            bg.main([
+                "--mode", "prove_uploaded",
+                "--code-dir", str(HARBOR_DIR),
+                "--volume", str(vol),
+                "--proof-id", f"proof-bad-{idx}",
+                "--task-dir", bad,
+                "--task-slug", "bad-task",
+                "--model", "anthropic/cat.cap_gateway.coding_default",
+                "--trial-secret", "s",
+                "--trial-client-id", "c",
+            ])
+    assert runner_calls == []
+
+    # Inner symlink inside an otherwise valid staged task directory must also be refused before any runner call.
+    (valid_staged / "leak.txt").symlink_to(outside / "secret.txt")
+    with pytest.raises(ValueError, match="symlink"):
+        bg.prove_uploaded_task(
+            volume_root=vol,
+            code_dir=HARBOR_DIR,
+            task_dir=valid_staged,
+            proof_id="proof-inner-sym",
+            task_slug="bad-inner-sym",
+            model="anthropic/cat.cap_gateway.coding_default",
+            trial_secret="s",
+            trial_client_id="c",
+            runner=lambda cmd, cwd: runner_calls.append(cmd),
+        )
+    assert runner_calls == []

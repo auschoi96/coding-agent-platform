@@ -3236,11 +3236,13 @@ def _run_edit_eval_suite(
             norm_active = active_eval_suite.lstrip("./")
             if norm_active in (f"envs/{env}/suites/{suite_name}.yaml", f"suites/{suite_name}.yaml"):
                 raise ValueError(
-                    f"cannot keep unproven uploaded task(s) {', '.join(unproven_paths)} in active eval_suite {active_eval_suite!r}"
+                    f"cannot keep unproven uploaded task(s) {', '.join(unproven_paths)} in active eval_suite {active_eval_suite!r} "
+                    f"({adopt_benchmark.PROVE_UPLOADED_GUIDANCE})"
                 )
             if not profile_path.is_file():
                 raise ValueError(
-                    f"suite {suite_name!r} with unproven uploaded task(s) {', '.join(unproven_paths)} requires a non-gating diagnostic profile"
+                    f"suite {suite_name!r} with unproven uploaded task(s) {', '.join(unproven_paths)} requires a non-gating diagnostic profile "
+                    f"({adopt_benchmark.PROVE_UPLOADED_GUIDANCE})"
                 )
             final_prof = yaml.safe_load(profile_path.read_text(encoding="utf-8")) or {}
             adopt_benchmark.assert_unproven_suite_allowed(final_prof, suite_name=suite_name)
@@ -4280,12 +4282,12 @@ def _run_draft_benchmark_task(
                         ):
                             raise ValueError(
                                 f"cannot attach unproven uploaded task to active eval_suite {active_eval_suite!r}: "
-                                "prove the task first (oracle PASS, nop FAIL) or target a non-gating diagnostic suite"
+                                f"{adopt_benchmark.PROVE_UPLOADED_GUIDANCE}, or target a non-gating diagnostic suite"
                             )
                         if payload.get("margin_explicit"):
                             raise ValueError(
                                 f"cannot attach unproven uploaded task to suite {payload['suite_name']!r} with a gating margin: "
-                                "omit margin for a non-gating diagnostic suite, or supply a verified proof_id first"
+                                f"omit margin for a non-gating diagnostic suite, or {adopt_benchmark.PROVE_UPLOADED_GUIDANCE}"
                             )
                     adopt_benchmark._update_suite_files(
                         edited,
@@ -5930,6 +5932,8 @@ def draft_change(
         "solvability_checked",
         "proof_status",
         "retention_marked_example_ids",
+        "retention_purge_date",
+        "retention_notice",
         "task_name",
         "task_path",
         "detached_suites",
@@ -6036,6 +6040,8 @@ def main(argv: list[str] | None = None) -> None:
     except Exception as exc:
         print(json.dumps({"step": "refused", "ok": False, "reason": str(exc)}, sort_keys=True))
         raise
+    if result.get("retention_notice"):
+        print(result["retention_notice"])
     print(json.dumps(result, sort_keys=True))
 
 

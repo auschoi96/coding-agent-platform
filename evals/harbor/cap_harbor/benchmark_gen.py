@@ -1227,6 +1227,96 @@ def _evaluate_uploaded_proof(
     return (len(errors) == 0), errors
 
 
+def resolve_allowed_uploaded_task_dir(
+    raw_task_dir: str | Path,
+    *,
+    code_dir: Path,
+    volume_root: Path,
+) -> Path:
+    """Confine `--task-dir` for prove-only mode to an explicit allowlist of non-symlink task roots (S1).
+
+    Allowed roots (strictly inside, never equal to the root):
+    - `<kit_root>/evals/harbor/tasks/**` (`@kit/evals/harbor/tasks/...`)
+    - `<kit_root>/evals/kit-tests/tasks/**` (`@kit/evals/kit-tests/tasks/...`)
+    - `<volume_root>/_tasks_staging/**` (BYOB upload staging root; never `_staging/` raw sessions or `harbor_runs`)
+
+    Refuses `@kit/../` traversal, any path outside the allowlist, and any symlink anywhere along the path
+    from the allowed root to the target directory.
+    """
+    raw_str = str(raw_task_dir).strip()
+    if not raw_str or "\x00" in raw_str or "\\" in raw_str:
+        raise ValueError(f"invalid --task-dir {raw_task_dir!r}")
+
+    code_path = Path(code_dir)
+    code_resolved = code_path.resolve()
+    kit_root_resolved = code_resolved.parent.parent
+    kit_root_raw = Path(os.path.abspath(str(code_path))).parent.parent
+    vol_path = Path(volume_root)
+    if vol_path.is_symlink():
+        raise ValueError(f"symlink not allowed as volume_root: {vol_path}")
+    vol_resolved = vol_path.resolve()
+    vol_raw = Path(os.path.abspath(str(vol_path)))
+
+    if raw_str == "@kit" or raw_str.startswith("@kit/"):
+        rel_part = raw_str[len("@kit/"):] if raw_str.startswith("@kit/") else ""
+        parts = PurePosixPath(rel_part).parts
+        if not parts or any(seg in ("", ".", "..", "/") for seg in parts):
+            raise ValueError(f"refused --task-dir {raw_str!r}: traversal or empty path under @kit/")
+        candidate_abs = kit_root_resolved.joinpath(*parts)
+    else:
+        raw_path = Path(raw_str)
+        if not raw_path.is_absolute():
+            raise ValueError(f"refused --task-dir {raw_str!r}: must be @kit/... or an absolute path")
+        if ".." in raw_path.parts:
+            raise ValueError(f"refused --task-dir {raw_str!r}: '..' path segments are not allowed")
+        candidate_abs = Path(os.path.abspath(raw_str))
+
+    allowed_root_pairs = (
+        (kit_root_raw / "evals" / "harbor" / "tasks", (kit_root_resolved / "evals" / "harbor" / "tasks").resolve()),
+        (kit_root_raw / "evals" / "kit-tests" / "tasks", (kit_root_resolved / "evals" / "kit-tests" / "tasks").resolve()),
+        (vol_raw / "_tasks_staging", (vol_resolved / "_tasks_staging").resolve()),
+    )
+    if (vol_resolved / "_tasks_staging").is_symlink():
+        raise ValueError(f"symlink not allowed at staging root: {vol_resolved / '_tasks_staging'}")
+
+    # Match BEFORE resolving so symlinks outside or inside allowed roots can never smuggle a target across roots.
+    matched_root: Path | None = None
+    for raw_root, resolved_root in allowed_root_pairs:
+        prefixes = (resolved_root,) if raw_root == resolved_root else (resolved_root, raw_root)
+        for prefix in prefixes:
+            if prefix.is_symlink():
+                raise ValueError(f"symlink not allowed at allowed root: {prefix}")
+            try:
+                rel_unres = candidate_abs.relative_to(prefix)
+            except ValueError:
+                continue
+            if rel_unres == Path(".") or not rel_unres.parts:
+                continue
+            cur = prefix
+            for seg in rel_unres.parts:
+                cur = cur / seg
+                if cur.is_symlink():
+                    raise ValueError(f"symlink not allowed in --task-dir path component: {cur}")
+            matched_root = resolved_root
+            break
+        if matched_root is not None:
+            break
+
+    if matched_root is None:
+        raise ValueError(
+            f"refused --task-dir {raw_str!r}: must be strictly inside @kit/evals/harbor/tasks/, "
+            f"@kit/evals/kit-tests/tasks/, or {vol_resolved / '_tasks_staging'}/"
+        )
+    resolved = candidate_abs.resolve()
+    if resolved == matched_root or matched_root not in resolved.parents:
+        raise ValueError(
+            f"refused --task-dir {raw_str!r}: resolved path escaped allowed root {matched_root}"
+        )
+    if not resolved.is_dir():
+        raise ValueError(f"task directory not found: {resolved}")
+    return resolved
+
+
 def prove_uploaded_task(
     *,
     volume_root: Path,
@@ -1252,7 +1342,7 @@ def prove_uploaded_task(
 
     _validate_id(proof_id, "proof_id")
     _validate_id(task_slug, "task_slug")
-    src_dir = Path(task_dir)
+    src_dir = resolve_allowed_uploaded_task_dir(task_dir, code_dir=code_dir, volume_root=volume_root)
     files_manifest = _hash_task_tree(src_dir)
     proof_dir, runs_dir = uploaded_proof_paths(volume_root, proof_id)
     if proof_dir.exists():
@@ -1408,11 +1498,9 @@ def main(argv: list[str] | None = None) -> None:
         raw_task_dir = a.task_dir.strip()
         if not raw_task_dir:
             p.error("--task-dir is required when --mode prove_uploaded")
-        if raw_task_dir.startswith("@kit/"):
-            kit_root = Path(a.code_dir).resolve().parent.parent
-            resolved_task_dir = kit_root / raw_task_dir[len("@kit/"):]
-        else:
-            resolved_task_dir = Path(raw_task_dir)
+        resolved_task_dir = resolve_allowed_uploaded_task_dir(
+            raw_task_dir, code_dir=Path(a.code_dir), volume_root=Path(a.volume)
+        )
         report = prove_uploaded_task(
             volume_root=Path(a.volume), code_dir=Path(a.code_dir), task_dir=resolved_task_dir,
             proof_id=a.proof_id.strip(), task_slug=a.task_slug, model=a.model,
