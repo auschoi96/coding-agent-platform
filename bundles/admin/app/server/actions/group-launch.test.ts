@@ -1,11 +1,13 @@
 import type { Application, Request, Response } from 'express';
 import { describe, expect, it, vi } from 'vitest';
+import { buildE6BannerState, computeMinAttemptsForSafe } from '../../client/src/lib/e6-banner';
 import { buildMeasureProposeRequest } from '../../client/src/lib/measure-candidate';
 import type { ConfirmActionResponse, PrepareActionResponse } from '../../shared/action-types';
 import { combineGroupVerdicts, type MeasurementGroupChildRow } from '../../shared/measurement-group';
 import type { ApiCall, SqlRunner } from '../install-record';
 import {
   ActionRefused,
+  SAFE_CLAIM_MISSING_RATIONALE_NEXT_ACTION,
   buildGroupChildJobParameters,
   createActionBroker,
   resolveOwnWorkSuiteTaskCountObo,
@@ -944,5 +946,296 @@ describe('E8-launch: Measure it first measurement-group broker', () => {
       })
     ).rejects.toThrow(ActionRefused);
     expect(endToEndSqlCalls.some((s) => s.includes('read_files'))).toBe(false);
+  });
+});
+
+describe('B1 server-side Safe claim margin_rationale guard (prepare AND confirm)', () => {
+  const INVALID_RATIONALE_CASES: ReadonlyArray<{ label: string; profileYaml: string | null }> = [
+    { label: 'blank double-quoted string', profileYaml: 'suite_role: value\nmargin: 0.10\nmargin_rationale: ""\n' },
+    { label: 'blank single-quoted string', profileYaml: "suite_role: value\nmargin: 0.10\nmargin_rationale: ''\n" },
+    { label: 'whitespace-only spaces', profileYaml: 'suite_role: value\nmargin: 0.10\nmargin_rationale: "   "\n' },
+    {
+      label: 'whitespace-only tabs and spaces',
+      profileYaml: 'suite_role: value\nmargin: 0.10\nmargin_rationale: " \\t  "\n',
+    },
+    { label: 'missing key', profileYaml: 'suite_role: value\nmargin: 0.10\n' },
+    { label: 'explicit null', profileYaml: 'suite_role: value\nmargin: 0.10\nmargin_rationale: null\n' },
+    { label: 'empty scalar', profileYaml: 'suite_role: value\nmargin: 0.10\nmargin_rationale:\n' },
+  ];
+
+  it.each(INVALID_RATIONALE_CASES)(
+    'refuses Safe group launch at prepare with plain-English reason when rationale is $label',
+    async ({ profileYaml }) => {
+      const profiles: Record<string, string> = {
+        // Even if the guard suite has a rationale, the value suite missing one must still be refused.
+        'suites/smoke.profile.yaml': 'suite_role: guard\nmargin: 0.10\nmargin_rationale: "guard note"\n',
+      };
+      if (profileYaml !== null) {
+        profiles['suites/calibrated.profile.yaml'] = profileYaml;
+      }
+      const h = makeGroupHarness({ maxLaunchUsd: '50', dailyUsdCap: '200', profiles });
+
+      let caught: ActionRefused | null = null;
+      try {
+        await h.broker.prepareLaunchEval(h.oboRunSql, {
+          action_name: 'launch_eval_run',
+          params: {
+            job_key: 'cap_harbor_regression',
+            suite: 'suites/calibrated.yaml',
+            suites: [
+              { suite: 'suites/calibrated.yaml', role: 'value' },
+              { suite: 'suites/smoke.yaml', role: 'guard' },
+            ],
+            pre_registered_claim: 'safe',
+            arms: [],
+            attempts: 1,
+            n_concurrent: 2,
+          },
+        });
+      } catch (e) {
+        caught = e as ActionRefused;
+      }
+
+      expect(caught).toBeInstanceOf(ActionRefused);
+      expect(caught?.status).toBe(400);
+      expect(caught?.message).toContain('Safe claim refused');
+      expect(caught?.message).toContain('suites/calibrated.yaml');
+      expect(caught?.message).toContain('margin_rationale');
+      expect(caught?.nextAction).toBe(SAFE_CLAIM_MISSING_RATIONALE_NEXT_ACTION);
+      expect(h.runNowCalls).toHaveLength(0);
+      expect(h.auditInserts).toHaveLength(0);
+
+      // Better claim remains allowed without margin_rationale.
+      const betterPrep = await h.broker.prepareLaunchEval(h.oboRunSql, {
+        action_name: 'launch_eval_run',
+        params: {
+          job_key: 'cap_harbor_regression',
+          suite: 'suites/calibrated.yaml',
+          suites: [
+            { suite: 'suites/calibrated.yaml', role: 'value' },
+            { suite: 'suites/smoke.yaml', role: 'guard' },
+          ],
+          pre_registered_claim: 'better',
+          arms: [],
+          attempts: 1,
+          n_concurrent: 2,
+        },
+      });
+      expect(betterPrep.card.pre_registered_claim).toBe('better');
+    }
+  );
+
+  it.each(INVALID_RATIONALE_CASES)(
+    'refuses Safe group launch at confirm (TOCTOU profile edit) when rationale becomes $label',
+    async ({ profileYaml }) => {
+      const profiles: Record<string, string> = {
+        'suites/calibrated.profile.yaml': 'suite_role: value\nmargin: 0.10\nmargin_rationale: "10pt tolerance"\n',
+        'suites/smoke.profile.yaml': 'suite_role: guard\nmargin: 0.10\n',
+      };
+      const h = makeGroupHarness({ maxLaunchUsd: '50', dailyUsdCap: '200', profiles });
+
+      // Prepare succeeds while rationale is valid.
+      const prepared = await h.broker.prepareLaunchEval(h.oboRunSql, {
+        action_name: 'launch_eval_run',
+        params: {
+          job_key: 'cap_harbor_regression',
+          suite: 'suites/calibrated.yaml',
+          suites: [
+            { suite: 'suites/calibrated.yaml', role: 'value' },
+            { suite: 'suites/smoke.yaml', role: 'guard' },
+          ],
+          pre_registered_claim: 'safe',
+          arms: [],
+          attempts: 1,
+          n_concurrent: 2,
+        },
+      });
+
+      // Mutate the live profile before confirm (blank / whitespace / missing rationale).
+      if (profileYaml === null) {
+        delete profiles['suites/calibrated.profile.yaml'];
+      } else {
+        profiles['suites/calibrated.profile.yaml'] = profileYaml;
+      }
+
+      let caught: ActionRefused | null = null;
+      try {
+        await h.broker.confirmLaunchEval(h.oboRunSql, { confirm_token: prepared.confirm_token });
+      } catch (e) {
+        caught = e as ActionRefused;
+      }
+
+      expect(caught).toBeInstanceOf(ActionRefused);
+      expect(caught?.status).toBe(400);
+      expect(caught?.message).toContain('Safe claim refused');
+      expect(caught?.message).toContain('suites/calibrated.yaml');
+      expect(caught?.message).toContain('margin_rationale');
+      expect(caught?.nextAction).toBe(SAFE_CLAIM_MISSING_RATIONALE_NEXT_ACTION);
+      // Zero audit rows and zero job launches on confirm refusal.
+      expect(h.auditInserts).toHaveLength(0);
+      expect(h.runNowCalls).toHaveLength(0);
+    }
+  );
+
+  it('refuses Safe single-suite launches at both prepare and confirm when profile or rationale is missing, blank, or whitespace-only, and passes with a valid rationale', async () => {
+    const singleInvalidCases = [
+      { label: 'missing profile file', yaml: null },
+      { label: 'missing margin_rationale', yaml: 'margin: 0.10\n' },
+      { label: 'blank margin_rationale', yaml: 'margin: 0.10\nmargin_rationale: ""\n' },
+      { label: 'whitespace-only margin_rationale', yaml: 'margin: 0.10\nmargin_rationale: "   "\n' },
+    ];
+
+    for (const c of singleInvalidCases) {
+      const profiles: Record<string, string> = {};
+      if (c.yaml !== null) profiles['suites/calibrated.profile.yaml'] = c.yaml;
+      const h = makeGroupHarness({ maxLaunchUsd: '50', dailyUsdCap: '200', profiles });
+
+      // 1. Refused at prepare.
+      let prepErr: ActionRefused | null = null;
+      try {
+        await h.broker.prepareLaunchEval(h.oboRunSql, {
+          action_name: 'launch_eval_run',
+          params: {
+            job_key: 'cap_harbor_regression',
+            suite: 'suites/calibrated.yaml',
+            pre_registered_claim: 'safe',
+            arms: [],
+            attempts: 1,
+            n_concurrent: 2,
+          },
+        });
+      } catch (e) {
+        prepErr = e as ActionRefused;
+      }
+      expect(prepErr).toBeInstanceOf(ActionRefused);
+      expect(prepErr?.status).toBe(400);
+      expect(prepErr?.message).toContain('Safe claim refused');
+      expect(prepErr?.message).toContain('margin_rationale');
+      expect(prepErr?.nextAction).toBe(SAFE_CLAIM_MISSING_RATIONALE_NEXT_ACTION);
+
+      // 2. Refused at confirm even if a signed token reaches confirm directly.
+      const directToken = h.confirmStore.sign({
+        clicked_by: 'approver@example.com',
+        action_name: 'launch_eval_run',
+        job_key: 'cap_harbor_regression',
+        target_resource: 'cap_harbor_regression:101',
+        job_id: '101',
+        params_sha256: 'c'.repeat(64),
+        params_summary: 'job=cap_harbor_regression suite=suites/calibrated.yaml claim=safe',
+        estimated_cost_usd: 1.5,
+        validated_params: {
+          job_key: 'cap_harbor_regression',
+          suite: 'suites/calibrated.yaml',
+          pre_registered_claim: 'safe',
+          arms: [],
+          attempts: 1,
+          n_concurrent: 2,
+        },
+      });
+      let confErr: ActionRefused | null = null;
+      try {
+        await h.broker.confirmLaunchEval(h.oboRunSql, { confirm_token: directToken.confirmToken });
+      } catch (e) {
+        confErr = e as ActionRefused;
+      }
+      expect(confErr).toBeInstanceOf(ActionRefused);
+      expect(confErr?.status).toBe(400);
+      expect(confErr?.message).toContain('Safe claim refused');
+      expect(confErr?.message).toContain('margin_rationale');
+      expect(confErr?.nextAction).toBe(SAFE_CLAIM_MISSING_RATIONALE_NEXT_ACTION);
+      expect(h.auditInserts).toHaveLength(0);
+      expect(h.runNowCalls).toHaveLength(0);
+    }
+
+    // Valid rationale passes both prepare and confirm for single-suite Safe launch.
+    const hValid = makeGroupHarness({
+      maxLaunchUsd: '50',
+      dailyUsdCap: '200',
+      profiles: {
+        'suites/calibrated.profile.yaml': 'margin: 0.10\nmargin_rationale: "Acceptable 10pt cost/latency trade-off"\n',
+      },
+    });
+    const prepValid = await hValid.broker.prepareLaunchEval(hValid.oboRunSql, {
+      action_name: 'launch_eval_run',
+      params: {
+        job_key: 'cap_harbor_regression',
+        suite: 'suites/calibrated.yaml',
+        pre_registered_claim: 'safe',
+        arms: [],
+        attempts: 1,
+        n_concurrent: 2,
+      },
+    });
+    expect(prepValid.card.pre_registered_claim).toBe('safe');
+    const confValid = await hValid.broker.confirmLaunchEval(hValid.oboRunSql, {
+      confirm_token: prepValid.confirm_token,
+    });
+    expect(confValid.run_id).toBe('900');
+    expect(hValid.runNowCalls).toHaveLength(1);
+  });
+
+  it('keeps the n * k = N_min boundary unchanged (valid rationale passes at n * k === N_min and N_min - 1 warns only)', async () => {
+    // 1. Exact banner boundary unchanged: margin=0.10 -> N_min=36 (9*4=36 no warn; 7*5=35 warns).
+    expect(computeMinAttemptsForSafe(0.1)).toBe(36);
+    expect(computeMinAttemptsForSafe(0.05)).toBe(72);
+
+    const profileObj = {
+      suite_role: 'value' as const,
+      raw_suite_role: 'value',
+      margin: 0.1,
+      margin_rationale: '10pt acceptable drop for lower-cost model',
+      power: 0.84,
+      target_gain: 0.1,
+      pre_registration_digest: null,
+      anchors: [],
+      sample_manifest: { seed: 'seed-1', draw_count: 1, selection_rule: 'rank-order' },
+      guard_catch_15pt: null,
+      false_approve_rate: null,
+      false_block_rate: null,
+      guard_false_alarm_rate: null,
+    };
+    const atBoundary = buildE6BannerState({ profile: profileObj, taskCount: 9, attempts: 4, claim: 'safe' });
+    expect(atBoundary.nMinForSafe).toBe(36);
+    expect(atBoundary.totalAttempts).toBe(36);
+    expect(atBoundary.disableSafeClaim).toBe(false);
+    expect(atBoundary.warnings.map((w) => w.id)).not.toContain('attempts_below_n_min');
+
+    const belowBoundary = buildE6BannerState({ profile: profileObj, taskCount: 7, attempts: 5, claim: 'safe' });
+    expect(belowBoundary.totalAttempts).toBe(35);
+    expect(belowBoundary.disableSafeClaim).toBe(false);
+    expect(belowBoundary.warnings.map((w) => w.id)).toContain('attempts_below_n_min');
+
+    // 2. Broker accepts Safe prepare + confirm at n * k === N_min (9 tasks * 4 attempts = 36 at margin=0.10)
+    //    when margin_rationale is non-empty.
+    const nineTasksYaml = ['tasks:', ...Array.from({ length: 9 }, (_, i) => `  - path: tasks/custom/t${i + 1}`)].join(
+      '\n'
+    );
+    const h = makeGroupHarness({
+      maxLaunchUsd: '50',
+      dailyUsdCap: '200',
+      profiles: {
+        'envs/prod/suites/val9.profile.yaml':
+          'suite_role: value\nmargin: 0.10\nmargin_rationale: "10pt acceptable drop"\n',
+      },
+      suiteYamls: {
+        'envs/prod/suites/val9.yaml': nineTasksYaml,
+      },
+    });
+    const prep = await h.broker.prepareLaunchEval(h.oboRunSql, {
+      action_name: 'launch_eval_run',
+      params: {
+        job_key: 'cap_harbor_regression',
+        suite: 'envs/prod/suites/val9.yaml',
+        suites: [{ suite: 'envs/prod/suites/val9.yaml', role: 'value' }],
+        pre_registered_claim: 'safe',
+        arms: [],
+        attempts: 4,
+        n_concurrent: 2,
+      },
+    });
+    expect(prep.card.pre_registered_claim).toBe('safe');
+    const conf = await h.broker.confirmLaunchEval(h.oboRunSql, { confirm_token: prep.confirm_token });
+    expect(conf.child_runs).toHaveLength(1);
+    expect(h.runNowCalls).toHaveLength(1);
   });
 });

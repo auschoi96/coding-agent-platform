@@ -1738,8 +1738,43 @@ async function readSuiteProfileForBrokerObo(opts: {
   }
 }
 
+export const SAFE_CLAIM_MISSING_RATIONALE_NEXT_ACTION =
+  'Add a non-empty margin_rationale to the suite .profile.yaml via a change set, or choose the "better" claim.';
+
+function assertSafeClaimMarginRationale(suite: string, profile: BenchmarkSuiteProfileSummary | null): void {
+  const rationale = profile?.margin_rationale?.trim() ?? '';
+  if (!rationale) {
+    throw new ActionRefused(
+      `Safe claim refused for ${suite}: the suite profile has no non-empty margin_rationale. Add a plain-English reason for the acceptable drop margin in the suite profile before claiming Safe.`,
+      400,
+      SAFE_CLAIM_MISSING_RATIONALE_NEXT_ACTION
+    );
+  }
+}
+
+async function verifySingleSuiteSafeRationaleObo(opts: {
+  suite: string;
+  env: KitEnv;
+  oboRunSql: SqlRunner;
+  spApiCall: ApiCall;
+  repoRoot: string | null;
+  readSuiteBytes?: (repoRelPath: string) => Promise<Uint8Array | string | null> | Uint8Array | string | null;
+}): Promise<void> {
+  const profile = await readSuiteProfileForBrokerObo({
+    suite: opts.suite,
+    env: opts.env,
+    oboRunSql: opts.oboRunSql,
+    spApiCall: opts.spApiCall,
+    repoRoot: opts.repoRoot,
+    readSuiteBytes: opts.readSuiteBytes,
+    inputsRootCache: { loaded: false, value: null },
+  });
+  assertSafeClaimMarginRationale(opts.suite, profile);
+}
+
 async function verifyGroupSuiteProfilesObo(opts: {
   suites: ReadonlyArray<SuiteLaunchSpec>;
+  claim?: EvalPreRegisteredClaim;
   env: KitEnv;
   oboRunSql: SqlRunner;
   spApiCall: ApiCall;
@@ -1748,6 +1783,8 @@ async function verifyGroupSuiteProfilesObo(opts: {
 }): Promise<SignedChildProfileMeta[]> {
   const inputsRootCache = { loaded: false, value: null as string | null };
   const metadata: SignedChildProfileMeta[] = [];
+  const safeTargetSuite =
+    opts.claim === 'safe' ? (opts.suites.find((s) => s.role === 'value') ?? opts.suites[0])?.suite : undefined;
 
   for (const spec of opts.suites) {
     const profile = await readSuiteProfileForBrokerObo({
@@ -1782,6 +1819,10 @@ async function verifyGroupSuiteProfilesObo(opts: {
         400,
         'Choose a suite whose .profile.yaml declares suite_role: value (or adopt a value suite first).'
       );
+    }
+
+    if (safeTargetSuite && spec.suite === safeTargetSuite) {
+      assertSafeClaimMarginRationale(spec.suite, profile);
     }
 
     const plannedPower = profile?.power ?? undefined;
@@ -2153,6 +2194,7 @@ export function createActionBroker(deps: ActionBrokerDeps) {
     if (groupSuites) {
       childMetadata = await verifyGroupSuiteProfilesObo({
         suites: groupSuites,
+        claim: params.pre_registered_claim,
         env,
         oboRunSql,
         spApiCall,
@@ -2175,6 +2217,16 @@ export function createActionBroker(deps: ActionBrokerDeps) {
       unshippedSuite = groupCost.unshippedSuite;
       childBreakdowns = groupCost.childBreakdowns;
     } else {
+      if (params.pre_registered_claim === 'safe') {
+        await verifySingleSuiteSafeRationaleObo({
+          suite: params.suite,
+          env,
+          oboRunSql,
+          spApiCall,
+          repoRoot: effectiveRepoRoot,
+          readSuiteBytes: deps.readSuiteBytes,
+        });
+      }
       const singleCost = await estimateEvalCostServerSide({
         env,
         oboRunSql,
@@ -2300,6 +2352,30 @@ export function createActionBroker(deps: ActionBrokerDeps) {
         payload.validated_params.suites && payload.validated_params.suites.length > 0
           ? payload.validated_params.suites
           : null;
+      // B1 server-side guard at confirm (re-reads live profile to block TOCTOU and direct-token bypasses
+      // before any spend check, 'started' audit insert, or jobs/run-now call).
+      if (payload.validated_params.pre_registered_claim === 'safe') {
+        if (groupSuites) {
+          await verifyGroupSuiteProfilesObo({
+            suites: groupSuites,
+            claim: 'safe',
+            env,
+            oboRunSql,
+            spApiCall,
+            repoRoot: effectiveRepoRoot,
+            readSuiteBytes: deps.readSuiteBytes,
+          });
+        } else {
+          await verifySingleSuiteSafeRationaleObo({
+            suite: payload.validated_params.suite,
+            env,
+            oboRunSql,
+            spApiCall,
+            repoRoot: effectiveRepoRoot,
+            readSuiteBytes: deps.readSuiteBytes,
+          });
+        }
+      }
       const table = tableName(env.catalog);
       const dailySpentUsd = await queryDailySpendUsdObo(oboRunSql, table, guardrails.maxLaunchUsd);
       checkSpendCeilings(
