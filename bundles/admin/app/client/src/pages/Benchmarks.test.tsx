@@ -49,6 +49,12 @@ vi.mock('@databricks/appkit-ui/react', () => {
     CardFooter: passthrough('div'),
     CardHeader: passthrough('div'),
     CardTitle: passthrough('div'),
+    Dialog: ({ open, children }: { open?: boolean; children?: ReactNode }) =>
+      open ? <div role="dialog">{children}</div> : null,
+    DialogContent: passthrough('div'),
+    DialogDescription: passthrough('div'),
+    DialogHeader: passthrough('div'),
+    DialogTitle: passthrough('div'),
     Empty: passthrough('div'),
     EmptyDescription: passthrough('div'),
     EmptyHeader: passthrough('div'),
@@ -60,12 +66,24 @@ vi.mock('@databricks/appkit-ui/react', () => {
     TableHead: passthrough('th'),
     TableHeader: passthrough('thead'),
     TableRow: passthrough('tr'),
-    Tabs: passthrough('div'),
-    TabsContent: passthrough('div'),
+    Tabs: ({ value, children }: { value?: string; children?: ReactNode }) => (
+      <div data-active-tab={value}>{children}</div>
+    ),
+    TabsContent: ({ value, children }: { value?: string; children?: ReactNode }) => (
+      <div data-tab-content={value}>{children}</div>
+    ),
     TabsList: passthrough('div'),
-    TabsTrigger: passthrough('button'),
+    TabsTrigger: ({ value, children }: { value?: string; children?: ReactNode }) => (
+      <button type="button" data-tab-trigger={value}>
+        {children}
+      </button>
+    ),
   };
 });
+
+vi.mock('@/components/ValueSuiteBuilderPanel', () => ({
+  ValueSuiteBuilderPanel: () => <div data-testid="mock-value-suite-builder">Value suite runbook body</div>,
+}));
 
 vi.mock('@/lib/kit', () => ({
   useKit: () => ({ workspaceUrl: 'https://example.databricks.com', catalog: 'test_cat', target: 'dev' }),
@@ -350,5 +368,35 @@ describe('BenchmarksPage (III-6 cluster deep-link)', () => {
       </MemoryRouter>
     );
     expect(htmlNopFail).not.toContain('this metric passes even with no change');
+  });
+
+  it('S1: renders Suites & tasks, Create from sessions, and Recent runs tabs, defaults clean visits to suites, auto-selects create on deep links, and hides CLI runbook until opened', () => {
+    const htmlDefault = renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/benchmarks']}>
+        <BenchmarksPage />
+      </MemoryRouter>
+    );
+    expect(htmlDefault).toContain('data-active-tab="suites"');
+    expect(htmlDefault).toContain('data-tab-trigger="suites">Suites &amp; tasks');
+    expect(htmlDefault).toContain('data-tab-trigger="create">Create from sessions');
+    expect(htmlDefault).toContain('data-tab-trigger="runs">Recent runs');
+    expect(htmlDefault).toContain('Value-suite CLI runbook');
+    // Value-suite CLI runbook drawer is closed by default
+    expect(htmlDefault).not.toContain('data-testid="mock-value-suite-builder"');
+
+    // Deep-link ?tab=runs selects runs; ?part=skill:triage selects create
+    const htmlRuns = renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/benchmarks?tab=runs']}>
+        <BenchmarksPage />
+      </MemoryRouter>
+    );
+    expect(htmlRuns).toContain('data-active-tab="runs"');
+
+    const htmlPart = renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/benchmarks?part=skill:triage']}>
+        <BenchmarksPage />
+      </MemoryRouter>
+    );
+    expect(htmlPart).toContain('data-active-tab="create"');
   });
 });

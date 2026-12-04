@@ -22,7 +22,17 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@databricks/appkit-ui/react';
-import { Award, ClipboardCheck, FileCheck2, HelpCircle, Rocket, ShieldCheck, X } from 'lucide-react';
+import {
+  Award,
+  ChevronDown,
+  ClipboardCheck,
+  Compass,
+  FileCheck2,
+  HelpCircle,
+  Rocket,
+  ShieldCheck,
+  X,
+} from 'lucide-react';
 import { DraftRunWatch } from '@/components/DraftRunWatch';
 import { MeasurementGroupCard } from '@/components/MeasurementGroupCard';
 import { ValueSuiteBuilderPanel } from '@/components/ValueSuiteBuilderPanel';
@@ -547,7 +557,26 @@ export function EvalsPage() {
 
       <Integrity />
 
-      <ValueSuiteBuilderPanel />
+      <details
+        id="build-value-suite"
+        data-testid="evals-value-suite-drawer"
+        open={typeof window !== 'undefined' && window.location?.hash === '#build-value-suite' ? true : undefined}
+        className="rounded-xl border border-border bg-card shadow-xs"
+      >
+        <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-4 py-3 text-xs font-medium text-foreground hover:bg-muted/30 [&::-webkit-details-marker]:hidden">
+          <span className="inline-flex items-center gap-2 min-w-0">
+            <Compass className="size-4 shrink-0 text-primary" aria-hidden="true" />
+            <span>Build a value suite (6-step CLI runbook)</span>
+            <span className="hidden sm:inline font-normal text-muted-foreground">
+              — plan N, draw a seeded random sample of sessions, review, export, and adopt
+            </span>
+          </span>
+          <ChevronDown className="size-4 shrink-0 text-muted-foreground" />
+        </summary>
+        <div className="border-t border-border/60 p-3">
+          <ValueSuiteBuilderPanel />
+        </div>
+      </details>
 
       {measurementGroups.length > 0 && (
         <div className="space-y-3" data-testid="evals-measurement-groups">

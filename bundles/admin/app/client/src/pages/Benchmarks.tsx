@@ -6,6 +6,11 @@ import {
   AlertTitle,
   Badge,
   Button,
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
   Table,
   TableBody,
   TableCell,
@@ -20,6 +25,7 @@ import {
 import {
   CheckCircle2,
   ClipboardCopy,
+  Compass,
   Database,
   DollarSign,
   FileUp,
@@ -33,6 +39,7 @@ import {
 import { BenchmarkTaskUploadPanel } from '@/components/BenchmarkTaskUploadPanel';
 import { DraftRunWatch } from '@/components/DraftRunWatch';
 import { CAP_OPEN_ASSISTANT_EVENT } from '@/components/GettingStartedCard';
+import { ValueSuiteBuilderPanel } from '@/components/ValueSuiteBuilderPanel';
 import {
   ExternalLink,
   Failed,
@@ -105,6 +112,11 @@ function formatMetricPct(score: number | null): string {
 }
 
 type SourceMode = 'upload' | 'workspace' | 'existing';
+type BenchmarksTab = 'suites' | 'create' | 'runs';
+
+function isBenchmarksTab(v: string | null): v is BenchmarksTab {
+  return v === 'suites' || v === 'create' || v === 'runs';
+}
 
 function getSafeSessionStorage(): Storage | null {
   if (typeof window === 'undefined') return null;
@@ -244,6 +256,30 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
   );
   const hasClusterFilter = Boolean(clusterFilter.rule || clusterFilter.harness);
   const [step, setStep] = useState<WizardStep>(initialState?.step ?? initialPlan.step);
+  const [activeTab, setActiveTab] = useState<BenchmarksTab>(() => {
+    const paramTab = searchParams.get('tab');
+    if (isBenchmarksTab(paramTab)) return paramTab;
+    const rawSearch = typeof window !== 'undefined' && window.location ? window.location.search : '';
+    const hasWizardDeepLink =
+      initialState !== undefined ||
+      hasClusterFilter ||
+      Boolean(partDeepLink) ||
+      initialPlan.resumed ||
+      /[?&](step|exampleId|rule|harness|part)=/.test(rawSearch);
+    return hasWizardDeepLink ? 'create' : 'suites';
+  });
+  const [runbookOpen, setRunbookOpen] = useState(false);
+  const handleTabChange = useCallback(
+    (next: string) => {
+      if (!isBenchmarksTab(next)) return;
+      setActiveTab(next);
+      const qs = new URLSearchParams(searchParams);
+      if (next === 'suites') qs.delete('tab');
+      else qs.set('tab', next);
+      setSearchParams(qs, { replace: true });
+    },
+    [searchParams, setSearchParams]
+  );
   const [resumeBanner, setResumeBanner] = useState<string | null>(initialPlan.banner);
   const [refreshTick, setRefreshTick] = useState(0);
   const reload = useCallback(() => setRefreshTick((n) => n + 1), []);
@@ -708,6 +744,7 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
     });
     setGenRun(runId);
     setStep(4);
+    setActiveTab('create');
   };
 
   const activeGenId = genSummary?.genId || genMeta?.genId || '<gen_id>';
@@ -900,1157 +937,1218 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
           }
           description={PAGE_PLAIN_COPY.benchmarks.subtitle}
           actions={
-            step > 1 || resumeBanner ? (
-              <Button size="sm" variant="ghost" onClick={resetWizard} title="Clear resumed state and start over">
-                <RotateCcw className="size-3.5 mr-1" />
-                Start over
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                data-testid="open-value-suite-runbook-drawer"
+                onClick={() => setRunbookOpen(true)}
+              >
+                <Compass className="size-3.5 mr-1.5" />
+                Value-suite CLI runbook
               </Button>
-            ) : undefined
+              {(step > 1 || resumeBanner) && (
+                <Button size="sm" variant="ghost" onClick={resetWizard} title="Clear resumed state and start over">
+                  <RotateCcw className="size-3.5 mr-1" />
+                  Start over
+                </Button>
+              )}
+            </div>
           }
         />
       </div>
 
-      <Stepper
-        steps={stepperSteps}
-        onStepClick={(id) => {
-          const idx = stepperSteps.findIndex((s) => s.id === id);
-          if (idx >= 0) setStep((idx + 1) as WizardStep);
-        }}
-      />
+      <Dialog open={runbookOpen} onOpenChange={setRunbookOpen}>
+        <DialogContent className="sm:max-w-3xl max-h-[85vh] overflow-y-auto overflow-x-hidden">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <Compass className="size-4 text-primary" />
+              Value-suite CLI runbook
+            </DialogTitle>
+            <DialogDescription>
+              Six-step workflow to plan, draw, label, and adopt a seeded random-sample value suite from developer
+              sessions.
+            </DialogDescription>
+          </DialogHeader>
+          <ValueSuiteBuilderPanel />
+        </DialogContent>
+      </Dialog>
 
-      {resumeBanner && (
-        <Alert>
-          <AlertTitle className="flex items-center justify-between gap-2">
-            <span>Session restored</span>
-            <Button size="sm" variant="outline" onClick={resetWizard}>
-              <RotateCcw className="size-3.5 mr-1.5" />
-              Start over
-            </Button>
-          </AlertTitle>
-          <AlertDescription className="text-xs break-words">{resumeBanner}</AlertDescription>
-        </Alert>
-      )}
+      <Tabs value={activeTab} onValueChange={handleTabChange} className="space-y-4">
+        <TabsList data-testid="benchmarks-main-tabs">
+          <TabsTrigger value="suites">Suites &amp; tasks</TabsTrigger>
+          <TabsTrigger value="create">Create from sessions</TabsTrigger>
+          <TabsTrigger value="runs">
+            Recent runs
+            {(examplesRes.data?.runs.length ?? 0) > 0 ? ` (${examplesRes.data?.runs.length})` : ''}
+          </TabsTrigger>
+        </TabsList>
 
-      {examplesRes.data?.problem && (
-        <Alert>
-          <AlertTitle>Partial data warning</AlertTitle>
-          <AlertDescription className="text-xs break-words">{examplesRes.data.problem}</AlertDescription>
-        </Alert>
-      )}
+        <TabsContent value="suites" className="mt-0 space-y-4">
+          <BenchmarkTaskUploadPanel />
+        </TabsContent>
 
-      {/* ---- Step 1: Source ---- */}
-      {step === 1 && (
-        <Panel
-          title="1. Choose a session source"
-          description="Upload a local session export, pick a traced workspace session, or reuse an already-redacted example."
-          source={`${kit.catalog}.cap_evals.benchmark_examples and workspace trace tables, read as you (OBO)`}
-          icon={<FileUp />}
-          iconTone="primary"
-        >
-          {examples.length > 0 && (
-            <div className="mb-4 rounded-md border border-border/70 bg-muted/30 p-3 space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-medium text-foreground">Resume existing example</span>
-                <span className="text-[11px] text-muted-foreground">Jump straight to Step 3</span>
-              </div>
-              <div className="flex flex-wrap gap-1.5">
-                {examples.slice(0, 6).map((ex) => (
-                  <Button
-                    key={ex.exampleId}
-                    size="sm"
-                    variant="outline"
-                    className="h-7 text-xs font-mono"
-                    onClick={() => selectExistingExample(ex)}
-                  >
-                    {ex.exampleId}
-                    <span className="ml-1.5 font-sans text-[10px] text-muted-foreground">({ex.label})</span>
-                  </Button>
-                ))}
-              </div>
-            </div>
+        <TabsContent value="create" className="mt-0 space-y-5">
+          <Stepper
+            steps={stepperSteps}
+            onStepClick={(id) => {
+              const idx = stepperSteps.findIndex((s) => s.id === id);
+              if (idx >= 0) setStep((idx + 1) as WizardStep);
+            }}
+          />
+
+          {resumeBanner && (
+            <Alert>
+              <AlertTitle className="flex items-center justify-between gap-2">
+                <span>Session restored</span>
+                <Button size="sm" variant="outline" onClick={resetWizard}>
+                  <RotateCcw className="size-3.5 mr-1.5" />
+                  Start over
+                </Button>
+              </AlertTitle>
+              <AlertDescription className="text-xs break-words">{resumeBanner}</AlertDescription>
+            </Alert>
           )}
-          <Tabs value={sourceMode} onValueChange={(v) => setSourceMode(v as SourceMode)} className="space-y-4">
-            <TabsList>
-              <TabsTrigger value="upload">Upload local file</TabsTrigger>
-              <TabsTrigger value="workspace">Pick from workspace</TabsTrigger>
-              <TabsTrigger value="existing">Use existing example ({examples.length})</TabsTrigger>
-            </TabsList>
 
-            <TabsContent value="upload" className="space-y-4">
-              <Alert>
-                <AlertTitle>Raw staging lifecycle (OBO PUT only)</AlertTitle>
-                <AlertDescription className="text-xs leading-relaxed">
-                  <p>
-                    Uploaded files are written directly under your Databricks identity (<code>WRITE_VOLUME</code> only,
-                    no read access) to <code>_staging/&lt;example_id&gt;/</code>. Raw bytes are unredacted briefly until{' '}
-                    <code>cap-benchmark-intake</code> runs immediately to redact credentials into ATIF-v1.7 and delete{' '}
-                    <code>_staging/</code>. Stale staging folders are swept automatically. Maximum size:{' '}
-                    <strong>10 MiB</strong>.
-                  </p>
-                </AlertDescription>
-              </Alert>
+          {examplesRes.data?.problem && (
+            <Alert>
+              <AlertTitle>Partial data warning</AlertTitle>
+              <AlertDescription className="text-xs break-words">{examplesRes.data.problem}</AlertDescription>
+            </Alert>
+          )}
 
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <label className="space-y-1.5 text-sm">
-                  <span className="font-medium text-foreground">Export format</span>
-                  <select
-                    className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm"
-                    value={uploadKind}
-                    onChange={(e) => setUploadKind(e.target.value as UploadSourceKind)}
-                  >
-                    <option value="claude_code">Claude Code session JSONL</option>
-                    <option value="codex">Codex rollout JSONL</option>
-                    <option value="mlflow">MLflow 3 trace export JSON</option>
-                  </select>
-                </label>
-
-                <label className="space-y-1.5 text-sm">
-                  <span className="font-medium text-foreground">Local file (max 10 MiB)</span>
-                  <input
-                    type="file"
-                    accept=".jsonl,.json,.txt"
-                    className="w-full rounded-md border border-border bg-background px-3 py-1.5 text-sm file:mr-3 file:rounded file:border-0 file:bg-secondary file:px-2.5 file:py-1 file:text-xs file:font-medium"
-                    onChange={(e) => handleFileChange(e.target.files?.[0] ?? null)}
-                  />
-                </label>
-              </div>
-
-              {fileError && <Failed error={fileError} />}
-              {uploadFile && (
-                <div className="rounded-md border border-border bg-muted/35 px-3 py-2 text-xs text-muted-foreground">
-                  Ready to upload <strong className="text-foreground">{uploadFile.name}</strong> (
-                  {(uploadFile.size / 1024).toFixed(1)} KiB) as <code>{uploadKind}</code>.
-                </div>
-              )}
-
-              <div className="flex justify-end">
-                <Button disabled={!uploadFile || !!fileError} onClick={() => setStep(2)}>
-                  Continue to Step 2: Label &amp; Intake
-                </Button>
-              </div>
-            </TabsContent>
-
-            <TabsContent value="workspace" className="space-y-4">
-              {hasClusterFilter && (
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/40 px-3 py-2 text-xs">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-medium text-muted-foreground">Cluster filter:</span>
-                    {clusterFilter.rule && (
-                      <Badge variant="outline" className="font-mono text-[11px]">
-                        rule={clusterFilter.rule}
-                      </Badge>
-                    )}
-                    {clusterFilter.harness && (
-                      <Badge variant="outline" className="font-mono text-[11px]">
-                        harness={clusterFilter.harness}
-                      </Badge>
-                    )}
-                  </div>
-                  <Button size="sm" variant="ghost" onClick={() => setClusterFilter({ rule: null, harness: null })}>
-                    Clear filter
-                  </Button>
-                </div>
-              )}
-              {partDeepLink && (
-                <div
-                  data-testid="benchmarks-part-filter-banner"
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-primary/50 bg-primary/5 px-3 py-2 text-xs"
-                >
-                  <span>
-                    Pre-filtered workspace sessions using{' '}
-                    <code className="font-mono font-semibold">{partDeepLink.raw}</code>
-                  </span>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    className="h-6 px-2 text-[11px]"
-                    onClick={() => {
-                      const next = new URLSearchParams(searchParams);
-                      next.delete('part');
-                      setSearchParams(next, { replace: true });
-                    }}
-                  >
-                    Clear part filter
-                  </Button>
-                </div>
-              )}
-              {sessionsRes.data?.notes.map((note) => (
-                <div
-                  key={note}
-                  className="rounded-md border border-border bg-muted/35 px-3 py-2 text-xs text-muted-foreground"
-                >
-                  {note}
-                </div>
-              ))}
-
-              {sessionsRes.loading ? (
-                <Loading rows={3} />
-              ) : sessionsRes.error ? (
-                <Failed error={sessionsRes.error} />
-              ) : filteredSessions.length > 0 ? (
-                <div className="rounded-md border border-border overflow-x-auto">
-                  <Table>
-                    <TableHeader>
-                      <TableRow>
-                        <TableHead>Session ID</TableHead>
-                        <TableHead>Source</TableHead>
-                        <TableHead>Agent</TableHead>
-                        <TableHead>Model</TableHead>
-                        <TableHead className="text-right">Turns</TableHead>
-                        <TableHead>Last seen</TableHead>
-                        <TableHead />
-                      </TableRow>
-                    </TableHeader>
-                    <TableBody>
-                      {filteredSessions.map((s) => {
-                        const isPicked =
-                          selectedSession?.sessionId === s.sessionId && selectedSession?.sourceKind === s.sourceKind;
-                        return (
-                          <TableRow key={`${s.sourceKind}-${s.sessionId}`}>
-                            <TableCell className="font-mono text-xs whitespace-normal break-all">
-                              {s.sessionId}
-                            </TableCell>
-                            <TableCell>
-                              <Badge variant="secondary" className="text-[11px]">
-                                {s.sourceKind}
-                              </Badge>
-                            </TableCell>
-                            <TableCell className="text-xs">{s.codingAgent ?? '—'}</TableCell>
-                            <TableCell className="font-mono text-xs whitespace-normal break-all">
-                              {s.model ?? '—'}
-                            </TableCell>
-                            <TableCell className="text-right tabular-nums text-xs">{count(s.turns)}</TableCell>
-                            <TableCell className="text-xs text-muted-foreground">
-                              {s.lastTime ? ago(s.lastTime) : '—'}
-                            </TableCell>
-                            <TableCell className="text-right">
-                              <Button
-                                size="sm"
-                                variant={isPicked ? 'default' : 'outline'}
-                                onClick={() => {
-                                  setSelectedSession(s);
-                                  setExampleId(slugify(s.sessionId));
-                                  setStep(2);
-                                }}
-                              >
-                                {isPicked ? 'Selected' : 'Select'}
-                              </Button>
-                            </TableCell>
-                          </TableRow>
-                        );
-                      })}
-                    </TableBody>
-                  </Table>
-                </div>
-              ) : (
-                <Nothing title={PAGE_PLAIN_COPY.benchmarks.sessionsEmptyState} />
-              )}
-
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3 items-end pt-2 border-t border-border/60">
-                <label className="space-y-1 text-xs">
-                  <span className="font-medium text-muted-foreground">Manual source table</span>
-                  <select
-                    className="w-full rounded-md border border-border bg-background px-2.5 py-2 text-sm"
-                    value={manualSessionKind}
-                    onChange={(e) => setManualSessionKind(e.target.value as 'agent_turns' | 'session_review')}
-                  >
-                    <option value="agent_turns">cap_traces.agent_turns</option>
-                    <option value="session_review">cap_evals.session_review</option>
-                  </select>
-                </label>
-                <label className="space-y-1 text-xs">
-                  <span className="font-medium text-muted-foreground">Session ID</span>
-                  <input
-                    type="text"
-                    placeholder="sess-..."
-                    className="w-full rounded-md border border-border bg-background px-2.5 py-2 text-sm font-mono"
-                    value={manualSessionId}
-                    onChange={(e) => {
-                      setSelectedSession(null);
-                      setManualSessionId(e.target.value);
-                      if (e.target.value.trim()) setExampleId(slugify(e.target.value.trim()));
-                    }}
-                  />
-                </label>
-                <Button disabled={!selectedSession && !manualSessionId.trim()} onClick={() => setStep(2)}>
-                  Continue to Step 2
-                </Button>
-              </div>
-            </TabsContent>
-
-            <TabsContent value="existing">
-              {examplesRes.loading ? (
-                <Loading rows={3} />
-              ) : examplesRes.error ? (
-                <Failed error={examplesRes.error} />
-              ) : examples.length === 0 ? (
-                <Nothing title={PAGE_PLAIN_COPY.benchmarks.emptyState} />
-              ) : (
-                <div className="rounded-md border border-border overflow-x-auto">
-                  <Table>
-                    <TableHeader>
-                      <TableRow>
-                        <TableHead>Example ID</TableHead>
-                        <TableHead>Label</TableHead>
-                        <TableHead>Source</TableHead>
-                        <TableHead>Work type / Goal</TableHead>
-                        <TableHead className="text-right">Steps</TableHead>
-                        <TableHead>Uploaded by</TableHead>
-                        <TableHead>Uploaded</TableHead>
-                        <TableHead />
-                      </TableRow>
-                    </TableHeader>
-                    <TableBody>
-                      {examples.map((ex) => (
-                        <TableRow key={ex.exampleId}>
-                          <TableCell className="font-mono text-xs font-medium">{ex.exampleId}</TableCell>
-                          <TableCell>
-                            <StatusBadge tone={labelTone(ex.label)}>{ex.label}</StatusBadge>
-                          </TableCell>
-                          <TableCell className="text-xs">{ex.sourceKind}</TableCell>
-                          <TableCell className="text-xs whitespace-normal max-w-xs">
-                            {ex.workType && (
-                              <Badge variant="secondary" className="mr-1.5 text-[10px]">
-                                {ex.workType}
-                              </Badge>
-                            )}
-                            <span className="text-muted-foreground">{ex.suiteGoal ?? '—'}</span>
-                          </TableCell>
-                          <TableCell className="text-right tabular-nums text-xs">{count(ex.stepCount)}</TableCell>
-                          <TableCell className="text-xs font-mono whitespace-normal break-all">
-                            {ex.createdBy ?? '—'}
-                          </TableCell>
-                          <TableCell className="text-xs text-muted-foreground" title={utc(ex.createdAt)}>
-                            {ago(ex.createdAt)}
-                          </TableCell>
-                          <TableCell className="text-right">
-                            <Button size="sm" variant="outline" onClick={() => selectExistingExample(ex)}>
-                              Use in Step 3
-                            </Button>
-                          </TableCell>
-                        </TableRow>
-                      ))}
-                    </TableBody>
-                  </Table>
-                </div>
-              )}
-            </TabsContent>
-          </Tabs>
-        </Panel>
-      )}
-
-      {/* ---- Step 2: Label & Intake ---- */}
-      {step === 2 && (
-        <Panel
-          title="2. Label example & run intake (zero model tokens)"
-          description="Redacts credentials from the session, records it under your sign-in as a reusable benchmark example, and cleans up temporary upload files (zero model tokens)."
-          source="cap-benchmark-intake (zero tokens, no Sandbox); OBO PUT staging when uploading a file"
-          icon={<Database />}
-          iconTone="primary"
-        >
-          <div className="space-y-4">
-            <div className="rounded-md border border-border/70 bg-muted/35 px-3 py-2 text-xs text-muted-foreground">
-              Source:{' '}
-              {sourceMode === 'upload' ? (
-                <strong className="text-foreground">
-                  Local {uploadKind} file ({uploadFile ? uploadFile.name : 'none selected'})
-                </strong>
-              ) : (
-                <strong className="text-foreground">
-                  {selectedSession?.sourceKind ?? manualSessionKind} ·{' '}
-                  <code>{selectedSession?.sessionId ?? (manualSessionId || 'none')}</code>
-                </strong>
-              )}{' '}
-              · Recorded uploader (OBO): <strong className="text-foreground">{kit.user ?? 'signed-in user'}</strong>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-              <label className="space-y-1 text-sm">
-                <span className="font-medium">Example ID</span>
-                <input
-                  type="text"
-                  className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm font-mono"
-                  value={exampleId}
-                  onChange={(e) => setExampleId(e.target.value)}
-                  placeholder="ex-fix-sql-nulls"
-                />
-                <span className="text-[11px] text-muted-foreground">
-                  Lowercase letters, digits, hyphens, underscores.
-                </span>
-              </label>
-
-              <label className="space-y-1 text-sm">
-                <span className="font-medium">Session outcome label</span>
-                <select
-                  className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm"
-                  value={label}
-                  onChange={(e) => setLabel(e.target.value as BenchmarkLabel)}
-                >
-                  <option value="good">good — agent solved it well (reference behavior)</option>
-                  <option value="bad">bad — agent failed or regressed (catch this failure)</option>
-                  <option value="partly">partly — partially correct (mixed signal)</option>
-                </select>
-              </label>
-
-              <label className="space-y-1 text-sm">
-                <span className="font-medium">Work type (optional)</span>
-                <input
-                  type="text"
-                  className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm"
-                  value={workType}
-                  onChange={(e) => setWorkType(e.target.value)}
-                  placeholder="e.g. sql-migration, bug-fix"
-                />
-              </label>
-            </div>
-
-            <label className="block space-y-1 text-sm">
-              <span className="font-medium">Benchmark goal (what capability or failure mode should this test?)</span>
-              <input
-                type="text"
-                className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm"
-                value={suiteGoal}
-                onChange={(e) => setSuiteGoal(e.target.value)}
-                placeholder="e.g. Catch silent schema drift when rewriting Unity Catalog views"
-              />
-            </label>
-
-            <label className="block space-y-1 text-sm">
-              <span className="font-medium">Notes (optional, credential-redacted on write)</span>
-              <textarea
-                rows={3}
-                className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm"
-                value={notes}
-                onChange={(e) => setNotes(e.target.value)}
-                placeholder="Key expectations, edge cases, or why this session was good/bad..."
-              />
-            </label>
-
-            <div className="rounded-md border border-border/80 bg-muted/20 p-3 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <div className="text-sm font-medium">What should this benchmark measure?</div>
-                  <div className="text-xs text-muted-foreground">
-                    Optional: name 1–5 metrics to track per-capability pass shares alongside overall pass/fail.
-                  </div>
-                </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <Button type="button" variant="outline" size="sm" onClick={askAssistantForMetrics}>
-                    <Sparkles className="size-3.5 mr-1.5" />
-                    Ask assistant to suggest metrics
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    disabled={metrics.length >= MAX_METRICS}
-                    onClick={() => {
-                      metricKeyRef.current += 1;
-                      setMetrics((prev) => [...prev, { key: `m-${metricKeyRef.current}`, name: '', description: '' }]);
-                    }}
-                  >
-                    Add metric ({metrics.length}/{MAX_METRICS})
-                  </Button>
-                </div>
-              </div>
-
-              {metrics.length > 0 && (
-                <div className="space-y-2.5">
-                  {metrics.map((row, idx) => {
-                    const rowErr = metricErrors[idx];
-                    return (
-                      <div key={row.key} className="rounded-md border border-border bg-background p-2.5 space-y-1.5">
-                        <div className="grid grid-cols-1 md:grid-cols-12 gap-2 items-start">
-                          <label className="md:col-span-4 space-y-1 text-xs">
-                            <span className="font-medium">Metric name (slug)</span>
-                            <input
-                              type="text"
-                              aria-label={`Metric ${idx + 1} name`}
-                              className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-xs font-mono"
-                              value={row.name}
-                              onChange={(e) => {
-                                const val = e.target.value;
-                                setMetrics((prev) => prev.map((m, i) => (i === idx ? { ...m, name: val } : m)));
-                              }}
-                              onBlur={(e) => {
-                                const slug = slugifyMetricName(e.target.value);
-                                if (slug && slug !== e.target.value) {
-                                  setMetrics((prev) => prev.map((m, i) => (i === idx ? { ...m, name: slug } : m)));
-                                }
-                              }}
-                              placeholder="schema_accuracy"
-                            />
-                          </label>
-                          <label className="md:col-span-7 space-y-1 text-xs">
-                            <span className="font-medium">Description (&lt;= 200 chars)</span>
-                            <input
-                              type="text"
-                              aria-label={`Metric ${idx + 1} description`}
-                              className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-xs"
-                              value={row.description}
-                              maxLength={MAX_METRIC_DESC}
-                              onChange={(e) => {
-                                const val = e.target.value;
-                                setMetrics((prev) =>
-                                  prev.map((m, i) =>
-                                    i === idx
-                                      ? {
-                                          ...m,
-                                          description: val,
-                                          name: m.name ? m.name : slugifyMetricName(val).slice(0, 32),
-                                        }
-                                      : m
-                                  )
-                                );
-                              }}
-                              placeholder="Verifies Unity Catalog view columns stay aligned"
-                            />
-                          </label>
-                          <div className="md:col-span-1 pt-5 flex justify-end">
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="sm"
-                              aria-label={`Remove metric ${idx + 1}`}
-                              onClick={() => setMetrics((prev) => prev.filter((_, i) => i !== idx))}
-                            >
-                              Remove
-                            </Button>
-                          </div>
-                        </div>
-                        {rowErr && <div className="text-[11px] text-destructive">{rowErr}</div>}
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-
-            {intakeError && <Failed error={intakeError} />}
-            {intakeRun !== null && <BenchmarkRunWatch run={intakeRun} onDone={onIntakeDone} />}
-
-            <div className="flex items-center justify-between pt-2">
-              <Button variant="outline" onClick={() => setStep(1)}>
-                Back to Step 1
-              </Button>
-              <Button
-                disabled={intakeBusy || intakeRun !== null || !exampleId.trim() || !hasIntakeSource}
-                onClick={() => void startIntake()}
-              >
-                <Play className="size-3.5 mr-1.5" />
-                {sourceMode === 'upload' ? 'Upload & run intake' : 'Run intake'}
-              </Button>
-            </div>
-          </div>
-        </Panel>
-      )}
-
-      {/* ---- Step 3: Cost Preview & Generate ---- */}
-      {step === 3 && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
-          <div className="lg:col-span-7 space-y-4">
+          {/* ---- Step 1: Source ---- */}
+          {step === 1 && (
             <Panel
-              title="3. Configure task generation"
-              description="Generates a Harbor benchmark task and runs the 3-point proof (oracle=1, weak<1, nop=0) inside fresh cap-trial Sandboxes."
-              source="cap-benchmark-generate (runs under cap-eval; Sandboxes run as cap-trial)"
-              icon={<Sparkles />}
+              title="1. Choose a session source"
+              description="Upload a local session export, pick a traced workspace session, or reuse an already-redacted example."
+              source={`${kit.catalog}.cap_evals.benchmark_examples and workspace trace tables, read as you (OBO)`}
+              icon={<FileUp />}
+              iconTone="primary"
+            >
+              {examples.length > 0 && (
+                <div className="mb-4 rounded-md border border-border/70 bg-muted/30 p-3 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-medium text-foreground">Resume existing example</span>
+                    <span className="text-[11px] text-muted-foreground">Jump straight to Step 3</span>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {examples.slice(0, 6).map((ex) => (
+                      <Button
+                        key={ex.exampleId}
+                        size="sm"
+                        variant="outline"
+                        className="h-7 text-xs font-mono"
+                        onClick={() => selectExistingExample(ex)}
+                      >
+                        {ex.exampleId}
+                        <span className="ml-1.5 font-sans text-[10px] text-muted-foreground">({ex.label})</span>
+                      </Button>
+                    ))}
+                  </div>
+                </div>
+              )}
+              <Tabs value={sourceMode} onValueChange={(v) => setSourceMode(v as SourceMode)} className="space-y-4">
+                <TabsList>
+                  <TabsTrigger value="upload">Upload local file</TabsTrigger>
+                  <TabsTrigger value="workspace">Pick from workspace</TabsTrigger>
+                  <TabsTrigger value="existing">Use existing example ({examples.length})</TabsTrigger>
+                </TabsList>
+
+                <TabsContent value="upload" className="space-y-4">
+                  <Alert>
+                    <AlertTitle>Raw staging lifecycle (OBO PUT only)</AlertTitle>
+                    <AlertDescription className="text-xs leading-relaxed">
+                      <p>
+                        Uploaded files are written directly under your Databricks identity (<code>WRITE_VOLUME</code>{' '}
+                        only, no read access) to <code>_staging/&lt;example_id&gt;/</code>. Raw bytes are unredacted
+                        briefly until <code>cap-benchmark-intake</code> runs immediately to redact credentials into
+                        ATIF-v1.7 and delete <code>_staging/</code>. Stale staging folders are swept automatically.
+                        Maximum size: <strong>10 MiB</strong>.
+                      </p>
+                    </AlertDescription>
+                  </Alert>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <label className="space-y-1.5 text-sm">
+                      <span className="font-medium text-foreground">Export format</span>
+                      <select
+                        className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm"
+                        value={uploadKind}
+                        onChange={(e) => setUploadKind(e.target.value as UploadSourceKind)}
+                      >
+                        <option value="claude_code">Claude Code session JSONL</option>
+                        <option value="codex">Codex rollout JSONL</option>
+                        <option value="mlflow">MLflow 3 trace export JSON</option>
+                      </select>
+                    </label>
+
+                    <label className="space-y-1.5 text-sm">
+                      <span className="font-medium text-foreground">Local file (max 10 MiB)</span>
+                      <input
+                        type="file"
+                        accept=".jsonl,.json,.txt"
+                        className="w-full rounded-md border border-border bg-background px-3 py-1.5 text-sm file:mr-3 file:rounded file:border-0 file:bg-secondary file:px-2.5 file:py-1 file:text-xs file:font-medium"
+                        onChange={(e) => handleFileChange(e.target.files?.[0] ?? null)}
+                      />
+                    </label>
+                  </div>
+
+                  {fileError && <Failed error={fileError} />}
+                  {uploadFile && (
+                    <div className="rounded-md border border-border bg-muted/35 px-3 py-2 text-xs text-muted-foreground">
+                      Ready to upload <strong className="text-foreground">{uploadFile.name}</strong> (
+                      {(uploadFile.size / 1024).toFixed(1)} KiB) as <code>{uploadKind}</code>.
+                    </div>
+                  )}
+
+                  <div className="flex justify-end">
+                    <Button disabled={!uploadFile || !!fileError} onClick={() => setStep(2)}>
+                      Continue to Step 2: Label &amp; Intake
+                    </Button>
+                  </div>
+                </TabsContent>
+
+                <TabsContent value="workspace" className="space-y-4">
+                  {hasClusterFilter && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/40 px-3 py-2 text-xs">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-medium text-muted-foreground">Cluster filter:</span>
+                        {clusterFilter.rule && (
+                          <Badge variant="outline" className="font-mono text-[11px]">
+                            rule={clusterFilter.rule}
+                          </Badge>
+                        )}
+                        {clusterFilter.harness && (
+                          <Badge variant="outline" className="font-mono text-[11px]">
+                            harness={clusterFilter.harness}
+                          </Badge>
+                        )}
+                      </div>
+                      <Button size="sm" variant="ghost" onClick={() => setClusterFilter({ rule: null, harness: null })}>
+                        Clear filter
+                      </Button>
+                    </div>
+                  )}
+                  {partDeepLink && (
+                    <div
+                      data-testid="benchmarks-part-filter-banner"
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-primary/50 bg-primary/5 px-3 py-2 text-xs"
+                    >
+                      <span>
+                        Pre-filtered workspace sessions using{' '}
+                        <code className="font-mono font-semibold">{partDeepLink.raw}</code>
+                      </span>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-6 px-2 text-[11px]"
+                        onClick={() => {
+                          const next = new URLSearchParams(searchParams);
+                          next.delete('part');
+                          setSearchParams(next, { replace: true });
+                        }}
+                      >
+                        Clear part filter
+                      </Button>
+                    </div>
+                  )}
+                  {sessionsRes.data?.notes.map((note) => (
+                    <div
+                      key={note}
+                      className="rounded-md border border-border bg-muted/35 px-3 py-2 text-xs text-muted-foreground"
+                    >
+                      {note}
+                    </div>
+                  ))}
+
+                  {sessionsRes.loading ? (
+                    <Loading rows={3} />
+                  ) : sessionsRes.error ? (
+                    <Failed error={sessionsRes.error} />
+                  ) : filteredSessions.length > 0 ? (
+                    <div className="rounded-md border border-border overflow-x-auto">
+                      <Table>
+                        <TableHeader>
+                          <TableRow>
+                            <TableHead>Session ID</TableHead>
+                            <TableHead>Source</TableHead>
+                            <TableHead>Agent</TableHead>
+                            <TableHead>Model</TableHead>
+                            <TableHead className="text-right">Turns</TableHead>
+                            <TableHead>Last seen</TableHead>
+                            <TableHead />
+                          </TableRow>
+                        </TableHeader>
+                        <TableBody>
+                          {filteredSessions.map((s) => {
+                            const isPicked =
+                              selectedSession?.sessionId === s.sessionId &&
+                              selectedSession?.sourceKind === s.sourceKind;
+                            return (
+                              <TableRow key={`${s.sourceKind}-${s.sessionId}`}>
+                                <TableCell className="font-mono text-xs whitespace-normal break-all">
+                                  {s.sessionId}
+                                </TableCell>
+                                <TableCell>
+                                  <Badge variant="secondary" className="text-[11px]">
+                                    {s.sourceKind}
+                                  </Badge>
+                                </TableCell>
+                                <TableCell className="text-xs">{s.codingAgent ?? '—'}</TableCell>
+                                <TableCell className="font-mono text-xs whitespace-normal break-all">
+                                  {s.model ?? '—'}
+                                </TableCell>
+                                <TableCell className="text-right tabular-nums text-xs">{count(s.turns)}</TableCell>
+                                <TableCell className="text-xs text-muted-foreground">
+                                  {s.lastTime ? ago(s.lastTime) : '—'}
+                                </TableCell>
+                                <TableCell className="text-right">
+                                  <Button
+                                    size="sm"
+                                    variant={isPicked ? 'default' : 'outline'}
+                                    onClick={() => {
+                                      setSelectedSession(s);
+                                      setExampleId(slugify(s.sessionId));
+                                      setStep(2);
+                                    }}
+                                  >
+                                    {isPicked ? 'Selected' : 'Select'}
+                                  </Button>
+                                </TableCell>
+                              </TableRow>
+                            );
+                          })}
+                        </TableBody>
+                      </Table>
+                    </div>
+                  ) : (
+                    <Nothing title={PAGE_PLAIN_COPY.benchmarks.sessionsEmptyState} />
+                  )}
+
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3 items-end pt-2 border-t border-border/60">
+                    <label className="space-y-1 text-xs">
+                      <span className="font-medium text-muted-foreground">Manual source table</span>
+                      <select
+                        className="w-full rounded-md border border-border bg-background px-2.5 py-2 text-sm"
+                        value={manualSessionKind}
+                        onChange={(e) => setManualSessionKind(e.target.value as 'agent_turns' | 'session_review')}
+                      >
+                        <option value="agent_turns">cap_traces.agent_turns</option>
+                        <option value="session_review">cap_evals.session_review</option>
+                      </select>
+                    </label>
+                    <label className="space-y-1 text-xs">
+                      <span className="font-medium text-muted-foreground">Session ID</span>
+                      <input
+                        type="text"
+                        placeholder="sess-..."
+                        className="w-full rounded-md border border-border bg-background px-2.5 py-2 text-sm font-mono"
+                        value={manualSessionId}
+                        onChange={(e) => {
+                          setSelectedSession(null);
+                          setManualSessionId(e.target.value);
+                          if (e.target.value.trim()) setExampleId(slugify(e.target.value.trim()));
+                        }}
+                      />
+                    </label>
+                    <Button disabled={!selectedSession && !manualSessionId.trim()} onClick={() => setStep(2)}>
+                      Continue to Step 2
+                    </Button>
+                  </div>
+                </TabsContent>
+
+                <TabsContent value="existing">
+                  {examplesRes.loading ? (
+                    <Loading rows={3} />
+                  ) : examplesRes.error ? (
+                    <Failed error={examplesRes.error} />
+                  ) : examples.length === 0 ? (
+                    <Nothing title={PAGE_PLAIN_COPY.benchmarks.emptyState} />
+                  ) : (
+                    <div className="rounded-md border border-border overflow-x-auto">
+                      <Table>
+                        <TableHeader>
+                          <TableRow>
+                            <TableHead>Example ID</TableHead>
+                            <TableHead>Label</TableHead>
+                            <TableHead>Source</TableHead>
+                            <TableHead>Work type / Goal</TableHead>
+                            <TableHead className="text-right">Steps</TableHead>
+                            <TableHead>Uploaded by</TableHead>
+                            <TableHead>Uploaded</TableHead>
+                            <TableHead />
+                          </TableRow>
+                        </TableHeader>
+                        <TableBody>
+                          {examples.map((ex) => (
+                            <TableRow key={ex.exampleId}>
+                              <TableCell className="font-mono text-xs font-medium">{ex.exampleId}</TableCell>
+                              <TableCell>
+                                <StatusBadge tone={labelTone(ex.label)}>{ex.label}</StatusBadge>
+                              </TableCell>
+                              <TableCell className="text-xs">{ex.sourceKind}</TableCell>
+                              <TableCell className="text-xs whitespace-normal max-w-xs">
+                                {ex.workType && (
+                                  <Badge variant="secondary" className="mr-1.5 text-[10px]">
+                                    {ex.workType}
+                                  </Badge>
+                                )}
+                                <span className="text-muted-foreground">{ex.suiteGoal ?? '—'}</span>
+                              </TableCell>
+                              <TableCell className="text-right tabular-nums text-xs">{count(ex.stepCount)}</TableCell>
+                              <TableCell className="text-xs font-mono whitespace-normal break-all">
+                                {ex.createdBy ?? '—'}
+                              </TableCell>
+                              <TableCell className="text-xs text-muted-foreground" title={utc(ex.createdAt)}>
+                                {ago(ex.createdAt)}
+                              </TableCell>
+                              <TableCell className="text-right">
+                                <Button size="sm" variant="outline" onClick={() => selectExistingExample(ex)}>
+                                  Use in Step 3
+                                </Button>
+                              </TableCell>
+                            </TableRow>
+                          ))}
+                        </TableBody>
+                      </Table>
+                    </div>
+                  )}
+                </TabsContent>
+              </Tabs>
+            </Panel>
+          )}
+
+          {/* ---- Step 2: Label & Intake ---- */}
+          {step === 2 && (
+            <Panel
+              title="2. Label example & run intake (zero model tokens)"
+              description="Redacts credentials from the session, records it under your sign-in as a reusable benchmark example, and cleans up temporary upload files (zero model tokens)."
+              source="cap-benchmark-intake (zero tokens, no Sandbox); OBO PUT staging when uploading a file"
+              icon={<Database />}
               iconTone="primary"
             >
               <div className="space-y-4">
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  <label className="space-y-1 text-sm">
-                    <span className="font-medium">Primary example ID</span>
-                    <select
-                      className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm font-mono"
-                      value={primaryExampleId}
-                      onChange={(e) => {
-                        setPrimaryExampleId(e.target.value);
-                        if (!taskSlug && e.target.value) setTaskSlug(slugify(`bench-${e.target.value}`));
-                      }}
-                    >
-                      <option value="">Select a registered example…</option>
-                      {examples.map((ex) => (
-                        <option key={ex.exampleId} value={ex.exampleId}>
-                          {ex.exampleId} ({ex.label})
-                        </option>
-                      ))}
-                      {primaryExampleId && !examples.some((ex) => ex.exampleId === primaryExampleId) && (
-                        <option value={primaryExampleId}>{primaryExampleId}</option>
-                      )}
-                    </select>
-                  </label>
+                <div className="rounded-md border border-border/70 bg-muted/35 px-3 py-2 text-xs text-muted-foreground">
+                  Source:{' '}
+                  {sourceMode === 'upload' ? (
+                    <strong className="text-foreground">
+                      Local {uploadKind} file ({uploadFile ? uploadFile.name : 'none selected'})
+                    </strong>
+                  ) : (
+                    <strong className="text-foreground">
+                      {selectedSession?.sourceKind ?? manualSessionKind} ·{' '}
+                      <code>{selectedSession?.sessionId ?? (manualSessionId || 'none')}</code>
+                    </strong>
+                  )}{' '}
+                  · Recorded uploader (OBO): <strong className="text-foreground">{kit.user ?? 'signed-in user'}</strong>
+                </div>
 
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                   <label className="space-y-1 text-sm">
-                    <span className="font-medium">Task slug</span>
+                    <span className="font-medium">Example ID</span>
                     <input
                       type="text"
                       className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm font-mono"
-                      value={taskSlug}
-                      onChange={(e) => setTaskSlug(e.target.value)}
-                      placeholder="fix-uc-view-drift"
+                      value={exampleId}
+                      onChange={(e) => setExampleId(e.target.value)}
+                      placeholder="ex-fix-sql-nulls"
                     />
+                    <span className="text-[11px] text-muted-foreground">
+                      Lowercase letters, digits, hyphens, underscores.
+                    </span>
                   </label>
-                </div>
 
-                <label className="block space-y-1 text-sm">
-                  <span className="font-medium">Generator model</span>
-                  <input
-                    type="text"
-                    className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm font-mono"
-                    value={model}
-                    onChange={(e) => {
-                      setModel(e.target.value);
-                      setCostConfirmed(false);
-                    }}
-                  />
-                </label>
+                  <label className="space-y-1 text-sm">
+                    <span className="font-medium">Session outcome label</span>
+                    <select
+                      className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm"
+                      value={label}
+                      onChange={(e) => setLabel(e.target.value as BenchmarkLabel)}
+                    >
+                      <option value="good">good — agent solved it well (reference behavior)</option>
+                      <option value="bad">bad — agent failed or regressed (catch this failure)</option>
+                      <option value="partly">partly — partially correct (mixed signal)</option>
+                    </select>
+                  </label>
 
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                   <label className="space-y-1 text-sm">
                     <span className="font-medium">Work type (optional)</span>
                     <input
                       type="text"
                       className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm"
-                      value={genWorkType}
-                      onChange={(e) => setGenWorkType(e.target.value)}
-                    />
-                  </label>
-                  <label className="space-y-1 text-sm">
-                    <span className="font-medium">Suite goal (optional)</span>
-                    <input
-                      type="text"
-                      className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm"
-                      value={genSuiteGoal}
-                      onChange={(e) => setGenSuiteGoal(e.target.value)}
+                      value={workType}
+                      onChange={(e) => setWorkType(e.target.value)}
+                      placeholder="e.g. sql-migration, bug-fix"
                     />
                   </label>
                 </div>
 
-                {examples.length > 1 && (
-                  <div className="space-y-1.5">
-                    <div className="text-xs font-medium text-muted-foreground">
-                      Optional paired examples (e.g. good + bad pair)
-                    </div>
-                    <div className="flex flex-wrap gap-1.5">
-                      {examples
-                        .filter((ex) => ex.exampleId !== primaryExampleId)
-                        .map((ex) => {
-                          const on = pairedIds.includes(ex.exampleId);
-                          return (
-                            <Button
-                              key={ex.exampleId}
-                              size="sm"
-                              type="button"
-                              variant={on ? 'default' : 'outline'}
-                              onClick={() => togglePaired(ex.exampleId)}
-                            >
-                              {ex.exampleId} ({ex.label})
-                            </Button>
-                          );
-                        })}
-                    </div>
-                  </div>
-                )}
-              </div>
-            </Panel>
-          </div>
-
-          <div className="lg:col-span-5 space-y-4">
-            <Panel
-              title="Cost preview & confirmation"
-              description="Recomputed server-side before launch; if it changes, the server refuses with 409 until you re-confirm."
-              source={`${kit.catalog}.cap_evals.harbor_trial_usage + installed prices.yaml (read as you)`}
-              icon={<DollarSign />}
-              iconTone={previewState.data?.preview.known ? 'good' : 'warn'}
-              action={
-                <Button size="sm" variant="outline" onClick={() => void fetchPreview(model)}>
-                  <RefreshCw className="size-3.5 mr-1" />
-                  Refresh
-                </Button>
-              }
-            >
-              <div className="space-y-3 text-sm">
-                {previewState.loading ? (
-                  <Loading rows={3} />
-                ) : previewState.error ? (
-                  <Failed error={previewState.error} />
-                ) : previewState.data ? (
-                  <>
-                    <div className="grid grid-cols-2 gap-2.5">
-                      <Stat
-                        label="Estimated cost"
-                        value={
-                          previewState.data.preview.known
-                            ? `$${previewState.data.preview.estimated_median_usd?.toFixed(2)}`
-                            : 'unknown'
-                        }
-                        tone={previewState.data.preview.known ? 'good' : 'warn'}
-                        sub={previewState.data.preview.display}
-                      />
-                      <Stat
-                        label="Sample history"
-                        value={`${previewState.data.preview.sample_trials} trials`}
-                        sub={previewState.data.preview.destination_model ?? 'destination model unresolved'}
-                      />
-                    </div>
-                    {previewState.data.pricesWarning && (
-                      <Alert variant="destructive">
-                        <AlertTitle>Pricing unavailable</AlertTitle>
-                        <AlertDescription className="text-xs break-words">
-                          {previewState.data.pricesWarning}
-                        </AlertDescription>
-                      </Alert>
-                    )}
-                    {previewState.data.pricesNote && (
-                      <div className="rounded-md border border-border bg-muted/35 px-3 py-2 text-xs text-muted-foreground">
-                        {previewState.data.pricesNote}
-                      </div>
-                    )}
-                    {previewState.data.preview.reason && (
-                      <div className="rounded-md border border-warning/35 bg-warning/15 px-3 py-2 text-xs text-warning-foreground">
-                        {previewState.data.preview.reason}
-                      </div>
-                    )}
-                    {previewState.data.preview.timing && (
-                      <div className="text-xs text-muted-foreground">
-                        Wall-clock estimate: <strong>{previewState.data.preview.timing.display}</strong>
-                        {previewState.data.preview.timing.reason ? ` — ${previewState.data.preview.timing.reason}` : ''}
-                      </div>
-                    )}
-                    <div className="font-mono text-[11px] text-muted-foreground">
-                      Preview digest: {previewState.data.previewDigest.slice(0, 12)}
-                    </div>
-
-                    <label className="flex items-start gap-2.5 rounded-md border border-border bg-muted/35 p-3 text-xs cursor-pointer">
-                      <input
-                        type="checkbox"
-                        className="mt-0.5 size-4 accent-primary"
-                        checked={costConfirmed}
-                        onChange={(e) => setCostConfirmed(e.target.checked)}
-                      />
-                      <span>
-                        I have reviewed this cost preview (<strong>{previewState.data.preview.display}</strong>) and
-                        confirm starting <code>cap-benchmark-generate</code>.
-                      </span>
-                    </label>
-                  </>
-                ) : null}
-
-                {hasMetricError && (
-                  <div className="text-xs text-destructive">
-                    Fix the named metric validation errors in Step 2 before starting generation.
-                  </div>
-                )}
-                {genError && <Failed error={genError} />}
-                {genRun !== null && <BenchmarkRunWatch run={genRun} onDone={onGenerateDone} />}
-
-                <Button
-                  className="w-full"
-                  disabled={
-                    genBusy ||
-                    genRun !== null ||
-                    !costConfirmed ||
-                    !previewState.data ||
-                    !primaryExampleId.trim() ||
-                    !taskSlug.trim() ||
-                    !model.trim() ||
-                    hasMetricError
-                  }
-                  onClick={() => void startGenerate()}
-                >
-                  <Play className="size-3.5 mr-1.5" />
-                  Start generation &amp; 3-point proof
-                </Button>
-              </div>
-            </Panel>
-          </div>
-        </div>
-      )}
-
-      {/* ---- Step 4: Review Proof ---- */}
-      {step === 4 && (
-        <Panel
-          title="4. Review generated task & 3-point proof"
-          description="Verify proof_passed=True (oracle=1, weak<1, nop=0, integrity=1) and check advisories before adopting."
-          source="cap-benchmark-generate run output (no raw session text read through files.files)"
-          icon={<ShieldCheck />}
-          iconTone={genSummary?.proofPassed ? 'good' : genSummary ? 'bad' : 'neutral'}
-        >
-          <div className="space-y-4">
-            {genRun !== null && <BenchmarkRunWatch run={genRun} onDone={onGenerateDone} />}
-
-            {genSummary ? (
-              <div className="space-y-4">
-                <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
-                  <Stat
-                    label="Generation status"
-                    value={genSummary.status}
-                    tone={genSummary.status === 'passed' ? 'good' : 'bad'}
+                <label className="block space-y-1 text-sm">
+                  <span className="font-medium">
+                    Benchmark goal (what capability or failure mode should this test?)
+                  </span>
+                  <input
+                    type="text"
+                    className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm"
+                    value={suiteGoal}
+                    onChange={(e) => setSuiteGoal(e.target.value)}
+                    placeholder="e.g. Catch silent schema drift when rewriting Unity Catalog views"
                   />
-                  <Stat
-                    label="3-point proof"
-                    value={genSummary.proofPassed ? 'Passed' : 'Failed'}
-                    tone={genSummary.proofPassed ? 'good' : 'bad'}
-                    sub="oracle=1, weak<1, nop=0"
-                  />
-                  <Stat
-                    label="Solvability advisories"
-                    value={String(genSummary.advisories)}
-                    tone={genSummary.advisories === 0 ? 'good' : 'warn'}
-                    sub="AST public-symbol checks"
-                  />
-                  <Stat label="Task slug" value={genSummary.taskSlug} sub={genSummary.genId} />
-                </div>
+                </label>
 
-                <div className="rounded-md border border-border bg-muted/35 px-3 py-2 text-xs space-y-1">
-                  <div>
-                    Generated task directory: <code className="break-all">{generatedDir}</code>
-                  </div>
-                  {genStatus?.url && (
+                <label className="block space-y-1 text-sm">
+                  <span className="font-medium">Notes (optional, credential-redacted on write)</span>
+                  <textarea
+                    rows={3}
+                    className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm"
+                    value={notes}
+                    onChange={(e) => setNotes(e.target.value)}
+                    placeholder="Key expectations, edge cases, or why this session was good/bad..."
+                  />
+                </label>
+
+                <div className="rounded-md border border-border/80 bg-muted/20 p-3 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
-                      Job run: <ExternalLink href={genStatus.url}>Run {genStatus.run}</ExternalLink>
+                      <div className="text-sm font-medium">What should this benchmark measure?</div>
+                      <div className="text-xs text-muted-foreground">
+                        Optional: name 1–5 metrics to track per-capability pass shares alongside overall pass/fail.
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button type="button" variant="outline" size="sm" onClick={askAssistantForMetrics}>
+                        <Sparkles className="size-3.5 mr-1.5" />
+                        Ask assistant to suggest metrics
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={metrics.length >= MAX_METRICS}
+                        onClick={() => {
+                          metricKeyRef.current += 1;
+                          setMetrics((prev) => [
+                            ...prev,
+                            { key: `m-${metricKeyRef.current}`, name: '', description: '' },
+                          ]);
+                        }}
+                      >
+                        Add metric ({metrics.length}/{MAX_METRICS})
+                      </Button>
+                    </div>
+                  </div>
+
+                  {metrics.length > 0 && (
+                    <div className="space-y-2.5">
+                      {metrics.map((row, idx) => {
+                        const rowErr = metricErrors[idx];
+                        return (
+                          <div
+                            key={row.key}
+                            className="rounded-md border border-border bg-background p-2.5 space-y-1.5"
+                          >
+                            <div className="grid grid-cols-1 md:grid-cols-12 gap-2 items-start">
+                              <label className="md:col-span-4 space-y-1 text-xs">
+                                <span className="font-medium">Metric name (slug)</span>
+                                <input
+                                  type="text"
+                                  aria-label={`Metric ${idx + 1} name`}
+                                  className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-xs font-mono"
+                                  value={row.name}
+                                  onChange={(e) => {
+                                    const val = e.target.value;
+                                    setMetrics((prev) => prev.map((m, i) => (i === idx ? { ...m, name: val } : m)));
+                                  }}
+                                  onBlur={(e) => {
+                                    const slug = slugifyMetricName(e.target.value);
+                                    if (slug && slug !== e.target.value) {
+                                      setMetrics((prev) => prev.map((m, i) => (i === idx ? { ...m, name: slug } : m)));
+                                    }
+                                  }}
+                                  placeholder="schema_accuracy"
+                                />
+                              </label>
+                              <label className="md:col-span-7 space-y-1 text-xs">
+                                <span className="font-medium">Description (&lt;= 200 chars)</span>
+                                <input
+                                  type="text"
+                                  aria-label={`Metric ${idx + 1} description`}
+                                  className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-xs"
+                                  value={row.description}
+                                  maxLength={MAX_METRIC_DESC}
+                                  onChange={(e) => {
+                                    const val = e.target.value;
+                                    setMetrics((prev) =>
+                                      prev.map((m, i) =>
+                                        i === idx
+                                          ? {
+                                              ...m,
+                                              description: val,
+                                              name: m.name ? m.name : slugifyMetricName(val).slice(0, 32),
+                                            }
+                                          : m
+                                      )
+                                    );
+                                  }}
+                                  placeholder="Verifies Unity Catalog view columns stay aligned"
+                                />
+                              </label>
+                              <div className="md:col-span-1 pt-5 flex justify-end">
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="sm"
+                                  aria-label={`Remove metric ${idx + 1}`}
+                                  onClick={() => setMetrics((prev) => prev.filter((_, i) => i !== idx))}
+                                >
+                                  Remove
+                                </Button>
+                              </div>
+                            </div>
+                            {rowErr && <div className="text-[11px] text-destructive">{rowErr}</div>}
+                          </div>
+                        );
+                      })}
                     </div>
                   )}
                 </div>
 
-                {genSummary.metrics && genSummary.metrics.length > 0 && (
-                  <div className="rounded-md border border-border p-3 space-y-2">
-                    <div className="text-sm font-medium">Named metrics</div>
-                    <Table>
-                      <TableHeader>
-                        <TableRow>
-                          <TableHead>Metric</TableHead>
-                          <TableHead>Hidden tests</TableHead>
-                          <TableHead>good</TableHead>
-                          <TableHead>weak</TableHead>
-                          <TableHead>nop</TableHead>
-                        </TableRow>
-                      </TableHeader>
-                      <TableBody>
-                        {genSummary.metrics.map((m) => (
-                          <TableRow key={m.name}>
-                            <TableCell>
-                              <div className="font-mono text-xs">{m.name}</div>
-                              <div className="text-xs text-muted-foreground">{m.description}</div>
-                            </TableCell>
-                            <TableCell className="font-mono text-[11px]">{m.tests.join(', ')}</TableCell>
-                            <TableCell className="font-mono text-xs">{formatMetricPct(m.good)}</TableCell>
-                            <TableCell className="font-mono text-xs">{formatMetricPct(m.weak)}</TableCell>
-                            <TableCell className="font-mono text-xs">
-                              <div>{formatMetricPct(m.nop)}</div>
-                              {typeof m.nop === 'number' && m.nop >= 1 && (
-                                <div className="font-sans text-[11px] text-warning-foreground">
-                                  this metric passes even with no change
-                                </div>
-                              )}
-                            </TableCell>
-                          </TableRow>
-                        ))}
-                      </TableBody>
-                    </Table>
-                  </div>
-                )}
+                {intakeError && <Failed error={intakeError} />}
+                {intakeRun !== null && <BenchmarkRunWatch run={intakeRun} onDone={onIntakeDone} />}
 
-                {!canAdopt && (
+                <div className="flex items-center justify-between pt-2">
+                  <Button variant="outline" onClick={() => setStep(1)}>
+                    Back to Step 1
+                  </Button>
+                  <Button
+                    disabled={intakeBusy || intakeRun !== null || !exampleId.trim() || !hasIntakeSource}
+                    onClick={() => void startIntake()}
+                  >
+                    <Play className="size-3.5 mr-1.5" />
+                    {sourceMode === 'upload' ? 'Upload & run intake' : 'Run intake'}
+                  </Button>
+                </div>
+              </div>
+            </Panel>
+          )}
+
+          {/* ---- Step 3: Cost Preview & Generate ---- */}
+          {step === 3 && (
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+              <div className="lg:col-span-7 space-y-4">
+                <Panel
+                  title="3. Configure task generation"
+                  description="Generates a Harbor benchmark task and runs the 3-point proof (oracle=1, weak<1, nop=0) inside fresh cap-trial Sandboxes."
+                  source="cap-benchmark-generate (runs under cap-eval; Sandboxes run as cap-trial)"
+                  icon={<Sparkles />}
+                  iconTone="primary"
+                >
+                  <div className="space-y-4">
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                      <label className="space-y-1 text-sm">
+                        <span className="font-medium">Primary example ID</span>
+                        <select
+                          className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm font-mono"
+                          value={primaryExampleId}
+                          onChange={(e) => {
+                            setPrimaryExampleId(e.target.value);
+                            if (!taskSlug && e.target.value) setTaskSlug(slugify(`bench-${e.target.value}`));
+                          }}
+                        >
+                          <option value="">Select a registered example…</option>
+                          {examples.map((ex) => (
+                            <option key={ex.exampleId} value={ex.exampleId}>
+                              {ex.exampleId} ({ex.label})
+                            </option>
+                          ))}
+                          {primaryExampleId && !examples.some((ex) => ex.exampleId === primaryExampleId) && (
+                            <option value={primaryExampleId}>{primaryExampleId}</option>
+                          )}
+                        </select>
+                      </label>
+
+                      <label className="space-y-1 text-sm">
+                        <span className="font-medium">Task slug</span>
+                        <input
+                          type="text"
+                          className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm font-mono"
+                          value={taskSlug}
+                          onChange={(e) => setTaskSlug(e.target.value)}
+                          placeholder="fix-uc-view-drift"
+                        />
+                      </label>
+                    </div>
+
+                    <label className="block space-y-1 text-sm">
+                      <span className="font-medium">Generator model</span>
+                      <input
+                        type="text"
+                        className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm font-mono"
+                        value={model}
+                        onChange={(e) => {
+                          setModel(e.target.value);
+                          setCostConfirmed(false);
+                        }}
+                      />
+                    </label>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                      <label className="space-y-1 text-sm">
+                        <span className="font-medium">Work type (optional)</span>
+                        <input
+                          type="text"
+                          className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm"
+                          value={genWorkType}
+                          onChange={(e) => setGenWorkType(e.target.value)}
+                        />
+                      </label>
+                      <label className="space-y-1 text-sm">
+                        <span className="font-medium">Suite goal (optional)</span>
+                        <input
+                          type="text"
+                          className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm"
+                          value={genSuiteGoal}
+                          onChange={(e) => setGenSuiteGoal(e.target.value)}
+                        />
+                      </label>
+                    </div>
+
+                    {examples.length > 1 && (
+                      <div className="space-y-1.5">
+                        <div className="text-xs font-medium text-muted-foreground">
+                          Optional paired examples (e.g. good + bad pair)
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {examples
+                            .filter((ex) => ex.exampleId !== primaryExampleId)
+                            .map((ex) => {
+                              const on = pairedIds.includes(ex.exampleId);
+                              return (
+                                <Button
+                                  key={ex.exampleId}
+                                  size="sm"
+                                  type="button"
+                                  variant={on ? 'default' : 'outline'}
+                                  onClick={() => togglePaired(ex.exampleId)}
+                                >
+                                  {ex.exampleId} ({ex.label})
+                                </Button>
+                              );
+                            })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </Panel>
+              </div>
+
+              <div className="lg:col-span-5 space-y-4">
+                <Panel
+                  title="Cost preview & confirmation"
+                  description="Recomputed server-side before launch; if it changes, the server refuses with 409 until you re-confirm."
+                  source={`${kit.catalog}.cap_evals.harbor_trial_usage + installed prices.yaml (read as you)`}
+                  icon={<DollarSign />}
+                  iconTone={previewState.data?.preview.known ? 'good' : 'warn'}
+                  action={
+                    <Button size="sm" variant="outline" onClick={() => void fetchPreview(model)}>
+                      <RefreshCw className="size-3.5 mr-1" />
+                      Refresh
+                    </Button>
+                  }
+                >
+                  <div className="space-y-3 text-sm">
+                    {previewState.loading ? (
+                      <Loading rows={3} />
+                    ) : previewState.error ? (
+                      <Failed error={previewState.error} />
+                    ) : previewState.data ? (
+                      <>
+                        <div className="grid grid-cols-2 gap-2.5">
+                          <Stat
+                            label="Estimated cost"
+                            value={
+                              previewState.data.preview.known
+                                ? `$${previewState.data.preview.estimated_median_usd?.toFixed(2)}`
+                                : 'unknown'
+                            }
+                            tone={previewState.data.preview.known ? 'good' : 'warn'}
+                            sub={previewState.data.preview.display}
+                          />
+                          <Stat
+                            label="Sample history"
+                            value={`${previewState.data.preview.sample_trials} trials`}
+                            sub={previewState.data.preview.destination_model ?? 'destination model unresolved'}
+                          />
+                        </div>
+                        {previewState.data.pricesWarning && (
+                          <Alert variant="destructive">
+                            <AlertTitle>Pricing unavailable</AlertTitle>
+                            <AlertDescription className="text-xs break-words">
+                              {previewState.data.pricesWarning}
+                            </AlertDescription>
+                          </Alert>
+                        )}
+                        {previewState.data.pricesNote && (
+                          <div className="rounded-md border border-border bg-muted/35 px-3 py-2 text-xs text-muted-foreground">
+                            {previewState.data.pricesNote}
+                          </div>
+                        )}
+                        {previewState.data.preview.reason && (
+                          <div className="rounded-md border border-warning/35 bg-warning/15 px-3 py-2 text-xs text-warning-foreground">
+                            {previewState.data.preview.reason}
+                          </div>
+                        )}
+                        {previewState.data.preview.timing && (
+                          <div className="text-xs text-muted-foreground">
+                            Wall-clock estimate: <strong>{previewState.data.preview.timing.display}</strong>
+                            {previewState.data.preview.timing.reason
+                              ? ` — ${previewState.data.preview.timing.reason}`
+                              : ''}
+                          </div>
+                        )}
+                        <div className="font-mono text-[11px] text-muted-foreground">
+                          Preview digest: {previewState.data.previewDigest.slice(0, 12)}
+                        </div>
+
+                        <label className="flex items-start gap-2.5 rounded-md border border-border bg-muted/35 p-3 text-xs cursor-pointer">
+                          <input
+                            type="checkbox"
+                            className="mt-0.5 size-4 accent-primary"
+                            checked={costConfirmed}
+                            onChange={(e) => setCostConfirmed(e.target.checked)}
+                          />
+                          <span>
+                            I have reviewed this cost preview (<strong>{previewState.data.preview.display}</strong>) and
+                            confirm starting <code>cap-benchmark-generate</code>.
+                          </span>
+                        </label>
+                      </>
+                    ) : null}
+
+                    {hasMetricError && (
+                      <div className="text-xs text-destructive">
+                        Fix the named metric validation errors in Step 2 before starting generation.
+                      </div>
+                    )}
+                    {genError && <Failed error={genError} />}
+                    {genRun !== null && <BenchmarkRunWatch run={genRun} onDone={onGenerateDone} />}
+
+                    <Button
+                      className="w-full"
+                      disabled={
+                        genBusy ||
+                        genRun !== null ||
+                        !costConfirmed ||
+                        !previewState.data ||
+                        !primaryExampleId.trim() ||
+                        !taskSlug.trim() ||
+                        !model.trim() ||
+                        hasMetricError
+                      }
+                      onClick={() => void startGenerate()}
+                    >
+                      <Play className="size-3.5 mr-1.5" />
+                      Start generation &amp; 3-point proof
+                    </Button>
+                  </div>
+                </Panel>
+              </div>
+            </div>
+          )}
+
+          {/* ---- Step 4: Review Proof ---- */}
+          {step === 4 && (
+            <Panel
+              title="4. Review generated task & 3-point proof"
+              description="Verify proof_passed=True (oracle=1, weak<1, nop=0, integrity=1) and check advisories before adopting."
+              source="cap-benchmark-generate run output (no raw session text read through files.files)"
+              icon={<ShieldCheck />}
+              iconTone={genSummary?.proofPassed ? 'good' : genSummary ? 'bad' : 'neutral'}
+            >
+              <div className="space-y-4">
+                {genRun !== null && <BenchmarkRunWatch run={genRun} onDone={onGenerateDone} />}
+
+                {genSummary ? (
+                  <div className="space-y-4">
+                    <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+                      <Stat
+                        label="Generation status"
+                        value={genSummary.status}
+                        tone={genSummary.status === 'passed' ? 'good' : 'bad'}
+                      />
+                      <Stat
+                        label="3-point proof"
+                        value={genSummary.proofPassed ? 'Passed' : 'Failed'}
+                        tone={genSummary.proofPassed ? 'good' : 'bad'}
+                        sub="oracle=1, weak<1, nop=0"
+                      />
+                      <Stat
+                        label="Solvability advisories"
+                        value={String(genSummary.advisories)}
+                        tone={genSummary.advisories === 0 ? 'good' : 'warn'}
+                        sub="AST public-symbol checks"
+                      />
+                      <Stat label="Task slug" value={genSummary.taskSlug} sub={genSummary.genId} />
+                    </div>
+
+                    <div className="rounded-md border border-border bg-muted/35 px-3 py-2 text-xs space-y-1">
+                      <div>
+                        Generated task directory: <code className="break-all">{generatedDir}</code>
+                      </div>
+                      {genStatus?.url && (
+                        <div>
+                          Job run: <ExternalLink href={genStatus.url}>Run {genStatus.run}</ExternalLink>
+                        </div>
+                      )}
+                    </div>
+
+                    {genSummary.metrics && genSummary.metrics.length > 0 && (
+                      <div className="rounded-md border border-border p-3 space-y-2">
+                        <div className="text-sm font-medium">Named metrics</div>
+                        <Table>
+                          <TableHeader>
+                            <TableRow>
+                              <TableHead>Metric</TableHead>
+                              <TableHead>Hidden tests</TableHead>
+                              <TableHead>good</TableHead>
+                              <TableHead>weak</TableHead>
+                              <TableHead>nop</TableHead>
+                            </TableRow>
+                          </TableHeader>
+                          <TableBody>
+                            {genSummary.metrics.map((m) => (
+                              <TableRow key={m.name}>
+                                <TableCell>
+                                  <div className="font-mono text-xs">{m.name}</div>
+                                  <div className="text-xs text-muted-foreground">{m.description}</div>
+                                </TableCell>
+                                <TableCell className="font-mono text-[11px]">{m.tests.join(', ')}</TableCell>
+                                <TableCell className="font-mono text-xs">{formatMetricPct(m.good)}</TableCell>
+                                <TableCell className="font-mono text-xs">{formatMetricPct(m.weak)}</TableCell>
+                                <TableCell className="font-mono text-xs">
+                                  <div>{formatMetricPct(m.nop)}</div>
+                                  {typeof m.nop === 'number' && m.nop >= 1 && (
+                                    <div className="font-sans text-[11px] text-warning-foreground">
+                                      this metric passes even with no change
+                                    </div>
+                                  )}
+                                </TableCell>
+                              </TableRow>
+                            ))}
+                          </TableBody>
+                        </Table>
+                      </div>
+                    )}
+
+                    {!canAdopt && (
+                      <Alert variant="destructive">
+                        <AlertTitle>Proof did not pass</AlertTitle>
+                        <AlertDescription className="text-xs">
+                          <p>
+                            <code>adopt_benchmark.py</code> fails closed unless <code>status=passed</code> and{' '}
+                            <code>proof_passed=True</code>. Inspect the Job run logs, adjust the goal or example pair,
+                            and regenerate.
+                          </p>
+                        </AlertDescription>
+                      </Alert>
+                    )}
+
+                    <div className="flex items-center justify-between">
+                      <Button variant="outline" onClick={() => setStep(3)}>
+                        Back to Step 3
+                      </Button>
+                      <Button disabled={!canAdopt} onClick={() => setStep(5)}>
+                        Continue to Step 5: Adopt
+                      </Button>
+                    </div>
+                  </div>
+                ) : (
+                  <Nothing title={PAGE_PLAIN_COPY.benchmarks.generationEmptyState} />
+                )}
+              </div>
+            </Panel>
+          )}
+
+          {/* ---- Step 5: Adopt (Option A one-click draft + Option B CLI fallback) ---- */}
+          {step === 5 && (
+            <Panel
+              title="5. Adopt via change set"
+              description="Draft the governed change set directly in Databricks via cap-draft-change (zero terminal commands, zero model tokens), then Plan, Approve, and Apply in Command Center."
+              source="cap-draft-change (runs under cap-eval; verified release changes.py draft) → Change sets page"
+              icon={<CheckCircle2 />}
+              iconTone="good"
+            >
+              <div className="space-y-4">
+                <div className="rounded-md border border-border/70 bg-muted/35 px-3 py-2 text-xs text-muted-foreground flex flex-wrap gap-x-4 gap-y-1">
+                  <span>
+                    Base release:{' '}
+                    <code className="text-foreground" title={installBaseRelease ?? undefined}>
+                      {installBaseRelease ? `${installBaseRelease.slice(0, 12)}…` : 'not detected'}
+                    </code>
+                  </span>
+                  <span>
+                    Installed inputs:{' '}
+                    <code className="text-foreground" title={installInputsDigest ?? undefined}>
+                      {installInputsDigest ? `${installInputsDigest.slice(0, 12)}…` : 'version 0 (no prior change set)'}
+                    </code>
+                  </span>
+                  <span>
+                    Example: <code className="text-foreground">{activePrimaryId}</code>
+                  </span>
+                  <span>
+                    Generation: <code className="text-foreground">{activeGenId}</code>
+                  </span>
+                  <span>
+                    Task: <code className="text-foreground">{activeTaskSlug}</code>
+                  </span>
+                </div>
+
+                {genSummary && !canAdopt && (
                   <Alert variant="destructive">
-                    <AlertTitle>Proof did not pass</AlertTitle>
+                    <AlertTitle>3-point proof did not pass</AlertTitle>
                     <AlertDescription className="text-xs">
-                      <p>
-                        <code>adopt_benchmark.py</code> fails closed unless <code>status=passed</code> and{' '}
-                        <code>proof_passed=True</code>. Inspect the Job run logs, adjust the goal or example pair, and
-                        regenerate.
-                      </p>
+                      <code>cap-draft-change</code> fails closed unless <code>status=passed</code> and{' '}
+                      <code>proof_passed=True</code>. Return to Step 3/4 to regenerate a passing task before drafting.
                     </AlertDescription>
                   </Alert>
                 )}
 
-                <div className="flex items-center justify-between">
-                  <Button variant="outline" onClick={() => setStep(3)}>
-                    Back to Step 3
-                  </Button>
-                  <Button disabled={!canAdopt} onClick={() => setStep(5)}>
-                    Continue to Step 5: Adopt
-                  </Button>
+                <div className="grid grid-cols-1 md:grid-cols-5 gap-3">
+                  <label className="space-y-1 text-xs">
+                    <span className="font-medium text-muted-foreground">Change ID</span>
+                    <input
+                      type="text"
+                      className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm font-mono"
+                      value={adoptChangeId}
+                      onChange={(e) => setAdoptChangeId(e.target.value)}
+                      placeholder={`adopt-${activeTaskSlug}`}
+                    />
+                  </label>
+                  <label className="space-y-1 text-xs">
+                    <span className="font-medium text-muted-foreground">Suite name</span>
+                    <input
+                      type="text"
+                      className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm font-mono"
+                      value={adoptSuite}
+                      onChange={(e) => setAdoptSuite(e.target.value)}
+                    />
+                  </label>
+                  <label className="space-y-1 text-xs">
+                    <span className="font-medium text-muted-foreground">Task repo</span>
+                    <input
+                      type="text"
+                      className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm font-mono"
+                      value={adoptRepo}
+                      onChange={(e) => setAdoptRepo(e.target.value)}
+                    />
+                  </label>
+                  <label className="space-y-1 text-xs">
+                    <span className="font-medium text-muted-foreground">Work type</span>
+                    <input
+                      type="text"
+                      className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
+                      value={adoptWorkType}
+                      onChange={(e) => setAdoptWorkType(e.target.value)}
+                    />
+                  </label>
+                  <label className="space-y-1 text-xs">
+                    <span className="font-medium text-muted-foreground">Margin</span>
+                    <input
+                      type="text"
+                      className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm font-mono"
+                      value={adoptMargin}
+                      onChange={(e) => setAdoptMargin(e.target.value)}
+                    />
+                  </label>
                 </div>
-              </div>
-            ) : (
-              <Nothing title={PAGE_PLAIN_COPY.benchmarks.generationEmptyState} />
-            )}
-          </div>
-        </Panel>
-      )}
 
-      {/* ---- Step 5: Adopt (Option A one-click draft + Option B CLI fallback) ---- */}
-      {step === 5 && (
-        <Panel
-          title="5. Adopt via change set"
-          description="Draft the governed change set directly in Databricks via cap-draft-change (zero terminal commands, zero model tokens), then Plan, Approve, and Apply in Command Center."
-          source="cap-draft-change (runs under cap-eval; verified release changes.py draft) → Change sets page"
-          icon={<CheckCircle2 />}
-          iconTone="good"
-        >
-          <div className="space-y-4">
-            <div className="rounded-md border border-border/70 bg-muted/35 px-3 py-2 text-xs text-muted-foreground flex flex-wrap gap-x-4 gap-y-1">
-              <span>
-                Base release:{' '}
-                <code className="text-foreground" title={installBaseRelease ?? undefined}>
-                  {installBaseRelease ? `${installBaseRelease.slice(0, 12)}…` : 'not detected'}
-                </code>
-              </span>
-              <span>
-                Installed inputs:{' '}
-                <code className="text-foreground" title={installInputsDigest ?? undefined}>
-                  {installInputsDigest ? `${installInputsDigest.slice(0, 12)}…` : 'version 0 (no prior change set)'}
-                </code>
-              </span>
-              <span>
-                Example: <code className="text-foreground">{activePrimaryId}</code>
-              </span>
-              <span>
-                Generation: <code className="text-foreground">{activeGenId}</code>
-              </span>
-              <span>
-                Task: <code className="text-foreground">{activeTaskSlug}</code>
-              </span>
-            </div>
-
-            {genSummary && !canAdopt && (
-              <Alert variant="destructive">
-                <AlertTitle>3-point proof did not pass</AlertTitle>
-                <AlertDescription className="text-xs">
-                  <code>cap-draft-change</code> fails closed unless <code>status=passed</code> and{' '}
-                  <code>proof_passed=True</code>. Return to Step 3/4 to regenerate a passing task before drafting.
-                </AlertDescription>
-              </Alert>
-            )}
-
-            <div className="grid grid-cols-1 md:grid-cols-5 gap-3">
-              <label className="space-y-1 text-xs">
-                <span className="font-medium text-muted-foreground">Change ID</span>
-                <input
-                  type="text"
-                  className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm font-mono"
-                  value={adoptChangeId}
-                  onChange={(e) => setAdoptChangeId(e.target.value)}
-                  placeholder={`adopt-${activeTaskSlug}`}
-                />
-              </label>
-              <label className="space-y-1 text-xs">
-                <span className="font-medium text-muted-foreground">Suite name</span>
-                <input
-                  type="text"
-                  className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm font-mono"
-                  value={adoptSuite}
-                  onChange={(e) => setAdoptSuite(e.target.value)}
-                />
-              </label>
-              <label className="space-y-1 text-xs">
-                <span className="font-medium text-muted-foreground">Task repo</span>
-                <input
-                  type="text"
-                  className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm font-mono"
-                  value={adoptRepo}
-                  onChange={(e) => setAdoptRepo(e.target.value)}
-                />
-              </label>
-              <label className="space-y-1 text-xs">
-                <span className="font-medium text-muted-foreground">Work type</span>
-                <input
-                  type="text"
-                  className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
-                  value={adoptWorkType}
-                  onChange={(e) => setAdoptWorkType(e.target.value)}
-                />
-              </label>
-              <label className="space-y-1 text-xs">
-                <span className="font-medium text-muted-foreground">Margin</span>
-                <input
-                  type="text"
-                  className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm font-mono"
-                  value={adoptMargin}
-                  onChange={(e) => setAdoptMargin(e.target.value)}
-                />
-              </label>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-              <label className="space-y-1 text-xs">
-                <span className="font-medium text-muted-foreground">Covers skills (optional, comma-separated)</span>
-                <input
-                  type="text"
-                  aria-label="Covers skills"
-                  className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm font-mono"
-                  value={adoptCoversSkills}
-                  onChange={(e) => setAdoptCoversSkills(e.target.value)}
-                  placeholder="release-notes, sql-tuning"
-                />
-              </label>
-              <label className="space-y-1 text-xs">
-                <span className="font-medium text-muted-foreground">
-                  Covers MCP servers (optional, comma-separated)
-                </span>
-                <input
-                  type="text"
-                  aria-label="Covers MCP servers"
-                  className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm font-mono"
-                  value={adoptCoversMcps}
-                  onChange={(e) => setAdoptCoversMcps(e.target.value)}
-                  placeholder="system.ai.databricks_docs"
-                />
-              </label>
-              <label className="space-y-1 text-xs">
-                <span className="font-medium text-muted-foreground">Covers harnesses (optional, comma-separated)</span>
-                <input
-                  type="text"
-                  aria-label="Covers harnesses"
-                  className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm font-mono"
-                  value={adoptCoversHarnesses}
-                  onChange={(e) => setAdoptCoversHarnesses(e.target.value)}
-                  placeholder="claude-code, codex"
-                />
-              </label>
-            </div>
-
-            <label className="block space-y-1 text-xs">
-              <span className="font-medium text-muted-foreground">Audit note (optional, max 500 chars)</span>
-              <input
-                type="text"
-                maxLength={500}
-                className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
-                value={adoptNote}
-                onChange={(e) => setAdoptNote(e.target.value)}
-                placeholder="Why this benchmark task is being added to the suite..."
-              />
-            </label>
-
-            <div className="flex flex-wrap items-center gap-3">
-              <Button disabled={!canLaunchDraftAdopt} onClick={() => void startDraftAdopt()}>
-                <Rocket className="size-3.5 mr-1.5" />
-                {draftBusy ? 'Starting cap-draft-change…' : 'Draft Change in Databricks'}
-              </Button>
-              {!hasRealAdoptIds && (
-                <span className="text-xs text-muted-foreground">
-                  Complete or select a Step 3/4 generation run first so primary example, generation ID, and task slug
-                  are populated.
-                </span>
-              )}
-            </div>
-
-            {draftError && <Failed error={draftError.message} nextAction={draftError.nextAction} />}
-
-            {draftRun && (
-              <DraftRunWatch run={draftRun.run} initialUrl={draftRun.url} initialChangeId={draftRun.changeId} />
-            )}
-
-            <details className="rounded-lg border border-border bg-muted/25 p-3">
-              <summary className="cursor-pointer text-xs font-medium text-muted-foreground hover:text-foreground">
-                Manual CLI fallback (Option B)
-              </summary>
-              <div className="mt-3 space-y-3">
-                <p className="text-xs text-muted-foreground">
-                  Note: <code>R=&quot;/path/to/verified-release&quot;</code> in the shell command snippet below is a
-                  placeholder that you must replace with the local path to your unpacked verified release folder.
-                </p>
-
-                <div className="relative rounded-lg border border-border bg-muted/40 p-3.5">
-                  <div className="flex items-center justify-between mb-2">
-                    <span className="text-xs font-medium text-muted-foreground">
-                      Run locally (or hand to the kit-admin agent) to download, draft, and upload the change set:
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                  <label className="space-y-1 text-xs">
+                    <span className="font-medium text-muted-foreground">Covers skills (optional, comma-separated)</span>
+                    <input
+                      type="text"
+                      aria-label="Covers skills"
+                      className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm font-mono"
+                      value={adoptCoversSkills}
+                      onChange={(e) => setAdoptCoversSkills(e.target.value)}
+                      placeholder="release-notes, sql-tuning"
+                    />
+                  </label>
+                  <label className="space-y-1 text-xs">
+                    <span className="font-medium text-muted-foreground">
+                      Covers MCP servers (optional, comma-separated)
                     </span>
-                    <Button size="sm" variant="outline" onClick={() => void copyCommand()}>
-                      <ClipboardCopy className="size-3.5 mr-1.5" />
-                      {copied ? 'Copied' : 'Copy commands'}
-                    </Button>
+                    <input
+                      type="text"
+                      aria-label="Covers MCP servers"
+                      className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm font-mono"
+                      value={adoptCoversMcps}
+                      onChange={(e) => setAdoptCoversMcps(e.target.value)}
+                      placeholder="system.ai.databricks_docs"
+                    />
+                  </label>
+                  <label className="space-y-1 text-xs">
+                    <span className="font-medium text-muted-foreground">
+                      Covers harnesses (optional, comma-separated)
+                    </span>
+                    <input
+                      type="text"
+                      aria-label="Covers harnesses"
+                      className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm font-mono"
+                      value={adoptCoversHarnesses}
+                      onChange={(e) => setAdoptCoversHarnesses(e.target.value)}
+                      placeholder="claude-code, codex"
+                    />
+                  </label>
+                </div>
+
+                <label className="block space-y-1 text-xs">
+                  <span className="font-medium text-muted-foreground">Audit note (optional, max 500 chars)</span>
+                  <input
+                    type="text"
+                    maxLength={500}
+                    className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
+                    value={adoptNote}
+                    onChange={(e) => setAdoptNote(e.target.value)}
+                    placeholder="Why this benchmark task is being added to the suite..."
+                  />
+                </label>
+
+                <div className="flex flex-wrap items-center gap-3">
+                  <Button disabled={!canLaunchDraftAdopt} onClick={() => void startDraftAdopt()}>
+                    <Rocket className="size-3.5 mr-1.5" />
+                    {draftBusy ? 'Starting cap-draft-change…' : 'Draft Change in Databricks'}
+                  </Button>
+                  {!hasRealAdoptIds && (
+                    <span className="text-xs text-muted-foreground">
+                      Complete or select a Step 3/4 generation run first so primary example, generation ID, and task
+                      slug are populated.
+                    </span>
+                  )}
+                </div>
+
+                {draftError && <Failed error={draftError.message} nextAction={draftError.nextAction} />}
+
+                {draftRun && (
+                  <DraftRunWatch run={draftRun.run} initialUrl={draftRun.url} initialChangeId={draftRun.changeId} />
+                )}
+
+                <details className="rounded-lg border border-border bg-muted/25 p-3">
+                  <summary className="cursor-pointer text-xs font-medium text-muted-foreground hover:text-foreground">
+                    Manual CLI fallback (Option B)
+                  </summary>
+                  <div className="mt-3 space-y-3">
+                    <p className="text-xs text-muted-foreground">
+                      Note: <code>R=&quot;/path/to/verified-release&quot;</code> in the shell command snippet below is a
+                      placeholder that you must replace with the local path to your unpacked verified release folder.
+                    </p>
+
+                    <div className="relative rounded-lg border border-border bg-muted/40 p-3.5">
+                      <div className="flex items-center justify-between mb-2">
+                        <span className="text-xs font-medium text-muted-foreground">
+                          Run locally (or hand to the kit-admin agent) to download, draft, and upload the change set:
+                        </span>
+                        <Button size="sm" variant="outline" onClick={() => void copyCommand()}>
+                          <ClipboardCopy className="size-3.5 mr-1.5" />
+                          {copied ? 'Copied' : 'Copy commands'}
+                        </Button>
+                      </div>
+                      {copyError && <div className="mb-2 text-xs text-warning-foreground">{copyError}</div>}
+                      <pre className="overflow-x-auto text-xs font-mono leading-relaxed text-foreground">
+                        {adoptCommand}
+                      </pre>
+                    </div>
                   </div>
-                  {copyError && <div className="mb-2 text-xs text-warning-foreground">{copyError}</div>}
-                  <pre className="overflow-x-auto text-xs font-mono leading-relaxed text-foreground">
-                    {adoptCommand}
-                  </pre>
+                </details>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <Button variant="outline" onClick={() => setStep(4)}>
+                    Back to Step 4
+                  </Button>
+                  <Button asChild variant="outline">
+                    <Link to={changeSetPath}>Open {changeSetPath} to Plan, Approve &amp; Apply</Link>
+                  </Button>
                 </div>
               </div>
-            </details>
+            </Panel>
+          )}
+        </TabsContent>
 
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-              <Button variant="outline" onClick={() => setStep(4)}>
-                Back to Step 4
-              </Button>
-              <Button asChild variant="outline">
-                <Link to={changeSetPath}>Open {changeSetPath} to Plan, Approve &amp; Apply</Link>
-              </Button>
-            </div>
-          </div>
-        </Panel>
-      )}
-
-      {/* ---- Bring Your Own Benchmark: Upload task + Suites & Tasks panel ---- */}
-      <BenchmarkTaskUploadPanel />
-
-      {/* ---- Recent benchmark Job runs (always visible for easy resuming) ---- */}
-      <Panel
-        title="Recent benchmark Job runs"
-        description="Latest runs of cap-benchmark-intake and cap-benchmark-generate visible to cap-admin."
-        source="Databricks Jobs API (cap-benchmark-runners CAN_MANAGE_RUN)"
-        flush
-      >
-        {examplesRes.loading ? (
-          <div className="p-4">
-            <Loading rows={2} />
-          </div>
-        ) : (examplesRes.data?.runs.length ?? 0) === 0 ? (
-          <Nothing title={PAGE_PLAIN_COPY.benchmarks.runsEmptyState} />
-        ) : (
-          <div className="w-full overflow-x-auto">
-            <Table data-testid="recent-benchmark-runs-table">
-              <TableHeader>
-                <TableRow>
-                  <TableHead className="pl-4">Run</TableHead>
-                  <TableHead>Job</TableHead>
-                  <TableHead>Target</TableHead>
-                  <TableHead>Status</TableHead>
-                  <TableHead>Started</TableHead>
-                  <TableHead className="pr-4" />
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {examplesRes.data?.runs.slice(0, 10).map((r) => (
-                  <TableRow key={r.run}>
-                    <TableCell className="pl-4 font-mono text-xs whitespace-nowrap">
-                      <ExternalLink href={r.url}>{r.run}</ExternalLink>
-                    </TableCell>
-                    <TableCell className="whitespace-nowrap">
-                      <Badge variant="secondary" className="text-[11px]">
-                        {r.job === 'intake' ? 'cap-benchmark-intake' : 'cap-benchmark-generate'}
-                      </Badge>
-                    </TableCell>
-                    <TableCell className="font-mono text-xs whitespace-normal break-words min-w-[200px] max-w-[320px]">
-                      {r.job === 'intake'
-                        ? r.params.example_id || '—'
-                        : `${r.params.task_slug || '—'} (${r.params.primary_example_id || '—'})`}
-                    </TableCell>
-                    <TableCell className="whitespace-nowrap">
-                      <StatusBadge tone={runTone(r.state, r.result)}>
-                        {r.state}
-                        {r.result ? ` · ${r.result}` : ''}
-                      </StatusBadge>
-                    </TableCell>
-                    <TableCell className="text-xs text-muted-foreground whitespace-nowrap">
-                      {r.startedAt ? ago(new Date(r.startedAt).toISOString()) : '—'}
-                    </TableCell>
-                    <TableCell className="pr-4 text-right whitespace-nowrap">
-                      {r.job === 'generate' && (
-                        <Button size="sm" variant="outline" onClick={() => inspectExistingGenerateRun(r.run, r.params)}>
-                          Review
-                        </Button>
-                      )}
-                    </TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          </div>
-        )}
-      </Panel>
+        <TabsContent value="runs" className="mt-0 space-y-4">
+          {/* ---- Recent benchmark Job runs ---- */}
+          <Panel
+            title="Recent benchmark Job runs"
+            description="Latest runs of cap-benchmark-intake and cap-benchmark-generate visible to cap-admin."
+            source="Databricks Jobs API (cap-benchmark-runners CAN_MANAGE_RUN)"
+            flush
+          >
+            {examplesRes.loading ? (
+              <div className="p-4">
+                <Loading rows={2} />
+              </div>
+            ) : (examplesRes.data?.runs.length ?? 0) === 0 ? (
+              <Nothing title={PAGE_PLAIN_COPY.benchmarks.runsEmptyState} />
+            ) : (
+              <div className="w-full overflow-x-auto">
+                <Table data-testid="recent-benchmark-runs-table">
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead className="pl-4">Run</TableHead>
+                      <TableHead>Job</TableHead>
+                      <TableHead>Target</TableHead>
+                      <TableHead>Status</TableHead>
+                      <TableHead>Started</TableHead>
+                      <TableHead className="pr-4" />
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {examplesRes.data?.runs.slice(0, 10).map((r) => (
+                      <TableRow key={r.run}>
+                        <TableCell className="pl-4 font-mono text-xs whitespace-nowrap">
+                          <ExternalLink href={r.url}>{r.run}</ExternalLink>
+                        </TableCell>
+                        <TableCell className="whitespace-nowrap">
+                          <Badge variant="secondary" className="text-[11px]">
+                            {r.job === 'intake' ? 'cap-benchmark-intake' : 'cap-benchmark-generate'}
+                          </Badge>
+                        </TableCell>
+                        <TableCell className="font-mono text-xs whitespace-normal break-words min-w-[200px] max-w-[320px]">
+                          {r.job === 'intake'
+                            ? r.params.example_id || '—'
+                            : `${r.params.task_slug || '—'} (${r.params.primary_example_id || '—'})`}
+                        </TableCell>
+                        <TableCell className="whitespace-nowrap">
+                          <StatusBadge tone={runTone(r.state, r.result)}>
+                            {r.state}
+                            {r.result ? ` · ${r.result}` : ''}
+                          </StatusBadge>
+                        </TableCell>
+                        <TableCell className="text-xs text-muted-foreground whitespace-nowrap">
+                          {r.startedAt ? ago(new Date(r.startedAt).toISOString()) : '—'}
+                        </TableCell>
+                        <TableCell className="pr-4 text-right whitespace-nowrap">
+                          {r.job === 'generate' && (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => inspectExistingGenerateRun(r.run, r.params)}
+                            >
+                              Review
+                            </Button>
+                          )}
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </div>
+            )}
+          </Panel>
+        </TabsContent>
+      </Tabs>
     </div>
   );
 }
