@@ -1849,4 +1849,70 @@ describe('ValuePage', () => {
     expect(html).not.toContain('PERMISSION_DENIED');
     expect(autoStartCalls.has('partial_group_launches')).toBe(false);
   });
+
+  it('D5: computes Model mix (7d) shares, human sessions, and 24h gateway success rate when SQL JSON_ARRAY BIGINTs arrive as strings', () => {
+    // Databricks Statement Execution API (format: "JSON_ARRAY" in @databricks/appkit defaults.js)
+    // returns BIGINT columns (sum(requests), sum(sessions), sum(succeeded)) as strings at runtime.
+    queryState.set(
+      'service_usage_7d',
+      ok([
+        { service_name: 'system.ai.model-a', requests: '15889', list_cost: '34.26', currency_code: 'USD' },
+        { service_name: 'system.ai.model-b', requests: '10698', list_cost: '1875.52', currency_code: 'USD' },
+        { service_name: 'coding_default', requests: '7593', list_cost: '820.94', currency_code: 'USD' },
+        { service_name: 'system.ai.model-c', requests: '6356', list_cost: '498.46', currency_code: 'USD' },
+        { service_name: 'system.ai.model-d', requests: '5216', list_cost: '218.96', currency_code: 'USD' },
+        { service_name: 'system.ai.model-e', requests: '2627', list_cost: '686.62', currency_code: 'USD' },
+      ])
+    );
+    queryState.set(
+      'sessions_7d',
+      ok([
+        { requester_type: 'USER', sessions: '3000' },
+        { requester_type: 'USER', sessions: '1622' },
+      ])
+    );
+    queryState.set(
+      'gateway_24h',
+      ok([
+        { requests: '5000', succeeded: '4750' },
+        { requests: '3767', succeeded: '3579' },
+      ])
+    );
+    queryState.set(
+      'value_adoption',
+      ok([
+        {
+          kind: 'summary',
+          active_devs_7d: '1',
+          requests_7d: '48379',
+          cost_per_active_dev_day: '677.44',
+          unpriced_cost_rows_7d: '0',
+          priced_dev_days_7d: '1',
+          active_dev_days_7d: '1',
+        },
+        { kind: 'total_30d', sessions_30d: '14' },
+        { kind: 'component', component: 'MCP (any server)', sessions_30d: '8' },
+      ])
+    );
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+
+    // 15889 / 48379 = 32.8% -> 33%, 10698 / 48379 = 22.1% -> 22%, etc. (never 0% from string concat!)
+    expect(html).toContain('33%');
+    expect(html).toContain('22%');
+    expect(html).toContain('16%');
+    expect(html).toContain('13%');
+    expect(html).toContain('11%');
+    expect(html).toContain('5%');
+    expect(html).not.toContain('0% · $34.26');
+    expect(html).not.toContain('0% · $1,875.52');
+    // Multi-row string sums must add numerically, not concatenate ("030001622")
+    expect(html).toContain('4,622');
+    expect(html).toContain('8,767 requests (24h)');
+    expect(html).toContain('95%');
+  });
 });
