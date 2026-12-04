@@ -2192,4 +2192,175 @@ describe('ValuePage', () => {
     expect(html).toContain('1 change not yet evaluated');
     expect(html).toContain('chg-nan-odd');
   });
+
+  it('repro control: sums real JSON_ARRAY string wire rows from sessions_7d to 14 (excluding SERVICE_PRINCIPAL rows)', () => {
+    queryState.set(
+      'value_adoption_7d',
+      ok([
+        {
+          kind: 'summary',
+          active_devs_7d: '1',
+          requests_7d: '48379',
+          cost_per_active_dev_day: '677.44',
+          unpriced_cost_rows_7d: '0',
+          priced_dev_days_7d: '1',
+          active_dev_days_7d: '1',
+        },
+        { kind: 'total_30d', sessions_30d: '14' },
+        { kind: 'component', component: 'MCP (any server)', sessions_30d: '8' },
+      ])
+    );
+    queryState.set('service_usage_7d', ok([{ service_name: 'coding_default', requests: '7593', list_cost: '820.94' }]));
+    queryState.set('gateway_24h', ok([{ requests: '8273', succeeded: '7859' }]));
+    queryState.set(
+      'sessions_7d',
+      ok([
+        {
+          session_date: '2026-12-03',
+          requester_type: 'SERVICE_PRINCIPAL',
+          sessions: '181',
+          looped: '0',
+          touched_credentials: '0',
+          tool_errors: '77',
+          model_errors: '0',
+        },
+        {
+          session_date: '2026-12-02',
+          requester_type: 'SERVICE_PRINCIPAL',
+          sessions: '150',
+          looped: '0',
+          touched_credentials: '0',
+          tool_errors: '62',
+          model_errors: '0',
+        },
+        {
+          session_date: '2026-12-02',
+          requester_type: 'USER',
+          sessions: '4',
+          looped: '0',
+          touched_credentials: '0',
+          tool_errors: '0',
+          model_errors: '0',
+        },
+        {
+          session_date: '2026-12-01',
+          requester_type: 'USER',
+          sessions: '6',
+          looped: '1',
+          touched_credentials: '0',
+          tool_errors: '22',
+          model_errors: '3',
+        },
+        {
+          session_date: '2026-11-30',
+          requester_type: 'USER',
+          sessions: '2',
+          looped: '0',
+          touched_credentials: '1',
+          tool_errors: '2',
+          model_errors: '0',
+        },
+        {
+          session_date: '2026-11-29',
+          requester_type: 'USER',
+          sessions: '2',
+          looped: '1',
+          touched_credentials: '1',
+          tool_errors: '64',
+          model_errors: '7',
+        },
+      ])
+    );
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+
+    expect(html).toContain(
+      'Observed (last 7 days): 1 active developer · 14 sessions · $677.44 per active developer-day.'
+    );
+    expect(html).not.toContain('4,622');
+    expect(html).not.toContain('0 sessions');
+  });
+
+  it('sessions_7d loading race: shows loading state (never 0) in Sessions (7d) and observed headline while sessions_7d is in flight', () => {
+    queryState.set(
+      'value_adoption_7d',
+      ok([
+        {
+          kind: 'summary',
+          active_devs_7d: '1',
+          requests_7d: '48379',
+          cost_per_active_dev_day: '677.44',
+          unpriced_cost_rows_7d: '0',
+          priced_dev_days_7d: '1',
+          active_dev_days_7d: '1',
+        },
+      ])
+    );
+    queryState.set('service_usage_7d', ok([{ service_name: 'coding_default', requests: '7593', list_cost: '820.94' }]));
+    queryState.set('gateway_24h', ok([{ requests: '8273', succeeded: '7859' }]));
+    queryState.set('sessions_7d', {
+      data: null,
+      loading: true,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: null,
+    });
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+
+    // Must never fabricate "0" / "0 sessions" while sessions_7d has not finished yet.
+    expect(html).not.toContain('1 active developer · 0 sessions');
+    expect(html).not.toMatch(/Sessions \(7d\)[\s\S]*?>0</);
+    expect(html).toContain('1 active developer · loading sessions…');
+    expect(html).toContain('Loading sessions…');
+  });
+
+  it('sessions_7d error honesty: renders unknown (never 0) in Sessions (7d) and observed headline when sessions_7d fails', () => {
+    queryState.set(
+      'value_adoption_7d',
+      ok([
+        {
+          kind: 'summary',
+          active_devs_7d: '1',
+          requests_7d: '48379',
+          cost_per_active_dev_day: '677.44',
+          unpriced_cost_rows_7d: '0',
+          priced_dev_days_7d: '1',
+          active_dev_days_7d: '1',
+        },
+      ])
+    );
+    queryState.set('service_usage_7d', ok([{ service_name: 'coding_default', requests: '7593', list_cost: '820.94' }]));
+    queryState.set('gateway_24h', ok([{ requests: '8273', succeeded: '7859' }]));
+    queryState.set('sessions_7d', {
+      data: null,
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: 'PERMISSION_DENIED: User does not have SELECT on cap_obs.agent_sessions',
+    });
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+
+    // A failed sessions_7d query must render unknown, never fabricate 0.
+    expect(html).not.toContain('1 active developer · 0 sessions');
+    expect(html).not.toMatch(/Sessions \(7d\)[\s\S]*?>0</);
+    expect(html).toContain('1 active developer · sessions unknown');
+    expect(html).toContain('Sessions query unavailable');
+    expect(html).toContain('unknown');
+  });
 });
