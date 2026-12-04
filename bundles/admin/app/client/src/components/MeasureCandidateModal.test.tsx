@@ -1467,6 +1467,37 @@ describe('E5 end-to-end: MeasureCandidateModal <-> real registerActionRoutes (/a
     )[0];
     expect(reactPropsOf(claimSelect)?.disabled).toBe(true);
 
+    // Q5: Advanced options accordion is collapsed by default, while E6 banner + spend-cap arithmetic stay OUTSIDE it
+    const advancedDetails = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('data-testid') === 'measure-advanced-options'
+    )[0];
+    expect(advancedDetails).toBeDefined();
+    expect(advancedDetails.getAttribute?.('open')).toBeNull();
+    // E6 banner & spend-cap arithmetic are NOT descendants of measure-advanced-options
+    expect(
+      findElements(advancedDetails, (el) => el.getAttribute?.('data-testid') === 'e6-prelaunch-banner')
+    ).toHaveLength(0);
+    expect(
+      findElements(advancedDetails, (el) => el.getAttribute?.('data-testid') === 'group-cap-arithmetic')
+    ).toHaveLength(0);
+    expect(findElements(dom.container, (el) => el.getAttribute?.('data-testid') === 'e6-prelaunch-banner').length).toBe(
+      1
+    );
+    expect(
+      findElements(dom.container, (el) => el.getAttribute?.('data-testid') === 'group-cap-arithmetic').length
+    ).toBe(1);
+    // Advanced controls live inside measure-advanced-options
+    expect(findElements(advancedDetails, (el) => el.getAttribute?.('aria-label') === 'Attempts per task')).toHaveLength(
+      1
+    );
+    expect(
+      findElements(advancedDetails, (el) => el.getAttribute?.('aria-label') === 'Current baseline model')
+    ).toHaveLength(1);
+    expect(
+      findElements(advancedDetails, (el) => el.getAttribute?.('data-testid') === 'measurement-group-picker')
+    ).toHaveLength(1);
+
     mounted.unmount();
   });
 });
