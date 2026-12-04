@@ -2727,23 +2727,29 @@ def test_edit_coding_agent_config_all_14_ops_happy_paths(tmp_path: Path) -> None
         }
     }
 
-    # Legacy agent_native_settings key is refused with migration message end-to-end
-    with pytest.raises(ValueError, match="agent_native_settings is removed"):
-        draft_change.draft_change(
-            action="edit_coding_agent_config",
-            env=ENV,
-            change_id="cac-legacy-refused",
-            base_release=env_dirs["base_release"],
-            installed_digest=env_dirs["installed_digest"],
-            edits_json=json.dumps(
-                {"ops": [{"op": "set_harness_setting", "agent": "CODING_AGENT_CLAUDE_CODE", "key": "agent_native_settings", "value": {"a": 1}}]}
-            ),
-            by="admin@example.com",
-            note="Legacy refused",
-            releases_volume=env_dirs["releases_volume"],
-            inputs_volume=env_dirs["inputs_volume"],
-            changes_volume=env_dirs["changes_volume"],
-        )
+    # Legacy agent_native_settings key is refused with exact reason_templates.legacy for set and clear
+    expected_legacy = draft_change._legacy_agent_native_message()
+    assert expected_legacy == (
+        "agent_native_settings is removed; move its keys under agent_native_config.claude_code.managed_settings"
+    )
+    for bad_op in (
+        {"op": "set_harness_setting", "agent": "CODING_AGENT_CLAUDE_CODE", "key": "agent_native_settings", "value": {"a": 1}},
+        {"op": "clear_harness_setting", "agent": "CODING_AGENT_CLAUDE_CODE", "key": "agent_native_settings"},
+    ):
+        with pytest.raises(ValueError, match=re.escape(expected_legacy)):
+            draft_change.draft_change(
+                action="edit_coding_agent_config",
+                env=ENV,
+                change_id="cac-legacy-refused",
+                base_release=env_dirs["base_release"],
+                installed_digest=env_dirs["installed_digest"],
+                edits_json=json.dumps({"ops": [bad_op]}),
+                by="admin@example.com",
+                note="Legacy refused",
+                releases_volume=env_dirs["releases_volume"],
+                inputs_volume=env_dirs["inputs_volume"],
+                changes_volume=env_dirs["changes_volume"],
+            )
 
     # 2. clear_harness_setting, remove_mcp_server (MCP kill), set_mcp_servers, remove_skill, set_skills,
     #    clear_smart_defaults, disable_agent, enable_agent

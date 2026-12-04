@@ -620,70 +620,6 @@
       "expected_reason": "model_providers.Databricks is reserved by Unity Gateway: Unity Gateway sets it in requirements.toml, so a value here has no effect."
     },
     {
-      "id": "codex_config_number_range_int_2pow63_refused",
-      "agent": "CODING_AGENT_CODEX",
-      "variant": "codex",
-      "section": "config",
-      "path": "history.max_bytes",
-      "value": 9223372036854775808,
-      "active_features": [
-        "models"
-      ],
-      "policy_tiers": [
-        "standard"
-      ],
-      "expected_decision": "refuse",
-      "expected_reason": "history.max_bytes must be a finite number with |value| < 2^63 (Codex TOML 64-bit integer bound)"
-    },
-    {
-      "id": "codex_config_number_range_neg_int_2pow63_refused",
-      "agent": "CODING_AGENT_CODEX",
-      "variant": "codex",
-      "section": "config",
-      "path": "history.max_bytes",
-      "value": -9223372036854775808,
-      "active_features": [
-        "models"
-      ],
-      "policy_tiers": [
-        "standard"
-      ],
-      "expected_decision": "refuse",
-      "expected_reason": "history.max_bytes must be a finite number with |value| < 2^63 (Codex TOML 64-bit integer bound)"
-    },
-    {
-      "id": "codex_config_number_range_float_1e300_refused",
-      "agent": "CODING_AGENT_CODEX",
-      "variant": "codex",
-      "section": "config",
-      "path": "history.max_bytes",
-      "value": 1e+300,
-      "active_features": [
-        "models"
-      ],
-      "policy_tiers": [
-        "standard"
-      ],
-      "expected_decision": "refuse",
-      "expected_reason": "history.max_bytes must be a finite number with |value| < 2^63 (Codex TOML 64-bit integer bound)"
-    },
-    {
-      "id": "codex_config_integral_float_allowed",
-      "agent": "CODING_AGENT_CODEX",
-      "variant": "codex",
-      "section": "config",
-      "path": "history.max_bytes",
-      "value": 2.0,
-      "active_features": [
-        "models"
-      ],
-      "policy_tiers": [
-        "standard"
-      ],
-      "expected_decision": "allow",
-      "expected_reason": null
-    },
-    {
       "id": "codex_config_depth4_refused",
       "agent": "CODING_AGENT_CODEX",
       "variant": "codex",
@@ -959,6 +895,134 @@
         "disabled",
         "cached"
       ],
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "allow",
+      "expected_reason": null
+    },
+    {
+      "id": "codex_config_number_range_max_safe_int_allowed",
+      "agent": "CODING_AGENT_CODEX",
+      "variant": "codex",
+      "section": "config",
+      "path": "history.max_bytes",
+      "value": 9007199254740991,
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "allow",
+      "expected_reason": null
+    },
+    {
+      "id": "codex_config_number_range_min_safe_int_allowed",
+      "agent": "CODING_AGENT_CODEX",
+      "variant": "codex",
+      "section": "config",
+      "path": "history.max_bytes",
+      "value": -9007199254740991,
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "allow",
+      "expected_reason": null
+    },
+    {
+      "id": "codex_config_number_range_2pow53_refused",
+      "agent": "CODING_AGENT_CODEX",
+      "variant": "codex",
+      "section": "config",
+      "path": "history.max_bytes",
+      "value": 9007199254740992,
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "refuse",
+      "expected_reason": "history.max_bytes must be a finite number with |value| <= 2^53 - 1 (9007199254740991)"
+    },
+    {
+      "id": "codex_config_number_range_neg_2pow53_refused",
+      "agent": "CODING_AGENT_CODEX",
+      "variant": "codex",
+      "section": "config",
+      "path": "history.max_bytes",
+      "value": -9007199254740992,
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "refuse",
+      "expected_reason": "history.max_bytes must be a finite number with |value| <= 2^53 - 1 (9007199254740991)"
+    },
+    {
+      "id": "codex_config_number_range_2pow63_minus_1_refused",
+      "agent": "CODING_AGENT_CODEX",
+      "variant": "codex",
+      "section": "config",
+      "path": "history.max_bytes",
+      "value": 9223372036854775807,
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "refuse",
+      "expected_reason": "history.max_bytes must be a finite number with |value| <= 2^53 - 1 (9007199254740991)"
+    },
+    {
+      "id": "codex_config_number_range_float_above_2pow53_refused",
+      "agent": "CODING_AGENT_CODEX",
+      "variant": "codex",
+      "section": "config",
+      "path": "history.max_bytes",
+      "value": 1e+16,
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "refuse",
+      "expected_reason": "history.max_bytes must be a finite number with |value| <= 2^53 - 1 (9007199254740991)"
+    },
+    {
+      "id": "codex_config_number_range_float_1e300_refused",
+      "agent": "CODING_AGENT_CODEX",
+      "variant": "codex",
+      "section": "config",
+      "path": "history.max_bytes",
+      "value": 1e+300,
+      "active_features": [
+        "models"
+      ],
+      "policy_tiers": [
+        "standard"
+      ],
+      "expected_decision": "refuse",
+      "expected_reason": "history.max_bytes must be a finite number with |value| <= 2^53 - 1 (9007199254740991)"
+    },
+    {
+      "id": "codex_config_integral_float_allowed",
+      "agent": "CODING_AGENT_CODEX",
+      "variant": "codex",
+      "section": "config",
+      "path": "history.max_bytes",
+      "value": 2.0,
       "active_features": [
         "models"
       ],

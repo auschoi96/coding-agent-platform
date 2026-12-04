@@ -264,6 +264,17 @@ CODEX_REQUIREMENTS_MEMBER = "policies/codex/standard/requirements.toml"
 AGENT_NATIVE_OWNERSHIP_MEMBER = "ops/cap_kit_ops/data/agent_native_ownership.json"
 HARNESS_SETTING_KEYS = frozenset({"http_headers", "smart_routing", "tracing", "agent_native_config"})
 LEGACY_AGENT_NATIVE_KEY = "agent_native_settings"
+_EVALS_OWNERSHIP_PATH = Path(__file__).resolve().parent / "data" / "agent_native_ownership.json"
+_LEGACY_AGENT_NATIVE_MSG_CACHE: str | None = None
+
+
+def _legacy_agent_native_message() -> str:
+    """Return reason_templates.legacy from the evals wheel's byte-pinned agent_native_ownership.json."""
+    global _LEGACY_AGENT_NATIVE_MSG_CACHE
+    if _LEGACY_AGENT_NATIVE_MSG_CACHE is None:
+        spec = json.loads(_EVALS_OWNERSHIP_PATH.read_text(encoding="utf-8"))
+        _LEGACY_AGENT_NATIVE_MSG_CACHE = str(spec["reason_templates"]["legacy"])
+    return _LEGACY_AGENT_NATIVE_MSG_CACHE
 SKILL_MD_PATH_RE = re.compile(r"^skills/([a-z0-9][a-z0-9-]*)/v([1-9][0-9]*)/([a-z0-9][a-z0-9-]*)/SKILL\.md$")
 MAX_MCP_SERVER_FQN_LEN = 255
 KIT_DEFAULT_MODEL_SERVICES = frozenset({"coding_default", "coding_fast", "coding_codex"})
@@ -2128,10 +2139,7 @@ def _parse_edit_coding_agent_config_payload(edits_json: str) -> list[dict[str, A
             if not isinstance(entry["agent"], str) or not AGENT_NAME_RE.fullmatch(entry["agent"]):
                 raise ValueError(f"{where}: invalid agent {entry['agent']!r}")
             if entry["key"] == LEGACY_AGENT_NATIVE_KEY:
-                raise ValueError(
-                    f"{where}: agent_native_settings is removed; use key 'agent_native_config' with "
-                    f"{{'claude_code': {{'managed_settings': ...}}}}"
-                )
+                raise ValueError(f"{where}: {_legacy_agent_native_message()}")
             if entry["key"] not in HARNESS_SETTING_KEYS:
                 raise ValueError(f"{where}: invalid setting key {entry['key']!r}; expected {sorted(HARNESS_SETTING_KEYS)}")
             if _type_tag(entry["value"]) != "dict":
@@ -2143,9 +2151,7 @@ def _parse_edit_coding_agent_config_payload(edits_json: str) -> list[dict[str, A
             if not isinstance(entry["agent"], str) or not AGENT_NAME_RE.fullmatch(entry["agent"]):
                 raise ValueError(f"{where}: invalid agent {entry['agent']!r}")
             if entry["key"] == LEGACY_AGENT_NATIVE_KEY:
-                raise ValueError(
-                    f"{where}: agent_native_settings is removed; use key 'agent_native_config'"
-                )
+                raise ValueError(f"{where}: {_legacy_agent_native_message()}")
             if entry["key"] not in HARNESS_SETTING_KEYS:
                 raise ValueError(f"{where}: invalid setting key {entry['key']!r}; expected {sorted(HARNESS_SETTING_KEYS)}")
         elif op in ("add_mcp_server", "remove_mcp_server", "add_skill", "remove_skill"):

@@ -798,7 +798,28 @@ verify_codex_config() {  # verify_codex_config <staged config.toml>: pre-write c
   (cd "$probe_cwd" && CODEX_HOME="$probe_home" "$codex_bin" mcp list >/dev/null 2>"$STAGE/codex-check.err") || rc=$?
   rm -rf "$probe_home" "$probe_cwd"
   if [ "$rc" != 0 ]; then
-    err_line=$(awk 'NF {print; exit}' "$STAGE/codex-check.err" | tr -d '\r' | head -c 300)
+    err_line=$(awk '
+      { sub(/\r$/, ""); sub(/^[[:space:]]+/, "") }
+      /^WARNING:/ { next }
+      /^$/ { in_caused = 0; next }
+      /^Caused by:/ {
+        rest = $0
+        sub(/^Caused by:[[:space:]]*/, "", rest)
+        if (rest != "") { caused = rest; in_caused = 0 }
+        else { in_caused = 1 }
+        next
+      }
+      in_caused {
+        if (caused == "" || $0 ~ /^[0-9]+:[[:space:]]*/) {
+          line = $0
+          sub(/^[0-9]+:[[:space:]]*/, "", line)
+          caused = line
+        }
+        next
+      }
+      !first { first = $0 }
+      END { if (caused != "") print caused; else if (first != "") print first }
+    ' "$STAGE/codex-check.err" | head -c 300)
     [ -n "$err_line" ] || err_line="exit status $rc"
     CODEX_CHECK_ERR="the admin's Codex settings were rejected by Codex $ver: $err_line; kept the previous settings"
     return 1

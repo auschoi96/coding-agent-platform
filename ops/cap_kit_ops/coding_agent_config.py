@@ -262,7 +262,7 @@ def check_agent_native_section(
     codex_version = str(req_schema.get("codex_version", "0.166.0"))
     req_aliases = req_schema.get("aliases") or {}
     max_depth = int(spec.get("codex_max_depth", 3))
-    num_limit = int(spec.get("codex_number_abs_limit_exclusive", 2**63))
+    num_limit = int(spec.get("codex_number_abs_limit_exclusive", 2**53))
 
     ug_reserved_rules = [r for r in ug_rules if r["class"] == "reserved"]
     ug_cond_rules = [

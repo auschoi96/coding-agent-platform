@@ -998,7 +998,7 @@ def test_codex_agent_native_config_hardening_no_duplicate_errors() -> None:
     }
     errs = _validate(cfg)
     assert len(errs) == 6, errs
-    assert any("history.max_bytes must be a finite number with |value| < 2^63" in e for e in errs)
+    assert any("history.max_bytes must be a finite number with |value| <= 2^53 - 1" in e for e in errs)
     assert any("a.b.c.d exceeds maximum Codex TOML table nesting depth (3)" in e for e in errs)
     assert any("feature_requirements is a legacy alias in Codex 0.166.0; use `features` instead" in e for e in errs)
     assert any("experimental_network is a legacy alias in Codex 0.166.0; use `network_proxy` instead" in e for e in errs)

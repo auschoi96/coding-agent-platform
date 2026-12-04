@@ -290,24 +290,66 @@ exit 0
     probe_txt = (tmp_path / "pass" / "probe.log").read_text(encoding="utf-8").strip()
     assert probe_txt == "ARGS=mcp list CWD_COUNT=0 HAS_CFG=1", probe_txt
 
-    # 2. Failing codex: rejects ALL /etc/codex/* (keeping Claude files!), prints exact notice
+    # 2. Failing codex with /tmp WARNING first + Caused by: block -> skips WARNING and quotes the real error
     res_fail = _run_case(
         "fail",
         """#!/usr/bin/env bash
 if [ "${{1:-}}" = "--version" ]; then echo "codex-cli 0.166.0"; exit 0; fi
-echo 'Error: invalid type: integer `42`, expected enum ReasoningEffort' >&2
-echo "second line ignored" >&2
+echo 'WARNING: proceeding, even though we could not create PATH aliases under temporary dir "/tmp/probe"' >&2
+echo 'Error loading config.toml' >&2
+echo '' >&2
+echo 'Caused by:' >&2
+echo '    invalid type: integer `42`, expected a string' >&2
 exit 1
 """,
     )
     assert (
         "NOTIFY:the admin's Codex settings were rejected by Codex 0.166.0: "
-        "Error: invalid type: integer `42`, expected enum ReasoningEffort; kept the previous settings"
+        "invalid type: integer `42`, expected a string; kept the previous settings"
         in res_fail.stdout
     ), res_fail.stdout
+    assert "WARNING:" not in res_fail.stdout
     assert "AFTER_WANTED=|/etc/claude-code/managed-settings.d/52-cap-agent-native.json" in res_fail.stdout
     assert "AFTER_CHANGED=|/etc/claude-code/managed-settings.d/52-cap-agent-native.json" in res_fail.stdout
     assert "AFTER_STALE=\n" in res_fail.stdout
+
+    # 2a. Multi-cause numbered chain after WARNING: picks the deepest root cause line
+    res_chain = _run_case(
+        "fail_chain",
+        """#!/usr/bin/env bash
+if [ "${{1:-}}" = "--version" ]; then echo "codex-cli 0.166.0"; exit 0; fi
+echo 'WARNING: proceeding, even though we could not create PATH aliases under "/tmp"' >&2
+echo 'Error: failed to load config' >&2
+echo '' >&2
+echo 'Caused by:' >&2
+echo '    0: could not parse /tmp/config.toml' >&2
+echo '    1: invalid type: integer `42`, expected enum ReasoningEffort' >&2
+exit 1
+""",
+    )
+    assert (
+        "NOTIFY:the admin's Codex settings were rejected by Codex 0.166.0: "
+        "invalid type: integer `42`, expected enum ReasoningEffort; kept the previous settings"
+        in res_chain.stdout
+    ), res_chain.stdout
+    assert "WARNING:" not in res_chain.stdout
+
+    # 2aa. Fallback when there is WARNING + non-Caused-by error: skips WARNING and uses first non-WARNING line
+    res_fallback = _run_case(
+        "fail_fallback",
+        """#!/usr/bin/env bash
+if [ "${{1:-}}" = "--version" ]; then echo "codex-cli 0.166.0"; exit 0; fi
+echo 'WARNING: proceeding, even though we could not create PATH aliases under "/tmp"' >&2
+echo 'Error: unknown variant `bogus`' >&2
+exit 1
+""",
+    )
+    assert (
+        "NOTIFY:the admin's Codex settings were rejected by Codex 0.166.0: "
+        "Error: unknown variant `bogus`; kept the previous settings"
+        in res_fallback.stdout
+    ), res_fallback.stdout
+    assert "WARNING:" not in res_fallback.stdout
 
     # 2b. Failing codex when ONLY Codex files changed: returns 0 without calling machine_sudo or writing anything
     only_dir = tmp_path / "fail_codex_only"

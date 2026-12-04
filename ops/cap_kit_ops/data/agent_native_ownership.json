@@ -724,7 +724,7 @@
     "codex_alias": "{path} is a legacy alias in Codex {version}; use `{canonical}` instead",
     "codex_unknown_key": "Codex {version} doesn't recognize {path}",
     "codex_type_error": "{path} has invalid value for Codex {version}: expected {expected}",
-    "codex_number_range": "{path} must be a finite number with |value| < 2^63 (Codex TOML 64-bit integer bound)",
+    "codex_number_range": "{path} must be a finite number with |value| <= 2^53 - 1 (9007199254740991)",
     "codex_max_depth": "{path} exceeds maximum Codex TOML table nesting depth ({max_depth})"
   },
   "feature_labels": {
@@ -732,7 +732,7 @@
     "tracing": "tracing",
     "smart_routing": "smart routing"
   },
-  "codex_number_abs_limit_exclusive": 9223372036854775808,
+  "codex_number_abs_limit_exclusive": 9007199254740992,
   "codex_config_aliases": {
     "codex_version": "0.166.0",
     "upstream_repo": "openai/codex",

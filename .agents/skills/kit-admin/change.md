@@ -336,7 +336,7 @@ tracing configuration, a metastore admin's), and `agent_native_config`:
 Nothing new to turn on: the **Unity Gateway Managed Configuration** preview is already a kit prerequisite (`docs/prerequisites.md`).
 The legacy flat `agent_native_settings` key is refused with a migration message. Unity Gateway reserved keys, active
 conditionally reserved keys, kit-owned policy scalars/tables, expanding Claude arrays (`permissions.allow`,
-`allowedMcpServers`, `strictKnownMarketplaces`, etc.), Codex numbers with `|v| >= 2^63`, Codex tables deeper than 3 levels,
+`allowedMcpServers`, `strictKnownMarketplaces`, etc.), Codex numbers with `|v| > 2^53 - 1`, Codex tables deeper than 3 levels,
 Codex arrays of tables (such as `remote_sandbox_config` and `network_proxy.header_injections`), Codex requirements legacy
 aliases (`feature_requirements`, `experimental_network`), and unknown or mistyped Codex requirements keys (checked against
 the pinned Codex 0.166.0 schema at every nesting level) are refused at validation time so admin settings cannot loosen the

@@ -42,7 +42,10 @@ def test_metadata_and_limits() -> None:
     assert data["legacy_key"] == "agent_native_settings"
     assert "legacy_migration_message" not in data
     assert "agent_native_config.claude_code.managed_settings" in data["reason_templates"]["legacy"]
-    assert data["codex_number_abs_limit_exclusive"] == 2**63
+    assert data["codex_number_abs_limit_exclusive"] == 2**53
+    # Byte-identity pin: evals wheel copy must equal ops authoritative copy byte-for-byte.
+    evals_copy = REPO / "evals" / "harbor" / "cap_harbor" / "data" / "agent_native_ownership.json"
+    assert evals_copy.read_bytes() == DATA_PATH.read_bytes()
     assert data["agents"] == {
         "CODING_AGENT_CLAUDE_CODE": {"variant": "claude_code", "sections": ["managed_settings"]},
         "CODING_AGENT_CODEX": {"variant": "codex", "sections": ["config", "requirements"]},
