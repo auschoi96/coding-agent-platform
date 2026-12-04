@@ -233,8 +233,9 @@ their lines from the file. Then:
   ```
 - **The unified trace table (required).** The gateway logs every request there, and Unity Gateway managed tracing
   (`tracing.enabled: true`) is on by default in new installs: prompts, tool inputs/outputs, and replies are stored in Unity Catalog
-  (`KIT_TRACE_TABLE`). Managed tracing applies to sessions launched through `ug claude` and `ug codex`; a bare `claude` or `codex`
-  isn't traced. The kit's session views, online evals and dashboard pages read this table. If pre-flight check 14 printed `not set up`, an account admin turns on the "Enhanced
+  (`KIT_TRACE_TABLE`). Claude Code is traced when launched through `ug claude` (a bare `claude` isn't). For Codex, `ug configure`
+  also points `~/.codex/config.toml` at a per-user relay service, so every Codex session on the machine is traced: `ug codex`,
+  bare `codex`, and the Codex app. The kit's session views, online evals and dashboard pages read this table. If pre-flight check 14 printed `not set up`, an account admin turns on the "Enhanced
   Unity Gateway" preview (account console > Previews), then a metastore admin sets the table up: AI Gateway > Govern > Traces > Set up
   tracing, with a catalog and schema; check 14 then prints its name for `KIT_TRACE_TABLE`. If check 14's `account users` line printed
   `false`, its owner or a metastore admin grants `cap-ci` read on it:
@@ -904,8 +905,9 @@ kill switch still apply. CI runs it on Linux (`.github/workflows/installer.yml`)
    `UG_SKIP_OS_SETTINGS=1`, which sets up the workspace's models, MCP servers and skills and writes nothing machine-wide: `ug`'s
    workspace policy (`/etc/unitygateway/managed-settings.json`) and its Claude Code and Codex managed settings stay unwritten, so the
    policy files below are the only machine-wide files the kit writes (`ug`'s guide: `managed_settings_skipped` in
-   `src/ucode/managed_files.py` at `ug.commit`). With tracing on, even under `UG_SKIP_OS_SETTINGS=1`, `ug configure` also installs a
-   per-user LaunchAgent (macOS) or systemd user unit (Linux) for the Codex desktop OTLP relay. Then the policy files, machine-wide with `sudo`, and only those that differ from what's
+   `src/ucode/managed_files.py` at `ug.commit`). With tracing on, even under `UG_SKIP_OS_SETTINGS=1`, `ug configure` also points
+   `~/.codex/config.toml` at a per-user LaunchAgent (macOS) or systemd user unit (Linux) relay service, so `ug codex`, bare `codex`,
+   and the Codex app are all traced. Then the policy files, machine-wide with `sudo`, and only those that differ from what's
    there:
 
    | Tool | Files from the volume (the repository's paths) | Where they go |

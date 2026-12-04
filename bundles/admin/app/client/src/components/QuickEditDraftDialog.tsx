@@ -955,8 +955,9 @@ export function QuickEditDraftDialog({
                     <AlertTitle className="text-xs font-semibold">Tracing</AlertTitle>
                     <AlertDescription className="text-[11px] space-y-1">
                       <p>
-                        Stores prompts, tool inputs/outputs, and replies in the workspace unified trace table for
-                        ug-launched sessions.
+                        Stores prompts, tool inputs/outputs, and replies in the workspace unified trace table: Claude
+                        Code via <code>ug claude</code> (not bare <code>claude</code>), and every Codex session (
+                        <code>ug codex</code>, bare <code>codex</code>, and the Codex app).
                       </p>
                       <p>{HARNESS_TRACING_METASTORE_WARNING}</p>
                     </AlertDescription>

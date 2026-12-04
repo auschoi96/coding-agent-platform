@@ -351,6 +351,7 @@ describe('QuickEditDraftDialog', () => {
     ).replace(/&#x27;|&#39;/g, "'");
     expect(tracingHtml).toContain('quick-tracing-control');
     expect(tracingHtml).toContain('Stores prompts, tool inputs/outputs, and replies');
+    expect(tracingHtml).toContain('bare <code>codex</code>, and the Codex app');
     expect(tracingHtml).toContain(HARNESS_TRACING_METASTORE_WARNING);
     expect(tracingHtml).not.toContain('Experimental / Untested Setting');
     expect(tracingHtml).not.toContain('X-Custom-Header');
