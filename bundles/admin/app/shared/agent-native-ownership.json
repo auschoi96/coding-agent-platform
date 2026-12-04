@@ -440,144 +440,173 @@
           {
             "path": "model",
             "tier": "gateway",
-            "reason": "Owned by default_models.default_model (rendered into 50-cap-gateway.json)."
+            "reason": "Owned by default_models.default_model (rendered into 50-cap-gateway.json).",
+            "file": "50-cap-gateway.json"
           },
           {
             "path": "permissions.disableBypassPermissionsMode",
             "tier": "standard",
-            "reason": "Enforced by the kit's 60-cap-standard.json policy tier (cannot be loosened or silently overridden)."
+            "reason": "Enforced by the kit's 60-cap-standard.json policy tier (cannot be loosened or silently overridden).",
+            "file": "60-cap-standard.json"
           },
           {
             "path": "allowManagedHooksOnly",
             "tier": "standard",
-            "reason": "Enforced by the kit's 60-cap-standard.json policy tier (cannot be loosened or silently overridden)."
+            "reason": "Enforced by the kit's 60-cap-standard.json policy tier (cannot be loosened or silently overridden).",
+            "file": "60-cap-standard.json"
           },
           {
             "path": "allowManagedMcpServersOnly",
             "tier": "standard",
-            "reason": "Enforced by the kit's 60-cap-standard.json policy tier (cannot be loosened or silently overridden)."
+            "reason": "Enforced by the kit's 60-cap-standard.json policy tier (cannot be loosened or silently overridden).",
+            "file": "60-cap-standard.json"
           },
           {
             "path": "disableSideloadFlags",
             "tier": "standard",
-            "reason": "Enforced by the kit's 60-cap-standard.json policy tier (cannot be loosened or silently overridden)."
+            "reason": "Enforced by the kit's 60-cap-standard.json policy tier (cannot be loosened or silently overridden).",
+            "file": "60-cap-standard.json"
           },
           {
             "path": "disableClaudeAiConnectors",
             "tier": "standard",
-            "reason": "Enforced by the kit's 60-cap-standard.json policy tier (cannot be loosened or silently overridden)."
+            "reason": "Enforced by the kit's 60-cap-standard.json policy tier (cannot be loosened or silently overridden).",
+            "file": "60-cap-standard.json"
           },
           {
             "path": "disableBundledSkills",
             "tier": "standard",
-            "reason": "Enforced by the kit's 60-cap-standard.json policy tier (cannot be loosened or silently overridden)."
+            "reason": "Enforced by the kit's 60-cap-standard.json policy tier (cannot be loosened or silently overridden).",
+            "file": "60-cap-standard.json"
           },
           {
             "path": "env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
             "tier": "standard",
-            "reason": "Enforced by the kit's 60-cap-standard.json policy tier (disables vendor telemetry)."
+            "reason": "Enforced by the kit's 60-cap-standard.json policy tier (disables vendor telemetry).",
+            "file": "60-cap-standard.json"
           },
           {
             "path": "env.DISABLE_AUTOUPDATER",
             "tier": "standard",
-            "reason": "Enforced by the kit's 60-cap-standard.json policy tier (pins harness versions)."
+            "reason": "Enforced by the kit's 60-cap-standard.json policy tier (pins harness versions).",
+            "file": "60-cap-standard.json"
           },
           {
             "path": "env.MLFLOW_CLAUDE_TRACING_ENABLED",
             "tier": "tracing",
-            "reason": "Enforced by the kit's 65-cap-mlflow-tracing.json policy tier."
+            "reason": "Enforced by the kit's 65-cap-mlflow-tracing.json policy tier.",
+            "file": "65-cap-mlflow-tracing.json"
           },
           {
             "path": "env.MLFLOW_TRACKING_URI",
             "tier": "tracing",
-            "reason": "Enforced by the kit's 65-cap-mlflow-tracing.json policy tier."
+            "reason": "Enforced by the kit's 65-cap-mlflow-tracing.json policy tier.",
+            "file": "65-cap-mlflow-tracing.json"
           },
           {
             "path": "env.MLFLOW_EXPERIMENT_NAME",
             "tier": "tracing",
-            "reason": "Enforced by the kit's 66-cap-mlflow-tracing drop-in."
+            "reason": "Enforced by the kit's 66-cap-mlflow-tracing drop-in.",
+            "file": "66-cap-mlflow-tracing"
           },
           {
             "path": "env.MLFLOW_TRACE_LOCATION",
             "tier": "tracing",
-            "reason": "Enforced by the kit's 66-cap-mlflow-tracing drop-in."
+            "reason": "Enforced by the kit's 66-cap-mlflow-tracing drop-in.",
+            "file": "66-cap-mlflow-tracing"
           }
         ],
         "strict_tier_scalars": [
           {
             "path": "allowManagedPermissionRulesOnly",
             "tier": "strict",
-            "reason": "Enforced by the kit's 70-cap-strict.json policy tier."
+            "reason": "Enforced by the kit's 70-cap-strict.json policy tier.",
+            "file": "70-cap-strict.json"
           },
           {
             "path": "disableRemoteControl",
             "tier": "strict",
-            "reason": "Enforced by the kit's 70-cap-strict.json policy tier."
+            "reason": "Enforced by the kit's 70-cap-strict.json policy tier.",
+            "file": "70-cap-strict.json"
           },
           {
             "path": "remoteControlAtStartup",
             "tier": "strict",
-            "reason": "Enforced by the kit's 70-cap-strict.json policy tier."
+            "reason": "Enforced by the kit's 70-cap-strict.json policy tier.",
+            "file": "70-cap-strict.json"
           },
           {
             "path": "autoUploadSessions",
             "tier": "strict",
-            "reason": "Enforced by the kit's 70-cap-strict.json policy tier."
+            "reason": "Enforced by the kit's 70-cap-strict.json policy tier.",
+            "file": "70-cap-strict.json"
           },
           {
             "path": "enableArtifact",
             "tier": "strict",
-            "reason": "Enforced by the kit's 70-cap-strict.json policy tier."
+            "reason": "Enforced by the kit's 70-cap-strict.json policy tier.",
+            "file": "70-cap-strict.json"
           }
         ],
         "refused_tables": [
           {
             "path": "extraKnownMarketplaces",
             "tier": "standard",
-            "reason": "Plugin marketplaces are locked by 60-cap-standard.json and 65-cap-mlflow-tracing.json."
+            "reason": "Plugin marketplaces are locked by 60-cap-standard.json and 65-cap-mlflow-tracing.json.",
+            "file": "60-cap-standard.json"
           },
           {
             "path": "enabledPlugins",
             "tier": "standard",
-            "reason": "Managed plugins are controlled by 60-cap-standard.json and 65-cap-mlflow-tracing.json."
+            "reason": "Managed plugins are controlled by 60-cap-standard.json and 65-cap-mlflow-tracing.json.",
+            "file": "60-cap-standard.json"
           }
         ],
         "refused_arrays": [
           {
             "path": "permissions.allow",
-            "reason": "Arrays concatenate across managed drop-ins; setting permissions.allow would pre-approve tools and loosen standard/strict tiers."
+            "reason": "Arrays concatenate across managed drop-ins; setting permissions.allow would pre-approve tools and loosen standard/strict tiers.",
+            "tier": "standard/strict"
           },
           {
             "path": "permissions.additionalDirectories",
-            "reason": "Arrays concatenate across managed drop-ins; adding directories expands filesystem trust beyond the workspace and loosens standard/strict tiers."
+            "reason": "Arrays concatenate across managed drop-ins; adding directories expands filesystem trust beyond the workspace and loosens standard/strict tiers.",
+            "tier": "standard/strict"
           },
           {
             "path": "allowedMcpServers",
-            "reason": "Arrays concatenate with 55-cap-mcp.json; manage MCP servers through top-level mcp_servers instead so the governed MCP allowlist cannot be bypassed."
+            "reason": "Arrays concatenate with 55-cap-mcp.json; manage MCP servers through top-level mcp_servers instead so the governed MCP allowlist cannot be bypassed.",
+            "tier": "gateway MCP"
           },
           {
             "path": "strictKnownMarketplaces",
-            "reason": "Arrays concatenate with 60-cap-standard.json ([]); adding entries would silently unlock external plugin marketplaces."
+            "reason": "Arrays concatenate with 60-cap-standard.json ([]); adding entries would silently unlock external plugin marketplaces.",
+            "tier": "standard"
           },
           {
             "path": "prependPlugins",
-            "reason": "Arrays concatenate across managed drop-ins; injecting plugins conflicts with 60-cap-standard.json's locked marketplace policy."
+            "reason": "Arrays concatenate across managed drop-ins; injecting plugins conflicts with 60-cap-standard.json's locked marketplace policy.",
+            "tier": "standard"
           },
           {
             "path": "availableModels",
-            "reason": "Arrays concatenate with 50-cap-gateway.json (and UG conditionally reserves it when models are set); use top-level models instead."
+            "reason": "Arrays concatenate with 50-cap-gateway.json (and UG conditionally reserves it when models are set); use top-level models instead.",
+            "tier": "gateway models"
           },
           {
             "path": "sandbox.excludedCommands",
-            "reason": "Arrays concatenate across managed drop-ins; excluding commands loosens sandbox isolation under standard/strict tiers."
+            "reason": "Arrays concatenate across managed drop-ins; excluding commands loosens sandbox isolation under standard/strict tiers.",
+            "tier": "standard/strict"
           },
           {
             "path": "sandbox.network.allowedDomains",
-            "reason": "Arrays concatenate across managed drop-ins; widening allowed domains loosens network egress under standard/strict tiers."
+            "reason": "Arrays concatenate across managed drop-ins; widening allowed domains loosens network egress under standard/strict tiers.",
+            "tier": "standard/strict"
           },
           {
             "path": "sandbox.filesystem.allowWrite",
-            "reason": "Arrays concatenate across managed drop-ins; widening writable paths loosens filesystem isolation under standard/strict tiers."
+            "reason": "Arrays concatenate across managed drop-ins; widening writable paths loosens filesystem isolation under standard/strict tiers.",
+            "tier": "standard/strict"
           }
         ],
         "allowed_add_only_arrays": [
@@ -613,45 +642,55 @@
         "refused_top_level_keys": [
           {
             "path": "model_catalog_json",
-            "reason": "Owned by the kit's codex-requirements.toml.tftpl (and UG-reserved)."
+            "reason": "Owned by the kit's codex-requirements.toml.tftpl (and UG-reserved).",
+            "file": "codex-requirements.toml.tftpl"
           },
           {
             "path": "allowed_approval_policies",
-            "reason": "Kit standard-tier invariant in codex-requirements.toml.tftpl (verified by clients/install.sh)."
+            "reason": "Kit standard-tier invariant in codex-requirements.toml.tftpl (verified by clients/install.sh).",
+            "file": "codex-requirements.toml.tftpl"
           },
           {
             "path": "allowed_sandbox_modes",
-            "reason": "Kit standard-tier invariant in codex-requirements.toml.tftpl (verified by clients/install.sh)."
+            "reason": "Kit standard-tier invariant in codex-requirements.toml.tftpl (verified by clients/install.sh).",
+            "file": "codex-requirements.toml.tftpl"
           },
           {
             "path": "allow_managed_hooks_only",
-            "reason": "Kit standard-tier invariant in codex-requirements.toml.tftpl (verified by clients/install.sh)."
+            "reason": "Kit standard-tier invariant in codex-requirements.toml.tftpl (verified by clients/install.sh).",
+            "file": "codex-requirements.toml.tftpl"
           },
           {
             "path": "allow_remote_control",
-            "reason": "Kit standard-tier invariant in codex-requirements.toml.tftpl (set to false)."
+            "reason": "Kit standard-tier invariant in codex-requirements.toml.tftpl (set to false).",
+            "file": "codex-requirements.toml.tftpl"
           },
           {
             "path": "check_for_update_on_startup",
-            "reason": "Kit standard-tier invariant in codex-requirements.toml.tftpl (set to false)."
+            "reason": "Kit standard-tier invariant in codex-requirements.toml.tftpl (set to false).",
+            "file": "codex-requirements.toml.tftpl"
           }
         ],
         "refused_tables": [
           {
             "path": "mcp_servers",
-            "reason": "Kit locks [mcp_servers.<kit>.identity] strictly to governed top-level mcp_servers; manage MCP servers there."
+            "reason": "Kit locks [mcp_servers.<kit>.identity] strictly to governed top-level mcp_servers; manage MCP servers there.",
+            "file": "codex-requirements.toml.tftpl"
           },
           {
             "path": "marketplaces",
-            "reason": "Kit standard-tier invariant in codex-requirements.toml.tftpl ([marketplaces] restrict_to_allowed_sources = true)."
+            "reason": "Kit standard-tier invariant in codex-requirements.toml.tftpl ([marketplaces] restrict_to_allowed_sources = true).",
+            "file": "codex-requirements.toml.tftpl"
           },
           {
             "path": "otel",
-            "reason": "Kit standard-tier invariant in codex-requirements.toml.tftpl ([otel] metrics_exporter = \"none\")."
+            "reason": "Kit standard-tier invariant in codex-requirements.toml.tftpl ([otel] metrics_exporter = \"none\").",
+            "file": "codex-requirements.toml.tftpl"
           },
           {
             "path": "feedback",
-            "reason": "Kit standard-tier invariant in codex-requirements.toml.tftpl ([feedback] enabled = false; verified by clients/install.sh)."
+            "reason": "Kit standard-tier invariant in codex-requirements.toml.tftpl ([feedback] enabled = false; verified by clients/install.sh).",
+            "file": "codex-requirements.toml.tftpl"
           }
         ],
         "forbidden_value_substrings": [
@@ -665,14 +704,28 @@
         "refused_tables": [
           {
             "path": "analytics",
-            "reason": "Kit enforces [analytics] enabled = false in managed_config.toml (which outranks config.toml)."
+            "reason": "Kit enforces [analytics] enabled = false in managed_config.toml (which outranks config.toml).",
+            "file": "managed_config.toml.tftpl"
           },
           {
             "path": "mcp_servers",
-            "reason": "Kit registers governed MCP servers in managed_config.toml; manage MCP servers via top-level mcp_servers."
+            "reason": "Kit registers governed MCP servers in managed_config.toml; manage MCP servers via top-level mcp_servers.",
+            "file": "managed_config.toml.tftpl"
           }
         ]
       }
     }
+  },
+  "reason_templates": {
+    "ug_reserved": "{path} is reserved by Unity Gateway: {note}",
+    "ug_conditional": "{path} is reserved by Unity Gateway while {feature} is on: {note}",
+    "kit_owned": "{path} is owned by the kit's {file}: {reason}",
+    "kit_refused_array": "{path} can't be set here, because it would widen the kit's {tier} policy: {reason}",
+    "legacy": "agent_native_settings is removed; move its keys under agent_native_config.claude_code.managed_settings"
+  },
+  "feature_labels": {
+    "models": "model configuration",
+    "tracing": "tracing",
+    "smart_routing": "smart routing"
   }
 }

@@ -18,15 +18,30 @@ export interface UgOwnershipEntry {
   readonly note: string;
 }
 
-export interface KitTieredRule {
+export interface KitOwnedRule {
   readonly path: string;
-  readonly tier: string;
   readonly reason: string;
+  readonly file: string;
+  readonly tier?: string;
+}
+
+export interface KitRefusedArrayRule {
+  readonly path: string;
+  readonly reason: string;
+  readonly tier: string;
 }
 
 export interface KitPathRule {
   readonly path: string;
   readonly reason: string;
+}
+
+export interface AgentNativeReasonTemplates {
+  readonly ug_reserved: string;
+  readonly ug_conditional: string;
+  readonly kit_owned: string;
+  readonly kit_refused_array: string;
+  readonly legacy: string;
 }
 
 export interface AgentNativeOwnershipSpec {
@@ -59,25 +74,27 @@ export interface AgentNativeOwnershipSpec {
   readonly kit_policy: {
     readonly claude_code: {
       readonly managed_settings: {
-        readonly refused_scalars: readonly KitTieredRule[];
-        readonly strict_tier_scalars: readonly KitTieredRule[];
-        readonly refused_tables: readonly KitTieredRule[];
-        readonly refused_arrays: readonly KitPathRule[];
+        readonly refused_scalars: readonly KitOwnedRule[];
+        readonly strict_tier_scalars: readonly KitOwnedRule[];
+        readonly refused_tables: readonly KitOwnedRule[];
+        readonly refused_arrays: readonly KitRefusedArrayRule[];
         readonly allowed_add_only_arrays: readonly KitPathRule[];
       };
     };
     readonly codex: {
       readonly requirements: {
-        readonly refused_top_level_keys: readonly KitPathRule[];
-        readonly refused_tables: readonly KitPathRule[];
+        readonly refused_top_level_keys: readonly KitOwnedRule[];
+        readonly refused_tables: readonly KitOwnedRule[];
         readonly forbidden_value_substrings: readonly string[];
         readonly require_bare_keys: boolean;
       };
       readonly config: {
-        readonly refused_tables: readonly KitPathRule[];
+        readonly refused_tables: readonly KitOwnedRule[];
       };
     };
   };
+  readonly reason_templates: AgentNativeReasonTemplates;
+  readonly feature_labels: Readonly<Record<string, string>>;
 }
 
 export const AGENT_NATIVE_OWNERSHIP_SPEC: AgentNativeOwnershipSpec = ownershipSpecJson;
@@ -85,5 +102,5 @@ export const AGENT_NATIVE_OWNERSHIP_SPEC: AgentNativeOwnershipSpec = ownershipSp
 export const LEGACY_AGENT_NATIVE_SETTINGS_REMOVED_PREFIX = 'agent_native_settings is removed';
 
 export function legacyAgentNativeSettingsError(where: string): string {
-  return `${where}.config.${AGENT_NATIVE_OWNERSHIP_SPEC.legacy_migration_message}`;
+  return `${where}.config.${AGENT_NATIVE_OWNERSHIP_SPEC.reason_templates.legacy}`;
 }

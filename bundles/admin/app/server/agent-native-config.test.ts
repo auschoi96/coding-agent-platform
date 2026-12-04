@@ -171,7 +171,7 @@ describe('E13 validateAgentNativeConfig (design-E13.md §1.2, §3(a), §6)', () 
           value: { claude_code: { managed_settings: { modelPicker: true } } },
           activeFeatures: { models: true, tracing: false, smartRouting: false },
         })
-      ).toThrow(/while models are configured/);
+      ).toThrow(/while model configuration is on/);
 
       // smart_routing active -> refuses env.ANTHROPIC_MODEL; off -> allowed
       expect(() =>
@@ -180,7 +180,7 @@ describe('E13 validateAgentNativeConfig (design-E13.md §1.2, §3(a), §6)', () 
           value: { claude_code: { managed_settings: { env: { ANTHROPIC_MODEL: 'x' } } } },
           activeFeatures: { models: true, tracing: false, smartRouting: true },
         })
-      ).toThrow(/while smart_routing is enabled/);
+      ).toThrow(/while smart routing is on/);
       expect(() =>
         runValidate({
           agent: 'CODING_AGENT_CLAUDE_CODE',
@@ -360,6 +360,26 @@ describe('E13 validateAgentNativeConfig (design-E13.md §1.2, §3(a), §6)', () 
           value: { codex: { config: { note: 'bad\x7fdel' } } },
         })
       ).toThrow(/control character/);
+
+      // Codex TOML 64-bit signed integer range [-2^63, 2^63) (M17 00:11Z rule)
+      expect(() =>
+        runValidate({
+          agent: 'CODING_AGENT_CODEX',
+          value: { codex: { config: { history: { max_bytes: 2 ** 63 } } } },
+        })
+      ).toThrow(/64-bit signed integer range/);
+      expect(() =>
+        runValidate({
+          agent: 'CODING_AGENT_CODEX',
+          value: { codex: { requirements: { custom_limit: -1e20 } } },
+        })
+      ).toThrow(/64-bit signed integer range/);
+      expect(() =>
+        runValidate({
+          agent: 'CODING_AGENT_CODEX',
+          value: { codex: { config: { history: { min_ok: -(2 ** 63), float_ok: 3.14 } } } },
+        })
+      ).not.toThrow();
     });
 
     it('refuses non-bare keys and forbidden substrings (""", \'\'\', danger-full-access) in codex.requirements (§6.2A)', () => {
