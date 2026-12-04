@@ -101,9 +101,10 @@ def test_standard_and_template_invariants_match() -> None:
     """Sync-pair: non-MCP security invariants in standard/requirements.toml and codex-requirements.toml.tftpl must not drift."""
     standard_data = tomllib.loads(STANDARD_TOML.read_text(encoding="utf-8"))
 
-    # Render the template with zero MCP servers by stripping the HCL for-loop block.
+    # Render the template with zero MCP servers by stripping the HCL for-loop and optional admin blocks.
     tpl_text = TEMPLATE_TFTPL.read_text(encoding="utf-8")
-    tpl_text = tpl_text.replace("${environment}", "standard").replace("${admin_top}", "").replace("${admin_tables}", "")
+    tpl_text = tpl_text.replace("${environment}", "standard").replace("${admin_top}", "")
+    tpl_text = re.sub(r"%\{ if admin_tables != \"\" ~\}.*?%\{ endif ~\}", "", tpl_text, flags=re.DOTALL)
     tpl_no_mcp = re.sub(r"%\{ for s in servers \}.*?%\{ endfor \}", "", tpl_text, flags=re.DOTALL)
     template_data = tomllib.loads(tpl_no_mcp)
 

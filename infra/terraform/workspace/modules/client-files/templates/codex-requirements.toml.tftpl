@@ -28,4 +28,5 @@ metrics_exporter = "none"
 # turns it off.
 [feedback]
 enabled = false
-${admin_tables}
+%{ if admin_tables != "" ~}
+${admin_tables}%{ endif ~}

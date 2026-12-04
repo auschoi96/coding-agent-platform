@@ -76,6 +76,26 @@ def test_absent_agent_native_config_omits_52_and_codex_config(tmp_path: Path) ->
     assert "policies/claude/dev/managed-settings.d/52-cap-agent-native.json" not in files
     assert "policies/codex/dev/config.toml" not in files
     assert "policies/codex/dev/requirements.toml" in files
+    # Zero-diff guarantee: with no agent_native_config, requirements.toml must end with a single newline
+    # (no trailing blank line) and match the pre-agent_native_config template output byte-for-byte.
+    req = files["policies/codex/dev/requirements.toml"]
+    assert req.endswith("[feedback]\nenabled = false\n"), repr(req[-60:])
+    assert not req.endswith("\n\n"), repr(req[-60:])
+    assert "\n\n# MCP allowlist:" in req and "\n\n\n# MCP allowlist:" not in req
+    # Cross-check against the exact expected pre-E13 rendering of dev's requirements.toml.
+    tpl = (CLIENT_FILES_DIR / "templates" / "codex-requirements.toml.tftpl").read_text(encoding="utf-8")
+    expected_baseline = (
+        tpl.replace("${environment}", "dev")
+        .replace("${admin_top}", "")
+        .replace('%{ if admin_tables != "" ~}\n${admin_tables}%{ endif ~}\n', "")
+    )
+    expected_baseline = re.sub(
+        r"%\{ for s in servers \}(.*?)%\{ endfor \}",
+        lambda m: m.group(1).replace("${s}", "system-ai-genie_one_mcp"),
+        expected_baseline,
+        flags=re.DOTALL,
+    )
+    assert req == expected_baseline
 
 
 def test_claude_52_dropin_renders_only_admin_managed_settings(tmp_path: Path) -> None:
