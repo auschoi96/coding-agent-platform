@@ -1196,4 +1196,123 @@ describe('ChangeSetPage full applied inputs digest', () => {
     expect(html).toContain('Value Δ = +14.0 points [+3.2, +24.8]');
     expect(html).toContain('Better = the 95% interval is above 0, not a size.');
   });
+
+  it('Q4: places Approve and apply directly under The plan, in plain words, keeps red banners first + expandRawByDefault, and collapses secondary panels by default', () => {
+    const cleanFiles: ChangeSetFilesResponse = {
+      changeId: 'chg-q4',
+      totalBytes: 20,
+      truncatedFileList: false,
+      files: [
+        {
+          path: 'skills/triage/v1/triage/SKILL.md',
+          op: 'add',
+          mode: '100644',
+          sizeBytes: 20,
+          sha256: SAMPLE_SHA,
+          verified: true,
+          integrityMismatch: false,
+          binary: false,
+          truncated: false,
+          refusedReason: null,
+          content: '# clean skill\n',
+        },
+      ],
+    };
+    jsonState.set('/api/cc/change-sets/chg-q4?n=0', {
+      data: {
+        ...BASE_DETAIL,
+        change: { ...BASE_DETAIL.change, id: 'chg-q4' },
+        plan: {
+          ...BASE_DETAIL.plan!,
+          stages: {
+            workspace: {
+              counts: { delete: 1, update: 1 },
+              deletes_and_replaces: ['delete databricks_file.clients["x"]'],
+              access: ['update databricks_grants.schema_evals'],
+            },
+          },
+          envelopeStages: {
+            workspace: ['delete databricks_file.clients["x"]', 'update databricks_grants.schema_evals'],
+          },
+        },
+      },
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+    jsonState.set('/api/cc/changes/chg-q4/files', {
+      data: cleanFiles,
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+
+    const html = renderPage('chg-q4');
+    const planIdx = html.indexOf('data-testid="change-set-plan-panel"');
+    const approveIdx = html.indexOf('data-testid="change-set-approve-panel"');
+    const whatIdx = html.indexOf('data-testid="change-set-what-changes-details"');
+    const filesIdx = html.indexOf('data-testid="change-set-files-details"');
+    const recordIdx = html.indexOf('data-testid="change-set-install-record-details"');
+
+    // Plan comes first, Approve & apply sits directly under Plan, secondary panels follow collapsed
+    expect(planIdx).toBeGreaterThan(-1);
+    expect(approveIdx).toBeGreaterThan(planIdx);
+    expect(whatIdx).toBeGreaterThan(approveIdx);
+    expect(filesIdx).toBeGreaterThan(whatIdx);
+    expect(recordIdx).toBeGreaterThan(filesIdx);
+
+    // Red access & destructive banners stay FIRST inside the plan panel
+    const accessBannerIdx = html.indexOf('Changes who can do what (1)');
+    const destructiveBannerIdx = html.indexOf('Deletes or replaces (1)');
+    const summaryIdx = html.indexOf('Summary (');
+    expect(accessBannerIdx).toBeGreaterThan(planIdx);
+    expect(destructiveBannerIdx).toBeGreaterThan(accessBannerIdx);
+    expect(summaryIdx).toBeGreaterThan(destructiveBannerIdx);
+
+    // expandRawByDefault stays open when access/destructive changes exist
+    expect(html).toMatch(/<details open=""[^>]*><summary[^>]*><span>Raw envelope/);
+
+    // Secondary details are collapsed by default when there are no file/install alerts
+    expect(html).not.toMatch(/<details open=""[^>]*data-testid="change-set-what-changes-details"/);
+    expect(html).not.toMatch(/<details open=""[^>]*data-testid="change-set-files-details"/);
+    expect(html).not.toMatch(/<details open=""[^>]*data-testid="change-set-install-record-details"/);
+  });
+
+  it('Q4: auto-opens Files in this change set when an integrity mismatch is present', () => {
+    jsonState.set('/api/cc/change-sets/chg-q4-alert?n=0', {
+      data: { ...BASE_DETAIL, change: { ...BASE_DETAIL.change, id: 'chg-q4-alert' } },
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+    jsonState.set('/api/cc/changes/chg-q4-alert/files', {
+      data: {
+        changeId: 'chg-q4-alert',
+        totalBytes: 0,
+        truncatedFileList: false,
+        files: [
+          {
+            path: 'skills/triage/v1/triage/SKILL.md',
+            op: 'modify',
+            mode: '100644',
+            sizeBytes: 12,
+            sha256: SAMPLE_SHA,
+            verified: false,
+            integrityMismatch: true,
+            binary: false,
+            truncated: false,
+            refusedReason: 'SHA-256 mismatch',
+            content: null,
+          },
+        ],
+      } satisfies ChangeSetFilesResponse,
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+
+    const html = renderPage('chg-q4-alert');
+    expect(html).toMatch(/<details open=""[^>]*data-testid="change-set-files-details"/);
+    expect(html).toContain('Attention required');
+  });
 });
