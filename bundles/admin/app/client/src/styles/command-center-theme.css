@@ -1,0 +1,314 @@
+/*
+ * Command Center theme: Databricks palette on AppKit UI tokens
+ * v0.1, 2026-12-04. Companion to command-center-design-kit.md
+ *
+ * Use:    loaded after `@import "@databricks/appkit-ui/styles.css";`
+ * Rule:   this is the only file that holds color values. Components use semantic
+ *         tokens (bg-background, text-muted-foreground, border-border, text-brand, ...).
+ * Dark:   `:root.dark` (0,2,0) beats AppKit 0.84's `@media (prefers-color-scheme: dark)
+ *         :root:not(.light)` rule. Light is the default until dark gets a visual pass.
+ */
+
+:root {
+  color-scheme: light;
+
+  /* ── Databricks palette. Reference only; never used directly in components. ── */
+  --db-lava-600: #ff3621; /* oklch(0.650 0.237 30.3)  brand */
+  --db-lava-500: #ff5f46; /* oklch(0.691 0.199 31.4)  brand on dark */
+  --db-navy-900: #0b2026; /* oklch(0.229 0.029 218.9) */
+  --db-navy-800: #1b3139; /* oklch(0.298 0.031 223.2) */
+  --db-gray-navigation: #303f47; /* oklch(0.358 0.024 231.5) */
+  --db-gray-text: #5a6f77; /* oklch(0.528 0.028 223.0) */
+  --db-gray-lines: #dce0e2; /* oklch(0.904 0.005 228.8) */
+  --db-oat-medium: #eeede9; /* oklch(0.946 0.005 95.1)  */
+  --db-oat-light: #f9f7f4; /* oklch(0.977 0.005 78.3)  */
+  --db-white: #ffffff;
+  --db-blue-600: #2272b4; /* oklch(0.538 0.128 248.2) */
+  --db-green-600: #00a972; /* oklch(0.649 0.144 161.3) */
+  --db-yellow-600: #ffab00; /* oklch(0.803 0.170 73.8)  */
+  --db-maroon-600: #98102a; /* oklch(0.437 0.166 19.3)  */
+
+  /* ── AppKit semantic tokens ── */
+  --background: var(--db-oat-light); /* the page */
+  --foreground: var(--db-navy-900); /* text */
+  --card: var(--db-white);
+  --card-foreground: var(--db-navy-900);
+  --popover: var(--db-white);
+  --popover-foreground: var(--db-navy-900);
+
+  --primary: var(--db-navy-900); /* the one primary action per page */
+  --primary-foreground: var(--db-white);
+  --secondary: var(--db-oat-medium);
+  --secondary-foreground: var(--db-navy-900);
+  --muted: var(--db-oat-medium); /* chips, selected items */
+  --muted-foreground: var(--db-gray-text); /* secondary text, 4.5:1 on card, page and muted */
+  --accent: var(--db-oat-medium); /* hover and selected backgrounds */
+  --accent-foreground: var(--db-navy-900);
+
+  --destructive: var(--db-maroon-600); /* risk and destructive actions */
+  --destructive-foreground: var(--db-white);
+  --success: var(--db-green-600); /* fills, dots and icons only: too light for small text */
+  --success-foreground: var(--db-navy-900);
+  --warning: var(--db-yellow-600); /* fills, dots and icons only: too light for small text */
+  --warning-foreground: var(--db-navy-900);
+
+  --border: var(--db-gray-lines);
+  --input: var(--db-gray-lines);
+  --ring: var(--db-blue-600); /* keyboard focus */
+  --radius: 0.5rem; /* controls 6px, cards 12px with the usual shadcn steps */
+
+  /* ── Command Center additions ── */
+  --brand: var(--db-lava-600); /* "where you are": logo, active nav icon, active tab, current step */
+  --brand-foreground: var(--db-white);
+  --link: var(--db-blue-600);
+  --text-on-muted: var(--db-gray-navigation); /* nav labels and text on --muted surfaces */
+  --rule: var(--db-oat-medium); /* dividers inside a card */
+
+  /* status tints: palette color mixed into the surface, never a new hue */
+  --success-subtle: color-mix(in srgb, var(--success) 10%, var(--card));
+  --success-line: color-mix(in srgb, var(--success) 35%, var(--card));
+  --warning-subtle: color-mix(in srgb, var(--warning) 14%, var(--card));
+  --warning-line: color-mix(in srgb, var(--warning) 45%, var(--card));
+  --destructive-subtle: color-mix(in srgb, var(--destructive) 8%, var(--card));
+  --destructive-line: color-mix(in srgb, var(--destructive) 30%, var(--card));
+  --info-subtle: color-mix(in srgb, var(--link) 8%, var(--card));
+  --info-line: color-mix(in srgb, var(--link) 30%, var(--card));
+
+  /* ordered chart ramp: one hue, five steps, largest series darkest */
+  --chart-ordered-1: var(--foreground);
+  --chart-ordered-2: color-mix(in srgb, var(--foreground) 65%, var(--card));
+  --chart-ordered-3: color-mix(in srgb, var(--foreground) 45%, var(--card));
+  --chart-ordered-4: color-mix(in srgb, var(--foreground) 30%, var(--card));
+  --chart-ordered-5: color-mix(in srgb, var(--foreground) 18%, var(--card));
+
+  /* categorical charts, four series at most plus "other" (no Lava/Rose in charts) */
+  --chart-1: var(--db-navy-900);
+  --chart-2: var(--db-blue-600);
+  --chart-3: var(--db-green-600);
+  --chart-4: var(--db-yellow-600);
+  --chart-5: var(--db-gray-text);
+  --chart-6: var(--chart-ordered-2);
+  --chart-7: var(--chart-ordered-3);
+  --chart-8: var(--chart-ordered-4);
+
+  /* AppKit 0.84 chart tokens mapped to kit ramps so no chart draws AppKit Rose */
+  --chart-cat-1: var(--chart-1);
+  --chart-cat-2: var(--chart-2);
+  --chart-cat-3: var(--chart-3);
+  --chart-cat-4: var(--chart-4);
+  --chart-cat-5: var(--chart-5);
+  --chart-cat-6: var(--chart-6);
+  --chart-cat-7: var(--chart-7);
+  --chart-cat-8: var(--chart-8);
+
+  --chart-seq-1: var(--chart-ordered-5);
+  --chart-seq-2: var(--chart-ordered-4);
+  --chart-seq-3: var(--chart-ordered-3);
+  --chart-seq-4: var(--chart-ordered-2);
+  --chart-seq-5: var(--chart-ordered-1);
+  --chart-seq-6: var(--db-navy-800);
+  --chart-seq-7: var(--db-navy-900);
+  --chart-seq-8: var(--db-navy-900);
+
+  --chart-div-1: var(--db-blue-600);
+  --chart-div-2: color-mix(in srgb, var(--db-blue-600) 70%, var(--card));
+  --chart-div-3: color-mix(in srgb, var(--db-blue-600) 45%, var(--card));
+  --chart-div-4: color-mix(in srgb, var(--db-blue-600) 20%, var(--card));
+  --chart-div-5: color-mix(in srgb, var(--db-maroon-600) 20%, var(--card));
+  --chart-div-6: color-mix(in srgb, var(--db-maroon-600) 45%, var(--card));
+  --chart-div-7: color-mix(in srgb, var(--db-maroon-600) 70%, var(--card));
+  --chart-div-8: var(--db-maroon-600);
+
+  --chart-axis-label: var(--db-gray-text);
+  --chart-axis-title: var(--db-navy-900);
+  --chart-grid: var(--db-gray-lines);
+  --chart-tooltip-bg: var(--db-white);
+
+  --sidebar: var(--db-white);
+  --sidebar-foreground: var(--db-gray-navigation);
+  --sidebar-primary: var(--db-navy-900);
+  --sidebar-primary-foreground: var(--db-white);
+  --sidebar-accent: var(--db-oat-medium); /* active item background */
+  --sidebar-accent-foreground: var(--db-navy-900);
+  --sidebar-border: var(--db-gray-lines);
+  --sidebar-ring: var(--db-blue-600);
+}
+
+:root.dark {
+  color-scheme: dark;
+
+  --background: var(--db-navy-900);
+  --foreground: var(--db-oat-light);
+  --card: var(--db-navy-800);
+  --card-foreground: var(--db-oat-light);
+  --popover: var(--db-navy-800);
+  --popover-foreground: var(--db-oat-light);
+
+  --primary: var(--db-oat-light);
+  --primary-foreground: var(--db-navy-900);
+  --secondary: var(--db-gray-navigation);
+  --secondary-foreground: var(--db-oat-light);
+  --muted: var(--db-gray-navigation);
+  --muted-foreground: color-mix(in srgb, var(--db-oat-light) 68%, var(--db-navy-900)); /* about #ADB2B2 */
+  --accent: var(--db-gray-navigation);
+  --accent-foreground: var(--db-oat-light);
+
+  --destructive: color-mix(in srgb, var(--db-maroon-600) 45%, white); /* about #D1939F */
+  --destructive-foreground: var(--db-navy-900);
+  --success: var(--db-green-600);
+  --success-foreground: var(--db-navy-900);
+  --warning: var(--db-yellow-600);
+  --warning-foreground: var(--db-navy-900);
+
+  --border: var(--db-gray-navigation);
+  --input: var(--db-gray-navigation);
+  --ring: color-mix(in srgb, var(--db-blue-600) 60%, white); /* about #7AAAD2 */
+
+  --brand: var(--db-lava-500);
+  --brand-foreground: var(--db-white);
+  --link: color-mix(in srgb, var(--db-blue-600) 60%, white);
+  --text-on-muted: var(--db-gray-lines);
+  --rule: var(--db-gray-navigation);
+
+  --chart-1: var(--db-oat-light);
+  --chart-2: color-mix(in srgb, var(--db-blue-600) 60%, white);
+  --chart-3: var(--db-green-600);
+  --chart-4: var(--db-yellow-600);
+  --chart-5: color-mix(in srgb, var(--db-oat-light) 68%, var(--db-navy-900));
+  --chart-6: var(--chart-ordered-2);
+  --chart-7: var(--chart-ordered-3);
+  --chart-8: var(--chart-ordered-4);
+
+  --chart-cat-1: var(--chart-1);
+  --chart-cat-2: var(--chart-2);
+  --chart-cat-3: var(--chart-3);
+  --chart-cat-4: var(--chart-4);
+  --chart-cat-5: var(--chart-5);
+  --chart-cat-6: var(--chart-6);
+  --chart-cat-7: var(--chart-7);
+  --chart-cat-8: var(--chart-8);
+
+  --chart-seq-1: var(--chart-ordered-5);
+  --chart-seq-2: var(--chart-ordered-4);
+  --chart-seq-3: var(--chart-ordered-3);
+  --chart-seq-4: var(--chart-ordered-2);
+  --chart-seq-5: var(--chart-ordered-1);
+  --chart-seq-6: var(--db-oat-medium);
+  --chart-seq-7: var(--db-oat-light);
+  --chart-seq-8: var(--db-white);
+
+  --chart-div-1: var(--link);
+  --chart-div-2: color-mix(in srgb, var(--link) 70%, var(--card));
+  --chart-div-3: color-mix(in srgb, var(--link) 45%, var(--card));
+  --chart-div-4: color-mix(in srgb, var(--link) 20%, var(--card));
+  --chart-div-5: color-mix(in srgb, var(--destructive) 20%, var(--card));
+  --chart-div-6: color-mix(in srgb, var(--destructive) 45%, var(--card));
+  --chart-div-7: color-mix(in srgb, var(--destructive) 70%, var(--card));
+  --chart-div-8: var(--destructive);
+
+  --chart-axis-label: var(--muted-foreground);
+  --chart-axis-title: var(--db-oat-light);
+  --chart-grid: var(--db-gray-navigation);
+  --chart-tooltip-bg: var(--db-navy-800);
+
+  --sidebar: var(--db-navy-900);
+  --sidebar-foreground: var(--db-gray-lines);
+  --sidebar-primary: var(--db-oat-light);
+  --sidebar-primary-foreground: var(--db-navy-900);
+  --sidebar-accent: var(--db-gray-navigation);
+  --sidebar-accent-foreground: var(--db-oat-light);
+  --sidebar-border: var(--db-gray-navigation);
+  --sidebar-ring: color-mix(in srgb, var(--db-blue-600) 60%, white);
+  /* the *-subtle, *-line and --chart-ordered-* tokens recompute from the values above */
+}
+
+@theme inline {
+  --color-brand: var(--brand);
+  --color-brand-foreground: var(--brand-foreground);
+  --color-link: var(--link);
+  --color-text-on-muted: var(--text-on-muted);
+  --color-rule: var(--rule);
+  --color-success-subtle: var(--success-subtle);
+  --color-success-line: var(--success-line);
+  --color-warning-subtle: var(--warning-subtle);
+  --color-warning-line: var(--warning-line);
+  --color-destructive-subtle: var(--destructive-subtle);
+  --color-destructive-line: var(--destructive-line);
+  --color-info-subtle: var(--info-subtle);
+  --color-info-line: var(--info-line);
+
+  /* Self-hosted Fontsource families; DM Sans Variable matches @fontsource-variable/dm-sans */
+  --font-sans: 'DM Sans Variable', 'DM Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-mono: 'DM Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+@layer base {
+  body {
+    background-color: var(--background);
+    color: var(--foreground);
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  /* Explicit kit heading scale (28 / 22 / 16 / 15 / 14 / 13), overriding AppKit's 36/30/24 defaults */
+  h1,
+  h2,
+  h3,
+  h4,
+  h5,
+  h6 {
+    font-weight: 600;
+    letter-spacing: -0.01em;
+  }
+
+  h1 {
+    font-size: 1.75rem;
+    line-height: 1.2;
+  }
+
+  h2 {
+    font-size: 1.375rem;
+    line-height: 1.25;
+  }
+
+  h3 {
+    font-size: 1rem;
+    line-height: 1.35;
+  }
+
+  h4 {
+    font-size: 0.9375rem;
+    line-height: 1.35;
+  }
+
+  h5 {
+    font-size: 0.875rem;
+    line-height: 1.4;
+  }
+
+  h6 {
+    font-size: 0.8125rem;
+    line-height: 1.4;
+  }
+
+  p {
+    line-height: 1.45;
+  }
+
+  code,
+  kbd,
+  samp,
+  .font-mono {
+    font-family: var(--font-mono);
+  }
+
+  /* Keyboard focus is always the single blue ring, never the brand color */
+  :focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+    box-shadow: none;
+  }
+}

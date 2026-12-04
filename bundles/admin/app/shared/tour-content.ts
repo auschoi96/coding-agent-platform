@@ -76,7 +76,7 @@ export const TOUR_STOPS: readonly TourStop[] = [
     route: '/',
     opensDrawer: false,
     targetSelector: '[data-tour="value"]',
-    title: 'Value',
+    title: 'Home',
     whatItShows:
       'Whether your coding-agent setup improved real engineering work and at what cost: applied changes beside linked Sandbox eval verdicts, benchmark pass rates by work type, 7-day developer adoption and spend, and session failure clusters.',
     whyItMatters:
@@ -88,10 +88,10 @@ export const TOUR_STOPS: readonly TourStop[] = [
   },
   {
     id: 'overview',
-    route: '/overview',
+    route: '/usage',
     opensDrawer: false,
     targetSelector: '[data-tour="overview"]',
-    title: 'Overview',
+    title: 'Usage — Overview',
     whatItShows:
       'A single-screen health summary: your Getting Started checklist, daily canary test results, gateway request success over the last 24 hours, credential expiration dates, active deployments, and published coding-agent settings.',
     whyItMatters:
@@ -102,10 +102,10 @@ export const TOUR_STOPS: readonly TourStop[] = [
   },
   {
     id: 'fleet',
-    route: '/fleet',
+    route: '/usage?view=fleet',
     opensDrawer: false,
     targetSelector: '[data-tour="fleet"]',
-    title: 'Fleet',
+    title: 'Usage — Fleet',
     whatItShows:
       'Which coding-agent programs (harnesses such as Claude Code or Codex) and versions are calling your gateway, along with 7-day session counts and safety flags.',
     whyItMatters:
@@ -117,10 +117,10 @@ export const TOUR_STOPS: readonly TourStop[] = [
   },
   {
     id: 'models',
-    route: '/parts',
+    route: '/catalog',
     opensDrawer: false,
     targetSelector: '[data-tour="models"]',
-    title: 'Parts & access',
+    title: 'Catalog',
     whatItShows:
       'All four governed parts of your coding-agent setup — Models (with live-versus-repo drift checks and a zero-token add-service form), Tools, versioned Skills, and Harnesses & policy — plus who may call each model service and per-part rollback.',
     whyItMatters:
@@ -135,7 +135,7 @@ export const TOUR_STOPS: readonly TourStop[] = [
     route: '/evals',
     opensDrawer: false,
     targetSelector: '[data-tour="evals"]',
-    title: 'Evaluations',
+    title: 'Evals',
     whatItShows:
       'Test runs that measure how well coding agents solve real tasks in isolated Databricks Sandboxes, compared against your accepted baseline run with plain labels (Better, Safe, Worse, or Broken), plus integrity and code-quality checks.',
     whyItMatters:
@@ -147,10 +147,10 @@ export const TOUR_STOPS: readonly TourStop[] = [
   },
   {
     id: 'benchmarks',
-    route: '/benchmarks',
+    route: '/evals?view=benchmarks',
     opensDrawer: false,
     targetSelector: '[data-tour="benchmarks"]',
-    title: 'Benchmarks',
+    title: 'Evals — Benchmarks',
     whatItShows:
       'A step-by-step wizard that turns real coding sessions from your own work into repeatable, graded benchmark tasks, previews token cost before running, and drafts a change set to adopt passing tasks.',
     whyItMatters:
@@ -162,25 +162,25 @@ export const TOUR_STOPS: readonly TourStop[] = [
   },
   {
     id: 'changes',
-    route: '/change-sets',
+    route: '/changes?view=change-sets',
     opensDrawer: false,
     targetSelector: '[data-tour="changes"]',
-    title: 'Change sets & Changes',
+    title: 'Changes — Change sets',
     whatItShows:
-      'Proposed changes to your kit settings or release on Change sets — each with an exact plan of what would change — plus the chronological audit log of approvals, applies, and recorded credential expiry dates on Changes.',
+      'Proposed changes to your kit settings or release under Changes — each with an exact plan of what would change — plus the chronological audit log of approvals, applies, and recorded credential expiry dates.',
     whyItMatters:
       'Nothing in the kit changes behind your back: every update is written down as a change set, planned first, and applied only after an approver signs off as themselves.',
     oneThingToDo:
       'Open any drafted change set to read its plain-language plan summary before clicking Approve and Apply.',
     emptyMeans:
-      'This is empty on a new install because no post-install changes have been proposed yet; it fills in after you draft a change from Benchmarks, Evaluations, Models, an upgrade notebook run, or the Assistant.',
+      'This is empty on a new install because no post-install changes have been proposed yet; it fills in after you draft a change from Catalog, Evals, an upgrade notebook run, or the Assistant.',
   },
   {
     id: 'deployments',
-    route: '/deployments',
+    route: '/changes?view=deployments',
     opensDrawer: false,
     targetSelector: '[data-tour="deployments"]',
-    title: 'Deployments',
+    title: 'Changes — Deployments',
     whatItShows:
       'The live workspace install record, active release code, deployed workspace bundles, and recent approval and deployment runs.',
     whyItMatters:
@@ -194,11 +194,11 @@ export const TOUR_STOPS: readonly TourStop[] = [
     route: null,
     opensDrawer: true,
     targetSelector: '[data-tour="assistant"]',
-    title: 'Assistant',
+    title: 'Search or ask',
     whatItShows:
-      'An in-app chat guide that reads live kit status as you, explains any page or verdict in plain words, and can draft change proposals as click-to-confirm cards.',
+      'Quick navigation across Home, Usage, Catalog, Evals, and Changes, plus an in-app chat assistant that reads live kit status as you, explains any page or verdict in plain words, and can draft change proposals as click-to-confirm cards.',
     whyItMatters:
-      'You can ask questions or draft routine configuration changes in plain English while keeping full human control — the assistant never approves or applies anything.',
+      'You can jump to any page, ask questions, or draft routine configuration changes in plain English while keeping full human control — the assistant never approves or applies anything.',
     oneThingToDo:
       'Try asking `"What should I do first?"` or `"Check gateway health and upcoming secret expiries"` in the chat box.',
     emptyMeans:
@@ -364,7 +364,7 @@ export interface PagePlainCopyMap {
 
 export const PAGE_PLAIN_COPY: PagePlainCopyMap = {
   value: {
-    title: 'Value',
+    title: 'Home',
     subtitle: 'Did your coding-agent harness improve real engineering work — and at what cost?',
     emptyState: 'No measured engineering outcome yet.',
     headline: {
@@ -376,7 +376,7 @@ export const PAGE_PLAIN_COPY: PagePlainCopyMap = {
     },
   },
   overview: {
-    title: 'Platform Overview',
+    title: 'Usage — Overview',
     subtitle:
       'At-a-glance health for your coding-agent gateway, daily canary tests, software credential expirations, deployments, and published developer settings.',
     emptyState:
@@ -439,7 +439,7 @@ export const PAGE_PLAIN_COPY: PagePlainCopyMap = {
     },
   },
   fleet: {
-    title: 'Fleet',
+    title: 'Usage — Fleet',
     subtitle:
       'Which coding-agent programs (harnesses) and versions are calling your gateway, plus daily session counts and safety flags over the last 7 days.',
     emptyState:
@@ -452,7 +452,7 @@ export const PAGE_PLAIN_COPY: PagePlainCopyMap = {
       'Settings changes reach a developer machine the next time they run `ug configure`, not automatically on launch.',
   },
   models: {
-    title: 'Parts & access',
+    title: 'Catalog',
     subtitle:
       'Governed model services with live-versus-repo drift checks, Unity Catalog tools, versioned skills, harness policy, who may call them, and per-part rollback.',
     emptyState:
@@ -460,25 +460,25 @@ export const PAGE_PLAIN_COPY: PagePlainCopyMap = {
     servicesSubtitle:
       'Live Unity Catalog routing beside saved repository routing, per-user rate limits, fallback models, and who holds permission to call each gateway model service.',
     servicesEmptyState:
-      'No gateway model services are visible yet. Check Deployments to confirm the workspace install completed and granted read access to this app.',
+      'No gateway model services are visible yet. Check Changes (Deployments) to confirm the workspace install completed and granted read access to this app.',
     servicesErrorHint:
-      'Check Deployments to confirm the workspace install completed and granted read access to this app.',
+      'Check Changes (Deployments) to confirm the workspace install completed and granted read access to this app.',
     usageEmptyState:
       'No model service was called in the last 7 days. Token and request counts appear after developers start using `ug`.',
   },
   evals: {
-    title: 'Evaluations',
+    title: 'Evals',
     subtitle:
       'Agent test runs compared against an accepted baseline run (Better, Safe, Worse, or Broken), alongside reward-hack scans, human review queues, and code quality checks.',
     emptyState:
-      'No evaluation run has been compared yet. Add benchmark tasks from your own work on Benchmarks, run an evaluation, and promote a clean run as your baseline so future changes have a trusted reference point.',
+      'No evaluation run has been compared yet. Add benchmark tasks from your own work on Evals (Benchmarks), run an evaluation, and promote a clean run as your baseline so future changes have a trusted reference point.',
     jobsEmptyState:
       'No evaluation jobs ran in the last 7 days. Start a benchmark task run or trigger an evaluation suite to populate this table.',
     baselineExplainer:
       'A baseline is an earlier clean test run that an approver accepted. Each new evaluation compares pass rates and token cost against that baseline to show whether a change made your coding agents better or worse.',
   },
   benchmarks: {
-    title: 'Benchmarks',
+    title: 'Evals — Benchmarks',
     subtitle:
       'Build repeatable evaluation tasks from real coding sessions in your own repositories, preview token cost before running, and propose adopting verified tasks as a change set.',
     emptyState:
@@ -506,11 +506,11 @@ export const PAGE_PLAIN_COPY: PagePlainCopyMap = {
       'No service-principal secret expiration date recorded yet. Record each credential expiration date at creation or rotation time (see `docs/admin-playbook.md` section "Rotating secrets") so the kit alerts you ahead of expiry.',
   },
   changeSets: {
-    title: 'Change sets',
+    title: 'Changes — Change sets',
     subtitle:
       'Proposed updates to kit settings, model access, benchmarks, baselines, or releases — each with an exact plan that an approver reviews before anything changes.',
     emptyState:
-      'No change sets drafted yet. Draft a proposal from Parts & access (models, tools, skills, or access), Benchmarks (adopt a task), Evaluations (promote a baseline), an upgrade notebook run, or the Assistant.',
+      'No change sets drafted yet. Draft a proposal from Catalog (models, tools, skills, or access), Evals (adopt a task or promote a baseline), an upgrade notebook run, or the Assistant.',
     panelSubtitle:
       'A change set writes down a proposed change and runs a dry-run plan first. Open any change set to read its plain-language impact summary, approve it as yourself, and apply it.',
     howItWorks: {
@@ -522,7 +522,7 @@ export const PAGE_PLAIN_COPY: PagePlainCopyMap = {
         {
           id: 'draft',
           title: 'Draft',
-          who: 'You (from Parts & access, Benchmarks, Evals, the upgrade notebook, or the Assistant)',
+          who: 'You (from Catalog, Evals, the upgrade notebook, or the Assistant)',
           summary:
             'You propose one or more changes to the kit. The app writes your proposal as files in a draft change set. Next: open the draft and click Plan.',
         },
@@ -573,44 +573,44 @@ export const PAGE_PLAIN_COPY: PagePlainCopyMap = {
         {
           id: 'models',
           title: 'Models',
-          to: '/parts',
+          to: '/catalog',
           summary:
-            'Add, turn off, restore, or roll back a model service. Next: open Parts & access (Models), then click Add model service, Kill / Restore, or Roll back to earlier version.',
+            'Add, turn off, restore, or roll back a model service. Next: open Catalog (Models), then click Add model service, Kill / Restore, or Roll back to earlier version.',
         },
         {
           id: 'harnesses',
           title: 'Harnesses, model lists & access',
-          to: '/parts?tab=harnesses',
+          to: '/catalog?tab=harnesses',
           summary:
-            'Choose who may use models, which harnesses and models are on, edit harness settings, or offer a `system.ai` model. Next: open Parts & access (Harnesses & policy), then click Edit model access, Edit harnesses, Edit models, Edit harness settings, or Offer system.ai model.',
+            'Choose who may use models, which harnesses and models are on, edit harness settings, or offer a `system.ai` model. Next: open Catalog (Harnesses & policy), then click Edit model access, Edit harnesses, Edit models, Edit harness settings, or Offer system.ai model.',
         },
         {
           id: 'mcp',
           title: 'Tools (MCP)',
-          to: '/parts?tab=mcp',
+          to: '/catalog?tab=mcp',
           summary:
-            'Add, turn off, or roll back a workspace MCP server. Next: open Parts & access (Tools (MCP)), then click Add MCP server, Kill MCP server, or Roll back.',
+            'Add, turn off, or roll back a workspace MCP server. Next: open Catalog (Tools (MCP)), then click Add MCP server, Kill MCP server, or Roll back.',
         },
         {
           id: 'skills',
           title: 'Skills',
-          to: '/parts?tab=skills',
+          to: '/catalog?tab=skills',
           summary:
-            'Upload a new skill version or change which skills are on for developers. Next: open Parts & access (Skills), then upload files or click Edit enabled skills.',
+            'Upload a new skill version or change which skills are on for developers. Next: open Catalog (Skills), then upload files or click Edit enabled skills.',
         },
         {
           id: 'benchmarks',
           title: 'Benchmarks',
-          to: '/benchmarks',
+          to: '/evals?view=benchmarks',
           summary:
-            'Adopt a proved benchmark task from your own work into the eval suite. Next: open Benchmarks, finish a verified task, and click Draft Change in Databricks.',
+            'Adopt a proved benchmark task from your own work into the eval suite. Next: open Evals (Benchmarks), finish a verified task, and click Draft Change in Databricks.',
         },
         {
           id: 'evals',
-          title: 'Evaluations',
+          title: 'Evals',
           to: '/evals',
           summary:
-            'Make a passed evaluation run the new comparison baseline. Next: open Evaluations, pick a passed run, and click Promote to Baseline.',
+            'Make a passed evaluation run the new comparison baseline. Next: open Evals, pick a passed run, and click Promote to Baseline.',
         },
       ],
       assistantRow: {
@@ -621,7 +621,7 @@ export const PAGE_PLAIN_COPY: PagePlainCopyMap = {
         prefillPrompt:
           'Help me draft a change set for a kit setting (for example: turn eval launches from the app on or off, rate limits, model prices, eval suites, or smart defaults). Ask me what I want to change first, show a preview card, and do not draft anything until I confirm.',
         unavailableSummary:
-          "The assistant isn't available to you here, so draft it by hand: turning eval launches from the app on or off, rate limits, model prices, eval suites, or smart defaults. Next: draft the change by hand (below), then return to Change sets to click Plan.",
+          "The assistant isn't available to you here, so draft it by hand: turning eval launches from the app on or off, rate limits, model prices, eval suites, or smart defaults. Next: draft the change by hand (below), then return to Changes to click Plan.",
         manualLine:
           'By hand: use the `kit-admin` skill in your coding agent, or run the `cap-draft-change` Job (for a `kit.yaml` setting, `action` = `edit_inputs`; see `docs/admin-playbook.md`).',
       },
@@ -632,7 +632,7 @@ export const PAGE_PLAIN_COPY: PagePlainCopyMap = {
           summary:
             "Release upgrades update the kit code itself and run in the workspace bootstrap notebook, not from this app. Next: in your workspace, open the bootstrap notebook (`cap-bootstrap-<release>`), set `mode` to `upgrade` and `release` to the new release's anchor, click Run all, then come back here to approve and apply the upgrade it drafts.",
           linkLabel: 'Check installed release',
-          linkTo: '/deployments',
+          linkTo: '/changes?view=deployments',
         },
         {
           id: 'outside',
@@ -673,7 +673,7 @@ export const PAGE_PLAIN_COPY: PagePlainCopyMap = {
     },
   },
   deployments: {
-    title: 'Deployments',
+    title: 'Changes — Deployments',
     subtitle:
       'Live workspace install health, active release anchor and settings digest, deployed workspace bundles, and recent deployment runs.',
     emptyState:
@@ -699,28 +699,28 @@ export const GLOSSARY_TERMS: Readonly<Record<string, GlossaryEntry>> = {
     term: '`ug`',
     meaning:
       'Short for Unity Gateway: the command developers run to start a coding agent signed in through your workspace.',
-    whereYouMeetIt: 'Developer setup, Fleet',
+    whereYouMeetIt: 'Developer setup, Usage',
   },
   gateway: {
     term: 'Gateway',
     meaning:
       'The front door in your workspace that every model request goes through. It applies rate limits and records usage.',
-    whereYouMeetIt: 'Models, Overview',
+    whereYouMeetIt: 'Catalog, Usage',
   },
   model_service: {
     term: 'Model service',
     meaning: 'A named entry in the gateway that coding agents call, with its own rate limits and fallback model.',
-    whereYouMeetIt: 'Models',
+    whereYouMeetIt: 'Catalog',
   },
   kit_catalog: {
     term: 'Kit catalog',
     meaning: 'The Unity Catalog catalog where the kit stores its tables, files, and settings.',
-    whereYouMeetIt: 'Install, Header',
+    whereYouMeetIt: 'Install, Sidebar',
   },
   release: {
     term: 'Release',
     meaning: 'One sealed copy of the kit distributed as a zip file and named by a short code.',
-    whereYouMeetIt: 'Install, Deployments',
+    whereYouMeetIt: 'Install, Changes',
   },
   anchor: {
     term: 'Anchor',
@@ -736,35 +736,34 @@ export const GLOSSARY_TERMS: Readonly<Record<string, GlossaryEntry>> = {
     term: 'Service principal',
     meaning:
       'An identity for software rather than a person. The kit uses four: one deploys changes, one runs health probes, one orchestrates evaluations, and one runs isolated test trials.',
-    whereYouMeetIt: 'Overview, Changes',
+    whereYouMeetIt: 'Usage, Changes',
   },
   command_center: {
     term: 'Command Center',
-    meaning:
-      'This web app (`cap-admin`): Overview, Fleet, Models, Evaluations, Benchmarks, Changes, Change sets, and Deployments.',
+    meaning: 'This web app (`cap-admin`): Home, Usage, Catalog, Evals, and Changes.',
     whereYouMeetIt: 'Everywhere',
   },
   assistant: {
     term: 'Assistant',
     meaning:
       'The chat drawer in the Command Center. It answers questions and drafts change proposals, but it cannot approve or apply changes.',
-    whereYouMeetIt: 'Header (`Ask Assistant`)',
+    whereYouMeetIt: 'Top bar (`Search or ask`)',
   },
   change_set: {
     term: 'Change set',
     meaning:
       'A proposed change to the kit settings or release, written down so a person can read exactly what would change before approving it.',
-    whereYouMeetIt: 'Change sets',
+    whereYouMeetIt: 'Changes',
   },
   plan: {
     term: 'Plan',
     meaning: 'The exact list of workspace updates applying a change set would make, shown before anything happens.',
-    whereYouMeetIt: 'Change sets',
+    whereYouMeetIt: 'Changes',
   },
   approver: {
     term: 'Approver',
     meaning: 'A person in the workspace approvers group. Only a human approver can approve or apply a change set.',
-    whereYouMeetIt: 'Change sets',
+    whereYouMeetIt: 'Changes',
   },
   confirm_word: {
     term: 'Confirm word',
@@ -781,36 +780,36 @@ export const GLOSSARY_TERMS: Readonly<Record<string, GlossaryEntry>> = {
     term: 'Trace table',
     meaning:
       'The Databricks table that records gateway requests, including prompts and responses — treat it as sensitive.',
-    whereYouMeetIt: 'Install, Benchmarks',
+    whereYouMeetIt: 'Install, Evals',
   },
   eval_and_trial: {
     term: 'Test (eval) and trial',
     meaning:
       'An evaluation measures how well a coding agent solves real tasks; a trial is one agent attempt on one task inside an isolated Databricks Sandbox.',
-    whereYouMeetIt: 'Evaluations',
+    whereYouMeetIt: 'Evals',
   },
   benchmark: {
     term: 'Benchmark',
     meaning: 'The collection of repeatable coding tasks taken from your own work and used to test agents.',
-    whereYouMeetIt: 'Benchmarks, Evaluations',
+    whereYouMeetIt: 'Evals',
   },
   baseline: {
     term: 'Baseline',
     meaning:
       'An earlier clean test run that you accepted. New runs are compared against it to produce verdicts such as Better, Safe, Worse, or Broken.',
-    whereYouMeetIt: 'Evaluations',
+    whereYouMeetIt: 'Evals',
   },
   canary: {
     term: 'Canary',
     meaning:
       'A nightly test on default tasks that warns you early if coding agents got worse. It stays off until you turn it on because it spends model tokens.',
-    whereYouMeetIt: 'Overview',
+    whereYouMeetIt: 'Usage',
   },
   probe: {
     term: 'Probe',
     meaning:
       'A small scheduled request that checks the gateway still answers (used by Git and CI setups; in-workspace installs run none by default).',
-    whereYouMeetIt: 'Overview',
+    whereYouMeetIt: 'Usage',
   },
 };
 
@@ -850,7 +849,7 @@ export const TOUR_UI_COPY = {
 export const GETTING_STARTED_UI_COPY = {
   title: 'Getting Started',
   subtitle:
-    'Work through initial setup in order. Completed steps collapse automatically, and you can re-check setup anytime from the Help (?) menu.',
+    'Work through initial setup in order. Completed steps collapse automatically, and you can re-check setup anytime from the account menu.',
   source: 'Workspace install record and kit tables, read as you',
   dismissButton: 'Dismiss checklist',
   recheckButton: 'Re-check',
@@ -939,8 +938,8 @@ export const GETTING_STARTED_ITEMS_META: readonly GettingStartedItemMeta[] = [
     title: 'Install is healthy',
     whyItMatters:
       'Confirms the workspace install finished cleanly and the Command Center is running the expected release.',
-    actionLabel: 'View Deployments',
-    actionPath: '/deployments',
+    actionLabel: 'Open Changes (Deployments)',
+    actionPath: '/changes?view=deployments',
     actionKind: 'route',
   },
   {
@@ -948,8 +947,8 @@ export const GETTING_STARTED_ITEMS_META: readonly GettingStartedItemMeta[] = [
     title: 'Model access is set',
     whyItMatters:
       'Grants your developers or engineering groups permission to call the gateway coding models so `ug` works when they sign in.',
-    actionLabel: 'Open Parts & access',
-    actionPath: '/parts',
+    actionLabel: 'Open Catalog',
+    actionPath: '/catalog',
     actionKind: 'route',
   },
   {
@@ -957,8 +956,8 @@ export const GETTING_STARTED_ITEMS_META: readonly GettingStartedItemMeta[] = [
     title: 'First benchmark task added',
     whyItMatters:
       'Turns a real coding session from your own repositories into a repeatable test task so evaluations measure your actual work.',
-    actionLabel: 'Open Benchmarks',
-    actionPath: '/benchmarks',
+    actionLabel: 'Open Evals (Benchmarks)',
+    actionPath: '/evals?view=benchmarks',
     actionKind: 'route',
   },
   {
@@ -966,7 +965,7 @@ export const GETTING_STARTED_ITEMS_META: readonly GettingStartedItemMeta[] = [
     title: 'A baseline is accepted',
     whyItMatters:
       'Sets a trusted reference run so future model or configuration changes can be judged Better, Safe, Worse, or Broken.',
-    actionLabel: 'Open Evaluations',
+    actionLabel: 'Open Evals',
     actionPath: '/evals',
     actionKind: 'route',
   },
@@ -975,8 +974,8 @@ export const GETTING_STARTED_ITEMS_META: readonly GettingStartedItemMeta[] = [
     title: 'A developer ran a coding agent',
     whyItMatters:
       'Proves end-to-end routing through your workspace gateway with rate limits and usage tracking active.',
-    actionLabel: 'Open Fleet',
-    actionPath: '/fleet',
+    actionLabel: 'Open Usage (Fleet)',
+    actionPath: '/usage?view=fleet',
     actionKind: 'route',
   },
   {
@@ -993,7 +992,7 @@ export const GETTING_STARTED_ITEMS_META: readonly GettingStartedItemMeta[] = [
     title: 'Service-principal secret expiry recorded',
     whyItMatters:
       'Lets the Command Center warn you ahead of time before a deployment or evaluation credential expires.',
-    actionLabel: 'View Changes',
+    actionLabel: 'Open Changes',
     actionPath: '/changes',
     actionKind: 'route',
   },
@@ -1007,7 +1006,7 @@ export const GETTING_STARTED_ITEMS_META: readonly GettingStartedItemMeta[] = [
 export function buildTourGuidePromptSection(): string {
   const cardLines = WELCOME_CARDS.map((card) => `  - ${card.title}: ${card.description}`);
   const stopLines = TOUR_STOPS.map((stop) => {
-    const locationLabel = stop.route ? `\`${stop.route}\`` : 'Assistant drawer';
+    const locationLabel = stop.route ? `\`${stop.route}\`` : 'Search or ask / Assistant drawer';
     return (
       `  - ${stop.title} (${locationLabel}): ${stop.whatItShows} ` +
       `Why it matters: ${stop.whyItMatters} ` +
@@ -1020,7 +1019,8 @@ export function buildTourGuidePromptSection(): string {
   return [
     'First-time admin guide & Command Center tour (shared single source of truth with the UI tour):',
     '- Assume a newcomer may not know kit terms yet: define gateway, harness, benchmark, baseline, change set, approver, canary, and probe in plain words at first use, and explain calmly why pages are empty on a fresh install.',
-    '- Tour & safety boundary: the assistant never starts a tour by itself and never approves or applies changes. If the user wants the interactive UI spotlight tour, tell them they can click "Replay the tour" in the top-right Help (?) menu at any time, and offer a clear conversational walkthrough right here.',
+    '- Tour & safety boundary: the assistant never starts a tour by itself and never approves or applies changes. If the user wants the interactive UI spotlight tour, tell them they can click "Replay tour" in the top-right account menu at any time, and offer a clear conversational walkthrough right here.',
+    '- Command Center navigation: five top-level pages — Home (`/`), Usage (`/usage`), Catalog (`/catalog`), Evals (`/evals`), and Changes (`/changes`).',
     '- What the kit gives an admin:',
     ...cardLines,
     '- Command Center surfaces:',

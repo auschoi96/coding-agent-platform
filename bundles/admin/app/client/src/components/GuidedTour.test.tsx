@@ -228,8 +228,9 @@ describe('GuidedTour & HelpMenu behavioural tests (createRoot + act)', () => {
 
     function PathObserver() {
       const loc = useLocation();
-      opts.onPathChange?.(loc.pathname);
-      return <div data-current-path={loc.pathname} />;
+      const full = `${loc.pathname}${loc.search}`;
+      opts.onPathChange?.(full);
+      return <div data-current-path={full} />;
     }
 
     return mountReact(
@@ -406,7 +407,7 @@ describe('GuidedTour & HelpMenu behavioural tests (createRoot + act)', () => {
     clickElement(recheckItem);
 
     expect(recheckEvents).toHaveLength(1);
-    expect(currentPath).toBe('/overview');
+    expect(currentPath).toBe('/usage');
 
     clearTourSeen('prod_cat', 'alice@example.com', store);
     expect(hasSeenTour('prod_cat', 'alice@example.com', store)).toBe(false);

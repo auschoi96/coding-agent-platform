@@ -73,7 +73,7 @@ export function formatDiffValue(value: unknown, side: 'old' | 'new'): string {
 const SAFE_CHANGE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const SAFE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const EVAL_RUN_ID_RE = /^job-[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-const SAFE_CHANGE_URL_RE = /^\/change-sets\/[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const SAFE_CHANGE_URL_RE = /^\/(?:change-sets|changes)\/[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 const VALID_SSE_TYPES = new Set<AssistantSseEvent['type']>([
   'session',
@@ -137,8 +137,13 @@ export function extractPageContext(pathname: string, search = ''): AssistantPage
   const safePath = pathname.startsWith('/') && !pathname.startsWith('//') ? pathname : '/';
   const ctx: AssistantPageContext = { pathname: safePath };
 
-  if (safePath.startsWith('/change-sets/')) {
-    const rawSegment = safePath.slice('/change-sets/'.length).split('/')[0] ?? '';
+  const changePrefix = safePath.startsWith('/changes/')
+    ? '/changes/'
+    : safePath.startsWith('/change-sets/')
+      ? '/change-sets/'
+      : null;
+  if (changePrefix) {
+    const rawSegment = safePath.slice(changePrefix.length).split('/')[0] ?? '';
     let decoded = rawSegment;
     try {
       decoded = decodeURIComponent(rawSegment);

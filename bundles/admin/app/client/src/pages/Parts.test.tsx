@@ -833,14 +833,12 @@ describe('PartsPage (/parts) — fresh install, drift badge, zero-token form, Me
     mounted.unmount();
   });
 
-  it('redirects /models cleanly to /parts?tab=models (pinned against App.tsx) and pre-filters Benchmarks Step 1 sessions on ?part=skill:release-notes', () => {
+  it('redirects /models cleanly to /catalog?tab=models (pinned against navigation.ts + App.tsx) and pre-filters Benchmarks Step 1 sessions on ?part=skill:release-notes', () => {
     const appSrc = fs.readFileSync(path.resolve(__dirname, '../App.tsx'), 'utf8');
-    const navMatch = /\{\s*path:\s*'\/models'\s*,\s*element:\s*<Navigate\s+to="([^"]+)"(\s+replace)?\s*\/>\s*\}/.exec(
-      appSrc
-    );
-    expect(navMatch, 'expected /models Navigate route in App.tsx').not.toBeNull();
-    expect(navMatch![1]).toBe('/parts?tab=models');
-    expect(Boolean(navMatch![2])).toBe(true);
+    const navSrc = fs.readFileSync(path.resolve(__dirname, '../lib/navigation.ts'), 'utf8');
+    expect(appSrc).toContain('OLD_ROUTE_REDIRECTS.map');
+    expect(appSrc).toContain('<Navigate to={target} replace />');
+    expect(navSrc).toContain("{ from: '/models', toPath: '/catalog', defaultParams: { tab: 'models' } }");
 
     jsonFixtures.set('/api/cc/parts', { loading: false, error: null, data: makeFreshInstallOverview() });
     jsonFixtures.set('/api/cc/parts/coverage', { loading: false, error: null, data: EMPTY_COVERAGE });
@@ -876,15 +874,15 @@ describe('PartsPage (/parts) — fresh install, drift badge, zero-token form, Me
       <MemoryRouter initialEntries={['/models']}>
         <LocProbe />
         <Routes>
-          <Route path="/parts" element={<PartsPage />} />
-          <Route path="/models" element={<Navigate to={navMatch![1]} replace={Boolean(navMatch![2])} />} />
+          <Route path="/catalog" element={<PartsPage />} />
+          <Route path="/models" element={<Navigate to="/catalog?tab=models" replace />} />
         </Routes>
       </MemoryRouter>,
       dom.container
     );
     const probeEl = findElements(dom.container, (el) => el.getAttribute?.('data-testid') === 'loc-probe')[0];
-    expect(probeEl?.textContent).toBe('/parts?tab=models');
-    expect(dom.container.textContent).toContain('Parts & access');
+    expect(probeEl?.textContent).toBe('/catalog?tab=models');
+    expect(dom.container.textContent).toContain('Catalog');
     redirectMount.unmount();
 
     const benchMount = mountReact(

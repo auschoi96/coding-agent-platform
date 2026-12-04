@@ -1,17 +1,20 @@
-import { useEffect, useState, type ReactNode } from 'react';
-import { createBrowserRouter, Navigate, NavLink, Outlet, RouterProvider, useLocation } from 'react-router';
+import { useCallback, useEffect, useState, type CSSProperties } from 'react';
 import {
-  Avatar,
-  AvatarFallback,
+  createBrowserRouter,
+  Navigate,
+  NavLink,
+  Outlet,
+  RouterProvider,
+  useLocation,
+  useParams,
+  useSearchParams,
+} from 'react-router';
+import {
   Button,
   Kbd,
-  Separator,
   Sidebar,
   SidebarContent,
   SidebarFooter,
-  SidebarGroup,
-  SidebarGroupContent,
-  SidebarGroupLabel,
   SidebarHeader,
   SidebarInset,
   SidebarMenu,
@@ -20,108 +23,160 @@ import {
   SidebarProvider,
   SidebarRail,
   SidebarTrigger,
-  Tooltip,
-  TooltipContent,
   TooltipProvider,
-  TooltipTrigger,
 } from '@databricks/appkit-ui/react';
 import {
-  Cpu,
+  BarChart3,
+  Check,
+  Copy,
   FlaskConical,
-  GitPullRequest,
-  History,
+  GitBranch,
+  Home,
   Layers,
-  LayoutDashboard,
-  Rocket,
-  Sparkles,
-  TrendingUp,
-  Users,
+  LayoutGrid,
+  Search,
   type LucideIcon,
 } from 'lucide-react';
-import { Failed, Loading, ThemeToggle } from '@/components/ui';
+import { AccountMenu } from '@/components/AccountMenu';
 import { AssistantDrawer } from '@/components/AssistantDrawer';
+import { CommandPalette } from '@/components/CommandPalette';
 import { CAP_OPEN_ASSISTANT_EVENT } from '@/components/GettingStartedCard';
 import { GuidedTour } from '@/components/GuidedTour';
-import { HelpMenu } from '@/components/HelpMenu';
+import { HubTabs } from '@/components/HubTabs';
 import { KitProvider } from '@/components/KitProvider';
+import { Failed, Loading } from '@/components/ui';
 import { AssistantAvailabilityProvider } from '@/lib/assistant-availability';
 import { shouldToggleAssistantShortcut } from '@/lib/assistant';
 import { useKit } from '@/lib/kit';
+import {
+  buildPreservedRedirectTarget,
+  CHANGES_HUB_TABS,
+  EVALS_HUB_TABS,
+  isNavItemActive,
+  OLD_ROUTE_REDIRECTS,
+  PRIMARY_NAV_ITEMS,
+  resolveHubView,
+  topBarInfoFor,
+  USAGE_HUB_TABS,
+  type NavId,
+} from '@/lib/navigation';
 import { useWarehouseWarmup } from '@/lib/warmup';
-import { ValuePage } from './pages/Value';
-import { OverviewPage } from './pages/Overview';
-import { EvalsPage } from './pages/Evals';
-import { DeploymentsPage } from './pages/Deployments';
-import { PartsPage } from './pages/Parts';
-import { FleetPage } from './pages/Fleet';
-import { ChangesPage } from './pages/Changes';
-import { ChangeSetsPage } from './pages/ChangeSets';
-import { ChangeSetPage } from './pages/ChangeSet';
 import { BenchmarksPage } from './pages/Benchmarks';
+import { ChangesPage } from './pages/Changes';
+import { ChangeSetPage } from './pages/ChangeSet';
+import { ChangeSetsPage } from './pages/ChangeSets';
+import { DeploymentsPage } from './pages/Deployments';
+import { EvalsPage } from './pages/Evals';
+import { FleetPage } from './pages/Fleet';
+import { OverviewPage } from './pages/Overview';
+import { PartsPage } from './pages/Parts';
+import { ValuePage } from './pages/Value';
 
-interface NavPage {
-  path: string;
-  label: string;
-  group: 'Monitor' | 'Operate';
-  icon: LucideIcon;
-  element: ReactNode;
+const NAV_ICONS: Record<NavId, LucideIcon> = {
+  home: Home,
+  usage: BarChart3,
+  catalog: LayoutGrid,
+  evals: FlaskConical,
+  changes: GitBranch,
+};
+
+function UsageHub() {
+  const [searchParams] = useSearchParams();
+  const activeView = resolveHubView(searchParams, USAGE_HUB_TABS, 'overview');
+  return (
+    <div data-testid="hub-usage">
+      <HubTabs tabs={USAGE_HUB_TABS} activeView={activeView} ariaLabel="Usage views" />
+      {activeView === 'fleet' ? <FleetPage /> : <OverviewPage />}
+    </div>
+  );
 }
 
-const PAGES: NavPage[] = [
-  { path: '/', label: 'Value', group: 'Monitor', icon: TrendingUp, element: <ValuePage /> },
-  { path: '/overview', label: 'Overview', group: 'Monitor', icon: LayoutDashboard, element: <OverviewPage /> },
-  { path: '/evals', label: 'Evals', group: 'Monitor', icon: FlaskConical, element: <EvalsPage /> },
-  { path: '/fleet', label: 'Fleet', group: 'Monitor', icon: Users, element: <FleetPage /> },
-  { path: '/parts', label: 'Parts & access', group: 'Operate', icon: Cpu, element: <PartsPage /> },
-  { path: '/change-sets', label: 'Change sets', group: 'Operate', icon: GitPullRequest, element: <ChangeSetsPage /> },
-  { path: '/benchmarks', label: 'Benchmarks', group: 'Operate', icon: Sparkles, element: <BenchmarksPage /> },
-  { path: '/deployments', label: 'Deployments', group: 'Operate', icon: Rocket, element: <DeploymentsPage /> },
-  { path: '/changes', label: 'Changes', group: 'Operate', icon: History, element: <ChangesPage /> },
-];
-
-const GROUPS: ('Monitor' | 'Operate')[] = ['Monitor', 'Operate'];
-
-function initials(user: string | null | undefined): string {
-  if (!user) return 'U';
-  const local = user.split('@')[0] ?? user;
-  const parts = local.split(/[._-]+/).filter(Boolean);
-  if (parts.length >= 2) return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
-  return local.slice(0, 2).toUpperCase();
+function EvalsHub() {
+  const [searchParams] = useSearchParams();
+  const activeView = resolveHubView(searchParams, EVALS_HUB_TABS, 'evals');
+  return (
+    <div data-testid="hub-evals">
+      <HubTabs tabs={EVALS_HUB_TABS} activeView={activeView} ariaLabel="Evals views" />
+      {activeView === 'benchmarks' ? <BenchmarksPage /> : <EvalsPage />}
+    </div>
+  );
 }
 
-function crumbFor(pathname: string): { group: string; page: string; detail?: string } {
-  if (pathname.startsWith('/change-sets/')) {
-    const raw = pathname.slice('/change-sets/'.length);
-    let detail = raw;
-    try {
-      detail = decodeURIComponent(raw);
-    } catch {
-      // Keep raw segment if malformed.
-    }
-    return { group: 'Operate', page: 'Change sets', detail };
-  }
-  if (pathname === '/models') {
-    return { group: 'Operate', page: 'Parts & access' };
-  }
-  const match = PAGES.find((p) => (p.path === '/' ? pathname === '/' : pathname === p.path));
-  return match ? { group: match.group, page: match.label } : { group: 'Monitor', page: 'Value' };
+function ChangesHub() {
+  const [searchParams] = useSearchParams();
+  const activeView = resolveHubView(searchParams, CHANGES_HUB_TABS, 'history');
+  return (
+    <div data-testid="hub-changes">
+      <HubTabs tabs={CHANGES_HUB_TABS} activeView={activeView} ariaLabel="Changes views" />
+      {activeView === 'change-sets' ? (
+        <ChangeSetsPage />
+      ) : activeView === 'deployments' ? (
+        <DeploymentsPage />
+      ) : (
+        <ChangesPage />
+      )}
+    </div>
+  );
+}
+
+function PreserveRedirect({
+  toPath,
+  defaultParams,
+}: {
+  toPath: string;
+  defaultParams?: Readonly<Record<string, string>>;
+}) {
+  const location = useLocation();
+  const target = buildPreservedRedirectTarget(toPath, location.search, location.hash, defaultParams);
+  return <Navigate to={target} replace />;
+}
+
+function RedirectChangeSetDetail() {
+  const { id } = useParams();
+  const location = useLocation();
+  const encodedId = id ? encodeURIComponent(id) : '';
+  const toPath = encodedId ? `/changes/${encodedId}` : '/changes';
+  const target = buildPreservedRedirectTarget(
+    toPath,
+    location.search,
+    location.hash,
+    encodedId ? undefined : { view: 'change-sets' }
+  );
+  return <Navigate to={target} replace />;
 }
 
 function Layout() {
   const kit = useKit();
   useWarehouseWarmup(kit.catalog);
   const { pathname } = useLocation();
-  const crumb = crumbFor(pathname);
+  const topBar = topBarInfoFor(pathname);
+  const [paletteOpen, setPaletteOpen] = useState(false);
   const [assistantOpen, setAssistantOpen] = useState(false);
   const [assistantPrefill, setAssistantPrefill] = useState<string | null>(null);
   const [tourActive, setTourActive] = useState(false);
+  const [catalogCopied, setCatalogCopied] = useState(false);
+
+  const openAssistantWithPrompt = useCallback((prompt?: string) => {
+    if (prompt) {
+      setAssistantPrefill(prompt);
+    }
+    setAssistantOpen(true);
+  }, []);
+
+  const copyCatalog = useCallback(() => {
+    if (!kit.catalog || typeof navigator === 'undefined' || !navigator.clipboard) return;
+    void navigator.clipboard.writeText(kit.catalog).then(() => {
+      setCatalogCopied(true);
+      setTimeout(() => setCatalogCopied(false), 1500);
+    });
+  }, [kit.catalog]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target instanceof HTMLElement ? e.target : null;
       if (shouldToggleAssistantShortcut(e, target)) {
         e.preventDefault();
-        setAssistantOpen((prev) => !prev);
+        setPaletteOpen((prev) => !prev);
       }
     };
     const onOpenAssistant = (ev: Event) => {
@@ -132,6 +187,7 @@ function Layout() {
       if (detail && typeof detail.prompt === 'string') {
         setAssistantPrefill(detail.prompt);
       }
+      setPaletteOpen(false);
       setAssistantOpen(true);
     };
     window.addEventListener('keydown', onKeyDown);
@@ -142,146 +198,123 @@ function Layout() {
     };
   }, []);
 
-  const signedInNote = `${
-    kit.user ? `Signed in as ${kit.user}` : 'Signed in'
-  }: tables, config and deploy state are read as you, and an approval is inserted as you`;
+  const sidebarStyle = { '--sidebar-width': '220px' } as CSSProperties;
 
   return (
     <TooltipProvider delayDuration={200}>
-      <SidebarProvider defaultOpen>
+      <SidebarProvider defaultOpen style={sidebarStyle}>
         <Sidebar collapsible="icon">
-          <SidebarHeader className="h-14 justify-center border-b border-sidebar-border px-3">
+          <SidebarHeader className="h-[60px] justify-center px-3">
             <div className="flex items-center gap-2.5 overflow-hidden">
-              <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground shadow-xs">
+              <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-brand text-brand-foreground">
                 <Layers className="size-4" />
               </div>
               <div className="min-w-0 leading-tight group-data-[collapsible=icon]:hidden">
-                <div className="truncate text-sm font-semibold tracking-tight text-sidebar-foreground">
-                  Coding-Agent Platform
-                </div>
-                <div className="truncate text-[11px] text-muted-foreground">Command Center</div>
+                <div className="text-sm font-semibold tracking-tight text-foreground">Coding-Agent Platform</div>
+                <div className="text-xs text-muted-foreground">Command Center</div>
               </div>
             </div>
           </SidebarHeader>
 
           <SidebarContent className="px-2 py-3">
-            {GROUPS.map((group) => (
-              <SidebarGroup key={group} className="px-0 py-1.5">
-                <SidebarGroupLabel className="px-2.5 text-[10.5px] font-semibold uppercase tracking-wider text-muted-foreground">
-                  {group}
-                </SidebarGroupLabel>
-                <SidebarGroupContent>
-                  <SidebarMenu>
-                    {PAGES.filter((p) => p.group === group).map((p) => {
-                      const Icon = p.icon;
-                      const active =
-                        p.path === '/'
-                          ? pathname === '/'
-                          : pathname === p.path || (p.path === '/change-sets' && pathname.startsWith('/change-sets/'));
-                      return (
-                        <SidebarMenuItem key={p.path}>
-                          <SidebarMenuButton
-                            asChild
-                            isActive={active}
-                            tooltip={p.label}
-                            className="data-[active=true]:bg-primary/10 data-[active=true]:text-foreground data-[active=true]:font-semibold data-[active=true]:[&_svg]:text-primary"
-                          >
-                            <NavLink to={p.path} end={p.path === '/'}>
-                              <Icon className="size-4" />
-                              <span>{p.label}</span>
-                            </NavLink>
-                          </SidebarMenuButton>
-                        </SidebarMenuItem>
-                      );
-                    })}
-                  </SidebarMenu>
-                </SidebarGroupContent>
-              </SidebarGroup>
-            ))}
+            <SidebarMenu className="gap-1">
+              {PRIMARY_NAV_ITEMS.map((item) => {
+                const Icon = NAV_ICONS[item.id];
+                const active = isNavItemActive(item.path, pathname);
+                return (
+                  <SidebarMenuItem key={item.path}>
+                    <SidebarMenuButton
+                      asChild
+                      isActive={active}
+                      tooltip={item.label}
+                      className="h-11 px-3 text-sm text-sidebar-foreground hover:bg-sidebar-accent/60 hover:text-sidebar-accent-foreground data-[active=true]:bg-sidebar-accent data-[active=true]:text-sidebar-accent-foreground data-[active=true]:font-medium data-[active=true]:[&_svg]:text-brand"
+                    >
+                      <NavLink to={item.path} end={item.path === '/'}>
+                        <Icon className="size-4 shrink-0" />
+                        <span>{item.label}</span>
+                      </NavLink>
+                    </SidebarMenuButton>
+                  </SidebarMenuItem>
+                );
+              })}
+            </SidebarMenu>
           </SidebarContent>
 
-          <SidebarFooter className="border-t border-sidebar-border p-3 group-data-[collapsible=icon]:p-2">
-            <div className="rounded-md border border-border bg-card px-2.5 py-2 shadow-xs group-data-[collapsible=icon]:hidden">
-              <div className="truncate font-mono text-[11px] font-semibold text-foreground" title={kit.catalog}>
-                {kit.catalog}
+          <SidebarFooter className="p-3 group-data-[collapsible=icon]:p-2">
+            <div
+              className="rounded-lg border border-border bg-card px-2.5 py-2 space-y-1 group-data-[collapsible=icon]:hidden"
+              data-testid="sidebar-env-card"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-foreground">{kit.target || 'Workspace'}</span>
+                {kit.catalog && (
+                  <button
+                    type="button"
+                    onClick={copyCatalog}
+                    aria-label="Copy catalog name"
+                    title="Copy catalog name"
+                    className="inline-flex size-6 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground cursor-pointer"
+                  >
+                    {catalogCopied ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
+                  </button>
+                )}
               </div>
-              <div className="truncate text-[11px] text-muted-foreground mt-0.5">approvals are yours</div>
+              <div className="font-mono text-xs text-muted-foreground break-all leading-snug">{kit.catalog}</div>
             </div>
           </SidebarFooter>
           <SidebarRail />
         </Sidebar>
 
         <SidebarInset className="min-w-0 bg-background">
-          <header className="sticky top-0 z-20 flex h-14 shrink-0 items-center justify-between gap-3 border-b border-border bg-card/90 px-4 md:px-6 backdrop-blur-md">
-            <div
-              className="flex flex-1 min-w-0 overflow-hidden items-center gap-2.5"
-              data-testid="header-breadcrumb-group"
-            >
+          <header className="sticky top-0 z-20 flex h-[60px] shrink-0 items-center justify-between gap-3 border-b border-border bg-card px-4 md:px-8">
+            <div className="flex flex-1 min-w-0 items-center gap-2.5 overflow-hidden" data-testid="header-title-group">
               <SidebarTrigger className="size-8 shrink-0" />
-              <Separator orientation="vertical" className="h-4 shrink-0" />
-              <nav aria-label="Breadcrumb" className="flex min-w-0 flex-1 items-center gap-1.5 text-sm overflow-hidden">
-                <span className="text-muted-foreground hidden xl:inline shrink-0 whitespace-nowrap">{crumb.group}</span>
-                <span className="text-muted-foreground hidden xl:inline shrink-0">/</span>
-                <span
-                  className={
-                    crumb.detail
-                      ? 'text-muted-foreground shrink-0 whitespace-nowrap'
-                      : 'font-semibold text-foreground truncate whitespace-nowrap'
-                  }
-                >
-                  {crumb.page}
-                </span>
-                {crumb.detail && (
+              <div className="flex min-w-0 items-baseline gap-2 overflow-hidden">
+                <span className="text-base font-semibold text-foreground whitespace-nowrap">{topBar.title}</span>
+                {topBar.detail && (
                   <>
                     <span className="text-muted-foreground shrink-0">/</span>
-                    <span
-                      className="min-w-0 font-mono text-xs font-semibold text-foreground truncate"
-                      title={crumb.detail}
-                    >
-                      {crumb.detail}
+                    <span className="min-w-0 font-mono text-xs text-muted-foreground break-all" title={topBar.detail}>
+                      {topBar.detail}
                     </span>
                   </>
                 )}
-              </nav>
+              </div>
             </div>
 
             <div className="flex shrink-0 items-center gap-2">
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <div className="inline-flex items-center gap-2 rounded-full border border-border bg-muted/40 py-0.5 pl-1 pr-2.5 text-xs text-foreground cursor-default">
-                    <Avatar className="size-6">
-                      <AvatarFallback className="text-[10px] font-semibold bg-secondary text-secondary-foreground">
-                        {initials(kit.user)}
-                      </AvatarFallback>
-                    </Avatar>
-                    <span className="hidden sm:inline max-w-44 truncate">{kit.user ?? 'Signed in'}</span>
-                  </div>
-                </TooltipTrigger>
-                <TooltipContent side="bottom" align="end" className="max-w-xs text-xs">
-                  {signedInNote}
-                </TooltipContent>
-              </Tooltip>
+              {topBar.hasTimeRange && (
+                <span
+                  data-testid="header-time-range"
+                  title="Observed telemetry uses a 7-day window"
+                  className="hidden sm:inline-flex h-9 items-center rounded-md border border-border bg-card px-3 text-xs text-text-on-muted whitespace-nowrap"
+                >
+                  Last 7 days
+                </span>
+              )}
               <Button
                 type="button"
                 variant="outline"
                 size="sm"
-                className="h-8 gap-1.5 px-2.5 text-xs"
-                onClick={() => setAssistantOpen(true)}
-                aria-label="Open Kit Assistant"
+                className="h-9 gap-2 px-3 text-[13px] font-normal text-muted-foreground bg-card border-border hover:bg-accent/50 hover:text-foreground"
+                onClick={() => setPaletteOpen(true)}
+                aria-label="Search or ask"
                 data-tour="assistant"
+                data-testid="search-or-ask-trigger"
               >
-                <Sparkles className="size-3.5 text-primary" />
-                <span className="hidden sm:inline">Ask Assistant</span>
-                <Kbd className="hidden md:inline-flex text-[10px]">⌘K</Kbd>
+                <Search className="size-3.5 shrink-0 text-muted-foreground" />
+                <span className="hidden sm:inline">Search or ask</span>
+                <Kbd className="hidden md:inline-flex text-xs">⌘K</Kbd>
               </Button>
-              <HelpMenu />
-              <ThemeToggle />
+              <AccountMenu />
             </div>
           </header>
 
-          <main className="flex-1 px-4 py-5 md:px-6 md:py-6 w-full max-w-[1600px] mx-auto">
+          <main className="flex-1 w-full max-w-[1160px] mx-auto px-4 py-6 md:px-8">
             <Outlet />
           </main>
+
+          <CommandPalette open={paletteOpen} onOpenChange={setPaletteOpen} onAskAssistant={openAssistantWithPrompt} />
           <AssistantDrawer
             open={assistantOpen}
             onOpenChange={setAssistantOpen}
@@ -300,9 +333,17 @@ const router = createBrowserRouter([
   {
     element: <Layout />,
     children: [
-      ...PAGES.map(({ path, element }) => ({ path, element })),
-      { path: '/models', element: <Navigate to="/parts?tab=models" replace /> },
-      { path: '/change-sets/:id', element: <ChangeSetPage /> }, // one change set: its plan, Approve and Apply (M7)
+      { path: '/', element: <ValuePage /> },
+      { path: '/usage', element: <UsageHub /> },
+      { path: '/catalog', element: <PartsPage /> },
+      { path: '/evals', element: <EvalsHub /> },
+      { path: '/changes', element: <ChangesHub /> },
+      { path: '/changes/:id', element: <ChangeSetPage /> },
+      ...OLD_ROUTE_REDIRECTS.map(({ from, toPath, defaultParams }) => ({
+        path: from,
+        element: <PreserveRedirect toPath={toPath} defaultParams={defaultParams} />,
+      })),
+      { path: '/change-sets/:id', element: <RedirectChangeSetDetail /> },
     ],
   },
 ]);

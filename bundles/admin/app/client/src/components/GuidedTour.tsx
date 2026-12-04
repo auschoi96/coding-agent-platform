@@ -229,15 +229,18 @@ function GuidedTourInner({
 
   useEffect(() => {
     if (phase !== 'touring' || !activeStop) return;
-    if (activeStop.route && location.pathname !== activeStop.route) {
-      void navigate(activeStop.route);
+    if (activeStop.route) {
+      const currentFull = `${location.pathname}${location.search}`;
+      if (currentFull !== activeStop.route) {
+        void navigate(activeStop.route);
+      }
     }
     if (activeStop.opensDrawer) {
       onOpenAssistant?.(true);
     } else {
       onOpenAssistant?.(false);
     }
-  }, [phase, activeStop, location.pathname, navigate, onOpenAssistant]);
+  }, [phase, activeStop, location.pathname, location.search, navigate, onOpenAssistant]);
 
   useEffect(() => {
     if (phase !== 'touring' || !activeStop || typeof window === 'undefined') {

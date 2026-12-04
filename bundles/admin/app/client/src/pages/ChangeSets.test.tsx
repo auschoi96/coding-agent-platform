@@ -546,18 +546,22 @@ describe('ChangeSetsPage SWR caching', () => {
     expect(dialog?.textContent).toContain('What do you want to change?');
 
     // All 6 guided rows resolve to their exact destinations
-    expect(findByTestId(dialog!, 'start-change-set-row-models')?.getAttribute?.('href')).toBe('/parts');
+    expect(findByTestId(dialog!, 'start-change-set-row-models')?.getAttribute?.('href')).toBe('/catalog');
     expect(findByTestId(dialog!, 'start-change-set-row-harnesses')?.getAttribute?.('href')).toBe(
-      '/parts?tab=harnesses'
+      '/catalog?tab=harnesses'
     );
-    expect(findByTestId(dialog!, 'start-change-set-row-mcp')?.getAttribute?.('href')).toBe('/parts?tab=mcp');
-    expect(findByTestId(dialog!, 'start-change-set-row-skills')?.getAttribute?.('href')).toBe('/parts?tab=skills');
-    expect(findByTestId(dialog!, 'start-change-set-row-benchmarks')?.getAttribute?.('href')).toBe('/benchmarks');
+    expect(findByTestId(dialog!, 'start-change-set-row-mcp')?.getAttribute?.('href')).toBe('/catalog?tab=mcp');
+    expect(findByTestId(dialog!, 'start-change-set-row-skills')?.getAttribute?.('href')).toBe('/catalog?tab=skills');
+    expect(findByTestId(dialog!, 'start-change-set-row-benchmarks')?.getAttribute?.('href')).toBe(
+      '/evals?view=benchmarks'
+    );
     expect(findByTestId(dialog!, 'start-change-set-row-evals')?.getAttribute?.('href')).toBe('/evals');
 
     // Outside-the-app footer rows + Check installed release link
     expect(findByTestId(dialog!, 'start-change-set-outside-upgrade')?.textContent).toContain('cap-bootstrap-<release>');
-    expect(findByTestId(dialog!, 'start-change-set-outside-link-upgrade')?.getAttribute?.('href')).toBe('/deployments');
+    expect(findByTestId(dialog!, 'start-change-set-outside-link-upgrade')?.getAttribute?.('href')).toBe(
+      '/changes?view=deployments'
+    );
     expect(findByTestId(dialog!, 'start-change-set-outside-outside')?.textContent).toContain('docs/admin-playbook.md');
     expect(findByTestId(dialog!, 'start-change-set-permission-note')?.textContent).toContain('approvers group');
 
