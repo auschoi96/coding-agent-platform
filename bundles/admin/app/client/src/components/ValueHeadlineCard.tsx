@@ -1,209 +1,410 @@
 import { Link } from 'react-router';
-import { Badge, Button, Card, CardContent } from '@databricks/appkit-ui/react';
-import { AlertTriangle, CheckCircle2, Sparkles, TrendingUp } from 'lucide-react';
-import { StatusBadge } from '@/components/ui';
-import type { ValueHeadlineModel } from '@/lib/value-headline';
+import { Badge, Button, Skeleton } from '@databricks/appkit-ui/react';
+import { AlertTriangle, Check, CheckCircle2, Sparkles } from 'lucide-react';
+import { SourceInfoPopover, StatusBadge } from '@/components/ui';
+import { Chip, EvidenceChip } from '@/components/kit/EvidenceChip';
+import { ago, count, escapeInvisibleChars, pct, pctInt } from '@/lib/format';
+import {
+  formatSignedPtsOneDecimal,
+  formatVerdictBasisDetail,
+  hasMixedBasis,
+  type ValueHeadlineModel,
+} from '@/lib/value-headline';
+import { cn } from '@/lib/utils';
 import { PAGE_PLAIN_COPY } from '../../../shared/tour-content';
 
-export function ValueHeadlineCard({ model, loading }: { model: ValueHeadlineModel; loading: boolean }) {
+export interface HomeWorkTypeBar {
+  suite: string;
+  label: string;
+  passAt1: number;
+  baselinePassAt1: number | null;
+  delta: number | null;
+  ciLow: number | null;
+  ciHigh: number | null;
+  mde: number | null;
+  tasks: number | null;
+  gatedAt: string;
+}
+
+function ValueSetupProgress({
+  sessions7dCount,
+  sessionsLoading,
+}: {
+  sessions7dCount: number | null;
+  sessionsLoading: boolean;
+}) {
+  const sessionsCollected = sessions7dCount !== null && sessions7dCount > 0;
+  const doneCount = sessionsCollected ? 1 : 0;
+  const step1Detail = sessionsCollected
+    ? `${count(sessions7dCount)} in the last 7 days`
+    : sessionsLoading
+      ? 'Loading sessions…'
+      : sessions7dCount === 0
+        ? 'No sessions recorded yet'
+        : 'Sessions unavailable';
+
+  const steps: ReadonlyArray<{
+    num: number;
+    title: string;
+    detail: string;
+    status: 'done' | 'current' | 'later';
+  }> = [
+    {
+      num: 1,
+      title: 'Sessions collected',
+      detail: step1Detail,
+      status: sessionsCollected ? 'done' : 'current',
+    },
+    {
+      num: 2,
+      title: 'Build a value suite',
+      detail: 'Pick tasks from those sessions',
+      status: sessionsCollected ? 'current' : 'later',
+    },
+    {
+      num: 3,
+      title: 'Measure a change',
+      detail: 'Current and candidate on the same tasks',
+      status: 'later',
+    },
+  ];
+
+  return (
+    <div data-testid="value-setup-progress" className="rounded-lg border border-rule bg-background/80 p-4 space-y-3">
+      <div className="text-xs font-medium text-muted-foreground">{doneCount} of 3 steps done</div>
+      <ol className="space-y-3">
+        {steps.map((step) => (
+          <li
+            key={step.num}
+            aria-current={step.status === 'current' ? 'step' : undefined}
+            className="flex items-start gap-2.5"
+          >
+            <span
+              className={cn(
+                'mt-0.5 inline-flex size-6 shrink-0 items-center justify-center rounded-full text-xs font-semibold tabular-nums',
+                step.status === 'done'
+                  ? 'bg-primary text-primary-foreground'
+                  : step.status === 'current'
+                    ? 'border-2 border-brand bg-card text-brand'
+                    : 'border border-border bg-card text-muted-foreground'
+              )}
+              aria-hidden="true"
+            >
+              {step.status === 'done' ? <Check className="size-3.5" strokeWidth={2.5} /> : step.num}
+            </span>
+            <div className="min-w-0">
+              <div
+                className={cn(
+                  'text-sm leading-snug',
+                  step.status === 'later' ? 'font-medium text-muted-foreground' : 'font-semibold text-foreground'
+                )}
+              >
+                {step.title}
+              </div>
+              <div className="text-xs leading-snug text-muted-foreground">{step.detail}</div>
+            </div>
+          </li>
+        ))}
+      </ol>
+    </div>
+  );
+}
+
+function WorkTypeBarsPanel({ bars }: { bars: ReadonlyArray<HomeWorkTypeBar> }) {
+  const shown = bars.slice(0, 4);
+  if (shown.length === 0) return null;
+  const totalTasks = shown.reduce((acc, b) => acc + (b.tasks && b.tasks > 0 ? b.tasks : 0), 0);
+  const latestGatedAt = shown[0]?.gatedAt ?? null;
+
+  return (
+    <div data-testid="home-work-type-bars" className="rounded-lg border border-rule bg-background/80 p-4 space-y-3">
+      <div className="text-xs font-semibold text-muted-foreground">Pass rate by work type</div>
+      <div className="space-y-2.5">
+        {shown.map((bar) => {
+          const mixed = bar.delta !== null && hasMixedBasis(bar.passAt1, bar.baselinePassAt1, bar.delta);
+          const pctVal = pctInt(bar.passAt1);
+          const widthPct = pctVal !== null ? Math.max(4, Math.min(100, pctVal)) : 0;
+          return (
+            <div key={bar.suite} className="space-y-1">
+              {mixed ? (
+                <div className="flex items-baseline justify-between gap-2 text-xs">
+                  <span className="font-medium text-foreground truncate">{escapeInvisibleChars(bar.label)}</span>
+                  <span className="shrink-0 font-semibold tabular-nums text-foreground">
+                    {formatSignedPtsOneDecimal(bar.delta!)}
+                  </span>
+                </div>
+              ) : (
+                <div className="grid grid-cols-[minmax(0,1fr)_minmax(80px,1.2fr)_auto] items-center gap-3 text-xs">
+                  <span className="font-medium text-foreground truncate">{escapeInvisibleChars(bar.label)}</span>
+                  <div className="h-2 rounded-full bg-muted overflow-hidden" aria-hidden="true">
+                    <div className="h-full rounded-full bg-link" style={{ width: `${widthPct}%` }} />
+                  </div>
+                  <span className="font-semibold tabular-nums text-foreground">{pct(bar.passAt1)}</span>
+                </div>
+              )}
+              {mixed && (
+                <div className="text-xs text-muted-foreground">
+                  {['per-task mean', formatVerdictBasisDetail({ ci_low: bar.ciLow, ci_high: bar.ciHigh, mde: bar.mde })]
+                    .filter(Boolean)
+                    .join(', ')}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+      {(totalTasks > 0 || latestGatedAt) && (
+        <div className="text-xs text-muted-foreground pt-0.5">
+          {[
+            totalTasks > 0 ? `${count(totalTasks)} ${totalTasks === 1 ? 'task' : 'tasks'}` : null,
+            latestGatedAt ? `last measured ${ago(latestGatedAt)}` : null,
+          ]
+            .filter(Boolean)
+            .join(', ')}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function ValueHeadlineCard({
+  model,
+  loading,
+  sessions7dCount = null,
+  sessionsLoading = false,
+  workTypeBars = [],
+}: {
+  model: ValueHeadlineModel;
+  loading: boolean;
+  sessions7dCount?: number | null;
+  sessionsLoading?: boolean;
+  workTypeBars?: ReadonlyArray<HomeWorkTypeBar>;
+}) {
   const copy = PAGE_PLAIN_COPY.value.headline;
 
   if (loading && model.state === 'empty') {
     return (
-      <Card data-testid="value-headline-card" className="border-border/80 shadow-xs">
-        <CardContent className="px-4 py-3.5 space-y-1.5">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">{copy.label}</div>
-          <div className="text-xs text-muted-foreground">Loading measured outcomes…</div>
-        </CardContent>
-      </Card>
+      <section
+        aria-label="Engineering value"
+        data-testid="value-headline-card"
+        className="rounded-xl border border-border bg-card p-6 space-y-3"
+      >
+        <div className="flex items-center gap-2">
+          <span className="text-[13px] font-medium text-muted-foreground">{copy.label}</span>
+        </div>
+        <Skeleton className="h-8 w-80 max-w-full" aria-label="Loading measured outcomes" />
+        <Skeleton className="h-4 w-96 max-w-full" />
+      </section>
     );
   }
 
   return (
-    <Card data-testid="value-headline-card" data-headline-state={model.state} className="border-border/80 shadow-xs">
-      <CardContent className="px-4 py-3.5 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <TrendingUp className="size-4 text-primary shrink-0" aria-hidden="true" />
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-              {copy.label}
-            </span>
-          </div>
-          {model.state === 'ready' && model.overflowCount > 0 && (
-            <span className="text-[11px] text-muted-foreground">
-              and {model.overflowCount} more in By work type below
-            </span>
-          )}
-        </div>
-
-        {model.state === 'empty' ? (
-          <div data-testid="value-headline-empty" className="flex flex-wrap items-center justify-between gap-3">
-            <div className="min-w-0 space-y-1">
-              <div className="text-sm font-semibold text-foreground">{copy.emptyTitle}</div>
-              <p className="text-xs leading-relaxed text-muted-foreground" data-testid="value-non-value-empty-copy">
-                {model.nonValueEmptyCopy}
-              </p>
-              <p className="text-[11px] text-muted-foreground" data-testid="value-suites-only-note">
-                Only suites labelled value appear on this page.
-              </p>
+    <section
+      aria-label="Engineering value"
+      data-testid="value-headline-card"
+      data-headline-state={model.state}
+      className="rounded-xl border border-border bg-card p-6"
+    >
+      {model.state === 'empty' ? (
+        <div data-testid="value-headline-empty" className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_320px] items-start">
+          <div className="min-w-0 space-y-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[13px] font-medium text-muted-foreground">{copy.label}</span>
+              <Chip variant="neutral">Not measured yet</Chip>
+              <SourceInfoPopover
+                source="cap_evals.harbor_gate_results, cap_evals.harbor_trials, cap_evals.benchmark_examples"
+                compact
+              />
             </div>
-            <Button asChild size="sm" className="shrink-0">
-              <Link to="/evals#build-value-suite" data-testid="value-headline-build-value-suite">
-                Build a value suite from your sessions
-              </Link>
-            </Button>
-          </div>
-        ) : model.state === 'starter_only' ? (
-          <div data-testid="value-headline-starter" className="space-y-2">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="min-w-0 space-y-1">
-                <p className="text-sm font-medium leading-snug text-foreground">{model.sentence}</p>
-                <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted-foreground">
-                  <span>{model.estListCostLabel}</span>
-                  {model.medianTimeLabel && (
-                    <>
-                      <span aria-hidden="true">·</span>
-                      <span>{model.medianTimeLabel}</span>
-                    </>
-                  )}
-                  <span aria-hidden="true">·</span>
-                  <Link to="/evals" className="text-primary underline underline-offset-4 hover:text-primary/80">
-                    {model.evalMetaLabel}
-                  </Link>
-                </div>
-              </div>
-              <Button asChild size="sm" className="shrink-0">
+            <h2 className="text-[28px] font-semibold tracking-tight leading-tight text-foreground">
+              {copy.emptyTitle}
+            </h2>
+            <p
+              className="text-sm leading-relaxed text-muted-foreground max-w-[60ch]"
+              data-testid="value-non-value-empty-copy"
+            >
+              {model.nonValueEmptyCopy}
+            </p>
+            <p className="text-xs text-muted-foreground" data-testid="value-suites-only-note">
+              Only suites labelled value appear on this page.
+            </p>
+            <div className="flex flex-wrap items-center gap-4 pt-1">
+              <Button asChild size="default">
                 <Link to="/evals#build-value-suite" data-testid="value-headline-build-value-suite">
-                  Build a value suite from your sessions
+                  Build a value suite
                 </Link>
               </Button>
+              <Link to="/evals" className="text-sm font-medium text-link underline underline-offset-4 hover:opacity-80">
+                How measurement works
+              </Link>
             </div>
-            <p className="text-[11px] text-muted-foreground" data-testid="value-non-value-counts-line">
+          </div>
+          <ValueSetupProgress sessions7dCount={sessions7dCount} sessionsLoading={sessionsLoading} />
+        </div>
+      ) : model.state === 'starter_only' ? (
+        <div data-testid="value-headline-starter" className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_320px] items-start">
+          <div className="min-w-0 space-y-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[13px] font-medium text-muted-foreground">{copy.label}</span>
+              <Chip variant="neutral">Starter suite only</Chip>
+              <SourceInfoPopover source="cap_evals.harbor_gate_results, cap_evals.harbor_trials" compact />
+            </div>
+            <h2 className="text-[22px] font-semibold tracking-tight leading-snug text-foreground">{model.sentence}</h2>
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+              <span>{model.estListCostLabel}</span>
+              {model.medianTimeLabel && <span>{model.medianTimeLabel}</span>}
+              <Link to="/evals" className="font-medium text-link underline underline-offset-4 hover:opacity-80">
+                {model.evalMetaLabel}
+              </Link>
+            </div>
+            <p className="text-xs text-muted-foreground" data-testid="value-non-value-counts-line">
               {model.nonValueCountsLine}
             </p>
+            <div className="flex flex-wrap items-center gap-4 pt-1">
+              <Button asChild size="default">
+                <Link to="/evals#build-value-suite" data-testid="value-headline-build-value-suite">
+                  Build a value suite
+                </Link>
+              </Button>
+              <Link to="/evals" className="text-sm font-medium text-link underline underline-offset-4 hover:opacity-80">
+                How measurement works
+              </Link>
+            </div>
           </div>
-        ) : (
-          <div className="space-y-2.5">
-            {model.items.map((item) => {
-              const isAlert = item.kind === 'broken' || item.kind === 'worse';
-              const isWin = item.kind === 'better';
-              return (
-                <div
-                  key={item.suite}
-                  data-testid={`value-headline-row-${item.suiteSlug}`}
-                  data-headline-kind={item.kind}
-                  className={
-                    isAlert
-                      ? 'rounded-lg border border-destructive/35 bg-destructive/5 px-3.5 py-2.5 space-y-1.5'
-                      : isWin
-                        ? 'rounded-lg border border-success/30 bg-success/5 px-3.5 py-2.5 space-y-1.5'
-                        : 'rounded-lg border border-border/70 bg-muted/20 px-3.5 py-2.5 space-y-1.5'
-                  }
-                >
-                  <div className="flex flex-wrap items-start justify-between gap-2">
-                    <div className="flex items-start gap-2 min-w-0">
-                      {isAlert ? (
-                        <AlertTriangle className="size-4 shrink-0 text-destructive mt-0.5" aria-hidden="true" />
-                      ) : isWin ? (
-                        <Sparkles className="size-4 shrink-0 text-success mt-0.5" aria-hidden="true" />
-                      ) : (
-                        <CheckCircle2 className="size-4 shrink-0 text-muted-foreground mt-0.5" aria-hidden="true" />
-                      )}
-                      <p className="text-sm font-medium leading-snug text-foreground">
-                        {item.sentence}
-                        {item.nextActionLabel && item.nextActionTo && (
-                          <>
-                            {' '}
-                            <Link
-                              to={item.nextActionTo}
-                              className="text-primary underline underline-offset-4 hover:text-primary/80"
-                            >
-                              {item.nextActionLabel}
-                            </Link>
-                            .
-                          </>
-                        )}
-                      </p>
-                    </div>
-                    <StatusBadge tone={item.tone}>{item.verdictLabel}</StatusBadge>
-                  </div>
+          <ValueSetupProgress sessions7dCount={sessions7dCount} sessionsLoading={sessionsLoading} />
+        </div>
+      ) : (
+        <div
+          className={cn(
+            'grid gap-6 items-start',
+            workTypeBars.length > 0 ? 'lg:grid-cols-[minmax(0,1fr)_340px]' : undefined
+          )}
+        >
+          <div className="min-w-0 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-[13px] font-medium text-muted-foreground">{copy.label}</span>
+                <EvidenceChip level="Measured" />
+                <SourceInfoPopover
+                  source="cap_evals.harbor_gate_results, cap_evals.harbor_trials, cap_evals.benchmark_examples"
+                  compact
+                />
+              </div>
+              {model.overflowCount > 0 && (
+                <Link to="/evals" className="text-xs font-medium text-link underline-offset-4 hover:underline">
+                  {model.overflowCount} more in Evals
+                </Link>
+              )}
+            </div>
 
-                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1 pl-6 text-[11px] text-muted-foreground">
-                    <span data-testid={`value-headline-n-${item.suiteSlug}`}>{item.sampleSizeLabel}</span>
-                    {item.sampleBasisLabel && (
-                      <>
-                        <span aria-hidden="true">·</span>
+            <div className="divide-y divide-rule">
+              {model.items.map((item, idx) => {
+                const isAlert = item.kind === 'broken' || item.kind === 'worse';
+                const isWin = item.kind === 'better';
+                return (
+                  <div
+                    key={item.suite}
+                    data-testid={`value-headline-row-${item.suiteSlug}`}
+                    data-headline-kind={item.kind}
+                    className="py-3 first:pt-0 last:pb-0 space-y-2"
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div className="flex items-start gap-2 min-w-0 flex-1">
+                        {isAlert ? (
+                          <AlertTriangle className="size-4 shrink-0 text-destructive mt-1" aria-hidden="true" />
+                        ) : isWin ? (
+                          <Sparkles className="size-4 shrink-0 text-success mt-1" aria-hidden="true" />
+                        ) : (
+                          <CheckCircle2 className="size-4 shrink-0 text-muted-foreground mt-1" aria-hidden="true" />
+                        )}
+                        <p
+                          className={cn(
+                            'leading-snug text-foreground',
+                            idx === 0 ? 'text-[20px] font-semibold tracking-tight' : 'text-sm font-semibold'
+                          )}
+                        >
+                          {item.sentence}
+                          {item.nextActionLabel && item.nextActionTo && (
+                            <>
+                              {' '}
+                              <Link
+                                to={item.nextActionTo}
+                                className="text-sm font-medium text-link underline underline-offset-4 hover:opacity-80"
+                              >
+                                {item.nextActionLabel}
+                              </Link>
+                              .
+                            </>
+                          )}
+                        </p>
+                      </div>
+                      <StatusBadge tone={item.tone}>{item.verdictLabel}</StatusBadge>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pl-6 text-xs text-muted-foreground">
+                      <span data-testid={`value-headline-n-${item.suiteSlug}`}>{item.sampleSizeLabel}</span>
+                      {item.sampleBasisLabel && (
                         <span data-testid={`value-headline-sample-basis-${item.suiteSlug}`}>
                           {item.sampleBasisLabel}
                         </span>
-                      </>
-                    )}
-                    <span aria-hidden="true">·</span>
-                    <span>{item.estListCostLabel}</span>
-                    {item.medianTimeLabel && (
-                      <>
-                        <span aria-hidden="true">·</span>
-                        <span>{item.medianTimeLabel}</span>
-                      </>
-                    )}
-                    {item.showVerdictInMeta && (
-                      <>
-                        <span aria-hidden="true">·</span>
-                        <span>Verdict: {item.verdictLabel}</span>
-                      </>
-                    )}
-                    <span aria-hidden="true">·</span>
-                    <Link to="/evals" className="text-primary underline underline-offset-4 hover:text-primary/80">
-                      {item.evalMetaLabel}
-                    </Link>
-                    {item.linkedChangeId && (
-                      <>
-                        <span aria-hidden="true">·</span>
+                      )}
+                      <span>{item.estListCostLabel}</span>
+                      {item.medianTimeLabel && <span>{item.medianTimeLabel}</span>}
+                      {item.showVerdictInMeta && <span>Verdict: {item.verdictLabel}</span>}
+                      <Link to="/evals" className="font-medium text-link underline underline-offset-4 hover:opacity-80">
+                        {item.evalMetaLabel}
+                      </Link>
+                      {item.linkedChangeId && (
                         <Link
-                          to={`/change-sets/${encodeURIComponent(item.linkedChangeId)}`}
+                          to={`/changes/${encodeURIComponent(item.linkedChangeId)}`}
                           data-testid={`value-headline-change-${item.linkedChangeId}`}
-                          className="inline-flex items-center rounded border border-border bg-card px-1.5 py-0.5 font-mono text-[10.5px] text-primary hover:underline"
+                          className="inline-flex items-center rounded border border-border bg-background px-1.5 py-0.5 font-mono text-xs text-link hover:underline"
                         >
                           Linked to change {item.linkedChangeId}
                         </Link>
-                      </>
-                    )}
-                    {item.costsMoreReason && (
-                      <Badge
-                        variant="outline"
-                        title={item.costsMoreReason}
-                        className="bg-warning/15 text-warning-foreground border-warning/35 text-[10px]"
+                      )}
+                      {item.costsMoreReason && (
+                        <Badge
+                          variant="outline"
+                          title={item.costsMoreReason}
+                          className="bg-warning/15 text-warning-foreground border-warning/35 text-xs"
+                        >
+                          Costs more
+                        </Badge>
+                      )}
+                    </div>
+                    {item.crossTimeCaveat && (
+                      <p
+                        data-testid={`value-headline-cross-time-${item.suiteSlug}`}
+                        className="pl-6 text-xs text-muted-foreground"
                       >
-                        Costs more
-                      </Badge>
+                        {item.crossTimeCaveat}
+                      </p>
                     )}
                   </div>
-                  {item.crossTimeCaveat && (
-                    <p
-                      data-testid={`value-headline-cross-time-${item.suiteSlug}`}
-                      className="pl-6 text-[11px] text-muted-foreground"
-                    >
-                      {item.crossTimeCaveat}
-                    </p>
-                  )}
-                </div>
-              );
-            })}
-            <p className="text-[11px] text-muted-foreground" data-testid="value-non-value-counts-line">
+                );
+              })}
+            </div>
+
+            <p className="text-xs text-muted-foreground" data-testid="value-non-value-counts-line">
               {model.nonValueCountsLine}
             </p>
-          </div>
-        )}
 
-        {model.observedLine && (
-          <div
-            data-testid="value-headline-observed"
-            className="border-t border-border/60 pt-2 text-[11px] text-muted-foreground"
-          >
-            {model.observedLine}
+            <div className="flex flex-wrap items-center gap-4 pt-1">
+              <Button asChild variant="outline" size="sm">
+                <Link to="/evals" data-testid="value-headline-see-evidence">
+                  See the evidence
+                </Link>
+              </Button>
+              <Link to="/evals" className="text-sm font-medium text-link underline underline-offset-4 hover:opacity-80">
+                How measurement works
+              </Link>
+            </div>
           </div>
-        )}
-      </CardContent>
-    </Card>
+
+          {workTypeBars.length > 0 && <WorkTypeBarsPanel bars={workTypeBars} />}
+        </div>
+      )}
+    </section>
   );
 }

@@ -7,6 +7,7 @@ import { MemoryRouter } from 'react-router';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const queryState = new Map<string, Record<string, unknown>>();
+const jsonState = new Map<string, Record<string, unknown>>();
 const autoStartCalls = new Map<string, Array<boolean | undefined>>();
 const retainedSnapshots = new Map<string, Record<string, unknown>>();
 
@@ -101,6 +102,20 @@ vi.mock('@/lib/swr-query', async () => {
         data: coerceAnalyticsRows(queryKey as never, entry.data as never),
       };
     },
+    useSwrJson: (path: string, cacheKey?: string) => {
+      const entry = jsonState.get(cacheKey ?? path) ?? jsonState.get(path);
+      if (entry) return entry;
+      return {
+        data: null,
+        loading: false,
+        warming: false,
+        refreshing: false,
+        asOf: null,
+        error: null,
+        nextAction: null,
+        reload: () => {},
+      };
+    },
   };
 });
 
@@ -114,6 +129,7 @@ function ok<T>(data: T[]) {
 describe('ValuePage', () => {
   beforeEach(() => {
     queryState.clear();
+    jsonState.clear();
     autoStartCalls.clear();
     retainedSnapshots.clear();
   });
@@ -448,41 +464,38 @@ describe('ValuePage', () => {
     expect(SWR_ALLOWED_QUERY_KEYS.has('value_work_type_chips')).toBe(true);
     expect(SWR_ALLOWED_QUERY_KEYS.has('harness_session_reporting_7d')).toBe(true);
     expect(SWR_ALLOWED_QUERY_KEYS.has('eval_run_metrics')).toBe(true);
+    expect(SWR_ALLOWED_QUERY_KEYS.has('service_usage_daily_7d')).toBe(true);
+    expect(SWR_ALLOWED_QUERY_KEYS.has('cc_actions_status')).toBe(true);
     expect(SWR_ALLOWED_QUERY_KEYS.has(`${'custom'}_metrics`)).toBe(false);
-    expect(html).toContain('Your metrics');
 
-    expect(html).toContain(
-      'Sandbox eval verdicts compare a change with the current setup on the same tasks, so they measure its effect on those tasks.'
-    );
+    // Kit §9.1: no <table> on Home, no Genie links, no explainer alert banner
+    expect(html).not.toContain('<table');
     expect(html).not.toContain('Explore in Genie');
     expect(html).not.toContain('/genie');
-    // Row-scoped causal badge: exactly 1 row in <tbody> carries Causal · Sandbox eval (linked at approval)
-    // (mismatched gate_run_id !== verdict_id row must NOT get the causal badge).
-    const firstTbody = html.match(/<tbody>([\s\S]*?)<\/tbody>/)?.[1] ?? '';
-    expect(firstTbody.match(/Causal · Sandbox eval \(linked at approval\)/g)?.length).toBe(1);
-    expect(firstTbody).toContain('Not evaluated');
-    expect(html).toContain('Observed · may be confounded');
-    expect(html).toContain('billing lags ~1 day; recent days may be low');
-    expect(html).toContain('$/pass unknown');
-    expect(html).not.toContain('$/pass $0.00');
-    expect(html).not.toContain('>$0.00<');
-    expect(html).toContain('coding_unpriced');
-    expect(html).toMatch(/coding_unpriced[\s\S]*?·\s*unknown<\/span>/);
+    expect(html).not.toContain('Ops overview');
+    expect(html).not.toContain('Create benchmark');
+
+    // Measured hero shows Measured chip, work-type bars, Costs more, unknown cost (never $0.00), and own-work first
+    expect(html).toContain('<span>Measured</span>');
+    expect(html).toContain('data-testid="home-work-type-bars"');
     expect(html).toContain('protein-folding-deploy');
     expect(html).toContain('Costs more');
-    expect(html).toContain('Observed gateway list cost');
-    expect(html).toContain(
-      'Sessions not reported by antigravity (26,723 requests carry no session id). Requests and active developers still count.'
-    );
+    expect(html).toContain('Est. list cost per solved task: unknown');
+    expect(html).not.toContain('>$0.00<');
+    expect(html).toContain('coding_unpriced');
+    expect(html).toMatch(/coding_unpriced[\s\S]*?>Unknown</);
+    expect(html).toContain('List price. Billing lags about a day.');
+    // Silent harness surfaces in Sessions partial note (and in Needs attention when ranked in top 3)
+    expect(html).toContain('Partial: antigravity doesn&#x27;t report session IDs');
     expect(html).not.toContain('Sessions not reported by claude-code');
     expect(html).toContain('>88<');
-    expect(html).toContain('skill: protein-fold-deploy');
-    expect(html).toContain('/benchmarks?rule=looped&amp;harness=claude-code');
-    // Own-work suite appears before core.yaml
-    expect(html.indexOf('protein-fold.yaml')).toBeLessThan(html.indexOf('core.yaml'));
+    // Both unlinked and mismatched (gate_run_id !== verdict_id) changes count as unmeasured in Needs attention
+    expect(html).toContain('2 changes shipped without a measurement');
+    // Own-work suite appears before core.yaml in work-type bars
+    expect(html.indexOf('protein-folding-deploy')).toBeLessThan(html.indexOf('core.yaml'));
   });
 
-  it('renders actionable fresh-install empty states on all 4 panels when value_table_presence is empty (no Query execution failed leak)', () => {
+  it('renders actionable fresh-install empty states on Home when value_table_presence is empty (no Query execution failed leak)', () => {
     queryState.set('value_table_presence', ok([]));
     queryState.set('value_session_outcomes', {
       data: null,
@@ -506,22 +519,24 @@ describe('ValuePage', () => {
       </MemoryRouter>
     );
 
+    expect(html).not.toContain('<table');
     expect(html).not.toContain('Explore in Genie');
     expect(html).not.toContain('/genie');
-    expect(html).toContain('No applied changes with before/after sessions yet.');
-    expect(html).toContain('No own-work benchmark suites measured yet.');
-    expect(html).toContain('No developer activity yet (usage rows arrive ~25–27 min after first request).');
-    expect(html).toContain('No flagged failure clusters yet.');
-    expect(html).toContain('Your metrics');
-    expect(html).toContain('No named benchmark metrics recorded yet.');
-    expect(html).toContain('Name metrics in Benchmarks');
-    expect(html).toContain('href="/benchmarks"');
+    expect(html).toContain('No measured engineering outcome yet.');
+    expect(html).toContain('0 of 3 steps done');
+    expect(html).toContain('Build a value suite');
+    expect(html).toContain('data-testid="value-empty-adoption"');
+    expect(html).toContain('No developer activity yet.');
+    expect(html).toContain('data-testid="home-spend-empty"');
+    expect(html).toContain('Nothing needs you right now.');
+    // Empty Home hides Your metrics (no empty-table clutter)
+    expect(html).not.toContain('data-testid="home-your-metrics"');
     expect(html).not.toContain('Query execution failed');
   });
 
   it('surfaces real Query execution failed errors when tables exist in value_table_presence', () => {
-    queryState.set('value_table_presence', ok([{ table_name: 'session_review' }]));
-    queryState.set('value_session_outcomes', {
+    queryState.set('value_table_presence', ok([{ table_name: 'harbor_gate_results' }]));
+    queryState.set('value_work_types', {
       data: null,
       loading: false,
       warming: false,
@@ -529,7 +544,7 @@ describe('ValuePage', () => {
       asOf: null,
       error: 'Query execution failed',
     });
-    queryState.set('session_failure_clusters', {
+    queryState.set('eval_run_metrics', {
       data: null,
       loading: false,
       warming: false,
@@ -654,12 +669,11 @@ describe('ValuePage', () => {
       </MemoryRouter>
     );
     expect(html).not.toContain('Query execution failed');
-    expect(html).toContain('core, admin');
-    expect(html).toContain('Not evaluated');
-    expect(html).toMatch(/Links appear after this release(?:&#x27;|&#39;|')s Terraform stage/);
+    // Unlinked change surfaces in Needs attention without breaking
+    expect(html).toContain('1 change shipped without a measurement');
   });
 
-  it('shows unknown for NULL spend/dev/day, partly priced when unpriced rows > 0, and escapes invisible chars in panel a & b', () => {
+  it('shows Unknown with reason (not metric name) for NULL spend/dev/day, partly priced when unpriced rows > 0, and escapes invisible chars in work-type bars', () => {
     queryState.set(
       'value_table_presence',
       ok([
@@ -756,12 +770,9 @@ describe('ValuePage', () => {
         <ValuePage />
       </MemoryRouter>
     );
-    expect(html).toContain('unknown');
-    expect(html).toContain('unknown → unknown');
+    expect(html).toContain('>Unknown<');
+    expect(html).toContain('No priced cost rows in the last 7 days (some models unpriced)');
     expect(html).not.toContain('>$0.00<');
-    expect(html).toContain('partly priced');
-    expect(html).toContain('chg&lt;U+200B&gt;-1');
-    expect(html).toContain('note&lt;U+200B&gt;-hidden');
     expect(html).toContain('wt&lt;U+200B&gt;-chip');
   });
 
@@ -1257,29 +1268,28 @@ describe('ValuePage', () => {
     expect(html).toContain('Query execution failed');
   });
 
-  it('renders Adoption & spend as the top panel ahead of Change, then effect', () => {
+  it('renders Step 4 Home section order: Hero -> Adoption and spend -> Spend chart + page-level Needs attention (zero tables)', () => {
     const html = renderToStaticMarkup(
       <MemoryRouter>
         <ValuePage />
       </MemoryRouter>
     );
 
-    const headlineIdx = html.indexOf('Measured business value');
-    const adoptionIdx = html.indexOf('Adoption &amp; spend');
-    const changeEffectIdx = html.indexOf('Change, then effect');
-    const workTypeIdx = html.indexOf('By work type');
-    const struggleIdx = html.indexOf('Where agents struggle');
-    const metricsIdx = html.indexOf('Your metrics');
+    const headlineIdx = html.indexOf('data-testid="value-headline-card"');
+    const adoptionIdx = html.indexOf('data-testid="home-adoption-section"');
+    const spendIdx = html.indexOf('data-testid="home-spend-card"');
+    const attentionIdx = html.indexOf('data-testid="attention-list"');
 
     expect(headlineIdx).toBeGreaterThan(-1);
     expect(adoptionIdx).toBeGreaterThan(headlineIdx);
-    expect(changeEffectIdx).toBeGreaterThan(adoptionIdx);
-    expect(workTypeIdx).toBeGreaterThan(changeEffectIdx);
-    expect(struggleIdx).toBeGreaterThan(workTypeIdx);
-    expect(metricsIdx).toBeGreaterThan(struggleIdx);
-    // Fresh install empty state renders single Create benchmark CTA
+    expect(spendIdx).toBeGreaterThan(adoptionIdx);
+    expect(attentionIdx).toBeGreaterThan(spendIdx);
+    expect(html).not.toContain('<table');
+    // Fresh install empty state renders approved empty headline and Build a value suite CTA
     expect(html).toContain('No measured engineering outcome yet.');
-    expect(html).toContain('Create benchmark');
+    expect(html).toContain('Build a value suite');
+    expect(html).not.toContain('Create benchmark');
+    expect(html).not.toContain('Ops overview');
   });
 
   it('O-0: renders Better (not Safe) from card_better="true", parses reason-string card_costs_more via gateVerdict(), and uses valid_trials over raw trial_count', () => {
@@ -1386,15 +1396,16 @@ describe('ValuePage', () => {
       </MemoryRouter>
     );
 
-    // 1. card_verdict='safe' + card_better='true' renders "Better" (in both Change, then effect & By work type)
+    // 1. card_verdict='safe' + card_better='true' renders "Better"
     expect(html).toContain('Better');
     // 2. card_verdict='safe' + card_better='false' renders "Safe"
     expect(html).toContain('Safe');
-    // 3. Reason string "input tokens up 42% per trial" shows Costs more badge (once in headline, once in By work type),
+    // 3. Reason string "input tokens up 42% per trial" shows Costs more badge once in headline,
     //    while "no rise in input tokens per trial" does NOT
-    const byWorkTypeHtml = html.slice(html.indexOf('By work type'));
-    expect(byWorkTypeHtml.match(/Costs more/g) ?? []).toHaveLength(1);
-    const headlineHtml = html.slice(html.indexOf('Measured business value'), html.indexOf('Adoption &amp; spend'));
+    const headlineHtml = html.slice(
+      html.indexOf('data-testid="value-headline-card"'),
+      html.indexOf('data-testid="home-adoption-section"')
+    );
     expect(headlineHtml.match(/Costs more/g) ?? []).toHaveLength(1);
     // 4. Gate valid_trials (24, 18) takes precedence over raw harbor_trials count (27, 20)
     expect(html).toContain('measured on 24 trials');
@@ -1629,28 +1640,21 @@ describe('ValuePage', () => {
       </MemoryRouter>
     );
 
-    const changeEffectHtml = html.slice(html.indexOf('Change, then effect'), html.indexOf('By work type'));
-    // Mixed-basis rows in "Change, then effect" must NEVER print weighted 75% or 72% beside +4.0 / +2.0 pts
-    expect(changeEffectHtml).not.toContain('75%');
-    expect(changeEffectHtml).not.toContain('72%');
-    expect(changeEffectHtml).toContain('+4.0 pts vs baseline (per-task mean)');
-    expect(changeEffectHtml).toContain('+2.0 pts vs baseline (per-task mean)');
-    // Agreeing row preserves pass@1 84% (+0.08)
-    expect(changeEffectHtml).toContain('pass@1 84% (+0.08)');
-
-    const byWorkTypeHtml = html.slice(html.indexOf('By work type'));
-    // Mixed-basis cards in "By work type" drop 75% and 72% and show delta, 95% interval, and smallest detectable change
-    expect(byWorkTypeHtml).not.toContain('75%');
-    expect(byWorkTypeHtml).not.toContain('72%');
-    expect(byWorkTypeHtml).toContain('+4.0 pts');
-    expect(byWorkTypeHtml).toContain('95% interval -7.3 pts to +15.3 pts');
-    expect(byWorkTypeHtml).toContain('smallest detectable ±15.5 pts');
-    expect(byWorkTypeHtml).toContain('+2.0 pts');
-    expect(byWorkTypeHtml).toContain('95% interval -10.5 pts to +14.5 pts');
-    expect(byWorkTypeHtml).toContain('smallest detectable ±17.2 pts');
-    // Agreeing suite card preserves 84% and +0.08 vs baseline
-    expect(byWorkTypeHtml).toContain('84%');
-    expect(byWorkTypeHtml).toContain('+0.08 vs baseline');
+    const workTypeBarsHtml = html.slice(
+      html.indexOf('data-testid="home-work-type-bars"'),
+      html.indexOf('data-testid="home-adoption-section"')
+    );
+    // Mixed-basis suites in Pass rate by work type drop weighted 75% and 72% and show delta, 95% interval, and smallest detectable change
+    expect(workTypeBarsHtml).not.toContain('75%');
+    expect(workTypeBarsHtml).not.toContain('72%');
+    expect(workTypeBarsHtml).toContain('+4.0 pts');
+    expect(workTypeBarsHtml).toContain('95% interval -7.3 pts to +15.3 pts');
+    expect(workTypeBarsHtml).toContain('smallest detectable ±15.5 pts');
+    expect(workTypeBarsHtml).toContain('+2.0 pts');
+    expect(workTypeBarsHtml).toContain('95% interval -10.5 pts to +14.5 pts');
+    expect(workTypeBarsHtml).toContain('smallest detectable ±17.2 pts');
+    // Agreeing suite preserves 84%
+    expect(workTypeBarsHtml).toContain('84%');
   });
 
   it('E10: Value page reads value suites only (excludes guard, diagnostic, targeted, unlabelled across Headline, Panel a, Panel b, Panel e), displays n & cost, and shows on_change caveat', () => {
@@ -1864,15 +1868,13 @@ describe('ValuePage', () => {
     expect(html).not.toContain('diag_only_metric');
     expect(html).not.toContain('guard_only_metric');
 
-    // Value suite renders across Headline, Panel (a), Panel (b), and Panel (e) with explicit n, cost=unknown (never $0), seed note (F3), and cross-time caveat
+    // Value suite renders across Hero, Work-type bars, and Your metrics with explicit n, cost=unknown (never $0), seed note (F3), and cross-time caveat
     expect(html).toContain('prod-value.yaml');
     expect(html).toContain('value_metric_ok');
     expect(html).toContain('n=16 tasks (80 trials)');
-    expect(html).toContain('n=16 tasks');
     expect(html).toContain('measured on 80 trials');
     expect(html).toContain('random sample of your sessions (seed 42)');
     expect(html).toContain('Est. list cost per solved task: unknown');
-    expect(html).toContain('$/pass unknown');
     expect(html).not.toContain('$0.00');
     expect(html).toContain(
       'Cross-time comparison against stored baseline; unbiased value claims require a same-window Measure it first launch.'
@@ -1881,13 +1883,9 @@ describe('ValuePage', () => {
     expect(html).toContain('Only suites labelled value appear here.');
     expect(html).not.toContain('Only random-sampled value suites appear');
     expect(html).toContain('11 earlier eval runs and 6 guard or diagnostic runs (all time) are on the Evals page');
-
-    // Panel (a) shows diagnostic linked change honestly as Non-value suite (diagnostic), never a causal value claim
-    const changeEffectHtml = html.slice(html.indexOf('Change, then effect'), html.indexOf('By work type'));
-    expect(changeEffectHtml.match(/Causal · Sandbox eval \(linked at approval\)/g)).toHaveLength(1);
-    expect(changeEffectHtml).toContain('Non-value suite (diagnostic)');
-    expect(changeEffectHtml).toContain('Excluded from Value page');
-    expect(changeEffectHtml).not.toContain('95%');
+    // Diagnostic-only linked change is NOT treated as a causal value measurement (appears as 1 unmeasured change in Needs attention)
+    expect(html).toContain('1 change shipped without a measurement');
+    expect(html).not.toContain('95%');
   });
 
   it('E10 F1 + F3: empty state reads real counts from value_non_value_counts query (both zero and both nonzero), links single CTA to /evals, and omits random-sample claim without seed', () => {
@@ -1907,8 +1905,8 @@ describe('ValuePage', () => {
     );
     expect(htmlNonZero).toContain('Only suites labelled value appear on this page.');
     expect(htmlNonZero).not.toContain('Only random-sampled value suites appear');
-    // Single button in ValueHeadlineCard empty state: "Build a value suite from your sessions" -> /evals#build-value-suite
-    expect(htmlNonZero).toContain('Build a value suite from your sessions');
+    // Single primary button in ValueHeadlineCard empty state: "Build a value suite" -> /evals#build-value-suite
+    expect(htmlNonZero).toContain('Build a value suite');
     expect(htmlNonZero).toMatch(/data-testid="value-headline-build-value-suite"[^>]*href="\/evals#build-value-suite"/);
     expect(htmlNonZero.match(/data-testid="value-headline-build-value-suite"/g)).toHaveLength(1);
 
@@ -2089,86 +2087,16 @@ describe('ValuePage', () => {
       </MemoryRouter>
     );
 
-    // 15889 / 48379 = 32.8% -> 33%, 10698 / 48379 = 22.1% -> 22%, etc. (never 0% from string concat!)
-    expect(html).toContain('33%');
-    expect(html).toContain('22%');
-    expect(html).toContain('16%');
-    expect(html).toContain('13%');
-    expect(html).toContain('11%');
-    expect(html).toContain('5%');
-    expect(html).not.toContain('0% · $34.26');
-    expect(html).not.toContain('0% · $1,875.52');
     // Multi-row string sums must add numerically, not concatenate ("030001622")
-    expect(html).toContain('4,622');
-    expect(html).toContain('8,767 requests (24h)');
-    expect(html).toContain('95%');
+    expect(html).toContain('>4,622<');
+    expect(html).toContain('Last 24 hours, 8,767 requests');
+    expect(html).toContain('>95%<');
+    // Spend card sums string list_cost numerically across services
+    expect(html).toContain('$1,875.52');
+    expect(html).not.toContain('$0.00');
   });
 
-  it('D5b: computes Change, then effect pre/post n, Done share, and Cost / done when value_session_outcomes arrives as JSON_ARRAY strings', () => {
-    queryState.set(
-      'value_table_presence',
-      ok([{ table_name: 'ci_runs_change_id' }, { table_name: 'harbor_gate_results' }, { table_name: 'session_review' }])
-    );
-    queryState.set(
-      'value_change_effects',
-      ok([
-        {
-          recorded_at: '2026-12-02T12:00:00Z',
-          workflow: 'cap-deploy',
-          target: 'prod',
-          change_id: 'chg-string-outcomes',
-          commit_sha: 'abcdef1234567',
-          plan_add: '1',
-          plan_change: '2',
-          plan_delete: '0',
-          note: null,
-          verdict_id: null,
-          gate_run_id: null,
-          verdict: null,
-          card_verdict: null,
-          card_better: null,
-          card_costs_more: null,
-          suite_role: null,
-          pass_at_1: null,
-          baseline_pass_at_1: null,
-          delta: null,
-          est_list_cost_per_success: null,
-          valid_trials: null,
-          tasks: null,
-          pre_sessions: '12',
-          pre_active_devs: '3',
-          post_sessions: '15',
-          post_active_devs: '4',
-        },
-      ])
-    );
-    // Real Databricks JSON_ARRAY wire shape: INT/DOUBLE columns arrive as strings!
-    queryState.set(
-      'value_session_outcomes',
-      ok([
-        // Pre-window (2 rows -> 3 + 2 = 5 judged, 2 + 2 = 4 done -> 80%, cost 4.50 + 3.50 = 8.00 -> $2.00/done)
-        { started_at: '2026-11-30T10:00:00Z', sampled_judged: '3', sampled_done: '2', sampled_cost: '4.50' },
-        { started_at: '2026-12-01T10:00:00Z', sampled_judged: '2', sampled_done: '2', sampled_cost: '3.50' },
-        // Post-window (2 rows -> 6 + 4 = 10 judged, 5 + 4 = 9 done -> 90%, cost 9.00 + 9.00 = 18.00 -> $2.00/done)
-        { started_at: '2026-12-03T10:00:00Z', sampled_judged: '6', sampled_done: '5', sampled_cost: '9.00' },
-        { started_at: '2026-12-04T10:00:00Z', sampled_judged: '4', sampled_done: '4', sampled_cost: '9.00' },
-      ])
-    );
-
-    const html = renderToStaticMarkup(
-      <MemoryRouter>
-        <ValuePage />
-      </MemoryRouter>
-    );
-
-    // Must sum numerically (5 and 10, NOT "032" / "064") and compute cost ($2.00, NOT "unknown")
-    expect(html).toContain('n=5 → 10');
-    expect(html).toContain('80% → 90%');
-    expect(html).toContain('$2.00 → $2.00');
-    expect(html).not.toContain('unknown → unknown');
-  });
-
-  it('D5b: keeps null, empty-string, and non-numeric cost cells as "unknown" (never $0.00)', () => {
+  it('D5b: keeps null, empty-string, and non-numeric cost cells as "Unknown" (never $0.00)', () => {
     queryState.set(
       'service_usage_7d',
       ok([
@@ -2177,50 +2105,6 @@ describe('ValuePage', () => {
         { service_name: 'system.ai.unpriced-bad', requests: '100', list_cost: 'N/A', currency_code: null },
       ])
     );
-    queryState.set(
-      'value_table_presence',
-      ok([{ table_name: 'ci_runs_change_id' }, { table_name: 'harbor_gate_results' }, { table_name: 'session_review' }])
-    );
-    queryState.set(
-      'value_change_effects',
-      ok([
-        {
-          recorded_at: '2026-12-02T12:00:00Z',
-          workflow: 'cap-deploy',
-          target: 'prod',
-          change_id: 'chg-null-cost',
-          commit_sha: 'abcdef1234567',
-          plan_add: '0',
-          plan_change: '1',
-          plan_delete: '0',
-          note: null,
-          verdict_id: null,
-          gate_run_id: null,
-          verdict: null,
-          card_verdict: null,
-          card_better: null,
-          card_costs_more: null,
-          suite_role: null,
-          pass_at_1: null,
-          baseline_pass_at_1: null,
-          delta: null,
-          est_list_cost_per_success: null,
-          valid_trials: null,
-          tasks: null,
-          pre_sessions: '2',
-          pre_active_devs: '1',
-          post_sessions: '2',
-          post_active_devs: '1',
-        },
-      ])
-    );
-    queryState.set(
-      'value_session_outcomes',
-      ok([
-        { started_at: '2026-12-01T10:00:00Z', sampled_judged: '2', sampled_done: '2', sampled_cost: null },
-        { started_at: '2026-12-03T10:00:00Z', sampled_judged: '2', sampled_done: '2', sampled_cost: '' },
-      ])
-    );
 
     const html = renderToStaticMarkup(
       <MemoryRouter>
@@ -2228,14 +2112,16 @@ describe('ValuePage', () => {
       </MemoryRouter>
     );
 
-    expect(html).toContain('33% · unknown');
+    expect(html).toContain('>Unknown<');
+    expect(html).toContain('No priced cost rows in the last 7 days');
     expect(html).not.toContain('$0.00');
-    expect(html).toContain('n=2 → 2');
-    expect(html).toContain('unknown → unknown');
   });
 
-  it('Empty-section collapse: renders 1-line compact bars for empty Value sections and collapses unevaluated no-live-data changes into an expandable summary', () => {
-    queryState.set('value_table_presence', ok([{ table_name: 'ci_runs_change_id' }]));
+  it('Step 4 Home: surfaces unmeasured changes in Needs attention (at page level) and shows "First run" for single-run named metrics', () => {
+    queryState.set(
+      'value_table_presence',
+      ok([{ table_name: 'ci_runs_change_id' }, { table_name: 'harbor_gate_results' }])
+    );
     queryState.set(
       'value_change_effects',
       ok([
@@ -2297,62 +2183,37 @@ describe('ValuePage', () => {
         },
       ])
     );
-
-    const html = renderToStaticMarkup(
-      <MemoryRouter>
-        <ValuePage />
-      </MemoryRouter>
-    );
-
-    // Honest empty Value headline words stay intact
-    expect(html).toContain('No measured engineering outcome yet.');
-    // Empty sections render compact 1-line bars instead of full panels
-    expect(html).toContain('data-testid="value-empty-adoption"');
-    expect(html).toContain('data-testid="value-empty-work-types"');
-    expect(html).toContain('data-testid="value-empty-struggle"');
-    expect(html).toContain('data-testid="value-empty-metrics"');
-    expect(html).toContain('not measured yet');
-    // Unevaluated rows with no live data collapse into expandable "2 changes not yet evaluated"
-    expect(html).toContain('data-testid="unevaluated-changes-collapse"');
-    expect(html).not.toMatch(/<details open=""[^>]*data-testid="unevaluated-changes-collapse"/);
-    expect(html).toContain('2 changes not yet evaluated');
-  });
-
-  it('F2: unevaluatedNoLive is the exact complement of evaluatedOrLive so a NaN or negative-count row can never fall out of both lists', () => {
-    queryState.set('value_table_presence', ok([{ table_name: 'ci_runs_change_id' }]));
     queryState.set(
-      'value_change_effects',
+      'value_work_types',
       ok([
         {
-          recorded_at: '2026-12-03T10:00:00Z',
-          workflow: 'cap-deploy',
-          target: 'prod',
-          change_id: 'chg-nan-odd',
-          commit_sha: '3333333',
-          plan_add: 0,
-          plan_change: 1,
-          plan_delete: 0,
-          note: null,
-          verdict_id: null,
-          gate_run_id: null,
-          verdict: null,
-          card_verdict: null,
-          card_better: null,
-          card_costs_more: null,
-          suite_role: null,
-          pass_at_1: null,
+          suite: 'suites/core.yaml',
+          suite_slug: 'core',
+          suite_digest: 'sha-1',
+          run_id: 'job-first',
+          harness: 'claude-code',
+          model: 'coding_default',
+          reasoning_effort: 'high',
+          variant: null,
+          verdict: 'no_baseline',
+          pass_at_1: 0.8,
           baseline_pass_at_1: null,
           delta: null,
-          est_list_cost_per_success: null,
-          valid_trials: null,
-          tasks: null,
-          pre_sessions: Number.NaN,
-          pre_active_devs: -1,
-          post_sessions: Number.NaN,
-          post_active_devs: 0,
+          est_list_cost_per_success: 0.42,
+          gated_at: '2026-12-03T10:00:00Z',
+          suite_role: 'value',
+          card_verdict: 'no_baseline',
+          card_costs_more: 'false',
+          p50_sec: 40,
+          p95_sec: 80,
+          trial_count: 10,
         },
       ])
     );
+    queryState.set(
+      'eval_run_metrics',
+      ok([{ run_id: 'job-first', metric_name: 'schema_ok', avg_score: 0.8, trial_count: 10 }])
+    );
 
     const html = renderToStaticMarkup(
       <MemoryRouter>
@@ -2360,9 +2221,13 @@ describe('ValuePage', () => {
       </MemoryRouter>
     );
 
-    expect(html).toContain('data-testid="unevaluated-changes-collapse"');
-    expect(html).toContain('1 change not yet evaluated');
-    expect(html).toContain('chg-nan-odd');
+    expect(html).not.toContain('<table');
+    expect(html).toContain('2 changes shipped without a measurement');
+    expect(html).toContain('href="/changes/chg-empty-1"');
+    // Single-run named metric prints "First run" instead of "—" (4c Step 4 item)
+    const metricsHtml = html.slice(html.indexOf('data-testid="home-your-metrics"'));
+    expect(metricsHtml).toContain('First run');
+    expect(metricsHtml).not.toContain('>—<');
   });
 
   it('repro control: sums real JSON_ARRAY string wire rows from sessions_7d to 14 (excluding SERVICE_PRINCIPAL rows)', () => {
@@ -2450,14 +2315,19 @@ describe('ValuePage', () => {
       </MemoryRouter>
     );
 
-    expect(html).toContain(
-      'Observed (last 7 days): 1 active developer · 14 sessions · $677.44 per active developer-day.'
-    );
+    // 4 + 6 + 2 + 2 = 14 human sessions (excluding SERVICE_PRINCIPAL rows); 28px headline stat
+    expect(html).toContain('text-[28px]');
+    expect(html).toContain('1 of 3 steps done');
+    expect(html).toContain('14 in the last 7 days');
+    expect(html).toMatch(/Sessions[\s\S]*?>14</);
+    expect(html).toContain('$677.44');
     expect(html).not.toContain('4,622');
     expect(html).not.toContain('0 sessions');
+    // Flagged USER sessions surface in Needs attention
+    expect(html).toContain('Agents touched credentials in 2 sessions');
   });
 
-  it('sessions_7d loading race: shows loading state (never 0) in Sessions (7d) and observed headline while sessions_7d is in flight', () => {
+  it('sessions_7d loading race: shows loading state (never 0) in Sessions stat and setup progress while sessions_7d is in flight', () => {
     queryState.set(
       'value_adoption_7d',
       ok([
@@ -2489,14 +2359,15 @@ describe('ValuePage', () => {
       </MemoryRouter>
     );
 
-    // Must never fabricate "0" / "0 sessions" while sessions_7d has not finished yet.
-    expect(html).not.toContain('1 active developer · 0 sessions');
-    expect(html).not.toMatch(/Sessions \(7d\)[\s\S]*?>0</);
-    expect(html).toContain('1 active developer · loading sessions…');
+    // Must never fabricate "0" while sessions_7d has not finished yet.
+    const sessionsIdx = html.indexOf('>Sessions<');
+    const spendIdx = html.indexOf('>Spend per developer-day<');
+    expect(html.slice(sessionsIdx, spendIdx)).not.toContain('>0<');
+    expect(html).toMatch(/data-stat-state="loading"[^>]*><dt[^>]*><span[^>]*>Sessions<\/span>/);
     expect(html).toContain('Loading sessions…');
   });
 
-  it('sessions_7d error honesty: renders unknown (never 0) in Sessions (7d) and observed headline when sessions_7d fails', () => {
+  it('sessions_7d error honesty: renders Unknown (never 0) in Sessions stat when sessions_7d fails', () => {
     queryState.set(
       'value_adoption_7d',
       ok([
@@ -2529,14 +2400,15 @@ describe('ValuePage', () => {
     );
 
     // A failed sessions_7d query must render Unknown (kit Stat), never fabricate 0.
-    expect(html).not.toContain('1 active developer · 0 sessions');
-    expect(html).not.toMatch(/Sessions \(7d\)[\s\S]*?>0</);
-    expect(html).toContain('1 active developer · sessions unknown');
-    expect(html).toContain('Sessions query unavailable');
-    expect(html).toContain('>Unknown<');
+    const sessionsIdx = html.indexOf('>Sessions<');
+    const spendIdx = html.indexOf('>Spend per developer-day<');
+    const sessionsSlice = html.slice(sessionsIdx, spendIdx);
+    expect(sessionsSlice).not.toContain('>0<');
+    expect(sessionsSlice).toContain('>Unknown<');
+    expect(sessionsSlice).toContain('Sessions query unavailable');
   });
 
-  it('sessions_7d error with SWR cache: KPI tile and observed headline agree on cached count with as-of freshness', () => {
+  it('sessions_7d error with SWR cache: Sessions stat and setup progress agree on cached count with as-of freshness', () => {
     queryState.set(
       'value_adoption_7d',
       ok([
@@ -2573,17 +2445,17 @@ describe('ValuePage', () => {
       </MemoryRouter>
     );
 
-    // Both headline and Sessions (7d) KPI tile agree on the cached count (14) with its "as of 4m ago" freshness.
-    expect(html).toContain(
-      'Observed (last 7 days): 1 active developer · 14 sessions (as of 4m ago) · $677.44 per active developer-day.'
-    );
-    expect(html).toMatch(/Sessions \(7d\)[\s\S]*?as of 4m ago[\s\S]*?>14</);
-    expect(html).toContain('Showing cached sessions (refresh failed)');
-    expect(html).not.toMatch(/Sessions \(7d\)[\s\S]*?>unknown</);
-    expect(html).not.toContain('sessions unknown');
+    const sessionsIdx = html.indexOf('>Sessions<');
+    const spendIdx = html.indexOf('>Spend per developer-day<');
+    const sessionsSlice = html.slice(sessionsIdx, spendIdx);
+    expect(sessionsSlice).toContain('as of 4m ago');
+    expect(sessionsSlice).toContain('>14<');
+    expect(sessionsSlice).toContain('Showing cached sessions (refresh failed)');
+    expect(sessionsSlice).not.toContain('>Unknown<');
+    expect(html).toContain('14 in the last 7 days');
   });
 
-  it('Step 3 R1 & N1: ranks silent harnesses by request count without undercounting total/overflow, keeps Adoption & spend chip Observed always, and shows Partial caution dot + "some models unpriced" under the spend stat only when partly priced', () => {
+  it('Step 3/4 R1 & N1: ranks silent harnesses by request count without undercounting total/overflow at page level, keeps Adoption and spend chip Observed always, and shows Partial caution dot + "some models unpriced" under the spend stat only when partly priced', () => {
     // Branch 1: fully priced (unpriced_cost_rows_7d = 0) + 5 silent harnesses out of order
     queryState.set(
       'value_adoption_7d',
@@ -2617,8 +2489,8 @@ describe('ValuePage', () => {
     expect(pricedHtml).toContain('<span>Observed</span>');
     expect(pricedHtml).not.toContain('Partial: some models unpriced');
     expect(pricedHtml).not.toContain('some models unpriced');
-    const pricedSpendIdx = pricedHtml.indexOf('Spend / active dev / day');
-    const pricedGwIdx = pricedHtml.indexOf('24h gateway success');
+    const pricedSpendIdx = pricedHtml.indexOf('Spend per developer-day');
+    const pricedGwIdx = pricedHtml.indexOf('Gateway success');
     expect(pricedHtml.slice(pricedSpendIdx, pricedGwIdx)).not.toContain('bg-warning');
     // R1: 5 silent harnesses -> top 3 ranked by request count (500, 400, 200), total badge = 5, "2 more" -> /usage?view=fleet
     expect(pricedHtml).toContain('>5<');
@@ -2656,8 +2528,8 @@ describe('ValuePage', () => {
     );
     expect(partlyPricedHtml).toContain('<span>Observed</span>');
     expect(partlyPricedHtml).not.toContain('Partial: some models unpriced');
-    const spendIdx = partlyPricedHtml.indexOf('Spend / active dev / day');
-    const gwIdx = partlyPricedHtml.indexOf('24h gateway success');
+    const spendIdx = partlyPricedHtml.indexOf('Spend per developer-day');
+    const gwIdx = partlyPricedHtml.indexOf('Gateway success');
     const spendStatHtml = partlyPricedHtml.slice(spendIdx, gwIdx);
     expect(spendStatHtml).toContain('bg-warning');
     expect(spendStatHtml).toContain('some models unpriced');

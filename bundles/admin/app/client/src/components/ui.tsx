@@ -23,6 +23,7 @@ import { AlertCircle, AlertTriangle, Check, Info, Loader2, Moon, RefreshCw, Sun 
 import { useTheme } from 'next-themes';
 import { cn } from '@/lib/utils';
 import type { Tone } from '@/lib/format';
+import { KitStat } from '@/components/kit/KitStat';
 
 const toneClass: Record<Tone | 'info', string> = {
   good: 'bg-success-subtle text-foreground border-success-line',
@@ -222,8 +223,8 @@ export function Panel({
 }
 
 /**
- * Kit §6 Stat (swapped into existing KpiCard callers): `<dl>` with left rule,
- * no tile card. Caveat wins over comparison/sub. Loading and unknown never render 0.
+ * Kit §6 Stat (headline KPI wrapper over `KitStat` at 28 px).
+ * Caveat wins over sub/comparison. Loading and unknown never render 0.
  */
 export function KpiCard({
   label,
@@ -235,6 +236,7 @@ export function KpiCard({
   comparison,
   partial = false,
   loading = false,
+  loadingNote,
   unknown = false,
   unknownReason,
   icon: _icon,
@@ -253,59 +255,37 @@ export function KpiCard({
   comparison?: ReactNode;
   partial?: boolean;
   loading?: boolean;
+  loadingNote?: ReactNode;
   unknown?: boolean;
   unknownReason?: ReactNode;
   icon?: ReactNode;
   iconTone?: Tone | 'primary';
-  source: ReactNode;
+  source?: ReactNode;
   asOf?: string | null;
   refreshing?: boolean;
   className?: string;
 }) {
   void _icon;
   void _iconTone;
-  const isUnknown = !loading && (unknown || value === null || value === undefined);
-  const line = isUnknown ? (unknownReason ?? caveat ?? sub ?? comparison) : (caveat ?? sub ?? comparison);
   return (
-    <dl
-      data-stat-state={loading ? 'loading' : isUnknown ? 'unknown' : 'ready'}
-      className={cn('min-w-0 border-l border-border pl-4 py-1 space-y-1', className)}
-    >
-      <dt className="flex items-center justify-between gap-2 text-[13px] font-normal text-muted-foreground">
-        <span className="min-w-0 leading-snug">{label}</span>
-        <span className="flex shrink-0 items-center gap-1">
-          <SwrBadge asOf={asOf} refreshing={refreshing} />
-          <SourceInfoPopover source={source} compact />
-        </span>
-      </dt>
-      <dd className="flex flex-wrap items-baseline gap-2 m-0">
-        {loading ? (
-          <Skeleton className="h-7 w-20" aria-label={`Loading ${label}`} />
-        ) : isUnknown ? (
-          <span className="text-2xl font-semibold tracking-tight text-muted-foreground">Unknown</span>
-        ) : (
-          <span className="text-2xl font-semibold tracking-tight tabular-nums text-foreground">
-            {value}
-            {unit ? ` ${unit}` : null}
-          </span>
-        )}
-        {!loading && !isUnknown && badge}
-      </dd>
-      {loading ? (
-        line ? (
-          <dd className="m-0 text-xs leading-snug text-muted-foreground break-words">{line}</dd>
-        ) : (
-          <dd className="m-0 pt-0.5">
-            <Skeleton className="h-3.5 w-28" />
-          </dd>
-        )
-      ) : line ? (
-        <dd className="m-0 flex items-start gap-1.5 text-xs leading-snug text-muted-foreground break-words">
-          {partial && <span className="mt-1 size-2 shrink-0 rounded-full bg-warning" aria-hidden="true" />}
-          <span>{line}</span>
-        </dd>
-      ) : null}
-    </dl>
+    <KitStat
+      label={label}
+      value={value}
+      unit={unit}
+      badge={badge}
+      caveat={caveat ?? sub}
+      comparison={comparison}
+      partial={partial}
+      loading={loading}
+      loadingNote={loadingNote}
+      unknown={unknown}
+      unknownReason={unknownReason}
+      size="default"
+      source={source}
+      asOf={asOf}
+      refreshing={refreshing}
+      className={className}
+    />
   );
 }
 
@@ -520,6 +500,7 @@ export function Stat({
   comparison,
   partial = false,
   loading = false,
+  loadingNote,
   unknown = false,
   unknownReason,
   tone,
@@ -532,42 +513,26 @@ export function Stat({
   comparison?: ReactNode;
   partial?: boolean;
   loading?: boolean;
+  loadingNote?: ReactNode;
   unknown?: boolean;
   unknownReason?: ReactNode;
   tone?: Tone | 'info';
 }) {
-  const isUnknown = !loading && (unknown || value === null || value === undefined);
-  const line = isUnknown ? (unknownReason ?? caveat ?? sub ?? comparison) : (caveat ?? sub ?? comparison);
   return (
-    <dl
-      data-stat-state={loading ? 'loading' : isUnknown ? 'unknown' : 'ready'}
-      className="min-w-0 border-l border-border pl-3.5 py-0.5 space-y-1"
-    >
-      <dt className="text-xs font-normal text-muted-foreground">{label}</dt>
-      <dd className="m-0 text-xl font-semibold tracking-tight tabular-nums text-foreground">
-        {loading ? (
-          <Skeleton className="h-6 w-16" aria-label={`Loading ${label}`} />
-        ) : isUnknown ? (
-          <span className="text-muted-foreground">Unknown</span>
-        ) : tone ? (
-          <StatusBadge tone={tone}>
-            {value}
-            {unit ? ` ${unit}` : null}
-          </StatusBadge>
-        ) : (
-          <>
-            {value}
-            {unit ? ` ${unit}` : null}
-          </>
-        )}
-      </dd>
-      {line && (
-        <dd className="m-0 flex items-start gap-1.5 text-xs text-muted-foreground break-words">
-          {partial && <span className="mt-1 size-2 shrink-0 rounded-full bg-warning" aria-hidden="true" />}
-          <span>{line}</span>
-        </dd>
-      )}
-    </dl>
+    <KitStat
+      label={label}
+      value={value}
+      unit={unit}
+      caveat={caveat ?? sub}
+      comparison={comparison}
+      partial={partial}
+      loading={loading}
+      loadingNote={loadingNote}
+      unknown={unknown}
+      unknownReason={unknownReason}
+      size="compact"
+      tone={tone}
+    />
   );
 }
 

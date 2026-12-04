@@ -90,15 +90,16 @@ describe('DraftRunWatch status tones', () => {
     vi.restoreAllMocks();
   });
 
-  it('renders initial STARTING badge with info tone (not warn)', () => {
+  it('renders initial Starting badge in sentence case with info tone (not warn)', () => {
     const html = renderToStaticMarkup(
       <MemoryRouter>
         <DraftRunWatch run={42} initialChangeId="chg-1" />
       </MemoryRouter>
     );
-    expect(html).toContain('STARTING');
-    expect(html).toMatch(/bg-info-subtle[^>]*>.*?STARTING</);
-    expect(html).not.toMatch(/bg-warning\/15[^>]*>.*?STARTING</);
+    expect(html).toContain('Starting');
+    expect(html).not.toContain('STARTING');
+    expect(html).toMatch(/bg-info-subtle[^>]*>.*?Starting</);
+    expect(html).not.toMatch(/bg-warning\/15[^>]*>.*?Starting</);
   });
 
   it.each(['QUEUED', 'PENDING', 'RUNNING', 'BLOCKED', 'TERMINATING', 'WAITING'] as const)(
@@ -206,7 +207,7 @@ describe('DraftRunWatch status tones', () => {
           json: () => Promise.resolve({ error: 'Service unavailable' }),
         },
         run: 203,
-        expectedText: 'RETRYING',
+        expectedText: 'Retrying',
         expectedClass: 'bg-warning/15',
       },
     ];

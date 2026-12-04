@@ -17,6 +17,8 @@ export interface KitStatProps {
   partial?: boolean;
   /** Shows a skeleton in the shape of the value while keeping the label visible. Never renders 0. */
   loading?: boolean;
+  /** Optional explicit status text shown under the skeleton while loading (never leaks caveat/value). */
+  loadingNote?: ReactNode;
   /** Renders "Unknown" in muted text with unknownReason/caveat below. Never renders 0 or $0. */
   unknown?: boolean;
   unknownReason?: ReactNode;
@@ -44,6 +46,7 @@ export function KitStat({
   caveat,
   partial = false,
   loading = false,
+  loadingNote,
   unknown = false,
   unknownReason,
   size = 'default',
@@ -105,9 +108,13 @@ export function KitStat({
         {!loading && !isUnknown && badge}
       </dd>
       {loading ? (
-        <dd className="m-0 pt-0.5">
-          <Skeleton className="h-3.5 w-28" />
-        </dd>
+        loadingNote ? (
+          <dd className="m-0 text-xs leading-snug text-muted-foreground break-words">{loadingNote}</dd>
+        ) : (
+          <dd className="m-0 pt-0.5">
+            <Skeleton className="h-3.5 w-28" />
+          </dd>
+        )
       ) : line ? (
         <dd className="m-0 flex items-start gap-1.5 text-xs leading-snug text-muted-foreground break-words">
           {partial && <span className="mt-1 size-2 shrink-0 rounded-full bg-warning" aria-hidden="true" />}

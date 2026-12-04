@@ -1530,4 +1530,29 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       expect(sql, `${file} must require complete_groups`).toMatch(/\bcomplete_groups\b/i);
     }
   });
+
+  it('pins Step 4 service_usage_daily_7d.obo.sql: daily aggregates over gateway_daily + gateway_cost_daily only, zero PII, analytics.d.ts parity', () => {
+    const sql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'service_usage_daily_7d.obo.sql'), 'utf8'));
+    expect(sql).toMatch(/cap_obs\.gateway_daily/i);
+    expect(sql).toMatch(/cap_obs\.gateway_cost_daily/i);
+    expect(sql).not.toMatch(/cap_obs\.app_actions_v1/i);
+    expect(sql).not.toMatch(/\brequester\b/i);
+    expect(sql).toMatch(/GROUP\s+BY\s+event_date,\s*service_name/i);
+    const analyticsDts = fs.readFileSync(path.resolve(QUERIES_DIR, '../../shared/appkit-types/analytics.d.ts'), 'utf8');
+    const blockMatch = /service_usage_daily_7d:\s*\{[\s\S]*?result:\s*Array<\{([\s\S]*?)\}>;/.exec(analyticsDts);
+    expect(blockMatch).not.toBeNull();
+    const block = blockMatch![1];
+    for (const col of [
+      'event_date',
+      'service_name',
+      'requests',
+      'throttled',
+      'denied',
+      'server_errors',
+      'list_cost',
+      'currency_code',
+    ]) {
+      expect(block).toMatch(new RegExp(`\\b${col}:`));
+    }
+  });
 });
