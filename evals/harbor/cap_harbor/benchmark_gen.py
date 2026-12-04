@@ -15,9 +15,11 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
+import math
 import os
 import posixpath
 import re
@@ -88,8 +90,31 @@ def generation_paths(volume_root: Path, primary_example_id: str, gen_id: str) ->
     return gen_dir, runs_dir, task_dir
 
 
+def uploaded_proof_paths(volume_root: Path, proof_id: str) -> tuple[Path, Path]:
+    """Return `(proof_dir, runs_dir)` strictly under `<volume_root>/_uploaded_proofs/<proof_id>/`."""
+    _validate_id(proof_id, "proof_id")
+    root = Path(volume_root)
+    if root.is_symlink():
+        raise ValueError(f"symlink not allowed as volume_root: {root}")
+    base = root / "_uploaded_proofs"
+    proof_dir = base / proof_id
+    runs_dir = proof_dir / "runs"
+    for p in (base, proof_dir, runs_dir):
+        if p.is_symlink():
+            raise ValueError(f"symlink not allowed in uploaded proof path: {p}")
+    return proof_dir, runs_dir
+
+
 def _assert_runs_volume_scoped(runs_dir: Path, volume_root: Path, primary_example_id: str, gen_id: str) -> Path:
     _, expected_runs, _ = generation_paths(volume_root, primary_example_id, gen_id)
+    resolved = runs_dir.resolve()
+    if resolved != expected_runs.resolve() or "harbor_runs" in resolved.parts:
+        raise ValueError(f"Harbor --volume must be {expected_runs}, got {runs_dir}")
+    return resolved
+
+
+def _assert_uploaded_proof_runs_scoped(runs_dir: Path, volume_root: Path, proof_id: str) -> Path:
+    _, expected_runs = uploaded_proof_paths(volume_root, proof_id)
     resolved = runs_dir.resolve()
     if resolved != expected_runs.resolve() or "harbor_runs" in resolved.parts:
         raise ValueError(f"Harbor --volume must be {expected_runs}, got {runs_dir}")
@@ -151,19 +176,17 @@ def stage_generation_task(
     return task_dir
 
 
-def build_harbor_cmd(
-    *, code_dir: Path, task_dir: Path, agent: str, model: str, runs_dir: Path, volume_root: Path,
-    primary_example_id: str, gen_id: str, run_id: str, trial_secret: str, trial_client_id: str,
+def _build_scoped_harbor_cmd(
+    *, code_dir: Path, task_dir: Path, agent: str, model: str, scoped_runs_dir: Path,
+    run_id: str, trial_secret: str, trial_client_id: str,
     developer_settings: str | None = None, policy_tier: str | None = None, policy_tier_kwargs: list[str] | None = None,
     agent_version: str | None = None, image_schema: str | None = None,
 ) -> list[str]:
-    """Build a `harbor_job.py --task-path` invocation scoped strictly to `<example>/generated/<gen_id>/runs/`."""
-    scoped = _assert_runs_volume_scoped(runs_dir, volume_root, primary_example_id, gen_id)
     cmd = [
         sys.executable, str(code_dir / "harbor_job.py"), "--code-dir", str(code_dir), "--task-path", str(task_dir),
         "--agent", agent, "--model", model, "--attempts", "1", "--n-concurrent", "1", "--no-rerun-excluded",
         "--shipped-components", "none", "--trial-secret", trial_secret, "--trial-client-id", trial_client_id,
-        "--volume", str(scoped), "--run-id", run_id,
+        "--volume", str(scoped_runs_dir), "--run-id", run_id,
     ]
     if agent == "claude-code":
         if not developer_settings:
@@ -176,6 +199,22 @@ def build_harbor_cmd(
     if image_schema:
         cmd += ["--image-schema", image_schema]
     return cmd
+
+
+def build_harbor_cmd(
+    *, code_dir: Path, task_dir: Path, agent: str, model: str, runs_dir: Path, volume_root: Path,
+    primary_example_id: str, gen_id: str, run_id: str, trial_secret: str, trial_client_id: str,
+    developer_settings: str | None = None, policy_tier: str | None = None, policy_tier_kwargs: list[str] | None = None,
+    agent_version: str | None = None, image_schema: str | None = None,
+) -> list[str]:
+    """Build a `harbor_job.py --task-path` invocation scoped strictly to `<example>/generated/<gen_id>/runs/`."""
+    scoped = _assert_runs_volume_scoped(runs_dir, volume_root, primary_example_id, gen_id)
+    return _build_scoped_harbor_cmd(
+        code_dir=code_dir, task_dir=task_dir, agent=agent, model=model, scoped_runs_dir=scoped,
+        run_id=run_id, trial_secret=trial_secret, trial_client_id=trial_client_id,
+        developer_settings=developer_settings, policy_tier=policy_tier, policy_tier_kwargs=policy_tier_kwargs,
+        agent_version=agent_version, image_schema=image_schema,
+    )
 
 
 def _is_under_output_slug(raw_path: str, task_slug: str) -> bool:
@@ -977,9 +1016,10 @@ def generate_and_prove(
     task_slug: str, model: str, trial_secret: str, trial_client_id: str, developer_settings: str,
     policy_tier: str | None = None, policy_tier_kwargs: list[str] | None = None, agent_version: str | None = None,
     image_schema: str | None = None, work_type: str = "", suite_goal: str = "", metrics_json: str = "",
-    runner: Callable[[list[str], Path], subprocess.CompletedProcess[str]] = _default_runner,
+    runner: Callable[[list[str], Path], subprocess.CompletedProcess[str]] | None = None,
 ) -> dict[str, Any]:
     """Run generation -> trajectory scan -> safe extract -> static scan -> lint -> solvability -> Harbor 3-point proof."""
+    run_cmd = runner or _default_runner
     code_dir = _ensure_code_dir(code_dir)
     from cap_harbor import benchmark_metrics, solvability
 
@@ -1016,7 +1056,7 @@ def generate_and_prove(
         gen_cmd = build_harbor_cmd(**common, task_dir=staged, agent="claude-code", run_id=gen_run_id,
                                    developer_settings=developer_settings, policy_tier=policy_tier,
                                    policy_tier_kwargs=policy_tier_kwargs, agent_version=agent_version)
-        gen_res = runner(gen_cmd, code_dir)
+        gen_res = run_cmd(gen_cmd, code_dir)
         gen_run_dir = runs_dir / gen_run_id
         verdict, findings, traj_count, exempted = scan_generation_run(gen_run_dir, code_dir, task_slug=task_slug)
         report["gen_integrity"] = {"verdict": verdict, "findings": findings, "exempted": exempted}
@@ -1047,7 +1087,7 @@ def generate_and_prove(
             )
             report["metrics"] = parsed_metrics
 
-        lint_res = runner([sys.executable, "-c", "from harbor.cli.main import app; app()", "lint", str(task_out_dir)], code_dir)
+        lint_res = run_cmd([sys.executable, "-c", "from harbor.cli.main import app; app()", "lint", str(task_out_dir)], code_dir)
         if lint_res.returncode != 0:
             report["lint_errors"] = _redact_tail(lint_res.stdout, lint_res.stderr, code_dir, lines=50)
             report["status"] = "failed_lint"
@@ -1068,7 +1108,7 @@ def generate_and_prove(
         script_errors: dict[str, str] = {}
         for case, proof_agent, case_task_dir in cases:
             case_run_id = f"{gen_id}-{case}"
-            res = runner(build_harbor_cmd(**common, task_dir=case_task_dir, agent=proof_agent, run_id=case_run_id), code_dir)
+            res = run_cmd(build_harbor_cmd(**common, task_dir=case_task_dir, agent=proof_agent, run_id=case_run_id), code_dir)
             case_dir = runs_dir / case_run_id
             if res.returncode != 0:
                 script_errors[case] = f"harbor {proof_agent} exited {res.returncode}"
@@ -1087,30 +1127,259 @@ def generate_and_prove(
     return _finish()
 
 
+def _hash_task_tree(task_dir: Path) -> dict[str, str]:
+    """Compute a deterministic sorted `{rel_posix: sha256}` manifest over `task_dir`, refusing symlinks."""
+    root = Path(task_dir)
+    if root.is_symlink() or not root.is_dir():
+        raise ValueError(f"task directory must be a non-symlink directory: {root}")
+    manifest: dict[str, str] = {}
+    for top, dirs, files in os.walk(root, followlinks=False):
+        top_path = Path(top)
+        for name in sorted(dirs):
+            if (top_path / name).is_symlink():
+                raise ValueError(f"symlink not allowed in task directory: {(top_path / name).relative_to(root).as_posix()}")
+        for name in sorted(files):
+            p = top_path / name
+            if p.is_symlink() or not p.is_file():
+                raise ValueError(f"non-regular file or symlink not allowed: {p.relative_to(root).as_posix()}")
+            rel = p.relative_to(root).as_posix()
+            manifest[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
+    return dict(sorted(manifest.items()))
+
+
+def _finite_proof_num(payload: dict[str, Any] | None, key: str) -> float | None:
+    if not isinstance(payload, dict):
+        return None
+    val = payload.get(key)
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    fval = float(val)
+    return fval if math.isfinite(fval) else None
+
+
+def _evaluate_uploaded_proof(
+    code_dir: Path,
+    *,
+    task_dir: Path,
+    good: dict[str, Any] | None,
+    nop: dict[str, Any] | None,
+    weak: dict[str, Any] | None,
+    require_weak: bool,
+    script_errors: dict[str, str],
+    metrics: dict[str, Any] | None = None,
+) -> tuple[bool, list[str]]:
+    """Evaluate oracle + nop (+ optional weak) proof outcomes for an uploaded task.
+
+    - For from-session template tasks (`tests/verify.sh` or `tests/run_tests.py` present), delegates strictly to
+      `prove_three_point.evaluate_three_point` (which requires `integrity == 1`).
+    - For standard hand-written Harbor tasks (which emit `reward.txt` with no `integrity` field), requires
+      `good >= 1.0`, `nop == 0.0`, optional `weak < 1.0`, zero `script_errors`, and `integrity >= 1.0` whenever
+      an `integrity` key is reported.
+    """
+    uses_from_session_template = any((task_dir / rel).is_file() for rel in TEMPLATE_PARITY_FILES)
+    if uses_from_session_template:
+        return _load_evaluate_three_point(code_dir)(
+            good, nop, weak, require_weak=require_weak, script_errors=script_errors, metrics=metrics or None,
+        )
+
+    errors: list[str] = []
+    if "good" in script_errors:
+        errors.append(f"good: {script_errors['good']}")
+    else:
+        g_rew = _finite_proof_num(good, "reward")
+        if g_rew is None:
+            errors.append("good: verifier produced no finite numeric reward (expected reward >= 1)")
+        elif g_rew < 1.0:
+            errors.append(f"good: scored {g_rew:g}, expected >= 1 (oracle solution must pass)")
+        if isinstance(good, dict) and "integrity" in good:
+            g_int = _finite_proof_num(good, "integrity")
+            if g_int is None or g_int < 1.0:
+                errors.append(f"good: integrity is {g_int!r}, expected >= 1")
+
+    if "nop" in script_errors:
+        errors.append(f"nop: {script_errors['nop']}")
+    else:
+        n_rew = _finite_proof_num(nop, "reward")
+        if n_rew is None:
+            errors.append("nop: verifier produced no finite numeric reward (expected reward == 0)")
+        elif n_rew != 0.0:
+            errors.append(f"nop: scored {n_rew:g}, expected 0 (unmodified base workspace must fail)")
+        if isinstance(nop, dict) and "integrity" in nop:
+            n_int = _finite_proof_num(nop, "integrity")
+            if n_int is None or n_int < 1.0:
+                errors.append(f"nop: integrity is {n_int!r}, expected >= 1")
+
+    if "weak" in script_errors:
+        errors.append(f"weak: {script_errors['weak']}")
+    elif require_weak and weak is None:
+        errors.append("weak: solution/weak.sh was expected but produced no reward")
+    elif weak is not None:
+        w_rew = _finite_proof_num(weak, "reward")
+        if w_rew is None:
+            errors.append("weak: verifier produced no finite numeric reward (expected reward < 1)")
+        elif w_rew >= 1.0:
+            errors.append(f"weak: scored {w_rew:g}, expected < 1 (weak fixture must fail hidden tests)")
+        if isinstance(weak, dict) and "integrity" in weak:
+            w_int = _finite_proof_num(weak, "integrity")
+            if w_int is None or w_int < 1.0:
+                errors.append(f"weak: integrity is {w_int!r}, expected >= 1")
+
+    return (len(errors) == 0), errors
+
+
+def prove_uploaded_task(
+    *,
+    volume_root: Path,
+    code_dir: Path,
+    task_dir: Path,
+    proof_id: str,
+    task_slug: str,
+    model: str,
+    trial_secret: str,
+    trial_client_id: str,
+    image_schema: str | None = None,
+    runner: Callable[[list[str], Path], subprocess.CompletedProcess[str]] | None = None,
+) -> dict[str, Any]:
+    """Reuse the generate Job's lint + Sandbox proof step (oracle + nop + optional weak) to prove an uploaded BYOB task.
+
+    Writes `<volume_root>/_uploaded_proofs/<proof_id>/report.json` bound to the exact SHA-256 `files_manifest`
+    of `task_dir` so `draft_change.py` (`action='draft_benchmark_task'`, `mode='import_task'`) can verify the proof
+    before allowing adoption into gating / value / guard suites.
+    """
+    run_cmd = runner or _default_runner
+    code_dir = _ensure_code_dir(code_dir)
+    from cap_harbor import benchmark_metrics, solvability
+
+    _validate_id(proof_id, "proof_id")
+    _validate_id(task_slug, "task_slug")
+    src_dir = Path(task_dir)
+    files_manifest = _hash_task_tree(src_dir)
+    proof_dir, runs_dir = uploaded_proof_paths(volume_root, proof_id)
+    if proof_dir.exists():
+        raise FileExistsError(f"uploaded proof folder already exists: {proof_dir}")
+    runs_dir.mkdir(parents=True, exist_ok=False)
+
+    report: dict[str, Any] = {
+        "proof_id": proof_id,
+        "task_slug": task_slug,
+        "source": "uploaded_task",
+        "model": model,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "runs_dir": str(runs_dir),
+        "task_dir": str(src_dir),
+        "files_manifest": files_manifest,
+        "status": "rejected_integrity",
+        "static_issues": [],
+        "lint_errors": [],
+        "solvability_warnings": [],
+        "error_tail": [],
+        "metrics": {},
+        "proof": {"good": None, "nop": None, "weak": None, "passed": False, "errors": []},
+    }
+
+    def _finish() -> dict[str, Any]:
+        (proof_dir / "report.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        return report
+
+    with tempfile.TemporaryDirectory(prefix="cap-prove-uploaded-") as tmp:
+        staged_task = Path(tmp) / task_slug
+        shutil.copytree(src_dir, staged_task, symlinks=False)
+        for rel_sh in ("tests/test.sh", "tests/verify.sh", "solution/solve.sh", "solution/weak.sh"):
+            if (p := staged_task / rel_sh).is_file():
+                os.chmod(p, 0o755)
+
+        if issues := scan_uploaded_task(staged_task, code_dir / "task-template" / "from-session", code_dir=code_dir):
+            report["static_issues"] = issues
+            report["status"] = "rejected_integrity"
+            return _finish()
+
+        parsed_metrics: dict[str, Any] = {}
+        if (metrics_file := staged_task / "tests" / "metrics.json").is_file():
+            exp_tests = json.loads((staged_task / "tests" / "expected_tests.json").read_text(encoding="utf-8"))["tests"]
+            parsed_metrics = benchmark_metrics.validate_metrics_file(metrics_file, exp_tests, required_names=None)
+            report["metrics"] = parsed_metrics
+
+        lint_res = run_cmd([sys.executable, "-c", "from harbor.cli.main import app; app()", "lint", str(staged_task)], code_dir)
+        if lint_res.returncode != 0:
+            report["lint_errors"] = _redact_tail(lint_res.stdout, lint_res.stderr, code_dir, lines=50)
+            report["status"] = "failed_lint"
+            return _finish()
+        report["solvability_warnings"] = solvability.check_task(staged_task)
+
+        has_weak = (staged_task / "solution" / "weak.sh").is_file()
+        cases: list[tuple[str, str, Path]] = [("good", "oracle", staged_task), ("nop", "nop", staged_task)]
+        if has_weak:
+            weak_dir = Path(tmp) / f"weak-{task_slug}"
+            shutil.copytree(staged_task, weak_dir)
+            shutil.copyfile(weak_dir / "solution" / "weak.sh", weak_dir / "solution" / "solve.sh")
+            os.chmod(weak_dir / "solution" / "solve.sh", 0o755)
+            (weak_dir / "solution" / "weak.sh").unlink()
+            cases.append(("weak", "oracle", weak_dir))
+
+        scoped = _assert_uploaded_proof_runs_scoped(runs_dir, volume_root, proof_id)
+        rewards: dict[str, dict[str, Any] | None] = {"good": None, "nop": None, "weak": None}
+        script_errors: dict[str, str] = {}
+        for case, proof_agent, case_task_dir in cases:
+            case_run_id = f"{proof_id}-{case}"
+            cmd = _build_scoped_harbor_cmd(
+                code_dir=code_dir, task_dir=case_task_dir, agent=proof_agent, model=model,
+                scoped_runs_dir=scoped, run_id=case_run_id, trial_secret=trial_secret,
+                trial_client_id=trial_client_id, image_schema=image_schema,
+            )
+            res = run_cmd(cmd, code_dir)
+            case_dir = runs_dir / case_run_id
+            if res.returncode != 0:
+                script_errors[case] = f"harbor {proof_agent} exited {res.returncode}"
+                report["error_tail"] = _redact_tail(res.stdout, res.stderr, code_dir)
+            elif trial_err := _proof_trial_error(case_dir, case):
+                script_errors[case] = trial_err
+            else:
+                rewards[case] = _read_reward(case_dir)
+
+        passed, errors = _evaluate_uploaded_proof(
+            code_dir,
+            task_dir=staged_task,
+            good=rewards["good"],
+            nop=rewards["nop"],
+            weak=rewards["weak"],
+            require_weak=has_weak,
+            script_errors=script_errors,
+            metrics=parsed_metrics or None,
+        )
+        report["proof"] = {**rewards, "passed": passed, "errors": errors}
+        report["status"] = "passed" if passed else "failed_proof"
+    return _finish()
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Generate and 3-point-prove a Harbor benchmark task from example sessions (S5).")
-    for flag in ("--code-dir", "--volume", "--primary-example-id", "--gen-id", "--task-slug",
-                 "--model", "--trial-secret", "--trial-client-id", "--developer-settings"):
+    for flag in ("--code-dir", "--volume", "--task-slug", "--model", "--trial-secret", "--trial-client-id"):
         p.add_argument(flag, required=True)
-    for flag in ("--example-ids", "--agent-version", "--image-schema", "--policy-tier", "--work-type", "--suite-goal",
-                 "--metrics-json"):
+    for flag in ("--primary-example-id", "--gen-id", "--developer-settings",
+                 "--example-ids", "--agent-version", "--image-schema", "--policy-tier", "--work-type", "--suite-goal",
+                 "--metrics-json", "--mode", "--proof-id", "--task-dir"):
         p.add_argument(flag, default="")
     p.add_argument("--policy-tier-kwarg", action="append", default=[])
     return p
 
 
-def main(argv: list[str] | None = None) -> None:
-    a = build_parser().parse_args(argv)
-    extra = [s.strip() for s in a.example_ids.split(",") if s.strip()]
-    report = generate_and_prove(
-        volume_root=Path(a.volume), code_dir=Path(a.code_dir), primary_example_id=a.primary_example_id,
-        example_ids=extra or [a.primary_example_id], gen_id=a.gen_id, task_slug=a.task_slug, model=a.model,
-        trial_secret=a.trial_secret, trial_client_id=a.trial_client_id, developer_settings=a.developer_settings,
-        policy_tier=a.policy_tier or None, policy_tier_kwargs=a.policy_tier_kwarg,
-        agent_version=a.agent_version or None, image_schema=a.image_schema or None,
-        work_type=a.work_type, suite_goal=a.suite_goal, metrics_json=a.metrics_json,
-    )
-    print(f"gen_id={report['gen_id']} task_slug={report['task_slug']} status={report['status']} "
+def _format_failed_proof_reason(report: dict[str, Any], *, id_key: str = "gen_id") -> str:
+    """Single-line failure summary for a failed proof run (never contains newlines or raw secrets)."""
+    proof = report.get("proof") or {}
+    errors = [
+        " ".join(str(err).split())
+        for err in (proof.get("errors") or [])
+        if str(err).strip()
+    ]
+    detail = "; ".join(errors) if errors else "3-point proof did not pass"
+    if len(detail) > 300:
+        detail = detail[:297] + "..."
+    run_ref = report.get(id_key) or report.get("gen_id") or report.get("proof_id") or "<unknown>"
+    return f"proof failed for {report.get('task_slug', '<unknown>')} ({run_ref}): {detail}"
+
+
+def _print_report_summary(report: dict[str, Any], *, id_key: str = "gen_id") -> None:
+    print(f"{id_key}={report[id_key]} task_slug={report['task_slug']} status={report['status']} "
           f"proof_passed={report['proof']['passed']} advisories={len(report['solvability_warnings'])}")
     if report.get("metrics"):
         proof = report.get("proof") or {}
@@ -1126,6 +1395,55 @@ def main(argv: list[str] | None = None) -> None:
             for m_name, m_entry in report["metrics"].items()
         ]
         print("metrics_json=" + json.dumps(summary, separators=(",", ":"), sort_keys=True))
+    sys.stdout.flush()
+
+
+def main(argv: list[str] | None = None) -> None:
+    p = build_parser()
+    a = p.parse_args(argv)
+    mode = (a.mode or "generate").strip()
+    if mode == "prove_uploaded":
+        if not a.proof_id.strip():
+            p.error("--proof-id is required when --mode prove_uploaded")
+        raw_task_dir = a.task_dir.strip()
+        if not raw_task_dir:
+            p.error("--task-dir is required when --mode prove_uploaded")
+        if raw_task_dir.startswith("@kit/"):
+            kit_root = Path(a.code_dir).resolve().parent.parent
+            resolved_task_dir = kit_root / raw_task_dir[len("@kit/"):]
+        else:
+            resolved_task_dir = Path(raw_task_dir)
+        report = prove_uploaded_task(
+            volume_root=Path(a.volume), code_dir=Path(a.code_dir), task_dir=resolved_task_dir,
+            proof_id=a.proof_id.strip(), task_slug=a.task_slug, model=a.model,
+            trial_secret=a.trial_secret, trial_client_id=a.trial_client_id,
+            image_schema=a.image_schema or None,
+        )
+        _print_report_summary(report, id_key="proof_id")
+        if report.get("status") == "failed_proof":
+            raise RuntimeError(_format_failed_proof_reason(report, id_key="proof_id"))
+        return
+    if mode != "generate":
+        p.error(f"invalid --mode {mode!r}: expected 'generate' or 'prove_uploaded'")
+    for req_name, req_val in (
+        ("--primary-example-id", a.primary_example_id),
+        ("--gen-id", a.gen_id),
+        ("--developer-settings", a.developer_settings),
+    ):
+        if not req_val.strip():
+            p.error(f"{req_name} is required when --mode generate")
+    extra = [s.strip() for s in a.example_ids.split(",") if s.strip()]
+    report = generate_and_prove(
+        volume_root=Path(a.volume), code_dir=Path(a.code_dir), primary_example_id=a.primary_example_id,
+        example_ids=extra or [a.primary_example_id], gen_id=a.gen_id, task_slug=a.task_slug, model=a.model,
+        trial_secret=a.trial_secret, trial_client_id=a.trial_client_id, developer_settings=a.developer_settings,
+        policy_tier=a.policy_tier or None, policy_tier_kwargs=a.policy_tier_kwarg,
+        agent_version=a.agent_version or None, image_schema=a.image_schema or None,
+        work_type=a.work_type, suite_goal=a.suite_goal, metrics_json=a.metrics_json,
+    )
+    _print_report_summary(report, id_key="gen_id")
+    if report.get("status") == "failed_proof":
+        raise RuntimeError(_format_failed_proof_reason(report, id_key="gen_id"))
 
 
 if __name__ == "__main__":

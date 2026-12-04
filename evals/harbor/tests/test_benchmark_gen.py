@@ -642,6 +642,7 @@ def test_cap_benchmark_generate_job_contract_and_cli_arg_parity():
     assert job["environments"] == [{"environment_key": "harbor", "spec": reg["environments"][1]["spec"]}]
     assert [p["name"] for p in job["parameters"]] == [
         "primary_example_id", "example_ids", "gen_id", "task_slug", "model", "work_type", "suite_goal", "metrics_json",
+        "mode", "proof_id", "task_dir",
     ]
     [task] = job["tasks"]
     assert task["task_key"] == "generate_and_prove" and task["environment_key"] == "harbor"
@@ -1603,3 +1604,148 @@ def test_e2_missing_detect_secrets_fails_closed_for_generated_and_uploaded_tasks
             (up_dir / rel).unlink()
     up_issues = bg.scan_uploaded_task(up_dir, HARBOR_DIR / "task-template" / "from-session", code_dir=HARBOR_DIR)
     assert "secret scanner unavailable" in up_issues
+
+
+def test_main_raises_on_failed_proof_after_printing_parseable_summary_and_writing_report(tmp_path, monkeypatch, capsys):
+    """Fix 1: a failed 3-point proof must raise RuntimeError in main() (never return normally / SystemExit(0)),
+    while still writing report.json and printing the stdout summary + metrics_json BEFORE raising so
+    Command Center's parseGenerateLogs shows 'Proof did not pass' on FAILED runs."""
+    vol = tmp_path / "benchmark_sessions"
+    vol.mkdir()
+    _make_example(vol, "ex-fp", label="good")
+    sample_task = _build_valid_task_dir(tmp_path / "sample_fp", include_weak=True)
+
+    def weak_passes_runner(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+        if "lint" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        vol_arg = Path(_arg_value(cmd, "--volume"))
+        run_id = _arg_value(cmd, "--run-id")
+        trial_dir = vol_arg / run_id / "ts" / f"t__{run_id}"
+        if _arg_value(cmd, "--agent") == "claude-code":
+            _write_clean_gen_trajectory(trial_dir, hack=False)
+            _pack_task_into_artifacts_tar(sample_task, "slug-fp", trial_dir / "artifacts.tar.gz")
+        else:
+            reward = 0.0 if run_id.endswith("-nop") else 1.0
+            (trial_dir / "verifier").mkdir(parents=True, exist_ok=True)
+            (trial_dir / "verifier" / "reward.json").write_text(
+                json.dumps({"reward": reward, "integrity": 1.0}), encoding="utf-8"
+            )
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(bg, "_default_runner", weak_passes_runner)
+    with pytest.raises(RuntimeError) as exc_info:
+        bg.main([
+            "--code-dir", str(HARBOR_DIR),
+            "--volume", str(vol),
+            "--primary-example-id", "ex-fp",
+            "--gen-id", "gen-fp-01",
+            "--task-slug", "slug-fp",
+            "--model", "anthropic/cat.cap_gateway.coding_default",
+            "--trial-secret", "s",
+            "--trial-client-id", "c",
+            "--developer-settings", "/dev/null",
+        ])
+
+    msg = str(exc_info.value)
+    assert "\n" not in msg
+    assert "proof failed for slug-fp (gen-fp-01)" in msg
+    assert "weak: scored 1" in msg
+
+    out = capsys.readouterr().out
+    assert "gen_id=gen-fp-01 task_slug=slug-fp status=failed_proof proof_passed=False" in out
+
+    report_path = vol / "ex-fp" / "generated" / "gen-fp-01" / "report.json"
+    assert report_path.is_file()
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["status"] == "failed_proof"
+    assert report["proof"]["passed"] is False
+
+
+def test_prove_uploaded_task_reuses_proof_step_and_fails_main_on_failed_proof(tmp_path, monkeypatch, capsys):
+    """Fix 2 proof route: benchmark_gen.prove_uploaded_task / --mode prove_uploaded reuses Harbor oracle+nop(+weak)
+    for standard uploaded tasks (reward.txt) and fails main() on failed_proof."""
+    vol = tmp_path / "benchmark_sessions"
+    vol.mkdir()
+    task_dir = tmp_path / "byob_task"
+    (task_dir / "environment" / "app").mkdir(parents=True)
+    (task_dir / "solution").mkdir()
+    (task_dir / "tests").mkdir()
+    (task_dir / "task.toml").write_text(
+        'schema_version = "1.4"\nartifacts = ["/app"]\n\n[task]\nname = "custom/byob-calc"\n'
+        'version = "1.0.0"\n\n[verifier]\ntimeout_sec = 120.0\nenvironment_mode = "separate"\n'
+        '\n[agent]\ntimeout_sec = 300.0\n\n[environment]\ncpus = 1\nmemory_mb = 2048\nstorage_mb = 10240\n',
+        encoding="utf-8",
+    )
+    (task_dir / "instruction.md").write_text("Fix add(a, b) in /app/calc.py.\n", encoding="utf-8")
+    (task_dir / "environment" / "Dockerfile").write_text("FROM ubuntu:24.04\nWORKDIR /app\nCOPY app/ /app/\n", encoding="utf-8")
+    (task_dir / "environment" / "app" / "calc.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+    (task_dir / "solution" / "solve.sh").write_text("#!/bin/bash\necho fixed\n", encoding="utf-8")
+    (task_dir / "solution" / "weak.sh").write_text("#!/bin/bash\necho weak\n", encoding="utf-8")
+    (task_dir / "tests" / "test.sh").write_text("#!/bin/bash\necho 1 > /logs/verifier/reward.txt\n", encoding="utf-8")
+
+    def make_uploaded_runner(*, weak_reward: float):
+        calls: list[list[str]] = []
+
+        def _runner(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+            calls.append(cmd)
+            if "lint" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
+            vol_arg = Path(_arg_value(cmd, "--volume"))
+            run_id = _arg_value(cmd, "--run-id")
+            trial_dir = vol_arg / run_id / "ts" / f"t__{run_id}"
+            (trial_dir / "verifier").mkdir(parents=True, exist_ok=True)
+            if run_id.endswith("-good"):
+                val = "1"
+            elif run_id.endswith("-nop"):
+                val = "0"
+            else:
+                val = str(weak_reward)
+            (trial_dir / "verifier" / "reward.txt").write_text(val + "\n", encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        return _runner, calls
+
+    # 1. Passing oracle(1) + nop(0) + weak(0) via main(--mode prove_uploaded)
+    pass_runner, pass_calls = make_uploaded_runner(weak_reward=0.0)
+    monkeypatch.setattr(bg, "_default_runner", pass_runner)
+    bg.main([
+        "--mode", "prove_uploaded",
+        "--code-dir", str(HARBOR_DIR),
+        "--volume", str(vol),
+        "--proof-id", "proof-byob-ok",
+        "--task-dir", str(task_dir),
+        "--task-slug", "byob-calc",
+        "--model", "anthropic/cat.cap_gateway.coding_default",
+        "--trial-secret", "s",
+        "--trial-client-id", "c",
+    ])
+    out_ok = capsys.readouterr().out
+    assert "proof_id=proof-byob-ok task_slug=byob-calc status=passed proof_passed=True" in out_ok
+    assert len(pass_calls) == 4  # lint + good + nop + weak
+    # Prove-only mode: zero generation (claude-code) calls and zero --results-table writes.
+    assert not any("--agent" in c and c[c.index("--agent") + 1] == "claude-code" for c in pass_calls)
+    assert all("--results-table" not in c for c in pass_calls)
+    assert all("harbor_runs" not in " ".join(c) for c in pass_calls)
+    rep_ok = json.loads((vol / "_uploaded_proofs" / "proof-byob-ok" / "report.json").read_text(encoding="utf-8"))
+    assert rep_ok["status"] == "passed" and rep_ok["source"] == "uploaded_task"
+    assert "task.toml" in rep_ok["files_manifest"] and "solution/solve.sh" in rep_ok["files_manifest"]
+
+    # 2. Weak fixture passing (reward=1) -> failed_proof raises RuntimeError after printing summary.
+    fail_runner, _ = make_uploaded_runner(weak_reward=1.0)
+    monkeypatch.setattr(bg, "_default_runner", fail_runner)
+    with pytest.raises(RuntimeError, match="proof failed for byob-calc \\(proof-byob-fail\\).*weak: scored 1"):
+        bg.main([
+            "--mode", "prove_uploaded",
+            "--code-dir", str(HARBOR_DIR),
+            "--volume", str(vol),
+            "--proof-id", "proof-byob-fail",
+            "--task-dir", str(task_dir),
+            "--task-slug", "byob-calc",
+            "--model", "anthropic/cat.cap_gateway.coding_default",
+            "--trial-secret", "s",
+            "--trial-client-id", "c",
+        ])
+    out_fail = capsys.readouterr().out
+    assert "proof_id=proof-byob-fail task_slug=byob-calc status=failed_proof proof_passed=False" in out_fail
+
+

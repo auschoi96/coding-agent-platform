@@ -716,6 +716,85 @@ def mark_adopted(row: dict[str, Any], *, now: datetime | None = None, retention_
     return {**row, "adopted_at": ts.isoformat(), "retention_expires_at": (ts + timedelta(days=retention_days)).isoformat()}
 
 
+def mark_examples_adopted_in_table(
+    spark: Any,
+    table: str | None,
+    example_ids: list[str] | tuple[str, ...],
+    *,
+    volume_root: Path | None = None,
+    now: datetime | None = None,
+    retention_days: int = RETENTION_DAYS,
+) -> list[str]:
+    """Start the 30-day post-adoption retention clock (`adopted_at`, `retention_expires_at`) on each active example.
+
+    - Calls `mark_adopted()` to compute canonical timestamps (never extends an already-set `retention_expires_at`).
+    - When `table` and `spark` are provided and the table exists, updates `<catalog>.cap_evals.benchmark_examples`
+      via parameterized SQL (`WHERE example_id = :example_id AND active = true AND retention_expires_at IS NULL`).
+    - When `volume_root` is provided, also updates `<volume_root>/<example_id>/metadata.json` if present and active
+      with `retention_expires_at` unset. Never touches any suite task files.
+    """
+    if table is not None and (not isinstance(table, str) or not TABLE_NAME_RE.fullmatch(table)):
+        raise ValueError(f"table must be a plain three-part identifier (<catalog>.<schema>.<table>), got {table!r}")
+    unique_ids: list[str] = []
+    seen: set[str] = set()
+    for raw_id in example_ids:
+        if not raw_id:
+            continue
+        eid = validate_example_id(str(raw_id))
+        if eid not in seen:
+            seen.add(eid)
+            unique_ids.append(eid)
+    if not unique_ids:
+        return []
+
+    ts = _utc_now(now)
+    marked: set[str] = set()
+
+    if table is not None and spark is not None and spark.catalog.tableExists(table):
+        for eid in unique_ids:
+            rows = spark.sql(
+                f"SELECT example_id, active, adopted_at, retention_expires_at FROM {table} "
+                "WHERE example_id = :example_id AND active = true",
+                args={"example_id": eid},
+            ).collect()
+            for r in rows:
+                rd = _row_dict(r)
+                if rd.get("active") is not True or rd.get("retention_expires_at") is not None:
+                    continue
+                updated = mark_adopted(rd, now=ts, retention_days=retention_days)
+                spark.sql(
+                    f"UPDATE {table} "
+                    "SET adopted_at = CAST(:adopted_at AS TIMESTAMP), "
+                    "retention_expires_at = CAST(:retention_expires_at AS TIMESTAMP) "
+                    "WHERE example_id = :example_id AND active = true AND retention_expires_at IS NULL",
+                    args={
+                        "adopted_at": updated["adopted_at"],
+                        "retention_expires_at": updated["retention_expires_at"],
+                        "example_id": eid,
+                    },
+                ).collect()
+                marked.add(eid)
+
+    if volume_root is not None:
+        vroot = Path(volume_root)
+        if not vroot.is_symlink() and vroot.is_dir():
+            for eid in unique_ids:
+                ex_dir = example_dir(vroot, eid)
+                meta_path = ex_dir / "metadata.json"
+                if meta_path.is_symlink() or not meta_path.is_file():
+                    continue
+                try:
+                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if isinstance(meta, dict) and meta.get("active") is True and meta.get("retention_expires_at") is None:
+                    updated_meta = mark_adopted(meta, now=ts, retention_days=retention_days)
+                    meta_path.write_text(json.dumps(updated_meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                    marked.add(eid)
+
+    return sorted(marked)
+
+
 def delete_example(
     volume_root: Path,
     row: dict[str, Any],

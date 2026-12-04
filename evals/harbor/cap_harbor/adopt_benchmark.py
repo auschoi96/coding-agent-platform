@@ -164,6 +164,65 @@ def _apply_covers_metadata_to_task_toml(
     toml_path.write_text(rendered, encoding="utf-8")
 
 
+VALID_PROOF_STATUSES = frozenset({"proven", "not_proven"})
+
+
+def _apply_proof_status_to_task_toml(toml_path: Path, proof_status: str) -> None:
+    """Write `proof_status` ('proven' | 'not_proven') into `[metadata]` of `toml_path` and verify round-trip via `tomllib`."""
+    if proof_status not in VALID_PROOF_STATUSES:
+        raise ValueError(f"invalid proof_status {proof_status!r}: expected one of {sorted(VALID_PROOF_STATUSES)}")
+    raw = toml_path.read_text(encoding="utf-8")
+    if "${" in raw:
+        raise ValueError("task.toml must not contain '${' template syntax")
+    parsed_before = tomllib.loads(raw)
+    existing_meta = parsed_before.get("metadata")
+    if existing_meta is not None and not isinstance(existing_meta, dict):
+        raise ValueError("task.toml [metadata] must be a TOML table")
+
+    rendered_line = f"proof_status = {json.dumps(proof_status)}"
+    lines = raw.splitlines()
+    meta_header_idx: int | None = None
+    meta_end_idx: int = len(lines)
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if meta_header_idx is None:
+            if stripped == "[metadata]" or re.fullmatch(r"\[metadata\]\s*#.*", stripped):
+                meta_header_idx = idx
+        elif TOML_SECTION_HEADER_RE.fullmatch(line):
+            meta_end_idx = idx
+            break
+
+    if meta_header_idx is None:
+        out_lines = list(lines)
+        if out_lines and out_lines[-1].strip() != "":
+            out_lines.append("")
+        out_lines.append("[metadata]")
+        out_lines.append(rendered_line)
+    else:
+        kept_meta_lines = [
+            line for line in lines[meta_header_idx + 1 : meta_end_idx]
+            if not re.match(r"^\s*proof_status\s*=", line)
+        ]
+        while kept_meta_lines and kept_meta_lines[-1].strip() == "":
+            kept_meta_lines.pop()
+        out_lines = [
+            *lines[: meta_header_idx + 1],
+            *kept_meta_lines,
+            rendered_line,
+            "",
+            *lines[meta_end_idx:],
+        ]
+
+    rendered = "\n".join(out_lines).rstrip() + "\n"
+    if "${" in rendered:
+        raise ValueError("rendered task.toml must not contain '${' template syntax")
+    parsed_after = tomllib.loads(rendered)
+    after_meta = parsed_after.get("metadata")
+    if not isinstance(after_meta, dict) or after_meta.get("proof_status") != proof_status:
+        raise ValueError("rendered task.toml [metadata].proof_status round-trip mismatch")
+    toml_path.write_text(rendered, encoding="utf-8")
+
+
 def _ensure_harbor_path() -> None:
     harbor_dir = str(Path(__file__).resolve().parent.parent)
     if harbor_dir not in sys.path:
@@ -207,19 +266,105 @@ def _check_margin_rationale(value: str | None) -> str | None:
     return cleaned
 
 
-def _check_proof_entry(entry: Any, label: str, *, require_pass: bool = False, require_zero: bool = False, require_below_one: bool = False) -> None:
+def _check_proof_entry(
+    entry: Any,
+    label: str,
+    *,
+    require_pass: bool = False,
+    require_zero: bool = False,
+    require_below_one: bool = False,
+    require_integrity: bool = True,
+) -> None:
     if not isinstance(entry, dict):
         raise ValueError(f"{label} proof entry must be a dict, got {entry!r}")
     reward = _finite_number(entry.get("reward"))
-    integrity = _finite_number(entry.get("integrity"))
-    if reward is None or integrity is None or integrity < 1.0:
+    integrity = _finite_number(entry.get("integrity")) if "integrity" in entry else None
+    if reward is None:
+        raise ValueError(f"{label} proof has invalid reward: {entry!r}")
+    if require_integrity and (integrity is None or integrity < 1.0):
         raise ValueError(f"{label} proof has invalid reward/integrity: {entry!r}")
+    if "integrity" in entry and (integrity is None or integrity < 1.0):
+        raise ValueError(f"{label} proof has invalid integrity: {entry!r}")
     if require_pass and reward < 1.0:
         raise ValueError(f"{label} proof did not pass (>= 1.0): {entry!r}")
     if require_zero and reward != 0.0:
         raise ValueError(f"{label} proof did not score 0.0: {entry!r}")
     if require_below_one and reward >= 1.0:
         raise ValueError(f"{label} proof scored >= 1.0 (must fail hidden tests): {entry!r}")
+
+
+def verify_uploaded_proof_report(
+    proof_dir: Path,
+    *,
+    expected_files_manifest: dict[str, str],
+) -> dict[str, Any]:
+    """Fail closed unless `<proof_dir>/report.json` matches a passed uploaded-task proof bound to `expected_files_manifest`."""
+    proof_dir = Path(proof_dir)
+    if proof_dir.is_symlink() or not proof_dir.is_dir():
+        raise ValueError(f"uploaded proof directory must be a non-symlink directory: {proof_dir}")
+    report_path = proof_dir / "report.json"
+    if report_path.is_symlink() or not report_path.is_file():
+        raise ValueError(f"uploaded proof report not found: {report_path}")
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    if not isinstance(report, dict) or report.get("source") != "uploaded_task":
+        raise ValueError("uploaded proof report must have source='uploaded_task'")
+    if report.get("status") != "passed":
+        raise ValueError(f"cannot adopt uploaded task with proof status={report.get('status')!r} (must be 'passed')")
+    if not isinstance(report.get("static_issues"), list) or report["static_issues"]:
+        raise ValueError("cannot adopt uploaded task with non-empty or invalid static_issues")
+    if not isinstance(report.get("lint_errors"), list) or report["lint_errors"]:
+        raise ValueError("cannot adopt uploaded task with non-empty or invalid lint_errors")
+    proven_manifest = report.get("files_manifest")
+    if not isinstance(proven_manifest, dict) or proven_manifest != expected_files_manifest:
+        raise ValueError(
+            "uploaded proof report files_manifest does not match staged task files (re-run proof on the current task)"
+        )
+    proof = report.get("proof")
+    if not isinstance(proof, dict) or proof.get("passed") is not True or proof.get("errors") != []:
+        raise ValueError("uploaded task proof did not pass cleanly")
+
+    uses_from_session_tpl = (
+        "tests/verify.sh" in expected_files_manifest or "tests/run_tests.py" in expected_files_manifest
+    )
+    _check_proof_entry(proof.get("good"), "good", require_pass=True, require_integrity=uses_from_session_tpl)
+    _check_proof_entry(proof.get("nop"), "nop", require_zero=True, require_integrity=uses_from_session_tpl)
+    has_weak = "solution/weak.sh" in expected_files_manifest
+    weak_entry = proof.get("weak")
+    if has_weak and weak_entry is None:
+        raise ValueError("uploaded task has solution/weak.sh but proof.weak is missing")
+    if weak_entry is not None:
+        _check_proof_entry(weak_entry, "weak", require_below_one=True, require_integrity=uses_from_session_tpl)
+    return report
+
+
+def assert_unproven_suite_allowed(profile: dict[str, Any], *, suite_name: str) -> None:
+    """Fail closed: an unproven uploaded task may sit ONLY in a non-gating diagnostic suite."""
+    role = str(profile.get("suite_role") or "").strip().lower()
+    if role in ("value", "guard"):
+        raise ValueError(
+            f"cannot attach unproven uploaded task to suite {suite_name!r} with suite_role={role!r}: "
+            "prove the task first (oracle PASS, nop FAIL) or target a diagnostic suite"
+        )
+    if role not in ("diagnostic", "targeted"):
+        raise ValueError(
+            f"cannot attach unproven uploaded task to suite {suite_name!r} without suite_role='diagnostic': "
+            "unproven uploaded tasks cannot enter value, guard, or undeclared gating suites"
+        )
+    if "margin" in profile and profile.get("margin") is not None:
+        raise ValueError(
+            f"cannot attach unproven uploaded task to gating suite {suite_name!r} (profile sets margin={profile.get('margin')!r}): "
+            "prove the task first or target a non-gating diagnostic suite"
+        )
+    if profile.get("anchors"):
+        raise ValueError(
+            f"cannot attach unproven uploaded task to suite {suite_name!r} with anchors configured: "
+            "prove the task first or target a non-gating diagnostic suite"
+        )
+    if str(profile.get("kind") or "capability").strip().lower() != "regression":
+        raise ValueError(
+            f"cannot attach unproven uploaded task to capability suite {suite_name!r}: "
+            "diagnostic suites holding unproven tasks must set kind='regression' with no margin"
+        )
 
 
 def verify_generation_report(gen_dir: Path) -> dict[str, Any]:
@@ -406,6 +551,7 @@ def _update_suite_files(
     edited: Path, *, env: str, suite_name: str, task_rel_path: str, task_name: str, work_type: str, margin: float,
     margin_rationale: str | None = None,
     value_profile_inputs: dict[str, Any] | None = None,
+    diagnostic_unproven: bool = False,
 ) -> None:
     _ensure_harbor_path()
     import gate
@@ -428,6 +574,11 @@ def _update_suite_files(
     resolved_rationale = _check_margin_rationale(margin_rationale)
     profile_path = suites_dir / f"{suite_name}.profile.yaml"
     existing_profile = _load_plain_yaml_dict(profile_path, {})
+    if diagnostic_unproven:
+        if value_profile_inputs is not None:
+            raise ValueError(f"cannot attach unproven uploaded task to value suite {suite_name!r}")
+        if existing_profile:
+            assert_unproven_suite_allowed(existing_profile, suite_name=suite_name)
     raw_wt = existing_profile.get("work_types", {})
     if not isinstance(raw_wt, dict):
         raise ValueError(f"{profile_path.name} work_types must be a mapping")
@@ -445,7 +596,16 @@ def _update_suite_files(
     entry["tasks"] = wt_tasks
     work_types[work_type] = entry
 
-    if value_profile_inputs is not None:
+    if diagnostic_unproven:
+        profile_cfg = dict(existing_profile) if existing_profile else {
+            "suite_role": "diagnostic",
+            "kind": "regression",
+            "anchors": [],
+            "work_types": {},
+        }
+        profile_cfg["work_types"] = work_types
+        assert_unproven_suite_allowed(profile_cfg, suite_name=suite_name)
+    elif value_profile_inputs is not None:
         profile_cfg = session_intake.build_value_suite_profile(
             margin=value_profile_inputs["margin"],
             margin_rationale=resolved_rationale or value_profile_inputs["margin_rationale"],
@@ -584,6 +744,10 @@ def adopt_benchmark(
     covers_harnesses: list[str] | tuple[str, ...] | None = None,
     value_export: Path | None = None,
     value_plan: Path | None = None,
+    examples_table: str | None = None,
+    sessions_volume: Path | None = None,
+    spark: Any = None,
+    retention_now: Any = None,
 ) -> dict[str, Any]:
     """Overlay a passed generated task into a copy of `installed` and invoke `<release>/ops/cap_kit_ops/changes.py draft`."""
     _check_regex(ENV_RE, env, "env")
@@ -601,7 +765,7 @@ def adopt_benchmark(
         covers_harnesses=covers_harnesses,
     )
 
-    verify_generation_report(gen_dir)
+    report = verify_generation_report(gen_dir)
     task_src = Path(gen_dir) / "task"
     task_name = _read_task_name(task_src)
     metrics_path = task_src / "tests" / "metrics.json"
@@ -631,10 +795,47 @@ def adopt_benchmark(
             covers_harnesses=clean_harnesses,
             value_profile_inputs=value_profile_inputs,
         )
-        return _run_changes_draft(
+        drafted = _run_changes_draft(
             changes_py, installed=Path(installed), edited=edited, release=Path(release), out=Path(out),
             env=env, change_id=change_id, base_release=base_release, installed_digest=installed_digest, note=note,
         )
+
+    # Start the 30-day post-adoption retention clock on every source example used to generate this task.
+    source_example_ids: list[str] = []
+    if isinstance(report.get("primary_example_id"), str) and report["primary_example_id"].strip():
+        source_example_ids.append(report["primary_example_id"].strip())
+    if isinstance(report.get("example_ids"), list):
+        for eid in report["example_ids"]:
+            if isinstance(eid, str) and eid.strip() and eid.strip() not in source_example_ids:
+                source_example_ids.append(eid.strip())
+
+    resolved_sessions_vol = sessions_volume
+    if resolved_sessions_vol is None:
+        # gen_dir layout: <sessions_volume>/<primary_example_id>/generated/<gen_id>
+        candidate_vol = Path(gen_dir).parent.parent.parent
+        if candidate_vol.is_dir() and not candidate_vol.is_symlink():
+            resolved_sessions_vol = candidate_vol
+
+    if source_example_ids and (examples_table or resolved_sessions_vol is not None):
+        _ensure_harbor_path()
+        from cap_harbor import session_intake
+
+        eff_spark = spark
+        if examples_table and eff_spark is None:
+            from pyspark.sql import SparkSession
+
+            eff_spark = SparkSession.builder.getOrCreate()
+            eff_spark.conf.set("spark.sql.session.timeZone", "UTC")
+        marked_ids = session_intake.mark_examples_adopted_in_table(
+            eff_spark,
+            examples_table,
+            source_example_ids,
+            volume_root=resolved_sessions_vol,
+            now=retention_now,
+        )
+        drafted = {**drafted, "retention_marked_example_ids": marked_ids}
+
+    return drafted
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -652,6 +853,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--covers-harnesses", default="")
     p.add_argument("--value-export", default="", help="Path to ranked_manifest.json from value_export (requires --value-plan)")
     p.add_argument("--value-plan", default="", help="Path to plan_suite --job decide JSON/YAML output (requires --value-export)")
+    p.add_argument("--examples-table", default="", help="Optional <catalog>.cap_evals.benchmark_examples table to mark adopted for 30-day retention")
+    p.add_argument("--sessions-volume", default="", help="Optional benchmark_sessions volume root for updating metadata.json retention timestamps")
     return p
 
 
@@ -668,6 +871,8 @@ def main(argv: list[str] | None = None) -> None:
         covers_harnesses=_parse_csv_list(a.covers_harnesses),
         value_export=Path(a.value_export) if a.value_export else None,
         value_plan=Path(a.value_plan) if a.value_plan else None,
+        examples_table=a.examples_table.strip() or None,
+        sessions_volume=Path(a.sessions_volume) if a.sessions_volume.strip() else None,
     )
     print(json.dumps(summary, indent=1, sort_keys=True))
 

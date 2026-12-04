@@ -602,6 +602,7 @@ def test_jobs_yml_cap_draft_change_zero_secrets_contract() -> None:
         "--integrity-table=${var.catalog}.cap_evals.harbor_integrity",
         "--gate-results-table=${var.catalog}.cap_evals.harbor_gate_results",
         "--review-dataset=${var.catalog}.cap_evals.integrity_review",
+        "--examples-table=${var.catalog}.cap_evals.benchmark_examples",
         "--code-dir=@kit/evals/harbor",
     ):
         assert required_static in wheel_args, f"missing {required_static} in python_wheel_task.parameters"
@@ -7605,3 +7606,90 @@ def test_draft_skill_version_set_enabled_skills_accepts_installed_model_services
     )
     assert res["ok"] is True
     assert res["files"] == ["modify config/prod/coding-agent-config.json"]
+
+
+def test_draft_change_adopt_wires_mark_adopted_retention_clock_on_source_examples(tmp_path: Path) -> None:
+    """Fix 3 end-to-end: `draft_change(action='adopt')` marks all source examples from `report.json` adopted
+    via `session_intake.mark_adopted` (both Delta table + local metadata.json), starting the 30-day retention clock."""
+    env_dirs = _setup_env(tmp_path)
+    sessions_vol = env_dirs["sessions_volume"]
+    # Add a secondary example alongside primary ex-1 and list both in report.json.
+    ex1_meta = sessions_vol / "ex-1" / "metadata.json"
+    ex1_meta.write_text(
+        json.dumps({
+            "example_id": "ex-1",
+            "active": True,
+            "adopted_at": None,
+            "retention_expires_at": None,
+        }),
+        encoding="utf-8",
+    )
+    ex2_dir = sessions_vol / "ex-2"
+    ex2_dir.mkdir(parents=True, exist_ok=True)
+    (ex2_dir / "metadata.json").write_text(
+        json.dumps({
+            "example_id": "ex-2",
+            "active": True,
+            "adopted_at": None,
+            "retention_expires_at": None,
+        }),
+        encoding="utf-8",
+    )
+    rep_path = sessions_vol / "ex-1" / "generated" / "gen-1" / "report.json"
+    rep = json.loads(rep_path.read_text(encoding="utf-8"))
+    rep["primary_example_id"] = "ex-1"
+    rep["example_ids"] = ["ex-1", "ex-2"]
+    rep_path.write_text(json.dumps(rep), encoding="utf-8")
+
+    table = "cat.cap_evals.benchmark_examples"
+
+    class _FakeSpark:
+        def __init__(self) -> None:
+            self.rows = {
+                "ex-1": {"example_id": "ex-1", "active": True, "adopted_at": None, "retention_expires_at": None},
+                "ex-2": {"example_id": "ex-2", "active": True, "adopted_at": None, "retention_expires_at": None},
+            }
+            self.catalog = type("Cat", (), {"tableExists": lambda _s, name: name == table})()
+
+        def sql(self, query: str, args: dict[str, Any] | None = None):
+            a = args or {}
+            if query.startswith("SELECT"):
+                row = self.rows.get(a["example_id"])
+                return type("DF", (), {"collect": lambda _s: [row] if row and row["active"] else []})()
+            if query.startswith("UPDATE"):
+                row = self.rows.get(a["example_id"])
+                if row and row["active"] and row["retention_expires_at"] is None:
+                    row["adopted_at"] = a["adopted_at"]
+                    row["retention_expires_at"] = a["retention_expires_at"]
+                return type("DF", (), {"collect": lambda _s: []})()
+            raise AssertionError(f"unexpected SQL: {query}")
+
+    spark = _FakeSpark()
+    res = draft_change.draft_change(
+        action="adopt",
+        env=ENV,
+        change_id="adopt-retention-test",
+        base_release=env_dirs["base_release"],
+        installed_digest=env_dirs["installed_digest"],
+        note="Adopt with retention",
+        releases_volume=env_dirs["releases_volume"],
+        inputs_volume=env_dirs["inputs_volume"],
+        changes_volume=env_dirs["changes_volume"],
+        sessions_volume=sessions_vol,
+        primary_example_id="ex-1",
+        gen_id="gen-1",
+        task_repo="custom",
+        task_slug="fix-parser",
+        suite_name="own-work",
+        work_type="debugging",
+        examples_table=table,
+        retention_spark=spark,
+    )
+    assert res["ok"] is True
+    assert res["retention_marked_example_ids"] == ["ex-1", "ex-2"]
+    for eid in ("ex-1", "ex-2"):
+        assert spark.rows[eid]["adopted_at"] is not None
+        assert spark.rows[eid]["retention_expires_at"] is not None
+        meta = json.loads((sessions_vol / eid / "metadata.json").read_text(encoding="utf-8"))
+        assert meta["adopted_at"] is not None
+        assert meta["retention_expires_at"] is not None

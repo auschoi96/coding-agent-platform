@@ -1430,3 +1430,106 @@ def test_w7_sweep_keeps_folder_when_one_file_lstat_raises(tmp_path, monkeypatch)
     removed = si.sweep_stale_staging(vol, max_age_hours=24, now=now)
     assert removed == []
     assert stale_dir.exists() and old_file.exists() and bad_file.exists()
+
+
+def test_mark_examples_adopted_in_table_sets_30d_clock_once_and_retention_purges_without_touching_suite_tasks(tmp_path: Path) -> None:
+    """Fix 3: wiring mark_adopted into adoption starts the 30-day retention clock on active rows (idempotent on
+    re-adoption), causes purge_table_expired to delete the example's volume folder and clear notes/source_session_id
+    while keeping suite_goal/created_by, and NEVER touches adopted suite task files."""
+    vol = tmp_path / "benchmark_sessions"
+    vol.mkdir()
+    suite_task_file = tmp_path / "inputs" / "evals" / "harbor" / "tasks" / "custom" / "kept-task" / "task.toml"
+    suite_task_file.parent.mkdir(parents=True)
+    suite_task_file.write_text('schema_version = "1.4"\n', encoding="utf-8")
+
+    t0 = datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
+    traj_base = {
+        "schema_version": "ATIF-v1.7",
+        "session_id": "s-1",
+        "agent": {"name": "claude-code", "version": "1.0.0"},
+        "steps": [{"step_id": 1, "source": "user", "message": "fix the bug"}],
+    }
+    ex1 = si.save_example(
+        vol, "ex-ret-1", traj_base,
+        source_kind="claude_code", label="good", source_session_id="sess-secret-1",
+        suite_goal="keep this goal", notes="clear this note", created_by="admin@example.invalid", now=t0,
+    )
+    ex2 = si.save_example(
+        vol, "ex-ret-2", {**traj_base, "session_id": "s-2"},
+        source_kind="claude_code", label="bad", source_session_id="sess-secret-2",
+        suite_goal="keep goal 2", notes="clear note 2", created_by="admin@example.invalid", now=t0,
+    )
+    table = "cat.cap_evals.benchmark_examples"
+
+    class _AdoptRetentionSpark:
+        def __init__(self, rows: list[dict]):
+            self.rows = {r["example_id"]: dict(r) for r in rows}
+            self.catalog = type("Cat", (), {"tableExists": lambda _s, name: name == table})()
+            self.queries: list[str] = []
+
+        def sql(self, query: str, args: dict | None = None):
+            self.queries.append(query)
+            a = args or {}
+            if query.startswith("SELECT example_id, active, adopted_at, retention_expires_at"):
+                row = self.rows.get(a["example_id"])
+                out = [row] if (row and row.get("active") is True) else []
+                return type("DF", (), {"collect": lambda _s: out})()
+            if query.startswith("UPDATE") and "SET adopted_at" in query:
+                row = self.rows.get(a["example_id"])
+                if row and row.get("active") is True and row.get("retention_expires_at") is None:
+                    row["adopted_at"] = a["adopted_at"]
+                    row["retention_expires_at"] = a["retention_expires_at"]
+                return type("DF", (), {"collect": lambda _s: []})()
+            if query.startswith("SELECT example_id, active, retention_expires_at"):
+                cutoff = si._parse_dt(a["cutoff"])
+                out = [
+                    r for r in self.rows.values()
+                    if r.get("active") is True
+                    and (exp := si._parse_dt(r.get("retention_expires_at"))) is not None
+                    and cutoff is not None
+                    and exp <= cutoff
+                ]
+                return type("DF", (), {"collect": lambda _s: out})()
+            if query.startswith("UPDATE") and "SET active = false" in query:
+                row = self.rows.get(a["example_id"])
+                if row and row.get("active") is True:
+                    row["active"] = False
+                    row["notes"] = None
+                    row["source_session_id"] = None
+                    row["deleted_at"] = a["deleted_at"]
+                    row["deleted_by"] = a["deleted_by"]
+                return type("DF", (), {"collect": lambda _s: []})()
+            raise AssertionError(f"unexpected SQL: {query}")
+
+    spark = _AdoptRetentionSpark([ex1, ex2])
+    t_adopt = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
+    marked = si.mark_examples_adopted_in_table(spark, table, ["ex-ret-1", "ex-ret-2"], volume_root=vol, now=t_adopt)
+    assert marked == ["ex-ret-1", "ex-ret-2"]
+    expected_exp = (t_adopt + timedelta(days=si.RETENTION_DAYS)).isoformat()
+    for eid in ("ex-ret-1", "ex-ret-2"):
+        assert spark.rows[eid]["adopted_at"] == t_adopt.isoformat()
+        assert spark.rows[eid]["retention_expires_at"] == expected_exp
+        meta = json.loads((vol / eid / "metadata.json").read_text(encoding="utf-8"))
+        assert meta["adopted_at"] == t_adopt.isoformat()
+        assert meta["retention_expires_at"] == expected_exp
+
+    # Re-adopting later must NOT extend/overwrite the original 30-day retention clock.
+    t_later = t_adopt + timedelta(days=10)
+    marked_again = si.mark_examples_adopted_in_table(spark, table, ["ex-ret-1"], volume_root=vol, now=t_later)
+    assert marked_again == []
+    assert spark.rows["ex-ret-1"]["retention_expires_at"] == expected_exp
+
+    # Before 30 days -> nothing purged; at 30 days -> both purged, fields cleared/kept accurately, suite task untouched.
+    assert si.purge_table_expired(spark, vol, table, now=t_adopt + timedelta(days=29)) == []
+    purged = si.purge_table_expired(spark, vol, table, now=t_adopt + timedelta(days=30))
+    assert purged == ["ex-ret-1", "ex-ret-2"]
+    for eid in ("ex-ret-1", "ex-ret-2"):
+        assert not (vol / eid).exists()
+        row = spark.rows[eid]
+        assert row["active"] is False
+        assert row["notes"] is None
+        assert row["source_session_id"] is None
+        assert row["deleted_by"] == "retention"
+        assert row["suite_goal"] != ""
+        assert row["created_by"] == "admin@example.invalid"
+    assert suite_task_file.is_file()
