@@ -56,8 +56,8 @@ vi.mock('next-themes', () => ({
 
 import { KpiCard, Panel } from './ui';
 
-describe('F1: Panel & KpiCard Card keeps overflow-hidden and portals source via AppKit Popover', () => {
-  it('keeps overflow-hidden on Panel and KpiCard Card and renders Popover with aria-label="Show data source" and Source text', () => {
+describe('F1 & Kit Step 3: Panel keeps overflow-hidden, KpiCard uses left-rule <dl> (no tile), and both portal source via AppKit Popover', () => {
+  it('keeps overflow-hidden on Panel Card, renders KpiCard as a left-rule <dl> stat, and portals Popover with aria-label="Show data source"', () => {
     capturedCardClasses.length = 0;
 
     const panelHtml = renderToStaticMarkup(
@@ -67,11 +67,14 @@ describe('F1: Panel & KpiCard Card keeps overflow-hidden and portals source via 
     );
     const kpiHtml = renderToStaticMarkup(<KpiCard label="Active devs" value="12" source="cap_obs.agent_sessions" />);
 
-    expect(capturedCardClasses).toHaveLength(2);
-    for (const cls of capturedCardClasses) {
-      expect(cls).toContain('overflow-hidden');
-      expect(cls).not.toContain('overflow-visible');
-    }
+    expect(capturedCardClasses).toHaveLength(1);
+    expect(capturedCardClasses[0]).toContain('overflow-hidden');
+    expect(capturedCardClasses[0]).not.toContain('overflow-visible');
+
+    // Kit §6 Stat: KpiCard renders a <dl> with left rule, not a bordered Card tile
+    expect(kpiHtml).toContain('<dl');
+    expect(kpiHtml).toContain('border-l border-border');
+    expect(kpiHtml).not.toContain('data-mock-slot="card"');
 
     // Both render portal-backed Popover with keyboard-accessible native button trigger and exact Source text
     for (const [html, src] of [

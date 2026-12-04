@@ -104,18 +104,29 @@ describe('Command Center theme & shell contracts (Release T Step 2)', () => {
     expect(violations).toEqual([]);
   });
 
-  it('enforces minimum 12px text (no sub-12px text classes) across all shell files', () => {
-    const shellFiles = [
+  it('enforces minimum 12px text (no sub-12px text classes) across all shell and kit Step 3 files, and no all-caps banner titles', () => {
+    const guardedFiles = [
       'App.tsx',
       'components/AccountMenu.tsx',
       'components/CommandPalette.tsx',
       'components/HubTabs.tsx',
+      'components/kit/AttentionList.tsx',
+      'components/kit/EvidenceChip.tsx',
+      'components/kit/KitBanner.tsx',
+      'components/kit/KitStat.tsx',
+      'components/kit/SidePanel.tsx',
+      'components/kit/TableConventions.tsx',
     ];
     const sub12Re = /\btext-\[(?:[0-9]|10|11)(?:\.\d+)?px\]/;
-    for (const rel of shellFiles) {
+    for (const rel of guardedFiles) {
       const src = fs.readFileSync(path.join(CLIENT_SRC, rel), 'utf8');
       expect(sub12Re.exec(src), `${rel} contains sub-12px text class`).toBeNull();
     }
+    // Step 3: no all-caps banner titles in KitBanner or ChangeSet plan banners
+    const bannerSrc = fs.readFileSync(path.join(CLIENT_SRC, 'components/kit/KitBanner.tsx'), 'utf8');
+    expect(bannerSrc).not.toContain('uppercase');
+    const changeSetSrc = fs.readFileSync(path.join(CLIENT_SRC, 'pages/ChangeSet.tsx'), 'utf8');
+    expect(changeSetSrc).not.toMatch(/plan-banner-[^>]*uppercase/);
   });
 
   it('T3 & Nit 3: good StatusBadge uses Navy text on success-subtle with bg-success dot, and --chart-seq-1..8 ramps are monotonic', () => {

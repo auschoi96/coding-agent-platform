@@ -19,6 +19,9 @@ import {
 } from '@databricks/appkit-ui/react';
 import { AlertTriangle, ChevronDown, GitCommitHorizontal, Info, Layers, Target, TrendingUp } from 'lucide-react';
 import { CompactEmptySection, DataState, KpiCard, PageHeader, Panel, StatusBadge } from '@/components/ui';
+import { AttentionList } from '@/components/kit/AttentionList';
+import { EvidenceChip } from '@/components/kit/EvidenceChip';
+import type { AttentionItemData } from '@/components/kit/helpers';
 import { ValueHeadlineCard } from '@/components/ValueHeadlineCard';
 import { useCatalogAndEnvParams, useCatalogParams } from '@/lib/kit';
 import { useSwrAnalyticsQuery } from '@/lib/swr-query';
@@ -709,6 +712,7 @@ export function ValuePage() {
       ) : (
         <Panel
           title="Adoption & spend"
+          evidenceChip={<EvidenceChip level="Observed" />}
           description="Active human developers, 7-day sessions, observed gateway list cost per active developer-day, model mix, and 30-day skill & MCP use."
           source="cap_obs.gateway_daily, cap_obs.gateway_cost_daily, cap_obs.gateway_requests, cap_obs.agent_sessions"
           icon={<TrendingUp />}
@@ -781,14 +785,19 @@ export function ValuePage() {
                 </div>
 
                 {adoptionStats.silentHarnesses.length > 0 && (
-                  <div className="space-y-1">
-                    {adoptionStats.silentHarnesses.map((h) => (
-                      <p key={h.harness} className="text-xs text-muted-foreground">
-                        Sessions not reported by {escapeInvisibleChars(h.harness)} ({count(h.requests)} requests carry
-                        no session id). Requests and active developers still count.
-                      </p>
-                    ))}
-                  </div>
+                  <AttentionList
+                    title="Needs attention"
+                    items={adoptionStats.silentHarnesses.map(
+                      (h, idx): AttentionItemData => ({
+                        id: `silent-harness-${h.harness}`,
+                        severity: 'caution',
+                        rank: idx,
+                        sentence: `Sessions not reported by ${escapeInvisibleChars(h.harness)} (${count(h.requests)} requests carry no session id). Requests and active developers still count.`,
+                        linkLabel: 'See fleet sessions',
+                        to: '/usage?view=fleet',
+                      })
+                    )}
+                  />
                 )}
 
                 <div className="grid gap-4 md:grid-cols-2">

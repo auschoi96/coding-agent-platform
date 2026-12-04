@@ -350,7 +350,7 @@ export function DraftProposalCard({
       {gateWeakeningWarnings.length > 0 && (
         <Alert variant="destructive" className="border-destructive/50 bg-destructive/10 py-2 text-destructive">
           <ShieldAlert className="size-3.5 text-destructive" />
-          <AlertTitle className="text-xs font-semibold uppercase tracking-wide text-destructive">
+          <AlertTitle className="text-xs font-semibold text-destructive">
             Weakens eval quality gate ({gateWeakeningWarnings.length})
           </AlertTitle>
           <AlertDescription className="text-[11px]">

@@ -593,7 +593,7 @@ export function QuickEditDraftDialog({
             {proposal.gateWeakeningWarnings && proposal.gateWeakeningWarnings.length > 0 && (
               <Alert variant="destructive" className="border-destructive/50 bg-destructive/10 py-2 text-destructive">
                 <ShieldAlert className="size-4 text-destructive" />
-                <AlertTitle className="text-xs font-semibold uppercase tracking-wide text-destructive">
+                <AlertTitle className="text-xs font-semibold text-destructive">
                   Weakens eval quality gate ({proposal.gateWeakeningWarnings.length})
                 </AlertTitle>
                 <AlertDescription className="text-[11px]">
@@ -962,8 +962,8 @@ export function QuickEditDraftDialog({
                     <AlertDescription className="text-xs">
                       Stores prompts, tool I/O, and replies in the workspace trace table: Claude Code via{' '}
                       <code>ug claude</code> (not bare <code>claude</code>), every Codex session (<code>ug codex</code>,
-                      bare <code>codex</code>, and the Codex app); Copilot CLI isn&apos;t traced on <code>ug</code>{' '}
-                      v0.2.1. {HARNESS_TRACING_METASTORE_WARNING}
+                      bare <code>codex</code>, and the Codex app); Copilot CLI isn&apos;t traced on this kit&apos;s{' '}
+                      <code>ug</code> release. {HARNESS_TRACING_METASTORE_WARNING}
                     </AlertDescription>
                   </Alert>
                 ) : (

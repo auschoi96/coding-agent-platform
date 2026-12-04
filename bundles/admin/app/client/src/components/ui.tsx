@@ -19,30 +19,32 @@ import {
   PopoverTrigger,
   Skeleton,
 } from '@databricks/appkit-ui/react';
-import { AlertCircle, Check, Info, Loader2, Moon, RefreshCw, Sun } from 'lucide-react';
+import { AlertCircle, AlertTriangle, Check, Info, Loader2, Moon, RefreshCw, Sun } from 'lucide-react';
 import { useTheme } from 'next-themes';
 import { cn } from '@/lib/utils';
 import type { Tone } from '@/lib/format';
 
-const toneClass: Record<Tone, string> = {
+const toneClass: Record<Tone | 'info', string> = {
   good: 'bg-success-subtle text-foreground border-success-line',
   bad: 'bg-destructive/12 text-destructive border-destructive/30 hover:bg-destructive/15',
   warn: 'bg-warning/15 text-warning-foreground border-warning/35 hover:bg-warning/20',
+  info: 'bg-info-subtle text-link border-info-line',
   neutral: 'bg-secondary text-secondary-foreground border-border',
 };
 
-const toneDotClass: Record<Exclude<Tone, 'neutral'>, string> = {
+const toneDotClass: Record<Exclude<Tone | 'info', 'neutral'>, string> = {
   good: 'bg-success',
   bad: 'bg-current',
   warn: 'bg-current',
+  info: 'bg-link',
 };
 
-export function StatusBadge({ tone, children }: { tone: Tone; children: ReactNode }) {
+export function StatusBadge({ tone, children }: { tone: Tone | 'info'; children: ReactNode }) {
   return (
     <Badge
       variant="outline"
       className={cn(
-        'inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 font-medium whitespace-nowrap',
+        'inline-flex h-6 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium whitespace-nowrap',
         toneClass[tone]
       )}
     >
@@ -162,6 +164,7 @@ export function CompactEmptySection({
 export function Panel({
   title,
   description,
+  evidenceChip,
   source,
   icon,
   iconTone = 'neutral',
@@ -174,6 +177,7 @@ export function Panel({
 }: {
   title: string;
   description?: ReactNode;
+  evidenceChip?: ReactNode;
   source: ReactNode;
   icon?: ReactNode;
   iconTone?: Tone | 'primary';
@@ -188,12 +192,16 @@ export function Panel({
     <Card className={cn('flex flex-col min-w-0 gap-0 py-0 overflow-hidden shadow-xs', className)}>
       <CardHeader className="flex flex-row items-start justify-between gap-3 border-b border-border/60 px-4 py-3">
         <div className="min-w-0 space-y-0.5">
-          <CardTitle className="text-sm font-semibold tracking-tight">{title}</CardTitle>
+          <div className="flex flex-wrap items-center gap-2">
+            <CardTitle className="text-[15px] font-semibold tracking-tight">{title}</CardTitle>
+            {evidenceChip}
+            {evidenceChip && <SourceInfoPopover source={source} compact />}
+          </div>
           {description && <CardDescription className="text-xs leading-relaxed">{description}</CardDescription>}
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
           <SwrBadge asOf={asOf} refreshing={refreshing} />
-          <SourceInfoPopover source={source} />
+          {!evidenceChip && <SourceInfoPopover source={source} />}
           {action}
           {icon && (
             <span
@@ -213,13 +221,24 @@ export function Panel({
   );
 }
 
+/**
+ * Kit §6 Stat (swapped into existing KpiCard callers): `<dl>` with left rule,
+ * no tile card. Caveat wins over comparison/sub. Loading and unknown never render 0.
+ */
 export function KpiCard({
   label,
   value,
+  unit,
   badge,
   sub,
-  icon,
-  iconTone = 'neutral',
+  caveat,
+  comparison,
+  partial = false,
+  loading = false,
+  unknown = false,
+  unknownReason,
+  icon: _icon,
+  iconTone: _iconTone = 'neutral',
   source,
   asOf,
   refreshing = false,
@@ -227,8 +246,15 @@ export function KpiCard({
 }: {
   label: string;
   value: ReactNode;
+  unit?: string;
   badge?: ReactNode;
   sub?: ReactNode;
+  caveat?: ReactNode;
+  comparison?: ReactNode;
+  partial?: boolean;
+  loading?: boolean;
+  unknown?: boolean;
+  unknownReason?: ReactNode;
   icon?: ReactNode;
   iconTone?: Tone | 'primary';
   source: ReactNode;
@@ -236,34 +262,46 @@ export function KpiCard({
   refreshing?: boolean;
   className?: string;
 }) {
+  void _icon;
+  void _iconTone;
+  const isUnknown = !loading && (unknown || value === null || value === undefined);
+  const line = isUnknown ? (unknownReason ?? caveat ?? sub ?? comparison) : (caveat ?? sub ?? comparison);
   return (
-    <Card className={cn('flex flex-col min-w-0 gap-0 py-0 overflow-hidden shadow-xs', className)}>
-      <CardContent className="flex-1 px-4 pt-3.5 pb-3">
-        <div className="flex items-center justify-between gap-2 mb-2">
-          <span className="text-xs font-medium text-muted-foreground">{label}</span>
-          <div className="flex shrink-0 items-center gap-1">
-            <SwrBadge asOf={asOf} refreshing={refreshing} />
-            <SourceInfoPopover source={source} compact />
-            {icon && (
-              <span
-                className={cn(
-                  'inline-flex size-7 shrink-0 items-center justify-center rounded-md [&_svg]:size-4',
-                  iconToneClass[iconTone]
-                )}
-                aria-hidden="true"
-              >
-                {icon}
-              </span>
-            )}
-          </div>
-        </div>
-        <div className="flex flex-wrap items-baseline gap-2 mb-1">
-          <span className="text-2xl font-semibold tracking-tight tabular-nums text-foreground">{value}</span>
-          {badge}
-        </div>
-        {sub && <div className="text-xs text-muted-foreground truncate">{sub}</div>}
-      </CardContent>
-    </Card>
+    <dl
+      data-stat-state={loading ? 'loading' : isUnknown ? 'unknown' : 'ready'}
+      className={cn('min-w-0 border-l border-border pl-4 py-1 space-y-1', className)}
+    >
+      <dt className="flex items-center justify-between gap-2 text-[13px] font-normal text-muted-foreground">
+        <span className="min-w-0 leading-snug">{label}</span>
+        <span className="flex shrink-0 items-center gap-1">
+          <SwrBadge asOf={asOf} refreshing={refreshing} />
+          <SourceInfoPopover source={source} compact />
+        </span>
+      </dt>
+      <dd className="flex flex-wrap items-baseline gap-2 m-0">
+        {loading ? (
+          <Skeleton className="h-7 w-20" aria-label={`Loading ${label}`} />
+        ) : isUnknown ? (
+          <span className="text-2xl font-semibold tracking-tight text-muted-foreground">Unknown</span>
+        ) : (
+          <span className="text-2xl font-semibold tracking-tight tabular-nums text-foreground">
+            {value}
+            {unit ? ` ${unit}` : null}
+          </span>
+        )}
+        {!loading && !isUnknown && badge}
+      </dd>
+      {loading ? (
+        <dd className="m-0 pt-0.5">
+          <Skeleton className="h-3.5 w-28" />
+        </dd>
+      ) : line ? (
+        <dd className="m-0 flex items-start gap-1.5 text-xs leading-snug text-muted-foreground break-words">
+          {partial && <span className="mt-1 size-2 shrink-0 rounded-full bg-warning" aria-hidden="true" />}
+          <span>{line}</span>
+        </dd>
+      ) : null}
+    </dl>
   );
 }
 
@@ -274,6 +312,10 @@ export interface StepperStep {
   state: 'done' | 'active' | 'pending' | 'warn' | 'error';
 }
 
+/**
+ * Kit §6 Stepper: Done = navy disc with check, Current = Lava ring,
+ * Later = Gray Lines ring. One horizontal line directly on page background (no card).
+ */
 export function Stepper({
   steps,
   onStepClick,
@@ -284,79 +326,80 @@ export function Stepper({
   className?: string;
 }) {
   return (
-    <Card className={cn('py-0 shadow-xs overflow-x-auto', className)}>
-      <CardContent className="px-4 py-3">
-        <ol className="flex flex-wrap items-center gap-y-2 gap-x-1.5">
-          {steps.map((step, idx) => {
-            const isLast = idx === steps.length - 1;
-            const lineDone = step.state === 'done';
-            const inner = (
-              <>
-                <span
+    <nav aria-label="Progress" className={cn('overflow-x-auto py-1', className)} data-testid="kit-stepper">
+      <ol className="flex flex-wrap items-center gap-y-2 gap-x-2">
+        {steps.map((step, idx) => {
+          const isLast = idx === steps.length - 1;
+          const lineDone = step.state === 'done';
+          const inner = (
+            <>
+              <span
+                data-step-state={step.state}
+                className={cn(
+                  'inline-flex size-6 shrink-0 items-center justify-center rounded-full border-2 text-xs font-semibold',
+                  step.state === 'done' && 'border-primary bg-primary text-primary-foreground',
+                  step.state === 'active' && 'border-brand bg-card text-brand',
+                  step.state === 'warn' && 'border-warning bg-warning-subtle text-warning-foreground',
+                  step.state === 'error' && 'border-destructive bg-destructive-subtle text-destructive',
+                  step.state === 'pending' && 'border-border bg-transparent text-muted-foreground'
+                )}
+              >
+                {step.state === 'done' ? (
+                  <Check className="size-3.5" strokeWidth={2.5} aria-hidden="true" />
+                ) : step.state === 'error' ? (
+                  <AlertCircle className="size-3.5" aria-hidden="true" />
+                ) : step.state === 'warn' ? (
+                  <AlertTriangle className="size-3.5" aria-hidden="true" />
+                ) : (
+                  idx + 1
+                )}
+              </span>
+              <div className="leading-tight">
+                <div
                   className={cn(
-                    'inline-flex size-6 shrink-0 items-center justify-center rounded-full border-2 text-[11px] font-semibold',
-                    step.state === 'done' && 'border-success bg-success text-success-foreground',
-                    step.state === 'active' &&
-                      'border-primary bg-primary text-primary-foreground ring-4 ring-primary/15',
-                    step.state === 'warn' &&
-                      'border-warning bg-warning/15 text-warning-foreground ring-4 ring-warning/15',
-                    step.state === 'error' &&
-                      'border-destructive bg-destructive text-destructive-foreground ring-4 ring-destructive/15',
-                    step.state === 'pending' && 'border-border bg-card text-muted-foreground'
+                    'text-xs whitespace-nowrap',
+                    step.state === 'active' && 'font-semibold text-foreground',
+                    step.state === 'error' && 'font-semibold text-destructive',
+                    step.state === 'warn' && 'font-semibold text-foreground',
+                    step.state === 'done' && 'font-medium text-foreground',
+                    step.state === 'pending' && 'font-normal text-muted-foreground'
                   )}
                 >
-                  {step.state === 'done' ? (
-                    <Check className="size-3.5" strokeWidth={2.5} />
-                  ) : step.state === 'error' ? (
-                    <AlertCircle className="size-3.5" />
-                  ) : (
-                    idx + 1
-                  )}
-                </span>
-                <div className="leading-tight">
-                  <div
-                    className={cn(
-                      'text-xs font-semibold whitespace-nowrap',
-                      step.state === 'active' && 'text-primary',
-                      step.state === 'error' && 'text-destructive',
-                      step.state === 'warn' && 'text-warning-foreground',
-                      (step.state === 'done' || step.state === 'pending') && 'text-foreground'
-                    )}
-                  >
-                    {idx + 1}. {step.label}
-                  </div>
-                  {step.sub && <div className="text-[11px] text-muted-foreground mt-0.5">{step.sub}</div>}
+                  {step.label}
                 </div>
-              </>
-            );
-            return (
-              <Fragment key={step.id}>
-                <li className="flex items-center shrink-0">
-                  {onStepClick ? (
-                    <button
-                      type="button"
-                      onClick={() => onStepClick(step.id)}
-                      aria-current={step.state === 'active' ? 'step' : undefined}
-                      className="flex items-center gap-2 text-left rounded-md px-1.5 py-1 -mx-1.5 -my-1 hover:bg-muted/60 focus-visible:outline-2 focus-visible:outline-ring transition-colors cursor-pointer"
-                    >
-                      {inner}
-                    </button>
-                  ) : (
-                    <div className="flex items-center gap-2">{inner}</div>
-                  )}
-                </li>
-                {!isLast && (
-                  <li
-                    aria-hidden="true"
-                    className={cn('mx-2 h-0.5 min-w-4 flex-1 rounded-full', lineDone ? 'bg-success' : 'bg-border')}
-                  />
+                {step.sub && <div className="text-xs text-muted-foreground mt-0.5">{step.sub}</div>}
+              </div>
+            </>
+          );
+          return (
+            <Fragment key={step.id}>
+              <li className="flex items-center shrink-0">
+                {onStepClick ? (
+                  <button
+                    type="button"
+                    onClick={() => onStepClick(step.id)}
+                    aria-current={step.state === 'active' ? 'step' : undefined}
+                    className="flex items-center gap-2 text-left rounded-md px-1.5 py-1 -mx-1.5 -my-1 hover:bg-muted/60 focus-visible:outline-2 focus-visible:outline-ring transition-colors cursor-pointer"
+                  >
+                    {inner}
+                  </button>
+                ) : (
+                  <div className="flex items-center gap-2" aria-current={step.state === 'active' ? 'step' : undefined}>
+                    {inner}
+                  </div>
                 )}
-              </Fragment>
-            );
-          })}
-        </ol>
-      </CardContent>
-    </Card>
+              </li>
+              {!isLast && (
+                <li
+                  aria-hidden="true"
+                  className={cn('mx-1 h-px min-w-6 flex-1', lineDone ? 'bg-primary/35' : 'bg-border')}
+                />
+              )}
+            </Fragment>
+          );
+        })}
+      </ol>
+    </nav>
   );
 }
 
@@ -464,15 +507,63 @@ export function DataState<T>({
   return <>{children(data)}</>;
 }
 
-export function Stat({ label, value, sub, tone }: { label: string; value: ReactNode; sub?: ReactNode; tone?: Tone }) {
+export function Stat({
+  label,
+  value,
+  unit,
+  sub,
+  caveat,
+  comparison,
+  partial = false,
+  loading = false,
+  unknown = false,
+  unknownReason,
+  tone,
+}: {
+  label: string;
+  value?: ReactNode;
+  unit?: string;
+  sub?: ReactNode;
+  caveat?: ReactNode;
+  comparison?: ReactNode;
+  partial?: boolean;
+  loading?: boolean;
+  unknown?: boolean;
+  unknownReason?: ReactNode;
+  tone?: Tone | 'info';
+}) {
+  const isUnknown = !loading && (unknown || value === null || value === undefined);
+  const line = isUnknown ? (unknownReason ?? caveat ?? sub ?? comparison) : (caveat ?? sub ?? comparison);
   return (
-    <div className="rounded-lg border border-border/60 bg-muted/35 px-3 py-2.5 space-y-1">
-      <div className="text-[11px] font-medium text-muted-foreground">{label}</div>
-      <div className="text-xl font-semibold tracking-tight tabular-nums">
-        {tone ? <StatusBadge tone={tone}>{value}</StatusBadge> : value}
-      </div>
-      {sub && <div className="text-[11px] text-muted-foreground break-words">{sub}</div>}
-    </div>
+    <dl
+      data-stat-state={loading ? 'loading' : isUnknown ? 'unknown' : 'ready'}
+      className="min-w-0 border-l border-border pl-3.5 py-0.5 space-y-1"
+    >
+      <dt className="text-xs font-normal text-muted-foreground">{label}</dt>
+      <dd className="m-0 text-xl font-semibold tracking-tight tabular-nums text-foreground">
+        {loading ? (
+          <Skeleton className="h-6 w-16" aria-label={`Loading ${label}`} />
+        ) : isUnknown ? (
+          <span className="text-muted-foreground">Unknown</span>
+        ) : tone ? (
+          <StatusBadge tone={tone}>
+            {value}
+            {unit ? ` ${unit}` : null}
+          </StatusBadge>
+        ) : (
+          <>
+            {value}
+            {unit ? ` ${unit}` : null}
+          </>
+        )}
+      </dd>
+      {line && (
+        <dd className="m-0 flex items-start gap-1.5 text-xs text-muted-foreground break-words">
+          {partial && <span className="mt-1 size-2 shrink-0 rounded-full bg-warning" aria-hidden="true" />}
+          <span>{line}</span>
+        </dd>
+      )}
+    </dl>
   );
 }
 

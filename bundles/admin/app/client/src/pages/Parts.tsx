@@ -42,6 +42,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import { AddModelServiceForm } from '@/components/AddModelServiceForm';
+import { KitBanner } from '@/components/kit/KitBanner';
 import { EvalLaunchOffPointer } from '@/components/EvalLaunchOffPointer';
 import { MeasureCandidateModal, type MeasureCandidateTarget } from '@/components/MeasureCandidateModal';
 import { resolveInstalledHarnessDefaultModel, type InstalledHarnessDefaults } from '@/lib/measure-candidate';
@@ -1478,17 +1479,13 @@ export function PartsPage() {
                 {publishedAgents.some((a) => a.agent === 'CODING_AGENT_CLAUDE_CODE' && a.tracingEnabled === true) &&
                   (parts?.harnesses.tracing.mlflowPluginTierEnabled ||
                     (parts?.harnesses.tracing.traceWritersCount ?? 0) > 0) && (
-                    <div
-                      className="flex items-start gap-2 rounded-md border border-warning/40 bg-warning/10 px-2.5 py-1.5 text-xs text-foreground"
-                      role="alert"
-                      data-testid="tracing-double-storage-warning"
+                    <KitBanner
+                      variant="caution"
+                      testId="tracing-double-storage-warning"
+                      title="Unity Gateway tracing and the MLflow plugin tier are both on — Claude Code sessions are stored twice."
                     >
-                      <AlertTriangle className="size-4 shrink-0 text-warning-foreground mt-0.5" aria-hidden="true" />
-                      <span>
-                        Unity Gateway tracing and the MLflow plugin tier are both on — Claude Code sessions are stored
-                        twice. Turn off the MLflow plugin tier unless traces need a separate table.
-                      </span>
-                    </div>
+                      Turn off the MLflow plugin tier unless traces need a separate table.
+                    </KitBanner>
                   )}
                 <div>
                   <span className="text-muted-foreground">Evaluation suite:</span>{' '}
