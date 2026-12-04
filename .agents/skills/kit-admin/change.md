@@ -327,8 +327,23 @@ re-granted (playbook section 3, step 2). No Done when: it's the admin's, and the
 ### Per-harness settings
 In that agent's `config`: `http_headers` (a map sent with every request), `smart_routing` (`{"enabled": true}`), `tracing`
 (`{"enabled": true}`: the gateway's own trace export, which the kit has never turned on in its tests and which needs the workspace's
-tracing configuration, a metastore admin's), and `agent_native_settings`. Say the kit hasn't tested any of these before adding one. Ship
-Terraform, then run the config check.
+tracing configuration, a metastore admin's), and `agent_native_config`:
+- Claude Code (`CODING_AGENT_CLAUDE_CODE`): `{"claude_code": {"managed_settings": {...}}}` (rendered by Terraform into
+  `52-cap-agent-native.json` on the clients volume and copied into Claude Code eval trials).
+- Codex (`CODING_AGENT_CODEX`): `{"codex": {"config": {...}, "requirements": {...}}}` (`config` rendered into
+  `policies/codex/<env>/config.toml` → `/etc/codex/config.toml`; `requirements` merged into
+  `policies/codex/<env>/requirements.toml` → `/etc/codex/requirements.toml`; both carried into Codex eval trials).
+Nothing new to turn on: the **Unity Gateway Managed Configuration** preview is already a kit prerequisite (`docs/prerequisites.md`).
+The legacy flat `agent_native_settings` key is refused with a migration message. Unity Gateway reserved keys, active
+conditionally reserved keys, kit-owned policy scalars/tables, expanding Claude arrays (`permissions.allow`,
+`allowedMcpServers`, `strictKnownMarketplaces`, etc.), Codex numbers with `|v| >= 2^63`, Codex tables deeper than 3 levels,
+Codex arrays of tables (such as `remote_sandbox_config` and `network_proxy.header_injections`), Codex requirements legacy
+aliases (`feature_requirements`, `experimental_network`), and unknown or mistyped Codex requirements keys (checked against
+the pinned Codex 0.166.0 schema at every nesting level) are refused at validation time so admin settings cannot loosen the
+kit's policy tiers or break Codex startup. On developer machines, `clients/install.sh` also pre-checks staged `config.toml`
+with the pinned Codex binary before writing any Codex policy file and keeps previous settings untouched on failure. Deny
+lists (`permissions.deny`, etc.) are append-only and allowed. Say the kit hasn't tested `http_headers`, `smart_routing`, or
+`tracing` before adding one. Ship Terraform (or a governed change set), then run the config check.
 
 ## MCP servers
 
