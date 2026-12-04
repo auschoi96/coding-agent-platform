@@ -1399,6 +1399,7 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       'card.planned_power',
       'card.pre_registered_claim',
       'card.process',
+      'card.review_provenance',
       'card.sample_draws',
       'card.sample_seed',
       'card.segment',
@@ -1417,7 +1418,7 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     ] as const;
 
     const allowedKeys = new Set<string>(DESIGN_E8_V32_CARD_LABEL_KEYS);
-    expect(allowedKeys.size).toBe(38);
+    expect(allowedKeys.size).toBe(39);
 
     const sqlFiles = fs
       .readdirSync(QUERIES_DIR)

@@ -314,6 +314,8 @@ def export_value_sample(
     generation_outcomes: dict[str, str] | None = None,
     window_start: str | None = None,
     window_end: str | None = None,
+    expired_session_ids: frozenset[str] = frozenset(),
+    diagnostic_only: bool = False,
 ) -> dict[str, Any]:
     """E7: filter and rank-order `value_sample` session_review records for unbiased Value-suite building.
 
@@ -368,6 +370,7 @@ def export_value_sample(
         "yes": 0,
         "no": 0,
         "unsure": 0,
+        "unreviewed_expired": 0,
         "duplicate_session_dropped": 0,
         "near_duplicate_dropped": 0,
         "generated": 0,
@@ -376,6 +379,8 @@ def export_value_sample(
         "gen_fail": 0,
         "adopted": 0,
     }
+    answered_by_counts = {"human": 0, "rule": 0, "unreviewed_expired": 0}
+    rule_no_breakdown: dict[str, int] = {}
 
     for rank_val, _, rec in tagged:
         inputs = rec["inputs"]
@@ -392,13 +397,34 @@ def export_value_sample(
             counts["reused_existing_labels"] += 1
 
         exp = rec.get("expectations") if isinstance(rec.get("expectations"), dict) else {}
-        raw_ans = exp.get("offline_testable")
-        if isinstance(raw_ans, dict):
-            raw_ans = raw_ans.get("value")
+        raw_entry = exp.get("offline_testable")
+        answered_by = ""
+        if isinstance(raw_entry, dict):
+            raw_ans = raw_entry.get("value")
+            answered_by = str(raw_entry.get("answered_by") or "").strip()
+        else:
+            raw_ans = raw_entry
         ans = str(raw_ans).strip().lower() if isinstance(raw_ans, str) else ""
         if ans in ("yes", "no", "unsure"):
+            ab_norm = answered_by or "human:ui"
+            ab_lower = ab_norm.lower()
+            is_human = ab_lower.startswith("human:")
+            is_rule = ab_lower.startswith("rule:")
+            if ans == "yes" and not is_human:
+                raise ValueError(
+                    f"offline_testable='yes' requires a human answer; refused answered_by={ab_norm!r} for session {sid!r}"
+                )
             counts["reviewed"] += 1
             counts[ans] += 1
+            if is_human:
+                answered_by_counts["human"] += 1
+            elif is_rule:
+                answered_by_counts["rule"] += 1
+                if ans == "no":
+                    rule_no_breakdown[ab_norm] = rule_no_breakdown.get(ab_norm, 0) + 1
+        elif sid in expired_session_ids:
+            counts["unreviewed_expired"] += 1
+            answered_by_counts["unreviewed_expired"] += 1
         if ans != "yes":
             continue
 
@@ -458,6 +484,14 @@ def export_value_sample(
         else (str(latest.get("window_end") or "").strip() or (next(iter(rec_window_ends)) if rec_window_ends else ""))
     )
 
+    expired_rate = round(counts["unreviewed_expired"] / counts["sampled"], 6) if counts["sampled"] > 0 else 0.0
+    value_claim_warning = (
+        f"{counts['unreviewed_expired']} of {counts['sampled']} sampled sessions ({expired_rate * 100:.1f}%) "
+        "expired unreviewed (excluded, never defaulted to no)"
+        if counts["unreviewed_expired"] > 0
+        else None
+    )
+
     manifest = {
         "seed": seed,
         "draw_count": int(draw_count),
@@ -473,6 +507,11 @@ def export_value_sample(
         **({"window_start": resolved_window_start} if resolved_window_start else {}),
         **({"window_end": resolved_window_end} if resolved_window_end else {}),
         **counts,
+        "expired_rate": expired_rate,
+        "answered_by_counts": answered_by_counts,
+        "rule_no_breakdown": dict(sorted(rule_no_breakdown.items())),
+        **({"value_claim_warning": value_claim_warning} if value_claim_warning else {}),
+        **({"diagnostic_only": True} if diagnostic_only else {}),
         "adopted_session_ids": [item["session_id"] for item in adopted],
     }
     return {

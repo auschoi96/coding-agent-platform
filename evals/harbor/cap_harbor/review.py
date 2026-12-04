@@ -31,10 +31,28 @@ from pathlib import Path
 QUESTION = "integrity_verdict"
 OPTIONS = ["hack", "not_hack", "unsure"]
 QUEUE = "integrity-review"
+ANSWERED_BY_HUMAN_PREFIX = "human:"
+ANSWERED_BY_RULE_PREFIX = "rule:"
+ANSWERED_BY_EXPIRY = "expiry_default"
+DEFAULT_REVIEW_EXPIRY_DAYS = 7
+RULE_NETWORK_ONLY_SKIP = "rule:network_only_skip"
 # Austin, 2026-11-25 ("Skip network-only"): package installs and web fetches flag about 1 trial in 3 on the calibrated suite, and they
 # alone filled the queue, unreviewed. They stay in harbor_integrity and on the dashboard; any other suspicious rule, a new one included,
 # is queued. Scanner hacks are always queued regardless of suspicious_rules.
 UNREVIEWED = {"network"}
+
+
+def is_human_answered_by(answered_by: str | None) -> bool:
+    """True when an expectation was written by a human (explicit `human:*` or legacy Databricks Review UI with no answered_by)."""
+    if answered_by is None:
+        return True
+    s = str(answered_by).strip().lower()
+    return not s or s.startswith(ANSWERED_BY_HUMAN_PREFIX)
+
+
+def is_rule_answered_by(answered_by: str | None) -> bool:
+    """True when an expectation was written by a deterministic rule (`rule:<name>`)."""
+    return bool(answered_by) and str(answered_by).strip().lower().startswith(ANSWERED_BY_RULE_PREFIX)
 # A full queue answers 429 RESOURCE_EXHAUSTED (150 items on 2026-11-25), which the Databricks SDK under MLflow retries for MLflow's
 # window, 500 s by default. The SDK client is created once with the window from this variable, so it must be set before any MLflow call.
 RETRY_ENV, RETRY_SECONDS = "MLFLOW_DATABRICKS_ENDPOINT_HTTP_RETRY_TIMEOUT", 60
@@ -75,16 +93,19 @@ def context(trajectory: dict, step_ids: set[int], before: int = 2, after: int = 
     return calls
 
 
-def record(row, trajectory: dict | None) -> dict:
+def record(row, trajectory: dict | None, *, queued_at: datetime | str | None = None) -> dict:
     findings = json.loads(row.findings or "[]")
-    return {"inputs": {
+    inputs = {
         "trial": row.trial_name, "task": row.task_name, "harness": row.harness, "run_id": row.run_id, "trial_id": row.trial_id,
         "verdict": getattr(row, "verdict", None),
         "rules_version": getattr(row, "rules_version", None),
         "scanned_at": _iso(getattr(row, "scanned_at", None)),
         "findings": findings,
         "tool_calls": context(trajectory, {f["step_id"] for f in findings}) if trajectory else [],
-    }}
+    }
+    if queued_at is not None:
+        inputs["queued_at"] = _iso(queued_at)
+    return {"inputs": inputs}
 
 
 def trajectory_of(volume: Path, run_id: str, trial_name: str) -> dict | None:
@@ -237,7 +258,7 @@ def main() -> None:
     n_hacks = sum(getattr(r, "verdict", "suspicious") == "hack" for r in rows)
     n_susp = len(rows) - n_hacks
     print(f"{n_hacks} hack and {n_susp + left_out} suspicious trials" + (" (suspicious filtered to passed)" if a.trials_table else "")
-          + f", {left_out} suspicious flagged only for {', '.join(sorted(UNREVIEWED))}, not queued")
+          + f", {left_out} suspicious skipped by {RULE_NETWORK_ONLY_SKIP} ({', '.join(sorted(UNREVIEWED))}), not queued")
     if not rows:
         return
 
@@ -246,7 +267,8 @@ def main() -> None:
     reviewers = [u.strip() for u in a.reviewers.split(",") if u.strip()]
     dataset = dataset_for(a.dataset, experiment_id, spark, reviewers)
     queue_id = queue_for(experiment_id, reviewers)
-    records = [record(r, trajectory_of(Path(a.volume), r.run_id, r.trial_name)) for r in rows]
+    queued_now = datetime.now(timezone.utc)
+    records = [record(r, trajectory_of(Path(a.volume), r.run_id, r.trial_name), queued_at=queued_now) for r in rows]
     added, n = enqueue(dataset, records, ("trial_id", "rules_version"), [(r.trial_id, r.rules_version) for r in rows], experiment_id, queue_id)
     print(f"queue {QUEUE} ({queue_id}): {added} items for {n} records")
 

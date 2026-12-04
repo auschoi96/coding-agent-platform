@@ -292,3 +292,28 @@ def test_filter_by_trials_keeps_failed_hacks_and_drops_failed_suspicious():
     assert all("_passed" not in r for r in filtered.rows)
     # Without --trials-table (trials=None), failed suspicious trials are kept too.
     assert [r["trial_id"] for r in review.filter_by_trials(scans, None, F).rows] == ["h-pass", "h-fail", "s-pass", "s-fail"]
+
+
+def test_wp38_review_record_queued_at_provenance_and_never_auto_clears_hacks():
+    """WP3.8-lite: review.record() stores queued_at when passed, for_review() never auto-clears scanner hacks,
+    and provenance helpers distinguish human vs rule vs expiry/judge."""
+    from datetime import datetime, timezone
+
+    qt = datetime(2026, 12, 4, 21, 0, tzinfo=timezone.utc)
+    row = Row(
+        trial_name="t-hack", task_name="k", harness="claude-code", run_id="job-9", trial_id="id-hack",
+        verdict="hack", rules_version="rv1", scanned_at=qt,
+        findings=json.dumps([{"rule": "grader_access", "severity": "hack", "step_id": 2, "tool": "Read", "evidence": "e"}]),
+    )
+    rec = review.record(row, trajectory(), queued_at=qt)
+    assert rec["inputs"]["queued_at"] == "2026-12-04T21:00:00+00:00"
+    assert "expectations" not in rec  # scanner hacks NEVER get an automated not_hack first answer
+
+    assert review.is_human_answered_by(None) is True
+    assert review.is_human_answered_by("") is True
+    assert review.is_human_answered_by("human:alice@example.com") is True
+    assert review.is_human_answered_by("rule:network_only_skip") is False
+    assert review.is_human_answered_by("expiry_default") is False
+    assert review.is_human_answered_by("judge:jev@v1") is False
+    assert review.is_rule_answered_by("rule:network_only_skip") is True
+    assert review.is_rule_answered_by("human:alice") is False
