@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { pct, pctInt } from './format';
 import { ON_CHANGE_CROSS_TIME_CAVEAT } from '../../../shared/measurement-group';
 import {
   buildValueHeadlineModel,
@@ -862,5 +863,14 @@ describe('E10 value-suites-only filtering, sample size (n), cost, and on_change 
 
     expect(checkedRatePairSentences).toBeGreaterThan(1000);
     expect(checkedFallbackSentences).toBeGreaterThan(0);
+
+    // pct(x) and pctInt(x) share one single implementation in format.ts and agree on every rate in the grid.
+    for (const rate of grid) {
+      const intVal = pctInt(rate);
+      expect(intVal).not.toBeNull();
+      expect(pct(rate)).toBe(`${intVal}%`);
+    }
+    expect(pctInt(null)).toBeNull();
+    expect(pctInt(Number.NaN)).toBeNull();
   });
 });

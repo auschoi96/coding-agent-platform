@@ -13,9 +13,18 @@ export function count(v: unknown): string {
   return x === null ? '—' : x.toLocaleString('en-US');
 }
 
+export function pctInt(v: unknown): number | null {
+  const x = n(v);
+  if (x === null) return null;
+  const rounded = Number((x * 100).toFixed(0));
+  return Object.is(rounded, -0) ? 0 : rounded;
+}
+
 export function pct(v: unknown, digits = 0): string {
   const x = n(v);
-  return x === null ? '—' : `${(x * 100).toFixed(digits)}%`;
+  if (x === null) return '—';
+  if (digits === 0) return `${pctInt(x)}%`;
+  return `${(x * 100).toFixed(digits)}%`;
 }
 
 export function ratio(part: unknown, whole: unknown, digits = 1): string {

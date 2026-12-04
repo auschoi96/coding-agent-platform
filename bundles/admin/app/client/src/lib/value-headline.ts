@@ -1,4 +1,14 @@
-import { ago, costPerPass, count, durationSec, escapeInvisibleChars, gateVerdict, money, pct } from '@/lib/format';
+import {
+  ago,
+  costPerPass,
+  count,
+  durationSec,
+  escapeInvisibleChars,
+  gateVerdict,
+  money,
+  pct,
+  pctInt,
+} from '@/lib/format';
 import { ON_CHANGE_CROSS_TIME_CAVEAT, rowHasCrossTimeCaveat } from '../../../shared/measurement-group';
 
 /**
@@ -199,10 +209,6 @@ export const MAX_HEADLINE_ROWS = 3;
  */
 export const HEADLINE_BASIS_TOLERANCE = 0.005;
 
-function printedPctInt(rate: number): number {
-  return Number((rate * 100).toFixed(0));
-}
-
 export function headlineBasesAgree(passAt1: number, baselinePassAt1: number, delta: number): boolean {
   if (!Number.isFinite(passAt1) || !Number.isFinite(baselinePassAt1) || !Number.isFinite(delta)) {
     return false;
@@ -212,10 +218,13 @@ export function headlineBasesAgree(passAt1: number, baselinePassAt1: number, del
   }
   // Guard against printed-digit contradictions at the rounding boundary (e.g. "71% against 71% before (+1 pts)"
   // or printed rates moving opposite to the printed delta).
-  const printedGap = printedPctInt(passAt1) - printedPctInt(baselinePassAt1);
-  const printedDelta = Number((delta * 100).toFixed(0));
-  if (printedGap === 0 && printedDelta !== 0) return false;
-  if (printedGap !== 0 && printedDelta !== 0 && Math.sign(printedGap) !== Math.sign(printedDelta)) return false;
+  const passInt = pctInt(passAt1);
+  const baseInt = pctInt(baselinePassAt1);
+  const deltaInt = pctInt(delta);
+  if (passInt === null || baseInt === null || deltaInt === null) return false;
+  const printedGap = passInt - baseInt;
+  if (printedGap === 0 && deltaInt !== 0) return false;
+  if (printedGap !== 0 && deltaInt !== 0 && Math.sign(printedGap) !== Math.sign(deltaInt)) return false;
   return true;
 }
 
@@ -372,7 +381,9 @@ function classifyLatestRun(
   const basesAgree =
     hasBaseline && hasDelta ? headlineBasesAgree(row.pass_at_1, row.baseline_pass_at_1!, row.delta!) : true;
   // Derive the printed change from the printed integer rates so "79% to 84%" always prints "(+5 pts)", never "(+6 pts)".
-  const printedGapPts = hasBaseline ? printedPctInt(row.pass_at_1) - printedPctInt(row.baseline_pass_at_1!) : null;
+  const passInt = pctInt(row.pass_at_1);
+  const baselineInt = hasBaseline ? pctInt(row.baseline_pass_at_1!) : null;
+  const printedGapPts = passInt !== null && baselineInt !== null ? passInt - baselineInt : null;
   const deltaPts = printedGapPts !== null ? formatSignedIntPts(printedGapPts) : null;
   const canPrintRatePairDelta =
     basesAgree &&
