@@ -77,6 +77,9 @@ vi.mock('@databricks/appkit-ui/react', () => {
     EmptyDescription: mk('div'),
     EmptyHeader: mk('div'),
     EmptyTitle: mk('div'),
+    Popover: mk('div'),
+    PopoverContent: mk('div'),
+    PopoverTrigger: ({ children }: { children?: ReactNode }) => <>{children}</>,
     Skeleton: mk('div'),
     Table: mk('table'),
     TableBody: mk('tbody'),
@@ -223,16 +226,27 @@ describe('BenchmarkTaskUploadPanel', () => {
         await Promise.resolve();
       });
 
+      const initialTxt = dom.container.textContent ?? '';
+      // S1: Upload task form is tucked inside a Dialog until "+ Upload task" is clicked
+      expect(initialTxt).not.toContain('UTF-8 text-only tasks (no binary files)');
+      expect(initialTxt).toContain('Upload task');
+
+      // Honest proof status badges & suite groups are immediately visible
+      expect(initialTxt).toContain('Proven (oracle + nop)');
+      expect(initialTxt).toContain('Not proven');
+      expect(initialTxt).toContain('Active default & general suites');
+      expect(initialTxt).toContain('Opt-in targeted suites');
+
+      // Open the "+ Upload task" dialog and verify Condition 2 UTF-8 text-only notice including repo.tar.gz example
+      const uploadTrigger = [...capturedButtons].reverse().find((b) => b.text.includes('Upload task'));
+      expect(uploadTrigger).toBeDefined();
+      await act(async () => {
+        uploadTrigger?.onClick?.();
+        await Promise.resolve();
+      });
       const txt = dom.container.textContent ?? '';
-      // Condition 2: up-front UTF-8 text-only notice including repo.tar.gz example
       expect(txt).toContain('UTF-8 text-only tasks (no binary files)');
       expect(txt).toContain('repo.tar.gz');
-
-      // Honest proof status badges
-      expect(txt).toContain('Proven (oracle + nop)');
-      expect(txt).toContain('Not proven');
-      expect(txt).toContain('Active default & general suites');
-      expect(txt).toContain('Opt-in targeted suites');
 
       // Last remaining task in active default suite `own-work` must be disabled
       const disableOwnWork = [...capturedButtons].reverse().find((b) => b.text.trim() === 'Disable in own-work');
@@ -321,7 +335,7 @@ describe('MeasureCandidateModal grouped suite picker & unproven advisory', () =>
       const txt = dom.container.textContent ?? '';
       expect(txt).toContain('Unproven custom task');
       expect(txt).toContain('custom/tool-check');
-      expect(txt).toContain('not proven');
+      expect(txt).toContain("hasn't been verified yet");
     } finally {
       mounted.unmount();
       dom.cleanup();

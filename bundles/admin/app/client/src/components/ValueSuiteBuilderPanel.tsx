@@ -340,11 +340,8 @@ export function ValueSuiteBuilderPanel() {
               </div>
             </div>
             <p className="text-muted-foreground leading-relaxed">
-              Draft the value suite profile (<code className="font-mono text-foreground">suite_role: value</code>,{' '}
-              <code className="font-mono text-foreground">anchors: []</code>, planner margin, and{' '}
-              <code className="font-mono text-foreground">sample_manifest</code>) with{' '}
-              <code className="font-mono text-foreground">cap-draft-change</code> (
-              <code className="font-mono text-foreground">action=adopt</code>), then approve and apply the change set.
+              Create a change set to register this value suite and its sampling profile, then review, approve, and apply
+              it in Change sets.
             </p>
             <CopyableCommand
               label="Copyable run-now JSON (cap-draft-change, action=adopt)"

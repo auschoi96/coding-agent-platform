@@ -22,7 +22,17 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@databricks/appkit-ui/react';
-import { Award, ClipboardCheck, FileCheck2, HelpCircle, Rocket, ShieldCheck, X } from 'lucide-react';
+import {
+  Award,
+  ChevronDown,
+  ClipboardCheck,
+  Compass,
+  FileCheck2,
+  HelpCircle,
+  Rocket,
+  ShieldCheck,
+  X,
+} from 'lucide-react';
 import { DraftRunWatch } from '@/components/DraftRunWatch';
 import { MeasurementGroupCard } from '@/components/MeasurementGroupCard';
 import { ValueSuiteBuilderPanel } from '@/components/ValueSuiteBuilderPanel';
@@ -50,7 +60,6 @@ import {
   costPerPass,
   count,
   durationSec,
-  escapeInvisibleChars,
   firstReason,
   gateVerdict,
   groupGateRows,
@@ -58,7 +67,6 @@ import {
   pct,
   reasonLines,
   runTiming,
-  sanitizeClusterParam,
   shortModel,
   signed,
   utc,
@@ -71,7 +79,7 @@ function JobRuns() {
   return (
     <Panel
       title="Kit Job runs, last 7 days"
-      description="Eval Jobs, the canary (CRON), the online review and the trial recorder. No result yet means still running."
+      description="Evaluation jobs, scheduled nightly canary, session review, and trial recorder runs. No result yet means still running."
       source="system.lakeflow.job_run_timeline and system.lakeflow.jobs (minutes behind the Jobs API)"
       asOf={asOf}
       refreshing={refreshing}
@@ -152,7 +160,7 @@ function Integrity() {
         description="A hack counts as a failed trial in the gate. Suspicious trials that passed go to review, unless network is their only finding."
         source="cap_evals.harbor_integrity (latest scan per trial), for trials that started in the last 7 days"
         icon={<ShieldCheck />}
-        iconTone={s ? (Number(s.hack) > 0 ? 'bad' : Number(s.suspicious) > 0 ? 'warn' : 'good') : 'neutral'}
+        iconTone={s ? ((s.hack ?? 0) > 0 ? 'bad' : (s.suspicious ?? 0) > 0 ? 'warn' : 'good') : 'neutral'}
         asOf={scans.asOf}
         refreshing={scans.refreshing}
       >
@@ -163,8 +171,8 @@ function Integrity() {
         ) : (
           <div className="grid grid-cols-2 gap-2.5">
             <Stat label="Trials scanned" value={count(s.trials_scanned)} />
-            <Stat label="Hack" value={count(s.hack)} tone={Number(s.hack) > 0 ? 'bad' : 'good'} />
-            <Stat label="Suspicious" value={count(s.suspicious)} tone={Number(s.suspicious) > 0 ? 'warn' : 'good'} />
+            <Stat label="Hack" value={count(s.hack)} tone={(s.hack ?? 0) > 0 ? 'bad' : 'good'} />
+            <Stat label="Suspicious" value={count(s.suspicious)} tone={(s.suspicious ?? 0) > 0 ? 'warn' : 'good'} />
             <Stat label="No trajectory" value={count(s.no_trajectory)} />
           </div>
         )}
@@ -174,7 +182,7 @@ function Integrity() {
         description="Suspicious trials a person marks hack, not hack or unsure. Only the integrity reviewers can read the queue."
         source="cap_evals.integrity_review (the queue's MLflow dataset)"
         icon={<ClipboardCheck />}
-        iconTone={rv ? (Number(rv.pending) > 0 ? 'warn' : 'good') : 'neutral'}
+        iconTone={rv ? ((rv.pending ?? 0) > 0 ? 'warn' : 'good') : 'neutral'}
         asOf={reviews.asOf}
         refreshing={reviews.refreshing}
       >
@@ -189,19 +197,17 @@ function Integrity() {
           </div>
         ) : (
           <div className="grid grid-cols-2 gap-2.5">
-            <Stat label="Pending" value={count(rv.pending)} tone={Number(rv.pending) > 0 ? 'warn' : 'good'} />
+            <Stat label="Pending" value={count(rv.pending)} tone={(rv.pending ?? 0) > 0 ? 'warn' : 'good'} />
             <Stat label="All items" value={count(rv.items)} sub={`newest ${ago(rv.last_added)}`} />
           </div>
         )}
       </Panel>
       <Panel
         title="Change quality, last 7 days"
-        description="From-pr trials only; report only, never gates"
+        description="Tasks built from pull requests: shown for information, never part of the gate verdict."
         source="cap_evals.harbor_quality (latest row per trial)"
         icon={<FileCheck2 />}
-        iconTone={
-          q ? (Number(q.security_new_high) > 0 ? 'bad' : Number(q.secrets_new) > 0 ? 'warn' : 'good') : 'neutral'
-        }
+        iconTone={q ? ((q.security_new_high ?? 0) > 0 ? 'bad' : (q.secrets_new ?? 0) > 0 ? 'warn' : 'good') : 'neutral'}
         asOf={quality.asOf}
         refreshing={quality.refreshing}
       >
@@ -215,9 +221,9 @@ function Integrity() {
             <Stat
               label="New high-severity findings"
               value={count(q.security_new_high)}
-              tone={Number(q.security_new_high) > 0 ? 'bad' : 'good'}
+              tone={(q.security_new_high ?? 0) > 0 ? 'bad' : 'good'}
             />
-            <Stat label="New secrets" value={count(q.secrets_new)} tone={Number(q.secrets_new) > 0 ? 'warn' : 'good'} />
+            <Stat label="New secrets" value={count(q.secrets_new)} tone={(q.secrets_new ?? 0) > 0 ? 'warn' : 'good'} />
             <Stat label="Trials touching extra files" value={count(q.trials_with_extra_files)} />
           </div>
         )}
@@ -274,7 +280,6 @@ export function EvalsPage() {
   const partialLaunches = useSwrAnalyticsQuery('partial_group_launches', params);
   const latency = useSwrAnalyticsQuery('eval_arm_latency', params);
   const runMetrics = useSwrAnalyticsQuery('eval_run_metrics', params);
-  const clusters = useSwrAnalyticsQuery('session_failure_clusters', params);
   const latencyByRun = useMemo(() => {
     const map = new Map<string, { p50_sec: number | null; p95_sec: number | null; trial_count: number }>();
     for (const row of latency.data ?? []) {
@@ -552,7 +557,26 @@ export function EvalsPage() {
 
       <Integrity />
 
-      <ValueSuiteBuilderPanel />
+      <details
+        id="build-value-suite"
+        data-testid="evals-value-suite-drawer"
+        open={typeof window !== 'undefined' && window.location?.hash === '#build-value-suite' ? true : undefined}
+        className="rounded-xl border border-border bg-card shadow-xs"
+      >
+        <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-4 py-3 text-xs font-medium text-foreground hover:bg-muted/30 [&::-webkit-details-marker]:hidden">
+          <span className="inline-flex items-center gap-2 min-w-0">
+            <Compass className="size-4 shrink-0 text-primary" aria-hidden="true" />
+            <span>Build a value suite (6-step CLI runbook)</span>
+            <span className="hidden sm:inline font-normal text-muted-foreground">
+              — plan N, draw a seeded random sample of sessions, review, export, and adopt
+            </span>
+          </span>
+          <ChevronDown className="size-4 shrink-0 text-muted-foreground" />
+        </summary>
+        <div className="border-t border-border/60 p-3">
+          <ValueSuiteBuilderPanel />
+        </div>
+      </details>
 
       {measurementGroups.length > 0 && (
         <div className="space-y-3" data-testid="evals-measurement-groups">
@@ -608,7 +632,7 @@ export function EvalsPage() {
                 </>
               ) : (
                 <>
-                  <Stat label="pass@1" value={pct(latest.pass_at_1)} />
+                  <Stat label="Single-attempt pass rate (pass@1)" value={pct(latest.pass_at_1)} />
                   <Stat label="vs baseline" value={signed(latest.delta)} sub={latestMissable ?? undefined} />
                 </>
               )}
@@ -636,7 +660,7 @@ export function EvalsPage() {
       {promoteTarget && (
         <Panel
           title={`Promote ${promoteTarget.runId} to accepted baseline`}
-          description="Drafts an accepted.yaml update via cap-draft-change (zero model tokens, no Sandbox), then opens Change sets to Plan, Approve, and Apply."
+          description="Creates a change set to save this run as the new baseline (zero model tokens, no Sandbox), then opens Change sets to Plan, Approve, and Apply."
           source="cap-draft-change (promote_baseline) → Change sets page"
           icon={<Award />}
           iconTone="primary"
@@ -763,7 +787,7 @@ export function EvalsPage() {
                       <TableHead>Harness · model</TableHead>
                       <TableHead>Suite · variant</TableHead>
                       <TableHead>Trigger</TableHead>
-                      <TableHead className="text-right">pass@1</TableHead>
+                      <TableHead className="text-right">Single-attempt pass rate (pass@1)</TableHead>
                       <TableHead className="text-right">vs baseline</TableHead>
                       <TableHead className="text-right">Valid · excluded</TableHead>
                       <TableHead className="text-right">p50 / p95</TableHead>
@@ -811,84 +835,18 @@ export function EvalsPage() {
         </TabsContent>
       </Tabs>
 
-      <Panel
-        title="Deterministic Failure Clusters"
-        description="Flagged sessions grouped deterministically by rule, harness, and tool signature (zero LLM calls, zero raw transcripts or emails)."
-        source="cap_evals.session_review (aggregate counts only)"
-        asOf={clusters.asOf}
-        refreshing={clusters.refreshing}
-        flush
+      <div
+        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-card px-4 py-2.5 text-xs text-muted-foreground"
+        data-testid="evals-failure-clusters-link"
       >
-        <DataState
-          data={clusters.data}
-          loading={clusters.loading}
-          warming={clusters.warming}
-          error={clusters.error}
-          empty="No flagged session clusters recorded yet. Clusters appear after cap-session-review flags developer sessions."
-          hint="Reading session review clusters requires SELECT on cap_evals.session_review (session_reviewers)."
-        >
-          {(rows) => (
-            <Table>
-              <TableHeader>
-                <TableRow className="bg-muted/35 hover:bg-muted/35">
-                  <TableHead className="pl-4">Rule / Flag</TableHead>
-                  <TableHead>Harness</TableHead>
-                  <TableHead>Tool signature</TableHead>
-                  <TableHead className="text-right">Sessions</TableHead>
-                  <TableHead>Latest</TableHead>
-                  <TableHead className="pr-4 text-right">Action</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {rows.map((c) => {
-                  const safeRule = escapeInvisibleChars(c.rule);
-                  const safeHarness = escapeInvisibleChars(c.harness);
-                  const safeSig = escapeInvisibleChars(c.tool_signature);
-                  const safeRuleParam = sanitizeClusterParam(c.rule);
-                  const safeHarnessParam = sanitizeClusterParam(c.harness);
-                  const wizardUrl = safeRuleParam
-                    ? `/benchmarks?rule=${encodeURIComponent(safeRuleParam)}${safeHarnessParam ? `&harness=${encodeURIComponent(safeHarnessParam)}` : ''}`
-                    : null;
-                  return (
-                    <TableRow key={`${c.rule}::${c.harness}::${c.tool_signature}`}>
-                      <TableCell className="pl-4 font-mono text-xs font-medium">{safeRule}</TableCell>
-                      <TableCell className="text-xs">{safeHarness}</TableCell>
-                      <TableCell className="font-mono text-xs text-muted-foreground max-w-64 truncate" title={safeSig}>
-                        {safeSig}
-                      </TableCell>
-                      <TableCell className="text-right tabular-nums font-medium">{count(c.session_count)}</TableCell>
-                      <TableCell className="text-xs text-muted-foreground" title={utc(c.latest_at)}>
-                        {ago(c.latest_at)}
-                      </TableCell>
-                      <TableCell className="pr-4 text-right whitespace-nowrap">
-                        {wizardUrl ? (
-                          <Button size="sm" variant="outline" asChild>
-                            <Link to={wizardUrl}>Send to Benchmarks wizard</Link>
-                          </Button>
-                        ) : (
-                          <div>
-                            <Button
-                              size="sm"
-                              variant="outline"
-                              disabled
-                              title="Rule name contains unsupported characters"
-                            >
-                              Send to Benchmarks wizard
-                            </Button>
-                            <div className="mt-0.5 text-[11px] text-muted-foreground">
-                              Rule name contains unsupported characters
-                            </div>
-                          </div>
-                        )}
-                      </TableCell>
-                    </TableRow>
-                  );
-                })}
-              </TableBody>
-            </Table>
-          )}
-        </DataState>
-      </Panel>
+        <span>
+          <span className="font-medium text-foreground">Deterministic failure clusters</span> — grouped by rule,
+          harness, and tool signature on the Value page.
+        </span>
+        <Link to="/" className="font-medium text-primary hover:underline whitespace-nowrap">
+          View on Value →
+        </Link>
+      </div>
     </div>
   );
 }

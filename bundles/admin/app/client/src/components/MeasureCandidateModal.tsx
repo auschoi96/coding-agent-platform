@@ -16,6 +16,7 @@ import {
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
   ClipboardCopy,
   ExternalLink as ExternalLinkIcon,
   FlaskConical,
@@ -123,6 +124,7 @@ export function MeasureCandidateModal({
   const [actionsStatus, setActionsStatus] = useState<AppActionsStatusResponse | null>(null);
   const [attempts, setAttempts] = useState(1);
   const [nConcurrent, setNConcurrent] = useState(2);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
 
   const [costLoading, setCostLoading] = useState(false);
   const [currentCost, setCurrentCost] = useState<CostPreviewResponse | null>(null);
@@ -171,6 +173,7 @@ export function MeasureCandidateModal({
     setPreRegisteredClaim('better');
     setAttempts(1);
     setNConcurrent(2);
+    setAdvancedOpen(false);
     setPrepared(null);
     setConfirmRefused(false);
     setLaunched(null);
@@ -477,20 +480,22 @@ export function MeasureCandidateModal({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-2xl max-h-[85vh] overflow-y-auto">
-        <DialogHeader>
-          <DialogTitle className="flex items-center gap-2">
-            <FlaskConical className="size-4 text-primary" />
-            <span>Measure it first{target ? `: ${target.name}` : ''}</span>
+      <DialogContent className="sm:max-w-2xl max-h-[85vh] overflow-y-auto overflow-x-hidden">
+        <DialogHeader className="min-w-0">
+          <DialogTitle className="flex items-center gap-2 min-w-0">
+            <FlaskConical className="size-4 shrink-0 text-primary" />
+            <span className="truncate" title={target ? `Measure it first: ${target.name}` : 'Measure it first'}>
+              Measure it first{target ? `: ${target.name}` : ''}
+            </span>
           </DialogTitle>
-          <DialogDescription>
+          <DialogDescription className="break-words">
             Compare a <code>candidate</code> arm against <code>current</code> on your benchmark suite before promoting
             the change for everyone.
           </DialogDescription>
         </DialogHeader>
 
         {launched ? (
-          <div className="space-y-3 text-xs" data-testid="measure-launched-summary">
+          <div className="min-w-0 space-y-3 text-xs" data-testid="measure-launched-summary">
             <Alert variant={launched.partialLaunch ? 'destructive' : 'default'}>
               {launched.partialLaunch ? (
                 <AlertTriangle className="size-4" />
@@ -578,7 +583,7 @@ export function MeasureCandidateModal({
             </DialogFooter>
           </div>
         ) : (
-          <div className="space-y-3.5 text-xs" data-testid="measure-candidate-modal">
+          <div className="min-w-0 space-y-3.5 text-xs" data-testid="measure-candidate-modal">
             {target && target.declaredTaskCount === 0 ? (
               <Alert className="border-warning/50 bg-warning/10 py-2">
                 <AlertTriangle className="size-4 text-warning-foreground" />
@@ -592,7 +597,7 @@ export function MeasureCandidateModal({
                   <div>
                     <Link
                       to={benchmarkDeepLink}
-                      className="inline-flex items-center gap-1 font-semibold text-primary underline"
+                      className="inline-flex items-center gap-1 font-semibold text-primary underline break-all"
                       onClick={() => onOpenChange(false)}
                     >
                       Build test from sessions using this part ({benchmarkDeepLink})
@@ -612,12 +617,12 @@ export function MeasureCandidateModal({
               </div>
             ) : null}
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <label className="space-y-1">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 min-w-0">
+              <label className="min-w-0 space-y-1">
                 <span className="font-medium text-foreground">Evaluation Job (harness)</span>
                 <select
                   aria-label="Evaluation Job harness"
-                  className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
+                  className="w-full min-w-0 rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
                   value={jobKey}
                   onChange={(e) => {
                     const nextJobKey = e.target.value as 'cap_harbor_regression' | 'cap_harbor_codex';
@@ -627,20 +632,22 @@ export function MeasureCandidateModal({
                     setConfirmRefused(false);
                   }}
                 >
-                  <option value="cap_harbor_regression">cap_harbor_regression (Claude Code)</option>
-                  <option value="cap_harbor_codex">cap_harbor_codex (Codex)</option>
+                  <option value="cap_harbor_regression">Claude Code (cap_harbor_regression)</option>
+                  <option value="cap_harbor_codex">Codex (cap_harbor_codex)</option>
                 </select>
               </label>
 
-              <label className="space-y-1">
-                <span className="font-medium text-foreground">Suite path</span>
-                {(generalSuites.length > 0 || targetedSuites.length > 0 || shippedSuites.length > 0) && (
+              <label className="min-w-0 space-y-1">
+                <span className="font-medium text-foreground">Suite</span>
+                {generalSuites.length > 0 || targetedSuites.length > 0 || shippedSuites.length > 0 ? (
                   <select
                     aria-label="Choose benchmark suite"
                     className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
                     value={selectedSuiteInfo ? selectedSuiteInfo.suitePath : '__custom__'}
                     onChange={(e) => {
-                      if (e.target.value !== '__custom__') {
+                      if (e.target.value === '__custom__') {
+                        setAdvancedOpen(true);
+                      } else {
                         setSuite(e.target.value);
                         setPrepared(null);
                         setConfirmRefused(false);
@@ -677,18 +684,11 @@ export function MeasureCandidateModal({
                     )}
                     <option value="__custom__">Custom suite path…</option>
                   </select>
+                ) : (
+                  <div className="rounded-md border border-border bg-muted/30 px-2.5 py-1.5 font-mono text-xs text-foreground truncate">
+                    {suite}
+                  </div>
                 )}
-                <input
-                  type="text"
-                  aria-label="Evaluation suite path"
-                  className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
-                  value={suite}
-                  onChange={(e) => {
-                    setSuite(e.target.value);
-                    setPrepared(null);
-                    setConfirmRefused(false);
-                  }}
-                />
               </label>
             </div>
 
@@ -700,169 +700,14 @@ export function MeasureCandidateModal({
                 </AlertTitle>
                 <AlertDescription className="text-[11px] space-y-1">
                   <div>
-                    The following task{selectedSuiteInfo.unprovenTasks.length === 1 ? '' : 's'} currently read{' '}
-                    <strong>not proven</strong> (no recorded <code>oracle</code> PASS + <code>nop</code> FAIL for this
-                    checksum in <code>cap_evals.harbor_trials</code>):{' '}
+                    The following task{selectedSuiteInfo.unprovenTasks.length === 1 ? " hasn't" : "s haven't"} been
+                    verified yet (no recorded reference-pass + empty-fail sanity check for this version):{' '}
                     <span className="font-mono">{selectedSuiteInfo.unprovenTasks.join(', ')}</span>.
                   </div>
                   <div>Advisory only — you can still launch, or run an oracle/nop proof first.</div>
                 </AlertDescription>
               </Alert>
             )}
-
-            <div
-              className="rounded-md border border-border/70 bg-muted/20 p-3 space-y-2.5"
-              data-testid="measurement-group-picker"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-medium text-foreground">
-                  Same-window measurement group (1–3 suites, optional)
-                </span>
-                {selectedGroupSuites.length > 0 && (
-                  <Badge variant="outline" className="font-mono text-[10px]">
-                    {selectedGroupSuites.map((s) => s.role).join(',')}
-                  </Badge>
-                )}
-              </div>
-              <p className="text-[11px] text-muted-foreground">
-                Pick 1–3 suites tagged by their profile role (<code>value</code>, <code>guard</code>,{' '}
-                <code>diagnostic</code>) to launch them in one same-window group with a fixed pre-registered claim.
-                Suites whose <code>.profile.yaml</code> disagrees with a role cannot take that tag.
-              </p>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                <label className="space-y-1">
-                  <span className="text-[11px] font-medium text-foreground">Value suite</span>
-                  <select
-                    aria-label="Measurement group value suite"
-                    className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-[11px]"
-                    value={groupValueSuite}
-                    onChange={(e) => {
-                      setGroupValueSuite(e.target.value);
-                      setPrepared(null);
-                      setConfirmRefused(false);
-                    }}
-                  >
-                    <option value="">None</option>
-                    {valueRoleSuites.map((s) => (
-                      <option key={s.suitePath} value={s.suitePath}>
-                        {s.suitePath}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <label className="space-y-1">
-                  <span className="text-[11px] font-medium text-foreground">Guard suite</span>
-                  <select
-                    aria-label="Measurement group guard suite"
-                    className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-[11px]"
-                    value={groupGuardSuite}
-                    onChange={(e) => {
-                      setGroupGuardSuite(e.target.value);
-                      setPrepared(null);
-                      setConfirmRefused(false);
-                    }}
-                  >
-                    <option value="">None</option>
-                    {guardRoleSuites.map((s) => (
-                      <option key={s.suitePath} value={s.suitePath}>
-                        {s.suitePath}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <label className="space-y-1">
-                  <span className="text-[11px] font-medium text-foreground">Diagnostic suite</span>
-                  <select
-                    aria-label="Measurement group diagnostic suite"
-                    className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-[11px]"
-                    value={groupDiagnosticSuite}
-                    onChange={(e) => {
-                      setGroupDiagnosticSuite(e.target.value);
-                      setPrepared(null);
-                      setConfirmRefused(false);
-                    }}
-                  >
-                    <option value="">None</option>
-                    {diagnosticRoleSuites.map((s) => (
-                      <option key={s.suitePath} value={s.suitePath}>
-                        {s.suitePath}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              </div>
-              {selectedGroupSuites.length > 0 && (
-                <>
-                  <label className="block space-y-1">
-                    <span className="text-[11px] font-medium text-foreground">
-                      Pre-registered claim (fixed before launch)
-                    </span>
-                    <select
-                      aria-label="Pre-registered claim"
-                      disabled={Boolean(e6Banner?.disableClaim)}
-                      className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-[11px] disabled:opacity-60"
-                      value={preRegisteredClaim}
-                      onChange={(e) => {
-                        const nextClaim = e.target.value === 'safe' ? 'safe' : 'better';
-                        if (nextClaim === 'safe' && e6Banner?.disableSafeClaim) return;
-                        setPreRegisteredClaim(nextClaim);
-                        setPrepared(null);
-                        setConfirmRefused(false);
-                      }}
-                    >
-                      <option value="better">better (value suite must read Better)</option>
-                      <option value="safe" disabled={Boolean(e6Banner?.disableSafeClaim)}>
-                        {e6Banner?.disableSafeClaim
-                          ? 'safe (disabled — requires margin_rationale in suite profile)'
-                          : 'safe (value suite must read Safe or Better)'}
-                      </option>
-                    </select>
-                  </label>
-                  <div
-                    data-testid="group-cap-arithmetic"
-                    className="rounded border border-border/60 bg-background/80 px-2.5 py-2 space-y-1 text-[11px]"
-                  >
-                    <div className="font-medium text-foreground">
-                      Spend-cap arithmetic before prepare (unpriced children count as max launch cap, never $0)
-                    </div>
-                    <ul className="space-y-0.5 font-mono text-muted-foreground">
-                      {groupCapRows.map((row) => (
-                        <li key={`${row.role}:${row.suite}`}>
-                          {row.role} ({row.suite}
-                          {row.taskCount !== null ? `, ${row.taskCount} tasks` : ', unknown size'}):{' '}
-                          {row.estUsd !== null
-                            ? `$${row.estUsd.toFixed(2)}`
-                            : capMaxLaunch !== null
-                              ? `unknown (counts as $${capMaxLaunch.toFixed(2)} max)`
-                              : 'unknown (counts as max_launch_usd)'}
-                        </li>
-                      ))}
-                    </ul>
-                    <div className="text-muted-foreground">
-                      Combined cap total:{' '}
-                      <strong className="font-mono text-foreground">
-                        {groupCapSumKnown !== null ? `$${groupCapSumKnown.toFixed(2)}` : 'unknown'}
-                      </strong>
-                      {capMaxLaunch !== null && (
-                        <>
-                          {' '}
-                          · per-launch cap <span className="font-mono">${capMaxLaunch.toFixed(2)}</span>
-                        </>
-                      )}
-                      {actionsStatus?.dailyUsdCap !== null && actionsStatus?.dailyUsdCap !== undefined && (
-                        <>
-                          {' '}
-                          · 24h spend{' '}
-                          <span className="font-mono">
-                            ${actionsStatus.dailySpentUsd.toFixed(2)} / ${actionsStatus.dailyUsdCap.toFixed(2)}
-                          </span>
-                        </>
-                      )}
-                    </div>
-                  </div>
-                </>
-              )}
-            </div>
 
             {e6Banner && bannerSuiteInfo && (
               <div
@@ -924,71 +769,6 @@ export function MeasureCandidateModal({
               </div>
             )}
 
-            <label className="block space-y-1">
-              <span className="font-medium text-foreground">Current (baseline) model</span>
-              <select
-                aria-label="Current baseline model"
-                className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
-                value={currentModel}
-                onChange={(e) => {
-                  setCurrentModel(e.target.value);
-                  setPrepared(null);
-                  setConfirmRefused(false);
-                }}
-              >
-                {!enabledAgents && currentModel && !selectableModels.some((m) => m.fqn === currentModel) && (
-                  <option value={currentModel}>{currentModel}</option>
-                )}
-                {selectableModels.map((m) => (
-                  <option key={m.fqn} value={m.fqn}>
-                    {m.shortName} ({m.fqn})
-                  </option>
-                ))}
-                {!currentModel && selectableModels.length === 0 && (
-                  <option value="">Job default (coding_default)</option>
-                )}
-              </select>
-              <span className="block text-[11px] text-muted-foreground">
-                Defaults to this harness&apos;s installed default from <code>coding-agent-config.json</code>. Nightly
-                canary Jobs stay pinned on <code>coding_default</code>.
-              </span>
-            </label>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <label className="space-y-1">
-                <span className="font-medium text-foreground">Attempts per task (1–{MAX_EVAL_ATTEMPTS})</span>
-                <input
-                  type="number"
-                  min={1}
-                  max={MAX_EVAL_ATTEMPTS}
-                  aria-label="Attempts per task"
-                  className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
-                  value={attempts}
-                  onChange={(e) => {
-                    setAttempts(Math.max(1, Math.min(MAX_EVAL_ATTEMPTS, Number(e.target.value) || 1)));
-                    setPrepared(null);
-                    setConfirmRefused(false);
-                  }}
-                />
-              </label>
-              <label className="space-y-1">
-                <span className="font-medium text-foreground">Concurrency (1–{MAX_EVAL_CONCURRENT})</span>
-                <input
-                  type="number"
-                  min={1}
-                  max={MAX_EVAL_CONCURRENT}
-                  aria-label="Trial concurrency"
-                  className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
-                  value={nConcurrent}
-                  onChange={(e) => {
-                    setNConcurrent(Math.max(1, Math.min(MAX_EVAL_CONCURRENT, Number(e.target.value) || 1)));
-                    setPrepared(null);
-                    setConfirmRefused(false);
-                  }}
-                />
-              </label>
-            </div>
-
             {showCodexMcpWarning && (
               <Alert className="border-warning/50 bg-warning/10 py-2">
                 <AlertTriangle className="size-4 text-warning-foreground" />
@@ -997,35 +777,68 @@ export function MeasureCandidateModal({
               </Alert>
             )}
 
-            {armSpec && (
-              <div className="rounded-md border border-border/70 bg-muted/20 p-2.5 space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <span className="font-medium text-foreground">2-arm comparison spec (current vs candidate)</span>
-                  <Badge variant="outline" className="font-mono text-[10px]">
-                    {String(armSpec.name)}
-                  </Badge>
+            {selectedGroupSuites.length > 0 && (
+              <div
+                data-testid="group-cap-arithmetic"
+                className="rounded-md border border-border/70 bg-background/80 px-3 py-2 space-y-1 text-[11px]"
+              >
+                <div className="font-medium text-foreground">
+                  Spend-cap arithmetic before prepare (unpriced children count as max launch cap, never $0)
                 </div>
-                {armLabels && (
-                  <div className="space-y-0.5 text-[11px] text-muted-foreground" data-testid="measure-arm-models">
-                    <div>
-                      <strong>current:</strong> <code className="text-foreground">{armLabels.currentModelLabel}</code>
-                    </div>
-                    <div>
-                      <strong>candidate:</strong>{' '}
-                      <code className="text-foreground">{armLabels.candidateModelLabel}</code>
-                    </div>
-                  </div>
-                )}
-                <pre className="overflow-x-auto font-mono text-[11px] text-muted-foreground">
-                  {JSON.stringify(armSpec)}
-                </pre>
+                <ul className="space-y-0.5 font-mono text-muted-foreground">
+                  {groupCapRows.map((row) => (
+                    <li key={`${row.role}:${row.suite}`}>
+                      {row.role} ({row.suite}
+                      {row.taskCount !== null ? `, ${row.taskCount} tasks` : ', unknown size'}):{' '}
+                      {row.estUsd !== null
+                        ? `$${row.estUsd.toFixed(2)}`
+                        : capMaxLaunch !== null
+                          ? `unknown (counts as $${capMaxLaunch.toFixed(2)} max)`
+                          : 'unknown (counts as max_launch_usd)'}
+                    </li>
+                  ))}
+                </ul>
+                <div className="text-muted-foreground">
+                  Combined cap total:{' '}
+                  <strong className="font-mono text-foreground">
+                    {groupCapSumKnown !== null ? `$${groupCapSumKnown.toFixed(2)}` : 'unknown'}
+                  </strong>
+                  {capMaxLaunch !== null && (
+                    <>
+                      {' '}
+                      · per-launch cap <span className="font-mono">${capMaxLaunch.toFixed(2)}</span>
+                    </>
+                  )}
+                  {actionsStatus?.dailyUsdCap !== null && actionsStatus?.dailyUsdCap !== undefined && (
+                    <>
+                      {' '}
+                      · 24h spend{' '}
+                      <span className="font-mono">
+                        ${actionsStatus.dailySpentUsd.toFixed(2)} / ${actionsStatus.dailyUsdCap.toFixed(2)}
+                      </span>
+                    </>
+                  )}
+                </div>
               </div>
             )}
 
-            <div className="rounded-md border border-border/70 bg-background p-3 space-y-1.5">
+            <div className="min-w-0 rounded-md border border-border/70 bg-background p-3 space-y-1.5 break-words">
               <div className="font-medium text-foreground">
                 Estimated 2-arm token cost (from LIVE destination routing)
               </div>
+              {armLabels && (
+                <div
+                  className="flex flex-wrap gap-x-3 gap-y-0.5 text-[11px] text-muted-foreground break-all"
+                  data-testid="measure-arm-models"
+                >
+                  <span>
+                    <strong>current:</strong> <code className="text-foreground">{armLabels.currentModelLabel}</code>
+                  </span>
+                  <span>
+                    <strong>candidate:</strong> <code className="text-foreground">{armLabels.candidateModelLabel}</code>
+                  </span>
+                </div>
+              )}
               {costLoading ? (
                 <Loading rows={1} />
               ) : (
@@ -1047,6 +860,230 @@ export function MeasureCandidateModal({
                 </div>
               )}
             </div>
+
+            <details
+              open={advancedOpen || undefined}
+              onToggle={(e) => setAdvancedOpen((e.currentTarget as HTMLDetailsElement).open)}
+              data-testid="measure-advanced-options"
+              className="min-w-0 rounded-md border border-border/70 bg-muted/15"
+            >
+              <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-2 text-xs font-medium text-foreground hover:bg-muted/30 [&::-webkit-details-marker]:hidden">
+                <span>Advanced options</span>
+                <span className="flex items-center gap-1.5 text-[11px] font-normal text-muted-foreground min-w-0 truncate">
+                  <span className="truncate font-mono">
+                    {attempts} {attempts === 1 ? 'attempt' : 'attempts'} · {nConcurrent} concurrent
+                    {selectedGroupSuites.length > 0
+                      ? ` · group (${selectedGroupSuites.map((s) => s.role).join(',')})`
+                      : ''}
+                  </span>
+                  <ChevronDown className="size-3.5 shrink-0" />
+                </span>
+              </summary>
+              <div className="border-t border-border/60 p-3 space-y-3">
+                <label className="block space-y-1">
+                  <span className="font-medium text-foreground">Custom suite path</span>
+                  <input
+                    type="text"
+                    aria-label="Evaluation suite path"
+                    className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
+                    value={suite}
+                    onChange={(e) => {
+                      setSuite(e.target.value);
+                      setPrepared(null);
+                      setConfirmRefused(false);
+                    }}
+                  />
+                </label>
+
+                <div
+                  className="min-w-0 rounded-md border border-border/70 bg-muted/20 p-3 space-y-2.5"
+                  data-testid="measurement-group-picker"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-medium text-foreground">
+                      Same-window measurement group (1–3 suites, optional)
+                    </span>
+                    {selectedGroupSuites.length > 0 && (
+                      <Badge variant="outline" className="font-mono text-[10px]">
+                        {selectedGroupSuites.map((s) => s.role).join(',')}
+                      </Badge>
+                    )}
+                  </div>
+                  <p className="text-[11px] text-muted-foreground">
+                    Run 1–3 suites at the same time as one group, under one spend cap and one pre-registered claim. Each
+                    suite must match the role its profile declares.
+                  </p>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <label className="space-y-1">
+                      <span className="text-[11px] font-medium text-foreground">Value suite</span>
+                      <select
+                        aria-label="Measurement group value suite"
+                        className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-[11px]"
+                        value={groupValueSuite}
+                        onChange={(e) => {
+                          setGroupValueSuite(e.target.value);
+                          setPrepared(null);
+                          setConfirmRefused(false);
+                        }}
+                      >
+                        <option value="">None</option>
+                        {valueRoleSuites.map((s) => (
+                          <option key={s.suitePath} value={s.suitePath}>
+                            {s.suitePath}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-[11px] font-medium text-foreground">Guard suite</span>
+                      <select
+                        aria-label="Measurement group guard suite"
+                        className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-[11px]"
+                        value={groupGuardSuite}
+                        onChange={(e) => {
+                          setGroupGuardSuite(e.target.value);
+                          setPrepared(null);
+                          setConfirmRefused(false);
+                        }}
+                      >
+                        <option value="">None</option>
+                        {guardRoleSuites.map((s) => (
+                          <option key={s.suitePath} value={s.suitePath}>
+                            {s.suitePath}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-[11px] font-medium text-foreground">Diagnostic suite</span>
+                      <select
+                        aria-label="Measurement group diagnostic suite"
+                        className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-[11px]"
+                        value={groupDiagnosticSuite}
+                        onChange={(e) => {
+                          setGroupDiagnosticSuite(e.target.value);
+                          setPrepared(null);
+                          setConfirmRefused(false);
+                        }}
+                      >
+                        <option value="">None</option>
+                        {diagnosticRoleSuites.map((s) => (
+                          <option key={s.suitePath} value={s.suitePath}>
+                            {s.suitePath}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+                  {selectedGroupSuites.length > 0 && (
+                    <label className="block space-y-1">
+                      <span className="text-[11px] font-medium text-foreground">
+                        Pre-registered claim (fixed before launch)
+                      </span>
+                      <select
+                        aria-label="Pre-registered claim"
+                        disabled={Boolean(e6Banner?.disableClaim)}
+                        className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-[11px] disabled:opacity-60"
+                        value={preRegisteredClaim}
+                        onChange={(e) => {
+                          const nextClaim = e.target.value === 'safe' ? 'safe' : 'better';
+                          if (nextClaim === 'safe' && e6Banner?.disableSafeClaim) return;
+                          setPreRegisteredClaim(nextClaim);
+                          setPrepared(null);
+                          setConfirmRefused(false);
+                        }}
+                      >
+                        <option value="better">better (value suite must read Better)</option>
+                        <option value="safe" disabled={Boolean(e6Banner?.disableSafeClaim)}>
+                          {e6Banner?.disableSafeClaim
+                            ? 'safe (disabled — requires margin_rationale in suite profile)'
+                            : 'safe (value suite must read Safe or Better)'}
+                        </option>
+                      </select>
+                    </label>
+                  )}
+                </div>
+
+                <label className="block space-y-1">
+                  <span className="font-medium text-foreground">Current (baseline) model</span>
+                  <select
+                    aria-label="Current baseline model"
+                    className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
+                    value={currentModel}
+                    onChange={(e) => {
+                      setCurrentModel(e.target.value);
+                      setPrepared(null);
+                      setConfirmRefused(false);
+                    }}
+                  >
+                    {!enabledAgents && currentModel && !selectableModels.some((m) => m.fqn === currentModel) && (
+                      <option value={currentModel}>{currentModel}</option>
+                    )}
+                    {selectableModels.map((m) => (
+                      <option key={m.fqn} value={m.fqn}>
+                        {m.shortName} ({m.fqn})
+                      </option>
+                    ))}
+                    {!currentModel && selectableModels.length === 0 && (
+                      <option value="">Job default (coding_default)</option>
+                    )}
+                  </select>
+                  <span className="block text-[11px] text-muted-foreground">
+                    Defaults to this harness&apos;s installed default from <code>coding-agent-config.json</code>.
+                    Nightly canary Jobs stay pinned on <code>coding_default</code>.
+                  </span>
+                </label>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <label className="space-y-1">
+                    <span className="font-medium text-foreground">Attempts per task (1–{MAX_EVAL_ATTEMPTS})</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={MAX_EVAL_ATTEMPTS}
+                      aria-label="Attempts per task"
+                      className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
+                      value={attempts}
+                      onChange={(e) => {
+                        setAttempts(Math.max(1, Math.min(MAX_EVAL_ATTEMPTS, Number(e.target.value) || 1)));
+                        setPrepared(null);
+                        setConfirmRefused(false);
+                      }}
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="font-medium text-foreground">Concurrency (1–{MAX_EVAL_CONCURRENT})</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={MAX_EVAL_CONCURRENT}
+                      aria-label="Trial concurrency"
+                      className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
+                      value={nConcurrent}
+                      onChange={(e) => {
+                        setNConcurrent(Math.max(1, Math.min(MAX_EVAL_CONCURRENT, Number(e.target.value) || 1)));
+                        setPrepared(null);
+                        setConfirmRefused(false);
+                      }}
+                    />
+                  </label>
+                </div>
+
+                {armSpec && (
+                  <div className="min-w-0 rounded-md border border-border/70 bg-muted/20 p-2.5 space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-medium text-foreground">2-arm comparison spec (current vs candidate)</span>
+                      <Badge variant="outline" className="font-mono text-[10px] max-w-full truncate">
+                        {String(armSpec.name)}
+                      </Badge>
+                    </div>
+                    <pre className="w-full max-w-full overflow-x-auto whitespace-pre-wrap break-all font-mono text-[11px] text-muted-foreground">
+                      {JSON.stringify(armSpec)}
+                    </pre>
+                  </div>
+                )}
+              </div>
+            </details>
 
             {prepared && (
               <ActionConfirmCard

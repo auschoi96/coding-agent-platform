@@ -6,6 +6,7 @@ import {
   type UseAnalyticsQueryResult,
 } from '@databricks/appkit-ui/react';
 import { useCatalogParams, useJson, useKit } from '@/lib/kit';
+import { coerceAnalyticsRows } from '@/lib/query-coercion';
 import {
   clearSwrCache,
   formatAsOf,
@@ -102,30 +103,37 @@ export function useSwrAnalyticsQuery<K extends SwrQueryKey>(
     }
   }, [authFailed]);
 
+  const liveData = useMemo(() => coerceAnalyticsRows(queryKey, live.data), [live.data, queryKey]);
+
   const cached = useMemo(() => {
     if (!autoStart || authFailed) return null;
-    return readSwrCacheByHash<TResult>({
+    const entry = readSwrCacheByHash<TResult>({
       catalog,
       user,
       queryKey,
       paramsHash,
     });
+    if (!entry) return null;
+    return {
+      ...entry,
+      data: coerceAnalyticsRows(queryKey, entry.data) as TResult,
+    };
   }, [autoStart, authFailed, catalog, paramsHash, queryKey, user]);
 
   useEffect(() => {
-    if (!autoStart || authFailed || live.error || live.loading || live.data === null) return;
+    if (!autoStart || authFailed || live.error || live.loading || liveData === null) return;
     writeSwrCacheByHash({
       catalog,
       user,
       queryKey,
       paramsHash,
-      data: live.data,
+      data: liveData,
     });
-  }, [autoStart, authFailed, catalog, live.data, live.error, live.loading, paramsHash, queryKey, user]);
+  }, [autoStart, authFailed, catalog, liveData, live.error, live.loading, paramsHash, queryKey, user]);
 
-  const hasLiveData = live.data !== null;
+  const hasLiveData = liveData !== null;
   const usableCache = !authFailed && !live.error && !hasLiveData ? cached : null;
-  const data = (hasLiveData ? live.data : (usableCache?.data ?? null)) as TResult | null;
+  const data = hasLiveData ? liveData : (usableCache?.data ?? null);
   const isStale = !hasLiveData && usableCache !== null;
   const loading = autoStart && live.loading && data === null;
   const refreshing = autoStart && live.loading && data !== null;
@@ -163,7 +171,7 @@ export function useSwrAnalyticsQuery<K extends SwrQueryKey>(
 export function useSwrReviewQueue() {
   const params = useCatalogParams();
   const dataset = useSwrAnalyticsQuery('review_dataset', params);
-  const created = Number(dataset.data?.[0]?.present ?? 0) > 0;
+  const created = (dataset.data?.[0]?.present ?? 0) > 0;
   const queue = useSwrAnalyticsQuery('review_pending', params, { autoStart: created });
   if (dataset.error) {
     return {

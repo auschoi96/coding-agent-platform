@@ -5,6 +5,11 @@ import {
   AlertTitle,
   Badge,
   Button,
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
   Table,
   TableBody,
   TableCell,
@@ -12,7 +17,17 @@ import {
   TableHeader,
   TableRow,
 } from '@databricks/appkit-ui/react';
-import { AlertTriangle, ArrowLeft, CheckCircle2, FolderUp, Layers, RefreshCw, Trash2, UploadCloud } from 'lucide-react';
+import {
+  AlertTriangle,
+  ArrowLeft,
+  CheckCircle2,
+  FolderUp,
+  Layers,
+  Plus,
+  RefreshCw,
+  Trash2,
+  UploadCloud,
+} from 'lucide-react';
 import { Link } from 'react-router';
 import { DraftRunWatch } from '@/components/DraftRunWatch';
 import { Failed, Loading, Nothing, Panel, StatusBadge } from '@/components/ui';
@@ -100,6 +115,7 @@ export function BenchmarkTaskUploadPanel() {
   const [draftError, setDraftError] = useState<{ error: string; nextAction: string | null } | null>(null);
   const [proposal, setProposal] = useState<PendingDraftProposal | null>(null);
   const [launched, setLaunched] = useState<QuickConfirmResponse | null>(null);
+  const [uploadDialogOpen, setUploadDialogOpen] = useState(false);
 
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const zipInputRef = useRef<HTMLInputElement | null>(null);
@@ -309,6 +325,7 @@ export function BenchmarkTaskUploadPanel() {
       }
       setLaunched(raw);
       setProposal(null);
+      setUploadDialogOpen(false);
     } catch (e) {
       setDraftError({ error: e instanceof Error ? e.message : String(e), nextAction: null });
     } finally {
@@ -316,576 +333,611 @@ export function BenchmarkTaskUploadPanel() {
     }
   };
 
-  return (
-    <div className="space-y-6" data-testid="benchmark-task-upload-section">
-      {/* ---- Card 1: Upload a hand-built benchmark task (Bring Your Own Benchmark) ---- */}
-      <Panel
-        title="Upload benchmark task (Bring Your Own Benchmark)"
-        description="Import a hand-built Harbor task through a governed change set — into the active default general suite for holistic harness evaluation, or a separate opt-in targeted suite when testing a specific tool, skill, or MCP server."
-        source="OBO staging to cap_evals.benchmark_sessions/_tasks_staging/ -> cap-draft-change (draft_benchmark_task)"
-        icon={<UploadCloud />}
-        iconTone="primary"
-      >
-        <div className="space-y-4">
-          <Alert data-testid="utf8-text-only-notice">
-            <AlertTriangle className="size-4 text-warning-foreground" />
-            <AlertTitle className="text-xs font-semibold">UTF-8 text-only tasks (no binary files)</AlertTitle>
-            <AlertDescription className="text-xs leading-relaxed">
-              Uploaded benchmark tasks must contain <strong>UTF-8 text files only</strong> (max 128 files, 1 MB per
-              file, 3 MB total / 4 MB <code>.zip</code>). Binary files (for example a <code>repo.tar.gz</code> archive
-              in <code>environment/</code>) are refused by design — generate binary fixtures inside{' '}
-              <code>environment/Dockerfile</code> instead. Required files: <code>task.toml</code>,{' '}
-              <code>instruction.md</code>, <code>environment/Dockerfile</code>, <code>tests/test.sh</code>,{' '}
-              <code>solution/solve.sh</code>.
-            </AlertDescription>
-          </Alert>
-
-          <div className="flex flex-wrap items-center gap-3">
-            <input
-              ref={folderInputRef}
-              type="file"
-              multiple
-              // @ts-expect-error webkitdirectory is standard in Chromium/WebKit/Firefox for folder upload
-              webkitdirectory=""
-              className="hidden"
-              onChange={(e) => void handleFolderChange(e)}
-            />
-            <input
-              ref={zipInputRef}
-              type="file"
-              accept=".zip"
-              className="hidden"
-              onChange={(e) => void handleZipChange(e)}
-            />
-            <Button
-              type="button"
-              variant="outline"
-              disabled={stagingBusy}
-              onClick={() => folderInputRef.current?.click()}
-            >
-              <FolderUp className="size-4 mr-1.5" />
-              {stagingBusy ? 'Staging…' : 'Upload task folder'}
-            </Button>
-            <Button type="button" variant="outline" disabled={stagingBusy} onClick={() => zipInputRef.current?.click()}>
-              <UploadCloud className="size-4 mr-1.5" />
-              {stagingBusy ? 'Staging…' : 'Upload .zip archive'}
-            </Button>
+  const renderProposalStatus = () => (
+    <>
+      {draftError && (
+        <div className="space-y-1">
+          <Failed error={draftError.error} />
+          {draftError.nextAction && <div className="text-xs text-muted-foreground">{draftError.nextAction}</div>}
+          <div className="text-[11px] text-muted-foreground">
+            If a draft is refused, the staging folder is cleaned automatically — fix the issue and re-upload your task
+            folder or <code>.zip</code> archive.
           </div>
+        </div>
+      )}
 
-          {stageError && (
-            <div className="space-y-1">
-              <Failed error={stageError.error} />
-              {stageError.nextAction && <div className="text-xs text-muted-foreground">{stageError.nextAction}</div>}
+      {proposal && (
+        <div
+          className="rounded-lg border border-primary/40 bg-primary/5 p-4 space-y-3"
+          data-testid="task-draft-preview"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-xs font-semibold text-foreground">{proposal.summary}</div>
+            <Badge variant="outline" className="font-mono text-[11px]">
+              {proposal.changeId}
+            </Badge>
+          </div>
+          {(proposal.diffLines?.length ?? 0) > 0 && (
+            <div className="rounded border border-border/70 bg-background p-2.5 text-[11px] font-mono space-y-1">
+              {(proposal.diffLines ?? []).map((line) => (
+                <div key={`${line.file}:${line.path}:${line.op}`} className="break-all">
+                  <span className="font-semibold">{line.op}</span> {line.file} ({line.path}):{' '}
+                  {formatDiffValue(line.oldValue, 'old')} → {formatDiffValue(line.newValue, 'new')}
+                </div>
+              ))}
             </div>
           )}
+          {(proposal.caveats?.length ?? 0) > 0 && (
+            <ul className="list-disc pl-5 text-xs text-muted-foreground space-y-1">
+              {(proposal.caveats ?? []).map((c) => (
+                <li key={c}>{c}</li>
+              ))}
+            </ul>
+          )}
+          <div className="flex items-center justify-end gap-2">
+            <Button type="button" variant="outline" size="sm" onClick={() => setProposal(null)}>
+              <ArrowLeft className="size-3.5 mr-1" />
+              Cancel
+            </Button>
+            <Button type="button" size="sm" disabled={confirmBusy} onClick={() => void handleConfirmProposal()}>
+              <CheckCircle2 className="size-3.5 mr-1.5" />
+              {confirmBusy ? 'Starting cap-draft-change…' : 'Confirm & draft change set'}
+            </Button>
+          </div>
+        </div>
+      )}
 
-          {staged && (
-            <div className="rounded-lg border border-border bg-muted/20 p-4 space-y-4" data-testid="staged-task-form">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="text-xs space-y-0.5">
-                  <div className="font-semibold text-foreground">
-                    Staged: <code>{staged.taskName ?? `${staged.suggestedRepo}/${staged.suggestedSlug}`}</code>
-                  </div>
-                  <div className="text-muted-foreground">
-                    {staged.files.length} UTF-8 files · {(staged.totalBytes / 1024).toFixed(1)} KiB · checksum{' '}
-                    <code className="font-mono">{staged.taskChecksum.slice(0, 12)}</code>
-                    {staged.hasMetricsJson ? ' · includes tests/metrics.json' : ''}
-                    {staged.usesFromSessionTemplate ? ' · from-session template' : ''}
-                  </div>
-                </div>
-                <Badge variant="outline" className="text-[11px]">
-                  Not proven yet (static scan only)
-                </Badge>
+      {launched && (
+        <div className="space-y-2">
+          <DraftRunWatch
+            run={launched.runId}
+            initialChangeId={launched.changeId}
+            initialUrl={launched.url}
+            onDone={() => void loadSuites()}
+          />
+          <div className="text-[11px] text-muted-foreground">
+            If <code>cap-draft-change</code> refuses this upload, the staging folder is cleaned automatically — fix the
+            reported issue and re-upload your task folder or <code>.zip</code> archive.
+          </div>
+          {safeRelativeChangeUrl(launched.changeUrl) && (
+            <div className="text-xs">
+              <Link to={safeRelativeChangeUrl(launched.changeUrl)!} className="underline font-medium text-primary">
+                Open {launched.changeUrl} to Plan, Approve &amp; Apply
+              </Link>
+            </div>
+          )}
+        </div>
+      )}
+    </>
+  );
+
+  return (
+    <div className="space-y-4" data-testid="benchmark-task-upload-section">
+      {/* ---- Bring Your Own Benchmark upload dialog (opened via + Upload task) ---- */}
+      <Dialog open={uploadDialogOpen} onOpenChange={setUploadDialogOpen}>
+        <DialogContent className="sm:max-w-3xl max-h-[85vh] overflow-y-auto overflow-x-hidden">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <UploadCloud className="size-4 text-primary" />
+              Upload benchmark task (Bring Your Own Benchmark)
+            </DialogTitle>
+            <DialogDescription>
+              Import a hand-built Harbor task through a governed change set — into the active default general suite for
+              holistic harness evaluation, or a separate opt-in targeted suite when testing a specific tool, skill, or
+              MCP server.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-4">
+            <Alert data-testid="utf8-text-only-notice">
+              <AlertTriangle className="size-4 text-warning-foreground" />
+              <AlertTitle className="text-xs font-semibold">UTF-8 text-only tasks (no binary files)</AlertTitle>
+              <AlertDescription className="text-xs leading-relaxed">
+                Uploaded benchmark tasks must contain <strong>UTF-8 text files only</strong> (max 128 files, 1 MB per
+                file, 3 MB total / 4 MB <code>.zip</code>). Binary files (for example a <code>repo.tar.gz</code> archive
+                in <code>environment/</code>) are refused by design — generate binary fixtures inside{' '}
+                <code>environment/Dockerfile</code> instead. Required files: <code>task.toml</code>,{' '}
+                <code>instruction.md</code>, <code>environment/Dockerfile</code>, <code>tests/test.sh</code>,{' '}
+                <code>solution/solve.sh</code>.
+              </AlertDescription>
+            </Alert>
+
+            <div className="flex flex-wrap items-center gap-3">
+              <input
+                ref={folderInputRef}
+                type="file"
+                multiple
+                // @ts-expect-error webkitdirectory is standard in Chromium/WebKit/Firefox for folder upload
+                webkitdirectory=""
+                className="hidden"
+                onChange={(e) => void handleFolderChange(e)}
+              />
+              <input
+                ref={zipInputRef}
+                type="file"
+                accept=".zip"
+                className="hidden"
+                onChange={(e) => void handleZipChange(e)}
+              />
+              <Button
+                type="button"
+                variant="outline"
+                disabled={stagingBusy}
+                onClick={() => folderInputRef.current?.click()}
+              >
+                <FolderUp className="size-4 mr-1.5" />
+                {stagingBusy ? 'Staging…' : 'Upload task folder'}
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                disabled={stagingBusy}
+                onClick={() => zipInputRef.current?.click()}
+              >
+                <UploadCloud className="size-4 mr-1.5" />
+                {stagingBusy ? 'Staging…' : 'Upload .zip archive'}
+              </Button>
+            </div>
+
+            {stageError && (
+              <div className="space-y-1">
+                <Failed error={stageError.error} />
+                {stageError.nextAction && <div className="text-xs text-muted-foreground">{stageError.nextAction}</div>}
               </div>
+            )}
 
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                <div className="space-y-1">
-                  <label htmlFor="byob-task-repo" className="text-xs font-medium text-foreground">
-                    Task repo folder
-                  </label>
-                  <input
-                    id="byob-task-repo"
-                    type="text"
-                    value={taskRepo}
-                    onChange={(e) => setTaskRepo(e.target.value)}
-                    className="w-full rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs h-8"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label htmlFor="byob-task-slug" className="text-xs font-medium text-foreground">
-                    Task slug
-                  </label>
-                  <input
-                    id="byob-task-slug"
-                    type="text"
-                    value={taskSlug}
-                    onChange={(e) => setTaskSlug(e.target.value)}
-                    className="w-full rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs h-8"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label htmlFor="byob-change-id" className="text-xs font-medium text-foreground">
-                    Change ID
-                  </label>
-                  <input
-                    id="byob-change-id"
-                    type="text"
-                    value={changeId}
-                    onChange={(e) => setChangeId(e.target.value)}
-                    className="w-full rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs h-8"
-                  />
-                </div>
-              </div>
-
-              {/* Suite destination choice: holistic general default vs separate opt-in targeted */}
-              <fieldset className="space-y-2 rounded-md border border-border/80 bg-background p-3">
-                <legend className="px-1 text-xs font-semibold text-foreground">Suite placement</legend>
-                <div className="space-y-2 text-xs">
-                  <label className="flex items-start gap-2 cursor-pointer">
-                    <input
-                      type="radio"
-                      name="suite-destination"
-                      checked={destinationMode === 'general'}
-                      onChange={() => setDestinationMode('general')}
-                      className="mt-0.5"
-                    />
-                    <span>
-                      <strong>Active default / general suite</strong> — holistic benchmark applicable to the harness as
-                      a whole.
-                    </span>
-                  </label>
-                  {destinationMode === 'general' && (
-                    <div className="pl-6 max-w-sm">
-                      <input
-                        type="text"
-                        aria-label="General suite name"
-                        value={generalSuiteName}
-                        onChange={(e) => setGeneralSuiteName(e.target.value)}
-                        placeholder="own-work"
-                        className="w-full rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs h-8"
-                      />
+            {staged && (
+              <div className="rounded-lg border border-border bg-muted/20 p-4 space-y-4" data-testid="staged-task-form">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs space-y-0.5">
+                    <div className="font-semibold text-foreground">
+                      Staged: <code>{staged.taskName ?? `${staged.suggestedRepo}/${staged.suggestedSlug}`}</code>
                     </div>
-                  )}
-
-                  <label className="flex items-start gap-2 cursor-pointer">
-                    <input
-                      type="radio"
-                      name="suite-destination"
-                      checked={destinationMode === 'targeted'}
-                      onChange={() => setDestinationMode('targeted')}
-                      className="mt-0.5"
-                    />
-                    <span>
-                      <strong>Separate opt-in targeted suite</strong> — use ONLY when this benchmark specifically tests
-                      a particular tool, skill, or MCP server (keeps it separate from holistic default evals and easy to
-                      turn off).
-                    </span>
-                  </label>
-                  {destinationMode === 'targeted' && (
-                    <div className="pl-6 max-w-sm">
-                      <input
-                        type="text"
-                        aria-label="Opt-in targeted suite name"
-                        value={targetedSuiteName}
-                        onChange={(e) => setTargetedSuiteName(e.target.value)}
-                        placeholder="e.g. sql-tool-checks"
-                        className="w-full rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs h-8"
-                      />
+                    <div className="text-muted-foreground">
+                      {staged.files.length} UTF-8 files · {(staged.totalBytes / 1024).toFixed(1)} KiB · checksum{' '}
+                      <code className="font-mono">{staged.taskChecksum.slice(0, 12)}</code>
+                      {staged.hasMetricsJson ? ' · includes tests/metrics.json' : ''}
+                      {staged.usesFromSessionTemplate ? ' · from-session template' : ''}
                     </div>
-                  )}
-
-                  <label className="flex items-start gap-2 cursor-pointer">
-                    <input
-                      type="radio"
-                      name="suite-destination"
-                      checked={destinationMode === 'standalone'}
-                      onChange={() => setDestinationMode('standalone')}
-                      className="mt-0.5"
-                    />
-                    <span>
-                      <strong>Standalone task only</strong> — import task files without attaching to a suite yet.
-                    </span>
-                  </label>
+                  </div>
+                  <Badge variant="outline" className="text-[11px]">
+                    Not proven yet (static scan only)
+                  </Badge>
                 </div>
-              </fieldset>
 
-              {targetsActiveDefaultSuite && (
-                <Alert className="border-warning/50 bg-warning/10 py-2" data-testid="active-suite-baseline-warning">
-                  <AlertTriangle className="size-4 text-warning-foreground" />
-                  <AlertTitle className="text-xs font-semibold">
-                    Active default suite baseline notice ({suitesRes?.activeEvalSuite})
-                  </AlertTitle>
-                  <AlertDescription className="text-[11px] leading-relaxed">
-                    {overwriteTask ? (
-                      <>
-                        Replacing this task changes its checksum: prior rolling baselines stop matching it (listed as{' '}
-                        <code>checksum changed</code> and excluded from the delta; fewer than 2 shared tasks reads{' '}
-                        <code>Incomplete</code>), and older named <code>--baseline-run-ids</code> will no longer match{' '}
-                        <code>suite_digest</code>.
-                      </>
-                    ) : (
-                      <>
-                        This new task has no baseline on its first gated runs (listed as <code>added</code> and excluded
-                        from the delta; fewer than 2 shared tasks reads <code>Incomplete</code>), and older named{' '}
-                        <code>--baseline-run-ids</code> will no longer match the updated <code>suite_digest</code>.
-                        2-arm Measure runs compare cleanly on the updated suite.
-                      </>
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                  <div className="space-y-1">
+                    <label htmlFor="byob-task-repo" className="text-xs font-medium text-foreground">
+                      Task repo folder
+                    </label>
+                    <input
+                      id="byob-task-repo"
+                      type="text"
+                      value={taskRepo}
+                      onChange={(e) => setTaskRepo(e.target.value)}
+                      className="w-full rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs h-8"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label htmlFor="byob-task-slug" className="text-xs font-medium text-foreground">
+                      Task slug
+                    </label>
+                    <input
+                      id="byob-task-slug"
+                      type="text"
+                      value={taskSlug}
+                      onChange={(e) => setTaskSlug(e.target.value)}
+                      className="w-full rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs h-8"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label htmlFor="byob-change-id" className="text-xs font-medium text-foreground">
+                      Change ID
+                    </label>
+                    <input
+                      id="byob-change-id"
+                      type="text"
+                      value={changeId}
+                      onChange={(e) => setChangeId(e.target.value)}
+                      className="w-full rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs h-8"
+                    />
+                  </div>
+                </div>
+
+                {/* Suite destination choice: holistic general default vs separate opt-in targeted */}
+                <fieldset className="space-y-2 rounded-md border border-border/80 bg-background p-3">
+                  <legend className="px-1 text-xs font-semibold text-foreground">Suite placement</legend>
+                  <div className="space-y-2 text-xs">
+                    <label className="flex items-start gap-2 cursor-pointer">
+                      <input
+                        type="radio"
+                        name="suite-destination"
+                        checked={destinationMode === 'general'}
+                        onChange={() => setDestinationMode('general')}
+                        className="mt-0.5"
+                      />
+                      <span>
+                        <strong>Active default / general suite</strong> — holistic benchmark applicable to the harness
+                        as a whole.
+                      </span>
+                    </label>
+                    {destinationMode === 'general' && (
+                      <div className="pl-6 max-w-sm">
+                        <input
+                          type="text"
+                          aria-label="General suite name"
+                          value={generalSuiteName}
+                          onChange={(e) => setGeneralSuiteName(e.target.value)}
+                          placeholder="own-work"
+                          className="w-full rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs h-8"
+                        />
+                      </div>
                     )}
-                  </AlertDescription>
+
+                    <label className="flex items-start gap-2 cursor-pointer">
+                      <input
+                        type="radio"
+                        name="suite-destination"
+                        checked={destinationMode === 'targeted'}
+                        onChange={() => setDestinationMode('targeted')}
+                        className="mt-0.5"
+                      />
+                      <span>
+                        <strong>Separate opt-in targeted suite</strong> — use ONLY when this benchmark specifically
+                        tests a particular tool, skill, or MCP server (keeps it separate from holistic default evals and
+                        easy to turn off).
+                      </span>
+                    </label>
+                    {destinationMode === 'targeted' && (
+                      <div className="pl-6 max-w-sm">
+                        <input
+                          type="text"
+                          aria-label="Opt-in targeted suite name"
+                          value={targetedSuiteName}
+                          onChange={(e) => setTargetedSuiteName(e.target.value)}
+                          placeholder="e.g. sql-tool-checks"
+                          className="w-full rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs h-8"
+                        />
+                      </div>
+                    )}
+
+                    <label className="flex items-start gap-2 cursor-pointer">
+                      <input
+                        type="radio"
+                        name="suite-destination"
+                        checked={destinationMode === 'standalone'}
+                        onChange={() => setDestinationMode('standalone')}
+                        className="mt-0.5"
+                      />
+                      <span>
+                        <strong>Standalone task only</strong> — import task files without attaching to a suite yet.
+                      </span>
+                    </label>
+                  </div>
+                </fieldset>
+
+                {targetsActiveDefaultSuite && (
+                  <Alert className="border-warning/50 bg-warning/10 py-2" data-testid="active-suite-baseline-warning">
+                    <AlertTriangle className="size-4 text-warning-foreground" />
+                    <AlertTitle className="text-xs font-semibold">
+                      Active default suite baseline notice ({suitesRes?.activeEvalSuite})
+                    </AlertTitle>
+                    <AlertDescription className="text-[11px] leading-relaxed">
+                      {overwriteTask ? (
+                        <>
+                          Replacing this task changes its checksum: prior rolling baselines stop matching it (listed as{' '}
+                          <code>checksum changed</code> and excluded from the delta; fewer than 2 shared tasks reads{' '}
+                          <code>Incomplete</code>), and older named <code>--baseline-run-ids</code> will no longer match{' '}
+                          <code>suite_digest</code>.
+                        </>
+                      ) : (
+                        <>
+                          This new task has no baseline on its first gated runs (listed as <code>added</code> and
+                          excluded from the delta; fewer than 2 shared tasks reads <code>Incomplete</code>), and older
+                          named <code>--baseline-run-ids</code> will no longer match the updated{' '}
+                          <code>suite_digest</code>. 2-arm Measure runs compare cleanly on the updated suite.
+                        </>
+                      )}
+                    </AlertDescription>
+                  </Alert>
+                )}
+
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                  <div className="space-y-1">
+                    <label htmlFor="byob-work-type" className="text-xs font-medium text-foreground">
+                      Work type
+                    </label>
+                    <input
+                      id="byob-work-type"
+                      type="text"
+                      value={workType}
+                      onChange={(e) => setWorkType(e.target.value)}
+                      disabled={destinationMode === 'standalone'}
+                      className="w-full rounded-md border border-border bg-background px-2.5 py-1 text-xs h-8"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label htmlFor="byob-margin" className="text-xs font-medium text-foreground">
+                      Margin (0–1)
+                    </label>
+                    <input
+                      id="byob-margin"
+                      type="text"
+                      value={margin}
+                      onChange={(e) => setMargin(e.target.value)}
+                      disabled={destinationMode === 'standalone'}
+                      className="w-full rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs h-8"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label htmlFor="byob-note" className="text-xs font-medium text-foreground">
+                      Change note (optional)
+                    </label>
+                    <input
+                      id="byob-note"
+                      type="text"
+                      value={note}
+                      onChange={(e) => setNote(e.target.value)}
+                      placeholder="Why this benchmark is added"
+                      className="w-full rounded-md border border-border bg-background px-2.5 py-1 text-xs h-8"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                  <div className="space-y-1">
+                    <label htmlFor="byob-covers-skills" className="text-xs font-medium text-foreground">
+                      Covers skills (comma-separated, optional)
+                    </label>
+                    <input
+                      id="byob-covers-skills"
+                      type="text"
+                      value={coversSkills}
+                      onChange={(e) => setCoversSkills(e.target.value)}
+                      className="w-full rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs h-8"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label htmlFor="byob-covers-mcps" className="text-xs font-medium text-foreground">
+                      Covers MCP servers (optional)
+                    </label>
+                    <input
+                      id="byob-covers-mcps"
+                      type="text"
+                      value={coversMcps}
+                      onChange={(e) => setCoversMcps(e.target.value)}
+                      className="w-full rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs h-8"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label htmlFor="byob-covers-harnesses" className="text-xs font-medium text-foreground">
+                      Covers harnesses (optional)
+                    </label>
+                    <input
+                      id="byob-covers-harnesses"
+                      type="text"
+                      value={coversHarnesses}
+                      onChange={(e) => setCoversHarnesses(e.target.value)}
+                      className="w-full rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs h-8"
+                    />
+                  </div>
+                </div>
+
+                <label className="flex items-center gap-2 text-xs cursor-pointer">
+                  <input type="checkbox" checked={overwriteTask} onChange={(e) => setOverwriteTask(e.target.checked)} />
+                  <span>Overwrite if this custom task path already exists in installed inputs</span>
+                </label>
+
+                <div className="flex items-center justify-end gap-2">
+                  <Button
+                    type="button"
+                    disabled={
+                      previewBusy ||
+                      !taskRepo.trim() ||
+                      !taskSlug.trim() ||
+                      (destinationMode === 'targeted' && !targetedSuiteName.trim())
+                    }
+                    onClick={() => void handlePreviewUploadDraft()}
+                  >
+                    {previewBusy ? 'Preparing preview…' : 'Preview governed change set'}
+                  </Button>
+                </div>
+              </div>
+            )}
+
+            {uploadDialogOpen && renderProposalStatus()}
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* ---- Card 2: Suites & Custom Tasks (toggle targeted suites on/off, honest proof badge, remove, + Upload task) ---- */}
+      <Panel
+        title="Suites & custom tasks"
+        description="Review active default suites, opt-in targeted suites, and installed custom tasks. Toggle custom tasks in or out of editable suites, or upload/remove a custom task via a governed change set."
+        source="Installed INPUTS manifest + cap_evals.harbor_trials (oracle/nop proof status), read as you (OBO)"
+        icon={<Layers />}
+        iconTone="neutral"
+        action={
+          <div className="flex items-center gap-1.5">
+            <Button
+              type="button"
+              size="sm"
+              data-testid="open-upload-task-dialog"
+              onClick={() => setUploadDialogOpen(true)}
+            >
+              <Plus className="size-3.5 mr-1" />
+              Upload task
+            </Button>
+            <Button type="button" size="sm" variant="outline" onClick={() => void loadSuites()}>
+              <RefreshCw className="size-3.5 mr-1.5" />
+              Refresh
+            </Button>
+          </div>
+        }
+      >
+        <div className="space-y-4">
+          {!uploadDialogOpen && renderProposalStatus()}
+          {suitesLoading ? (
+            <Loading rows={3} />
+          ) : suitesError ? (
+            <Failed error={suitesError} />
+          ) : !suitesRes ? (
+            <Nothing title="No suite metadata loaded yet." />
+          ) : (
+            <div className="space-y-4">
+              {suitesRes.problem && (
+                <Alert>
+                  <AlertTitle className="text-xs font-semibold">Partial install metadata</AlertTitle>
+                  <AlertDescription className="text-xs">{suitesRes.problem}</AlertDescription>
+                </Alert>
+              )}
+              {suitesRes.proofQueryError && (
+                <Alert className="border-warning/50 bg-warning/10 py-2">
+                  <AlertTriangle className="size-4 text-warning-foreground" />
+                  <AlertTitle className="text-xs font-semibold">Proof status unavailable</AlertTitle>
+                  <AlertDescription className="text-xs">{suitesRes.proofQueryError}</AlertDescription>
                 </Alert>
               )}
 
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                <div className="space-y-1">
-                  <label htmlFor="byob-work-type" className="text-xs font-medium text-foreground">
-                    Work type
-                  </label>
-                  <input
-                    id="byob-work-type"
-                    type="text"
-                    value={workType}
-                    onChange={(e) => setWorkType(e.target.value)}
-                    disabled={destinationMode === 'standalone'}
-                    className="w-full rounded-md border border-border bg-background px-2.5 py-1 text-xs h-8"
-                  />
+              {/* Suite groups summary */}
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+                <div className="rounded-md border border-border p-3 space-y-1.5">
+                  <div className="font-semibold text-foreground">Active default &amp; general suites</div>
+                  {generalSuites.length === 0 ? (
+                    <div className="text-muted-foreground">None</div>
+                  ) : (
+                    generalSuites.map((s) => (
+                      <div key={s.suitePath} className="flex items-center justify-between gap-2">
+                        <code className="break-all">{s.suitePath}</code>
+                        <Badge variant="default" className="text-[10px]">
+                          active
+                        </Badge>
+                      </div>
+                    ))
+                  )}
                 </div>
-                <div className="space-y-1">
-                  <label htmlFor="byob-margin" className="text-xs font-medium text-foreground">
-                    Margin (0–1)
-                  </label>
-                  <input
-                    id="byob-margin"
-                    type="text"
-                    value={margin}
-                    onChange={(e) => setMargin(e.target.value)}
-                    disabled={destinationMode === 'standalone'}
-                    className="w-full rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs h-8"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label htmlFor="byob-note" className="text-xs font-medium text-foreground">
-                    Change note (optional)
-                  </label>
-                  <input
-                    id="byob-note"
-                    type="text"
-                    value={note}
-                    onChange={(e) => setNote(e.target.value)}
-                    placeholder="Why this benchmark is added"
-                    className="w-full rounded-md border border-border bg-background px-2.5 py-1 text-xs h-8"
-                  />
-                </div>
-              </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                <div className="space-y-1">
-                  <label htmlFor="byob-covers-skills" className="text-xs font-medium text-foreground">
-                    Covers skills (comma-separated, optional)
-                  </label>
-                  <input
-                    id="byob-covers-skills"
-                    type="text"
-                    value={coversSkills}
-                    onChange={(e) => setCoversSkills(e.target.value)}
-                    className="w-full rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs h-8"
-                  />
+                <div className="rounded-md border border-border p-3 space-y-1.5">
+                  <div className="font-semibold text-foreground">Opt-in targeted suites</div>
+                  {targetedSuites.length === 0 ? (
+                    <div className="text-muted-foreground">No opt-in targeted suites yet.</div>
+                  ) : (
+                    targetedSuites.map((s) => (
+                      <div key={s.suitePath} className="flex items-center justify-between gap-2">
+                        <code className="break-all">{s.suitePath}</code>
+                        <Badge variant="secondary" className="text-[10px]">
+                          {s.tasks.length} {s.tasks.length === 1 ? 'task' : 'tasks'}
+                        </Badge>
+                      </div>
+                    ))
+                  )}
                 </div>
-                <div className="space-y-1">
-                  <label htmlFor="byob-covers-mcps" className="text-xs font-medium text-foreground">
-                    Covers MCP servers (optional)
-                  </label>
-                  <input
-                    id="byob-covers-mcps"
-                    type="text"
-                    value={coversMcps}
-                    onChange={(e) => setCoversMcps(e.target.value)}
-                    className="w-full rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs h-8"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label htmlFor="byob-covers-harnesses" className="text-xs font-medium text-foreground">
-                    Covers harnesses (optional)
-                  </label>
-                  <input
-                    id="byob-covers-harnesses"
-                    type="text"
-                    value={coversHarnesses}
-                    onChange={(e) => setCoversHarnesses(e.target.value)}
-                    className="w-full rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs h-8"
-                  />
-                </div>
-              </div>
 
-              <label className="flex items-center gap-2 text-xs cursor-pointer">
-                <input type="checkbox" checked={overwriteTask} onChange={(e) => setOverwriteTask(e.target.checked)} />
-                <span>Overwrite if this custom task path already exists in installed inputs</span>
-              </label>
-
-              <div className="flex items-center justify-end gap-2">
-                <Button
-                  type="button"
-                  disabled={
-                    previewBusy ||
-                    !taskRepo.trim() ||
-                    !taskSlug.trim() ||
-                    (destinationMode === 'targeted' && !targetedSuiteName.trim())
-                  }
-                  onClick={() => void handlePreviewUploadDraft()}
-                >
-                  {previewBusy ? 'Preparing preview…' : 'Preview governed change set'}
-                </Button>
-              </div>
-            </div>
-          )}
-
-          {/* Shared proposal preview / confirmation / DraftRunWatch for Upload, Suite Toggle & Remove */}
-          {draftError && (
-            <div className="space-y-1">
-              <Failed error={draftError.error} />
-              {draftError.nextAction && <div className="text-xs text-muted-foreground">{draftError.nextAction}</div>}
-              <div className="text-[11px] text-muted-foreground">
-                If a draft is refused, the staging folder is cleaned automatically — fix the issue and re-upload your
-                task folder or <code>.zip</code> archive.
-              </div>
-            </div>
-          )}
-
-          {proposal && (
-            <div
-              className="rounded-lg border border-primary/40 bg-primary/5 p-4 space-y-3"
-              data-testid="task-draft-preview"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="text-xs font-semibold text-foreground">{proposal.summary}</div>
-                <Badge variant="outline" className="font-mono text-[11px]">
-                  {proposal.changeId}
-                </Badge>
-              </div>
-              {(proposal.diffLines?.length ?? 0) > 0 && (
-                <div className="rounded border border-border/70 bg-background p-2.5 text-[11px] font-mono space-y-1">
-                  {(proposal.diffLines ?? []).map((line) => (
-                    <div key={`${line.file}:${line.path}:${line.op}`} className="break-all">
-                      <span className="font-semibold">{line.op}</span> {line.file} ({line.path}):{' '}
-                      {formatDiffValue(line.oldValue, 'old')} → {formatDiffValue(line.newValue, 'new')}
+                <div className="rounded-md border border-border p-3 space-y-1.5">
+                  <div className="font-semibold text-foreground">Shipped release suites</div>
+                  {shippedSuites.map((s) => (
+                    <div key={s.suitePath} className="flex items-center justify-between gap-2">
+                      <code className="break-all">{s.suitePath}</code>
+                      <Badge variant="outline" className="text-[10px]">
+                        release
+                      </Badge>
                     </div>
                   ))}
                 </div>
-              )}
-              {(proposal.caveats?.length ?? 0) > 0 && (
-                <ul className="list-disc pl-5 text-xs text-muted-foreground space-y-1">
-                  {(proposal.caveats ?? []).map((c) => (
-                    <li key={c}>{c}</li>
-                  ))}
-                </ul>
-              )}
-              <div className="flex items-center justify-end gap-2">
-                <Button type="button" variant="outline" size="sm" onClick={() => setProposal(null)}>
-                  <ArrowLeft className="size-3.5 mr-1" />
-                  Cancel
-                </Button>
-                <Button type="button" size="sm" disabled={confirmBusy} onClick={() => void handleConfirmProposal()}>
-                  <CheckCircle2 className="size-3.5 mr-1.5" />
-                  {confirmBusy ? 'Starting cap-draft-change…' : 'Confirm & draft change set'}
-                </Button>
               </div>
-            </div>
-          )}
 
-          {launched && (
-            <div className="space-y-2">
-              <DraftRunWatch
-                run={launched.runId}
-                initialChangeId={launched.changeId}
-                initialUrl={launched.url}
-                onDone={() => void loadSuites()}
-              />
-              <div className="text-[11px] text-muted-foreground">
-                If <code>cap-draft-change</code> refuses this upload, the staging folder is cleaned automatically — fix
-                the reported issue and re-upload your task folder or <code>.zip</code> archive.
-              </div>
-              {safeRelativeChangeUrl(launched.changeUrl) && (
-                <div className="text-xs">
-                  <Link to={safeRelativeChangeUrl(launched.changeUrl)!} className="underline font-medium text-primary">
-                    Open {launched.changeUrl} to Plan, Approve &amp; Apply
-                  </Link>
+              {/* Installed custom tasks table */}
+              {suitesRes.customTasks.length === 0 ? (
+                <Nothing title="No custom benchmark tasks are installed yet." />
+              ) : (
+                <div className="w-full overflow-x-auto">
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead>Task</TableHead>
+                        <TableHead>Checksum</TableHead>
+                        <TableHead>Proof status</TableHead>
+                        <TableHead>Suites (toggle on/off)</TableHead>
+                        <TableHead className="text-right">Actions</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {suitesRes.customTasks.map((task) => (
+                        <TableRow key={task.taskRelPath}>
+                          <TableCell className="text-xs whitespace-normal break-words max-w-[240px]">
+                            <div className="font-mono font-medium text-foreground">
+                              {task.taskName ?? task.taskRelPath}
+                            </div>
+                            <div className="font-mono text-[11px] text-muted-foreground">{task.taskRelPath}</div>
+                          </TableCell>
+                          <TableCell className="font-mono text-[11px] text-muted-foreground">
+                            {task.taskChecksum.slice(0, 12)}
+                          </TableCell>
+                          <TableCell className="whitespace-normal">
+                            {task.proofStatus === 'proven' ? (
+                              <StatusBadge tone="good">Proven (oracle + nop)</StatusBadge>
+                            ) : (
+                              <div className="space-y-0.5">
+                                <StatusBadge tone="warn">Not proven</StatusBadge>
+                                <div className="text-[10px] text-muted-foreground">
+                                  oracle {task.oraclePassed ? 'pass' : 'missing'} · nop{' '}
+                                  {task.nopFailed ? 'fail' : 'missing'}
+                                </div>
+                              </div>
+                            )}
+                          </TableCell>
+                          <TableCell className="text-xs whitespace-normal max-w-[240px]">
+                            <div className="flex flex-wrap gap-1.5">
+                              {editableSuites.length === 0 ? (
+                                <span className="text-muted-foreground">No editable env suites</span>
+                              ) : (
+                                editableSuites.map((s) => {
+                                  const included = s.tasks.includes(task.taskRelPath);
+                                  const isLastInActive = included && s.isActiveDefault && s.tasks.length <= 1;
+                                  return (
+                                    <Button
+                                      key={`${task.taskRelPath}-${s.suitePath}`}
+                                      type="button"
+                                      size="sm"
+                                      variant={included ? 'secondary' : 'outline'}
+                                      className="h-auto min-h-6 py-0.5 px-2 text-[11px] font-mono whitespace-normal text-left"
+                                      disabled={previewBusy || isLastInActive}
+                                      title={
+                                        isLastInActive
+                                          ? 'Cannot disable the last remaining task in the active default suite'
+                                          : included
+                                            ? `Disable ${task.taskSlug} in ${s.suiteName}`
+                                            : `Enable ${task.taskSlug} in ${s.suiteName}`
+                                      }
+                                      onClick={() => void handleToggleTaskInSuite(task, s, !included)}
+                                    >
+                                      {included ? `Disable in ${s.suiteName}` : `Enable in ${s.suiteName}`}
+                                    </Button>
+                                  );
+                                })
+                              )}
+                            </div>
+                          </TableCell>
+                          <TableCell className="text-right whitespace-nowrap">
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              disabled={previewBusy}
+                              onClick={() => void handleRemoveTask(task)}
+                            >
+                              <Trash2 className="size-3.5 mr-1" />
+                              Remove task
+                            </Button>
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
                 </div>
               )}
             </div>
           )}
         </div>
-      </Panel>
-
-      {/* ---- Card 2: Suites & Custom Tasks (toggle targeted suites on/off, honest proof badge, remove) ---- */}
-      <Panel
-        title="Suites & custom tasks"
-        description="Review active default suites, opt-in targeted suites, and installed custom tasks. Toggle custom tasks in or out of editable suites, or remove a custom task via a governed change set."
-        source="Installed INPUTS manifest + cap_evals.harbor_trials (oracle/nop proof status), read as you (OBO)"
-        icon={<Layers />}
-        iconTone="neutral"
-        action={
-          <Button type="button" size="sm" variant="outline" onClick={() => void loadSuites()}>
-            <RefreshCw className="size-3.5 mr-1.5" />
-            Refresh
-          </Button>
-        }
-      >
-        {suitesLoading ? (
-          <Loading rows={3} />
-        ) : suitesError ? (
-          <Failed error={suitesError} />
-        ) : !suitesRes ? (
-          <Nothing title="No suite metadata loaded yet." />
-        ) : (
-          <div className="space-y-4">
-            {suitesRes.problem && (
-              <Alert>
-                <AlertTitle className="text-xs font-semibold">Partial install metadata</AlertTitle>
-                <AlertDescription className="text-xs">{suitesRes.problem}</AlertDescription>
-              </Alert>
-            )}
-            {suitesRes.proofQueryError && (
-              <Alert className="border-warning/50 bg-warning/10 py-2">
-                <AlertTriangle className="size-4 text-warning-foreground" />
-                <AlertTitle className="text-xs font-semibold">Proof status unavailable</AlertTitle>
-                <AlertDescription className="text-xs">{suitesRes.proofQueryError}</AlertDescription>
-              </Alert>
-            )}
-
-            {/* Suite groups summary */}
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
-              <div className="rounded-md border border-border p-3 space-y-1.5">
-                <div className="font-semibold text-foreground">Active default &amp; general suites</div>
-                {generalSuites.length === 0 ? (
-                  <div className="text-muted-foreground">None</div>
-                ) : (
-                  generalSuites.map((s) => (
-                    <div key={s.suitePath} className="flex items-center justify-between gap-2">
-                      <code className="break-all">{s.suitePath}</code>
-                      <Badge variant="default" className="text-[10px]">
-                        active
-                      </Badge>
-                    </div>
-                  ))
-                )}
-              </div>
-
-              <div className="rounded-md border border-border p-3 space-y-1.5">
-                <div className="font-semibold text-foreground">Opt-in targeted suites</div>
-                {targetedSuites.length === 0 ? (
-                  <div className="text-muted-foreground">No opt-in targeted suites yet.</div>
-                ) : (
-                  targetedSuites.map((s) => (
-                    <div key={s.suitePath} className="flex items-center justify-between gap-2">
-                      <code className="break-all">{s.suitePath}</code>
-                      <Badge variant="secondary" className="text-[10px]">
-                        {s.tasks.length} {s.tasks.length === 1 ? 'task' : 'tasks'}
-                      </Badge>
-                    </div>
-                  ))
-                )}
-              </div>
-
-              <div className="rounded-md border border-border p-3 space-y-1.5">
-                <div className="font-semibold text-foreground">Shipped release suites</div>
-                {shippedSuites.map((s) => (
-                  <div key={s.suitePath} className="flex items-center justify-between gap-2">
-                    <code className="break-all">{s.suitePath}</code>
-                    <Badge variant="outline" className="text-[10px]">
-                      release
-                    </Badge>
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            {/* Installed custom tasks table */}
-            {suitesRes.customTasks.length === 0 ? (
-              <Nothing title="No custom benchmark tasks are installed yet." />
-            ) : (
-              <Table>
-                <TableHeader>
-                  <TableRow>
-                    <TableHead>Task</TableHead>
-                    <TableHead>Checksum</TableHead>
-                    <TableHead>Proof status</TableHead>
-                    <TableHead>Suites (toggle on/off)</TableHead>
-                    <TableHead className="text-right">Actions</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {suitesRes.customTasks.map((task) => (
-                    <TableRow key={task.taskRelPath}>
-                      <TableCell className="text-xs">
-                        <div className="font-mono font-medium text-foreground">{task.taskName ?? task.taskRelPath}</div>
-                        <div className="font-mono text-[11px] text-muted-foreground">{task.taskRelPath}</div>
-                      </TableCell>
-                      <TableCell className="font-mono text-[11px] text-muted-foreground">
-                        {task.taskChecksum.slice(0, 12)}
-                      </TableCell>
-                      <TableCell>
-                        {task.proofStatus === 'proven' ? (
-                          <StatusBadge tone="good">Proven (oracle + nop)</StatusBadge>
-                        ) : (
-                          <div className="space-y-0.5">
-                            <StatusBadge tone="warn">Not proven</StatusBadge>
-                            <div className="text-[10px] text-muted-foreground">
-                              oracle {task.oraclePassed ? 'pass' : 'missing'} · nop{' '}
-                              {task.nopFailed ? 'fail' : 'missing'}
-                            </div>
-                          </div>
-                        )}
-                      </TableCell>
-                      <TableCell className="text-xs">
-                        <div className="flex flex-wrap gap-1.5">
-                          {editableSuites.length === 0 ? (
-                            <span className="text-muted-foreground">No editable env suites</span>
-                          ) : (
-                            editableSuites.map((s) => {
-                              const included = s.tasks.includes(task.taskRelPath);
-                              const isLastInActive = included && s.isActiveDefault && s.tasks.length <= 1;
-                              return (
-                                <Button
-                                  key={`${task.taskRelPath}-${s.suitePath}`}
-                                  type="button"
-                                  size="sm"
-                                  variant={included ? 'secondary' : 'outline'}
-                                  className="h-6 px-2 text-[11px] font-mono"
-                                  disabled={previewBusy || isLastInActive}
-                                  title={
-                                    isLastInActive
-                                      ? 'Cannot disable the last remaining task in the active default suite'
-                                      : included
-                                        ? `Disable ${task.taskSlug} in ${s.suiteName}`
-                                        : `Enable ${task.taskSlug} in ${s.suiteName}`
-                                  }
-                                  onClick={() => void handleToggleTaskInSuite(task, s, !included)}
-                                >
-                                  {included ? `Disable in ${s.suiteName}` : `Enable in ${s.suiteName}`}
-                                </Button>
-                              );
-                            })
-                          )}
-                        </div>
-                      </TableCell>
-                      <TableCell className="text-right">
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="outline"
-                          disabled={previewBusy}
-                          onClick={() => void handleRemoveTask(task)}
-                        >
-                          <Trash2 className="size-3.5 mr-1" />
-                          Remove task
-                        </Button>
-                      </TableCell>
-                    </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
-            )}
-          </div>
-        )}
       </Panel>
     </div>
   );

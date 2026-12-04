@@ -35,6 +35,9 @@ vi.mock('@databricks/appkit-ui/react', () => {
     EmptyDescription: passthrough('div'),
     EmptyHeader: passthrough('div'),
     EmptyTitle: passthrough('div'),
+    Popover: passthrough('div'),
+    PopoverContent: passthrough('div'),
+    PopoverTrigger: ({ children }: { children?: ReactNode }) => <>{children}</>,
     Skeleton: passthrough('div'),
     Table: passthrough('table'),
     TableBody: passthrough('tbody'),
@@ -176,7 +179,7 @@ describe('EvalsPage (III-4 & III-6)', () => {
     expect(html.toLowerCase()).not.toContain('pareto');
   });
 
-  it('renders Deterministic Failure Clusters with <U+XXXX> escaping and Send to Benchmarks wizard link', () => {
+  it('Q3: replaces duplicate Deterministic Failure Clusters table with a one-line link to Value', () => {
     queryState.set('integrity_summary', okState([{ trials_scanned: 0, hack: 0, suspicious: 0, no_trajectory: 0 }]));
     queryState.set(
       'quality_summary',
@@ -185,25 +188,6 @@ describe('EvalsPage (III-4 & III-6)', () => {
     queryState.set('gate_results', okState([]));
     queryState.set('eval_arm_latency', okState([]));
     queryState.set('eval_runs', okState([]));
-    queryState.set(
-      'session_failure_clusters',
-      okState([
-        {
-          rule: 'tool_error',
-          harness: 'claude-code',
-          tool_signature: 'Bash',
-          session_count: 12,
-          latest_at: '2026-11-30T02:00:00Z',
-        },
-        {
-          rule: 'looped\u200B',
-          harness: 'claude-code',
-          tool_signature: 'Bash, Read\uE001',
-          session_count: 7,
-          latest_at: '2026-11-30T01:00:00Z',
-        },
-      ])
-    );
 
     const html = renderToStaticMarkup(
       <MemoryRouter>
@@ -211,23 +195,20 @@ describe('EvalsPage (III-4 & III-6)', () => {
       </MemoryRouter>
     );
 
-    expect(html).toContain('Deterministic Failure Clusters');
-    expect(html).toContain('/benchmarks?rule=tool_error&amp;harness=claude-code');
-    expect(html).toContain('>Send to Benchmarks wizard</a>');
-    expect(html).toContain('looped&lt;U+200B&gt;');
-    expect(html).toContain('Read&lt;U+E001&gt;');
-    expect(html).toContain('Send to Benchmarks wizard');
-    expect(html).toContain('Rule name contains unsupported characters');
-    expect(html).not.toContain('%E2%80%8B');
+    expect(html).toContain('data-testid="evals-failure-clusters-link"');
+    expect(html).toContain('Deterministic failure clusters');
+    expect(html).toContain('href="/"');
+    expect(html).toContain('View on Value');
+    expect(html).not.toContain('Send to Benchmarks wizard');
+    expect(html).not.toContain('Tool signature');
   });
 
-  it('fresh install, no data: renders clean empty states for empty harbor_trials, harbor_gate_results, and session_review clusters', () => {
+  it('fresh install, no data: renders clean empty states for empty harbor_trials and harbor_gate_results', () => {
     queryState.set('integrity_summary', okState([]));
     queryState.set('quality_summary', okState([]));
     queryState.set('gate_results', okState([]));
     queryState.set('eval_arm_latency', okState([]));
     queryState.set('eval_runs', okState([]));
-    queryState.set('session_failure_clusters', okState([]));
 
     const html = renderToStaticMarkup(
       <MemoryRouter>
@@ -235,8 +216,7 @@ describe('EvalsPage (III-4 & III-6)', () => {
       </MemoryRouter>
     );
 
-    expect(html).toContain('Deterministic Failure Clusters');
-    expect(html).toContain('No flagged session clusters recorded yet');
+    expect(html).toContain('View on Value');
     expect(html).not.toContain('$0');
     expect(html).not.toContain('metric.');
   });
@@ -736,8 +716,81 @@ describe('EvalsPage (III-4 & III-6)', () => {
 });
 
 import { escapeInvisibleChars as _escapeInvisibleLensCf } from '../lib/format';
+import { coerceAnalyticsRows } from '../lib/query-coercion';
 describe('escapeInvisibleChars Cf coverage (U+FFF9)', () => {
   it('escapes Cf characters outside Default_Ignorable_Code_Point such as U+FFF9', () => {
     expect(_escapeInvisibleLensCf('flag\ufff9x')).toBe('flag<U+FFF9>x');
+  });
+});
+
+describe('D5c(b): Evals rendering of JSON-text ARRAY reasons', () => {
+  it('coerces gate_results JSON-text reasons and renders clean reason lines instead of raw ["..."] JSON', () => {
+    queryState.set('integrity_summary', okState([]));
+    queryState.set('quality_summary', okState([]));
+    queryState.set('eval_arm_latency', okState([]));
+    queryState.set('eval_runs', okState([]));
+    const coerced = coerceAnalyticsRows('gate_results', [
+      {
+        run_id: 'job-json-reasons-1',
+        harness: 'claude-code',
+        model: 'system.ai.claude-sonnet-4-5',
+        suite: 'suites/starter.yaml',
+        variant: 'candidate',
+        trigger: 'manual',
+        verdict: 'regression',
+        reasons: '["pass@1 dropped 25pp below baseline","stable task extract-elf failed"]',
+        stable_tasks_broken: '["extract-elf"]',
+        mde: '0.15',
+        pass_at_1: '0.50',
+        baseline_pass_at_1: '0.75',
+        delta: '-0.25',
+        ci_low: '-0.40',
+        ci_high: '-0.10',
+        tasks: '10',
+        valid_trials: '30',
+        excluded_trials: '0',
+        gated_at: '2026-12-04T04:00:00Z',
+        comparison: null,
+        arm: null,
+        est_list_cost_per_success: '0.50',
+        card_verdict: 'broken',
+        card_better: 'false',
+        card_costs_more: 'false',
+        card_broken_kinds: 'stable_task',
+        card_incomplete_kinds: '',
+        card_margin: '0.10',
+        card_basis: 'ci',
+        measurement_group: null,
+        suite_role: 'guard',
+        launch_mode: null,
+        pre_registered_claim: null,
+        planned_power: null,
+        guard_catch_15pt: null,
+        sample_seed: null,
+        sample_draws: null,
+        measurement_group_roles: null,
+        false_approve_rate: null,
+        false_block_rate: null,
+        guard_false_alarm_rate: null,
+        card_tie_kind: null,
+        card_tie_task: null,
+        card_tie_score: null,
+        card_tie_n: null,
+        card_tie_n_min: null,
+        card_tie_margin_points: null,
+      },
+    ] as never);
+    queryState.set('gate_results', okState(coerced ?? []));
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <EvalsPage />
+      </MemoryRouter>
+    );
+
+    expect(html).toContain('pass@1 dropped 25pp below baseline');
+    expect(html).toContain('stable task extract-elf failed');
+    expect(html).not.toContain('[&quot;pass@1');
+    expect(html).not.toContain('["pass@1');
   });
 });

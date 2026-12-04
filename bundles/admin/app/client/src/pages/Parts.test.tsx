@@ -63,6 +63,9 @@ vi.mock('@databricks/appkit-ui/react', () => ({
   EmptyDescription: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
   EmptyHeader: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
   EmptyTitle: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  Popover: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  PopoverContent: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  PopoverTrigger: ({ children }: { children?: ReactNode }) => <>{children}</>,
   Input: ({
     value,
     onChange,
@@ -605,6 +608,16 @@ describe('PartsPage (/parts) — fresh install, drift badge, zero-token form, Me
 
     expect(dom.container.textContent).toContain(DRIFT_BADGE_LABEL);
     expect(dom.container.textContent).toContain('system.ai.databricks-claude-opus-4-6');
+    // D7: When any row has drift, the 4-column diff view appears (with "Matches live" for non-drifted rows)
+    const driftTable = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('data-testid') === 'models-services-table'
+    )[0];
+    const driftHeaders = findElements(driftTable, (el) => el.tagName === 'TH').map((el) =>
+      (el.textContent ?? '').trim()
+    );
+    expect(driftHeaders).toEqual(['Service & status', 'Live UC routing', 'Repo / applied routing', 'Actions']);
+    expect(driftTable.textContent).toContain('Matches live');
 
     // Click "Measure it first" on coding_default -> cost-preview MUST query LIVE Opus, never repo Sonnet!
     await act(async () => {
@@ -1029,14 +1042,14 @@ describe('PartsPage (/parts) — fresh install, drift badge, zero-token form, Me
     expect(modelsTab.textContent).not.toContain('Edit model access');
     expect(modelsTab.textContent).not.toContain('Offer system.ai model');
 
-    // Models table has exact 4 columns and bounded widths so 3 visible buttons fit within 1280px without horizontal scroll
+    // D7: When no row has drift, Models table renders 3 columns (Service & status, Routing, Actions) with no duplicate routing column
     const modelsTable = findElements(
       dom.container,
       (el) => el.getAttribute?.('data-testid') === 'models-services-table'
     )[0];
     expect(modelsTable).toBeDefined();
     const headers = findElements(modelsTable, (el) => el.tagName === 'TH').map((el) => (el.textContent ?? '').trim());
-    expect(headers).toEqual(['Service & status', 'Live UC routing', 'Repo / applied routing', 'Actions']);
+    expect(headers).toEqual(['Service & status', 'Routing', 'Actions']);
 
     const actionsHeader = findElements(
       modelsTable,
@@ -1058,12 +1071,12 @@ describe('PartsPage (/parts) — fresh install, drift badge, zero-token form, Me
     );
     expect(rowActionLabels).toEqual(['Kill / Restore', 'Roll back to earlier version', 'Measure it first']);
 
-    // Verify sum of max-widths across all 4 columns fits inside a 1280px viewport (~1010px content width with sidebar open)
+    // Verify sum of max-widths across all 3 columns fits inside a 1280px viewport
     const firstRowCells = findElements(
       findElements(modelsTable, (el) => el.tagName === 'TR')[1],
       (el) => el.tagName === 'TD'
     );
-    expect(firstRowCells).toHaveLength(4);
+    expect(firstRowCells).toHaveLength(3);
     const totalMaxPx = firstRowCells.reduce((sum, td) => {
       const m = /max-w-\[(\d+)px\]/.exec(td.getAttribute?.('class') ?? '');
       expect(m, 'every Models table column should cap width so Actions stay visible at 1280px').not.toBeNull();

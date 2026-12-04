@@ -136,54 +136,65 @@ function ModelUsagePanel() {
         empty={PAGE_PLAIN_COPY.models.usageEmptyState}
       >
         {(rows) => (
-          <Table>
-            <TableHeader>
-              <TableRow className="bg-muted/35 hover:bg-muted/35">
-                <TableHead className="pl-4">Service</TableHead>
-                <TableHead className="text-right">Requests</TableHead>
-                <TableHead className="text-right">2xx</TableHead>
-                <TableHead className="text-right">429</TableHead>
-                <TableHead className="text-right">5xx</TableHead>
-                <TableHead className="text-right">Worst daily p95</TableHead>
-                <TableHead className="text-right">Callers</TableHead>
-                <TableHead className="pr-4 text-right">List cost</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {rows.map((r) => (
-                <TableRow key={r.service_name}>
-                  <TableCell className="pl-4 font-mono text-xs font-medium">{shortModel(r.service_name)}</TableCell>
-                  <TableCell className="text-right tabular-nums">{count(r.requests)}</TableCell>
-                  <TableCell className="text-right tabular-nums">{ratio(r.succeeded, r.requests)}</TableCell>
-                  <TableCell
-                    className={
-                      Number(r.throttled) > 0
-                        ? 'text-right tabular-nums font-medium text-warning-foreground'
-                        : 'text-right tabular-nums text-muted-foreground'
-                    }
-                  >
-                    {count(r.throttled)}
-                  </TableCell>
-                  <TableCell
-                    className={
-                      Number(r.server_errors) > 0
-                        ? 'text-right tabular-nums font-medium text-destructive'
-                        : 'text-right tabular-nums text-muted-foreground'
-                    }
-                  >
-                    {count(r.server_errors)}
-                  </TableCell>
-                  <TableCell className="text-right tabular-nums">
-                    {r.worst_daily_p95_ms === null ? '—' : `${(Number(r.worst_daily_p95_ms) / 1000).toFixed(1)} s`}
-                  </TableCell>
-                  <TableCell className="text-right tabular-nums">{count(r.requesters)}</TableCell>
-                  <TableCell className="pr-4 text-right font-medium tabular-nums">
-                    {money(r.list_cost, r.currency_code)}
-                  </TableCell>
+          <div className="w-full overflow-x-auto">
+            <Table data-testid="model-usage-table">
+              <TableHeader>
+                <TableRow className="bg-muted/35 hover:bg-muted/35">
+                  <TableHead className="pl-4 text-xs">Service</TableHead>
+                  <TableHead className="px-2 text-right text-xs">Requests</TableHead>
+                  <TableHead className="px-2 text-right text-xs">2xx</TableHead>
+                  <TableHead className="px-2 text-right text-xs">429</TableHead>
+                  <TableHead className="px-2 text-right text-xs">5xx</TableHead>
+                  <TableHead className="px-2 text-right text-xs">Worst p95</TableHead>
+                  <TableHead className="px-2 text-right text-xs">Callers</TableHead>
+                  <TableHead className="pl-2 pr-4 text-right text-xs">List cost</TableHead>
                 </TableRow>
-              ))}
-            </TableBody>
-          </Table>
+              </TableHeader>
+              <TableBody>
+                {rows.map((r) => (
+                  <TableRow key={r.service_name}>
+                    <TableCell
+                      className="pl-4 pr-2 font-mono text-xs font-medium max-w-[200px] truncate"
+                      title={r.service_name}
+                    >
+                      {shortModel(r.service_name)}
+                    </TableCell>
+                    <TableCell className="px-2 text-right text-xs tabular-nums">{count(r.requests)}</TableCell>
+                    <TableCell className="px-2 text-right text-xs tabular-nums">
+                      {ratio(r.succeeded, r.requests)}
+                    </TableCell>
+                    <TableCell
+                      className={
+                        (r.throttled ?? 0) > 0
+                          ? 'px-2 text-right text-xs tabular-nums font-medium text-warning-foreground'
+                          : 'px-2 text-right text-xs tabular-nums text-muted-foreground'
+                      }
+                    >
+                      {count(r.throttled)}
+                    </TableCell>
+                    <TableCell
+                      className={
+                        (r.server_errors ?? 0) > 0
+                          ? 'px-2 text-right text-xs tabular-nums font-medium text-destructive'
+                          : 'px-2 text-right text-xs tabular-nums text-muted-foreground'
+                      }
+                    >
+                      {count(r.server_errors)}
+                    </TableCell>
+                    <TableCell className="px-2 text-right text-xs tabular-nums">
+                      {r.worst_daily_p95_ms === null || r.worst_daily_p95_ms === undefined
+                        ? '—'
+                        : `${(r.worst_daily_p95_ms / 1000).toFixed(1)} s`}
+                    </TableCell>
+                    <TableCell className="px-2 text-right text-xs tabular-nums">{count(r.requesters)}</TableCell>
+                    <TableCell className="pl-2 pr-4 text-right text-xs font-medium tabular-nums">
+                      {money(r.list_cost, r.currency_code)}
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </div>
         )}
       </DataState>
     </Panel>
@@ -436,160 +447,193 @@ export function PartsPage() {
               empty={PAGE_PLAIN_COPY.models.servicesEmptyState}
               hint={PAGE_PLAIN_COPY.models.servicesErrorHint}
             >
-              {(rows) => (
-                <Table data-testid="models-services-table">
-                  <TableHeader>
-                    <TableRow className="bg-muted/35 hover:bg-muted/35">
-                      <TableHead className="pl-4">Service &amp; status</TableHead>
-                      <TableHead>Live UC routing</TableHead>
-                      <TableHead>Repo / applied routing</TableHead>
-                      <TableHead
-                        data-testid="models-actions-header"
-                        className="sticky right-0 z-10 bg-muted/95 backdrop-blur-xs pr-4 text-right whitespace-nowrap shadow-[-6px_0_8px_-6px_rgba(0,0,0,0.12)]"
-                      >
-                        Actions
-                      </TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {rows.map((row) => {
-                      const listedLabels = row.listedInHarnesses.map(agentLabel);
-                      return (
-                        <TableRow key={row.shortName} className="align-top">
-                          <TableCell className="pl-4 space-y-1 max-w-[200px] whitespace-normal">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="font-mono text-xs font-semibold">{row.shortName}</span>
-                              {row.killed ? (
-                                <Badge variant="destructive">Killed</Badge>
-                              ) : row.healthStatus === 'live' ? (
-                                <Badge variant="secondary">Live</Badge>
-                              ) : row.healthStatus === 'uc_only' ? (
-                                <Badge
-                                  variant="outline"
-                                  title="Live in Unity Catalog, not yet listed in developer pickers. Click Measure it first before listing."
-                                >
-                                  Unlisted (ready to eval)
-                                </Badge>
-                              ) : row.healthStatus === 'unknown' ? (
-                                <Badge variant="outline">Unknown</Badge>
-                              ) : (
-                                <Badge variant="outline">Config-only</Badge>
-                              )}
-                              {row.isAdminOnly && <Badge variant="outline">Admin-only</Badge>}
-                              {row.hasDrift && (
-                                <Badge variant="destructive" data-testid={`drift-badge-${row.shortName}`}>
-                                  {DRIFT_BADGE_LABEL}
-                                </Badge>
-                              )}
-                            </div>
-                            {row.live?.owner && (
-                              <div className="text-xs text-muted-foreground">owner {who(row.live.owner)}</div>
-                            )}
-                            {listedLabels.length > 0 && (
-                              <div className="text-xs text-muted-foreground">listed for {listedLabels.join(', ')}</div>
-                            )}
-                            {row.driftSummary && (
-                              <div className="text-[11px] font-mono text-destructive break-all">{row.driftSummary}</div>
-                            )}
-                            {row.live?.error && <div className="text-xs text-destructive">{row.live.error}</div>}
-                          </TableCell>
-
-                          <TableCell className="text-xs space-y-0.5 max-w-[230px] whitespace-normal break-words">
-                            <div className="font-mono font-medium">
-                              {row.live?.destinations.join(', ') || 'not in live UC'}
-                            </div>
-                            <div className="text-muted-foreground">
-                              {row.live?.fallbacks.length
-                                ? `fallback ${row.live.fallbacks.join(', ')}`
-                                : 'no live fallback'}
-                            </div>
-                            {row.pricingDestinationModel && (
-                              <div className="text-[10.5px] text-muted-foreground">
-                                pricing destination: <code className="font-mono">{row.pricingDestinationModel}</code>
+              {(rows) => {
+                const hasAnyRoutingDiff = rows.some((r) => r.hasDrift || !r.live || !r.repo.present);
+                return (
+                  <Table data-testid="models-services-table">
+                    <TableHeader>
+                      <TableRow className="bg-muted/35 hover:bg-muted/35">
+                        <TableHead className="pl-4">Service &amp; status</TableHead>
+                        <TableHead>{hasAnyRoutingDiff ? 'Live UC routing' : 'Routing'}</TableHead>
+                        {hasAnyRoutingDiff && <TableHead>Repo / applied routing</TableHead>}
+                        <TableHead
+                          data-testid="models-actions-header"
+                          className="sticky right-0 z-10 bg-muted/95 backdrop-blur-xs pr-4 text-right whitespace-nowrap shadow-[-6px_0_8px_-6px_rgba(0,0,0,0.12)]"
+                        >
+                          Actions
+                        </TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {rows.map((row) => {
+                        const listedLabels = row.listedInHarnesses.map(agentLabel);
+                        const rowMatchesLive = !row.hasDrift && Boolean(row.live) && row.repo.present;
+                        return (
+                          <TableRow key={row.shortName} className="align-top">
+                            <TableCell className="pl-4 space-y-1 max-w-[200px] whitespace-normal">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="font-mono text-xs font-semibold">{row.shortName}</span>
+                                {row.killed ? (
+                                  <Badge variant="destructive">Killed</Badge>
+                                ) : row.healthStatus === 'live' ? (
+                                  <Badge variant="secondary">Live</Badge>
+                                ) : row.healthStatus === 'uc_only' ? (
+                                  <Badge
+                                    variant="outline"
+                                    title="Live in Unity Catalog, not yet listed in developer pickers. Click Measure it first before listing."
+                                  >
+                                    Unlisted (ready to eval)
+                                  </Badge>
+                                ) : row.healthStatus === 'unknown' ? (
+                                  <Badge variant="outline">Unknown</Badge>
+                                ) : (
+                                  <Badge variant="outline">Config-only</Badge>
+                                )}
+                                {row.isAdminOnly && <Badge variant="outline">Admin-only</Badge>}
+                                {row.hasDrift && (
+                                  <Badge variant="destructive" data-testid={`drift-badge-${row.shortName}`}>
+                                    {DRIFT_BADGE_LABEL}
+                                  </Badge>
+                                )}
                               </div>
-                            )}
-                          </TableCell>
+                              {row.live?.owner && (
+                                <div className="text-xs text-muted-foreground">owner {who(row.live.owner)}</div>
+                              )}
+                              {listedLabels.length > 0 && (
+                                <div className="text-xs text-muted-foreground">
+                                  listed for {listedLabels.join(', ')}
+                                </div>
+                              )}
+                              {row.driftSummary && (
+                                <div className="text-[11px] font-mono text-destructive break-all">
+                                  {row.driftSummary}
+                                </div>
+                              )}
+                              {row.live?.error && <div className="text-xs text-destructive">{row.live.error}</div>}
+                            </TableCell>
 
-                          <TableCell className="text-xs space-y-0.5 max-w-[230px] whitespace-normal break-words">
-                            <div className="font-mono">
-                              {row.repo.present ? row.repo.destinations.join(', ') || '—' : 'not in repo overlay'}
-                            </div>
-                            <div className="text-muted-foreground">
-                              {row.repo.fallbacks.length
-                                ? `fallback ${row.repo.fallbacks.join(', ')}`
-                                : 'no repo fallback'}
-                            </div>
-                            {row.repo.sourceFile && (
-                              <div className="text-[10.5px] text-muted-foreground font-mono">{row.repo.sourceFile}</div>
-                            )}
-                          </TableCell>
+                            <TableCell
+                              className={
+                                hasAnyRoutingDiff
+                                  ? 'text-xs space-y-0.5 max-w-[230px] whitespace-normal break-words'
+                                  : 'text-xs space-y-0.5 max-w-[340px] whitespace-normal break-words'
+                              }
+                            >
+                              <div className="font-mono font-medium">
+                                {row.live?.destinations.join(', ') || 'not in live UC'}
+                              </div>
+                              <div className="text-muted-foreground">
+                                {row.live?.fallbacks.length
+                                  ? `fallback ${row.live.fallbacks.join(', ')}`
+                                  : 'no live fallback'}
+                              </div>
+                              {row.pricingDestinationModel &&
+                                row.pricingDestinationModel !== row.live?.destinations[0] && (
+                                  <div className="text-[10.5px] text-muted-foreground">
+                                    pricing destination:{' '}
+                                    <code className="font-mono">{row.pricingDestinationModel}</code>
+                                  </div>
+                                )}
+                              {!hasAnyRoutingDiff && row.repo.sourceFile && (
+                                <div className="text-[10.5px] text-muted-foreground font-mono">
+                                  {row.repo.sourceFile}
+                                </div>
+                              )}
+                            </TableCell>
 
-                          <TableCell
-                            data-testid={`models-actions-cell-${row.shortName}`}
-                            className="sticky right-0 z-10 bg-card pr-4 text-right min-w-[220px] max-w-[310px] whitespace-normal shadow-[-6px_0_8px_-6px_rgba(0,0,0,0.12)]"
-                          >
-                            <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
-                              <Button
-                                type="button"
-                                variant="outline"
-                                size="sm"
-                                className="h-7 px-2 text-xs"
-                                onClick={() =>
-                                  openQuickEdit({
-                                    kind: row.killed ? 'restore_model_service' : 'kill_model_service',
-                                    service: row.shortName,
-                                  })
-                                }
-                              >
-                                <Power className="size-3 mr-1" />
-                                {row.killed ? 'Restore' : 'Kill / Restore'}
-                              </Button>
-                              <Button
-                                type="button"
-                                variant="outline"
-                                size="sm"
-                                className="h-7 px-2 text-xs"
-                                onClick={() =>
-                                  setRollbackTarget({
-                                    partKind: 'model_service',
-                                    partName: row.shortName,
-                                    label: row.shortName,
-                                  })
-                                }
-                              >
-                                <History className="size-3 mr-1" />
-                                Roll back to earlier version
-                              </Button>
-                              {!row.isAdminOnly && (
+                            {hasAnyRoutingDiff && (
+                              <TableCell className="text-xs space-y-0.5 max-w-[230px] whitespace-normal break-words">
+                                {rowMatchesLive ? (
+                                  <div className="text-muted-foreground">Matches live</div>
+                                ) : (
+                                  <>
+                                    <div className="font-mono">
+                                      {row.repo.present
+                                        ? row.repo.destinations.join(', ') || '—'
+                                        : 'not in repo overlay'}
+                                    </div>
+                                    <div className="text-muted-foreground">
+                                      {row.repo.fallbacks.length
+                                        ? `fallback ${row.repo.fallbacks.join(', ')}`
+                                        : 'no repo fallback'}
+                                    </div>
+                                  </>
+                                )}
+                                {row.repo.sourceFile && (
+                                  <div className="text-[10.5px] text-muted-foreground font-mono">
+                                    {row.repo.sourceFile}
+                                  </div>
+                                )}
+                              </TableCell>
+                            )}
+
+                            <TableCell
+                              data-testid={`models-actions-cell-${row.shortName}`}
+                              className="sticky right-0 z-10 bg-card pr-4 text-right min-w-[220px] max-w-[310px] whitespace-normal shadow-[-6px_0_8px_-6px_rgba(0,0,0,0.12)]"
+                            >
+                              <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
                                 <Button
                                   type="button"
                                   variant="outline"
                                   size="sm"
                                   className="h-7 px-2 text-xs"
                                   onClick={() =>
-                                    setMeasureTarget({
-                                      kind: 'model',
-                                      name: row.shortName,
-                                      candidateValue: row.fqn,
-                                      livePricingModel: row.pricingDestinationModel,
-                                      currentLivePricingModel: currentDefaultLiveModel,
-                                      declaredTaskCount: 0,
-                                      declaredTasks: [],
+                                    openQuickEdit({
+                                      kind: row.killed ? 'restore_model_service' : 'kill_model_service',
+                                      service: row.shortName,
                                     })
                                   }
                                 >
-                                  <FlaskConical className="size-3 mr-1" />
-                                  Measure it first
+                                  <Power className="size-3 mr-1" />
+                                  {row.killed ? 'Restore' : 'Kill / Restore'}
                                 </Button>
-                              )}
-                            </div>
-                          </TableCell>
-                        </TableRow>
-                      );
-                    })}
-                  </TableBody>
-                </Table>
-              )}
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="sm"
+                                  className="h-7 px-2 text-xs"
+                                  onClick={() =>
+                                    setRollbackTarget({
+                                      partKind: 'model_service',
+                                      partName: row.shortName,
+                                      label: row.shortName,
+                                    })
+                                  }
+                                >
+                                  <History className="size-3 mr-1" />
+                                  Roll back to earlier version
+                                </Button>
+                                {!row.isAdminOnly && (
+                                  <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="sm"
+                                    className="h-7 px-2 text-xs"
+                                    onClick={() =>
+                                      setMeasureTarget({
+                                        kind: 'model',
+                                        name: row.shortName,
+                                        candidateValue: row.fqn,
+                                        livePricingModel: row.pricingDestinationModel,
+                                        currentLivePricingModel: currentDefaultLiveModel,
+                                        declaredTaskCount: 0,
+                                        declaredTasks: [],
+                                      })
+                                    }
+                                  >
+                                    <FlaskConical className="size-3 mr-1" />
+                                    Measure it first
+                                  </Button>
+                                )}
+                              </div>
+                            </TableCell>
+                          </TableRow>
+                        );
+                      })}
+                    </TableBody>
+                  </Table>
+                );
+              }}
             </DataState>
           </Panel>
 

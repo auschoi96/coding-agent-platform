@@ -61,9 +61,11 @@ export const REASSURANCE_SOURCE =
   "Based on the kit's access and resource rules; expand the raw envelope below to inspect every resource key.";
 
 // Exact port of ops/cap_kit_ops/envelope.py DESTRUCTIVE, ACCESS_TYPES, and MODULES.
-const DESTRUCTIVE_ACTIONS = new Set(['delete', 'replace', 'recreate', 'forget', 'forget_and_create']);
+export const DESTRUCTIVE_ACTION_NAMES = ['delete', 'replace', 'recreate', 'forget', 'forget_and_create'] as const;
+const DESTRUCTIVE_ACTIONS = new Set<string>(DESTRUCTIVE_ACTION_NAMES);
 const ACCESS_TYPES_RE =
   /^(?:databricks_grants?|[a-z_]+_permissions|databricks_access_control_rule_set|databricks_entitlements|databricks_group_member|databricks_policy_info|restful_resource)$/;
+export const ACCESS_TYPES_SOURCE = ACCESS_TYPES_RE.source;
 const TF_MODULES_RE = /^(?:module\.[^.[]+(?:\[(?:"[^"]*"|[^\]]*)\])?\.)*/;
 
 const BUCKET_LABELS: Record<BucketId, string> = {
@@ -193,7 +195,24 @@ function classifyResource(item: PlainChangeItem): { bucket: BucketId; developerF
 
   // Terraform resource address (with optional module.* prefixes)
   const stripped = key.replace(TF_MODULES_RE, '');
-  const tfType = stripped.split('.', 1)[0];
+  const dotIdx = stripped.indexOf('.');
+  const tfType = dotIdx >= 0 ? stripped.slice(0, dotIdx) : stripped;
+  const tfName =
+    dotIdx >= 0
+      ? stripped
+          .slice(dotIdx + 1)
+          .split('[', 1)[0]
+          .split('.', 1)[0]
+      : '';
+  if (tfType === 'databricks_file') {
+    if (tfName === 'clients') {
+      return { bucket: 'developer_config', developerFacing: true };
+    }
+    if (tfName === 'change_manifest') {
+      return { bucket: 'eval_jobs', developerFacing: false };
+    }
+    return { bucket: 'other', developerFacing: false };
+  }
   if (TF_DEVELOPER_TYPES.has(tfType)) {
     return { bucket: 'developer_config', developerFacing: true };
   }
@@ -342,9 +361,13 @@ export function summarizePlanCard(input: {
   const destructiveChanges = Array.from(destructiveMap.values());
   const totalChanges = hasEnvelope ? allItems.length : buckets.reduce((sum, b) => sum + b.count, 0);
 
-  // Condition 3: if unknownCount > 0, block BOTH reassurance lines and display an explicit neutral note.
-  const noAccessChangesLine = accessChanges.length === 0 && unknownCount === 0 ? NO_ACCESS_CHANGES_TEXT : null;
-  const noDeveloperChangesLine = developerFacingCount === 0 && unknownCount === 0 ? NO_DEVELOPER_CHANGES_TEXT : null;
+  // Condition 3 & D6 criterion 5: if unknownCount > 0 or any destructive change exists, block reassurance lines.
+  const noAccessChangesLine =
+    accessChanges.length === 0 && destructiveChanges.length === 0 && unknownCount === 0 ? NO_ACCESS_CHANGES_TEXT : null;
+  const noDeveloperChangesLine =
+    developerFacingCount === 0 && destructiveChanges.length === 0 && unknownCount === 0
+      ? NO_DEVELOPER_CHANGES_TEXT
+      : null;
   const unclassifiedNote =
     unknownCount > 0
       ? `${unknownCount} unclassified ${unknownCount === 1 ? 'resource' : 'resources'} in this plan — inspect the raw envelope below to verify access and developer impact.`

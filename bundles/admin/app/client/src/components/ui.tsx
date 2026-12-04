@@ -8,16 +8,18 @@ import {
   Card,
   CardContent,
   CardDescription,
-  CardFooter,
   CardHeader,
   CardTitle,
   Empty,
   EmptyDescription,
   EmptyHeader,
   EmptyTitle,
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
   Skeleton,
 } from '@databricks/appkit-ui/react';
-import { AlertCircle, Check, Loader2, Moon, RefreshCw, Sun } from 'lucide-react';
+import { AlertCircle, Check, Info, Loader2, Moon, RefreshCw, Sun } from 'lucide-react';
 import { useTheme } from 'next-themes';
 import { cn } from '@/lib/utils';
 import type { Tone } from '@/lib/format';
@@ -95,7 +97,60 @@ export function SwrBadge({ asOf, refreshing = false }: { asOf: string | null | u
   );
 }
 
-// A card whose title states the point, with the data's source and lag in the footer.
+export function SourceInfoPopover({ source, compact = false }: { source: ReactNode; compact?: boolean }) {
+  return (
+    <Popover>
+      <PopoverTrigger asChild>
+        <button
+          type="button"
+          data-testid="source-popover"
+          className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-muted-foreground hover:text-foreground hover:bg-muted/70 cursor-pointer select-none whitespace-nowrap"
+          title="Show data source"
+          aria-label="Show data source"
+        >
+          <Info className="size-3.5 shrink-0" aria-hidden="true" />
+          {!compact && <span>Source</span>}
+        </button>
+      </PopoverTrigger>
+      <PopoverContent
+        align="end"
+        sideOffset={6}
+        role="note"
+        className="w-72 max-w-[80vw] p-2.5 text-[11px] leading-relaxed break-words"
+      >
+        Source: {source}
+      </PopoverContent>
+    </Popover>
+  );
+}
+
+export function CompactEmptySection({
+  title,
+  message,
+  action,
+  testId,
+}: {
+  title: string;
+  message: ReactNode;
+  action?: ReactNode;
+  testId?: string;
+}) {
+  return (
+    <div
+      data-testid={testId}
+      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/80 bg-card/60 px-4 py-2.5 text-xs text-muted-foreground"
+    >
+      <div className="min-w-0 leading-relaxed">
+        <span className="font-semibold text-foreground">{title}</span>
+        <span> — not measured yet · </span>
+        <span>{message}</span>
+      </div>
+      {action ? <div className="shrink-0">{action}</div> : null}
+    </div>
+  );
+}
+
+// A card whose title states the point, with the data's source tucked into a 1-click popover.
 export function Panel({
   title,
   description,
@@ -128,7 +183,9 @@ export function Panel({
           <CardTitle className="text-sm font-semibold tracking-tight">{title}</CardTitle>
           {description && <CardDescription className="text-xs leading-relaxed">{description}</CardDescription>}
         </div>
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="flex shrink-0 items-center gap-1.5">
+          <SwrBadge asOf={asOf} refreshing={refreshing} />
+          <SourceInfoPopover source={source} />
           {action}
           {icon && (
             <span
@@ -144,10 +201,6 @@ export function Panel({
         </div>
       </CardHeader>
       <CardContent className={cn('flex-1 min-w-0', flush ? 'p-0' : 'px-4 py-3.5')}>{children}</CardContent>
-      <CardFooter className="flex items-center justify-between gap-2 border-t border-border/60 bg-muted/35 px-4 py-2 text-[11px] text-muted-foreground">
-        <span className="truncate">Source: {source}</span>
-        <SwrBadge asOf={asOf} refreshing={refreshing} />
-      </CardFooter>
     </Card>
   );
 }
@@ -180,17 +233,21 @@ export function KpiCard({
       <CardContent className="flex-1 px-4 pt-3.5 pb-3">
         <div className="flex items-center justify-between gap-2 mb-2">
           <span className="text-xs font-medium text-muted-foreground">{label}</span>
-          {icon && (
-            <span
-              className={cn(
-                'inline-flex size-7 shrink-0 items-center justify-center rounded-md [&_svg]:size-4',
-                iconToneClass[iconTone]
-              )}
-              aria-hidden="true"
-            >
-              {icon}
-            </span>
-          )}
+          <div className="flex shrink-0 items-center gap-1">
+            <SwrBadge asOf={asOf} refreshing={refreshing} />
+            <SourceInfoPopover source={source} compact />
+            {icon && (
+              <span
+                className={cn(
+                  'inline-flex size-7 shrink-0 items-center justify-center rounded-md [&_svg]:size-4',
+                  iconToneClass[iconTone]
+                )}
+                aria-hidden="true"
+              >
+                {icon}
+              </span>
+            )}
+          </div>
         </div>
         <div className="flex flex-wrap items-baseline gap-2 mb-1">
           <span className="text-2xl font-semibold tracking-tight tabular-nums text-foreground">{value}</span>
@@ -198,10 +255,6 @@ export function KpiCard({
         </div>
         {sub && <div className="text-xs text-muted-foreground truncate">{sub}</div>}
       </CardContent>
-      <CardFooter className="flex items-center justify-between gap-2 border-t border-border/60 bg-muted/35 px-4 py-1.5 text-[11px] text-muted-foreground">
-        <span className="truncate">Source: {source}</span>
-        <SwrBadge asOf={asOf} refreshing={refreshing} />
-      </CardFooter>
     </Card>
   );
 }
@@ -213,57 +266,81 @@ export interface StepperStep {
   state: 'done' | 'active' | 'pending' | 'warn' | 'error';
 }
 
-export function Stepper({ steps, className }: { steps: StepperStep[]; className?: string }) {
+export function Stepper({
+  steps,
+  onStepClick,
+  className,
+}: {
+  steps: StepperStep[];
+  onStepClick?: (stepId: string) => void;
+  className?: string;
+}) {
   return (
     <Card className={cn('py-0 shadow-xs overflow-x-auto', className)}>
-      <CardContent className="px-5 py-3.5">
-        <ol className="flex items-center min-w-[560px]">
+      <CardContent className="px-4 py-3">
+        <ol className="flex flex-wrap items-center gap-y-2 gap-x-1.5">
           {steps.map((step, idx) => {
             const isLast = idx === steps.length - 1;
             const lineDone = step.state === 'done';
-            return (
-              <Fragment key={step.id}>
-                <li className="flex items-center gap-2.5 shrink-0">
-                  <span
+            const inner = (
+              <>
+                <span
+                  className={cn(
+                    'inline-flex size-6 shrink-0 items-center justify-center rounded-full border-2 text-[11px] font-semibold',
+                    step.state === 'done' && 'border-success bg-success text-success-foreground',
+                    step.state === 'active' &&
+                      'border-primary bg-primary text-primary-foreground ring-4 ring-primary/15',
+                    step.state === 'warn' &&
+                      'border-warning bg-warning/15 text-warning-foreground ring-4 ring-warning/15',
+                    step.state === 'error' &&
+                      'border-destructive bg-destructive text-destructive-foreground ring-4 ring-destructive/15',
+                    step.state === 'pending' && 'border-border bg-card text-muted-foreground'
+                  )}
+                >
+                  {step.state === 'done' ? (
+                    <Check className="size-3.5" strokeWidth={2.5} />
+                  ) : step.state === 'error' ? (
+                    <AlertCircle className="size-3.5" />
+                  ) : (
+                    idx + 1
+                  )}
+                </span>
+                <div className="leading-tight">
+                  <div
                     className={cn(
-                      'inline-flex size-7 shrink-0 items-center justify-center rounded-full border-2 text-xs font-semibold',
-                      step.state === 'done' && 'border-success bg-success text-success-foreground',
-                      step.state === 'active' &&
-                        'border-primary bg-primary text-primary-foreground ring-4 ring-primary/15',
-                      step.state === 'warn' &&
-                        'border-warning bg-warning/15 text-warning-foreground ring-4 ring-warning/15',
-                      step.state === 'error' &&
-                        'border-destructive bg-destructive text-destructive-foreground ring-4 ring-destructive/15',
-                      step.state === 'pending' && 'border-border bg-card text-muted-foreground'
+                      'text-xs font-semibold whitespace-nowrap',
+                      step.state === 'active' && 'text-primary',
+                      step.state === 'error' && 'text-destructive',
+                      step.state === 'warn' && 'text-warning-foreground',
+                      (step.state === 'done' || step.state === 'pending') && 'text-foreground'
                     )}
                   >
-                    {step.state === 'done' ? (
-                      <Check className="size-3.5" strokeWidth={2.5} />
-                    ) : step.state === 'error' ? (
-                      <AlertCircle className="size-3.5" />
-                    ) : (
-                      idx + 1
-                    )}
-                  </span>
-                  <div className="leading-tight">
-                    <div
-                      className={cn(
-                        'text-xs font-semibold',
-                        step.state === 'active' && 'text-primary',
-                        step.state === 'error' && 'text-destructive',
-                        step.state === 'warn' && 'text-warning-foreground',
-                        (step.state === 'done' || step.state === 'pending') && 'text-foreground'
-                      )}
-                    >
-                      {idx + 1}. {step.label}
-                    </div>
-                    {step.sub && <div className="text-[11px] text-muted-foreground mt-0.5">{step.sub}</div>}
+                    {idx + 1}. {step.label}
                   </div>
+                  {step.sub && <div className="text-[11px] text-muted-foreground mt-0.5">{step.sub}</div>}
+                </div>
+              </>
+            );
+            return (
+              <Fragment key={step.id}>
+                <li className="flex items-center shrink-0">
+                  {onStepClick ? (
+                    <button
+                      type="button"
+                      onClick={() => onStepClick(step.id)}
+                      aria-current={step.state === 'active' ? 'step' : undefined}
+                      className="flex items-center gap-2 text-left rounded-md px-1.5 py-1 -mx-1.5 -my-1 hover:bg-muted/60 focus-visible:outline-2 focus-visible:outline-ring transition-colors cursor-pointer"
+                    >
+                      {inner}
+                    </button>
+                  ) : (
+                    <div className="flex items-center gap-2">{inner}</div>
+                  )}
                 </li>
                 {!isLast && (
                   <li
                     aria-hidden="true"
-                    className={cn('mx-3.5 h-0.5 flex-1 rounded-full', lineDone ? 'bg-success' : 'bg-border')}
+                    className={cn('mx-2 h-0.5 min-w-4 flex-1 rounded-full', lineDone ? 'bg-success' : 'bg-border')}
                   />
                 )}
               </Fragment>

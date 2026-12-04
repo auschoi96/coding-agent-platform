@@ -95,7 +95,7 @@ export function buildE6BannerState(opts: {
     warnings.push({
       id: 'attempts_below_n_min',
       severity: 'warn',
-      message: `With ${totalAttempts} attempts, even an unchanged run cannot read Safe (needs ≥ ${nMinForSafe}).`,
+      message: `Too few attempts (${totalAttempts}) to read Safe — even an unchanged run needs at least ${nMinForSafe} total attempts.`,
     });
   }
 
@@ -104,7 +104,7 @@ export function buildE6BannerState(opts: {
     warnings.push({
       id: 'under_powered',
       severity: 'warn',
-      message: `Under-powered: a Better here repeats with probability about ${plannedPower.toFixed(2)} (${Math.round(plannedPower * 100)}%).`,
+      message: `Low power: if the change really helps by the size you registered, a run this size reads Better only about ${Math.round(plannedPower * 100)}% of the time.`,
     });
   }
 
@@ -114,7 +114,7 @@ export function buildE6BannerState(opts: {
       id: 'value_preview_only',
       severity: 'warn',
       message:
-        'Labelled preview only — missing E7 random sample manifest; value claims require a seeded random sample of your sessions.',
+        "Preview only: this suite has no seeded random sample of your sessions, so it can't support a value claim.",
     });
   }
   if (

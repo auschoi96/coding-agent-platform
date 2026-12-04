@@ -141,3 +141,15 @@
     text-rendering: optimizeLegibility;
   }
 }
+
+/* @databricks/appkit-ui AlertDescription applies Tailwind `grid`, which turns
+ * inline <code>/<strong>/text nodes (e.g. BYOB UTF-8 notice, Value observed
+ * banner) into separate stacked rows. Flow descriptions as block while keeping
+ * vertical spacing between stacked block children and honoring explicit flex. */
+[data-slot='alert-description']:not(.flex):not(.inline-flex) {
+  display: block;
+}
+
+[data-slot='alert-description'] > :where(p, div, ul, ol) + :where(p, div, ul, ol) {
+  margin-top: 0.25rem;
+}

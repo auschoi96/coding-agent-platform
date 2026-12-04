@@ -1420,13 +1420,13 @@ describe('E5 end-to-end: MeasureCandidateModal <-> real registerActionRoutes (/a
     expect(dom.container.textContent).toContain('about 0.62 (62%)');
     expect(dom.container.textContent).toContain('abcdef012345');
     expect(dom.container.textContent).toContain(
-      'With 10 attempts, even an unchanged run cannot read Safe (needs ≥ 36).'
+      'Too few attempts (10) to read Safe — even an unchanged run needs at least 36 total attempts.'
     );
     expect(dom.container.textContent).toContain(
-      'Under-powered: a Better here repeats with probability about 0.62 (62%).'
+      'Low power: if the change really helps by the size you registered, a run this size reads Better only about 62% of the time.'
     );
     expect(dom.container.textContent).toContain(
-      'Labelled preview only — missing E7 random sample manifest; value claims require a seeded random sample of your sessions.'
+      "Preview only: this suite has no seeded random sample of your sessions, so it can't support a value claim."
     );
     expect(dom.container.textContent).toContain('Re-draw warning: sampled 2 times; report all draws.');
     expect(dom.container.textContent).toContain('At a fixed budget, more tasks beat more attempts (recommended k=5).');
@@ -1466,6 +1466,37 @@ describe('E5 end-to-end: MeasureCandidateModal <-> real registerActionRoutes (/a
       (el) => el.getAttribute?.('aria-label') === 'Pre-registered claim'
     )[0];
     expect(reactPropsOf(claimSelect)?.disabled).toBe(true);
+
+    // Q5: Advanced options accordion is collapsed by default, while E6 banner + spend-cap arithmetic stay OUTSIDE it
+    const advancedDetails = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('data-testid') === 'measure-advanced-options'
+    )[0];
+    expect(advancedDetails).toBeDefined();
+    expect(advancedDetails.getAttribute?.('open')).toBeNull();
+    // E6 banner & spend-cap arithmetic are NOT descendants of measure-advanced-options
+    expect(
+      findElements(advancedDetails, (el) => el.getAttribute?.('data-testid') === 'e6-prelaunch-banner')
+    ).toHaveLength(0);
+    expect(
+      findElements(advancedDetails, (el) => el.getAttribute?.('data-testid') === 'group-cap-arithmetic')
+    ).toHaveLength(0);
+    expect(findElements(dom.container, (el) => el.getAttribute?.('data-testid') === 'e6-prelaunch-banner').length).toBe(
+      1
+    );
+    expect(
+      findElements(dom.container, (el) => el.getAttribute?.('data-testid') === 'group-cap-arithmetic').length
+    ).toBe(1);
+    // Advanced controls live inside measure-advanced-options
+    expect(findElements(advancedDetails, (el) => el.getAttribute?.('aria-label') === 'Attempts per task')).toHaveLength(
+      1
+    );
+    expect(
+      findElements(advancedDetails, (el) => el.getAttribute?.('aria-label') === 'Current baseline model')
+    ).toHaveLength(1);
+    expect(
+      findElements(advancedDetails, (el) => el.getAttribute?.('data-testid') === 'measurement-group-picker')
+    ).toHaveLength(1);
 
     mounted.unmount();
   });

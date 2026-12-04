@@ -196,4 +196,14 @@ describe('App warehouse warm-up wiring (A1)', () => {
     expect(renderToStaticMarkup(<>{modelsRedirect!.element}</>)).toContain('data-redirect="/parts?tab=models"');
     m.unmount();
   });
+
+  it('Q3: renders catalog and "approvals are yours" once in the sidebar footer, not duplicated in the top header', () => {
+    const html = renderToStaticMarkup(<App />);
+    const headerMatch = html.match(/<header\b[^>]*>[\s\S]*?<\/header>/);
+    expect(headerMatch).not.toBeNull();
+    expect(headerMatch![0]).not.toContain('prod_cat');
+    expect(headerMatch![0]).not.toContain('approvals are yours');
+    expect(html.match(/approvals are yours/g)?.length).toBe(1);
+    expect(html.match(/>prod_cat</g)?.length).toBe(1);
+  });
 });
