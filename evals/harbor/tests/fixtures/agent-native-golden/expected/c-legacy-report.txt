@@ -1,0 +1,4 @@
+Claude Code: would write
+  /etc/claude-code/managed-settings.json
+    [applied] permissions.deny
+    [applied] alwaysThinkingEnabled

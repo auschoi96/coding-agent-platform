@@ -72,6 +72,7 @@ _IMAGE_ENV_FILE = "/etc/sandbox-image.env"
 _CLAUDE_DROPIN_DIR = "/etc/claude-code/managed-settings.d"
 _CLAUDE_MANAGED_MCP = "/etc/claude-code/managed-mcp.json"
 _CODEX_ETC_DIR = "/etc/codex"
+_CODEX_CONFIG = f"{_CODEX_ETC_DIR}/config.toml"
 _CODEX_MANAGED_CONFIG = f"{_CODEX_ETC_DIR}/managed_config.toml"
 _CODEX_REQUIREMENTS = f"{_CODEX_ETC_DIR}/requirements.toml"
 _CODEX_MODEL_CATALOG = f"{_CODEX_ETC_DIR}/model-catalog.json"
@@ -144,6 +145,7 @@ class DatabricksSandboxOptions(EnvironmentOptions):
     # Colon-separated directories of Claude Code managed-settings drop-ins (the kit's policy tiers).
     claude_settings_dirs: str | None = None
     # Codex trial files installed root-owned under /etc/codex/ (harbor_job.py).
+    codex_config: str | None = None
     codex_managed_config: str | None = None
     codex_requirements: str | None = None
     codex_model_catalog: str | None = None
@@ -155,6 +157,7 @@ class DatabricksSandboxOptions(EnvironmentOptions):
 class DatabricksSandboxEnvironment(BaseEnvironment):
     options_model = DatabricksSandboxOptions
     options: DatabricksSandboxOptions
+    _codex_config: Path | None = None
     _codex_managed_config: Path | None = None
     _codex_requirements: Path | None = None
     _codex_model_catalog: Path | None = None
@@ -173,6 +176,7 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
         image_schema: str | None = None,
         image_tag_suffix: str = "-sandbox",
         claude_settings_dirs: str | None = None,
+        codex_config: str | None = None,
         codex_managed_config: str | None = None,
         codex_requirements: str | None = None,
         codex_model_catalog: str | None = None,
@@ -183,6 +187,7 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
         self.options = o = self.parse_options({
             "profile": profile, "inactivity_timeout_min": inactivity_timeout_min, "keep_sandbox": keep_sandbox, "image_schema": image_schema,
             "image_tag_suffix": image_tag_suffix, "claude_settings_dirs": claude_settings_dirs,
+            "codex_config": codex_config,
             "codex_managed_config": codex_managed_config, "codex_requirements": codex_requirements,
             "codex_model_catalog": codex_model_catalog, "mcp_servers": mcp_servers or [],
         })
@@ -191,6 +196,7 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
         self._image_schema = o.image_schema
         self._image_tag_suffix = o.image_tag_suffix
         self._claude_settings = [f for d in (o.claude_settings_dirs or "").split(":") if d for f in sorted(Path(d).glob("*.json"))]
+        self._codex_config = Path(o.codex_config) if o.codex_config else None
         self._codex_managed_config = Path(o.codex_managed_config) if o.codex_managed_config else None
         self._codex_requirements = Path(o.codex_requirements) if o.codex_requirements else None
         self._codex_model_catalog = Path(o.codex_model_catalog) if o.codex_model_catalog else None
@@ -342,6 +348,7 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
         30-minute token-refresh cycle in docs/evidence/m16-codex-restore.md) so default and -sandbox images run identically.
         """
         files = [
+            (self._codex_config, _CODEX_CONFIG),
             (self._codex_managed_config, _CODEX_MANAGED_CONFIG),
             (self._codex_requirements, _CODEX_REQUIREMENTS),
             (self._codex_model_catalog, _CODEX_MODEL_CATALOG),
@@ -353,7 +360,12 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
             await self.upload_file(src, dst)
         d = shlex.quote(_CODEX_ETC_DIR)
         targets = " ".join(shlex.quote(dst) for _, dst in installed)
-        cleanup = f" && rm -f {shlex.quote(_CODEX_REQUIREMENTS)}" if self._codex_managed_config and not self._codex_requirements else ""
+        stale: list[str] = []
+        if self._codex_managed_config and not self._codex_requirements:
+            stale.append(shlex.quote(_CODEX_REQUIREMENTS))
+        if self._codex_managed_config and not self._codex_config:
+            stale.append(shlex.quote(_CODEX_CONFIG))
+        cleanup = f" && rm -f {' '.join(stale)}" if stale else ""
         result = await self.exec(
             f"chown root:root {d} {targets} && chmod 0755 {d} && chmod 0644 {targets}{cleanup} && ls -l {d}",
             user="root",
