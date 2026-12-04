@@ -15,15 +15,17 @@ vi.mock('@databricks/appkit-ui/react', () => {
       children,
       disabled,
       onClick,
+      variant,
     }: {
       children?: ReactNode;
       disabled?: boolean;
       onClick?: () => void;
+      variant?: string;
       [k: string]: unknown;
     }) {
       if (tag === 'button')
         return (
-          <button type="button" disabled={Boolean(disabled)} onClick={onClick}>
+          <button type="button" disabled={Boolean(disabled)} onClick={onClick} data-variant={variant}>
             {children}
           </button>
         );
@@ -571,7 +573,6 @@ describe('ChangeSetPage full applied inputs digest', () => {
   });
 
   it('renders "What happens next" for every lifecycle state and verifies every Next: control exists and is enabled on the page', () => {
-    const SHA12 = 'ffffffffffff';
     type ControlExpectation =
       | { kind: 'enabled-button'; label: string }
       | { kind: 'link'; href: string; label: string }
@@ -613,8 +614,8 @@ describe('ChangeSetPage full applied inputs digest', () => {
         label: 'planned',
         key: 'planned',
         detail: BASE_DETAIL,
-        expectedPhrase: `click Approve envelope ${SHA12}`,
-        control: { kind: 'enabled-button', label: `Approve envelope ${SHA12}` },
+        expectedPhrase: 'click Approve plan',
+        control: { kind: 'enabled-button', label: 'Approve plan' },
       },
       {
         label: 'planned upgrade (arrived planned by notebook)',
@@ -624,7 +625,7 @@ describe('ChangeSetPage full applied inputs digest', () => {
           change: { ...BASE_DETAIL.change, status: 'planned', upgrade: true },
         },
         expectedPhrase: 'This change set updates the kit release itself.',
-        control: { kind: 'enabled-button', label: `Approve envelope ${SHA12}` },
+        control: { kind: 'enabled-button', label: 'Approve plan' },
       },
       {
         label: 'approved_older',
@@ -634,8 +635,8 @@ describe('ChangeSetPage full applied inputs digest', () => {
           change: { ...BASE_DETAIL.change, status: 'approved_older' },
           can: { plan: null, approve: null, apply: 'approve latest first' },
         },
-        expectedPhrase: `click Approve envelope ${SHA12}`,
-        control: { kind: 'enabled-button', label: `Approve envelope ${SHA12}` },
+        expectedPhrase: 'click Approve plan',
+        control: { kind: 'enabled-button', label: 'Approve plan' },
       },
       {
         label: 'approved',
@@ -767,7 +768,7 @@ describe('ChangeSetPage full applied inputs digest', () => {
       if (tc.control.kind === 'enabled-button') {
         const escaped = tc.control.label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         expect(html, `${tc.label}: enabled button "${tc.control.label}"`).toMatch(
-          new RegExp(`<button type="button">${escaped}</button>`)
+          new RegExp(`<button type="button"(?:\\s+data-variant="[^"]*")?>${escaped}</button>`)
         );
       } else if (tc.control.kind === 'link') {
         const escapedHref = tc.control.href.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -835,12 +836,12 @@ describe('ChangeSetPage full applied inputs digest', () => {
       const nextClause = step.summary.slice(nextIdx);
 
       // Every "click <Label>" in Next: must correspond to an enabled <button> in this state.
-      const clickMatches = Array.from(nextClause.matchAll(/\bclick\s+(Approve envelope <fingerprint>|Plan|Apply)\b/g));
+      const clickMatches = Array.from(nextClause.matchAll(/\bclick\s+(Approve plan|Plan|Apply)\b/g));
       for (const m of clickMatches) {
-        const expectedBtn = m[1].replace('<fingerprint>', SHA12);
+        const expectedBtn = m[1];
         const escapedBtn = expectedBtn.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         expect(html, `Piece 1 "${step.id}" Next: names disabled/missing button "${expectedBtn}"`).toMatch(
-          new RegExp(`<button type="button">${escapedBtn}</button>`)
+          new RegExp(`<button type="button"(?:\\s+data-variant="[^"]*")?>${escapedBtn}</button>`)
         );
       }
 
@@ -1033,7 +1034,7 @@ describe('ChangeSetPage full applied inputs digest', () => {
         if (node.tagName === 'INPUT' && node.getAttribute?.('placeholder') === 'job-123456') {
           verdictInput = node;
         }
-        if (node.tagName === 'BUTTON' && (node.textContent ?? '').includes('Approve envelope')) {
+        if (node.tagName === 'BUTTON' && (node.textContent ?? '').includes('Approve plan')) {
           approveBtn = node;
         }
         for (const c of node.childNodes ?? []) {
@@ -1371,5 +1372,75 @@ describe('ChangeSetPage full applied inputs digest', () => {
     expect(html).toContain('stable task extract-elf failed');
     expect(html).not.toContain('[&quot;stable task');
     expect(html).not.toContain('["stable task');
+  });
+
+  it('Step 5 (Kit §9.5): enforces <= 1 Navy button across every lifecycle state, uses Approve plan + Envelope <sha12>, plain-word title, and See effect on Home after Apply', () => {
+    const emptyFiles: ChangeSetFilesResponse = {
+      changeId: 'chg-step5',
+      totalBytes: 0,
+      truncatedFileList: false,
+      files: [],
+    };
+    const renderState = (detail: ChangeDetail) => {
+      jsonState.clear();
+      jsonState.set('/api/cc/change-sets/chg-step5?n=0', {
+        data: detail,
+        loading: false,
+        error: null,
+        nextAction: null,
+      });
+      jsonState.set('/api/cc/changes/chg-step5/files', {
+        data: emptyFiles,
+        loading: false,
+        error: null,
+        nextAction: null,
+      });
+      return renderPage('chg-step5');
+    };
+
+    // 1. Planned state (both can.plan and can.approve are null): STRICTLY ONE navy button (Approve plan), NOT two!
+    const plannedHtml = renderState({
+      ...BASE_DETAIL,
+      change: { ...BASE_DETAIL.change, id: 'chg-step5', note: 'Enable triage skill for Claude Code' },
+    });
+    expect(plannedHtml.match(/data-variant="default"/g) ?? []).toHaveLength(1);
+    expect(plannedHtml).toContain('data-primary-action="approve"');
+    expect(plannedHtml).toContain('data-variant="default">Approve plan</button>');
+    expect(plannedHtml).toContain('data-testid="change-set-approve-envelope"');
+    expect(plannedHtml).toContain(`Envelope ${'f'.repeat(12)}`);
+    expect(plannedHtml).not.toContain('Approve envelope');
+    // Plain-word title (note) with identifier beneath
+    expect(plannedHtml).toContain('>Enable triage skill for Claude Code</h1>');
+
+    // 2. Drafted state: strictly ONE navy button (Plan)
+    const draftedHtml = renderState({
+      ...BASE_DETAIL,
+      change: { ...BASE_DETAIL.change, id: 'chg-step5', status: 'drafted' },
+      plan: null,
+      can: { plan: null, approve: 'plan it first', apply: 'plan it first' },
+    });
+    expect(draftedHtml.match(/data-variant="default"/g) ?? []).toHaveLength(1);
+    expect(draftedHtml).toContain('data-primary-action="plan"');
+
+    // 3. Approved state: strictly ONE navy button (Apply)
+    const approvedHtml = renderState({
+      ...BASE_DETAIL,
+      change: { ...BASE_DETAIL.change, id: 'chg-step5', status: 'approved' },
+      can: { plan: null, approve: 'approved already', apply: null },
+    });
+    expect(approvedHtml.match(/data-variant="default"/g) ?? []).toHaveLength(1);
+    expect(approvedHtml).toContain('data-primary-action="apply"');
+    expect(approvedHtml).toContain('data-variant="default">Apply</button>');
+
+    // 4. Applied state: ZERO navy buttons, and links to effect on Home
+    const appliedHtml = renderState({
+      ...BASE_DETAIL,
+      change: { ...BASE_DETAIL.change, id: 'chg-step5', status: 'applied' },
+      can: { plan: 'already applied', approve: 'already applied', apply: 'already applied' },
+    });
+    expect(appliedHtml.match(/data-variant="default"/g) ?? []).toHaveLength(0);
+    expect(appliedHtml).toContain('data-testid="change-set-see-effect-home"');
+    expect(appliedHtml).toContain('href="/"');
+    expect(appliedHtml).toContain('See effect on Home');
   });
 });

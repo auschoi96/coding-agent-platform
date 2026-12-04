@@ -223,7 +223,7 @@ export function nextActionForReason(reason: string): string {
     return 'Run approve (without a confirm word) in the bootstrap notebook to point cap-deploy-<env> at the new release, then approve and apply here.';
   }
   if (/approve the latest plan first/i.test(reason)) {
-    return 'Review the plan card and click Approve envelope before applying.';
+    return 'Review the plan card and click Approve plan before applying.';
   }
   if (/plan it first/i.test(reason)) {
     return 'Click Plan to generate a fresh plan for this change set.';

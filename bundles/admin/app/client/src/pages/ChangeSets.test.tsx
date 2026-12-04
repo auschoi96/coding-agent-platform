@@ -43,6 +43,22 @@ vi.mock('@databricks/appkit-ui/react', () => {
     DialogDescription: passthrough('div'),
     DialogHeader: passthrough('div'),
     DialogTitle: passthrough('div'),
+    DropdownMenu: passthrough('div'),
+    DropdownMenuContent: passthrough('div'),
+    DropdownMenuItem: ({
+      children,
+      onSelect,
+    }: {
+      children?: ReactNode;
+      onSelect?: () => void;
+      [k: string]: unknown;
+    }) => (
+      <button type="button" onClick={onSelect}>
+        {children}
+      </button>
+    ),
+    DropdownMenuSeparator: () => <hr />,
+    DropdownMenuTrigger: ({ children }: { children?: ReactNode }) => <>{children}</>,
     Empty: passthrough('div'),
     EmptyDescription: passthrough('div'),
     EmptyHeader: passthrough('div'),
@@ -74,6 +90,7 @@ vi.mock('@databricks/appkit-ui/react', () => {
 });
 
 vi.mock('react-router', () => ({
+  useNavigate: () => vi.fn(),
   Link: ({
     children,
     to,
@@ -334,7 +351,7 @@ describe('ChangeSetsPage SWR caching', () => {
       expect(stepsText).toContain(label);
     }
     expect(stepsText).toContain('cap-ci');
-    expect(stepsText).toContain('Approve envelope <fingerprint>');
+    expect(stepsText).toContain('Approve plan');
     expect(stepsText).toContain('Open the Changes log for the record.');
     expect(stepsText).not.toContain('click Plan again');
     expect(stepsText).not.toContain('`cap-ci`'); // inline backticks rendered as <code>, never raw backticks
@@ -725,6 +742,86 @@ describe('ChangeSetsPage SWR caching', () => {
     expect(text).toContain('Observed · may be confounded');
     expect(text).toContain('unknown');
     expect(text).not.toContain('$0');
+
+    mounted.unmount();
+  });
+
+  it('Step 5 (Kit §9.5): filters change sets across Needs review, In progress, and Shipped tabs with overflow menu per row', async () => {
+    const multiList: ChangeList = {
+      user: 'alice@example.com',
+      problem: null,
+      changes: [
+        {
+          id: 'chg-review-1',
+          base: { release: 'v1.0.0', inputs: '111111111111' },
+          tree: { release: 'v1.0.0', inputs: '222222222222' },
+          note: 'Enable SQL skill',
+          upgrade: false,
+          status: 'planned',
+          detail: 'Planned 10m ago',
+        },
+        {
+          id: 'chg-draft-1',
+          base: { release: 'v1.0.0', inputs: '111111111111' },
+          tree: { release: 'v1.0.0', inputs: '333333333333' },
+          note: 'Raise spend cap',
+          upgrade: false,
+          status: 'drafted',
+          detail: 'Drafted',
+        },
+        {
+          id: 'chg-shipped-1',
+          base: { release: 'v1.0.0', inputs: '000000000000' },
+          tree: { release: 'v1.0.1', inputs: '111111111111' },
+          note: 'Upgrade kit release',
+          upgrade: true,
+          status: 'applied',
+          detail: 'Applied yesterday',
+        },
+      ],
+    };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() =>
+        Promise.resolve(
+          new Response(JSON.stringify(multiList), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        )
+      )
+    );
+
+    const mounted = mountReact(
+      <AssistantAvailabilityProvider initialStatus="unavailable">
+        <ChangeSetsPage />
+      </AssistantAvailabilityProvider>,
+      dom.container
+    );
+    await flushMicrotasks();
+
+    const listCard = findByTestId(dom.container, 'change-sets-list-card');
+    expect(listCard).not.toBeNull();
+    expect(listCard!.textContent).toContain('Enable SQL skill');
+    expect(listCard!.textContent).toContain('Raise spend cap');
+    expect(listCard!.textContent).toContain('Upgrade kit release');
+    expect(findByTestId(dom.container, 'row-overflow-chg-review-1')).not.toBeNull();
+
+    // Click Needs review -> shows only planned change
+    clickNode(findByTestId(dom.container, 'change-sets-tab-needs_review'));
+    expect(listCard!.textContent).toContain('Enable SQL skill');
+    expect(listCard!.textContent).not.toContain('Raise spend cap');
+    expect(listCard!.textContent).not.toContain('Upgrade kit release');
+
+    // Click In progress -> shows only drafted change
+    clickNode(findByTestId(dom.container, 'change-sets-tab-in_progress'));
+    expect(listCard!.textContent).toContain('Raise spend cap');
+    expect(listCard!.textContent).not.toContain('Enable SQL skill');
+
+    // Click Shipped -> shows only applied change
+    clickNode(findByTestId(dom.container, 'change-sets-tab-shipped'));
+    expect(listCard!.textContent).toContain('Upgrade kit release');
+    expect(listCard!.textContent).not.toContain('Enable SQL skill');
 
     mounted.unmount();
   });

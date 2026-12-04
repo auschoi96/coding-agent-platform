@@ -89,7 +89,7 @@ describe('changeSetSteps', () => {
     );
     expect(steps.map((s) => s.state)).toEqual(['done', 'done', 'active', 'pending']);
     expect(steps[1].sub).toBe('Plan run 48102 · 2 h ago');
-    expect(steps[2].sub).toBe('Approve envelope');
+    expect(steps[2].sub).toBe('Approve plan');
   });
 
   it('plan_expired: Plan warn and Approve blocked until re-planned', () => {
@@ -227,7 +227,7 @@ describe('changeSetNextStep', () => {
     ).toBe('applying');
   });
 
-  it('planned: shows singular/plural change count, fingerprint, and exact Approve envelope <sha12> label', () => {
+  it('planned: shows singular/plural change count, fingerprint, and exact Approve plan label', () => {
     const plan0: PlanView = { ...PLAN, stages: { core: { counts: {}, deletes_and_replaces: [], access: [] } } };
     const plan1: PlanView = {
       ...PLAN,
@@ -253,7 +253,7 @@ describe('changeSetNextStep', () => {
       record: null,
     });
     expect(n0.text).toContain(`You are signing 0 resource changes (fingerprint ${SHA12}).`);
-    expect(n0.text).toContain(`click Approve envelope ${SHA12}`);
+    expect(n0.text).toContain('click Approve plan');
 
     const n1 = changeSetNextStep({
       change: { id: 'cs-1', status: 'planned' },
@@ -263,7 +263,7 @@ describe('changeSetNextStep', () => {
       record: null,
     });
     expect(n1.text).toContain(`You are signing this 1 change (fingerprint ${SHA12}).`);
-    expect(n1.text).toContain(`click Approve envelope ${SHA12}`);
+    expect(n1.text).toContain('click Approve plan');
 
     const n3 = changeSetNextStep({
       change: { id: 'cs-1', status: 'planned' },
@@ -303,7 +303,7 @@ describe('changeSetNextStep', () => {
       active: [],
       record: null,
     });
-    expect(older.text).toContain(`click Approve envelope ${SHA12}`);
+    expect(older.text).toContain('click Approve plan');
   });
 
   it('applying lists all 5 stages and uses "may blink" (never "will blink")', () => {
@@ -332,7 +332,7 @@ describe('changeSetNextStep', () => {
     expect(next.key).toBe('planned');
     expect(next.text).toContain('This change set updates the kit release itself.');
     expect(next.text).toContain(`You are signing this 1 change (fingerprint ${SHA12}).`);
-    expect(next.text).toContain(`click Approve envelope ${SHA12}`);
+    expect(next.text).toContain('click Approve plan');
     expect(next.text).not.toContain('run Plan');
   });
 

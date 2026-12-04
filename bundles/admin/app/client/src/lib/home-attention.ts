@@ -223,7 +223,7 @@ export function buildHomeAttentionItems(inputs: HomeAttentionInputs): AttentionI
       to:
         unmeasuredChanges.length === 1 && latestWithId?.change_id
           ? `/changes/${encodeURIComponent(latestWithId.change_id)}`
-          : '/changes#change-then-effect',
+          : '/changes?view=change-sets#change-then-effect',
     });
   }
 
