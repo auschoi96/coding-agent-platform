@@ -213,57 +213,81 @@ export interface StepperStep {
   state: 'done' | 'active' | 'pending' | 'warn' | 'error';
 }
 
-export function Stepper({ steps, className }: { steps: StepperStep[]; className?: string }) {
+export function Stepper({
+  steps,
+  onStepClick,
+  className,
+}: {
+  steps: StepperStep[];
+  onStepClick?: (stepId: string) => void;
+  className?: string;
+}) {
   return (
     <Card className={cn('py-0 shadow-xs overflow-x-auto', className)}>
-      <CardContent className="px-5 py-3.5">
-        <ol className="flex items-center min-w-[560px]">
+      <CardContent className="px-4 py-3">
+        <ol className="flex flex-wrap items-center gap-y-2 gap-x-1.5">
           {steps.map((step, idx) => {
             const isLast = idx === steps.length - 1;
             const lineDone = step.state === 'done';
-            return (
-              <Fragment key={step.id}>
-                <li className="flex items-center gap-2.5 shrink-0">
-                  <span
+            const inner = (
+              <>
+                <span
+                  className={cn(
+                    'inline-flex size-6 shrink-0 items-center justify-center rounded-full border-2 text-[11px] font-semibold',
+                    step.state === 'done' && 'border-success bg-success text-success-foreground',
+                    step.state === 'active' &&
+                      'border-primary bg-primary text-primary-foreground ring-4 ring-primary/15',
+                    step.state === 'warn' &&
+                      'border-warning bg-warning/15 text-warning-foreground ring-4 ring-warning/15',
+                    step.state === 'error' &&
+                      'border-destructive bg-destructive text-destructive-foreground ring-4 ring-destructive/15',
+                    step.state === 'pending' && 'border-border bg-card text-muted-foreground'
+                  )}
+                >
+                  {step.state === 'done' ? (
+                    <Check className="size-3.5" strokeWidth={2.5} />
+                  ) : step.state === 'error' ? (
+                    <AlertCircle className="size-3.5" />
+                  ) : (
+                    idx + 1
+                  )}
+                </span>
+                <div className="leading-tight">
+                  <div
                     className={cn(
-                      'inline-flex size-7 shrink-0 items-center justify-center rounded-full border-2 text-xs font-semibold',
-                      step.state === 'done' && 'border-success bg-success text-success-foreground',
-                      step.state === 'active' &&
-                        'border-primary bg-primary text-primary-foreground ring-4 ring-primary/15',
-                      step.state === 'warn' &&
-                        'border-warning bg-warning/15 text-warning-foreground ring-4 ring-warning/15',
-                      step.state === 'error' &&
-                        'border-destructive bg-destructive text-destructive-foreground ring-4 ring-destructive/15',
-                      step.state === 'pending' && 'border-border bg-card text-muted-foreground'
+                      'text-xs font-semibold whitespace-nowrap',
+                      step.state === 'active' && 'text-primary',
+                      step.state === 'error' && 'text-destructive',
+                      step.state === 'warn' && 'text-warning-foreground',
+                      (step.state === 'done' || step.state === 'pending') && 'text-foreground'
                     )}
                   >
-                    {step.state === 'done' ? (
-                      <Check className="size-3.5" strokeWidth={2.5} />
-                    ) : step.state === 'error' ? (
-                      <AlertCircle className="size-3.5" />
-                    ) : (
-                      idx + 1
-                    )}
-                  </span>
-                  <div className="leading-tight">
-                    <div
-                      className={cn(
-                        'text-xs font-semibold',
-                        step.state === 'active' && 'text-primary',
-                        step.state === 'error' && 'text-destructive',
-                        step.state === 'warn' && 'text-warning-foreground',
-                        (step.state === 'done' || step.state === 'pending') && 'text-foreground'
-                      )}
-                    >
-                      {idx + 1}. {step.label}
-                    </div>
-                    {step.sub && <div className="text-[11px] text-muted-foreground mt-0.5">{step.sub}</div>}
+                    {idx + 1}. {step.label}
                   </div>
+                  {step.sub && <div className="text-[11px] text-muted-foreground mt-0.5">{step.sub}</div>}
+                </div>
+              </>
+            );
+            return (
+              <Fragment key={step.id}>
+                <li className="flex items-center shrink-0">
+                  {onStepClick ? (
+                    <button
+                      type="button"
+                      onClick={() => onStepClick(step.id)}
+                      aria-current={step.state === 'active' ? 'step' : undefined}
+                      className="flex items-center gap-2 text-left rounded-md px-1.5 py-1 -mx-1.5 -my-1 hover:bg-muted/60 focus-visible:outline-2 focus-visible:outline-ring transition-colors cursor-pointer"
+                    >
+                      {inner}
+                    </button>
+                  ) : (
+                    <div className="flex items-center gap-2">{inner}</div>
+                  )}
                 </li>
                 {!isLast && (
                   <li
                     aria-hidden="true"
-                    className={cn('mx-3.5 h-0.5 flex-1 rounded-full', lineDone ? 'bg-success' : 'bg-border')}
+                    className={cn('mx-2 h-0.5 min-w-4 flex-1 rounded-full', lineDone ? 'bg-success' : 'bg-border')}
                   />
                 )}
               </Fragment>

@@ -900,24 +900,23 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
           }
           description={PAGE_PLAIN_COPY.benchmarks.subtitle}
           actions={
-            <div className="flex flex-wrap items-center gap-2">
-              {([1, 2, 3, 4, 5] as WizardStep[]).map((n) => (
-                <Button key={n} size="sm" variant={step === n ? 'default' : 'outline'} onClick={() => setStep(n)}>
-                  Step {n}
-                </Button>
-              ))}
-              {(step > 1 || resumeBanner) && (
-                <Button size="sm" variant="ghost" onClick={resetWizard} title="Clear resumed state and start over">
-                  <RotateCcw className="size-3.5 mr-1" />
-                  Start over
-                </Button>
-              )}
-            </div>
+            step > 1 || resumeBanner ? (
+              <Button size="sm" variant="ghost" onClick={resetWizard} title="Clear resumed state and start over">
+                <RotateCcw className="size-3.5 mr-1" />
+                Start over
+              </Button>
+            ) : undefined
           }
         />
       </div>
 
-      <Stepper steps={stepperSteps} />
+      <Stepper
+        steps={stepperSteps}
+        onStepClick={(id) => {
+          const idx = stepperSteps.findIndex((s) => s.id === id);
+          if (idx >= 0) setStep((idx + 1) as WizardStep);
+        }}
+      />
 
       {resumeBanner && (
         <Alert>
