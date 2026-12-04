@@ -115,6 +115,32 @@ export function SourceInfoPopover({ source, compact = false }: { source: ReactNo
   );
 }
 
+export function CompactEmptySection({
+  title,
+  message,
+  action,
+  testId,
+}: {
+  title: string;
+  message: ReactNode;
+  action?: ReactNode;
+  testId?: string;
+}) {
+  return (
+    <div
+      data-testid={testId}
+      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/80 bg-card/60 px-4 py-2.5 text-xs text-muted-foreground"
+    >
+      <div className="min-w-0 leading-relaxed">
+        <span className="font-semibold text-foreground">{title}</span>
+        <span> — not measured yet · </span>
+        <span>{message}</span>
+      </div>
+      {action ? <div className="shrink-0">{action}</div> : null}
+    </div>
+  );
+}
+
 // A card whose title states the point, with the data's source tucked into a 1-click popover.
 export function Panel({
   title,

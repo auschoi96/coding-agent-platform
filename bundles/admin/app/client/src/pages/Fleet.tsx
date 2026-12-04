@@ -10,7 +10,7 @@ import {
   TableRow,
 } from '@databricks/appkit-ui/react';
 import { Activity, AlertTriangle, Info, Users } from 'lucide-react';
-import { DataState, KpiCard, PageHeader, Panel } from '@/components/ui';
+import { CompactEmptySection, DataState, KpiCard, PageHeader, Panel } from '@/components/ui';
 import { useCatalogParams } from '@/lib/kit';
 import { useSwrAnalyticsQuery } from '@/lib/swr-query';
 import { ago, count, escapeInvisibleChars, utc } from '@/lib/format';
@@ -236,206 +236,243 @@ export function FleetPage() {
         </div>
       )}
 
-      <Panel
-        title="Active in the last hour (as of ~25 min ago)"
-        description="Distinct agent sessions per user and service principal across a 60-minute window ending ~25 minutes ago. Gateway usage rows arrive 20 to 25 minutes behind; names are as reported by the gateway (no prompts)."
-        source="cap_obs.gateway_requests (gateway lag ~20–25 min; cached 5 min)"
-        icon={<Activity />}
-        iconTone="primary"
-        action={
-          activeRequesters && activeRequesters.length > 0 ? (
-            <div className="flex flex-wrap items-center gap-1.5 text-xs">
-              <Badge variant="secondary" className="tabular-nums">
-                {count(activeUsersCount)} {activeUsersCount === 1 ? 'user' : 'users'}
-              </Badge>
-              {activeSpsCount > 0 && (
-                <Badge variant="outline" className="tabular-nums">
-                  {count(activeSpsCount)} {activeSpsCount === 1 ? 'service principal' : 'service principals'}
+      {!active1h.loading &&
+      !active1h.warming &&
+      !active1h.error &&
+      activeRequesters !== null &&
+      activeRequesters.length === 0 ? (
+        <CompactEmptySection
+          testId="fleet-empty-active-1h"
+          title="Active in the last hour (as of ~25 min ago)"
+          message="No gateway requests recorded in the last hour (usage rows arrive ~20–25 minutes behind)."
+        />
+      ) : (
+        <Panel
+          title="Active in the last hour (as of ~25 min ago)"
+          description="Distinct agent sessions per user and service principal across a 60-minute window ending ~25 minutes ago. Gateway usage rows arrive 20 to 25 minutes behind; names are as reported by the gateway (no prompts)."
+          source="cap_obs.gateway_requests (gateway lag ~20–25 min; cached 5 min)"
+          icon={<Activity />}
+          iconTone="primary"
+          action={
+            activeRequesters && activeRequesters.length > 0 ? (
+              <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                <Badge variant="secondary" className="tabular-nums">
+                  {count(activeUsersCount)} {activeUsersCount === 1 ? 'user' : 'users'}
                 </Badge>
-              )}
-              <Badge variant="outline" className="tabular-nums">
-                {count(activeReportedAgents)} {activeReportedAgents === 1 ? 'reported agent' : 'reported agents'}
-              </Badge>
-            </div>
-          ) : undefined
-        }
-        asOf={active1h.asOf}
-        refreshing={active1h.refreshing}
-        flush
-      >
-        <DataState
-          data={activeRequesters}
-          loading={active1h.loading}
-          warming={active1h.warming}
-          loadingMessage="Loading active users from the last hour…"
-          error={active1h.error}
-          empty="No gateway requests recorded in the last hour (usage rows arrive ~20–25 minutes behind)."
+                {activeSpsCount > 0 && (
+                  <Badge variant="outline" className="tabular-nums">
+                    {count(activeSpsCount)} {activeSpsCount === 1 ? 'service principal' : 'service principals'}
+                  </Badge>
+                )}
+                <Badge variant="outline" className="tabular-nums">
+                  {count(activeReportedAgents)} {activeReportedAgents === 1 ? 'reported agent' : 'reported agents'}
+                </Badge>
+              </div>
+            ) : undefined
+          }
+          asOf={active1h.asOf}
+          refreshing={active1h.refreshing}
+          flush
         >
-          {(rows) => (
-            <Table data-testid="fleet-active-1h-table">
-              <TableHeader>
-                <TableRow className="bg-muted/35 hover:bg-muted/35">
-                  <TableHead className="pl-4">Who</TableHead>
-                  <TableHead>Type</TableHead>
-                  <TableHead className="text-right">Agents</TableHead>
-                  <TableHead>By harness</TableHead>
-                  <TableHead className="text-right">Requests</TableHead>
-                  <TableHead className="pr-4">Last seen</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {rows.map((r) => (
-                  <TableRow key={`${r.requester}-${r.requesterType}`}>
-                    <TableCell className="pl-4 font-mono text-xs font-medium">
-                      {escapeInvisibleChars(r.requester)}
-                    </TableCell>
-                    <TableCell>
-                      <Badge variant={r.requesterType === 'USER' ? 'secondary' : 'outline'}>
-                        {r.requesterType === 'USER' ? 'Developer' : 'Service principal'}
-                      </Badge>
-                    </TableCell>
-                    <TableCell className="text-right tabular-nums font-medium">
-                      {r.totalAgents === 0 && r.hasUnreportedSessions ? (
-                        <span className="font-normal text-muted-foreground">sessions not reported</span>
-                      ) : r.hasUnreportedSessions ? (
-                        <span title="Excludes harnesses that do not report session ids">{count(r.totalAgents)}+</span>
-                      ) : (
-                        count(r.totalAgents)
-                      )}
-                    </TableCell>
-                    <TableCell className="text-xs text-muted-foreground">{formatByHarness(r.harnesses)}</TableCell>
-                    <TableCell className="text-right tabular-nums">{count(r.totalRequests)}</TableCell>
-                    <TableCell className="pr-4 text-muted-foreground" title={utc(r.lastSeenAt)}>
-                      {ago(r.lastSeenAt)}
-                    </TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          )}
-        </DataState>
-      </Panel>
-
-      <Panel
-        title="Harness versions at the gateway, last 7 days"
-        description="Developers are user rows; the probes and eval trials are the kit's service principals"
-        source="cap_obs.gateway_requests (the harness's own user agent, about 25 minutes behind)"
-        asOf={versions.asOf}
-        refreshing={versions.refreshing}
-        flush
-      >
-        <DataState
-          data={versions.data}
-          loading={versions.loading}
-          warming={versions.warming}
-          error={versions.error}
-          empty={PAGE_PLAIN_COPY.fleet.versionsEmptyState}
-        >
-          {(rows) => (
-            <Table>
-              <TableHeader>
-                <TableRow className="bg-muted/35 hover:bg-muted/35">
-                  <TableHead className="pl-4">Harness</TableHead>
-                  <TableHead>Version</TableHead>
-                  <TableHead>Who</TableHead>
-                  <TableHead className="text-right">Principals</TableHead>
-                  <TableHead className="text-right">Requests</TableHead>
-                  <TableHead className="pr-4">Last seen</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {rows.map((r) => (
-                  <TableRow key={`${r.coding_agent}-${r.agent_version}-${r.requester_type}`}>
-                    <TableCell className="pl-4 font-medium">{r.coding_agent}</TableCell>
-                    <TableCell className="font-mono text-xs">{r.agent_version || '—'}</TableCell>
-                    <TableCell className="text-muted-foreground">{who(r.requester_type)}</TableCell>
-                    <TableCell className="text-right tabular-nums">{count(r.principals)}</TableCell>
-                    <TableCell className="text-right tabular-nums">{count(r.requests)}</TableCell>
-                    <TableCell className="pr-4 text-muted-foreground" title={utc(r.last_seen_at)}>
-                      {ago(r.last_seen_at)}
-                    </TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          )}
-        </DataState>
-      </Panel>
-
-      <Panel
-        title="Agent sessions per day, last 7 days"
-        description="Flags only, never message text: looping, touching credentials, tool and model errors"
-        source="cap_obs.gateway_requests (sessions & model errors) + cap_obs.agent_sessions (trace flags)"
-        asOf={fastSessions.asOf ?? sessions.asOf}
-        refreshing={
-          fastSessions.refreshing || sessions.refreshing || (!hasTraceData && !sessions.error && sessions.loading)
-        }
-        flush
-      >
-        <DataState
-          data={fastSessions.data}
-          loading={fastSessions.loading}
-          warming={fastSessions.warming}
-          loadingMessage="Loading 7-day gateway sessions…"
-          error={fastSessions.error}
-          empty={PAGE_PLAIN_COPY.fleet.sessionsEmptyState}
-        >
-          {(rows) => (
-            <>
-              {traceFailedWithFast && (
-                <Alert className="mx-4 mt-3 bg-muted/35 border-border/70">
-                  <AlertTriangle className="size-4 text-warning-foreground" />
-                  <AlertDescription className="text-xs text-muted-foreground">
-                    Trace flags couldn&apos;t load ({sessions.error}). Showing gateway session counts and model errors.
-                  </AlertDescription>
-                </Alert>
-              )}
-              <Table>
+          <DataState
+            data={activeRequesters}
+            loading={active1h.loading}
+            warming={active1h.warming}
+            loadingMessage="Loading active users from the last hour…"
+            error={active1h.error}
+            empty="No gateway requests recorded in the last hour (usage rows arrive ~20–25 minutes behind)."
+          >
+            {(rows) => (
+              <Table data-testid="fleet-active-1h-table">
                 <TableHeader>
                   <TableRow className="bg-muted/35 hover:bg-muted/35">
-                    <TableHead className="pl-4">Day</TableHead>
-                    <TableHead>Who</TableHead>
-                    <TableHead className="text-right">Sessions</TableHead>
-                    <TableHead className="text-right">Looped</TableHead>
-                    <TableHead className="text-right">Touched credentials</TableHead>
-                    <TableHead className="text-right">Tool errors</TableHead>
-                    <TableHead className="pr-4 text-right">Model errors</TableHead>
+                    <TableHead className="pl-4">Who</TableHead>
+                    <TableHead>Type</TableHead>
+                    <TableHead className="text-right">Agents</TableHead>
+                    <TableHead>By harness</TableHead>
+                    <TableHead className="text-right">Requests</TableHead>
+                    <TableHead className="pr-4">Last seen</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {rows.map((r) => {
-                    const traceRow = traceByKey.get(`${r.session_date}::${r.requester_type}`);
-                    const renderFlag = (value: number | undefined) => {
-                      if (hasTraceData) return count(value ?? 0);
-                      if (sessions.error) {
-                        return (
-                          <span className="text-destructive" title={sessions.error}>
-                            Unavailable
-                          </span>
-                        );
-                      }
-                      return <span className="text-muted-foreground">loading…</span>;
-                    };
-                    return (
-                      <TableRow key={`${r.session_date}-${r.requester_type}`}>
-                        <TableCell className="pl-4 font-mono text-xs">{r.session_date}</TableCell>
-                        <TableCell className="text-muted-foreground">{who(r.requester_type)}</TableCell>
-                        <TableCell className="text-right font-medium tabular-nums">{count(r.sessions)}</TableCell>
-                        <TableCell className="text-right tabular-nums">{renderFlag(traceRow?.looped)}</TableCell>
-                        <TableCell className="text-right tabular-nums">
-                          {renderFlag(traceRow?.touched_credentials)}
-                        </TableCell>
-                        <TableCell className="text-right tabular-nums">{renderFlag(traceRow?.tool_errors)}</TableCell>
-                        <TableCell className="pr-4 text-right tabular-nums">{count(r.model_errors)}</TableCell>
-                      </TableRow>
-                    );
-                  })}
+                  {rows.map((r) => (
+                    <TableRow key={`${r.requester}-${r.requesterType}`}>
+                      <TableCell className="pl-4 font-mono text-xs font-medium">
+                        {escapeInvisibleChars(r.requester)}
+                      </TableCell>
+                      <TableCell>
+                        <Badge variant={r.requesterType === 'USER' ? 'secondary' : 'outline'}>
+                          {r.requesterType === 'USER' ? 'Developer' : 'Service principal'}
+                        </Badge>
+                      </TableCell>
+                      <TableCell className="text-right tabular-nums font-medium">
+                        {r.totalAgents === 0 && r.hasUnreportedSessions ? (
+                          <span className="font-normal text-muted-foreground">sessions not reported</span>
+                        ) : r.hasUnreportedSessions ? (
+                          <span title="Excludes harnesses that do not report session ids">{count(r.totalAgents)}+</span>
+                        ) : (
+                          count(r.totalAgents)
+                        )}
+                      </TableCell>
+                      <TableCell className="text-xs text-muted-foreground">{formatByHarness(r.harnesses)}</TableCell>
+                      <TableCell className="text-right tabular-nums">{count(r.totalRequests)}</TableCell>
+                      <TableCell className="pr-4 text-muted-foreground" title={utc(r.lastSeenAt)}>
+                        {ago(r.lastSeenAt)}
+                      </TableCell>
+                    </TableRow>
+                  ))}
                 </TableBody>
               </Table>
-            </>
-          )}
-        </DataState>
-      </Panel>
+            )}
+          </DataState>
+        </Panel>
+      )}
+
+      {!versions.loading &&
+      !versions.warming &&
+      !versions.error &&
+      versions.data !== null &&
+      versions.data.length === 0 ? (
+        <CompactEmptySection
+          testId="fleet-empty-versions"
+          title="Harness versions at the gateway, last 7 days"
+          message={PAGE_PLAIN_COPY.fleet.versionsEmptyState}
+        />
+      ) : (
+        <Panel
+          title="Harness versions at the gateway, last 7 days"
+          description="Developers are user rows; the probes and eval trials are the kit's service principals"
+          source="cap_obs.gateway_requests (the harness's own user agent, about 25 minutes behind)"
+          asOf={versions.asOf}
+          refreshing={versions.refreshing}
+          flush
+        >
+          <DataState
+            data={versions.data}
+            loading={versions.loading}
+            warming={versions.warming}
+            error={versions.error}
+            empty={PAGE_PLAIN_COPY.fleet.versionsEmptyState}
+          >
+            {(rows) => (
+              <Table>
+                <TableHeader>
+                  <TableRow className="bg-muted/35 hover:bg-muted/35">
+                    <TableHead className="pl-4">Harness</TableHead>
+                    <TableHead>Version</TableHead>
+                    <TableHead>Who</TableHead>
+                    <TableHead className="text-right">Principals</TableHead>
+                    <TableHead className="text-right">Requests</TableHead>
+                    <TableHead className="pr-4">Last seen</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {rows.map((r) => (
+                    <TableRow key={`${r.coding_agent}-${r.agent_version}-${r.requester_type}`}>
+                      <TableCell className="pl-4 font-medium">{r.coding_agent}</TableCell>
+                      <TableCell className="font-mono text-xs">{r.agent_version || '—'}</TableCell>
+                      <TableCell className="text-muted-foreground">{who(r.requester_type)}</TableCell>
+                      <TableCell className="text-right tabular-nums">{count(r.principals)}</TableCell>
+                      <TableCell className="text-right tabular-nums">{count(r.requests)}</TableCell>
+                      <TableCell className="pr-4 text-muted-foreground" title={utc(r.last_seen_at)}>
+                        {ago(r.last_seen_at)}
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            )}
+          </DataState>
+        </Panel>
+      )}
+
+      {!fastSessions.loading &&
+      !fastSessions.warming &&
+      !fastSessions.error &&
+      fastSessions.data !== null &&
+      fastSessions.data.length === 0 ? (
+        <CompactEmptySection
+          testId="fleet-empty-sessions"
+          title="Agent sessions per day, last 7 days"
+          message={PAGE_PLAIN_COPY.fleet.sessionsEmptyState}
+        />
+      ) : (
+        <Panel
+          title="Agent sessions per day, last 7 days"
+          description="Flags only, never message text: looping, touching credentials, tool and model errors"
+          source="cap_obs.gateway_requests (sessions & model errors) + cap_obs.agent_sessions (trace flags)"
+          asOf={fastSessions.asOf ?? sessions.asOf}
+          refreshing={
+            fastSessions.refreshing || sessions.refreshing || (!hasTraceData && !sessions.error && sessions.loading)
+          }
+          flush
+        >
+          <DataState
+            data={fastSessions.data}
+            loading={fastSessions.loading}
+            warming={fastSessions.warming}
+            loadingMessage="Loading 7-day gateway sessions…"
+            error={fastSessions.error}
+            empty={PAGE_PLAIN_COPY.fleet.sessionsEmptyState}
+          >
+            {(rows) => (
+              <>
+                {traceFailedWithFast && (
+                  <Alert className="mx-4 mt-3 bg-muted/35 border-border/70">
+                    <AlertTriangle className="size-4 text-warning-foreground" />
+                    <AlertDescription className="text-xs text-muted-foreground">
+                      Trace flags couldn&apos;t load ({sessions.error}). Showing gateway session counts and model
+                      errors.
+                    </AlertDescription>
+                  </Alert>
+                )}
+                <Table>
+                  <TableHeader>
+                    <TableRow className="bg-muted/35 hover:bg-muted/35">
+                      <TableHead className="pl-4">Day</TableHead>
+                      <TableHead>Who</TableHead>
+                      <TableHead className="text-right">Sessions</TableHead>
+                      <TableHead className="text-right">Looped</TableHead>
+                      <TableHead className="text-right">Touched credentials</TableHead>
+                      <TableHead className="text-right">Tool errors</TableHead>
+                      <TableHead className="pr-4 text-right">Model errors</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {rows.map((r) => {
+                      const traceRow = traceByKey.get(`${r.session_date}::${r.requester_type}`);
+                      const renderFlag = (value: number | undefined) => {
+                        if (hasTraceData) return count(value ?? 0);
+                        if (sessions.error) {
+                          return (
+                            <span className="text-destructive" title={sessions.error}>
+                              Unavailable
+                            </span>
+                          );
+                        }
+                        return <span className="text-muted-foreground">loading…</span>;
+                      };
+                      return (
+                        <TableRow key={`${r.session_date}-${r.requester_type}`}>
+                          <TableCell className="pl-4 font-mono text-xs">{r.session_date}</TableCell>
+                          <TableCell className="text-muted-foreground">{who(r.requester_type)}</TableCell>
+                          <TableCell className="text-right font-medium tabular-nums">{count(r.sessions)}</TableCell>
+                          <TableCell className="text-right tabular-nums">{renderFlag(traceRow?.looped)}</TableCell>
+                          <TableCell className="text-right tabular-nums">
+                            {renderFlag(traceRow?.touched_credentials)}
+                          </TableCell>
+                          <TableCell className="text-right tabular-nums">{renderFlag(traceRow?.tool_errors)}</TableCell>
+                          <TableCell className="pr-4 text-right tabular-nums">{count(r.model_errors)}</TableCell>
+                        </TableRow>
+                      );
+                    })}
+                  </TableBody>
+                </Table>
+              </>
+            )}
+          </DataState>
+        </Panel>
+      )}
 
       <Alert className="bg-muted/35 border-border/70">
         <Info className="size-4 text-muted-foreground" />

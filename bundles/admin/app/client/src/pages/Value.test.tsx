@@ -2058,4 +2058,88 @@ describe('ValuePage', () => {
     expect(html).toContain('n=2 → 2');
     expect(html).toContain('unknown → unknown');
   });
+
+  it('Empty-section collapse: renders 1-line compact bars for empty Value sections and collapses unevaluated no-live-data changes into an expandable summary', () => {
+    queryState.set('value_table_presence', ok([{ table_name: 'ci_runs_change_id' }]));
+    queryState.set(
+      'value_change_effects',
+      ok([
+        {
+          recorded_at: '2026-12-03T10:00:00Z',
+          workflow: 'cap-deploy',
+          target: 'prod',
+          change_id: 'chg-empty-1',
+          commit_sha: '1111111',
+          plan_add: 0,
+          plan_change: 1,
+          plan_delete: 0,
+          note: null,
+          verdict_id: null,
+          gate_run_id: null,
+          verdict: null,
+          card_verdict: null,
+          card_better: null,
+          card_costs_more: null,
+          suite_role: null,
+          pass_at_1: null,
+          baseline_pass_at_1: null,
+          delta: null,
+          est_list_cost_per_success: null,
+          valid_trials: null,
+          tasks: null,
+          pre_sessions: 0,
+          pre_active_devs: 0,
+          post_sessions: 0,
+          post_active_devs: 0,
+        },
+        {
+          recorded_at: '2026-12-02T10:00:00Z',
+          workflow: 'cap-deploy',
+          target: 'prod',
+          change_id: 'chg-empty-2',
+          commit_sha: '2222222',
+          plan_add: 0,
+          plan_change: 1,
+          plan_delete: 0,
+          note: null,
+          verdict_id: null,
+          gate_run_id: null,
+          verdict: null,
+          card_verdict: null,
+          card_better: null,
+          card_costs_more: null,
+          suite_role: null,
+          pass_at_1: null,
+          baseline_pass_at_1: null,
+          delta: null,
+          est_list_cost_per_success: null,
+          valid_trials: null,
+          tasks: null,
+          pre_sessions: 0,
+          pre_active_devs: 0,
+          post_sessions: 0,
+          post_active_devs: 0,
+        },
+      ])
+    );
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+
+    // Honest empty Value headline words stay intact
+    expect(html).toContain('No measured engineering outcome yet.');
+    // Empty sections render compact 1-line bars instead of full panels
+    expect(html).toContain('data-testid="value-empty-adoption"');
+    expect(html).toContain('data-testid="value-empty-work-types"');
+    expect(html).toContain('data-testid="value-empty-struggle"');
+    expect(html).toContain('data-testid="value-empty-metrics"');
+    expect(html).toContain('not measured yet');
+    // Unevaluated rows with no live data collapse into expandable "2 changes not yet evaluated"
+    expect(html).toContain('data-testid="unevaluated-changes-collapse"');
+    expect(html).not.toMatch(/<details open=""[^>]*data-testid="unevaluated-changes-collapse"/);
+    expect(html).toContain('2 changes not yet evaluated');
+  });
 });

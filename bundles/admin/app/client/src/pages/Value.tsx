@@ -17,8 +17,8 @@ import {
   TableHeader,
   TableRow,
 } from '@databricks/appkit-ui/react';
-import { AlertTriangle, GitCommitHorizontal, Info, Layers, Target, TrendingUp } from 'lucide-react';
-import { DataState, KpiCard, PageHeader, Panel, StatusBadge } from '@/components/ui';
+import { AlertTriangle, ChevronDown, GitCommitHorizontal, Info, Layers, Target, TrendingUp } from 'lucide-react';
+import { CompactEmptySection, DataState, KpiCard, PageHeader, Panel, StatusBadge } from '@/components/ui';
 import { ValueHeadlineCard } from '@/components/ValueHeadlineCard';
 import { useCatalogAndEnvParams, useCatalogParams } from '@/lib/kit';
 import { useSwrAnalyticsQuery } from '@/lib/swr-query';
@@ -481,6 +481,180 @@ export function ValuePage() {
     workTypes.data,
   ]);
 
+  const adoptionLoading = adoption.loading || serviceUsage.loading || gateway24h.loading;
+  const adoptionError = adoption.error || serviceUsage.error || gateway24h.error;
+  const adoptionIsEmpty = !adoptionLoading && !adoption.warming && !adoptionError && !adoptionStats.hasAnyActivity;
+  const changeEffectsIsEmpty =
+    !changeEffectsLoading && !activeChangeEffects.warming && !panelAError && changeRowsWithOutcomes.length === 0;
+  const workTypesIsEmpty = !workTypesLoading && !workTypes.warming && !workTypesError && suiteCards.length === 0;
+  const struggleIsEmpty =
+    !failureClustersLoading &&
+    !failureClusters.warming &&
+    !failureClustersEffectiveError &&
+    (failureClustersEffectiveData?.length ?? 0) === 0;
+  const metricsIsEmpty =
+    !benchmarkMetricsLoading &&
+    !benchmarkMetrics.warming &&
+    !benchmarkMetricsEffectiveError &&
+    (benchmarkMetricRows?.length ?? 0) === 0;
+
+  const renderChangeEffectTable = (rows: typeof changeRowsWithOutcomes) => (
+    <div className="w-full overflow-x-auto">
+      <Table>
+        <TableHeader>
+          <TableRow className="bg-muted/35 hover:bg-muted/35">
+            <TableHead className="pl-4">Change</TableHead>
+            <TableHead>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span>Sandbox eval</span>
+                <Badge variant="outline" className="text-[10px] font-normal">
+                  Causal · Sandbox eval
+                </Badge>
+              </div>
+            </TableHead>
+            <TableHead className="pr-4">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span>Live sessions (7d before → 7d after)</span>
+                <Badge variant="secondary" className="text-[10px] font-normal">
+                  Observed · may be confounded
+                </Badge>
+              </div>
+            </TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {rows.map((r) => {
+            const v = r.isCausallyLinked
+              ? gateVerdict({
+                  verdict: r.verdict,
+                  card_verdict: r.card_verdict,
+                  card_better: r.card_better,
+                  card_costs_more: r.card_costs_more,
+                })
+              : null;
+            const planSummary = [
+              r.plan_add !== null ? `+${r.plan_add}` : null,
+              r.plan_change !== null ? `~${r.plan_change}` : null,
+              r.plan_delete !== null ? `-${r.plan_delete}` : null,
+            ]
+              .filter(Boolean)
+              .join(' ');
+            return (
+              <TableRow key={`${r.recorded_at}-${r.target}-${r.commit_sha ?? ''}`}>
+                <TableCell className="pl-4 align-top whitespace-normal break-words max-w-[260px]">
+                  <div className="font-medium text-xs text-foreground">
+                    {escapeInvisibleChars(r.change_id || r.target || r.workflow)}
+                  </div>
+                  <div className="text-[11px] text-muted-foreground mt-0.5 flex flex-wrap items-center gap-1.5">
+                    <span title={utc(r.recorded_at)}>{ago(r.recorded_at)}</span>
+                    {r.commit_sha && <code className="font-mono">{r.commit_sha.slice(0, 7)}</code>}
+                    {planSummary && <span>({planSummary})</span>}
+                  </div>
+                  {r.note && (
+                    <div className="text-[11px] text-muted-foreground mt-0.5">{escapeInvisibleChars(r.note)}</div>
+                  )}
+                </TableCell>
+                <TableCell className="align-top whitespace-normal">
+                  {r.isCausallyLinked && v ? (
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <StatusBadge tone={v.tone}>{v.label}</StatusBadge>
+                        <Badge variant="outline" className="text-[10px]">
+                          Causal · Sandbox eval (linked at approval)
+                        </Badge>
+                      </div>
+                      <div className="text-[11px] text-muted-foreground flex flex-wrap gap-x-2.5">
+                        {r.delta !== null && hasMixedBasis(r.pass_at_1, r.baseline_pass_at_1, r.delta) ? (
+                          <span>{formatSignedPtsOneDecimal(r.delta)} vs baseline (per-task mean)</span>
+                        ) : (
+                          <span>
+                            pass@1 {pct(r.pass_at_1)}
+                            {r.delta !== null ? ` (${signed(r.delta)})` : ''}
+                          </span>
+                        )}
+                        <span>{formatSampleSizeLabel(r.tasks, r.valid_trials)}</span>
+                        <span>$/pass {costPerPass(r.est_list_cost_per_success)}</span>
+                      </div>
+                      {rowHasCrossTimeCaveat(r) && (
+                        <div
+                          className="text-[11px] text-muted-foreground"
+                          data-testid={`change-effect-cross-time-${r.gate_run_id}`}
+                        >
+                          {ON_CHANGE_CROSS_TIME_CAVEAT}
+                        </div>
+                      )}
+                    </div>
+                  ) : r.isNonValueLinked ? (
+                    <div className="space-y-1" data-testid={`change-effect-non-value-${r.gate_run_id}`}>
+                      <StatusBadge tone="neutral">
+                        Non-value suite ({escapeInvisibleChars((r.suite_role ?? 'unlabelled').trim() || 'unlabelled')})
+                      </StatusBadge>
+                      <div className="text-[11px] text-muted-foreground">
+                        Excluded from Value page —{' '}
+                        <Link to="/evals" className="text-primary underline underline-offset-4 hover:text-primary/80">
+                          view in Evaluations
+                        </Link>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="space-y-1">
+                      <StatusBadge tone="neutral">Not evaluated</StatusBadge>
+                      <div className="text-[11px] text-muted-foreground">
+                        {hasCiRunsChangeId ? (
+                          <>
+                            No linked <code>verdict_id</code>
+                          </>
+                        ) : (
+                          "Links appear after this release's Terraform stage"
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </TableCell>
+                <TableCell className="pr-4 align-top whitespace-normal">
+                  <div className="grid grid-cols-2 xl:grid-cols-4 gap-x-3 gap-y-1.5 text-xs">
+                    <div>
+                      <div className="text-[10px] text-muted-foreground">Done share</div>
+                      <div className="font-medium tabular-nums">
+                        {r.preDoneShare !== null ? pct(r.preDoneShare) : '—'} →{' '}
+                        {r.postDoneShare !== null ? pct(r.postDoneShare) : '—'}
+                      </div>
+                      <div className="text-[10px] text-muted-foreground tabular-nums">
+                        n={r.preJudged} → {r.postJudged}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] text-muted-foreground">Cost / done</div>
+                      <div className="font-medium tabular-nums">
+                        {r.preCostPerDone !== null ? costPerPass(r.preCostPerDone) : 'unknown'} →{' '}
+                        {r.postCostPerDone !== null ? costPerPass(r.postCostPerDone) : 'unknown'}
+                      </div>
+                      <div className="text-[10px] text-muted-foreground">
+                        billing lags ~1 day; recent days may be low
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] text-muted-foreground">Sessions</div>
+                      <div className="font-medium tabular-nums">
+                        {count(r.pre_sessions)} → {count(r.post_sessions)}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] text-muted-foreground">Active devs</div>
+                      <div className="font-medium tabular-nums">
+                        {count(r.pre_active_devs)} → {count(r.post_active_devs)}
+                      </div>
+                    </div>
+                  </div>
+                </TableCell>
+              </TableRow>
+            );
+          })}
+        </TableBody>
+      </Table>
+    </div>
+  );
+
   return (
     <div className="space-y-6">
       <div data-tour="value">
@@ -513,615 +687,552 @@ export function ValuePage() {
       <ValueHeadlineCard model={headlineModel} loading={workTypesLoading} />
 
       {/* Panel (c): Adoption & spend (top panel per N-3) */}
-      <Panel
-        title="Adoption & spend"
-        description="Active human developers, 7-day sessions, observed gateway list cost per active developer-day, model mix, and 30-day skill & MCP adoption."
-        source="cap_obs.gateway_daily, cap_obs.gateway_cost_daily, cap_obs.gateway_requests, cap_obs.agent_sessions"
-        icon={<TrendingUp />}
-        iconTone="primary"
-        asOf={adoption.asOf}
-        refreshing={adoption.refreshing}
-      >
-        <DataState
-          data={adoptionStats.hasAnyActivity ? [adoptionStats] : []}
-          loading={adoption.loading || serviceUsage.loading || gateway24h.loading}
-          warming={adoption.warming}
-          error={adoption.error || serviceUsage.error || gateway24h.error}
-          empty="No developer activity yet (usage rows arrive ~25–27 min after first request). Share your generated developer guide so your pilot pod can launch with ug claude."
-        >
-          {() => (
-            <div className="space-y-4">
-              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-                <KpiCard
-                  label="Active devs (7d)"
-                  value={count(adoptionStats.activeDevs7d)}
-                  sub="Human developers (requester_type = USER)"
-                  source="cap_obs.gateway_daily"
-                />
-                <KpiCard
-                  label="Sessions (7d)"
-                  value={count(adoptionStats.humanSessions7d)}
-                  sub="Completed & in-flight developer sessions"
-                  source="cap_obs.agent_sessions"
-                />
-                <KpiCard
-                  label="Spend / active dev / day"
-                  value={
-                    adoptionStats.costPerActiveDevDay !== null ? money(adoptionStats.costPerActiveDevDay) : 'unknown'
-                  }
-                  sub={
-                    adoptionStats.partlyPriced
-                      ? 'Observed gateway list cost (7d completed UTC days, partly priced)'
-                      : 'Observed gateway list cost (7d completed UTC days)'
-                  }
-                  source="cap_obs.gateway_cost_daily"
-                />
-                <KpiCard
-                  label="24h gateway success"
-                  value={adoptionStats.gwSuccessRate !== null ? pct(adoptionStats.gwSuccessRate) : '—'}
-                  sub={`${count(adoptionStats.gwReqs)} requests (24h)`}
-                  source="cap_obs.gateway_requests"
-                />
-              </div>
-
-              {adoptionStats.silentHarnesses.length > 0 && (
-                <div className="space-y-1">
-                  {adoptionStats.silentHarnesses.map((h) => (
-                    <p key={h.harness} className="text-xs text-muted-foreground">
-                      Sessions not reported by {escapeInvisibleChars(h.harness)} ({count(h.requests)} requests carry no
-                      session id). Requests and active developers still count.
-                    </p>
-                  ))}
-                </div>
-              )}
-
-              <div className="grid gap-4 md:grid-cols-2">
-                <div className="rounded-md border border-border/80 p-3 space-y-2.5">
-                  <div className="text-xs font-semibold text-foreground">Model mix (7d)</div>
-                  {adoptionStats.services.length === 0 ? (
-                    <div className="text-xs text-muted-foreground">No model service usage in the last 7 days.</div>
-                  ) : (
-                    <div className="space-y-2">
-                      {adoptionStats.services.map((s) => {
-                        const share =
-                          adoptionStats.totalServiceReqs > 0 ? (s.requests ?? 0) / adoptionStats.totalServiceReqs : 0;
-                        return (
-                          <div key={s.service_name} className="space-y-1">
-                            <div className="flex items-center justify-between text-xs">
-                              <span className="font-mono truncate">{shortModel(s.service_name)}</span>
-                              <span className="text-muted-foreground tabular-nums shrink-0">
-                                {pct(share)} ·{' '}
-                                {s.list_cost !== null && s.list_cost !== undefined ? money(s.list_cost) : 'unknown'}
-                              </span>
-                            </div>
-                            <div className="h-1.5 rounded-full bg-muted overflow-hidden">
-                              <div
-                                className="h-full rounded-full bg-primary"
-                                style={{ width: `${Math.max(4, Math.round(share * 100))}%` }}
-                              />
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-
-                <div className="rounded-md border border-border/80 p-3 space-y-2.5">
-                  <div className="text-xs font-semibold text-foreground">Skill & MCP adoption (30d)</div>
-                  {adoptionStats.components.length === 0 ? (
-                    <div className="text-xs text-muted-foreground">
-                      No shipped skill or MCP calls recorded in human sessions over the last 30 days.
-                    </div>
-                  ) : (
-                    <div className="space-y-2">
-                      {adoptionStats.components.map((c) => {
-                        const share = adoptionStats.total30d > 0 ? (c.sessions_30d ?? 0) / adoptionStats.total30d : 0;
-                        return (
-                          <div key={c.component} className="space-y-1">
-                            <div className="flex items-center justify-between text-xs">
-                              <span className="font-mono truncate">{c.component}</span>
-                              <span className="text-muted-foreground tabular-nums shrink-0">
-                                {count(c.sessions_30d)} sessions ({pct(share)})
-                              </span>
-                            </div>
-                            <div className="h-1.5 rounded-full bg-muted overflow-hidden">
-                              <div
-                                className="h-full rounded-full bg-success"
-                                style={{ width: `${Math.max(4, Math.round(share * 100))}%` }}
-                              />
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              </div>
-            </div>
-          )}
-        </DataState>
-      </Panel>
-
-      {/* Panel (a): Change, then effect */}
-      <Panel
-        title="Change, then effect"
-        description="Applied changes beside their strictly linked Sandbox eval verdict (verdict_id) and 7-day before/after live developer sessions."
-        source="cap_obs.ci_runs, cap_obs.change_approvals_v1, cap_evals.harbor_gate_results, cap_obs.agent_sessions, cap_evals.session_review"
-        icon={<GitCommitHorizontal />}
-        iconTone="primary"
-        asOf={activeChangeEffects.asOf}
-        refreshing={activeChangeEffects.refreshing}
-        flush
-      >
-        <DataState
-          data={changeRowsWithOutcomes}
-          loading={changeEffectsLoading}
-          warming={activeChangeEffects.warming}
-          error={panelAError}
-          empty="No applied changes with before/after sessions yet. Apply a change set, let developers run sessions, and review 10 sampled sessions in MLflow (session-review) to see observed Done share and Cost per done session."
-        >
-          {(rows) => (
-            <div className="w-full overflow-x-auto">
-              <Table>
-                <TableHeader>
-                  <TableRow className="bg-muted/35 hover:bg-muted/35">
-                    <TableHead className="pl-4">Change</TableHead>
-                    <TableHead>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span>Sandbox eval</span>
-                        <Badge variant="outline" className="text-[10px] font-normal">
-                          Causal · Sandbox eval
-                        </Badge>
-                      </div>
-                    </TableHead>
-                    <TableHead className="pr-4">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span>Live sessions (7d before → 7d after)</span>
-                        <Badge variant="secondary" className="text-[10px] font-normal">
-                          Observed · may be confounded
-                        </Badge>
-                      </div>
-                    </TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {rows.map((r) => {
-                    const v = r.isCausallyLinked
-                      ? gateVerdict({
-                          verdict: r.verdict,
-                          card_verdict: r.card_verdict,
-                          card_better: r.card_better,
-                          card_costs_more: r.card_costs_more,
-                        })
-                      : null;
-                    const planSummary = [
-                      r.plan_add !== null ? `+${r.plan_add}` : null,
-                      r.plan_change !== null ? `~${r.plan_change}` : null,
-                      r.plan_delete !== null ? `-${r.plan_delete}` : null,
-                    ]
-                      .filter(Boolean)
-                      .join(' ');
-                    return (
-                      <TableRow key={`${r.recorded_at}-${r.target}-${r.commit_sha ?? ''}`}>
-                        <TableCell className="pl-4 align-top whitespace-normal break-words max-w-[260px]">
-                          <div className="font-medium text-xs text-foreground">
-                            {escapeInvisibleChars(r.change_id || r.target || r.workflow)}
-                          </div>
-                          <div className="text-[11px] text-muted-foreground mt-0.5 flex flex-wrap items-center gap-1.5">
-                            <span title={utc(r.recorded_at)}>{ago(r.recorded_at)}</span>
-                            {r.commit_sha && <code className="font-mono">{r.commit_sha.slice(0, 7)}</code>}
-                            {planSummary && <span>({planSummary})</span>}
-                          </div>
-                          {r.note && (
-                            <div className="text-[11px] text-muted-foreground mt-0.5">
-                              {escapeInvisibleChars(r.note)}
-                            </div>
-                          )}
-                        </TableCell>
-                        <TableCell className="align-top whitespace-normal">
-                          {r.isCausallyLinked && v ? (
-                            <div className="space-y-1">
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <StatusBadge tone={v.tone}>{v.label}</StatusBadge>
-                                <Badge variant="outline" className="text-[10px]">
-                                  Causal · Sandbox eval (linked at approval)
-                                </Badge>
-                              </div>
-                              <div className="text-[11px] text-muted-foreground flex flex-wrap gap-x-2.5">
-                                {r.delta !== null && hasMixedBasis(r.pass_at_1, r.baseline_pass_at_1, r.delta) ? (
-                                  <span>{formatSignedPtsOneDecimal(r.delta)} vs baseline (per-task mean)</span>
-                                ) : (
-                                  <span>
-                                    pass@1 {pct(r.pass_at_1)}
-                                    {r.delta !== null ? ` (${signed(r.delta)})` : ''}
-                                  </span>
-                                )}
-                                <span>{formatSampleSizeLabel(r.tasks, r.valid_trials)}</span>
-                                <span>$/pass {costPerPass(r.est_list_cost_per_success)}</span>
-                              </div>
-                              {rowHasCrossTimeCaveat(r) && (
-                                <div
-                                  className="text-[11px] text-muted-foreground"
-                                  data-testid={`change-effect-cross-time-${r.gate_run_id}`}
-                                >
-                                  {ON_CHANGE_CROSS_TIME_CAVEAT}
-                                </div>
-                              )}
-                            </div>
-                          ) : r.isNonValueLinked ? (
-                            <div className="space-y-1" data-testid={`change-effect-non-value-${r.gate_run_id}`}>
-                              <StatusBadge tone="neutral">
-                                Non-value suite (
-                                {escapeInvisibleChars((r.suite_role ?? 'unlabelled').trim() || 'unlabelled')})
-                              </StatusBadge>
-                              <div className="text-[11px] text-muted-foreground">
-                                Excluded from Value page —{' '}
-                                <Link
-                                  to="/evals"
-                                  className="text-primary underline underline-offset-4 hover:text-primary/80"
-                                >
-                                  view in Evaluations
-                                </Link>
-                              </div>
-                            </div>
-                          ) : (
-                            <div className="space-y-1">
-                              <StatusBadge tone="neutral">Not evaluated</StatusBadge>
-                              <div className="text-[11px] text-muted-foreground">
-                                {hasCiRunsChangeId ? (
-                                  <>
-                                    No linked <code>verdict_id</code>
-                                  </>
-                                ) : (
-                                  "Links appear after this release's Terraform stage"
-                                )}
-                              </div>
-                            </div>
-                          )}
-                        </TableCell>
-                        <TableCell className="pr-4 align-top whitespace-normal">
-                          <div className="grid grid-cols-2 xl:grid-cols-4 gap-x-3 gap-y-1.5 text-xs">
-                            <div>
-                              <div className="text-[10px] text-muted-foreground">Done share</div>
-                              <div className="font-medium tabular-nums">
-                                {r.preDoneShare !== null ? pct(r.preDoneShare) : '—'} →{' '}
-                                {r.postDoneShare !== null ? pct(r.postDoneShare) : '—'}
-                              </div>
-                              <div className="text-[10px] text-muted-foreground tabular-nums">
-                                n={r.preJudged} → {r.postJudged}
-                              </div>
-                            </div>
-                            <div>
-                              <div className="text-[10px] text-muted-foreground">Cost / done</div>
-                              <div className="font-medium tabular-nums">
-                                {r.preCostPerDone !== null ? costPerPass(r.preCostPerDone) : 'unknown'} →{' '}
-                                {r.postCostPerDone !== null ? costPerPass(r.postCostPerDone) : 'unknown'}
-                              </div>
-                              <div className="text-[10px] text-muted-foreground">
-                                billing lags ~1 day; recent days may be low
-                              </div>
-                            </div>
-                            <div>
-                              <div className="text-[10px] text-muted-foreground">Sessions</div>
-                              <div className="font-medium tabular-nums">
-                                {count(r.pre_sessions)} → {count(r.post_sessions)}
-                              </div>
-                            </div>
-                            <div>
-                              <div className="text-[10px] text-muted-foreground">Active devs</div>
-                              <div className="font-medium tabular-nums">
-                                {count(r.pre_active_devs)} → {count(r.post_active_devs)}
-                              </div>
-                            </div>
-                          </div>
-                        </TableCell>
-                      </TableRow>
-                    );
-                  })}
-                </TableBody>
-              </Table>
-            </div>
-          )}
-        </DataState>
-      </Panel>
-
-      {/* Panel (b): By work type */}
-      <Panel
-        title="By work type"
-        description="Controlled value-suite eval pass rates, trend, sample size (n), cost per pass, and latency — guard and diagnostic suites are excluded."
-        source="cap_evals.harbor_gate_results, cap_evals.harbor_trials, cap_evals.benchmark_examples"
-        icon={<Layers />}
-        iconTone="good"
-        asOf={workTypes.asOf}
-        refreshing={workTypes.refreshing}
-      >
-        <DataState
-          data={suiteCards}
-          loading={workTypesLoading}
-          warming={workTypes.warming}
-          error={workTypesError}
-          empty="No own-work benchmark suites measured yet. Only suites labelled value appear here; build a value suite from your sessions, then click Measure it first."
-        >
-          {(cards) => (
-            <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
-              {cards.map((card) => {
-                const v = gateVerdict({
-                  verdict: card.latest.verdict,
-                  card_verdict: card.latest.card_verdict,
-                  card_better: card.latest.card_better,
-                  card_costs_more: card.latest.card_costs_more,
-                });
-                const costsMoreReason = v.costsMore;
-                const measuredTrials = card.latest.valid_trials ?? card.latest.trial_count;
-                return (
-                  <Card key={card.suite} className="flex flex-col justify-between shadow-none border-border/80">
-                    <CardHeader className="pb-2 pt-3 px-3.5">
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0 space-y-1">
-                          <div className="flex flex-wrap items-center gap-1">
-                            {card.workTypeTags.map((wt) => (
-                              <Badge key={wt} variant="secondary" className="text-[10px] font-mono">
-                                {escapeInvisibleChars(wt)}
-                              </Badge>
-                            ))}
-                          </div>
-                          <CardTitle className="text-sm font-semibold truncate">{card.displayName}</CardTitle>
-                        </div>
-                        <StatusBadge tone={v.tone}>{v.label}</StatusBadge>
-                      </div>
-                    </CardHeader>
-                    <CardContent className="px-3.5 py-2 space-y-2">
-                      <div className="flex items-center justify-between gap-3">
-                        {card.latest.delta !== null &&
-                        hasMixedBasis(card.latest.pass_at_1, card.latest.baseline_pass_at_1, card.latest.delta) ? (
-                          <div>
-                            <div className="text-lg font-semibold tabular-nums leading-none">
-                              {formatSignedPtsOneDecimal(card.latest.delta)}
-                            </div>
-                            <div className="text-[11px] text-muted-foreground mt-1">
-                              {['vs baseline (per-task mean)', formatVerdictBasisDetail(card.latest)]
-                                .filter(Boolean)
-                                .join(' · ')}
-                            </div>
-                          </div>
-                        ) : (
-                          <div>
-                            <div className="text-lg font-semibold tabular-nums leading-none">
-                              {pct(card.latest.pass_at_1)}
-                            </div>
-                            <div className="text-[11px] text-muted-foreground mt-1">
-                              {card.latest.delta !== null ? `${signed(card.latest.delta)} vs baseline` : 'no baseline'}
-                            </div>
-                          </div>
-                        )}
-                        <Sparkline values={card.sparkline} />
-                      </div>
-                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
-                        <span>$/pass {costPerPass(card.latest.est_list_cost_per_success)}</span>
-                        {card.latest.tasks !== null && card.latest.tasks !== undefined && card.latest.tasks > 0 && (
-                          <span>
-                            n={count(card.latest.tasks)} {card.latest.tasks === 1 ? 'task' : 'tasks'}
-                          </span>
-                        )}
-                        {measuredTrials !== null && measuredTrials !== undefined && (
-                          <span>measured on {count(measuredTrials)} trials</span>
-                        )}
-                        <span>
-                          p50 / p95 {durationSec(card.latest.p50_sec)} / {durationSec(card.latest.p95_sec)}
-                        </span>
-                        {costsMoreReason && (
-                          <Badge
-                            variant="outline"
-                            title={costsMoreReason}
-                            className="bg-warning/15 text-warning-foreground border-warning/35 text-[10px]"
-                          >
-                            Costs more
-                          </Badge>
-                        )}
-                      </div>
-                      {card.latest.sample_seed && card.latest.sample_seed.trim() && (
-                        <p className="text-[11px] text-muted-foreground">
-                          random sample of your sessions (seed {escapeInvisibleChars(card.latest.sample_seed.trim())})
-                        </p>
-                      )}
-                      {rowHasCrossTimeCaveat(card.latest) && (
-                        <p
-                          className="text-[11px] text-muted-foreground"
-                          data-testid={`work-type-cross-time-${card.latest.run_id}`}
-                        >
-                          {ON_CHANGE_CROSS_TIME_CAVEAT}
-                        </p>
-                      )}
-                    </CardContent>
-                    <CardFooter className="border-t border-border/60 px-3.5 py-2 flex items-center justify-between text-xs">
-                      <Link to="/evals" className="text-primary hover:underline font-medium">
-                        View runs
-                      </Link>
-                      <Link to="/benchmarks" className="text-muted-foreground hover:text-foreground">
-                        Add example
-                      </Link>
-                    </CardFooter>
-                  </Card>
-                );
-              })}
-            </div>
-          )}
-        </DataState>
-      </Panel>
-
-      <div className="grid gap-6 xl:grid-cols-2">
-        {/* Panel (d): Where agents struggle */}
+      {adoptionIsEmpty ? (
+        <CompactEmptySection
+          testId="value-empty-adoption"
+          title="Adoption & spend"
+          message="No developer activity yet (usage rows arrive ~25–27 min after first request). Share your generated developer guide so your pilot pod can launch with ug claude."
+        />
+      ) : (
         <Panel
-          title="Where agents struggle"
-          description="Deterministic failure clusters from reviewed sessions — convert any cluster into a regression benchmark."
-          source="cap_evals.session_review"
-          icon={<AlertTriangle />}
-          iconTone="warn"
-          asOf={failureClusters.asOf}
-          refreshing={failureClusters.refreshing}
-          flush
+          title="Adoption & spend"
+          description="Active human developers, 7-day sessions, observed gateway list cost per active developer-day, model mix, and 30-day skill & MCP adoption."
+          source="cap_obs.gateway_daily, cap_obs.gateway_cost_daily, cap_obs.gateway_requests, cap_obs.agent_sessions"
+          icon={<TrendingUp />}
+          iconTone="primary"
+          asOf={adoption.asOf}
+          refreshing={adoption.refreshing}
         >
           <DataState
-            data={failureClustersEffectiveData?.slice(0, 8) ?? null}
-            loading={failureClustersLoading}
-            warming={failureClusters.warming}
-            error={failureClustersEffectiveError}
-            empty="No flagged failure clusters yet. Enable cap-session-review once pilot sessions are running to surface loops, tool errors, and credential touches with one-click benchmark creation."
+            data={adoptionStats.hasAnyActivity ? [adoptionStats] : []}
+            loading={adoptionLoading}
+            warming={adoption.warming}
+            error={adoptionError}
+            empty="No developer activity yet (usage rows arrive ~25–27 min after first request). Share your generated developer guide so your pilot pod can launch with ug claude."
           >
-            {(rows) => (
-              <Table>
-                <TableHeader>
-                  <TableRow className="bg-muted/35 hover:bg-muted/35">
-                    <TableHead className="pl-4">Signal</TableHead>
-                    <TableHead>Harness</TableHead>
-                    <TableHead>Tools</TableHead>
-                    <TableHead className="text-right">Sessions</TableHead>
-                    <TableHead className="pr-4 text-right">Action</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {rows.map((c) => {
-                    const safeRule = escapeInvisibleChars(c.rule);
-                    const safeHarness = escapeInvisibleChars(c.harness);
-                    const safeSig = escapeInvisibleChars(c.tool_signature);
-                    const safeRuleParam = sanitizeClusterParam(c.rule);
-                    const safeHarnessParam = sanitizeClusterParam(c.harness);
-                    const wizardUrl = safeRuleParam
-                      ? `/benchmarks?rule=${encodeURIComponent(safeRuleParam)}${
-                          safeHarnessParam ? `&harness=${encodeURIComponent(safeHarnessParam)}` : ''
-                        }`
-                      : '/benchmarks';
-                    return (
-                      <TableRow key={`${c.rule}::${c.harness}::${c.tool_signature}`}>
-                        <TableCell className="pl-4">
-                          <Badge variant="outline" className="font-mono text-[11px]">
-                            {safeRule}
-                          </Badge>
-                        </TableCell>
-                        <TableCell className="text-xs">
-                          <Badge variant="secondary" className="text-[11px]">
-                            {safeHarness}
-                          </Badge>
-                        </TableCell>
-                        <TableCell className="font-mono text-[11px] text-muted-foreground max-w-44 truncate">
-                          {safeSig}
-                        </TableCell>
-                        <TableCell className="text-right text-xs tabular-nums">
-                          <div className="font-medium">{count(c.session_count)}</div>
-                          <div className="text-[10px] text-muted-foreground">{ago(c.latest_at)}</div>
-                        </TableCell>
-                        <TableCell className="pr-4 text-right">
-                          <Button asChild size="sm" variant="outline" className="h-7 text-xs">
-                            <Link to={wizardUrl}>Turn into a benchmark</Link>
-                          </Button>
-                        </TableCell>
-                      </TableRow>
-                    );
-                  })}
-                </TableBody>
-              </Table>
+            {() => (
+              <div className="space-y-4">
+                <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                  <KpiCard
+                    label="Active devs (7d)"
+                    value={count(adoptionStats.activeDevs7d)}
+                    sub="Human developers (requester_type = USER)"
+                    source="cap_obs.gateway_daily"
+                  />
+                  <KpiCard
+                    label="Sessions (7d)"
+                    value={count(adoptionStats.humanSessions7d)}
+                    sub="Completed & in-flight developer sessions"
+                    source="cap_obs.agent_sessions"
+                  />
+                  <KpiCard
+                    label="Spend / active dev / day"
+                    value={
+                      adoptionStats.costPerActiveDevDay !== null ? money(adoptionStats.costPerActiveDevDay) : 'unknown'
+                    }
+                    sub={
+                      adoptionStats.partlyPriced
+                        ? 'Observed gateway list cost (7d completed UTC days, partly priced)'
+                        : 'Observed gateway list cost (7d completed UTC days)'
+                    }
+                    source="cap_obs.gateway_cost_daily"
+                  />
+                  <KpiCard
+                    label="24h gateway success"
+                    value={adoptionStats.gwSuccessRate !== null ? pct(adoptionStats.gwSuccessRate) : '—'}
+                    sub={`${count(adoptionStats.gwReqs)} requests (24h)`}
+                    source="cap_obs.gateway_requests"
+                  />
+                </div>
+
+                {adoptionStats.silentHarnesses.length > 0 && (
+                  <div className="space-y-1">
+                    {adoptionStats.silentHarnesses.map((h) => (
+                      <p key={h.harness} className="text-xs text-muted-foreground">
+                        Sessions not reported by {escapeInvisibleChars(h.harness)} ({count(h.requests)} requests carry
+                        no session id). Requests and active developers still count.
+                      </p>
+                    ))}
+                  </div>
+                )}
+
+                <div className="grid gap-4 md:grid-cols-2">
+                  <div className="rounded-md border border-border/80 p-3 space-y-2.5">
+                    <div className="text-xs font-semibold text-foreground">Model mix (7d)</div>
+                    {adoptionStats.services.length === 0 ? (
+                      <div className="text-xs text-muted-foreground">No model service usage in the last 7 days.</div>
+                    ) : (
+                      <div className="space-y-2">
+                        {adoptionStats.services.map((s) => {
+                          const share =
+                            adoptionStats.totalServiceReqs > 0 ? (s.requests ?? 0) / adoptionStats.totalServiceReqs : 0;
+                          return (
+                            <div key={s.service_name} className="space-y-1">
+                              <div className="flex items-center justify-between text-xs">
+                                <span className="font-mono truncate">{shortModel(s.service_name)}</span>
+                                <span className="text-muted-foreground tabular-nums shrink-0">
+                                  {pct(share)} ·{' '}
+                                  {s.list_cost !== null && s.list_cost !== undefined ? money(s.list_cost) : 'unknown'}
+                                </span>
+                              </div>
+                              <div className="h-1.5 rounded-full bg-muted overflow-hidden">
+                                <div
+                                  className="h-full rounded-full bg-primary"
+                                  style={{ width: `${Math.max(4, Math.round(share * 100))}%` }}
+                                />
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="rounded-md border border-border/80 p-3 space-y-2.5">
+                    <div className="text-xs font-semibold text-foreground">Skill & MCP adoption (30d)</div>
+                    {adoptionStats.components.length === 0 ? (
+                      <div className="text-xs text-muted-foreground">
+                        No shipped skill or MCP calls recorded in human sessions over the last 30 days.
+                      </div>
+                    ) : (
+                      <div className="space-y-2">
+                        {adoptionStats.components.map((c) => {
+                          const share = adoptionStats.total30d > 0 ? (c.sessions_30d ?? 0) / adoptionStats.total30d : 0;
+                          return (
+                            <div key={c.component} className="space-y-1">
+                              <div className="flex items-center justify-between text-xs">
+                                <span className="font-mono truncate">{c.component}</span>
+                                <span className="text-muted-foreground tabular-nums shrink-0">
+                                  {count(c.sessions_30d)} sessions ({pct(share)})
+                                </span>
+                              </div>
+                              <div className="h-1.5 rounded-full bg-muted overflow-hidden">
+                                <div
+                                  className="h-full rounded-full bg-success"
+                                  style={{ width: `${Math.max(4, Math.round(share * 100))}%` }}
+                                />
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
             )}
           </DataState>
         </Panel>
+      )}
 
-        {/* Panel (e): Your metrics */}
+      {/* Panel (a): Change, then effect */}
+      {changeEffectsIsEmpty ? (
+        <CompactEmptySection
+          testId="value-empty-change-effects"
+          title="Change, then effect"
+          message="No applied changes with before/after sessions yet. Apply a change set, let developers run sessions, and review 10 sampled sessions in MLflow (session-review) to see observed Done share and Cost per done session."
+        />
+      ) : (
         <Panel
-          title="Your metrics"
-          description="Named benchmark capability metrics from gated value-suite runs (overall gate verdict still uses reward and integrity)."
-          source="cap_evals.harbor_trials (metric.*)"
-          icon={<Target />}
-          iconTone="good"
-          asOf={benchmarkMetrics.asOf}
-          refreshing={benchmarkMetrics.refreshing}
+          title="Change, then effect"
+          description="Applied changes beside their strictly linked Sandbox eval verdict (verdict_id) and 7-day before/after live developer sessions."
+          source="cap_obs.ci_runs, cap_obs.change_approvals_v1, cap_evals.harbor_gate_results, cap_obs.agent_sessions, cap_evals.session_review"
+          icon={<GitCommitHorizontal />}
+          iconTone="primary"
+          asOf={activeChangeEffects.asOf}
+          refreshing={activeChangeEffects.refreshing}
           flush
         >
           <DataState
-            data={benchmarkMetricRows}
-            loading={benchmarkMetricsLoading}
-            warming={benchmarkMetrics.warming}
-            error={benchmarkMetricsEffectiveError}
-            empty="No named benchmark metrics recorded yet. Name 1–5 capability metrics in Step 2 of the Benchmarks wizard to track domain-specific pass rates here."
-            emptyAction={
-              <Button asChild size="sm" variant="outline" className="mt-2">
-                <Link to="/benchmarks">Name metrics in Benchmarks</Link>
-              </Button>
-            }
+            data={changeRowsWithOutcomes}
+            loading={changeEffectsLoading}
+            warming={activeChangeEffects.warming}
+            error={panelAError}
+            empty="No applied changes with before/after sessions yet. Apply a change set, let developers run sessions, and review 10 sampled sessions in MLflow (session-review) to see observed Done share and Cost per done session."
           >
-            {(rows) => (
-              <div>
+            {(rows) => {
+              const evaluatedOrLive = rows.filter(
+                (r) =>
+                  r.isCausallyLinked ||
+                  r.isNonValueLinked ||
+                  r.preJudged > 0 ||
+                  r.postJudged > 0 ||
+                  (r.pre_sessions ?? 0) > 0 ||
+                  (r.post_sessions ?? 0) > 0 ||
+                  (r.pre_active_devs ?? 0) > 0 ||
+                  (r.post_active_devs ?? 0) > 0
+              );
+              const unevaluatedNoLive = rows.filter(
+                (r) =>
+                  !r.isCausallyLinked &&
+                  !r.isNonValueLinked &&
+                  r.preJudged === 0 &&
+                  r.postJudged === 0 &&
+                  (r.pre_sessions ?? 0) === 0 &&
+                  (r.post_sessions ?? 0) === 0 &&
+                  (r.pre_active_devs ?? 0) === 0 &&
+                  (r.post_active_devs ?? 0) === 0
+              );
+              return (
+                <div>
+                  {evaluatedOrLive.length > 0 && renderChangeEffectTable(evaluatedOrLive)}
+                  {unevaluatedNoLive.length > 0 && (
+                    <details
+                      data-testid="unevaluated-changes-collapse"
+                      className={evaluatedOrLive.length > 0 ? 'border-t border-border/60' : undefined}
+                    >
+                      <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-4 py-2.5 text-xs text-muted-foreground hover:bg-muted/30 [&::-webkit-details-marker]:hidden">
+                        <span>
+                          <span className="font-medium text-foreground">
+                            {unevaluatedNoLive.length} {unevaluatedNoLive.length === 1 ? 'change' : 'changes'} not yet
+                            evaluated
+                          </span>{' '}
+                          · no linked verdict and no live session data yet
+                        </span>
+                        <ChevronDown className="size-3.5 shrink-0" />
+                      </summary>
+                      <div className="border-t border-border/60">{renderChangeEffectTable(unevaluatedNoLive)}</div>
+                    </details>
+                  )}
+                </div>
+              );
+            }}
+          </DataState>
+        </Panel>
+      )}
+
+      {/* Panel (b): By work type */}
+      {workTypesIsEmpty ? (
+        <CompactEmptySection
+          testId="value-empty-work-types"
+          title="By work type"
+          message="No own-work benchmark suites measured yet. Only suites labelled value appear here; build a value suite from your sessions, then click Measure it first."
+          action={
+            <Link to="/benchmarks" className="font-medium text-primary hover:underline whitespace-nowrap">
+              Create benchmark →
+            </Link>
+          }
+        />
+      ) : (
+        <Panel
+          title="By work type"
+          description="Controlled value-suite eval pass rates, trend, sample size (n), cost per pass, and latency — guard and diagnostic suites are excluded."
+          source="cap_evals.harbor_gate_results, cap_evals.harbor_trials, cap_evals.benchmark_examples"
+          icon={<Layers />}
+          iconTone="good"
+          asOf={workTypes.asOf}
+          refreshing={workTypes.refreshing}
+        >
+          <DataState
+            data={suiteCards}
+            loading={workTypesLoading}
+            warming={workTypes.warming}
+            error={workTypesError}
+            empty="No own-work benchmark suites measured yet. Only suites labelled value appear here; build a value suite from your sessions, then click Measure it first."
+          >
+            {(cards) => (
+              <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+                {cards.map((card) => {
+                  const v = gateVerdict({
+                    verdict: card.latest.verdict,
+                    card_verdict: card.latest.card_verdict,
+                    card_better: card.latest.card_better,
+                    card_costs_more: card.latest.card_costs_more,
+                  });
+                  const costsMoreReason = v.costsMore;
+                  const measuredTrials = card.latest.valid_trials ?? card.latest.trial_count;
+                  return (
+                    <Card key={card.suite} className="flex flex-col justify-between shadow-none border-border/80">
+                      <CardHeader className="pb-2 pt-3 px-3.5">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0 space-y-1">
+                            <div className="flex flex-wrap items-center gap-1">
+                              {card.workTypeTags.map((wt) => (
+                                <Badge key={wt} variant="secondary" className="text-[10px] font-mono">
+                                  {escapeInvisibleChars(wt)}
+                                </Badge>
+                              ))}
+                            </div>
+                            <CardTitle className="text-sm font-semibold truncate">{card.displayName}</CardTitle>
+                          </div>
+                          <StatusBadge tone={v.tone}>{v.label}</StatusBadge>
+                        </div>
+                      </CardHeader>
+                      <CardContent className="px-3.5 py-2 space-y-2">
+                        <div className="flex items-center justify-between gap-3">
+                          {card.latest.delta !== null &&
+                          hasMixedBasis(card.latest.pass_at_1, card.latest.baseline_pass_at_1, card.latest.delta) ? (
+                            <div>
+                              <div className="text-lg font-semibold tabular-nums leading-none">
+                                {formatSignedPtsOneDecimal(card.latest.delta)}
+                              </div>
+                              <div className="text-[11px] text-muted-foreground mt-1">
+                                {['vs baseline (per-task mean)', formatVerdictBasisDetail(card.latest)]
+                                  .filter(Boolean)
+                                  .join(' · ')}
+                              </div>
+                            </div>
+                          ) : (
+                            <div>
+                              <div className="text-lg font-semibold tabular-nums leading-none">
+                                {pct(card.latest.pass_at_1)}
+                              </div>
+                              <div className="text-[11px] text-muted-foreground mt-1">
+                                {card.latest.delta !== null
+                                  ? `${signed(card.latest.delta)} vs baseline`
+                                  : 'no baseline'}
+                              </div>
+                            </div>
+                          )}
+                          <Sparkline values={card.sparkline} />
+                        </div>
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
+                          <span>$/pass {costPerPass(card.latest.est_list_cost_per_success)}</span>
+                          {card.latest.tasks !== null && card.latest.tasks !== undefined && card.latest.tasks > 0 && (
+                            <span>
+                              n={count(card.latest.tasks)} {card.latest.tasks === 1 ? 'task' : 'tasks'}
+                            </span>
+                          )}
+                          {measuredTrials !== null && measuredTrials !== undefined && (
+                            <span>measured on {count(measuredTrials)} trials</span>
+                          )}
+                          <span>
+                            p50 / p95 {durationSec(card.latest.p50_sec)} / {durationSec(card.latest.p95_sec)}
+                          </span>
+                          {costsMoreReason && (
+                            <Badge
+                              variant="outline"
+                              title={costsMoreReason}
+                              className="bg-warning/15 text-warning-foreground border-warning/35 text-[10px]"
+                            >
+                              Costs more
+                            </Badge>
+                          )}
+                        </div>
+                        {card.latest.sample_seed && card.latest.sample_seed.trim() && (
+                          <p className="text-[11px] text-muted-foreground">
+                            random sample of your sessions (seed {escapeInvisibleChars(card.latest.sample_seed.trim())})
+                          </p>
+                        )}
+                        {rowHasCrossTimeCaveat(card.latest) && (
+                          <p
+                            className="text-[11px] text-muted-foreground"
+                            data-testid={`work-type-cross-time-${card.latest.run_id}`}
+                          >
+                            {ON_CHANGE_CROSS_TIME_CAVEAT}
+                          </p>
+                        )}
+                      </CardContent>
+                      <CardFooter className="border-t border-border/60 px-3.5 py-2 flex items-center justify-between text-xs">
+                        <Link to="/evals" className="text-primary hover:underline font-medium">
+                          View runs
+                        </Link>
+                        <Link to="/benchmarks" className="text-muted-foreground hover:text-foreground">
+                          Add example
+                        </Link>
+                      </CardFooter>
+                    </Card>
+                  );
+                })}
+              </div>
+            )}
+          </DataState>
+        </Panel>
+      )}
+
+      <div className={struggleIsEmpty && metricsIsEmpty ? 'space-y-2.5' : 'grid gap-6 xl:grid-cols-2'}>
+        {/* Panel (d): Where agents struggle */}
+        {struggleIsEmpty ? (
+          <CompactEmptySection
+            testId="value-empty-struggle"
+            title="Where agents struggle"
+            message="No flagged failure clusters yet. Enable cap-session-review once pilot sessions are running to surface loops, tool errors, and credential touches with one-click benchmark creation."
+          />
+        ) : (
+          <Panel
+            title="Where agents struggle"
+            description="Deterministic failure clusters from reviewed sessions — convert any cluster into a regression benchmark."
+            source="cap_evals.session_review"
+            icon={<AlertTriangle />}
+            iconTone="warn"
+            asOf={failureClusters.asOf}
+            refreshing={failureClusters.refreshing}
+            flush
+          >
+            <DataState
+              data={failureClustersEffectiveData?.slice(0, 8) ?? null}
+              loading={failureClustersLoading}
+              warming={failureClusters.warming}
+              error={failureClustersEffectiveError}
+              empty="No flagged failure clusters yet. Enable cap-session-review once pilot sessions are running to surface loops, tool errors, and credential touches with one-click benchmark creation."
+            >
+              {(rows) => (
                 <Table>
                   <TableHeader>
                     <TableRow className="bg-muted/35 hover:bg-muted/35">
-                      <TableHead className="pl-4">Metric</TableHead>
-                      <TableHead>Suite</TableHead>
-                      <TableHead className="text-right">Score</TableHead>
-                      <TableHead className="pr-4 text-right">Change</TableHead>
+                      <TableHead className="pl-4">Signal</TableHead>
+                      <TableHead>Harness</TableHead>
+                      <TableHead>Tools</TableHead>
+                      <TableHead className="text-right">Sessions</TableHead>
+                      <TableHead className="pr-4 text-right">Action</TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {rows.map((m) => {
-                      const pp = m.delta !== null ? m.delta * 100 : null;
-                      const ppText = pp !== null ? `${pp > 0 ? '+' : ''}${pp.toFixed(1)} pp` : null;
-                      const changeLabel =
-                        ppText === null
-                          ? '—'
-                          : m.canSayImproved
-                            ? `improved ${ppText} (n=${count(m.latest.trial_count)})`
-                            : `${ppText} — measured on ${count(m.latest.trial_count)} trials`;
-                      const slotParts = [
-                        m.harness ? escapeInvisibleChars(m.harness) : null,
-                        m.model ? escapeInvisibleChars(shortModel(m.model)) : null,
-                        m.reasoningEffort ? escapeInvisibleChars(m.reasoningEffort) : null,
-                        m.variant ? escapeInvisibleChars(m.variant) : null,
-                      ].filter(Boolean);
+                    {rows.map((c) => {
+                      const safeRule = escapeInvisibleChars(c.rule);
+                      const safeHarness = escapeInvisibleChars(c.harness);
+                      const safeSig = escapeInvisibleChars(c.tool_signature);
+                      const safeRuleParam = sanitizeClusterParam(c.rule);
+                      const safeHarnessParam = sanitizeClusterParam(c.harness);
+                      const wizardUrl = safeRuleParam
+                        ? `/benchmarks?rule=${encodeURIComponent(safeRuleParam)}${
+                            safeHarnessParam ? `&harness=${encodeURIComponent(safeHarnessParam)}` : ''
+                          }`
+                        : '/benchmarks';
                       return (
-                        <TableRow key={m.key}>
-                          <TableCell className="pl-4 align-top">
-                            <div className="font-mono text-xs font-medium text-foreground">
-                              {escapeInvisibleChars(m.metricName)}
-                            </div>
+                        <TableRow key={`${c.rule}::${c.harness}::${c.tool_signature}`}>
+                          <TableCell className="pl-4">
+                            <Badge variant="outline" className="font-mono text-[11px]">
+                              {safeRule}
+                            </Badge>
                           </TableCell>
-                          <TableCell className="align-top">
-                            <div className="text-xs text-foreground">{escapeInvisibleChars(m.suiteName)}</div>
-                            {slotParts.length > 0 && (
-                              <div className="mt-0.5 font-mono text-[11px] text-muted-foreground">
-                                {slotParts.join(' · ')}
-                              </div>
-                            )}
-                            {m.workTypeTags.length > 0 && (
-                              <div className="mt-1 flex flex-wrap gap-1">
-                                {m.workTypeTags.map((wt) => (
-                                  <Badge key={wt} variant="secondary" className="text-[10px] font-mono">
-                                    {escapeInvisibleChars(wt)}
-                                  </Badge>
-                                ))}
-                              </div>
-                            )}
+                          <TableCell className="text-xs">
+                            <Badge variant="secondary" className="text-[11px]">
+                              {safeHarness}
+                            </Badge>
                           </TableCell>
-                          <TableCell className="text-right align-top tabular-nums">
-                            <div className="flex items-center justify-end gap-2">
-                              <Sparkline values={m.sparkline} />
-                              <span className="text-xs font-semibold">
-                                {pct(m.latest.avg_score)} (n={count(m.latest.trial_count)})
-                              </span>
-                            </div>
+                          <TableCell className="font-mono text-[11px] text-muted-foreground max-w-44 truncate">
+                            {safeSig}
                           </TableCell>
-                          <TableCell className="pr-4 text-right align-top text-xs tabular-nums text-muted-foreground">
-                            {changeLabel}
+                          <TableCell className="text-right text-xs tabular-nums">
+                            <div className="font-medium">{count(c.session_count)}</div>
+                            <div className="text-[10px] text-muted-foreground">{ago(c.latest_at)}</div>
+                          </TableCell>
+                          <TableCell className="pr-4 text-right">
+                            <Button asChild size="sm" variant="outline" className="h-7 text-xs">
+                              <Link to={wizardUrl}>Turn into a benchmark</Link>
+                            </Button>
                           </TableCell>
                         </TableRow>
                       );
                     })}
                   </TableBody>
                 </Table>
-                <p className="border-t border-border/60 px-4 py-2 text-[11px] text-muted-foreground">
-                  Hack marks made in review after a run was gated apply from that run&apos;s next gate.
-                </p>
-              </div>
-            )}
-          </DataState>
-        </Panel>
+              )}
+            </DataState>
+          </Panel>
+        )}
+
+        {/* Panel (e): Your metrics */}
+        {metricsIsEmpty ? (
+          <CompactEmptySection
+            testId="value-empty-metrics"
+            title="Your metrics"
+            message="No named benchmark metrics recorded yet. Name 1–5 capability metrics in Step 2 of the Benchmarks wizard to track domain-specific pass rates here."
+            action={
+              <Link to="/benchmarks" className="font-medium text-primary hover:underline whitespace-nowrap">
+                Name metrics in Benchmarks
+              </Link>
+            }
+          />
+        ) : (
+          <Panel
+            title="Your metrics"
+            description="Named benchmark capability metrics from gated value-suite runs (overall gate verdict still uses reward and integrity)."
+            source="cap_evals.harbor_trials (metric.*)"
+            icon={<Target />}
+            iconTone="good"
+            asOf={benchmarkMetrics.asOf}
+            refreshing={benchmarkMetrics.refreshing}
+            flush
+          >
+            <DataState
+              data={benchmarkMetricRows}
+              loading={benchmarkMetricsLoading}
+              warming={benchmarkMetrics.warming}
+              error={benchmarkMetricsEffectiveError}
+              empty="No named benchmark metrics recorded yet. Name 1–5 capability metrics in Step 2 of the Benchmarks wizard to track domain-specific pass rates here."
+              emptyAction={
+                <Button asChild size="sm" variant="outline" className="mt-2">
+                  <Link to="/benchmarks">Name metrics in Benchmarks</Link>
+                </Button>
+              }
+            >
+              {(rows) => (
+                <div>
+                  <Table>
+                    <TableHeader>
+                      <TableRow className="bg-muted/35 hover:bg-muted/35">
+                        <TableHead className="pl-4">Metric</TableHead>
+                        <TableHead>Suite</TableHead>
+                        <TableHead className="text-right">Score</TableHead>
+                        <TableHead className="pr-4 text-right">Change</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {rows.map((m) => {
+                        const pp = m.delta !== null ? m.delta * 100 : null;
+                        const ppText = pp !== null ? `${pp > 0 ? '+' : ''}${pp.toFixed(1)} pp` : null;
+                        const changeLabel =
+                          ppText === null
+                            ? '—'
+                            : m.canSayImproved
+                              ? `improved ${ppText} (n=${count(m.latest.trial_count)})`
+                              : `${ppText} — measured on ${count(m.latest.trial_count)} trials`;
+                        const slotParts = [
+                          m.harness ? escapeInvisibleChars(m.harness) : null,
+                          m.model ? escapeInvisibleChars(shortModel(m.model)) : null,
+                          m.reasoningEffort ? escapeInvisibleChars(m.reasoningEffort) : null,
+                          m.variant ? escapeInvisibleChars(m.variant) : null,
+                        ].filter(Boolean);
+                        return (
+                          <TableRow key={m.key}>
+                            <TableCell className="pl-4 align-top">
+                              <div className="font-mono text-xs font-medium text-foreground">
+                                {escapeInvisibleChars(m.metricName)}
+                              </div>
+                            </TableCell>
+                            <TableCell className="align-top">
+                              <div className="text-xs text-foreground">{escapeInvisibleChars(m.suiteName)}</div>
+                              {slotParts.length > 0 && (
+                                <div className="mt-0.5 font-mono text-[11px] text-muted-foreground">
+                                  {slotParts.join(' · ')}
+                                </div>
+                              )}
+                              {m.workTypeTags.length > 0 && (
+                                <div className="mt-1 flex flex-wrap gap-1">
+                                  {m.workTypeTags.map((wt) => (
+                                    <Badge key={wt} variant="secondary" className="text-[10px] font-mono">
+                                      {escapeInvisibleChars(wt)}
+                                    </Badge>
+                                  ))}
+                                </div>
+                              )}
+                            </TableCell>
+                            <TableCell className="text-right align-top tabular-nums">
+                              <div className="flex items-center justify-end gap-2">
+                                <Sparkline values={m.sparkline} />
+                                <span className="text-xs font-semibold">
+                                  {pct(m.latest.avg_score)} (n={count(m.latest.trial_count)})
+                                </span>
+                              </div>
+                            </TableCell>
+                            <TableCell className="pr-4 text-right align-top text-xs tabular-nums text-muted-foreground">
+                              {changeLabel}
+                            </TableCell>
+                          </TableRow>
+                        );
+                      })}
+                    </TableBody>
+                  </Table>
+                  <p className="border-t border-border/60 px-4 py-2 text-[11px] text-muted-foreground">
+                    Hack marks made in review after a run was gated apply from that run&apos;s next gate.
+                  </p>
+                </div>
+              )}
+            </DataState>
+          </Panel>
+        )}
       </div>
     </div>
   );
