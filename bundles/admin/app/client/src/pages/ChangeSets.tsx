@@ -13,6 +13,7 @@ import {
   TableRow,
 } from '@databricks/appkit-ui/react';
 import { ChevronDown, Info, Plus, Sparkles } from 'lucide-react';
+import { ChangeEffectSection } from '@/components/ChangeEffectSection';
 import { CAP_OPEN_ASSISTANT_EVENT } from '@/components/GettingStartedCard';
 import { StartChangeSetDialog } from '@/components/StartChangeSetDialog';
 import { Failed, Loading, Nothing, PageHeader, Panel, PlainInlineCode, StatusBadge } from '@/components/ui';
@@ -216,6 +217,8 @@ export function ChangeSetsPage() {
           </Table>
         )}
       </Panel>
+
+      <ChangeEffectSection />
 
       <StartChangeSetDialog
         open={startDialogOpen}

@@ -1530,4 +1530,35 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       expect(sql, `${file} must require complete_groups`).toMatch(/\bcomplete_groups\b/i);
     }
   });
+
+  it('pins Step 4 service_usage_daily_7d.obo.sql: daily aggregates over gateway_daily + gateway_cost_daily only, zero PII, analytics.d.ts parity', () => {
+    const sql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'service_usage_daily_7d.obo.sql'), 'utf8'));
+    expect(sql).toMatch(/cap_obs\.gateway_daily/i);
+    expect(sql).toMatch(/cap_obs\.gateway_cost_daily/i);
+    expect(sql).not.toMatch(/cap_obs\.app_actions_v1/i);
+    expect(sql).not.toMatch(/\brequester\b/i);
+    expect(sql).toMatch(/GROUP\s+BY\s+event_date,\s*service_name/i);
+    // M17 S1: strictly 7 completed UTC days (excludes today's partial UTC day) in both CTEs.
+    expect(sql).toMatch(/event_date\s*>=\s*current_date\(\)\s*-\s*7[\s\S]*?event_date\s*<\s*current_date\(\)/i);
+    expect(sql).toMatch(/usage_date\s*>=\s*current_date\(\)\s*-\s*7[\s\S]*?usage_date\s*<\s*current_date\(\)/i);
+    // M17 S2: emit per-bucket unpriced cost-row count so partial pricing never reads as complete or $0.
+    expect(sql).toMatch(/count_if\s*\(\s*list_cost\s+IS\s+NULL\s*\)\s+AS\s+unpriced_rows/i);
+    const analyticsDts = fs.readFileSync(path.resolve(QUERIES_DIR, '../../shared/appkit-types/analytics.d.ts'), 'utf8');
+    const blockMatch = /service_usage_daily_7d:\s*\{[\s\S]*?result:\s*Array<\{([\s\S]*?)\}>;/.exec(analyticsDts);
+    expect(blockMatch).not.toBeNull();
+    const block = blockMatch![1];
+    for (const col of [
+      'event_date',
+      'service_name',
+      'requests',
+      'throttled',
+      'denied',
+      'server_errors',
+      'list_cost',
+      'unpriced_rows',
+      'currency_code',
+    ]) {
+      expect(block).toMatch(new RegExp(`\\b${col}:`));
+    }
+  });
 });

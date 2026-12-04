@@ -1,9 +1,9 @@
-import type { ReactNode } from 'react';
+import { useId, useState, type ReactNode } from 'react';
 import { Link } from 'react-router';
 import { Button, Skeleton } from '@databricks/appkit-ui/react';
 import { AlertCircle, AlertTriangle, Info } from 'lucide-react';
 import { cn } from '@/lib/utils';
-import { rankAttentionItems, type AttentionItemData, type AttentionSeverity } from './helpers';
+import { MAX_ATTENTION_ITEMS, sortAttentionItems, type AttentionItemData, type AttentionSeverity } from './helpers';
 
 const ICON_BOX_CLASS: Record<AttentionSeverity, string> = {
   risk: 'bg-destructive-subtle border-destructive-line text-destructive',
@@ -63,6 +63,8 @@ export function AttentionList({
   loading = false,
   error = null,
   onRetry,
+  uncheckedLabels,
+  onRetryUnchecked,
   emptyText = 'Nothing needs you right now.',
   overflowTo,
   onOverflowAction,
@@ -73,16 +75,26 @@ export function AttentionList({
   loading?: boolean;
   error?: string | null;
   onRetry?: () => void;
+  /** Checks that failed or were not permitted; suppresses the all-clear empty text and renders a muted retry line. */
+  uncheckedLabels?: ReadonlyArray<string>;
+  /** Retry handler for unchecked sources (falls back to `onRetry`). */
+  onRetryUnchecked?: () => void;
   emptyText?: string;
-  /** Route for the "N more" link when items.length > 3. */
+  /** Route for an optional link instead of the default in-place disclosure when items.length > 3. */
   overflowTo?: string;
-  /** Click handler for "N more" when no route is provided. */
+  /** Click handler for "N more" when no route is provided (overrides default in-place disclosure). */
   onOverflowAction?: () => void;
   className?: string;
 }) {
-  const ranked = rankAttentionItems(items);
-  const totalCount = items.length;
-  const overflowCount = Math.max(0, totalCount - ranked.length);
+  const listId = useId();
+  const [expanded, setExpanded] = useState(false);
+  const sorted = sortAttentionItems(items);
+  const visibleItems = expanded ? sorted : sorted.slice(0, MAX_ATTENTION_ITEMS);
+  const totalCount = sorted.length;
+  const overflowCount = Math.max(0, totalCount - MAX_ATTENTION_ITEMS);
+  const unchecked = uncheckedLabels?.filter(Boolean) ?? [];
+  const hasUnchecked = unchecked.length > 0;
+  const retryUnchecked = onRetryUnchecked ?? onRetry;
 
   return (
     <section
@@ -126,17 +138,19 @@ export function AttentionList({
             </div>
           ))}
         </div>
-      ) : ranked.length === 0 ? (
+      ) : visibleItems.length === 0 && !hasUnchecked ? (
         <p className="text-sm text-muted-foreground" data-testid="attention-empty">
           {emptyText}
         </p>
       ) : (
         <>
-          <ul className="divide-y divide-rule">
-            {ranked.map((item) => (
-              <AttentionItem key={item.id} item={item} />
-            ))}
-          </ul>
+          {visibleItems.length > 0 && (
+            <ul id={listId} className="divide-y divide-rule">
+              {visibleItems.map((item) => (
+                <AttentionItem key={item.id} item={item} />
+              ))}
+            </ul>
+          )}
           {overflowCount > 0 && (
             <div className="border-t border-rule pt-2.5 text-xs" data-testid="attention-overflow">
               {overflowTo ? (
@@ -152,7 +166,32 @@ export function AttentionList({
                   {overflowCount} more
                 </button>
               ) : (
-                <span className="text-muted-foreground">{overflowCount} more</span>
+                <button
+                  type="button"
+                  aria-expanded={expanded}
+                  aria-controls={listId}
+                  data-testid="attention-overflow-toggle"
+                  onClick={() => setExpanded((prev) => !prev)}
+                  className="font-medium text-link underline-offset-4 hover:underline cursor-pointer"
+                >
+                  {expanded ? 'Show fewer' : `${overflowCount} more`}
+                </button>
+              )}
+            </div>
+          )}
+          {hasUnchecked && (
+            <div
+              className={cn(
+                'flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground',
+                visibleItems.length > 0 && 'border-t border-rule pt-2.5'
+              )}
+              data-testid="attention-unchecked"
+            >
+              <span className="break-words">Couldn&apos;t check: {unchecked.join(', ')}</span>
+              {retryUnchecked && (
+                <Button type="button" variant="outline" size="sm" onClick={retryUnchecked}>
+                  Retry
+                </Button>
               )}
             </div>
           )}

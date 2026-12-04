@@ -368,7 +368,7 @@ export const PAGE_PLAIN_COPY: PagePlainCopyMap = {
     subtitle: 'Did your coding-agent harness improve real engineering work — and at what cost?',
     emptyState: 'No measured engineering outcome yet.',
     headline: {
-      label: 'Measured business value',
+      label: 'Engineering value',
       emptyTitle: 'No measured engineering outcome yet.',
       emptyBody:
         "Build a benchmark from your team's own tasks and compare a run against an accepted baseline. Once a gated run finishes, this card shows the pass-rate change, trial count, and est. list cost per solved task.",

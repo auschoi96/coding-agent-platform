@@ -1,4 +1,14 @@
-import { ago, costPerPass, count, durationSec, escapeInvisibleChars, gateVerdict, money, pct } from '@/lib/format';
+import {
+  ago,
+  costPerPass,
+  count,
+  durationSec,
+  escapeInvisibleChars,
+  gateVerdict,
+  money,
+  pct,
+  pctInt,
+} from '@/lib/format';
 import { ON_CHANGE_CROSS_TIME_CAVEAT, rowHasCrossTimeCaveat } from '../../../shared/measurement-group';
 
 /**
@@ -149,6 +159,7 @@ export interface ValueHeadlineItem {
   sentence: string;
   nextActionLabel: string | null;
   nextActionTo: string | null;
+  intervalLabel: string | null;
   sampleSizeLabel: string;
   estListCostLabel: string;
   medianTimeLabel: string | null;
@@ -208,10 +219,13 @@ export function headlineBasesAgree(passAt1: number, baselinePassAt1: number, del
   }
   // Guard against printed-digit contradictions at the rounding boundary (e.g. "71% against 71% before (+1 pts)"
   // or printed rates moving opposite to the printed delta).
-  const printedGap = Math.round(passAt1 * 100) - Math.round(baselinePassAt1 * 100);
-  const printedDelta = Math.round(delta * 100);
-  if (printedGap === 0 && printedDelta !== 0) return false;
-  if (printedGap !== 0 && printedDelta !== 0 && Math.sign(printedGap) !== Math.sign(printedDelta)) return false;
+  const passInt = pctInt(passAt1);
+  const baseInt = pctInt(baselinePassAt1);
+  const deltaInt = pctInt(delta);
+  if (passInt === null || baseInt === null || deltaInt === null) return false;
+  const printedGap = passInt - baseInt;
+  if (printedGap === 0 && deltaInt !== 0) return false;
+  if (printedGap !== 0 && deltaInt !== 0 && Math.sign(printedGap) !== Math.sign(deltaInt)) return false;
   return true;
 }
 
@@ -229,8 +243,7 @@ export function hasMixedBasis(
   return !headlineBasesAgree(passAt1, baselinePassAt1, delta);
 }
 
-function formatSignedPts(delta: number): string {
-  const pts = Math.round(delta * 100);
+function formatSignedIntPts(pts: number): string {
   if (pts > 0) return `+${pts} pts`;
   if (pts < 0) return `${pts} pts`;
   return '0 pts';
@@ -366,10 +379,30 @@ function classifyLatestRun(
   const hasBaseline = row.baseline_pass_at_1 !== null && Number.isFinite(row.baseline_pass_at_1);
   const baselineText = hasBaseline ? pct(row.baseline_pass_at_1) : null;
   const hasDelta = row.delta !== null && Number.isFinite(row.delta);
-  const deltaPts = hasDelta ? formatSignedPts(row.delta!) : null;
   const basesAgree =
     hasBaseline && hasDelta ? headlineBasesAgree(row.pass_at_1, row.baseline_pass_at_1!, row.delta!) : true;
+  // Derive the printed change from the printed integer rates so "79% to 84%" always prints "(+5 pts)", never "(+6 pts)".
+  const passInt = pctInt(row.pass_at_1);
+  const baselineInt = hasBaseline ? pctInt(row.baseline_pass_at_1!) : null;
+  const printedGapPts = passInt !== null && baselineInt !== null ? passInt - baselineInt : null;
+  const deltaPts = printedGapPts !== null ? formatSignedIntPts(printedGapPts) : null;
+  const canPrintRatePairDelta =
+    basesAgree &&
+    hasBaseline &&
+    hasDelta &&
+    printedGapPts !== null &&
+    printedGapPts !== 0 &&
+    Math.sign(printedGapPts) === Math.sign(row.delta!);
   const deltaPts1 = hasDelta ? formatSignedPtsOneDecimal(row.delta!) : null;
+  const intervalLabel =
+    row.ci_low !== undefined &&
+    row.ci_low !== null &&
+    Number.isFinite(row.ci_low) &&
+    row.ci_high !== undefined &&
+    row.ci_high !== null &&
+    Number.isFinite(row.ci_high)
+      ? `95% interval ${formatSignedPtsOneDecimal(row.ci_low)} to ${formatSignedPtsOneDecimal(row.ci_high)}`
+      : null;
   const uncertainty = verdictUncertaintyParts(row);
   const uncertaintyParens = uncertainty.length > 0 ? ` (${uncertainty.join('; ')})` : '';
   const deltaDetailParens = deltaPts1
@@ -415,8 +448,8 @@ function classifyLatestRun(
     tone = 'bad';
     verdictLabel = 'Worse';
     sentence =
-      hasBaseline && deltaPts
-        ? basesAgree
+      hasBaseline && hasDelta
+        ? canPrintRatePairDelta && deltaPts
           ? `On ${subject} tasks, the pass rate dropped from ${baselineText} to ${passText} (${deltaPts}), ${trialsText}.`
           : `On ${subject} tasks, the evaluation was worse than baseline${deltaDetailParens}, ${trialsText}.`
         : `On ${subject} tasks, the pass rate dropped to ${passText}, ${trialsText}.`;
@@ -427,17 +460,19 @@ function classifyLatestRun(
     kind = 'better';
     tone = 'good';
     verdictLabel = 'Better';
-    sentence = basesAgree
-      ? `On ${subject} tasks, agents improved from ${baselineText} to ${passText} (${deltaPts}), ${trialsText}.`
-      : `On ${subject} tasks, per-task pass rate improved by ${deltaPts1} against baseline${uncertaintyParens}, ${trialsText}.`;
+    sentence =
+      canPrintRatePairDelta && deltaPts
+        ? `On ${subject} tasks, agents improved from ${baselineText} to ${passText} (${deltaPts}), ${trialsText}.`
+        : `On ${subject} tasks, per-task pass rate improved by ${deltaPts1} against baseline${uncertaintyParens}, ${trialsText}.`;
   } else if (v.rung === 'safe' && hasBaseline && hasDelta && row.delta! > 0) {
     kind = 'safe_positive';
     tone = 'good';
     verdictLabel = 'Safe (no worse)';
     showVerdictInMeta = false;
-    sentence = basesAgree
-      ? `On ${subject} tasks, the pass rate was ${passText} against ${baselineText} before (${deltaPts}), ${trialsText}. That's within the margin, so it isn't a proven gain yet. Verdict: Safe (no worse).`
-      : `On ${subject} tasks, per-task change vs baseline was ${deltaPts1}${uncertaintyParens}, ${trialsText}. That's within the margin, so it isn't a proven gain yet. Verdict: Safe (no worse).`;
+    sentence =
+      canPrintRatePairDelta && deltaPts
+        ? `On ${subject} tasks, the pass rate was ${passText} against ${baselineText} before (${deltaPts}), ${trialsText}. That's within the margin, so it isn't a proven gain yet. Verdict: Safe (no worse).`
+        : `On ${subject} tasks, per-task change vs baseline was ${deltaPts1}${uncertaintyParens}, ${trialsText}. That's within the margin, so it isn't a proven gain yet. Verdict: Safe (no worse).`;
   } else if (v.rung === 'safe' && hasBaseline) {
     kind = 'safe_steady';
     tone = 'good';
@@ -474,6 +509,7 @@ function classifyLatestRun(
     sentence,
     nextActionLabel,
     nextActionTo,
+    intervalLabel,
     sampleSizeLabel,
     estListCostLabel,
     medianTimeLabel,

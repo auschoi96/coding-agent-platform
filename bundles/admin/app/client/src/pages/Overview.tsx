@@ -24,6 +24,7 @@ import {
 } from 'lucide-react';
 import { GettingStartedCard } from '@/components/GettingStartedCard';
 import { QuickEditDraftDialog, type QuickEditInitialState } from '@/components/QuickEditDraftDialog';
+import { UsageAdoptionBreakdown } from '@/components/UsageAdoptionBreakdown';
 import {
   DataState,
   ExternalLink,
@@ -656,6 +657,7 @@ export function OverviewPage() {
         <EvalsNow />
         <Deploys ws={ws} />
       </div>
+      <UsageAdoptionBreakdown />
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <Config />
         <Links />

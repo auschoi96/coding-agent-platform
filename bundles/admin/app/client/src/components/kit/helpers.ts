@@ -37,7 +37,7 @@ const SEVERITY_ORDER: Record<AttentionSeverity, number> = {
   info: 2,
 };
 
-export function rankAttentionItems(items: ReadonlyArray<AttentionItemData>): AttentionItemData[] {
+export function sortAttentionItems(items: ReadonlyArray<AttentionItemData>): AttentionItemData[] {
   return items
     .map((item, idx) => ({ item, idx }))
     .sort((a, b) => {
@@ -49,6 +49,9 @@ export function rankAttentionItems(items: ReadonlyArray<AttentionItemData>): Att
       if (sa !== sb) return sa - sb;
       return a.idx - b.idx;
     })
-    .slice(0, MAX_ATTENTION_ITEMS)
     .map((entry) => entry.item);
+}
+
+export function rankAttentionItems(items: ReadonlyArray<AttentionItemData>): AttentionItemData[] {
+  return sortAttentionItems(items).slice(0, MAX_ATTENTION_ITEMS);
 }

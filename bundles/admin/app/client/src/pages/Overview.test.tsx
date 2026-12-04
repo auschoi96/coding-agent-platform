@@ -184,4 +184,43 @@ describe('OverviewPage Scheduled probes visibility', () => {
     expect(htmlGitCi).toContain('Scheduled probes');
     expect(htmlGitCi).toContain('xl:grid-cols-4');
   });
+
+  it('R2: renders relocated Model mix (7d) and Skill & MCP adoption (30d) panel with Observed chip and unknown for unpriced costs', () => {
+    queryState.set('service_usage_7d', {
+      data: [
+        { service_name: 'test_cat.cap_gateway.coding_default', requests: 800, list_cost: 48.25 },
+        { service_name: 'test_cat.cap_gateway.coding_unpriced', requests: 200, list_cost: null },
+      ],
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: null,
+    });
+    queryState.set('value_adoption_7d', {
+      data: [
+        { kind: 'total_30d', component: 'all_sessions', sessions_30d: 40 },
+        { kind: 'component', component: 'skill: sql-helper', sessions_30d: 18 },
+        { kind: 'component', component: 'MCP (any server)', sessions_30d: 10 },
+      ],
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: null,
+    });
+
+    const html = renderToStaticMarkup(<OverviewPage />);
+    expect(html).toContain('id="adoption-breakdown"');
+    expect(html).toContain('Model mix (7d)');
+    expect(html).toContain('Skill &amp; MCP adoption (30d)');
+    expect(html).toContain('Observed');
+    expect(html).toContain('coding_default');
+    expect(html).toContain('$48.25');
+    expect(html).toContain('coding_unpriced');
+    expect(html).toContain('unknown');
+    expect(html).not.toContain('$0.00');
+    expect(html).toContain('skill: sql-helper');
+    expect(html).toContain('18 sessions (45%)');
+  });
 });
