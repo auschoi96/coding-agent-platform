@@ -48,6 +48,9 @@ vi.mock('@databricks/appkit-ui/react', () => {
     EmptyDescription: passthrough('div'),
     EmptyHeader: passthrough('div'),
     EmptyTitle: passthrough('div'),
+    Popover: passthrough('div'),
+    PopoverContent: passthrough('div'),
+    PopoverTrigger: ({ children }: { children?: ReactNode }) => <>{children}</>,
     Skeleton: passthrough('div'),
   };
 });

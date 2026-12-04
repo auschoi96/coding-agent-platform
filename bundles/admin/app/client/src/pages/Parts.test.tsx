@@ -63,6 +63,9 @@ vi.mock('@databricks/appkit-ui/react', () => ({
   EmptyDescription: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
   EmptyHeader: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
   EmptyTitle: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  Popover: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  PopoverContent: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  PopoverTrigger: ({ children }: { children?: ReactNode }) => <>{children}</>,
   Input: ({
     value,
     onChange,

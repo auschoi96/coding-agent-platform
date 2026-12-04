@@ -14,6 +14,9 @@ import {
   EmptyDescription,
   EmptyHeader,
   EmptyTitle,
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
   Skeleton,
 } from '@databricks/appkit-ui/react';
 import { AlertCircle, Check, Info, Loader2, Moon, RefreshCw, Sun } from 'lucide-react';
@@ -96,22 +99,28 @@ export function SwrBadge({ asOf, refreshing = false }: { asOf: string | null | u
 
 export function SourceInfoPopover({ source, compact = false }: { source: ReactNode; compact?: boolean }) {
   return (
-    <details className="relative inline-block" data-testid="source-popover">
-      <summary
-        className="list-none [&::-webkit-details-marker]:hidden inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-muted-foreground hover:text-foreground hover:bg-muted/70 cursor-pointer select-none whitespace-nowrap"
-        title="Show data source"
-        aria-label="Show data source"
-      >
-        <Info className="size-3.5 shrink-0" aria-hidden="true" />
-        {!compact && <span>Source</span>}
-      </summary>
-      <div
+    <Popover>
+      <PopoverTrigger asChild>
+        <button
+          type="button"
+          data-testid="source-popover"
+          className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-muted-foreground hover:text-foreground hover:bg-muted/70 cursor-pointer select-none whitespace-nowrap"
+          title="Show data source"
+          aria-label="Show data source"
+        >
+          <Info className="size-3.5 shrink-0" aria-hidden="true" />
+          {!compact && <span>Source</span>}
+        </button>
+      </PopoverTrigger>
+      <PopoverContent
+        align="end"
+        sideOffset={6}
         role="note"
-        className="absolute right-0 z-30 mt-1 w-72 max-w-[80vw] rounded-md border border-border bg-popover p-2.5 text-[11px] leading-relaxed text-popover-foreground shadow-md break-words"
+        className="w-72 max-w-[80vw] p-2.5 text-[11px] leading-relaxed break-words"
       >
         Source: {source}
-      </div>
-    </details>
+      </PopoverContent>
+    </Popover>
   );
 }
 
@@ -168,7 +177,7 @@ export function Panel({
   children: ReactNode;
 }) {
   return (
-    <Card className={cn('flex flex-col min-w-0 gap-0 py-0 overflow-visible shadow-xs', className)}>
+    <Card className={cn('flex flex-col min-w-0 gap-0 py-0 overflow-hidden shadow-xs', className)}>
       <CardHeader className="flex flex-row items-start justify-between gap-3 border-b border-border/60 px-4 py-3">
         <div className="min-w-0 space-y-0.5">
           <CardTitle className="text-sm font-semibold tracking-tight">{title}</CardTitle>
@@ -220,7 +229,7 @@ export function KpiCard({
   className?: string;
 }) {
   return (
-    <Card className={cn('flex flex-col min-w-0 gap-0 py-0 overflow-visible shadow-xs', className)}>
+    <Card className={cn('flex flex-col min-w-0 gap-0 py-0 overflow-hidden shadow-xs', className)}>
       <CardContent className="flex-1 px-4 pt-3.5 pb-3">
         <div className="flex items-center justify-between gap-2 mb-2">
           <span className="text-xs font-medium text-muted-foreground">{label}</span>
