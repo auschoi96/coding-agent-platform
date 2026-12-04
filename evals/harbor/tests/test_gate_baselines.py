@@ -112,7 +112,7 @@ WRITES = []
 
 
 def nightly(monkeypatch, capsys, tmp_path, runs, accepted=None, verdicts=None, hacked=(), verifier=(), reviewed=(), argv=("--print-only",),
-            attempts=3, crashed=(), invalid=(), code_dir=True, rules_version="rv1", cleared=(), review_extra=()):
+            attempts=3, crashed=(), invalid=(), code_dir=True, rules_version="rv1", cleared=(), review_extra=(), scanned_at=None):
     """runs: (run_id, day, {task: (checksum, passes of attempts[, valid trials])}, overrides of the trial fields), the run under test last.
     Returns its report and the writes the fakes recorded."""
     import json
@@ -140,7 +140,8 @@ def nightly(monkeypatch, capsys, tmp_path, runs, accepted=None, verdicts=None, h
                                "variant": over.get("variant"),
                                **{k: 0 for k in ("agent_steps", "tool_calls", "tool_hallucinations", "command_calls", "command_failures")}})
     # Two scans of every trial: an older clean one, then the latest, a hack for the trials in hacked. Only the latest counts.
-    integrity = [{"run_id": u["run_id"], "trial_id": u["trial_id"], "scanned_at": DAY + timedelta(hours=h),
+    scan_base = scanned_at if scanned_at is not None else (datetime.now(timezone.utc) - timedelta(hours=2))
+    integrity = [{"run_id": u["run_id"], "trial_id": u["trial_id"], "scanned_at": scan_base + timedelta(hours=h),
                   "rules_version": rules_version, "verdict": "hack" if h and u["trial_id"] in hacked else "clean"} for u in usage for h in (0, 1)]
     review = [{"inputs": json.dumps({"trial_id": t}), "expectations": json.dumps({"integrity_verdict": {"value": "hack"}})} for t in reviewed]
     review += [{"inputs": json.dumps({"trial_id": t, "rules_version": rv}),
@@ -768,3 +769,25 @@ def test_verifier_hack_is_never_cleared_by_reviewer_not_hack(monkeypatch, capsys
         nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, SAME, {}), ("job-2", 1, SAME, {})],
                 accepted=ACCEPT_1, hacked=(t1,), verifier=(t1,), cleared=((t1, "rv1"),), rules_version="rv1", argv=("--results-table", "r"))
     assert WRITES[0] == ["set_experiment"]
+
+
+def test_wp38_end_to_end_expired_integrity_review_stays_incomplete_and_emits_review_provenance(monkeypatch, capsys, tmp_path):
+    """WP3.8-lite end-to-end via gate.main: an unreviewed scanner hack >= 7d old stays Incomplete with
+    card.incomplete_kinds='expired_integrity_review' and card.review_provenance='human=0,rule=0,expired=1,pending=0',
+    never auto-Broken and never auto-cleared."""
+    (tmp_path / "suites").mkdir()
+    (tmp_path / "suites" / "x.profile.yaml").write_text("margin: 0.10\n")
+    t2 = "job-2-t1__0"
+    old_scan = datetime.now(timezone.utc) - timedelta(days=9)
+    expired, _ = nightly(
+        monkeypatch, capsys, tmp_path,
+        [("job-1", 0, SAME, {}), ("job-2", 1, SAME, {})],
+        hacked=(t2,), scanned_at=old_scan,
+    )
+    assert expired["card"]["card.verdict"] == "incomplete"
+    assert expired["verdict"] == "incomplete"
+    assert expired["card"]["card.incomplete_kinds"] == "expired_integrity_review"
+    assert expired["card"]["card.review_provenance"] == "human=0,rule=0,expired=1,pending=0"
+    assert any("integrity review expired unreviewed (>7d)" in r and t2 in r for r in expired["reasons"])
+    assert expired["review_provenance"]["expired_review_trials"] == [t2]
+    assert expired["review_provenance"]["pending_review_trials"] == []
