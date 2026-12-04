@@ -70,7 +70,7 @@ function Timeline() {
         internalTo: `/change-sets/${encodeURIComponent(a.changeId)}`,
       });
     }
-    return all.sort((a, b) => b.at.localeCompare(a.at));
+    return all.sort((a, b) => String(b.at ?? '').localeCompare(String(a.at ?? '')));
   }, [data, config.data, ws.data, ws.loading]);
 
   return (
@@ -174,19 +174,23 @@ function Secrets() {
               </TableRow>
             </TableHeader>
             <TableBody>
-              {rows.map((r) => {
+              {rows.map((r, idx) => {
                 const isNewest = String(r.newest) === 'true';
+                const secretId = typeof r.secret_id === 'string' && r.secret_id ? r.secret_id : null;
                 return (
-                  <TableRow key={r.secret_id} className={isNewest ? undefined : 'text-muted-foreground'}>
+                  <TableRow
+                    key={secretId ?? `secret-${idx}`}
+                    className={isNewest ? undefined : 'text-muted-foreground'}
+                  >
                     <TableCell className={cn('pl-4', isNewest ? 'font-medium text-foreground' : 'font-normal')}>
-                      {r.principal_name}
+                      {r.principal_name || '—'}
                       {isNewest && (
                         <Badge variant="secondary" className="ml-2">
                           newest
                         </Badge>
                       )}
                     </TableCell>
-                    <TableCell className="font-mono text-xs">{r.secret_id.slice(0, 12)}…</TableCell>
+                    <TableCell className="font-mono text-xs">{secretId ? `${secretId.slice(0, 12)}…` : '—'}</TableCell>
                     <TableCell>
                       <StatusBadge tone={expiryTone(r.days_left)}>
                         {utc(r.expire_time).slice(0, 10)} ({count(r.days_left)} days)

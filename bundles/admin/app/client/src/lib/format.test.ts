@@ -10,6 +10,7 @@ import {
   gateVerdict,
   groupGateRows,
   missableDrop,
+  money,
   planCounts,
   probeStatus,
   ratio,
@@ -470,5 +471,41 @@ describe('format', () => {
     expect(noJobWithRows?.tone).not.toBe('good');
     expect(noJobWithRows?.headline).not.toMatch(/\bon\b/i);
     expect(noJobWithRows?.headline).not.toContain('Nightly check: on');
+  });
+
+  it('S1: handles undefined, null, and non-string label/row cells defensively without throwing', () => {
+    const parseMalformed = <T>(raw: unknown): T => JSON.parse(JSON.stringify(raw)) as T;
+    // Malformed comparison rows where run_id or labels arrive missing / non-string from analytics JSON_ARRAY
+    const malformedRows = parseMalformed<Parameters<typeof groupGateRows>[0]>([
+      { card_comparison: 'cmp-1', card_arm: null },
+      { run_id: 'cmp-1-cand', card_comparison: 'cmp-1', card_arm: { bad: true } },
+    ]);
+    const grouped = groupGateRows(malformedRows);
+    expect(grouped).toHaveLength(1);
+    expect(grouped[0].kind).toBe('comparison');
+    if (grouped[0].kind === 'comparison') {
+      expect(grouped[0].rows.map((r) => r.arm)).toEqual(['—', 'cand']);
+    }
+
+    const malformedGateRow = parseMalformed<Parameters<typeof gateVerdict>[0]>({
+      verdict: { bad: 1 },
+      card_verdict: 42,
+      card_better: true,
+      card_costs_more: ['bad'],
+      card_margin: null,
+    });
+    const v = gateVerdict(malformedGateRow);
+    expect(v.label).toBe('—');
+    expect(v.tone).toBe('neutral');
+    expect(shortModel(parseMalformed<Parameters<typeof shortModel>[0]>(123))).toBe('—');
+    expect(ago(parseMalformed<Parameters<typeof ago>[0]>({}))).toBe('never');
+  });
+
+  it('money formats valid ISO currencies and degrades gracefully without throwing on invalid currency codes', () => {
+    expect(money(12.5, 'USD')).toBe('$12.50');
+    expect(money(12.5, null)).toBe('$12.50');
+    expect(money(null, 'INVALID')).toBe('—');
+    expect(money(42.345, 'INVALID_CODE')).toBe('42.35 INVALID_CODE');
+    expect(money(1200.5, '$$$')).toBe('1,200.5 $$$');
   });
 });

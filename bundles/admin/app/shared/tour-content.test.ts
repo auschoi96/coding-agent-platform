@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { REDIRECTING_PATHS } from '../client/src/lib/navigation';
 import {
   ASSISTANT_EMPTY_STATE_LEAD,
   FIRST_TIMER_STARTER_PROMPTS,
@@ -91,7 +92,18 @@ describe('shared/tour-content — canonical structure & tour stop invariants', (
       'deployments',
       'assistant',
     ]);
-    expect(TOUR_STOPS.find((s) => s.id === 'overview')?.route).toBe('/overview');
+    expect(TOUR_STOPS.find((s) => s.id === 'overview')?.route).toBe('/usage');
+
+    // Every tour stop must target a canonical non-redirecting route so GuidedTour never loops.
+    for (const stop of TOUR_STOPS) {
+      if (stop.route) {
+        const pathname = stop.route.split('?')[0].split('#')[0];
+        expect(
+          REDIRECTING_PATHS.has(pathname),
+          `TOUR_STOPS["${stop.id}"].route "${stop.route}" targets redirecting path "${pathname}"`
+        ).toBe(false);
+      }
+    }
 
     const targets = new Set<string>();
     for (const stop of TOUR_STOPS) {
@@ -338,7 +350,7 @@ describe('shared/tour-content — plain-language prose lint (zero internal jargo
     expect(start.outsideRows[0].summary).toContain('`cap-bootstrap-<release>`');
     expect(start.outsideRows[0].summary).toContain('click Run all');
     expect(start.outsideRows[0].linkLabel).toBe('Check installed release');
-    expect(start.outsideRows[0].linkTo).toBe('/deployments');
+    expect(start.outsideRows[0].linkTo).toBe('/changes?view=deployments');
 
     const appRoot = path.resolve(import.meta.dirname, '..');
     const repoRoot = path.resolve(appRoot, '../../..');
@@ -356,7 +368,7 @@ describe('shared/tour-content — plain-language prose lint (zero internal jargo
 
     const partsBundle = `${partsSource}\n${addModelSource}\n${skillsUploadSource}`;
 
-    // Verify every guided route and footer link resolves to a real route in App.tsx (and real ?tab= in Parts.tsx).
+    // Verify every guided route and footer link resolves to a real route in App.tsx (and real ?tab= in Parts.tsx or valid ?view=).
     const allLinks = [
       ...start.rows.map((r) => ({ label: r.id, to: r.to })),
       ...start.outsideRows.filter((r) => r.linkTo).map((r) => ({ label: r.id, to: r.linkTo! })),
@@ -364,10 +376,15 @@ describe('shared/tour-content — plain-language prose lint (zero internal jargo
     for (const { label, to } of allLinks) {
       const [pathname, query] = to.split('?');
       expect(appSource, `route "${pathname}" for "${label}" must exist in App.tsx`).toContain(`path: '${pathname}'`);
+      expect(REDIRECTING_PATHS.has(pathname), `link "${to}" for "${label}" must not target a redirect`).toBe(false);
       if (query) {
-        const tab = new URLSearchParams(query).get('tab');
-        expect(tab, `expected ?tab= query on ${to}`).toBeTruthy();
-        expect(partsSource, `tab "${tab}" for "${label}" must exist in Parts.tsx`).toContain(`id: '${tab}'`);
+        const params = new URLSearchParams(query);
+        const tab = params.get('tab');
+        const view = params.get('view');
+        expect(tab || view, `expected ?tab= or ?view= query on ${to}`).toBeTruthy();
+        if (tab) {
+          expect(partsSource, `tab "${tab}" for "${label}" must exist in Parts.tsx`).toContain(`id: '${tab}'`);
+        }
       }
     }
 

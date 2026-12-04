@@ -54,6 +54,7 @@ import {
   type SuiteLaunchSpec,
 } from '../../shared/action-types';
 import type { BenchmarkSuiteProfileSummary } from '../../shared/benchmark-types';
+import { getClaimRefusalReason, hasValidSuiteMargin } from '../../shared/claim-eligibility';
 import { lookupPrice } from '../assistant/runtime';
 import { loadPricesAsUser } from '../benchmarks';
 import {
@@ -1738,8 +1739,66 @@ async function readSuiteProfileForBrokerObo(opts: {
   }
 }
 
+export const CLAIM_MISSING_MARGIN_NEXT_ACTION =
+  'Add a valid margin between 0 and 1 (for example margin: 0.10) to the suite .profile.yaml via a change set before claiming Better or Safe.';
+
+export const SAFE_CLAIM_MISSING_RATIONALE_NEXT_ACTION =
+  'Add a non-empty margin_rationale to the suite .profile.yaml via a change set, or choose the "better" claim.';
+
+export { hasValidSuiteMargin };
+
+/**
+ * Server-side enforcement of the shared `shared/claim-eligibility.ts` Spec §4 rule:
+ * - Missing or invalid `margin` refuses BOTH `better` and `safe`.
+ * - Empty/whitespace/missing `margin_rationale` refuses `safe` (while `better` remains allowed).
+ */
+export function assertPreRegisteredClaimProfile(
+  suite: string,
+  claim: EvalPreRegisteredClaim,
+  profile: BenchmarkSuiteProfileSummary | null
+): void {
+  const refusal = getClaimRefusalReason(profile, claim);
+  if (refusal === 'missing_margin') {
+    const claimLabel = claim === 'safe' ? 'Safe' : 'Better';
+    throw new ActionRefused(
+      `${claimLabel} claim refused for ${suite}: the suite profile has no valid margin (must be between 0 and 1). Better and Safe claims are disabled without a valid margin (gate reads No breakage at best).`,
+      400,
+      CLAIM_MISSING_MARGIN_NEXT_ACTION
+    );
+  }
+  if (refusal === 'missing_margin_rationale') {
+    throw new ActionRefused(
+      `Safe claim refused for ${suite}: the suite profile has no non-empty margin_rationale. Add a plain-English reason for the acceptable drop margin in the suite profile before claiming Safe.`,
+      400,
+      SAFE_CLAIM_MISSING_RATIONALE_NEXT_ACTION
+    );
+  }
+}
+
+async function verifySingleSuiteClaimProfileObo(opts: {
+  suite: string;
+  claim: EvalPreRegisteredClaim;
+  env: KitEnv;
+  oboRunSql: SqlRunner;
+  spApiCall: ApiCall;
+  repoRoot: string | null;
+  readSuiteBytes?: (repoRelPath: string) => Promise<Uint8Array | string | null> | Uint8Array | string | null;
+}): Promise<void> {
+  const profile = await readSuiteProfileForBrokerObo({
+    suite: opts.suite,
+    env: opts.env,
+    oboRunSql: opts.oboRunSql,
+    spApiCall: opts.spApiCall,
+    repoRoot: opts.repoRoot,
+    readSuiteBytes: opts.readSuiteBytes,
+    inputsRootCache: { loaded: false, value: null },
+  });
+  assertPreRegisteredClaimProfile(opts.suite, opts.claim, profile);
+}
+
 async function verifyGroupSuiteProfilesObo(opts: {
   suites: ReadonlyArray<SuiteLaunchSpec>;
+  claim?: EvalPreRegisteredClaim;
   env: KitEnv;
   oboRunSql: SqlRunner;
   spApiCall: ApiCall;
@@ -1748,6 +1807,8 @@ async function verifyGroupSuiteProfilesObo(opts: {
 }): Promise<SignedChildProfileMeta[]> {
   const inputsRootCache = { loaded: false, value: null as string | null };
   const metadata: SignedChildProfileMeta[] = [];
+  const effectiveClaim: EvalPreRegisteredClaim = opts.claim ?? 'better';
+  const claimTargetSuite = (opts.suites.find((s) => s.role === 'value') ?? opts.suites[0])?.suite;
 
   for (const spec of opts.suites) {
     const profile = await readSuiteProfileForBrokerObo({
@@ -1782,6 +1843,10 @@ async function verifyGroupSuiteProfilesObo(opts: {
         400,
         'Choose a suite whose .profile.yaml declares suite_role: value (or adopt a value suite first).'
       );
+    }
+
+    if (claimTargetSuite && spec.suite === claimTargetSuite) {
+      assertPreRegisteredClaimProfile(spec.suite, effectiveClaim, profile);
     }
 
     const plannedPower = profile?.power ?? undefined;
@@ -2153,6 +2218,7 @@ export function createActionBroker(deps: ActionBrokerDeps) {
     if (groupSuites) {
       childMetadata = await verifyGroupSuiteProfilesObo({
         suites: groupSuites,
+        claim: params.pre_registered_claim,
         env,
         oboRunSql,
         spApiCall,
@@ -2175,6 +2241,17 @@ export function createActionBroker(deps: ActionBrokerDeps) {
       unshippedSuite = groupCost.unshippedSuite;
       childBreakdowns = groupCost.childBreakdowns;
     } else {
+      if (params.pre_registered_claim !== undefined) {
+        await verifySingleSuiteClaimProfileObo({
+          suite: params.suite,
+          claim: params.pre_registered_claim,
+          env,
+          oboRunSql,
+          spApiCall,
+          repoRoot: effectiveRepoRoot,
+          readSuiteBytes: deps.readSuiteBytes,
+        });
+      }
       const singleCost = await estimateEvalCostServerSide({
         env,
         oboRunSql,
@@ -2300,6 +2377,30 @@ export function createActionBroker(deps: ActionBrokerDeps) {
         payload.validated_params.suites && payload.validated_params.suites.length > 0
           ? payload.validated_params.suites
           : null;
+      // B1 server-side claim guard at confirm (mirrors e6-banner.ts Spec §4: valid margin for Better/Safe
+      // and non-empty margin_rationale for Safe; re-reads live profile to block TOCTOU and direct-token
+      // bypasses before any spend check, 'started' audit insert, or jobs/run-now call).
+      if (groupSuites) {
+        await verifyGroupSuiteProfilesObo({
+          suites: groupSuites,
+          claim: payload.validated_params.pre_registered_claim ?? 'better',
+          env,
+          oboRunSql,
+          spApiCall,
+          repoRoot: effectiveRepoRoot,
+          readSuiteBytes: deps.readSuiteBytes,
+        });
+      } else if (payload.validated_params.pre_registered_claim !== undefined) {
+        await verifySingleSuiteClaimProfileObo({
+          suite: payload.validated_params.suite,
+          claim: payload.validated_params.pre_registered_claim,
+          env,
+          oboRunSql,
+          spApiCall,
+          repoRoot: effectiveRepoRoot,
+          readSuiteBytes: deps.readSuiteBytes,
+        });
+      }
       const table = tableName(env.catalog);
       const dailySpentUsd = await queryDailySpendUsdObo(oboRunSql, table, guardrails.maxLaunchUsd);
       checkSpendCeilings(

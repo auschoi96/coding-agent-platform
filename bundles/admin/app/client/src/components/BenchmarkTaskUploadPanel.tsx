@@ -863,13 +863,13 @@ export function BenchmarkTaskUploadPanel() {
                     <TableBody>
                       {suitesRes.customTasks.map((task) => (
                         <TableRow key={task.taskRelPath}>
-                          <TableCell className="text-xs whitespace-normal break-words max-w-[240px]">
+                          <TableCell className="text-xs whitespace-normal break-words [overflow-wrap:anywhere] min-w-0 max-w-[220px]">
                             <div className="font-mono font-medium text-foreground">
                               {task.taskName ?? task.taskRelPath}
                             </div>
                             <div className="font-mono text-[11px] text-muted-foreground">{task.taskRelPath}</div>
                           </TableCell>
-                          <TableCell className="font-mono text-[11px] text-muted-foreground">
+                          <TableCell className="font-mono text-[11px] text-muted-foreground whitespace-nowrap">
                             {task.taskChecksum.slice(0, 12)}
                           </TableCell>
                           <TableCell className="whitespace-normal">
@@ -885,8 +885,8 @@ export function BenchmarkTaskUploadPanel() {
                               </div>
                             )}
                           </TableCell>
-                          <TableCell className="text-xs whitespace-normal max-w-[240px]">
-                            <div className="flex flex-wrap gap-1.5">
+                          <TableCell className="text-xs whitespace-normal min-w-0 max-w-[220px] align-middle">
+                            <div className="flex flex-wrap gap-1.5 min-w-0 max-w-[220px]">
                               {editableSuites.length === 0 ? (
                                 <span className="text-muted-foreground">No editable env suites</span>
                               ) : (
@@ -899,7 +899,7 @@ export function BenchmarkTaskUploadPanel() {
                                       type="button"
                                       size="sm"
                                       variant={included ? 'secondary' : 'outline'}
-                                      className="h-auto min-h-6 py-0.5 px-2 text-[11px] font-mono whitespace-normal text-left"
+                                      className="h-auto min-h-6 py-1 px-2 text-[11px] font-mono whitespace-normal break-words [overflow-wrap:anywhere] shrink min-w-0 max-w-full text-left"
                                       disabled={previewBusy || isLastInActive}
                                       title={
                                         isLastInActive
@@ -917,7 +917,7 @@ export function BenchmarkTaskUploadPanel() {
                               )}
                             </div>
                           </TableCell>
-                          <TableCell className="text-right whitespace-nowrap">
+                          <TableCell className="pl-3 text-right whitespace-nowrap align-middle">
                             <Button
                               type="button"
                               size="sm"

@@ -231,8 +231,11 @@ their lines from the file. Then:
   ```bash
   databricks grants update schema system.ai_gateway --json "{\"changes\": [{\"principal\": \"$CAP_CI_APP_ID\", \"add\": [\"USE_SCHEMA\", \"SELECT\"]}]}"
   ```
-- **The unified trace table (required).** The gateway logs every request there, prompts and replies included, and the kit's session
-  views, online evals and dashboard pages read it. If pre-flight check 14 printed `not set up`, an account admin turns on the "Enhanced
+- **The unified trace table (required).** The gateway logs every request there, and Unity Gateway managed tracing
+  (`tracing.enabled: true`) is on by default in new installs: prompts, tool inputs/outputs, and replies are stored in Unity Catalog
+  (`KIT_TRACE_TABLE`). Claude Code is traced when launched through `ug claude` (a bare `claude` isn't). For Codex, `ug configure`
+  also points `~/.codex/config.toml` at a per-user relay service, so every Codex session on the machine is traced: `ug codex`,
+  bare `codex`, and the Codex app. The kit's session views, online evals and dashboard pages read this table. If pre-flight check 14 printed `not set up`, an account admin turns on the "Enhanced
   Unity Gateway" preview (account console > Previews), then a metastore admin sets the table up: AI Gateway > Govern > Traces > Set up
   tracing, with a catalog and schema; check 14 then prints its name for `KIT_TRACE_TABLE`. If check 14's `account users` line printed
   `false`, its owner or a metastore admin grants `cap-ci` read on it:
@@ -902,7 +905,9 @@ kill switch still apply. CI runs it on Linux (`.github/workflows/installer.yml`)
    `UG_SKIP_OS_SETTINGS=1`, which sets up the workspace's models, MCP servers and skills and writes nothing machine-wide: `ug`'s
    workspace policy (`/etc/unitygateway/managed-settings.json`) and its Claude Code and Codex managed settings stay unwritten, so the
    policy files below are the only machine-wide files the kit writes (`ug`'s guide: `managed_settings_skipped` in
-   `src/ucode/managed_files.py` at `ug.commit`). Then the policy files, machine-wide with `sudo`, and only those that differ from what's
+   `src/ucode/managed_files.py` at `ug.commit`). With tracing on, even under `UG_SKIP_OS_SETTINGS=1`, `ug configure` also points
+   `~/.codex/config.toml` at a per-user LaunchAgent (macOS) or systemd user unit (Linux) relay service, so `ug codex`, bare `codex`,
+   and the Codex app are all traced. Then the policy files, machine-wide with `sudo`, and only those that differ from what's
    there:
 
    | Tool | Files from the volume (the repository's paths) | Where they go |
@@ -911,8 +916,9 @@ kill switch still apply. CI runs it on Linux (`.github/workflows/installer.yml`)
    | Codex | `policies/codex/$KIT_ENV/managed_config.toml`, `policies/codex/$KIT_ENV/model-catalog.json` and `policies/codex/$KIT_ENV/requirements.toml`, as published (a volume without that file gets `policies/codex/standard/requirements.toml`) | `/etc/codex/` (`policies/codex/README.md`) |
 
    It installs both harnesses and both sets of files, whichever harnesses the config enables. `policy_tiers` applies to every machine
-   of the environment. The tracing tier also needs its plugin fetched once per machine, which the installer doesn't do
-   (`policies/claude/README.md`).
+   of the environment. The `"tracing"` tier (the MLflow Claude Code plugin) is off by default and is only for separate-storage needs;
+   enabling it while Unity Gateway managed tracing is on stores sessions twice. It also needs its plugin fetched once per machine,
+   which the installer doesn't do (`policies/claude/README.md`).
 
    Before it installs anything, it reads what would change and refuses, installing nothing, when it has no terminal to answer: for a
    `sudo` it can't get without one, or to take over a machine already set up for another workspace (`ug` set to it, or a Claude Code

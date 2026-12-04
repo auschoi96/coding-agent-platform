@@ -52,7 +52,7 @@ export const ADMIN_RECIPES: readonly AdminRecipe[] = [
     who_can_run:
       'You (direct member of the approvers group) for Approve; cap-ci service account for Plan, Apply, and Check',
     terminal_steps: [
-      '1. Draft (Who: you, from Parts & access, Benchmarks, Evals, the upgrade notebook, or the Assistant): you propose one or more changes to the kit, and the app writes your proposal as files in a draft change set. Next: open the draft and click Plan.',
+      '1. Draft (Who: you, from Catalog, Benchmarks, Evals, the upgrade notebook, or the Assistant): you propose one or more changes to the kit, and the app writes your proposal as files in a draft change set. Next: open the draft and click Plan.',
       '2. Plan (Who: cap-ci service account): you click Plan, and cap-ci runs a dry run that changes nothing. It builds the list of changes (the envelope) and its fingerprint. Next: read the list of changes before you click Approve envelope <fingerprint>.',
       '3. Approve (Who: you, as yourself): you review the list of changes and click Approve envelope <fingerprint>. Approve authorizes ONLY that exact list of changes and its fingerprint; nobody else can sign for you (not the assistant, not an agent, and not another admin), and nothing changes in the workspace until Apply. Next: click Apply.',
       '4. Apply (Who: cap-ci service account): you click Apply, and cap-ci runs the approved list stage by stage (core, admin, terraform, telemetry, evals), stopping if anything outside your approved list appears. The page may blink when the app restarts at the admin stage. Next: wait for Apply to finish, then Check.',

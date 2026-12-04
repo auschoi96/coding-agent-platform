@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { installTestDom, mountReact } from '@/lib/test-dom';
 import type { BenchmarkSuitesResponse } from '../../../shared/benchmark-types';
 
-const capturedButtons: Array<{ onClick?: () => unknown; disabled?: boolean; text: string }> = [];
+const capturedButtons: Array<{ onClick?: () => unknown; disabled?: boolean; text: string; className?: string }> = [];
 
 function extractNodeText(node: ReactNode): string {
   if (typeof node === 'string' || typeof node === 'number') return String(node);
@@ -37,6 +37,7 @@ vi.mock('@databricks/appkit-ui/react', () => {
           onClick: typeof rest.onClick === 'function' ? (rest.onClick as () => unknown) : undefined,
           disabled: typeof rest.disabled === 'boolean' ? rest.disabled : undefined,
           text: extractNodeText(children),
+          className: typeof rest.className === 'string' ? rest.className : undefined,
         });
         return (
           <button type="button" {...domProps}>
@@ -276,6 +277,67 @@ describe('BenchmarkTaskUploadPanel', () => {
         (c) => c.url === '/api/cc/draft/quick-preview' && c.body?.kind === 'remove_benchmark_task'
       );
       expect(removeCall?.body?.taskSlug).toBe('tool-check');
+    } finally {
+      mounted.unmount();
+      dom.cleanup();
+    }
+  });
+
+  it('T1: constrains long suite toggle buttons inside their cell so they wrap instead of overlapping Remove task', async () => {
+    const longSuiteResp: BenchmarkSuitesResponse = {
+      ...SAMPLE_SUITES_RESPONSE,
+      suites: [
+        {
+          suitePath: 'envs/prod/suites/custom-long-targeted-suite-bundle.yaml',
+          suiteName: 'custom-long-targeted-suite-bundle',
+          group: 'targeted',
+          isActiveDefault: false,
+          isEditable: true,
+          tasks: ['tasks/custom/tool-check'],
+          unprovenTasks: [],
+        },
+      ],
+      customTasks: [SAMPLE_SUITES_RESPONSE.customTasks[1]],
+    };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: string | URL) => {
+        if (String(input) === '/api/cc/benchmarks/suites') {
+          return Promise.resolve(new Response(JSON.stringify(longSuiteResp), { status: 200 }));
+        }
+        return Promise.resolve(new Response('{}', { status: 404 }));
+      })
+    );
+
+    const dom = installTestDom();
+    const mounted = mountReact(
+      <MemoryRouter>
+        <BenchmarkTaskUploadPanel />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    try {
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const toggleBtn = [...capturedButtons]
+        .reverse()
+        .find((b) => b.text.includes('Disable in custom-long-targeted-suite-bundle'));
+      const removeBtn = [...capturedButtons].reverse().find((b) => b.text.includes('Remove task'));
+      expect(toggleBtn).toBeDefined();
+      expect(removeBtn).toBeDefined();
+
+      const toggleClass = toggleBtn?.className ?? '';
+      // Must explicitly override AppKit Button's default shrink-0 and constrain width so it wraps inside its cell.
+      expect(toggleClass).toContain('shrink');
+      expect(toggleClass).toContain('min-w-0');
+      expect(toggleClass).toContain('max-w-full');
+      expect(toggleClass).toContain('whitespace-normal');
+      expect(toggleClass).toContain('break-words');
     } finally {
       mounted.unmount();
       dom.cleanup();

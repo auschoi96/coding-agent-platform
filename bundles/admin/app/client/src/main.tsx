@@ -1,3 +1,6 @@
+import '@fontsource-variable/dm-sans';
+import '@fontsource/dm-mono/latin-400.css';
+import '@fontsource/dm-mono/latin-500.css';
 import { ResourceStatusIndicator, ResourceStatusProvider } from '@databricks/appkit-ui/react';
 import { ThemeProvider } from 'next-themes';
 import { StrictMode } from 'react';
@@ -8,7 +11,7 @@ import { ErrorBoundary } from './ErrorBoundary.tsx';
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <ThemeProvider attribute="class" defaultTheme="system" enableSystem disableTransitionOnChange>
+    <ThemeProvider attribute="class" defaultTheme="light" enableSystem={false} disableTransitionOnChange>
       <ErrorBoundary>
         {/*
          * Surfaces resource readiness (e.g. SQL warehouse cold-starts) as a

@@ -384,6 +384,45 @@ def test_write_codex_trial_settings_and_tier_validate_inputs(tmp_path):
         harbor_job.write_codex_policy_tier(tmp_path / "empty-tier", tmp_path / "tier-out", [])
 
 
+def test_write_codex_trial_settings_strips_otel_exporters_and_keeps_metrics_none_for_147(tmp_path):
+    catalog = tmp_path / "model-catalog.json"
+    catalog.write_text('{"models": [{"slug": "c.cap_gateway.coding_codex"}]}\n')
+
+    # Case 1: [otel] table + [otel.trace_exporter.otlp-http] sub-table + exporter/endpoint keys
+    cfg1 = tmp_path / "config-table.toml"
+    cfg1.write_text(
+        'approval_policy = "on-request"\n'
+        "\n"
+        "[otel]\n"
+        'metrics_exporter = "none"\n'
+        'exporter = "otlp-http"\n'
+        'endpoint = "https://ws.example/ai-gateway/otel/v1/traces"\n'
+        "\n"
+        "[otel.trace_exporter.otlp-http]\n"
+        'endpoint = "http://127.0.0.1:4318/v1/traces"\n'
+        'protocol = "binary"\n'
+        "\n"
+        "[features]\n"
+        "fast_mode = true\n"
+    )
+    out1 = harbor_job.write_codex_trial_settings(tmp_path / "out1", "https://ws.example", SANDBOX_TOKEN_COMMAND, catalog, [], cfg1)
+    parsed1 = tomllib.loads((out1 / "config.toml").read_text(encoding="utf-8"))
+    assert parsed1["approval_policy"] == "on-request"
+    assert parsed1["features"] == {"fast_mode": True}
+    assert parsed1["otel"] == {"metrics_exporter": "none"}
+
+    # Case 2: dotted top-level otel.trace_exporter / otel.endpoint keys alongside metrics_exporter
+    cfg2 = tmp_path / "config-dotted.toml"
+    cfg2.write_text(
+        'otel.metrics_exporter = "none"\n'
+        'otel.endpoint = "https://ws.example/ai-gateway/otel/v1/traces"\n'
+        'otel.trace_exporter = { otlp-http = { endpoint = "http://127.0.0.1:4318/v1/traces" } }\n'
+    )
+    out2 = harbor_job.write_codex_trial_settings(tmp_path / "out2", "https://ws.example", SANDBOX_TOKEN_COMMAND, catalog, [], cfg2)
+    parsed2 = tomllib.loads((out2 / "config.toml").read_text(encoding="utf-8"))
+    assert parsed2["otel"] == {"metrics_exporter": "none"}
+
+
 def test_plan_arm_for_codex_with_and_without_policy_tier(tmp_path):
     catalog = tmp_path / "model-catalog.json"
     catalog.write_text('{"models": [{"slug": "c.cap_gateway.coding_codex"}]}\n')

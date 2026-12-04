@@ -25,10 +25,16 @@ import { cn } from '@/lib/utils';
 import type { Tone } from '@/lib/format';
 
 const toneClass: Record<Tone, string> = {
-  good: 'bg-success/12 text-success border-success/30 hover:bg-success/15',
+  good: 'bg-success-subtle text-foreground border-success-line',
   bad: 'bg-destructive/12 text-destructive border-destructive/30 hover:bg-destructive/15',
   warn: 'bg-warning/15 text-warning-foreground border-warning/35 hover:bg-warning/20',
   neutral: 'bg-secondary text-secondary-foreground border-border',
+};
+
+const toneDotClass: Record<Exclude<Tone, 'neutral'>, string> = {
+  good: 'bg-success',
+  bad: 'bg-current',
+  warn: 'bg-current',
 };
 
 export function StatusBadge({ tone, children }: { tone: Tone; children: ReactNode }) {
@@ -40,7 +46,9 @@ export function StatusBadge({ tone, children }: { tone: Tone; children: ReactNod
         toneClass[tone]
       )}
     >
-      {tone !== 'neutral' && <span className="size-1.5 shrink-0 rounded-full bg-current" aria-hidden="true" />}
+      {tone !== 'neutral' && (
+        <span className={cn('size-1.5 shrink-0 rounded-full', toneDotClass[tone])} aria-hidden="true" />
+      )}
       {children}
     </Badge>
   );

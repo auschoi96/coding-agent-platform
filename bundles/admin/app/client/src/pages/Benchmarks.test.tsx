@@ -26,14 +26,21 @@ vi.mock('@databricks/appkit-ui/react', () => {
         });
         return <button type="button">{children}</button>;
       }
-      if (tag === 'span') return <span>{children}</span>;
-      if (tag === 'table') return <table>{children}</table>;
-      if (tag === 'thead') return <thead>{children}</thead>;
-      if (tag === 'tbody') return <tbody>{children}</tbody>;
-      if (tag === 'tr') return <tr>{children}</tr>;
-      if (tag === 'th') return <th>{children}</th>;
-      if (tag === 'td') return <td>{children}</td>;
-      return <div>{children}</div>;
+      const cn = typeof rest.className === 'string' ? rest.className : undefined;
+      const ttl = typeof rest.title === 'string' ? rest.title : undefined;
+      if (tag === 'span')
+        return (
+          <span className={cn} title={ttl}>
+            {children}
+          </span>
+        );
+      if (tag === 'table') return <table className={cn}>{children}</table>;
+      if (tag === 'thead') return <thead className={cn}>{children}</thead>;
+      if (tag === 'tbody') return <tbody className={cn}>{children}</tbody>;
+      if (tag === 'tr') return <tr className={cn}>{children}</tr>;
+      if (tag === 'th') return <th className={cn}>{children}</th>;
+      if (tag === 'td') return <td className={cn}>{children}</td>;
+      return <div className={cn}>{children}</div>;
     }
     return MockUi;
   };
@@ -401,5 +408,117 @@ describe('BenchmarksPage (III-6 cluster deep-link)', () => {
       </MemoryRouter>
     );
     expect(htmlPart).toContain('data-active-tab="create"');
+  });
+
+  it('T1: Recent runs table uses compact Job and Status labels without wide min-w floors so Started and Review stay visible', () => {
+    jsonState.set('examples', {
+      data: {
+        user: 'admin',
+        examples: [],
+        runs: [
+          {
+            run: 245546066856025,
+            job: 'generate',
+            state: 'TERMINATED',
+            result: 'SUCCESS',
+            startedAt: Date.now() - 3600_000,
+            url: 'https://example.databricks.com/jobs/20/runs/245546066856025',
+            params: { task_slug: 'bench-orders-pipeline-2', primary_example_id: 'orders-pipeline-2' },
+          },
+          {
+            run: 254829128118530,
+            job: 'intake',
+            state: 'RUNNING',
+            result: null,
+            startedAt: Date.now() - 120_000,
+            url: 'https://example.databricks.com/jobs/10/runs/254829128118530',
+            params: { example_id: 'orders-pipeline-2' },
+          },
+          {
+            run: 254829128118531,
+            job: 'generate',
+            state: 'TERMINATED',
+            result: 'RUN_EXECUTION_ERROR',
+            startedAt: Date.now() - 240_000,
+            url: 'https://example.databricks.com/jobs/20/runs/254829128118531',
+            params: { task_slug: 'bench-err', primary_example_id: 'ex-err' },
+          },
+          {
+            run: 254829128118532,
+            job: 'intake',
+            state: 'TERMINATED',
+            result: 'USER_CANCELED',
+            startedAt: Date.now() - 360_000,
+            url: 'https://example.databricks.com/jobs/10/runs/254829128118532',
+            params: { example_id: 'ex-cancel' },
+          },
+          {
+            run: 254829128118534,
+            job: 'intake',
+            state: 'TERMINATED',
+            result: 'SKIPPED',
+            startedAt: Date.now() - 420_000,
+            url: 'https://example.databricks.com/jobs/10/runs/254829128118534',
+            params: { example_id: 'ex-skipped' },
+          },
+          {
+            run: 254829128118535,
+            job: 'intake',
+            state: 'TERMINATED',
+            result: 'CANCELED',
+            startedAt: Date.now() - 450_000,
+            url: 'https://example.databricks.com/jobs/10/runs/254829128118535',
+            params: { example_id: 'ex-platform-cancel' },
+          },
+          {
+            run: 254829128118533,
+            job: 'intake',
+            state: 'FUTURE_STATE',
+            result: 'SOME_CODE',
+            startedAt: Date.now() - 480_000,
+            url: 'https://example.databricks.com/jobs/10/runs/254829128118533',
+            params: { example_id: 'ex-unknown' },
+          },
+        ],
+        installBaseRelease: null,
+        installInputsDigest: null,
+        problem: null,
+      },
+      loading: false,
+      error: null,
+    });
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/benchmarks?tab=runs']}>
+        <BenchmarksPage />
+      </MemoryRouter>
+    );
+
+    expect(html).toContain('Started');
+    expect(html).toContain('Review');
+    expect(html).toContain('Generate');
+    expect(html).toContain('Intake');
+    expect(html).toContain('Succeeded');
+    expect(html).toContain('Running');
+    expect(html).toContain('Failed');
+    expect(html).toContain('Canceled');
+    expect(html).toContain('Canceled by Databricks');
+    expect(html).toContain('Not run');
+    expect(html).toContain('Unknown');
+    // Non-error terminal states (USER_CANCELED, SKIPPED, CANCELED) must NOT render with destructive (red) classes,
+    // and non-terminal states (RUNNING) render with amber (warn) until Step 3's info chip.
+    expect(html).toMatch(/bg-secondary[^>]*>Canceled</);
+    expect(html).toMatch(/bg-warning\/15[^>]*>.*?Running</);
+    expect(html).toMatch(/bg-warning\/15[^>]*>.*?Not run</);
+    expect(html).toMatch(/bg-warning\/15[^>]*>.*?Canceled by Databricks</);
+    expect(html).toMatch(/bg-destructive\/12[^>]*>.*?Failed</);
+    // Raw Jobs 2.2 codes stay in title attributes, never as visible table status text.
+    const runsTableMatch = html.match(/<table[^>]*>[\s\S]*?<\/table>/g)?.pop() ?? '';
+    const visibleTableText = runsTableMatch.replace(/<[^>]+>/g, ' ');
+    expect(visibleTableText).not.toContain('·');
+    expect(visibleTableText).not.toMatch(
+      /\b(?:TERMINATED|RUN_EXECUTION_ERROR|USER_CANCELED|SKIPPED|CANCELED|FUTURE_STATE|SOME_CODE)\b/
+    );
+    expect(html).not.toContain('min-w-[200px]');
   });
 });

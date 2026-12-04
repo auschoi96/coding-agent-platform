@@ -4329,6 +4329,7 @@ export interface QuickEditHarnessAgentContext {
   modelServices: string[];
   defaultModels: Record<string, string>;
   settingsKeys: string[];
+  tracingEnabled?: boolean | null;
 }
 
 export interface QuickEditContextResponse {
@@ -4408,7 +4409,9 @@ export async function readQuickEditContextObo(opts: {
       }
     }
     const settingsKeys = [...HARNESS_SETTING_KEYS].filter((k) => k in cfg && cfg[k] !== undefined);
-    harnessAgents.push({ agent: entry.agent, modelServices, defaultModels, settingsKeys });
+    const tracingObj = isObj(cfg.tracing) ? cfg.tracing : null;
+    const tracingEnabled = tracingObj && typeof tracingObj.enabled === 'boolean' ? tracingObj.enabled : null;
+    harnessAgents.push({ agent: entry.agent, modelServices, defaultModels, settingsKeys, tracingEnabled });
   }
 
   const defaultAgent =

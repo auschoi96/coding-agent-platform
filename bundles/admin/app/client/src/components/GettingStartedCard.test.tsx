@@ -187,7 +187,7 @@ describe('GettingStartedCard behavioural tests (createRoot + act)', () => {
 
     function PathObserver() {
       const loc = useLocation();
-      opts.onPathChange?.(loc.pathname);
+      opts.onPathChange?.(`${loc.pathname}${loc.search}`);
       return null;
     }
 
@@ -249,9 +249,9 @@ describe('GettingStartedCard behavioural tests (createRoot + act)', () => {
     clickElement(findButtonContainingText(dom.container, 'Completed (3)'));
     expect(dom.container.textContent).not.toContain('Install is healthy');
 
-    // Clicking "Open Benchmarks" navigates to /benchmarks; clicking "Ask the Assistant" dispatches CAP_OPEN_ASSISTANT_EVENT
-    clickElement(findButtonContainingText(dom.container, 'Open Benchmarks'));
-    expect(currentPath).toBe('/benchmarks');
+    // Clicking "Open Evals (Benchmarks)" navigates to /evals?view=benchmarks; clicking "Ask the Assistant" dispatches CAP_OPEN_ASSISTANT_EVENT
+    clickElement(findButtonContainingText(dom.container, 'Open Evals (Benchmarks)'));
+    expect(currentPath).toBe('/evals?view=benchmarks');
 
     clickElement(findButtonContainingText(dom.container, 'Ask the Assistant'));
     expect(assistantEvents).toHaveLength(1);

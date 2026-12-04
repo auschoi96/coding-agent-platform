@@ -1156,6 +1156,7 @@ export function MeasureCandidateModal({
                   disabled={
                     !allowEvalLaunch ||
                     proposeBusy ||
+                    Boolean(selectedGroupSuites.length > 0 && e6Banner?.disableClaim) ||
                     Boolean(
                       selectedGroupSuites.length > 0 && preRegisteredClaim === 'safe' && e6Banner?.disableSafeClaim
                     )

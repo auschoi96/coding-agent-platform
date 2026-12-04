@@ -400,7 +400,7 @@ export function EvalsPage() {
     const missable = missableDrop(v.rung, r.mde);
     const primaryReason = v.tone === 'bad' ? firstReason(r.reasons) : null;
     const isGrouped = Boolean(armMeta);
-    const suiteLabel = (r.suite ?? '').replace(/^suites\//, '') || '—';
+    const suiteLabel = (typeof r.suite === 'string' ? r.suite : '').replace(/^suites\//, '') || '—';
     const promotable = isPromotableRun(r.run_id, v.rung);
     const runLatency = latencyByRun.get(r.run_id);
     const latencyLabel = runLatency ? `${durationSec(runLatency.p50_sec)} / ${durationSec(runLatency.p95_sec)}` : '—';

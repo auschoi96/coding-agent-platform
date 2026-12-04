@@ -244,18 +244,20 @@ export function ValuePage() {
         harness: r.component,
         requests: r.requests_7d ?? 0,
       }));
-    const humanSessions7d = (sessions7d.data ?? [])
-      .filter((r) => r.requester_type === 'USER')
-      .reduce((acc, r) => acc + (r.sessions ?? 0), 0);
+    const humanSessions7d =
+      sessions7d.data !== null
+        ? sessions7d.data.filter((r) => r.requester_type === 'USER').reduce((acc, r) => acc + (r.sessions ?? 0), 0)
+        : null;
 
-    const gwRows = gateway24h.data ?? [];
-    let gwReqs = 0;
+    const gwRows = gateway24h.data;
+    let gwReqsSum = 0;
     let gwSucc = 0;
-    for (const r of gwRows) {
-      gwReqs += r.requests ?? 0;
+    for (const r of gwRows ?? []) {
+      gwReqsSum += r.requests ?? 0;
       gwSucc += r.succeeded ?? 0;
     }
-    const gwSuccessRate = gwReqs > 0 ? gwSucc / gwReqs : null;
+    const gwReqs = gwRows !== null ? gwReqsSum : null;
+    const gwSuccessRate = gwReqs !== null && gwReqs > 0 ? gwSucc / gwReqs : null;
 
     const services = (serviceUsage.data ?? []).slice(0, 6);
     const totalServiceReqs = services.reduce((acc, s) => acc + (s.requests ?? 0), 0);
@@ -264,9 +266,10 @@ export function ValuePage() {
     const pricedDevDays7d = summary?.priced_dev_days_7d ?? 0;
     const activeDevDays7d = summary?.active_dev_days_7d ?? 0;
     const partlyPriced = unpricedCostRows7d > 0 || (pricedDevDays7d > 0 && pricedDevDays7d < activeDevDays7d);
+    const activeDevs7d = adoption.data !== null ? (summary?.active_devs_7d ?? 0) : null;
 
     return {
-      activeDevs7d: summary?.active_devs_7d ?? 0,
+      activeDevs7d,
       humanSessions7d,
       costPerActiveDevDay: summary?.cost_per_active_dev_day ?? null,
       partlyPriced,
@@ -278,21 +281,22 @@ export function ValuePage() {
       services,
       totalServiceReqs,
       hasAnyActivity:
-        (summary?.active_devs_7d ?? 0) > 0 ||
+        (activeDevs7d ?? 0) > 0 ||
         (summary?.requests_7d ?? 0) > 0 ||
-        humanSessions7d > 0 ||
+        (humanSessions7d ?? 0) > 0 ||
         services.length > 0 ||
         components.length > 0 ||
         silentHarnesses.length > 0,
     };
   }, [adoption.data, gateway24h.data, serviceUsage.data, sessions7d.data]);
 
-  const changeEffectsLoading = tablePresence.loading || activeChangeEffects.loading;
+  const changeEffectsLoading =
+    tablePresence.loading || activeChangeEffects.loading || (hasSessionReview && sessionOutcomes.loading);
   const panelAError =
     tablePresence.error || activeChangeEffects.error || (hasSessionReview ? sessionOutcomes.error : null);
   const workTypesLoading =
     tablePresence.loading || (hasGateResults && (workTypes.loading || nonValueCountsQuery.loading));
-  const workTypesError = tablePresence.error || (hasGateResults ? workTypes.error : null);
+  const workTypesError = tablePresence.error || (hasGateResults ? workTypes.error || nonValueCountsQuery.error : null);
   const failureClustersLoading = tablePresence.loading || (hasSessionReview && failureClusters.loading);
   const failureClustersEffectiveError = tablePresence.error || (hasSessionReview ? failureClusters.error : null);
   const failureClustersEffectiveData = presenceReady && !hasSessionReview ? [] : failureClusters.data;
@@ -464,6 +468,9 @@ export function ValuePage() {
         hasAnyActivity: adoptionStats.hasAnyActivity,
         activeDevs7d: adoptionStats.activeDevs7d,
         humanSessions7d: adoptionStats.humanSessions7d,
+        sessionsLoading: sessions7d.loading,
+        sessionsError: Boolean(sessions7d.error),
+        sessionsAsOf: sessions7d.asOf,
         costPerActiveDevDay: adoptionStats.costPerActiveDevDay,
       },
     });
@@ -476,14 +483,20 @@ export function ValuePage() {
     hasGateResults,
     nonValueCountsQuery.data,
     presenceReady,
+    sessions7d.asOf,
+    sessions7d.error,
+    sessions7d.loading,
     workTypeChips.data,
     workTypeChips.error,
     workTypes.data,
   ]);
 
-  const adoptionLoading = adoption.loading || serviceUsage.loading || gateway24h.loading;
-  const adoptionError = adoption.error || serviceUsage.error || gateway24h.error;
-  const adoptionIsEmpty = !adoptionLoading && !adoption.warming && !adoptionError && !adoptionStats.hasAnyActivity;
+  const coreAdoptionLoading = adoption.loading || serviceUsage.loading || gateway24h.loading;
+  const coreAdoptionError = adoption.error || serviceUsage.error || gateway24h.error;
+  const adoptionLoading = coreAdoptionLoading || sessions7d.loading;
+  const adoptionError = coreAdoptionError || sessions7d.error;
+  const adoptionWarming = adoption.warming || sessions7d.warming;
+  const adoptionIsEmpty = !adoptionLoading && !adoptionWarming && !adoptionError && !adoptionStats.hasAnyActivity;
   const changeEffectsIsEmpty =
     !changeEffectsLoading && !activeChangeEffects.warming && !panelAError && changeRowsWithOutcomes.length === 0;
   const workTypesIsEmpty = !workTypesLoading && !workTypes.warming && !workTypesError && suiteCards.length === 0;
@@ -659,7 +672,7 @@ export function ValuePage() {
     <div className="space-y-6">
       <div data-tour="value">
         <PageHeader
-          title="Value"
+          title="Home"
           description="Did your coding-agent harness improve real engineering work — and at what cost?"
           actions={
             <>
@@ -700,14 +713,14 @@ export function ValuePage() {
           source="cap_obs.gateway_daily, cap_obs.gateway_cost_daily, cap_obs.gateway_requests, cap_obs.agent_sessions"
           icon={<TrendingUp />}
           iconTone="primary"
-          asOf={adoption.asOf}
-          refreshing={adoption.refreshing}
+          asOf={adoption.asOf ?? sessions7d.asOf}
+          refreshing={adoption.refreshing || sessions7d.refreshing}
         >
           <DataState
             data={adoptionStats.hasAnyActivity ? [adoptionStats] : []}
-            loading={adoptionLoading}
-            warming={adoption.warming}
-            error={adoptionError}
+            loading={coreAdoptionLoading || (!adoptionStats.hasAnyActivity && sessions7d.loading)}
+            warming={adoptionWarming}
+            error={coreAdoptionError || (!adoptionStats.hasAnyActivity ? sessions7d.error : null)}
             empty="No developer activity yet (usage rows arrive ~25–27 min after first request). Share your generated developer guide so your pilot pod can launch with ug claude."
           >
             {() => (
@@ -715,15 +728,33 @@ export function ValuePage() {
                 <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
                   <KpiCard
                     label="Active devs (7d)"
-                    value={count(adoptionStats.activeDevs7d)}
+                    value={adoptionStats.activeDevs7d !== null ? count(adoptionStats.activeDevs7d) : 'unknown'}
                     sub="Human developers (requester_type = USER)"
                     source="cap_obs.gateway_daily"
                   />
                   <KpiCard
                     label="Sessions (7d)"
-                    value={count(adoptionStats.humanSessions7d)}
-                    sub="Completed & in-flight developer sessions"
+                    value={
+                      adoptionStats.humanSessions7d !== null
+                        ? count(adoptionStats.humanSessions7d)
+                        : sessions7d.loading
+                          ? '…'
+                          : 'unknown'
+                    }
+                    sub={
+                      adoptionStats.humanSessions7d !== null
+                        ? sessions7d.error
+                          ? 'Showing cached sessions (refresh failed)'
+                          : 'Completed & in-flight developer sessions'
+                        : sessions7d.loading
+                          ? sessions7d.warming
+                            ? 'Warming the SQL warehouse…'
+                            : 'Loading sessions…'
+                          : 'Sessions query unavailable'
+                    }
                     source="cap_obs.agent_sessions"
+                    asOf={sessions7d.asOf}
+                    refreshing={sessions7d.refreshing}
                   />
                   <KpiCard
                     label="Spend / active dev / day"
@@ -740,7 +771,11 @@ export function ValuePage() {
                   <KpiCard
                     label="24h gateway success"
                     value={adoptionStats.gwSuccessRate !== null ? pct(adoptionStats.gwSuccessRate) : '—'}
-                    sub={`${count(adoptionStats.gwReqs)} requests (24h)`}
+                    sub={
+                      adoptionStats.gwReqs !== null
+                        ? `${count(adoptionStats.gwReqs)} requests (24h)`
+                        : 'Requests unavailable'
+                    }
                     source="cap_obs.gateway_requests"
                   />
                 </div>

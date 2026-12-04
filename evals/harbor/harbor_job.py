@@ -185,18 +185,31 @@ def trial_mcp(host: str, fqns: list[str]) -> list[dict]:
 # Settings of the developer drop-ins that trials can't use. apiKeyHelper runs `ug auth-token`, and trials have no ug (custom images) and
 # no developer sign-in. model is the developers' default, and each run chooses its own (write_trial_settings' 58-trial-model.json). A
 # managed model doesn't outrank ANTHROPIC_MODEL (tested 2026-11-20); the platform's managed env ANTHROPIC_MODEL did (below).
+# otelHeadersHelper and client telemetry/OTEL env vars are stripped so trials export no live traces (#147).
 # Everything else passes through, so a new developer setting reaches trials without a change here.
-DEVELOPER_ONLY = ("apiKeyHelper", "model")
+DEVELOPER_ONLY = ("apiKeyHelper", "model", "otelHeadersHelper")
+TRIAL_STRIPPED_ENV_KEYS = frozenset({
+    "CLAUDE_CODE_ENABLE_TELEMETRY",
+    "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA",
+    "CLAUDE_CODE_OTEL_HEADERS_HELPER_DEBOUNCE_MS",
+    "CLAUDE_CODE_PROPAGATE_TRACEPARENT",
+})
+
+
+def _is_trial_telemetry_env_key(key: str) -> bool:
+    return key in TRIAL_STRIPPED_ENV_KEYS or key.startswith("OTEL_")
 
 
 def trial_settings(developer: dict, token_command: str) -> dict:
     """A developer drop-in as trials get it (Austin, 2026-11-19, "Kit eval drop-in"): the same settings, the model allowlist
-    included, but the key comes from the Sandbox's own token, and Claude Code's nonessential traffic is off even without the
-    policy tier (the no-policy-tier control)."""
+    included, but the key comes from the Sandbox's own token, Claude Code's nonessential traffic is off even without the
+    policy tier (the no-policy-tier control), and #147 strips any client telemetry/OTEL keys so trials export no live traces."""
     settings = {k: v for k, v in developer.items() if k not in DEVELOPER_ONLY}
     if "apiKeyHelper" in developer:
         settings["apiKeyHelper"] = token_command
-    settings["env"] = {**developer.get("env", {}), "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
+    raw_env = developer.get("env") or {}
+    clean_env = {k: v for k, v in raw_env.items() if not _is_trial_telemetry_env_key(k)}
+    settings["env"] = {**clean_env, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
     return settings
 
 
@@ -325,6 +338,60 @@ def codex_trial_requirements(tier_file: Path, mcp_servers: list[dict[str, str]])
     return rendered
 
 
+_CODEX_STRIPPED_OTEL_KEYS = frozenset({"trace_exporter", "exporter", "endpoint"})
+
+
+def _is_codex_stripped_otel_header(header: str) -> bool:
+    for prefix in ("otel.trace_exporter", "otel.exporter", "otel.endpoint"):
+        if header == prefix or header.startswith(f"{prefix}."):
+            return True
+    return False
+
+
+def _is_codex_stripped_otel_key(section: str | None, key: str) -> bool:
+    norm = key.strip()
+    if section == "otel":
+        head = norm.split(".", 1)[0].strip().strip('"').strip("'")
+        return head in _CODEX_STRIPPED_OTEL_KEYS
+    if section is None:
+        parts = [p.strip().strip('"').strip("'") for p in norm.split(".")]
+        return len(parts) >= 2 and parts[0] == "otel" and parts[1] in _CODEX_STRIPPED_OTEL_KEYS
+    return False
+
+
+def sanitize_codex_trial_config(raw: str) -> str:
+    """Strip OTel trace/exporter/endpoint settings from a published Codex config.toml before trials see it (#147),
+    while keeping `metrics_exporter = \"none\"` and all non-telemetry settings intact."""
+    tomllib.loads(raw)
+    kept: list[str] = []
+    section: str | None = None
+    skipping_table = False
+    for line in raw.splitlines():
+        if m := _TOML_HEADER.match(line):
+            header = m.group(1).strip()
+            section = header
+            skipping_table = _is_codex_stripped_otel_header(header)
+            if skipping_table:
+                continue
+        elif skipping_table:
+            continue
+        else:
+            stripped = line.lstrip()
+            if stripped and not stripped.startswith("#") and "=" in stripped:
+                key_part = stripped.split("=", 1)[0]
+                if _is_codex_stripped_otel_key(section, key_part):
+                    continue
+        kept.append(line)
+    rendered = ("\n".join(kept).rstrip() + "\n") if kept else ""
+    parsed = tomllib.loads(rendered)
+    otel = parsed.get("otel")
+    if isinstance(otel, dict):
+        leaked = sorted(k for k in _CODEX_STRIPPED_OTEL_KEYS if k in otel)
+        if leaked:
+            raise ValueError(f"#147: sanitized Codex trial config.toml still contains otel keys: {leaked}")
+    return rendered
+
+
 def write_codex_trial_settings(
     out: Path,
     host: str,
@@ -333,7 +400,7 @@ def write_codex_trial_settings(
     mcp_servers: list[dict[str, str]],
     codex_config: Path | None = None,
 ) -> Path:
-    """Write Codex's trial managed_config.toml, snapshot model-catalog.json, and (when published) snapshot config.toml once for the run."""
+    """Write Codex's trial managed_config.toml, snapshot model-catalog.json, and (when published) snapshot sanitized config.toml once for the run."""
     if not model_catalog.is_file():
         raise ValueError(f"{model_catalog} is missing: has Terraform published policies/codex/<env>/model-catalog.json?")
     catalog_bytes = model_catalog.read_bytes()
@@ -345,8 +412,7 @@ def write_codex_trial_settings(
     (out / "model-catalog.json").write_bytes(catalog_bytes)
     cfg_src = codex_config if codex_config is not None else (model_catalog.parent / "config.toml")
     if cfg_src.is_file():
-        cfg_text = cfg_src.read_text(encoding="utf-8")
-        tomllib.loads(cfg_text)
+        cfg_text = sanitize_codex_trial_config(cfg_src.read_text(encoding="utf-8"))
         (out / "config.toml").write_text(cfg_text, encoding="utf-8")
     return out
 

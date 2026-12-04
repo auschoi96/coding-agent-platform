@@ -531,6 +531,12 @@ describe('PartsPage (/parts) — fresh install, drift badge, zero-token form, Me
     expect(dom.container.textContent).toContain('0.166.0');
     expect(dom.container.textContent).toContain('standard (default)');
     expect(dom.container.textContent).toContain('Disabled (allow_eval_launch=false)');
+    expect(dom.container.textContent).toContain('Tracing: On');
+    expect(dom.container.textContent).toContain('Tracing: Off (not set)');
+    const mlflowStatus = byTestId(dom.container, 'mlflow-plugin-tier-status');
+    expect(mlflowStatus?.textContent).toContain('Off');
+    expect(mlflowStatus?.textContent).toContain('Separate-storage only; off by default.');
+    expect(byTestId(dom.container, 'tracing-double-storage-warning')).toBeNull();
     // N: where it's off, the page says how to turn it on, and the manual way shows even without the assistant.
     const pointer = byTestId(dom.container, 'eval-launch-off-pointer');
     expect(pointer?.textContent).toContain('bundles.admin.allow_eval_launch');
@@ -538,6 +544,64 @@ describe('PartsPage (/parts) — fresh install, drift badge, zero-token form, Me
     expect(byTestId(dom.container, 'eval-launch-off-ask-assistant')).toBeNull();
 
     mounted.unmount();
+  });
+
+  it('TR1: shows double-storage warning when Claude Code Unity Gateway tracing and the MLflow plugin tier are both on, and hides it when only Codex tracing is on', () => {
+    const overview = makeFreshInstallOverview();
+    jsonFixtures.set('/api/cc/parts', {
+      loading: false,
+      error: null,
+      data: {
+        ...overview,
+        harnesses: {
+          ...overview.harnesses,
+          tracing: {
+            ...overview.harnesses.tracing,
+            mlflowPluginTierEnabled: true,
+            traceWritersCount: 1,
+          },
+        },
+      },
+    });
+    const mounted = mountReact(
+      <MemoryRouter initialEntries={['/parts']}>
+        <PartsPage />
+      </MemoryRouter>,
+      dom.container
+    );
+    clickEl(findButton(dom.container, 'Harnesses & policy'));
+    expect(byTestId(dom.container, 'mlflow-plugin-tier-status')?.textContent).toContain('On');
+    const warn = byTestId(dom.container, 'tracing-double-storage-warning');
+    expect(warn?.textContent).toContain('Claude Code sessions are stored twice');
+    expect(warn?.textContent).toContain('separate table');
+    mounted.unmount();
+
+    // Negative case (R1): Codex tracing on + Claude Code tracing unset + MLflow plugin tier on -> no double-storage warning.
+    const codexOnly = makeFreshInstallOverview();
+    codexOnly.harnesses.enabledAgents = codexOnly.harnesses.enabledAgents.map((a) => ({
+      ...a,
+      tracingEnabled: a.agent === 'CODING_AGENT_CODEX' ? true : null,
+    }));
+    codexOnly.harnesses.tracing = {
+      ...codexOnly.harnesses.tracing,
+      mlflowPluginTierEnabled: true,
+      traceWritersCount: 1,
+    };
+    jsonFixtures.set('/api/cc/parts', {
+      loading: false,
+      error: null,
+      data: codexOnly,
+    });
+    const mountedCodexOnly = mountReact(
+      <MemoryRouter initialEntries={['/parts']}>
+        <PartsPage />
+      </MemoryRouter>,
+      dom.container
+    );
+    clickEl(findButton(dom.container, 'Harnesses & policy'));
+    expect(byTestId(dom.container, 'mlflow-plugin-tier-status')?.textContent).toContain('On');
+    expect(byTestId(dom.container, 'tracing-double-storage-warning')).toBeNull();
+    mountedCodexOnly.unmount();
   });
 
   it('shows no turn-it-on pointer on Harnesses & policy when in-app eval launch is on', () => {
@@ -833,14 +897,12 @@ describe('PartsPage (/parts) — fresh install, drift badge, zero-token form, Me
     mounted.unmount();
   });
 
-  it('redirects /models cleanly to /parts?tab=models (pinned against App.tsx) and pre-filters Benchmarks Step 1 sessions on ?part=skill:release-notes', () => {
+  it('redirects /models cleanly to /catalog?tab=models (pinned against navigation.ts + App.tsx) and pre-filters Benchmarks Step 1 sessions on ?part=skill:release-notes', () => {
     const appSrc = fs.readFileSync(path.resolve(__dirname, '../App.tsx'), 'utf8');
-    const navMatch = /\{\s*path:\s*'\/models'\s*,\s*element:\s*<Navigate\s+to="([^"]+)"(\s+replace)?\s*\/>\s*\}/.exec(
-      appSrc
-    );
-    expect(navMatch, 'expected /models Navigate route in App.tsx').not.toBeNull();
-    expect(navMatch![1]).toBe('/parts?tab=models');
-    expect(Boolean(navMatch![2])).toBe(true);
+    const navSrc = fs.readFileSync(path.resolve(__dirname, '../lib/navigation.ts'), 'utf8');
+    expect(appSrc).toContain('OLD_ROUTE_REDIRECTS.map');
+    expect(appSrc).toContain('<Navigate to={target} replace />');
+    expect(navSrc).toContain("{ from: '/models', toPath: '/catalog', defaultParams: { tab: 'models' } }");
 
     jsonFixtures.set('/api/cc/parts', { loading: false, error: null, data: makeFreshInstallOverview() });
     jsonFixtures.set('/api/cc/parts/coverage', { loading: false, error: null, data: EMPTY_COVERAGE });
@@ -876,15 +938,15 @@ describe('PartsPage (/parts) — fresh install, drift badge, zero-token form, Me
       <MemoryRouter initialEntries={['/models']}>
         <LocProbe />
         <Routes>
-          <Route path="/parts" element={<PartsPage />} />
-          <Route path="/models" element={<Navigate to={navMatch![1]} replace={Boolean(navMatch![2])} />} />
+          <Route path="/catalog" element={<PartsPage />} />
+          <Route path="/models" element={<Navigate to="/catalog?tab=models" replace />} />
         </Routes>
       </MemoryRouter>,
       dom.container
     );
     const probeEl = findElements(dom.container, (el) => el.getAttribute?.('data-testid') === 'loc-probe')[0];
-    expect(probeEl?.textContent).toBe('/parts?tab=models');
-    expect(dom.container.textContent).toContain('Parts & access');
+    expect(probeEl?.textContent).toBe('/catalog?tab=models');
+    expect(dom.container.textContent).toContain('Catalog');
     redirectMount.unmount();
 
     const benchMount = mountReact(

@@ -61,6 +61,7 @@ import {
   type ResumePlan,
   type WizardStep,
 } from '@/lib/benchmark-resume';
+import { formatRunEndedMessage, formatRunStatus } from '@/lib/benchmark-run-status';
 import { ago, count, parseClusterFilterParams, type Tone, utc } from '@/lib/format';
 import { useJson, useKit } from '@/lib/kit';
 import type {
@@ -152,13 +153,6 @@ function labelTone(label: string): Tone {
   return 'neutral';
 }
 
-function runTone(state: string, result: string | null): Tone {
-  if (ACTIVE_STATES.includes(state)) return 'warn';
-  if (result === 'SUCCESS') return 'good';
-  if (result) return 'bad';
-  return 'neutral';
-}
-
 function BenchmarkRunWatch({ run, onDone }: { run: number; onDone: (status: BenchmarkRunStatusResponse) => void }) {
   const [seen, setSeen] = useState<BenchmarkRunStatusResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -194,13 +188,13 @@ function BenchmarkRunWatch({ run, onDone }: { run: number; onDone: (status: Benc
 
   if (error) return <Failed error={error} />;
   if (!seen) return <Loading rows={1} />;
+  const runStatus = formatRunStatus(seen.state, seen.result);
   return (
     <div className="space-y-1.5 text-sm">
       <div className="flex flex-wrap items-center gap-2">
-        <StatusBadge tone={runTone(seen.state, seen.result)}>
-          {seen.state}
-          {seen.result ? ` · ${seen.result}` : ''}
-        </StatusBadge>
+        <span title={seen.result ? `${seen.state} · ${seen.result}` : seen.state}>
+          <StatusBadge tone={runStatus.tone}>{runStatus.label}</StatusBadge>
+        </span>
         <span>
           Run <ExternalLink href={seen.url}>{seen.run}</ExternalLink> (
           {seen.job === 'intake' ? 'cap-benchmark-intake' : 'cap-benchmark-generate'})
@@ -618,7 +612,7 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
         setGenSuiteGoal(suiteGoal.trim());
         setStep(3);
       } else {
-        setIntakeError(status.error ?? `cap-benchmark-intake ended ${status.result ?? status.state}`);
+        setIntakeError(status.error ?? formatRunEndedMessage('cap-benchmark-intake', status.state, status.result));
       }
     },
     [exampleId, workType, suiteGoal, reload]
@@ -2101,7 +2095,7 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
                       <TableHead>Target</TableHead>
                       <TableHead>Status</TableHead>
                       <TableHead>Started</TableHead>
-                      <TableHead className="pr-4" />
+                      <TableHead className="pr-4 text-right">Action</TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
@@ -2111,20 +2105,27 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
                           <ExternalLink href={r.url}>{r.run}</ExternalLink>
                         </TableCell>
                         <TableCell className="whitespace-nowrap">
-                          <Badge variant="secondary" className="text-[11px]">
-                            {r.job === 'intake' ? 'cap-benchmark-intake' : 'cap-benchmark-generate'}
+                          <Badge
+                            variant="secondary"
+                            className="text-[11px]"
+                            title={r.job === 'intake' ? 'cap-benchmark-intake' : 'cap-benchmark-generate'}
+                          >
+                            {r.job === 'intake' ? 'Intake' : 'Generate'}
                           </Badge>
                         </TableCell>
-                        <TableCell className="font-mono text-xs whitespace-normal break-words min-w-[200px] max-w-[320px]">
+                        <TableCell className="font-mono text-xs whitespace-normal break-words [overflow-wrap:anywhere] min-w-0 max-w-[220px]">
                           {r.job === 'intake'
                             ? r.params.example_id || '—'
                             : `${r.params.task_slug || '—'} (${r.params.primary_example_id || '—'})`}
                         </TableCell>
-                        <TableCell className="whitespace-nowrap">
-                          <StatusBadge tone={runTone(r.state, r.result)}>
-                            {r.state}
-                            {r.result ? ` · ${r.result}` : ''}
-                          </StatusBadge>
+                        <TableCell
+                          className="whitespace-nowrap"
+                          title={r.result ? `${r.state} · ${r.result}` : r.state}
+                        >
+                          {(() => {
+                            const status = formatRunStatus(r.state, r.result);
+                            return <StatusBadge tone={status.tone}>{status.label}</StatusBadge>;
+                          })()}
                         </TableCell>
                         <TableCell className="text-xs text-muted-foreground whitespace-nowrap">
                           {r.startedAt ? ago(new Date(r.startedAt).toISOString()) : '—'}
