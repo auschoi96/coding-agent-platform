@@ -446,7 +446,7 @@ describe('ValuePage', () => {
     expect(html).toContain('Your metrics');
 
     expect(html).toContain(
-      'Controlled eval verdicts in isolated Sandboxes prove whether a change caused an improvement.'
+      'Sandbox eval verdicts compare a change with the current setup on the same tasks, so they measure its effect on those tasks.'
     );
     expect(html).not.toContain('Explore in Genie');
     expect(html).not.toContain('/genie');

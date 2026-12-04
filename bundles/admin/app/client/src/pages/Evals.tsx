@@ -79,7 +79,7 @@ function JobRuns() {
   return (
     <Panel
       title="Kit Job runs, last 7 days"
-      description="Eval Jobs, the canary (CRON), the online review and the trial recorder. No result yet means still running."
+      description="Evaluation jobs, scheduled nightly canary, session review, and trial recorder runs. No result yet means still running."
       source="system.lakeflow.job_run_timeline and system.lakeflow.jobs (minutes behind the Jobs API)"
       asOf={asOf}
       refreshing={refreshing}
@@ -204,7 +204,7 @@ function Integrity() {
       </Panel>
       <Panel
         title="Change quality, last 7 days"
-        description="From-pr trials only; report only, never gates"
+        description="Tasks built from pull requests: shown for information, never part of the gate verdict."
         source="cap_evals.harbor_quality (latest row per trial)"
         icon={<FileCheck2 />}
         iconTone={q ? ((q.security_new_high ?? 0) > 0 ? 'bad' : (q.secrets_new ?? 0) > 0 ? 'warn' : 'good') : 'neutral'}
@@ -632,7 +632,7 @@ export function EvalsPage() {
                 </>
               ) : (
                 <>
-                  <Stat label="pass@1" value={pct(latest.pass_at_1)} />
+                  <Stat label="Single-attempt pass rate (pass@1)" value={pct(latest.pass_at_1)} />
                   <Stat label="vs baseline" value={signed(latest.delta)} sub={latestMissable ?? undefined} />
                 </>
               )}
@@ -660,7 +660,7 @@ export function EvalsPage() {
       {promoteTarget && (
         <Panel
           title={`Promote ${promoteTarget.runId} to accepted baseline`}
-          description="Drafts an accepted.yaml update via cap-draft-change (zero model tokens, no Sandbox), then opens Change sets to Plan, Approve, and Apply."
+          description="Creates a change set to save this run as the new baseline (zero model tokens, no Sandbox), then opens Change sets to Plan, Approve, and Apply."
           source="cap-draft-change (promote_baseline) → Change sets page"
           icon={<Award />}
           iconTone="primary"
@@ -787,7 +787,7 @@ export function EvalsPage() {
                       <TableHead>Harness · model</TableHead>
                       <TableHead>Suite · variant</TableHead>
                       <TableHead>Trigger</TableHead>
-                      <TableHead className="text-right">pass@1</TableHead>
+                      <TableHead className="text-right">Single-attempt pass rate (pass@1)</TableHead>
                       <TableHead className="text-right">vs baseline</TableHead>
                       <TableHead className="text-right">Valid · excluded</TableHead>
                       <TableHead className="text-right">p50 / p95</TableHead>

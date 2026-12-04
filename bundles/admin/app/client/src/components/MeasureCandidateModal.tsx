@@ -632,8 +632,8 @@ export function MeasureCandidateModal({
                     setConfirmRefused(false);
                   }}
                 >
-                  <option value="cap_harbor_regression">cap_harbor_regression (Claude Code)</option>
-                  <option value="cap_harbor_codex">cap_harbor_codex (Codex)</option>
+                  <option value="cap_harbor_regression">Claude Code (cap_harbor_regression)</option>
+                  <option value="cap_harbor_codex">Codex (cap_harbor_codex)</option>
                 </select>
               </label>
 
@@ -700,9 +700,8 @@ export function MeasureCandidateModal({
                 </AlertTitle>
                 <AlertDescription className="text-[11px] space-y-1">
                   <div>
-                    The following task{selectedSuiteInfo.unprovenTasks.length === 1 ? '' : 's'} currently read{' '}
-                    <strong>not proven</strong> (no recorded <code>oracle</code> PASS + <code>nop</code> FAIL for this
-                    checksum in <code>cap_evals.harbor_trials</code>):{' '}
+                    The following task{selectedSuiteInfo.unprovenTasks.length === 1 ? " hasn't" : "s haven't"} been
+                    verified yet (no recorded reference-pass + empty-fail sanity check for this version):{' '}
                     <span className="font-mono">{selectedSuiteInfo.unprovenTasks.join(', ')}</span>.
                   </div>
                   <div>Advisory only — you can still launch, or run an oracle/nop proof first.</div>
@@ -911,9 +910,8 @@ export function MeasureCandidateModal({
                     )}
                   </div>
                   <p className="text-[11px] text-muted-foreground">
-                    Pick 1–3 suites tagged by their profile role (<code>value</code>, <code>guard</code>,{' '}
-                    <code>diagnostic</code>) to launch them in one same-window group with a fixed pre-registered claim.
-                    Suites whose <code>.profile.yaml</code> disagrees with a role cannot take that tag.
+                    Run 1–3 suites at the same time as one group, under one spend cap and one pre-registered claim. Each
+                    suite must match the role its profile declares.
                   </p>
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                     <label className="space-y-1">

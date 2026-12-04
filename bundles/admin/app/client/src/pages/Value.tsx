@@ -677,9 +677,9 @@ export function ValuePage() {
       <Alert className="border-border/80 bg-muted/40">
         <Info className="size-4 text-muted-foreground" />
         <AlertDescription className="text-xs text-muted-foreground leading-relaxed">
-          Controlled eval verdicts in isolated Sandboxes prove whether a change caused an improvement. Before-and-after
-          numbers on live developer sessions are <strong className="text-foreground font-semibold">observed</strong> and
-          may reflect workload or team mix.
+          Sandbox eval verdicts compare a change with the current setup on the same tasks, so they measure its effect on
+          those tasks. Live before-and-after numbers are{' '}
+          <strong className="text-foreground font-semibold">observed</strong> only and may reflect workload or team mix.
         </AlertDescription>
       </Alert>
 
@@ -696,7 +696,7 @@ export function ValuePage() {
       ) : (
         <Panel
           title="Adoption & spend"
-          description="Active human developers, 7-day sessions, observed gateway list cost per active developer-day, model mix, and 30-day skill & MCP adoption."
+          description="Active human developers, 7-day sessions, observed gateway list cost per active developer-day, model mix, and 30-day skill & MCP use."
           source="cap_obs.gateway_daily, cap_obs.gateway_cost_daily, cap_obs.gateway_requests, cap_obs.agent_sessions"
           icon={<TrendingUp />}
           iconTone="primary"
@@ -835,7 +835,7 @@ export function ValuePage() {
       ) : (
         <Panel
           title="Change, then effect"
-          description="Applied changes beside their strictly linked Sandbox eval verdict (verdict_id) and 7-day before/after live developer sessions."
+          description="Applied changes alongside their linked Sandbox eval verdict and 7-day before/after developer sessions."
           source="cap_obs.ci_runs, cap_obs.change_approvals_v1, cap_evals.harbor_gate_results, cap_obs.agent_sessions, cap_evals.session_review"
           icon={<GitCommitHorizontal />}
           iconTone="primary"
@@ -916,7 +916,7 @@ export function ValuePage() {
       ) : (
         <Panel
           title="By work type"
-          description="Controlled value-suite eval pass rates, trend, sample size (n), cost per pass, and latency — guard and diagnostic suites are excluded."
+          description="Pass rate, cost per solved task, sample size (n), and speed on value-labelled suites of your own work (guard and diagnostic suites are shown in Evals)."
           source="cap_evals.harbor_gate_results, cap_evals.harbor_trials, cap_evals.benchmark_examples"
           icon={<Layers />}
           iconTone="good"
@@ -1138,7 +1138,7 @@ export function ValuePage() {
         ) : (
           <Panel
             title="Your metrics"
-            description="Named benchmark capability metrics from gated value-suite runs (overall gate verdict still uses reward and integrity)."
+            description="Custom capability metrics from gated value-suite runs (the overall gate verdict still uses task scores and integrity checks)."
             source="cap_evals.harbor_trials (metric.*)"
             icon={<Target />}
             iconTone="good"

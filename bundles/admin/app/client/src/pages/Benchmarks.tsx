@@ -1541,7 +1541,7 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
               <div className="lg:col-span-7 space-y-4">
                 <Panel
                   title="3. Configure task generation"
-                  description="Generates a Harbor benchmark task and runs the 3-point proof (oracle=1, weak<1, nop=0) inside fresh cap-trial Sandboxes."
+                  description="Builds a benchmark task and checks in isolated Sandboxes that a reference fix passes, a weak fix scores lower, and an empty attempt fails."
                   source="cap-benchmark-generate (runs under cap-eval; Sandboxes run as cap-trial)"
                   icon={<Sparkles />}
                   iconTone="primary"
@@ -1648,7 +1648,7 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
               <div className="lg:col-span-5 space-y-4">
                 <Panel
                   title="Cost preview & confirmation"
-                  description="Recomputed server-side before launch; if it changes, the server refuses with 409 until you re-confirm."
+                  description="Cost is checked again right before launch; if it changes, you will be asked to confirm again."
                   source={`${kit.catalog}.cap_evals.harbor_trial_usage + installed prices.yaml (read as you)`}
                   icon={<DollarSign />}
                   iconTone={previewState.data?.preview.known ? 'good' : 'warn'}
@@ -1763,7 +1763,7 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
           {step === 4 && (
             <Panel
               title="4. Review generated task & 3-point proof"
-              description="Verify proof_passed=True (oracle=1, weak<1, nop=0, integrity=1) and check advisories before adopting."
+              description="Verify the 3-point proof (reference fix passes, weak fix scores lower, empty attempt fails, and integrity checks pass) and review advisories before adopting."
               source="cap-benchmark-generate run output (no raw session text read through files.files)"
               icon={<ShieldCheck />}
               iconTone={genSummary?.proofPassed ? 'good' : genSummary ? 'bad' : 'neutral'}

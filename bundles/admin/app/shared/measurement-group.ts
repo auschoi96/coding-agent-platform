@@ -138,12 +138,14 @@ export interface MeasurementGroupSummary {
   children: MeasurementChildSummary[];
 }
 
-export const BETTER_INTERVAL_CAVEAT = 'Better = the 95% interval is above 0, not a size.';
+export const BETTER_INTERVAL_CAVEAT =
+  '"Better" means the 95% interval is above 0 — check the range for the size of the gain.';
 export const ON_CHANGE_CROSS_TIME_CAVEAT =
   'Cross-time comparison against stored baseline; unbiased value claims require a same-window Measure it first launch.';
 export const DIAGNOSTIC_ISOLATION_CAVEAT =
   "Diagnostic only — its sign can differ from your workload's; excluded from Value page and never approves.";
-export const HIGH_INVALID_TRIAL_WARNING = 'Above 10% invalid trials — exclusion bias is not modelled';
+export const HIGH_INVALID_TRIAL_WARNING =
+  "Over 10% of trials were invalid and left out; the verdict doesn't correct for what those trials might have shown.";
 export const INCOMPLETE_RERUN_RULE =
   'One full re-run of the identical group is allowed only after an infrastructure Incomplete (report both group IDs). Never re-run Inconclusive.';
 export const MISSING_ROSTER_WAITING_TEXT = "Waiting: the group's full list of suites isn't recorded";
@@ -332,7 +334,7 @@ export function formatGuardClearLine(guardCatch15pt: number | null): string {
     const pctVal = Math.round(guardCatch15pt * 100);
     return `no breakage detected (catches a 15-point easy-task drop about ${pctVal}% of the time)`;
   }
-  return 'no breakage detected (15-point easy-task drop catch rate not recorded)';
+  return "No breakage detected on guard tasks. How likely these tasks are to catch a 15-point drop on easy tasks isn't recorded, so this isn't proof of no breakage.";
 }
 
 /**

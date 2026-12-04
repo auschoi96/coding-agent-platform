@@ -1420,13 +1420,13 @@ describe('E5 end-to-end: MeasureCandidateModal <-> real registerActionRoutes (/a
     expect(dom.container.textContent).toContain('about 0.62 (62%)');
     expect(dom.container.textContent).toContain('abcdef012345');
     expect(dom.container.textContent).toContain(
-      'With 10 attempts, even an unchanged run cannot read Safe (needs ≥ 36).'
+      'Too few attempts (10) to read Safe — even an unchanged run needs at least 36 total attempts.'
     );
     expect(dom.container.textContent).toContain(
-      'Under-powered: a Better here repeats with probability about 0.62 (62%).'
+      'Low power: if the change really helps by the size you registered, a run this size reads Better only about 62% of the time.'
     );
     expect(dom.container.textContent).toContain(
-      'Labelled preview only — missing E7 random sample manifest; value claims require a seeded random sample of your sessions.'
+      "Preview only: this suite has no seeded random sample of your sessions, so it can't support a value claim."
     );
     expect(dom.container.textContent).toContain('Re-draw warning: sampled 2 times; report all draws.');
     expect(dom.container.textContent).toContain('At a fixed budget, more tasks beat more attempts (recommended k=5).');

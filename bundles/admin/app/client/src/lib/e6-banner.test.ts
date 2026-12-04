@@ -72,7 +72,7 @@ describe('E6 power & pre-registration banner helper (20:21Z §2 + 20:28Z)', () =
     expect(below36.totalAttempts).toBe(35);
     expect(below36.warnings.map((w) => w.id)).toContain('attempts_below_n_min');
     expect(below36.warnings.find((w) => w.id === 'attempts_below_n_min')?.message).toBe(
-      'With 35 attempts, even an unchanged run cannot read Safe (needs ≥ 36).'
+      'Too few attempts (35) to read Safe — even an unchanged run needs at least 36 total attempts.'
     );
 
     // At margin = 0.05, N_min = 72: 18 * 4 = 72 must NOT warn; 71 * 1 = 71 MUST warn.
@@ -144,13 +144,13 @@ describe('E6 power & pre-registration banner helper (20:21Z §2 + 20:28Z)', () =
       'attempts_not_5',
     ]);
     expect(multiWarn.warnings[0].message).toBe(
-      'With 18 attempts, even an unchanged run cannot read Safe (needs ≥ 36).'
+      'Too few attempts (18) to read Safe — even an unchanged run needs at least 36 total attempts.'
     );
     expect(multiWarn.warnings[1].message).toBe(
-      'Under-powered: a Better here repeats with probability about 0.62 (62%).'
+      'Low power: if the change really helps by the size you registered, a run this size reads Better only about 62% of the time.'
     );
     expect(multiWarn.warnings[2].message).toBe(
-      'Labelled preview only — missing E7 random sample manifest; value claims require a seeded random sample of your sessions.'
+      "Preview only: this suite has no seeded random sample of your sessions, so it can't support a value claim."
     );
     expect(multiWarn.warnings[3].message).toBe('Re-draw warning: sampled 2 times; report all draws.');
     expect(multiWarn.warnings[4].message).toBe('At a fixed budget, more tasks beat more attempts (recommended k=5).');

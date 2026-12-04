@@ -1195,7 +1195,9 @@ describe('ChangeSetPage full applied inputs digest', () => {
     expect(html).toContain('grp-cs-1');
     expect(html).toContain('1. Decision (value):');
     expect(html).toContain('Value Δ = +14.0 points [+3.2, +24.8]');
-    expect(html).toContain('Better = the 95% interval is above 0, not a size.');
+    expect(html).toContain(
+      '&quot;Better&quot; means the 95% interval is above 0 — check the range for the size of the gain.'
+    );
   });
 
   it('Q4: places Approve and apply directly under The plan, in plain words, keeps red banners first + expandRawByDefault, and collapses secondary panels by default', () => {

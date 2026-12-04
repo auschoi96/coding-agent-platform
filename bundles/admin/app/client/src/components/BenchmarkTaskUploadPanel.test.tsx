@@ -332,7 +332,7 @@ describe('MeasureCandidateModal grouped suite picker & unproven advisory', () =>
       const txt = dom.container.textContent ?? '';
       expect(txt).toContain('Unproven custom task');
       expect(txt).toContain('custom/tool-check');
-      expect(txt).toContain('not proven');
+      expect(txt).toContain("hasn't been verified yet");
     } finally {
       mounted.unmount();
       dom.cleanup();

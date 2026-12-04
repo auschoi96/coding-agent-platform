@@ -115,7 +115,7 @@ describe('MeasurementGroupCard (E8 v2/v3 §3 UI contract + 19:14Z D1–D8)', () 
     expect(html).toContain('Pre-registered claim: Better');
     expect(html).toContain('P(false approve) ≤ 1.8%');
     expect(html).toContain('P(false block) ≈ 4.5%');
-    expect(html).toContain(HIGH_INVALID_TRIAL_WARNING);
+    expect(html).toContain(HIGH_INVALID_TRIAL_WARNING.replace(/'/g, '&#x27;'));
 
     // Line 1 — Decision (points, never %, seeded frame, re-draw warning, Better caveat, low power note, on-change caveat, D8 neutral token note without Costs more badge)
     const decisionSlice = html.slice(html.indexOf('1. Decision (value):'), html.indexOf('2. Guard:'));
@@ -123,7 +123,7 @@ describe('MeasurementGroupCard (E8 v2/v3 §3 UI contract + 19:14Z D1–D8)', () 
     expect(decisionSlice).toContain('proved tasks sampled from your offline-testable sessions');
     expect(decisionSlice).toContain('seed 77; 2 draws');
     expect(decisionSlice).toContain('2 draws recorded for this value suite');
-    expect(decisionSlice).toContain(BETTER_INTERVAL_CAVEAT);
+    expect(decisionSlice).toContain(BETTER_INTERVAL_CAVEAT.replace(/"/g, '&quot;'));
     expect(decisionSlice).toContain('a Better here repeats with probability about 0.65 (65%).');
     expect(decisionSlice).toContain(ON_CHANGE_CROSS_TIME_CAVEAT);
     expect(decisionSlice).toContain(
