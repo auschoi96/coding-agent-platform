@@ -162,14 +162,18 @@ function runTone(state: string, result: string | null): Tone {
 function formatRunStatusLabel(state: string, result: string | null): string {
   if (state === 'TERMINATED') {
     if (result === 'SUCCESS') return 'Succeeded';
-    if (result === 'FAILED') return 'Failed';
-    if (result === 'CANCELED') return 'Canceled';
-    if (result === 'TIMEDOUT') return 'Timed out';
+    if (result === 'SUCCESS_WITH_FAILURES') return 'Succeeded with failures';
+    if (result === 'CANCELED' || result === 'USER_CANCELED') return 'Canceled';
+    if (result === 'SKIPPED') return 'Skipped';
+    return 'Failed';
   }
-  if (state === 'RUNNING') return 'Running';
   if (state === 'QUEUED') return 'Queued';
   if (state === 'PENDING') return 'Pending';
-  return result ? `${state} · ${result}` : state;
+  if (state === 'RUNNING') return 'Running';
+  if (state === 'BLOCKED') return 'Blocked';
+  if (state === 'WAITING') return 'Waiting';
+  if (state === 'TERMINATING') return 'Finishing';
+  return 'Unknown';
 }
 
 function BenchmarkRunWatch({ run, onDone }: { run: number; onDone: (status: BenchmarkRunStatusResponse) => void }) {

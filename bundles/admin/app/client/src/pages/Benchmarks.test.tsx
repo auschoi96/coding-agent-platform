@@ -434,6 +434,33 @@ describe('BenchmarksPage (III-6 cluster deep-link)', () => {
             url: 'https://example.databricks.com/jobs/10/runs/254829128118530',
             params: { example_id: 'orders-pipeline-2' },
           },
+          {
+            run: 254829128118531,
+            job: 'generate',
+            state: 'TERMINATED',
+            result: 'RUN_EXECUTION_ERROR',
+            startedAt: Date.now() - 240_000,
+            url: 'https://example.databricks.com/jobs/20/runs/254829128118531',
+            params: { task_slug: 'bench-err', primary_example_id: 'ex-err' },
+          },
+          {
+            run: 254829128118532,
+            job: 'intake',
+            state: 'TERMINATED',
+            result: 'USER_CANCELED',
+            startedAt: Date.now() - 360_000,
+            url: 'https://example.databricks.com/jobs/10/runs/254829128118532',
+            params: { example_id: 'ex-cancel' },
+          },
+          {
+            run: 254829128118533,
+            job: 'intake',
+            state: 'FUTURE_STATE',
+            result: 'SOME_CODE',
+            startedAt: Date.now() - 480_000,
+            url: 'https://example.databricks.com/jobs/10/runs/254829128118533',
+            params: { example_id: 'ex-unknown' },
+          },
         ],
         installBaseRelease: null,
         installInputsDigest: null,
@@ -455,8 +482,14 @@ describe('BenchmarksPage (III-6 cluster deep-link)', () => {
     expect(html).toContain('Intake');
     expect(html).toContain('Succeeded');
     expect(html).toContain('Running');
-    // Wide raw strings must not bloat table columns and push Started/Review off the right edge.
-    expect(html).not.toContain('TERMINATED · SUCCESS');
+    expect(html).toContain('Failed');
+    expect(html).toContain('Canceled');
+    expect(html).toContain('Unknown');
+    // Raw Jobs 2.2 codes stay in title attributes, never as visible table status text.
+    const runsTableMatch = html.match(/<table[^>]*>[\s\S]*?<\/table>/g)?.pop() ?? '';
+    const visibleTableText = runsTableMatch.replace(/<[^>]+>/g, ' ');
+    expect(visibleTableText).not.toContain('·');
+    expect(visibleTableText).not.toMatch(/\b(?:TERMINATED|RUN_EXECUTION_ERROR|USER_CANCELED|FUTURE_STATE|SOME_CODE)\b/);
     expect(html).not.toContain('min-w-[200px]');
   });
 });
