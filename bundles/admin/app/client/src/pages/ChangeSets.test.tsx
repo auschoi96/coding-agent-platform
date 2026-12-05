@@ -844,6 +844,15 @@ describe('ChangeSetsPage SWR caching', () => {
           detail: 'approved: apply it',
         },
         {
+          id: 'chg-applied-dup-1',
+          base: { release: 'v1.0.0', inputs: '111111111111' },
+          tree: { release: 'v1.0.0', inputs: '444444444444' },
+          note: 'Applied change with boilerplate detail',
+          upgrade: false,
+          status: 'applied',
+          detail: 'applied: the install record names it',
+        },
+        {
           id: 'chg-distinct-1',
           base: { release: 'v1.0.0', inputs: '111111111111' },
           tree: { release: 'v1.0.0', inputs: '333333333333' },
@@ -878,7 +887,10 @@ describe('ChangeSetsPage SWR caching', () => {
     expect(listCard).not.toBeNull();
     expect(listCard!.textContent).toContain('Approved, ready to apply');
     expect(listCard!.textContent).toContain('Ready for approval');
+    expect(listCard!.textContent).toContain('Applied');
     expect(listCard!.textContent).not.toContain('approved: apply it');
+    expect(listCard!.textContent).not.toContain('applied: the install record names it');
+    expect(listCard!.textContent).not.toContain('—');
     expect(listCard!.textContent).toContain('planned by run 42; approve by 2026-12-06T00:00:00Z');
 
     mounted.unmount();

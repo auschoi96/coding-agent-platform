@@ -98,6 +98,7 @@ describe('RunWatch helpers', () => {
     expect(isDuplicateStatusDetail('planned', 'planned: approve it')).toBe(true);
     expect(isDuplicateStatusDetail('stale', 'stale: redraft')).toBe(true);
     expect(isDuplicateStatusDetail('drafted', 'Drafted')).toBe(true);
+    expect(isDuplicateStatusDetail('applied', 'applied: the install record names it')).toBe(true);
     expect(isDuplicateStatusDetail('approved', 'approved by alice@example.com; apply by 2026-12-06T00:00:00Z')).toBe(
       false
     );

@@ -1130,7 +1130,7 @@ export function ChangeSetPage() {
                       data-testid="approve-disabled-reason"
                       className="text-xs text-destructive break-words leading-relaxed"
                     >
-                      Approve disabled until the eval run or plan changes: {activeApproveRefusal.error}
+                      Approve is disabled: see Evaluation.
                     </div>
                   )}
                   <div className="grid grid-cols-2 gap-2">

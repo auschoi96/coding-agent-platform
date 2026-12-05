@@ -320,11 +320,9 @@ export function ChangeSetsPage() {
                         <StatusBadge tone={STATUS[c.status].tone}>{STATUS[c.status].label}</StatusBadge>
                       </TableCell>
                       <TableCell className="py-3 max-w-md whitespace-normal break-words text-xs text-muted-foreground">
-                        {!isDuplicateStatusDetail(c.status, c.detail) ? (
+                        {!isDuplicateStatusDetail(c.status, c.detail) && (
                           <div className="text-foreground">{c.detail}</div>
-                        ) : !c.nextAction ? (
-                          <span className="text-muted-foreground">—</span>
-                        ) : null}
+                        )}
                         {c.nextAction && (
                           <div
                             className={cn(

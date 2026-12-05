@@ -22,6 +22,7 @@ const LEGACY_STATUS_LABELS: Partial<Record<ChangeStatus, readonly string[]>> = {
   planned: ['planned: approve it', 'planned'],
   approved: ['approved: apply it', 'approved'],
   approved_older: ['an older plan approved'],
+  applied: ['applied: the install record names it', 'applied'],
   stale: ['stale: redraft', 'stale'],
   upgrade: ['upgrade: plan in the notebook', 'upgrade'],
 };

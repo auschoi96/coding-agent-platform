@@ -1611,12 +1611,19 @@ describe('ChangeSetPage full applied inputs digest', () => {
           // 3. Keyboard focus moved directly to the refusal alert (never dropped to body/null)
           expect(dom.document.activeElement, block.kind).toBe(refusalAlert);
 
-          // 4. Approve button is disabled, outline (NOT navy), and carries the refusal reason
+          // 4. Approve button is disabled, outline (NOT navy), and points to Evaluation without repeating the refusal text
           const approveAfter = findApproveBtn();
           expect(approveAfter?.getAttribute?.('data-variant'), block.kind).toBe('outline');
           expect(approveAfter?.getAttribute?.('disabled'), block.kind).not.toBeNull();
           expect(approveAfter?.getAttribute?.('title'), block.kind).toBe(block.error);
           expect(approveAfter?.getAttribute?.('aria-describedby'), block.kind).toBe('approve-refusal-alert');
+          const disabledNote = walk(
+            checksRail,
+            (n) => n.getAttribute?.('data-testid') === 'approve-disabled-reason'
+          )[0];
+          expect(disabledNote?.textContent, block.kind).toBe('Approve is disabled: see Evaluation.');
+          // Refusal message appears once inside Checks (not duplicated under the button)
+          expect((checksRail.textContent ?? '').split(block.error).length - 1, block.kind).toBe(1);
           const navyButtons = walk(
             dom.container,
             (n) => n.tagName === 'BUTTON' && n.getAttribute?.('data-variant') === 'default'
