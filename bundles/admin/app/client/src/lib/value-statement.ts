@@ -3,9 +3,10 @@
 // Rules:
 // - Offered ONLY when D6 holds: rows 1-3 of the plan's §1 table have evidence, and row 4 shows "pending" or "confirmed".
 // - Source every field from existing gate rows and labels. No invented claim wording.
-// - Unknown fields explicitly say "not measured yet", never blank or 0.
+// - Unknown fields explicitly say "not measured yet" or "not recorded", never blank or 0.
 
 import { costPerPass, count, escapeInvisibleChars, gateVerdict, n, pct, shortModel, utc } from '@/lib/format';
+import { hasRecordedSampleSeed } from '@/lib/value-headline';
 import {
   formatDeltaInPoints,
   ON_CHANGE_CROSS_TIME_CAVEAT,
@@ -13,6 +14,9 @@ import {
 } from '../../../shared/measurement-group';
 
 export const NOT_MEASURED_YET = 'not measured yet';
+export const NOT_RECORDED = 'not recorded';
+export const PASS_RATE_ONLY_EXCLUSION =
+  'A measure your business defined itself: this uses pass rate on tests generated from your sessions; no measure owner or definition is recorded.';
 
 const STARTER_SUITE_RE = /^(?:smoke|starter|canary|calibrated|core|default)(?:[-_].*)?$/i;
 
@@ -99,12 +103,12 @@ export interface ValueStatementDocument {
     preRegisteredClaim: string;
     deltaAndInterval: string;
     passRateComparison: string;
-    achievedDetectionChance: string;
+    plannedDetectionChance: string;
     costPerSolvedTask: string;
   };
   graderReviewerAgreement: string;
   judge: {
-    used: boolean;
+    used: boolean | null;
     version: string;
     error: string;
     summary: string;
@@ -127,17 +131,13 @@ function cleanText(raw: string | null | undefined): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
   const lower = trimmed.toLowerCase();
-  if (lower === 'none' || lower === 'null' || lower === NOT_MEASURED_YET) return null;
+  if (lower === 'none' || lower === 'null' || lower === NOT_MEASURED_YET || lower === NOT_RECORDED) return null;
   return trimmed;
 }
 
 function parsePositiveInt(raw: string | number | null | undefined): number | null {
   const num = n(raw);
   return num !== null && Number.isInteger(num) && num > 0 ? num : null;
-}
-
-export function hasRecordedSeed(raw: string | null | undefined): boolean {
-  return cleanText(raw) !== null;
 }
 
 function isStarterSuiteRow(row: Pick<ValueStatementGateRow, 'suite' | 'suite_slug'>): boolean {
@@ -167,7 +167,7 @@ export function selectValueStatementSelection(rows: readonly ValueStatementGateR
   }
 
   const latestList = Array.from(latestBySuite.values()).sort((a, b) => b.gated_at.localeCompare(a.gated_at));
-  const seededNonStarters = latestList.filter((r) => !isStarterSuiteRow(r) && hasRecordedSeed(r.sample_seed));
+  const seededNonStarters = latestList.filter((r) => !isStarterSuiteRow(r) && hasRecordedSampleSeed(r.sample_seed));
   if (seededNonStarters.length > 0) {
     return {
       primaryRow: seededNonStarters[0],
@@ -185,9 +185,11 @@ export function selectPrimaryValueStatementRow(rows: readonly ValueStatementGate
   return selectValueStatementSelection(rows).primaryRow;
 }
 
+const ROW1_LABEL = '1. Tasks drawn from your own sessions (recorded sample)';
+
 /**
- * Evaluates plan Decision D6:
- * - Row 1: business defined what good means -> measured non-starter `suite_role: value` suite with a recorded sample seed.
+ * Evaluates plan Decision D6 (Milestone A, option a):
+ * - Row 1: tasks drawn from your own sessions (recorded sample) -> non-starter `suite_role: value` suite with `hasRecordedSampleSeed`.
  * - Row 2: graders measure that definition faithfully -> WP2.1 `card.faithfulness` recorded.
  * - Row 3: change moved the measure beyond chance -> gated verdict satisfies the pre-registered claim
  *   (`Better`, or `Safe`/`Better` when `pre_registered_claim === 'safe'`) with finite `delta`, `ci_low`, `ci_high`.
@@ -202,10 +204,10 @@ export function evaluateValueStatementD6(
       eligible: false,
       disabledReason: 'Value evaluation status is unavailable right now.',
       rows: {
-        row1Defined: { ok: false, label: '1. Business defined what good means', detail: NOT_MEASURED_YET },
+        row1Defined: { ok: false, label: ROW1_LABEL, detail: NOT_MEASURED_YET },
         row2Faithful: { ok: false, label: '2. Graders measure that definition faithfully', detail: NOT_MEASURED_YET },
         row3MeasuredMove: { ok: false, label: '3. Change moved the measure beyond chance', detail: NOT_MEASURED_YET },
-        row4Rollout: { status: 'pending', label: '4. Move shows up in real work', detail: 'Pending' },
+        row4Rollout: { status: 'pending', label: '4. Move shows up in real work', detail: 'Not run yet' },
       },
     };
   }
@@ -215,10 +217,10 @@ export function evaluateValueStatementD6(
       eligible: false,
       disabledReason: 'Checking for measured value suites…',
       rows: {
-        row1Defined: { ok: false, label: '1. Business defined what good means', detail: NOT_MEASURED_YET },
+        row1Defined: { ok: false, label: ROW1_LABEL, detail: NOT_MEASURED_YET },
         row2Faithful: { ok: false, label: '2. Graders measure that definition faithfully', detail: NOT_MEASURED_YET },
         row3MeasuredMove: { ok: false, label: '3. Change moved the measure beyond chance', detail: NOT_MEASURED_YET },
-        row4Rollout: { status: 'pending', label: '4. Move shows up in real work', detail: 'Pending' },
+        row4Rollout: { status: 'pending', label: '4. Move shows up in real work', detail: 'Not run yet' },
       },
     };
   }
@@ -230,18 +232,18 @@ export function evaluateValueStatementD6(
       rows: {
         row1Defined: {
           ok: false,
-          label: '1. Business defined what good means',
+          label: ROW1_LABEL,
           detail: 'No measured value suite with a recorded sample yet.',
         },
         row2Faithful: { ok: false, label: '2. Graders measure that definition faithfully', detail: NOT_MEASURED_YET },
         row3MeasuredMove: { ok: false, label: '3. Change moved the measure beyond chance', detail: NOT_MEASURED_YET },
-        row4Rollout: { status: 'pending', label: '4. Move shows up in real work', detail: 'Pending' },
+        row4Rollout: { status: 'pending', label: '4. Move shows up in real work', detail: 'Not run yet' },
       },
     };
   }
 
-  const seed = cleanText(row.sample_seed);
-  const row1Ok = seed !== null;
+  const row1Ok = hasRecordedSampleSeed(row.sample_seed);
+  const seed = row1Ok ? row.sample_seed!.trim() : null;
   const suiteDisplay = (row.suite ?? row.suite_slug).replace(/^suites\//, '') || row.suite_slug;
   const row1Detail = row1Ok ? `${suiteDisplay} (seed ${seed})` : 'Value suite has no recorded sample seed yet.';
 
@@ -271,14 +273,9 @@ export function evaluateValueStatementD6(
       : `Latest value suite verdict is ${v.label} (does not meet the pre-registered ${claim === 'safe' ? 'Safe or Better' : 'Better'} claim).`;
 
   const rolloutStatus: 'pending' | 'confirmed' = row.rollout_status === 'confirmed' ? 'confirmed' : 'pending';
+  const rawRolloutSummary = cleanText(row.rollout_summary);
   const rolloutDetail =
-    rolloutStatus === 'confirmed'
-      ? cleanText(row.rollout_summary)
-        ? `Confirmed — ${cleanText(row.rollout_summary)}`
-        : 'Confirmed'
-      : cleanText(row.rollout_summary)
-        ? `Pending — ${cleanText(row.rollout_summary)}`
-        : 'Pending';
+    rolloutStatus === 'confirmed' ? (rawRolloutSummary ?? 'Confirmed') : (rawRolloutSummary ?? 'Not run yet');
 
   const eligible = row1Ok && row2Ok && row3Ok;
   let disabledReason: string | null = null;
@@ -294,7 +291,7 @@ export function evaluateValueStatementD6(
     eligible,
     disabledReason,
     rows: {
-      row1Defined: { ok: row1Ok, label: '1. Business defined what good means', detail: row1Detail },
+      row1Defined: { ok: row1Ok, label: ROW1_LABEL, detail: row1Detail },
       row2Faithful: { ok: row2Ok, label: '2. Graders measure that definition faithfully', detail: row2Detail },
       row3MeasuredMove: { ok: row3Ok, label: '3. Change moved the measure beyond chance', detail: row3Detail },
       row4Rollout: { status: rolloutStatus, label: '4. Move shows up in real work', detail: rolloutDetail },
@@ -304,7 +301,7 @@ export function evaluateValueStatementD6(
 
 /**
  * Builds the complete one-page Value Statement strictly from existing gate rows and labels.
- * Every unknown field says "not measured yet", never blank or 0.
+ * Every unknown field explicitly says "not measured yet" or "not recorded", never blank or 0.
  */
 export function buildValueStatement(
   row: ValueStatementGateRow,
@@ -315,17 +312,17 @@ export function buildValueStatement(
   const suiteLabel = (row.suite ?? row.suite_slug).replace(/^suites\//, '') || NOT_MEASURED_YET;
 
   const measureName = cleanText(row.measure_name) ?? 'Pass rate (pass@1)';
-  const measureOwner = cleanText(row.measure_owner) ?? NOT_MEASURED_YET;
+  const measureOwner = cleanText(row.measure_owner) ?? NOT_RECORDED;
   const rawDefSource = cleanText(row.measure_definition_source);
   const digestPart = cleanText(row.suite_digest) ? ` (digest ${cleanText(row.suite_digest)!.slice(0, 12)})` : '';
   const definitionSource =
-    rawDefSource ?? (cleanText(row.suite) ? `${cleanText(row.suite)}${digestPart}` : NOT_MEASURED_YET);
+    rawDefSource ?? (cleanText(row.suite) ? `${cleanText(row.suite)}${digestPart}` : NOT_RECORDED);
 
-  const seed = cleanText(row.sample_seed);
+  const seed = hasRecordedSampleSeed(row.sample_seed) ? row.sample_seed!.trim() : null;
   const draws = parsePositiveInt(row.sample_draws);
-  const seedText = seed ? (draws ? `${seed} (${draws} ${draws === 1 ? 'draw' : 'draws'})` : seed) : NOT_MEASURED_YET;
+  const seedText = seed ? (draws ? `${seed} (${draws} ${draws === 1 ? 'draw' : 'draws'})` : seed) : NOT_RECORDED;
 
-  const frameText = cleanText(row.sample_frame) ?? NOT_MEASURED_YET;
+  const frameText = cleanText(row.sample_frame) ?? NOT_RECORDED;
 
   let shareCovered = NOT_MEASURED_YET;
   if (
@@ -365,7 +362,7 @@ export function buildValueStatement(
         : NOT_MEASURED_YET;
 
   const powerVal = n(row.planned_power);
-  const achievedDetectionChance =
+  const plannedDetectionChance =
     powerVal !== null && powerVal > 0 && powerVal <= 1 ? `${Math.round(powerVal * 100)}%` : NOT_MEASURED_YET;
 
   const costPerSolvedTask =
@@ -377,21 +374,30 @@ export function buildValueStatement(
 
   const graderReviewerAgreement = cleanText(row.card_faithfulness) ?? NOT_MEASURED_YET;
 
+  // H2: Print "not recorded" unless a gate label explicitly records judge_used (true/false) or judge_version.
   const judgeVersion = cleanText(row.judge_version);
-  const judgeUsed = row.judge_used === true || judgeVersion !== null;
   const judgeError = cleanText(row.judge_error);
-  const judgeSummary = judgeUsed
-    ? `Version: ${judgeVersion ?? NOT_MEASURED_YET}; audited error: ${judgeError ?? NOT_MEASURED_YET}`
-    : 'Not used (deterministic verifiers only)';
+  const judgeUsed: boolean | null =
+    row.judge_used === true || judgeVersion !== null ? true : row.judge_used === false ? false : null;
+  const judgeSummary =
+    judgeUsed === true
+      ? `Version: ${judgeVersion ?? NOT_RECORDED}; audited error: ${judgeError ?? NOT_MEASURED_YET}`
+      : judgeUsed === false
+        ? 'Not used (deterministic verifiers only)'
+        : NOT_RECORDED;
 
   const rolloutStatus: 'pending' | 'confirmed' = row.rollout_status === 'confirmed' ? 'confirmed' : 'pending';
   const rolloutStatusLabel: 'Pending' | 'Confirmed' = rolloutStatus === 'confirmed' ? 'Confirmed' : 'Pending';
   const rolloutDetail =
     rolloutStatus === 'confirmed'
       ? (cleanText(row.rollout_summary) ?? 'Confirmed in live rollout split.')
-      : (cleanText(row.rollout_summary) ?? 'Pending — live rollout split not yet confirmed.');
+      : (cleanText(row.rollout_summary) ?? 'Not run yet');
 
-  const notCovered: string[] = ['Work types, repositories, or requests outside the sampled suite frame.'];
+  // H3 (owner option a): always include the business-measure exclusion verbatim.
+  const notCovered: string[] = [
+    PASS_RATE_ONLY_EXCLUSION,
+    'Work types, repositories, or requests outside the sampled suite frame.',
+  ];
   if (rowHasCrossTimeCaveat({ card_cross_time_caveat: row.card_cross_time_caveat, launch_mode: row.launch_mode })) {
     notCovered.push(ON_CHANGE_CROSS_TIME_CAVEAT);
   }
@@ -422,7 +428,7 @@ export function buildValueStatement(
     cleanText(row.model) ? shortModel(row.model) : null,
     cleanText(row.variant),
   ].filter((x): x is string => x !== null);
-  const targetSummary = targetParts.length > 0 ? targetParts.join(', ') : NOT_MEASURED_YET;
+  const targetSummary = targetParts.length > 0 ? targetParts.join(', ') : NOT_RECORDED;
 
   const preRegisteredClaim =
     (row.pre_registered_claim ?? '').trim().toLowerCase() === 'safe' ? 'Safe or Better' : 'Better';
@@ -436,7 +442,7 @@ export function buildValueStatement(
     extraCount > 0 ? `${count(extraCount)} other value ${extraCount === 1 ? 'suite' : 'suites'} not shown` : null;
 
   return {
-    title: 'Value Statement',
+    title: 'Value statement',
     generatedForRunId: row.run_id,
     gatedAtUtc: utc(row.gated_at),
     targetSummary,
@@ -460,14 +466,14 @@ export function buildValueStatement(
       preRegisteredClaim,
       deltaAndInterval,
       passRateComparison,
-      achievedDetectionChance,
+      plannedDetectionChance,
       costPerSolvedTask,
     },
     graderReviewerAgreement,
     judge: {
       used: judgeUsed,
-      version: judgeUsed ? (judgeVersion ?? NOT_MEASURED_YET) : 'Not used',
-      error: judgeUsed ? (judgeError ?? NOT_MEASURED_YET) : 'Not used',
+      version: judgeUsed === true ? (judgeVersion ?? NOT_RECORDED) : judgeUsed === false ? 'Not used' : NOT_RECORDED,
+      error: judgeUsed === true ? (judgeError ?? NOT_MEASURED_YET) : judgeUsed === false ? 'Not used' : NOT_RECORDED,
       summary: judgeSummary,
     },
     rollout: {
@@ -477,7 +483,7 @@ export function buildValueStatement(
     },
     notCovered,
     signOff: {
-      ownerLine: `Owner of the measure: ${measureOwner}`,
+      ownerLine: `Owner: ${measureOwner}`,
       reviewerLine: 'Reviewed by: ____________________________   Date (UTC): ______________',
       signatureLine: 'Signed: _________________________________',
     },
@@ -485,7 +491,8 @@ export function buildValueStatement(
 }
 
 /**
- * Renders the one-page Value Statement as self-contained plain Markdown for download or copy.
+ * Renders the one-page Value Statement as self-contained plain Markdown for download or copy,
+ * matching the exact 8 numbered sections displayed on screen.
  */
 export function formatValueStatementMarkdown(doc: ValueStatementDocument): string {
   const esc = (s: string) => escapeInvisibleChars(s);
@@ -511,7 +518,7 @@ export function formatValueStatementMarkdown(doc: ValueStatementDocument): strin
     `- **Verdict:** ${esc(doc.verdict.label)} (pre-registered claim: ${esc(doc.verdict.preRegisteredClaim)})`,
     `- **Change and 95% interval:** ${esc(doc.verdict.deltaAndInterval)}`,
     `- **Pass rate:** ${esc(doc.verdict.passRateComparison)}`,
-    `- **Achieved detection chance:** ${esc(doc.verdict.achievedDetectionChance)}`,
+    `- **Planned detection chance:** ${esc(doc.verdict.plannedDetectionChance)}`,
     `- **Cost per solved task:** ${esc(doc.verdict.costPerSolvedTask)}`,
     '',
     '## 4. Grader-reviewer agreement',
@@ -529,8 +536,8 @@ export function formatValueStatementMarkdown(doc: ValueStatementDocument): strin
     '',
     '## 8. Sign-off',
     `- ${esc(doc.signOff.ownerLine)}`,
-    `- ${doc.signOff.reviewerLine}`,
-    `- ${doc.signOff.signatureLine}`,
+    `- ${esc(doc.signOff.reviewerLine)}`,
+    `- ${esc(doc.signOff.signatureLine)}`,
     '',
   ];
   return lines.join('\n');

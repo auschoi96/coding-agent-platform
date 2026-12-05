@@ -1,6 +1,14 @@
 import { useState } from 'react';
-import { Badge, Button } from '@databricks/appkit-ui/react';
-import { Check, Copy, Download, FileText, Printer, X } from 'lucide-react';
+import {
+  Badge,
+  Button,
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from '@databricks/appkit-ui/react';
+import { Check, Copy, Download, FileText, Printer } from 'lucide-react';
 import { StatusBadge } from '@/components/ui';
 import { escapeInvisibleChars } from '@/lib/format';
 import {
@@ -11,7 +19,7 @@ import {
 
 /**
  * One-page printable / exportable Value Statement document (WP5.2).
- * Renders every required section strictly from existing gate rows and labels.
+ * Renders the exact same 8 sentence-case numbered sections as the downloaded Markdown export.
  */
 export function ValueStatementSheet({ statement }: { statement: ValueStatementDocument }) {
   const verdictTone =
@@ -58,7 +66,7 @@ export function ValueStatementSheet({ statement }: { statement: ValueStatementDo
           data-testid="value-statement-measure"
           className="rounded-lg border border-rule bg-background/70 p-3.5 space-y-1.5"
         >
-          <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">1. Measure</h3>
+          <h3 className="text-xs font-semibold text-foreground">1. Measure</h3>
           <dl className="space-y-1">
             <div className="flex justify-between gap-2">
               <dt className="text-muted-foreground">Measure</dt>
@@ -81,7 +89,7 @@ export function ValueStatementSheet({ statement }: { statement: ValueStatementDo
           data-testid="value-statement-sample"
           className="rounded-lg border border-rule bg-background/70 p-3.5 space-y-1.5"
         >
-          <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">2. Sample</h3>
+          <h3 className="text-xs font-semibold text-foreground">2. Sample</h3>
           <dl className="space-y-1">
             <div className="flex justify-between gap-2">
               <dt className="text-muted-foreground">Frame</dt>
@@ -106,7 +114,7 @@ export function ValueStatementSheet({ statement }: { statement: ValueStatementDo
           data-testid="value-statement-verdict"
           className="rounded-lg border border-rule bg-background/70 p-3.5 space-y-1.5"
         >
-          <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">3. Verdict</h3>
+          <h3 className="text-xs font-semibold text-foreground">3. Verdict</h3>
           <dl className="space-y-1">
             <div className="flex justify-between gap-2">
               <dt className="text-muted-foreground">Verdict</dt>
@@ -125,9 +133,9 @@ export function ValueStatementSheet({ statement }: { statement: ValueStatementDo
               <dd className="font-medium text-right">{escapeInvisibleChars(statement.verdict.passRateComparison)}</dd>
             </div>
             <div className="flex justify-between gap-2">
-              <dt className="text-muted-foreground">Achieved detection chance</dt>
+              <dt className="text-muted-foreground">Planned detection chance</dt>
               <dd className="font-medium text-right">
-                {escapeInvisibleChars(statement.verdict.achievedDetectionChance)}
+                {escapeInvisibleChars(statement.verdict.plannedDetectionChance)}
               </dd>
             </div>
             <div className="flex justify-between gap-2">
@@ -138,29 +146,49 @@ export function ValueStatementSheet({ statement }: { statement: ValueStatementDo
         </section>
 
         <section
-          data-testid="value-statement-evidence-checks"
+          data-testid="value-statement-agreement"
           className="rounded-lg border border-rule bg-background/70 p-3.5 space-y-1.5"
         >
-          <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-            4. Agreement, judge &amp; rollout
-          </h3>
+          <h3 className="text-xs font-semibold text-foreground">4. Grader-reviewer agreement</h3>
           <dl className="space-y-1">
             <div className="flex justify-between gap-2">
-              <dt className="text-muted-foreground">Grader-reviewer agreement</dt>
+              <dt className="text-muted-foreground">Agreement</dt>
               <dd data-testid="value-statement-faithfulness" className="font-medium text-right">
                 {escapeInvisibleChars(statement.graderReviewerAgreement)}
               </dd>
             </div>
+          </dl>
+        </section>
+
+        <section
+          data-testid="value-statement-judge-section"
+          className="rounded-lg border border-rule bg-background/70 p-3.5 space-y-1.5"
+        >
+          <h3 className="text-xs font-semibold text-foreground">5. Judge</h3>
+          <dl className="space-y-1">
             <div className="flex justify-between gap-2">
-              <dt className="text-muted-foreground">Judge version &amp; error</dt>
+              <dt className="text-muted-foreground">Version &amp; error</dt>
               <dd data-testid="value-statement-judge" className="font-medium text-right">
                 {escapeInvisibleChars(statement.judge.summary)}
               </dd>
             </div>
+          </dl>
+        </section>
+
+        <section
+          data-testid="value-statement-rollout-section"
+          className="rounded-lg border border-rule bg-background/70 p-3.5 space-y-1.5"
+        >
+          <h3 className="text-xs font-semibold text-foreground">6. Rollout result</h3>
+          <dl className="space-y-1">
             <div className="flex justify-between gap-2">
-              <dt className="text-muted-foreground">Rollout result</dt>
+              <dt className="text-muted-foreground">Status</dt>
+              <dd className="font-medium text-right">{statement.rollout.statusLabel}</dd>
+            </div>
+            <div className="flex justify-between gap-2">
+              <dt className="text-muted-foreground">Detail</dt>
               <dd data-testid="value-statement-rollout" className="font-medium text-right">
-                {statement.rollout.statusLabel} — {escapeInvisibleChars(statement.rollout.detail)}
+                {escapeInvisibleChars(statement.rollout.detail)}
               </dd>
             </div>
           </dl>
@@ -171,7 +199,7 @@ export function ValueStatementSheet({ statement }: { statement: ValueStatementDo
         data-testid="value-statement-not-covered"
         className="rounded-lg border border-warning-line bg-warning-subtle/50 p-3.5 space-y-1.5"
       >
-        <h3 className="text-xs font-semibold text-foreground">What this claim does not cover</h3>
+        <h3 className="text-xs font-semibold text-foreground">7. What this claim does not cover</h3>
         <ul className="list-disc pl-5 space-y-1 text-xs text-foreground">
           {statement.notCovered.map((item) => (
             <li key={item}>{escapeInvisibleChars(item)}</li>
@@ -183,7 +211,7 @@ export function ValueStatementSheet({ statement }: { statement: ValueStatementDo
         data-testid="value-statement-signoff"
         className="rounded-lg border border-rule bg-muted/25 p-3.5 space-y-2 text-xs text-foreground"
       >
-        <div className="font-semibold">Sign-off</div>
+        <h3 className="text-xs font-semibold text-foreground">8. Sign-off</h3>
         <div>{escapeInvisibleChars(statement.signOff.ownerLine)}</div>
         <div className="font-mono">{statement.signOff.reviewerLine}</div>
         <div className="font-mono">{statement.signOff.signatureLine}</div>
@@ -196,7 +224,7 @@ export function ValueStatementSheet({ statement }: { statement: ValueStatementDo
  * Home control for WP5.2 Value Statement export:
  * - Always uses `variant="outline"` so Home never exceeds 1 navy button.
  * - Disabled with the explicit D6 reason whenever rows 1-3 do not all have evidence.
- * - When enabled, opens a modal preview of the one-page statement with Print, Download Markdown, and Copy.
+ * - Uses AppKit's Dialog for accessible focus management, Esc close, focus trapping, and return focus.
  */
 export function ValueStatementExportControl({
   d6,
@@ -267,65 +295,56 @@ export function ValueStatementExportControl({
         </span>
       )}
 
-      {open && statement && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Value statement export"
-          data-testid="value-statement-dialog"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-background/80 p-4 backdrop-blur-xs"
-        >
-          <div className="w-full max-w-3xl max-h-[90vh] overflow-y-auto rounded-xl border border-border bg-card shadow-lg">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-rule px-5 py-3">
-              <div className="text-sm font-semibold text-foreground">One-page value statement</div>
-              <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  data-testid="value-statement-copy-button"
-                  onClick={handleCopy}
-                >
-                  {copied ? <Check className="size-3.5 mr-1" /> : <Copy className="size-3.5 mr-1" />}
-                  {copied ? 'Copied' : 'Copy Markdown'}
-                </Button>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  data-testid="value-statement-download-button"
-                  onClick={handleDownload}
-                >
-                  <Download className="size-3.5 mr-1" aria-hidden="true" />
-                  Download .md
-                </Button>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  data-testid="value-statement-print-button"
-                  onClick={handlePrint}
-                >
-                  <Printer className="size-3.5 mr-1" aria-hidden="true" />
-                  Print
-                </Button>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  aria-label="Close value statement"
-                  data-testid="value-statement-close-button"
-                  onClick={() => setOpen(false)}
-                >
-                  <X className="size-4" aria-hidden="true" />
-                </Button>
+      {statement && (
+        <Dialog open={open} onOpenChange={setOpen}>
+          <DialogContent
+            data-testid="value-statement-dialog"
+            className="sm:max-w-3xl max-h-[90vh] overflow-y-auto space-y-4"
+          >
+            <DialogHeader className="space-y-1">
+              <div className="flex flex-wrap items-center justify-between gap-2 pr-6">
+                <DialogTitle className="text-sm font-semibold text-foreground">One-page value statement</DialogTitle>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    data-testid="value-statement-copy-button"
+                    onClick={handleCopy}
+                  >
+                    {copied ? <Check className="size-3.5 mr-1" /> : <Copy className="size-3.5 mr-1" />}
+                    {copied ? 'Copied' : 'Copy Markdown'}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    data-testid="value-statement-download-button"
+                    onClick={handleDownload}
+                  >
+                    <Download className="size-3.5 mr-1" aria-hidden="true" />
+                    Download .md
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    data-testid="value-statement-print-button"
+                    onClick={handlePrint}
+                  >
+                    <Printer className="size-3.5 mr-1" aria-hidden="true" />
+                    Print
+                  </Button>
+                </div>
               </div>
-            </div>
-            <div className="p-5">
-              <ValueStatementSheet statement={statement} />
-            </div>
-          </div>
-        </div>
+              <DialogDescription className="text-xs text-muted-foreground">
+                Sourced from recorded gate runs and labels. Unknown fields stay marked as not recorded or not measured
+                yet.
+              </DialogDescription>
+            </DialogHeader>
+            <ValueStatementSheet statement={statement} />
+          </DialogContent>
+        </Dialog>
       )}
     </div>
   );

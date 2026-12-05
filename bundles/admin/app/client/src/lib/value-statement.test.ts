@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   NOT_MEASURED_YET,
+  NOT_RECORDED,
+  PASS_RATE_ONLY_EXCLUSION,
   buildValueStatement,
   evaluateValueStatementD6,
   formatValueStatementMarkdown,
@@ -46,14 +48,16 @@ function makeRow(overrides: Partial<ValueStatementGateRow> = {}): ValueStatement
 }
 
 describe('value-statement (WP5.2 & D6)', () => {
-  it('D6 disables export when no measured value suite exists (today prod) or when sample seed is missing', () => {
+  it('D6 disables export when no measured value suite exists (today prod) or when sample seed is missing, with Milestone A row-1 label', () => {
     const empty = evaluateValueStatementD6(null);
     expect(empty.eligible).toBe(false);
     expect(empty.disabledReason).toBe('No measured value suite with a recorded sample yet.');
+    expect(empty.rows.row1Defined.label).toBe('1. Tasks drawn from your own sessions (recorded sample)');
     expect(empty.rows.row1Defined.ok).toBe(false);
     expect(empty.rows.row2Faithful.ok).toBe(false);
     expect(empty.rows.row3MeasuredMove.ok).toBe(false);
     expect(empty.rows.row4Rollout.status).toBe('pending');
+    expect(empty.rows.row4Rollout.detail).toBe('Not run yet');
 
     const starter = evaluateValueStatementD6(makeRow({ suite: 'suites/starter.yaml', suite_slug: 'starter' }));
     expect(starter.eligible).toBe(false);
@@ -103,21 +107,22 @@ describe('value-statement (WP5.2 & D6)', () => {
     expect(safeOnSafeClaim.disabledReason).toBeNull();
   });
 
-  it('D6 enables export when rows 1-3 all have evidence, with row 4 either pending or confirmed', () => {
+  it('D6 enables export when rows 1-3 all have evidence, with row 4 either pending ("Not run yet") or confirmed', () => {
     const pending = evaluateValueStatementD6(makeRow());
     expect(pending.eligible).toBe(true);
     expect(pending.disabledReason).toBeNull();
     expect(pending.rows.row4Rollout.status).toBe('pending');
+    expect(pending.rows.row4Rollout.detail).toBe('Not run yet');
 
     const confirmed = evaluateValueStatementD6(
       makeRow({ rollout_status: 'confirmed', rollout_summary: '2-week split: +4.8 pts on done rate' })
     );
     expect(confirmed.eligible).toBe(true);
     expect(confirmed.rows.row4Rollout.status).toBe('confirmed');
-    expect(confirmed.rows.row4Rollout.detail).toContain('Confirmed');
+    expect(confirmed.rows.row4Rollout.detail).toBe('2-week split: +4.8 pts on done rate');
   });
 
-  it('builds a complete one-page statement where every unknown field says "not measured yet", never blank or 0', () => {
+  it('H1/H2/H3: prints "not recorded" for unrecorded judge & owner, "Not run yet" for rollout, "Planned detection chance", and always includes pass-rate exclusion', () => {
     const minimal = buildValueStatement(
       makeRow({
         card_faithfulness: null,
@@ -127,7 +132,7 @@ describe('value-statement (WP5.2 & D6)', () => {
         sample_frame: null,
         sampled_sessions: null,
         eligible_sessions: null,
-        judge_used: false,
+        judge_used: null,
         judge_version: null,
         judge_error: null,
         rollout_status: null,
@@ -139,24 +144,32 @@ describe('value-statement (WP5.2 & D6)', () => {
     );
 
     expect(minimal.measure.name).toBe('Pass rate (pass@1)');
-    expect(minimal.measure.owner).toBe(NOT_MEASURED_YET);
+    expect(minimal.measure.owner).toBe(NOT_RECORDED);
     expect(minimal.measure.definitionSource).toContain('suites/customer-record-pii.yaml');
-    expect(minimal.sample.frame).toBe(NOT_MEASURED_YET);
+    expect(minimal.sample.frame).toBe(NOT_RECORDED);
     expect(minimal.sample.seed).toBe('seed-42 (2 draws)');
     expect(minimal.sample.shareCovered).toBe(NOT_MEASURED_YET);
-    expect(minimal.verdict.achievedDetectionChance).toBe(NOT_MEASURED_YET);
+    expect(minimal.verdict.plannedDetectionChance).toBe(NOT_MEASURED_YET);
     expect(minimal.verdict.costPerSolvedTask).toBe(NOT_MEASURED_YET);
     expect(minimal.graderReviewerAgreement).toBe(NOT_MEASURED_YET);
-    expect(minimal.judge.summary).toBe('Not used (deterministic verifiers only)');
+    // H2: absent judge fields print "not recorded" (never "Not used" unless judge_used === false).
+    expect(minimal.judge.summary).toBe(NOT_RECORDED);
     expect(minimal.rollout.statusLabel).toBe('Pending');
+    expect(minimal.rollout.detail).toBe('Not run yet');
+    // H3: pass-rate exclusion always present.
+    expect(minimal.notCovered).toContain(PASS_RATE_ONLY_EXCLUSION);
     expect(minimal.notCovered.some((x) => x.includes('Cross-time comparison against stored baseline'))).toBe(true);
     expect(minimal.notCovered.some((x) => x.includes('2 sample draws recorded'))).toBe(true);
     expect(minimal.notCovered.some((x) => x.includes('unknown, not $0'))).toBe(true);
     expect(minimal.notCovered.some((x) => x.includes('+18% input tokens per trial'))).toBe(true);
-    expect(minimal.signOff.ownerLine).toBe('Owner of the measure: not measured yet');
+    expect(minimal.signOff.ownerLine).toBe('Owner: not recorded');
+
+    // Explicit judge_used === false prints "Not used (deterministic verifiers only)".
+    const explicitNoJudge = buildValueStatement(makeRow({ judge_used: false }));
+    expect(explicitNoJudge.judge.summary).toBe('Not used (deterministic verifiers only)');
   });
 
-  it('builds a full fixture statement with judge version/error, share covered, faithfulness, confirmed rollout, and clean Markdown export', () => {
+  it('builds a full fixture statement with judge version/error, share covered, faithfulness, confirmed rollout, and clean 8-section Markdown export', () => {
     const doc = buildValueStatement(
       makeRow({
         measure_name: 'PII standard compliance',
@@ -181,7 +194,7 @@ describe('value-statement (WP5.2 & D6)', () => {
     });
     expect(doc.sample.shareCovered).toBe('40 of 200 eligible sessions (20.0%)');
     expect(doc.verdict.deltaAndInterval).toBe('+5.7 points [+1.2, +10.1]');
-    expect(doc.verdict.achievedDetectionChance).toBe('84%');
+    expect(doc.verdict.plannedDetectionChance).toBe('84%');
     expect(doc.graderReviewerAgreement).toBe('37/40 agreed (92.5%; 35 human, 5 rule)');
     expect(doc.judge.summary).toBe(
       'Version: judge-v1@sha256:99887766; audited error: false pass 2.5%, false fail 5.0% (n=120 audit)'
@@ -189,15 +202,17 @@ describe('value-statement (WP5.2 & D6)', () => {
     expect(doc.rollout.statusLabel).toBe('Confirmed');
 
     const md = formatValueStatementMarkdown(doc);
-    expect(md).toContain('# Value Statement');
+    expect(md).toContain('# Value statement');
     expect(md).toContain('PII standard compliance');
     expect(md).toContain('Data Protection');
     expect(md).toContain('40 of 200 eligible sessions (20.0%)');
     expect(md).toContain('+5.7 points [+1.2, +10.1]');
-    expect(md).toContain('84%');
+    expect(md).toContain('Planned detection chance:** 84%');
+    expect(md).not.toContain('Achieved detection chance');
     expect(md).toContain('37/40 agreed (92.5%; 35 human, 5 rule)');
     expect(md).toContain('judge-v1@sha256:99887766');
     expect(md).toContain('## 7. What this claim does not cover');
+    expect(md).toContain(PASS_RATE_ONLY_EXCLUSION);
     expect(md).toContain('## 8. Sign-off');
   });
 

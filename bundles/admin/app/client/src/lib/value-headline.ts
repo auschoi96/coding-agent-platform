@@ -87,6 +87,10 @@ export function isValueSuiteRole(
   return (suiteRole ?? '').trim().toLowerCase() === 'value';
 }
 
+export function hasRecordedSampleSeed(sampleSeed: string | null | undefined): boolean {
+  return typeof sampleSeed === 'string' && sampleSeed.trim().length > 0;
+}
+
 export function formatSampleSizeLabel(tasks: number | null | undefined, trials: number | null | undefined): string {
   const hasTasks = tasks !== null && tasks !== undefined && Number.isFinite(tasks) && tasks > 0;
   const hasTrials = trials !== null && trials !== undefined && Number.isFinite(trials);

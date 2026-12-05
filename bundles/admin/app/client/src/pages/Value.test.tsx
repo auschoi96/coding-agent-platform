@@ -56,6 +56,12 @@ vi.mock('@databricks/appkit-ui/react', () => {
     CardFooter: passthrough('div'),
     CardHeader: passthrough('div'),
     CardTitle: passthrough('div'),
+    Dialog: ({ open, children }: { open?: boolean; children?: ReactNode }) =>
+      open ? <div role="dialog">{children}</div> : null,
+    DialogContent: passthrough('div'),
+    DialogDescription: passthrough('div'),
+    DialogHeader: passthrough('div'),
+    DialogTitle: passthrough('div'),
     Empty: passthrough('div'),
     EmptyDescription: passthrough('div'),
     EmptyHeader: passthrough('div'),

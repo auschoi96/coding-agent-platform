@@ -18,9 +18,37 @@ vi.mock('@databricks/appkit-ui/react', () => ({
       {children}
     </button>
   ),
+  Dialog: ({
+    open,
+    onOpenChange,
+    children,
+  }: {
+    open?: boolean;
+    onOpenChange?: (next: boolean) => void;
+    children?: ReactNode;
+  }) =>
+    open ? (
+      <div role="dialog" data-testid="appkit-dialog-root">
+        <button type="button" data-testid="appkit-dialog-esc-close" onClick={() => onOpenChange?.(false)}>
+          Close
+        </button>
+        {children}
+      </div>
+    ) : null,
+  DialogContent: ({ children, ...rest }: { children?: ReactNode; [k: string]: unknown }) => (
+    <div data-testid={typeof rest['data-testid'] === 'string' ? rest['data-testid'] : undefined}>{children}</div>
+  ),
+  DialogDescription: ({ children }: { children?: ReactNode }) => <p>{children}</p>,
+  DialogHeader: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  DialogTitle: ({ children }: { children?: ReactNode }) => <h2>{children}</h2>,
 }));
 
-import { buildValueStatement, evaluateValueStatementD6, type ValueStatementGateRow } from '@/lib/value-statement';
+import {
+  PASS_RATE_ONLY_EXCLUSION,
+  buildValueStatement,
+  evaluateValueStatementD6,
+  type ValueStatementGateRow,
+} from '@/lib/value-statement';
 import { ValueStatementExportControl, ValueStatementSheet } from './ValueStatementExport';
 import { installTestDom, mountReact } from '@/lib/test-dom';
 
@@ -63,7 +91,7 @@ function makeD6Row(overrides: Partial<ValueStatementGateRow> = {}): ValueStateme
   };
 }
 
-describe('ValueStatementExport (WP5.2 UI & D6 gating)', () => {
+describe('ValueStatementExport (WP5.2 UI, D6 gating, 4c H1/H2/H3/A1/K1)', () => {
   it('renders disabled outline button with explicit reason when today prod has no measured value suite', () => {
     const d6 = evaluateValueStatementD6(null);
     const html = renderToStaticMarkup(<ValueStatementExportControl d6={d6} statement={null} />);
@@ -75,7 +103,7 @@ describe('ValueStatementExport (WP5.2 UI & D6 gating)', () => {
     expect(html).not.toContain('data-testid="value-statement-dialog"');
   });
 
-  it('renders complete one-page ValueStatementSheet from fixture rows including "not measured yet" for unknown fields', () => {
+  it('renders all 8 sentence-case numbered sections matching .md export, with H1/H2/H3 honest labels and zero uppercase headings or doubled Pending', () => {
     const doc = buildValueStatement(
       makeD6Row({
         card_faithfulness: null,
@@ -83,27 +111,38 @@ describe('ValueStatementExport (WP5.2 UI & D6 gating)', () => {
         sample_frame: null,
         sampled_sessions: null,
         eligible_sessions: null,
+        judge_used: null,
+        judge_version: null,
       }),
       { otherSeededSuitesCount: 2 }
     );
     const html = renderToStaticMarkup(<ValueStatementSheet statement={doc} />);
-    expect(html).toContain('Value Statement');
+    expect(html).toContain('Value statement');
     expect(html).toContain('2 other value suites not shown');
     expect(html).toContain('1. Measure');
     expect(html).toContain('2. Sample');
     expect(html).toContain('3. Verdict');
-    expect(html).toContain('4. Agreement, judge &amp; rollout');
-    expect(html).toContain('What this claim does not cover');
-    expect(html).toContain('Sign-off');
+    expect(html).toContain('4. Grader-reviewer agreement');
+    expect(html).toContain('5. Judge');
+    expect(html).toContain('6. Rollout result');
+    expect(html).toContain('7. What this claim does not cover');
+    expect(html).toContain('8. Sign-off');
+    expect(html).not.toContain('uppercase');
+    expect(html).toContain('Planned detection chance');
+    expect(html).not.toContain('Achieved detection chance');
     expect(html).toContain('seed-99 (1 draw)');
     expect(html).toContain('+5.0 points [+1.2, +8.8]');
     expect(html).toContain('82%');
     expect(html).toContain('not measured yet');
-    expect(html).toContain('Not used (deterministic verifiers only)');
-    expect(html).toContain('Pending');
+    expect(html).toContain('not recorded');
+    expect(html).not.toContain('Not used (deterministic verifiers only)');
+    expect(html).toContain('Not run yet');
+    expect(html).not.toContain('Pending — Pending');
+    expect(html).toContain(PASS_RATE_ONLY_EXCLUSION);
+    expect(html).toContain('Owner: not recorded');
   });
 
-  it('enables Export value statement when D6 holds and opens/closes the one-page statement dialog on click', async () => {
+  it('A1: opens and closes via AppKit Dialog when D6 holds', async () => {
     const row = makeD6Row();
     const d6 = evaluateValueStatementD6(row);
     const statement = buildValueStatement(row);
@@ -134,7 +173,7 @@ describe('ValueStatementExport (WP5.2 UI & D6 gating)', () => {
       expect(btn).not.toBeNull();
       expect(btn?.getAttribute?.('disabled')).toBeNull();
       expect(btn?.getAttribute?.('data-variant')).toBe('outline');
-      expect(findByTestId('value-statement-dialog')).toBeNull();
+      expect(findByTestId('appkit-dialog-root')).toBeNull();
 
       const key = Object.keys(btn as object).find((k) => k.startsWith('__reactProps$'));
       const onClick = (key ? Object.getOwnPropertyDescriptor(btn as object, key)?.value : undefined) as
@@ -143,25 +182,25 @@ describe('ValueStatementExport (WP5.2 UI & D6 gating)', () => {
       onClick?.onClick?.();
       await new Promise((r) => setTimeout(r, 15));
 
-      const dialog = findByTestId('value-statement-dialog');
+      const dialog = findByTestId('appkit-dialog-root');
       expect(dialog).not.toBeNull();
       const text = dialog?.textContent ?? '';
       expect(text).toContain('Data Protection');
       expect(text).toContain('40 of 200 eligible sessions (20.0%)');
       expect(text).toContain('+5.0 points [+1.2, +8.8]');
       expect(text).toContain('37/40 agreed (92.5%)');
-      expect(text).toContain('Pending');
-      expect(text).toContain('What this claim does not cover');
+      expect(text).toContain('Not run yet');
+      expect(text).toContain('7. What this claim does not cover');
       expect(text).toContain('Signed:');
 
-      const closeBtn = findByTestId('value-statement-close-button');
+      const closeBtn = findByTestId('appkit-dialog-esc-close');
       const closeKey = Object.keys(closeBtn as object).find((k) => k.startsWith('__reactProps$'));
       const onClose = (closeKey ? Object.getOwnPropertyDescriptor(closeBtn as object, closeKey)?.value : undefined) as
         | { onClick?: () => void }
         | undefined;
       onClose?.onClick?.();
       await new Promise((r) => setTimeout(r, 15));
-      expect(findByTestId('value-statement-dialog')).toBeNull();
+      expect(findByTestId('appkit-dialog-root')).toBeNull();
 
       mounted.unmount();
     } finally {
