@@ -808,4 +808,48 @@ describe('Tier 2 offer_system_ai_model dialog & high-risk confirmation card', ()
     expect(html).toContain('agent_native_config');
     expect(html).not.toContain('agent_native_settings');
   });
+
+  it('Step 6 fold-ins: uses plain harness names (never raw CODING_AGENT_CODEX labels) and shows locked harness + current settings when opened from a harness row', () => {
+    const harnessesHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <QuickEditDraftDialog open onOpenChange={vi.fn()} initial={{ kind: 'set_harnesses' }} />
+      </MemoryRouter>
+    );
+    expect(harnessesHtml).toContain('>Claude Code<');
+    expect(harnessesHtml).toContain('>Codex<');
+    expect(harnessesHtml).not.toContain('>CODING_AGENT_CODEX<');
+    expect(harnessesHtml).not.toContain('>CODING_AGENT_CLAUDE_CODE<');
+
+    const offerHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <QuickEditDraftDialog open onOpenChange={vi.fn()} initial={{ kind: 'offer_system_ai_model' }} />
+      </MemoryRouter>
+    );
+    expect(offerHtml).toContain('>Claude Code<');
+    expect(offerHtml).toContain('>Codex<');
+    expect(offerHtml).not.toContain('>CODING_AGENT_CODEX<');
+
+    const lockedSettingsHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <QuickEditDraftDialog
+          open
+          onOpenChange={vi.fn()}
+          initial={{
+            kind: 'set_harness_settings',
+            agent: 'CODING_AGENT_CLAUDE_CODE',
+            settingKey: 'tracing',
+            tracingEnabled: true,
+            smartRoutingEnabled: false,
+            httpHeaderKeys: ['x-team-id'],
+            lockAgent: true,
+          }}
+        />
+      </MemoryRouter>
+    );
+    expect(lockedSettingsHtml).toContain('Current settings for Claude Code');
+    expect(lockedSettingsHtml).toContain('Tracing:');
+    expect(lockedSettingsHtml).toContain('Smart routing:');
+    expect(lockedSettingsHtml).toContain('x-team-id');
+    expect(lockedSettingsHtml).not.toContain('>CODING_AGENT_CLAUDE_CODE<');
+  });
 });

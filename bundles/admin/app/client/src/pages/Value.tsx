@@ -211,14 +211,17 @@ export function ValuePage() {
     const unpricedCostRows7d = summary?.unpriced_cost_rows_7d ?? 0;
     const pricedDevDays7d = summary?.priced_dev_days_7d ?? 0;
     const activeDevDays7d = summary?.active_dev_days_7d ?? 0;
-    const partlyPriced = unpricedCostRows7d > 0 || (pricedDevDays7d > 0 && pricedDevDays7d < activeDevDays7d);
+    const costPerActiveDevDay = summary?.cost_per_active_dev_day ?? null;
+    const partlyPriced =
+      costPerActiveDevDay !== null &&
+      (unpricedCostRows7d > 0 || (pricedDevDays7d > 0 && pricedDevDays7d < activeDevDays7d));
     const activeDevs7d = adoption.data !== null ? (summary?.active_devs_7d ?? 0) : null;
     const services = serviceUsage.data ?? [];
 
     return {
       activeDevs7d,
       humanSessions7d,
-      costPerActiveDevDay: summary?.cost_per_active_dev_day ?? null,
+      costPerActiveDevDay,
       partlyPriced,
       gwSuccessRate,
       gwReqs,
@@ -582,11 +585,7 @@ export function ValuePage() {
     return `${names[0]}, ${names[1]} and ${adoptionStats.silentHarnesses.length - 2} more`;
   }, [adoptionStats.silentHarnesses]);
 
-  const spendUnknownReason = adoption.error
-    ? 'Spend query unavailable'
-    : adoptionStats.partlyPriced
-      ? 'No priced cost rows in the last 7 days (some models unpriced)'
-      : 'No priced cost rows in the last 7 days';
+  const spendUnknownReason = adoption.error ? 'Spend query unavailable' : 'No priced cost rows in the last 7 days';
 
   const spendSubLine = adoptionStats.partlyPriced
     ? 'List price, partly priced: some models unpriced. Billing lags about a day.'

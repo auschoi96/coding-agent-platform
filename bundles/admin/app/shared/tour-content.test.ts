@@ -392,7 +392,7 @@ describe('shared/tour-content — plain-language prose lint (zero internal jargo
     const rowControls: Record<string, { targetSource: string; controls: string[] }> = {
       models: {
         targetSource: partsBundle,
-        controls: ['Add model service', 'Kill / Restore', 'Roll back to earlier version'],
+        controls: ['Add model', 'Turn off', 'Roll back to an earlier version'],
       },
       harnesses: {
         targetSource: partsBundle,
@@ -400,13 +400,13 @@ describe('shared/tour-content — plain-language prose lint (zero internal jargo
           'Edit model access',
           'Edit harnesses',
           'Edit models',
-          'Edit harness settings',
+          'Edit settings',
           'Offer system.ai model',
         ],
       },
       mcp: {
         targetSource: partsBundle,
-        controls: ['Add MCP server', 'Kill MCP server', 'Roll back'],
+        controls: ['Add tool', 'Kill MCP server', 'Roll back'],
       },
       skills: {
         targetSource: partsBundle,
