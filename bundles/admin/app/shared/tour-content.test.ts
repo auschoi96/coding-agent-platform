@@ -304,7 +304,7 @@ describe('shared/tour-content — plain-language prose lint (zero internal jargo
       'You propose one or more changes to the kit. The app writes your proposal as files in a draft change set. Next: open the draft and click Plan.'
     );
     expect(cs.howItWorks.steps[1].summary).toContain('the list of changes (the envelope)');
-    expect(cs.howItWorks.steps[2].summary).toContain('Approve envelope <fingerprint>');
+    expect(cs.howItWorks.steps[2].summary).toContain('Approve plan');
     expect(cs.howItWorks.steps[4].summary).toBe(
       'After each stage, `cap-ci` plans that stage again and records the result in the Job run. Next: nothing more to do. Open the Changes log for the record.'
     );

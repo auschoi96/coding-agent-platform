@@ -2308,7 +2308,7 @@ describe('ValuePage', () => {
 
     expect(html).not.toContain('<table');
     expect(html).toContain('2 changes shipped without a measurement');
-    expect(html).toContain('href="/changes#change-then-effect"');
+    expect(html).toContain('href="/changes?view=change-sets#change-then-effect"');
     // Single-run named metric prints "First run" instead of "—" (4c Step 4 item)
     const metricsHtml = html.slice(html.indexOf('data-testid="home-your-metrics"'));
     expect(metricsHtml).toContain('First run');

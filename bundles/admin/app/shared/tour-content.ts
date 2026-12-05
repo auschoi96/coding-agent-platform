@@ -531,14 +531,14 @@ export const PAGE_PLAIN_COPY: PagePlainCopyMap = {
           title: 'Plan',
           who: '`cap-ci` (service account)',
           summary:
-            'You click Plan. The service account `cap-ci` runs a dry run and changes nothing. It builds the list of changes (the envelope) and its fingerprint. Next: read the list of changes before you click Approve envelope <fingerprint>.',
+            'You click Plan. The service account `cap-ci` runs a dry run and changes nothing. It builds the list of changes (the envelope) and its fingerprint. Next: read the list of changes before you click Approve plan.',
         },
         {
           id: 'approve',
           title: 'Approve',
           who: 'You (as yourself)',
           summary:
-            'You review the list of changes and click Approve envelope <fingerprint>. The kit records your own signature on that exact list and its fingerprint. No one else can sign for you—not the assistant, not an agent, and not another admin. Next: click Apply.',
+            'You review the list of changes and click Approve plan. The kit records your own signature on that exact list and its fingerprint. No one else can sign for you—not the assistant, not an agent, and not another admin. Next: click Apply.',
         },
         {
           id: 'apply',
@@ -650,7 +650,7 @@ export const PAGE_PLAIN_COPY: PagePlainCopyMap = {
       planning:
         'The service account `cap-ci` is running a dry run now. Nothing changes during Plan. Next: wait for Plan to finish, then review the list of changes.',
       planned:
-        'You are signing this list of changes. Nothing changes in the workspace until you click Apply. Next: read the list of changes below, then click Approve envelope.',
+        'You are signing this list of changes. Nothing changes in the workspace until you click Apply. Next: read the list of changes below, then click Approve plan.',
       approved:
         'You signed the list of changes. Nothing has changed in the workspace yet. Next: click Apply so `cap-ci` runs your approved list.',
       applying:
@@ -663,7 +663,7 @@ export const PAGE_PLAIN_COPY: PagePlainCopyMap = {
       approval_expired:
         'The earlier approval expired after 24 hours. Next: click Plan to build a fresh list of changes, then approve it again.',
       approved_older:
-        'Your earlier approval signed an older list of changes. Next: review the newer list below, then click Approve envelope before you Apply.',
+        'Your earlier approval signed an older list of changes. Next: review the newer list below, then click Approve plan before you Apply.',
       stale:
         'Another change was applied after this draft was created, so its base is out of date. Next: return to All change sets and start a fresh draft from the current settings.',
       unreadable:

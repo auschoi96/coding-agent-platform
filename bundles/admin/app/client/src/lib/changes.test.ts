@@ -1,6 +1,13 @@
 // Tests for client/src/lib/changes.ts RunWatch resilience helpers (PR-I2b).
 import { describe, expect, it } from 'vitest';
-import { extractEvalRunIdFromNote, isTransientHttpStatus, runIssues, shouldKeepRunVisible } from './changes';
+import {
+  STATUS,
+  extractEvalRunIdFromNote,
+  isDuplicateStatusDetail,
+  isTransientHttpStatus,
+  runIssues,
+  shouldKeepRunVisible,
+} from './changes';
 import type { RunResult } from './types';
 
 describe('RunWatch helpers', () => {
@@ -76,5 +83,24 @@ describe('RunWatch helpers', () => {
     expect(extractEvalRunIdFromNote('Ref job-12345_extra or job-12345:suffix')).toBeNull();
     expect(extractEvalRunIdFromNote(null)).toBeNull();
     expect(extractEvalRunIdFromNote('')).toBeNull();
+  });
+
+  it('S1: uses plain-word status labels matching the board and detects duplicate detail strings', () => {
+    expect(STATUS.planned.label).toBe('Ready for approval');
+    expect(STATUS.approved.label).toBe('Approved, ready to apply');
+    expect(STATUS.stale.label).toBe('Out of date, redraft');
+    for (const entry of Object.values(STATUS)) {
+      expect(entry.label).not.toContain(':');
+    }
+
+    expect(isDuplicateStatusDetail('approved', 'approved: apply it')).toBe(true);
+    expect(isDuplicateStatusDetail('approved', 'Approved, ready to apply')).toBe(true);
+    expect(isDuplicateStatusDetail('planned', 'planned: approve it')).toBe(true);
+    expect(isDuplicateStatusDetail('stale', 'stale: redraft')).toBe(true);
+    expect(isDuplicateStatusDetail('drafted', 'Drafted')).toBe(true);
+    expect(isDuplicateStatusDetail('applied', 'applied: the install record names it')).toBe(true);
+    expect(isDuplicateStatusDetail('approved', 'approved by alice@example.com; apply by 2026-12-06T00:00:00Z')).toBe(
+      false
+    );
   });
 });

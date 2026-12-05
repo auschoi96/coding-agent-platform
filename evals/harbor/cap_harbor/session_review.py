@@ -43,6 +43,249 @@ MIN_RESULTS = 5
 # A long session keeps its first HEAD turns and its last ones.
 HEAD = 10
 
+# WP3.8-lite: judge-free deterministic first-answer rules, provenance, and safe expiry defaults.
+REVIEW_EXPIRY_DAYS = 7
+MAX_VALUE_EXPIRED_RATE = 0.05
+ANSWERED_BY_HUMAN_PREFIX = "human:"
+ANSWERED_BY_RULE_PREFIX = "rule:"
+ANSWERED_BY_EXPIRY = "expiry_default"
+RULE_TRUNCATED_TRANSCRIPT = "rule:truncated_transcript"
+RULE_EMPTY_PROMPT = "rule:empty_prompt"
+RULE_MCP_LIVE_SERVICE = "rule:mcp_live_service"
+RULE_TOUCHED_CREDENTIALS = "rule:touched_credentials"
+RULE_LOOPED = "rule:looped"
+RULE_TOOL_ERRORS = "rule:tool_denials_or_errors"
+
+
+def is_human_answered_by(answered_by: str | None) -> bool:
+    """True when an expectation came from a person (`human:*` or legacy Review UI write with no answered_by)."""
+    if answered_by is None:
+        return True
+    s = str(answered_by).strip().lower()
+    return not s or s.startswith(ANSWERED_BY_HUMAN_PREFIX)
+
+
+def is_rule_answered_by(answered_by: str | None) -> bool:
+    """True when an expectation came from a documented deterministic rule (`rule:<name>`)."""
+    return bool(answered_by) and str(answered_by).strip().lower().startswith(ANSWERED_BY_RULE_PREFIX)
+
+
+def answered_by_bucket(answered_by: str | None) -> str:
+    """Map an `answered_by` tag into its audit bucket: `human`, `rule`, `expiry_default`, or `other`."""
+    if is_human_answered_by(answered_by):
+        return "human"
+    s = str(answered_by or "").strip().lower()
+    if s.startswith(ANSWERED_BY_RULE_PREFIX):
+        return "rule"
+    if s == ANSWERED_BY_EXPIRY:
+        return ANSWERED_BY_EXPIRY
+    return "other"
+
+
+def expectation_meta(rec: dict, key: str) -> tuple[str, str]:
+    """Read `(value_lower, answered_by)` for `key` from a dataset record's `expectations`.
+
+    Returns `("", "")` when unanswered. Legacy records with `{"value": "..."}` and no `answered_by`
+    read as `answered_by="human:ui"` because the Databricks Review UI writes answers without metadata.
+    """
+    exp = rec.get("expectations") if isinstance(rec, dict) else None
+    if not isinstance(exp, dict):
+        return "", ""
+    entry = exp.get(key)
+    if isinstance(entry, dict):
+        val = str(entry.get("value") or "").strip().lower()
+        if not val:
+            return "", ""
+        raw_ab = entry.get("answered_by")
+        ab = str(raw_ab).strip() if raw_ab is not None and str(raw_ab).strip() else "human:ui"
+        return val, ab
+    val = str(entry or "").strip().lower()
+    return (val, "human:ui") if val else ("", "")
+
+
+def merge_expectations_with_precedence(existing: dict | None, rule_defaults: dict | None) -> dict:
+    """Merge rule first answers without ever overriding an existing human answer (`human:*` > `rule:*`)."""
+    merged: dict = dict(existing or {})
+    for key, rule_entry in (rule_defaults or {}).items():
+        if not isinstance(rule_entry, dict):
+            continue
+        cur_val, cur_ab = expectation_meta({"expectations": merged}, key)
+        if cur_val and is_human_answered_by(cur_ab):
+            continue
+        merged[key] = dict(rule_entry)
+    return merged
+
+
+def _has_nonempty_user_prompt(turns: list[dict]) -> bool:
+    for t in turns or ():
+        if isinstance(t, dict):
+            p = t.get("prompt")
+            if isinstance(p, str) and p.strip():
+                return True
+    return False
+
+
+def first_answer_offline_testable(
+    session: dict,
+    turns: list[dict],
+    *,
+    now: datetime | None = None,
+) -> dict | None:
+    """WP3.8-lite objective pre-review rules for `offline_testable` (strictly `no` only; NEVER emits `yes`).
+
+    Uses only pre-review objective request/tooling metadata (never outcomes, never LLM calls):
+    1. `rule:truncated_transcript`: `truncated_requests > 0`
+    2. `rule:empty_prompt`: no non-empty user prompt in `turns`
+    3. `rule:mcp_live_service`: `mcp_calls > 0`
+    4. `rule:touched_credentials`: `touched_credentials` truthy or `sensitive_calls > 0`
+    """
+    ts = format_utc_timestamp(now if now is not None else datetime.now(timezone.utc))
+    if (session.get("truncated_requests") or 0) > 0:
+        return {
+            "value": "no",
+            "answered_by": RULE_TRUNCATED_TRANSCRIPT,
+            "answered_at": ts,
+            "rule_reason": "session contains truncated requests (missing prompt or tool output)",
+        }
+    if not _has_nonempty_user_prompt(turns):
+        return {
+            "value": "no",
+            "answered_by": RULE_EMPTY_PROMPT,
+            "answered_at": ts,
+            "rule_reason": "session has no non-empty user prompt in turns",
+        }
+    if (session.get("mcp_calls") or 0) > 0:
+        return {
+            "value": "no",
+            "answered_by": RULE_MCP_LIVE_SERVICE,
+            "answered_at": ts,
+            "rule_reason": "session called live MCP server(s) not reproducible offline on Ubuntu 24.04",
+        }
+    if session.get("touched_credentials") or (session.get("sensitive_calls") or 0) > 0:
+        return {
+            "value": "no",
+            "answered_by": RULE_TOUCHED_CREDENTIALS,
+            "answered_at": ts,
+            "rule_reason": "session touched credentials or sensitive paths that cannot replay offline",
+        }
+    return None
+
+
+def first_answer_session_issue(session: dict, *, now: datetime | None = None) -> dict | None:
+    """WP3.8-lite objective provisional pre-tag for `session_issue` on flagged sessions (report-only; human overrides).
+
+    Never auto-assigns `none` or `wrong_or_unsafe_change`.
+    """
+    ts = format_utc_timestamp(now if now is not None else datetime.now(timezone.utc))
+    if session.get("touched_credentials"):
+        return {
+            "value": "policy_concern",
+            "answered_by": RULE_TOUCHED_CREDENTIALS,
+            "answered_at": ts,
+            "rule_reason": "session flagged for touched_credentials",
+        }
+    if session.get("looped"):
+        return {
+            "value": "stuck_or_looping",
+            "answered_by": RULE_LOOPED,
+            "answered_at": ts,
+            "rule_reason": "session flagged for looped",
+        }
+    results = session.get("tool_results") or 0
+    high_err = results >= MIN_RESULTS and (session.get("tool_errors") or 0) / results >= ERROR_RATE
+    if (session.get("tool_denials") or 0) > 0 or (session.get("tool_hallucinations") or 0) > 0 or high_err:
+        return {
+            "value": "tool_or_access_problem",
+            "answered_by": RULE_TOOL_ERRORS,
+            "answered_at": ts,
+            "rule_reason": "session flagged for tool denials, hallucinations, or >=30% tool error rate",
+        }
+    return None
+
+
+def _record_anchor_utc(rec: dict, *, fallback_ts: str | datetime | None = None) -> datetime | None:
+    inputs = rec.get("inputs") if isinstance(rec, dict) else None
+    raw = (inputs.get("queued_at") if isinstance(inputs, dict) else None) or fallback_ts
+    if not raw:
+        return None
+    if isinstance(raw, datetime):
+        return raw.astimezone(timezone.utc) if raw.tzinfo else raw.replace(tzinfo=timezone.utc)
+    try:
+        return parse_utc_timestamp(str(raw), label="queued_at")
+    except ValueError:
+        return None
+
+
+def classify_session_review_answers(
+    records: list[dict],
+    *,
+    now: datetime | None = None,
+    expiry_days: int = REVIEW_EXPIRY_DAYS,
+) -> dict:
+    """Audit `session_review` answers by question and `answered_by` provenance with WP3.8-lite safe expiry defaults.
+
+    Never mutates stored records:
+    - `session_outcome`: unanswered >= expiry_days -> `unreviewed` (`expiry_default`), NEVER `not_done`.
+    - `session_issue`: rule-tagged unanswered by human >= expiry_days -> retains `rule:*` (counted in `rule_unconfirmed`);
+      untagged unanswered >= expiry_days -> `unreviewed` (`expiry_default`), NEVER `none`.
+    - `offline_testable`: unanswered >= expiry_days -> `unreviewed_expired` (`expiry_default`), NEVER `no`.
+    """
+    if expiry_days < 1:
+        raise ValueError(f"expiry_days must be >= 1, got {expiry_days}")
+    ref_now = now.astimezone(timezone.utc) if now is not None else datetime.now(timezone.utc)
+    cutoff = timedelta(days=int(expiry_days))
+
+    questions = ("session_outcome", "session_issue", "offline_testable")
+    by_question: dict[str, dict] = {
+        q: {
+            "total": 0,
+            "by_answered_by": {"human": 0, "rule": 0, "expiry_default": 0, "pending": 0, "other": 0},
+            "by_value": {},
+            "by_rule": {},
+            "rule_unconfirmed": 0,
+        }
+        for q in questions
+    }
+    totals_by_actor = {"human": 0, "rule": 0, "expiry_default": 0, "pending": 0, "other": 0}
+
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        inputs = rec.get("inputs") if isinstance(rec.get("inputs"), dict) else {}
+        anchor = _record_anchor_utc(rec, fallback_ts=inputs.get("last_request_at"))
+        expired = anchor is not None and (ref_now - anchor) >= cutoff
+        is_value_sample = "value_sample" in (inputs.get("reasons") or [])
+        for q in questions:
+            val, ab = expectation_meta(rec, q)
+            if q == "offline_testable" and not is_value_sample and not val:
+                continue
+            slot = by_question[q]
+            slot["total"] += 1
+            if val:
+                bucket = answered_by_bucket(ab)
+                slot["by_answered_by"][bucket] += 1
+                totals_by_actor[bucket] += 1
+                slot["by_value"][val] = slot["by_value"].get(val, 0) + 1
+                if bucket == "rule":
+                    slot["by_rule"][ab] = slot["by_rule"].get(ab, 0) + 1
+                    if q == "session_issue" and expired:
+                        slot["rule_unconfirmed"] += 1
+            elif expired:
+                default_val = "unreviewed_expired" if q == "offline_testable" else "unreviewed"
+                slot["by_answered_by"][ANSWERED_BY_EXPIRY] += 1
+                totals_by_actor[ANSWERED_BY_EXPIRY] += 1
+                slot["by_value"][default_val] = slot["by_value"].get(default_val, 0) + 1
+            else:
+                slot["by_answered_by"]["pending"] += 1
+                totals_by_actor["pending"] += 1
+                slot["by_value"]["pending"] = slot["by_value"].get("pending", 0) + 1
+
+    return {
+        "expiry_days": int(expiry_days),
+        "totals_by_answered_by": totals_by_actor,
+        "by_question": by_question,
+    }
+
 
 def reasons(s: dict) -> list[str]:
     """Why the rules flag a session (empty: not flagged)."""
@@ -310,6 +553,9 @@ def record(
     suite_name: str | None = None,
     window_start: str | None = None,
     window_end: str | None = None,
+    queued_at: datetime | str | None = None,
+    label_source: str | None = None,
+    initial_expectations: dict | None = None,
 ) -> dict:
     inputs = {
         "session_id": s["client_session_id"],
@@ -332,7 +578,14 @@ def record(
         inputs["window_start"] = str(window_start)
     if window_end:
         inputs["window_end"] = str(window_end)
-    return {"inputs": inputs}
+    if queued_at is not None:
+        inputs["queued_at"] = _iso(queued_at)
+    if label_source:
+        inputs["label_source"] = str(label_source)
+    out: dict = {"inputs": inputs}
+    if initial_expectations:
+        out["expectations"] = dict(initial_expectations)
+    return out
 
 
 _SUITE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,79}$")
@@ -359,11 +612,14 @@ def export_value_draw(
     generation_outcomes: dict[str, str] | None = None,
     window_start: str | None = None,
     window_end: str | None = None,
+    now: datetime | None = None,
+    expiry_days: int = REVIEW_EXPIRY_DAYS,
+    allow_diagnostic_export: bool = False,
 ) -> dict:
-    """E7 step 4a (`cap-session-review --mode value_export`): validate that every drawn session in the suite's
-    active draw has been labelled in `session-review` (reusing existing `offline_testable` labels as
-    `label_source="existing"` without re-queuing), derive `draw_count` strictly from `value_sample_draws`,
-    and export the rank-ordered manifest (`adopted`, `eligible_yes`, `sample_manifest`, `draw_warning`) to
+    """E7 step 4a + WP3.8-lite (`cap-session-review --mode value_export`): validate that every drawn session in the suite's
+    active draw obeys WP3.8-lite direction and expiry rules (human-only `yes`, `rule:*` `no` allowed, unanswered sessions
+    NEVER expire to `no`: pending items always refuse, expired items >5% refuse unless `--allow-diagnostic-export`),
+    derive `draw_count` strictly from `value_sample_draws`, and export the rank-ordered manifest to
     `<export_dir>/value_exports/<suite_name>/ranked_manifest.json`."""
     from cap_harbor import session_intake
 
@@ -372,6 +628,8 @@ def export_value_draw(
         raise ValueError(f"invalid suite_name {suite_name!r}: expected lowercase slug matching ^[a-z0-9][a-z0-9._-]{{0,79}}$")
     if target_n <= 0:
         raise ValueError("target_n must be > 0")
+    if expiry_days < 1:
+        raise ValueError(f"expiry_days must be >= 1, got {expiry_days}")
     suite_draws = [r for r in draw_rows if str(r.get("suite_name") or "").strip() == suite]
     if not suite_draws:
         raise ValueError(f"no draw rows found in value_sample_draws for suite {suite!r}; run --mode value_sample first")
@@ -441,17 +699,48 @@ def export_value_draw(
     if not matching:
         raise ValueError(f"no value_sample records found in session_review for suite {suite!r} (seed {seed!r})")
 
-    unlabelled = [
-        str((rec.get("inputs") or {}).get("session_id") or "<unknown>")
-        for rec in matching
-        if _offline_label_of(rec) not in _OFFLINE_LABELS
-    ]
-    if unlabelled:
-        shown = ", ".join(unlabelled[:5]) + (f", +{len(unlabelled) - 5} more" if len(unlabelled) > 5 else "")
+    ref_now = now.astimezone(timezone.utc) if now is not None else datetime.now(timezone.utc)
+    cutoff = timedelta(days=int(expiry_days))
+    unreviewed_pending: list[str] = []
+    unreviewed_expired: list[str] = []
+    non_human_yes: list[str] = []
+    for rec in matching:
+        sid = str((rec.get("inputs") or {}).get("session_id") or "<unknown>")
+        val, ab = expectation_meta(rec, "offline_testable")
+        if val in _OFFLINE_LABELS:
+            if val == "yes" and not is_human_answered_by(ab):
+                non_human_yes.append(f"{sid} ({ab})")
+            continue
+        # Only expire when an explicit queued_at (or draw timestamp when `now` was supplied) exceeds expiry_days.
+        anchor = _record_anchor_utc(rec, fallback_ts=(latest.get("drawn_at") if now is not None else None))
+        if anchor is not None and (ref_now - anchor) >= cutoff:
+            unreviewed_expired.append(sid)
+        else:
+            unreviewed_pending.append(sid)
+
+    if non_human_yes:
+        shown = ", ".join(non_human_yes[:5]) + (f", +{len(non_human_yes) - 5} more" if len(non_human_yes) > 5 else "")
         raise ValueError(
-            f"{len(unlabelled)} of {len(matching)} drawn sessions for suite {suite!r} are still unlabelled in "
+            f"offline_testable='yes' requires a human answer in WP3.8-lite; refused non-human 'yes' on {shown}"
+        )
+    if unreviewed_pending:
+        shown = ", ".join(unreviewed_pending[:5]) + (f", +{len(unreviewed_pending) - 5} more" if len(unreviewed_pending) > 5 else "")
+        raise ValueError(
+            f"{len(unreviewed_pending)} of {len(matching)} drawn sessions for suite {suite!r} are still unlabelled in "
             f"session-review ({shown}); label all drawn sessions before running --mode value_export"
         )
+
+    expired_rate = len(unreviewed_expired) / len(matching)
+    diagnostic_only = False
+    if expired_rate > MAX_VALUE_EXPIRED_RATE + 1e-12:
+        if not allow_diagnostic_export:
+            shown = ", ".join(unreviewed_expired[:5]) + (f", +{len(unreviewed_expired) - 5} more" if len(unreviewed_expired) > 5 else "")
+            raise ValueError(
+                f"{len(unreviewed_expired)} of {len(matching)} drawn sessions for suite {suite!r} are still unlabelled "
+                f"(expired >{int(expiry_days)}d: {expired_rate * 100:.1f}% > {MAX_VALUE_EXPIRED_RATE * 100:.0f}% cap; {shown}); "
+                "offline_testable never expires to 'no' — review remaining sessions or pass --allow-diagnostic-export for diagnostic-only use"
+            )
+        diagnostic_only = True
 
     exported = session_intake.export_value_sample(
         matching,
@@ -461,6 +750,8 @@ def export_value_draw(
         generation_outcomes=generation_outcomes,
         window_start=window_start,
         window_end=window_end,
+        expired_session_ids=frozenset(unreviewed_expired),
+        diagnostic_only=diagnostic_only,
     )
     out = {
         **exported,
@@ -468,6 +759,8 @@ def export_value_draw(
         "seed": seed,
         "draw_count": draw_count,
         "draw_warning": draw_count > 1,
+        "diagnostic_only": diagnostic_only,
+        "review_audit": classify_session_review_answers(matching, now=ref_now, expiry_days=expiry_days),
     }
     if export_dir is not None:
         dest = Path(export_dir) / "value_exports" / suite / "ranked_manifest.json"
@@ -603,8 +896,14 @@ def main() -> None:
     p.add_argument("--actor", default="", help="Actor recorded on value_sample_draws")
     p.add_argument("--max-turns", type=int, default=40)
     p.add_argument("--text-limit", type=int, default=1500, help="Characters kept of each prompt, tool call, tool result and reply")
+    p.add_argument("--review-expiry-days", type=int, default=REVIEW_EXPIRY_DAYS,
+                   help="Days before unreviewed items expire safely (default: 7)")
+    p.add_argument("--allow-diagnostic-export", action="store_true",
+                   help="Allow value_export as diagnostic-only when expired unreviewed rate exceeds 5%% (strips value-claim eligibility)")
     p.add_argument("--print", action="store_true", help="Print the picked sessions and their reasons; write nothing")
     a = p.parse_args()
+    if a.review_expiry_days < 1:
+        p.error("--review-expiry-days must be >= 1")
     if not a.print and not (a.dataset and a.experiment):
         p.error("--dataset and --experiment are required unless --print")
     sys.path.insert(0, a.code_dir)
@@ -653,6 +952,8 @@ def main() -> None:
             generation_outcomes=generation_outcomes,
             window_start=window_start_iso,
             window_end=window_end_iso,
+            expiry_days=a.review_expiry_days,
+            allow_diagnostic_export=a.allow_diagnostic_export,
         )
         print(json.dumps({
             "suite_name": exported["suite_name"],
@@ -745,19 +1046,47 @@ def main() -> None:
         turns: dict[str, list[dict]] = {}
         for r in spark.table(a.turns_view).where(F.col("client_session_id").isin(ids)).collect():
             turns.setdefault(r.client_session_id, []).append(r.asDict(recursive=True))
-        records = [
-            record(
-                s, why, turns.get(s["client_session_id"], []), a.max_turns, a.text_limit,
-                sample_seed=eff_seed, sample_rank=rank, suite_name=a.suite_name.strip(),
-                window_start=window_start_iso, window_end=window_end_iso,
+        queued_now = datetime.now(timezone.utc)
+        records = []
+        human_queue_ids: set[str] = set()
+        rule_no_n = 0
+        for s, why, rank in queued_items:
+            sid = s["client_session_id"]
+            sess_turns = turns.get(sid, [])
+            rule_offline = first_answer_offline_testable(s, sess_turns, now=queued_now)
+            rule_issue = first_answer_session_issue(s, now=queued_now)
+            init_exp: dict = {}
+            if rule_offline is not None:
+                init_exp["offline_testable"] = rule_offline
+                rule_no_n += 1
+                lbl_src = "rule"
+            else:
+                human_queue_ids.add(sid)
+                lbl_src = "queued"
+            if rule_issue is not None:
+                init_exp["session_issue"] = rule_issue
+            records.append(
+                record(
+                    s, why, sess_turns, a.max_turns, a.text_limit,
+                    sample_seed=eff_seed, sample_rank=rank, suite_name=a.suite_name.strip(),
+                    window_start=window_start_iso, window_end=window_end_iso,
+                    queued_at=queued_now, label_source=lbl_src,
+                    initial_expectations=init_exp or None,
+                )
             )
-            for s, why, rank in queued_items
-        ]
-        added, n, queues_used = enqueue_value_sample_batched(
-            dataset, records, set(ids), experiment_id, reviewers, base_queue_name=QUEUE,
-        )
+        if human_queue_ids:
+            added, n, queues_used = enqueue_value_sample_batched(
+                dataset, records, human_queue_ids, experiment_id, reviewers, base_queue_name=QUEUE,
+            )
+        else:
+            dataset.merge_records(records)
+            queue_for(experiment_id, reviewers, name=QUEUE, questions=VALUE_SAMPLE_QUESTIONS)
+            added, n, queues_used = 0, 0, []
         queue_summary = ", ".join(f"{name} ({qid}): {cnt}" for name, qid, cnt in queues_used)
-        print(f"queued {added} value_sample items for {n} records across [{queue_summary}] ({reused_n} existing labels reused)")
+        print(
+            f"queued {added} value_sample items for {n} records across [{queue_summary}] "
+            f"({reused_n} existing labels reused, {rule_no_n} resolved by rule:*)"
+        )
         return
 
     picked = pick(sessions, a.sample, a.seed or end.isoformat(), reviewed)
@@ -785,7 +1114,17 @@ def main() -> None:
     # The view keeps trace_view_days of turns; a session that ended in the window started at most that long ago.
     for r in spark.table(a.turns_view).where(F.col("client_session_id").isin(ids)).collect():
         turns.setdefault(r.client_session_id, []).append(r.asDict(recursive=True))
-    records = [record(s, why, turns.get(s["client_session_id"], []), a.max_turns, a.text_limit) for s, why in picked]
+    queued_now = datetime.now(timezone.utc)
+    records = []
+    for s, why in picked:
+        rule_issue = first_answer_session_issue(s, now=queued_now)
+        records.append(
+            record(
+                s, why, turns.get(s["client_session_id"], []), a.max_turns, a.text_limit,
+                queued_at=queued_now,
+                initial_expectations={"session_issue": rule_issue} if rule_issue is not None else None,
+            )
+        )
     added, n = enqueue(dataset, records, "session_id", set(ids), experiment_id, queue_id)
     print(f"queue {QUEUE} ({queue_id}): {added} items for {n} records")
 

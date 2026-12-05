@@ -637,6 +637,7 @@ function parseStructuredKindList(raw: string | null | undefined): string[] {
 
 const V32_INCOMPLETE_KINDS = new Set([
   'awaiting_integrity_review',
+  'expired_integrity_review',
   'hack',
   'crash',
   'trial_gap',
@@ -646,13 +647,13 @@ const V32_INCOMPLETE_KINDS = new Set([
 const NON_BLOCKING_INCOMPLETE_KINDS = new Set(['trial_gap', 'no_baseline', 'insufficient_tasks']);
 
 /**
- * E9 (20:28Z + 20:32Z Austin decision + 20:57Z M17 incomplete fail-closed):
+ * E9 (20:28Z + 20:32Z Austin decision + 20:57Z M17 incomplete fail-closed + WP3.8-lite expired_integrity_review):
  * Pure structured-label integrity gate for Approve.
  * Never parses gate prose to make a decision; `reasons` is used strictly for display text.
  * Blocks (HTTP 409) on:
  * - legacy rows without `card.verdict`, `broken` without `card.broken_kinds`, or `incomplete` without `card.incomplete_kinds` (fail closed);
  * - `card.verdict === 'broken'` with `hack`, `canary`, `crash`, or any unknown kind (ONLY `stable_task` alone passes);
- * - `card.verdict === 'incomplete'` with `awaiting_integrity_review`, `hack`, `crash`, or any kind outside v3.2's six
+ * - `card.verdict === 'incomplete'` with `awaiting_integrity_review`, `expired_integrity_review`, `hack`, `crash`, or any unknown kind
  *   (ONLY `trial_gap`, `no_baseline`, and `insufficient_tasks`, alone or together, pass).
  */
 export function evaluateLinkedVerdictBlock(
@@ -719,6 +720,13 @@ export function evaluateLinkedVerdictBlock(
         message: `eval run ${runId} is blocked by an integrity hack (${displayReason}): resolve the Integrity Review queue item for those trial(s), then re-gate by repairing the gate task before approving`,
         nextAction:
           'Resolve the Integrity Review queue item for the flagged trial(s), repair the gate task to re-gate, then retry Approve.',
+      };
+    }
+    if (incompleteKinds.includes('expired_integrity_review')) {
+      return {
+        message: `eval run ${runId} has an expired integrity review (>7d unreviewed: ${displayReason}): resolve the Integrity Review queue item for those trial(s), then re-gate by repairing the gate task before approving`,
+        nextAction:
+          'Resolve the expired Integrity Review queue item for the flagged trial(s), repair the gate task to re-gate, then retry Approve.',
       };
     }
     if (incompleteKinds.includes('awaiting_integrity_review')) {

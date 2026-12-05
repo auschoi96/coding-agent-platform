@@ -43,6 +43,22 @@ vi.mock('@databricks/appkit-ui/react', () => {
     DialogDescription: passthrough('div'),
     DialogHeader: passthrough('div'),
     DialogTitle: passthrough('div'),
+    DropdownMenu: passthrough('div'),
+    DropdownMenuContent: passthrough('div'),
+    DropdownMenuItem: ({
+      children,
+      onSelect,
+    }: {
+      children?: ReactNode;
+      onSelect?: () => void;
+      [k: string]: unknown;
+    }) => (
+      <button type="button" onClick={onSelect}>
+        {children}
+      </button>
+    ),
+    DropdownMenuSeparator: () => <hr />,
+    DropdownMenuTrigger: ({ children }: { children?: ReactNode }) => <>{children}</>,
     Empty: passthrough('div'),
     EmptyDescription: passthrough('div'),
     EmptyHeader: passthrough('div'),
@@ -73,7 +89,11 @@ vi.mock('@databricks/appkit-ui/react', () => {
   };
 });
 
+const mockLocation = { pathname: '/changes', search: '?view=change-sets', hash: '' };
+
 vi.mock('react-router', () => ({
+  useNavigate: () => vi.fn(),
+  useLocation: () => mockLocation,
   Link: ({
     children,
     to,
@@ -334,7 +354,7 @@ describe('ChangeSetsPage SWR caching', () => {
       expect(stepsText).toContain(label);
     }
     expect(stepsText).toContain('cap-ci');
-    expect(stepsText).toContain('Approve envelope <fingerprint>');
+    expect(stepsText).toContain('Approve plan');
     expect(stepsText).toContain('Open the Changes log for the record.');
     expect(stepsText).not.toContain('click Plan again');
     expect(stepsText).not.toContain('`cap-ci`'); // inline backticks rendered as <code>, never raw backticks
@@ -727,5 +747,214 @@ describe('ChangeSetsPage SWR caching', () => {
     expect(text).not.toContain('$0');
 
     mounted.unmount();
+  });
+
+  it('Step 5 (Kit §9.5): filters change sets across Needs review, In progress, and Shipped tabs with overflow menu per row', async () => {
+    const multiList: ChangeList = {
+      user: 'alice@example.com',
+      problem: null,
+      changes: [
+        {
+          id: 'chg-review-1',
+          base: { release: 'v1.0.0', inputs: '111111111111' },
+          tree: { release: 'v1.0.0', inputs: '222222222222' },
+          note: 'Enable SQL skill',
+          upgrade: false,
+          status: 'planned',
+          detail: 'Planned 10m ago',
+        },
+        {
+          id: 'chg-draft-1',
+          base: { release: 'v1.0.0', inputs: '111111111111' },
+          tree: { release: 'v1.0.0', inputs: '333333333333' },
+          note: 'Raise spend cap',
+          upgrade: false,
+          status: 'drafted',
+          detail: 'Drafted',
+        },
+        {
+          id: 'chg-shipped-1',
+          base: { release: 'v1.0.0', inputs: '000000000000' },
+          tree: { release: 'v1.0.1', inputs: '111111111111' },
+          note: 'Upgrade kit release',
+          upgrade: true,
+          status: 'applied',
+          detail: 'Applied yesterday',
+        },
+      ],
+    };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() =>
+        Promise.resolve(
+          new Response(JSON.stringify(multiList), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        )
+      )
+    );
+
+    const mounted = mountReact(
+      <AssistantAvailabilityProvider initialStatus="unavailable">
+        <ChangeSetsPage />
+      </AssistantAvailabilityProvider>,
+      dom.container
+    );
+    await flushMicrotasks();
+
+    const listCard = findByTestId(dom.container, 'change-sets-list-card');
+    expect(listCard).not.toBeNull();
+    expect(listCard!.textContent).toContain('Enable SQL skill');
+    expect(listCard!.textContent).toContain('Raise spend cap');
+    expect(listCard!.textContent).toContain('Upgrade kit release');
+    expect(findByTestId(dom.container, 'row-overflow-chg-review-1')).not.toBeNull();
+
+    // Click Needs review -> shows only planned change
+    clickNode(findByTestId(dom.container, 'change-sets-tab-needs_review'));
+    expect(listCard!.textContent).toContain('Enable SQL skill');
+    expect(listCard!.textContent).not.toContain('Raise spend cap');
+    expect(listCard!.textContent).not.toContain('Upgrade kit release');
+
+    // Click In progress -> shows only drafted change
+    clickNode(findByTestId(dom.container, 'change-sets-tab-in_progress'));
+    expect(listCard!.textContent).toContain('Raise spend cap');
+    expect(listCard!.textContent).not.toContain('Enable SQL skill');
+
+    // Click Shipped -> shows only applied change
+    clickNode(findByTestId(dom.container, 'change-sets-tab-shipped'));
+    expect(listCard!.textContent).toContain('Upgrade kit release');
+    expect(listCard!.textContent).not.toContain('Enable SQL skill');
+
+    mounted.unmount();
+  });
+
+  it('S1: renders plain-word status labels without repeating the status string in the Detail column', async () => {
+    const list: ChangeList = {
+      user: 'alice@example.com',
+      problem: null,
+      changes: [
+        {
+          id: 'chg-dup-1',
+          base: { release: 'v1.0.0', inputs: '111111111111' },
+          tree: { release: 'v1.0.0', inputs: '222222222222' },
+          note: 'Approved change with legacy detail',
+          upgrade: false,
+          status: 'approved',
+          detail: 'approved: apply it',
+        },
+        {
+          id: 'chg-applied-dup-1',
+          base: { release: 'v1.0.0', inputs: '111111111111' },
+          tree: { release: 'v1.0.0', inputs: '444444444444' },
+          note: 'Applied change with boilerplate detail',
+          upgrade: false,
+          status: 'applied',
+          detail: 'applied: the install record names it',
+        },
+        {
+          id: 'chg-distinct-1',
+          base: { release: 'v1.0.0', inputs: '111111111111' },
+          tree: { release: 'v1.0.0', inputs: '333333333333' },
+          note: 'Planned change with approver window',
+          upgrade: false,
+          status: 'planned',
+          detail: 'planned by run 42; approve by 2026-12-06T00:00:00Z',
+        },
+      ],
+    };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() =>
+        Promise.resolve(
+          new Response(JSON.stringify(list), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        )
+      )
+    );
+
+    const mounted = mountReact(
+      <AssistantAvailabilityProvider initialStatus="unavailable">
+        <ChangeSetsPage />
+      </AssistantAvailabilityProvider>,
+      dom.container
+    );
+    await flushMicrotasks();
+
+    const listCard = findByTestId(dom.container, 'change-sets-list-card');
+    expect(listCard).not.toBeNull();
+    expect(listCard!.textContent).toContain('Approved, ready to apply');
+    expect(listCard!.textContent).toContain('Ready for approval');
+    expect(listCard!.textContent).toContain('Applied');
+    expect(listCard!.textContent).not.toContain('approved: apply it');
+    expect(listCard!.textContent).not.toContain('applied: the install record names it');
+    expect(listCard!.textContent).not.toContain('—');
+    expect(listCard!.textContent).toContain('planned by run 42; approve by 2026-12-06T00:00:00Z');
+
+    mounted.unmount();
+  });
+
+  it('S5: scrolls #change-then-effect into view only after the change-sets list finishes loading', async () => {
+    mockLocation.hash = '#change-then-effect';
+    let resolveList!: (res: Response) => void;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveList = resolve;
+          })
+      )
+    );
+
+    try {
+      const mounted = mountReact(
+        <AssistantAvailabilityProvider initialStatus="unavailable">
+          <ChangeSetsPage />
+        </AssistantAvailabilityProvider>,
+        dom.container
+      );
+      await flushMicrotasks();
+
+      const effectSection = findByTestId(dom.container, 'change-effect-section');
+      expect(effectSection).not.toBeNull();
+      const scrollSpy = vi.fn();
+      Reflect.set(effectSection!, 'scrollIntoView', scrollSpy);
+
+      // While list is still loading, hash scroll has not fired yet
+      expect(scrollSpy).not.toHaveBeenCalled();
+
+      // Resolve list load -> table renders and #change-then-effect scrolls into view
+      resolveList(
+        new Response(
+          JSON.stringify({
+            user: 'alice@example.com',
+            problem: null,
+            changes: [
+              {
+                id: 'chg-loaded-1',
+                base: { release: 'v1.0.0', inputs: '111111111111' },
+                tree: { release: 'v1.0.0', inputs: '222222222222' },
+                note: 'Loaded change',
+                upgrade: false,
+                status: 'applied',
+                detail: 'Applied yesterday',
+              },
+            ],
+          } satisfies ChangeList),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      );
+      await flushMicrotasks();
+
+      expect(scrollSpy).toHaveBeenCalledTimes(1);
+      expect(scrollSpy).toHaveBeenCalledWith({ behavior: 'auto', block: 'start' });
+
+      mounted.unmount();
+    } finally {
+      mockLocation.hash = '';
+    }
   });
 });

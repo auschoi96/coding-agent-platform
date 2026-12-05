@@ -1,21 +1,41 @@
 import type { Tone } from './format';
 import type { ChangeStatus, RunResult } from './types';
 
-// How a change set's status reads, on the list and its own page (M7).
+// How a change set's status reads, on the list and its own page (M7, Kit §7 plain words).
 export const STATUS: Record<ChangeStatus, { label: string; tone: Tone }> = {
-  drafted: { label: 'drafted', tone: 'neutral' },
-  running: { label: 'running', tone: 'neutral' },
-  planned: { label: 'planned: approve it', tone: 'warn' },
-  plan_expired: { label: 'plan expired', tone: 'warn' },
-  not_approvable: { label: "can't be approved", tone: 'bad' },
-  approved: { label: 'approved: apply it', tone: 'warn' },
-  approval_expired: { label: 'approval expired', tone: 'warn' },
-  approved_older: { label: 'an older plan approved', tone: 'warn' },
-  applied: { label: 'applied', tone: 'good' },
-  stale: { label: 'stale: redraft', tone: 'bad' },
-  upgrade: { label: 'upgrade: plan in the notebook', tone: 'warn' },
-  unreadable: { label: 'unreadable', tone: 'bad' },
+  drafted: { label: 'Draft', tone: 'neutral' },
+  running: { label: 'Running', tone: 'neutral' },
+  planned: { label: 'Ready for approval', tone: 'warn' },
+  plan_expired: { label: 'Plan expired', tone: 'warn' },
+  not_approvable: { label: "Can't be approved", tone: 'bad' },
+  approved: { label: 'Approved, ready to apply', tone: 'warn' },
+  approval_expired: { label: 'Approval expired', tone: 'warn' },
+  approved_older: { label: 'Older plan approved', tone: 'warn' },
+  applied: { label: 'Applied', tone: 'good' },
+  stale: { label: 'Out of date, redraft', tone: 'bad' },
+  upgrade: { label: 'Upgrade, plan in notebook', tone: 'warn' },
+  unreadable: { label: 'Unreadable', tone: 'bad' },
 };
+
+const LEGACY_STATUS_LABELS: Partial<Record<ChangeStatus, readonly string[]>> = {
+  drafted: ['drafted'],
+  planned: ['planned: approve it', 'planned'],
+  approved: ['approved: apply it', 'approved'],
+  approved_older: ['an older plan approved'],
+  applied: ['applied: the install record names it', 'applied'],
+  stale: ['stale: redraft', 'stale'],
+  upgrade: ['upgrade: plan in the notebook', 'upgrade'],
+};
+
+/** True when a change's `detail` merely repeats its status chip label (Kit §9.5 S1). */
+export function isDuplicateStatusDetail(status: ChangeStatus, detail: string | null | undefined): boolean {
+  const normalized = detail?.trim().toLowerCase() ?? '';
+  if (!normalized) return true;
+  if (normalized === STATUS[status].label.toLowerCase()) return true;
+  if (normalized === status.toLowerCase() || normalized === status.replace(/_/g, ' ').toLowerCase()) return true;
+  const legacy = LEGACY_STATUS_LABELS[status];
+  return Boolean(legacy?.includes(normalized));
+}
 
 export const short = (sha: string) => sha.slice(0, 12);
 
