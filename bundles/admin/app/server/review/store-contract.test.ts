@@ -145,16 +145,14 @@ function createOboSqlHarness(): ContractHarness {
 
   const runSql: ReviewSqlRunner = (statement, params = {}) => {
     executedStatements.push(statement);
-    if (statement === 'SELECT current_user()') {
-      return Promise.resolve([[viewer]]);
+    if (statement.includes('is_account_group_member')) {
+      expect(params.group).toBe('cap-approvers-123456-kit');
+      return Promise.resolve([[viewer, 'true']]);
     }
     if (permissionDenied) {
       const err = new Error('PERMISSION_DENIED: User does not have SELECT/MODIFY on cap_evals.faithfulness_answers');
       (err as Error & { errorCode?: string }).errorCode = 'PERMISSION_DENIED';
       return Promise.reject(err);
-    }
-    if (statement.includes('FROM prod_cat.cap_evals.harbor_trials')) {
-      return Promise.resolve([]);
     }
     if (statement.includes('FROM prod_cat.cap_evals.faithfulness_review')) {
       if (params.sample_key) {
@@ -203,11 +201,25 @@ function createOboSqlHarness(): ContractHarness {
     return Promise.reject(new Error(`Unexpected SQL statement in contract test: ${statement}`));
   };
 
+  const spRunSql: ReviewSqlRunner = (statement, params = {}) => {
+    if (statement.includes('FROM prod_cat.cap_evals.faithfulness_item_meta')) {
+      const requested = new Set(Object.values(params));
+      return Promise.resolve(
+        sampleItems()
+          .filter((item) => requested.has(item.itemId))
+          .map((item) => [item.itemId, item.cell ?? 'cand_pass', JSON.stringify(['coding_opus']), item.queuedAt])
+      );
+    }
+    return Promise.reject(new Error(`Unexpected SP SQL statement in contract test: ${statement}`));
+  };
+
   const store = new OboSqlReviewStore({
     catalog: 'prod_cat',
     warehouse: 'wh_evals_001',
+    reviewersGroup: 'cap-approvers-123456-kit',
     adminContact: 'admin@example.invalid',
     runSql,
+    spRunSql,
     now: () => FIXED_NOW,
   });
 

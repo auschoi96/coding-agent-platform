@@ -8,6 +8,7 @@ import {
   DEFAULT_QUESTION_ID,
   DEFAULT_QUESTION_PROMPT,
   DEFAULT_WEEKLY_TARGET,
+  MAX_SECONDS_ON_ITEM,
   MEASURED_ESTIMATE_MIN_ANSWERS,
   REVIEW_DECISIVE_VALUE_SET,
   REVIEW_EXPIRY_DAYS,
@@ -109,6 +110,15 @@ export interface ReviewQueueSnapshot {
   scrubTerms: string[];
 }
 
+export interface ReviewItemMetaEntry {
+  cell?: ReviewSamplingCell;
+  terms: string[];
+}
+
+export type ReviewItemMetaResult =
+  | { ok: true; bySampleKey: Map<string, ReviewItemMetaEntry>; globalTerms: string[] }
+  | { ok: false; reason: 'not_found' | 'unavailable'; message: string };
+
 export interface ReviewAnswerWriteInput {
   sittingId: string;
   queue: string;
@@ -146,8 +156,16 @@ export type ReviewStoreSaveSkipResult =
 export interface ReviewStore {
   /** Identifies store implementation (used by B1 guard tests). */
   readonly kind: 'obo_sql' | 'in_memory_test_only';
+  /** Runs strictly inside `asUser(req, ...)` (OBO identity). */
   loadQueueSnapshot(queue: string): Promise<ReviewStoreReadResult<ReviewQueueSnapshot>>;
+  /**
+   * Runs strictly OUTSIDE `asUser(req, ...)` as the app's own SP identity (Contract v4 / M3).
+   * Reads `<catalog>.cap_evals.faithfulness_item_meta` for the requested opaque `sample_key`s.
+   */
+  loadItemMeta(sampleKeys: ReadonlyArray<string>): Promise<ReviewItemMetaResult>;
+  /** Runs strictly inside `asUser(req, ...)` (OBO identity). */
   saveAnswer(input: ReviewAnswerWriteInput): Promise<ReviewStoreSaveAnswerResult>;
+  /** Runs strictly inside `asUser(req, ...)` (OBO identity). */
   saveSkip(input: ReviewSkipWriteInput): Promise<ReviewStoreSaveSkipResult>;
 }
 
@@ -391,7 +409,15 @@ export function balanceAndShuffleSitting(
     }
   }
 
-  const cellOrder = ['cand_pass', 'cand_fail', 'curr_pass', 'curr_fail', 'other'];
+  const fourCells = ['cand_pass', 'cand_fail', 'curr_pass', 'curr_fail'];
+  // M2: shuffle cell order per sitting so the extra slot (e.g. 5th item across 4 cells) is uniformly distributed (§5).
+  for (let i = fourCells.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    const tmp = fourCells[i];
+    fourCells[i] = fourCells[j];
+    fourCells[j] = tmp;
+  }
+  const cellOrder = [...fourCells, 'other'];
   const picked: InternalReviewItem[] = [];
   let madeProgress = true;
   while (picked.length < size && madeProgress) {
@@ -607,6 +633,54 @@ export function computeGraderAgreement(
     unsureCaution: denomForUnsure > 0 && unsureRate > UNSURE_CAUTION_THRESHOLD,
     levels,
   };
+}
+
+/**
+ * Counts team weekly completions (`week.done`) and per-item review durations
+ * across DISTINCT items (`sampleKey`), never raw append-only events (S3).
+ *
+ * - Same-sitting `← Back` edits or second-reviewer resolutions count as ONE item in `weeklyDone`
+ *   and contribute ONE entry to `measuredSecondsHistory` (summing same-reviewer same-sitting
+ *   edits on that item, capped at `MAX_SECONDS_ON_ITEM`).
+ * - Skips and automated/judge rows are excluded.
+ */
+export function summarizeDistinctItemMetrics(
+  eventsBySample: ReadonlyMap<string, ReadonlyArray<StoredReviewAnswerEvent>>,
+  weekStartMs: number
+): { weeklyDone: number; measuredSecondsHistory: number[] } {
+  let weeklyDone = 0;
+  const measuredSecondsHistory: number[] = [];
+
+  for (const events of eventsBySample.values()) {
+    const state = reduceItemHumanState(events);
+    const representative =
+      state.decisiveEvent ?? (state.unsureHumans.length > 0 ? state.unsureHumans[state.unsureHumans.length - 1] : null);
+    if (!representative) continue;
+
+    const ts = Date.parse(representative.answeredAt);
+    if (Number.isFinite(ts) && ts >= weekStartMs) {
+      weeklyDone += 1;
+    }
+
+    const repHuman = normalizeHumanIdentity(representative.answeredBy);
+    let itemSeconds = 0;
+    for (const ev of events) {
+      if (ev.eventKind !== 'answer' || !isHumanAnsweredBy(ev.answeredBy)) continue;
+      if (normalizeHumanIdentity(ev.answeredBy) !== repHuman) continue;
+      if (representative.sittingId && ev.sittingId && ev.sittingId !== representative.sittingId) continue;
+      if (ev.secondsOnItem !== null && ev.secondsOnItem > 0) {
+        itemSeconds += ev.secondsOnItem;
+      }
+    }
+    if (itemSeconds <= 0 && representative.secondsOnItem !== null && representative.secondsOnItem > 0) {
+      itemSeconds = representative.secondsOnItem;
+    }
+    if (itemSeconds > 0) {
+      measuredSecondsHistory.push(Math.min(MAX_SECONDS_ON_ITEM, itemSeconds));
+    }
+  }
+
+  return { weeklyDone, measuredSecondsHistory };
 }
 
 export const DEFAULT_STORE_QUESTION_ID = DEFAULT_QUESTION_ID;

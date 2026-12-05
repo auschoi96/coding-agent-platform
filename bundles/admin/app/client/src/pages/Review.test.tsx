@@ -5,6 +5,8 @@ import { installTestDom, mountReact } from '@/lib/test-dom';
 import {
   DEFAULT_QUESTION_PROMPT,
   HIDDEN_CONFIG_FILE_LABEL,
+  REVIEW_ANSWER_ACTION,
+  REVIEW_SKIP_ACTION,
   type ReviewSittingResponse,
 } from '../../../shared/review-types';
 import { REVIEW_ANSWER_BUTTON_CLASS, ReviewPage, classifyUnshowableItem } from './Review';
@@ -245,6 +247,7 @@ describe('ReviewPage (4-level scale, K1, S2, S3, S4, §4.2, §4.3, §5)', () => 
   it('K1 + full keyboard-only 4-level flow: focuses Start on load, 1 saves immediately, 2-4 open optional reasons (a-f) & save on Enter/repeat-digit, U saves immediately, equal button styles, zero cutoff hints, S4 Done focus + live region', async () => {
     const sitting = makeSitting();
     const postedBodies: Array<Record<string, unknown>> = [];
+    const postedHeaders: Array<Record<string, string>> = [];
 
     globalThis.fetch = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
       const url = requestUrl(input);
@@ -254,6 +257,7 @@ describe('ReviewPage (4-level scale, K1, S2, S3, S4, §4.2, §4.3, §5)', () => 
       if (url === '/api/cc/review/answer') {
         const raw = typeof init?.body === 'string' ? init.body : '{}';
         postedBodies.push(JSON.parse(raw) as Record<string, unknown>);
+        postedHeaders.push((init?.headers ?? {}) as Record<string, string>);
         return Promise.resolve(makeJsonResponse(200, { saved: true }));
       }
       return Promise.resolve(makeJsonResponse(404, { error: 'not found' }));
@@ -282,6 +286,11 @@ describe('ReviewPage (4-level scale, K1, S2, S3, S4, §4.2, §4.3, §5)', () => 
       clickNode(startBtn);
       await flushMicrotasks();
 
+      // S6: Request heading is sentence-case "Request", never uppercase
+      const reqHeading = findByTestId(dom.container, 'review-request-heading');
+      expect(reqHeading?.textContent).toBe('Request');
+      expect(reqHeading?.getAttribute?.('class') ?? '').not.toContain('uppercase');
+
       // Hidden harness config file renders cleanly without making item unshowable
       expect(dom.container.textContent).toContain(HIDDEN_CONFIG_FILE_LABEL);
 
@@ -304,6 +313,10 @@ describe('ReviewPage (4-level scale, K1, S2, S3, S4, §4.2, §4.3, §5)', () => 
       expect(postedBodies).toHaveLength(1);
       expect(postedBodies[0]).toMatchObject({ itemId: 'rev-111', value: 'as_is' });
       expect(postedBodies[0]).not.toHaveProperty('reasons');
+      expect(postedHeaders[0]).toMatchObject({
+        'Content-Type': 'application/json',
+        'X-CC-Action': REVIEW_ANSWER_ACTION,
+      });
 
       // Advance after 150ms
       act(() => {
@@ -538,8 +551,68 @@ describe('ReviewPage (4-level scale, K1, S2, S3, S4, §4.2, §4.3, §5)', () => 
       dom3.cleanup();
     }
 
-    // 4. classifyUnshowableItem helper
+    // 4. Fail-closed meta_unavailable (4c 10:46Z) renders "Reviews aren't available right now"
+    globalThis.fetch = vi.fn(() =>
+      Promise.resolve(
+        makeJsonResponse(503, { reason: 'meta_unavailable', error: "Reviews aren't available right now" })
+      )
+    ) as typeof fetch;
+    const domMeta = installTestDom();
+    const mMeta = mountReact(
+      <MemoryRouter initialEntries={['/review']}>
+        <ReviewPage />
+      </MemoryRouter>,
+      domMeta.container
+    );
+    try {
+      await flushMicrotasks();
+      expect(findByTestId(domMeta.container, 'review-load-error')?.textContent).toContain(
+        "Reviews aren't available right now"
+      );
+    } finally {
+      mMeta.unmount();
+      domMeta.cleanup();
+    }
+
+    // 5. Unshowable skip sends X-CC-Action: review-skip + Content-Type: application/json
+    const skipHeaders: Array<Record<string, string>> = [];
     const baseItem = makeSitting().items[0];
+    const unshowableSitting = makeSitting({
+      items: [{ ...baseItem, change: { ...baseItem.change, tooLarge: true, totalChanged: 3400 } }],
+    });
+    globalThis.fetch = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = requestUrl(input);
+      if (url.startsWith('/api/cc/review/sitting')) return Promise.resolve(makeJsonResponse(200, unshowableSitting));
+      if (url === '/api/cc/review/skip') {
+        skipHeaders.push((init?.headers ?? {}) as Record<string, string>);
+        return Promise.resolve(makeJsonResponse(200, { skipped: true }));
+      }
+      return Promise.resolve(makeJsonResponse(404, { error: 'not found' }));
+    }) as typeof fetch;
+    const domSkip = installTestDom();
+    const mSkip = mountReact(
+      <MemoryRouter initialEntries={['/review']}>
+        <ReviewPage />
+      </MemoryRouter>,
+      domSkip.container
+    );
+    try {
+      await flushMicrotasks();
+      clickNode(findByTestId(domSkip.container, 'review-start-btn'));
+      await flushMicrotasks();
+      clickNode(findByTestId(domSkip.container, 'review-skip-btn'));
+      await flushMicrotasks();
+      expect(skipHeaders).toHaveLength(1);
+      expect(skipHeaders[0]).toMatchObject({
+        'Content-Type': 'application/json',
+        'X-CC-Action': REVIEW_SKIP_ACTION,
+      });
+    } finally {
+      mSkip.unmount();
+      domSkip.cleanup();
+    }
+
+    // 6. classifyUnshowableItem helper
     expect(classifyUnshowableItem(baseItem)).toBeNull();
     expect(
       classifyUnshowableItem({ ...baseItem, change: { ...baseItem.change, tooLarge: true, totalChanged: 3400 } })

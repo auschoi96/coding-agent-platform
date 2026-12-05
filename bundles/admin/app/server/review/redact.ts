@@ -70,24 +70,26 @@ export const HARNESS_CONFIG_FILES: readonly string[] = [
   '.kilorules',
 ] as const;
 
-const HARNESS_PATH_SEGMENT_RE =
-  /(?:^|\/)(?:\.?claude(?:[-_a-z0-9]*)?|\.?codex(?:[-_a-z0-9]*)?|\.?copilot(?:[-_a-z0-9]*)?|\.?cursor(?:[-_a-z0-9]*)?|\.?gemini(?:[-_a-z0-9]*)?|\.?opencode(?:[-_a-z0-9]*)?|\.?kilo(?:code)?(?:[-_a-z0-9]*)?|genie[-_]?code)(?:\/|$|\.)/i;
-
 /**
- * Well-known harness / kit-service / setup-arm / run-id identifiers scrubbed from requests, paths, and code.
+ * Explicit multi-word harness product names and kit-owned model service IDs scrubbed from
+ * requests, paths, and code. Deliberately excludes generic code prefixes (`cand_`, `curr_`,
+ * `run_`, `trial_`), bare `codex`, and `databricks-*` packages so normal application code
+ * (`current_user()`, `run_tests`, `run_id`, `trial_period_days`, `candidate_list`,
+ * `current_version`, `databricks-sdk==...`, `codex = ...`) survives untouched (M1).
+ * Exact measurement run/trial/candidate/harness/model IDs come from `ctx.terms`.
  */
 const GENERIC_SETUP_IDENTIFIER_RE =
-  /\b(?:cand(?:idate)?[-_][A-Za-z0-9._-]+|curr(?:ent)?[-_][A-Za-z0-9._-]+|trial[-_][A-Za-z0-9._-]+|run[-_][A-Za-z0-9._-]+|job-\d{4,}|coding_(?:default|fast|opus|codex|unpriced)[A-Za-z0-9._-]*|claude\s+code|claude-code|cursor\s+agent|copilot\s+cli|gemini\s+cli|genie\s+code(?:\s+cli)?|codex(?:\s+cli)?|opencode|kilocode)\b/gi;
+  /(?<![A-Za-z0-9_])(?:coding_(?:default|fast|opus|codex|unpriced)|claude\s+code|claude-code|cursor\s+agent|copilot\s+cli|gemini\s+cli|genie\s+code(?:\s+cli)?|codex\s+cli|opencode|kilocode)(?![A-Za-z0-9_])/gi;
 
 /**
- * Model identifiers that may appear inside strings/code (not only comments, spec §5).
- * Kept ONLY if the exact model token appears in the raw request text before scrubbing.
+ * Real model-family names as whole tokens (not bare words or generic package prefixes like `databricks-sdk`).
+ * Kept ONLY if the exact model token appears in the raw request text before scrubbing (§5).
  */
 const GENERIC_MODEL_NAME_RE =
-  /\b(?:claude-(?:opus|sonnet|haiku)-[A-Za-z0-9._-]+|claude-(?:3|4)[A-Za-z0-9._-]*|gpt-[345][A-Za-z0-9._-]*|o[134]-(?:mini|preview|pro|high)?[A-Za-z0-9._-]*|gemini-[123][A-Za-z0-9._-]*|databricks-[A-Za-z0-9._-]+|system\.ai\.[A-Za-z0-9._-]+)\b/gi;
+  /(?<![A-Za-z0-9_])(?:claude-(?:opus|sonnet|haiku)(?:-[A-Za-z0-9._-]+)?|claude-(?:3|4)(?:[.-][A-Za-z0-9._-]+)*|gpt-[345](?:[.-][A-Za-z0-9._-]+)*|o[134](?:-(?:mini|preview|pro|high))+|gemini-[123](?:[.-][A-Za-z0-9._-]+)*|databricks-(?:claude|gpt|gemini|llama|meta-llama|dbrx|mixtral|qwen|deepseek)[A-Za-z0-9._-]*|system\.ai\.[A-Za-z0-9._-]+)(?![A-Za-z0-9_])/gi;
 
 const AGENT_SIGNATURE_LINE_RE =
-  /co-authored-by\s*:|generated\s+(?:with|by)\b|(?:^\s*[+-]?\s*(?:\/\/|#|\/\*|\*|<!--).*?\b(?:claude|codex|copilot|cursor\s+agent|gemini|opencode|kilocode|genie\s+code|anthropic|openai|opus|sonnet|haiku|gpt-[345])\b)/i;
+  /co-authored-by\s*:|generated\s+(?:with|by)\s+(?:claude|codex|copilot|cursor|gemini|opencode|kilocode|genie|anthropic|openai|ai\b|llm\b|coding\s+agent)|(?:^\s*[+-]?\s*(?:\/\/|#|\/\*|\*|<!--).*?(?:\b(?:claude\s+code|claude-code|codex\s+cli|copilot\s+cli|cursor\s+agent|gemini\s+cli|genie\s+code|opencode|kilocode)\b|(?<![A-Za-z0-9_])(?:claude-(?:opus|sonnet|haiku)|gpt-[345]|gemini-[123])(?:[.-][A-Za-z0-9._-]+)*))/i;
 
 const QUESTION_PROMPT_FORBIDDEN_WORD_RE =
   /\b(?:setup|setups|arm|arms|candidate|current|model|models|harness|harnesses|grader|graders|graded|test|tests|verdict|verdicts|cutoff|strict|counts\s+as|correct|correctly|fixed|pass|passed|fail|failed|judge|judged)\b/i;
@@ -101,7 +103,9 @@ function normalizeRelPath(rawPath: string): string {
 }
 
 /**
- * Checks whether a normalized relative path belongs to a harness configuration file or directory.
+ * Checks whether a normalized relative path matches an EXACT source-verified harness
+ * configuration directory segment or filename (never prefix-matching normal source paths
+ * like `app/db/cursor.py`, `src/kilometers.py`, or `services/claude_summarizer.py`, M1).
  */
 export function isHarnessConfigPath(rawPath: string): boolean {
   const norm = normalizeRelPath(rawPath);
@@ -120,9 +124,6 @@ export function isHarnessConfigPath(rawPath: string): boolean {
     } else if (base === file) {
       return true;
     }
-  }
-  if (HARNESS_PATH_SEGMENT_RE.test(lower)) {
-    return true;
   }
   return false;
 }
@@ -191,8 +192,9 @@ function buildTermRegexes(terms: ReadonlyArray<string> | undefined): RegExp[] {
     )
   ).sort((a, b) => b.length - a.length);
 
-  // Match `faithfulness.scrub` boundary semantics (`(?<![\w.-])term(?![\w-])`), case-insensitively.
-  return unique.map((term) => new RegExp(`(?<![\\w.-])${escapeRegex(term)}(?![\\w-])`, 'gi'));
+  // Contract v4 S1 boundary: `(?<![A-Za-z0-9_])<term>(?![A-Za-z0-9_])` matching Python `faithfulness.scrub`
+  // so hyphen-joined (`sample_harness_x-repo`) and dot-joined (`foo.coding_opus`) occurrences are scrubbed.
+  return unique.map((term) => new RegExp(`(?<![A-Za-z0-9_])${escapeRegex(term)}(?![A-Za-z0-9_])`, 'gi'));
 }
 
 /**

@@ -12,8 +12,10 @@ import {
   DEFAULT_START_HEADING,
   HIDDEN_CONFIG_FILE_LABEL,
   MAX_NOTE_LENGTH,
+  REVIEW_ANSWER_ACTION,
   REVIEW_REASON_TAGS,
   REVIEW_SCALE_OPTIONS,
+  REVIEW_SKIP_ACTION,
   REVIEW_UNSURE_OPTION,
   answerOpensReasons,
   type BlindReviewItem,
@@ -33,7 +35,7 @@ const SAVE_FAILURE_PAUSE_THRESHOLD = 3;
  * styles, border, fill, text color, padding, and width match strictly (§2.2, §5, §7).
  */
 export const REVIEW_ANSWER_BUTTON_CLASS =
-  'h-auto min-h-11 w-full justify-between gap-2 px-3 py-2 text-left text-xs font-normal whitespace-normal border-border bg-card text-foreground';
+  'h-auto min-h-8 sm:min-h-11 w-full justify-between gap-1.5 sm:gap-2 px-2 py-1 sm:px-3 sm:py-2 text-left text-[11px] leading-tight sm:text-xs font-normal whitespace-normal border-border bg-card text-foreground';
 
 type ScreenPhase = 'loading' | 'not_reviewer' | 'load_error' | 'empty' | 'start' | 'reviewing' | 'done';
 
@@ -132,6 +134,7 @@ export function ReviewPage() {
   const [sitting, setSitting] = useState<ReviewSittingResponse | null>(null);
   const [notReviewerAsk, setNotReviewerAsk] = useState<string>('your Command Center admin');
   const [loadErrorDetail, setLoadErrorDetail] = useState<string | null>(null);
+  const [metaUnavailable, setMetaUnavailable] = useState(false);
 
   const [currentIndex, setCurrentIndex] = useState(0);
   const [answersByItemId, setAnswersByItemId] = useState<Record<string, SavedAnswerEntry>>({});
@@ -173,6 +176,7 @@ export function ReviewPage() {
       clearAdvanceTimer();
       setPhase('loading');
       setLoadErrorDetail(null);
+      setMetaUnavailable(false);
       setSaveError(null);
       setSaveFailures(0);
       setInlineNotice(null);
@@ -204,12 +208,15 @@ export function ReviewPage() {
         }
         if (!res.ok) {
           let detail = `HTTP ${res.status}`;
+          let isMetaUnavailable = false;
           try {
-            const body = (await res.json()) as { error?: unknown };
+            const body = (await res.json()) as { error?: unknown; reason?: unknown };
             if (typeof body.error === 'string' && body.error.trim()) detail = body.error.trim();
+            if (body.reason === 'meta_unavailable') isMetaUnavailable = true;
           } catch {
             // Keep HTTP status detail
           }
+          setMetaUnavailable(isMetaUnavailable);
           setLoadErrorDetail(detail);
           setSitting(null);
           setPhase('load_error');
@@ -374,7 +381,11 @@ export function ReviewPage() {
       try {
         const res = await fetch('/api/cc/review/answer', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            'X-CC-Action': REVIEW_ANSWER_ACTION,
+          },
           body: JSON.stringify({
             sittingId: sitting.sittingId,
             queue: sitting.queue,
@@ -513,7 +524,11 @@ export function ReviewPage() {
     try {
       const res = await fetch('/api/cc/review/skip', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'X-CC-Action': REVIEW_SKIP_ACTION,
+        },
         body: JSON.stringify({
           sittingId: sitting.sittingId,
           queue: sitting.queue,
@@ -712,7 +727,7 @@ export function ReviewPage() {
     );
   }
 
-  // §4.3 Load error: "Couldn't load reviews" + Retry + real reason behind "Show details", nothing renders as 0
+  // §4.3 Load error / v4.1 fail-closed meta unavailable
   if (phase === 'load_error') {
     return (
       <div className="mx-auto max-w-2xl py-8 space-y-4" data-testid="review-load-error">
@@ -720,15 +735,19 @@ export function ReviewPage() {
         <h1 className="text-xl font-semibold text-foreground">Review</h1>
         <KitBanner
           variant="risk"
-          title="Couldn't load reviews"
+          title={metaUnavailable ? "Reviews aren't available right now" : "Couldn't load reviews"}
           action={
             <Button type="button" variant="outline" size="sm" onClick={() => void loadSitting(false)}>
               Retry
             </Button>
           }
         >
-          <p className="text-xs">The review queue couldn&apos;t be read right now.</p>
-          {loadErrorDetail && (
+          <p className="text-xs">
+            {metaUnavailable
+              ? 'Review metadata could not be verified right now. Try again in a moment.'
+              : "The review queue couldn't be read right now."}
+          </p>
+          {loadErrorDetail && !metaUnavailable && (
             <details className="mt-2 text-xs">
               <summary className="cursor-pointer font-medium text-foreground">Show details</summary>
               <p className="mt-1 font-mono break-words text-muted-foreground">
@@ -903,12 +922,12 @@ export function ReviewPage() {
 
       {currentItem && (
         <>
-          {/* Card 1: Request (§2.2) */}
+          {/* Card 1: Request (§2.2, S6: sentence case "Request", never uppercase) */}
           <section className="rounded-xl border border-border bg-card p-5 space-y-2" data-testid="review-request-card">
             <h2
               ref={requestHeadingRef}
               tabIndex={-1}
-              className="text-xs font-semibold uppercase tracking-wide text-muted-foreground outline-none focus-visible:underline"
+              className="text-sm font-semibold text-foreground outline-none focus-visible:underline"
               data-testid="review-request-heading"
             >
               Request
@@ -956,9 +975,9 @@ export function ReviewPage() {
             />
           )}
 
-          {/* Sticky 4-level answer bar (§2.2, §2.3, §4.3, §5) */}
+          {/* Sticky 4-level answer bar (§2.2, §2.3, §4.3, §5, S5 compact at 390 px) */}
           <div
-            className="sticky bottom-0 z-10 rounded-xl border border-border bg-card/95 backdrop-blur px-5 py-4 space-y-3 shadow-sm"
+            className="sticky bottom-0 z-10 rounded-xl border border-border bg-card/95 backdrop-blur px-3 py-1.5 sm:px-5 sm:py-4 space-y-1 sm:space-y-3 shadow-sm"
             data-testid="review-answer-bar"
           >
             {inlineNotice && (
@@ -1012,7 +1031,10 @@ export function ReviewPage() {
 
             {!unshowable && (
               <>
-                <p className="text-sm font-medium text-foreground" data-testid="review-question-text">
+                <p
+                  className="text-xs sm:text-sm font-medium leading-tight text-foreground"
+                  data-testid="review-question-text"
+                >
                   {escapeInvisibleChars(sitting.question.text)}
                 </p>
 
@@ -1021,9 +1043,11 @@ export function ReviewPage() {
                   On sm+ a 6-track CSS Grid (`repeat(4, minmax(0,1fr)) 1.25rem minmax(0,1fr)`) guarantees
                   all five buttons have identical pixel width, identical border/fill/text styles, equal gaps
                   between 1-4, and a wider gap before Unsure with NO divider line or cutoff hint (§2.2, §5, §7).
+                  On narrow (<sm, 390px) a compact 2-row 3-column grid with Unsure in col 3 keeps all 5 buttons
+                  equal width while keeping the sticky bar <= 20% height closed (S5).
                 */}
                 <div
-                  className="grid grid-cols-2 gap-2 sm:grid-cols-[repeat(4,minmax(0,1fr))_1.25rem_minmax(0,1fr)]"
+                  className="grid grid-cols-3 gap-1.5 sm:grid-cols-[repeat(4,minmax(0,1fr))_1.25rem_minmax(0,1fr)] sm:gap-2"
                   data-testid="review-answer-buttons"
                 >
                   {REVIEW_SCALE_OPTIONS.map((opt) => {
@@ -1044,7 +1068,7 @@ export function ReviewPage() {
                         )}
                       >
                         <span>{opt.label}</span>
-                        <kbd className="shrink-0 rounded border border-border px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
+                        <kbd className="hidden sm:inline-block shrink-0 rounded border border-border px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
                           {opt.keyHint}
                         </kbd>
                       </Button>
@@ -1061,25 +1085,27 @@ export function ReviewPage() {
                     onClick={() => handleChooseOption(REVIEW_UNSURE_OPTION.value)}
                     className={cn(
                       REVIEW_ANSWER_BUTTON_CLASS,
-                      'sm:col-start-6',
+                      'col-start-3 sm:col-start-6',
                       selectedLevel === REVIEW_UNSURE_OPTION.value && 'border-foreground bg-muted font-medium'
                     )}
                   >
                     <span>{REVIEW_UNSURE_OPTION.label}</span>
-                    <kbd className="shrink-0 rounded border border-border px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
+                    <kbd className="hidden sm:inline-block shrink-0 rounded border border-border px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
                       {REVIEW_UNSURE_OPTION.keyHint}
                     </kbd>
                   </Button>
                 </div>
 
-                {/* Optional reason row: shown ONLY after 2 (small_fixes), 3 (rework), or 4 (wrong); never after 1 or U (§2.2, R8) */}
+                {/* Optional reason row: shown ONLY after 2 (small_fixes), 3 (rework), or 4 (wrong); never after 1 or U (§2.2, R8, S5 <=35% at 390px) */}
                 {showReasonRow && selectedLevel && (
                   <div
-                    className="flex flex-wrap items-center justify-between gap-2 border-t border-rule pt-3"
+                    className="flex flex-wrap items-center justify-between gap-1.5 sm:gap-2 border-t border-rule pt-1.5 sm:pt-3"
                     data-testid="review-reason-row"
                   >
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="mr-1 text-xs font-medium text-muted-foreground">Reasons (optional)</span>
+                    <div className="flex flex-wrap items-center gap-1 sm:gap-1.5">
+                      <span className="mr-0.5 sm:mr-1 text-[11px] sm:text-xs font-medium text-muted-foreground">
+                        Reasons (optional)
+                      </span>
                       {REVIEW_REASON_TAGS.map((tag) => {
                         const active = selectedReasons.includes(tag.id);
                         return (
@@ -1091,14 +1117,14 @@ export function ReviewPage() {
                             disabled={saving}
                             onClick={() => toggleReason(tag.id)}
                             className={cn(
-                              'inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-ring',
+                              'inline-flex items-center gap-1 sm:gap-1.5 rounded-md border px-1.5 py-0.5 sm:px-2.5 sm:py-1 text-[11px] sm:text-xs leading-tight transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-ring',
                               active
                                 ? 'border-foreground bg-muted font-medium text-foreground'
                                 : 'border-border bg-card text-foreground hover:bg-muted/40'
                             )}
                           >
                             <span>{tag.label}</span>
-                            <kbd className="rounded border border-border px-1 py-0.25 font-mono text-[10px] text-muted-foreground">
+                            <kbd className="hidden sm:inline rounded border border-border px-1 py-0.25 font-mono text-[10px] text-muted-foreground">
                               {tag.keyHint}
                             </kbd>
                           </button>
@@ -1112,19 +1138,19 @@ export function ReviewPage() {
                       data-testid="review-reason-next"
                       disabled={saving}
                       onClick={() => void submitAnswer(selectedLevel, selectedReasons, { afterSave: 'advance' })}
-                      className="shrink-0 gap-1.5"
+                      className="h-7 sm:h-8 px-2 sm:px-3 text-[11px] sm:text-xs shrink-0 gap-1.5"
                     >
                       <span>Next</span>
-                      <kbd className="rounded border border-border px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                      <kbd className="hidden sm:inline rounded border border-border px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
                         Enter
                       </kbd>
                     </Button>
                   </div>
                 )}
 
-                {/* Optional note + keyboard navigation controls */}
-                <div className="flex flex-wrap items-center justify-between gap-3 pt-0.5">
-                  <div className="flex min-w-0 flex-1 items-center gap-2">
+                {/* Optional note + keyboard navigation controls (single compact row on 390 px, S5) */}
+                <div className="flex flex-nowrap sm:flex-wrap items-center justify-between gap-1.5 sm:gap-3 pt-0.5">
+                  <div className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2">
                     <input
                       ref={noteInputRef}
                       type="text"
@@ -1134,17 +1160,17 @@ export function ReviewPage() {
                       placeholder="Add a note (optional)"
                       aria-label="Add a note (optional)"
                       data-testid="review-note-input"
-                      className="h-8 w-full max-w-md rounded-md border border-border bg-background px-2.5 text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline-2 focus-visible:outline-ring"
+                      className="h-7 sm:h-8 w-full max-w-md rounded-md border border-border bg-background px-2 sm:px-2.5 text-[11px] sm:text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline-2 focus-visible:outline-ring"
                     />
                     <kbd
                       aria-hidden="true"
-                      className="rounded border border-border px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground"
+                      className="hidden sm:inline-block rounded border border-border px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground"
                     >
                       .
                     </kbd>
                   </div>
 
-                  <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                  <div className="flex shrink-0 items-center gap-1 sm:gap-2 text-[11px] sm:text-xs text-muted-foreground">
                     <Button
                       type="button"
                       variant="ghost"
@@ -1152,6 +1178,7 @@ export function ReviewPage() {
                       disabled={currentIndex === 0 || saving}
                       data-testid="review-prev-btn"
                       onClick={() => void leaveCurrentItem('back')}
+                      className="h-7 sm:h-8 px-1.5 sm:px-2.5 text-[11px] sm:text-xs"
                     >
                       ← Back
                     </Button>
@@ -1162,6 +1189,7 @@ export function ReviewPage() {
                       disabled={!canGoForward || currentIndex + 1 >= totalInSitting || saving}
                       data-testid="review-next-btn"
                       onClick={() => void leaveCurrentItem('forward')}
+                      className="h-7 sm:h-8 px-1.5 sm:px-2.5 text-[11px] sm:text-xs"
                     >
                       Next →
                     </Button>
@@ -1169,7 +1197,7 @@ export function ReviewPage() {
                       type="button"
                       data-testid="review-shortcuts-toggle"
                       onClick={() => setShowShortcuts((prev) => !prev)}
-                      className="rounded border border-border px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground hover:bg-muted cursor-pointer"
+                      className="hidden sm:inline-block rounded border border-border px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground hover:bg-muted cursor-pointer"
                       title="Keyboard shortcuts"
                       aria-expanded={showShortcuts}
                     >

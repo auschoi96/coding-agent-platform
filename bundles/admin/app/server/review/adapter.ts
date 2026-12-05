@@ -38,9 +38,12 @@ import {
   normalizeHumanIdentity,
   parseUnifiedDiffToFiles,
   reduceItemHumanState,
+  summarizeDistinctItemMetrics,
   type InternalReviewItem,
   type LegacyOrCurrentAnswerValue,
   type ReviewAnswerWriteInput,
+  type ReviewItemMetaEntry,
+  type ReviewItemMetaResult,
   type ReviewQueueSnapshot,
   type ReviewSamplingCell,
   type ReviewSkipWriteInput,
@@ -53,17 +56,29 @@ import {
 
 export const FAITHFULNESS_REVIEW_TABLE = 'cap_evals.faithfulness_review';
 export const FAITHFULNESS_ANSWERS_TABLE = 'cap_evals.faithfulness_answers';
-export const HARBOR_TRIALS_TABLE = 'cap_evals.harbor_trials';
+export const FAITHFULNESS_ITEM_META_TABLE = 'cap_evals.faithfulness_item_meta';
+
+const SP_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const META_QUERY_CHUNK_SIZE = 100;
 
 export type ReviewSqlRunner = (statement: string, params?: Record<string, string>) => Promise<(string | null)[][]>;
 
 export interface OboSqlReviewStoreConfig {
   catalog: string;
   warehouse: string;
+  /** Configured UC account group whose members may review (S2; defaults to cap-approvers-<workspaceId>-<env>). */
+  reviewersGroup?: string;
   adminContact?: string;
   apiCall?: ApiCall;
-  /** Optional SQL runner override for unit / contract tests (defaults to OBO `runSqlStatement`). */
+  /** Optional OBO SQL runner override for unit / contract tests (defaults to OBO `runSqlStatement`). */
   runSql?: ReviewSqlRunner;
+  /**
+   * Server-side SP SQL runner executed strictly OUTSIDE `appkit.asUser(req).run(...)` (Contract v4 / M3).
+   * Reads `<catalog>.cap_evals.faithfulness_item_meta` as the app's own SP (`local.admin_app_sp`), never OBO.
+   */
+  spRunSql?: ReviewSqlRunner;
+  /** Server-side warning logger for fail-closed item-meta failures. */
+  logWarn?: (message: string) => void;
   now?: () => number;
   uuid?: () => string;
 }
@@ -232,21 +247,51 @@ function parseAnswerRow(row: (string | null)[]): StoredReviewAnswerEvent | null 
   };
 }
 
-function computeCellFromTrial(arm: string, reward: number | null): ReviewSamplingCell | undefined {
-  if (reward === null) return undefined;
-  const passed = reward >= 1;
-  const lowerArm = arm.trim().toLowerCase();
-  const isCurrent = lowerArm === 'current' || lowerArm === 'baseline' || lowerArm === 'control';
-  if (isCurrent) return passed ? 'curr_pass' : 'curr_fail';
-  return passed ? 'cand_pass' : 'cand_fail';
+export function parseSamplingCell(raw: string | null | undefined): ReviewSamplingCell | undefined {
+  if (!raw) return undefined;
+  const lower = raw.trim().toLowerCase();
+  if (lower === 'cand_pass' || lower === 'cand_fail' || lower === 'curr_pass' || lower === 'curr_fail') {
+    return lower;
+  }
+  const slashIdx = lower.lastIndexOf('/');
+  if (slashIdx > 0) {
+    const setupPart = lower.slice(0, slashIdx).trim();
+    const outcomePart = lower.slice(slashIdx + 1).trim();
+    if (outcomePart === 'pass' || outcomePart === 'fail') {
+      const isCurrent = setupPart === 'current' || setupPart === 'baseline' || setupPart === 'control';
+      if (isCurrent) return outcomePart === 'pass' ? 'curr_pass' : 'curr_fail';
+      return outcomePart === 'pass' ? 'cand_pass' : 'cand_fail';
+    }
+  }
+  return undefined;
+}
+
+function parseScrubTermsJson(raw: string | null | undefined): string[] | null {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return null;
+    const out: string[] = [];
+    for (const entry of parsed) {
+      if (typeof entry !== 'string') continue;
+      const trimmed = entry.trim();
+      if (trimmed.length > 0) out.push(trimmed);
+    }
+    return out;
+  } catch {
+    return null;
+  }
 }
 
 export class OboSqlReviewStore implements ReviewStore {
   readonly kind = 'obo_sql' as const;
   private readonly catalog: string;
   private readonly warehouse: string;
+  private readonly reviewersGroup: string;
   private readonly adminContact: string;
   private readonly runSql: ReviewSqlRunner;
+  private readonly spRunSql?: ReviewSqlRunner;
+  private readonly logWarn: (message: string) => void;
   private readonly now: () => number;
   private readonly uuid: () => string;
 
@@ -259,10 +304,13 @@ export class OboSqlReviewStore implements ReviewStore {
     }
     this.catalog = config.catalog.trim();
     this.warehouse = config.warehouse.trim();
+    this.reviewersGroup = config.reviewersGroup?.trim() ?? '';
     this.adminContact = config.adminContact?.trim() || 'your Command Center admin';
     const apiCall = config.apiCall ?? databricksRequest;
     this.runSql =
       config.runSql ?? ((statement, params = {}) => runSqlStatement(this.warehouse, statement, params, apiCall));
+    this.spRunSql = config.spRunSql;
+    this.logWarn = config.logWarn ?? ((msg) => console.warn(msg));
     this.now = config.now ?? (() => Date.now());
     this.uuid = config.uuid ?? (() => crypto.randomUUID());
   }
@@ -275,14 +323,39 @@ export class OboSqlReviewStore implements ReviewStore {
     return `${this.catalog}.${FAITHFULNESS_ANSWERS_TABLE}`;
   }
 
-  private get trialsTable(): string {
-    return `${this.catalog}.${HARBOR_TRIALS_TABLE}`;
+  private get itemMetaTable(): string {
+    return `${this.catalog}.${FAITHFULNESS_ITEM_META_TABLE}`;
   }
 
-  private async resolveCurrentUser(): Promise<string> {
-    const rows = await this.runSql('SELECT current_user()');
-    const raw = (rows[0]?.[0] ?? '').trim();
-    return normalizeHumanIdentity(raw);
+  /**
+   * S2: `isReviewer` means read-only OBO membership in the configured reviewers group
+   * (`is_account_group_member(:group)` — same verified OBO pattern as `broker.ts:955-985`,
+   * because Databricks Apps OBO tokens have no SCIM scope and UC account groups are invisible
+   * to workspace SCIM), NEVER "can SELECT both tables". Fails closed when unconfigured or for SPs.
+   */
+  private async resolveReviewerIdentity(): Promise<{ viewerAnsweredBy: string; isReviewer: boolean }> {
+    if (!this.reviewersGroup) {
+      return { viewerAnsweredBy: '', isReviewer: false };
+    }
+    const rows = await this.runSql('SELECT current_user() AS viewer, is_account_group_member(:group) AS is_member', {
+      group: this.reviewersGroup,
+    });
+    const rawUser = (rows[0]?.[0] ?? '').trim();
+    if (!rawUser || SP_UUID_RE.test(rawUser)) {
+      return { viewerAnsweredBy: '', isReviewer: false };
+    }
+    const rawMember: unknown = rows[0]?.[1];
+    const normMember =
+      typeof rawMember === 'boolean'
+        ? rawMember
+        : typeof rawMember === 'string'
+          ? rawMember.trim().toLowerCase()
+          : null;
+    const isReviewer = normMember === true || normMember === 'true';
+    return {
+      viewerAnsweredBy: normalizeHumanIdentity(rawUser),
+      isReviewer,
+    };
   }
 
   private async loadAnswerEventsForSample(sampleKey: string): Promise<StoredReviewAnswerEvent[]> {
@@ -340,64 +413,93 @@ LIMIT 1`.trim();
   }
 
   /**
-   * Server-side-only enrichment from `cap_evals.harbor_trials` to obtain WP2.1 cell metadata
-   * (`setup x grader`) and the measurement's own distinguishing scrub terms (harness, model,
-   * variant, run_id, trial_id, comparison). Fails open to empty map if the reviewer doesn't hold
-   * `SELECT` on `harbor_trials` (non-admin reviewers only need `faithfulness_review` + `faithfulness_answers`).
+   * Contract v4 §6D / M3: reads `<catalog>.cap_evals.faithfulness_item_meta`
+   * (`sample_key, cell, scrub_terms_json, created_at`) strictly server-side using the app's own
+   * SP identity (`spRunSql`, invoked OUTSIDE `appkit.asUser(req).run(...)`).
+   *
+   * Security invariants:
+   * - NEVER reads raw eval trial tables, and NEVER runs OBO as the signed-in reviewer.
+   * - Treats `sample_key` as completely opaque (never computes HMAC/hash of `trial_id`).
+   * - Fails CLOSED when `spRunSql` is unconfigured, errors, or returns malformed `scrub_terms_json`.
    */
-  private async loadServerOnlyTrialMetadata(): Promise<{
-    bySampleKey: Map<string, { cell?: ReviewSamplingCell; graderPassed?: boolean; terms: string[] }>;
-    globalTerms: string[];
-  }> {
-    const bySampleKey = new Map<string, { cell?: ReviewSamplingCell; graderPassed?: boolean; terms: string[] }>();
-    const globalTermSet = new Set<string>();
-    try {
-      const sql = `
-SELECT
-  substring(sha2(concat('faithfulness:', trial_id), 256), 1, 32) AS sample_key,
-  run_id,
-  trial_id,
-  harness,
-  model,
-  variant,
-  reward,
-  try_element_at(labels, 'comparison') AS comparison_id,
-  try_element_at(labels, 'arm') AS arm_label
-FROM ${this.trialsTable}
-ORDER BY started_at DESC
-LIMIT 2000`.trim();
-      const rows = await this.runSql(sql);
-      for (const r of rows) {
-        const sampleKey = (r[0] ?? '').trim();
-        const runId = (r[1] ?? '').trim();
-        const trialId = (r[2] ?? '').trim();
-        const harness = (r[3] ?? '').trim();
-        const model = (r[4] ?? '').trim();
-        const variant = (r[5] ?? '').trim();
-        const reward = r[6] !== null && r[6] !== undefined && r[6] !== '' ? Number(r[6]) : null;
-        const comparisonId = (r[7] ?? '').trim();
-        const armLabel = (r[8] ?? '').trim();
+  async loadItemMeta(sampleKeys: ReadonlyArray<string>): Promise<ReviewItemMetaResult> {
+    const uniqueKeys = Array.from(new Set(sampleKeys.map((k) => k.trim()).filter(Boolean)));
+    if (uniqueKeys.length === 0) {
+      return { ok: true, bySampleKey: new Map(), globalTerms: [] };
+    }
+    if (!this.spRunSql) {
+      this.logWarn(
+        '[review] faithfulness_item_meta SP reader is not configured; refusing to serve un-scrubbed items (fail closed)'
+      );
+      return {
+        ok: false,
+        reason: 'unavailable',
+        message: 'Server-side SP review metadata reader is not configured.',
+      };
+    }
 
-        const terms = [runId, trialId, harness, model, variant, comparisonId, armLabel].filter((t) => t.length >= 4);
-        for (const t of terms) globalTermSet.add(t);
-        if (sampleKey) {
-          bySampleKey.set(sampleKey, {
-            cell: computeCellFromTrial(armLabel || variant, Number.isFinite(reward) ? reward : null),
-            graderPassed: Number.isFinite(reward) ? (reward as number) >= 1 : undefined,
-            terms,
-          });
+    const bySampleKey = new Map<string, ReviewItemMetaEntry>();
+    const globalTermSet = new Set<string>();
+
+    try {
+      for (let offset = 0; offset < uniqueKeys.length; offset += META_QUERY_CHUNK_SIZE) {
+        const chunk = uniqueKeys.slice(offset, offset + META_QUERY_CHUNK_SIZE);
+        const params: Record<string, string> = {};
+        const placeholders: string[] = [];
+        for (let i = 0; i < chunk.length; i++) {
+          const name = `k${i}`;
+          params[name] = chunk[i];
+          placeholders.push(`:${name}`);
+        }
+        const sql = `
+SELECT
+  sample_key,
+  cell,
+  scrub_terms_json,
+  CAST(created_at AS STRING) AS created_at
+FROM ${this.itemMetaTable}
+WHERE sample_key IN (${placeholders.join(', ')})
+ORDER BY created_at ASC`.trim();
+        const rows = await this.spRunSql(sql, params);
+        for (const r of rows) {
+          const sampleKey = (r[0] ?? '').trim();
+          if (!sampleKey) continue;
+          const terms = parseScrubTermsJson(r[2]);
+          if (terms === null) {
+            this.logWarn(
+              `[review] invalid scrub_terms_json in faithfulness_item_meta for sample_key ${sampleKey.slice(0, 12)}…; withholding item (fail closed)`
+            );
+            bySampleKey.delete(sampleKey);
+            continue;
+          }
+          const cell = parseSamplingCell(r[1]);
+          for (const t of terms) globalTermSet.add(t);
+          bySampleKey.set(sampleKey, { cell, terms });
         }
       }
-    } catch {
-      // Non-admin reviewers may not hold SELECT on harbor_trials; scrubbers still apply generic + record terms.
+      return { ok: true, bySampleKey, globalTerms: Array.from(globalTermSet) };
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      this.logWarn(`[review] faithfulness_item_meta SP query failed (${detail}); failing closed`);
+      if (isTableNotFoundError(err)) {
+        return {
+          ok: false,
+          reason: 'not_found',
+          message: 'Review item-metadata table is not initialized in this workspace.',
+        };
+      }
+      return {
+        ok: false,
+        reason: 'unavailable',
+        message: detail || 'Failed to read review item metadata.',
+      };
     }
-    return { bySampleKey, globalTerms: Array.from(globalTermSet) };
   }
 
   async loadQueueSnapshot(queue: string): Promise<ReviewStoreReadResult<ReviewQueueSnapshot>> {
     try {
-      const viewerAnsweredBy = await this.resolveCurrentUser();
-      if (!viewerAnsweredBy) {
+      const { viewerAnsweredBy, isReviewer } = await this.resolveReviewerIdentity();
+      if (!viewerAnsweredBy || !isReviewer) {
         return { ok: false, reason: 'not_reviewer', ask: this.adminContact };
       }
 
@@ -433,12 +535,8 @@ ORDER BY answered_at ASC, answer_id ASC`.trim();
 
       const [reviewRows, answerRows] = await Promise.all([this.runSql(reviewSql), this.runSql(answersSql, { queue })]);
 
-      const { bySampleKey: trialMeta, globalTerms } = await this.loadServerOnlyTrialMetadata();
-
       const eventsBySample = new Map<string, StoredReviewAnswerEvent[]>();
-      const measuredSecondsHistory: number[] = [];
       const weekStartMs = currentUtcWeekStartMs(this.now());
-      let weeklyDone = 0;
 
       for (const row of answerRows) {
         const ev = parseAnswerRow(row);
@@ -446,19 +544,19 @@ ORDER BY answered_at ASC, answer_id ASC`.trim();
         const list = eventsBySample.get(ev.sampleKey) ?? [];
         list.push(ev);
         eventsBySample.set(ev.sampleKey, list);
-
-        if (ev.eventKind === 'answer' && isHumanAnsweredBy(ev.answeredBy)) {
-          if (ev.secondsOnItem !== null && ev.secondsOnItem > 0) {
-            measuredSecondsHistory.push(ev.secondsOnItem);
-          }
-          const ts = Date.parse(ev.answeredAt);
-          if (Number.isFinite(ts) && ts >= weekStartMs) {
-            weeklyDone += 1;
-          }
-        }
       }
 
-      const items: InternalReviewItem[] = [];
+      const parsedRows: Array<{
+        sampleKey: string;
+        repo: string;
+        rawInstruction: string;
+        rawDiff: string;
+        changedFilesHint: Array<{ status?: string; path?: string }>;
+        queuedAt: string;
+        questionPrompt: string | null;
+        suiteLabel: string | null;
+        allEvents: StoredReviewAnswerEvent[];
+      }> = [];
       let suiteLabel: string | null = null;
       let questionPrompt: string | null = null;
       const seenSampleKeys = new Set<string>();
@@ -508,23 +606,36 @@ ORDER BY answered_at ASC, answer_id ASC`.trim();
         );
         const answerEvents = eventsBySample.get(sampleKey) ?? [];
         const allEvents = [...legacyEvents, ...answerEvents];
+        eventsBySample.set(sampleKey, allEvents);
 
-        const meta = trialMeta.get(sampleKey);
-        items.push({
-          itemId: sampleKey,
-          queue,
+        parsedRows.push({
+          sampleKey,
           repo,
-          request: rawInstruction,
-          files: parseUnifiedDiffToFiles(rawDiff, changedFilesHint),
+          rawInstruction,
+          rawDiff,
+          changedFilesHint,
           queuedAt,
-          cell: meta?.cell,
-          graderPassed: meta?.graderPassed,
-          scrubTerms: meta?.terms ?? [],
           questionPrompt: typeof inputs.question_prompt === 'string' ? inputs.question_prompt : null,
           suiteLabel: typeof inputs.suite_label === 'string' ? inputs.suite_label : null,
-          events: allEvents,
+          allEvents,
         });
       }
+
+      // S3: count distinct items, never raw append-only events, for week.done and measuredSecondsHistory.
+      const { weeklyDone, measuredSecondsHistory } = summarizeDistinctItemMetrics(eventsBySample, weekStartMs);
+
+      const items: InternalReviewItem[] = parsedRows.map((r) => ({
+        itemId: r.sampleKey,
+        queue,
+        repo: r.repo,
+        request: r.rawInstruction,
+        files: parseUnifiedDiffToFiles(r.rawDiff, r.changedFilesHint),
+        queuedAt: r.queuedAt,
+        scrubTerms: [],
+        questionPrompt: r.questionPrompt,
+        suiteLabel: r.suiteLabel,
+        events: r.allEvents,
+      }));
 
       const openCount = items.filter((item) => !reduceItemHumanState(item.events).closed).length;
 
@@ -545,7 +656,7 @@ ORDER BY answered_at ASC, answer_id ASC`.trim();
           isReviewer: true,
           unassignedPending: 0,
           items,
-          scrubTerms: globalTerms,
+          scrubTerms: [],
         },
       };
     } catch (err) {
@@ -565,8 +676,8 @@ ORDER BY answered_at ASC, answer_id ASC`.trim();
 
   async saveAnswer(input: ReviewAnswerWriteInput): Promise<ReviewStoreSaveAnswerResult> {
     try {
-      const viewerAnsweredBy = await this.resolveCurrentUser();
-      if (!viewerAnsweredBy) {
+      const { viewerAnsweredBy, isReviewer } = await this.resolveReviewerIdentity();
+      if (!viewerAnsweredBy || !isReviewer) {
         return { ok: false, reason: 'not_reviewer', ask: this.adminContact };
       }
 
@@ -648,8 +759,8 @@ INSERT INTO ${this.answersTable} (
 
   async saveSkip(input: ReviewSkipWriteInput): Promise<ReviewStoreSaveSkipResult> {
     try {
-      const viewerAnsweredBy = await this.resolveCurrentUser();
-      if (!viewerAnsweredBy) {
+      const { viewerAnsweredBy, isReviewer } = await this.resolveReviewerIdentity();
+      if (!viewerAnsweredBy || !isReviewer) {
         return { ok: false, reason: 'not_reviewer', ask: this.adminContact };
       }
 

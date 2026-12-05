@@ -378,6 +378,9 @@ export function formatFaithfulnessLevelsSuffix(s: ParsedFaithfulnessSetup): stri
 export function formatFaithfulnessSetupLine(s: ParsedFaithfulnessSetup): string {
   const answerWord = s.human === 1 ? 'answer' : 'answers';
   const suffix = formatFaithfulnessLevelsSuffix(s);
+  if (s.cutoff === 'mismatch') {
+    return `Grader vs reviewer: hidden because the measurement cutoff does not match the pre-registered plan (${count(s.human)} human ${answerWord})${suffix}`;
+  }
   if (s.measured && s.fpCi) {
     const fnPart =
       s.fn.denom > 0 && s.fnCi

@@ -356,5 +356,21 @@ describe('value-statement (WP5.2 & D6)', () => {
     ).toBe(false);
     expect(parseFaithfulnessLabel('37/40 agreed (92.5%)').met).toBe(false);
     expect(evaluateValueStatementD6(makeRow({ card_faithfulness: '37/40 agreed (92.5%)' })).eligible).toBe(false);
+
+    // 7) S4: cutoff=mismatch fails closed, hides fp/fn figures, and explains why
+    const cutoffMismatch =
+      'setup=candidate;sampled=40;human=34;unsure=3;unanswered=3;automated=0;fp=2/20;fp_ci=0.01-0.32;fn=1/14;fn_ci=0.00-0.34;cutoff=mismatch;levels=18/9/5/2';
+    const parsedMismatch = parseFaithfulnessLabel(cutoffMismatch);
+    expect(parsedMismatch.valid).toBe(true);
+    expect(parsedMismatch.met).toBe(false);
+    const d6Mismatch = evaluateValueStatementD6(makeRow({ card_faithfulness: cutoffMismatch }));
+    expect(d6Mismatch.eligible).toBe(false);
+    expect(d6Mismatch.rows.row2Faithful.ok).toBe(false);
+    expect(d6Mismatch.rows.row2Faithful.detail).toContain('hidden because the measurement cutoff does not match');
+    expect(d6Mismatch.rows.row2Faithful.detail).not.toContain('2/20');
+    expect(d6Mismatch.rows.row2Faithful.detail).not.toContain('1/14');
+    expect(d6Mismatch.rows.row2Faithful.detail).not.toContain('0.01');
+    expect(d6Mismatch.rows.row2Faithful.detail).not.toContain('false passes');
+    expect(d6Mismatch.rows.row2Faithful.detail).not.toContain('false fails');
   });
 });

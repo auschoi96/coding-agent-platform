@@ -15,7 +15,7 @@ import {
 } from './kit';
 import type { ServicesResponse } from '../shared/cc-types';
 import { registerChanges } from './changes';
-import { registerWorkspaceStatus } from './install-record';
+import { databricksRequest, registerWorkspaceStatus, runSqlStatement } from './install-record';
 import { registerBenchmarks } from './benchmarks';
 import { registerDraftRoutes } from './draft';
 import { registerViewerReadiness } from './viewer-readiness';
@@ -135,7 +135,9 @@ createApp({
       registerWarmup(app, asUser, { warehouse }); // II-3: lightweight SELECT 1 warehouse warm-up on app open
       registerActionRoutes(app, asUser, { ...env, warehouse }); // Release L: Closed App Actions Broker
       registerPartsRoutes(app, asUser, { ...env, warehouse }, { spApiCall: (_m, path, query) => get(path, query) }); // Item 9: Parts & access
-      registerReviewRoutes(app, asUser, { ...env, warehouse }); // Release Y: Blind human review flow (/review, OBO SQL only)
+      const spRunSql = (statement: string, params: Record<string, string> = {}) =>
+        runSqlStatement(warehouse, statement, params, databricksRequest);
+      registerReviewRoutes(app, asUser, { ...env, warehouse }, { spRunSql }); // Release Y: Blind human review flow (/review, OBO SQL + SP item-meta only)
     });
   },
 }).catch(console.error);

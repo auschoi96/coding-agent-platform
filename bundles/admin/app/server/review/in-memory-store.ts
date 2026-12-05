@@ -16,11 +16,13 @@ import {
 import {
   currentUtcWeekStartMs,
   evaluateAnswerWriteRules,
-  isHumanAnsweredBy,
   normalizeHumanIdentity,
   reduceItemHumanState,
+  summarizeDistinctItemMetrics,
   type InternalReviewItem,
   type ReviewAnswerWriteInput,
+  type ReviewItemMetaEntry,
+  type ReviewItemMetaResult,
   type ReviewQueueSnapshot,
   type ReviewSkipWriteInput,
   type ReviewStore,
@@ -43,6 +45,10 @@ export interface InMemoryQueueSeed {
   nextSampleNote?: string | null;
   measuredSecondsHistory?: number[];
   scrubTerms?: string[];
+  /** Test-only hook: sample keys intentionally missing from `faithfulness_item_meta` (to verify fail-closed). */
+  missingMetaSampleKeys?: string[];
+  /** Test-only hook: simulate SP `faithfulness_item_meta` read failure. */
+  itemMetaError?: { reason: 'not_found' | 'unavailable'; message: string } | null;
   items: InternalReviewItem[];
 }
 
@@ -70,6 +76,8 @@ export class InMemoryReviewStore implements ReviewStore {
         nextSampleNote: seed.nextSampleNote ?? null,
         measuredSecondsHistory: [...(seed.measuredSecondsHistory ?? [])],
         scrubTerms: [...(seed.scrubTerms ?? [])],
+        missingMetaSampleKeys: [...(seed.missingMetaSampleKeys ?? [])],
+        itemMetaError: seed.itemMetaError ?? null,
         items: seed.items.map((item) => ({ ...item, events: [...item.events] })),
       });
     }
@@ -110,17 +118,14 @@ export class InMemoryReviewStore implements ReviewStore {
     }
 
     const weekStartMs = currentUtcWeekStartMs(this.now());
-    let dynamicWeekly = 0;
-    const dynamicSeconds: number[] = [];
+    const eventsBySample = new Map<string, StoredReviewAnswerEvent[]>();
     for (const item of cfg.items) {
-      for (const ev of item.events) {
-        if (ev.eventKind === 'answer' && isHumanAnsweredBy(ev.answeredBy)) {
-          const ts = Date.parse(ev.answeredAt);
-          if (Number.isFinite(ts) && ts >= weekStartMs) dynamicWeekly += 1;
-          if (ev.secondsOnItem !== null && ev.secondsOnItem > 0) dynamicSeconds.push(ev.secondsOnItem);
-        }
-      }
+      eventsBySample.set(item.itemId, item.events);
     }
+    const { weeklyDone: dynamicWeekly, measuredSecondsHistory: dynamicSeconds } = summarizeDistinctItemMetrics(
+      eventsBySample,
+      weekStartMs
+    );
 
     const openCount = cfg.items.filter((i) => !reduceItemHumanState(i.events).closed).length;
     const unassignedPending = cfg.reviewers.length === 0 ? openCount : 0;
@@ -145,6 +150,26 @@ export class InMemoryReviewStore implements ReviewStore {
         scrubTerms: [...cfg.scrubTerms],
       },
     });
+  }
+
+  loadItemMeta(sampleKeys: ReadonlyArray<string>): Promise<ReviewItemMetaResult> {
+    const bySampleKey = new Map<string, ReviewItemMetaEntry>();
+    const globalTermSet = new Set<string>();
+    const requested = new Set(sampleKeys);
+    for (const cfg of this.queues.values()) {
+      if (cfg.itemMetaError) {
+        return Promise.resolve({ ok: false, reason: cfg.itemMetaError.reason, message: cfg.itemMetaError.message });
+      }
+      const missing = new Set(cfg.missingMetaSampleKeys);
+      for (const t of cfg.scrubTerms) globalTermSet.add(t);
+      for (const item of cfg.items) {
+        if (!requested.has(item.itemId) || missing.has(item.itemId)) continue;
+        const terms = [...(item.scrubTerms ?? []), ...cfg.scrubTerms];
+        for (const t of terms) globalTermSet.add(t);
+        bySampleKey.set(item.itemId, { cell: item.cell, terms });
+      }
+    }
+    return Promise.resolve({ ok: true, bySampleKey, globalTerms: Array.from(globalTermSet) });
   }
 
   saveAnswer(input: ReviewAnswerWriteInput): Promise<ReviewStoreSaveAnswerResult> {

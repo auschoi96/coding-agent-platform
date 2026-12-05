@@ -19,8 +19,10 @@ import {
   DIFF_TOTAL_CHANGED_LIMIT,
   MAX_NOTE_LENGTH,
   MAX_SECONDS_ON_ITEM,
+  REVIEW_ANSWER_ACTION,
   REVIEW_ANSWER_VALUE_SET,
   REVIEW_REASON_TAG_ID_SET,
+  REVIEW_SKIP_ACTION,
   answerOpensReasons,
   type BlindReviewItem,
   type ReviewAnswerResponse,
@@ -32,7 +34,8 @@ import {
   type ReviewSkipReason,
   type ReviewSummaryResponse,
 } from '../shared/review-types';
-import { PLAIN_CATALOG_RE, type ApiCall, type AsUser } from './install-record';
+import { requestProblem } from './change-binding';
+import { PLAIN_CATALOG_RE, databricksRequest, runSqlStatement, type ApiCall, type AsUser } from './install-record';
 import type { KitEnv } from './kit';
 import { OboSqlReviewStore, type ReviewSqlRunner } from './review/adapter';
 import {
@@ -186,7 +189,17 @@ export interface ReviewRoutesDeps {
   /** Explicit store override (used in tests ONLY; production builds `OboSqlReviewStore`). */
   store?: ReviewStore;
   apiCall?: ApiCall;
+  /** Optional OBO SQL runner override for unit/contract tests. */
   runSql?: ReviewSqlRunner;
+  /**
+   * Server-side SP SQL runner invoked strictly OUTSIDE `asUser(req, ...)` (Contract v4 / M3).
+   * In production (`server.ts`), calls `runSqlStatement` on `getExecutionContext().client` outside `asUser`.
+   */
+  spRunSql?: ReviewSqlRunner;
+  /** Configured UC account group whose members may review (S2; defaults to cap-approvers-<workspaceId>-<target>). */
+  reviewersGroup?: string;
+  /** Server-side warning logger for fail-closed item-meta failures. */
+  logWarn?: (message: string) => void;
   adminContact?: string;
   now?: () => number;
   rng?: () => number;
@@ -194,6 +207,20 @@ export interface ReviewRoutesDeps {
 
 export interface ReviewEnvConfig extends KitEnv {
   warehouse: string;
+  reviewersGroup?: string;
+}
+
+const TARGET_ENV_RE = /^[A-Za-z0-9_-]{1,32}$/;
+
+function resolveReviewersGroup(env: ReviewEnvConfig, override?: string): string {
+  const explicit = override?.trim() || env.reviewersGroup?.trim() || '';
+  if (explicit) return explicit;
+  const wsId = env.workspaceId?.trim() ?? '';
+  const target = env.target?.trim() ?? '';
+  if (/^[0-9]+$/.test(wsId) && TARGET_ENV_RE.test(target)) {
+    return `cap-approvers-${wsId}-${target}`;
+  }
+  return '';
 }
 
 function parseQueueSlug(raw: unknown): string | null {
@@ -227,6 +254,7 @@ export function registerReviewRoutes(
   deps: ReviewRoutesDeps = {}
 ): boolean {
   let store: ReviewStore;
+  const logWarn = deps.logWarn ?? ((msg: string) => console.warn(msg));
   if (deps.store) {
     store = deps.store;
   } else {
@@ -235,12 +263,20 @@ export function registerReviewRoutes(
     if (!hasValidCatalog || !hasWarehouse) {
       return false;
     }
+    const warehouse = env.warehouse.trim();
+    // Contract v4 / M3: SP SQL runner runs strictly OUTSIDE `asUser(req, ...)` via `getExecutionContext().client`.
+    const spRunSql: ReviewSqlRunner =
+      deps.spRunSql ??
+      ((statement, params = {}) => runSqlStatement(warehouse, statement, params, deps.apiCall ?? databricksRequest));
     store = new OboSqlReviewStore({
       catalog: env.catalog,
-      warehouse: env.warehouse,
+      warehouse,
+      reviewersGroup: resolveReviewersGroup(env, deps.reviewersGroup),
       adminContact: deps.adminContact,
       apiCall: deps.apiCall,
       runSql: deps.runSql,
+      spRunSql,
+      logWarn,
       now: deps.now,
     });
   }
@@ -294,7 +330,37 @@ export function registerReviewRoutes(
 
       const snap = result.data;
       const nowMs = now();
-      const eligible = snap.items.filter((item) => isItemEligibleForViewer(item, snap.viewerAnsweredBy, nowMs));
+      const rawEligible = snap.items.filter((item) => isItemEligibleForViewer(item, snap.viewerAnsweredBy, nowMs));
+      let eligible = rawEligible;
+      if (rawEligible.length > 0) {
+        // Contract v4.1 / M3: read `faithfulness_item_meta` strictly OUTSIDE `asUser(req, ...)` as app SP (fail closed).
+        const metaRes = await store.loadItemMeta(rawEligible.map((item) => item.itemId));
+        if (!metaRes.ok) {
+          if (metaRes.reason === 'not_found') {
+            res.status(404).json({ error: metaRes.message });
+            return;
+          }
+          logWarn(`[review] /summary failing closed: ${metaRes.message}`);
+          res.status(503).json({
+            reason: 'meta_unavailable',
+            error: "Reviews aren't available right now",
+            nextAction: 'Retry in a moment.',
+          });
+          return;
+        }
+        eligible = rawEligible.filter((item) => metaRes.bySampleKey.has(item.itemId));
+        if (eligible.length === 0) {
+          logWarn(
+            `[review] /summary failing closed: 0 of ${rawEligible.length} eligible items have faithfulness_item_meta`
+          );
+          res.status(503).json({
+            reason: 'meta_unavailable',
+            error: "Reviews aren't available right now",
+            nextAction: 'Retry in a moment.',
+          });
+          return;
+        }
+      }
       const batchCount = Math.min(DEFAULT_SITTING_SIZE, eligible.length);
       const { estimateMinutes, estimateBasis } = computeReviewEstimate(batchCount, snap.measuredSecondsHistory);
 
@@ -321,7 +387,7 @@ export function registerReviewRoutes(
         unassignedPending: snap.unassignedPending,
         estimateMinutes,
         estimateBasis,
-        needsMoreAnswers: snap.needsMoreAnswers,
+        needsMoreAnswers: eligible.length,
         unsureRate: totalAnswered > 0 ? { unsure: unsureCount, total: totalAnswered, requestUnclearCount } : null,
         week: { done: snap.weeklyDone, target: snap.weeklyTarget },
       };
@@ -331,7 +397,7 @@ export function registerReviewRoutes(
     }
   });
 
-  // Contract v3 §2: GET /api/cc/review/sitting?queue=<queue>&size=5
+  // Contract v4 §2: GET /api/cc/review/sitting?queue=<queue>&size=5
   app.get('/api/cc/review/sitting', async (req: Request, res: Response) => {
     const queue = parseQueueSlug(req.query?.queue);
     if (!queue) {
@@ -353,10 +419,54 @@ export function registerReviewRoutes(
 
       const snap = result.data;
       const nowMs = now();
-      const eligible = snap.items.filter((item) => isItemEligibleForViewer(item, snap.viewerAnsweredBy, nowMs));
-      const selected = balanceAndShuffleSitting(eligible, size, rng);
+      const rawEligible = snap.items.filter((item) => isItemEligibleForViewer(item, snap.viewerAnsweredBy, nowMs));
+      const metaEligible: InternalReviewItem[] = [];
+      let allGlobalTerms: string[] = [...snap.scrubTerms];
+
+      if (rawEligible.length > 0) {
+        // Contract v4.1 / M3: read `faithfulness_item_meta` strictly OUTSIDE `asUser(req, ...)` as app SP.
+        // Fail CLOSED: never serve items whose scrub_terms / cell metadata could not be read.
+        const metaRes = await store.loadItemMeta(rawEligible.map((item) => item.itemId));
+        if (!metaRes.ok) {
+          logWarn(`[review] /sitting failing closed: ${metaRes.message}`);
+          res.status(503).json({
+            reason: 'meta_unavailable',
+            error: "Reviews aren't available right now",
+            nextAction: 'Retry in a moment.',
+          });
+          return;
+        }
+        allGlobalTerms = [...snap.scrubTerms, ...metaRes.globalTerms];
+        for (const item of rawEligible) {
+          const meta = metaRes.bySampleKey.get(item.itemId);
+          if (!meta) {
+            logWarn(
+              `[review] withholding item ${item.itemId.slice(0, 12)}…: missing faithfulness_item_meta row (fail closed)`
+            );
+            continue;
+          }
+          metaEligible.push({
+            ...item,
+            cell: meta.cell ?? item.cell,
+            scrubTerms: [...(item.scrubTerms ?? []), ...meta.terms],
+          });
+        }
+        if (metaEligible.length === 0) {
+          logWarn(
+            `[review] /sitting failing closed: 0 of ${rawEligible.length} eligible items have faithfulness_item_meta`
+          );
+          res.status(503).json({
+            reason: 'meta_unavailable',
+            error: "Reviews aren't available right now",
+            nextAction: 'Retry in a moment.',
+          });
+          return;
+        }
+      }
+
+      const selected = balanceAndShuffleSitting(metaEligible, size, rng);
       const projectedItems = selected.map((item) => {
-        const projected = projectBlindReviewItem(item, snap.scrubTerms);
+        const projected = projectBlindReviewItem(item, allGlobalTerms);
         rememberOpaqueId(projected.itemId, item.itemId);
         return projected;
       });
@@ -365,7 +475,7 @@ export function registerReviewRoutes(
         projectedItems.length,
         snap.measuredSecondsHistory
       );
-      const lintedPrompt = lintQuestionPrompt(snap.questionPrompt, { terms: snap.scrubTerms });
+      const lintedPrompt = lintQuestionPrompt(snap.questionPrompt, { terms: allGlobalTerms });
 
       const sittingId = `sit_${crypto.randomUUID()}`;
       const payload: ReviewSittingResponse = {
@@ -383,7 +493,7 @@ export function registerReviewRoutes(
           done: snap.weeklyDone,
           target: snap.weeklyTarget,
         },
-        pendingCount: eligible.length,
+        pendingCount: metaEligible.length,
         ...(snap.nextSampleNote ? { nextSampleNote: snap.nextSampleNote } : {}),
       };
       res.json(payload);
@@ -392,8 +502,13 @@ export function registerReviewRoutes(
     }
   });
 
-  // Contract v3 §3: POST /api/cc/review/answer
+  // Contract v4 §3: POST /api/cc/review/answer
   app.post('/api/cc/review/answer', async (req: Request, res: Response) => {
+    const reqErr = requestProblem(req.header('x-cc-action'), REVIEW_ANSWER_ACTION, Boolean(req.is('application/json')));
+    if (reqErr) {
+      res.status(400).json({ error: reqErr, nextAction: 'Submit review answers from the Command Center UI.' });
+      return;
+    }
     const body = isPlainRecord(req.body) ? req.body : {};
     const sittingId = typeof body.sittingId === 'string' ? body.sittingId.trim() : '';
     const clientItemId = typeof body.itemId === 'string' ? body.itemId.trim() : '';
@@ -521,8 +636,13 @@ export function registerReviewRoutes(
     }
   });
 
-  // Contract v3 §4: POST /api/cc/review/skip
+  // Contract v4 §4: POST /api/cc/review/skip
   app.post('/api/cc/review/skip', async (req: Request, res: Response) => {
+    const reqErr = requestProblem(req.header('x-cc-action'), REVIEW_SKIP_ACTION, Boolean(req.is('application/json')));
+    if (reqErr) {
+      res.status(400).json({ error: reqErr, nextAction: 'Skip review items from the Command Center UI.' });
+      return;
+    }
     const body = isPlainRecord(req.body) ? req.body : {};
     const sittingId = typeof body.sittingId === 'string' ? body.sittingId.trim() : '';
     const clientItemId = typeof body.itemId === 'string' ? body.itemId.trim() : '';
