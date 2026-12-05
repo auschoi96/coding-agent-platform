@@ -884,7 +884,7 @@ describe('E10 value-suites-only filtering, sample size (n), cost, and on_change 
   });
 
   it('WP0.2: excludes value-labelled suites with no recorded sample_seed from headline and lists them under unseededSuites (anti-cherry-picking)', () => {
-    expect(UNSEEDED_VALUE_SUITE_HEADING).toBe('not a value suite yet: no recorded sample');
+    expect(UNSEEDED_VALUE_SUITE_HEADING).toBe('Not a value suite yet: no recorded sample');
     expect(hasRecordedSampleSeed('42')).toBe(true);
     expect(hasRecordedSampleSeed('  ')).toBe(false);
     expect(hasRecordedSampleSeed('')).toBe(false);
@@ -895,7 +895,18 @@ describe('E10 value-suites-only filtering, sample size (n), cost, and on_change 
     expect(isSeededValueSuiteRow({ suite_role: 'value', sample_seed: '   ' })).toBe(false);
     expect(isSeededValueSuiteRow({ suite_role: 'guard', sample_seed: '42' })).toBe(false);
 
-    // 1. Only unseeded value-labelled suites -> state is empty (no value claim), unseededSuites populated
+    // 0. No unseeded suites -> preserves exact approved copy
+    const trulyEmpty = buildValueHeadlineModel({
+      gateRows: [],
+      workTypeChipsBySlug: new Map(),
+      linkedChangeByRunId: new Map(),
+    });
+    expect(trulyEmpty.state).toBe('empty');
+    if (trulyEmpty.state === 'empty') {
+      expect(trulyEmpty.nonValueEmptyCopy).toContain('No value suite has run yet, so this page makes no value claim.');
+    }
+
+    // 1. Only unseeded value-labelled suites -> state is empty (no value claim), unseededSuites populated, W2 copy active
     const onlyUnseeded = buildValueHeadlineModel({
       gateRows: [
         makeRow({
@@ -917,6 +928,11 @@ describe('E10 value-suites-only filtering, sample size (n), cost, and on_change 
       linkedChangeByRunId: new Map(),
     });
     expect(onlyUnseeded.state).toBe('empty');
+    if (onlyUnseeded.state === 'empty') {
+      expect(onlyUnseeded.nonValueEmptyCopy).toContain(
+        'No value suite with a recorded random sample has run yet, so this page makes no value claim.'
+      );
+    }
     expect(onlyUnseeded.unseededSuites.map((s) => s.suiteSlug)).toEqual(['blank-seed', 'unseeded-only']);
 
     // 2. Anti-cherry-picking: an older seeded run cannot rescue a suite whose latest run has no recorded seed

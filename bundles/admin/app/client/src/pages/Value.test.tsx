@@ -964,7 +964,7 @@ describe('ValuePage', () => {
     const panelEHtml = html.slice(html.indexOf('Your metrics'));
     expect(panelEHtml).toContain('Your metrics');
     expect(panelEHtml).toContain(
-      'Named metrics are report-only. The gate judges the pass rate, not this metric. The change is from the previous run of this group.'
+      'Named metrics are report-only. The gate judges the pass rate, not this metric. The change is from the previous seeded run of this group.'
     );
     expect(panelEHtml).toContain('schema&lt;U+200B&gt;_ok');
     expect(panelEHtml).toContain('protein-fold.yaml');
@@ -2084,7 +2084,7 @@ describe('ValuePage', () => {
       </MemoryRouter>
     );
     expect(htmlNoSeed).toContain('data-headline-state="empty"');
-    expect(htmlNoSeed).toContain('not a value suite yet: no recorded sample');
+    expect(htmlNoSeed).toContain('Not a value suite yet: no recorded sample');
     expect(htmlNoSeed).toContain('handpicked.yaml');
     expect(htmlNoSeed).toContain('href="/evals#build-value-suite"');
     expect(htmlNoSeed).not.toContain('data-testid="value-headline-row-handpicked"');
@@ -2987,15 +2987,31 @@ describe('ValuePage', () => {
     );
     expect(unseededOnlyHtml).toContain('data-headline-state="empty"');
     expect(unseededOnlyHtml).toContain('No measured engineering outcome yet.');
+    expect(unseededOnlyHtml).toContain(
+      'No value suite with a recorded random sample has run yet, so this page makes no value claim.'
+    );
+    expect(unseededOnlyHtml).toContain('Only value suites with a recorded sample appear on this page.');
     expect(unseededOnlyHtml).not.toContain('data-testid="value-headline-row-unseeded-val"');
     expect(unseededOnlyHtml).not.toContain('data-testid="home-work-type-bars"');
     expect(unseededOnlyHtml).not.toContain('unseeded_custom_metric');
     expect(unseededOnlyHtml).toContain('data-testid="unseeded-value-suites"');
-    expect(unseededOnlyHtml).toContain('not a value suite yet: no recorded sample');
+    expect(unseededOnlyHtml).toContain('Not a value suite yet: no recorded sample');
     expect(unseededOnlyHtml).toContain('unseeded-val.yaml');
     expect(unseededOnlyHtml).toContain('job-unseeded-99');
-    expect(unseededOnlyHtml).toContain('data-testid="unseeded-value-suite-build-link"');
+    expect(unseededOnlyHtml).not.toContain('data-testid="unseeded-value-suite-build-link"');
+    expect(unseededOnlyHtml).toContain('data-testid="value-headline-build-value-suite"');
     expect(unseededOnlyHtml).toContain('href="/evals#build-value-suite"');
+
+    // W2 branch check: when NO unseeded value suites exist, keep today's approved strings verbatim.
+    queryState.set('value_work_types', ok([]));
+    const noUnseededHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+    expect(noUnseededHtml).toContain('No value suite has run yet, so this page makes no value claim.');
+    expect(noUnseededHtml).toContain('Only suites labelled value appear on this page.');
+    expect(noUnseededHtml).not.toContain('data-testid="unseeded-value-suites"');
 
     // Mixed: one seeded value suite + one unseeded value suite -> headline/bars/metrics count ONLY the seeded suite,
     // while the unseeded suite still surfaces under "not a value suite yet: no recorded sample".
@@ -3086,10 +3102,11 @@ describe('ValuePage', () => {
     expect(barsBlock).toContain('seeded-val.yaml');
     expect(barsBlock).not.toContain('unseeded-val.yaml');
     expect(mixedHtml).toContain('seeded_custom_metric');
+    expect(mixedHtml).toContain('The change is from the previous seeded run of this group.');
     expect(mixedHtml).not.toContain('unseeded_custom_metric');
     expect(mixedHtml).toContain('data-testid="unseeded-value-suites"');
-    expect(mixedHtml).toContain('not a value suite yet: no recorded sample');
+    expect(mixedHtml).toContain('Not a value suite yet: no recorded sample');
     expect(mixedHtml).toContain('unseeded-val.yaml');
-    expect(mixedHtml).toContain('data-testid="unseeded-value-suite-build-link"');
+    expect(mixedHtml).not.toContain('data-testid="unseeded-value-suite-build-link"');
   });
 });

@@ -66,10 +66,14 @@ function formatNonValueCountsClause(counts: ValueNonValueCounts): string {
 }
 
 /**
- * F1 (19:30Z + 20:10Z): Exact empty-state copy sourced from `value_non_value_counts.obo.sql` (all time).
+ * F1 (19:30Z + 20:10Z) + WP0.2 W2 (02:31Z): Exact empty-state copy sourced from `value_non_value_counts.obo.sql` (all time).
+ * When unseeded value-labelled suites exist, specifies "with a recorded random sample"; otherwise preserves the approved copy verbatim.
  */
-export function formatNonValueEmptyCopy(counts: ValueNonValueCounts): string {
-  return `No value suite has run yet, so this page makes no value claim. ${formatNonValueCountsClause(counts)}`;
+export function formatNonValueEmptyCopy(counts: ValueNonValueCounts, hasUnseededSuites = false): string {
+  const lead = hasUnseededSuites
+    ? 'No value suite with a recorded random sample has run yet, so this page makes no value claim.'
+    : 'No value suite has run yet, so this page makes no value claim.';
+  return `${lead} ${formatNonValueCountsClause(counts)}`;
 }
 
 /**
@@ -79,7 +83,7 @@ export function formatNonValuePopulatedCopy(counts: ValueNonValueCounts): string
   return `Only suites labelled value appear here. ${formatNonValueCountsClause(counts)}`;
 }
 
-export const UNSEEDED_VALUE_SUITE_HEADING = 'not a value suite yet: no recorded sample';
+export const UNSEEDED_VALUE_SUITE_HEADING = 'Not a value suite yet: no recorded sample';
 
 export function isValueSuiteRole(
   suiteRole: string | null | undefined,
@@ -621,7 +625,7 @@ export function buildValueHeadlineModel(input: {
     return {
       state: 'empty',
       nonValueCounts,
-      nonValueEmptyCopy: formatNonValueEmptyCopy(nonValueCounts),
+      nonValueEmptyCopy: formatNonValueEmptyCopy(nonValueCounts, unseededSuites.length > 0),
       observedLine,
       unseededSuites,
     };

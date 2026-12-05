@@ -779,7 +779,7 @@ export function ValuePage() {
             <div className="flex items-center gap-2">
               <h3 className="text-[15px] font-semibold leading-snug text-foreground">Your metrics</h3>
               <SourceInfoPopover
-                source="cap_evals.harbor_trials (metric.*). Named metrics are report-only. The gate judges the pass rate, not this metric. The change is from the previous run of this group."
+                source="cap_evals.harbor_trials (metric.*). Named metrics are report-only. The gate judges the pass rate, not this metric. The change is from the previous seeded run of this group."
                 compact
               />
             </div>

@@ -202,16 +202,7 @@ function UnseededValueSuitesNotice({ suites }: { suites: ReadonlyArray<UnseededV
       data-testid="unseeded-value-suites"
       className="rounded-lg border border-warning-line bg-warning-subtle/70 px-3.5 py-2.5 text-xs space-y-1.5"
     >
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="font-semibold text-foreground">{UNSEEDED_VALUE_SUITE_HEADING}</span>
-        <Link
-          to="/evals#build-value-suite"
-          data-testid="unseeded-value-suite-build-link"
-          className="font-medium text-link underline underline-offset-4 hover:opacity-80"
-        >
-          How to build a value suite
-        </Link>
-      </div>
+      <div className="font-semibold text-foreground">{UNSEEDED_VALUE_SUITE_HEADING}</div>
       <ul className="space-y-0.5 text-muted-foreground">
         {suites.map((s) => (
           <li key={s.suite} className="break-words">
@@ -304,7 +295,9 @@ export function ValueHeadlineCard({
                   {model.nonValueEmptyCopy}
                 </p>
                 <p className="text-xs text-muted-foreground" data-testid="value-suites-only-note">
-                  Only suites labelled value appear on this page.
+                  {model.unseededSuites.length > 0
+                    ? 'Only value suites with a recorded sample appear on this page.'
+                    : 'Only suites labelled value appear on this page.'}
                 </p>
                 <UnseededValueSuitesNotice suites={model.unseededSuites} />
                 <div className="flex flex-wrap items-center gap-4 pt-1">
