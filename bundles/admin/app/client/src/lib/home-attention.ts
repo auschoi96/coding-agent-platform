@@ -60,6 +60,14 @@ export interface HomeAttentionFailureCluster {
   session_count: number | null;
 }
 
+export interface HomeAttentionReviewSummary {
+  queue: string;
+  isReviewer: boolean;
+  pendingForViewer: number;
+  unassignedPending: number;
+  estimateMinutes: number | null;
+}
+
 export type AttentionCheckStatus = 'ok' | 'loading' | 'failed' | 'not_permitted';
 
 export interface HomeAttentionCheck {
@@ -121,6 +129,7 @@ export interface HomeAttentionInputs {
   pendingChanges: ReadonlyArray<HomeAttentionPendingChange>;
   spendCap: HomeAttentionSpendCap | null;
   silentHarnesses: ReadonlyArray<HomeAttentionSilentHarness>;
+  reviewSummary?: HomeAttentionReviewSummary | null;
 }
 
 export function buildHomeAttentionItems(inputs: HomeAttentionInputs): AttentionItemData[] {
@@ -283,6 +292,34 @@ export function buildHomeAttentionItems(inputs: HomeAttentionInputs): AttentionI
       linkLabel: 'See fleet sessions',
       to: '/usage?view=fleet',
     });
+  }
+
+  // 8. Blind human reviews waiting (review-flow-spec §1): reviewer deep link OR unassigned-queue admin prompt.
+  const rev = inputs.reviewSummary;
+  if (rev) {
+    if (rev.isReviewer && rev.pendingForViewer > 0) {
+      const n = Math.min(5, rev.pendingForViewer);
+      const mins = rev.estimateMinutes ?? 15;
+      items.push({
+        id: 'reviews-waiting-for-you',
+        severity: 'caution',
+        rank: 45,
+        sentence: `${count(n)} ${n === 1 ? 'review is' : 'reviews are'} waiting for you`,
+        detail: `About ${count(mins)} minutes. Your answers check whether the graders agree with people.`,
+        linkLabel: 'Start reviewing',
+        to: `/review?queue=${encodeURIComponent(rev.queue)}`,
+      });
+    } else if (!rev.isReviewer && rev.unassignedPending > 0) {
+      items.push({
+        id: 'reviews-unassigned',
+        severity: 'caution',
+        rank: 46,
+        sentence: `${count(rev.unassignedPending)} ${rev.unassignedPending === 1 ? 'review is' : 'reviews are'} waiting and no reviewer is assigned`,
+        detail: 'Assign reviewers so human agreement checks can run.',
+        linkLabel: 'Assign reviewers',
+        to: '/catalog?tab=harnesses',
+      });
+    }
   }
 
   return items;

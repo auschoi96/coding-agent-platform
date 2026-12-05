@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { MemoryRouter } from 'react-router';
 import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('@databricks/appkit-ui/react', () => ({
@@ -215,5 +216,59 @@ describe('MeasurementDetailView (Kit §9.4 board-evals-measurement)', () => {
     expect(html).toContain('Unknown');
     expect(html).toContain('canary task passed');
     expect(html).not.toContain('Propose this change');
+  });
+
+  it('review-flow-spec §1 & §4.1: shows Review now link only to reviewers when answers are needed and flags >20% unsure rate', () => {
+    const reviewerHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <MeasurementDetailView
+          row={makeRow()}
+          reviewStatus={{
+            queue: 'faithfulness-review',
+            isReviewer: true,
+            pendingForViewer: 5,
+            unassignedPending: 0,
+            estimateMinutes: 15,
+            estimateBasis: 'seeded',
+            needsMoreAnswers: 14,
+            unsureRate: { unsure: 9, total: 30 },
+          }}
+          promotable={false}
+          canMeasureAgain
+          onBack={vi.fn()}
+          onMeasureAgain={vi.fn()}
+          onProposeChange={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+    expect(reviewerHtml).toContain('Grader agreement: needs 14 more answers');
+    expect(reviewerHtml).toContain('Review now');
+    expect(reviewerHtml).toContain('/review?queue=faithfulness-review');
+    expect(reviewerHtml).toContain('Reviewers were unsure on 9 of 30: the requests may be too vague to judge');
+
+    const nonReviewerHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <MeasurementDetailView
+          row={makeRow()}
+          reviewStatus={{
+            queue: 'faithfulness-review',
+            isReviewer: false,
+            pendingForViewer: 0,
+            unassignedPending: 0,
+            estimateMinutes: null,
+            estimateBasis: 'seeded',
+            needsMoreAnswers: 14,
+            unsureRate: { unsure: 2, total: 30 },
+          }}
+          promotable={false}
+          canMeasureAgain
+          onBack={vi.fn()}
+          onMeasureAgain={vi.fn()}
+          onProposeChange={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+    expect(nonReviewerHtml).not.toContain('Review now');
+    expect(nonReviewerHtml).not.toContain('the requests may be too vague to judge');
   });
 });

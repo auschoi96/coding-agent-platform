@@ -63,6 +63,7 @@ import {
 import type { DraftStartResponse } from '../../../shared/draft-types';
 import { extractMeasurementGroups } from '../../../shared/measurement-group';
 import type { PartsOverviewResponse } from '../../../shared/parts-types';
+import type { ReviewSummaryResponse } from '../../../shared/review-types';
 import { PAGE_PLAIN_COPY } from '../../../shared/tour-content';
 import { NO_PARAMS, useCatalogParams, useJson, useKit, workspaceLink } from '@/lib/kit';
 import {
@@ -332,6 +333,11 @@ export function EvalsPage() {
   const latency = useSwrAnalyticsQuery('eval_arm_latency', params);
   const runMetrics = useSwrAnalyticsQuery('eval_run_metrics', params);
   const partsRes = useJson<PartsOverviewResponse>('/api/cc/parts');
+  const reviewSummaryRes = useJson<ReviewSummaryResponse>('/api/cc/review/summary');
+  const reviewStatus =
+    reviewSummaryRes.data && !Array.isArray(reviewSummaryRes.data) && typeof reviewSummaryRes.data.queue === 'string'
+      ? reviewSummaryRes.data
+      : null;
 
   const latencyByRun = useMemo(() => {
     const map = new Map<string, { p50_sec: number | null; p95_sec: number | null; trial_count: number }>();
@@ -796,6 +802,7 @@ export function EvalsPage() {
         <MeasurementDetailView
           row={selectedRunRow}
           measurementGroup={selectedRunGroup}
+          reviewStatus={reviewStatus}
           latency={latencyByRun.get(selectedRunRow.run_id) ?? null}
           metrics={metricsByRun.get(selectedRunRow.run_id) ?? []}
           promotable={

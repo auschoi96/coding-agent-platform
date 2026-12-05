@@ -200,6 +200,9 @@ export function resolveHubView(
 }
 
 export function topBarInfoFor(pathname: string): { title: string; detail?: string } {
+  if (pathname === '/review' || pathname.startsWith('/review/')) {
+    return { title: 'Review' };
+  }
   if (pathname.startsWith('/changes/') && pathname.length > '/changes/'.length) {
     const raw = pathname.slice('/changes/'.length);
     let detail = raw;

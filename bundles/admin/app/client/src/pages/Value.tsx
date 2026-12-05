@@ -27,6 +27,7 @@ import { count, escapeInvisibleChars, money, pct, shortModel } from '@/lib/forma
 import type { ChangeList } from '@/lib/types';
 import { cn } from '@/lib/utils';
 import type { AppActionsStatusResponse } from '../../../shared/action-types';
+import type { ReviewSummaryResponse } from '../../../shared/review-types';
 
 function Sparkline({ values, className }: { values: number[]; className?: string }) {
   if (values.length < 2) return null;
@@ -107,6 +108,7 @@ export function ValuePage() {
   // Per-check status is tracked explicitly so failures or permission denials never produce a false all-clear.
   const changeSetsList = useSwrJson<ChangeList>('/api/cc/change-sets', 'cc_change_sets');
   const actionsStatus = useSwrJson<AppActionsStatusResponse>('/api/cc/actions/status', 'cc_actions_status');
+  const reviewSummaryRes = useSwrJson<ReviewSummaryResponse>('/api/cc/review/summary', 'cc_review_summary');
 
   const changeRows = useMemo(() => {
     const rows = activeChangeEffects.data ?? [];
@@ -424,6 +426,10 @@ export function ValuePage() {
         : [];
     const clusters = presenceReady && hasSessionReview && !failureClusters.error ? (failureClusters.data ?? []) : [];
     const driftRows = !driftLatest.error ? (driftLatest.data ?? []) : [];
+    const reviewSummary =
+      reviewSummaryRes.data && !reviewSummaryRes.error && typeof reviewSummaryRes.data.queue === 'string'
+        ? reviewSummaryRes.data
+        : null;
 
     return buildHomeAttentionItems({
       services: serviceUsage.error ? [] : adoptionStats.services,
@@ -434,6 +440,7 @@ export function ValuePage() {
       pendingChanges,
       spendCap,
       silentHarnesses: adoption.error ? [] : adoptionStats.silentHarnesses,
+      reviewSummary,
     });
   }, [
     actionsStatus.data,
@@ -451,6 +458,8 @@ export function ValuePage() {
     failureClusters.error,
     hasSessionReview,
     presenceReady,
+    reviewSummaryRes.data,
+    reviewSummaryRes.error,
     serviceUsage.error,
     sessions7d.data,
     sessions7d.error,

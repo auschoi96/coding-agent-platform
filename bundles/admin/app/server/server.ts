@@ -25,6 +25,7 @@ import { registerAssistantRoutes } from './assistant/routes';
 import { registerGettingStarted } from './getting-started';
 import { registerActionRoutes } from './actions/routes';
 import { registerPartsRoutes } from './parts';
+import { registerReviewRoutes } from './review';
 import { StagedSkillStore, registerSkillStagingRoutes } from './skills-staging';
 import { MAX_TASK_JSON_BODY, StagedTaskStore, registerTaskStagingRoutes } from './tasks-staging';
 
@@ -134,6 +135,7 @@ createApp({
       registerWarmup(app, asUser, { warehouse }); // II-3: lightweight SELECT 1 warehouse warm-up on app open
       registerActionRoutes(app, asUser, { ...env, warehouse }); // Release L: Closed App Actions Broker
       registerPartsRoutes(app, asUser, { ...env, warehouse }, { spApiCall: (_m, path, query) => get(path, query) }); // Item 9: Parts & access
+      registerReviewRoutes(app, env); // Release Y: Blind human review flow (/review)
     });
   },
 }).catch(console.error);
