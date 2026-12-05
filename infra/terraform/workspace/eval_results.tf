@@ -1113,9 +1113,8 @@ resource "databricks_grant" "model_service_judge" {
 
 # Append-only log of report-only LLM judge scores (evals/harbor/cap_harbor/judge.py).
 # gate.py's verdict ladder never reads this table. Writers refuse unknown keys and never write test
-# rows. cap_evals.judge_labels (WP3.2) is created/refreshed as a view by cap_harbor.judge over
-# whichever lazy MLflow evaluation datasets (integrity_review, session_review, faithfulness_review)
-# exist in cap_evals (see main.tf for why MLflow datasets cannot be referenced in static TF views).
+# rows. cap_evals.judge_labels (WP3.2) is declared below as a TF-managed VIEW over
+# cap_evals.faithfulness_answers so remove mode and drift checks see it.
 resource "databricks_sql_table" "judge_scores" {
   catalog_name       = local.kit.catalog
   schema_name        = "cap_evals"
@@ -1162,7 +1161,7 @@ resource "databricks_sql_table" "judge_scores" {
     name     = "judge_version_hash"
     type     = "string"
     nullable = false
-    comment  = "12-char SHA-256 frozen over judge_name, prompt_template, model, and schema_version."
+    comment  = "12-char SHA-256 frozen over judge_name, prompt_template, model, backing_model, options, yes_cutoff, and schema_version."
   }
   column {
     name     = "value"
@@ -1217,6 +1216,11 @@ resource "databricks_sql_table" "judge_scores" {
     type     = "timestamp"
     nullable = false
     comment  = "UTC timestamp when the judge scored the record."
+  }
+  column {
+    name    = "response_model"
+    type    = "string"
+    comment = "Backing model identifier returned in the gateway response body (e.g. claude-sonnet-5-5); faithfulness refuses to pool rows whose response_model differs within a measurement."
   }
 
   lifecycle {
@@ -1372,5 +1376,39 @@ resource "databricks_grant" "faithfulness_answers_readers" {
   for_each   = setsubtract(toset(local.kit.eval_readers), toset([local.approvers_group]))
   table      = databricks_sql_table.faithfulness_answers.id
   principal  = each.key
+  privileges = ["SELECT"]
+}
+
+# WP3.2 TF-managed view of human review answers for judge evaluation (audit split fail-closed).
+# Managed by Terraform (never runtime CREATE OR REPLACE VIEW by cap-eval) so remove mode and drift
+# checks see it.
+resource "databricks_sql_table" "judge_labels" {
+  catalog_name    = local.kit.catalog
+  schema_name     = "cap_evals"
+  name            = "judge_labels"
+  table_type      = "VIEW"
+  warehouse_id    = local.kit.warehouse_id
+  comment         = "Human review answers from cap_evals.faithfulness_answers with answered_by, is_human, and fail-closed label_split ('audit'). Managed by Terraform so remove mode and drift checks see it."
+  view_definition = templatefile("${path.module}/eval_results/judge_labels.sql.tftpl", { catalog = local.kit.catalog })
+  depends_on      = [databricks_grant.evals_ci, databricks_sql_table.faithfulness_answers]
+}
+
+resource "databricks_grant" "judge_labels_eval" {
+  table      = databricks_sql_table.judge_labels.id
+  principal  = data.databricks_service_principal.eval.application_id
+  privileges = ["SELECT"]
+}
+
+resource "databricks_grant" "judge_labels_readers" {
+  for_each   = toset(local.kit.eval_readers)
+  table      = databricks_sql_table.judge_labels.id
+  principal  = each.key
+  privileges = ["SELECT"]
+}
+
+resource "databricks_grant" "judge_labels_approvers" {
+  count      = contains(local.kit.eval_readers, local.approvers_group) ? 0 : 1
+  table      = databricks_sql_table.judge_labels.id
+  principal  = local.approvers_group
   privileges = ["SELECT"]
 }

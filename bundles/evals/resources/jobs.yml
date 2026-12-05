@@ -1445,9 +1445,9 @@ resources:
       description: >-
         Report-only LLM judge scorer (WP3.1 + WP3.6 + WP3.2, evals/harbor/cap_harbor/judge.py). Judges are optional,
         off by default (enabled defaults to false, dry_run defaults to true), and report-only: gate.py's verdict ladder
-        never reads cap_evals.judge_scores. Calls <catalog>.cap_gateway.cap_judge at temperature 0, strips setup/model/run
-        identifiers, runs injection canaries first (blocking any judge version that passes a canary), marks records missing
-        image/PDF content as not_judgeable (gap 50), and refreshes <catalog>.cap_evals.judge_labels. Manual only.
+        never reads cap_evals.judge_scores. Calls <catalog>.cap_gateway.cap_judge via /ai-gateway/anthropic/v1/messages
+        at temperature 0, strips setup/model/run identifiers, runs injection canaries first (blocking any judge version
+        that passes a canary), and marks records missing image/PDF content as not_judgeable (gap 50). Manual only.
       run_as:
         service_principal_name: ${var.eval_application_id}
       max_concurrent_runs: 1
@@ -1458,6 +1458,8 @@ resources:
           default: "faithfulness_verdict"
         - name: judge_name
           default: "faithfulness_default"
+        - name: backing_model
+          default: "system.ai.databricks-claude-sonnet-5-5"
         - name: question_prompt
           default: ""
         - name: yes_cutoff
@@ -1467,8 +1469,6 @@ resources:
         - name: enabled
           default: "false"
         - name: dry_run
-          default: "true"
-        - name: sync_labels_view
           default: "true"
       environments:
         - environment_key: harbor
@@ -1491,10 +1491,10 @@ resources:
               - --source={{job.parameters.source}}
               - --question={{job.parameters.question}}
               - --judge-name={{job.parameters.judge_name}}
+              - --backing-model={{job.parameters.backing_model}}
               - --question-prompt={{job.parameters.question_prompt}}
               - --yes-cutoff={{job.parameters.yes_cutoff}}
               - --scores-table=${var.catalog}.cap_evals.judge_scores
               - --limit={{job.parameters.limit}}
               - --enabled={{job.parameters.enabled}}
               - --dry-run={{job.parameters.dry_run}}
-              - --sync-labels-view={{job.parameters.sync_labels_view}}

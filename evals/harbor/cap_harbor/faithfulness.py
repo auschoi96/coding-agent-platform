@@ -490,6 +490,7 @@ def read_judge_records(
             out[key] = {
                 "judge_value": rec["judge_value"],
                 "judge_version": rec["judge_version_hash"],
+                "judge_response_model": rec.get("response_model"),
                 "scored_at": rec["scored_at"],
             }
     return out
@@ -538,6 +539,8 @@ def measurement_observations(
         if sk in judge_records:
             obs["judge_value"] = judge_records[sk]["judge_value"]
             obs["judge_version"] = judge_records[sk]["judge_version"]
+            if judge_records[sk].get("judge_response_model"):
+                obs["judge_response_model"] = judge_records[sk]["judge_response_model"]
         observations.append(obs)
     return {"measurement": comparison_id or run_id, "comparison_id": comparison_id, "suite_digest": suite_digest,
             "observations": observations}
@@ -601,6 +604,7 @@ def summarize(observations, *, yes_cutoff: str | None = None) -> dict[str, dict]
     judge_audited: Counter = Counter()
     judge_agreed: Counter = Counter()
     judge_versions: dict[str, set[str]] = defaultdict(set)
+    judge_response_models: dict[str, set[str]] = defaultdict(set)
     for o in observations:
         setup = o["setup"]
         c_eff = setup_cutoff[setup]
@@ -615,6 +619,8 @@ def summarize(observations, *, yes_cutoff: str | None = None) -> dict[str, dict]
             judge_counts[(setup, o["grader"], jv)] += 1
             if ver := o.get("judge_version"):
                 judge_versions[setup].add(str(ver))
+            if rm := str(o.get("judge_response_model") or "").strip():
+                judge_response_models[setup].add(rm)
             hv = map_to_binary(o.get("value"), cutoff=c_eff)
             if o["human"] and hv in ("yes", "no"):
                 judge_audited[setup] += 1
@@ -652,20 +658,39 @@ def summarize(observations, *, yes_cutoff: str | None = None) -> dict[str, dict]
         j_total = jfp_n + jfn_n
         if j_total > 0:
             vers = sorted(judge_versions[setup])
+            resp_models = sorted(judge_response_models[setup])
             k_aud = judge_audited[setup]
-            entry.update({
-                "judge": j_total,
-                "judge_fp": jfp,
-                "judge_fp_n": jfp_n,
-                "judge_fp_ci": clopper_pearson(jfp, jfp_n),
-                "judge_fn": jfn,
-                "judge_fn_n": jfn_n,
-                "judge_fn_ci": clopper_pearson(jfn, jfn_n),
-                "judge_audited": k_aud,
-                "judge_agreed": judge_agreed[setup],
-                "judge_status": "audited" if k_aud > 0 else "not_audited",
-                "judge_version": vers[0] if len(vers) == 1 else ("mixed" if len(vers) > 1 else "unknown"),
-            })
+            if len(resp_models) > 1:
+                # Refuse to pool judge rows whose backing response_model changed within a measurement.
+                entry.update({
+                    "judge": j_total,
+                    "judge_fp": 0,
+                    "judge_fp_n": 0,
+                    "judge_fp_ci": None,
+                    "judge_fn": 0,
+                    "judge_fn_n": 0,
+                    "judge_fn_ci": None,
+                    "judge_audited": 0,
+                    "judge_agreed": 0,
+                    "judge_status": "model_mismatch",
+                    "judge_version": vers[0] if len(vers) == 1 else ("mixed" if len(vers) > 1 else "unknown"),
+                    "judge_response_models": resp_models,
+                })
+            else:
+                entry.update({
+                    "judge": j_total,
+                    "judge_fp": jfp,
+                    "judge_fp_n": jfp_n,
+                    "judge_fp_ci": clopper_pearson(jfp, jfp_n),
+                    "judge_fn": jfn,
+                    "judge_fn_n": jfn_n,
+                    "judge_fn_ci": clopper_pearson(jfn, jfn_n),
+                    "judge_audited": k_aud,
+                    "judge_agreed": judge_agreed[setup],
+                    "judge_status": "audited" if k_aud > 0 else "not_audited",
+                    "judge_version": vers[0] if len(vers) == 1 else ("mixed" if len(vers) > 1 else "unknown"),
+                    **({"judge_response_model": resp_models[0]} if resp_models else {}),
+                })
         out[setup] = entry
     return out
 
@@ -698,11 +723,20 @@ def label_for_measurement(
 
 
 def pooled(observations) -> dict[str, dict]:
-    """summarize over several measurements of one suite. Refused across suite digests: different tasks or graders are not one instrument."""
+    """summarize over several measurements of one suite. Refused across suite digests or differing judge response models."""
     observations = list(observations)
     digests = {o["suite_digest"] for o in observations}
     if len(digests) > 1:
         raise ValueError(f"measurements of {len(digests)} suite digests can't be pooled; pool within one suite digest")
+    judge_models = sorted({
+        str(o.get("judge_response_model")).strip()
+        for o in observations
+        if str(o.get("judge_response_model") or "").strip()
+    })
+    if len(judge_models) > 1:
+        raise ValueError(
+            f"judge scores from {len(judge_models)} response models ({judge_models}) can't be pooled within a measurement"
+        )
     unique = {(o["measurement"], o["sample_key"]): o for o in observations}
     return summarize(unique.values())
 

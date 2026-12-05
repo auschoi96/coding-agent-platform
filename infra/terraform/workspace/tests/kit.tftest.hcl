@@ -634,8 +634,12 @@ run "judge_service_granted_only_to_cap_eval_and_table_is_append_only" {
     error_message = "Only databricks_grant.model_service_judge may grant on cap_judge."
   }
   assert {
-    condition     = databricks_sql_table.judge_scores.schema_name == "cap_evals" && databricks_sql_table.judge_scores.name == "judge_scores" && databricks_sql_table.judge_scores.properties == tomap({ "delta.appendOnly" = "true" }) && databricks_grant.judge_scores_eval.principal == local.kit.eval_client_id && databricks_grant.judge_scores_eval.privileges == toset(["SELECT", "MODIFY"]) && length(databricks_grant.judge_scores_approvers) == 1
-    error_message = "cap_evals.judge_scores must be append-only with SELECT+MODIFY for cap-eval and SELECT for approvers/eval_readers."
+    condition     = databricks_sql_table.judge_scores.schema_name == "cap_evals" && databricks_sql_table.judge_scores.name == "judge_scores" && databricks_sql_table.judge_scores.properties == tomap({ "delta.appendOnly" = "true" }) && contains([for c in databricks_sql_table.judge_scores.column : c.name], "response_model") && databricks_grant.judge_scores_eval.principal == local.kit.eval_client_id && databricks_grant.judge_scores_eval.privileges == toset(["SELECT", "MODIFY"]) && length(databricks_grant.judge_scores_approvers) == 1
+    error_message = "cap_evals.judge_scores must be append-only with response_model, SELECT+MODIFY for cap-eval, and SELECT for approvers/eval_readers."
+  }
+  assert {
+    condition     = databricks_sql_table.judge_labels.schema_name == "cap_evals" && databricks_sql_table.judge_labels.name == "judge_labels" && databricks_sql_table.judge_labels.table_type == "VIEW" && strcontains(databricks_sql_table.judge_labels.view_definition, "faithfulness_answers") && databricks_grant.judge_labels_eval.principal == local.kit.eval_client_id && databricks_grant.judge_labels_eval.privileges == toset(["SELECT"]) && length(databricks_grant.judge_labels_approvers) == 1
+    error_message = "cap_evals.judge_labels must be a TF-managed VIEW over faithfulness_answers with SELECT for cap-eval and approvers/eval_readers."
   }
 }
 

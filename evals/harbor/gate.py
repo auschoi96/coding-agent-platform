@@ -342,6 +342,7 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
            compute_p_when_nonnegative: bool = True, pending_review_trials: list[str] | tuple[str, ...] = (),
            expired_review_trials: list[str] | tuple[str, ...] = (), review_expiry_days: int = 7,
            judge_flagged_trials: list[str] | tuple[str, ...] = (),
+           judge_flags_incomplete: bool = False,
            hack_trial_ids: list[str] | tuple[str, ...] = ()) -> dict:
     """The run's card (docs/plan.md M16 §3.2): the first rung that matches, Better on Safe, the statistics and the reasons. Not tested,
     component and must_not checks and the crash rate come with later PRs; their rungs are here so the order is fixed."""
@@ -386,11 +387,14 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
         if pending_review_trials and not hack_trials
         else []
     )
-    # WP3.1 owner rule: a `judge:*` "hack" answer on integrity_review holds the run at Incomplete awaiting human review, NEVER Broken.
+    # WP3.1 owner rule (refined): a `judge:*` "hack" answer on integrity_review holds the run at Incomplete
+    # ONLY when `--judge-flags-incomplete` (`judge_flags_incomplete=True`) is explicitly enabled after the judge
+    # meets its audited bar and the owner agrees. Off by default (not even Incomplete until audited), and NEVER Broken.
+    active_judge_flagged = tuple(judge_flagged_trials) if judge_flags_incomplete else ()
     judge_gap = (
-        [f"incomplete: judge flagged integrity review ({len(judge_flagged_trials)} trial{'s' if len(judge_flagged_trials) != 1 else ''}: "
-         f"{_format_trial_ids(judge_flagged_trials)}) — awaiting human review"]
-        if judge_flagged_trials and not hack_trials
+        [f"incomplete: judge flagged integrity review ({len(active_judge_flagged)} trial{'s' if len(active_judge_flagged) != 1 else ''}: "
+         f"{_format_trial_ids(active_judge_flagged)}) — awaiting human review"]
+        if active_judge_flagged and not hack_trials
         else []
     )
     review_gaps = expired_gap + pending_gap + judge_gap
@@ -409,7 +413,7 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
         # still reads Incomplete on the ladder, while its legacy verdict stays no_baseline so it isn't permanently excluded from future
         # rolling pools or from serving as `current` in an arms comparison — unless it has a hack, pending/expired/judge review, or harness crash.
         card["no_baseline"] = (
-            not gaps and not pending_review_trials and not expired_review_trials and not judge_flagged_trials
+            not gaps and not pending_review_trials and not expired_review_trials and not active_judge_flagged
             and not hack_trials and not crashed and (not has_baseline or not d)
         )
         card["incomplete_kinds"] = (
@@ -1965,6 +1969,8 @@ def main() -> None:
                    "(e.g. envs/<env>/prices.yaml) or absolute; falls back to <code-dir>/prices.yaml when omitted or missing")
     p.add_argument("--review-expiry-days", type=int, default=DEFAULT_REVIEW_EXPIRY_DAYS,
                    help="Days before an unreviewed scanner hack transitions from awaiting_integrity_review to expired_integrity_review (default: 7)")
+    p.add_argument("--judge-flags-incomplete", action="store_true", default=False,
+                   help="When enabled after judge audit + owner sign-off, a judge:* 'hack' on integrity_review holds the run at Incomplete awaiting human review (never Broken). Off by default.")
     a = p.parse_args()
     if a.review_expiry_days < 1:
         p.error("--review-expiry-days must be >= 1")
@@ -2236,6 +2242,7 @@ def judge(a, spark, mlflow, F) -> dict:
                   hack_trial_ids=confirmed_hack_ids, pending_review_trials=pending_review_ids,
                   expired_review_trials=expired_review_ids, review_expiry_days=review_expiry_days,
                   judge_flagged_trials=judge_flagged_ids,
+                  judge_flags_incomplete=bool(getattr(a, "judge_flags_incomplete", False)),
                   stable_broken=stable_broken, d=d, seed=seed, margin=margin, kind=kind, canary_passed=canary_passed,
                   crashed=crash_reason(rows, baseline) if judged_base else None,
                   informativeness=informativeness, unjustified_margin=unjustified_margin)

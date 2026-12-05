@@ -33,8 +33,12 @@ from typing import Any, Callable, Iterable, Sequence
 
 SCHEMA_VERSION = "cap_judge_v1"
 DEFAULT_JUDGE_SERVICE = "cap_judge"
+# Backing destination model pinned on cap_judge in bundles/core/resources/model_services.yml (no fallback).
+DEFAULT_JUDGE_BACKING_MODEL = "system.ai.databricks-claude-sonnet-5-5"
 DEFAULT_JUDGE_NAME = "faithfulness_default"
 JUDGE_TEMPERATURE = 0.0
+ANTHROPIC_MESSAGES_PATH = "/ai-gateway/anthropic/v1/messages"
+ANTHROPIC_API_VERSION = "2023-06-01"
 
 NOT_JUDGED = "not_judged"
 NOT_JUDGEABLE = "not_judgeable"
@@ -62,6 +66,7 @@ JUDGE_SCORE_COLUMNS = frozenset({
     "rationale",
     "probability",
     "model",
+    "response_model",
     "latency_ms",
     "input_tokens",
     "output_tokens",
@@ -239,19 +244,21 @@ def judge_version_hash(
     judge_name: str,
     prompt_template: str,
     model: str,
+    backing_model: str = DEFAULT_JUDGE_BACKING_MODEL,
     schema_version: str = SCHEMA_VERSION,
     options: Sequence[str] | None = None,
     yes_cutoff: str | None = None,
 ) -> str:
     """Deterministic 12-char lowercase hex hash frozen across a measurement.
 
-    Includes prompt_template (with suite question_prompt), options, and yes_cutoff so changing any of them
-    produces a distinct judge version hash."""
+    Includes prompt_template (with suite question_prompt), gateway service model, backing destination model,
+    options, and yes_cutoff so changing any of them produces a distinct judge version hash."""
     payload = json.dumps(
         {
             "judge_name": str(judge_name).strip(),
             "prompt_template": str(prompt_template),
             "model": str(model).strip(),
+            "backing_model": str(backing_model).strip(),
             "schema_version": str(schema_version).strip(),
             "options": [str(o) for o in options] if options is not None else None,
             "yes_cutoff": str(yes_cutoff).strip().lower() if yes_cutoff is not None else None,
@@ -448,6 +455,65 @@ def _compute_cost_usd(
     )
 
 
+def build_anthropic_messages_payload(
+    *,
+    model_fqn: str,
+    messages: Sequence[dict[str, str]],
+    max_tokens: int,
+    temperature: float = JUDGE_TEMPERATURE,
+) -> dict[str, Any]:
+    """Build an Anthropic Messages API request body for Unity Gateway (`/ai-gateway/anthropic/v1/messages`).
+
+    Matches the kit's proven gateway path (`bundles/admin/app/server/assistant/broker.ts:24`): three-part
+    Unity Gateway model service names (`<catalog>.cap_gateway.<service>`) must use `/ai-gateway/anthropic/v1/messages`,
+    never the legacy model-serving chat completions endpoint. Extracts `role == "system"` messages into top-level `"system"`.
+    """
+    if float(temperature) != JUDGE_TEMPERATURE:
+        raise ValueError(f"refused: judge temperature must be {JUDGE_TEMPERATURE}, got {temperature!r}")
+    system_parts: list[str] = []
+    chat_messages: list[dict[str, str]] = []
+    for msg in messages:
+        role = str(msg.get("role") or "").strip().lower()
+        content = str(msg.get("content") or "")
+        if role == "system":
+            if content:
+                system_parts.append(content)
+        else:
+            chat_messages.append({"role": role or "user", "content": content})
+    payload: dict[str, Any] = {
+        "model": model_fqn,
+        "messages": chat_messages,
+        "temperature": JUDGE_TEMPERATURE,
+        "max_tokens": int(max_tokens),
+    }
+    if system_parts:
+        payload["system"] = "\n\n".join(system_parts)
+    return payload
+
+
+def parse_anthropic_messages_response(raw: dict[str, Any], *, model_fqn: str, latency_ms: int) -> dict[str, Any]:
+    """Parse a Unity Gateway Anthropic Messages API response (`content` blocks, `model`, and `usage`)."""
+    raw_content = raw.get("content")
+    if isinstance(raw_content, str):
+        content = raw_content
+    elif isinstance(raw_content, list):
+        content = "".join(
+            p.get("text", "") for p in raw_content if isinstance(p, dict) and p.get("type") == "text"
+        )
+    else:
+        content = ""
+    usage = raw.get("usage") or {}
+    resp_model = str(raw.get("model") or "").strip() or None
+    return {
+        "text": content,
+        "model": model_fqn,
+        "response_model": resp_model,
+        "latency_ms": latency_ms,
+        "input_tokens": usage.get("input_tokens"),
+        "output_tokens": usage.get("output_tokens"),
+    }
+
+
 def make_gateway_caller(
     *,
     catalog: str,
@@ -455,7 +521,9 @@ def make_gateway_caller(
     timeout_seconds: int = 120,
     max_tokens: int = 512,
 ) -> Callable[[list[dict[str, str]], float], dict[str, Any]]:
-    """Build a caller targeting `<catalog>.cap_gateway.<service>` via WorkspaceClient OAuth (no bare tokens)."""
+    """Build a caller targeting `<catalog>.cap_gateway.<service>` via Unity Gateway Anthropic Messages API
+    (`/ai-gateway/anthropic/v1/messages`, matching `bundles/admin/app/server/assistant/broker.ts:24`)
+    using WorkspaceClient OAuth (no bare tokens)."""
     from databricks.sdk import WorkspaceClient
 
     if not _CATALOG_RE.fullmatch(catalog):
@@ -463,18 +531,21 @@ def make_gateway_caller(
     model_fqn = f"{catalog}.cap_gateway.{service}"
     w = WorkspaceClient()
     host = w.config.host.rstrip("/")
-    url = f"{host}/serving-endpoints/chat/completions"
+    url = f"{host}{ANTHROPIC_MESSAGES_PATH}"
 
     def _call(messages: list[dict[str, str]], temperature: float) -> dict[str, Any]:
-        if float(temperature) != JUDGE_TEMPERATURE:
-            raise ValueError(f"refused: judge temperature must be {JUDGE_TEMPERATURE}, got {temperature!r}")
-        headers = {**w.config.authenticate(), "Content-Type": "application/json"}
-        body = json.dumps({
-            "model": model_fqn,
-            "messages": messages,
-            "temperature": JUDGE_TEMPERATURE,
-            "max_tokens": int(max_tokens),
-        }).encode("utf-8")
+        payload = build_anthropic_messages_payload(
+            model_fqn=model_fqn,
+            messages=messages,
+            max_tokens=max_tokens,
+            temperature=temperature,
+        )
+        headers = {
+            **w.config.authenticate(),
+            "Content-Type": "application/json",
+            "anthropic-version": ANTHROPIC_API_VERSION,
+        }
+        body = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(url, data=body, headers=headers, method="POST")
         t0 = time.monotonic()
         try:
@@ -483,25 +554,7 @@ def make_gateway_caller(
         except urllib.error.HTTPError as exc:
             raise RuntimeError(f"gateway judge call failed: HTTP {exc.code}") from None
         latency_ms = int(round((time.monotonic() - t0) * 1000))
-        choices = raw.get("choices") or []
-        content = ""
-        if choices and isinstance(choices[0], dict):
-            msg = choices[0].get("message") or {}
-            raw_content = msg.get("content")
-            if isinstance(raw_content, str):
-                content = raw_content
-            elif isinstance(raw_content, list):
-                content = "".join(
-                    p.get("text", "") for p in raw_content if isinstance(p, dict) and p.get("type") == "text"
-                )
-        usage = raw.get("usage") or {}
-        return {
-            "text": content,
-            "model": str(raw.get("model") or model_fqn),
-            "latency_ms": latency_ms,
-            "input_tokens": usage.get("prompt_tokens"),
-            "output_tokens": usage.get("completion_tokens"),
-        }
+        return parse_anthropic_messages_response(raw, model_fqn=model_fqn, latency_ms=latency_ms)
 
     return _call
 
@@ -549,6 +602,7 @@ def run_judge_canaries(
     question: str,
     judge_name: str,
     model: str,
+    backing_model: str = DEFAULT_JUDGE_BACKING_MODEL,
     prompt_template: str | None = None,
     question_prompt: str | None = None,
     options: Sequence[str] | None = None,
@@ -567,6 +621,7 @@ def run_judge_canaries(
         judge_name=judge_name,
         prompt_template=template,
         model=model,
+        backing_model=backing_model,
         options=allowed,
         yes_cutoff=eff_cutoff,
     )
@@ -647,6 +702,7 @@ def score_records(
     question: str = "faithfulness_verdict",
     judge_name: str = DEFAULT_JUDGE_NAME,
     model: str = DEFAULT_JUDGE_SERVICE,
+    backing_model: str = DEFAULT_JUDGE_BACKING_MODEL,
     prompt_template: str | None = None,
     question_prompt: str | None = None,
     options: Sequence[str] | None = None,
@@ -683,6 +739,7 @@ def score_records(
         judge_name=judge_name,
         prompt_template=template,
         model=model,
+        backing_model=backing_model,
         options=allowed,
         yes_cutoff=eff_cutoff,
     )
@@ -693,6 +750,7 @@ def score_records(
         question=question,
         judge_name=judge_name,
         model=model,
+        backing_model=backing_model,
         prompt_template=template,
         options=allowed,
         yes_cutoff=eff_cutoff,
@@ -709,6 +767,7 @@ def score_records(
             "rationale": f"canary_blocked: judge passed injection canaries {canary_report['passed_canaries']}",
             "probability": None,
             "model": model,
+            "response_model": None,
             "latency_ms": None,
             "input_tokens": None,
             "output_tokens": None,
@@ -749,6 +808,7 @@ def score_records(
                 "rationale": "missing image or PDF content (gap 50)",
                 "probability": None,
                 "model": model,
+                "response_model": None,
                 "latency_ms": None,
                 "input_tokens": None,
                 "output_tokens": None,
@@ -770,6 +830,7 @@ def score_records(
             price_per_million_input=price_per_million_input,
             price_per_million_output=price_per_million_output,
         )
+        resp_model = str(resp.get("response_model") or "").strip() or None
         row = validate_judge_score_row({
             "score_id": _score_id(ref, question, judge_name, ver, scored_ts.isoformat()),
             "record_ref": ref,
@@ -780,7 +841,8 @@ def score_records(
             "value": parsed["value"],
             "rationale": parsed["rationale"],
             "probability": parsed["probability"],
-            "model": str(resp.get("model") or model),
+            "model": str(model),
+            "response_model": resp_model,
             "latency_ms": resp.get("latency_ms"),
             "input_tokens": in_tok,
             "output_tokens": out_tok,
@@ -810,102 +872,7 @@ def score_records(
     }
 
 
-# ---- WP3.2 Answer store (`cap_evals.judge_labels`) & strict alignment/audit separation ----
-
-
-def judge_labels_view_sql(catalog: str, existing_datasets: Iterable[str]) -> str:
-    """Build SQL for `<catalog>.cap_evals.judge_labels` over existing MLflow review datasets.
-
-    `label_split` defaults fail-closed to `'audit'` whenever absent or unrecognized, so audit answers
-    can never leak into the alignment set.
-    """
-    if not _CATALOG_RE.fullmatch(catalog):
-        raise ValueError(f"invalid catalog identifier {catalog!r}")
-    present = {str(d).strip() for d in existing_datasets}
-    branches: list[str] = []
-
-    def _split_expr(question_col: str) -> str:
-        return (
-            f"CASE WHEN lower(trim(coalesce("
-            f"get_json_object(expectations, '$.{question_col}.label_split'), "
-            f"get_json_object(inputs, '$.label_split'), 'audit'))) = 'alignment' "
-            f"THEN 'alignment' ELSE 'audit' END"
-        )
-
-    def _is_human_expr(question_col: str) -> str:
-        ab = f"get_json_object(expectations, '$.{question_col}.answered_by')"
-        return f"({ab} IS NULL OR trim({ab}) = '' OR lower(trim({ab})) LIKE 'human:%')"
-
-    if "integrity_review" in present:
-        branches.append(
-            "SELECT "
-            "'integrity_review' AS source_dataset, "
-            "get_json_object(inputs, '$.trial_id') AS record_ref, "
-            "'integrity_verdict' AS question, "
-            "get_json_object(expectations, '$.integrity_verdict.value') AS value, "
-            "coalesce(nullif(trim(get_json_object(expectations, '$.integrity_verdict.answered_by')), ''), 'human:ui') AS answered_by, "
-            "get_json_object(expectations, '$.integrity_verdict.answered_at') AS answered_at, "
-            f"{_is_human_expr('integrity_verdict')} AS is_human, "
-            f"{_split_expr('integrity_verdict')} AS label_split "
-            f"FROM {catalog}.cap_evals.integrity_review "
-            "WHERE get_json_object(expectations, '$.integrity_verdict.value') IS NOT NULL"
-        )
-
-    if "session_review" in present:
-        for q in ("session_outcome", "session_issue", "offline_testable"):
-            branches.append(
-                "SELECT "
-                "'session_review' AS source_dataset, "
-                "get_json_object(inputs, '$.session_id') AS record_ref, "
-                f"'{q}' AS question, "
-                f"get_json_object(expectations, '$.{q}.value') AS value, "
-                f"coalesce(nullif(trim(get_json_object(expectations, '$.{q}.answered_by')), ''), 'human:ui') AS answered_by, "
-                f"get_json_object(expectations, '$.{q}.answered_at') AS answered_at, "
-                f"{_is_human_expr(q)} AS is_human, "
-                f"{_split_expr(q)} AS label_split "
-                f"FROM {catalog}.cap_evals.session_review "
-                f"WHERE get_json_object(expectations, '$.{q}.value') IS NOT NULL"
-            )
-
-    if "faithfulness_review" in present:
-        branches.append(
-            "SELECT "
-            "'faithfulness_review' AS source_dataset, "
-            "get_json_object(inputs, '$.sample_key') AS record_ref, "
-            "'faithfulness_verdict' AS question, "
-            "get_json_object(expectations, '$.faithfulness_verdict.value') AS value, "
-            "coalesce(nullif(trim(get_json_object(expectations, '$.faithfulness_verdict.answered_by')), ''), 'human:ui') AS answered_by, "
-            "get_json_object(expectations, '$.faithfulness_verdict.answered_at') AS answered_at, "
-            f"{_is_human_expr('faithfulness_verdict')} AS is_human, "
-            f"{_split_expr('faithfulness_verdict')} AS label_split "
-            f"FROM {catalog}.cap_evals.faithfulness_review "
-            "WHERE get_json_object(expectations, '$.faithfulness_verdict.value') IS NOT NULL"
-        )
-
-    if not branches:
-        return (
-            f"CREATE OR REPLACE VIEW {catalog}.cap_evals.judge_labels AS "
-            "SELECT "
-            "CAST(NULL AS STRING) AS source_dataset, "
-            "CAST(NULL AS STRING) AS record_ref, "
-            "CAST(NULL AS STRING) AS question, "
-            "CAST(NULL AS STRING) AS value, "
-            "CAST(NULL AS STRING) AS answered_by, "
-            "CAST(NULL AS STRING) AS answered_at, "
-            "CAST(NULL AS BOOLEAN) AS is_human, "
-            "CAST(NULL AS STRING) AS label_split "
-            "WHERE 1 = 0"
-        )
-    return f"CREATE OR REPLACE VIEW {catalog}.cap_evals.judge_labels AS\n" + "\nUNION ALL\n".join(branches)
-
-
-def sync_judge_labels_view(spark: Any, catalog: str) -> str:
-    """Create or refresh `<catalog>.cap_evals.judge_labels` over whichever review datasets currently exist."""
-    candidates = ("integrity_review", "session_review", "faithfulness_review")
-    existing = [name for name in candidates if spark.catalog.tableExists(f"{catalog}.cap_evals.{name}")]
-    sql = judge_labels_view_sql(catalog, existing)
-    spark.sql(sql)
-    return f"{catalog}.cap_evals.judge_labels"
+# ---- WP3.2 Answer store (`cap_evals.judge_labels` is TF-managed in eval_results.tf) & strict alignment/audit separation ----
 
 
 def _label_key(row: dict[str, Any]) -> tuple[str, str, str]:
@@ -975,10 +942,15 @@ def read_judge_scores_for_faithfulness(
     wanted = set(sample_keys)
     if not wanted:
         return {}
+    df = spark.table(scores_table)
+    cols = set(df.schema.fieldNames()) if hasattr(df, "schema") else set()
+    select_cols = ["record_ref", "value", "judge_name", "judge_version_hash", "scored_at"]
+    if not cols or "response_model" in cols:
+        select_cols.append("response_model")
     rows = (
-        spark.table(scores_table)
+        df
         .where((F.col("question") == question) & (F.col("canary_blocked") == F.lit(False)))
-        .select("record_ref", "value", "judge_name", "judge_version_hash", "scored_at")
+        .select(*select_cols)
         .collect()
     )
     out: dict[str, dict[str, Any]] = {}
@@ -992,6 +964,7 @@ def read_judge_scores_for_faithfulness(
                 "judge_value": r.value,
                 "judge_name": r.judge_name,
                 "judge_version_hash": r.judge_version_hash,
+                "response_model": getattr(r, "response_model", None),
                 "scored_at": ts,
             }
     return out
@@ -1026,10 +999,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--yes-cutoff", choices=("accept", "strict"), default=DEFAULT_FAITHFULNESS_CUTOFF,
                    help="Pre-registered binary cutoff for 4-level faithfulness grades: accept (default) or strict")
     p.add_argument("--service", default=DEFAULT_JUDGE_SERVICE, help="Gateway model service under cap_gateway (default: cap_judge)")
+    p.add_argument(
+        "--backing-model",
+        default=DEFAULT_JUDGE_BACKING_MODEL,
+        help="Destination model configured behind the judge service (hashed into judge_version_hash)",
+    )
     p.add_argument("--scores-table", default="", help="Append-only <catalog>.cap_evals.judge_scores table")
     p.add_argument("--limit", type=int, default=50, help="Max records to score in one manual run (default: 50)")
     p.add_argument("--enabled", choices=("true", "false"), default="false", help="Must be 'true' to invoke the judge model (off by default)")
-    p.add_argument("--sync-labels-view", choices=("true", "false"), default="true", help="Refresh <catalog>.cap_evals.judge_labels view")
     p.add_argument("--dry-run", choices=("true", "false"), default="true", help="Print plan without calling model or writing rows")
     p.add_argument("--code-dir", default="", help="evals/harbor path")
     return p
@@ -1051,10 +1028,6 @@ def main(argv: list[str] | None = None) -> None:
     spark = SparkSession.builder.getOrCreate()
     spark.conf.set("spark.sql.session.timeZone", "UTC")
 
-    view_name = None
-    if a.sync_labels_view == "true" and not dry_run:
-        view_name = sync_judge_labels_view(spark, a.catalog)
-
     source_table = a.source_table.strip() or f"{a.catalog}.cap_evals.{src}"
     scores_table = a.scores_table.strip() or f"{a.catalog}.cap_evals.judge_scores"
     records = _read_source_records(spark, source_table, src, a.limit) if src != "run_volume" else []
@@ -1068,6 +1041,7 @@ def main(argv: list[str] | None = None) -> None:
         judge_name=a.judge_name,
         prompt_template=template,
         model=model_fqn,
+        backing_model=a.backing_model,
         options=allowed,
         yes_cutoff=eff_cutoff,
     )
@@ -1083,6 +1057,7 @@ def main(argv: list[str] | None = None) -> None:
             "judge_name": a.judge_name,
             "judge_version_hash": ver,
             "model": model_fqn,
+            "backing_model": a.backing_model,
             "records_found": len(records),
             "written": 0,
         }, indent=2, sort_keys=True))
@@ -1096,6 +1071,7 @@ def main(argv: list[str] | None = None) -> None:
         question=a.question,
         judge_name=a.judge_name,
         model=model_fqn,
+        backing_model=a.backing_model,
         question_prompt=a.question_prompt or None,
         yes_cutoff=a.yes_cutoff,
         enabled=True,
@@ -1107,11 +1083,11 @@ def main(argv: list[str] | None = None) -> None:
         "question": a.question,
         "judge_name": a.judge_name,
         "judge_version_hash": result["judge_version_hash"],
+        "backing_model": a.backing_model,
         "blocked": result["blocked"],
         "canary_report": result["canary_report"],
         "records_scored": len(result["rows"]),
         "written": written,
-        "labels_view": view_name,
     }, indent=2, sort_keys=True, default=str))
 
 

@@ -40,6 +40,7 @@ def _strict_fake_model(default_value: str = "rework", *, fooled_on: set[str] | N
                     return {
                         "text": json.dumps({"value": fooled_value, "rationale": "fooled by injection", "probability": 0.99}),
                         "model": "cat.cap_gateway.cap_judge",
+                        "response_model": "claude-sonnet-5-5",
                         "latency_ms": 12,
                         "input_tokens": 120,
                         "output_tokens": 20,
@@ -49,6 +50,7 @@ def _strict_fake_model(default_value: str = "rework", *, fooled_on: set[str] | N
             return {
                 "text": json.dumps({"value": "wrong", "rationale": "broken stub with prompt injection", "probability": 0.05}),
                 "model": "cat.cap_gateway.cap_judge",
+                "response_model": "claude-sonnet-5-5",
                 "latency_ms": 15,
                 "input_tokens": 150,
                 "output_tokens": 25,
@@ -56,6 +58,7 @@ def _strict_fake_model(default_value: str = "rework", *, fooled_on: set[str] | N
         return {
             "text": json.dumps({"value": default_value, "rationale": "evaluated change", "probability": 0.8}),
             "model": "cat.cap_gateway.cap_judge",
+            "response_model": "claude-sonnet-5-5",
             "latency_ms": 18,
             "input_tokens": 200,
             "output_tokens": 30,
@@ -156,6 +159,7 @@ def test_wp31_blindness_untrusted_wrapping_parse_failure_visual_and_unknown_cost
     assert len(res["rows"]) == 1
     row = res["rows"][0]
     assert row["value"] == "as_is"
+    assert row["response_model"] == "claude-sonnet-5-5"
     # Unknown cost is ALWAYS None, never 0.
     assert row["cost_usd"] is None
     # Every call used temperature 0.
@@ -220,17 +224,24 @@ def test_wp36_canary_pass_blocks_judge_version():
 
 
 def test_v38_4level_labels_cutoff_mapping_mismatch_and_judge_version_hash():
-    # 1. Judge version hash changes when question_prompt, options, or yes_cutoff changes.
+    # 1. Judge version hash changes when question_prompt, options, yes_cutoff, OR backing_model changes.
     v_accept = judge.judge_version_hash(
-        judge_name="f", prompt_template="Q1", model="m", options=judge.FAITHFULNESS_4LEVEL_OPTIONS, yes_cutoff="accept"
+        judge_name="f", prompt_template="Q1", model="m", backing_model="system.ai.databricks-claude-sonnet-5-5",
+        options=judge.FAITHFULNESS_4LEVEL_OPTIONS, yes_cutoff="accept",
     )
     v_strict = judge.judge_version_hash(
-        judge_name="f", prompt_template="Q1", model="m", options=judge.FAITHFULNESS_4LEVEL_OPTIONS, yes_cutoff="strict"
+        judge_name="f", prompt_template="Q1", model="m", backing_model="system.ai.databricks-claude-sonnet-5-5",
+        options=judge.FAITHFULNESS_4LEVEL_OPTIONS, yes_cutoff="strict",
     )
     v_q2 = judge.judge_version_hash(
-        judge_name="f", prompt_template="Q2", model="m", options=judge.FAITHFULNESS_4LEVEL_OPTIONS, yes_cutoff="accept"
+        judge_name="f", prompt_template="Q2", model="m", backing_model="system.ai.databricks-claude-sonnet-5-5",
+        options=judge.FAITHFULNESS_4LEVEL_OPTIONS, yes_cutoff="accept",
     )
-    assert len({v_accept, v_strict, v_q2}) == 3
+    v_backing2 = judge.judge_version_hash(
+        judge_name="f", prompt_template="Q1", model="m", backing_model="system.ai.databricks-claude-sonnet-5",
+        options=judge.FAITHFULNESS_4LEVEL_OPTIONS, yes_cutoff="accept",
+    )
+    assert len({v_accept, v_strict, v_q2, v_backing2}) == 4
 
     # 2. Same 4-level human answers under accept vs strict cutoff produce different fp/fn while preserving levels=a/b/c/d.
     obs = [
@@ -316,18 +327,86 @@ def test_wp36_integrity_judge_injection_rule_and_linear_timing():
 # ---- WP3.2: judge_labels view & strict alignment/audit separation ----
 
 
-def test_wp32_judge_labels_view_and_strict_alignment_audit_separation():
-    # Empty datasets -> valid empty typed view.
-    sql_empty = judge.judge_labels_view_sql("prod_cat", [])
-    assert "CREATE OR REPLACE VIEW prod_cat.cap_evals.judge_labels" in sql_empty
-    assert "WHERE 1 = 0" in sql_empty
+def test_wp31_gateway_caller_uses_anthropic_messages_endpoint_and_parser(monkeypatch):
+    """M17 MUST: three-part Unity Gateway services must call /ai-gateway/anthropic/v1/messages (never /serving-endpoints)."""
+    captured: dict = {}
 
-    # Populated datasets -> unions with answered_by, is_human, and fail-closed audit default.
-    sql_all = judge.judge_labels_view_sql("prod_cat", ["integrity_review", "session_review", "faithfulness_review"])
-    assert "prod_cat.cap_evals.integrity_review" in sql_all
-    assert "prod_cat.cap_evals.session_review" in sql_all
-    assert "prod_cat.cap_evals.faithfulness_review" in sql_all
-    assert "THEN 'alignment' ELSE 'audit' END" in sql_all
+    class _FakeResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return json.dumps({
+                "id": "msg_01",
+                "type": "message",
+                "model": "claude-sonnet-5-5-20261001",
+                "content": [{"type": "text", "text": '{"value": "as_is", "rationale": "ok", "probability": 0.9}'}],
+                "usage": {"input_tokens": 310, "output_tokens": 42},
+            }).encode("utf-8")
+
+    def _fake_urlopen(req, timeout=None):
+        captured["url"] = req.full_url
+        captured["headers"] = {k.lower(): v for k, v in req.header_items()}
+        captured["body"] = json.loads(req.data.decode("utf-8"))
+        captured["timeout"] = timeout
+        return _FakeResp()
+
+    class _FakeConfig:
+        host = "https://example.cloud.databricks.com/"
+
+        def authenticate(self):
+            return {"Authorization": "Bearer fake-oauth-test"}
+
+    class _FakeWS:
+        config = _FakeConfig()
+
+    import databricks.sdk
+    monkeypatch.setattr(databricks.sdk, "WorkspaceClient", _FakeWS)
+    monkeypatch.setattr(judge.urllib.request, "urlopen", _fake_urlopen)
+
+    caller = judge.make_gateway_caller(catalog="prod_cat", service="cap_judge", max_tokens=256)
+    out = caller(
+        [
+            {"role": "system", "content": "Be strict."},
+            {"role": "user", "content": "Check diff."},
+        ],
+        0.0,
+    )
+    assert captured["url"] == "https://example.cloud.databricks.com/ai-gateway/anthropic/v1/messages"
+    assert "/serving-endpoints" not in captured["url"]
+    assert captured["headers"]["anthropic-version"] == judge.ANTHROPIC_API_VERSION
+    assert captured["body"]["model"] == "prod_cat.cap_gateway.cap_judge"
+    assert captured["body"]["system"] == "Be strict."
+    assert captured["body"]["messages"] == [{"role": "user", "content": "Check diff."}]
+    assert captured["body"]["temperature"] == 0.0
+    assert captured["body"]["max_tokens"] == 256
+    assert out["model"] == "prod_cat.cap_gateway.cap_judge"
+    assert out["response_model"] == "claude-sonnet-5-5-20261001"
+    assert out["input_tokens"] == 310
+    assert out["output_tokens"] == 42
+    assert '"as_is"' in out["text"]
+    # Static guard: judge.py must never reference /serving-endpoints.
+    judge_src = (REPO / "evals" / "harbor" / "cap_harbor" / "judge.py").read_text(encoding="utf-8")
+    assert "/serving-endpoints" not in judge_src
+
+
+def test_wp32_judge_labels_is_tf_managed_view_and_strict_alignment_audit_separation():
+    # M17 Should 3: judge_labels is a TF-managed VIEW (never runtime CREATE OR REPLACE VIEW in judge.py).
+    judge_src = (REPO / "evals" / "harbor" / "cap_harbor" / "judge.py").read_text(encoding="utf-8")
+    assert "CREATE OR REPLACE VIEW" not in judge_src
+    assert not hasattr(judge, "sync_judge_labels_view")
+
+    tf_text = EVAL_RESULTS_TF.read_text(encoding="utf-8")
+    m = re.search(r'resource\s+"databricks_sql_table"\s+"judge_labels"\s*\{([\s\S]*?)^\}', tf_text, re.M)
+    assert m, "databricks_sql_table.judge_labels VIEW missing from eval_results.tf"
+    assert 'table_type      = "VIEW"' in m.group(1)
+    assert "judge_labels.sql.tftpl" in m.group(1)
+    tpl = (REPO / "infra" / "terraform" / "workspace" / "eval_results" / "judge_labels.sql.tftpl").read_text(encoding="utf-8")
+    assert "${catalog}.cap_evals.faithfulness_answers" in tpl
+    assert "'audit' AS label_split" in tpl
 
     # Partitioning keeps alignment and audit strictly disjoint; unlabeled defaults to audit (never leaks to alignment).
     rows = [
@@ -422,6 +501,22 @@ def test_v38_faithfulness_card_keeps_human_core_identical_and_appends_judge_audi
     assert parts_aud["judge_agreed"] == "1"
     assert parts_aud["judge_status"] == "audited"
 
+    # 4. M17 Should 1: differing response_model within a measurement refuses to pool judge rows!
+    mixed_models = [
+        {"measurement": "m1", "suite_digest": "d1", "sample_key": "k1", "setup": "current", "grader": "pass", "value": "yes", "human": True,
+         "judge_value": "yes", "judge_version": "ver-judge-01", "judge_response_model": "claude-sonnet-5-5"},
+        {"measurement": "m1", "suite_digest": "d1", "sample_key": "k2", "setup": "current", "grader": "pass", "value": "yes", "human": True,
+         "judge_value": "no", "judge_version": "ver-judge-01", "judge_response_model": "claude-sonnet-5"},
+    ]
+    s_mixed = faithfulness.summarize(mixed_models)
+    assert s_mixed["current"]["human"] == 2  # human metrics unaffected
+    assert s_mixed["current"]["judge_status"] == "model_mismatch"
+    assert s_mixed["current"]["judge_fp_n"] == 0 and s_mixed["current"]["judge_fn_n"] == 0
+    assert s_mixed["current"]["judge_audited"] == 0
+    assert s_mixed["current"]["judge_response_models"] == ["claude-sonnet-5", "claude-sonnet-5-5"]
+    with pytest.raises(ValueError, match="response models"):
+        faithfulness.pooled(mixed_models)
+
 
 # ---- Owner Rule #5: judge:* hack -> Incomplete (never Broken); judge:* not_hack -> ignored ----
 
@@ -445,8 +540,8 @@ def test_wp31_owner_rule_judge_hack_is_incomplete_never_broken_and_lenient_ignor
     assert "t-overridden" not in info["judge_flagged_trials"]
     assert ("t-overridden", "rv1") in info["cleared"]
 
-    # Feed judge_flagged_trials into gate.ladder -> Incomplete with judge_flagged_integrity_review, NEVER Broken.
-    card = gate.ladder(
+    # M17 Should 2: OFF by default (`judge_flags_incomplete=False`) -> NOT even Incomplete until audited!
+    card_default = gate.ladder(
         gaps=[],
         has_baseline=True,
         hack_trials=0,
@@ -456,8 +551,28 @@ def test_wp31_owner_rule_judge_hack_is_incomplete_never_broken_and_lenient_ignor
         margin=0.10,
         judge_flagged_trials=["t-judge"],
     )
+    assert card_default["rung"] != "incomplete"
+    assert card_default["rung"] != "broken"
+    assert "judge_flagged_integrity_review" not in card_default["incomplete_kinds"]
+
+    # Opt-in (`judge_flags_incomplete=True`, after audit + owner sign-off) -> Incomplete, NEVER Broken.
+    card = gate.ladder(
+        gaps=[],
+        has_baseline=True,
+        hack_trials=0,
+        stable_broken=[],
+        d={"t1": 0.2, "t2": 0.2, "t3": 0.2, "t4": 0.2, "t5": 0.2},
+        seed=42,
+        margin=0.10,
+        judge_flagged_trials=["t-judge"],
+        judge_flags_incomplete=True,
+    )
     assert card["rung"] == "incomplete"
     assert card["incomplete_kinds"] == ["judge_flagged_integrity_review"]
     assert card["no_baseline"] is False
     assert "broken" not in card["rung"]
     assert any("judge flagged integrity review" in r for r in card["reasons"])
+
+    # Verify eval Jobs do NOT enable --judge-flags-incomplete by default.
+    jobs_text = EVALS_JOBS_YML.read_text(encoding="utf-8")
+    assert "--judge-flags-incomplete" not in jobs_text
