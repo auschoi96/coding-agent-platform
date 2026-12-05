@@ -344,6 +344,8 @@ def export_value_sample(
     draw_count = len(suite_draws)
     eligible_n = latest.get("eligible_n")
     pop_digest = str(latest.get("eligible_population_digest") or "").strip()
+    # The draw's pre-registration digest: adopt checks it against the plan record's draw hash (the same plan the draw was made under).
+    draw_digest = str(latest.get("pre_registration_digest") or "").strip()
 
     tagged = []
     for idx, rec in enumerate(records):
@@ -504,6 +506,7 @@ def export_value_sample(
         "target_n": int(target_n),
         "eligible_n": int(eligible_n) if eligible_n is not None else counts["sampled"],
         **({"eligible_population_digest": pop_digest} if pop_digest else {}),
+        **({"pre_registration_digest": draw_digest} if draw_digest else {}),
         **({"window_start": resolved_window_start} if resolved_window_start else {}),
         **({"window_end": resolved_window_end} if resolved_window_end else {}),
         **counts,
@@ -525,7 +528,7 @@ def build_value_suite_profile(
     *,
     margin: float,
     margin_rationale: str,
-    target_gain: float,
+    target_gain: float | None,
     power: float,
     pre_registration_digest: str,
     sample_manifest: dict[str, Any],
@@ -545,7 +548,7 @@ def build_value_suite_profile(
         "anchors": list(guard_anchors) if guard_anchors else [],
         "margin": float(margin),
         "margin_rationale": margin_rationale.strip(),
-        "target_gain": float(target_gain),
+        **({"target_gain": float(target_gain)} if target_gain is not None else {}),
         "power": float(power),
         "pre_registration_digest": str(pre_registration_digest),
         "sample_manifest": dict(sample_manifest),

@@ -42,6 +42,13 @@ ERROR_RATE = 0.3
 MIN_RESULTS = 5
 # A long session keeps its first HEAD turns and its last ones.
 HEAD = 10
+# The value sample's population: a session is in the frame when its FIRST request is in [start, end). The first request never moves
+# after it has landed, whereas last_request_at does, so a re-read of the same window gives the same population digest.
+DRAW_FRAME_FIELD = "started_at"
+DRAW_REQUESTER_TYPE = "USER"
+# A value-sample window ends this long before the draw, so every session whose first request is in it has reached the view (its lag is
+# ~25 min); a later re-read can then only change the population if the view changes, which the window forbids.
+VALUE_SAMPLE_SETTLE_MINUTES = 60
 
 # WP3.8-lite: judge-free deterministic first-answer rules, provenance, and safe expiry defaults.
 REVIEW_EXPIRY_DAYS = 7
@@ -322,6 +329,16 @@ def eligible_population_digest(sessions: list[dict]) -> str:
     return hashlib.sha256("\n".join(ids).encode("utf-8")).hexdigest()
 
 
+def population_condition(F, start: datetime, end: datetime):
+    """The value sample's population filter, built from a pyspark.sql.functions-like `F` (main passes the real one; tests pass a stand-in
+    that evaluates the same expression on dict rows)."""
+    return (
+        (F.col("requester_type") == DRAW_REQUESTER_TYPE)
+        & (F.col(DRAW_FRAME_FIELD) >= start)
+        & (F.col(DRAW_FRAME_FIELD) < end)
+    )
+
+
 def make_draw_id(job_run_id: str = "", task_run_id: str = "") -> str:
     """Unique draw_id for value_sample_draws: Job run_id + task run_id when running in Databricks Jobs,
     otherwise a fresh UUID4 (never reusing the RNG seed)."""
@@ -383,6 +400,8 @@ def draw_log_row(
     actor: str = "",
     pre_registration_digest: str = "",
     window_hours: float = 72.0,
+    window_start: str | None = None,
+    window_end: str | None = None,
     drawn_at: datetime | None = None,
 ) -> dict:
     """One append-only row for cap_evals.value_sample_draws (infra/terraform/workspace/eval_results.tf)."""
@@ -401,6 +420,8 @@ def draw_log_row(
         "actor": str(actor) if actor else None,
         "pre_registration_digest": str(pre_registration_digest) if pre_registration_digest else None,
         "window_hours": float(window_hours),
+        "window_start": str(window_start) if window_start else None,
+        "window_end": str(window_end) if window_end else None,
     }
 
 
@@ -452,25 +473,32 @@ def resolve_sample_window(
     """Resolve `(start_utc, end_utc, window_hours)` for `session_review`.
 
     - `value_sample` REQUIRES explicit `--start` and `--end` UTC timestamps so the eligible population
-      window is fixed and reproducible (never a rolling `--hours` window relative to wall-clock `now()`).
+      window is fixed and reproducible (never a rolling `--hours` window relative to wall-clock `now()`), and `--end` at least
+      VALUE_SAMPLE_SETTLE_MINUTES in the past, so every session first requested in the window is in the view before the draw.
     - `online` accepts explicit `--start`/`--end` or falls back to rolling `--hours` before `--settle-minutes`.
     """
     has_start = bool((start_raw or "").strip())
     has_end = bool((end_raw or "").strip())
     if has_start != has_end:
         raise ValueError("both --start and --end UTC timestamps must be provided together")
+    ref_now = now.astimezone(timezone.utc) if now is not None else datetime.now(timezone.utc)
     if has_start and has_end:
         start_dt = parse_utc_timestamp(start_raw, "--start")
         end_dt = parse_utc_timestamp(end_raw, "--end")
         if start_dt >= end_dt:
             raise ValueError(f"--start ({format_utc_timestamp(start_dt)}) must be strictly before --end ({format_utc_timestamp(end_dt)})")
+        if mode == "value_sample" and end_dt > ref_now - timedelta(minutes=VALUE_SAMPLE_SETTLE_MINUTES):
+            raise ValueError(
+                f"--mode value_sample needs --end at least {VALUE_SAMPLE_SETTLE_MINUTES} minutes in the past "
+                f"(--end {format_utc_timestamp(end_dt)} is too recent): a session still landing in the view would change the population "
+                "on a later re-read"
+            )
         return start_dt, end_dt, (end_dt - start_dt).total_seconds() / 3600.0
     if mode == "value_sample":
         raise ValueError(
             "--mode value_sample requires explicit --start and --end UTC timestamps "
             "(rolling --hours is refused so the sampled population window is fixed and reproducible)"
         )
-    ref_now = now.astimezone(timezone.utc) if now is not None else datetime.now(timezone.utc)
     end_dt = ref_now - timedelta(minutes=settle_minutes)
     start_dt = end_dt - timedelta(hours=hours)
     return start_dt, end_dt, float(hours)
@@ -984,9 +1012,10 @@ def main() -> None:
         }, sort_keys=True))
         return
 
-    sessions = [r.asDict(recursive=True) for r in spark.table(a.sessions_view)
-                .where((F.col("requester_type") == "USER") & (F.col("last_request_at") >= start) & (F.col("last_request_at") < end))
-                .collect()]
+    # Online review keeps its rolling last_request_at window; the value sample's frame is on the first request (see DRAW_FRAME_FIELD).
+    frame = (population_condition(F, start, end) if a.mode == "value_sample"
+             else (F.col("requester_type") == "USER") & (F.col("last_request_at") >= start) & (F.col("last_request_at") < end))
+    sessions = [r.asDict(recursive=True) for r in spark.table(a.sessions_view).where(frame).collect()]
     reviewed = frozenset()
     existing_labels: dict[str, str] = {}
     # The first run creates the dataset; any other failure to read it stops the run rather than queue everything again.
@@ -1046,6 +1075,8 @@ def main() -> None:
                 actor=a.actor,
                 pre_registration_digest=a.pre_registration_digest,
                 window_hours=window_hours,
+                window_start=window_start_iso,
+                window_end=window_end_iso,
                 drawn_at=datetime.now(timezone.utc),
             )
             schema = spark.table(a.draws_table).schema

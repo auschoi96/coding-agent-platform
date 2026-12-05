@@ -2599,3 +2599,54 @@ describe('Ext 1 v3: pilot_model_service_users bidirectional check & listed-and-g
     expect(() => applyEditCodingAgentConfigAndDiff(mkSnap({ enabled: true }), otelNativeOp)).toThrow(/tracing/i);
   });
 });
+
+describe('WP0.6 plan record in the profile edit payload', () => {
+  it('keeps a plan_record through the payload, renders it as plain YAML, and refuses a non-mapping', () => {
+    const planRecord = {
+      schema: 'value_plan_record/1',
+      measure: 'pass_rate',
+      claim: 'better',
+      margin: 0.08,
+      margin_rationale: 'Pre-registered 8-point value bound.',
+      effect: { shape: 'logit_uniform', target_gain: 0.05, target_gain_per_task: null, c: null, sd: 0.0 },
+      attempts: 5,
+      power: 0.8,
+      alpha: 0.05,
+      sizing_seed: 20261203,
+      sample_seed: '6026-12-04-seed',
+      frame: { field: 'started_at', requester_type: 'USER', start: '2026-12-01T00:00:00Z', end: '2026-12-04T00:00:00Z' },
+      checker_version: null,
+      judge_version: null,
+      planned_tasks: 40,
+      detection_chance: 0.85,
+      detection_curve: [
+        { tasks: 20, chance: 0.5 },
+        { tasks: 40, chance: 0.85 },
+      ],
+      from_stand_in_pool: false,
+      calibration_tasks: 20,
+      draw_hash: 'a'.repeat(64),
+      launch_hash: 'b'.repeat(64),
+    };
+    const parsed = parseEditEvalSuiteJson(
+      JSON.stringify({
+        suite_name: 'value-random-16',
+        profile: { margin: 0.08, margin_rationale: 'Pre-registered 8-point value bound.', suite_role: 'value', plan_record: planRecord },
+      })
+    );
+    expect(parsed.payload.profile?.plan_record).toEqual(planRecord);
+    const diff = applyEditEvalSuiteAndDiff({
+      target: 'prod',
+      oldSuiteYaml: null,
+      oldProfileYaml: null,
+      payload: parsed.payload,
+      editsJson: parsed.editsJson,
+    });
+    expect(diff.newProfileYaml).toContain('plan_record:');
+    expect(diff.newProfileYaml).toContain('detection_curve:');
+    expect(checkPlainYamlProblems(diff.newProfileYaml!)).toEqual([]);
+    expect(() =>
+      parseEditEvalSuiteJson(JSON.stringify({ suite_name: 'ok', profile: { plan_record: ['not-a-map'] } }))
+    ).toThrow(/plan_record/);
+  });
+});

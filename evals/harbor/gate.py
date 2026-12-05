@@ -518,8 +518,8 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
                 + ("; better: the whole interval is above 0" if card["better"] else ""), *honesty_notes)
 
 
-# Canonical set of every card.* key emitted by gate.py on harbor_gate_results.labels (design-E8 v3.5 §1c, 40 keys: v3.4's review_provenance
-# plus WP2.1's faithfulness). Launch labels stay bare on harbor_trials.labels; every gate-row card label is strictly card.<name>.
+# Canonical set of every card.* key emitted by gate.py on harbor_gate_results.labels (design-E8 v3.2 §1c + WP3.8-lite review_provenance + WP0.6 card.plan_check (v3.6), 40 keys in this tree).
+# Launch labels stay bare on harbor_trials.labels; every gate-row card label is strictly card.<name>.
 CARD_LABEL_KEYS: frozenset[str] = frozenset({
     "card.arm",
     "card.baseline",
@@ -542,6 +542,7 @@ CARD_LABEL_KEYS: frozenset[str] = frozenset({
     "card.measurement_group",
     "card.measurement_group_roles",
     "card.new_tasks",
+    "card.plan_check",
     "card.planned_power",
     "card.pre_registered_claim",
     "card.process",
@@ -600,6 +601,27 @@ def launch_card_labels(rows, profile: dict) -> dict[str, str]:
         ("cross_time_caveat", cross_time),
     )
     return {f"card.{k}": str(v) for k, v in pairs if v is not None and v != ""}
+
+
+def plan_check_labels(profile: dict, *, claim: str | None, attempts, achieved_tasks: int) -> dict[str, str]:
+    """WP0.6: `card.plan_check` compares the judged run with the profile's plan record (plan_suite.check_launch_record) and carries the
+    achieved task count. `card.planned_power` is the record's PLANNED detection chance, whatever the run judged."""
+    from cap_harbor.plan_suite import PLAN_MEASURE, check_launch_record
+
+    record = profile.get("plan_record")
+    if record is None:
+        return {"card.plan_check": "none"}
+    manifest = profile.get("sample_manifest") if isinstance(profile.get("sample_manifest"), dict) else {}
+    # The gate judges pass rate only, so the run's measure is the plan's measure by construction.
+    check = check_launch_record(
+        record, measure=PLAN_MEASURE, claim=claim, margin=profile.get("margin"), attempts=attempts,
+        sample_seed=manifest.get("seed"), window_start=manifest.get("window_start"), window_end=manifest.get("window_end"),
+        achieved_tasks=achieved_tasks,
+    )
+    labels = {"card.plan_check": check["plan_check"]}
+    if record.get("detection_chance") is not None:
+        labels["card.planned_power"] = str(round(record["detection_chance"], 4))
+    return labels
 
 
 def structured_card_labels(card: dict) -> dict[str, str]:
@@ -727,7 +749,7 @@ def load_profile(path: Path) -> dict:
         raise ValueError(f"{path.name}: a profile is a mapping of work_types, anchors and thresholds")
     if unknown := sorted(set(profile) - {"work_types", "anchors", "canaries", "max_context_increase", "max_initial_context_increase",
                                          "margin", "margin_rationale", "target_gain", "power", "pre_registration_digest",
-                                         "suite_role", "sample_manifest", "kind"}):
+                                         "suite_role", "sample_manifest", "plan_record", "kind"}):
         raise ValueError(f"{path.name}: unknown keys {', '.join(unknown)}")
     for key in ("max_context_increase", "max_initial_context_increase"):
         value = profile.get(key, 0)
@@ -756,6 +778,11 @@ def load_profile(path: Path) -> dict:
             raise ValueError(f"{path.name}: suite_role must be value, guard, diagnostic, or targeted")
     if "sample_manifest" in profile and not isinstance(profile["sample_manifest"], dict):
         raise ValueError(f"{path.name}: sample_manifest must be a mapping")
+    if "plan_record" in profile:
+        from cap_harbor.plan_suite import verify_plan_record
+
+        if found := verify_plan_record(profile["plan_record"]):
+            raise ValueError(f"{path.name}: plan_record: {'; '.join(found)}")
     if profile.get("kind", "capability") not in ("capability", "regression"):
         raise ValueError(f"{path.name}: kind is capability (the default) or regression (a run can't read Safe: No breakage at best)")
     work_types_of(profile, [])
@@ -2238,6 +2265,8 @@ def judge(a, spark, mlflow, F) -> dict:
         **structured_card_labels(card),
         **arm_labels,
         **launch_card_labels(rows, profile),
+        **plan_check_labels(profile, claim=_first_label(rows, "pre_registered_claim"), attempts=a.attempts,
+                            achieved_tasks=len(judged)),
     }
 
     def rate(part, whole):

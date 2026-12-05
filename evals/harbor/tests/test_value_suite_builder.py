@@ -370,8 +370,12 @@ def test_e7_value_sample_requires_explicit_utc_window_and_export_records_window_
         )
 
     # Valid explicit UTC bounds resolve cleanly and compute exact window_hours.
+    from datetime import datetime, timezone
+
+    # `now` pinned: a value-sample window must have settled before the draw (WP0.6), so the clock can't decide this case.
     ws_dt, we_dt, wh = session_review.resolve_sample_window(
-        mode="value_sample", start_raw="2026-12-01T00:00:00Z", end_raw="2026-12-04T00:00:00Z"
+        mode="value_sample", start_raw="2026-12-01T00:00:00Z", end_raw="2026-12-04T00:00:00Z",
+        now=datetime(2026, 12, 5, tzinfo=timezone.utc),
     )
     assert session_review.format_utc_timestamp(ws_dt) == "2026-12-01T00:00:00Z"
     assert session_review.format_utc_timestamp(we_dt) == "2026-12-04T00:00:00Z"
@@ -1030,3 +1034,20 @@ def test_value_suite_quickstart_and_skill_need_no_local_python_or_hand_typed_fil
     for text in (section, value_steps):
         for banned in ("python3 -m cap_harbor", "--calibration-counts", "counts.json", "generation_outcomes.json", "[PY]", "[HAND]"):
             assert banned not in text, f"value-suite docs still have {banned!r}"
+def test_wp06_export_manifest_carries_the_draws_digest_and_its_window_for_adopt_to_check():
+    """WP0.6: the manifest takes the latest draw row's pre_registration_digest and window, so adopt can tie the plan record to the draw."""
+    records = [_review_rec("s-a", 0, "yes", "Fix the parser bug in the tokenizer module today")]
+    draws = [{
+        "draw_id": "10:1", "suite_name": "org-value", "seed": "seed-wp06", "eligible_n": 9,
+        "eligible_population_digest": "3" * 64, "drawn_at": "2026-12-01T00:00:00Z",
+        "pre_registration_digest": "a" * 64, "window_start": "2026-12-01T00:00:00Z", "window_end": "2026-12-02T00:00:00Z",
+    }]
+    res = session_intake.export_value_sample(records, suite_name="org-value", target_n=1, draw_rows=draws)
+    manifest = res["sample_manifest"]
+    assert manifest["pre_registration_digest"] == "a" * 64
+    assert manifest["window_start"] == "2026-12-01T00:00:00Z" and manifest["window_end"] == "2026-12-02T00:00:00Z"
+    # A draw row without a digest (an older draw) leaves the key out rather than writing an empty one.
+    no_digest = [{k: v for k, v in draws[0].items() if k != "pre_registration_digest"}]
+    assert "pre_registration_digest" not in session_intake.export_value_sample(
+        records, suite_name="org-value", target_n=1, draw_rows=no_digest
+    )["sample_manifest"]
