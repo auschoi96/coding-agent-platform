@@ -533,7 +533,7 @@ class Workspace:
         full = f"{secret.catalog_name}.{secret.schema_name}.{secret.name}"
         self.uc_secrets[full] = SimpleNamespace(full_name=full, comment=secret.comment)
         self.stored_values[full] = secret.value
-        self.writes.append(("uc secret", full, secret.expire_time.ToJsonString()))
+        self.writes.append(("uc secret", full, secret.expire_time.ToJsonString() if secret.expire_time else None))
 
     def mint(self, service_principal_id, lifetime):
         expire = stamp(NOW + timedelta(seconds=int(lifetime.removesuffix("s"))))
@@ -1021,7 +1021,7 @@ def test_any_other_workspace_error_is_a_stop_and_the_rows_are_shown(ws, capsys):
 IDENTITY_STEPS = ["sp cap-ci", "sp cap-probe", "sp cap-eval", "sp cap-trial", "admins", "run as", "manages cap-eval", "approvers group",
                   "grant catalog",
                   "secrets schema",
-                  "secret", "grant schema", "grant secret", "grant volume"]
+                  "secret", "hmac secret", "grant schema", "grant secret", "grant hmac secret", "grant volume"]
 
 
 def prepared(ws, kit, **widgets):
@@ -1054,15 +1054,20 @@ def test_prepare_makes_the_identities_and_their_access_and_records_them(ws, kit)
     assert ws.grants[("catalog", CATALOG, ci)] == {"USE_CATALOG", "USE_SCHEMA", "CREATE_SCHEMA", "MANAGE"}
     assert ws.grants[("schema", f"{CATALOG}.cap_secrets", ev)] == {"USE_SCHEMA"}
     assert ws.grants[("secret", f"{CATALOG}.cap_secrets.cap_trial_oauth", ev)] == {"READ_SECRET"}
+    assert ws.grants[("secret", f"{CATALOG}.cap_secrets.cap_faithfulness_hmac", ev)] == {"READ_SECRET"}
     assert ws.grants[("volume", f"{CATALOG}.cap_ops.releases", ci)] == {"READ_VOLUME"}
     assert ws.grants[("volume", f"{CATALOG}.cap_ops.inputs", ci)] == {"READ_VOLUME", "WRITE_VOLUME"}  # apply mode writes it (PR-2b)
     assert ws.grants[("volume", f"{CATALOG}.cap_ops.changes", ci)] == {"READ_VOLUME"}
     assert ("schema", f"{CATALOG}.cap_secrets") in ws.writes
     trial = ws.sps["cap-trial"][0]
-    assert ws.stored_values == {f"{CATALOG}.cap_secrets.cap_trial_oauth": SECRET}
+    assert set(ws.stored_values) == {f"{CATALOG}.cap_secrets.cap_trial_oauth", f"{CATALOG}.cap_secrets.cap_faithfulness_hmac"}
+    assert ws.stored_values[f"{CATALOG}.cap_secrets.cap_trial_oauth"] == SECRET
+    hmac_val = ws.stored_values[f"{CATALOG}.cap_secrets.cap_faithfulness_hmac"]
+    assert re.fullmatch(r"[0-9a-f]{64}", hmac_val)
     comment = ws.uc_secrets[f"{CATALOG}.cap_secrets.cap_trial_oauth"].comment
     assert f"SP secret id secret-1, expires {stamp(NOW + timedelta(days=90))}" in comment and trial.application_id in comment
     assert ("uc secret", f"{CATALOG}.cap_secrets.cap_trial_oauth", stamp(NOW + timedelta(days=90))) in ws.writes
+    assert ("uc secret", f"{CATALOG}.cap_secrets.cap_faithfulness_hmac", None) in ws.writes
     record = record_of(ws)
     assert record["account_id"] == ACCOUNT and record["account_id_source"] == "the workspace's host metadata"
     assert record["service_principals"] == {n: {"application_id": sps[0].application_id, "id": sps[0].id,
@@ -1093,11 +1098,15 @@ def test_check_reads_the_identities_and_writes_nothing(ws, kit):
 
 def test_the_minted_secret_shows_nowhere(ws, kit, capsys):
     out, results = prepared(ws, kit)
-    assert results["secret"] == "DONE"
+    assert results["secret"] == "DONE" and results["hmac secret"] == "DONE"
     printed = capsys.readouterr()
-    assert SECRET not in printed.out + printed.err + json.dumps(out) + repr(out)
-    assert SECRET not in (inbox(ws) / "config/prod/identities.json").read_text()
-    assert list(ws.stored_values.values()) == [SECRET]  # the one place it goes
+    hmac_val = ws.stored_values[f"{CATALOG}.cap_secrets.cap_faithfulness_hmac"]
+    for secret_val in (SECRET, hmac_val):
+        assert secret_val not in printed.out + printed.err + json.dumps(out) + repr(out)
+        assert secret_val not in (inbox(ws) / "config/prod/identities.json").read_text()
+    assert set(ws.stored_values) == {f"{CATALOG}.cap_secrets.cap_trial_oauth", f"{CATALOG}.cap_secrets.cap_faithfulness_hmac"}
+    assert ws.stored_values[f"{CATALOG}.cap_secrets.cap_trial_oauth"] == SECRET
+    assert re.fullmatch(r"[0-9a-f]{64}", hmac_val)
 
 
 def test_a_secret_that_fails_its_check_is_deleted_again_and_shown_nowhere(ws, kit, capsys):

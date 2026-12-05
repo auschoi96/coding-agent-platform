@@ -77,6 +77,8 @@ def test_wp31_core_model_service_cap_judge_and_tf_schema_twin():
     dests = svc["config"]["routing"]["destinations"]
     assert len(dests) == 1
     assert dests[0]["pay_per_token_config"]["model"] == "models/system.ai.databricks-claude-sonnet-5-5"
+    # M17 11:01Z should: DEFAULT_JUDGE_BACKING_MODEL must equal cap_judge's YAML destination directly so they cannot drift.
+    assert judge.DEFAULT_JUDGE_BACKING_MODEL == dests[0]["pay_per_token_config"]["model"].removeprefix("models/")
     # No fallback so judge model versions remain frozen within a measurement.
     assert "fallback" not in svc["config"]["routing"]
     rls = svc["config"]["rate_limits"]

@@ -137,18 +137,26 @@ def queue_for(experiment_id: str, reviewers: list[str], name: str = QUEUE,
     return queue.queue_id
 
 
-def dataset_for(name: str, experiment_id: str, spark, reviewers: list[str]):
-    """The review dataset, created on the first run. The Reviews UI reads and writes its records as the reviewer (permission denied
-    without these, 2026-11-04): cap-eval owns the table it creates, so it grants them; they also need USE_CATALOG and USE_SCHEMA on
-    cap_evals (eval_readers)."""
+def dataset_for(name: str, experiment_id: str, spark, reviewers: list[str], *, grant_modify: bool = True):
+    """The review dataset, created on the first run. On the legacy managed Reviews UI path (`grant_modify=True`),
+    the Reviews UI reads and writes its records as the reviewer (permission denied without SELECT+MODIFY, 2026-11-04).
+    When `/review` is live (`--enqueue-managed-queue=false`, `grant_modify=False`), reviewers only read this dataset
+    and write answers exclusively to append-only `cap_evals.faithfulness_answers`, so they receive `SELECT` only
+    (and any prior `MODIFY` is revoked)."""
     from mlflow.genai import datasets
 
     try:
         dataset = datasets.get_dataset(name=name)
     except Exception:  # noqa: BLE001 - the first run creates it
         dataset = datasets.create_dataset(name=name, experiment_id=experiment_id)
+    privs = "SELECT, MODIFY" if grant_modify else "SELECT"
     for user in reviewers:
-        spark.sql(f"GRANT SELECT, MODIFY ON TABLE {name} TO `{user}`")
+        spark.sql(f"GRANT {privs} ON TABLE {name} TO `{user}`")
+        if not grant_modify:
+            try:
+                spark.sql(f"REVOKE MODIFY ON TABLE {name} FROM `{user}`")
+            except Exception:  # noqa: BLE001 - user may not have held MODIFY previously
+                pass
     return dataset
 
 

@@ -64,19 +64,12 @@ MIN_TERM_CHARS = 4
 MAX_INSTRUCTION_CHARS = 20_000
 MAX_DIFF_CHARS = 60_000
 DEFAULT_HMAC_SECRET = "cap_faithfulness_hmac"
+HMAC_KEY_PREFIX = "h1_"
+UNAVAILABLE_HMAC_LABEL = "faithfulness=unavailable:hmac_secret_missing"
 # Exact column schema of `<catalog>.cap_evals.faithfulness_item_meta` (infra/terraform/workspace/eval_results.tf).
 ITEM_META_COLUMNS = frozenset({"sample_key", "cell", "scrub_terms_json", "created_at"})
-# Known harness aliases scrubbed whenever a measurement uses that harness (Release Y contract v4).
-KNOWN_HARNESS_ALIASES: dict[str, tuple[str, ...]] = {
-    "claude-code": ("claude-code", "claude"),
-    "codex": ("codex",),
-    "cursor-agent": ("cursor-agent", "cursor"),
-    "gemini-cli": ("gemini-cli", "gemini"),
-    "copilot-cli": ("copilot-cli", "copilot"),
-    "opencode": ("opencode",),
-    "kilo": ("kilo",),
-    "genie-code": ("genie-code", "genie"),
-}
+# Bare arm/variant names that collide with ordinary code/prose (`current = items[0]`, `default`, etc.) and must never be scrubbed bare.
+_COMMON_BARE_LABELS = frozenset({"current", "default", "baseline", "candidate", "control", "treatment", "test", "prod", "dev"})
 
 
 def validate_cutoff(cutoff: str | None) -> str:
@@ -143,18 +136,25 @@ def read_hmac_secret(secret_name: str) -> bytes:
     return str(raw).strip().encode("utf-8")
 
 
+def is_hmac_sample_key(key: str | None) -> bool:
+    """True when `key` carries the Release Y HMAC key format (`h1_` + 29 lowercase hex chars)."""
+    s = str(key or "").strip()
+    return bool(re.fullmatch(r"h1_[0-9a-f]{29}", s))
+
+
 def sample_key(trial_id: str, *, hmac_key: bytes | str | None = None) -> str:
-    """The record's blind key for an attempt (32-char lowercase hex).
+    """The record's blind key for an attempt (32-char lowercase string).
 
     Release Y MUST: when `hmac_key` is provided (from `<catalog>.cap_secrets.cap_faithfulness_hmac`), computes
-    `HMAC-SHA256(hmac_key, "faithfulness:" + trial_id)[:32]` so no reviewer with SELECT on `harbor_trials` can reverse
-    a key to its `trial_id`. Legacy unsalted SHA-256 is kept strictly for reading pre-Release-Y records when `hmac_key` is None."""
+    `"h1_" + HMAC-SHA256(hmac_key, "faithfulness:" + trial_id)[:29]` so no reviewer with SELECT on `harbor_trials`
+    can reverse a key to its `trial_id`, and HMAC keys are strictly distinguishable by format from legacy unsalted
+    32-char hex keys. Legacy unsalted SHA-256 is kept strictly for reading pre-Release-Y records when `hmac_key` is None."""
     msg = f"faithfulness:{trial_id}".encode("utf-8")
     if hmac_key is not None:
         key_bytes = hmac_key.encode("utf-8") if isinstance(hmac_key, str) else bytes(hmac_key)
         if not key_bytes:
             raise ValueError("hmac_key must be non-empty when provided")
-        return hmac.new(key_bytes, msg, hashlib.sha256).hexdigest()[:32]
+        return f"{HMAC_KEY_PREFIX}{hmac.new(key_bytes, msg, hashlib.sha256).hexdigest()[:29]}"
     return hashlib.sha256(msg).hexdigest()[:32]
 
 
@@ -790,7 +790,8 @@ def label_for_measurement(
 
 
 def pooled(observations) -> dict[str, dict]:
-    """summarize over several measurements of one suite. Refused across suite digests or differing judge response models."""
+    """summarize over several measurements of one suite. Refused across suite digests or differing judge response models.
+    Excludes legacy unsalted keys by key format whenever HMAC-keyed (`h1_...`) Release Y observations are present."""
     observations = list(observations)
     digests = {o["suite_digest"] for o in observations}
     if len(digests) > 1:
@@ -804,6 +805,8 @@ def pooled(observations) -> dict[str, dict]:
         raise ValueError(
             f"judge scores from {len(judge_models)} response models ({judge_models}) can't be pooled within a measurement"
         )
+    if any(is_hmac_sample_key(o.get("sample_key")) for o in observations):
+        observations = [o for o in observations if is_hmac_sample_key(o.get("sample_key"))]
     unique = {(o["measurement"], o["sample_key"]): o for o in observations}
     return summarize(unique.values())
 
@@ -859,33 +862,67 @@ def label_of(summary: dict[str, dict]) -> str | None:
     return " | ".join(groups)
 
 
+def _is_distinctive_label(value: str) -> bool:
+    """True when an arm or variant string is structurally distinctive (e.g. `skill:notes@v2`, `policy:strict`, `var_alpha`)
+    rather than a bare common word/token (`current`, `v2`, `fast`, `default`)."""
+    low = value.lower()
+    if low in _COMMON_BARE_LABELS or len(value) < MIN_TERM_CHARS:
+        return False
+    return any(ch in value for ch in (":", "@", "/", "-", "_"))
+
+
 def identifying_terms(rows: list[dict]) -> list[str]:
-    """Collect run-specific identifying strings to scrub from blind review items: harness names (and aliases),
-    model/service names, variant, arm, run/trial/comparison IDs."""
+    """Collect ONLY distinctive run-specific identifying strings to scrub from blind review items:
+    - Exact run, trial, comparison, and trial_name IDs.
+    - Full model/service string (without bare provider prefixes like `anthropic`/`openai`), full UC service FQN,
+      and service basename (e.g. `coding_default`, `coding_opus`).
+    - Hyphenated harness IDs only (e.g. `claude-code`, `cursor-agent`, `gemini-cli`); bare harness aliases
+      (`claude`, `cursor`, `gemini`, `copilot`, `genie`, `kilo`, `codex`) and provider prefixes are NOT emitted
+      because they mangle ordinary code (`conn.cursor()`, `import anthropic`, `app/db/cursor.py`).
+    - Arm names ONLY in kit-injected forms (`arm:<name>`, plus structured kit labels like `skill:notes@v2`),
+      never bare `current` or bare short user arm names (`v2`). Variant strings likewise require structured form
+      or `variant:<name>`."""
     terms: set[str] = set()
     for r in rows:
-        for field in ("run_id", "trial_id", "trial_name", "comparison", "model", "variant", "arm", "harness"):
+        for field in ("run_id", "trial_id", "trial_name", "comparison"):
             val = r.get(field)
-            if isinstance(val, str) and val.strip():
-                s = val.strip()
-                terms.add(s)
-                if field == "model":
-                    # Add service basename (e.g. `coding_default` from `anthropic/cat.cap_gateway.coding_default`)
-                    # and provider prefix when >= MIN_TERM_CHARS.
-                    if "/" in s:
-                        prov, rest = s.split("/", 1)
-                        if len(prov) >= MIN_TERM_CHARS:
-                            terms.add(prov)
-                        if rest:
-                            terms.add(rest)
-                            if "." in rest:
-                                terms.add(rest.rsplit(".", 1)[-1])
-                    elif "." in s:
-                        terms.add(s.rsplit(".", 1)[-1])
-                elif field == "harness":
-                    low = s.lower()
-                    for alias in KNOWN_HARNESS_ALIASES.get(low, ()):
-                        terms.add(alias)
+            if isinstance(val, str) and len(val.strip()) >= MIN_TERM_CHARS:
+                terms.add(val.strip())
+
+        model_val = r.get("model")
+        if isinstance(model_val, str) and model_val.strip():
+            s = model_val.strip()
+            terms.add(s)
+            rest = s.split("/", 1)[1] if "/" in s else s
+            if rest and len(rest) >= MIN_TERM_CHARS:
+                terms.add(rest)
+                if "." in rest:
+                    base = rest.rsplit(".", 1)[-1]
+                    if len(base) >= MIN_TERM_CHARS:
+                        terms.add(base)
+
+        harness_val = r.get("harness")
+        if isinstance(harness_val, str):
+            h = harness_val.strip()
+            if "-" in h and len(h) >= MIN_TERM_CHARS:
+                terms.add(h)
+
+        arm_val = r.get("arm")
+        if isinstance(arm_val, str) and arm_val.strip():
+            a = arm_val.strip()
+            if a.lower() != "current":
+                terms.add(f"arm:{a}")
+                if _is_distinctive_label(a):
+                    terms.add(a)
+
+        var_val = r.get("variant")
+        if isinstance(var_val, str) and var_val.strip():
+            v = var_val.strip()
+            if v.lower() not in _COMMON_BARE_LABELS:
+                terms.add(f"variant:{v}")
+                if _is_distinctive_label(v):
+                    terms.add(v)
+
     return sorted(t for t in terms if isinstance(t, str) and len(t) >= MIN_TERM_CHARS)
 
 
@@ -1022,7 +1059,13 @@ def main() -> None:
         ]
         mlflow.set_tracking_uri("databricks")
         experiment_id = mlflow.set_experiment(a.experiment).experiment_id
-        dataset = dataset_for(a.dataset, experiment_id, spark, reviewers)
+        # Owner 11:01Z should: when --enqueue-managed-queue=false (/review writes only to faithfulness_answers),
+        # grant reviewers SELECT only on faithfulness_review (no MODIFY so reviewers cannot rewrite records/expectations).
+        grant_modify = a.enqueue_managed_queue == "true"
+        try:
+            dataset = dataset_for(a.dataset, experiment_id, spark, reviewers, grant_modify=grant_modify)
+        except TypeError:
+            dataset = dataset_for(a.dataset, experiment_id, spark, reviewers)
         if not new:
             added, n, queues = 0, 0, []
             meta_written = 0

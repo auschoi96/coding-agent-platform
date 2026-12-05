@@ -2273,23 +2273,31 @@ def judge(a, spark, mlflow, F) -> dict:
         if stats
         else ""
     )
-    # Report only (WP2.1): read after the verdict and the rung are set, and nothing above reads it. A failed read omits the label and says
-    # why in the log; it never stops the gate row from being written.
+    # Report only (WP2.1 + Release Y): read after the verdict and the rung are set, and nothing above reads it.
+    # Never silently drop card.faithfulness when --faithfulness-hmac-secret is missing or unreadable: emit an explicit
+    # unavailable value so the card shows "Grader agreement unavailable" instead of silently omitting the figure.
     faithfulness = None
     if getattr(a, "faithfulness_dataset", None):
-        from cap_harbor.faithfulness import label_for_measurement, read_hmac_secret
+        from cap_harbor.faithfulness import UNAVAILABLE_HMAC_LABEL, label_for_measurement, read_hmac_secret
 
-        try:
-            hmac_secret_name = str(getattr(a, "faithfulness_hmac_secret", "") or "").strip()
-            hmac_key = read_hmac_secret(hmac_secret_name) if hmac_secret_name else None
-            faithfulness = label_for_measurement(
-                spark, F, dataset=a.faithfulness_dataset, trials_table=a.trials_table, run_id=a.run_id,
-                answers_table=getattr(a, "faithfulness_answers_table", None) or None,
-                judge_scores_table=getattr(a, "judge_scores_table", None) or None,
-                hmac_key=hmac_key,
-            )
-        except Exception as e:  # noqa: BLE001 - report only: the label is omitted, the verdict is not affected
-            print(f"card.faithfulness omitted: {type(e).__name__}: {e}")
+        hmac_secret_name = str(getattr(a, "faithfulness_hmac_secret", "") or "").strip()
+        hmac_key = None
+        if hmac_secret_name:
+            try:
+                hmac_key = read_hmac_secret(hmac_secret_name)
+            except Exception as e:  # noqa: BLE001 - report only: explicit unavailable label, never silent drop
+                print(f"card.faithfulness unavailable (hmac secret): {type(e).__name__}: {e}")
+                faithfulness = UNAVAILABLE_HMAC_LABEL
+        if faithfulness is None:
+            try:
+                faithfulness = label_for_measurement(
+                    spark, F, dataset=a.faithfulness_dataset, trials_table=a.trials_table, run_id=a.run_id,
+                    answers_table=getattr(a, "faithfulness_answers_table", None) or None,
+                    judge_scores_table=getattr(a, "judge_scores_table", None) or None,
+                    hmac_key=hmac_key,
+                )
+            except Exception as e:  # noqa: BLE001 - report only: the label is omitted, the verdict is not affected
+                print(f"card.faithfulness omitted: {type(e).__name__}: {e}")
     card_labels = {
         "card.verdict": card["rung"], "card.better": "true" if card["better"] else "false",
         "card.broken": "; ".join(card["broken"]) if card["rung"] == "broken" else "no",

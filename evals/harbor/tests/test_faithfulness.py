@@ -695,10 +695,20 @@ def test_contract_v4_hmac_sample_key_cannot_match_unsalted_and_main_fails_closed
     unsalted = fa.sample_key("tid-secret-1")
     salted_a = fa.sample_key("tid-secret-1", hmac_key=b"env-secret-a")
     salted_b = fa.sample_key("tid-secret-1", hmac_key=b"env-secret-b")
-    assert len(salted_a) == 32 and salted_a != unsalted and salted_a != salted_b
+    assert len(salted_a) == 32 and salted_a.startswith("h1_") and fa.is_hmac_sample_key(salted_a)
+    assert not fa.is_hmac_sample_key(unsalted)
+    assert salted_a != unsalted and salted_a != salted_b
     assert salted_a == fa.sample_key("tid-secret-1", hmac_key="env-secret-a")
     with pytest.raises(ValueError, match="non-empty"):
         fa.sample_key("tid-secret-1", hmac_key=b"")
+
+    # M17 11:01Z: legacy unsalted keys are excluded from pooling when HMAC keys are present (don't delete, exclude by format).
+    mixed_pool = [
+        {"measurement": "m-old", "suite_digest": "sd-1", "sample_key": unsalted, "setup": "current", "grader": "pass", "value": "no", "human": True},
+        {"measurement": "m-new", "suite_digest": "sd-1", "sample_key": salted_a, "setup": "current", "grader": "pass", "value": "yes", "human": True},
+    ]
+    p_res = fa.pooled(mixed_pool)["current"]
+    assert p_res["sampled"] == 1 and p_res["fp"] == 0 and p_res["fp_n"] == 1
 
     # main() fails closed when --hmac-secret is omitted.
     monkeypatch.setenv("MLFLOW_DATABRICKS_ENDPOINT_HTTP_RETRY_TIMEOUT", "60")
@@ -713,24 +723,108 @@ def test_contract_v4_hmac_sample_key_cannot_match_unsalted_and_main_fails_closed
         fa.main()
 
 
-def test_contract_v4_scrub_boundary_catches_hyphen_and_dot_joined_terms_and_includes_harness():
+def test_review_dataset_for_drops_modify_when_grant_modify_false(monkeypatch):
+    """Owner 11:01Z should: when --enqueue-managed-queue=false (/review writes only to faithfulness_answers),
+    reviewers get SELECT only on faithfulness_review and MODIFY is revoked."""
+    from cap_harbor import review as review_module
+
+    sql_calls: list[str] = []
+    fake_spark = SimpleNamespace(sql=lambda q: sql_calls.append(q))
+    fake_ds = SimpleNamespace(name="cat.cap_evals.faithfulness_review")
+    fake_datasets = SimpleNamespace(get_dataset=lambda name: fake_ds, create_dataset=lambda name, experiment_id: fake_ds)
+    monkeypatch.setitem(sys.modules, "mlflow", SimpleNamespace(genai=SimpleNamespace(datasets=fake_datasets)))
+    monkeypatch.setitem(sys.modules, "mlflow.genai", SimpleNamespace(datasets=fake_datasets))
+
+    review_module.dataset_for("cat.cap_evals.faithfulness_review", "exp-1", fake_spark, ["alice@co.com"], grant_modify=False)
+    assert "GRANT SELECT ON TABLE cat.cap_evals.faithfulness_review TO `alice@co.com`" in sql_calls
+    assert "REVOKE MODIFY ON TABLE cat.cap_evals.faithfulness_review FROM `alice@co.com`" in sql_calls
+    assert not any("GRANT SELECT, MODIFY" in q for q in sql_calls)
+
+    sql_calls.clear()
+    review_module.dataset_for("cat.cap_evals.faithfulness_review", "exp-1", fake_spark, ["alice@co.com"], grant_modify=True)
+    assert "GRANT SELECT, MODIFY ON TABLE cat.cap_evals.faithfulness_review TO `alice@co.com`" in sql_calls
+
+
+def test_gate_emits_explicit_unavailable_card_label_when_hmac_secret_missing(monkeypatch, capsys, tmp_path):
+    """M17 11:01Z MUST: gate.py must NOT silently omit card.faithfulness when --faithfulness-hmac-secret is missing."""
+    from test_gate_baselines import SAME, nightly
+
+    (tmp_path / "suites").mkdir()
+    (tmp_path / "suites" / "x.profile.yaml").write_text("margin: 0.10\n", encoding="utf-8")
+    monkeypatch.setattr(fa, "read_hmac_secret", lambda _name: (_ for _ in ()).throw(RuntimeError("NOT_FOUND: missing hmac")))
+    report, _ = nightly(
+        monkeypatch, capsys, tmp_path,
+        [("job-1", 0, SAME, {}), ("job-2", 1, SAME, {})],
+        argv=(
+            "--print-only",
+            "--faithfulness-dataset", "cat.cap_evals.faithfulness_review",
+            "--faithfulness-hmac-secret", "cat.cap_secrets.cap_faithfulness_hmac",
+        ),
+    )
+    assert report["card"]["card.faithfulness"] == fa.UNAVAILABLE_HMAC_LABEL
+    assert report["card"]["card.faithfulness"] == "faithfulness=unavailable:hmac_secret_missing"
+
+
+def test_contract_v4_scrub_boundary_catches_hyphen_and_dot_joined_terms_and_preserves_ordinary_code():
     rows = [
         {
             "run_id": "job-555", "trial_id": "job-555-t1", "trial_name": "t1__0", "comparison": "job-550",
-            "model": "anthropic/cat.cap_gateway.coding_opus", "variant": "var_alpha", "arm": "candidate_arm",
+            "model": "anthropic/cat.cap_gateway.coding_default", "variant": "var_alpha", "arm": "current",
             "harness": "claude-code",
-        }
+        },
+        {
+            "run_id": "job-556", "trial_id": "job-556-t1", "trial_name": "t1__0", "comparison": "job-550",
+            "model": "anthropic/cat.cap_gateway.coding_opus", "variant": "policy:strict", "arm": "v2",
+            "harness": "cursor-agent",
+        },
+        {
+            "run_id": "job-557", "trial_id": "job-557-t1", "trial_name": "t1__0", "comparison": "job-550",
+            "model": "openai/cat.cap_gateway.coding_codex", "variant": None, "arm": "skill:notes@v2",
+            "harness": "codex",
+        },
     ]
     terms = fa.identifying_terms(rows)
-    for expected in ("claude-code", "claude", "coding_opus", "anthropic", "job-555", "candidate_arm", "var_alpha"):
+    # Distinctive IDs MUST be emitted:
+    for expected in (
+        "claude-code", "cursor-agent",
+        "coding_default", "coding_opus", "coding_codex",
+        "cat.cap_gateway.coding_default", "anthropic/cat.cap_gateway.coding_opus",
+        "job-555", "job-556", "job-550",
+        "arm:v2", "skill:notes@v2", "arm:skill:notes@v2", "var_alpha", "policy:strict",
+    ):
         assert expected in terms
+    # Common words / bare aliases / bare arm names / provider prefixes MUST NOT be emitted (4c M1' fix):
+    for forbidden in ("claude", "cursor", "codex", "current", "anthropic", "openai", "v2"):
+        assert forbidden not in terms
 
-    # S1: hyphen-joined and dot-joined occurrences MUST be scrubbed instead of leaking.
+    # Ordinary code & prose MUST stay completely intact when scrubbed with real identifying_terms(rows):
+    ordinary = (
+        "import anthropic\n"
+        "cur = conn.cursor()\n"
+        "self.cursor.execute('SELECT 1')\n"
+        "current = items[0]\n"
+        "# keep the current API in app/db/cursor.py\n"
+        "# Ask Claude to summarize\n"
+    )
+    assert fa.scrub(ordinary, terms) == ordinary
+
+    # S1: hyphen-joined and dot-joined distinctive IDs MUST be scrubbed instead of leaking:
     out = fa.scrub("repo=sample_harness_x-repo model=foo.coding_opus agent=claude-code-runner", ["sample_harness_x", *terms])
     assert "sample_harness_x" not in out
     assert "coding_opus" not in out
     assert "claude-code" not in out
     assert out == "repo=<redacted>-repo model=foo.<redacted> agent=<redacted>-runner"
+
+
+def test_shared_scrub_terms_fixture_matches_identifying_terms_producer():
+    """Owner 11:21Z: shared repo fixture is regenerated from real identifying_terms(rows) and asserted equal,
+    so any drift on either Python producer or TypeScript consumer fails tests."""
+    fixture_path = REPO / "bundles" / "admin" / "app" / "shared" / "__fixtures__" / "scrub-terms.json"
+    doc = json.loads(fixture_path.read_text(encoding="utf-8"))
+    regenerated = fa.identifying_terms(doc["rows"])
+    assert regenerated == doc["scrub_terms"]
+    for sample in doc["preserved_code_samples"]:
+        assert fa.scrub(sample, regenerated) == sample, f"ordinary code mangled: {sample!r}"
 
 
 def test_contract_v4_item_meta_tf_schema_twin_and_write_on_sampling(tmp_path, monkeypatch, capsys):

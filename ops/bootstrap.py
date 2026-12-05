@@ -77,6 +77,7 @@ import hashlib
 import io
 import json
 import re
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -117,7 +118,7 @@ OPS_ACCESS = (
     ("cap-eval", "grant cap-eval changes", "volume", CHANGES_VOLUME, ["READ_VOLUME", "WRITE_VOLUME"]),
 )
 RUN_ONCE = "Run install or upgrade once: it grants them."  # what a missing OPS_ACCESS grant says to do, on an install from before it
-SECRETS, TRIAL_SECRET = "cap_secrets", "cap_trial_oauth"
+SECRETS, TRIAL_SECRET, FAITHFULNESS_HMAC_SECRET = "cap_secrets", "cap_trial_oauth", "cap_faithfulness_hmac"
 CLIENTS_INSTALLER = "cap_gateway/clients/clients/install.sh"  # Terraform publishes it (clients.tf)
 EXPIRY_TABLE = "cap_obs.secret_expiry"  # Terraform's (command_center.tf); the admin appends to it as a secret_recorder
 # bundles/core/resources/schemas.yml's schemas, and cap-deploy's install record under the kit folder (ops/cap_kit_ops/deploy.py RECORD),
@@ -869,6 +870,35 @@ def trial_secret(client, catalog: str, trial: dict, write: bool, rows: list, tok
     return {"secret_id": created.id, "expire_time": f"{instant(created.expire_time):%Y-%m-%dT%H:%M:%SZ}"}
 
 
+def faithfulness_hmac_secret(client, catalog: str, write: bool, rows: list) -> bool:
+    """Per-environment random 32-byte HMAC key for blind faithfulness sample_key hashing, stored in
+    <catalog>.cap_secrets.cap_faithfulness_hmac: its value lives only in this function's locals and the
+    one create_secret call, never in a row, stdout, or result. Read by cap-eval only (never cap-admin)."""
+    full = f"{catalog}.{SECRETS}.{FAITHFULNESS_HMAC_SECRET}"
+    try:
+        existing = client.secrets_uc.get_secret(full, include_value=False)
+    except NotFound:
+        existing = None
+    if existing is not None:
+        step(rows, "hmac secret", "ALREADY", f"{full}")
+        return True
+    if not write:
+        step(rows, "hmac secret", "TODO", f"{full} doesn't exist yet",
+             "Run with mode install (or upgrade): it mints the blind-review HMAC secret into it.")
+        return False
+    raw_value = secrets.token_hex(32)
+    try:
+        client.secrets_uc.create_secret(Secret(
+            name=FAITHFULNESS_HMAC_SECRET, catalog_name=catalog, schema_name=SECRETS, value=raw_value,
+            comment="Per-environment random 32-byte HMAC key for blind faithfulness sample_key hashing "
+                    "(evals/harbor/cap_harbor/faithfulness.py). Read by cap-eval only. Written by the kit's bootstrap notebook."))
+    except Exception as error:  # never expose response body, which could echo the secret value
+        why = str(error) if isinstance(error, Stop) else type(error).__name__
+        raise Stop(f"storing the blind-review HMAC secret in {full} failed ({why}): run it again") from None
+    step(rows, "hmac secret", "DONE", f"minted blind-review HMAC secret into {full} (its value is shown nowhere)")
+    return True
+
+
 def run_sql(client, warehouse: str, statement: str, params: dict, sleep=time.sleep) -> list:
     """One statement on the admin's warehouse, its values as named parameters, waited for (a stopped warehouse starts first): its
     rows. A failure stops the run with the state and the error's first line (the statement holds no value, only parameter names)."""
@@ -964,10 +994,14 @@ def identities(client, me, write: bool, catalog: str, env: str, typed_account: s
     if admin_schema(client, catalog, SECRETS, me.user_name, write, rows, "secrets schema"):
         secret = trial_secret(client, catalog, sps["cap-trial"], write, rows, token_check, now)
         result["trial_secret"] = secret
+        hmac_ok = faithfulness_hmac_secret(client, catalog, write, rows)
         grant(client, "schema", f"{catalog}.{SECRETS}", sps["cap-eval"]["application_id"], "cap-eval", ["USE_SCHEMA"], write, rows)
         if secret:
             grant(client, "secret", f"{catalog}.{SECRETS}.{TRIAL_SECRET}", sps["cap-eval"]["application_id"], "cap-eval",
                   ["READ_SECRET"], write, rows)
+        if hmac_ok:
+            grant(client, "secret", f"{catalog}.{SECRETS}.{FAITHFULNESS_HMAC_SECRET}", sps["cap-eval"]["application_id"], "cap-eval",
+                  ["READ_SECRET"], write, rows, "grant hmac secret")
     # cap-ci reads the release volume and the change sets, and reads and writes the applied inputs (KIT_VOLUMES). Its catalog-wide
     # USE_SCHEMA reaches cap_ops. Its catalog MANAGE could grant it more, so this is a guard against mistakes, not a boundary;
     # cap-deploy checks the release against the anchor, and the applied inputs against the record's digest, at run time.

@@ -173,7 +173,7 @@ appends their IDs to `~/cap-values.sh`, grants `cap-ci` four privileges on the k
 of `cap-eval`, keeps `cap-trial`'s secret in a schema `cap_secrets` that you own, readable by `cap-eval`, and creates the approvers
 account group `cap-approvers-$KIT_WORKSPACE_ID-$KIT_ENV` with you in it. No compute runs. Undo:
 `databricks service-principals delete <id>`, the grants with `"remove"` in place of `"add"`, `databricks secrets-uc delete-secret
-$KIT_CATALOG.cap_secrets.cap_trial_oauth` and `databricks schemas delete $KIT_CATALOG.cap_secrets`, `databricks api delete
+$KIT_CATALOG.cap_secrets.cap_trial_oauth`, `databricks secrets-uc delete-secret $KIT_CATALOG.cap_secrets.cap_faithfulness_hmac` and `databricks schemas delete $KIT_CATALOG.cap_secrets`, `databricks api delete
 /api/2.0/account/scim/v2/Groups/$CAP_APPROVERS_ID`, and the UI changes reversed.
 After step 4, `cap-eval`'s rule set belongs to Terraform, so take the Manager role back there, not in the UI.
 
@@ -189,6 +189,7 @@ echo "cap-ci reads the trace table: $(databricks grants get-effective table $KIT
 echo "cap-ci in admins: $(G=$(databricks groups list --filter 'displayName eq "admins"' -o json | jq -r '.[0].id'); databricks groups get "$G" -o json | jq --arg id "$CAP_CI_ID" '[.members[]?.value] | index($id) != null')"
 echo "cap-ci is a Manager of cap-eval: $(databricks api get "/api/2.0/preview/accounts/access-control/rule-sets?name=accounts/$KIT_ACCOUNT_ID/servicePrincipals/$CAP_EVAL_APP_ID/ruleSets/default&etag=" -o json | jq --arg p "servicePrincipals/$CAP_CI_APP_ID" '[.grant_rules[]? | select(.role == "roles/servicePrincipal.manager") | .principals[]] | index($p) != null')"
 echo "cap-eval reads cap-trial's secret: $(databricks grants get secret $KIT_CATALOG.cap_secrets.cap_trial_oauth -o json | jq --arg p "$CAP_EVAL_APP_ID" '[.privilege_assignments[]? | select(.principal == $p) | .privileges[]?] | index("READ_SECRET") != null')"
+echo "cap-eval reads the blind-review HMAC secret: $(databricks grants get secret $KIT_CATALOG.cap_secrets.cap_faithfulness_hmac -o json | jq --arg p "$CAP_EVAL_APP_ID" '[.privilege_assignments[]? | select(.principal == $p) | .privileges[]?] | index("READ_SECRET") != null')"
 echo "you approve change sets: $(databricks api get "/api/2.0/account/scim/v2/Groups/$CAP_APPROVERS_ID" -o json | jq --arg n "cap-approvers-$KIT_WORKSPACE_ID-$KIT_ENV" --arg me "$(databricks current-user me -o json | jq -r .id)" '.displayName == $n and ([.members[]? | select(.["$ref"] == "Users/" + $me)] | length == 1)')"
 ```
 The last two match by ID, not name: two installs in one account can each have a `cap-ci`. The rule-set read is a GET; it works with a workspace
@@ -289,6 +290,10 @@ their lines from the file. Then:
     | databricks secrets-uc create-secret --json @/dev/stdin -o json | jq '{full_name}'
   databricks grants update schema $KIT_CATALOG.cap_secrets --json "{\"changes\": [{\"principal\": \"$CAP_EVAL_APP_ID\", \"add\": [\"USE_SCHEMA\"]}]}"
   databricks grants update secret $KIT_CATALOG.cap_secrets.cap_trial_oauth --json "{\"changes\": [{\"principal\": \"$CAP_EVAL_APP_ID\", \"add\": [\"READ_SECRET\"]}]}"
+  python3 -c 'import secrets; print(secrets.token_hex(32))' \
+    | jq -R --arg c "$KIT_CATALOG" '{name: "cap_faithfulness_hmac", catalog_name: $c, schema_name: "cap_secrets", value: ., comment: "Blind-review HMAC key, read by cap-eval only"}' \
+    | databricks secrets-uc create-secret --json @/dev/stdin -o json | jq '{full_name}'
+  databricks grants update secret $KIT_CATALOG.cap_secrets.cap_faithfulness_hmac --json "{\"changes\": [{\"principal\": \"$CAP_EVAL_APP_ID\", \"add\": [\"READ_SECRET\"]}]}"
   databricks service-principal-secrets-proxy list $CAP_TRIAL_ID -o json | jq -c '.[] | {id, expire_time}'
   ```
   The `list` prints one row; write its expiry date down with `cap-ci`'s. If `create-secret` failed, the `list` still shows the SP secret
