@@ -491,6 +491,7 @@ def _load_plain_data_file(path: Path, label: str) -> Any:
 def _resolve_value_profile_inputs(
     value_export: Path | None,
     value_plan: Path | None,
+    suite_name: str,
 ) -> dict[str, Any] | None:
     """Validate optional (`value_export`, `value_plan`) pair and extract arguments for `build_value_suite_profile`."""
     if value_export is None and value_plan is None:
@@ -500,9 +501,15 @@ def _resolve_value_profile_inputs(
     export_doc = _load_plain_data_file(value_export, "value_export")
     if not isinstance(export_doc, dict):
         raise ValueError("value_export must be a JSON/YAML mapping")
+    if export_doc.get("suite_name") != suite_name:
+        raise ValueError(
+            f"value_export is for suite {export_doc.get('suite_name')!r}, not {suite_name!r}: export the suite you adopt"
+        )
     manifest = export_doc.get("sample_manifest") if isinstance(export_doc.get("sample_manifest"), dict) else export_doc
     if not isinstance(manifest, dict):
         raise ValueError("value_export must contain a sample_manifest mapping")
+    if export_doc.get("diagnostic_only") is True or manifest.get("diagnostic_only") is True:
+        raise ValueError("refused: cannot adopt a value suite from a diagnostic-only export (unreviewed sessions expired)")
     seed = manifest.get("seed")
     draw_count = manifest.get("draw_count")
     selection_rule = manifest.get("selection_rule")
@@ -524,6 +531,8 @@ def _resolve_value_profile_inputs(
         raise ValueError("value_plan must be a JSON/YAML mapping")
     if plan_doc.get("preview_only") is True:
         raise ValueError("refused: cannot adopt a value suite from a preview_only stand-in plan")
+    if "suite_name" in plan_doc and plan_doc["suite_name"] != suite_name:
+        raise ValueError(f"value_plan is for suite {plan_doc['suite_name']!r}, not {suite_name!r}: plan the suite you adopt")
     pf = plan_doc.get("profile_fields") if isinstance(plan_doc.get("profile_fields"), dict) else {}
     raw_margin = pf.get("margin", plan_doc.get("margin"))
     raw_rationale = pf.get("margin_rationale", plan_doc.get("margin_rationale"))
@@ -531,6 +540,8 @@ def _resolve_value_profile_inputs(
     raw_power = pf.get("power", plan_doc.get("power"))
     raw_digest = pf.get("pre_registration_digest", plan_doc.get("pre_registration_digest"))
     raw_anchors = pf.get("anchors")
+    # A plain pass-through: the gate validates the record (gate.load_profile), not this step.
+    raw_plan_record = pf.get("plan_record", plan_doc.get("plan_record"))
     if raw_margin is None or isinstance(raw_margin, bool) or not isinstance(raw_margin, (int, float)) or not (0.0 < raw_margin < 1.0):
         raise ValueError("value_plan requires a valid numeric margin in (0, 1)")
     if not isinstance(raw_rationale, str) or not raw_rationale.strip():
@@ -551,6 +562,7 @@ def _resolve_value_profile_inputs(
         "pre_registration_digest": raw_digest,
         "sample_manifest": dict(manifest),
         "guard_anchors": list(raw_anchors) if raw_anchors is not None else [],
+        "plan_record": raw_plan_record,
     }
 
 
@@ -623,6 +635,7 @@ def _update_suite_files(
             pre_registration_digest=value_profile_inputs["pre_registration_digest"],
             sample_manifest=value_profile_inputs["sample_manifest"],
             guard_anchors=value_profile_inputs["guard_anchors"],
+            plan_record=value_profile_inputs["plan_record"],
             work_types=work_types,
         )
     else:
@@ -767,7 +780,7 @@ def adopt_benchmark(
     _check_regex(WORK_TYPE_RE, work_type, "work_type")
     checked_margin = _check_margin(margin)
     checked_rationale = _check_margin_rationale(margin_rationale)
-    value_profile_inputs = _resolve_value_profile_inputs(value_export, value_plan)
+    value_profile_inputs = _resolve_value_profile_inputs(value_export, value_plan, suite_name)
     clean_skills, clean_mcps, clean_harnesses = validate_covers_metadata(
         covers_skills=covers_skills,
         covers_mcp_servers=covers_mcp_servers,

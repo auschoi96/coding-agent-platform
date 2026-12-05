@@ -6,12 +6,16 @@ gate.suite_informativeness, gate.ladder) — never a re-implementation. Seeds an
 
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
+from types import SimpleNamespace
 
 import gate
 import pytest
+import yaml
 from cap_harbor import plan_suite as ps
+from conftest import REPO
 
 PINNED_SEED = 20261203
 B_STD = 2000
@@ -511,3 +515,203 @@ def test_cli_calibration_counts_accepts_json_and_plain_yaml_and_rejects_invalid(
     sym.symlink_to(cal_json)
     with pytest.raises(ValueError, match="symlink"):
         ps.load_calibration_counts_file(sym)
+
+
+# Blocker 3: DECIDE sized from a calibration run's own counts (cap-plan-suite), with no hand-typed counts file.
+
+RUN_TABLE = "cat.cap_evals.harbor_trials"
+INTEGRITY_TABLE = "cat.cap_evals.harbor_integrity"
+REVIEW_TABLE = "cat.cap_evals.integrity_review"
+OWN_SUITE = "envs/dev/suites/own-work.yaml"
+
+
+def _cal_row(run: str, trial: str, task: str, reward, *, valid: bool = True, dest=None, exc=None, suite: str = OWN_SUITE):
+    return SimpleNamespace(
+        run_id=run, trial_id=trial, task_name=task, reward=reward, reward_valid=valid, destination_models=dest,
+        exception_type=exc, suite=suite,
+    )
+
+
+CAL_ROWS = [
+    _cal_row("job-1", "t1", "a", 1.0, dest=["m1"]),
+    _cal_row("job-1", "t2", "a", 0.0, dest=["m1"]),
+    _cal_row("job-1", "t3", "a", 1.0, dest=["m1"]),  # hacked: a failure
+    _cal_row("job-1", "t4", "a", None, valid=False),  # no valid reward: not counted
+    _cal_row("job-1", "t5", "a", 1.0, dest=["m2"]),  # fallback model: not counted
+    _cal_row("job-1", "t6", "b", 0.0, valid=False, exc="NonZeroAgentExitCodeError", dest=["m1"]),  # harness failure: a failure
+    _cal_row("job-1", "t7", "canary-x", 1.0, dest=["m1"]),  # canary: left out
+    _cal_row("job-1", "t8", "c", 1.0, dest=["m1"]),  # reviewer hack: a failure
+]
+
+
+def _own_suite_profile(code: Path) -> Path:
+    suites = code / "envs" / "dev" / "suites"
+    suites.mkdir(parents=True)
+    (suites / "own-work.profile.yaml").write_text(
+        'anchors: []\nmargin: 0.10\nmargin_rationale: "test"\ncanaries:\n- "canary-*"\n', encoding="utf-8",
+    )
+    return code
+
+
+def test_calibration_counts_follow_gate_counting_rules(tmp_path: Path):
+    code = _own_suite_profile(tmp_path / "harbor")
+    got = ps.calibration_counts_from_rows(
+        CAL_ROWS, run_id="job-1", suite_name="own-work", code_dir=str(code), hacked=frozenset({"t3", "t8"}),
+    )
+    assert got["counts"] == [(1, 3), (0, 1), (0, 1)]
+    assert got["tasks"] == 3
+    assert got["canary_tasks"] == ["canary-x"]
+    assert got["trials"] == 8 and got["counted_trials"] == 6 and got["excluded_trials"] == 2
+    assert got["hacked_trials"] == 2
+    assert got["suite"] == OWN_SUITE
+
+
+def test_calibration_refuses_another_suite_no_trials_and_a_bad_run_id(tmp_path: Path):
+    code = _own_suite_profile(tmp_path / "harbor")
+    other = [_cal_row("job-1", "t1", "a", 1.0, dest=["m1"], suite="envs/dev/suites/other.yaml")]
+    with pytest.raises(ValueError, match="calibrate the value suite's own run"):
+        ps.calibration_counts_from_rows(other, run_id="job-1", suite_name="own-work", code_dir=str(code))
+    with pytest.raises(ValueError, match="no trials"):
+        ps.calibration_counts_from_rows([], run_id="job-1", suite_name="own-work", code_dir=str(code))
+    with pytest.raises(ValueError, match="invalid run_id"):
+        ps.calibration_counts_from_rows(CAL_ROWS, run_id="1", suite_name="own-work", code_dir=str(code))
+
+
+class _Col:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def __eq__(self, other):  # type: ignore[override]
+        return ("eq", self.name, other)
+
+
+class _FakeFunctions:
+    @staticmethod
+    def col(name: str) -> _Col:
+        return _Col(name)
+
+
+class _FakeTable:
+    def __init__(self, rows: list) -> None:
+        self._rows = rows
+
+    def where(self, expr):
+        op, name, value = expr
+        assert op == "eq"
+        return _FakeTable([r for r in self._rows if getattr(r, name) == value])
+
+    def collect(self) -> list:
+        return list(self._rows)
+
+
+class _FakeSpark:
+    def __init__(self, tables: dict[str, list]) -> None:
+        self._tables = tables
+
+    def table(self, name: str) -> _FakeTable:
+        return _FakeTable(self._tables[name])
+
+
+def test_calibration_read_takes_only_the_runs_rows_and_both_kinds_of_hack(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    import gate
+
+    code = _own_suite_profile(tmp_path / "harbor")
+    other_run = [_cal_row("job-2", "t9", "a", 1.0, dest=["m1"])]
+    spark = _FakeSpark({RUN_TABLE: CAL_ROWS + other_run})
+    monkeypatch.setattr(gate, "review_verdicts", lambda spark, F, dataset: (frozenset({"t8"}), frozenset()))
+    monkeypatch.setattr(gate, "hacked_trials", lambda spark, F, table, run_ids, cleared=frozenset(): {"t3": run_ids[0]})
+    got = ps.calibration_counts_from_run(
+        spark, _FakeFunctions, run_id="job-1", suite_name="own-work", trials_table=RUN_TABLE, integrity_table=INTEGRITY_TABLE,
+        review_dataset=REVIEW_TABLE, code_dir=str(code),
+    )
+    assert got["trials"] == 8
+    assert got["counts"] == [(1, 3), (0, 1), (0, 1)]
+
+
+def _cli_run_argv(vol: Path, code: Path, sample: Path, out: Path, *extra: str) -> list[str]:
+    return [
+        "--job", "decide", "--run-id", "job-1", "--suite-name", "own-work",
+        "--trials-table", RUN_TABLE, "--integrity-table", INTEGRITY_TABLE, "--review-dataset", REVIEW_TABLE,
+        "--code-dir", str(code), "--volume-root", str(vol), "--sample-manifest", str(sample),
+        "--target-gain", "0.05", "--margin", "0.08", "--margin-rationale", "Pre-registered 8-point value bound.",
+        "--out", str(out), *extra,
+    ]
+
+
+def _cli_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import gate
+
+    vol = tmp_path / "benchmark_sessions"
+    vol.mkdir()
+    code = _own_suite_profile(tmp_path / "harbor")
+    sample = vol / "value_exports" / "own-work" / "ranked_manifest.json"
+    sample.parent.mkdir(parents=True)
+    sample.write_text(json.dumps({"seed": "2026-12-03-seed", "draw_count": 1, "selection_rule": "uniform_without_replacement_by_rank"}))
+    monkeypatch.setattr(gate, "review_verdicts", lambda spark, F, dataset: (frozenset({"t8"}), frozenset()))
+    monkeypatch.setattr(gate, "hacked_trials", lambda spark, F, table, run_ids, cleared=frozenset(): {"t3": run_ids[0]})
+    monkeypatch.setattr(ps, "_spark_and_functions", lambda: (_FakeSpark({RUN_TABLE: CAL_ROWS}), _FakeFunctions))
+    seen: dict = {}
+
+    def fake_plan(**kwargs):
+        seen.update(kwargs)
+        return {"job": "decide", "preview_only": False, "n": 20, "profile_fields": {"margin": 0.08, "suite_role": "value"}}
+
+    monkeypatch.setattr(ps, "plan_decide", fake_plan)
+    return vol, code, sample, seen
+
+
+def test_cli_run_id_writes_the_plan_once_under_the_volume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    vol, code, sample, seen = _cli_fixture(tmp_path, monkeypatch)
+    out = vol / "value_plans" / "own-work" / "job-1.json"
+    ps.main(_cli_run_argv(vol, code, sample, out))
+    assert seen["calibration_counts"] == [(1, 3), (0, 1), (0, 1)]
+    assert seen["sample_manifest"]["seed"] == "2026-12-03-seed"
+    plan = json.loads(out.read_text(encoding="utf-8"))
+    assert plan["suite_name"] == "own-work"
+    assert plan["calibration"]["run_id"] == "job-1" and plan["calibration"]["hacked_trials"] == 2
+    assert plan["profile_fields"]["suite_role"] == "value"
+    with pytest.raises(FileExistsError):
+        ps.main(_cli_run_argv(vol, code, sample, out))
+
+
+def test_cli_refuses_an_out_path_outside_the_volume_and_a_stand_in_out(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    vol, code, sample, _ = _cli_fixture(tmp_path, monkeypatch)
+    with pytest.raises(ValueError, match="out"):
+        ps.main(_cli_run_argv(vol, code, sample, tmp_path / "elsewhere.json"))
+    assert not (tmp_path / "elsewhere.json").exists()
+    with pytest.raises(SystemExit):
+        ps.main(["--job", "decide", "--pool", "WL93", "--target-gain", "0.05", "--out", str(vol / "plan.json")])
+
+
+def test_cli_run_id_needs_its_inputs_and_a_margin_rationale(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    vol, code, sample, _ = _cli_fixture(tmp_path, monkeypatch)
+    argv = _cli_run_argv(vol, code, sample, vol / "value_plans" / "p.json")
+    no_rationale = [*argv[: argv.index("--margin-rationale")], *argv[argv.index("--margin-rationale") + 2:]]
+    with pytest.raises(SystemExit):
+        ps.main(no_rationale)
+    empty_rationale = [*argv[: argv.index("--margin-rationale") + 1], "", *argv[argv.index("--margin-rationale") + 2:]]
+    with pytest.raises(SystemExit):
+        ps.main(empty_rationale)
+
+
+def test_jobs_yml_cap_plan_suite_runs_as_the_eval_sp_on_the_harbor_env_and_passes_each_parameter() -> None:
+    jobs = yaml.safe_load((REPO / "bundles" / "evals" / "resources" / "jobs.yml").read_text(encoding="utf-8"))["resources"]["jobs"]
+    job = jobs["cap_plan_suite"]
+    assert job["run_as"]["service_principal_name"] == "${var.eval_application_id}"
+    # No per-Job permissions: test_session_intake pins the exact runner-permission list, and cap-plan-suite isn't on it yet.
+    assert "permissions" not in job
+    assert "schedule" not in job
+    task = job["tasks"][0]
+    assert task["environment_key"] == "harbor"
+    args = task["python_wheel_task"]["parameters"]
+    assert args[0] == "evals/harbor/cap_harbor/plan_suite.py" and args[1:3] == ["--job", "decide"]
+    flags = {
+        "run_id": "--run-id", "suite_name": "--suite-name", "sample_manifest_path": "--sample-manifest", "pool": "--pool",
+        "target_gain": "--target-gain", "margin": "--margin", "margin_rationale": "--margin-rationale", "power": "--power",
+        "k": "--k", "value_plan_path": "--out",
+    }
+    assert {p["name"] for p in job["parameters"]} == set(flags)
+    for name, flag in flags.items():
+        assert f"{flag}={{{{job.parameters.{name}}}}}" in args, name
+    assert "{{secrets/" not in json.dumps(job)
+    assert not any(bad in p["name"] for p in job["parameters"] for bad in ("secret", "token", "password"))

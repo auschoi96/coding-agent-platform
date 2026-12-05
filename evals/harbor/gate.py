@@ -1562,6 +1562,16 @@ def crash_reason(rows, baseline) -> str | None:
     return f"the harness failed in {len(run)} of {len(rows)} trials{base_note}: {tail}"
 
 
+def primary_models(rows) -> dict[str, str]:
+    """Per run, the service's primary model: the most common single destination of its trials. A trial that used another one ran on a
+    fallback. Per run, because a change of the service's primary model is itself something the gate compares."""
+    singles = defaultdict(Counter)
+    for r in rows:
+        if r.destination_models and len(r.destination_models) == 1:
+            singles[r.run_id][r.destination_models[0]] += 1
+    return {run: c.most_common(1)[0][0] for run, c in singles.items()}
+
+
 def per_task(rows, hacked: frozenset[str] = frozenset()) -> dict[str, tuple[int, int]]:
     """(passed, trials) per task; a trial in hacked counts as failed whatever its reward."""
     passed, n = Counter(), Counter()
@@ -2073,13 +2083,7 @@ def judge(a, spark, mlflow, F) -> dict:
     verifier_hacks = {r.trial_id for r in rows if (r.rewards or {}).get("integrity") == 0}
     hacked = scanned_hacks | reviewed
 
-    # Per run, the service's primary model is the most common single destination; a trial that used another one ran on a fallback. Per run,
-    # because a change of the service's primary model is itself something the gate compares.
-    singles = defaultdict(Counter)
-    for r in rows + baseline:
-        if r.destination_models and len(r.destination_models) == 1:
-            singles[r.run_id][r.destination_models[0]] += 1
-    primary = {run: c.most_common(1)[0][0] for run, c in singles.items()}
+    primary = primary_models(rows + baseline)
 
     def fell_back(r):
         return bool(r.destination_models) and (len(r.destination_models) > 1 or r.destination_models[0] != primary.get(r.run_id))

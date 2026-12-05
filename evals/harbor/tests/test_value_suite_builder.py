@@ -4,6 +4,7 @@ one-task-per-session & near-duplicate drop, full attrition manifest, planner mar
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
@@ -913,3 +914,119 @@ def test_wp38_every_kit_expectation_writer_stamps_non_human_answered_by():
     for sess_case in issue_cases:
         ans = session_review.first_answer_session_issue(sess_case, now=t0)
         assert ans is not None and _is_valid_automated_answered_by(ans.get("answered_by", "")), ans
+
+
+# Blocker 5a: the generation outcome of each attempt is recorded in its example's folder, and the value export reads it back.
+
+
+def _outcome_example(volume: Path, example_id: str, session_id: str) -> None:
+    traj = session_intake.convert_agent_turns([{"time": "2026-12-03T00:01:00Z", "prompt": "Fix it", "reply": "Done."}])
+    session_intake.save_example(volume, example_id, traj, source_kind="session_review", label="good", source_session_id=session_id)
+
+
+def _record_outcome(volume: Path, example_id: str, *, gen_id: str, status: str, outcome: str, created: str) -> None:
+    session_intake.record_generation_outcome(
+        volume, example_id, primary_example_id=example_id, gen_id=gen_id, task_slug="fix-it", status=status,
+        outcome=outcome, created_at=created,
+    )
+
+
+def test_generation_outcomes_recorded_per_example_feed_the_value_export(tmp_path: Path):
+    """Two examples of one session: a pass on either makes the session `passed`. Otherwise the latest attempt decides. A session with no
+    attempt is absent, so the export doesn't count it as generated."""
+    vol = tmp_path / "benchmark_sessions"
+    vol.mkdir()
+    for eid, sid in (("ex-a", "s1"), ("ex-b", "s1"), ("ex-c", "s2"), ("ex-d", "s3")):
+        _outcome_example(vol, eid, sid)
+    _record_outcome(vol, "ex-a", gen_id="gen-1", status="failed_proof", outcome="proof_fail", created="2026-12-05T01:00:00+00:00")
+    _record_outcome(vol, "ex-b", gen_id="gen-1", status="passed", outcome="passed", created="2026-12-05T02:00:00+00:00")
+    _record_outcome(vol, "ex-c", gen_id="gen-1", status="failed_generation", outcome="gen_fail", created="2026-12-05T01:00:00+00:00")
+    _record_outcome(vol, "ex-c", gen_id="gen-2", status="rejected_integrity", outcome="E2_fail", created="2026-12-05T03:00:00+00:00")
+
+    assert session_intake.load_generation_outcomes(vol, ["s1", "s2", "s3", "s9"]) == {"s1": "passed", "s2": "E2_fail"}
+    assert session_intake.load_generation_outcomes(tmp_path / "missing", ["s1"]) == {}
+
+
+def test_record_generation_outcome_refuses_an_overwrite_and_an_unknown_outcome(tmp_path: Path):
+    vol = tmp_path / "benchmark_sessions"
+    vol.mkdir()
+    _outcome_example(vol, "ex-a", "s1")
+    _record_outcome(vol, "ex-a", gen_id="gen-1", status="passed", outcome="passed", created="2026-12-05T01:00:00+00:00")
+    with pytest.raises(FileExistsError):
+        _record_outcome(vol, "ex-a", gen_id="gen-1", status="passed", outcome="passed", created="2026-12-05T01:00:00+00:00")
+    with pytest.raises(ValueError, match="invalid generation outcome"):
+        _record_outcome(vol, "ex-a", gen_id="gen-2", status="passed", outcome="maybe", created="2026-12-05T01:00:00+00:00")
+
+
+def test_load_generation_outcomes_fails_closed_on_an_unknown_outcome_or_a_linked_file(tmp_path: Path):
+    vol = tmp_path / "benchmark_sessions"
+    vol.mkdir()
+    _outcome_example(vol, "ex-a", "s1")
+    folder = vol / "ex-a" / "generation_outcomes"
+    folder.mkdir()
+    bad = folder / "ex-a.gen-1.json"
+    bad.write_text(json.dumps({"outcome": "great", "created_at": "2026-12-05T01:00:00+00:00"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="invalid generation outcome"):
+        session_intake.load_generation_outcomes(vol, ["s1"])
+    bad.unlink()
+    target = tmp_path / "elsewhere.json"
+    target.write_text(json.dumps({"outcome": "passed", "created_at": "2026-12-05T01:00:00+00:00"}), encoding="utf-8")
+    bad.symlink_to(target)
+    with pytest.raises(ValueError, match="regular non-symlink"):
+        session_intake.load_generation_outcomes(vol, ["s1"])
+
+
+def test_value_export_takes_an_explicit_outcomes_file_before_the_volume(tmp_path: Path):
+    vol = tmp_path / "benchmark_sessions"
+    vol.mkdir()
+    _outcome_example(vol, "ex-a", "s1")
+    _record_outcome(vol, "ex-a", gen_id="gen-1", status="passed", outcome="passed", created="2026-12-05T01:00:00+00:00")
+    draw_rows = [{"suite_name": "org-value", "drawn_session_ids": ["s1"]}]
+    assert session_review.export_generation_outcomes("", export_volume=str(vol), draw_rows=draw_rows, suite_name="org-value") == {"s1": "passed"}
+
+    explicit = tmp_path / "outcomes.json"
+    explicit.write_text(json.dumps({"s1": "E2_fail"}), encoding="utf-8")
+    assert session_review.export_generation_outcomes(
+        str(explicit), export_volume=str(vol), draw_rows=draw_rows, suite_name="org-value",
+    ) == {"s1": "E2_fail"}
+    assert session_review.export_generation_outcomes("", export_volume="", draw_rows=draw_rows, suite_name="org-value") is None
+
+
+def test_value_export_counts_the_volume_outcomes_as_generated_and_adopts_only_passes():
+    records = [
+        _review_rec("s-rank-0", 0, "yes", "Fix the CSV parser escaping bug when quotes appear in middle of field"),
+        _review_rec("s-rank-1", 1, "yes", "Add sliding window rate limiter to middleware handler"),
+        _review_rec("s-rank-2", 2, "yes", "Implement SQLite connection pool retry with backoff"),
+    ]
+    draws = [{
+        "draw_id": "10:1", "suite_name": "org-value", "seed": "seed-2026-12-03", "eligible_n": 95,
+        "eligible_population_digest": "1" * 64, "drawn_at": "2026-12-03T00:00:00Z",
+    }]
+    outcomes = {"s-rank-0": "E2_fail", "s-rank-1": "passed", "s-rank-2": "passed"}
+    exported = session_intake.export_value_sample(records, suite_name="org-value", target_n=1, draw_rows=draws, generation_outcomes=outcomes)
+    manifest = exported["sample_manifest"]
+    assert (manifest["generated"], manifest["E2_fail"], manifest["adopted"]) == (3, 1, 1)
+    assert manifest["adopted_session_ids"] == ["s-rank-1"]
+
+
+def test_regate_recipe_repairs_the_gate_with_the_job_parameters_it_reads():
+    """The gate task reads baseline_run_ids, change_ref and attempts (bundles/evals/resources/jobs.yml). A repair without job_parameters
+    resets them to the job's defaults, so the recipe must pass them."""
+    lines = (REPO / ".agents" / "skills" / "kit-admin" / "evals-reference.md").read_text(encoding="utf-8").splitlines()
+    repairs = [line for line in lines if "jobs repair-run" in line]
+    assert repairs, "the re-check recipe lost its repair-run example"
+    for line in repairs:
+        assert "job_parameters" in line, line
+        for name in ("baseline_run_ids", "change_ref", "attempts"):
+            assert f'"{name}"' in line, f"{name} missing from the repair example: {line}"
+
+
+def test_value_suite_quickstart_and_skill_need_no_local_python_or_hand_typed_files():
+    """The value suite runs on Jobs and the app: no local `plan_suite`/`adopt_benchmark` CLI, no hand-typed counts or outcomes file."""
+    quickstart = (REPO / "docs" / "quickstart.md").read_text(encoding="utf-8")
+    section = quickstart.split("### Optional: build a value suite from your own sessions", 1)[1].split("## 7.", 1)[0]
+    skill = (REPO / ".agents" / "skills" / "kit-admin" / "evals.md").read_text(encoding="utf-8")
+    value_steps = skill.split("- **Value suite from a uniform random sample", 1)[1].split("- **From a public dataset:**", 1)[0]
+    for text in (section, value_steps):
+        for banned in ("python3 -m cap_harbor", "--calibration-counts", "counts.json", "generation_outcomes.json", "[PY]", "[HAND]"):
+            assert banned not in text, f"value-suite docs still have {banned!r}"

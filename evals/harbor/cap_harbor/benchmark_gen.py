@@ -1011,6 +1011,21 @@ def _default_runner(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess[st
     return subprocess.run(cmd, cwd=str(cwd), env=env, capture_output=True, text=True)
 
 
+def generation_outcome(report: dict[str, Any]) -> str:
+    """One attempt's outcome, as cap-session-review's value_export counts it: `passed`; `proof_fail` (the three-point proof failed);
+    `E2_fail` (the static scan, with the secret and PII scan, rejected the generated task); otherwise `gen_fail` (the generation itself,
+    its integrity scan, the lint or the extraction failed)."""
+    status = report.get("status")
+    if status == "passed":
+        return "passed"
+    if status == "failed_proof":
+        return "proof_fail"
+    extraction_failed = any(str(issue).startswith("extraction failed") for issue in report.get("static_issues") or [])
+    if status == "rejected_integrity" and not extraction_failed:
+        return "E2_fail"
+    return "gen_fail"
+
+
 def generate_and_prove(
     *, volume_root: Path, code_dir: Path, primary_example_id: str, example_ids: list[str], gen_id: str,
     task_slug: str, model: str, trial_secret: str, trial_client_id: str, developer_settings: str,
@@ -1046,6 +1061,14 @@ def generate_and_prove(
 
     def _finish() -> dict[str, Any]:
         (gen_dir / "report.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        outcome = generation_outcome(report)
+        from cap_harbor.session_intake import record_generation_outcome
+
+        for eid in report["example_ids"]:
+            record_generation_outcome(
+                volume_root, eid, primary_example_id=primary_example_id, gen_id=gen_id, task_slug=task_slug,
+                status=report["status"], outcome=outcome, created_at=report["created_at"],
+            )
         return report
 
     with tempfile.TemporaryDirectory(prefix="cap-benchmark-gen-") as tmp:

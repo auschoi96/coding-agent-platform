@@ -1837,3 +1837,38 @@ def test_s1_prove_uploaded_task_confines_task_dir_and_refuses_traversal_outside_
             runner=lambda cmd, cwd: runner_calls.append(cmd),
         )
     assert runner_calls == []
+
+
+def test_generation_outcome_maps_each_status_to_the_value_export_outcome():
+    cases = [
+        ({"status": "passed"}, "passed"),
+        ({"status": "failed_proof"}, "proof_fail"),
+        ({"status": "rejected_integrity", "static_issues": ["symlink not allowed: x"]}, "E2_fail"),
+        ({"status": "rejected_integrity", "static_issues": ["extraction failed: no task.toml"]}, "gen_fail"),
+        ({"status": "rejected_gen_integrity"}, "gen_fail"),
+        ({"status": "failed_generation"}, "gen_fail"),
+        ({"status": "failed_lint"}, "gen_fail"),
+    ]
+    for report, want in cases:
+        assert bg.generation_outcome(report) == want, report
+
+
+def test_generate_and_prove_records_the_attempts_outcome_in_each_example_folder(tmp_path):
+    vol = tmp_path / "benchmark_sessions"
+    vol.mkdir()
+    _make_example(vol, "ex-gen", label="good")
+
+    def failing_runner(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+        _write_gen_trajectory(Path(_arg_value(cmd, "--volume")) / _arg_value(cmd, "--run-id") / "ts" / "t__1", [])
+        return subprocess.CompletedProcess(cmd, 1, "", "generation crashed")
+
+    rep = bg.generate_and_prove(
+        volume_root=vol, code_dir=HARBOR_DIR, primary_example_id="ex-gen", example_ids=["ex-gen"], gen_id="gen-1",
+        task_slug="fix-parser", model="anthropic/cat.cap_gateway.coding_default", trial_secret="s", trial_client_id="c",
+        developer_settings="/dev/null", runner=failing_runner,
+    )
+    assert rep["status"] == "failed_generation"
+    recorded = json.loads((vol / "ex-gen" / "generation_outcomes" / "ex-gen.gen-1.json").read_text(encoding="utf-8"))
+    assert recorded["outcome"] == "gen_fail"
+    assert recorded["status"] == "failed_generation"
+    assert recorded["primary_example_id"] == "ex-gen" and recorded["gen_id"] == "gen-1" and recorded["task_slug"] == "fix-parser"

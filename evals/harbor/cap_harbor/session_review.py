@@ -476,13 +476,11 @@ def resolve_sample_window(
     return start_dt, end_dt, float(hours)
 
 
-VALID_GENERATION_OUTCOMES = frozenset({"passed", "E2_fail", "proof_fail", "gen_fail"})
-
-
 def load_generation_outcomes_file(path: Path) -> dict[str, str]:
     """Load and validate a `session_id -> outcome` mapping from a JSON or plain-YAML file (fail-closed)."""
     import yaml
     from cap_harbor import plain_yaml
+    from cap_harbor.session_intake import GENERATION_OUTCOMES
 
     p = Path(path)
     if p.is_symlink() or not p.is_file():
@@ -506,9 +504,9 @@ def load_generation_outcomes_file(path: Path) -> dict[str, str]:
     for sid, outcome in doc.items():
         if not isinstance(sid, str) or not sid.strip():
             raise ValueError(f"generation_outcomes session_id key must be a non-empty string, got {sid!r}")
-        if not isinstance(outcome, str) or outcome not in VALID_GENERATION_OUTCOMES:
+        if not isinstance(outcome, str) or outcome not in GENERATION_OUTCOMES:
             raise ValueError(
-                f"invalid generation outcome {outcome!r} for session {sid!r}: expected one of {sorted(VALID_GENERATION_OUTCOMES)}"
+                f"invalid generation outcome {outcome!r} for session {sid!r}: expected one of {sorted(GENERATION_OUTCOMES)}"
             )
         out[sid.strip()] = outcome
     return out
@@ -770,6 +768,23 @@ def export_value_draw(
     return out
 
 
+def export_generation_outcomes(
+    outcomes_file: str, *, export_volume: str, draw_rows: list[dict], suite_name: str,
+) -> dict[str, str] | None:
+    """The value_export's session_id -> outcome map. An explicit file wins. Without one, the outcomes cap-benchmark-generate recorded in
+    the drawn sessions' example folders under export_volume (session_intake.load_generation_outcomes); None without a volume."""
+    if outcomes_file.strip():
+        return load_generation_outcomes_file(Path(outcomes_file.strip()))
+    if not export_volume:
+        return None
+    from cap_harbor import session_intake
+
+    suite = suite_name.strip()
+    drawn = {str(sid) for r in draw_rows if str(r.get("suite_name") or "").strip() == suite
+             for sid in (r.get("drawn_session_ids") or [])}
+    return session_intake.load_generation_outcomes(Path(export_volume), drawn)
+
+
 VALUE_SAMPLE_QUEUE_BATCH = 100
 
 
@@ -889,7 +904,9 @@ def main() -> None:
     p.add_argument("--value-sample-size", type=int, default=0, help="Requested sample size N in value_sample mode")
     p.add_argument("--target-n", type=int, default=0, help="Target adopted task count N in value_export mode")
     p.add_argument("--export-volume", default="", help="Volume root for value_export ranked_manifest.json (cap_evals/benchmark_sessions)")
-    p.add_argument("--generation-outcomes", default="", help="JSON or plain-YAML file mapping session_id -> passed|E2_fail|proof_fail|gen_fail for value_export")
+    p.add_argument("--generation-outcomes", default="",
+                   help="JSON or plain-YAML file mapping session_id -> passed|E2_fail|proof_fail|gen_fail for value_export; empty: the outcomes "
+                        "cap-benchmark-generate recorded in the export volume's example folders")
     p.add_argument("--suite-name", default="", help="Target value suite name in value_sample / value_export mode")
     p.add_argument("--pre-registration-digest", default="", help="E6 planner pre_registration_digest (also default seed if --seed empty)")
     p.add_argument("--draws-table", default="", help="Append-only <catalog>.cap_evals.value_sample_draws table")
@@ -934,10 +951,10 @@ def main() -> None:
             p.error("--mode value_export requires --dataset")
         if not a.print and not a.export_volume:
             p.error("--mode value_export requires --export-volume unless --print")
-        generation_outcomes = (
-            load_generation_outcomes_file(Path(a.generation_outcomes.strip())) if a.generation_outcomes.strip() else None
-        )
         draw_rows = [r.asDict(recursive=True) for r in spark.table(a.draws_table).collect()]
+        generation_outcomes = export_generation_outcomes(
+            a.generation_outcomes, export_volume=a.export_volume, draw_rows=draw_rows, suite_name=a.suite_name,
+        )
         raw_records = []
         if spark.catalog.tableExists(a.dataset):
             for r in spark.table(a.dataset).select("inputs", "expectations").collect():
