@@ -1,451 +1,533 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import type { Application, Request, Response } from 'express';
 import { describe, expect, it } from 'vitest';
 import {
   BLIND_CHANGE_ALLOWED_KEYS,
   BLIND_FILE_ALLOWED_KEYS,
   BLIND_ITEM_ALLOWED_KEYS,
-  DEFAULT_REVIEW_QUEUE,
+  DEFAULT_QUESTION_PROMPT,
   FORBIDDEN_BLIND_KEYS,
-  type BlindReviewItem,
+  HIDDEN_CONFIG_FILE_LABEL,
   type ReviewSittingResponse,
+  type ReviewSummaryResponse,
 } from '../shared/review-types';
+import type { AsUser } from './install-record';
+import { kitEnv, type KitEnv } from './kit';
 import {
-  InMemoryReviewStore,
   computeGraderAgreement,
-  computeSittingEstimate,
-  drawBalancedSitting,
+  computeReviewEstimate,
+  projectBlindReviewItem,
   registerReviewRoutes,
-  scrubPatch,
   type InternalReviewItem,
-  type ReviewQueueConfig,
 } from './review';
+import { InMemoryReviewStore } from './review/in-memory-store';
+import {
+  AGENT_SIGNATURE_REMOVED,
+  SETUP_DETAIL_REMOVED,
+  isHarnessConfigPath,
+  lintQuestionPrompt,
+  scrubBlindPatch,
+  scrubBlindText,
+} from './review/redact';
 
 type RouteHandler = (req: Request, res: Response) => unknown;
 
-function createMockApp(store: InMemoryReviewStore, nowMs?: number) {
-  const routes = new Map<string, RouteHandler>();
-  const mockApp: Pick<Application, 'get' | 'post'> = {
-    get: ((routePath: string, handler: RouteHandler) => {
-      routes.set(`GET ${routePath}`, handler);
-      return mockApp;
-    }) as Application['get'],
-    post: ((routePath: string, handler: RouteHandler) => {
-      routes.set(`POST ${routePath}`, handler);
-      return mockApp;
-    }) as Application['post'],
-  };
+function coerceType<T>(v: unknown): T {
+  return v as T;
+}
 
-  registerReviewRoutes(mockApp as Application, undefined, {
-    store,
-    ...(nowMs !== undefined ? { now: () => nowMs } : {}),
-    random: () => 0.42,
+function createMockApp() {
+  const routes = new Map<string, RouteHandler>();
+  const app = coerceType<Application>({
+    get(routePath: string, handler: RouteHandler) {
+      routes.set(`GET ${routePath}`, handler);
+    },
+    post(routePath: string, handler: RouteHandler) {
+      routes.set(`POST ${routePath}`, handler);
+    },
   });
 
-  async function invoke(
+  async function invoke<T = Record<string, unknown>>(
     method: 'GET' | 'POST',
-    urlPath: string,
-    opts: { email?: string; body?: unknown } = {}
-  ): Promise<{ status: number; json: unknown }> {
-    const parsed = new URL(urlPath, 'http://localhost');
-    const handler = routes.get(`${method} ${parsed.pathname}`);
-    if (!handler) throw new Error(`No route registered for ${method} ${parsed.pathname}`);
-    const query: Record<string, string> = {};
-    parsed.searchParams.forEach((v, k) => {
-      query[k] = v;
-    });
-    const req = {
-      query,
-      body: opts.body,
-      header: (name: string) => (name.toLowerCase() === 'x-forwarded-email' ? opts.email : undefined),
-    } as Request;
+    routePath: string,
+    opts: { query?: Record<string, string>; body?: Record<string, unknown>; headers?: Record<string, string> } = {}
+  ): Promise<{ status: number; body: T }> {
+    const handler = routes.get(`${method} ${routePath}`);
+    if (!handler) {
+      return { status: 404, body: coerceType<T>({ error: 'Not Found' }) };
+    }
     let statusCode = 200;
-    let payload: unknown = undefined;
-    const res = {
+    let payload: unknown = null;
+    const lowerHeaders = Object.fromEntries(Object.entries(opts.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v]));
+    const req = coerceType<Request>({
+      query: opts.query ?? {},
+      body: opts.body ?? {},
+      header: (name: string) => lowerHeaders[name.toLowerCase()],
+    });
+    const res = coerceType<Response>({
       status(code: number) {
         statusCode = code;
-        return this;
+        return res;
       },
-      json(body: unknown) {
-        payload = body;
-        return this;
+      json(data: unknown) {
+        payload = data;
+        return res;
       },
-    } as Response;
+    });
     await handler(req, res);
-    return { status: statusCode, json: payload };
+    return { status: statusCode, body: coerceType<T>(payload ?? {}) };
   }
 
-  return { invoke };
+  return { app, routes, invoke };
 }
 
-function makeQueue(overrides: Partial<ReviewQueueConfig> = {}): ReviewQueueConfig {
-  return {
-    queue: DEFAULT_REVIEW_QUEUE,
-    suiteLabel: 'own work',
-    questionId: 'faithfulness_verdict',
-    questionText: 'Does this change do what was asked, to your standard?',
-    reviewers: ['alice@example.com', 'bob@example.com', 'carol@example.com'],
-    adminContact: 'platform-admins@example.com',
-    weeklyDone: 7,
-    weeklyTarget: 30,
-    needsMoreAnswers: 14,
-    nextSampleNote: 'The next sample arrives after the next measurement.',
-    measuredSecondsHistory: [],
-    ...overrides,
-  };
-}
+const TEST_ENV: KitEnv & { warehouse: string } = {
+  ...kitEnv({ CAP_CATALOG: 'test_catalog', CAP_KIT_FOLDER: '/Workspace/kit', CAP_BUNDLE_TARGET: 'kit' }),
+  warehouse: 'wh_test_123',
+};
 
-function makeItem(overrides: Partial<InternalReviewItem> = {}): InternalReviewItem {
-  return {
-    itemId: 'item-clean-1',
-    queue: DEFAULT_REVIEW_QUEUE,
-    repo: 'sample-repo',
-    request: 'Add retry with backoff to the uploader.',
-    queuedAt: '2026-12-04T00:00:00Z',
-    status: 'PENDING',
-    cell: 'cand_pass',
-    graderPassed: true,
-    expectations: {
-      faithfulness_review_meta: {
-        unsure_history: [],
-        second_review_status: 'none',
-        skip_history: [],
-      },
-    },
-    files: [
-      {
-        path: 'src/uploader.py',
-        status: 'M',
-        added: 4,
-        removed: 1,
-        sizeBytes: 512,
-        patch: '@@ -1,2 +1,5 @@\n-return send()\n+for i in range(5):\n+    return send()',
-      },
-    ],
-    ...overrides,
-  };
-}
+const passthroughAsUser: AsUser = async (_req, fn) => fn();
 
-function collectKeysAndStrings(value: unknown, keys: string[], strings: string[]): void {
-  if (typeof value === 'string') {
-    strings.push(value);
-    return;
-  }
+function collectAllKeysRecursively(value: unknown, trail: string[] = []): string[] {
   if (Array.isArray(value)) {
-    for (const el of value) collectKeysAndStrings(el, keys, strings);
-    return;
+    return value.flatMap((v, idx) => collectAllKeysRecursively(v, [...trail, `[${idx}]`]));
   }
   if (value && typeof value === 'object') {
-    for (const [k, v] of Object.entries(value)) {
-      keys.push(k);
-      collectKeysAndStrings(v, keys, strings);
+    const out: string[] = [];
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out.push(k);
+      out.push(...collectAllKeysRecursively(v, [...trail, k]));
     }
+    return out;
   }
+  return [];
 }
 
-describe('server/review (§5 blindness, §6 contract, Unsure/Skip/Expiry)', () => {
-  it('§5 MUST: enforces server-side blindness by allowlist — zero forbidden keys or leaked setup/grader/judge/slug/agent values', async () => {
-    const poisonedItem: InternalReviewItem = makeItem({
-      itemId: 'cand-trial-secret-42',
-      repo: 'sample-repo',
-      request: 'Fix pagination off-by-one bug.',
-      setup: 'candidate-opus-4',
-      arm: 'candidate',
-      candidate: 'claude-opus-4-6',
-      current: 'claude-sonnet-4-5',
-      model: 'system.ai.claude-opus-4-6',
-      harness: 'claude-code',
-      runId: 'job-999888777',
-      run_id: 'job-999888777',
-      trialId: 'trial-abc-123',
-      trial_id: 'trial-abc-123',
-      taskName: 'fix-failing-pagination',
-      task_name: 'fix-failing-pagination',
-      taskSlug: 'fix-failing-pagination-slug',
-      task_slug: 'fix-failing-pagination-slug',
-      reward: 1,
-      grader: 'deterministic-pytest',
-      verdict: 'improved',
-      cell: 'cand_pass',
-      judgeAnswer: 'yes',
-      judge_verdict: 'disagreed',
-      previousAnswers: [{ by: 'human:other@example.com', value: 'unsure' }],
-      agentMessage: 'All tests pass! I fixed pagination completely.',
-      commitMessage: 'Fix pagination via candidate arm',
+describe('B1 production wiring guard & OBO SQL store registration', () => {
+  it('server.ts and server/review.ts NEVER reference InMemoryReviewStore or synthetic fixture seeds', () => {
+    const serverTs = fs.readFileSync(path.resolve(__dirname, 'server.ts'), 'utf8');
+    const reviewTs = fs.readFileSync(path.resolve(__dirname, 'review.ts'), 'utf8');
+
+    expect(serverTs).toContain('registerReviewRoutes(app, asUser, { ...env, warehouse })');
+    expect(serverTs).not.toContain('InMemoryReviewStore');
+    expect(serverTs).not.toContain('buildDefaultFixtureData');
+
+    expect(reviewTs).not.toContain('InMemoryReviewStore');
+    expect(reviewTs).not.toContain('buildDefaultFixtureData');
+    expect(reviewTs).toContain('new OboSqlReviewStore');
+  });
+
+  it('registers ZERO routes (returns false) when warehouse or catalog is missing/unconfigured', () => {
+    const { app, routes } = createMockApp();
+    const registeredNoWh = registerReviewRoutes(app, passthroughAsUser, { ...TEST_ENV, warehouse: '' });
+    expect(registeredNoWh).toBe(false);
+    expect(routes.size).toBe(0);
+
+    const registeredBadCat = registerReviewRoutes(app, passthroughAsUser, { ...TEST_ENV, catalog: 'bad; DROP TABLE' });
+    expect(registeredBadCat).toBe(false);
+    expect(routes.size).toBe(0);
+  });
+
+  it('production registration builds OboSqlReviewStore and returns 404 on /summary when tables do not exist yet (hiding all 3 entry points)', async () => {
+    const { app, invoke } = createMockApp();
+    const registered = registerReviewRoutes(app, passthroughAsUser, TEST_ENV, {
+      runSql: (stmt) => {
+        if (stmt === 'SELECT current_user()') return Promise.resolve([['alice@example.invalid']]);
+        return Promise.reject(
+          new Error('TABLE_OR_VIEW_NOT_FOUND: test_catalog.cap_evals.faithfulness_answers cannot be found')
+        );
+      },
+    });
+    expect(registered).toBe(true);
+
+    const summary = await invoke('GET', '/api/cc/review/summary');
+    expect(summary.status).toBe(404);
+  });
+});
+
+describe('S1 blindness scrubber & integrity.redact parity', () => {
+  it('scrubs request text, repo, file paths, and code lines using measurement terms + generic setup IDs + model names', () => {
+    const fakeDapi = ['dapi', '1234567890abcdef1234'].join('');
+    const fakeAnthropicKey = ['sk-ant-', 'secretvalue1234567890'].join('');
+    const fakeDbUri = ['postgres://', 'admin:', 'supersecret', '@db.internal:5432/app'].join('');
+    const poisoned: InternalReviewItem = {
+      itemId: 'cand-7-trial-99',
+      queue: 'faithfulness-review',
+      repo: 'sample-repo-cand-7',
+      request: `Claude Code run cand-7: update retry helper for coding_opus trial-99 (token=${fakeDapi})`,
+      scrubTerms: ['cand-7', 'coding_opus', 'trial-99', 'comp-42'],
       files: [
         {
-          path: 'src/page.py',
+          path: 'src/comp-42/uploader.py',
           status: 'M',
           added: 4,
           removed: 1,
-          sizeBytes: 420,
           patch: [
             '@@ -1,2 +1,5 @@',
-            '-return items[start:end - 1]',
-            '+return items[start:end]',
+            '+MODEL = "claude-opus-4-20250514"',
+            `+API_KEY = "${fakeAnthropicKey}"`,
+            `+DB = "${fakeDbUri}"`,
+            '+# Generated with Claude Code',
             '+Co-authored-by: Claude <noreply@anthropic.com>',
-            '+# Generated with Codex CLI',
-            '+TOKEN = "dapi1234567890abcdef1234"',
           ].join('\n'),
         },
+        {
+          path: '.claude/settings.json',
+          status: 'A',
+          added: 12,
+          removed: 0,
+          patch: '@@ -0,0 +1,2 @@\n+{"model": "claude-opus-4"}',
+        },
+        {
+          path: 'AGENTS.md',
+          status: 'M',
+          added: 3,
+          removed: 1,
+          patch: '@@ -1 +1,3 @@\n+# Codex instructions',
+        },
       ],
+      queuedAt: '2026-12-05T08:00:00Z',
+      events: [],
+    };
+
+    const blind = projectBlindReviewItem(poisoned);
+
+    // Opaque item ID never leaks cand-7
+    expect(blind.itemId).not.toMatch(/cand|trial/i);
+    // Request scrubbed of setup/harness/run IDs and secrets
+    expect(blind.request).not.toContain('Claude Code');
+    expect(blind.request).not.toContain('cand-7');
+    expect(blind.request).not.toContain('coding_opus');
+    expect(blind.request).not.toContain('trial-99');
+    expect(blind.request).not.toContain(fakeDapi);
+    expect(blind.request).toContain(SETUP_DETAIL_REMOVED);
+    expect(blind.request).toContain('[redacted]');
+
+    // Repo & path scrubbed
+    expect(blind.repo).not.toContain('cand-7');
+    expect(blind.change.files[0].path).not.toContain('comp-42');
+
+    // Code lines scrubbed of unrequested model names, secrets, and agent signatures
+    const codePatch = blind.change.files[0].patch;
+    expect(codePatch).not.toContain('claude-opus-4-20250514');
+    expect(codePatch).toContain(SETUP_DETAIL_REMOVED);
+    expect(codePatch).not.toContain(fakeAnthropicKey);
+    expect(codePatch).not.toContain('supersecret');
+    expect(codePatch).toContain('[redacted]');
+    expect(codePatch).toContain(AGENT_SIGNATURE_REMOVED);
+
+    // Harness config files hidden with +N -M preserved and zero path/content
+    expect(blind.change.files[1]).toEqual({
+      path: HIDDEN_CONFIG_FILE_LABEL,
+      status: 'A',
+      added: 12,
+      removed: 0,
+      binary: false,
+      sizeBytes: 0,
+      patch: '',
+      truncated: false,
+      totalLines: 0,
     });
-
-    const store = new InMemoryReviewStore({
-      queues: [makeQueue()],
-      items: [poisonedItem],
+    expect(blind.change.files[2]).toEqual({
+      path: HIDDEN_CONFIG_FILE_LABEL,
+      status: 'M',
+      added: 3,
+      removed: 1,
+      binary: false,
+      sizeBytes: 0,
+      patch: '',
+      truncated: false,
+      totalLines: 0,
     });
-    const srv = createMockApp(store, Date.parse('2026-12-05T06:00:00Z'));
+    expect(blind.change.scrubbedLines).toBeGreaterThanOrEqual(6);
+  });
 
-    const res = await srv.invoke('GET', `/api/cc/review/sitting?queue=${DEFAULT_REVIEW_QUEUE}&size=5`, {
-      email: 'alice@example.com',
+  it('honors §5 task-request exceptions for requested config files and requested model names, and covers every ug harness + Genie Code', () => {
+    // Every ug harness + Genie Code config path is recognized
+    const harnessPaths = [
+      '.claude/settings.json',
+      'CLAUDE.md',
+      'CLAUDE.local.md',
+      '.mcp.json',
+      '.claude.json',
+      '.claude-plugin/plugin.json',
+      '.codex/config.toml',
+      'AGENTS.md',
+      'AGENTS.override.md',
+      '.agents/skills/foo/SKILL.md',
+      '.github/copilot-instructions.md',
+      '.github/instructions/a.md',
+      '.github/agents/a.md',
+      '.github/hooks/a.json',
+      '.github/skills/a.md',
+      '.github/prompts/a.md',
+      '.github/lsp.json',
+      '.copilot/config.json',
+      '.vscode/mcp.json',
+      '.cursor/rules/a.mdc',
+      '.cursorrules',
+      '.cursorignore',
+      '.cursor-plugin/p.json',
+      '.gemini/settings.json',
+      'GEMINI.md',
+      '.geminiignore',
+      '.opencode/settings.json',
+      'opencode.json',
+      'opencode.jsonc',
+      '.kilocode/rules.md',
+      '.kilo/config.json',
+      'kilo.json',
+      'kilo.jsonc',
+      '.kilorules',
+      '.pi/SYSTEM.md',
+      '.genie/settings.json',
+    ];
+    for (const p of harnessPaths) {
+      expect(isHarnessConfigPath(p), `expected ${p} to be a harness config path`).toBe(true);
+    }
+    expect(isHarnessConfigPath('src/uploader.py')).toBe(false);
+
+    // Exception: request explicitly asks to add AGENTS.md and set claude-opus-4
+    const taskItem: InternalReviewItem = {
+      itemId: 'item-exc-1',
+      queue: 'faithfulness-review',
+      repo: 'app',
+      request: 'Add an AGENTS.md file and configure DEFAULT_MODEL = "claude-opus-4" in config.py',
+      scrubTerms: ['claude-opus-4'],
+      files: [
+        {
+          path: 'AGENTS.md',
+          status: 'A',
+          added: 2,
+          removed: 0,
+          patch: '@@ -0,0 +1,2 @@\n+# Repo guide\n+Run pytest before PR.',
+        },
+        {
+          path: 'config.py',
+          status: 'M',
+          added: 2,
+          removed: 0,
+          patch: '@@ -1 +1,3 @@\n+DEFAULT_MODEL = "claude-opus-4"\n+LEAKED = "gpt-5-turbo"',
+        },
+      ],
+      queuedAt: '2026-12-05T08:00:00Z',
+      events: [],
+    };
+    const blind = projectBlindReviewItem(taskItem);
+    expect(blind.change.files[0].path).toBe('AGENTS.md');
+    expect(blind.change.files[0].patch).toContain('Run pytest before PR.');
+    // Requested model name kept; unrequested model name scrubbed!
+    expect(blind.change.files[1].patch).toContain('claude-opus-4');
+    expect(blind.change.files[1].patch).not.toContain('gpt-5-turbo');
+
+    // Direct redact parity checks (AWS, GitHub, PEM, JDBC, Bearer) constructed at runtime
+    const fakeAws = ['AKIA', 'IOSFODNN7EXAMPLE'].join('');
+    const fakeGhp = ['ghp_', '1234567890abcdefghij123456'].join('');
+    const fakePem = ['-----BEGIN ', 'RSA PRIVATE KEY-----'].join('');
+    const fakeJdbc = ['jdbc:mysql://h/d?', 'password=', 'pw123'].join('');
+    const fakeBearer = ['Bearer ', 'abcdef1234567890'].join('');
+    const secretLine = [fakeAws, fakeGhp, fakePem, fakeJdbc, fakeBearer].join(' ');
+    const red = scrubBlindText(secretLine);
+    expect(red.text).not.toContain(fakeAws);
+    expect(red.text).not.toContain(fakeGhp.slice(0, 14));
+    expect(red.text).not.toContain('BEGIN RSA PRIVATE KEY');
+    expect(red.text).not.toContain('pw123');
+    expect(red.text).not.toContain('abcdef1234567890');
+    expect(scrubBlindPatch(`+${['Bearer ', 'secretToken123456789'].join('')}`).patch).toContain('[redacted]');
+  });
+
+  it('lints question_prompt (<=120 chars, no setup/model/harness/grader/test/verdict/cutoff/strict/correct/fixed words)', () => {
+    expect(lintQuestionPrompt(null)).toEqual({ text: DEFAULT_QUESTION_PROMPT, valid: true });
+    expect(lintQuestionPrompt('Would you ship this change to production?')).toEqual({
+      text: 'Would you ship this change to production?',
+      valid: true,
     });
-    expect(res.status).toBe(200);
-    const body = res.json as ReviewSittingResponse;
+    expect(lintQuestionPrompt('Is this candidate model output correct?').text).toBe(DEFAULT_QUESTION_PROMPT);
+    expect(lintQuestionPrompt('Does this pass the strict cutoff?').text).toBe(DEFAULT_QUESTION_PROMPT);
+    expect(lintQuestionPrompt('x'.repeat(121)).text).toBe(DEFAULT_QUESTION_PROMPT);
+  });
+});
 
-    expect(body.sittingId).toMatch(/^sit_/);
-    expect(body.items).toHaveLength(1);
-    const item: BlindReviewItem = body.items[0];
+describe('Contract v3 routes: 4-level validation, {saved:true}-only response, and recursive §5 blindness test', () => {
+  it('enforces 4-level values, returns 400 for reasons with as_is/unsure, drops unknown tags, returns {saved:true} only, and leaks zero forbidden keys', async () => {
+    const poisonedItem: InternalReviewItem = {
+      itemId: 'cand-secret-42',
+      queue: 'faithfulness-review',
+      repo: 'payments',
+      request: 'Validate idempotency key before charging',
+      files: [
+        {
+          path: 'src/charge.ts',
+          status: 'M',
+          added: 3,
+          removed: 1,
+          patch: '@@ -1,2 +1,4 @@\n+if (!key) throw new Error("missing");',
+        },
+      ],
+      queuedAt: '2026-12-05T08:00:00Z',
+      cell: 'cand_pass',
+      graderPassed: true,
+      events: [],
+      // Poisoned extra fields that MUST NEVER cross the HTTP boundary
+      arm: 'candidate',
+      setup: 'coding_opus',
+      model: 'claude-opus-4',
+      harness: 'claude-code',
+      runId: 'run-999',
+      trialId: 'trial-999',
+      reward: 1,
+      verdict: 'better',
+      judgeAnswer: 'no',
+      cutoff: 'strict',
+      accept: true,
+      strict: false,
+      counts_as: 'yes',
+      binaryValue: 'yes',
+      agentMessage: 'All tests pass!',
+      taskSlug: 'fix-charge-bug',
+      expectations: { faithfulness_verdict: 'as_is' },
+    };
 
-    expect(Object.keys(item).every((k) => (BLIND_ITEM_ALLOWED_KEYS as readonly string[]).includes(k))).toBe(true);
-    expect(Object.keys(item.change).every((k) => (BLIND_CHANGE_ALLOWED_KEYS as readonly string[]).includes(k))).toBe(
-      true
+    const store = new InMemoryReviewStore(
+      [
+        {
+          queue: 'faithfulness-review',
+          suiteLabel: 'payments-core',
+          reviewers: ['alice@example.invalid'],
+          items: [poisonedItem],
+        },
+      ],
+      { viewerEmail: 'alice@example.invalid', now: () => Date.parse('2026-12-05T09:00:00Z') }
     );
-    expect(
-      Object.keys(item.change.files[0]).every((k) => (BLIND_FILE_ALLOWED_KEYS as readonly string[]).includes(k))
-    ).toBe(true);
 
-    const keys: string[] = [];
-    const strings: string[] = [];
-    collectKeysAndStrings(body, keys, strings);
+    const { app, invoke } = createMockApp();
+    registerReviewRoutes(app, passthroughAsUser, TEST_ENV, {
+      store,
+      now: () => Date.parse('2026-12-05T09:00:00Z'),
+    });
 
-    for (const k of keys) {
-      expect(FORBIDDEN_BLIND_KEYS.has(k), `Forbidden key leaked: ${k}`).toBe(false);
+    const sittingRes = await invoke<ReviewSittingResponse>('GET', '/api/cc/review/sitting', {
+      query: { queue: 'faithfulness-review' },
+    });
+    expect(sittingRes.status).toBe(200);
+    const sitting = sittingRes.body;
+    expect(sitting.question.text).toBe(DEFAULT_QUESTION_PROMPT);
+    expect(sitting.items).toHaveLength(1);
+
+    // Strict allowlist keys on item, change, file
+    const item = sitting.items[0];
+    expect(Object.keys(item).sort()).toEqual([...BLIND_ITEM_ALLOWED_KEYS].sort());
+    expect(Object.keys(item.change).sort()).toEqual([...BLIND_CHANGE_ALLOWED_KEYS].sort());
+    for (const k of Object.keys(item.change.files[0])) {
+      expect(BLIND_FILE_ALLOWED_KEYS as readonly string[]).toContain(k);
     }
 
-    const joined = strings.join('\n');
-    expect(item.itemId).not.toContain('cand-');
-    expect(joined).not.toContain('cand-trial-secret-42');
-    expect(joined).not.toContain('candidate-opus-4');
-    expect(joined).not.toContain('claude-opus-4-6');
-    expect(joined).not.toContain('job-999888777');
-    expect(joined).not.toContain('fix-failing-pagination');
-    expect(joined).not.toContain('All tests pass!');
-    expect(joined).not.toContain('Co-authored-by:');
-    expect(joined).not.toContain('Generated with Codex');
-    expect(joined).not.toContain('dapi1234567890abcdef1234');
-    expect(joined).toContain('[agent signature removed]');
-    expect(joined).toContain('[redacted]');
-    expect(item.change.scrubbedLines).toBe(2);
-  });
-
-  it('scrubPatch replaces self-identifying agent lines and secrets cleanly', () => {
-    const res = scrubPatch(
-      '+// Written by Claude Sonnet\n+const key = "ghp_1234567890abcdef123456";\n+const ok = true;'
-    );
-    expect(res.scrubbedLines).toBe(1);
-    expect(res.patch).toContain('+[agent signature removed]');
-    expect(res.patch).toContain('[redacted]');
-    expect(res.patch).not.toContain('ghp_1234567890abcdef123456');
-    expect(res.patch).toContain('+const ok = true;');
-  });
-
-  it('§4.1 & contract §3: Unsure offers once to a second reviewer, marks request_unclear on 2nd Unsure, resolves on 2nd Yes/No, and enforces 409 conflicts', async () => {
-    const store = new InMemoryReviewStore({
-      queues: [makeQueue()],
-      items: [makeItem({ itemId: 'item-u1' }), makeItem({ itemId: 'item-u2' })],
+    // Recursive forbidden key check on /sitting and /summary
+    const summaryRes = await invoke<ReviewSummaryResponse>('GET', '/api/cc/review/summary', {
+      query: { queue: 'faithfulness-review' },
     });
-    const srv = createMockApp(store, Date.parse('2026-12-05T06:00:00Z'));
+    expect(summaryRes.status).toBe(200);
+    const summary = summaryRes.body;
 
-    // 1. Alice answers Unsure on item-u1 (stamps human:alice@example.com server-side)
-    const r1 = await srv.invoke('POST', '/api/cc/review/answer', {
-      email: 'alice@example.com',
+    for (const payload of [sitting, summary]) {
+      const allKeys = collectAllKeysRecursively(payload);
+      const leaked = allKeys.filter((k) => FORBIDDEN_BLIND_KEYS.has(k));
+      expect(leaked).toEqual([]);
+    }
+
+    // Legacy binary values rejected with 400
+    const badBinary = await invoke('POST', '/api/cc/review/answer', {
+      body: { sittingId: sitting.sittingId, itemId: item.itemId, value: 'yes', secondsOnItem: 10 },
+    });
+    expect(badBinary.status).toBe(400);
+
+    // HTTP 400 when reasons sent with as_is or unsure
+    const badAsIsReasons = await invoke('POST', '/api/cc/review/answer', {
       body: {
-        sittingId: 'sit_alice_1',
-        itemId: 'item-u1',
-        value: 'unsure',
-        note: 'Ambiguous retry limit',
-        secondsOnItem: 95,
+        sittingId: sitting.sittingId,
+        itemId: item.itemId,
+        value: 'as_is',
+        reasons: ['incomplete'],
+        secondsOnItem: 10,
       },
     });
-    expect(r1.status).toBe(200);
-    expect(r1.json).toEqual({ saved: true });
+    expect(badAsIsReasons.status).toBe(400);
 
-    const u1AfterAlice = await store.getItem(DEFAULT_REVIEW_QUEUE, 'item-u1');
-    expect(u1AfterAlice?.status).toBe('PENDING');
-    expect(u1AfterAlice?.expectations.faithfulness_verdict?.answered_by).toBe('human:alice@example.com');
-    expect(u1AfterAlice?.expectations.faithfulness_review_meta.second_review_status).toBe('awaiting_second_reviewer');
-    expect(u1AfterAlice?.expectations.faithfulness_review_meta.unsure_history).toHaveLength(1);
-
-    // Alice should NOT get item-u1 again; Bob SHOULD get it blindly
-    const aliceSit = (await srv.invoke('GET', '/api/cc/review/sitting', { email: 'alice@example.com' }))
-      .json as ReviewSittingResponse;
-    expect(aliceSit.items.map((i) => i.itemId)).toEqual(['item-u2']);
-
-    const bobSit = (await srv.invoke('GET', '/api/cc/review/sitting', { email: 'bob@example.com' }))
-      .json as ReviewSittingResponse;
-    expect(bobSit.items.map((i) => i.itemId).sort()).toEqual(['item-u1', 'item-u2']);
-    expect(JSON.stringify(bobSit)).not.toContain('Ambiguous retry limit');
-
-    // Alice answering item-u1 again from a DIFFERENT sittingId -> 409 already_answered
-    const aliceDup = await srv.invoke('POST', '/api/cc/review/answer', {
-      email: 'alice@example.com',
-      body: { sittingId: 'sit_alice_2', itemId: 'item-u1', value: 'yes', secondsOnItem: 10 },
+    const badUnsureReasons = await invoke('POST', '/api/cc/review/answer', {
+      body: {
+        sittingId: sitting.sittingId,
+        itemId: item.itemId,
+        value: 'unsure',
+        reasons: ['other'],
+        secondsOnItem: 10,
+      },
     });
-    expect(aliceDup.status).toBe(409);
-    expect(aliceDup.json).toEqual({ reason: 'already_answered' });
+    expect(badUnsureReasons.status).toBe(400);
 
-    // 2. Bob also answers Unsure on item-u1 -> request_unclear & COMPLETE
-    const r2 = await srv.invoke('POST', '/api/cc/review/answer', {
-      email: 'bob@example.com',
-      body: { sittingId: 'sit_bob_1', itemId: 'item-u1', value: 'unsure', secondsOnItem: 110 },
+    // Valid small_fixes with mixed valid + unknown reason tags: drops unknown tag, returns `{ saved: true }` ONLY
+    const okRes = await invoke('POST', '/api/cc/review/answer', {
+      body: {
+        sittingId: sitting.sittingId,
+        itemId: item.itemId,
+        value: 'small_fixes',
+        reasons: ['ignores_standards', 'not_a_real_tag', 'incomplete'],
+        note: 'minor naming nit',
+        secondsOnItem: 45,
+      },
     });
-    expect(r2.status).toBe(200);
-    const u1AfterBob = await store.getItem(DEFAULT_REVIEW_QUEUE, 'item-u1');
-    expect(u1AfterBob?.status).toBe('COMPLETE');
-    expect(u1AfterBob?.expectations.faithfulness_verdict?.value).toBe('unsure');
-    expect(u1AfterBob?.expectations.faithfulness_review_meta.second_review_status).toBe('request_unclear');
-    expect(u1AfterBob?.expectations.faithfulness_review_meta.unsure_history).toHaveLength(2);
+    expect(okRes.status).toBe(200);
+    expect(okRes.body).toEqual({ saved: true });
+    expect(Object.keys(okRes.body)).toEqual(['saved']);
 
-    const carolSit = (await srv.invoke('GET', '/api/cc/review/sitting', { email: 'carol@example.com' }))
-      .json as ReviewSittingResponse;
-    expect(carolSit.items.map((i) => i.itemId)).toEqual(['item-u2']);
-
-    // 3. On item-u2: Alice answers unsure, then Bob answers yes -> resolved_by_second_reviewer & COMPLETE
-    await srv.invoke('POST', '/api/cc/review/answer', {
-      email: 'alice@example.com',
-      body: { sittingId: 'sit_alice_1', itemId: 'item-u2', value: 'unsure', secondsOnItem: 60 },
-    });
-    const rBobYes = await srv.invoke('POST', '/api/cc/review/answer', {
-      email: 'bob@example.com',
-      body: { sittingId: 'sit_bob_1', itemId: 'item-u2', value: 'yes', secondsOnItem: 75 },
-    });
-    expect(rBobYes.status).toBe(200);
-    const u2AfterBob = await store.getItem(DEFAULT_REVIEW_QUEUE, 'item-u2');
-    expect(u2AfterBob?.status).toBe('COMPLETE');
-    expect(u2AfterBob?.expectations.faithfulness_verdict?.value).toBe('yes');
-    expect(u2AfterBob?.expectations.faithfulness_verdict?.answered_by).toBe('human:bob@example.com');
-    expect(u2AfterBob?.expectations.faithfulness_review_meta.second_review_status).toBe('resolved_by_second_reviewer');
-    expect(u2AfterBob?.expectations.faithfulness_review_meta.unsure_history).toHaveLength(1);
-
-    // Same-sitting edit by Bob (← Back) succeeds; Carol gets 409
-    const rBobEdit = await srv.invoke('POST', '/api/cc/review/answer', {
-      email: 'bob@example.com',
-      body: { sittingId: 'sit_bob_1', itemId: 'item-u2', value: 'no', secondsOnItem: 80 },
-    });
-    expect(rBobEdit.status).toBe(200);
-    expect((await store.getItem(DEFAULT_REVIEW_QUEUE, 'item-u2'))?.expectations.faithfulness_verdict?.value).toBe('no');
-
-    const rCarolConflict = await srv.invoke('POST', '/api/cc/review/answer', {
-      email: 'carol@example.com',
-      body: { sittingId: 'sit_carol_1', itemId: 'item-u2', value: 'yes', secondsOnItem: 40 },
-    });
-    expect(rCarolConflict.status).toBe(409);
-    expect(rCarolConflict.json).toEqual({ reason: 'already_answered' });
+    const storedEvents = store.getItemsForTest('faithfulness-review')[0].events;
+    expect(storedEvents).toHaveLength(1);
+    expect(storedEvents[0].level).toBe('small_fixes');
+    expect(storedEvents[0].reasons).toEqual(['ignores_standards', 'incomplete']);
   });
 
-  it('§4.2 & contract §4: skip keeps item PENDING without counting as Unsure; expired items (>7d) are omitted; non-reviewers get structured 403', async () => {
-    const nowMs = Date.parse('2026-12-05T06:00:00Z');
-    const store = new InMemoryReviewStore({
-      queues: [makeQueue()],
-      items: [
-        makeItem({ itemId: 'item-fresh', queuedAt: '2026-12-03T00:00:00Z' }),
-        makeItem({ itemId: 'item-expired', queuedAt: '2026-11-20T00:00:00Z' }),
-      ],
-    });
-    const srv = createMockApp(store, nowMs);
+  it('computes seeded/measured time estimates (returning null for 0 items) and 4-level analysis agreement under accept vs strict', () => {
+    expect(computeReviewEstimate(0, [])).toEqual({ estimateMinutes: null, estimateBasis: 'seeded' });
+    expect(computeReviewEstimate(5, [100, 120])).toEqual({ estimateMinutes: 15, estimateBasis: 'seeded' });
+    // 20 measured answers at 210s median -> 5 * 210 = 1050s -> ceil(1050/300)*5 = 20 min
+    expect(computeReviewEstimate(5, Array(20).fill(210))).toEqual({ estimateMinutes: 20, estimateBasis: 'measured' });
 
-    const unauth = await srv.invoke('GET', '/api/cc/review/sitting', { email: 'outsider@example.com' });
-    expect(unauth.status).toBe(403);
-    expect(unauth.json).toEqual({ reason: 'not_reviewer', ask: 'platform-admins@example.com' });
-
-    const sit = (await srv.invoke('GET', '/api/cc/review/sitting', { email: 'alice@example.com' }))
-      .json as ReviewSittingResponse;
-    expect(sit.items.map((i) => i.itemId)).toEqual(['item-fresh']);
-
-    const skipRes = await srv.invoke('POST', '/api/cc/review/skip', {
-      email: 'alice@example.com',
-      body: { sittingId: sit.sittingId, itemId: 'item-fresh', reason: 'too_large' },
-    });
-    expect(skipRes.status).toBe(200);
-    expect(skipRes.json).toEqual({ skipped: true });
-    const afterSkip = await store.getItem(DEFAULT_REVIEW_QUEUE, 'item-fresh');
-    expect(afterSkip?.status).toBe('PENDING');
-    expect(afterSkip?.expectations.faithfulness_verdict).toBeUndefined();
-    expect(afterSkip?.expectations.faithfulness_review_meta.skip_history).toHaveLength(1);
-    expect(afterSkip?.expectations.faithfulness_review_meta.skip_history[0]?.reason).toBe('too_large');
-  });
-
-  it('R5/R6 time estimates, balanced 4-cell sitting draw, and §4.1 grader agreement math (Unsure excluded + >20% caution)', () => {
-    expect(computeSittingEstimate(5, [60, 70, 80])).toEqual({ estimateMinutes: 15, estimateBasis: 'seeded' });
-    expect(
-      computeSittingEstimate(
-        5,
-        Array.from({ length: 20 }, () => 90)
-      )
-    ).toEqual({
-      estimateMinutes: 10,
-      estimateBasis: 'measured',
-    });
-    expect(computeSittingEstimate(0, [])).toEqual({ estimateMinutes: null, estimateBasis: 'seeded' });
-
-    const pool = [
-      makeItem({ itemId: 'c1', cell: 'cand_pass' }),
-      makeItem({ itemId: 'c2', cell: 'cand_pass' }),
-      makeItem({ itemId: 'c3', cell: 'cand_fail' }),
-      makeItem({ itemId: 'c4', cell: 'curr_pass' }),
-      makeItem({ itemId: 'c5', cell: 'curr_fail' }),
-    ];
-    const drawn = drawBalancedSitting(pool, 4, () => 0.1);
-    expect(new Set(drawn.map((i) => i.cell)).size).toBe(4);
-
-    const agreeItems = [
-      ...Array.from({ length: 21 }, () => ({
+    const items: InternalReviewItem[] = [
+      {
+        itemId: 'k1',
+        queue: 'faithfulness-review',
+        repo: 'r',
+        request: 'q',
+        files: [],
+        queuedAt: '2026-12-05T08:00:00Z',
         graderPassed: true,
-        expectations: {
-          faithfulness_verdict: {
-            value: 'yes' as const,
-            answered_by: 'human:a@example.com',
-            answered_at: '2026-12-05T00:00:00Z',
-            seconds_on_item: 60,
-            sitting_id: 'sit_1',
+        events: [
+          {
+            answerId: 'a1',
+            sampleKey: 'k1',
+            queue: 'faithfulness-review',
+            sittingId: 's1',
+            eventKind: 'answer',
+            level: 'small_fixes',
+            reasons: [],
+            note: null,
+            secondsOnItem: 30,
+            skipReason: null,
+            secondReviewStatus: 'none',
+            answeredBy: 'human:a@example.invalid',
+            answeredAt: '2026-12-05T08:10:00Z',
           },
-          faithfulness_review_meta: {
-            unsure_history: [],
-            second_review_status: 'none' as const,
-            skip_history: [],
-          },
-        },
-      })),
-      ...Array.from({ length: 9 }, () => ({
-        graderPassed: true,
-        expectations: {
-          faithfulness_verdict: {
-            value: 'unsure' as const,
-            answered_by: 'human:a@example.com',
-            answered_at: '2026-12-05T00:00:00Z',
-            seconds_on_item: 60,
-            sitting_id: 'sit_1',
-          },
-          faithfulness_review_meta: {
-            unsure_history: [
-              {
-                answered_by: 'human:a@example.com',
-                answered_at: '2026-12-05T00:00:00Z',
-                seconds_on_item: 60,
-                sitting_id: 'sit_1',
-              },
-            ],
-            second_review_status: 'awaiting_second_reviewer' as const,
-            skip_history: [],
-          },
-        },
-      })),
+        ],
+      },
     ];
-    const summary = computeGraderAgreement(agreeItems);
-    expect(summary.agreed).toBe(21);
-    expect(summary.judged).toBe(21);
-    expect(summary.unsure).toBe(9);
-    expect(summary.displayLine).toBe('21 of 21 agreed; 9 unsure');
-    expect(summary.unsureCaution).toBe('Reviewers were unsure on 9 of 30: the requests may be too vague to judge');
+
+    const underAccept = computeGraderAgreement(items, 'accept');
+    expect(underAccept.agreed).toBe(1);
+    expect(underAccept.falsePassCount).toBe(0);
+    expect(underAccept.levels).toEqual({ as_is: 0, small_fixes: 1, rework: 0, wrong: 0 });
+
+    const underStrict = computeGraderAgreement(items, 'strict');
+    expect(underStrict.agreed).toBe(0);
+    expect(underStrict.falsePassCount).toBe(1);
   });
 });

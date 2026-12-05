@@ -208,5 +208,28 @@ describe('buildHomeAttentionItems (Austin default thresholds, docs/plan.md)', ()
     expect(unassignedItems[0].sentence).toBe('23 reviews are waiting and no reviewer is assigned');
     expect(unassignedItems[0].linkLabel).toBe('Assign reviewers');
     expect(unassignedItems[0].to).toBe('/catalog?tab=harnesses');
+
+    // S5: when server provides no estimate (estimateMinutes: null), never invent "About 15 minutes."
+    const noEstimateItems = buildHomeAttentionItems({
+      services: [],
+      changes: [],
+      sessions: [],
+      failureClusters: [],
+      driftRows: [],
+      pendingChanges: [],
+      spendCap: null,
+      silentHarnesses: [],
+      reviewSummary: {
+        queue: 'faithfulness-review',
+        isReviewer: true,
+        pendingForViewer: 3,
+        unassignedPending: 0,
+        estimateMinutes: null,
+      },
+    });
+    expect(noEstimateItems).toHaveLength(1);
+    expect(noEstimateItems[0].detail).toBe('Your answers check whether the graders agree with people.');
+    expect(noEstimateItems[0].detail).not.toContain('About');
+    expect(noEstimateItems[0].detail).not.toContain('15');
   });
 });

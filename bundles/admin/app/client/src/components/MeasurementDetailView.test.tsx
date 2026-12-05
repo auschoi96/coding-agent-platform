@@ -218,11 +218,14 @@ describe('MeasurementDetailView (Kit §9.4 board-evals-measurement)', () => {
     expect(html).not.toContain('Propose this change');
   });
 
-  it('review-flow-spec §1 & §4.1: shows Review now link only to reviewers when answers are needed and flags >20% unsure rate', () => {
+  it('review-flow-spec §1 & §4.1: shows Review now link only to reviewers, flags >20% unsure rate, and states cutoff + 4-level distribution from card.faithfulness', () => {
     const reviewerHtml = renderToStaticMarkup(
       <MemoryRouter>
         <MeasurementDetailView
-          row={makeRow()}
+          row={makeRow({
+            card_faithfulness:
+              'setup=candidate;sampled=40;human=34;unsure=3;unanswered=3;automated=0;fp=2/20;fp_ci=0.01-0.32;fn=1/14;fn_ci=0.00-0.34;cutoff=accept;levels=18/9/5/2',
+          })}
           reviewStatus={{
             queue: 'faithfulness-review',
             isReviewer: true,
@@ -231,7 +234,8 @@ describe('MeasurementDetailView (Kit §9.4 board-evals-measurement)', () => {
             estimateMinutes: 15,
             estimateBasis: 'seeded',
             needsMoreAnswers: 14,
-            unsureRate: { unsure: 9, total: 30 },
+            unsureRate: { unsure: 9, total: 30, requestUnclearCount: 1 },
+            week: { done: 7, target: 30 },
           }}
           promotable={false}
           canMeasureAgain
@@ -245,6 +249,8 @@ describe('MeasurementDetailView (Kit §9.4 board-evals-measurement)', () => {
     expect(reviewerHtml).toContain('Review now');
     expect(reviewerHtml).toContain('/review?queue=faithfulness-review');
     expect(reviewerHtml).toContain('Reviewers were unsure on 9 of 30: the requests may be too vague to judge');
+    expect(reviewerHtml).toContain('accept cutoff');
+    expect(reviewerHtml).toContain('Yes as is 18, small fixes 9, rework 5, wrong 2');
 
     const nonReviewerHtml = renderToStaticMarkup(
       <MemoryRouter>
@@ -258,7 +264,8 @@ describe('MeasurementDetailView (Kit §9.4 board-evals-measurement)', () => {
             estimateMinutes: null,
             estimateBasis: 'seeded',
             needsMoreAnswers: 14,
-            unsureRate: { unsure: 2, total: 30 },
+            unsureRate: { unsure: 2, total: 30, requestUnclearCount: 0 },
+            week: { done: 7, target: 30 },
           }}
           promotable={false}
           canMeasureAgain

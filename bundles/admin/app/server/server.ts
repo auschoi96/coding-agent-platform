@@ -135,7 +135,7 @@ createApp({
       registerWarmup(app, asUser, { warehouse }); // II-3: lightweight SELECT 1 warehouse warm-up on app open
       registerActionRoutes(app, asUser, { ...env, warehouse }); // Release L: Closed App Actions Broker
       registerPartsRoutes(app, asUser, { ...env, warehouse }, { spApiCall: (_m, path, query) => get(path, query) }); // Item 9: Parts & access
-      registerReviewRoutes(app, env); // Release Y: Blind human review flow (/review)
+      registerReviewRoutes(app, asUser, { ...env, warehouse }); // Release Y: Blind human review flow (/review, OBO SQL only)
     });
   },
 }).catch(console.error);

@@ -89,6 +89,15 @@ export interface ParsedFaithfulnessCi {
   high: string;
 }
 
+export type ParsedFaithfulnessCutoff = 'accept' | 'strict' | 'mismatch';
+
+export interface ParsedFaithfulnessLevels {
+  asIs: number;
+  smallFixes: number;
+  rework: number;
+  wrong: number;
+}
+
 export interface ParsedFaithfulnessSetup {
   setup: string;
   sampled: number;
@@ -104,6 +113,12 @@ export interface ParsedFaithfulnessSetup {
   fnNoFailingAttempts: boolean;
   /** True iff human > 0, fp has n > 0 with CI, and either fn has m > 0 with CI or fnNoFailingAttempts holds. */
   measured: boolean;
+  /** Optional Design-E8 v3.8 pre-registered cutoff (`accept`, `strict`, or `mismatch`). */
+  cutoff?: ParsedFaithfulnessCutoff | null;
+  /** Optional Design-E8 v3.8 4-level distribution (`as_is / small_fixes / rework / wrong`). */
+  levels?: ParsedFaithfulnessLevels | null;
+  /** Optional Design-E8 v3.8 count of legacy binary `yes` answers excluded under `strict`. */
+  unmapped?: number;
 }
 
 export interface ParsedFaithfulnessLabel {
@@ -283,7 +298,40 @@ export function parseFaithfulnessLabel(raw: string | null | undefined): ParsedFa
     const fnMeasured = fn.denom > 0 && fnCiRes.value !== null;
     const fnNoFailingAttempts =
       fn.denom === 0 && fp.denom > 0 && unanswered === 0 && unsure === 0 && automated === 0 && sampled === fp.denom;
-    const measured = human > 0 && fpMeasured && (fnMeasured || fnNoFailingAttempts);
+
+    // Optional Design-E8 v3.8 4-level & cutoff extension (`;cutoff=...;levels=a/b/c/d[;unmapped=M]`).
+    let cutoff: ParsedFaithfulnessCutoff | null = null;
+    const rawCutoff = kv.get('cutoff');
+    if (rawCutoff !== undefined) {
+      if (rawCutoff === 'accept' || rawCutoff === 'strict' || rawCutoff === 'mismatch') {
+        cutoff = rawCutoff;
+      } else {
+        return { valid: false, met: false, setups: [] };
+      }
+    }
+
+    let levels: ParsedFaithfulnessLevels | null = null;
+    const rawLevels = kv.get('levels');
+    if (rawLevels !== undefined) {
+      const m = /^(\d+)\/(\d+)\/(\d+)\/(\d+)$/.exec(rawLevels);
+      if (!m) return { valid: false, met: false, setups: [] };
+      levels = {
+        asIs: Number(m[1]),
+        smallFixes: Number(m[2]),
+        rework: Number(m[3]),
+        wrong: Number(m[4]),
+      };
+    }
+
+    let unmapped = 0;
+    const rawUnmapped = kv.get('unmapped');
+    if (rawUnmapped !== undefined) {
+      const parsedUnmapped = parseNonNegativeIntToken(rawUnmapped);
+      if (parsedUnmapped === null) return { valid: false, met: false, setups: [] };
+      unmapped = parsedUnmapped;
+    }
+
+    const measured = human > 0 && fpMeasured && (fnMeasured || fnNoFailingAttempts) && cutoff !== 'mismatch';
 
     setups.push({
       setup,
@@ -298,6 +346,9 @@ export function parseFaithfulnessLabel(raw: string | null | undefined): ParsedFa
       fnCi: fnCiRes.value,
       fnNoFailingAttempts,
       measured,
+      ...(cutoff !== null ? { cutoff } : {}),
+      ...(levels !== null ? { levels } : {}),
+      ...(unmapped > 0 ? { unmapped } : {}),
     });
   }
 
@@ -308,19 +359,36 @@ export function parseFaithfulnessLabel(raw: string | null | undefined): ParsedFa
   };
 }
 
+export function formatFaithfulnessLevelsSuffix(s: ParsedFaithfulnessSetup): string {
+  const parts: string[] = [];
+  if (s.cutoff === 'accept') parts.push('accept cutoff');
+  else if (s.cutoff === 'strict') parts.push('strict cutoff');
+  else if (s.cutoff === 'mismatch') parts.push('cutoff mismatch');
+  if (s.levels) {
+    parts.push(
+      `levels: Yes as is ${count(s.levels.asIs)}, small fixes ${count(s.levels.smallFixes)}, rework ${count(s.levels.rework)}, wrong ${count(s.levels.wrong)}`
+    );
+  }
+  if (s.unmapped && s.unmapped > 0) {
+    parts.push(`${count(s.unmapped)} unmapped legacy yes`);
+  }
+  return parts.length > 0 ? ` (${parts.join('; ')})` : '';
+}
+
 export function formatFaithfulnessSetupLine(s: ParsedFaithfulnessSetup): string {
   const answerWord = s.human === 1 ? 'answer' : 'answers';
+  const suffix = formatFaithfulnessLevelsSuffix(s);
   if (s.measured && s.fpCi) {
     const fnPart =
       s.fn.denom > 0 && s.fnCi
         ? `false fails ${s.fn.num}/${s.fn.denom} (95% CI ${s.fnCi.low}–${s.fnCi.high})`
         : 'false fails: no failing attempts to check';
-    return `Grader vs reviewer: false passes ${s.fp.num}/${s.fp.denom} (95% CI ${s.fpCi.low}–${s.fpCi.high}), ${fnPart}, from ${count(s.human)} human ${answerWord}`;
+    return `Grader vs reviewer: false passes ${s.fp.num}/${s.fp.denom} (95% CI ${s.fpCi.low}–${s.fpCi.high}), ${fnPart}, from ${count(s.human)} human ${answerWord}${suffix}`;
   }
   if (s.fp.denom > 0 && s.fpCi) {
-    return `Grader vs reviewer: false passes ${s.fp.num}/${s.fp.denom} (95% CI ${s.fpCi.low}–${s.fpCi.high}), false fails ${NOT_MEASURED_YET} (${s.fn.num}/${s.fn.denom}), from ${count(s.human)} human ${answerWord}`;
+    return `Grader vs reviewer: false passes ${s.fp.num}/${s.fp.denom} (95% CI ${s.fpCi.low}–${s.fpCi.high}), false fails ${NOT_MEASURED_YET} (${s.fn.num}/${s.fn.denom}), from ${count(s.human)} human ${answerWord}${suffix}`;
   }
-  return `Grader vs reviewer: ${NOT_MEASURED_YET} (from ${count(s.human)} human ${answerWord})`;
+  return `Grader vs reviewer: ${NOT_MEASURED_YET} (from ${count(s.human)} human ${answerWord})${suffix}`;
 }
 
 function isStarterSuiteRow(row: Pick<ValueStatementGateRow, 'suite' | 'suite_slug'>): boolean {

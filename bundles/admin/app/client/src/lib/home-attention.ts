@@ -299,13 +299,16 @@ export function buildHomeAttentionItems(inputs: HomeAttentionInputs): AttentionI
   if (rev) {
     if (rev.isReviewer && rev.pendingForViewer > 0) {
       const n = Math.min(5, rev.pendingForViewer);
-      const mins = rev.estimateMinutes ?? 15;
+      const timePrefix =
+        typeof rev.estimateMinutes === 'number' && Number.isFinite(rev.estimateMinutes) && rev.estimateMinutes > 0
+          ? `About ${count(rev.estimateMinutes)} minutes. `
+          : '';
       items.push({
         id: 'reviews-waiting-for-you',
         severity: 'caution',
         rank: 45,
         sentence: `${count(n)} ${n === 1 ? 'review is' : 'reviews are'} waiting for you`,
-        detail: `About ${count(mins)} minutes. Your answers check whether the graders agree with people.`,
+        detail: `${timePrefix}Your answers check whether the graders agree with people.`,
         linkLabel: 'Start reviewing',
         to: `/review?queue=${encodeURIComponent(rev.queue)}`,
       });

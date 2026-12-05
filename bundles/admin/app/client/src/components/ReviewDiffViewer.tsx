@@ -3,7 +3,7 @@ import { ChevronDown, ChevronRight } from 'lucide-react';
 import { Button } from '@databricks/appkit-ui/react';
 import { count, escapeInvisibleChars } from '@/lib/format';
 import { cn } from '@/lib/utils';
-import { DIFF_FILE_LINE_LIMIT, type ReviewDiffFile } from '../../../shared/review-types';
+import { DIFF_FILE_LINE_LIMIT, HIDDEN_CONFIG_FILE_LABEL, type ReviewDiffFile } from '../../../shared/review-types';
 
 export type DiffViewMode = 'unified' | 'split';
 
@@ -116,12 +116,35 @@ function ReviewDiffFileCard({
   const [showAll, setShowAll] = useState(false);
   const [contextNoteShown, setContextNoteShown] = useState(false);
 
-  const parsedLines = useMemo(() => (file.binary ? [] : parseUnifiedPatch(file.patch)), [file.binary, file.patch]);
+  const isHiddenConfig = file.path === HIDDEN_CONFIG_FILE_LABEL;
+  const parsedLines = useMemo(
+    () => (file.binary || isHiddenConfig ? [] : parseUnifiedPatch(file.patch)),
+    [file.binary, file.patch, isHiddenConfig]
+  );
   const capped = !showAll && (file.truncated || parsedLines.length > DIFF_FILE_LINE_LIMIT);
   const visibleLines = capped ? parsedLines.slice(0, DIFF_FILE_LINE_LIMIT) : parsedLines;
   const splitRows = useMemo(() => (viewMode === 'split' ? buildSplitRows(visibleLines) : []), [viewMode, visibleLines]);
   const statusTag = fileStatusTag(file);
   const totalDisplayLines = Math.max(file.totalLines, parsedLines.length);
+
+  if (isHiddenConfig) {
+    return (
+      <div
+        className="flex items-center justify-between gap-3 border-t border-rule first:border-t-0 bg-muted/20 px-4 py-2.5 text-xs text-muted-foreground"
+        data-testid={`review-diff-file-${index}`}
+      >
+        <span className="flex min-w-0 items-center gap-2">
+          <span className="italic text-muted-foreground" data-testid={`review-diff-hidden-config-${index}`}>
+            {HIDDEN_CONFIG_FILE_LABEL}
+          </span>
+          {statusTag && <span>({escapeInvisibleChars(statusTag)})</span>}
+        </span>
+        <span className="shrink-0 font-mono text-xs tabular-nums text-muted-foreground">
+          +{count(file.added)} −{count(file.removed)}
+        </span>
+      </div>
+    );
+  }
 
   return (
     <div className="border-t border-rule first:border-t-0" data-testid={`review-diff-file-${index}`}>

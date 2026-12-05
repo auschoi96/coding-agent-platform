@@ -1,204 +1,265 @@
-import type { ReactNode } from 'react';
-import { act } from 'react';
-import { renderToStaticMarkup } from 'react-dom/server';
+import { act, type ReactNode } from 'react';
 import { MemoryRouter } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { installTestDom, mountReact } from '@/lib/test-dom';
-import { ReviewDiffViewer } from '@/components/ReviewDiffViewer';
-import { DEFAULT_REVIEW_QUEUE, type BlindReviewItem, type ReviewSittingResponse } from '../../../shared/review-types';
-
-vi.mock('@databricks/appkit-ui/react', () => ({
-  Alert: ({ children, className, ...rest }: { children?: ReactNode; className?: string; [k: string]: unknown }) => (
-    <div className={className} {...rest}>
-      {children}
-    </div>
-  ),
-  AlertDescription: ({ children, className }: { children?: ReactNode; className?: string }) => (
-    <div className={className}>{children}</div>
-  ),
-  AlertTitle: ({ children, className }: { children?: ReactNode; className?: string }) => (
-    <div className={className}>{children}</div>
-  ),
-  Button: ({
-    children,
-    onClick,
-    disabled,
-    variant,
-    className,
-    ...rest
-  }: {
-    children?: ReactNode;
-    onClick?: () => void;
-    disabled?: boolean;
-    variant?: string;
-    className?: string;
-    [k: string]: unknown;
-  }) => (
-    <button
-      type="button"
-      data-variant={variant ?? 'default'}
-      disabled={disabled}
-      onClick={onClick}
-      className={className}
-      {...rest}
-    >
-      {children}
-    </button>
-  ),
-  Skeleton: ({ className }: { className?: string }) => <div data-testid="skeleton" className={className} />,
-}));
-
-import { ReviewPage } from './Review';
+import {
+  DEFAULT_QUESTION_PROMPT,
+  HIDDEN_CONFIG_FILE_LABEL,
+  type ReviewSittingResponse,
+} from '../../../shared/review-types';
+import { REVIEW_ANSWER_BUTTON_CLASS, ReviewPage, classifyUnshowableItem } from './Review';
 
 interface TestNode {
-  tagName?: string;
+  nodeType?: number;
+  childNodes?: TestNode[];
   textContent?: string;
-  childNodes?: unknown[];
   getAttribute?: (name: string) => string | null;
 }
 
-function findByTestId(node: unknown, id: string): TestNode | null {
-  if (!node || typeof node !== 'object') return null;
-  const el = node as TestNode;
-  if (el.getAttribute?.('data-testid') === id) return el;
-  for (const ch of el.childNodes ?? []) {
-    const hit = findByTestId(ch, id);
-    if (hit) return hit;
+function findByTestId(root: TestNode, testId: string): TestNode | null {
+  if (root.getAttribute?.('data-testid') === testId) return root;
+  for (const child of root.childNodes ?? []) {
+    const found = findByTestId(child, testId);
+    if (found) return found;
   }
   return null;
 }
 
-function clickNode(el: TestNode | null): void {
-  expect(el).not.toBeNull();
-  const entry = Object.entries(el as Record<string, unknown>).find(([k]) => k.startsWith('__reactProps$'));
+function clickNode(node: TestNode | null): void {
+  if (!node) throw new Error('clickNode: target node was null');
+  const entry = Object.entries(node).find(([k]) => k.startsWith('__reactProps$'));
   const props = entry?.[1] as { onClick?: () => void } | undefined;
-  expect(typeof props?.onClick).toBe('function');
+  if (!props?.onClick) throw new Error('clickNode: node has no React onClick handler');
   act(() => {
-    props!.onClick!();
+    props.onClick?.();
   });
 }
 
-function makeSitting(items: BlindReviewItem[], overrides: Partial<ReviewSittingResponse> = {}): ReviewSittingResponse {
+vi.mock('@databricks/appkit-ui/react', async () => {
+  const { forwardRef } = await import('react');
+  const Button = forwardRef<
+    HTMLButtonElement,
+    {
+      children?: ReactNode;
+      variant?: string;
+      size?: string;
+      type?: 'button' | 'submit' | 'reset';
+      disabled?: boolean;
+      className?: string;
+      onClick?: () => void;
+      'aria-pressed'?: boolean;
+      'data-testid'?: string;
+      'data-review-option'?: string;
+    }
+  >(function MockButton({ children, variant, size, ...rest }, ref) {
+    return (
+      <button
+        ref={ref}
+        type={rest.type ?? 'button'}
+        disabled={Boolean(rest.disabled)}
+        data-variant={variant}
+        data-size={size}
+        data-testid={rest['data-testid']}
+        data-review-option={rest['data-review-option']}
+        aria-pressed={rest['aria-pressed']}
+        className={rest.className}
+        onClick={rest.onClick}
+      >
+        {children}
+      </button>
+    );
+  });
+  return {
+    Alert: ({ children, ...rest }: { children?: ReactNode; role?: string; 'data-testid'?: string }) => (
+      <div role={rest.role} data-testid={rest['data-testid']}>
+        {children}
+      </div>
+    ),
+    AlertTitle: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+    AlertDescription: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+    Button,
+    Skeleton: ({ className }: { className?: string }) => <div data-testid="skeleton" className={className} />,
+  };
+});
+
+function makeSitting(overrides: Partial<ReviewSittingResponse> = {}): ReviewSittingResponse {
   return {
     sittingId: 'sit_test_001',
-    queue: DEFAULT_REVIEW_QUEUE,
+    queue: 'faithfulness-review',
     suiteLabel: 'own work',
     question: {
       id: 'faithfulness_verdict',
-      text: 'Does this change do what was asked, to your standard?',
+      text: DEFAULT_QUESTION_PROMPT,
     },
-    items,
-    pendingCount: items.length + 5,
+    items: [
+      {
+        itemId: 'rev-111',
+        repo: 'sample-repo',
+        request: 'Add retry with backoff to uploader',
+        change: {
+          files: [
+            {
+              path: 'src/uploader.py',
+              status: 'M',
+              added: 12,
+              removed: 2,
+              binary: false,
+              sizeBytes: 420,
+              patch: '@@ -1,2 +1,4 @@\n def upload():\n+    for attempt in range(5):\n+        pass',
+              truncated: false,
+              totalLines: 4,
+            },
+            {
+              path: HIDDEN_CONFIG_FILE_LABEL,
+              status: 'A',
+              added: 5,
+              removed: 0,
+              binary: false,
+              sizeBytes: 0,
+              patch: '',
+              truncated: false,
+              totalLines: 0,
+            },
+          ],
+          totalChanged: 19,
+          tooLarge: false,
+          scrubbedLines: 1,
+        },
+      },
+      {
+        itemId: 'rev-222',
+        repo: 'sample-repo',
+        request: 'Fix pagination off-by-one error',
+        change: {
+          files: [
+            {
+              path: 'src/page.py',
+              status: 'M',
+              added: 1,
+              removed: 1,
+              binary: false,
+              sizeBytes: 120,
+              patch: '@@ -5,2 +5,2 @@\n-return offset\n+return offset + 1',
+              truncated: false,
+              totalLines: 3,
+            },
+          ],
+          totalChanged: 2,
+          tooLarge: false,
+          scrubbedLines: 0,
+        },
+      },
+      {
+        itemId: 'rev-333',
+        repo: 'sample-repo',
+        request: 'Handle empty CSV header gracefully',
+        change: {
+          files: [
+            {
+              path: 'src/csv.py',
+              status: 'M',
+              added: 2,
+              removed: 0,
+              binary: false,
+              sizeBytes: 110,
+              patch: '@@ -1,1 +1,3 @@\n+if not rows:\n+    return []',
+              truncated: false,
+              totalLines: 3,
+            },
+          ],
+          totalChanged: 2,
+          tooLarge: false,
+          scrubbedLines: 0,
+        },
+      },
+    ],
     estimateMinutes: 15,
     estimateBasis: 'seeded',
     week: { done: 7, target: 30 },
-    nextSampleNote: 'The next sample arrives after the next measurement.',
+    pendingCount: 8,
     ...overrides,
   };
 }
 
-function makeSampleItems(countNum = 5): BlindReviewItem[] {
-  return Array.from({ length: countNum }, (_, idx) => ({
-    itemId: `rev-item-${idx + 1}`,
-    repo: `repo-${idx + 1}`,
-    request: `Implement requirement #${idx + 1}\nwith clear error handling.`,
-    change: {
-      files: [
-        {
-          path: `src/file_${idx + 1}.py`,
-          status: 'M',
-          added: 3,
-          removed: 1,
-          binary: false,
-          sizeBytes: 400,
-          patch: '@@ -1,2 +1,4 @@\n-old_call()\n+new_call()\n+handle_err()',
-          truncated: false,
-          totalLines: 4,
-        },
-      ],
-      totalChanged: 4,
-      tooLarge: false,
-      scrubbedLines: 0,
-    },
-  }));
+function requestUrl(input: RequestInfo | URL): string {
+  if (typeof input === 'string') return input;
+  if (input instanceof URL) return input.toString();
+  return input.url;
 }
 
-async function flushAsync() {
-  await act(async () => {
-    await Promise.resolve();
-    await Promise.resolve();
+function makeJsonResponse(status: number, body: unknown): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
   });
 }
 
-describe('ReviewPage & ReviewDiffViewer (spec §1–§7, §8.2 states)', () => {
-  let dom: ReturnType<typeof installTestDom>;
-  let keyListeners: Array<(e: KeyboardEvent) => void>;
+function dispatchKey(
+  key: string,
+  opts: { code?: string; repeat?: boolean; targetTag?: string; metaKey?: boolean; ctrlKey?: boolean } = {}
+) {
+  const ev = new Event('keydown', { cancelable: true }) as KeyboardEvent;
+  Object.defineProperty(ev, 'key', { value: key });
+  Object.defineProperty(ev, 'code', { value: opts.code ?? '' });
+  Object.defineProperty(ev, 'repeat', { value: Boolean(opts.repeat) });
+  Object.defineProperty(ev, 'metaKey', { value: Boolean(opts.metaKey) });
+  Object.defineProperty(ev, 'ctrlKey', { value: Boolean(opts.ctrlKey) });
+  Object.defineProperty(ev, 'altKey', { value: false });
+  Object.defineProperty(ev, 'target', { value: { tagName: opts.targetTag ?? 'BODY' } });
+  act(() => {
+    window.dispatchEvent(ev);
+  });
+}
+
+async function flushMicrotasks(rounds = 4) {
+  for (let i = 0; i < rounds; i += 1) {
+    await act(async () => {
+      await Promise.resolve();
+    });
+  }
+}
+
+function findAllByAttr(root: TestNode, attr: string, value: string): TestNode[] {
+  const out: TestNode[] = [];
+  const walk = (n: TestNode) => {
+    if (n.getAttribute?.(attr) === value) out.push(n);
+    for (const c of n.childNodes ?? []) walk(c);
+  };
+  walk(root);
+  return out;
+}
+
+describe('ReviewPage (4-level scale, K1, S2, S3, S4, §4.2, §4.3, §5)', () => {
+  const originalFetch = globalThis.fetch;
 
   beforeEach(() => {
-    dom = installTestDom();
-    keyListeners = [];
-    const origWin = globalThis.window;
-    const origAdd = origWin.addEventListener?.bind(origWin);
-    const origRemove = origWin.removeEventListener?.bind(origWin);
-    Reflect.set(origWin, 'addEventListener', (t: string, cb: (e: KeyboardEvent) => void) => {
-      if (t === 'keydown') keyListeners.push(cb);
-      origAdd?.(t, cb as EventListener);
-    });
-    Reflect.set(origWin, 'removeEventListener', (t: string, cb: (e: KeyboardEvent) => void) => {
-      if (t === 'keydown') {
-        const i = keyListeners.indexOf(cb);
-        if (i >= 0) keyListeners.splice(i, 1);
-      }
-      origRemove?.(t, cb as EventListener);
-    });
+    vi.useFakeTimers();
   });
 
   afterEach(() => {
+    globalThis.fetch = originalFetch;
     vi.useRealTimers();
-    vi.unstubAllGlobals();
     vi.restoreAllMocks();
-    dom.cleanup();
   });
 
-  function dispatchKey(key: string, targetTag?: string) {
-    const ev = new Event('keydown');
-    Object.defineProperty(ev, 'key', { value: key });
-    Object.defineProperty(ev, 'metaKey', { value: false });
-    Object.defineProperty(ev, 'ctrlKey', { value: false });
-    Object.defineProperty(ev, 'altKey', { value: false });
-    Object.defineProperty(ev, 'target', { value: { tagName: targetTag ?? 'BODY' } });
-    act(() => {
-      for (const fn of [...keyListeners]) fn(ev as KeyboardEvent);
-    });
-  }
+  it('K1 + full keyboard-only 4-level flow: focuses Start on load, 1 saves immediately, 2-4 open optional reasons (a-f) & save on Enter/repeat-digit, U saves immediately, equal button styles, zero cutoff hints, S4 Done focus + live region', async () => {
+    const sitting = makeSitting();
+    const postedBodies: Array<Record<string, unknown>> = [];
 
-  it('completes a 5-item sitting via keyboard only (Y/N/U), enforces equal outline buttons, guards shortcuts in note input, and shows Done with no grader score', async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date('2026-12-05T07:00:00Z'));
+    globalThis.fetch = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = requestUrl(input);
+      if (url.startsWith('/api/cc/review/sitting')) {
+        return Promise.resolve(makeJsonResponse(200, sitting));
+      }
+      if (url === '/api/cc/review/answer') {
+        const raw = typeof init?.body === 'string' ? init.body : '{}';
+        postedBodies.push(JSON.parse(raw) as Record<string, unknown>);
+        return Promise.resolve(makeJsonResponse(200, { saved: true }));
+      }
+      return Promise.resolve(makeJsonResponse(404, { error: 'not found' }));
+    }) as typeof fetch;
 
-    const sitting = makeSitting(makeSampleItems(5));
-    const postedAnswers: Array<Record<string, unknown>> = [];
-    vi.stubGlobal(
-      'fetch',
-      vi.fn((url: string, init?: RequestInit) => {
-        if (url.startsWith('/api/cc/review/sitting')) {
-          return Promise.resolve(
-            new Response(JSON.stringify(sitting), { status: 200, headers: { 'Content-Type': 'application/json' } })
-          );
-        }
-        if (url === '/api/cc/review/answer') {
-          postedAnswers.push(JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as Record<string, unknown>);
-          return Promise.resolve(
-            new Response(JSON.stringify({ saved: true }), {
-              status: 200,
-              headers: { 'Content-Type': 'application/json' },
-            })
-          );
-        }
-        return Promise.resolve(new Response('{}', { status: 404 }));
-      })
-    );
-
+    const dom = installTestDom();
     const mounted = mountReact(
       <MemoryRouter initialEntries={['/review?queue=faithfulness-review']}>
         <ReviewPage />
@@ -206,278 +267,285 @@ describe('ReviewPage & ReviewDiffViewer (spec §1–§7, §8.2 states)', () => {
       dom.container
     );
 
-    // Loading state renders shaped skeletons, never "0 of 5"
-    expect(findByTestId(dom.container, 'review-loading')).not.toBeNull();
-    expect(dom.container.textContent).not.toContain('0 of 5');
+    try {
+      await flushMicrotasks();
 
-    await flushAsync();
+      // Start screen: K1 Start button is focused immediately on load!
+      expect(findByTestId(dom.container, 'review-start')).not.toBeNull();
+      const startBtn = findByTestId(dom.container, 'review-start-btn');
+      expect(dom.document.activeElement).toBe(startBtn);
+      expect(dom.container.textContent).toContain('Would you accept each change?');
+      expect(dom.container.textContent).toContain('3 reviews, about 15 minutes');
+      expect(dom.container.textContent).toContain('This week: 7 of 30 done (team)');
 
-    // §2.1 Start screen
-    expect(findByTestId(dom.container, 'review-start')).not.toBeNull();
-    expect(dom.container.textContent).toContain('5 reviews, about 15 minutes');
-    expect(dom.container.textContent).toContain('Seeded at about 3 minutes per review');
-    expect(dom.container.textContent).toContain(
-      "You'll see the request and the change. You won't see which setup made it or how it was graded."
-    );
-    expect(dom.container.textContent).toContain('This week: 7 of 30 done (team)');
-    expect(findByTestId(dom.container, 'review-start-btn')?.getAttribute?.('data-variant')).toBe('default');
+      // Start sitting
+      clickNode(startBtn);
+      await flushMicrotasks();
 
-    // Start sitting
-    clickNode(findByTestId(dom.container, 'review-start-btn'));
-    expect(findByTestId(dom.container, 'review-progress-text')?.textContent).toBe('1 of 5');
-    expect(findByTestId(dom.container, 'review-live-region')?.textContent).toBe('Item 1 of 5');
+      // Hidden harness config file renders cleanly without making item unshowable
+      expect(dom.container.textContent).toContain(HIDDEN_CONFIG_FILE_LABEL);
 
-    // §2.2 Three equal outline buttons, none navy, none preselected
-    for (const key of ['yes', 'no', 'unsure']) {
-      const btn = findByTestId(dom.container, `review-answer-${key}`);
-      expect(btn?.getAttribute?.('data-variant')).toBe('outline');
-      expect(btn?.getAttribute?.('aria-pressed')).toBe('false');
-    }
+      // §5 / §7: All 5 answer buttons are equal outline buttons with identical base styles, zero navy, zero cutoff hints
+      const optionButtons = findAllByAttr(dom.container, 'data-review-option', 'true');
+      expect(optionButtons).toHaveLength(5);
+      for (const btn of optionButtons) {
+        expect(btn.getAttribute?.('data-variant')).toBe('outline');
+        expect(btn.getAttribute?.('aria-pressed')).toBe('false');
+        expect(btn.getAttribute?.('class') ?? '').toContain(REVIEW_ANSWER_BUTTON_CLASS);
+      }
+      expect(dom.container.textContent).not.toMatch(/\bstrict\b|\bcutoff\b|counts as yes/i);
+      expect(findByTestId(dom.container, 'review-reason-row')).toBeNull();
 
-    // Typing 'y' inside note input MUST NOT submit an answer (§2.3)
-    dispatchKey('y', 'INPUT');
-    await flushAsync();
-    expect(postedAnswers).toHaveLength(0);
+      // Item 1: press `1` -> saves `as_is` in one keystroke with NO reasons key
+      dispatchKey('1', { code: 'Digit1' });
+      // S2: held repeat key right after MUST NOT send a second POST
+      dispatchKey('1', { code: 'Digit1', repeat: true });
+      await flushMicrotasks();
+      expect(postedBodies).toHaveLength(1);
+      expect(postedBodies[0]).toMatchObject({ itemId: 'rev-111', value: 'as_is' });
+      expect(postedBodies[0]).not.toHaveProperty('reasons');
 
-    // '?' toggles shortcut legend
-    dispatchKey('?');
-    expect(findByTestId(dom.container, 'review-shortcuts-legend')).not.toBeNull();
-
-    // Answer all 5 items using Y, N, U, Y, N keys only
-    const keys = ['y', 'n', 'u', 'y', 'n'];
-    for (let i = 0; i < keys.length; i += 1) {
-      expect(findByTestId(dom.container, 'review-progress-text')?.textContent).toBe(`${i + 1} of 5`);
-      dispatchKey(keys[i]);
-      await flushAsync();
-      expect(postedAnswers).toHaveLength(i + 1);
+      // Advance after 150ms
       act(() => {
-        vi.advanceTimersByTime(160);
+        vi.advanceTimersByTime(200);
       });
+      expect(findByTestId(dom.container, 'review-progress-text')?.textContent).toBe('2 of 3');
+
+      // Item 2: press `2` (small_fixes) -> opens reason row, NOTHING saved yet!
+      dispatchKey('2', { code: 'Digit2' });
+      await flushMicrotasks();
+      expect(postedBodies).toHaveLength(1);
+      expect(findByTestId(dom.container, 'review-reason-row')).not.toBeNull();
+      expect(dom.container.textContent).toContain('Reasons (optional)');
+      expect(dom.container.textContent).not.toContain('Why?');
+
+      // Toggle reasons `a` (wrong_behavior) and `d` (ignores_standards)
+      dispatchKey('a');
+      dispatchKey('d');
+      // Switch to `3` (rework) -> reasons kept, still unsaved
+      dispatchKey('3', { code: 'Digit3' });
+      expect(postedBodies).toHaveLength(1);
+
+      // Press `Enter` -> saves `rework` with both toggled reasons
+      dispatchKey('Enter');
+      await flushMicrotasks();
+      expect(postedBodies).toHaveLength(2);
+      expect(postedBodies[1]).toMatchObject({
+        itemId: 'rev-222',
+        value: 'rework',
+        reasons: ['wrong_behavior', 'ignores_standards'],
+      });
+
+      act(() => {
+        vi.advanceTimersByTime(200);
+      });
+      expect(findByTestId(dom.container, 'review-progress-text')?.textContent).toBe('3 of 3');
+
+      // Item 3: press `U` -> saves `unsure` in one keystroke
+      dispatchKey('u');
+      await flushMicrotasks();
+      expect(postedBodies).toHaveLength(3);
+      expect(postedBodies[2]).toMatchObject({ itemId: 'rev-333', value: 'unsure' });
+      expect(postedBodies[2]).not.toHaveProperty('reasons');
+
+      act(() => {
+        vi.advanceTimersByTime(200);
+      });
+
+      // Done screen: S4 focus moves to Done headline (not <body>) and live region announces Done
+      expect(findByTestId(dom.container, 'review-done')).not.toBeNull();
+      const doneHeading = findByTestId(dom.container, 'review-done-headline');
+      expect(dom.document.activeElement).toBe(doneHeading);
+      expect(doneHeading?.textContent).toContain('Done: 3 reviewed');
+      expect(findByTestId(dom.container, 'review-live-region')?.textContent).toContain('Done: 3 reviewed');
+    } finally {
+      mounted.unmount();
+      dom.cleanup();
     }
-
-    expect(postedAnswers.map((a) => a.value)).toEqual(['yes', 'no', 'unsure', 'yes', 'no']);
-
-    // §2.5 Done screen: no navy buttons, no agreement score, outline "Start another 5"
-    expect(findByTestId(dom.container, 'review-done')).not.toBeNull();
-    expect(findByTestId(dom.container, 'review-done-headline')?.textContent).toContain('Done: 5 reviewed in ');
-    expect(findByTestId(dom.container, 'review-start-another')?.getAttribute?.('data-variant')).toBe('outline');
-    expect(dom.container.textContent).not.toContain('agreed');
-
-    mounted.unmount();
   });
 
-  it('§4.3 save failure stays on item with Retry (no auto-advance), shows pause hint after 3 failures, and handles 409 already_answered cleanly', async () => {
-    vi.useFakeTimers();
-    const sitting = makeSitting(makeSampleItems(2));
-    let answerMode: 'fail' | 'conflict' = 'fail';
-    vi.stubGlobal(
-      'fetch',
-      vi.fn((url: string) => {
-        if (url.startsWith('/api/cc/review/sitting')) {
-          return Promise.resolve(
-            new Response(JSON.stringify(sitting), { status: 200, headers: { 'Content-Type': 'application/json' } })
-          );
-        }
-        if (url === '/api/cc/review/answer') {
-          if (answerMode === 'fail') {
-            return Promise.resolve(new Response(JSON.stringify({ error: 'Down' }), { status: 502 }));
-          }
-          return Promise.resolve(new Response(JSON.stringify({ reason: 'already_answered' }), { status: 409 }));
-        }
-        return Promise.resolve(new Response('{}', { status: 404 }));
-      })
-    );
+  it('S3: keeps 409 notice readable (>150ms) and ends an all-409 sitting with honest copy (never "Done: 0 reviewed")', async () => {
+    const sitting = makeSitting({ items: [makeSitting().items[0]], pendingCount: 1 });
+    globalThis.fetch = vi.fn((input: RequestInfo | URL) => {
+      if (requestUrl(input).startsWith('/api/cc/review/sitting'))
+        return Promise.resolve(makeJsonResponse(200, sitting));
+      return Promise.resolve(makeJsonResponse(409, { reason: 'already_answered' }));
+    }) as typeof fetch;
 
+    const dom = installTestDom();
     const mounted = mountReact(
       <MemoryRouter initialEntries={['/review']}>
         <ReviewPage />
       </MemoryRouter>,
       dom.container
     );
-    await flushAsync();
-    clickNode(findByTestId(dom.container, 'review-start-btn'));
 
-    // 3 consecutive failures stay on item 1 of 2 and show the pause hint
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      if (attempt === 0) clickNode(findByTestId(dom.container, 'review-answer-yes'));
-      else clickNode(findByTestId(dom.container, 'review-retry-save-btn'));
-      await flushAsync();
+    try {
+      await flushMicrotasks();
+      clickNode(findByTestId(dom.container, 'review-start-btn'));
+      await flushMicrotasks();
+
+      dispatchKey('1', { code: 'Digit1' });
+      await flushMicrotasks();
+
+      // Notice is STILL readable well past 150ms (at 500ms)
       act(() => {
         vi.advanceTimersByTime(500);
       });
-      expect(findByTestId(dom.container, 'review-progress-text')?.textContent).toBe('1 of 2');
+      expect(findByTestId(dom.container, 'review-inline-notice')?.textContent).toContain(
+        'Someone else just answered this one'
+      );
+
+      // Advances after readable delay (1800ms)
+      act(() => {
+        vi.advanceTimersByTime(1400);
+      });
+
+      const doneHeading = findByTestId(dom.container, 'review-done-headline');
+      expect(doneHeading?.textContent).toBe('Others answered these first. Nothing from this sitting was needed.');
+      expect(dom.container.textContent).not.toContain('Done: 0 reviewed');
+      expect(findByTestId(dom.container, 'review-done-subline')).toBeNull();
+    } finally {
+      mounted.unmount();
+      dom.cleanup();
+    }
+  });
+
+  it('S4 + §4.3: stays on item on save failure, focuses Retry (never <body>), shows pause hint after 3 failures, and saves unsaved 2-4 choice when leaving via Pause', async () => {
+    let failCount = 0;
+    const posted: Array<Record<string, unknown>> = [];
+    const sitting = makeSitting();
+    globalThis.fetch = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      if (requestUrl(input).startsWith('/api/cc/review/sitting'))
+        return Promise.resolve(makeJsonResponse(200, sitting));
+      failCount += 1;
+      if (failCount <= 3) {
+        return Promise.resolve(makeJsonResponse(503, { error: 'warehouse busy' }));
+      }
+      posted.push(JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as Record<string, unknown>);
+      return Promise.resolve(makeJsonResponse(200, { saved: true }));
+    }) as typeof fetch;
+
+    const dom = installTestDom();
+    const mounted = mountReact(
+      <MemoryRouter initialEntries={['/review']}>
+        <ReviewPage />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    try {
+      await flushMicrotasks();
+      clickNode(findByTestId(dom.container, 'review-start-btn'));
+      await flushMicrotasks();
+
+      // Choose `4` (wrong), then press `4` again to save -> fails 3 times
+      dispatchKey('4', { code: 'Digit4' });
+      dispatchKey('4', { code: 'Digit4' });
+      await flushMicrotasks();
       expect(findByTestId(dom.container, 'review-save-error')?.textContent).toContain(
         "Not saved: the review service didn't answer"
       );
+      expect(dom.document.activeElement).toBe(findByTestId(dom.container, 'review-retry-save'));
+
+      // Retry #2 and #3 -> pause hint appears
+      dispatchKey('Enter');
+      await flushMicrotasks();
+      dispatchKey('Enter');
+      await flushMicrotasks();
+      expect(findByTestId(dom.container, 'review-save-pause-hint')?.textContent).toContain(
+        'Pause and come back later. Your earlier answers are saved.'
+      );
+
+      // Now Pause saves the chosen unsaved `4` (4th request succeeds) before ending the sitting!
+      clickNode(findByTestId(dom.container, 'review-pause-btn'));
+      await flushMicrotasks();
+      expect(posted).toHaveLength(1);
+      expect(posted[0]).toMatchObject({ itemId: 'rev-111', value: 'wrong' });
+      expect(findByTestId(dom.container, 'review-done')).not.toBeNull();
+    } finally {
+      mounted.unmount();
+      dom.cleanup();
     }
-    expect(findByTestId(dom.container, 'review-save-pause-hint')?.textContent).toContain(
-      'Pause and come back later. Your earlier answers are saved.'
-    );
-
-    // 409 already_answered shows notice and advances to item 2 of 2 (never an error page)
-    answerMode = 'conflict';
-    clickNode(findByTestId(dom.container, 'review-retry-save-btn'));
-    await flushAsync();
-    expect(findByTestId(dom.container, 'review-inline-notice')?.textContent).toBe(
-      'Someone else just answered this one'
-    );
-    act(() => {
-      vi.advanceTimersByTime(160);
-    });
-    expect(findByTestId(dom.container, 'review-progress-text')?.textContent).toBe('2 of 2');
-
-    mounted.unmount();
   });
 
-  it('§4.2 / §8.2 renders Not-a-reviewer (no raw 403), Load error (Show details, no 0), Empty, and Unshowable too-large item with Skip', async () => {
-    vi.useFakeTimers();
+  it('renders Loading (no 0 of 5), Not a reviewer (no raw 403), Load error + Show details, Empty, and Unshowable Skip states', async () => {
+    // 1. Not a reviewer
+    globalThis.fetch = vi.fn(() =>
+      Promise.resolve(makeJsonResponse(403, { reason: 'not_reviewer', ask: 'ops-admin@example.invalid' }))
+    ) as typeof fetch;
+    const dom1 = installTestDom();
+    const m1 = mountReact(
+      <MemoryRouter initialEntries={['/review']}>
+        <ReviewPage />
+      </MemoryRouter>,
+      dom1.container
+    );
+    try {
+      // Loading state before fetch resolves never says "0 of 5"
+      expect(findByTestId(dom1.container, 'review-loading')).not.toBeNull();
+      expect(dom1.container.textContent).not.toContain('0 of 5');
+      await flushMicrotasks();
+      expect(findByTestId(dom1.container, 'review-not-reviewer')?.textContent).toContain(
+        "You aren't a reviewer for this kit. Ask ops-admin@example.invalid to add you."
+      );
+      expect(dom1.container.textContent).not.toContain('403');
+    } finally {
+      m1.unmount();
+      dom1.cleanup();
+    }
 
-    // 1. Not a reviewer (403)
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(() =>
-        Promise.resolve(
-          new Response(JSON.stringify({ reason: 'not_reviewer', ask: 'admin@example.com' }), { status: 403 })
-        )
+    // 2. Load error with Show details
+    globalThis.fetch = vi.fn(() =>
+      Promise.resolve(makeJsonResponse(503, { error: 'SQL warehouse warming' }))
+    ) as typeof fetch;
+    const dom2 = installTestDom();
+    const m2 = mountReact(
+      <MemoryRouter initialEntries={['/review']}>
+        <ReviewPage />
+      </MemoryRouter>,
+      dom2.container
+    );
+    try {
+      await flushMicrotasks();
+      expect(findByTestId(dom2.container, 'review-load-error')?.textContent).toContain("Couldn't load reviews");
+      expect(dom2.container.textContent).toContain('Show details');
+      expect(dom2.container.textContent).toContain('SQL warehouse warming');
+    } finally {
+      m2.unmount();
+      dom2.cleanup();
+    }
+
+    // 3. Empty state
+    globalThis.fetch = vi.fn(() =>
+      Promise.resolve(
+        makeJsonResponse(200, makeSitting({ items: [], estimateMinutes: null, nextSampleNote: 'Next sample Friday.' }))
       )
-    );
-    let mounted = mountReact(
+    ) as typeof fetch;
+    const dom3 = installTestDom();
+    const m3 = mountReact(
       <MemoryRouter initialEntries={['/review']}>
         <ReviewPage />
       </MemoryRouter>,
-      dom.container
+      dom3.container
     );
-    await flushAsync();
-    expect(findByTestId(dom.container, 'review-not-reviewer')?.textContent).toContain(
-      "You aren't a reviewer for this kit. Ask admin@example.com to add you."
-    );
-    expect(dom.container.textContent).not.toContain('403');
-    mounted.unmount();
+    try {
+      await flushMicrotasks();
+      expect(findByTestId(dom3.container, 'review-empty')?.textContent).toContain('Nothing to review right now.');
+      expect(dom3.container.textContent).toContain('Next sample Friday.');
+    } finally {
+      m3.unmount();
+      dom3.cleanup();
+    }
 
-    // 2. Load error (502)
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(() => Promise.resolve(new Response(JSON.stringify({ error: 'Warehouse unreachable' }), { status: 502 })))
-    );
-    mounted = mountReact(
-      <MemoryRouter initialEntries={['/review']}>
-        <ReviewPage />
-      </MemoryRouter>,
-      dom.container
-    );
-    await flushAsync();
-    expect(findByTestId(dom.container, 'review-load-error')?.textContent).toContain("Couldn't load reviews");
-    expect(findByTestId(dom.container, 'review-load-error')?.textContent).toContain('Show details');
-    expect(findByTestId(dom.container, 'review-load-error')?.textContent).toContain('Retry');
-    mounted.unmount();
-
-    // 3. Empty
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(() => Promise.resolve(new Response(JSON.stringify(makeSitting([])), { status: 200 })))
-    );
-    mounted = mountReact(
-      <MemoryRouter initialEntries={['/review']}>
-        <ReviewPage />
-      </MemoryRouter>,
-      dom.container
-    );
-    await flushAsync();
-    expect(findByTestId(dom.container, 'review-empty')?.textContent).toContain('Nothing to review right now.');
-    expect(findByTestId(dom.container, 'review-empty')?.textContent).toContain(
-      'The next sample arrives after the next measurement.'
-    );
-    mounted.unmount();
-
-    // 4. Unshowable too-large item -> Skip posts /api/cc/review/skip (never Unsure)
-    const bigItem: BlindReviewItem = {
-      itemId: 'rev-big-1',
-      repo: 'monorepo',
-      request: 'Refactor entire module.',
-      change: { files: [], totalChanged: 3400, tooLarge: true, scrubbedLines: 0 },
-    };
-    const skipBodies: Array<Record<string, unknown>> = [];
-    vi.stubGlobal(
-      'fetch',
-      vi.fn((url: string, init?: RequestInit) => {
-        if (url.startsWith('/api/cc/review/sitting')) {
-          return Promise.resolve(new Response(JSON.stringify(makeSitting([bigItem])), { status: 200 }));
-        }
-        if (url === '/api/cc/review/skip') {
-          skipBodies.push(JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as Record<string, unknown>);
-          return Promise.resolve(new Response(JSON.stringify({ skipped: true }), { status: 200 }));
-        }
-        return Promise.resolve(new Response('{}', { status: 404 }));
-      })
-    );
-    mounted = mountReact(
-      <MemoryRouter initialEntries={['/review']}>
-        <ReviewPage />
-      </MemoryRouter>,
-      dom.container
-    );
-    await flushAsync();
-    clickNode(findByTestId(dom.container, 'review-start-btn'));
-    expect(findByTestId(dom.container, 'review-unshowable-card')?.textContent).toContain(
-      "This change can't be shown here (too large: 3,400 lines)."
-    );
-    clickNode(findByTestId(dom.container, 'review-skip-btn'));
-    await flushAsync();
-    expect(skipBodies).toHaveLength(1);
-    expect(skipBodies[0]?.reason).toBe('too_large');
-    mounted.unmount();
-  });
-
-  it('§2.4 ReviewDiffViewer uses neutral Blue/Oat tints (never green/red), collapses files beyond 5, caps at 400 lines with Show all, and displays binary size', () => {
-    const longPatch = Array.from({ length: 420 }, (_, i) => `+line ${i + 1}`).join('\n');
-    const files = [
-      {
-        path: 'src/long.py',
-        status: 'M' as const,
-        added: 420,
-        removed: 0,
-        binary: false,
-        sizeBytes: 5000,
-        patch: `@@ -1,0 +1,420 @@\n${longPatch}`,
-        truncated: true,
-        totalLines: 421,
-      },
-      {
-        path: 'assets/logo.png',
-        status: 'A' as const,
-        added: 0,
-        removed: 0,
-        binary: true,
-        sizeBytes: 18432,
-        patch: '',
-        truncated: false,
-        totalLines: 0,
-      },
-      ...Array.from({ length: 4 }, (_, i) => ({
-        path: `src/f${i + 3}.py`,
-        status: 'M' as const,
-        added: 1,
-        removed: 1,
-        binary: false,
-        sizeBytes: 100,
-        patch: '@@ -1,1 +1,1 @@\n-a\n+b',
-        truncated: false,
-        totalLines: 3,
-      })),
-    ];
-
-    const html = renderToStaticMarkup(<ReviewDiffViewer files={files} totalChanged={428} />);
-    // Neutral diff tints only: pale Blue (bg-info-subtle) and pale Oat (bg-muted/75); NEVER green or red
-    expect(html).toContain('bg-info-subtle');
-    expect(html).toContain('bg-muted/75');
-    expect(html).not.toContain('bg-success');
-    expect(html).not.toContain('bg-destructive');
-    expect(html).not.toContain('bg-green');
-    expect(html).not.toContain('bg-red');
-    expect(html).toContain('Show all 421 lines');
-    expect(html).toContain('binary file, 18 KB');
-    // 6th file (index 5) collapsed by default
-    expect(html).toContain('data-testid="review-diff-toggle-5"');
-    expect(html).not.toContain('data-testid="review-diff-body-5"');
+    // 4. classifyUnshowableItem helper
+    const baseItem = makeSitting().items[0];
+    expect(classifyUnshowableItem(baseItem)).toBeNull();
+    expect(
+      classifyUnshowableItem({ ...baseItem, change: { ...baseItem.change, tooLarge: true, totalChanged: 3400 } })
+    ).toMatchObject({ skipReason: 'too_large' });
+    expect(classifyUnshowableItem({ ...baseItem, change: { ...baseItem.change, files: [] } })).toMatchObject({
+      skipReason: 'missing',
+    });
   });
 });

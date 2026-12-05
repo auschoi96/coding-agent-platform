@@ -1,0 +1,320 @@
+/**
+ * Server-side blindness scrubber for `/review` (spec §5, b01b9c39 S1, Contract v3 §2).
+ *
+ * Uses the server's ONE secret redactor (`../redact.ts`, parity with `integrity.redact`)
+ * plus `faithfulness.scrub` term-matching, self-identifying signature stripping,
+ * source-verified harness config path hiding (covering every `ug` harness + Genie Code CLI),
+ * model-name scrubbing in code/strings (with task-request exception), and `question_prompt` linting.
+ */
+
+import {
+  DEFAULT_QUESTION_PROMPT,
+  HIDDEN_CONFIG_FILE_LABEL,
+  MAX_QUESTION_PROMPT_LENGTH,
+} from '../../shared/review-types';
+import { redactSecrets } from '../redact';
+
+export const SETUP_DETAIL_REMOVED = '[setup detail removed]';
+export const AGENT_SIGNATURE_REMOVED = '[agent signature removed]';
+export const SECRET_REDACTED = '[redacted]';
+
+const MIN_TERM_CHARS = 4;
+
+/**
+ * Source-verified harness configuration directories (trailing `/`) across every `ug` harness
+ * plus Genie Code CLI (verified in `cleanup-to-owner.md` 09:00Z §4).
+ */
+export const HARNESS_CONFIG_DIRS: readonly string[] = [
+  '.claude/',
+  '.claude-plugin/',
+  '.codex/',
+  '.agents/',
+  '.copilot/',
+  '.github/instructions/',
+  '.github/agents/',
+  '.github/hooks/',
+  '.github/skills/',
+  '.github/prompts/',
+  '.cursor/',
+  '.cursor-plugin/',
+  '.gemini/',
+  '.opencode/',
+  '.kilocode/',
+  '.kilo/',
+  '.pi/',
+  '.genie/',
+] as const;
+
+/**
+ * Source-verified harness configuration filenames / relative paths (matched case-insensitively
+ * on basename or full normalized relative path).
+ */
+export const HARNESS_CONFIG_FILES: readonly string[] = [
+  'claude.md',
+  'claude.local.md',
+  '.mcp.json',
+  '.claude.json',
+  'agents.md',
+  'agents.override.md',
+  '.github/copilot-instructions.md',
+  '.github/lsp.json',
+  '.vscode/mcp.json',
+  '.cursorrules',
+  '.cursorignore',
+  'gemini.md',
+  '.geminiignore',
+  'opencode.json',
+  'opencode.jsonc',
+  'kilo.json',
+  'kilo.jsonc',
+  '.kilorules',
+] as const;
+
+const HARNESS_PATH_SEGMENT_RE =
+  /(?:^|\/)(?:\.?claude(?:[-_a-z0-9]*)?|\.?codex(?:[-_a-z0-9]*)?|\.?copilot(?:[-_a-z0-9]*)?|\.?cursor(?:[-_a-z0-9]*)?|\.?gemini(?:[-_a-z0-9]*)?|\.?opencode(?:[-_a-z0-9]*)?|\.?kilo(?:code)?(?:[-_a-z0-9]*)?|genie[-_]?code)(?:\/|$|\.)/i;
+
+/**
+ * Well-known harness / kit-service / setup-arm / run-id identifiers scrubbed from requests, paths, and code.
+ */
+const GENERIC_SETUP_IDENTIFIER_RE =
+  /\b(?:cand(?:idate)?[-_][A-Za-z0-9._-]+|curr(?:ent)?[-_][A-Za-z0-9._-]+|trial[-_][A-Za-z0-9._-]+|run[-_][A-Za-z0-9._-]+|job-\d{4,}|coding_(?:default|fast|opus|codex|unpriced)[A-Za-z0-9._-]*|claude\s+code|claude-code|cursor\s+agent|copilot\s+cli|gemini\s+cli|genie\s+code(?:\s+cli)?|codex(?:\s+cli)?|opencode|kilocode)\b/gi;
+
+/**
+ * Model identifiers that may appear inside strings/code (not only comments, spec §5).
+ * Kept ONLY if the exact model token appears in the raw request text before scrubbing.
+ */
+const GENERIC_MODEL_NAME_RE =
+  /\b(?:claude-(?:opus|sonnet|haiku)-[A-Za-z0-9._-]+|claude-(?:3|4)[A-Za-z0-9._-]*|gpt-[345][A-Za-z0-9._-]*|o[134]-(?:mini|preview|pro|high)?[A-Za-z0-9._-]*|gemini-[123][A-Za-z0-9._-]*|databricks-[A-Za-z0-9._-]+|system\.ai\.[A-Za-z0-9._-]+)\b/gi;
+
+const AGENT_SIGNATURE_LINE_RE =
+  /co-authored-by\s*:|generated\s+(?:with|by)\b|(?:^\s*[+-]?\s*(?:\/\/|#|\/\*|\*|<!--).*?\b(?:claude|codex|copilot|cursor\s+agent|gemini|opencode|kilocode|genie\s+code|anthropic|openai|opus|sonnet|haiku|gpt-[345])\b)/i;
+
+const QUESTION_PROMPT_FORBIDDEN_WORD_RE =
+  /\b(?:setup|setups|arm|arms|candidate|current|model|models|harness|harnesses|grader|graders|graded|test|tests|verdict|verdicts|cutoff|strict|counts\s+as|correct|correctly|fixed|pass|passed|fail|failed|judge|judged)\b/i;
+
+function escapeRegex(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function normalizeRelPath(rawPath: string): string {
+  return rawPath.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '').trim();
+}
+
+/**
+ * Checks whether a normalized relative path belongs to a harness configuration file or directory.
+ */
+export function isHarnessConfigPath(rawPath: string): boolean {
+  const norm = normalizeRelPath(rawPath);
+  if (!norm) return false;
+  const lower = norm.toLowerCase();
+  const base = lower.split('/').pop() ?? lower;
+
+  for (const dir of HARNESS_CONFIG_DIRS) {
+    if (lower.startsWith(dir) || lower.includes(`/${dir}`)) {
+      return true;
+    }
+  }
+  for (const file of HARNESS_CONFIG_FILES) {
+    if (file.includes('/')) {
+      if (lower === file || lower.endsWith(`/${file}`)) return true;
+    } else if (base === file) {
+      return true;
+    }
+  }
+  if (HARNESS_PATH_SEGMENT_RE.test(lower)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Spec §5 exception: if the raw task request explicitly names this harness config file
+ * (e.g. "add an AGENTS.md" or "update .github/copilot-instructions.md"), the file IS the task
+ * and should be shown instead of hidden.
+ */
+export function requestExplicitlyMentionsPath(rawRequest: string, rawPath: string): boolean {
+  if (!rawRequest || !rawPath) return false;
+  const norm = normalizeRelPath(rawPath);
+  if (!norm) return false;
+  const lowerReq = rawRequest.toLowerCase();
+  const lowerPath = norm.toLowerCase();
+  if (lowerReq.includes(lowerPath)) return true;
+
+  const base = lowerPath.split('/').pop() ?? '';
+  if (base.length >= 4) {
+    const baseRe = new RegExp(`(?<![\\w./-])${escapeRegex(base)}(?![\\w-])`, 'i');
+    if (baseRe.test(rawRequest)) return true;
+  }
+  const firstDir = lowerPath.includes('/') ? `${lowerPath.split('/')[0]}/` : '';
+  if (firstDir && HARNESS_CONFIG_DIRS.includes(firstDir) && lowerReq.includes(firstDir)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Extracts model tokens mentioned in the raw request before scrubbing so task-requested
+ * model names in code (e.g. `MODEL = "claude-opus-4"`) can stay when the task asked for them (§5).
+ */
+export function extractRequestMentionedModelTokens(rawRequest: string): Set<string> {
+  const out = new Set<string>();
+  if (!rawRequest) return out;
+  const matches = rawRequest.match(GENERIC_MODEL_NAME_RE);
+  if (matches) {
+    for (const m of matches) {
+      out.add(m.toLowerCase());
+    }
+  }
+  return out;
+}
+
+export interface ScrubContext {
+  /** Measurement's own distinguishing terms: harness names, model/service names of both setups, candidate/run/trial/comparison IDs. */
+  terms?: ReadonlyArray<string>;
+  /** Original request text BEFORE scrubbing (used strictly for §5 model-name and config-file task exceptions). */
+  rawRequest?: string;
+}
+
+export interface ScrubTextResult {
+  text: string;
+  scrubbedCount: number;
+}
+
+function buildTermRegexes(terms: ReadonlyArray<string> | undefined): RegExp[] {
+  if (!terms || terms.length === 0) return [];
+  const unique = Array.from(
+    new Set(
+      terms
+        .filter((t): t is string => typeof t === 'string')
+        .map((t) => t.trim())
+        .filter((t) => t.length >= MIN_TERM_CHARS)
+    )
+  ).sort((a, b) => b.length - a.length);
+
+  // Match `faithfulness.scrub` boundary semantics (`(?<![\w.-])term(?![\w-])`), case-insensitively.
+  return unique.map((term) => new RegExp(`(?<![\\w.-])${escapeRegex(term)}(?![\\w-])`, 'gi'));
+}
+
+/**
+ * Scrubs a single text span (request, repo, path, or code line) using the server's one secret
+ * redactor (`redactSecrets`) plus measurement terms, generic setup IDs, and model names.
+ */
+export function scrubBlindText(
+  input: string,
+  ctx: ScrubContext = {},
+  options: { allowRequestMentionedModels?: boolean } = {}
+): ScrubTextResult {
+  if (!input) return { text: '', scrubbedCount: 0 };
+  let text = input;
+  let scrubbedCount = 0;
+
+  const allowedModels = options.allowRequestMentionedModels
+    ? extractRequestMentionedModelTokens(ctx.rawRequest ?? '')
+    : new Set<string>();
+
+  // 1. Measurement's own distinguishing terms (faithfulness.scrub parity).
+  for (const re of buildTermRegexes(ctx.terms)) {
+    text = text.replace(re, (match) => {
+      if (options.allowRequestMentionedModels && allowedModels.has(match.toLowerCase())) {
+        return match;
+      }
+      scrubbedCount += 1;
+      return SETUP_DETAIL_REMOVED;
+    });
+  }
+
+  // 2. Generic setup/harness/arm/run/trial identifiers.
+  text = text.replace(GENERIC_SETUP_IDENTIFIER_RE, () => {
+    scrubbedCount += 1;
+    return SETUP_DETAIL_REMOVED;
+  });
+
+  // 3. Model names in strings and code (unless explicitly mentioned in the raw task request).
+  text = text.replace(GENERIC_MODEL_NAME_RE, (match) => {
+    if (options.allowRequestMentionedModels && allowedModels.has(match.toLowerCase())) {
+      return match;
+    }
+    scrubbedCount += 1;
+    return SETUP_DETAIL_REMOVED;
+  });
+
+  // 4. Canonical secret redaction (ONE server redactor, integrity.redact parity).
+  const afterSecrets = redactSecrets(text, SECRET_REDACTED);
+  if (afterSecrets !== text) {
+    scrubbedCount += 1;
+    text = afterSecrets;
+  }
+
+  return { text, scrubbedCount };
+}
+
+/**
+ * Scrubs a unified diff patch line-by-line:
+ * - Self-identifying agent signature lines (`Co-authored-by:`, `Generated with ...`, harness/model comments) -> `[agent signature removed]`.
+ * - Measurement terms, generic setup IDs, model names in code/strings (respecting §5 task-request exception), and secrets.
+ */
+export function scrubBlindPatch(rawPatch: string, ctx: ScrubContext = {}): { patch: string; scrubbedLines: number } {
+  if (!rawPatch) return { patch: '', scrubbedLines: 0 };
+  let scrubbedLines = 0;
+  const lines = rawPatch.replace(/\r\n/g, '\n').split('\n');
+  const out = lines.map((line) => {
+    if (AGENT_SIGNATURE_LINE_RE.test(line)) {
+      scrubbedLines += 1;
+      const prefix = line.startsWith('+') || line.startsWith('-') || line.startsWith(' ') ? line[0] : '';
+      return `${prefix}${AGENT_SIGNATURE_REMOVED}`;
+    }
+    const res = scrubBlindText(line, ctx, { allowRequestMentionedModels: true });
+    if (res.scrubbedCount > 0) {
+      scrubbedLines += 1;
+    }
+    return res.text;
+  });
+  return { patch: out.join('\n'), scrubbedLines };
+}
+
+/**
+ * Scrubs a file path for a diff entry. Returns `{ hidden: true, path: 'agent configuration file (hidden)' }`
+ * when the path is a harness configuration file NOT explicitly named by the raw request (§5).
+ */
+export function scrubBlindFilePath(
+  rawPath: string,
+  ctx: ScrubContext = {}
+): { path: string; hidden: boolean; scrubbed: boolean } {
+  const norm = normalizeRelPath(rawPath);
+  if (isHarnessConfigPath(norm) && !requestExplicitlyMentionsPath(ctx.rawRequest ?? '', norm)) {
+    return { path: HIDDEN_CONFIG_FILE_LABEL, hidden: true, scrubbed: true };
+  }
+  const res = scrubBlindText(norm, ctx, { allowRequestMentionedModels: false });
+  return { path: res.text, hidden: false, scrubbed: res.scrubbedCount > 0 };
+}
+
+/**
+ * Scrubs and lints a suite-supplied `question_prompt` (§5 / Contract v3 §2).
+ * Falls back to `DEFAULT_QUESTION_PROMPT` ("Would you accept this change?") if empty,
+ * over 120 chars, or containing any forbidden setup/model/harness/grader/test/verdict/cutoff/"correct"/"fixed" word.
+ */
+export function lintQuestionPrompt(
+  rawPrompt: string | null | undefined,
+  ctx: ScrubContext = {}
+): {
+  text: string;
+  valid: boolean;
+  reason?: string;
+} {
+  if (typeof rawPrompt !== 'string' || !rawPrompt.trim()) {
+    return { text: DEFAULT_QUESTION_PROMPT, valid: true };
+  }
+  const scrubbed = scrubBlindText(rawPrompt.replace(/\s+/g, ' ').trim(), ctx, {
+    allowRequestMentionedModels: false,
+  });
+  if (scrubbed.scrubbedCount > 0) {
+    return { text: DEFAULT_QUESTION_PROMPT, valid: false, reason: 'contained_setup_identifier' };
+  }
+  if (scrubbed.text.length > MAX_QUESTION_PROMPT_LENGTH) {
+    return { text: DEFAULT_QUESTION_PROMPT, valid: false, reason: 'exceeds_120_chars' };
+  }
+  if (QUESTION_PROMPT_FORBIDDEN_WORD_RE.test(scrubbed.text)) {
+    return { text: DEFAULT_QUESTION_PROMPT, valid: false, reason: 'forbidden_hint_word' };
+  }
+  return { text: scrubbed.text, valid: true };
+}

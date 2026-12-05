@@ -24,6 +24,7 @@ import {
 } from '@/lib/format';
 import { formatSignedPtsOneDecimal, hasMixedBasis } from '@/lib/value-headline';
 import type { MeasurementGroupSummary } from '../../../shared/measurement-group';
+import { formatFaithfulnessSetupLine, parseFaithfulnessLabel } from '@/lib/value-statement';
 import { UNSURE_CAUTION_THRESHOLD, type ReviewSummaryResponse } from '../../../shared/review-types';
 
 export interface MeasurementDetailRow {
@@ -55,6 +56,7 @@ export interface MeasurementDetailRow {
   card_broken_kinds?: string | null;
   card_incomplete_kinds?: string | null;
   card_review_provenance?: string | null;
+  card_faithfulness?: string | null;
   card_comparison?: string | null;
   card_arm?: string | null;
   measurement_group?: string | null;
@@ -445,6 +447,20 @@ export function MeasurementDetailView({
                 <ReviewProvenancePill provenance={row.card_review_provenance} />
               </div>
             )}
+            {(() => {
+              const parsed = parseFaithfulnessLabel(row.card_faithfulness);
+              if (!parsed.valid || parsed.setups.length === 0) return null;
+              return (
+                <div data-testid="measurement-detail-faithfulness" className="space-y-1 text-xs text-muted-foreground">
+                  {parsed.setups.map((s) => (
+                    <p key={s.setup} className="leading-relaxed">
+                      <span className="font-medium text-foreground">{escapeInvisibleChars(s.setup)}:</span>{' '}
+                      {formatFaithfulnessSetupLine(s)}
+                    </p>
+                  ))}
+                </div>
+              );
+            })()}
             {reviewStatus && reviewStatus.isReviewer && reviewStatus.needsMoreAnswers > 0 && (
               <div
                 data-testid="measurement-detail-review-prompt"
