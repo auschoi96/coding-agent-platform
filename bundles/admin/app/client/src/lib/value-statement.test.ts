@@ -1,0 +1,211 @@
+import { describe, expect, it } from 'vitest';
+import {
+  NOT_MEASURED_YET,
+  buildValueStatement,
+  evaluateValueStatementD6,
+  formatValueStatementMarkdown,
+  selectPrimaryValueStatementRow,
+  type ValueStatementGateRow,
+} from './value-statement';
+
+function makeRow(overrides: Partial<ValueStatementGateRow> = {}): ValueStatementGateRow {
+  return {
+    suite: 'suites/customer-record-pii.yaml',
+    suite_slug: 'customer-record-pii',
+    suite_digest: 'abcdef1234567890abcdef1234567890',
+    run_id: 'job-5001',
+    harness: 'claude-code',
+    model: 'test_cat.cap_gateway.coding_candidate',
+    variant: 'candidate-b',
+    verdict: 'improvement',
+    pass_at_1: 0.843,
+    baseline_pass_at_1: 0.786,
+    delta: 0.057,
+    ci_low: 0.012,
+    ci_high: 0.101,
+    mde: 0.045,
+    est_list_cost_per_success: 1.25,
+    gated_at: '2026-12-05T01:00:00Z',
+    valid_trials: 160,
+    tasks: 32,
+    suite_role: 'value',
+    launch_mode: 'measure_first',
+    card_cross_time_caveat: null,
+    sample_seed: 'seed-42',
+    sample_draws: '1',
+    planned_power: '0.84',
+    pre_registered_claim: 'better',
+    card_margin: '0.05',
+    card_verdict: 'safe',
+    card_better: 'true',
+    card_costs_more: 'no rise in input tokens per trial',
+    card_faithfulness: '37/40 agreed (92.5%; 35 human, 5 rule)',
+    ...overrides,
+  };
+}
+
+describe('value-statement (WP5.2 & D6)', () => {
+  it('D6 disables export when no measured value suite exists (today prod) or when sample seed is missing', () => {
+    const empty = evaluateValueStatementD6(null);
+    expect(empty.eligible).toBe(false);
+    expect(empty.disabledReason).toBe('No measured value suite with a recorded sample yet.');
+    expect(empty.rows.row1Defined.ok).toBe(false);
+    expect(empty.rows.row2Faithful.ok).toBe(false);
+    expect(empty.rows.row3MeasuredMove.ok).toBe(false);
+    expect(empty.rows.row4Rollout.status).toBe('pending');
+
+    const starter = evaluateValueStatementD6(makeRow({ suite: 'suites/starter.yaml', suite_slug: 'starter' }));
+    expect(starter.eligible).toBe(false);
+    expect(starter.disabledReason).toBe('No measured value suite with a recorded sample yet.');
+
+    const noSeed = evaluateValueStatementD6(makeRow({ sample_seed: null }));
+    expect(noSeed.eligible).toBe(false);
+    expect(noSeed.disabledReason).toBe('No recorded sample seed yet.');
+    expect(noSeed.rows.row1Defined.ok).toBe(false);
+  });
+
+  it('D6 disables export when card.faithfulness (row 2) is missing or verdict (row 3) does not satisfy the claim', () => {
+    const noFaithfulness = evaluateValueStatementD6(makeRow({ card_faithfulness: null }));
+    expect(noFaithfulness.eligible).toBe(false);
+    expect(noFaithfulness.rows.row1Defined.ok).toBe(true);
+    expect(noFaithfulness.rows.row2Faithful.ok).toBe(false);
+    expect(noFaithfulness.rows.row2Faithful.detail).toBe(NOT_MEASURED_YET);
+    expect(noFaithfulness.rows.row3MeasuredMove.ok).toBe(true);
+    expect(noFaithfulness.disabledReason).toBe('Needs grader agreement.');
+
+    const inconclusive = evaluateValueStatementD6(
+      makeRow({ verdict: 'no_detectable_change', card_verdict: 'inconclusive', card_better: 'false' })
+    );
+    expect(inconclusive.eligible).toBe(false);
+    expect(inconclusive.rows.row3MeasuredMove.ok).toBe(false);
+    expect(inconclusive.disabledReason).toContain('Inconclusive');
+
+    const safeOnBetterClaim = evaluateValueStatementD6(
+      makeRow({
+        verdict: 'no_detectable_change',
+        card_verdict: 'safe',
+        card_better: 'false',
+        pre_registered_claim: 'better',
+      })
+    );
+    expect(safeOnBetterClaim.eligible).toBe(false);
+
+    const safeOnSafeClaim = evaluateValueStatementD6(
+      makeRow({
+        verdict: 'no_detectable_change',
+        card_verdict: 'safe',
+        card_better: 'false',
+        pre_registered_claim: 'safe',
+      })
+    );
+    expect(safeOnSafeClaim.eligible).toBe(true);
+    expect(safeOnSafeClaim.disabledReason).toBeNull();
+  });
+
+  it('D6 enables export when rows 1-3 all have evidence, with row 4 either pending or confirmed', () => {
+    const pending = evaluateValueStatementD6(makeRow());
+    expect(pending.eligible).toBe(true);
+    expect(pending.disabledReason).toBeNull();
+    expect(pending.rows.row4Rollout.status).toBe('pending');
+
+    const confirmed = evaluateValueStatementD6(
+      makeRow({ rollout_status: 'confirmed', rollout_summary: '2-week split: +4.8 pts on done rate' })
+    );
+    expect(confirmed.eligible).toBe(true);
+    expect(confirmed.rows.row4Rollout.status).toBe('confirmed');
+    expect(confirmed.rows.row4Rollout.detail).toContain('Confirmed');
+  });
+
+  it('builds a complete one-page statement where every unknown field says "not measured yet", never blank or 0', () => {
+    const minimal = buildValueStatement(
+      makeRow({
+        card_faithfulness: null,
+        planned_power: null,
+        est_list_cost_per_success: null,
+        measure_owner: null,
+        sample_frame: null,
+        sampled_sessions: null,
+        eligible_sessions: null,
+        judge_used: false,
+        judge_version: null,
+        judge_error: null,
+        rollout_status: null,
+        launch_mode: 'on_change',
+        card_cross_time_caveat: 'true',
+        sample_draws: '2',
+        card_costs_more: 'costs more: +18% input tokens per trial',
+      })
+    );
+
+    expect(minimal.measure.name).toBe('Pass rate (pass@1)');
+    expect(minimal.measure.owner).toBe(NOT_MEASURED_YET);
+    expect(minimal.measure.definitionSource).toContain('suites/customer-record-pii.yaml');
+    expect(minimal.sample.frame).toBe(NOT_MEASURED_YET);
+    expect(minimal.sample.seed).toBe('seed-42 (2 draws)');
+    expect(minimal.sample.shareCovered).toBe(NOT_MEASURED_YET);
+    expect(minimal.verdict.achievedDetectionChance).toBe(NOT_MEASURED_YET);
+    expect(minimal.verdict.costPerSolvedTask).toBe(NOT_MEASURED_YET);
+    expect(minimal.graderReviewerAgreement).toBe(NOT_MEASURED_YET);
+    expect(minimal.judge.summary).toBe('Not used (deterministic verifiers only)');
+    expect(minimal.rollout.statusLabel).toBe('Pending');
+    expect(minimal.notCovered.some((x) => x.includes('Cross-time comparison against stored baseline'))).toBe(true);
+    expect(minimal.notCovered.some((x) => x.includes('2 sample draws recorded'))).toBe(true);
+    expect(minimal.notCovered.some((x) => x.includes('unknown, not $0'))).toBe(true);
+    expect(minimal.notCovered.some((x) => x.includes('+18% input tokens per trial'))).toBe(true);
+    expect(minimal.signOff.ownerLine).toBe('Owner of the measure: not measured yet');
+  });
+
+  it('builds a full fixture statement with judge version/error, share covered, faithfulness, confirmed rollout, and clean Markdown export', () => {
+    const doc = buildValueStatement(
+      makeRow({
+        measure_name: 'PII standard compliance',
+        measure_owner: 'Data Protection',
+        measure_definition_source: 'envs/prod/metrics/pii-standard.yaml',
+        sample_frame: 'Offline-testable customer-record sessions (2026-11-15 to 2026-11-29 UTC)',
+        sampled_sessions: 40,
+        eligible_sessions: 200,
+        judge_used: true,
+        judge_version: 'judge-v1@sha256:99887766',
+        judge_error: 'false pass 2.5%, false fail 5.0% (n=120 audit)',
+        rollout_status: 'confirmed',
+        rollout_summary: '2-week 50/50 split confirmed positive done-rate delta',
+      })
+    );
+
+    expect(doc.d6.eligible).toBe(true);
+    expect(doc.measure).toEqual({
+      name: 'PII standard compliance',
+      owner: 'Data Protection',
+      definitionSource: 'envs/prod/metrics/pii-standard.yaml',
+    });
+    expect(doc.sample.shareCovered).toBe('40 of 200 eligible sessions (20.0%)');
+    expect(doc.verdict.deltaAndInterval).toBe('+5.7 points [+1.2, +10.1]');
+    expect(doc.verdict.achievedDetectionChance).toBe('84%');
+    expect(doc.graderReviewerAgreement).toBe('37/40 agreed (92.5%; 35 human, 5 rule)');
+    expect(doc.judge.summary).toBe(
+      'Version: judge-v1@sha256:99887766; audited error: false pass 2.5%, false fail 5.0% (n=120 audit)'
+    );
+    expect(doc.rollout.statusLabel).toBe('Confirmed');
+
+    const md = formatValueStatementMarkdown(doc);
+    expect(md).toContain('# Value Statement');
+    expect(md).toContain('PII standard compliance');
+    expect(md).toContain('Data Protection');
+    expect(md).toContain('40 of 200 eligible sessions (20.0%)');
+    expect(md).toContain('+5.7 points [+1.2, +10.1]');
+    expect(md).toContain('84%');
+    expect(md).toContain('37/40 agreed (92.5%; 35 human, 5 rule)');
+    expect(md).toContain('judge-v1@sha256:99887766');
+    expect(md).toContain('## 7. What this claim does not cover');
+    expect(md).toContain('## 8. Sign-off');
+  });
+
+  it('selectPrimaryValueStatementRow never cherry-picks an older seeded run for a suite whose latest run has no seed', () => {
+    const picked = selectPrimaryValueStatementRow([
+      makeRow({ run_id: 'job-old', gated_at: '2026-12-01T00:00:00Z', sample_seed: 'seed-1' }),
+      makeRow({ run_id: 'job-new', gated_at: '2026-12-05T00:00:00Z', sample_seed: null }),
+    ]);
+    expect(picked?.run_id).toBe('job-new');
+    expect(evaluateValueStatementD6(picked).eligible).toBe(false);
+  });
+});

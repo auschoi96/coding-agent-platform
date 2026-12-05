@@ -1,0 +1,514 @@
+// WP5.2: One-page Value Statement export model and D6 gating (`value-proof-plan.md` §1, D6, §6 WP5.2).
+//
+// Rules:
+// - Offered ONLY when D6 holds: rows 1-3 of the plan's §1 table have evidence, and row 4 shows "pending" or "confirmed".
+// - Source every field from existing gate rows and labels. No invented claim wording.
+// - Unknown fields explicitly say "not measured yet", never blank or 0.
+
+import { costPerPass, count, escapeInvisibleChars, gateVerdict, pct, shortModel, utc } from '@/lib/format';
+import {
+  formatDeltaInPoints,
+  ON_CHANGE_CROSS_TIME_CAVEAT,
+  rowHasCrossTimeCaveat,
+} from '../../../shared/measurement-group';
+
+export const NOT_MEASURED_YET = 'not measured yet';
+
+const STARTER_SUITE_RE = /^(?:smoke|starter|canary|calibrated|core|default)(?:[-_].*)?$/i;
+
+export interface ValueStatementGateRow {
+  suite: string | null;
+  suite_slug: string;
+  suite_digest?: string | null;
+  run_id: string;
+  harness?: string | null;
+  model?: string | null;
+  variant?: string | null;
+  verdict: string;
+  pass_at_1: number;
+  baseline_pass_at_1: number | null;
+  delta: number | null;
+  ci_low?: number | null;
+  ci_high?: number | null;
+  mde?: number | null;
+  est_list_cost_per_success?: number | null;
+  gated_at: string;
+  valid_trials?: number | null;
+  tasks?: number | null;
+  suite_role?: string | null;
+  launch_mode?: string | null;
+  card_cross_time_caveat?: string | null;
+  sample_seed?: string | null;
+  sample_draws?: string | number | null;
+  planned_power?: string | number | null;
+  pre_registered_claim?: string | null;
+  card_margin?: string | null;
+  card_verdict: string | null;
+  card_better?: string | null;
+  card_costs_more?: string | null;
+  /** WP2.1 `card.faithfulness` label (absent until WP2.1 writes it). */
+  card_faithfulness?: string | null;
+  /** Optional metadata supplied by future labels or test fixtures. */
+  measure_name?: string | null;
+  measure_owner?: string | null;
+  measure_definition_source?: string | null;
+  sample_frame?: string | null;
+  sampled_sessions?: number | null;
+  eligible_sessions?: number | null;
+  judge_used?: boolean | null;
+  judge_version?: string | null;
+  judge_error?: string | null;
+  rollout_status?: 'pending' | 'confirmed' | null;
+  rollout_summary?: string | null;
+  extra_exclusions?: readonly string[] | null;
+}
+
+export interface ValueStatementD6Check {
+  eligible: boolean;
+  disabledReason: string | null;
+  rows: {
+    row1Defined: { ok: boolean; label: string; detail: string };
+    row2Faithful: { ok: boolean; label: string; detail: string };
+    row3MeasuredMove: { ok: boolean; label: string; detail: string };
+    row4Rollout: { status: 'pending' | 'confirmed'; label: string; detail: string };
+  };
+}
+
+export interface ValueStatementDocument {
+  title: string;
+  generatedForRunId: string;
+  gatedAtUtc: string;
+  targetSummary: string;
+  suiteLabel: string;
+  d6: ValueStatementD6Check;
+  measure: {
+    name: string;
+    owner: string;
+    definitionSource: string;
+  };
+  sample: {
+    frame: string;
+    seed: string;
+    shareCovered: string;
+    sizeSummary: string;
+  };
+  verdict: {
+    label: string;
+    rung: string;
+    preRegisteredClaim: string;
+    deltaAndInterval: string;
+    passRateComparison: string;
+    achievedDetectionChance: string;
+    costPerSolvedTask: string;
+  };
+  graderReviewerAgreement: string;
+  judge: {
+    used: boolean;
+    version: string;
+    error: string;
+    summary: string;
+  };
+  rollout: {
+    status: 'pending' | 'confirmed';
+    statusLabel: 'Pending' | 'Confirmed';
+    detail: string;
+  };
+  notCovered: string[];
+  signOff: {
+    ownerLine: string;
+    reviewerLine: string;
+    signatureLine: string;
+  };
+}
+
+function cleanText(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const lower = trimmed.toLowerCase();
+  if (lower === 'none' || lower === 'null' || lower === NOT_MEASURED_YET) return null;
+  return trimmed;
+}
+
+function parseFiniteNumber(raw: string | number | null | undefined): number | null {
+  if (raw === null || raw === undefined || raw === '') return null;
+  const n = typeof raw === 'number' ? raw : Number(raw);
+  return Number.isFinite(n) ? n : null;
+}
+
+function parsePositiveInt(raw: string | number | null | undefined): number | null {
+  const n = parseFiniteNumber(raw);
+  return n !== null && Number.isInteger(n) && n > 0 ? n : null;
+}
+
+export function hasRecordedSeed(raw: string | null | undefined): boolean {
+  return cleanText(raw) !== null;
+}
+
+function isStarterSuiteRow(row: Pick<ValueStatementGateRow, 'suite' | 'suite_slug'>): boolean {
+  const slug = (row.suite_slug || (row.suite ?? '').replace(/^suites\//, '').replace(/\.ya?ml$/i, '')).trim();
+  return slug !== '' && STARTER_SUITE_RE.test(slug);
+}
+
+/**
+ * Picks the latest gated value-suite row per suite (anti-cherry-picking), preferring seeded non-starter suites.
+ */
+export function selectPrimaryValueStatementRow(rows: readonly ValueStatementGateRow[]): ValueStatementGateRow | null {
+  const valueRows = rows.filter((r) => (r.suite_role ?? '').trim().toLowerCase() === 'value');
+  if (valueRows.length === 0) return null;
+
+  // Keep strictly the latest gated row per suite (never cherry-pick an older run).
+  const latestBySuite = new Map<string, ValueStatementGateRow>();
+  for (const r of valueRows) {
+    const key = (r.suite ?? r.suite_slug).trim();
+    const prev = latestBySuite.get(key);
+    if (!prev || r.gated_at.localeCompare(prev.gated_at) > 0) {
+      latestBySuite.set(key, r);
+    }
+  }
+
+  const latestList = Array.from(latestBySuite.values()).sort((a, b) => b.gated_at.localeCompare(a.gated_at));
+  const seededNonStarter = latestList.find((r) => !isStarterSuiteRow(r) && hasRecordedSeed(r.sample_seed));
+  if (seededNonStarter) return seededNonStarter;
+  const nonStarter = latestList.find((r) => !isStarterSuiteRow(r));
+  return nonStarter ?? latestList[0] ?? null;
+}
+
+/**
+ * Evaluates plan Decision D6:
+ * - Row 1: business defined what good means -> measured non-starter `suite_role: value` suite with a recorded sample seed.
+ * - Row 2: graders measure that definition faithfully -> WP2.1 `card.faithfulness` recorded.
+ * - Row 3: change moved the measure beyond chance -> gated verdict satisfies the pre-registered claim
+ *   (`Better`, or `Safe`/`Better` when `pre_registered_claim === 'safe'`) with finite `delta`, `ci_low`, `ci_high`.
+ * - Row 4: real-work rollout -> shown as `pending` or `confirmed` (never blocks D6).
+ */
+export function evaluateValueStatementD6(
+  row: ValueStatementGateRow | null,
+  options?: { loading?: boolean; failed?: boolean }
+): ValueStatementD6Check {
+  if (options?.failed) {
+    return {
+      eligible: false,
+      disabledReason: 'Value evaluation status is unavailable right now.',
+      rows: {
+        row1Defined: { ok: false, label: '1. Business defined what good means', detail: NOT_MEASURED_YET },
+        row2Faithful: { ok: false, label: '2. Graders measure that definition faithfully', detail: NOT_MEASURED_YET },
+        row3MeasuredMove: { ok: false, label: '3. Change moved the measure beyond chance', detail: NOT_MEASURED_YET },
+        row4Rollout: { status: 'pending', label: '4. Move shows up in real work', detail: 'Pending' },
+      },
+    };
+  }
+
+  if (options?.loading && !row) {
+    return {
+      eligible: false,
+      disabledReason: 'Checking for measured value suites…',
+      rows: {
+        row1Defined: { ok: false, label: '1. Business defined what good means', detail: NOT_MEASURED_YET },
+        row2Faithful: { ok: false, label: '2. Graders measure that definition faithfully', detail: NOT_MEASURED_YET },
+        row3MeasuredMove: { ok: false, label: '3. Change moved the measure beyond chance', detail: NOT_MEASURED_YET },
+        row4Rollout: { status: 'pending', label: '4. Move shows up in real work', detail: 'Pending' },
+      },
+    };
+  }
+
+  if (!row || (row.suite_role ?? '').trim().toLowerCase() !== 'value' || isStarterSuiteRow(row)) {
+    return {
+      eligible: false,
+      disabledReason: 'No measured value suite with a recorded sample yet.',
+      rows: {
+        row1Defined: {
+          ok: false,
+          label: '1. Business defined what good means',
+          detail: 'No measured value suite with a recorded sample yet.',
+        },
+        row2Faithful: { ok: false, label: '2. Graders measure that definition faithfully', detail: NOT_MEASURED_YET },
+        row3MeasuredMove: { ok: false, label: '3. Change moved the measure beyond chance', detail: NOT_MEASURED_YET },
+        row4Rollout: { status: 'pending', label: '4. Move shows up in real work', detail: 'Pending' },
+      },
+    };
+  }
+
+  const seed = cleanText(row.sample_seed);
+  const row1Ok = seed !== null;
+  const suiteDisplay = (row.suite ?? row.suite_slug).replace(/^suites\//, '') || row.suite_slug;
+  const row1Detail = row1Ok ? `${suiteDisplay} (seed ${seed})` : 'Value suite has no recorded sample seed yet.';
+
+  const faithfulness = cleanText(row.card_faithfulness);
+  const row2Ok = faithfulness !== null;
+  const row2Detail = faithfulness ?? NOT_MEASURED_YET;
+
+  const v = gateVerdict(row);
+  const claim = (row.pre_registered_claim ?? '').trim().toLowerCase() === 'safe' ? 'safe' : 'better';
+  const hasInterval =
+    row.delta !== null &&
+    row.delta !== undefined &&
+    Number.isFinite(row.delta) &&
+    row.ci_low !== null &&
+    row.ci_low !== undefined &&
+    Number.isFinite(row.ci_low) &&
+    row.ci_high !== null &&
+    row.ci_high !== undefined &&
+    Number.isFinite(row.ci_high);
+  const rungMeetsClaim = claim === 'safe' ? v.rung === 'safe' || v.rung === 'better' : v.rung === 'better';
+  const row3Ok = rungMeetsClaim && hasInterval;
+  const deltaText = formatDeltaInPoints(row.delta ?? null, row.ci_low ?? null, row.ci_high ?? null);
+  const row3Detail = row3Ok
+    ? `${v.label} (${deltaText})`
+    : !hasInterval
+      ? `Latest verdict (${v.label}) has no 95% interval recorded.`
+      : `Latest value suite verdict is ${v.label} (does not meet the pre-registered ${claim === 'safe' ? 'Safe or Better' : 'Better'} claim).`;
+
+  const rolloutStatus: 'pending' | 'confirmed' = row.rollout_status === 'confirmed' ? 'confirmed' : 'pending';
+  const rolloutDetail =
+    rolloutStatus === 'confirmed'
+      ? cleanText(row.rollout_summary)
+        ? `Confirmed — ${cleanText(row.rollout_summary)}`
+        : 'Confirmed'
+      : cleanText(row.rollout_summary)
+        ? `Pending — ${cleanText(row.rollout_summary)}`
+        : 'Pending';
+
+  const eligible = row1Ok && row2Ok && row3Ok;
+  let disabledReason: string | null = null;
+  if (!row1Ok) {
+    disabledReason = 'No recorded sample seed yet.';
+  } else if (!row2Ok) {
+    disabledReason = 'Needs grader agreement.';
+  } else if (!row3Ok) {
+    disabledReason = row3Detail;
+  }
+
+  return {
+    eligible,
+    disabledReason,
+    rows: {
+      row1Defined: { ok: row1Ok, label: '1. Business defined what good means', detail: row1Detail },
+      row2Faithful: { ok: row2Ok, label: '2. Graders measure that definition faithfully', detail: row2Detail },
+      row3MeasuredMove: { ok: row3Ok, label: '3. Change moved the measure beyond chance', detail: row3Detail },
+      row4Rollout: { status: rolloutStatus, label: '4. Move shows up in real work', detail: rolloutDetail },
+    },
+  };
+}
+
+/**
+ * Builds the complete one-page Value Statement strictly from existing gate rows and labels.
+ * Every unknown field says "not measured yet", never blank or 0.
+ */
+export function buildValueStatement(row: ValueStatementGateRow): ValueStatementDocument {
+  const d6 = evaluateValueStatementD6(row);
+  const v = gateVerdict(row);
+  const suiteLabel = (row.suite ?? row.suite_slug).replace(/^suites\//, '') || NOT_MEASURED_YET;
+
+  const measureName = cleanText(row.measure_name) ?? 'Pass rate (pass@1)';
+  const measureOwner = cleanText(row.measure_owner) ?? NOT_MEASURED_YET;
+  const rawDefSource = cleanText(row.measure_definition_source);
+  const digestPart = cleanText(row.suite_digest) ? ` (digest ${cleanText(row.suite_digest)!.slice(0, 12)})` : '';
+  const definitionSource =
+    rawDefSource ?? (cleanText(row.suite) ? `${cleanText(row.suite)}${digestPart}` : NOT_MEASURED_YET);
+
+  const seed = cleanText(row.sample_seed);
+  const draws = parsePositiveInt(row.sample_draws);
+  const seedText = seed ? (draws ? `${seed} (${draws} ${draws === 1 ? 'draw' : 'draws'})` : seed) : NOT_MEASURED_YET;
+
+  const frameText = cleanText(row.sample_frame) ?? NOT_MEASURED_YET;
+
+  let shareCovered = NOT_MEASURED_YET;
+  if (
+    typeof row.sampled_sessions === 'number' &&
+    typeof row.eligible_sessions === 'number' &&
+    Number.isFinite(row.sampled_sessions) &&
+    Number.isFinite(row.eligible_sessions) &&
+    row.eligible_sessions > 0 &&
+    row.sampled_sessions >= 0
+  ) {
+    const sharePct = ((row.sampled_sessions / row.eligible_sessions) * 100).toFixed(1);
+    shareCovered = `${count(row.sampled_sessions)} of ${count(row.eligible_sessions)} eligible sessions (${sharePct}%)`;
+  }
+
+  const tasksNum = parsePositiveInt(row.tasks);
+  const trialsNum = parsePositiveInt(row.valid_trials);
+  const sizeSummary =
+    tasksNum !== null && trialsNum !== null
+      ? `${count(tasksNum)} ${tasksNum === 1 ? 'task' : 'tasks'}, ${count(trialsNum)} valid ${trialsNum === 1 ? 'trial' : 'trials'}`
+      : tasksNum !== null
+        ? `${count(tasksNum)} ${tasksNum === 1 ? 'task' : 'tasks'}`
+        : trialsNum !== null
+          ? `${count(trialsNum)} valid ${trialsNum === 1 ? 'trial' : 'trials'}`
+          : NOT_MEASURED_YET;
+
+  const deltaAndInterval =
+    formatDeltaInPoints(row.delta ?? null, row.ci_low ?? null, row.ci_high ?? null) ?? NOT_MEASURED_YET;
+
+  const hasCurrentPass = typeof row.pass_at_1 === 'number' && Number.isFinite(row.pass_at_1);
+  const hasBaselinePass =
+    row.baseline_pass_at_1 !== null && row.baseline_pass_at_1 !== undefined && Number.isFinite(row.baseline_pass_at_1);
+  const passRateComparison =
+    hasCurrentPass && hasBaselinePass
+      ? `${pct(row.pass_at_1)} vs ${pct(row.baseline_pass_at_1)} baseline`
+      : hasCurrentPass
+        ? `${pct(row.pass_at_1)} (baseline ${NOT_MEASURED_YET})`
+        : NOT_MEASURED_YET;
+
+  const powerVal = parseFiniteNumber(row.planned_power);
+  const achievedDetectionChance =
+    powerVal !== null && powerVal > 0 && powerVal <= 1 ? `${Math.round(powerVal * 100)}%` : NOT_MEASURED_YET;
+
+  const costPerSolvedTask =
+    row.est_list_cost_per_success !== null &&
+    row.est_list_cost_per_success !== undefined &&
+    Number.isFinite(row.est_list_cost_per_success)
+      ? `${costPerPass(row.est_list_cost_per_success)} list cost per solved task`
+      : NOT_MEASURED_YET;
+
+  const graderReviewerAgreement = cleanText(row.card_faithfulness) ?? NOT_MEASURED_YET;
+
+  const judgeVersion = cleanText(row.judge_version);
+  const judgeUsed = row.judge_used === true || judgeVersion !== null;
+  const judgeError = cleanText(row.judge_error);
+  const judgeSummary = judgeUsed
+    ? `Version: ${judgeVersion ?? NOT_MEASURED_YET}; audited error: ${judgeError ?? NOT_MEASURED_YET}`
+    : 'Not used (deterministic verifiers only)';
+
+  const rolloutStatus: 'pending' | 'confirmed' = row.rollout_status === 'confirmed' ? 'confirmed' : 'pending';
+  const rolloutStatusLabel: 'Pending' | 'Confirmed' = rolloutStatus === 'confirmed' ? 'Confirmed' : 'Pending';
+  const rolloutDetail =
+    rolloutStatus === 'confirmed'
+      ? (cleanText(row.rollout_summary) ?? 'Confirmed in live rollout split.')
+      : (cleanText(row.rollout_summary) ?? 'Pending — live rollout split not yet confirmed.');
+
+  const notCovered: string[] = ['Work types, repositories, or requests outside the sampled suite frame.'];
+  if (rowHasCrossTimeCaveat({ card_cross_time_caveat: row.card_cross_time_caveat, launch_mode: row.launch_mode })) {
+    notCovered.push(ON_CHANGE_CROSS_TIME_CAVEAT);
+  }
+  if (rolloutStatus !== 'confirmed') {
+    notCovered.push(
+      'Production session outcomes (live rollout confirmation is pending; this measures offline benchmark tasks only).'
+    );
+  }
+  if (draws !== null && draws > 1) {
+    notCovered.push(`Single-draw unbiasedness (${draws} sample draws recorded for this value suite).`);
+  }
+  if (v.costsMore) {
+    notCovered.push(`Token/cost neutrality (${v.costsMore}).`);
+  }
+  if (row.est_list_cost_per_success === null || row.est_list_cost_per_success === undefined) {
+    notCovered.push('Dollar cost per solved task (list pricing not recorded; unknown, not $0).');
+  }
+  if (graderReviewerAgreement === NOT_MEASURED_YET) {
+    notCovered.push('Independent human grader-reviewer agreement (card.faithfulness is not measured yet).');
+  }
+  for (const ex of row.extra_exclusions ?? []) {
+    const cleaned = cleanText(ex);
+    if (cleaned) notCovered.push(cleaned);
+  }
+
+  const targetParts = [
+    cleanText(row.harness),
+    cleanText(row.model) ? shortModel(row.model) : null,
+    cleanText(row.variant),
+  ].filter((x): x is string => x !== null);
+  const targetSummary = targetParts.length > 0 ? targetParts.join(', ') : NOT_MEASURED_YET;
+
+  const preRegisteredClaim =
+    (row.pre_registered_claim ?? '').trim().toLowerCase() === 'safe' ? 'Safe or Better' : 'Better';
+
+  return {
+    title: 'Value Statement',
+    generatedForRunId: row.run_id,
+    gatedAtUtc: utc(row.gated_at),
+    targetSummary,
+    suiteLabel,
+    d6,
+    measure: {
+      name: measureName,
+      owner: measureOwner,
+      definitionSource,
+    },
+    sample: {
+      frame: frameText,
+      seed: seedText,
+      shareCovered,
+      sizeSummary,
+    },
+    verdict: {
+      label: v.label,
+      rung: v.rung,
+      preRegisteredClaim,
+      deltaAndInterval,
+      passRateComparison,
+      achievedDetectionChance,
+      costPerSolvedTask,
+    },
+    graderReviewerAgreement,
+    judge: {
+      used: judgeUsed,
+      version: judgeUsed ? (judgeVersion ?? NOT_MEASURED_YET) : 'Not used',
+      error: judgeUsed ? (judgeError ?? NOT_MEASURED_YET) : 'Not used',
+      summary: judgeSummary,
+    },
+    rollout: {
+      status: rolloutStatus,
+      statusLabel: rolloutStatusLabel,
+      detail: rolloutDetail,
+    },
+    notCovered,
+    signOff: {
+      ownerLine: `Owner of the measure: ${measureOwner}`,
+      reviewerLine: 'Reviewed by: ____________________________   Date (UTC): ______________',
+      signatureLine: 'Signed: _________________________________',
+    },
+  };
+}
+
+/**
+ * Renders the one-page Value Statement as self-contained plain Markdown for download or copy.
+ */
+export function formatValueStatementMarkdown(doc: ValueStatementDocument): string {
+  const esc = (s: string) => escapeInvisibleChars(s);
+  const lines: string[] = [
+    `# ${esc(doc.title)}`,
+    '',
+    `- **Run:** \`${esc(doc.generatedForRunId)}\` (${esc(doc.gatedAtUtc)})`,
+    `- **Setup:** ${esc(doc.targetSummary)}`,
+    `- **Suite:** \`${esc(doc.suiteLabel)}\``,
+    '',
+    '## 1. Measure',
+    `- **Measure:** ${esc(doc.measure.name)}`,
+    `- **Owner:** ${esc(doc.measure.owner)}`,
+    `- **Definition source:** ${esc(doc.measure.definitionSource)}`,
+    '',
+    '## 2. Sample',
+    `- **Frame:** ${esc(doc.sample.frame)}`,
+    `- **Seed:** ${esc(doc.sample.seed)}`,
+    `- **Share of sessions covered:** ${esc(doc.sample.shareCovered)}`,
+    `- **Tasks / trials:** ${esc(doc.sample.sizeSummary)}`,
+    '',
+    '## 3. Verdict',
+    `- **Verdict:** ${esc(doc.verdict.label)} (pre-registered claim: ${esc(doc.verdict.preRegisteredClaim)})`,
+    `- **Change and 95% interval:** ${esc(doc.verdict.deltaAndInterval)}`,
+    `- **Pass rate:** ${esc(doc.verdict.passRateComparison)}`,
+    `- **Achieved detection chance:** ${esc(doc.verdict.achievedDetectionChance)}`,
+    `- **Cost per solved task:** ${esc(doc.verdict.costPerSolvedTask)}`,
+    '',
+    '## 4. Grader-reviewer agreement',
+    `- **Agreement (\`card.faithfulness\`):** ${esc(doc.graderReviewerAgreement)}`,
+    '',
+    '## 5. Judge',
+    `- **Judge version and error:** ${esc(doc.judge.summary)}`,
+    '',
+    '## 6. Rollout result',
+    `- **Status:** ${doc.rollout.statusLabel}`,
+    `- **Detail:** ${esc(doc.rollout.detail)}`,
+    '',
+    '## 7. What this claim does not cover',
+    ...doc.notCovered.map((item) => `- ${esc(item)}`),
+    '',
+    '## 8. Sign-off',
+    `- ${esc(doc.signOff.ownerLine)}`,
+    `- ${doc.signOff.reviewerLine}`,
+    `- ${doc.signOff.signatureLine}`,
+    '',
+  ];
+  return lines.join('\n');
+}

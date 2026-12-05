@@ -3,7 +3,9 @@ import { Badge, Button, Skeleton } from '@databricks/appkit-ui/react';
 import { Check, ChevronDown } from 'lucide-react';
 import { SourceInfoPopover, StatusBadge } from '@/components/ui';
 import { Chip, EvidenceChip } from '@/components/kit/EvidenceChip';
+import { ValueStatementExportControl } from '@/components/ValueStatementExport';
 import { ago, count, escapeInvisibleChars, pct, pctInt } from '@/lib/format';
+import type { ValueStatementD6Check, ValueStatementDocument } from '@/lib/value-statement';
 import {
   formatSignedPtsOneDecimal,
   formatVerdictBasisDetail,
@@ -202,6 +204,8 @@ export function ValueHeadlineCard({
   valueRunsFailed = false,
   onRetryValueRuns,
   workTypeBars = [],
+  valueStatementD6,
+  valueStatement,
 }: {
   model: ValueHeadlineModel;
   loading: boolean;
@@ -211,6 +215,8 @@ export function ValueHeadlineCard({
   valueRunsFailed?: boolean;
   onRetryValueRuns?: () => void;
   workTypeBars?: ReadonlyArray<HomeWorkTypeBar>;
+  valueStatementD6?: ValueStatementD6Check;
+  valueStatement?: ValueStatementDocument | null;
 }) {
   const copy = PAGE_PLAIN_COPY.value.headline;
 
@@ -288,6 +294,11 @@ export function ValueHeadlineCard({
                     How measurement works
                   </Link>
                 </div>
+                {valueStatementD6 && (
+                  <div className="pt-1">
+                    <ValueStatementExportControl d6={valueStatementD6} statement={valueStatement ?? null} />
+                  </div>
+                )}
               </>
             )}
           </div>
@@ -327,6 +338,11 @@ export function ValueHeadlineCard({
                 How measurement works
               </Link>
             </div>
+            {valueStatementD6 && (
+              <div className="pt-1">
+                <ValueStatementExportControl d6={valueStatementD6} statement={valueStatement ?? null} />
+              </div>
+            )}
           </div>
           <ValueSetupProgress
             sessions7dCount={sessions7dCount}
@@ -415,6 +431,11 @@ export function ValueHeadlineCard({
                 )}
 
                 {/* H2: Seed, median time, run link, linked change, and non-value counts live behind "See the evidence" */}
+                <div className="flex flex-wrap items-center gap-3 pt-1">
+                  {valueStatementD6 && (
+                    <ValueStatementExportControl d6={valueStatementD6} statement={valueStatement ?? null} />
+                  )}
+                </div>
                 <details data-testid="value-headline-evidence" className="pt-1">
                   <summary
                     data-testid="value-headline-see-evidence"

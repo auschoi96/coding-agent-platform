@@ -39,7 +39,17 @@ vi.mock('@databricks/appkit-ui/react', () => {
     AlertDescription: passthrough('div'),
     AlertTitle: passthrough('div'),
     Badge: passthrough('span'),
-    Button: passthrough('button'),
+    Button: ({ children, ...rest }: { children?: ReactNode; [k: string]: unknown }) => (
+      <button
+        type="button"
+        disabled={Boolean(rest.disabled)}
+        data-testid={typeof rest['data-testid'] === 'string' ? rest['data-testid'] : undefined}
+        data-variant={typeof rest.variant === 'string' ? rest.variant : undefined}
+        title={typeof rest.title === 'string' ? rest.title : undefined}
+      >
+        {children}
+      </button>
+    ),
     Card: passthrough('div'),
     CardContent: passthrough('div'),
     CardDescription: passthrough('div'),
@@ -2904,5 +2914,80 @@ describe('ValuePage', () => {
       </MemoryRouter>
     );
     expect(chipsHtml).toContain('data-testid="home-work-type-bars-title">Pass rate by work type<');
+  });
+
+  it('WP5.2: disables Export value statement on Home when no measured value suite exists (today prod) and when card.faithfulness is absent', () => {
+    queryState.set('value_table_presence', ok([{ table_name: 'harbor_gate_results' }]));
+    queryState.set('value_work_types', ok([]));
+    queryState.set(
+      'value_non_value_counts',
+      ok([{ unlabelled_runs: 3, guard_or_diagnostic_runs: 1, other_role_runs: 0 }])
+    );
+    queryState.set('value_adoption_7d', ok([]));
+    queryState.set('service_usage_7d', ok([]));
+    queryState.set('service_usage_daily_7d', ok([]));
+    queryState.set('gateway_24h', ok([]));
+    queryState.set('sessions_7d', ok([]));
+    queryState.set('drift_check_latest', ok([]));
+
+    const emptyHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+    expect(emptyHtml).toContain('data-testid="value-statement-export-button"');
+    expect(emptyHtml).toContain('disabled=""');
+    expect(emptyHtml).toContain('No measured value suite with a recorded sample yet.');
+
+    // Even when a seeded value suite reads Better, D6 still disables export until card.faithfulness is measured.
+    queryState.set(
+      'value_work_types',
+      ok([
+        {
+          suite: 'suites/customer-value.yaml',
+          suite_slug: 'customer-value',
+          suite_digest: 'sha256:abc123',
+          run_id: 'job-wp52-1',
+          harness: 'claude-code',
+          model: 'test_cat.cap_gateway.coding_default',
+          reasoning_effort: null,
+          variant: 'candidate',
+          verdict: 'improvement',
+          pass_at_1: 0.85,
+          baseline_pass_at_1: 0.75,
+          delta: 0.1,
+          ci_low: 0.03,
+          ci_high: 0.17,
+          mde: 0.06,
+          est_list_cost_per_success: 1.2,
+          gated_at: '2026-12-05T01:00:00Z',
+          valid_trials: 100,
+          tasks: 20,
+          suite_role: 'value',
+          launch_mode: 'measure_first',
+          card_cross_time_caveat: null,
+          sample_seed: '42',
+          sample_draws: '1',
+          planned_power: '0.82',
+          pre_registered_claim: 'better',
+          card_margin: '0.05',
+          card_verdict: 'safe',
+          card_better: 'true',
+          card_costs_more: 'no rise in input tokens per trial',
+          p50_sec: 45,
+          p95_sec: 90,
+          trial_count: 100,
+        },
+      ])
+    );
+
+    const noFaithHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+    expect(noFaithHtml).toContain('data-testid="value-statement-export-button"');
+    expect(noFaithHtml).toContain('disabled=""');
+    expect(noFaithHtml).toContain('Needs grader agreement.');
   });
 });
