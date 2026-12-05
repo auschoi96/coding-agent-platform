@@ -17,15 +17,40 @@ import { StartChangeSetDialog } from '@/components/StartChangeSetDialog';
 import { TableRowOverflowMenu } from '@/components/kit/TableConventions';
 import { Failed, Loading, Nothing, PlainInlineCode, SourceInfoPopover, StatusBadge, SwrBadge } from '@/components/ui';
 import { useAssistantAvailability } from '@/lib/assistant-availability';
-import { useSwrJson } from '@/lib/swr-query';
-import { STATUS, isDuplicateStatusDetail, short } from '@/lib/changes';
+import { ago, gateVerdict, utc, type Tone } from '@/lib/format';
+import { useCatalogParams } from '@/lib/kit';
+import { useSwrAnalyticsQuery, useSwrJson } from '@/lib/swr-query';
+import { STATUS, extractEvalRunIdFromNote, isDuplicateStatusDetail, short, statusDetailFallback } from '@/lib/changes';
 import type { ChangeList, ChangeSummary } from '@/lib/types';
 import { cn } from '@/lib/utils';
+import { extractMeasurementGroups, type MeasurementGroupSummary } from '../../../shared/measurement-group';
 import { PAGE_PLAIN_COPY } from '../../../shared/tour-content';
 
 const EXPLAIN_CHANGE_SETS_PROMPT = 'Explain how a change set works, in plain words';
 
+function groupChipMeta(status: MeasurementGroupSummary['status']): { label: string; tone: Tone } {
+  switch (status) {
+    case 'approve':
+      return { label: 'Approve-eligible', tone: 'good' };
+    case 'blocked':
+      return { label: 'Blocked', tone: 'bad' };
+    case 'incomplete':
+      return { label: 'Incomplete', tone: 'bad' };
+    case 'running':
+      return { label: 'Waiting', tone: 'neutral' };
+    case 'no_decision':
+      return { label: 'No decision', tone: 'warn' };
+  }
+}
+
 type ChangeFilterTab = 'all' | 'needs_review' | 'in_progress' | 'shipped';
+
+function parseFilterTab(raw: string | null): ChangeFilterTab {
+  if (raw === 'needs_review' || raw === 'in_progress' || raw === 'shipped' || raw === 'all') {
+    return raw;
+  }
+  return 'all';
+}
 
 function matchesFilterTab(c: ChangeSummary, tab: ChangeFilterTab): boolean {
   if (tab === 'all') return true;
@@ -49,13 +74,51 @@ export function ChangeSetsPage() {
     '/api/cc/change-sets',
     'cc_change_sets'
   );
+  const catalogParams = useCatalogParams();
+  const gateQuery = useSwrAnalyticsQuery('gate_results', catalogParams);
   const assistant = useAssistantAvailability();
   const assistantAvailable = assistant.available;
   const [guideToggle, setGuideToggle] = useState<boolean | null>(null);
   const [startDialogOpen, setStartDialogOpen] = useState(false);
-  const [activeTab, setActiveTab] = useState<ChangeFilterTab>('all');
+  const tabFromUrl = useMemo(() => parseFilterTab(new URLSearchParams(location.search).get('tab')), [location.search]);
+  const [activeTab, setActiveTab] = useState<ChangeFilterTab>(tabFromUrl);
+  useEffect(() => {
+    setActiveTab(tabFromUrl);
+  }, [tabFromUrl]);
   const scrolledHashRef = useRef<string | null>(null);
   const changeEffectRef = useRef<HTMLElement | null>(null);
+
+  const selectTab = (next: ChangeFilterTab) => {
+    setActiveTab(next);
+    const params = new URLSearchParams(location.search);
+    if (next === 'all') params.delete('tab');
+    else params.set('tab', next);
+    const nextSearch = params.toString();
+    void navigate(
+      {
+        pathname: location.pathname,
+        search: nextSearch ? `?${nextSearch}` : '',
+        hash: location.hash,
+      },
+      { replace: true }
+    );
+  };
+
+  const gateByRunId = useMemo(() => {
+    const map = new Map<string, NonNullable<typeof gateQuery.data>[number]>();
+    for (const row of gateQuery.data ?? []) {
+      const prev = map.get(row.run_id);
+      if (!prev || (row.gated_at ?? '').localeCompare(prev.gated_at ?? '') > 0) {
+        map.set(row.run_id, row);
+      }
+    }
+    return map;
+  }, [gateQuery.data]);
+
+  const groupById = useMemo(() => {
+    const groups = extractMeasurementGroups(gateQuery.data ?? [], new Map());
+    return new Map(groups.map((g) => [g.groupId, g]));
+  }, [gateQuery.data]);
 
   const changes = data?.changes;
   const listSettled = !loading && (changes !== undefined || error !== null);
@@ -202,8 +265,13 @@ export function ChangeSetsPage() {
         data-testid="change-sets-list-card"
         className="rounded-xl border border-border bg-card overflow-hidden"
       >
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-rule px-5 py-3">
-          <div role="tablist" aria-label="Filter change sets" className="flex flex-wrap items-center gap-1">
+        <div className="flex items-center justify-between gap-2 border-b border-rule px-3 sm:px-5 pt-2">
+          <div
+            role="tablist"
+            aria-label="Filter change sets"
+            data-testid="change-sets-filter-tabs"
+            className="flex min-w-0 flex-1 flex-nowrap items-center gap-3 sm:gap-4 overflow-x-auto whitespace-nowrap"
+          >
             {filterTabs.map((tab) => {
               const active = activeTab === tab.id;
               return (
@@ -213,17 +281,17 @@ export function ChangeSetsPage() {
                   role="tab"
                   aria-selected={active}
                   data-testid={`change-sets-tab-${tab.id}`}
-                  onClick={() => setActiveTab(tab.id)}
+                  onClick={() => selectTab(tab.id)}
                   className={cn(
-                    'inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs transition-colors cursor-pointer',
+                    'relative -mb-px shrink-0 inline-flex items-center gap-1.5 whitespace-nowrap border-b-2 px-0.5 pb-2.5 pt-1 text-xs transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring',
                     active
-                      ? 'bg-muted font-semibold text-foreground'
-                      : 'font-normal text-muted-foreground hover:text-foreground hover:bg-muted/50'
+                      ? 'border-brand font-semibold text-foreground'
+                      : 'border-transparent font-normal text-muted-foreground hover:text-foreground'
                   )}
                 >
                   <span>{tab.label}</span>
                   {changes !== undefined && (
-                    <span className="rounded-full bg-background/80 px-1.5 py-0.5 text-xs tabular-nums text-muted-foreground">
+                    <span className="rounded-full bg-muted px-1.5 py-0.5 text-xs tabular-nums text-muted-foreground">
                       {tab.count}
                     </span>
                   )}
@@ -231,10 +299,10 @@ export function ChangeSetsPage() {
               );
             })}
           </div>
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-2 shrink-0 pb-2">
             <SwrBadge asOf={asOf} refreshing={refreshing} />
             <SourceInfoPopover
-              source="cap_ops/changes and the approvals table, read as you; cap-deploy's runs, read as the command center"
+              source="cap_ops/changes and the approvals table, read as you; cap-deploy's runs, read as the command center; evaluation verdicts from cap_evals.harbor_gate_results"
               compact
             />
           </div>
@@ -272,14 +340,29 @@ export function ChangeSetsPage() {
           </div>
         ) : (
           <div className="w-full overflow-x-auto">
-            <Table>
+            <Table
+              className="w-full table-fixed min-w-[320px] md:min-w-[460px] lg:min-w-[640px] xl:min-w-[860px]"
+              data-testid="change-sets-table"
+            >
               <TableHeader>
                 <TableRow className="bg-muted/35 hover:bg-muted/35 border-rule">
-                  <TableHead className="pl-5 text-xs font-medium text-muted-foreground">Change</TableHead>
-                  <TableHead className="text-xs font-medium text-muted-foreground">Type</TableHead>
-                  <TableHead className="text-xs font-medium text-muted-foreground">Status</TableHead>
-                  <TableHead className="text-xs font-medium text-muted-foreground">Detail</TableHead>
-                  <TableHead className="pr-5 text-right text-xs font-medium text-muted-foreground">
+                  <TableHead className="pl-3 sm:pl-5 text-xs font-medium text-muted-foreground">Change</TableHead>
+                  <TableHead className="hidden md:table-cell md:w-[88px] text-xs font-medium text-muted-foreground">
+                    Type
+                  </TableHead>
+                  <TableHead className="w-[162px] lg:w-[176px] text-xs font-medium text-muted-foreground">
+                    Status
+                  </TableHead>
+                  <TableHead className="hidden lg:table-cell lg:w-[144px] text-xs font-medium text-muted-foreground">
+                    Evaluation
+                  </TableHead>
+                  <TableHead className="hidden xl:table-cell xl:w-[132px] text-xs font-medium text-muted-foreground">
+                    Author
+                  </TableHead>
+                  <TableHead className="hidden xl:table-cell xl:w-[88px] text-xs font-medium text-muted-foreground">
+                    Updated
+                  </TableHead>
+                  <TableHead className="w-[44px] px-1.5 sm:pr-4 text-right text-xs font-medium text-muted-foreground">
                     <span className="sr-only">Actions</span>
                   </TableHead>
                 </TableRow>
@@ -288,53 +371,149 @@ export function ChangeSetsPage() {
                 {filteredChanges.map((c) => {
                   const detailHref = `/change-sets/${encodeURIComponent(c.id)}`;
                   const hasNote = Boolean(c.note?.trim());
+                  const explicitVerdictId = c.verdictId?.trim() || null;
+                  const noteVerdictId = !explicitVerdictId ? extractEvalRunIdFromNote(c.note) : null;
+                  const linkedVerdictId = explicitVerdictId ?? noteVerdictId;
+                  const verdictFromNote = Boolean(!explicitVerdictId && noteVerdictId);
+                  const matchedGate = linkedVerdictId ? (gateByRunId.get(linkedVerdictId) ?? null) : null;
+                  const matchedGroup = matchedGate?.measurement_group?.trim()
+                    ? (groupById.get(matchedGate.measurement_group.trim()) ?? null)
+                    : null;
+                  const evalVerdict = matchedGate ? gateVerdict(matchedGate) : null;
+                  const groupChip = matchedGroup ? groupChipMeta(matchedGroup.status) : null;
+                  const statusDetailText = !isDuplicateStatusDetail(c.status, c.detail)
+                    ? c.detail
+                    : statusDetailFallback(c.status);
+                  const evalLoading = Boolean(linkedVerdictId && !matchedGate && gateQuery.loading);
+                  const evalError = Boolean(linkedVerdictId && !matchedGate && gateQuery.error);
+                  const fromNoteSuffix = verdictFromNote ? ' (from note)' : '';
+                  const evalRunHref = linkedVerdictId ? `/evals?run=${encodeURIComponent(linkedVerdictId)}` : '/evals';
+                  const evalTooltip = verdictFromNote
+                    ? "Named in the change's note"
+                    : matchedGroup && groupChip && evalVerdict
+                      ? `Part of ${matchedGroup.groupId}: ${groupChip.label} (child reads ${evalVerdict.label})`
+                      : linkedVerdictId
+                        ? `Open Evals for ${linkedVerdictId}`
+                        : undefined;
+                  const evalInlineNode =
+                    groupChip && matchedGroup ? (
+                      <Link
+                        to={evalRunHref}
+                        className="inline-flex flex-wrap items-center gap-1 hover:opacity-90"
+                        title={evalTooltip}
+                      >
+                        <StatusBadge tone={groupChip.tone}>
+                          {groupChip.label}
+                          {fromNoteSuffix}
+                        </StatusBadge>
+                      </Link>
+                    ) : evalVerdict && linkedVerdictId ? (
+                      <Link to={evalRunHref} className="inline-flex items-center hover:opacity-90" title={evalTooltip}>
+                        <StatusBadge tone={evalVerdict.tone}>
+                          {evalVerdict.label}
+                          {fromNoteSuffix}
+                        </StatusBadge>
+                      </Link>
+                    ) : evalLoading ? (
+                      <span className="text-xs text-muted-foreground">Loading…</span>
+                    ) : evalError ? (
+                      <span className="text-xs text-muted-foreground">Unknown</span>
+                    ) : linkedVerdictId ? (
+                      <Link
+                        to="/evals"
+                        title={
+                          verdictFromNote
+                            ? "Named in the change's note"
+                            : `Run ${linkedVerdictId} has no gate verdict row`
+                        }
+                        className="text-xs text-muted-foreground underline-offset-4 hover:underline"
+                      >
+                        Verdict not found{fromNoteSuffix}
+                      </Link>
+                    ) : (
+                      <span className="inline-flex flex-wrap items-center gap-x-1.5 text-xs text-muted-foreground">
+                        <span>Not measured</span>
+                        <Link to="/evals" className="font-medium text-link underline-offset-4 hover:underline">
+                          Measure
+                        </Link>
+                      </span>
+                    );
                   return (
-                    <TableRow key={c.id} className="border-rule">
-                      <TableCell className="pl-5 py-3 max-w-sm whitespace-normal break-words">
+                    <TableRow key={c.id} className="h-[60px] max-h-16 border-rule" data-testid={`change-row-${c.id}`}>
+                      <TableCell className="pl-3 sm:pl-5 py-1 whitespace-normal align-middle">
                         <Link
                           to={detailHref}
+                          title={hasNote ? c.note : c.id}
                           className={cn(
-                            'text-sm font-medium text-link underline-offset-4 hover:underline',
+                            'block line-clamp-2 text-xs font-medium leading-[16px] text-link underline-offset-4 hover:underline break-words',
                             !hasNote && 'font-mono'
                           )}
                         >
                           {hasNote ? c.note : c.id}
                         </Link>
-                        {hasNote && <div className="font-mono text-xs text-muted-foreground mt-0.5">{c.id}</div>}
+                        {hasNote && (
+                          <div className="font-mono text-xs leading-[14px] text-muted-foreground truncate mt-0.5">
+                            {c.id}
+                          </div>
+                        )}
+                        <div className="lg:hidden mt-1" data-testid={`change-eval-mobile-${c.id}`}>
+                          {evalInlineNode}
+                        </div>
                       </TableCell>
-                      <TableCell className="py-3 whitespace-nowrap">
+                      <TableCell className="hidden md:table-cell py-1 min-w-0 whitespace-nowrap align-middle">
                         <div className="text-xs font-medium text-foreground">
                           {c.upgrade ? (
-                            <Badge variant="outline" className="font-mono text-xs">
-                              release {short(c.tree.release)}
+                            <Badge
+                              variant="outline"
+                              className="font-mono text-xs"
+                              title={`release ${short(c.tree.release)}`}
+                            >
+                              Release
                             </Badge>
                           ) : (
                             'Config'
                           )}
                         </div>
-                        <div className="font-mono text-xs text-muted-foreground mt-0.5">
-                          {short(c.base.inputs)} → {short(c.tree.inputs)}
-                        </div>
                       </TableCell>
-                      <TableCell className="py-3 whitespace-nowrap">
+                      <TableCell className="py-1 min-w-0 whitespace-normal align-middle">
                         <StatusBadge tone={STATUS[c.status].tone}>{STATUS[c.status].label}</StatusBadge>
-                      </TableCell>
-                      <TableCell className="py-3 max-w-md whitespace-normal break-words text-xs text-muted-foreground">
-                        {!isDuplicateStatusDetail(c.status, c.detail) && (
-                          <div className="text-foreground">{c.detail}</div>
-                        )}
-                        {c.nextAction && (
+                        {statusDetailText && (
                           <div
-                            className={cn(
-                              'text-xs text-muted-foreground',
-                              !isDuplicateStatusDetail(c.status, c.detail) && 'mt-0.5'
-                            )}
+                            className="text-xs leading-[14px] text-muted-foreground line-clamp-2 mt-0.5 break-words"
+                            title={c.nextAction ? `${statusDetailText} — Next step: ${c.nextAction}` : statusDetailText}
                           >
-                            <span className="font-medium text-foreground">Next step:</span> {c.nextAction}
+                            {statusDetailText}
                           </div>
                         )}
                       </TableCell>
-                      <TableCell className="pr-5 py-3 text-right whitespace-nowrap">
+                      <TableCell
+                        className="hidden lg:table-cell py-1 min-w-0 whitespace-normal align-middle"
+                        data-testid={`change-eval-${c.id}`}
+                      >
+                        {evalInlineNode}
+                      </TableCell>
+                      <TableCell
+                        className="hidden xl:table-cell py-1 min-w-0 whitespace-nowrap align-middle"
+                        title={c.author ?? undefined}
+                      >
+                        {c.author ? (
+                          <span className="block truncate text-xs text-foreground" title={c.author}>
+                            {c.author}
+                          </span>
+                        ) : (
+                          <span className="text-xs text-muted-foreground">Not recorded</span>
+                        )}
+                      </TableCell>
+                      <TableCell className="hidden xl:table-cell py-1 min-w-0 whitespace-nowrap align-middle">
+                        {c.updatedAt ? (
+                          <span className="text-xs text-muted-foreground tabular-nums" title={utc(c.updatedAt)}>
+                            {ago(c.updatedAt)}
+                          </span>
+                        ) : (
+                          <span className="text-xs text-muted-foreground">Not recorded</span>
+                        )}
+                      </TableCell>
+                      <TableCell className="px-1.5 sm:pr-4 py-1 text-right whitespace-nowrap align-middle">
                         <TableRowOverflowMenu
                           rowLabel={c.id}
                           actions={[

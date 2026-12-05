@@ -116,6 +116,7 @@ describe('MeasurementGroupCard (E8 v2/v3 §3 UI contract + 19:14Z D1–D8)', () 
     expect(html).toContain('P(false approve) ≤ 1.8%');
     expect(html).toContain('P(false block) ≈ 4.5%');
     expect(html).toContain(HIGH_INVALID_TRIAL_WARNING.replace(/'/g, '&#x27;'));
+    expect(html).not.toContain('·');
 
     // Line 1 — Decision (points, never %, seeded frame, re-draw warning, Better caveat, low power note, on-change caveat, D8 neutral token note without Costs more badge)
     const decisionSlice = html.slice(html.indexOf('1. Decision (value):'), html.indexOf('2. Guard:'));
@@ -280,5 +281,35 @@ describe('MeasurementGroupCard (E8 v2/v3 §3 UI contract + 19:14Z D1–D8)', () 
     expect(html).toContain('Group incomplete: guard failed to start; 901 cancelled.');
     expect(html).not.toContain('Approve-eligible');
     expect(html).not.toContain('data-testid="measurement-group-running"');
+  });
+
+  it('WP3.8 §1.1 & §1.2: renders amber Integrity review expired (>7d) badge, subtitle, and Review answers pill on Incomplete child', () => {
+    const summary = combineGroupVerdicts({
+      groupId: 'grp-wp38-exp',
+      rows: [
+        makeChild({
+          run_id: 'job-exp-1',
+          suite_role: 'value',
+          measurement_group_roles: 'value',
+          verdict: 'incomplete',
+          card_verdict: 'incomplete',
+          card_better: 'false',
+          card_incomplete_kinds: 'expired_integrity_review',
+          card_review_provenance: 'human=2,rule=1,expired=1,pending=0',
+        }),
+      ],
+    });
+    expect(summary.status).toBe('incomplete');
+    expect(summary.canApprove).toBe(false);
+    const html = renderToStaticMarkup(<MeasurementGroupCard summary={summary} />);
+    expect(html).toContain('Integrity review expired (&gt;7d)');
+    expect(html).toContain(
+      'Unreviewed integrity flag(s) passed the 7-day window. The run stays Incomplete (blocking baseline promotion and Change Approve) until a reviewer marks each item in Integrity Review and repairs the gate task.'
+    );
+    expect(html).toContain('Review answers:');
+    expect(html).toContain('2 human');
+    expect(html).toContain('1 rule');
+    expect(html).toContain('1 expired');
+    expect(html).toContain('0 pending');
   });
 });

@@ -36,3 +36,23 @@ def run_like_job(tmp_path):
             env={"PATH": os.environ.get("PATH", ""), "HOME": str(tmp_path)},
         )
     return run
+
+
+def synthetic_plan_record(**over) -> dict:
+    """A launchable WP0.6 plan record with synthetic sizing (the planner's own runs are in test_plan_suite.py). `over` replaces top-level
+    fields before the hashes are computed, so a test can build a record that differs in one pre-registered field."""
+    from cap_harbor import plan_suite as ps
+
+    record = {
+        "schema": ps.PLAN_RECORD_SCHEMA, "measure": "pass_rate", "claim": "better", "margin": 0.08,
+        "margin_rationale": "Pre-registered 8-point value bound.",
+        "effect": {"shape": "logit_uniform", "target_gain": 0.05, "target_gain_per_task": None, "c": None, "sd": 0.0},
+        "attempts": 5, "power": 0.80, "alpha": 0.05, "sizing_seed": 20261203, "sample_seed": "6026-12-04-seed",
+        "frame": {"field": "started_at", "requester_type": "USER", "start": "2026-12-01T00:00:00Z", "end": "2026-12-04T00:00:00Z"},
+        "checker_version": None, "judge_version": None, "planned_tasks": 40, "detection_chance": 0.85,
+        "detection_curve": [{"tasks": 20, "chance": 0.5}, {"tasks": 40, "chance": 0.85}], "from_stand_in_pool": False, "calibration_tasks": 20,
+        **over,
+    }
+    record["draw_hash"] = ps.plan_draw_hash(record)
+    record["launch_hash"] = ps.plan_launch_hash(record)
+    return record

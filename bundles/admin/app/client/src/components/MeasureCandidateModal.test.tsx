@@ -1156,6 +1156,15 @@ describe('E5 end-to-end: MeasureCandidateModal <-> real registerActionRoutes (/a
     });
     expect(codexOptionValues).toEqual(['cap_cat.cap_gateway.coding_codex']);
 
+    // Step 7: Codex option is disabled in harness selector, shows unsupported banner, and disables Propose
+    const codexHarnessOption = findElements(
+      jobSelect,
+      (el) => el.tagName === 'OPTION' && reactPropsOf(el)?.value === 'cap_harbor_codex'
+    )[0];
+    expect(Boolean(reactPropsOf(codexHarnessOption)?.disabled)).toBe(true);
+    expect(dom.container.textContent).toContain('Codex does not support 2-arm candidate comparisons yet');
+    expect(isBtnDisabled(findButton(dom.container, 'Propose 2-arm evaluation'))).toBe(true);
+
     mounted.unmount();
   });
 

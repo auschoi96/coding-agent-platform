@@ -2,7 +2,7 @@ import type { DriftCheckSchedule } from '../../../shared/change-types';
 
 export type Tone = 'good' | 'bad' | 'warn' | 'neutral';
 
-const n = (v: unknown): number | null => {
+export const n = (v: unknown): number | null => {
   if (v === null || v === undefined || v === '') return null;
   const x = Number(v);
   return Number.isFinite(x) ? x : null;
@@ -30,7 +30,13 @@ export function pct(v: unknown, digits = 0): string {
 export function ratio(part: unknown, whole: unknown, digits = 1): string {
   const p = n(part);
   const w = n(whole);
-  return p === null || !w ? '—' : `${((p / w) * 100).toFixed(digits)}%`;
+  if (p === null || !w) return '—';
+  const pctVal = (p / w) * 100;
+  if (p < w && Number(pctVal.toFixed(digits)) >= 100) {
+    const cap = digits === 0 ? '99' : (100 - Math.pow(10, -digits)).toFixed(digits);
+    return `${cap}%`;
+  }
+  return `${pctVal.toFixed(digits)}%`;
 }
 
 export function money(v: unknown, currency: string | null = 'USD'): string {
@@ -142,6 +148,54 @@ export function agentLabel(v: string | null | undefined): string {
     .replace(/_/g, ' ');
 }
 
+const HARNESS_DISPLAY_NAMES: Readonly<Record<string, string>> = {
+  CODING_AGENT_CLAUDE_CODE: 'Claude Code',
+  CODING_AGENT_CODEX: 'Codex',
+  CODING_AGENT_COPILOT_CLI: 'Copilot CLI',
+  CODING_AGENT_CURSOR_AGENT: 'Cursor Agent',
+  CODING_AGENT_GEMINI_CLI: 'Gemini CLI',
+  CODING_AGENT_OPENCODE: 'OpenCode',
+  CODING_AGENT_KILO: 'Kilo',
+  CODING_AGENT_PI: 'Pi',
+};
+
+/** Plain display name for a coding-agent harness enum (never raw CODING_AGENT_*). */
+export function formatHarnessDisplayName(v: string | null | undefined): string {
+  if (typeof v !== 'string' || !v.trim()) return '—';
+  const trimmed = v.trim();
+  const known = HARNESS_DISPLAY_NAMES[trimmed.toUpperCase()];
+  if (known) return known;
+  return agentLabel(trimmed)
+    .split(' ')
+    .filter(Boolean)
+    .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+    .join(' ');
+}
+
+/** Shortens a backing model FQN for compact catalog subtitles ("system.ai.databricks-claude-sonnet-5-5" → "claude-sonnet-5-5"). */
+export function shortBackingModel(v: string | null | undefined): string {
+  if (typeof v !== 'string' || !v.trim()) return '—';
+  return v
+    .trim()
+    .replace(/^system\.ai\.databricks-/i, '')
+    .replace(/^system\.ai\./i, '');
+}
+
+/** Formats primary + fallback routing as one plain line ("claude-sonnet-5-5, then claude-sonnet-5"). */
+export function formatRoutingSummary(
+  destinations: readonly string[] | null | undefined,
+  fallbacks: readonly string[] | null | undefined,
+  options?: { healthStatus?: string | null }
+): string {
+  const primary = (destinations ?? []).filter(Boolean).map(shortBackingModel);
+  const fb = (fallbacks ?? []).filter(Boolean).map(shortBackingModel);
+  if (primary.length === 0) {
+    return options?.healthStatus === 'unknown' ? "Couldn't read live routing" : 'Not in live Unity Catalog';
+  }
+  if (fb.length === 0) return primary.join(', ');
+  return `${primary.join(', ')}, then ${fb.join(', ')}`;
+}
+
 // Green for Safe / Better (and legacy improvement). Amber for Inconclusive / No breakage (and legacy no_detectable_change).
 // Red for Worse, Broken, Incomplete (and legacy regression). Grey for No baseline / Not tested.
 export function verdictTone(verdict: string | null | undefined): Tone {
@@ -160,6 +214,7 @@ export interface GateVerdictInput {
   card_better?: string | null;
   card_costs_more?: string | null;
   card_margin?: string | null;
+  card_incomplete_kinds?: string | null;
 }
 
 export interface GateVerdictDisplay {
@@ -301,6 +356,32 @@ export function gateVerdict(row: GateVerdictInput): GateVerdictDisplay {
           label: 'No baseline',
           tone: 'neutral',
           tooltip: 'No earlier baseline run in this slot yet.',
+          costsMore,
+        });
+      }
+      const incKinds =
+        typeof row.card_incomplete_kinds === 'string'
+          ? row.card_incomplete_kinds
+              .split(',')
+              .map((k) => k.trim().toLowerCase())
+              .filter(Boolean)
+          : [];
+      if (incKinds.includes('expired_integrity_review')) {
+        return attach({
+          rung: 'incomplete',
+          label: 'Incomplete',
+          tone: 'warn',
+          tooltip:
+            'Unreviewed integrity flag(s) passed the 7-day window. The run stays Incomplete (blocking baseline promotion and Change Approve) until a reviewer marks each item in Integrity Review and repairs the gate task.',
+          costsMore,
+        });
+      }
+      if (incKinds.includes('awaiting_integrity_review')) {
+        return attach({
+          rung: 'incomplete',
+          label: 'Incomplete',
+          tone: 'warn',
+          tooltip: 'Awaiting integrity review before this run can be judged or approved.',
           costsMore,
         });
       }

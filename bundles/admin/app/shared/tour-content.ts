@@ -122,7 +122,7 @@ export const TOUR_STOPS: readonly TourStop[] = [
     targetSelector: '[data-tour="models"]',
     title: 'Catalog',
     whatItShows:
-      'All four governed parts of your coding-agent setup — Models (with live-versus-repo drift checks and a zero-token add-service form), Tools, versioned Skills, and Harnesses & policy — plus who may call each model service and per-part rollback.',
+      'All four governed parts of your coding-agent setup — Models (with live-versus-repo drift checks, 7-day usage, and a zero-token add-service dialog), Tools, versioned Skills, and Policy — plus who may call each model service and per-part rollback.',
     whyItMatters:
       'You control what appears in developer pickers, which users or groups the gateway allows to send requests, whether live workspace routing matches your saved files, and how to roll back a single part safely.',
     oneThingToDo:
@@ -575,21 +575,21 @@ export const PAGE_PLAIN_COPY: PagePlainCopyMap = {
           title: 'Models',
           to: '/catalog',
           summary:
-            'Add, turn off, restore, or roll back a model service. Next: open Catalog (Models), then click Add model service, Kill / Restore, or Roll back to earlier version.',
+            'Add, turn off, restore, or roll back a model service. Next: open Catalog (Models), then click Add model, or open a service to click Turn off or Roll back to an earlier version.',
         },
         {
           id: 'harnesses',
           title: 'Harnesses, model lists & access',
           to: '/catalog?tab=harnesses',
           summary:
-            'Choose who may use models, which harnesses and models are on, edit harness settings, or offer a `system.ai` model. Next: open Catalog (Harnesses & policy), then click Edit model access, Edit harnesses, Edit models, Edit harness settings, or Offer system.ai model.',
+            'Choose who may use models, which harnesses and models are on, edit harness settings, or offer a `system.ai` model. Next: open Catalog (Policy), then click Edit model access, Edit harnesses, Edit models, Edit settings, or Offer system.ai model.',
         },
         {
           id: 'mcp',
           title: 'Tools (MCP)',
           to: '/catalog?tab=mcp',
           summary:
-            'Add, turn off, or roll back a workspace MCP server. Next: open Catalog (Tools (MCP)), then click Add MCP server, Kill MCP server, or Roll back.',
+            'Add, turn off, or roll back a workspace MCP server. Next: open Catalog (Tools), then click Add tool, Kill MCP server, or Roll back.',
         },
         {
           id: 'skills',

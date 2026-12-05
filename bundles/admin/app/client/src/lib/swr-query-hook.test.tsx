@@ -36,6 +36,7 @@ vi.mock('@/lib/kit', () => ({
 
 import {
   buildSwrCacheKey,
+  parseAnalyticsQueryBody,
   SWR_ENTRY_PREFIX,
   SWR_KEY_PREFIX,
   useSwrAnalyticsQuery,
@@ -313,5 +314,99 @@ describe('useSwrAnalyticsQuery behavioural tests (H1-H6)', () => {
       { requests: 500, succeeded: 490, denied: 0, throttled: null, server_errors: null, failed: null },
     ]);
     hook.unmount();
+  });
+
+  it('U1: revalidate() fires a real POST /api/analytics/query/:key request, updates data + lastSucceededAt on success, and never moves lastSucceededAt on failure', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-05T06:00:00Z'));
+
+    liveState = {
+      data: [{ requests: 100 }],
+      loading: false,
+      error: null,
+      errorCode: null,
+      warehouseStatus: null,
+    };
+
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    const hook = renderSwrHook();
+    await act(async () => {
+      await Promise.resolve();
+    });
+    const initialStamp = hook.current.lastSucceededAt;
+    expect(initialStamp).toBe(new Date('2026-12-05T06:00:00Z').getTime());
+
+    // 1. Successful SSE revalidation at +30s fires real request, updates rows, and advances lastSucceededAt
+    vi.setSystemTime(new Date('2026-12-05T06:00:30Z'));
+    fetchMock.mockResolvedValueOnce(
+      new Response('data: {"type":"result","data":[{"requests":"250"}]}\n\n', {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      })
+    );
+
+    let ok1 = false;
+    await act(async () => {
+      ok1 = (await hook.current.revalidate?.()) ?? false;
+    });
+    expect(ok1).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0]?.[0]).toBe('/api/analytics/query/gateway_24h');
+    expect(hook.current.data).toEqual([{ requests: 250 }]);
+    expect(hook.current.lastSucceededAt).toBe(new Date('2026-12-05T06:00:30Z').getTime());
+
+    // 2. Failed revalidation at +60s returns false and does NOT advance lastSucceededAt
+    vi.setSystemTime(new Date('2026-12-05T06:01:00Z'));
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: 'SQL warehouse timeout' }), {
+        status: 503,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    );
+
+    let ok2 = true;
+    await act(async () => {
+      ok2 = (await hook.current.revalidate?.()) ?? true;
+    });
+    expect(ok2).toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(hook.current.lastSucceededAt).toBe(new Date('2026-12-05T06:00:30Z').getTime());
+
+    hook.unmount();
+  });
+
+  it('parseAnalyticsQueryBody skips AppKit warehouse_status events and : heartbeat comments, and treats code/message-only SSE payloads as errors', () => {
+    const realStream = [
+      'data: {"type":"warehouse_status","status":{"state":"STARTING","elapsedMs":1200}}',
+      '',
+      ': heartbeat',
+      '',
+      'data: {"type":"warehouse_status","status":{"state":"RUNNING","elapsedMs":4500}}',
+      '',
+      ': heartbeat',
+      '',
+      'data: {"type":"result","data":[{"requests":42,"succeeded":40}]}',
+      '',
+    ].join('\n');
+    expect(parseAnalyticsQueryBody(realStream)).toEqual({
+      ok: true,
+      data: [{ requests: 42, succeeded: 40 }],
+    });
+
+    const codeOnlyErr = 'data: {"code":"WAREHOUSE_STOPPED"}\n\n';
+    expect(parseAnalyticsQueryBody(codeOnlyErr)).toEqual({
+      ok: false,
+      error: 'WAREHOUSE_STOPPED',
+      errorCode: 'WAREHOUSE_STOPPED',
+    });
+
+    const msgOnlyErr = 'data: {"message":"Statement timed out"}\n\n';
+    expect(parseAnalyticsQueryBody(msgOnlyErr)).toEqual({
+      ok: false,
+      error: 'Statement timed out',
+      errorCode: null,
+    });
   });
 });

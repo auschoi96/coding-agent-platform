@@ -26,6 +26,7 @@ import { DraftRunWatch } from '@/components/DraftRunWatch';
 import { SkillProposalDetails } from '@/components/SkillProposalDetails';
 import { Failed, Loading } from '@/components/ui';
 import { escapeInvisibleChars, formatDiffValue, KIT_YAML_COMMENTS_DROP_NOTICE } from '@/lib/assistant';
+import { formatHarnessDisplayName } from '@/lib/format';
 import { buildQuickConfirmPayload, buildQuickPreviewPayload, type QuickEditKind } from '@/lib/quick-edit-payloads';
 import {
   HARNESS_SETTING_UNTESTED_WARNING,
@@ -70,6 +71,11 @@ export interface QuickEditInitialState {
   mcpFqn?: string;
   settingKey?: string;
   tracingEnabled?: boolean | null;
+  /** True when tracingEnabled was read cleanly (so null means "Off (not set)"); false/undefined means unknown read. */
+  tracingKnown?: boolean;
+  smartRoutingEnabled?: boolean | null;
+  httpHeaderKeys?: string[];
+  lockAgent?: boolean;
   systemAiModel?: string;
   enabledSkills?: string[];
 }
@@ -138,12 +144,14 @@ function defaultChangeId(kind: QuickEditKind): string {
   return `chg-${slug}-${stamp}`;
 }
 
-function dialogTitleForKind(kind: QuickEditKind): string {
+function dialogTitleForKind(kind: QuickEditKind, service?: string, agent?: string): string {
+  const svc = service?.trim();
+  const ag = agent?.trim();
   switch (kind) {
     case 'kill_model_service':
-      return 'Kill model service';
+      return svc ? `Turn off ${svc}` : 'Turn off model service';
     case 'restore_model_service':
-      return 'Restore model service';
+      return svc ? `Turn on ${svc}` : 'Turn on model service';
     case 'set_model_service_users':
       return 'Edit model service access';
     case 'set_harness_models':
@@ -153,7 +161,7 @@ function dialogTitleForKind(kind: QuickEditKind): string {
     case 'set_harnesses':
       return 'Edit harnesses';
     case 'set_harness_settings':
-      return 'Edit harness settings';
+      return ag ? `Edit ${formatHarnessDisplayName(ag)} settings` : 'Edit harness settings';
     case 'add_mcp_server':
       return 'Add MCP server';
     case 'remove_mcp_server':
@@ -222,7 +230,9 @@ export function QuickEditDraftDialog({
   const [settingKey, setSettingKey] = useState(initial?.settingKey ?? 'http_headers');
   const [settingClear, setSettingClear] = useState(false);
   const [settingValueText, setSettingValueText] = useState('{}');
-  const [tracingEnabled, setTracingEnabled] = useState(initial?.tracingEnabled === true);
+  const [tracingEnabled, setTracingEnabled] = useState<boolean | null>(
+    typeof initial?.tracingEnabled === 'boolean' ? initial.tracingEnabled : null
+  );
   const [mcpFqn, setMcpFqn] = useState(initial?.mcpFqn ?? '');
   const [mcpServicesMenu, setMcpServicesMenu] = useState<McpServiceOption[]>(initialMcpServices);
   const [mcpServicesWarning, setMcpServicesWarning] = useState<string | null>(initialMcpServicesWarning);
@@ -292,10 +302,10 @@ export function QuickEditDraftDialog({
             .join('\n')
         : ''
     );
-    setSettingKey(initial.settingKey ?? 'http_headers');
+    setSettingKey(initial.settingKey ?? (initial.agent ? 'tracing' : 'http_headers'));
     setSettingClear(false);
     setSettingValueText('{}');
-    setTracingEnabled(initial.tracingEnabled === true);
+    setTracingEnabled(typeof initial.tracingEnabled === 'boolean' ? initial.tracingEnabled : null);
     setMcpFqn(initial.mcpFqn ?? '');
     setMcpServicesMenu([]);
     setMcpServicesWarning(null);
@@ -353,9 +363,9 @@ export function QuickEditDraftDialog({
         if (initial.kind === 'set_harness_settings' || initial.kind === 'offer_system_ai_model') {
           const targetAgent = initial.agent || ctx.harnessAgents[0]?.agent || 'CODING_AGENT_CLAUDE_CODE';
           if (!initial.agent) setAgent(targetAgent);
-          if (initial.kind === 'set_harness_settings' && initial.tracingEnabled === undefined) {
+          if (initial.kind === 'set_harness_settings' && initial.tracingEnabled == null) {
             const matched = ctx.harnessAgents.find((a) => a.agent === targetAgent);
-            setTracingEnabled(matched?.tracingEnabled === true);
+            setTracingEnabled(typeof matched?.tracingEnabled === 'boolean' ? matched.tracingEnabled : null);
           }
         }
         if (initial.kind === 'remove_mcp_server' && !initial.mcpFqn && ctx.mcpServers && ctx.mcpServers.length > 0) {
@@ -396,7 +406,14 @@ export function QuickEditDraftDialog({
     return context.killableServices.filter((s) => !killedSet.has(s));
   }, [context, kind, service]);
 
+  const tracingChoiceRequired =
+    kind === 'set_harness_settings' && settingKey === 'tracing' && !settingClear && tracingEnabled === null;
+
   const handlePreview = async () => {
+    if (tracingChoiceRequired) {
+      setError({ message: 'Choose On or Off for tracing before previewing a diff.', nextAction: null });
+      return;
+    }
     setError(null);
     setPreviewLoading(true);
     try {
@@ -421,7 +438,7 @@ export function QuickEditDraftDialog({
         settingClear,
         settingValueText:
           kind === 'set_harness_settings' && settingKey === 'tracing' && !settingClear
-            ? JSON.stringify({ enabled: tracingEnabled })
+            ? JSON.stringify({ enabled: tracingEnabled === true })
             : settingValueText,
         mcpFqn,
         systemAiModel,
@@ -525,13 +542,20 @@ export function QuickEditDraftDialog({
     setRemovePrincipals((prev) => (prev.includes(p) ? prev.filter((x) => x !== p) : [...prev, p]));
   };
 
+  const errorTitle =
+    kind === 'kill_model_service'
+      ? 'Turn-off refused'
+      : kind === 'restore_model_service'
+        ? 'Restore refused'
+        : undefined;
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="sm:max-w-2xl max-h-[85vh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <FilePlus2 className="size-4 text-primary" />
-            <span>{dialogTitleForKind(kind)}</span>
+            <span>{dialogTitleForKind(kind, service, agent)}</span>
           </DialogTitle>
           <DialogDescription>
             Drafts a validated change set via <code>cap-draft-change</code>. You still review, approve, and apply it on
@@ -729,7 +753,7 @@ export function QuickEditDraftDialog({
             )}
             <SkillProposalDetails proposal={proposal} />
 
-            {error && <Failed error={error.message} nextAction={error.nextAction} />}
+            {error && <Failed title={errorTitle} error={error.message} nextAction={error.nextAction} />}
 
             <DialogFooter className="gap-2 sm:justify-between">
               <Button
@@ -767,51 +791,58 @@ export function QuickEditDraftDialog({
             {contextLoading && <Loading rows={1} />}
 
             {(kind === 'kill_model_service' || kind === 'restore_model_service') && (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="space-y-1.5">
-                  <Label htmlFor="quick-kill-action">Action</Label>
-                  <Select
-                    value={kind}
-                    onValueChange={(val) => {
-                      const next = val as QuickEditKind;
-                      setKind(next);
-                      setChangeId(defaultChangeId(next));
-                      setError(null);
-                    }}
-                  >
-                    <SelectTrigger id="quick-kill-action">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="kill_model_service">Kill model service</SelectItem>
-                      <SelectItem value="restore_model_service">Restore model service</SelectItem>
-                    </SelectContent>
-                  </Select>
-                </div>
-                <div className="space-y-1.5">
-                  <Label htmlFor="quick-service-name">Model service (short name)</Label>
-                  {serviceOptions.length > 0 ? (
-                    <Select value={service} onValueChange={setService}>
-                      <SelectTrigger id="quick-service-name">
-                        <SelectValue placeholder="Select a service" />
+              <div className="space-y-3">
+                <p className="text-xs text-muted-foreground" data-testid="quick-kill-consequence">
+                  {kind === 'kill_model_service'
+                    ? 'Turning off this model service stops every coding-agent call to it once applied; restore it anytime from Catalog with Turn on.'
+                    : 'Turning on this model service allows coding-agent calls to it again once applied.'}
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="space-y-1.5">
+                    <Label htmlFor="quick-kill-action">Action</Label>
+                    <Select
+                      value={kind}
+                      onValueChange={(val) => {
+                        const next = val as QuickEditKind;
+                        setKind(next);
+                        setChangeId(defaultChangeId(next));
+                        setError(null);
+                      }}
+                    >
+                      <SelectTrigger id="quick-kill-action">
+                        <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
-                        {serviceOptions.map((s) => (
-                          <SelectItem key={s} value={s}>
-                            {s}
-                          </SelectItem>
-                        ))}
+                        <SelectItem value="kill_model_service">Turn off model service</SelectItem>
+                        <SelectItem value="restore_model_service">Turn on model service</SelectItem>
                       </SelectContent>
                     </Select>
-                  ) : (
-                    <Input
-                      id="quick-service-name"
-                      value={service}
-                      onChange={(e) => setService(e.target.value)}
-                      placeholder="e.g. coding_fast or cap_assistant"
-                      className="font-mono text-xs"
-                    />
-                  )}
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="quick-service-name">Model service (short name)</Label>
+                    {serviceOptions.length > 0 ? (
+                      <Select value={service} onValueChange={setService}>
+                        <SelectTrigger id="quick-service-name">
+                          <SelectValue placeholder="Select a service" />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {serviceOptions.map((s) => (
+                            <SelectItem key={s} value={s}>
+                              {s}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    ) : (
+                      <Input
+                        id="quick-service-name"
+                        value={service}
+                        onChange={(e) => setService(e.target.value)}
+                        placeholder="e.g. coding_fast or cap_assistant"
+                        className="font-mono text-xs"
+                      />
+                    )}
+                  </div>
                 </div>
               </div>
             )}
@@ -921,7 +952,7 @@ export function QuickEditDraftDialog({
                     {['CODING_AGENT_CLAUDE_CODE', 'CODING_AGENT_CODEX'].map((h) => {
                       const checked = selectedHarnesses.includes(h);
                       return (
-                        <label key={h} className="flex items-center gap-2 text-xs font-mono cursor-pointer">
+                        <label key={h} className="flex items-center gap-2 text-xs cursor-pointer">
                           <Checkbox
                             checked={checked}
                             onCheckedChange={() => {
@@ -930,7 +961,7 @@ export function QuickEditDraftDialog({
                               );
                             }}
                           />
-                          <span>{h}</span>
+                          <span className="font-medium text-foreground">{formatHarnessDisplayName(h)}</span>
                         </label>
                       );
                     })}
@@ -945,7 +976,7 @@ export function QuickEditDraftDialog({
                     <SelectContent>
                       {['CODING_AGENT_CLAUDE_CODE', 'CODING_AGENT_CODEX'].map((h) => (
                         <SelectItem key={h} value={h}>
-                          {h}
+                          {formatHarnessDisplayName(h)}
                         </SelectItem>
                       ))}
                     </SelectContent>
@@ -954,110 +985,181 @@ export function QuickEditDraftDialog({
               </div>
             )}
 
-            {kind === 'set_harness_settings' && (
-              <div className="space-y-3">
-                {settingKey === 'tracing' ? (
-                  <Alert className="border-border bg-muted/40 py-2">
-                    <AlertTitle className="text-xs font-semibold">Tracing</AlertTitle>
-                    <AlertDescription className="text-xs">
-                      Stores prompts, tool I/O, and replies in the workspace trace table: Claude Code via{' '}
-                      <code>ug claude</code> (not bare <code>claude</code>), every Codex session (<code>ug codex</code>,
-                      bare <code>codex</code>, and the Codex app); Copilot CLI isn&apos;t traced on this kit&apos;s{' '}
-                      <code>ug</code> release. {HARNESS_TRACING_METASTORE_WARNING}
-                    </AlertDescription>
-                  </Alert>
-                ) : (
-                  <Alert className="border-warning/50 bg-warning/10 py-2">
-                    <AlertTriangle className="size-4 text-warning-foreground" />
-                    <AlertTitle className="text-xs font-semibold">Experimental / Untested Setting</AlertTitle>
-                    <AlertDescription className="text-[11px] space-y-1">
-                      <p>{HARNESS_SETTING_UNTESTED_WARNING}</p>
-                    </AlertDescription>
-                  </Alert>
-                )}
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div className="space-y-1.5">
-                    <Label htmlFor="quick-setting-agent">Harness</Label>
-                    <Select
-                      value={agent}
-                      onValueChange={(next) => {
-                        setAgent(next);
-                        const matched = context?.harnessAgents.find((a) => a.agent === next);
-                        if (matched) setTracingEnabled(matched.tracingEnabled === true);
-                      }}
-                    >
-                      <SelectTrigger id="quick-setting-agent">
-                        <SelectValue placeholder="Select harness" />
-                      </SelectTrigger>
-                      <SelectContent>
-                        {(context?.harnessAgents.length
-                          ? context.harnessAgents.map((a) => a.agent)
-                          : ['CODING_AGENT_CLAUDE_CODE', 'CODING_AGENT_CODEX']
-                        ).map((h) => (
-                          <SelectItem key={h} value={h}>
-                            {h}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  </div>
-                  <div className="space-y-1.5">
-                    <Label htmlFor="quick-setting-key">Setting key</Label>
-                    <Select value={settingKey} onValueChange={setSettingKey}>
-                      <SelectTrigger id="quick-setting-key">
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="http_headers">http_headers</SelectItem>
-                        <SelectItem value="smart_routing">smart_routing</SelectItem>
-                        <SelectItem value="tracing">tracing</SelectItem>
-                        <SelectItem value="agent_native_config">agent_native_config</SelectItem>
-                      </SelectContent>
-                    </Select>
-                  </div>
-                </div>
-                <label className="flex items-center gap-2 text-xs cursor-pointer">
-                  <Checkbox checked={settingClear} onCheckedChange={(c) => setSettingClear(Boolean(c))} />
-                  <span>Clear this setting from the harness config</span>
-                </label>
-                {!settingClear &&
-                  (settingKey === 'tracing' ? (
-                    <div className="space-y-1.5" data-testid="quick-tracing-control">
-                      <Label htmlFor="quick-tracing-enabled">Tracing</Label>
-                      <Select
-                        value={tracingEnabled ? 'true' : 'false'}
-                        onValueChange={(v) => setTracingEnabled(v === 'true')}
+            {kind === 'set_harness_settings' &&
+              (() => {
+                const matchedCtx = context?.harnessAgents.find((a) => a.agent === agent);
+                const currentTracing: boolean | null =
+                  matchedCtx && typeof matchedCtx.tracingEnabled === 'boolean'
+                    ? matchedCtx.tracingEnabled
+                    : initial?.agent === agent && typeof initial.tracingEnabled === 'boolean'
+                      ? initial.tracingEnabled
+                      : null;
+                const currentTracingKnown =
+                  currentTracing !== null ||
+                  Boolean(matchedCtx) ||
+                  (initial?.agent === agent && initial.tracingKnown === true);
+                const currentSmartRouting = initial?.agent === agent ? (initial.smartRoutingEnabled ?? null) : null;
+                const currentHeaderKeys = initial?.agent === agent ? (initial.httpHeaderKeys ?? []) : [];
+                return (
+                  <div className="space-y-3" data-testid="quick-harness-settings-form">
+                    {agent && (
+                      <div
+                        data-testid="quick-harness-current-settings"
+                        className="rounded-md border border-border bg-muted/30 px-3 py-2 text-xs space-y-1"
                       >
-                        <SelectTrigger id="quick-tracing-enabled">
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="true">On</SelectItem>
-                          <SelectItem value="false">Off</SelectItem>
-                        </SelectContent>
-                      </Select>
+                        <div className="font-semibold text-foreground">
+                          Current settings for {formatHarnessDisplayName(agent)}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-muted-foreground">
+                          <span>
+                            Tracing:{' '}
+                            <strong className="text-foreground" data-testid="quick-current-tracing-value">
+                              {currentTracing === true
+                                ? 'On'
+                                : currentTracing === false
+                                  ? 'Off'
+                                  : currentTracingKnown
+                                    ? 'Off (not set)'
+                                    : 'Unknown'}
+                            </strong>
+                          </span>
+                          <span>
+                            Smart routing:{' '}
+                            <strong className="text-foreground">
+                              {currentSmartRouting === null ? 'Default' : currentSmartRouting ? 'On' : 'Off'}
+                            </strong>
+                          </span>
+                          {currentHeaderKeys.length > 0 && (
+                            <span>
+                              Header keys:{' '}
+                              <code className="font-mono text-foreground">{currentHeaderKeys.join(', ')}</code>
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                    {settingKey === 'tracing' ? (
+                      <Alert className="border-border bg-muted/40 py-2">
+                        <AlertTitle className="text-xs font-semibold">Tracing</AlertTitle>
+                        <AlertDescription className="text-xs">
+                          Stores prompts, tool I/O, and replies in the workspace trace table: Claude Code via{' '}
+                          <code>ug claude</code> (not bare <code>claude</code>), every Codex session (
+                          <code>ug codex</code>, bare <code>codex</code>, and the Codex app); Copilot CLI isn&apos;t
+                          traced on this kit&apos;s <code>ug</code> release. {HARNESS_TRACING_METASTORE_WARNING}
+                        </AlertDescription>
+                      </Alert>
+                    ) : (
+                      <Alert className="border-warning/50 bg-warning/10 py-2">
+                        <AlertTriangle className="size-4 text-warning-foreground" />
+                        <AlertTitle className="text-xs font-semibold">Experimental / Untested Setting</AlertTitle>
+                        <AlertDescription className="text-xs space-y-1">
+                          <p>{HARNESS_SETTING_UNTESTED_WARNING}</p>
+                        </AlertDescription>
+                      </Alert>
+                    )}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div className="space-y-1.5">
+                        <Label htmlFor="quick-setting-agent">Harness</Label>
+                        {initial?.lockAgent && agent ? (
+                          <div
+                            id="quick-setting-agent"
+                            data-testid="quick-setting-agent-locked"
+                            className="flex h-9 items-center rounded-md border border-border bg-muted/35 px-3 text-xs font-medium text-foreground"
+                          >
+                            {formatHarnessDisplayName(agent)}
+                          </div>
+                        ) : (
+                          <Select
+                            value={agent}
+                            onValueChange={(next) => {
+                              setAgent(next);
+                              const matched = context?.harnessAgents.find((a) => a.agent === next);
+                              setTracingEnabled(
+                                typeof matched?.tracingEnabled === 'boolean' ? matched.tracingEnabled : null
+                              );
+                            }}
+                          >
+                            <SelectTrigger id="quick-setting-agent">
+                              <SelectValue placeholder="Select harness" />
+                            </SelectTrigger>
+                            <SelectContent>
+                              {(context?.harnessAgents.length
+                                ? context.harnessAgents.map((a) => a.agent)
+                                : ['CODING_AGENT_CLAUDE_CODE', 'CODING_AGENT_CODEX']
+                              ).map((h) => (
+                                <SelectItem key={h} value={h}>
+                                  {formatHarnessDisplayName(h)}
+                                </SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                        )}
+                      </div>
+                      <div className="space-y-1.5">
+                        <Label htmlFor="quick-setting-key">Setting</Label>
+                        <Select value={settingKey} onValueChange={setSettingKey}>
+                          <SelectTrigger id="quick-setting-key">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="tracing">Tracing</SelectItem>
+                            <SelectItem value="smart_routing">Smart routing</SelectItem>
+                            <SelectItem value="http_headers">HTTP headers</SelectItem>
+                            <SelectItem value="agent_native_config">Agent native config</SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </div>
                     </div>
-                  ) : (
-                    <div className="space-y-1.5">
-                      <Label htmlFor="quick-setting-value">JSON object value</Label>
-                      <Textarea
-                        id="quick-setting-value"
-                        value={settingValueText}
-                        onChange={(e) => setSettingValueText(e.target.value)}
-                        rows={4}
-                        className="font-mono text-xs"
-                        placeholder={
-                          settingKey === 'agent_native_config'
-                            ? agent === 'CODING_AGENT_CODEX'
-                              ? '{"codex": {"config": {"features": {"fast_mode": true}}}}'
-                              : '{"claude_code": {"managed_settings": {"cleanupPeriodDays": 14}}}'
-                            : '{"X-Custom-Header": "value"}'
-                        }
-                      />
-                    </div>
-                  ))}
-              </div>
-            )}
+                    <label className="flex items-center gap-2 text-xs cursor-pointer">
+                      <Checkbox checked={settingClear} onCheckedChange={(c) => setSettingClear(Boolean(c))} />
+                      <span>Clear this setting from the harness config</span>
+                    </label>
+                    {!settingClear &&
+                      (settingKey === 'tracing' ? (
+                        <div className="space-y-1.5" data-testid="quick-tracing-control">
+                          <Label htmlFor="quick-tracing-enabled">Tracing</Label>
+                          <Select
+                            value={tracingEnabled === true ? 'true' : tracingEnabled === false ? 'false' : ''}
+                            onValueChange={(v) => setTracingEnabled(v === 'true' ? true : v === 'false' ? false : null)}
+                          >
+                            <SelectTrigger id="quick-tracing-enabled">
+                              <SelectValue placeholder="Choose On or Off" />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="true">On</SelectItem>
+                              <SelectItem value="false">Off</SelectItem>
+                            </SelectContent>
+                          </Select>
+                          {tracingEnabled === null && (
+                            <p className="text-xs text-muted-foreground" data-testid="quick-tracing-choose-prompt">
+                              {currentTracingKnown
+                                ? 'Tracing is not set yet. Choose On or Off before previewing a diff.'
+                                : 'Current tracing state is unknown. Choose On or Off before previewing a diff.'}
+                            </p>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="space-y-1.5">
+                          <Label htmlFor="quick-setting-value">JSON object value</Label>
+                          <Textarea
+                            id="quick-setting-value"
+                            value={settingValueText}
+                            onChange={(e) => setSettingValueText(e.target.value)}
+                            rows={4}
+                            className="font-mono text-xs"
+                            placeholder={
+                              settingKey === 'agent_native_config'
+                                ? agent === 'CODING_AGENT_CODEX'
+                                  ? '{"codex": {"config": {"features": {"fast_mode": true}}}}'
+                                  : '{"claude_code": {"managed_settings": {"cleanupPeriodDays": 14}}}'
+                                : '{"X-Custom-Header": "value"}'
+                            }
+                          />
+                        </div>
+                      ))}
+                  </div>
+                );
+              })()}
 
             {kind === 'add_mcp_server' && (
               <div className="space-y-3">
@@ -1311,7 +1413,7 @@ export function QuickEditDraftDialog({
                           : ['CODING_AGENT_CLAUDE_CODE', 'CODING_AGENT_CODEX']
                         ).map((h) => (
                           <SelectItem key={h} value={h}>
-                            {h}
+                            {formatHarnessDisplayName(h)}
                           </SelectItem>
                         ))}
                       </SelectContent>
@@ -1382,7 +1484,7 @@ export function QuickEditDraftDialog({
               </div>
             </div>
 
-            {error && <Failed error={error.message} nextAction={error.nextAction} />}
+            {error && <Failed title={errorTitle} error={error.message} nextAction={error.nextAction} />}
 
             <DialogFooter>
               <Button type="button" variant="outline" size="sm" onClick={() => onOpenChange(false)}>
@@ -1392,7 +1494,7 @@ export function QuickEditDraftDialog({
                 type="button"
                 size="sm"
                 variant={kind === 'offer_system_ai_model' ? 'destructive' : 'default'}
-                disabled={previewLoading || (kind === 'offer_system_ai_model' && !formRiskAck)}
+                disabled={previewLoading || tracingChoiceRequired || (kind === 'offer_system_ai_model' && !formRiskAck)}
                 onClick={() => void handlePreview()}
               >
                 {previewLoading ? 'Computing diff…' : 'Preview diff'}

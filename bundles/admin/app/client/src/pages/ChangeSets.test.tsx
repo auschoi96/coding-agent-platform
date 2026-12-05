@@ -7,15 +7,56 @@ const analyticsQueryState = new Map<string, { data: unknown[] | null; loading: b
 
 vi.mock('@databricks/appkit-ui/react', () => {
   const passthrough = (tag: 'div' | 'span' | 'table' | 'thead' | 'tbody' | 'tr' | 'th' | 'td') => {
-    function MockUi({ children }: { children?: ReactNode; [k: string]: unknown }) {
-      if (tag === 'span') return <span>{children}</span>;
-      if (tag === 'table') return <table>{children}</table>;
-      if (tag === 'thead') return <thead>{children}</thead>;
-      if (tag === 'tbody') return <tbody>{children}</tbody>;
-      if (tag === 'tr') return <tr>{children}</tr>;
-      if (tag === 'th') return <th>{children}</th>;
-      if (tag === 'td') return <td>{children}</td>;
-      return <div>{children}</div>;
+    function MockUi({ children, ...rest }: { children?: ReactNode; [k: string]: unknown }) {
+      const testId = typeof rest['data-testid'] === 'string' ? rest['data-testid'] : undefined;
+      const cls = typeof rest.className === 'string' ? rest.className : undefined;
+      if (tag === 'span')
+        return (
+          <span data-testid={testId} className={cls}>
+            {children}
+          </span>
+        );
+      if (tag === 'table')
+        return (
+          <table data-testid={testId} className={cls}>
+            {children}
+          </table>
+        );
+      if (tag === 'thead')
+        return (
+          <thead data-testid={testId} className={cls}>
+            {children}
+          </thead>
+        );
+      if (tag === 'tbody')
+        return (
+          <tbody data-testid={testId} className={cls}>
+            {children}
+          </tbody>
+        );
+      if (tag === 'tr')
+        return (
+          <tr data-testid={testId} className={cls}>
+            {children}
+          </tr>
+        );
+      if (tag === 'th')
+        return (
+          <th data-testid={testId} className={cls}>
+            {children}
+          </th>
+        );
+      if (tag === 'td')
+        return (
+          <td data-testid={testId} className={cls}>
+            {children}
+          </td>
+        );
+      return (
+        <div data-testid={testId} className={cls}>
+          {children}
+        </div>
+      );
     }
     return MockUi;
   };
@@ -90,9 +131,10 @@ vi.mock('@databricks/appkit-ui/react', () => {
 });
 
 const mockLocation = { pathname: '/changes', search: '?view=change-sets', hash: '' };
+const mockNavigate = vi.fn();
 
 vi.mock('react-router', () => ({
-  useNavigate: () => vi.fn(),
+  useNavigate: () => mockNavigate,
   useLocation: () => mockLocation,
   Link: ({
     children,
@@ -105,7 +147,13 @@ vi.mock('react-router', () => ({
     onClick?: () => void;
     [k: string]: unknown;
   }) => (
-    <a href={to} onClick={onClick} data-testid={rest['data-testid'] as string | undefined}>
+    <a
+      href={to}
+      onClick={onClick}
+      title={typeof rest.title === 'string' ? rest.title : undefined}
+      className={typeof rest.className === 'string' ? rest.className : undefined}
+      data-testid={rest['data-testid'] as string | undefined}
+    >
       {children}
     </a>
   ),
@@ -885,7 +933,8 @@ describe('ChangeSetsPage SWR caching', () => {
 
     const listCard = findByTestId(dom.container, 'change-sets-list-card');
     expect(listCard).not.toBeNull();
-    expect(listCard!.textContent).toContain('Approved, ready to apply');
+    expect(listCard!.textContent).toContain('Approved');
+    expect(listCard!.textContent).toContain('Ready to apply');
     expect(listCard!.textContent).toContain('Ready for approval');
     expect(listCard!.textContent).toContain('Applied');
     expect(listCard!.textContent).not.toContain('approved: apply it');
@@ -956,5 +1005,290 @@ describe('ChangeSetsPage SWR caching', () => {
     } finally {
       mockLocation.hash = '';
     }
+  });
+
+  it('Step 5b (Kit §9.5): renders Evaluation (verdict chip or Not measured + Measure), Author, Updated, 64px rows, Lava tab underline, and syncs ?tab= in URL', async () => {
+    mockNavigate.mockClear();
+    mockLocation.search = '?view=change-sets&tab=needs_review';
+    analyticsQueryState.set('gate_results', {
+      data: [
+        {
+          run_id: 'job-9001',
+          suite: 'suites/own-work.yaml',
+          verdict: 'improvement',
+          card_verdict: 'safe',
+          card_better: 'true',
+          card_costs_more: 'false',
+          gated_at: '2026-12-05T04:00:00Z',
+        },
+      ],
+      loading: false,
+      error: null,
+    });
+
+    const list: ChangeList = {
+      user: 'alice@example.com',
+      problem: null,
+      changes: [
+        {
+          id: 'chg-eval-1',
+          base: { release: 'v1.0.0', inputs: '111111111111' },
+          tree: { release: 'v1.0.0', inputs: '222222222222' },
+          note: 'Raise model fallback (job-9001)',
+          upgrade: false,
+          status: 'planned',
+          detail: 'Ready for approval',
+          author: 'bob@example.com',
+          updatedAt: '2026-12-05T04:15:00Z',
+          verdictId: 'job-9001',
+        },
+        {
+          id: 'chg-unmeasured-1',
+          base: { release: 'v1.0.0', inputs: '111111111111' },
+          tree: { release: 'v1.0.0', inputs: '333333333333' },
+          note: 'Adjust rate limit',
+          upgrade: false,
+          status: 'planned',
+          detail: 'Ready for approval',
+          author: 'carol@example.com',
+          updatedAt: '2026-12-05T03:00:00Z',
+          verdictId: null,
+        },
+        {
+          id: 'chg-shipped-2',
+          base: { release: 'v1.0.0', inputs: '000000000000' },
+          tree: { release: 'v1.0.0', inputs: '111111111111' },
+          note: 'Already shipped',
+          upgrade: false,
+          status: 'applied',
+          detail: 'Applied',
+          author: 'dave@example.com',
+          updatedAt: '2026-12-04T10:00:00Z',
+          verdictId: null,
+        },
+      ],
+    };
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() =>
+        Promise.resolve(
+          new Response(JSON.stringify(list), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        )
+      )
+    );
+
+    try {
+      const mounted = mountReact(
+        <AssistantAvailabilityProvider initialStatus="unavailable">
+          <ChangeSetsPage />
+        </AssistantAvailabilityProvider>,
+        dom.container
+      );
+      await flushMicrotasks();
+
+      // Starts on ?tab=needs_review from URL (excludes Already shipped)
+      const needsReviewTab = findByTestId(dom.container, 'change-sets-tab-needs_review');
+      expect(needsReviewTab?.getAttribute?.('aria-selected')).toBe('true');
+      expect(needsReviewTab?.getAttribute?.('class') ?? '').toContain('border-brand');
+
+      const table = findByTestId(dom.container, 'change-sets-table');
+      expect(table).not.toBeNull();
+      const text = table!.textContent ?? '';
+      expect(text).toContain('Evaluation');
+      expect(text).toContain('Author');
+      expect(text).toContain('Updated');
+      expect(text).toContain('bob@example.com');
+      expect(text).toContain('carol@example.com');
+      expect(text).not.toContain('Already shipped');
+
+      // Measured row renders verdict chip; unmeasured row renders "Not measured" + Measure link
+      expect(findByTestId(dom.container, 'change-eval-chg-eval-1')?.textContent).toContain('Better');
+      const unmeasuredEval = findByTestId(dom.container, 'change-eval-chg-unmeasured-1');
+      expect(unmeasuredEval?.textContent).toContain('Not measured');
+      expect(unmeasuredEval?.textContent).toContain('Measure');
+
+      // Rows are capped at 64px (max-h-16)
+      const evalRow = findByTestId(dom.container, 'change-row-chg-eval-1');
+      expect(evalRow?.getAttribute?.('class') ?? '').toContain('max-h-16');
+
+      // Clicking Shipped updates URL search to ?view=change-sets&tab=shipped via navigate
+      clickNode(findByTestId(dom.container, 'change-sets-tab-shipped'));
+      expect(mockNavigate).toHaveBeenCalledWith(
+        { pathname: '/changes', search: '?view=change-sets&tab=shipped', hash: '' },
+        { replace: true }
+      );
+      expect(findByTestId(dom.container, 'change-sets-table')?.textContent).toContain('Already shipped');
+
+      mounted.unmount();
+    } finally {
+      mockLocation.search = '?view=change-sets';
+    }
+  });
+
+  it('Step 5b 4c L1 + shoulds: drops inputs-a->inputs-b from Type, uses table-fixed + line-clamp-2, renders Verdict not found, note-inferred tooltip, grouped Blocked chip over child Better, and links to /evals', async () => {
+    mockLocation.search = '?view=change-sets';
+    analyticsQueryState.set('gate_results', {
+      data: [
+        {
+          run_id: 'job-grp-val',
+          suite: 'suites/value.yaml',
+          suite_role: 'value',
+          measurement_group: 'grp-blocked-99',
+          measurement_group_roles: 'value,guard',
+          verdict: 'improvement',
+          card_verdict: 'safe',
+          card_better: 'true',
+          card_costs_more: 'false',
+          gated_at: '2026-12-05T04:00:00Z',
+        },
+        {
+          run_id: 'job-grp-grd',
+          suite: 'suites/guard.yaml',
+          suite_role: 'guard',
+          measurement_group: 'grp-blocked-99',
+          measurement_group_roles: 'value,guard',
+          verdict: 'regression',
+          card_verdict: 'worse',
+          card_better: 'false',
+          card_costs_more: 'false',
+          gated_at: '2026-12-05T04:01:00Z',
+        },
+        {
+          run_id: 'job-77001',
+          suite: 'suites/own-work.yaml',
+          verdict: 'no_detectable_change',
+          card_verdict: 'safe',
+          card_better: 'false',
+          card_costs_more: 'false',
+          gated_at: '2026-12-05T04:02:00Z',
+        },
+      ],
+      loading: false,
+      error: null,
+    });
+
+    const list: ChangeList = {
+      user: 'alice@example.com',
+      problem: null,
+      changes: [
+        {
+          id: 'chg-grouped-1',
+          base: { release: 'v1.0.0', inputs: 'aaaa1111bbbb' },
+          tree: { release: 'v1.0.0', inputs: 'cccc2222dddd' },
+          note: 'Candidate model with blocked guard',
+          upgrade: false,
+          status: 'planned',
+          detail: 'Planned by run 101; waiting for review',
+          author: 'alice@example.com',
+          updatedAt: '2026-12-05T04:15:00Z',
+          verdictId: 'job-grp-val',
+        },
+        {
+          id: 'chg-note-inferred',
+          base: { release: 'v1.0.0', inputs: 'aaaa1111bbbb' },
+          tree: { release: 'v1.0.0', inputs: 'eeee3333ffff' },
+          note: 'Measured in job-77001 before rollout',
+          upgrade: false,
+          status: 'planned',
+          detail: 'Ready for approval',
+          author: 'bob@example.com',
+          updatedAt: '2026-12-05T04:10:00Z',
+          verdictId: null,
+        },
+        {
+          id: 'chg-missing-verdict',
+          base: { release: 'v1.0.0', inputs: 'aaaa1111bbbb' },
+          tree: { release: 'v1.0.0', inputs: '999988887777' },
+          note: 'Linked to missing run',
+          upgrade: false,
+          status: 'planned',
+          detail: 'Ready for approval',
+          author: 'carol@example.com',
+          updatedAt: '2026-12-05T04:05:00Z',
+          verdictId: 'job-missing-404',
+        },
+      ],
+    };
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() =>
+        Promise.resolve(
+          new Response(JSON.stringify(list), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        )
+      )
+    );
+
+    const mounted = mountReact(
+      <AssistantAvailabilityProvider initialStatus="unavailable">
+        <ChangeSetsPage />
+      </AssistantAvailabilityProvider>,
+      dom.container
+    );
+    await flushMicrotasks();
+
+    const table = findByTestId(dom.container, 'change-sets-table');
+    expect(table).not.toBeNull();
+    // L1: table-fixed layout, no inputs-a -> inputs-b digest arrow in Type
+    expect(table!.getAttribute?.('class') ?? '').toContain('table-fixed');
+    expect(table!.textContent ?? '').not.toContain('aaaa1111');
+    expect(table!.textContent ?? '').not.toContain('cccc2222');
+
+    // Grouped run leads with Blocked group status, NEVER bare child "Better", and deep-links to /evals?run=
+    const groupedCell = findByTestId(dom.container, 'change-eval-chg-grouped-1');
+    expect(groupedCell?.textContent).toContain('Blocked');
+    expect(groupedCell?.textContent).not.toContain('Better');
+    const groupedAnchor = (groupedCell?.childNodes ?? []).find((n) => (n as { tagName?: string }).tagName === 'A') as
+      | { getAttribute?: (name: string) => string | null }
+      | undefined;
+    expect(groupedAnchor?.getAttribute?.('href')).toBe('/evals?run=job-grp-val');
+
+    // Note-inferred verdict says "(from note)" visibly AND has tooltip "Named in the change's note" + deep link
+    const noteCell = findByTestId(dom.container, 'change-eval-chg-note-inferred');
+    expect(noteCell?.textContent).toContain('Safe (from note)');
+    const noteAnchor = (noteCell?.childNodes ?? []).find((n) => (n as { tagName?: string }).tagName === 'A') as
+      | { getAttribute?: (name: string) => string | null }
+      | undefined;
+    expect(noteAnchor?.getAttribute?.('title')).toBe("Named in the change's note");
+    expect(noteAnchor?.getAttribute?.('href')).toBe('/evals?run=job-77001');
+
+    // Linked run with no gate row reads "Verdict not found", not the bare id
+    const missingCell = findByTestId(dom.container, 'change-eval-chg-missing-verdict');
+    expect(missingCell?.textContent).toContain('Verdict not found');
+    expect(missingCell?.textContent).not.toContain('job-missing-404');
+
+    // Title and detail use line-clamp-2; table carries responsive min-w backstop, Type from md, Author/Updated from xl, Evaluation from sm (+ mobile inline)
+    const groupedRow = findByTestId(dom.container, 'change-row-chg-grouped-1');
+    const collectClasses = (node: unknown): string[] => {
+      if (!node || typeof node !== 'object') return [];
+      const el = node as { getAttribute?: (k: string) => string | null; childNodes?: unknown[] };
+      const out: string[] = [];
+      const cls = el.getAttribute?.('class');
+      if (cls) out.push(cls);
+      for (const ch of el.childNodes ?? []) out.push(...collectClasses(ch));
+      return out;
+    };
+    const tableClass = table!.getAttribute?.('class') ?? '';
+    expect(tableClass).toContain('md:min-w-[460px]');
+    expect(tableClass).toContain('lg:min-w-[640px]');
+    expect(tableClass).toContain('xl:min-w-[860px]');
+    const rowClasses = collectClasses(groupedRow);
+    expect(rowClasses.some((c) => c.includes('line-clamp-2'))).toBe(true);
+    expect(rowClasses.filter((c) => c.includes('hidden md:table-cell')).length).toBe(1);
+    expect(rowClasses.filter((c) => c.includes('hidden lg:table-cell')).length).toBe(1);
+    expect(rowClasses.filter((c) => c.includes('hidden xl:table-cell')).length).toBe(2);
+    expect(findByTestId(dom.container, 'change-eval-mobile-chg-grouped-1')?.textContent).toContain('Blocked');
+    const filterTabsEl = findByTestId(dom.container, 'change-sets-filter-tabs');
+    expect(filterTabsEl?.getAttribute?.('class') ?? '').toContain('flex-nowrap');
+    expect(filterTabsEl?.getAttribute?.('class') ?? '').toContain('overflow-x-auto');
+
+    mounted.unmount();
   });
 });

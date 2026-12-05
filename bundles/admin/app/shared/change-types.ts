@@ -35,6 +35,9 @@ export interface ChangeSummary extends ChangeRef {
   status: ChangeStatus;
   detail: string;
   nextAction?: string | null;
+  author?: string | null;
+  updatedAt?: string | null;
+  verdictId?: string | null;
 }
 
 export interface ApprovalView {

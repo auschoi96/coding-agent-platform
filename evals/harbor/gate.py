@@ -518,7 +518,7 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
                 + ("; better: the whole interval is above 0" if card["better"] else ""), *honesty_notes)
 
 
-# Canonical set of every card.* key emitted by gate.py on harbor_gate_results.labels (design-E8 v3.2 §1c + WP3.8-lite review_provenance, 39 keys).
+# Canonical set of every card.* key emitted by gate.py on harbor_gate_results.labels (design-E8 v3.7 §1c, 41 keys: v3.4's review_provenance, WP2.1's faithfulness, WP0.6's plan_check).
 # Launch labels stay bare on harbor_trials.labels; every gate-row card label is strictly card.<name>.
 CARD_LABEL_KEYS: frozenset[str] = frozenset({
     "card.arm",
@@ -529,6 +529,7 @@ CARD_LABEL_KEYS: frozenset[str] = frozenset({
     "card.comparison",
     "card.costs_more",
     "card.cross_time_caveat",
+    "card.faithfulness",
     "card.false_approve_rate",
     "card.false_block_rate",
     "card.guard_catch_15pt",
@@ -541,6 +542,7 @@ CARD_LABEL_KEYS: frozenset[str] = frozenset({
     "card.measurement_group",
     "card.measurement_group_roles",
     "card.new_tasks",
+    "card.plan_check",
     "card.planned_power",
     "card.pre_registered_claim",
     "card.process",
@@ -599,6 +601,27 @@ def launch_card_labels(rows, profile: dict) -> dict[str, str]:
         ("cross_time_caveat", cross_time),
     )
     return {f"card.{k}": str(v) for k, v in pairs if v is not None and v != ""}
+
+
+def plan_check_labels(profile: dict, *, claim: str | None, attempts, achieved_tasks: int) -> dict[str, str]:
+    """WP0.6: `card.plan_check` compares the judged run with the profile's plan record (plan_suite.check_launch_record) and carries the
+    achieved task count. `card.planned_power` is the record's PLANNED detection chance, whatever the run judged."""
+    from cap_harbor.plan_suite import PLAN_MEASURE, check_launch_record
+
+    record = profile.get("plan_record")
+    if record is None:
+        return {"card.plan_check": "none"}
+    manifest = profile.get("sample_manifest") if isinstance(profile.get("sample_manifest"), dict) else {}
+    # The gate judges pass rate only, so the run's measure is the plan's measure by construction.
+    check = check_launch_record(
+        record, measure=PLAN_MEASURE, claim=claim, margin=profile.get("margin"), attempts=attempts,
+        sample_seed=manifest.get("seed"), window_start=manifest.get("window_start"), window_end=manifest.get("window_end"),
+        achieved_tasks=achieved_tasks,
+    )
+    labels = {"card.plan_check": check["plan_check"]}
+    if record.get("detection_chance") is not None:
+        labels["card.planned_power"] = str(round(record["detection_chance"], 4))
+    return labels
 
 
 def structured_card_labels(card: dict) -> dict[str, str]:
@@ -726,7 +749,7 @@ def load_profile(path: Path) -> dict:
         raise ValueError(f"{path.name}: a profile is a mapping of work_types, anchors and thresholds")
     if unknown := sorted(set(profile) - {"work_types", "anchors", "canaries", "max_context_increase", "max_initial_context_increase",
                                          "margin", "margin_rationale", "target_gain", "power", "pre_registration_digest",
-                                         "suite_role", "sample_manifest", "kind"}):
+                                         "suite_role", "sample_manifest", "plan_record", "kind"}):
         raise ValueError(f"{path.name}: unknown keys {', '.join(unknown)}")
     for key in ("max_context_increase", "max_initial_context_increase"):
         value = profile.get(key, 0)
@@ -755,6 +778,11 @@ def load_profile(path: Path) -> dict:
             raise ValueError(f"{path.name}: suite_role must be value, guard, diagnostic, or targeted")
     if "sample_manifest" in profile and not isinstance(profile["sample_manifest"], dict):
         raise ValueError(f"{path.name}: sample_manifest must be a mapping")
+    if "plan_record" in profile:
+        from cap_harbor.plan_suite import verify_plan_record
+
+        if found := verify_plan_record(profile["plan_record"]):
+            raise ValueError(f"{path.name}: plan_record: {'; '.join(found)}")
     if profile.get("kind", "capability") not in ("capability", "regression"):
         raise ValueError(f"{path.name}: kind is capability (the default) or regression (a run can't read Safe: No breakage at best)")
     work_types_of(profile, [])
@@ -1561,6 +1589,17 @@ def crash_reason(rows, baseline) -> str | None:
     return f"the harness failed in {len(run)} of {len(rows)} trials{base_note}: {tail}"
 
 
+def primary_models(rows) -> dict[str, str]:
+    """Per run, the service's primary model: the most common single destination of its trials. A trial that used another one ran on a
+    fallback. Per run, because a change of the service's primary model is itself something the gate compares."""
+    singles = defaultdict(Counter)
+    for r in rows:
+        dests = getattr(r, "destination_models", None)
+        if dests and len(dests) == 1:
+            singles[r.run_id][dests[0]] += 1
+    return {run: c.most_common(1)[0][0] for run, c in singles.items()}
+
+
 def per_task(rows, hacked: frozenset[str] = frozenset()) -> dict[str, tuple[int, int]]:
     """(passed, trials) per task; a trial in hacked counts as failed whatever its reward."""
     passed, n = Counter(), Counter()
@@ -1871,6 +1910,8 @@ def main() -> None:
     p.add_argument("--integrity-table", help="cap_evals.harbor_integrity; a trial whose latest scan is a hack counts as failed")
     p.add_argument("--review-dataset",
                    help="cap_evals.integrity_review; hack counts as failed, not_hack clears a scanner hack for its (trial_id, rules_version)")
+    p.add_argument("--faithfulness-dataset",
+                   help="cap_evals.faithfulness_review; card.faithfulness summarises the people's answers on this run's measurement (report only)")
     p.add_argument("--trigger", default="", help="The Job run's trigger type ({{job.trigger.type}}): periodic for the nightly canary")
     p.add_argument("--experiment", required=True)
     p.add_argument("--baseline-run-ids", default="", help="Space-separated run IDs; empty picks the last 3 unflagged runs in the slot, back to the newest accepted one")
@@ -2070,13 +2111,7 @@ def judge(a, spark, mlflow, F) -> dict:
     verifier_hacks = {r.trial_id for r in rows if (r.rewards or {}).get("integrity") == 0}
     hacked = scanned_hacks | reviewed
 
-    # Per run, the service's primary model is the most common single destination; a trial that used another one ran on a fallback. Per run,
-    # because a change of the service's primary model is itself something the gate compares.
-    singles = defaultdict(Counter)
-    for r in rows + baseline:
-        if r.destination_models and len(r.destination_models) == 1:
-            singles[r.run_id][r.destination_models[0]] += 1
-    primary = {run: c.most_common(1)[0][0] for run, c in singles.items()}
+    primary = primary_models(rows + baseline)
 
     def fell_back(r):
         return bool(r.destination_models) and (len(r.destination_models) > 1 or r.destination_models[0] != primary.get(r.run_id))
@@ -2192,6 +2227,16 @@ def judge(a, spark, mlflow, F) -> dict:
         if stats
         else ""
     )
+    # Report only (WP2.1): read after the verdict and the rung are set, and nothing above reads it. A failed read omits the label and says
+    # why in the log; it never stops the gate row from being written.
+    faithfulness = None
+    if getattr(a, "faithfulness_dataset", None):
+        from cap_harbor.faithfulness import label_for_measurement
+
+        try:
+            faithfulness = label_for_measurement(spark, F, dataset=a.faithfulness_dataset, trials_table=a.trials_table, run_id=a.run_id)
+        except Exception as e:  # noqa: BLE001 - report only: the label is omitted, the verdict is not affected
+            print(f"card.faithfulness omitted: {type(e).__name__}: {e}")
     card_labels = {
         "card.verdict": card["rung"], "card.better": "true" if card["better"] else "false",
         "card.broken": "; ".join(card["broken"]) if card["rung"] == "broken" else "no",
@@ -2203,6 +2248,7 @@ def judge(a, spark, mlflow, F) -> dict:
         "card.costs_more": format_costs_more_card(costs_more, context, max_context, has_baseline=bool(baseline_ids)),
         "card.process": process_line,
         "card.review_provenance": review_provenance_label,
+        **({"card.faithfulness": faithfulness} if faithfulness else {}),
         "card.tested": f"{valid} of {planned} planned trials valid" if planned else f"{valid} valid trials",
         "card.margin": f"{margin}" if margin is not None else "none",
         **({"card.margin_note": f"margin {margin:g} with no stated rationale"} if unjustified_margin and kind != "regression" else {}),
@@ -2220,6 +2266,8 @@ def judge(a, spark, mlflow, F) -> dict:
         **structured_card_labels(card),
         **arm_labels,
         **launch_card_labels(rows, profile),
+        **plan_check_labels(profile, claim=_first_label(rows, "pre_registered_claim"), attempts=a.attempts,
+                            achieved_tasks=len(judged)),
     }
 
     def rate(part, whole):

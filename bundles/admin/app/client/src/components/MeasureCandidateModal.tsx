@@ -566,7 +566,7 @@ export function MeasureCandidateModal({
                     )}
                   </>
                 )}
-                {launched.auditWarning && <div className="text-amber-600">{launched.auditWarning}</div>}
+                {launched.auditWarning && <div className="text-warning-foreground">{launched.auditWarning}</div>}
                 <div>
                   Track gate verdicts on{' '}
                   <Link to="/evals" className="underline font-medium">
@@ -633,7 +633,9 @@ export function MeasureCandidateModal({
                   }}
                 >
                   <option value="cap_harbor_regression">Claude Code (cap_harbor_regression)</option>
-                  <option value="cap_harbor_codex">Codex (cap_harbor_codex)</option>
+                  <option value="cap_harbor_codex" disabled>
+                    Codex (single-arm only — 2-arm candidate comparisons unsupported)
+                  </option>
                 </select>
               </label>
 
@@ -757,7 +759,7 @@ export function MeasureCandidateModal({
                         className={
                           w.severity === 'error'
                             ? 'flex items-start gap-1.5 text-destructive font-medium'
-                            : 'flex items-start gap-1.5 text-amber-700 dark:text-amber-400'
+                            : 'flex items-start gap-1.5 text-warning-foreground'
                         }
                       >
                         <AlertTriangle className="size-3.5 shrink-0 mt-0.5" aria-hidden="true" />
@@ -767,6 +769,20 @@ export function MeasureCandidateModal({
                   </ul>
                 )}
               </div>
+            )}
+
+            {jobKey === 'cap_harbor_codex' && (
+              <Alert className="border-warning/50 bg-warning/10 py-2" data-testid="codex-candidate-unsupported">
+                <AlertTriangle className="size-4 text-warning-foreground" />
+                <AlertTitle className="text-xs font-semibold">
+                  Codex does not support 2-arm candidate comparisons yet
+                </AlertTitle>
+                <AlertDescription className="text-xs">
+                  <code>cap_harbor_codex</code> rejects candidate arms (<code>arms</code> must be empty). Switch to{' '}
+                  <strong>Claude Code</strong> to compare a candidate against current, or run a single-arm Codex
+                  baseline from the CLI.
+                </AlertDescription>
+              </Alert>
             )}
 
             {showCodexMcpWarning && (
@@ -1156,6 +1172,7 @@ export function MeasureCandidateModal({
                   disabled={
                     !allowEvalLaunch ||
                     proposeBusy ||
+                    jobKey === 'cap_harbor_codex' ||
                     Boolean(selectedGroupSuites.length > 0 && e6Banner?.disableClaim) ||
                     Boolean(
                       selectedGroupSuites.length > 0 && preRegisteredClaim === 'safe' && e6Banner?.disableSafeClaim

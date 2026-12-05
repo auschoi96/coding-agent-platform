@@ -4299,6 +4299,7 @@ export const EVAL_PROFILE_KEYS = new Set([
   'pre_registration_digest',
   'suite_role',
   'sample_manifest',
+  'plan_record',
   'kind',
 ]);
 export const EVAL_SUITE_ROLES = new Set(['value', 'guard', 'diagnostic', 'targeted'] as const);
@@ -4338,6 +4339,7 @@ export interface EditEvalProfileSpec {
   pre_registration_digest?: string;
   suite_role?: EvalSuiteRole;
   sample_manifest?: Record<string, unknown>;
+  plan_record?: Record<string, unknown>;
   kind?: 'capability' | 'regression';
 }
 
@@ -4653,6 +4655,16 @@ export function parseEditEvalSuiteJson(editsJson: string): { payload: EditEvalSu
       }
       assertPlainManifestTree(sm, 'profile.sample_manifest');
       cleanProfile.sample_manifest = sm;
+    }
+
+    // WP0.6: the plan record is copied as-is (the gate and value adopt verify its hashes); dropping it here would silently lose the pin.
+    if (profileRaw.plan_record !== undefined && profileRaw.plan_record !== null) {
+      const pr = profileRaw.plan_record;
+      if (!isPlainObject(pr)) {
+        throw new InputEditError('profile.plan_record must be a mapping');
+      }
+      assertPlainManifestTree(pr, 'profile.plan_record');
+      cleanProfile.plan_record = pr;
     }
 
     if ('kind' in profileRaw && profileRaw.kind !== undefined) {

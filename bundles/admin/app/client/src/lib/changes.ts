@@ -8,24 +8,31 @@ export const STATUS: Record<ChangeStatus, { label: string; tone: Tone }> = {
   planned: { label: 'Ready for approval', tone: 'warn' },
   plan_expired: { label: 'Plan expired', tone: 'warn' },
   not_approvable: { label: "Can't be approved", tone: 'bad' },
-  approved: { label: 'Approved, ready to apply', tone: 'warn' },
+  approved: { label: 'Approved', tone: 'warn' },
   approval_expired: { label: 'Approval expired', tone: 'warn' },
   approved_older: { label: 'Older plan approved', tone: 'warn' },
   applied: { label: 'Applied', tone: 'good' },
   stale: { label: 'Out of date, redraft', tone: 'bad' },
-  upgrade: { label: 'Upgrade, plan in notebook', tone: 'warn' },
+  upgrade: { label: 'Upgrade', tone: 'warn' },
   unreadable: { label: 'Unreadable', tone: 'bad' },
 };
 
 const LEGACY_STATUS_LABELS: Partial<Record<ChangeStatus, readonly string[]>> = {
   drafted: ['drafted'],
   planned: ['planned: approve it', 'planned'],
-  approved: ['approved: apply it', 'approved'],
+  approved: ['approved: apply it', 'approved', 'approved, ready to apply'],
   approved_older: ['an older plan approved'],
   applied: ['applied: the install record names it', 'applied'],
   stale: ['stale: redraft', 'stale'],
-  upgrade: ['upgrade: plan in the notebook', 'upgrade'],
+  upgrade: ['upgrade: plan in the notebook', 'upgrade', 'upgrade, plan in notebook'],
 };
+
+/** Optional secondary hint shown on the detail line when the chip label itself is shortened (e.g. Approved -> Ready to apply). */
+export function statusDetailFallback(status: ChangeStatus): string | null {
+  if (status === 'approved') return 'Ready to apply';
+  if (status === 'upgrade') return 'Plan in notebook';
+  return null;
+}
 
 /** True when a change's `detail` merely repeats its status chip label (Kit §9.5 S1). */
 export function isDuplicateStatusDetail(status: ChangeStatus, detail: string | null | undefined): boolean {

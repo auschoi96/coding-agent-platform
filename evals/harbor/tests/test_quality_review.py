@@ -317,3 +317,44 @@ def test_wp38_review_record_queued_at_provenance_and_never_auto_clears_hacks():
     assert review.is_human_answered_by("judge:jev@v1") is False
     assert review.is_rule_answered_by("rule:network_only_skip") is True
     assert review.is_rule_answered_by("human:alice") is False
+
+
+def test_inside_export_refuses_absolute_and_parent_paths():
+    assert q.inside_export("a/b.py") is True
+    assert q.inside_export("/etc/passwd") is False
+    assert q.inside_export("../../secret.txt") is False
+    assert q.inside_export("a/../../secret.txt") is False
+
+
+def test_score_skips_a_changed_txt_entry_that_leaves_the_export(tmp_path, monkeypatch):
+    monkeypatch.setattr(q, "findings", lambda root: [])
+    export = tmp_path / "quality"
+    (export / "base").mkdir(parents=True)
+    (export / "agent").mkdir(parents=True)
+    (export / "base" / "a.py").write_text("x = 1\n")
+    (export / "agent" / "a.py").write_text("x = 2\n")
+    (export / "changed.txt").write_text("M a.py\nM ../../etc/passwd\nM /etc/shadow\n")
+    row = q.score(export, None)
+    assert row["files_changed"] == 1
+
+
+def test_lines_refuses_a_file_over_the_cap_and_reads_small_files(tmp_path, monkeypatch):
+    monkeypatch.setattr(q, "MAX_FILE_BYTES", 10)
+    small = tmp_path / "small.txt"
+    small.write_text("ok\n")
+    assert q._lines(small) == ["ok"]
+    big = tmp_path / "big.txt"
+    big.write_text("x" * 11)
+    assert q._lines(big) is None
+    assert q._lines(tmp_path / "missing.txt") == []
+
+
+def test_lines_keeps_every_file_verify_sh_exports_and_refuses_one_byte_more(tmp_path):
+    # verify.sh copies a changed file only at most 1048576 bytes; the counts of such a file must not change.
+    exported = tmp_path / "exported.txt"
+    exported.write_bytes(b"a\n" * (q.MAX_FILE_BYTES // 2))
+    assert q.MAX_FILE_BYTES == 1_048_576
+    assert q._lines(exported) is not None and len(q._lines(exported)) == q.MAX_FILE_BYTES // 2
+    over = tmp_path / "over.txt"
+    over.write_bytes(b"a" * (q.MAX_FILE_BYTES + 1))
+    assert q._lines(over) is None

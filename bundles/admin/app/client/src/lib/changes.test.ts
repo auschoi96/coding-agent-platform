@@ -87,7 +87,7 @@ describe('RunWatch helpers', () => {
 
   it('S1: uses plain-word status labels matching the board and detects duplicate detail strings', () => {
     expect(STATUS.planned.label).toBe('Ready for approval');
-    expect(STATUS.approved.label).toBe('Approved, ready to apply');
+    expect(STATUS.approved.label).toBe('Approved');
     expect(STATUS.stale.label).toBe('Out of date, redraft');
     for (const entry of Object.values(STATUS)) {
       expect(entry.label).not.toContain(':');

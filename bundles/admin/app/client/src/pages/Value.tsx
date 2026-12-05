@@ -17,10 +17,12 @@ import { useCatalogAndEnvParams, useCatalogParams } from '@/lib/kit';
 import { useSwrAnalyticsQuery, useSwrJson } from '@/lib/swr-query';
 import {
   buildValueHeadlineModel,
+  hasRecordedSampleSeed,
   isValueSuiteRole,
   normalizeNonValueCounts,
   VALUE_SUITES_ONLY,
 } from '@/lib/value-headline';
+import { buildValueStatement, evaluateValueStatementD6, selectValueStatementSelection } from '@/lib/value-statement';
 import { count, escapeInvisibleChars, money, pct, shortModel } from '@/lib/format';
 import type { ChangeList } from '@/lib/types';
 import { cn } from '@/lib/utils';
@@ -138,6 +140,7 @@ export function ValuePage() {
   }, [workTypeChips.data, workTypeChips.error]);
 
   // Latest work-type bars for the measured Home hero right panel (up to 4 bars).
+  // WP0.2: exclude suites whose latest gated run has no recorded sample_seed.
   const workTypeBars = useMemo<HomeWorkTypeBar[]>(() => {
     if (presenceReady && !hasGateResults) return [];
     const bySuite = new Map<string, typeof valueWorkTypeRows>();
@@ -147,12 +150,14 @@ export function ValuePage() {
       list.push(r);
       bySuite.set(suiteKey, list);
     }
-    const items = Array.from(bySuite.entries()).map(([suite, runs]) => {
+    const items: HomeWorkTypeBar[] = [];
+    for (const [suite, runs] of bySuite.entries()) {
       const sortedDesc = [...runs].sort((a, b) => b.gated_at.localeCompare(a.gated_at));
       const latest = sortedDesc[0];
+      if (VALUE_SUITES_ONLY && !hasRecordedSampleSeed(latest.sample_seed)) continue;
       const tags = Array.from(new Set(runs.flatMap((x) => chipsBySlug.get(x.suite_slug) ?? []))).filter(Boolean);
       const displayName = suite.replace(/^suites\//, '') || 'unknown';
-      return {
+      items.push({
         suite,
         label: tags.length > 0 ? tags.join(' / ') : displayName,
         passAt1: latest.pass_at_1,
@@ -164,8 +169,8 @@ export function ValuePage() {
         tasks: latest.tasks ?? null,
         gatedAt: latest.gated_at,
         hasWorkTypeChips: tags.length > 0,
-      };
-    });
+      });
+    }
     return items.sort((a, b) => {
       if (a.hasWorkTypeChips !== b.hasWorkTypeChips) return a.hasWorkTypeChips ? -1 : 1;
       return b.gatedAt.localeCompare(a.gatedAt);
@@ -211,14 +216,17 @@ export function ValuePage() {
     const unpricedCostRows7d = summary?.unpriced_cost_rows_7d ?? 0;
     const pricedDevDays7d = summary?.priced_dev_days_7d ?? 0;
     const activeDevDays7d = summary?.active_dev_days_7d ?? 0;
-    const partlyPriced = unpricedCostRows7d > 0 || (pricedDevDays7d > 0 && pricedDevDays7d < activeDevDays7d);
+    const costPerActiveDevDay = summary?.cost_per_active_dev_day ?? null;
+    const partlyPriced =
+      costPerActiveDevDay !== null &&
+      (unpricedCostRows7d > 0 || (pricedDevDays7d > 0 && pricedDevDays7d < activeDevDays7d));
     const activeDevs7d = adoption.data !== null ? (summary?.active_devs_7d ?? 0) : null;
     const services = serviceUsage.data ?? [];
 
     return {
       activeDevs7d,
       humanSessions7d,
-      costPerActiveDevDay: summary?.cost_per_active_dev_day ?? null,
+      costPerActiveDevDay,
       partlyPriced,
       gwSuccessRate,
       gwReqs,
@@ -245,13 +253,31 @@ export function ValuePage() {
   );
 
   // Named benchmark capability metrics from eval_run_metrics joined with value_work_types on run_id.
-  // E10: when VALUE_SUITES_ONLY is active, exclude metric rows from non-value (guard/diagnostic/targeted/unlabelled) runs.
+  // E10 + WP0.2: when VALUE_SUITES_ONLY is active, exclude metric rows from non-value runs and
+  // from value-labelled suites without a recorded sample_seed.
   const benchmarkMetricRows = useMemo(() => {
     if (presenceReady && !hasGateResults) return [];
     if (benchmarkMetricsEffectiveData === null) return null;
 
+    const latestBySuite = new Map<string, (typeof valueWorkTypeRows)[number]>();
+    for (const wt of valueWorkTypeRows) {
+      const key = wt.suite ?? wt.suite_slug;
+      const prev = latestBySuite.get(key);
+      if (!prev || wt.gated_at.localeCompare(prev.gated_at) > 0) {
+        latestBySuite.set(key, wt);
+      }
+    }
+    const seededSuiteKeys = new Set<string>();
+    for (const [key, latest] of latestBySuite.entries()) {
+      if (!VALUE_SUITES_ONLY || hasRecordedSampleSeed(latest.sample_seed)) {
+        seededSuiteKeys.add(key);
+      }
+    }
+
     const workTypeByRunId = new Map<string, (typeof valueWorkTypeRows)[number]>();
     for (const wt of valueWorkTypeRows) {
+      const key = wt.suite ?? wt.suite_slug;
+      if (VALUE_SUITES_ONLY && (!hasRecordedSampleSeed(wt.sample_seed) || !seededSuiteKeys.has(key))) continue;
       if (wt.run_id) workTypeByRunId.set(wt.run_id, wt);
     }
 
@@ -582,11 +608,7 @@ export function ValuePage() {
     return `${names[0]}, ${names[1]} and ${adoptionStats.silentHarnesses.length - 2} more`;
   }, [adoptionStats.silentHarnesses]);
 
-  const spendUnknownReason = adoption.error
-    ? 'Spend query unavailable'
-    : adoptionStats.partlyPriced
-      ? 'No priced cost rows in the last 7 days (some models unpriced)'
-      : 'No priced cost rows in the last 7 days';
+  const spendUnknownReason = adoption.error ? 'Spend query unavailable' : 'No priced cost rows in the last 7 days';
 
   const spendSubLine = adoptionStats.partlyPriced
     ? 'List price, partly priced: some models unpriced. Billing lags about a day.'
@@ -597,6 +619,26 @@ export function ValuePage() {
     !benchmarkMetricsEffectiveError &&
     benchmarkMetricRows !== null &&
     benchmarkMetricRows.length > 0;
+
+  const statementSelection = useMemo(() => selectValueStatementSelection(valueWorkTypeRows), [valueWorkTypeRows]);
+  const primaryStatementRow = statementSelection.primaryRow;
+  const valueStatementD6 = useMemo(
+    () =>
+      evaluateValueStatementD6(primaryStatementRow, {
+        loading: workTypesLoading,
+        failed: Boolean(workTypesError),
+      }),
+    [primaryStatementRow, workTypesError, workTypesLoading]
+  );
+  const valueStatementDoc = useMemo(
+    () =>
+      primaryStatementRow && valueStatementD6.eligible
+        ? buildValueStatement(primaryStatementRow, {
+            otherSeededSuitesCount: statementSelection.otherSeededSuitesCount,
+          })
+        : null,
+    [primaryStatementRow, statementSelection.otherSeededSuitesCount, valueStatementD6.eligible]
+  );
 
   return (
     <div className="space-y-7">
@@ -611,6 +653,8 @@ export function ValuePage() {
           valueRunsFailed={Boolean(workTypesError)}
           onRetryValueRuns={handleRetrySql}
           workTypeBars={workTypeBars}
+          valueStatementD6={valueStatementD6}
+          valueStatement={valueStatementDoc}
         />
       </div>
 
@@ -757,7 +801,7 @@ export function ValuePage() {
             <div className="flex items-center gap-2">
               <h3 className="text-[15px] font-semibold leading-snug text-foreground">Your metrics</h3>
               <SourceInfoPopover
-                source="cap_evals.harbor_trials (metric.*). Named metrics are report-only. The gate judges the pass rate, not this metric. The change is from the previous run of this group."
+                source="cap_evals.harbor_trials (metric.*). Named metrics are report-only. The gate judges the pass rate, not this metric. The change is from the previous seeded run of this group."
                 compact
               />
             </div>

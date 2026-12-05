@@ -5,7 +5,14 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { installTestDom, mountReact } from '@/lib/test-dom';
 import type { BenchmarkSuitesResponse } from '../../../shared/benchmark-types';
 
-const capturedButtons: Array<{ onClick?: () => unknown; disabled?: boolean; text: string; className?: string }> = [];
+const capturedButtons: Array<{
+  onClick?: () => unknown;
+  disabled?: boolean;
+  text: string;
+  className?: string;
+  variant?: string;
+  title?: string;
+}> = [];
 
 function extractNodeText(node: ReactNode): string {
   if (typeof node === 'string' || typeof node === 'number') return String(node);
@@ -38,6 +45,8 @@ vi.mock('@databricks/appkit-ui/react', () => {
           disabled: typeof rest.disabled === 'boolean' ? rest.disabled : undefined,
           text: extractNodeText(children),
           className: typeof rest.className === 'string' ? rest.className : undefined,
+          variant: typeof rest.variant === 'string' ? rest.variant : undefined,
+          title: typeof rest.title === 'string' ? rest.title : undefined,
         });
         return (
           <button type="button" {...domProps}>
@@ -233,14 +242,15 @@ describe('BenchmarkTaskUploadPanel', () => {
       expect(initialTxt).toContain('Upload task');
 
       // Honest proof status badges & suite groups are immediately visible
-      expect(initialTxt).toContain('Proven (oracle + nop)');
+      expect(initialTxt).toContain('Verified');
       expect(initialTxt).toContain('Not proven');
       expect(initialTxt).toContain('Active default & general suites');
       expect(initialTxt).toContain('Opt-in targeted suites');
 
-      // Open the "+ Upload task" dialog and verify Condition 2 UTF-8 text-only notice including repo.tar.gz example
+      // K1: Upload task button must be outline so Suites keeps at most one navy button (New measurement)
       const uploadTrigger = [...capturedButtons].reverse().find((b) => b.text.includes('Upload task'));
       expect(uploadTrigger).toBeDefined();
+      expect(uploadTrigger?.variant).toBe('outline');
       await act(async () => {
         uploadTrigger?.onClick?.();
         await Promise.resolve();
@@ -338,6 +348,140 @@ describe('BenchmarkTaskUploadPanel', () => {
       expect(toggleClass).toContain('max-w-full');
       expect(toggleClass).toContain('whitespace-normal');
       expect(toggleClass).toContain('break-words');
+    } finally {
+      mounted.unmount();
+      dom.cleanup();
+    }
+  });
+
+  it('Step 7: renders Prove action for unproven uploaded tasks calling POST /api/cc/benchmarks/prove-uploaded (mode=prove_uploaded)', async () => {
+    const proveCalls: Array<{ url: string; body: unknown; headers: unknown }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: string | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/cc/benchmarks/suites') {
+          return Promise.resolve(new Response(JSON.stringify(SAMPLE_SUITES_RESPONSE), { status: 200 }));
+        }
+        if (url === '/api/cc/benchmarks/prove-uploaded') {
+          proveCalls.push({
+            url,
+            body: typeof init?.body === 'string' ? JSON.parse(init.body) : null,
+            headers: init?.headers,
+          });
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                run: 9901,
+                proofId: 'proof-test-1',
+                taskSlug: 'tool-check',
+                taskDir: '@kit/evals/harbor/tasks/custom/tool-check',
+              }),
+              { status: 200 }
+            )
+          );
+        }
+        return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+      })
+    );
+
+    const dom = installTestDom();
+    const mounted = mountReact(
+      <MemoryRouter>
+        <BenchmarkTaskUploadPanel />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    try {
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const proveBtn = [...capturedButtons].reverse().find((b) => b.text.trim() === 'Prove');
+      expect(proveBtn).toBeDefined();
+      expect(proveBtn?.title).toBe("Runs the task's reference and empty solutions in a Sandbox; no model calls");
+
+      // Step 1: clicking Prove opens the confirmation dialog and does NOT launch yet
+      await act(async () => {
+        proveBtn?.onClick?.();
+        await Promise.resolve();
+      });
+
+      expect(proveCalls).toHaveLength(0);
+      expect(dom.container.textContent).toContain(
+        "Runs the task's reference and empty solutions in a Sandbox; no model calls"
+      );
+
+      // Step 2: confirming launches POST /api/cc/benchmarks/prove-uploaded
+      const confirmBtn = [...capturedButtons].reverse().find((b) => b.text.trim() === 'Start proof');
+      expect(confirmBtn).toBeDefined();
+      await act(async () => {
+        confirmBtn?.onClick?.();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(proveCalls).toHaveLength(1);
+      expect(proveCalls[0].body).toEqual({ taskRepo: 'custom', taskSlug: 'tool-check' });
+      expect(dom.container.textContent).toContain('proof-test-1');
+      expect(dom.container.textContent).toContain('mode=prove_uploaded');
+      expect(dom.container.textContent).toContain('9901');
+    } finally {
+      mounted.unmount();
+      dom.cleanup();
+    }
+  });
+
+  it('Step 7: shows refusal title "Prove refused" when prove-uploaded fails', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: string | URL) => {
+        const url = String(input);
+        if (url === '/api/cc/benchmarks/suites') {
+          return Promise.resolve(new Response(JSON.stringify(SAMPLE_SUITES_RESPONSE), { status: 200 }));
+        }
+        if (url === '/api/cc/benchmarks/prove-uploaded') {
+          return Promise.resolve(
+            new Response(JSON.stringify({ error: 'Only kit approvers may start proof runs.' }), { status: 403 })
+          );
+        }
+        return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+      })
+    );
+
+    const dom = installTestDom();
+    const mounted = mountReact(
+      <MemoryRouter>
+        <BenchmarkTaskUploadPanel />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    try {
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const proveBtn = [...capturedButtons].reverse().find((b) => b.text.trim() === 'Prove');
+      await act(async () => {
+        proveBtn?.onClick?.();
+        await Promise.resolve();
+      });
+      const confirmBtn = [...capturedButtons].reverse().find((b) => b.text.trim() === 'Start proof');
+      await act(async () => {
+        confirmBtn?.onClick?.();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(dom.container.textContent).toContain('Prove refused');
+      expect(dom.container.textContent).toContain('Only kit approvers may start proof runs.');
+      expect(dom.container.textContent).not.toContain("Couldn't load this");
     } finally {
       mounted.unmount();
       dom.cleanup();

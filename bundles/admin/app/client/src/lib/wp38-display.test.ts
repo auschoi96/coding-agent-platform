@@ -1,0 +1,73 @@
+import { describe, expect, it } from 'vitest';
+import {
+  AWAITING_INTEGRITY_REVIEW_BADGE,
+  EXPIRED_INTEGRITY_REVIEW_BADGE,
+  EXPIRED_INTEGRITY_REVIEW_CALLOUT_TITLE,
+  EXPIRED_INTEGRITY_REVIEW_SUBTITLE,
+  UNREADABLE_REVIEW_PROVENANCE_TEXT,
+  parseIncompleteKinds,
+  parseReviewProvenance,
+  resolveIntegrityReviewIncomplete,
+} from './wp38-display';
+
+describe('wp38-display (WP3.8-lite live display helpers)', () => {
+  it('§1.1: distinguishes expired_integrity_review from awaiting_integrity_review on Incomplete runs with amber tone', () => {
+    expect(parseIncompleteKinds('expired_integrity_review, trial_gap')).toEqual([
+      'expired_integrity_review',
+      'trial_gap',
+    ]);
+
+    const expired = resolveIntegrityReviewIncomplete('expired_integrity_review', 'incomplete');
+    expect(expired).toEqual({
+      kind: 'expired_integrity_review',
+      badgeText: EXPIRED_INTEGRITY_REVIEW_BADGE,
+      calloutTitle: EXPIRED_INTEGRITY_REVIEW_CALLOUT_TITLE,
+      subtitle: EXPIRED_INTEGRITY_REVIEW_SUBTITLE,
+      tone: 'warn',
+    });
+    expect(expired?.badgeText).toBe('Integrity review expired (>7d)');
+    expect(expired?.calloutTitle).toBe('Why this is Incomplete');
+    expect(expired?.subtitle).toBe(
+      'Unreviewed integrity flag(s) passed the 7-day window. The run stays Incomplete (blocking baseline promotion and Change Approve) until a reviewer marks each item in Integrity Review and repairs the gate task.'
+    );
+
+    const awaiting = resolveIntegrityReviewIncomplete('awaiting_integrity_review', 'incomplete');
+    expect(awaiting).toEqual({
+      kind: 'awaiting_integrity_review',
+      badgeText: AWAITING_INTEGRITY_REVIEW_BADGE,
+      calloutTitle: null,
+      subtitle: null,
+      tone: 'warn',
+    });
+    expect(awaiting?.badgeText).toBe('Awaiting integrity review');
+
+    expect(resolveIntegrityReviewIncomplete('expired_integrity_review', 'safe')).toBeNull();
+    expect(resolveIntegrityReviewIncomplete('trial_gap', 'incomplete')).toBeNull();
+    expect(resolveIntegrityReviewIncomplete(null, 'incomplete')).toBeNull();
+  });
+
+  it('§1.2 (amended 02:45Z): hides on absent/none, formats valid provenance with commas (no "·"), and flags malformed labels as unreadable', () => {
+    expect(parseReviewProvenance('none')).toBeNull();
+    expect(parseReviewProvenance(' NONE ')).toBeNull();
+    expect(parseReviewProvenance('')).toBeNull();
+    expect(parseReviewProvenance(null)).toBeNull();
+
+    expect(parseReviewProvenance('human=2,rule=1')).toEqual({
+      kind: 'unreadable',
+      text: UNREADABLE_REVIEW_PROVENANCE_TEXT,
+    });
+    expect(parseReviewProvenance('corrupt_payload')).toEqual({
+      kind: 'unreadable',
+      text: UNREADABLE_REVIEW_PROVENANCE_TEXT,
+    });
+
+    expect(parseReviewProvenance('human=3,rule=2,expired=1,pending=4')).toEqual({
+      kind: 'counts',
+      human: 3,
+      rule: 2,
+      expired: 1,
+      pending: 4,
+      text: 'Review answers: 3 human, 2 rule, 1 expired, 4 pending',
+    });
+  });
+});

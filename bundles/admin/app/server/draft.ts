@@ -4031,7 +4031,7 @@ export async function prepareKillModelServiceDraft(opts: {
     throw new DraftRefused(
       `model service ${JSON.stringify(service)} is already killed in kill-switch.json`,
       400,
-      'Use restore_model_service if you want to restore this service.'
+      'Choose Turn on from the model row menu or Action picker if you want to restore this service.'
     );
   }
 

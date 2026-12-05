@@ -66,18 +66,28 @@ function formatNonValueCountsClause(counts: ValueNonValueCounts): string {
 }
 
 /**
- * F1 (19:30Z + 20:10Z): Exact empty-state copy sourced from `value_non_value_counts.obo.sql` (all time).
+ * F1 (19:30Z + 20:10Z) + WP0.2 W2 (02:31Z): Exact empty-state copy sourced from `value_non_value_counts.obo.sql` (all time).
+ * When unseeded value-labelled suites exist, specifies "with a recorded random sample"; otherwise preserves the approved copy verbatim.
  */
-export function formatNonValueEmptyCopy(counts: ValueNonValueCounts): string {
-  return `No value suite has run yet, so this page makes no value claim. ${formatNonValueCountsClause(counts)}`;
+export function formatNonValueEmptyCopy(counts: ValueNonValueCounts, hasUnseededSuites = false): string {
+  const lead = hasUnseededSuites
+    ? 'No value suite with a recorded random sample has run yet, so this page makes no value claim.'
+    : 'No value suite has run yet, so this page makes no value claim.';
+  return `${lead} ${formatNonValueCountsClause(counts)}`;
 }
 
 /**
- * F1 + F3 (19:30Z + 20:10Z): Counts line rendered under the headline when value rows exist (all time).
+ * F1 + F3 (19:30Z + 20:10Z) + WP0.2 W2 (03:10Z): Counts line rendered under the headline when value rows exist (all time).
+ * When unseeded value-labelled suites exist alongside seeded ones, specifies "with a recorded sample"; otherwise keeps the approved copy verbatim.
  */
-export function formatNonValuePopulatedCopy(counts: ValueNonValueCounts): string {
-  return `Only suites labelled value appear here. ${formatNonValueCountsClause(counts)}`;
+export function formatNonValuePopulatedCopy(counts: ValueNonValueCounts, hasUnseededSuites = false): string {
+  const lead = hasUnseededSuites
+    ? 'Only value suites with a recorded sample appear here.'
+    : 'Only suites labelled value appear here.';
+  return `${lead} ${formatNonValueCountsClause(counts)}`;
 }
+
+export const UNSEEDED_VALUE_SUITE_HEADING = 'Not a value suite yet: no recorded sample';
 
 export function isValueSuiteRole(
   suiteRole: string | null | undefined,
@@ -85,6 +95,19 @@ export function isValueSuiteRole(
 ): boolean {
   if (!valueSuitesOnly) return true;
   return (suiteRole ?? '').trim().toLowerCase() === 'value';
+}
+
+export function hasRecordedSampleSeed(sampleSeed: string | null | undefined): boolean {
+  return typeof sampleSeed === 'string' && sampleSeed.trim().length > 0;
+}
+
+export function isSeededValueSuiteRow(
+  row: { suite_role?: string | null; sample_seed?: string | null },
+  valueSuitesOnly: boolean = VALUE_SUITES_ONLY
+): boolean {
+  if (!isValueSuiteRole(row.suite_role, valueSuitesOnly)) return false;
+  if (!valueSuitesOnly) return true;
+  return hasRecordedSampleSeed(row.sample_seed);
 }
 
 export function formatSampleSizeLabel(tasks: number | null | undefined, trials: number | null | undefined): string {
@@ -173,12 +196,21 @@ export interface ValueHeadlineItem {
   sampleBasisLabel: string | null;
 }
 
+export interface UnseededValueSuiteItem {
+  suite: string;
+  suiteSlug: string;
+  displayName: string;
+  runId: string;
+  gatedAt: string;
+}
+
 export type ValueHeadlineModel =
   | {
       state: 'empty';
       nonValueCounts: ValueNonValueCounts;
       nonValueEmptyCopy: string;
       observedLine: string | null;
+      unseededSuites: UnseededValueSuiteItem[];
     }
   | {
       state: 'starter_only';
@@ -189,6 +221,7 @@ export type ValueHeadlineModel =
       nonValueCounts: ValueNonValueCounts;
       nonValueCountsLine: string;
       observedLine: string | null;
+      unseededSuites: UnseededValueSuiteItem[];
     }
   | {
       state: 'ready';
@@ -197,6 +230,7 @@ export type ValueHeadlineModel =
       nonValueCounts: ValueNonValueCounts;
       nonValueCountsLine: string;
       observedLine: string | null;
+      unseededSuites: UnseededValueSuiteItem[];
     };
 
 const STARTER_SUITE_RE = /^(?:smoke|starter|canary|calibrated|core|default)(?:[-_].*)?$/i;
@@ -550,6 +584,7 @@ export function buildValueHeadlineModel(input: {
       nonValueCounts,
       nonValueEmptyCopy: formatNonValueEmptyCopy(nonValueCounts),
       observedLine,
+      unseededSuites: [],
     };
   }
 
@@ -568,10 +603,42 @@ export function buildValueHeadlineModel(input: {
     }
   }
 
+  // WP0.2: a suite labelled `suite_role: value` without a recorded `sample_manifest.seed`
+  // (`card.sample_seed`) must NOT count in Home or the Value headline; surface it under
+  // "not a value suite yet: no recorded sample" instead.
+  const seededLatest: ValueHeadlineGateRow[] = [];
+  const unseededSuites: UnseededValueSuiteItem[] = [];
+  for (const row of latestBySuite.values()) {
+    if (valueSuitesOnly && !hasRecordedSampleSeed(row.sample_seed)) {
+      const suite = row.suite ?? row.suite_slug;
+      const displayName = suite.replace(/^suites\//, '') || 'unknown';
+      unseededSuites.push({
+        suite,
+        suiteSlug: row.suite_slug,
+        displayName,
+        runId: row.run_id,
+        gatedAt: row.gated_at,
+      });
+    } else {
+      seededLatest.push(row);
+    }
+  }
+  unseededSuites.sort((a, b) => b.gatedAt.localeCompare(a.gatedAt) || a.displayName.localeCompare(b.displayName));
+
+  if (seededLatest.length === 0) {
+    return {
+      state: 'empty',
+      nonValueCounts,
+      nonValueEmptyCopy: formatNonValueEmptyCopy(nonValueCounts, unseededSuites.length > 0),
+      observedLine,
+      unseededSuites,
+    };
+  }
+
   const realSuites: Array<{ row: ValueHeadlineGateRow; tags: string[] }> = [];
   const starterSuites: ValueHeadlineGateRow[] = [];
 
-  for (const row of latestBySuite.values()) {
+  for (const row of seededLatest) {
     const tags = input.workTypeChipsBySlug.get(row.suite_slug) ?? [];
     if (isStarterSuite(row.suite_slug, tags)) {
       starterSuites.push(row);
@@ -594,8 +661,9 @@ export function buildValueHeadlineModel(input: {
           : null,
       evalMetaLabel: `eval ${escapeInvisibleChars(latestStarter.run_id)}, ${ago(latestStarter.gated_at)}`,
       nonValueCounts,
-      nonValueCountsLine: formatNonValuePopulatedCopy(nonValueCounts),
+      nonValueCountsLine: formatNonValuePopulatedCopy(nonValueCounts, unseededSuites.length > 0),
       observedLine,
+      unseededSuites,
     };
   }
 
@@ -612,7 +680,8 @@ export function buildValueHeadlineModel(input: {
     items: classified.slice(0, MAX_HEADLINE_ROWS),
     overflowCount: Math.max(0, classified.length - MAX_HEADLINE_ROWS),
     nonValueCounts,
-    nonValueCountsLine: formatNonValuePopulatedCopy(nonValueCounts),
+    nonValueCountsLine: formatNonValuePopulatedCopy(nonValueCounts, unseededSuites.length > 0),
     observedLine,
+    unseededSuites,
   };
 }

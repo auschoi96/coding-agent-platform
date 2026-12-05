@@ -23,6 +23,7 @@ vi.mock('@databricks/appkit-ui/react', () => {
   return {
     Alert: passthrough('div'),
     AlertDescription: passthrough('div'),
+    AlertTitle: passthrough('div'),
     Badge: passthrough('span'),
     Button: passthrough('button'),
     Card: passthrough('div'),
@@ -31,10 +32,18 @@ vi.mock('@databricks/appkit-ui/react', () => {
     CardFooter: passthrough('div'),
     CardHeader: passthrough('div'),
     CardTitle: passthrough('div'),
+    Checkbox: passthrough('span'),
+    Dialog: ({ open, children }: { open?: boolean; children?: ReactNode }) => (open ? <div>{children}</div> : null),
+    DialogContent: passthrough('div'),
+    DialogDescription: passthrough('div'),
+    DialogFooter: passthrough('div'),
+    DialogHeader: passthrough('div'),
+    DialogTitle: passthrough('div'),
     Empty: passthrough('div'),
     EmptyDescription: passthrough('div'),
     EmptyHeader: passthrough('div'),
     EmptyTitle: passthrough('div'),
+    Label: passthrough('span'),
     Popover: passthrough('div'),
     PopoverContent: passthrough('div'),
     PopoverTrigger: ({ children }: { children?: ReactNode }) => <>{children}</>,
@@ -84,6 +93,7 @@ vi.mock('@/lib/swr-query', () => ({
   }),
 }));
 
+import { isClaudeCodeCandidateModelRow, isCodexOnlyModelRow } from '@/lib/measure-candidate';
 import { EvalsPage } from './Evals';
 
 function okState<T>(data: T[]) {
@@ -831,5 +841,212 @@ describe('D5c(b): Evals rendering of JSON-text ARRAY reasons', () => {
     expect(html).toContain('stable task extract-elf failed');
     expect(html).not.toContain('[&quot;pass@1');
     expect(html).not.toContain('["pass@1');
+  });
+
+  it('Step 7 (Kit §9.4): renders Measurements / Suites / Runs underline tabs, places measurements before integrity cards and runbook, positively requires Anthropic messages API and excludes killed/unknown services', () => {
+    const html = renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/evals']}>
+        <EvalsPage />
+      </MemoryRouter>
+    );
+    expect(html).toContain('Measurements');
+    expect(html).toContain('Suites');
+    expect(html).toContain('Runs');
+    expect(html).toContain('New measurement');
+    expect(html).toContain('border-brand');
+    expect(html).not.toContain('flex items-center gap-5 overflow-x-auto');
+
+    // Measurements list appears ABOVE the 3 integrity cards and 6-step runbook
+    const measurementsIdx = html.indexOf('Gate verdicts, latest 25 runs');
+    const integrityIdx = html.indexOf('Integrity, last 7 days');
+    const runbookIdx = html.indexOf('Build a value suite (6-step CLI runbook)');
+    expect(measurementsIdx).toBeGreaterThan(-1);
+    expect(integrityIdx).toBeGreaterThan(measurementsIdx);
+    expect(runbookIdx).toBeGreaterThan(integrityIdx);
+
+    const runsHtml = renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/evals?section=runs']}>
+        <EvalsPage />
+      </MemoryRouter>
+    );
+    expect(runsHtml).toContain('evals-section-runs');
+
+    const suitesHtml = renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/evals?section=suites']}>
+        <EvalsPage />
+      </MemoryRouter>
+    );
+    expect(suitesHtml).toContain('evals-section-suites');
+    expect(suitesHtml).toContain('Open session benchmark builder');
+
+    // Positive Claude Code candidate check: requires live anthropic/v1/messages, excludes killed/unknown/non-Anthropic
+    expect(
+      isClaudeCodeCandidateModelRow({
+        shortName: 'coding_opus',
+        healthStatus: 'live',
+        killed: false,
+        live: { apiTypes: ['anthropic/v1/messages'] },
+      })
+    ).toBe(true);
+    expect(
+      isClaudeCodeCandidateModelRow({
+        shortName: 'coding_codex',
+        healthStatus: 'live',
+        killed: false,
+        live: { apiTypes: ['codex/v1/responses'] },
+      })
+    ).toBe(false);
+    expect(
+      isClaudeCodeCandidateModelRow({
+        shortName: 'coding_openai',
+        healthStatus: 'live',
+        killed: false,
+        live: { apiTypes: ['openai/v1/chat/completions'] },
+      })
+    ).toBe(false);
+    expect(
+      isClaudeCodeCandidateModelRow({
+        shortName: 'coding_killed',
+        healthStatus: 'killed',
+        killed: true,
+        live: { apiTypes: ['anthropic/v1/messages'] },
+      })
+    ).toBe(false);
+    expect(
+      isClaudeCodeCandidateModelRow({
+        shortName: 'coding_unknown',
+        healthStatus: 'unknown',
+        killed: false,
+        live: { apiTypes: ['anthropic/v1/messages'] },
+      })
+    ).toBe(false);
+    expect(
+      isClaudeCodeCandidateModelRow({
+        shortName: 'cap_assistant',
+        isAdminOnly: true,
+        healthStatus: 'live',
+        live: { apiTypes: ['anthropic/v1/messages'] },
+      })
+    ).toBe(false);
+
+    expect(
+      isCodexOnlyModelRow({
+        shortName: 'coding_codex',
+        live: { apiTypes: ['codex/v1/responses'] },
+        listedInHarnesses: ['CODING_AGENT_CODEX'],
+      })
+    ).toBe(true);
+    expect(
+      isCodexOnlyModelRow({
+        shortName: 'coding_openai',
+        live: { apiTypes: ['openai/v1/chat/completions'] },
+      })
+    ).toBe(true);
+    expect(
+      isCodexOnlyModelRow({
+        shortName: 'coding_opus',
+        live: { apiTypes: ['anthropic/v1/messages'] },
+        listedInHarnesses: ['CODING_AGENT_CLAUDE_CODE'],
+      })
+    ).toBe(false);
+  });
+
+  it('WP3.8 §1.1 & §1.2 + ?run= deep link: renders amber Integrity review expired (>7d) badge, subtitle, and Review answers pill (hiding "none"), blocks baseline promotion, and opens MeasurementDetailView on /evals?run=<id>', () => {
+    queryState.set('integrity_summary', okState([{ trials_scanned: 10, hack: 0, suspicious: 1, no_trajectory: 0 }]));
+    queryState.set(
+      'quality_summary',
+      okState([{ trials: 5, lint_new: 0, security_new_high: 0, secrets_new: 0, trials_with_extra_files: 0 }])
+    );
+    queryState.set('eval_arm_latency', okState([]));
+    queryState.set('eval_run_metrics', okState([]));
+    queryState.set('eval_runs', okState([]));
+    queryState.set('session_failure_clusters', okState([]));
+    queryState.set(
+      'gate_results',
+      okState([
+        {
+          run_id: 'job-wp38-exp',
+          harness: 'claude-code',
+          model: 'test_cat.cap_gateway.coding_default',
+          variant: '',
+          suite: 'suites/starter.yaml',
+          trigger: 'one_time',
+          verdict: 'incomplete',
+          reasons: ['expired integrity review'],
+          mde: null,
+          pass_at_1: 0.7,
+          baseline_pass_at_1: 0.7,
+          delta: 0,
+          valid_trials: 10,
+          excluded_trials: 1,
+          est_list_cost_per_success: null,
+          gated_at: '2026-12-04T12:00:00Z',
+          card_verdict: 'incomplete',
+          card_better: 'false',
+          card_costs_more: 'false',
+          card_margin: '0.10',
+          card_incomplete_kinds: 'expired_integrity_review',
+          card_review_provenance: 'human=3,rule=1,expired=2,pending=0',
+          card_comparison: null,
+          card_arm: null,
+        },
+        {
+          run_id: 'job-wp38-await',
+          harness: 'claude-code',
+          model: 'test_cat.cap_gateway.coding_default',
+          variant: '',
+          suite: 'suites/starter.yaml',
+          trigger: 'one_time',
+          verdict: 'incomplete',
+          reasons: ['awaiting integrity review'],
+          mde: null,
+          pass_at_1: 0.7,
+          baseline_pass_at_1: 0.7,
+          delta: 0,
+          valid_trials: 10,
+          excluded_trials: 1,
+          est_list_cost_per_success: null,
+          gated_at: '2026-12-04T11:00:00Z',
+          card_verdict: 'incomplete',
+          card_better: 'false',
+          card_costs_more: 'false',
+          card_margin: '0.10',
+          card_incomplete_kinds: 'awaiting_integrity_review',
+          card_review_provenance: 'none',
+          card_comparison: null,
+          card_arm: null,
+        },
+      ])
+    );
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/evals']}>
+        <EvalsPage />
+      </MemoryRouter>
+    );
+
+    expect(html).toContain('Integrity review expired (&gt;7d)');
+    expect(html).toContain('Awaiting integrity review');
+    expect(html).toContain(
+      'Unreviewed integrity flag(s) passed the 7-day window. The run stays Incomplete (blocking baseline promotion and Change Approve) until a reviewer marks each item in Integrity Review and repairs the gate task.'
+    );
+    expect(html).toContain('Review answers:');
+    expect(html).toContain('3 human');
+    expect(html).toContain('1 rule');
+    expect(html).toContain('2 expired');
+    expect(html).toContain('0 pending');
+    expect(html).not.toContain('Promote to Baseline');
+
+    // Deep-link /evals?run=job-wp38-exp opens MeasurementDetailView directly with WP3.8 badge & provenance pill
+    const detailHtml = renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/evals?run=job-wp38-exp']}>
+        <EvalsPage />
+      </MemoryRouter>
+    );
+    expect(detailHtml).toContain('All measurements');
+    expect(detailHtml).toContain('job-wp38-exp');
+    expect(detailHtml).toContain('Integrity review expired (&gt;7d)');
+    expect(detailHtml).toContain('Review answers:');
+    expect(detailHtml).not.toContain('Propose this change');
   });
 });

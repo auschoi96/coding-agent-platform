@@ -25,6 +25,7 @@ import {
 import {
   AlertTriangle,
   BookOpen,
+  CheckCircle2,
   Code2,
   Cpu,
   FlaskConical,
@@ -32,7 +33,6 @@ import {
   Info,
   Pencil,
   Plus,
-  Power,
   Settings2,
   Shield,
   ShieldAlert,
@@ -42,18 +42,39 @@ import {
   Wrench,
 } from 'lucide-react';
 import { AddModelServiceForm } from '@/components/AddModelServiceForm';
-import { KitBanner } from '@/components/kit/KitBanner';
+import {
+  KitBanner,
+  KitTableRow,
+  TableCardShell,
+  TableNameCell,
+  TableNumericCell,
+  TableRowOverflowMenu,
+  type FocusableElement,
+  type TableOverflowAction,
+} from '@/components/kit';
 import { EvalLaunchOffPointer } from '@/components/EvalLaunchOffPointer';
 import { MeasureCandidateModal, type MeasureCandidateTarget } from '@/components/MeasureCandidateModal';
-import { resolveInstalledHarnessDefaultModel, type InstalledHarnessDefaults } from '@/lib/measure-candidate';
+import { ModelDetailSheet, type ModelServiceUsageMetrics } from '@/components/ModelDetailSheet';
 import { QuickEditDraftDialog, type QuickEditInitialState } from '@/components/QuickEditDraftDialog';
 import { RollbackPartDialog, type RollbackTarget } from '@/components/RollbackPartDialog';
 import { SkillsUploadCard } from '@/components/SkillsUploadCard';
-import { DataState, Failed, Loading, Nothing, PageHeader, Panel } from '@/components/ui';
-import { agentLabel, count, money, ratio, shortModel, utc } from '@/lib/format';
+import {
+  DataState,
+  Failed,
+  Loading,
+  Nothing,
+  PageHeader,
+  Panel,
+  SourceInfoPopover,
+  StatusBadge,
+} from '@/components/ui';
+import { count, formatHarnessDisplayName, formatRoutingSummary, money, ratio, shortModel, utc } from '@/lib/format';
+import { HOME_RATE_LIMIT_THRESHOLD } from '@/lib/home-attention';
 import { useCatalogParams, useJson } from '@/lib/kit';
+import { resolveInstalledHarnessDefaultModel, type InstalledHarnessDefaults } from '@/lib/measure-candidate';
 import { useSwrAnalyticsQuery } from '@/lib/swr-query';
 import type { ConfigView, ServicesResponse, ServiceView } from '@/lib/types';
+import { cn } from '@/lib/utils';
 import type { PendingDraftProposal } from '../../../shared/assistant-types';
 import {
   CONFIG_ACCESS_SOURCE_LABEL,
@@ -69,10 +90,17 @@ import { PAGE_PLAIN_COPY } from '../../../shared/tour-content';
 
 const TAB_ITEMS: ReadonlyArray<{ id: PartTabId; label: string }> = [
   { id: 'models', label: 'Models' },
-  { id: 'mcp', label: 'Tools (MCP)' },
+  { id: 'mcp', label: 'Tools' },
   { id: 'skills', label: 'Skills' },
-  { id: 'harnesses', label: 'Harnesses & policy' },
+  { id: 'harnesses', label: 'Policy' },
 ];
+
+function resolvePartTab(raw: string | null): PartTabId {
+  if (raw === 'mcp' || raw === 'tools') return 'mcp';
+  if (raw === 'skills') return 'skills';
+  if (raw === 'harnesses' || raw === 'policy') return 'harnesses';
+  return 'models';
+}
 
 const harnessesFromLive = (s: ServiceView | null): string[] => {
   if (!s) return [];
@@ -85,7 +113,7 @@ const harnessesFromLive = (s: ServiceView | null): string[] => {
 function formatCoverageBadge(cov: PartCoverageItem | undefined, totalTrials30d: number): string {
   const tasks = cov?.declaredTasks.length ?? 0;
   const invoked = cov?.invokedTrials ?? 0;
-  return `${tasks} task${tasks === 1 ? '' : 's'} · ${invoked}/${totalTrials30d} trials (30d)`;
+  return `${tasks} task${tasks === 1 ? '' : 's'}, ${invoked}/${totalTrials30d} trials (30d)`;
 }
 
 function synthesizeFallbackModelRows(
@@ -121,89 +149,17 @@ function synthesizeFallbackModelRows(
   });
 }
 
-function ModelUsagePanel() {
-  const params = useCatalogParams();
-  const { data, loading, error, asOf, refreshing, warming } = useSwrAnalyticsQuery('service_usage_7d', params);
-  return (
-    <Panel
-      title="Model service use and cost, last 7 days"
-      description="Every model service called in this workspace, the kit's and any others"
-      source="cap_obs.gateway_daily and cap_obs.gateway_cost_daily (list prices; billing rows lag hours)"
-      asOf={asOf}
-      refreshing={refreshing}
-      flush
-    >
-      <DataState
-        data={data}
-        loading={loading}
-        warming={warming}
-        error={error}
-        empty={PAGE_PLAIN_COPY.models.usageEmptyState}
-      >
-        {(rows) => (
-          <div className="w-full overflow-x-auto">
-            <Table data-testid="model-usage-table">
-              <TableHeader>
-                <TableRow className="bg-muted/35 hover:bg-muted/35">
-                  <TableHead className="pl-4 text-xs">Service</TableHead>
-                  <TableHead className="px-2 text-right text-xs">Requests</TableHead>
-                  <TableHead className="px-2 text-right text-xs">2xx</TableHead>
-                  <TableHead className="px-2 text-right text-xs">429</TableHead>
-                  <TableHead className="px-2 text-right text-xs">5xx</TableHead>
-                  <TableHead className="px-2 text-right text-xs">Worst p95</TableHead>
-                  <TableHead className="px-2 text-right text-xs">Callers</TableHead>
-                  <TableHead className="pl-2 pr-4 text-right text-xs">List cost</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {rows.map((r) => (
-                  <TableRow key={r.service_name}>
-                    <TableCell
-                      className="pl-4 pr-2 font-mono text-xs font-medium max-w-[200px] truncate"
-                      title={r.service_name}
-                    >
-                      {shortModel(r.service_name)}
-                    </TableCell>
-                    <TableCell className="px-2 text-right text-xs tabular-nums">{count(r.requests)}</TableCell>
-                    <TableCell className="px-2 text-right text-xs tabular-nums">
-                      {ratio(r.succeeded, r.requests)}
-                    </TableCell>
-                    <TableCell
-                      className={
-                        (r.throttled ?? 0) > 0
-                          ? 'px-2 text-right text-xs tabular-nums font-medium text-warning-foreground'
-                          : 'px-2 text-right text-xs tabular-nums text-muted-foreground'
-                      }
-                    >
-                      {count(r.throttled)}
-                    </TableCell>
-                    <TableCell
-                      className={
-                        (r.server_errors ?? 0) > 0
-                          ? 'px-2 text-right text-xs tabular-nums font-medium text-destructive'
-                          : 'px-2 text-right text-xs tabular-nums text-muted-foreground'
-                      }
-                    >
-                      {count(r.server_errors)}
-                    </TableCell>
-                    <TableCell className="px-2 text-right text-xs tabular-nums">
-                      {r.worst_daily_p95_ms === null || r.worst_daily_p95_ms === undefined
-                        ? '—'
-                        : `${(r.worst_daily_p95_ms / 1000).toFixed(1)} s`}
-                    </TableCell>
-                    <TableCell className="px-2 text-right text-xs tabular-nums">{count(r.requesters)}</TableCell>
-                    <TableCell className="pl-2 pr-4 text-right text-xs font-medium tabular-nums">
-                      {money(r.list_cost, r.currency_code)}
-                    </TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          </div>
-        )}
-      </DataState>
-    </Panel>
-  );
+function formatP95Seconds(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined || !Number.isFinite(ms)) return '—';
+  return `${(ms / 1000).toFixed(1)} s`;
+}
+
+function isModelRowHealthy(row: PartModelServiceRow): boolean {
+  return !row.killed && !row.hasDrift && row.healthStatus === 'live' && Boolean(row.live) && row.repo.present;
+}
+
+function isModelRowUnknown(row: PartModelServiceRow): boolean {
+  return !row.killed && !row.hasDrift && row.healthStatus === 'unknown';
 }
 
 function GuidedMcpDrawer({
@@ -239,9 +195,9 @@ function GuidedMcpDrawer({
           <div className="rounded-md border border-border/70 bg-muted/25 p-3 space-y-1.5">
             <div className="font-semibold text-foreground">2. Create the MCP service in your kit catalog</div>
             <p className="text-muted-foreground">
-              Register <code>{catalog || '<catalog>'}.cap_gateway.&lt;mcp_name&gt;</code> pointing at that connection,
-              choose an explicit <code>include_tools</code> allowlist, and grant <code>EXECUTE</code> to your developer
-              and evaluation trial groups.
+              Register <code className="break-all">{catalog || '<catalog>'}.cap_gateway.&lt;mcp_name&gt;</code> pointing
+              at that connection, choose an explicit <code>include_tools</code> allowlist, and grant{' '}
+              <code>EXECUTE</code> to your developer and evaluation trial groups.
             </p>
           </div>
           <div className="rounded-md border border-border/70 bg-muted/25 p-3 space-y-1.5">
@@ -264,9 +220,7 @@ function GuidedMcpDrawer({
 
 export function PartsPage() {
   const [searchParams, setSearchParams] = useSearchParams();
-  const tabParam = searchParams.get('tab');
-  const activeTab: PartTabId =
-    tabParam === 'mcp' || tabParam === 'skills' || tabParam === 'harnesses' ? tabParam : 'models';
+  const activeTab: PartTabId = resolvePartTab(searchParams.get('tab'));
 
   const partsRes = useJson<PartsOverviewResponse>('/api/cc/parts');
   const coverageRes = useJson<PartsCoverageResponse>('/api/cc/parts/coverage');
@@ -274,11 +228,24 @@ export function PartsPage() {
   const legacyConfig = useJson<ConfigView | null>('/api/cc/config');
   const legacyServices = useJson<ServicesResponse>('/api/cc/model-services');
 
+  const baseCatalogParams = useCatalogParams();
+  const [usageRetryNonce, setUsageRetryNonce] = useState(0);
+  const usageParams = useMemo(
+    () => (usageRetryNonce === 0 ? baseCatalogParams : { ...baseCatalogParams }),
+    [baseCatalogParams, usageRetryNonce]
+  );
+  const usageQuery = useSwrAnalyticsQuery('service_usage_7d', usageParams);
+
   const [quickEdit, setQuickEdit] = useState<QuickEditInitialState | null>(null);
   const [signedProposal, setSignedProposal] = useState<PendingDraftProposal | null>(null);
   const [rollbackTarget, setRollbackTarget] = useState<RollbackTarget | null>(null);
+  const [rollbackReturnFocus, setRollbackReturnFocus] = useState<FocusableElement | null>(null);
   const [measureTarget, setMeasureTarget] = useState<MeasureCandidateTarget | null>(null);
   const [mcpGuideOpen, setMcpGuideOpen] = useState(false);
+  const [addModelOpen, setAddModelOpen] = useState(false);
+  const [selectedModelName, setSelectedModelName] = useState<string | null>(null);
+  const [detailReturnFocus, setDetailReturnFocus] = useState<FocusableElement | null>(null);
+  const [showOutsideEndpoints, setShowOutsideEndpoints] = useState(false);
 
   const parts = partsRes.data;
   const coverage = coverageRes.data;
@@ -305,6 +272,7 @@ export function PartsPage() {
         location: null as string | null,
         smartRoutingEnabled: a.smartRoutingEnabled,
         tracingEnabled: a.tracingEnabled,
+        tracingKnown: true,
         httpHeaderKeys: a.httpHeaderKeys,
       }));
     }
@@ -318,11 +286,83 @@ export function PartsPage() {
         location: a.location,
         smartRoutingEnabled: null as boolean | null,
         tracingEnabled: null as boolean | null,
+        tracingKnown: false,
         httpHeaderKeys: [] as string[],
       }));
     }
     return [];
   }, [parts, legacyConfig.data]);
+
+  const defaultServiceShortNames = useMemo(() => {
+    const out = new Set<string>();
+    for (const agent of publishedAgents) {
+      for (const value of Object.values(agent.defaults)) {
+        if (value) out.add(shortModel(value));
+      }
+    }
+    return out;
+  }, [publishedAgents]);
+
+  const usageRows = useMemo(() => usageQuery.data ?? [], [usageQuery.data]);
+
+  const { usageByFqn, outsideKitUsageRows } = useMemo(() => {
+    const kitByFqn = new Map(modelRows.map((r) => [r.fqn, r.fqn]));
+    const kitByShort = new Map(modelRows.map((r) => [r.shortName, r.fqn]));
+    const byFqn = new Map<string, ModelServiceUsageMetrics & { service_name: string }>();
+    const outside: typeof usageRows = [];
+
+    for (const u of usageRows) {
+      const matchedFqn =
+        kitByFqn.get(u.service_name) ?? (!u.service_name.includes('.') ? kitByShort.get(u.service_name) : undefined);
+      if (matchedFqn) {
+        const existing = byFqn.get(matchedFqn);
+        if (!existing || u.service_name === matchedFqn) {
+          byFqn.set(matchedFqn, u);
+        }
+      } else {
+        outside.push(u);
+      }
+    }
+    return { usageByFqn: byFqn, outsideKitUsageRows: outside };
+  }, [modelRows, usageRows]);
+
+  const outsideSummary = useMemo(() => {
+    if (outsideKitUsageRows.length === 0) return null;
+    let totalRequests = 0;
+    let pricedCost = 0;
+    let pricedCount = 0;
+    let unpricedCount = 0;
+    let currency: string | null = null;
+
+    for (const r of outsideKitUsageRows) {
+      totalRequests += r.requests ?? 0;
+      if (r.list_cost !== null && r.list_cost !== undefined && Number.isFinite(r.list_cost)) {
+        pricedCost += r.list_cost;
+        pricedCount += 1;
+        if (!currency && r.currency_code) currency = r.currency_code;
+      } else if ((r.requests ?? 0) > 0) {
+        unpricedCount += 1;
+      }
+    }
+
+    const costLabel =
+      pricedCount > 0 && unpricedCount === 0
+        ? `${money(pricedCost, currency)} at list price`
+        : pricedCount > 0 && unpricedCount > 0
+          ? `${money(pricedCost, currency)} partial list price (some unpriced)`
+          : 'unknown cost (unpriced)';
+
+    return {
+      endpointCount: outsideKitUsageRows.length,
+      totalRequests,
+      costLabel,
+    };
+  }, [outsideKitUsageRows]);
+
+  const selectedModelRow = useMemo(
+    () => (selectedModelName ? (modelRows.find((r) => r.shortName === selectedModelName) ?? null) : null),
+    [modelRows, selectedModelName]
+  );
 
   const installedHarnessDefaults: InstalledHarnessDefaults = useMemo(
     () => ({
@@ -367,38 +407,166 @@ export function PartsPage() {
   };
 
   const openSignedConfirmCard = (proposal: PendingDraftProposal) => {
+    setAddModelOpen(false);
     setQuickEdit({ kind: 'add_model_service' });
     setSignedProposal(proposal);
+  };
+
+  const openModelDetail = (row: PartModelServiceRow, triggerEl?: FocusableElement | null) => {
+    setDetailReturnFocus(triggerEl ?? null);
+    setSelectedModelName(row.shortName);
+  };
+
+  const openMeasureForModel = (row: PartModelServiceRow) => {
+    setSelectedModelName(null);
+    setMeasureTarget({
+      kind: 'model',
+      name: row.shortName,
+      candidateValue: row.fqn,
+      livePricingModel: row.pricingDestinationModel,
+      currentLivePricingModel: currentDefaultLiveModel,
+      declaredTaskCount: 0,
+      declaredTasks: [],
+    });
+  };
+
+  const openRollbackForModel = (row: PartModelServiceRow, triggerEl?: FocusableElement | null) => {
+    setSelectedModelName(null);
+    setRollbackReturnFocus(triggerEl ?? null);
+    setRollbackTarget({
+      partKind: 'model_service',
+      partName: row.shortName,
+      label: row.shortName,
+    });
+  };
+
+  const openKillOrRestoreForModel = (row: PartModelServiceRow) => {
+    setSelectedModelName(null);
+    openQuickEdit({
+      kind: row.killed ? 'restore_model_service' : 'kill_model_service',
+      service: row.shortName,
+    });
   };
 
   const defaultSuite = parts?.harnesses.evalSuite ?? `envs/${target}/suites/own-work.yaml`;
   const allowEvalLaunch = parts?.harnesses.allowEvalLaunch ?? false;
   const totalTrials30d = coverage?.totalTrials30d ?? 0;
 
+  const healthyCount = modelRows.filter(isModelRowHealthy).length;
+  const unknownCount = modelRows.filter(isModelRowUnknown).length;
+  const issueCount = modelRows.length - healthyCount - unknownCount;
+
+  const modelStatusSummary =
+    modelRows.length === 0 ? null : issueCount === 0 && unknownCount === 0 ? (
+      <span
+        className="inline-flex items-center gap-1.5 text-xs text-muted-foreground"
+        data-testid="models-health-summary"
+      >
+        <CheckCircle2 className="size-3.5 shrink-0 text-success" aria-hidden="true" />
+        <span>
+          {modelRows.length === 1
+            ? '1 service is live and matches the repo'
+            : `All ${modelRows.length} are live and match the repo`}
+        </span>
+      </span>
+    ) : issueCount === 0 ? (
+      <span
+        className="inline-flex items-center gap-1.5 text-xs text-muted-foreground"
+        data-testid="models-health-summary"
+      >
+        <AlertTriangle className="size-3.5 shrink-0 text-warning-foreground" aria-hidden="true" />
+        <span>Status unknown for {unknownCount}: Unity Catalog couldn&apos;t be read</span>
+      </span>
+    ) : unknownCount === 0 ? (
+      <span className="inline-flex items-center gap-1.5 text-xs text-destructive" data-testid="models-health-summary">
+        <AlertTriangle className="size-3.5 shrink-0" aria-hidden="true" />
+        <span>
+          {issueCount} of {modelRows.length} need attention
+        </span>
+      </span>
+    ) : (
+      <span className="inline-flex flex-wrap items-center gap-x-3 gap-y-1 text-xs" data-testid="models-health-summary">
+        <span className="inline-flex items-center gap-1.5 text-destructive">
+          <AlertTriangle className="size-3.5 shrink-0" aria-hidden="true" />
+          <span>
+            {issueCount} of {modelRows.length} need attention
+          </span>
+        </span>
+        <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+          <span>Status unknown for {unknownCount}: Unity Catalog couldn&apos;t be read</span>
+        </span>
+      </span>
+    );
+
   return (
-    <div className="space-y-5">
+    <div className="min-w-0 max-w-full space-y-5">
       <div data-tour="models">
-        <PageHeader
-          title={PAGE_PLAIN_COPY.models.title}
-          description={PAGE_PLAIN_COPY.models.subtitle}
-          actions={
-            <div className="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="Parts and access tabs">
-              {TAB_ITEMS.map((tab) => (
-                <Button
-                  key={tab.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={activeTab === tab.id}
-                  size="sm"
-                  variant={activeTab === tab.id ? 'default' : 'outline'}
-                  onClick={() => switchTab(tab.id)}
-                >
-                  {tab.label}
-                </Button>
-              ))}
-            </div>
-          }
-        />
+        <PageHeader title={PAGE_PLAIN_COPY.models.title} />
+      </div>
+
+      {/* Kit §9.3 Underline tab bar (Lava active underline) + single navy primary button top-right */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-rule">
+        <div className="flex flex-wrap items-center gap-5" role="tablist" aria-label="Catalog sections">
+          {TAB_ITEMS.map((tab) => {
+            const selected = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                onClick={() => switchTab(tab.id)}
+                className={cn(
+                  'relative -mb-px whitespace-nowrap border-b-2 px-0.5 pb-2.5 pt-1 text-sm transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring',
+                  selected
+                    ? 'border-brand font-semibold text-foreground'
+                    : 'border-transparent font-normal text-muted-foreground hover:text-foreground'
+                )}
+              >
+                {tab.label}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="flex shrink-0 items-center gap-2 pb-2">
+          {activeTab === 'models' && (
+            <Button
+              type="button"
+              variant="default"
+              size="sm"
+              data-testid="catalog-add-model-btn"
+              onClick={() => setAddModelOpen(true)}
+            >
+              <Plus className="size-3.5 mr-1.5" aria-hidden="true" />
+              Add model
+            </Button>
+          )}
+          {activeTab === 'mcp' && (
+            <Button
+              type="button"
+              variant="default"
+              size="sm"
+              data-testid="catalog-add-tool-btn"
+              onClick={() => openQuickEdit({ kind: 'add_mcp_server' })}
+            >
+              <Plus className="size-3.5 mr-1.5" aria-hidden="true" />
+              Add tool
+            </Button>
+          )}
+          {activeTab === 'skills' && (
+            <Button
+              type="button"
+              variant="default"
+              size="sm"
+              data-testid="catalog-add-skill-btn"
+              onClick={() => openQuickEdit({ kind: 'set_enabled_skills' })}
+            >
+              <Plus className="size-3.5 mr-1.5" aria-hidden="true" />
+              Add skill
+            </Button>
+          )}
+        </div>
       </div>
 
       {parts?.upgradeNote && (
@@ -411,9 +579,9 @@ export function PartsPage() {
         </Alert>
       )}
 
-      {/* ---- TAB 1: MODELS ---- */}
+      {/* ---- TAB 1: MODELS (Kit §9.3 merged table + detail side panel + non-kit footer) ---- */}
       {activeTab === 'models' && (
-        <div className="space-y-5" data-testid="parts-tab-models">
+        <div className="min-w-0 space-y-5" data-testid="parts-tab-models">
           {parts?.models.upgradeNote && !parts.upgradeNote && (
             <Alert>
               <AlertTriangle className="size-4" />
@@ -426,229 +594,296 @@ export function PartsPage() {
             </Alert>
           )}
 
-          <AddModelServiceForm
-            existingServiceNames={modelRows.map((r) => r.shortName)}
-            foundationModels={parts?.models.foundationModels ?? []}
-            foundationModelsFallbackReason={parts?.models.foundationModelsFallbackReason ?? null}
-            onSignedProposal={openSignedConfirmCard}
-          />
-
-          <Panel
-            title="The kit's model services"
-            description="Governed model services, live vs applied routing, and per-service actions. Manage harness model lists, access grants, and rate limits under Harnesses & policy."
-            source="LIVE Unity Catalog model-services vs repo/applied model_services*.yml (pricing uses LIVE destination)"
-            action={
-              <Button type="button" variant="outline" size="sm" onClick={() => switchTab('harnesses')}>
-                <Shield className="size-3.5 mr-1.5" />
-                Policies &amp; rate limits
-              </Button>
+          <TableCardShell
+            title="Model services"
+            statusSummary={modelStatusSummary}
+            rightMeta={
+              <span className="inline-flex items-center gap-1.5" data-testid="models-usage-window">
+                <span>Last 7 days</span>
+                <SourceInfoPopover
+                  source="LIVE Unity Catalog model-services vs repo/applied model_services*.yml; usage from cap_obs.gateway_daily and cap_obs.gateway_cost_daily (list prices)"
+                  compact
+                />
+              </span>
             }
-            flush
-          >
-            <DataState
-              data={modelRows}
-              loading={partsRes.loading && legacyServices.loading}
-              error={partsRes.error && legacyServices.error ? partsRes.error : null}
-              empty={PAGE_PLAIN_COPY.models.servicesEmptyState}
-              hint={PAGE_PLAIN_COPY.models.servicesErrorHint}
-            >
-              {(rows) => {
-                const hasAnyRoutingDiff = rows.some((r) => r.hasDrift || !r.live || !r.repo.present);
-                return (
-                  <Table data-testid="models-services-table">
-                    <TableHeader>
-                      <TableRow className="bg-muted/35 hover:bg-muted/35">
-                        <TableHead className="pl-4">Service &amp; status</TableHead>
-                        <TableHead>{hasAnyRoutingDiff ? 'Live UC routing' : 'Routing'}</TableHead>
-                        {hasAnyRoutingDiff && <TableHead>Repo / applied routing</TableHead>}
-                        <TableHead
-                          data-testid="models-actions-header"
-                          className="sticky right-0 z-10 bg-muted/95 backdrop-blur-xs pr-4 text-right whitespace-nowrap shadow-[-6px_0_8px_-6px_rgba(0,0,0,0.12)]"
-                        >
-                          Actions
-                        </TableHead>
-                      </TableRow>
-                    </TableHeader>
-                    <TableBody>
-                      {rows.map((row) => {
-                        const listedLabels = row.listedInHarnesses.map(agentLabel);
-                        const rowMatchesLive = !row.hasDrift && Boolean(row.live) && row.repo.present;
-                        return (
-                          <TableRow key={row.shortName} className="align-top">
-                            <TableCell className="pl-4 space-y-1 max-w-[200px] whitespace-normal">
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <span className="font-mono text-xs font-semibold">{row.shortName}</span>
-                                {row.killed ? (
-                                  <Badge variant="destructive">Killed</Badge>
-                                ) : row.healthStatus === 'live' ? (
-                                  <Badge variant="secondary">Live</Badge>
-                                ) : row.healthStatus === 'uc_only' ? (
-                                  <Badge
-                                    variant="outline"
-                                    title="Live in Unity Catalog, not yet listed in developer pickers. Click Measure it first before listing."
-                                  >
-                                    Unlisted (ready to eval)
-                                  </Badge>
-                                ) : row.healthStatus === 'unknown' ? (
-                                  <Badge variant="outline">Unknown</Badge>
-                                ) : (
-                                  <Badge variant="outline">Config-only</Badge>
-                                )}
-                                {row.isAdminOnly && <Badge variant="outline">Admin-only</Badge>}
-                                {row.hasDrift && (
-                                  <Badge variant="destructive" data-testid={`drift-badge-${row.shortName}`}>
-                                    {DRIFT_BADGE_LABEL}
-                                  </Badge>
-                                )}
-                              </div>
-                              {row.live?.owner && (
-                                <div className="text-xs text-muted-foreground">owner {who(row.live.owner)}</div>
-                              )}
-                              {listedLabels.length > 0 && (
-                                <div className="text-xs text-muted-foreground">
-                                  listed for {listedLabels.join(', ')}
-                                </div>
-                              )}
-                              {row.driftSummary && (
-                                <div className="text-[11px] font-mono text-destructive break-all">
-                                  {row.driftSummary}
-                                </div>
-                              )}
-                              {row.live?.error && <div className="text-xs text-destructive">{row.live.error}</div>}
-                            </TableCell>
-
-                            <TableCell
-                              className={
-                                hasAnyRoutingDiff
-                                  ? 'text-xs space-y-0.5 max-w-[230px] whitespace-normal break-words'
-                                  : 'text-xs space-y-0.5 max-w-[340px] whitespace-normal break-words'
-                              }
-                            >
-                              <div className="font-mono font-medium">
-                                {row.live?.destinations.join(', ') || 'not in live UC'}
-                              </div>
-                              <div className="text-muted-foreground">
-                                {row.live?.fallbacks.length
-                                  ? `fallback ${row.live.fallbacks.join(', ')}`
-                                  : 'no live fallback'}
-                              </div>
-                              {row.pricingDestinationModel &&
-                                row.pricingDestinationModel !== row.live?.destinations[0] && (
-                                  <div className="text-[10.5px] text-muted-foreground">
-                                    pricing destination:{' '}
-                                    <code className="font-mono">{row.pricingDestinationModel}</code>
-                                  </div>
-                                )}
-                              {!hasAnyRoutingDiff && row.repo.sourceFile && (
-                                <div className="text-[10.5px] text-muted-foreground font-mono">
-                                  {row.repo.sourceFile}
-                                </div>
-                              )}
-                            </TableCell>
-
-                            {hasAnyRoutingDiff && (
-                              <TableCell className="text-xs space-y-0.5 max-w-[230px] whitespace-normal break-words">
-                                {rowMatchesLive ? (
-                                  <div className="text-muted-foreground">Matches live</div>
-                                ) : (
-                                  <>
-                                    <div className="font-mono">
-                                      {row.repo.present
-                                        ? row.repo.destinations.join(', ') || '—'
-                                        : 'not in repo overlay'}
-                                    </div>
-                                    <div className="text-muted-foreground">
-                                      {row.repo.fallbacks.length
-                                        ? `fallback ${row.repo.fallbacks.join(', ')}`
-                                        : 'no repo fallback'}
-                                    </div>
-                                  </>
-                                )}
-                                {row.repo.sourceFile && (
-                                  <div className="text-[10.5px] text-muted-foreground font-mono">
-                                    {row.repo.sourceFile}
-                                  </div>
-                                )}
-                              </TableCell>
-                            )}
-
-                            <TableCell
-                              data-testid={`models-actions-cell-${row.shortName}`}
-                              className="sticky right-0 z-10 bg-card pr-4 text-right min-w-[220px] max-w-[310px] whitespace-normal shadow-[-6px_0_8px_-6px_rgba(0,0,0,0.12)]"
-                            >
-                              <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
-                                <Button
-                                  type="button"
-                                  variant="outline"
-                                  size="sm"
-                                  className="h-7 px-2 text-xs"
-                                  onClick={() =>
-                                    openQuickEdit({
-                                      kind: row.killed ? 'restore_model_service' : 'kill_model_service',
-                                      service: row.shortName,
-                                    })
-                                  }
-                                >
-                                  <Power className="size-3 mr-1" />
-                                  {row.killed ? 'Restore' : 'Kill / Restore'}
-                                </Button>
-                                <Button
-                                  type="button"
-                                  variant="outline"
-                                  size="sm"
-                                  className="h-7 px-2 text-xs"
-                                  onClick={() =>
-                                    setRollbackTarget({
-                                      partKind: 'model_service',
-                                      partName: row.shortName,
-                                      label: row.shortName,
-                                    })
-                                  }
-                                >
-                                  <History className="size-3 mr-1" />
-                                  Roll back to earlier version
-                                </Button>
-                                {!row.isAdminOnly && (
-                                  <Button
-                                    type="button"
-                                    variant="outline"
-                                    size="sm"
-                                    className="h-7 px-2 text-xs"
-                                    onClick={() =>
-                                      setMeasureTarget({
-                                        kind: 'model',
-                                        name: row.shortName,
-                                        candidateValue: row.fqn,
-                                        livePricingModel: row.pricingDestinationModel,
-                                        currentLivePricingModel: currentDefaultLiveModel,
-                                        declaredTaskCount: 0,
-                                        declaredTasks: [],
-                                      })
-                                    }
-                                  >
-                                    <FlaskConical className="size-3 mr-1" />
-                                    Measure it first
-                                  </Button>
-                                )}
-                              </div>
-                            </TableCell>
+            loading={partsRes.loading && legacyServices.loading}
+            error={partsRes.error && legacyServices.error ? partsRes.error : null}
+            empty={modelRows.length === 0}
+            emptyMessage={PAGE_PLAIN_COPY.models.servicesEmptyState}
+            footer={
+              outsideSummary || usageQuery.error ? (
+                <div className="space-y-3">
+                  {usageQuery.error && (
+                    <div
+                      data-testid="models-usage-error-footer"
+                      className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground"
+                    >
+                      <span>Couldn&apos;t load 7-day usage metrics from the SQL warehouse.</span>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-7 px-2.5 text-xs"
+                        onClick={() => setUsageRetryNonce((n) => n + 1)}
+                      >
+                        Retry
+                      </Button>
+                    </div>
+                  )}
+                  {outsideSummary && (
+                    <div
+                      data-testid="outside-kit-endpoints-summary"
+                      className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground"
+                    >
+                      <span>
+                        {outsideSummary.endpointCount === 1
+                          ? `1 other endpoint was called outside the kit: ${count(outsideSummary.totalRequests)} requests and ${outsideSummary.costLabel}.`
+                          : `${outsideSummary.endpointCount} other endpoints were called outside the kit: ${count(outsideSummary.totalRequests)} requests and ${outsideSummary.costLabel}.`}
+                      </span>
+                      <button
+                        type="button"
+                        data-testid="toggle-outside-endpoints"
+                        aria-expanded={showOutsideEndpoints}
+                        onClick={() => setShowOutsideEndpoints((prev) => !prev)}
+                        className="shrink-0 font-medium text-link underline-offset-4 hover:underline cursor-pointer"
+                      >
+                        {showOutsideEndpoints ? 'Hide them' : 'Show them'}
+                      </button>
+                    </div>
+                  )}
+                  {outsideSummary && showOutsideEndpoints && (
+                    <div className="w-full overflow-x-auto rounded-lg border border-border bg-background">
+                      <Table data-testid="outside-kit-endpoints-table">
+                        <TableHeader>
+                          <TableRow className="bg-muted/35 hover:bg-muted/35">
+                            <TableHead className="pl-4 text-xs">Endpoint</TableHead>
+                            <TableHead className="px-3 text-right text-xs">Requests</TableHead>
+                            <TableHead className="px-3 text-right text-xs">Success</TableHead>
+                            <TableHead className="px-3 text-right text-xs">p95, worst day</TableHead>
+                            <TableHead className="pl-3 pr-4 text-right text-xs">Cost</TableHead>
                           </TableRow>
-                        );
-                      })}
-                    </TableBody>
-                  </Table>
-                );
-              }}
-            </DataState>
-          </Panel>
+                        </TableHeader>
+                        <TableBody>
+                          {outsideKitUsageRows.map((u) => {
+                            const hasUnpricedTraffic =
+                              (u.list_cost === null || u.list_cost === undefined) && (u.requests ?? 0) > 0;
+                            return (
+                              <TableRow key={u.service_name}>
+                                <TableCell
+                                  className="pl-4 pr-3 font-mono text-xs font-medium text-foreground break-all"
+                                  title={u.service_name}
+                                >
+                                  {shortModel(u.service_name)}
+                                </TableCell>
+                                <TableCell className="px-3 text-right font-mono text-xs tabular-nums">
+                                  {count(u.requests)}
+                                </TableCell>
+                                <TableCell className="px-3 text-right font-mono text-xs tabular-nums">
+                                  {ratio(u.succeeded, u.requests)}
+                                </TableCell>
+                                <TableCell className="px-3 text-right font-mono text-xs tabular-nums">
+                                  {formatP95Seconds(u.worst_daily_p95_ms)}
+                                </TableCell>
+                                <TableCell className="pl-3 pr-4 text-right font-mono text-xs tabular-nums">
+                                  {u.list_cost !== null && u.list_cost !== undefined ? (
+                                    money(u.list_cost, u.currency_code)
+                                  ) : hasUnpricedTraffic ? (
+                                    <span className="font-sans text-muted-foreground">Unknown</span>
+                                  ) : (
+                                    '—'
+                                  )}
+                                </TableCell>
+                              </TableRow>
+                            );
+                          })}
+                        </TableBody>
+                      </Table>
+                    </div>
+                  )}
+                </div>
+              ) : undefined
+            }
+          >
+            <Table data-testid="models-services-table">
+              <TableHeader>
+                <TableRow className="bg-muted/35 hover:bg-muted/35">
+                  <TableHead className="pl-5 text-xs">Model service</TableHead>
+                  <TableHead className="px-4 text-xs">Used by</TableHead>
+                  <TableHead className="px-4 text-right text-xs">Requests</TableHead>
+                  <TableHead className="px-4 text-right text-xs">Success</TableHead>
+                  <TableHead className="px-4 text-right text-xs whitespace-nowrap">p95, worst day</TableHead>
+                  <TableHead className="px-4 text-right text-xs">Cost</TableHead>
+                  <TableHead className="w-12 pr-4 text-right text-xs">
+                    <span className="sr-only">Actions</span>
+                  </TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {modelRows.map((row) => {
+                  const usage = usageByFqn.get(row.fqn) ?? null;
+                  const listedNames = row.listedInHarnesses.map(formatHarnessDisplayName);
+                  const isDefaultModel = defaultServiceShortNames.has(row.shortName);
+                  const reqs7d = usage?.requests ?? 0;
+                  const throttled7d = usage?.throttled ?? 0;
+                  const isRateLimited =
+                    reqs7d > 0 && throttled7d > 0 && throttled7d / reqs7d >= HOME_RATE_LIMIT_THRESHOLD;
+                  const routingLine = formatRoutingSummary(row.live?.destinations ?? [], row.live?.fallbacks ?? [], {
+                    healthStatus: row.healthStatus,
+                  });
 
-          <ModelUsagePanel />
+                  const overflowActions: TableOverflowAction[] = [
+                    {
+                      id: 'details',
+                      label: 'View details',
+                      onSelect: (triggerEl) => openModelDetail(row, triggerEl),
+                    },
+                    ...(!row.isAdminOnly
+                      ? [
+                          {
+                            id: 'measure',
+                            label: 'Measure a change to this model',
+                            onSelect: () => openMeasureForModel(row),
+                          },
+                        ]
+                      : []),
+                    {
+                      id: 'rollback',
+                      label: 'Roll back to an earlier version',
+                      onSelect: (triggerEl) => openRollbackForModel(row, triggerEl),
+                    },
+                    {
+                      id: 'kill',
+                      label: row.killed ? 'Turn on' : 'Turn off',
+                      destructive: !row.killed,
+                      onSelect: () => openKillOrRestoreForModel(row),
+                    },
+                  ];
+
+                  const costLoading = usageQuery.loading && !usageQuery.data;
+                  const costError = Boolean(usageQuery.error);
+                  const usageLoaded = !costLoading && !costError && usageQuery.data !== null;
+                  const costUnpriced =
+                    !costLoading &&
+                    !costError &&
+                    usage !== null &&
+                    (usage.list_cost === null || usage.list_cost === undefined) &&
+                    (usage.requests ?? 0) > 0;
+                  const costValue =
+                    usage && usage.list_cost !== null && usage.list_cost !== undefined
+                      ? money(usage.list_cost, usage.currency_code)
+                      : '—';
+
+                  return (
+                    <KitTableRow
+                      key={row.shortName}
+                      selected={selectedModelName === row.shortName}
+                      onOpenDetail={(rowEl) => openModelDetail(row, rowEl)}
+                    >
+                      <TableNameCell
+                        mono
+                        className="max-w-[26rem] whitespace-normal"
+                        name={
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="break-all">{row.shortName}</span>
+                            {row.killed && (
+                              <StatusBadge tone="bad" data-testid={`off-badge-${row.shortName}`}>
+                                Off
+                              </StatusBadge>
+                            )}
+                            {row.hasDrift && (
+                              <StatusBadge tone="bad" data-testid={`drift-badge-${row.shortName}`}>
+                                {DRIFT_BADGE_LABEL}
+                              </StatusBadge>
+                            )}
+                            {!row.killed && row.healthStatus === 'uc_only' && (
+                              <StatusBadge
+                                tone="warn"
+                                title="Live in Unity Catalog, not yet listed in developer pickers."
+                              >
+                                Unlisted
+                              </StatusBadge>
+                            )}
+                            {!row.killed && row.healthStatus === 'unknown' && (
+                              <StatusBadge tone="neutral">Unknown</StatusBadge>
+                            )}
+                            {!row.killed && row.healthStatus === 'config_only' && (
+                              <StatusBadge tone="warn">Config-only</StatusBadge>
+                            )}
+                            {isRateLimited && <StatusBadge tone="warn">Rate limited</StatusBadge>}
+                          </div>
+                        }
+                        secondary={
+                          <div className="space-y-0.5 whitespace-normal">
+                            <div className="break-words">{routingLine}</div>
+                            {row.driftSummary && (
+                              <div className="font-mono text-xs text-destructive break-words whitespace-normal">
+                                {row.driftSummary}
+                              </div>
+                            )}
+                            {row.live?.error && (
+                              <div className="text-xs text-destructive break-words">{row.live.error}</div>
+                            )}
+                          </div>
+                        }
+                      />
+
+                      <TableCell className="px-4 py-3 align-middle whitespace-normal">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {row.isAdminOnly ? (
+                            <Badge variant="outline" className="text-xs">
+                              Admin only
+                            </Badge>
+                          ) : listedNames.length > 0 ? (
+                            <>
+                              {listedNames.map((name) => (
+                                <Badge key={name} variant="secondary" className="text-xs">
+                                  {name}
+                                </Badge>
+                              ))}
+                              {isDefaultModel && (
+                                <Badge variant="outline" className="text-xs">
+                                  Default
+                                </Badge>
+                              )}
+                            </>
+                          ) : (
+                            <span className="text-xs text-muted-foreground">Unlisted</span>
+                          )}
+                        </div>
+                      </TableCell>
+
+                      <TableNumericCell
+                        loading={costLoading}
+                        unknown={costError}
+                        value={usage ? count(usage.requests) : usageLoaded ? '0' : '—'}
+                      />
+                      <TableNumericCell
+                        loading={costLoading}
+                        unknown={costError}
+                        value={usage ? ratio(usage.succeeded, usage.requests) : '—'}
+                      />
+                      <TableNumericCell
+                        loading={costLoading}
+                        unknown={costError}
+                        value={usage ? formatP95Seconds(usage.worst_daily_p95_ms) : '—'}
+                      />
+                      <TableNumericCell loading={costLoading} unknown={costError || costUnpriced} value={costValue} />
+
+                      <TableCell className="w-12 py-3 pl-2 pr-4 text-right align-middle">
+                        <TableRowOverflowMenu rowLabel={row.shortName} actions={overflowActions} />
+                      </TableCell>
+                    </KitTableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
+          </TableCardShell>
         </div>
       )}
 
       {/* ---- TAB 2: TOOLS (MCP) ---- */}
       {activeTab === 'mcp' && (
-        <div className="space-y-5" data-testid="parts-tab-mcp">
+        <div className="min-w-0 space-y-5" data-testid="parts-tab-mcp">
           {parts?.mcp.upgradeNote && (
             <Alert>
               <AlertTriangle className="size-4" />
@@ -669,33 +904,35 @@ export function PartsPage() {
           {parts?.mcp.whoCanUse && (
             <div
               data-testid="mcp-who-can-use"
-              className="rounded-lg border border-border/70 bg-muted/25 px-3.5 py-2.5 text-xs space-y-1"
+              className="rounded-lg border border-border/70 bg-muted/25 px-3.5 py-2.5 text-xs space-y-1.5"
             >
               <div className="flex flex-wrap items-center gap-1.5 font-medium text-foreground">
                 <Users className="size-3.5 text-primary" />
                 <span>Who can use Tools (MCP)</span>
-                <Badge variant="outline" className="text-[10px]">
+                <Badge variant="outline" className="text-xs">
                   {CONFIG_ACCESS_SOURCE_LABEL}
                 </Badge>
               </div>
-              <div className="text-muted-foreground">
-                Configured client users (<code>terraform.model_service_users</code>):{' '}
-                {parts.mcp.whoCanUse.modelServiceUsers.length > 0 ? (
-                  <code className="font-mono text-foreground">
-                    {parts.mcp.whoCanUse.modelServiceUsers.map(who).join(', ')}
-                  </code>
-                ) : (
-                  <span>none configured in kit.yaml</span>
-                )}
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-muted-foreground">
+                <span className="break-words">
+                  Configured client users (<code>terraform.model_service_users</code>):{' '}
+                  {parts.mcp.whoCanUse.modelServiceUsers.length > 0 ? (
+                    <code className="font-mono text-foreground break-all">
+                      {parts.mcp.whoCanUse.modelServiceUsers.map(who).join(', ')}
+                    </code>
+                  ) : (
+                    <span>none configured in kit.yaml</span>
+                  )}
+                </span>
                 {parts.mcp.whoCanUse.mcpGrantPolicies.length > 0 && (
-                  <>
-                    {' · '}MCP grant policies:{' '}
-                    <code className="font-mono text-foreground">
+                  <span className="break-words">
+                    MCP grant policies:{' '}
+                    <code className="font-mono text-foreground break-all">
                       {parts.mcp.whoCanUse.mcpGrantPolicies
                         .map((p) => `${p.name} (${p.schema}: ${p.principals.map(who).join(', ') || 'none'})`)
                         .join('; ')}
                     </code>
-                  </>
+                  </span>
                 )}
               </div>
             </div>
@@ -713,16 +950,8 @@ export function PartsPage() {
                   type="button"
                   variant="outline"
                   size="sm"
-                  onClick={() => openQuickEdit({ kind: 'add_mcp_server' })}
-                >
-                  <Plus className="size-3.5 mr-1.5" />
-                  Add MCP server
-                </Button>
-                <Button
-                  type="button"
-                  variant="destructive"
-                  size="sm"
                   onClick={() => openQuickEdit({ kind: 'remove_mcp_server' })}
+                  className="border-destructive-line text-destructive hover:bg-destructive-subtle hover:text-destructive"
                 >
                   <ShieldAlert className="size-3.5 mr-1.5" />
                   Kill MCP server
@@ -760,132 +989,135 @@ export function PartsPage() {
                 </div>
               </div>
             ) : (
-              <Table data-testid="mcp-services-table">
-                <TableHeader>
-                  <TableRow className="bg-muted/35 hover:bg-muted/35">
-                    <TableHead className="pl-4">MCP service</TableHead>
-                    <TableHead>Status</TableHead>
-                    <TableHead>Who can use ({CONFIG_ACCESS_SOURCE_LABEL})</TableHead>
-                    <TableHead>Connection &amp; tool selectors</TableHead>
-                    <TableHead>30d benchmark coverage</TableHead>
-                    <TableHead
-                      data-testid="mcp-actions-header"
-                      className="sticky right-0 z-10 bg-muted/95 backdrop-blur-xs pr-4 text-right whitespace-nowrap shadow-[-6px_0_8px_-6px_rgba(0,0,0,0.12)]"
-                    >
-                      Actions
-                    </TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {parts!.mcp.rows.map((mcp) => {
-                    const cov = coverage?.mcpServers[mcp.fqn] ?? coverage?.mcpServers[mcp.shortName];
-                    const declaredCount = cov?.declaredTasks.length ?? 0;
-                    const deepLink = `/benchmarks?part=${encodeURIComponent(`mcp:${mcp.shortName}`)}`;
-                    const mcpSchema = mcp.fqn.split('.').slice(0, 2).join('.');
-                    const matchingPolicies = (parts!.mcp.whoCanUse?.mcpGrantPolicies ?? []).filter(
-                      (p) => p.schema === mcpSchema
-                    );
-                    const cfgUsers = parts!.mcp.whoCanUse?.modelServiceUsers ?? [];
-                    return (
-                      <TableRow key={mcp.fqn} className="align-top">
-                        <TableCell className="pl-4 space-y-1 max-w-[175px] whitespace-normal break-words">
-                          <div className="font-mono text-xs font-semibold">{mcp.fqn}</div>
-                          {mcp.owner && <div className="text-xs text-muted-foreground">owner {mcp.owner}</div>}
-                          {mcp.mdmNote && <div className="text-[11px] text-warning-foreground">{mcp.mdmNote}</div>}
-                        </TableCell>
-                        <TableCell className="max-w-[95px] whitespace-normal">
-                          <Badge
-                            variant={
-                              mcp.status === 'live'
-                                ? 'secondary'
+              <div className="w-full overflow-x-auto">
+                <Table data-testid="mcp-services-table">
+                  <TableHeader>
+                    <TableRow className="bg-muted/35 hover:bg-muted/35">
+                      <TableHead className="pl-4 text-xs">MCP service</TableHead>
+                      <TableHead className="text-xs">Status</TableHead>
+                      <TableHead className="text-xs">Who can use ({CONFIG_ACCESS_SOURCE_LABEL})</TableHead>
+                      <TableHead className="text-xs">Connection &amp; tool selectors</TableHead>
+                      <TableHead className="text-xs">30d benchmark coverage</TableHead>
+                      <TableHead data-testid="mcp-actions-header" className="pr-4 text-right text-xs whitespace-nowrap">
+                        Actions
+                      </TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {parts!.mcp.rows.map((mcp) => {
+                      const cov = coverage?.mcpServers[mcp.fqn] ?? coverage?.mcpServers[mcp.shortName];
+                      const declaredCount = cov?.declaredTasks.length ?? 0;
+                      const deepLink = `/benchmarks?part=${encodeURIComponent(`mcp:${mcp.shortName}`)}`;
+                      const mcpSchema = mcp.fqn.split('.').slice(0, 2).join('.');
+                      const matchingPolicies = (parts!.mcp.whoCanUse?.mcpGrantPolicies ?? []).filter(
+                        (p) => p.schema === mcpSchema
+                      );
+                      const cfgUsers = parts!.mcp.whoCanUse?.modelServiceUsers ?? [];
+                      return (
+                        <TableRow key={mcp.fqn} className="align-top">
+                          <TableCell className="pl-4 space-y-1 whitespace-normal break-words">
+                            <div className="font-mono text-xs font-semibold break-all">{mcp.fqn}</div>
+                            {mcp.owner && <div className="text-xs text-muted-foreground">owner {mcp.owner}</div>}
+                            {mcp.mdmNote && <div className="text-xs text-warning-foreground">{mcp.mdmNote}</div>}
+                          </TableCell>
+                          <TableCell className="whitespace-normal">
+                            <Badge
+                              variant={
+                                mcp.status === 'live'
+                                  ? 'secondary'
+                                  : mcp.status === 'config_only'
+                                    ? 'destructive'
+                                    : 'outline'
+                              }
+                            >
+                              {mcp.status === 'live'
+                                ? 'Live'
                                 : mcp.status === 'config_only'
-                                  ? 'destructive'
-                                  : 'outline'
-                            }
+                                  ? 'Config-only'
+                                  : mcp.status === 'unknown'
+                                    ? 'Unknown'
+                                    : 'Unlisted'}
+                            </Badge>
+                          </TableCell>
+                          <TableCell className="text-xs space-y-0.5 whitespace-normal break-words">
+                            <div className="font-mono break-all">
+                              {cfgUsers.length > 0 ? cfgUsers.map(who).join(', ') : '—'}
+                            </div>
+                            {matchingPolicies.map((pol) => (
+                              <div key={pol.name} className="text-xs text-muted-foreground break-words">
+                                policy <code>{pol.name}</code>: {pol.principals.map(who).join(', ')}
+                              </div>
+                            ))}
+                            <div className="text-xs text-muted-foreground">{CONFIG_ACCESS_SOURCE_LABEL}</div>
+                          </TableCell>
+                          <TableCell className="text-xs space-y-0.5 whitespace-normal break-words">
+                            <div>
+                              {mcp.sourceConnection ? `connection: ${mcp.sourceConnection}` : 'managed service'}
+                            </div>
+                            {mcp.includeToolSelectors.length > 0 && (
+                              <div className="font-mono text-xs text-muted-foreground break-words">
+                                tools: {mcp.includeToolSelectors.join(', ')}
+                              </div>
+                            )}
+                          </TableCell>
+                          <TableCell className="text-xs space-y-1 whitespace-normal break-words">
+                            <Badge variant="outline" className="font-mono text-xs">
+                              {formatCoverageBadge(cov, totalTrials30d)}
+                            </Badge>
+                            <div>
+                              <Link to={deepLink} className="text-xs text-link underline-offset-4 hover:underline">
+                                Build test from sessions using this part
+                              </Link>
+                            </div>
+                          </TableCell>
+                          <TableCell
+                            data-testid={`mcp-actions-cell-${mcp.shortName}`}
+                            className="pr-4 text-right whitespace-normal"
                           >
-                            {mcp.status === 'live'
-                              ? 'Live'
-                              : mcp.status === 'config_only'
-                                ? 'Config-only'
-                                : mcp.status === 'unknown'
-                                  ? 'Unknown'
-                                  : 'Unlisted'}
-                          </Badge>
-                        </TableCell>
-                        <TableCell className="text-xs space-y-0.5 max-w-[170px] whitespace-normal break-words">
-                          <div className="font-mono">{cfgUsers.length > 0 ? cfgUsers.map(who).join(', ') : '—'}</div>
-                          {matchingPolicies.map((pol) => (
-                            <div key={pol.name} className="text-[11px] text-muted-foreground">
-                              policy <code>{pol.name}</code>: {pol.principals.map(who).join(', ')}
+                            <div className="flex flex-wrap items-center justify-end gap-1.5">
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                className="h-7 px-2 text-xs"
+                                onClick={() =>
+                                  setMeasureTarget({
+                                    kind: 'mcp',
+                                    name: mcp.shortName,
+                                    candidateValue: mcp.fqn,
+                                    livePricingModel: currentDefaultLiveModel,
+                                    currentLivePricingModel: currentDefaultLiveModel,
+                                    declaredTaskCount: declaredCount,
+                                    declaredTasks: cov?.declaredTasks ?? [],
+                                  })
+                                }
+                              >
+                                <FlaskConical className="size-3 mr-1" />
+                                Measure it first
+                              </Button>
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                className="h-7 px-2 text-xs"
+                                onClick={() =>
+                                  setRollbackTarget({
+                                    partKind: 'mcp_servers',
+                                    label: `MCP (${mcp.shortName})`,
+                                  })
+                                }
+                              >
+                                <History className="size-3 mr-1" />
+                                Roll back
+                              </Button>
                             </div>
-                          ))}
-                          <div className="text-[10.5px] text-muted-foreground">{CONFIG_ACCESS_SOURCE_LABEL}</div>
-                        </TableCell>
-                        <TableCell className="text-xs space-y-0.5 max-w-[175px] whitespace-normal break-words">
-                          <div>{mcp.sourceConnection ? `connection: ${mcp.sourceConnection}` : 'managed service'}</div>
-                          {mcp.includeToolSelectors.length > 0 && (
-                            <div className="font-mono text-[11px] text-muted-foreground">
-                              tools: {mcp.includeToolSelectors.join(', ')}
-                            </div>
-                          )}
-                        </TableCell>
-                        <TableCell className="text-xs space-y-1 max-w-[150px] whitespace-normal break-words">
-                          <Badge variant="outline" className="font-mono text-[11px]">
-                            {formatCoverageBadge(cov, totalTrials30d)}
-                          </Badge>
-                          <div>
-                            <Link to={deepLink} className="text-[11px] text-primary underline">
-                              Build test from sessions using this part
-                            </Link>
-                          </div>
-                        </TableCell>
-                        <TableCell
-                          data-testid={`mcp-actions-cell-${mcp.shortName}`}
-                          className="sticky right-0 z-10 bg-card pr-4 text-right min-w-[165px] max-w-[205px] whitespace-normal shadow-[-6px_0_8px_-6px_rgba(0,0,0,0.12)]"
-                        >
-                          <div className="flex flex-wrap items-center justify-end gap-1.5">
-                            <Button
-                              type="button"
-                              variant="outline"
-                              size="sm"
-                              className="h-7 px-2 text-xs"
-                              onClick={() =>
-                                setMeasureTarget({
-                                  kind: 'mcp',
-                                  name: mcp.shortName,
-                                  candidateValue: mcp.fqn,
-                                  livePricingModel: currentDefaultLiveModel,
-                                  currentLivePricingModel: currentDefaultLiveModel,
-                                  declaredTaskCount: declaredCount,
-                                  declaredTasks: cov?.declaredTasks ?? [],
-                                })
-                              }
-                            >
-                              <FlaskConical className="size-3 mr-1" />
-                              Measure it first
-                            </Button>
-                            <Button
-                              type="button"
-                              variant="outline"
-                              size="sm"
-                              className="h-7 px-2 text-xs"
-                              onClick={() =>
-                                setRollbackTarget({
-                                  partKind: 'mcp_servers',
-                                  label: `MCP (${mcp.shortName})`,
-                                })
-                              }
-                            >
-                              <History className="size-3 mr-1" />
-                              Roll back
-                            </Button>
-                          </div>
-                        </TableCell>
-                      </TableRow>
-                    );
-                  })}
-                </TableBody>
-              </Table>
+                          </TableCell>
+                        </TableRow>
+                      );
+                    })}
+                  </TableBody>
+                </Table>
+              </div>
             )}
           </Panel>
         </div>
@@ -893,7 +1125,7 @@ export function PartsPage() {
 
       {/* ---- TAB 3: SKILLS ---- */}
       {activeTab === 'skills' && (
-        <div className="space-y-5" data-testid="parts-tab-skills">
+        <div className="min-w-0 space-y-5" data-testid="parts-tab-skills">
           {parts?.skills.upgradeNote && (
             <Alert data-testid="skills-upgrade-note">
               <AlertTriangle className="size-4" />
@@ -908,28 +1140,32 @@ export function PartsPage() {
           {parts?.skills.whoCanUse && (
             <div
               data-testid="skills-who-can-use"
-              className="rounded-lg border border-border/70 bg-muted/25 px-3.5 py-2.5 text-xs space-y-1"
+              className="rounded-lg border border-border/70 bg-muted/25 px-3.5 py-2.5 text-xs space-y-1.5"
             >
               <div className="flex flex-wrap items-center gap-1.5 font-medium text-foreground">
                 <Users className="size-3.5 text-primary" />
                 <span>Who can use Skills</span>
-                <Badge variant="outline" className="text-[10px]">
+                <Badge variant="outline" className="text-xs">
                   {CONFIG_ACCESS_SOURCE_LABEL}
                 </Badge>
               </div>
-              <div className="text-muted-foreground">
-                Stable readers:{' '}
-                <code className="font-mono text-foreground">
-                  {parts.skills.whoCanUse.stableReaders.length > 0
-                    ? parts.skills.whoCanUse.stableReaders.map(who).join(', ')
-                    : 'none'}
-                </code>
-                {' · '}Beta readers:{' '}
-                <code className="font-mono text-foreground">
-                  {parts.skills.whoCanUse.betaReaders.length > 0
-                    ? parts.skills.whoCanUse.betaReaders.map(who).join(', ')
-                    : 'none'}
-                </code>
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-muted-foreground">
+                <span>
+                  Stable readers:{' '}
+                  <code className="font-mono text-foreground break-all">
+                    {parts.skills.whoCanUse.stableReaders.length > 0
+                      ? parts.skills.whoCanUse.stableReaders.map(who).join(', ')
+                      : 'none'}
+                  </code>
+                </span>
+                <span>
+                  Beta readers:{' '}
+                  <code className="font-mono text-foreground break-all">
+                    {parts.skills.whoCanUse.betaReaders.length > 0
+                      ? parts.skills.whoCanUse.betaReaders.map(who).join(', ')
+                      : 'none'}
+                  </code>
+                </span>
               </div>
             </div>
           )}
@@ -963,148 +1199,153 @@ export function PartsPage() {
             ) : (parts?.skills.rows.length ?? 0) === 0 ? (
               <Nothing title="No skills published yet. Drop a skill folder (SKILL.md + files) into the upload card below to stage and draft skills/<name>/v1/<name>/SKILL.md." />
             ) : (
-              <Table data-testid="skills-table">
-                <TableHeader>
-                  <TableRow className="bg-muted/35 hover:bg-muted/35">
-                    <TableHead className="pl-4">Skill &amp; version</TableHead>
-                    <TableHead>Channel &amp; UC state</TableHead>
-                    <TableHead>Who can use ({CONFIG_ACCESS_SOURCE_LABEL})</TableHead>
-                    <TableHead>Finalized</TableHead>
-                    <TableHead>30d benchmark coverage</TableHead>
-                    <TableHead
-                      data-testid="skills-actions-header"
-                      className="sticky right-0 z-10 bg-muted/95 backdrop-blur-xs pr-4 text-right whitespace-nowrap shadow-[-6px_0_8px_-6px_rgba(0,0,0,0.12)]"
-                    >
-                      Actions
-                    </TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {parts!.skills.rows.map((sk) => {
-                    const cov = coverage?.skills[sk.skillName];
-                    const declaredCount = cov?.declaredTasks.length ?? 0;
-                    const deepLink = `/benchmarks?part=${encodeURIComponent(`skill:${sk.skillName}`)}`;
-                    const readersForChannel =
-                      sk.channel === 'beta'
-                        ? (parts!.skills.whoCanUse?.betaReaders ?? [])
-                        : (parts!.skills.whoCanUse?.stableReaders ?? []);
-                    return (
-                      <TableRow key={sk.fqn} className="align-top">
-                        <TableCell className="pl-4 space-y-0.5 max-w-[195px] whitespace-normal break-words">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="font-mono text-xs font-semibold">{sk.skillName}</span>
-                            {sk.version && <Badge variant="outline">{sk.version}</Badge>}
-                          </div>
-                          <div className="font-mono text-[11px] text-muted-foreground">{sk.fqn}</div>
-                          {sk.description && <div className="text-xs text-muted-foreground">{sk.description}</div>}
-                        </TableCell>
-                        <TableCell className="space-y-1 max-w-[125px] whitespace-normal">
-                          <div className="flex flex-wrap items-center gap-1">
-                            <Badge variant={sk.channel === 'stable' ? 'secondary' : 'outline'}>{sk.channel}</Badge>
-                            {sk.driftStatus === 'in_sync' ? (
-                              <Badge variant="secondary">In sync</Badge>
-                            ) : sk.driftStatus === 'unpublished_in_uc' ? (
-                              <Badge variant="destructive">Unpublished in UC</Badge>
-                            ) : sk.driftStatus === 'unfinalized_in_uc' ? (
-                              <Badge variant="destructive">Unfinalized in UC</Badge>
-                            ) : sk.driftStatus === 'uc_only' ? (
-                              <Badge
-                                variant="outline"
-                                title="Published in Unity Catalog, not yet listed in coding-agent settings."
-                              >
-                                Unlisted
-                              </Badge>
-                            ) : sk.driftStatus === 'unknown' ? (
-                              <Badge variant="outline">Unknown</Badge>
-                            ) : (
-                              <Badge variant="outline">Upgrade pending</Badge>
-                            )}
-                          </div>
-                        </TableCell>
-                        <TableCell className="text-xs space-y-0.5 max-w-[155px] whitespace-normal break-words">
-                          <div className="font-mono">
-                            {readersForChannel.length > 0 ? readersForChannel.map(who).join(', ') : '—'}
-                          </div>
-                          <div className="text-[10.5px] text-muted-foreground">{CONFIG_ACCESS_SOURCE_LABEL}</div>
-                        </TableCell>
-                        <TableCell className="text-xs text-muted-foreground max-w-[130px] whitespace-normal break-words">
-                          {sk.finalizeTime ? utc(sk.finalizeTime) : '—'}
-                        </TableCell>
-                        <TableCell className="text-xs space-y-1 max-w-[160px] whitespace-normal break-words">
-                          <Badge variant="outline" className="font-mono text-[11px]">
-                            {formatCoverageBadge(cov, totalTrials30d)}
-                          </Badge>
-                          {declaredCount === 0 && (
-                            <div>
-                              <Link to={deepLink} className="text-[11px] font-medium text-primary underline">
-                                Build test from sessions using this skill
-                              </Link>
+              <div className="w-full overflow-x-auto">
+                <Table data-testid="skills-table">
+                  <TableHeader>
+                    <TableRow className="bg-muted/35 hover:bg-muted/35">
+                      <TableHead className="pl-4 text-xs">Skill &amp; version</TableHead>
+                      <TableHead className="text-xs">Channel &amp; UC state</TableHead>
+                      <TableHead className="text-xs">Who can use ({CONFIG_ACCESS_SOURCE_LABEL})</TableHead>
+                      <TableHead className="text-xs">Finalized</TableHead>
+                      <TableHead className="text-xs">30d benchmark coverage</TableHead>
+                      <TableHead
+                        data-testid="skills-actions-header"
+                        className="pr-4 text-right text-xs whitespace-nowrap"
+                      >
+                        Actions
+                      </TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {parts!.skills.rows.map((sk) => {
+                      const cov = coverage?.skills[sk.skillName];
+                      const declaredCount = cov?.declaredTasks.length ?? 0;
+                      const deepLink = `/benchmarks?part=${encodeURIComponent(`skill:${sk.skillName}`)}`;
+                      const readersForChannel =
+                        sk.channel === 'beta'
+                          ? (parts!.skills.whoCanUse?.betaReaders ?? [])
+                          : (parts!.skills.whoCanUse?.stableReaders ?? []);
+                      return (
+                        <TableRow key={sk.fqn} className="align-top">
+                          <TableCell className="pl-4 space-y-0.5 whitespace-normal break-words">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-mono text-xs font-semibold">{sk.skillName}</span>
+                              {sk.version && <Badge variant="outline">{sk.version}</Badge>}
                             </div>
-                          )}
-                        </TableCell>
-                        <TableCell
-                          data-testid={`skills-actions-cell-${sk.skillName}`}
-                          className="sticky right-0 z-10 bg-card pr-4 text-right min-w-[165px] max-w-[205px] whitespace-normal shadow-[-6px_0_8px_-6px_rgba(0,0,0,0.12)]"
-                        >
-                          <div className="flex flex-wrap items-center justify-end gap-1.5">
-                            <Button
-                              type="button"
-                              variant="outline"
-                              size="sm"
-                              className="h-7 px-2 text-xs"
-                              disabled={!sk.inRepoOverlay}
-                              title={
-                                sk.inRepoOverlay
-                                  ? 'Run a controlled comparison with this skill folder from the eval wheel'
-                                  : 'Not in the eval wheel yet — stage and apply this skill folder below (with coding-agent config unchecked) before measuring.'
-                              }
-                              onClick={() =>
-                                setMeasureTarget({
-                                  kind: 'skill',
-                                  name: sk.skillName,
-                                  candidateValue: sk.fqn,
-                                  livePricingModel: currentDefaultLiveModel,
-                                  currentLivePricingModel: currentDefaultLiveModel,
-                                  declaredTaskCount: declaredCount,
-                                  declaredTasks: cov?.declaredTasks ?? [],
-                                })
-                              }
-                            >
-                              <FlaskConical className="size-3 mr-1" />
-                              Measure it first
-                            </Button>
-                            <Button
-                              type="button"
-                              variant="outline"
-                              size="sm"
-                              className="h-7 px-2 text-xs"
-                              onClick={() =>
-                                setRollbackTarget({
-                                  partKind: 'skills',
-                                  partName: sk.skillName,
-                                  label: `skill ${sk.skillName}`,
-                                })
-                              }
-                            >
-                              <History className="size-3 mr-1" />
-                              Roll back
-                            </Button>
-                          </div>
-                        </TableCell>
-                      </TableRow>
-                    );
-                  })}
-                </TableBody>
-              </Table>
+                            <div className="font-mono text-xs text-muted-foreground break-all">{sk.fqn}</div>
+                            {sk.description && <div className="text-xs text-muted-foreground">{sk.description}</div>}
+                          </TableCell>
+                          <TableCell className="space-y-1 whitespace-normal">
+                            <div className="flex flex-wrap items-center gap-1">
+                              <Badge variant={sk.channel === 'stable' ? 'secondary' : 'outline'}>{sk.channel}</Badge>
+                              {sk.driftStatus === 'in_sync' ? (
+                                <Badge variant="secondary">In sync</Badge>
+                              ) : sk.driftStatus === 'unpublished_in_uc' ? (
+                                <Badge variant="destructive">Unpublished in UC</Badge>
+                              ) : sk.driftStatus === 'unfinalized_in_uc' ? (
+                                <Badge variant="destructive">Unfinalized in UC</Badge>
+                              ) : sk.driftStatus === 'uc_only' ? (
+                                <Badge
+                                  variant="outline"
+                                  title="Published in Unity Catalog, not yet listed in coding-agent settings."
+                                >
+                                  Unlisted
+                                </Badge>
+                              ) : sk.driftStatus === 'unknown' ? (
+                                <Badge variant="outline">Unknown</Badge>
+                              ) : (
+                                <Badge variant="outline">Upgrade pending</Badge>
+                              )}
+                            </div>
+                          </TableCell>
+                          <TableCell className="text-xs space-y-0.5 whitespace-normal break-words">
+                            <div className="font-mono break-all">
+                              {readersForChannel.length > 0 ? readersForChannel.map(who).join(', ') : '—'}
+                            </div>
+                            <div className="text-xs text-muted-foreground">{CONFIG_ACCESS_SOURCE_LABEL}</div>
+                          </TableCell>
+                          <TableCell className="text-xs text-muted-foreground whitespace-normal break-words">
+                            {sk.finalizeTime ? utc(sk.finalizeTime) : '—'}
+                          </TableCell>
+                          <TableCell className="text-xs space-y-1 whitespace-normal break-words">
+                            <Badge variant="outline" className="font-mono text-xs">
+                              {formatCoverageBadge(cov, totalTrials30d)}
+                            </Badge>
+                            {declaredCount === 0 && (
+                              <div>
+                                <Link
+                                  to={deepLink}
+                                  className="text-xs font-medium text-link underline-offset-4 hover:underline"
+                                >
+                                  Build test from sessions using this skill
+                                </Link>
+                              </div>
+                            )}
+                          </TableCell>
+                          <TableCell
+                            data-testid={`skills-actions-cell-${sk.skillName}`}
+                            className="pr-4 text-right whitespace-normal"
+                          >
+                            <div className="flex flex-wrap items-center justify-end gap-1.5">
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                className="h-7 px-2 text-xs"
+                                disabled={!sk.inRepoOverlay}
+                                title={
+                                  sk.inRepoOverlay
+                                    ? 'Run a controlled comparison with this skill folder from the eval wheel'
+                                    : 'Not in the eval wheel yet — stage and apply this skill folder below (with coding-agent config unchecked) before measuring.'
+                                }
+                                onClick={() =>
+                                  setMeasureTarget({
+                                    kind: 'skill',
+                                    name: sk.skillName,
+                                    candidateValue: sk.fqn,
+                                    livePricingModel: currentDefaultLiveModel,
+                                    currentLivePricingModel: currentDefaultLiveModel,
+                                    declaredTaskCount: declaredCount,
+                                    declaredTasks: cov?.declaredTasks ?? [],
+                                  })
+                                }
+                              >
+                                <FlaskConical className="size-3 mr-1" />
+                                Measure it first
+                              </Button>
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                className="h-7 px-2 text-xs"
+                                onClick={() =>
+                                  setRollbackTarget({
+                                    partKind: 'skills',
+                                    partName: sk.skillName,
+                                    label: `skill ${sk.skillName}`,
+                                  })
+                                }
+                              >
+                                <History className="size-3 mr-1" />
+                                Roll back
+                              </Button>
+                            </div>
+                          </TableCell>
+                        </TableRow>
+                      );
+                    })}
+                  </TableBody>
+                </Table>
+              </div>
             )}
           </Panel>
           <SkillsUploadCard onOpenManageSkills={() => openQuickEdit({ kind: 'set_enabled_skills' })} />
         </div>
       )}
 
-      {/* ---- TAB 4: HARNESSES & POLICY ---- */}
+      {/* ---- TAB 4: POLICY (Harnesses & policy) ---- */}
       {activeTab === 'harnesses' && (
-        <div className="space-y-5" data-testid="parts-tab-harnesses">
+        <div className="min-w-0 space-y-5" data-testid="parts-tab-harnesses">
           <Panel
             title="Enabled harnesses &amp; default models"
             description="The published coding-agent config: per-harness model lists, default models, smart routing, and trace header keys. A static list fills the client's model picker; the gateway's EXECUTE grants below are what actually allow a call."
@@ -1126,16 +1367,8 @@ export function PartsPage() {
                   type="button"
                   variant="outline"
                   size="sm"
-                  onClick={() => openQuickEdit({ kind: 'set_harness_settings' })}
-                >
-                  <Settings2 className="size-3.5 mr-1.5" />
-                  Edit harness settings
-                </Button>
-                <Button
-                  type="button"
-                  variant="destructive"
-                  size="sm"
                   onClick={() => openQuickEdit({ kind: 'offer_system_ai_model' })}
+                  className="border-destructive-line text-destructive hover:bg-destructive-subtle hover:text-destructive"
                 >
                   <ShieldAlert className="size-3.5 mr-1.5" />
                   Offer system.ai model
@@ -1167,25 +1400,33 @@ export function PartsPage() {
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
                 {publishedAgents.map((h) => {
                   const isCodex = h.agent.toLowerCase().includes('codex');
+                  const displayName = formatHarnessDisplayName(h.agent);
+                  const defaultEntries = Object.entries(h.defaults);
                   return (
-                    <div key={h.agent} className="rounded-lg border border-border/70 bg-muted/25 p-3.5 space-y-2">
+                    <div
+                      key={h.agent}
+                      data-testid={`harness-card-${h.agent}`}
+                      className="min-w-0 rounded-lg border border-border/70 bg-muted/25 p-3.5 space-y-2.5"
+                    >
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                          <span className="inline-flex size-7 items-center justify-center rounded-md bg-primary/10 text-primary">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="inline-flex size-7 shrink-0 items-center justify-center rounded-md bg-primary/10 text-primary">
                             {isCodex ? <Code2 className="size-4" /> : <Terminal className="size-4" />}
                           </span>
-                          <span className="font-semibold capitalize">{agentLabel(h.agent)}</span>
+                          <span className="font-semibold text-foreground">{displayName}</span>
                         </div>
                         <div className="flex flex-wrap items-center gap-1.5">
-                          {h.isDefault && <Badge variant="secondary">default agent</Badge>}
+                          {h.isDefault && <Badge variant="secondary">Default agent</Badge>}
                           <Badge variant="outline">
-                            {h.source === 'model_services' ? 'static list' : h.source.replace(/_/g, ' ')}
+                            {h.source === 'model_services' ? 'Static list' : h.source.replace(/_/g, ' ')}
                           </Badge>
                           <Button
                             type="button"
                             variant="outline"
                             size="sm"
-                            className="h-6 px-2 text-[11px]"
+                            aria-label={`Edit ${displayName} models`}
+                            data-testid={`edit-harness-models-${h.agent}`}
+                            className="h-7 px-2 text-xs"
                             onClick={() =>
                               openQuickEdit({
                                 kind: 'set_harness_models',
@@ -1198,46 +1439,83 @@ export function PartsPage() {
                             <Pencil className="size-3 mr-1" />
                             Edit models
                           </Button>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            aria-label={`Edit ${displayName} settings`}
+                            data-testid={`edit-harness-settings-${h.agent}`}
+                            className="h-7 px-2 text-xs"
+                            onClick={() =>
+                              openQuickEdit({
+                                kind: 'set_harness_settings',
+                                agent: h.agent,
+                                settingKey: 'tracing',
+                                tracingEnabled: h.tracingEnabled,
+                                tracingKnown: h.tracingKnown,
+                                smartRoutingEnabled: h.smartRoutingEnabled,
+                                httpHeaderKeys: h.httpHeaderKeys,
+                                lockAgent: true,
+                              })
+                            }
+                          >
+                            <Settings2 className="size-3 mr-1" />
+                            Edit settings
+                          </Button>
                         </div>
                       </div>
+
                       <div className="flex flex-wrap gap-1.5">
                         {h.models.map((m) => (
-                          <Badge key={m} variant="outline" className="font-mono text-[11px] bg-card">
+                          <Badge key={m} variant="outline" className="font-mono text-xs bg-card">
                             {shortModel(m)}
                           </Badge>
                         ))}
                         {h.location && (
-                          <span className="text-xs text-muted-foreground">
+                          <span className="text-xs text-muted-foreground break-words">
                             every service in {h.location} the developer can use
                           </span>
                         )}
                       </div>
-                      {Object.keys(h.defaults).length > 0 && (
-                        <div className="text-muted-foreground">
-                          {Object.entries(h.defaults)
-                            .map(
-                              ([k, v]) =>
-                                `${
-                                  k
-                                    .replace(/^default_/, '')
-                                    .replace(/_model$/, '')
-                                    .replace(/_/g, ' ') || 'default'
-                                }: ${shortModel(v)}`
-                            )
-                            .join(' · ')}
+
+                      {defaultEntries.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-muted-foreground">
+                          {defaultEntries.map(([k, v]) => (
+                            <span key={k} className="break-words">
+                              {k
+                                .replace(/^default_/, '')
+                                .replace(/_model$/, '')
+                                .replace(/_/g, ' ') || 'default'}
+                              : <code className="font-mono text-foreground">{shortModel(v)}</code>
+                            </span>
+                          ))}
                         </div>
                       )}
-                      <div className="text-muted-foreground">
-                        Smart routing:{' '}
-                        <code>{h.smartRoutingEnabled === null ? 'default' : h.smartRoutingEnabled ? 'on' : 'off'}</code>{' '}
-                        · Tracing:{' '}
-                        <code>
-                          {h.tracingEnabled === true ? 'On' : h.tracingEnabled === false ? 'Off' : 'Off (not set)'}
-                        </code>
+
+                      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-muted-foreground">
+                        <span>
+                          Smart routing:{' '}
+                          <code className="text-foreground">
+                            {h.smartRoutingEnabled === null ? 'default' : h.smartRoutingEnabled ? 'on' : 'off'}
+                          </code>
+                        </span>
+                        <span>
+                          Tracing:{' '}
+                          <code className="text-foreground">
+                            {h.tracingEnabled === true
+                              ? 'On'
+                              : h.tracingEnabled === false
+                                ? 'Off'
+                                : h.tracingKnown
+                                  ? 'Off (not set)'
+                                  : 'Unknown'}
+                          </code>
+                        </span>
                       </div>
+
                       {h.httpHeaderKeys.length > 0 && (
-                        <div className="text-muted-foreground">
-                          Header keys: <code className="font-mono">{h.httpHeaderKeys.join(', ')}</code>
+                        <div className="text-muted-foreground break-words">
+                          Header keys: <code className="font-mono text-foreground">{h.httpHeaderKeys.join(', ')}</code>
                         </div>
                       )}
                     </div>
@@ -1275,85 +1553,87 @@ export function PartsPage() {
                 hint={PAGE_PLAIN_COPY.models.servicesErrorHint}
               >
                 {(rows) => (
-                  <Table>
-                    <TableHeader>
-                      <TableRow className="bg-muted/35 hover:bg-muted/35">
-                        <TableHead className="pl-4">Service &amp; status</TableHead>
-                        <TableHead>Compatible harnesses</TableHead>
-                        <TableHead>Rate limits</TableHead>
-                        <TableHead className="pr-4">Who can call it</TableHead>
-                      </TableRow>
-                    </TableHeader>
-                    <TableBody>
-                      {rows.map((row) => {
-                        const liveHarnesses = harnessesFromLive(row.live);
-                        return (
-                          <TableRow key={row.shortName} className="align-top">
-                            <TableCell className="pl-4 space-y-1">
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <span className="font-mono text-xs font-semibold">{row.shortName}</span>
-                                {row.killed ? (
-                                  <Badge variant="destructive">Killed</Badge>
-                                ) : row.healthStatus === 'live' ? (
-                                  <Badge variant="secondary">Live</Badge>
-                                ) : row.healthStatus === 'uc_only' ? (
-                                  <Badge variant="outline">Unlisted</Badge>
-                                ) : row.healthStatus === 'unknown' ? (
-                                  <Badge variant="outline">Unknown</Badge>
-                                ) : (
-                                  <Badge variant="outline">Config-only</Badge>
-                                )}
-                                {row.isAdminOnly && <Badge variant="outline">Admin-only</Badge>}
-                              </div>
-                            </TableCell>
-                            <TableCell className="text-xs">
-                              {liveHarnesses.length > 0 ? (
-                                <div className="flex flex-wrap gap-1">
-                                  {liveHarnesses.map((h) => (
-                                    <Badge key={h} variant="secondary">
-                                      {h}
-                                    </Badge>
-                                  ))}
-                                </div>
-                              ) : (
-                                <span className="text-muted-foreground">—</span>
-                              )}
-                            </TableCell>
-                            <TableCell className="text-xs tabular-nums text-muted-foreground">
-                              {(row.live?.rateLimits ?? []).length > 0 ? (
-                                (row.live?.rateLimits ?? []).map((r) => (
-                                  <div key={`${r.key}-${r.principal ?? ''}`}>
-                                    {r.requests}/{(r.period ?? '').toLowerCase()}{' '}
-                                    {r.key.toLowerCase().replace(/_/g, ' ')}
-                                    {r.principal && ` (${who(r.principal)})`}
-                                  </div>
-                                ))
-                              ) : (
-                                <span>—</span>
-                              )}
-                            </TableCell>
-                            <TableCell className="pr-4 text-xs">
-                              {(row.live?.callers ?? []).map((c) => (
-                                <div key={`${c.principal}-${c.privilege}-${c.inheritedFrom ?? ''}`}>
-                                  {who(c.principal)}
-                                  {c.privilege !== 'EXECUTE' && ` (${c.privilege.toLowerCase().replace(/_/g, ' ')})`}
-                                  {c.inheritedFrom && (
-                                    <span className="text-muted-foreground"> from {c.inheritedFrom}</span>
+                  <div className="w-full overflow-x-auto">
+                    <Table>
+                      <TableHeader>
+                        <TableRow className="bg-muted/35 hover:bg-muted/35">
+                          <TableHead className="pl-4 text-xs">Service &amp; status</TableHead>
+                          <TableHead className="text-xs">Compatible harnesses</TableHead>
+                          <TableHead className="text-xs">Rate limits</TableHead>
+                          <TableHead className="pr-4 text-xs">Who can call it</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {rows.map((row) => {
+                          const liveHarnesses = harnessesFromLive(row.live);
+                          return (
+                            <TableRow key={row.shortName} className="align-top">
+                              <TableCell className="pl-4 space-y-1">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="font-mono text-xs font-semibold">{row.shortName}</span>
+                                  {row.killed ? (
+                                    <Badge variant="destructive">Off</Badge>
+                                  ) : row.healthStatus === 'live' ? (
+                                    <Badge variant="secondary">Live</Badge>
+                                  ) : row.healthStatus === 'uc_only' ? (
+                                    <Badge variant="outline">Unlisted</Badge>
+                                  ) : row.healthStatus === 'unknown' ? (
+                                    <Badge variant="outline">Unknown</Badge>
+                                  ) : (
+                                    <Badge variant="outline">Config-only</Badge>
                                   )}
+                                  {row.isAdminOnly && <Badge variant="outline">Admin only</Badge>}
                                 </div>
-                              ))}
-                              {row.live?.owner && (
-                                <div className="text-muted-foreground">+ owner {who(row.live.owner)}</div>
-                              )}
-                              {!row.live?.callers?.length && !row.live?.owner && (
-                                <span className="text-muted-foreground">—</span>
-                              )}
-                            </TableCell>
-                          </TableRow>
-                        );
-                      })}
-                    </TableBody>
-                  </Table>
+                              </TableCell>
+                              <TableCell className="text-xs">
+                                {liveHarnesses.length > 0 ? (
+                                  <div className="flex flex-wrap gap-1">
+                                    {liveHarnesses.map((h) => (
+                                      <Badge key={h} variant="secondary">
+                                        {h}
+                                      </Badge>
+                                    ))}
+                                  </div>
+                                ) : (
+                                  <span className="text-muted-foreground">—</span>
+                                )}
+                              </TableCell>
+                              <TableCell className="text-xs tabular-nums text-muted-foreground">
+                                {(row.live?.rateLimits ?? []).length > 0 ? (
+                                  (row.live?.rateLimits ?? []).map((r) => (
+                                    <div key={`${r.key}-${r.principal ?? ''}`}>
+                                      {r.requests}/{(r.period ?? '').toLowerCase()}{' '}
+                                      {r.key.toLowerCase().replace(/_/g, ' ')}
+                                      {r.principal && ` (${who(r.principal)})`}
+                                    </div>
+                                  ))
+                                ) : (
+                                  <span>—</span>
+                                )}
+                              </TableCell>
+                              <TableCell className="pr-4 text-xs break-words">
+                                {(row.live?.callers ?? []).map((c) => (
+                                  <div key={`${c.principal}-${c.privilege}-${c.inheritedFrom ?? ''}`}>
+                                    {who(c.principal)}
+                                    {c.privilege !== 'EXECUTE' && ` (${c.privilege.toLowerCase().replace(/_/g, ' ')})`}
+                                    {c.inheritedFrom && (
+                                      <span className="text-muted-foreground"> from {c.inheritedFrom}</span>
+                                    )}
+                                  </div>
+                                ))}
+                                {row.live?.owner && (
+                                  <div className="text-muted-foreground">+ owner {who(row.live.owner)}</div>
+                                )}
+                                {!row.live?.callers?.length && !row.live?.owner && (
+                                  <span className="text-muted-foreground">—</span>
+                                )}
+                              </TableCell>
+                            </TableRow>
+                          );
+                        })}
+                      </TableBody>
+                    </Table>
+                  </div>
                 )}
               </DataState>
             </div>
@@ -1424,8 +1704,8 @@ export function PartsPage() {
                 </Button>
               }
             >
-              <div className="space-y-1.5 text-xs">
-                <div>
+              <div className="space-y-2 text-xs">
+                <div className="break-words">
                   <span className="text-muted-foreground">Policy tier / grant policies:</span>{' '}
                   <code className="font-mono">
                     {parts && parts.harnesses.policyTiers.length > 0
@@ -1433,15 +1713,19 @@ export function PartsPage() {
                       : 'standard (default)'}
                   </code>
                 </div>
-                <div>
-                  <span className="text-muted-foreground">Trace table:</span>{' '}
-                  <Badge variant={parts?.harnesses.tracing.traceTableConfigured ? 'secondary' : 'outline'}>
-                    {parts?.harnesses.tracing.traceTableConfigured ? 'Configured' : 'Not configured'}
-                  </Badge>{' '}
-                  · <span className="text-muted-foreground">Row filter:</span>{' '}
-                  <Badge variant={parts?.harnesses.tracing.rowFilterConfigured ? 'secondary' : 'outline'}>
-                    {parts?.harnesses.tracing.rowFilterConfigured ? 'Active' : 'None'}
-                  </Badge>{' '}
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="text-muted-foreground">Trace table:</span>
+                    <Badge variant={parts?.harnesses.tracing.traceTableConfigured ? 'secondary' : 'outline'}>
+                      {parts?.harnesses.tracing.traceTableConfigured ? 'Configured' : 'Not configured'}
+                    </Badge>
+                  </span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="text-muted-foreground">Row filter:</span>
+                    <Badge variant={parts?.harnesses.tracing.rowFilterConfigured ? 'secondary' : 'outline'}>
+                      {parts?.harnesses.tracing.rowFilterConfigured ? 'Active' : 'None'}
+                    </Badge>
+                  </span>
                   {parts?.harnesses.tracing.traceViewDays !== null &&
                     parts?.harnesses.tracing.traceViewDays !== undefined && (
                       <span className="text-muted-foreground">({parts.harnesses.tracing.traceViewDays}d window)</span>
@@ -1487,13 +1771,19 @@ export function PartsPage() {
                       Turn off the MLflow plugin tier unless traces need a separate table.
                     </KitBanner>
                   )}
-                <div>
-                  <span className="text-muted-foreground">Evaluation suite:</span>{' '}
-                  <code className="font-mono">{defaultSuite}</code> ·{' '}
-                  <span className="text-muted-foreground">In-app eval launch:</span>{' '}
-                  <Badge variant={allowEvalLaunch ? 'secondary' : 'outline'}>
-                    {allowEvalLaunch ? 'Enabled' : 'Disabled (allow_eval_launch=false)'}
-                  </Badge>
+                <div className="space-y-1.5">
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                    <span className="break-all">
+                      <span className="text-muted-foreground">Evaluation suite:</span>{' '}
+                      <code className="font-mono">{defaultSuite}</code>
+                    </span>
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className="text-muted-foreground">In-app eval launch:</span>
+                      <Badge variant={allowEvalLaunch ? 'secondary' : 'outline'}>
+                        {allowEvalLaunch ? 'Enabled' : 'Disabled (allow_eval_launch=false)'}
+                      </Badge>
+                    </span>
+                  </div>
                   {parts && !allowEvalLaunch && <EvalLaunchOffPointer />}
                 </div>
               </div>
@@ -1501,6 +1791,39 @@ export function PartsPage() {
           </div>
         </div>
       )}
+
+      {/* Kit §9.3 Add model dialog (replaces inline explainer card) */}
+      <Dialog open={addModelOpen} onOpenChange={setAddModelOpen}>
+        <DialogContent className="sm:max-w-2xl max-h-[85vh] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>Add a model service</DialogTitle>
+            <DialogDescription>
+              Pick a primary and optional fallback model from Unity Catalog to draft a governed change set.
+            </DialogDescription>
+          </DialogHeader>
+          <AddModelServiceForm
+            embedded
+            existingServiceNames={modelRows.map((r) => r.shortName)}
+            foundationModels={parts?.models.foundationModels ?? []}
+            foundationModelsFallbackReason={parts?.models.foundationModelsFallbackReason ?? null}
+            onSignedProposal={openSignedConfirmCard}
+            onCancel={() => setAddModelOpen(false)}
+          />
+        </DialogContent>
+      </Dialog>
+
+      {/* Kit §9.3 Model detail side panel (`board-model-detail-panel.png`) */}
+      <ModelDetailSheet
+        row={selectedModelRow}
+        usage={selectedModelRow ? (usageByFqn.get(selectedModelRow.fqn) ?? null) : null}
+        usageLoading={usageQuery.loading && !usageQuery.data}
+        usageError={usageQuery.error}
+        returnFocusTo={detailReturnFocus}
+        onClose={() => setSelectedModelName(null)}
+        onMeasure={openMeasureForModel}
+        onRollback={(row) => openRollbackForModel(row, detailReturnFocus)}
+        onKillOrRestore={openKillOrRestoreForModel}
+      />
 
       <QuickEditDraftDialog
         open={quickEdit !== null}
@@ -1520,6 +1843,7 @@ export function PartsPage() {
           if (!open) setRollbackTarget(null);
         }}
         target={rollbackTarget}
+        returnFocusTo={rollbackReturnFocus}
       />
 
       <MeasureCandidateModal

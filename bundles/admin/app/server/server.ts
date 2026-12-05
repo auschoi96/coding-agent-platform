@@ -124,7 +124,7 @@ createApp({
       const stagedTaskStore = new StagedTaskStore();
       registerChanges(app, asUser, { ...env, warehouse }); // M7: plan, approve, apply
       registerWorkspaceStatus(app, asUser, { ...env, warehouse }, { spApiCall: (_m, path, query) => get(path, query) }); // Clean Room 4a: workspace-mode deploy visibility
-      registerBenchmarks(app, asUser, { ...env, warehouse }); // S6b: benchmark wizard
+      registerBenchmarks(app, asUser, { ...env, warehouse }, { stagedTaskStore }); // S6b + prove_uploaded: benchmark wizard & uploaded-task prover
       registerSkillStagingRoutes(app, asUser, { ...env, warehouse }, { stagedSkillStore }); // Family C: OBO skill overlay staging
       registerTaskStagingRoutes(app, asUser, { ...env, warehouse }, { stagedTaskStore }); // Governed bring-your-own-benchmark task staging + suites list
       registerDraftRoutes(app, asUser, { ...env, warehouse }, { draftConfirmStore, stagedSkillStore, stagedTaskStore }); // Option A + L1c: cap-draft-change

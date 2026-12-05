@@ -30,6 +30,7 @@ import {
   scrubRunParams,
   toRunView,
 } from './benchmarks';
+import { StagedTaskStore } from './tasks-staging';
 import { previewCost } from '../shared/cost-preview';
 
 const { getExecutionContextMock } = vi.hoisted(() => ({
@@ -1653,5 +1654,175 @@ describe('PR-I1 Express route wiring (authz, TOCTOU, prices.yaml, sessions)', ()
     expect(runNowParams?.metrics_json).toBe(
       JSON.stringify([{ name: 'schema_ok', description: 'Checks UC view schema' }])
     );
+  });
+
+  it('POST /api/cc/benchmarks/prove-uploaded launches cap-benchmark-generate with mode=prove_uploaded for installed custom tasks and parses proof_id logs', async () => {
+    let runNowParams: Record<string, string> | undefined;
+    const requestMock = vi.fn<(arg: MockRequestArg) => Promise<unknown>>().mockImplementation(({ path, payload }) => {
+      if (path === '/api/2.0/sql/statements' && payload?.statement === 'SELECT current_user()') {
+        return Promise.resolve(sqlSucceeded([['alice@example.invalid']]));
+      }
+      if (path === '/api/2.0/sql/statements' && payload?.statement?.includes('is_account_group_member')) {
+        return Promise.resolve(sqlSucceeded([['true']]));
+      }
+      if (path === '/api/2.2/jobs/list') {
+        return Promise.resolve({ jobs: [{ job_id: 902, settings: { name: 'cap-benchmark-generate' } }] });
+      }
+      if (path === '/api/2.2/jobs/run-now') {
+        runNowParams = (payload as { job_parameters?: Record<string, string> } | undefined)?.job_parameters;
+        return Promise.resolve({ run_id: 888 });
+      }
+      return Promise.reject(new Error(`Unexpected call: ${path} ${payload?.statement ?? ''}`));
+    });
+    getExecutionContextMock.mockReturnValue({
+      client: { apiClient: { request: requestMock }, config: { authenticate: vi.fn() } },
+    });
+
+    const { app, invoke } = createTestRouter();
+    registerBenchmarks(app, async (_req, fn) => fn(), env);
+
+    // Missing CSRF header is refused
+    const badCsrf = await invoke('POST', '/api/cc/benchmarks/prove-uploaded', {
+      headers: { 'content-type': 'application/json' },
+      body: { taskRepo: 'custom', taskSlug: 'tool-check' },
+    });
+    expect(badCsrf.status).toBe(400);
+
+    // Installed custom task launches mode=prove_uploaded confined to @kit/evals/harbor/tasks/<repo>/<slug>
+    const okRes = await invoke('POST', '/api/cc/benchmarks/prove-uploaded', {
+      headers: { 'x-cc-action': 'prove-uploaded', 'content-type': 'application/json' },
+      body: { taskRepo: 'custom', taskSlug: 'tool-check' },
+    });
+    expect(okRes.status).toBe(200);
+    expect(runNowParams).toBeDefined();
+    expect(runNowParams?.mode).toBe('prove_uploaded');
+    expect(runNowParams?.task_dir).toBe('@kit/evals/harbor/tasks/custom/tool-check');
+    expect(runNowParams?.task_slug).toBe('tool-check');
+    expect(runNowParams?.proof_id).toMatch(/^proof-[a-z0-9-]+$/);
+
+    // parseGenerateLogs parses proof_id=... lines emitted by benchmark_gen.py --mode prove_uploaded
+    const parsed = parseGenerateLogs(
+      'proof_id=proof-abc123 task_slug=tool-check status=passed proof_passed=True advisories=1'
+    );
+    expect(parsed).toEqual({
+      genId: 'proof-abc123',
+      taskSlug: 'tool-check',
+      status: 'passed',
+      proofPassed: true,
+      advisories: 1,
+    });
+  });
+
+  it('POST /api/cc/benchmarks/prove-uploaded enforces 403 non-approver, 403 cross-user stagingId, 503 missing store, and 400 bad repo/slug', async () => {
+    let isApprover = false;
+    let activeUser = 'non-approver@example.invalid';
+    let runNowCalls = 0;
+    let lastRunNowParams: Record<string, string> | undefined;
+
+    const requestMock = vi.fn<(arg: MockRequestArg) => Promise<unknown>>().mockImplementation(({ path, payload }) => {
+      if (path === '/api/2.0/sql/statements' && payload?.statement === 'SELECT current_user()') {
+        return Promise.resolve(sqlSucceeded([[activeUser]]));
+      }
+      if (path === '/api/2.0/sql/statements' && payload?.statement?.includes('is_account_group_member')) {
+        return Promise.resolve(sqlSucceeded([[isApprover ? 'true' : 'false']]));
+      }
+      if (path === '/api/2.2/jobs/list') {
+        return Promise.resolve({ jobs: [{ job_id: 902, settings: { name: 'cap-benchmark-generate' } }] });
+      }
+      if (path === '/api/2.2/jobs/run-now') {
+        runNowCalls += 1;
+        lastRunNowParams = (payload as { job_parameters?: Record<string, string> } | undefined)?.job_parameters;
+        return Promise.resolve({ run_id: 889 });
+      }
+      return Promise.reject(new Error(`Unexpected call: ${path} ${payload?.statement ?? ''}`));
+    });
+    getExecutionContextMock.mockReturnValue({
+      client: { apiClient: { request: requestMock }, config: { authenticate: vi.fn() } },
+    });
+
+    // Router 1: no stagedTaskStore injected
+    const noStoreRouter = createTestRouter();
+    registerBenchmarks(noStoreRouter.app, async (_req, fn) => fn(), env);
+
+    // 1) Non-approver gets 403 and jobs/run-now is never called
+    const nonApproverRes = await noStoreRouter.invoke('POST', '/api/cc/benchmarks/prove-uploaded', {
+      headers: { 'x-cc-action': 'prove-uploaded', 'content-type': 'application/json' },
+      body: { taskRepo: 'custom', taskSlug: 'tool-check' },
+    });
+    expect(nonApproverRes.status).toBe(403);
+    expect(runNowCalls).toBe(0);
+
+    // 2) Bad repo or bad slug (or missing slug) gets 400
+    isApprover = true;
+    activeUser = 'alice@example.invalid';
+    for (const badBody of [
+      { taskRepo: '../escape', taskSlug: 'tool-check' },
+      { taskRepo: 'custom', taskSlug: 'Bad Slug!' },
+      { taskRepo: 'custom' },
+      {},
+    ]) {
+      const badRes = await noStoreRouter.invoke('POST', '/api/cc/benchmarks/prove-uploaded', {
+        headers: { 'x-cc-action': 'prove-uploaded', 'content-type': 'application/json' },
+        body: badBody,
+      });
+      expect(badRes.status).toBe(400);
+    }
+    expect(runNowCalls).toBe(0);
+
+    // 3) No staged-task store gives 503 when a valid STAGING_ID_RE stagingId is supplied
+    const validStagingId = 'stg-0123456789abcdef01234567';
+    const noStoreRes = await noStoreRouter.invoke('POST', '/api/cc/benchmarks/prove-uploaded', {
+      headers: { 'x-cc-action': 'prove-uploaded', 'content-type': 'application/json' },
+      body: { stagingId: validStagingId },
+    });
+    expect(noStoreRes.status).toBe(503);
+    expect(runNowCalls).toBe(0);
+
+    // Router 2: real StagedTaskStore with a record owned by bob@example.invalid
+    const bobStagingId = 'stg-abcdef0123456789abcdef01';
+    const bobUserHash = '0123456789abcdef';
+    const store = new StagedTaskStore();
+    store.put({
+      stagingId: bobStagingId,
+      userId: 'bob@example.invalid',
+      stagingUserHash: bobUserHash,
+      catalog: env.catalog,
+      target: env.target,
+      suggestedRepo: 'custom',
+      suggestedSlug: 'bob-task',
+      taskName: 'Bob task',
+      taskChecksum: 'a'.repeat(64),
+      files: [],
+      filesManifest: {},
+      totalBytes: 120,
+      hasMetricsJson: false,
+      usesFromSessionTemplate: false,
+      volumePrefix: `/Volumes/${env.catalog}/cap_evals/benchmark_sessions/_tasks_staging/${bobUserHash}/${bobStagingId}`,
+    });
+    const withStoreRouter = createTestRouter();
+    registerBenchmarks(withStoreRouter.app, async (_req, fn) => fn(), env, { stagedTaskStore: store });
+
+    // 4) Another user's stagingId is refused (alice cannot prove bob's staged upload)
+    activeUser = 'alice@example.invalid';
+    const crossUserRes = await withStoreRouter.invoke('POST', '/api/cc/benchmarks/prove-uploaded', {
+      headers: { 'x-cc-action': 'prove-uploaded', 'content-type': 'application/json' },
+      body: { stagingId: bobStagingId },
+    });
+    expect(crossUserRes.status).toBe(403);
+    expect(runNowCalls).toBe(0);
+
+    // Positive check: owner (bob) can prove their own staged upload confined to _tasks_staging/<userHash>/<stagingId>
+    activeUser = 'bob@example.invalid';
+    const ownerRes = await withStoreRouter.invoke('POST', '/api/cc/benchmarks/prove-uploaded', {
+      headers: { 'x-cc-action': 'prove-uploaded', 'content-type': 'application/json' },
+      body: { stagingId: bobStagingId },
+    });
+    expect(ownerRes.status).toBe(200);
+    expect(runNowCalls).toBe(1);
+    expect(lastRunNowParams?.mode).toBe('prove_uploaded');
+    expect(lastRunNowParams?.task_dir).toBe(
+      `/Volumes/${env.catalog}/cap_evals/benchmark_sessions/_tasks_staging/${bobUserHash}/${bobStagingId}`
+    );
+    expect(lastRunNowParams?.task_slug).toBe('bob-task');
   });
 });

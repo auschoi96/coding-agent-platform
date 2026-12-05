@@ -3,11 +3,15 @@ import { Badge, Button, Skeleton } from '@databricks/appkit-ui/react';
 import { Check, ChevronDown } from 'lucide-react';
 import { SourceInfoPopover, StatusBadge } from '@/components/ui';
 import { Chip, EvidenceChip } from '@/components/kit/EvidenceChip';
+import { ValueStatementExportControl } from '@/components/ValueStatementExport';
 import { ago, count, escapeInvisibleChars, pct, pctInt } from '@/lib/format';
+import type { ValueStatementD6Check, ValueStatementDocument } from '@/lib/value-statement';
 import {
   formatSignedPtsOneDecimal,
   formatVerdictBasisDetail,
   hasMixedBasis,
+  UNSEEDED_VALUE_SUITE_HEADING,
+  type UnseededValueSuiteItem,
   type ValueHeadlineModel,
 } from '@/lib/value-headline';
 import { cn } from '@/lib/utils';
@@ -193,6 +197,26 @@ function WorkTypeBarsPanel({ bars }: { bars: ReadonlyArray<HomeWorkTypeBar> }) {
   );
 }
 
+function UnseededValueSuitesNotice({ suites }: { suites: ReadonlyArray<UnseededValueSuiteItem> }) {
+  if (suites.length === 0) return null;
+  return (
+    <div
+      data-testid="unseeded-value-suites"
+      className="rounded-lg border border-warning-line bg-warning-subtle/70 px-3.5 py-2.5 text-xs space-y-1.5"
+    >
+      <div className="font-semibold text-foreground">{UNSEEDED_VALUE_SUITE_HEADING}</div>
+      <ul className="space-y-0.5 text-muted-foreground">
+        {suites.map((s) => (
+          <li key={s.suite} className="break-words">
+            <span className="font-mono text-foreground">{escapeInvisibleChars(s.displayName)}</span> (eval{' '}
+            <span className="font-mono">{escapeInvisibleChars(s.runId)}</span>, {ago(s.gatedAt)})
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
 export function ValueHeadlineCard({
   model,
   loading,
@@ -202,6 +226,8 @@ export function ValueHeadlineCard({
   valueRunsFailed = false,
   onRetryValueRuns,
   workTypeBars = [],
+  valueStatementD6,
+  valueStatement,
 }: {
   model: ValueHeadlineModel;
   loading: boolean;
@@ -211,6 +237,8 @@ export function ValueHeadlineCard({
   valueRunsFailed?: boolean;
   onRetryValueRuns?: () => void;
   workTypeBars?: ReadonlyArray<HomeWorkTypeBar>;
+  valueStatementD6?: ValueStatementD6Check;
+  valueStatement?: ValueStatementDocument | null;
 }) {
   const copy = PAGE_PLAIN_COPY.value.headline;
 
@@ -273,8 +301,11 @@ export function ValueHeadlineCard({
                   {model.nonValueEmptyCopy}
                 </p>
                 <p className="text-xs text-muted-foreground" data-testid="value-suites-only-note">
-                  Only suites labelled value appear on this page.
+                  {model.unseededSuites.length > 0
+                    ? 'Only value suites with a recorded sample appear on this page.'
+                    : 'Only suites labelled value appear on this page.'}
                 </p>
+                <UnseededValueSuitesNotice suites={model.unseededSuites} />
                 <div className="flex flex-wrap items-center gap-4 pt-1">
                   <Button asChild size="default">
                     <Link to="/evals#build-value-suite" data-testid="value-headline-build-value-suite">
@@ -288,6 +319,11 @@ export function ValueHeadlineCard({
                     How measurement works
                   </Link>
                 </div>
+                {valueStatementD6 && (
+                  <div className="pt-1">
+                    <ValueStatementExportControl d6={valueStatementD6} statement={valueStatement ?? null} />
+                  </div>
+                )}
               </>
             )}
           </div>
@@ -317,6 +353,7 @@ export function ValueHeadlineCard({
             <p className="text-xs text-muted-foreground" data-testid="value-non-value-counts-line">
               {model.nonValueCountsLine}
             </p>
+            <UnseededValueSuitesNotice suites={model.unseededSuites} />
             <div className="flex flex-wrap items-center gap-4 pt-1">
               <Button asChild size="default">
                 <Link to="/evals#build-value-suite" data-testid="value-headline-build-value-suite">
@@ -327,6 +364,11 @@ export function ValueHeadlineCard({
                 How measurement works
               </Link>
             </div>
+            {valueStatementD6 && (
+              <div className="pt-1">
+                <ValueStatementExportControl d6={valueStatementD6} statement={valueStatement ?? null} />
+              </div>
+            )}
           </div>
           <ValueSetupProgress
             sessions7dCount={sessions7dCount}
@@ -415,6 +457,11 @@ export function ValueHeadlineCard({
                 )}
 
                 {/* H2: Seed, median time, run link, linked change, and non-value counts live behind "See the evidence" */}
+                <div className="flex flex-wrap items-center gap-3 pt-1">
+                  {valueStatementD6 && (
+                    <ValueStatementExportControl d6={valueStatementD6} statement={valueStatement ?? null} />
+                  )}
+                </div>
                 <details data-testid="value-headline-evidence" className="pt-1">
                   <summary
                     data-testid="value-headline-see-evidence"
@@ -452,6 +499,7 @@ export function ValueHeadlineCard({
                     </div>
                   </div>
                 </details>
+                <UnseededValueSuitesNotice suites={model.unseededSuites} />
               </div>
 
               {workTypeBars.length > 0 && <WorkTypeBarsPanel bars={workTypeBars} />}

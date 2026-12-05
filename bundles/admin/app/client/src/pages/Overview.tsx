@@ -15,6 +15,7 @@ import {
   Activity,
   ArrowUpRight,
   BarChart3,
+  ChevronDown,
   ClipboardList,
   FlaskConical,
   KeyRound,
@@ -25,6 +26,7 @@ import {
 import { GettingStartedCard } from '@/components/GettingStartedCard';
 import { QuickEditDraftDialog, type QuickEditInitialState } from '@/components/QuickEditDraftDialog';
 import { UsageAdoptionBreakdown } from '@/components/UsageAdoptionBreakdown';
+import { UsageWorkbench } from '@/components/UsageWorkbench';
 import {
   DataState,
   ExternalLink,
@@ -112,12 +114,16 @@ function Canary() {
                         )}
                       </div>
                     </div>
-                    <div className="text-xs text-muted-foreground tabular-nums">
-                      <span className="font-mono text-foreground">{shortModel(r.model)}</span> · pass@1{' '}
-                      <span className="font-medium text-foreground">{pct(r.pass_at_1)}</span>
+                    <div className="flex flex-wrap items-center gap-x-2.5 text-xs text-muted-foreground tabular-nums">
+                      <span className="font-mono text-foreground">{shortModel(r.model)}</span>
+                      <span>
+                        pass@1 <span className="font-medium text-foreground">{pct(r.pass_at_1)}</span>
+                      </span>
                     </div>
-                    <div className="text-[11px] text-muted-foreground tabular-nums">
-                      {count(r.valid_trials)} valid · {count(r.excluded_trials)} excluded · {ago(r.gated_at)}
+                    <div className="flex flex-wrap items-center gap-x-2.5 text-xs text-muted-foreground tabular-nums">
+                      <span>{count(r.valid_trials)} valid</span>
+                      <span>{count(r.excluded_trials)} excluded</span>
+                      <span>{ago(r.gated_at)}</span>
                     </div>
                     {missable && <div className="text-xs text-muted-foreground">{missable}</div>}
                     {v.costsMore && (
@@ -414,7 +420,7 @@ function Deploys({ ws }: { ws: ReturnType<typeof useJson<WorkspaceStatusResponse
                     {latestApproval.changeId}
                   </Link>{' '}
                   by <span className="text-foreground">{latestApproval.approver ?? 'an approver'}</span>
-                  {latestApproval.approvedAt ? ` (${ago(latestApproval.approvedAt)})` : ''} · envelope{' '}
+                  {latestApproval.approvedAt ? ` (${ago(latestApproval.approvedAt)})` : ''}, envelope{' '}
                   <span className="font-mono">{sha(latestApproval.envelopeSha)}</span> ({ws.data?.approvals.length ?? 0}{' '}
                   recent)
                 </div>
@@ -644,24 +650,33 @@ export function OverviewPage() {
   return (
     <div className="space-y-5">
       <div data-tour="overview">
-        <PageHeader title={PAGE_PLAIN_COPY.overview.title} description={PAGE_PLAIN_COPY.overview.subtitle} />
+        <PageHeader title="Usage" />
       </div>
-      <GettingStartedCard />
-      <div className={`grid grid-cols-1 md:grid-cols-2 ${hideProbes ? 'xl:grid-cols-3' : 'xl:grid-cols-4'} gap-4`}>
-        <Canary />
-        <Gateway onQuickKillRestore={() => setQuickEdit({ kind: 'kill_model_service' })} />
-        {!hideProbes && <Probes query={probeQuery} />}
-        <Secrets />
-      </div>
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-        <EvalsNow />
-        <Deploys ws={ws} />
-      </div>
-      <UsageAdoptionBreakdown />
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <Config />
-        <Links />
-      </div>
+      <UsageWorkbench />
+      <details data-testid="usage-ops-health" className="rounded-xl border border-border bg-card shadow-xs">
+        <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-4 py-3 text-xs font-medium text-foreground hover:bg-muted/30 [&::-webkit-details-marker]:hidden">
+          <span>Workspace health &amp; operations (canary, gateway, secrets, deploys, and adoption summary)</span>
+          <ChevronDown className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+        </summary>
+        <div className="space-y-5 border-t border-rule p-4">
+          <GettingStartedCard />
+          <div className={`grid grid-cols-1 md:grid-cols-2 ${hideProbes ? 'xl:grid-cols-3' : 'xl:grid-cols-4'} gap-4`}>
+            <Canary />
+            <Gateway onQuickKillRestore={() => setQuickEdit({ kind: 'kill_model_service' })} />
+            {!hideProbes && <Probes query={probeQuery} />}
+            <Secrets />
+          </div>
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+            <EvalsNow />
+            <Deploys ws={ws} />
+          </div>
+          <UsageAdoptionBreakdown />
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <Config />
+            <Links />
+          </div>
+        </div>
+      </details>
       <QuickEditDraftDialog
         open={quickEdit !== null}
         onOpenChange={(open) => {

@@ -64,7 +64,7 @@ export function UsageAdoptionBreakdown() {
                       <div className="flex items-center justify-between text-xs">
                         <span className="font-mono truncate">{shortModel(s.service_name)}</span>
                         <span className="text-muted-foreground tabular-nums shrink-0">
-                          {pct(share)} ·{' '}
+                          {pct(share)},{' '}
                           {s.list_cost !== null && s.list_cost !== undefined ? money(s.list_cost) : 'unknown'}
                         </span>
                       </div>

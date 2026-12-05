@@ -40,12 +40,24 @@ const toneDotClass: Record<Exclude<Tone | 'info', 'neutral'>, string> = {
   info: 'bg-link',
 };
 
-export function StatusBadge({ tone, children }: { tone: Tone | 'info'; children: ReactNode }) {
+export function StatusBadge({
+  tone,
+  children,
+  title,
+  'data-testid': testId,
+}: {
+  tone: Tone | 'info';
+  children: ReactNode;
+  title?: string;
+  'data-testid'?: string;
+}) {
   return (
     <Badge
       variant="outline"
+      title={title}
+      data-testid={testId}
       className={cn(
-        'inline-flex h-6 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium whitespace-nowrap',
+        'inline-flex h-6 items-center gap-1.5 rounded-full px-2.5 font-sans text-xs font-medium whitespace-nowrap',
         toneClass[tone]
       )}
     >
@@ -153,7 +165,7 @@ export function CompactEmptySection({
     >
       <div className="min-w-0 leading-relaxed">
         <span className="font-semibold text-foreground">{title}</span>
-        <span> — not measured yet · </span>
+        <span> — not measured yet. </span>
         <span>{message}</span>
       </div>
       {action ? <div className="shrink-0">{action}</div> : null}
@@ -431,10 +443,20 @@ export function Loading({
   );
 }
 
-export function Failed({ error, nextAction, hint }: { error: string; nextAction?: string | null; hint?: ReactNode }) {
+export function Failed({
+  error,
+  nextAction,
+  hint,
+  title = "Couldn't load this",
+}: {
+  error: string;
+  nextAction?: string | null;
+  hint?: ReactNode;
+  title?: string;
+}) {
   return (
     <Alert variant="destructive">
-      <AlertTitle>Couldn&apos;t load this</AlertTitle>
+      <AlertTitle>{title}</AlertTitle>
       <AlertDescription>
         <p className="break-words">{error}</p>
         {nextAction && (

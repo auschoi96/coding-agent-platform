@@ -30,9 +30,14 @@ WITH gate_runs AS (
     try_element_at(labels, 'card.launch_mode') AS launch_mode,
     try_element_at(labels, 'card.cross_time_caveat') AS card_cross_time_caveat,
     try_element_at(labels, 'card.sample_seed') AS sample_seed,
+    try_element_at(labels, 'card.sample_draws') AS sample_draws,
+    try_element_at(labels, 'card.planned_power') AS planned_power,
+    try_element_at(labels, 'card.pre_registered_claim') AS pre_registered_claim,
+    try_element_at(labels, 'card.margin') AS card_margin,
     try_element_at(labels, 'card.verdict') AS card_verdict,
     try_element_at(labels, 'card.better') AS card_better,
-    try_element_at(labels, 'card.costs_more') AS card_costs_more
+    try_element_at(labels, 'card.costs_more') AS card_costs_more,
+    try_element_at(labels, 'card.faithfulness') AS card_faithfulness
   FROM IDENTIFIER(:catalog || '.cap_evals.harbor_gate_results')
   QUALIFY row_number() OVER (PARTITION BY run_id ORDER BY gated_at DESC) = 1
 ),
@@ -74,9 +79,14 @@ recent_per_suite AS (
     launch_mode,
     card_cross_time_caveat,
     sample_seed,
+    sample_draws,
+    planned_power,
+    pre_registered_claim,
+    card_margin,
     card_verdict,
     card_better,
-    card_costs_more
+    card_costs_more,
+    card_faithfulness
   FROM gate_runs
   WHERE suite_role = 'value'
     AND lower(coalesce(card_verdict, verdict, '')) <> 'incomplete'
@@ -125,9 +135,14 @@ SELECT
   g.launch_mode,
   g.card_cross_time_caveat,
   g.sample_seed,
+  g.sample_draws,
+  g.planned_power,
+  g.pre_registered_claim,
+  g.card_margin,
   g.card_verdict,
   g.card_better,
   g.card_costs_more,
+  g.card_faithfulness,
   l.p50_sec,
   l.p95_sec,
   l.trial_count

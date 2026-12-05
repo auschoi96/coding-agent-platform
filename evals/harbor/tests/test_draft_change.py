@@ -23,6 +23,7 @@ if str(HARBOR_ROOT) not in sys.path:
 
 import gate  # noqa: E402
 from cap_harbor import draft_change, plain_yaml  # noqa: E402
+from conftest import synthetic_plan_record  # noqa: E402
 
 CHANGES_PY_SRC = REPO_ROOT / "ops" / "cap_kit_ops" / "changes.py"
 CODING_AGENT_CONFIG_PY_SRC = REPO_ROOT / "ops" / "cap_kit_ops" / "coding_agent_config.py"
@@ -7746,3 +7747,133 @@ def test_draft_change_main_adopt_prints_retention_notice(
     )
     assert payload["retention_notice"] == expected
     assert expected in out_lines[:-1]
+
+
+# Blocker 1: the cap-draft-change adopt path takes the value export and value plan from the sessions volume, so a value suite is drafted
+# by the Job, with no local CLI.
+
+VALUE_RECORD = synthetic_plan_record(sample_seed="2026-12-03-seed")
+VALUE_PLAN_DIGEST = VALUE_RECORD["draw_hash"]
+
+
+def _write_value_inputs(sessions_vol: Path, *, suite: str = "own-work") -> tuple[Path, Path]:
+    export = sessions_vol / "value_exports" / suite / "ranked_manifest.json"
+    export.parent.mkdir(parents=True, exist_ok=True)
+    export.write_text(json.dumps({
+        "suite_name": suite,
+        "sample_manifest": {
+            "seed": "2026-12-03-seed", "draw_count": 1, "selection_rule": "uniform_without_replacement_by_rank",
+            "window_start": "2026-12-01T00:00:00Z", "window_end": "2026-12-04T00:00:00Z", "eligible_population_digest": "6" + "a" * 63,
+            "pre_registration_digest": VALUE_PLAN_DIGEST,
+        },
+    }), encoding="utf-8")
+    plan = sessions_vol / "value_plans" / suite / "plan.json"
+    plan.parent.mkdir(parents=True, exist_ok=True)
+    plan.write_text(json.dumps({
+        "job": "decide", "preview_only": False, "suite_name": suite,
+        "profile_fields": {
+            "anchors": [], "margin": 0.08, "margin_rationale": "Pre-registered 8-point value bound.", "target_gain": 0.05,
+            "power": 0.80, "suite_role": "value", "pre_registration_digest": VALUE_PLAN_DIGEST, "plan_record": VALUE_RECORD,
+        },
+    }), encoding="utf-8")
+    return export, plan
+
+
+def _adopt_kwargs(env_dirs: dict[str, Any], change_id: str, **extra: Any) -> dict[str, Any]:
+    return {
+        "action": "adopt", "env": ENV, "change_id": change_id, "base_release": env_dirs["base_release"],
+        "installed_digest": env_dirs["installed_digest"], "releases_volume": env_dirs["releases_volume"],
+        "inputs_volume": env_dirs["inputs_volume"], "changes_volume": env_dirs["changes_volume"],
+        "sessions_volume": env_dirs["sessions_volume"], "primary_example_id": "ex-1", "gen_id": "gen-1",
+        "task_repo": "custom", "task_slug": "sample-task", "suite_name": "own-work", "work_type": "bugfix", **extra,
+    }
+
+
+def test_adopt_from_a_value_export_and_plan_drafts_a_value_suite(tmp_path: Path) -> None:
+    env_dirs = _setup_env(tmp_path)
+    export, plan = _write_value_inputs(env_dirs["sessions_volume"])
+    res = draft_change.draft_change(**_adopt_kwargs(env_dirs, "adopt-value-1", value_export_path=str(export), value_plan_path=str(plan)))
+    assert res["ok"] is True
+    profile = gate.load_profile(
+        env_dirs["changes_volume"] / "adopt-value-1" / "files" / "evals" / "harbor" / "envs" / ENV / "suites" / "own-work.profile.yaml"
+    )
+    assert profile["suite_role"] == "value"
+    assert profile["sample_manifest"]["seed"] == "2026-12-03-seed"
+    assert profile["margin"] == 0.08
+    assert profile["pre_registration_digest"] == VALUE_PLAN_DIGEST
+
+
+@pytest.mark.parametrize("case", ["outside", "missing", "half_pair", "relative", "suffix"])
+def test_adopt_value_paths_must_be_existing_plain_files_under_the_sessions_volume(tmp_path: Path, case: str) -> None:
+    env_dirs = _setup_env(tmp_path)
+    sessions = env_dirs["sessions_volume"]
+    export, plan = _write_value_inputs(sessions)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    stray = elsewhere / "ranked_manifest.json"
+    stray.write_text(export.read_text(encoding="utf-8"), encoding="utf-8")
+    txt = sessions / "value_exports" / "own-work" / "ranked_manifest.txt"
+    txt.write_text(export.read_text(encoding="utf-8"), encoding="utf-8")
+    paths = {
+        "outside": {"value_export_path": str(stray), "value_plan_path": str(plan)},
+        "missing": {"value_export_path": str(sessions / "value_exports" / "none" / "ranked_manifest.json"), "value_plan_path": str(plan)},
+        "half_pair": {"value_export_path": str(export)},
+        "relative": {"value_export_path": "value_exports/own-work/ranked_manifest.json", "value_plan_path": str(plan)},
+        "suffix": {"value_export_path": str(txt), "value_plan_path": str(plan)},
+    }
+    expected = {
+        "outside": "value_export_path", "missing": "is missing", "half_pair": "given together",
+        "relative": "absolute volume path", "suffix": "must be a .json or .yaml",
+    }
+    with pytest.raises(ValueError, match=expected[case]):
+        draft_change.draft_change(**_adopt_kwargs(env_dirs, f"adopt-bad-{case}", **paths[case]))
+    assert not (env_dirs["changes_volume"] / f"adopt-bad-{case}").exists()
+
+
+def test_value_paths_and_overwrite_apply_to_adopt_only(tmp_path: Path) -> None:
+    env_dirs = _setup_env(tmp_path)
+    export, _ = _write_value_inputs(env_dirs["sessions_volume"])
+    for extra in ({"value_export_path": str(export)}, {"overwrite_task": True}):
+        with pytest.raises(ValueError, match="apply to action='adopt' only"):
+            draft_change.draft_change(
+                action="edit_inputs", env=ENV, change_id="edit-value-1", base_release=env_dirs["base_release"],
+                installed_digest=env_dirs["installed_digest"], releases_volume=env_dirs["releases_volume"],
+                inputs_volume=env_dirs["inputs_volume"], changes_volume=env_dirs["changes_volume"], **extra,
+            )
+
+
+def test_adopt_passes_the_value_inputs_and_overwrite_flag_to_adopt_benchmark(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from cap_harbor import adopt_benchmark
+
+    env_dirs = _setup_env(tmp_path)
+    export, plan = _write_value_inputs(env_dirs["sessions_volume"])
+    seen: dict[str, Any] = {}
+
+    def fake_adopt(**kwargs: Any) -> dict[str, Any]:
+        seen.update(kwargs)
+        return {"id": kwargs["change_id"], "env": ENV, "base": kwargs["base_release"], "tree": "t", "files": []}
+
+    monkeypatch.setattr(adopt_benchmark, "adopt_benchmark", fake_adopt)
+    draft_change.draft_change(**_adopt_kwargs(
+        env_dirs, "adopt-overwrite-1", value_export_path=str(export), value_plan_path=str(plan), overwrite_task=True,
+    ))
+    assert seen["value_export"] == export and seen["value_plan"] == plan
+    assert seen["overwrite_task"] is True
+
+
+def test_overwrite_task_flag_is_strict(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert draft_change._parse_overwrite_task("") is False
+    assert draft_change._parse_overwrite_task("true") is True
+    with pytest.raises(ValueError, match="overwrite_task must be 'true' or empty"):
+        draft_change._parse_overwrite_task("yes")
+    env_dirs = _setup_env(tmp_path)
+    argv = [
+        "--env", ENV, "--releases-volume", str(env_dirs["releases_volume"]), "--inputs-volume", str(env_dirs["inputs_volume"]),
+        "--changes-volume", str(env_dirs["changes_volume"]), "--sessions-volume", str(env_dirs["sessions_volume"]),
+        "--action", "adopt", "--change-id", "adopt-flag-1", "--base-release", env_dirs["base_release"],
+        "--installed-digest", env_dirs["installed_digest"], "--primary-example-id", "ex-1", "--gen-id", "gen-1",
+        "--task-repo", "custom", "--task-slug", "sample-task", "--suite-name", "own-work", "--work-type", "bugfix",
+        "--overwrite-task", "yes",
+    ]
+    with pytest.raises(ValueError, match="overwrite_task must be 'true' or empty"):
+        draft_change.main(argv)

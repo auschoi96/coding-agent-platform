@@ -322,6 +322,10 @@ declare module "@databricks/appkit-ui/react" {
           /** @sqlType STRING */
           card_broken_kinds: string | null;
           /** @sqlType STRING */
+          card_incomplete_kinds: string | null;
+          /** @sqlType STRING */
+          card_review_provenance: string | null;
+          /** @sqlType STRING */
           card_comparison: string;
           /** @sqlType STRING */
           card_arm: string;
@@ -363,6 +367,8 @@ declare module "@databricks/appkit-ui/react" {
           card_tie_n_min: string;
           /** @sqlType STRING */
           card_tie_margin_points: string;
+          /** @sqlType STRING */
+          card_plan_check: string;
         }>;
       };
     gateway_24h: {
@@ -1055,11 +1061,21 @@ declare module "@databricks/appkit-ui/react" {
           /** @sqlType STRING */
           sample_seed: string | null;
           /** @sqlType STRING */
+          sample_draws: string | null;
+          /** @sqlType STRING */
+          planned_power: string | null;
+          /** @sqlType STRING */
+          pre_registered_claim: string | null;
+          /** @sqlType STRING */
+          card_margin: string | null;
+          /** @sqlType STRING */
           card_verdict: string | null;
           /** @sqlType STRING */
           card_better: string | null;
           /** @sqlType STRING */
           card_costs_more: string | null;
+          /** @sqlType STRING */
+          card_faithfulness: string | null;
           /** @sqlType DOUBLE */
           p50_sec: number | null;
           /** @sqlType DOUBLE */

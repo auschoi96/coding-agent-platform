@@ -2,6 +2,7 @@
 // Kept pure and separate from HTTP/SDK calls so every guard is directly unit-tested (matching M7's change-binding.ts).
 
 import { createHash } from 'node:crypto';
+import { STAGING_ID_RE } from './input-edits';
 import { canonicalCostPreviewPayload, type PriceEntry } from '../shared/cost-preview';
 import type {
   BenchmarkLabel,
@@ -234,6 +235,56 @@ export function validateMetricsSpec(
   return { ok: true, value: out };
 }
 
+export interface ValidatedProveUploaded {
+  stagingId?: string;
+  taskRepo?: string;
+  taskSlug?: string;
+  model?: string;
+}
+
+export function validateProveUploadedInput(
+  actionHeader: string | undefined,
+  body: Record<string, unknown>
+): ValidationResult<ValidatedProveUploaded> {
+  const csrf = csrfProblem(actionHeader, 'prove-uploaded');
+  if (csrf) return { ok: false, status: 400, error: csrf };
+
+  const rawModel = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : undefined;
+  if (rawModel && !MODEL_NAME_RE.test(rawModel)) {
+    return { ok: false, status: 400, error: 'model must be a valid provider/model identifier' };
+  }
+
+  if (typeof body.stagingId === 'string' && body.stagingId.trim()) {
+    const stagingId = body.stagingId.trim();
+    if (!STAGING_ID_RE.test(stagingId)) {
+      return { ok: false, status: 400, error: 'stagingId is invalid' };
+    }
+    const rawSlug = typeof body.taskSlug === 'string' && body.taskSlug.trim() ? body.taskSlug.trim() : undefined;
+    if (rawSlug && !TASK_SLUG_RE.test(rawSlug)) {
+      return { ok: false, status: 400, error: 'taskSlug must match ^[a-z0-9][a-z0-9_-]{0,63}$' };
+    }
+    return { ok: true, value: { stagingId, taskSlug: rawSlug, model: rawModel } };
+  }
+
+  if (typeof body.taskRepo === 'string' && typeof body.taskSlug === 'string') {
+    const taskRepo = body.taskRepo.trim();
+    const taskSlug = body.taskSlug.trim();
+    if (!TASK_SLUG_RE.test(taskRepo)) {
+      return { ok: false, status: 400, error: 'taskRepo must match ^[a-z0-9][a-z0-9_-]{0,63}$' };
+    }
+    if (!TASK_SLUG_RE.test(taskSlug)) {
+      return { ok: false, status: 400, error: 'taskSlug must match ^[a-z0-9][a-z0-9_-]{0,63}$' };
+    }
+    return { ok: true, value: { taskRepo, taskSlug, model: rawModel } };
+  }
+
+  return {
+    ok: false,
+    status: 400,
+    error: 'provide either stagingId (staged upload) or taskRepo + taskSlug (installed custom task)',
+  };
+}
+
 export function validateGenerateInput(
   actionHeader: string | undefined,
   body: Record<string, unknown>
@@ -380,7 +431,10 @@ export function parseGenerateLogs(logs: string): ParsedGenerateSummary | null {
       }
       continue;
     }
-    const m = /gen_id=(\S+)\s+task_slug=(\S+)\s+status=(\S+)\s+proof_passed=(True|False)\s+advisories=(\d+)/.exec(line);
+    const m =
+      /(?:gen_id|proof_id)=(\S+)\s+task_slug=(\S+)\s+status=(\S+)\s+proof_passed=(True|False)\s+advisories=(\d+)/.exec(
+        line
+      );
     if (m) {
       return {
         genId: m[1],

@@ -473,6 +473,7 @@ export interface ApprovalRow {
   approver: string | null;
   approvedMs: number | null;
   commitVersion?: number | null;
+  verdictId?: string | null;
 }
 
 export interface StatusInput {
