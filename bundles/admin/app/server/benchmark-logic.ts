@@ -431,9 +431,10 @@ export function parseGenerateLogs(logs: string): ParsedGenerateSummary | null {
       }
       continue;
     }
-    const m = /(?:gen_id|proof_id)=(\S+)\s+task_slug=(\S+)\s+status=(\S+)\s+proof_passed=(True|False)\s+advisories=(\d+)/.exec(
-      line
-    );
+    const m =
+      /(?:gen_id|proof_id)=(\S+)\s+task_slug=(\S+)\s+status=(\S+)\s+proof_passed=(True|False)\s+advisories=(\d+)/.exec(
+        line
+      );
     if (m) {
       return {
         genId: m[1],

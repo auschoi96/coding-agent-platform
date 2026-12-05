@@ -396,13 +396,7 @@ describe('shared/tour-content — plain-language prose lint (zero internal jargo
       },
       harnesses: {
         targetSource: partsBundle,
-        controls: [
-          'Edit model access',
-          'Edit harnesses',
-          'Edit models',
-          'Edit settings',
-          'Offer system.ai model',
-        ],
+        controls: ['Edit model access', 'Edit harnesses', 'Edit models', 'Edit settings', 'Offer system.ai model'],
       },
       mcp: {
         targetSource: partsBundle,

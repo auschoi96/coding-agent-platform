@@ -58,16 +58,17 @@ import { ModelDetailSheet, type ModelServiceUsageMetrics } from '@/components/Mo
 import { QuickEditDraftDialog, type QuickEditInitialState } from '@/components/QuickEditDraftDialog';
 import { RollbackPartDialog, type RollbackTarget } from '@/components/RollbackPartDialog';
 import { SkillsUploadCard } from '@/components/SkillsUploadCard';
-import { DataState, Failed, Loading, Nothing, PageHeader, Panel, SourceInfoPopover, StatusBadge } from '@/components/ui';
 import {
-  count,
-  formatHarnessDisplayName,
-  formatRoutingSummary,
-  money,
-  ratio,
-  shortModel,
-  utc,
-} from '@/lib/format';
+  DataState,
+  Failed,
+  Loading,
+  Nothing,
+  PageHeader,
+  Panel,
+  SourceInfoPopover,
+  StatusBadge,
+} from '@/components/ui';
+import { count, formatHarnessDisplayName, formatRoutingSummary, money, ratio, shortModel, utc } from '@/lib/format';
 import { HOME_RATE_LIMIT_THRESHOLD } from '@/lib/home-attention';
 import { useCatalogParams, useJson } from '@/lib/kit';
 import { resolveInstalledHarnessDefaultModel, type InstalledHarnessDefaults } from '@/lib/measure-candidate';
@@ -194,8 +195,8 @@ function GuidedMcpDrawer({
           <div className="rounded-md border border-border/70 bg-muted/25 p-3 space-y-1.5">
             <div className="font-semibold text-foreground">2. Create the MCP service in your kit catalog</div>
             <p className="text-muted-foreground">
-              Register <code className="break-all">{catalog || '<catalog>'}.cap_gateway.&lt;mcp_name&gt;</code>{' '}
-              pointing at that connection, choose an explicit <code>include_tools</code> allowlist, and grant{' '}
+              Register <code className="break-all">{catalog || '<catalog>'}.cap_gateway.&lt;mcp_name&gt;</code> pointing
+              at that connection, choose an explicit <code>include_tools</code> allowlist, and grant{' '}
               <code>EXECUTE</code> to your developer and evaluation trial groups.
             </p>
           </div>
@@ -457,7 +458,10 @@ export function PartsPage() {
 
   const modelStatusSummary =
     modelRows.length === 0 ? null : issueCount === 0 && unknownCount === 0 ? (
-      <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground" data-testid="models-health-summary">
+      <span
+        className="inline-flex items-center gap-1.5 text-xs text-muted-foreground"
+        data-testid="models-health-summary"
+      >
         <CheckCircle2 className="size-3.5 shrink-0 text-success" aria-hidden="true" />
         <span>
           {modelRows.length === 1
@@ -466,11 +470,12 @@ export function PartsPage() {
         </span>
       </span>
     ) : issueCount === 0 ? (
-      <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground" data-testid="models-health-summary">
+      <span
+        className="inline-flex items-center gap-1.5 text-xs text-muted-foreground"
+        data-testid="models-health-summary"
+      >
         <AlertTriangle className="size-3.5 shrink-0 text-warning-foreground" aria-hidden="true" />
-        <span>
-          Status unknown for {unknownCount}: Unity Catalog couldn&apos;t be read
-        </span>
+        <span>Status unknown for {unknownCount}: Unity Catalog couldn&apos;t be read</span>
       </span>
     ) : unknownCount === 0 ? (
       <span className="inline-flex items-center gap-1.5 text-xs text-destructive" data-testid="models-health-summary">
@@ -488,9 +493,7 @@ export function PartsPage() {
           </span>
         </span>
         <span className="inline-flex items-center gap-1.5 text-muted-foreground">
-          <span>
-            Status unknown for {unknownCount}: Unity Catalog couldn&apos;t be read
-          </span>
+          <span>Status unknown for {unknownCount}: Unity Catalog couldn&apos;t be read</span>
         </span>
       </span>
     );
@@ -503,11 +506,7 @@ export function PartsPage() {
 
       {/* Kit §9.3 Underline tab bar (Lava active underline) + single navy primary button top-right */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-rule">
-        <div
-          className="flex flex-wrap items-center gap-5"
-          role="tablist"
-          aria-label="Catalog sections"
-        >
+        <div className="flex flex-wrap items-center gap-5" role="tablist" aria-label="Catalog sections">
           {TAB_ITEMS.map((tab) => {
             const selected = activeTab === tab.id;
             return (
@@ -728,11 +727,9 @@ export function PartsPage() {
                   const throttled7d = usage?.throttled ?? 0;
                   const isRateLimited =
                     reqs7d > 0 && throttled7d > 0 && throttled7d / reqs7d >= HOME_RATE_LIMIT_THRESHOLD;
-                  const routingLine = formatRoutingSummary(
-                    row.live?.destinations ?? [],
-                    row.live?.fallbacks ?? [],
-                    { healthStatus: row.healthStatus }
-                  );
+                  const routingLine = formatRoutingSummary(row.live?.destinations ?? [], row.live?.fallbacks ?? [], {
+                    healthStatus: row.healthStatus,
+                  });
 
                   const overflowActions: TableOverflowAction[] = [
                     {
@@ -823,7 +820,9 @@ export function PartsPage() {
                                 {row.driftSummary}
                               </div>
                             )}
-                            {row.live?.error && <div className="text-xs text-destructive break-words">{row.live.error}</div>}
+                            {row.live?.error && (
+                              <div className="text-xs text-destructive break-words">{row.live.error}</div>
+                            )}
                           </div>
                         }
                       />
@@ -868,11 +867,7 @@ export function PartsPage() {
                         unknown={costError}
                         value={usage ? formatP95Seconds(usage.worst_daily_p95_ms) : '—'}
                       />
-                      <TableNumericCell
-                        loading={costLoading}
-                        unknown={costError || costUnpriced}
-                        value={costValue}
-                      />
+                      <TableNumericCell loading={costLoading} unknown={costError || costUnpriced} value={costValue} />
 
                       <TableCell className="w-12 py-3 pl-2 pr-4 text-right align-middle">
                         <TableRowOverflowMenu rowLabel={row.shortName} actions={overflowActions} />
@@ -1278,7 +1273,10 @@ export function PartsPage() {
                             </Badge>
                             {declaredCount === 0 && (
                               <div>
-                                <Link to={deepLink} className="text-xs font-medium text-link underline-offset-4 hover:underline">
+                                <Link
+                                  to={deepLink}
+                                  className="text-xs font-medium text-link underline-offset-4 hover:underline"
+                                >
                                   Build test from sessions using this skill
                                 </Link>
                               </div>
@@ -1484,10 +1482,10 @@ export function PartsPage() {
                         <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-muted-foreground">
                           {defaultEntries.map(([k, v]) => (
                             <span key={k} className="break-words">
-                              {(k
+                              {k
                                 .replace(/^default_/, '')
                                 .replace(/_model$/, '')
-                                .replace(/_/g, ' ') || 'default')}
+                                .replace(/_/g, ' ') || 'default'}
                               : <code className="font-mono text-foreground">{shortModel(v)}</code>
                             </span>
                           ))}

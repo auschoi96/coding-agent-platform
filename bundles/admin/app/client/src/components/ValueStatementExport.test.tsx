@@ -8,23 +8,31 @@ vi.mock('@databricks/appkit-ui/react', () => ({
   Badge: ({ children, ...rest }: { children?: ReactNode; [k: string]: unknown }) => (
     <span data-testid={typeof rest['data-testid'] === 'string' ? rest['data-testid'] : undefined}>{children}</span>
   ),
-  Button: forwardRef<HTMLButtonElement, { children?: ReactNode; disabled?: boolean; title?: string; variant?: string; 'data-testid'?: string; onClick?: () => void }>(
-    function MockButton({ children, disabled, title, variant, onClick, ...rest }, ref) {
-      return (
-        <button
-          ref={ref}
-          type="button"
-          disabled={Boolean(disabled)}
-          title={title}
-          data-variant={variant ?? 'default'}
-          data-testid={rest['data-testid']}
-          onClick={onClick}
-        >
-          {children}
-        </button>
-      );
+  Button: forwardRef<
+    HTMLButtonElement,
+    {
+      children?: ReactNode;
+      disabled?: boolean;
+      title?: string;
+      variant?: string;
+      'data-testid'?: string;
+      onClick?: () => void;
     }
-  ),
+  >(function MockButton({ children, disabled, title, variant, onClick, ...rest }, ref) {
+    return (
+      <button
+        ref={ref}
+        type="button"
+        disabled={Boolean(disabled)}
+        title={title}
+        data-variant={variant ?? 'default'}
+        data-testid={rest['data-testid']}
+        onClick={onClick}
+      >
+        {children}
+      </button>
+    );
+  }),
   Dialog: ({
     open,
     onOpenChange,
@@ -59,7 +67,9 @@ vi.mock('@databricks/appkit-ui/react', () => ({
     [k: string]: unknown;
   }) => {
     dialogHooks.lastOnCloseAutoFocus = onCloseAutoFocus;
-    return <div data-testid={typeof rest['data-testid'] === 'string' ? rest['data-testid'] : undefined}>{children}</div>;
+    return (
+      <div data-testid={typeof rest['data-testid'] === 'string' ? rest['data-testid'] : undefined}>{children}</div>
+    );
   },
   DialogDescription: ({ children }: { children?: ReactNode }) => <p>{children}</p>,
   DialogHeader: ({ children }: { children?: ReactNode }) => <div>{children}</div>,

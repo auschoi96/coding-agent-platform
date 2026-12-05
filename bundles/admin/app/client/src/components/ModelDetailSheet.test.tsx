@@ -138,7 +138,7 @@ describe('ModelDetailSheet (Kit §9.3 board-model-detail-panel)', () => {
     expect(html).toContain('Turn on');
   });
 
-  it('4c-C1: unknown live status says Couldn\'t read live routing (never Not in live Unity Catalog) and shows real 0 requests on empty successful usage', () => {
+  it("4c-C1: unknown live status says Couldn't read live routing (never Not in live Unity Catalog) and shows real 0 requests on empty successful usage", () => {
     const html = renderToStaticMarkup(
       <ModelDetailSheet
         row={makeRow({

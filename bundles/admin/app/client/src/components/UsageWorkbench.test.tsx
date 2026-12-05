@@ -169,13 +169,7 @@ vi.mock('@/lib/swr-query', () => ({
     },
 }));
 
-import {
-  buildCsvDocument,
-  csvEscapeCell,
-  formatLatencyMs,
-  formatSuccessRate,
-  UsageWorkbench,
-} from './UsageWorkbench';
+import { buildCsvDocument, csvEscapeCell, formatLatencyMs, formatSuccessRate, UsageWorkbench } from './UsageWorkbench';
 
 function okState<T>(data: T[]) {
   return { data, loading: false, warming: false, refreshing: false, asOf: null, error: null };
@@ -333,7 +327,10 @@ describe('UsageWorkbench (Kit §9.2 Usage)', () => {
     expect(html).toContain('$62.50');
     expect(html).toContain('Partial list price (1 unpriced service omitted)');
     // Near-100% non-exact aggregate (2499 / 2500 = 99.96%) must floor to 99.9%, never 100.0%
-    const kpiSlice = html.slice(html.indexOf('data-testid="usage-kpi-strip"'), html.indexOf('data-testid="usage-breakdown-section"'));
+    const kpiSlice = html.slice(
+      html.indexOf('data-testid="usage-kpi-strip"'),
+      html.indexOf('data-testid="usage-breakdown-section"')
+    );
     expect(kpiSlice).toContain('99.9%');
     expect(kpiSlice).not.toContain('100.0%');
     // Worst daily p95 = 2450ms -> 2.5 s
@@ -379,7 +376,7 @@ describe('UsageWorkbench (Kit §9.2 Usage)', () => {
       error: 'Warehouse timeout',
     });
     const errorHtml = renderToStaticMarkup(<UsageWorkbench />);
-    expect(errorHtml).toContain("Couldn&#x27;t load gateway usage totals");
+    expect(errorHtml).toContain('Couldn&#x27;t load gateway usage totals');
     expect(errorHtml).toContain('Retry');
     expect(errorHtml).toContain('Unknown');
     expect(errorHtml).not.toContain('$0');
@@ -425,13 +422,16 @@ describe('UsageWorkbench (Kit §9.2 Usage)', () => {
     expect(formatLatencyMs(null)).toBeNull();
 
     expect(csvEscapeCell('=CMD()')).toBe("'=CMD()");
+    expect(csvEscapeCell(-5)).toBe('-5');
+    expect(csvEscapeCell('-5')).toBe("'-5");
     expect(csvEscapeCell('hello, "world"')).toBe('"hello, ""world"""');
-    expect(buildCsvDocument(['a', 'b'], [['=1+1', 'ok']])).toBe("a,b\n'=1+1,ok\n");
+    expect(buildCsvDocument(['a', 'b', 'c'], [['=1+1', -5, 'ok']])).toBe("a,b,c\n'=1+1,-5,ok\n");
   });
 
-  it('Live (30s) is off by default, pauses while document is hidden, resumes when visible, and stops on unmount', () => {
+  it('Live (30s) is off by default, pauses while document is hidden, refreshes once on visible, auto-stops after 30 minutes, and stops on unmount', () => {
     seedPopulatedQueries();
     vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-05T06:00:00Z'));
     const dom = installTestDom();
     let visState: 'visible' | 'hidden' = 'visible';
     const visListeners: Array<() => void> = [];
@@ -460,29 +460,43 @@ describe('UsageWorkbench (Kit §9.2 Usage)', () => {
       expect(findByTestId(dom.container, 'usage-live-toggle')?.getAttribute?.('aria-pressed')).toBe('false');
       expect(vi.getTimerCount()).toBe(0);
 
-      // Turn Live on -> 1 active 30s interval
+      // Turn Live on -> 30s interval + 30-min auto-stop timeout (2 timers)
       clickNode(findByTestId(dom.container, 'usage-live-toggle'));
       expect(findByTestId(dom.container, 'usage-live-toggle')?.getAttribute?.('aria-pressed')).toBe('true');
       expect(dom.container.textContent).toContain('Live (30s)');
-      expect(vi.getTimerCount()).toBe(1);
+      expect(dom.container.textContent).toContain('Refreshed 06:00:00Z');
+      expect(vi.getTimerCount()).toBe(2);
 
-      // 2. Tab hidden -> pauses immediately (0 active intervals, label reads "Live (paused)")
+      // 2. Tab hidden -> interval paused (only the 30-min stop timer remains)
       visState = 'hidden';
       act(() => {
         for (const fn of [...visListeners]) fn();
       });
       expect(dom.container.textContent).toContain('Live (paused)');
-      expect(vi.getTimerCount()).toBe(0);
+      expect(vi.getTimerCount()).toBe(1);
 
-      // Tab visible again -> resumes 30s interval
+      // Tab visible again after 10s -> refreshes once immediately and resumes interval
+      vi.setSystemTime(new Date('2026-12-05T06:00:10Z'));
       visState = 'visible';
       act(() => {
         for (const fn of [...visListeners]) fn();
       });
       expect(dom.container.textContent).toContain('Live (30s)');
-      expect(vi.getTimerCount()).toBe(1);
+      expect(dom.container.textContent).toContain('Refreshed 06:00:10Z');
+      expect(vi.getTimerCount()).toBe(2);
 
-      // 3. Unmount (leaving the page) -> stops interval and removes visibility listener
+      // 3. After 30 minutes -> Live turns off automatically with notice
+      act(() => {
+        vi.advanceTimersByTime(30 * 60 * 1000);
+      });
+      expect(findByTestId(dom.container, 'usage-live-toggle')?.getAttribute?.('aria-pressed')).toBe('false');
+      expect(dom.container.textContent).toContain('Live turned off after 30 minutes');
+      expect(vi.getTimerCount()).toBe(0);
+
+      // 4. Turn Live back on, then unmount -> clears all timers and visibility listener
+      clickNode(findByTestId(dom.container, 'usage-live-toggle'));
+      expect(dom.container.textContent).not.toContain('Live turned off after 30 minutes');
+      expect(vi.getTimerCount()).toBe(2);
       mounted.unmount();
       expect(vi.getTimerCount()).toBe(0);
       expect(visListeners).toHaveLength(0);

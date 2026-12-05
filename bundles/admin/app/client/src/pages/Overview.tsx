@@ -653,10 +653,7 @@ export function OverviewPage() {
         <PageHeader title="Usage" />
       </div>
       <UsageWorkbench />
-      <details
-        data-testid="usage-ops-health"
-        className="rounded-xl border border-border bg-card shadow-xs"
-      >
+      <details data-testid="usage-ops-health" className="rounded-xl border border-border bg-card shadow-xs">
         <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-4 py-3 text-xs font-medium text-foreground hover:bg-muted/30 [&::-webkit-details-marker]:hidden">
           <span>Workspace health &amp; operations (canary, gateway, secrets, deploys, and adoption summary)</span>
           <ChevronDown className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />

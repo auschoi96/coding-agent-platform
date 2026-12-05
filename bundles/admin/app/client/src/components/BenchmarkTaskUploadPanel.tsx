@@ -1091,7 +1091,7 @@ export function BenchmarkTaskUploadPanel() {
                           </TableCell>
                           <TableCell className="whitespace-normal">
                             {task.proofStatus === 'proven' ? (
-                              <StatusBadge tone="good">Proven (oracle + nop)</StatusBadge>
+                              <StatusBadge tone="good">Verified</StatusBadge>
                             ) : (
                               <div className="space-y-0.5">
                                 <StatusBadge tone="warn">Not proven</StatusBadge>

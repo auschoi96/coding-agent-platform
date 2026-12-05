@@ -998,8 +998,7 @@ export function QuickEditDraftDialog({
                   currentTracing !== null ||
                   Boolean(matchedCtx) ||
                   (initial?.agent === agent && initial.tracingKnown === true);
-                const currentSmartRouting =
-                  initial?.agent === agent ? (initial.smartRoutingEnabled ?? null) : null;
+                const currentSmartRouting = initial?.agent === agent ? (initial.smartRoutingEnabled ?? null) : null;
                 const currentHeaderKeys = initial?.agent === agent ? (initial.httpHeaderKeys ?? []) : [];
                 return (
                   <div className="space-y-3" data-testid="quick-harness-settings-form">

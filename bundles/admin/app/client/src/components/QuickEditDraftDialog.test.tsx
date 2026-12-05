@@ -892,7 +892,9 @@ describe('Tier 2 offer_system_ai_model dialog & high-risk confirmation card', ()
     );
     expect(unknownTracingHtml).toContain('data-testid="quick-current-tracing-value">Unknown<');
     expect(unknownTracingHtml).not.toContain('Off (not set)');
-    expect(unknownTracingHtml).toContain('data-testid="quick-tracing-control"><label>Tracing</label><div data-value="">');
+    expect(unknownTracingHtml).toContain(
+      'data-testid="quick-tracing-control"><label>Tracing</label><div data-value="">'
+    );
     expect(unknownTracingHtml).toContain('Choose On or Off');
 
     // 4c: Turn off dialog title matches button and states consequence in one sentence

@@ -1,14 +1,6 @@
 import { useCallback, useEffect, useMemo, useState, type KeyboardEvent } from 'react';
 import { Link } from 'react-router';
-import {
-  Button,
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from '@databricks/appkit-ui/react';
+import { Button, Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@databricks/appkit-ui/react';
 import { Download, ExternalLink as ExternalLinkIcon, Radio, RefreshCw } from 'lucide-react';
 import { HomeSpendCard } from '@/components/HomeSpendCard';
 import { EvidenceChip, KitBanner, KitStat, KitStatStrip, SidePanel, type FocusableElement } from '@/components/kit';
@@ -31,6 +23,7 @@ export const USAGE_TABS: ReadonlyArray<{ id: UsageTabId; label: string }> = [
 ];
 
 const LIVE_INTERVAL_MS = 30_000;
+const LIVE_MAX_DURATION_MS = 30 * 60 * 1000;
 
 export function formatSuccessRate(succeeded: number, judged: number): { label: string; tone: Tone } {
   if (judged <= 0) return { label: 'No traffic', tone: 'neutral' };
@@ -52,9 +45,10 @@ export function formatLatencyMs(ms: number | null | undefined): { value: string;
 }
 
 export function csvEscapeCell(raw: string | number | boolean | null | undefined): string {
-  const str = raw === null || raw === undefined ? '' : String(raw);
-  // Neutralize spreadsheet formula prefixes (CWE-1236) before RFC 4180 quoting.
-  const safe = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+  if (raw === null || raw === undefined) return '';
+  if (typeof raw === 'number' || typeof raw === 'boolean') return String(raw);
+  // Neutralize spreadsheet formula prefixes (CWE-1236) on text cells only; real numbers stay numeric.
+  const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
   if (/[",\r\n]/.test(safe)) {
     return `"${safe.replace(/"/g, '""')}"`;
   }
@@ -161,6 +155,7 @@ function UsageWorkbenchInner({
   setActiveTab,
   liveEnabled,
   livePaused,
+  liveTimedOut,
   onToggleLive,
   lastRefreshedAt,
   onManualRefresh,
@@ -177,6 +172,7 @@ function UsageWorkbenchInner({
   setActiveTab: (next: UsageTabId) => void;
   liveEnabled: boolean;
   livePaused: boolean;
+  liveTimedOut: boolean;
   onToggleLive: () => void;
   lastRefreshedAt: string | null;
   onManualRefresh: () => void;
@@ -487,13 +483,35 @@ function UsageWorkbenchInner({
       p95,
       p95Caveat: p95 ? 'Worst daily p95 across matching services' : 'No latency samples in the last 7 days',
     };
-  }, [filteredModels, gateway24h.data, gateway24h.error, gateway24h.loading, serviceFilter, serviceUsage7d.data, serviceUsage7d.error, serviceUsage7d.loading, timeRange]);
+  }, [
+    filteredModels,
+    gateway24h.data,
+    gateway24h.error,
+    gateway24h.loading,
+    serviceFilter,
+    serviceUsage7d.data,
+    serviceUsage7d.error,
+    serviceUsage7d.loading,
+    timeRange,
+  ]);
 
   const exportCurrentTabCsv = useCallback(() => {
     let csv = '';
     if (activeTab === 'models') {
       csv = buildCsvDocument(
-        ['service_name', 'requests', 'succeeded', 'throttled', 'denied', 'server_errors', 'worst_daily_p95_ms', 'output_tokens', 'requesters', 'list_cost', 'currency_code'],
+        [
+          'service_name',
+          'requests',
+          'succeeded',
+          'throttled',
+          'denied',
+          'server_errors',
+          'worst_daily_p95_ms',
+          'output_tokens',
+          'requesters',
+          'list_cost',
+          'currency_code',
+        ],
         filteredModels.map((r) => [
           r.serviceName,
           r.requests,
@@ -511,7 +529,14 @@ function UsageWorkbenchInner({
     } else if (activeTab === 'harnesses') {
       csv = buildCsvDocument(
         ['coding_agent', 'agent_version', 'requester_type', 'principals', 'requests', 'last_seen_at'],
-        filteredHarnesses.map((r) => [r.codingAgent, r.agentVersion, r.requesterType, r.principals, r.requests, r.lastSeenAt])
+        filteredHarnesses.map((r) => [
+          r.codingAgent,
+          r.agentVersion,
+          r.requesterType,
+          r.principals,
+          r.requests,
+          r.lastSeenAt,
+        ])
       );
     } else if (activeTab === 'developers') {
       csv = buildCsvDocument(
@@ -528,7 +553,12 @@ function UsageWorkbenchInner({
     } else if (activeTab === 'skills') {
       csv = buildCsvDocument(
         ['component', 'kind', 'sessions_30d', 'share'],
-        allSkillToolRows.map((r) => [r.component, r.kindLabel, r.sessions30d, r.share !== null ? `${(r.share * 100).toFixed(1)}%` : ''])
+        allSkillToolRows.map((r) => [
+          r.component,
+          r.kindLabel,
+          r.sessions30d,
+          r.share !== null ? `${(r.share * 100).toFixed(1)}%` : '',
+        ])
       );
     } else {
       csv = buildCsvDocument(
@@ -572,7 +602,7 @@ function UsageWorkbenchInner({
 
   const freshnessLabel = lastRefreshedAt
     ? `Refreshed ${lastRefreshedAt}`
-    : serviceUsage7d.asOf ?? gateway24h.asOf ?? 'Gateway feed lags ~25 min';
+    : (serviceUsage7d.asOf ?? gateway24h.asOf ?? 'Gateway feed lags ~25 min');
 
   return (
     <div className="min-w-0 max-w-full space-y-5" data-testid="usage-workbench">
@@ -582,6 +612,11 @@ function UsageWorkbenchInner({
           <EvidenceChip level="Observed" />
           <SourceInfoPopover source="cap_obs.gateway_daily, cap_obs.gateway_cost_daily, cap_obs.gateway_requests, cap_obs.agent_sessions" />
           <span data-testid="usage-freshness-label">{freshnessLabel}</span>
+          {liveTimedOut && (
+            <span data-testid="usage-live-timeout-note" className="text-foreground font-medium">
+              Live turned off after 30 minutes
+            </span>
+          )}
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Button
@@ -622,10 +657,7 @@ function UsageWorkbenchInner({
       </div>
 
       {/* Filter bar (Kit §9.2: time range, harness, model service, developer) */}
-      <div
-        data-testid="usage-filter-bar"
-        className="flex flex-wrap items-end gap-3 border-y border-rule py-3 text-xs"
-      >
+      <div data-testid="usage-filter-bar" className="flex flex-wrap items-end gap-3 border-y border-rule py-3 text-xs">
         <label className="space-y-1">
           <span className="block font-medium text-muted-foreground">Time range</span>
           <select
@@ -732,7 +764,9 @@ function UsageWorkbenchInner({
         <KitStatStrip columns={4}>
           <KitStat
             label={`Requests (${kpiStats.periodLabel})`}
-            value={!kpiStats.loading && !kpiStats.failed && kpiStats.requests !== null ? count(kpiStats.requests) : undefined}
+            value={
+              !kpiStats.loading && !kpiStats.failed && kpiStats.requests !== null ? count(kpiStats.requests) : undefined
+            }
             unit="requests"
             loading={kpiStats.loading}
             unknown={kpiStats.failed || kpiStats.requests === null}
@@ -746,11 +780,7 @@ function UsageWorkbenchInner({
               !kpiStats.loading && !kpiStats.failed && kpiStats.spendValue !== null ? kpiStats.spendValue : undefined
             }
             loading={kpiStats.loading}
-            unknown={
-              kpiStats.failed ||
-              kpiStats.spendState === 'unknown' ||
-              kpiStats.spendState === 'unavailable_24h'
-            }
+            unknown={kpiStats.failed || kpiStats.spendState === 'unknown' || kpiStats.spendState === 'unavailable_24h'}
             unknownReason={kpiStats.failed ? "Couldn't read gateway list cost" : kpiStats.spendCaveat}
             partial={kpiStats.spendPartial}
             caveat={kpiStats.spendCaveat}
@@ -785,14 +815,19 @@ function UsageWorkbenchInner({
         aggregateRows={filteredAggregateRows}
         changeDates={[]}
         loading={
-          (serviceDaily7d.loading && serviceDaily7d.data === null) &&
-          (serviceUsage7d.loading && serviceUsage7d.data === null)
+          serviceDaily7d.loading &&
+          serviceDaily7d.data === null &&
+          serviceUsage7d.loading &&
+          serviceUsage7d.data === null
         }
         error={serviceDaily7d.error && serviceUsage7d.error ? serviceDaily7d.error : null}
       />
 
       {/* Tabs, each a single table (Kit §9.2: Models, Harnesses, Developers, Skills and tools, Sessions) */}
-      <section className="rounded-xl border border-border bg-card overflow-hidden" data-testid="usage-breakdown-section">
+      <section
+        className="rounded-xl border border-border bg-card overflow-hidden"
+        data-testid="usage-breakdown-section"
+      >
         <div
           className="flex flex-wrap items-center justify-between gap-3 border-b border-rule px-5 pt-3"
           data-testid="usage-breakdown-tabs"
@@ -860,12 +895,16 @@ function UsageWorkbenchInner({
                             tabIndex={0}
                             className="cursor-pointer hover:bg-muted/35 focus-visible:outline-2 focus-visible:outline-ring"
                             onClick={(e) => openDetail({ kind: 'model', row }, e.currentTarget)}
-                            onKeyDown={(e) => handleInteractiveRowKeyDown(e, (el) => openDetail({ kind: 'model', row }, el))}
+                            onKeyDown={(e) =>
+                              handleInteractiveRowKeyDown(e, (el) => openDetail({ kind: 'model', row }, el))
+                            }
                           >
                             <TableCell className="pl-5 text-xs font-mono font-medium text-foreground">
                               {escapeInvisibleChars(row.shortName)}
                             </TableCell>
-                            <TableCell className="text-right font-mono text-xs tabular-nums">{count(row.requests)}</TableCell>
+                            <TableCell className="text-right font-mono text-xs tabular-nums">
+                              {count(row.requests)}
+                            </TableCell>
                             <TableCell className="text-right text-xs">
                               <StatusBadge tone={rate.tone}>{rate.label}</StatusBadge>
                             </TableCell>
@@ -931,7 +970,9 @@ function UsageWorkbenchInner({
                           tabIndex={0}
                           className="cursor-pointer hover:bg-muted/35 focus-visible:outline-2 focus-visible:outline-ring"
                           onClick={(e) => openDetail({ kind: 'harness', row }, e.currentTarget)}
-                          onKeyDown={(e) => handleInteractiveRowKeyDown(e, (el) => openDetail({ kind: 'harness', row }, el))}
+                          onKeyDown={(e) =>
+                            handleInteractiveRowKeyDown(e, (el) => openDetail({ kind: 'harness', row }, el))
+                          }
                         >
                           <TableCell className="pl-5 text-xs font-medium text-foreground">
                             {escapeInvisibleChars(row.codingAgent)}
@@ -942,8 +983,12 @@ function UsageWorkbenchInner({
                           <TableCell className="text-xs text-muted-foreground">
                             {callerTypeLabel(row.requesterType)}
                           </TableCell>
-                          <TableCell className="text-right font-mono text-xs tabular-nums">{count(row.principals)}</TableCell>
-                          <TableCell className="text-right font-mono text-xs tabular-nums">{count(row.requests)}</TableCell>
+                          <TableCell className="text-right font-mono text-xs tabular-nums">
+                            {count(row.principals)}
+                          </TableCell>
+                          <TableCell className="text-right font-mono text-xs tabular-nums">
+                            {count(row.requests)}
+                          </TableCell>
                           <TableCell className="text-right text-xs text-muted-foreground" title={utc(row.lastSeenAt)}>
                             {ago(row.lastSeenAt)}
                           </TableCell>
@@ -1071,7 +1116,9 @@ function UsageWorkbenchInner({
                           tabIndex={0}
                           className="cursor-pointer hover:bg-muted/35 focus-visible:outline-2 focus-visible:outline-ring"
                           onClick={(e) => openDetail({ kind: 'skill', row }, e.currentTarget)}
-                          onKeyDown={(e) => handleInteractiveRowKeyDown(e, (el) => openDetail({ kind: 'skill', row }, el))}
+                          onKeyDown={(e) =>
+                            handleInteractiveRowKeyDown(e, (el) => openDetail({ kind: 'skill', row }, el))
+                          }
                         >
                           <TableCell className="pl-5 text-xs font-mono font-medium text-foreground">
                             {escapeInvisibleChars(row.component)}
@@ -1145,7 +1192,9 @@ function UsageWorkbenchInner({
                           <TableCell className="text-xs text-muted-foreground">
                             {callerTypeLabel(row.requesterType)}
                           </TableCell>
-                          <TableCell className="text-right font-mono text-xs tabular-nums">{count(row.sessions)}</TableCell>
+                          <TableCell className="text-right font-mono text-xs tabular-nums">
+                            {count(row.sessions)}
+                          </TableCell>
                           <TableCell className="text-right font-mono text-xs tabular-nums">
                             {count(row.modelErrors)}
                           </TableCell>
@@ -1212,7 +1261,9 @@ function UsageWorkbenchInner({
                     ? `Sessions on ${selectedDetail.row.sessionDate}`
                     : ''
         }
-        titleMono={selectedDetail?.kind === 'model' || selectedDetail?.kind === 'developer' || selectedDetail?.kind === 'skill'}
+        titleMono={
+          selectedDetail?.kind === 'model' || selectedDetail?.kind === 'developer' || selectedDetail?.kind === 'skill'
+        }
         subtitle={
           selectedDetail?.kind === 'model'
             ? 'Last 7 days model service usage'
@@ -1417,8 +1468,8 @@ function UsageWorkbenchInner({
             </dl>
             <div className="rounded-md border border-rule bg-muted/25 px-3 py-2.5 text-muted-foreground leading-relaxed">
               Session flags come from <code>cap_obs.agent_sessions</code> (flags only, no message text). Inspect full
-              individual traces in{' '}
-              <ExternalLink href={evalsExperimentHref}>Databricks MLflow experiments</ExternalLink>.
+              individual traces in <ExternalLink href={evalsExperimentHref}>Databricks MLflow experiments</ExternalLink>
+              .
             </div>
           </div>
         )}
@@ -1443,6 +1494,7 @@ export function UsageWorkbench() {
   const [developerFilter, setDeveloperFilter] = useState<string>('all');
   const [activeTab, setActiveTab] = useState<UsageTabId>('models');
   const [liveEnabled, setLiveEnabled] = useState(false);
+  const [liveTimedOut, setLiveTimedOut] = useState(false);
   const [tabVisible, setTabVisible] = useState(() =>
     typeof document === 'undefined' ? true : document.visibilityState !== 'hidden'
   );
@@ -1456,14 +1508,20 @@ export function UsageWorkbench() {
 
   useEffect(() => {
     if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
+    let wasHidden = document.visibilityState === 'hidden';
     const onVisibilityChange = () => {
-      setTabVisible(document.visibilityState !== 'hidden');
+      const nowVisible = document.visibilityState !== 'hidden';
+      setTabVisible(nowVisible);
+      if (wasHidden && nowVisible && liveEnabled) {
+        triggerRefresh();
+      }
+      wasHidden = !nowVisible;
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-  }, []);
+  }, [liveEnabled, triggerRefresh]);
 
   useEffect(() => {
     if (!liveEnabled || !tabVisible) return;
@@ -1474,10 +1532,21 @@ export function UsageWorkbench() {
     return () => clearInterval(timer);
   }, [liveEnabled, tabVisible, triggerRefresh]);
 
+  // Turn Live off automatically after 30 minutes so a forgotten tab never keeps the warehouse awake indefinitely.
+  useEffect(() => {
+    if (!liveEnabled) return;
+    const stopTimer = setTimeout(() => {
+      setLiveEnabled(false);
+      setLiveTimedOut(true);
+    }, LIVE_MAX_DURATION_MS);
+    return () => clearTimeout(stopTimer);
+  }, [liveEnabled]);
+
   const handleToggleLive = () => {
     setLiveEnabled((prev) => {
       const next = !prev;
       if (next) {
+        setLiveTimedOut(false);
         setLastRefreshedAt(new Date().toISOString().slice(11, 19) + 'Z');
       }
       return next;
@@ -1499,6 +1568,7 @@ export function UsageWorkbench() {
       setActiveTab={setActiveTab}
       liveEnabled={liveEnabled}
       livePaused={liveEnabled && !tabVisible}
+      liveTimedOut={liveTimedOut}
       onToggleLive={handleToggleLive}
       lastRefreshedAt={lastRefreshedAt}
       onManualRefresh={triggerRefresh}

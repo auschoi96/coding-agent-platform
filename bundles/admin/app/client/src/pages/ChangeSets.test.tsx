@@ -10,14 +10,53 @@ vi.mock('@databricks/appkit-ui/react', () => {
     function MockUi({ children, ...rest }: { children?: ReactNode; [k: string]: unknown }) {
       const testId = typeof rest['data-testid'] === 'string' ? rest['data-testid'] : undefined;
       const cls = typeof rest.className === 'string' ? rest.className : undefined;
-      if (tag === 'span') return <span data-testid={testId} className={cls}>{children}</span>;
-      if (tag === 'table') return <table data-testid={testId} className={cls}>{children}</table>;
-      if (tag === 'thead') return <thead data-testid={testId} className={cls}>{children}</thead>;
-      if (tag === 'tbody') return <tbody data-testid={testId} className={cls}>{children}</tbody>;
-      if (tag === 'tr') return <tr data-testid={testId} className={cls}>{children}</tr>;
-      if (tag === 'th') return <th data-testid={testId} className={cls}>{children}</th>;
-      if (tag === 'td') return <td data-testid={testId} className={cls}>{children}</td>;
-      return <div data-testid={testId} className={cls}>{children}</div>;
+      if (tag === 'span')
+        return (
+          <span data-testid={testId} className={cls}>
+            {children}
+          </span>
+        );
+      if (tag === 'table')
+        return (
+          <table data-testid={testId} className={cls}>
+            {children}
+          </table>
+        );
+      if (tag === 'thead')
+        return (
+          <thead data-testid={testId} className={cls}>
+            {children}
+          </thead>
+        );
+      if (tag === 'tbody')
+        return (
+          <tbody data-testid={testId} className={cls}>
+            {children}
+          </tbody>
+        );
+      if (tag === 'tr')
+        return (
+          <tr data-testid={testId} className={cls}>
+            {children}
+          </tr>
+        );
+      if (tag === 'th')
+        return (
+          <th data-testid={testId} className={cls}>
+            {children}
+          </th>
+        );
+      if (tag === 'td')
+        return (
+          <td data-testid={testId} className={cls}>
+            {children}
+          </td>
+        );
+      return (
+        <div data-testid={testId} className={cls}>
+          {children}
+        </div>
+      );
     }
     return MockUi;
   };
@@ -1071,9 +1110,9 @@ describe('ChangeSetsPage SWR caching', () => {
       expect(unmeasuredEval?.textContent).toContain('Not measured');
       expect(unmeasuredEval?.textContent).toContain('Measure');
 
-      // Rows are capped at 64px (h-16)
+      // Rows are capped at 64px (max-h-16)
       const evalRow = findByTestId(dom.container, 'change-row-chg-eval-1');
-      expect(evalRow?.getAttribute?.('class') ?? '').toContain('h-16');
+      expect(evalRow?.getAttribute?.('class') ?? '').toContain('max-h-16');
 
       // Clicking Shipped updates URL search to ?view=change-sets&tab=shipped via navigate
       clickNode(findByTestId(dom.container, 'change-sets-tab-shipped'));
@@ -1201,26 +1240,30 @@ describe('ChangeSetsPage SWR caching', () => {
     expect(table!.textContent ?? '').not.toContain('aaaa1111');
     expect(table!.textContent ?? '').not.toContain('cccc2222');
 
-    // Grouped run leads with Blocked group status, NEVER bare child "Better"
+    // Grouped run leads with Blocked group status, NEVER bare child "Better", and deep-links to /evals?run=
     const groupedCell = findByTestId(dom.container, 'change-eval-chg-grouped-1');
     expect(groupedCell?.textContent).toContain('Blocked');
     expect(groupedCell?.textContent).not.toContain('Better');
+    const groupedAnchor = (groupedCell?.childNodes ?? []).find((n) => (n as { tagName?: string }).tagName === 'A') as
+      | { getAttribute?: (name: string) => string | null }
+      | undefined;
+    expect(groupedAnchor?.getAttribute?.('href')).toBe('/evals?run=job-grp-val');
 
-    // Note-inferred verdict gets tooltip "Named in the change's note" and links to /evals
+    // Note-inferred verdict says "(from note)" visibly AND has tooltip "Named in the change's note" + deep link
     const noteCell = findByTestId(dom.container, 'change-eval-chg-note-inferred');
-    expect(noteCell?.textContent).toContain('Safe');
-    const noteAnchor = (noteCell?.childNodes ?? []).find(
-      (n) => (n as { tagName?: string }).tagName === 'A'
-    ) as { getAttribute?: (name: string) => string | null } | undefined;
+    expect(noteCell?.textContent).toContain('Safe (from note)');
+    const noteAnchor = (noteCell?.childNodes ?? []).find((n) => (n as { tagName?: string }).tagName === 'A') as
+      | { getAttribute?: (name: string) => string | null }
+      | undefined;
     expect(noteAnchor?.getAttribute?.('title')).toBe("Named in the change's note");
-    expect(noteAnchor?.getAttribute?.('href')).toBe('/evals');
+    expect(noteAnchor?.getAttribute?.('href')).toBe('/evals?run=job-77001');
 
     // Linked run with no gate row reads "Verdict not found", not the bare id
     const missingCell = findByTestId(dom.container, 'change-eval-chg-missing-verdict');
     expect(missingCell?.textContent).toContain('Verdict not found');
     expect(missingCell?.textContent).not.toContain('job-missing-404');
 
-    // Title and detail use line-clamp-2
+    // Title and detail use line-clamp-2; phone (<640px) hides Type/Author/Updated and keeps min-w on Change
     const groupedRow = findByTestId(dom.container, 'change-row-chg-grouped-1');
     const collectClasses = (node: unknown): string[] => {
       if (!node || typeof node !== 'object') return [];
@@ -1231,7 +1274,10 @@ describe('ChangeSetsPage SWR caching', () => {
       for (const ch of el.childNodes ?? []) out.push(...collectClasses(ch));
       return out;
     };
-    expect(collectClasses(groupedRow).some((c) => c.includes('line-clamp-2'))).toBe(true);
+    const rowClasses = collectClasses(groupedRow);
+    expect(rowClasses.some((c) => c.includes('line-clamp-2'))).toBe(true);
+    expect(rowClasses.some((c) => c.includes('min-w-[132px]'))).toBe(true);
+    expect(rowClasses.filter((c) => c.includes('hidden sm:table-cell')).length).toBe(3);
 
     mounted.unmount();
   });

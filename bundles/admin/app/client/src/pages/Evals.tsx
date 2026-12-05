@@ -152,7 +152,10 @@ function JobRuns() {
                   const statusLabel = formatRunStatusLabel(t.state);
                   return (
                     <TableRow key={r.run_id}>
-                      <TableCell className="pl-4 text-xs text-muted-foreground whitespace-nowrap" title={utc(r.started_at)}>
+                      <TableCell
+                        className="pl-4 text-xs text-muted-foreground whitespace-nowrap"
+                        title={utc(r.started_at)}
+                      >
                         {ago(r.started_at)}
                       </TableCell>
                       <TableCell className="text-xs text-muted-foreground">{r.trigger_type}</TableCell>
@@ -450,10 +453,7 @@ export function EvalsPage() {
 
   // Positive check: only live, non-admin, non-killed, non-unknown services supporting
   // the Anthropic messages API are eligible Claude Code 2-arm candidates.
-  const candidateModelOptions = useMemo(
-    () => modelRows.filter((r) => isClaudeCodeCandidateModelRow(r)),
-    [modelRows]
-  );
+  const candidateModelOptions = useMemo(() => modelRows.filter((r) => isClaudeCodeCandidateModelRow(r)), [modelRows]);
   const excludedUnavailableModels = useMemo(
     () =>
       modelRows.filter(
@@ -473,10 +473,7 @@ export function EvalsPage() {
       ),
     [modelRows]
   );
-  const candidateSkillOptions = useMemo(
-    () => (parts?.skills?.rows ?? []).filter((sk) => sk.inRepoOverlay),
-    [parts]
-  );
+  const candidateSkillOptions = useMemo(() => (parts?.skills?.rows ?? []).filter((sk) => sk.inRepoOverlay), [parts]);
   const candidateMcpOptions = useMemo(() => parts?.mcp?.rows ?? [], [parts]);
 
   const defaultSuite = parts?.harnesses?.evalSuite ?? `envs/${targetEnv}/suites/own-work.yaml`;
@@ -567,9 +564,7 @@ export function EvalsPage() {
 
   const openMeasureTargetFromRun = (r: NonNullable<typeof gate.data>[number]) => {
     const modelShort = shortModel(r.model);
-    const matchedModel = candidateModelOptions.find(
-      (m) => m.shortName === modelShort || m.fqn === r.model
-    );
+    const matchedModel = candidateModelOptions.find((m) => m.shortName === modelShort || m.fqn === r.model);
     if (matchedModel) {
       setMeasureTarget({
         kind: 'model',
@@ -631,7 +626,9 @@ export function EvalsPage() {
           <span className="font-mono text-xs">{suiteLabel}</span>
           {r.variant && <div className="text-xs text-muted-foreground truncate">{r.variant}</div>}
         </TableCell>
-        <TableCell className="text-xs text-muted-foreground">{r.trigger === 'periodic' ? 'canary' : r.trigger}</TableCell>
+        <TableCell className="text-xs text-muted-foreground">
+          {r.trigger === 'periodic' ? 'canary' : r.trigger}
+        </TableCell>
         <TableCell className="text-right font-medium tabular-nums">
           {hasMixedBasis(r.pass_at_1, r.baseline_pass_at_1, r.delta) ? (
             <>
@@ -721,11 +718,7 @@ export function EvalsPage() {
         </TableCell>
         <TableCell className="pr-4 text-right whitespace-nowrap">
           {promotable ? (
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={() => openPromoteDrawer(r, v.label)}
-            >
+            <Button size="sm" variant="outline" onClick={() => openPromoteDrawer(r, v.label)}>
               <Award className="size-3.5 mr-1" />
               Promote to Baseline
             </Button>
@@ -1196,8 +1189,8 @@ export function EvalsPage() {
                   data-testid="unavailable-models-excluded-note"
                   className="rounded-md border border-rule bg-muted/25 px-3 py-2 text-xs text-muted-foreground"
                 >
-                  Turned-off or unknown-status model services ({excludedUnavailableModels.map((m) => m.shortName).join(', ')}) are
-                  excluded from measurements.
+                  Turned-off or unknown-status model services (
+                  {excludedUnavailableModels.map((m) => m.shortName).join(', ')}) are excluded from measurements.
                 </div>
               )}
               {excludedIncompatibleModels.length > 0 && (
@@ -1205,8 +1198,9 @@ export function EvalsPage() {
                   data-testid="codex-models-excluded-note"
                   className="rounded-md border border-rule bg-muted/25 px-3 py-2 text-xs text-muted-foreground"
                 >
-                  Services without the Anthropic messages API ({excludedIncompatibleModels.map((m) => m.shortName).join(', ')})
-                  are not offered for Claude Code 2-arm comparisons.
+                  Services without the Anthropic messages API (
+                  {excludedIncompatibleModels.map((m) => m.shortName).join(', ')}) are not offered for Claude Code 2-arm
+                  comparisons.
                 </div>
               )}
             </div>

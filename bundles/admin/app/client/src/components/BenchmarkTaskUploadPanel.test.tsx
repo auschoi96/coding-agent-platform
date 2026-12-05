@@ -242,7 +242,7 @@ describe('BenchmarkTaskUploadPanel', () => {
       expect(initialTxt).toContain('Upload task');
 
       // Honest proof status badges & suite groups are immediately visible
-      expect(initialTxt).toContain('Proven (oracle + nop)');
+      expect(initialTxt).toContain('Verified');
       expect(initialTxt).toContain('Not proven');
       expect(initialTxt).toContain('Active default & general suites');
       expect(initialTxt).toContain('Opt-in targeted suites');
@@ -444,7 +444,9 @@ describe('BenchmarkTaskUploadPanel', () => {
           return Promise.resolve(new Response(JSON.stringify(SAMPLE_SUITES_RESPONSE), { status: 200 }));
         }
         if (url === '/api/cc/benchmarks/prove-uploaded') {
-          return Promise.resolve(new Response(JSON.stringify({ error: 'Only kit approvers may start proof runs.' }), { status: 403 }));
+          return Promise.resolve(
+            new Response(JSON.stringify({ error: 'Only kit approvers may start proof runs.' }), { status: 403 })
+          );
         }
         return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
       })

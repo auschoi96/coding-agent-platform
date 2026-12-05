@@ -282,12 +282,7 @@ export function parseFaithfulnessLabel(raw: string | null | undefined): ParsedFa
     const fpMeasured = fp.denom > 0 && fpCiRes.value !== null;
     const fnMeasured = fn.denom > 0 && fnCiRes.value !== null;
     const fnNoFailingAttempts =
-      fn.denom === 0 &&
-      fp.denom > 0 &&
-      unanswered === 0 &&
-      unsure === 0 &&
-      automated === 0 &&
-      sampled === fp.denom;
+      fn.denom === 0 && fp.denom > 0 && unanswered === 0 && unsure === 0 && automated === 0 && sampled === fp.denom;
     const measured = human > 0 && fpMeasured && (fnMeasured || fnNoFailingAttempts);
 
     setups.push({
@@ -511,8 +506,7 @@ export function buildValueStatement(
   const digestPart = cleanText(row.suite_digest) ? `, digest ${cleanText(row.suite_digest)!.slice(0, 12)}` : '';
   const definitionFromSuiteFallback = rawDefSource === null && rawSuitePath !== null;
   const definitionSource =
-    rawDefSource ??
-    (rawSuitePath ? `Tests generated from your sessions (${rawSuitePath}${digestPart})` : NOT_RECORDED);
+    rawDefSource ?? (rawSuitePath ? `Tests generated from your sessions (${rawSuitePath}${digestPart})` : NOT_RECORDED);
 
   const seed = hasRecordedSampleSeed(row.sample_seed) ? row.sample_seed!.trim() : null;
   const draws = parsePositiveInt(row.sample_draws);

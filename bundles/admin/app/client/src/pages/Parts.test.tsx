@@ -104,9 +104,7 @@ vi.mock('@databricks/appkit-ui/react', () => ({
   Label: ({ children, htmlFor }: { children?: ReactNode; htmlFor?: string }) => (
     <label htmlFor={htmlFor}>{children}</label>
   ),
-  Select: ({ children, value }: { children?: ReactNode; value?: string }) => (
-    <div data-value={value}>{children}</div>
-  ),
+  Select: ({ children, value }: { children?: ReactNode; value?: string }) => <div data-value={value}>{children}</div>,
   SelectContent: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
   SelectItem: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
   SelectTrigger: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
@@ -138,7 +136,17 @@ vi.mock('@databricks/appkit-ui/react', () => ({
     </th>
   ),
   TableHeader: ({ children }: { children?: ReactNode }) => <thead>{children}</thead>,
-  TableRow: ({ children, onClick, className, ...rest }: { children?: ReactNode; onClick?: (e: unknown) => void; className?: string; [k: string]: unknown }) => (
+  TableRow: ({
+    children,
+    onClick,
+    className,
+    ...rest
+  }: {
+    children?: ReactNode;
+    onClick?: (e: unknown) => void;
+    className?: string;
+    [k: string]: unknown;
+  }) => (
     <tr
       className={className}
       data-selected={typeof rest['data-selected'] === 'string' ? rest['data-selected'] : undefined}

@@ -129,9 +129,7 @@ function buildGroupLeadSummary(group: MeasurementGroupSummary): {
       statusLabel = 'Waiting';
       tone = 'neutral';
       detail =
-        group.runningRoles.length > 0
-          ? `waiting for ${group.runningRoles.join(', ')}`
-          : 'waiting for group roster';
+        group.runningRoles.length > 0 ? `waiting for ${group.runningRoles.join(', ')}` : 'waiting for group roster';
       break;
     case 'no_decision':
       statusLabel = 'No decision';
@@ -245,16 +243,10 @@ function MeasurementIntervalFigure({
 
       {/* Endpoint labels above bar */}
       <div className="relative h-5 text-xs font-mono font-medium text-foreground tabular-nums">
-        <span
-          className="absolute -translate-x-1/2 whitespace-nowrap"
-          style={{ left: `${barLeft}%` }}
-        >
+        <span className="absolute -translate-x-1/2 whitespace-nowrap" style={{ left: `${barLeft}%` }}>
           {formatPtsLabel(lowPts)}
         </span>
-        <span
-          className="absolute -translate-x-1/2 whitespace-nowrap"
-          style={{ left: `${barRight}%` }}
-        >
+        <span className="absolute -translate-x-1/2 whitespace-nowrap" style={{ left: `${barRight}%` }}>
           {formatPtsLabel(highPts)}
         </span>
       </div>
@@ -268,11 +260,7 @@ function MeasurementIntervalFigure({
             style={{ left: `${marginPos}%` }}
           />
         )}
-        <div
-          aria-hidden="true"
-          className="absolute inset-y-0 w-px bg-foreground"
-          style={{ left: `${zeroPos}%` }}
-        />
+        <div aria-hidden="true" className="absolute inset-y-0 w-px bg-foreground" style={{ left: `${zeroPos}%` }} />
         <div
           aria-label={`95% confidence interval ${formatPtsLabel(lowPts)} to ${formatPtsLabel(highPts)} points`}
           className="absolute top-1.5 bottom-1.5 rounded-full bg-primary"
@@ -328,12 +316,11 @@ export function MeasurementDetailView({
   const mixed = hasMixedBasis(row.pass_at_1, row.baseline_pass_at_1, row.delta);
   const deltaPtsLabel = formatSignedPtsDelta(row.delta);
 
-  const title = row.variant
-    ? `${modelLabel} (${row.variant}) on ${suiteLabel}`
-    : `${modelLabel} on ${suiteLabel}`;
+  const title = row.variant ? `${modelLabel} (${row.variant}) on ${suiteLabel}` : `${modelLabel} on ${suiteLabel}`;
 
   const groupLead = measurementGroup ? buildGroupLeadSummary(measurementGroup) : null;
-  const fallbackGroupId = !groupLead && row.measurement_group?.trim() ? escapeInvisibleChars(row.measurement_group.trim()) : null;
+  const fallbackGroupId =
+    !groupLead && row.measurement_group?.trim() ? escapeInvisibleChars(row.measurement_group.trim()) : null;
   const childRole =
     measurementGroup?.children.find((c) => c.runId === row.run_id)?.role ??
     (row.suite_role?.trim() ? row.suite_role.trim() : null);
@@ -379,9 +366,7 @@ export function MeasurementDetailView({
             <span>
               Run <span className="font-mono text-foreground">{row.run_id}</span>
             </span>
-            {row.gated_at && (
-              <span title={utc(row.gated_at)}>Gated {ago(row.gated_at)}</span>
-            )}
+            {row.gated_at && <span title={utc(row.gated_at)}>Gated {ago(row.gated_at)}</span>}
           </div>
         </div>
         <div className="flex shrink-0 flex-wrap items-center gap-2">
