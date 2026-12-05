@@ -608,16 +608,19 @@ export function EvalsPage() {
                 <Badge variant="secondary" className="font-mono text-[11px]">
                   {latest.run_id}
                 </Badge>
-                <Badge variant="outline" className="text-[11px]">
-                  {latest.harness} · {shortModel(latest.model)}
+                <Badge variant="outline" className="text-xs">
+                  {latest.harness}
+                </Badge>
+                <Badge variant="outline" className="font-mono text-xs">
+                  {shortModel(latest.model)}
                 </Badge>
               </div>
-              <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
                 <span>
                   Suite <span className="font-mono">{(latest.suite ?? '').replace(/^suites\//, '') || '—'}</span>
-                  {latest.variant ? ` · ${latest.variant}` : ''} · trigger{' '}
-                  {latest.trigger === 'periodic' ? 'canary' : latest.trigger}
                 </span>
+                {latest.variant && <span>Variant {latest.variant}</span>}
+                <span>Trigger {latest.trigger === 'periodic' ? 'canary' : latest.trigger}</span>
                 <ReviewProvenancePill provenance={latest.card_review_provenance} />
               </div>
             </div>

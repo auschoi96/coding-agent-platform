@@ -20,7 +20,7 @@ import {
 } from './Wp38AuditPanels';
 
 describe('Wp38AuditPanels (WP3.8-lite §1 live badges & provenance pill)', () => {
-  it('§1.1: renders amber expired/awaiting badges and exact expired subtitle (never red Broken, never green Safe/Better)', () => {
+  it('§1.1: renders amber expired/awaiting badges and distinct callout title "Why this is Incomplete"', () => {
     const expiredBadgeHtml = renderToStaticMarkup(
       <IntegrityReviewIncompleteBadge cardIncompleteKinds="expired_integrity_review" rung="incomplete" />
     );
@@ -38,20 +38,27 @@ describe('Wp38AuditPanels (WP3.8-lite §1 live badges & provenance pill)', () =>
     const calloutHtml = renderToStaticMarkup(
       <IntegrityReviewIncompleteCallout cardIncompleteKinds="expired_integrity_review" rung="incomplete" />
     );
+    expect(calloutHtml).toContain('Why this is Incomplete');
+    expect(calloutHtml).not.toContain('Integrity review expired');
     expect(calloutHtml).toContain(
       'Unreviewed integrity flag(s) passed the 7-day window. The run stays Incomplete (blocking baseline promotion and Change Approve) until a reviewer marks each item in Integrity Review and repairs the gate task.'
     );
   });
 
-  it('§1.2 + kit §7: renders ReviewProvenancePill with separate spans (no "·" joins), hides "none", and highlights expired > 0 in amber', () => {
+  it('§1.2 (02:45Z P1 + Nit 2): uses commas (no "·"), hides "none", shows "Review answers: unreadable" on malformed label, and highlights expired > 0', () => {
     expect(renderToStaticMarkup(<ReviewProvenancePill provenance="none" />)).toBe('');
+    expect(renderToStaticMarkup(<ReviewProvenancePill provenance={null} />)).toBe('');
 
-    const pillHtml = renderToStaticMarkup(<ReviewProvenancePill provenance="human=4,rule=2,expired=1,pending=3" />);
+    const unreadableHtml = renderToStaticMarkup(<ReviewProvenancePill provenance="bad-format" />);
+    expect(unreadableHtml).toContain('Review answers: unreadable');
+    expect(unreadableHtml).toContain('data-provenance-state="unreadable"');
+
+    const pillHtml = renderToStaticMarkup(<ReviewProvenancePill provenance="human=3,rule=2,expired=1,pending=1" />);
     expect(pillHtml).toContain('Review answers:');
-    expect(pillHtml).toContain('<span>4 human</span>');
-    expect(pillHtml).toContain('<span>2 rule</span>');
-    expect(pillHtml).toContain('1 expired');
-    expect(pillHtml).toContain('<span>3 pending</span>');
+    expect(pillHtml).toContain('3 human,');
+    expect(pillHtml).toContain('2 rule,');
+    expect(pillHtml).toContain('1 expired,');
+    expect(pillHtml).toContain('1 pending');
     expect(pillHtml).toContain('text-warning-foreground');
     expect(pillHtml).not.toContain('·');
   });
