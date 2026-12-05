@@ -160,6 +160,7 @@ function UsageWorkbenchInner({
   activeTab,
   setActiveTab,
   liveEnabled,
+  livePaused,
   onToggleLive,
   lastRefreshedAt,
   onManualRefresh,
@@ -175,6 +176,7 @@ function UsageWorkbenchInner({
   activeTab: UsageTabId;
   setActiveTab: (next: UsageTabId) => void;
   liveEnabled: boolean;
+  livePaused: boolean;
   onToggleLive: () => void;
   lastRefreshedAt: string | null;
   onManualRefresh: () => void;
@@ -591,8 +593,8 @@ function UsageWorkbenchInner({
             onClick={onToggleLive}
             className={cn(liveEnabled && 'border-success-line bg-success-subtle text-foreground')}
           >
-            <Radio className={cn('size-3.5 mr-1.5', liveEnabled && 'text-success')} aria-hidden="true" />
-            {liveEnabled ? 'Live (30s)' : 'Live'}
+            <Radio className={cn('size-3.5 mr-1.5', liveEnabled && !livePaused && 'text-success')} aria-hidden="true" />
+            {liveEnabled ? (livePaused ? 'Live (paused)' : 'Live (30s)') : 'Live'}
           </Button>
           <Button
             type="button"
@@ -1441,6 +1443,9 @@ export function UsageWorkbench() {
   const [developerFilter, setDeveloperFilter] = useState<string>('all');
   const [activeTab, setActiveTab] = useState<UsageTabId>('models');
   const [liveEnabled, setLiveEnabled] = useState(false);
+  const [tabVisible, setTabVisible] = useState(() =>
+    typeof document === 'undefined' ? true : document.visibilityState !== 'hidden'
+  );
   const [refreshNonce, setRefreshNonce] = useState(0);
   const [lastRefreshedAt, setLastRefreshedAt] = useState<string | null>(null);
 
@@ -1450,12 +1455,24 @@ export function UsageWorkbench() {
   }, []);
 
   useEffect(() => {
-    if (!liveEnabled) return;
+    if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
+    const onVisibilityChange = () => {
+      setTabVisible(document.visibilityState !== 'hidden');
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!liveEnabled || !tabVisible) return;
     const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       triggerRefresh();
     }, LIVE_INTERVAL_MS);
     return () => clearInterval(timer);
-  }, [liveEnabled, triggerRefresh]);
+  }, [liveEnabled, tabVisible, triggerRefresh]);
 
   const handleToggleLive = () => {
     setLiveEnabled((prev) => {
@@ -1481,6 +1498,7 @@ export function UsageWorkbench() {
       activeTab={activeTab}
       setActiveTab={setActiveTab}
       liveEnabled={liveEnabled}
+      livePaused={liveEnabled && !tabVisible}
       onToggleLive={handleToggleLive}
       lastRefreshedAt={lastRefreshedAt}
       onManualRefresh={triggerRefresh}

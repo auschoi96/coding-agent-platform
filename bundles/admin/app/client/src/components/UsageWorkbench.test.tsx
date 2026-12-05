@@ -428,4 +428,67 @@ describe('UsageWorkbench (Kit §9.2 Usage)', () => {
     expect(csvEscapeCell('hello, "world"')).toBe('"hello, ""world"""');
     expect(buildCsvDocument(['a', 'b'], [['=1+1', 'ok']])).toBe("a,b\n'=1+1,ok\n");
   });
+
+  it('Live (30s) is off by default, pauses while document is hidden, resumes when visible, and stops on unmount', () => {
+    seedPopulatedQueries();
+    vi.useFakeTimers();
+    const dom = installTestDom();
+    let visState: 'visible' | 'hidden' = 'visible';
+    const visListeners: Array<() => void> = [];
+    const origDoc = globalThis.document;
+    Object.defineProperty(origDoc, 'visibilityState', {
+      configurable: true,
+      get: () => visState,
+    });
+    const origAdd = origDoc.addEventListener?.bind(origDoc);
+    const origRemove = origDoc.removeEventListener?.bind(origDoc);
+    Reflect.set(origDoc, 'addEventListener', (t: string, cb: () => void) => {
+      if (t === 'visibilitychange') visListeners.push(cb);
+      origAdd?.(t, cb);
+    });
+    Reflect.set(origDoc, 'removeEventListener', (t: string, cb: () => void) => {
+      if (t === 'visibilitychange') {
+        const idx = visListeners.indexOf(cb);
+        if (idx >= 0) visListeners.splice(idx, 1);
+      }
+      origRemove?.(t, cb);
+    });
+
+    const mounted = mountReact(<UsageWorkbench />, dom.container);
+    try {
+      // 1. Off by default: zero timers running
+      expect(findByTestId(dom.container, 'usage-live-toggle')?.getAttribute?.('aria-pressed')).toBe('false');
+      expect(vi.getTimerCount()).toBe(0);
+
+      // Turn Live on -> 1 active 30s interval
+      clickNode(findByTestId(dom.container, 'usage-live-toggle'));
+      expect(findByTestId(dom.container, 'usage-live-toggle')?.getAttribute?.('aria-pressed')).toBe('true');
+      expect(dom.container.textContent).toContain('Live (30s)');
+      expect(vi.getTimerCount()).toBe(1);
+
+      // 2. Tab hidden -> pauses immediately (0 active intervals, label reads "Live (paused)")
+      visState = 'hidden';
+      act(() => {
+        for (const fn of [...visListeners]) fn();
+      });
+      expect(dom.container.textContent).toContain('Live (paused)');
+      expect(vi.getTimerCount()).toBe(0);
+
+      // Tab visible again -> resumes 30s interval
+      visState = 'visible';
+      act(() => {
+        for (const fn of [...visListeners]) fn();
+      });
+      expect(dom.container.textContent).toContain('Live (30s)');
+      expect(vi.getTimerCount()).toBe(1);
+
+      // 3. Unmount (leaving the page) -> stops interval and removes visibility listener
+      mounted.unmount();
+      expect(vi.getTimerCount()).toBe(0);
+      expect(visListeners).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+      dom.cleanup();
+    }
+  });
 });
