@@ -124,7 +124,7 @@ describe('buildHomeAttentionItems (Austin default thresholds, docs/plan.md)', ()
       failureClusters: [{ rule: 'tool_loop', session_count: 4 }],
     });
     const unmeasured = items.find((i) => i.id === 'unmeasured-changes')!;
-    expect(unmeasured.to).toBe('/changes#change-then-effect');
+    expect(unmeasured.to).toBe('/changes?view=change-sets#change-then-effect');
     const clusters = items.find((i) => i.id === 'flagged-session-clusters')!;
     expect(clusters.to).toBe('/evals#where-agents-struggle');
   });

@@ -116,6 +116,9 @@ describe('Command Center theme & shell contracts (Release T Step 2)', () => {
       'components/kit/KitStat.tsx',
       'components/kit/SidePanel.tsx',
       'components/kit/TableConventions.tsx',
+      'components/ChangeEffectSection.tsx',
+      'pages/ChangeSet.tsx',
+      'pages/ChangeSets.tsx',
     ];
     const sub12Re = /\btext-\[(?:[0-9]|10|11)(?:\.\d+)?px\]/;
     for (const rel of guardedFiles) {

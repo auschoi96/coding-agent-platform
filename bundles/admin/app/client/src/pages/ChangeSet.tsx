@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Link, useParams } from 'react-router';
 import { Badge, Button } from '@databricks/appkit-ui/react';
-import { ArrowLeft, ChevronDown, Sparkles } from 'lucide-react';
+import { AlertCircle, AlertTriangle, ArrowLeft, Check, ChevronDown, Circle, Sparkles } from 'lucide-react';
 import { CAP_OPEN_ASSISTANT_EVENT } from '@/components/GettingStartedCard';
 import { KitBanner } from '@/components/kit/KitBanner';
 import { MeasurementGroupCard } from '@/components/MeasurementGroupCard';
@@ -9,9 +9,9 @@ import {
   ExternalLink,
   Failed,
   Loading,
-  PageHeader,
   Panel,
   PlainInlineCode,
+  SourceInfoPopover,
   StatusBadge,
   Stepper,
 } from '@/components/ui';
@@ -22,6 +22,7 @@ import type { ChangeDetail, ChangeFileOp, ChangeSetFilesResponse, RunResult, Sta
 import {
   STATUS,
   extractEvalRunIdFromNote,
+  isDuplicateStatusDetail,
   isTransientHttpStatus,
   runIssues,
   short,
@@ -59,9 +60,11 @@ function actionCounts(actions: Record<string, number>): string {
 
 class ActionError extends Error {
   readonly nextAction: string | null;
-  constructor(message: string, nextAction: string | null = null) {
+  readonly status: number | null;
+  constructor(message: string, nextAction: string | null = null, status: number | null = null) {
     super(message);
     this.nextAction = nextAction;
+    this.status = status;
   }
 }
 
@@ -95,7 +98,7 @@ async function post(id: string, action: 'plan' | 'approve' | 'apply', body: obje
   const out: unknown = await r.json().catch(() => null);
   if (!r.ok) {
     const parsed = extractErrorFields(out, `HTTP ${r.status}`);
-    throw new ActionError(parsed.error, parsed.nextAction);
+    throw new ActionError(parsed.error, parsed.nextAction, r.status);
   }
   return (out ?? {}) as ActionOut;
 }
@@ -284,18 +287,54 @@ export function ChangeSetPage() {
   const assistantAvailable = assistant.available;
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<{ error: string; nextAction: string | null } | null>(null);
+  const [approveRefusal, setApproveRefusal] = useState<{
+    error: string;
+    nextAction: string | null;
+    verdictId: string;
+    planRun: number | null;
+    envelopeSha: string | null;
+    nonce: number;
+  } | null>(null);
+  const [approveTransientError, setApproveTransientError] = useState<{
+    error: string;
+    nextAction: string | null;
+    nonce: number;
+  } | null>(null);
   const [run, setRun] = useState<number | null>(null);
   const [runEndedWithIssue, setRunEndedWithIssue] = useState(false);
   const [verdictId, setVerdictId] = useState('');
   const [verdictTouched, setVerdictTouched] = useState(false);
   const [linked, setLinked] = useState<LinkedVerdict | null>(null);
+  const [rawOpenManual, setRawOpenManual] = useState(false);
+  const rawEnvelopeRef = useRef<HTMLDetailsElement | null>(null);
+  const approveRefusalRef = useRef<HTMLDivElement | null>(null);
+  const approveTransientRef = useRef<HTMLDivElement | null>(null);
   const reload = useCallback(() => setN((x) => x + 1), []);
+  const openRawEnvelope = useCallback(() => {
+    setRawOpenManual(true);
+    const el = rawEnvelopeRef.current;
+    if (el) {
+      el.open = true;
+      el.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
+    }
+  }, []);
 
   const suggestedVerdictId = useMemo(() => extractEvalRunIdFromNote(data?.change?.note), [data?.change?.note]);
+
+  const activeApproveRefusal =
+    approveRefusal &&
+    approveRefusal.verdictId === verdictId.trim() &&
+    approveRefusal.planRun === (data?.plan?.run ?? null) &&
+    approveRefusal.envelopeSha === (data?.plan?.envelopeSha ?? null)
+      ? approveRefusal
+      : null;
 
   useEffect(() => {
     setVerdictId('');
     setVerdictTouched(false);
+    setApproveRefusal(null);
+    setApproveTransientError(null);
+    setProblem(null);
   }, [id]);
 
   useEffect(() => {
@@ -303,6 +342,24 @@ export function ChangeSetPage() {
       setVerdictId(suggestedVerdictId);
     }
   }, [verdictTouched, suggestedVerdictId, verdictId]);
+
+  useEffect(() => {
+    if (!activeApproveRefusal) return;
+    const el = approveRefusalRef.current;
+    if (el) {
+      el.focus();
+      el.scrollIntoView?.({ behavior: 'auto', block: 'nearest' });
+    }
+  }, [activeApproveRefusal]);
+
+  useEffect(() => {
+    if (!approveTransientError) return;
+    const el = approveTransientRef.current;
+    if (el) {
+      el.focus();
+      el.scrollIntoView?.({ behavior: 'auto', block: 'nearest' });
+    }
+  }, [approveTransientError]);
 
   const planSummary = useMemo(
     () =>
@@ -325,6 +382,8 @@ export function ChangeSetPage() {
   const act = async (action: 'plan' | 'approve' | 'apply', body: object) => {
     setBusy(true);
     setProblem(null);
+    setApproveTransientError(null);
+    if (action === 'approve' || action === 'plan') setApproveRefusal(null);
     try {
       const out = await post(id, action, body);
       if (action === 'approve') setLinked(out.verdict ?? null);
@@ -335,13 +394,43 @@ export function ChangeSetPage() {
         reload();
       }
     } catch (e) {
-      setProblem({
-        error: e instanceof Error ? e.message : String(e),
-        nextAction: e instanceof ActionError ? e.nextAction : null,
-      });
+      const errorMsg = e instanceof Error ? e.message : String(e);
+      const actionHint = e instanceof ActionError ? e.nextAction : null;
+      if (action === 'approve') {
+        const isServerRefusal = e instanceof ActionError && e.status !== null && e.status >= 400 && e.status < 500;
+        if (isServerRefusal) {
+          setApproveRefusal((prev) => ({
+            error: errorMsg,
+            nextAction: actionHint,
+            verdictId: verdictId.trim(),
+            planRun: plan?.run ?? null,
+            envelopeSha: plan?.envelopeSha ?? null,
+            nonce: (prev?.nonce ?? 0) + 1,
+          }));
+        } else {
+          setApproveTransientError((prev) => ({
+            error: errorMsg,
+            nextAction: actionHint,
+            nonce: (prev?.nonce ?? 0) + 1,
+          }));
+        }
+      } else {
+        setProblem({
+          error: errorMsg,
+          nextAction: actionHint,
+        });
+      }
     } finally {
       setBusy(false);
     }
+  };
+  const submitApprove = () => {
+    if (!plan) return;
+    void act('approve', {
+      plan_run: String(plan.run),
+      sha256: plan.envelopeSha,
+      ...(verdictId.trim() ? { verdict_id: verdictId.trim() } : {}),
+    });
   };
   const latest = approvals.filter((a) => plan && a.envelopeSha === plan.envelopeSha);
   const onlyApprover = plan?.approvers?.length === 1;
@@ -366,79 +455,149 @@ export function ChangeSetPage() {
   );
   const installHasAlert = Boolean(record && 'adminCodeAt' in record && record.adminCodeAt === null);
 
+  // Kit §9.5 & §11: strictly AT MOST ONE Navy button (`variant="default"`) on the entire change detail page.
+  // When Approve is refused (409), keep Approve in the primary slot as disabled outline (not navy) until the
+  // eval-run field or the plan changes.
+  const approveBlockReason = can.approve ?? activeApproveRefusal?.error ?? null;
+  const showApproveInPrimarySlot =
+    can.approve === null && Boolean(plan?.envelopeSha) && !(can.apply === null && Boolean(plan));
+  const primaryAction: 'apply' | 'approve' | 'plan' | null =
+    can.apply === null && Boolean(plan)
+      ? 'apply'
+      : showApproveInPrimarySlot && !activeApproveRefusal
+        ? 'approve'
+        : !showApproveInPrimarySlot && can.plan === null
+          ? 'plan'
+          : null;
+
+  const activeGroupSummary = linked?.measurementGroup ?? data.linkedMeasurementGroup ?? null;
+  const linkedVerdict = linked?.verdict?.toLowerCase() ?? null;
+  const evalCheckFailed = Boolean(
+    activeApproveRefusal ||
+      (activeGroupSummary
+        ? activeGroupSummary.status === 'blocked' || activeGroupSummary.status === 'incomplete'
+        : linkedVerdict === 'broken' || linkedVerdict === 'worse' || linkedVerdict === 'incomplete')
+  );
+  const evalCheckPassed =
+    !activeApproveRefusal &&
+    Boolean(
+      activeGroupSummary
+        ? activeGroupSummary.status === 'approve'
+        : linkedVerdict === 'better' || linkedVerdict === 'safe' || linkedVerdict === 'no_breakage'
+    );
+  const plainTitle = change.note?.trim() || change.id;
+  const titleIsIdentifier = !change.note?.trim();
+  const planCheckState: 'pass' | 'fail' | 'pending' = plan?.stages ? 'pass' : plan?.problem ? 'fail' : 'pending';
+  const blockers = [can.plan, can.approve, can.apply].filter(
+    (why, i, all): why is string => Boolean(why) && all.indexOf(why) === i
+  );
+  const planSourceText = plan
+    ? `plan run ${plan.run}${plan.endedAt ? `, ended ${ago(new Date(plan.endedAt).toISOString())}` : ''}: cap-deploy's card and envelope. Everything apply may do is summarized first by access and destructive risk, then by resource group. Apply stops before any stage writes outside this envelope.`
+    : 'No plan run yet. Run Plan to generate the dry-run card and envelope.';
+
+  const approveButtonLabel = 'Approve plan';
+
   return (
-    <div className="space-y-5">
-      <PageHeader
-        title={<span className="font-mono">{change.id}</span>}
-        badge={
-          <div className="flex flex-wrap items-center gap-2">
-            <StatusBadge tone={STATUS[change.status].tone}>{STATUS[change.status].label}</StatusBadge>
-            {change.upgrade && (
-              <Badge variant="outline" className="font-mono text-xs">
-                upgrade to release {short(change.tree.release)}
-              </Badge>
+    <div className="space-y-6">
+      {/* Header: back link, plain-word title, status badge, metadata, and horizontal stepper (board-changes-review.png) */}
+      <header className="space-y-3" data-testid="change-set-header">
+        <div>
+          <Link
+            to="/change-sets"
+            className="inline-flex items-center gap-1.5 text-xs font-medium text-link underline-offset-4 hover:underline"
+          >
+            <ArrowLeft className="size-3.5" aria-hidden="true" />
+            <span>All change sets</span>
+          </Link>
+        </div>
+
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="min-w-0 space-y-1">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <h1
+                className={cn(
+                  'text-[22px] font-semibold tracking-tight leading-snug text-foreground break-words',
+                  titleIsIdentifier && 'font-mono'
+                )}
+              >
+                {plainTitle}
+              </h1>
+              <StatusBadge tone={STATUS[change.status].tone}>{STATUS[change.status].label}</StatusBadge>
+              {change.upgrade && (
+                <Badge variant="outline" className="font-mono text-xs">
+                  upgrade to release {short(change.tree.release)}
+                </Badge>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+              <span className="font-mono">{change.id}</span>
+              {change.detail && !isDuplicateStatusDetail(change.status, change.detail) && <span>{change.detail}</span>}
+              {plan?.endedAt && <span>planned {ago(new Date(plan.endedAt).toISOString())}</span>}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {canAskAssistant ? (
+              <button
+                type="button"
+                data-testid="ask-assistant-explain-change-set"
+                onClick={() =>
+                  window.dispatchEvent(
+                    new CustomEvent(CAP_OPEN_ASSISTANT_EVENT, { detail: { prompt: explainChangePrompt } })
+                  )
+                }
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-border bg-card px-2.5 py-1.5 text-xs font-medium text-foreground hover:bg-muted/50 cursor-pointer"
+              >
+                <Sparkles className="size-3.5 text-primary" aria-hidden="true" />
+                <span>Ask the assistant to explain this</span>
+              </button>
+            ) : assistant.loading && userMayAskAssistant ? (
+              <span
+                aria-hidden="true"
+                data-testid="ask-assistant-explain-placeholder"
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-transparent px-2.5 py-1.5 text-xs font-medium invisible pointer-events-none select-none"
+              >
+                <Sparkles className="size-3.5" aria-hidden="true" />
+                <span>Ask the assistant to explain this</span>
+              </span>
+            ) : null}
+          </div>
+        </div>
+
+        <Stepper steps={steps} />
+
+        <div
+          data-testid="change-set-next-step"
+          data-next-step-key={nextStep.key}
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rule bg-muted/35 px-4 py-2.5 text-xs text-foreground"
+        >
+          <div className="min-w-0 leading-relaxed">
+            <span className="font-semibold">{PAGE_PLAIN_COPY.changeSets.nextStepLabel}:</span>{' '}
+            <span className="text-muted-foreground">
+              <PlainInlineCode text={nextStep.text} />
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-3 shrink-0">
+            {nextStep.key === 'applied' && (
+              <Link
+                to="/"
+                data-testid="change-set-see-effect-home"
+                className="shrink-0 text-xs font-medium text-link underline underline-offset-4 hover:opacity-80"
+              >
+                See effect on Home
+              </Link>
+            )}
+            {(nextStep.key === 'applied' || nextStep.key === 'applying') && (
+              <Link
+                to="/changes"
+                className="shrink-0 text-xs font-medium text-link underline underline-offset-4 hover:opacity-80"
+              >
+                Changes log
+              </Link>
             )}
           </div>
-        }
-        description={change.detail}
-        actions={
-          <Button variant="outline" size="sm" asChild>
-            <Link to="/change-sets" className="gap-1.5">
-              <ArrowLeft className="size-3.5" />
-              All change sets
-            </Link>
-          </Button>
-        }
-      />
-
-      <Stepper steps={steps} />
-
-      <div
-        data-testid="change-set-next-step"
-        data-next-step-key={nextStep.key}
-        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/35 px-4 py-2.5 text-sm text-foreground"
-      >
-        <div className="min-w-0">
-          <span className="font-semibold">{PAGE_PLAIN_COPY.changeSets.nextStepLabel}:</span>{' '}
-          <span className="text-muted-foreground">
-            <PlainInlineCode text={nextStep.text} />
-          </span>
         </div>
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
-          {(nextStep.key === 'applied' || nextStep.key === 'applying') && (
-            <Link
-              to="/changes"
-              className="shrink-0 text-xs font-medium text-primary underline underline-offset-4 hover:text-primary/80"
-            >
-              Changes log
-            </Link>
-          )}
-          {canAskAssistant ? (
-            <button
-              type="button"
-              data-testid="ask-assistant-explain-change-set"
-              onClick={() =>
-                window.dispatchEvent(
-                  new CustomEvent(CAP_OPEN_ASSISTANT_EVENT, { detail: { prompt: explainChangePrompt } })
-                )
-              }
-              className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-border bg-card px-2.5 py-1 text-xs font-medium text-foreground hover:bg-muted/50"
-            >
-              <Sparkles className="size-3.5 text-primary" aria-hidden="true" />
-              <span>Ask the assistant to explain this</span>
-            </button>
-          ) : assistant.loading && userMayAskAssistant ? (
-            <span
-              aria-hidden="true"
-              data-testid="ask-assistant-explain-placeholder"
-              className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-transparent px-2.5 py-1 text-xs font-medium invisible pointer-events-none select-none"
-            >
-              <Sparkles className="size-3.5" aria-hidden="true" />
-              <span>Ask the assistant to explain this</span>
-            </span>
-          ) : null}
-        </div>
-      </div>
+      </header>
 
       {problem && <Failed error={problem.error} nextAction={problem.nextAction} />}
       {run !== null && (
@@ -476,136 +635,157 @@ export function ChangeSetPage() {
         </Panel>
       )}
 
-      <div className="space-y-4">
-        <div data-testid="change-set-plan-panel">
-          <Panel
-            title="The plan, in plain words"
-            description="Everything apply may do, summarized first by access and destructive risk, then by resource group. Apply stops before any stage writes outside this envelope."
-            source={
-              plan ? (
-                <>
-                  plan run <ExternalLink href={plan.url}>{plan.run}</ExternalLink>
-                  {plan.endedAt ? `, ended ${ago(new Date(plan.endedAt).toISOString())}` : ''}: cap-deploy&apos;s card
-                  and envelope
-                </>
-              ) : (
-                'no plan run yet'
-              )
-            }
-          >
-            {plan?.stages && planSummary ? (
-              <div className="space-y-3 text-sm">
-                {/* RED BANNERS FIRST, UNHEDGED (Kit §6 Banner, sentence case, never collapsed) */}
-                {planSummary.accessChanges.length > 0 && (
-                  <KitBanner
-                    variant="risk"
-                    title={`Changes who can do what (${planSummary.accessChanges.length})`}
-                    testId="plan-banner-access"
+      {/* 2-column kit §9.5 layout: Left (8 cols) = Risk banners + What changes + Technical details; Right (4 cols) = Checks + single primary action */}
+      <div className="grid gap-6 lg:grid-cols-12 items-start">
+        {/* 1. Plan & Risk banners (Left column top) */}
+        <div data-testid="change-set-plan-panel" className="lg:col-span-8 space-y-4 min-w-0">
+          {plan?.stages && planSummary ? (
+            <>
+              {/* RED BANNERS FIRST, UNHEDGED (Kit §6 Banner, HANDOFF §7, always expanded) */}
+              {planSummary.accessChanges.length > 0 && (
+                <KitBanner
+                  variant="risk"
+                  title={`Changes who can do what (${planSummary.accessChanges.length})`}
+                  testId="plan-banner-access"
+                  action={
+                    <Button type="button" variant="outline" size="sm" onClick={openRawEnvelope}>
+                      Show resources
+                    </Button>
+                  }
+                >
+                  <ul className="list-disc pl-5 space-y-0.5 text-xs text-destructive break-words font-mono">
+                    {planSummary.accessChanges.map((item) => (
+                      <li key={`${item.stage}-${item.raw}`}>
+                        <span className="font-sans font-medium">{STAGE[item.stage] ?? item.stage}:</span> {item.raw}
+                      </li>
+                    ))}
+                  </ul>
+                </KitBanner>
+              )}
+
+              {planSummary.destructiveChanges.length > 0 && (
+                <KitBanner
+                  variant="risk"
+                  title={`Deletes or replaces (${planSummary.destructiveChanges.length})`}
+                  testId="plan-banner-destructive"
+                  action={
+                    <Button type="button" variant="outline" size="sm" onClick={openRawEnvelope}>
+                      Show resources
+                    </Button>
+                  }
+                >
+                  <ul className="list-disc pl-5 space-y-0.5 text-xs text-destructive break-words font-mono">
+                    {planSummary.destructiveChanges.map((item) => (
+                      <li key={`${item.stage}-${item.raw}`}>
+                        <span className="font-sans font-medium">{STAGE[item.stage] ?? item.stage}:</span> {item.raw}
+                      </li>
+                    ))}
+                  </ul>
+                </KitBanner>
+              )}
+
+              {planSummary.gateWeakeningWarnings.length > 0 && (
+                <KitBanner
+                  variant="risk"
+                  title={`Weakens eval quality gate (${planSummary.gateWeakeningWarnings.length})`}
+                  testId="plan-banner-gate-weakening"
+                >
+                  <ul className="list-disc pl-5 space-y-0.5 text-xs text-destructive break-words font-mono">
+                    {planSummary.gateWeakeningWarnings.map((warning) => (
+                      <li key={warning}>{warning}</li>
+                    ))}
+                  </ul>
+                </KitBanner>
+              )}
+
+              {planSummary.remoteDriftWarnings.length > 0 && (
+                <KitBanner
+                  variant="risk"
+                  title={`This undoes a change made outside the kit (${planSummary.remoteDriftWarnings.length})`}
+                  testId="plan-banner-remote-drift"
+                >
+                  <ul className="list-disc pl-5 space-y-0.5 text-xs text-destructive break-words font-mono">
+                    {planSummary.remoteDriftWarnings.map((warning) => (
+                      <li key={warning}>{warning}</li>
+                    ))}
+                  </ul>
+                  <div className="mt-1.5 text-xs text-foreground">
+                    Applying this plan overwrites live workspace edits back to the kit&apos;s configuration. If an
+                    earlier approved apply stopped at a bundle stage (&quot;beyond the approved envelope&quot;), a
+                    remote edit after that plan is why a fresh plan and approval are required.
+                  </div>
+                </KitBanner>
+              )}
+
+              {/* UNCLASSIFIED CATCH-ALL WARNING (BLOCKS BOTH REASSURANCE LINES) */}
+              {planSummary.unclassifiedNote && <KitBanner variant="caution" title={planSummary.unclassifiedNote} />}
+
+              {/* ACCURATELY HEDGED ALL-CLEAR LINES */}
+              {(planSummary.noAccessChangesLine || planSummary.noDeveloperChangesLine) && (
+                <KitBanner
+                  variant="success"
+                  title={planSummary.noAccessChangesLine ?? planSummary.noDeveloperChangesLine}
+                  titleAttr={planSummary.reassuranceSource}
+                >
+                  {planSummary.noAccessChangesLine && planSummary.noDeveloperChangesLine && (
+                    <div className="font-medium text-foreground">{planSummary.noDeveloperChangesLine}</div>
+                  )}
+                  <div className="text-xs text-muted-foreground">{planSummary.reassuranceSource}</div>
+                </KitBanner>
+              )}
+
+              {planSummary.developerFacingFlags.length > 0 && (
+                <KitBanner variant="caution" title="Developer-facing inputs changed">
+                  <ul className="list-disc pl-5 space-y-0.5 text-muted-foreground">
+                    {planSummary.developerFacingFlags.map((f) => (
+                      <li key={f} className="break-words">
+                        {f}
+                      </li>
+                    ))}
+                  </ul>
+                </KitBanner>
+              )}
+
+              {/* What changes card (kit §9.5) */}
+              <section aria-label="What changes" className="rounded-xl border border-border bg-card p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <h2 className="text-[15px] font-semibold leading-snug text-foreground">What changes</h2>
+                    <SourceInfoPopover source={planSourceText} compact />
+                  </div>
+                  <ExternalLink href={plan.url}>Plan run {plan.run}</ExternalLink>
+                </div>
+
+                {plan.flags.length > 0 && (
+                  <ul
+                    data-testid="change-set-plain-flags"
+                    className="divide-y divide-rule rounded-lg border border-rule bg-background/60"
                   >
-                    <ul className="list-disc pl-5 space-y-0.5 text-xs text-destructive break-words font-mono">
-                      {planSummary.accessChanges.map((item) => (
-                        <li key={`${item.stage}-${item.raw}`}>
-                          <span className="font-sans font-medium">{STAGE[item.stage] ?? item.stage}:</span> {item.raw}
-                        </li>
-                      ))}
-                    </ul>
-                  </KitBanner>
+                    {plan.flags.map((flag) => (
+                      <li key={flag} className="px-3.5 py-2.5 text-xs text-foreground break-words leading-relaxed">
+                        {flag}
+                      </li>
+                    ))}
+                  </ul>
                 )}
 
-                {planSummary.destructiveChanges.length > 0 && (
-                  <KitBanner
-                    variant="risk"
-                    title={`Deletes or replaces (${planSummary.destructiveChanges.length})`}
-                    testId="plan-banner-destructive"
-                  >
-                    <ul className="list-disc pl-5 space-y-0.5 text-xs text-destructive break-words font-mono">
-                      {planSummary.destructiveChanges.map((item) => (
-                        <li key={`${item.stage}-${item.raw}`}>
-                          <span className="font-sans font-medium">{STAGE[item.stage] ?? item.stage}:</span> {item.raw}
-                        </li>
-                      ))}
-                    </ul>
-                  </KitBanner>
-                )}
-
-                {planSummary.gateWeakeningWarnings.length > 0 && (
-                  <KitBanner
-                    variant="risk"
-                    title={`Weakens eval quality gate (${planSummary.gateWeakeningWarnings.length})`}
-                    testId="plan-banner-gate-weakening"
-                  >
-                    <ul className="list-disc pl-5 space-y-0.5 text-xs text-destructive break-words font-mono">
-                      {planSummary.gateWeakeningWarnings.map((warning) => (
-                        <li key={warning}>{warning}</li>
-                      ))}
-                    </ul>
-                  </KitBanner>
-                )}
-
-                {planSummary.remoteDriftWarnings.length > 0 && (
-                  <KitBanner
-                    variant="risk"
-                    title={`This undoes a change made outside the kit (${planSummary.remoteDriftWarnings.length})`}
-                    testId="plan-banner-remote-drift"
-                  >
-                    <ul className="list-disc pl-5 space-y-0.5 text-xs text-destructive break-words font-mono">
-                      {planSummary.remoteDriftWarnings.map((warning) => (
-                        <li key={warning}>{warning}</li>
-                      ))}
-                    </ul>
-                    <div className="mt-1.5 text-xs text-foreground">
-                      Applying this plan overwrites live workspace edits back to the kit&apos;s configuration. If an
-                      earlier approved apply stopped at a bundle stage (&quot;beyond the approved envelope&quot;), a
-                      remote edit after that plan is why a fresh plan and approval are required.
-                    </div>
-                  </KitBanner>
-                )}
-
-                {/* UNCLASSIFIED CATCH-ALL WARNING (BLOCKS BOTH REASSURANCE LINES) */}
-                {planSummary.unclassifiedNote && <KitBanner variant="caution" title={planSummary.unclassifiedNote} />}
-
-                {/* ACCURATELY HEDGED ALL-CLEAR LINES */}
-                {(planSummary.noAccessChangesLine || planSummary.noDeveloperChangesLine) && (
-                  <KitBanner
-                    variant="success"
-                    title={planSummary.noAccessChangesLine ?? planSummary.noDeveloperChangesLine}
-                    titleAttr={planSummary.reassuranceSource}
-                  >
-                    {planSummary.noAccessChangesLine && planSummary.noDeveloperChangesLine && (
-                      <div className="font-medium text-foreground">{planSummary.noDeveloperChangesLine}</div>
-                    )}
-                    <div className="text-xs text-muted-foreground">{planSummary.reassuranceSource}</div>
-                  </KitBanner>
-                )}
-
-                {planSummary.developerFacingFlags.length > 0 && (
-                  <KitBanner variant="caution" title="Developer-facing inputs changed">
-                    <ul className="list-disc pl-5 space-y-0.5 text-muted-foreground">
-                      {planSummary.developerFacingFlags.map((f) => (
-                        <li key={f} className="break-words">
-                          {f}
-                        </li>
-                      ))}
-                    </ul>
-                  </KitBanner>
-                )}
-
-                {/* PLAIN-LANGUAGE RESOURCE BUCKETS */}
                 {planSummary.buckets.length > 0 ? (
-                  <div className="space-y-1.5">
+                  <div className="space-y-2">
                     <div className="text-xs font-medium text-muted-foreground">
                       Summary ({planSummary.totalChanges} {planSummary.totalChanges === 1 ? 'change' : 'changes'})
                     </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                       {planSummary.buckets.map((bucket) => (
                         <div
                           key={bucket.id}
-                          className="rounded-md border border-border/70 bg-muted/25 px-3 py-2 flex items-center justify-between gap-2"
+                          className="rounded-lg border border-rule bg-background/80 px-3.5 py-2.5 flex items-center justify-between gap-2"
                         >
                           <div className="min-w-0">
-                            <div className="text-xs font-medium text-foreground truncate">{bucket.label}</div>
+                            <div className="text-xs font-medium text-foreground break-words leading-snug">
+                              {bucket.label}
+                            </div>
                             {Object.keys(bucket.actions).length > 0 && (
-                              <div className="text-[11px] font-mono text-muted-foreground">
+                              <div className="text-xs font-mono text-muted-foreground">
                                 {actionCounts(bucket.actions)}
                               </div>
                             )}
@@ -621,439 +801,731 @@ export function ChangeSetPage() {
                   <div className="text-xs text-muted-foreground">No resource changes in this envelope.</div>
                 )}
 
-                <div className="rounded-md border border-border/70 bg-muted/35 px-3 py-2 space-y-1">
-                  <div className="text-xs text-muted-foreground">Envelope (what you approve):</div>
-                  <div className="font-mono text-xs font-medium break-all">{plan.envelopeSha}</div>
-                  {plan.approveBy && (
-                    <div className="text-xs text-muted-foreground pt-0.5">
-                      Approve by {utc(new Date(plan.approveBy).toISOString())}.
-                    </div>
-                  )}
-                </div>
-
-                {/* FULL RAW ENVELOPE & PER-STAGE BREAKDOWN FOR AUDITORS */}
-                <details
-                  open={planSummary.expandRawByDefault}
-                  className="rounded-md border border-border/70 bg-card/50"
-                >
-                  <summary className="flex cursor-pointer items-center justify-between gap-2 px-3 py-2 text-xs font-medium text-muted-foreground hover:text-foreground">
-                    <span>Raw envelope &amp; per-stage breakdown</span>
-                    <ChevronDown className="size-3.5" />
-                  </summary>
-                  <div className="border-t border-border/60 p-3 space-y-2">
-                    {Object.entries(plan.stages).map(([stage, card]) => {
-                      const summary = counted(card);
-                      const hasChanges = summary !== 'no changes';
-                      const rawEntries = plan.envelopeStages?.[stage] ?? [];
-                      return (
-                        <div
-                          key={stage}
-                          className={cn(
-                            'rounded-md border px-3 py-2 space-y-1',
-                            hasChanges ? 'border-border bg-card' : 'border-border/60 bg-muted/30'
-                          )}
-                        >
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <span className="font-medium text-xs">{STAGE[stage] ?? stage}</span>
-                            <span
-                              className={cn(
-                                'text-xs font-mono',
-                                hasChanges ? 'text-foreground font-medium' : 'text-muted-foreground'
-                              )}
-                            >
-                              {summary}
-                            </span>
-                          </div>
-                          {card.deletes_and_replaces.length > 0 && (
-                            <div className="text-xs text-destructive break-words">
-                              Deletes and replaces: {card.deletes_and_replaces.join(', ')}
-                            </div>
-                          )}
-                          {card.access.length > 0 && (
-                            <div className="text-xs break-words">Changes who can do what: {card.access.join(', ')}</div>
-                          )}
-                          {rawEntries.length > 0 && (
-                            <ul className="mt-1 space-y-0.5 font-mono text-[11px] text-muted-foreground break-all">
-                              {rawEntries.map((entry) => (
-                                <li key={entry}>{entry}</li>
-                              ))}
-                            </ul>
-                          )}
-                        </div>
-                      );
-                    })}
+                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-rule pt-3">
+                  <div className="text-xs text-muted-foreground">
+                    <span className="font-medium text-foreground">
+                      The dry run touches {planSummary.totalChanges}{' '}
+                      {planSummary.totalChanges === 1 ? 'resource' : 'resources'}
+                    </span>
+                    {plan.approveBy ? ` · Approve by ${utc(new Date(plan.approveBy).toISOString())}` : ''}
                   </div>
-                </details>
+                  <Button type="button" variant="outline" size="sm" onClick={openRawEnvelope}>
+                    Show resources
+                  </Button>
+                </div>
+              </section>
+
+              {/* Raw envelope & per-stage breakdown: stays open by default whenever expandRawByDefault is true (HANDOFF §7) */}
+              <details
+                ref={rawEnvelopeRef}
+                open={rawOpenManual || planSummary.expandRawByDefault || undefined}
+                className="rounded-xl border border-border bg-card overflow-hidden"
+              >
+                <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-5 py-3 text-xs font-medium text-muted-foreground hover:text-foreground [&::-webkit-details-marker]:hidden">
+                  <span>Raw envelope &amp; per-stage breakdown</span>
+                  <ChevronDown className="size-4 shrink-0" aria-hidden="true" />
+                </summary>
+                <div className="border-t border-rule p-4 space-y-2.5">
+                  <div className="rounded-md border border-rule bg-muted/30 px-3 py-2 space-y-1">
+                    <div className="text-xs text-muted-foreground">Envelope (what you approve):</div>
+                    <div className="font-mono text-xs font-medium break-all text-foreground">{plan.envelopeSha}</div>
+                  </div>
+                  {Object.entries(plan.stages).map(([stage, card]) => {
+                    const summary = counted(card);
+                    const hasChanges = summary !== 'no changes';
+                    const rawEntries = plan.envelopeStages?.[stage] ?? [];
+                    return (
+                      <div
+                        key={stage}
+                        className={cn(
+                          'rounded-md border px-3 py-2.5 space-y-1',
+                          hasChanges ? 'border-border bg-card' : 'border-rule bg-muted/30'
+                        )}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-medium text-xs text-foreground">{STAGE[stage] ?? stage}</span>
+                          <span
+                            className={cn(
+                              'text-xs font-mono',
+                              hasChanges ? 'text-foreground font-medium' : 'text-muted-foreground'
+                            )}
+                          >
+                            {summary}
+                          </span>
+                        </div>
+                        {card.deletes_and_replaces.length > 0 && (
+                          <div className="text-xs text-destructive break-words">
+                            Deletes and replaces: {card.deletes_and_replaces.join(', ')}
+                          </div>
+                        )}
+                        {card.access.length > 0 && (
+                          <div className="text-xs break-words">Changes who can do what: {card.access.join(', ')}</div>
+                        )}
+                        {rawEntries.length > 0 && (
+                          <ul className="mt-1 space-y-0.5 font-mono text-xs text-muted-foreground break-all">
+                            {rawEntries.map((entry) => (
+                              <li key={entry}>{entry}</li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </details>
+            </>
+          ) : plan?.problem ? (
+            <Failed error={plan.problem} nextAction={plan.problemNextAction} />
+          ) : (
+            <section aria-label="What changes" className="rounded-xl border border-border bg-card p-5 space-y-2">
+              <div className="flex items-center gap-2">
+                <h2 className="text-[15px] font-semibold leading-snug text-foreground">What changes</h2>
+                <SourceInfoPopover source={planSourceText} compact />
               </div>
-            ) : plan?.problem ? (
-              <Failed error={plan.problem} nextAction={plan.problemNextAction} />
-            ) : (
-              <div className="text-sm text-muted-foreground">Not planned yet.</div>
-            )}
-          </Panel>
+              <p className="text-sm text-muted-foreground">
+                This change set has no plan run yet. Run Plan to preview what it will touch.
+              </p>
+            </section>
+          )}
         </div>
 
-        <div data-testid="change-set-approve-panel">
-          <Panel
-            title="Approve and apply"
-            source="the approvals table and its Delta history, read as you; the install record"
-          >
-            <div className="space-y-3 text-sm">
-              {latest.map((a) => (
-                <div key={`${a.envelopeSha}-${a.approvedAt}`} className="space-y-2">
-                  <div>
-                    Approved by {a.approver ?? 'an approver'}
-                    {a.byYou ? ' (you)' : ''} {a.approvedAt ? ago(a.approvedAt) : ''}
-                    {a.expiresAt ? `; it counts until ${utc(a.expiresAt)}` : ''}.
+        {/* 2. Checks & Single Primary Action (Right column rail, lg:row-span-2 keeps DOM order plan < approve < details) */}
+        <aside
+          data-testid="change-set-approve-panel"
+          aria-label="Checks and approval"
+          className="lg:col-span-4 lg:row-span-2 lg:sticky lg:top-6 min-w-0"
+        >
+          <div className="rounded-xl border border-border bg-card p-5 space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-[15px] font-semibold leading-snug text-foreground">Checks</h2>
+              <SourceInfoPopover
+                source="the approvals table and its Delta history, read as you; the install record"
+                compact
+              />
+            </div>
+
+            <ul className="space-y-3 text-xs">
+              {/* Plan check */}
+              <li className="flex items-start gap-2.5">
+                <span
+                  className={cn(
+                    'mt-0.5 inline-flex size-5 shrink-0 items-center justify-center rounded-full',
+                    planCheckState === 'pass'
+                      ? 'bg-success-subtle text-success'
+                      : planCheckState === 'fail'
+                        ? 'bg-destructive-subtle text-destructive'
+                        : 'bg-muted text-muted-foreground'
+                  )}
+                  aria-hidden="true"
+                >
+                  {planCheckState === 'pass' ? (
+                    <Check className="size-3.5" strokeWidth={2.5} />
+                  ) : planCheckState === 'fail' ? (
+                    <AlertCircle className="size-3.5" />
+                  ) : (
+                    <Circle className="size-3" />
+                  )}
+                </span>
+                <div className="min-w-0 space-y-0.5">
+                  <div className="font-semibold text-foreground">Plan</div>
+                  <div className="text-muted-foreground break-words">
+                    {plan?.stages ? (
+                      <>
+                        Dry run finished {plan.endedAt ? ago(new Date(plan.endedAt).toISOString()) : 'recently'}.{' '}
+                        <ExternalLink href={plan.url}>Run {plan.run}</ExternalLink>
+                      </>
+                    ) : plan?.problem ? (
+                      plan.problem
+                    ) : (
+                      'Not planned yet.'
+                    )}
                   </div>
-                  {a.byYou && onlyApprover && (
-                    <div className="rounded-md border border-warning/35 bg-warning/15 px-3 py-2 text-xs text-warning-foreground">
-                      You&apos;re the approvers group&apos;s only member, so no second person reviewed this plan (one
-                      person may draft and approve).
+                </div>
+              </li>
+
+              {/* Evaluation check */}
+              <li className="flex items-start gap-2.5" data-testid="change-set-evaluation-check">
+                <span
+                  className={cn(
+                    'mt-0.5 inline-flex size-5 shrink-0 items-center justify-center rounded-full',
+                    evalCheckFailed
+                      ? 'bg-destructive-subtle text-destructive'
+                      : evalCheckPassed
+                        ? 'bg-success-subtle text-success'
+                        : 'bg-muted text-muted-foreground'
+                  )}
+                  aria-hidden="true"
+                >
+                  {evalCheckFailed ? (
+                    <AlertCircle className="size-3.5" />
+                  ) : evalCheckPassed ? (
+                    <Check className="size-3.5" strokeWidth={2.5} />
+                  ) : (
+                    <Circle className="size-3" />
+                  )}
+                </span>
+                <div className="min-w-0 flex-1 space-y-1.5">
+                  <div className="font-semibold text-foreground">Evaluation</div>
+                  {activeApproveRefusal && (
+                    <div
+                      id="approve-refusal-alert"
+                      ref={approveRefusalRef}
+                      tabIndex={-1}
+                      role="alert"
+                      data-testid="approve-refusal-alert"
+                      className="rounded-lg border border-destructive/40 bg-destructive-subtle/60 p-3 space-y-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-ring"
+                    >
+                      <div className="font-semibold text-destructive">Approve refused</div>
+                      <div className="text-foreground break-words leading-relaxed">{activeApproveRefusal.error}</div>
+                      {activeApproveRefusal.nextAction && (
+                        <div className="text-muted-foreground break-words leading-relaxed">
+                          <span className="font-semibold text-foreground">Next step:</span>{' '}
+                          {activeApproveRefusal.nextAction}
+                        </div>
+                      )}
                     </div>
                   )}
+                  {linked && (
+                    <div className="text-muted-foreground break-words">
+                      Linked eval run <span className="font-mono">{linked.run_id}</span>: verdict{' '}
+                      {linked.verdict ?? 'none recorded'}, variant {linked.variant ?? 'as shipped'}
+                      {linked.gated_at ? `, gated ${linked.gated_at}` : ''}.
+                    </div>
+                  )}
+                  {activeGroupSummary ? (
+                    <MeasurementGroupCard summary={activeGroupSummary} compact />
+                  ) : !linked && !activeApproveRefusal ? (
+                    <div className="text-muted-foreground">Optional — link an eval run below if measured.</div>
+                  ) : null}
                 </div>
-              ))}
-              {linked && (
-                <div className="text-xs text-muted-foreground break-words">
-                  Linked eval run <span className="font-mono">{linked.run_id}</span>: verdict{' '}
-                  {linked.verdict ?? 'none recorded'}, variant {linked.variant ?? 'as shipped'}
-                  {linked.gated_at ? `, gated ${linked.gated_at}` : ''}.
-                </div>
-              )}
-              {(linked?.measurementGroup ?? data.linkedMeasurementGroup) && (
-                <MeasurementGroupCard summary={(linked?.measurementGroup ?? data.linkedMeasurementGroup)!} compact />
-              )}
-              <label className="block space-y-1">
-                <span className="text-xs font-medium">Eval run this approval relied on (optional)</span>
-                <input
-                  type="text"
-                  className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm font-mono"
-                  value={verdictId}
-                  onChange={(e) => {
-                    setVerdictTouched(true);
-                    setVerdictId(e.target.value);
-                  }}
-                  placeholder="job-123456"
-                  disabled={busy}
-                />
-                {suggestedVerdictId && verdictId.trim() === suggestedVerdictId && (
-                  <span className="block text-[11px] text-primary">
-                    Pre-filled from this change set&apos;s note (<code>{suggestedVerdictId}</code>). Clear it to approve
-                    without linking an eval run.
+              </li>
+
+              {/* Reviewer / approval check */}
+              {(latest.length > 0 || onlyApprover) && (
+                <li className="flex items-start gap-2.5">
+                  <span
+                    className={cn(
+                      'mt-0.5 inline-flex size-5 shrink-0 items-center justify-center rounded-full',
+                      onlyApprover ? 'bg-warning-subtle text-warning-foreground' : 'bg-success-subtle text-success'
+                    )}
+                    aria-hidden="true"
+                  >
+                    {onlyApprover ? (
+                      <AlertTriangle className="size-3.5" />
+                    ) : (
+                      <Check className="size-3.5" strokeWidth={2.5} />
+                    )}
                   </span>
-                )}
-                <span className="block text-[11px] text-muted-foreground">
-                  The gate run&apos;s run_id, as the Evals page shows it. It&apos;s checked to exist and saved with your
-                  approval; leave it empty to approve without one.
+                  <div className="min-w-0 space-y-1">
+                    <div className="font-semibold text-foreground">{onlyApprover ? 'Second reviewer' : 'Approval'}</div>
+                    {latest.map((a) => (
+                      <div key={`${a.envelopeSha}-${a.approvedAt}`} className="text-muted-foreground break-words">
+                        Approved by {a.approver ?? 'an approver'}
+                        {a.byYou ? ' (you)' : ''} {a.approvedAt ? ago(a.approvedAt) : ''}
+                        {a.expiresAt ? `; it counts until ${utc(a.expiresAt)}` : ''}.
+                      </div>
+                    ))}
+                    {onlyApprover && (
+                      <div className="text-muted-foreground break-words">
+                        You&apos;re the approvers group&apos;s only member, so no second person reviewed this plan (one
+                        person may draft and approve).
+                      </div>
+                    )}
+                  </div>
+                </li>
+              )}
+            </ul>
+
+            <label className="block space-y-1 border-t border-rule pt-3">
+              <span className="text-xs font-medium text-foreground">Eval run this approval relied on (optional)</span>
+              <input
+                type="text"
+                className="w-full rounded-md border border-border bg-background px-3 py-2 text-xs font-mono text-foreground"
+                value={verdictId}
+                onChange={(e) => {
+                  setVerdictTouched(true);
+                  setVerdictId(e.target.value);
+                  setApproveRefusal(null);
+                  setApproveTransientError(null);
+                }}
+                placeholder="job-123456"
+                disabled={busy}
+              />
+              {suggestedVerdictId && verdictId.trim() === suggestedVerdictId && (
+                <span className="block text-xs text-link">
+                  Pre-filled from this change set&apos;s note (<code>{suggestedVerdictId}</code>). Clear it to approve
+                  without linking an eval run.
                 </span>
-              </label>
-              <div className="flex flex-wrap gap-2">
-                <Button
-                  variant={can.apply === null && plan ? 'outline' : can.plan === null ? 'default' : 'outline'}
-                  disabled={busy || can.plan !== null}
-                  title={can.plan ?? undefined}
-                  onClick={() => void act('plan', {})}
-                >
-                  Plan
-                </Button>
-                <Button
-                  variant={can.approve === null && plan?.envelopeSha ? 'default' : 'outline'}
-                  disabled={busy || can.approve !== null || !plan?.envelopeSha}
-                  title={can.approve ?? undefined}
-                  onClick={() =>
-                    plan &&
-                    void act('approve', {
-                      plan_run: String(plan.run),
-                      sha256: plan.envelopeSha,
-                      ...(verdictId.trim() ? { verdict_id: verdictId.trim() } : {}),
-                    })
-                  }
-                >
-                  Approve envelope {plan?.envelopeSha ? short(plan.envelopeSha) : ''}
-                </Button>
-                <Button
-                  variant={can.apply === null && plan ? 'outline' : 'outline'}
-                  disabled={busy || can.apply !== null || !plan}
-                  title={can.apply ?? undefined}
-                  onClick={() => plan && void act('apply', { plan_run: String(plan.run) })}
-                >
-                  Apply
-                </Button>
+              )}
+              <span className="block text-xs text-muted-foreground">
+                The gate run&apos;s run_id, as the Evals page shows it. It&apos;s checked to exist and saved with your
+                approval; leave it empty to approve without one.
+              </span>
+            </label>
+
+            {approveTransientError && (
+              <div
+                id="approve-transient-alert"
+                ref={approveTransientRef}
+                tabIndex={-1}
+                role="alert"
+                data-testid="approve-transient-alert"
+                className="rounded-lg border border-warning/50 bg-warning-subtle/60 p-3 space-y-2 text-xs focus:outline-none focus:ring-2 focus:ring-ring"
+              >
+                <div className="font-semibold text-foreground">Couldn&apos;t reach the server</div>
+                <div className="text-muted-foreground break-words leading-relaxed">{approveTransientError.error}</div>
+                {approveTransientError.nextAction && (
+                  <div className="text-muted-foreground break-words leading-relaxed">
+                    <span className="font-semibold text-foreground">Next step:</span> {approveTransientError.nextAction}
+                  </div>
+                )}
+                <div>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={busy || can.approve !== null || !plan?.envelopeSha}
+                    onClick={submitApprove}
+                  >
+                    Try again
+                  </Button>
+                </div>
               </div>
-              {[can.plan, can.approve, can.apply]
-                .filter((why, i, all): why is string => !!why && all.indexOf(why) === i)
-                .map((why) => (
+            )}
+
+            {/* Single Primary CTA + Secondary outline controls (strictly <= 1 Navy button on the page) */}
+            <div
+              className="space-y-2 pt-1"
+              data-testid="change-set-actions"
+              data-primary-action={primaryAction ?? 'none'}
+            >
+              {showApproveInPrimarySlot ? (
+                <>
+                  <Button
+                    className="w-full"
+                    variant={activeApproveRefusal ? 'outline' : 'default'}
+                    disabled={busy || approveBlockReason !== null || !plan?.envelopeSha}
+                    title={approveBlockReason ?? undefined}
+                    aria-describedby={activeApproveRefusal ? 'approve-refusal-alert' : undefined}
+                    onClick={() =>
+                      plan &&
+                      void act('approve', {
+                        plan_run: String(plan.run),
+                        sha256: plan.envelopeSha,
+                        ...(verdictId.trim() ? { verdict_id: verdictId.trim() } : {}),
+                      })
+                    }
+                  >
+                    {approveButtonLabel}
+                  </Button>
+                  {plan?.envelopeSha && (
+                    <div
+                      data-testid="change-set-approve-envelope"
+                      className="text-center font-mono text-xs text-muted-foreground break-all"
+                    >
+                      Envelope {short(plan.envelopeSha)}
+                    </div>
+                  )}
+                  {activeApproveRefusal && (
+                    <div
+                      data-testid="approve-disabled-reason"
+                      className="text-xs text-destructive break-words leading-relaxed"
+                    >
+                      Approve is disabled: see Evaluation.
+                    </div>
+                  )}
+                  <div className="grid grid-cols-2 gap-2">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={busy || can.plan !== null}
+                      title={can.plan ?? undefined}
+                      onClick={() => void act('plan', {})}
+                    >
+                      Plan
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={busy || can.apply !== null || !plan}
+                      title={can.apply ?? undefined}
+                      onClick={() => plan && void act('apply', { plan_run: String(plan.run) })}
+                    >
+                      Apply
+                    </Button>
+                  </div>
+                </>
+              ) : primaryAction === 'apply' ? (
+                <>
+                  <Button
+                    className="w-full"
+                    variant="default"
+                    disabled={busy || can.apply !== null || !plan}
+                    title={can.apply ?? undefined}
+                    onClick={() => plan && void act('apply', { plan_run: String(plan.run) })}
+                  >
+                    Apply
+                  </Button>
+                  <div className="grid grid-cols-2 gap-2">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={busy || can.plan !== null}
+                      title={can.plan ?? undefined}
+                      onClick={() => void act('plan', {})}
+                    >
+                      Plan
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={busy || approveBlockReason !== null || !plan?.envelopeSha}
+                      title={approveBlockReason ?? undefined}
+                      onClick={() =>
+                        plan &&
+                        void act('approve', {
+                          plan_run: String(plan.run),
+                          sha256: plan.envelopeSha,
+                          ...(verdictId.trim() ? { verdict_id: verdictId.trim() } : {}),
+                        })
+                      }
+                    >
+                      {approveButtonLabel}
+                    </Button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <Button
+                    className="w-full"
+                    variant={primaryAction === 'plan' ? 'default' : 'outline'}
+                    disabled={busy || can.plan !== null}
+                    title={can.plan ?? undefined}
+                    onClick={() => void act('plan', {})}
+                  >
+                    Plan
+                  </Button>
+                  <div className="grid grid-cols-2 gap-2">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={busy || approveBlockReason !== null || !plan?.envelopeSha}
+                      title={approveBlockReason ?? undefined}
+                      onClick={() =>
+                        plan &&
+                        void act('approve', {
+                          plan_run: String(plan.run),
+                          sha256: plan.envelopeSha,
+                          ...(verdictId.trim() ? { verdict_id: verdictId.trim() } : {}),
+                        })
+                      }
+                    >
+                      {approveButtonLabel}
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={busy || can.apply !== null || !plan}
+                      title={can.apply ?? undefined}
+                      onClick={() => plan && void act('apply', { plan_run: String(plan.run) })}
+                    >
+                      Apply
+                    </Button>
+                  </div>
+                </>
+              )}
+            </div>
+
+            {!showApproveInPrimarySlot && plan?.envelopeSha && (
+              <div
+                data-testid="change-set-approve-envelope"
+                className="font-mono text-xs text-muted-foreground break-all"
+              >
+                Envelope {short(plan.envelopeSha)}
+              </div>
+            )}
+
+            {blockers.length > 0 && (
+              <div className="space-y-1.5 border-t border-rule pt-3" data-testid="change-set-blockers">
+                {blockers.map((why) => (
                   <div key={why} className="text-xs text-muted-foreground break-words">
                     {why}
                   </div>
                 ))}
-            </div>
-          </Panel>
-        </div>
-
-        <details
-          data-testid="change-set-what-changes-details"
-          className="rounded-xl border border-border bg-card shadow-xs"
-        >
-          <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-5 py-3.5 text-sm font-medium text-foreground hover:bg-muted/30 [&::-webkit-details-marker]:hidden">
-            <div className="min-w-0">
-              <span>What it changes</span>
-              {change.note && (
-                <span className="ml-2 text-xs font-normal text-muted-foreground truncate">{change.note}</span>
-              )}
-            </div>
-            <div className="flex items-center gap-2 shrink-0">
-              <Badge variant="secondary" className="font-mono text-[11px]">
-                {short(change.base.inputs)} → {short(change.tree.inputs)}
-              </Badge>
-              <ChevronDown className="size-4 text-muted-foreground" />
-            </div>
-          </summary>
-          <div className="border-t border-border/70 px-5 py-4 space-y-2 text-sm">
-            <div className="font-mono text-xs text-muted-foreground">
-              inputs {short(change.base.inputs)} → {short(change.tree.inputs)}, release {short(change.tree.release)}
-            </div>
-            <div className="flex flex-wrap items-center gap-2 rounded border bg-muted/30 px-2.5 py-1.5 text-xs">
-              <span className="text-muted-foreground">
-                {change.status === 'applied' ? 'Applied inputs digest:' : 'Target inputs digest:'}
-              </span>
-              <code data-testid="full-inputs-digest" className="font-mono break-all select-all">
-                {change.tree.inputs}
-              </code>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                className="h-6 px-2 text-[11px]"
-                onClick={() => {
-                  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-                    void navigator.clipboard.writeText(change.tree.inputs).then(() => {
-                      setCopiedDigest(true);
-                      setTimeout(() => setCopiedDigest(false), 1500);
-                    });
-                  }
-                }}
-              >
-                {copiedDigest ? 'Copied' : 'Copy full digest'}
-              </Button>
-            </div>
-            {plan?.flags.length ? (
-              <ul className="list-disc pl-5 space-y-1">
-                {plan.flags.map((f) => (
-                  <li key={f} className="break-words">
-                    {f}
-                  </li>
-                ))}
-              </ul>
-            ) : (
-              <div className="text-muted-foreground">Plan it to see what it changes.</div>
-            )}
-            <div className="pt-1 text-[11px] text-muted-foreground">
-              Source: the plan run&apos;s change step: cap-deploy&apos;s diff of the applied inputs and the change set
-              (changed settings named; secret values redacted; full file text below)
-            </div>
-          </div>
-        </details>
-
-        <details
-          open={filesHaveAlert || undefined}
-          data-testid="change-set-files-details"
-          className="rounded-xl border border-border bg-card shadow-xs"
-        >
-          <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-5 py-3.5 text-sm font-medium text-foreground hover:bg-muted/30 [&::-webkit-details-marker]:hidden">
-            <div className="min-w-0">
-              <span>Files in this change set</span>
-              <span className="ml-2 text-xs font-normal text-muted-foreground">
-                SHA-256 verified verbatim input files
-              </span>
-            </div>
-            <div className="flex items-center gap-2 shrink-0">
-              {filesHaveAlert && <StatusBadge tone="bad">Attention required</StatusBadge>}
-              {filesState.data && (
-                <Badge variant="secondary" className="font-mono text-[11px]">
-                  {filesState.data.files.length} {filesState.data.files.length === 1 ? 'file' : 'files'}
-                </Badge>
-              )}
-              <ChevronDown className="size-4 text-muted-foreground" />
-            </div>
-          </summary>
-          <div className="border-t border-border/70 px-5 py-4 space-y-3">
-            <p className="text-xs text-muted-foreground">
-              Every file listed in change.json, read as you and verified against its SHA-256 before display (secret
-              values such as http_headers, tokens, and API keys are redacted; access lists such as secret_recorders are
-              shown verbatim).
-            </p>
-            {filesState.error ? (
-              <Failed error={filesState.error} nextAction={filesState.nextAction} />
-            ) : filesState.loading || !filesState.data ? (
-              <Loading rows={2} />
-            ) : filesState.data.files.length === 0 ? (
-              <div className="text-sm text-muted-foreground">
-                No input files in this change set (release upgrade only).
-              </div>
-            ) : (
-              <div className="space-y-3 text-sm">
-                {filesState.data.truncatedFileList && (
-                  <div className="rounded-md border border-warning/40 bg-warning/15 px-3 py-2 text-xs text-warning-foreground">
-                    This change set lists more than 50 files; only the first 50 files are loaded below.
-                  </div>
-                )}
-                {filesState.data.files.map((file) => {
-                  const hasMismatch = file.integrityMismatch || (!file.verified && file.op !== 'delete');
-                  const invisibleCodes =
-                    file.invisibleChars && file.invisibleChars.length > 0
-                      ? file.invisibleChars
-                      : file.content
-                        ? detectInvisibleUnicode(file.content)
-                        : [];
-                  return (
-                    <div key={file.path} className="rounded-md border border-border/80 bg-card/60 p-3 space-y-2">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-2 min-w-0">
-                          <StatusBadge tone={FILE_OP_TONE[file.op]}>{file.op}</StatusBadge>
-                          <span className="font-mono text-xs font-medium break-all text-foreground">{file.path}</span>
-                          {file.mode === '100755' && (
-                            <Badge variant="outline" className="font-mono text-[11px]">
-                              executable 100755
-                            </Badge>
-                          )}
-                        </div>
-                        <div className="flex flex-wrap items-center gap-2 shrink-0">
-                          <span className="font-mono text-xs text-muted-foreground">
-                            {file.op === 'delete'
-                              ? 'deleted'
-                              : file.sizeBytes !== null
-                                ? `${file.sizeBytes} bytes`
-                                : 'size unavailable'}
-                          </span>
-                          {invisibleCodes.length > 0 && (
-                            <StatusBadge tone="bad">invisible Unicode ({invisibleCodes.join(', ')})</StatusBadge>
-                          )}
-                          {file.op !== 'delete' &&
-                            (hasMismatch ? (
-                              <StatusBadge tone="bad">
-                                SHA-256 mismatch{file.sha256 ? ` (${short(file.sha256)})` : ''}
-                              </StatusBadge>
-                            ) : file.verified && file.sha256 ? (
-                              <StatusBadge tone="good">sha256 {short(file.sha256)} verified</StatusBadge>
-                            ) : (
-                              <StatusBadge tone="warn">unverified</StatusBadge>
-                            ))}
-                        </div>
-                      </div>
-
-                      {hasMismatch && (
-                        <div className="rounded-md border border-destructive/50 bg-destructive/10 px-3 py-2 text-xs text-destructive font-medium break-words">
-                          Integrity mismatch — refusing to display tampered file.{' '}
-                          {file.refusedReason ?? 'File SHA-256 does not match change.json.'}
-                        </div>
-                      )}
-
-                      {!hasMismatch && invisibleCodes.length > 0 && (
-                        <div className="rounded-md border border-destructive/50 bg-destructive/10 px-3 py-2 text-xs text-destructive font-medium break-words">
-                          Invisible, format, tag, or private-use Unicode detected ({invisibleCodes.join(', ')}) — shown
-                          inline below as &lt;U+XXXX&gt; so hidden text cannot conceal instructions.
-                        </div>
-                      )}
-
-                      {!hasMismatch && file.binary && (
-                        <div className="rounded-md border border-warning/40 bg-warning/15 px-3 py-2 text-xs text-warning-foreground break-words">
-                          Binary file refused: {file.refusedReason ?? 'Binary content cannot be displayed as text.'}
-                        </div>
-                      )}
-
-                      {!hasMismatch && !file.binary && file.truncated && (
-                        <div className="rounded-md border border-warning/40 bg-warning/15 px-3 py-2 text-xs text-warning-foreground break-words">
-                          Size limit reached: {file.refusedReason ?? 'File exceeds verbatim display size cap.'}
-                        </div>
-                      )}
-
-                      {!hasMismatch && !file.binary && !file.truncated && file.refusedReason && (
-                        <div className="rounded-md border border-warning/40 bg-warning/15 px-3 py-2 text-xs text-warning-foreground break-words">
-                          {file.refusedReason}
-                        </div>
-                      )}
-
-                      {!hasMismatch &&
-                        !file.binary &&
-                        file.verified &&
-                        file.content !== null &&
-                        (() => {
-                          const allLines = file.content.split('\n');
-                          const omittedLines = Math.max(0, allLines.length - MAX_FILE_DISPLAY_LINES);
-                          const visibleContent =
-                            omittedLines > 0 ? allLines.slice(0, MAX_FILE_DISPLAY_LINES).join('\n') : file.content;
-                          return (
-                            <div className="space-y-1">
-                              <pre className="max-h-96 overflow-auto rounded border border-border/60 bg-muted/40 p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap break-words text-foreground">
-                                {renderWithVisibleUnicode(visibleContent)}
-                              </pre>
-                              {omittedLines > 0 && (
-                                <div className="text-xs font-mono text-muted-foreground">
-                                  +{omittedLines} more lines (showing first {MAX_FILE_DISPLAY_LINES} of{' '}
-                                  {allLines.length} lines)
-                                </div>
-                              )}
-                            </div>
-                          );
-                        })()}
-                    </div>
-                  );
-                })}
               </div>
             )}
-            <div className="text-[11px] text-muted-foreground">
-              Source: cap_ops/changes, read as you (OBO) and checked against change.json
+
+            <div className="space-y-1 text-xs text-muted-foreground border-t border-rule pt-3">
+              <div>
+                Applying is a separate step.
+                {plan?.approveBy ? ` You can approve until ${utc(new Date(plan.approveBy).toISOString())}.` : ''}
+              </div>
             </div>
           </div>
-        </details>
+        </aside>
 
-        {record && (
+        {/* 3. Technical details (Left column bottom: closed by default unless safety alerts open them) */}
+        <div className="lg:col-span-8 space-y-3 min-w-0">
           <details
-            open={installHasAlert || undefined}
-            data-testid="change-set-install-record-details"
-            className="rounded-xl border border-border bg-card shadow-xs"
+            data-testid="change-set-what-changes-details"
+            className="rounded-xl border border-border bg-card overflow-hidden"
           >
             <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-5 py-3.5 text-sm font-medium text-foreground hover:bg-muted/30 [&::-webkit-details-marker]:hidden">
               <div className="min-w-0">
-                <span>The install, as its record says</span>
-                <span className="ml-2 font-mono text-xs font-normal text-muted-foreground">
-                  release {short(record.release)} · {record.status}
-                </span>
+                <span>Technical details</span>
+                <span className="ml-2 text-xs font-normal text-muted-foreground">What it changes &amp; digests</span>
               </div>
               <div className="flex items-center gap-2 shrink-0">
-                {installHasAlert && <StatusBadge tone="warn">Command center deploy owed</StatusBadge>}
-                <ChevronDown className="size-4 text-muted-foreground" />
+                <Badge variant="secondary" className="font-mono text-xs">
+                  {short(change.base.inputs)} → {short(change.tree.inputs)}
+                </Badge>
+                <ChevronDown className="size-4 text-muted-foreground" aria-hidden="true" />
               </div>
             </summary>
-            <div className="border-t border-border/70 px-5 py-4 space-y-1.5 text-sm">
+            <div className="border-t border-rule px-5 py-4 space-y-2.5 text-sm">
               <div className="font-mono text-xs text-muted-foreground">
-                release {short(record.release)}, inputs{' '}
-                {record.inputsDigest ? short(record.inputsDigest) : 'as installed'}, {record.status}
+                inputs {short(change.base.inputs)} → {short(change.tree.inputs)}, release {short(change.tree.release)}
               </div>
-              <div>
-                Last change applied: <span className="font-medium">{record.appliedChange ?? 'none'}</span>
-                {record.appliedAt ? `, ${ago(record.appliedAt)}` : ''}
-              </div>
-              {'adminCodeAt' in record && (
-                <div
-                  className={
-                    record.adminCodeAt === null ? 'text-warning-foreground text-xs' : 'text-xs text-muted-foreground'
-                  }
+              <div className="flex flex-wrap items-center gap-2 rounded border border-rule bg-muted/30 px-2.5 py-1.5 text-xs">
+                <span className="text-muted-foreground">
+                  {change.status === 'applied' ? 'Applied inputs digest:' : 'Target inputs digest:'}
+                </span>
+                <code data-testid="full-inputs-digest" className="font-mono break-all select-all">
+                  {change.tree.inputs}
+                </code>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-7 px-2 text-xs"
+                  onClick={() => {
+                    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+                      void navigator.clipboard.writeText(change.tree.inputs).then(() => {
+                        setCopiedDigest(true);
+                        setTimeout(() => setCopiedDigest(false), 1500);
+                      });
+                    }
+                  }}
                 >
-                  Command center code:{' '}
-                  {record.adminCodeAt === null
-                    ? 'owed: the last upgrade applied, and deploying this app from it failed. Apply that change again with the same plan run'
-                    : `deployed ${ago(record.adminCodeAt ?? null)}`}
-                </div>
+                  {copiedDigest ? 'Copied' : 'Copy full digest'}
+                </Button>
+              </div>
+              {plan?.flags.length ? (
+                <ul className="list-disc pl-5 space-y-1 text-xs">
+                  {plan.flags.map((f) => (
+                    <li key={f} className="break-words">
+                      {f}
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <div className="text-xs text-muted-foreground">Plan it to see what it changes.</div>
               )}
-              <div className="pt-1 text-[11px] text-muted-foreground">
-                Source: cap-deploy&apos;s install record in the kit folder, read as you
+              <div className="pt-1 text-xs text-muted-foreground">
+                Source: the plan run&apos;s change step: cap-deploy&apos;s diff of the applied inputs and the change set
+                (changed settings named; secret values redacted; full file text below)
               </div>
             </div>
           </details>
-        )}
+
+          <details
+            open={filesHaveAlert || undefined}
+            data-testid="change-set-files-details"
+            className="rounded-xl border border-border bg-card overflow-hidden"
+          >
+            <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-5 py-3.5 text-sm font-medium text-foreground hover:bg-muted/30 [&::-webkit-details-marker]:hidden">
+              <div className="min-w-0">
+                <span>Files in this change set</span>
+                <span className="ml-2 text-xs font-normal text-muted-foreground">
+                  SHA-256 verified verbatim input files
+                </span>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                {filesHaveAlert && <StatusBadge tone="bad">Attention required</StatusBadge>}
+                {filesState.data && (
+                  <Badge variant="secondary" className="font-mono text-xs">
+                    {filesState.data.files.length} {filesState.data.files.length === 1 ? 'file' : 'files'}
+                  </Badge>
+                )}
+                <ChevronDown className="size-4 text-muted-foreground" aria-hidden="true" />
+              </div>
+            </summary>
+            <div className="border-t border-rule px-5 py-4 space-y-3">
+              <p className="text-xs text-muted-foreground">
+                Every file listed in change.json, read as you and verified against its SHA-256 before display (secret
+                values such as http_headers, tokens, and API keys are redacted; access lists such as secret_recorders
+                are shown verbatim).
+              </p>
+              {filesState.error ? (
+                <Failed error={filesState.error} nextAction={filesState.nextAction} />
+              ) : filesState.loading || !filesState.data ? (
+                <Loading rows={2} />
+              ) : filesState.data.files.length === 0 ? (
+                <div className="text-sm text-muted-foreground">
+                  No input files in this change set (release upgrade only).
+                </div>
+              ) : (
+                <div className="space-y-3 text-sm">
+                  {filesState.data.truncatedFileList && (
+                    <div className="rounded-md border border-warning-line bg-warning-subtle px-3 py-2 text-xs text-warning-foreground">
+                      This change set lists more than 50 files; only the first 50 files are loaded below.
+                    </div>
+                  )}
+                  {filesState.data.files.map((file) => {
+                    const hasMismatch = file.integrityMismatch || (!file.verified && file.op !== 'delete');
+                    const invisibleCodes =
+                      file.invisibleChars && file.invisibleChars.length > 0
+                        ? file.invisibleChars
+                        : file.content
+                          ? detectInvisibleUnicode(file.content)
+                          : [];
+                    return (
+                      <div key={file.path} className="rounded-md border border-border bg-card/60 p-3 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2 min-w-0">
+                            <StatusBadge tone={FILE_OP_TONE[file.op]}>{file.op}</StatusBadge>
+                            <span className="font-mono text-xs font-medium break-all text-foreground">{file.path}</span>
+                            {file.mode === '100755' && (
+                              <Badge variant="outline" className="font-mono text-xs">
+                                executable 100755
+                              </Badge>
+                            )}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2 shrink-0">
+                            <span className="font-mono text-xs text-muted-foreground">
+                              {file.op === 'delete'
+                                ? 'deleted'
+                                : file.sizeBytes !== null
+                                  ? `${file.sizeBytes} bytes`
+                                  : 'size unavailable'}
+                            </span>
+                            {invisibleCodes.length > 0 && (
+                              <StatusBadge tone="bad">invisible Unicode ({invisibleCodes.join(', ')})</StatusBadge>
+                            )}
+                            {file.op !== 'delete' &&
+                              (hasMismatch ? (
+                                <StatusBadge tone="bad">
+                                  SHA-256 mismatch{file.sha256 ? ` (${short(file.sha256)})` : ''}
+                                </StatusBadge>
+                              ) : file.verified && file.sha256 ? (
+                                <StatusBadge tone="good">sha256 {short(file.sha256)} verified</StatusBadge>
+                              ) : (
+                                <StatusBadge tone="warn">unverified</StatusBadge>
+                              ))}
+                          </div>
+                        </div>
+
+                        {hasMismatch && (
+                          <div className="rounded-md border border-destructive-line bg-destructive-subtle px-3 py-2 text-xs text-destructive font-medium break-words">
+                            Integrity mismatch — refusing to display tampered file.{' '}
+                            {file.refusedReason ?? 'File SHA-256 does not match change.json.'}
+                          </div>
+                        )}
+
+                        {!hasMismatch && invisibleCodes.length > 0 && (
+                          <div className="rounded-md border border-destructive-line bg-destructive-subtle px-3 py-2 text-xs text-destructive font-medium break-words">
+                            Invisible, format, tag, or private-use Unicode detected ({invisibleCodes.join(', ')}) —
+                            shown inline below as &lt;U+XXXX&gt; so hidden text cannot conceal instructions.
+                          </div>
+                        )}
+
+                        {!hasMismatch && file.binary && (
+                          <div className="rounded-md border border-warning-line bg-warning-subtle px-3 py-2 text-xs text-warning-foreground break-words">
+                            Binary file refused: {file.refusedReason ?? 'Binary content cannot be displayed as text.'}
+                          </div>
+                        )}
+
+                        {!hasMismatch && !file.binary && file.truncated && (
+                          <div className="rounded-md border border-warning-line bg-warning-subtle px-3 py-2 text-xs text-warning-foreground break-words">
+                            Size limit reached: {file.refusedReason ?? 'File exceeds verbatim display size cap.'}
+                          </div>
+                        )}
+
+                        {!hasMismatch && !file.binary && !file.truncated && file.refusedReason && (
+                          <div className="rounded-md border border-warning-line bg-warning-subtle px-3 py-2 text-xs text-warning-foreground break-words">
+                            {file.refusedReason}
+                          </div>
+                        )}
+
+                        {!hasMismatch &&
+                          !file.binary &&
+                          file.verified &&
+                          file.content !== null &&
+                          (() => {
+                            const allLines = file.content.split('\n');
+                            const omittedLines = Math.max(0, allLines.length - MAX_FILE_DISPLAY_LINES);
+                            const visibleContent =
+                              omittedLines > 0 ? allLines.slice(0, MAX_FILE_DISPLAY_LINES).join('\n') : file.content;
+                            return (
+                              <div className="space-y-1">
+                                <pre className="max-h-96 overflow-auto rounded border border-rule bg-muted/40 p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap break-words text-foreground">
+                                  {renderWithVisibleUnicode(visibleContent)}
+                                </pre>
+                                {omittedLines > 0 && (
+                                  <div className="text-xs font-mono text-muted-foreground">
+                                    +{omittedLines} more lines (showing first {MAX_FILE_DISPLAY_LINES} of{' '}
+                                    {allLines.length} lines)
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })()}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+              <div className="text-xs text-muted-foreground">
+                Source: cap_ops/changes, read as you (OBO) and checked against change.json
+              </div>
+            </div>
+          </details>
+
+          {record && (
+            <details
+              open={installHasAlert || undefined}
+              data-testid="change-set-install-record-details"
+              className="rounded-xl border border-border bg-card overflow-hidden"
+            >
+              <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-5 py-3.5 text-sm font-medium text-foreground hover:bg-muted/30 [&::-webkit-details-marker]:hidden">
+                <div className="min-w-0">
+                  <span>The install, as its record says</span>
+                  <span className="ml-2 font-mono text-xs font-normal text-muted-foreground">
+                    release {short(record.release)} · {record.status}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  {installHasAlert && <StatusBadge tone="warn">Command center deploy owed</StatusBadge>}
+                  <ChevronDown className="size-4 text-muted-foreground" aria-hidden="true" />
+                </div>
+              </summary>
+              <div className="border-t border-rule px-5 py-4 space-y-1.5 text-sm">
+                <div className="font-mono text-xs text-muted-foreground">
+                  release {short(record.release)}, inputs{' '}
+                  {record.inputsDigest ? short(record.inputsDigest) : 'as installed'}, {record.status}
+                </div>
+                <div>
+                  Last change applied: <span className="font-medium">{record.appliedChange ?? 'none'}</span>
+                  {record.appliedAt ? `, ${ago(record.appliedAt)}` : ''}
+                </div>
+                {'adminCodeAt' in record && (
+                  <div
+                    className={
+                      record.adminCodeAt === null ? 'text-warning-foreground text-xs' : 'text-xs text-muted-foreground'
+                    }
+                  >
+                    Command center code:{' '}
+                    {record.adminCodeAt === null
+                      ? 'owed: the last upgrade applied, and deploying this app from it failed. Apply that change again with the same plan run'
+                      : `deployed ${ago(record.adminCodeAt ?? null)}`}
+                  </div>
+                )}
+                <div className="pt-1 text-xs text-muted-foreground">
+                  Source: cap-deploy&apos;s install record in the kit folder, read as you
+                </div>
+              </div>
+            </details>
+          )}
+        </div>
       </div>
     </div>
   );

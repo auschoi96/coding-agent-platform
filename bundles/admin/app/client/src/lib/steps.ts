@@ -54,9 +54,9 @@ export function changeSetNextStep({ change, plan, active }: ChangeSetStepsInput)
           : n === 1
             ? 'this 1 change'
             : `these ${n} changes`;
-    text = `You are signing ${what} (fingerprint ${sha}). Nothing changes in the workspace until you click Apply. Next: read the list of changes below, then click Approve envelope ${sha}.`;
+    text = `You are signing ${what} (fingerprint ${sha}). Nothing changes in the workspace until you click Apply. Next: read the list of changes below, then click Approve plan.`;
   } else if (key === 'approved_older' && sha) {
-    text = `Your earlier approval signed an older list of changes. Next: review the newer list below, then click Approve envelope ${sha} before you Apply.`;
+    text = `Your earlier approval signed an older list of changes. Next: review the newer list below, then click Approve plan before you Apply.`;
   } else if (key === 'approved' && sha) {
     text = `You signed the list of changes (fingerprint ${sha}). Nothing has changed in the workspace yet. Next: click Apply so \`cap-ci\` runs your approved list.`;
   } else {
@@ -136,7 +136,7 @@ export function changeSetSteps(
       return [
         { id: 'draft', label: 'Draft', sub: 'Drafted', state: 'done' },
         { id: 'plan', label: 'Planned', sub: planSub ?? 'Done', state: 'done' },
-        { id: 'approve', label: 'Approve', sub: 'Approve envelope', state: 'active' },
+        { id: 'approve', label: 'Approve', sub: 'Approve plan', state: 'active' },
         { id: 'apply', label: 'Apply', sub: 'After approval', state: 'pending' },
       ];
 
