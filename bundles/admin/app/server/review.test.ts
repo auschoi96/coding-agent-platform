@@ -473,12 +473,44 @@ describe('S1 blindness scrubber & integrity.redact parity', () => {
     expect(modelFirst.text).not.toContain('-opus-4-1');
   });
 
-  it('4c 11:10Z prose authorship rule: scrubs added authorship lines naming a harness in .md/.txt while leaving ordinary prose mentions and non-added lines untouched', () => {
+  it('4c 11:32Z model-family coverage: scrubs every destination model in bundles/core/resources/model_services*.yml plus gpt-4o / gpt-4o-mini / gpt-6-sol / gpt-6-1-sol', () => {
+    const coreResourcesDir = path.resolve(__dirname, '../../../core/resources');
+    const ymlFiles = fs
+      .readdirSync(coreResourcesDir)
+      .filter((f) => /^model_services.*\.yml$/.test(f))
+      .sort();
+    expect(ymlFiles.length).toBeGreaterThanOrEqual(2);
+
+    const destinationModels = new Set<string>(['gpt-4o', 'gpt-4o-mini', 'gpt-6-sol', 'gpt-6-1-sol', 'gpt-5.4']);
+    for (const file of ymlFiles) {
+      const content = fs.readFileSync(path.join(coreResourcesDir, file), 'utf8');
+      for (const m of content.matchAll(/^\s*-\s*name:\s*([A-Za-z0-9._-]+)\s*$/gm)) {
+        destinationModels.add(m[1]);
+      }
+      for (const m of content.matchAll(/^\s*model:\s*(models\/system\.ai\.[A-Za-z0-9._-]+)\s*$/gm)) {
+        destinationModels.add(m[1]);
+        destinationModels.add(m[1].replace(/^models\//, ''));
+        destinationModels.add(m[1].replace(/^models\/system\.ai\./, ''));
+      }
+    }
+    expect(destinationModels.has('gpt-6-1-sol')).toBe(true);
+    expect(destinationModels.has('gpt-6-sol')).toBe(true);
+    expect(destinationModels.has('claude-sonnet-5-5')).toBe(true);
+    expect(destinationModels.has('claude-haiku-5-5')).toBe(true);
+    expect(destinationModels.has('claude-opus-5-5')).toBe(true);
+
+    for (const modelToken of destinationModels) {
+      const res = scrubBlindText(`MODEL = "${modelToken}"`);
+      expect(res.text, `expected ${modelToken} to scrub cleanly`).toBe(`MODEL = "${SETUP_DETAIL_REMOVED}"`);
+    }
+  });
+
+  it('4c 11:10Z + 11:32Z prose authorship rule: scrubs added authorship lines naming a harness across .md/.markdown/.mdx/.txt/.rst/.adoc while leaving ordinary prose mentions and non-added lines untouched', () => {
     const mdItem: InternalReviewItem = {
       itemId: 'opaque-prose-1',
       queue: 'faithfulness-review',
       repo: 'docs-repo',
-      request: 'Document the Claude summarization endpoint in README.md and NOTES.txt',
+      request: 'Document the Claude summarization endpoint across docs',
       scrubTerms: ['run-9991', 'trial-8881'],
       files: [
         {
@@ -508,6 +540,34 @@ describe('S1 blindness scrubber & integrity.redact parity', () => {
             '+We benchmark Claude and Cursor integrations against latency budgets.',
           ].join('\n'),
         },
+        {
+          path: 'docs/guide.rst',
+          status: 'A',
+          added: 2,
+          removed: 0,
+          patch: ['@@ -0,0 +1,2 @@', '+Written by Claude Code.', '+Configuring Claude webhooks.'].join('\n'),
+        },
+        {
+          path: 'docs/architecture.adoc',
+          status: 'A',
+          added: 2,
+          removed: 0,
+          patch: ['@@ -0,0 +1,2 @@', '+Authored by Codex CLI.', '+Cursor pagination overview.'].join('\n'),
+        },
+        {
+          path: 'docs/changelog.markdown',
+          status: 'A',
+          added: 2,
+          removed: 0,
+          patch: ['@@ -0,0 +1,2 @@', '+Created by Copilot CLI.', '+Gemini embeddings reference.'].join('\n'),
+        },
+        {
+          path: 'docs/intro.mdx',
+          status: 'A',
+          added: 2,
+          removed: 0,
+          patch: ['@@ -0,0 +1,2 @@', '+Generated with Claude.', '+Using Claude in interactive notebooks.'].join('\n'),
+        },
       ],
       queuedAt: '2026-12-05T08:00:00Z',
       events: [],
@@ -526,6 +586,13 @@ describe('S1 blindness scrubber & integrity.redact parity', () => {
     expect(txtLines[1]).toBe(`+${AGENT_SIGNATURE_REMOVED}`);
     expect(txtLines[2]).toBe(`+${AGENT_SIGNATURE_REMOVED}`);
     expect(txtLines[3]).toBe('+We benchmark Claude and Cursor integrations against latency budgets.');
+
+    // .rst, .adoc, .markdown, .mdx: added authorship line scrubbed, ordinary prose preserved
+    for (let idx = 2; idx <= 5; idx++) {
+      const lines = blind.change.files[idx].patch.split('\n');
+      expect(lines[1], `file ${mdItem.files[idx].path} authorship line`).toBe(`+${AGENT_SIGNATURE_REMOVED}`);
+      expect(lines[2], `file ${mdItem.files[idx].path} ordinary prose`).toBe(mdItem.files[idx].patch.split('\n')[2]);
+    }
   });
 });
 

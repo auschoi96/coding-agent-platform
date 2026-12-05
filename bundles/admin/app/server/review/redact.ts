@@ -83,19 +83,21 @@ const GENERIC_SETUP_IDENTIFIER_RE =
 
 /**
  * Real model-family names as whole tokens (not bare words or generic package prefixes like `databricks-sdk`).
+ * Covers all model families & `bundles/core/resources/model_services*.yml` destinations (incl. `gpt-4o`,
+ * `gpt-4o-mini`, `gpt-6-sol`, `gpt-6-1-sol`, `claude-*-5-5`, `gemini-*`, `databricks-*`, `system.ai.*`).
  * Kept ONLY if the exact model token appears in the raw request text before scrubbing (§5).
  */
 const GENERIC_MODEL_NAME_RE =
-  /(?<![A-Za-z0-9_])(?:claude-(?:opus|sonnet|haiku)(?:-[A-Za-z0-9._-]+)?|claude-(?:3|4)(?:[.-][A-Za-z0-9._-]+)*|gpt-[345](?:[.-][A-Za-z0-9._-]+)*|o[134](?:-(?:mini|preview|pro|high))+|gemini-[123](?:[.-][A-Za-z0-9._-]+)*|databricks-(?:claude|gpt|gemini|llama|meta-llama|dbrx|mixtral|qwen|deepseek)[A-Za-z0-9._-]*|system\.ai\.[A-Za-z0-9._-]+)(?![A-Za-z0-9_])/gi;
+  /(?<![A-Za-z0-9_])(?:(?:models\/)?system\.ai\.(?:databricks-)?(?:claude|gpt|gemini|llama|meta|dbrx|mixtral|qwen|deepseek)[A-Za-z0-9._-]*|databricks-(?:claude|gpt|gemini|llama|meta-llama|dbrx|mixtral|qwen|deepseek)[A-Za-z0-9._-]*|claude-(?:opus|sonnet|haiku)(?:-[A-Za-z0-9._-]+)?|claude-\d+(?:\.\d+)?(?:-[A-Za-z0-9._-]+)*|gpt-\d+(?:\.\d+)?(?:o)?(?:-[A-Za-z0-9]+)*|o[134](?:-(?:mini|preview|pro|high))+|gemini-\d+(?:\.\d+)?(?:-[A-Za-z0-9._-]+)*)(?![A-Za-z0-9_])/gi;
 
 const AGENT_SIGNATURE_LINE_RE =
-  /co-authored-by\s*:|generated\s+(?:with|by)\s+(?:claude|codex|copilot|cursor|gemini|opencode|kilocode|genie|anthropic|openai|ai\b|llm\b|coding\s+agent)|(?:^\s*[+-]?\s*(?:\/\/|#|\/\*|\*|<!--).*?(?:\b(?:claude\s+code|claude-code|codex\s+cli|copilot\s+cli|cursor\s+agent|gemini\s+cli|genie\s+code|opencode|kilocode)\b|(?<![A-Za-z0-9_])(?:claude-(?:opus|sonnet|haiku)|gpt-[345]|gemini-[123])(?:[.-][A-Za-z0-9._-]+)*))/i;
+  /co-authored-by\s*:|generated\s+(?:with|by)\s+(?:claude|codex|copilot|cursor|gemini|opencode|kilocode|genie|anthropic|openai|ai\b|llm\b|coding\s+agent)|(?:^\s*[+-]?\s*(?:\/\/|#|\/\*|\*|<!--).*?(?:\b(?:claude\s+code|claude-code|codex\s+cli|copilot\s+cli|cursor\s+agent|gemini\s+cli|genie\s+code|opencode|kilocode)\b|(?<![A-Za-z0-9_])(?:claude-(?:opus|sonnet|haiku)(?:-[A-Za-z0-9._-]+)?|gpt-\d+(?:\.\d+)?(?:o)?(?:-[A-Za-z0-9]+)*|gemini-\d+(?:\.\d+)?(?:-[A-Za-z0-9._-]+)*)))/i;
 
-const PROSE_FILE_EXT_RE = /\.(?:md|txt)$/i;
+const PROSE_FILE_EXT_RE = /\.(?:md|markdown|mdx|txt|rst|adoc)$/i;
 
 /**
- * 4c 11:10Z: in ADDED lines (`+...`) of `.md` and `.txt` files, scrub authorship signatures
- * only when the line pairs an authorship verb (`written|generated|created|authored by/with`)
+ * 4c 11:10Z + 11:32Z: in ADDED lines (`+...`) of prose files (`.md`, `.markdown`, `.mdx`, `.txt`, `.rst`, `.adoc`),
+ * scrub authorship signatures only when the line pairs an authorship verb (`written|generated|created|authored by/with`)
  * with a harness name, leaving ordinary prose mentions (e.g. tasks about Claude) untouched.
  */
 const PROSE_AUTHORSHIP_LINE_RE =
