@@ -90,7 +90,7 @@ def test_coding_opus_fixture_renders_validates_and_reports(changes, model_servic
     assert "system.ai.databricks-claude-sonnet-5-5" in joined
 
 
-@pytest.mark.parametrize("bad_service", ["coding_default", "coding_fast", "coding_codex", "cap_assistant"])
+@pytest.mark.parametrize("bad_service", ["coding_default", "coding_fast", "coding_codex", "cap_assistant", "cap_judge"])
 def test_refuses_overriding_base_services(model_services_overlay, bad_service: str) -> None:
     rendered = model_services_overlay.render_model_services_overlay(
         ENV,

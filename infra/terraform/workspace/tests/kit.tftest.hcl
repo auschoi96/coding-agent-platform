@@ -614,6 +614,80 @@ run "assistant_kill_switch_drops_execute_grant_alone" {
   }
 }
 
+run "judge_service_granted_only_to_cap_eval_and_table_is_append_only" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/good-minimal.yaml"
+  }
+  assert {
+    condition     = !contains(local.model_services, "cap_judge") && length(databricks_grant.model_service_judge) == 1 && databricks_grant.model_service_judge[0].model_service == "cat.cap_gateway.cap_judge" && databricks_grant.model_service_judge[0].principal == local.kit.eval_client_id && databricks_grant.model_service_judge[0].privileges == toset(["EXECUTE"])
+    error_message = "cap_judge must stay outside developer local.model_services and grant EXECUTE only to cap-eval."
+  }
+  assert {
+    condition = databricks_grant.model_service_judge[0].principal == local.kit.eval_client_id && toset(flatten([
+      for f in fileset(".", "*.tf") : [
+        for m in regexall("(?m)^resource\\s+\"databricks_grant\"\\s+\"([^\"]+)\"\\s*\\{([\\s\\S]*?)^\\}", file(f)) :
+        m[0]
+        if strcontains(m[1], "judge_service") || strcontains(m[1], "cap_judge")
+      ]
+    ])) == toset(["model_service_judge"])
+    error_message = "Only databricks_grant.model_service_judge may grant on cap_judge."
+  }
+  assert {
+    condition     = databricks_sql_table.judge_scores.schema_name == "cap_evals" && databricks_sql_table.judge_scores.name == "judge_scores" && databricks_sql_table.judge_scores.properties == tomap({ "delta.appendOnly" = "true" }) && databricks_grant.judge_scores_eval.principal == local.kit.eval_client_id && databricks_grant.judge_scores_eval.privileges == toset(["SELECT", "MODIFY"]) && length(databricks_grant.judge_scores_approvers) == 1
+    error_message = "cap_evals.judge_scores must be append-only with SELECT+MODIFY for cap-eval and SELECT for approvers/eval_readers."
+  }
+}
+
+run "judge_kill_switch_drops_execute_grant_alone" {
+  command = plan
+  variables {
+    kit_file         = "tests/fixtures/good-minimal.yaml"
+    kill_switch_file = "tests/fixtures/kill-switch-judge.json"
+  }
+  assert {
+    condition     = length(databricks_grant.model_service_judge) == 0 && output.killed_model_services == ["cap_judge"] && length(databricks_grant.model_service_users) == 3 && length(databricks_grant.model_service_assistant) == 1
+    error_message = "Listing cap_judge in kill-switch.json must drop EXECUTE on cap_judge while leaving developer org services and cap_assistant live."
+  }
+}
+
+run "faithfulness_answers_is_append_only_with_obo_insert_for_reviewers_only" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/good-minimal.yaml"
+  }
+  assert {
+    condition = (
+      databricks_sql_table.faithfulness_answers.schema_name == "cap_evals" &&
+      databricks_sql_table.faithfulness_answers.name == "faithfulness_answers" &&
+      databricks_sql_table.faithfulness_answers.properties == tomap({
+        "delta.appendOnly"        = "true"
+        "delta.enableRowTracking" = "true"
+      }) &&
+      databricks_grant.faithfulness_answers_approvers.principal == local.approvers_group &&
+      databricks_grant.faithfulness_answers_approvers.privileges == toset(["SELECT", "MODIFY"]) &&
+      databricks_grant.faithfulness_answers_eval.principal == local.kit.eval_client_id &&
+      databricks_grant.faithfulness_answers_eval.privileges == toset(["SELECT"])
+    )
+    error_message = "cap_evals.faithfulness_answers must be append-only with row tracking, SELECT+MODIFY only for local.approvers_group, and SELECT-only for cap-eval."
+  }
+}
+
+run "faithfulness_answers_deduplicates_when_approvers_in_eval_readers" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/good-approvers-eval-reader.yaml"
+  }
+  assert {
+    condition = (
+      databricks_grant.faithfulness_answers_approvers.principal == local.approvers_group &&
+      databricks_grant.faithfulness_answers_approvers.privileges == toset(["SELECT", "MODIFY"]) &&
+      !contains(keys(databricks_grant.faithfulness_answers_readers), local.approvers_group)
+    )
+    error_message = "When approvers_group is also in eval_readers, faithfulness_answers_readers must subtract it so approvers_group keeps SELECT+MODIFY without duplicate authoritative grants (#203)."
+  }
+}
+
 run "kill_switch_file_is_for_tests_only" {
   command = plan
   variables {

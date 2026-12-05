@@ -91,6 +91,9 @@ KIT_DEFAULT_MODEL_SERVICES: frozenset[str] = frozenset({
 ADMIN_ONLY_MODEL_SERVICES: frozenset[str] = frozenset({
     "cap_assistant",
 })
+EVAL_ONLY_MODEL_SERVICES: frozenset[str] = frozenset({
+    "cap_judge",
+})
 CLAUDE_DEFAULT_MODEL_KEYS: frozenset[str] = frozenset({
     "default_model",
     "default_opus_model",
@@ -663,6 +666,13 @@ def is_cap_assistant_model(model: str) -> bool:
     return base == "cap_assistant" or base.endswith(".cap_gateway.cap_assistant") or short == "cap_assistant"
 
 
+def is_cap_judge_model(model: str) -> bool:
+    """Return True if `model` references eval-only `cap_judge` (with or without `[1m]`)."""
+    base = model[:-4] if model.endswith("[1m]") else model
+    short = base.split(".")[-1]
+    return base == "cap_judge" or base.endswith(".cap_gateway.cap_judge") or short == "cap_judge"
+
+
 def find_forbidden_unicode_char(value: str) -> str | None:
     """Return U+XXXX for the first forbidden control (Cc: C0/DEL/C1), Cf, Co, Tag, or pinned Unicode 15.1 Default_Ignorable char, else None.
 
@@ -767,6 +777,11 @@ def _validate_model_ref(
             f"{where}: {model!r} references admin-only cap_assistant and gets no EXECUTE grants"
         )
         return
+    if is_cap_judge_model(model):
+        errors.append(
+            f"{where}: {model!r} references eval-only cap_judge and gets no developer EXECUTE grants"
+        )
+        return
 
     base = model[:-4] if model.endswith("[1m]") else model
     if ".cap_gateway." in base:
@@ -838,7 +853,7 @@ def validate_kill_switch_services(
     errors: list[str] = []
     extra_set = {str(s) for s in extra_model_services}
     defined_set = {str(s) for s in defined_model_services}
-    killable = set(KIT_DEFAULT_MODEL_SERVICES) | extra_set | ADMIN_ONLY_MODEL_SERVICES
+    killable = set(KIT_DEFAULT_MODEL_SERVICES) | extra_set | ADMIN_ONLY_MODEL_SERVICES | EVAL_ONLY_MODEL_SERVICES
     for short in kill_switch_services:
         if short not in killable:
             errors.append(

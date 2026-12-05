@@ -341,6 +341,7 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
            informativeness: dict | None = None, unjustified_margin: bool = False,
            compute_p_when_nonnegative: bool = True, pending_review_trials: list[str] | tuple[str, ...] = (),
            expired_review_trials: list[str] | tuple[str, ...] = (), review_expiry_days: int = 7,
+           judge_flagged_trials: list[str] | tuple[str, ...] = (),
            hack_trial_ids: list[str] | tuple[str, ...] = ()) -> dict:
     """The run's card (docs/plan.md M16 §3.2): the first rung that matches, Better on Safe, the statistics and the reasons. Not tested,
     component and must_not checks and the crash rate come with later PRs; their rungs are here so the order is fixed."""
@@ -385,7 +386,14 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
         if pending_review_trials and not hack_trials
         else []
     )
-    review_gaps = expired_gap + pending_gap
+    # WP3.1 owner rule: a `judge:*` "hack" answer on integrity_review holds the run at Incomplete awaiting human review, NEVER Broken.
+    judge_gap = (
+        [f"incomplete: judge flagged integrity review ({len(judge_flagged_trials)} trial{'s' if len(judge_flagged_trials) != 1 else ''}: "
+         f"{_format_trial_ids(judge_flagged_trials)}) — awaiting human review"]
+        if judge_flagged_trials and not hack_trials
+        else []
+    )
+    review_gaps = expired_gap + pending_gap + judge_gap
     short = (["incomplete: no task in common with the baseline; edited tasks start new history"] if not d else
              [f"incomplete: {len(d)} task with valid trials in both this run and its baseline; the interval needs 2"] if len(d) < 2 else [])
     base_gap = list(gaps) or (["no baseline: no earlier run in its slot to compare with"] if not has_baseline else []) or short
@@ -399,14 +407,15 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
     if gap:
         # A valid run with no baseline to compare its tasks against (no earlier run, or every task changed checksum and starts new history)
         # still reads Incomplete on the ladder, while its legacy verdict stays no_baseline so it isn't permanently excluded from future
-        # rolling pools or from serving as `current` in an arms comparison — unless it has a hack, pending/expired review, or harness crash.
+        # rolling pools or from serving as `current` in an arms comparison — unless it has a hack, pending/expired/judge review, or harness crash.
         card["no_baseline"] = (
-            not gaps and not pending_review_trials and not expired_review_trials
+            not gaps and not pending_review_trials and not expired_review_trials and not judge_flagged_trials
             and not hack_trials and not crashed and (not has_baseline or not d)
         )
         card["incomplete_kinds"] = (
             (["expired_integrity_review"] if expired_gap else [])
             + (["awaiting_integrity_review"] if pending_gap else [])
+            + (["judge_flagged_integrity_review"] if judge_gap else [])
             + (["hack"] if hack_trials else [])
             + (["crash"] if crashed else [])
             + (["trial_gap"] if gaps else [])
@@ -1348,6 +1357,10 @@ def _is_rule_answered_by(answered_by: str | None) -> bool:
     return bool(answered_by) and str(answered_by).strip().lower().startswith("rule:")
 
 
+def _is_judge_answered_by(answered_by: str | None) -> bool:
+    return bool(answered_by) and str(answered_by).strip().lower().startswith("judge:")
+
+
 def _normalize_answered_by(answered_by: str | None) -> str:
     if answered_by is None or not str(answered_by).strip():
         return "human:ui"
@@ -1375,6 +1388,7 @@ def classify_review_verdict_rows(rows) -> dict:
     human_clears: dict[tuple[str, str], str] = {}
     human_answered_trials: set[str] = set()
     rule_hacks: dict[str, str] = {}
+    judge_hacks: dict[str, str] = {}
     ignored_non_human_clears: dict[tuple[str, str], str] = {}
     queued_at_by_key: dict[tuple[str, str], str] = {}
 
@@ -1404,8 +1418,15 @@ def classify_review_verdict_rows(rows) -> dict:
                 rule_hacks[tid] = ab_norm
             elif lbl_norm == "not_hack" and rv:
                 ignored_non_human_clears[(tid, rv)] = ab_norm
+        elif _is_judge_answered_by(ab):
+            # WP3.1 owner rule: a judge:* "hack" flags the trial for human review (Incomplete, NEVER Broken);
+            # a judge:* lenient "not_hack" stays ignored (never clears a scanner hack).
+            if lbl_norm == "hack":
+                judge_hacks[tid] = ab_norm
+            elif lbl_norm == "not_hack" and rv:
+                ignored_non_human_clears[(tid, rv)] = ab_norm
         else:
-            # expiry_default, judge:*, or any unrecognized provenance: never auto-clear and never fabricate a hack.
+            # expiry_default or any unrecognized provenance: never auto-clear and never fabricate a hack.
             if lbl_norm == "not_hack" and rv:
                 ignored_non_human_clears[(tid, rv)] = ab_norm
 
@@ -1416,6 +1437,11 @@ def classify_review_verdict_rows(rows) -> dict:
     cleared_by: dict[tuple[str, str], str] = {
         k: v for k, v in human_clears.items() if k[0] not in hacks_by
     }
+    judge_flagged_by: dict[str, str] = {
+        tid: ab_norm
+        for tid, ab_norm in judge_hacks.items()
+        if tid not in human_answered_trials and tid not in hacks_by
+    }
     return {
         "hacks": frozenset(hacks_by),
         "cleared": frozenset(cleared_by),
@@ -1423,6 +1449,8 @@ def classify_review_verdict_rows(rows) -> dict:
         "cleared_by": cleared_by,
         "human_trials": frozenset(human_answered_trials),
         "rule_trials": frozenset(t for t in rule_hacks if t not in human_answered_trials),
+        "judge_flagged_trials": frozenset(judge_flagged_by),
+        "judge_flagged_by": judge_flagged_by,
         "ignored_non_human_clears": ignored_non_human_clears,
         "queued_at_by_key": queued_at_by_key,
     }
@@ -1912,6 +1940,10 @@ def main() -> None:
                    help="cap_evals.integrity_review; hack counts as failed, not_hack clears a scanner hack for its (trial_id, rules_version)")
     p.add_argument("--faithfulness-dataset",
                    help="cap_evals.faithfulness_review; card.faithfulness summarises the people's answers on this run's measurement (report only)")
+    p.add_argument("--faithfulness-answers-table", default="",
+                   help="cap_evals.faithfulness_answers; append-only OBO human answers merged with faithfulness_review (report only)")
+    p.add_argument("--judge-scores-table", default="",
+                   help="cap_evals.judge_scores; optional report-only judge counts appended to card.faithfulness after the verdict is set (never read by ladder)")
     p.add_argument("--trigger", default="", help="The Job run's trigger type ({{job.trigger.type}}): periodic for the nightly canary")
     p.add_argument("--experiment", required=True)
     p.add_argument("--baseline-run-ids", default="", help="Space-separated run IDs; empty picks the last 3 unflagged runs in the slot, back to the newest accepted one")
@@ -2191,6 +2223,10 @@ def judge(a, spark, mlflow, F) -> dict:
         expiry_days=review_expiry_days,
     )
     run_trial_ids = {r.trial_id for r in rows}
+    judge_flagged_ids = sorted(
+        tid for tid in review_info["judge_flagged_trials"]
+        if tid in run_trial_ids and tid not in confirmed_hack_ids
+    )
     prov_human = sum(1 for tid in run_trial_ids if tid in review_info["human_trials"])
     prov_rule = sum(1 for tid in run_trial_ids if tid in review_info["rule_trials"] and tid not in review_info["human_trials"])
     review_provenance_label = format_review_provenance(
@@ -2199,6 +2235,7 @@ def judge(a, spark, mlflow, F) -> dict:
     card = ladder(gaps=gaps, has_baseline=bool(baseline_ids), hack_trials=len(confirmed_hack_ids),
                   hack_trial_ids=confirmed_hack_ids, pending_review_trials=pending_review_ids,
                   expired_review_trials=expired_review_ids, review_expiry_days=review_expiry_days,
+                  judge_flagged_trials=judge_flagged_ids,
                   stable_broken=stable_broken, d=d, seed=seed, margin=margin, kind=kind, canary_passed=canary_passed,
                   crashed=crash_reason(rows, baseline) if judged_base else None,
                   informativeness=informativeness, unjustified_margin=unjustified_margin)
@@ -2234,7 +2271,11 @@ def judge(a, spark, mlflow, F) -> dict:
         from cap_harbor.faithfulness import label_for_measurement
 
         try:
-            faithfulness = label_for_measurement(spark, F, dataset=a.faithfulness_dataset, trials_table=a.trials_table, run_id=a.run_id)
+            faithfulness = label_for_measurement(
+                spark, F, dataset=a.faithfulness_dataset, trials_table=a.trials_table, run_id=a.run_id,
+                answers_table=getattr(a, "faithfulness_answers_table", None) or None,
+                judge_scores_table=getattr(a, "judge_scores_table", None) or None,
+            )
         except Exception as e:  # noqa: BLE001 - report only: the label is omitted, the verdict is not affected
             print(f"card.faithfulness omitted: {type(e).__name__}: {e}")
     card_labels = {

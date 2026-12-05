@@ -8,7 +8,7 @@ import json
 import re
 from typing import Any
 
-BASE_SERVICES = frozenset({"coding_default", "coding_fast", "coding_codex", "cap_assistant"})
+BASE_SERVICES = frozenset({"coding_default", "coding_fast", "coding_codex", "cap_assistant", "cap_judge"})
 SERVICE_KEY_RE = re.compile(r"^[a-z][a-z0-9_]{1,62}$")
 DEST_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,62}$")
 SYSTEM_AI_MODEL_RE = re.compile(r"^system\.ai\.[a-zA-Z0-9._-]+$")

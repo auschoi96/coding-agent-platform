@@ -30,6 +30,27 @@ from pathlib import Path
 QUEUE = "faithfulness-review"
 QUESTION = "faithfulness_verdict"
 OPTIONS = ["yes", "no", "unsure"]
+# Release Y 4-level acceptance scale (Austin 2026-12-05 "Labels yes", owner 08:26Z 4c spec values):
+# raw level is stored; pre-registered yes_cutoff is applied only at analysis.
+SCALE_4LEVEL = "accept_4level"
+GRADES_4LEVEL = ("as_is", "small_fixes", "rework", "wrong")
+OPTIONS_4LEVEL = (*GRADES_4LEVEL, "unsure")
+ALL_VALID_VALUES = frozenset((*OPTIONS, *OPTIONS_4LEVEL))
+YES_CUTOFFS: dict[str, frozenset[str]] = {
+    "accept": frozenset({"as_is", "small_fixes"}),
+    "strict": frozenset({"as_is"}),
+}
+DEFAULT_CUTOFF = "accept"
+DEFAULT_REASON_TAGS = (
+    "wrong_behavior",
+    "incomplete",
+    "broke_other",
+    "ignores_standards",
+    "security_data",
+    "other",
+)
+REASON_TAGS_APPLY_TO = frozenset({"small_fixes", "rework", "wrong"})
+DEFAULT_QUESTION_PROMPT = "Would you accept this change?"
 INSTRUCTION = (
     "Does the change do what the task asked, to the company's standard? yes: it does what was asked and is good enough to merge. "
     "no: it doesn't do what was asked, or it is wrong or unsafe. unsure: you can't tell from the task and the change."
@@ -41,6 +62,46 @@ ALPHA = 0.05
 MIN_TERM_CHARS = 4
 MAX_INSTRUCTION_CHARS = 20_000
 MAX_DIFF_CHARS = 60_000
+
+
+def validate_cutoff(cutoff: str | None) -> str:
+    """Validate pre-registered binary cutoff (`accept` or `strict`)."""
+    norm = str(cutoff or DEFAULT_CUTOFF).strip().lower()
+    if norm not in YES_CUTOFFS:
+        raise ValueError(f"invalid yes_cutoff {cutoff!r}: expected one of {sorted(YES_CUTOFFS)}")
+    return norm
+
+
+def map_to_binary(value: str | None, *, cutoff: str = DEFAULT_CUTOFF) -> str | None:
+    """Map a legacy binary (`yes`/`no`/`unsure`) or 4-level (`as_is`/`small_fixes`/`rework`/`wrong`/`unsure`) grade to canonical
+    `yes`/`no`/`unsure`, or `"unmapped"` when a legacy `"yes"` is evaluated under `"strict"`.
+
+    Legacy `"yes"` means "good enough to merge" (`as_is` or `small_fixes`), so it maps to `"yes"` under `"accept"`, and is
+    `"unmapped"` (excluded from denominators, counted separately) under `"strict"`. Legacy `"no"` is `"no"` under both cutoffs.
+    Returns None when unanswered or unrecognized.
+    """
+    if value is None:
+        return None
+    norm = str(value).strip().lower()
+    c = validate_cutoff(cutoff)
+    if norm == "unsure":
+        return "unsure"
+    if norm == "no":
+        return "no"
+    if norm == "yes":
+        return "yes" if c == "accept" else "unmapped"
+    if norm in GRADES_4LEVEL:
+        return "yes" if norm in YES_CUTOFFS[c] else "no"
+    return None
+
+
+def default_answers_table(dataset: str | None) -> str | None:
+    """Derive the companion `<catalog>.<schema>.faithfulness_answers` table when `dataset` ends with `.faithfulness_review`."""
+    if not dataset:
+        return None
+    if dataset.endswith(".faithfulness_review"):
+        return f"{dataset.rsplit('.', 1)[0]}.faithfulness_answers"
+    return None
 
 
 def sample_key(trial_id: str) -> str:
@@ -199,38 +260,251 @@ def attempts_of(rows: list[dict], comparison_id: str | None) -> list[dict]:
     ]
 
 
-def _answer_rank(rec: dict) -> tuple:
-    """Which of a key's records counts: a person's answer over an automated one over none, then the later queued_at. Two records can share
-    a key (a re-run queued it again), and the unanswered copy must never hide the person's answer."""
+def _ts_key(value) -> str:
+    """Normalize a timestamp (datetime or ISO string) to a lexicographically sortable UTC string."""
+    if value is None:
+        return ""
+    if isinstance(value, datetime):
+        dt = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).isoformat()
+    return str(value).strip()
+
+
+def merge_answer_events(events: list[dict]) -> dict[str, dict]:
+    """Merge answer events across BOTH stores (`cap_evals.faithfulness_review` and `cap_evals.faithfulness_answers`).
+
+    Rules (Release Y dual-store contract):
+    1. Per `(sample_key, reviewer)`: latest answer wins across BOTH stores (tie-break: `faithfulness_answers` over `faithfulness_review`).
+    2. Across reviewers for one `sample_key`:
+       - A person (`is_human_answered_by`) ALWAYS beats any judge/automated answer regardless of timestamp.
+       - Among human reviewers, a decisive level (`as_is`/`small_fixes`/`rework`/`wrong`/`yes`/`no`) beats `"unsure"` (2nd-reviewer offer),
+         then latest timestamp wins.
+       - Among automated answers (used only when no human answered), latest timestamp wins.
+    """
     from cap_harbor.review import is_human_answered_by
 
-    answered = rec["value"] in OPTIONS
-    return (answered and is_human_answered_by(rec["answered_by"]), answered, rec["queued_at"] or "")
+    by_reviewer: dict[tuple[str, str], tuple[tuple[str, int], dict]] = {}
+    for ev in events:
+        sk = ev.get("sample_key")
+        val = str(ev.get("value") or "").strip().lower()
+        ab = str(ev.get("answered_by") or "").strip()
+        if not sk or val not in ALL_VALID_VALUES or not ab:
+            continue
+        source_prio = 1 if ev.get("source") == "answers" else 0
+        rank = (_ts_key(ev.get("answered_at")), source_prio)
+        pair = (sk, ab.lower())
+        prev = by_reviewer.get(pair)
+        if prev is None or rank >= prev[0]:
+            by_reviewer[pair] = (rank, {
+                "sample_key": sk,
+                "value": val,
+                "answered_by": ab,
+                "answered_at": _ts_key(ev.get("answered_at")),
+                "source": ev.get("source") or "dataset",
+            })
+
+    by_key: dict[str, list[tuple[tuple[str, int], dict]]] = defaultdict(list)
+    for (sk, _rev), item in by_reviewer.items():
+        by_key[sk].append(item)
+
+    winners: dict[str, dict] = {}
+    for sk, items in by_key.items():
+        humans = [(rank, ev) for rank, ev in items if is_human_answered_by(ev["answered_by"])]
+        if humans:
+            best = max(humans, key=lambda pair: (pair[1]["value"] != "unsure", pair[0]))[1]
+        else:
+            best = max(items, key=lambda pair: pair[0])[1]
+        winners[sk] = best
+    return winners
 
 
-def read_records(spark, F, dataset: str | None, keys) -> dict[str, dict]:
-    """sample_key -> the record that counts for it (value, answered_by, queued_at), for the keys that have a record (see _answer_rank)."""
-    if not dataset or not spark.catalog.tableExists(dataset):
-        return {}
+def read_answers_table(spark, F, answers_table: str | None, keys) -> list[dict]:
+    """Read human answer events from `<catalog>.cap_evals.faithfulness_answers`, ignoring `skip` rows."""
+    if not answers_table or not spark.catalog.tableExists(answers_table):
+        return []
     wanted = set(keys)
-    rows = spark.table(dataset).select(
-        F.get_json_object("inputs", "$.sample_key").alias("sample_key"),
-        F.get_json_object("inputs", "$.queued_at").alias("queued_at"),
-        F.get_json_object("expectations", f"$.{QUESTION}.value").alias("value"),
-        F.get_json_object("expectations", f"$.{QUESTION}.answered_by").alias("answered_by"),
-    ).collect()
-    out: dict[str, dict] = {}
+    if not wanted:
+        return []
+    df = spark.table(answers_table)
+    cols = set(df.schema.fieldNames()) if hasattr(df, "schema") else set()
+    select_cols = [
+        F.col("sample_key").alias("sample_key"),
+        F.col("event_kind").alias("event_kind"),
+        F.col("level").alias("level"),
+        F.col("answered_by").alias("answered_by"),
+        F.col("answered_at").alias("answered_at"),
+    ]
+    if not cols or "value" in cols:
+        select_cols.append(F.col("value").alias("value"))
+    rows = df.select(*select_cols).collect()
+    events: list[dict] = []
     for r in rows:
         if r.sample_key not in wanted:
             continue
-        cand = {"value": r.value, "answered_by": r.answered_by, "queued_at": r.queued_at}
-        prev = out.get(r.sample_key)
-        if prev is None or _answer_rank(cand) >= _answer_rank(prev):
-            out[r.sample_key] = cand
+        kind = str(getattr(r, "event_kind", "") or "answer").strip().lower()
+        if kind != "answer":
+            continue
+        raw_val = getattr(r, "level", None) or getattr(r, "value", None)
+        events.append({
+            "sample_key": r.sample_key,
+            "value": raw_val,
+            "answered_by": r.answered_by,
+            "answered_at": _ts_key(getattr(r, "answered_at", None)),
+            "source": "answers",
+        })
+    return events
+
+
+def read_records(spark, F, dataset: str | None, keys, *, answers_table: str | None = None) -> dict[str, dict]:
+    """sample_key -> the winning record across BOTH `dataset` (`cap_evals.faithfulness_review`) and `answers_table`
+    (`cap_evals.faithfulness_answers`), preserving unanswered sampled records and `sample_cutoff`."""
+    wanted = set(keys)
+    if not wanted:
+        return {}
+    meta: dict[str, dict] = {}
+    events: list[dict] = []
+    if dataset and spark.catalog.tableExists(dataset):
+        df = spark.table(dataset)
+        cols = set(df.schema.fieldNames()) if hasattr(df, "schema") else set()
+        select_cols = [
+            F.get_json_object("inputs", "$.sample_key").alias("sample_key"),
+            F.get_json_object("inputs", "$.queued_at").alias("queued_at"),
+            F.get_json_object("inputs", "$.yes_cutoff").alias("sample_cutoff"),
+            F.get_json_object("expectations", f"$.{QUESTION}.value").alias("value"),
+            F.get_json_object("expectations", f"$.{QUESTION}.grade").alias("grade"),
+            F.get_json_object("expectations", f"$.{QUESTION}.answered_by").alias("answered_by"),
+            F.get_json_object("expectations", f"$.{QUESTION}.answered_at").alias("answered_at"),
+        ]
+        if not cols or "last_updated_time" in cols:
+            select_cols.append(F.col("last_updated_time").alias("last_updated_time"))
+        rows = df.select(*select_cols).collect()
+        for r in rows:
+            if r.sample_key not in wanted:
+                continue
+            q_at = _ts_key(r.queued_at)
+            sc = getattr(r, "sample_cutoff", None)
+            prev_m = meta.get(r.sample_key)
+            if prev_m is None or q_at >= (prev_m.get("queued_at") or ""):
+                meta[r.sample_key] = {
+                    "queued_at": r.queued_at,
+                    "sample_cutoff": sc if sc is not None else (prev_m.get("sample_cutoff") if prev_m else None),
+                }
+            elif sc is not None and prev_m.get("sample_cutoff") is None:
+                prev_m["sample_cutoff"] = sc
+            raw_val = getattr(r, "grade", None) or r.value
+            if raw_val is not None:
+                ts = (
+                    _ts_key(getattr(r, "answered_at", None))
+                    or _ts_key(getattr(r, "last_updated_time", None))
+                    or q_at
+                )
+                events.append({
+                    "sample_key": r.sample_key,
+                    "value": raw_val,
+                    "answered_by": r.answered_by,
+                    "answered_at": ts,
+                    "source": "dataset",
+                })
+
+    resolved_answers = answers_table if answers_table is not None else default_answers_table(dataset)
+    if resolved_answers:
+        events.extend(read_answers_table(spark, F, resolved_answers, wanted))
+
+    winners = merge_answer_events(events)
+    out: dict[str, dict] = {}
+    for sk in set(meta) | set(winners):
+        m = meta.get(sk, {})
+        w = winners.get(sk)
+        if w is not None:
+            out[sk] = {
+                "value": w["value"],
+                "answered_by": w["answered_by"],
+                "queued_at": m.get("queued_at") or w.get("answered_at"),
+                "answered_at": w.get("answered_at"),
+                "sample_cutoff": m.get("sample_cutoff"),
+                "source": w.get("source"),
+            }
+        else:
+            out[sk] = {
+                "value": None,
+                "answered_by": None,
+                "queued_at": m.get("queued_at"),
+                "answered_at": None,
+                "sample_cutoff": m.get("sample_cutoff"),
+                "source": "dataset",
+            }
     return out
 
 
-def measurement_observations(spark, F, *, trials_table: str, dataset: str | None, run_id: str) -> dict:
+def _judge_version_from_answered_by(answered_by: str | None) -> str | None:
+    """Extract `<version_hash>` from `judge:<name>@<version_hash>`, or None."""
+    if not answered_by:
+        return None
+    s = str(answered_by).strip()
+    if not s.lower().startswith("judge:"):
+        return None
+    body = s[len("judge:"):]
+    if "@" in body:
+        ver = body.rsplit("@", 1)[1].strip()
+        return ver or None
+    return body.strip() or None
+
+
+def read_judge_records(
+    spark,
+    F,
+    *,
+    dataset: str | None,
+    scores_table: str | None,
+    keys,
+) -> dict[str, dict]:
+    """sample_key -> {value, answered_by, judge_version} from judge answers in `scores_table` (`cap_evals.judge_scores`)
+    and any `judge:*` expectations in `dataset` (`cap_evals.faithfulness_review`). Never reads live traces."""
+    from cap_harbor.judge import read_judge_scores_for_faithfulness
+
+    wanted = set(keys)
+    if not wanted:
+        return {}
+    out: dict[str, dict] = {}
+    if dataset and spark.catalog.tableExists(dataset):
+        rows = spark.table(dataset).select(
+            F.get_json_object("inputs", "$.sample_key").alias("sample_key"),
+            F.get_json_object("inputs", "$.queued_at").alias("queued_at"),
+            F.get_json_object("expectations", f"$.{QUESTION}.value").alias("value"),
+            F.get_json_object("expectations", f"$.{QUESTION}.answered_by").alias("answered_by"),
+        ).collect()
+        for r in rows:
+            if r.sample_key not in wanted:
+                continue
+            ab = str(r.answered_by or "").strip()
+            if not ab.lower().startswith("judge:"):
+                continue
+            out[r.sample_key] = {
+                "judge_value": r.value,
+                "judge_version": _judge_version_from_answered_by(ab),
+                "scored_at": str(r.queued_at or ""),
+            }
+    if scores_table:
+        scores = read_judge_scores_for_faithfulness(spark, F, scores_table, wanted, question=QUESTION)
+        for key, rec in scores.items():
+            out[key] = {
+                "judge_value": rec["judge_value"],
+                "judge_version": rec["judge_version_hash"],
+                "scored_at": rec["scored_at"],
+            }
+    return out
+
+
+def measurement_observations(
+    spark,
+    F,
+    *,
+    trials_table: str,
+    dataset: str | None,
+    run_id: str,
+    answers_table: str | None = None,
+    judge_scores_table: str | None = None,
+) -> dict:
     """The answers on a measurement's sampled attempts. A measurement is the runs labelled with the run's comparison (the current run and
     its arms), or the run alone. Only sampled attempts (those with a record) are observations."""
     from cap_harbor.review import is_human_answered_by
@@ -242,37 +516,120 @@ def measurement_observations(spark, F, *, trials_table: str, dataset: str | None
     digests = {r["suite_digest"] for r in rows}
     suite_digest = next(iter(digests)) if len(digests) == 1 else None
     attempts = attempts_of(rows, comparison_id)
-    records = read_records(spark, F, dataset, [a["sample_key"] for a in attempts])
-    observations = [
-        {"measurement": comparison_id or run_id, "suite_digest": suite_digest, "sample_key": a["sample_key"],
-         "setup": a["setup"], "grader": a["grader"], "value": records[a["sample_key"]]["value"],
-         "human": is_human_answered_by(records[a["sample_key"]]["answered_by"])}
-        for a in attempts if a["sample_key"] in records
-    ]
+    keys = [a["sample_key"] for a in attempts]
+    records = read_records(spark, F, dataset, keys, answers_table=answers_table)
+    judge_records = read_judge_records(spark, F, dataset=dataset, scores_table=judge_scores_table, keys=keys)
+    observations = []
+    for a in attempts:
+        sk = a["sample_key"]
+        if sk not in records:
+            continue
+        obs = {
+            "measurement": comparison_id or run_id,
+            "suite_digest": suite_digest,
+            "sample_key": sk,
+            "setup": a["setup"],
+            "grader": a["grader"],
+            "value": records[sk]["value"],
+            "human": is_human_answered_by(records[sk]["answered_by"]),
+        }
+        if records[sk].get("sample_cutoff"):
+            obs["sample_cutoff"] = records[sk]["sample_cutoff"]
+        if sk in judge_records:
+            obs["judge_value"] = judge_records[sk]["judge_value"]
+            obs["judge_version"] = judge_records[sk]["judge_version"]
+        observations.append(obs)
     return {"measurement": comparison_id or run_id, "comparison_id": comparison_id, "suite_digest": suite_digest,
             "observations": observations}
 
 
-def _outcome(o: dict) -> str:
-    if o["value"] not in OPTIONS:
+def _outcome(o: dict, *, cutoff: str = DEFAULT_CUTOFF) -> str:
+    mapped = map_to_binary(o.get("value"), cutoff=cutoff)
+    if mapped is None:
         return "unanswered"
-    return o["value"] if o["human"] else "automated"
+    if not o["human"]:
+        return "automated"
+    if mapped == "unmapped":
+        return "unmapped"
+    return mapped
 
 
-def summarize(observations) -> dict[str, dict]:
+def summarize(observations, *, yes_cutoff: str | None = None) -> dict[str, dict]:
     """Per setup: the false-pass and false-fail counts with their exact intervals, the human answers that count, and the answers counted
-    apart (unsure, unanswered, automated). A false pass is a grader pass the person marked no, over the grader passes answered; a false fail
-    is a grader fail the person marked yes, over the grader fails answered."""
+    apart (unsure, unanswered, automated, unmapped). A false pass is a grader pass the person marked no, over the grader passes answered; a false fail
+    is a grader fail the person marked yes, over the grader fails answered.
+
+    Release Y 4-level labels: grades (`as_is`, `small_fixes`, `rework`, `wrong`) map through the pre-registered
+    `yes_cutoff` (`accept` or `strict`); legacy `yes`/`no`/`unsure` stay valid under `accept`, and legacy `yes` is counted as
+    `unmapped` (excluded from denominators) under `strict`. Changing `yes_cutoff` after the sample was drawn (disagreeing
+    with `obs['sample_cutoff']` or conflicting cutoffs within a setup) flags `cutoff_mismatch=True` (`cutoff=mismatch` on `card.faithfulness`).
+
+    Design-E8 v3.8: when observations also carry judge answers (`judge_value`), judge rates (`judge_fp`, `judge_fn`), human-audit overlap
+    (`judge_audited`, `judge_agreed`, `judge_status`), and `judge_version` are computed SEPARATELY and never mixed into human rates."""
     observations = list(observations)
-    counts = Counter((o["setup"], o["grader"], _outcome(o)) for o in observations)
+    req_cutoff = validate_cutoff(yes_cutoff) if yes_cutoff is not None else None
     sampled = Counter(o["setup"] for o in observations)
+    sample_cutoffs: dict[str, set[str]] = defaultdict(set)
+    for o in observations:
+        sc = o.get("sample_cutoff")
+        if sc is not None and str(sc).strip():
+            sample_cutoffs[o["setup"]].add(str(sc).strip().lower())
+
+    setup_cutoff: dict[str, str] = {}
+    setup_cutoff_mismatch: dict[str, bool] = {}
+    for setup in sampled:
+        recorded = sample_cutoffs.get(setup, set())
+        if len(recorded) > 1:
+            setup_cutoff[setup] = req_cutoff or DEFAULT_CUTOFF
+            setup_cutoff_mismatch[setup] = True
+        elif len(recorded) == 1:
+            rec_c = next(iter(recorded))
+            if rec_c not in YES_CUTOFFS or (req_cutoff is not None and rec_c != req_cutoff):
+                setup_cutoff[setup] = req_cutoff or DEFAULT_CUTOFF
+                setup_cutoff_mismatch[setup] = True
+            else:
+                setup_cutoff[setup] = rec_c
+                setup_cutoff_mismatch[setup] = False
+        else:
+            setup_cutoff[setup] = req_cutoff or DEFAULT_CUTOFF
+            setup_cutoff_mismatch[setup] = False
+
+    counts = Counter((o["setup"], o["grader"], _outcome(o, cutoff=setup_cutoff[o["setup"]])) for o in observations)
+    level_counts: Counter = Counter()
+    has_4level: set[str] = set()
+    judge_counts: Counter = Counter()
+    judge_audited: Counter = Counter()
+    judge_agreed: Counter = Counter()
+    judge_versions: dict[str, set[str]] = defaultdict(set)
+    for o in observations:
+        setup = o["setup"]
+        c_eff = setup_cutoff[setup]
+        raw_v = str(o.get("value") or "").strip().lower()
+        if raw_v in GRADES_4LEVEL:
+            has_4level.add(setup)
+            if o["human"]:
+                level_counts[(setup, raw_v)] += 1
+        jv_raw = o.get("judge_value")
+        jv = map_to_binary(jv_raw, cutoff=c_eff)
+        if jv in ("yes", "no"):
+            judge_counts[(setup, o["grader"], jv)] += 1
+            if ver := o.get("judge_version"):
+                judge_versions[setup].add(str(ver))
+            hv = map_to_binary(o.get("value"), cutoff=c_eff)
+            if o["human"] and hv in ("yes", "no"):
+                judge_audited[setup] += 1
+                if hv == jv:
+                    judge_agreed[setup] += 1
     out = {}
     for setup in sorted(sampled):
         def c(grader: str, outcome: str) -> int:
             return counts[(setup, grader, outcome)]
         fp, fp_n = c("pass", "no"), c("pass", "yes") + c("pass", "no")
         fn, fn_n = c("fail", "yes"), c("fail", "yes") + c("fail", "no")
-        out[setup] = {
+        recorded_cutoffs = sample_cutoffs.get(setup, set())
+        cutoff_mismatch = setup_cutoff_mismatch[setup]
+        eff_setup_cutoff = "mismatch" if cutoff_mismatch else setup_cutoff[setup]
+        entry = {
             "sampled": sampled[setup], "human": fp_n + fn_n,
             "unsure": c("pass", "unsure") + c("fail", "unsure"),
             "unanswered": c("pass", "unanswered") + c("fail", "unanswered"),
@@ -280,16 +637,64 @@ def summarize(observations) -> dict[str, dict]:
             "fp": fp, "fp_n": fp_n, "fp_ci": clopper_pearson(fp, fp_n),
             "fn": fn, "fn_n": fn_n, "fn_ci": clopper_pearson(fn, fn_n),
         }
+        unmapped_n = c("pass", "unmapped") + c("fail", "unmapped")
+        if unmapped_n > 0:
+            entry["unmapped"] = unmapped_n
+        if setup in has_4level or yes_cutoff is not None or recorded_cutoffs:
+            entry["yes_cutoff"] = eff_setup_cutoff
+            entry["cutoff_mismatch"] = cutoff_mismatch
+            entry["levels"] = {g: level_counts[(setup, g)] for g in GRADES_4LEVEL}
+            entry.setdefault("unmapped", unmapped_n)
+        jfp = judge_counts[(setup, "pass", "no")]
+        jfp_n = judge_counts[(setup, "pass", "yes")] + jfp
+        jfn = judge_counts[(setup, "fail", "yes")]
+        jfn_n = judge_counts[(setup, "fail", "no")] + jfn
+        j_total = jfp_n + jfn_n
+        if j_total > 0:
+            vers = sorted(judge_versions[setup])
+            k_aud = judge_audited[setup]
+            entry.update({
+                "judge": j_total,
+                "judge_fp": jfp,
+                "judge_fp_n": jfp_n,
+                "judge_fp_ci": clopper_pearson(jfp, jfp_n),
+                "judge_fn": jfn,
+                "judge_fn_n": jfn_n,
+                "judge_fn_ci": clopper_pearson(jfn, jfn_n),
+                "judge_audited": k_aud,
+                "judge_agreed": judge_agreed[setup],
+                "judge_status": "audited" if k_aud > 0 else "not_audited",
+                "judge_version": vers[0] if len(vers) == 1 else ("mixed" if len(vers) > 1 else "unknown"),
+            })
+        out[setup] = entry
     return out
 
 
-def label_for_measurement(spark, F, *, dataset: str | None, trials_table: str, run_id: str) -> str | None:
+def label_for_measurement(
+    spark,
+    F,
+    *,
+    dataset: str | None,
+    trials_table: str,
+    run_id: str,
+    answers_table: str | None = None,
+    judge_scores_table: str | None = None,
+    yes_cutoff: str | None = None,
+) -> str | None:
     """card.faithfulness for the measurement run_id belongs to (see label_of). None when nothing was sampled or the runs don't share one
     suite digest."""
-    found = measurement_observations(spark, F, trials_table=trials_table, dataset=dataset, run_id=run_id)
+    found = measurement_observations(
+        spark,
+        F,
+        trials_table=trials_table,
+        dataset=dataset,
+        run_id=run_id,
+        answers_table=answers_table,
+        judge_scores_table=judge_scores_table,
+    )
     if not found["observations"] or found["suite_digest"] is None:
         return None
-    return label_of(summarize(found["observations"]))
+    return label_of(summarize(found["observations"], yes_cutoff=yes_cutoff))
 
 
 def pooled(observations) -> dict[str, dict]:
@@ -314,18 +719,42 @@ def label_of(summary: dict[str, dict]) -> str | None:
     """card.faithfulness: one group per setup, groups joined by " | ", keys joined by ";" in this order:
     setup, sampled (records), human (counted yes or no answers), unsure, unanswered, automated (non-human answers, never counted),
     fp=<false passes>/<grader-pass answers>, fp_ci=<lo>-<hi> (95% Clopper-Pearson, fractions; na when no answers),
-    fn=<false fails>/<grader-fail answers>, fn_ci=<lo>-<hi>. None (the label is omitted) when no attempt of the measurement was sampled;
-    a sampled but unanswered measurement reads human=0 with na intervals, so a pending review shows as pending."""
+    fn=<false fails>/<grader-fail answers>, fn_ci=<lo>-<hi>.
+    Design-E8 v3.8: when judge answers exist for a setup, appends judge, judge_fp, judge_fp_ci, judge_fn, judge_fn_ci,
+    judge_audited, judge_agreed, judge_status (not_audited|audited), judge_version. The 10 human keys remain byte-identical
+    and never mix judge answers. None (the label is omitted) when no attempt of the measurement was sampled."""
     if not summary:
         return None
     groups = []
     for setup in sorted(summary):
         s = summary[setup]
-        groups.append(";".join([
+        parts = [
             f"setup={_clean(setup)}", f"sampled={s['sampled']}", f"human={s['human']}", f"unsure={s['unsure']}",
             f"unanswered={s['unanswered']}", f"automated={s['automated']}", f"fp={s['fp']}/{s['fp_n']}", f"fp_ci={_ci(s['fp_ci'])}",
             f"fn={s['fn']}/{s['fn_n']}", f"fn_ci={_ci(s['fn_ci'])}",
-        ]))
+        ]
+        if "yes_cutoff" in s:
+            lv = s.get("levels") or {}
+            levels_str = "/".join(str(int(lv.get(g, 0))) for g in GRADES_4LEVEL)
+            parts.extend([
+                f"cutoff={_clean(str(s['yes_cutoff']))}",
+                f"levels={levels_str}",
+            ])
+        if s.get("unmapped", 0) > 0:
+            parts.append(f"unmapped={int(s['unmapped'])}")
+        if s.get("judge", 0) > 0:
+            parts.extend([
+                f"judge={s['judge']}",
+                f"judge_fp={s['judge_fp']}/{s['judge_fp_n']}",
+                f"judge_fp_ci={_ci(s.get('judge_fp_ci'))}",
+                f"judge_fn={s['judge_fn']}/{s['judge_fn_n']}",
+                f"judge_fn_ci={_ci(s.get('judge_fn_ci'))}",
+                f"judge_audited={s['judge_audited']}",
+                f"judge_agreed={s['judge_agreed']}",
+                f"judge_status={_clean(str(s.get('judge_status') or 'not_audited'))}",
+                f"judge_version={_clean(str(s.get('judge_version') or 'unknown'))}",
+            ])
+        groups.append(";".join(parts))
     return " | ".join(groups)
 
 
@@ -344,6 +773,9 @@ def main() -> None:
     p.add_argument("--volume", required=True, help="/Volumes/<catalog>/cap_evals/harbor_runs")
     p.add_argument("--code-dir", required=True, help="evals/harbor, for the task folders and the cap_harbor package")
     p.add_argument("--dataset", required=True, help="<catalog>.cap_evals.faithfulness_review")
+    p.add_argument("--answers-table", default="", help="Optional <catalog>.cap_evals.faithfulness_answers (default: sibling of --dataset)")
+    p.add_argument("--enqueue-managed-queue", choices=("true", "false"), default="true",
+                   help="Also enqueue new records into the legacy MLflow managed Review Queue (set false once /review is active)")
     p.add_argument("--experiment", required=True)
     p.add_argument("--reviewers", default="", help="Comma-separated users assigned to the review queue")
     p.add_argument("--per-cell", type=int, default=PER_CELL, help="Attempts per setup x grader cell (default 20)")
@@ -396,7 +828,8 @@ def main() -> None:
     sampled, cells = sample_cells(eligible, setups, a.per_cell, seed)
 
     # A sampled attempt already in the dataset keeps its record and any answer: a re-run with the same seed queues only the new ones.
-    existing = read_records(spark, F, a.dataset, [att["sample_key"] for att in sampled])
+    answers_table = a.answers_table or None
+    existing = read_records(spark, F, a.dataset, [att["sample_key"] for att in sampled], answers_table=answers_table)
     new = [att for att in sampled if att["sample_key"] not in existing]
     report = {
         "run_id": a.run_id, "comparison_id": comparison_id, "suite_digest": next(iter(digests)), "per_cell": a.per_cell, "seed": seed,
@@ -417,19 +850,29 @@ def main() -> None:
         mlflow.set_tracking_uri("databricks")
         experiment_id = mlflow.set_experiment(a.experiment).experiment_id
         dataset = dataset_for(a.dataset, experiment_id, spark, reviewers)
-        added, n, queues = enqueue_value_sample_batched(
-            dataset, records, [att["sample_key"] for att in new], experiment_id, reviewers,
-            base_queue_name=QUEUE, key="sample_key", questions=QUESTIONS,
-        ) if new else (0, 0, [])
+        if not new:
+            added, n, queues = 0, 0, []
+        elif a.enqueue_managed_queue == "true":
+            added, n, queues = enqueue_value_sample_batched(
+                dataset, records, [att["sample_key"] for att in new], experiment_id, reviewers,
+                base_queue_name=QUEUE, key="sample_key", questions=QUESTIONS,
+            )
+        else:
+            dataset.merge_records(records)
+            added, n, queues = 0, len(records), []
         report["queued"] = {"items": added, "records": n, "queues": [{"name": q, "queue_id": qid, "items": c} for q, qid, c in queues]}
         manifest_dir = volume / a.run_id / "faithfulness"
         manifest_dir.mkdir(parents=True, exist_ok=True)
         (manifest_dir / "sample_manifest.json").write_text(json.dumps(report, indent=2, sort_keys=True, default=str) + "\n", encoding="utf-8")
 
     if a.pool_run_ids.split():
-        observations = measurement_observations(spark, F, trials_table=a.trials_table, dataset=a.dataset, run_id=a.run_id)["observations"]
+        observations = measurement_observations(
+            spark, F, trials_table=a.trials_table, dataset=a.dataset, run_id=a.run_id, answers_table=answers_table
+        )["observations"]
         for other in a.pool_run_ids.split():
-            observations += measurement_observations(spark, F, trials_table=a.trials_table, dataset=a.dataset, run_id=other)["observations"]
+            observations += measurement_observations(
+                spark, F, trials_table=a.trials_table, dataset=a.dataset, run_id=other, answers_table=answers_table
+            )["observations"]
         report["pooled"] = pooled(observations)
     print(json.dumps(report, indent=2, sort_keys=True, default=str))
 

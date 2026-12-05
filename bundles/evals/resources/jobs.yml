@@ -391,9 +391,11 @@ resources:
               - ${var.catalog}.cap_evals.harbor_integrity
               - --review-dataset
               - ${var.catalog}.cap_evals.integrity_review
-              # Report only (WP2.1): card.faithfulness summarises the people's answers on the run's measurement; no verdict reads it.
+              # Report only (WP2.1 + Release Y): card.faithfulness merges human answers from faithfulness_review and faithfulness_answers; no verdict reads it.
               - --faithfulness-dataset
               - ${var.catalog}.cap_evals.faithfulness_review
+              - --faithfulness-answers-table
+              - ${var.catalog}.cap_evals.faithfulness_answers
               - --trigger
               - "{{job.trigger.type}}"
               - --experiment
@@ -1436,3 +1438,63 @@ resources:
               - --review-dataset=${var.catalog}.cap_evals.integrity_review
               - --code-dir=@kit/evals/harbor
               - --volume-root=/Volumes/${var.catalog}/cap_evals/benchmark_sessions
+
+    cap_judge_score:
+      name: cap-judge-score
+      email_notifications: *on_failure_email
+      description: >-
+        Report-only LLM judge scorer (WP3.1 + WP3.6 + WP3.2, evals/harbor/cap_harbor/judge.py). Judges are optional,
+        off by default (enabled defaults to false, dry_run defaults to true), and report-only: gate.py's verdict ladder
+        never reads cap_evals.judge_scores. Calls <catalog>.cap_gateway.cap_judge at temperature 0, strips setup/model/run
+        identifiers, runs injection canaries first (blocking any judge version that passes a canary), marks records missing
+        image/PDF content as not_judgeable (gap 50), and refreshes <catalog>.cap_evals.judge_labels. Manual only.
+      run_as:
+        service_principal_name: ${var.eval_application_id}
+      max_concurrent_runs: 1
+      parameters:
+        - name: source
+          default: "faithfulness_review"
+        - name: question
+          default: "faithfulness_verdict"
+        - name: judge_name
+          default: "faithfulness_default"
+        - name: question_prompt
+          default: ""
+        - name: yes_cutoff
+          default: "accept"
+        - name: limit
+          default: "50"
+        - name: enabled
+          default: "false"
+        - name: dry_run
+          default: "true"
+        - name: sync_labels_view
+          default: "true"
+      environments:
+        - environment_key: harbor
+          spec: *harbor_env
+      tasks:
+        - task_key: judge_score
+          environment_key: harbor
+          max_retries: 0
+          disable_auto_optimization: true
+          timeout_seconds: 1800
+          python_wheel_task:
+            package_name: cap_kit_evals
+            entry_point: run
+            parameters:
+              - evals/harbor/cap_harbor/judge.py
+              - --code-dir
+              - "@kit/evals/harbor"
+              - --catalog
+              - ${var.catalog}
+              - --source={{job.parameters.source}}
+              - --question={{job.parameters.question}}
+              - --judge-name={{job.parameters.judge_name}}
+              - --question-prompt={{job.parameters.question_prompt}}
+              - --yes-cutoff={{job.parameters.yes_cutoff}}
+              - --scores-table=${var.catalog}.cap_evals.judge_scores
+              - --limit={{job.parameters.limit}}
+              - --enabled={{job.parameters.enabled}}
+              - --dry-run={{job.parameters.dry_run}}
+              - --sync-labels-view={{job.parameters.sync_labels_view}}

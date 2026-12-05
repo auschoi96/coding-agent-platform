@@ -543,3 +543,134 @@ def test_the_jobs_yml_job_and_gate_arguments_are_wired():
     for gate in gates:
         args = gate["python_wheel_task"]["parameters"]
         assert args[args.index("--faithfulness-dataset") + 1] == "${var.catalog}.cap_evals.faithfulness_review"
+        assert args[args.index("--faithfulness-answers-table") + 1] == "${var.catalog}.cap_evals.faithfulness_answers"
+
+
+# ---- Release Y dual-store merge (faithfulness_review + faithfulness_answers) & legacy strict mapping ----
+
+def test_dual_store_merge_latest_per_reviewer_wins_across_stores():
+    """One answer per (sample_key, reviewer): the latest timestamp wins across BOTH faithfulness_review and faithfulness_answers."""
+    k1, k2 = fa.sample_key("t-merge-1"), fa.sample_key("t-merge-2")
+    tables = {
+        "cat.cap_evals.faithfulness_review": [
+            {
+                "inputs": json.dumps({"sample_key": k1, "queued_at": "2026-12-04T00:00:00+00:00"}),
+                "expectations": json.dumps({fa.QUESTION: {"value": "no", "answered_by": "human:alice", "answered_at": "2026-12-04T01:00:00+00:00"}}),
+            },
+            {
+                "inputs": json.dumps({"sample_key": k2, "queued_at": "2026-12-04T00:00:00+00:00"}),
+                "expectations": json.dumps({fa.QUESTION: {"value": "yes", "answered_by": "human:bob", "answered_at": "2026-12-05T10:00:00+00:00"}}),
+            },
+        ],
+        "cat.cap_evals.faithfulness_answers": [
+            # Alice updates her answer later in /review -> answers table wins for k1.
+            {
+                "sample_key": k1, "event_kind": "answer", "level": "as_is",
+                "answered_by": "human:alice", "answered_at": "2026-12-05T02:00:00+00:00",
+            },
+            # Bob answered earlier in /review, later updated in dataset -> dataset wins for k2.
+            {
+                "sample_key": k2, "event_kind": "answer", "level": "rework",
+                "answered_by": "human:bob", "answered_at": "2026-12-04T02:00:00+00:00",
+            },
+            # Skip event is ignored even if it has a later timestamp.
+            {
+                "sample_key": k1, "event_kind": "skip", "level": None,
+                "answered_by": "human:carol", "answered_at": "2026-12-06T00:00:00+00:00",
+            },
+        ],
+    }
+    # Auto-derives cat.cap_evals.faithfulness_answers from cat.cap_evals.faithfulness_review
+    got = fa.read_records(_spark(tables), F, "cat.cap_evals.faithfulness_review", [k1, k2])
+    assert got[k1]["value"] == "as_is" and got[k1]["answered_by"] == "human:alice" and got[k1]["source"] == "answers"
+    assert got[k2]["value"] == "yes" and got[k2]["answered_by"] == "human:bob" and got[k2]["source"] == "dataset"
+
+
+def test_dual_store_merge_person_always_beats_judge_and_decisive_beats_unsure():
+    """A human answer always outranks a newer judge answer; a second human's decisive level beats an earlier human unsure."""
+    k_judge, k_second = fa.sample_key("t-judge"), fa.sample_key("t-second")
+    tables = {
+        "ds": [
+            {
+                "inputs": json.dumps({"sample_key": k_judge, "queued_at": "2026-12-04T00:00:00+00:00"}),
+                "expectations": json.dumps({fa.QUESTION: {"value": "wrong", "answered_by": "judge:faithfulness@abc123", "answered_at": "2026-12-06T00:00:00+00:00"}}),
+            },
+            {
+                "inputs": json.dumps({"sample_key": k_second, "queued_at": "2026-12-04T00:00:00+00:00"}),
+                "expectations": "{}",
+            },
+        ],
+        "ans": [
+            # Human answered earlier than judge -> human STILL wins.
+            {
+                "sample_key": k_judge, "event_kind": "answer", "level": "small_fixes",
+                "answered_by": "human:alice", "answered_at": "2026-12-05T01:00:00+00:00",
+            },
+            # Reviewer A says unsure, Reviewer B resolves with rework -> B's decisive answer wins.
+            {
+                "sample_key": k_second, "event_kind": "answer", "level": "unsure",
+                "answered_by": "human:alice", "answered_at": "2026-12-05T01:00:00+00:00",
+            },
+            {
+                "sample_key": k_second, "event_kind": "answer", "level": "rework",
+                "answered_by": "human:bob", "answered_at": "2026-12-05T02:00:00+00:00",
+            },
+        ],
+    }
+    got = fa.read_records(_spark(tables), F, "ds", [k_judge, k_second], answers_table="ans")
+    assert got[k_judge]["value"] == "small_fixes" and got[k_judge]["answered_by"] == "human:alice"
+    assert got[k_second]["value"] == "rework" and got[k_second]["answered_by"] == "human:bob"
+
+
+def test_legacy_yes_maps_to_yes_under_accept_and_unmapped_excluded_under_strict():
+    """Legacy binary 'yes' counts as yes under 'accept', and is excluded as 'unmapped' under 'strict' with the count shown on card.faithfulness."""
+    assert fa.map_to_binary("yes", cutoff="accept") == "yes"
+    assert fa.map_to_binary("no", cutoff="accept") == "no"
+    assert fa.map_to_binary("yes", cutoff="strict") == "unmapped"
+    assert fa.map_to_binary("no", cutoff="strict") == "no"
+    assert fa.map_to_binary("as_is", cutoff="strict") == "yes"
+    assert fa.map_to_binary("small_fixes", cutoff="strict") == "no"
+
+    observations = [
+        obs("current", "pass", "yes", i=0),          # legacy yes -> unmapped under strict!
+        obs("current", "pass", "as_is", i=1),        # strict yes
+        obs("current", "pass", "small_fixes", i=2),  # strict no (fp)
+        obs("current", "fail", "no", i=3),           # legacy no -> strict no
+        obs("current", "fail", "wrong", i=4),        # strict no
+    ]
+    s_accept = fa.summarize(observations, yes_cutoff="accept")["current"]
+    assert s_accept["human"] == 5 and s_accept["unmapped"] == 0 and (s_accept["fp"], s_accept["fp_n"]) == (0, 3)
+    lbl_accept = fa.label_of({"current": s_accept})
+    assert "cutoff=accept;levels=1/1/0/1" in lbl_accept and "unmapped=" not in lbl_accept
+
+    s_strict = fa.summarize(observations, yes_cutoff="strict")["current"]
+    assert s_strict["human"] == 4 and s_strict["unmapped"] == 1
+    assert (s_strict["fp"], s_strict["fp_n"]) == (1, 2)  # legacy yes excluded from fp_n!
+    assert (s_strict["fn"], s_strict["fn_n"]) == (0, 2)  # legacy no + wrong both counted as no
+    lbl_strict = fa.label_of({"current": s_strict})
+    assert "cutoff=strict;levels=1/1/0/1;unmapped=1" in lbl_strict
+
+
+def test_main_enqueue_managed_queue_false_merges_records_without_queueing(tmp_path, monkeypatch, capsys):
+    """When --enqueue-managed-queue=false, blind records are written to faithfulness_review for /review without queueing to the legacy managed queue."""
+    from cap_harbor import review as review_module
+    from cap_harbor import session_review as session_review_module
+
+    monkeypatch.setenv("MLFLOW_DATABRICKS_ENDPOINT_HTTP_RETRY_TIMEOUT", "60")
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    volume, code, trials = _job_fixture(tmp_path)
+    _fake_pyspark(monkeypatch, _spark({"t": trials}))
+    monkeypatch.setitem(sys.modules, "mlflow", SimpleNamespace(set_tracking_uri=lambda uri: None,
+                                                              set_experiment=lambda name: SimpleNamespace(experiment_id="e1")))
+    ds = _FakeDataset()
+    monkeypatch.setattr(review_module, "dataset_for", lambda name, experiment_id, spark, reviewers: ds)
+
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("enqueue_value_sample_batched must not run when --enqueue-managed-queue=false")
+
+    monkeypatch.setattr(session_review_module, "enqueue_value_sample_batched", fail_if_called)
+    monkeypatch.setattr(sys, "argv", _argv(volume, code, "--enqueue-managed-queue", "false"))
+    fa.main()
+    report = json.loads(capsys.readouterr().out)
+    assert report["queued"] == {"items": 0, "records": 2, "queues": []}
+    assert len(ds._rows) == 2

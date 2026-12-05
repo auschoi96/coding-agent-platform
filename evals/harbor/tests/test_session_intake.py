@@ -461,7 +461,10 @@ def test_storage_infra_grants_mutability_and_schema_parity(tmp_path):
     assert "grants" not in bs
 
     tf = (REPO_ROOT / "infra" / "terraform" / "workspace" / "eval_results.tf").read_text(encoding="utf-8")
-    block = tf[tf.index('resource "databricks_sql_table" "benchmark_examples"'):]
+    start = tf.index('resource "databricks_sql_table" "benchmark_examples"')
+    rest = tf[start:]
+    next_section = rest.find("\n# ---- ")
+    block = rest[:next_section] if next_section != -1 else rest
     assert "prevent_destroy = true" in block
     assert "delta.appendOnly" not in block
     assert 'resource "databricks_grant" "benchmark_examples_eval"' in block
@@ -1311,7 +1314,9 @@ def test_ingest_example_registers_active_row_in_benchmark_examples_and_rolls_bac
     assert len(spark.examples) == 1
     row = spark.examples[0]
     tf = (REPO_ROOT / "infra" / "terraform" / "workspace" / "eval_results.tf").read_text(encoding="utf-8")
-    tf_cols = re.findall(r'column\s*\{\s*name\s*=\s*"([^"]+)"', tf[tf.index('resource "databricks_sql_table" "benchmark_examples"'):])
+    rest = tf[tf.index('resource "databricks_sql_table" "benchmark_examples"'):]
+    table_block = rest[:rest.index("\n}\n") + 3]
+    tf_cols = re.findall(r'column\s*\{\s*name\s*=\s*"([^"]+)"', table_block)
     assert list(row.keys()) == tf_cols
     meta = json.loads((vol / "ex-reg-01" / "metadata.json").read_text(encoding="utf-8"))
     assert row == meta
