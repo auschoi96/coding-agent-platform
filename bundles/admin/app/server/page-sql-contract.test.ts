@@ -1568,4 +1568,94 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       expect(block).toMatch(new RegExp(`\\b${col}:`));
     }
   });
+
+  it('M17 12:22Z guard: review adapter SQL columns on cap_evals.faithfulness_review match producer-verified MLflow eval dataset columns from value_*.obo.sql and evals/harbor/cap_harbor', () => {
+    // Derive the verified MLflow eval dataset table columns strictly from producer sources in the repo
+    // (X's live-verified `value_*.obo.sql` queries, Python dataset producers, and m6 live evidence — never a hardcoded constant).
+    const statusSql = stripSqlComments(
+      fs.readFileSync(path.join(QUERIES_DIR, 'value_sample_review_status.obo.sql'), 'utf8')
+    );
+    const outcomesSql = stripSqlComments(
+      fs.readFileSync(path.join(QUERIES_DIR, 'value_session_outcomes.obo.sql'), 'utf8')
+    );
+    const reviewPendingSql = stripSqlComments(
+      fs.readFileSync(path.join(QUERIES_DIR, 'review_pending.obo.sql'), 'utf8')
+    );
+    const reviewPy = fs.readFileSync(path.join(REPO_ROOT, 'evals/harbor/cap_harbor/review.py'), 'utf8');
+    const m6Evidence = fs.readFileSync(path.join(REPO_ROOT, 'docs/evidence/m6-integrity.md'), 'utf8');
+
+    const producerCols = new Set<string>();
+    const statusOrderCol = /PARTITION\s+BY\s+get_json_object\s*\(\s*inputs[\s\S]*?ORDER\s+BY\s+([a-z_]+)\s+DESC/i.exec(
+      statusSql
+    )?.[1];
+    const outcomesOrderCol =
+      /PARTITION\s+BY\s+get_json_object\s*\(\s*inputs[\s\S]*?ORDER\s+BY\s+([a-z_]+)\s+DESC/i.exec(outcomesSql)?.[1];
+    expect(statusOrderCol).toBeTruthy();
+    expect(outcomesOrderCol).toBe(statusOrderCol);
+    expect(statusOrderCol).toBe('last_update_time');
+    producerCols.add(statusOrderCol!);
+
+    for (const sql of [statusSql, outcomesSql, reviewPendingSql]) {
+      for (const m of sql.matchAll(/\bget_json_object\s*\(\s*([a-z_]+)\s*,/gi)) {
+        producerCols.add(m[1].toLowerCase());
+      }
+    }
+    if (/SELECT\s+expectations\s*,\s*create_time\b/i.test(reviewPendingSql)) {
+      producerCols.add('expectations');
+      producerCols.add('create_time');
+    }
+    for (const m of reviewPy.matchAll(/rec\["(dataset_record_id)"\]/g)) {
+      producerCols.add(m[1]);
+    }
+    if (m6Evidence.includes('`last_updated_by`')) {
+      producerCols.add('last_updated_by');
+    }
+
+    const adapterSrc = fs.readFileSync(path.resolve(__dirname, 'review/adapter.ts'), 'utf8');
+    expect(adapterSrc).not.toContain('last_updated_time');
+
+    // Extract every SQL template literal in adapter.ts that queries `${this.reviewTable}`
+    const reviewQueries = [...adapterSrc.matchAll(/`(\s*SELECT[^`]*FROM\s+\$\{this\.reviewTable\}[^`]*)`/g)].map(
+      (m) => m[1]
+    );
+    expect(reviewQueries.length).toBeGreaterThanOrEqual(2);
+
+    const SQL_IGNORE = new Set([
+      'select',
+      'from',
+      'where',
+      'order',
+      'by',
+      'desc',
+      'asc',
+      'limit',
+      'as',
+      'cast',
+      'string',
+      'get_json_object',
+    ]);
+    for (const q of reviewQueries) {
+      expect(q).toContain(statusOrderCol!);
+      const cleaned = q
+        .replace(/\$\{this\.reviewTable\}/g, '')
+        .replace(/'[^']*'/g, '')
+        .replace(/:[a-z_][a-z0-9_]*/gi, '');
+      const selectPart = /\bSELECT\s+([\s\S]*?)\bFROM\b/i.exec(cleaned)?.[1] ?? '';
+      const orderPart = /\bORDER\s+BY\s+([\s\S]*?)(?:\bLIMIT\b|$)/i.exec(cleaned)?.[1] ?? '';
+      const referenced = new Set<string>();
+      for (const fragment of [selectPart, orderPart]) {
+        for (const tok of fragment.matchAll(/\b([a-z_][a-z0-9_]*)\b/gi)) {
+          const id = tok[1].toLowerCase();
+          if (!SQL_IGNORE.has(id)) referenced.add(id);
+        }
+      }
+      expect(referenced.size).toBeGreaterThanOrEqual(3);
+      for (const col of referenced) {
+        expect(
+          producerCols.has(col),
+          `adapter.ts reviewTable query references "${col}", which is not in producer-verified MLflow eval dataset columns [${[...producerCols].sort().join(', ')}]`
+        ).toBe(true);
+      }
+    }
+  });
 });

@@ -137,7 +137,7 @@ function createOboSqlHarness(): ContractHarness {
     }),
     expectations: '{}',
     last_updated_by: 'cap-eval',
-    last_updated_time: item.queuedAt,
+    last_update_time: item.queuedAt,
   }));
 
   const answerTable: Array<(string | null)[]> = [];
@@ -155,12 +155,15 @@ function createOboSqlHarness(): ContractHarness {
       return Promise.reject(err);
     }
     if (statement.includes('FROM prod_cat.cap_evals.faithfulness_review')) {
+      // M17 12:22Z defect guard: MLflow eval dataset tables use `last_update_time` (never `last_updated_time`).
+      expect(statement).toContain('last_update_time');
+      expect(statement).not.toContain('last_updated_time');
       if (params.sample_key) {
         const hit = reviewRows.find((r) => r.sample_key === params.sample_key);
-        return Promise.resolve(hit ? [[hit.expectations, hit.last_updated_by, hit.last_updated_time]] : []);
+        return Promise.resolve(hit ? [[hit.expectations, hit.last_updated_by, hit.last_update_time]] : []);
       }
       return Promise.resolve(
-        reviewRows.map((r) => [r.dataset_record_id, r.inputs, r.expectations, r.last_updated_by, r.last_updated_time])
+        reviewRows.map((r) => [r.dataset_record_id, r.inputs, r.expectations, r.last_updated_by, r.last_update_time])
       );
     }
     if (statement.includes('FROM prod_cat.cap_evals.faithfulness_answers')) {

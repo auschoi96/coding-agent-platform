@@ -161,7 +161,7 @@ function parseLegacyExpectationEvents(
   queue: string,
   expectationsJson: string | null,
   lastUpdatedBy: string | null,
-  lastUpdatedTime: string | null
+  lastUpdateTime: string | null
 ): StoredReviewAnswerEvent[] {
   const exp = safeJsonParse(expectationsJson);
   if (!exp) return [];
@@ -170,7 +170,7 @@ function parseLegacyExpectationEvents(
 
   let level: LegacyOrCurrentAnswerValue | null = null;
   let answeredBy = lastUpdatedBy ? normalizeHumanIdentity(lastUpdatedBy) : '';
-  let answeredAt = lastUpdatedTime ?? '';
+  let answeredAt = lastUpdateTime ?? '';
   let sittingId = 'legacy';
   let note: string | null = null;
   let secondsOnItem: number | null = null;
@@ -397,7 +397,7 @@ ORDER BY answered_at ASC, answer_id ASC`.trim();
 SELECT
   expectations,
   last_updated_by,
-  CAST(last_updated_time AS STRING) AS last_updated_time
+  CAST(last_update_time AS STRING) AS last_update_time
 FROM ${this.reviewTable}
 WHERE get_json_object(inputs, '$.sample_key') = :sample_key
 LIMIT 1`.trim();
@@ -509,9 +509,9 @@ SELECT
   inputs,
   expectations,
   last_updated_by,
-  CAST(last_updated_time AS STRING) AS last_updated_time
+  CAST(last_update_time AS STRING) AS last_update_time
 FROM ${this.reviewTable}
-ORDER BY last_updated_time DESC
+ORDER BY last_update_time DESC
 LIMIT 500`.trim();
 
       const answersSql = `
