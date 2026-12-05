@@ -706,6 +706,7 @@ def test_jobs_yml_cap_plan_suite_runs_as_the_eval_sp_on_the_harbor_env_and_passe
     assert task["environment_key"] == "harbor"
     args = task["python_wheel_task"]["parameters"]
     assert args[0] == "evals/harbor/cap_harbor/plan_suite.py" and args[1:3] == ["--job", "decide"]
+    assert "--trials-table=${var.catalog}.cap_evals.harbor_trial_usage" in args
     flags = {
         "run_id": "--run-id", "suite_name": "--suite-name", "sample_manifest_path": "--sample-manifest", "pool": "--pool",
         "target_gain": "--target-gain", "margin": "--margin", "margin_rationale": "--margin-rationale", "power": "--power",
@@ -934,3 +935,116 @@ def test_wp06_plan_safe_emits_a_safe_claim_record_with_the_same_draw_hash():
     assert ps.check_launch_record(rec, achieved_tasks=rec["planned_tasks"], measure="pass_rate", claim="safe", margin=0.10,
                                   attempts=5, sample_seed="seed-wp06", window_start=WP06_START, window_end=WP06_END)["plan_check"] == (
         f"ok:{rec['planned_tasks']}/{rec['planned_tasks']}")
+
+
+def test_t5_calibration_rows_without_destination_models_raise_clear_usage_view_error(tmp_path: Path):
+    """Fix #1: cap_evals.harbor_trials has no destination_models column (only cap_evals.harbor_trial_usage does).
+    Passing Row-like objects lacking destination_models fails with a clear ValueError instead of an AttributeError,
+    while gate.primary_models handles missing destination_models defensively."""
+    from types import SimpleNamespace
+
+    import gate
+
+    code = _own_suite_profile(tmp_path / "harbor")
+    trials_table_row = SimpleNamespace(
+        run_id="job-1",
+        trial_id="t1",
+        task_name="task-a",
+        suite="envs/dev/suites/own-work.yaml",
+        reward=1.0,
+        reward_valid=True,
+        exception_type=None,
+    )
+    assert not hasattr(trials_table_row, "destination_models")
+    assert gate.primary_models([trials_table_row]) == {}
+    with pytest.raises(ValueError, match="harbor_trial_usage"):
+        ps.calibration_counts_from_rows([trials_table_row], run_id="job-1", suite_name="own-work", code_dir=str(code))
+
+
+def test_t5_optional_numeric_flags_accept_empty_and_whitespace_defaults():
+    """Fix #2: cap-plan-suite passes default empty strings like --target-gain=; optional numeric flags parse them as None."""
+    p = ps.build_parser()
+    ns = p.parse_args([
+        "--job", "decide",
+        "--pool=WL93",
+        "--target-gain=",
+        "--c=   ",
+        "--budget-trials-per-arm=",
+        "--margin=0.10",
+        "--power=0.80",
+        "--k=5",
+    ])
+    assert ns.target_gain is None
+    assert ns.c is None
+    assert ns.budget_trials_per_arm is None
+    ns_vals = p.parse_args(["--job", "decide", "--target-gain=0.05", "--c=0.4", "--budget-trials-per-arm=500"])
+    assert ns_vals.target_gain == pytest.approx(0.05)
+    assert ns_vals.c == pytest.approx(0.4)
+    assert ns_vals.budget_trials_per_arm == 500
+
+
+def test_t5_stand_in_preview_record_is_not_launchable_in_check_launch_and_adopt(tmp_path: Path):
+    """Fix #3: a stand-in preview plan_record (from_stand_in_pool=True, planned_tasks=None) must produce
+    mismatch:record on claimed runs (never ok:<n>/None), stay unplanned without a claim, and be refused by
+    check_draw_against_record / adopt_benchmark even when preview_only is omitted."""
+    from cap_harbor import adopt_benchmark
+
+    preview = _wp06_preview()
+    stand_in_rec = preview["plan_record"]
+    assert ps.verify_plan_record(stand_in_rec) == []
+    assert not ps.is_launchable(stand_in_rec)
+
+    claimed = ps.check_launch_record(
+        stand_in_rec,
+        measure="pass_rate",
+        claim="better",
+        margin=0.10,
+        attempts=5,
+        sample_seed="seed-wp06",
+        window_start=WP06_START,
+        window_end=WP06_END,
+        achieved_tasks=10,
+    )
+    assert claimed["plan_check"] == "mismatch:record"
+    assert "record" in claimed["mismatch"]
+    assert "None" not in claimed["plan_check"]
+
+    unclaimed = ps.check_launch_record(
+        stand_in_rec,
+        measure="pass_rate",
+        claim=None,
+        margin=0.10,
+        attempts=5,
+        sample_seed="seed-wp06",
+        window_start=WP06_START,
+        window_end=WP06_END,
+        achieved_tasks=10,
+    )
+    assert unclaimed["plan_check"] == "unplanned"
+
+    digest = stand_in_rec["draw_hash"]
+    manifest = {**WP06_MANIFEST, "pre_registration_digest": digest}
+    problems = ps.check_draw_against_record(stand_in_rec, manifest, pre_registration_digest=digest)
+    assert any("not launchable" in msg for msg in problems)
+
+    export_path = tmp_path / "ranked_manifest.json"
+    export_path.write_text(json.dumps({"suite_name": "org-val", "sample_manifest": manifest}), encoding="utf-8")
+    plan_path = tmp_path / "crafted_plan.json"
+    plan_path.write_text(
+        json.dumps({
+            "job": "decide",
+            "suite_name": "org-val",
+            "profile_fields": {
+                "margin": 0.10,
+                "margin_rationale": "Pre-registered 10-point bound.",
+                "target_gain": 0.05,
+                "power": 0.80,
+                "pre_registration_digest": digest,
+                "anchors": [],
+                "plan_record": stand_in_rec,
+            },
+        }),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="not launchable"):
+        adopt_benchmark._resolve_value_profile_inputs(export_path, plan_path, "org-val")

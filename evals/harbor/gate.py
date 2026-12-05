@@ -1594,8 +1594,9 @@ def primary_models(rows) -> dict[str, str]:
     fallback. Per run, because a change of the service's primary model is itself something the gate compares."""
     singles = defaultdict(Counter)
     for r in rows:
-        if r.destination_models and len(r.destination_models) == 1:
-            singles[r.run_id][r.destination_models[0]] += 1
+        dests = getattr(r, "destination_models", None)
+        if dests and len(dests) == 1:
+            singles[r.run_id][dests[0]] += 1
     return {run: c.most_common(1)[0][0] for run, c in singles.items()}
 
 

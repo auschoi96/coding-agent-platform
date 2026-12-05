@@ -1369,8 +1369,8 @@ resources:
       description: >-
         Sizes a value suite and writes its plan (evals/harbor/cap_harbor/plan_suite.py --job decide). No model tokens, and it reads tables
         only. With run_id empty it sizes from the named stand-in pool and labels the plan preview_only, which adopt refuses: use it to
-        pre-register. With run_id set to a calibration run (job-<id>) it counts that run's per-task passes from cap_evals.harbor_trials the
-        way gate.py does (hacks from harbor_integrity and integrity_review, fallback trials and canaries left out) and writes the plan
+        pre-register. With run_id set to a calibration run (job-<id>) it counts that run's per-task passes from cap_evals.harbor_trial_usage
+        the way gate.py does (hacks from harbor_integrity and integrity_review, fallback trials and canaries left out) and writes the plan
         JSON to value_plan_path under /Volumes/<catalog>/cap_evals/benchmark_sessions, which cap-draft-change's value_plan_path reads.
       run_as:
         service_principal_name: ${var.eval_application_id}
@@ -1431,7 +1431,7 @@ resources:
               - --frame-start={{job.parameters.frame_start}}
               - --frame-end={{job.parameters.frame_end}}
               - --out={{job.parameters.value_plan_path}}
-              - --trials-table=${var.catalog}.cap_evals.harbor_trials
+              - --trials-table=${var.catalog}.cap_evals.harbor_trial_usage
               - --integrity-table=${var.catalog}.cap_evals.harbor_integrity
               - --review-dataset=${var.catalog}.cap_evals.integrity_review
               - --code-dir=@kit/evals/harbor

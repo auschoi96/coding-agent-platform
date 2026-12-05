@@ -551,7 +551,7 @@ def check_launch_record(
         if (window_start, window_end) != (frame.get("start"), frame.get("end")):
             mismatch.append("frame")
     problems = verify_plan_record(record)
-    if problems:
+    if problems or not is_launchable(record):
         mismatch.append("record")
     mismatch = [field for field in PLAN_MISMATCH_ORDER if field in mismatch]
     planned = record.get("planned_tasks")
@@ -568,8 +568,11 @@ def check_launch_record(
 
 def check_draw_against_record(record: dict[str, Any], manifest: dict[str, Any], *, pre_registration_digest: str) -> list[str]:
     """What stops a value plan's record from matching the draw it was adopted with (empty when it does): the draw row's digest is the
-    record's draw hash, the sample seed matches, and the window the draw framed on is the record's frame."""
+    record's draw hash, the record is launchable (sized from calibration counts, not a stand-in pool), the sample seed matches, and the
+    window the draw framed on is the record's frame."""
     problems = list(verify_plan_record(record))
+    if not problems and not is_launchable(record):
+        problems.append("the plan record is not launchable (sized from a stand-in pool or missing sizing)")
     if pre_registration_digest != record.get("draw_hash"):
         problems.append("pre_registration_digest is not the record's draw hash")
     draw_digest = manifest.get("pre_registration_digest")
@@ -1421,7 +1424,12 @@ def calibration_counts_from_rows(
     if not isinstance(run_id, str) or not RUN_ID_RE.fullmatch(run_id):
         raise ValueError(f"invalid run_id {run_id!r}: expected job-<id>")
     if not rows:
-        raise ValueError(f"no trials for run {run_id} in harbor_trials: check the run ID")
+        raise ValueError(f"no trials for run {run_id} in harbor_trial_usage: check the run ID")
+    if any(not hasattr(r, "destination_models") for r in rows):
+        raise ValueError(
+            "calibration rows must come from cap_evals.harbor_trial_usage "
+            "(missing destination_models column; pass the usage view so fallback trials are excluded)"
+        )
     suites = sorted({str(r.suite) for r in rows})
     suite_path = Path(suites[0]) if len(suites) == 1 else None
     if suite_path is None or suite_path.name != f"{suite_name}.yaml" or suite_path.parent.name != "suites":
@@ -1430,7 +1438,8 @@ def calibration_counts_from_rows(
     primary = gate.primary_models(rows)
 
     def fell_back(r: Any) -> bool:
-        return bool(r.destination_models) and (len(r.destination_models) > 1 or r.destination_models[0] != primary.get(r.run_id))
+        dests = getattr(r, "destination_models", None)
+        return bool(dests) and (len(dests) > 1 or dests[0] != primary.get(r.run_id))
 
     kept = [r for r in rows if ((r.reward_valid and r.reward is not None) or gate.agent_failed(r)) and not fell_back(r)]
     per_task = gate.per_task(kept, frozenset(hacked))
@@ -1480,6 +1489,18 @@ def calibration_counts_from_run(
     )
 
 
+def _optional_float(raw: str) -> float | None:
+    """Argparse type for optional float Job parameters: empty or whitespace becomes None."""
+    text = str(raw).strip()
+    return None if not text else float(text)
+
+
+def _optional_int(raw: str) -> int | None:
+    """Argparse type for optional int Job parameters: empty or whitespace becomes None."""
+    text = str(raw).strip()
+    return None if not text else int(text)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Plan DECIDE, GUARD, SAFE, or DIAGNOSE eval suite sizing (E6).")
     p.add_argument("--job", choices=("decide", "guard", "safe", "diagnose"), required=True)
@@ -1499,9 +1520,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--sample-seed", default="", help="Seed the value draw will use (pre-registered; must equal the manifest's seed when both are given)")
     p.add_argument("--frame-start", default="", help="UTC ISO-8601 window start the draw frames on (pre-registered; default: the manifest's window_start)")
     p.add_argument("--frame-end", default="", help="UTC ISO-8601 window end, exclusive (pre-registered; default: the manifest's window_end)")
-    p.add_argument("--target-gain", type=float, default=None)
+    p.add_argument("--target-gain", type=_optional_float, default=None)
     p.add_argument("--effect-shape", choices=("logit_uniform", "additive_clipped"), default="logit_uniform")
-    p.add_argument("--c", type=float, default=None)
+    p.add_argument("--c", type=_optional_float, default=None)
     p.add_argument("--sd", type=float, default=0.0)
     p.add_argument("--power", type=float, default=0.80)
     p.add_argument("--alpha", type=float, default=0.05)
@@ -1512,12 +1533,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--detect", type=float, default=0.80)
     p.add_argument("--max-false-alarm", type=float, default=0.05)
     p.add_argument("--k", type=int, default=5)
-    p.add_argument("--budget-trials-per-arm", type=int, default=None)
+    p.add_argument("--budget-trials-per-arm", type=_optional_int, default=None)
     p.add_argument("--seed", type=int, default=20261203)
     p.add_argument("--write-profile", default="")
     p.add_argument("--run-id", default="",
                    help="A calibration run (job-<id>): size DECIDE from its per-task pass counts in --trials-table, not a stand-in pool")
-    p.add_argument("--trials-table", default="", help="cap_evals.harbor_trials (with --run-id)")
+    p.add_argument("--trials-table", default="", help="cap_evals.harbor_trial_usage (with --run-id; carries destination_models for fallback exclusion)")
     p.add_argument("--integrity-table", default="", help="cap_evals.harbor_integrity (with --run-id)")
     p.add_argument("--review-dataset", default="", help="cap_evals.integrity_review (with --run-id)")
     p.add_argument("--code-dir", default="", help="evals/harbor, for the suite profile's canaries (with --run-id)")
