@@ -145,7 +145,15 @@ describe('value-statement (WP5.2 & D6)', () => {
 
     expect(minimal.measure.name).toBe('Pass rate (pass@1)');
     expect(minimal.measure.owner).toBe(NOT_RECORDED);
-    expect(minimal.measure.definitionSource).toContain('suites/customer-record-pii.yaml');
+    expect(minimal.measure.definitionFromSuiteFallback).toBe(true);
+    expect(minimal.measure.definitionSource).toBe(
+      'Tests generated from your sessions (suites/customer-record-pii.yaml, digest abcdef123456)'
+    );
+    const minimalMd = formatValueStatementMarkdown(minimal);
+    expect(minimalMd).toContain(
+      '- Tests generated from your sessions (suites/customer-record-pii.yaml, digest abcdef123456)'
+    );
+    expect(minimalMd).not.toContain('Definition source:');
     expect(minimal.sample.frame).toBe(NOT_RECORDED);
     expect(minimal.sample.seed).toBe('seed-42 (2 draws)');
     expect(minimal.sample.shareCovered).toBe(NOT_MEASURED_YET);
@@ -156,7 +164,7 @@ describe('value-statement (WP5.2 & D6)', () => {
     expect(minimal.judge.summary).toBe(NOT_RECORDED);
     expect(minimal.rollout.statusLabel).toBe('Pending');
     expect(minimal.rollout.detail).toBe('Not run yet');
-    // H3: pass-rate exclusion always present.
+    // H3 + 4c should #1: pass-rate exclusion present when owner and definition are unsourced.
     expect(minimal.notCovered).toContain(PASS_RATE_ONLY_EXCLUSION);
     expect(minimal.notCovered.some((x) => x.includes('Cross-time comparison against stored baseline'))).toBe(true);
     expect(minimal.notCovered.some((x) => x.includes('2 sample draws recorded'))).toBe(true);
@@ -191,6 +199,7 @@ describe('value-statement (WP5.2 & D6)', () => {
       name: 'PII standard compliance',
       owner: 'Data Protection',
       definitionSource: 'envs/prod/metrics/pii-standard.yaml',
+      definitionFromSuiteFallback: false,
     });
     expect(doc.sample.shareCovered).toBe('40 of 200 eligible sessions (20.0%)');
     expect(doc.verdict.deltaAndInterval).toBe('+5.7 points [+1.2, +10.1]');
@@ -205,6 +214,7 @@ describe('value-statement (WP5.2 & D6)', () => {
     expect(md).toContain('# Value statement');
     expect(md).toContain('PII standard compliance');
     expect(md).toContain('Data Protection');
+    expect(md).toContain('Definition source:** envs/prod/metrics/pii-standard.yaml');
     expect(md).toContain('40 of 200 eligible sessions (20.0%)');
     expect(md).toContain('+5.7 points [+1.2, +10.1]');
     expect(md).toContain('Planned detection chance:** 84%');
@@ -212,7 +222,9 @@ describe('value-statement (WP5.2 & D6)', () => {
     expect(md).toContain('37/40 agreed (92.5%; 35 human, 5 rule)');
     expect(md).toContain('judge-v1@sha256:99887766');
     expect(md).toContain('## 7. What this claim does not cover');
-    expect(md).toContain(PASS_RATE_ONLY_EXCLUSION);
+    // 4c should #1: when both real owner and real definition are recorded, do not print the contradictory unsourced exclusion.
+    expect(md).not.toContain(PASS_RATE_ONLY_EXCLUSION);
+    expect(md).not.toContain('no measure owner or definition is recorded');
     expect(md).toContain('## 8. Sign-off');
   });
 

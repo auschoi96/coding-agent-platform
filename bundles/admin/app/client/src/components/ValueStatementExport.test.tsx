@@ -1,22 +1,29 @@
-import type { ReactNode } from 'react';
+import { forwardRef, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
+
+const dialogHooks: { lastOnCloseAutoFocus?: (event: { preventDefault: () => void }) => void } = {};
 
 vi.mock('@databricks/appkit-ui/react', () => ({
   Badge: ({ children, ...rest }: { children?: ReactNode; [k: string]: unknown }) => (
     <span data-testid={typeof rest['data-testid'] === 'string' ? rest['data-testid'] : undefined}>{children}</span>
   ),
-  Button: ({ children, ...rest }: { children?: ReactNode; [k: string]: unknown }) => (
-    <button
-      type="button"
-      disabled={Boolean(rest.disabled)}
-      title={typeof rest.title === 'string' ? rest.title : undefined}
-      data-variant={typeof rest.variant === 'string' ? rest.variant : 'default'}
-      data-testid={typeof rest['data-testid'] === 'string' ? rest['data-testid'] : undefined}
-      onClick={typeof rest.onClick === 'function' ? (rest.onClick as () => void) : undefined}
-    >
-      {children}
-    </button>
+  Button: forwardRef<HTMLButtonElement, { children?: ReactNode; disabled?: boolean; title?: string; variant?: string; 'data-testid'?: string; onClick?: () => void }>(
+    function MockButton({ children, disabled, title, variant, onClick, ...rest }, ref) {
+      return (
+        <button
+          ref={ref}
+          type="button"
+          disabled={Boolean(disabled)}
+          title={title}
+          data-variant={variant ?? 'default'}
+          data-testid={rest['data-testid']}
+          onClick={onClick}
+        >
+          {children}
+        </button>
+      );
+    }
   ),
   Dialog: ({
     open,
@@ -29,15 +36,31 @@ vi.mock('@databricks/appkit-ui/react', () => ({
   }) =>
     open ? (
       <div role="dialog" data-testid="appkit-dialog-root">
-        <button type="button" data-testid="appkit-dialog-esc-close" onClick={() => onOpenChange?.(false)}>
+        <button
+          type="button"
+          data-testid="appkit-dialog-esc-close"
+          onClick={() => {
+            dialogHooks.lastOnCloseAutoFocus?.({ preventDefault: () => {} });
+            onOpenChange?.(false);
+          }}
+        >
           Close
         </button>
         {children}
       </div>
     ) : null,
-  DialogContent: ({ children, ...rest }: { children?: ReactNode; [k: string]: unknown }) => (
-    <div data-testid={typeof rest['data-testid'] === 'string' ? rest['data-testid'] : undefined}>{children}</div>
-  ),
+  DialogContent: ({
+    children,
+    onCloseAutoFocus,
+    ...rest
+  }: {
+    children?: ReactNode;
+    onCloseAutoFocus?: (event: { preventDefault: () => void }) => void;
+    [k: string]: unknown;
+  }) => {
+    dialogHooks.lastOnCloseAutoFocus = onCloseAutoFocus;
+    return <div data-testid={typeof rest['data-testid'] === 'string' ? rest['data-testid'] : undefined}>{children}</div>;
+  },
   DialogDescription: ({ children }: { children?: ReactNode }) => <p>{children}</p>,
   DialogHeader: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
   DialogTitle: ({ children }: { children?: ReactNode }) => <h2>{children}</h2>,
@@ -140,9 +163,12 @@ describe('ValueStatementExport (WP5.2 UI, D6 gating, 4c H1/H2/H3/A1/K1)', () => 
     expect(html).not.toContain('Pending — Pending');
     expect(html).toContain(PASS_RATE_ONLY_EXCLUSION);
     expect(html).toContain('Owner: not recorded');
+    // 4c should #2: suite fallback prints "Tests generated from your sessions (suites/...)" without "Definition source".
+    expect(html).toContain('Tests generated from your sessions (suites/customer-record-pii.yaml');
+    expect(html).not.toContain('Definition source');
   });
 
-  it('A1: opens and closes via AppKit Dialog when D6 holds', async () => {
+  it('A1: opens and closes via AppKit Dialog when D6 holds and returns focus to the Export button on close', async () => {
     const row = makeD6Row();
     const d6 = evaluateValueStatementD6(row);
     const statement = buildValueStatement(row);
@@ -158,6 +184,7 @@ describe('ValueStatementExport (WP5.2 UI, D6 gating, 4c H1/H2/H3/A1/K1)', () => 
           childNodes?: unknown[];
           getAttribute?: (k: string) => string | null;
           textContent?: string;
+          focus?: () => void;
         }> = [dom.container];
         while (stack.length > 0) {
           const n = stack.shift()!;
@@ -174,6 +201,9 @@ describe('ValueStatementExport (WP5.2 UI, D6 gating, 4c H1/H2/H3/A1/K1)', () => 
       expect(btn?.getAttribute?.('disabled')).toBeNull();
       expect(btn?.getAttribute?.('data-variant')).toBe('outline');
       expect(findByTestId('appkit-dialog-root')).toBeNull();
+
+      const focusSpy = vi.fn();
+      if (btn) btn.focus = focusSpy;
 
       const key = Object.keys(btn as object).find((k) => k.startsWith('__reactProps$'));
       const onClick = (key ? Object.getOwnPropertyDescriptor(btn as object, key)?.value : undefined) as
@@ -201,6 +231,8 @@ describe('ValueStatementExport (WP5.2 UI, D6 gating, 4c H1/H2/H3/A1/K1)', () => 
       onClose?.onClick?.();
       await new Promise((r) => setTimeout(r, 15));
       expect(findByTestId('appkit-dialog-root')).toBeNull();
+      // A1 focus return: closing the Dialog restores focus to the Export trigger button.
+      expect(focusSpy).toHaveBeenCalled();
 
       mounted.unmount();
     } finally {

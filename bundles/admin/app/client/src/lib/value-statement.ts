@@ -90,6 +90,8 @@ export interface ValueStatementDocument {
     name: string;
     owner: string;
     definitionSource: string;
+    /** True when no separate business measure definition is recorded and we fell back to the generated suite path. */
+    definitionFromSuiteFallback: boolean;
   };
   sample: {
     frame: string;
@@ -312,11 +314,15 @@ export function buildValueStatement(
   const suiteLabel = (row.suite ?? row.suite_slug).replace(/^suites\//, '') || NOT_MEASURED_YET;
 
   const measureName = cleanText(row.measure_name) ?? 'Pass rate (pass@1)';
-  const measureOwner = cleanText(row.measure_owner) ?? NOT_RECORDED;
+  const rawMeasureOwner = cleanText(row.measure_owner);
+  const measureOwner = rawMeasureOwner ?? NOT_RECORDED;
   const rawDefSource = cleanText(row.measure_definition_source);
-  const digestPart = cleanText(row.suite_digest) ? ` (digest ${cleanText(row.suite_digest)!.slice(0, 12)})` : '';
+  const rawSuitePath = cleanText(row.suite);
+  const digestPart = cleanText(row.suite_digest) ? `, digest ${cleanText(row.suite_digest)!.slice(0, 12)}` : '';
+  const definitionFromSuiteFallback = rawDefSource === null && rawSuitePath !== null;
   const definitionSource =
-    rawDefSource ?? (cleanText(row.suite) ? `${cleanText(row.suite)}${digestPart}` : NOT_RECORDED);
+    rawDefSource ??
+    (rawSuitePath ? `Tests generated from your sessions (${rawSuitePath}${digestPart})` : NOT_RECORDED);
 
   const seed = hasRecordedSampleSeed(row.sample_seed) ? row.sample_seed!.trim() : null;
   const draws = parsePositiveInt(row.sample_draws);
@@ -393,11 +399,19 @@ export function buildValueStatement(
       ? (cleanText(row.rollout_summary) ?? 'Confirmed in live rollout split.')
       : (cleanText(row.rollout_summary) ?? 'Not run yet');
 
-  // H3 (owner option a): always include the business-measure exclusion verbatim.
-  const notCovered: string[] = [
-    PASS_RATE_ONLY_EXCLUSION,
-    'Work types, repositories, or requests outside the sampled suite frame.',
-  ];
+  // H3 (owner option a) + 4c should #1: include the unsourced-owner/definition exclusion only while unsourced,
+  // so it never contradicts a real recorded owner and definition later.
+  const notCovered: string[] = [];
+  if (rawMeasureOwner === null && rawDefSource === null) {
+    notCovered.push(PASS_RATE_ONLY_EXCLUSION);
+  } else if (rawDefSource === null) {
+    notCovered.push(
+      'A measure your business defined itself: this uses pass rate on tests generated from your sessions; no separate measure definition is recorded.'
+    );
+  } else if (rawMeasureOwner === null) {
+    notCovered.push('A recorded measure owner: no measure owner is recorded for this definition.');
+  }
+  notCovered.push('Work types, repositories, or requests outside the sampled suite frame.');
   if (rowHasCrossTimeCaveat({ card_cross_time_caveat: row.card_cross_time_caveat, launch_mode: row.launch_mode })) {
     notCovered.push(ON_CHANGE_CROSS_TIME_CAVEAT);
   }
@@ -453,6 +467,7 @@ export function buildValueStatement(
       name: measureName,
       owner: measureOwner,
       definitionSource,
+      definitionFromSuiteFallback,
     },
     sample: {
       frame: frameText,
@@ -506,7 +521,9 @@ export function formatValueStatementMarkdown(doc: ValueStatementDocument): strin
     '## 1. Measure',
     `- **Measure:** ${esc(doc.measure.name)}`,
     `- **Owner:** ${esc(doc.measure.owner)}`,
-    `- **Definition source:** ${esc(doc.measure.definitionSource)}`,
+    doc.measure.definitionFromSuiteFallback
+      ? `- ${esc(doc.measure.definitionSource)}`
+      : `- **Definition source:** ${esc(doc.measure.definitionSource)}`,
     '',
     '## 2. Sample',
     `- **Frame:** ${esc(doc.sample.frame)}`,

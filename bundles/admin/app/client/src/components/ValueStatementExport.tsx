@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Badge,
   Button,
@@ -76,12 +76,18 @@ export function ValueStatementSheet({ statement }: { statement: ValueStatementDo
               <dt className="text-muted-foreground">Owner</dt>
               <dd className="font-medium text-right">{escapeInvisibleChars(statement.measure.owner)}</dd>
             </div>
-            <div className="flex justify-between gap-2">
-              <dt className="text-muted-foreground">Definition source</dt>
-              <dd className="font-mono text-right break-all">
+            {statement.measure.definitionFromSuiteFallback ? (
+              <div className="pt-0.5 text-muted-foreground break-all" data-testid="value-statement-definition-fallback">
                 {escapeInvisibleChars(statement.measure.definitionSource)}
-              </dd>
-            </div>
+              </div>
+            ) : (
+              <div className="flex justify-between gap-2">
+                <dt className="text-muted-foreground">Definition source</dt>
+                <dd className="font-mono text-right break-all">
+                  {escapeInvisibleChars(statement.measure.definitionSource)}
+                </dd>
+              </div>
+            )}
           </dl>
         </section>
 
@@ -237,8 +243,20 @@ export function ValueStatementExportControl({
 }) {
   const [open, setOpen] = useState(initialOpen && d6.eligible && statement !== null);
   const [copied, setCopied] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const wasOpenRef = useRef(open);
 
   const canOpen = d6.eligible && statement !== null;
+
+  useEffect(() => {
+    if (wasOpenRef.current && !open) {
+      const target = triggerRef.current;
+      if (target && typeof target.focus === 'function' && target.isConnected !== false) {
+        target.focus();
+      }
+    }
+    wasOpenRef.current = open;
+  }, [open]);
 
   const handleCopy = () => {
     if (!statement) return;
@@ -272,6 +290,7 @@ export function ValueStatementExportControl({
   return (
     <div data-testid="value-statement-export-control" className="flex flex-wrap items-center gap-2">
       <Button
+        ref={triggerRef}
         type="button"
         variant="outline"
         size="sm"
@@ -299,6 +318,13 @@ export function ValueStatementExportControl({
         <Dialog open={open} onOpenChange={setOpen}>
           <DialogContent
             data-testid="value-statement-dialog"
+            onCloseAutoFocus={(event) => {
+              const target = triggerRef.current;
+              if (target && typeof target.focus === 'function' && target.isConnected !== false) {
+                event.preventDefault();
+                target.focus();
+              }
+            }}
             className="sm:max-w-3xl max-h-[90vh] overflow-y-auto space-y-4"
           >
             <DialogHeader className="space-y-1">
