@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Alert,
   AlertDescription,
@@ -14,6 +14,7 @@ import {
 } from '@databricks/appkit-ui/react';
 import { AlertTriangle, ArrowLeft, CheckCircle2, History, ShieldAlert } from 'lucide-react';
 import { DraftRunWatch } from '@/components/DraftRunWatch';
+import type { FocusableElement } from '@/components/kit';
 import { QUICK_EDIT_ACCESS_WARNING, VisibleUnicodeText } from '@/components/QuickEditDraftDialog';
 import { Failed, Loading, Nothing } from '@/components/ui';
 import { formatDiffValue, KIT_YAML_COMMENTS_DROP_NOTICE } from '@/lib/assistant';
@@ -54,11 +55,29 @@ export function RollbackPartDialog({
   open,
   onOpenChange,
   target,
+  returnFocusTo,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   target: RollbackTarget | null;
+  returnFocusTo?: FocusableElement | null;
 }) {
+  const wasOpenRef = useRef(false);
+  const lastReturnFocusRef = useRef<FocusableElement | null>(null);
+  if (open && returnFocusTo) {
+    lastReturnFocusRef.current = returnFocusTo;
+  }
+
+  useEffect(() => {
+    if (wasOpenRef.current && !open) {
+      const targetEl = returnFocusTo ?? lastReturnFocusRef.current;
+      if (targetEl && typeof targetEl.focus === 'function') {
+        targetEl.focus();
+      }
+      lastReturnFocusRef.current = null;
+    }
+    wasOpenRef.current = open;
+  }, [open, returnFocusTo]);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyData, setHistoryData] = useState<PartsHistoryResponse | null>(null);
   const [historyError, setHistoryError] = useState<string | null>(null);
@@ -188,7 +207,16 @@ export function RollbackPartDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-2xl max-h-[85vh] overflow-y-auto">
+      <DialogContent
+        className="sm:max-w-2xl max-h-[85vh] overflow-y-auto"
+        onCloseAutoFocus={(event) => {
+          const targetEl = returnFocusTo ?? lastReturnFocusRef.current;
+          if (targetEl && typeof targetEl.focus === 'function') {
+            event.preventDefault();
+            targetEl.focus();
+          }
+        }}
+      >
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <History className="size-4 text-primary" />
@@ -394,14 +422,13 @@ export function RollbackPartDialog({
                           <div className="font-mono text-[11px] text-foreground break-all">
                             <VisibleUnicodeText text={entry.partSummary} />
                           </div>
-                          <div className="text-[10.5px] text-muted-foreground">
-                            {entry.approvedBy ? `Approved by ${entry.approvedBy}` : 'Approved'}
-                            {entry.approvedAt ? ` · ${utc(entry.approvedAt)}` : ''}
+                          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs text-muted-foreground">
+                            <span>{entry.approvedBy ? `Approved by ${entry.approvedBy}` : 'Approved'}</span>
+                            {entry.approvedAt ? <span>{utc(entry.approvedAt)}</span> : null}
                             {entry.note ? (
-                              <>
-                                {' · '}
+                              <span>
                                 <VisibleUnicodeText text={entry.note} />
-                              </>
+                              </span>
                             ) : null}
                           </div>
                         </div>

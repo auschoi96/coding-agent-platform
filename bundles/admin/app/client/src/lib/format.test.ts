@@ -7,6 +7,8 @@ import {
   escapeInvisibleUnicode,
   expiryTone,
   firstReason,
+  formatHarnessDisplayName,
+  formatRoutingSummary,
   gateVerdict,
   groupGateRows,
   missableDrop,
@@ -529,5 +531,25 @@ describe('format', () => {
     expect(money(null, 'INVALID')).toBe('—');
     expect(money(42.345, 'INVALID_CODE')).toBe('42.35 INVALID_CODE');
     expect(money(1200.5, '$$$')).toBe('1,200.5 $$$');
+  });
+
+  it('formats plain harness names and concise "primary, then fallback" routing summaries', () => {
+    expect(formatHarnessDisplayName('CODING_AGENT_CLAUDE_CODE')).toBe('Claude Code');
+    expect(formatHarnessDisplayName('CODING_AGENT_CODEX')).toBe('Codex');
+    expect(formatHarnessDisplayName('CODING_AGENT_GEMINI_CLI')).toBe('Gemini CLI');
+    expect(formatHarnessDisplayName('claude_code')).toBe('Claude Code');
+
+    expect(
+      formatRoutingSummary(['system.ai.databricks-claude-sonnet-5-5'], ['system.ai.databricks-claude-sonnet-5'])
+    ).toBe('claude-sonnet-5-5, then claude-sonnet-5');
+    expect(formatRoutingSummary(['system.ai.databricks-gpt-6-1-sol'], [])).toBe('gpt-6-1-sol');
+    expect(formatRoutingSummary([], [])).toBe('Not in live Unity Catalog');
+    expect(formatRoutingSummary([], [], { healthStatus: 'config_only' })).toBe('Not in live Unity Catalog');
+    expect(formatRoutingSummary([], [], { healthStatus: 'unknown' })).toBe("Couldn't read live routing");
+
+    // 4c: near-100% ratios that aren't exact floor to 99.9%, never 100.0%
+    expect(ratio(9999, 10000)).toBe('99.9%');
+    expect(ratio(10000, 10000)).toBe('100.0%');
+    expect(ratio(995, 1000)).toBe('99.5%');
   });
 });

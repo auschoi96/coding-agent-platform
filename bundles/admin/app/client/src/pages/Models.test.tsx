@@ -25,12 +25,17 @@ vi.mock('@databricks/appkit-ui/react', () => {
     CardHeader: passthrough('div'),
     CardTitle: passthrough('div'),
     Checkbox: passthrough('span'),
-    Dialog: passthrough('div'),
+    Dialog: ({ open, children }: { open?: boolean; children?: ReactNode }) => (open ? <div>{children}</div> : null),
     DialogContent: passthrough('div'),
     DialogDescription: passthrough('div'),
     DialogFooter: passthrough('div'),
     DialogHeader: passthrough('div'),
     DialogTitle: passthrough('div'),
+    DropdownMenu: passthrough('div'),
+    DropdownMenuContent: passthrough('div'),
+    DropdownMenuItem: passthrough('button'),
+    DropdownMenuSeparator: () => <hr />,
+    DropdownMenuTrigger: ({ children }: { children?: ReactNode }) => <>{children}</>,
     Empty: passthrough('div'),
     EmptyDescription: passthrough('div'),
     EmptyHeader: passthrough('div'),
@@ -45,6 +50,12 @@ vi.mock('@databricks/appkit-ui/react', () => {
     SelectItem: passthrough('div'),
     SelectTrigger: passthrough('div'),
     SelectValue: passthrough('span'),
+    Sheet: ({ open, children }: { open?: boolean; children?: ReactNode }) => (open ? <div>{children}</div> : null),
+    SheetContent: passthrough('div'),
+    SheetDescription: ({ asChild, children }: { asChild?: boolean; children?: ReactNode }) =>
+      asChild ? <>{children}</> : <div>{children}</div>,
+    SheetHeader: passthrough('div'),
+    SheetTitle: passthrough('div'),
     Skeleton: passthrough('div'),
     Table: passthrough('table'),
     TableBody: passthrough('tbody'),
@@ -114,25 +125,29 @@ vi.mock('@/lib/kit', () => ({
 
 import { ModelsPage } from './Models';
 
-describe('Models page quick-edit buttons', () => {
-  it('renders Kill / Restore, Roll back, and Measure it first on Models tab and Edit models + Edit model access under Harnesses & policy', () => {
+describe('Models page (Catalog Kit §9.3) quick-edit actions', () => {
+  it('renders merged Model services table with Add model and overflow actions on Models tab, plus per-harness Edit models/Edit settings and Edit model access under Policy', () => {
     const modelsHtml = renderToStaticMarkup(
       <MemoryRouter initialEntries={['/parts']}>
         <ModelsPage />
       </MemoryRouter>
     );
-    expect(modelsHtml).toContain('Kill / Restore');
-    expect(modelsHtml).toContain('Roll back to earlier version');
-    expect(modelsHtml).toContain('Measure it first');
-    expect(modelsHtml).toContain('Policies &amp; rate limits');
+    expect(modelsHtml).toContain('Add model');
+    expect(modelsHtml).toContain('Model services');
+    expect(modelsHtml).toContain('Measure a change to this model');
+    expect(modelsHtml).toContain('Roll back to an earlier version');
+    expect(modelsHtml).toContain('Turn off');
 
-    const harnessesHtml = renderToStaticMarkup(
+    const policyHtml = renderToStaticMarkup(
       <MemoryRouter initialEntries={['/parts?tab=harnesses']}>
         <ModelsPage />
       </MemoryRouter>
     );
-    expect(harnessesHtml).toContain('Edit models');
-    expect(harnessesHtml).toContain('Edit model access');
-    expect(harnessesHtml).toContain('Offer system.ai model');
+    expect(policyHtml).toContain('Edit models');
+    expect(policyHtml).toContain('Edit settings');
+    expect(policyHtml).not.toContain('Edit harness settings');
+    expect(policyHtml).toContain('Edit model access');
+    expect(policyHtml).toContain('Offer system.ai model');
+    expect(policyHtml).not.toContain('·');
   });
 });

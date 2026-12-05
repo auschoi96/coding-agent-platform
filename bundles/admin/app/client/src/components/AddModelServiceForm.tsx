@@ -29,6 +29,9 @@ export interface AddModelServiceFormProps {
   foundationModels: readonly FoundationModelOption[];
   foundationModelsFallbackReason: string | null;
   onSignedProposal: (proposal: PendingDraftProposal) => void;
+  /** When true, renders the form directly inside a parent Dialog without the outer explainer Panel. */
+  embedded?: boolean;
+  onCancel?: () => void;
 }
 
 export function AddModelServiceForm({
@@ -36,8 +39,10 @@ export function AddModelServiceForm({
   foundationModels,
   foundationModelsFallbackReason,
   onSignedProposal,
+  embedded = false,
+  onCancel,
 }: AddModelServiceFormProps) {
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(embedded);
   const [serviceName, setServiceName] = useState('');
   const [useTypedFqn, setUseTypedFqn] = useState(foundationModels.length === 0);
   const [primaryModel, setPrimaryModel] = useState(foundationModels[0]?.fqn ?? '');
@@ -140,37 +145,8 @@ export function AddModelServiceForm({
     }
   };
 
-  return (
-    <Panel
-      title="Add model service"
-      description="Create a new governed Unity Gateway model service on a pay-per-token system.ai foundation model ($0 assistant tokens — drafts directly via cap-draft-change)."
-      source="Zero-token typed quick path → signed confirm card → cap-draft-change"
-      icon={<PlusCircle />}
-      iconTone="primary"
-      action={
-        <div className="flex items-center gap-2">
-          <Badge variant="outline" className="text-[11px]">
-            $0 assistant tokens
-          </Badge>
-          <Button
-            type="button"
-            size="sm"
-            variant={expanded ? 'outline' : 'default'}
-            onClick={() => setExpanded((prev) => !prev)}
-          >
-            {expanded ? 'Hide form' : 'Add model service'}
-          </Button>
-        </div>
-      }
-    >
-      {!expanded ? (
-        <div className="text-xs text-muted-foreground">
-          Add a candidate service (such as <code>coding_sonnet_next</code>) backed by any pay-per-token{' '}
-          <code>system.ai.*</code> model, preview the exact overlay and config diff, and measure it on your benchmark
-          suite before making it default.
-        </div>
-      ) : (
-        <div className="space-y-4 text-xs" data-testid="add-model-service-form">
+  const formBody = (
+    <div className="space-y-4 text-xs" data-testid="add-model-service-form">
           {foundationModelsFallbackReason && (
             <Alert>
               <AlertTitle className="text-xs font-semibold">Typed FQN mode active</AlertTitle>
@@ -398,7 +374,15 @@ export function AddModelServiceForm({
           {error && <Failed error={error.message} nextAction={error.nextAction} />}
 
           <div className="flex items-center justify-end gap-2">
-            <Button type="button" variant="outline" size="sm" onClick={() => setExpanded(false)}>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                if (embedded && onCancel) onCancel();
+                else setExpanded(false);
+              }}
+            >
               Cancel
             </Button>
             <Button
@@ -411,6 +395,41 @@ export function AddModelServiceForm({
             </Button>
           </div>
         </div>
+  );
+
+  if (embedded) return formBody;
+
+  return (
+    <Panel
+      title="Add model service"
+      description="Create a new governed Unity Gateway model service on a pay-per-token system.ai foundation model ($0 assistant tokens — drafts directly via cap-draft-change)."
+      source="Zero-token typed quick path → signed confirm card → cap-draft-change"
+      icon={<PlusCircle />}
+      iconTone="primary"
+      action={
+        <div className="flex items-center gap-2">
+          <Badge variant="outline" className="text-xs">
+            $0 assistant tokens
+          </Badge>
+          <Button
+            type="button"
+            size="sm"
+            variant={expanded ? 'outline' : 'default'}
+            onClick={() => setExpanded((prev) => !prev)}
+          >
+            {expanded ? 'Hide form' : 'Add model service'}
+          </Button>
+        </div>
+      }
+    >
+      {!expanded ? (
+        <div className="text-xs text-muted-foreground">
+          Add a candidate service (such as <code>coding_sonnet_next</code>) backed by any pay-per-token{' '}
+          <code>system.ai.*</code> model, preview the exact overlay and config diff, and measure it on your benchmark
+          suite before making it default.
+        </div>
+      ) : (
+        formBody
       )}
     </Panel>
   );

@@ -815,7 +815,8 @@ describe('ValuePage', () => {
       </MemoryRouter>
     );
     expect(html).toContain('>Unknown<');
-    expect(html).toContain('No priced cost rows in the last 7 days (some models unpriced)');
+    expect(html).toContain('No priced cost rows in the last 7 days');
+    expect(html).not.toContain('some models unpriced');
     expect(html).not.toContain('>$0.00<');
     expect(html).toContain('wt&lt;U+200B&gt;-chip');
   });

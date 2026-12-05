@@ -808,4 +808,105 @@ describe('Tier 2 offer_system_ai_model dialog & high-risk confirmation card', ()
     expect(html).toContain('agent_native_config');
     expect(html).not.toContain('agent_native_settings');
   });
+
+  it('Step 6 fold-ins: uses plain harness names (never raw CODING_AGENT_CODEX labels) and shows locked harness + current settings when opened from a harness row', () => {
+    const harnessesHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <QuickEditDraftDialog open onOpenChange={vi.fn()} initial={{ kind: 'set_harnesses' }} />
+      </MemoryRouter>
+    );
+    expect(harnessesHtml).toContain('>Claude Code<');
+    expect(harnessesHtml).toContain('>Codex<');
+    expect(harnessesHtml).not.toContain('>CODING_AGENT_CODEX<');
+    expect(harnessesHtml).not.toContain('>CODING_AGENT_CLAUDE_CODE<');
+
+    const offerHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <QuickEditDraftDialog open onOpenChange={vi.fn()} initial={{ kind: 'offer_system_ai_model' }} />
+      </MemoryRouter>
+    );
+    expect(offerHtml).toContain('>Claude Code<');
+    expect(offerHtml).toContain('>Codex<');
+    expect(offerHtml).not.toContain('>CODING_AGENT_CODEX<');
+
+    const lockedSettingsHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <QuickEditDraftDialog
+          open
+          onOpenChange={vi.fn()}
+          initial={{
+            kind: 'set_harness_settings',
+            agent: 'CODING_AGENT_CLAUDE_CODE',
+            settingKey: 'tracing',
+            tracingEnabled: true,
+            smartRoutingEnabled: false,
+            httpHeaderKeys: ['x-team-id'],
+            lockAgent: true,
+          }}
+        />
+      </MemoryRouter>
+    );
+    expect(lockedSettingsHtml).toContain('Edit Claude Code settings');
+    expect(lockedSettingsHtml).toContain('Current settings for Claude Code');
+    expect(lockedSettingsHtml).toContain('Tracing:');
+    expect(lockedSettingsHtml).toContain('Smart routing:');
+    expect(lockedSettingsHtml).toContain('x-team-id');
+    expect(lockedSettingsHtml).not.toContain('>CODING_AGENT_CLAUDE_CODE<');
+
+    // Known unset tracing (parts path succeeded with tracingEnabled: null, tracingKnown: true) -> "Off (not set)"
+    const knownUnsetHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <QuickEditDraftDialog
+          open
+          onOpenChange={vi.fn()}
+          initial={{
+            kind: 'set_harness_settings',
+            agent: 'CODING_AGENT_CODEX',
+            settingKey: 'tracing',
+            tracingEnabled: null,
+            tracingKnown: true,
+            lockAgent: true,
+          }}
+        />
+      </MemoryRouter>
+    );
+    expect(knownUnsetHtml).toContain('Edit Codex settings');
+    expect(knownUnsetHtml).toContain('data-testid="quick-current-tracing-value">Off (not set)<');
+
+    // C1: unknown tracing state (read failed: tracingKnown: false/omitted) shows Unknown, leaves Select unselected (not false), and prompts choice
+    const unknownTracingHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <QuickEditDraftDialog
+          open
+          onOpenChange={vi.fn()}
+          initial={{
+            kind: 'set_harness_settings',
+            agent: 'CODING_AGENT_CLAUDE_CODE',
+            settingKey: 'tracing',
+            tracingEnabled: null,
+            tracingKnown: false,
+            lockAgent: true,
+          }}
+        />
+      </MemoryRouter>
+    );
+    expect(unknownTracingHtml).toContain('data-testid="quick-current-tracing-value">Unknown<');
+    expect(unknownTracingHtml).not.toContain('Off (not set)');
+    expect(unknownTracingHtml).toContain('data-testid="quick-tracing-control"><label>Tracing</label><div data-value="">');
+    expect(unknownTracingHtml).toContain('Choose On or Off');
+
+    // 4c: Turn off dialog title matches button and states consequence in one sentence
+    const turnOffHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <QuickEditDraftDialog
+          open
+          onOpenChange={vi.fn()}
+          initial={{ kind: 'kill_model_service', service: 'coding_fast' }}
+        />
+      </MemoryRouter>
+    );
+    expect(turnOffHtml).toContain('Turn off coding_fast');
+    expect(turnOffHtml).toContain('quick-kill-consequence');
+    expect(turnOffHtml).toContain('restore it anytime from Catalog with Turn on');
+  });
 });

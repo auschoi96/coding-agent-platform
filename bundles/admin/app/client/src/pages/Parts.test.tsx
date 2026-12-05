@@ -5,6 +5,10 @@ import { MemoryRouter, Navigate, Route, Routes, useLocation, useNavigate } from 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const jsonFixtures = new Map<string, { loading: boolean; error: string | null; data: unknown }>();
+const swrFixtures = new Map<
+  string,
+  { data: unknown; loading: boolean; warming: boolean; refreshing: boolean; asOf: string | null; error: string | null }
+>();
 
 vi.mock('@databricks/appkit-ui/react', () => ({
   Alert: ({ children, ...rest }: { children?: ReactNode; [k: string]: unknown }) => (
@@ -37,6 +41,8 @@ vi.mock('@databricks/appkit-ui/react', () => ({
         role={typeof rest.role === 'string' ? rest.role : undefined}
         aria-selected={typeof rest['aria-selected'] === 'boolean' ? rest['aria-selected'] : undefined}
         aria-label={typeof rest['aria-label'] === 'string' ? rest['aria-label'] : undefined}
+        data-testid={typeof rest['data-testid'] === 'string' ? rest['data-testid'] : undefined}
+        data-variant={typeof rest.variant === 'string' ? rest.variant : 'default'}
         onClick={onClick}
       >
         {children}
@@ -77,7 +83,9 @@ vi.mock('@databricks/appkit-ui/react', () => ({
   PopoverTrigger: ({ children }: { children?: ReactNode }) => <>{children}</>,
   Sheet: ({ open, children }: { open?: boolean; children?: ReactNode }) =>
     open ? <div role="dialog">{children}</div> : null,
-  SheetContent: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  SheetContent: ({ children, ...rest }: { children?: ReactNode; [k: string]: unknown }) => (
+    <div data-testid={typeof rest['data-testid'] === 'string' ? rest['data-testid'] : undefined}>{children}</div>
+  ),
   SheetDescription: ({ asChild, children }: { asChild?: boolean; children?: ReactNode }) =>
     asChild ? <>{children}</> : <div>{children}</div>,
   SheetHeader: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
@@ -96,11 +104,13 @@ vi.mock('@databricks/appkit-ui/react', () => ({
   Label: ({ children, htmlFor }: { children?: ReactNode; htmlFor?: string }) => (
     <label htmlFor={htmlFor}>{children}</label>
   ),
-  Select: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  Select: ({ children, value }: { children?: ReactNode; value?: string }) => (
+    <div data-value={value}>{children}</div>
+  ),
   SelectContent: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
   SelectItem: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
   SelectTrigger: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
-  SelectValue: () => <span />,
+  SelectValue: ({ placeholder }: { placeholder?: string }) => <span>{placeholder ?? ''}</span>,
   Skeleton: () => <div>Loading…</div>,
   Table: ({ children, ...rest }: { children?: ReactNode; [k: string]: unknown }) => (
     <table
@@ -128,7 +138,15 @@ vi.mock('@databricks/appkit-ui/react', () => ({
     </th>
   ),
   TableHeader: ({ children }: { children?: ReactNode }) => <thead>{children}</thead>,
-  TableRow: ({ children }: { children?: ReactNode }) => <tr>{children}</tr>,
+  TableRow: ({ children, onClick, className, ...rest }: { children?: ReactNode; onClick?: (e: unknown) => void; className?: string; [k: string]: unknown }) => (
+    <tr
+      className={className}
+      data-selected={typeof rest['data-selected'] === 'string' ? rest['data-selected'] : undefined}
+      onClick={onClick as never}
+    >
+      {children}
+    </tr>
+  ),
   Tabs: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
   TabsContent: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
   TabsList: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
@@ -162,14 +180,15 @@ vi.mock('@/lib/kit', () => ({
 }));
 
 vi.mock('@/lib/swr-query', () => ({
-  useSwrAnalyticsQuery: () => ({
-    data: [],
-    loading: false,
-    warming: false,
-    refreshing: false,
-    asOf: null,
-    error: null,
-  }),
+  useSwrAnalyticsQuery: (name: string) =>
+    swrFixtures.get(name) ?? {
+      data: [],
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: null,
+    },
 }));
 
 import { VisibleUnicodeText } from '@/components/QuickEditDraftDialog';
@@ -376,6 +395,7 @@ describe('PartsPage (/parts) — fresh install, drift badge, zero-token form, Me
 
   beforeEach(() => {
     jsonFixtures.clear();
+    swrFixtures.clear();
     fetchCalls = [];
     dom = installTestDom();
     vi.stubGlobal(
@@ -531,8 +551,8 @@ describe('PartsPage (/parts) — fresh install, drift badge, zero-token form, Me
     expect(dom.container.textContent).toContain('coding_codex');
     expect(dom.container.textContent).not.toContain(DRIFT_BADGE_LABEL);
 
-    // Tab 2 — Tools (MCP): 0 MCP services empty state + guided setup CTA
-    clickEl(findButton(dom.container, 'Tools (MCP)'));
+    // Tab 2 — Tools: 0 MCP services empty state + guided setup CTA
+    clickEl(findButton(dom.container, 'Tools'));
     expect(dom.container.textContent).toContain('No MCP services configured yet on this install');
     expect(dom.container.textContent).toContain('Open guided UC MCP setup');
 
@@ -541,8 +561,8 @@ describe('PartsPage (/parts) — fresh install, drift badge, zero-token form, Me
     expect(dom.container.textContent).toContain('No skills published yet');
     expect(dom.container.textContent).toContain('skills/<name>/v1/<name>/SKILL.md');
 
-    // Tab 4 — Harnesses & policy: Claude Code, Codex, client pins, standard tier, Disabled (allow_eval_launch=false)
-    clickEl(findButton(dom.container, 'Harnesses & policy'));
+    // Tab 4 — Policy: Claude Code, Codex, client pins, standard tier, Disabled (allow_eval_launch=false)
+    clickEl(findButton(dom.container, 'Policy'));
     expect(dom.container.textContent).toContain('2.1.0');
     expect(dom.container.textContent).toContain('0.166.0');
     expect(dom.container.textContent).toContain('standard (default)');
@@ -585,7 +605,7 @@ describe('PartsPage (/parts) — fresh install, drift badge, zero-token form, Me
       </MemoryRouter>,
       dom.container
     );
-    clickEl(findButton(dom.container, 'Harnesses & policy'));
+    clickEl(findButton(dom.container, 'Policy'));
     expect(byTestId(dom.container, 'mlflow-plugin-tier-status')?.textContent).toContain('On');
     const warn = byTestId(dom.container, 'tracing-double-storage-warning');
     expect(warn?.textContent).toContain('Claude Code sessions are stored twice');
@@ -614,13 +634,13 @@ describe('PartsPage (/parts) — fresh install, drift badge, zero-token form, Me
       </MemoryRouter>,
       dom.container
     );
-    clickEl(findButton(dom.container, 'Harnesses & policy'));
+    clickEl(findButton(dom.container, 'Policy'));
     expect(byTestId(dom.container, 'mlflow-plugin-tier-status')?.textContent).toContain('On');
     expect(byTestId(dom.container, 'tracing-double-storage-warning')).toBeNull();
     mountedCodexOnly.unmount();
   });
 
-  it('shows no turn-it-on pointer on Harnesses & policy when in-app eval launch is on', () => {
+  it('shows no turn-it-on pointer on Policy when in-app eval launch is on', () => {
     const overview = makeFreshInstallOverview();
     jsonFixtures.set('/api/cc/parts', {
       loading: false,
@@ -634,7 +654,7 @@ describe('PartsPage (/parts) — fresh install, drift badge, zero-token form, Me
       </MemoryRouter>,
       dom.container
     );
-    clickEl(findButton(dom.container, 'Harnesses & policy'));
+    clickEl(findButton(dom.container, 'Policy'));
     expect(dom.container.textContent).toContain('In-app eval launch:');
     expect(dom.container.textContent).toContain('Enabled');
     expect(byTestId(dom.container, 'eval-launch-off-pointer')).toBeNull();
@@ -688,20 +708,11 @@ describe('PartsPage (/parts) — fresh install, drift badge, zero-token form, Me
 
     expect(dom.container.textContent).toContain(DRIFT_BADGE_LABEL);
     expect(dom.container.textContent).toContain('system.ai.databricks-claude-opus-4-6');
-    // D7: When any row has drift, the 4-column diff view appears (with "Matches live" for non-drifted rows)
-    const driftTable = findElements(
-      dom.container,
-      (el) => el.getAttribute?.('data-testid') === 'models-services-table'
-    )[0];
-    const driftHeaders = findElements(driftTable, (el) => el.tagName === 'TH').map((el) =>
-      (el.textContent ?? '').trim()
-    );
-    expect(driftHeaders).toEqual(['Service & status', 'Live UC routing', 'Repo / applied routing', 'Actions']);
-    expect(driftTable.textContent).toContain('Matches live');
+    expect(byTestId(dom.container, 'models-health-summary')?.textContent).toContain('1 of 3 need attention');
 
-    // Click "Measure it first" on coding_default -> cost-preview MUST query LIVE Opus, never repo Sonnet!
+    // Click "Measure a change to this model" on coding_default -> cost-preview MUST query LIVE Opus, never repo Sonnet!
     await act(async () => {
-      clickEl(findButton(dom.container, 'Measure it first'));
+      clickEl(findButton(dom.container, 'Measure a change to this model'));
       await Promise.resolve();
     });
 
@@ -737,8 +748,8 @@ describe('PartsPage (/parts) — fresh install, drift badge, zero-token form, Me
       dom.container
     );
 
-    // Expand form
-    clickEl(findButton(dom.container, 'Add model service'));
+    // Open Add model dialog (replaces inline explainer card per kit §9.3)
+    clickEl(findButton(dom.container, 'Add model'));
     expect(dom.container.textContent).toContain(RULE_204_FALLBACK_WARNING);
     expect(dom.container.textContent).toContain('Typed FQN mode active');
 
@@ -893,7 +904,7 @@ describe('PartsPage (/parts) — fresh install, drift badge, zero-token form, Me
     // Switch to Models tab and open RollbackPartDialog -> preview rollback with invisible Unicode -> renders <U+200B> & <U+F8FF>
     clickEl(findButton(dom.container, 'Models'));
     await act(async () => {
-      clickEl(findButton(dom.container, 'Roll back to earlier version'));
+      clickEl(findButton(dom.container, 'Roll back to an earlier version'));
       await Promise.resolve();
     });
     expect(dom.container.textContent).toContain('<U+200B>');
@@ -1061,8 +1072,8 @@ describe('PartsPage (/parts) — fresh install, drift badge, zero-token form, Me
     expect(dom.container.textContent).toContain('Unknown');
     expect(dom.container.textContent).not.toContain('Config-only');
 
-    // Tab 2 (Tools MCP): renders Unknown badge (NEVER Config-only) AND who-can-use "per the kit's config"
-    clickEl(findButton(dom.container, 'Tools (MCP)'));
+    // Tab 2 (Tools): renders Unknown badge (NEVER Config-only) AND who-can-use "per the kit's config"
+    clickEl(findButton(dom.container, 'Tools'));
     expect(dom.container.textContent).toContain('Unknown');
     expect(dom.container.textContent).not.toContain('Config-only');
     expect(dom.container.textContent).toContain(CONFIG_ACCESS_SOURCE_LABEL);
@@ -1092,7 +1103,7 @@ describe('PartsPage (/parts) — fresh install, drift badge, zero-token form, Me
     mounted.unmount();
   });
 
-  it('M2-1: consolidates harness/policy/rate-limit controls under Harnesses & policy and keeps 4-column Models table with sticky visible 3-button Actions fitting at 1280px', () => {
+  it('Kit §9.3 + M2-1: merges model services with 7-day usage into one table, puts non-kit endpoints behind "Show them", opens ModelDetailSheet on row click, and puts per-harness Edit settings under Policy with zero "·" joins', () => {
     const overview = makeFreshInstallOverview();
     overview.models.rows[0] = {
       ...overview.models.rows[0],
@@ -1104,6 +1115,67 @@ describe('PartsPage (/parts) — fresh install, drift badge, zero-token form, Me
     };
     jsonFixtures.set('/api/cc/parts', { loading: false, error: null, data: overview });
     jsonFixtures.set('/api/cc/parts/coverage', { loading: false, error: null, data: EMPTY_COVERAGE });
+    swrFixtures.set('service_usage_7d', {
+      data: [
+        {
+          service_name: 'cap_cat.cap_gateway.coding_default',
+          requests: 1200,
+          succeeded: 1188,
+          throttled: 0,
+          denied: 0,
+          server_errors: 0,
+          worst_daily_p95_ms: 47000,
+          output_tokens: 100000,
+          requesters: 12,
+          list_cost: 42.5,
+          currency_code: 'USD',
+        },
+        {
+          service_name: 'cap_cat.cap_gateway.coding_codex',
+          requests: 150,
+          succeeded: 150,
+          throttled: 0,
+          denied: 0,
+          server_errors: 0,
+          worst_daily_p95_ms: 18500,
+          output_tokens: 10000,
+          requesters: 4,
+          list_cost: null,
+          currency_code: null,
+        },
+        {
+          service_name: 'other_cat.team.custom_endpoint_a',
+          requests: 300,
+          succeeded: 295,
+          throttled: 0,
+          denied: 0,
+          server_errors: 0,
+          worst_daily_p95_ms: 9200,
+          output_tokens: 5000,
+          requesters: 3,
+          list_cost: 12.0,
+          currency_code: 'USD',
+        },
+        {
+          service_name: 'other_cat.team.custom_endpoint_b',
+          requests: 50,
+          succeeded: 50,
+          throttled: 0,
+          denied: 0,
+          server_errors: 0,
+          worst_daily_p95_ms: 5100,
+          output_tokens: 1000,
+          requesters: 1,
+          list_cost: 3.0,
+          currency_code: 'USD',
+        },
+      ],
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: null,
+    });
 
     const mounted = mountReact(
       <MemoryRouter initialEntries={['/parts']}>
@@ -1112,84 +1184,72 @@ describe('PartsPage (/parts) — fresh install, drift badge, zero-token form, Me
       dom.container
     );
 
-    // Models tab: duplicate harness panel & policy columns are gone
-    const modelsTab = findElements(dom.container, (el) => el.getAttribute?.('data-testid') === 'parts-tab-models')[0];
+    // Models tab: single merged table (7 columns), healthy header summary, exception-only badges (no green "Live" badge on healthy rows), ≤ 1 navy button
+    const modelsTab = byTestId(dom.container, 'parts-tab-models')!;
     expect(modelsTab).toBeDefined();
-    expect(modelsTab.textContent).not.toContain('What each harness offers developers');
-    expect(modelsTab.textContent).not.toContain('Edit harnesses');
-    expect(modelsTab.textContent).not.toContain('Edit model access');
-    expect(modelsTab.textContent).not.toContain('Offer system.ai model');
+    expect(modelsTab.textContent).not.toContain('Model service use and cost, last 7 days');
+    expect(byTestId(dom.container, 'models-health-summary')?.textContent).toContain(
+      'All 3 are live and match the repo'
+    );
 
-    // D7: When no row has drift, Models table renders 3 columns (Service & status, Routing, Actions) with no duplicate routing column
-    const modelsTable = findElements(
-      dom.container,
-      (el) => el.getAttribute?.('data-testid') === 'models-services-table'
-    )[0];
+    const modelsTable = byTestId(dom.container, 'models-services-table')!;
     expect(modelsTable).toBeDefined();
     const headers = findElements(modelsTable, (el) => el.tagName === 'TH').map((el) => (el.textContent ?? '').trim());
-    expect(headers).toEqual(['Service & status', 'Routing', 'Actions']);
+    expect(headers).toEqual(['Model service', 'Used by', 'Requests', 'Success', 'p95, worst day', 'Cost', 'Actions']);
+    expect(modelsTable.textContent).toContain('claude-sonnet-5-5, then claude-sonnet-5');
+    expect(modelsTable.textContent).toContain('47.0 s');
+    expect(modelsTable.textContent).toContain('$42.50');
+    // Unpriced codex traffic shows Unknown, never $0
+    expect(modelsTable.textContent).toContain('Unknown');
+    expect(modelsTable.textContent).not.toContain('$0');
 
-    const actionsHeader = findElements(
-      modelsTable,
-      (el) => el.getAttribute?.('data-testid') === 'models-actions-header'
-    )[0];
-    expect(actionsHeader.getAttribute?.('class')).toContain('sticky');
-    expect(actionsHeader.getAttribute?.('class')).toContain('right-0');
+    // Non-kit endpoints footer summary + Show them toggle
+    const outsideSummary = byTestId(dom.container, 'outside-kit-endpoints-summary');
+    expect(outsideSummary?.textContent).toContain('2 other endpoints were called outside the kit');
+    expect(outsideSummary?.textContent).toContain('350 requests');
+    expect(byTestId(dom.container, 'outside-kit-endpoints-table')).toBeNull();
+    clickEl(byTestId(dom.container, 'toggle-outside-endpoints')!);
+    const outsideTable = byTestId(dom.container, 'outside-kit-endpoints-table');
+    expect(outsideTable?.textContent).toContain('custom_endpoint_a');
+    expect(outsideTable?.textContent).toContain('custom_endpoint_b');
 
-    const actionsCell = findElements(
-      modelsTable,
-      (el) => el.getAttribute?.('data-testid') === 'models-actions-cell-coding_default'
-    )[0];
-    expect(actionsCell).toBeDefined();
-    expect(actionsCell.getAttribute?.('class')).toContain('sticky');
-    expect(actionsCell.getAttribute?.('class')).toContain('right-0');
-    // All 3 action buttons rendered directly (no hidden row menu)
-    const rowActionLabels = findElements(actionsCell, (el) => el.tagName === 'BUTTON').map((b) =>
-      (b.textContent ?? '').trim()
-    );
-    expect(rowActionLabels).toEqual(['Kill / Restore', 'Roll back to earlier version', 'Measure it first']);
+    // Clicking a model row opens ModelDetailSheet side panel
+    const firstDataRow = findElements(modelsTable, (el) => el.tagName === 'TR')[1];
+    clickEl(firstDataRow);
+    const detailSheet = byTestId(dom.container, 'model-detail-sheet-coding_default');
+    expect(detailSheet).not.toBeNull();
+    expect(detailSheet?.textContent).toContain('Live routing matches the repo');
+    expect(detailSheet?.textContent).toContain('47.0 s');
 
-    // Verify sum of max-widths across all 3 columns fits inside a 1280px viewport
-    const firstRowCells = findElements(
-      findElements(modelsTable, (el) => el.tagName === 'TR')[1],
-      (el) => el.tagName === 'TD'
-    );
-    expect(firstRowCells).toHaveLength(3);
-    const totalMaxPx = firstRowCells.reduce((sum, td) => {
-      const m = /max-w-\[(\d+)px\]/.exec(td.getAttribute?.('class') ?? '');
-      expect(m, 'every Models table column should cap width so Actions stay visible at 1280px').not.toBeNull();
-      return sum + Number(m![1]);
-    }, 0);
-    expect(totalMaxPx).toBeLessThanOrEqual(980);
+    // Navigate to Policy tab
+    clickEl(findButton(dom.container, 'Policy'));
+    const policyTab = byTestId(dom.container, 'parts-tab-harnesses')!;
+    expect(policyTab).toBeDefined();
 
-    // Clicking "Policies & rate limits" navigates cleanly to Harnesses & policy tab
-    clickEl(findButton(dom.container, 'Policies & rate limits'));
-    const harnessesTab = findElements(
-      dom.container,
-      (el) => el.getAttribute?.('data-testid') === 'parts-tab-harnesses'
-    )[0];
-    expect(harnessesTab).toBeDefined();
+    // Fold-in #2: zero "·" fact joins on Policy tab
+    expect(policyTab.textContent).not.toContain('·');
 
-    // All consolidated controls live under Harnesses & policy (zero capability lost)
-    expect(harnessesTab.textContent).toContain('Edit harnesses');
-    expect(harnessesTab.textContent).toContain('Edit harness settings');
-    expect(harnessesTab.textContent).toContain('Offer system.ai model');
-    expect(harnessesTab.textContent).toContain('Edit models');
-    expect(harnessesTab.textContent).toContain('default agent');
-    expect(harnessesTab.textContent).toContain('static list');
-    expect(harnessesTab.textContent).toContain('Model service policies & rate limits');
-    expect(harnessesTab.textContent).toContain('Edit model access');
-    expect(harnessesTab.textContent).toContain('60/minute user default');
-    expect(harnessesTab.textContent).toContain('devs-group');
+    // Fold-in #3: panel-wide "Edit harness settings" is gone; per-harness "Edit settings" opens preselected dialog with current settings
+    expect(policyTab.textContent).not.toContain('Edit harness settings');
+    expect(policyTab.textContent).toContain('Edit harnesses');
+    expect(policyTab.textContent).toContain('Offer system.ai model');
+    expect(policyTab.textContent).toContain('Edit models');
+    expect(policyTab.textContent).toContain('Edit settings');
+    expect(policyTab.textContent).toContain('Default agent');
+    expect(policyTab.textContent).toContain('Static list');
+    expect(policyTab.textContent).toContain('Model service policies & rate limits');
+    expect(policyTab.textContent).toContain('Edit model access');
+    expect(policyTab.textContent).toContain('60/minute user default');
+    expect(policyTab.textContent).toContain('devs-group');
 
-    // Moved controls still open their dialogs cleanly
-    clickEl(findButton(harnessesTab, 'Edit model access'));
-    expect(findElements(dom.container, (el) => el.getAttribute?.('role') === 'dialog').length).toBeGreaterThan(0);
+    clickEl(byTestId(policyTab, 'edit-harness-settings-CODING_AGENT_CLAUDE_CODE')!);
+    expect(dom.container.textContent).toContain('Current settings for Claude Code');
+    expect(dom.container.textContent).not.toContain('CODING_AGENT_CLAUDE_CODE');
 
     mounted.unmount();
   });
 
-  it('N-4: keeps Tools (MCP) and Skills tables bounded to 1280px with sticky visible Actions columns', () => {
+  it('N-4 + 390px overflow fix: wraps Tools and Skills tables in overflow-x-auto with zero sticky fixed-min-width columns and zero "·" joins', () => {
     const overview = makeFreshInstallOverview();
     overview.mcp.rows = [
       {
@@ -1223,49 +1283,27 @@ describe('PartsPage (/parts) — fresh install, drift badge, zero-token form, Me
     jsonFixtures.set('/api/cc/parts', { loading: false, error: null, data: overview });
     jsonFixtures.set('/api/cc/parts/coverage', { loading: false, error: null, data: EMPTY_COVERAGE });
 
-    // 1. Tools (MCP) tab layout check
+    // 1. Tools tab layout check (single navy "Add tool" button in tab bar, no sticky min-w column, no "·" joins)
     const mountedMcp = mountReact(
       <MemoryRouter initialEntries={['/parts?tab=mcp']}>
         <PartsPage />
       </MemoryRouter>,
       dom.container
     );
-    const mcpTab = findElements(dom.container, (el) => el.getAttribute?.('data-testid') === 'parts-tab-mcp')[0];
+    expect(byTestId(dom.container, 'catalog-add-tool-btn')?.textContent).toContain('Add tool');
+    const mcpTab = byTestId(dom.container, 'parts-tab-mcp')!;
     expect(mcpTab).toBeDefined();
-    expect(mcpTab.textContent).toContain('Add MCP server');
     expect(mcpTab.textContent).toContain('Kill MCP server');
+    expect(mcpTab.textContent).not.toContain('·');
 
-    const mcpTable = findElements(mcpTab, (el) => el.getAttribute?.('data-testid') === 'mcp-services-table')[0];
+    const mcpTable = byTestId(mcpTab, 'mcp-services-table')!;
     expect(mcpTable).toBeDefined();
-    const mcpActionsHeader = findElements(
-      mcpTable,
-      (el) => el.getAttribute?.('data-testid') === 'mcp-actions-header'
-    )[0];
-    expect(mcpActionsHeader.getAttribute?.('class')).toContain('sticky');
-    expect(mcpActionsHeader.getAttribute?.('class')).toContain('right-0');
-
-    const mcpActionsCell = findElements(
-      mcpTable,
-      (el) => el.getAttribute?.('data-testid') === 'mcp-actions-cell-github_enterprise_issues_server'
-    )[0];
-    expect(mcpActionsCell).toBeDefined();
-    expect(mcpActionsCell.getAttribute?.('class')).toContain('sticky');
-    expect(mcpActionsCell.getAttribute?.('class')).toContain('right-0');
-    expect(mcpActionsCell.getAttribute?.('class')).toContain('bg-card');
+    const mcpActionsCell = byTestId(mcpTable, 'mcp-actions-cell-github_enterprise_issues_server')!;
+    expect(mcpActionsCell.getAttribute?.('class') ?? '').not.toContain('sticky');
+    expect(mcpActionsCell.getAttribute?.('class') ?? '').not.toContain('min-w-[');
     expect(
       findElements(mcpActionsCell, (el) => el.tagName === 'BUTTON').map((b) => (b.textContent ?? '').trim())
     ).toEqual(['Measure it first', 'Roll back']);
-
-    const mcpCells = findElements(findElements(mcpTable, (el) => el.tagName === 'TR')[1], (el) => el.tagName === 'TD');
-    expect(mcpCells).toHaveLength(6);
-    const mcpTotalMaxPx = mcpCells.reduce((sum, td) => {
-      const cls = td.getAttribute?.('class') ?? '';
-      expect(cls).toContain('whitespace-normal');
-      const m = /max-w-\[(\d+)px\]/.exec(cls);
-      expect(m, 'every MCP table column should cap width so Actions stay visible at 1280px').not.toBeNull();
-      return sum + Number(m![1]);
-    }, 0);
-    expect(mcpTotalMaxPx).toBeLessThanOrEqual(980);
     mountedMcp.unmount();
 
     // 2. Skills tab layout check
@@ -1275,43 +1313,19 @@ describe('PartsPage (/parts) — fresh install, drift badge, zero-token form, Me
       </MemoryRouter>,
       dom.container
     );
-    const skillsTab = findElements(dom.container, (el) => el.getAttribute?.('data-testid') === 'parts-tab-skills')[0];
+    expect(byTestId(dom.container, 'catalog-add-skill-btn')?.textContent).toContain('Add skill');
+    const skillsTab = byTestId(dom.container, 'parts-tab-skills')!;
     expect(skillsTab).toBeDefined();
+    expect(skillsTab.textContent).not.toContain('·');
 
-    const skillsTable = findElements(skillsTab, (el) => el.getAttribute?.('data-testid') === 'skills-table')[0];
+    const skillsTable = byTestId(skillsTab, 'skills-table')!;
     expect(skillsTable).toBeDefined();
-    const skillsActionsHeader = findElements(
-      skillsTable,
-      (el) => el.getAttribute?.('data-testid') === 'skills-actions-header'
-    )[0];
-    expect(skillsActionsHeader.getAttribute?.('class')).toContain('sticky');
-    expect(skillsActionsHeader.getAttribute?.('class')).toContain('right-0');
-
-    const skillsActionsCell = findElements(
-      skillsTable,
-      (el) => el.getAttribute?.('data-testid') === 'skills-actions-cell-databricks_sql_optimizer'
-    )[0];
-    expect(skillsActionsCell).toBeDefined();
-    expect(skillsActionsCell.getAttribute?.('class')).toContain('sticky');
-    expect(skillsActionsCell.getAttribute?.('class')).toContain('right-0');
-    expect(skillsActionsCell.getAttribute?.('class')).toContain('bg-card');
+    const skillsActionsCell = byTestId(skillsTable, 'skills-actions-cell-databricks_sql_optimizer')!;
+    expect(skillsActionsCell.getAttribute?.('class') ?? '').not.toContain('sticky');
+    expect(skillsActionsCell.getAttribute?.('class') ?? '').not.toContain('min-w-[');
     expect(
       findElements(skillsActionsCell, (el) => el.tagName === 'BUTTON').map((b) => (b.textContent ?? '').trim())
     ).toEqual(['Measure it first', 'Roll back']);
-
-    const skillsCells = findElements(
-      findElements(skillsTable, (el) => el.tagName === 'TR')[1],
-      (el) => el.tagName === 'TD'
-    );
-    expect(skillsCells).toHaveLength(6);
-    const skillsTotalMaxPx = skillsCells.reduce((sum, td) => {
-      const cls = td.getAttribute?.('class') ?? '';
-      expect(cls).toContain('whitespace-normal');
-      const m = /max-w-\[(\d+)px\]/.exec(cls);
-      expect(m, 'every Skills table column should cap width so Actions stay visible at 1280px').not.toBeNull();
-      return sum + Number(m![1]);
-    }, 0);
-    expect(skillsTotalMaxPx).toBeLessThanOrEqual(980);
     mountedSkills.unmount();
   });
 
@@ -1488,5 +1502,287 @@ describe('PartsPage (/parts) — fresh install, drift badge, zero-token form, Me
     expect(modal?.textContent).toContain('skills/team-bundle-guide/v1');
 
     mounted.unmount();
+  });
+
+  it('C1: when /api/cc/parts fails while tracing is on, legacy fallback resyncs tracing to On from quick-context and never preselects tracing-OFF', async () => {
+    jsonFixtures.set('/api/cc/parts', { loading: false, error: 'Unity Catalog read failed', data: null });
+    jsonFixtures.set('/api/cc/parts/coverage', { loading: false, error: null, data: EMPTY_COVERAGE });
+    jsonFixtures.set('/api/cc/config', {
+      loading: false,
+      error: null,
+      data: {
+        defaultAgent: 'CODING_AGENT_CLAUDE_CODE',
+        agents: [
+          {
+            agent: 'CODING_AGENT_CLAUDE_CODE',
+            source: 'model_services',
+            models: ['cap_cat.cap_gateway.coding_default'],
+            defaults: { default_model: 'cap_cat.cap_gateway.coding_default' },
+            location: null,
+          },
+        ],
+      },
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: string | URL) => {
+        const url = String(input);
+        if (url === '/api/cc/draft/quick-context') {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: () =>
+              Promise.resolve({
+                catalog: 'cap_cat',
+                killableServices: ['coding_default'],
+                killedModelServices: [],
+                grantedHarnessServices: ['coding_default'],
+                modelServiceUsers: [],
+                harnessAgents: [
+                  {
+                    agent: 'CODING_AGENT_CLAUDE_CODE',
+                    modelServices: ['cap_cat.cap_gateway.coding_default'],
+                    defaultModels: { default_model: 'cap_cat.cap_gateway.coding_default' },
+                    settingsKeys: ['tracing'],
+                    tracingEnabled: true,
+                  },
+                ],
+                defaultAgent: 'CODING_AGENT_CLAUDE_CODE',
+                mcpServers: [],
+                skills: [],
+                kitYamlHasComments: false,
+              }),
+          });
+        }
+        return Promise.resolve({ ok: false, status: 500, json: () => Promise.resolve({ error: 'unexpected' }) });
+      })
+    );
+
+    const mounted = mountReact(
+      <MemoryRouter initialEntries={['/parts?tab=harnesses']}>
+        <PartsPage />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    // Card shows Unknown (never Off (not set)) when /api/cc/parts failed
+    expect(dom.container.textContent).toContain('Tracing: Unknown');
+    expect(dom.container.textContent).not.toContain('Tracing: Off (not set)');
+
+    // Click "Edit settings" on Claude Code -> quick-context resyncs tracingEnabled from null to true
+    const editBtn = byTestId(dom.container, 'edit-harness-settings-CODING_AGENT_CLAUDE_CODE')!;
+    expect(editBtn.getAttribute?.('aria-label')).toBe('Edit Claude Code settings');
+    await act(async () => {
+      clickEl(editBtn);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(byTestId(dom.container, 'quick-current-tracing-value')?.textContent).toBe('On');
+    const tracingControl = byTestId(dom.container, 'quick-tracing-control');
+    const selectEl = findElements(tracingControl!, (el) => el.getAttribute?.('data-value') !== null)[0];
+    expect(selectEl?.getAttribute?.('data-value')).toBe('true');
+
+    mounted.unmount();
+  });
+
+  it('C1: when both /api/cc/parts and quick-context fail, dialog shows Unknown, preselects nothing, and disables Preview diff until admin chooses', async () => {
+    jsonFixtures.set('/api/cc/parts', { loading: false, error: 'Unity Catalog read failed', data: null });
+    jsonFixtures.set('/api/cc/parts/coverage', { loading: false, error: null, data: EMPTY_COVERAGE });
+    jsonFixtures.set('/api/cc/config', {
+      loading: false,
+      error: null,
+      data: {
+        defaultAgent: 'CODING_AGENT_CLAUDE_CODE',
+        agents: [
+          {
+            agent: 'CODING_AGENT_CLAUDE_CODE',
+            source: 'model_services',
+            models: ['cap_cat.cap_gateway.coding_default'],
+            defaults: { default_model: 'cap_cat.cap_gateway.coding_default' },
+            location: null,
+          },
+        ],
+      },
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() => Promise.resolve({ ok: false, status: 503, json: () => Promise.resolve({ error: 'unavailable' }) }))
+    );
+
+    const mounted = mountReact(
+      <MemoryRouter initialEntries={['/parts?tab=harnesses']}>
+        <PartsPage />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    await act(async () => {
+      clickEl(byTestId(dom.container, 'edit-harness-settings-CODING_AGENT_CLAUDE_CODE')!);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(byTestId(dom.container, 'quick-current-tracing-value')?.textContent).toBe('Unknown');
+    expect(dom.container.textContent).not.toContain('Off (not set)');
+    const tracingControl = byTestId(dom.container, 'quick-tracing-control');
+    const selectEl = findElements(tracingControl!, (el) => el.getAttribute?.('data-value') !== null)[0];
+    expect(selectEl?.getAttribute?.('data-value')).toBe('');
+    expect(byTestId(dom.container, 'quick-tracing-choose-prompt')?.textContent).toContain('Choose On or Off');
+    const previewBtn = findButton(dom.container, 'Preview diff');
+    expect(previewBtn.getAttribute?.('disabled')).not.toBeNull();
+
+    mounted.unmount();
+  });
+
+  it('C2: reports healthStatus unknown separately from need attention when Unity Catalog cannot be read', () => {
+    const overview = makeFreshInstallOverview();
+    overview.models.rows = overview.models.rows.map((r) => ({
+      ...r,
+      live: null,
+      hasDrift: false,
+      healthStatus: 'unknown' as const,
+    }));
+    jsonFixtures.set('/api/cc/parts', { loading: false, error: null, data: overview });
+    jsonFixtures.set('/api/cc/parts/coverage', { loading: false, error: null, data: EMPTY_COVERAGE });
+
+    const mounted = mountReact(
+      <MemoryRouter initialEntries={['/parts']}>
+        <PartsPage />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    const summary = byTestId(dom.container, 'models-health-summary');
+    expect(summary?.textContent).toContain("Status unknown for 3: Unity Catalog couldn't be read");
+    expect(summary?.textContent).not.toContain('need attention');
+    // 4c-C1: Unknown live rows say "Couldn't read live routing", never "Not in live Unity Catalog"
+    expect(dom.container.textContent).toContain("Couldn't read live routing");
+    expect(dom.container.textContent).not.toContain('Not in live Unity Catalog');
+
+    mounted.unmount();
+
+    // Mixed: 1 drift + 1 unknown + 1 live -> shows 1 of 3 need attention AND Status unknown for 1 separately
+    const mixed = makeFreshInstallOverview();
+    mixed.models.rows[0] = { ...mixed.models.rows[0], hasDrift: true, healthStatus: 'live' };
+    mixed.models.rows[1] = { ...mixed.models.rows[1], live: null, hasDrift: false, healthStatus: 'unknown' };
+    jsonFixtures.set('/api/cc/parts', { loading: false, error: null, data: mixed });
+
+    const mountedMixed = mountReact(
+      <MemoryRouter initialEntries={['/parts']}>
+        <PartsPage />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    const mixedSummary = byTestId(dom.container, 'models-health-summary');
+    expect(mixedSummary?.textContent).toContain('1 of 3 need attention');
+    expect(mixedSummary?.textContent).toContain("Status unknown for 1: Unity Catalog couldn't be read");
+    expect(mixedSummary?.textContent).not.toContain('2 of 3 need attention');
+
+    mountedMixed.unmount();
+  });
+
+  it('4c K1/K2 + shoulds: Lava active tab underline, no page description, >=1% rate-limit rule, full FQN lookup, real 0 on empty successful usage, Retry on usage error', () => {
+    const overview = makeFreshInstallOverview();
+    jsonFixtures.set('/api/cc/parts', { loading: false, error: null, data: overview });
+    jsonFixtures.set('/api/cc/parts/coverage', { loading: false, error: null, data: EMPTY_COVERAGE });
+    swrFixtures.set('service_usage_7d', {
+      data: [
+        {
+          service_name: 'cap_cat.cap_gateway.coding_default',
+          requests: 1000,
+          succeeded: 999,
+          throttled: 9, // 0.9% < 1% -> NOT Rate limited
+          denied: 0,
+          server_errors: 0,
+          worst_daily_p95_ms: 12000,
+          output_tokens: 10000,
+          requesters: 5,
+          list_cost: 10,
+          currency_code: 'USD',
+        },
+        {
+          service_name: 'cap_cat.cap_gateway.coding_codex',
+          requests: 1000,
+          succeeded: 980,
+          throttled: 10, // 1.0% >= 1% -> Rate limited
+          denied: 0,
+          server_errors: 0,
+          worst_daily_p95_ms: 14000,
+          output_tokens: 10000,
+          requesters: 3,
+          list_cost: 5,
+          currency_code: 'USD',
+        },
+        {
+          // Different catalog/schema sharing short name coding_fast -> must NOT match cap_cat.cap_gateway.coding_fast!
+          service_name: 'other_cat.other_schema.coding_fast',
+          requests: 500,
+          succeeded: 500,
+          throttled: 0,
+          denied: 0,
+          server_errors: 0,
+          worst_daily_p95_ms: 5000,
+          output_tokens: 2000,
+          requesters: 2,
+          list_cost: 2,
+          currency_code: 'USD',
+        },
+      ],
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: null,
+    });
+
+    const mounted = mountReact(
+      <MemoryRouter initialEntries={['/parts']}>
+        <PartsPage />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    // K1: active tab uses border-brand (Lava) and tablist has no overflow-x-auto scrollbar
+    const modelsTabBtn = findButton(dom.container, 'Models');
+    expect(modelsTabBtn.getAttribute?.('class') ?? '').toContain('border-brand');
+    const tablist = findElements(dom.container, (el) => el.getAttribute?.('role') === 'tablist')[0];
+    expect(tablist?.getAttribute?.('class') ?? '').not.toContain('overflow-x-auto');
+
+    // Rate limited appears once (for coding_codex at 1.0%, NOT coding_default at 0.9%)
+    const tableText = byTestId(dom.container, 'models-services-table')?.textContent ?? '';
+    expect(tableText.match(/Rate limited/g)?.length).toBe(1);
+    // other_cat.other_schema.coding_fast goes to outside-kit summary (not matched to cap_cat.cap_gateway.coding_fast)
+    expect(byTestId(dom.container, 'outside-kit-endpoints-summary')?.textContent).toContain('1 other endpoint');
+    // coding_fast has 0 requests from a successful query (real 0)
+    const rows = findElements(byTestId(dom.container, 'models-services-table')!, (el) => el.tagName === 'TR');
+    const fastRow = rows.find((r) => r.textContent?.includes('coding_fast'));
+    expect(fastRow?.textContent).toContain('0');
+
+    mounted.unmount();
+
+    // Usage failure footer: no raw error string, shows plain message + Retry
+    swrFixtures.set('service_usage_7d', {
+      data: null,
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: 'RAW_INTERNAL_SQL_STACK_TRACE_XYZ',
+    });
+    const mountedErr = mountReact(
+      <MemoryRouter initialEntries={['/parts']}>
+        <PartsPage />
+      </MemoryRouter>,
+      dom.container
+    );
+    const errFooter = byTestId(dom.container, 'models-usage-error-footer');
+    expect(errFooter?.textContent).toContain("Couldn't load 7-day usage metrics");
+    expect(errFooter?.textContent).not.toContain('RAW_INTERNAL_SQL_STACK_TRACE_XYZ');
+    expect(findButton(errFooter!, 'Retry')).toBeDefined();
+
+    mountedErr.unmount();
   });
 });

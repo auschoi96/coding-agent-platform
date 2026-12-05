@@ -30,7 +30,13 @@ export function pct(v: unknown, digits = 0): string {
 export function ratio(part: unknown, whole: unknown, digits = 1): string {
   const p = n(part);
   const w = n(whole);
-  return p === null || !w ? '—' : `${((p / w) * 100).toFixed(digits)}%`;
+  if (p === null || !w) return '—';
+  const pctVal = (p / w) * 100;
+  if (p < w && Number(pctVal.toFixed(digits)) >= 100) {
+    const cap = digits === 0 ? '99' : (100 - Math.pow(10, -digits)).toFixed(digits);
+    return `${cap}%`;
+  }
+  return `${pctVal.toFixed(digits)}%`;
 }
 
 export function money(v: unknown, currency: string | null = 'USD'): string {
@@ -140,6 +146,54 @@ export function agentLabel(v: string | null | undefined): string {
     .replace(/^CODING_AGENT_/, '')
     .toLowerCase()
     .replace(/_/g, ' ');
+}
+
+const HARNESS_DISPLAY_NAMES: Readonly<Record<string, string>> = {
+  CODING_AGENT_CLAUDE_CODE: 'Claude Code',
+  CODING_AGENT_CODEX: 'Codex',
+  CODING_AGENT_COPILOT_CLI: 'Copilot CLI',
+  CODING_AGENT_CURSOR_AGENT: 'Cursor Agent',
+  CODING_AGENT_GEMINI_CLI: 'Gemini CLI',
+  CODING_AGENT_OPENCODE: 'OpenCode',
+  CODING_AGENT_KILO: 'Kilo',
+  CODING_AGENT_PI: 'Pi',
+};
+
+/** Plain display name for a coding-agent harness enum (never raw CODING_AGENT_*). */
+export function formatHarnessDisplayName(v: string | null | undefined): string {
+  if (typeof v !== 'string' || !v.trim()) return '—';
+  const trimmed = v.trim();
+  const known = HARNESS_DISPLAY_NAMES[trimmed.toUpperCase()];
+  if (known) return known;
+  return agentLabel(trimmed)
+    .split(' ')
+    .filter(Boolean)
+    .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+    .join(' ');
+}
+
+/** Shortens a backing model FQN for compact catalog subtitles ("system.ai.databricks-claude-sonnet-5-5" → "claude-sonnet-5-5"). */
+export function shortBackingModel(v: string | null | undefined): string {
+  if (typeof v !== 'string' || !v.trim()) return '—';
+  return v
+    .trim()
+    .replace(/^system\.ai\.databricks-/i, '')
+    .replace(/^system\.ai\./i, '');
+}
+
+/** Formats primary + fallback routing as one plain line ("claude-sonnet-5-5, then claude-sonnet-5"). */
+export function formatRoutingSummary(
+  destinations: readonly string[] | null | undefined,
+  fallbacks: readonly string[] | null | undefined,
+  options?: { healthStatus?: string | null }
+): string {
+  const primary = (destinations ?? []).filter(Boolean).map(shortBackingModel);
+  const fb = (fallbacks ?? []).filter(Boolean).map(shortBackingModel);
+  if (primary.length === 0) {
+    return options?.healthStatus === 'unknown' ? "Couldn't read live routing" : 'Not in live Unity Catalog';
+  }
+  if (fb.length === 0) return primary.join(', ');
+  return `${primary.join(', ')}, then ${fb.join(', ')}`;
 }
 
 // Green for Safe / Better (and legacy improvement). Amber for Inconclusive / No breakage (and legacy no_detectable_change).
