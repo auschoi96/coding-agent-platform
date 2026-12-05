@@ -142,6 +142,28 @@ def is_hmac_sample_key(key: str | None) -> bool:
     return bool(re.fullmatch(r"h1_[0-9a-f]{29}", s))
 
 
+def has_hmac_faithfulness_records(
+    spark,
+    F,
+    dataset: str | None,
+    *,
+    answers_table: str | None = None,
+) -> bool:
+    """True when `dataset` (`faithfulness_review`) or `answers_table` (`faithfulness_answers`) holds at least one
+    HMAC-keyed (`h1_...`) record that cannot be joined without `cap_faithfulness_hmac`. Returns False when nothing
+    has been sampled with HMAC so unsampled runs cleanly omit `card.faithfulness`."""
+    if dataset and spark.catalog.tableExists(dataset):
+        rows = spark.table(dataset).select(F.get_json_object("inputs", "$.sample_key").alias("sample_key")).collect()
+        if any(is_hmac_sample_key(getattr(r, "sample_key", None)) for r in rows):
+            return True
+    resolved_answers = answers_table if answers_table is not None else default_answers_table(dataset)
+    if resolved_answers and spark.catalog.tableExists(resolved_answers):
+        rows = spark.table(resolved_answers).select(F.col("sample_key").alias("sample_key")).collect()
+        if any(is_hmac_sample_key(getattr(r, "sample_key", None)) for r in rows):
+            return True
+    return False
+
+
 def sample_key(trial_id: str, *, hmac_key: bytes | str | None = None) -> str:
     """The record's blind key for an attempt (32-char lowercase string).
 

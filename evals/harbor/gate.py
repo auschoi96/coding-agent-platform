@@ -2274,25 +2274,38 @@ def judge(a, spark, mlflow, F) -> dict:
         else ""
     )
     # Report only (WP2.1 + Release Y): read after the verdict and the rung are set, and nothing above reads it.
-    # Never silently drop card.faithfulness when --faithfulness-hmac-secret is missing or unreadable: emit an explicit
-    # unavailable value so the card shows "Grader agreement unavailable" instead of silently omitting the figure.
+    # M17 11:38Z should: emit "faithfulness=unavailable:hmac_secret_missing" ONLY when HMAC-keyed faithfulness records
+    # exist (or the check fails) and cannot be read because the HMAC secret is missing. An ordinary gated run with
+    # nothing sampled still omits card.faithfulness cleanly per contract.
     faithfulness = None
     if getattr(a, "faithfulness_dataset", None):
-        from cap_harbor.faithfulness import UNAVAILABLE_HMAC_LABEL, label_for_measurement, read_hmac_secret
+        from cap_harbor.faithfulness import (
+            UNAVAILABLE_HMAC_LABEL,
+            has_hmac_faithfulness_records,
+            label_for_measurement,
+            read_hmac_secret,
+        )
 
+        answers_tbl = getattr(a, "faithfulness_answers_table", None) or None
         hmac_secret_name = str(getattr(a, "faithfulness_hmac_secret", "") or "").strip()
         hmac_key = None
         if hmac_secret_name:
             try:
                 hmac_key = read_hmac_secret(hmac_secret_name)
-            except Exception as e:  # noqa: BLE001 - report only: explicit unavailable label, never silent drop
-                print(f"card.faithfulness unavailable (hmac secret): {type(e).__name__}: {e}")
-                faithfulness = UNAVAILABLE_HMAC_LABEL
+            except Exception as e:  # noqa: BLE001 - report only: surface unavailable ONLY if HMAC records exist
+                print(f"card.faithfulness hmac secret unreadable: {type(e).__name__}: {e}")
+                try:
+                    has_hmac = has_hmac_faithfulness_records(spark, F, a.faithfulness_dataset, answers_table=answers_tbl)
+                except Exception as check_err:  # noqa: BLE001 - fail honest when table check also fails
+                    print(f"card.faithfulness hmac record check failed: {type(check_err).__name__}: {check_err}")
+                    has_hmac = True
+                if has_hmac:
+                    faithfulness = UNAVAILABLE_HMAC_LABEL
         if faithfulness is None:
             try:
                 faithfulness = label_for_measurement(
                     spark, F, dataset=a.faithfulness_dataset, trials_table=a.trials_table, run_id=a.run_id,
-                    answers_table=getattr(a, "faithfulness_answers_table", None) or None,
+                    answers_table=answers_tbl,
                     judge_scores_table=getattr(a, "judge_scores_table", None) or None,
                     hmac_key=hmac_key,
                 )

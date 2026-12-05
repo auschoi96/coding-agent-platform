@@ -723,46 +723,91 @@ def test_contract_v4_hmac_sample_key_cannot_match_unsalted_and_main_fails_closed
         fa.main()
 
 
-def test_review_dataset_for_drops_modify_when_grant_modify_false(monkeypatch):
-    """Owner 11:01Z should: when --enqueue-managed-queue=false (/review writes only to faithfulness_answers),
-    reviewers get SELECT only on faithfulness_review and MODIFY is revoked."""
+def test_review_dataset_for_drops_modify_when_grant_modify_false(monkeypatch, capsys):
+    """Owner 11:01Z + M17 11:38Z should: when --enqueue-managed-queue=false (/review writes only to
+    faithfulness_answers), reviewers get SELECT only on faithfulness_review, MODIFY revoke failures log
+    their error type, and SHOW GRANTS ON TABLE prints a WARN for any reviewer that still holds MODIFY."""
     from cap_harbor import review as review_module
 
     sql_calls: list[str] = []
-    fake_spark = SimpleNamespace(sql=lambda q: sql_calls.append(q))
+    fake_grants: list[dict] = [{"Principal": "alice@co.com", "ActionType": "SELECT"}]
+    fail_revoke = {"on": False}
+
+    def fake_sql(q: str):
+        sql_calls.append(q)
+        if q.startswith("REVOKE MODIFY") and fail_revoke["on"]:
+            raise RuntimeError("PERMISSION_DENIED on REVOKE")
+        if q.startswith("SHOW GRANTS"):
+            return SimpleNamespace(collect=lambda: list(fake_grants))
+        return None
+
+    fake_spark = SimpleNamespace(sql=fake_sql)
     fake_ds = SimpleNamespace(name="cat.cap_evals.faithfulness_review")
     fake_datasets = SimpleNamespace(get_dataset=lambda name: fake_ds, create_dataset=lambda name, experiment_id: fake_ds)
     monkeypatch.setitem(sys.modules, "mlflow", SimpleNamespace(genai=SimpleNamespace(datasets=fake_datasets)))
     monkeypatch.setitem(sys.modules, "mlflow.genai", SimpleNamespace(datasets=fake_datasets))
 
+    # 1. Clean revoke verified via SHOW GRANTS -> no WARN printed.
     review_module.dataset_for("cat.cap_evals.faithfulness_review", "exp-1", fake_spark, ["alice@co.com"], grant_modify=False)
+    out_clean = capsys.readouterr().out
     assert "GRANT SELECT ON TABLE cat.cap_evals.faithfulness_review TO `alice@co.com`" in sql_calls
     assert "REVOKE MODIFY ON TABLE cat.cap_evals.faithfulness_review FROM `alice@co.com`" in sql_calls
+    assert "SHOW GRANTS ON TABLE cat.cap_evals.faithfulness_review" in sql_calls
     assert not any("GRANT SELECT, MODIFY" in q for q in sql_calls)
+    assert "WARN:" not in out_clean
 
+    # 2. Failed REVOKE MODIFY + SHOW GRANTS still showing MODIFY -> logs error type AND prints WARN naming principal!
+    sql_calls.clear()
+    fail_revoke["on"] = True
+    fake_grants.append({"Principal": "alice@co.com", "ActionType": "MODIFY"})
+    review_module.dataset_for("cat.cap_evals.faithfulness_review", "exp-1", fake_spark, ["alice@co.com"], grant_modify=False)
+    out_warn = capsys.readouterr().out
+    assert "WARN: REVOKE MODIFY on cat.cap_evals.faithfulness_review from alice@co.com failed (RuntimeError)" in out_warn
+    assert "WARN: reviewer alice@co.com still holds MODIFY on cat.cap_evals.faithfulness_review after revoke attempt" in out_warn
+
+    # 3. Legacy grant_modify=True grants SELECT, MODIFY without revoking.
     sql_calls.clear()
     review_module.dataset_for("cat.cap_evals.faithfulness_review", "exp-1", fake_spark, ["alice@co.com"], grant_modify=True)
     assert "GRANT SELECT, MODIFY ON TABLE cat.cap_evals.faithfulness_review TO `alice@co.com`" in sql_calls
 
 
-def test_gate_emits_explicit_unavailable_card_label_when_hmac_secret_missing(monkeypatch, capsys, tmp_path):
-    """M17 11:01Z MUST: gate.py must NOT silently omit card.faithfulness when --faithfulness-hmac-secret is missing."""
+def test_gate_emits_explicit_unavailable_card_label_only_when_hmac_records_exist(monkeypatch, capsys, tmp_path):
+    """M17 11:01Z + 11:38Z: gate.py emits 'faithfulness=unavailable:hmac_secret_missing' ONLY when HMAC-keyed
+    faithfulness records exist and cannot be joined because the secret is missing; an ordinary gated run with
+    nothing sampled still omits card.faithfulness cleanly."""
     from test_gate_baselines import SAME, nightly
 
     (tmp_path / "suites").mkdir()
     (tmp_path / "suites" / "x.profile.yaml").write_text("margin: 0.10\n", encoding="utf-8")
     monkeypatch.setattr(fa, "read_hmac_secret", lambda _name: (_ for _ in ()).throw(RuntimeError("NOT_FOUND: missing hmac")))
-    report, _ = nightly(
+
+    # 1. Ordinary unsampled run (faithfulness table empty) -> card.faithfulness is OMITTED!
+    report_unsampled, _ = nightly(
         monkeypatch, capsys, tmp_path,
         [("job-1", 0, SAME, {}), ("job-2", 1, SAME, {})],
+        faithfulness=[],
         argv=(
             "--print-only",
-            "--faithfulness-dataset", "cat.cap_evals.faithfulness_review",
+            "--faithfulness-dataset", "f",
             "--faithfulness-hmac-secret", "cat.cap_secrets.cap_faithfulness_hmac",
         ),
     )
-    assert report["card"]["card.faithfulness"] == fa.UNAVAILABLE_HMAC_LABEL
-    assert report["card"]["card.faithfulness"] == "faithfulness=unavailable:hmac_secret_missing"
+    assert "card.faithfulness" not in report_unsampled["card"]
+
+    # 2. Measurement WITH HMAC-keyed faithfulness records when secret is missing -> explicit unavailable label!
+    hmac_key_sample = fa.sample_key("tid-any", hmac_key=b"some-secret")
+    report_sampled, _ = nightly(
+        monkeypatch, capsys, tmp_path,
+        [("job-1", 0, SAME, {}), ("job-2", 1, SAME, {})],
+        faithfulness=[{"inputs": json.dumps({"sample_key": hmac_key_sample}), "expectations": "{}"}],
+        argv=(
+            "--print-only",
+            "--faithfulness-dataset", "f",
+            "--faithfulness-hmac-secret", "cat.cap_secrets.cap_faithfulness_hmac",
+        ),
+    )
+    assert report_sampled["card"]["card.faithfulness"] == fa.UNAVAILABLE_HMAC_LABEL
+    assert report_sampled["card"]["card.faithfulness"] == "faithfulness=unavailable:hmac_secret_missing"
 
 
 def test_contract_v4_scrub_boundary_catches_hyphen_and_dot_joined_terms_and_preserves_ordinary_code():

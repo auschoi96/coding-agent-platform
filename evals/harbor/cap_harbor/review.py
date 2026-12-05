@@ -137,12 +137,33 @@ def queue_for(experiment_id: str, reviewers: list[str], name: str = QUEUE,
     return queue.queue_id
 
 
+def _grant_principal_and_priv(row) -> tuple[str, str]:
+    """Extract (principal, privilege) from a Databricks `SHOW GRANTS ON TABLE` row (Spark Row, dict, or tuple)."""
+    if isinstance(row, dict):
+        principal = row.get("Principal") or row.get("principal") or ""
+        priv = row.get("ActionType") or row.get("action_type") or row.get("Privilege") or row.get("privilege_type") or ""
+        return str(principal).strip(), str(priv).strip().upper()
+    for p_attr in ("Principal", "principal"):
+        if hasattr(row, p_attr):
+            principal = getattr(row, p_attr) or ""
+            priv = ""
+            for a_attr in ("ActionType", "action_type", "Privilege", "privilege_type"):
+                if hasattr(row, a_attr):
+                    priv = getattr(row, a_attr) or ""
+                    break
+            return str(principal).strip(), str(priv).strip().upper()
+    if isinstance(row, (tuple, list)) and len(row) >= 2:
+        return str(row[0] or "").strip(), str(row[1] or "").strip().upper()
+    return "", ""
+
+
 def dataset_for(name: str, experiment_id: str, spark, reviewers: list[str], *, grant_modify: bool = True):
     """The review dataset, created on the first run. On the legacy managed Reviews UI path (`grant_modify=True`),
     the Reviews UI reads and writes its records as the reviewer (permission denied without SELECT+MODIFY, 2026-11-04).
     When `/review` is live (`--enqueue-managed-queue=false`, `grant_modify=False`), reviewers only read this dataset
-    and write answers exclusively to append-only `cap_evals.faithfulness_answers`, so they receive `SELECT` only
-    (and any prior `MODIFY` is revoked)."""
+    and write answers exclusively to append-only `cap_evals.faithfulness_answers`, so they receive `SELECT` only,
+    any prior `MODIFY` is revoked with error-type logging, and `SHOW GRANTS ON TABLE` re-checks that no reviewer
+    principal still holds `MODIFY`."""
     from mlflow.genai import datasets
 
     try:
@@ -155,8 +176,22 @@ def dataset_for(name: str, experiment_id: str, spark, reviewers: list[str], *, g
         if not grant_modify:
             try:
                 spark.sql(f"REVOKE MODIFY ON TABLE {name} FROM `{user}`")
-            except Exception:  # noqa: BLE001 - user may not have held MODIFY previously
-                pass
+            except Exception as exc:  # noqa: BLE001 - log error type; verified below via SHOW GRANTS
+                print(f"WARN: REVOKE MODIFY on {name} from {user} failed ({type(exc).__name__})")
+    if not grant_modify and reviewers:
+        try:
+            grant_df = spark.sql(f"SHOW GRANTS ON TABLE {name}")
+            grant_rows = grant_df.collect() if grant_df is not None and hasattr(grant_df, "collect") else (grant_df or [])
+            wanted = {u.lower(): u for u in reviewers}
+            still_modify: set[str] = set()
+            for r in grant_rows:
+                principal, priv = _grant_principal_and_priv(r)
+                if principal.lower() in wanted and priv in ("MODIFY", "ALL PRIVILEGES", "ALL_PRIVILEGES"):
+                    still_modify.add(wanted[principal.lower()])
+            for user in sorted(still_modify):
+                print(f"WARN: reviewer {user} still holds MODIFY on {name} after revoke attempt")
+        except Exception as exc:  # noqa: BLE001 - surface verification failure explicitly
+            print(f"WARN: SHOW GRANTS verification on {name} failed ({type(exc).__name__})")
     return dataset
 
 
