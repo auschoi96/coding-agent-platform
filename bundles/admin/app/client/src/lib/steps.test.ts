@@ -98,7 +98,7 @@ describe('changeSetSteps', () => {
       NOW
     );
     expect(steps.map((s) => s.state)).toEqual(['done', 'warn', 'pending', 'pending']);
-    expect(steps[1].sub).toBe('plan expired');
+    expect(steps[1].sub).toBe('Plan expired');
     expect(steps[2].sub).toBe('Blocked until re-planned');
   });
 
@@ -108,7 +108,7 @@ describe('changeSetSteps', () => {
       NOW
     );
     expect(steps.map((s) => s.state)).toEqual(['done', 'error', 'pending', 'pending']);
-    expect(steps[1].sub).toBe("can't be approved");
+    expect(steps[1].sub).toBe("Can't be approved");
     expect(steps[2].sub).toBe('Blocked: see the reason above');
     expect(steps[2].sub).not.toContain('re-planned');
   });

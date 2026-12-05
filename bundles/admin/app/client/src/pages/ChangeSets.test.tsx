@@ -89,8 +89,11 @@ vi.mock('@databricks/appkit-ui/react', () => {
   };
 });
 
+const mockLocation = { pathname: '/changes', search: '?view=change-sets', hash: '' };
+
 vi.mock('react-router', () => ({
   useNavigate: () => vi.fn(),
+  useLocation: () => mockLocation,
   Link: ({
     children,
     to,
@@ -824,5 +827,122 @@ describe('ChangeSetsPage SWR caching', () => {
     expect(listCard!.textContent).not.toContain('Enable SQL skill');
 
     mounted.unmount();
+  });
+
+  it('S1: renders plain-word status labels without repeating the status string in the Detail column', async () => {
+    const list: ChangeList = {
+      user: 'alice@example.com',
+      problem: null,
+      changes: [
+        {
+          id: 'chg-dup-1',
+          base: { release: 'v1.0.0', inputs: '111111111111' },
+          tree: { release: 'v1.0.0', inputs: '222222222222' },
+          note: 'Approved change with legacy detail',
+          upgrade: false,
+          status: 'approved',
+          detail: 'approved: apply it',
+        },
+        {
+          id: 'chg-distinct-1',
+          base: { release: 'v1.0.0', inputs: '111111111111' },
+          tree: { release: 'v1.0.0', inputs: '333333333333' },
+          note: 'Planned change with approver window',
+          upgrade: false,
+          status: 'planned',
+          detail: 'planned by run 42; approve by 2026-12-06T00:00:00Z',
+        },
+      ],
+    };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() =>
+        Promise.resolve(
+          new Response(JSON.stringify(list), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        )
+      )
+    );
+
+    const mounted = mountReact(
+      <AssistantAvailabilityProvider initialStatus="unavailable">
+        <ChangeSetsPage />
+      </AssistantAvailabilityProvider>,
+      dom.container
+    );
+    await flushMicrotasks();
+
+    const listCard = findByTestId(dom.container, 'change-sets-list-card');
+    expect(listCard).not.toBeNull();
+    expect(listCard!.textContent).toContain('Approved, ready to apply');
+    expect(listCard!.textContent).toContain('Ready for approval');
+    expect(listCard!.textContent).not.toContain('approved: apply it');
+    expect(listCard!.textContent).toContain('planned by run 42; approve by 2026-12-06T00:00:00Z');
+
+    mounted.unmount();
+  });
+
+  it('S5: scrolls #change-then-effect into view only after the change-sets list finishes loading', async () => {
+    mockLocation.hash = '#change-then-effect';
+    let resolveList!: (res: Response) => void;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveList = resolve;
+          })
+      )
+    );
+
+    try {
+      const mounted = mountReact(
+        <AssistantAvailabilityProvider initialStatus="unavailable">
+          <ChangeSetsPage />
+        </AssistantAvailabilityProvider>,
+        dom.container
+      );
+      await flushMicrotasks();
+
+      const effectSection = findByTestId(dom.container, 'change-effect-section');
+      expect(effectSection).not.toBeNull();
+      const scrollSpy = vi.fn();
+      Reflect.set(effectSection!, 'scrollIntoView', scrollSpy);
+
+      // While list is still loading, hash scroll has not fired yet
+      expect(scrollSpy).not.toHaveBeenCalled();
+
+      // Resolve list load -> table renders and #change-then-effect scrolls into view
+      resolveList(
+        new Response(
+          JSON.stringify({
+            user: 'alice@example.com',
+            problem: null,
+            changes: [
+              {
+                id: 'chg-loaded-1',
+                base: { release: 'v1.0.0', inputs: '111111111111' },
+                tree: { release: 'v1.0.0', inputs: '222222222222' },
+                note: 'Loaded change',
+                upgrade: false,
+                status: 'applied',
+                detail: 'Applied yesterday',
+              },
+            ],
+          } satisfies ChangeList),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      );
+      await flushMicrotasks();
+
+      expect(scrollSpy).toHaveBeenCalledTimes(1);
+      expect(scrollSpy).toHaveBeenCalledWith({ behavior: 'auto', block: 'start' });
+
+      mounted.unmount();
+    } finally {
+      mockLocation.hash = '';
+    }
   });
 });

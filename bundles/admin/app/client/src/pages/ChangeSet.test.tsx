@@ -16,16 +16,27 @@ vi.mock('@databricks/appkit-ui/react', () => {
       disabled,
       onClick,
       variant,
+      title,
+      'aria-describedby': ariaDescribedBy,
     }: {
       children?: ReactNode;
       disabled?: boolean;
       onClick?: () => void;
       variant?: string;
+      title?: string;
+      'aria-describedby'?: string;
       [k: string]: unknown;
     }) {
       if (tag === 'button')
         return (
-          <button type="button" disabled={Boolean(disabled)} onClick={onClick} data-variant={variant}>
+          <button
+            type="button"
+            disabled={Boolean(disabled)}
+            onClick={onClick}
+            data-variant={variant}
+            title={title}
+            aria-describedby={ariaDescribedBy}
+          >
             {children}
           </button>
         );
@@ -1442,5 +1453,275 @@ describe('ChangeSetPage full applied inputs digest', () => {
     expect(appliedHtml).toContain('data-testid="change-set-see-effect-home"');
     expect(appliedHtml).toContain('href="/"');
     expect(appliedHtml).toContain('See effect on Home');
+  });
+
+  it('B1 (Kit §9.5): renders all 6 Approve block refusals inside Checks as a failed Evaluation check titled "Approve refused", moves focus to it, disables Approve as outline until eval-run or plan changes', async () => {
+    const blockCases: Array<{ kind: string; error: string; nextAction: string }> = [
+      {
+        kind: 'hack',
+        error:
+          'eval run job-901 is blocked by an integrity hack (hack detected): resolve the Integrity Review queue item for those trial(s), then re-gate by repairing the gate task before approving',
+        nextAction:
+          'Resolve the Integrity Review queue item for the flagged trial(s), repair the gate task to re-gate, then retry Approve.',
+      },
+      {
+        kind: 'canary',
+        error:
+          'eval run job-902 is blocked by a passed canary (canary passed): investigate how the agent reached the canary verifier before re-running and approving',
+        nextAction: 'Investigate the canary pass, fix sandbox/task isolation, re-run the eval, then retry Approve.',
+      },
+      {
+        kind: 'crash',
+        error:
+          'eval run job-903 is broken: the harness failed in too many trials (harness crash). Fix the cause and re-run the eval, then approve.',
+        nextAction: 'Fix the harness failure cause, re-run the eval, then retry Approve.',
+      },
+      {
+        kind: 'awaiting_integrity_review',
+        error:
+          'eval run job-904 is awaiting integrity review (awaiting_integrity_review): resolve the Integrity Review queue item for those trial(s), then re-gate by repairing the gate task before approving',
+        nextAction:
+          'Resolve the Integrity Review queue item for the flagged trial(s), repair the gate task to re-gate, then retry Approve.',
+      },
+      {
+        kind: 'unknown',
+        error:
+          'eval run job-905 is broken with unrecognized integrity kind (mystery_flag): re-gate or re-run the eval before approving.',
+        nextAction: 'Inspect the eval run on the Evals page and re-gate or re-run before approving.',
+      },
+      {
+        kind: 'legacy',
+        error:
+          'eval run job-906 predates structured integrity labels; re-gate it by repairing its gate task, then approve.',
+        nextAction:
+          'Repair the gate task for this eval run so structured integrity labels are written, then retry Approve.',
+      },
+    ];
+
+    type TestNode = {
+      tagName?: string;
+      childNodes?: unknown[];
+      getAttribute?: (k: string) => string | null;
+      textContent?: string;
+      value?: string;
+    };
+    const walk = (root: TestNode, pred: (n: TestNode) => boolean): TestNode[] => {
+      const hits: TestNode[] = [];
+      const stack: TestNode[] = [root];
+      while (stack.length > 0) {
+        const node = stack.shift()!;
+        if (pred(node)) hits.push(node);
+        for (const c of node.childNodes ?? []) {
+          if (c && typeof c === 'object') stack.push(c as TestNode);
+        }
+      }
+      return hits;
+    };
+    const getReactProps = (node: object): Record<string, unknown> => {
+      const key = Object.keys(node).find((k) => k.startsWith('__reactProps$'));
+      expect(key).toBeDefined();
+      const desc = Object.getOwnPropertyDescriptor(node, key!);
+      const props: unknown = desc?.value;
+      return props && typeof props === 'object' ? (props as Record<string, unknown>) : {};
+    };
+
+    const origFetch = globalThis.fetch;
+    try {
+      for (const [idx, block] of blockCases.entries()) {
+        const changeId = `chg-block-${block.kind}`;
+        const runId = `job-90${idx + 1}`;
+        jsonState.clear();
+        jsonState.set(`/api/cc/change-sets/${changeId}?n=0`, {
+          data: {
+            ...BASE_DETAIL,
+            change: {
+              ...BASE_DETAIL.change,
+              id: changeId,
+              note: `Test ${block.kind} refusal (${runId})`,
+            },
+          },
+          loading: false,
+          error: null,
+          nextAction: null,
+        });
+        jsonState.set(`/api/cc/changes/${changeId}/files`, {
+          data: { changeId, totalBytes: 0, truncatedFileList: false, files: [] },
+          loading: false,
+          error: null,
+          nextAction: null,
+        });
+
+        globalThis.fetch = vi.fn<typeof fetch>(() =>
+          Promise.resolve(
+            new Response(JSON.stringify({ error: block.error, nextAction: block.nextAction }), {
+              status: 409,
+              headers: { 'Content-Type': 'application/json' },
+            })
+          )
+        );
+
+        const dom = installTestDom();
+        try {
+          const mounted = mountReact(
+            <MemoryRouter initialEntries={[`/change-sets/${changeId}`]}>
+              <Routes>
+                <Route path="/change-sets/:id" element={<ChangeSetPage />} />
+              </Routes>
+            </MemoryRouter>,
+            dom.container
+          );
+          await new Promise((r) => setTimeout(r, 15));
+
+          const findApproveBtn = () =>
+            walk(dom.container, (n) => n.tagName === 'BUTTON' && (n.textContent ?? '').includes('Approve plan'))[0] ??
+            null;
+
+          const approveBefore = findApproveBtn();
+          if (!approveBefore) throw new Error(`missing Approve plan button for ${block.kind}`);
+          expect(approveBefore.getAttribute?.('data-variant'), block.kind).toBe('default');
+          expect(approveBefore.getAttribute?.('disabled'), block.kind).toBeNull();
+
+          // Trigger Approve click -> server refuses 409
+          const onClick = getReactProps(approveBefore).onClick as (() => void) | undefined;
+          expect(typeof onClick).toBe('function');
+          onClick?.();
+          await new Promise((r) => setTimeout(r, 25));
+
+          // 1. Rendered INSIDE Checks card -> Evaluation check, titled "Approve refused", with verbatim reason + Next step
+          const checksRail = walk(
+            dom.container,
+            (n) => n.getAttribute?.('data-testid') === 'change-set-approve-panel'
+          )[0];
+          expect(checksRail, block.kind).toBeDefined();
+          const refusalAlert = walk(checksRail, (n) => n.getAttribute?.('data-testid') === 'approve-refusal-alert')[0];
+          expect(refusalAlert, block.kind).toBeDefined();
+          expect(refusalAlert?.getAttribute?.('role'), block.kind).toBe('alert');
+          expect(refusalAlert?.textContent, block.kind).toContain('Approve refused');
+          expect(refusalAlert?.textContent, block.kind).toContain(block.error);
+          expect(refusalAlert?.textContent, block.kind).toContain(`Next step: ${block.nextAction}`);
+
+          // 2. Does NOT show "Couldn't load this" above the grid, and Evaluation check does not say "Optional"
+          expect(dom.container.textContent, block.kind).not.toContain("Couldn't load this");
+          const evalCheck = walk(
+            checksRail,
+            (n) => n.getAttribute?.('data-testid') === 'change-set-evaluation-check'
+          )[0];
+          expect(evalCheck?.textContent, block.kind).not.toContain('Optional — link an eval run below');
+
+          // 3. Keyboard focus moved directly to the refusal alert (never dropped to body/null)
+          expect(dom.document.activeElement, block.kind).toBe(refusalAlert);
+
+          // 4. Approve button is disabled, outline (NOT navy), and carries the refusal reason
+          const approveAfter = findApproveBtn();
+          expect(approveAfter?.getAttribute?.('data-variant'), block.kind).toBe('outline');
+          expect(approveAfter?.getAttribute?.('disabled'), block.kind).not.toBeNull();
+          expect(approveAfter?.getAttribute?.('title'), block.kind).toBe(block.error);
+          expect(approveAfter?.getAttribute?.('aria-describedby'), block.kind).toBe('approve-refusal-alert');
+          const navyButtons = walk(
+            dom.container,
+            (n) => n.tagName === 'BUTTON' && n.getAttribute?.('data-variant') === 'default'
+          );
+          expect(navyButtons, block.kind).toHaveLength(0);
+
+          // 5. Changing the eval-run field clears the refusal and re-enables Approve as navy
+          const verdictInput = walk(
+            checksRail,
+            (n) => n.tagName === 'INPUT' && n.getAttribute?.('placeholder') === 'job-123456'
+          )[0];
+          expect(verdictInput, block.kind).toBeDefined();
+          const onChange = getReactProps(verdictInput).onChange as
+            | ((e: { target: { value: string } }) => void)
+            | undefined;
+          expect(typeof onChange).toBe('function');
+          onChange?.({ target: { value: 'job-999999' } });
+          await new Promise((r) => setTimeout(r, 15));
+
+          expect(
+            walk(checksRail, (n) => n.getAttribute?.('data-testid') === 'approve-refusal-alert'),
+            block.kind
+          ).toHaveLength(0);
+          const approveReenabled = findApproveBtn();
+          expect(approveReenabled?.getAttribute?.('data-variant'), block.kind).toBe('default');
+          expect(approveReenabled?.getAttribute?.('disabled'), block.kind).toBeNull();
+
+          mounted.unmount();
+        } finally {
+          dom.cleanup();
+        }
+      }
+
+      // Also verify changing the plan run / envelope clears an active Approve refusal automatically
+      const planChangeId = 'chg-block-plan-reset';
+      jsonState.clear();
+      jsonState.set(`/api/cc/change-sets/${planChangeId}?n=0`, {
+        data: {
+          ...BASE_DETAIL,
+          change: { ...BASE_DETAIL.change, id: planChangeId, note: 'Reset refusal on new plan (job-901)' },
+        },
+        loading: false,
+        error: null,
+        nextAction: null,
+      });
+      jsonState.set(`/api/cc/changes/${planChangeId}/files`, {
+        data: { changeId: planChangeId, totalBytes: 0, truncatedFileList: false, files: [] },
+        loading: false,
+        error: null,
+        nextAction: null,
+      });
+      globalThis.fetch = vi.fn<typeof fetch>(() =>
+        Promise.resolve(
+          new Response(JSON.stringify({ error: blockCases[0].error, nextAction: blockCases[0].nextAction }), {
+            status: 409,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        )
+      );
+      const dom = installTestDom();
+      try {
+        const tree = () => (
+          <MemoryRouter initialEntries={[`/change-sets/${planChangeId}`]}>
+            <Routes>
+              <Route path="/change-sets/:id" element={<ChangeSetPage />} />
+            </Routes>
+          </MemoryRouter>
+        );
+        const mounted = mountReact(tree(), dom.container);
+        await new Promise((r) => setTimeout(r, 15));
+        const approveBtn = walk(
+          dom.container,
+          (n) => n.tagName === 'BUTTON' && (n.textContent ?? '').includes('Approve plan')
+        )[0];
+        const triggerApprove = getReactProps(approveBtn).onClick as (() => void) | undefined;
+        triggerApprove?.();
+        await new Promise((r) => setTimeout(r, 25));
+        expect(walk(dom.container, (n) => n.getAttribute?.('data-testid') === 'approve-refusal-alert')).toHaveLength(1);
+
+        // Simulate a new plan arriving (new run + envelopeSha)
+        jsonState.set(`/api/cc/change-sets/${planChangeId}?n=0`, {
+          data: {
+            ...BASE_DETAIL,
+            change: { ...BASE_DETAIL.change, id: planChangeId, note: 'Reset refusal on new plan (job-901)' },
+            plan: { ...BASE_DETAIL.plan!, run: 99, envelopeSha: '9'.repeat(64) },
+          },
+          loading: false,
+          error: null,
+          nextAction: null,
+        });
+        mounted.rerender(tree());
+        await new Promise((r) => setTimeout(r, 15));
+        expect(walk(dom.container, (n) => n.getAttribute?.('data-testid') === 'approve-refusal-alert')).toHaveLength(0);
+        const approveAfterNewPlan = walk(
+          dom.container,
+          (n) => n.tagName === 'BUTTON' && (n.textContent ?? '').includes('Approve plan')
+        )[0];
+        expect(approveAfterNewPlan?.getAttribute?.('data-variant')).toBe('default');
+        expect(approveAfterNewPlan?.getAttribute?.('disabled')).toBeNull();
+        mounted.unmount();
+      } finally {
+        dom.cleanup();
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });

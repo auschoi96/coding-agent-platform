@@ -22,6 +22,7 @@ import type { ChangeDetail, ChangeFileOp, ChangeSetFilesResponse, RunResult, Sta
 import {
   STATUS,
   extractEvalRunIdFromNote,
+  isDuplicateStatusDetail,
   isTransientHttpStatus,
   runIssues,
   short,
@@ -284,6 +285,14 @@ export function ChangeSetPage() {
   const assistantAvailable = assistant.available;
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<{ error: string; nextAction: string | null } | null>(null);
+  const [approveRefusal, setApproveRefusal] = useState<{
+    error: string;
+    nextAction: string | null;
+    verdictId: string;
+    planRun: number | null;
+    envelopeSha: string | null;
+    nonce: number;
+  } | null>(null);
   const [run, setRun] = useState<number | null>(null);
   const [runEndedWithIssue, setRunEndedWithIssue] = useState(false);
   const [verdictId, setVerdictId] = useState('');
@@ -291,6 +300,7 @@ export function ChangeSetPage() {
   const [linked, setLinked] = useState<LinkedVerdict | null>(null);
   const [rawOpenManual, setRawOpenManual] = useState(false);
   const rawEnvelopeRef = useRef<HTMLDetailsElement | null>(null);
+  const approveRefusalRef = useRef<HTMLDivElement | null>(null);
   const reload = useCallback(() => setN((x) => x + 1), []);
   const openRawEnvelope = useCallback(() => {
     setRawOpenManual(true);
@@ -303,9 +313,19 @@ export function ChangeSetPage() {
 
   const suggestedVerdictId = useMemo(() => extractEvalRunIdFromNote(data?.change?.note), [data?.change?.note]);
 
+  const activeApproveRefusal =
+    approveRefusal &&
+    approveRefusal.verdictId === verdictId.trim() &&
+    approveRefusal.planRun === (data?.plan?.run ?? null) &&
+    approveRefusal.envelopeSha === (data?.plan?.envelopeSha ?? null)
+      ? approveRefusal
+      : null;
+
   useEffect(() => {
     setVerdictId('');
     setVerdictTouched(false);
+    setApproveRefusal(null);
+    setProblem(null);
   }, [id]);
 
   useEffect(() => {
@@ -313,6 +333,15 @@ export function ChangeSetPage() {
       setVerdictId(suggestedVerdictId);
     }
   }, [verdictTouched, suggestedVerdictId, verdictId]);
+
+  useEffect(() => {
+    if (!activeApproveRefusal) return;
+    const el = approveRefusalRef.current;
+    if (el) {
+      el.focus();
+      el.scrollIntoView?.({ behavior: 'auto', block: 'nearest' });
+    }
+  }, [activeApproveRefusal]);
 
   const planSummary = useMemo(
     () =>
@@ -335,6 +364,7 @@ export function ChangeSetPage() {
   const act = async (action: 'plan' | 'approve' | 'apply', body: object) => {
     setBusy(true);
     setProblem(null);
+    if (action === 'approve' || action === 'plan') setApproveRefusal(null);
     try {
       const out = await post(id, action, body);
       if (action === 'approve') setLinked(out.verdict ?? null);
@@ -345,10 +375,23 @@ export function ChangeSetPage() {
         reload();
       }
     } catch (e) {
-      setProblem({
-        error: e instanceof Error ? e.message : String(e),
-        nextAction: e instanceof ActionError ? e.nextAction : null,
-      });
+      const errorMsg = e instanceof Error ? e.message : String(e);
+      const actionHint = e instanceof ActionError ? e.nextAction : null;
+      if (action === 'approve') {
+        setApproveRefusal((prev) => ({
+          error: errorMsg,
+          nextAction: actionHint,
+          verdictId: verdictId.trim(),
+          planRun: plan?.run ?? null,
+          envelopeSha: plan?.envelopeSha ?? null,
+          nonce: (prev?.nonce ?? 0) + 1,
+        }));
+      } else {
+        setProblem({
+          error: errorMsg,
+          nextAction: actionHint,
+        });
+      }
     } finally {
       setBusy(false);
     }
@@ -377,27 +420,35 @@ export function ChangeSetPage() {
   const installHasAlert = Boolean(record && 'adminCodeAt' in record && record.adminCodeAt === null);
 
   // Kit §9.5 & §11: strictly AT MOST ONE Navy button (`variant="default"`) on the entire change detail page.
+  // When Approve is refused (409), keep Approve in the primary slot as disabled outline (not navy) until the
+  // eval-run field or the plan changes.
+  const approveBlockReason = can.approve ?? activeApproveRefusal?.error ?? null;
+  const showApproveInPrimarySlot =
+    can.approve === null && Boolean(plan?.envelopeSha) && !(can.apply === null && Boolean(plan));
   const primaryAction: 'apply' | 'approve' | 'plan' | null =
     can.apply === null && Boolean(plan)
       ? 'apply'
-      : can.approve === null && Boolean(plan?.envelopeSha)
+      : showApproveInPrimarySlot && !activeApproveRefusal
         ? 'approve'
-        : can.plan === null
+        : !showApproveInPrimarySlot && can.plan === null
           ? 'plan'
           : null;
 
   const activeGroupSummary = linked?.measurementGroup ?? data.linkedMeasurementGroup ?? null;
   const linkedVerdict = linked?.verdict?.toLowerCase() ?? null;
   const evalCheckFailed = Boolean(
-    activeGroupSummary
-      ? activeGroupSummary.status === 'blocked' || activeGroupSummary.status === 'incomplete'
-      : linkedVerdict === 'broken' || linkedVerdict === 'worse' || linkedVerdict === 'incomplete'
+    activeApproveRefusal ||
+      (activeGroupSummary
+        ? activeGroupSummary.status === 'blocked' || activeGroupSummary.status === 'incomplete'
+        : linkedVerdict === 'broken' || linkedVerdict === 'worse' || linkedVerdict === 'incomplete')
   );
-  const evalCheckPassed = Boolean(
-    activeGroupSummary
-      ? activeGroupSummary.status === 'approve'
-      : linkedVerdict === 'better' || linkedVerdict === 'safe' || linkedVerdict === 'no_breakage'
-  );
+  const evalCheckPassed =
+    !activeApproveRefusal &&
+    Boolean(
+      activeGroupSummary
+        ? activeGroupSummary.status === 'approve'
+        : linkedVerdict === 'better' || linkedVerdict === 'safe' || linkedVerdict === 'no_breakage'
+    );
   const plainTitle = change.note?.trim() || change.id;
   const titleIsIdentifier = !change.note?.trim();
   const planCheckState: 'pass' | 'fail' | 'pending' = plan?.stages ? 'pass' : plan?.problem ? 'fail' : 'pending';
@@ -444,7 +495,7 @@ export function ChangeSetPage() {
             </div>
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
               <span className="font-mono">{change.id}</span>
-              {change.detail && <span>{change.detail}</span>}
+              {change.detail && !isDuplicateStatusDetail(change.status, change.detail) && <span>{change.detail}</span>}
               {plan?.endedAt && <span>planned {ago(new Date(plan.endedAt).toISOString())}</span>}
             </div>
           </div>
@@ -857,7 +908,7 @@ export function ChangeSetPage() {
               </li>
 
               {/* Evaluation check */}
-              <li className="flex items-start gap-2.5">
+              <li className="flex items-start gap-2.5" data-testid="change-set-evaluation-check">
                 <span
                   className={cn(
                     'mt-0.5 inline-flex size-5 shrink-0 items-center justify-center rounded-full',
@@ -879,6 +930,25 @@ export function ChangeSetPage() {
                 </span>
                 <div className="min-w-0 flex-1 space-y-1.5">
                   <div className="font-semibold text-foreground">Evaluation</div>
+                  {activeApproveRefusal && (
+                    <div
+                      id="approve-refusal-alert"
+                      ref={approveRefusalRef}
+                      tabIndex={-1}
+                      role="alert"
+                      data-testid="approve-refusal-alert"
+                      className="rounded-lg border border-destructive/40 bg-destructive-subtle/60 p-3 space-y-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-ring"
+                    >
+                      <div className="font-semibold text-destructive">Approve refused</div>
+                      <div className="text-foreground break-words leading-relaxed">{activeApproveRefusal.error}</div>
+                      {activeApproveRefusal.nextAction && (
+                        <div className="text-muted-foreground break-words leading-relaxed">
+                          <span className="font-semibold text-foreground">Next step:</span>{' '}
+                          {activeApproveRefusal.nextAction}
+                        </div>
+                      )}
+                    </div>
+                  )}
                   {linked && (
                     <div className="text-muted-foreground break-words">
                       Linked eval run <span className="font-mono">{linked.run_id}</span>: verdict{' '}
@@ -888,7 +958,7 @@ export function ChangeSetPage() {
                   )}
                   {activeGroupSummary ? (
                     <MeasurementGroupCard summary={activeGroupSummary} compact />
-                  ) : !linked ? (
+                  ) : !linked && !activeApproveRefusal ? (
                     <div className="text-muted-foreground">Optional — link an eval run below if measured.</div>
                   ) : null}
                 </div>
@@ -939,6 +1009,7 @@ export function ChangeSetPage() {
                 onChange={(e) => {
                   setVerdictTouched(true);
                   setVerdictId(e.target.value);
+                  setApproveRefusal(null);
                 }}
                 placeholder="job-123456"
                 disabled={busy}
@@ -961,13 +1032,14 @@ export function ChangeSetPage() {
               data-testid="change-set-actions"
               data-primary-action={primaryAction ?? 'none'}
             >
-              {primaryAction === 'approve' ? (
+              {showApproveInPrimarySlot ? (
                 <>
                   <Button
                     className="w-full"
-                    variant="default"
-                    disabled={busy || can.approve !== null || !plan?.envelopeSha}
-                    title={can.approve ?? undefined}
+                    variant={activeApproveRefusal ? 'outline' : 'default'}
+                    disabled={busy || approveBlockReason !== null || !plan?.envelopeSha}
+                    title={approveBlockReason ?? undefined}
+                    aria-describedby={activeApproveRefusal ? 'approve-refusal-alert' : undefined}
                     onClick={() =>
                       plan &&
                       void act('approve', {
@@ -985,6 +1057,14 @@ export function ChangeSetPage() {
                       className="text-center font-mono text-xs text-muted-foreground break-all"
                     >
                       Envelope {short(plan.envelopeSha)}
+                    </div>
+                  )}
+                  {activeApproveRefusal && (
+                    <div
+                      data-testid="approve-disabled-reason"
+                      className="text-xs text-destructive break-words leading-relaxed"
+                    >
+                      Approve disabled until the eval run or plan changes: {activeApproveRefusal.error}
                     </div>
                   )}
                   <div className="grid grid-cols-2 gap-2">
@@ -1032,8 +1112,8 @@ export function ChangeSetPage() {
                     <Button
                       variant="outline"
                       size="sm"
-                      disabled={busy || can.approve !== null || !plan?.envelopeSha}
-                      title={can.approve ?? undefined}
+                      disabled={busy || approveBlockReason !== null || !plan?.envelopeSha}
+                      title={approveBlockReason ?? undefined}
                       onClick={() =>
                         plan &&
                         void act('approve', {
@@ -1062,8 +1142,8 @@ export function ChangeSetPage() {
                     <Button
                       variant="outline"
                       size="sm"
-                      disabled={busy || can.approve !== null || !plan?.envelopeSha}
-                      title={can.approve ?? undefined}
+                      disabled={busy || approveBlockReason !== null || !plan?.envelopeSha}
+                      title={approveBlockReason ?? undefined}
                       onClick={() =>
                         plan &&
                         void act('approve', {
@@ -1089,7 +1169,7 @@ export function ChangeSetPage() {
               )}
             </div>
 
-            {primaryAction !== 'approve' && plan?.envelopeSha && (
+            {!showApproveInPrimarySlot && plan?.envelopeSha && (
               <div
                 data-testid="change-set-approve-envelope"
                 className="font-mono text-xs text-muted-foreground break-all"

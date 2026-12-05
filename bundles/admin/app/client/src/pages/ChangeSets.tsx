@@ -1,5 +1,5 @@
-import { useMemo, useState } from 'react';
-import { Link, useNavigate } from 'react-router';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Link, useLocation, useNavigate } from 'react-router';
 import {
   Badge,
   Button,
@@ -18,7 +18,7 @@ import { TableRowOverflowMenu } from '@/components/kit/TableConventions';
 import { Failed, Loading, Nothing, PlainInlineCode, SourceInfoPopover, StatusBadge, SwrBadge } from '@/components/ui';
 import { useAssistantAvailability } from '@/lib/assistant-availability';
 import { useSwrJson } from '@/lib/swr-query';
-import { STATUS, short } from '@/lib/changes';
+import { STATUS, isDuplicateStatusDetail, short } from '@/lib/changes';
 import type { ChangeList, ChangeSummary } from '@/lib/types';
 import { cn } from '@/lib/utils';
 import { PAGE_PLAIN_COPY } from '../../../shared/tour-content';
@@ -44,6 +44,7 @@ function matchesFilterTab(c: ChangeSummary, tab: ChangeFilterTab): boolean {
 
 export function ChangeSetsPage() {
   const navigate = useNavigate();
+  const location = useLocation();
   const { data, loading, error, nextAction, asOf, refreshing } = useSwrJson<ChangeList>(
     '/api/cc/change-sets',
     'cc_change_sets'
@@ -53,8 +54,25 @@ export function ChangeSetsPage() {
   const [guideToggle, setGuideToggle] = useState<boolean | null>(null);
   const [startDialogOpen, setStartDialogOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<ChangeFilterTab>('all');
+  const scrolledHashRef = useRef<string | null>(null);
+  const changeEffectRef = useRef<HTMLElement | null>(null);
 
   const changes = data?.changes;
+  const listSettled = !loading && (changes !== undefined || error !== null);
+
+  useEffect(() => {
+    if (location.hash !== '#change-then-effect') {
+      scrolledHashRef.current = null;
+      return;
+    }
+    if (!listSettled) return;
+    const scrollKey = `${location.pathname}${location.search}${location.hash}`;
+    if (scrolledHashRef.current === scrollKey) return;
+    const target = changeEffectRef.current ?? document.getElementById?.('change-then-effect') ?? null;
+    if (!target) return;
+    scrolledHashRef.current = scrollKey;
+    target.scrollIntoView?.({ behavior: 'auto', block: 'start' });
+  }, [listSettled, location.hash, location.pathname, location.search]);
   const guideOpen = guideToggle ?? (changes !== undefined && changes.length === 0);
   const how = PAGE_PLAIN_COPY.changeSets.howItWorks;
   const startCopy = PAGE_PLAIN_COPY.changeSets.startChangeSet;
@@ -302,9 +320,18 @@ export function ChangeSetsPage() {
                         <StatusBadge tone={STATUS[c.status].tone}>{STATUS[c.status].label}</StatusBadge>
                       </TableCell>
                       <TableCell className="py-3 max-w-md whitespace-normal break-words text-xs text-muted-foreground">
-                        <div className="text-foreground">{c.detail}</div>
+                        {!isDuplicateStatusDetail(c.status, c.detail) ? (
+                          <div className="text-foreground">{c.detail}</div>
+                        ) : !c.nextAction ? (
+                          <span className="text-muted-foreground">—</span>
+                        ) : null}
                         {c.nextAction && (
-                          <div className="mt-0.5 text-xs text-muted-foreground">
+                          <div
+                            className={cn(
+                              'text-xs text-muted-foreground',
+                              !isDuplicateStatusDetail(c.status, c.detail) && 'mt-0.5'
+                            )}
+                          >
                             <span className="font-medium text-foreground">Next step:</span> {c.nextAction}
                           </div>
                         )}
@@ -339,7 +366,7 @@ export function ChangeSetsPage() {
         )}
       </section>
 
-      <ChangeEffectSection />
+      <ChangeEffectSection sectionRef={changeEffectRef} />
 
       <StartChangeSetDialog
         open={startDialogOpen}

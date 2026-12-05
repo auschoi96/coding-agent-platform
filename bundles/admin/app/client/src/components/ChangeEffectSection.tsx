@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useMemo, type RefObject } from 'react';
 import { Link } from 'react-router';
 import { Badge, Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@databricks/appkit-ui/react';
 import { ChevronDown, GitCommitHorizontal } from 'lucide-react';
@@ -24,7 +24,7 @@ const EMPTY_MESSAGE =
  * - Collapsed to its one-line summary by default.
  * - Keeps all approved causal vs observed strings verbatim with >= 12px kit typography.
  */
-export function ChangeEffectSection() {
+export function ChangeEffectSection({ sectionRef }: { sectionRef?: RefObject<HTMLElement | null> } = {}) {
   const params = useCatalogParams();
   const catalogAndEnvParams = useCatalogAndEnvParams();
 
@@ -297,7 +297,7 @@ export function ChangeEffectSection() {
   );
 
   return (
-    <section id="change-then-effect" data-testid="change-effect-section">
+    <section id="change-then-effect" ref={sectionRef} data-testid="change-effect-section" className="scroll-mt-20">
       <details data-testid="change-effect-collapse" className="rounded-xl border border-border bg-card overflow-hidden">
         <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-5 py-3.5 text-xs text-muted-foreground hover:bg-muted/30 [&::-webkit-details-marker]:hidden">
           <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
