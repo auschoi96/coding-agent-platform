@@ -318,6 +318,7 @@ describe('ValuePage', () => {
           est_list_cost_per_success: 0.42,
           gated_at: '2026-12-01T10:00:00Z',
           suite_role: 'value',
+          sample_seed: 'seed-test',
           card_verdict: 'Safe',
           card_costs_more: 'false',
           p50_sec: 45,
@@ -340,6 +341,7 @@ describe('ValuePage', () => {
           est_list_cost_per_success: null,
           gated_at: '2026-11-30T10:00:00Z',
           suite_role: 'value',
+          sample_seed: 'seed-test',
           card_verdict: 'Better',
           card_costs_more: 'costs more: input tokens up 30% per trial',
           p50_sec: 60,
@@ -634,6 +636,7 @@ describe('ValuePage', () => {
           est_list_cost_per_success: null,
           gated_at: '2026-12-01T10:00:00Z',
           suite_role: 'value',
+          sample_seed: 'seed-test',
           card_verdict: null,
           card_costs_more: null,
           p50_sec: 10,
@@ -797,6 +800,7 @@ describe('ValuePage', () => {
           est_list_cost_per_success: null,
           gated_at: '2026-12-01T10:00:00Z',
           suite_role: 'value',
+          sample_seed: 'seed-test',
           card_verdict: 'Safe',
           card_costs_more: 'false',
           p50_sec: 10,
@@ -910,6 +914,7 @@ describe('ValuePage', () => {
           est_list_cost_per_success: null,
           gated_at: '2026-11-30T10:00:00Z',
           suite_role: 'value',
+          sample_seed: 'seed-test',
           card_verdict: 'Safe',
           card_costs_more: 'false',
           p50_sec: 45,
@@ -932,6 +937,7 @@ describe('ValuePage', () => {
           est_list_cost_per_success: null,
           gated_at: '2026-12-01T10:00:00Z',
           suite_role: 'value',
+          sample_seed: 'seed-test',
           card_verdict: 'Better',
           card_better: 'true',
           card_costs_more: 'false',
@@ -997,6 +1003,7 @@ describe('ValuePage', () => {
           est_list_cost_per_success: null,
           gated_at: '2026-11-30T10:00:00Z',
           suite_role: 'value',
+          sample_seed: 'seed-test',
           card_verdict: 'Safe',
           card_better: 'false',
           card_costs_more: 'false',
@@ -1020,6 +1027,7 @@ describe('ValuePage', () => {
           est_list_cost_per_success: null,
           gated_at: '2026-12-01T10:00:00Z',
           suite_role: 'value',
+          sample_seed: 'seed-test',
           card_verdict: 'Better',
           card_better: 'true',
           card_costs_more: 'false',
@@ -1043,6 +1051,7 @@ describe('ValuePage', () => {
           est_list_cost_per_success: null,
           gated_at: '2026-11-30T11:00:00Z',
           suite_role: 'value',
+          sample_seed: 'seed-test',
           card_verdict: 'Safe',
           card_better: 'false',
           card_costs_more: 'false',
@@ -1066,6 +1075,7 @@ describe('ValuePage', () => {
           est_list_cost_per_success: null,
           gated_at: '2026-12-01T11:00:00Z',
           suite_role: 'value',
+          sample_seed: 'seed-test',
           card_verdict: 'Safe',
           card_better: 'false',
           card_costs_more: 'false',
@@ -1128,6 +1138,7 @@ describe('ValuePage', () => {
             est_list_cost_per_success: null,
             gated_at: '2026-11-30T10:00:00Z',
             suite_role: 'value',
+            sample_seed: 'seed-test',
             card_verdict: 'no_breakage',
             card_better: 'false',
             card_costs_more: 'false',
@@ -1151,6 +1162,7 @@ describe('ValuePage', () => {
             est_list_cost_per_success: null,
             gated_at: '2026-12-01T10:00:00Z',
             suite_role: 'value',
+            sample_seed: 'seed-test',
             card_verdict: cardVerdict,
             card_better: cardBetter,
             card_costs_more: 'false',
@@ -1229,6 +1241,7 @@ describe('ValuePage', () => {
         variant: 'baseline',
         est_list_cost_per_success: null,
         suite_role: 'value',
+        sample_seed: 'seed-test',
         card_costs_more: 'false',
       };
       queryState.set('value_table_presence', ok([{ table_name: 'harbor_gate_results' }]));
@@ -1396,6 +1409,7 @@ describe('ValuePage', () => {
           valid_trials: 24,
           tasks: 8,
           suite_role: 'value',
+          sample_seed: 'seed-test',
           card_verdict: 'safe',
           card_better: 'true',
           card_costs_more: 'costs more: input tokens up 42% per trial',
@@ -1421,6 +1435,7 @@ describe('ValuePage', () => {
           valid_trials: 18,
           tasks: 6,
           suite_role: 'value',
+          sample_seed: 'seed-test',
           card_verdict: 'safe',
           card_better: 'false',
           card_costs_more: 'no rise in input tokens per trial',
@@ -1488,6 +1503,7 @@ describe('ValuePage', () => {
           valid_trials: 18,
           tasks: 6,
           suite_role: 'value',
+          sample_seed: 'seed-test',
           card_verdict: 'safe',
           card_better: 'false',
           card_costs_more: 'no rise in input tokens per trial',
@@ -1651,6 +1667,7 @@ describe('ValuePage', () => {
           valid_trials: 18,
           tasks: 6,
           suite_role: 'value',
+          sample_seed: 'seed-test',
           card_verdict: 'safe',
           card_better: 'false',
           card_costs_more: null,
@@ -1680,6 +1697,7 @@ describe('ValuePage', () => {
           valid_trials: 18,
           tasks: 6,
           suite_role: 'value',
+          sample_seed: 'seed-test',
           card_verdict: 'broken',
           card_better: 'false',
           card_costs_more: null,
@@ -1709,6 +1727,7 @@ describe('ValuePage', () => {
           valid_trials: 20,
           tasks: 5,
           suite_role: 'value',
+          sample_seed: 'seed-test',
           card_verdict: 'safe',
           card_better: 'true',
           card_costs_more: null,
@@ -1775,6 +1794,7 @@ describe('ValuePage', () => {
           valid_trials: 80,
           tasks: 16,
           suite_role: 'value',
+          sample_seed: 'seed-test',
           launch_mode: 'on_change',
           card_cross_time_caveat: 'true',
           card_verdict: 'safe',
@@ -2023,7 +2043,8 @@ describe('ValuePage', () => {
       'No value suite has run yet, so this page makes no value claim. 2 earlier eval runs, 3 guard or diagnostic runs, and 1 other-role runs (all time) are on the Evals page; they check for breakage or diagnose a change, and they aren&#x27;t a random sample of your work.'
     );
 
-    // Case 3: Value row WITHOUT sample_seed must NOT claim "random sample of your sessions (seed ...)"
+    // Case 3 (WP0.2): Value row WITHOUT sample_seed must NOT count as a value suite in Home/headline;
+    // it shows under "not a value suite yet: no recorded sample" with a link to how to build one.
     queryState.set(
       'value_work_types',
       ok([
@@ -2062,7 +2083,11 @@ describe('ValuePage', () => {
         <ValuePage />
       </MemoryRouter>
     );
+    expect(htmlNoSeed).toContain('data-headline-state="empty"');
+    expect(htmlNoSeed).toContain('not a value suite yet: no recorded sample');
     expect(htmlNoSeed).toContain('handpicked.yaml');
+    expect(htmlNoSeed).toContain('href="/evals#build-value-suite"');
+    expect(htmlNoSeed).not.toContain('data-testid="value-headline-row-handpicked"');
     expect(htmlNoSeed).not.toContain('random sample of your sessions (seed');
     expect(htmlNoSeed).not.toContain('Cross-time comparison against stored baseline');
   });
@@ -2287,6 +2312,7 @@ describe('ValuePage', () => {
           est_list_cost_per_success: 0.42,
           gated_at: '2026-12-03T10:00:00Z',
           suite_role: 'value',
+          sample_seed: 'seed-test',
           card_verdict: 'no_baseline',
           card_costs_more: 'false',
           p50_sec: 40,
@@ -2828,6 +2854,7 @@ describe('ValuePage', () => {
           valid_trials: 12,
           tasks: 4,
           suite_role: 'value',
+          sample_seed: 'seed-test',
           launch_mode: 'measure_first',
           card_verdict: 'safe',
           card_better: 'false',
@@ -2904,5 +2931,165 @@ describe('ValuePage', () => {
       </MemoryRouter>
     );
     expect(chipsHtml).toContain('data-testid="home-work-type-bars-title">Pass rate by work type<');
+  });
+
+  it('WP0.2: Home and Value headline ignore suite_role=value without a recorded sample_seed, exclude it from bars/metrics, and show it under "not a value suite yet: no recorded sample" with a build link', () => {
+    queryState.set('value_table_presence', ok([{ table_name: 'harbor_gate_results' }]));
+    queryState.set(
+      'value_non_value_counts',
+      ok([{ unlabelled_runs: 1, guard_or_diagnostic_runs: 2, other_role_runs: 0 }])
+    );
+    queryState.set(
+      'value_work_types',
+      ok([
+        {
+          suite: 'suites/unseeded-val.yaml',
+          suite_slug: 'unseeded-val',
+          suite_digest: 'sha-unseeded',
+          run_id: 'job-unseeded-99',
+          harness: 'claude-code',
+          model: 'coding_default',
+          reasoning_effort: 'high',
+          variant: null,
+          verdict: 'improvement',
+          pass_at_1: 0.9,
+          baseline_pass_at_1: 0.6,
+          delta: 0.3,
+          ci_low: 0.15,
+          ci_high: 0.45,
+          mde: 0.1,
+          est_list_cost_per_success: 0.12,
+          gated_at: '2026-12-04T21:00:00Z',
+          valid_trials: 40,
+          tasks: 8,
+          suite_role: 'value',
+          launch_mode: 'measure_first',
+          card_cross_time_caveat: null,
+          sample_seed: null,
+          card_verdict: 'safe',
+          card_better: 'true',
+          card_costs_more: null,
+          p50_sec: 60,
+          p95_sec: 120,
+          trial_count: 40,
+        },
+      ])
+    );
+    queryState.set(
+      'eval_run_metrics',
+      ok([{ run_id: 'job-unseeded-99', metric_name: 'unseeded_custom_metric', avg_score: 0.91, trial_count: 40 }])
+    );
+
+    const unseededOnlyHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+    expect(unseededOnlyHtml).toContain('data-headline-state="empty"');
+    expect(unseededOnlyHtml).toContain('No measured engineering outcome yet.');
+    expect(unseededOnlyHtml).not.toContain('data-testid="value-headline-row-unseeded-val"');
+    expect(unseededOnlyHtml).not.toContain('data-testid="home-work-type-bars"');
+    expect(unseededOnlyHtml).not.toContain('unseeded_custom_metric');
+    expect(unseededOnlyHtml).toContain('data-testid="unseeded-value-suites"');
+    expect(unseededOnlyHtml).toContain('not a value suite yet: no recorded sample');
+    expect(unseededOnlyHtml).toContain('unseeded-val.yaml');
+    expect(unseededOnlyHtml).toContain('job-unseeded-99');
+    expect(unseededOnlyHtml).toContain('data-testid="unseeded-value-suite-build-link"');
+    expect(unseededOnlyHtml).toContain('href="/evals#build-value-suite"');
+
+    // Mixed: one seeded value suite + one unseeded value suite -> headline/bars/metrics count ONLY the seeded suite,
+    // while the unseeded suite still surfaces under "not a value suite yet: no recorded sample".
+    queryState.set(
+      'value_work_types',
+      ok([
+        {
+          suite: 'suites/seeded-val.yaml',
+          suite_slug: 'seeded-val',
+          suite_digest: 'sha-seeded',
+          run_id: 'job-seeded-100',
+          harness: 'claude-code',
+          model: 'coding_default',
+          reasoning_effort: 'high',
+          variant: null,
+          verdict: 'improvement',
+          pass_at_1: 0.8,
+          baseline_pass_at_1: 0.65,
+          delta: 0.15,
+          ci_low: 0.05,
+          ci_high: 0.25,
+          mde: 0.08,
+          est_list_cost_per_success: 0.2,
+          gated_at: '2026-12-04T20:00:00Z',
+          valid_trials: 40,
+          tasks: 8,
+          suite_role: 'value',
+          launch_mode: 'measure_first',
+          card_cross_time_caveat: null,
+          sample_seed: 'seed-777',
+          card_verdict: 'safe',
+          card_better: 'true',
+          card_costs_more: null,
+          p50_sec: 70,
+          p95_sec: 140,
+          trial_count: 40,
+        },
+        {
+          suite: 'suites/unseeded-val.yaml',
+          suite_slug: 'unseeded-val',
+          suite_digest: 'sha-unseeded',
+          run_id: 'job-unseeded-99',
+          harness: 'claude-code',
+          model: 'coding_default',
+          reasoning_effort: 'high',
+          variant: null,
+          verdict: 'improvement',
+          pass_at_1: 0.9,
+          baseline_pass_at_1: 0.6,
+          delta: 0.3,
+          ci_low: 0.15,
+          ci_high: 0.45,
+          mde: 0.1,
+          est_list_cost_per_success: 0.12,
+          gated_at: '2026-12-04T21:00:00Z',
+          valid_trials: 40,
+          tasks: 8,
+          suite_role: 'value',
+          launch_mode: 'measure_first',
+          card_cross_time_caveat: null,
+          sample_seed: null,
+          card_verdict: 'safe',
+          card_better: 'true',
+          card_costs_more: null,
+          p50_sec: 60,
+          p95_sec: 120,
+          trial_count: 40,
+        },
+      ])
+    );
+    queryState.set(
+      'eval_run_metrics',
+      ok([
+        { run_id: 'job-seeded-100', metric_name: 'seeded_custom_metric', avg_score: 0.88, trial_count: 40 },
+        { run_id: 'job-unseeded-99', metric_name: 'unseeded_custom_metric', avg_score: 0.91, trial_count: 40 },
+      ])
+    );
+
+    const mixedHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+    expect(mixedHtml).toContain('data-headline-state="ready"');
+    expect(mixedHtml).toContain('data-testid="value-headline-row-seeded-val"');
+    expect(mixedHtml).not.toContain('data-testid="value-headline-row-unseeded-val"');
+    const barsBlock = mixedHtml.slice(mixedHtml.indexOf('data-testid="home-work-type-bars"'));
+    expect(barsBlock).toContain('seeded-val.yaml');
+    expect(barsBlock).not.toContain('unseeded-val.yaml');
+    expect(mixedHtml).toContain('seeded_custom_metric');
+    expect(mixedHtml).not.toContain('unseeded_custom_metric');
+    expect(mixedHtml).toContain('data-testid="unseeded-value-suites"');
+    expect(mixedHtml).toContain('not a value suite yet: no recorded sample');
+    expect(mixedHtml).toContain('unseeded-val.yaml');
+    expect(mixedHtml).toContain('data-testid="unseeded-value-suite-build-link"');
   });
 });

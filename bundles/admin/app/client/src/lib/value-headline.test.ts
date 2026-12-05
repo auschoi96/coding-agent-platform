@@ -7,8 +7,11 @@ import {
   formatNonValuePopulatedCopy,
   formatObservedUsageLine,
   formatSampleSizeLabel,
+  hasRecordedSampleSeed,
+  isSeededValueSuiteRow,
   isValueSuiteRole,
   MAX_HEADLINE_ROWS,
+  UNSEEDED_VALUE_SUITE_HEADING,
   VALUE_SUITES_ONLY,
   type ValueHeadlineGateRow,
 } from './value-headline';
@@ -28,6 +31,7 @@ function makeRow(overrides: Partial<ValueHeadlineGateRow> = {}): ValueHeadlineGa
     tasks: 8,
     suite_role: 'value',
     launch_mode: 'measure_first',
+    sample_seed: 'seed-default',
     card_verdict: 'safe',
     card_better: 'true',
     card_costs_more: 'no rise in input tokens per trial',
@@ -678,7 +682,8 @@ describe('E10 value-suites-only filtering, sample size (n), cost, and on_change 
     });
     expect(mixedModel.state).toBe('ready');
     if (mixedModel.state === 'ready') {
-      expect(mixedModel.items).toHaveLength(2);
+      // WP0.2: only the seeded value suite counts in the Value headline; handpicked-value (no sample_seed) is excluded
+      expect(mixedModel.items).toHaveLength(1);
       const seeded = mixedModel.items.find((i) => i.suiteSlug === 'prod-value')!;
       expect(seeded.sampleSizeLabel).toBe('n=16 tasks (80 trials)');
       expect(seeded.estListCostLabel).toBe('Est. list cost per solved task: unknown');
@@ -686,10 +691,14 @@ describe('E10 value-suites-only filtering, sample size (n), cost, and on_change 
       // F3: seeded value suite shows "random sample of your sessions (seed <s>)"
       expect(seeded.sampleBasisLabel).toBe('random sample of your sessions (seed 42)');
 
-      // F3 + 19:33Z: hand-picked measure_first suite omits random-sample claim and cross-time caveat
-      const handpicked = mixedModel.items.find((i) => i.suiteSlug === 'handpicked-value')!;
-      expect(handpicked.sampleBasisLabel).toBeNull();
-      expect(handpicked.crossTimeCaveat).toBeNull();
+      // WP0.2: unseeded value-labelled suite lands in unseededSuites, never in items
+      expect(mixedModel.unseededSuites).toHaveLength(1);
+      expect(mixedModel.unseededSuites[0]).toMatchObject({
+        suite: 'suites/handpicked-value.yaml',
+        suiteSlug: 'handpicked-value',
+        displayName: 'handpicked-value.yaml',
+        runId: 'job-val-2',
+      });
       expect(mixedModel.nonValueCountsLine).toContain('Only suites labelled value appear here.');
       expect(mixedModel.nonValueCountsLine).toContain('9 earlier eval runs and 4 guard or diagnostic runs');
     }
@@ -872,5 +881,69 @@ describe('E10 value-suites-only filtering, sample size (n), cost, and on_change 
     }
     expect(pctInt(null)).toBeNull();
     expect(pctInt(Number.NaN)).toBeNull();
+  });
+
+  it('WP0.2: excludes value-labelled suites with no recorded sample_seed from headline and lists them under unseededSuites (anti-cherry-picking)', () => {
+    expect(UNSEEDED_VALUE_SUITE_HEADING).toBe('not a value suite yet: no recorded sample');
+    expect(hasRecordedSampleSeed('42')).toBe(true);
+    expect(hasRecordedSampleSeed('  ')).toBe(false);
+    expect(hasRecordedSampleSeed('')).toBe(false);
+    expect(hasRecordedSampleSeed(null)).toBe(false);
+    expect(hasRecordedSampleSeed(undefined)).toBe(false);
+    expect(isSeededValueSuiteRow({ suite_role: 'value', sample_seed: '42' })).toBe(true);
+    expect(isSeededValueSuiteRow({ suite_role: 'value', sample_seed: null })).toBe(false);
+    expect(isSeededValueSuiteRow({ suite_role: 'value', sample_seed: '   ' })).toBe(false);
+    expect(isSeededValueSuiteRow({ suite_role: 'guard', sample_seed: '42' })).toBe(false);
+
+    // 1. Only unseeded value-labelled suites -> state is empty (no value claim), unseededSuites populated
+    const onlyUnseeded = buildValueHeadlineModel({
+      gateRows: [
+        makeRow({
+          suite: 'suites/unseeded-only.yaml',
+          suite_slug: 'unseeded-only',
+          run_id: 'job-unseeded-1',
+          suite_role: 'value',
+          sample_seed: null,
+        }),
+        makeRow({
+          suite: 'suites/blank-seed.yaml',
+          suite_slug: 'blank-seed',
+          run_id: 'job-unseeded-2',
+          suite_role: 'value',
+          sample_seed: '   ',
+        }),
+      ],
+      workTypeChipsBySlug: new Map(),
+      linkedChangeByRunId: new Map(),
+    });
+    expect(onlyUnseeded.state).toBe('empty');
+    expect(onlyUnseeded.unseededSuites.map((s) => s.suiteSlug)).toEqual(['blank-seed', 'unseeded-only']);
+
+    // 2. Anti-cherry-picking: an older seeded run cannot rescue a suite whose latest run has no recorded seed
+    const latestUnseeded = buildValueHeadlineModel({
+      gateRows: [
+        makeRow({
+          suite: 'suites/relabelled.yaml',
+          suite_slug: 'relabelled',
+          run_id: 'job-old-seeded',
+          gated_at: '2026-12-01T09:00:00Z',
+          suite_role: 'value',
+          sample_seed: 'seed-old',
+        }),
+        makeRow({
+          suite: 'suites/relabelled.yaml',
+          suite_slug: 'relabelled',
+          run_id: 'job-new-unseeded',
+          gated_at: '2026-12-02T09:00:00Z',
+          suite_role: 'value',
+          sample_seed: null,
+        }),
+      ],
+      workTypeChipsBySlug: new Map(),
+      linkedChangeByRunId: new Map(),
+    });
+    expect(latestUnseeded.state).toBe('empty');
+    expect(latestUnseeded.unseededSuites).toHaveLength(1);
+    expect(latestUnseeded.unseededSuites[0].runId).toBe('job-new-unseeded');
   });
 });

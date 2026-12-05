@@ -17,6 +17,7 @@ import { useCatalogAndEnvParams, useCatalogParams } from '@/lib/kit';
 import { useSwrAnalyticsQuery, useSwrJson } from '@/lib/swr-query';
 import {
   buildValueHeadlineModel,
+  hasRecordedSampleSeed,
   isValueSuiteRole,
   normalizeNonValueCounts,
   VALUE_SUITES_ONLY,
@@ -138,6 +139,7 @@ export function ValuePage() {
   }, [workTypeChips.data, workTypeChips.error]);
 
   // Latest work-type bars for the measured Home hero right panel (up to 4 bars).
+  // WP0.2: exclude suites whose latest gated run has no recorded sample_seed.
   const workTypeBars = useMemo<HomeWorkTypeBar[]>(() => {
     if (presenceReady && !hasGateResults) return [];
     const bySuite = new Map<string, typeof valueWorkTypeRows>();
@@ -147,12 +149,14 @@ export function ValuePage() {
       list.push(r);
       bySuite.set(suiteKey, list);
     }
-    const items = Array.from(bySuite.entries()).map(([suite, runs]) => {
+    const items: HomeWorkTypeBar[] = [];
+    for (const [suite, runs] of bySuite.entries()) {
       const sortedDesc = [...runs].sort((a, b) => b.gated_at.localeCompare(a.gated_at));
       const latest = sortedDesc[0];
+      if (VALUE_SUITES_ONLY && !hasRecordedSampleSeed(latest.sample_seed)) continue;
       const tags = Array.from(new Set(runs.flatMap((x) => chipsBySlug.get(x.suite_slug) ?? []))).filter(Boolean);
       const displayName = suite.replace(/^suites\//, '') || 'unknown';
-      return {
+      items.push({
         suite,
         label: tags.length > 0 ? tags.join(' / ') : displayName,
         passAt1: latest.pass_at_1,
@@ -164,8 +168,8 @@ export function ValuePage() {
         tasks: latest.tasks ?? null,
         gatedAt: latest.gated_at,
         hasWorkTypeChips: tags.length > 0,
-      };
-    });
+      });
+    }
     return items.sort((a, b) => {
       if (a.hasWorkTypeChips !== b.hasWorkTypeChips) return a.hasWorkTypeChips ? -1 : 1;
       return b.gatedAt.localeCompare(a.gatedAt);
@@ -245,13 +249,31 @@ export function ValuePage() {
   );
 
   // Named benchmark capability metrics from eval_run_metrics joined with value_work_types on run_id.
-  // E10: when VALUE_SUITES_ONLY is active, exclude metric rows from non-value (guard/diagnostic/targeted/unlabelled) runs.
+  // E10 + WP0.2: when VALUE_SUITES_ONLY is active, exclude metric rows from non-value runs and
+  // from value-labelled suites without a recorded sample_seed.
   const benchmarkMetricRows = useMemo(() => {
     if (presenceReady && !hasGateResults) return [];
     if (benchmarkMetricsEffectiveData === null) return null;
 
+    const latestBySuite = new Map<string, (typeof valueWorkTypeRows)[number]>();
+    for (const wt of valueWorkTypeRows) {
+      const key = wt.suite ?? wt.suite_slug;
+      const prev = latestBySuite.get(key);
+      if (!prev || wt.gated_at.localeCompare(prev.gated_at) > 0) {
+        latestBySuite.set(key, wt);
+      }
+    }
+    const seededSuiteKeys = new Set<string>();
+    for (const [key, latest] of latestBySuite.entries()) {
+      if (!VALUE_SUITES_ONLY || hasRecordedSampleSeed(latest.sample_seed)) {
+        seededSuiteKeys.add(key);
+      }
+    }
+
     const workTypeByRunId = new Map<string, (typeof valueWorkTypeRows)[number]>();
     for (const wt of valueWorkTypeRows) {
+      const key = wt.suite ?? wt.suite_slug;
+      if (VALUE_SUITES_ONLY && (!hasRecordedSampleSeed(wt.sample_seed) || !seededSuiteKeys.has(key))) continue;
       if (wt.run_id) workTypeByRunId.set(wt.run_id, wt);
     }
 
