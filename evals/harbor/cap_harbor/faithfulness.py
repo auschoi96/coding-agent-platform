@@ -357,6 +357,9 @@ def _ts_key(value) -> str:
     if isinstance(value, datetime):
         dt = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
         return dt.astimezone(timezone.utc).isoformat()
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        sec = float(value) / 1000.0 if abs(float(value)) >= 1e12 else float(value)
+        return datetime.fromtimestamp(sec, tz=timezone.utc).isoformat()
     return str(value).strip()
 
 
@@ -426,7 +429,7 @@ def read_answers_table(spark, F, answers_table: str | None, keys) -> list[dict]:
     ]
     if not cols or "value" in cols:
         select_cols.append(F.col("value").alias("value"))
-    rows = df.select(*select_cols).collect()
+    rows = df.where(F.col("sample_key").isin(sorted(wanted))).select(*select_cols).collect()
     events: list[dict] = []
     for r in rows:
         if r.sample_key not in wanted:
@@ -465,8 +468,10 @@ def read_records(spark, F, dataset: str | None, keys, *, answers_table: str | No
             F.get_json_object("expectations", f"$.{QUESTION}.answered_by").alias("answered_by"),
             F.get_json_object("expectations", f"$.{QUESTION}.answered_at").alias("answered_at"),
         ]
-        if not cols or "last_updated_time" in cols:
-            select_cols.append(F.col("last_updated_time").alias("last_updated_time"))
+        # MLflow UC eval dataset tables expose `last_update_time` (mlflow/mlflow@d0b397f85b602e8f146be0d0373b28bba2ca2b74,
+        # tag v3.17.2, mlflow/entities/dataset_record.py:35).
+        if not cols or "last_update_time" in cols:
+            select_cols.append(F.col("last_update_time").alias("last_update_time"))
         rows = df.select(*select_cols).collect()
         for r in rows:
             if r.sample_key not in wanted:
@@ -485,7 +490,7 @@ def read_records(spark, F, dataset: str | None, keys, *, answers_table: str | No
             if raw_val is not None:
                 ts = (
                     _ts_key(getattr(r, "answered_at", None))
-                    or _ts_key(getattr(r, "last_updated_time", None))
+                    or _ts_key(getattr(r, "last_update_time", None))
                     or q_at
                 )
                 events.append({

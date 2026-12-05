@@ -555,6 +555,7 @@ def test_the_jobs_yml_job_and_gate_arguments_are_wired():
         assert args[args.index("--faithfulness-dataset") + 1] == "${var.catalog}.cap_evals.faithfulness_review"
         assert args[args.index("--faithfulness-answers-table") + 1] == "${var.catalog}.cap_evals.faithfulness_answers"
         assert args[args.index("--faithfulness-hmac-secret") + 1] == "${var.catalog}.cap_secrets.cap_faithfulness_hmac"
+        assert args[args.index("--judge-scores-table") + 1] == "${var.catalog}.cap_evals.judge_scores"
 
 
 # ---- Release Y dual-store merge (faithfulness_review + faithfulness_answers) & legacy strict mapping ----
@@ -852,6 +853,90 @@ def test_gate_emits_explicit_unavailable_card_label_only_when_hmac_records_exist
     assert fa.has_hmac_faithfulness_records(tracked_spark, F, "cat.cap_evals.faithfulness_review") is True
     assert seen_limits == [1]
     assert collected_lens == [1]
+
+
+def test_read_records_uses_mlflow_v3172_last_update_time_column_and_answers_pushes_down_isin():
+    """Producer-sourced MLflow 3.17.2 DatasetRecord schema check (mlflow/mlflow@d0b397f85b602e8f146be0d0373b28bba2ca2b74,
+    mlflow/entities/dataset_record.py:32-43): UC eval dataset tables expose `last_update_time` (not `last_updated_time`),
+    and read_answers_table pushes down `sample_key IN (...)` before `.collect()`."""
+    from datetime import datetime, timezone
+
+    # Exact column set from mlflow/mlflow@d0b397f85b602e8f146be0d0373b28bba2ca2b74 (v3.17.2) DatasetRecord.
+    mlflow_v3172_cols = [
+        "dataset_record_id",
+        "inputs",
+        "outputs",
+        "expectations",
+        "tags",
+        "source",
+        "source_id",
+        "source_type",
+        "created_time",
+        "created_by",
+        "last_update_time",
+        "last_updated_by",
+    ]
+    assert "last_updated_time" not in mlflow_v3172_cols
+    assert "last_updated_time" not in (HARBOR_DIR / "cap_harbor" / "faithfulness.py").read_text(encoding="utf-8")
+
+    k_dt = fa.sample_key("tid-dt", hmac_key=b"secret")
+    k_ms = fa.sample_key("tid-ms", hmac_key=b"secret")
+    # Managed-UI row has no expectations.answered_at (only MLflow's `last_update_time`); both datetime and epoch-ms
+    # representations are newer than the older OBO answer row and MUST win "latest answer wins".
+    newer_dt = datetime(2026, 12, 5, 10, 0, 0, tzinfo=timezone.utc)
+    newer_ms = int(datetime(2026, 12, 5, 11, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    ds_rows = [
+        {
+            "dataset_record_id": "rec-1",
+            "inputs": json.dumps({"sample_key": k_dt, "queued_at": "2026-12-05T01:00:00+00:00"}),
+            "expectations": json.dumps({"faithfulness_verdict": {"value": "wrong", "answered_by": "human:alice"}}),
+            "last_update_time": newer_dt,
+        },
+        {
+            "dataset_record_id": "rec-2",
+            "inputs": json.dumps({"sample_key": k_ms, "queued_at": "2026-12-05T01:00:00+00:00"}),
+            "expectations": json.dumps({"faithfulness_verdict": {"value": "rework", "answered_by": "human:alice"}}),
+            "last_update_time": newer_ms,
+        },
+    ]
+    ans_rows = [
+        # Older answers for k_dt and k_ms (must lose to newer last_update_time from faithfulness_review).
+        {"sample_key": k_dt, "event_kind": "answer", "level": "as_is", "answered_by": "human:alice",
+         "answered_at": "2026-12-05T05:00:00+00:00"},
+        {"sample_key": k_ms, "event_kind": "answer", "level": "as_is", "answered_by": "human:alice",
+         "answered_at": "2026-12-05T05:00:00+00:00"},
+        # Unrelated rows that MUST be filtered out by Spark `.where(sample_key.isin(...))` before `.collect()`.
+        *[{"sample_key": fa.sample_key(f"other-{i}", hmac_key=b"secret"), "event_kind": "answer",
+           "level": "as_is", "answered_by": "human:bob", "answered_at": "2026-12-05T06:00:00+00:00"}
+          for i in range(40)],
+    ]
+    answers_collected: list[int] = []
+
+    class _TrackedAnswersFrame(Frame):
+        def where(self, pred):
+            return _TrackedAnswersFrame(super().where(pred).rows, self.columns)
+
+        def select(self, *cols):
+            return _TrackedAnswersFrame(super().select(*cols).rows, self.columns)
+
+        def collect(self):
+            out = super().collect()
+            answers_collected.append(len(out))
+            return out
+
+    ans_cols = ["sample_key", "event_kind", "level", "answered_by", "answered_at"]
+    spark = SimpleNamespace(
+        catalog=SimpleNamespace(tableExists=lambda name: name in ("d", "a")),
+        table=lambda name: (
+            Frame(ds_rows, columns=mlflow_v3172_cols)
+            if name == "d"
+            else _TrackedAnswersFrame(ans_rows, columns=ans_cols)
+        ),
+    )
+    recs = fa.read_records(spark, F, "d", [k_dt, k_ms], answers_table="a")
+    assert recs[k_dt]["value"] == "wrong" and recs[k_dt]["source"] == "dataset"
+    assert recs[k_ms]["value"] == "rework" and recs[k_ms]["source"] == "dataset"
+    assert answers_collected == [2]
 
 
 def test_contract_v4_scrub_boundary_catches_hyphen_and_dot_joined_terms_and_preserves_ordinary_code():

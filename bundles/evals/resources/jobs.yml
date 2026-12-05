@@ -391,13 +391,16 @@ resources:
               - ${var.catalog}.cap_evals.harbor_integrity
               - --review-dataset
               - ${var.catalog}.cap_evals.integrity_review
-              # Report only (WP2.1 + Release Y): card.faithfulness merges human answers from faithfulness_review and faithfulness_answers; no verdict reads it.
+              # Report only (WP2.1 + Release Y): card.faithfulness merges human answers from faithfulness_review and faithfulness_answers
+              # (plus optional judge_scores when cap-judge-score has run; table is empty while off by default); no verdict reads it.
               - --faithfulness-dataset
               - ${var.catalog}.cap_evals.faithfulness_review
               - --faithfulness-answers-table
               - ${var.catalog}.cap_evals.faithfulness_answers
               - --faithfulness-hmac-secret
               - ${var.catalog}.cap_secrets.cap_faithfulness_hmac
+              - --judge-scores-table
+              - ${var.catalog}.cap_evals.judge_scores
               - --trigger
               - "{{job.trigger.type}}"
               - --experiment
