@@ -19,6 +19,9 @@ vi.mock('@databricks/appkit-ui/react', () => {
     return MockUi;
   };
   return {
+    Alert: passthrough('div'),
+    AlertDescription: passthrough('div'),
+    AlertTitle: passthrough('div'),
     Badge: passthrough('span'),
     Button: passthrough('button'),
     Card: passthrough('div'),
@@ -34,6 +37,11 @@ vi.mock('@databricks/appkit-ui/react', () => {
     Popover: passthrough('div'),
     PopoverContent: passthrough('div'),
     PopoverTrigger: ({ children }: { children?: ReactNode }) => <>{children}</>,
+    Sheet: ({ open, children }: { open?: boolean; children?: ReactNode }) => (open ? <div>{children}</div> : null),
+    SheetContent: passthrough('div'),
+    SheetDescription: passthrough('div'),
+    SheetHeader: passthrough('div'),
+    SheetTitle: passthrough('div'),
     Skeleton: passthrough('div'),
     Table: passthrough('table'),
     TableBody: passthrough('tbody'),
