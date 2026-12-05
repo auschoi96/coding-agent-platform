@@ -396,6 +396,8 @@ resources:
               - ${var.catalog}.cap_evals.faithfulness_review
               - --faithfulness-answers-table
               - ${var.catalog}.cap_evals.faithfulness_answers
+              - --faithfulness-hmac-secret
+              - ${var.catalog}.cap_secrets.cap_faithfulness_hmac
               - --trigger
               - "{{job.trigger.type}}"
               - --experiment
@@ -1068,6 +1070,12 @@ resources:
               - "@kit/evals/harbor"
               - --dataset
               - ${var.catalog}.cap_evals.faithfulness_review
+              - --answers-table
+              - ${var.catalog}.cap_evals.faithfulness_answers
+              - --meta-table
+              - ${var.catalog}.cap_evals.faithfulness_item_meta
+              - --hmac-secret
+              - ${var.catalog}.cap_secrets.cap_faithfulness_hmac
               - --experiment
               - ${var.kit_folder}/cap-evals
               - --reviewers

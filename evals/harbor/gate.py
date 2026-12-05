@@ -1946,6 +1946,8 @@ def main() -> None:
                    help="cap_evals.faithfulness_review; card.faithfulness summarises the people's answers on this run's measurement (report only)")
     p.add_argument("--faithfulness-answers-table", default="",
                    help="cap_evals.faithfulness_answers; append-only OBO human answers merged with faithfulness_review (report only)")
+    p.add_argument("--faithfulness-hmac-secret", default="",
+                   help="cap_secrets.cap_faithfulness_hmac; per-env HMAC secret for blind sample_key join (report only)")
     p.add_argument("--judge-scores-table", default="",
                    help="cap_evals.judge_scores; optional report-only judge counts appended to card.faithfulness after the verdict is set (never read by ladder)")
     p.add_argument("--trigger", default="", help="The Job run's trigger type ({{job.trigger.type}}): periodic for the nightly canary")
@@ -2275,13 +2277,16 @@ def judge(a, spark, mlflow, F) -> dict:
     # why in the log; it never stops the gate row from being written.
     faithfulness = None
     if getattr(a, "faithfulness_dataset", None):
-        from cap_harbor.faithfulness import label_for_measurement
+        from cap_harbor.faithfulness import label_for_measurement, read_hmac_secret
 
         try:
+            hmac_secret_name = str(getattr(a, "faithfulness_hmac_secret", "") or "").strip()
+            hmac_key = read_hmac_secret(hmac_secret_name) if hmac_secret_name else None
             faithfulness = label_for_measurement(
                 spark, F, dataset=a.faithfulness_dataset, trials_table=a.trials_table, run_id=a.run_id,
                 answers_table=getattr(a, "faithfulness_answers_table", None) or None,
                 judge_scores_table=getattr(a, "judge_scores_table", None) or None,
+                hmac_key=hmac_key,
             )
         except Exception as e:  # noqa: BLE001 - report only: the label is omitted, the verdict is not affected
             print(f"card.faithfulness omitted: {type(e).__name__}: {e}")

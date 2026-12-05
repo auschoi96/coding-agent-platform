@@ -1001,3 +1001,44 @@ run "benchmark_runners_group_is_empty_without_admin_app" {
     error_message = "When admin_app_name is unset, cap-benchmark-runners-<env> must have zero members."
   }
 }
+
+run "faithfulness_item_meta_is_append_only_for_cap_eval_and_admin_app_sp_only" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/good-full.yaml"
+  }
+  assert {
+    condition = (
+      databricks_sql_table.faithfulness_item_meta.schema_name == "cap_evals" &&
+      databricks_sql_table.faithfulness_item_meta.name == "faithfulness_item_meta" &&
+      databricks_sql_table.faithfulness_item_meta.properties == tomap({ "delta.appendOnly" = "true" }) &&
+      databricks_grant.faithfulness_item_meta_eval.principal == local.kit.eval_client_id &&
+      databricks_grant.faithfulness_item_meta_eval.privileges == toset(["SELECT", "MODIFY"]) &&
+      length(databricks_grant.admin_app_evals) == 1 &&
+      databricks_grant.admin_app_evals[0].principal == local.admin_app_sp &&
+      databricks_grant.admin_app_evals[0].privileges == toset(["USE_SCHEMA"]) &&
+      length(databricks_grant.faithfulness_item_meta_admin_app) == 1 &&
+      databricks_grant.faithfulness_item_meta_admin_app[0].principal == local.admin_app_sp &&
+      databricks_grant.faithfulness_item_meta_admin_app[0].privileges == toset(["SELECT"]) &&
+      toset(flatten([
+        for f in fileset(".", "*.tf") : [
+          for m in regexall("(?m)^resource\\s+\"databricks_grant\"\\s+\"([^\"]+)\"\\s*\\{([\\s\\S]*?)^\\}", file(f)) :
+          m[0]
+          if strcontains(m[1], "faithfulness_item_meta")
+        ]
+      ])) == toset(["faithfulness_item_meta_eval", "faithfulness_item_meta_admin_app"])
+    )
+    error_message = "cap_evals.faithfulness_item_meta must be append-only and granted ONLY to cap-eval (SELECT, MODIFY) and admin_app_sp (SELECT) — never to reviewers, eval_readers, or approvers."
+  }
+}
+
+run "faithfulness_item_meta_has_no_admin_app_grant_without_admin_app" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/good-minimal.yaml"
+  }
+  assert {
+    condition     = length(databricks_grant.admin_app_evals) == 0 && length(databricks_grant.faithfulness_item_meta_admin_app) == 0
+    error_message = "When admin_app_name is unset, no admin_app_sp grant may be planned on cap_evals or faithfulness_item_meta."
+  }
+}

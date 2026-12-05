@@ -1412,3 +1412,74 @@ resource "databricks_grant" "judge_labels_approvers" {
   principal  = local.approvers_group
   privileges = ["SELECT"]
 }
+
+# ---- Server-only blind review item metadata (Release Y contract v4) ------------------------------
+# Written at sampling time by cap-faithfulness-sample (cap-eval) with HMAC sample_key, balancing
+# cell (<setup>/<grader>), and run-specific scrub terms (including harness names). Read ONLY
+# server-side by cap-admin's own service principal (spRunSql, outside asUser) so /review never
+# queries harbor_trials and never exposes cell or scrub terms to reviewers or the browser.
+# Zero grants to reviewers, eval_readers, approvers, or cap-trial.
+resource "databricks_sql_table" "faithfulness_item_meta" {
+  catalog_name       = local.kit.catalog
+  schema_name        = "cap_evals"
+  name               = "faithfulness_item_meta"
+  table_type         = "MANAGED"
+  data_source_format = "DELTA"
+  warehouse_id       = local.kit.warehouse_id
+  comment            = "Append-only server-only metadata for /review blind sitting balancing and scrubbing (Release Y contract v4): HMAC sample_key, balancing cell, and scrub terms (incl. harness). Granted ONLY to cap-eval (SELECT, MODIFY) and admin_app_sp (SELECT); never to reviewers or eval_readers."
+  properties = {
+    "delta.appendOnly" = "true"
+  }
+
+  column {
+    name     = "sample_key"
+    type     = "string"
+    nullable = false
+    comment  = "HMAC-SHA256 blind key (hmac_sha256(cap_faithfulness_hmac, 'faithfulness:' || trial_id)[:32]) matching faithfulness_review and faithfulness_answers."
+  }
+  column {
+    name     = "cell"
+    type     = "string"
+    nullable = false
+    comment  = "Server-only balancing bucket (<setup>/<grader>, e.g. current/pass). Never returned to the browser."
+  }
+  column {
+    name     = "scrub_terms_json"
+    type     = "string"
+    nullable = false
+    comment  = "JSON array of run-specific identifying terms (harness, model/service, variant, arm, run/trial/comparison IDs) scrubbed server-side before returning diffs. Never returned to the browser."
+  }
+  column {
+    name     = "created_at"
+    type     = "timestamp"
+    nullable = false
+    comment  = "UTC timestamp when cap-faithfulness-sample recorded this item's metadata."
+  }
+
+  lifecycle {
+    prevent_destroy = true
+  }
+  depends_on = [databricks_grant.evals_ci]
+}
+
+resource "databricks_grant" "faithfulness_item_meta_eval" {
+  table      = databricks_sql_table.faithfulness_item_meta.id
+  principal  = data.databricks_service_principal.eval.application_id
+  privileges = ["SELECT", "MODIFY"]
+}
+
+# cap-admin's own SP holds USE_SCHEMA on cap_evals + SELECT strictly on faithfulness_item_meta
+# (zero grants on harbor_trials, faithfulness_answers, faithfulness_review, judge_scores, or cap_obs).
+resource "databricks_grant" "admin_app_evals" {
+  count      = local.admin_app_sp == null ? 0 : 1
+  schema     = "${local.kit.catalog}.cap_evals"
+  principal  = local.admin_app_sp
+  privileges = ["USE_SCHEMA"]
+}
+
+resource "databricks_grant" "faithfulness_item_meta_admin_app" {
+  count      = local.admin_app_sp == null ? 0 : 1
+  table      = databricks_sql_table.faithfulness_item_meta.id
+  principal  = local.admin_app_sp
+  privileges = ["SELECT"]
+}

@@ -18,6 +18,7 @@ Run as a script (the cap_faithfulness_sample Job): --run-id names the measured r
 import argparse
 import difflib
 import hashlib
+import hmac
 import json
 import math
 import random
@@ -62,6 +63,20 @@ ALPHA = 0.05
 MIN_TERM_CHARS = 4
 MAX_INSTRUCTION_CHARS = 20_000
 MAX_DIFF_CHARS = 60_000
+DEFAULT_HMAC_SECRET = "cap_faithfulness_hmac"
+# Exact column schema of `<catalog>.cap_evals.faithfulness_item_meta` (infra/terraform/workspace/eval_results.tf).
+ITEM_META_COLUMNS = frozenset({"sample_key", "cell", "scrub_terms_json", "created_at"})
+# Known harness aliases scrubbed whenever a measurement uses that harness (Release Y contract v4).
+KNOWN_HARNESS_ALIASES: dict[str, tuple[str, ...]] = {
+    "claude-code": ("claude-code", "claude"),
+    "codex": ("codex",),
+    "cursor-agent": ("cursor-agent", "cursor"),
+    "gemini-cli": ("gemini-cli", "gemini"),
+    "copilot-cli": ("copilot-cli", "copilot"),
+    "opencode": ("opencode",),
+    "kilo": ("kilo",),
+    "genie-code": ("genie-code", "genie"),
+}
 
 
 def validate_cutoff(cutoff: str | None) -> str:
@@ -104,9 +119,43 @@ def default_answers_table(dataset: str | None) -> str | None:
     return None
 
 
-def sample_key(trial_id: str) -> str:
-    """The record's key for an attempt: a hash of its trial id, so the record names no id and the analysis can still join it."""
-    return hashlib.sha256(f"faithfulness:{trial_id}".encode()).hexdigest()[:32]
+def default_meta_table(dataset: str | None) -> str | None:
+    """Derive the companion `<catalog>.<schema>.faithfulness_item_meta` table when `dataset` ends with `.faithfulness_review`."""
+    if not dataset:
+        return None
+    if dataset.endswith(".faithfulness_review"):
+        return f"{dataset.rsplit('.', 1)[0]}.faithfulness_item_meta"
+    return None
+
+
+def read_hmac_secret(secret_name: str) -> bytes:
+    """Read the per-environment HMAC secret (`<catalog>.cap_secrets.cap_faithfulness_hmac`) via UC Secrets as cap-eval.
+
+    Never prints or logs the secret value. Fails closed if empty or unreadable."""
+    from databricks.sdk import WorkspaceClient
+
+    name = str(secret_name or "").strip()
+    if not name:
+        raise RuntimeError("refused: --hmac-secret is required so sample_key cannot be reversed from harbor_trials")
+    raw = WorkspaceClient().secrets_uc.get_secret(name, include_value=True).effective_value
+    if not raw or not str(raw).strip():
+        raise RuntimeError(f"{name} returned no value: cap-eval needs READ_SECRET on it")
+    return str(raw).strip().encode("utf-8")
+
+
+def sample_key(trial_id: str, *, hmac_key: bytes | str | None = None) -> str:
+    """The record's blind key for an attempt (32-char lowercase hex).
+
+    Release Y MUST: when `hmac_key` is provided (from `<catalog>.cap_secrets.cap_faithfulness_hmac`), computes
+    `HMAC-SHA256(hmac_key, "faithfulness:" + trial_id)[:32]` so no reviewer with SELECT on `harbor_trials` can reverse
+    a key to its `trial_id`. Legacy unsalted SHA-256 is kept strictly for reading pre-Release-Y records when `hmac_key` is None."""
+    msg = f"faithfulness:{trial_id}".encode("utf-8")
+    if hmac_key is not None:
+        key_bytes = hmac_key.encode("utf-8") if isinstance(hmac_key, str) else bytes(hmac_key)
+        if not key_bytes:
+            raise ValueError("hmac_key must be non-empty when provided")
+        return hmac.new(key_bytes, msg, hashlib.sha256).hexdigest()[:32]
+    return hashlib.sha256(msg).hexdigest()[:32]
 
 
 def grader_of(reward) -> str:
@@ -171,11 +220,14 @@ def sample_cells(attempts: list[dict], setups, per_cell: int, seed: str) -> tupl
 
 
 def scrub(text: str, terms) -> str:
-    """Replace each identifying term that stands as a whole token (a run, trial, comparison, model or arm id), then the secret tokens."""
+    """Replace each identifying term (harness, run, trial, comparison, model, service, variant, or arm id), then secret tokens.
+
+    Uses identifier boundaries (`(?<![A-Za-z0-9_])...(?![A-Za-z0-9_])`) rather than blocking hyphens/dots so hyphen-joined
+    and dot-joined occurrences such as `sample_harness_x-repo` or `foo.coding_opus` are scrubbed instead of leaking."""
     from cap_harbor.integrity import redact
 
     for term in sorted({t for t in terms if isinstance(t, str) and len(t) >= MIN_TERM_CHARS}, key=len, reverse=True):
-        text = re.sub(rf"(?<![\w.-]){re.escape(term)}(?![\w-])", "<redacted>", text)
+        text = re.sub(rf"(?<![A-Za-z0-9_]){re.escape(term)}(?![A-Za-z0-9_])", "<redacted>", text)
     return redact(text)
 
 
@@ -240,9 +292,13 @@ def trial_exports(run_dir: Path, code_dir: Path | None) -> dict[str, tuple[Path,
 
 def _trial_rows(spark, F, trials_table: str, *, run_ids=None, comparison: str | None = None) -> list[dict]:
     where = (F.col("labels").getItem("comparison") == comparison) if comparison else F.col("run_id").isin(list(run_ids or []))
+    df = spark.table(trials_table)
+    schema_cols = set(df.schema.fieldNames()) if hasattr(df, "schema") else set()
     cols = ["run_id", "trial_id", "trial_name", "task_name", "reward", "reward_valid", "model", "variant", "suite_digest",
             F.col("labels").getItem("arm").alias("arm"), F.col("labels").getItem("comparison").alias("comparison")]
-    return [r.asDict() for r in spark.table(trials_table).where(where).select(*cols).collect()]
+    if not schema_cols or "harness" in schema_cols:
+        cols.append("harness")
+    return [r.asDict() for r in df.where(where).select(*cols).collect()]
 
 
 def comparison_of(rows: list[dict]) -> str | None:
@@ -251,11 +307,11 @@ def comparison_of(rows: list[dict]) -> str | None:
     return next(iter(comparisons)) if len(comparisons) == 1 else None
 
 
-def attempts_of(rows: list[dict], comparison_id: str | None) -> list[dict]:
+def attempts_of(rows: list[dict], comparison_id: str | None, *, hmac_key: bytes | str | None = None) -> list[dict]:
     """The graded attempts of rows: setup, grader and sample_key. Ungraded trials (no reward, or reward not valid) are left out."""
     return [
         {"run_id": r["run_id"], "trial_id": str(r["trial_id"]), "setup": setup_of(r["run_id"], comparison_id, r.get("arm")),
-         "grader": grader_of(r["reward"]), "sample_key": sample_key(str(r["trial_id"]))}
+         "grader": grader_of(r["reward"]), "sample_key": sample_key(str(r["trial_id"]), hmac_key=hmac_key)}
         for r in rows if r.get("reward_valid") and r.get("reward") is not None
     ]
 
@@ -505,6 +561,7 @@ def measurement_observations(
     run_id: str,
     answers_table: str | None = None,
     judge_scores_table: str | None = None,
+    hmac_key: bytes | str | None = None,
 ) -> dict:
     """The answers on a measurement's sampled attempts. A measurement is the runs labelled with the run's comparison (the current run and
     its arms), or the run alone. Only sampled attempts (those with a record) are observations."""
@@ -516,15 +573,23 @@ def measurement_observations(
     # None when the runs disagree on the suite digest: the gate omits the label rather than stop (see label_for_measurement).
     digests = {r["suite_digest"] for r in rows}
     suite_digest = next(iter(digests)) if len(digests) == 1 else None
-    attempts = attempts_of(rows, comparison_id)
+    attempts = attempts_of(rows, comparison_id, hmac_key=hmac_key)
+    # When hmac_key is provided, prefer the HMAC sample_key and keep legacy unsalted key solely as a read fallback
+    # for pre-Release-Y sampled measurements.
     keys = [a["sample_key"] for a in attempts]
-    records = read_records(spark, F, dataset, keys, answers_table=answers_table)
-    judge_records = read_judge_records(spark, F, dataset=dataset, scores_table=judge_scores_table, keys=keys)
+    legacy_keys = {a["trial_id"]: sample_key(a["trial_id"]) for a in attempts} if hmac_key is not None else {}
+    query_keys = list(dict.fromkeys([*keys, *legacy_keys.values()]))
+    records = read_records(spark, F, dataset, query_keys, answers_table=answers_table)
+    judge_records = read_judge_records(spark, F, dataset=dataset, scores_table=judge_scores_table, keys=query_keys)
     observations = []
     for a in attempts:
         sk = a["sample_key"]
         if sk not in records:
-            continue
+            leg = legacy_keys.get(a["trial_id"])
+            if leg and leg in records:
+                sk = leg
+            else:
+                continue
         obs = {
             "measurement": comparison_id or run_id,
             "suite_digest": suite_digest,
@@ -705,6 +770,7 @@ def label_for_measurement(
     answers_table: str | None = None,
     judge_scores_table: str | None = None,
     yes_cutoff: str | None = None,
+    hmac_key: bytes | str | None = None,
 ) -> str | None:
     """card.faithfulness for the measurement run_id belongs to (see label_of). None when nothing was sampled or the runs don't share one
     suite digest."""
@@ -716,6 +782,7 @@ def label_for_measurement(
         run_id=run_id,
         answers_table=answers_table,
         judge_scores_table=judge_scores_table,
+        hmac_key=hmac_key,
     )
     if not found["observations"] or found["suite_digest"] is None:
         return None
@@ -793,11 +860,76 @@ def label_of(summary: dict[str, dict]) -> str | None:
 
 
 def identifying_terms(rows: list[dict]) -> list[str]:
-    terms = set()
+    """Collect run-specific identifying strings to scrub from blind review items: harness names (and aliases),
+    model/service names, variant, arm, run/trial/comparison IDs."""
+    terms: set[str] = set()
     for r in rows:
-        terms |= {r.get("run_id"), r.get("trial_id"), r.get("trial_name"), r.get("comparison"), r.get("model"), r.get("variant"),
-                  r.get("arm")}
-    return sorted(t for t in terms if isinstance(t, str) and t)
+        for field in ("run_id", "trial_id", "trial_name", "comparison", "model", "variant", "arm", "harness"):
+            val = r.get(field)
+            if isinstance(val, str) and val.strip():
+                s = val.strip()
+                terms.add(s)
+                if field == "model":
+                    # Add service basename (e.g. `coding_default` from `anthropic/cat.cap_gateway.coding_default`)
+                    # and provider prefix when >= MIN_TERM_CHARS.
+                    if "/" in s:
+                        prov, rest = s.split("/", 1)
+                        if len(prov) >= MIN_TERM_CHARS:
+                            terms.add(prov)
+                        if rest:
+                            terms.add(rest)
+                            if "." in rest:
+                                terms.add(rest.rsplit(".", 1)[-1])
+                    elif "." in s:
+                        terms.add(s.rsplit(".", 1)[-1])
+                elif field == "harness":
+                    low = s.lower()
+                    for alias in KNOWN_HARNESS_ALIASES.get(low, ()):
+                        terms.add(alias)
+    return sorted(t for t in terms if isinstance(t, str) and len(t) >= MIN_TERM_CHARS)
+
+
+def validate_item_meta_row(row: dict) -> dict:
+    """Validate one `<catalog>.cap_evals.faithfulness_item_meta` row; refuses unknown columns."""
+    if not isinstance(row, dict):
+        raise ValueError("faithfulness_item_meta row must be a dict")
+    if unknown := sorted(set(row) - ITEM_META_COLUMNS):
+        raise ValueError(f"faithfulness_item_meta row has unknown column(s): {unknown}; add to eval_results.tf first")
+    for req in ("sample_key", "cell", "scrub_terms_json", "created_at"):
+        if not row.get(req):
+            raise ValueError(f"faithfulness_item_meta row missing required field {req!r}")
+    return row
+
+
+def build_item_meta_rows(sampled: list[dict], *, terms: list[str], created_at: datetime) -> list[dict]:
+    """Build per-item server-only metadata rows written to `cap_evals.faithfulness_item_meta` at sampling time."""
+    terms_json = json.dumps(sorted(set(terms)), ensure_ascii=False)
+    return [
+        validate_item_meta_row({
+            "sample_key": att["sample_key"],
+            "cell": f"{att['setup']}/{att['grader']}",
+            "scrub_terms_json": terms_json,
+            "created_at": created_at,
+        })
+        for att in sampled
+    ]
+
+
+def append_item_meta(spark, meta_table: str, rows: list[dict]) -> int:
+    """Append validated rows to `<catalog>.cap_evals.faithfulness_item_meta`, refusing unknown columns."""
+    if not rows:
+        return 0
+    validated = [validate_item_meta_row(r) for r in rows]
+    schema = spark.table(meta_table).schema
+    table_cols = set(schema.fieldNames())
+    for r in validated:
+        if extra := sorted(set(r) - table_cols):
+            raise RuntimeError(f"{meta_table} has no column for {extra}; add it in infra/terraform/workspace/eval_results.tf first")
+    spark.createDataFrame(
+        [tuple(r.get(name) for name in schema.fieldNames()) for r in validated],
+        schema,
+    ).write.mode("append").saveAsTable(meta_table)
+    return len(validated)
 
 
 def main() -> None:
@@ -808,6 +940,8 @@ def main() -> None:
     p.add_argument("--code-dir", required=True, help="evals/harbor, for the task folders and the cap_harbor package")
     p.add_argument("--dataset", required=True, help="<catalog>.cap_evals.faithfulness_review")
     p.add_argument("--answers-table", default="", help="Optional <catalog>.cap_evals.faithfulness_answers (default: sibling of --dataset)")
+    p.add_argument("--meta-table", default="", help="Server-only <catalog>.cap_evals.faithfulness_item_meta (default: sibling of --dataset)")
+    p.add_argument("--hmac-secret", default="", help="Required UC secret (<catalog>.cap_secrets.cap_faithfulness_hmac) for HMAC sample_key")
     p.add_argument("--enqueue-managed-queue", choices=("true", "false"), default="true",
                    help="Also enqueue new records into the legacy MLflow managed Review Queue (set false once /review is active)")
     p.add_argument("--experiment", required=True)
@@ -829,6 +963,9 @@ def main() -> None:
 
     from cap_harbor.session_review import enqueue_value_sample_batched
 
+    # Release Y MUST: fail closed if --hmac-secret is missing or unreadable so sample_key cannot be reversed.
+    hmac_key = read_hmac_secret(a.hmac_secret)
+
     spark = SparkSession.builder.getOrCreate()
     spark.conf.set("spark.sql.session.timeZone", "UTC")
     dry_run = a.dry_run == "true"
@@ -846,7 +983,7 @@ def main() -> None:
     exports: dict[str, tuple[Path, Path | None]] = {}
     for run_id in sorted({r["run_id"] for r in rows}):
         exports.update(trial_exports(volume / run_id, code_dir))
-    graded = attempts_of(rows, comparison_id)
+    graded = attempts_of(rows, comparison_id, hmac_key=hmac_key)
     setups = {setup_of(r["run_id"], comparison_id, r.get("arm")) for r in rows}
     skipped: Counter = Counter()
     eligible = []
@@ -863,6 +1000,7 @@ def main() -> None:
 
     # A sampled attempt already in the dataset keeps its record and any answer: a re-run with the same seed queues only the new ones.
     answers_table = a.answers_table or None
+    meta_table = a.meta_table.strip() or default_meta_table(a.dataset)
     existing = read_records(spark, F, a.dataset, [att["sample_key"] for att in sampled], answers_table=answers_table)
     new = [att for att in sampled if att["sample_key"] not in existing]
     report = {
@@ -875,7 +1013,8 @@ def main() -> None:
         import mlflow
 
         terms = identifying_terms(rows)
-        queued_at = datetime.now(timezone.utc).isoformat()
+        now_dt = datetime.now(timezone.utc)
+        queued_at = now_dt.isoformat()
         records = [
             blind_record(key=att["sample_key"], instruction=instruction_of(att["task_dir"]) or "", changes=change_of(att["export"]),
                          terms=terms, queued_at=queued_at)
@@ -886,26 +1025,40 @@ def main() -> None:
         dataset = dataset_for(a.dataset, experiment_id, spark, reviewers)
         if not new:
             added, n, queues = 0, 0, []
-        elif a.enqueue_managed_queue == "true":
-            added, n, queues = enqueue_value_sample_batched(
-                dataset, records, [att["sample_key"] for att in new], experiment_id, reviewers,
-                base_queue_name=QUEUE, key="sample_key", questions=QUESTIONS,
-            )
+            meta_written = 0
         else:
-            dataset.merge_records(records)
-            added, n, queues = 0, len(records), []
-        report["queued"] = {"items": added, "records": n, "queues": [{"name": q, "queue_id": qid, "items": c} for q, qid, c in queues]}
+            if a.enqueue_managed_queue == "true":
+                added, n, queues = enqueue_value_sample_batched(
+                    dataset, records, [att["sample_key"] for att in new], experiment_id, reviewers,
+                    base_queue_name=QUEUE, key="sample_key", questions=QUESTIONS,
+                )
+            else:
+                dataset.merge_records(records)
+                added, n, queues = 0, len(records), []
+            meta_written = 0
+            if meta_table:
+                if spark.catalog.tableExists(meta_table):
+                    meta_rows = build_item_meta_rows(new, terms=terms, created_at=now_dt)
+                    meta_written = append_item_meta(spark, meta_table, meta_rows)
+                elif a.meta_table.strip():
+                    raise RuntimeError(f"{meta_table} does not exist: apply Terraform eval_results.tf first")
+        report["queued"] = {
+            "items": added, "records": n, "meta_written": meta_written,
+            "queues": [{"name": q, "queue_id": qid, "items": c} for q, qid, c in queues],
+        }
         manifest_dir = volume / a.run_id / "faithfulness"
         manifest_dir.mkdir(parents=True, exist_ok=True)
         (manifest_dir / "sample_manifest.json").write_text(json.dumps(report, indent=2, sort_keys=True, default=str) + "\n", encoding="utf-8")
 
     if a.pool_run_ids.split():
         observations = measurement_observations(
-            spark, F, trials_table=a.trials_table, dataset=a.dataset, run_id=a.run_id, answers_table=answers_table
+            spark, F, trials_table=a.trials_table, dataset=a.dataset, run_id=a.run_id,
+            answers_table=answers_table, hmac_key=hmac_key,
         )["observations"]
         for other in a.pool_run_ids.split():
             observations += measurement_observations(
-                spark, F, trials_table=a.trials_table, dataset=a.dataset, run_id=other, answers_table=answers_table
+                spark, F, trials_table=a.trials_table, dataset=a.dataset, run_id=other,
+                answers_table=answers_table, hmac_key=hmac_key,
             )["observations"]
         report["pooled"] = pooled(observations)
     print(json.dumps(report, indent=2, sort_keys=True, default=str))

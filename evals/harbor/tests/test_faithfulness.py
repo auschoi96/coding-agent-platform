@@ -465,12 +465,16 @@ def _job_fixture(tmp_path):
 
 def _argv(volume, code, *extra):
     return ["faithfulness.py", "--run-id", "job-7", "--trials-table", "t", "--volume", str(volume), "--code-dir", str(code),
-            "--dataset", "d", "--experiment", "e", *extra]
+            "--dataset", "d", "--experiment", "e", "--hmac-secret", "cat.cap_secrets.cap_faithfulness_hmac", *extra]
+
+
+_TEST_HMAC_KEY = b"unit-test-hmac-secret-not-real"
 
 
 def test_main_dry_run_plans_the_sample_and_writes_nothing(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("MLFLOW_DATABRICKS_ENDPOINT_HTTP_RETRY_TIMEOUT", "60")
     monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setattr(fa, "read_hmac_secret", lambda _name: _TEST_HMAC_KEY)
     volume, code, trials = _job_fixture(tmp_path)
     _fake_pyspark(monkeypatch, _spark({"t": trials}))
     monkeypatch.setattr(sys, "argv", _argv(volume, code, "--dry-run", "true"))
@@ -492,8 +496,11 @@ def test_a_re_run_queues_only_the_new_attempts_and_keeps_the_answer(tmp_path, mo
 
     monkeypatch.setenv("MLFLOW_DATABRICKS_ENDPOINT_HTTP_RETRY_TIMEOUT", "60")
     monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setattr(fa, "read_hmac_secret", lambda _name: _TEST_HMAC_KEY)
     volume, code, trials = _job_fixture(tmp_path)
-    answered = {"inputs": json.dumps({"sample_key": fa.sample_key("tid-1"), "queued_at": "2026-12-04T00:00:00+00:00"}),
+    k1 = fa.sample_key("tid-1", hmac_key=_TEST_HMAC_KEY)
+    k2 = fa.sample_key("tid-2", hmac_key=_TEST_HMAC_KEY)
+    answered = {"inputs": json.dumps({"sample_key": k1, "queued_at": "2026-12-04T00:00:00+00:00"}),
                 "expectations": json.dumps({fa.QUESTION: {"value": "no", "answered_by": "human:rev"}})}
     _fake_pyspark(monkeypatch, _spark({"t": trials, "d": [answered]}))
     monkeypatch.setitem(sys.modules, "mlflow", SimpleNamespace(set_tracking_uri=lambda uri: None,
@@ -511,11 +518,11 @@ def test_a_re_run_queues_only_the_new_attempts_and_keeps_the_answer(tmp_path, mo
     report = json.loads(capsys.readouterr().out)
 
     assert report["already_in_dataset"] == 1 and report["to_queue"] == 1
-    assert queued["wanted"] == [fa.sample_key("tid-2")]
-    assert [r["inputs"]["sample_key"] for r in queued["records"]] == [fa.sample_key("tid-2")]
+    assert queued["wanted"] == [k2]
+    assert [r["inputs"]["sample_key"] for r in queued["records"]] == [k2]
     assert json.loads((volume / "job-7" / "faithfulness" / "sample_manifest.json").read_text())["already_in_dataset"] == 1
-    kept = fa.read_records(_spark({"d": [answered]}), F, "d", [fa.sample_key("tid-1")])
-    assert kept[fa.sample_key("tid-1")]["value"] == "no"
+    kept = fa.read_records(_spark({"d": [answered]}), F, "d", [k1])
+    assert kept[k1]["value"] == "no"
 
 
 def test_the_jobs_yml_job_and_gate_arguments_are_wired():
@@ -535,6 +542,9 @@ def test_the_jobs_yml_job_and_gate_arguments_are_wired():
         assert f"--{p['name'].replace('_', '-')}" in params
         assert "{{job.parameters." + p["name"] + "}}" in params
     assert params[params.index("--dataset") + 1] == "${var.catalog}.cap_evals.faithfulness_review"
+    assert params[params.index("--answers-table") + 1] == "${var.catalog}.cap_evals.faithfulness_answers"
+    assert params[params.index("--meta-table") + 1] == "${var.catalog}.cap_evals.faithfulness_item_meta"
+    assert params[params.index("--hmac-secret") + 1] == "${var.catalog}.cap_secrets.cap_faithfulness_hmac"
     assert params[params.index("--reviewers") + 1] == "${var.integrity_reviewers}"
     assert task["python_wheel_task"]["entry_point"] == "run"
 
@@ -544,6 +554,7 @@ def test_the_jobs_yml_job_and_gate_arguments_are_wired():
         args = gate["python_wheel_task"]["parameters"]
         assert args[args.index("--faithfulness-dataset") + 1] == "${var.catalog}.cap_evals.faithfulness_review"
         assert args[args.index("--faithfulness-answers-table") + 1] == "${var.catalog}.cap_evals.faithfulness_answers"
+        assert args[args.index("--faithfulness-hmac-secret") + 1] == "${var.catalog}.cap_secrets.cap_faithfulness_hmac"
 
 
 # ---- Release Y dual-store merge (faithfulness_review + faithfulness_answers) & legacy strict mapping ----
@@ -658,6 +669,7 @@ def test_main_enqueue_managed_queue_false_merges_records_without_queueing(tmp_pa
 
     monkeypatch.setenv("MLFLOW_DATABRICKS_ENDPOINT_HTTP_RETRY_TIMEOUT", "60")
     monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setattr(fa, "read_hmac_secret", lambda _name: _TEST_HMAC_KEY)
     volume, code, trials = _job_fixture(tmp_path)
     _fake_pyspark(monkeypatch, _spark({"t": trials}))
     monkeypatch.setitem(sys.modules, "mlflow", SimpleNamespace(set_tracking_uri=lambda uri: None,
@@ -672,5 +684,131 @@ def test_main_enqueue_managed_queue_false_merges_records_without_queueing(tmp_pa
     monkeypatch.setattr(sys, "argv", _argv(volume, code, "--enqueue-managed-queue", "false"))
     fa.main()
     report = json.loads(capsys.readouterr().out)
-    assert report["queued"] == {"items": 0, "records": 2, "queues": []}
+    assert report["queued"] == {"items": 0, "records": 2, "meta_written": 0, "queues": []}
     assert len(ds._rows) == 2
+
+
+# ---- Release Y Contract v4: HMAC sample_key, faithfulness_item_meta, harness terms & S1 scrub boundary ----
+
+
+def test_contract_v4_hmac_sample_key_cannot_match_unsalted_and_main_fails_closed_without_secret(tmp_path, monkeypatch):
+    unsalted = fa.sample_key("tid-secret-1")
+    salted_a = fa.sample_key("tid-secret-1", hmac_key=b"env-secret-a")
+    salted_b = fa.sample_key("tid-secret-1", hmac_key=b"env-secret-b")
+    assert len(salted_a) == 32 and salted_a != unsalted and salted_a != salted_b
+    assert salted_a == fa.sample_key("tid-secret-1", hmac_key="env-secret-a")
+    with pytest.raises(ValueError, match="non-empty"):
+        fa.sample_key("tid-secret-1", hmac_key=b"")
+
+    # main() fails closed when --hmac-secret is omitted.
+    monkeypatch.setenv("MLFLOW_DATABRICKS_ENDPOINT_HTTP_RETRY_TIMEOUT", "60")
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    volume, code, trials = _job_fixture(tmp_path)
+    _fake_pyspark(monkeypatch, _spark({"t": trials}))
+    monkeypatch.setattr(sys, "argv", [
+        "faithfulness.py", "--run-id", "job-7", "--trials-table", "t", "--volume", str(volume),
+        "--code-dir", str(code), "--dataset", "d", "--experiment", "e", "--dry-run", "true",
+    ])
+    with pytest.raises(RuntimeError, match="--hmac-secret"):
+        fa.main()
+
+
+def test_contract_v4_scrub_boundary_catches_hyphen_and_dot_joined_terms_and_includes_harness():
+    rows = [
+        {
+            "run_id": "job-555", "trial_id": "job-555-t1", "trial_name": "t1__0", "comparison": "job-550",
+            "model": "anthropic/cat.cap_gateway.coding_opus", "variant": "var_alpha", "arm": "candidate_arm",
+            "harness": "claude-code",
+        }
+    ]
+    terms = fa.identifying_terms(rows)
+    for expected in ("claude-code", "claude", "coding_opus", "anthropic", "job-555", "candidate_arm", "var_alpha"):
+        assert expected in terms
+
+    # S1: hyphen-joined and dot-joined occurrences MUST be scrubbed instead of leaking.
+    out = fa.scrub("repo=sample_harness_x-repo model=foo.coding_opus agent=claude-code-runner", ["sample_harness_x", *terms])
+    assert "sample_harness_x" not in out
+    assert "coding_opus" not in out
+    assert "claude-code" not in out
+    assert out == "repo=<redacted>-repo model=foo.<redacted> agent=<redacted>-runner"
+
+
+def test_contract_v4_item_meta_tf_schema_twin_and_write_on_sampling(tmp_path, monkeypatch, capsys):
+    import re
+    from cap_harbor import review as review_module
+
+    tf_text = (REPO / "infra" / "terraform" / "workspace" / "eval_results.tf").read_text(encoding="utf-8")
+    m = re.search(r'resource\s+"databricks_sql_table"\s+"faithfulness_item_meta"\s*\{([\s\S]*?)^\}', tf_text, re.M)
+    assert m, "databricks_sql_table.faithfulness_item_meta missing from eval_results.tf"
+    tf_cols = set(re.findall(r'column\s*\{[^}]*?name\s*=\s*"([^"]+)"', m.group(1), re.S))
+    assert tf_cols == fa.ITEM_META_COLUMNS
+    assert '"delta.appendOnly" = "true"' in m.group(1)
+
+    # End-to-end sampling writes HMAC keys + cells + scrub_terms (incl. harness) into faithfulness_item_meta.
+    monkeypatch.setenv("MLFLOW_DATABRICKS_ENDPOINT_HTTP_RETRY_TIMEOUT", "60")
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setattr(fa, "read_hmac_secret", lambda _name: _TEST_HMAC_KEY)
+    volume, code, trials = _job_fixture(tmp_path)
+    for tr in trials:
+        tr["harness"] = "claude-code"
+    written_meta: list[dict] = []
+
+    class _FakeMetaWriter:
+        def __init__(self, rows, schema):
+            self._rows = rows
+            self._schema = schema
+
+        @property
+        def write(self):
+            return SimpleNamespace(mode=lambda _m: SimpleNamespace(saveAsTable=self._save))
+
+        def _save(self, tbl):
+            cols = self._schema.fieldNames()
+            for r in self._rows:
+                written_meta.append({"table": tbl, **dict(zip(cols, r))})
+
+    base_spark = _spark({"t": trials, "cat.cap_evals.faithfulness_item_meta": []})
+    meta_schema = SimpleNamespace(fieldNames=lambda: ["sample_key", "cell", "scrub_terms_json", "created_at"])
+
+    def _table(name):
+        if name == "cat.cap_evals.faithfulness_item_meta":
+            return SimpleNamespace(schema=meta_schema)
+        return base_spark.table(name)
+
+    spark = SimpleNamespace(
+        table=_table,
+        catalog=base_spark.catalog,
+        conf=base_spark.conf,
+        createDataFrame=lambda rows, schema: _FakeMetaWriter(rows, schema),
+    )
+    _fake_pyspark(monkeypatch, spark)
+    monkeypatch.setitem(sys.modules, "mlflow", SimpleNamespace(set_tracking_uri=lambda uri: None,
+                                                              set_experiment=lambda name: SimpleNamespace(experiment_id="e1")))
+    ds = _FakeDataset()
+    monkeypatch.setattr(review_module, "dataset_for", lambda name, experiment_id, spark, reviewers: ds)
+    monkeypatch.setattr(sys, "argv", _argv(
+        volume, code, "--enqueue-managed-queue", "false", "--meta-table", "cat.cap_evals.faithfulness_item_meta",
+    ))
+    fa.main()
+    report = json.loads(capsys.readouterr().out)
+    assert report["queued"]["meta_written"] == 2
+    assert len(written_meta) == 2
+    by_key = {r["sample_key"]: r for r in written_meta}
+    k1 = fa.sample_key("tid-1", hmac_key=_TEST_HMAC_KEY)
+    k2 = fa.sample_key("tid-2", hmac_key=_TEST_HMAC_KEY)
+    assert set(by_key) == {k1, k2}
+    assert by_key[k1]["cell"] == "current/pass"
+    assert by_key[k2]["cell"] == "current/fail"
+    scrub_terms = json.loads(by_key[k1]["scrub_terms_json"])
+    assert "claude-code" in scrub_terms and "coding_default" in scrub_terms and "job-7" in scrub_terms
+
+    # Measurement observations join cleanly via HMAC key (and prefer HMAC over legacy).
+    ans_rows = [{"sample_key": k1, "event_kind": "answer", "level": "as_is", "answered_by": "human:alice", "answered_at": "2026-12-05T02:00:00+00:00"}]
+    ds_rows = [{"inputs": json.dumps({"sample_key": k1, "queued_at": "2026-12-05T01:00:00+00:00"}), "expectations": "{}"}]
+    found = fa.measurement_observations(
+        _spark({"t": trials, "d": ds_rows, "ans": ans_rows}), F,
+        trials_table="t", dataset="d", run_id="job-7", answers_table="ans", hmac_key=_TEST_HMAC_KEY,
+    )
+    assert len(found["observations"]) == 1
+    assert found["observations"][0]["sample_key"] == k1
+    assert found["observations"][0]["value"] == "as_is"
