@@ -391,7 +391,13 @@ describe('value-statement (WP5.2 & D6)', () => {
 
     const unavailableDoc = buildValueStatement(makeRow({ card_faithfulness: unavailableLabel }));
     expect(unavailableDoc.graderReviewerAgreement).toBe("Grader agreement unavailable (the review key isn't set up).");
-    expect(unavailableDoc.notCovered.some((n) => n.includes('Grader agreement unavailable'))).toBe(true);
+    const unavailExclusion = unavailableDoc.notCovered.find((entry) =>
+      entry.startsWith('Independent human grader-reviewer agreement')
+    );
+    expect(unavailExclusion).toBe(
+      "Independent human grader-reviewer agreement (unavailable: the review key isn't set up)."
+    );
+    expect(unavailExclusion).not.toContain(').)');
     expect(formatValueStatementMarkdown(unavailableDoc)).toContain(
       "Grader agreement unavailable (the review key isn't set up)."
     );

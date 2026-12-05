@@ -136,10 +136,13 @@ const UNAVAILABLE_REASON_COPY: Readonly<Record<string, string>> = {
   hmac_secret_missing: "the review key isn't set up",
 };
 
-export function formatFaithfulnessUnavailableLine(reason: string): string {
+export function formatFaithfulnessUnavailableReason(reason: string): string {
   const key = reason.trim().toLowerCase();
-  const plain = UNAVAILABLE_REASON_COPY[key] ?? reason.trim().replace(/_/g, ' ');
-  return `Grader agreement unavailable (${plain}).`;
+  return UNAVAILABLE_REASON_COPY[key] ?? reason.trim().replace(/_/g, ' ');
+}
+
+export function formatFaithfulnessUnavailableLine(reason: string): string {
+  return `Grader agreement unavailable (${formatFaithfulnessUnavailableReason(reason)}).`;
 }
 
 export interface ValueStatementFaithfulnessLine {
@@ -726,7 +729,7 @@ export function buildValueStatement(
   if (!d6.rows.row2Faithful.ok) {
     notCovered.push(
       parsedFaithfulness.unavailableReason
-        ? `Independent human grader-reviewer agreement (${formatFaithfulnessUnavailableLine(parsedFaithfulness.unavailableReason)}).`
+        ? `Independent human grader-reviewer agreement (unavailable: ${formatFaithfulnessUnavailableReason(parsedFaithfulness.unavailableReason)}).`
         : 'Independent human grader-reviewer agreement (card.faithfulness is not measured yet).'
     );
   }
