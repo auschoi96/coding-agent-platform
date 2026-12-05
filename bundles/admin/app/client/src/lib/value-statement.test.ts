@@ -5,6 +5,7 @@ import {
   evaluateValueStatementD6,
   formatValueStatementMarkdown,
   selectPrimaryValueStatementRow,
+  selectValueStatementSelection,
   type ValueStatementGateRow,
 } from './value-statement';
 
@@ -207,5 +208,33 @@ describe('value-statement (WP5.2 & D6)', () => {
     ]);
     expect(picked?.run_id).toBe('job-new');
     expect(evaluateValueStatementD6(picked).eligible).toBe(false);
+  });
+
+  it('M17 fixup: reports "N other value suites not shown" when multiple seeded value suites exist', () => {
+    const sel = selectValueStatementSelection([
+      makeRow({ suite: 'suites/alpha.yaml', suite_slug: 'alpha', run_id: 'job-a', gated_at: '2026-12-05T02:00:00Z' }),
+      makeRow({ suite: 'suites/beta.yaml', suite_slug: 'beta', run_id: 'job-b', gated_at: '2026-12-05T01:00:00Z' }),
+      makeRow({ suite: 'suites/gamma.yaml', suite_slug: 'gamma', run_id: 'job-c', gated_at: '2026-12-04T23:00:00Z' }),
+      makeRow({
+        suite: 'suites/unseeded.yaml',
+        suite_slug: 'unseeded',
+        run_id: 'job-u',
+        gated_at: '2026-12-05T03:00:00Z',
+        sample_seed: null,
+      }),
+    ]);
+    expect(sel.primaryRow?.suite_slug).toBe('alpha');
+    expect(sel.otherSeededSuitesCount).toBe(2);
+
+    const doc = buildValueStatement(sel.primaryRow!, { otherSeededSuitesCount: sel.otherSeededSuitesCount });
+    expect(doc.suiteLabel).toBe('alpha.yaml');
+    expect(doc.otherSuitesNote).toBe('2 other value suites not shown');
+    expect(formatValueStatementMarkdown(doc)).toContain('2 other value suites not shown');
+
+    const singleOther = buildValueStatement(sel.primaryRow!, { otherSeededSuitesCount: 1 });
+    expect(singleOther.otherSuitesNote).toBe('1 other value suite not shown');
+
+    const noneOther = buildValueStatement(sel.primaryRow!);
+    expect(noneOther.otherSuitesNote).toBeNull();
   });
 });

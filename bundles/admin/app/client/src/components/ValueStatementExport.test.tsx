@@ -83,10 +83,12 @@ describe('ValueStatementExport (WP5.2 UI & D6 gating)', () => {
         sample_frame: null,
         sampled_sessions: null,
         eligible_sessions: null,
-      })
+      }),
+      { otherSeededSuitesCount: 2 }
     );
     const html = renderToStaticMarkup(<ValueStatementSheet statement={doc} />);
     expect(html).toContain('Value Statement');
+    expect(html).toContain('2 other value suites not shown');
     expect(html).toContain('1. Measure');
     expect(html).toContain('2. Sample');
     expect(html).toContain('3. Verdict');

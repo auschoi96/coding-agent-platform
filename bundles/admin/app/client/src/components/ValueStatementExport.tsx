@@ -45,8 +45,11 @@ export function ValueStatementSheet({ statement }: { statement: ValueStatementDo
             <span>{escapeInvisibleChars(statement.targetSummary)}</span>
           </div>
         </div>
-        <div className="font-mono text-xs text-muted-foreground">
-          Suite: {escapeInvisibleChars(statement.suiteLabel)}
+        <div className="text-right space-y-0.5 text-xs text-muted-foreground">
+          <div className="font-mono">Suite: {escapeInvisibleChars(statement.suiteLabel)}</div>
+          {statement.otherSuitesNote && (
+            <div data-testid="value-statement-other-suites">{escapeInvisibleChars(statement.otherSuitesNote)}</div>
+          )}
         </div>
       </header>
 

@@ -2,7 +2,7 @@ import type { DriftCheckSchedule } from '../../../shared/change-types';
 
 export type Tone = 'good' | 'bad' | 'warn' | 'neutral';
 
-const n = (v: unknown): number | null => {
+export const n = (v: unknown): number | null => {
   if (v === null || v === undefined || v === '') return null;
   const x = Number(v);
   return Number.isFinite(x) ? x : null;

@@ -21,7 +21,7 @@ import {
   normalizeNonValueCounts,
   VALUE_SUITES_ONLY,
 } from '@/lib/value-headline';
-import { buildValueStatement, evaluateValueStatementD6, selectPrimaryValueStatementRow } from '@/lib/value-statement';
+import { buildValueStatement, evaluateValueStatementD6, selectValueStatementSelection } from '@/lib/value-statement';
 import { count, escapeInvisibleChars, money, pct, shortModel } from '@/lib/format';
 import type { ChangeList } from '@/lib/types';
 import { cn } from '@/lib/utils';
@@ -599,7 +599,8 @@ export function ValuePage() {
     benchmarkMetricRows !== null &&
     benchmarkMetricRows.length > 0;
 
-  const primaryStatementRow = useMemo(() => selectPrimaryValueStatementRow(valueWorkTypeRows), [valueWorkTypeRows]);
+  const statementSelection = useMemo(() => selectValueStatementSelection(valueWorkTypeRows), [valueWorkTypeRows]);
+  const primaryStatementRow = statementSelection.primaryRow;
   const valueStatementD6 = useMemo(
     () =>
       evaluateValueStatementD6(primaryStatementRow, {
@@ -609,8 +610,13 @@ export function ValuePage() {
     [primaryStatementRow, workTypesError, workTypesLoading]
   );
   const valueStatementDoc = useMemo(
-    () => (primaryStatementRow && valueStatementD6.eligible ? buildValueStatement(primaryStatementRow) : null),
-    [primaryStatementRow, valueStatementD6.eligible]
+    () =>
+      primaryStatementRow && valueStatementD6.eligible
+        ? buildValueStatement(primaryStatementRow, {
+            otherSeededSuitesCount: statementSelection.otherSeededSuitesCount,
+          })
+        : null,
+    [primaryStatementRow, statementSelection.otherSeededSuitesCount, valueStatementD6.eligible]
   );
 
   return (

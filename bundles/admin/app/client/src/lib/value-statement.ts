@@ -5,7 +5,7 @@
 // - Source every field from existing gate rows and labels. No invented claim wording.
 // - Unknown fields explicitly say "not measured yet", never blank or 0.
 
-import { costPerPass, count, escapeInvisibleChars, gateVerdict, pct, shortModel, utc } from '@/lib/format';
+import { costPerPass, count, escapeInvisibleChars, gateVerdict, n, pct, shortModel, utc } from '@/lib/format';
 import {
   formatDeltaInPoints,
   ON_CHANGE_CROSS_TIME_CAVEAT,
@@ -80,6 +80,7 @@ export interface ValueStatementDocument {
   gatedAtUtc: string;
   targetSummary: string;
   suiteLabel: string;
+  otherSuitesNote: string | null;
   d6: ValueStatementD6Check;
   measure: {
     name: string;
@@ -130,15 +131,9 @@ function cleanText(raw: string | null | undefined): string | null {
   return trimmed;
 }
 
-function parseFiniteNumber(raw: string | number | null | undefined): number | null {
-  if (raw === null || raw === undefined || raw === '') return null;
-  const n = typeof raw === 'number' ? raw : Number(raw);
-  return Number.isFinite(n) ? n : null;
-}
-
 function parsePositiveInt(raw: string | number | null | undefined): number | null {
-  const n = parseFiniteNumber(raw);
-  return n !== null && Number.isInteger(n) && n > 0 ? n : null;
+  const num = n(raw);
+  return num !== null && Number.isInteger(num) && num > 0 ? num : null;
 }
 
 export function hasRecordedSeed(raw: string | null | undefined): boolean {
@@ -151,11 +146,15 @@ function isStarterSuiteRow(row: Pick<ValueStatementGateRow, 'suite' | 'suite_slu
 }
 
 /**
- * Picks the latest gated value-suite row per suite (anti-cherry-picking), preferring seeded non-starter suites.
+ * Picks the latest gated value-suite row per suite (anti-cherry-picking), preferring seeded non-starter suites,
+ * and counts how many other seeded non-starter value suites exist besides the chosen one.
  */
-export function selectPrimaryValueStatementRow(rows: readonly ValueStatementGateRow[]): ValueStatementGateRow | null {
+export function selectValueStatementSelection(rows: readonly ValueStatementGateRow[]): {
+  primaryRow: ValueStatementGateRow | null;
+  otherSeededSuitesCount: number;
+} {
   const valueRows = rows.filter((r) => (r.suite_role ?? '').trim().toLowerCase() === 'value');
-  if (valueRows.length === 0) return null;
+  if (valueRows.length === 0) return { primaryRow: null, otherSeededSuitesCount: 0 };
 
   // Keep strictly the latest gated row per suite (never cherry-pick an older run).
   const latestBySuite = new Map<string, ValueStatementGateRow>();
@@ -168,10 +167,22 @@ export function selectPrimaryValueStatementRow(rows: readonly ValueStatementGate
   }
 
   const latestList = Array.from(latestBySuite.values()).sort((a, b) => b.gated_at.localeCompare(a.gated_at));
-  const seededNonStarter = latestList.find((r) => !isStarterSuiteRow(r) && hasRecordedSeed(r.sample_seed));
-  if (seededNonStarter) return seededNonStarter;
+  const seededNonStarters = latestList.filter((r) => !isStarterSuiteRow(r) && hasRecordedSeed(r.sample_seed));
+  if (seededNonStarters.length > 0) {
+    return {
+      primaryRow: seededNonStarters[0],
+      otherSeededSuitesCount: seededNonStarters.length - 1,
+    };
+  }
   const nonStarter = latestList.find((r) => !isStarterSuiteRow(r));
-  return nonStarter ?? latestList[0] ?? null;
+  return {
+    primaryRow: nonStarter ?? latestList[0] ?? null,
+    otherSeededSuitesCount: 0,
+  };
+}
+
+export function selectPrimaryValueStatementRow(rows: readonly ValueStatementGateRow[]): ValueStatementGateRow | null {
+  return selectValueStatementSelection(rows).primaryRow;
 }
 
 /**
@@ -295,7 +306,10 @@ export function evaluateValueStatementD6(
  * Builds the complete one-page Value Statement strictly from existing gate rows and labels.
  * Every unknown field says "not measured yet", never blank or 0.
  */
-export function buildValueStatement(row: ValueStatementGateRow): ValueStatementDocument {
+export function buildValueStatement(
+  row: ValueStatementGateRow,
+  options?: { otherSeededSuitesCount?: number }
+): ValueStatementDocument {
   const d6 = evaluateValueStatementD6(row);
   const v = gateVerdict(row);
   const suiteLabel = (row.suite ?? row.suite_slug).replace(/^suites\//, '') || NOT_MEASURED_YET;
@@ -350,7 +364,7 @@ export function buildValueStatement(row: ValueStatementGateRow): ValueStatementD
         ? `${pct(row.pass_at_1)} (baseline ${NOT_MEASURED_YET})`
         : NOT_MEASURED_YET;
 
-  const powerVal = parseFiniteNumber(row.planned_power);
+  const powerVal = n(row.planned_power);
   const achievedDetectionChance =
     powerVal !== null && powerVal > 0 && powerVal <= 1 ? `${Math.round(powerVal * 100)}%` : NOT_MEASURED_YET;
 
@@ -412,6 +426,14 @@ export function buildValueStatement(row: ValueStatementGateRow): ValueStatementD
 
   const preRegisteredClaim =
     (row.pre_registered_claim ?? '').trim().toLowerCase() === 'safe' ? 'Safe or Better' : 'Better';
+  const extraCount =
+    typeof options?.otherSeededSuitesCount === 'number' &&
+    Number.isInteger(options.otherSeededSuitesCount) &&
+    options.otherSeededSuitesCount > 0
+      ? options.otherSeededSuitesCount
+      : 0;
+  const otherSuitesNote =
+    extraCount > 0 ? `${count(extraCount)} other value ${extraCount === 1 ? 'suite' : 'suites'} not shown` : null;
 
   return {
     title: 'Value Statement',
@@ -419,6 +441,7 @@ export function buildValueStatement(row: ValueStatementGateRow): ValueStatementD
     gatedAtUtc: utc(row.gated_at),
     targetSummary,
     suiteLabel,
+    otherSuitesNote,
     d6,
     measure: {
       name: measureName,
@@ -471,7 +494,7 @@ export function formatValueStatementMarkdown(doc: ValueStatementDocument): strin
     '',
     `- **Run:** \`${esc(doc.generatedForRunId)}\` (${esc(doc.gatedAtUtc)})`,
     `- **Setup:** ${esc(doc.targetSummary)}`,
-    `- **Suite:** \`${esc(doc.suiteLabel)}\``,
+    `- **Suite:** \`${esc(doc.suiteLabel)}\`${doc.otherSuitesNote ? ` (${esc(doc.otherSuitesNote)})` : ''}`,
     '',
     '## 1. Measure',
     `- **Measure:** ${esc(doc.measure.name)}`,
