@@ -518,8 +518,8 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
                 + ("; better: the whole interval is above 0" if card["better"] else ""), *honesty_notes)
 
 
-# Canonical set of every card.* key emitted by gate.py on harbor_gate_results.labels (design-E8 v3.2 §1c + WP3.8-lite review_provenance, 39 keys).
-# Launch labels stay bare on harbor_trials.labels; every gate-row card label is strictly card.<name>.
+# Canonical set of every card.* key emitted by gate.py on harbor_gate_results.labels (design-E8 v3.5 §1c, 40 keys: v3.4's review_provenance
+# plus WP2.1's faithfulness). Launch labels stay bare on harbor_trials.labels; every gate-row card label is strictly card.<name>.
 CARD_LABEL_KEYS: frozenset[str] = frozenset({
     "card.arm",
     "card.baseline",
@@ -529,6 +529,7 @@ CARD_LABEL_KEYS: frozenset[str] = frozenset({
     "card.comparison",
     "card.costs_more",
     "card.cross_time_caveat",
+    "card.faithfulness",
     "card.false_approve_rate",
     "card.false_block_rate",
     "card.guard_catch_15pt",
@@ -1871,6 +1872,8 @@ def main() -> None:
     p.add_argument("--integrity-table", help="cap_evals.harbor_integrity; a trial whose latest scan is a hack counts as failed")
     p.add_argument("--review-dataset",
                    help="cap_evals.integrity_review; hack counts as failed, not_hack clears a scanner hack for its (trial_id, rules_version)")
+    p.add_argument("--faithfulness-dataset",
+                   help="cap_evals.faithfulness_review; card.faithfulness summarises the people's answers on this run's measurement (report only)")
     p.add_argument("--trigger", default="", help="The Job run's trigger type ({{job.trigger.type}}): periodic for the nightly canary")
     p.add_argument("--experiment", required=True)
     p.add_argument("--baseline-run-ids", default="", help="Space-separated run IDs; empty picks the last 3 unflagged runs in the slot, back to the newest accepted one")
@@ -2192,6 +2195,16 @@ def judge(a, spark, mlflow, F) -> dict:
         if stats
         else ""
     )
+    # Report only (WP2.1): read after the verdict and the rung are set, and nothing above reads it. A failed read omits the label and says
+    # why in the log; it never stops the gate row from being written.
+    faithfulness = None
+    if getattr(a, "faithfulness_dataset", None):
+        from cap_harbor.faithfulness import label_for_measurement
+
+        try:
+            faithfulness = label_for_measurement(spark, F, dataset=a.faithfulness_dataset, trials_table=a.trials_table, run_id=a.run_id)
+        except Exception as e:  # noqa: BLE001 - report only: the label is omitted, the verdict is not affected
+            print(f"card.faithfulness omitted: {type(e).__name__}: {e}")
     card_labels = {
         "card.verdict": card["rung"], "card.better": "true" if card["better"] else "false",
         "card.broken": "; ".join(card["broken"]) if card["rung"] == "broken" else "no",
@@ -2203,6 +2216,7 @@ def judge(a, spark, mlflow, F) -> dict:
         "card.costs_more": format_costs_more_card(costs_more, context, max_context, has_baseline=bool(baseline_ids)),
         "card.process": process_line,
         "card.review_provenance": review_provenance_label,
+        **({"card.faithfulness": faithfulness} if faithfulness else {}),
         "card.tested": f"{valid} of {planned} planned trials valid" if planned else f"{valid} valid trials",
         "card.margin": f"{margin}" if margin is not None else "none",
         **({"card.margin_note": f"margin {margin:g} with no stated rationale"} if unjustified_margin and kind != "regression" else {}),

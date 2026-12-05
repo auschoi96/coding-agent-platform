@@ -1371,9 +1371,8 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     expect(reviewSql).toMatch(/\bAS\s+unlabelled\b/i);
   });
 
-  it('pins every harbor_gate_results.labels read across all .obo.sql queries and server/changes.ts to design-E8.md v3.3 §1c (38 card.* keys, zero bare reads)', () => {
-    // Canonical 38-key list copied verbatim from design-E8.md v3.3 §1c
-    // (sha256: 28f36c1f7db4f845ea1b9d51ee08e8639952e6c4aaba265276c3d81a3ab6fefd).
+  it('pins every harbor_gate_results.labels read across all .obo.sql queries and server/changes.ts to design-E8.md v3.5 §1c (40 card.* keys, zero bare reads)', () => {
+    // Canonical 40-key list copied verbatim from design-E8.md v3.5 §1c (v3.5 adds card.faithfulness, WP2.1).
     // The only non-card.* key on harbor_gate_results.labels is the pre-existing `harbor_version`.
     const DESIGN_E8_V32_CARD_LABEL_KEYS = [
       'card.arm',
@@ -1384,6 +1383,7 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       'card.comparison',
       'card.costs_more',
       'card.cross_time_caveat',
+      'card.faithfulness',
       'card.false_approve_rate',
       'card.false_block_rate',
       'card.guard_catch_15pt',
@@ -1418,7 +1418,7 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     ] as const;
 
     const allowedKeys = new Set<string>(DESIGN_E8_V32_CARD_LABEL_KEYS);
-    expect(allowedKeys.size).toBe(39);
+    expect(allowedKeys.size).toBe(40);
 
     const sqlFiles = fs
       .readdirSync(QUERIES_DIR)
