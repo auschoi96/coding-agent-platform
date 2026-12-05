@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import type { ReactNode } from 'react';
 import { act } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -6,6 +8,7 @@ import { installTestDom, mountReact } from '@/lib/test-dom';
 
 interface TestNode {
   tagName?: string;
+  textContent?: string;
   childNodes?: unknown[];
   getAttribute?: (name: string) => string | null;
   dispatchEvent?: (event: Event) => boolean;
@@ -157,22 +160,42 @@ vi.mock('@/lib/kit', () => ({
   workspaceLink: (kit: { workspaceUrl?: string }, p: string) => `${kit.workspaceUrl ?? ''}${p}`,
 }));
 
+let mockRevalidateResult = true;
+const revalidateCalls: string[] = [];
+
 vi.mock('@/lib/swr-query', () => ({
-  useSwrAnalyticsQuery: (queryKey: string) =>
-    queryState.get(queryKey) ?? {
+  useSwrAnalyticsQuery: (queryKey: string) => {
+    const base = queryState.get(queryKey) ?? {
       data: [],
       loading: false,
       warming: false,
       refreshing: false,
       asOf: null,
       error: null,
-    },
+      lastSucceededAt: null,
+    };
+    return {
+      ...base,
+      revalidate: () => {
+        revalidateCalls.push(queryKey);
+        return Promise.resolve(mockRevalidateResult);
+      },
+    };
+  },
 }));
 
-import { buildCsvDocument, csvEscapeCell, formatLatencyMs, formatSuccessRate, UsageWorkbench } from './UsageWorkbench';
+import {
+  buildCsvDocument,
+  csvEscapeCell,
+  formatLatencyMs,
+  formatRelativeRefreshed,
+  formatSuccessRate,
+  plainUsageError,
+  UsageWorkbench,
+} from './UsageWorkbench';
 
-function okState<T>(data: T[]) {
-  return { data, loading: false, warming: false, refreshing: false, asOf: null, error: null };
+function okState<T>(data: T[], lastSucceededAt: number | null = null) {
+  return { data, loading: false, warming: false, refreshing: false, asOf: null, error: null, lastSucceededAt };
 }
 
 function seedPopulatedQueries() {
@@ -303,6 +326,8 @@ describe('UsageWorkbench (Kit §9.2 Usage)', () => {
   beforeEach(() => {
     queryState.clear();
     jsonState.clear();
+    revalidateCalls.length = 0;
+    mockRevalidateResult = true;
   });
 
   afterEach(() => {
@@ -325,7 +350,7 @@ describe('UsageWorkbench (Kit §9.2 Usage)', () => {
     expect(html).toContain('2,500');
     expect(html).toContain('requests');
     expect(html).toContain('$62.50');
-    expect(html).toContain('Partial list price (1 unpriced service omitted)');
+    expect(html).toContain('Partial list price, last 7 days including today UTC (1 unpriced service omitted)');
     // Near-100% non-exact aggregate (2499 / 2500 = 99.96%) must floor to 99.9%, never 100.0%
     const kpiSlice = html.slice(
       html.indexOf('data-testid="usage-kpi-strip"'),
@@ -373,25 +398,37 @@ describe('UsageWorkbench (Kit §9.2 Usage)', () => {
       warming: false,
       refreshing: false,
       asOf: null,
-      error: 'Warehouse timeout',
+      error: 'RAW_SQL_BACKEND_ERR_991: warehouse timeout on cluster-xyz',
+    });
+    queryState.set('service_usage_daily_7d', {
+      data: null,
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: 'RAW_SQL_BACKEND_ERR_992: warehouse timeout on cluster-xyz',
     });
     const errorHtml = renderToStaticMarkup(<UsageWorkbench />);
     expect(errorHtml).toContain('Couldn&#x27;t load gateway usage totals');
     expect(errorHtml).toContain('Retry');
     expect(errorHtml).toContain('Unknown');
     expect(errorHtml).not.toContain('$0');
+    // Plain reason shown; raw backend error text stays off the page (4c should)
+    expect(errorHtml).toContain('SQL warehouse');
+    expect(errorHtml).not.toContain('RAW_SQL_BACKEND_ERR_991');
+    expect(errorHtml).not.toContain('RAW_SQL_BACKEND_ERR_992');
+    expect(errorHtml).not.toContain('cluster-xyz');
   });
 
-  it('switches tabs, opens SidePanel on row click (including Sessions MLflow trace link), toggles Live, and filters by time range 24h honestly', () => {
+  it('switches tabs, explains Developers 1h vs 7d window, opens SidePanel on row click, and keeps SidePanel open across refreshes', async () => {
     seedPopulatedQueries();
     const dom = installTestDom();
     const mounted = mountReact(<UsageWorkbench />, dom.container);
     try {
-      // Toggle Live on
-      const liveBtn = findByTestId(dom.container, 'usage-live-toggle');
-      clickNode(liveBtn);
-      expect(dom.container.textContent).toContain('Live (30s)');
-      expect(dom.container.textContent).toContain('Refreshed ');
+      // Developers tab explicitly names both the 1-hour developer window and the selected 7-day filter
+      clickNode(findByTestId(dom.container, 'usage-tab-developers'));
+      expect(dom.container.textContent).toContain('Per-developer activity covers the last hour');
+      expect(dom.container.textContent).toContain('7-day filter window');
 
       // Switch to Sessions tab and open SidePanel
       const sessionsTab = findByTestId(dom.container, 'usage-tab-sessions');
@@ -406,13 +443,37 @@ describe('UsageWorkbench (Kit §9.2 Usage)', () => {
       expect(dom.container.textContent).toContain('Sessions on 2026-12-04');
       expect(dom.container.textContent).toContain('Open MLflow traces');
       expect(collectHrefs(dom.container).includes('https://ws.example.invalid/ml/experiments/exp-42')).toBe(true);
+
+      // Manual refresh on Sessions tab (7d) triggers exactly 2 queries (stats + newest rows) AND keeps SidePanel open (U1)
+      clickNode(findByTestId(dom.container, 'usage-refresh-btn'));
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(revalidateCalls).toEqual(['service_usage_7d', 'fleet_sessions_fast']);
+      expect(dom.container.textContent).toContain('Sessions on 2026-12-04');
+      expect(dom.container.textContent).toContain('Refreshed just now');
+
+      // Switch time range to 24h on Sessions tab -> refresh hits gateway_24h + fleet_sessions_fast (still 2 queries, never daily/adoption/harnesses)
+      revalidateCalls.length = 0;
+      const rangeSelect = findByTestId(dom.container, 'usage-filter-range');
+      const rangeEntry = Object.entries(rangeSelect ?? {}).find(([k]) => k.startsWith('__reactProps$'));
+      const onRangeChange = (rangeEntry?.[1] as { onChange?: (e: { target: { value: string } }) => void } | undefined)
+        ?.onChange;
+      act(() => {
+        onRangeChange?.({ target: { value: '24h' } });
+      });
+      clickNode(findByTestId(dom.container, 'usage-refresh-btn'));
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(revalidateCalls).toEqual(['gateway_24h', 'fleet_sessions_fast']);
     } finally {
       mounted.unmount();
       dom.cleanup();
     }
   });
 
-  it('helper contracts: formatSuccessRate floors near-100%, formatLatencyMs picks ms/s units, and buildCsvDocument neutralizes formula injection', () => {
+  it('helper contracts: formatSuccessRate, formatLatencyMs, formatRelativeRefreshed, plainUsageError, and CSV escaping', () => {
     expect(formatSuccessRate(9999, 10000)).toEqual({ label: '99.9%', tone: 'good' });
     expect(formatSuccessRate(100, 100)).toEqual({ label: '100.0%', tone: 'good' });
     expect(formatSuccessRate(0, 0)).toEqual({ label: 'No traffic', tone: 'neutral' });
@@ -421,6 +482,16 @@ describe('UsageWorkbench (Kit §9.2 Usage)', () => {
     expect(formatLatencyMs(2450)).toEqual({ value: '2.5', unit: 's' });
     expect(formatLatencyMs(null)).toBeNull();
 
+    const t0 = Date.parse('2026-12-05T06:00:00Z');
+    expect(formatRelativeRefreshed(t0, t0 + 2_000)).toBe('Refreshed just now');
+    expect(formatRelativeRefreshed(t0, t0 + 20_000)).toBe('Refreshed 20 seconds ago');
+    expect(formatRelativeRefreshed(t0, t0 + 60_000)).toBe('Refreshed 1 minute ago');
+    expect(formatRelativeRefreshed(t0, t0 + 180_000)).toBe('Refreshed 3 minutes ago');
+
+    expect(plainUsageError('model usage', 'HTTP 403 Forbidden: secret_table')).not.toContain('secret_table');
+    expect(plainUsageError('model usage', 'HTTP 403 Forbidden: secret_table')).toContain('permission');
+    expect(plainUsageError('model usage', null)).toBeNull();
+
     expect(csvEscapeCell('=CMD()')).toBe("'=CMD()");
     expect(csvEscapeCell(-5)).toBe('-5');
     expect(csvEscapeCell('-5')).toBe("'-5");
@@ -428,10 +499,33 @@ describe('UsageWorkbench (Kit §9.2 Usage)', () => {
     expect(buildCsvDocument(['a', 'b', 'c'], [['=1+1', -5, 'ok']])).toBe("a,b,c\n'=1+1,-5,ok\n");
   });
 
-  it('Live (30s) is off by default, pauses while document is hidden, refreshes once on visible, auto-stops after 30 minutes, and stops on unmount', () => {
+  it('SQL + UI window contract: service_usage_7d includes today UTC while service_usage_daily_7d is 7 completed UTC days, and each is labelled honestly', () => {
+    const queriesDir = path.resolve(import.meta.dirname, '../../../config/queries');
+    const usage7dSql = fs.readFileSync(path.join(queriesDir, 'service_usage_7d.obo.sql'), 'utf8');
+    const daily7dSql = fs.readFileSync(path.join(queriesDir, 'service_usage_daily_7d.obo.sql'), 'utf8');
+
+    // Pin the actual SQL window difference: service_usage_7d includes today, daily_7d excludes today
+    expect(usage7dSql).toMatch(/usage_date\s*>=\s*current_date\(\)\s*-\s*7/i);
+    expect(usage7dSql).not.toMatch(/usage_date\s*<\s*current_date\(\)/i);
+    expect(daily7dSql).toMatch(/usage_date\s*>=\s*current_date\(\)\s*-\s*7/i);
+    expect(daily7dSql).toMatch(/usage_date\s*<\s*current_date\(\)/i);
+
+    // Pin that UsageWorkbench labels each window honestly (Spend stat includes today; chart says completed UTC days)
+    seedPopulatedQueries();
+    const html = renderToStaticMarkup(<UsageWorkbench />);
+    expect(html).toContain('last 7 days including today UTC');
+    expect(html).toContain('last 7 completed UTC days, list price');
+  });
+
+  it('U1 Live (30s): fires real revalidation requests, updates relative stamp + UTC tooltip only on success, keeps panel open, pauses when hidden, refreshes on return, and stops after 30 min', async () => {
     seedPopulatedQueries();
     vi.useFakeTimers();
-    vi.setSystemTime(new Date('2026-12-05T06:00:00Z'));
+    const t0 = new Date('2026-12-05T06:00:00Z');
+    vi.setSystemTime(t0);
+    // Give service_usage_7d an initial successful response timestamp
+    const existing = queryState.get('service_usage_7d') as Record<string, unknown>;
+    queryState.set('service_usage_7d', { ...existing, lastSucceededAt: t0.getTime() });
+
     const dom = installTestDom();
     let visState: 'visible' | 'hidden' = 'visible';
     const visListeners: Array<() => void> = [];
@@ -456,47 +550,100 @@ describe('UsageWorkbench (Kit §9.2 Usage)', () => {
 
     const mounted = mountReact(<UsageWorkbench />, dom.container);
     try {
-      // 1. Off by default: zero timers running
+      // 1. Off by default; initial successful response renders relative label + exact UTC tooltip
       expect(findByTestId(dom.container, 'usage-live-toggle')?.getAttribute?.('aria-pressed')).toBe('false');
-      expect(vi.getTimerCount()).toBe(0);
+      expect(findByTestId(dom.container, 'usage-freshness-label')?.textContent).toBe('Refreshed just now');
+      expect(findByTestId(dom.container, 'usage-freshness-label')?.getAttribute?.('title')).toBe(
+        '2026-12-05T06:00:00Z'
+      );
 
-      // Turn Live on -> 30s interval + 30-min auto-stop timeout (2 timers)
+      // Open a model SidePanel before turning Live on
+      const modelsTable = findByTestId(dom.container, 'usage-table-models');
+      const tbody = modelsTable ? findFirstByTag(modelsTable, 'TBODY') : null;
+      const firstRow = tbody ? findFirstByTag(tbody, 'TR') : null;
+      clickNode(firstRow);
+      expect(findByTestId(dom.container, 'usage-sidepanel-model')).not.toBeNull();
+
+      // Turn Live on: does NOT fake-stamp before a request succeeds
       clickNode(findByTestId(dom.container, 'usage-live-toggle'));
       expect(findByTestId(dom.container, 'usage-live-toggle')?.getAttribute?.('aria-pressed')).toBe('true');
       expect(dom.container.textContent).toContain('Live (30s)');
-      expect(dom.container.textContent).toContain('Refreshed 06:00:00Z');
-      expect(vi.getTimerCount()).toBe(2);
+      expect(revalidateCalls).toHaveLength(0);
 
-      // 2. Tab hidden -> interval paused (only the 30-min stop timer remains)
+      // Advance 20s -> relative label updates to "Refreshed 20 seconds ago", tooltip stays 06:00:00Z
+      act(() => {
+        vi.advanceTimersByTime(20_000);
+      });
+      expect(findByTestId(dom.container, 'usage-freshness-label')?.textContent).toBe('Refreshed 20 seconds ago');
+      expect(findByTestId(dom.container, 'usage-freshness-label')?.getAttribute?.('title')).toBe(
+        '2026-12-05T06:00:00Z'
+      );
+
+      // 2. First 30s Live tick on Models tab (7d) fires ONLY 1 request (service_usage_7d), advances stamp, keeps SidePanel open
+      await act(async () => {
+        vi.advanceTimersByTime(10_000);
+        await Promise.resolve();
+      });
+      expect(revalidateCalls).toEqual(['service_usage_7d']);
+      expect(findByTestId(dom.container, 'usage-freshness-label')?.textContent).toBe('Refreshed just now');
+      expect(findByTestId(dom.container, 'usage-freshness-label')?.getAttribute?.('title')).toBe(
+        '2026-12-05T06:00:30Z'
+      );
+      expect(findByTestId(dom.container, 'usage-sidepanel-model')).not.toBeNull();
+
+      // Switch to Developers tab: next 30s tick fires ONLY 2 requests (service_usage_7d + fleet_active_1h) and FAILS -> stamp stays 06:00:30Z
+      clickNode(findByTestId(dom.container, 'usage-tab-developers'));
+      revalidateCalls.length = 0;
+      mockRevalidateResult = false;
+      await act(async () => {
+        vi.advanceTimersByTime(30_000);
+        await Promise.resolve();
+      });
+      expect(revalidateCalls).toEqual(['service_usage_7d', 'fleet_active_1h']);
+      expect(findByTestId(dom.container, 'usage-freshness-label')?.getAttribute?.('title')).toBe(
+        '2026-12-05T06:00:30Z'
+      );
+      expect(findByTestId(dom.container, 'usage-freshness-label')?.textContent).toBe('Refreshed 30 seconds ago');
+      expect(dom.container.textContent).toContain('Latest refresh failed');
+      expect(findByTestId(dom.container, 'usage-sidepanel-model')).not.toBeNull();
+
+      // 4. Tab hidden -> interval paused (no revalidation while hidden)
+      mockRevalidateResult = true;
+      revalidateCalls.length = 0;
       visState = 'hidden';
       act(() => {
         for (const fn of [...visListeners]) fn();
       });
       expect(dom.container.textContent).toContain('Live (paused)');
-      expect(vi.getTimerCount()).toBe(1);
+      await act(async () => {
+        vi.advanceTimersByTime(60_000);
+        await Promise.resolve();
+      });
+      expect(revalidateCalls).toHaveLength(0);
 
-      // Tab visible again after 10s -> refreshes once immediately and resumes interval
-      vi.setSystemTime(new Date('2026-12-05T06:00:10Z'));
+      // 5. Tab visible again on Developers tab -> refreshes once immediately (2 queries) and updates UTC tooltip
       visState = 'visible';
-      act(() => {
+      await act(async () => {
         for (const fn of [...visListeners]) fn();
+        await Promise.resolve();
       });
       expect(dom.container.textContent).toContain('Live (30s)');
-      expect(dom.container.textContent).toContain('Refreshed 06:00:10Z');
-      expect(vi.getTimerCount()).toBe(2);
+      expect(revalidateCalls).toEqual(['service_usage_7d', 'fleet_active_1h']);
+      expect(findByTestId(dom.container, 'usage-freshness-label')?.getAttribute?.('title')).toBe(
+        '2026-12-05T06:02:00Z'
+      );
 
-      // 3. After 30 minutes -> Live turns off automatically with notice
-      act(() => {
-        vi.advanceTimersByTime(30 * 60 * 1000);
+      // 6. After 30 minutes -> Live turns off automatically with notice
+      await act(async () => {
+        vi.advanceTimersByTime(28 * 60 * 1000);
+        await Promise.resolve();
       });
       expect(findByTestId(dom.container, 'usage-live-toggle')?.getAttribute?.('aria-pressed')).toBe('false');
       expect(dom.container.textContent).toContain('Live turned off after 30 minutes');
-      expect(vi.getTimerCount()).toBe(0);
 
-      // 4. Turn Live back on, then unmount -> clears all timers and visibility listener
+      // 7. Turn Live back on, then unmount -> clears all timers and visibility listener
       clickNode(findByTestId(dom.container, 'usage-live-toggle'));
       expect(dom.container.textContent).not.toContain('Live turned off after 30 minutes');
-      expect(vi.getTimerCount()).toBe(2);
       mounted.unmount();
       expect(vi.getTimerCount()).toBe(0);
       expect(visListeners).toHaveLength(0);

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type KeyboardEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { Link } from 'react-router';
 import { Button, Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@databricks/appkit-ui/react';
 import { Download, ExternalLink as ExternalLinkIcon, Radio, RefreshCw } from 'lucide-react';
@@ -24,6 +24,47 @@ export const USAGE_TABS: ReadonlyArray<{ id: UsageTabId; label: string }> = [
 
 const LIVE_INTERVAL_MS = 30_000;
 const LIVE_MAX_DURATION_MS = 30 * 60 * 1000;
+const CLOCK_TICK_MS = 5_000;
+
+/** Format a successful refresh timestamp as relative text (§7), paired with an exact UTC tooltip. */
+export function formatRelativeRefreshed(timestampMs: number, nowMs: number = Date.now()): string {
+  const diffSec = Math.max(0, Math.floor((nowMs - timestampMs) / 1000));
+  if (diffSec < 5) return 'Refreshed just now';
+  if (diffSec < 60) return `Refreshed ${diffSec} seconds ago`;
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin === 1) return 'Refreshed 1 minute ago';
+  if (diffMin < 60) return `Refreshed ${diffMin} minutes ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  return diffHr === 1 ? 'Refreshed 1 hour ago' : `Refreshed ${diffHr} hours ago`;
+}
+
+/** Map raw SQL/HTTP errors to plain human reasons so raw backend error strings stay off the Usage page. */
+export function plainUsageError(sectionLabel: string, rawError: string | null | undefined): string | null {
+  if (!rawError) return null;
+  const lower = rawError.toLowerCase();
+  if (
+    lower.includes('permission') ||
+    lower.includes('unauthorized') ||
+    lower.includes('forbidden') ||
+    lower.includes('access denied') ||
+    /\b(401|403)\b/.test(lower)
+  ) {
+    return `You don't have permission to read ${sectionLabel}. Ask a workspace admin for access to cap_obs.`;
+  }
+  if (
+    lower.includes('timeout') ||
+    lower.includes('timed out') ||
+    lower.includes('warehouse') ||
+    lower.includes('starting') ||
+    /\b(503|504)\b/.test(lower)
+  ) {
+    return `The SQL warehouse didn't respond in time while loading ${sectionLabel}. Wait a moment and retry.`;
+  }
+  if (lower.includes('table_or_view_not_found') || lower.includes('does not exist') || /\b404\b/.test(lower)) {
+    return `The ${sectionLabel} table isn't available in this catalog yet.`;
+  }
+  return `Couldn't load ${sectionLabel} right now. Try refreshing in a moment.`;
+}
 
 export function formatSuccessRate(succeeded: number, judged: number): { label: string; tone: Tone } {
   if (judged <= 0) return { label: 'No traffic', tone: 'neutral' };
@@ -142,41 +183,31 @@ function handleInteractiveRowKeyDown(event: KeyboardEvent<HTMLTableRowElement>, 
   }
 }
 
-function UsageWorkbenchInner({
-  timeRange,
-  setTimeRange,
-  harnessFilter,
-  setHarnessFilter,
-  serviceFilter,
-  setServiceFilter,
-  developerFilter,
-  setDeveloperFilter,
-  activeTab,
-  setActiveTab,
-  liveEnabled,
-  livePaused,
-  liveTimedOut,
-  onToggleLive,
-  lastRefreshedAt,
-  onManualRefresh,
-}: {
-  timeRange: UsageTimeRange;
-  setTimeRange: (next: UsageTimeRange) => void;
-  harnessFilter: string;
-  setHarnessFilter: (next: string) => void;
-  serviceFilter: string;
-  setServiceFilter: (next: string) => void;
-  developerFilter: string;
-  setDeveloperFilter: (next: string) => void;
-  activeTab: UsageTabId;
-  setActiveTab: (next: UsageTabId) => void;
-  liveEnabled: boolean;
-  livePaused: boolean;
-  liveTimedOut: boolean;
-  onToggleLive: () => void;
-  lastRefreshedAt: string | null;
-  onManualRefresh: () => void;
-}) {
+/**
+ * Kit §9.2 Usage workbench:
+ * - Primary action: None; Export CSV, Refresh, and Live (30s) toggle are secondary outline actions.
+ * - Filter bar: time range (7d / 24h), harness, model service, developer.
+ * - 4 KitStat metrics: requests, spend, success, p95.
+ * - One time series (`HomeSpendCard`: Spend / Requests / Errors).
+ * - 5 Lava-underlined single-table tabs: Models, Harnesses, Developers, Skills and tools, Sessions.
+ * - Clicking a row opens a SidePanel (stays open across Live ticks and manual refreshes; Sessions links to MLflow traces).
+ */
+export function UsageWorkbench() {
+  const [timeRange, setTimeRange] = useState<UsageTimeRange>('7d');
+  const [harnessFilter, setHarnessFilter] = useState<string>('all');
+  const [serviceFilter, setServiceFilter] = useState<string>('all');
+  const [developerFilter, setDeveloperFilter] = useState<string>('all');
+  const [activeTab, setActiveTab] = useState<UsageTabId>('models');
+  const [liveEnabled, setLiveEnabled] = useState(false);
+  const [liveTimedOut, setLiveTimedOut] = useState(false);
+  const [tabVisible, setTabVisible] = useState(() =>
+    typeof document === 'undefined' ? true : document.visibilityState !== 'hidden'
+  );
+  const [lastRefreshSucceededAtMs, setLastRefreshSucceededAtMs] = useState<number | null>(null);
+  const [lastRefreshFailed, setLastRefreshFailed] = useState(false);
+  const [isRevalidating, setIsRevalidating] = useState(false);
+  const [clockNow, setClockNow] = useState(() => Date.now());
+
   const kit = useKit();
   const params = useCatalogParams();
 
@@ -192,6 +223,138 @@ function UsageWorkbenchInner({
 
   const [selectedDetail, setSelectedDetail] = useState<SelectedDetail | null>(null);
   const [returnFocusEl, setReturnFocusEl] = useState<FocusableElement | null>(null);
+
+  // Kit §9.2: Live refreshes only the stats query for the active time range plus the active tab's newest rows (1–2 queries/tick).
+  // Daily chart, adoption, harness_versions, trace flags, and bundles stay on their normal SWR cadence.
+  const tickRevalidatorsRef = useRef<Array<(() => Promise<boolean>) | undefined>>([]);
+  useEffect(() => {
+    const fns: Array<(() => Promise<boolean>) | undefined> = [
+      timeRange === '24h' ? gateway24h.revalidate : serviceUsage7d.revalidate,
+    ];
+    if (activeTab === 'sessions') {
+      fns.push(fastSessions.revalidate);
+    } else if (activeTab === 'developers') {
+      fns.push(active1h.revalidate);
+    }
+    tickRevalidatorsRef.current = fns;
+  }, [
+    active1h.revalidate,
+    activeTab,
+    fastSessions.revalidate,
+    gateway24h.revalidate,
+    serviceUsage7d.revalidate,
+    timeRange,
+  ]);
+
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const triggerRefresh = useCallback(() => {
+    const fns = tickRevalidatorsRef.current.filter((fn): fn is () => Promise<boolean> => typeof fn === 'function');
+    if (fns.length === 0) return;
+    setIsRevalidating(true);
+    void Promise.allSettled(fns.map((fn) => fn())).then((results) => {
+      if (!mountedRef.current) return;
+      const anySucceeded = results.some((r) => r.status === 'fulfilled' && r.value === true);
+      setIsRevalidating(false);
+      if (anySucceeded) {
+        const now = Date.now();
+        setLastRefreshSucceededAtMs(now);
+        setClockNow(now);
+        setLastRefreshFailed(false);
+      } else {
+        setLastRefreshFailed(true);
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
+    let wasHidden = document.visibilityState === 'hidden';
+    const onVisibilityChange = () => {
+      const nowVisible = document.visibilityState !== 'hidden';
+      setTabVisible(nowVisible);
+      if (wasHidden && nowVisible && liveEnabled) {
+        triggerRefresh();
+      }
+      wasHidden = !nowVisible;
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [liveEnabled, triggerRefresh]);
+
+  useEffect(() => {
+    if (!liveEnabled || !tabVisible) return;
+    const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      triggerRefresh();
+    }, LIVE_INTERVAL_MS);
+    return () => clearInterval(timer);
+  }, [liveEnabled, tabVisible, triggerRefresh]);
+
+  // Turn Live off automatically after 30 minutes so a forgotten tab never keeps the warehouse awake indefinitely.
+  useEffect(() => {
+    if (!liveEnabled) return;
+    const stopTimer = setTimeout(() => {
+      setLiveEnabled(false);
+      setLiveTimedOut(true);
+    }, LIVE_MAX_DURATION_MS);
+    return () => clearTimeout(stopTimer);
+  }, [liveEnabled]);
+
+  const newestSucceededAtMs = useMemo(() => {
+    const candidates = [
+      serviceUsage7d.lastSucceededAt ?? null,
+      serviceDaily7d.lastSucceededAt ?? null,
+      gateway24h.lastSucceededAt ?? null,
+      harnessVersions.lastSucceededAt ?? null,
+      active1h.lastSucceededAt ?? null,
+      adoption30d.lastSucceededAt ?? null,
+      fastSessions.lastSucceededAt ?? null,
+      traceSessions.lastSucceededAt ?? null,
+      lastRefreshSucceededAtMs,
+    ].filter((ts): ts is number => typeof ts === 'number' && Number.isFinite(ts));
+    return candidates.length > 0 ? Math.max(...candidates) : null;
+  }, [
+    active1h.lastSucceededAt,
+    adoption30d.lastSucceededAt,
+    fastSessions.lastSucceededAt,
+    gateway24h.lastSucceededAt,
+    harnessVersions.lastSucceededAt,
+    lastRefreshSucceededAtMs,
+    serviceDaily7d.lastSucceededAt,
+    serviceUsage7d.lastSucceededAt,
+    traceSessions.lastSucceededAt,
+  ]);
+
+  useEffect(() => {
+    if (newestSucceededAtMs === null || !tabVisible) return;
+    const clockTimer = setInterval(() => {
+      setClockNow(Date.now());
+    }, CLOCK_TICK_MS);
+    return () => clearInterval(clockTimer);
+  }, [newestSucceededAtMs, tabVisible]);
+
+  const livePaused = liveEnabled && !tabVisible;
+
+  const onToggleLive = () => {
+    setLiveEnabled((prev) => {
+      const next = !prev;
+      if (next) {
+        setLiveTimedOut(false);
+      }
+      return next;
+    });
+  };
+
+  const onManualRefresh = triggerRefresh;
 
   const openDetail = (detail: SelectedDetail, trigger: FocusableElement | null) => {
     setReturnFocusEl(trigger);
@@ -449,18 +612,18 @@ function UsageWorkbenchInner({
     if (totalRequests === 0) {
       spendState = 'empty';
       spendValue = 'No traffic';
-      spendCaveat = 'No model service requests in the last 7 days';
+      spendCaveat = 'No model service requests in the last 7 days including today UTC';
     } else if (pricedServices === 0 && unpricedServices > 0) {
       spendState = 'unknown';
-      spendCaveat = `List prices missing for ${unpricedServices} active ${unpricedServices === 1 ? 'service' : 'services'}`;
+      spendCaveat = `List prices missing for ${unpricedServices} active ${unpricedServices === 1 ? 'service' : 'services'} (last 7 days including today UTC)`;
     } else if (unpricedServices > 0) {
       spendState = 'partial';
       spendValue = money(pricedCost, currency);
-      spendCaveat = `Partial list price (${unpricedServices} unpriced ${unpricedServices === 1 ? 'service' : 'services'} omitted)`;
+      spendCaveat = `Partial list price, last 7 days including today UTC (${unpricedServices} unpriced ${unpricedServices === 1 ? 'service' : 'services'} omitted)`;
     } else {
       spendState = 'ready';
       spendValue = money(pricedCost, currency);
-      spendCaveat = 'List price, last 7 completed UTC days';
+      spendCaveat = 'List price, last 7 days including today UTC';
     }
 
     return {
@@ -471,8 +634,8 @@ function UsageWorkbenchInner({
       requests: totalRequests,
       requestsCaveat:
         serviceFilter === 'all'
-          ? `Across ${count(filteredModels.length)} model ${filteredModels.length === 1 ? 'service' : 'services'}`
-          : `Filtered to ${escapeInvisibleChars(shortModel(serviceFilter))}`,
+          ? `Last 7 days incl. today UTC across ${count(filteredModels.length)} model ${filteredModels.length === 1 ? 'service' : 'services'}`
+          : `Filtered to ${escapeInvisibleChars(shortModel(serviceFilter))} (last 7 days incl. today UTC)`,
       spendState,
       spendValue,
       spendPartial: spendState === 'partial',
@@ -600,9 +763,12 @@ function UsageWorkbenchInner({
             ? allSkillToolRows.length
             : allSessionRows.length;
 
-  const freshnessLabel = lastRefreshedAt
-    ? `Refreshed ${lastRefreshedAt}`
-    : (serviceUsage7d.asOf ?? gateway24h.asOf ?? 'Gateway feed lags ~25 min');
+  const lastSucceededUtc =
+    newestSucceededAtMs !== null ? new Date(newestSucceededAtMs).toISOString().replace(/\.\d{3}Z$/, 'Z') : undefined;
+  const freshnessLabel =
+    newestSucceededAtMs !== null
+      ? formatRelativeRefreshed(newestSucceededAtMs, Math.max(clockNow, newestSucceededAtMs))
+      : (serviceUsage7d.asOf ?? gateway24h.asOf ?? 'Gateway feed lags ~25 min');
 
   return (
     <div className="min-w-0 max-w-full space-y-5" data-testid="usage-workbench">
@@ -611,7 +777,14 @@ function UsageWorkbenchInner({
         <div className="flex flex-wrap items-center gap-2.5 text-xs text-muted-foreground">
           <EvidenceChip level="Observed" />
           <SourceInfoPopover source="cap_obs.gateway_daily, cap_obs.gateway_cost_daily, cap_obs.gateway_requests, cap_obs.agent_sessions" />
-          <span data-testid="usage-freshness-label">{freshnessLabel}</span>
+          <span data-testid="usage-freshness-label" title={lastSucceededUtc}>
+            {freshnessLabel}
+          </span>
+          {lastRefreshFailed && (
+            <span data-testid="usage-refresh-failed-note" className="text-danger">
+              Latest refresh failed
+            </span>
+          )}
           {liveTimedOut && (
             <span data-testid="usage-live-timeout-note" className="text-foreground font-medium">
               Live turned off after 30 minutes
@@ -636,10 +809,11 @@ function UsageWorkbenchInner({
             variant="outline"
             size="sm"
             data-testid="usage-refresh-btn"
+            disabled={isRevalidating}
             onClick={onManualRefresh}
             title="Refresh usage queries"
           >
-            <RefreshCw className="size-3.5 mr-1.5" aria-hidden="true" />
+            <RefreshCw className={cn('size-3.5 mr-1.5', isRevalidating && 'animate-spin')} aria-hidden="true" />
             Refresh
           </Button>
           <Button
@@ -820,7 +994,11 @@ function UsageWorkbenchInner({
           serviceUsage7d.loading &&
           serviceUsage7d.data === null
         }
-        error={serviceDaily7d.error && serviceUsage7d.error ? serviceDaily7d.error : null}
+        error={
+          serviceDaily7d.error && serviceUsage7d.error
+            ? plainUsageError('daily gateway activity', serviceDaily7d.error)
+            : null
+        }
       />
 
       {/* Tabs, each a single table (Kit §9.2: Models, Harnesses, Developers, Skills and tools, Sessions) */}
@@ -864,7 +1042,7 @@ function UsageWorkbenchInner({
               data={serviceUsage7d.data === null ? null : filteredModels}
               loading={serviceUsage7d.loading && serviceUsage7d.data === null}
               warming={serviceUsage7d.warming}
-              error={serviceUsage7d.error}
+              error={plainUsageError('model service usage', serviceUsage7d.error)}
               empty={
                 serviceFilter === 'all'
                   ? 'No model service usage recorded in the last 7 days.'
@@ -946,7 +1124,7 @@ function UsageWorkbenchInner({
               data={harnessVersions.data === null ? null : filteredHarnesses}
               loading={harnessVersions.loading && harnessVersions.data === null}
               warming={harnessVersions.warming}
-              error={harnessVersions.error}
+              error={plainUsageError('harness usage', harnessVersions.error)}
               empty="No harness activity recorded in the last 7 days."
             >
               {(rows) => (
@@ -1016,77 +1194,86 @@ function UsageWorkbenchInner({
           )}
 
           {activeTab === 'developers' && (
-            <DataState
-              data={active1h.data === null ? null : filteredDevelopers}
-              loading={active1h.loading && active1h.data === null}
-              warming={active1h.warming}
-              error={active1h.error}
-              empty="No developers or service principals active in the last hour (feed lags ~25 min)."
-            >
-              {(rows) => (
-                <div className="w-full overflow-x-auto">
-                  <Table data-testid="usage-table-developers">
-                    <TableHeader>
-                      <TableRow className="bg-muted/35 hover:bg-muted/35">
-                        <TableHead className="pl-5 text-xs">Developer / principal</TableHead>
-                        <TableHead className="text-xs">Caller type</TableHead>
-                        <TableHead className="text-xs">Harnesses</TableHead>
-                        <TableHead className="text-right text-xs">Active agents (1h)</TableHead>
-                        <TableHead className="text-right text-xs">Requests (1h)</TableHead>
-                        <TableHead className="text-right text-xs">Last seen</TableHead>
-                        <TableHead className="pr-5 text-right text-xs">Details</TableHead>
-                      </TableRow>
-                    </TableHeader>
-                    <TableBody>
-                      {rows.map((row) => (
-                        <TableRow
-                          key={row.key}
-                          tabIndex={0}
-                          className="cursor-pointer hover:bg-muted/35 focus-visible:outline-2 focus-visible:outline-ring"
-                          onClick={(e) => openDetail({ kind: 'developer', row }, e.currentTarget)}
-                          onKeyDown={(e) =>
-                            handleInteractiveRowKeyDown(e, (el) => openDetail({ kind: 'developer', row }, el))
-                          }
-                        >
-                          <TableCell className="pl-5 text-xs font-mono font-medium text-foreground">
-                            {escapeInvisibleChars(row.requester)}
-                          </TableCell>
-                          <TableCell className="text-xs text-muted-foreground">
-                            {callerTypeLabel(row.requesterType)}
-                          </TableCell>
-                          <TableCell className="text-xs text-muted-foreground">
-                            {row.harnesses.map((h) => escapeInvisibleChars(h.codingAgent)).join(', ')}
-                          </TableCell>
-                          <TableCell className="text-right font-mono text-xs tabular-nums">
-                            {count(row.totalAgents)}
-                          </TableCell>
-                          <TableCell className="text-right font-mono text-xs tabular-nums">
-                            {count(row.totalRequests)}
-                          </TableCell>
-                          <TableCell className="text-right text-xs text-muted-foreground" title={utc(row.lastSeenAt)}>
-                            {ago(row.lastSeenAt)}
-                          </TableCell>
-                          <TableCell className="pr-5 text-right">
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="sm"
-                              className="h-7 px-2 text-xs text-link"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                openDetail({ kind: 'developer', row }, e.currentTarget);
-                              }}
-                            >
-                              Inspect
-                            </Button>
-                          </TableCell>
+            <div>
+              <p
+                data-testid="usage-developers-window-note"
+                className="border-b border-rule bg-muted/20 px-5 py-2 text-xs text-muted-foreground"
+              >
+                Per-developer activity covers the last hour (not the selected {timeRange === '7d' ? '7-day' : '24-hour'}{' '}
+                filter window; feed lags ~25 min).
+              </p>
+              <DataState
+                data={active1h.data === null ? null : filteredDevelopers}
+                loading={active1h.loading && active1h.data === null}
+                warming={active1h.warming}
+                error={plainUsageError('active developers', active1h.error)}
+                empty={`No developers or service principals active in the last hour. Per-developer activity is tracked over 1 hour rather than the selected ${timeRange === '7d' ? '7-day' : '24-hour'} window (feed lags ~25 min).`}
+              >
+                {(rows) => (
+                  <div className="w-full overflow-x-auto">
+                    <Table data-testid="usage-table-developers">
+                      <TableHeader>
+                        <TableRow className="bg-muted/35 hover:bg-muted/35">
+                          <TableHead className="pl-5 text-xs">Developer / principal</TableHead>
+                          <TableHead className="text-xs">Caller type</TableHead>
+                          <TableHead className="text-xs">Harnesses</TableHead>
+                          <TableHead className="text-right text-xs">Active agents (1h)</TableHead>
+                          <TableHead className="text-right text-xs">Requests (1h)</TableHead>
+                          <TableHead className="text-right text-xs">Last seen</TableHead>
+                          <TableHead className="pr-5 text-right text-xs">Details</TableHead>
                         </TableRow>
-                      ))}
-                    </TableBody>
-                  </Table>
-                </div>
-              )}
-            </DataState>
+                      </TableHeader>
+                      <TableBody>
+                        {rows.map((row) => (
+                          <TableRow
+                            key={row.key}
+                            tabIndex={0}
+                            className="cursor-pointer hover:bg-muted/35 focus-visible:outline-2 focus-visible:outline-ring"
+                            onClick={(e) => openDetail({ kind: 'developer', row }, e.currentTarget)}
+                            onKeyDown={(e) =>
+                              handleInteractiveRowKeyDown(e, (el) => openDetail({ kind: 'developer', row }, el))
+                            }
+                          >
+                            <TableCell className="pl-5 text-xs font-mono font-medium text-foreground">
+                              {escapeInvisibleChars(row.requester)}
+                            </TableCell>
+                            <TableCell className="text-xs text-muted-foreground">
+                              {callerTypeLabel(row.requesterType)}
+                            </TableCell>
+                            <TableCell className="text-xs text-muted-foreground">
+                              {row.harnesses.map((h) => escapeInvisibleChars(h.codingAgent)).join(', ')}
+                            </TableCell>
+                            <TableCell className="text-right font-mono text-xs tabular-nums">
+                              {count(row.totalAgents)}
+                            </TableCell>
+                            <TableCell className="text-right font-mono text-xs tabular-nums">
+                              {count(row.totalRequests)}
+                            </TableCell>
+                            <TableCell className="text-right text-xs text-muted-foreground" title={utc(row.lastSeenAt)}>
+                              {ago(row.lastSeenAt)}
+                            </TableCell>
+                            <TableCell className="pr-5 text-right">
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="sm"
+                                className="h-7 px-2 text-xs text-link"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  openDetail({ kind: 'developer', row }, e.currentTarget);
+                                }}
+                              >
+                                Inspect
+                              </Button>
+                            </TableCell>
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
+                  </div>
+                )}
+              </DataState>
+            </div>
           )}
 
           {activeTab === 'skills' && (
@@ -1094,7 +1281,7 @@ function UsageWorkbenchInner({
               data={adoption30d.data === null ? null : allSkillToolRows}
               loading={adoption30d.loading && adoption30d.data === null}
               warming={adoption30d.warming}
-              error={adoption30d.error}
+              error={plainUsageError('skills and tools usage', adoption30d.error)}
               empty="No shipped skill or MCP calls recorded in human sessions over the last 30 days."
             >
               {(rows) => (
@@ -1158,7 +1345,7 @@ function UsageWorkbenchInner({
               data={fastSessions.data === null ? null : allSessionRows}
               loading={fastSessions.loading && fastSessions.data === null}
               warming={fastSessions.warming}
-              error={fastSessions.error}
+              error={plainUsageError('agent sessions', fastSessions.error)}
               empty="No agent sessions recorded in the last 7 days."
             >
               {(rows) => (
@@ -1475,103 +1662,5 @@ function UsageWorkbenchInner({
         )}
       </SidePanel>
     </div>
-  );
-}
-
-/**
- * Kit §9.2 Usage workbench:
- * - Primary action: None; Export CSV and Live (30s) toggle are secondary outline actions.
- * - Filter bar: time range (7d / 24h), harness, model service, developer.
- * - 4 KitStat metrics: requests, spend, success, p95.
- * - One time series (`HomeSpendCard`: Spend / Requests / Errors).
- * - 5 Lava-underlined single-table tabs: Models, Harnesses, Developers, Skills and tools, Sessions.
- * - Clicking a row opens a SidePanel (Sessions links directly to MLflow traces).
- */
-export function UsageWorkbench() {
-  const [timeRange, setTimeRange] = useState<UsageTimeRange>('7d');
-  const [harnessFilter, setHarnessFilter] = useState<string>('all');
-  const [serviceFilter, setServiceFilter] = useState<string>('all');
-  const [developerFilter, setDeveloperFilter] = useState<string>('all');
-  const [activeTab, setActiveTab] = useState<UsageTabId>('models');
-  const [liveEnabled, setLiveEnabled] = useState(false);
-  const [liveTimedOut, setLiveTimedOut] = useState(false);
-  const [tabVisible, setTabVisible] = useState(() =>
-    typeof document === 'undefined' ? true : document.visibilityState !== 'hidden'
-  );
-  const [refreshNonce, setRefreshNonce] = useState(0);
-  const [lastRefreshedAt, setLastRefreshedAt] = useState<string | null>(null);
-
-  const triggerRefresh = useCallback(() => {
-    setRefreshNonce((prev) => prev + 1);
-    setLastRefreshedAt(new Date().toISOString().slice(11, 19) + 'Z');
-  }, []);
-
-  useEffect(() => {
-    if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
-    let wasHidden = document.visibilityState === 'hidden';
-    const onVisibilityChange = () => {
-      const nowVisible = document.visibilityState !== 'hidden';
-      setTabVisible(nowVisible);
-      if (wasHidden && nowVisible && liveEnabled) {
-        triggerRefresh();
-      }
-      wasHidden = !nowVisible;
-    };
-    document.addEventListener('visibilitychange', onVisibilityChange);
-    return () => {
-      document.removeEventListener('visibilitychange', onVisibilityChange);
-    };
-  }, [liveEnabled, triggerRefresh]);
-
-  useEffect(() => {
-    if (!liveEnabled || !tabVisible) return;
-    const timer = setInterval(() => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-      triggerRefresh();
-    }, LIVE_INTERVAL_MS);
-    return () => clearInterval(timer);
-  }, [liveEnabled, tabVisible, triggerRefresh]);
-
-  // Turn Live off automatically after 30 minutes so a forgotten tab never keeps the warehouse awake indefinitely.
-  useEffect(() => {
-    if (!liveEnabled) return;
-    const stopTimer = setTimeout(() => {
-      setLiveEnabled(false);
-      setLiveTimedOut(true);
-    }, LIVE_MAX_DURATION_MS);
-    return () => clearTimeout(stopTimer);
-  }, [liveEnabled]);
-
-  const handleToggleLive = () => {
-    setLiveEnabled((prev) => {
-      const next = !prev;
-      if (next) {
-        setLiveTimedOut(false);
-        setLastRefreshedAt(new Date().toISOString().slice(11, 19) + 'Z');
-      }
-      return next;
-    });
-  };
-
-  return (
-    <UsageWorkbenchInner
-      key={refreshNonce}
-      timeRange={timeRange}
-      setTimeRange={setTimeRange}
-      harnessFilter={harnessFilter}
-      setHarnessFilter={setHarnessFilter}
-      serviceFilter={serviceFilter}
-      setServiceFilter={setServiceFilter}
-      developerFilter={developerFilter}
-      setDeveloperFilter={setDeveloperFilter}
-      activeTab={activeTab}
-      setActiveTab={setActiveTab}
-      liveEnabled={liveEnabled}
-      livePaused={liveEnabled && !tabVisible}
-      liveTimedOut={liveTimedOut}
-      onToggleLive={handleToggleLive}
-      lastRefreshedAt={lastRefreshedAt}
-      onManualRefresh={triggerRefresh}
-    />
   );
 }

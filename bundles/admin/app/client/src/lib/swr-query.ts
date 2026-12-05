@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   useAnalyticsQuery,
   type QueryRegistry,
@@ -54,6 +54,82 @@ export interface SwrAnalyticsQueryResult<T> extends UseAnalyticsQueryResult<T> {
   asOf: string | null;
   /** True when loading with no cached data for longer than 2,000 ms. */
   warming: boolean;
+  /** Timestamp (epoch ms) of the newest successful live response (never stamped from cache or failed refreshes). */
+  lastSucceededAt?: number | null;
+  /** Re-executes the query against `/api/analytics/query/:queryKey` without unmounting; resolves true iff the response succeeded. */
+  revalidate?: () => Promise<boolean>;
+}
+
+type ParsedAnalyticsResponse = { ok: true; data: unknown[] } | { ok: false; error: string; errorCode: string | null };
+
+function parseAnalyticsPayloadObject(parsed: unknown): ParsedAnalyticsResponse | null {
+  if (Array.isArray(parsed)) {
+    return { ok: true, data: parsed };
+  }
+  if (!parsed || typeof parsed !== 'object') return null;
+  const rec = parsed as Record<string, unknown>;
+  if (rec.type === 'error' || (typeof rec.error === 'string' && rec.error.length > 0)) {
+    const error = typeof rec.error === 'string' && rec.error.trim() ? rec.error : 'Query failed';
+    const errorCode =
+      typeof rec.errorCode === 'string' ? rec.errorCode : typeof rec.code === 'string' ? rec.code : null;
+    return { ok: false, error, errorCode };
+  }
+  if ((rec.type === 'result' || rec.type === undefined) && Array.isArray(rec.data)) {
+    return { ok: true, data: rec.data };
+  }
+  return null;
+}
+
+/**
+ * Parses an AppKit `/api/analytics/query/:queryKey` response body (SSE `text/event-stream` or JSON).
+ */
+export function parseAnalyticsQueryBody(bodyText: string): ParsedAnalyticsResponse {
+  const trimmed = bodyText.trim();
+  if (!trimmed) {
+    return { ok: false, error: 'Empty analytics query response', errorCode: null };
+  }
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      const outcome = parseAnalyticsPayloadObject(parsed);
+      if (outcome) return outcome;
+    } catch {
+      // Fall through to SSE framing parser
+    }
+  }
+
+  let resultData: unknown[] | null = null;
+  let sseError: { error: string; errorCode: string | null } | null = null;
+  const blocks = bodyText.replace(/\r\n/g, '\n').split('\n\n');
+  for (const block of blocks) {
+    const dataLines: string[] = [];
+    for (const line of block.split('\n')) {
+      if (line.startsWith('data:')) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+    if (dataLines.length === 0) continue;
+    try {
+      const parsed: unknown = JSON.parse(dataLines.join('\n'));
+      const outcome = parseAnalyticsPayloadObject(parsed);
+      if (!outcome) continue;
+      if (outcome.ok) {
+        resultData = outcome.data;
+      } else {
+        sseError = { error: outcome.error, errorCode: outcome.errorCode };
+      }
+    } catch {
+      // Ignore non-JSON heartbeat / status lines
+    }
+  }
+
+  if (sseError) {
+    return { ok: false, error: sseError.error, errorCode: sseError.errorCode };
+  }
+  if (resultData !== null) {
+    return { ok: true, data: resultData };
+  }
+  return { ok: false, error: 'Analytics query returned no result event', errorCode: null };
 }
 
 /**
@@ -90,12 +166,44 @@ export function useSwrAnalyticsQuery<K extends SwrQueryKey>(
   const { catalog, user } = useKit();
   const autoStart = options?.autoStart ?? true;
   const paramsHash = stableParamsHash(parameters);
+  const scopeKey = `${catalog}::${user}::${String(queryKey)}::${paramsHash}`;
   const live = useAnalyticsQuery<TResult, K, 'JSON_ARRAY'>(
     queryKey,
     parameters as Parameters<typeof useAnalyticsQuery<TResult, K, 'JSON_ARRAY'>>[1],
     options
   );
-  const authFailed = isAuthFailure(live.error, live.errorCode);
+  const liveAuthFailed = isAuthFailure(live.error, live.errorCode);
+
+  const [revalState, setRevalState] = useState<{
+    scopeKey: string;
+    data: TResult | null;
+    error: string | null;
+    errorCode: string | null;
+    succeededAt: number | null;
+    inFlight: boolean;
+  }>({
+    scopeKey: '',
+    data: null,
+    error: null,
+    errorCode: null,
+    succeededAt: null,
+    inFlight: false,
+  });
+
+  const activeReval = revalState.scopeKey === scopeKey ? revalState : null;
+  const revalAuthFailed = activeReval ? isAuthFailure(activeReval.error, activeReval.errorCode) : false;
+  const authFailed = liveAuthFailed || revalAuthFailed;
+
+  const revalControllerRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      revalControllerRef.current?.abort();
+      revalControllerRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     if (authFailed) {
@@ -104,6 +212,28 @@ export function useSwrAnalyticsQuery<K extends SwrQueryKey>(
   }, [authFailed]);
 
   const liveData = useMemo(() => coerceAnalyticsRows(queryKey, live.data), [live.data, queryKey]);
+
+  const [liveMeta, setLiveMeta] = useState<{ scopeKey: string; dataRef: unknown; succeededAt: number | null }>({
+    scopeKey: '',
+    dataRef: null,
+    succeededAt: null,
+  });
+
+  useEffect(() => {
+    if (!autoStart || liveAuthFailed || live.error || live.loading || liveData === null) return;
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (cancelled || !mountedRef.current) return;
+      setLiveMeta((prev) =>
+        prev.scopeKey === scopeKey && prev.dataRef === live.data
+          ? prev
+          : { scopeKey, dataRef: live.data, succeededAt: Date.now() }
+      );
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [autoStart, live.data, live.error, live.loading, liveAuthFailed, liveData, scopeKey]);
 
   const cached = useMemo(() => {
     if (!autoStart || authFailed) return null;
@@ -121,7 +251,7 @@ export function useSwrAnalyticsQuery<K extends SwrQueryKey>(
   }, [autoStart, authFailed, catalog, paramsHash, queryKey, user]);
 
   useEffect(() => {
-    if (!autoStart || authFailed || live.error || live.loading || liveData === null) return;
+    if (!autoStart || liveAuthFailed || live.error || live.loading || liveData === null) return;
     writeSwrCacheByHash({
       catalog,
       user,
@@ -129,15 +259,141 @@ export function useSwrAnalyticsQuery<K extends SwrQueryKey>(
       paramsHash,
       data: liveData,
     });
-  }, [autoStart, authFailed, catalog, liveData, live.error, live.loading, paramsHash, queryKey, user]);
+  }, [autoStart, catalog, live.error, live.loading, liveAuthFailed, liveData, paramsHash, queryKey, user]);
 
-  const hasLiveData = liveData !== null;
-  const usableCache = !authFailed && !live.error && !hasLiveData ? cached : null;
-  const data = hasLiveData ? liveData : (usableCache?.data ?? null);
+  const paramsRef = useRef(parameters);
+  useEffect(() => {
+    paramsRef.current = parameters;
+  }, [parameters]);
+
+  const revalidate = useCallback(async (): Promise<boolean> => {
+    if (!autoStart) return false;
+    revalControllerRef.current?.abort();
+    const controller = new AbortController();
+    revalControllerRef.current = controller;
+
+    if (mountedRef.current) {
+      setRevalState((prev) => ({
+        scopeKey,
+        data: prev.scopeKey === scopeKey ? prev.data : null,
+        error: prev.scopeKey === scopeKey ? prev.error : null,
+        errorCode: prev.scopeKey === scopeKey ? prev.errorCode : null,
+        succeededAt: prev.scopeKey === scopeKey ? prev.succeededAt : null,
+        inFlight: true,
+      }));
+    }
+
+    try {
+      const response = await fetch(`/api/analytics/query/${encodeURIComponent(String(queryKey))}`, {
+        method: 'POST',
+        headers: {
+          Accept: 'text/event-stream',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          parameters: paramsRef.current ?? undefined,
+          format: 'JSON_ARRAY',
+        }),
+        signal: controller.signal,
+      });
+
+      if (controller.signal.aborted || !mountedRef.current) return false;
+
+      if (!response.ok) {
+        let message = `HTTP ${response.status}`;
+        let code: string | null = null;
+        try {
+          const text = await response.text();
+          const parsed = JSON.parse(text) as { error?: unknown; errorCode?: unknown };
+          if (typeof parsed.error === 'string' && parsed.error.trim()) message = parsed.error;
+          if (typeof parsed.errorCode === 'string') code = parsed.errorCode;
+        } catch {
+          // Keep HTTP status message
+        }
+        const failedAuth = isAuthFailure(message, code);
+        if (failedAuth) clearSwrCache();
+        setRevalState((prev) => ({
+          scopeKey,
+          data: failedAuth ? null : prev.scopeKey === scopeKey ? prev.data : null,
+          error: message,
+          errorCode: code,
+          succeededAt: failedAuth ? null : prev.scopeKey === scopeKey ? prev.succeededAt : null,
+          inFlight: false,
+        }));
+        return false;
+      }
+
+      const bodyText = await response.text();
+      if (controller.signal.aborted || !mountedRef.current) return false;
+
+      const parsed = parseAnalyticsQueryBody(bodyText);
+      if (!parsed.ok) {
+        const failedAuth = isAuthFailure(parsed.error, parsed.errorCode);
+        if (failedAuth) clearSwrCache();
+        setRevalState((prev) => ({
+          scopeKey,
+          data: failedAuth ? null : prev.scopeKey === scopeKey ? prev.data : null,
+          error: parsed.error,
+          errorCode: parsed.errorCode,
+          succeededAt: failedAuth ? null : prev.scopeKey === scopeKey ? prev.succeededAt : null,
+          inFlight: false,
+        }));
+        return false;
+      }
+
+      const coerced = coerceAnalyticsRows(queryKey, parsed.data as TResult) as TResult;
+      const now = Date.now();
+      writeSwrCacheByHash({
+        catalog,
+        user,
+        queryKey,
+        paramsHash,
+        data: coerced,
+        now,
+      });
+      setRevalState({
+        scopeKey,
+        data: coerced,
+        error: null,
+        errorCode: null,
+        succeededAt: now,
+        inFlight: false,
+      });
+      return true;
+    } catch (err) {
+      if (controller.signal.aborted || !mountedRef.current) return false;
+      const message = err instanceof Error ? err.message : 'Refresh failed';
+      setRevalState((prev) => ({
+        scopeKey,
+        data: prev.scopeKey === scopeKey ? prev.data : null,
+        error: message,
+        errorCode: null,
+        succeededAt: prev.scopeKey === scopeKey ? prev.succeededAt : null,
+        inFlight: false,
+      }));
+      return false;
+    }
+  }, [autoStart, catalog, paramsHash, queryKey, scopeKey, user]);
+
+  const revalData = activeReval?.data ?? null;
+  const effectiveLiveData = revalData !== null ? revalData : liveData;
+  const effectiveError = revalData !== null ? (activeReval?.error ?? null) : (activeReval?.error ?? live.error);
+  const effectiveErrorCode =
+    revalData !== null ? (activeReval?.errorCode ?? null) : (activeReval?.errorCode ?? live.errorCode);
+  const hasLiveData = effectiveLiveData !== null;
+  const usableCache = !authFailed && !effectiveError && !hasLiveData ? cached : null;
+  const data = authFailed ? null : hasLiveData ? effectiveLiveData : (usableCache?.data ?? null);
   const isStale = !hasLiveData && usableCache !== null;
-  const loading = autoStart && live.loading && data === null;
-  const refreshing = autoStart && live.loading && data !== null;
+  const loading = autoStart && live.loading && data === null && !(activeReval?.inFlight ?? false);
+  const refreshing = autoStart && ((live.loading && data !== null) || Boolean(activeReval?.inFlight));
   const warming = useWarmingDelay(loading, WARMING_THRESHOLD_MS);
+
+  const liveSucceededAt = liveMeta.scopeKey === scopeKey ? liveMeta.succeededAt : null;
+  const revalSucceededAt = activeReval?.succeededAt ?? null;
+  const lastSucceededAt =
+    liveSucceededAt !== null && revalSucceededAt !== null
+      ? Math.max(liveSucceededAt, revalSucceededAt)
+      : (revalSucceededAt ?? liveSucceededAt);
 
   const [tickNow, setTickNow] = useState(() => Date.now());
   useEffect(() => {
@@ -156,14 +412,16 @@ export function useSwrAnalyticsQuery<K extends SwrQueryKey>(
   return {
     data,
     loading,
-    error: live.error,
-    errorCode: live.errorCode,
+    error: effectiveError,
+    errorCode: effectiveErrorCode,
     warehouseStatus: live.warehouseStatus,
     refreshing,
     isStale,
     cachedAt,
     asOf,
     warming,
+    lastSucceededAt,
+    revalidate,
   };
 }
 
