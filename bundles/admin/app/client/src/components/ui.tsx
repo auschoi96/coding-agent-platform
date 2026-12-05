@@ -431,10 +431,20 @@ export function Loading({
   );
 }
 
-export function Failed({ error, nextAction, hint }: { error: string; nextAction?: string | null; hint?: ReactNode }) {
+export function Failed({
+  title = "Couldn't load this",
+  error,
+  nextAction,
+  hint,
+}: {
+  title?: string;
+  error: string;
+  nextAction?: string | null;
+  hint?: ReactNode;
+}) {
   return (
     <Alert variant="destructive">
-      <AlertTitle>Couldn&apos;t load this</AlertTitle>
+      <AlertTitle>{title}</AlertTitle>
       <AlertDescription>
         <p className="break-words">{error}</p>
         {nextAction && (

@@ -21,6 +21,7 @@ import {
   AlertTriangle,
   ArrowLeft,
   CheckCircle2,
+  FlaskConical,
   FolderUp,
   Layers,
   Plus,
@@ -30,16 +31,39 @@ import {
 } from 'lucide-react';
 import { Link } from 'react-router';
 import { DraftRunWatch } from '@/components/DraftRunWatch';
-import { Failed, Loading, Nothing, Panel, StatusBadge } from '@/components/ui';
+import { ExternalLink, Failed, Loading, Nothing, Panel, StatusBadge } from '@/components/ui';
 import { formatDiffValue, safeRelativeChangeUrl } from '@/lib/assistant';
 import { buildQuickConfirmPayload } from '@/lib/quick-edit-payloads';
 import type { PendingDraftProposal } from '../../../shared/assistant-types';
 import type {
+  BenchmarkRunStatusResponse,
   BenchmarkSuiteSummary,
   BenchmarkSuitesResponse,
   CustomTaskEntry,
+  ParsedGenerateSummary,
   StagedBenchmarkTaskSummary,
 } from '../../../shared/benchmark-types';
+
+const ACTIVE_PROOF_STATES = new Set(['QUEUED', 'PENDING', 'RUNNING', 'BLOCKED', 'TERMINATING', 'WAITING']);
+
+const PROVE_PLAIN_DESCRIPTION = "Runs the task's reference and empty solutions in a Sandbox; no model calls";
+
+interface PendingProveRequest {
+  payload: { stagingId: string; taskSlug?: string } | { taskRepo: string; taskSlug: string };
+  busyKey: string;
+  taskLabel: string;
+}
+
+interface ActiveProofRun {
+  runId: number;
+  proofId: string;
+  taskSlug: string;
+  state: string;
+  result: string | null;
+  url: string | null;
+  summary: ParsedGenerateSummary | null;
+  error: string | null;
+}
 
 type SuiteDestinationMode = 'general' | 'targeted' | 'standalone';
 
@@ -117,6 +141,11 @@ export function BenchmarkTaskUploadPanel() {
   const [launched, setLaunched] = useState<QuickConfirmResponse | null>(null);
   const [uploadDialogOpen, setUploadDialogOpen] = useState(false);
 
+  const [provePending, setProvePending] = useState<PendingProveRequest | null>(null);
+  const [proveBusyKey, setProveBusyKey] = useState<string | null>(null);
+  const [proveError, setProveError] = useState<string | null>(null);
+  const [proveRun, setProveRun] = useState<ActiveProofRun | null>(null);
+
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const zipInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -145,6 +174,40 @@ export function BenchmarkTaskUploadPanel() {
   useEffect(() => {
     void loadSuites();
   }, [loadSuites]);
+
+  useEffect(() => {
+    if (!proveRun || !ACTIVE_PROOF_STATES.has(proveRun.state)) return;
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      void (async () => {
+        try {
+          const r = await fetch(`/api/cc/benchmarks/runs/${proveRun.runId}`);
+          const raw = (await r.json().catch(() => null)) as BenchmarkRunStatusResponse | null;
+          if (cancelled || !r.ok || !raw) return;
+          const done = !ACTIVE_PROOF_STATES.has(raw.state);
+          setProveRun((prev) =>
+            prev && prev.runId === proveRun.runId
+              ? {
+                  ...prev,
+                  state: raw.state,
+                  result: raw.result,
+                  url: raw.url ?? prev.url,
+                  summary: raw.generateSummary ?? prev.summary,
+                  error: raw.error ?? prev.error,
+                }
+              : prev
+          );
+          if (done) void loadSuites();
+        } catch {
+          // Keep last known status; user can Refresh suites manually.
+        }
+      })();
+    }, 3000);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [proveRun, loadSuites]);
 
   const activeEnvSuiteName = useMemo(
     () => (suitesRes ? suiteNameFromEnvPath(suitesRes.activeEvalSuite) : null),
@@ -303,6 +366,48 @@ export function BenchmarkTaskUploadPanel() {
       detachFromSuites: 'all',
       note: `Remove custom benchmark task ${task.taskRepo}/${task.taskSlug}`,
     });
+  };
+
+  const handleProveUploaded = async (
+    payload: { stagingId: string; taskSlug?: string } | { taskRepo: string; taskSlug: string },
+    busyKey: string
+  ) => {
+    setProveBusyKey(busyKey);
+    setProveError(null);
+    try {
+      const r = await fetch('/api/cc/benchmarks/prove-uploaded', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-CC-Action': 'prove-uploaded',
+        },
+        body: JSON.stringify(payload),
+      });
+      const raw = (await r.json().catch(() => null)) as {
+        run?: number;
+        proofId?: string;
+        taskSlug?: string;
+        error?: string;
+      } | null;
+      if (!r.ok || typeof raw?.run !== 'number' || typeof raw?.proofId !== 'string') {
+        setProveError(raw?.error ?? `Could not start proof run (HTTP ${r.status}).`);
+        return;
+      }
+      setProveRun({
+        runId: raw.run,
+        proofId: raw.proofId,
+        taskSlug: raw.taskSlug ?? ('taskSlug' in payload && payload.taskSlug ? payload.taskSlug : 'task'),
+        state: 'RUNNING',
+        result: null,
+        url: null,
+        summary: null,
+        error: null,
+      });
+    } catch (e) {
+      setProveError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setProveBusyKey(null);
+    }
   };
 
   const handleConfirmProposal = async () => {
@@ -492,14 +597,17 @@ export function BenchmarkTaskUploadPanel() {
                     <div className="font-semibold text-foreground">
                       Staged: <code>{staged.taskName ?? `${staged.suggestedRepo}/${staged.suggestedSlug}`}</code>
                     </div>
-                    <div className="text-muted-foreground">
-                      {staged.files.length} UTF-8 files · {(staged.totalBytes / 1024).toFixed(1)} KiB · checksum{' '}
-                      <code className="font-mono">{staged.taskChecksum.slice(0, 12)}</code>
-                      {staged.hasMetricsJson ? ' · includes tests/metrics.json' : ''}
-                      {staged.usesFromSessionTemplate ? ' · from-session template' : ''}
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-muted-foreground">
+                      <span>{staged.files.length} UTF-8 files</span>
+                      <span>{(staged.totalBytes / 1024).toFixed(1)} KiB</span>
+                      <span>
+                        checksum <code className="font-mono">{staged.taskChecksum.slice(0, 12)}</code>
+                      </span>
+                      {staged.hasMetricsJson && <span>includes tests/metrics.json</span>}
+                      {staged.usesFromSessionTemplate && <span>from-session template</span>}
                     </div>
                   </div>
-                  <Badge variant="outline" className="text-[11px]">
+                  <Badge variant="outline" className="text-xs">
                     Not proven yet (static scan only)
                   </Badge>
                 </div>
@@ -727,7 +835,27 @@ export function BenchmarkTaskUploadPanel() {
                   <span>Overwrite if this custom task path already exists in installed inputs</span>
                 </label>
 
-                <div className="flex items-center justify-end gap-2">
+                <div className="flex flex-wrap items-center justify-end gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    data-testid="prove-staged-task-btn"
+                    title={PROVE_PLAIN_DESCRIPTION}
+                    disabled={proveBusyKey !== null || previewBusy}
+                    onClick={() =>
+                      setProvePending({
+                        payload: {
+                          stagingId: staged.stagingId,
+                          taskSlug: taskSlug.trim() || staged.suggestedSlug,
+                        },
+                        busyKey: `staged:${staged.stagingId}`,
+                        taskLabel: taskSlug.trim() || staged.suggestedSlug,
+                      })
+                    }
+                  >
+                    <FlaskConical className="size-3.5 mr-1.5" aria-hidden="true" />
+                    {proveBusyKey === `staged:${staged.stagingId}` ? 'Starting proof…' : 'Prove'}
+                  </Button>
                   <Button
                     type="button"
                     disabled={
@@ -744,7 +872,58 @@ export function BenchmarkTaskUploadPanel() {
               </div>
             )}
 
+            {uploadDialogOpen && proveError && <Failed title="Prove refused" error={proveError} />}
+            {uploadDialogOpen && proveRun && (
+              <div
+                data-testid="prove-uploaded-dialog-status"
+                className="rounded-lg border border-border bg-muted/25 px-3.5 py-2.5 text-xs space-y-1"
+              >
+                <div className="font-medium text-foreground">
+                  Started proof run <code className="font-mono">{proveRun.runId}</code> ({proveRun.proofId}) via{' '}
+                  <code>cap-benchmark-generate</code> (<code>mode=prove_uploaded</code>)
+                </div>
+                {proveRun.url && <ExternalLink href={proveRun.url}>Open Databricks Job run</ExternalLink>}
+              </div>
+            )}
             {uploadDialogOpen && renderProposalStatus()}
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* ---- Prove confirmation dialog ---- */}
+      <Dialog
+        open={provePending !== null}
+        onOpenChange={(open) => {
+          if (!open) setProvePending(null);
+        }}
+      >
+        <DialogContent className="sm:max-w-md" data-testid="prove-confirm-dialog">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <FlaskConical className="size-4 text-primary" aria-hidden="true" />
+              <span>Prove {provePending?.taskLabel ?? 'task'}</span>
+            </DialogTitle>
+            <DialogDescription>{PROVE_PLAIN_DESCRIPTION}.</DialogDescription>
+          </DialogHeader>
+          <div className="flex items-center justify-end gap-2 pt-2">
+            <Button type="button" variant="outline" size="sm" onClick={() => setProvePending(null)}>
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              variant="default"
+              size="sm"
+              data-testid="prove-confirm-submit"
+              disabled={proveBusyKey !== null || !provePending}
+              onClick={() => {
+                if (!provePending) return;
+                const req = provePending;
+                setProvePending(null);
+                void handleProveUploaded(req.payload, req.busyKey);
+              }}
+            >
+              Start proof
+            </Button>
           </div>
         </DialogContent>
       </Dialog>
@@ -760,6 +939,7 @@ export function BenchmarkTaskUploadPanel() {
           <div className="flex items-center gap-1.5">
             <Button
               type="button"
+              variant="outline"
               size="sm"
               data-testid="open-upload-task-dialog"
               onClick={() => setUploadDialogOpen(true)}
@@ -776,6 +956,43 @@ export function BenchmarkTaskUploadPanel() {
       >
         <div className="space-y-4">
           {!uploadDialogOpen && renderProposalStatus()}
+          {proveError && <Failed title="Prove refused" error={proveError} />}
+          {proveRun && (
+            <div
+              data-testid="prove-uploaded-status"
+              className="rounded-lg border border-border bg-muted/25 px-3.5 py-2.5 text-xs space-y-1"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="font-medium text-foreground">
+                  Uploaded task proof: <code className="font-mono">{proveRun.taskSlug}</code>{' '}
+                  <span className="font-mono text-muted-foreground">({proveRun.proofId})</span>
+                </div>
+                <StatusBadge
+                  tone={
+                    proveRun.summary?.proofPassed
+                      ? 'good'
+                      : proveRun.error || (proveRun.result && proveRun.result !== 'SUCCESS')
+                        ? 'bad'
+                        : 'neutral'
+                  }
+                >
+                  {proveRun.summary?.proofPassed
+                    ? 'Proof passed'
+                    : proveRun.result
+                      ? `${proveRun.state} (${proveRun.result})`
+                      : proveRun.state}
+                </StatusBadge>
+              </div>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-muted-foreground">
+                <span>
+                  Job <code>cap-benchmark-generate</code> (<code>mode=prove_uploaded</code>), run{' '}
+                  <code className="font-mono text-foreground">{proveRun.runId}</code>
+                </span>
+                {proveRun.url && <ExternalLink href={proveRun.url}>Open Databricks Job run</ExternalLink>}
+              </div>
+              {proveRun.error && <div className="text-destructive">{proveRun.error}</div>}
+            </div>
+          )}
           {suitesLoading ? (
             <Loading rows={3} />
           ) : suitesError ? (
@@ -878,8 +1095,8 @@ export function BenchmarkTaskUploadPanel() {
                             ) : (
                               <div className="space-y-0.5">
                                 <StatusBadge tone="warn">Not proven</StatusBadge>
-                                <div className="text-[10px] text-muted-foreground">
-                                  oracle {task.oraclePassed ? 'pass' : 'missing'} · nop{' '}
+                                <div className="text-xs text-muted-foreground">
+                                  oracle {task.oraclePassed ? 'pass' : 'missing'}, nop{' '}
                                   {task.nopFailed ? 'fail' : 'missing'}
                                 </div>
                               </div>
@@ -899,7 +1116,7 @@ export function BenchmarkTaskUploadPanel() {
                                       type="button"
                                       size="sm"
                                       variant={included ? 'secondary' : 'outline'}
-                                      className="h-auto min-h-6 py-1 px-2 text-[11px] font-mono whitespace-normal break-words [overflow-wrap:anywhere] shrink min-w-0 max-w-full text-left"
+                                      className="h-auto min-h-6 py-1 px-2 text-xs font-mono whitespace-normal break-words [overflow-wrap:anywhere] shrink min-w-0 max-w-full text-left"
                                       disabled={previewBusy || isLastInActive}
                                       title={
                                         isLastInActive
@@ -918,16 +1135,38 @@ export function BenchmarkTaskUploadPanel() {
                             </div>
                           </TableCell>
                           <TableCell className="pl-3 text-right whitespace-nowrap align-middle">
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant="outline"
-                              disabled={previewBusy}
-                              onClick={() => void handleRemoveTask(task)}
-                            >
-                              <Trash2 className="size-3.5 mr-1" />
-                              Remove task
-                            </Button>
+                            <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                              {task.proofStatus !== 'proven' && (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="outline"
+                                  data-testid={`prove-task-${task.taskSlug}`}
+                                  disabled={proveBusyKey !== null || previewBusy}
+                                  title={PROVE_PLAIN_DESCRIPTION}
+                                  onClick={() =>
+                                    setProvePending({
+                                      payload: { taskRepo: task.taskRepo, taskSlug: task.taskSlug },
+                                      busyKey: `task:${task.taskRelPath}`,
+                                      taskLabel: task.taskName ?? task.taskSlug,
+                                    })
+                                  }
+                                >
+                                  <FlaskConical className="size-3.5 mr-1" aria-hidden="true" />
+                                  {proveBusyKey === `task:${task.taskRelPath}` ? 'Proving…' : 'Prove'}
+                                </Button>
+                              )}
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                disabled={previewBusy}
+                                onClick={() => void handleRemoveTask(task)}
+                              >
+                                <Trash2 className="size-3.5 mr-1" />
+                                Remove task
+                              </Button>
+                            </div>
                           </TableCell>
                         </TableRow>
                       ))}

@@ -1,0 +1,549 @@
+import { Badge, Button } from '@databricks/appkit-ui/react';
+import { ArrowLeft, Award, FlaskConical } from 'lucide-react';
+import { KitStat, KitStatStrip } from '@/components/kit';
+import { StatusBadge } from '@/components/ui';
+import {
+  IntegrityReviewIncompleteBadge,
+  IntegrityReviewIncompleteCallout,
+  ReviewProvenancePill,
+} from '@/components/Wp38AuditPanels';
+import {
+  ago,
+  costPerPass,
+  count,
+  durationSec,
+  escapeInvisibleChars,
+  gateVerdict,
+  n,
+  pct,
+  reasonLines,
+  shortModel,
+  utc,
+  type Tone,
+} from '@/lib/format';
+import { formatSignedPtsOneDecimal, hasMixedBasis } from '@/lib/value-headline';
+import type { MeasurementGroupSummary } from '../../../shared/measurement-group';
+
+export interface MeasurementDetailRow {
+  run_id: string;
+  harness: string | null;
+  model: string | null;
+  variant: string | null;
+  suite: string | null;
+  trigger: string | null;
+  verdict: string | null;
+  reasons: string | readonly unknown[] | null;
+  mde: number | null;
+  pass_at_1: number | null;
+  baseline_pass_at_1: number | null;
+  delta: number | null;
+  ci_low?: number | null;
+  ci_high?: number | null;
+  tasks?: number | null;
+  stable_tasks_broken?: readonly unknown[] | number | null;
+  valid_trials: number | null;
+  excluded_trials: number | null;
+  est_list_cost_per_success: number | null;
+  gated_at: string | null;
+  card_verdict: string | null;
+  card_better: string | null;
+  card_costs_more: string | null;
+  card_margin: string | null;
+  card_broken?: string | null;
+  card_broken_kinds?: string | null;
+  card_incomplete_kinds?: string | null;
+  card_review_provenance?: string | null;
+  card_comparison?: string | null;
+  card_arm?: string | null;
+  measurement_group?: string | null;
+  suite_role?: string | null;
+}
+
+export interface MeasurementDetailViewProps {
+  row: MeasurementDetailRow;
+  measurementGroup?: MeasurementGroupSummary | null;
+  latency?: { p50_sec: number | null; p95_sec: number | null; trial_count: number } | null;
+  metrics?: ReadonlyArray<{ metric_name: string; avg_score: number; trial_count: number }>;
+  promotable: boolean;
+  canMeasureAgain: boolean;
+  onBack: () => void;
+  onMeasureAgain: () => void;
+  onProposeChange: () => void;
+}
+
+function formatPtsLabel(pts: number): string {
+  const rounded = Math.round(pts);
+  if (rounded > 0) return `+${rounded}`;
+  return String(rounded);
+}
+
+function formatSignedPtsDelta(delta: number | null | undefined): string | null {
+  const x = n(delta);
+  if (x === null) return null;
+  const pts = Math.round(x * 100);
+  if (pts > 0) return `+${pts} pts`;
+  if (pts < 0) return `−${Math.abs(pts)} pts`;
+  return '0 pts';
+}
+
+function buildGroupLeadSummary(group: MeasurementGroupSummary): {
+  statusLabel: string;
+  tone: Tone;
+  headline: string;
+} {
+  let statusLabel: string;
+  let tone: Tone;
+  let detail: string | null = null;
+
+  switch (group.status) {
+    case 'approve':
+      statusLabel = 'Approve-eligible';
+      tone = 'good';
+      detail = 'meets pre-registered approval rule';
+      break;
+    case 'blocked':
+      statusLabel = 'Blocked';
+      tone = 'bad';
+      if (
+        group.guardChild &&
+        (group.guardChild.rung === 'worse' ||
+          group.guardChild.rung === 'broken' ||
+          group.guardChild.rung === 'no_baseline' ||
+          group.guardChild.rung === 'unknown')
+      ) {
+        detail = `guard reads ${group.guardChild.rungLabel}`;
+      } else if (group.diagnosticChild?.integrityBroken) {
+        detail = `diagnostic reads ${group.diagnosticChild.rungLabel}`;
+      } else if (group.valueChild && (group.valueChild.rung === 'worse' || group.valueChild.rung === 'broken')) {
+        detail = `value reads ${group.valueChild.rungLabel}`;
+      } else if (group.blockingReasons.length > 0) {
+        detail = group.blockingReasons[0];
+      }
+      break;
+    case 'incomplete':
+      statusLabel = 'Incomplete';
+      tone = 'bad';
+      detail = group.partialLaunchNotice ?? 'incomplete child suite';
+      break;
+    case 'running':
+      statusLabel = 'Waiting';
+      tone = 'neutral';
+      detail =
+        group.runningRoles.length > 0
+          ? `waiting for ${group.runningRoles.join(', ')}`
+          : 'waiting for group roster';
+      break;
+    case 'no_decision':
+      statusLabel = 'No decision';
+      tone = 'warn';
+      detail = group.valueChild ? `value reads ${group.valueChild.rungLabel}` : 'no value suite recorded';
+      break;
+  }
+
+  const safeGroupId = escapeInvisibleChars(group.groupId);
+  const headline = detail
+    ? `Part of ${safeGroupId}: ${statusLabel} (${escapeInvisibleChars(detail)}).`
+    : `Part of ${safeGroupId}: ${statusLabel}.`;
+
+  return { statusLabel, tone, headline };
+}
+
+function verdictHeadline(rung: string): string {
+  switch (rung) {
+    case 'better':
+    case 'improvement':
+      return 'Measured better than baseline.';
+    case 'safe':
+      return 'Safe to ship. Not proven better.';
+    case 'no_breakage':
+      return 'No breakage detected.';
+    case 'inconclusive':
+      return 'Inconclusive — cannot confirm safety yet.';
+    case 'worse':
+    case 'regression':
+      return 'Worse than baseline.';
+    case 'broken':
+      return 'Broken — blocked from approval.';
+    case 'incomplete':
+      return 'Incomplete — cannot be approved yet.';
+    case 'no_baseline':
+      return 'No baseline to compare against yet.';
+    default:
+      return 'Evaluation verdict recorded.';
+  }
+}
+
+export function buildVerdictExplanation(opts: {
+  rung: string;
+  ciLowPts: number | null;
+  ciHighPts: number | null;
+  marginPts: number | null;
+  reasons: string[];
+}): string {
+  const { rung, ciLowPts, ciHighPts, marginPts, reasons } = opts;
+  if (ciLowPts !== null && ciHighPts !== null) {
+    const lowStr = formatPtsLabel(ciLowPts);
+    const highStr = formatPtsLabel(ciHighPts);
+    if (rung === 'safe' && marginPts !== null) {
+      const roundedMargin = Math.round(marginPts);
+      if (ciHighPts >= 0) {
+        return `Pass rate did not drop beyond the ${roundedMargin}-point safety margin. The 95% interval spans ${lowStr} to ${highStr} points, which includes zero.`;
+      }
+      return `Pass rate did not drop beyond the ${roundedMargin}-point safety margin. The 95% interval spans ${lowStr} to ${highStr} points: below zero, but not as low as the ${roundedMargin}-point margin.`;
+    }
+    if (rung === 'better' || rung === 'improvement') {
+      return `The 95% interval spans ${lowStr} to ${highStr} points, staying entirely above zero.`;
+    }
+    if (rung === 'worse' || rung === 'regression') {
+      return `The 95% interval spans ${lowStr} to ${highStr} points, falling below the allowed safety threshold.`;
+    }
+    if (rung === 'inconclusive' && marginPts !== null) {
+      return `The 95% interval spans ${lowStr} to ${highStr} points, which still crosses the -${Math.round(marginPts)}-point safety margin.`;
+    }
+    return `The 95% interval spans ${lowStr} to ${highStr} points.`;
+  }
+  if (reasons.length > 0) return reasons[0];
+  return 'Inspect the gate details and trial counts below for full context.';
+}
+
+function MeasurementIntervalFigure({
+  ciLow,
+  ciHigh,
+  margin,
+}: {
+  ciLow: number | null;
+  ciHigh: number | null;
+  margin: number | null;
+}) {
+  if (ciLow === null || ciHigh === null || !Number.isFinite(ciLow) || !Number.isFinite(ciHigh)) {
+    return (
+      <div
+        data-testid="measurement-interval-missing"
+        className="rounded-lg border border-rule bg-muted/25 px-4 py-3 text-xs text-muted-foreground"
+      >
+        No 95% confidence interval recorded for this run.
+      </div>
+    );
+  }
+
+  const lowPts = ciLow * 100;
+  const highPts = ciHigh * 100;
+  const marginPts = margin !== null && Number.isFinite(margin) && margin > 0 ? margin * 100 : null;
+
+  const maxAbs = Math.max(20, Math.ceil(Math.max(Math.abs(lowPts), Math.abs(highPts), marginPts ?? 0) / 10) * 10);
+  const toPct = (pts: number) => Math.max(0, Math.min(100, ((pts + maxAbs) / (2 * maxAbs)) * 100));
+
+  const barLeft = toPct(Math.min(lowPts, highPts));
+  const barRight = toPct(Math.max(lowPts, highPts));
+  const barWidth = Math.max(2, barRight - barLeft);
+  const zeroPos = toPct(0);
+  const marginPos = marginPts !== null ? toPct(-marginPts) : null;
+
+  return (
+    <div data-testid="measurement-interval-chart" className="space-y-2 min-w-0">
+      <div className="text-xs font-medium text-muted-foreground">Change in pass rate, candidate minus current</div>
+
+      {/* Endpoint labels above bar */}
+      <div className="relative h-5 text-xs font-mono font-medium text-foreground tabular-nums">
+        <span
+          className="absolute -translate-x-1/2 whitespace-nowrap"
+          style={{ left: `${barLeft}%` }}
+        >
+          {formatPtsLabel(lowPts)}
+        </span>
+        <span
+          className="absolute -translate-x-1/2 whitespace-nowrap"
+          style={{ left: `${barRight}%` }}
+        >
+          {formatPtsLabel(highPts)}
+        </span>
+      </div>
+
+      {/* Track with safety margin tick, zero tick, and interval bar */}
+      <div className="relative h-7 rounded-md border border-rule bg-muted/40 overflow-hidden">
+        {marginPos !== null && (
+          <div
+            aria-hidden="true"
+            className="absolute inset-y-0 border-l-2 border-dashed border-destructive"
+            style={{ left: `${marginPos}%` }}
+          />
+        )}
+        <div
+          aria-hidden="true"
+          className="absolute inset-y-0 w-px bg-foreground"
+          style={{ left: `${zeroPos}%` }}
+        />
+        <div
+          aria-label={`95% confidence interval ${formatPtsLabel(lowPts)} to ${formatPtsLabel(highPts)} points`}
+          className="absolute top-1.5 bottom-1.5 rounded-full bg-primary"
+          style={{ left: `${barLeft}%`, width: `${barWidth}%` }}
+        />
+      </div>
+
+      {/* Axis ticks below track */}
+      <div className="relative h-5 text-xs font-mono text-muted-foreground tabular-nums">
+        <span className="absolute left-0">-{maxAbs}</span>
+        {marginPos !== null && marginPts !== null && (
+          <span
+            className="absolute -translate-x-1/2 whitespace-nowrap text-destructive font-sans font-medium"
+            style={{ left: `${marginPos}%` }}
+          >
+            -{Math.round(marginPts)} margin
+          </span>
+        )}
+        <span className="absolute -translate-x-1/2 text-foreground" style={{ left: `${zeroPos}%` }}>
+          0
+        </span>
+        <span className="absolute right-0">+{maxAbs}</span>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Kit §9.4 Measurement detail view (`board-evals-measurement.png`):
+ * - `< All measurements` back button, plain title, Measure again (outline) + Propose this change (navy).
+ * - Verdict card: chips + plain sentence + paragraph on left; 95% interval range bar on right.
+ * - Three-stat strip (Tasks run, Valid trials, Excluded trials).
+ * - Real gate reasons, latency, list cost, and report-only metrics.
+ */
+export function MeasurementDetailView({
+  row,
+  measurementGroup = null,
+  latency,
+  metrics = [],
+  promotable,
+  canMeasureAgain,
+  onBack,
+  onMeasureAgain,
+  onProposeChange,
+}: MeasurementDetailViewProps) {
+  const v = gateVerdict(row);
+  const reasons = reasonLines(row.reasons);
+  const suiteLabel = (row.suite ?? '').replace(/^suites\//, '') || 'default suite';
+  const modelLabel = shortModel(row.model);
+  const ciLow = n(row.ci_low);
+  const ciHigh = n(row.ci_high);
+  const margin = n(row.card_margin);
+  const mixed = hasMixedBasis(row.pass_at_1, row.baseline_pass_at_1, row.delta);
+  const deltaPtsLabel = formatSignedPtsDelta(row.delta);
+
+  const title = row.variant
+    ? `${modelLabel} (${row.variant}) on ${suiteLabel}`
+    : `${modelLabel} on ${suiteLabel}`;
+
+  const groupLead = measurementGroup ? buildGroupLeadSummary(measurementGroup) : null;
+  const fallbackGroupId = !groupLead && row.measurement_group?.trim() ? escapeInvisibleChars(row.measurement_group.trim()) : null;
+  const childRole =
+    measurementGroup?.children.find((c) => c.runId === row.run_id)?.role ??
+    (row.suite_role?.trim() ? row.suite_role.trim() : null);
+  const canPropose = promotable && (!measurementGroup || measurementGroup.canApprove);
+
+  const headline = verdictHeadline(v.rung);
+  const explanation = buildVerdictExplanation({
+    rung: v.rung,
+    ciLowPts: ciLow !== null ? ciLow * 100 : null,
+    ciHighPts: ciHigh !== null ? ciHigh * 100 : null,
+    marginPts: margin !== null ? margin * 100 : null,
+    reasons,
+  });
+
+  const stableBrokenCount = Array.isArray(row.stable_tasks_broken)
+    ? row.stable_tasks_broken.length
+    : typeof row.stable_tasks_broken === 'number' && Number.isFinite(row.stable_tasks_broken)
+      ? row.stable_tasks_broken
+      : 0;
+
+  return (
+    <div className="min-w-0 max-w-full space-y-5" data-testid="measurement-detail-view">
+      <div>
+        <button
+          type="button"
+          onClick={onBack}
+          data-testid="measurement-detail-back"
+          className="inline-flex items-center gap-1.5 text-xs font-medium text-link underline-offset-4 hover:underline cursor-pointer"
+        >
+          <ArrowLeft className="size-3.5" aria-hidden="true" />
+          <span>All measurements</span>
+        </button>
+      </div>
+
+      {/* Header: plain title + Measure again (outline) + Propose this change (navy) */}
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div className="min-w-0 space-y-1">
+          <h2 className="text-xl font-semibold tracking-tight text-foreground break-words">{title}</h2>
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+            <span>
+              Harness <span className="font-medium text-foreground">{row.harness ?? '—'}</span>
+            </span>
+            <span>
+              Run <span className="font-mono text-foreground">{row.run_id}</span>
+            </span>
+            {row.gated_at && (
+              <span title={utc(row.gated_at)}>Gated {ago(row.gated_at)}</span>
+            )}
+          </div>
+        </div>
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
+          {canMeasureAgain && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              data-testid="measurement-detail-measure-again"
+              onClick={onMeasureAgain}
+            >
+              <FlaskConical className="size-3.5 mr-1.5" aria-hidden="true" />
+              Measure again
+            </Button>
+          )}
+          {canPropose && (
+            <Button
+              type="button"
+              variant="default"
+              size="sm"
+              data-testid="measurement-detail-propose"
+              onClick={onProposeChange}
+            >
+              <Award className="size-3.5 mr-1.5" aria-hidden="true" />
+              Propose this change
+            </Button>
+          )}
+        </div>
+      </div>
+
+      {/* Verdict & interval figure card */}
+      <section className="rounded-xl border border-border bg-card p-5 space-y-4">
+        {groupLead ? (
+          <div
+            data-testid="measurement-detail-group-status"
+            className="flex flex-wrap items-center gap-2.5 border-b border-rule pb-3"
+          >
+            <StatusBadge tone={groupLead.tone}>{groupLead.statusLabel}</StatusBadge>
+            <p className="text-sm font-semibold text-foreground break-words">{groupLead.headline}</p>
+          </div>
+        ) : fallbackGroupId ? (
+          <div
+            data-testid="measurement-detail-group-status"
+            className="flex flex-wrap items-center gap-2.5 border-b border-rule pb-3"
+          >
+            <StatusBadge tone="neutral">Group member</StatusBadge>
+            <p className="text-sm font-semibold text-foreground break-words">
+              Part of {fallbackGroupId}: group status not loaded yet.
+            </p>
+          </div>
+        ) : null}
+
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-center">
+          <div className="lg:col-span-6 space-y-2.5 min-w-0">
+            {(groupLead || fallbackGroupId) && (
+              <div className="text-xs font-medium text-muted-foreground" data-testid="measurement-detail-child-label">
+                Child suite verdict{childRole ? ` (${childRole} suite)` : ''}
+              </div>
+            )}
+            <div className="flex flex-wrap items-center gap-2">
+              <StatusBadge tone={v.tone}>{v.label}</StatusBadge>
+              <IntegrityReviewIncompleteBadge cardIncompleteKinds={row.card_incomplete_kinds} rung={v.rung} />
+              {v.rung === 'safe' && (
+                <Badge variant="outline" className="text-xs">
+                  Not a proven gain
+                </Badge>
+              )}
+              {v.costsMore && <StatusBadge tone="warn">Costs more</StatusBadge>}
+            </div>
+            {row.card_review_provenance && (
+              <div>
+                <ReviewProvenancePill provenance={row.card_review_provenance} />
+              </div>
+            )}
+            <IntegrityReviewIncompleteCallout cardIncompleteKinds={row.card_incomplete_kinds} rung={v.rung} />
+            <h3 className="text-lg font-semibold leading-snug text-foreground">{headline}</h3>
+            <p className="text-xs leading-relaxed text-muted-foreground break-words">{explanation}</p>
+          </div>
+
+          <div className="lg:col-span-6 min-w-0">
+            <MeasurementIntervalFigure ciLow={ciLow} ciHigh={ciHigh} margin={margin} />
+          </div>
+        </div>
+      </section>
+
+      {/* Three-stat strip */}
+      <KitStatStrip>
+        <KitStat
+          label="Tasks run"
+          value={row.tasks !== null && row.tasks !== undefined ? count(row.tasks) : undefined}
+          unknown={row.tasks === null || row.tasks === undefined}
+          comparison={stableBrokenCount > 0 ? `${count(stableBrokenCount)} stable broken` : undefined}
+          tone={stableBrokenCount > 0 ? 'bad' : 'neutral'}
+        />
+        <KitStat
+          label="Valid trials"
+          value={count(row.valid_trials)}
+          comparison={
+            mixed && row.delta !== null
+              ? `Delta ${formatSignedPtsOneDecimal(row.delta)} (per-task mean)`
+              : row.pass_at_1 !== null
+                ? deltaPtsLabel !== null
+                  ? `pass@1 ${pct(row.pass_at_1)}, ${deltaPtsLabel} vs baseline`
+                  : `pass@1 ${pct(row.pass_at_1)}`
+                : undefined
+          }
+        />
+        <KitStat
+          label="Excluded trials"
+          value={count(row.excluded_trials)}
+          tone={(row.excluded_trials ?? 0) > 0 ? 'warn' : 'neutral'}
+          comparison={`Est. list cost / pass: ${costPerPass(row.est_list_cost_per_success)}`}
+        />
+      </KitStatStrip>
+
+      {/* Real latency, custom metrics, and gate reasons */}
+      <section className="rounded-xl border border-border bg-card p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-rule pb-3">
+          <h3 className="text-sm font-semibold text-foreground">Measurement details</h3>
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
+            <span>
+              Latency (p50 / p95):{' '}
+              <span className="font-mono text-foreground">
+                {latency ? `${durationSec(latency.p50_sec)} / ${durationSec(latency.p95_sec)}` : '—'}
+              </span>
+            </span>
+            <span>
+              List cost / solved task:{' '}
+              <span className="font-mono text-foreground">{costPerPass(row.est_list_cost_per_success)}</span>
+            </span>
+          </div>
+        </div>
+
+        {metrics.length > 0 && (
+          <div className="space-y-1.5">
+            <div className="text-xs font-medium text-foreground">Custom metrics (report-only)</div>
+            <div className="flex flex-wrap gap-2">
+              {metrics.map((m) => (
+                <Badge key={m.metric_name} variant="outline" className="font-mono text-xs">
+                  metric.{m.metric_name}: {pct(m.avg_score)} (n={m.trial_count})
+                </Badge>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {reasons.length > 0 || v.costsMore ? (
+          <div className="space-y-1.5">
+            <div className="text-xs font-medium text-foreground">Gate notes</div>
+            <ul className="list-disc pl-5 space-y-1 text-xs text-muted-foreground">
+              {reasons.map((line) => (
+                <li key={line} className="break-words">
+                  {line}
+                </li>
+              ))}
+              {v.costsMore && <li className="break-words">{v.costsMore}</li>}
+            </ul>
+          </div>
+        ) : (
+          <p className="text-xs text-muted-foreground">No additional gate warnings or notes recorded for this run.</p>
+        )}
+      </section>
+    </div>
+  );
+}

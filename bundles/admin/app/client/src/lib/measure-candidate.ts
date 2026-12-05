@@ -44,6 +44,43 @@ export function ucSkillFqnToFolder(raw: string): string {
   return trimmed;
 }
 
+export interface CodexModelCheckRow {
+  shortName: string;
+  isAdminOnly?: boolean;
+  killed?: boolean;
+  healthStatus?: 'live' | 'killed' | 'config_only' | 'uc_only' | 'unknown';
+  live?: { apiTypes?: string[] } | null;
+  listedInHarnesses?: string[];
+}
+
+/**
+ * Positive check for Claude Code 2-arm candidate model services:
+ * only live, non-admin, non-killed, non-unknown services whose Unity Catalog API types
+ * include the Anthropic messages API (`anthropic/v1/messages`) are eligible Claude Code candidates.
+ */
+export function isClaudeCodeCandidateModelRow(row: CodexModelCheckRow): boolean {
+  if (row.isAdminOnly || row.shortName === 'cap_assistant') return false;
+  if (row.killed || row.healthStatus === 'killed' || row.healthStatus === 'unknown') return false;
+  const apis = row.live?.apiTypes ?? [];
+  return apis.includes('anthropic/v1/messages');
+}
+
+/**
+ * Returns true when a model service is NOT an Anthropic messages API candidate for Claude Code
+ * (for example Codex `codex/v1/responses`, OpenAI chat completions, or services without Anthropic messages API).
+ */
+export function isCodexOnlyModelRow(row: CodexModelCheckRow): boolean {
+  const apis = row.live?.apiTypes ?? [];
+  if (apis.length > 0) {
+    return !apis.includes('anthropic/v1/messages');
+  }
+  const harnesses = row.listedInHarnesses ?? [];
+  if (harnesses.length > 0) {
+    return !harnesses.includes('CODING_AGENT_CLAUDE_CODE');
+  }
+  return row.shortName === 'coding_codex';
+}
+
 export function sanitizeCandidateArmName(rawName: string): string {
   const slug = rawName
     .toLowerCase()

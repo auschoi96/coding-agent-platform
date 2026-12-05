@@ -1,4 +1,5 @@
-import { Fragment, useMemo, useState } from 'react';
+import { Fragment, useEffect, useMemo, useState } from 'react';
+import { Link, useSearchParams } from 'react-router';
 import {
   Badge,
   Button,
@@ -7,16 +8,18 @@ import {
   CardFooter,
   CardHeader,
   CardTitle,
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   Table,
   TableBody,
   TableCell,
   TableHead,
   TableHeader,
   TableRow,
-  Tabs,
-  TabsContent,
-  TabsList,
-  TabsTrigger,
   Tooltip,
   TooltipContent,
   TooltipTrigger,
@@ -27,13 +30,18 @@ import {
   ClipboardCheck,
   Compass,
   FileCheck2,
+  FlaskConical,
   HelpCircle,
+  Plus,
   Rocket,
   ShieldCheck,
   X,
 } from 'lucide-react';
+import { BenchmarkTaskUploadPanel } from '@/components/BenchmarkTaskUploadPanel';
 import { DraftRunWatch } from '@/components/DraftRunWatch';
 import { FailureClustersSection } from '@/components/FailureClustersSection';
+import { MeasureCandidateModal, type MeasureCandidateTarget } from '@/components/MeasureCandidateModal';
+import { MeasurementDetailView } from '@/components/MeasurementDetailView';
 import { MeasurementGroupCard } from '@/components/MeasurementGroupCard';
 import { ValueSuiteBuilderPanel } from '@/components/ValueSuiteBuilderPanel';
 import {
@@ -54,8 +62,14 @@ import {
 } from '@/components/ui';
 import type { DraftStartResponse } from '../../../shared/draft-types';
 import { extractMeasurementGroups } from '../../../shared/measurement-group';
+import type { PartsOverviewResponse } from '../../../shared/parts-types';
 import { PAGE_PLAIN_COPY } from '../../../shared/tour-content';
-import { NO_PARAMS, useCatalogParams, useKit, workspaceLink } from '@/lib/kit';
+import { NO_PARAMS, useCatalogParams, useJson, useKit, workspaceLink } from '@/lib/kit';
+import {
+  isClaudeCodeCandidateModelRow,
+  resolveInstalledHarnessDefaultModel,
+  type InstalledHarnessDefaults,
+} from '@/lib/measure-candidate';
 import { useSwrAnalyticsQuery, useSwrReviewQueue } from '@/lib/swr-query';
 import { cn } from '@/lib/utils';
 import { formatSignedPtsOneDecimal, formatVerdictBasisDetail, hasMixedBasis } from '@/lib/value-headline';
@@ -78,6 +92,28 @@ import {
   VERDICT_LEGEND,
 } from '@/lib/format';
 
+type EvalsSection = 'measurements' | 'suites' | 'runs';
+
+const EVALS_SECTIONS: ReadonlyArray<{ id: EvalsSection; label: string }> = [
+  { id: 'measurements', label: 'Measurements' },
+  { id: 'suites', label: 'Suites' },
+  { id: 'runs', label: 'Runs' },
+];
+
+function resolveEvalsSection(raw: string | null): EvalsSection {
+  if (raw === 'suites') return 'suites';
+  if (raw === 'runs') return 'runs';
+  return 'measurements';
+}
+
+function formatRunStatusLabel(state: string): string {
+  const lower = state.toLowerCase();
+  if (lower === 'success' || lower === 'succeeded') return 'Succeeded';
+  if (lower === 'failed' || lower === 'timedout' || lower === 'canceled' || lower === 'cancelled') return 'Failed';
+  if (lower.includes('running') || lower === 'pending' || lower === 'queued') return 'Running';
+  return state;
+}
+
 function JobRuns() {
   const kit = useKit();
   const { data, loading, error, asOf, refreshing, warming } = useSwrAnalyticsQuery('eval_runs', NO_PARAMS);
@@ -99,51 +135,55 @@ function JobRuns() {
         hint="Reading Job runs needs SELECT on system.lakeflow (docs/prerequisites.md)."
       >
         {(rows) => (
-          <Table>
-            <TableHeader>
-              <TableRow className="bg-muted/35 hover:bg-muted/35">
-                <TableHead className="pl-4">Job</TableHead>
-                <TableHead>Run</TableHead>
-                <TableHead>Trigger</TableHead>
-                <TableHead>Started</TableHead>
-                <TableHead>Duration</TableHead>
-                <TableHead className="pr-4">Result</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {rows.map((r) => {
-                const t = runTiming(r);
-                return (
-                  <TableRow key={r.run_id}>
-                    <TableCell className="pl-4 font-medium">
-                      <ExternalLink href={workspaceLink(kit, `/jobs/${r.job_id}`)}>{r.job_name}</ExternalLink>
-                    </TableCell>
-                    <TableCell className="font-mono text-xs">
-                      <ExternalLink href={workspaceLink(kit, `/jobs/${r.job_id}/runs/${r.run_id}`)}>
-                        {r.run_id}
-                      </ExternalLink>
-                    </TableCell>
-                    <TableCell className="text-muted-foreground">{r.trigger_type}</TableCell>
-                    <TableCell className="text-muted-foreground" title={utc(r.started_at)}>
-                      {ago(r.started_at)}
-                    </TableCell>
-                    <TableCell
-                      className="tabular-nums"
-                      title={t.note ? `last activity ${utc(r.last_seen_at)}` : undefined}
-                    >
-                      {t.duration}
-                    </TableCell>
-                    <TableCell className="pr-4">
-                      <StatusBadge tone={r.result_state ? conclusionTone(r.result_state) : 'neutral'}>
-                        {t.state}
-                      </StatusBadge>
-                      {t.note && <div className="text-xs text-muted-foreground mt-0.5">{t.note}</div>}
-                    </TableCell>
-                  </TableRow>
-                );
-              })}
-            </TableBody>
-          </Table>
+          <div className="w-full overflow-x-auto">
+            <Table data-testid="evals-job-runs-table">
+              <TableHeader>
+                <TableRow className="bg-muted/35 hover:bg-muted/35">
+                  <TableHead className="pl-4 text-xs">Started</TableHead>
+                  <TableHead className="text-xs">Type</TableHead>
+                  <TableHead className="text-xs">Target</TableHead>
+                  <TableHead className="text-xs">Status</TableHead>
+                  <TableHead className="pr-4 text-right text-xs">Duration</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {rows.map((r) => {
+                  const t = runTiming(r);
+                  const statusLabel = formatRunStatusLabel(t.state);
+                  return (
+                    <TableRow key={r.run_id}>
+                      <TableCell className="pl-4 text-xs text-muted-foreground whitespace-nowrap" title={utc(r.started_at)}>
+                        {ago(r.started_at)}
+                      </TableCell>
+                      <TableCell className="text-xs text-muted-foreground">{r.trigger_type}</TableCell>
+                      <TableCell className="text-xs space-y-0.5">
+                        <div className="font-medium text-foreground">
+                          <ExternalLink href={workspaceLink(kit, `/jobs/${r.job_id}`)}>{r.job_name}</ExternalLink>
+                        </div>
+                        <div className="font-mono text-xs text-muted-foreground">
+                          <ExternalLink href={workspaceLink(kit, `/jobs/${r.job_id}/runs/${r.run_id}`)}>
+                            run {r.run_id}
+                          </ExternalLink>
+                        </div>
+                      </TableCell>
+                      <TableCell className="text-xs">
+                        <StatusBadge tone={r.result_state ? conclusionTone(r.result_state) : 'neutral'}>
+                          {statusLabel}
+                        </StatusBadge>
+                        {t.note && <div className="text-xs text-muted-foreground mt-0.5">{t.note}</div>}
+                      </TableCell>
+                      <TableCell
+                        className="pr-4 text-right font-mono text-xs tabular-nums whitespace-nowrap"
+                        title={t.note ? `last activity ${utc(r.last_seen_at)}` : undefined}
+                      >
+                        {t.duration}
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
+          </div>
         )}
       </DataState>
     </Panel>
@@ -279,12 +319,17 @@ interface PromoteTarget {
 }
 
 export function EvalsPage() {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const activeSection = resolveEvalsSection(searchParams.get('section'));
+
   const params = useCatalogParams();
   const gate = useSwrAnalyticsQuery('gate_results', params);
   // Best-effort OBO read of PARTIAL_GROUP_LAUNCH audit rows: fails soft when viewer lacks SELECT on cap_obs.app_actions_v1.
   const partialLaunches = useSwrAnalyticsQuery('partial_group_launches', params);
   const latency = useSwrAnalyticsQuery('eval_arm_latency', params);
   const runMetrics = useSwrAnalyticsQuery('eval_run_metrics', params);
+  const partsRes = useJson<PartsOverviewResponse>('/api/cc/parts');
+
   const latencyByRun = useMemo(() => {
     const map = new Map<string, { p50_sec: number | null; p95_sec: number | null; trial_count: number }>();
     for (const row of latency.data ?? []) {
@@ -292,6 +337,7 @@ export function EvalsPage() {
     }
     return map;
   }, [latency.data]);
+
   const metricsByRun = useMemo(() => {
     const map = new Map<string, Array<{ metric_name: string; avg_score: number; trial_count: number }>>();
     for (const row of runMetrics.data ?? []) {
@@ -304,10 +350,12 @@ export function EvalsPage() {
     }
     return map;
   }, [runMetrics.data]);
+
   const latest = gate.data?.[0];
   const latestVerdict = latest ? gateVerdict(latest) : null;
   const latestReasons = latest ? reasonLines(latest.reasons) : [];
   const latestMissable = latest && latestVerdict ? missableDrop(latestVerdict.rung, latest.mde) : null;
+
   const partialLaunchByGroup = useMemo(() => {
     const map = new Map<string, string>();
     if (partialLaunches.error || !partialLaunches.data) return map;
@@ -318,10 +366,35 @@ export function EvalsPage() {
     }
     return map;
   }, [partialLaunches.data, partialLaunches.error]);
+
   const measurementGroups = useMemo(
     () => extractMeasurementGroups(gate.data ?? [], partialLaunchByGroup),
     [gate.data, partialLaunchByGroup]
   );
+
+  const runParam = searchParams.get('run')?.trim() || null;
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(runParam);
+  useEffect(() => {
+    setSelectedRunId(runParam);
+  }, [runParam]);
+
+  const openRunDetail = (runId: string) => {
+    setSelectedRunId(runId);
+    const nextParams = new URLSearchParams(searchParams);
+    nextParams.set('run', runId);
+    setSearchParams(nextParams, { replace: true });
+  };
+
+  const closeRunDetail = () => {
+    setSelectedRunId(null);
+    if (searchParams.has('run')) {
+      const nextParams = new URLSearchParams(searchParams);
+      nextParams.delete('run');
+      setSearchParams(nextParams, { replace: true });
+    }
+  };
+  const [newMeasurePickerOpen, setNewMeasurePickerOpen] = useState(false);
+  const [measureTarget, setMeasureTarget] = useState<MeasureCandidateTarget | null>(null);
 
   const [promoteTarget, setPromoteTarget] = useState<PromoteTarget | null>(null);
   const [promoteChangeId, setPromoteChangeId] = useState('');
@@ -331,6 +404,102 @@ export function EvalsPage() {
   const [promoteBusy, setPromoteBusy] = useState(false);
   const [promoteError, setPromoteError] = useState<{ message: string; nextAction: string | null } | null>(null);
   const [promoteRun, setPromoteRun] = useState<DraftStartResponse | null>(null);
+
+  const parts = partsRes.data;
+  const catalog = parts?.catalog || 'cap';
+  const targetEnv = parts?.target || 'prod';
+  const workspaceUrl = parts?.workspaceUrl || '';
+  const modelRows = useMemo(() => parts?.models?.rows ?? [], [parts]);
+  const publishedAgents = useMemo(
+    () =>
+      (parts?.harnesses?.enabledAgents ?? []).map((a) => ({
+        agent: a.agent,
+        models: a.modelServices,
+        defaults: a.defaultModels,
+      })),
+    [parts]
+  );
+
+  const installedHarnessDefaults: InstalledHarnessDefaults = useMemo(
+    () => ({
+      cap_harbor_regression: resolveInstalledHarnessDefaultModel({
+        jobKey: 'cap_harbor_regression',
+        enabledAgents: publishedAgents,
+        modelRows,
+        catalog,
+      }).fqn,
+      cap_harbor_codex: resolveInstalledHarnessDefaultModel({
+        jobKey: 'cap_harbor_codex',
+        enabledAgents: publishedAgents,
+        modelRows,
+        catalog,
+      }).fqn,
+    }),
+    [publishedAgents, modelRows, catalog]
+  );
+
+  const currentDefaultLiveModel = useMemo(() => {
+    const resolved = resolveInstalledHarnessDefaultModel({
+      jobKey: 'cap_harbor_regression',
+      enabledAgents: publishedAgents,
+      modelRows,
+      catalog,
+    });
+    return resolved.pricingDestinationModel ?? modelRows[0]?.pricingDestinationModel ?? null;
+  }, [publishedAgents, modelRows, catalog]);
+
+  // Positive check: only live, non-admin, non-killed, non-unknown services supporting
+  // the Anthropic messages API are eligible Claude Code 2-arm candidates.
+  const candidateModelOptions = useMemo(
+    () => modelRows.filter((r) => isClaudeCodeCandidateModelRow(r)),
+    [modelRows]
+  );
+  const excludedUnavailableModels = useMemo(
+    () =>
+      modelRows.filter(
+        (r) => !r.isAdminOnly && (r.killed || r.healthStatus === 'killed' || r.healthStatus === 'unknown')
+      ),
+    [modelRows]
+  );
+  const excludedIncompatibleModels = useMemo(
+    () =>
+      modelRows.filter(
+        (r) =>
+          !r.isAdminOnly &&
+          !r.killed &&
+          r.healthStatus !== 'killed' &&
+          r.healthStatus !== 'unknown' &&
+          !isClaudeCodeCandidateModelRow(r)
+      ),
+    [modelRows]
+  );
+  const candidateSkillOptions = useMemo(
+    () => (parts?.skills?.rows ?? []).filter((sk) => sk.inRepoOverlay),
+    [parts]
+  );
+  const candidateMcpOptions = useMemo(() => parts?.mcp?.rows ?? [], [parts]);
+
+  const defaultSuite = parts?.harnesses?.evalSuite ?? `envs/${targetEnv}/suites/own-work.yaml`;
+  const allowEvalLaunch = parts?.harnesses?.allowEvalLaunch ?? false;
+
+  const switchSection = (next: EvalsSection) => {
+    setSelectedRunId(null);
+    const nextParams = new URLSearchParams(searchParams);
+    nextParams.delete('run');
+    if (next === 'measurements') nextParams.delete('section');
+    else nextParams.set('section', next);
+    setSearchParams(nextParams, { replace: true });
+  };
+
+  const selectedRunRow = useMemo(
+    () => (selectedRunId ? ((gate.data ?? []).find((r) => r.run_id === selectedRunId) ?? null) : null),
+    [gate.data, selectedRunId]
+  );
+  const selectedRunGroup = useMemo(() => {
+    const groupId = selectedRunRow?.measurement_group?.trim();
+    if (!groupId) return null;
+    return measurementGroups.find((g) => g.groupId === groupId) ?? null;
+  }, [measurementGroups, selectedRunRow]);
 
   const openPromoteDrawer = (r: NonNullable<typeof gate.data>[number], verdictLabel: string) => {
     const suiteLabel = (r.suite ?? '').replace(/^suites\//, '') || 'default';
@@ -396,6 +565,26 @@ export function EvalsPage() {
     }
   };
 
+  const openMeasureTargetFromRun = (r: NonNullable<typeof gate.data>[number]) => {
+    const modelShort = shortModel(r.model);
+    const matchedModel = candidateModelOptions.find(
+      (m) => m.shortName === modelShort || m.fqn === r.model
+    );
+    if (matchedModel) {
+      setMeasureTarget({
+        kind: 'model',
+        name: matchedModel.shortName,
+        candidateValue: matchedModel.fqn,
+        livePricingModel: matchedModel.pricingDestinationModel,
+        currentLivePricingModel: currentDefaultLiveModel,
+        declaredTaskCount: 0,
+        declaredTasks: [],
+      });
+      return;
+    }
+    setNewMeasurePickerOpen(true);
+  };
+
   const renderRow = (
     r: NonNullable<typeof gate.data>[number],
     armMeta?: { arm: string; isCurrent: boolean; comparisonId: string; currentRunId?: string }
@@ -415,7 +604,7 @@ export function EvalsPage() {
       (armMeta?.currentRunId ? (metricsByRun.get(armMeta.currentRunId) ?? []) : []).map((m) => [m.metric_name, m])
     );
     return (
-      <TableRow key={r.run_id} className={isGrouped ? 'bg-muted/25' : undefined}>
+      <TableRow key={r.run_id} className={cn(isGrouped ? 'bg-muted/25' : undefined, 'hover:bg-muted/35')}>
         <TableCell title={utc(r.gated_at)} className={cn(isGrouped ? 'border-l-2 border-l-primary pl-6' : 'pl-4')}>
           <div className="flex items-center gap-1.5">
             {armMeta && (
@@ -423,29 +612,37 @@ export function EvalsPage() {
                 {armMeta.arm}
               </Badge>
             )}
-            <span className="font-mono text-xs font-medium">{r.run_id}</span>
+            <button
+              type="button"
+              data-testid={`open-measurement-${r.run_id}`}
+              onClick={() => openRunDetail(r.run_id)}
+              className="font-mono text-xs font-medium text-link underline-offset-4 hover:underline cursor-pointer text-left"
+            >
+              {r.run_id}
+            </button>
           </div>
           <div className="text-xs text-muted-foreground">{ago(r.gated_at)}</div>
         </TableCell>
-        <TableCell>
-          <span>{r.harness}</span> · <span className="font-mono text-xs">{shortModel(r.model)}</span>
+        <TableCell className="text-xs">
+          <div>{r.harness}</div>
+          <div className="font-mono text-muted-foreground">{shortModel(r.model)}</div>
         </TableCell>
         <TableCell className="max-w-64 truncate" title={`${r.suite ?? ''} ${r.variant ?? ''}`.trim()}>
           <span className="font-mono text-xs">{suiteLabel}</span>
           {r.variant && <div className="text-xs text-muted-foreground truncate">{r.variant}</div>}
         </TableCell>
-        <TableCell className="text-muted-foreground">{r.trigger === 'periodic' ? 'canary' : r.trigger}</TableCell>
+        <TableCell className="text-xs text-muted-foreground">{r.trigger === 'periodic' ? 'canary' : r.trigger}</TableCell>
         <TableCell className="text-right font-medium tabular-nums">
           {hasMixedBasis(r.pass_at_1, r.baseline_pass_at_1, r.delta) ? (
             <>
               <div>—</div>
-              <div className="text-[11px] font-normal text-muted-foreground">different basis</div>
+              <div className="text-xs font-normal text-muted-foreground">different basis</div>
             </>
           ) : (
             <div>{pct(r.pass_at_1)}</div>
           )}
           {rowMetrics.length > 0 && (
-            <div className="mt-1 space-y-0.5 text-[11px] font-normal text-muted-foreground">
+            <div className="mt-1 space-y-0.5 text-xs font-normal text-muted-foreground">
               {rowMetrics.map((m) => (
                 <div key={m.metric_name} className="whitespace-nowrap">
                   <span className="font-mono">metric.{m.metric_name}</span>: {pct(m.avg_score)} (n={m.trial_count})
@@ -460,11 +657,11 @@ export function EvalsPage() {
               <div>{formatSignedPtsOneDecimal(r.delta)}</div>
               <div className="text-xs text-muted-foreground">
                 {[
-                  armMeta && !armMeta.isCurrent ? 'vs current · per-task mean' : 'per-task mean',
+                  armMeta && !armMeta.isCurrent ? 'vs current, per-task mean' : 'per-task mean',
                   formatVerdictBasisDetail({ mde: r.mde }),
                 ]
                   .filter(Boolean)
-                  .join(' · ')}
+                  .join(', ')}
               </div>
             </>
           ) : (
@@ -474,7 +671,7 @@ export function EvalsPage() {
             </>
           )}
           {armMeta && !armMeta.isCurrent && rowMetrics.length > 0 && (
-            <div className="mt-1 space-y-0.5 text-[11px] text-muted-foreground">
+            <div className="mt-1 space-y-0.5 text-xs text-muted-foreground">
               {rowMetrics.map((m) => {
                 const cur = currentMetricsByName.get(m.metric_name);
                 if (!cur) return null;
@@ -489,8 +686,8 @@ export function EvalsPage() {
             </div>
           )}
         </TableCell>
-        <TableCell className="text-right tabular-nums">
-          {count(r.valid_trials)} · {count(r.excluded_trials)}
+        <TableCell className="text-right text-xs tabular-nums whitespace-nowrap">
+          {count(r.valid_trials)} valid, {count(r.excluded_trials)} excl.
         </TableCell>
         <TableCell
           className="text-right tabular-nums text-xs whitespace-nowrap"
@@ -526,7 +723,7 @@ export function EvalsPage() {
           {promotable ? (
             <Button
               size="sm"
-              variant={promoteTarget?.runId === r.run_id ? 'default' : 'outline'}
+              variant="outline"
               onClick={() => openPromoteDrawer(r, v.label)}
             >
               <Award className="size-3.5 mr-1" />
@@ -541,11 +738,10 @@ export function EvalsPage() {
   };
 
   return (
-    <div className="space-y-5">
+    <div className="min-w-0 max-w-full space-y-5">
       <div data-tour="evals">
         <PageHeader
           title={PAGE_PLAIN_COPY.evals.title}
-          description={PAGE_PLAIN_COPY.evals.subtitle}
           actions={
             <Tooltip>
               <TooltipTrigger asChild>
@@ -562,122 +758,65 @@ export function EvalsPage() {
         />
       </div>
 
-      <Integrity />
-
-      <details
-        id="build-value-suite"
-        data-testid="evals-value-suite-drawer"
-        open={typeof window !== 'undefined' && window.location?.hash === '#build-value-suite' ? true : undefined}
-        className="rounded-xl border border-border bg-card shadow-xs"
-      >
-        <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-4 py-3 text-xs font-medium text-foreground hover:bg-muted/30 [&::-webkit-details-marker]:hidden">
-          <span className="inline-flex items-center gap-2 min-w-0">
-            <Compass className="size-4 shrink-0 text-primary" aria-hidden="true" />
-            <span>Build a value suite (6-step CLI runbook)</span>
-            <span className="hidden sm:inline font-normal text-muted-foreground">
-              — plan N, draw a seeded random sample of sessions, review, export, and adopt
-            </span>
-          </span>
-          <ChevronDown className="size-4 shrink-0 text-muted-foreground" />
-        </summary>
-        <div className="border-t border-border/60 p-3">
-          <ValueSuiteBuilderPanel />
-        </div>
-      </details>
-
-      {measurementGroups.length > 0 && (
-        <div className="space-y-3" data-testid="evals-measurement-groups">
-          {measurementGroups.map((group) => (
-            <MeasurementGroupCard key={group.groupId} summary={group} />
-          ))}
+      {/* Kit §9.4 Underline tab bar (Lava active underline): Measurements | Suites | Runs + single navy "New measurement" button */}
+      {!selectedRunRow && (
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-rule">
+          <div className="flex flex-wrap items-center gap-5" role="tablist" aria-label="Evals sections">
+            {EVALS_SECTIONS.map((sec) => {
+              const selected = activeSection === sec.id;
+              return (
+                <button
+                  key={sec.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={selected}
+                  onClick={() => switchSection(sec.id)}
+                  className={cn(
+                    'relative -mb-px whitespace-nowrap border-b-2 px-0.5 pb-2.5 pt-1 text-sm transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring',
+                    selected
+                      ? 'border-brand font-semibold text-foreground'
+                      : 'border-transparent font-normal text-muted-foreground hover:text-foreground'
+                  )}
+                >
+                  {sec.label}
+                </button>
+              );
+            })}
+          </div>
+          <div className="flex shrink-0 items-center gap-2 pb-2">
+            <Button
+              type="button"
+              variant="default"
+              size="sm"
+              data-testid="evals-new-measurement-btn"
+              onClick={() => setNewMeasurePickerOpen(true)}
+            >
+              <Plus className="size-3.5 mr-1.5" aria-hidden="true" />
+              New measurement
+            </Button>
+          </div>
         </div>
       )}
 
-      {latest && latestVerdict && (
-        <Card className={cn('gap-0 py-0 overflow-hidden shadow-xs border-l-4', borderByTone[latestVerdict.tone])}>
-          <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3 border-b border-border/60 px-4 py-3">
-            <div className="min-w-0 space-y-1">
-              <div className="flex flex-wrap items-center gap-2">
-                <CardTitle className="text-sm font-semibold">Latest Gate Verdict</CardTitle>
-                <StatusBadge tone={latestVerdict.tone}>{latestVerdict.label}</StatusBadge>
-                <IntegrityReviewIncompleteBadge
-                  cardIncompleteKinds={latest.card_incomplete_kinds}
-                  rung={latestVerdict.rung}
-                />
-                {latestVerdict.costsMore && <StatusBadge tone="warn">Costs more</StatusBadge>}
-                <Badge variant="secondary" className="font-mono text-[11px]">
-                  {latest.run_id}
-                </Badge>
-                <Badge variant="outline" className="text-xs">
-                  {latest.harness}
-                </Badge>
-                <Badge variant="outline" className="font-mono text-xs">
-                  {shortModel(latest.model)}
-                </Badge>
-              </div>
-              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-                <span>
-                  Suite <span className="font-mono">{(latest.suite ?? '').replace(/^suites\//, '') || '—'}</span>
-                </span>
-                {latest.variant && <span>Variant {latest.variant}</span>}
-                <span>Trigger {latest.trigger === 'periodic' ? 'canary' : latest.trigger}</span>
-                <ReviewProvenancePill provenance={latest.card_review_provenance} />
-              </div>
-            </div>
-            <div className="flex items-center gap-2.5">
-              {isPromotableRun(latest.run_id, latestVerdict.rung) && (
-                <Button size="sm" variant="outline" onClick={() => openPromoteDrawer(latest, latestVerdict.label)}>
-                  <Award className="size-3.5 mr-1.5" />
-                  Promote to Baseline
-                </Button>
-              )}
-              <div className="text-right text-xs text-muted-foreground" title={utc(latest.gated_at)}>
-                Gated {ago(latest.gated_at)}
-              </div>
-            </div>
-          </CardHeader>
-          <CardContent className="px-4 py-3.5 space-y-3">
-            <IntegrityReviewIncompleteCallout
-              cardIncompleteKinds={latest.card_incomplete_kinds}
-              rung={latestVerdict.rung}
-            />
-            <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5">
-              {latest.delta !== null && hasMixedBasis(latest.pass_at_1, latest.baseline_pass_at_1, latest.delta) ? (
-                <>
-                  <Stat label="vs baseline (per-task mean)" value={formatSignedPtsOneDecimal(latest.delta)} />
-                  <Stat
-                    label="Smallest detectable change"
-                    value={latest.mde !== null && latest.mde > 0 ? `±${(latest.mde * 100).toFixed(1)} pts` : '—'}
-                    sub={latestMissable ?? undefined}
-                  />
-                </>
-              ) : (
-                <>
-                  <Stat label="Single-attempt pass rate (pass@1)" value={pct(latest.pass_at_1)} />
-                  <Stat label="vs baseline" value={signed(latest.delta)} sub={latestMissable ?? undefined} />
-                </>
-              )}
-              <Stat label="Valid trials" value={count(latest.valid_trials)} />
-              <Stat label="Excluded trials" value={count(latest.excluded_trials)} />
-            </div>
-            {(latestReasons.length > 0 || latestVerdict.costsMore) && (
-              <div className="rounded-md border border-border/60 bg-muted/30 px-3 py-2 text-xs text-muted-foreground space-y-0.5">
-                {latestReasons.map((line) => (
-                  <div key={line} className="break-words">
-                    {line}
-                  </div>
-                ))}
-                {latestVerdict.costsMore && <div className="break-words">{latestVerdict.costsMore}</div>}
-              </div>
-            )}
-          </CardContent>
-          <CardFooter className="flex items-center justify-between gap-2 border-t border-border/60 bg-muted/35 px-4 py-1.5 text-[11px] text-muted-foreground">
-            <span className="truncate">Source: cap_evals.harbor_gate_results (latest gated run; advisory)</span>
-            <SwrBadge asOf={gate.asOf} refreshing={gate.refreshing} />
-          </CardFooter>
-        </Card>
+      {/* ---- Measurement detail view (`board-evals-measurement.png`) ---- */}
+      {selectedRunRow && (
+        <MeasurementDetailView
+          row={selectedRunRow}
+          measurementGroup={selectedRunGroup}
+          latency={latencyByRun.get(selectedRunRow.run_id) ?? null}
+          metrics={metricsByRun.get(selectedRunRow.run_id) ?? []}
+          promotable={
+            isPromotableRun(selectedRunRow.run_id, gateVerdict(selectedRunRow).rung) &&
+            (!selectedRunGroup || selectedRunGroup.canApprove)
+          }
+          canMeasureAgain
+          onBack={closeRunDetail}
+          onMeasureAgain={() => openMeasureTargetFromRun(selectedRunRow)}
+          onProposeChange={() => openPromoteDrawer(selectedRunRow, gateVerdict(selectedRunRow).label)}
+        />
       )}
 
+      {/* ---- Promote to Baseline drawer (works from both list and detail view) ---- */}
       {promoteTarget && (
         <Panel
           title={`Promote ${promoteTarget.runId} to accepted baseline`}
@@ -697,7 +836,7 @@ export function EvalsPage() {
                 Run: <code className="text-foreground">{promoteTarget.runId}</code>
               </span>
               <span>
-                Target: <strong className="text-foreground">{promoteTarget.harness}</strong> ·{' '}
+                Target: <strong className="text-foreground">{promoteTarget.harness}</strong>,{' '}
                 <code className="text-foreground">{promoteTarget.model}</code>
               </span>
               <span>
@@ -758,6 +897,7 @@ export function EvalsPage() {
 
             <div className="flex flex-wrap items-center gap-2">
               <Button
+                variant="outline"
                 disabled={promoteBusy || !promoteChangeId.trim() || !promoteAcceptedOn.trim() || !promoteReason.trim()}
                 onClick={() => void startPromoteBaseline()}
               >
@@ -778,13 +918,110 @@ export function EvalsPage() {
         </Panel>
       )}
 
-      <Tabs defaultValue="gate" className="space-y-3">
-        <TabsList>
-          <TabsTrigger value="gate">Gate verdicts {gate.data ? `(${gate.data.length})` : ''}</TabsTrigger>
-          <TabsTrigger value="runs">Kit Job runs (7d)</TabsTrigger>
-        </TabsList>
+      {/* ---- TAB 1: MEASUREMENTS ---- */}
+      {!selectedRunRow && activeSection === 'measurements' && (
+        <div className="min-w-0 space-y-5" data-testid="evals-section-measurements">
+          {measurementGroups.length > 0 && (
+            <div className="space-y-3" data-testid="evals-measurement-groups">
+              {measurementGroups.map((group) => (
+                <MeasurementGroupCard key={group.groupId} summary={group} />
+              ))}
+            </div>
+          )}
 
-        <TabsContent value="gate" className="mt-0">
+          {latest && latestVerdict && (
+            <Card className={cn('gap-0 py-0 overflow-hidden shadow-xs border-l-4', borderByTone[latestVerdict.tone])}>
+              <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3 border-b border-border/60 px-4 py-3">
+                <div className="min-w-0 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <CardTitle className="text-sm font-semibold">Latest Gate Verdict</CardTitle>
+                    <StatusBadge tone={latestVerdict.tone}>{latestVerdict.label}</StatusBadge>
+                    <IntegrityReviewIncompleteBadge
+                      cardIncompleteKinds={latest.card_incomplete_kinds}
+                      rung={latestVerdict.rung}
+                    />
+                    {latestVerdict.costsMore && <StatusBadge tone="warn">Costs more</StatusBadge>}
+                    <Badge variant="secondary" className="font-mono text-xs">
+                      {latest.run_id}
+                    </Badge>
+                    <Badge variant="outline" className="text-xs">
+                      {latest.harness}
+                    </Badge>
+                    <Badge variant="outline" className="font-mono text-xs">
+                      {shortModel(latest.model)}
+                    </Badge>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-muted-foreground">
+                    <span>
+                      Suite <span className="font-mono">{(latest.suite ?? '').replace(/^suites\//, '') || '—'}</span>
+                    </span>
+                    {latest.variant && <span>Variant {latest.variant}</span>}
+                    <span>Trigger {latest.trigger === 'periodic' ? 'canary' : latest.trigger}</span>
+                    <ReviewProvenancePill provenance={latest.card_review_provenance} />
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    data-testid="latest-inspect-measurement"
+                    onClick={() => openRunDetail(latest.run_id)}
+                  >
+                    Inspect measurement
+                  </Button>
+                  {isPromotableRun(latest.run_id, latestVerdict.rung) && (
+                    <Button size="sm" variant="outline" onClick={() => openPromoteDrawer(latest, latestVerdict.label)}>
+                      <Award className="size-3.5 mr-1.5" />
+                      Promote to Baseline
+                    </Button>
+                  )}
+                  <div className="text-right text-xs text-muted-foreground" title={utc(latest.gated_at)}>
+                    Gated {ago(latest.gated_at)}
+                  </div>
+                </div>
+              </CardHeader>
+              <CardContent className="px-4 py-3.5 space-y-3">
+                <IntegrityReviewIncompleteCallout
+                  cardIncompleteKinds={latest.card_incomplete_kinds}
+                  rung={latestVerdict.rung}
+                />
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5">
+                  {latest.delta !== null && hasMixedBasis(latest.pass_at_1, latest.baseline_pass_at_1, latest.delta) ? (
+                    <>
+                      <Stat label="vs baseline (per-task mean)" value={formatSignedPtsOneDecimal(latest.delta)} />
+                      <Stat
+                        label="Smallest detectable change"
+                        value={latest.mde !== null && latest.mde > 0 ? `±${(latest.mde * 100).toFixed(1)} pts` : '—'}
+                        sub={latestMissable ?? undefined}
+                      />
+                    </>
+                  ) : (
+                    <>
+                      <Stat label="Single-attempt pass rate (pass@1)" value={pct(latest.pass_at_1)} />
+                      <Stat label="vs baseline" value={signed(latest.delta)} sub={latestMissable ?? undefined} />
+                    </>
+                  )}
+                  <Stat label="Valid trials" value={count(latest.valid_trials)} />
+                  <Stat label="Excluded trials" value={count(latest.excluded_trials)} />
+                </div>
+                {(latestReasons.length > 0 || latestVerdict.costsMore) && (
+                  <div className="rounded-md border border-border/60 bg-muted/30 px-3 py-2 text-xs text-muted-foreground space-y-0.5">
+                    {latestReasons.map((line) => (
+                      <div key={line} className="break-words">
+                        {line}
+                      </div>
+                    ))}
+                    {latestVerdict.costsMore && <div className="break-words">{latestVerdict.costsMore}</div>}
+                  </div>
+                )}
+              </CardContent>
+              <CardFooter className="flex items-center justify-between gap-2 border-t border-border/60 bg-muted/35 px-4 py-1.5 text-xs text-muted-foreground">
+                <span className="truncate">Source: cap_evals.harbor_gate_results (latest gated run; advisory)</span>
+                <SwrBadge asOf={gate.asOf} refreshing={gate.refreshing} />
+              </CardFooter>
+            </Card>
+          )}
+
           <Panel
             title="Gate verdicts, latest 25 runs"
             description={`${PAGE_PLAIN_COPY.evals.baselineExplainer} ${VERDICT_LEGEND}`}
@@ -801,62 +1038,263 @@ export function EvalsPage() {
               empty={PAGE_PLAIN_COPY.evals.emptyState}
             >
               {(rows) => (
-                <Table>
-                  <TableHeader>
-                    <TableRow className="bg-muted/35 hover:bg-muted/35">
-                      <TableHead className="pl-4">Run</TableHead>
-                      <TableHead>Harness · model</TableHead>
-                      <TableHead>Suite · variant</TableHead>
-                      <TableHead>Trigger</TableHead>
-                      <TableHead className="text-right">Single-attempt pass rate (pass@1)</TableHead>
-                      <TableHead className="text-right">vs baseline</TableHead>
-                      <TableHead className="text-right">Valid · excluded</TableHead>
-                      <TableHead className="text-right">p50 / p95</TableHead>
-                      <TableHead className="text-right">$/pass</TableHead>
-                      <TableHead>Verdict</TableHead>
-                      <TableHead className="pr-4 text-right">Action</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {groupGateRows(rows).map((entry) =>
-                      entry.kind === 'single' ? (
-                        renderRow(entry.row)
-                      ) : (
-                        <Fragment key={`comp-${entry.comparisonId}`}>
-                          <TableRow className="bg-muted/55 hover:bg-muted/55">
-                            <TableCell
-                              colSpan={11}
-                              className="border-l-2 border-l-primary py-1.5 pl-4 text-xs font-medium text-muted-foreground"
-                            >
-                              Comparison {entry.comparisonId} · {entry.rows.length}{' '}
-                              {entry.rows.length === 1 ? 'arm' : 'arms'} (candidates judged vs current)
-                            </TableCell>
-                          </TableRow>
-                          {entry.rows.map(({ row, arm, isCurrent }) => {
-                            const currentRow = entry.rows.find((x) => x.isCurrent)?.row;
-                            return renderRow(row, {
-                              arm,
-                              isCurrent,
-                              comparisonId: entry.comparisonId,
-                              currentRunId: currentRow?.run_id,
-                            });
-                          })}
-                        </Fragment>
-                      )
-                    )}
-                  </TableBody>
-                </Table>
+                <div className="w-full overflow-x-auto">
+                  <Table>
+                    <TableHeader>
+                      <TableRow className="bg-muted/35 hover:bg-muted/35">
+                        <TableHead className="pl-4 text-xs">Run</TableHead>
+                        <TableHead className="text-xs">Harness, model</TableHead>
+                        <TableHead className="text-xs">Suite, variant</TableHead>
+                        <TableHead className="text-xs">Trigger</TableHead>
+                        <TableHead className="text-right text-xs">Single-attempt pass rate (pass@1)</TableHead>
+                        <TableHead className="text-right text-xs">vs baseline</TableHead>
+                        <TableHead className="text-right text-xs">Trials</TableHead>
+                        <TableHead className="text-right text-xs">p50 / p95</TableHead>
+                        <TableHead className="text-right text-xs">$/pass</TableHead>
+                        <TableHead className="text-xs">Verdict</TableHead>
+                        <TableHead className="pr-4 text-right text-xs">Action</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {groupGateRows(rows).map((entry) =>
+                        entry.kind === 'single' ? (
+                          renderRow(entry.row)
+                        ) : (
+                          <Fragment key={`comp-${entry.comparisonId}`}>
+                            <TableRow className="bg-muted/55 hover:bg-muted/55">
+                              <TableCell
+                                colSpan={11}
+                                className="border-l-2 border-l-primary py-1.5 pl-4 text-xs font-medium text-muted-foreground"
+                              >
+                                Comparison {entry.comparisonId}, {entry.rows.length}{' '}
+                                {entry.rows.length === 1 ? 'arm' : 'arms'} (candidates judged vs current)
+                              </TableCell>
+                            </TableRow>
+                            {entry.rows.map(({ row, arm, isCurrent }) => {
+                              const currentRow = entry.rows.find((x) => x.isCurrent)?.row;
+                              return renderRow(row, {
+                                arm,
+                                isCurrent,
+                                comparisonId: entry.comparisonId,
+                                currentRunId: currentRow?.run_id,
+                              });
+                            })}
+                          </Fragment>
+                        )
+                      )}
+                    </TableBody>
+                  </Table>
+                </div>
               )}
             </DataState>
           </Panel>
-        </TabsContent>
 
-        <TabsContent value="runs" className="mt-0">
+          <Integrity />
+
+          <details
+            id="build-value-suite"
+            data-testid="evals-value-suite-drawer"
+            open={typeof window !== 'undefined' && window.location?.hash === '#build-value-suite' ? true : undefined}
+            className="rounded-xl border border-border bg-card shadow-xs"
+          >
+            <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-4 py-3 text-xs font-medium text-foreground hover:bg-muted/30 [&::-webkit-details-marker]:hidden">
+              <span className="inline-flex items-center gap-2 min-w-0">
+                <Compass className="size-4 shrink-0 text-primary" aria-hidden="true" />
+                <span>Build a value suite (6-step CLI runbook)</span>
+                <span className="hidden sm:inline font-normal text-muted-foreground">
+                  — plan N, draw a seeded random sample of sessions, review, export, and adopt
+                </span>
+              </span>
+              <ChevronDown className="size-4 shrink-0 text-muted-foreground" />
+            </summary>
+            <div className="border-t border-border/60 p-3">
+              <ValueSuiteBuilderPanel />
+            </div>
+          </details>
+
+          <FailureClustersSection />
+        </div>
+      )}
+
+      {/* ---- TAB 2: SUITES ---- */}
+      {!selectedRunRow && activeSection === 'suites' && (
+        <div className="min-w-0 space-y-5" data-testid="evals-section-suites">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card px-4 py-3 text-xs">
+            <div className="space-y-0.5 min-w-0">
+              <div className="font-semibold text-foreground">Create benchmarks from developer sessions</div>
+              <div className="text-muted-foreground">
+                Pick workspace sessions or upload examples, generate tasks with 3-point proof, and adopt into a suite.
+              </div>
+            </div>
+            <Link
+              to="/evals?view=benchmarks"
+              className="shrink-0 font-medium text-link underline-offset-4 hover:underline"
+            >
+              Open session benchmark builder
+            </Link>
+          </div>
+          <BenchmarkTaskUploadPanel />
+        </div>
+      )}
+
+      {/* ---- TAB 3: RUNS ---- */}
+      {!selectedRunRow && activeSection === 'runs' && (
+        <div className="min-w-0 space-y-5" data-testid="evals-section-runs">
           <JobRuns />
-        </TabsContent>
-      </Tabs>
+        </div>
+      )}
 
-      <FailureClustersSection />
+      {/* ---- New measurement candidate picker dialog (excludes Codex-only models per broker.ts:651-657) ---- */}
+      <Dialog open={newMeasurePickerOpen} onOpenChange={setNewMeasurePickerOpen}>
+        <DialogContent className="sm:max-w-lg max-h-[85vh] overflow-y-auto" data-testid="new-measurement-picker">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <FlaskConical className="size-4 text-primary" aria-hidden="true" />
+              <span>New measurement</span>
+            </DialogTitle>
+            <DialogDescription>
+              Choose a model service, skill, or MCP tool to compare against current on a benchmark suite.
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="space-y-4 text-xs">
+            <div className="space-y-2">
+              <div className="font-semibold text-foreground">Model services (Claude Code 2-arm comparison)</div>
+              {candidateModelOptions.length === 0 ? (
+                <div className="text-muted-foreground">No Claude Code candidate model services available yet.</div>
+              ) : (
+                <div className="space-y-1.5">
+                  {candidateModelOptions.map((m) => (
+                    <button
+                      key={m.shortName}
+                      type="button"
+                      data-testid={`pick-measure-model-${m.shortName}`}
+                      onClick={() => {
+                        setNewMeasurePickerOpen(false);
+                        setMeasureTarget({
+                          kind: 'model',
+                          name: m.shortName,
+                          candidateValue: m.fqn,
+                          livePricingModel: m.pricingDestinationModel,
+                          currentLivePricingModel: currentDefaultLiveModel,
+                          declaredTaskCount: 0,
+                          declaredTasks: [],
+                        });
+                      }}
+                      className="flex w-full items-center justify-between gap-2 rounded-lg border border-border bg-card px-3 py-2 text-left hover:bg-muted/40 cursor-pointer"
+                    >
+                      <span className="font-mono font-medium text-foreground">{m.shortName}</span>
+                      <span className="text-muted-foreground truncate">
+                        {shortModel(m.live?.destinations[0] ?? m.fqn)}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+              {excludedUnavailableModels.length > 0 && (
+                <div
+                  data-testid="unavailable-models-excluded-note"
+                  className="rounded-md border border-rule bg-muted/25 px-3 py-2 text-xs text-muted-foreground"
+                >
+                  Turned-off or unknown-status model services ({excludedUnavailableModels.map((m) => m.shortName).join(', ')}) are
+                  excluded from measurements.
+                </div>
+              )}
+              {excludedIncompatibleModels.length > 0 && (
+                <div
+                  data-testid="codex-models-excluded-note"
+                  className="rounded-md border border-rule bg-muted/25 px-3 py-2 text-xs text-muted-foreground"
+                >
+                  Services without the Anthropic messages API ({excludedIncompatibleModels.map((m) => m.shortName).join(', ')})
+                  are not offered for Claude Code 2-arm comparisons.
+                </div>
+              )}
+            </div>
+
+            {candidateSkillOptions.length > 0 && (
+              <div className="space-y-2">
+                <div className="font-semibold text-foreground">Skills in eval wheel</div>
+                <div className="space-y-1.5">
+                  {candidateSkillOptions.map((sk) => (
+                    <button
+                      key={sk.fqn}
+                      type="button"
+                      onClick={() => {
+                        setNewMeasurePickerOpen(false);
+                        setMeasureTarget({
+                          kind: 'skill',
+                          name: sk.skillName,
+                          candidateValue: sk.fqn,
+                          livePricingModel: currentDefaultLiveModel,
+                          currentLivePricingModel: currentDefaultLiveModel,
+                          declaredTaskCount: 0,
+                          declaredTasks: [],
+                        });
+                      }}
+                      className="flex w-full items-center justify-between gap-2 rounded-lg border border-border bg-card px-3 py-2 text-left hover:bg-muted/40 cursor-pointer"
+                    >
+                      <span className="font-mono font-medium text-foreground">{sk.skillName}</span>
+                      <span className="text-muted-foreground">{sk.version ?? sk.channel}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {candidateMcpOptions.length > 0 && (
+              <div className="space-y-2">
+                <div className="font-semibold text-foreground">MCP tools</div>
+                <div className="space-y-1.5">
+                  {candidateMcpOptions.map((mcp) => (
+                    <button
+                      key={mcp.fqn}
+                      type="button"
+                      onClick={() => {
+                        setNewMeasurePickerOpen(false);
+                        setMeasureTarget({
+                          kind: 'mcp',
+                          name: mcp.shortName,
+                          candidateValue: mcp.fqn,
+                          livePricingModel: currentDefaultLiveModel,
+                          currentLivePricingModel: currentDefaultLiveModel,
+                          declaredTaskCount: 0,
+                          declaredTasks: [],
+                        });
+                      }}
+                      className="flex w-full items-center justify-between gap-2 rounded-lg border border-border bg-card px-3 py-2 text-left hover:bg-muted/40 cursor-pointer"
+                    >
+                      <span className="font-mono font-medium text-foreground">{mcp.shortName}</span>
+                      <span className="text-muted-foreground">{mcp.status}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+
+          <DialogFooter>
+            <Button type="button" variant="outline" size="sm" onClick={() => setNewMeasurePickerOpen(false)}>
+              Cancel
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <MeasureCandidateModal
+        open={measureTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setMeasureTarget(null);
+        }}
+        target={measureTarget}
+        defaultSuite={defaultSuite}
+        allowEvalLaunch={allowEvalLaunch}
+        workspaceUrl={workspaceUrl}
+        regressionJobId={parts?.harnesses?.regressionJobId ?? null}
+        codexJobId={parts?.harnesses?.codexJobId ?? null}
+        modelOptions={modelRows}
+        enabledAgents={publishedAgents}
+        installedHarnessDefaults={installedHarnessDefaults}
+      />
     </div>
   );
 }

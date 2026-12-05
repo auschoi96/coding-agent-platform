@@ -27,10 +27,12 @@ import {
   stagingVolumePath,
   validateGenerateInput,
   validateIngestInput,
+  validateProveUploadedInput,
   validateUploadInput,
   verifyPreviewDigest,
 } from './benchmark-logic';
 import { ActionRefused, verifyApproverObo } from './actions/broker';
+import type { StagedTaskStore } from './tasks-staging';
 import { runParams, runState } from './change-binding';
 import {
   classifyDatabricksError,
@@ -578,7 +580,12 @@ export function toRunView(r: Json, job: 'intake' | 'generate'): BenchmarkRunView
   };
 }
 
-export function registerBenchmarks(app: Application, asUser: AsUser, env: KitEnv & { warehouse: string }): void {
+export function registerBenchmarks(
+  app: Application,
+  asUser: AsUser,
+  env: KitEnv & { warehouse: string },
+  deps?: { stagedTaskStore?: StagedTaskStore }
+): void {
   const ready = PLAIN_CATALOG_RE.test(env.catalog) && env.warehouse !== '';
   const examplesTable = `${env.catalog}.cap_evals.benchmark_examples`;
   const usageView = `${env.catalog}.cap_evals.harbor_trial_usage`;
@@ -1050,6 +1057,58 @@ export function registerBenchmarks(app: Application, asUser: AsUser, env: KitEnv
         primaryExampleId: v.primaryExampleId,
         preview: refreshed.preview,
         previewDigest: refreshed.previewDigest,
+      };
+    })
+  );
+
+  // Prove an uploaded or installed custom benchmark task via cap-benchmark-generate (mode=prove_uploaded).
+  // Confines task_dir strictly to either the caller's owned _tasks_staging/<userHash>/<stagingId> folder
+  // or @kit/evals/harbor/tasks/<repo>/<slug>, matching benchmark_gen.py's S1 allowlist.
+  app.post('/api/cc/benchmarks/prove-uploaded', (req, res) =>
+    send(res, async () => {
+      if (req.is('application/json') === false) throw new Refused('Content-Type must be application/json', 400);
+      const checked = validateProveUploadedInput(req.header('x-cc-action'), isObj(req.body) ? req.body : {});
+      if (!checked.ok) throw new Refused(checked.error, checked.status);
+      const v = checked.value;
+
+      const resolved = await asUser(req, async () => {
+        const who = await currentUser(req);
+        if (!who) throw new Refused('cannot determine signed-in user identity for proving task', 401);
+        await assertBenchmarkApproverObo();
+
+        if (v.stagingId) {
+          if (!deps?.stagedTaskStore) {
+            throw new Refused('staged task store is unavailable on this server', 503);
+          }
+          const found = deps.stagedTaskStore.getForUser(v.stagingId, who);
+          if (!found.ok) {
+            throw new Refused(found.error, found.status);
+          }
+          const rec = found.record;
+          const taskDir = `/Volumes/${env.catalog}/cap_evals/benchmark_sessions/_tasks_staging/${rec.stagingUserHash}/${rec.stagingId}`;
+          const taskSlug = v.taskSlug || rec.suggestedSlug;
+          return { taskDir, taskSlug };
+        }
+
+        const taskDir = `@kit/evals/harbor/tasks/${v.taskRepo}/${v.taskSlug}`;
+        return { taskDir, taskSlug: v.taskSlug! };
+      });
+
+      const proofId = `proof-${Date.now().toString(36)}-${randomBytes(4).toString('hex')}`;
+      const model = v.model || `anthropic/${env.catalog}.cap_gateway.coding_default`;
+      const jobId = await findJobId(GENERATE_JOB_NAME);
+      const run = await runNow(jobId, {
+        mode: 'prove_uploaded',
+        proof_id: proofId,
+        task_dir: resolved.taskDir,
+        task_slug: resolved.taskSlug,
+        model,
+      });
+      return {
+        run,
+        proofId,
+        taskSlug: resolved.taskSlug,
+        taskDir: resolved.taskDir,
       };
     })
   );
