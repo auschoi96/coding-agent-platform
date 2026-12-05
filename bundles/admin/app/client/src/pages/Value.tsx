@@ -5,6 +5,7 @@ import { AttentionList } from '@/components/kit/AttentionList';
 import { SectionEvidenceHeader } from '@/components/kit/EvidenceChip';
 import { KitBanner } from '@/components/kit/KitBanner';
 import { HomeSpendCard } from '@/components/HomeSpendCard';
+import { plainUsageError } from '@/components/UsageWorkbench';
 import { ValueHeadlineCard, type HomeWorkTypeBar } from '@/components/ValueHeadlineCard';
 import {
   buildHomeAttentionItems,
@@ -784,7 +785,7 @@ export function ValuePage() {
           aggregateRows={serviceUsage.error ? null : serviceUsage.data}
           changeDates={changeDates}
           loading={spendCardLoading}
-          error={spendCardError}
+          error={plainUsageError('daily gateway activity', spendCardError)}
           suppressErrorBanner={homeErrorGroup.length > 0}
         />
         <AttentionList
