@@ -555,3 +555,106 @@ def test_adopt_benchmark_from_value_export_builds_value_profile_and_quotes_all_1
             task_slug="val-task", suite_name="org-val", work_type="billing",
             installed_digest=installed_digest, value_export=value_export, value_plan=preview_plan,
         )
+
+
+def _value_inputs(tmp_path: Path, *, suite: str = "org-val", diagnostic: bool = False, plan_suite: str | None = None) -> tuple[Path, Path]:
+    export = tmp_path / f"ranked-{suite}-{diagnostic}.json"
+    export.write_text(
+        json.dumps({
+            "suite_name": suite,
+            "sample_manifest": {
+                "seed": "6026-12-04-seed", "draw_count": 1, "selection_rule": "uniform_without_replacement_by_rank",
+                "window_start": "2026-12-01T00:00:00Z", "window_end": "2026-12-04T00:00:00Z",
+                "eligible_population_digest": "6" + "a" * 63, **({"diagnostic_only": True} if diagnostic else {}),
+            },
+        }),
+        encoding="utf-8",
+    )
+    digest = "6849702cd8f821cdc215599b46bb07c7a31e134f263aaa7986f16ac849a72695"
+    plan = tmp_path / f"plan-{suite}-{plan_suite}.json"
+    plan_doc = {
+        "job": "decide", "preview_only": False,
+        "profile_fields": {
+            "anchors": [], "margin": 0.08, "margin_rationale": "Pre-registered 8-point value bound.", "target_gain": 0.05,
+            "power": 0.80, "suite_role": "value", "pre_registration_digest": digest,
+        },
+    }
+    if plan_suite is not None:
+        plan_doc["suite_name"] = plan_suite
+    plan.write_text(json.dumps(plan_doc), encoding="utf-8")
+    return export, plan
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"suite": "other-val"}, "value_export is for suite"),
+        ({"diagnostic": True}, "diagnostic-only export"),
+        ({"plan_suite": "other-val"}, "value_plan is for suite"),
+    ],
+)
+def test_value_inputs_must_be_for_the_suite_adopted_and_never_diagnostic(tmp_path: Path, kwargs: dict, match: str) -> None:
+    gen_dir = _make_passed_gen(tmp_path / "gen", slug="val-task")
+    release, installed, base_release, installed_digest = _make_release_and_installed(tmp_path / "env1")
+    export, plan = _value_inputs(tmp_path, **kwargs)
+    with pytest.raises(ValueError, match=match):
+        ab.adopt_benchmark(
+            gen_dir=gen_dir, installed=installed, release=release, out=tmp_path / "out", env="prod", change_id="adopt-val-bad",
+            base_release=base_release, task_repo="custom", task_slug="val-task", suite_name="org-val", work_type="billing",
+            margin=0.10, installed_digest=installed_digest, value_export=export, value_plan=plan,
+        )
+
+
+def test_readopting_as_value_after_the_plain_adoption_is_applied_needs_overwrite_task(tmp_path: Path) -> None:
+    """The plain adoption, once applied, leaves the task in the installed inputs. The value re-adopt of the same task refuses it unless
+    overwrite_task says so, and then replaces the profile with a value profile."""
+    gen_dir = _make_passed_gen(tmp_path / "gen", slug="val-task")
+    release, installed, base_release, _ = _make_release_and_installed(tmp_path / "env1")
+    shutil.copytree(gen_dir / "task", installed / "evals" / "harbor" / "tasks" / "custom" / "val-task")
+    tree = kit_changes.read_tree(installed, "prod")
+    (installed / "INPUTS").write_bytes(kit_changes.manifest(tree))
+    applied_digest = kit_changes.digest(tree)
+    export, plan = _value_inputs(tmp_path)
+    kwargs = dict(
+        gen_dir=gen_dir, installed=installed, release=release, env="prod", base_release=base_release, task_repo="custom",
+        task_slug="val-task", suite_name="org-val", work_type="billing", margin=0.10, installed_digest=applied_digest,
+        value_export=export, value_plan=plan,
+    )
+    with pytest.raises(ValueError, match="already exists"):
+        ab.adopt_benchmark(out=tmp_path / "out-refused", change_id="adopt-readopt-refused", **kwargs)
+    ab.adopt_benchmark(out=tmp_path / "out-value", change_id="adopt-readopt-value", overwrite_task=True, **kwargs)
+    prof = gate.load_profile(tmp_path / "out-value" / "files" / "evals" / "harbor" / "envs" / "prod" / "suites" / "org-val.profile.yaml")
+    assert prof["suite_role"] == "value"
+    assert prof["sample_manifest"]["seed"] == "6026-12-04-seed"
+
+
+def test_value_plan_record_passes_through_from_the_plan_to_the_profile(tmp_path: Path) -> None:
+    """A plan's plan_record reaches the value profile unchanged (from profile_fields or the plan's top level); the gate validates it, not this step."""
+    export, plan = _value_inputs(tmp_path)
+    record = {"measure": "resolve rate", "claim": "no worse by 8 points", "smallest_change": 0.05}
+    doc = json.loads(plan.read_text(encoding="utf-8"))
+    doc["profile_fields"]["plan_record"] = record
+    plan.write_text(json.dumps(doc), encoding="utf-8")
+    assert ab._resolve_value_profile_inputs(export, plan, "org-val")["plan_record"] == record
+
+    doc["profile_fields"].pop("plan_record")
+    doc["plan_record"] = record
+    plan.write_text(json.dumps(doc), encoding="utf-8")
+    assert ab._resolve_value_profile_inputs(export, plan, "org-val")["plan_record"] == record
+
+    doc.pop("plan_record")
+    plan.write_text(json.dumps(doc), encoding="utf-8")
+    assert ab._resolve_value_profile_inputs(export, plan, "org-val")["plan_record"] is None
+
+
+def test_build_value_suite_profile_carries_a_plan_record_only_when_given() -> None:
+    from cap_harbor import session_intake
+
+    base = dict(
+        margin=0.08, margin_rationale="Pre-registered 8-point value bound.", target_gain=0.05, power=0.80,
+        pre_registration_digest="6849702cd8f821cdc215599b46bb07c7a31e134f263aaa7986f16ac849a72695",
+        sample_manifest={"seed": "s", "draw_count": 1, "selection_rule": "uniform_without_replacement_by_rank"},
+    )
+    assert "plan_record" not in session_intake.build_value_suite_profile(**base)
+    with_record = session_intake.build_value_suite_profile(**base, plan_record={"measure": "resolve rate"})
+    assert with_record["plan_record"] == {"measure": "resolve rate"}

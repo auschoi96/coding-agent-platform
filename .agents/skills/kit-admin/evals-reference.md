@@ -244,8 +244,9 @@ python3 evals/harbor/task-template/from-session/tests/prove_three_point.py <task
   ```
 - **Re-check a run after clearing a scanner hack in `integrity-review` (needs a release carrying S1b):** mark `integrity_verdict = not_hack` on the trial in the `integrity-review` queue in the eval MLflow experiment, then repair the run's `gate` task and read `$KIT_CATALOG.cap_evals.harbor_gate_results` to confirm `card.broken` cleared the scanner hack and restored the trial's pass:
   ```bash
-  databricks jobs repair-run -p "$KIT_PROFILE" --json '{"run_id": <job_run_id>, "rerun_tasks": ["gate"]}'
+  databricks jobs repair-run -p "$KIT_PROFILE" --json '{"run_id": <job_run_id>, "rerun_tasks": ["gate"], "job_parameters": {"baseline_run_ids": "<original value>", "change_ref": "<original value>", "attempts": "<original value>"}}'
   ```
+  Pass every original `job_parameters` value, not only these three (the gate task reads these three): a repair without `job_parameters` resets the job's parameters to their defaults, so a named baseline would be replaced. Read the originals with `databricks jobs get-run -p "$KIT_PROFILE" <job_run_id> -o json | jq '.job_parameters'`.
 
 ## The profile
 `evals/harbor/suites/<name>.profile.yaml`, from the interview and the calibration:

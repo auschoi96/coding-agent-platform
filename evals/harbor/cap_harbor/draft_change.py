@@ -328,6 +328,7 @@ EVAL_PROFILE_KEYS = frozenset({
     "pre_registration_digest",
     "suite_role",
     "sample_manifest",
+    "plan_record",
     "kind",
 })
 EVAL_SUITE_ROLES = frozenset({"value", "guard", "diagnostic", "targeted"})
@@ -568,6 +569,22 @@ def _check_contained(root: Path, target: Path, label: str) -> Path:
         if cur.is_symlink():
             raise ValueError(f"symlink not allowed in {label} path: {cur}")
     return Path(real_target)
+
+
+def _check_value_input_path(raw: str, sessions_volume: Path, label: str) -> Path | None:
+    """A value export or value plan named by the Job: None when empty, else an existing regular JSON or YAML file under sessions_volume."""
+    text = raw.strip()
+    if not text:
+        return None
+    path = Path(text)
+    if not path.is_absolute():
+        raise ValueError(f"{label} must be an absolute volume path, got {text!r}")
+    if path.suffix.lower() not in (".json", ".yaml", ".yml"):
+        raise ValueError(f"{label} must be a .json or .yaml file, got {text!r}")
+    _check_contained(sessions_volume, path, label)
+    if not path.is_file():
+        raise ValueError(f"{label} is missing: {text}")
+    return path
 
 
 def _raise_walk_error(err: OSError) -> None:
@@ -5565,6 +5582,9 @@ def draft_change(
     retention_spark: Any = None,
     code_dir: str = "",
     baseline_validator: Callable[[set[str]], None] | None = None,
+    value_export_path: str = "",
+    value_plan_path: str = "",
+    overwrite_task: bool = False,
 ) -> dict[str, Any]:
     """Validate all parameters, verify release zip, enforce bounds/containment, and draft the change set."""
     if action not in ACTIONS:
@@ -5626,6 +5646,10 @@ def draft_change(
     parsed_skill_payload: dict[str, Any] = {}
     parsed_task_payload: dict[str, Any] = {}
     parsed_rollback_payload: dict[str, str] = {}
+    value_export_file: Path | None = None
+    value_plan_file: Path | None = None
+    if action != "adopt" and (value_export_path.strip() or value_plan_path.strip() or overwrite_task):
+        raise ValueError("value_export_path, value_plan_path and overwrite_task apply to action='adopt' only")
     if action == "adopt":
         if sessions_volume is None:
             raise ValueError("sessions_volume is required for action='adopt'")
@@ -5642,6 +5666,10 @@ def draft_change(
             covers_mcp_servers=covers_mcp_servers,
             covers_harnesses=covers_harnesses,
         )
+        value_export_file = _check_value_input_path(value_export_path, sessions_volume, "value_export_path")
+        value_plan_file = _check_value_input_path(value_plan_path, sessions_volume, "value_plan_path")
+        if (value_export_file is None) != (value_plan_file is None):
+            raise ValueError("value_export_path and value_plan_path must be given together: a value suite needs both")
     elif action == "promote_baseline":
         _check_regex(RUN_ID_RE, run_id, "run_id")
         checked_date = _check_date(accepted_on)
@@ -5761,6 +5789,9 @@ def draft_change(
                 examples_table=examples_table.strip() or None,
                 sessions_volume=sessions_volume,
                 spark=retention_spark,
+                value_export=value_export_file,
+                value_plan=value_plan_file,
+                overwrite_task=overwrite_task,
             )
         elif action == "promote_baseline":
             summary = _run_promote_baseline(
@@ -5991,7 +6022,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--review-dataset", default="")
     p.add_argument("--examples-table", default="")
     p.add_argument("--code-dir", default="")
+    p.add_argument("--value-export-path", default="")
+    p.add_argument("--value-plan-path", default="")
+    p.add_argument("--overwrite-task", default="", help="'true' replaces an adopted task already in the installed inputs (adopt only)")
     return p
+
+
+def _parse_overwrite_task(raw: str) -> bool:
+    if raw in ("", "true"):
+        return raw == "true"
+    raise ValueError(f"overwrite_task must be 'true' or empty, got {raw!r}")
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -6036,6 +6076,9 @@ def main(argv: list[str] | None = None) -> None:
             review_dataset=a.review_dataset,
             examples_table=a.examples_table,
             code_dir=a.code_dir,
+            value_export_path=a.value_export_path,
+            value_plan_path=a.value_plan_path,
+            overwrite_task=_parse_overwrite_task(a.overwrite_task),
         )
     except Exception as exc:
         print(json.dumps({"step": "refused", "ok": False, "reason": str(exc)}, sort_keys=True))

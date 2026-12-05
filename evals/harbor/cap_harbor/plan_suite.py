@@ -1121,6 +1121,82 @@ def load_sample_manifest_file(path: Path) -> dict[str, Any]:
     return dict(manifest)
 
 
+def calibration_counts_from_rows(
+    rows: Sequence[Any],
+    *,
+    run_id: str,
+    suite_name: str,
+    code_dir: str | None,
+    hacked: frozenset[str] = frozenset(),
+) -> dict[str, Any]:
+    """One calibration run's (passed, trials) per task, counted as gate.py's judge counts it: a trial without a valid reward isn't
+    counted (an agent failure is, as a failure), a fallback trial isn't, a hacked trial is a failure, and the suite's canary tasks are
+    left out. rows are harbor_trials rows of run_id, read by attribute."""
+    import gate
+    from cap_harbor.draft_change import RUN_ID_RE
+
+    if not isinstance(run_id, str) or not RUN_ID_RE.fullmatch(run_id):
+        raise ValueError(f"invalid run_id {run_id!r}: expected job-<id>")
+    if not rows:
+        raise ValueError(f"no trials for run {run_id} in harbor_trials: check the run ID")
+    suites = sorted({str(r.suite) for r in rows})
+    suite_path = Path(suites[0]) if len(suites) == 1 else None
+    if suite_path is None or suite_path.name != f"{suite_name}.yaml" or suite_path.parent.name != "suites":
+        raise ValueError(f"run {run_id} ran {suites}, not suites/{suite_name}.yaml: calibrate the value suite's own run")
+
+    primary = gate.primary_models(rows)
+
+    def fell_back(r: Any) -> bool:
+        return bool(r.destination_models) and (len(r.destination_models) > 1 or r.destination_models[0] != primary.get(r.run_id))
+
+    kept = [r for r in rows if ((r.reward_valid and r.reward is not None) or gate.agent_failed(r)) and not fell_back(r)]
+    per_task = gate.per_task(kept, frozenset(hacked))
+    _, profile = gate.suite_profile(code_dir, suites[0])
+    canaries = gate.canaries_of(profile, per_task)
+    judged = {t: v for t, v in per_task.items() if t not in canaries}
+    return {
+        "run_id": run_id,
+        "suite": suites[0],
+        "trials": len(rows),
+        "counted_trials": len(kept),
+        "excluded_trials": len(rows) - len(kept),
+        "hacked_trials": sum(1 for r in kept if r.trial_id in hacked),
+        "canary_tasks": sorted(canaries & set(per_task)),
+        "tasks": len(judged),
+        "counts": [(judged[t][0], judged[t][1]) for t in sorted(judged)],
+    }
+
+
+def _spark_and_functions() -> tuple[Any, Any]:
+    from pyspark.sql import SparkSession
+    from pyspark.sql import functions as F
+
+    return SparkSession.builder.getOrCreate(), F
+
+
+def calibration_counts_from_run(
+    spark: Any,
+    F: Any,
+    *,
+    run_id: str,
+    suite_name: str,
+    trials_table: str,
+    integrity_table: str,
+    review_dataset: str,
+    code_dir: str | None,
+) -> dict[str, Any]:
+    """calibration_counts_from_rows for run_id's rows in trials_table, with the hacks gate.py counts: the scanner's uncleared hacks
+    (integrity_table) and the reviewers' hacks (review_dataset). Reads only; writes no table."""
+    import gate
+
+    rows = spark.table(trials_table).where(F.col("run_id") == run_id).collect()
+    reviewer_hacks, cleared = gate.review_verdicts(spark, F, review_dataset)
+    scanned = gate.hacked_trials(spark, F, integrity_table, [run_id], cleared)
+    return calibration_counts_from_rows(
+        rows, run_id=run_id, suite_name=suite_name, code_dir=code_dir, hacked=frozenset(scanned) | reviewer_hacks,
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Plan DECIDE, GUARD, SAFE, or DIAGNOSE eval suite sizing (E6).")
     p.add_argument("--job", choices=("decide", "guard", "safe", "diagnose"), required=True)
@@ -1144,7 +1220,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--power", type=float, default=0.80)
     p.add_argument("--alpha", type=float, default=0.05)
     p.add_argument("--margin", type=float, default=0.10)
-    p.add_argument("--margin-rationale", default="Pre-registered non-inferiority margin.")
+    p.add_argument("--margin-rationale", default="",
+                   help="The margin's rationale (default for a stand-in or local plan: 'Pre-registered non-inferiority margin.'; required with --run-id)")
     p.add_argument("--drop", type=float, default=0.15)
     p.add_argument("--detect", type=float, default=0.80)
     p.add_argument("--max-false-alarm", type=float, default=0.05)
@@ -1152,15 +1229,54 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--budget-trials-per-arm", type=int, default=None)
     p.add_argument("--seed", type=int, default=20261203)
     p.add_argument("--write-profile", default="")
+    p.add_argument("--run-id", default="",
+                   help="A calibration run (job-<id>): size DECIDE from its per-task pass counts in --trials-table, not a stand-in pool")
+    p.add_argument("--trials-table", default="", help="cap_evals.harbor_trials (with --run-id)")
+    p.add_argument("--integrity-table", default="", help="cap_evals.harbor_integrity (with --run-id)")
+    p.add_argument("--review-dataset", default="", help="cap_evals.integrity_review (with --run-id)")
+    p.add_argument("--code-dir", default="", help="evals/harbor, for the suite profile's canaries (with --run-id)")
+    p.add_argument("--suite-name", default="", help="The value suite the calibration run ran (suites/<name>.yaml)")
+    p.add_argument("--volume-root", default="", help="benchmark_sessions volume: --sample-manifest and --out must sit under it")
+    p.add_argument("--out", default="", help="Write the plan JSON to this new file under --volume-root (with --run-id)")
     return p
 
 
 def main(argv: list[str] | None = None) -> None:
-    a = build_parser().parse_args(argv)
+    from cap_harbor.draft_change import _check_contained
+
+    p = build_parser()
+    a = p.parse_args(argv)
+    if not a.run_id and not a.margin_rationale.strip():
+        a.margin_rationale = "Pre-registered non-inferiority margin."
     cal_counts: list[tuple[int, int]] | None = None
     cal_k_c = a.k_c
-    if a.calibration_counts:
+    calibration: dict[str, Any] | None = None
+    if a.run_id:
+        if a.job != "decide":
+            p.error("--run-id sizes a DECIDE suite only")
+        if a.calibration_counts:
+            p.error("--run-id and --calibration-counts are two sources of the same counts: pass one")
+        required = {
+            "--trials-table": a.trials_table, "--integrity-table": a.integrity_table, "--review-dataset": a.review_dataset,
+            "--code-dir": a.code_dir, "--suite-name": a.suite_name, "--volume-root": a.volume_root,
+            "--sample-manifest": a.sample_manifest, "--margin-rationale": a.margin_rationale.strip(),
+        }
+        if missing := [flag for flag, value in required.items() if not value]:
+            p.error(f"--run-id needs {', '.join(missing)}")
+        if a.target_gain is None:
+            p.error("--run-id needs --target-gain")
+        spark, F = _spark_and_functions()
+        calibration = calibration_counts_from_run(
+            spark, F, run_id=a.run_id, suite_name=a.suite_name, trials_table=a.trials_table,
+            integrity_table=a.integrity_table, review_dataset=a.review_dataset, code_dir=a.code_dir,
+        )
+        cal_counts = list(calibration["counts"])
+    elif a.out:
+        p.error("--out needs --run-id: a stand-in plan is preview_only, and adopt refuses it")
+    elif a.calibration_counts:
         cal_counts, cal_k_c = load_calibration_counts_file(Path(a.calibration_counts), default_k_c=a.k_c)
+    if a.sample_manifest and a.volume_root:
+        _check_contained(Path(a.volume_root), Path(a.sample_manifest), "sample_manifest")
     sample_manifest = load_sample_manifest_file(Path(a.sample_manifest)) if a.sample_manifest else None
     pool = None if cal_counts is not None else NAMED_POOLS[a.pool]
 
@@ -1214,11 +1330,22 @@ def main(argv: list[str] | None = None) -> None:
         )
     else:
         out = plan_diagnose(k=a.k, margin=a.margin, margin_rationale=a.margin_rationale)
+    if calibration is not None:
+        out["calibration"] = calibration
+    if a.suite_name:
+        out["suite_name"] = a.suite_name
     if a.write_profile:
         if "profile_fields" not in out:
             raise ValueError(f"internal error: job {a.job!r} returned no profile_fields for --write-profile")
         write_profile_yaml(out["profile_fields"], Path(a.write_profile))
-    print(json.dumps(out, indent=2, sort_keys=True))
+    rendered = json.dumps(out, indent=2, sort_keys=True)
+    if a.out:
+        dest = _check_contained(Path(a.volume_root), Path(a.out), "out")
+        if dest.exists():
+            raise FileExistsError(f"plan already written: {dest} (choose a new path)")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(rendered + "\n", encoding="utf-8")
+    print(rendered)
 
 
 if __name__ == "__main__":

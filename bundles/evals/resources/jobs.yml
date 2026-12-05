@@ -1245,6 +1245,14 @@ resources:
           default: ""
         - name: by
           default: ""
+        # adopt only: a value suite (suite_role: value) from cap-session-review's value_export and cap-plan-suite's plan, both under
+        # cap_evals/benchmark_sessions. overwrite_task 'true' replaces an adopted task already in the installed inputs (the re-adopt).
+        - name: value_export_path
+          default: ""
+        - name: value_plan_path
+          default: ""
+        - name: overwrite_task
+          default: ""
       environments:
         - environment_key: harbor
           spec: *harbor_env
@@ -1287,3 +1295,71 @@ resources:
               - --accepted-on={{job.parameters.accepted_on}}
               - --reason={{job.parameters.reason}}
               - --by={{job.parameters.by}}
+              - --value-export-path={{job.parameters.value_export_path}}
+              - --value-plan-path={{job.parameters.value_plan_path}}
+              - --overwrite-task={{job.parameters.overwrite_task}}
+
+    cap_plan_suite:
+      name: cap-plan-suite
+      email_notifications: *on_failure_email
+      description: >-
+        Sizes a value suite and writes its plan (evals/harbor/cap_harbor/plan_suite.py --job decide). No model tokens, and it reads tables
+        only. With run_id empty it sizes from the named stand-in pool and labels the plan preview_only, which adopt refuses: use it to
+        pre-register. With run_id set to a calibration run (job-<id>) it counts that run's per-task passes from cap_evals.harbor_trials the
+        way gate.py does (hacks from harbor_integrity and integrity_review, fallback trials and canaries left out) and writes the plan
+        JSON to value_plan_path under /Volumes/<catalog>/cap_evals/benchmark_sessions, which cap-draft-change's value_plan_path reads.
+      run_as:
+        service_principal_name: ${var.eval_application_id}
+      max_concurrent_runs: 2
+      parameters:
+        - name: run_id
+          default: ""
+        - name: suite_name
+          default: ""
+        - name: sample_manifest_path
+          default: ""
+        - name: pool
+          default: "WL93"
+        - name: target_gain
+          default: ""
+        - name: margin
+          default: "0.10"
+        - name: margin_rationale
+          default: ""
+        - name: power
+          default: "0.80"
+        - name: k
+          default: "5"
+        - name: value_plan_path
+          default: ""
+      environments:
+        - environment_key: harbor
+          spec: *harbor_env
+      tasks:
+        - task_key: plan_suite
+          environment_key: harbor
+          max_retries: 0
+          disable_auto_optimization: true
+          timeout_seconds: 1800
+          python_wheel_task:
+            package_name: cap_kit_evals
+            entry_point: run
+            parameters:
+              - evals/harbor/cap_harbor/plan_suite.py
+              - --job
+              - decide
+              - --pool={{job.parameters.pool}}
+              - --run-id={{job.parameters.run_id}}
+              - --suite-name={{job.parameters.suite_name}}
+              - --sample-manifest={{job.parameters.sample_manifest_path}}
+              - --target-gain={{job.parameters.target_gain}}
+              - --margin={{job.parameters.margin}}
+              - --margin-rationale={{job.parameters.margin_rationale}}
+              - --power={{job.parameters.power}}
+              - --k={{job.parameters.k}}
+              - --out={{job.parameters.value_plan_path}}
+              - --trials-table=${var.catalog}.cap_evals.harbor_trials
+              - --integrity-table=${var.catalog}.cap_evals.harbor_integrity
+              - --review-dataset=${var.catalog}.cap_evals.integrity_review
+              - --code-dir=@kit/evals/harbor
+              - --volume-root=/Volumes/${var.catalog}/cap_evals/benchmark_sessions
