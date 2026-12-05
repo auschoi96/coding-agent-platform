@@ -3,9 +3,7 @@ import { Link } from 'react-router';
 import { Alert, AlertDescription, Badge, Button } from '@databricks/appkit-ui/react';
 import { AlertTriangle, Check, Compass, Copy, ExternalLink as ExternalLinkIcon } from 'lucide-react';
 import { ExternalLink, Panel } from '@/components/ui';
-import { SampleManifestAuditPanel } from '@/components/Wp38AuditPanels';
 import { ago, count, escapeInvisibleChars, utc } from '@/lib/format';
-import type { SampleManifestAuditInput } from '@/lib/wp38-display';
 import { useCatalogParams, useJson, useKit } from '@/lib/kit';
 import { useSwrAnalyticsQuery } from '@/lib/swr-query';
 import type { BundleRow } from '@/lib/types';
@@ -62,11 +60,7 @@ function CopyableCommand({ label, command, testId }: { label: string; command: s
  * Surfaces read-only status from `cap_evals.value_sample_draws`, `cap_evals.session_review`
  * (only when readable OBO; link-only otherwise), and adopted `card.suite_role = 'value'` suites.
  */
-export function ValueSuiteBuilderPanel({
-  sampleManifestAudit,
-}: {
-  sampleManifestAudit?: SampleManifestAuditInput | null;
-} = {}) {
+export function ValueSuiteBuilderPanel() {
   const kit = useKit();
   const params = useCatalogParams();
   const bundles = useJson<BundleRow[]>('/api/cc/bundles');
@@ -412,11 +406,6 @@ export function ValueSuiteBuilderPanel({
             </p>
           </li>
         </ol>
-        {sampleManifestAudit && (
-          <div className="mt-3">
-            <SampleManifestAuditPanel manifest={sampleManifestAudit} />
-          </div>
-        )}
       </Panel>
     </section>
   );

@@ -1988,4 +1988,102 @@ describe('ChangeSetPage full applied inputs digest', () => {
       globalThis.fetch = origFetch;
     }
   });
+
+  it('D1 (WP3.8): renders linked verdict badge and review provenance pill from real Approve 200 server response shape', async () => {
+    const changeId = 'chg-wp38-linked-200';
+    const detailEntry = {
+      data: {
+        ...BASE_DETAIL,
+        change: { ...BASE_DETAIL.change, id: changeId, note: 'Linked verdict provenance test (job-888)' },
+      },
+      loading: false,
+      error: null,
+      nextAction: null,
+    };
+    jsonState.clear();
+    jsonState.set(`/api/cc/change-sets/${changeId}?n=0`, detailEntry);
+    jsonState.set(`/api/cc/change-sets/${changeId}?n=1`, detailEntry);
+    jsonState.set(`/api/cc/changes/${changeId}/files`, {
+      data: null,
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+    jsonState.set(`/api/cc/changes/${changeId}/files?n=1`, {
+      data: null,
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn<typeof fetch>(() =>
+      Promise.resolve(
+        new Response(
+          JSON.stringify({
+            verdict: {
+              run_id: 'job-888',
+              verdict: 'incomplete',
+              variant: 'candidate',
+              gated_at: '2026-12-05 01:00:00',
+              card_incomplete_kinds: 'awaiting_integrity_review',
+              card_review_provenance: 'human=3,rule=1,expired=1,pending=2',
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      )
+    );
+
+    const dom = installTestDom();
+    try {
+      const mounted = mountReact(
+        <MemoryRouter initialEntries={[`/change-sets/${changeId}`]}>
+          <Routes>
+            <Route path="/change-sets/:id" element={<ChangeSetPage />} />
+          </Routes>
+        </MemoryRouter>,
+        dom.container
+      );
+      await new Promise((r) => setTimeout(r, 15));
+
+      const stack: Array<{
+        tagName?: string;
+        childNodes?: unknown[];
+        textContent?: string;
+      }> = [dom.container];
+      let approveBtn: (typeof stack)[number] | null = null;
+      while (stack.length > 0) {
+        const node = stack.shift()!;
+        if (node.tagName === 'BUTTON' && (node.textContent ?? '').includes('Approve plan')) {
+          approveBtn = node;
+          break;
+        }
+        for (const c of node.childNodes ?? []) {
+          if (c && typeof c === 'object') stack.push(c as (typeof stack)[number]);
+        }
+      }
+      expect(approveBtn).not.toBeNull();
+      const propsKey = Object.keys(approveBtn as object).find((k) => k.startsWith('__reactProps$'));
+      const onClick = (
+        propsKey ? Object.getOwnPropertyDescriptor(approveBtn as object, propsKey)?.value : undefined
+      ) as { onClick?: () => void } | undefined;
+      onClick?.onClick?.();
+      await new Promise((r) => setTimeout(r, 25));
+
+      const fullText = dom.container.textContent ?? '';
+      expect(fullText).toContain('job-888');
+      expect(fullText).toContain('Awaiting integrity review');
+      expect(fullText).toContain('Review answers:');
+      expect(fullText).toContain('3 human');
+      expect(fullText).toContain('1 rule');
+      expect(fullText).toContain('1 expired');
+      expect(fullText).toContain('2 pending');
+
+      mounted.unmount();
+    } finally {
+      dom.cleanup();
+      globalThis.fetch = origFetch;
+    }
+  });
 });

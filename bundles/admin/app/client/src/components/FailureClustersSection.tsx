@@ -12,11 +12,9 @@ import {
 } from '@databricks/appkit-ui/react';
 import { AlertTriangle } from 'lucide-react';
 import { CompactEmptySection, DataState, Panel } from '@/components/ui';
-import { SessionReviewAuditTable } from '@/components/Wp38AuditPanels';
 import { useCatalogParams } from '@/lib/kit';
 import { useSwrAnalyticsQuery } from '@/lib/swr-query';
 import { ago, count, escapeInvisibleChars, sanitizeClusterParam } from '@/lib/format';
-import type { SessionReviewAuditInput } from '@/lib/wp38-display';
 
 const EMPTY_MESSAGE =
   'No flagged failure clusters yet. Enable cap-session-review once pilot sessions are running to surface loops, tool errors, and credential touches with one-click benchmark creation.';
@@ -25,11 +23,7 @@ const EMPTY_MESSAGE =
  * Existing "Where agents struggle" panel relocated from Home to Evals (R2),
  * keeping its approved copy and states until Step 7 restyles Evals.
  */
-export function FailureClustersSection({
-  reviewAudit,
-}: {
-  reviewAudit?: SessionReviewAuditInput | null;
-} = {}) {
+export function FailureClustersSection() {
   const params = useCatalogParams();
 
   const tablePresence = useSwrAnalyticsQuery('value_table_presence', params);
@@ -127,11 +121,6 @@ export function FailureClustersSection({
             )}
           </DataState>
         </Panel>
-      )}
-      {reviewAudit && (
-        <div className="mt-3">
-          <SessionReviewAuditTable audit={reviewAudit} />
-        </div>
       )}
     </section>
   );
