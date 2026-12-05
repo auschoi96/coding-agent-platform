@@ -1904,4 +1904,187 @@ describe('ChangeSetPage full applied inputs digest', () => {
       globalThis.fetch = origFetch;
     }
   });
+
+  it('WP3.8 §2: renders server 409 expired_integrity_review error and nextAction verbatim under Approve refused inside Checks', async () => {
+    const changeId = 'chg-wp38-expired-409';
+    const serverError =
+      'eval run job-777 has an expired integrity review (>7d unreviewed: 1 flagged trial): resolve the Integrity Review queue item for those trial(s), then re-gate by repairing the gate task before approving';
+    const serverNext =
+      'Resolve the expired Integrity Review queue item for the flagged trial(s), repair the gate task to re-gate, then retry Approve.';
+
+    jsonState.clear();
+    jsonState.set(`/api/cc/change-sets/${changeId}?n=0`, {
+      data: {
+        ...BASE_DETAIL,
+        change: { ...BASE_DETAIL.change, id: changeId, note: 'Expired integrity review test (job-777)' },
+      },
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+    jsonState.set(`/api/cc/changes/${changeId}/files`, {
+      data: null,
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn<typeof fetch>(() =>
+      Promise.resolve(
+        new Response(JSON.stringify({ error: serverError, nextAction: serverNext }), {
+          status: 409,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      )
+    );
+
+    const dom = installTestDom();
+    try {
+      const mounted = mountReact(
+        <MemoryRouter initialEntries={[`/change-sets/${changeId}`]}>
+          <Routes>
+            <Route path="/change-sets/:id" element={<ChangeSetPage />} />
+          </Routes>
+        </MemoryRouter>,
+        dom.container
+      );
+      await new Promise((r) => setTimeout(r, 15));
+
+      const stack: Array<{
+        tagName?: string;
+        childNodes?: unknown[];
+        getAttribute?: (k: string) => string | null;
+        textContent?: string;
+      }> = [dom.container];
+      let approveBtn: (typeof stack)[number] | null = null;
+      while (stack.length > 0) {
+        const node = stack.shift()!;
+        if (node.tagName === 'BUTTON' && (node.textContent ?? '').includes('Approve plan')) {
+          approveBtn = node;
+          break;
+        }
+        for (const c of node.childNodes ?? []) {
+          if (c && typeof c === 'object') stack.push(c as (typeof stack)[number]);
+        }
+      }
+      expect(approveBtn).not.toBeNull();
+      const propsKey = Object.keys(approveBtn as object).find((k) => k.startsWith('__reactProps$'));
+      const onClick = (
+        propsKey ? Object.getOwnPropertyDescriptor(approveBtn as object, propsKey)?.value : undefined
+      ) as { onClick?: () => void } | undefined;
+      onClick?.onClick?.();
+      await new Promise((r) => setTimeout(r, 25));
+
+      const fullText = dom.container.textContent ?? '';
+      expect(fullText).toContain('Approve refused');
+      expect(fullText).toContain(serverError);
+      expect(fullText).toContain(serverNext);
+      expect(fullText).toContain('Approve is disabled: see Evaluation.');
+
+      mounted.unmount();
+    } finally {
+      dom.cleanup();
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('D1 (WP3.8): renders linked verdict badge and review provenance pill from real Approve 200 server response shape', async () => {
+    const changeId = 'chg-wp38-linked-200';
+    const detailEntry = {
+      data: {
+        ...BASE_DETAIL,
+        change: { ...BASE_DETAIL.change, id: changeId, note: 'Linked verdict provenance test (job-888)' },
+      },
+      loading: false,
+      error: null,
+      nextAction: null,
+    };
+    jsonState.clear();
+    jsonState.set(`/api/cc/change-sets/${changeId}?n=0`, detailEntry);
+    jsonState.set(`/api/cc/change-sets/${changeId}?n=1`, detailEntry);
+    jsonState.set(`/api/cc/changes/${changeId}/files`, {
+      data: null,
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+    jsonState.set(`/api/cc/changes/${changeId}/files?n=1`, {
+      data: null,
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn<typeof fetch>(() =>
+      Promise.resolve(
+        new Response(
+          JSON.stringify({
+            verdict: {
+              run_id: 'job-888',
+              verdict: 'improvement',
+              variant: 'candidate',
+              gated_at: '2026-12-05 01:00:00',
+              card_incomplete_kinds: null,
+              card_review_provenance: 'human=3,rule=1,expired=0,pending=0',
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      )
+    );
+
+    const dom = installTestDom();
+    try {
+      const mounted = mountReact(
+        <MemoryRouter initialEntries={[`/change-sets/${changeId}`]}>
+          <Routes>
+            <Route path="/change-sets/:id" element={<ChangeSetPage />} />
+          </Routes>
+        </MemoryRouter>,
+        dom.container
+      );
+      await new Promise((r) => setTimeout(r, 15));
+
+      const stack: Array<{
+        tagName?: string;
+        childNodes?: unknown[];
+        textContent?: string;
+      }> = [dom.container];
+      let approveBtn: (typeof stack)[number] | null = null;
+      while (stack.length > 0) {
+        const node = stack.shift()!;
+        if (node.tagName === 'BUTTON' && (node.textContent ?? '').includes('Approve plan')) {
+          approveBtn = node;
+          break;
+        }
+        for (const c of node.childNodes ?? []) {
+          if (c && typeof c === 'object') stack.push(c as (typeof stack)[number]);
+        }
+      }
+      expect(approveBtn).not.toBeNull();
+      const propsKey = Object.keys(approveBtn as object).find((k) => k.startsWith('__reactProps$'));
+      const onClick = (
+        propsKey ? Object.getOwnPropertyDescriptor(approveBtn as object, propsKey)?.value : undefined
+      ) as { onClick?: () => void } | undefined;
+      onClick?.onClick?.();
+      await new Promise((r) => setTimeout(r, 25));
+
+      const fullText = dom.container.textContent ?? '';
+      expect(fullText).toContain('job-888');
+      expect(fullText).toContain('Review answers:');
+      expect(fullText).toContain('3 human');
+      expect(fullText).toContain('1 rule');
+      expect(fullText).toContain('0 expired');
+      expect(fullText).toContain('0 pending');
+      expect(fullText).not.toContain('Awaiting integrity review');
+      expect(fullText).not.toContain('Integrity review expired');
+
+      mounted.unmount();
+    } finally {
+      dom.cleanup();
+      globalThis.fetch = origFetch;
+    }
+  });
 });

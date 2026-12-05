@@ -755,7 +755,14 @@ export function evaluateLinkedVerdictBlock(
 
   return null;
 }
-type LinkedVerdict = { run_id: string; verdict: string | null; variant: string | null; gated_at: string | null };
+type LinkedVerdict = {
+  run_id: string;
+  verdict: string | null;
+  variant: string | null;
+  gated_at: string | null;
+  card_incomplete_kinds: string | null;
+  card_review_provenance: string | null;
+};
 const RECENT = 50; // the Job's runs read for each page: plan runs older than this many runs are planned again
 const ACTIVE = ['QUEUED', 'PENDING', 'RUNNING', 'BLOCKED', 'TERMINATING', 'WAITING'];
 
@@ -1845,7 +1852,7 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
               env.warehouse,
               'SELECT verdict, variant, CAST(gated_at AS STRING), to_json(reasons), ' +
                 "try_element_at(labels, 'card.verdict'), try_element_at(labels, 'card.broken_kinds'), " +
-                "try_element_at(labels, 'card.incomplete_kinds') " +
+                "try_element_at(labels, 'card.incomplete_kinds'), try_element_at(labels, 'card.review_provenance') " +
                 'FROM IDENTIFIER(:gates) WHERE run_id = :run ' +
                 'QUALIFY row_number() OVER (PARTITION BY run_id ORDER BY gated_at DESC) = 1',
               { gates, run: verdictId }
@@ -1876,7 +1883,14 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
           if (blocked) {
             throw new Refused(blocked.message, 409, blocked.nextAction);
           }
-          linked = { run_id: verdictId, verdict: cell(row[0]), variant: cell(row[1]), gated_at: cell(row[2]) };
+          linked = {
+            run_id: verdictId,
+            verdict: cell(row[0]),
+            variant: cell(row[1]),
+            gated_at: cell(row[2]),
+            card_incomplete_kinds: cell(row[6]),
+            card_review_provenance: cell(row[7]),
+          };
         }
         const params = {
           tbl: table,

@@ -160,6 +160,7 @@ export interface GateVerdictInput {
   card_better?: string | null;
   card_costs_more?: string | null;
   card_margin?: string | null;
+  card_incomplete_kinds?: string | null;
 }
 
 export interface GateVerdictDisplay {
@@ -301,6 +302,32 @@ export function gateVerdict(row: GateVerdictInput): GateVerdictDisplay {
           label: 'No baseline',
           tone: 'neutral',
           tooltip: 'No earlier baseline run in this slot yet.',
+          costsMore,
+        });
+      }
+      const incKinds =
+        typeof row.card_incomplete_kinds === 'string'
+          ? row.card_incomplete_kinds
+              .split(',')
+              .map((k) => k.trim().toLowerCase())
+              .filter(Boolean)
+          : [];
+      if (incKinds.includes('expired_integrity_review')) {
+        return attach({
+          rung: 'incomplete',
+          label: 'Incomplete',
+          tone: 'warn',
+          tooltip:
+            'Unreviewed integrity flag(s) passed the 7-day window. The run stays Incomplete (blocking baseline promotion and Change Approve) until a reviewer marks each item in Integrity Review and repairs the gate task.',
+          costsMore,
+        });
+      }
+      if (incKinds.includes('awaiting_integrity_review')) {
+        return attach({
+          rung: 'incomplete',
+          label: 'Incomplete',
+          tone: 'warn',
+          tooltip: 'Awaiting integrity review before this run can be judged or approved.',
           costsMore,
         });
       }

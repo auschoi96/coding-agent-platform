@@ -1069,7 +1069,20 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
           stmt.startsWith('SELECT verdict, variant') && params.run === 'job-77'
             ? {
                 status: { state: 'SUCCEEDED' },
-                result: { data_array: [['regression', null, '2026-12-01 10:00:00', '[]', 'worse', null, null]] },
+                result: {
+                  data_array: [
+                    [
+                      'regression',
+                      null,
+                      '2026-12-01 10:00:00',
+                      '[]',
+                      'worse',
+                      null,
+                      null,
+                      'human=2,rule=1,expired=0,pending=0',
+                    ],
+                  ],
+                },
               }
             : undefined;
         const res = await approve(' job-77 ');
@@ -1079,6 +1092,8 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
           verdict: 'regression',
           variant: null,
           gated_at: '2026-12-01 10:00:00',
+          card_incomplete_kinds: null,
+          card_review_provenance: 'human=2,rule=1,expired=0,pending=0',
         });
         const read = sqlCalls.find(gateRead);
         expect(read?.params).toEqual({ gates: 'cap_cat.cap_evals.harbor_gate_results', run: 'job-77' });
@@ -1087,6 +1102,7 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
         expect(read?.statement).toContain("try_element_at(labels, 'card.verdict')");
         expect(read?.statement).toContain("try_element_at(labels, 'card.broken_kinds')");
         expect(read?.statement).toContain("try_element_at(labels, 'card.incomplete_kinds')");
+        expect(read?.statement).toContain("try_element_at(labels, 'card.review_provenance')");
         expect(read?.statement).not.toContain('job-77');
         expect(read?.inUserContext).toBe(true);
         expect(inserted()[0]?.params.verdict_id).toBe('job-77');

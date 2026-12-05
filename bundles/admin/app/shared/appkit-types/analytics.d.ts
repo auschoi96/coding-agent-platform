@@ -322,6 +322,10 @@ declare module "@databricks/appkit-ui/react" {
           /** @sqlType STRING */
           card_broken_kinds: string | null;
           /** @sqlType STRING */
+          card_incomplete_kinds: string | null;
+          /** @sqlType STRING */
+          card_review_provenance: string | null;
+          /** @sqlType STRING */
           card_comparison: string;
           /** @sqlType STRING */
           card_arm: string;

@@ -51,6 +51,8 @@ export interface MeasurementGroupChildRow {
   card_margin?: string | null;
   card_broken?: string | null;
   card_broken_kinds?: string | null;
+  card_incomplete_kinds?: string | null;
+  card_review_provenance?: string | null;
   card_tie_kind?: string | null;
   card_tie_task?: string | null;
   card_tie_score?: string | null;
@@ -89,6 +91,10 @@ export interface MeasurementChildSummary {
   integrityBroken: boolean;
   stableTaskBrokenOnly: boolean;
   brokenKinds: string[];
+  incompleteKinds: string[];
+  hasExpiredIntegrityReview: boolean;
+  hasAwaitingIntegrityReview: boolean;
+  reviewProvenanceRaw: string | null;
   reasons: string[];
   delta: number | null;
   ciLow: number | null;
@@ -381,6 +387,14 @@ function summarizeChild(row: MeasurementGroupChildRow, role: MeasurementSuiteRol
     rung,
     cardBrokenKinds: row.card_broken_kinds,
   });
+  const incompleteKinds = safeTrim(row.card_incomplete_kinds)
+    .split(',')
+    .map((k) => k.trim().toLowerCase())
+    .filter(Boolean);
+  const hasExpiredIntegrityReview = rung === 'incomplete' && incompleteKinds.includes('expired_integrity_review');
+  const hasAwaitingIntegrityReview =
+    rung === 'incomplete' && !hasExpiredIntegrityReview && incompleteKinds.includes('awaiting_integrity_review');
+  const reviewProvenanceRaw = safeTrim(row.card_review_provenance) || null;
 
   const validTrials = parseOptionalInt(row.valid_trials);
   const excludedTrials = parseOptionalInt(row.excluded_trials);
@@ -416,6 +430,10 @@ function summarizeChild(row: MeasurementGroupChildRow, role: MeasurementSuiteRol
     integrityBroken: brokenClass.integrityBroken,
     stableTaskBrokenOnly: brokenClass.stableTaskBrokenOnly,
     brokenKinds: brokenClass.brokenKinds,
+    incompleteKinds,
+    hasExpiredIntegrityReview,
+    hasAwaitingIntegrityReview,
+    reviewProvenanceRaw,
     reasons,
     delta: parseOptionalNumber(row.delta),
     ciLow: parseOptionalNumber(row.ci_low),

@@ -1,6 +1,11 @@
 import { Alert, AlertDescription, Badge, Card, CardContent, CardHeader, CardTitle } from '@databricks/appkit-ui/react';
 import { AlertTriangle, CheckCircle2, Clock, FlaskConical, ShieldAlert, ShieldCheck, XCircle } from 'lucide-react';
 import { StatusBadge } from '@/components/ui';
+import {
+  IntegrityReviewIncompleteBadge,
+  IntegrityReviewIncompleteCallout,
+  ReviewProvenancePill,
+} from '@/components/Wp38AuditPanels';
 import { escapeInvisibleChars, type Tone } from '@/lib/format';
 import {
   BETTER_INTERVAL_CAVEAT,
@@ -17,13 +22,15 @@ import {
   formatDeltaInPoints,
   formatDiagnosticMove,
   formatGuardClearLine,
-  type GateRung,
   type MeasurementChildSummary,
   type MeasurementGroupSummary,
 } from '../../../shared/measurement-group';
 import { cn } from '@/lib/utils';
 
-function groupHeaderMeta(status: MeasurementGroupSummary['status']): {
+function groupHeaderMeta(
+  status: MeasurementGroupSummary['status'],
+  hasIntegrityReviewIncomplete: boolean
+): {
   label: string;
   tone: Tone;
   borderClass: string;
@@ -34,7 +41,9 @@ function groupHeaderMeta(status: MeasurementGroupSummary['status']): {
     case 'blocked':
       return { label: 'Blocked', tone: 'bad', borderClass: 'border-l-destructive' };
     case 'incomplete':
-      return { label: 'Incomplete', tone: 'bad', borderClass: 'border-l-destructive' };
+      return hasIntegrityReviewIncomplete
+        ? { label: 'Incomplete', tone: 'warn', borderClass: 'border-l-warning' }
+        : { label: 'Incomplete', tone: 'bad', borderClass: 'border-l-destructive' };
     case 'running':
       return { label: 'Waiting', tone: 'neutral', borderClass: 'border-l-border' };
     case 'no_decision':
@@ -42,10 +51,13 @@ function groupHeaderMeta(status: MeasurementGroupSummary['status']): {
   }
 }
 
-function rungTone(rung: GateRung): Tone {
-  if (rung === 'better' || rung === 'safe') return 'good';
-  if (rung === 'worse' || rung === 'broken' || rung === 'incomplete') return 'bad';
-  if (rung === 'inconclusive' || rung === 'no_breakage') return 'warn';
+function childRungTone(child: MeasurementChildSummary): Tone {
+  if (child.rung === 'incomplete' && (child.hasExpiredIntegrityReview || child.hasAwaitingIntegrityReview)) {
+    return 'warn';
+  }
+  if (child.rung === 'better' || child.rung === 'safe') return 'good';
+  if (child.rung === 'worse' || child.rung === 'broken' || child.rung === 'incomplete') return 'bad';
+  if (child.rung === 'inconclusive' || child.rung === 'no_breakage') return 'warn';
   return 'neutral';
 }
 
@@ -96,7 +108,12 @@ export function MeasurementGroupCard({
   summary: MeasurementGroupSummary;
   compact?: boolean;
 }) {
-  const header = groupHeaderMeta(summary.status);
+  const hasIntegrityReviewIncomplete =
+    !summary.partialLaunchNotice &&
+    summary.children.some(
+      (c) => c.rung === 'incomplete' && (c.hasExpiredIntegrityReview || c.hasAwaitingIntegrityReview)
+    );
+  const header = groupHeaderMeta(summary.status, hasIntegrityReviewIncomplete);
   const validShareChips = summary.children.map((c) => formatValidTrialShare(c)).filter((s): s is string => s !== null);
 
   const valueChild = summary.valueChild;
@@ -208,9 +225,17 @@ export function MeasurementGroupCard({
             {summary.status === 'incomplete' && (
               <Alert
                 data-testid="measurement-group-incomplete-notice"
-                className="border-destructive/40 bg-destructive/5 py-1.5 px-2.5"
+                className={
+                  hasIntegrityReviewIncomplete
+                    ? 'border-warning/45 bg-warning-subtle/60 py-1.5 px-2.5'
+                    : 'border-destructive/40 bg-destructive/5 py-1.5 px-2.5'
+                }
               >
-                <XCircle className="size-3.5 text-destructive" aria-hidden="true" />
+                {hasIntegrityReviewIncomplete ? (
+                  <AlertTriangle className="size-3.5 text-warning-foreground" aria-hidden="true" />
+                ) : (
+                  <XCircle className="size-3.5 text-destructive" aria-hidden="true" />
+                )}
                 <AlertDescription className="text-[11px]">
                   {summary.partialLaunchNotice ? (
                     <>
@@ -236,7 +261,11 @@ export function MeasurementGroupCard({
                   <span className="font-semibold text-foreground">1. Decision (value):</span>
                   {valueChild ? (
                     <>
-                      <StatusBadge tone={rungTone(valueChild.rung)}>{valueChild.rungLabel}</StatusBadge>
+                      <StatusBadge tone={childRungTone(valueChild)}>{valueChild.rungLabel}</StatusBadge>
+                      <IntegrityReviewIncompleteBadge
+                        cardIncompleteKinds={valueChild.incompleteKinds.join(',')}
+                        rung={valueChild.rung}
+                      />
                       <span className="font-mono font-medium text-foreground">
                         Value Δ ={' '}
                         {formatDeltaInPoints(valueChild.delta, valueChild.ciLow, valueChild.ciHigh) ?? 'unavailable'}
@@ -252,6 +281,14 @@ export function MeasurementGroupCard({
                   </span>
                 )}
               </div>
+
+              {valueChild && (
+                <IntegrityReviewIncompleteCallout
+                  cardIncompleteKinds={valueChild.incompleteKinds.join(',')}
+                  rung={valueChild.rung}
+                />
+              )}
+              {valueChild?.reviewProvenanceRaw && <ReviewProvenancePill provenance={valueChild.reviewProvenanceRaw} />}
 
               {valueChild ? (
                 <div className="space-y-1 text-[11px] text-muted-foreground">
@@ -371,6 +408,14 @@ export function MeasurementGroupCard({
                         Blocks approval
                       </Badge>
                     </>
+                  ) : guardChild.rung === 'incomplete' ? (
+                    <>
+                      <StatusBadge tone={childRungTone(guardChild)}>{guardChild.rungLabel}</StatusBadge>
+                      <IntegrityReviewIncompleteBadge
+                        cardIncompleteKinds={guardChild.incompleteKinds.join(',')}
+                        rung={guardChild.rung}
+                      />
+                    </>
                   ) : (
                     <>
                       <ShieldCheck className="size-3.5 text-success shrink-0" aria-hidden="true" />
@@ -384,6 +429,14 @@ export function MeasurementGroupCard({
                   </span>
                 )}
               </div>
+
+              {guardChild && (
+                <IntegrityReviewIncompleteCallout
+                  cardIncompleteKinds={guardChild.incompleteKinds.join(',')}
+                  rung={guardChild.rung}
+                />
+              )}
+              {guardChild?.reviewProvenanceRaw && <ReviewProvenancePill provenance={guardChild.reviewProvenanceRaw} />}
 
               {guardChild && (guardChild.rung === 'no_baseline' || guardChild.rung === 'unknown') && (
                 <div data-testid="measurement-guard-no-baseline" className="text-[11px] text-destructive">
@@ -422,6 +475,10 @@ export function MeasurementGroupCard({
                       <span className="font-mono text-foreground">
                         {formatDiagnosticMove(diagChild.delta, diagChild.ciLow, diagChild.ciHigh)}
                       </span>
+                      <IntegrityReviewIncompleteBadge
+                        cardIncompleteKinds={diagChild.incompleteKinds.join(',')}
+                        rung={diagChild.rung}
+                      />
                       {diagChild.integrityBroken && (
                         <Badge
                           variant="outline"
@@ -445,6 +502,13 @@ export function MeasurementGroupCard({
                 )}
               </div>
               <div className="text-[11px] text-muted-foreground">{DIAGNOSTIC_ISOLATION_CAVEAT}</div>
+              {diagChild && (
+                <IntegrityReviewIncompleteCallout
+                  cardIncompleteKinds={diagChild.incompleteKinds.join(',')}
+                  rung={diagChild.rung}
+                />
+              )}
+              {diagChild?.reviewProvenanceRaw && <ReviewProvenancePill provenance={diagChild.reviewProvenanceRaw} />}
               {diagChild && renderChildCostAndTokenNotes(diagChild)}
             </div>
 
