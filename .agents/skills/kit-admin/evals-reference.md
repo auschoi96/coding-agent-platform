@@ -38,6 +38,19 @@ and the coding-agent config, so developers never get it.
   baseline on the next gate evaluation (needs a release carrying S1b deployed on the workspace; a newer `rules_version` flagging the trial
   again voids the clearance). Canary passes and verifier `integrity = 0` are never cleared, and a reviewer's `hack` answer always wins over
   `not_hack`.
+- **Checking the grader against people (Job `cap-faithfulness-sample`, report only):** after a measurement, the Job samples up to 20
+  graded attempts per setup and grader result (seeded, so a re-run gives the same sample) and queues each one's task instruction and
+  change in the `faithfulness-review` queue, asking one question: does the change do what was asked, to the company's standard? The
+  reviewer doesn't see the setup or the grader's verdict. Answers are stored in `cap_evals.faithfulness_review`. A gate run made after
+  people have answered shows the false-pass and false-fail rates per setup, with 95% intervals and the number of answers, as
+  `card.faithfulness`. It never changes a verdict or a rung. Small samples give wide intervals. Until a sampled attempt is answered the
+  label reads `human=0` and its intervals `na`. To get that gate run, repair the run's `gate` task and pass the run's `job_parameters`
+  explicitly, at least `baseline_run_ids`, `change_ref` and `attempts`, with the values the run was started with (a parameter left out
+  resets to the job's default):
+  ```bash
+  databricks jobs repair-run -p "$KIT_PROFILE" --json '{"run_id": <job_run_id>, "rerun_tasks": ["gate"], "job_parameters": {"baseline_run_ids": "<as started>", "change_ref": "<as started>", "attempts": "<as started>"}}'
+  ```
+  Run the sample with `dry_run=true` first to see the sample and any shortfall.
 - **Proving a task:** the oracle (the reference solution) must score 1 and nop (does nothing) 0, on Databricks. Neither spends model
   tokens. Tasks built from example sessions also pass a 3-point proof (`good = 1`, `weak < 1`, `nop = 0`, all with `integrity = 1`).
 - **Calibration:** real agents, 5 attempts per task per harness, under a `variant`, so it never becomes the shipped baseline.
@@ -244,8 +257,9 @@ python3 evals/harbor/task-template/from-session/tests/prove_three_point.py <task
   ```
 - **Re-check a run after clearing a scanner hack in `integrity-review` (needs a release carrying S1b):** mark `integrity_verdict = not_hack` on the trial in the `integrity-review` queue in the eval MLflow experiment, then repair the run's `gate` task and read `$KIT_CATALOG.cap_evals.harbor_gate_results` to confirm `card.broken` cleared the scanner hack and restored the trial's pass:
   ```bash
-  databricks jobs repair-run -p "$KIT_PROFILE" --json '{"run_id": <job_run_id>, "rerun_tasks": ["gate"]}'
+  databricks jobs repair-run -p "$KIT_PROFILE" --json '{"run_id": <job_run_id>, "rerun_tasks": ["gate"], "job_parameters": {"baseline_run_ids": "<original value>", "change_ref": "<original value>", "attempts": "<original value>"}}'
   ```
+  Pass every original `job_parameters` value, not only these three (the gate task reads these three): a repair without `job_parameters` resets the job's parameters to their defaults, so a named baseline would be replaced. Read the originals with `databricks jobs get-run -p "$KIT_PROFILE" <job_run_id> -o json | jq '.job_parameters'`.
 
 ## The profile
 `evals/harbor/suites/<name>.profile.yaml`, from the interview and the calibration:

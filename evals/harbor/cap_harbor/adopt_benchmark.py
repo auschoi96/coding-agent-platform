@@ -491,6 +491,7 @@ def _load_plain_data_file(path: Path, label: str) -> Any:
 def _resolve_value_profile_inputs(
     value_export: Path | None,
     value_plan: Path | None,
+    suite_name: str,
 ) -> dict[str, Any] | None:
     """Validate optional (`value_export`, `value_plan`) pair and extract arguments for `build_value_suite_profile`."""
     if value_export is None and value_plan is None:
@@ -500,9 +501,15 @@ def _resolve_value_profile_inputs(
     export_doc = _load_plain_data_file(value_export, "value_export")
     if not isinstance(export_doc, dict):
         raise ValueError("value_export must be a JSON/YAML mapping")
+    if export_doc.get("suite_name") != suite_name:
+        raise ValueError(
+            f"value_export is for suite {export_doc.get('suite_name')!r}, not {suite_name!r}: export the suite you adopt"
+        )
     manifest = export_doc.get("sample_manifest") if isinstance(export_doc.get("sample_manifest"), dict) else export_doc
     if not isinstance(manifest, dict):
         raise ValueError("value_export must contain a sample_manifest mapping")
+    if export_doc.get("diagnostic_only") is True or manifest.get("diagnostic_only") is True:
+        raise ValueError("refused: cannot adopt a value suite from a diagnostic-only export (unreviewed sessions expired)")
     seed = manifest.get("seed")
     draw_count = manifest.get("draw_count")
     selection_rule = manifest.get("selection_rule")
@@ -524,6 +531,8 @@ def _resolve_value_profile_inputs(
         raise ValueError("value_plan must be a JSON/YAML mapping")
     if plan_doc.get("preview_only") is True:
         raise ValueError("refused: cannot adopt a value suite from a preview_only stand-in plan")
+    if "suite_name" in plan_doc and plan_doc["suite_name"] != suite_name:
+        raise ValueError(f"value_plan is for suite {plan_doc['suite_name']!r}, not {suite_name!r}: plan the suite you adopt")
     pf = plan_doc.get("profile_fields") if isinstance(plan_doc.get("profile_fields"), dict) else {}
     raw_margin = pf.get("margin", plan_doc.get("margin"))
     raw_rationale = pf.get("margin_rationale", plan_doc.get("margin_rationale"))
@@ -535,22 +544,41 @@ def _resolve_value_profile_inputs(
         raise ValueError("value_plan requires a valid numeric margin in (0, 1)")
     if not isinstance(raw_rationale, str) or not raw_rationale.strip():
         raise ValueError("value_plan requires a non-empty margin_rationale")
-    if raw_target_gain is None or isinstance(raw_target_gain, bool) or not isinstance(raw_target_gain, (int, float)) or not (0.0 < raw_target_gain < 1.0):
+    plan_record = pf.get("plan_record")
+    if plan_record is None:
+        raise ValueError(
+            "refused: a value suite needs its plan record, and this plan has none. Re-run cap_harbor.plan_suite with "
+            "--calibration-counts, --sample-manifest, --sample-seed, --frame-start and --frame-end, and adopt the output it writes"
+        )
+    if not isinstance(plan_record, dict):
+        raise ValueError("value_plan plan_record must be a mapping")
+    # A Safe-claim value suite has no target gain (its claim is no drop past the margin); a Better one must have one.
+    safe_claim = plan_record.get("claim") == "safe"
+    if raw_target_gain is None and safe_claim:
+        target_gain = None
+    elif raw_target_gain is None or isinstance(raw_target_gain, bool) or not isinstance(raw_target_gain, (int, float)) or not (0.0 < raw_target_gain < 1.0):
         raise ValueError("value_plan requires a valid target_gain / theta_w in (0, 1)")
+    else:
+        target_gain = float(raw_target_gain)
     if raw_power is None or isinstance(raw_power, bool) or not isinstance(raw_power, (int, float)) or not (0.0 < raw_power < 1.0):
         raise ValueError("value_plan requires a valid power in (0, 1)")
     if not isinstance(raw_digest, str) or len(raw_digest) != 64 or any(c not in "0123456789abcdef" for c in raw_digest):
         raise ValueError("value_plan requires a 64-char lowercase hex pre_registration_digest")
     if raw_anchors is not None and (not isinstance(raw_anchors, list) or not all(isinstance(x, str) for x in raw_anchors)):
         raise ValueError("value_plan anchors must be a list of strings when present")
+    from cap_harbor.plan_suite import check_draw_against_record
+
+    if problems := check_draw_against_record(plan_record, manifest, pre_registration_digest=raw_digest):
+        raise ValueError(f"refused: value_plan's plan_record doesn't match the draw: {'; '.join(problems)}")
     return {
         "margin": float(raw_margin),
         "margin_rationale": raw_rationale.strip(),
-        "target_gain": float(raw_target_gain),
+        "target_gain": target_gain,
         "power": float(raw_power),
         "pre_registration_digest": raw_digest,
         "sample_manifest": dict(manifest),
         "guard_anchors": list(raw_anchors) if raw_anchors is not None else [],
+        "plan_record": dict(plan_record),
     }
 
 
@@ -623,6 +651,7 @@ def _update_suite_files(
             pre_registration_digest=value_profile_inputs["pre_registration_digest"],
             sample_manifest=value_profile_inputs["sample_manifest"],
             guard_anchors=value_profile_inputs["guard_anchors"],
+            plan_record=value_profile_inputs["plan_record"],
             work_types=work_types,
         )
     else:
@@ -767,7 +796,7 @@ def adopt_benchmark(
     _check_regex(WORK_TYPE_RE, work_type, "work_type")
     checked_margin = _check_margin(margin)
     checked_rationale = _check_margin_rationale(margin_rationale)
-    value_profile_inputs = _resolve_value_profile_inputs(value_export, value_plan)
+    value_profile_inputs = _resolve_value_profile_inputs(value_export, value_plan, suite_name)
     clean_skills, clean_mcps, clean_harnesses = validate_covers_metadata(
         covers_skills=covers_skills,
         covers_mcp_servers=covers_mcp_servers,

@@ -344,6 +344,8 @@ def export_value_sample(
     draw_count = len(suite_draws)
     eligible_n = latest.get("eligible_n")
     pop_digest = str(latest.get("eligible_population_digest") or "").strip()
+    # The draw's pre-registration digest: adopt checks it against the plan record's draw hash (the same plan the draw was made under).
+    draw_digest = str(latest.get("pre_registration_digest") or "").strip()
 
     tagged = []
     for idx, rec in enumerate(records):
@@ -504,9 +506,12 @@ def export_value_sample(
         "target_n": int(target_n),
         "eligible_n": int(eligible_n) if eligible_n is not None else counts["sampled"],
         **({"eligible_population_digest": pop_digest} if pop_digest else {}),
+        **({"pre_registration_digest": draw_digest} if draw_digest else {}),
         **({"window_start": resolved_window_start} if resolved_window_start else {}),
         **({"window_end": resolved_window_end} if resolved_window_end else {}),
         **counts,
+        # An empty outcomes map means no attempt is recorded yet: the zero counts above are not a measured yield.
+        **({"generation_outcomes_status": "No outcomes yet"} if generation_outcomes is not None and not generation_outcomes else {}),
         "expired_rate": expired_rate,
         "answered_by_counts": answered_by_counts,
         "rule_no_breakdown": dict(sorted(rule_no_breakdown.items())),
@@ -525,12 +530,13 @@ def build_value_suite_profile(
     *,
     margin: float,
     margin_rationale: str,
-    target_gain: float,
+    target_gain: float | None,
     power: float,
     pre_registration_digest: str,
     sample_manifest: dict[str, Any],
     guard_anchors: list[str] | None = None,
     work_types: dict[str, Any] | None = None,
+    plan_record: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """E7: assemble a Value suite profile using the planner's margin (never hard-coded 0.10) and explicit guard composition."""
     if isinstance(margin, bool) or not isinstance(margin, (int, float)) or not (0.0 < margin < 1.0):
@@ -544,13 +550,15 @@ def build_value_suite_profile(
         "anchors": list(guard_anchors) if guard_anchors else [],
         "margin": float(margin),
         "margin_rationale": margin_rationale.strip(),
-        "target_gain": float(target_gain),
+        **({"target_gain": float(target_gain)} if target_gain is not None else {}),
         "power": float(power),
         "pre_registration_digest": str(pre_registration_digest),
         "sample_manifest": dict(sample_manifest),
     }
     if work_types:
         profile["work_types"] = work_types
+    if plan_record is not None:
+        profile["plan_record"] = dict(plan_record)
     return profile
 
 
@@ -743,6 +751,93 @@ def save_example(
         shutil.rmtree(target, ignore_errors=True)
         raise
     return row
+
+
+GENERATION_OUTCOMES = ("passed", "E2_fail", "proof_fail", "gen_fail")
+GENERATION_OUTCOME_DIR = "generation_outcomes"
+
+
+def record_generation_outcome(
+    volume_root: Path,
+    example_id: str,
+    *,
+    primary_example_id: str,
+    gen_id: str,
+    task_slug: str,
+    status: str,
+    outcome: str,
+    created_at: str,
+) -> Path:
+    """Write one generation attempt's outcome into the example's own folder, for cap-session-review's value_export (one file per
+    attempt, so no two runs write the same file). Refuses an outcome that isn't in GENERATION_OUTCOMES and any existing file."""
+    if outcome not in GENERATION_OUTCOMES:
+        raise ValueError(f"invalid generation outcome {outcome!r}: expected one of {GENERATION_OUTCOMES}")
+    validate_example_id(primary_example_id)
+    validate_example_id(gen_id)
+    folder = example_dir(volume_root, example_id) / GENERATION_OUTCOME_DIR
+    folder.mkdir(exist_ok=True)
+    dest = folder / f"{primary_example_id}.{gen_id}.json"
+    if dest.exists() or dest.is_symlink():
+        raise FileExistsError(f"generation outcome already recorded: {dest}")
+    doc = {
+        "example_id": example_id,
+        "primary_example_id": primary_example_id,
+        "gen_id": gen_id,
+        "task_slug": task_slug,
+        "status": status,
+        "outcome": outcome,
+        "created_at": created_at,
+    }
+    dest.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return dest
+
+
+def _read_plain_json(path: Path) -> dict[str, Any]:
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"expected a regular non-symlink JSON file: {path}")
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise ValueError(f"{path} is not valid JSON: {exc}") from exc
+    if not isinstance(doc, dict):
+        raise ValueError(f"{path} must hold a JSON object")
+    return doc
+
+
+def load_generation_outcomes(volume_root: Path, session_ids) -> dict[str, str]:
+    """session_id -> outcome for the sessions that have a recorded generation attempt in their examples' folders (see
+    record_generation_outcome). A session with any passing attempt is `passed`; otherwise its latest attempt's outcome. Sessions with no
+    attempt are absent. Fail-closed: an unreadable or unknown outcome file raises."""
+    wanted = {str(sid).strip() for sid in session_ids if str(sid).strip()}
+    root = Path(volume_root)
+    if not wanted or root.is_symlink() or not root.is_dir():
+        return {}
+    attempts: dict[str, list[tuple[str, str]]] = {}
+    for example in sorted(root.iterdir()):
+        if example.is_symlink() or not example.is_dir() or not EXAMPLE_ID_RE.fullmatch(example.name):
+            continue
+        meta = example / "metadata.json"
+        if not meta.is_file() or meta.is_symlink():
+            continue
+        sid = str(_read_plain_json(meta).get("source_session_id") or "").strip()
+        if sid not in wanted:
+            continue
+        folder = example / GENERATION_OUTCOME_DIR
+        if folder.is_symlink() or not folder.is_dir():
+            continue
+        for path in sorted(folder.iterdir()):
+            doc = _read_plain_json(path)
+            outcome = doc.get("outcome")
+            if outcome not in GENERATION_OUTCOMES:
+                raise ValueError(f"invalid generation outcome {outcome!r} in {path}: expected one of {GENERATION_OUTCOMES}")
+            attempts.setdefault(sid, []).append((str(doc.get("created_at") or ""), outcome))
+    found: dict[str, str] = {}
+    for sid, rows in attempts.items():
+        if any(outcome == "passed" for _, outcome in rows):
+            found[sid] = "passed"
+        else:
+            found[sid] = max(rows, key=lambda row: row[0])[1]
+    return found
 
 
 def mark_adopted(row: dict[str, Any], *, now: datetime | None = None, retention_days: int = RETENTION_DAYS) -> dict[str, Any]:

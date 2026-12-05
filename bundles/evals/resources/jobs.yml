@@ -391,6 +391,9 @@ resources:
               - ${var.catalog}.cap_evals.harbor_integrity
               - --review-dataset
               - ${var.catalog}.cap_evals.integrity_review
+              # Report only (WP2.1): card.faithfulness summarises the people's answers on the run's measurement; no verdict reads it.
+              - --faithfulness-dataset
+              - ${var.catalog}.cap_evals.faithfulness_review
               - --trigger
               - "{{job.trigger.type}}"
               - --experiment
@@ -1015,6 +1018,67 @@ resources:
               - --generation-outcomes
               - "{{job.parameters.generation_outcomes}}"
 
+    cap_faithfulness_sample:
+      name: cap-faithfulness-sample
+      email_notifications: *on_failure_email
+      description: >-
+        Report only (WP2.1): after a measurement, samples its graded attempts in cells (each setup x grader pass or fail; 20 per cell by default,
+        seeded) and queues each sampled attempt's task instruction and change, blind to the setup and the grader's verdict, in the eval
+        experiment's review queue faithfulness-review (evals/harbor/cap_harbor/faithfulness.py). The people's answers are stored as records of
+        cap_evals.faithfulness_review; a gate run made after they are in (a repair of the run's gate task with its job_parameters passed explicitly, or a later gate of the comparison)
+        reads them into card.faithfulness. Manual only; it never changes a verdict. Pass dry_run=true to see the sample and its shortfall
+        without queueing anything.
+      run_as:
+        service_principal_name: ${var.eval_application_id}
+      max_concurrent_runs: 1
+      parameters:
+        - name: run_id
+          default: ""
+        - name: per_cell
+          default: "20"
+        - name: seed
+          default: ""
+        - name: pool_run_ids
+          default: ""
+        - name: dry_run
+          default: "false"
+      environments:
+        - environment_key: review
+          spec: *review_env
+      tasks:
+        - task_key: sample
+          environment_key: review
+          max_retries: 0
+          disable_auto_optimization: true
+          timeout_seconds: 1800
+          python_wheel_task:
+            package_name: cap_kit_evals
+            entry_point: run
+            parameters:
+              - evals/harbor/cap_harbor/faithfulness.py
+              - --run-id
+              - "{{job.parameters.run_id}}"
+              - --trials-table
+              - ${var.catalog}.cap_evals.harbor_trials
+              - --volume
+              - /Volumes/${var.catalog}/cap_evals/harbor_runs
+              - --code-dir
+              - "@kit/evals/harbor"
+              - --dataset
+              - ${var.catalog}.cap_evals.faithfulness_review
+              - --experiment
+              - ${var.kit_folder}/cap-evals
+              - --reviewers
+              - ${var.integrity_reviewers}
+              - --per-cell
+              - "{{job.parameters.per_cell}}"
+              - --seed
+              - "{{job.parameters.seed}}"
+              - --pool-run-ids
+              - "{{job.parameters.pool_run_ids}}"
+              - --dry-run
+              - "{{job.parameters.dry_run}}"
+
     cap_benchmark_retention:
       name: cap-benchmark-retention
       email_notifications: *on_failure_email
@@ -1245,6 +1309,14 @@ resources:
           default: ""
         - name: by
           default: ""
+        # adopt only: a value suite (suite_role: value) from cap-session-review's value_export and cap-plan-suite's plan, both under
+        # cap_evals/benchmark_sessions. overwrite_task 'true' replaces an adopted task already in the installed inputs (the re-adopt).
+        - name: value_export_path
+          default: ""
+        - name: value_plan_path
+          default: ""
+        - name: overwrite_task
+          default: ""
       environments:
         - environment_key: harbor
           spec: *harbor_env
@@ -1287,3 +1359,80 @@ resources:
               - --accepted-on={{job.parameters.accepted_on}}
               - --reason={{job.parameters.reason}}
               - --by={{job.parameters.by}}
+              - --value-export-path={{job.parameters.value_export_path}}
+              - --value-plan-path={{job.parameters.value_plan_path}}
+              - --overwrite-task={{job.parameters.overwrite_task}}
+
+    cap_plan_suite:
+      name: cap-plan-suite
+      email_notifications: *on_failure_email
+      description: >-
+        Sizes a value suite and writes its plan (evals/harbor/cap_harbor/plan_suite.py --job decide). No model tokens, and it reads tables
+        only. With run_id empty it sizes from the named stand-in pool and labels the plan preview_only, which adopt refuses: use it to
+        pre-register. With run_id set to a calibration run (job-<id>) it counts that run's per-task passes from cap_evals.harbor_trial_usage
+        the way gate.py does (hacks from harbor_integrity and integrity_review, fallback trials and canaries left out) and writes the plan
+        JSON to value_plan_path under /Volumes/<catalog>/cap_evals/benchmark_sessions, which cap-draft-change's value_plan_path reads.
+      run_as:
+        service_principal_name: ${var.eval_application_id}
+      max_concurrent_runs: 2
+      parameters:
+        - name: run_id
+          default: ""
+        - name: suite_name
+          default: ""
+        - name: sample_manifest_path
+          default: ""
+        - name: pool
+          default: "WL93"
+        - name: target_gain
+          default: ""
+        - name: margin
+          default: "0.10"
+        - name: margin_rationale
+          default: ""
+        - name: power
+          default: "0.80"
+        - name: k
+          default: "5"
+        - name: sample_seed
+          default: ""
+        - name: frame_start
+          default: ""
+        - name: frame_end
+          default: ""
+        - name: value_plan_path
+          default: ""
+      environments:
+        - environment_key: harbor
+          spec: *harbor_env
+      tasks:
+        - task_key: plan_suite
+          environment_key: harbor
+          max_retries: 0
+          disable_auto_optimization: true
+          timeout_seconds: 1800
+          python_wheel_task:
+            package_name: cap_kit_evals
+            entry_point: run
+            parameters:
+              - evals/harbor/cap_harbor/plan_suite.py
+              - --job
+              - decide
+              - --pool={{job.parameters.pool}}
+              - --run-id={{job.parameters.run_id}}
+              - --suite-name={{job.parameters.suite_name}}
+              - --sample-manifest={{job.parameters.sample_manifest_path}}
+              - --target-gain={{job.parameters.target_gain}}
+              - --margin={{job.parameters.margin}}
+              - --margin-rationale={{job.parameters.margin_rationale}}
+              - --power={{job.parameters.power}}
+              - --k={{job.parameters.k}}
+              - --sample-seed={{job.parameters.sample_seed}}
+              - --frame-start={{job.parameters.frame_start}}
+              - --frame-end={{job.parameters.frame_end}}
+              - --out={{job.parameters.value_plan_path}}
+              - --trials-table=${var.catalog}.cap_evals.harbor_trial_usage
+              - --integrity-table=${var.catalog}.cap_evals.harbor_integrity
+              - --review-dataset=${var.catalog}.cap_evals.integrity_review
+              - --code-dir=@kit/evals/harbor
+              - --volume-root=/Volumes/${var.catalog}/cap_evals/benchmark_sessions

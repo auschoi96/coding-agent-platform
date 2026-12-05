@@ -1,0 +1,545 @@
+"""WP2.1 faithfulness check (cap_harbor/faithfulness.py). Synthetic data only: no workspace, no model call, no row in an append-only table."""
+
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from cap_harbor import faithfulness as fa
+from cap_harbor.session_review import enqueue_value_sample_batched
+from test_gate import Col, Frame
+
+HARBOR_DIR = Path(__file__).resolve().parents[1]
+REPO = HARBOR_DIR.parents[1]
+
+
+def attempt(setup: str, grader: str, i: int) -> dict:
+    return {"run_id": "job-1", "trial_id": f"{setup}-{grader}-{i}", "setup": setup, "grader": grader,
+            "sample_key": fa.sample_key(f"{setup}-{grader}-{i}")}
+
+
+def obs(setup: str, grader: str, value, human: bool = True, measurement: str = "job-1", digest: str = "sd-1", i: int = 0) -> dict:
+    return {"measurement": measurement, "suite_digest": digest, "sample_key": f"{setup}-{grader}-{value}-{human}-{i}",
+            "setup": setup, "grader": grader, "value": value, "human": human}
+
+
+# ---- Clopper-Pearson (stdlib: the eval venv has no scipy) ----
+
+def test_clopper_pearson_matches_the_closed_forms_at_the_ends():
+    alpha = 0.05
+    lo, hi = fa.clopper_pearson(0, 10)
+    assert lo == 0.0 and hi == pytest.approx(1 - (alpha / 2) ** (1 / 10), abs=1e-9)
+    lo, hi = fa.clopper_pearson(10, 10)
+    assert lo == pytest.approx((alpha / 2) ** (1 / 10), abs=1e-9) and hi == 1.0
+
+
+def test_clopper_pearson_known_middle_value_and_symmetry():
+    lo, hi = fa.clopper_pearson(5, 10)
+    assert lo == pytest.approx(0.1871, abs=1e-4) and hi == pytest.approx(0.8129, abs=1e-4)
+    for x, n in ((1, 7), (3, 20), (0, 4), (17, 50)):
+        a, b = fa.clopper_pearson(x, n)
+        c, d = fa.clopper_pearson(n - x, n)
+        assert (a, b) == pytest.approx((1 - d, 1 - c), abs=1e-9)
+
+
+def test_clopper_pearson_satisfies_its_defining_tails():
+    from cap_harbor.faithfulness import _pmf
+
+    x, n = 3, 20
+    lo, hi = fa.clopper_pearson(x, n)
+    assert sum(_pmf(k, n, lo) for k in range(x, n + 1)) == pytest.approx(0.025, abs=1e-9)
+    assert sum(_pmf(k, n, hi) for k in range(0, x + 1)) == pytest.approx(0.025, abs=1e-9)
+
+
+def test_clopper_pearson_edges():
+    assert fa.clopper_pearson(0, 0) is None
+    with pytest.raises(ValueError):
+        fa.clopper_pearson(5, 4)
+
+
+# ---- sampling ----
+
+def test_sample_cells_is_reproducible_and_records_each_shortfall():
+    eligible = [attempt("current", "pass", i) for i in range(30)] + [attempt("current", "fail", i) for i in range(5)] \
+        + [attempt("candidate", "pass", i) for i in range(3)] + [attempt("candidate", "fail", i) for i in range(25)]
+    setups = {"current", "candidate"}
+    sampled, cells = fa.sample_cells(eligible, setups, 20, "seed-a")
+
+    assert cells["current/pass"] == {"setup": "current", "grader": "pass", "population": 30, "requested": 20, "sampled": 20, "shortfall": 0}
+    assert cells["current/fail"]["sampled"] == 5 and cells["current/fail"]["shortfall"] == 15
+    assert cells["candidate/pass"]["sampled"] == 3 and cells["candidate/pass"]["shortfall"] == 17
+    assert cells["candidate/fail"]["sampled"] == 20
+    assert len(sampled) == 48
+    assert {a["sample_key"] for a in sampled} <= {a["sample_key"] for a in eligible}
+
+    again, _ = fa.sample_cells(list(reversed(eligible)), setups, 20, "seed-a")
+    assert [a["sample_key"] for a in again] == [a["sample_key"] for a in sampled]
+    other, _ = fa.sample_cells(eligible, setups, 20, "seed-b")
+    assert {a["sample_key"] for a in other} != {a["sample_key"] for a in sampled}
+
+
+def test_sample_cells_has_every_cell_even_when_empty_and_rejects_zero_per_cell():
+    sampled, cells = fa.sample_cells([], {"current"}, 20, "s")
+    assert sampled == [] and set(cells) == {"current/pass", "current/fail"}
+    assert all(c["shortfall"] == 20 for c in cells.values())
+    with pytest.raises(ValueError):
+        fa.sample_cells([], {"current"}, 0, "s")
+
+
+def test_setup_of_names_a_run_as_gate_does():
+    assert fa.setup_of("job-2", "job-1", "skill:notes@v2") == "skill:notes@v2"
+    assert fa.setup_of("job-1", "job-1", None) == "current"
+    assert fa.setup_of("job-1-x", "job-1", None) == "x"
+    assert fa.setup_of("job-2", "job-1", None) == "job-2"
+    assert fa.setup_of("job-1", None, None) == "current"
+
+
+def test_sample_key_hides_the_id_and_is_stable():
+    key = fa.sample_key("job-1-t1__0")
+    assert key == fa.sample_key("job-1-t1__0") and len(key) == 32 and "job-1" not in key
+
+
+# ---- the blind record ----
+
+def test_blind_record_names_no_run_trial_model_arm_or_grader_and_redacts_tokens():
+    # Built at run time, so no token-shaped literal sits in the source (the pre-commit secret scan).
+    token = "dapi" + "0123456789abcdef" * 2
+    terms = ["job-123456", "job-1-t1__0", "anthropic/harness.cap_gateway.coding_default", "skill:notes@v2"]
+    changes = [("M", "src/app.py", (
+        "--- a/src/app.py\n+++ b/src/app.py\n@@ -1 +1 @@\n-x = 1  # job-123456\n+x = 2  # skill:notes@v2\n"
+        "+model = \"anthropic/harness.cap_gateway.coding_default\"\n"
+        f"+token = {token}\n"
+    ))]
+    rec = fa.blind_record(key="k" * 32, instruction="Fix the bug that job-1-t1__0 reports, seen in job-123456.", changes=changes,
+                          terms=terms, queued_at="2026-12-05T00:00:00+00:00")
+    assert set(rec) == {"inputs"}
+    inputs = rec["inputs"]
+    assert set(inputs) == {"sample_key", "instruction", "changed_files", "diff", "truncated", "queued_at"}
+    text = json.dumps(rec)
+    for leaked in ("job-123456", "job-1-t1__0", "coding_default", "skill:notes@v2", token, "grader", "reward"):
+        assert leaked not in text
+    assert "<redacted>" in inputs["diff"] and "<redacted>" in inputs["instruction"]
+    assert inputs["changed_files"] == [{"status": "M", "path": "src/app.py"}]
+    assert inputs["truncated"] is False
+
+
+def test_blind_record_cuts_a_long_change_and_says_so():
+    big = "+" + "a" * (fa.MAX_DIFF_CHARS + 500) + "\n"
+    rec = fa.blind_record(key="k", instruction="i", changes=[("A", "big.txt", big)], terms=[])
+    assert rec["inputs"]["truncated"] is True and len(rec["inputs"]["diff"]) == fa.MAX_DIFF_CHARS
+
+
+def test_change_of_reads_the_quality_export_and_marks_undecodable_files(tmp_path):
+    export = tmp_path / "quality"
+    (export / "base").mkdir(parents=True)
+    (export / "agent" / "new").mkdir(parents=True)
+    (export / "base" / "a.py").write_text("x = 1\n")
+    (export / "agent" / "a.py").write_text("x = 2\n")
+    (export / "base" / "gone.txt").write_text("bye\n")
+    (export / "agent" / "new" / "b.txt").write_text("hi\n")
+    (export / "base" / "bin.dat").write_bytes(b"\xff\xfe\x00")
+    (export / "agent" / "bin.dat").write_bytes(b"\xff\xfe\x01")
+    (export / "changed.txt").write_text("M a.py\nD gone.txt\nA new/b.txt\nM bin.dat\n")
+
+    by_path = {path: (status, diff) for status, path, diff in fa.change_of(export)}
+    assert by_path["a.py"][0] == "M" and "-x = 1" in by_path["a.py"][1] and "+x = 2" in by_path["a.py"][1]
+    assert by_path["gone.txt"][0] == "D" and "-bye" in by_path["gone.txt"][1]
+    assert by_path["new/b.txt"][0] == "A" and "+hi" in by_path["new/b.txt"][1]
+    assert by_path["bin.dat"][1].startswith("Not shown (binary, not UTF-8")
+
+
+def test_change_of_never_opens_a_path_that_leaves_the_trial(tmp_path):
+    secret = tmp_path / "secret.txt"
+    secret.write_text("token material\n")
+    export = tmp_path / "trial" / "quality"
+    (export / "base").mkdir(parents=True)
+    (export / "agent").mkdir(parents=True)
+    (export / "changed.txt").write_text(f"M ../../../secret.txt\nM {secret}\n")
+    changes = fa.change_of(export)
+    assert [c[0] for c in changes] == ["M", "M"]
+    assert all("token material" not in diff and "not shown" in diff for _, _, diff in changes)
+
+
+def test_change_of_reads_at_most_the_cap_per_file_and_shows_a_placeholder_for_a_larger_one(tmp_path, monkeypatch):
+    from cap_harbor import quality
+
+    monkeypatch.setattr(quality, "MAX_FILE_BYTES", 100)
+    export = tmp_path / "quality"
+    (export / "base").mkdir(parents=True)
+    (export / "agent").mkdir(parents=True)
+    (export / "base" / "big.txt").write_bytes(b"a\n" * 10)
+    (export / "agent" / "big.txt").write_bytes(b"b\n" * 500)
+    (export / "changed.txt").write_text("M big.txt\n")
+    asked = []
+    real_open = Path.open
+
+    class Spy:
+        def __init__(self, f):
+            self.f = f
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.f.close()
+
+        def read(self, n=-1):
+            asked.append(n)
+            return self.f.read(n)
+
+    monkeypatch.setattr(Path, "open", lambda self, mode="r", *a, **k: Spy(real_open(self, mode, *a, **k)) if "b" in mode
+                        else real_open(self, mode, *a, **k))
+    [(_, _, diff)] = fa.change_of(export)
+    assert "larger than 100 bytes" in diff
+    assert asked == [101, 101]
+
+
+def test_read_records_prefers_a_persons_answer_to_a_later_unanswered_copy():
+    key = fa.sample_key("t-1")
+    tables = {"f": [
+        {"inputs": json.dumps({"sample_key": key, "queued_at": "2026-12-04T00:00:00+00:00"}),
+         "expectations": json.dumps({fa.QUESTION: {"value": "no", "answered_by": "human:a"}})},
+        {"inputs": json.dumps({"sample_key": key, "queued_at": "2026-12-05T00:00:00+00:00"}), "expectations": "{}"},
+        {"inputs": json.dumps({"sample_key": key, "queued_at": "2026-12-06T00:00:00+00:00"}),
+         "expectations": json.dumps({fa.QUESTION: {"value": "yes", "answered_by": "rule:x"}})},
+    ]}
+    got = fa.read_records(_spark(tables), F, "f", [key])[key]
+    assert got["value"] == "no" and got["answered_by"] == "human:a"
+
+
+def test_trial_exports_skips_first_attempts_that_were_rerun(tmp_path):
+    run = tmp_path / "volume" / "job-1"
+    for folder, trial_id, task in (("job-1/t1__0", "tid-counted", "tasks/x"), ("excluded/t1__0", "tid-first", "tasks/x")):
+        (run / folder).mkdir(parents=True)
+        (run / folder / "result.json").write_text(json.dumps({"id": trial_id, "config": {"task": {"path": task}}}))
+    code = tmp_path / "code"
+    found = fa.trial_exports(run, code)
+    assert set(found) == {"tid-counted"}
+    export, task_dir = found["tid-counted"]
+    assert export == run / "job-1" / "t1__0" / "verifier" / "quality" and task_dir == code / "tasks/x"
+
+
+# ---- measurements, answers and the summary ----
+
+def test_attempts_of_grades_only_valid_trials_and_hashes_their_ids():
+    rows = [
+        {"run_id": "job-1", "trial_id": "a", "reward": 1, "reward_valid": True, "arm": None, "comparison": "job-1"},
+        {"run_id": "job-1", "trial_id": "b", "reward": 0, "reward_valid": True, "arm": None, "comparison": "job-1"},
+        {"run_id": "job-1", "trial_id": "c", "reward": 1, "reward_valid": False, "arm": None, "comparison": "job-1"},
+        {"run_id": "job-1", "trial_id": "d", "reward": None, "reward_valid": True, "arm": None, "comparison": "job-1"},
+    ]
+    got = fa.attempts_of(rows, "job-1")
+    assert [(a["grader"], a["setup"]) for a in got] == [("pass", "current"), ("fail", "current")]
+    assert got[0]["sample_key"] == fa.sample_key("a") and got[0]["trial_id"] == "a"
+
+
+def test_summarize_counts_only_human_yes_and_no_and_gives_exact_intervals():
+    observations = (
+        [obs("current", "pass", "yes", i=i) for i in range(5)] + [obs("current", "pass", "no")]
+        + [obs("current", "pass", "unsure")] + [obs("current", "pass", None)]
+        + [obs("current", "pass", "yes", human=False)]
+        + [obs("current", "fail", "yes")] + [obs("current", "fail", "no", i=i) for i in range(4)]
+    )
+    s = fa.summarize(observations)["current"]
+    assert (s["sampled"], s["human"], s["unsure"], s["unanswered"], s["automated"]) == (14, 11, 1, 1, 1)
+    assert (s["fp"], s["fp_n"]) == (1, 6) and s["fp_ci"] == pytest.approx(fa.clopper_pearson(1, 6))
+    assert (s["fn"], s["fn_n"]) == (1, 5) and s["fn_ci"] == pytest.approx(fa.clopper_pearson(1, 5))
+
+
+def test_summarize_with_no_answered_fail_cell_has_no_false_fail_interval():
+    s = fa.summarize([obs("candidate", "pass", "yes"), obs("candidate", "fail", None)])["candidate"]
+    assert (s["fn"], s["fn_n"], s["fn_ci"]) == (0, 0, None)
+    assert (s["fp"], s["fp_n"]) == (0, 1) and s["unanswered"] == 1
+
+
+def test_label_is_exact_ordered_and_absent_without_samples():
+    observations = [obs("current", "pass", "yes", i=0), obs("current", "pass", "yes", i=1), obs("current", "fail", "no", i=0),
+                    obs("skill:a;b|c", "pass", "no", i=0)]
+    label = fa.label_of(fa.summarize(observations))
+    assert label == (
+        "setup=current;sampled=3;human=3;unsure=0;unanswered=0;automated=0;fp=0/2;fp_ci=0.000-0.842;fn=0/1;fn_ci=0.000-0.975"
+        " | setup=skill:a_b_c;sampled=1;human=1;unsure=0;unanswered=0;automated=0;fp=1/1;fp_ci=0.025-1.000;fn=0/0;fn_ci=na"
+    )
+    assert fa.label_of({}) is None
+    pending = fa.label_of(fa.summarize([obs("current", "pass", None)]))
+    assert pending == "setup=current;sampled=1;human=0;unsure=0;unanswered=1;automated=0;fp=0/0;fp_ci=na;fn=0/0;fn_ci=na"
+
+
+def test_pooling_refuses_two_suite_digests_and_counts_each_sample_once():
+    same = [obs("current", "pass", "no", measurement="m1", digest="sd-1", i=0)]
+    with pytest.raises(ValueError, match="can't be pooled"):
+        fa.pooled(same + [obs("current", "pass", "yes", measurement="m2", digest="sd-2")])
+    dup = same + same
+    assert fa.pooled(dup)["current"]["fp_n"] == 1
+    merged = fa.pooled(same + [obs("current", "pass", "yes", measurement="m2", digest="sd-1", i=1)])
+    assert (merged["current"]["fp"], merged["current"]["fp_n"]) == (1, 2)
+
+
+# ---- the spark reads, with the gate tests' fakes ----
+
+def _gjo(name, path):
+    def get(r):
+        value = json.loads(r.get(name) or "null")
+        for key in path.removeprefix("$.").split("."):
+            value = value.get(key) if isinstance(value, dict) else None
+        return value
+    return Col(path, get)
+
+
+def _spark(tables: dict):
+    return SimpleNamespace(table=lambda name: Frame(tables[name]), catalog=SimpleNamespace(tableExists=lambda n: n in tables),
+                           conf=SimpleNamespace(set=lambda *a: None))
+
+
+F = SimpleNamespace(col=Col, get_json_object=_gjo)
+
+
+def _trial(run_id, trial_id, reward, arm=None, comparison=None, digest="sd-1", valid=True):
+    return {"run_id": run_id, "trial_id": trial_id, "trial_name": trial_id.rsplit("-", 1)[-1], "task_name": "t1", "reward": reward,
+            "reward_valid": valid, "model": "anthropic/c.cap_gateway.coding_default", "variant": None, "suite_digest": digest,
+            "labels": {k: v for k, v in (("arm", arm), ("comparison", comparison)) if v}}
+
+
+def _record(trial_id, value=None, human="human:rev"):
+    expectations = {} if value is None else {fa.QUESTION: {"value": value, "answered_by": human}}
+    return {"inputs": json.dumps({"sample_key": fa.sample_key(trial_id)}), "expectations": json.dumps(expectations)}
+
+
+def test_measurement_joins_answers_to_the_arms_of_one_comparison():
+    trials = [
+        _trial("job-9", "job-9-a", 1, comparison="job-9"), _trial("job-9", "job-9-b", 0, comparison="job-9"),
+        _trial("job-9-skill", "job-9-skill-a", 1, arm="skill:x@v2", comparison="job-9"),
+        _trial("job-8", "job-8-a", 1, comparison="job-8"),
+    ]
+    records = [_record("job-9-a", "no"), _record("job-9-skill-a", "yes"), _record("job-8-a", "yes")]
+    spark = _spark({"t": trials, "f": records})
+    found = fa.measurement_observations(spark, F, trials_table="t", dataset="f", run_id="job-9-skill")
+    assert found["measurement"] == "job-9" and found["suite_digest"] == "sd-1"
+    got = sorted((o["setup"], o["grader"], o["value"], o["human"]) for o in found["observations"])
+    assert got == [("current", "pass", "no", True), ("skill:x@v2", "pass", "yes", True)]
+    assert fa.label_for_measurement(spark, F, dataset="f", trials_table="t", run_id="job-9") is not None
+    assert fa.label_for_measurement(spark, F, dataset="f", trials_table="t", run_id="job-8") is not None
+    assert fa.label_for_measurement(spark, F, dataset="missing", trials_table="t", run_id="job-9") is None
+
+
+def test_a_measurement_whose_runs_disagree_on_the_suite_digest_gets_no_label_and_no_error():
+    trials = [_trial("job-6", "job-6-a", 1, comparison="job-6"), _trial("job-6-b", "job-6-b-a", 0, comparison="job-6", digest="sd-2")]
+    spark = _spark({"t": trials, "f": [_record("job-6-a", "no")]})
+    found = fa.measurement_observations(spark, F, trials_table="t", dataset="f", run_id="job-6")
+    assert found["suite_digest"] is None and len(found["observations"]) == 1
+    assert fa.label_for_measurement(spark, F, dataset="f", trials_table="t", run_id="job-6") is None
+
+
+def test_automated_answers_are_counted_apart_and_unlisted_answers_are_unanswered():
+    trials = [_trial("job-5", "job-5-a", 1), _trial("job-5", "job-5-b", 1), _trial("job-5", "job-5-c", 0)]
+    records = [
+        _record("job-5-a", "no", human="rule:anything"),
+        _record("job-5-b", "maybe"),
+        _record("job-5-c", "yes", human="human:rev"),
+    ]
+    found = fa.measurement_observations(_spark({"t": trials, "f": records}), F, trials_table="t", dataset="f", run_id="job-5")
+    by_key = {o["sample_key"]: o for o in found["observations"]}
+    assert by_key[fa.sample_key("job-5-a")]["human"] is False
+    summary = fa.summarize(found["observations"])["current"]
+    assert (summary["automated"], summary["unanswered"], summary["human"]) == (1, 1, 1)
+    assert (summary["fn"], summary["fn_n"]) == (1, 1)
+
+
+def test_read_records_keeps_the_later_record_of_a_key():
+    tables = {"f": [
+        {"inputs": json.dumps({"sample_key": "k1", "queued_at": "2026-12-04T00:00:00+00:00"}),
+         "expectations": json.dumps({fa.QUESTION: {"value": "no", "answered_by": "human:a"}})},
+        {"inputs": json.dumps({"sample_key": "k1", "queued_at": "2026-12-05T00:00:00+00:00"}),
+         "expectations": json.dumps({fa.QUESTION: {"value": "yes", "answered_by": "human:b"}})},
+    ]}
+    got = fa.read_records(_spark(tables), F, "f", ["k1"])
+    assert got["k1"]["value"] == "yes"
+    assert fa.read_records(_spark(tables), F, "f", ["other"]) == {}
+
+
+# ---- the queue: the kit's batched enqueue with the faithfulness question ----
+
+class _FakeDF:
+    def __init__(self, rows):
+        self._rows = rows
+
+    def iterrows(self):
+        yield from enumerate(self._rows)
+
+
+class _FakeDataset:
+    dataset_id = "ds-faith"
+
+    def __init__(self):
+        self._rows = []
+
+    def merge_records(self, records):
+        for idx, r in enumerate(records):
+            self._rows.append({"dataset_record_id": f"rec-{idx:03d}", "inputs": r["inputs"]})
+        return self
+
+    def to_df(self):
+        return _FakeDF(self._rows)
+
+
+class _CappedQueues:
+    def __init__(self, cap=150):
+        self.cap, self.queues, self.questions = cap, {}, []
+
+    def queue_for(self, _exp, _reviewers, *, name, questions):
+        self.questions.append(questions)
+        self.queues.setdefault(f"qid-{name}", [])
+        return f"qid-{name}"
+
+    def add_review_queue_items(self, _exp, queue_id, *, dataset_id, dataset_record_ids):
+        cur = self.queues[queue_id]
+        if len(cur) + len(dataset_record_ids) > self.cap:
+            exc = TimeoutError("429 RESOURCE_EXHAUSTED")
+            exc.__cause__ = type("E", (Exception,), {"error_code": "RESOURCE_EXHAUSTED"})()
+            raise exc
+        cur.extend(dataset_record_ids)
+        return list(dataset_record_ids)
+
+
+def test_faithfulness_queue_spills_past_the_cap_with_its_own_question(capsys):
+    recs = [{"inputs": {"sample_key": f"k{i:03d}"}} for i in range(200)]
+    wanted = [f"k{i:03d}" for i in range(200)]
+    rq = _CappedQueues(cap=150)
+    added, total, used = enqueue_value_sample_batched(
+        _FakeDataset(), recs, wanted, "exp", ["r@example.invalid"], rq=rq, queue_for_fn=rq.queue_for,
+        base_queue_name=fa.QUEUE, key="sample_key", questions=fa.QUESTIONS,
+    )
+    assert added == 200 and total == 200
+    assert [name for name, _, _ in used] == ["faithfulness-review", "faithfulness-review-batch-2"]
+    assert rq.questions and all(q == fa.QUESTIONS for q in rq.questions)
+    assert rq.queues["qid-faithfulness-review"] == [f"rec-{i:03d}" for i in range(150)]
+
+
+def test_no_records_carry_expectations_so_no_answer_is_stamped_by_the_kit():
+    rec = fa.blind_record(key="k", instruction="i", changes=[], terms=[])
+    assert "expectations" not in rec
+
+
+# ---- the Job ----
+
+def test_the_job_script_loads_with_the_jobs_sys_path(run_like_job):
+    proc = run_like_job(HARBOR_DIR / "cap_harbor" / "faithfulness.py", "--help")
+    assert proc.returncode == 0, proc.stderr[-1500:]
+    assert "No module named" not in proc.stderr
+
+
+def _fake_pyspark(monkeypatch, spark):
+    sql = type(sys)("pyspark.sql")
+    functions = type(sys)("pyspark.sql.functions")
+    functions.col, functions.get_json_object = Col, _gjo
+    sql.SparkSession = SimpleNamespace(builder=SimpleNamespace(getOrCreate=lambda: spark))
+    sql.functions = functions
+    monkeypatch.setitem(sys.modules, "pyspark", type(sys)("pyspark"))
+    monkeypatch.setitem(sys.modules, "pyspark.sql", sql)
+    monkeypatch.setitem(sys.modules, "pyspark.sql.functions", functions)
+
+
+def _job_fixture(tmp_path):
+    """A measured run (job-7) with two eligible attempts, one attempt with no change export and one ungraded trial."""
+    volume, code = tmp_path / "volume", tmp_path / "code"
+    (code / "tasks" / "x").mkdir(parents=True)
+    (code / "tasks" / "x" / "instruction.md").write_text("Make the sum work.\n")
+    trials = []
+    for n, (trial_id, reward, export) in enumerate((("tid-1", 1, True), ("tid-2", 0, True), ("tid-3", 1, False))):
+        run = volume / "job-7" / "job-7" / f"t1__{n}"
+        run.mkdir(parents=True)
+        (run / "result.json").write_text(json.dumps({"id": trial_id, "config": {"task": {"path": "tasks/x"}}}))
+        if export:
+            q = run / "verifier" / "quality"
+            (q / "base").mkdir(parents=True)
+            (q / "agent").mkdir(parents=True)
+            (q / "base" / "a.py").write_text("x = 1\n")
+            (q / "agent" / "a.py").write_text("x = 2\n")
+            (q / "changed.txt").write_text("M a.py\n")
+        trials.append(_trial("job-7", trial_id, reward))
+    trials.append(_trial("job-7", "tid-4", None, valid=False))
+    return volume, code, trials
+
+
+def _argv(volume, code, *extra):
+    return ["faithfulness.py", "--run-id", "job-7", "--trials-table", "t", "--volume", str(volume), "--code-dir", str(code),
+            "--dataset", "d", "--experiment", "e", *extra]
+
+
+def test_main_dry_run_plans_the_sample_and_writes_nothing(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("MLFLOW_DATABRICKS_ENDPOINT_HTTP_RETRY_TIMEOUT", "60")
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    volume, code, trials = _job_fixture(tmp_path)
+    _fake_pyspark(monkeypatch, _spark({"t": trials}))
+    monkeypatch.setattr(sys, "argv", _argv(volume, code, "--dry-run", "true"))
+    fa.main()
+    report = json.loads(capsys.readouterr().out)
+
+    assert report["graded"] == 3 and report["eligible"] == 2 and report["sampled"] == 2
+    assert report["skipped"] == {"no_change_export": 1}
+    assert report["cells"]["current/pass"]["shortfall"] == 19 and report["cells"]["current/fail"]["sampled"] == 1
+    assert report["dry_run"] is True and report["seed"] == "job-7"
+    assert report["already_in_dataset"] == 0 and report["to_queue"] == 2
+    assert not (volume / "job-7" / "faithfulness").exists()
+
+
+def test_a_re_run_queues_only_the_new_attempts_and_keeps_the_answer(tmp_path, monkeypatch, capsys):
+    """A re-run with the same seed must not add a second, unanswered record for an attempt a person already answered."""
+    from cap_harbor import review as review_module
+    from cap_harbor import session_review as session_review_module
+
+    monkeypatch.setenv("MLFLOW_DATABRICKS_ENDPOINT_HTTP_RETRY_TIMEOUT", "60")
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    volume, code, trials = _job_fixture(tmp_path)
+    answered = {"inputs": json.dumps({"sample_key": fa.sample_key("tid-1"), "queued_at": "2026-12-04T00:00:00+00:00"}),
+                "expectations": json.dumps({fa.QUESTION: {"value": "no", "answered_by": "human:rev"}})}
+    _fake_pyspark(monkeypatch, _spark({"t": trials, "d": [answered]}))
+    monkeypatch.setitem(sys.modules, "mlflow", SimpleNamespace(set_tracking_uri=lambda uri: None,
+                                                              set_experiment=lambda name: SimpleNamespace(experiment_id="e1")))
+    monkeypatch.setattr(review_module, "dataset_for", lambda name, experiment_id, spark, reviewers: None)
+    queued = {}
+
+    def fake_enqueue(dataset, records, wanted, experiment_id, reviewers, **kwargs):
+        queued["records"], queued["wanted"] = records, list(wanted)
+        return len(queued["wanted"]), len(records), []
+
+    monkeypatch.setattr(session_review_module, "enqueue_value_sample_batched", fake_enqueue)
+    monkeypatch.setattr(sys, "argv", _argv(volume, code))
+    fa.main()
+    report = json.loads(capsys.readouterr().out)
+
+    assert report["already_in_dataset"] == 1 and report["to_queue"] == 1
+    assert queued["wanted"] == [fa.sample_key("tid-2")]
+    assert [r["inputs"]["sample_key"] for r in queued["records"]] == [fa.sample_key("tid-2")]
+    assert json.loads((volume / "job-7" / "faithfulness" / "sample_manifest.json").read_text())["already_in_dataset"] == 1
+    kept = fa.read_records(_spark({"d": [answered]}), F, "d", [fa.sample_key("tid-1")])
+    assert kept[fa.sample_key("tid-1")]["value"] == "no"
+
+
+def test_the_jobs_yml_job_and_gate_arguments_are_wired():
+    import yaml
+
+    cfg = yaml.safe_load((REPO / "bundles" / "evals" / "resources" / "jobs.yml").read_text(encoding="utf-8"))
+    job = cfg["resources"]["jobs"]["cap_faithfulness_sample"]
+    assert job["name"] == "cap-faithfulness-sample"
+    assert job["run_as"] == {"service_principal_name": "${var.eval_application_id}"}
+    assert "schedule" not in job and "on_failure" in job["email_notifications"]
+    assert [p["name"] for p in job["parameters"]] == ["run_id", "per_cell", "seed", "pool_run_ids", "dry_run"]
+    task = job["tasks"][0]
+    assert task["environment_key"] == "review" and task["max_retries"] == 0
+    params = task["python_wheel_task"]["parameters"]
+    assert params[0] == "evals/harbor/cap_harbor/faithfulness.py"
+    for p in job["parameters"]:
+        assert f"--{p['name'].replace('_', '-')}" in params
+        assert "{{job.parameters." + p["name"] + "}}" in params
+    assert params[params.index("--dataset") + 1] == "${var.catalog}.cap_evals.faithfulness_review"
+    assert params[params.index("--reviewers") + 1] == "${var.integrity_reviewers}"
+    assert task["python_wheel_task"]["entry_point"] == "run"
+
+    gates = [t for j in cfg["resources"]["jobs"].values() for t in j.get("tasks", []) if t.get("task_key") == "gate"]
+    assert len(gates) == 3
+    for gate in gates:
+        args = gate["python_wheel_task"]["parameters"]
+        assert args[args.index("--faithfulness-dataset") + 1] == "${var.catalog}.cap_evals.faithfulness_review"

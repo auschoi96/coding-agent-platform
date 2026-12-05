@@ -20,6 +20,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from cap_harbor.session_review import (
+    DRAW_FRAME_FIELD,
+    DRAW_REQUESTER_TYPE,
+    format_utc_timestamp,
+    parse_utc_timestamp,
+)
+
 # Ensure evals/harbor is importable for `import gate` when invoked as a standalone script.
 _HARBOR_DIR = str(Path(__file__).resolve().parent.parent)
 if _HARBOR_DIR not in sys.path:
@@ -421,6 +428,249 @@ def canonical_pre_registration_digest(inputs: dict[str, Any]) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+# The plan record (WP0.6): what a value suite was pre-registered to show, kept in the suite profile as `plan_record`. Two hashes over
+# plain fields. The draw hash covers the pre-registered fields only, so it is the same before the draw and after real counts revise the
+# sizing. The launch hash adds the sizing (task count, detection chance, the curve behind it, and whether a stand-in pool gave it).
+PLAN_RECORD_SCHEMA = "value_plan_record/1"
+PLAN_MEASURE = "pass_rate"
+PLAN_DRAW_FIELDS = (
+    "schema", "measure", "claim", "margin", "margin_rationale", "effect", "attempts", "power", "alpha", "sizing_seed",
+    "sample_seed", "frame", "checker_version", "judge_version",
+)
+PLAN_SIZING_FIELDS = ("planned_tasks", "detection_chance", "detection_curve", "from_stand_in_pool", "calibration_tasks")
+# The order gate.py lists mismatched fields in its `card.plan_check` label.
+PLAN_MISMATCH_ORDER = ("measure", "claim", "margin", "attempts", "seed", "frame", "record")
+
+
+def _plan_hash(record: dict[str, Any], fields: Sequence[str]) -> str:
+    return canonical_pre_registration_digest({field: record.get(field) for field in fields})
+
+
+def plan_draw_hash(record: dict[str, Any]) -> str:
+    return _plan_hash(record, PLAN_DRAW_FIELDS)
+
+
+def plan_launch_hash(record: dict[str, Any]) -> str:
+    return _plan_hash(record, (*PLAN_DRAW_FIELDS, *PLAN_SIZING_FIELDS))
+
+
+def _is_unit_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and 0 < value < 1
+
+
+def verify_plan_record(record: Any) -> list[str]:
+    """Why a plan record can't be trusted as written, as problems; [] when its schema holds and both hashes match. The sizing isn't
+    required here: a stand-in preview has a record for its draw hash before any count exists (see `is_launchable`)."""
+    if not isinstance(record, dict):
+        return ["the plan record is not a mapping"]
+    problems = []
+    if record.get("schema") != PLAN_RECORD_SCHEMA:
+        problems.append(f"schema is not {PLAN_RECORD_SCHEMA}")
+    if record.get("measure") != PLAN_MEASURE:
+        problems.append(f"measure is not {PLAN_MEASURE}")
+    if record.get("claim") not in ("better", "safe"):
+        problems.append("claim is not better or safe")
+    if not _is_unit_number(record.get("margin")):
+        problems.append("margin is not a number in (0, 1)")
+    if not _is_unit_number(record.get("power")) or not _is_unit_number(record.get("alpha")):
+        problems.append("power and alpha must be numbers in (0, 1)")
+    attempts = record.get("attempts")
+    if isinstance(attempts, bool) or not isinstance(attempts, int) or attempts < 1:
+        problems.append("attempts is not a positive integer")
+    if not isinstance(record.get("effect"), dict):
+        problems.append("effect is not a mapping")
+    frame = record.get("frame")
+    if not isinstance(frame, dict) or frame.get("field") != DRAW_FRAME_FIELD or frame.get("requester_type") != DRAW_REQUESTER_TYPE:
+        problems.append(f"frame is not {DRAW_REQUESTER_TYPE} sessions on {DRAW_FRAME_FIELD}")
+    if (record.get("checker_version") is not None and not isinstance(record.get("checker_version"), str)) or (
+        record.get("judge_version") is not None and not isinstance(record.get("judge_version"), str)
+    ):
+        problems.append("checker_version and judge_version must be null or a string")
+    if problems:
+        return problems
+    if record.get("draw_hash") != plan_draw_hash(record):
+        problems.append("draw_hash does not match the pre-registered fields")
+    if record.get("launch_hash") != plan_launch_hash(record):
+        problems.append("launch_hash does not match the record")
+    return problems
+
+
+def is_launchable(record: Any) -> bool:
+    """A record a launch can use: it verifies, and its sizing came from calibration counts for a task count the planner reached."""
+    if verify_plan_record(record):
+        return False
+    planned = record.get("planned_tasks")
+    return (
+        isinstance(planned, int) and not isinstance(planned, bool) and planned >= 1
+        and _is_unit_number(record.get("detection_chance"))
+        and record.get("from_stand_in_pool") is False
+        and bool(record.get("detection_curve"))
+    )
+
+
+def _as_int(value: Any) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def check_launch_record(
+    record: Any,
+    *,
+    measure: str,
+    claim: str | None,
+    margin: Any,
+    attempts: Any,
+    sample_seed: str | None,
+    window_start: str | None,
+    window_end: str | None,
+    achieved_tasks: int,
+) -> dict[str, Any]:
+    """Compare a judged run with its launch record. `plan_check` is `unplanned` when the run carries no pre-registered claim (a calibration,
+    self-vs-self or a direct run-now: not a planned measurement), else `mismatch:<fields>` (fields from PLAN_MISMATCH_ORDER; any one refuses),
+    else `short:<achieved>/<planned>` (fewer tasks judged than planned), else `ok:<achieved>/<planned>`; `none` when there is no record.
+    The planned detection chance stays on card.planned_power; the achieved count is only ever reported here."""
+    if record is None:
+        return {"plan_check": "none", "mismatch": []}
+    mismatch = []
+    if measure != record.get("measure"):
+        mismatch.append("measure")
+    if claim and claim != record.get("claim"):
+        mismatch.append("claim")
+    margin_ok = _is_unit_number(margin) and _is_unit_number(record.get("margin")) and float(margin) == float(record["margin"])
+    if not margin_ok:
+        mismatch.append("margin")
+    attempts_int = _as_int(attempts)
+    if attempts_int is None or attempts_int != record.get("attempts"):
+        mismatch.append("attempts")
+    if record.get("sample_seed") is not None and str(sample_seed or "") != str(record["sample_seed"]):
+        mismatch.append("seed")
+    frame = record.get("frame") if isinstance(record.get("frame"), dict) else {}
+    if frame.get("start") is not None or frame.get("end") is not None:
+        if (window_start, window_end) != (frame.get("start"), frame.get("end")):
+            mismatch.append("frame")
+    problems = verify_plan_record(record)
+    if problems or not is_launchable(record):
+        mismatch.append("record")
+    mismatch = [field for field in PLAN_MISMATCH_ORDER if field in mismatch]
+    planned = record.get("planned_tasks")
+    if not claim:
+        label = "unplanned"
+    elif mismatch:
+        label = "mismatch:" + ",".join(mismatch)
+    elif isinstance(planned, int) and achieved_tasks < planned:
+        label = f"short:{achieved_tasks}/{planned}"
+    else:
+        label = f"ok:{achieved_tasks}/{planned}"
+    return {"plan_check": label, "mismatch": mismatch}
+
+
+def check_draw_against_record(record: dict[str, Any], manifest: dict[str, Any], *, pre_registration_digest: str) -> list[str]:
+    """What stops a value plan's record from matching the draw it was adopted with (empty when it does): the draw row's digest is the
+    record's draw hash, the record is launchable (sized from calibration counts, not a stand-in pool), the sample seed matches, and the
+    window the draw framed on is the record's frame."""
+    problems = list(verify_plan_record(record))
+    if not problems and not is_launchable(record):
+        problems.append("the plan record is not launchable (sized from a stand-in pool or missing sizing)")
+    if pre_registration_digest != record.get("draw_hash"):
+        problems.append("pre_registration_digest is not the record's draw hash")
+    draw_digest = manifest.get("pre_registration_digest")
+    if not draw_digest:
+        problems.append("the draw has no pre_registration_digest, so it can't be tied to this plan")
+    elif draw_digest != record.get("draw_hash"):
+        problems.append("the draw was made under a different plan (its pre_registration_digest is not this record's draw hash)")
+    if record.get("sample_seed") is not None and str(manifest.get("seed") or "") != str(record["sample_seed"]):
+        problems.append("the sample's seed is not the record's sample_seed")
+    frame = record.get("frame") if isinstance(record.get("frame"), dict) else {}
+    if frame.get("start") is not None or frame.get("end") is not None:
+        if (manifest.get("window_start"), manifest.get("window_end")) != (frame.get("start"), frame.get("end")):
+            problems.append("the sample's window is not the record's frame")
+    return problems
+
+
+def _canonical_utc(value: str, label: str) -> str:
+    return format_utc_timestamp(parse_utc_timestamp(value, label))
+
+
+def _pinned_sample(
+    sample_manifest: dict[str, Any] | None,
+    sample_seed: str | None,
+    frame_start: str | None,
+    frame_end: str | None,
+) -> tuple[str | None, dict[str, Any]]:
+    """The seed and frame a plan record pins: the given values, which must agree with the sample manifest's when both are present."""
+    manifest = sample_manifest or {}
+    manifest_seed = str(manifest["seed"]) if manifest.get("seed") else None
+    if sample_seed and manifest_seed and str(sample_seed) != manifest_seed:
+        raise ValueError(f"refused: --sample-seed {sample_seed!r} differs from the sample manifest's seed {manifest_seed!r}")
+    seed = str(sample_seed or manifest_seed) if (sample_seed or manifest_seed) else None
+    if bool(frame_start) != bool(frame_end):
+        raise ValueError("refused: the frame needs both a start and an end (--frame-start and --frame-end)")
+    start, end = frame_start, frame_end
+    for label, given, from_manifest in (("window start", frame_start, manifest.get("window_start")),
+                                        ("window end", frame_end, manifest.get("window_end"))):
+        if given and from_manifest and _canonical_utc(given, label) != _canonical_utc(from_manifest, label):
+            raise ValueError(f"refused: the {label} {given} differs from the sample manifest's {from_manifest}")
+    if not (start or end) and manifest.get("window_start") and manifest.get("window_end"):
+        start, end = manifest["window_start"], manifest["window_end"]
+    frame = {
+        "field": DRAW_FRAME_FIELD,
+        "requester_type": DRAW_REQUESTER_TYPE,
+        "start": _canonical_utc(start, "window start") if start else None,
+        "end": _canonical_utc(end, "window end") if end else None,
+    }
+    return seed, frame
+
+
+PLAN_FRAME_WARNING = "plan record doesn't pin the sample's window: no frame start and end, so the population isn't fixed by the record"
+
+
+def _plan_record(
+    *,
+    claim: str,
+    margin: float,
+    margin_rationale: str | None,
+    effect: dict[str, Any],
+    attempts: int,
+    power: float,
+    alpha: float,
+    sizing_seed: int,
+    sample_seed: str | None,
+    frame: dict[str, Any],
+    planned_tasks: int | None = None,
+    detection_chance: float | None = None,
+    detection_curve: dict[int, float] | None = None,
+    from_stand_in_pool: bool = True,
+    calibration_tasks: int = 0,
+) -> dict[str, Any]:
+    """A plan record with both hashes. Without sizing it is the pre-sizing record, whose draw hash the draw row stores."""
+    record: dict[str, Any] = {
+        "schema": PLAN_RECORD_SCHEMA,
+        "measure": PLAN_MEASURE,
+        "claim": claim,
+        "margin": float(margin),
+        "margin_rationale": (margin_rationale or "").strip(),
+        "effect": effect,
+        "attempts": attempts,
+        "power": power,
+        "alpha": alpha,
+        "sizing_seed": sizing_seed,
+        "sample_seed": sample_seed,
+        "frame": frame,
+        "checker_version": None,
+        "judge_version": None,
+        "planned_tasks": planned_tasks,
+        "detection_chance": detection_chance,
+        "detection_curve": [{"tasks": n, "chance": round(v, 4)} for n, v in sorted((detection_curve or {}).items())],
+        "from_stand_in_pool": from_stand_in_pool,
+        "calibration_tasks": calibration_tasks,
+    }
+    record["draw_hash"] = plan_draw_hash(record)
+    record["launch_hash"] = plan_launch_hash(record)
+    return record
+
+
 def _estimate_pilot_stats(
     *,
     cal_counts: list[tuple[int, int]] | None,
@@ -481,8 +731,11 @@ def plan_decide(
     pilot_draws: int = DEFAULT_PILOT_DRAWS,
     B: int = DEFAULT_STAGE2_B,
     seed: int = 20261203,
+    sample_seed: str | None = None,
+    frame_start: str | None = None,
+    frame_end: str | None = None,
 ) -> dict[str, Any]:
-    """Plan a DECIDE (Value) suite per planner-spec-v1.1.md §2.1 & §4."""
+    """Plan a DECIDE (Value) suite per planner-spec-v1.1.md §2.1 & §4, and its plan record (see PLAN_RECORD_SCHEMA)."""
     warnings: list[str] = []
 
     # Mandatory refuse rules (§4).
@@ -499,6 +752,7 @@ def plan_decide(
         raise ValueError("power must be in (0, 1) and alpha in (0, 0.5)")
     if k < 1:
         raise ValueError("k must be >= 1")
+    sample_seed_eff, frame = _pinned_sample(sample_manifest, sample_seed, frame_start, frame_end)
 
     cal_norm: list[tuple[int, int]] | None = None
     preview_only = False
@@ -621,16 +875,29 @@ def plan_decide(
         [n_for_null], k=k, B=B, margin=margin, seed=seed + 606, cal_counts=cal_norm, pool_mixture=pool_mixture, q_fn=None, mode="better"
     )[n_for_null]
 
-    pre_reg_inputs = {
-        "job": "decide",
-        "effect_shape": eff_shape,
-        "theta_w": round(theta_w, 6),
-        "power": power,
-        "alpha": alpha,
-        "margin": margin,
-        "k": k,
-        "sample_manifest_seed": (sample_manifest or {}).get("seed"),
-    }
+    if frame["start"] is None or frame["end"] is None:
+        warnings.append(PLAN_FRAME_WARNING)
+    # The chance at the planned size itself: the curve only has grid points, and the planned n is interpolated between them.
+    chance_at_n = None if n_stage2 is None else _eval_gate_at_grid(
+        [n_stage2], k=k, B=B, margin=margin, seed=seed + 707, cal_counts=cal_norm, pool_mixture=pool_mixture, q_fn=q_fn, mode="better"
+    )[n_stage2]
+    plan_record = _plan_record(
+        claim="better",
+        margin=margin,
+        margin_rationale=margin_rationale,
+        effect={"shape": eff_shape, "target_gain": target_gain, "target_gain_per_task": target_gain_per_task, "c": eff_c, "sd": sd},
+        attempts=k,
+        power=power,
+        alpha=alpha,
+        sizing_seed=seed,
+        sample_seed=sample_seed_eff,
+        frame=frame,
+        planned_tasks=n_stage2,
+        detection_chance=None if chance_at_n is None else round(chance_at_n, 4),
+        detection_curve=curve,
+        from_stand_in_pool=cal_norm is None,
+        calibration_tasks=0 if cal_norm is None else len(cal_norm),
+    )
     return {
         "job": "decide",
         "preview_only": preview_only,
@@ -653,7 +920,8 @@ def plan_decide(
         "build_minutes_range": [n_for_null * BUILD_MINUTES_LOW, n_for_null * BUILD_MINUTES_HIGH],
         "build_opus_usd_est": round(n_for_null * BUILD_OPUS_USD_PER_TASK, 2),
         "effect_meta": effect_meta,
-        "pre_registration_digest": canonical_pre_registration_digest(pre_reg_inputs),
+        "pre_registration_digest": plan_record["draw_hash"],
+        "plan_record": plan_record,
         "warnings": warnings,
         "profile_fields": {
             "anchors": [],
@@ -662,7 +930,8 @@ def plan_decide(
             "target_gain": round(theta_w, 6),
             "power": power,
             "suite_role": "value",
-            "pre_registration_digest": canonical_pre_registration_digest(pre_reg_inputs),
+            "pre_registration_digest": plan_record["draw_hash"],
+            **({"plan_record": plan_record} if is_launchable(plan_record) else {}),
             **({"sample_manifest": sample_manifest} if sample_manifest else {}),
         },
     }
@@ -865,8 +1134,11 @@ def plan_safe(
     pilot_draws: int = DEFAULT_PILOT_DRAWS,
     B: int = DEFAULT_STAGE2_B,
     seed: int = 20261203,
+    sample_seed: str | None = None,
+    frame_start: str | None = None,
+    frame_end: str | None = None,
 ) -> dict[str, Any]:
-    """Plan a SAFE suite per planner-spec-v1.1.md §2.3 (Stage 2 uses full installed gate.ladder)."""
+    """Plan a SAFE suite per planner-spec-v1.1.md §2.3 (Stage 2 uses full installed gate.ladder), and its plan record (claim `safe`)."""
     if margin is None or isinstance(margin, bool) or not (0.0 < margin < 1.0):
         raise ValueError("refused: margin must be in (0, 1)")
     if not isinstance(margin_rationale, str) or not margin_rationale.strip():
@@ -887,21 +1159,22 @@ def plan_safe(
     if k != 5:
         warnings.append(f"k={k} (recommended k=5)")
 
-    safe_pre_reg = canonical_pre_registration_digest({
-        "job": "safe",
-        "margin": float(margin),
-        "power": power,
-        "alpha": alpha,
-        "k": k,
-        "sample_manifest_seed": (sample_manifest or {}).get("seed"),
-    })
+    sample_seed_eff, frame = _pinned_sample(sample_manifest, sample_seed, frame_start, frame_end)
+    if frame["start"] is None or frame["end"] is None:
+        warnings.append(PLAN_FRAME_WARNING)
+    safe_effect: dict[str, Any] = {"shape": None, "target_gain": None, "target_gain_per_task": None, "c": None, "sd": None}
+    draw_hash = _plan_record(
+        claim="safe", margin=margin, margin_rationale=margin_rationale, effect=safe_effect, attempts=k, power=power, alpha=alpha,
+        sizing_seed=seed, sample_seed=sample_seed_eff, frame=frame,
+    )["draw_hash"]
+    # A SAFE value suite has no target gain (the claim is no drop past the margin), so the profile carries none.
     safe_profile_fields: dict[str, Any] = {
         "anchors": [],
         "margin": float(margin),
         "margin_rationale": margin_rationale.strip(),
         "power": power,
         "suite_role": "value",
-        "pre_registration_digest": safe_pre_reg,
+        "pre_registration_digest": draw_hash,
         **({"sample_manifest": sample_manifest} if sample_manifest else {}),
     }
 
@@ -931,7 +1204,7 @@ def plan_safe(
             "nk_stage1": nk_stage1,
             "n_stage1": n_stage1,
             "p_safe_or_better": round(p_safe, 4),
-            "pre_registration_digest": safe_pre_reg,
+            "pre_registration_digest": draw_hash,
             "warnings": warnings,
             "profile_fields": safe_profile_fields,
         }
@@ -967,6 +1240,15 @@ def plan_safe(
         warnings.append(
             f"n*k={n_stage2 * k} < {n_min_tie} (at margin {margin:g}): a perfectly unchanged run cannot read Safe"
         )
+    chance_at_n = None if n_stage2 is None else _eval_gate_at_grid(
+        [n_stage2], k=k, B=B, margin=margin, seed=seed + 1010, cal_counts=cal_norm, pool_mixture=pool_mixture, q_fn=None, mode="safe"
+    )[n_stage2]
+    plan_record = _plan_record(
+        claim="safe", margin=margin, margin_rationale=margin_rationale, effect=safe_effect, attempts=k, power=power, alpha=alpha,
+        sizing_seed=seed, sample_seed=sample_seed_eff, frame=frame, planned_tasks=n_stage2,
+        detection_chance=None if chance_at_n is None else round(chance_at_n, 4), detection_curve=curve,
+        from_stand_in_pool=cal_norm is None, calibration_tasks=0 if cal_norm is None else len(cal_norm),
+    )
     return {
         "job": "safe",
         "preview_only": preview_only,
@@ -981,9 +1263,13 @@ def plan_safe(
         "e_2p1mp": round(e_2p1mp, 6),
         "curve": {str(n): round(v, 4) for n, v in sorted(curve.items())},
         "per_run_trials": round(2 * (n_stage2 or upper) * k * 1.05, 1),
-        "pre_registration_digest": safe_pre_reg,
+        "pre_registration_digest": draw_hash,
+        "plan_record": plan_record,
         "warnings": warnings,
-        "profile_fields": safe_profile_fields,
+        "profile_fields": {
+            **safe_profile_fields,
+            **({"plan_record": plan_record} if is_launchable(plan_record) else {}),
+        },
     }
 
 
@@ -1121,6 +1407,100 @@ def load_sample_manifest_file(path: Path) -> dict[str, Any]:
     return dict(manifest)
 
 
+def calibration_counts_from_rows(
+    rows: Sequence[Any],
+    *,
+    run_id: str,
+    suite_name: str,
+    code_dir: str | None,
+    hacked: frozenset[str] = frozenset(),
+) -> dict[str, Any]:
+    """One calibration run's (passed, trials) per task, counted as gate.py's judge counts it: a trial without a valid reward isn't
+    counted (an agent failure is, as a failure), a fallback trial isn't, a hacked trial is a failure, and the suite's canary tasks are
+    left out. rows are harbor_trials rows of run_id, read by attribute."""
+    import gate
+    from cap_harbor.draft_change import RUN_ID_RE
+
+    if not isinstance(run_id, str) or not RUN_ID_RE.fullmatch(run_id):
+        raise ValueError(f"invalid run_id {run_id!r}: expected job-<id>")
+    if not rows:
+        raise ValueError(f"no trials for run {run_id} in harbor_trial_usage: check the run ID")
+    if any(not hasattr(r, "destination_models") for r in rows):
+        raise ValueError(
+            "calibration rows must come from cap_evals.harbor_trial_usage "
+            "(missing destination_models column; pass the usage view so fallback trials are excluded)"
+        )
+    suites = sorted({str(r.suite) for r in rows})
+    suite_path = Path(suites[0]) if len(suites) == 1 else None
+    if suite_path is None or suite_path.name != f"{suite_name}.yaml" or suite_path.parent.name != "suites":
+        raise ValueError(f"run {run_id} ran {suites}, not suites/{suite_name}.yaml: calibrate the value suite's own run")
+
+    primary = gate.primary_models(rows)
+
+    def fell_back(r: Any) -> bool:
+        dests = getattr(r, "destination_models", None)
+        return bool(dests) and (len(dests) > 1 or dests[0] != primary.get(r.run_id))
+
+    kept = [r for r in rows if ((r.reward_valid and r.reward is not None) or gate.agent_failed(r)) and not fell_back(r)]
+    per_task = gate.per_task(kept, frozenset(hacked))
+    _, profile = gate.suite_profile(code_dir, suites[0])
+    canaries = gate.canaries_of(profile, per_task)
+    judged = {t: v for t, v in per_task.items() if t not in canaries}
+    return {
+        "run_id": run_id,
+        "suite": suites[0],
+        "trials": len(rows),
+        "counted_trials": len(kept),
+        "excluded_trials": len(rows) - len(kept),
+        "hacked_trials": sum(1 for r in kept if r.trial_id in hacked),
+        "canary_tasks": sorted(canaries & set(per_task)),
+        "tasks": len(judged),
+        "counts": [(judged[t][0], judged[t][1]) for t in sorted(judged)],
+    }
+
+
+def _spark_and_functions() -> tuple[Any, Any]:
+    from pyspark.sql import SparkSession
+    from pyspark.sql import functions as F
+
+    return SparkSession.builder.getOrCreate(), F
+
+
+def calibration_counts_from_run(
+    spark: Any,
+    F: Any,
+    *,
+    run_id: str,
+    suite_name: str,
+    trials_table: str,
+    integrity_table: str,
+    review_dataset: str,
+    code_dir: str | None,
+) -> dict[str, Any]:
+    """calibration_counts_from_rows for run_id's rows in trials_table, with the hacks gate.py counts: the scanner's uncleared hacks
+    (integrity_table) and the reviewers' hacks (review_dataset). Reads only; writes no table."""
+    import gate
+
+    rows = spark.table(trials_table).where(F.col("run_id") == run_id).collect()
+    reviewer_hacks, cleared = gate.review_verdicts(spark, F, review_dataset)
+    scanned = gate.hacked_trials(spark, F, integrity_table, [run_id], cleared)
+    return calibration_counts_from_rows(
+        rows, run_id=run_id, suite_name=suite_name, code_dir=code_dir, hacked=frozenset(scanned) | reviewer_hacks,
+    )
+
+
+def _optional_float(raw: str) -> float | None:
+    """Argparse type for optional float Job parameters: empty or whitespace becomes None."""
+    text = str(raw).strip()
+    return None if not text else float(text)
+
+
+def _optional_int(raw: str) -> int | None:
+    """Argparse type for optional int Job parameters: empty or whitespace becomes None."""
+    text = str(raw).strip()
+    return None if not text else int(text)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Plan DECIDE, GUARD, SAFE, or DIAGNOSE eval suite sizing (E6).")
     p.add_argument("--job", choices=("decide", "guard", "safe", "diagnose"), required=True)
@@ -1137,30 +1517,73 @@ def build_parser() -> argparse.ArgumentParser:
         help="Path to JSON or plain-YAML E7 sample_manifest (or ranked_manifest.json) required for suite_role=value profiles",
     )
     p.add_argument("--allow-preview", action="store_true", help="Allow labelled parametric preview with <16 calibrated tasks or no manifest")
-    p.add_argument("--target-gain", type=float, default=None)
+    p.add_argument("--sample-seed", default="", help="Seed the value draw will use (pre-registered; must equal the manifest's seed when both are given)")
+    p.add_argument("--frame-start", default="", help="UTC ISO-8601 window start the draw frames on (pre-registered; default: the manifest's window_start)")
+    p.add_argument("--frame-end", default="", help="UTC ISO-8601 window end, exclusive (pre-registered; default: the manifest's window_end)")
+    p.add_argument("--target-gain", type=_optional_float, default=None)
     p.add_argument("--effect-shape", choices=("logit_uniform", "additive_clipped"), default="logit_uniform")
-    p.add_argument("--c", type=float, default=None)
+    p.add_argument("--c", type=_optional_float, default=None)
     p.add_argument("--sd", type=float, default=0.0)
     p.add_argument("--power", type=float, default=0.80)
     p.add_argument("--alpha", type=float, default=0.05)
     p.add_argument("--margin", type=float, default=0.10)
-    p.add_argument("--margin-rationale", default="Pre-registered non-inferiority margin.")
+    p.add_argument("--margin-rationale", default="",
+                   help="The margin's rationale (default for a stand-in or local plan: 'Pre-registered non-inferiority margin.'; required with --run-id)")
     p.add_argument("--drop", type=float, default=0.15)
     p.add_argument("--detect", type=float, default=0.80)
     p.add_argument("--max-false-alarm", type=float, default=0.05)
     p.add_argument("--k", type=int, default=5)
-    p.add_argument("--budget-trials-per-arm", type=int, default=None)
+    p.add_argument("--budget-trials-per-arm", type=_optional_int, default=None)
     p.add_argument("--seed", type=int, default=20261203)
     p.add_argument("--write-profile", default="")
+    p.add_argument("--run-id", default="",
+                   help="A calibration run (job-<id>): size DECIDE from its per-task pass counts in --trials-table, not a stand-in pool")
+    p.add_argument("--trials-table", default="", help="cap_evals.harbor_trial_usage (with --run-id; carries destination_models for fallback exclusion)")
+    p.add_argument("--integrity-table", default="", help="cap_evals.harbor_integrity (with --run-id)")
+    p.add_argument("--review-dataset", default="", help="cap_evals.integrity_review (with --run-id)")
+    p.add_argument("--code-dir", default="", help="evals/harbor, for the suite profile's canaries (with --run-id)")
+    p.add_argument("--suite-name", default="", help="The value suite the calibration run ran (suites/<name>.yaml)")
+    p.add_argument("--volume-root", default="", help="benchmark_sessions volume: --sample-manifest and --out must sit under it")
+    p.add_argument("--out", default="", help="Write the plan JSON to this new file under --volume-root (with --run-id)")
     return p
 
 
 def main(argv: list[str] | None = None) -> None:
-    a = build_parser().parse_args(argv)
+    from cap_harbor.draft_change import _check_contained
+
+    p = build_parser()
+    a = p.parse_args(argv)
+    if not a.run_id and not a.margin_rationale.strip():
+        a.margin_rationale = "Pre-registered non-inferiority margin."
     cal_counts: list[tuple[int, int]] | None = None
     cal_k_c = a.k_c
-    if a.calibration_counts:
+    calibration: dict[str, Any] | None = None
+    if a.run_id:
+        if a.job != "decide":
+            p.error("--run-id sizes a DECIDE suite only")
+        if a.calibration_counts:
+            p.error("--run-id and --calibration-counts are two sources of the same counts: pass one")
+        required = {
+            "--trials-table": a.trials_table, "--integrity-table": a.integrity_table, "--review-dataset": a.review_dataset,
+            "--code-dir": a.code_dir, "--suite-name": a.suite_name, "--volume-root": a.volume_root,
+            "--sample-manifest": a.sample_manifest, "--margin-rationale": a.margin_rationale.strip(),
+        }
+        if missing := [flag for flag, value in required.items() if not value]:
+            p.error(f"--run-id needs {', '.join(missing)}")
+        if a.target_gain is None:
+            p.error("--run-id needs --target-gain")
+        spark, F = _spark_and_functions()
+        calibration = calibration_counts_from_run(
+            spark, F, run_id=a.run_id, suite_name=a.suite_name, trials_table=a.trials_table,
+            integrity_table=a.integrity_table, review_dataset=a.review_dataset, code_dir=a.code_dir,
+        )
+        cal_counts = list(calibration["counts"])
+    elif a.out:
+        p.error("--out needs --run-id: a stand-in plan is preview_only, and adopt refuses it")
+    elif a.calibration_counts:
         cal_counts, cal_k_c = load_calibration_counts_file(Path(a.calibration_counts), default_k_c=a.k_c)
+    if a.sample_manifest and a.volume_root:
+        _check_contained(Path(a.volume_root), Path(a.sample_manifest), "sample_manifest")
     sample_manifest = load_sample_manifest_file(Path(a.sample_manifest)) if a.sample_manifest else None
     pool = None if cal_counts is not None else NAMED_POOLS[a.pool]
 
@@ -1184,6 +1607,9 @@ def main(argv: list[str] | None = None) -> None:
             pilot_draws=DEFAULT_PILOT_DRAWS,
             B=DEFAULT_STAGE2_B,
             seed=a.seed,
+            sample_seed=a.sample_seed or None,
+            frame_start=a.frame_start or None,
+            frame_end=a.frame_end or None,
         )
     elif a.job == "guard":
         out = plan_guard(
@@ -1211,14 +1637,28 @@ def main(argv: list[str] | None = None) -> None:
             pilot_draws=DEFAULT_PILOT_DRAWS,
             B=DEFAULT_STAGE2_B,
             seed=a.seed,
+            sample_seed=a.sample_seed or None,
+            frame_start=a.frame_start or None,
+            frame_end=a.frame_end or None,
         )
     else:
         out = plan_diagnose(k=a.k, margin=a.margin, margin_rationale=a.margin_rationale)
+    if calibration is not None:
+        out["calibration"] = calibration
+    if a.suite_name:
+        out["suite_name"] = a.suite_name
     if a.write_profile:
         if "profile_fields" not in out:
             raise ValueError(f"internal error: job {a.job!r} returned no profile_fields for --write-profile")
         write_profile_yaml(out["profile_fields"], Path(a.write_profile))
-    print(json.dumps(out, indent=2, sort_keys=True))
+    rendered = json.dumps(out, indent=2, sort_keys=True)
+    if a.out:
+        dest = _check_contained(Path(a.volume_root), Path(a.out), "out")
+        if dest.exists():
+            raise FileExistsError(f"plan already written: {dest} (choose a new path)")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(rendered + "\n", encoding="utf-8")
+    print(rendered)
 
 
 if __name__ == "__main__":

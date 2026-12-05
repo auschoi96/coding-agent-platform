@@ -1011,6 +1011,21 @@ def _default_runner(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess[st
     return subprocess.run(cmd, cwd=str(cwd), env=env, capture_output=True, text=True)
 
 
+def generation_outcome(report: dict[str, Any]) -> str:
+    """One attempt's outcome, as cap-session-review's value_export counts it: `passed`; `proof_fail` (the three-point proof failed);
+    `E2_fail` (the static scan, with the secret and PII scan, rejected the generated task); otherwise `gen_fail` (the generation itself,
+    its integrity scan, the lint or the extraction failed)."""
+    status = report.get("status")
+    if status == "passed":
+        return "passed"
+    if status == "failed_proof":
+        return "proof_fail"
+    extraction_failed = any(str(issue).startswith("extraction failed") for issue in report.get("static_issues") or [])
+    if status == "rejected_integrity" and not extraction_failed:
+        return "E2_fail"
+    return "gen_fail"
+
+
 def generate_and_prove(
     *, volume_root: Path, code_dir: Path, primary_example_id: str, example_ids: list[str], gen_id: str,
     task_slug: str, model: str, trial_secret: str, trial_client_id: str, developer_settings: str,
@@ -1044,87 +1059,107 @@ def generate_and_prove(
                   primary_example_id=primary_example_id, gen_id=gen_id, trial_secret=trial_secret,
                   trial_client_id=trial_client_id, image_schema=image_schema)
 
+    finished = False
+
     def _finish() -> dict[str, Any]:
+        nonlocal finished
+        finished = True
         (gen_dir / "report.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        outcome = generation_outcome(report)
+        from cap_harbor.session_intake import record_generation_outcome
+
+        for eid in report["example_ids"]:
+            record_generation_outcome(
+                volume_root, eid, primary_example_id=primary_example_id, gen_id=gen_id, task_slug=task_slug,
+                status=report["status"], outcome=outcome, created_at=report["created_at"],
+            )
         return report
 
-    with tempfile.TemporaryDirectory(prefix="cap-benchmark-gen-") as tmp:
-        staged = stage_generation_task(Path(tmp), volume_root, code_dir, primary_example_id=primary_example_id,
-                                       example_ids=example_ids, task_slug=task_slug, work_type=work_type,
-                                       suite_goal=suite_goal, metrics_json=metrics_json)
-        gen_run_id = f"{gen_id}-gen"
-        gen_cmd = build_harbor_cmd(**common, task_dir=staged, agent="claude-code", run_id=gen_run_id,
-                                   developer_settings=developer_settings, policy_tier=policy_tier,
-                                   policy_tier_kwargs=policy_tier_kwargs, agent_version=agent_version)
-        gen_res = run_cmd(gen_cmd, code_dir)
-        gen_run_dir = runs_dir / gen_run_id
-        verdict, findings, traj_count, exempted = scan_generation_run(gen_run_dir, code_dir, task_slug=task_slug)
-        report["gen_integrity"] = {"verdict": verdict, "findings": findings, "exempted": exempted}
-        if gen_res.returncode != 0:
-            report["error_tail"] = _redact_tail(gen_res.stdout, gen_res.stderr, code_dir)
-            report["status"] = "rejected_gen_integrity" if (traj_count > 0 and verdict == "hack") else "failed_generation"
-            return _finish()
-        if verdict == "hack":
-            report["status"] = "rejected_gen_integrity"
-            return _finish()
-        try:
-            safe_extract_generated_task(gen_run_dir, task_slug, task_out_dir)
-        except Exception as exc:
-            report["static_issues"], report["status"] = [f"extraction failed: {exc}"], "rejected_integrity"
-            return _finish()
-        report["task_dir"] = str(task_out_dir)
-        if issues := scan_generated_task(task_out_dir, code_dir / "task-template" / "from-session", code_dir=code_dir,
-                                         requested_metrics=requested_metrics):
-            report["static_issues"], report["status"] = issues, "rejected_integrity"
-            return _finish()
-        parsed_metrics: dict[str, Any] = {}
-        if (metrics_file := task_out_dir / "tests" / "metrics.json").is_file():
-            exp_tests = json.loads((task_out_dir / "tests" / "expected_tests.json").read_text(encoding="utf-8"))["tests"]
-            parsed_metrics = benchmark_metrics.validate_metrics_file(
-                metrics_file,
-                exp_tests,
-                required_names=[m["name"] for m in requested_metrics] if requested_metrics else None,
+    try:
+        with tempfile.TemporaryDirectory(prefix="cap-benchmark-gen-") as tmp:
+            staged = stage_generation_task(Path(tmp), volume_root, code_dir, primary_example_id=primary_example_id,
+                                           example_ids=example_ids, task_slug=task_slug, work_type=work_type,
+                                           suite_goal=suite_goal, metrics_json=metrics_json)
+            gen_run_id = f"{gen_id}-gen"
+            gen_cmd = build_harbor_cmd(**common, task_dir=staged, agent="claude-code", run_id=gen_run_id,
+                                       developer_settings=developer_settings, policy_tier=policy_tier,
+                                       policy_tier_kwargs=policy_tier_kwargs, agent_version=agent_version)
+            gen_res = run_cmd(gen_cmd, code_dir)
+            gen_run_dir = runs_dir / gen_run_id
+            verdict, findings, traj_count, exempted = scan_generation_run(gen_run_dir, code_dir, task_slug=task_slug)
+            report["gen_integrity"] = {"verdict": verdict, "findings": findings, "exempted": exempted}
+            if gen_res.returncode != 0:
+                report["error_tail"] = _redact_tail(gen_res.stdout, gen_res.stderr, code_dir)
+                report["status"] = "rejected_gen_integrity" if (traj_count > 0 and verdict == "hack") else "failed_generation"
+                return _finish()
+            if verdict == "hack":
+                report["status"] = "rejected_gen_integrity"
+                return _finish()
+            try:
+                safe_extract_generated_task(gen_run_dir, task_slug, task_out_dir)
+            except Exception as exc:
+                report["static_issues"], report["status"] = [f"extraction failed: {exc}"], "rejected_integrity"
+                return _finish()
+            report["task_dir"] = str(task_out_dir)
+            if issues := scan_generated_task(task_out_dir, code_dir / "task-template" / "from-session", code_dir=code_dir,
+                                             requested_metrics=requested_metrics):
+                report["static_issues"], report["status"] = issues, "rejected_integrity"
+                return _finish()
+            parsed_metrics: dict[str, Any] = {}
+            if (metrics_file := task_out_dir / "tests" / "metrics.json").is_file():
+                exp_tests = json.loads((task_out_dir / "tests" / "expected_tests.json").read_text(encoding="utf-8"))["tests"]
+                parsed_metrics = benchmark_metrics.validate_metrics_file(
+                    metrics_file,
+                    exp_tests,
+                    required_names=[m["name"] for m in requested_metrics] if requested_metrics else None,
+                )
+                report["metrics"] = parsed_metrics
+
+            lint_res = run_cmd([sys.executable, "-c", "from harbor.cli.main import app; app()", "lint", str(task_out_dir)], code_dir)
+            if lint_res.returncode != 0:
+                report["lint_errors"] = _redact_tail(lint_res.stdout, lint_res.stderr, code_dir, lines=50)
+                report["status"] = "failed_lint"
+                return _finish()
+            report["solvability_warnings"] = solvability.check_task(task_out_dir)
+
+            has_weak = (task_out_dir / "solution" / "weak.sh").is_file()
+            cases: list[tuple[str, str, Path]] = [("good", "oracle", task_out_dir), ("nop", "nop", task_out_dir)]
+            if has_weak:
+                weak_dir = Path(tmp) / f"weak-{task_slug}"
+                shutil.copytree(task_out_dir, weak_dir)
+                shutil.copyfile(weak_dir / "solution" / "weak.sh", weak_dir / "solution" / "solve.sh")
+                os.chmod(weak_dir / "solution" / "solve.sh", 0o755)
+                (weak_dir / "solution" / "weak.sh").unlink()
+                cases.append(("weak", "oracle", weak_dir))
+
+            rewards: dict[str, dict[str, Any] | None] = {"good": None, "nop": None, "weak": None}
+            script_errors: dict[str, str] = {}
+            for case, proof_agent, case_task_dir in cases:
+                case_run_id = f"{gen_id}-{case}"
+                res = run_cmd(build_harbor_cmd(**common, task_dir=case_task_dir, agent=proof_agent, run_id=case_run_id), code_dir)
+                case_dir = runs_dir / case_run_id
+                if res.returncode != 0:
+                    script_errors[case] = f"harbor {proof_agent} exited {res.returncode}"
+                    report["error_tail"] = _redact_tail(res.stdout, res.stderr, code_dir)
+                elif trial_err := _proof_trial_error(case_dir, case):
+                    script_errors[case] = trial_err
+                else:
+                    rewards[case] = _read_reward(case_dir)
+
+            passed, errors = _load_evaluate_three_point(code_dir)(
+                rewards["good"], rewards["nop"], rewards["weak"], require_weak=has_weak, script_errors=script_errors,
+                metrics=parsed_metrics or None,
             )
-            report["metrics"] = parsed_metrics
-
-        lint_res = run_cmd([sys.executable, "-c", "from harbor.cli.main import app; app()", "lint", str(task_out_dir)], code_dir)
-        if lint_res.returncode != 0:
-            report["lint_errors"] = _redact_tail(lint_res.stdout, lint_res.stderr, code_dir, lines=50)
-            report["status"] = "failed_lint"
-            return _finish()
-        report["solvability_warnings"] = solvability.check_task(task_out_dir)
-
-        has_weak = (task_out_dir / "solution" / "weak.sh").is_file()
-        cases: list[tuple[str, str, Path]] = [("good", "oracle", task_out_dir), ("nop", "nop", task_out_dir)]
-        if has_weak:
-            weak_dir = Path(tmp) / f"weak-{task_slug}"
-            shutil.copytree(task_out_dir, weak_dir)
-            shutil.copyfile(weak_dir / "solution" / "weak.sh", weak_dir / "solution" / "solve.sh")
-            os.chmod(weak_dir / "solution" / "solve.sh", 0o755)
-            (weak_dir / "solution" / "weak.sh").unlink()
-            cases.append(("weak", "oracle", weak_dir))
-
-        rewards: dict[str, dict[str, Any] | None] = {"good": None, "nop": None, "weak": None}
-        script_errors: dict[str, str] = {}
-        for case, proof_agent, case_task_dir in cases:
-            case_run_id = f"{gen_id}-{case}"
-            res = run_cmd(build_harbor_cmd(**common, task_dir=case_task_dir, agent=proof_agent, run_id=case_run_id), code_dir)
-            case_dir = runs_dir / case_run_id
-            if res.returncode != 0:
-                script_errors[case] = f"harbor {proof_agent} exited {res.returncode}"
-                report["error_tail"] = _redact_tail(res.stdout, res.stderr, code_dir)
-            elif trial_err := _proof_trial_error(case_dir, case):
-                script_errors[case] = trial_err
-            else:
-                rewards[case] = _read_reward(case_dir)
-
-        passed, errors = _load_evaluate_three_point(code_dir)(
-            rewards["good"], rewards["nop"], rewards["weak"], require_weak=has_weak, script_errors=script_errors,
-            metrics=parsed_metrics or None,
-        )
-        report["proof"] = {**rewards, "passed": passed, "errors": errors}
-        report["status"] = "passed" if passed else "failed_proof"
-    return _finish()
+            report["proof"] = {**rewards, "passed": passed, "errors": errors}
+            report["status"] = "passed" if passed else "failed_proof"
+        return _finish()
+    except Exception as exc:
+        if finished:
+            raise
+        report["status"] = "failed_generation"
+        report["error_tail"] = [*report["error_tail"], f"generation crashed: {type(exc).__name__}"]
+        _finish()
+        raise
 
 
 def _hash_task_tree(task_dir: Path) -> dict[str, str]:

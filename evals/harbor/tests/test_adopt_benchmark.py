@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 import yaml
-from conftest import HARBOR_DIR, REPO
+from conftest import HARBOR_DIR, REPO, synthetic_plan_record
 
 import gate
 from cap_harbor import adopt_benchmark as ab
@@ -468,6 +468,8 @@ def test_adopt_benchmark_from_value_export_builds_value_profile_and_quotes_all_1
         assert f'pre_registration_digest: "{digest}"' in rendered
 
     # 3. Adopting from value_export + value_plan writes suite_role=value + sample_manifest + plan fields via build_value_suite_profile.
+    # The plan carries its record (WP0.6), and the draw was made under it: the manifest's digest is the record's draw hash.
+    record = synthetic_plan_record()
     value_export = tmp_path / "ranked_manifest.json"
     value_export.write_text(
         json.dumps({
@@ -479,6 +481,7 @@ def test_adopt_benchmark_from_value_export_builds_value_profile_and_quotes_all_1
                 "window_start": "2026-12-01T00:00:00Z",
                 "window_end": "2026-12-04T00:00:00Z",
                 "eligible_population_digest": "6" + "a" * 63,
+                "pre_registration_digest": record["draw_hash"],
             },
         }),
         encoding="utf-8",
@@ -490,7 +493,7 @@ def test_adopt_benchmark_from_value_export_builds_value_profile_and_quotes_all_1
             "job": "decide",
             "preview_only": False,
             "theta_w": 0.05,
-            "pre_registration_digest": digit_digest,
+            "pre_registration_digest": record["draw_hash"],
             "profile_fields": {
                 "anchors": [],
                 "margin": 0.08,
@@ -498,7 +501,8 @@ def test_adopt_benchmark_from_value_export_builds_value_profile_and_quotes_all_1
                 "target_gain": 0.05,
                 "power": 0.80,
                 "suite_role": "value",
-                "pre_registration_digest": digit_digest,
+                "pre_registration_digest": record["draw_hash"],
+                "plan_record": record,
             },
         }),
         encoding="utf-8",
@@ -528,7 +532,8 @@ def test_adopt_benchmark_from_value_export_builds_value_profile_and_quotes_all_1
     assert val_prof["margin"] == 0.08
     assert val_prof["target_gain"] == 0.05
     assert val_prof["power"] == 0.80
-    assert val_prof["pre_registration_digest"] == digit_digest
+    assert val_prof["pre_registration_digest"] == record["draw_hash"]
+    assert val_prof["plan_record"] == record
     assert val_prof["sample_manifest"]["seed"] == "6026-12-04-seed"
     assert val_prof["sample_manifest"]["draw_count"] == 1
     assert val_prof["sample_manifest"]["selection_rule"] == "uniform_without_replacement_by_rank"
@@ -555,3 +560,198 @@ def test_adopt_benchmark_from_value_export_builds_value_profile_and_quotes_all_1
             task_slug="val-task", suite_name="org-val", work_type="billing",
             installed_digest=installed_digest, value_export=value_export, value_plan=preview_plan,
         )
+
+
+def _value_inputs(tmp_path: Path, *, suite: str = "org-val", diagnostic: bool = False, plan_suite: str | None = None) -> tuple[Path, Path]:
+    export = tmp_path / f"ranked-{suite}-{diagnostic}.json"
+    export.write_text(
+        json.dumps({
+            "suite_name": suite,
+            "sample_manifest": {
+                "seed": "6026-12-04-seed", "draw_count": 1, "selection_rule": "uniform_without_replacement_by_rank",
+                "window_start": "2026-12-01T00:00:00Z", "window_end": "2026-12-04T00:00:00Z",
+                "eligible_population_digest": "6" + "a" * 63, **({"diagnostic_only": True} if diagnostic else {}),
+            },
+        }),
+        encoding="utf-8",
+    )
+    digest = "6849702cd8f821cdc215599b46bb07c7a31e134f263aaa7986f16ac849a72695"
+    plan = tmp_path / f"plan-{suite}-{plan_suite}.json"
+    plan_doc = {
+        "job": "decide", "preview_only": False,
+        "profile_fields": {
+            "anchors": [], "margin": 0.08, "margin_rationale": "Pre-registered 8-point value bound.", "target_gain": 0.05,
+            "power": 0.80, "suite_role": "value", "pre_registration_digest": digest,
+        },
+    }
+    if plan_suite is not None:
+        plan_doc["suite_name"] = plan_suite
+    plan.write_text(json.dumps(plan_doc), encoding="utf-8")
+    return export, plan
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"suite": "other-val"}, "value_export is for suite"),
+        ({"diagnostic": True}, "diagnostic-only export"),
+        ({"plan_suite": "other-val"}, "value_plan is for suite"),
+    ],
+)
+def test_value_inputs_must_be_for_the_suite_adopted_and_never_diagnostic(tmp_path: Path, kwargs: dict, match: str) -> None:
+    gen_dir = _make_passed_gen(tmp_path / "gen", slug="val-task")
+    release, installed, base_release, installed_digest = _make_release_and_installed(tmp_path / "env1")
+    export, plan = _value_inputs(tmp_path, **kwargs)
+    with pytest.raises(ValueError, match=match):
+        ab.adopt_benchmark(
+            gen_dir=gen_dir, installed=installed, release=release, out=tmp_path / "out", env="prod", change_id="adopt-val-bad",
+            base_release=base_release, task_repo="custom", task_slug="val-task", suite_name="org-val", work_type="billing",
+            margin=0.10, installed_digest=installed_digest, value_export=export, value_plan=plan,
+        )
+
+
+def test_readopting_as_value_after_the_plain_adoption_is_applied_needs_overwrite_task(tmp_path: Path) -> None:
+    """The plain adoption, once applied, leaves the task in the installed inputs. The value re-adopt of the same task refuses it unless
+    overwrite_task says so, and then replaces the profile with a value profile."""
+    gen_dir = _make_passed_gen(tmp_path / "gen", slug="val-task")
+    release, installed, base_release, _ = _make_release_and_installed(tmp_path / "env1")
+    shutil.copytree(gen_dir / "task", installed / "evals" / "harbor" / "tasks" / "custom" / "val-task")
+    tree = kit_changes.read_tree(installed, "prod")
+    (installed / "INPUTS").write_bytes(kit_changes.manifest(tree))
+    applied_digest = kit_changes.digest(tree)
+    export, plan = _wp06_inputs(tmp_path, _wp06_record())
+    kwargs = dict(
+        gen_dir=gen_dir, installed=installed, release=release, env="prod", base_release=base_release, task_repo="custom",
+        task_slug="val-task", suite_name="org-val", work_type="billing", margin=0.10, installed_digest=applied_digest,
+        value_export=export, value_plan=plan,
+    )
+    with pytest.raises(ValueError, match="already exists"):
+        ab.adopt_benchmark(out=tmp_path / "out-refused", change_id="adopt-readopt-refused", **kwargs)
+    ab.adopt_benchmark(out=tmp_path / "out-value", change_id="adopt-readopt-value", overwrite_task=True, **kwargs)
+    prof = gate.load_profile(tmp_path / "out-value" / "files" / "evals" / "harbor" / "envs" / "prod" / "suites" / "org-val.profile.yaml")
+    assert prof["suite_role"] == "value"
+    assert prof["sample_manifest"]["seed"] == "6026-12-04-seed"
+
+
+def test_build_value_suite_profile_carries_a_plan_record_only_when_given() -> None:
+    from cap_harbor import session_intake
+
+    base = dict(
+        margin=0.08, margin_rationale="Pre-registered 8-point value bound.", target_gain=0.05, power=0.80,
+        pre_registration_digest="6849702cd8f821cdc215599b46bb07c7a31e134f263aaa7986f16ac849a72695",
+        sample_manifest={"seed": "s", "draw_count": 1, "selection_rule": "uniform_without_replacement_by_rank"},
+    )
+    assert "plan_record" not in session_intake.build_value_suite_profile(**base)
+    with_record = session_intake.build_value_suite_profile(**base, plan_record={"measure": "resolve rate"})
+    assert with_record["plan_record"] == {"measure": "resolve rate"}
+WP06_WINDOW = ("2026-12-01T00:00:00Z", "2026-12-04T00:00:00Z")
+
+
+def _wp06_record() -> dict:
+    return synthetic_plan_record()
+
+
+def _wp06_inputs(tmp_path: Path, record: dict, *, manifest_over: dict | None = None, digest: str | None = None):
+    manifest = {
+        "seed": "6026-12-04-seed", "draw_count": 1, "selection_rule": "uniform_without_replacement_by_rank",
+        "window_start": WP06_WINDOW[0], "window_end": WP06_WINDOW[1], "pre_registration_digest": record["draw_hash"],
+        **(manifest_over or {}),
+    }
+    if digest is None:
+        digest = record["draw_hash"]
+    export = tmp_path / "ranked_manifest.json"
+    export.write_text(json.dumps({"suite_name": "org-val", "sample_manifest": manifest}), encoding="utf-8")
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps({
+        "job": "decide", "preview_only": False, "pre_registration_digest": digest,
+        "profile_fields": {
+            "anchors": [], "margin": record["margin"], "margin_rationale": record["margin_rationale"], "target_gain": 0.05,
+            "power": 0.80, "suite_role": "value", "pre_registration_digest": digest, "plan_record": record,
+        },
+    }), encoding="utf-8")
+    return export, plan
+
+
+def test_wp06_plan_record_flows_through_value_adopt_into_the_profile(tmp_path: Path) -> None:
+    record = _wp06_record()
+    export, plan = _wp06_inputs(tmp_path, record)
+    inputs = ab._resolve_value_profile_inputs(export, plan, "org-val")
+    assert inputs["plan_record"] == record
+
+    suite_dir_root = tmp_path / "edited"
+    ab._update_suite_files(
+        suite_dir_root, env="prod", suite_name="org-val", task_rel_path="custom/val-task", task_name="custom/val-task",
+        work_type="billing", margin=0.08, value_profile_inputs=inputs,
+    )
+    profile_path = suite_dir_root / "evals" / "harbor" / "envs" / "prod" / "suites" / "org-val.profile.yaml"
+    profile = gate.load_profile(profile_path)
+    assert profile["plan_record"] == record
+    assert profile["pre_registration_digest"] == record["draw_hash"]
+
+
+@pytest.mark.parametrize(
+    ("kind", "expected"),
+    [
+        ("other_draw", "different plan"),
+        ("other_seed", "seed"),
+        ("other_window", "window"),
+        ("no_digest", "no pre_registration_digest"),
+    ],
+)
+def test_wp06_value_adopt_refuses_a_draw_made_under_another_plan(tmp_path: Path, kind: str, expected: str) -> None:
+    record = _wp06_record()
+    manifest_over = {
+        "other_draw": {"pre_registration_digest": "1" * 64},
+        "other_seed": {"seed": "other-seed"},
+        "other_window": {"window_end": "2026-12-05T00:00:00Z"},
+    }.get(kind, {})
+    export, plan = _wp06_inputs(tmp_path, record, manifest_over=manifest_over)
+    if kind == "no_digest":
+        doc = json.loads(export.read_text(encoding="utf-8"))
+        del doc["sample_manifest"]["pre_registration_digest"]
+        export.write_text(json.dumps(doc), encoding="utf-8")
+    with pytest.raises(ValueError, match=expected):
+        ab._resolve_value_profile_inputs(export, plan, "org-val")
+
+
+def test_wp06_value_adopt_refuses_an_edited_plan_record(tmp_path: Path) -> None:
+    record = _wp06_record()
+    record["margin"] = 0.12
+    export, plan = _wp06_inputs(tmp_path, record, digest=_wp06_record()["draw_hash"])
+    with pytest.raises(ValueError, match="draw_hash does not match"):
+        ab._resolve_value_profile_inputs(export, plan, "org-val")
+
+
+def test_wp06_value_adopt_without_a_plan_record_is_refused_and_names_the_planner_flags(tmp_path: Path) -> None:
+    """Value adoption requires the plan record: a plan without one is refused, naming the planner flags that write it."""
+    record = _wp06_record()
+    export, plan = _wp06_inputs(tmp_path, record)
+    doc = json.loads(plan.read_text(encoding="utf-8"))
+    del doc["profile_fields"]["plan_record"]
+    plan.write_text(json.dumps(doc), encoding="utf-8")
+    with pytest.raises(ValueError, match="needs its plan record") as excinfo:
+        ab._resolve_value_profile_inputs(export, plan, "org-val")
+    for flag in ("--calibration-counts", "--sample-manifest", "--sample-seed", "--frame-start", "--frame-end"):
+        assert flag in str(excinfo.value)
+
+
+def test_wp06_a_safe_claim_value_suite_adopts_without_a_target_gain(tmp_path: Path) -> None:
+    """A Safe-claim plan record carries no target gain, so its value suite is adopted without one (and writes none)."""
+    record = synthetic_plan_record(
+        claim="safe",
+        effect={"shape": None, "target_gain": None, "target_gain_per_task": None, "c": None, "sd": None},
+    )
+    export, plan = _wp06_inputs(tmp_path, record)
+    doc = json.loads(plan.read_text(encoding="utf-8"))
+    del doc["profile_fields"]["target_gain"]
+    plan.write_text(json.dumps(doc), encoding="utf-8")
+    inputs = ab._resolve_value_profile_inputs(export, plan, "org-val")
+    assert inputs["target_gain"] is None
+    suite_root = tmp_path / "edited"
+    ab._update_suite_files(
+        suite_root, env="prod", suite_name="org-val", task_rel_path="custom/val-task", task_name="custom/val-task",
+        work_type="billing", margin=0.08, value_profile_inputs=inputs,
+    )
+    profile_path = suite_root / "evals" / "harbor" / "envs" / "prod" / "suites" / "org-val.profile.yaml"
+    profile = gate.load_profile(profile_path)
+    assert profile["suite_role"] == "value" and "target_gain" not in profile and profile["plan_record"]["claim"] == "safe"

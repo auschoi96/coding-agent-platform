@@ -42,6 +42,13 @@ ERROR_RATE = 0.3
 MIN_RESULTS = 5
 # A long session keeps its first HEAD turns and its last ones.
 HEAD = 10
+# The value sample's population: a session is in the frame when its FIRST request is in [start, end). The first request never moves
+# after it has landed, whereas last_request_at does, so a re-read of the same window gives the same population digest.
+DRAW_FRAME_FIELD = "started_at"
+DRAW_REQUESTER_TYPE = "USER"
+# A value-sample window ends this long before the draw, so every session whose first request is in it has reached the view (its lag is
+# ~25 min); a later re-read can then only change the population if the view changes, which the window forbids.
+VALUE_SAMPLE_SETTLE_MINUTES = 60
 
 # WP3.8-lite: judge-free deterministic first-answer rules, provenance, and safe expiry defaults.
 REVIEW_EXPIRY_DAYS = 7
@@ -322,6 +329,16 @@ def eligible_population_digest(sessions: list[dict]) -> str:
     return hashlib.sha256("\n".join(ids).encode("utf-8")).hexdigest()
 
 
+def population_condition(F, start: datetime, end: datetime):
+    """The value sample's population filter, built from a pyspark.sql.functions-like `F` (main passes the real one; tests pass a stand-in
+    that evaluates the same expression on dict rows)."""
+    return (
+        (F.col("requester_type") == DRAW_REQUESTER_TYPE)
+        & (F.col(DRAW_FRAME_FIELD) >= start)
+        & (F.col(DRAW_FRAME_FIELD) < end)
+    )
+
+
 def make_draw_id(job_run_id: str = "", task_run_id: str = "") -> str:
     """Unique draw_id for value_sample_draws: Job run_id + task run_id when running in Databricks Jobs,
     otherwise a fresh UUID4 (never reusing the RNG seed)."""
@@ -383,6 +400,8 @@ def draw_log_row(
     actor: str = "",
     pre_registration_digest: str = "",
     window_hours: float = 72.0,
+    window_start: str | None = None,
+    window_end: str | None = None,
     drawn_at: datetime | None = None,
 ) -> dict:
     """One append-only row for cap_evals.value_sample_draws (infra/terraform/workspace/eval_results.tf)."""
@@ -401,6 +420,8 @@ def draw_log_row(
         "actor": str(actor) if actor else None,
         "pre_registration_digest": str(pre_registration_digest) if pre_registration_digest else None,
         "window_hours": float(window_hours),
+        "window_start": str(window_start) if window_start else None,
+        "window_end": str(window_end) if window_end else None,
     }
 
 
@@ -452,37 +473,42 @@ def resolve_sample_window(
     """Resolve `(start_utc, end_utc, window_hours)` for `session_review`.
 
     - `value_sample` REQUIRES explicit `--start` and `--end` UTC timestamps so the eligible population
-      window is fixed and reproducible (never a rolling `--hours` window relative to wall-clock `now()`).
+      window is fixed and reproducible (never a rolling `--hours` window relative to wall-clock `now()`), and `--end` at least
+      VALUE_SAMPLE_SETTLE_MINUTES in the past, so every session first requested in the window is in the view before the draw.
     - `online` accepts explicit `--start`/`--end` or falls back to rolling `--hours` before `--settle-minutes`.
     """
     has_start = bool((start_raw or "").strip())
     has_end = bool((end_raw or "").strip())
     if has_start != has_end:
         raise ValueError("both --start and --end UTC timestamps must be provided together")
+    ref_now = now.astimezone(timezone.utc) if now is not None else datetime.now(timezone.utc)
     if has_start and has_end:
         start_dt = parse_utc_timestamp(start_raw, "--start")
         end_dt = parse_utc_timestamp(end_raw, "--end")
         if start_dt >= end_dt:
             raise ValueError(f"--start ({format_utc_timestamp(start_dt)}) must be strictly before --end ({format_utc_timestamp(end_dt)})")
+        if mode == "value_sample" and end_dt > ref_now - timedelta(minutes=VALUE_SAMPLE_SETTLE_MINUTES):
+            raise ValueError(
+                f"--mode value_sample needs --end at least {VALUE_SAMPLE_SETTLE_MINUTES} minutes in the past "
+                f"(--end {format_utc_timestamp(end_dt)} is too recent): a session still landing in the view would change the population "
+                "on a later re-read"
+            )
         return start_dt, end_dt, (end_dt - start_dt).total_seconds() / 3600.0
     if mode == "value_sample":
         raise ValueError(
             "--mode value_sample requires explicit --start and --end UTC timestamps "
             "(rolling --hours is refused so the sampled population window is fixed and reproducible)"
         )
-    ref_now = now.astimezone(timezone.utc) if now is not None else datetime.now(timezone.utc)
     end_dt = ref_now - timedelta(minutes=settle_minutes)
     start_dt = end_dt - timedelta(hours=hours)
     return start_dt, end_dt, float(hours)
-
-
-VALID_GENERATION_OUTCOMES = frozenset({"passed", "E2_fail", "proof_fail", "gen_fail"})
 
 
 def load_generation_outcomes_file(path: Path) -> dict[str, str]:
     """Load and validate a `session_id -> outcome` mapping from a JSON or plain-YAML file (fail-closed)."""
     import yaml
     from cap_harbor import plain_yaml
+    from cap_harbor.session_intake import GENERATION_OUTCOMES
 
     p = Path(path)
     if p.is_symlink() or not p.is_file():
@@ -506,9 +532,9 @@ def load_generation_outcomes_file(path: Path) -> dict[str, str]:
     for sid, outcome in doc.items():
         if not isinstance(sid, str) or not sid.strip():
             raise ValueError(f"generation_outcomes session_id key must be a non-empty string, got {sid!r}")
-        if not isinstance(outcome, str) or outcome not in VALID_GENERATION_OUTCOMES:
+        if not isinstance(outcome, str) or outcome not in GENERATION_OUTCOMES:
             raise ValueError(
-                f"invalid generation outcome {outcome!r} for session {sid!r}: expected one of {sorted(VALID_GENERATION_OUTCOMES)}"
+                f"invalid generation outcome {outcome!r} for session {sid!r}: expected one of {sorted(GENERATION_OUTCOMES)}"
             )
         out[sid.strip()] = outcome
     return out
@@ -770,6 +796,23 @@ def export_value_draw(
     return out
 
 
+def export_generation_outcomes(
+    outcomes_file: str, *, export_volume: str, draw_rows: list[dict], suite_name: str,
+) -> dict[str, str] | None:
+    """The value_export's session_id -> outcome map. An explicit file wins. Without one, the outcomes cap-benchmark-generate recorded in
+    the drawn sessions' example folders under export_volume (session_intake.load_generation_outcomes); None without a volume."""
+    if outcomes_file.strip():
+        return load_generation_outcomes_file(Path(outcomes_file.strip()))
+    if not export_volume:
+        return None
+    from cap_harbor import session_intake
+
+    suite = suite_name.strip()
+    drawn = {str(sid) for r in draw_rows if str(r.get("suite_name") or "").strip() == suite
+             for sid in (r.get("drawn_session_ids") or [])}
+    return session_intake.load_generation_outcomes(Path(export_volume), drawn)
+
+
 VALUE_SAMPLE_QUEUE_BATCH = 100
 
 
@@ -788,14 +831,16 @@ def enqueue_value_sample_batched(
     batch_size: int = VALUE_SAMPLE_QUEUE_BATCH,
     rq=None,
     queue_for_fn=None,
+    key: str = "session_id",
+    questions=VALUE_SAMPLE_QUESTIONS,
 ) -> tuple[int, int, list[tuple[str, str, int]]]:
-    """Merge `records` into `dataset` once and queue all `wanted` session IDs in rank order across batches.
+    """Merge `records` into `dataset` once and queue all `wanted` keys (`inputs[key]`) in rank order across batches.
 
     Databricks Review Queues enforce a 150-item cap (`429 RESOURCE_EXHAUSTED`, `docs/evidence/m16-review-queue.md`),
     so a large value draw (e.g. 200 sessions) cannot fit in a single queue call. This helper chunks adds into
     `<= batch_size` slices and, whenever a queue refuses with `RESOURCE_EXHAUSTED`, spills remaining items to
     overflow queues (`<base_queue_name>-batch-2`, `<base_queue_name>-batch-3`, ...) sharing the same dataset and
-    `VALUE_SAMPLE_QUESTIONS`.
+    `questions` (default `VALUE_SAMPLE_QUESTIONS`; the faithfulness check passes its own).
     """
     if batch_size <= 0:
         raise ValueError(f"batch_size must be positive, got {batch_size}")
@@ -806,10 +851,10 @@ def enqueue_value_sample_batched(
 
     dataset = dataset.merge_records(records)
     want = set(wanted)
-    picked = [rec for _, rec in dataset.to_df().iterrows() if rec["inputs"].get("session_id") in want]
+    picked = [rec for _, rec in dataset.to_df().iterrows() if rec["inputs"].get(key) in want]
     picked.sort(key=lambda rec: (
         rec["inputs"].get("sample_rank") if isinstance(rec["inputs"].get("sample_rank"), int) else 10**9,
-        str(rec["inputs"].get("session_id") or ""),
+        str(rec["inputs"].get(key) or ""),
     ))
     ids = [rec["dataset_record_id"] for rec in picked]
     if not ids:
@@ -819,7 +864,7 @@ def enqueue_value_sample_batched(
     queues_used: list[tuple[str, str, int]] = []
     batch_num = 1
     current_name = base_queue_name
-    current_qid = queue_for_fn(experiment_id, reviewers, name=current_name, questions=VALUE_SAMPLE_QUESTIONS)
+    current_qid = queue_for_fn(experiment_id, reviewers, name=current_name, questions=questions)
     current_added = 0
     idx = 0
     chunk_limit = batch_size
@@ -853,7 +898,7 @@ def enqueue_value_sample_batched(
             print(
                 f"queue spill -> {current_name} (chunk_size={len(chunk)}, remaining={len(ids) - idx}, reason=429 RESOURCE_EXHAUSTED)"
             )
-            current_qid = queue_for_fn(experiment_id, reviewers, name=current_name, questions=VALUE_SAMPLE_QUESTIONS)
+            current_qid = queue_for_fn(experiment_id, reviewers, name=current_name, questions=questions)
             current_added = 0
             chunk_limit = batch_size
 
@@ -887,7 +932,9 @@ def main() -> None:
     p.add_argument("--value-sample-size", type=int, default=0, help="Requested sample size N in value_sample mode")
     p.add_argument("--target-n", type=int, default=0, help="Target adopted task count N in value_export mode")
     p.add_argument("--export-volume", default="", help="Volume root for value_export ranked_manifest.json (cap_evals/benchmark_sessions)")
-    p.add_argument("--generation-outcomes", default="", help="JSON or plain-YAML file mapping session_id -> passed|E2_fail|proof_fail|gen_fail for value_export")
+    p.add_argument("--generation-outcomes", default="",
+                   help="JSON or plain-YAML file mapping session_id -> passed|E2_fail|proof_fail|gen_fail for value_export; empty: the outcomes "
+                        "cap-benchmark-generate recorded in the export volume's example folders")
     p.add_argument("--suite-name", default="", help="Target value suite name in value_sample / value_export mode")
     p.add_argument("--pre-registration-digest", default="", help="E6 planner pre_registration_digest (also default seed if --seed empty)")
     p.add_argument("--draws-table", default="", help="Append-only <catalog>.cap_evals.value_sample_draws table")
@@ -932,10 +979,10 @@ def main() -> None:
             p.error("--mode value_export requires --dataset")
         if not a.print and not a.export_volume:
             p.error("--mode value_export requires --export-volume unless --print")
-        generation_outcomes = (
-            load_generation_outcomes_file(Path(a.generation_outcomes.strip())) if a.generation_outcomes.strip() else None
-        )
         draw_rows = [r.asDict(recursive=True) for r in spark.table(a.draws_table).collect()]
+        generation_outcomes = export_generation_outcomes(
+            a.generation_outcomes, export_volume=a.export_volume, draw_rows=draw_rows, suite_name=a.suite_name,
+        )
         raw_records = []
         if spark.catalog.tableExists(a.dataset):
             for r in spark.table(a.dataset).select("inputs", "expectations").collect():
@@ -965,9 +1012,10 @@ def main() -> None:
         }, sort_keys=True))
         return
 
-    sessions = [r.asDict(recursive=True) for r in spark.table(a.sessions_view)
-                .where((F.col("requester_type") == "USER") & (F.col("last_request_at") >= start) & (F.col("last_request_at") < end))
-                .collect()]
+    # Online review keeps its rolling last_request_at window; the value sample's frame is on the first request (see DRAW_FRAME_FIELD).
+    frame = (population_condition(F, start, end) if a.mode == "value_sample"
+             else (F.col("requester_type") == "USER") & (F.col("last_request_at") >= start) & (F.col("last_request_at") < end))
+    sessions = [r.asDict(recursive=True) for r in spark.table(a.sessions_view).where(frame).collect()]
     reviewed = frozenset()
     existing_labels: dict[str, str] = {}
     # The first run creates the dataset; any other failure to read it stops the run rather than queue everything again.
@@ -1027,6 +1075,8 @@ def main() -> None:
                 actor=a.actor,
                 pre_registration_digest=a.pre_registration_digest,
                 window_hours=window_hours,
+                window_start=window_start_iso,
+                window_end=window_end_iso,
                 drawn_at=datetime.now(timezone.utc),
             )
             schema = spark.table(a.draws_table).schema

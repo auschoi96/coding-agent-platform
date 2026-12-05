@@ -10,7 +10,9 @@ import {
   formatGuardClearLine,
   formatTieNotice,
   isIntegrityBroken,
+  isPlanCheckUnplanned,
   parseCardCostsMore,
+  parsePlanCheckMismatchFields,
   rowHasCrossTimeCaveat,
   type MeasurementGroupChildRow,
 } from './measurement-group';
@@ -511,5 +513,72 @@ describe('measurement-group (E8 v2/v3 pre-registered combination rule & 19:14Z D
     expect(disagreed.canApprove).toBe(false);
     expect(disagreed.rosterDisagreed).toBe(true);
     expect(disagreed.blockingReasons).toContain(ROSTER_DISAGREEMENT_WAITING_TEXT);
+  });
+});
+
+describe("WP0.6 plan record: card.plan_check refuses a value run that doesn't match its pre-registered plan", () => {
+  const roster = { measurement_group_roles: 'value,guard' };
+  const guard = makeChild({
+    run_id: 'job-g',
+    suite: 'suites/guard.yaml',
+    suite_role: 'guard',
+    card_verdict: 'safe',
+    card_better: 'false',
+    ...roster,
+  });
+
+  it('a mismatch cannot approve, whatever the value run read, and the reason names the fields', () => {
+    const clean = combineGroupVerdicts({
+      groupId: 'grp-plan',
+      rows: [makeChild({ ...roster, card_plan_check: 'ok:16/16' }), guard],
+    });
+    expect(clean.canApprove).toBe(true);
+
+    const mismatched = combineGroupVerdicts({
+      groupId: 'grp-plan',
+      rows: [makeChild({ ...roster, card_plan_check: 'mismatch:claim,margin' }), guard],
+    });
+    expect(mismatched.canApprove).toBe(false);
+    expect(mismatched.status).toBe('blocked');
+    expect(mismatched.blockingReasons).toContain(
+      "Value suite (job-1001) doesn't match its pre-registered plan (claim, margin)"
+    );
+    expect(mismatched.valueChild?.planMismatchFields).toEqual(['claim', 'margin']);
+    expect(mismatched.valueChild?.planCheck).toBe('mismatch:claim,margin');
+  });
+
+  it('none, a missing label and a short run do not block (a short run keeps its power caveat)', () => {
+    for (const planCheck of [null, undefined, 'none', 'short:30/60']) {
+      const res = combineGroupVerdicts({
+        groupId: 'grp-plan',
+        rows: [makeChild({ ...roster, card_plan_check: planCheck }), guard],
+      });
+      expect(res.canApprove, String(planCheck)).toBe(true);
+      expect(res.valueChild?.planMismatchFields, String(planCheck)).toEqual([]);
+    }
+  });
+
+  it('parses only mismatch labels into field names', () => {
+    expect(parsePlanCheckMismatchFields('mismatch:measure,claim')).toEqual(['measure', 'claim']);
+    expect(parsePlanCheckMismatchFields('mismatch:record')).toEqual(['record']);
+    for (const raw of ['ok:16/16', 'none', 'short:3/60', '', null, undefined]) {
+      expect(parsePlanCheckMismatchFields(raw), String(raw)).toEqual([]);
+    }
+  });
+
+  it('v3.7: unplanned (no pre-registered claim) cannot approve and reads as not a planned measurement, never a mismatch', () => {
+    const res = combineGroupVerdicts({
+      groupId: 'grp-plan',
+      rows: [makeChild({ ...roster, card_plan_check: 'unplanned' }), guard],
+    });
+    expect(res.canApprove).toBe(false);
+    expect(res.status).toBe('blocked');
+    expect(res.blockingReasons).toContain('Not a planned measurement: the value suite run has no pre-registered claim');
+    expect(res.blockingReasons.join(' ')).not.toMatch(/mismatch|doesn't match/);
+    expect(res.valueChild?.planUnplanned).toBe(true);
+    expect(res.valueChild?.planMismatchFields).toEqual([]);
+    expect(isPlanCheckUnplanned('unplanned')).toBe(true);
+    expect(isPlanCheckUnplanned('mismatch:claim')).toBe(false);
+    expect(isPlanCheckUnplanned(null)).toBe(false);
   });
 });
