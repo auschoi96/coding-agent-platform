@@ -140,7 +140,7 @@ export function projectBlindReviewItem(
     let totalLines = 0;
     let truncated = false;
     if (!binary) {
-      const scrubbed = scrubBlindPatch(String(f.patch ?? ''), ctx);
+      const scrubbed = scrubBlindPatch(String(f.patch ?? ''), ctx, { filePath: String(f.path ?? '') });
       scrubbedLines += scrubbed.scrubbedLines;
       patch = scrubbed.patch;
       const splitLines = patch ? patch.split('\n') : [];

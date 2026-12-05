@@ -91,6 +91,16 @@ const GENERIC_MODEL_NAME_RE =
 const AGENT_SIGNATURE_LINE_RE =
   /co-authored-by\s*:|generated\s+(?:with|by)\s+(?:claude|codex|copilot|cursor|gemini|opencode|kilocode|genie|anthropic|openai|ai\b|llm\b|coding\s+agent)|(?:^\s*[+-]?\s*(?:\/\/|#|\/\*|\*|<!--).*?(?:\b(?:claude\s+code|claude-code|codex\s+cli|copilot\s+cli|cursor\s+agent|gemini\s+cli|genie\s+code|opencode|kilocode)\b|(?<![A-Za-z0-9_])(?:claude-(?:opus|sonnet|haiku)|gpt-[345]|gemini-[123])(?:[.-][A-Za-z0-9._-]+)*))/i;
 
+const PROSE_FILE_EXT_RE = /\.(?:md|txt)$/i;
+
+/**
+ * 4c 11:10Z: in ADDED lines (`+...`) of `.md` and `.txt` files, scrub authorship signatures
+ * only when the line pairs an authorship verb (`written|generated|created|authored by/with`)
+ * with a harness name, leaving ordinary prose mentions (e.g. tasks about Claude) untouched.
+ */
+const PROSE_AUTHORSHIP_LINE_RE =
+  /\b(?:written|generated|created|authored)\s+(?:by|with)\s+(?:the\s+)?(?:claude(?:\s+code)?|claude-code|codex(?:\s+cli)?|copilot(?:\s+cli)?|cursor(?:\s+agent)?|gemini(?:\s+cli)?|opencode|kilocode|kilo(?:\s+code)?|genie(?:\s+code)?(?:\s+cli)?)\b/i;
+
 const QUESTION_PROMPT_FORBIDDEN_WORD_RE =
   /\b(?:setup|setups|arm|arms|candidate|current|model|models|harness|harnesses|grader|graders|graded|test|tests|verdict|verdicts|cutoff|strict|counts\s+as|correct|correctly|fixed|pass|passed|fail|failed|judge|judged)\b/i;
 
@@ -214,7 +224,24 @@ export function scrubBlindText(
     ? extractRequestMentionedModelTokens(ctx.rawRequest ?? '')
     : new Set<string>();
 
-  // 1. Measurement's own distinguishing terms (faithfulness.scrub parity).
+  // 1. Real model-family whole tokens FIRST (4c M1': prevents shorter terms like `claude`
+  //    from turning `claude-opus-4-1` into `[setup detail removed]-opus-4-1`).
+  //    Task-requested model tokens are temporarily shielded so shorter exact terms in Step 3
+  //    cannot partially mangle them either.
+  const preservedModels: string[] = [];
+  text = text.replace(GENERIC_MODEL_NAME_RE, (match) => {
+    if (options.allowRequestMentionedModels && allowedModels.has(match.toLowerCase())) {
+      const idx = preservedModels.length;
+      preservedModels.push(match);
+      return `\u0000CAP_ALLOWED_MODEL_${idx}\u0000`;
+    }
+    scrubbedCount += 1;
+    return SETUP_DETAIL_REMOVED;
+  });
+
+  // 2. Measurement's own distinguishing terms (`faithfulness.scrub` parity, longest-first)
+  //    BEFORE generic `coding_*` fallbacks so full paths like `anthropic/prod_cat.cap_gateway.coding_default`
+  //    are replaced as a single unit instead of leaving `anthropic/prod_cat.cap_gateway.` behind.
   for (const re of buildTermRegexes(ctx.terms)) {
     text = text.replace(re, (match) => {
       if (options.allowRequestMentionedModels && allowedModels.has(match.toLowerCase())) {
@@ -225,20 +252,15 @@ export function scrubBlindText(
     });
   }
 
-  // 2. Generic setup/harness/arm/run/trial identifiers.
+  // 3. Explicit multi-word harness product names & kit-owned model service IDs (fallback when not in `ctx.terms`).
   text = text.replace(GENERIC_SETUP_IDENTIFIER_RE, () => {
     scrubbedCount += 1;
     return SETUP_DETAIL_REMOVED;
   });
 
-  // 3. Model names in strings and code (unless explicitly mentioned in the raw task request).
-  text = text.replace(GENERIC_MODEL_NAME_RE, (match) => {
-    if (options.allowRequestMentionedModels && allowedModels.has(match.toLowerCase())) {
-      return match;
-    }
-    scrubbedCount += 1;
-    return SETUP_DETAIL_REMOVED;
-  });
+  for (let i = 0; i < preservedModels.length; i++) {
+    text = text.split(`\u0000CAP_ALLOWED_MODEL_${i}\u0000`).join(preservedModels[i]);
+  }
 
   // 4. Canonical secret redaction (ONE server redactor, integrity.redact parity).
   const afterSecrets = redactSecrets(text, SECRET_REDACTED);
@@ -253,14 +275,22 @@ export function scrubBlindText(
 /**
  * Scrubs a unified diff patch line-by-line:
  * - Self-identifying agent signature lines (`Co-authored-by:`, `Generated with ...`, harness/model comments) -> `[agent signature removed]`.
- * - Measurement terms, generic setup IDs, model names in code/strings (respecting §5 task-request exception), and secrets.
+ * - In ADDED lines of `.md`/`.txt` files, authorship prose lines (`written/generated/created/authored by <harness>`) -> `[agent signature removed]`.
+ * - Model-family tokens, multi-word harness names, measurement terms (respecting §5 task-request exception), and secrets.
  */
-export function scrubBlindPatch(rawPatch: string, ctx: ScrubContext = {}): { patch: string; scrubbedLines: number } {
+export function scrubBlindPatch(
+  rawPatch: string,
+  ctx: ScrubContext = {},
+  options: { filePath?: string } = {}
+): { patch: string; scrubbedLines: number } {
   if (!rawPatch) return { patch: '', scrubbedLines: 0 };
+  const isProseFile = Boolean(options.filePath && PROSE_FILE_EXT_RE.test(options.filePath.trim()));
   let scrubbedLines = 0;
   const lines = rawPatch.replace(/\r\n/g, '\n').split('\n');
   const out = lines.map((line) => {
-    if (AGENT_SIGNATURE_LINE_RE.test(line)) {
+    const isAddedProseAuthorship =
+      isProseFile && line.startsWith('+') && !line.startsWith('+++') && PROSE_AUTHORSHIP_LINE_RE.test(line);
+    if (AGENT_SIGNATURE_LINE_RE.test(line) || isAddedProseAuthorship) {
       scrubbedLines += 1;
       const prefix = line.startsWith('+') || line.startsWith('-') || line.startsWith(' ') ? line[0] : '';
       return `${prefix}${AGENT_SIGNATURE_REMOVED}`;
