@@ -2023,11 +2023,11 @@ describe('ChangeSetPage full applied inputs digest', () => {
           JSON.stringify({
             verdict: {
               run_id: 'job-888',
-              verdict: 'incomplete',
+              verdict: 'improvement',
               variant: 'candidate',
               gated_at: '2026-12-05 01:00:00',
-              card_incomplete_kinds: 'awaiting_integrity_review',
-              card_review_provenance: 'human=3,rule=1,expired=1,pending=2',
+              card_incomplete_kinds: null,
+              card_review_provenance: 'human=3,rule=1,expired=0,pending=0',
             },
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
@@ -2073,12 +2073,13 @@ describe('ChangeSetPage full applied inputs digest', () => {
 
       const fullText = dom.container.textContent ?? '';
       expect(fullText).toContain('job-888');
-      expect(fullText).toContain('Awaiting integrity review');
       expect(fullText).toContain('Review answers:');
       expect(fullText).toContain('3 human');
       expect(fullText).toContain('1 rule');
-      expect(fullText).toContain('1 expired');
-      expect(fullText).toContain('2 pending');
+      expect(fullText).toContain('0 expired');
+      expect(fullText).toContain('0 pending');
+      expect(fullText).not.toContain('Awaiting integrity review');
+      expect(fullText).not.toContain('Integrity review expired');
 
       mounted.unmount();
     } finally {

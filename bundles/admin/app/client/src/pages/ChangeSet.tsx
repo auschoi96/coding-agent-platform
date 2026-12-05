@@ -5,11 +5,7 @@ import { AlertCircle, AlertTriangle, ArrowLeft, Check, ChevronDown, Circle, Spar
 import { CAP_OPEN_ASSISTANT_EVENT } from '@/components/GettingStartedCard';
 import { KitBanner } from '@/components/kit/KitBanner';
 import { MeasurementGroupCard } from '@/components/MeasurementGroupCard';
-import {
-  IntegrityReviewIncompleteBadge,
-  IntegrityReviewIncompleteCallout,
-  ReviewProvenancePill,
-} from '@/components/Wp38AuditPanels';
+import { ReviewProvenancePill } from '@/components/Wp38AuditPanels';
 import {
   ExternalLink,
   Failed,
@@ -994,15 +990,11 @@ export function ChangeSetPage() {
                   )}
                   {linked && (
                     <div className="space-y-1.5 text-muted-foreground break-words">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span>
-                          Linked eval run <span className="font-mono">{linked.run_id}</span>: verdict{' '}
-                          {linked.verdict ?? 'none recorded'}, variant {linked.variant ?? 'as shipped'}
-                          {linked.gated_at ? `, gated ${linked.gated_at}` : ''}.
-                        </span>
-                        <IntegrityReviewIncompleteBadge cardIncompleteKinds={linked.card_incomplete_kinds} />
+                      <div>
+                        Linked eval run <span className="font-mono">{linked.run_id}</span>: verdict{' '}
+                        {linked.verdict ?? 'none recorded'}, variant {linked.variant ?? 'as shipped'}
+                        {linked.gated_at ? `, gated ${linked.gated_at}` : ''}.
                       </div>
-                      <IntegrityReviewIncompleteCallout cardIncompleteKinds={linked.card_incomplete_kinds} />
                       <ReviewProvenancePill provenance={linked.card_review_provenance} />
                     </div>
                   )}
