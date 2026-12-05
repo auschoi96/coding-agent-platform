@@ -15,6 +15,7 @@ import {
 
 export const NOT_MEASURED_YET = 'not measured yet';
 export const NOT_RECORDED = 'not recorded';
+export const NO_AGREEMENT_THRESHOLD_EXCLUSION = 'No agreement threshold was pre-registered.';
 export const PASS_RATE_ONLY_EXCLUSION =
   'A measure your business defined itself: this uses pass rate on tests generated from your sessions; no measure owner or definition is recorded.';
 
@@ -95,11 +96,13 @@ export interface ParsedFaithfulnessSetup {
   unsure: number;
   unanswered: number;
   automated: number;
-  fp: ParsedFaithfulnessRatio | null;
+  fp: ParsedFaithfulnessRatio;
   fpCi: ParsedFaithfulnessCi | null;
-  fn: ParsedFaithfulnessRatio | null;
+  fn: ParsedFaithfulnessRatio;
   fnCi: ParsedFaithfulnessCi | null;
-  /** True iff human > 0 and both fp and fn have non-na positive denominators and non-na CIs. */
+  /** True when fn is 0/0 specifically because the setup had no failing attempts to check. */
+  fnNoFailingAttempts: boolean;
+  /** True iff human > 0, fp has n > 0 with CI, and either fn has m > 0 with CI or fnNoFailingAttempts holds. */
   measured: boolean;
 }
 
@@ -189,12 +192,11 @@ function parseNonNegativeIntToken(raw: string | undefined): number | null {
 
 function parseRatioToken(raw: string | undefined): { valid: boolean; value: ParsedFaithfulnessRatio | null } {
   if (raw === undefined) return { valid: false, value: null };
-  if (raw.toLowerCase() === 'na') return { valid: true, value: null };
   const m = /^(\d+)\/(\d+)$/.exec(raw);
   if (!m) return { valid: false, value: null };
   const num = Number(m[1]);
   const denom = Number(m[2]);
-  if (!Number.isSafeInteger(num) || !Number.isSafeInteger(denom) || denom <= 0 || num > denom) {
+  if (!Number.isSafeInteger(num) || !Number.isSafeInteger(denom) || denom < 0 || num > denom) {
     return { valid: false, value: null };
   }
   return { valid: true, value: { num, denom } };
@@ -214,13 +216,15 @@ function parseCiToken(raw: string | undefined): { valid: boolean; value: ParsedF
 }
 
 /**
- * Parses WP2.1 `card.faithfulness` (design-E8 v3.5 §1b):
+ * Parses WP2.1 `card.faithfulness` (`faithfulness.label_of`, design-E8 v3.5 §1b):
  * per-setup groups joined by " | ", each with `;`-separated keys:
- * `setup;sampled;human;unsure;unanswered;automated;fp=x/n;fp_ci=lo-hi;fn=y/m;fn_ci=lo-hi`.
+ * `setup;sampled;human;unsure;unanswered;automated;fp=x/n;fp_ci=lo-hi|na;fn=y/m;fn_ci=lo-hi|na`.
  *
- * Fails closed: any missing/malformed key invalidates the label (`met: false`).
- * D6 row 2 is met ONLY when every setup has `human > 0` and both `fp` and `fn` have
- * non-`na` positive denominators (with non-`na` CIs).
+ * Producer emits `0/0` with `na` CI for cells with no answers (never `fp=na` or `fn=na`).
+ * Fails closed on malformed tokens.
+ * D6 row 2 ("Grader agreement measured") is met when EVERY setup has `human > 0`, a measured
+ * `fp` (`n > 0` with CI), and either a measured `fn` (`m > 0` with CI) or `fn=0/0` when the
+ * setup had no failing attempts to check (`unanswered === 0 && unsure === 0 && sampled === fp.denom`).
  */
 export function parseFaithfulnessLabel(raw: string | null | undefined): ParsedFaithfulnessLabel {
   const cleaned = cleanText(raw);
@@ -264,21 +268,27 @@ export function parseFaithfulnessLabel(raw: string | null | undefined): ParsedFa
       unanswered === null ||
       automated === null ||
       !fpRes.valid ||
+      !fpRes.value ||
       !fpCiRes.valid ||
       !fnRes.valid ||
+      !fnRes.value ||
       !fnCiRes.valid
     ) {
       return { valid: false, met: false, setups: [] };
     }
 
-    const measured =
-      human > 0 &&
-      fpRes.value !== null &&
-      fpRes.value.denom > 0 &&
-      fnRes.value !== null &&
-      fnRes.value.denom > 0 &&
-      fpCiRes.value !== null &&
-      fnCiRes.value !== null;
+    const fp = fpRes.value;
+    const fn = fnRes.value;
+    const fpMeasured = fp.denom > 0 && fpCiRes.value !== null;
+    const fnMeasured = fn.denom > 0 && fnCiRes.value !== null;
+    const fnNoFailingAttempts =
+      fn.denom === 0 &&
+      fp.denom > 0 &&
+      unanswered === 0 &&
+      unsure === 0 &&
+      automated === 0 &&
+      sampled === fp.denom;
+    const measured = human > 0 && fpMeasured && (fnMeasured || fnNoFailingAttempts);
 
     setups.push({
       setup,
@@ -287,10 +297,11 @@ export function parseFaithfulnessLabel(raw: string | null | undefined): ParsedFa
       unsure,
       unanswered,
       automated,
-      fp: fpRes.value,
+      fp,
       fpCi: fpCiRes.value,
-      fn: fnRes.value,
+      fn,
       fnCi: fnCiRes.value,
+      fnNoFailingAttempts,
       measured,
     });
   }
@@ -304,10 +315,17 @@ export function parseFaithfulnessLabel(raw: string | null | undefined): ParsedFa
 
 export function formatFaithfulnessSetupLine(s: ParsedFaithfulnessSetup): string {
   const answerWord = s.human === 1 ? 'answer' : 'answers';
-  if (s.measured && s.fp && s.fpCi && s.fn && s.fnCi) {
-    return `Grader vs reviewer: false passes ${s.fp.num}/${s.fp.denom} (95% CI ${s.fpCi.low}–${s.fpCi.high}), false fails ${s.fn.num}/${s.fn.denom} (95% CI ${s.fnCi.low}–${s.fnCi.high}), from ${count(s.human)} human ${answerWord}`;
+  if (s.measured && s.fpCi) {
+    const fnPart =
+      s.fn.denom > 0 && s.fnCi
+        ? `false fails ${s.fn.num}/${s.fn.denom} (95% CI ${s.fnCi.low}–${s.fnCi.high})`
+        : 'false fails: no failing attempts to check';
+    return `Grader vs reviewer: false passes ${s.fp.num}/${s.fp.denom} (95% CI ${s.fpCi.low}–${s.fpCi.high}), ${fnPart}, from ${count(s.human)} human ${answerWord}`;
   }
-  return `Grader vs reviewer: ${NOT_MEASURED_YET} (${count(s.human)} human ${answerWord})`;
+  if (s.fp.denom > 0 && s.fpCi) {
+    return `Grader vs reviewer: false passes ${s.fp.num}/${s.fp.denom} (95% CI ${s.fpCi.low}–${s.fpCi.high}), false fails ${NOT_MEASURED_YET} (${s.fn.num}/${s.fn.denom}), from ${count(s.human)} human ${answerWord}`;
+  }
+  return `Grader vs reviewer: ${NOT_MEASURED_YET} (from ${count(s.human)} human ${answerWord})`;
 }
 
 function isStarterSuiteRow(row: Pick<ValueStatementGateRow, 'suite' | 'suite_slug'>): boolean {
@@ -375,7 +393,7 @@ export function evaluateValueStatementD6(
       disabledReason: 'Value evaluation status is unavailable right now.',
       rows: {
         row1Defined: { ok: false, label: ROW1_LABEL, detail: NOT_MEASURED_YET },
-        row2Faithful: { ok: false, label: '2. Graders measure that definition faithfully', detail: NOT_MEASURED_YET },
+        row2Faithful: { ok: false, label: '2. Grader agreement measured', detail: NOT_MEASURED_YET },
         row3MeasuredMove: { ok: false, label: '3. Change moved the measure beyond chance', detail: NOT_MEASURED_YET },
         row4Rollout: { status: 'pending', label: '4. Move shows up in real work', detail: 'Not run yet' },
       },
@@ -388,7 +406,7 @@ export function evaluateValueStatementD6(
       disabledReason: 'Checking for measured value suites…',
       rows: {
         row1Defined: { ok: false, label: ROW1_LABEL, detail: NOT_MEASURED_YET },
-        row2Faithful: { ok: false, label: '2. Graders measure that definition faithfully', detail: NOT_MEASURED_YET },
+        row2Faithful: { ok: false, label: '2. Grader agreement measured', detail: NOT_MEASURED_YET },
         row3MeasuredMove: { ok: false, label: '3. Change moved the measure beyond chance', detail: NOT_MEASURED_YET },
         row4Rollout: { status: 'pending', label: '4. Move shows up in real work', detail: 'Not run yet' },
       },
@@ -405,7 +423,7 @@ export function evaluateValueStatementD6(
           label: ROW1_LABEL,
           detail: 'No measured value suite with a recorded sample yet.',
         },
-        row2Faithful: { ok: false, label: '2. Graders measure that definition faithfully', detail: NOT_MEASURED_YET },
+        row2Faithful: { ok: false, label: '2. Grader agreement measured', detail: NOT_MEASURED_YET },
         row3MeasuredMove: { ok: false, label: '3. Change moved the measure beyond chance', detail: NOT_MEASURED_YET },
         row4Rollout: { status: 'pending', label: '4. Move shows up in real work', detail: 'Not run yet' },
       },
@@ -466,7 +484,7 @@ export function evaluateValueStatementD6(
     disabledReason,
     rows: {
       row1Defined: { ok: row1Ok, label: ROW1_LABEL, detail: row1Detail },
-      row2Faithful: { ok: row2Ok, label: '2. Graders measure that definition faithfully', detail: row2Detail },
+      row2Faithful: { ok: row2Ok, label: '2. Grader agreement measured', detail: row2Detail },
       row3MeasuredMove: { ok: row3Ok, label: '3. Change moved the measure beyond chance', detail: row3Detail },
       row4Rollout: { status: rolloutStatus, label: '4. Move shows up in real work', detail: rolloutDetail },
     },
@@ -614,6 +632,7 @@ export function buildValueStatement(
   if (row.est_list_cost_per_success === null || row.est_list_cost_per_success === undefined) {
     notCovered.push('Dollar cost per solved task (list pricing not recorded; unknown, not $0).');
   }
+  notCovered.push(NO_AGREEMENT_THRESHOLD_EXCLUSION);
   if (!d6.rows.row2Faithful.ok) {
     notCovered.push('Independent human grader-reviewer agreement (card.faithfulness is not measured yet).');
   }

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  NO_AGREEMENT_THRESHOLD_EXCLUSION,
   NOT_MEASURED_YET,
   NOT_RECORDED,
   PASS_RATE_ONLY_EXCLUSION,
@@ -280,46 +281,79 @@ describe('value-statement (WP5.2 & D6)', () => {
     expect(noneOther.otherSuitesNote).toBeNull();
   });
 
-  it('WP2.1 card.faithfulness parser: human=0 is not met, single setup answered is not met, both setups answered is met', () => {
-    // 1) human=0 (WP2.1 writes this as soon as attempts are sampled) -> NOT met
-    const zeroHuman =
-      'setup=candidate;sampled=40;human=0;unsure=0;unanswered=40;automated=0;fp=na;fp_ci=na;fn=na;fn_ci=na | setup=current;sampled=40;human=0;unsure=0;unanswered=40;automated=0;fp=na;fp_ci=na;fn=na;fn_ci=na';
-    const parsedZero = parseFaithfulnessLabel(zeroHuman);
-    expect(parsedZero.valid).toBe(true);
-    expect(parsedZero.met).toBe(false);
-    const d6Zero = evaluateValueStatementD6(makeRow({ card_faithfulness: zeroHuman }));
-    expect(d6Zero.eligible).toBe(false);
-    expect(d6Zero.rows.row2Faithful.ok).toBe(false);
-    expect(d6Zero.disabledReason).toBe('Needs grader agreement.');
+  it('WP2.1 card.faithfulness parser (real producer shapes from faithfulness.label_of): accepts 0/0 as valid-and-unmeasured, handles no-failing-attempts fn=0/0, and sets row 2 label + no-threshold exclusion', () => {
+    // 1) Exact pending producer output from test_faithfulness.py:267 -> valid=true, met=false, keeps per-setup "0 human answers"
+    const pendingProducer =
+      'setup=current;sampled=1;human=0;unsure=0;unanswered=1;automated=0;fp=0/0;fp_ci=na;fn=0/0;fn_ci=na';
+    const parsedPending = parseFaithfulnessLabel(pendingProducer);
+    expect(parsedPending.valid).toBe(true);
+    expect(parsedPending.met).toBe(false);
+    expect(parsedPending.setups).toHaveLength(1);
+    const d6Pending = evaluateValueStatementD6(makeRow({ card_faithfulness: pendingProducer }));
+    expect(d6Pending.eligible).toBe(false);
+    expect(d6Pending.rows.row2Faithful.ok).toBe(false);
+    expect(d6Pending.rows.row2Faithful.label).toBe('2. Grader agreement measured');
+    expect(d6Pending.rows.row2Faithful.detail).toContain('0 human answers');
+    expect(d6Pending.disabledReason).toBe('Needs grader agreement.');
+    const pendingDoc = buildValueStatement(makeRow({ card_faithfulness: pendingProducer }));
+    expect(pendingDoc.graderReviewerAgreementSetups).toHaveLength(1);
+    expect(pendingDoc.graderReviewerAgreementSetups[0].line).toContain('0 human answers');
 
-    // 2) Single setup answered (candidate answered, current still human=0 or fn=na) -> NOT met
+    // 2) Single setup answered while second setup is pending (0/0) -> valid=true, met=false
     const oneOfTwo =
-      'setup=candidate;sampled=40;human=38;unsure=1;unanswered=1;automated=0;fp=1/20;fp_ci=0.001-0.249;fn=2/18;fn_ci=0.014-0.347 | setup=current;sampled=40;human=0;unsure=0;unanswered=40;automated=0;fp=na;fp_ci=na;fn=na;fn_ci=na';
+      'setup=candidate;sampled=40;human=38;unsure=1;unanswered=1;automated=0;fp=1/20;fp_ci=0.001-0.249;fn=2/18;fn_ci=0.014-0.347' +
+      ' | setup=current;sampled=40;human=0;unsure=0;unanswered=40;automated=0;fp=0/0;fp_ci=na;fn=0/0;fn_ci=na';
     const parsedOne = parseFaithfulnessLabel(oneOfTwo);
     expect(parsedOne.valid).toBe(true);
     expect(parsedOne.met).toBe(false);
     const d6One = evaluateValueStatementD6(makeRow({ card_faithfulness: oneOfTwo }));
     expect(d6One.eligible).toBe(false);
     expect(d6One.rows.row2Faithful.ok).toBe(false);
+    expect(d6One.rows.row2Faithful.detail).toContain('false passes 1/20');
+    expect(d6One.rows.row2Faithful.detail).toContain('0 human answers');
 
-    // Also not met if both have human > 0 but one setup has na denominator for fn
-    const missingFn =
-      'setup=candidate;sampled=40;human=20;unsure=0;unanswered=20;automated=0;fp=1/20;fp_ci=0.001-0.249;fn=na;fn_ci=na | setup=current;sampled=40;human=40;unsure=0;unanswered=0;automated=0;fp=0/20;fp_ci=0.000-0.168;fn=1/20;fn_ci=0.001-0.249';
-    expect(parseFaithfulnessLabel(missingFn).met).toBe(false);
-    expect(evaluateValueStatementD6(makeRow({ card_faithfulness: missingFn })).eligible).toBe(false);
+    // 3) Unanswered failing attempt (test_faithfulness.py:252: sampled=2, human=1, unanswered=1, fp=0/1, fn=0/0) -> NOT met
+    const unansweredFailCell =
+      'setup=candidate;sampled=2;human=1;unsure=0;unanswered=1;automated=0;fp=0/1;fp_ci=0.000-0.975;fn=0/0;fn_ci=na';
+    const parsedUnansweredFail = parseFaithfulnessLabel(unansweredFailCell);
+    expect(parsedUnansweredFail.valid).toBe(true);
+    expect(parsedUnansweredFail.met).toBe(false);
+    expect(evaluateValueStatementD6(makeRow({ card_faithfulness: unansweredFailCell })).eligible).toBe(false);
 
-    // 3) Both setups answered with non-na fp and fn -> MET
+    // 4) Exact 2-setup producer output from test_faithfulness.py:261-264 where setup 2 had zero failing attempts (sampled=1, fp=1/1, fn=0/0) -> MET
+    const noFailingAttemptsProducer =
+      'setup=current;sampled=3;human=3;unsure=0;unanswered=0;automated=0;fp=0/2;fp_ci=0.000-0.842;fn=0/1;fn_ci=0.000-0.975' +
+      ' | setup=skill:a_b_c;sampled=1;human=1;unsure=0;unanswered=0;automated=0;fp=1/1;fp_ci=0.025-1.000;fn=0/0;fn_ci=na';
+    const parsedNoFail = parseFaithfulnessLabel(noFailingAttemptsProducer);
+    expect(parsedNoFail.valid).toBe(true);
+    expect(parsedNoFail.met).toBe(true);
+    expect(parsedNoFail.setups[1].fnNoFailingAttempts).toBe(true);
+    const noFailDoc = buildValueStatement(makeRow({ card_faithfulness: noFailingAttemptsProducer }));
+    expect(noFailDoc.d6.eligible).toBe(true);
+    expect(noFailDoc.graderReviewerAgreement).toContain(
+      'skill:a_b_c: Grader vs reviewer: false passes 1/1 (95% CI 0.025–1.000), false fails: no failing attempts to check, from 1 human answer'
+    );
+    expect(noFailDoc.notCovered).toContain(NO_AGREEMENT_THRESHOLD_EXCLUSION);
+    expect(formatValueStatementMarkdown(noFailDoc)).toContain(NO_AGREEMENT_THRESHOLD_EXCLUSION);
+
+    // 5) Both setups answered with fp and fn measured -> MET (no numeric bar applied)
     const parsedBoth = parseFaithfulnessLabel(WP21_BOTH_ANSWERED);
     expect(parsedBoth.valid).toBe(true);
     expect(parsedBoth.met).toBe(true);
     const d6Both = evaluateValueStatementD6(makeRow({ card_faithfulness: WP21_BOTH_ANSWERED }));
     expect(d6Both.eligible).toBe(true);
     expect(d6Both.rows.row2Faithful.ok).toBe(true);
+    expect(d6Both.rows.row2Faithful.label).toBe('2. Grader agreement measured');
     expect(d6Both.rows.row2Faithful.detail).toContain(
       'Grader vs reviewer: false passes 1/20 (95% CI 0.001–0.249), false fails 2/18 (95% CI 0.014–0.347), from 38 human answers'
     );
 
-    // 4) Arbitrary non-WP2.1 prose fails closed -> NOT met
+    // 6) Non-producer syntax (fp=na or arbitrary prose) fails closed -> valid=false, met=false
+    expect(
+      parseFaithfulnessLabel(
+        'setup=current;sampled=1;human=0;unsure=0;unanswered=1;automated=0;fp=na;fp_ci=na;fn=na;fn_ci=na'
+      ).valid
+    ).toBe(false);
     expect(parseFaithfulnessLabel('37/40 agreed (92.5%)').met).toBe(false);
     expect(evaluateValueStatementD6(makeRow({ card_faithfulness: '37/40 agreed (92.5%)' })).eligible).toBe(false);
   });
