@@ -71,6 +71,8 @@ export interface QuickEditInitialState {
   mcpFqn?: string;
   settingKey?: string;
   tracingEnabled?: boolean | null;
+  /** True when tracingEnabled was read cleanly (so null means "Off (not set)"); false/undefined means unknown read. */
+  tracingKnown?: boolean;
   smartRoutingEnabled?: boolean | null;
   httpHeaderKeys?: string[];
   lockAgent?: boolean;
@@ -142,8 +144,9 @@ function defaultChangeId(kind: QuickEditKind): string {
   return `chg-${slug}-${stamp}`;
 }
 
-function dialogTitleForKind(kind: QuickEditKind, service?: string): string {
+function dialogTitleForKind(kind: QuickEditKind, service?: string, agent?: string): string {
   const svc = service?.trim();
+  const ag = agent?.trim();
   switch (kind) {
     case 'kill_model_service':
       return svc ? `Turn off ${svc}` : 'Turn off model service';
@@ -158,7 +161,7 @@ function dialogTitleForKind(kind: QuickEditKind, service?: string): string {
     case 'set_harnesses':
       return 'Edit harnesses';
     case 'set_harness_settings':
-      return 'Edit harness settings';
+      return ag ? `Edit ${formatHarnessDisplayName(ag)} settings` : 'Edit harness settings';
     case 'add_mcp_server':
       return 'Add MCP server';
     case 'remove_mcp_server':
@@ -552,7 +555,7 @@ export function QuickEditDraftDialog({
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <FilePlus2 className="size-4 text-primary" />
-            <span>{dialogTitleForKind(kind, service)}</span>
+            <span>{dialogTitleForKind(kind, service, agent)}</span>
           </DialogTitle>
           <DialogDescription>
             Drafts a validated change set via <code>cap-draft-change</code>. You still review, approve, and apply it on
@@ -991,6 +994,10 @@ export function QuickEditDraftDialog({
                     : initial?.agent === agent && typeof initial.tracingEnabled === 'boolean'
                       ? initial.tracingEnabled
                       : null;
+                const currentTracingKnown =
+                  currentTracing !== null ||
+                  Boolean(matchedCtx) ||
+                  (initial?.agent === agent && initial.tracingKnown === true);
                 const currentSmartRouting =
                   initial?.agent === agent ? (initial.smartRoutingEnabled ?? null) : null;
                 const currentHeaderKeys = initial?.agent === agent ? (initial.httpHeaderKeys ?? []) : [];
@@ -1008,7 +1015,13 @@ export function QuickEditDraftDialog({
                           <span>
                             Tracing:{' '}
                             <strong className="text-foreground" data-testid="quick-current-tracing-value">
-                              {currentTracing === true ? 'On' : currentTracing === false ? 'Off' : 'Unknown'}
+                              {currentTracing === true
+                                ? 'On'
+                                : currentTracing === false
+                                  ? 'Off'
+                                  : currentTracingKnown
+                                    ? 'Off (not set)'
+                                    : 'Unknown'}
                             </strong>
                           </span>
                           <span>
@@ -1120,7 +1133,9 @@ export function QuickEditDraftDialog({
                           </Select>
                           {tracingEnabled === null && (
                             <p className="text-xs text-muted-foreground" data-testid="quick-tracing-choose-prompt">
-                              Current tracing state is unknown. Choose On or Off before previewing a diff.
+                              {currentTracingKnown
+                                ? 'Tracing is not set yet. Choose On or Off before previewing a diff.'
+                                : 'Current tracing state is unknown. Choose On or Off before previewing a diff.'}
                             </p>
                           )}
                         </div>

@@ -1454,6 +1454,7 @@ export function PartsPage() {
                                 agent: h.agent,
                                 settingKey: 'tracing',
                                 tracingEnabled: h.tracingEnabled,
+                                tracingKnown: h.tracingKnown,
                                 smartRoutingEnabled: h.smartRoutingEnabled,
                                 httpHeaderKeys: h.httpHeaderKeys,
                                 lockAgent: true,

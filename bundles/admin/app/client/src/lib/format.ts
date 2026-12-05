@@ -34,7 +34,7 @@ export function ratio(part: unknown, whole: unknown, digits = 1): string {
   const pctVal = (p / w) * 100;
   if (p < w && Number(pctVal.toFixed(digits)) >= 100) {
     const cap = digits === 0 ? '99' : (100 - Math.pow(10, -digits)).toFixed(digits);
-    return `${cap}%+`;
+    return `${cap}%`;
   }
   return `${pctVal.toFixed(digits)}%`;
 }

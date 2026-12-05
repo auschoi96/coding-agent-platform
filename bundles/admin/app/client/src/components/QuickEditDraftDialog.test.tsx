@@ -846,13 +846,34 @@ describe('Tier 2 offer_system_ai_model dialog & high-risk confirmation card', ()
         />
       </MemoryRouter>
     );
+    expect(lockedSettingsHtml).toContain('Edit Claude Code settings');
     expect(lockedSettingsHtml).toContain('Current settings for Claude Code');
     expect(lockedSettingsHtml).toContain('Tracing:');
     expect(lockedSettingsHtml).toContain('Smart routing:');
     expect(lockedSettingsHtml).toContain('x-team-id');
     expect(lockedSettingsHtml).not.toContain('>CODING_AGENT_CLAUDE_CODE<');
 
-    // C1: unknown tracing state (null) shows Unknown, leaves Select unselected (not false), and prompts choice
+    // Known unset tracing (parts path succeeded with tracingEnabled: null, tracingKnown: true) -> "Off (not set)"
+    const knownUnsetHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <QuickEditDraftDialog
+          open
+          onOpenChange={vi.fn()}
+          initial={{
+            kind: 'set_harness_settings',
+            agent: 'CODING_AGENT_CODEX',
+            settingKey: 'tracing',
+            tracingEnabled: null,
+            tracingKnown: true,
+            lockAgent: true,
+          }}
+        />
+      </MemoryRouter>
+    );
+    expect(knownUnsetHtml).toContain('Edit Codex settings');
+    expect(knownUnsetHtml).toContain('data-testid="quick-current-tracing-value">Off (not set)<');
+
+    // C1: unknown tracing state (read failed: tracingKnown: false/omitted) shows Unknown, leaves Select unselected (not false), and prompts choice
     const unknownTracingHtml = renderToStaticMarkup(
       <MemoryRouter>
         <QuickEditDraftDialog
@@ -863,6 +884,7 @@ describe('Tier 2 offer_system_ai_model dialog & high-risk confirmation card', ()
             agent: 'CODING_AGENT_CLAUDE_CODE',
             settingKey: 'tracing',
             tracingEnabled: null,
+            tracingKnown: false,
             lockAgent: true,
           }}
         />

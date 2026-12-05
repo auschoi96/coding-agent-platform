@@ -525,8 +525,8 @@ describe('format', () => {
     expect(formatRoutingSummary([], [], { healthStatus: 'config_only' })).toBe('Not in live Unity Catalog');
     expect(formatRoutingSummary([], [], { healthStatus: 'unknown' })).toBe("Couldn't read live routing");
 
-    // 4c: near-100% ratios that aren't exact render 99.9%+, never 100.0%
-    expect(ratio(9999, 10000)).toBe('99.9%+');
+    // 4c: near-100% ratios that aren't exact floor to 99.9%, never 100.0%
+    expect(ratio(9999, 10000)).toBe('99.9%');
     expect(ratio(10000, 10000)).toBe('100.0%');
     expect(ratio(995, 1000)).toBe('99.5%');
   });
