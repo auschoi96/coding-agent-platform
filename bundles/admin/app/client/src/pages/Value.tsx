@@ -22,6 +22,7 @@ import {
   normalizeNonValueCounts,
   VALUE_SUITES_ONLY,
 } from '@/lib/value-headline';
+import { buildValueStatement, evaluateValueStatementD6, selectValueStatementSelection } from '@/lib/value-statement';
 import { count, escapeInvisibleChars, money, pct, shortModel } from '@/lib/format';
 import type { ChangeList } from '@/lib/types';
 import { cn } from '@/lib/utils';
@@ -619,6 +620,26 @@ export function ValuePage() {
     benchmarkMetricRows !== null &&
     benchmarkMetricRows.length > 0;
 
+  const statementSelection = useMemo(() => selectValueStatementSelection(valueWorkTypeRows), [valueWorkTypeRows]);
+  const primaryStatementRow = statementSelection.primaryRow;
+  const valueStatementD6 = useMemo(
+    () =>
+      evaluateValueStatementD6(primaryStatementRow, {
+        loading: workTypesLoading,
+        failed: Boolean(workTypesError),
+      }),
+    [primaryStatementRow, workTypesError, workTypesLoading]
+  );
+  const valueStatementDoc = useMemo(
+    () =>
+      primaryStatementRow && valueStatementD6.eligible
+        ? buildValueStatement(primaryStatementRow, {
+            otherSeededSuitesCount: statementSelection.otherSeededSuitesCount,
+          })
+        : null,
+    [primaryStatementRow, statementSelection.otherSeededSuitesCount, valueStatementD6.eligible]
+  );
+
   return (
     <div className="space-y-7">
       {/* 1. Hero Value card (unmeasured with 3-step progress, or measured with work-type bars) */}
@@ -632,6 +653,8 @@ export function ValuePage() {
           valueRunsFailed={Boolean(workTypesError)}
           onRetryValueRuns={handleRetrySql}
           workTypeBars={workTypeBars}
+          valueStatementD6={valueStatementD6}
+          valueStatement={valueStatementDoc}
         />
       </div>
 

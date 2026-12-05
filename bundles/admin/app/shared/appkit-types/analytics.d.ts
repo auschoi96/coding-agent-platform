@@ -1059,11 +1059,21 @@ declare module "@databricks/appkit-ui/react" {
           /** @sqlType STRING */
           sample_seed: string | null;
           /** @sqlType STRING */
+          sample_draws: string | null;
+          /** @sqlType STRING */
+          planned_power: string | null;
+          /** @sqlType STRING */
+          pre_registered_claim: string | null;
+          /** @sqlType STRING */
+          card_margin: string | null;
+          /** @sqlType STRING */
           card_verdict: string | null;
           /** @sqlType STRING */
           card_better: string | null;
           /** @sqlType STRING */
           card_costs_more: string | null;
+          /** @sqlType STRING */
+          card_faithfulness: string | null;
           /** @sqlType DOUBLE */
           p50_sec: number | null;
           /** @sqlType DOUBLE */

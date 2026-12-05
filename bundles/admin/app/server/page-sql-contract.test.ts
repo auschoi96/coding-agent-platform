@@ -1053,6 +1053,9 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       /try_element_at\s*\(\s*labels\s*,\s*'card\.cross_time_caveat'\s*\)\s+AS\s+card_cross_time_caveat/i
     );
     expect(workTypesSql).toMatch(/try_element_at\s*\(\s*labels\s*,\s*'card\.sample_seed'\s*\)\s+AS\s+sample_seed/i);
+    expect(workTypesSql).toMatch(
+      /try_element_at\s*\(\s*labels\s*,\s*'card\.faithfulness'\s*\)\s+AS\s+card_faithfulness/i
+    );
     const { ctes: wtCtes } = parseTopLevelCtes(workTypesSql, schemas);
     expect(wtCtes.get('recent_per_suite')?.bodyRaw ?? '').toMatch(/\bWHERE\s+suite_role\s*=\s*'value'/i);
     // Panel (a) projects card.suite_role, card.launch_mode, and card.cross_time_caveat on linked gate rows.
@@ -1384,6 +1387,7 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       'card.comparison',
       'card.costs_more',
       'card.cross_time_caveat',
+      'card.faithfulness',
       'card.false_approve_rate',
       'card.false_block_rate',
       'card.guard_catch_15pt',
@@ -1418,7 +1422,7 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     ] as const;
 
     const allowedKeys = new Set<string>(DESIGN_E8_V32_CARD_LABEL_KEYS);
-    expect(allowedKeys.size).toBe(39);
+    expect(allowedKeys.size).toBe(40);
 
     const sqlFiles = fs
       .readdirSync(QUERIES_DIR)
@@ -1483,6 +1487,7 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       'card.pre_registered_claim',
       'card.sample_seed',
       'card.sample_draws',
+      'card.faithfulness',
       'card.false_approve_rate',
       'card.false_block_rate',
       'card.guard_false_alarm_rate',
