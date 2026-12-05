@@ -353,6 +353,7 @@ def test_e8_v32_card_label_keys_exact_equality_with_gate_source():
         "card.guard_false_alarm_rate",
         "card.incomplete_kinds",
         "card.informative_tasks",
+        "card.known_answer",
         "card.launch_mode",
         "card.margin",
         "card.margin_note",
@@ -381,7 +382,7 @@ def test_e8_v32_card_label_keys_exact_equality_with_gate_source():
         "card.worse",
     })
     assert gate.CARD_LABEL_KEYS == expected_v32
-    assert len(gate.CARD_LABEL_KEYS) == 41
+    assert len(gate.CARD_LABEL_KEYS) == 42
 
     # Verify structured_card_labels emits card.incomplete_kinds on every incomplete cause.
     c_nobase = gate.ladder(gaps=[], has_baseline=False, hack_trials=0, stable_broken=[], d={}, seed=1, margin=0.1)

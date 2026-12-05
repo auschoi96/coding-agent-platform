@@ -518,7 +518,7 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
                 + ("; better: the whole interval is above 0" if card["better"] else ""), *honesty_notes)
 
 
-# Canonical set of every card.* key emitted by gate.py on harbor_gate_results.labels (design-E8 v3.7 §1c, 41 keys: v3.4's review_provenance, WP2.1's faithfulness, WP0.6's plan_check).
+# Canonical set of every card.* key emitted by gate.py on harbor_gate_results.labels (design-E8 v3.8 §1c, 42 keys: v3.4's 39 keys, plus WP2.1's faithfulness, WP0.6's plan_check, and Row 2's known_answer).
 # Launch labels stay bare on harbor_trials.labels; every gate-row card label is strictly card.<name>.
 CARD_LABEL_KEYS: frozenset[str] = frozenset({
     "card.arm",
@@ -536,6 +536,7 @@ CARD_LABEL_KEYS: frozenset[str] = frozenset({
     "card.guard_false_alarm_rate",
     "card.incomplete_kinds",
     "card.informative_tasks",
+    "card.known_answer",
     "card.launch_mode",
     "card.margin",
     "card.margin_note",
@@ -1912,6 +1913,8 @@ def main() -> None:
                    help="cap_evals.integrity_review; hack counts as failed, not_hack clears a scanner hack for its (trial_id, rules_version)")
     p.add_argument("--faithfulness-dataset",
                    help="cap_evals.faithfulness_review; card.faithfulness summarises the people's answers on this run's measurement (report only)")
+    p.add_argument("--known-answer-dir", default="",
+                   help="Volume folder holding deterministic known-answer reports (<dir>/<suite_digest>/report.json) for card.known_answer (report only)")
     p.add_argument("--trigger", default="", help="The Job run's trigger type ({{job.trigger.type}}): periodic for the nightly canary")
     p.add_argument("--experiment", required=True)
     p.add_argument("--baseline-run-ids", default="", help="Space-separated run IDs; empty picks the last 3 unflagged runs in the slot, back to the newest accepted one")
@@ -2237,6 +2240,17 @@ def judge(a, spark, mlflow, F) -> dict:
             faithfulness = label_for_measurement(spark, F, dataset=a.faithfulness_dataset, trials_table=a.trials_table, run_id=a.run_id)
         except Exception as e:  # noqa: BLE001 - report only: the label is omitted, the verdict is not affected
             print(f"card.faithfulness omitted: {type(e).__name__}: {e}")
+    # Report only (Row 2 deterministic known-answer check): read after verdict & rung are set; never affects any verdict.
+    known_answer_label = "none"
+    known_answer_report = None
+    if getattr(a, "known_answer_dir", None):
+        from cap_harbor.known_answer import load_label_for_suite
+
+        try:
+            known_answer_label, known_answer_report = load_label_for_suite(a.known_answer_dir, suite_digest)
+        except Exception as e:  # noqa: BLE001 - report only: falls back to 'none', verdict unaffected
+            print(f"card.known_answer fallback to none: {type(e).__name__}: {e}")
+            known_answer_label, known_answer_report = "none", None
     card_labels = {
         "card.verdict": card["rung"], "card.better": "true" if card["better"] else "false",
         "card.broken": "; ".join(card["broken"]) if card["rung"] == "broken" else "no",
@@ -2249,6 +2263,7 @@ def judge(a, spark, mlflow, F) -> dict:
         "card.process": process_line,
         "card.review_provenance": review_provenance_label,
         **({"card.faithfulness": faithfulness} if faithfulness else {}),
+        "card.known_answer": known_answer_label,
         "card.tested": f"{valid} of {planned} planned trials valid" if planned else f"{valid} valid trials",
         "card.margin": f"{margin}" if margin is not None else "none",
         **({"card.margin_note": f"margin {margin:g} with no stated rationale"} if unjustified_margin and kind != "regression" else {}),
@@ -2406,6 +2421,7 @@ def judge(a, spark, mlflow, F) -> dict:
         "crashed_trials": sorted(r.trial_name for r in rows if agent_failed(r)),
         "crashed": crash_reason(rows, baseline if judged_base else []),
         "process": process_report,
+        "known_answer": known_answer_report,
     }
     by_cause = defaultdict(int)
     for cause in report["excluded_trials"].values():

@@ -394,6 +394,9 @@ resources:
               # Report only (WP2.1): card.faithfulness summarises the people's answers on the run's measurement; no verdict reads it.
               - --faithfulness-dataset
               - ${var.catalog}.cap_evals.faithfulness_review
+              # Report only (Row 2 known-answer check): deterministic suite-level grader false-pass/false-fail summary; no verdict reads it.
+              - --known-answer-dir
+              - /Volumes/${var.catalog}/cap_evals/benchmark_sessions/_known_answer
               - --trigger
               - "{{job.trigger.type}}"
               - --experiment
@@ -1078,6 +1081,56 @@ resources:
               - "{{job.parameters.pool_run_ids}}"
               - --dry-run
               - "{{job.parameters.dry_run}}"
+
+    cap_known_answer:
+      name: cap-known-answer
+      email_notifications: *on_failure_email
+      description: >-
+        Report only (Row 2 deterministic known-answer check): runs each non-canary task's grader in a suite against solutions whose
+        label is known by construction (reference, nop, weak, and pre-run-filtered broken copies of reference: revert_file,
+        stub_function, delete_change). Zero LLM calls, zero human labels, zero rows written to harbor_trials or harbor_gate_results.
+        Writes /Volumes/<catalog>/cap_evals/benchmark_sessions/_known_answer/<suite_digest>/report.json, which gate.py reads into
+        card.known_answer. Manual only; pass dry_run=true to inspect planned cases and pre-run exclusions without starting Sandboxes.
+      run_as:
+        service_principal_name: ${var.eval_application_id}
+      max_concurrent_runs: 1
+      parameters:
+        - name: suite
+          default: ""
+        - name: check_id
+          default: ""
+        - name: suite_digest
+          default: ""
+        - name: dry_run
+          default: "false"
+      environments:
+        - environment_key: harbor
+          spec: *harbor_env
+      tasks:
+        - task_key: known_answer_check
+          environment_key: harbor
+          max_retries: 0
+          disable_auto_optimization: true
+          timeout_seconds: 3600
+          python_wheel_task:
+            package_name: cap_kit_evals
+            entry_point: run
+            parameters:
+              - evals/harbor/cap_harbor/known_answer.py
+              - --code-dir
+              - "@kit/evals/harbor"
+              - --volume
+              - /Volumes/${var.catalog}/cap_evals/benchmark_sessions
+              - --suite={{job.parameters.suite}}
+              - --check-id={{job.parameters.check_id}}
+              - --suite-digest={{job.parameters.suite_digest}}
+              - --dry-run={{job.parameters.dry_run}}
+              - --image-schema
+              - ${var.catalog}.cap_images
+              - --trial-secret
+              - ${var.trial_secret}
+              - --trial-client-id
+              - ${var.trial_application_id}
 
     cap_benchmark_retention:
       name: cap-benchmark-retention
