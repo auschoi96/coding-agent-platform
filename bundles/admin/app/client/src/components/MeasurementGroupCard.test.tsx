@@ -116,6 +116,7 @@ describe('MeasurementGroupCard (E8 v2/v3 §3 UI contract + 19:14Z D1–D8)', () 
     expect(html).toContain('P(false approve) ≤ 1.8%');
     expect(html).toContain('P(false block) ≈ 4.5%');
     expect(html).toContain(HIGH_INVALID_TRIAL_WARNING.replace(/'/g, '&#x27;'));
+    expect(html).not.toContain('·');
 
     // Line 1 — Decision (points, never %, seeded frame, re-draw warning, Better caveat, low power note, on-change caveat, D8 neutral token note without Costs more badge)
     const decisionSlice = html.slice(html.indexOf('1. Decision (value):'), html.indexOf('2. Guard:'));

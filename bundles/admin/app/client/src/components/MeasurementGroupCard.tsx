@@ -160,16 +160,9 @@ export function MeasurementGroupCard({
           className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground"
         >
           <span>{summary.falseApproveLabel}</span>
-          <span aria-hidden="true">·</span>
           <span>{summary.falseBlockLabel}</span>
-          <span aria-hidden="true">·</span>
           <span>{summary.guardFalseAlarmLabel}</span>
-          {summary.rejectHelpfulLabel && (
-            <>
-              <span aria-hidden="true">·</span>
-              <span>{summary.rejectHelpfulLabel}</span>
-            </>
-          )}
+          {summary.rejectHelpfulLabel && <span>{summary.rejectHelpfulLabel}</span>}
         </div>
 
         {validShareChips.length > 0 && (
@@ -292,18 +285,17 @@ export function MeasurementGroupCard({
 
               {valueChild ? (
                 <div className="space-y-1 text-[11px] text-muted-foreground">
-                  <div>
-                    Claim: <strong className="text-foreground">{summary.claim === 'safe' ? 'Safe' : 'Better'}</strong>
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5">
+                    <span>
+                      Claim: <strong className="text-foreground">{summary.claim === 'safe' ? 'Safe' : 'Better'}</strong>
+                    </span>
                     {valueChild.marginPts !== null && (
-                      <>
-                        {' '}
-                        · Margin: <strong className="text-foreground">{valueChild.marginPts} points</strong>
-                      </>
+                      <span>
+                        Margin: <strong className="text-foreground">{valueChild.marginPts} points</strong>
+                      </span>
                     )}
                     {valueChild.sampleSeed !== null ? (
-                      <>
-                        {' '}
-                        ·{' '}
+                      <span>
                         {valueChild.tasks !== null ? (
                           <>
                             on <strong className="text-foreground">{valueChild.tasks}</strong> proved{' '}
@@ -317,11 +309,9 @@ export function MeasurementGroupCard({
                           ? `; ${valueChild.sampleDraws} ${valueChild.sampleDraws === 1 ? 'draw' : 'draws'}`
                           : ''}
                         )
-                      </>
+                      </span>
                     ) : (
-                      <>
-                        {' '}
-                        ·{' '}
+                      <span>
                         {valueChild.tasks !== null ? (
                           <>
                             on <strong className="text-foreground">{valueChild.tasks}</strong>{' '}
@@ -330,7 +320,7 @@ export function MeasurementGroupCard({
                         ) : (
                           HAND_PICKED_VALUE_SUITE_TEXT
                         )}
-                      </>
+                      </span>
                     )}
                   </div>
 

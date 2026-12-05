@@ -1,0 +1,219 @@
+import type { ReactNode } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { describe, expect, it, vi } from 'vitest';
+
+vi.mock('@databricks/appkit-ui/react', () => ({
+  Badge: ({ children }: { children?: ReactNode }) => <span>{children}</span>,
+  Button: ({
+    children,
+    variant,
+    onClick,
+    ...rest
+  }: {
+    children?: ReactNode;
+    variant?: string;
+    onClick?: () => void;
+    [k: string]: unknown;
+  }) => (
+    <button
+      type="button"
+      data-variant={variant ?? 'default'}
+      data-testid={typeof rest['data-testid'] === 'string' ? rest['data-testid'] : undefined}
+      onClick={onClick}
+    >
+      {children}
+    </button>
+  ),
+}));
+
+import { MeasurementDetailView, type MeasurementDetailRow } from './MeasurementDetailView';
+import { combineGroupVerdicts } from '../../../shared/measurement-group';
+
+function makeRow(overrides: Partial<MeasurementDetailRow> = {}): MeasurementDetailRow {
+  return {
+    run_id: 'job-2026',
+    harness: 'claude-code',
+    model: 'test_cat.cap_gateway.coding_opus',
+    variant: 'candidate',
+    suite: 'suites/general.yaml',
+    trigger: 'one_time',
+    verdict: 'no_detectable_change',
+    reasons: [],
+    mde: 0.1,
+    pass_at_1: 0.84,
+    baseline_pass_at_1: 0.8,
+    delta: 0.04,
+    ci_low: -0.07,
+    ci_high: 0.15,
+    tasks: 10,
+    stable_tasks_broken: 0,
+    valid_trials: 50,
+    excluded_trials: 0,
+    est_list_cost_per_success: 1.35,
+    gated_at: '2026-12-05T01:00:00Z',
+    card_verdict: 'safe',
+    card_better: 'false',
+    card_costs_more: null,
+    card_margin: '0.10',
+    ...overrides,
+  };
+}
+
+describe('MeasurementDetailView (Kit §9.4 board-evals-measurement)', () => {
+  it('renders Safe verdict chips, 95% interval range bar with safety margin tick, 3-stat strip, and single navy Propose action', () => {
+    const html = renderToStaticMarkup(
+      <MeasurementDetailView
+        row={makeRow()}
+        latency={{ p50_sec: 40, p95_sec: 95, trial_count: 50 }}
+        metrics={[{ metric_name: 'schema_ok', avg_score: 0.9, trial_count: 10 }]}
+        promotable
+        canMeasureAgain
+        onBack={vi.fn()}
+        onMeasureAgain={vi.fn()}
+        onProposeChange={vi.fn()}
+      />
+    );
+
+    expect(html).toContain('All measurements');
+    expect(html).toContain('coding_opus (candidate) on general.yaml');
+    expect(html).toContain('Safe to ship. Not proven better.');
+    expect(html).toContain('Not a proven gain');
+    expect(html).toContain('data-testid="measurement-interval-chart"');
+    expect(html).toContain('-7');
+    expect(html).toContain('+15');
+    expect(html).toContain('-10 margin');
+    expect(html).toContain('Tasks run');
+    expect(html).toContain('Valid trials');
+    expect(html).toContain('pass@1 84%, +4 pts vs baseline');
+    expect(html).toContain('The 95% interval spans -7 to +15 points, which includes zero.');
+    expect(html).toContain('Excluded trials');
+    expect(html).toContain('Measure again');
+    expect(html).toContain('Propose this change');
+    expect(html).toContain('metric.schema_ok');
+    expect(html).not.toContain('·');
+  });
+
+  it('V1 + pts: Safe verdict wholly below zero (-8 to -1) never claims interval includes zero and renders signed pts', () => {
+    const html = renderToStaticMarkup(
+      <MeasurementDetailView
+        row={makeRow({
+          pass_at_1: 0.56,
+          baseline_pass_at_1: 0.6,
+          delta: -0.04,
+          ci_low: -0.08,
+          ci_high: -0.01,
+          card_verdict: 'safe',
+          card_better: 'false',
+          card_margin: '0.10',
+        })}
+        promotable
+        canMeasureAgain
+        onBack={vi.fn()}
+        onMeasureAgain={vi.fn()}
+        onProposeChange={vi.fn()}
+      />
+    );
+
+    expect(html).toContain(
+      'The 95% interval spans -8 to -1 points: below zero, but not as low as the 10-point margin.'
+    );
+    expect(html).not.toContain('includes zero');
+    expect(html).toContain('pass@1 56%, −4 pts vs baseline');
+    expect(html).not.toContain('-0.04 vs baseline');
+  });
+
+  it('V2: leads with Blocked group status when measurement_group is set and labels child verdict explicitly', () => {
+    const blockedGroup = combineGroupVerdicts({
+      groupId: 'grp-blocked-1',
+      rows: [
+        {
+          run_id: 'job-val-1',
+          suite: 'suites/value.yaml',
+          suite_role: 'value',
+          measurement_group: 'grp-blocked-1',
+          measurement_group_roles: 'value,guard',
+          verdict: 'improvement',
+          card_verdict: 'safe',
+          card_better: 'true',
+          delta: 0.12,
+          ci_low: 0.03,
+          ci_high: 0.21,
+          valid_trials: 40,
+          excluded_trials: 0,
+        },
+        {
+          run_id: 'job-grd-1',
+          suite: 'suites/guard.yaml',
+          suite_role: 'guard',
+          measurement_group: 'grp-blocked-1',
+          measurement_group_roles: 'value,guard',
+          verdict: 'regression',
+          card_verdict: 'worse',
+          card_better: 'false',
+          delta: -0.18,
+          ci_low: -0.28,
+          ci_high: -0.08,
+          valid_trials: 40,
+          excluded_trials: 0,
+        },
+      ],
+    });
+
+    const html = renderToStaticMarkup(
+      <MeasurementDetailView
+        row={makeRow({
+          run_id: 'job-val-1',
+          suite: 'suites/value.yaml',
+          suite_role: 'value',
+          measurement_group: 'grp-blocked-1',
+          verdict: 'improvement',
+          card_verdict: 'safe',
+          card_better: 'true',
+          delta: 0.12,
+          ci_low: 0.03,
+          ci_high: 0.21,
+        })}
+        measurementGroup={blockedGroup}
+        promotable
+        canMeasureAgain
+        onBack={vi.fn()}
+        onMeasureAgain={vi.fn()}
+        onProposeChange={vi.fn()}
+      />
+    );
+
+    const groupIdx = html.indexOf('Part of grp-blocked-1: Blocked (guard reads Worse).');
+    const childLabelIdx = html.indexOf('Child suite verdict (value suite)');
+    const betterIdx = html.indexOf('Measured better than baseline.');
+    expect(groupIdx).toBeGreaterThan(-1);
+    expect(childLabelIdx).toBeGreaterThan(groupIdx);
+    expect(betterIdx).toBeGreaterThan(childLabelIdx);
+    expect(html).not.toContain('Propose this change');
+  });
+
+  it('shows honest missing-interval notice when ci_low/ci_high are absent and hides Propose when not promotable', () => {
+    const html = renderToStaticMarkup(
+      <MeasurementDetailView
+        row={makeRow({
+          verdict: 'regression',
+          card_verdict: 'broken',
+          ci_low: null,
+          ci_high: null,
+          tasks: null,
+          reasons: ['canary task passed'],
+        })}
+        promotable={false}
+        canMeasureAgain
+        onBack={vi.fn()}
+        onMeasureAgain={vi.fn()}
+        onProposeChange={vi.fn()}
+      />
+    );
+
+    expect(html).toContain('Broken — blocked from approval.');
+    expect(html).toContain('data-testid="measurement-interval-missing"');
+    expect(html).toContain('Unknown');
+    expect(html).toContain('canary task passed');
+    expect(html).not.toContain('Propose this change');
+  });
+});
