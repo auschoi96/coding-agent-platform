@@ -10,15 +10,18 @@ import {
   ALLOWED_HARNESS_CONFIG_KEYS,
   CODING_AGENT_UPDATE_MASK_KEYS,
   EDIT_CODING_AGENT_CONFIG_OPS,
+  EVAL_ONLY_MODEL_SERVICES,
   HARNESS_SETTING_KEYS,
   KIT_DEFAULT_MODEL_SERVICES,
   MAX_MCP_SERVER_FQN_LEN,
   OFFER_SYSTEM_AI_MODEL_RE,
+  OVERLAY_BASE_SERVICES,
 } from './input-edits';
 import { OFFER_SYSTEM_AI_WARNINGS } from '../shared/assistant-types';
 
 const REPO_ROOT = resolve(__dirname, '..', '..', '..', '..');
 const PY_CAC_PATH = resolve(REPO_ROOT, 'ops', 'cap_kit_ops', 'coding_agent_config.py');
+const PY_OVERLAY_PATH = resolve(REPO_ROOT, 'ops', 'cap_kit_ops', 'model_services_overlay.py');
 const PY_DRAFT_CHANGE_PATH = resolve(REPO_ROOT, 'evals', 'harbor', 'cap_harbor', 'draft_change.py');
 const PY_OWNERSHIP_JSON_PATH = resolve(REPO_ROOT, 'ops', 'cap_kit_ops', 'data', 'agent_native_ownership.json');
 const PY_PARITY_CASES_PATH = resolve(REPO_ROOT, 'ops', 'tests', 'fixtures', 'agent_native_parity_cases.json');
@@ -76,6 +79,17 @@ describe('Python-to-TS source parity for coding-agent-config & draft_change.py',
   it('matches ADMIN_ONLY_MODEL_SERVICES 100%', () => {
     const pySet = extractPythonFrozenset(pyCacSource, 'ADMIN_ONLY_MODEL_SERVICES');
     expect(new Set(ADMIN_ONLY_MODEL_SERVICES)).toEqual(pySet);
+  });
+
+  it('matches EVAL_ONLY_MODEL_SERVICES 100%', () => {
+    const pySet = extractPythonFrozenset(pyCacSource, 'EVAL_ONLY_MODEL_SERVICES');
+    expect(new Set(EVAL_ONLY_MODEL_SERVICES)).toEqual(pySet);
+  });
+
+  it('matches OVERLAY_BASE_SERVICES against model_services_overlay.py BASE_SERVICES 100%', () => {
+    const pyOverlaySource = readFileSync(PY_OVERLAY_PATH, 'utf8');
+    const pySet = extractPythonFrozenset(pyOverlaySource, 'BASE_SERVICES');
+    expect(new Set(OVERLAY_BASE_SERVICES)).toEqual(pySet);
   });
 
   it('matches HARNESS_SETTING_KEYS from draft_change.py 100%', () => {

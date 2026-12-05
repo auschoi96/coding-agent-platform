@@ -122,6 +122,7 @@ export const KIT_BASE_AND_ADMIN_SERVICES: ReadonlySet<string> = new Set([
   'coding_fast',
   'coding_codex',
   'cap_assistant',
+  'cap_judge',
 ]);
 
 export interface AddModelServiceFormInput {
@@ -211,6 +212,9 @@ export function validateNewModelServiceInput(
   }
   if (serviceName === 'cap_assistant') {
     return { ok: false, error: 'cap_assistant is reserved for the admin assistant and cannot be used.' };
+  }
+  if (serviceName === 'cap_judge') {
+    return { ok: false, error: 'cap_judge is reserved for the report-only eval judge and cannot be used.' };
   }
   if (KIT_BASE_AND_ADMIN_SERVICES.has(serviceName) || existingServices.has(serviceName)) {
     return {

@@ -131,7 +131,7 @@ function synthesizeFallbackModelRows(
       shortName,
       fqn: svc.name.includes('.') ? svc.name : `${catalog}.cap_gateway.${shortName}`,
       isBaseService: ['coding_default', 'coding_fast', 'coding_codex'].includes(shortName),
-      isAdminOnly: shortName === 'cap_assistant',
+      isAdminOnly: shortName === 'cap_assistant' || shortName === 'cap_judge',
       killed: false,
       listedInHarnesses,
       live: svc,

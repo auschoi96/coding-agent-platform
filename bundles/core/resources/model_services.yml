@@ -101,9 +101,7 @@ resources:
     cap_judge:
       parent: schemas/${resources.schemas.cap_gateway.id}
       model_service_id: cap_judge
-      comment: >-
-        Report-only LLM judge model service (cap-eval only, off by default, never listed in developer coding-agent-config.json).
-        Primary Claude Sonnet 5.5 with no fallback so judge model versions stay frozen within a measurement.
+      comment: Report-only LLM judge model service (cap-eval only, off by default, never listed in developer coding-agent-config.json). Primary Claude Sonnet 5.5 with no fallback so judge model versions stay frozen within a measurement.
       config:
         routing:
           destinations:

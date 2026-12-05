@@ -168,9 +168,11 @@ export const KIT_DEFAULT_MODEL_SERVICES: ReadonlySet<string> = new Set([
   'coding_codex',
 ]);
 export const ADMIN_ONLY_MODEL_SERVICES: ReadonlySet<string> = new Set(['cap_assistant']);
+export const EVAL_ONLY_MODEL_SERVICES: ReadonlySet<string> = new Set(['cap_judge']);
 export const OVERLAY_BASE_SERVICES: ReadonlySet<string> = new Set([
   ...KIT_DEFAULT_MODEL_SERVICES,
   ...ADMIN_ONLY_MODEL_SERVICES,
+  ...EVAL_ONLY_MODEL_SERVICES,
 ]);
 export const OVERLAY_SERVICE_KEY_RE = /^[a-z][a-z0-9_]{1,62}$/;
 export const SYSTEM_AI_MODEL_RE = /^system\.ai\.[a-zA-Z0-9._-]+$/;
@@ -2184,14 +2186,19 @@ function checkKillSwitchDoc(ksDoc: Record<string, unknown>, kitDoc: Record<strin
   const extra = Array.isArray(tf.extra_model_services)
     ? tf.extra_model_services.filter((x): x is string => typeof x === 'string')
     : [];
-  const killable = new Set([...KIT_DEFAULT_MODEL_SERVICES, ...ADMIN_ONLY_MODEL_SERVICES, ...extra]);
+  const killable = new Set([
+    ...KIT_DEFAULT_MODEL_SERVICES,
+    ...ADMIN_ONLY_MODEL_SERVICES,
+    ...EVAL_ONLY_MODEL_SERVICES,
+    ...extra,
+  ]);
   for (const svc of killed) {
     if (!SERVICE_SHORT_NAME_RE.test(svc)) {
       throw new InputEditError(`kill-switch.json lists invalid service name ${JSON.stringify(svc)}`);
     }
     if (!killable.has(svc)) {
       throw new InputEditError(
-        `kill-switch.json lists ${JSON.stringify(svc)}, which is not in kit services, cap_assistant, or extra_model_services`
+        `kill-switch.json lists ${JSON.stringify(svc)}, which is not in kit services, cap_assistant, cap_judge, or extra_model_services`
       );
     }
   }
@@ -2334,6 +2341,9 @@ export function applyEditInputsAndDiff(
     if (extras.includes('cap_assistant')) {
       throw new InputEditError('cap_assistant is admin-only and cannot be added to terraform.extra_model_services');
     }
+    if (extras.includes('cap_judge')) {
+      throw new InputEditError('cap_judge is eval-only and cannot be added to terraform.extra_model_services');
+    }
   }
 
   if (
@@ -2345,6 +2355,9 @@ export function applyEditInputsAndDiff(
       throw new InputEditError(
         'cap_assistant is admin-only and cannot be added to terraform.pilot_model_service_users'
       );
+    }
+    if (pilotKeys.includes('cap_judge')) {
+      throw new InputEditError('cap_judge is eval-only and cannot be added to terraform.pilot_model_service_users');
     }
     if (pilotKeys.length > 0 && snapshot.codingAgentConfigDoc) {
       const cacServices = codingAgentConfigGatewayServices(snapshot.codingAgentConfigDoc);
@@ -2403,6 +2416,11 @@ function checkNotCapAssistant(model: string, where: string): void {
   if (base === 'cap_assistant' || base.endsWith('.cap_gateway.cap_assistant') || short === 'cap_assistant') {
     throw new InputEditError(
       `${where}: ${JSON.stringify(model)} references admin-only cap_assistant, which is forbidden in coding-agent-config.json`
+    );
+  }
+  if (base === 'cap_judge' || base.endsWith('.cap_gateway.cap_judge') || short === 'cap_judge') {
+    throw new InputEditError(
+      `${where}: ${JSON.stringify(model)} references eval-only cap_judge, which is forbidden in coding-agent-config.json`
     );
   }
 }
@@ -2753,6 +2771,9 @@ function validateCodingAgentModelRef(
     }
     if (ADMIN_ONLY_MODEL_SERVICES.has(short)) {
       throw new InputEditError(`${where}: ${JSON.stringify(model)} references admin-only cap_assistant`);
+    }
+    if (EVAL_ONLY_MODEL_SERVICES.has(short)) {
+      throw new InputEditError(`${where}: ${JSON.stringify(model)} references eval-only cap_judge`);
     }
     if (pilotServices.has(short)) {
       throw new InputEditError(

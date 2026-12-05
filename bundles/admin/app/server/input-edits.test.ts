@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   ACCESS_KEYS,
   ADMIN_ONLY_MODEL_SERVICES,
+  EVAL_ONLY_MODEL_SERVICES,
   BUNDLE_IMMUTABLE_KEYS,
   CODING_AGENT_UPDATE_MASK_KEYS,
   EDIT_INPUTS_FILES,
@@ -440,6 +441,7 @@ describe('Contract parity against ops/cap_kit_ops/changes.py and evals/harbor/ca
     const pyUpdateMaskKeys = parsePythonStringCollection(codingAgentConfigPy, 'CODING_AGENT_UPDATE_MASK_KEYS');
     const pyDefaultModelServices = parsePythonStringCollection(codingAgentConfigPy, 'KIT_DEFAULT_MODEL_SERVICES');
     const pyAdminOnlyServices = parsePythonStringCollection(codingAgentConfigPy, 'ADMIN_ONLY_MODEL_SERVICES');
+    const pyEvalOnlyServices = parsePythonStringCollection(codingAgentConfigPy, 'EVAL_ONLY_MODEL_SERVICES');
 
     expect(MAX_EDITS_BYTES).toBe(8192);
     expect(MAX_EDITS_BYTES).toBe(pyMaxBytes);
@@ -452,6 +454,7 @@ describe('Contract parity against ops/cap_kit_ops/changes.py and evals/harbor/ca
     expect([...CODING_AGENT_UPDATE_MASK_KEYS].sort()).toEqual([...pyUpdateMaskKeys].sort());
     expect([...KIT_DEFAULT_MODEL_SERVICES].sort()).toEqual([...pyDefaultModelServices].sort());
     expect([...ADMIN_ONLY_MODEL_SERVICES].sort()).toEqual([...pyAdminOnlyServices].sort());
+    expect([...EVAL_ONLY_MODEL_SERVICES].sort()).toEqual([...pyEvalOnlyServices].sort());
 
     // Prove parser detects drift if a key is added or removed in Python source
     expect(parsePythonStringCollection('ACCESS_KEYS = ("a", "b")\n', 'ACCESS_KEYS')).toEqual(['a', 'b']);
@@ -468,6 +471,27 @@ describe('applyEditInputsAndDiff (L1a parity, diff computation, and security ref
     ]);
     expect(daysEdit.touchesAccess).toBe(false);
     expect(daysEdit.kitYamlHasComments).toBe(true);
+
+    // Eval-only cap_judge is kill-switchable (value-proof plan §4), but refused in extra_model_services & pilot
+    const judgeKill = applyEditInputsAndDiff(snap, [
+      { file: 'kill-switch.json', op: 'set', path: ['killed_model_services'], value: ['cap_judge'] },
+    ]);
+    expect(judgeKill.killSwitchChanged).toBe(true);
+    expect(() =>
+      applyEditInputsAndDiff(snap, [
+        { file: 'kit.yaml', op: 'set', path: ['terraform', 'extra_model_services'], value: ['cap_judge'] },
+      ])
+    ).toThrow(/cap_judge.*eval-only/i);
+    expect(() =>
+      applyEditInputsAndDiff(snap, [
+        {
+          file: 'kit.yaml',
+          op: 'set',
+          path: ['terraform', 'pilot_model_service_users'],
+          value: { cap_judge: ['alice@example.com'] },
+        },
+      ])
+    ).toThrow(/cap_judge.*eval-only/i);
     expect(daysEdit.diffLines).toEqual([
       {
         file: 'kit.yaml',

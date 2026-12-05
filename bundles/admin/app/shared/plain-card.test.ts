@@ -318,6 +318,27 @@ describe('plain-card: Release L4 cap_assistant admin-only vs developer-facing mo
     expect(summary.noDeveloperChangesLine).toBeNull();
   });
 
+  it('places resources.model_services.cap_judge in eval_jobs (not developer-facing) while keeping it in accessChanges', () => {
+    const summary = summarizePlanCard({
+      cardStages: {
+        core: {
+          counts: { create: 1 },
+          deletes_and_replaces: [],
+          access: ['create resources.model_services.cap_judge'],
+        },
+      },
+      envelopeStages: {
+        core: ['create resources.model_services.cap_judge'],
+      },
+    });
+
+    expect(summary.developerFacingCount).toBe(0);
+    expect(summary.noDeveloperChangesLine).toBe(NO_DEVELOPER_CHANGES_TEXT);
+    const evalBucket = summary.buckets.find((b) => b.id === 'eval_jobs');
+    expect(evalBucket?.items.map((i) => i.key)).toEqual(['resources.model_services.cap_judge']);
+    expect(summary.accessChanges.map((a) => a.raw)).toEqual(['create resources.model_services.cap_judge']);
+  });
+
   it('shows red access banner when edit_inputs changes terraform.model_service_users', () => {
     const summary = summarizePlanCard({
       cardStages: {
