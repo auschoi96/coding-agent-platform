@@ -203,8 +203,12 @@ export function UsageWorkbench() {
   const [tabVisible, setTabVisible] = useState(() =>
     typeof document === 'undefined' ? true : document.visibilityState !== 'hidden'
   );
-  const [lastRefreshSucceededAtMs, setLastRefreshSucceededAtMs] = useState<number | null>(null);
-  const [refreshStatus, setRefreshStatus] = useState<'ok' | 'partial' | 'failed'>('ok');
+  const [lastRefreshSucceededByRange, setLastRefreshSucceededByRange] = useState<
+    Partial<Record<UsageTimeRange, number>>
+  >({});
+  const [refreshStatusByRange, setRefreshStatusByRange] = useState<
+    Partial<Record<UsageTimeRange, 'ok' | 'partial' | 'failed'>>
+  >({});
   const [isRevalidating, setIsRevalidating] = useState(false);
   const [clockNow, setClockNow] = useState(() => Date.now());
 
@@ -227,11 +231,13 @@ export function UsageWorkbench() {
   // Kit §9.2: Live refreshes only the stats query for the active time range plus the active tab's newest rows (1–2 queries/tick).
   // Daily chart, adoption, harness_versions, trace flags, and bundles stay on their normal SWR cadence.
   const tickRevalidatorsRef = useRef<{
+    range: UsageTimeRange;
     stats?: () => Promise<boolean>;
     tab?: () => Promise<boolean>;
-  }>({});
+  }>({ range: timeRange });
   useEffect(() => {
     tickRevalidatorsRef.current = {
+      range: timeRange,
       stats: timeRange === '24h' ? gateway24h.revalidate : serviceUsage7d.revalidate,
       tab:
         activeTab === 'sessions'
@@ -258,7 +264,7 @@ export function UsageWorkbench() {
   }, []);
 
   const triggerRefresh = useCallback(() => {
-    const { stats, tab } = tickRevalidatorsRef.current;
+    const { range, stats, tab } = tickRevalidatorsRef.current;
     const tasks: Array<{ kind: 'stats' | 'tab'; fn: () => Promise<boolean> }> = [];
     if (typeof stats === 'function') tasks.push({ kind: 'stats', fn: stats });
     if (typeof tab === 'function') tasks.push({ kind: 'tab', fn: tab });
@@ -273,20 +279,17 @@ export function UsageWorkbench() {
       const statsSucceeded = statsIdx >= 0 ? outcomes[statsIdx] : false;
       const succeededCount = outcomes.filter(Boolean).length;
 
-      // Stamp "Refreshed" from the stats query only so failing stats never claim fresh totals.
+      // Stamp "Refreshed" from the stats query only, keyed by the range that ran,
+      // so failing stats or a different range's tick never claims fresh totals.
       if (statsSucceeded) {
         const now = Date.now();
-        setLastRefreshSucceededAtMs(now);
+        setLastRefreshSucceededByRange((prev) => ({ ...prev, [range]: now }));
         setClockNow(now);
       }
 
-      if (succeededCount === tasks.length) {
-        setRefreshStatus('ok');
-      } else if (succeededCount > 0) {
-        setRefreshStatus('partial');
-      } else {
-        setRefreshStatus('failed');
-      }
+      const nextStatus: 'ok' | 'partial' | 'failed' =
+        succeededCount === tasks.length ? 'ok' : succeededCount > 0 ? 'partial' : 'failed';
+      setRefreshStatusByRange((prev) => ({ ...prev, [range]: nextStatus }));
     });
   }, []);
 
@@ -329,11 +332,12 @@ export function UsageWorkbench() {
   const newestSucceededAtMs = useMemo(() => {
     const statsSucceededAt =
       timeRange === '24h' ? (gateway24h.lastSucceededAt ?? null) : (serviceUsage7d.lastSucceededAt ?? null);
-    const candidates = [statsSucceededAt, lastRefreshSucceededAtMs].filter(
+    const refreshSucceededAt = lastRefreshSucceededByRange[timeRange] ?? null;
+    const candidates = [statsSucceededAt, refreshSucceededAt].filter(
       (ts): ts is number => typeof ts === 'number' && Number.isFinite(ts)
     );
     return candidates.length > 0 ? Math.max(...candidates) : null;
-  }, [gateway24h.lastSucceededAt, lastRefreshSucceededAtMs, serviceUsage7d.lastSucceededAt, timeRange]);
+  }, [gateway24h.lastSucceededAt, lastRefreshSucceededByRange, serviceUsage7d.lastSucceededAt, timeRange]);
 
   useEffect(() => {
     if (newestSucceededAtMs === null || !tabVisible) return;
@@ -764,12 +768,14 @@ export function UsageWorkbench() {
             ? allSkillToolRows.length
             : allSessionRows.length;
 
+  const refreshStatus = refreshStatusByRange[timeRange] ?? 'ok';
+  const activeStatsAsOf = timeRange === '24h' ? gateway24h.asOf : serviceUsage7d.asOf;
   const lastSucceededUtc =
     newestSucceededAtMs !== null ? new Date(newestSucceededAtMs).toISOString().replace(/\.\d{3}Z$/, 'Z') : undefined;
   const freshnessLabel =
     newestSucceededAtMs !== null
       ? formatRelativeRefreshed(newestSucceededAtMs, Math.max(clockNow, newestSucceededAtMs))
-      : (serviceUsage7d.asOf ?? gateway24h.asOf ?? 'Gateway feed lags ~25 min');
+      : (activeStatsAsOf ?? 'Gateway feed lags ~25 min');
 
   return (
     <div className="min-w-0 max-w-full space-y-5" data-testid="usage-workbench">

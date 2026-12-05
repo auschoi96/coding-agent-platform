@@ -668,4 +668,90 @@ describe('UsageWorkbench (Kit §9.2 Usage)', () => {
       dom.cleanup();
     }
   });
+
+  it('does not carry a 7d refresh timestamp across a switch to 24h when gateway_24h has never loaded (4c 07:52Z repro)', async () => {
+    seedPopulatedQueries();
+    // 7d loaded with an asOf string; gateway_24h failed from page load (never succeeded).
+    const existing7d = queryState.get('service_usage_7d') as Record<string, unknown>;
+    queryState.set('service_usage_7d', { ...existing7d, asOf: 'as of 1m ago', lastSucceededAt: null });
+    queryState.set('gateway_24h', {
+      data: null,
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      lastSucceededAt: null,
+      error: 'warehouse timeout',
+    });
+
+    vi.useFakeTimers();
+    const t0 = new Date('2026-12-05T07:48:43Z');
+    vi.setSystemTime(t0);
+
+    const dom = installTestDom();
+    const mounted = mountReact(<UsageWorkbench />, dom.container);
+    try {
+      // Turn Live on while in 7d and let one 7d tick succeed at 07:49:13Z
+      clickNode(findByTestId(dom.container, 'usage-live-toggle'));
+      await act(async () => {
+        vi.advanceTimersByTime(30_000);
+        await Promise.resolve();
+      });
+      expect(revalidateCalls).toEqual(['service_usage_7d']);
+      expect(findByTestId(dom.container, 'usage-freshness-label')?.textContent).toBe('Refreshed just now');
+      expect(findByTestId(dom.container, 'usage-freshness-label')?.getAttribute?.('title')).toBe(
+        '2026-12-05T07:49:13Z'
+      );
+
+      // Switch to 24h: gateway_24h has never loaded, so header makes NO "Refreshed" claim and carries no 7d timestamp
+      const rangeSelect = findByTestId(dom.container, 'usage-filter-range');
+      const rangeEntry = Object.entries(rangeSelect ?? {}).find(([k]) => k.startsWith('__reactProps$'));
+      const onRangeChange = (rangeEntry?.[1] as { onChange?: (e: { target: { value: string } }) => void } | undefined)
+        ?.onChange;
+      act(() => {
+        onRangeChange?.({ target: { value: '24h' } });
+      });
+
+      const freshness24h = findByTestId(dom.container, 'usage-freshness-label');
+      expect(freshness24h?.textContent).toBe('Gateway feed lags ~25 min');
+      expect(freshness24h?.textContent).not.toContain('Refreshed');
+      expect(freshness24h?.getAttribute?.('title') ?? null).toBeNull();
+
+      // Switch back to 7d: 7d's own 07:49:13Z refresh timestamp is preserved
+      act(() => {
+        onRangeChange?.({ target: { value: '7d' } });
+      });
+      expect(findByTestId(dom.container, 'usage-freshness-label')?.textContent).toBe('Refreshed just now');
+      expect(findByTestId(dom.container, 'usage-freshness-label')?.getAttribute?.('title')).toBe(
+        '2026-12-05T07:49:13Z'
+      );
+
+      // Switch to 24h and let a 24h tick succeed at 07:49:43Z: now 24h gets its own stamp without overwriting 7d's
+      revalidateCalls.length = 0;
+      act(() => {
+        onRangeChange?.({ target: { value: '24h' } });
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(30_000);
+        await Promise.resolve();
+      });
+      expect(revalidateCalls).toEqual(['gateway_24h']);
+      expect(findByTestId(dom.container, 'usage-freshness-label')?.textContent).toBe('Refreshed just now');
+      expect(findByTestId(dom.container, 'usage-freshness-label')?.getAttribute?.('title')).toBe(
+        '2026-12-05T07:49:43Z'
+      );
+
+      act(() => {
+        onRangeChange?.({ target: { value: '7d' } });
+      });
+      expect(findByTestId(dom.container, 'usage-freshness-label')?.textContent).toBe('Refreshed 30 seconds ago');
+      expect(findByTestId(dom.container, 'usage-freshness-label')?.getAttribute?.('title')).toBe(
+        '2026-12-05T07:49:13Z'
+      );
+    } finally {
+      mounted.unmount();
+      vi.useRealTimers();
+      dom.cleanup();
+    }
+  });
 });
