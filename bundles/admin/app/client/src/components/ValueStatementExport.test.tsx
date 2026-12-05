@@ -255,4 +255,17 @@ describe('ValueStatementExport (WP5.2 UI, D6 gating, 4c H1/H2/H3/A1/K1)', () => 
       dom.cleanup();
     }
   });
+
+  it('M17 11:38Z: Value card Export control keeps row 2 unmet and displays "Grader agreement unavailable" with plain reason (never "not measured yet")', () => {
+    const row = makeD6Row({ card_faithfulness: 'faithfulness=unavailable:hmac_secret_missing' });
+    const d6 = evaluateValueStatementD6(row);
+    expect(d6.eligible).toBe(false);
+    expect(d6.rows.row2Faithful.ok).toBe(false);
+
+    const html = renderToStaticMarkup(<ValueStatementExportControl d6={d6} statement={null} />);
+    expect(html).toContain('disabled=""');
+    expect(html).toContain('Grader agreement unavailable');
+    expect(html).toContain('the review key isn&#x27;t set up');
+    expect(html.toLowerCase()).not.toContain('not measured yet');
+  });
 });

@@ -126,6 +126,20 @@ export interface ParsedFaithfulnessLabel {
   /** D6 row 2: true iff at least one setup parsed and EVERY setup is measured. */
   met: boolean;
   setups: ParsedFaithfulnessSetup[];
+  /** Design-E8 v3.8 whole-label unavailable reason (`faithfulness=unavailable:<reason>`). */
+  unavailableReason?: string;
+}
+
+const UNAVAILABLE_FAITHFULNESS_RE = /^faithfulness=unavailable:([A-Za-z0-9_.-]+)$/;
+
+const UNAVAILABLE_REASON_COPY: Readonly<Record<string, string>> = {
+  hmac_secret_missing: "the review key isn't set up",
+};
+
+export function formatFaithfulnessUnavailableLine(reason: string): string {
+  const key = reason.trim().toLowerCase();
+  const plain = UNAVAILABLE_REASON_COPY[key] ?? reason.trim().replace(/_/g, ' ');
+  return `Grader agreement unavailable (${plain}).`;
 }
 
 export interface ValueStatementFaithfulnessLine {
@@ -244,6 +258,12 @@ function parseCiToken(raw: string | undefined): { valid: boolean; value: ParsedF
 export function parseFaithfulnessLabel(raw: string | null | undefined): ParsedFaithfulnessLabel {
   const cleaned = cleanText(raw);
   if (!cleaned) return { valid: false, met: false, setups: [] };
+
+  // Design-E8 v3.8 whole-label unavailable form (`faithfulness=unavailable:<reason>`, e.g. `hmac_secret_missing`).
+  const unavailableMatch = UNAVAILABLE_FAITHFULNESS_RE.exec(cleaned);
+  if (unavailableMatch) {
+    return { valid: true, met: false, setups: [], unavailableReason: unavailableMatch[1] };
+  }
 
   const groups = cleaned.split('|').map((g) => g.trim());
   if (groups.length === 0 || groups.some((g) => g === '')) {
@@ -503,11 +523,13 @@ export function evaluateValueStatementD6(
 
   const parsedFaithfulness = parseFaithfulnessLabel(row.card_faithfulness);
   const row2Ok = parsedFaithfulness.met;
-  const row2Detail = parsedFaithfulness.valid
-    ? parsedFaithfulness.setups.length === 1
-      ? formatFaithfulnessSetupLine(parsedFaithfulness.setups[0])
-      : parsedFaithfulness.setups.map((s) => `${s.setup}: ${formatFaithfulnessSetupLine(s)}`).join('; ')
-    : NOT_MEASURED_YET;
+  const row2Detail = parsedFaithfulness.unavailableReason
+    ? formatFaithfulnessUnavailableLine(parsedFaithfulness.unavailableReason)
+    : parsedFaithfulness.valid
+      ? parsedFaithfulness.setups.length === 1
+        ? formatFaithfulnessSetupLine(parsedFaithfulness.setups[0])
+        : parsedFaithfulness.setups.map((s) => `${s.setup}: ${formatFaithfulnessSetupLine(s)}`).join('; ')
+      : NOT_MEASURED_YET;
 
   const v = gateVerdict(row);
   const claim = (row.pre_registered_claim ?? '').trim().toLowerCase() === 'safe' ? 'safe' : 'better';
@@ -540,7 +562,9 @@ export function evaluateValueStatementD6(
   if (!row1Ok) {
     disabledReason = 'No recorded sample seed yet.';
   } else if (!row2Ok) {
-    disabledReason = 'Needs grader agreement.';
+    disabledReason = parsedFaithfulness.unavailableReason
+      ? formatFaithfulnessUnavailableLine(parsedFaithfulness.unavailableReason)
+      : 'Needs grader agreement.';
   } else if (!row3Ok) {
     disabledReason = row3Detail;
   }
@@ -641,8 +665,9 @@ export function buildValueStatement(
         line: formatFaithfulnessSetupLine(s),
       }))
     : [];
-  const graderReviewerAgreement =
-    graderReviewerAgreementSetups.length === 0
+  const graderReviewerAgreement = parsedFaithfulness.unavailableReason
+    ? formatFaithfulnessUnavailableLine(parsedFaithfulness.unavailableReason)
+    : graderReviewerAgreementSetups.length === 0
       ? NOT_MEASURED_YET
       : graderReviewerAgreementSetups.length === 1
         ? graderReviewerAgreementSetups[0].line
@@ -699,7 +724,11 @@ export function buildValueStatement(
   }
   notCovered.push(NO_AGREEMENT_THRESHOLD_EXCLUSION);
   if (!d6.rows.row2Faithful.ok) {
-    notCovered.push('Independent human grader-reviewer agreement (card.faithfulness is not measured yet).');
+    notCovered.push(
+      parsedFaithfulness.unavailableReason
+        ? `Independent human grader-reviewer agreement (${formatFaithfulnessUnavailableLine(parsedFaithfulness.unavailableReason)}).`
+        : 'Independent human grader-reviewer agreement (card.faithfulness is not measured yet).'
+    );
   }
   for (const ex of row.extra_exclusions ?? []) {
     const cleaned = cleanText(ex);

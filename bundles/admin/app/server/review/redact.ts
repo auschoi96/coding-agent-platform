@@ -88,10 +88,10 @@ const GENERIC_SETUP_IDENTIFIER_RE =
  * Kept ONLY if the exact model token appears in the raw request text before scrubbing (§5).
  */
 const GENERIC_MODEL_NAME_RE =
-  /(?<![A-Za-z0-9_])(?:(?:models\/)?system\.ai\.(?:databricks-)?(?:claude|gpt|gemini|llama|meta|dbrx|mixtral|qwen|deepseek)[A-Za-z0-9._-]*|databricks-(?:claude|gpt|gemini|llama|meta-llama|dbrx|mixtral|qwen|deepseek)[A-Za-z0-9._-]*|claude-(?:opus|sonnet|haiku)(?:-[A-Za-z0-9._-]+)?|claude-\d+(?:\.\d+)?(?:-[A-Za-z0-9._-]+)*|gpt-\d+(?:\.\d+)?(?:o)?(?:-[A-Za-z0-9]+)*|o[134](?:-(?:mini|preview|pro|high))+|gemini-\d+(?:\.\d+)?(?:-[A-Za-z0-9._-]+)*)(?![A-Za-z0-9_])/gi;
+  /(?<![A-Za-z0-9_])(?:(?:models\/)?system\.ai\.(?:databricks-)?(?:claude|gpt|gemini|llama|meta|dbrx|mixtral|qwen|deepseek)(?:[A-Za-z0-9._-]*[A-Za-z0-9])?|databricks-(?:claude|gpt|gemini|llama|meta-llama|dbrx|mixtral|qwen|deepseek)(?:[A-Za-z0-9._-]*[A-Za-z0-9])?|claude-(?:opus|sonnet|haiku)(?:-(?:[A-Za-z0-9._-]*[A-Za-z0-9]))?|claude-\d+(?:\.\d+)?(?:-(?:[A-Za-z0-9._-]*[A-Za-z0-9]))*|gpt-\d+(?:\.\d+)?(?:o)?(?:-[A-Za-z0-9]+)*|o[134](?:-(?:mini|preview|pro|high))+|gemini-\d+(?:\.\d+)?(?:-(?:[A-Za-z0-9._-]*[A-Za-z0-9]))*)(?![A-Za-z0-9_])/gi;
 
 const AGENT_SIGNATURE_LINE_RE =
-  /co-authored-by\s*:|generated\s+(?:with|by)\s+(?:claude|codex|copilot|cursor|gemini|opencode|kilocode|genie|anthropic|openai|ai\b|llm\b|coding\s+agent)|(?:^\s*[+-]?\s*(?:\/\/|#|\/\*|\*|<!--).*?(?:\b(?:claude\s+code|claude-code|codex\s+cli|copilot\s+cli|cursor\s+agent|gemini\s+cli|genie\s+code|opencode|kilocode)\b|(?<![A-Za-z0-9_])(?:claude-(?:opus|sonnet|haiku)(?:-[A-Za-z0-9._-]+)?|gpt-\d+(?:\.\d+)?(?:o)?(?:-[A-Za-z0-9]+)*|gemini-\d+(?:\.\d+)?(?:-[A-Za-z0-9._-]+)*)))/i;
+  /co-authored-by\s*:|generated\s+(?:with|by)\s+(?:claude|codex|copilot|cursor|gemini|opencode|kilocode|genie|anthropic|openai|ai\b|llm\b|coding\s+agent)|(?:^\s*[+-]?\s*(?:\/\/|#|\/\*|\*|<!--).*?(?:\b(?:claude\s+code|claude-code|codex\s+cli|copilot\s+cli|cursor\s+agent|gemini\s+cli|genie\s+code|opencode|kilocode)\b|(?<![A-Za-z0-9_])(?:claude-(?:opus|sonnet|haiku)(?:-(?:[A-Za-z0-9._-]*[A-Za-z0-9]))?|gpt-\d+(?:\.\d+)?(?:o)?(?:-[A-Za-z0-9]+)*|gemini-\d+(?:\.\d+)?(?:-(?:[A-Za-z0-9._-]*[A-Za-z0-9]))*)))/i;
 
 const PROSE_FILE_EXT_RE = /\.(?:md|markdown|mdx|txt|rst|adoc)$/i;
 

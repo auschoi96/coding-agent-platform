@@ -505,6 +505,55 @@ describe('S1 blindness scrubber & integrity.redact parity', () => {
     }
   });
 
+  it('4c 11:41Z requested-model shield: sentence-ending period does not break shielding for databricks-claude-opus-5-5 or claude-opus-4-1', () => {
+    const cases = [
+      {
+        model: 'databricks-claude-opus-5-5',
+        request: 'Switch the summarizer to databricks-claude-opus-5-5.',
+      },
+      {
+        model: 'databricks-claude-opus-5-5',
+        request: 'Switch the summarizer to databricks-claude-opus-5-5',
+      },
+      {
+        model: 'claude-opus-4-1',
+        request: 'Switch the summarizer to claude-opus-4-1.',
+      },
+      {
+        model: 'claude-opus-4-1',
+        request: 'Switch the summarizer to claude-opus-4-1',
+      },
+    ];
+
+    for (const { model, request } of cases) {
+      const item: InternalReviewItem = {
+        itemId: `shield-${model}-${request.endsWith('.') ? 'dot' : 'plain'}`,
+        queue: 'faithfulness-review',
+        repo: 'summarizer',
+        request,
+        scrubTerms: [model, 'claude-code'],
+        files: [
+          {
+            path: 'src/summarizer.py',
+            status: 'M',
+            added: 2,
+            removed: 0,
+            patch: `@@ -1 +1,3 @@\n+MODEL = "${model}"\n+UNREQUESTED = "gpt-6-1-sol"`,
+          },
+        ],
+        queuedAt: '2026-12-05T08:00:00Z',
+        events: [],
+      };
+      const blind = projectBlindReviewItem(item);
+      expect(blind.request, `request should stay intact for: ${request}`).toBe(request);
+      expect(blind.change.files[0].patch, `requested ${model} should survive in patch for: ${request}`).toContain(
+        `MODEL = "${model}"`
+      );
+      expect(blind.change.files[0].patch).toContain(`UNREQUESTED = "${SETUP_DETAIL_REMOVED}"`);
+      expect(blind.change.files[0].patch).not.toContain('gpt-6-1-sol');
+    }
+  });
+
   it('4c 11:10Z + 11:32Z prose authorship rule: scrubs added authorship lines naming a harness across .md/.markdown/.mdx/.txt/.rst/.adoc while leaving ordinary prose mentions and non-added lines untouched', () => {
     const mdItem: InternalReviewItem = {
       itemId: 'opaque-prose-1',

@@ -278,4 +278,25 @@ describe('MeasurementDetailView (Kit §9.4 board-evals-measurement)', () => {
     expect(nonReviewerHtml).not.toContain('Review now');
     expect(nonReviewerHtml).not.toContain('the requests may be too vague to judge');
   });
+
+  it('M17 11:38Z: renders "Grader agreement unavailable" with plain reason for faithfulness=unavailable:hmac_secret_missing (never "not measured yet")', () => {
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <MeasurementDetailView
+          row={makeRow({
+            card_faithfulness: 'faithfulness=unavailable:hmac_secret_missing',
+          })}
+          promotable={false}
+          canMeasureAgain
+          onBack={vi.fn()}
+          onMeasureAgain={vi.fn()}
+          onProposeChange={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+    expect(html).toContain('data-testid="measurement-detail-faithfulness"');
+    expect(html).toContain('Grader agreement unavailable');
+    expect(html).toContain('the review key isn&#x27;t set up');
+    expect(html.toLowerCase()).not.toContain('not measured yet');
+  });
 });

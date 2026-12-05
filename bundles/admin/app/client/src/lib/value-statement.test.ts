@@ -372,5 +372,42 @@ describe('value-statement (WP5.2 & D6)', () => {
     expect(d6Mismatch.rows.row2Faithful.detail).not.toContain('0.01');
     expect(d6Mismatch.rows.row2Faithful.detail).not.toContain('false passes');
     expect(d6Mismatch.rows.row2Faithful.detail).not.toContain('false fails');
+
+    // 8) M17 11:38Z / Design-E8 v3.8: whole-label `faithfulness=unavailable:<reason>`
+    const unavailableLabel = 'faithfulness=unavailable:hmac_secret_missing';
+    const parsedUnavailable = parseFaithfulnessLabel(unavailableLabel);
+    expect(parsedUnavailable).toEqual({
+      valid: true,
+      met: false,
+      setups: [],
+      unavailableReason: 'hmac_secret_missing',
+    });
+    const d6Unavailable = evaluateValueStatementD6(makeRow({ card_faithfulness: unavailableLabel }));
+    expect(d6Unavailable.eligible).toBe(false);
+    expect(d6Unavailable.rows.row2Faithful.ok).toBe(false);
+    expect(d6Unavailable.rows.row2Faithful.detail).toBe("Grader agreement unavailable (the review key isn't set up).");
+    expect(d6Unavailable.disabledReason).toBe("Grader agreement unavailable (the review key isn't set up).");
+    expect(d6Unavailable.rows.row2Faithful.detail.toLowerCase()).not.toContain('not measured yet');
+
+    const unavailableDoc = buildValueStatement(makeRow({ card_faithfulness: unavailableLabel }));
+    expect(unavailableDoc.graderReviewerAgreement).toBe("Grader agreement unavailable (the review key isn't set up).");
+    expect(unavailableDoc.notCovered.some((n) => n.includes('Grader agreement unavailable'))).toBe(true);
+    expect(formatValueStatementMarkdown(unavailableDoc)).toContain(
+      "Grader agreement unavailable (the review key isn't set up)."
+    );
+
+    // Generic fallback reason formatting (underscores -> spaces)
+    const parsedGenericUnavail = parseFaithfulnessLabel('faithfulness=unavailable:meta_table_unreadable');
+    expect(parsedGenericUnavail).toEqual({
+      valid: true,
+      met: false,
+      setups: [],
+      unavailableReason: 'meta_table_unreadable',
+    });
+    const d6GenericUnavail = evaluateValueStatementD6(
+      makeRow({ card_faithfulness: 'faithfulness=unavailable:meta_table_unreadable' })
+    );
+    expect(d6GenericUnavail.rows.row2Faithful.ok).toBe(false);
+    expect(d6GenericUnavail.rows.row2Faithful.detail).toBe('Grader agreement unavailable (meta table unreadable).');
   });
 });

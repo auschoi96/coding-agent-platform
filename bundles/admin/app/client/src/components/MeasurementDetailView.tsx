@@ -24,7 +24,11 @@ import {
 } from '@/lib/format';
 import { formatSignedPtsOneDecimal, hasMixedBasis } from '@/lib/value-headline';
 import type { MeasurementGroupSummary } from '../../../shared/measurement-group';
-import { formatFaithfulnessSetupLine, parseFaithfulnessLabel } from '@/lib/value-statement';
+import {
+  formatFaithfulnessSetupLine,
+  formatFaithfulnessUnavailableLine,
+  parseFaithfulnessLabel,
+} from '@/lib/value-statement';
 import { UNSURE_CAUTION_THRESHOLD, type ReviewSummaryResponse } from '../../../shared/review-types';
 
 export interface MeasurementDetailRow {
@@ -449,7 +453,18 @@ export function MeasurementDetailView({
             )}
             {(() => {
               const parsed = parseFaithfulnessLabel(row.card_faithfulness);
-              if (!parsed.valid || parsed.setups.length === 0) return null;
+              if (!parsed.valid) return null;
+              if (parsed.unavailableReason) {
+                return (
+                  <div
+                    data-testid="measurement-detail-faithfulness"
+                    className="space-y-1 text-xs text-muted-foreground"
+                  >
+                    <p className="leading-relaxed">{formatFaithfulnessUnavailableLine(parsed.unavailableReason)}</p>
+                  </div>
+                );
+              }
+              if (parsed.setups.length === 0) return null;
               return (
                 <div data-testid="measurement-detail-faithfulness" className="space-y-1 text-xs text-muted-foreground">
                   {parsed.setups.map((s) => (
