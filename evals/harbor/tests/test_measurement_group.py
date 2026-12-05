@@ -331,7 +331,7 @@ def test_e8_v3_launch_labels_flow_through_gate_jobs_and_on_change():
 
 
 def test_e8_v32_card_label_keys_exact_equality_with_gate_source():
-    """Design-E8 v3.5 §1c: gate.CARD_LABEL_KEYS equals the exact 40-key v3.5 list AND every card.* key emitted in gate.py."""
+    """Design-E8 v3.7 §1c: gate.CARD_LABEL_KEYS equals the exact 41-key list AND every card.* key emitted in gate.py."""
     import re
     from pathlib import Path
 
@@ -381,7 +381,7 @@ def test_e8_v32_card_label_keys_exact_equality_with_gate_source():
         "card.worse",
     })
     assert gate.CARD_LABEL_KEYS == expected_v32
-    assert len(gate.CARD_LABEL_KEYS) == 40
+    assert len(gate.CARD_LABEL_KEYS) == 41
 
     # Verify structured_card_labels emits card.incomplete_kinds on every incomplete cause.
     c_nobase = gate.ladder(gaps=[], has_baseline=False, hack_trials=0, stable_broken=[], d={}, seed=1, margin=0.1)
@@ -857,3 +857,20 @@ def test_wp06_plan_check_mismatch_fields_parse_only_mismatches():
     assert mg.plan_check_mismatch_fields("mismatch:record") == ("record",)
     for raw in ("ok", "none", "short:3/60", "", None):
         assert mg.plan_check_mismatch_fields(raw) == (), raw
+
+
+def test_v37_unplanned_value_run_refuses_approval_and_reads_not_a_planned_measurement():
+    """v3.7: a value run with no pre-registered claim (card.plan_check `unplanned`) can't approve, even on a clean Better. The reason
+    reads "Not a planned measurement", never a plan mismatch."""
+    clean = [
+        _child("value", "safe", better=True, delta=0.045, ci_low=0.012, ci_high=0.078, plan_check="ok:16/16"),
+        _child("guard", "no_breakage", delta=0.0, ci_low=-0.02, ci_high=0.02),
+    ]
+    group = mg.combine_group_verdicts([{**clean[0], "plan_check": "unplanned"}, clean[1]], pre_registered_claim="better")
+    assert group["approved"] is False and group["group_status"] == "not_approved"
+    reasons = " | ".join(group["blocking_reasons"])
+    assert "Not a planned measurement" in reasons and "mismatch" not in reasons and "doesn't match" not in reasons
+    assert group["lines"]["decision"]["plan_check"] == "unplanned"
+    assert mg.plan_check_unplanned("unplanned") is True
+    assert mg.plan_check_unplanned("mismatch:claim") is False and mg.plan_check_unplanned(None) is False
+    assert mg.plan_check_mismatch_fields("unplanned") == ()

@@ -55,6 +55,11 @@ def plan_check_mismatch_fields(raw: str | None) -> tuple[str, ...]:
     return tuple(field for field in text[len("mismatch:"):].split(",") if field)
 
 
+def plan_check_unplanned(raw: str | None) -> bool:
+    """True when `card.plan_check` is `unplanned`: the run carries no pre-registered claim, so it is not a planned measurement."""
+    return str(raw or "").strip() == "unplanned"
+
+
 def _fmt_points(val: float | None, *, signed: bool = True) -> str:
     if val is None:
         return "n/a"
@@ -162,8 +167,10 @@ def combine_group_verdicts(
     p_reject_given_helpful = (
         round(1.0 - planned_power * (1.0 - guard_fa), 4) if planned_power is not None else None
     )
-    # WP0.6: the value run doesn't match its pre-registered plan (measure, claim, margin, attempts, seed, frame or record): it can't approve.
+    # WP0.6: the value run doesn't match its pre-registered plan (measure, claim, margin, attempts, seed, frame or record), or it has no
+    # pre-registered claim (unplanned): either one means it can't approve.
     plan_mismatch = plan_check_mismatch_fields(val_ch.get("plan_check")) if val_ch else ()
+    plan_unplanned = plan_check_unplanned(val_ch.get("plan_check")) if val_ch else False
 
     # Line 1: Decision (Value)
     if val_ch is None:
@@ -249,7 +256,7 @@ def combine_group_verdicts(
             ((v_rung == "better") if pre_registered_claim == "better" else (v_rung in ("safe", "better")))
             and value_expired_rate <= 0.05
         )
-        value_ok = value_rung_ok and not plan_mismatch
+        value_ok = value_rung_ok and not plan_mismatch and not plan_unplanned
 
     # Line 2: Guard
     if grd_ch is None:
@@ -356,7 +363,9 @@ def combine_group_verdicts(
             )
         elif not value_rung_ok:
             blocking_reasons.append(f"value suite read {rungs['value']} (claim: {pre_registered_claim})")
-    if val_ch is not None and plan_mismatch:
+    if val_ch is not None and plan_unplanned:
+        blocking_reasons.append("Not a planned measurement: the value suite run has no pre-registered claim")
+    elif val_ch is not None and plan_mismatch:
         blocking_reasons.append(f"value suite doesn't match its pre-registered plan ({', '.join(plan_mismatch)})")
 
     approved = value_ok and guard_ok and not integrity_blocks

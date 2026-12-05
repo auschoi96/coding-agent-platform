@@ -653,7 +653,6 @@ def _update_suite_files(
             guard_anchors=value_profile_inputs["guard_anchors"],
             plan_record=value_profile_inputs["plan_record"],
             work_types=work_types,
-            plan_record=value_profile_inputs["plan_record"],
         )
     else:
         profile_cfg = dict(existing_profile) if existing_profile else {

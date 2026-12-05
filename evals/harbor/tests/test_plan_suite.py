@@ -709,7 +709,8 @@ def test_jobs_yml_cap_plan_suite_runs_as_the_eval_sp_on_the_harbor_env_and_passe
     flags = {
         "run_id": "--run-id", "suite_name": "--suite-name", "sample_manifest_path": "--sample-manifest", "pool": "--pool",
         "target_gain": "--target-gain", "margin": "--margin", "margin_rationale": "--margin-rationale", "power": "--power",
-        "k": "--k", "value_plan_path": "--out",
+        "k": "--k", "sample_seed": "--sample-seed", "frame_start": "--frame-start", "frame_end": "--frame-end",
+        "value_plan_path": "--out",
     }
     assert {p["name"] for p in job["parameters"]} == set(flags)
     for name, flag in flags.items():
@@ -740,6 +741,52 @@ def _wp06_preview():
 @functools.cache
 def _wp06_launch():
     return ps.plan_decide(calibration_counts=WP06_CAL, sample_manifest=WP06_MANIFEST, **WP06_ARGS)
+
+
+def _job_argv(job: dict, values: dict[str, str]) -> list[str]:
+    """cap-plan-suite's argv as the Job builds it: its parameters filled in, without the script path."""
+    import re
+
+    args = job["tasks"][0]["python_wheel_task"]["parameters"][1:]
+    return [re.sub(r"\{\{job\.parameters\.(\w+)\}\}", lambda m: values[m.group(1)], arg) for arg in args]
+
+
+def test_b1_the_job_path_pre_registers_the_draw_the_step_9_plan_is_checked_against(monkeypatch, capsys, tmp_path: Path) -> None:
+    """B1: step 1 (the Job, stand-in pool) and step 9 (real counts) must pin one draw. The Job passes the draw's seed and window, so the
+    digest step 1 pre-registers is the one step 9's plan record carries and the value adopt checks. Without them the digest differs."""
+    from cap_harbor import adopt_benchmark as ab
+
+    monkeypatch.setattr(ps, "DEFAULT_PILOT_DRAWS", 5000)
+    monkeypatch.setattr(ps, "DEFAULT_STAGE2_B", 200)
+    job = yaml.safe_load((REPO / "bundles" / "evals" / "resources" / "jobs.yml").read_text(encoding="utf-8"))["resources"]["jobs"]["cap_plan_suite"]
+    step1_values = {
+        "run_id": "", "suite_name": "", "sample_manifest_path": "", "pool": "WL93", "target_gain": "0.05", "margin": "0.10",
+        "margin_rationale": "Pre-registered 10-point bound.", "power": "0.80", "k": "5", "value_plan_path": "",
+        "sample_seed": "seed-wp06", "frame_start": WP06_START, "frame_end": WP06_END,
+    }
+    ps.main(_job_argv(job, step1_values))
+    step1 = json.loads(capsys.readouterr().out)
+    assert step1["preview_only"] is True
+
+    manifest = {**WP06_MANIFEST, "pre_registration_digest": step1["pre_registration_digest"]}
+    step9 = ps.plan_decide(
+        calibration_counts=WP06_CAL, sample_manifest=manifest, sample_seed="seed-wp06", frame_start=WP06_START, frame_end=WP06_END,
+        target_gain=0.05, margin=0.10, margin_rationale="Pre-registered 10-point bound.", power=0.80, alpha=0.05, k=5,
+        B=200, pilot_draws=5000, seed=PINNED_SEED,
+    )
+    assert step9["pre_registration_digest"] == step1["pre_registration_digest"] == step9["plan_record"]["draw_hash"]
+    assert ps.check_draw_against_record(step9["plan_record"], manifest, pre_registration_digest=step1["pre_registration_digest"]) == []
+    export = tmp_path / "ranked_manifest.json"
+    export.write_text(json.dumps({"suite_name": "org-val", "sample_manifest": manifest}), encoding="utf-8")
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps({"job": "decide", "preview_only": False, "suite_name": "org-val", "profile_fields": step9["profile_fields"]}),
+                    encoding="utf-8")
+    adopted = ab._resolve_value_profile_inputs(export, plan, "org-val")
+    assert adopted["plan_record"] == step9["plan_record"] and adopted["pre_registration_digest"] == step1["pre_registration_digest"]
+
+    ps.main(_job_argv(job, {**step1_values, "sample_seed": "", "frame_start": "", "frame_end": ""}))
+    without_the_window = json.loads(capsys.readouterr().out)
+    assert without_the_window["pre_registration_digest"] != step1["pre_registration_digest"]
 
 
 def test_wp06_draw_hash_is_fixed_by_the_preview_and_survives_real_counts():
@@ -812,6 +859,20 @@ def test_wp06_check_launch_record_is_ok_short_or_mismatch_and_none_without_a_rec
     )
     assert ps.check_launch_record(rec, achieved_tasks=planned, **{**run, "attempts": None})["mismatch"] == ["attempts"]
     assert ps.check_launch_record(None, achieved_tasks=3, **run) == {"plan_check": "none", "mismatch": []}
+
+
+def test_wp06_a_run_without_a_pre_registered_claim_is_unplanned_and_outranks_every_other_label():
+    """v3.7: a run of a suite with a plan record but no pre-registered claim (a calibration, self-vs-self or a direct run-now) is not a
+    planned measurement. `unplanned` wins over mismatch and short, and the claim is not compared, so it names no `claim` mismatch."""
+    rec = _wp06_launch()["plan_record"]
+    planned = rec["planned_tasks"]
+    run = dict(measure="pass_rate", claim=None, margin=0.10, attempts=5, sample_seed="seed-wp06",
+               window_start=WP06_START, window_end=WP06_END)
+    assert ps.check_launch_record(rec, achieved_tasks=planned, **run) == {"plan_check": "unplanned", "mismatch": []}
+    assert ps.check_launch_record(rec, achieved_tasks=planned - 5, **run)["plan_check"] == "unplanned"
+    assert ps.check_launch_record(rec, achieved_tasks=planned, **{**run, "claim": ""})["plan_check"] == "unplanned"
+    drifted = ps.check_launch_record(rec, achieved_tasks=planned - 5, **{**run, "margin": 0.2, "sample_seed": "other"})
+    assert drifted == {"plan_check": "unplanned", "mismatch": ["margin", "seed"]}
 
 
 

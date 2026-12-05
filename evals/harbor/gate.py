@@ -518,7 +518,7 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
                 + ("; better: the whole interval is above 0" if card["better"] else ""), *honesty_notes)
 
 
-# Canonical set of every card.* key emitted by gate.py on harbor_gate_results.labels (design-E8 v3.2 §1c + WP3.8-lite review_provenance + WP0.6 card.plan_check (v3.6), 40 keys in this tree).
+# Canonical set of every card.* key emitted by gate.py on harbor_gate_results.labels (design-E8 v3.7 §1c, 41 keys: v3.4's review_provenance, WP2.1's faithfulness, WP0.6's plan_check).
 # Launch labels stay bare on harbor_trials.labels; every gate-row card label is strictly card.<name>.
 CARD_LABEL_KEYS: frozenset[str] = frozenset({
     "card.arm",

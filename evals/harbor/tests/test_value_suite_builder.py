@@ -1011,6 +1011,20 @@ def test_value_export_counts_the_volume_outcomes_as_generated_and_adopts_only_pa
     manifest = exported["sample_manifest"]
     assert (manifest["generated"], manifest["E2_fail"], manifest["adopted"]) == (3, 1, 1)
     assert manifest["adopted_session_ids"] == ["s-rank-1"]
+    assert "generation_outcomes_status" not in manifest
+
+
+def test_value_export_with_no_generation_outcomes_reads_no_outcomes_yet_not_zero():
+    records = [_review_rec("s-rank-0", 0, "yes", "Fix the CSV parser escaping bug when quotes appear in middle of field")]
+    draws = [{
+        "draw_id": "10:1", "suite_name": "org-value", "seed": "seed-2026-12-03", "eligible_n": 95,
+        "eligible_population_digest": "1" * 64, "drawn_at": "2026-12-03T00:00:00Z",
+    }]
+    empty = session_intake.export_value_sample(records, suite_name="org-value", target_n=1, draw_rows=draws, generation_outcomes={})
+    assert empty["sample_manifest"]["generation_outcomes_status"] == "No outcomes yet"
+    assert empty["sample_manifest"]["adopted_session_ids"] == []
+    no_volume = session_intake.export_value_sample(records, suite_name="org-value", target_n=1, draw_rows=draws)
+    assert "generation_outcomes_status" not in no_volume["sample_manifest"]
 
 
 def test_regate_recipe_repairs_the_gate_with_the_job_parameters_it_reads():

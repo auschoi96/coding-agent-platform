@@ -510,6 +510,8 @@ def export_value_sample(
         **({"window_start": resolved_window_start} if resolved_window_start else {}),
         **({"window_end": resolved_window_end} if resolved_window_end else {}),
         **counts,
+        # An empty outcomes map means no attempt is recorded yet: the zero counts above are not a measured yield.
+        **({"generation_outcomes_status": "No outcomes yet"} if generation_outcomes is not None and not generation_outcomes else {}),
         "expired_rate": expired_rate,
         "answered_by_counts": answered_by_counts,
         "rule_no_breakdown": dict(sorted(rule_no_breakdown.items())),

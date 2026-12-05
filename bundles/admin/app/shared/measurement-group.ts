@@ -37,7 +37,7 @@ export interface MeasurementGroupChildRow {
   card_cross_time_caveat?: string | null;
   pre_registered_claim?: string | null;
   planned_power?: string | number | null;
-  /** WP0.6 `card.plan_check`: `ok`, `mismatch:<fields>`, `short:<achieved>/<planned>`, `none`, or absent on older rows. */
+  /** WP0.6 `card.plan_check`: `ok`, `mismatch:<fields>`, `short:<achieved>/<planned>`, `unplanned` (v3.7), `none`, or absent on older rows. */
   card_plan_check?: string | null;
   guard_catch_15pt?: string | number | null;
   sample_seed?: string | number | null;
@@ -105,6 +105,7 @@ export interface MeasurementChildSummary {
   plannedPower: number | null;
   planCheck: string | null;
   planMismatchFields: string[];
+  planUnplanned: boolean;
   guardCatch15pt: number | null;
   sampleSeed: string | null;
   sampleDraws: number | null;
@@ -177,6 +178,11 @@ export function parsePlanCheckMismatchFields(raw: string | null | undefined): st
     .split(',')
     .map((field) => field.trim())
     .filter((field) => field.length > 0);
+}
+
+/** v3.7: `card.plan_check` is `unplanned` when the run has no pre-registered claim. Mirrors `measurement_group.plan_check_unplanned`. */
+export function isPlanCheckUnplanned(raw: string | null | undefined): boolean {
+  return safeTrim(raw) === 'unplanned';
 }
 
 export function normalizeSuiteRole(raw: string | null | undefined): MeasurementSuiteRole | null {
@@ -446,6 +452,7 @@ function summarizeChild(row: MeasurementGroupChildRow, role: MeasurementSuiteRol
     plannedPower: parseOptionalNumber(row.planned_power),
     planCheck: safeTrim(row.card_plan_check) || null,
     planMismatchFields: parsePlanCheckMismatchFields(row.card_plan_check),
+    planUnplanned: isPlanCheckUnplanned(row.card_plan_check),
     guardCatch15pt: parseOptionalNumber(row.guard_catch_15pt),
     sampleSeed:
       row.sample_seed !== null && row.sample_seed !== undefined && String(row.sample_seed).trim()
@@ -810,8 +817,10 @@ export function combineGroupVerdicts(input: {
     );
   }
 
-  // WP0.6: a value run that doesn't match its pre-registered plan can't approve, whatever it read.
-  if (valueChild.planMismatchFields.length > 0) {
+  // v3.7: a value run with no pre-registered claim is not a planned measurement; it can't approve, whatever it read.
+  if (valueChild.planUnplanned) {
+    blockingReasons.push('Not a planned measurement: the value suite run has no pre-registered claim');
+  } else if (valueChild.planMismatchFields.length > 0) {
     blockingReasons.push(
       `Value suite (${valueChild.runId}) doesn't match its pre-registered plan (${valueChild.planMismatchFields.join(', ')})`
     );

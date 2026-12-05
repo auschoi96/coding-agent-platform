@@ -2614,7 +2614,12 @@ describe('WP0.6 plan record in the profile edit payload', () => {
       alpha: 0.05,
       sizing_seed: 20261203,
       sample_seed: '6026-12-04-seed',
-      frame: { field: 'started_at', requester_type: 'USER', start: '2026-12-01T00:00:00Z', end: '2026-12-04T00:00:00Z' },
+      frame: {
+        field: 'started_at',
+        requester_type: 'USER',
+        start: '2026-12-01T00:00:00Z',
+        end: '2026-12-04T00:00:00Z',
+      },
       checker_version: null,
       judge_version: null,
       planned_tasks: 40,
@@ -2631,7 +2636,12 @@ describe('WP0.6 plan record in the profile edit payload', () => {
     const parsed = parseEditEvalSuiteJson(
       JSON.stringify({
         suite_name: 'value-random-16',
-        profile: { margin: 0.08, margin_rationale: 'Pre-registered 8-point value bound.', suite_role: 'value', plan_record: planRecord },
+        profile: {
+          margin: 0.08,
+          margin_rationale: 'Pre-registered 8-point value bound.',
+          suite_role: 'value',
+          plan_record: planRecord,
+        },
       })
     );
     expect(parsed.payload.profile?.plan_record).toEqual(planRecord);

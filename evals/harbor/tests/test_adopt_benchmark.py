@@ -619,7 +619,7 @@ def test_readopting_as_value_after_the_plain_adoption_is_applied_needs_overwrite
     tree = kit_changes.read_tree(installed, "prod")
     (installed / "INPUTS").write_bytes(kit_changes.manifest(tree))
     applied_digest = kit_changes.digest(tree)
-    export, plan = _value_inputs(tmp_path)
+    export, plan = _wp06_inputs(tmp_path, _wp06_record())
     kwargs = dict(
         gen_dir=gen_dir, installed=installed, release=release, env="prod", base_release=base_release, task_repo="custom",
         task_slug="val-task", suite_name="org-val", work_type="billing", margin=0.10, installed_digest=applied_digest,
@@ -631,25 +631,6 @@ def test_readopting_as_value_after_the_plain_adoption_is_applied_needs_overwrite
     prof = gate.load_profile(tmp_path / "out-value" / "files" / "evals" / "harbor" / "envs" / "prod" / "suites" / "org-val.profile.yaml")
     assert prof["suite_role"] == "value"
     assert prof["sample_manifest"]["seed"] == "6026-12-04-seed"
-
-
-def test_value_plan_record_passes_through_from_the_plan_to_the_profile(tmp_path: Path) -> None:
-    """A plan's plan_record reaches the value profile unchanged (from profile_fields or the plan's top level); the gate validates it, not this step."""
-    export, plan = _value_inputs(tmp_path)
-    record = {"measure": "resolve rate", "claim": "no worse by 8 points", "smallest_change": 0.05}
-    doc = json.loads(plan.read_text(encoding="utf-8"))
-    doc["profile_fields"]["plan_record"] = record
-    plan.write_text(json.dumps(doc), encoding="utf-8")
-    assert ab._resolve_value_profile_inputs(export, plan, "org-val")["plan_record"] == record
-
-    doc["profile_fields"].pop("plan_record")
-    doc["plan_record"] = record
-    plan.write_text(json.dumps(doc), encoding="utf-8")
-    assert ab._resolve_value_profile_inputs(export, plan, "org-val")["plan_record"] == record
-
-    doc.pop("plan_record")
-    plan.write_text(json.dumps(doc), encoding="utf-8")
-    assert ab._resolve_value_profile_inputs(export, plan, "org-val")["plan_record"] is None
 
 
 def test_build_value_suite_profile_carries_a_plan_record_only_when_given() -> None:
@@ -694,7 +675,7 @@ def _wp06_inputs(tmp_path: Path, record: dict, *, manifest_over: dict | None = N
 def test_wp06_plan_record_flows_through_value_adopt_into_the_profile(tmp_path: Path) -> None:
     record = _wp06_record()
     export, plan = _wp06_inputs(tmp_path, record)
-    inputs = ab._resolve_value_profile_inputs(export, plan)
+    inputs = ab._resolve_value_profile_inputs(export, plan, "org-val")
     assert inputs["plan_record"] == record
 
     suite_dir_root = tmp_path / "edited"
@@ -730,7 +711,7 @@ def test_wp06_value_adopt_refuses_a_draw_made_under_another_plan(tmp_path: Path,
         del doc["sample_manifest"]["pre_registration_digest"]
         export.write_text(json.dumps(doc), encoding="utf-8")
     with pytest.raises(ValueError, match=expected):
-        ab._resolve_value_profile_inputs(export, plan)
+        ab._resolve_value_profile_inputs(export, plan, "org-val")
 
 
 def test_wp06_value_adopt_refuses_an_edited_plan_record(tmp_path: Path) -> None:
@@ -738,7 +719,7 @@ def test_wp06_value_adopt_refuses_an_edited_plan_record(tmp_path: Path) -> None:
     record["margin"] = 0.12
     export, plan = _wp06_inputs(tmp_path, record, digest=_wp06_record()["draw_hash"])
     with pytest.raises(ValueError, match="draw_hash does not match"):
-        ab._resolve_value_profile_inputs(export, plan)
+        ab._resolve_value_profile_inputs(export, plan, "org-val")
 
 
 def test_wp06_value_adopt_without_a_plan_record_is_refused_and_names_the_planner_flags(tmp_path: Path) -> None:
@@ -749,7 +730,7 @@ def test_wp06_value_adopt_without_a_plan_record_is_refused_and_names_the_planner
     del doc["profile_fields"]["plan_record"]
     plan.write_text(json.dumps(doc), encoding="utf-8")
     with pytest.raises(ValueError, match="needs its plan record") as excinfo:
-        ab._resolve_value_profile_inputs(export, plan)
+        ab._resolve_value_profile_inputs(export, plan, "org-val")
     for flag in ("--calibration-counts", "--sample-manifest", "--sample-seed", "--frame-start", "--frame-end"):
         assert flag in str(excinfo.value)
 
@@ -764,7 +745,7 @@ def test_wp06_a_safe_claim_value_suite_adopts_without_a_target_gain(tmp_path: Pa
     doc = json.loads(plan.read_text(encoding="utf-8"))
     del doc["profile_fields"]["target_gain"]
     plan.write_text(json.dumps(doc), encoding="utf-8")
-    inputs = ab._resolve_value_profile_inputs(export, plan)
+    inputs = ab._resolve_value_profile_inputs(export, plan, "org-val")
     assert inputs["target_gain"] is None
     suite_root = tmp_path / "edited"
     ab._update_suite_files(

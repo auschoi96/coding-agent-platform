@@ -1368,6 +1368,8 @@ def test_wp06_plan_check_labels_read_the_record_the_profile_and_the_run_judged()
                                   achieved_tasks=40)["card.plan_check"] == "mismatch:seed"
     assert gate.plan_check_labels(profile, claim="better", attempts=None, achieved_tasks=40)["card.plan_check"] == "mismatch:attempts"
     assert gate.plan_check_labels({"margin": 0.08}, claim="better", attempts="5", achieved_tasks=40) == {"card.plan_check": "none"}
+    assert gate.plan_check_labels(profile, claim=None, attempts="5", achieved_tasks=40) == {
+        "card.plan_check": "unplanned", "card.planned_power": "0.85"}
     assert "card.plan_check" in gate.CARD_LABEL_KEYS
 
 

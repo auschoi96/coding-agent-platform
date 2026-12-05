@@ -1872,3 +1872,21 @@ def test_generate_and_prove_records_the_attempts_outcome_in_each_example_folder(
     assert recorded["outcome"] == "gen_fail"
     assert recorded["status"] == "failed_generation"
     assert recorded["primary_example_id"] == "ex-gen" and recorded["gen_id"] == "gen-1" and recorded["task_slug"] == "fix-parser"
+
+
+def test_generate_and_prove_records_a_crash_as_a_gen_fail_so_it_counts_in_the_yield_and_still_raises(tmp_path):
+    vol = tmp_path / "benchmark_sessions"
+    vol.mkdir()
+    _make_example(vol, "ex-crash", label="good")
+
+    def crashing_runner(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+        raise RuntimeError("runner exploded")
+
+    with pytest.raises(RuntimeError, match="runner exploded"):
+        bg.generate_and_prove(
+            volume_root=vol, code_dir=HARBOR_DIR, primary_example_id="ex-crash", example_ids=["ex-crash"], gen_id="gen-1",
+            task_slug="fix-parser", model="anthropic/cat.cap_gateway.coding_default", trial_secret="s", trial_client_id="c",
+            developer_settings="/dev/null", runner=crashing_runner,
+        )
+    recorded = json.loads((vol / "ex-crash" / "generation_outcomes" / "ex-crash.gen-1.json").read_text(encoding="utf-8"))
+    assert recorded["outcome"] == "gen_fail" and recorded["status"] == "failed_generation"

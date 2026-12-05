@@ -23,6 +23,7 @@ if str(HARBOR_ROOT) not in sys.path:
 
 import gate  # noqa: E402
 from cap_harbor import draft_change, plain_yaml  # noqa: E402
+from conftest import synthetic_plan_record  # noqa: E402
 
 CHANGES_PY_SRC = REPO_ROOT / "ops" / "cap_kit_ops" / "changes.py"
 CODING_AGENT_CONFIG_PY_SRC = REPO_ROOT / "ops" / "cap_kit_ops" / "coding_agent_config.py"
@@ -7751,7 +7752,8 @@ def test_draft_change_main_adopt_prints_retention_notice(
 # Blocker 1: the cap-draft-change adopt path takes the value export and value plan from the sessions volume, so a value suite is drafted
 # by the Job, with no local CLI.
 
-VALUE_PLAN_DIGEST = hashlib.sha256(b"value-plan-fixture").hexdigest()
+VALUE_RECORD = synthetic_plan_record(sample_seed="2026-12-03-seed")
+VALUE_PLAN_DIGEST = VALUE_RECORD["draw_hash"]
 
 
 def _write_value_inputs(sessions_vol: Path, *, suite: str = "own-work") -> tuple[Path, Path]:
@@ -7762,6 +7764,7 @@ def _write_value_inputs(sessions_vol: Path, *, suite: str = "own-work") -> tuple
         "sample_manifest": {
             "seed": "2026-12-03-seed", "draw_count": 1, "selection_rule": "uniform_without_replacement_by_rank",
             "window_start": "2026-12-01T00:00:00Z", "window_end": "2026-12-04T00:00:00Z", "eligible_population_digest": "6" + "a" * 63,
+            "pre_registration_digest": VALUE_PLAN_DIGEST,
         },
     }), encoding="utf-8")
     plan = sessions_vol / "value_plans" / suite / "plan.json"
@@ -7770,7 +7773,7 @@ def _write_value_inputs(sessions_vol: Path, *, suite: str = "own-work") -> tuple
         "job": "decide", "preview_only": False, "suite_name": suite,
         "profile_fields": {
             "anchors": [], "margin": 0.08, "margin_rationale": "Pre-registered 8-point value bound.", "target_gain": 0.05,
-            "power": 0.80, "suite_role": "value", "pre_registration_digest": VALUE_PLAN_DIGEST,
+            "power": 0.80, "suite_role": "value", "pre_registration_digest": VALUE_PLAN_DIGEST, "plan_record": VALUE_RECORD,
         },
     }), encoding="utf-8")
     return export, plan

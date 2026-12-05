@@ -527,7 +527,8 @@ def check_launch_record(
     window_end: str | None,
     achieved_tasks: int,
 ) -> dict[str, Any]:
-    """Compare a judged run with its launch record. `plan_check` is `mismatch:<fields>` (fields from PLAN_MISMATCH_ORDER; any one refuses),
+    """Compare a judged run with its launch record. `plan_check` is `unplanned` when the run carries no pre-registered claim (a calibration,
+    self-vs-self or a direct run-now: not a planned measurement), else `mismatch:<fields>` (fields from PLAN_MISMATCH_ORDER; any one refuses),
     else `short:<achieved>/<planned>` (fewer tasks judged than planned), else `ok:<achieved>/<planned>`; `none` when there is no record.
     The planned detection chance stays on card.planned_power; the achieved count is only ever reported here."""
     if record is None:
@@ -535,7 +536,7 @@ def check_launch_record(
     mismatch = []
     if measure != record.get("measure"):
         mismatch.append("measure")
-    if claim != record.get("claim"):
+    if claim and claim != record.get("claim"):
         mismatch.append("claim")
     margin_ok = _is_unit_number(margin) and _is_unit_number(record.get("margin")) and float(margin) == float(record["margin"])
     if not margin_ok:
@@ -554,7 +555,9 @@ def check_launch_record(
         mismatch.append("record")
     mismatch = [field for field in PLAN_MISMATCH_ORDER if field in mismatch]
     planned = record.get("planned_tasks")
-    if mismatch:
+    if not claim:
+        label = "unplanned"
+    elif mismatch:
         label = "mismatch:" + ",".join(mismatch)
     elif isinstance(planned, int) and achieved_tasks < planned:
         label = f"short:{achieved_tasks}/{planned}"

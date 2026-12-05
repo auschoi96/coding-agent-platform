@@ -1394,6 +1394,12 @@ resources:
           default: "0.80"
         - name: k
           default: "5"
+        - name: sample_seed
+          default: ""
+        - name: frame_start
+          default: ""
+        - name: frame_end
+          default: ""
         - name: value_plan_path
           default: ""
       environments:
@@ -1421,6 +1427,9 @@ resources:
               - --margin-rationale={{job.parameters.margin_rationale}}
               - --power={{job.parameters.power}}
               - --k={{job.parameters.k}}
+              - --sample-seed={{job.parameters.sample_seed}}
+              - --frame-start={{job.parameters.frame_start}}
+              - --frame-end={{job.parameters.frame_end}}
               - --out={{job.parameters.value_plan_path}}
               - --trials-table=${var.catalog}.cap_evals.harbor_trials
               - --integrity-table=${var.catalog}.cap_evals.harbor_integrity
