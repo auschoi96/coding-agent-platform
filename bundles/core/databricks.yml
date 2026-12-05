@@ -39,6 +39,9 @@ variables:
   assistant_requests_per_minute:
     description: Per-user request limit on the admin assistant model service (cap_gateway.cap_assistant).
     default: 30
+  judge_requests_per_minute:
+    description: Request limit for cap-eval on the report-only judge model service (cap_gateway.cap_judge).
+    default: 30
 
 targets:
   dev:

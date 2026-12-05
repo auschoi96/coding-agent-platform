@@ -509,9 +509,18 @@ def test_skills_and_smart_defaults_and_kill_switch() -> None:
     bad_sd_asst["smart_defaults"]["tiers"][0]["recommended_model"] = "test_cat.cap_gateway.cap_assistant"
     assert any("cap_assistant" in e for e in _validate(bad_sd_asst))
 
-    # kill_switch allows cap_assistant, rejects unknown
+    # kill_switch allows cap_assistant and cap_judge, rejects unknown
     assert _validate(_valid_cfg(), kill_switch_services=["cap_assistant", "coding_fast"]) == []
+    assert _validate(
+        _valid_cfg(),
+        defined_model_services={"coding_default", "coding_fast", "coding_codex", "coding_opus", "cap_assistant", "cap_judge"},
+        kill_switch_services=["cap_judge"],
+    ) == []
     assert any("kills nothing" in e for e in _validate(_valid_cfg(), kill_switch_services=["bogus"]))
+    # cap_judge rejected in developer coding-agent-config.json
+    bad_judge = copy.deepcopy(cfg)
+    bad_judge["enabled_agents"][0]["config"]["models"]["model_services"].append("test_cat.cap_gateway.cap_judge")
+    assert any("cap_judge" in e for e in _validate(bad_judge))
 
 
 def test_cli_validates_real_repo_dev(capsys: pytest.CaptureFixture[str]) -> None:
@@ -581,12 +590,13 @@ def test_source_drift_pins_v1_through_v5() -> None:
     })
     assert cac.CODEX_DEFAULT_MODEL_KEYS == frozenset({"default_model"})
 
-    # V5: KIT_DEFAULT_MODEL_SERVICES matches bundles/core/resources/model_services.yml minus ADMIN_ONLY_MODEL_SERVICES
+    # V5: KIT_DEFAULT_MODEL_SERVICES matches bundles/core/resources/model_services.yml minus ADMIN_ONLY + EVAL_ONLY services
     ms_doc = cac._load_yaml_file(REPO / "bundles" / "core" / "resources" / "model_services.yml")
     svc_map = ms_doc["resources"]["model_services"]
     svc_names = frozenset(str(v.get("model_service_id") or k) for k, v in svc_map.items())
     assert cac.ADMIN_ONLY_MODEL_SERVICES == frozenset({"cap_assistant"})
-    assert cac.KIT_DEFAULT_MODEL_SERVICES == svc_names - cac.ADMIN_ONLY_MODEL_SERVICES
+    assert cac.EVAL_ONLY_MODEL_SERVICES == frozenset({"cap_judge"})
+    assert cac.KIT_DEFAULT_MODEL_SERVICES == svc_names - cac.ADMIN_ONLY_MODEL_SERVICES - cac.EVAL_ONLY_MODEL_SERVICES
     # extra_model_services undefined in bundles/core fails
     assert any("doesn't create" in e for e in _validate(_valid_cfg(), extra_model_services=["not_defined_in_core"]))
 

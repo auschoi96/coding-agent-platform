@@ -638,6 +638,7 @@ function parseStructuredKindList(raw: string | null | undefined): string[] {
 const V32_INCOMPLETE_KINDS = new Set([
   'awaiting_integrity_review',
   'expired_integrity_review',
+  'judge_flagged_integrity_review',
   'hack',
   'crash',
   'trial_gap',
@@ -734,6 +735,13 @@ export function evaluateLinkedVerdictBlock(
         message: `eval run ${runId} is awaiting integrity review (${displayReason}): resolve the Integrity Review queue item for those trial(s), then re-gate by repairing the gate task before approving`,
         nextAction:
           'Resolve the Integrity Review queue item for the flagged trial(s), repair the gate task to re-gate, then retry Approve.',
+      };
+    }
+    if (incompleteKinds.includes('judge_flagged_integrity_review')) {
+      return {
+        message: `eval run ${runId} has trial(s) flagged by a judge awaiting human integrity review (${displayReason}): resolve the Integrity Review queue item as a human, then re-gate by repairing the gate task before approving`,
+        nextAction:
+          'Review and resolve the judge-flagged Integrity Review queue item as a human, repair the gate task to re-gate, then retry Approve.',
       };
     }
     if (incompleteKinds.includes('crash')) {

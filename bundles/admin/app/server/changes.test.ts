@@ -1262,6 +1262,24 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
           expect(inserted()).toHaveLength(0);
         });
 
+        it('blocks (409) when card.verdict = incomplete and card.incomplete_kinds contains judge_flagged_integrity_review', async () => {
+          mockGateRow([
+            'incomplete',
+            null,
+            '2026-12-04 19:00:00',
+            JSON.stringify(['incomplete: judge flagged integrity review (1 trial: t-judge-1) — awaiting human review']),
+            'incomplete',
+            null,
+            'judge_flagged_integrity_review',
+          ]);
+          const res = await approve('job-e9');
+          expect(res.status).toBe(409);
+          expect((res.body as { error: string }).error).toBe(
+            'eval run job-e9 has trial(s) flagged by a judge awaiting human integrity review (incomplete: judge flagged integrity review (1 trial: t-judge-1) — awaiting human review): resolve the Integrity Review queue item as a human, then re-gate by repairing the gate task before approving'
+          );
+          expect(inserted()).toHaveLength(0);
+        });
+
         it('fails closed (409) on legacy rows lacking card.verdict, broken lacking card.broken_kinds, or incomplete lacking card.incomplete_kinds', async () => {
           // Legacy row with no card.verdict
           mockGateRow(['improvement', null, '2026-11-01 10:00:00', '[]', null, null, null]);
