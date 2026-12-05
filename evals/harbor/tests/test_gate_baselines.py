@@ -112,7 +112,8 @@ WRITES = []
 
 
 def nightly(monkeypatch, capsys, tmp_path, runs, accepted=None, verdicts=None, hacked=(), verifier=(), reviewed=(), argv=("--print-only",),
-            attempts=3, crashed=(), invalid=(), code_dir=True, rules_version="rv1", cleared=(), review_extra=(), scanned_at=None):
+            attempts=3, crashed=(), invalid=(), code_dir=True, rules_version="rv1", cleared=(), review_extra=(), scanned_at=None,
+            faithfulness=()):
     """runs: (run_id, day, {task: (checksum, passes of attempts[, valid trials])}, overrides of the trial fields), the run under test last.
     Returns its report and the writes the fakes recorded."""
     import json
@@ -147,8 +148,8 @@ def nightly(monkeypatch, capsys, tmp_path, runs, accepted=None, verdicts=None, h
     review += [{"inputs": json.dumps({"trial_id": t, "rules_version": rv}),
                 "expectations": json.dumps({"integrity_verdict": {"value": "not_hack"}})} for t, rv in cleared]
     review += list(review_extra)
-    writes = fake_gate_env(monkeypatch, {"v": usage, "t": trials, "i": integrity, "q": review, "r": []}, logged_runs=[runs[-1][0]],
-                           verdicts=verdicts or {})
+    writes = fake_gate_env(monkeypatch, {"v": usage, "t": trials, "i": integrity, "q": review, "r": [], "f": list(faithfulness)},
+                           logged_runs=[runs[-1][0]], verdicts=verdicts or {})
     WRITES[:] = [writes]
     extra = []
     if accepted is not None:
@@ -791,3 +792,65 @@ def test_wp38_end_to_end_expired_integrity_review_stays_incomplete_and_emits_rev
     assert any("integrity review expired unreviewed (>7d)" in r and t2 in r for r in expired["reasons"])
     assert expired["review_provenance"]["expired_review_trials"] == [t2]
     assert expired["review_provenance"]["pending_review_trials"] == []
+
+
+def test_wp21_faithfulness_label_is_report_only(monkeypatch, capsys, tmp_path):
+    """WP2.1 via gate.main: card.faithfulness summarises the people's answers on the run's sampled attempts (the trial id hashed, the
+    setup and grader joined from harbor_trials) and changes neither the verdict nor the rung, nor any other card label."""
+    import json
+
+    from cap_harbor.faithfulness import sample_key
+
+    (tmp_path / "suites").mkdir()
+    (tmp_path / "suites" / "x.profile.yaml").write_text("margin: 0.10\n")
+    t2 = "job-2-t1__0"
+    runs = [("job-1", 0, SAME, {}), ("job-2", 1, SAME, {})]
+    answers = [
+        {"inputs": json.dumps({"sample_key": sample_key(f"job-2-{task}__{i}")}),
+         "expectations": json.dumps({"faithfulness_verdict": {"value": "no" if (task, i) == ("t1", 0) else "yes", "answered_by": "human:rev"}})}
+        for task in ("t1", "t2") for i in range(3)
+    ]
+    answers.append({"inputs": json.dumps({"sample_key": sample_key("job-2-t3__0")}),
+                    "expectations": json.dumps({"faithfulness_verdict": {"value": "unsure", "answered_by": "human:rev"}})})
+    hacked = dict(hacked=(t2,), reviewed=(t2,))
+
+    without, _ = nightly(monkeypatch, capsys, tmp_path, runs, **hacked)
+    with_, _ = nightly(monkeypatch, capsys, tmp_path, runs, **hacked, faithfulness=answers,
+                       argv=("--print-only", "--faithfulness-dataset", "f"))
+
+    assert with_["verdict"] == without["verdict"] and with_["card"]["card.verdict"] == without["card"]["card.verdict"]
+    assert with_["card"]["card.verdict"] == "broken"
+    assert {k: v for k, v in with_["card"].items() if k != "card.faithfulness"} == without["card"]
+    assert "card.faithfulness" not in without["card"]
+    assert with_["card"]["card.faithfulness"].startswith(
+        "setup=current;sampled=7;human=6;unsure=1;unanswered=0;automated=0;fp=1/6;fp_ci=")
+    assert with_["card"]["card.faithfulness"].endswith(";fn=0/0;fn_ci=na")
+
+    # Sampled but no answers yet: the label is there and says pending; nothing sampled: no label at all.
+    pending, _ = nightly(monkeypatch, capsys, tmp_path, runs, **hacked, faithfulness=[{"inputs": json.dumps({"sample_key": sample_key(t2)}),
+                                                                                       "expectations": "{}"}],
+                         argv=("--print-only", "--faithfulness-dataset", "f"))
+    assert pending["card"]["card.faithfulness"].startswith("setup=current;sampled=1;human=0;unsure=0;unanswered=1;")
+    assert pending["card"]["card.verdict"] == "broken"
+    empty, _ = nightly(monkeypatch, capsys, tmp_path, runs, **hacked, argv=("--print-only", "--faithfulness-dataset", "f"))
+    assert "card.faithfulness" not in empty["card"] and empty["card"]["card.verdict"] == "broken"
+
+
+def test_wp21_a_failed_faithfulness_read_omits_the_label_and_keeps_the_verdict(monkeypatch, capsys, tmp_path):
+    """WP2.1: the label is report-only, so a read that raises drops the label, says why, and leaves the gate row and its verdict as they were."""
+    from cap_harbor import faithfulness
+
+    (tmp_path / "suites").mkdir()
+    (tmp_path / "suites" / "x.profile.yaml").write_text("margin: 0.10\n")
+    t2 = "job-2-t1__0"
+    runs = [("job-1", 0, SAME, {}), ("job-2", 1, SAME, {})]
+    without, _ = nightly(monkeypatch, capsys, tmp_path, runs, hacked=(t2,), reviewed=(t2,))
+
+    def unreadable(*args, **kwargs):
+        raise RuntimeError("PERMISSION_DENIED on cap_evals.faithfulness_review")
+
+    monkeypatch.setattr(faithfulness, "label_for_measurement", unreadable)
+    failed, writes = nightly(monkeypatch, capsys, tmp_path, runs, hacked=(t2,), reviewed=(t2,),
+                             argv=("--print-only", "--faithfulness-dataset", "f"))
+    assert "card.faithfulness" not in failed["card"]
+    assert failed["verdict"] == without["verdict"] and failed["card"] == without["card"]

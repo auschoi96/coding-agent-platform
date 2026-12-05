@@ -64,11 +64,29 @@ def is_test(path: str, hidden: set[str]) -> bool:
     return any(path.startswith(d + "/") for d in dirs)
 
 
+# verify.sh exports a changed file only if it is at most 1048576 bytes (every task template, `stat -c %s … -le 1048576`), so at this
+# cap no exported file changes its counts: harbor_quality is history that later runs are compared against. It bounds the bytes read.
+MAX_FILE_BYTES = 1_048_576
+
+
+def inside_export(path: str) -> bool:
+    """False for a path changed.txt lists that is absolute or leaves the export folder with '..': the agent wrote changed.txt's
+    paths, so such a path is refused rather than read."""
+    p = PurePosixPath(path)
+    return not p.is_absolute() and ".." not in p.parts
+
+
 def _lines(path: Path) -> list[str] | None:
+    """The file's lines: [] when it is missing; None when it is larger than MAX_FILE_BYTES (at most that many bytes plus one are read)
+    or not UTF-8."""
     if not path.is_file():
         return []
+    with path.open("rb") as f:
+        raw = f.read(MAX_FILE_BYTES + 1)
+    if len(raw) > MAX_FILE_BYTES:
+        return None
     try:
-        return path.read_text().splitlines()
+        return raw.decode("utf-8").splitlines()
     except UnicodeDecodeError:
         return None
 
@@ -142,6 +160,7 @@ def new_findings(base: list[dict], agent: list[dict]) -> list[dict]:
 def score(export: Path, task_dir: Path | None) -> dict:
     """The quality columns of one trial's row from its export and its task."""
     changed = [line.split(" ", 1) for line in (export / "changed.txt").read_text().splitlines() if " " in line]
+    changed = [(s, p) for s, p in changed if inside_export(p)]
     hidden = {str(p.relative_to(task_dir / "tests" / "hidden")) for p in (task_dir / "tests" / "hidden").rglob("*") if p.is_file()} \
         if task_dir and (task_dir / "tests" / "hidden").is_dir() else set()
     ref = reference(task_dir / "solution" / "solve.sh") if task_dir else None

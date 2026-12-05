@@ -769,7 +769,7 @@ def _ast_check_automated_expectation_writers(source: str, filename: str, module_
     expectation without an explicit `rule:`, `expiry_default`, or `judge:` `answered_by` stamp."""
     import ast
 
-    review_questions = {"integrity_verdict", "offline_testable", "session_outcome", "session_issue"}
+    review_questions = {"integrity_verdict", "offline_testable", "session_outcome", "session_issue", "faithfulness_verdict"}
     tree = ast.parse(source, filename=filename)
     problems: list[str] = []
 

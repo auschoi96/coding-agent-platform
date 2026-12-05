@@ -391,6 +391,9 @@ resources:
               - ${var.catalog}.cap_evals.harbor_integrity
               - --review-dataset
               - ${var.catalog}.cap_evals.integrity_review
+              # Report only (WP2.1): card.faithfulness summarises the people's answers on the run's measurement; no verdict reads it.
+              - --faithfulness-dataset
+              - ${var.catalog}.cap_evals.faithfulness_review
               - --trigger
               - "{{job.trigger.type}}"
               - --experiment
@@ -1014,6 +1017,67 @@ resources:
               - "{{job.parameters.end}}"
               - --generation-outcomes
               - "{{job.parameters.generation_outcomes}}"
+
+    cap_faithfulness_sample:
+      name: cap-faithfulness-sample
+      email_notifications: *on_failure_email
+      description: >-
+        Report only (WP2.1): after a measurement, samples its graded attempts in cells (each setup x grader pass or fail; 20 per cell by default,
+        seeded) and queues each sampled attempt's task instruction and change, blind to the setup and the grader's verdict, in the eval
+        experiment's review queue faithfulness-review (evals/harbor/cap_harbor/faithfulness.py). The people's answers are stored as records of
+        cap_evals.faithfulness_review; a gate run made after they are in (a repair of the run's gate task with its job_parameters passed explicitly, or a later gate of the comparison)
+        reads them into card.faithfulness. Manual only; it never changes a verdict. Pass dry_run=true to see the sample and its shortfall
+        without queueing anything.
+      run_as:
+        service_principal_name: ${var.eval_application_id}
+      max_concurrent_runs: 1
+      parameters:
+        - name: run_id
+          default: ""
+        - name: per_cell
+          default: "20"
+        - name: seed
+          default: ""
+        - name: pool_run_ids
+          default: ""
+        - name: dry_run
+          default: "false"
+      environments:
+        - environment_key: review
+          spec: *review_env
+      tasks:
+        - task_key: sample
+          environment_key: review
+          max_retries: 0
+          disable_auto_optimization: true
+          timeout_seconds: 1800
+          python_wheel_task:
+            package_name: cap_kit_evals
+            entry_point: run
+            parameters:
+              - evals/harbor/cap_harbor/faithfulness.py
+              - --run-id
+              - "{{job.parameters.run_id}}"
+              - --trials-table
+              - ${var.catalog}.cap_evals.harbor_trials
+              - --volume
+              - /Volumes/${var.catalog}/cap_evals/harbor_runs
+              - --code-dir
+              - "@kit/evals/harbor"
+              - --dataset
+              - ${var.catalog}.cap_evals.faithfulness_review
+              - --experiment
+              - ${var.kit_folder}/cap-evals
+              - --reviewers
+              - ${var.integrity_reviewers}
+              - --per-cell
+              - "{{job.parameters.per_cell}}"
+              - --seed
+              - "{{job.parameters.seed}}"
+              - --pool-run-ids
+              - "{{job.parameters.pool_run_ids}}"
+              - --dry-run
+              - "{{job.parameters.dry_run}}"
 
     cap_benchmark_retention:
       name: cap-benchmark-retention

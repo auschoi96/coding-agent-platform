@@ -788,14 +788,16 @@ def enqueue_value_sample_batched(
     batch_size: int = VALUE_SAMPLE_QUEUE_BATCH,
     rq=None,
     queue_for_fn=None,
+    key: str = "session_id",
+    questions=VALUE_SAMPLE_QUESTIONS,
 ) -> tuple[int, int, list[tuple[str, str, int]]]:
-    """Merge `records` into `dataset` once and queue all `wanted` session IDs in rank order across batches.
+    """Merge `records` into `dataset` once and queue all `wanted` keys (`inputs[key]`) in rank order across batches.
 
     Databricks Review Queues enforce a 150-item cap (`429 RESOURCE_EXHAUSTED`, `docs/evidence/m16-review-queue.md`),
     so a large value draw (e.g. 200 sessions) cannot fit in a single queue call. This helper chunks adds into
     `<= batch_size` slices and, whenever a queue refuses with `RESOURCE_EXHAUSTED`, spills remaining items to
     overflow queues (`<base_queue_name>-batch-2`, `<base_queue_name>-batch-3`, ...) sharing the same dataset and
-    `VALUE_SAMPLE_QUESTIONS`.
+    `questions` (default `VALUE_SAMPLE_QUESTIONS`; the faithfulness check passes its own).
     """
     if batch_size <= 0:
         raise ValueError(f"batch_size must be positive, got {batch_size}")
@@ -806,10 +808,10 @@ def enqueue_value_sample_batched(
 
     dataset = dataset.merge_records(records)
     want = set(wanted)
-    picked = [rec for _, rec in dataset.to_df().iterrows() if rec["inputs"].get("session_id") in want]
+    picked = [rec for _, rec in dataset.to_df().iterrows() if rec["inputs"].get(key) in want]
     picked.sort(key=lambda rec: (
         rec["inputs"].get("sample_rank") if isinstance(rec["inputs"].get("sample_rank"), int) else 10**9,
-        str(rec["inputs"].get("session_id") or ""),
+        str(rec["inputs"].get(key) or ""),
     ))
     ids = [rec["dataset_record_id"] for rec in picked]
     if not ids:
@@ -819,7 +821,7 @@ def enqueue_value_sample_batched(
     queues_used: list[tuple[str, str, int]] = []
     batch_num = 1
     current_name = base_queue_name
-    current_qid = queue_for_fn(experiment_id, reviewers, name=current_name, questions=VALUE_SAMPLE_QUESTIONS)
+    current_qid = queue_for_fn(experiment_id, reviewers, name=current_name, questions=questions)
     current_added = 0
     idx = 0
     chunk_limit = batch_size
@@ -853,7 +855,7 @@ def enqueue_value_sample_batched(
             print(
                 f"queue spill -> {current_name} (chunk_size={len(chunk)}, remaining={len(ids) - idx}, reason=429 RESOURCE_EXHAUSTED)"
             )
-            current_qid = queue_for_fn(experiment_id, reviewers, name=current_name, questions=VALUE_SAMPLE_QUESTIONS)
+            current_qid = queue_for_fn(experiment_id, reviewers, name=current_name, questions=questions)
             current_added = 0
             chunk_limit = batch_size
 
