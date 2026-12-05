@@ -160,7 +160,7 @@ vi.mock('@/lib/kit', () => ({
   workspaceLink: (kit: { workspaceUrl?: string }, p: string) => `${kit.workspaceUrl ?? ''}${p}`,
 }));
 
-let mockRevalidateResult = true;
+let mockRevalidateResult: boolean | ((queryKey: string) => boolean) = true;
 const revalidateCalls: string[] = [];
 
 vi.mock('@/lib/swr-query', () => ({
@@ -178,7 +178,8 @@ vi.mock('@/lib/swr-query', () => ({
       ...base,
       revalidate: () => {
         revalidateCalls.push(queryKey);
-        return Promise.resolve(mockRevalidateResult);
+        const ok = typeof mockRevalidateResult === 'function' ? mockRevalidateResult(queryKey) : mockRevalidateResult;
+        return Promise.resolve(ok);
       },
     };
   },
@@ -413,8 +414,9 @@ describe('UsageWorkbench (Kit §9.2 Usage)', () => {
     expect(errorHtml).toContain('Retry');
     expect(errorHtml).toContain('Unknown');
     expect(errorHtml).not.toContain('$0');
-    // Plain reason shown; raw backend error text stays off the page (4c should)
+    // Plain reason shown without duplicate prefix; raw backend error text stays off the page (4c should)
     expect(errorHtml).toContain('SQL warehouse');
+    expect(errorHtml).not.toContain('Gateway activity failed to load:');
     expect(errorHtml).not.toContain('RAW_SQL_BACKEND_ERR_991');
     expect(errorHtml).not.toContain('RAW_SQL_BACKEND_ERR_992');
     expect(errorHtml).not.toContain('cluster-xyz');
@@ -591,8 +593,23 @@ describe('UsageWorkbench (Kit §9.2 Usage)', () => {
       );
       expect(findByTestId(dom.container, 'usage-sidepanel-model')).not.toBeNull();
 
-      // Switch to Developers tab: next 30s tick fires ONLY 2 requests (service_usage_7d + fleet_active_1h) and FAILS -> stamp stays 06:00:30Z
+      // Switch to Developers tab: partial failure (stats fails, tab succeeds) -> stamp MUST NOT advance and notice reads "Latest refresh partly failed"
       clickNode(findByTestId(dom.container, 'usage-tab-developers'));
+      revalidateCalls.length = 0;
+      mockRevalidateResult = (key) => key !== 'service_usage_7d';
+      await act(async () => {
+        vi.advanceTimersByTime(30_000);
+        await Promise.resolve();
+      });
+      expect(revalidateCalls).toEqual(['service_usage_7d', 'fleet_active_1h']);
+      expect(findByTestId(dom.container, 'usage-freshness-label')?.getAttribute?.('title')).toBe(
+        '2026-12-05T06:00:30Z'
+      );
+      expect(findByTestId(dom.container, 'usage-freshness-label')?.textContent).toBe('Refreshed 30 seconds ago');
+      expect(dom.container.textContent).toContain('Latest refresh partly failed');
+      expect(findByTestId(dom.container, 'usage-sidepanel-model')).not.toBeNull();
+
+      // Next 30s tick: BOTH queries fail -> stamp STILL stays 06:00:30Z and notice reads "Latest refresh failed"
       revalidateCalls.length = 0;
       mockRevalidateResult = false;
       await act(async () => {
@@ -603,7 +620,6 @@ describe('UsageWorkbench (Kit §9.2 Usage)', () => {
       expect(findByTestId(dom.container, 'usage-freshness-label')?.getAttribute?.('title')).toBe(
         '2026-12-05T06:00:30Z'
       );
-      expect(findByTestId(dom.container, 'usage-freshness-label')?.textContent).toBe('Refreshed 30 seconds ago');
       expect(dom.container.textContent).toContain('Latest refresh failed');
       expect(findByTestId(dom.container, 'usage-sidepanel-model')).not.toBeNull();
 
@@ -630,7 +646,7 @@ describe('UsageWorkbench (Kit §9.2 Usage)', () => {
       expect(dom.container.textContent).toContain('Live (30s)');
       expect(revalidateCalls).toEqual(['service_usage_7d', 'fleet_active_1h']);
       expect(findByTestId(dom.container, 'usage-freshness-label')?.getAttribute?.('title')).toBe(
-        '2026-12-05T06:02:00Z'
+        '2026-12-05T06:02:30Z'
       );
 
       // 6. After 30 minutes -> Live turns off automatically with notice

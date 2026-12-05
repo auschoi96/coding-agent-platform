@@ -204,7 +204,7 @@ export function UsageWorkbench() {
     typeof document === 'undefined' ? true : document.visibilityState !== 'hidden'
   );
   const [lastRefreshSucceededAtMs, setLastRefreshSucceededAtMs] = useState<number | null>(null);
-  const [lastRefreshFailed, setLastRefreshFailed] = useState(false);
+  const [refreshStatus, setRefreshStatus] = useState<'ok' | 'partial' | 'failed'>('ok');
   const [isRevalidating, setIsRevalidating] = useState(false);
   const [clockNow, setClockNow] = useState(() => Date.now());
 
@@ -226,17 +226,20 @@ export function UsageWorkbench() {
 
   // Kit §9.2: Live refreshes only the stats query for the active time range plus the active tab's newest rows (1–2 queries/tick).
   // Daily chart, adoption, harness_versions, trace flags, and bundles stay on their normal SWR cadence.
-  const tickRevalidatorsRef = useRef<Array<(() => Promise<boolean>) | undefined>>([]);
+  const tickRevalidatorsRef = useRef<{
+    stats?: () => Promise<boolean>;
+    tab?: () => Promise<boolean>;
+  }>({});
   useEffect(() => {
-    const fns: Array<(() => Promise<boolean>) | undefined> = [
-      timeRange === '24h' ? gateway24h.revalidate : serviceUsage7d.revalidate,
-    ];
-    if (activeTab === 'sessions') {
-      fns.push(fastSessions.revalidate);
-    } else if (activeTab === 'developers') {
-      fns.push(active1h.revalidate);
-    }
-    tickRevalidatorsRef.current = fns;
+    tickRevalidatorsRef.current = {
+      stats: timeRange === '24h' ? gateway24h.revalidate : serviceUsage7d.revalidate,
+      tab:
+        activeTab === 'sessions'
+          ? fastSessions.revalidate
+          : activeTab === 'developers'
+            ? active1h.revalidate
+            : undefined,
+    };
   }, [
     active1h.revalidate,
     activeTab,
@@ -255,20 +258,34 @@ export function UsageWorkbench() {
   }, []);
 
   const triggerRefresh = useCallback(() => {
-    const fns = tickRevalidatorsRef.current.filter((fn): fn is () => Promise<boolean> => typeof fn === 'function');
-    if (fns.length === 0) return;
+    const { stats, tab } = tickRevalidatorsRef.current;
+    const tasks: Array<{ kind: 'stats' | 'tab'; fn: () => Promise<boolean> }> = [];
+    if (typeof stats === 'function') tasks.push({ kind: 'stats', fn: stats });
+    if (typeof tab === 'function') tasks.push({ kind: 'tab', fn: tab });
+    if (tasks.length === 0) return;
+
     setIsRevalidating(true);
-    void Promise.allSettled(fns.map((fn) => fn())).then((results) => {
+    void Promise.allSettled(tasks.map((t) => t.fn())).then((results) => {
       if (!mountedRef.current) return;
-      const anySucceeded = results.some((r) => r.status === 'fulfilled' && r.value === true);
       setIsRevalidating(false);
-      if (anySucceeded) {
+      const outcomes = results.map((r) => r.status === 'fulfilled' && r.value === true);
+      const statsIdx = tasks.findIndex((t) => t.kind === 'stats');
+      const statsSucceeded = statsIdx >= 0 ? outcomes[statsIdx] : false;
+      const succeededCount = outcomes.filter(Boolean).length;
+
+      // Stamp "Refreshed" from the stats query only so failing stats never claim fresh totals.
+      if (statsSucceeded) {
         const now = Date.now();
         setLastRefreshSucceededAtMs(now);
         setClockNow(now);
-        setLastRefreshFailed(false);
+      }
+
+      if (succeededCount === tasks.length) {
+        setRefreshStatus('ok');
+      } else if (succeededCount > 0) {
+        setRefreshStatus('partial');
       } else {
-        setLastRefreshFailed(true);
+        setRefreshStatus('failed');
       }
     });
   }, []);
@@ -310,29 +327,13 @@ export function UsageWorkbench() {
   }, [liveEnabled]);
 
   const newestSucceededAtMs = useMemo(() => {
-    const candidates = [
-      serviceUsage7d.lastSucceededAt ?? null,
-      serviceDaily7d.lastSucceededAt ?? null,
-      gateway24h.lastSucceededAt ?? null,
-      harnessVersions.lastSucceededAt ?? null,
-      active1h.lastSucceededAt ?? null,
-      adoption30d.lastSucceededAt ?? null,
-      fastSessions.lastSucceededAt ?? null,
-      traceSessions.lastSucceededAt ?? null,
-      lastRefreshSucceededAtMs,
-    ].filter((ts): ts is number => typeof ts === 'number' && Number.isFinite(ts));
+    const statsSucceededAt =
+      timeRange === '24h' ? (gateway24h.lastSucceededAt ?? null) : (serviceUsage7d.lastSucceededAt ?? null);
+    const candidates = [statsSucceededAt, lastRefreshSucceededAtMs].filter(
+      (ts): ts is number => typeof ts === 'number' && Number.isFinite(ts)
+    );
     return candidates.length > 0 ? Math.max(...candidates) : null;
-  }, [
-    active1h.lastSucceededAt,
-    adoption30d.lastSucceededAt,
-    fastSessions.lastSucceededAt,
-    gateway24h.lastSucceededAt,
-    harnessVersions.lastSucceededAt,
-    lastRefreshSucceededAtMs,
-    serviceDaily7d.lastSucceededAt,
-    serviceUsage7d.lastSucceededAt,
-    traceSessions.lastSucceededAt,
-  ]);
+  }, [gateway24h.lastSucceededAt, lastRefreshSucceededAtMs, serviceUsage7d.lastSucceededAt, timeRange]);
 
   useEffect(() => {
     if (newestSucceededAtMs === null || !tabVisible) return;
@@ -780,9 +781,9 @@ export function UsageWorkbench() {
           <span data-testid="usage-freshness-label" title={lastSucceededUtc}>
             {freshnessLabel}
           </span>
-          {lastRefreshFailed && (
+          {refreshStatus !== 'ok' && (
             <span data-testid="usage-refresh-failed-note" className="text-danger">
-              Latest refresh failed
+              {refreshStatus === 'partial' ? 'Latest refresh partly failed' : 'Latest refresh failed'}
             </span>
           )}
           {liveTimedOut && (

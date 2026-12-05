@@ -36,6 +36,7 @@ vi.mock('@/lib/kit', () => ({
 
 import {
   buildSwrCacheKey,
+  parseAnalyticsQueryBody,
   SWR_ENTRY_PREFIX,
   SWR_KEY_PREFIX,
   useSwrAnalyticsQuery,
@@ -374,5 +375,38 @@ describe('useSwrAnalyticsQuery behavioural tests (H1-H6)', () => {
     expect(hook.current.lastSucceededAt).toBe(new Date('2026-12-05T06:00:30Z').getTime());
 
     hook.unmount();
+  });
+
+  it('parseAnalyticsQueryBody skips AppKit warehouse_status events and : heartbeat comments, and treats code/message-only SSE payloads as errors', () => {
+    const realStream = [
+      'data: {"type":"warehouse_status","status":{"state":"STARTING","elapsedMs":1200}}',
+      '',
+      ': heartbeat',
+      '',
+      'data: {"type":"warehouse_status","status":{"state":"RUNNING","elapsedMs":4500}}',
+      '',
+      ': heartbeat',
+      '',
+      'data: {"type":"result","data":[{"requests":42,"succeeded":40}]}',
+      '',
+    ].join('\n');
+    expect(parseAnalyticsQueryBody(realStream)).toEqual({
+      ok: true,
+      data: [{ requests: 42, succeeded: 40 }],
+    });
+
+    const codeOnlyErr = 'data: {"code":"WAREHOUSE_STOPPED"}\n\n';
+    expect(parseAnalyticsQueryBody(codeOnlyErr)).toEqual({
+      ok: false,
+      error: 'WAREHOUSE_STOPPED',
+      errorCode: 'WAREHOUSE_STOPPED',
+    });
+
+    const msgOnlyErr = 'data: {"message":"Statement timed out"}\n\n';
+    expect(parseAnalyticsQueryBody(msgOnlyErr)).toEqual({
+      ok: false,
+      error: 'Statement timed out',
+      errorCode: null,
+    });
   });
 });

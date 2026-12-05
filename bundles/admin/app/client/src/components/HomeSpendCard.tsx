@@ -376,7 +376,7 @@ export function HomeSpendCard({
             Gateway activity is unavailable. Retry above to reload.
           </p>
         ) : (
-          <KitBanner variant="risk" title={`Gateway activity failed to load: ${error}`} />
+          <KitBanner variant="risk" title={error} />
         )
       ) : loading ? (
         <div className="grid grid-cols-7 items-end gap-3 h-44 pt-4" role="status" aria-label="Loading daily activity">

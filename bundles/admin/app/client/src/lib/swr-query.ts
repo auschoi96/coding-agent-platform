@@ -68,8 +68,24 @@ function parseAnalyticsPayloadObject(parsed: unknown): ParsedAnalyticsResponse |
   }
   if (!parsed || typeof parsed !== 'object') return null;
   const rec = parsed as Record<string, unknown>;
-  if (rec.type === 'error' || (typeof rec.error === 'string' && rec.error.length > 0)) {
-    const error = typeof rec.error === 'string' && rec.error.trim() ? rec.error : 'Query failed';
+  if (rec.type === 'warehouse_status') {
+    return null;
+  }
+  const hasExplicitError = rec.type === 'error' || (typeof rec.error === 'string' && rec.error.trim().length > 0);
+  const hasCodeOrMessageError =
+    rec.type !== 'result' &&
+    !Array.isArray(rec.data) &&
+    ((typeof rec.message === 'string' && rec.message.trim().length > 0) ||
+      (typeof rec.code === 'string' && rec.code.trim().length > 0));
+  if (hasExplicitError || hasCodeOrMessageError) {
+    const error =
+      typeof rec.error === 'string' && rec.error.trim()
+        ? rec.error.trim()
+        : typeof rec.message === 'string' && rec.message.trim()
+          ? rec.message.trim()
+          : typeof rec.code === 'string' && rec.code.trim()
+            ? rec.code.trim()
+            : 'Query failed';
     const errorCode =
       typeof rec.errorCode === 'string' ? rec.errorCode : typeof rec.code === 'string' ? rec.code : null;
     return { ok: false, error, errorCode };
