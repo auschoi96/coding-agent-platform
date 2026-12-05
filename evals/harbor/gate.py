@@ -1914,7 +1914,7 @@ def main() -> None:
     p.add_argument("--faithfulness-dataset",
                    help="cap_evals.faithfulness_review; card.faithfulness summarises the people's answers on this run's measurement (report only)")
     p.add_argument("--known-answer-dir", default="",
-                   help="Volume folder holding deterministic known-answer reports (<dir>/<suite_digest>/report.json) for card.known_answer (report only)")
+                   help="cap-eval-only harbor_runs/_known_answer folder holding provenance-verified known-answer reports (<dir>/<suite_digest>/report.json) for card.known_answer (report only)")
     p.add_argument("--trigger", default="", help="The Job run's trigger type ({{job.trigger.type}}): periodic for the nightly canary")
     p.add_argument("--experiment", required=True)
     p.add_argument("--baseline-run-ids", default="", help="Space-separated run IDs; empty picks the last 3 unflagged runs in the slot, back to the newest accepted one")

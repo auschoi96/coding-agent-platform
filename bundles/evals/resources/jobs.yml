@@ -394,9 +394,10 @@ resources:
               # Report only (WP2.1): card.faithfulness summarises the people's answers on the run's measurement; no verdict reads it.
               - --faithfulness-dataset
               - ${var.catalog}.cap_evals.faithfulness_review
-              # Report only (Row 2 known-answer check): deterministic suite-level grader false-pass/false-fail summary; no verdict reads it.
+              # Report only (Row 2 known-answer check): deterministic suite-level grader false-pass (upper bound) / false-fail summary;
+              # stored under harbor_runs (cap-eval-only WRITE_VOLUME) and provenance-verified against the cap-known-answer Job.
               - --known-answer-dir
-              - /Volumes/${var.catalog}/cap_evals/benchmark_sessions/_known_answer
+              - /Volumes/${var.catalog}/cap_evals/harbor_runs/_known_answer
               - --trigger
               - "{{job.trigger.type}}"
               - --experiment
@@ -1088,9 +1089,10 @@ resources:
       description: >-
         Report only (Row 2 deterministic known-answer check): runs each non-canary task's grader in a suite against solutions whose
         label is known by construction (reference, nop, weak, and pre-run-filtered broken copies of reference: revert_file,
-        stub_function, delete_change). Zero LLM calls, zero human labels, zero rows written to harbor_trials or harbor_gate_results.
-        Writes /Volumes/<catalog>/cap_evals/benchmark_sessions/_known_answer/<suite_digest>/report.json, which gate.py reads into
-        card.known_answer. Manual only; pass dry_run=true to inspect planned cases and pre-run exclusions without starting Sandboxes.
+        stub_function, delete_change). False-pass rate is an upper bound (diff-only exclusions). Zero LLM calls, zero human labels,
+        zero rows written to harbor_trials or harbor_gate_results. Writes /Volumes/<catalog>/cap_evals/harbor_runs/_known_answer/<suite_digest>/report.json
+        (cap-eval-only WRITE_VOLUME), which gate.py provenance-verifies against this Job and reads into card.known_answer. Manual only;
+        pass dry_run=true to inspect planned cases and pre-run exclusions without starting Sandboxes.
       run_as:
         service_principal_name: ${var.eval_application_id}
       max_concurrent_runs: 1
@@ -1120,9 +1122,10 @@ resources:
               - --code-dir
               - "@kit/evals/harbor"
               - --volume
-              - /Volumes/${var.catalog}/cap_evals/benchmark_sessions
+              - /Volumes/${var.catalog}/cap_evals/harbor_runs
               - --suite={{job.parameters.suite}}
               - --check-id={{job.parameters.check_id}}
+              - --job-run-id={{job.run_id}}
               - --suite-digest={{job.parameters.suite_digest}}
               - --dry-run={{job.parameters.dry_run}}
               - --image-schema

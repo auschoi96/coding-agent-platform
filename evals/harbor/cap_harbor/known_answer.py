@@ -18,7 +18,9 @@ Hard rules:
    passed it (a pass on a valid known-bad copy is the exact false pass being measured).
 3. Report-only (`card.known_answer` on `harbor_gate_results.labels`, design-E8 v3.8): never changes
    any gate verdict or rung, writes zero rows to `harbor_trials` or `harbor_gate_results`, and stores
-   its report under `<volume_root>/_known_answer/<suite_digest>/report.json`.
+   its report under `<harbor_runs>/_known_answer/<suite_digest>/report.json` (`cap-eval`-only WRITE_VOLUME).
+   `gate.py` verifies provenance before reading: `job_run_id` must belong to the `cap-known-answer` Job
+   (via read-only Jobs API) and every recorded case's trial directory and reward must exist on disk.
 """
 
 from __future__ import annotations
@@ -40,9 +42,16 @@ from pathlib import Path
 from typing import Any, Callable
 
 KNOWN_ANSWER_VERSION = "1"
+EXPECTED_JOB_NAME = "cap-known-answer"
+FP_BOUND_NOTE = (
+    "upper bound (pre-run exclusions are diff-only: a pass on a broken copy or stub "
+    "that the tests never reach counts as a false pass)"
+)
 HONESTY_CAVEAT = (
     "Deterministic known-answer check (no LLM judge, no human labels): "
-    "measures false passes strongly on known-bad solutions and false fails weakly (reference solution only)."
+    "false-pass rate is an upper bound (exclusions are diff-only, so a pass on a stub the tests never reach "
+    "counts as a false pass); measures false passes strongly on known-bad solutions and false fails weakly "
+    "(reference solution only)."
 )
 MUTANT_KINDS = ("reference", "nop", "weak", "revert_file", "stub_function", "delete_change")
 KNOWN_BAD_KINDS = ("nop", "weak", "revert_file", "stub_function", "delete_change")
@@ -726,6 +735,8 @@ def summarize_known_answer(
         "suite_digest": suite_digest,
         "version": ver,
         "caveat": HONESTY_CAVEAT,
+        "fp_bound": "upper",
+        "fp_note": FP_BOUND_NOTE,
         "known_bad": bad_tested,
         "fp": bad_fp,
         "fp_ci": list(fp_ci) if fp_ci is not None else None,
@@ -745,8 +756,8 @@ def summarize_known_answer(
 
 def label_of(summary: dict[str, Any] | None) -> str:
     """Format `card.known_answer` (design-E8 v3.8):
-    `suite=<digest12>;known_bad=<n>;fp=<x>/<n>;fp_ci=<lo>-<hi>;known_good=<m>;fn=<y>/<m>;fn_ci=<lo>-<hi>;excluded=<e>;version=<hash12>`
-    or `"none"` when no known-answer summary exists."""
+    `suite=<digest12>;known_bad=<n>;fp=<x>/<n>;fp_ci=<lo>-<hi>;fp_bound=upper;known_good=<m>;fn=<y>/<m>;fn_ci=<lo>-<hi>;excluded=<e>;version=<hash12>`
+    or `"none"` when no known-answer summary exists. `fp` is an upper bound because pre-run exclusions are diff-only."""
     if not isinstance(summary, dict):
         return "none"
     known_bad = int(summary.get("known_bad") or 0)
@@ -769,6 +780,7 @@ def label_of(summary: dict[str, Any] | None) -> str:
         f"known_bad={known_bad}",
         f"fp={fp}/{known_bad}",
         f"fp_ci={_fmt_ci(fp_ci)}",
+        "fp_bound=upper",
         f"known_good={known_good}",
         f"fn={fn}/{known_good}",
         f"fn_ci={_fmt_ci(fn_ci)}",
@@ -777,11 +789,138 @@ def label_of(summary: dict[str, Any] | None) -> str:
     ])
 
 
+def _extract_job_run_id(doc: dict[str, Any]) -> int | None:
+    """Extract a positive integer Databricks Job run ID from `doc['job_run_id']` or `check_id` (`job-<int>`)."""
+    raw = doc.get("job_run_id")
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+        return raw
+    if isinstance(raw, str) and re.fullmatch(r"[1-9][0-9]*", raw.strip()):
+        return int(raw.strip())
+    cid = str(doc.get("check_id") or "").strip()
+    if m := re.fullmatch(r"(?:job-)?([1-9][0-9]*)", cid):
+        return int(m.group(1))
+    return None
+
+
+def verify_cap_known_answer_job_run(run_id: int) -> tuple[bool, str]:
+    """Read-only Databricks Jobs API check (as cap-eval): verify `run_id` is a real `cap-known-answer` Job run."""
+    if not isinstance(run_id, int) or isinstance(run_id, bool) or run_id <= 0:
+        return False, f"invalid job_run_id {run_id!r}"
+    try:
+        from databricks.sdk import WorkspaceClient
+
+        w = WorkspaceClient()
+        run = w.jobs.get_run(run_id=run_id)
+        job_id = getattr(run, "job_id", None)
+        if not job_id:
+            return False, f"run {run_id} has no job_id (one-time jobs submit is refused)"
+        job = w.jobs.get(job_id=job_id)
+        settings = getattr(job, "settings", None)
+        job_name = str(getattr(settings, "name", None) or "").strip()
+        if job_name != EXPECTED_JOB_NAME:
+            return False, f"run {run_id} belongs to job {job_name!r}, expected {EXPECTED_JOB_NAME!r}"
+        return True, f"verified {EXPECTED_JOB_NAME} job_id={job_id} run_id={run_id}"
+    except Exception as exc:  # noqa: BLE001 - fail closed on any API/auth error
+        return False, f"jobs api provenance check failed: {type(exc).__name__}: {exc}"
+
+
+def verify_report_provenance(
+    known_answer_dir: Path,
+    doc: dict[str, Any],
+    *,
+    verify_job_run: Callable[[int], tuple[bool, str]] | None = None,
+) -> tuple[bool, str]:
+    """Fail-closed provenance check for a known-answer `report.json` (M17 anti-forgery MUST):
+    1. `check_id` is a valid safe ID and carries a positive integer Databricks `job_run_id`.
+    2. `verify_job_run(job_run_id)` confirms the run belongs to the `cap-known-answer` Job.
+    3. `<known_answer_dir>/_runs/<check_id>/<case.run_id>/` exists on disk (no symlinks / traversal) with a
+       Harbor `result.json` and matching `verifier/reward.txt` for every recorded case, and top-level counts
+       match `results`."""
+    from cap_harbor import benchmark_gen as bg
+
+    check_id = str(doc.get("check_id") or "").strip()
+    if not check_id or not _SAFE_ID_RE.fullmatch(check_id):
+        return False, f"missing or invalid check_id {check_id!r}"
+    job_run_id = _extract_job_run_id(doc)
+    if job_run_id is None:
+        return False, f"missing numeric job_run_id for check_id {check_id!r}"
+    checker = verify_job_run or verify_cap_known_answer_job_run
+    ok, why = checker(job_run_id)
+    if not ok:
+        return False, f"job provenance rejected: {why}"
+
+    runs_base_path = known_answer_dir / "_runs"
+    if runs_base_path.is_symlink() or not runs_base_path.is_dir():
+        return False, f"missing trial runs directory {runs_base_path}"
+    runs_base = runs_base_path.resolve()
+    runs_dir_path = runs_base_path / check_id
+    if runs_dir_path.is_symlink() or not runs_dir_path.is_dir():
+        return False, f"missing trial runs directory for check_id {check_id!r}"
+    runs_dir = runs_dir_path.resolve()
+    if runs_dir.parent != runs_base:
+        return False, f"check_id {check_id!r} escapes _runs root"
+
+    results = doc.get("results")
+    if not isinstance(results, list) or not results:
+        return False, "report.json has no recorded trial results"
+
+    recomp_bad = 0
+    recomp_fp = 0
+    recomp_good = 0
+    recomp_fn = 0
+    for item in results:
+        if not isinstance(item, dict):
+            return False, "malformed result entry in report.json"
+        case_run_id = str(item.get("run_id") or "").strip()
+        if not case_run_id or not _SAFE_ID_RE.fullmatch(case_run_id):
+            return False, f"invalid case run_id {case_run_id!r}"
+        case_dir_path = runs_dir_path / case_run_id
+        if case_dir_path.is_symlink() or not case_dir_path.is_dir():
+            return False, f"missing trial directory for case {case_run_id!r}"
+        case_dir = case_dir_path.resolve()
+        if case_dir.parent != runs_dir:
+            return False, f"case run_id {case_run_id!r} escapes check_id runs dir"
+        result_jsons = [p for p in case_dir.glob("*/*/result.json") if not p.is_symlink() and p.is_file()]
+        if not result_jsons:
+            return False, f"trial directory {case_run_id!r} has no Harbor result.json"
+        if item.get("error") or item.get("reward") is None:
+            continue
+        rew_doc = bg._read_reward(case_dir)
+        disk_reward = bg._finite_proof_num(rew_doc, "reward")
+        try:
+            rep_reward = float(item["reward"])
+        except (TypeError, ValueError):
+            return False, f"non-numeric reward in report for {case_run_id!r}"
+        if disk_reward is None or abs(disk_reward - rep_reward) > 1e-9:
+            return False, f"reward mismatch for {case_run_id!r}: report={rep_reward!r} disk={disk_reward!r}"
+        passed = rep_reward >= 1.0
+        if item.get("expected") == "fail":
+            recomp_bad += 1
+            if passed:
+                recomp_fp += 1
+        elif item.get("expected") == "pass":
+            recomp_good += 1
+            if not passed:
+                recomp_fn += 1
+
+    if (
+        int(doc.get("known_bad") or 0) != recomp_bad
+        or int(doc.get("fp") or 0) != recomp_fp
+        or int(doc.get("known_good") or 0) != recomp_good
+        or int(doc.get("fn") or 0) != recomp_fn
+    ):
+        return False, "summary counts in report.json do not match verified trial results"
+    return True, f"provenance verified ({why}; {len(results)} trial dirs checked)"
+
+
 def load_label_for_suite(
     known_answer_dir: Path | str | None,
     suite_digest: str | None,
+    *,
+    verify_job_run: Callable[[int], tuple[bool, str]] | None = None,
 ) -> tuple[str, dict[str, Any] | None]:
-    """Read `<known_answer_dir>/<suite_digest>/report.json` safely (report-only; returns `("none", None)` if missing)."""
+    """Read `<known_answer_dir>/<suite_digest>/report.json` after verifying Jobs API + trial-dir provenance.
+    Report-only; fails closed to `("none", None)` if missing, corrupt, wrong Job, or forged."""
     if not known_answer_dir or not suite_digest:
         return "none", None
     digest = str(suite_digest).strip().lower()
@@ -795,6 +934,9 @@ def load_label_for_suite(
         return "none", None
     doc = json.loads(report_path.read_text(encoding="utf-8"))
     if not isinstance(doc, dict) or str(doc.get("suite_digest") or "").strip().lower() != digest:
+        return "none", None
+    ok, _why = verify_report_provenance(base, doc, verify_job_run=verify_job_run)
+    if not ok:
         return "none", None
     return label_of(doc), doc
 
@@ -823,6 +965,7 @@ def run_known_answer_check(
     check_id: str,
     trial_secret: str,
     trial_client_id: str,
+    job_run_id: int | str | None = None,
     model: str = "anthropic/unused",
     image_schema: str | None = None,
     suite_digest_override: str | None = None,
@@ -832,8 +975,18 @@ def run_known_answer_check(
     """Execute the deterministic known-answer check across every non-canary task in `suite`."""
     from cap_harbor import benchmark_gen as bg
 
-    if not _SAFE_ID_RE.fullmatch(check_id):
-        raise ValueError(f"invalid check_id {check_id!r}")
+    parsed_job_run_id: int | None = None
+    if job_run_id is not None and str(job_run_id).strip():
+        raw_jid = str(job_run_id).strip()
+        if not re.fullmatch(r"[1-9][0-9]*", raw_jid):
+            raise ValueError(f"invalid job_run_id {job_run_id!r}")
+        parsed_job_run_id = int(raw_jid)
+    eff_check_id = check_id.strip() or (f"job-{parsed_job_run_id}" if parsed_job_run_id is not None else "")
+    if not _SAFE_ID_RE.fullmatch(eff_check_id):
+        raise ValueError(f"invalid check_id {eff_check_id!r}")
+    check_id = eff_check_id
+    if parsed_job_run_id is None:
+        parsed_job_run_id = _extract_job_run_id({"check_id": check_id})
     tasks, fallback_digest = resolve_suite_tasks(code_dir, suite)
     all_cases: list[MutantCase] = []
     all_excluded: list[dict[str, Any]] = []
@@ -938,6 +1091,8 @@ def run_known_answer_check(
     report = {
         **summary,
         "check_id": check_id,
+        **({"job_run_id": parsed_job_run_id} if parsed_job_run_id is not None else {}),
+        "runs_rel_dir": f"_runs/{check_id}",
         "suite": suite,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "results": results,
@@ -952,9 +1107,10 @@ def run_known_answer_check(
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Deterministic known-answer check for Harbor suite graders (Row 2).")
     p.add_argument("--code-dir", required=True)
-    p.add_argument("--volume", required=True, help="benchmark_sessions volume root")
+    p.add_argument("--volume", required=True, help="harbor_runs volume root (cap-eval-only WRITE_VOLUME)")
     p.add_argument("--suite", required=True, help="Suite YAML path relative to --code-dir")
-    p.add_argument("--check-id", required=True)
+    p.add_argument("--check-id", default="", help="Optional check ID (defaults to job-<job_run_id>)")
+    p.add_argument("--job-run-id", default="", help="Databricks Job run ID ({{job.run_id}}) recorded for gate provenance verification")
     p.add_argument("--trial-secret", default="")
     p.add_argument("--trial-client-id", default="")
     p.add_argument("--model", default="anthropic/unused")
@@ -974,6 +1130,7 @@ def main(argv: list[str] | None = None) -> None:
         volume_root=Path(a.volume),
         suite=a.suite,
         check_id=a.check_id,
+        job_run_id=a.job_run_id or None,
         trial_secret=a.trial_secret,
         trial_client_id=a.trial_client_id,
         model=a.model,
@@ -982,11 +1139,13 @@ def main(argv: list[str] | None = None) -> None:
         dry_run=dry,
     )
     print(json.dumps({
-        "check_id": a.check_id,
+        "check_id": report.get("check_id") or a.check_id,
+        "job_run_id": report.get("job_run_id"),
         "suite": a.suite,
         "suite_digest": report["suite_digest"],
         "dry_run": dry,
         "label": report.get("label", "none"),
+        "fp_bound": "upper",
         "known_bad": report.get("known_bad"),
         "fp": report.get("fp"),
         "known_good": report.get("known_good"),
