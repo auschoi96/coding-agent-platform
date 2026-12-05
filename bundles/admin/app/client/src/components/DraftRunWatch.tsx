@@ -146,7 +146,7 @@ export function DraftRunWatch({
             </StatusBadge>
           ) : (
             <StatusBadge tone={activeRetrying > 0 ? 'warn' : 'info'}>
-              {activeRetrying > 0 ? 'RETRYING' : 'STARTING'}
+              {activeRetrying > 0 ? 'Retrying' : 'Starting'}
             </StatusBadge>
           )}
           <span className="text-xs text-muted-foreground">

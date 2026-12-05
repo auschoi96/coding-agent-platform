@@ -275,3 +275,239 @@ def test_g12_refuses_missing_anchors_and_all_section_4_refuse_warn_rules(tmp_pat
     assert loaded["margin"] == 0.10
     assert loaded["pre_registration_digest"] == res["pre_registration_digest"]
     assert gate.load_profile(prof_path) == loaded
+
+
+def test_write_profile_quotes_all_string_scalars_for_all_16_hex_digest_prefixes(tmp_path: Path):
+    """WP0.1: write_profile_yaml reuses draft_change.dump_plain_yaml so all 16 hex prefixes 0-9a-f pass
+    plain_yaml.problems and gate.load_profile."""
+    from cap_harbor import plain_yaml
+
+    for first_char in "0123456789abcdef":
+        digest = first_char + "849702cd8f821cdc215599b46bb07c7a31e134f263aaa7986f16ac849a72695"
+        assert len(digest) == 64
+        profile_fields = {
+            "anchors": [],
+            "margin": 0.10,
+            "margin_rationale": "Pre-registered 10-point bound.",
+            "target_gain": 0.05,
+            "power": 0.80,
+            "suite_role": "value",
+            "pre_registration_digest": digest,
+            "sample_manifest": {
+                "seed": f"{first_char}1234-seed",
+                "draw_count": 1,
+                "selection_rule": "uniform_without_replacement_by_rank",
+                "window_start": "2026-12-01T00:00:00Z",
+                "window_end": "2026-12-04T00:00:00Z",
+                "eligible_population_digest": digest,
+            },
+        }
+        p = tmp_path / f"prof-{first_char}.profile.yaml"
+        loaded = ps.write_profile_yaml(profile_fields, p)
+        raw = p.read_text(encoding="utf-8")
+        assert plain_yaml.problems(raw) == []
+        assert f'pre_registration_digest: "{digest}"' in raw
+        assert loaded["pre_registration_digest"] == digest
+        assert gate.load_profile(p) == loaded
+
+
+def test_standin_pool_sets_preview_only_and_refusal_messages_drop_stale_broken_rates():
+    """WP0.3: stand-in named pools always set preview_only=True with a warning; anchors refusal messages drop stale rates."""
+    res_d = ps.plan_decide(pool_mixture=ps.POOL_WL93, target_gain=0.05, margin=0.10, pilot_draws=2000, B=60)
+    assert res_d["preview_only"] is True
+    assert any("stand-in pool mixture" in w for w in res_d["warnings"])
+
+    res_s = ps.plan_safe(
+        margin=0.10, margin_rationale="10pp bound", pool_mixture=ps.POOL_WL93, eval_at_n=16, pilot_draws=2000, B=60
+    )
+    assert res_s["preview_only"] is True
+    assert any("stand-in pool mixture" in w for w in res_s["warnings"])
+
+    with pytest.raises(ValueError) as exc_d:
+        ps.plan_decide(pool_mixture=ps.POOL_WL93, target_gain=0.05, margin=0.10, anchors_specified=False, pilot_draws=500, B=20)
+    assert "27-55%" not in str(exc_d.value)
+
+    with pytest.raises(ValueError) as exc_diag:
+        ps.plan_diagnose(anchors_specified=False)
+    assert "46-51%" not in str(exc_diag.value)
+
+
+def test_quickstart_decide_command_end_to_end_through_write_profile_plain_yaml_and_gate(
+    tmp_path: Path, capsys, monkeypatch: pytest.MonkeyPatch
+):
+    """Fix 1A+1B: exact docs/quickstart.md:779-780 decide shape produces a digit-leading digest;
+    without --sample-manifest it is refused, and with --sample-manifest it writes valid plain YAML -> gate.load_profile."""
+    import json
+
+    from cap_harbor import plain_yaml
+
+    monkeypatch.setattr(ps, "DEFAULT_STAGE2_B", 80)
+    monkeypatch.setattr(ps, "DEFAULT_PILOT_DRAWS", 5000)
+
+    manifest_file = tmp_path / "ranked_manifest.json"
+    manifest_file.write_text(
+        json.dumps({
+            "suite_name": "org-value",
+            "sample_manifest": {
+                "seed": "2026-12-03-seed",
+                "draw_count": 1,
+                "selection_rule": "uniform_without_replacement_by_rank",
+                "window_start": "2026-12-01T00:00:00Z",
+                "window_end": "2026-12-04T00:00:00Z",
+            },
+        }),
+        encoding="utf-8",
+    )
+
+    # Exact quickstart shape WITHOUT sample_manifest MUST be refused when writing a suite_role=value profile.
+    unseeded_path = tmp_path / "unseeded.profile.yaml"
+    with pytest.raises(ValueError, match="sample_manifest"):
+        ps.main([
+            "--job", "decide", "--pool", "WL93", "--target-gain", "0.05",
+            "--margin", "0.10", "--power", "0.80", "--k", "5",
+            "--write-profile", str(unseeded_path),
+        ])
+    assert not unseeded_path.exists()
+
+    # Same quickstart shape WITH --sample-manifest writes valid plain YAML even when pre_registration_digest starts with 0-9.
+    out_path = tmp_path / "quickstart.profile.yaml"
+    ps.main([
+        "--job", "decide", "--pool", "WL93", "--target-gain", "0.05",
+        "--margin", "0.10", "--power", "0.80", "--k", "5",
+        "--sample-manifest", str(manifest_file),
+        "--write-profile", str(out_path),
+    ])
+    stdout_doc = json.loads(capsys.readouterr().out)
+    assert out_path.is_file()
+    raw = out_path.read_text(encoding="utf-8")
+    assert plain_yaml.problems(raw) == []
+    loaded = gate.load_profile(out_path)
+    assert loaded["suite_role"] == "value"
+    assert loaded["margin"] == 0.10
+    assert loaded["pre_registration_digest"] == stdout_doc["pre_registration_digest"]
+    assert loaded["sample_manifest"]["seed"] == "2026-12-03-seed"
+
+
+def test_write_profile_supports_guard_and_safe_and_refuses_unseeded_safe_value(
+    tmp_path: Path, capsys, monkeypatch: pytest.MonkeyPatch
+):
+    """Fix 1C: plan_guard and plan_safe emit profile_fields so --write-profile writes valid guard and seeded-safe profiles."""
+    import json
+
+    from cap_harbor import plain_yaml
+
+    monkeypatch.setattr(ps, "DEFAULT_STAGE2_B", 80)
+    monkeypatch.setattr(ps, "DEFAULT_PILOT_DRAWS", 5000)
+
+    # 1. --job guard --write-profile writes a valid guard profile (passes plain_yaml + gate.load_profile).
+    guard_path = tmp_path / "guard.profile.yaml"
+    ps.main([
+        "--job", "guard", "--pool", "WL93", "--drop", "0.15", "--detect", "0.80",
+        "--margin", "0.10", "--margin-rationale", "Guard 10-point bound.",
+        "--write-profile", str(guard_path),
+    ])
+    guard_out = json.loads(capsys.readouterr().out)
+    assert guard_path.is_file()
+    assert plain_yaml.problems(guard_path.read_text(encoding="utf-8")) == []
+    guard_loaded = gate.load_profile(guard_path)
+    assert guard_loaded["suite_role"] == "guard"
+    assert guard_loaded["margin"] == 0.10
+    assert guard_loaded["pre_registration_digest"] == guard_out["pre_registration_digest"]
+
+    # 2. --job safe --write-profile WITHOUT --sample-manifest is refused (never writes unseeded suite_role=value).
+    safe_unseeded = tmp_path / "safe-unseeded.profile.yaml"
+    with pytest.raises(ValueError, match="sample_manifest"):
+        ps.main([
+            "--job", "safe", "--pool", "WL93", "--margin", "0.10",
+            "--margin-rationale", "10-point safe bound.",
+            "--write-profile", str(safe_unseeded),
+        ])
+    assert not safe_unseeded.exists()
+
+    # 3. --job safe --write-profile WITH --sample-manifest writes a valid value profile.
+    manifest_file = tmp_path / "manifest.yaml"
+    manifest_file.write_text(
+        'seed: "0123-safe-seed"\ndraw_count: 1\nselection_rule: "uniform_without_replacement_by_rank"\n',
+        encoding="utf-8",
+    )
+    safe_path = tmp_path / "safe.profile.yaml"
+    ps.main([
+        "--job", "safe", "--pool", "WL93", "--margin", "0.10",
+        "--margin-rationale", "10-point safe bound.",
+        "--sample-manifest", str(manifest_file),
+        "--write-profile", str(safe_path),
+    ])
+    safe_out = json.loads(capsys.readouterr().out)
+    assert safe_path.is_file()
+    assert plain_yaml.problems(safe_path.read_text(encoding="utf-8")) == []
+    safe_loaded = gate.load_profile(safe_path)
+    assert safe_loaded["suite_role"] == "value"
+    assert safe_loaded["anchors"] == []
+    assert safe_loaded["pre_registration_digest"] == safe_out["pre_registration_digest"]
+    assert safe_loaded["sample_manifest"]["seed"] == "0123-safe-seed"
+
+
+def test_cli_calibration_counts_accepts_json_and_plain_yaml_and_rejects_invalid(
+    tmp_path: Path, capsys, monkeypatch: pytest.MonkeyPatch
+):
+    """Fix 3: CLI exposes --calibration-counts (JSON and plain YAML) for decide/guard/safe and validates fail-closed."""
+    import json
+
+    monkeypatch.setattr(ps, "DEFAULT_STAGE2_B", 80)
+    monkeypatch.setattr(ps, "DEFAULT_PILOT_DRAWS", 5000)
+
+    # 1. Plain YAML list of [passes, total] pairs for --job guard.
+    guard_cal = tmp_path / "guard_cal.yaml"
+    guard_cal.write_text(
+        "k_c: 5\ncounts:\n  - [5, 5]\n  - [5, 5]\n  - [15, 15]\n",
+        encoding="utf-8",
+    )
+    ps.main(["--job", "guard", "--calibration-counts", str(guard_cal), "--drop", "0.15"])
+    guard_doc = json.loads(capsys.readouterr().out)
+    assert guard_doc["mode"] == "per_anchor_records"
+    assert guard_doc["a"] == 3
+
+    # 2. JSON integer list + sample_manifest for --job decide.
+    cal_json = tmp_path / "cal.json"
+    cal_json.write_text(json.dumps([5] * 14 + [3] * 3 + [1] * 2 + [0]), encoding="utf-8")
+    manifest_json = tmp_path / "manifest.json"
+    manifest_json.write_text(
+        json.dumps({"seed": "9876-seed", "draw_count": 1, "selection_rule": "uniform_without_replacement_by_rank"}),
+        encoding="utf-8",
+    )
+    prof = tmp_path / "cal-decide.profile.yaml"
+    ps.main([
+        "--job", "decide",
+        "--calibration-counts", str(cal_json),
+        "--k-c", "5",
+        "--sample-manifest", str(manifest_json),
+        "--target-gain", "0.05",
+        "--margin", "0.10",
+        "--write-profile", str(prof),
+    ])
+    decide_doc = json.loads(capsys.readouterr().out)
+    assert decide_doc["job"] == "decide"
+    assert decide_doc["preview_only"] is False
+    assert prof.is_file()
+    assert gate.load_profile(prof)["suite_role"] == "value"
+
+    # 3. Fail-closed on invalid calibration counts (bool, passes > total, non-plain YAML anchor, symlink).
+    bad_bool = tmp_path / "bad_bool.json"
+    bad_bool.write_text("[true, 5]", encoding="utf-8")
+    with pytest.raises(ValueError, match="bool"):
+        ps.load_calibration_counts_file(bad_bool)
+
+    bad_range = tmp_path / "bad_range.json"
+    bad_range.write_text("[[6, 5]]", encoding="utf-8")
+    with pytest.raises(ValueError, match="0 <= passes <= total"):
+        ps.load_calibration_counts_file(bad_range)
+
+    bad_yaml = tmp_path / "bad_anchor.yaml"
+    bad_yaml.write_text("counts: &a\n  - 5\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="not plain YAML"):
+        ps.load_calibration_counts_file(bad_yaml)
+
+    sym = tmp_path / "sym.json"
+    sym.symlink_to(cal_json)
+    with pytest.raises(ValueError, match="symlink"):
+        ps.load_calibration_counts_file(sym)

@@ -11,6 +11,7 @@ const MAX_ENTRY_CHARS = 512 * 1024;
  */
 export const SWR_ALLOWED_QUERY_KEYS: ReadonlySet<string> = new Set([
   'canary_latest',
+  'cc_actions_status',
   'cc_change_sets',
   'changes',
   'ci_runs',
@@ -34,6 +35,7 @@ export const SWR_ALLOWED_QUERY_KEYS: ReadonlySet<string> = new Set([
   'review_pending',
   'secret_expiry',
   'service_usage_7d',
+  'service_usage_daily_7d',
   'session_failure_clusters',
   'sessions_7d',
   'value_adoption_7d',

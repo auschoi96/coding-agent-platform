@@ -262,7 +262,6 @@ def test_import_standard_task_happy_path_covers_exec_bits_and_cleanup(tmp_path: 
         "files_manifest": manifest,
         "suite_name": "targeted-check",
         "work_type": "python_debugging",
-        "margin": 0.15,
         "covers_skills": ["my-skill"],
         "covers_mcp_servers": ["databricks-sql"],
         "covers_harnesses": ["claude-code"],
@@ -288,6 +287,7 @@ def test_import_standard_task_happy_path_covers_exec_bits_and_cleanup(tmp_path: 
     assert res["action"] == "draft_benchmark_task"
     assert res["source"] == "uploaded_task"
     assert res["solvability_checked"] is False
+    assert res["proof_status"] == "not_proven"
     assert res["task_name"] == "custom/fix-calc"
     assert res["task_path"] == "tasks/custom/fix-calc"
     # Staging folder cleaned up in finally
@@ -311,6 +311,7 @@ def test_import_standard_task_happy_path_covers_exec_bits_and_cleanup(tmp_path: 
     assert 'covers_skills = ["my-skill"]' in toml_text
     assert 'covers_mcp_servers = ["databricks-sql"]' in toml_text
     assert 'covers_harnesses = ["claude-code"]' in toml_text
+    assert 'proof_status = "not_proven"' in toml_text
 
     suite_yml = ch_dir / "files" / "evals" / "harbor" / "envs" / ENV / "suites" / "targeted-check.yaml"
     assert suite_yml.is_file()
@@ -318,6 +319,10 @@ def test_import_standard_task_happy_path_covers_exec_bits_and_cleanup(tmp_path: 
     assert suite_doc["tasks"] == [{"path": "tasks/custom/fix-calc"}]
     profile_yml = ch_dir / "files" / "evals" / "harbor" / "envs" / ENV / "suites" / "targeted-check.profile.yaml"
     assert profile_yml.is_file()
+    profile_doc = yaml.safe_load(profile_yml.read_text(encoding="utf-8"))
+    assert profile_doc["suite_role"] == "diagnostic"
+    assert profile_doc["kind"] == "regression"
+    assert "margin" not in profile_doc
 
 
 def test_import_shipped_cap_fix_median_passes_uploaded_scanner() -> None:
@@ -1374,3 +1379,233 @@ def test_draft_benchmark_task_refuses_kit_yaml_modification(tmp_path: Path, monk
             code_dir=str(HARBOR_ROOT),
         )
     assert not staged_dir.exists()
+
+
+def test_unproven_uploaded_task_refused_in_value_guard_active_or_gating_suites(tmp_path: Path) -> None:
+    """Fix 2 fail-closed: an unproven uploaded task cannot enter value, guard, active eval_suite, or any gating
+    profile (neither on import nor later via edit_eval_suite)."""
+    releases_vol = tmp_path / "releases"
+    inputs_vol = tmp_path / "inputs"
+    changes_vol = tmp_path / "changes"
+    sessions_vol = tmp_path / "sessions"
+    for d in (inputs_vol, changes_vol, sessions_vol):
+        d.mkdir()
+
+    base_release = _make_release_zip(releases_vol)
+    unproven_task_files = _standard_task_files("custom/existing-unproven")
+    unproven_task_files["task.toml"] = unproven_task_files["task.toml"].replace(
+        b'tags = ["custom"]\n', b'tags = ["custom"]\nproof_status = "not_proven"\n'
+    )
+    extra_files = {
+        f"evals/harbor/envs/{ENV}/suites/val-suite.yaml": b"tasks: []\n",
+        f"evals/harbor/envs/{ENV}/suites/val-suite.profile.yaml": (
+            b'suite_role: "value"\nmargin: 0.1\nmargin_rationale: "test"\nanchors: []\n'
+        ),
+        f"evals/harbor/envs/{ENV}/suites/grd-suite.yaml": b"tasks: []\n",
+        f"evals/harbor/envs/{ENV}/suites/grd-suite.profile.yaml": (
+            b'suite_role: "guard"\nmargin: 0.1\nmargin_rationale: "test"\nanchors: []\n'
+        ),
+        f"evals/harbor/envs/{ENV}/suites/gating-suite.yaml": b"tasks: []\n",
+        f"evals/harbor/envs/{ENV}/suites/gating-suite.profile.yaml": (
+            b'margin: 0.1\nmargin_rationale: "test"\nanchors: []\n'
+        ),
+        f"evals/harbor/envs/{ENV}/suites/diag-unproven.yaml": (
+            b'tasks:\n  - path: "tasks/custom/existing-unproven"\n'
+        ),
+        f"evals/harbor/envs/{ENV}/suites/diag-unproven.profile.yaml": (
+            b'suite_role: "diagnostic"\nkind: "regression"\nanchors: []\n'
+        ),
+        **{f"evals/harbor/tasks/custom/existing-unproven/{rel}": data for rel, data in unproven_task_files.items()},
+    }
+    installed_digest = _make_installed_inputs(
+        inputs_vol, eval_suite=f"envs/{ENV}/suites/active-own.yaml", extra_files=extra_files
+    )
+
+    refusals = [
+        ("explicit_margin", {"suite_name": "new-diag", "work_type": "general", "margin": 0.10}, "gating margin"),
+        ("value_suite", {"suite_name": "val-suite", "work_type": "general"}, "suite_role='value'"),
+        ("guard_suite", {"suite_name": "grd-suite", "work_type": "general"}, "suite_role='guard'"),
+        ("gating_suite", {"suite_name": "gating-suite", "work_type": "general"}, "suite_role='diagnostic'"),
+        ("active_suite", {"suite_name": "active-own", "work_type": "general"}, "active eval_suite"),
+    ]
+    for idx, (tag, extra_payload, match) in enumerate(refusals, 1):
+        staged_dir, uh, sid, manifest = _stage_task(
+            sessions_vol, tag=f"refuse-{tag}", files=_standard_task_files(f"custom/refuse-{idx}")
+        )
+        with pytest.raises(ValueError, match=match) as exc_info:
+            draft_change.draft_change(
+                action="draft_benchmark_task",
+                env=ENV,
+                change_id=f"refuse-{tag}",
+                base_release=base_release,
+                installed_digest=installed_digest,
+                note="should fail closed",
+                by=ACTOR,
+                edits_json=json.dumps({
+                    "mode": "import_task",
+                    "staging_user_hash": uh,
+                    "staging_id": sid,
+                    "task_repo": "custom",
+                    "task_slug": f"refuse-{idx}",
+                    "files_manifest": manifest,
+                    **extra_payload,
+                }),
+                releases_volume=releases_vol,
+                inputs_volume=inputs_vol,
+                changes_volume=changes_vol,
+                sessions_volume=sessions_vol,
+                code_dir=str(HARBOR_ROOT),
+            )
+        assert "mode=prove_uploaded" in str(exc_info.value)
+        assert "cap-benchmark-generate" in str(exc_info.value)
+        assert "proof_id=" in str(exc_info.value)
+        assert not staged_dir.exists()
+
+    # Backdoor check: edit_eval_suite cannot promote a diagnostic suite with an unproven task to a gating/value profile.
+    with pytest.raises(ValueError, match="suite_role='value'|gating suite") as promote_exc:
+        draft_change.draft_change(
+            action="edit_eval_suite",
+            env=ENV,
+            change_id="refuse-promote-unproven",
+            base_release=base_release,
+            installed_digest=installed_digest,
+            note="cannot promote unproven task to gating suite",
+            by=ACTOR,
+            edits_json=json.dumps({
+                "suite_name": "diag-unproven",
+                "profile": {
+                    "suite_role": "value",
+                    "margin": 0.10,
+                    "margin_rationale": "attempting to gate on unproven task",
+                    "anchors": [],
+                },
+            }),
+            releases_volume=releases_vol,
+            inputs_volume=inputs_vol,
+            changes_volume=changes_vol,
+            sessions_volume=sessions_vol,
+            code_dir=str(HARBOR_ROOT),
+        )
+    assert "mode=prove_uploaded" in str(promote_exc.value)
+    assert "cap-benchmark-generate" in str(promote_exc.value)
+
+    # Every remaining assert_unproven_suite_allowed branch (anchors + capability kind) must also state mode=prove_uploaded.
+    from cap_harbor import adopt_benchmark as ab
+
+    for bad_prof in (
+        {"suite_role": "diagnostic", "kind": "regression", "margin": 0.10},
+        {"suite_role": "diagnostic", "kind": "regression", "anchors": ["tasks/custom/x"]},
+        {"suite_role": "diagnostic", "kind": "capability"},
+    ):
+        with pytest.raises(ValueError, match="mode=prove_uploaded"):
+            ab.assert_unproven_suite_allowed(bad_prof, suite_name="diag-check")
+
+
+def test_proven_uploaded_task_with_proof_id_adopts_into_gating_suite_and_rejects_tamper(tmp_path: Path) -> None:
+    """Fix 2 proof path: proving an uploaded task via benchmark_gen.prove_uploaded_task enables gating adoption
+    with solvability_checked=True and proof_status='proven', while any post-proof file tamper is refused."""
+    import subprocess
+
+    releases_vol = tmp_path / "releases"
+    inputs_vol = tmp_path / "inputs"
+    changes_vol = tmp_path / "changes"
+    sessions_vol = tmp_path / "sessions"
+    for d in (inputs_vol, changes_vol, sessions_vol):
+        d.mkdir()
+
+    base_release = _make_release_zip(releases_vol)
+    installed_digest = _make_installed_inputs(inputs_vol)
+    files = _standard_task_files("custom/proven-byob")
+    staged_dir, uh, sid, manifest = _stage_task(sessions_vol, tag="proven-ok", files=files)
+
+    def _fake_proof_runner(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+        if "lint" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
+        vol_arg = Path(cmd[cmd.index("--volume") + 1])
+        run_id = cmd[cmd.index("--run-id") + 1]
+        vdir = vol_arg / run_id / "ts" / f"t__{run_id}" / "verifier"
+        vdir.mkdir(parents=True, exist_ok=True)
+        (vdir / "reward.txt").write_text("1\n" if run_id.endswith("-good") else "0\n", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    rep = benchmark_gen.prove_uploaded_task(
+        volume_root=sessions_vol,
+        code_dir=HARBOR_ROOT,
+        task_dir=staged_dir,
+        proof_id="proof-byob-1",
+        task_slug="proven-byob",
+        model="anthropic/cat.cap_gateway.coding_default",
+        trial_secret="s",
+        trial_client_id="c",
+        runner=_fake_proof_runner,
+    )
+    assert rep["status"] == "passed"
+
+    res = draft_change.draft_change(
+        action="draft_benchmark_task",
+        env=ENV,
+        change_id="add-proven-byob-1",
+        base_release=base_release,
+        installed_digest=installed_digest,
+        note="Adopt proven BYOB task",
+        by=ACTOR,
+        edits_json=json.dumps({
+            "mode": "import_task",
+            "staging_user_hash": uh,
+            "staging_id": sid,
+            "task_repo": "custom",
+            "task_slug": "proven-byob",
+            "files_manifest": manifest,
+            "proof_id": "proof-byob-1",
+            "suite_name": "own-work",
+            "work_type": "python_debugging",
+            "margin": 0.12,
+        }),
+        releases_volume=releases_vol,
+        inputs_volume=inputs_vol,
+        changes_volume=changes_vol,
+        sessions_volume=sessions_vol,
+        code_dir=str(HARBOR_ROOT),
+    )
+    assert res["ok"] is True
+    assert res["solvability_checked"] is True
+    assert res["proof_status"] == "proven"
+    ch_dir = changes_vol / "add-proven-byob-1"
+    toml_text = (ch_dir / "files" / "evals" / "harbor" / "tasks" / "custom" / "proven-byob" / "task.toml").read_text(encoding="utf-8")
+    assert 'proof_status = "proven"' in toml_text
+    profile_doc = yaml.safe_load(
+        (ch_dir / "files" / "evals" / "harbor" / "envs" / ENV / "suites" / "own-work.profile.yaml").read_text(encoding="utf-8")
+    )
+    assert profile_doc["margin"] == 0.12
+
+    # Post-proof tamper: modifying instruction.md invalidates the proof's files_manifest binding.
+    tampered_files = {**files, "instruction.md": b"Modified after proof!\n"}
+    staged_bad, uh2, sid2, manifest_bad = _stage_task(sessions_vol, tag="proven-tamper", files=tampered_files)
+    with pytest.raises(ValueError, match="files_manifest does not match staged task files"):
+        draft_change.draft_change(
+            action="draft_benchmark_task",
+            env=ENV,
+            change_id="refuse-tampered-byob",
+            base_release=base_release,
+            installed_digest=installed_digest,
+            note="Tampered after proof",
+            by=ACTOR,
+            edits_json=json.dumps({
+                "mode": "import_task",
+                "staging_user_hash": uh2,
+                "staging_id": sid2,
+                "task_repo": "custom",
+                "task_slug": "proven-byob-2",
+                "files_manifest": manifest_bad,
+                "proof_id": "proof-byob-1",
+                "suite_name": "own-work",
+                "work_type": "python_debugging",
+                "margin": 0.12,
+            }),
+            releases_volume=releases_vol,
+            inputs_volume=inputs_vol,
+            changes_volume=changes_vol,
+            sessions_volume=sessions_vol,
+            code_dir=str(HARBOR_ROOT),
+        )
+    assert not staged_bad.exists()

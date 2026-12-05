@@ -573,6 +573,33 @@ declare module "@databricks/appkit-ui/react" {
           currency_code: string;
         }>;
       };
+    service_usage_daily_7d: {
+        name: "service_usage_daily_7d";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+        };
+        result: Array<{
+          /** @sqlType DATE */
+          event_date: string;
+          /** @sqlType STRING */
+          service_name: string;
+          /** @sqlType BIGINT */
+          requests: number;
+          /** @sqlType BIGINT */
+          throttled: number;
+          /** @sqlType BIGINT */
+          denied: number;
+          /** @sqlType BIGINT */
+          server_errors: number;
+          /** @sqlType DOUBLE */
+          list_cost: number | null;
+          /** @sqlType BIGINT */
+          unpriced_rows: number;
+          /** @sqlType STRING */
+          currency_code: string | null;
+        }>;
+      };
     partial_group_launches: {
         name: "partial_group_launches";
         parameters: {

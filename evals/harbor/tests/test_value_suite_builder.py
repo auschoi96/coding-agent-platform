@@ -347,3 +347,225 @@ def test_e7_value_export_mode_rank_order_refuses_unlabelled_and_writes_manifest(
     assert written["sample_manifest"]["adopted_session_ids"] == ["s-0", "s-1"]
     assert out["manifest_path"] == str(manifest_file)
 
+
+def test_e7_value_sample_requires_explicit_utc_window_and_export_records_window_and_generation_outcomes(tmp_path: Path):
+    """Fix 4: value_sample requires explicit --start/--end UTC bounds (refuses rolling --hours), records
+    window_start/window_end in sample_manifest, and export_value_draw forwards generation_outcomes so
+    E2_fail/proof_fail/gen_fail are recorded and only passed tasks are adopted."""
+    import json
+
+    # 1. resolve_sample_window refuses rolling window in value_sample mode, missing pair, naive timestamps, and start >= end.
+    with pytest.raises(ValueError, match="explicit --start and --end"):
+        session_review.resolve_sample_window(mode="value_sample", hours=72.0)
+    with pytest.raises(ValueError, match="provided together"):
+        session_review.resolve_sample_window(mode="value_sample", start_raw="2026-12-01T00:00:00Z")
+    with pytest.raises(ValueError, match="explicit UTC timezone"):
+        session_review.resolve_sample_window(
+            mode="value_sample", start_raw="2026-12-01T00:00:00", end_raw="2026-12-04T00:00:00Z"
+        )
+    with pytest.raises(ValueError, match="strictly before"):
+        session_review.resolve_sample_window(
+            mode="value_sample", start_raw="2026-12-04T00:00:00Z", end_raw="2026-12-01T00:00:00Z"
+        )
+
+    # Valid explicit UTC bounds resolve cleanly and compute exact window_hours.
+    ws_dt, we_dt, wh = session_review.resolve_sample_window(
+        mode="value_sample", start_raw="2026-12-01T00:00:00Z", end_raw="2026-12-04T00:00:00Z"
+    )
+    assert session_review.format_utc_timestamp(ws_dt) == "2026-12-01T00:00:00Z"
+    assert session_review.format_utc_timestamp(we_dt) == "2026-12-04T00:00:00Z"
+    assert wh == 72.0
+
+    # Online mode still allows rolling --hours without --start/--end.
+    o_start, o_end, o_wh = session_review.resolve_sample_window(mode="online", hours=48.0, settle_minutes=60.0)
+    assert o_wh == 48.0 and (o_end - o_start).total_seconds() == 48.0 * 3600.0
+
+    # 2. record() stores window_start/window_end, and export_value_draw propagates them + generation_outcomes into sample_manifest.
+    draws = [
+        {
+            "draw_id": "300:1",
+            "suite_name": "org-window",
+            "seed": "0123-window-seed",
+            "eligible_n": 50,
+            "eligible_population_digest": "3" * 64,
+            "drawn_session_ids": ["s-0", "s-1", "s-2", "s-3"],
+            "drawn_at": "2026-12-04T01:00:00Z",
+        }
+    ]
+    recs = []
+    prompts = [
+        "Fix parquet schema evolution in pipeline",
+        "Add retry backoff to gateway client",
+        "Write unit test for delta merge",
+        "Refactor warehouse query helper",
+    ]
+    for rank, (sid, prompt) in enumerate(zip(["s-0", "s-1", "s-2", "s-3"], prompts, strict=True)):
+        rec = session_review.record(
+            _fake_session(sid),
+            ["value_sample"],
+            [{"time": "2026-12-02T00:01:00Z", "prompt": prompt, "tool_calls": [], "tool_results": [], "reply": "done"}],
+            max_turns=10,
+            limit=500,
+            sample_seed="0123-window-seed",
+            sample_rank=rank,
+            suite_name="org-window",
+            window_start="2026-12-01T00:00:00Z",
+            window_end="2026-12-04T00:00:00Z",
+        )
+        rec["expectations"] = {"offline_testable": {"value": "yes"}}
+        recs.append(rec)
+
+    outcomes_path = tmp_path / "outcomes.json"
+    outcomes_path.write_text(
+        json.dumps({"s-0": "proof_fail", "s-1": "passed", "s-2": "E2_fail", "s-3": "passed"}),
+        encoding="utf-8",
+    )
+    outcomes = session_review.load_generation_outcomes_file(outcomes_path)
+    out = session_review.export_value_draw(
+        recs,
+        suite_name="org-window",
+        target_n=2,
+        draw_rows=draws,
+        export_dir=tmp_path,
+        generation_outcomes=outcomes,
+    )
+    manifest = out["sample_manifest"]
+    assert manifest["window_start"] == "2026-12-01T00:00:00Z"
+    assert manifest["window_end"] == "2026-12-04T00:00:00Z"
+    assert manifest["generated"] == 4
+    assert manifest["proof_fail"] == 1
+    assert manifest["E2_fail"] == 1
+    assert manifest["adopted"] == 2
+    assert manifest["adopted_session_ids"] == ["s-1", "s-3"]
+
+    # Invalid generation_outcomes values and non-plain YAML are refused fail-closed.
+    bad_out = tmp_path / "bad_outcomes.json"
+    bad_out.write_text(json.dumps({"s-0": "unknown_status"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="invalid generation outcome"):
+        session_review.load_generation_outcomes_file(bad_out)
+
+    bad_yaml = tmp_path / "bad_outcomes.yaml"
+    bad_yaml.write_text("s-0: &a passed\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="not plain YAML"):
+        session_review.load_generation_outcomes_file(bad_yaml)
+
+
+def test_e7_enqueue_value_sample_batched_queues_200_sessions_across_150_cap_queues(capsys):
+    """WP0.4: a 200-session value draw is fully queued in rank order against a fake 150-item-capped queue
+    (both empty and partially filled), spilling past the cap into overflow batch queues without dropping items
+    and logging one line per spill."""
+
+    class _ResourceExhausted(Exception):
+        error_code = "RESOURCE_EXHAUSTED"
+
+    class _FakeDF:
+        def __init__(self, rows: list[dict]):
+            self._rows = rows
+
+        def iterrows(self):
+            yield from enumerate(self._rows)
+
+    class _FakeDataset:
+        dataset_id = "ds-1"
+
+        def __init__(self) -> None:
+            self._rows: list[dict] = []
+
+        def merge_records(self, records: list[dict]):
+            for idx, r in enumerate(records):
+                self._rows.append({"dataset_record_id": f"rec-{idx:03d}", "inputs": r["inputs"]})
+            return self
+
+        def to_df(self):
+            return _FakeDF(self._rows)
+
+    class _FakeCappedRQ:
+        def __init__(self, cap: int = 150, prefilled: dict[str, int] | None = None) -> None:
+            self.cap = cap
+            self.queues: dict[str, list[str]] = {}
+            self.prefilled = dict(prefilled or {})
+
+        def queue_for(self, _exp_id: str, _reviewers: list[str], *, name: str, questions) -> str:
+            qid = f"qid-{name}"
+            if qid not in self.queues:
+                self.queues[qid] = [f"pre-{i}" for i in range(self.prefilled.get(name, 0))]
+            return qid
+
+        def add_review_queue_items(self, _exp_id: str, queue_id: str, *, dataset_id: str, dataset_record_ids: list[str]):
+            cur = self.queues[queue_id]
+            if len(cur) + len(dataset_record_ids) > self.cap:
+                cause = _ResourceExhausted(f"Queue {queue_id} at cap {self.cap}")
+                raise TimeoutError("429 RESOURCE_EXHAUSTED") from cause
+            cur.extend(dataset_record_ids)
+            return list(dataset_record_ids)
+
+    recs = [
+        {"inputs": {"session_id": f"s-{i:03d}", "sample_rank": i, "reasons": ["value_sample"]}}
+        for i in range(200)
+    ]
+    wanted = {f"s-{i:03d}" for i in range(200)}
+
+    # Case 1: empty 150-cap queue -> all 200 queued in rank order across session-review (150) + session-review-batch-2 (50).
+    rq1 = _FakeCappedRQ(cap=150)
+    added1, total1, used1 = session_review.enqueue_value_sample_batched(
+        _FakeDataset(), recs, wanted, "exp-1", ["rev@example.invalid"], rq=rq1, queue_for_fn=rq1.queue_for
+    )
+    assert added1 == 200 and total1 == 200
+    assert [name for name, _, _ in used1] == ["session-review", "session-review-batch-2"]
+    queued1 = rq1.queues["qid-session-review"] + rq1.queues["qid-session-review-batch-2"]
+    assert queued1 == [f"rec-{i:03d}" for i in range(200)]
+
+    # Case 2: session-review already holds 70 items -> packs remaining 80 slots and spills 120 to session-review-batch-2.
+    rq2 = _FakeCappedRQ(cap=150, prefilled={"session-review": 70})
+    added2, total2, used2 = session_review.enqueue_value_sample_batched(
+        _FakeDataset(), recs, wanted, "exp-1", ["rev@example.invalid"], rq=rq2, queue_for_fn=rq2.queue_for
+    )
+    assert added2 == 200 and total2 == 200
+    assert [name for name, _, _ in used2] == ["session-review", "session-review-batch-2"]
+    assert len(rq2.queues["qid-session-review"]) == 150
+    assert len(rq2.queues["qid-session-review-batch-2"]) == 120
+    new_items2 = rq2.queues["qid-session-review"][70:] + rq2.queues["qid-session-review-batch-2"]
+    assert new_items2 == [f"rec-{i:03d}" for i in range(200)]
+
+    spill_out = capsys.readouterr().out
+    assert "queue spill -> session-review-batch-2" in spill_out
+    assert "chunk_size=" in spill_out
+    assert "RESOURCE_EXHAUSTED" in spill_out
+
+
+def test_e7_jobs_yml_wires_start_end_and_generation_outcomes_with_empty_online_fallback():
+    """B1 fix: cap_session_review in bundles/evals/resources/jobs.yml declares start, end, and
+    generation_outcomes (default ''), passes --start/--end/--generation-outcomes to the review task,
+    and empty parameter values keep mode=online's rolling --hours fallback working."""
+    jobs_doc = yaml.safe_load((REPO / "bundles" / "evals" / "resources" / "jobs.yml").read_text(encoding="utf-8"))
+    sr_job = jobs_doc["resources"]["jobs"]["cap_session_review"]
+    params_by_name = {p["name"]: p["default"] for p in sr_job["parameters"]}
+    for pname in ("start", "end", "generation_outcomes"):
+        assert pname in params_by_name, f"missing job parameter {pname!r} on cap_session_review"
+        assert params_by_name[pname] == "", f"expected empty default for {pname!r}, got {params_by_name[pname]!r}"
+
+    task_params = sr_job["tasks"][0]["python_wheel_task"]["parameters"]
+    for flag, placeholder in (
+        ("--start", "{{job.parameters.start}}"),
+        ("--end", "{{job.parameters.end}}"),
+        ("--generation-outcomes", "{{job.parameters.generation_outcomes}}"),
+    ):
+        assert flag in task_params, f"missing {flag} in cap_session_review task parameters"
+        assert task_params[task_params.index(flag) + 1] == placeholder
+
+    # Empty defaults keep mode=online rolling --hours working cleanly while value_sample refuses empty start/end.
+    start_dt, end_dt, window_hours = session_review.resolve_sample_window(
+        mode="online",
+        start_raw=params_by_name["start"],
+        end_raw=params_by_name["end"],
+        hours=float(params_by_name["hours"]),
+    )
+    assert window_hours == 72.0 and (end_dt - start_dt).total_seconds() == 72.0 * 3600.0
+    with pytest.raises(ValueError, match="explicit --start and --end"):
+        session_review.resolve_sample_window(
+            mode="value_sample",
+            start_raw=params_by_name["start"],
+            end_raw=params_by_name["end"],
+            hours=float(params_by_name["hours"]),
+        )
+

@@ -3126,6 +3126,35 @@ def detect_gate_weakening_warnings(
     return warnings
 
 
+def _unproven_tasks_in_suite(edited: Path, suite_path: Path) -> list[str]:
+    """Return task paths listed in `suite_path` whose `task.toml` marks `[metadata].proof_status == 'not_proven'`."""
+    import tomllib
+    import yaml
+
+    if not suite_path.is_file():
+        return []
+    doc = yaml.safe_load(suite_path.read_text(encoding="utf-8"))
+    if not isinstance(doc, dict) or not isinstance(doc.get("tasks"), list):
+        return []
+    harbor_root = edited / "evals" / "harbor"
+    unproven: list[str] = []
+    for item in doc["tasks"]:
+        rel = item.get("path") if isinstance(item, dict) else None
+        if not isinstance(rel, str) or not rel.strip():
+            continue
+        toml_path = harbor_root / rel / "task.toml"
+        if not toml_path.is_file() or toml_path.is_symlink():
+            continue
+        try:
+            cfg = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        meta = cfg.get("metadata")
+        if isinstance(meta, dict) and str(meta.get("proof_status") or "").strip().lower() == "not_proven":
+            unproven.append(rel)
+    return unproven
+
+
 def _run_edit_eval_suite(
     *,
     installed: Path,
@@ -3194,6 +3223,29 @@ def _run_edit_eval_suite(
                 raise ValueError(f"rendered {profile_path.name} is not plain YAML: {'; '.join(problems)}")
             profile_path.write_text(rendered_profile, encoding="utf-8")
             gate.load_profile(profile_path)
+
+        final_suite_path = _check_contained(suites_dir, suites_dir / f"{suite_name}.yaml", "suite_path")
+        if unproven_paths := _unproven_tasks_in_suite(edited, final_suite_path):
+            kit_path = edited / "config" / env / "kit.yaml"
+            active_eval_suite = "suites/calibrated.yaml"
+            if kit_path.is_file():
+                kit_doc = yaml.safe_load(kit_path.read_text(encoding="utf-8")) or {}
+                ev_cfg = (kit_doc.get("bundles") or {}).get("evals") if isinstance(kit_doc.get("bundles"), dict) else None
+                if isinstance(ev_cfg, dict) and isinstance(ev_cfg.get("eval_suite"), str) and ev_cfg["eval_suite"].strip():
+                    active_eval_suite = ev_cfg["eval_suite"].strip()
+            norm_active = active_eval_suite.lstrip("./")
+            if norm_active in (f"envs/{env}/suites/{suite_name}.yaml", f"suites/{suite_name}.yaml"):
+                raise ValueError(
+                    f"cannot keep unproven uploaded task(s) {', '.join(unproven_paths)} in active eval_suite {active_eval_suite!r} "
+                    f"({adopt_benchmark.PROVE_UPLOADED_GUIDANCE})"
+                )
+            if not profile_path.is_file():
+                raise ValueError(
+                    f"suite {suite_name!r} with unproven uploaded task(s) {', '.join(unproven_paths)} requires a non-gating diagnostic profile "
+                    f"({adopt_benchmark.PROVE_UPLOADED_GUIDANCE})"
+                )
+            final_prof = yaml.safe_load(profile_path.read_text(encoding="utf-8")) or {}
+            adopt_benchmark.assert_unproven_suite_allowed(final_prof, suite_name=suite_name)
 
         drafted = _invoke_changes_draft(
             release=release,
@@ -3859,6 +3911,8 @@ def _parse_draft_benchmark_task_payload(edits_json: str) -> dict[str, Any]:
         "suite_name",
         "work_type",
         "margin",
+        "margin_rationale",
+        "proof_id",
         "covers_skills",
         "covers_mcp_servers",
         "covers_harnesses",
@@ -3900,7 +3954,13 @@ def _parse_draft_benchmark_task_payload(edits_json: str) -> dict[str, Any]:
     suite_name: str | None = None
     work_type = "general"
     margin = 0.10
+    margin_explicit = False
     margin_rationale: str | None = None
+    proof_id: str | None = None
+    if "proof_id" in parsed and parsed["proof_id"] is not None and parsed["proof_id"] != "":
+        raw_pid = parsed["proof_id"]
+        _check_regex(SAFE_ID_RE, raw_pid if _type_tag(raw_pid) == "str" else "", "proof_id")
+        proof_id = raw_pid
     if suite_name_raw is not None and suite_name_raw != "":
         if _type_tag(suite_name_raw) != "str":
             raise ValueError("suite_name must be a string or null")
@@ -3919,6 +3979,7 @@ def _parse_draft_benchmark_task_payload(edits_json: str) -> dict[str, Any]:
                 margin = _check_margin(raw_margin)
             else:
                 raise ValueError(f"invalid margin {raw_margin!r}: expected float in (0.0, 1.0)")
+            margin_explicit = True
         if "margin_rationale" in parsed and parsed["margin_rationale"] is not None:
             raw_mr = _check_safe_text(parsed["margin_rationale"], "margin_rationale", max_len=300)
             if not raw_mr.strip():
@@ -3942,7 +4003,9 @@ def _parse_draft_benchmark_task_payload(edits_json: str) -> dict[str, Any]:
         "suite_name": suite_name,
         "work_type": work_type,
         "margin": margin,
+        "margin_explicit": margin_explicit,
         "margin_rationale": margin_rationale,
+        "proof_id": proof_id,
         "covers_skills": clean_skills,
         "covers_mcp_servers": clean_mcps,
         "covers_harnesses": clean_harnesses,
@@ -4111,6 +4174,8 @@ def _run_draft_benchmark_task(
             detached_suites: list[str] = []
             removed_suites: list[str] = []
             task_name: str | None = None
+            solvability_checked = False
+            proof_status = "not_proven"
 
             if mode == "import_task":
                 if sessions_volume is None or sessions_volume.is_symlink() or not sessions_volume.is_dir():
@@ -4175,6 +4240,19 @@ def _run_draft_benchmark_task(
                 if static_issues:
                     raise ValueError("uploaded task failed static scan: " + "; ".join(static_issues))
 
+                if payload.get("proof_id"):
+                    proof_dir = _check_contained(
+                        sessions_volume,
+                        sessions_volume / "_uploaded_proofs" / payload["proof_id"],
+                        "uploaded_proof_dir",
+                    )
+                    adopt_benchmark.verify_uploaded_proof_report(
+                        proof_dir,
+                        expected_files_manifest=files_manifest,
+                    )
+                    solvability_checked = True
+                    proof_status = "proven"
+
                 task_name = adopt_benchmark._read_task_name(staged_copy)
                 task_dst = _check_contained(edited, edited / "evals" / "harbor" / "tasks" / task_repo / task_slug, "task_dst")
                 if task_dst.exists():
@@ -4191,10 +4269,26 @@ def _run_draft_benchmark_task(
                     covers_mcp_servers=payload["covers_mcp_servers"],
                     covers_harnesses=payload["covers_harnesses"],
                 )
+                adopt_benchmark._apply_proof_status_to_task_toml(task_dst / "task.toml", proof_status)
                 for rel in adopt_benchmark.EXEC_TASK_FILES:
                     if (p := task_dst / rel).is_file():
                         os.chmod(p, 0o755)
                 if payload["suite_name"]:
+                    if not solvability_checked:
+                        norm_active = active_eval_suite.lstrip("./")
+                        if norm_active in (
+                            f"envs/{env}/suites/{payload['suite_name']}.yaml",
+                            f"suites/{payload['suite_name']}.yaml",
+                        ):
+                            raise ValueError(
+                                f"cannot attach unproven uploaded task to active eval_suite {active_eval_suite!r}: "
+                                f"{adopt_benchmark.PROVE_UPLOADED_GUIDANCE}, or target a non-gating diagnostic suite"
+                            )
+                        if payload.get("margin_explicit"):
+                            raise ValueError(
+                                f"cannot attach unproven uploaded task to suite {payload['suite_name']!r} with a gating margin: "
+                                f"omit margin for a non-gating diagnostic suite, or {adopt_benchmark.PROVE_UPLOADED_GUIDANCE}"
+                            )
                     adopt_benchmark._update_suite_files(
                         edited,
                         env=env,
@@ -4204,6 +4298,7 @@ def _run_draft_benchmark_task(
                         work_type=payload["work_type"],
                         margin=payload["margin"],
                         margin_rationale=payload.get("margin_rationale"),
+                        diagnostic_unproven=not solvability_checked,
                     )
             else:
                 # mode == "remove_task"
@@ -4253,7 +4348,8 @@ def _run_draft_benchmark_task(
             return {
                 **drafted,
                 "source": "uploaded_task" if mode == "import_task" else "removed_task",
-                "solvability_checked": False,
+                "solvability_checked": solvability_checked if mode == "import_task" else False,
+                "proof_status": proof_status if mode == "import_task" else None,
                 "task_name": task_name,
                 "task_path": task_rel_path,
                 "detached_suites": detached_suites,
@@ -5465,6 +5561,8 @@ def draft_change(
     integrity_table: str = "",
     gate_results_table: str = "",
     review_dataset: str = "",
+    examples_table: str = "",
+    retention_spark: Any = None,
     code_dir: str = "",
     baseline_validator: Callable[[set[str]], None] | None = None,
 ) -> dict[str, Any]:
@@ -5660,6 +5758,9 @@ def draft_change(
                 covers_skills=clean_covers_skills,
                 covers_mcp_servers=clean_covers_mcps,
                 covers_harnesses=clean_covers_harnesses,
+                examples_table=examples_table.strip() or None,
+                sessions_volume=sessions_volume,
+                spark=retention_spark,
             )
         elif action == "promote_baseline":
             summary = _run_promote_baseline(
@@ -5829,12 +5930,16 @@ def draft_change(
     for extra_key in (
         "source",
         "solvability_checked",
+        "proof_status",
+        "retention_marked_example_ids",
+        "retention_purge_date",
+        "retention_notice",
         "task_name",
         "task_path",
         "detached_suites",
         "removed_suites",
     ):
-        if extra_key in summary:
+        if extra_key in summary and summary[extra_key] is not None:
             result[extra_key] = summary[extra_key]
     return result
 
@@ -5884,6 +5989,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--integrity-table", default="")
     p.add_argument("--gate-results-table", default="")
     p.add_argument("--review-dataset", default="")
+    p.add_argument("--examples-table", default="")
     p.add_argument("--code-dir", default="")
     return p
 
@@ -5928,11 +6034,14 @@ def main(argv: list[str] | None = None) -> None:
             integrity_table=a.integrity_table,
             gate_results_table=a.gate_results_table,
             review_dataset=a.review_dataset,
+            examples_table=a.examples_table,
             code_dir=a.code_dir,
         )
     except Exception as exc:
         print(json.dumps({"step": "refused", "ok": False, "reason": str(exc)}, sort_keys=True))
         raise
+    if result.get("retention_notice"):
+        print(result["retention_notice"])
     print(json.dumps(result, sort_keys=True))
 
 
