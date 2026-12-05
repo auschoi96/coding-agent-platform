@@ -398,6 +398,8 @@ resources:
               # stored under harbor_runs (cap-eval-only WRITE_VOLUME) and provenance-verified against the cap-known-answer Job.
               - --known-answer-dir
               - /Volumes/${var.catalog}/cap_evals/harbor_runs/_known_answer
+              - --eval-application-id
+              - ${var.eval_application_id}
               - --trigger
               - "{{job.trigger.type}}"
               - --experiment

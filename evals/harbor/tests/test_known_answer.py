@@ -283,6 +283,7 @@ def test_provenance_refuses_forged_report_wrong_job_and_jobs_yml_uses_harbor_run
     for g in gates:
         gargs = g["python_wheel_task"]["parameters"]
         assert gargs[gargs.index("--known-answer-dir") + 1] == "/Volumes/${var.catalog}/cap_evals/harbor_runs/_known_answer"
+        assert gargs[gargs.index("--eval-application-id") + 1] == "${var.eval_application_id}"
 
     # Build a legitimate on-disk run first
     ka_dir = tmp_path / "harbor_runs" / "_known_answer"
@@ -333,19 +334,53 @@ def test_provenance_refuses_forged_report_wrong_job_and_jobs_yml_uses_harbor_run
     monkeypatch.setattr(databricks.sdk, "WorkspaceClient", _FakeWSOneTime)
     assert ka.load_label_for_suite(ka_dir, digest) == ("none", None)
 
-    # 4. Real cap-known-answer Job -> accepted!
+    # 4. Impostor job named "cap-known-answer" run_as a user OR wrong SP -> refused!
+    class _FakeJobsImpostorUser:
+        def get_run(self, *, run_id):
+            return SimpleNamespace(job_id=88, run_id=run_id)
+
+        def get(self, *, job_id):
+            return SimpleNamespace(settings=SimpleNamespace(
+                name="cap-known-answer", run_as=SimpleNamespace(user_name="attacker@example.com", service_principal_name=None),
+            ))
+
+    class _FakeWSImpostorUser:
+        jobs = _FakeJobsImpostorUser()
+
+    monkeypatch.setattr(databricks.sdk, "WorkspaceClient", _FakeWSImpostorUser)
+    assert ka.load_label_for_suite(ka_dir, digest, expected_run_as="sp-cap-eval-123") == ("none", None)
+    assert ka.load_label_for_suite(ka_dir, digest) == ("none", None)
+
+    class _FakeJobsWrongSP:
+        def get_run(self, *, run_id):
+            return SimpleNamespace(job_id=88, run_id=run_id)
+
+        def get(self, *, job_id):
+            return SimpleNamespace(settings=SimpleNamespace(
+                name="cap-known-answer", run_as=SimpleNamespace(user_name=None, service_principal_name="sp-other-999"),
+            ))
+
+    class _FakeWSWrongSP:
+        jobs = _FakeJobsWrongSP()
+
+    monkeypatch.setattr(databricks.sdk, "WorkspaceClient", _FakeWSWrongSP)
+    assert ka.load_label_for_suite(ka_dir, digest, expected_run_as="sp-cap-eval-123") == ("none", None)
+
+    # 5. Real cap-known-answer Job run_as cap-eval -> accepted!
     class _FakeJobsRight:
         def get_run(self, *, run_id):
             return SimpleNamespace(job_id=88, run_id=run_id)
 
         def get(self, *, job_id):
-            return SimpleNamespace(settings=SimpleNamespace(name="cap-known-answer"))
+            return SimpleNamespace(settings=SimpleNamespace(
+                name="cap-known-answer", run_as=SimpleNamespace(user_name=None, service_principal_name="sp-cap-eval-123"),
+            ))
 
     class _FakeWSRight:
         jobs = _FakeJobsRight()
 
     monkeypatch.setattr(databricks.sdk, "WorkspaceClient", _FakeWSRight)
-    lbl, doc = ka.load_label_for_suite(ka_dir, digest)
+    lbl, doc = ka.load_label_for_suite(ka_dir, digest, expected_run_as="sp-cap-eval-123")
     assert lbl != "none" and "fp_bound=upper" in lbl and doc is not None
 
     # 5. Forged report: tampered reward (disk has 1.0 false pass, forged report claims 0.0) -> refused!
@@ -396,7 +431,7 @@ def test_gate_known_answer_is_strictly_report_only_and_fails_open_to_none(monkey
     bad_report = {**bad_summary, "check_id": "job-42", "job_run_id": 42, "results": results}
     (rep_dir / "report.json").write_text(json.dumps(bad_report), encoding="utf-8")
 
-    monkeypatch.setattr(ka, "verify_cap_known_answer_job_run", lambda rid: (rid == 42, "verified cap-known-answer"))
+    monkeypatch.setattr(ka, "verify_cap_known_answer_job_run", lambda rid, expected_run_as=None: (rid == 42, "verified cap-known-answer"))
 
     # Inject matching hex suite_digest on trials
     r_ka, _ = nightly(
@@ -413,7 +448,7 @@ def test_gate_known_answer_is_strictly_report_only_and_fails_open_to_none(monkey
     assert "fn=1/1" in r_ka["card"]["card.known_answer"]
 
     # 3. Forged report (wrong job run ID) -> gate fails closed to "none" without crashing
-    monkeypatch.setattr(ka, "verify_cap_known_answer_job_run", lambda _rid: (False, "wrong job"))
+    monkeypatch.setattr(ka, "verify_cap_known_answer_job_run", lambda _rid, expected_run_as=None: (False, "wrong job"))
     r_forged, _ = nightly(
         monkeypatch, capsys, tmp_path,
         [("job-1", 0, SAME, {"suite_digest": suite_digest}), ("job-2", 1, SAME, {"suite_digest": suite_digest})],

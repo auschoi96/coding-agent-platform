@@ -802,8 +802,9 @@ def _extract_job_run_id(doc: dict[str, Any]) -> int | None:
     return None
 
 
-def verify_cap_known_answer_job_run(run_id: int) -> tuple[bool, str]:
-    """Read-only Databricks Jobs API check (as cap-eval): verify `run_id` is a real `cap-known-answer` Job run."""
+def verify_cap_known_answer_job_run(run_id: int, *, expected_run_as: str | None = None) -> tuple[bool, str]:
+    """Read-only Databricks Jobs API check (as cap-eval): verify `run_id` is a real `cap-known-answer` Job run
+    executed as `cap-eval` (never a user-owned impostor Job of the same display name, and never a one-time submit)."""
     if not isinstance(run_id, int) or isinstance(run_id, bool) or run_id <= 0:
         return False, f"invalid job_run_id {run_id!r}"
     try:
@@ -819,7 +820,15 @@ def verify_cap_known_answer_job_run(run_id: int) -> tuple[bool, str]:
         job_name = str(getattr(settings, "name", None) or "").strip()
         if job_name != EXPECTED_JOB_NAME:
             return False, f"run {run_id} belongs to job {job_name!r}, expected {EXPECTED_JOB_NAME!r}"
-        return True, f"verified {EXPECTED_JOB_NAME} job_id={job_id} run_id={run_id}"
+        # M17 11:01Z should: Job display names aren't unique — verify run_as is a service principal matching cap-eval.
+        run_as = getattr(settings, "run_as", None) or getattr(run, "run_as", None)
+        sp_name = str(getattr(run_as, "service_principal_name", None) or "").strip()
+        user_name = str(getattr(run_as, "user_name", None) or "").strip()
+        if user_name or not sp_name:
+            return False, f"run {run_id} job {job_id} is not run_as a service principal (user_name={user_name!r})"
+        if expected_run_as and sp_name != expected_run_as.strip():
+            return False, f"run {run_id} job {job_id} run_as {sp_name!r} != expected cap-eval {expected_run_as!r}"
+        return True, f"verified {EXPECTED_JOB_NAME} job_id={job_id} run_id={run_id} run_as={sp_name}"
     except Exception as exc:  # noqa: BLE001 - fail closed on any API/auth error
         return False, f"jobs api provenance check failed: {type(exc).__name__}: {exc}"
 
@@ -829,10 +838,11 @@ def verify_report_provenance(
     doc: dict[str, Any],
     *,
     verify_job_run: Callable[[int], tuple[bool, str]] | None = None,
+    expected_run_as: str | None = None,
 ) -> tuple[bool, str]:
     """Fail-closed provenance check for a known-answer `report.json` (M17 anti-forgery MUST):
     1. `check_id` is a valid safe ID and carries a positive integer Databricks `job_run_id`.
-    2. `verify_job_run(job_run_id)` confirms the run belongs to the `cap-known-answer` Job.
+    2. `verify_job_run(job_run_id)` confirms the run belongs to the `cap-known-answer` Job run as `cap-eval`.
     3. `<known_answer_dir>/_runs/<check_id>/<case.run_id>/` exists on disk (no symlinks / traversal) with a
        Harbor `result.json` and matching `verifier/reward.txt` for every recorded case, and top-level counts
        match `results`."""
@@ -844,8 +854,10 @@ def verify_report_provenance(
     job_run_id = _extract_job_run_id(doc)
     if job_run_id is None:
         return False, f"missing numeric job_run_id for check_id {check_id!r}"
-    checker = verify_job_run or verify_cap_known_answer_job_run
-    ok, why = checker(job_run_id)
+    if verify_job_run is not None:
+        ok, why = verify_job_run(job_run_id)
+    else:
+        ok, why = verify_cap_known_answer_job_run(job_run_id, expected_run_as=expected_run_as)
     if not ok:
         return False, f"job provenance rejected: {why}"
 
@@ -918,9 +930,10 @@ def load_label_for_suite(
     suite_digest: str | None,
     *,
     verify_job_run: Callable[[int], tuple[bool, str]] | None = None,
+    expected_run_as: str | None = None,
 ) -> tuple[str, dict[str, Any] | None]:
     """Read `<known_answer_dir>/<suite_digest>/report.json` after verifying Jobs API + trial-dir provenance.
-    Report-only; fails closed to `("none", None)` if missing, corrupt, wrong Job, or forged."""
+    Report-only; fails closed to `("none", None)` if missing, corrupt, wrong Job/run_as, or forged."""
     if not known_answer_dir or not suite_digest:
         return "none", None
     digest = str(suite_digest).strip().lower()
@@ -935,7 +948,7 @@ def load_label_for_suite(
     doc = json.loads(report_path.read_text(encoding="utf-8"))
     if not isinstance(doc, dict) or str(doc.get("suite_digest") or "").strip().lower() != digest:
         return "none", None
-    ok, _why = verify_report_provenance(base, doc, verify_job_run=verify_job_run)
+    ok, _why = verify_report_provenance(base, doc, verify_job_run=verify_job_run, expected_run_as=expected_run_as)
     if not ok:
         return "none", None
     return label_of(doc), doc

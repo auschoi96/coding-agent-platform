@@ -1915,6 +1915,8 @@ def main() -> None:
                    help="cap_evals.faithfulness_review; card.faithfulness summarises the people's answers on this run's measurement (report only)")
     p.add_argument("--known-answer-dir", default="",
                    help="cap-eval-only harbor_runs/_known_answer folder holding provenance-verified known-answer reports (<dir>/<suite_digest>/report.json) for card.known_answer (report only)")
+    p.add_argument("--eval-application-id", default="",
+                   help="Expected cap-eval service principal application ID for verifying cap-known-answer Job run_as provenance")
     p.add_argument("--trigger", default="", help="The Job run's trigger type ({{job.trigger.type}}): periodic for the nightly canary")
     p.add_argument("--experiment", required=True)
     p.add_argument("--baseline-run-ids", default="", help="Space-separated run IDs; empty picks the last 3 unflagged runs in the slot, back to the newest accepted one")
@@ -2247,7 +2249,11 @@ def judge(a, spark, mlflow, F) -> dict:
         from cap_harbor.known_answer import load_label_for_suite
 
         try:
-            known_answer_label, known_answer_report = load_label_for_suite(a.known_answer_dir, suite_digest)
+            known_answer_label, known_answer_report = load_label_for_suite(
+                a.known_answer_dir,
+                suite_digest,
+                expected_run_as=str(getattr(a, "eval_application_id", "") or "").strip() or None,
+            )
         except Exception as e:  # noqa: BLE001 - report only: falls back to 'none', verdict unaffected
             print(f"card.known_answer fallback to none: {type(e).__name__}: {e}")
             known_answer_label, known_answer_report = "none", None
