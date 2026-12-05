@@ -72,6 +72,7 @@ import { EvalsPage } from './pages/Evals';
 import { FleetPage } from './pages/Fleet';
 import { OverviewPage } from './pages/Overview';
 import { PartsPage } from './pages/Parts';
+import { ReviewPage } from './pages/Review';
 import { ValuePage } from './pages/Value';
 
 const NAV_ICONS: Record<NavId, LucideIcon> = {
@@ -359,6 +360,7 @@ const router = createBrowserRouter([
           { path: '/evals', element: <EvalsHub /> },
           { path: '/changes', element: <ChangesHub /> },
           { path: '/changes/:id', element: <ChangeSetPage /> },
+          { path: '/review', element: <ReviewPage /> },
           ...OLD_ROUTE_REDIRECTS.map(({ from, toPath, defaultParams }) => ({
             path: from,
             element: <PreserveRedirect toPath={toPath} defaultParams={defaultParams} />,

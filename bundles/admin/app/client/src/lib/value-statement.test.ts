@@ -356,5 +356,64 @@ describe('value-statement (WP5.2 & D6)', () => {
     ).toBe(false);
     expect(parseFaithfulnessLabel('37/40 agreed (92.5%)').met).toBe(false);
     expect(evaluateValueStatementD6(makeRow({ card_faithfulness: '37/40 agreed (92.5%)' })).eligible).toBe(false);
+
+    // 7) S4: cutoff=mismatch fails closed, hides fp/fn figures, and explains why
+    const cutoffMismatch =
+      'setup=candidate;sampled=40;human=34;unsure=3;unanswered=3;automated=0;fp=2/20;fp_ci=0.01-0.32;fn=1/14;fn_ci=0.00-0.34;cutoff=mismatch;levels=18/9/5/2';
+    const parsedMismatch = parseFaithfulnessLabel(cutoffMismatch);
+    expect(parsedMismatch.valid).toBe(true);
+    expect(parsedMismatch.met).toBe(false);
+    const d6Mismatch = evaluateValueStatementD6(makeRow({ card_faithfulness: cutoffMismatch }));
+    expect(d6Mismatch.eligible).toBe(false);
+    expect(d6Mismatch.rows.row2Faithful.ok).toBe(false);
+    expect(d6Mismatch.rows.row2Faithful.detail).toContain('hidden because the measurement cutoff does not match');
+    expect(d6Mismatch.rows.row2Faithful.detail).not.toContain('2/20');
+    expect(d6Mismatch.rows.row2Faithful.detail).not.toContain('1/14');
+    expect(d6Mismatch.rows.row2Faithful.detail).not.toContain('0.01');
+    expect(d6Mismatch.rows.row2Faithful.detail).not.toContain('false passes');
+    expect(d6Mismatch.rows.row2Faithful.detail).not.toContain('false fails');
+
+    // 8) M17 11:38Z / Design-E8 v3.8: whole-label `faithfulness=unavailable:<reason>`
+    const unavailableLabel = 'faithfulness=unavailable:hmac_secret_missing';
+    const parsedUnavailable = parseFaithfulnessLabel(unavailableLabel);
+    expect(parsedUnavailable).toEqual({
+      valid: true,
+      met: false,
+      setups: [],
+      unavailableReason: 'hmac_secret_missing',
+    });
+    const d6Unavailable = evaluateValueStatementD6(makeRow({ card_faithfulness: unavailableLabel }));
+    expect(d6Unavailable.eligible).toBe(false);
+    expect(d6Unavailable.rows.row2Faithful.ok).toBe(false);
+    expect(d6Unavailable.rows.row2Faithful.detail).toBe("Grader agreement unavailable (the review key isn't set up).");
+    expect(d6Unavailable.disabledReason).toBe("Grader agreement unavailable (the review key isn't set up).");
+    expect(d6Unavailable.rows.row2Faithful.detail.toLowerCase()).not.toContain('not measured yet');
+
+    const unavailableDoc = buildValueStatement(makeRow({ card_faithfulness: unavailableLabel }));
+    expect(unavailableDoc.graderReviewerAgreement).toBe("Grader agreement unavailable (the review key isn't set up).");
+    const unavailExclusion = unavailableDoc.notCovered.find((entry) =>
+      entry.startsWith('Independent human grader-reviewer agreement')
+    );
+    expect(unavailExclusion).toBe(
+      "Independent human grader-reviewer agreement (unavailable: the review key isn't set up)."
+    );
+    expect(unavailExclusion).not.toContain(').)');
+    expect(formatValueStatementMarkdown(unavailableDoc)).toContain(
+      "Grader agreement unavailable (the review key isn't set up)."
+    );
+
+    // Generic fallback reason formatting (underscores -> spaces)
+    const parsedGenericUnavail = parseFaithfulnessLabel('faithfulness=unavailable:meta_table_unreadable');
+    expect(parsedGenericUnavail).toEqual({
+      valid: true,
+      met: false,
+      setups: [],
+      unavailableReason: 'meta_table_unreadable',
+    });
+    const d6GenericUnavail = evaluateValueStatementD6(
+      makeRow({ card_faithfulness: 'faithfulness=unavailable:meta_table_unreadable' })
+    );
+    expect(d6GenericUnavail.rows.row2Faithful.ok).toBe(false);
+    expect(d6GenericUnavail.rows.row2Faithful.detail).toBe('Grader agreement unavailable (meta table unreadable).');
   });
 });

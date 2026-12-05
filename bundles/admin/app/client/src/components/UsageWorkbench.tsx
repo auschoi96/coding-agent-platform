@@ -845,7 +845,10 @@ export function UsageWorkbench() {
             aria-label="Time range"
             data-testid="usage-filter-range"
             value={timeRange}
-            onChange={(e) => setTimeRange(e.target.value === '24h' ? '24h' : '7d')}
+            onChange={(e) => {
+              setTimeRange(e.target.value === '24h' ? '24h' : '7d');
+              setClockNow(Date.now());
+            }}
             className="h-8 rounded-md border border-border bg-card px-2.5 text-xs text-foreground"
           >
             <option value="7d">Last 7 days</option>

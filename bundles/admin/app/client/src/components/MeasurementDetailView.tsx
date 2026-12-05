@@ -1,3 +1,4 @@
+import { Link } from 'react-router';
 import { Badge, Button } from '@databricks/appkit-ui/react';
 import { ArrowLeft, Award, FlaskConical } from 'lucide-react';
 import { KitStat, KitStatStrip } from '@/components/kit';
@@ -23,6 +24,12 @@ import {
 } from '@/lib/format';
 import { formatSignedPtsOneDecimal, hasMixedBasis } from '@/lib/value-headline';
 import type { MeasurementGroupSummary } from '../../../shared/measurement-group';
+import {
+  formatFaithfulnessSetupLine,
+  formatFaithfulnessUnavailableLine,
+  parseFaithfulnessLabel,
+} from '@/lib/value-statement';
+import { UNSURE_CAUTION_THRESHOLD, type ReviewSummaryResponse } from '../../../shared/review-types';
 
 export interface MeasurementDetailRow {
   run_id: string;
@@ -53,6 +60,7 @@ export interface MeasurementDetailRow {
   card_broken_kinds?: string | null;
   card_incomplete_kinds?: string | null;
   card_review_provenance?: string | null;
+  card_faithfulness?: string | null;
   card_comparison?: string | null;
   card_arm?: string | null;
   measurement_group?: string | null;
@@ -62,6 +70,7 @@ export interface MeasurementDetailRow {
 export interface MeasurementDetailViewProps {
   row: MeasurementDetailRow;
   measurementGroup?: MeasurementGroupSummary | null;
+  reviewStatus?: ReviewSummaryResponse | null;
   latency?: { p50_sec: number | null; p95_sec: number | null; trial_count: number } | null;
   metrics?: ReadonlyArray<{ metric_name: string; avg_score: number; trial_count: number }>;
   promotable: boolean;
@@ -298,6 +307,7 @@ function MeasurementIntervalFigure({
 export function MeasurementDetailView({
   row,
   measurementGroup = null,
+  reviewStatus = null,
   latency,
   metrics = [],
   promotable,
@@ -441,6 +451,59 @@ export function MeasurementDetailView({
                 <ReviewProvenancePill provenance={row.card_review_provenance} />
               </div>
             )}
+            {(() => {
+              const parsed = parseFaithfulnessLabel(row.card_faithfulness);
+              if (!parsed.valid) return null;
+              if (parsed.unavailableReason) {
+                return (
+                  <div
+                    data-testid="measurement-detail-faithfulness"
+                    className="space-y-1 text-xs text-muted-foreground"
+                  >
+                    <p className="leading-relaxed">{formatFaithfulnessUnavailableLine(parsed.unavailableReason)}</p>
+                  </div>
+                );
+              }
+              if (parsed.setups.length === 0) return null;
+              return (
+                <div data-testid="measurement-detail-faithfulness" className="space-y-1 text-xs text-muted-foreground">
+                  {parsed.setups.map((s) => (
+                    <p key={s.setup} className="leading-relaxed">
+                      <span className="font-medium text-foreground">{escapeInvisibleChars(s.setup)}:</span>{' '}
+                      {formatFaithfulnessSetupLine(s)}
+                    </p>
+                  ))}
+                </div>
+              );
+            })()}
+            {reviewStatus && reviewStatus.isReviewer && reviewStatus.needsMoreAnswers > 0 && (
+              <div
+                data-testid="measurement-detail-review-prompt"
+                className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground"
+              >
+                <span>
+                  Grader agreement: needs {count(reviewStatus.needsMoreAnswers)} more{' '}
+                  {reviewStatus.needsMoreAnswers === 1 ? 'answer' : 'answers'}
+                </span>
+                <Link
+                  to={`/review?queue=${encodeURIComponent(reviewStatus.queue)}`}
+                  className="font-medium text-link underline-offset-4 hover:underline"
+                >
+                  Review now
+                </Link>
+              </div>
+            )}
+            {reviewStatus?.unsureRate &&
+              reviewStatus.unsureRate.total > 0 &&
+              reviewStatus.unsureRate.unsure / reviewStatus.unsureRate.total > UNSURE_CAUTION_THRESHOLD && (
+                <div
+                  data-testid="measurement-detail-unsure-caution"
+                  className="rounded-md border border-warning-line bg-warning-subtle px-3 py-1.5 text-xs text-foreground"
+                >
+                  Reviewers were unsure on {count(reviewStatus.unsureRate.unsure)} of{' '}
+                  {count(reviewStatus.unsureRate.total)}: the requests may be too vague to judge
+                </div>
+              )}
             <IntegrityReviewIncompleteCallout cardIncompleteKinds={row.card_incomplete_kinds} rung={v.rung} />
             <h3 className="text-lg font-semibold leading-snug text-foreground">{headline}</h3>
             <p className="text-xs leading-relaxed text-muted-foreground break-words">{explanation}</p>

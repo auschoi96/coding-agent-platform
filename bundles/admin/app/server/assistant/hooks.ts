@@ -6,15 +6,9 @@
 
 import type { HookCallbackMatcher, HookJSONOutput } from '@anthropic-ai/claude-agent-sdk';
 import type { AssistantToolEvent } from '../../shared/assistant-types';
+import { redactSecrets as sharedRedactSecrets } from '../redact';
 
 export const DEFAULT_UNTRUSTED_MAX_BYTES = 16_384;
-const REDACTED = '[REDACTED]';
-
-// Linear-time secret patterns (no nested quantifiers, safe against ReDoS).
-const DATABRICKS_TOKEN_RE = /\b(?:dapi|dkea|dose)[A-Za-z0-9_-]{6,}/gi;
-const BEARER_TOKEN_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]{6,}/gi;
-const KV_SECRET_RE =
-  /\b(token|secret|access_token|refresh_token|api_key|client_secret|password|x-forwarded-access-token)\s*([=:])\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;&"'<>]+)/gi;
 
 // Matches any opening or closing <untrusted_data ...> tag or unclosed </untrusted_data fragment.
 const UNTRUSTED_CLOSE_TAG_RE = /<\/\s*untrusted_data\b[^>]*>/gi;
@@ -24,10 +18,7 @@ const UNTRUSTED_OPEN_TAG_RE = /<\s*untrusted_data\b[^>]*>/gi;
 const SAFE_SOURCE_RE = /[^A-Za-z0-9._:/-]/g;
 
 export function redactSecrets(input: string): string {
-  return input
-    .replace(DATABRICKS_TOKEN_RE, REDACTED)
-    .replace(BEARER_TOKEN_RE, `Bearer ${REDACTED}`)
-    .replace(KV_SECRET_RE, (_match, key: string, sep: string) => `${key}${sep}${REDACTED}`);
+  return sharedRedactSecrets(input, '[REDACTED]');
 }
 
 export function escapeUntrustedTags(input: string): string {

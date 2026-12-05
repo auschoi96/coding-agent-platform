@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { MemoryRouter } from 'react-router';
 import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('@databricks/appkit-ui/react', () => ({
@@ -215,5 +216,87 @@ describe('MeasurementDetailView (Kit §9.4 board-evals-measurement)', () => {
     expect(html).toContain('Unknown');
     expect(html).toContain('canary task passed');
     expect(html).not.toContain('Propose this change');
+  });
+
+  it('review-flow-spec §1 & §4.1: shows Review now link only to reviewers, flags >20% unsure rate, and states cutoff + 4-level distribution from card.faithfulness', () => {
+    const reviewerHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <MeasurementDetailView
+          row={makeRow({
+            card_faithfulness:
+              'setup=candidate;sampled=40;human=34;unsure=3;unanswered=3;automated=0;fp=2/20;fp_ci=0.01-0.32;fn=1/14;fn_ci=0.00-0.34;cutoff=accept;levels=18/9/5/2',
+          })}
+          reviewStatus={{
+            queue: 'faithfulness-review',
+            isReviewer: true,
+            pendingForViewer: 5,
+            unassignedPending: 0,
+            estimateMinutes: 15,
+            estimateBasis: 'seeded',
+            needsMoreAnswers: 14,
+            unsureRate: { unsure: 9, total: 30, requestUnclearCount: 1 },
+            week: { done: 7, target: 30 },
+          }}
+          promotable={false}
+          canMeasureAgain
+          onBack={vi.fn()}
+          onMeasureAgain={vi.fn()}
+          onProposeChange={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+    expect(reviewerHtml).toContain('Grader agreement: needs 14 more answers');
+    expect(reviewerHtml).toContain('Review now');
+    expect(reviewerHtml).toContain('/review?queue=faithfulness-review');
+    expect(reviewerHtml).toContain('Reviewers were unsure on 9 of 30: the requests may be too vague to judge');
+    expect(reviewerHtml).toContain('accept cutoff');
+    expect(reviewerHtml).toContain('Yes as is 18, small fixes 9, rework 5, wrong 2');
+
+    const nonReviewerHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <MeasurementDetailView
+          row={makeRow()}
+          reviewStatus={{
+            queue: 'faithfulness-review',
+            isReviewer: false,
+            pendingForViewer: 0,
+            unassignedPending: 0,
+            estimateMinutes: null,
+            estimateBasis: 'seeded',
+            needsMoreAnswers: 14,
+            unsureRate: { unsure: 2, total: 30, requestUnclearCount: 0 },
+            week: { done: 7, target: 30 },
+          }}
+          promotable={false}
+          canMeasureAgain
+          onBack={vi.fn()}
+          onMeasureAgain={vi.fn()}
+          onProposeChange={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+    expect(nonReviewerHtml).not.toContain('Review now');
+    expect(nonReviewerHtml).not.toContain('the requests may be too vague to judge');
+  });
+
+  it('M17 11:38Z: renders "Grader agreement unavailable" with plain reason for faithfulness=unavailable:hmac_secret_missing (never "not measured yet")', () => {
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <MeasurementDetailView
+          row={makeRow({
+            card_faithfulness: 'faithfulness=unavailable:hmac_secret_missing',
+          })}
+          promotable={false}
+          canMeasureAgain
+          onBack={vi.fn()}
+          onMeasureAgain={vi.fn()}
+          onProposeChange={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+    expect(html).toContain('data-testid="measurement-detail-faithfulness"');
+    expect(html).toContain('Grader agreement unavailable');
+    expect(html).toContain('the review key isn&#x27;t set up');
+    expect(html.toLowerCase()).not.toContain('not measured yet');
   });
 });

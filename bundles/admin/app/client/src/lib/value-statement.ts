@@ -89,6 +89,15 @@ export interface ParsedFaithfulnessCi {
   high: string;
 }
 
+export type ParsedFaithfulnessCutoff = 'accept' | 'strict' | 'mismatch';
+
+export interface ParsedFaithfulnessLevels {
+  asIs: number;
+  smallFixes: number;
+  rework: number;
+  wrong: number;
+}
+
 export interface ParsedFaithfulnessSetup {
   setup: string;
   sampled: number;
@@ -104,6 +113,12 @@ export interface ParsedFaithfulnessSetup {
   fnNoFailingAttempts: boolean;
   /** True iff human > 0, fp has n > 0 with CI, and either fn has m > 0 with CI or fnNoFailingAttempts holds. */
   measured: boolean;
+  /** Optional Design-E8 v3.8 pre-registered cutoff (`accept`, `strict`, or `mismatch`). */
+  cutoff?: ParsedFaithfulnessCutoff | null;
+  /** Optional Design-E8 v3.8 4-level distribution (`as_is / small_fixes / rework / wrong`). */
+  levels?: ParsedFaithfulnessLevels | null;
+  /** Optional Design-E8 v3.8 count of legacy binary `yes` answers excluded under `strict`. */
+  unmapped?: number;
 }
 
 export interface ParsedFaithfulnessLabel {
@@ -111,6 +126,23 @@ export interface ParsedFaithfulnessLabel {
   /** D6 row 2: true iff at least one setup parsed and EVERY setup is measured. */
   met: boolean;
   setups: ParsedFaithfulnessSetup[];
+  /** Design-E8 v3.8 whole-label unavailable reason (`faithfulness=unavailable:<reason>`). */
+  unavailableReason?: string;
+}
+
+const UNAVAILABLE_FAITHFULNESS_RE = /^faithfulness=unavailable:([A-Za-z0-9_.-]+)$/;
+
+const UNAVAILABLE_REASON_COPY: Readonly<Record<string, string>> = {
+  hmac_secret_missing: "the review key isn't set up",
+};
+
+export function formatFaithfulnessUnavailableReason(reason: string): string {
+  const key = reason.trim().toLowerCase();
+  return UNAVAILABLE_REASON_COPY[key] ?? reason.trim().replace(/_/g, ' ');
+}
+
+export function formatFaithfulnessUnavailableLine(reason: string): string {
+  return `Grader agreement unavailable (${formatFaithfulnessUnavailableReason(reason)}).`;
 }
 
 export interface ValueStatementFaithfulnessLine {
@@ -230,6 +262,12 @@ export function parseFaithfulnessLabel(raw: string | null | undefined): ParsedFa
   const cleaned = cleanText(raw);
   if (!cleaned) return { valid: false, met: false, setups: [] };
 
+  // Design-E8 v3.8 whole-label unavailable form (`faithfulness=unavailable:<reason>`, e.g. `hmac_secret_missing`).
+  const unavailableMatch = UNAVAILABLE_FAITHFULNESS_RE.exec(cleaned);
+  if (unavailableMatch) {
+    return { valid: true, met: false, setups: [], unavailableReason: unavailableMatch[1] };
+  }
+
   const groups = cleaned.split('|').map((g) => g.trim());
   if (groups.length === 0 || groups.some((g) => g === '')) {
     return { valid: false, met: false, setups: [] };
@@ -283,7 +321,40 @@ export function parseFaithfulnessLabel(raw: string | null | undefined): ParsedFa
     const fnMeasured = fn.denom > 0 && fnCiRes.value !== null;
     const fnNoFailingAttempts =
       fn.denom === 0 && fp.denom > 0 && unanswered === 0 && unsure === 0 && automated === 0 && sampled === fp.denom;
-    const measured = human > 0 && fpMeasured && (fnMeasured || fnNoFailingAttempts);
+
+    // Optional Design-E8 v3.8 4-level & cutoff extension (`;cutoff=...;levels=a/b/c/d[;unmapped=M]`).
+    let cutoff: ParsedFaithfulnessCutoff | null = null;
+    const rawCutoff = kv.get('cutoff');
+    if (rawCutoff !== undefined) {
+      if (rawCutoff === 'accept' || rawCutoff === 'strict' || rawCutoff === 'mismatch') {
+        cutoff = rawCutoff;
+      } else {
+        return { valid: false, met: false, setups: [] };
+      }
+    }
+
+    let levels: ParsedFaithfulnessLevels | null = null;
+    const rawLevels = kv.get('levels');
+    if (rawLevels !== undefined) {
+      const m = /^(\d+)\/(\d+)\/(\d+)\/(\d+)$/.exec(rawLevels);
+      if (!m) return { valid: false, met: false, setups: [] };
+      levels = {
+        asIs: Number(m[1]),
+        smallFixes: Number(m[2]),
+        rework: Number(m[3]),
+        wrong: Number(m[4]),
+      };
+    }
+
+    let unmapped = 0;
+    const rawUnmapped = kv.get('unmapped');
+    if (rawUnmapped !== undefined) {
+      const parsedUnmapped = parseNonNegativeIntToken(rawUnmapped);
+      if (parsedUnmapped === null) return { valid: false, met: false, setups: [] };
+      unmapped = parsedUnmapped;
+    }
+
+    const measured = human > 0 && fpMeasured && (fnMeasured || fnNoFailingAttempts) && cutoff !== 'mismatch';
 
     setups.push({
       setup,
@@ -298,6 +369,9 @@ export function parseFaithfulnessLabel(raw: string | null | undefined): ParsedFa
       fnCi: fnCiRes.value,
       fnNoFailingAttempts,
       measured,
+      ...(cutoff !== null ? { cutoff } : {}),
+      ...(levels !== null ? { levels } : {}),
+      ...(unmapped > 0 ? { unmapped } : {}),
     });
   }
 
@@ -308,19 +382,39 @@ export function parseFaithfulnessLabel(raw: string | null | undefined): ParsedFa
   };
 }
 
+export function formatFaithfulnessLevelsSuffix(s: ParsedFaithfulnessSetup): string {
+  const parts: string[] = [];
+  if (s.cutoff === 'accept') parts.push('accept cutoff');
+  else if (s.cutoff === 'strict') parts.push('strict cutoff');
+  else if (s.cutoff === 'mismatch') parts.push('cutoff mismatch');
+  if (s.levels) {
+    parts.push(
+      `levels: Yes as is ${count(s.levels.asIs)}, small fixes ${count(s.levels.smallFixes)}, rework ${count(s.levels.rework)}, wrong ${count(s.levels.wrong)}`
+    );
+  }
+  if (s.unmapped && s.unmapped > 0) {
+    parts.push(`${count(s.unmapped)} unmapped legacy yes`);
+  }
+  return parts.length > 0 ? ` (${parts.join('; ')})` : '';
+}
+
 export function formatFaithfulnessSetupLine(s: ParsedFaithfulnessSetup): string {
   const answerWord = s.human === 1 ? 'answer' : 'answers';
+  const suffix = formatFaithfulnessLevelsSuffix(s);
+  if (s.cutoff === 'mismatch') {
+    return `Grader vs reviewer: hidden because the measurement cutoff does not match the pre-registered plan (${count(s.human)} human ${answerWord})${suffix}`;
+  }
   if (s.measured && s.fpCi) {
     const fnPart =
       s.fn.denom > 0 && s.fnCi
         ? `false fails ${s.fn.num}/${s.fn.denom} (95% CI ${s.fnCi.low}–${s.fnCi.high})`
         : 'false fails: no failing attempts to check';
-    return `Grader vs reviewer: false passes ${s.fp.num}/${s.fp.denom} (95% CI ${s.fpCi.low}–${s.fpCi.high}), ${fnPart}, from ${count(s.human)} human ${answerWord}`;
+    return `Grader vs reviewer: false passes ${s.fp.num}/${s.fp.denom} (95% CI ${s.fpCi.low}–${s.fpCi.high}), ${fnPart}, from ${count(s.human)} human ${answerWord}${suffix}`;
   }
   if (s.fp.denom > 0 && s.fpCi) {
-    return `Grader vs reviewer: false passes ${s.fp.num}/${s.fp.denom} (95% CI ${s.fpCi.low}–${s.fpCi.high}), false fails ${NOT_MEASURED_YET} (${s.fn.num}/${s.fn.denom}), from ${count(s.human)} human ${answerWord}`;
+    return `Grader vs reviewer: false passes ${s.fp.num}/${s.fp.denom} (95% CI ${s.fpCi.low}–${s.fpCi.high}), false fails ${NOT_MEASURED_YET} (${s.fn.num}/${s.fn.denom}), from ${count(s.human)} human ${answerWord}${suffix}`;
   }
-  return `Grader vs reviewer: ${NOT_MEASURED_YET} (from ${count(s.human)} human ${answerWord})`;
+  return `Grader vs reviewer: ${NOT_MEASURED_YET} (from ${count(s.human)} human ${answerWord})${suffix}`;
 }
 
 function isStarterSuiteRow(row: Pick<ValueStatementGateRow, 'suite' | 'suite_slug'>): boolean {
@@ -432,11 +526,13 @@ export function evaluateValueStatementD6(
 
   const parsedFaithfulness = parseFaithfulnessLabel(row.card_faithfulness);
   const row2Ok = parsedFaithfulness.met;
-  const row2Detail = parsedFaithfulness.valid
-    ? parsedFaithfulness.setups.length === 1
-      ? formatFaithfulnessSetupLine(parsedFaithfulness.setups[0])
-      : parsedFaithfulness.setups.map((s) => `${s.setup}: ${formatFaithfulnessSetupLine(s)}`).join('; ')
-    : NOT_MEASURED_YET;
+  const row2Detail = parsedFaithfulness.unavailableReason
+    ? formatFaithfulnessUnavailableLine(parsedFaithfulness.unavailableReason)
+    : parsedFaithfulness.valid
+      ? parsedFaithfulness.setups.length === 1
+        ? formatFaithfulnessSetupLine(parsedFaithfulness.setups[0])
+        : parsedFaithfulness.setups.map((s) => `${s.setup}: ${formatFaithfulnessSetupLine(s)}`).join('; ')
+      : NOT_MEASURED_YET;
 
   const v = gateVerdict(row);
   const claim = (row.pre_registered_claim ?? '').trim().toLowerCase() === 'safe' ? 'safe' : 'better';
@@ -469,7 +565,9 @@ export function evaluateValueStatementD6(
   if (!row1Ok) {
     disabledReason = 'No recorded sample seed yet.';
   } else if (!row2Ok) {
-    disabledReason = 'Needs grader agreement.';
+    disabledReason = parsedFaithfulness.unavailableReason
+      ? formatFaithfulnessUnavailableLine(parsedFaithfulness.unavailableReason)
+      : 'Needs grader agreement.';
   } else if (!row3Ok) {
     disabledReason = row3Detail;
   }
@@ -570,8 +668,9 @@ export function buildValueStatement(
         line: formatFaithfulnessSetupLine(s),
       }))
     : [];
-  const graderReviewerAgreement =
-    graderReviewerAgreementSetups.length === 0
+  const graderReviewerAgreement = parsedFaithfulness.unavailableReason
+    ? formatFaithfulnessUnavailableLine(parsedFaithfulness.unavailableReason)
+    : graderReviewerAgreementSetups.length === 0
       ? NOT_MEASURED_YET
       : graderReviewerAgreementSetups.length === 1
         ? graderReviewerAgreementSetups[0].line
@@ -628,7 +727,11 @@ export function buildValueStatement(
   }
   notCovered.push(NO_AGREEMENT_THRESHOLD_EXCLUSION);
   if (!d6.rows.row2Faithful.ok) {
-    notCovered.push('Independent human grader-reviewer agreement (card.faithfulness is not measured yet).');
+    notCovered.push(
+      parsedFaithfulness.unavailableReason
+        ? `Independent human grader-reviewer agreement (unavailable: ${formatFaithfulnessUnavailableReason(parsedFaithfulness.unavailableReason)}).`
+        : 'Independent human grader-reviewer agreement (card.faithfulness is not measured yet).'
+    );
   }
   for (const ex of row.extra_exclusions ?? []) {
     const cleaned = cleanText(ex);
