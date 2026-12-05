@@ -6,6 +6,11 @@ import { CAP_OPEN_ASSISTANT_EVENT } from '@/components/GettingStartedCard';
 import { KitBanner } from '@/components/kit/KitBanner';
 import { MeasurementGroupCard } from '@/components/MeasurementGroupCard';
 import {
+  IntegrityReviewIncompleteBadge,
+  IntegrityReviewIncompleteCallout,
+  ReviewProvenancePill,
+} from '@/components/Wp38AuditPanels';
+import {
   ExternalLink,
   Failed,
   Loading,
@@ -84,6 +89,8 @@ type LinkedVerdict = {
   verdict: string | null;
   variant: string | null;
   gated_at: string | null;
+  card_incomplete_kinds?: string | null;
+  card_review_provenance?: string | null;
   measurementGroup?: MeasurementGroupSummary | null;
 };
 type ActionOut = { run?: number; verdict?: LinkedVerdict | null };
@@ -986,10 +993,17 @@ export function ChangeSetPage() {
                     </div>
                   )}
                   {linked && (
-                    <div className="text-muted-foreground break-words">
-                      Linked eval run <span className="font-mono">{linked.run_id}</span>: verdict{' '}
-                      {linked.verdict ?? 'none recorded'}, variant {linked.variant ?? 'as shipped'}
-                      {linked.gated_at ? `, gated ${linked.gated_at}` : ''}.
+                    <div className="space-y-1.5 text-muted-foreground break-words">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span>
+                          Linked eval run <span className="font-mono">{linked.run_id}</span>: verdict{' '}
+                          {linked.verdict ?? 'none recorded'}, variant {linked.variant ?? 'as shipped'}
+                          {linked.gated_at ? `, gated ${linked.gated_at}` : ''}.
+                        </span>
+                        <IntegrityReviewIncompleteBadge cardIncompleteKinds={linked.card_incomplete_kinds} />
+                      </div>
+                      <IntegrityReviewIncompleteCallout cardIncompleteKinds={linked.card_incomplete_kinds} />
+                      <ReviewProvenancePill provenance={linked.card_review_provenance} />
                     </div>
                   )}
                   {activeGroupSummary ? (

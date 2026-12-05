@@ -8,6 +8,8 @@ SELECT run_id, harness, model, variant, suite, trigger, verdict, reasons, mde, p
   try_element_at(labels, 'card.margin') AS card_margin,
   try_element_at(labels, 'card.broken') AS card_broken,
   try_element_at(labels, 'card.broken_kinds') AS card_broken_kinds,
+  try_element_at(labels, 'card.incomplete_kinds') AS card_incomplete_kinds,
+  try_element_at(labels, 'card.review_provenance') AS card_review_provenance,
   try_element_at(labels, 'card.comparison') AS card_comparison,
   try_element_at(labels, 'card.arm') AS card_arm,
   try_element_at(labels, 'card.cross_time_caveat') AS card_cross_time_caveat,

@@ -832,4 +832,91 @@ describe('D5c(b): Evals rendering of JSON-text ARRAY reasons', () => {
     expect(html).not.toContain('[&quot;pass@1');
     expect(html).not.toContain('["pass@1');
   });
+
+  it('WP3.8 §1.1 & §1.2: renders amber Integrity review expired (>7d) badge, subtitle, and Review answers pill (hiding "none") and blocks baseline promotion', () => {
+    queryState.set('integrity_summary', okState([{ trials_scanned: 10, hack: 0, suspicious: 1, no_trajectory: 0 }]));
+    queryState.set(
+      'quality_summary',
+      okState([{ trials: 5, lint_new: 0, security_new_high: 0, secrets_new: 0, trials_with_extra_files: 0 }])
+    );
+    queryState.set('eval_arm_latency', okState([]));
+    queryState.set('eval_run_metrics', okState([]));
+    queryState.set('eval_runs', okState([]));
+    queryState.set('session_failure_clusters', okState([]));
+    queryState.set(
+      'gate_results',
+      okState([
+        {
+          run_id: 'job-wp38-exp',
+          harness: 'claude-code',
+          model: 'test_cat.cap_gateway.coding_default',
+          variant: '',
+          suite: 'suites/starter.yaml',
+          trigger: 'one_time',
+          verdict: 'incomplete',
+          reasons: ['expired integrity review'],
+          mde: null,
+          pass_at_1: 0.7,
+          baseline_pass_at_1: 0.7,
+          delta: 0,
+          valid_trials: 10,
+          excluded_trials: 1,
+          est_list_cost_per_success: null,
+          gated_at: '2026-12-04T12:00:00Z',
+          card_verdict: 'incomplete',
+          card_better: 'false',
+          card_costs_more: 'false',
+          card_margin: '0.10',
+          card_incomplete_kinds: 'expired_integrity_review',
+          card_review_provenance: 'human=3,rule=1,expired=2,pending=0',
+          card_comparison: null,
+          card_arm: null,
+        },
+        {
+          run_id: 'job-wp38-await',
+          harness: 'claude-code',
+          model: 'test_cat.cap_gateway.coding_default',
+          variant: '',
+          suite: 'suites/starter.yaml',
+          trigger: 'one_time',
+          verdict: 'incomplete',
+          reasons: ['awaiting integrity review'],
+          mde: null,
+          pass_at_1: 0.7,
+          baseline_pass_at_1: 0.7,
+          delta: 0,
+          valid_trials: 10,
+          excluded_trials: 1,
+          est_list_cost_per_success: null,
+          gated_at: '2026-12-04T11:00:00Z',
+          card_verdict: 'incomplete',
+          card_better: 'false',
+          card_costs_more: 'false',
+          card_margin: '0.10',
+          card_incomplete_kinds: 'awaiting_integrity_review',
+          card_review_provenance: 'none',
+          card_comparison: null,
+          card_arm: null,
+        },
+      ])
+    );
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <EvalsPage />
+      </MemoryRouter>
+    );
+
+    expect(html).toContain('Integrity review expired (&gt;7d)');
+    expect(html).toContain('Awaiting integrity review');
+    expect(html).toContain(
+      'Unreviewed integrity flag(s) passed the 7-day window. The run stays Incomplete (blocking baseline promotion and Change Approve) until a reviewer marks each item in Integrity Review and repairs the gate task.'
+    );
+    expect(html).toContain('Review answers:');
+    expect(html).toContain('3 human');
+    expect(html).toContain('1 rule');
+    expect(html).toContain('2 expired');
+    expect(html).toContain('0 pending');
+    expect(html).not.toContain('Promote to Baseline');
+  });
 });

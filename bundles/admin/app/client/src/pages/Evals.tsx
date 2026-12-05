@@ -37,6 +37,11 @@ import { FailureClustersSection } from '@/components/FailureClustersSection';
 import { MeasurementGroupCard } from '@/components/MeasurementGroupCard';
 import { ValueSuiteBuilderPanel } from '@/components/ValueSuiteBuilderPanel';
 import {
+  IntegrityReviewIncompleteBadge,
+  IntegrityReviewIncompleteCallout,
+  ReviewProvenancePill,
+} from '@/components/Wp38AuditPanels';
+import {
   DataState,
   ExternalLink,
   Failed,
@@ -497,12 +502,18 @@ export function EvalsPage() {
         <TableCell className="max-w-72 whitespace-normal" title={reasonTip}>
           <div className="flex flex-wrap items-center gap-1">
             <StatusBadge tone={v.tone}>{v.label}</StatusBadge>
+            <IntegrityReviewIncompleteBadge cardIncompleteKinds={r.card_incomplete_kinds} rung={v.rung} />
             {v.costsMore && (
               <span title={v.costsMore}>
                 <StatusBadge tone="warn">Costs more</StatusBadge>
               </span>
             )}
           </div>
+          {r.card_review_provenance && (
+            <div className="mt-1">
+              <ReviewProvenancePill provenance={r.card_review_provenance} />
+            </div>
+          )}
           {missable && <div className="text-xs text-muted-foreground mt-0.5">{missable}</div>}
           {v.costsMore && (
             <div className="text-xs text-muted-foreground truncate mt-0.5" title={v.costsMore}>
@@ -589,6 +600,10 @@ export function EvalsPage() {
               <div className="flex flex-wrap items-center gap-2">
                 <CardTitle className="text-sm font-semibold">Latest Gate Verdict</CardTitle>
                 <StatusBadge tone={latestVerdict.tone}>{latestVerdict.label}</StatusBadge>
+                <IntegrityReviewIncompleteBadge
+                  cardIncompleteKinds={latest.card_incomplete_kinds}
+                  rung={latestVerdict.rung}
+                />
                 {latestVerdict.costsMore && <StatusBadge tone="warn">Costs more</StatusBadge>}
                 <Badge variant="secondary" className="font-mono text-[11px]">
                   {latest.run_id}
@@ -597,10 +612,13 @@ export function EvalsPage() {
                   {latest.harness} · {shortModel(latest.model)}
                 </Badge>
               </div>
-              <div className="text-xs text-muted-foreground">
-                Suite <span className="font-mono">{(latest.suite ?? '').replace(/^suites\//, '') || '—'}</span>
-                {latest.variant ? ` · ${latest.variant}` : ''} · trigger{' '}
-                {latest.trigger === 'periodic' ? 'canary' : latest.trigger}
+              <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                <span>
+                  Suite <span className="font-mono">{(latest.suite ?? '').replace(/^suites\//, '') || '—'}</span>
+                  {latest.variant ? ` · ${latest.variant}` : ''} · trigger{' '}
+                  {latest.trigger === 'periodic' ? 'canary' : latest.trigger}
+                </span>
+                <ReviewProvenancePill provenance={latest.card_review_provenance} />
               </div>
             </div>
             <div className="flex items-center gap-2.5">
@@ -616,6 +634,10 @@ export function EvalsPage() {
             </div>
           </CardHeader>
           <CardContent className="px-4 py-3.5 space-y-3">
+            <IntegrityReviewIncompleteCallout
+              cardIncompleteKinds={latest.card_incomplete_kinds}
+              rung={latestVerdict.rung}
+            />
             <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5">
               {latest.delta !== null && hasMixedBasis(latest.pass_at_1, latest.baseline_pass_at_1, latest.delta) ? (
                 <>

@@ -137,6 +137,28 @@ describe('format', () => {
       label: 'Incomplete',
       tone: 'bad',
     });
+    expect(
+      gateVerdict({
+        verdict: 'incomplete',
+        card_verdict: 'incomplete',
+        card_incomplete_kinds: 'expired_integrity_review',
+      })
+    ).toMatchObject({
+      rung: 'incomplete',
+      label: 'Incomplete',
+      tone: 'warn',
+    });
+    expect(
+      gateVerdict({
+        verdict: 'incomplete',
+        card_verdict: 'incomplete',
+        card_incomplete_kinds: 'awaiting_integrity_review',
+      })
+    ).toMatchObject({
+      rung: 'incomplete',
+      label: 'Incomplete',
+      tone: 'warn',
+    });
     expect(gateVerdict({ verdict: 'no_baseline', card_verdict: 'incomplete' })).toMatchObject({
       rung: 'no_baseline',
       label: 'No baseline',
