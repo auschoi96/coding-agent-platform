@@ -553,6 +553,28 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
       expect(body.changes[0].status).toBe('planned');
     });
 
+    it('Step 5b: returns author from change.json, updatedAt from latest activity, and linked verdictId from approvals', async () => {
+      const chgWithAuthor = {
+        ...defaultChange,
+        note: 'Enable domain skill',
+        author: 'alice@example.invalid',
+      };
+      mockReadFilesAll = [
+        ['/Volumes/cap_cat/cap_ops/changes/chg/change.json', JSON.stringify(chgWithAuthor), '2026-12-05T03:00:00Z'],
+      ];
+      mockApprovalRows = [['chg', 'd'.repeat(64), '7', 'job-7777']];
+
+      const res = await harness.dispatch({ method: 'GET', path: '/api/cc/change-sets' });
+      expect(res.status).toBe(200);
+      const body = res.body as {
+        changes: Array<{ id: string; author?: string | null; updatedAt?: string | null; verdictId?: string | null }>;
+      };
+      expect(body.changes).toHaveLength(1);
+      expect(body.changes[0].author).toBe('alice@example.invalid');
+      expect(body.changes[0].verdictId).toBe('job-7777');
+      expect(typeof body.changes[0].updatedAt).toBe('string');
+    });
+
     it('returns empty changes without querying read_files when LIST returns empty volume', async () => {
       mockVolumeList = [];
       const res = await harness.dispatch({ method: 'GET', path: '/api/cc/change-sets' });
