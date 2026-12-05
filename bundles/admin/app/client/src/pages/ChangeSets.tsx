@@ -17,15 +17,31 @@ import { StartChangeSetDialog } from '@/components/StartChangeSetDialog';
 import { TableRowOverflowMenu } from '@/components/kit/TableConventions';
 import { Failed, Loading, Nothing, PlainInlineCode, SourceInfoPopover, StatusBadge, SwrBadge } from '@/components/ui';
 import { useAssistantAvailability } from '@/lib/assistant-availability';
-import { ago, gateVerdict, utc } from '@/lib/format';
+import { ago, gateVerdict, utc, type Tone } from '@/lib/format';
 import { useCatalogParams } from '@/lib/kit';
 import { useSwrAnalyticsQuery, useSwrJson } from '@/lib/swr-query';
 import { STATUS, extractEvalRunIdFromNote, isDuplicateStatusDetail, short } from '@/lib/changes';
 import type { ChangeList, ChangeSummary } from '@/lib/types';
 import { cn } from '@/lib/utils';
+import { extractMeasurementGroups, type MeasurementGroupSummary } from '../../../shared/measurement-group';
 import { PAGE_PLAIN_COPY } from '../../../shared/tour-content';
 
 const EXPLAIN_CHANGE_SETS_PROMPT = 'Explain how a change set works, in plain words';
+
+function groupChipMeta(status: MeasurementGroupSummary['status']): { label: string; tone: Tone } {
+  switch (status) {
+    case 'approve':
+      return { label: 'Approve-eligible', tone: 'good' };
+    case 'blocked':
+      return { label: 'Blocked', tone: 'bad' };
+    case 'incomplete':
+      return { label: 'Incomplete', tone: 'bad' };
+    case 'running':
+      return { label: 'Waiting', tone: 'neutral' };
+    case 'no_decision':
+      return { label: 'No decision', tone: 'warn' };
+  }
+}
 
 type ChangeFilterTab = 'all' | 'needs_review' | 'in_progress' | 'shipped';
 
@@ -97,6 +113,11 @@ export function ChangeSetsPage() {
       }
     }
     return map;
+  }, [gateQuery.data]);
+
+  const groupById = useMemo(() => {
+    const groups = extractMeasurementGroups(gateQuery.data ?? [], new Map());
+    return new Map(groups.map((g) => [g.groupId, g]));
   }, [gateQuery.data]);
 
   const changes = data?.changes;
@@ -314,16 +335,16 @@ export function ChangeSetsPage() {
           </div>
         ) : (
           <div className="w-full overflow-x-auto">
-            <Table data-testid="change-sets-table">
+            <Table className="w-full table-fixed" data-testid="change-sets-table">
               <TableHeader>
                 <TableRow className="bg-muted/35 hover:bg-muted/35 border-rule">
                   <TableHead className="pl-5 text-xs font-medium text-muted-foreground">Change</TableHead>
-                  <TableHead className="text-xs font-medium text-muted-foreground">Type</TableHead>
-                  <TableHead className="text-xs font-medium text-muted-foreground">Status</TableHead>
-                  <TableHead className="text-xs font-medium text-muted-foreground">Evaluation</TableHead>
-                  <TableHead className="text-xs font-medium text-muted-foreground">Author</TableHead>
-                  <TableHead className="text-xs font-medium text-muted-foreground">Updated</TableHead>
-                  <TableHead className="pr-5 text-right text-xs font-medium text-muted-foreground">
+                  <TableHead className="w-[88px] text-xs font-medium text-muted-foreground">Type</TableHead>
+                  <TableHead className="w-[172px] text-xs font-medium text-muted-foreground">Status</TableHead>
+                  <TableHead className="w-[144px] text-xs font-medium text-muted-foreground">Evaluation</TableHead>
+                  <TableHead className="w-[136px] text-xs font-medium text-muted-foreground">Author</TableHead>
+                  <TableHead className="w-[92px] text-xs font-medium text-muted-foreground">Updated</TableHead>
+                  <TableHead className="w-[48px] pr-4 text-right text-xs font-medium text-muted-foreground">
                     <span className="sr-only">Actions</span>
                   </TableHead>
                 </TableRow>
@@ -332,20 +353,35 @@ export function ChangeSetsPage() {
                 {filteredChanges.map((c) => {
                   const detailHref = `/change-sets/${encodeURIComponent(c.id)}`;
                   const hasNote = Boolean(c.note?.trim());
-                  const linkedVerdictId = c.verdictId?.trim() || extractEvalRunIdFromNote(c.note);
+                  const explicitVerdictId = c.verdictId?.trim() || null;
+                  const noteVerdictId = !explicitVerdictId ? extractEvalRunIdFromNote(c.note) : null;
+                  const linkedVerdictId = explicitVerdictId ?? noteVerdictId;
+                  const verdictFromNote = Boolean(!explicitVerdictId && noteVerdictId);
                   const matchedGate = linkedVerdictId ? (gateByRunId.get(linkedVerdictId) ?? null) : null;
+                  const matchedGroup =
+                    matchedGate?.measurement_group?.trim()
+                      ? (groupById.get(matchedGate.measurement_group.trim()) ?? null)
+                      : null;
                   const evalVerdict = matchedGate ? gateVerdict(matchedGate) : null;
+                  const groupChip = matchedGroup ? groupChipMeta(matchedGroup.status) : null;
                   const showDistinctDetail = !isDuplicateStatusDetail(c.status, c.detail);
                   const evalLoading = Boolean(linkedVerdictId && !matchedGate && gateQuery.loading);
                   const evalError = Boolean(linkedVerdictId && !matchedGate && gateQuery.error);
+                  const evalTooltip = verdictFromNote
+                    ? "Named in the change's note"
+                    : matchedGroup && groupChip && evalVerdict
+                      ? `Part of ${matchedGroup.groupId}: ${groupChip.label} (child reads ${evalVerdict.label})`
+                      : linkedVerdictId
+                        ? `Open Evals for ${linkedVerdictId}`
+                        : undefined;
                   return (
                     <TableRow key={c.id} className="h-16 border-rule" data-testid={`change-row-${c.id}`}>
-                      <TableCell className="pl-5 py-2 max-w-xs whitespace-normal align-middle">
+                      <TableCell className="pl-5 py-1.5 min-w-0 whitespace-normal align-middle">
                         <Link
                           to={detailHref}
                           title={hasNote ? c.note : c.id}
                           className={cn(
-                            'block truncate text-sm font-medium text-link underline-offset-4 hover:underline',
+                            'block line-clamp-2 text-xs font-medium leading-snug text-link underline-offset-4 hover:underline break-words',
                             !hasNote && 'font-mono'
                           )}
                         >
@@ -355,37 +391,42 @@ export function ChangeSetsPage() {
                           <div className="font-mono text-xs text-muted-foreground truncate mt-0.5">{c.id}</div>
                         )}
                       </TableCell>
-                      <TableCell className="py-2 whitespace-nowrap align-middle">
+                      <TableCell className="py-1.5 min-w-0 whitespace-nowrap align-middle">
                         <div className="text-xs font-medium text-foreground">
                           {c.upgrade ? (
-                            <Badge variant="outline" className="font-mono text-xs">
-                              release {short(c.tree.release)}
+                            <Badge variant="outline" className="font-mono text-xs" title={`release ${short(c.tree.release)}`}>
+                              Release
                             </Badge>
                           ) : (
                             'Config'
                           )}
                         </div>
-                        <div className="font-mono text-xs text-muted-foreground mt-0.5">
-                          {short(c.base.inputs)} → {short(c.tree.inputs)}
-                        </div>
                       </TableCell>
-                      <TableCell className="py-2 max-w-[16rem] whitespace-normal align-middle">
+                      <TableCell className="py-1.5 min-w-0 whitespace-normal align-middle">
                         <StatusBadge tone={STATUS[c.status].tone}>{STATUS[c.status].label}</StatusBadge>
                         {showDistinctDetail && (
                           <div
-                            className="text-xs text-muted-foreground truncate mt-0.5"
+                            className="text-xs leading-tight text-muted-foreground line-clamp-2 mt-0.5 break-words"
                             title={c.nextAction ? `${c.detail} — Next step: ${c.nextAction}` : c.detail}
                           >
                             {c.detail}
                           </div>
                         )}
                       </TableCell>
-                      <TableCell className="py-2 whitespace-nowrap align-middle" data-testid={`change-eval-${c.id}`}>
-                        {evalVerdict && linkedVerdictId ? (
+                      <TableCell className="py-1.5 min-w-0 whitespace-normal align-middle" data-testid={`change-eval-${c.id}`}>
+                        {groupChip && matchedGroup ? (
                           <Link
-                            to={`/evals?run=${encodeURIComponent(linkedVerdictId)}`}
+                            to="/evals"
+                            className="inline-flex flex-wrap items-center gap-1 hover:opacity-90"
+                            title={evalTooltip}
+                          >
+                            <StatusBadge tone={groupChip.tone}>{groupChip.label}</StatusBadge>
+                          </Link>
+                        ) : evalVerdict && linkedVerdictId ? (
+                          <Link
+                            to="/evals"
                             className="inline-flex items-center hover:opacity-90"
-                            title={`Open measurement ${linkedVerdictId}`}
+                            title={evalTooltip}
                           >
                             <StatusBadge tone={evalVerdict.tone}>{evalVerdict.label}</StatusBadge>
                           </Link>
@@ -395,13 +436,18 @@ export function ChangeSetsPage() {
                           <span className="text-xs text-muted-foreground">Unknown</span>
                         ) : linkedVerdictId ? (
                           <Link
-                            to={`/evals?run=${encodeURIComponent(linkedVerdictId)}`}
-                            className="font-mono text-xs text-link underline-offset-4 hover:underline"
+                            to="/evals"
+                            title={
+                              verdictFromNote
+                                ? "Named in the change's note"
+                                : `Run ${linkedVerdictId} has no gate verdict row`
+                            }
+                            className="text-xs text-muted-foreground underline-offset-4 hover:underline"
                           >
-                            {linkedVerdictId}
+                            Verdict not found
                           </Link>
                         ) : (
-                          <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
+                          <span className="inline-flex flex-wrap items-center gap-x-1.5 text-xs text-muted-foreground">
                             <span>Not measured</span>
                             <Link to="/evals" className="font-medium text-link underline-offset-4 hover:underline">
                               Measure
@@ -409,7 +455,7 @@ export function ChangeSetsPage() {
                           </span>
                         )}
                       </TableCell>
-                      <TableCell className="py-2 max-w-[11rem] whitespace-nowrap align-middle">
+                      <TableCell className="py-1.5 min-w-0 whitespace-nowrap align-middle">
                         {c.author ? (
                           <span className="block truncate text-xs text-foreground" title={c.author}>
                             {c.author}
@@ -418,7 +464,7 @@ export function ChangeSetsPage() {
                           <span className="text-xs text-muted-foreground">Not recorded</span>
                         )}
                       </TableCell>
-                      <TableCell className="py-2 whitespace-nowrap align-middle">
+                      <TableCell className="py-1.5 min-w-0 whitespace-nowrap align-middle">
                         {c.updatedAt ? (
                           <span
                             className="text-xs text-muted-foreground tabular-nums"
@@ -430,7 +476,7 @@ export function ChangeSetsPage() {
                           <span className="text-xs text-muted-foreground">Not recorded</span>
                         )}
                       </TableCell>
-                      <TableCell className="pr-5 py-2 text-right whitespace-nowrap align-middle">
+                      <TableCell className="pr-4 py-1.5 text-right whitespace-nowrap align-middle">
                         <TableRowOverflowMenu
                           rowLabel={c.id}
                           actions={[
@@ -445,9 +491,7 @@ export function ChangeSetsPage() {
                               id: 'evals',
                               label: 'Open Evals',
                               onSelect: () => {
-                                void navigate(
-                                  linkedVerdictId ? `/evals?run=${encodeURIComponent(linkedVerdictId)}` : '/evals'
-                                );
+                                void navigate('/evals');
                               },
                             },
                           ]}

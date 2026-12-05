@@ -108,7 +108,13 @@ vi.mock('react-router', () => ({
     onClick?: () => void;
     [k: string]: unknown;
   }) => (
-    <a href={to} onClick={onClick} data-testid={rest['data-testid'] as string | undefined}>
+    <a
+      href={to}
+      onClick={onClick}
+      title={typeof rest.title === 'string' ? rest.title : undefined}
+      className={typeof rest.className === 'string' ? rest.className : undefined}
+      data-testid={rest['data-testid'] as string | undefined}
+    >
       {children}
     </a>
   ),
@@ -1081,5 +1087,152 @@ describe('ChangeSetsPage SWR caching', () => {
     } finally {
       mockLocation.search = '?view=change-sets';
     }
+  });
+
+  it('Step 5b 4c L1 + shoulds: drops inputs-a->inputs-b from Type, uses table-fixed + line-clamp-2, renders Verdict not found, note-inferred tooltip, grouped Blocked chip over child Better, and links to /evals', async () => {
+    mockLocation.search = '?view=change-sets';
+    analyticsQueryState.set('gate_results', {
+      data: [
+        {
+          run_id: 'job-grp-val',
+          suite: 'suites/value.yaml',
+          suite_role: 'value',
+          measurement_group: 'grp-blocked-99',
+          measurement_group_roles: 'value,guard',
+          verdict: 'improvement',
+          card_verdict: 'safe',
+          card_better: 'true',
+          card_costs_more: 'false',
+          gated_at: '2026-12-05T04:00:00Z',
+        },
+        {
+          run_id: 'job-grp-grd',
+          suite: 'suites/guard.yaml',
+          suite_role: 'guard',
+          measurement_group: 'grp-blocked-99',
+          measurement_group_roles: 'value,guard',
+          verdict: 'regression',
+          card_verdict: 'worse',
+          card_better: 'false',
+          card_costs_more: 'false',
+          gated_at: '2026-12-05T04:01:00Z',
+        },
+        {
+          run_id: 'job-77001',
+          suite: 'suites/own-work.yaml',
+          verdict: 'no_detectable_change',
+          card_verdict: 'safe',
+          card_better: 'false',
+          card_costs_more: 'false',
+          gated_at: '2026-12-05T04:02:00Z',
+        },
+      ],
+      loading: false,
+      error: null,
+    });
+
+    const list: ChangeList = {
+      user: 'alice@example.com',
+      problem: null,
+      changes: [
+        {
+          id: 'chg-grouped-1',
+          base: { release: 'v1.0.0', inputs: 'aaaa1111bbbb' },
+          tree: { release: 'v1.0.0', inputs: 'cccc2222dddd' },
+          note: 'Candidate model with blocked guard',
+          upgrade: false,
+          status: 'planned',
+          detail: 'Planned by run 101; waiting for review',
+          author: 'alice@example.com',
+          updatedAt: '2026-12-05T04:15:00Z',
+          verdictId: 'job-grp-val',
+        },
+        {
+          id: 'chg-note-inferred',
+          base: { release: 'v1.0.0', inputs: 'aaaa1111bbbb' },
+          tree: { release: 'v1.0.0', inputs: 'eeee3333ffff' },
+          note: 'Measured in job-77001 before rollout',
+          upgrade: false,
+          status: 'planned',
+          detail: 'Ready for approval',
+          author: 'bob@example.com',
+          updatedAt: '2026-12-05T04:10:00Z',
+          verdictId: null,
+        },
+        {
+          id: 'chg-missing-verdict',
+          base: { release: 'v1.0.0', inputs: 'aaaa1111bbbb' },
+          tree: { release: 'v1.0.0', inputs: '999988887777' },
+          note: 'Linked to missing run',
+          upgrade: false,
+          status: 'planned',
+          detail: 'Ready for approval',
+          author: 'carol@example.com',
+          updatedAt: '2026-12-05T04:05:00Z',
+          verdictId: 'job-missing-404',
+        },
+      ],
+    };
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() =>
+        Promise.resolve(
+          new Response(JSON.stringify(list), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        )
+      )
+    );
+
+    const mounted = mountReact(
+      <AssistantAvailabilityProvider initialStatus="unavailable">
+        <ChangeSetsPage />
+      </AssistantAvailabilityProvider>,
+      dom.container
+    );
+    await flushMicrotasks();
+
+    const table = findByTestId(dom.container, 'change-sets-table');
+    expect(table).not.toBeNull();
+    // L1: table-fixed layout, no inputs-a -> inputs-b digest arrow in Type
+    expect(table!.getAttribute?.('class') ?? '').toContain('table-fixed');
+    expect(table!.textContent ?? '').not.toContain('aaaa1111');
+    expect(table!.textContent ?? '').not.toContain('cccc2222');
+
+    // Grouped run leads with Blocked group status, NEVER bare child "Better"
+    const groupedCell = findByTestId(dom.container, 'change-eval-chg-grouped-1');
+    expect(groupedCell?.textContent).toContain('Blocked');
+    expect(groupedCell?.textContent).not.toContain('Better');
+
+    // Note-inferred verdict gets tooltip "Named in the change's note" and links to /evals
+    const noteCell = findByTestId(dom.container, 'change-eval-chg-note-inferred');
+    expect(noteCell?.textContent).toContain('Safe');
+    const noteAnchor = (noteCell?.childNodes ?? []).find(
+      (n) => (n as { tagName?: string }).tagName === 'A'
+    ) as { getAttribute?: (name: string) => string | null } | undefined;
+    expect(noteAnchor?.getAttribute?.('title')).toBe("Named in the change's note");
+    expect(noteAnchor?.getAttribute?.('href')).toBe('/evals');
+
+    // Linked run with no gate row reads "Verdict not found", not the bare id
+    const missingCell = findByTestId(dom.container, 'change-eval-chg-missing-verdict');
+    expect(missingCell?.textContent).toContain('Verdict not found');
+    expect(missingCell?.textContent).not.toContain('job-missing-404');
+
+    // Title and detail use line-clamp-2
+    const groupedRow = findByTestId(dom.container, 'change-row-chg-grouped-1');
+    const collectClasses = (node: unknown): string[] => {
+      if (!node || typeof node !== 'object') return [];
+      const el = node as { getAttribute?: (k: string) => string | null; childNodes?: unknown[] };
+      const out: string[] = [];
+      const cls = el.getAttribute?.('class');
+      if (cls) out.push(cls);
+      for (const ch of el.childNodes ?? []) out.push(...collectClasses(ch));
+      return out;
+    };
+    expect(collectClasses(groupedRow).some((c) => c.includes('line-clamp-2'))).toBe(true);
+
+    mounted.unmount();
   });
 });
