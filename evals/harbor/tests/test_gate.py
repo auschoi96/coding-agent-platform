@@ -1347,3 +1347,98 @@ def test_wp38_card_review_provenance_format_and_card_label_keys():
     assert "card.review_provenance" in gate.CARD_LABEL_KEYS
     assert gate.format_review_provenance(human=0, rule=0, expired=0, pending=0) == "none"
     assert gate.format_review_provenance(human=3, rule=1, expired=2, pending=4) == "human=3,rule=1,expired=2,pending=4"
+
+
+def test_wp06_plan_check_labels_read_the_record_the_profile_and_the_run_judged():
+    """WP0.6: card.plan_check is ok:<a>/<p>, short:<a>/<p>, mismatch:<fields> or none; card.planned_power is always the record's PLANNED chance."""
+    from conftest import synthetic_plan_record
+
+    record = synthetic_plan_record()
+    manifest = {"seed": "6026-12-04-seed", "window_start": "2026-12-01T00:00:00Z", "window_end": "2026-12-04T00:00:00Z"}
+    profile = {"margin": 0.08, "sample_manifest": manifest, "plan_record": record}
+    assert gate.plan_check_labels(profile, claim="better", attempts="5", achieved_tasks=40) == {
+        "card.plan_check": "ok:40/40", "card.planned_power": "0.85"}
+    assert gate.plan_check_labels(profile, claim="better", attempts="5", achieved_tasks=30) == {
+        "card.plan_check": "short:30/40", "card.planned_power": "0.85"}
+    assert gate.plan_check_labels(profile, claim="safe", attempts="5", achieved_tasks=40) == {
+        "card.plan_check": "mismatch:claim", "card.planned_power": "0.85"}
+    assert gate.plan_check_labels({**profile, "margin": 0.12}, claim="better", attempts="5", achieved_tasks=40)["card.plan_check"] == (
+        "mismatch:margin")
+    assert gate.plan_check_labels({**profile, "sample_manifest": {**manifest, "seed": "other"}}, claim="better", attempts="5",
+                                  achieved_tasks=40)["card.plan_check"] == "mismatch:seed"
+    assert gate.plan_check_labels(profile, claim="better", attempts=None, achieved_tasks=40)["card.plan_check"] == "mismatch:attempts"
+    assert gate.plan_check_labels({"margin": 0.08}, claim="better", attempts="5", achieved_tasks=40) == {"card.plan_check": "none"}
+    assert "card.plan_check" in gate.CARD_LABEL_KEYS
+
+
+def test_wp06_load_profile_accepts_a_plan_record_and_refuses_an_edited_one(tmp_path):
+    from cap_harbor.draft_change import dump_plain_yaml
+    from conftest import synthetic_plan_record
+
+    record = synthetic_plan_record()
+    fields = {"anchors": [], "margin": 0.08, "margin_rationale": "WP0.6 test", "target_gain": 0.05, "power": 0.8,
+              "suite_role": "value", "pre_registration_digest": record["draw_hash"], "plan_record": record}
+    path = tmp_path / "x.profile.yaml"
+    path.write_text(dump_plain_yaml(fields), encoding="utf-8")
+    assert gate.load_profile(path)["plan_record"] == record
+
+    edited = dict(fields, plan_record={**record, "margin": 0.12})
+    path.write_text(dump_plain_yaml(edited), encoding="utf-8")
+    with pytest.raises(ValueError, match="plan_record: draw_hash does not match"):
+        gate.load_profile(path)
+    path.write_text(dump_plain_yaml({**fields, "plan_record": "not a mapping"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="plan_record: the plan record is not a mapping"):
+        gate.load_profile(path)
+
+
+def test_wp06_a_judged_run_writes_plan_check_and_the_chance_it_reached(monkeypatch, tmp_path):
+    """End to end through gate.main(): the row written for a run judged against a plan record carries card.plan_check with the
+    achieved count, and card.planned_power stays the record's planned chance whatever the run judged."""
+    import sys
+
+    from cap_harbor.draft_change import dump_plain_yaml
+    from conftest import synthetic_plan_record
+
+    from test_gate import fake_gate_env, trial, usage_row
+
+    record = synthetic_plan_record()
+    profile = {"margin": 0.08, "margin_rationale": "WP0.6 test", "suite_role": "value", "power": 0.8,
+               "pre_registration_digest": record["draw_hash"],
+               "sample_manifest": {"seed": "6026-12-04-seed", "draw_count": 1, "selection_rule": "uniform_without_replacement_by_rank",
+                                   "window_start": "2026-12-01T00:00:00Z", "window_end": "2026-12-04T00:00:00Z"},
+               "plan_record": record}
+    code_dir = tmp_path / "code"
+    (code_dir / "suites").mkdir(parents=True)
+    (code_dir / "suites" / "x.yaml").write_text("tasks: []\n", encoding="utf-8")
+    (code_dir / "suites" / "x.profile.yaml").write_text(dump_plain_yaml(profile), encoding="utf-8")
+
+    def labelled(run_id, n_tasks, claim):
+        labels = {"harbor_version": "0.26.0", "launch_mode": "measure_first", "suite_role": "value", "pre_registered_claim": claim}
+        u_rows, t_rows = [], []
+        for i in range(n_tasks):
+            for j in range(5):
+                u = {**usage_row(run_id, f"t{i}__{j}", f"t{i}", 1.0), "labels": labels}
+                u_rows.append(u)
+                t_rows.append({**trial(run_id, f"t{i}"), "trial_id": u["trial_id"], "reward": 1.0, "suite": "suites/x.yaml",
+                               "labels": labels, "rewards": u.get("rewards") or {}, "initial_context_tokens": 50,
+                               **{col: 0 for col in ("agent_steps", "tool_calls", "tool_hallucinations", "command_calls", "command_failures")}})
+        return u_rows, t_rows
+
+    def gate_row(n_cand_tasks, claim):
+        base_u, base_t = labelled("job-base", n_cand_tasks, "better")
+        cand_u, cand_t = labelled("job-cand", n_cand_tasks, claim)
+        captured: list[dict] = []
+        fake_gate_env(monkeypatch, {"v": base_u + cand_u, "t": base_t + cand_t, "r": []}, logged_runs=["job-cand"],
+                      captured_rows=captured)
+        monkeypatch.setattr(sys, "argv", ["gate.py", "--run-id", "job-cand", "--trials-table", "t", "--usage-view", "v",
+                                          "--results-table", "r", "--experiment", "e", "--code-dir", str(code_dir),
+                                          "--attempts", "5", "--baseline-run-ids", "job-base"])
+        gate.main()
+        assert len(captured) == 1
+        return captured[0]["labels"]
+
+    full = gate_row(40, "better")
+    assert full["card.plan_check"] == "ok:40/40" and full["card.planned_power"] == "0.85"
+    short = gate_row(20, "better")
+    assert short["card.plan_check"] == "short:20/40" and short["card.planned_power"] == "0.85"
+    assert gate_row(40, "safe")["card.plan_check"] == "mismatch:claim"

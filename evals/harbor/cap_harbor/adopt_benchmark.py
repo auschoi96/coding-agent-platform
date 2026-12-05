@@ -535,22 +535,41 @@ def _resolve_value_profile_inputs(
         raise ValueError("value_plan requires a valid numeric margin in (0, 1)")
     if not isinstance(raw_rationale, str) or not raw_rationale.strip():
         raise ValueError("value_plan requires a non-empty margin_rationale")
-    if raw_target_gain is None or isinstance(raw_target_gain, bool) or not isinstance(raw_target_gain, (int, float)) or not (0.0 < raw_target_gain < 1.0):
+    plan_record = pf.get("plan_record")
+    if plan_record is None:
+        raise ValueError(
+            "refused: a value suite needs its plan record, and this plan has none. Re-run cap_harbor.plan_suite with "
+            "--calibration-counts, --sample-manifest, --sample-seed, --frame-start and --frame-end, and adopt the output it writes"
+        )
+    if not isinstance(plan_record, dict):
+        raise ValueError("value_plan plan_record must be a mapping")
+    # A Safe-claim value suite has no target gain (its claim is no drop past the margin); a Better one must have one.
+    safe_claim = plan_record.get("claim") == "safe"
+    if raw_target_gain is None and safe_claim:
+        target_gain = None
+    elif raw_target_gain is None or isinstance(raw_target_gain, bool) or not isinstance(raw_target_gain, (int, float)) or not (0.0 < raw_target_gain < 1.0):
         raise ValueError("value_plan requires a valid target_gain / theta_w in (0, 1)")
+    else:
+        target_gain = float(raw_target_gain)
     if raw_power is None or isinstance(raw_power, bool) or not isinstance(raw_power, (int, float)) or not (0.0 < raw_power < 1.0):
         raise ValueError("value_plan requires a valid power in (0, 1)")
     if not isinstance(raw_digest, str) or len(raw_digest) != 64 or any(c not in "0123456789abcdef" for c in raw_digest):
         raise ValueError("value_plan requires a 64-char lowercase hex pre_registration_digest")
     if raw_anchors is not None and (not isinstance(raw_anchors, list) or not all(isinstance(x, str) for x in raw_anchors)):
         raise ValueError("value_plan anchors must be a list of strings when present")
+    from cap_harbor.plan_suite import check_draw_against_record
+
+    if problems := check_draw_against_record(plan_record, manifest, pre_registration_digest=raw_digest):
+        raise ValueError(f"refused: value_plan's plan_record doesn't match the draw: {'; '.join(problems)}")
     return {
         "margin": float(raw_margin),
         "margin_rationale": raw_rationale.strip(),
-        "target_gain": float(raw_target_gain),
+        "target_gain": target_gain,
         "power": float(raw_power),
         "pre_registration_digest": raw_digest,
         "sample_manifest": dict(manifest),
         "guard_anchors": list(raw_anchors) if raw_anchors is not None else [],
+        "plan_record": dict(plan_record),
     }
 
 
@@ -624,6 +643,7 @@ def _update_suite_files(
             sample_manifest=value_profile_inputs["sample_manifest"],
             guard_anchors=value_profile_inputs["guard_anchors"],
             work_types=work_types,
+            plan_record=value_profile_inputs["plan_record"],
         )
     else:
         profile_cfg = dict(existing_profile) if existing_profile else {

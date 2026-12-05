@@ -6,6 +6,7 @@ gate.suite_informativeness, gate.ladder) — never a re-implementation. Seeds an
 
 from __future__ import annotations
 
+import functools
 import math
 from pathlib import Path
 
@@ -511,3 +512,162 @@ def test_cli_calibration_counts_accepts_json_and_plain_yaml_and_rejects_invalid(
     sym.symlink_to(cal_json)
     with pytest.raises(ValueError, match="symlink"):
         ps.load_calibration_counts_file(sym)
+
+
+# WP0.6: the plan record. Synthetic only: a 20-task calibration and the WL93 stand-in pool, with small pilot and bootstrap sizes.
+WP06_CAL = [5] * 14 + [3] * 3 + [1] * 2 + [0]
+WP06_START, WP06_END = "2026-12-01T00:00:00Z", "2026-12-02T00:00:00Z"
+WP06_MANIFEST = {
+    "seed": "seed-wp06", "draw_count": 1, "selection_rule": "uniform_without_replacement_by_rank",
+    "window_start": WP06_START, "window_end": WP06_END, "pre_registration_digest": "0" * 64,
+}
+WP06_ARGS = dict(
+    target_gain=0.05, margin=0.10, margin_rationale="Pre-registered 10-point bound.", power=0.80, alpha=0.05, k=5,
+    B=200, pilot_draws=5000, seed=PINNED_SEED + 40,
+)
+
+
+# The two sizing runs are shared by the tests below; none of them mutates a result (the ones that edit a record deep-copy it first).
+@functools.cache
+def _wp06_preview():
+    return ps.plan_decide(
+        pool_mixture=ps.POOL_WL93, sample_seed="seed-wp06", frame_start=WP06_START, frame_end=WP06_END, **WP06_ARGS
+    )
+
+
+@functools.cache
+def _wp06_launch():
+    return ps.plan_decide(calibration_counts=WP06_CAL, sample_manifest=WP06_MANIFEST, **WP06_ARGS)
+
+
+def test_wp06_draw_hash_is_fixed_by_the_preview_and_survives_real_counts():
+    """The draw row stores the preview's digest; the launch plan made from real counts must carry the same draw hash (the old digest
+    included theta_w, so it changed with the counts). Only the sizing differs, and the launch hash covers it."""
+    pre = _wp06_preview()
+    launch = _wp06_launch()
+    pre_rec, launch_rec = pre["plan_record"], launch["plan_record"]
+    assert pre["pre_registration_digest"] == pre_rec["draw_hash"] == launch["pre_registration_digest"] == launch_rec["draw_hash"]
+    assert pre_rec["launch_hash"] != launch_rec["launch_hash"]
+    assert pre_rec["from_stand_in_pool"] is True and launch_rec["from_stand_in_pool"] is False
+    assert launch_rec["planned_tasks"] == launch["n"] and launch_rec["calibration_tasks"] == len(WP06_CAL)
+    assert ps.is_launchable(launch_rec) and not ps.is_launchable(pre_rec)
+    assert launch_rec["sample_seed"] == "seed-wp06"
+    assert launch_rec["frame"] == {"field": "started_at", "requester_type": "USER", "start": WP06_START, "end": WP06_END}
+    # A stand-in preview carries no launch record into a profile; the launch plan does.
+    assert "plan_record" not in pre["profile_fields"] and launch["profile_fields"]["plan_record"] == launch_rec
+    assert ps.verify_plan_record(pre_rec) == [] and ps.verify_plan_record(launch_rec) == []
+
+
+def test_wp06_draw_hash_covers_the_preregistered_fields_and_launch_hash_adds_the_sizing():
+    import copy
+
+    base = _wp06_launch()["plan_record"]
+    for field, value in (("margin", 0.12), ("claim", "safe"), ("attempts", 6), ("sample_seed", "other"), ("sizing_seed", 1),
+                         ("judge_version", "judge-v2"), ("margin_rationale", "another reason")):
+        edited = copy.deepcopy(base)
+        edited[field] = value
+        assert ps.plan_draw_hash(edited) != base["draw_hash"], field
+    for field, value in (("planned_tasks", base["planned_tasks"] + 1), ("detection_chance", 0.5),
+                         ("from_stand_in_pool", True), ("detection_curve", [{"tasks": 16, "chance": 0.1}])):
+        edited = copy.deepcopy(base)
+        edited[field] = value
+        assert ps.plan_draw_hash(edited) == base["draw_hash"], field
+        assert ps.plan_launch_hash(edited) != base["launch_hash"], field
+
+
+def test_wp06_verify_plan_record_catches_an_edited_record():
+    import copy
+
+    base = _wp06_launch()["plan_record"]
+    assert ps.verify_plan_record(base) == []
+    edited = copy.deepcopy(base)
+    edited["margin"] = 0.12
+    assert any("draw_hash" in p for p in ps.verify_plan_record(edited))
+    sized = copy.deepcopy(base)
+    sized["detection_chance"] = 0.99
+    assert ps.verify_plan_record(sized) == ["launch_hash does not match the record"]
+    assert ps.verify_plan_record("not a record") == ["the plan record is not a mapping"]
+    wrong_frame = copy.deepcopy(base)
+    wrong_frame["frame"]["field"] = "last_request_at"
+    assert any("frame is not" in p for p in ps.verify_plan_record(wrong_frame))
+
+
+def test_wp06_check_launch_record_is_ok_short_or_mismatch_and_none_without_a_record():
+    rec = _wp06_launch()["plan_record"]
+    planned = rec["planned_tasks"]
+    run = dict(measure="pass_rate", claim="better", margin=0.10, attempts=5, sample_seed="seed-wp06",
+               window_start=WP06_START, window_end=WP06_END)
+    ok = ps.check_launch_record(rec, achieved_tasks=planned, **run)
+    assert ok == {"plan_check": f"ok:{planned}/{planned}", "mismatch": []}
+    short = ps.check_launch_record(rec, achieved_tasks=planned - 5, **run)
+    assert short == {"plan_check": f"short:{planned - 5}/{planned}", "mismatch": []}
+    assert ps.check_launch_record(rec, achieved_tasks=planned, **{**run, "claim": "safe"})["plan_check"] == "mismatch:claim"
+    assert ps.check_launch_record(rec, achieved_tasks=planned, **{**run, "measure": "mean"})["plan_check"] == "mismatch:measure"
+    # Several at once come out in the fixed order, and a run with fewer tasks still reports the mismatch, not the shortfall.
+    drifted = {**run, "margin": 0.2, "attempts": "3", "sample_seed": "other", "window_end": "2026-12-03T00:00:00Z"}
+    assert ps.check_launch_record(rec, achieved_tasks=planned - 5, **drifted)["plan_check"] == (
+        "mismatch:margin,attempts,seed,frame"
+    )
+    assert ps.check_launch_record(rec, achieved_tasks=planned, **{**run, "attempts": None})["mismatch"] == ["attempts"]
+    assert ps.check_launch_record(None, achieved_tasks=3, **run) == {"plan_check": "none", "mismatch": []}
+
+
+
+def test_wp06_sample_seed_and_frame_must_agree_with_the_manifest_and_come_in_pairs():
+    with pytest.raises(ValueError, match="differs from the sample manifest's seed"):
+        ps.plan_decide(calibration_counts=WP06_CAL, sample_manifest=WP06_MANIFEST, sample_seed="other", **WP06_ARGS)
+    with pytest.raises(ValueError, match="differs from the sample manifest's"):
+        ps.plan_decide(calibration_counts=WP06_CAL, sample_manifest=WP06_MANIFEST,
+                       frame_start=WP06_START, frame_end="2026-12-03T00:00:00Z", **WP06_ARGS)
+    with pytest.raises(ValueError, match="needs both a start and an end"):
+        ps.plan_decide(pool_mixture=ps.POOL_WL93, frame_start=WP06_START, **WP06_ARGS)
+
+
+def test_wp06_check_draw_against_record_refuses_a_draw_made_under_another_plan():
+    rec = _wp06_launch()["plan_record"]
+    digest = rec["draw_hash"]
+    matching = {**WP06_MANIFEST, "pre_registration_digest": digest}
+    assert ps.check_draw_against_record(rec, matching, pre_registration_digest=digest) == []
+    other_draw = {**matching, "pre_registration_digest": "1" * 64}
+    assert any("different plan" in p for p in ps.check_draw_against_record(rec, other_draw, pre_registration_digest=digest))
+    no_digest = {k: v for k, v in matching.items() if k != "pre_registration_digest"}
+    assert any("no pre_registration_digest" in p for p in ps.check_draw_against_record(rec, no_digest, pre_registration_digest=digest))
+    other_seed = {**matching, "seed": "seed-other"}
+    assert any("seed" in p for p in ps.check_draw_against_record(rec, other_seed, pre_registration_digest=digest))
+    other_window = {**matching, "window_end": "2026-12-03T00:00:00Z"}
+    assert any("window" in p for p in ps.check_draw_against_record(rec, other_window, pre_registration_digest=digest))
+
+
+def test_wp06_plan_record_loads_through_the_gate_and_a_tampered_one_is_refused(tmp_path: Path):
+    import copy
+
+    import gate
+
+    launch = _wp06_launch()
+    path = tmp_path / "value.profile.yaml"
+    loaded = ps.write_profile_yaml(launch["profile_fields"], path)
+    assert loaded["plan_record"] == launch["plan_record"]
+    tampered = copy.deepcopy(launch["profile_fields"])
+    tampered["plan_record"]["planned_tasks"] = tampered["plan_record"]["planned_tasks"] - 1
+    with pytest.raises(ValueError, match="plan_record: launch_hash does not match"):
+        ps.write_profile_yaml(tampered, tmp_path / "tampered.profile.yaml")
+    assert gate.load_profile(path)["plan_record"] == launch["plan_record"]
+
+
+def test_wp06_plan_safe_emits_a_safe_claim_record_with_the_same_draw_hash():
+    """Value adoption needs a plan record, so a Safe-claim value suite needs one too. Its draw hash is fixed by the same
+    pre-registered fields, and its profile carries no target gain (the claim is no drop past the margin)."""
+    args = dict(margin=0.10, margin_rationale="Pre-registered 10-point bound.", power=0.80, alpha=0.05, k=5, B=200,
+                pilot_draws=5000, seed=PINNED_SEED + 41)
+    pre = ps.plan_safe(pool_mixture=ps.POOL_WL93, sample_seed="seed-wp06", frame_start=WP06_START, frame_end=WP06_END, **args)
+    launch = ps.plan_safe(calibration_counts=WP06_CAL, sample_manifest=WP06_MANIFEST, **args)
+    rec = launch["plan_record"]
+    assert pre["pre_registration_digest"] == rec["draw_hash"] == launch["pre_registration_digest"]
+    assert rec["claim"] == "safe" and rec["effect"]["target_gain"] is None
+    assert rec["frame"] == {"field": "started_at", "requester_type": "USER", "start": WP06_START, "end": WP06_END}
+    assert ps.verify_plan_record(rec) == []
+    assert ps.is_launchable(rec) and not ps.is_launchable(pre["plan_record"])
+    assert launch["profile_fields"]["plan_record"] == rec and "target_gain" not in launch["profile_fields"]
+    assert ps.check_launch_record(rec, achieved_tasks=rec["planned_tasks"], measure="pass_rate", claim="safe", margin=0.10,
+                                  attempts=5, sample_seed="seed-wp06", window_start=WP06_START, window_end=WP06_END)["plan_check"] == (
+        f"ok:{rec['planned_tasks']}/{rec['planned_tasks']}")

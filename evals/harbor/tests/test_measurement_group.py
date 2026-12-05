@@ -29,6 +29,7 @@ def _child(
     draw_count: int | None = 1,
     margin: float | None = 0.10,
     reason: str | None = None,
+    plan_check: str | None = None,
 ) -> dict:
     return {
         "role": role,
@@ -49,6 +50,7 @@ def _child(
         "draw_count": draw_count,
         "margin": margin,
         "reason": reason,
+        "plan_check": plan_check,
     }
 
 
@@ -356,6 +358,7 @@ def test_e8_v32_card_label_keys_exact_equality_with_gate_source():
         "card.measurement_group",
         "card.measurement_group_roles",
         "card.new_tasks",
+        "card.plan_check",
         "card.planned_power",
         "card.pre_registered_claim",
         "card.process",
@@ -377,7 +380,7 @@ def test_e8_v32_card_label_keys_exact_equality_with_gate_source():
         "card.worse",
     })
     assert gate.CARD_LABEL_KEYS == expected_v32
-    assert len(gate.CARD_LABEL_KEYS) == 39
+    assert len(gate.CARD_LABEL_KEYS) == 40
 
     # Verify structured_card_labels emits card.incomplete_kinds on every incomplete cause.
     c_nobase = gate.ladder(gaps=[], has_baseline=False, hack_trials=0, stable_broken=[], d={}, seed=1, margin=0.1)
@@ -808,3 +811,48 @@ def test_wp38_rollout_missingness_caps_imbalance_and_manski_bounds():
     )
     assert pend["status"] == "pending_review"
     assert pend["can_confirm"] is False
+
+
+def test_wp06_plan_check_mismatch_refuses_approval_whatever_the_rung():
+    """WP0.6: a value run whose card.plan_check names a mismatch can't approve, even on a clean Better; the reason names the fields."""
+    clean = [
+        _child("value", "safe", better=True, delta=0.045, ci_low=0.012, ci_high=0.078, plan_check="ok:16/16"),
+        _child("guard", "no_breakage", delta=0.0, ci_low=-0.02, ci_high=0.02),
+    ]
+    assert mg.combine_group_verdicts(clean, pre_registered_claim="better")["approved"] is True
+    for label in ("mismatch:claim", "mismatch:margin,attempts"):
+        group = mg.combine_group_verdicts(
+            [{**clean[0], "plan_check": label}, clean[1]], pre_registered_claim="better"
+        )
+        assert group["approved"] is False and group["group_status"] == "not_approved"
+        assert any("doesn't match its pre-registered plan" in r for r in group["blocking_reasons"])
+        assert group["lines"]["decision"]["plan_check"] == label
+    # The rung failure is still reported under the mismatch, not replaced by it.
+    both = mg.combine_group_verdicts(
+        [_child("value", "worse", plan_check="mismatch:measure"), clean[1]], pre_registered_claim="better"
+    )
+    reasons = " | ".join(both["blocking_reasons"])
+    assert "value suite read worse" in reasons and "doesn't match its pre-registered plan (measure)" in reasons
+
+
+def test_wp06_short_run_warns_and_its_chance_drives_the_repeat_caveat():
+    """WP0.6: a short run is reported as judged-of-planned, and its caveat is an upper bound on card.planned_power (the planned chance)."""
+    short = mg.combine_group_verdicts(
+        [_child("value", "better", better=True, planned_power=0.62, plan_check="short:30/60")], pre_registered_claim="better"
+    )
+    assert short["approved"] is True
+    joined = " | ".join(short["warnings"])
+    assert "value suite judged 30 of 60 planned tasks; a Better here repeats with probability at most 62%" in joined
+    assert "repeats with probability about 62%" in joined
+    assert short["lines"]["decision"]["plan_check"] == "short:30/60"
+    ok = mg.combine_group_verdicts(
+        [_child("value", "better", better=True, planned_power=0.84, plan_check="ok:16/16")], pre_registered_claim="better"
+    )
+    assert "repeats with probability" not in " | ".join(ok["warnings"])
+
+
+def test_wp06_plan_check_mismatch_fields_parse_only_mismatches():
+    assert mg.plan_check_mismatch_fields("mismatch:measure,claim") == ("measure", "claim")
+    assert mg.plan_check_mismatch_fields("mismatch:record") == ("record",)
+    for raw in ("ok", "none", "short:3/60", "", None):
+        assert mg.plan_check_mismatch_fields(raw) == (), raw

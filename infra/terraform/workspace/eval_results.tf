@@ -909,6 +909,16 @@ resource "databricks_sql_table" "value_sample_draws" {
     type    = "double"
     comment = "Lookback window in hours used for the draw."
   }
+  column {
+    name    = "window_start"
+    type    = "string"
+    comment = "Explicit UTC window start, canonical ISO-8601 with a Z suffix. A string so it matches the sample manifest exactly, with no Spark session-timezone conversion."
+  }
+  column {
+    name    = "window_end"
+    type    = "string"
+    comment = "Explicit UTC window end, canonical ISO-8601 with a Z suffix, exclusive. The frame is sessions whose first request (started_at) is in [window_start, window_end)."
+  }
 
   lifecycle {
     prevent_destroy = true

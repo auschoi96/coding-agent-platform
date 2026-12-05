@@ -47,6 +47,14 @@ def validate_suite_role_match(launch_role: str | None, profile_role: str | None)
     return norm_profile or norm_launch
 
 
+def plan_check_mismatch_fields(raw: str | None) -> tuple[str, ...]:
+    """The fields a `card.plan_check` mismatch names (`mismatch:measure,margin`), or () for ok, short, none or a missing label."""
+    text = str(raw or "").strip()
+    if not text.startswith("mismatch:"):
+        return ()
+    return tuple(field for field in text[len("mismatch:"):].split(",") if field)
+
+
 def _fmt_points(val: float | None, *, signed: bool = True) -> str:
     if val is None:
         return "n/a"
@@ -154,6 +162,8 @@ def combine_group_verdicts(
     p_reject_given_helpful = (
         round(1.0 - planned_power * (1.0 - guard_fa), 4) if planned_power is not None else None
     )
+    # WP0.6: the value run doesn't match its pre-registered plan (measure, claim, margin, attempts, seed, frame or record): it can't approve.
+    plan_mismatch = plan_check_mismatch_fields(val_ch.get("plan_check")) if val_ch else ()
 
     # Line 1: Decision (Value)
     if val_ch is None:
@@ -163,7 +173,7 @@ def combine_group_verdicts(
             "summary": "No decision (no value suite run; diagnostic suites never substitute for a value decision)",
             "caveats": [],
         }
-        value_ok = False
+        value_ok = value_rung_ok = False
     else:
         v_rung = rungs["value"]
         v_delta = val_ch.get("delta")
@@ -180,6 +190,15 @@ def combine_group_verdicts(
             warnings.append(msg)
         if planned_power is not None and planned_power < 0.80:
             msg = f"a Better here repeats with probability about {planned_power * 100:.0f}%"
+            caveats.append(msg)
+            warnings.append(msg)
+        plan_check = str(val_ch.get("plan_check") or "")
+        if plan_check.startswith("short:"):
+            # The planned chance is an upper bound here: the run judged fewer tasks, and detection rises with the count.
+            achieved, _, planned = plan_check[len("short:"):].partition("/")
+            msg = f"value suite judged {achieved} of {planned} planned tasks"
+            if planned_power is not None:
+                msg += f"; a Better here repeats with probability at most {planned_power * 100:.0f}%"
             caveats.append(msg)
             warnings.append(msg)
         if launch_mode == "on_change":
@@ -222,13 +241,15 @@ def combine_group_verdicts(
             "delta_points": None if v_delta is None else round(v_delta * 100.0, 2),
             "ci_points": None if (v_lo is None or v_hi is None) else [round(v_lo * 100.0, 2), round(v_hi * 100.0, 2)],
             "planned_power": planned_power,
+            "plan_check": val_ch.get("plan_check"),
             "expired_review_rate": value_expired_rate,
             "caveats": caveats,
         }
-        value_ok = (
+        value_rung_ok = (
             ((v_rung == "better") if pre_registered_claim == "better" else (v_rung in ("safe", "better")))
             and value_expired_rate <= 0.05
         )
+        value_ok = value_rung_ok and not plan_mismatch
 
     # Line 2: Guard
     if grd_ch is None:
@@ -333,8 +354,10 @@ def combine_group_verdicts(
             blocking_reasons.append(
                 f"value sample expired unreviewed rate {float(val_ch['expired_review_rate']) * 100:.1f}% exceeds 5% cap"
             )
-        else:
+        elif not value_rung_ok:
             blocking_reasons.append(f"value suite read {rungs['value']} (claim: {pre_registered_claim})")
+    if val_ch is not None and plan_mismatch:
+        blocking_reasons.append(f"value suite doesn't match its pre-registered plan ({', '.join(plan_mismatch)})")
 
     approved = value_ok and guard_ok and not integrity_blocks
     group_status = "approve" if approved else ("blocked" if (integrity_blocks or not guard_ok) else "not_approved")
