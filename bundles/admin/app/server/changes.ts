@@ -849,7 +849,7 @@ async function sql(warehouse: string, statement: string, params: Record<string, 
   return runSqlStatement(warehouse, statement, params, call);
 }
 
-function changeOf(id: string, rawText: string, env: string): ChangeRef & { note: string } {
+function changeOf(id: string, rawText: string, env: string): ChangeRef & { note: string; author: string | null } {
   const body: unknown = JSON.parse(rawText);
   const pair = (v: unknown) =>
     isObj(v) &&
@@ -862,7 +862,8 @@ function changeOf(id: string, rawText: string, env: string): ChangeRef & { note:
   }
   const base = body.base as { release: string; inputs: string };
   const tree = body.tree as { release: string; inputs: string };
-  return { id, base, tree, note: typeof body.note === 'string' ? body.note.slice(0, 500) : '' };
+  const author = typeof body.author === 'string' && body.author.trim() ? body.author.trim().slice(0, 200) : null;
+  return { id, base, tree, note: typeof body.note === 'string' ? body.note.slice(0, 500) : '', author };
 }
 
 function runView(r: Json): RunView {
@@ -980,7 +981,7 @@ export async function readLatestPlanForChange(opts: {
 }
 
 type DraftedEntry =
-  | { ok: true; change: ChangeRef & { note: string } }
+  | { ok: true; change: ChangeRef & { note: string; author: string | null }; fileUpdatedMs: number | null }
   | { ok: false; id: string; error: string; nextAction: string };
 
 export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & { warehouse: string }): void {
@@ -1022,7 +1023,7 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
     try {
       files = await sql(
         env.warehouse,
-        `SELECT _metadata.file_path, value FROM read_files('${changesDir}/*/change.json', format => 'text', wholeText => true)`
+        `SELECT _metadata.file_path, value, _metadata.file_modification_time FROM read_files('${changesDir}/*/change.json', format => 'text', wholeText => true)`
       );
     } catch (e) {
       const kind = classifyDatabricksError(e);
@@ -1038,11 +1039,13 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
     }
     const idSet = new Set(ids);
     const out: DraftedEntry[] = [];
-    for (const [path, rawText] of files) {
+    for (const [path, rawText, modTime] of files) {
       const id = String(path).split('/').slice(-2)[0] ?? '';
       if (!isValidChangeId(id) || !idSet.has(id)) continue;
+      const parsedModMs = modTime ? Date.parse(String(modTime)) : Number.NaN;
+      const fileUpdatedMs = Number.isFinite(parsedModMs) ? parsedModMs : null;
       try {
-        out.push({ ok: true, change: changeOf(id, String(rawText), env.target) });
+        out.push({ ok: true, change: changeOf(id, String(rawText), env.target), fileUpdatedMs });
       } catch (e) {
         out.push({
           ok: false,
@@ -1105,7 +1108,7 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
     try {
       rows = await sql(
         env.warehouse,
-        'SELECT change_id, envelope_sha256, _metadata.row_commit_version FROM IDENTIFIER(:tbl) WHERE env = :env' +
+        'SELECT change_id, envelope_sha256, _metadata.row_commit_version, verdict_id FROM IDENTIFIER(:tbl) WHERE env = :env' +
           (id ? ' AND change_id = :id' : ''),
         { tbl: table, env: env.target, ...(id ? { id } : {}) }
       );
@@ -1129,15 +1132,17 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
     }
     const history = new Map(histRows.map((h) => [String(h[0]), { approver: h[1] ?? null, at: Number(h[2]) }]));
     const by = new Map<string, ApprovalRow[]>();
-    for (const [changeId, sha, version] of rows) {
+    for (const [changeId, sha, version, rawVerdictId] of rows) {
       const h = history.get(String(version));
       const verNum = Number(version);
+      const verdictId = typeof rawVerdictId === 'string' && rawVerdictId.trim() ? rawVerdictId.trim() : null;
       const list = by.get(changeId) ?? [];
       list.push({
         envelopeSha: sha,
         approver: h?.approver ?? null,
         approvedMs: h && !Number.isNaN(h.at) ? h.at : null,
         commitVersion: Number.isFinite(verNum) ? verNum : null,
+        verdictId,
       });
       by.set(changeId, list);
     }
@@ -1395,6 +1400,7 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
               };
             }
           }
+          const changeApprovals = rows.get(change.id) ?? [];
           const out = statusOf({
             change,
             user: me,
@@ -1403,14 +1409,40 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
             active,
             lastPlan,
             bound,
-            approvals: rows.get(change.id) ?? [],
+            approvals: changeApprovals,
             nowMs: Date.now(),
           });
+          // Step 5b (§9.5): compute latest updatedAt and linked verdictId for the Changes list.
+          const candidateMs: number[] = [];
+          if (entry.fileUpdatedMs !== null) candidateMs.push(entry.fileUpdatedMs);
+          if (rec?.appliedChange === change.id && rec.appliedAt) {
+            const appliedMs = Date.parse(rec.appliedAt);
+            if (Number.isFinite(appliedMs)) candidateMs.push(appliedMs);
+          }
+          for (const a of changeApprovals) {
+            if (typeof a.approvedMs === 'number' && Number.isFinite(a.approvedMs)) candidateMs.push(a.approvedMs);
+          }
+          for (const rawRun of recent) {
+            const p = runParams(rawRun);
+            if (p.change !== change.id) continue;
+            const endMs = typeof rawRun.end_time === 'number' && rawRun.end_time > 0 ? rawRun.end_time : null;
+            const startMs = typeof rawRun.start_time === 'number' && rawRun.start_time > 0 ? rawRun.start_time : null;
+            const runMs = endMs ?? startMs;
+            if (runMs !== null && Number.isFinite(runMs)) candidateMs.push(runMs);
+          }
+          const updatedAt = candidateMs.length > 0 ? new Date(Math.max(...candidateMs)).toISOString() : null;
+          const latestLinkedApproval = [...changeApprovals]
+            .filter((a) => typeof a.verdictId === 'string' && a.verdictId.trim() !== '')
+            .sort((a, b) => (b.commitVersion ?? 0) - (a.commitVersion ?? 0))[0];
+          const verdictId = latestLinkedApproval?.verdictId ?? null;
           return {
             ...change,
             upgrade: change.base.release !== change.tree.release,
             status: out.status,
             detail: out.detail,
+            author: change.author ?? null,
+            updatedAt,
+            verdictId,
             ...(bound && !bound.ok && bound.nextAction ? { nextAction: bound.nextAction } : {}),
           };
         }
