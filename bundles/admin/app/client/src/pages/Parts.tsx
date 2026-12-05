@@ -58,7 +58,7 @@ import { ModelDetailSheet, type ModelServiceUsageMetrics } from '@/components/Mo
 import { QuickEditDraftDialog, type QuickEditInitialState } from '@/components/QuickEditDraftDialog';
 import { RollbackPartDialog, type RollbackTarget } from '@/components/RollbackPartDialog';
 import { SkillsUploadCard } from '@/components/SkillsUploadCard';
-import { DataState, Failed, Loading, Nothing, PageHeader, Panel, SourceInfoPopover } from '@/components/ui';
+import { DataState, Failed, Loading, Nothing, PageHeader, Panel, SourceInfoPopover, StatusBadge } from '@/components/ui';
 import {
   count,
   formatHarnessDisplayName,
@@ -68,6 +68,7 @@ import {
   shortModel,
   utc,
 } from '@/lib/format';
+import { HOME_RATE_LIMIT_THRESHOLD } from '@/lib/home-attention';
 import { useCatalogParams, useJson } from '@/lib/kit';
 import { resolveInstalledHarnessDefaultModel, type InstalledHarnessDefaults } from '@/lib/measure-candidate';
 import { useSwrAnalyticsQuery } from '@/lib/swr-query';
@@ -156,6 +157,10 @@ function isModelRowHealthy(row: PartModelServiceRow): boolean {
   return !row.killed && !row.hasDrift && row.healthStatus === 'live' && Boolean(row.live) && row.repo.present;
 }
 
+function isModelRowUnknown(row: PartModelServiceRow): boolean {
+  return !row.killed && !row.hasDrift && row.healthStatus === 'unknown';
+}
+
 function GuidedMcpDrawer({
   open,
   onOpenChange,
@@ -222,12 +227,18 @@ export function PartsPage() {
   const legacyConfig = useJson<ConfigView | null>('/api/cc/config');
   const legacyServices = useJson<ServicesResponse>('/api/cc/model-services');
 
-  const catalogParams = useCatalogParams();
-  const usageQuery = useSwrAnalyticsQuery('service_usage_7d', catalogParams);
+  const baseCatalogParams = useCatalogParams();
+  const [usageRetryNonce, setUsageRetryNonce] = useState(0);
+  const usageParams = useMemo(
+    () => (usageRetryNonce === 0 ? baseCatalogParams : { ...baseCatalogParams }),
+    [baseCatalogParams, usageRetryNonce]
+  );
+  const usageQuery = useSwrAnalyticsQuery('service_usage_7d', usageParams);
 
   const [quickEdit, setQuickEdit] = useState<QuickEditInitialState | null>(null);
   const [signedProposal, setSignedProposal] = useState<PendingDraftProposal | null>(null);
   const [rollbackTarget, setRollbackTarget] = useState<RollbackTarget | null>(null);
+  const [rollbackReturnFocus, setRollbackReturnFocus] = useState<FocusableElement | null>(null);
   const [measureTarget, setMeasureTarget] = useState<MeasureCandidateTarget | null>(null);
   const [mcpGuideOpen, setMcpGuideOpen] = useState(false);
   const [addModelOpen, setAddModelOpen] = useState(false);
@@ -260,6 +271,7 @@ export function PartsPage() {
         location: null as string | null,
         smartRoutingEnabled: a.smartRoutingEnabled,
         tracingEnabled: a.tracingEnabled,
+        tracingKnown: true,
         httpHeaderKeys: a.httpHeaderKeys,
       }));
     }
@@ -273,6 +285,7 @@ export function PartsPage() {
         location: a.location,
         smartRoutingEnabled: null as boolean | null,
         tracingEnabled: null as boolean | null,
+        tracingKnown: false,
         httpHeaderKeys: [] as string[],
       }));
     }
@@ -291,24 +304,25 @@ export function PartsPage() {
 
   const usageRows = useMemo(() => usageQuery.data ?? [], [usageQuery.data]);
 
-  const { usageByShortName, outsideKitUsageRows } = useMemo(() => {
-    const kitShortNames = new Set(modelRows.map((r) => r.shortName));
-    const kitFqns = new Set(modelRows.map((r) => r.fqn));
-    const byShort = new Map<string, ModelServiceUsageMetrics & { service_name: string }>();
+  const { usageByFqn, outsideKitUsageRows } = useMemo(() => {
+    const kitByFqn = new Map(modelRows.map((r) => [r.fqn, r.fqn]));
+    const kitByShort = new Map(modelRows.map((r) => [r.shortName, r.fqn]));
+    const byFqn = new Map<string, ModelServiceUsageMetrics & { service_name: string }>();
     const outside: typeof usageRows = [];
 
     for (const u of usageRows) {
-      const sName = shortModel(u.service_name);
-      if (kitFqns.has(u.service_name) || kitShortNames.has(sName)) {
-        const existing = byShort.get(sName);
-        if (!existing || u.service_name.includes('.')) {
-          byShort.set(sName, u);
+      const matchedFqn =
+        kitByFqn.get(u.service_name) ?? (!u.service_name.includes('.') ? kitByShort.get(u.service_name) : undefined);
+      if (matchedFqn) {
+        const existing = byFqn.get(matchedFqn);
+        if (!existing || u.service_name === matchedFqn) {
+          byFqn.set(matchedFqn, u);
         }
       } else {
         outside.push(u);
       }
     }
-    return { usageByShortName: byShort, outsideKitUsageRows: outside };
+    return { usageByFqn: byFqn, outsideKitUsageRows: outside };
   }, [modelRows, usageRows]);
 
   const outsideSummary = useMemo(() => {
@@ -415,8 +429,9 @@ export function PartsPage() {
     });
   };
 
-  const openRollbackForModel = (row: PartModelServiceRow) => {
+  const openRollbackForModel = (row: PartModelServiceRow, triggerEl?: FocusableElement | null) => {
     setSelectedModelName(null);
+    setRollbackReturnFocus(triggerEl ?? null);
     setRollbackTarget({
       partKind: 'model_service',
       partName: row.shortName,
@@ -437,10 +452,11 @@ export function PartsPage() {
   const totalTrials30d = coverage?.totalTrials30d ?? 0;
 
   const healthyCount = modelRows.filter(isModelRowHealthy).length;
-  const issueCount = modelRows.length - healthyCount;
+  const unknownCount = modelRows.filter(isModelRowUnknown).length;
+  const issueCount = modelRows.length - healthyCount - unknownCount;
 
   const modelStatusSummary =
-    modelRows.length === 0 ? null : issueCount === 0 ? (
+    modelRows.length === 0 ? null : issueCount === 0 && unknownCount === 0 ? (
       <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground" data-testid="models-health-summary">
         <CheckCircle2 className="size-3.5 shrink-0 text-success" aria-hidden="true" />
         <span>
@@ -449,11 +465,32 @@ export function PartsPage() {
             : `All ${modelRows.length} are live and match the repo`}
         </span>
       </span>
-    ) : (
+    ) : issueCount === 0 ? (
+      <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground" data-testid="models-health-summary">
+        <AlertTriangle className="size-3.5 shrink-0 text-warning-foreground" aria-hidden="true" />
+        <span>
+          Status unknown for {unknownCount}: Unity Catalog couldn&apos;t be read
+        </span>
+      </span>
+    ) : unknownCount === 0 ? (
       <span className="inline-flex items-center gap-1.5 text-xs text-destructive" data-testid="models-health-summary">
         <AlertTriangle className="size-3.5 shrink-0" aria-hidden="true" />
         <span>
           {issueCount} of {modelRows.length} need attention
+        </span>
+      </span>
+    ) : (
+      <span className="inline-flex flex-wrap items-center gap-x-3 gap-y-1 text-xs" data-testid="models-health-summary">
+        <span className="inline-flex items-center gap-1.5 text-destructive">
+          <AlertTriangle className="size-3.5 shrink-0" aria-hidden="true" />
+          <span>
+            {issueCount} of {modelRows.length} need attention
+          </span>
+        </span>
+        <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+          <span>
+            Status unknown for {unknownCount}: Unity Catalog couldn&apos;t be read
+          </span>
         </span>
       </span>
     );
@@ -461,13 +498,13 @@ export function PartsPage() {
   return (
     <div className="min-w-0 max-w-full space-y-5">
       <div data-tour="models">
-        <PageHeader title={PAGE_PLAIN_COPY.models.title} description={PAGE_PLAIN_COPY.models.subtitle} />
+        <PageHeader title={PAGE_PLAIN_COPY.models.title} />
       </div>
 
-      {/* Kit §9.3 Underline tab bar + single navy primary button top-right */}
+      {/* Kit §9.3 Underline tab bar (Lava active underline) + single navy primary button top-right */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-rule">
         <div
-          className="flex items-center gap-5 overflow-x-auto"
+          className="flex flex-wrap items-center gap-5"
           role="tablist"
           aria-label="Catalog sections"
         >
@@ -483,7 +520,7 @@ export function PartsPage() {
                 className={cn(
                   'relative -mb-px whitespace-nowrap border-b-2 px-0.5 pb-2.5 pt-1 text-sm transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring',
                   selected
-                    ? 'border-primary font-semibold text-foreground'
+                    ? 'border-brand font-semibold text-foreground'
                     : 'border-transparent font-normal text-muted-foreground hover:text-foreground'
                 )}
               >
@@ -578,8 +615,20 @@ export function PartsPage() {
               outsideSummary || usageQuery.error ? (
                 <div className="space-y-3">
                   {usageQuery.error && (
-                    <div className="text-xs text-warning-foreground">
-                      7-day usage metrics unavailable: {usageQuery.error}
+                    <div
+                      data-testid="models-usage-error-footer"
+                      className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground"
+                    >
+                      <span>Couldn&apos;t load 7-day usage metrics from the SQL warehouse.</span>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-7 px-2.5 text-xs"
+                        onClick={() => setUsageRetryNonce((n) => n + 1)}
+                      >
+                        Retry
+                      </Button>
                     </div>
                   )}
                   {outsideSummary && (
@@ -672,11 +721,18 @@ export function PartsPage() {
               </TableHeader>
               <TableBody>
                 {modelRows.map((row) => {
-                  const usage = usageByShortName.get(row.shortName) ?? null;
+                  const usage = usageByFqn.get(row.fqn) ?? null;
                   const listedNames = row.listedInHarnesses.map(formatHarnessDisplayName);
                   const isDefaultModel = defaultServiceShortNames.has(row.shortName);
-                  const isRateLimited = (usage?.throttled ?? 0) > 0;
-                  const routingLine = formatRoutingSummary(row.live?.destinations ?? [], row.live?.fallbacks ?? []);
+                  const reqs7d = usage?.requests ?? 0;
+                  const throttled7d = usage?.throttled ?? 0;
+                  const isRateLimited =
+                    reqs7d > 0 && throttled7d > 0 && throttled7d / reqs7d >= HOME_RATE_LIMIT_THRESHOLD;
+                  const routingLine = formatRoutingSummary(
+                    row.live?.destinations ?? [],
+                    row.live?.fallbacks ?? [],
+                    { healthStatus: row.healthStatus }
+                  );
 
                   const overflowActions: TableOverflowAction[] = [
                     {
@@ -696,7 +752,7 @@ export function PartsPage() {
                     {
                       id: 'rollback',
                       label: 'Roll back to an earlier version',
-                      onSelect: () => openRollbackForModel(row),
+                      onSelect: (triggerEl) => openRollbackForModel(row, triggerEl),
                     },
                     {
                       id: 'kill',
@@ -708,6 +764,7 @@ export function PartsPage() {
 
                   const costLoading = usageQuery.loading && !usageQuery.data;
                   const costError = Boolean(usageQuery.error);
+                  const usageLoaded = !costLoading && !costError && usageQuery.data !== null;
                   const costUnpriced =
                     !costLoading &&
                     !costError &&
@@ -727,52 +784,51 @@ export function PartsPage() {
                     >
                       <TableNameCell
                         mono
+                        className="max-w-[26rem] whitespace-normal"
                         name={
                           <div className="flex flex-wrap items-center gap-1.5">
                             <span className="break-all">{row.shortName}</span>
                             {row.killed && (
-                              <Badge variant="destructive" data-testid={`off-badge-${row.shortName}`}>
+                              <StatusBadge tone="bad" data-testid={`off-badge-${row.shortName}`}>
                                 Off
-                              </Badge>
+                              </StatusBadge>
                             )}
                             {row.hasDrift && (
-                              <Badge variant="destructive" data-testid={`drift-badge-${row.shortName}`}>
+                              <StatusBadge tone="bad" data-testid={`drift-badge-${row.shortName}`}>
                                 {DRIFT_BADGE_LABEL}
-                              </Badge>
+                              </StatusBadge>
                             )}
                             {!row.killed && row.healthStatus === 'uc_only' && (
-                              <Badge
-                                variant="outline"
+                              <StatusBadge
+                                tone="warn"
                                 title="Live in Unity Catalog, not yet listed in developer pickers."
                               >
                                 Unlisted
-                              </Badge>
+                              </StatusBadge>
                             )}
                             {!row.killed && row.healthStatus === 'unknown' && (
-                              <Badge variant="outline">Unknown</Badge>
+                              <StatusBadge tone="neutral">Unknown</StatusBadge>
                             )}
                             {!row.killed && row.healthStatus === 'config_only' && (
-                              <Badge variant="outline">Config-only</Badge>
+                              <StatusBadge tone="warn">Config-only</StatusBadge>
                             )}
-                            {isRateLimited && (
-                              <Badge variant="outline" className="border-warning text-warning-foreground">
-                                Rate limited
-                              </Badge>
-                            )}
+                            {isRateLimited && <StatusBadge tone="warn">Rate limited</StatusBadge>}
                           </div>
                         }
                         secondary={
-                          <div className="space-y-0.5">
+                          <div className="space-y-0.5 whitespace-normal">
                             <div className="break-words">{routingLine}</div>
                             {row.driftSummary && (
-                              <div className="font-mono text-xs text-destructive break-all">{row.driftSummary}</div>
+                              <div className="font-mono text-xs text-destructive break-words whitespace-normal">
+                                {row.driftSummary}
+                              </div>
                             )}
                             {row.live?.error && <div className="text-xs text-destructive break-words">{row.live.error}</div>}
                           </div>
                         }
                       />
 
-                      <TableCell className="px-4 py-3 align-middle">
+                      <TableCell className="px-4 py-3 align-middle whitespace-normal">
                         <div className="flex flex-wrap items-center gap-1.5">
                           {row.isAdminOnly ? (
                             <Badge variant="outline" className="text-xs">
@@ -800,7 +856,7 @@ export function PartsPage() {
                       <TableNumericCell
                         loading={costLoading}
                         unknown={costError}
-                        value={usage ? count(usage.requests) : '—'}
+                        value={usage ? count(usage.requests) : usageLoaded ? '0' : '—'}
                       />
                       <TableNumericCell
                         loading={costLoading}
@@ -1370,6 +1426,7 @@ export function PartsPage() {
                             type="button"
                             variant="outline"
                             size="sm"
+                            aria-label={`Edit ${displayName} models`}
                             data-testid={`edit-harness-models-${h.agent}`}
                             className="h-7 px-2 text-xs"
                             onClick={() =>
@@ -1388,6 +1445,7 @@ export function PartsPage() {
                             type="button"
                             variant="outline"
                             size="sm"
+                            aria-label={`Edit ${displayName} settings`}
                             data-testid={`edit-harness-settings-${h.agent}`}
                             className="h-7 px-2 text-xs"
                             onClick={() =>
@@ -1445,7 +1503,13 @@ export function PartsPage() {
                         <span>
                           Tracing:{' '}
                           <code className="text-foreground">
-                            {h.tracingEnabled === true ? 'On' : h.tracingEnabled === false ? 'Off' : 'Off (not set)'}
+                            {h.tracingEnabled === true
+                              ? 'On'
+                              : h.tracingEnabled === false
+                                ? 'Off'
+                                : h.tracingKnown
+                                  ? 'Off (not set)'
+                                  : 'Unknown'}
                           </code>
                         </span>
                       </div>
@@ -1752,13 +1816,13 @@ export function PartsPage() {
       {/* Kit §9.3 Model detail side panel (`board-model-detail-panel.png`) */}
       <ModelDetailSheet
         row={selectedModelRow}
-        usage={selectedModelRow ? (usageByShortName.get(selectedModelRow.shortName) ?? null) : null}
+        usage={selectedModelRow ? (usageByFqn.get(selectedModelRow.fqn) ?? null) : null}
         usageLoading={usageQuery.loading && !usageQuery.data}
         usageError={usageQuery.error}
         returnFocusTo={detailReturnFocus}
         onClose={() => setSelectedModelName(null)}
         onMeasure={openMeasureForModel}
-        onRollback={openRollbackForModel}
+        onRollback={(row) => openRollbackForModel(row, detailReturnFocus)}
         onKillOrRestore={openKillOrRestoreForModel}
       />
 
@@ -1780,6 +1844,7 @@ export function PartsPage() {
           if (!open) setRollbackTarget(null);
         }}
         target={rollbackTarget}
+        returnFocusTo={rollbackReturnFocus}
       />
 
       <MeasureCandidateModal

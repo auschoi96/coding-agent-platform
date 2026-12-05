@@ -67,11 +67,15 @@ export function ModelDetailSheet({
       ? `Listed for ${listedNames.join(', ')}`
       : 'Not listed in harnesses';
 
-  const primaryModel = row.live?.destinations[0] ?? 'Not in live Unity Catalog';
-  const fallbackModel = row.live?.fallbacks[0] ?? 'No fallback configured';
+  const primaryModel =
+    row.live?.destinations[0] ??
+    (row.healthStatus === 'unknown' ? "Couldn't read live routing" : 'Not in live Unity Catalog');
+  const fallbackModel =
+    row.live?.fallbacks[0] ??
+    (row.healthStatus === 'unknown' ? "Couldn't read live routing" : 'No fallback configured');
   const matchesRepo = !row.hasDrift && Boolean(row.live) && row.repo.present;
 
-  const requestsVal = usageLoading ? 'Loading…' : usageError ? 'Unknown' : usage ? count(usage.requests) : '—';
+  const requestsVal = usageLoading ? 'Loading…' : usageError ? 'Unknown' : usage ? count(usage.requests) : '0';
   const successVal = usageLoading
     ? 'Loading…'
     : usageError
@@ -159,6 +163,28 @@ export function ModelDetailSheet({
             <div className="flex items-center gap-2 pt-1 text-xs text-foreground">
               <CheckCircle2 className="size-4 shrink-0 text-success" aria-hidden="true" />
               <span>Live routing matches the repo</span>
+            </div>
+          ) : row.healthStatus === 'unknown' && !row.hasDrift ? (
+            <div
+              data-testid={`model-detail-unknown-${row.shortName}`}
+              className="rounded-lg border border-border bg-muted/30 p-3 space-y-1.5 text-xs"
+            >
+              <div className="flex items-center gap-1.5 font-semibold text-foreground">
+                <AlertTriangle className="size-3.5 shrink-0 text-warning-foreground" aria-hidden="true" />
+                <span>Couldn&apos;t read live routing from Unity Catalog</span>
+              </div>
+              {row.repo.present && (
+                <div className="text-muted-foreground break-all">
+                  Repo primary:{' '}
+                  <code className="font-mono text-foreground">{row.repo.destinations.join(', ') || '—'}</code>
+                  {row.repo.fallbacks.length > 0 && (
+                    <>
+                      {' '}
+                      Fallback: <code className="font-mono text-foreground">{row.repo.fallbacks.join(', ')}</code>
+                    </>
+                  )}
+                </div>
+              )}
             </div>
           ) : (
             <div

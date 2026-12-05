@@ -30,7 +30,13 @@ export function pct(v: unknown, digits = 0): string {
 export function ratio(part: unknown, whole: unknown, digits = 1): string {
   const p = n(part);
   const w = n(whole);
-  return p === null || !w ? '—' : `${((p / w) * 100).toFixed(digits)}%`;
+  if (p === null || !w) return '—';
+  const pctVal = (p / w) * 100;
+  if (p < w && Number(pctVal.toFixed(digits)) >= 100) {
+    const cap = digits === 0 ? '99' : (100 - Math.pow(10, -digits)).toFixed(digits);
+    return `${cap}%+`;
+  }
+  return `${pctVal.toFixed(digits)}%`;
 }
 
 export function money(v: unknown, currency: string | null = 'USD'): string {
@@ -178,11 +184,14 @@ export function shortBackingModel(v: string | null | undefined): string {
 /** Formats primary + fallback routing as one plain line ("claude-sonnet-5-5, then claude-sonnet-5"). */
 export function formatRoutingSummary(
   destinations: readonly string[] | null | undefined,
-  fallbacks: readonly string[] | null | undefined
+  fallbacks: readonly string[] | null | undefined,
+  options?: { healthStatus?: string | null }
 ): string {
   const primary = (destinations ?? []).filter(Boolean).map(shortBackingModel);
   const fb = (fallbacks ?? []).filter(Boolean).map(shortBackingModel);
-  if (primary.length === 0) return 'Not in live Unity Catalog';
+  if (primary.length === 0) {
+    return options?.healthStatus === 'unknown' ? "Couldn't read live routing" : 'Not in live Unity Catalog';
+  }
   if (fb.length === 0) return primary.join(', ');
   return `${primary.join(', ')}, then ${fb.join(', ')}`;
 }

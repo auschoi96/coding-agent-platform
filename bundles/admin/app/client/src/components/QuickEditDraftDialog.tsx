@@ -142,12 +142,13 @@ function defaultChangeId(kind: QuickEditKind): string {
   return `chg-${slug}-${stamp}`;
 }
 
-function dialogTitleForKind(kind: QuickEditKind): string {
+function dialogTitleForKind(kind: QuickEditKind, service?: string): string {
+  const svc = service?.trim();
   switch (kind) {
     case 'kill_model_service':
-      return 'Kill model service';
+      return svc ? `Turn off ${svc}` : 'Turn off model service';
     case 'restore_model_service':
-      return 'Restore model service';
+      return svc ? `Turn on ${svc}` : 'Turn on model service';
     case 'set_model_service_users':
       return 'Edit model service access';
     case 'set_harness_models':
@@ -226,7 +227,9 @@ export function QuickEditDraftDialog({
   const [settingKey, setSettingKey] = useState(initial?.settingKey ?? 'http_headers');
   const [settingClear, setSettingClear] = useState(false);
   const [settingValueText, setSettingValueText] = useState('{}');
-  const [tracingEnabled, setTracingEnabled] = useState(initial?.tracingEnabled === true);
+  const [tracingEnabled, setTracingEnabled] = useState<boolean | null>(
+    typeof initial?.tracingEnabled === 'boolean' ? initial.tracingEnabled : null
+  );
   const [mcpFqn, setMcpFqn] = useState(initial?.mcpFqn ?? '');
   const [mcpServicesMenu, setMcpServicesMenu] = useState<McpServiceOption[]>(initialMcpServices);
   const [mcpServicesWarning, setMcpServicesWarning] = useState<string | null>(initialMcpServicesWarning);
@@ -299,7 +302,7 @@ export function QuickEditDraftDialog({
     setSettingKey(initial.settingKey ?? (initial.agent ? 'tracing' : 'http_headers'));
     setSettingClear(false);
     setSettingValueText('{}');
-    setTracingEnabled(initial.tracingEnabled === true);
+    setTracingEnabled(typeof initial.tracingEnabled === 'boolean' ? initial.tracingEnabled : null);
     setMcpFqn(initial.mcpFqn ?? '');
     setMcpServicesMenu([]);
     setMcpServicesWarning(null);
@@ -357,9 +360,9 @@ export function QuickEditDraftDialog({
         if (initial.kind === 'set_harness_settings' || initial.kind === 'offer_system_ai_model') {
           const targetAgent = initial.agent || ctx.harnessAgents[0]?.agent || 'CODING_AGENT_CLAUDE_CODE';
           if (!initial.agent) setAgent(targetAgent);
-          if (initial.kind === 'set_harness_settings' && initial.tracingEnabled === undefined) {
+          if (initial.kind === 'set_harness_settings' && initial.tracingEnabled == null) {
             const matched = ctx.harnessAgents.find((a) => a.agent === targetAgent);
-            setTracingEnabled(matched?.tracingEnabled === true);
+            setTracingEnabled(typeof matched?.tracingEnabled === 'boolean' ? matched.tracingEnabled : null);
           }
         }
         if (initial.kind === 'remove_mcp_server' && !initial.mcpFqn && ctx.mcpServers && ctx.mcpServers.length > 0) {
@@ -400,7 +403,14 @@ export function QuickEditDraftDialog({
     return context.killableServices.filter((s) => !killedSet.has(s));
   }, [context, kind, service]);
 
+  const tracingChoiceRequired =
+    kind === 'set_harness_settings' && settingKey === 'tracing' && !settingClear && tracingEnabled === null;
+
   const handlePreview = async () => {
+    if (tracingChoiceRequired) {
+      setError({ message: 'Choose On or Off for tracing before previewing a diff.', nextAction: null });
+      return;
+    }
     setError(null);
     setPreviewLoading(true);
     try {
@@ -425,7 +435,7 @@ export function QuickEditDraftDialog({
         settingClear,
         settingValueText:
           kind === 'set_harness_settings' && settingKey === 'tracing' && !settingClear
-            ? JSON.stringify({ enabled: tracingEnabled })
+            ? JSON.stringify({ enabled: tracingEnabled === true })
             : settingValueText,
         mcpFqn,
         systemAiModel,
@@ -529,13 +539,20 @@ export function QuickEditDraftDialog({
     setRemovePrincipals((prev) => (prev.includes(p) ? prev.filter((x) => x !== p) : [...prev, p]));
   };
 
+  const errorTitle =
+    kind === 'kill_model_service'
+      ? 'Turn-off refused'
+      : kind === 'restore_model_service'
+        ? 'Restore refused'
+        : undefined;
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="sm:max-w-2xl max-h-[85vh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <FilePlus2 className="size-4 text-primary" />
-            <span>{dialogTitleForKind(kind)}</span>
+            <span>{dialogTitleForKind(kind, service)}</span>
           </DialogTitle>
           <DialogDescription>
             Drafts a validated change set via <code>cap-draft-change</code>. You still review, approve, and apply it on
@@ -733,7 +750,7 @@ export function QuickEditDraftDialog({
             )}
             <SkillProposalDetails proposal={proposal} />
 
-            {error && <Failed error={error.message} nextAction={error.nextAction} />}
+            {error && <Failed title={errorTitle} error={error.message} nextAction={error.nextAction} />}
 
             <DialogFooter className="gap-2 sm:justify-between">
               <Button
@@ -771,51 +788,58 @@ export function QuickEditDraftDialog({
             {contextLoading && <Loading rows={1} />}
 
             {(kind === 'kill_model_service' || kind === 'restore_model_service') && (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="space-y-1.5">
-                  <Label htmlFor="quick-kill-action">Action</Label>
-                  <Select
-                    value={kind}
-                    onValueChange={(val) => {
-                      const next = val as QuickEditKind;
-                      setKind(next);
-                      setChangeId(defaultChangeId(next));
-                      setError(null);
-                    }}
-                  >
-                    <SelectTrigger id="quick-kill-action">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="kill_model_service">Kill model service</SelectItem>
-                      <SelectItem value="restore_model_service">Restore model service</SelectItem>
-                    </SelectContent>
-                  </Select>
-                </div>
-                <div className="space-y-1.5">
-                  <Label htmlFor="quick-service-name">Model service (short name)</Label>
-                  {serviceOptions.length > 0 ? (
-                    <Select value={service} onValueChange={setService}>
-                      <SelectTrigger id="quick-service-name">
-                        <SelectValue placeholder="Select a service" />
+              <div className="space-y-3">
+                <p className="text-xs text-muted-foreground" data-testid="quick-kill-consequence">
+                  {kind === 'kill_model_service'
+                    ? 'Turning off this model service stops every coding-agent call to it once applied; restore it anytime from Catalog with Turn on.'
+                    : 'Turning on this model service allows coding-agent calls to it again once applied.'}
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="space-y-1.5">
+                    <Label htmlFor="quick-kill-action">Action</Label>
+                    <Select
+                      value={kind}
+                      onValueChange={(val) => {
+                        const next = val as QuickEditKind;
+                        setKind(next);
+                        setChangeId(defaultChangeId(next));
+                        setError(null);
+                      }}
+                    >
+                      <SelectTrigger id="quick-kill-action">
+                        <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
-                        {serviceOptions.map((s) => (
-                          <SelectItem key={s} value={s}>
-                            {s}
-                          </SelectItem>
-                        ))}
+                        <SelectItem value="kill_model_service">Turn off model service</SelectItem>
+                        <SelectItem value="restore_model_service">Turn on model service</SelectItem>
                       </SelectContent>
                     </Select>
-                  ) : (
-                    <Input
-                      id="quick-service-name"
-                      value={service}
-                      onChange={(e) => setService(e.target.value)}
-                      placeholder="e.g. coding_fast or cap_assistant"
-                      className="font-mono text-xs"
-                    />
-                  )}
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="quick-service-name">Model service (short name)</Label>
+                    {serviceOptions.length > 0 ? (
+                      <Select value={service} onValueChange={setService}>
+                        <SelectTrigger id="quick-service-name">
+                          <SelectValue placeholder="Select a service" />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {serviceOptions.map((s) => (
+                            <SelectItem key={s} value={s}>
+                              {s}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    ) : (
+                      <Input
+                        id="quick-service-name"
+                        value={service}
+                        onChange={(e) => setService(e.target.value)}
+                        placeholder="e.g. coding_fast or cap_assistant"
+                        className="font-mono text-xs"
+                      />
+                    )}
+                  </div>
                 </div>
               </div>
             )}
@@ -961,11 +985,11 @@ export function QuickEditDraftDialog({
             {kind === 'set_harness_settings' &&
               (() => {
                 const matchedCtx = context?.harnessAgents.find((a) => a.agent === agent);
-                const currentTracing =
-                  matchedCtx && matchedCtx.tracingEnabled !== undefined
+                const currentTracing: boolean | null =
+                  matchedCtx && typeof matchedCtx.tracingEnabled === 'boolean'
                     ? matchedCtx.tracingEnabled
-                    : initial?.agent === agent
-                      ? (initial.tracingEnabled ?? null)
+                    : initial?.agent === agent && typeof initial.tracingEnabled === 'boolean'
+                      ? initial.tracingEnabled
                       : null;
                 const currentSmartRouting =
                   initial?.agent === agent ? (initial.smartRoutingEnabled ?? null) : null;
@@ -983,8 +1007,8 @@ export function QuickEditDraftDialog({
                         <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-muted-foreground">
                           <span>
                             Tracing:{' '}
-                            <strong className="text-foreground">
-                              {currentTracing === true ? 'On' : currentTracing === false ? 'Off' : 'Off (not set)'}
+                            <strong className="text-foreground" data-testid="quick-current-tracing-value">
+                              {currentTracing === true ? 'On' : currentTracing === false ? 'Off' : 'Unknown'}
                             </strong>
                           </span>
                           <span>
@@ -1038,7 +1062,9 @@ export function QuickEditDraftDialog({
                             onValueChange={(next) => {
                               setAgent(next);
                               const matched = context?.harnessAgents.find((a) => a.agent === next);
-                              if (matched) setTracingEnabled(matched.tracingEnabled === true);
+                              setTracingEnabled(
+                                typeof matched?.tracingEnabled === 'boolean' ? matched.tracingEnabled : null
+                              );
                             }}
                           >
                             <SelectTrigger id="quick-setting-agent">
@@ -1081,17 +1107,22 @@ export function QuickEditDraftDialog({
                         <div className="space-y-1.5" data-testid="quick-tracing-control">
                           <Label htmlFor="quick-tracing-enabled">Tracing</Label>
                           <Select
-                            value={tracingEnabled ? 'true' : 'false'}
-                            onValueChange={(v) => setTracingEnabled(v === 'true')}
+                            value={tracingEnabled === true ? 'true' : tracingEnabled === false ? 'false' : ''}
+                            onValueChange={(v) => setTracingEnabled(v === 'true' ? true : v === 'false' ? false : null)}
                           >
                             <SelectTrigger id="quick-tracing-enabled">
-                              <SelectValue />
+                              <SelectValue placeholder="Choose On or Off" />
                             </SelectTrigger>
                             <SelectContent>
                               <SelectItem value="true">On</SelectItem>
                               <SelectItem value="false">Off</SelectItem>
                             </SelectContent>
                           </Select>
+                          {tracingEnabled === null && (
+                            <p className="text-xs text-muted-foreground" data-testid="quick-tracing-choose-prompt">
+                              Current tracing state is unknown. Choose On or Off before previewing a diff.
+                            </p>
+                          )}
                         </div>
                       ) : (
                         <div className="space-y-1.5">
@@ -1439,7 +1470,7 @@ export function QuickEditDraftDialog({
               </div>
             </div>
 
-            {error && <Failed error={error.message} nextAction={error.nextAction} />}
+            {error && <Failed title={errorTitle} error={error.message} nextAction={error.nextAction} />}
 
             <DialogFooter>
               <Button type="button" variant="outline" size="sm" onClick={() => onOpenChange(false)}>
@@ -1449,7 +1480,7 @@ export function QuickEditDraftDialog({
                 type="button"
                 size="sm"
                 variant={kind === 'offer_system_ai_model' ? 'destructive' : 'default'}
-                disabled={previewLoading || (kind === 'offer_system_ai_model' && !formRiskAck)}
+                disabled={previewLoading || tracingChoiceRequired || (kind === 'offer_system_ai_model' && !formRiskAck)}
                 onClick={() => void handlePreview()}
               >
                 {previewLoading ? 'Computing diff…' : 'Preview diff'}

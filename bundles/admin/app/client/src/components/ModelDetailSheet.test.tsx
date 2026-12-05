@@ -137,4 +137,28 @@ describe('ModelDetailSheet (Kit §9.3 board-model-detail-panel)', () => {
     expect(html).not.toContain('Live routing matches the repo');
     expect(html).toContain('Turn on');
   });
+
+  it('4c-C1: unknown live status says Couldn\'t read live routing (never Not in live Unity Catalog) and shows real 0 requests on empty successful usage', () => {
+    const html = renderToStaticMarkup(
+      <ModelDetailSheet
+        row={makeRow({
+          live: null,
+          hasDrift: false,
+          healthStatus: 'unknown',
+        })}
+        usage={null}
+        usageLoading={false}
+        usageError={null}
+        onClose={vi.fn()}
+        onMeasure={vi.fn()}
+        onRollback={vi.fn()}
+        onKillOrRestore={vi.fn()}
+      />
+    ).replace(/&#x27;|&#39;/g, "'");
+
+    expect(html).toContain("Couldn't read live routing");
+    expect(html).not.toContain('Not in live Unity Catalog');
+    expect(html).not.toContain('Live routing differs from repo');
+    expect(html).toContain('>0<');
+  });
 });

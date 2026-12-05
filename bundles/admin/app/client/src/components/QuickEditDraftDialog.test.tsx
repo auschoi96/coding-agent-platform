@@ -851,5 +851,40 @@ describe('Tier 2 offer_system_ai_model dialog & high-risk confirmation card', ()
     expect(lockedSettingsHtml).toContain('Smart routing:');
     expect(lockedSettingsHtml).toContain('x-team-id');
     expect(lockedSettingsHtml).not.toContain('>CODING_AGENT_CLAUDE_CODE<');
+
+    // C1: unknown tracing state (null) shows Unknown, leaves Select unselected (not false), and prompts choice
+    const unknownTracingHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <QuickEditDraftDialog
+          open
+          onOpenChange={vi.fn()}
+          initial={{
+            kind: 'set_harness_settings',
+            agent: 'CODING_AGENT_CLAUDE_CODE',
+            settingKey: 'tracing',
+            tracingEnabled: null,
+            lockAgent: true,
+          }}
+        />
+      </MemoryRouter>
+    );
+    expect(unknownTracingHtml).toContain('data-testid="quick-current-tracing-value">Unknown<');
+    expect(unknownTracingHtml).not.toContain('Off (not set)');
+    expect(unknownTracingHtml).toContain('data-testid="quick-tracing-control"><label>Tracing</label><div data-value="">');
+    expect(unknownTracingHtml).toContain('Choose On or Off');
+
+    // 4c: Turn off dialog title matches button and states consequence in one sentence
+    const turnOffHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <QuickEditDraftDialog
+          open
+          onOpenChange={vi.fn()}
+          initial={{ kind: 'kill_model_service', service: 'coding_fast' }}
+        />
+      </MemoryRouter>
+    );
+    expect(turnOffHtml).toContain('Turn off coding_fast');
+    expect(turnOffHtml).toContain('quick-kill-consequence');
+    expect(turnOffHtml).toContain('restore it anytime from Catalog with Turn on');
   });
 });

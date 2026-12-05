@@ -159,7 +159,7 @@ export function TableNameCell({
   className?: string;
 }) {
   return (
-    <TableCell className={cn('py-3 pl-5 pr-4 align-middle', className)}>
+    <TableCell className={cn('py-3 pl-5 pr-4 align-middle whitespace-normal min-w-0', className)}>
       <div
         className={cn(
           'text-sm font-semibold leading-snug text-foreground break-words',

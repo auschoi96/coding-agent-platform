@@ -104,11 +104,13 @@ vi.mock('@databricks/appkit-ui/react', () => ({
   Label: ({ children, htmlFor }: { children?: ReactNode; htmlFor?: string }) => (
     <label htmlFor={htmlFor}>{children}</label>
   ),
-  Select: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  Select: ({ children, value }: { children?: ReactNode; value?: string }) => (
+    <div data-value={value}>{children}</div>
+  ),
   SelectContent: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
   SelectItem: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
   SelectTrigger: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
-  SelectValue: () => <span />,
+  SelectValue: ({ placeholder }: { placeholder?: string }) => <span>{placeholder ?? ''}</span>,
   Skeleton: () => <div>Loading…</div>,
   Table: ({ children, ...rest }: { children?: ReactNode; [k: string]: unknown }) => (
     <table
@@ -1500,5 +1502,287 @@ describe('PartsPage (/parts) — fresh install, drift badge, zero-token form, Me
     expect(modal?.textContent).toContain('skills/team-bundle-guide/v1');
 
     mounted.unmount();
+  });
+
+  it('C1: when /api/cc/parts fails while tracing is on, legacy fallback resyncs tracing to On from quick-context and never preselects tracing-OFF', async () => {
+    jsonFixtures.set('/api/cc/parts', { loading: false, error: 'Unity Catalog read failed', data: null });
+    jsonFixtures.set('/api/cc/parts/coverage', { loading: false, error: null, data: EMPTY_COVERAGE });
+    jsonFixtures.set('/api/cc/config', {
+      loading: false,
+      error: null,
+      data: {
+        defaultAgent: 'CODING_AGENT_CLAUDE_CODE',
+        agents: [
+          {
+            agent: 'CODING_AGENT_CLAUDE_CODE',
+            source: 'model_services',
+            models: ['cap_cat.cap_gateway.coding_default'],
+            defaults: { default_model: 'cap_cat.cap_gateway.coding_default' },
+            location: null,
+          },
+        ],
+      },
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: string | URL) => {
+        const url = String(input);
+        if (url === '/api/cc/draft/quick-context') {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: () =>
+              Promise.resolve({
+                catalog: 'cap_cat',
+                killableServices: ['coding_default'],
+                killedModelServices: [],
+                grantedHarnessServices: ['coding_default'],
+                modelServiceUsers: [],
+                harnessAgents: [
+                  {
+                    agent: 'CODING_AGENT_CLAUDE_CODE',
+                    modelServices: ['cap_cat.cap_gateway.coding_default'],
+                    defaultModels: { default_model: 'cap_cat.cap_gateway.coding_default' },
+                    settingsKeys: ['tracing'],
+                    tracingEnabled: true,
+                  },
+                ],
+                defaultAgent: 'CODING_AGENT_CLAUDE_CODE',
+                mcpServers: [],
+                skills: [],
+                kitYamlHasComments: false,
+              }),
+          });
+        }
+        return Promise.resolve({ ok: false, status: 500, json: () => Promise.resolve({ error: 'unexpected' }) });
+      })
+    );
+
+    const mounted = mountReact(
+      <MemoryRouter initialEntries={['/parts?tab=harnesses']}>
+        <PartsPage />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    // Card shows Unknown (never Off (not set)) when /api/cc/parts failed
+    expect(dom.container.textContent).toContain('Tracing: Unknown');
+    expect(dom.container.textContent).not.toContain('Tracing: Off (not set)');
+
+    // Click "Edit settings" on Claude Code -> quick-context resyncs tracingEnabled from null to true
+    const editBtn = byTestId(dom.container, 'edit-harness-settings-CODING_AGENT_CLAUDE_CODE')!;
+    expect(editBtn.getAttribute?.('aria-label')).toBe('Edit Claude Code settings');
+    await act(async () => {
+      clickEl(editBtn);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(byTestId(dom.container, 'quick-current-tracing-value')?.textContent).toBe('On');
+    const tracingControl = byTestId(dom.container, 'quick-tracing-control');
+    const selectEl = findElements(tracingControl!, (el) => el.getAttribute?.('data-value') !== null)[0];
+    expect(selectEl?.getAttribute?.('data-value')).toBe('true');
+
+    mounted.unmount();
+  });
+
+  it('C1: when both /api/cc/parts and quick-context fail, dialog shows Unknown, preselects nothing, and disables Preview diff until admin chooses', async () => {
+    jsonFixtures.set('/api/cc/parts', { loading: false, error: 'Unity Catalog read failed', data: null });
+    jsonFixtures.set('/api/cc/parts/coverage', { loading: false, error: null, data: EMPTY_COVERAGE });
+    jsonFixtures.set('/api/cc/config', {
+      loading: false,
+      error: null,
+      data: {
+        defaultAgent: 'CODING_AGENT_CLAUDE_CODE',
+        agents: [
+          {
+            agent: 'CODING_AGENT_CLAUDE_CODE',
+            source: 'model_services',
+            models: ['cap_cat.cap_gateway.coding_default'],
+            defaults: { default_model: 'cap_cat.cap_gateway.coding_default' },
+            location: null,
+          },
+        ],
+      },
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() => Promise.resolve({ ok: false, status: 503, json: () => Promise.resolve({ error: 'unavailable' }) }))
+    );
+
+    const mounted = mountReact(
+      <MemoryRouter initialEntries={['/parts?tab=harnesses']}>
+        <PartsPage />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    await act(async () => {
+      clickEl(byTestId(dom.container, 'edit-harness-settings-CODING_AGENT_CLAUDE_CODE')!);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(byTestId(dom.container, 'quick-current-tracing-value')?.textContent).toBe('Unknown');
+    expect(dom.container.textContent).not.toContain('Off (not set)');
+    const tracingControl = byTestId(dom.container, 'quick-tracing-control');
+    const selectEl = findElements(tracingControl!, (el) => el.getAttribute?.('data-value') !== null)[0];
+    expect(selectEl?.getAttribute?.('data-value')).toBe('');
+    expect(byTestId(dom.container, 'quick-tracing-choose-prompt')?.textContent).toContain('Choose On or Off');
+    const previewBtn = findButton(dom.container, 'Preview diff');
+    expect(previewBtn.getAttribute?.('disabled')).not.toBeNull();
+
+    mounted.unmount();
+  });
+
+  it('C2: reports healthStatus unknown separately from need attention when Unity Catalog cannot be read', () => {
+    const overview = makeFreshInstallOverview();
+    overview.models.rows = overview.models.rows.map((r) => ({
+      ...r,
+      live: null,
+      hasDrift: false,
+      healthStatus: 'unknown' as const,
+    }));
+    jsonFixtures.set('/api/cc/parts', { loading: false, error: null, data: overview });
+    jsonFixtures.set('/api/cc/parts/coverage', { loading: false, error: null, data: EMPTY_COVERAGE });
+
+    const mounted = mountReact(
+      <MemoryRouter initialEntries={['/parts']}>
+        <PartsPage />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    const summary = byTestId(dom.container, 'models-health-summary');
+    expect(summary?.textContent).toContain("Status unknown for 3: Unity Catalog couldn't be read");
+    expect(summary?.textContent).not.toContain('need attention');
+    // 4c-C1: Unknown live rows say "Couldn't read live routing", never "Not in live Unity Catalog"
+    expect(dom.container.textContent).toContain("Couldn't read live routing");
+    expect(dom.container.textContent).not.toContain('Not in live Unity Catalog');
+
+    mounted.unmount();
+
+    // Mixed: 1 drift + 1 unknown + 1 live -> shows 1 of 3 need attention AND Status unknown for 1 separately
+    const mixed = makeFreshInstallOverview();
+    mixed.models.rows[0] = { ...mixed.models.rows[0], hasDrift: true, healthStatus: 'live' };
+    mixed.models.rows[1] = { ...mixed.models.rows[1], live: null, hasDrift: false, healthStatus: 'unknown' };
+    jsonFixtures.set('/api/cc/parts', { loading: false, error: null, data: mixed });
+
+    const mountedMixed = mountReact(
+      <MemoryRouter initialEntries={['/parts']}>
+        <PartsPage />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    const mixedSummary = byTestId(dom.container, 'models-health-summary');
+    expect(mixedSummary?.textContent).toContain('1 of 3 need attention');
+    expect(mixedSummary?.textContent).toContain("Status unknown for 1: Unity Catalog couldn't be read");
+    expect(mixedSummary?.textContent).not.toContain('2 of 3 need attention');
+
+    mountedMixed.unmount();
+  });
+
+  it('4c K1/K2 + shoulds: Lava active tab underline, no page description, >=1% rate-limit rule, full FQN lookup, real 0 on empty successful usage, Retry on usage error', () => {
+    const overview = makeFreshInstallOverview();
+    jsonFixtures.set('/api/cc/parts', { loading: false, error: null, data: overview });
+    jsonFixtures.set('/api/cc/parts/coverage', { loading: false, error: null, data: EMPTY_COVERAGE });
+    swrFixtures.set('service_usage_7d', {
+      data: [
+        {
+          service_name: 'cap_cat.cap_gateway.coding_default',
+          requests: 1000,
+          succeeded: 999,
+          throttled: 9, // 0.9% < 1% -> NOT Rate limited
+          denied: 0,
+          server_errors: 0,
+          worst_daily_p95_ms: 12000,
+          output_tokens: 10000,
+          requesters: 5,
+          list_cost: 10,
+          currency_code: 'USD',
+        },
+        {
+          service_name: 'cap_cat.cap_gateway.coding_codex',
+          requests: 1000,
+          succeeded: 980,
+          throttled: 10, // 1.0% >= 1% -> Rate limited
+          denied: 0,
+          server_errors: 0,
+          worst_daily_p95_ms: 14000,
+          output_tokens: 10000,
+          requesters: 3,
+          list_cost: 5,
+          currency_code: 'USD',
+        },
+        {
+          // Different catalog/schema sharing short name coding_fast -> must NOT match cap_cat.cap_gateway.coding_fast!
+          service_name: 'other_cat.other_schema.coding_fast',
+          requests: 500,
+          succeeded: 500,
+          throttled: 0,
+          denied: 0,
+          server_errors: 0,
+          worst_daily_p95_ms: 5000,
+          output_tokens: 2000,
+          requesters: 2,
+          list_cost: 2,
+          currency_code: 'USD',
+        },
+      ],
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: null,
+    });
+
+    const mounted = mountReact(
+      <MemoryRouter initialEntries={['/parts']}>
+        <PartsPage />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    // K1: active tab uses border-brand (Lava) and tablist has no overflow-x-auto scrollbar
+    const modelsTabBtn = findButton(dom.container, 'Models');
+    expect(modelsTabBtn.getAttribute?.('class') ?? '').toContain('border-brand');
+    const tablist = findElements(dom.container, (el) => el.getAttribute?.('role') === 'tablist')[0];
+    expect(tablist?.getAttribute?.('class') ?? '').not.toContain('overflow-x-auto');
+
+    // Rate limited appears once (for coding_codex at 1.0%, NOT coding_default at 0.9%)
+    const tableText = byTestId(dom.container, 'models-services-table')?.textContent ?? '';
+    expect(tableText.match(/Rate limited/g)?.length).toBe(1);
+    // other_cat.other_schema.coding_fast goes to outside-kit summary (not matched to cap_cat.cap_gateway.coding_fast)
+    expect(byTestId(dom.container, 'outside-kit-endpoints-summary')?.textContent).toContain('1 other endpoint');
+    // coding_fast has 0 requests from a successful query (real 0)
+    const rows = findElements(byTestId(dom.container, 'models-services-table')!, (el) => el.tagName === 'TR');
+    const fastRow = rows.find((r) => r.textContent?.includes('coding_fast'));
+    expect(fastRow?.textContent).toContain('0');
+
+    mounted.unmount();
+
+    // Usage failure footer: no raw error string, shows plain message + Retry
+    swrFixtures.set('service_usage_7d', {
+      data: null,
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: 'RAW_INTERNAL_SQL_STACK_TRACE_XYZ',
+    });
+    const mountedErr = mountReact(
+      <MemoryRouter initialEntries={['/parts']}>
+        <PartsPage />
+      </MemoryRouter>,
+      dom.container
+    );
+    const errFooter = byTestId(dom.container, 'models-usage-error-footer');
+    expect(errFooter?.textContent).toContain("Couldn't load 7-day usage metrics");
+    expect(errFooter?.textContent).not.toContain('RAW_INTERNAL_SQL_STACK_TRACE_XYZ');
+    expect(findButton(errFooter!, 'Retry')).toBeDefined();
+
+    mountedErr.unmount();
   });
 });
