@@ -933,7 +933,8 @@ describe('ChangeSetsPage SWR caching', () => {
 
     const listCard = findByTestId(dom.container, 'change-sets-list-card');
     expect(listCard).not.toBeNull();
-    expect(listCard!.textContent).toContain('Approved, ready to apply');
+    expect(listCard!.textContent).toContain('Approved');
+    expect(listCard!.textContent).toContain('Ready to apply');
     expect(listCard!.textContent).toContain('Ready for approval');
     expect(listCard!.textContent).toContain('Applied');
     expect(listCard!.textContent).not.toContain('approved: apply it');
@@ -1263,7 +1264,7 @@ describe('ChangeSetsPage SWR caching', () => {
     expect(missingCell?.textContent).toContain('Verdict not found');
     expect(missingCell?.textContent).not.toContain('job-missing-404');
 
-    // Title and detail use line-clamp-2; phone (<640px) hides Type/Author/Updated and keeps min-w on Change
+    // Title and detail use line-clamp-2; table carries responsive min-w backstop, Type from md, Author/Updated from xl, Evaluation from sm (+ mobile inline)
     const groupedRow = findByTestId(dom.container, 'change-row-chg-grouped-1');
     const collectClasses = (node: unknown): string[] => {
       if (!node || typeof node !== 'object') return [];
@@ -1274,10 +1275,19 @@ describe('ChangeSetsPage SWR caching', () => {
       for (const ch of el.childNodes ?? []) out.push(...collectClasses(ch));
       return out;
     };
+    const tableClass = table!.getAttribute?.('class') ?? '';
+    expect(tableClass).toContain('md:min-w-[460px]');
+    expect(tableClass).toContain('lg:min-w-[640px]');
+    expect(tableClass).toContain('xl:min-w-[860px]');
     const rowClasses = collectClasses(groupedRow);
     expect(rowClasses.some((c) => c.includes('line-clamp-2'))).toBe(true);
-    expect(rowClasses.some((c) => c.includes('min-w-[132px]'))).toBe(true);
-    expect(rowClasses.filter((c) => c.includes('hidden sm:table-cell')).length).toBe(3);
+    expect(rowClasses.filter((c) => c.includes('hidden md:table-cell')).length).toBe(1);
+    expect(rowClasses.filter((c) => c.includes('hidden lg:table-cell')).length).toBe(1);
+    expect(rowClasses.filter((c) => c.includes('hidden xl:table-cell')).length).toBe(2);
+    expect(findByTestId(dom.container, 'change-eval-mobile-chg-grouped-1')?.textContent).toContain('Blocked');
+    const filterTabsEl = findByTestId(dom.container, 'change-sets-filter-tabs');
+    expect(filterTabsEl?.getAttribute?.('class') ?? '').toContain('flex-nowrap');
+    expect(filterTabsEl?.getAttribute?.('class') ?? '').toContain('overflow-x-auto');
 
     mounted.unmount();
   });

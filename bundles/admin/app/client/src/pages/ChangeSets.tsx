@@ -20,7 +20,7 @@ import { useAssistantAvailability } from '@/lib/assistant-availability';
 import { ago, gateVerdict, utc, type Tone } from '@/lib/format';
 import { useCatalogParams } from '@/lib/kit';
 import { useSwrAnalyticsQuery, useSwrJson } from '@/lib/swr-query';
-import { STATUS, extractEvalRunIdFromNote, isDuplicateStatusDetail, short } from '@/lib/changes';
+import { STATUS, extractEvalRunIdFromNote, isDuplicateStatusDetail, short, statusDetailFallback } from '@/lib/changes';
 import type { ChangeList, ChangeSummary } from '@/lib/types';
 import { cn } from '@/lib/utils';
 import { extractMeasurementGroups, type MeasurementGroupSummary } from '../../../shared/measurement-group';
@@ -265,8 +265,13 @@ export function ChangeSetsPage() {
         data-testid="change-sets-list-card"
         className="rounded-xl border border-border bg-card overflow-hidden"
       >
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-rule px-5 pt-2">
-          <div role="tablist" aria-label="Filter change sets" className="flex flex-wrap items-center gap-4">
+        <div className="flex items-center justify-between gap-2 border-b border-rule px-3 sm:px-5 pt-2">
+          <div
+            role="tablist"
+            aria-label="Filter change sets"
+            data-testid="change-sets-filter-tabs"
+            className="flex min-w-0 flex-1 flex-nowrap items-center gap-3 sm:gap-4 overflow-x-auto whitespace-nowrap"
+          >
             {filterTabs.map((tab) => {
               const active = activeTab === tab.id;
               return (
@@ -278,7 +283,7 @@ export function ChangeSetsPage() {
                   data-testid={`change-sets-tab-${tab.id}`}
                   onClick={() => selectTab(tab.id)}
                   className={cn(
-                    'relative -mb-px inline-flex items-center gap-1.5 border-b-2 px-0.5 pb-2.5 pt-1 text-xs transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring',
+                    'relative -mb-px shrink-0 inline-flex items-center gap-1.5 whitespace-nowrap border-b-2 px-0.5 pb-2.5 pt-1 text-xs transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring',
                     active
                       ? 'border-brand font-semibold text-foreground'
                       : 'border-transparent font-normal text-muted-foreground hover:text-foreground'
@@ -335,28 +340,29 @@ export function ChangeSetsPage() {
           </div>
         ) : (
           <div className="w-full overflow-x-auto">
-            <Table className="w-full table-fixed" data-testid="change-sets-table">
+            <Table
+              className="w-full table-fixed min-w-[320px] md:min-w-[460px] lg:min-w-[640px] xl:min-w-[860px]"
+              data-testid="change-sets-table"
+            >
               <TableHeader>
                 <TableRow className="bg-muted/35 hover:bg-muted/35 border-rule">
-                  <TableHead className="min-w-[132px] pl-3 sm:pl-5 text-xs font-medium text-muted-foreground">
-                    Change
-                  </TableHead>
-                  <TableHead className="hidden sm:table-cell sm:w-[84px] text-xs font-medium text-muted-foreground">
+                  <TableHead className="pl-3 sm:pl-5 text-xs font-medium text-muted-foreground">Change</TableHead>
+                  <TableHead className="hidden md:table-cell md:w-[88px] text-xs font-medium text-muted-foreground">
                     Type
                   </TableHead>
-                  <TableHead className="w-[100px] sm:w-[164px] text-xs font-medium text-muted-foreground">
+                  <TableHead className="w-[162px] lg:w-[176px] text-xs font-medium text-muted-foreground">
                     Status
                   </TableHead>
-                  <TableHead className="w-[88px] sm:w-[144px] text-xs font-medium text-muted-foreground">
+                  <TableHead className="hidden lg:table-cell lg:w-[144px] text-xs font-medium text-muted-foreground">
                     Evaluation
                   </TableHead>
-                  <TableHead className="hidden sm:table-cell sm:w-[132px] text-xs font-medium text-muted-foreground">
+                  <TableHead className="hidden xl:table-cell xl:w-[132px] text-xs font-medium text-muted-foreground">
                     Author
                   </TableHead>
-                  <TableHead className="hidden sm:table-cell sm:w-[88px] text-xs font-medium text-muted-foreground">
+                  <TableHead className="hidden xl:table-cell xl:w-[88px] text-xs font-medium text-muted-foreground">
                     Updated
                   </TableHead>
-                  <TableHead className="w-[36px] sm:w-[48px] pr-2 sm:pr-4 text-right text-xs font-medium text-muted-foreground">
+                  <TableHead className="w-[44px] px-1.5 sm:pr-4 text-right text-xs font-medium text-muted-foreground">
                     <span className="sr-only">Actions</span>
                   </TableHead>
                 </TableRow>
@@ -375,7 +381,9 @@ export function ChangeSetsPage() {
                     : null;
                   const evalVerdict = matchedGate ? gateVerdict(matchedGate) : null;
                   const groupChip = matchedGroup ? groupChipMeta(matchedGroup.status) : null;
-                  const showDistinctDetail = !isDuplicateStatusDetail(c.status, c.detail);
+                  const statusDetailText = !isDuplicateStatusDetail(c.status, c.detail)
+                    ? c.detail
+                    : statusDetailFallback(c.status);
                   const evalLoading = Boolean(linkedVerdictId && !matchedGate && gateQuery.loading);
                   const evalError = Boolean(linkedVerdictId && !matchedGate && gateQuery.error);
                   const fromNoteSuffix = verdictFromNote ? ' (from note)' : '';
@@ -387,9 +395,52 @@ export function ChangeSetsPage() {
                       : linkedVerdictId
                         ? `Open Evals for ${linkedVerdictId}`
                         : undefined;
+                  const evalInlineNode =
+                    groupChip && matchedGroup ? (
+                      <Link
+                        to={evalRunHref}
+                        className="inline-flex flex-wrap items-center gap-1 hover:opacity-90"
+                        title={evalTooltip}
+                      >
+                        <StatusBadge tone={groupChip.tone}>
+                          {groupChip.label}
+                          {fromNoteSuffix}
+                        </StatusBadge>
+                      </Link>
+                    ) : evalVerdict && linkedVerdictId ? (
+                      <Link to={evalRunHref} className="inline-flex items-center hover:opacity-90" title={evalTooltip}>
+                        <StatusBadge tone={evalVerdict.tone}>
+                          {evalVerdict.label}
+                          {fromNoteSuffix}
+                        </StatusBadge>
+                      </Link>
+                    ) : evalLoading ? (
+                      <span className="text-xs text-muted-foreground">Loading…</span>
+                    ) : evalError ? (
+                      <span className="text-xs text-muted-foreground">Unknown</span>
+                    ) : linkedVerdictId ? (
+                      <Link
+                        to="/evals"
+                        title={
+                          verdictFromNote
+                            ? "Named in the change's note"
+                            : `Run ${linkedVerdictId} has no gate verdict row`
+                        }
+                        className="text-xs text-muted-foreground underline-offset-4 hover:underline"
+                      >
+                        Verdict not found{fromNoteSuffix}
+                      </Link>
+                    ) : (
+                      <span className="inline-flex flex-wrap items-center gap-x-1.5 text-xs text-muted-foreground">
+                        <span>Not measured</span>
+                        <Link to="/evals" className="font-medium text-link underline-offset-4 hover:underline">
+                          Measure
+                        </Link>
+                      </span>
+                    );
                   return (
                     <TableRow key={c.id} className="h-[60px] max-h-16 border-rule" data-testid={`change-row-${c.id}`}>
-                      <TableCell className="min-w-[132px] pl-3 sm:pl-5 py-1 whitespace-normal align-middle">
+                      <TableCell className="pl-3 sm:pl-5 py-1 whitespace-normal align-middle">
                         <Link
                           to={detailHref}
                           title={hasNote ? c.note : c.id}
@@ -405,8 +456,11 @@ export function ChangeSetsPage() {
                             {c.id}
                           </div>
                         )}
+                        <div className="lg:hidden mt-1" data-testid={`change-eval-mobile-${c.id}`}>
+                          {evalInlineNode}
+                        </div>
                       </TableCell>
-                      <TableCell className="hidden sm:table-cell py-1 min-w-0 whitespace-nowrap align-middle">
+                      <TableCell className="hidden md:table-cell py-1 min-w-0 whitespace-nowrap align-middle">
                         <div className="text-xs font-medium text-foreground">
                           {c.upgrade ? (
                             <Badge
@@ -423,67 +477,25 @@ export function ChangeSetsPage() {
                       </TableCell>
                       <TableCell className="py-1 min-w-0 whitespace-normal align-middle">
                         <StatusBadge tone={STATUS[c.status].tone}>{STATUS[c.status].label}</StatusBadge>
-                        {showDistinctDetail && (
+                        {statusDetailText && (
                           <div
                             className="text-xs leading-[14px] text-muted-foreground line-clamp-2 mt-0.5 break-words"
-                            title={c.nextAction ? `${c.detail} — Next step: ${c.nextAction}` : c.detail}
+                            title={c.nextAction ? `${statusDetailText} — Next step: ${c.nextAction}` : statusDetailText}
                           >
-                            {c.detail}
+                            {statusDetailText}
                           </div>
                         )}
                       </TableCell>
                       <TableCell
-                        className="py-1 min-w-0 whitespace-normal align-middle"
+                        className="hidden lg:table-cell py-1 min-w-0 whitespace-normal align-middle"
                         data-testid={`change-eval-${c.id}`}
                       >
-                        {groupChip && matchedGroup ? (
-                          <Link
-                            to={evalRunHref}
-                            className="inline-flex flex-wrap items-center gap-1 hover:opacity-90"
-                            title={evalTooltip}
-                          >
-                            <StatusBadge tone={groupChip.tone}>
-                              {groupChip.label}
-                              {fromNoteSuffix}
-                            </StatusBadge>
-                          </Link>
-                        ) : evalVerdict && linkedVerdictId ? (
-                          <Link
-                            to={evalRunHref}
-                            className="inline-flex items-center hover:opacity-90"
-                            title={evalTooltip}
-                          >
-                            <StatusBadge tone={evalVerdict.tone}>
-                              {evalVerdict.label}
-                              {fromNoteSuffix}
-                            </StatusBadge>
-                          </Link>
-                        ) : evalLoading ? (
-                          <span className="text-xs text-muted-foreground">Loading…</span>
-                        ) : evalError ? (
-                          <span className="text-xs text-muted-foreground">Unknown</span>
-                        ) : linkedVerdictId ? (
-                          <Link
-                            to="/evals"
-                            title={
-                              verdictFromNote
-                                ? "Named in the change's note"
-                                : `Run ${linkedVerdictId} has no gate verdict row`
-                            }
-                            className="text-xs text-muted-foreground underline-offset-4 hover:underline"
-                          >
-                            Verdict not found{fromNoteSuffix}
-                          </Link>
-                        ) : (
-                          <span className="inline-flex flex-wrap items-center gap-x-1.5 text-xs text-muted-foreground">
-                            <span>Not measured</span>
-                            <Link to="/evals" className="font-medium text-link underline-offset-4 hover:underline">
-                              Measure
-                            </Link>
-                          </span>
-                        )}
+                        {evalInlineNode}
                       </TableCell>
-                      <TableCell className="hidden sm:table-cell py-1 min-w-0 whitespace-nowrap align-middle">
+                      <TableCell
+                        className="hidden xl:table-cell py-1 min-w-0 whitespace-nowrap align-middle"
+                        title={c.author ?? undefined}
+                      >
                         {c.author ? (
                           <span className="block truncate text-xs text-foreground" title={c.author}>
                             {c.author}
@@ -492,7 +504,7 @@ export function ChangeSetsPage() {
                           <span className="text-xs text-muted-foreground">Not recorded</span>
                         )}
                       </TableCell>
-                      <TableCell className="hidden sm:table-cell py-1 min-w-0 whitespace-nowrap align-middle">
+                      <TableCell className="hidden xl:table-cell py-1 min-w-0 whitespace-nowrap align-middle">
                         {c.updatedAt ? (
                           <span className="text-xs text-muted-foreground tabular-nums" title={utc(c.updatedAt)}>
                             {ago(c.updatedAt)}
@@ -501,7 +513,7 @@ export function ChangeSetsPage() {
                           <span className="text-xs text-muted-foreground">Not recorded</span>
                         )}
                       </TableCell>
-                      <TableCell className="pr-2 sm:pr-4 py-1 text-right whitespace-nowrap align-middle">
+                      <TableCell className="px-1.5 sm:pr-4 py-1 text-right whitespace-nowrap align-middle">
                         <TableRowOverflowMenu
                           rowLabel={c.id}
                           actions={[

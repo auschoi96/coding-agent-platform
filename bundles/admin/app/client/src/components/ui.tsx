@@ -165,7 +165,7 @@ export function CompactEmptySection({
     >
       <div className="min-w-0 leading-relaxed">
         <span className="font-semibold text-foreground">{title}</span>
-        <span> — not measured yet, </span>
+        <span> — not measured yet. </span>
         <span>{message}</span>
       </div>
       {action ? <div className="shrink-0">{action}</div> : null}
