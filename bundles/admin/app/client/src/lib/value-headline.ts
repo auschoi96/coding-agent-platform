@@ -77,10 +77,14 @@ export function formatNonValueEmptyCopy(counts: ValueNonValueCounts, hasUnseeded
 }
 
 /**
- * F1 + F3 (19:30Z + 20:10Z): Counts line rendered under the headline when value rows exist (all time).
+ * F1 + F3 (19:30Z + 20:10Z) + WP0.2 W2 (03:10Z): Counts line rendered under the headline when value rows exist (all time).
+ * When unseeded value-labelled suites exist alongside seeded ones, specifies "with a recorded sample"; otherwise keeps the approved copy verbatim.
  */
-export function formatNonValuePopulatedCopy(counts: ValueNonValueCounts): string {
-  return `Only suites labelled value appear here. ${formatNonValueCountsClause(counts)}`;
+export function formatNonValuePopulatedCopy(counts: ValueNonValueCounts, hasUnseededSuites = false): string {
+  const lead = hasUnseededSuites
+    ? 'Only value suites with a recorded sample appear here.'
+    : 'Only suites labelled value appear here.';
+  return `${lead} ${formatNonValueCountsClause(counts)}`;
 }
 
 export const UNSEEDED_VALUE_SUITE_HEADING = 'Not a value suite yet: no recorded sample';
@@ -657,7 +661,7 @@ export function buildValueHeadlineModel(input: {
           : null,
       evalMetaLabel: `eval ${escapeInvisibleChars(latestStarter.run_id)}, ${ago(latestStarter.gated_at)}`,
       nonValueCounts,
-      nonValueCountsLine: formatNonValuePopulatedCopy(nonValueCounts),
+      nonValueCountsLine: formatNonValuePopulatedCopy(nonValueCounts, unseededSuites.length > 0),
       observedLine,
       unseededSuites,
     };
@@ -676,7 +680,7 @@ export function buildValueHeadlineModel(input: {
     items: classified.slice(0, MAX_HEADLINE_ROWS),
     overflowCount: Math.max(0, classified.length - MAX_HEADLINE_ROWS),
     nonValueCounts,
-    nonValueCountsLine: formatNonValuePopulatedCopy(nonValueCounts),
+    nonValueCountsLine: formatNonValuePopulatedCopy(nonValueCounts, unseededSuites.length > 0),
     observedLine,
     unseededSuites,
   };

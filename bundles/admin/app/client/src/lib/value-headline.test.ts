@@ -639,6 +639,9 @@ describe('E10 value-suites-only filtering, sample size (n), cost, and on_change 
     expect(formatNonValuePopulatedCopy({ unlabelledRuns: 5, guardOrDiagnosticRuns: 2, otherRoleRuns: 0 })).toBe(
       "Only suites labelled value appear here. 5 earlier eval runs and 2 guard or diagnostic runs (all time) are on the Evals page; they check for breakage or diagnose a change, and they aren't a random sample of your work."
     );
+    expect(formatNonValuePopulatedCopy({ unlabelledRuns: 5, guardOrDiagnosticRuns: 2, otherRoleRuns: 0 }, true)).toBe(
+      "Only value suites with a recorded sample appear here. 5 earlier eval runs and 2 guard or diagnostic runs (all time) are on the Evals page; they check for breakage or diagnose a change, and they aren't a random sample of your work."
+    );
 
     const withFlagOff = buildValueHeadlineModel({
       gateRows: nonValueRows,
@@ -699,7 +702,7 @@ describe('E10 value-suites-only filtering, sample size (n), cost, and on_change 
         displayName: 'handpicked-value.yaml',
         runId: 'job-val-2',
       });
-      expect(mixedModel.nonValueCountsLine).toContain('Only suites labelled value appear here.');
+      expect(mixedModel.nonValueCountsLine).toContain('Only value suites with a recorded sample appear here.');
       expect(mixedModel.nonValueCountsLine).toContain('9 earlier eval runs and 4 guard or diagnostic runs');
     }
 
@@ -721,6 +724,8 @@ describe('E10 value-suites-only filtering, sample size (n), cost, and on_change 
     expect(preRqModel.state).toBe('ready');
     if (preRqModel.state === 'ready') {
       expect(preRqModel.items[0].crossTimeCaveat).toBe(ON_CHANGE_CROSS_TIME_CAVEAT);
+      // Without unseeded suites, populated copy stays verbatim
+      expect(preRqModel.nonValueCountsLine).toContain('Only suites labelled value appear here.');
     }
   });
 
