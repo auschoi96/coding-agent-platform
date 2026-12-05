@@ -36,7 +36,8 @@ WITH gate_runs AS (
     try_element_at(labels, 'card.margin') AS card_margin,
     try_element_at(labels, 'card.verdict') AS card_verdict,
     try_element_at(labels, 'card.better') AS card_better,
-    try_element_at(labels, 'card.costs_more') AS card_costs_more
+    try_element_at(labels, 'card.costs_more') AS card_costs_more,
+    try_element_at(labels, 'card.faithfulness') AS card_faithfulness
   FROM IDENTIFIER(:catalog || '.cap_evals.harbor_gate_results')
   QUALIFY row_number() OVER (PARTITION BY run_id ORDER BY gated_at DESC) = 1
 ),
@@ -84,7 +85,8 @@ recent_per_suite AS (
     card_margin,
     card_verdict,
     card_better,
-    card_costs_more
+    card_costs_more,
+    card_faithfulness
   FROM gate_runs
   WHERE suite_role = 'value'
     AND lower(coalesce(card_verdict, verdict, '')) <> 'incomplete'
@@ -140,6 +142,7 @@ SELECT
   g.card_verdict,
   g.card_better,
   g.card_costs_more,
+  g.card_faithfulness,
   l.p50_sec,
   l.p95_sec,
   l.trial_count

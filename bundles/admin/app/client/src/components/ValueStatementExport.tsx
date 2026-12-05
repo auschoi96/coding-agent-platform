@@ -156,13 +156,20 @@ export function ValueStatementSheet({ statement }: { statement: ValueStatementDo
           className="rounded-lg border border-rule bg-background/70 p-3.5 space-y-1.5"
         >
           <h3 className="text-xs font-semibold text-foreground">4. Grader-reviewer agreement</h3>
-          <dl className="space-y-1">
-            <div className="flex justify-between gap-2">
-              <dt className="text-muted-foreground">Agreement</dt>
-              <dd data-testid="value-statement-faithfulness" className="font-medium text-right">
-                {escapeInvisibleChars(statement.graderReviewerAgreement)}
-              </dd>
-            </div>
+          <dl className="space-y-1.5" data-testid="value-statement-faithfulness">
+            {statement.graderReviewerAgreementSetups.length > 0 ? (
+              statement.graderReviewerAgreementSetups.map((item) => (
+                <div key={item.setup} className="flex flex-col gap-0.5 sm:flex-row sm:justify-between sm:gap-2">
+                  <dt className="text-muted-foreground font-mono shrink-0">{escapeInvisibleChars(item.setup)}</dt>
+                  <dd className="font-medium sm:text-right">{escapeInvisibleChars(item.line)}</dd>
+                </div>
+              ))
+            ) : (
+              <div className="flex justify-between gap-2">
+                <dt className="text-muted-foreground">Agreement</dt>
+                <dd className="font-medium text-right">{escapeInvisibleChars(statement.graderReviewerAgreement)}</dd>
+              </div>
+            )}
           </dl>
         </section>
 

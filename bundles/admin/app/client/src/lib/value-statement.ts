@@ -78,6 +78,44 @@ export interface ValueStatementD6Check {
   };
 }
 
+export interface ParsedFaithfulnessRatio {
+  num: number;
+  denom: number;
+}
+
+export interface ParsedFaithfulnessCi {
+  low: string;
+  high: string;
+}
+
+export interface ParsedFaithfulnessSetup {
+  setup: string;
+  sampled: number;
+  human: number;
+  unsure: number;
+  unanswered: number;
+  automated: number;
+  fp: ParsedFaithfulnessRatio | null;
+  fpCi: ParsedFaithfulnessCi | null;
+  fn: ParsedFaithfulnessRatio | null;
+  fnCi: ParsedFaithfulnessCi | null;
+  /** True iff human > 0 and both fp and fn have non-na positive denominators and non-na CIs. */
+  measured: boolean;
+}
+
+export interface ParsedFaithfulnessLabel {
+  valid: boolean;
+  /** D6 row 2: true iff at least one setup parsed and EVERY setup is measured. */
+  met: boolean;
+  setups: ParsedFaithfulnessSetup[];
+}
+
+export interface ValueStatementFaithfulnessLine {
+  setup: string;
+  measured: boolean;
+  line: string;
+}
+
 export interface ValueStatementDocument {
   title: string;
   generatedForRunId: string;
@@ -109,6 +147,7 @@ export interface ValueStatementDocument {
     costPerSolvedTask: string;
   };
   graderReviewerAgreement: string;
+  graderReviewerAgreementSetups: ValueStatementFaithfulnessLine[];
   judge: {
     used: boolean | null;
     version: string;
@@ -140,6 +179,135 @@ function cleanText(raw: string | null | undefined): string | null {
 function parsePositiveInt(raw: string | number | null | undefined): number | null {
   const num = n(raw);
   return num !== null && Number.isInteger(num) && num > 0 ? num : null;
+}
+
+function parseNonNegativeIntToken(raw: string | undefined): number | null {
+  if (raw === undefined || !/^\d+$/.test(raw)) return null;
+  const val = Number(raw);
+  return Number.isSafeInteger(val) && val >= 0 ? val : null;
+}
+
+function parseRatioToken(raw: string | undefined): { valid: boolean; value: ParsedFaithfulnessRatio | null } {
+  if (raw === undefined) return { valid: false, value: null };
+  if (raw.toLowerCase() === 'na') return { valid: true, value: null };
+  const m = /^(\d+)\/(\d+)$/.exec(raw);
+  if (!m) return { valid: false, value: null };
+  const num = Number(m[1]);
+  const denom = Number(m[2]);
+  if (!Number.isSafeInteger(num) || !Number.isSafeInteger(denom) || denom <= 0 || num > denom) {
+    return { valid: false, value: null };
+  }
+  return { valid: true, value: { num, denom } };
+}
+
+function parseCiToken(raw: string | undefined): { valid: boolean; value: ParsedFaithfulnessCi | null } {
+  if (raw === undefined) return { valid: false, value: null };
+  if (raw.toLowerCase() === 'na') return { valid: true, value: null };
+  const m = /^(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?)$/.exec(raw);
+  if (!m) return { valid: false, value: null };
+  const lowNum = Number(m[1]);
+  const highNum = Number(m[2]);
+  if (!Number.isFinite(lowNum) || !Number.isFinite(highNum) || lowNum < 0 || highNum < lowNum) {
+    return { valid: false, value: null };
+  }
+  return { valid: true, value: { low: m[1], high: m[2] } };
+}
+
+/**
+ * Parses WP2.1 `card.faithfulness` (design-E8 v3.5 §1b):
+ * per-setup groups joined by " | ", each with `;`-separated keys:
+ * `setup;sampled;human;unsure;unanswered;automated;fp=x/n;fp_ci=lo-hi;fn=y/m;fn_ci=lo-hi`.
+ *
+ * Fails closed: any missing/malformed key invalidates the label (`met: false`).
+ * D6 row 2 is met ONLY when every setup has `human > 0` and both `fp` and `fn` have
+ * non-`na` positive denominators (with non-`na` CIs).
+ */
+export function parseFaithfulnessLabel(raw: string | null | undefined): ParsedFaithfulnessLabel {
+  const cleaned = cleanText(raw);
+  if (!cleaned) return { valid: false, met: false, setups: [] };
+
+  const groups = cleaned.split('|').map((g) => g.trim());
+  if (groups.length === 0 || groups.some((g) => g === '')) {
+    return { valid: false, met: false, setups: [] };
+  }
+
+  const setups: ParsedFaithfulnessSetup[] = [];
+  for (const group of groups) {
+    const kv = new Map<string, string>();
+    for (const part of group.split(';')) {
+      const trimmed = part.trim();
+      if (!trimmed) return { valid: false, met: false, setups: [] };
+      const eqIdx = trimmed.indexOf('=');
+      if (eqIdx <= 0) return { valid: false, met: false, setups: [] };
+      const key = trimmed.slice(0, eqIdx).trim();
+      const val = trimmed.slice(eqIdx + 1).trim();
+      if (!key || !val) return { valid: false, met: false, setups: [] };
+      kv.set(key, val);
+    }
+
+    const setup = kv.get('setup');
+    const sampled = parseNonNegativeIntToken(kv.get('sampled'));
+    const human = parseNonNegativeIntToken(kv.get('human'));
+    const unsure = parseNonNegativeIntToken(kv.get('unsure'));
+    const unanswered = parseNonNegativeIntToken(kv.get('unanswered'));
+    const automated = parseNonNegativeIntToken(kv.get('automated'));
+    const fpRes = parseRatioToken(kv.get('fp'));
+    const fpCiRes = parseCiToken(kv.get('fp_ci'));
+    const fnRes = parseRatioToken(kv.get('fn'));
+    const fnCiRes = parseCiToken(kv.get('fn_ci'));
+
+    if (
+      !setup ||
+      sampled === null ||
+      human === null ||
+      unsure === null ||
+      unanswered === null ||
+      automated === null ||
+      !fpRes.valid ||
+      !fpCiRes.valid ||
+      !fnRes.valid ||
+      !fnCiRes.valid
+    ) {
+      return { valid: false, met: false, setups: [] };
+    }
+
+    const measured =
+      human > 0 &&
+      fpRes.value !== null &&
+      fpRes.value.denom > 0 &&
+      fnRes.value !== null &&
+      fnRes.value.denom > 0 &&
+      fpCiRes.value !== null &&
+      fnCiRes.value !== null;
+
+    setups.push({
+      setup,
+      sampled,
+      human,
+      unsure,
+      unanswered,
+      automated,
+      fp: fpRes.value,
+      fpCi: fpCiRes.value,
+      fn: fnRes.value,
+      fnCi: fnCiRes.value,
+      measured,
+    });
+  }
+
+  return {
+    valid: true,
+    met: setups.length > 0 && setups.every((s) => s.measured),
+    setups,
+  };
+}
+
+export function formatFaithfulnessSetupLine(s: ParsedFaithfulnessSetup): string {
+  const answerWord = s.human === 1 ? 'answer' : 'answers';
+  if (s.measured && s.fp && s.fpCi && s.fn && s.fnCi) {
+    return `Grader vs reviewer: false passes ${s.fp.num}/${s.fp.denom} (95% CI ${s.fpCi.low}–${s.fpCi.high}), false fails ${s.fn.num}/${s.fn.denom} (95% CI ${s.fnCi.low}–${s.fnCi.high}), from ${count(s.human)} human ${answerWord}`;
+  }
+  return `Grader vs reviewer: ${NOT_MEASURED_YET} (${count(s.human)} human ${answerWord})`;
 }
 
 function isStarterSuiteRow(row: Pick<ValueStatementGateRow, 'suite' | 'suite_slug'>): boolean {
@@ -249,9 +417,13 @@ export function evaluateValueStatementD6(
   const suiteDisplay = (row.suite ?? row.suite_slug).replace(/^suites\//, '') || row.suite_slug;
   const row1Detail = row1Ok ? `${suiteDisplay} (seed ${seed})` : 'Value suite has no recorded sample seed yet.';
 
-  const faithfulness = cleanText(row.card_faithfulness);
-  const row2Ok = faithfulness !== null;
-  const row2Detail = faithfulness ?? NOT_MEASURED_YET;
+  const parsedFaithfulness = parseFaithfulnessLabel(row.card_faithfulness);
+  const row2Ok = parsedFaithfulness.met;
+  const row2Detail = parsedFaithfulness.valid
+    ? parsedFaithfulness.setups.length === 1
+      ? formatFaithfulnessSetupLine(parsedFaithfulness.setups[0])
+      : parsedFaithfulness.setups.map((s) => `${s.setup}: ${formatFaithfulnessSetupLine(s)}`).join('; ')
+    : NOT_MEASURED_YET;
 
   const v = gateVerdict(row);
   const claim = (row.pre_registered_claim ?? '').trim().toLowerCase() === 'safe' ? 'safe' : 'better';
@@ -378,7 +550,20 @@ export function buildValueStatement(
       ? `${costPerPass(row.est_list_cost_per_success)} list cost per solved task`
       : NOT_MEASURED_YET;
 
-  const graderReviewerAgreement = cleanText(row.card_faithfulness) ?? NOT_MEASURED_YET;
+  const parsedFaithfulness = parseFaithfulnessLabel(row.card_faithfulness);
+  const graderReviewerAgreementSetups: ValueStatementFaithfulnessLine[] = parsedFaithfulness.valid
+    ? parsedFaithfulness.setups.map((s) => ({
+        setup: s.setup,
+        measured: s.measured,
+        line: formatFaithfulnessSetupLine(s),
+      }))
+    : [];
+  const graderReviewerAgreement =
+    graderReviewerAgreementSetups.length === 0
+      ? NOT_MEASURED_YET
+      : graderReviewerAgreementSetups.length === 1
+        ? graderReviewerAgreementSetups[0].line
+        : graderReviewerAgreementSetups.map((item) => `${item.setup}: ${item.line}`).join('; ');
 
   // H2: Print "not recorded" unless a gate label explicitly records judge_used (true/false) or judge_version.
   const judgeVersion = cleanText(row.judge_version);
@@ -429,7 +614,7 @@ export function buildValueStatement(
   if (row.est_list_cost_per_success === null || row.est_list_cost_per_success === undefined) {
     notCovered.push('Dollar cost per solved task (list pricing not recorded; unknown, not $0).');
   }
-  if (graderReviewerAgreement === NOT_MEASURED_YET) {
+  if (!d6.rows.row2Faithful.ok) {
     notCovered.push('Independent human grader-reviewer agreement (card.faithfulness is not measured yet).');
   }
   for (const ex of row.extra_exclusions ?? []) {
@@ -485,6 +670,7 @@ export function buildValueStatement(
       costPerSolvedTask,
     },
     graderReviewerAgreement,
+    graderReviewerAgreementSetups,
     judge: {
       used: judgeUsed,
       version: judgeUsed === true ? (judgeVersion ?? NOT_RECORDED) : judgeUsed === false ? 'Not used' : NOT_RECORDED,
@@ -539,7 +725,9 @@ export function formatValueStatementMarkdown(doc: ValueStatementDocument): strin
     `- **Cost per solved task:** ${esc(doc.verdict.costPerSolvedTask)}`,
     '',
     '## 4. Grader-reviewer agreement',
-    `- **Agreement (\`card.faithfulness\`):** ${esc(doc.graderReviewerAgreement)}`,
+    ...(doc.graderReviewerAgreementSetups.length > 0
+      ? doc.graderReviewerAgreementSetups.map((item) => `- **${esc(item.setup)}:** ${esc(item.line)}`)
+      : [`- **Agreement (\`card.faithfulness\`):** ${esc(doc.graderReviewerAgreement)}`]),
     '',
     '## 5. Judge',
     `- **Judge version and error:** ${esc(doc.judge.summary)}`,

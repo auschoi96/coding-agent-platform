@@ -105,7 +105,8 @@ function makeD6Row(overrides: Partial<ValueStatementGateRow> = {}): ValueStateme
     card_verdict: 'safe',
     card_better: 'true',
     card_costs_more: 'no rise in input tokens per trial',
-    card_faithfulness: '37/40 agreed (92.5%)',
+    card_faithfulness:
+      'setup=candidate;sampled=40;human=38;unsure=1;unanswered=1;automated=0;fp=1/20;fp_ci=0.001-0.249;fn=2/18;fn_ci=0.014-0.347 | setup=current;sampled=40;human=40;unsure=0;unanswered=0;automated=0;fp=0/20;fp_ci=0.000-0.168;fn=1/20;fn_ci=0.001-0.249',
     measure_owner: 'Data Protection',
     sample_frame: 'Offline-testable customer-record sessions',
     sampled_sessions: 40,
@@ -218,7 +219,12 @@ describe('ValueStatementExport (WP5.2 UI, D6 gating, 4c H1/H2/H3/A1/K1)', () => 
       expect(text).toContain('Data Protection');
       expect(text).toContain('40 of 200 eligible sessions (20.0%)');
       expect(text).toContain('+5.0 points [+1.2, +8.8]');
-      expect(text).toContain('37/40 agreed (92.5%)');
+      expect(text).toContain(
+        'Grader vs reviewer: false passes 1/20 (95% CI 0.001–0.249), false fails 2/18 (95% CI 0.014–0.347), from 38 human answers'
+      );
+      expect(text).toContain(
+        'Grader vs reviewer: false passes 0/20 (95% CI 0.000–0.168), false fails 1/20 (95% CI 0.001–0.249), from 40 human answers'
+      );
       expect(text).toContain('Not run yet');
       expect(text).toContain('7. What this claim does not cover');
       expect(text).toContain('Signed:');

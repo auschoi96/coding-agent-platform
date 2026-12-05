@@ -6,10 +6,14 @@ import {
   buildValueStatement,
   evaluateValueStatementD6,
   formatValueStatementMarkdown,
+  parseFaithfulnessLabel,
   selectPrimaryValueStatementRow,
   selectValueStatementSelection,
   type ValueStatementGateRow,
 } from './value-statement';
+
+const WP21_BOTH_ANSWERED =
+  'setup=candidate;sampled=40;human=38;unsure=1;unanswered=1;automated=0;fp=1/20;fp_ci=0.001-0.249;fn=2/18;fn_ci=0.014-0.347 | setup=current;sampled=40;human=40;unsure=0;unanswered=0;automated=0;fp=0/20;fp_ci=0.000-0.168;fn=1/20;fn_ci=0.001-0.249';
 
 function makeRow(overrides: Partial<ValueStatementGateRow> = {}): ValueStatementGateRow {
   return {
@@ -42,7 +46,7 @@ function makeRow(overrides: Partial<ValueStatementGateRow> = {}): ValueStatement
     card_verdict: 'safe',
     card_better: 'true',
     card_costs_more: 'no rise in input tokens per trial',
-    card_faithfulness: '37/40 agreed (92.5%; 35 human, 5 rule)',
+    card_faithfulness: WP21_BOTH_ANSWERED,
     ...overrides,
   };
 }
@@ -204,7 +208,13 @@ describe('value-statement (WP5.2 & D6)', () => {
     expect(doc.sample.shareCovered).toBe('40 of 200 eligible sessions (20.0%)');
     expect(doc.verdict.deltaAndInterval).toBe('+5.7 points [+1.2, +10.1]');
     expect(doc.verdict.plannedDetectionChance).toBe('84%');
-    expect(doc.graderReviewerAgreement).toBe('37/40 agreed (92.5%; 35 human, 5 rule)');
+    expect(doc.graderReviewerAgreementSetups).toHaveLength(2);
+    expect(doc.graderReviewerAgreement).toContain(
+      'candidate: Grader vs reviewer: false passes 1/20 (95% CI 0.001–0.249), false fails 2/18 (95% CI 0.014–0.347), from 38 human answers'
+    );
+    expect(doc.graderReviewerAgreement).toContain(
+      'current: Grader vs reviewer: false passes 0/20 (95% CI 0.000–0.168), false fails 1/20 (95% CI 0.001–0.249), from 40 human answers'
+    );
     expect(doc.judge.summary).toBe(
       'Version: judge-v1@sha256:99887766; audited error: false pass 2.5%, false fail 5.0% (n=120 audit)'
     );
@@ -219,7 +229,12 @@ describe('value-statement (WP5.2 & D6)', () => {
     expect(md).toContain('+5.7 points [+1.2, +10.1]');
     expect(md).toContain('Planned detection chance:** 84%');
     expect(md).not.toContain('Achieved detection chance');
-    expect(md).toContain('37/40 agreed (92.5%; 35 human, 5 rule)');
+    expect(md).toContain(
+      '- **candidate:** Grader vs reviewer: false passes 1/20 (95% CI 0.001–0.249), false fails 2/18 (95% CI 0.014–0.347), from 38 human answers'
+    );
+    expect(md).toContain(
+      '- **current:** Grader vs reviewer: false passes 0/20 (95% CI 0.000–0.168), false fails 1/20 (95% CI 0.001–0.249), from 40 human answers'
+    );
     expect(md).toContain('judge-v1@sha256:99887766');
     expect(md).toContain('## 7. What this claim does not cover');
     // 4c should #1: when both real owner and real definition are recorded, do not print the contradictory unsourced exclusion.
@@ -263,5 +278,49 @@ describe('value-statement (WP5.2 & D6)', () => {
 
     const noneOther = buildValueStatement(sel.primaryRow!);
     expect(noneOther.otherSuitesNote).toBeNull();
+  });
+
+  it('WP2.1 card.faithfulness parser: human=0 is not met, single setup answered is not met, both setups answered is met', () => {
+    // 1) human=0 (WP2.1 writes this as soon as attempts are sampled) -> NOT met
+    const zeroHuman =
+      'setup=candidate;sampled=40;human=0;unsure=0;unanswered=40;automated=0;fp=na;fp_ci=na;fn=na;fn_ci=na | setup=current;sampled=40;human=0;unsure=0;unanswered=40;automated=0;fp=na;fp_ci=na;fn=na;fn_ci=na';
+    const parsedZero = parseFaithfulnessLabel(zeroHuman);
+    expect(parsedZero.valid).toBe(true);
+    expect(parsedZero.met).toBe(false);
+    const d6Zero = evaluateValueStatementD6(makeRow({ card_faithfulness: zeroHuman }));
+    expect(d6Zero.eligible).toBe(false);
+    expect(d6Zero.rows.row2Faithful.ok).toBe(false);
+    expect(d6Zero.disabledReason).toBe('Needs grader agreement.');
+
+    // 2) Single setup answered (candidate answered, current still human=0 or fn=na) -> NOT met
+    const oneOfTwo =
+      'setup=candidate;sampled=40;human=38;unsure=1;unanswered=1;automated=0;fp=1/20;fp_ci=0.001-0.249;fn=2/18;fn_ci=0.014-0.347 | setup=current;sampled=40;human=0;unsure=0;unanswered=40;automated=0;fp=na;fp_ci=na;fn=na;fn_ci=na';
+    const parsedOne = parseFaithfulnessLabel(oneOfTwo);
+    expect(parsedOne.valid).toBe(true);
+    expect(parsedOne.met).toBe(false);
+    const d6One = evaluateValueStatementD6(makeRow({ card_faithfulness: oneOfTwo }));
+    expect(d6One.eligible).toBe(false);
+    expect(d6One.rows.row2Faithful.ok).toBe(false);
+
+    // Also not met if both have human > 0 but one setup has na denominator for fn
+    const missingFn =
+      'setup=candidate;sampled=40;human=20;unsure=0;unanswered=20;automated=0;fp=1/20;fp_ci=0.001-0.249;fn=na;fn_ci=na | setup=current;sampled=40;human=40;unsure=0;unanswered=0;automated=0;fp=0/20;fp_ci=0.000-0.168;fn=1/20;fn_ci=0.001-0.249';
+    expect(parseFaithfulnessLabel(missingFn).met).toBe(false);
+    expect(evaluateValueStatementD6(makeRow({ card_faithfulness: missingFn })).eligible).toBe(false);
+
+    // 3) Both setups answered with non-na fp and fn -> MET
+    const parsedBoth = parseFaithfulnessLabel(WP21_BOTH_ANSWERED);
+    expect(parsedBoth.valid).toBe(true);
+    expect(parsedBoth.met).toBe(true);
+    const d6Both = evaluateValueStatementD6(makeRow({ card_faithfulness: WP21_BOTH_ANSWERED }));
+    expect(d6Both.eligible).toBe(true);
+    expect(d6Both.rows.row2Faithful.ok).toBe(true);
+    expect(d6Both.rows.row2Faithful.detail).toContain(
+      'Grader vs reviewer: false passes 1/20 (95% CI 0.001–0.249), false fails 2/18 (95% CI 0.014–0.347), from 38 human answers'
+    );
+
+    // 4) Arbitrary non-WP2.1 prose fails closed -> NOT met
+    expect(parseFaithfulnessLabel('37/40 agreed (92.5%)').met).toBe(false);
+    expect(evaluateValueStatementD6(makeRow({ card_faithfulness: '37/40 agreed (92.5%)' })).eligible).toBe(false);
   });
 });
