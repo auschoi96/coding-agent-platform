@@ -359,6 +359,7 @@ def test_e8_v32_card_label_keys_exact_equality_with_gate_source():
         "card.planned_power",
         "card.pre_registered_claim",
         "card.process",
+        "card.review_provenance",
         "card.sample_draws",
         "card.sample_seed",
         "card.segment",
@@ -376,7 +377,7 @@ def test_e8_v32_card_label_keys_exact_equality_with_gate_source():
         "card.worse",
     })
     assert gate.CARD_LABEL_KEYS == expected_v32
-    assert len(gate.CARD_LABEL_KEYS) == 38
+    assert len(gate.CARD_LABEL_KEYS) == 39
 
     # Verify structured_card_labels emits card.incomplete_kinds on every incomplete cause.
     c_nobase = gate.ladder(gaps=[], has_baseline=False, hack_trials=0, stable_broken=[], d={}, seed=1, margin=0.1)
@@ -704,3 +705,106 @@ def test_e8_b7_harbor_job_main_recording_path_writes_group_labels_to_trial_rows(
 
 
 
+
+
+def test_wp38_group_blocks_value_suite_over_5pct_expired_review_and_expired_integrity():
+    """WP3.8-lite: combine_group_verdicts refuses approval when value expired_review_rate > 5%,
+    warns at 0 < rate <= 5%, and stays incomplete on expired_integrity_review_count > 0."""
+    base_val = {
+        "role": "value",
+        "status": "finished",
+        "rung": "safe",
+        "better": True,
+        "delta": 0.08,
+        "ci_low": 0.02,
+        "ci_high": 0.14,
+        "n_tasks": 50,
+        "seed": "seed-1",
+        "draw_count": 1,
+        "margin": 0.05,
+        "planned_power": 0.85,
+    }
+    base_grd = {
+        "role": "guard",
+        "status": "finished",
+        "rung": "safe",
+        "better": False,
+        "guard_catch_15pt": 0.80,
+    }
+
+    # 1. 4% expired unreviewed -> approved with explicit caveat & warning
+    res_warn = mg.combine_group_verdicts(
+        [{**base_val, "expired_review_rate": 0.04}, base_grd],
+        pre_registered_claim="better",
+        launch_mode="measure_first",
+    )
+    assert res_warn["approved"] is True
+    assert res_warn["group_status"] == "approve"
+    assert any("4.0% expired unreviewed" in w for w in res_warn["warnings"])
+    assert any("never defaulted to no" in c for c in res_warn["lines"]["decision"]["caveats"])
+
+    # 2. 6% expired unreviewed -> refused (not_approved)
+    res_block = mg.combine_group_verdicts(
+        [{**base_val, "expired_review_rate": 0.06}, base_grd],
+        pre_registered_claim="better",
+        launch_mode="measure_first",
+    )
+    assert res_block["approved"] is False
+    assert res_block["group_status"] == "not_approved"
+    assert any("6.0% exceeds 5% cap" in r for r in res_block["blocking_reasons"])
+
+    # 3. Expired integrity review -> stays incomplete, never approves
+    res_exp_int = mg.combine_group_verdicts(
+        [{**base_val, "rung": "incomplete", "better": False, "expired_integrity_review_count": 1}, base_grd],
+        pre_registered_claim="better",
+        launch_mode="measure_first",
+    )
+    assert res_exp_int["approved"] is False
+    assert res_exp_int["group_status"] == "incomplete"
+    assert any("expired unreviewed integrity review" in r for r in res_exp_int["blocking_reasons"])
+
+
+def test_wp38_rollout_missingness_caps_imbalance_and_manski_bounds():
+    """WP3.8-lite §4: rollout arms refuse 'confirmed' when missingness >10%, arm imbalance >5pp, or pending >0,
+    and compute exact Manski [lo, hi] sensitivity bounds."""
+    # 1. Clean balanced arms (4% vs 6% missing, diff 2pp <= 5pp) -> eligible_for_confirmation + exact Manski bounds
+    ok = mg.check_rollout_missingness(
+        curr_sampled=100, curr_reviewed=96, curr_done=72,
+        cand_sampled=100, cand_reviewed=94, cand_done=80,
+        curr_answered_by={"human": 96}, cand_answered_by={"human": 94},
+    )
+    assert ok["status"] == "eligible_for_confirmation"
+    assert ok["can_confirm"] is True
+    assert ok["arms"]["current"]["missing_rate"] == 0.04
+    assert ok["arms"]["candidate"]["missing_rate"] == 0.06
+    assert ok["arms"]["current"]["unreviewed_expired"] == 4
+    assert ok["arms"]["candidate"]["unreviewed_expired"] == 6
+    # Manski lo: cand_lo (80/100=0.80) - curr_hi ((72+4)/100=0.76) = +0.04
+    # Manski hi: cand_hi ((80+6)/100=0.86) - curr_lo (72/100=0.72) = +0.14
+    assert ok["manski_bounds"] == [0.04, 0.14]
+
+    # 2. High missingness (>10% in candidate) -> refused
+    high = mg.check_rollout_missingness(
+        curr_sampled=100, curr_reviewed=92, curr_done=70,
+        cand_sampled=100, cand_reviewed=88, cand_done=75,
+    )
+    assert high["status"] == "inconclusive_missingness"
+    assert high["can_confirm"] is False
+    assert any("exceeds 10% cap" in r for r in high["reasons"])
+
+    # 3. Unbalanced missingness (both <= 10%, but 2% vs 9% -> 7pp > 5pp) -> refused
+    unbal = mg.check_rollout_missingness(
+        curr_sampled=100, curr_reviewed=98, curr_done=70,
+        cand_sampled=100, cand_reviewed=91, cand_done=75,
+    )
+    assert unbal["status"] == "inconclusive_missingness"
+    assert unbal["can_confirm"] is False
+    assert any("unbalanced arm missingness" in r for r in unbal["reasons"])
+
+    # 4. Pending items within 7d window -> pending_review (no peeking)
+    pend = mg.check_rollout_missingness(
+        curr_sampled=100, curr_reviewed=95, curr_done=70, curr_pending=5,
+        cand_sampled=100, cand_reviewed=96, cand_done=75, cand_pending=4,
+    )
+    assert pend["status"] == "pending_review"
+    assert pend["can_confirm"] is False

@@ -114,6 +114,7 @@ def combine_group_verdicts(
     rungs: dict[str, str] = {}
     incomplete_roles: list[str] = []
     integrity_blocks: list[str] = []
+    expired_integrity_roles: list[str] = []
 
     for role, ch in sorted(by_role.items()):
         rung = _normalize_rung(ch)
@@ -122,6 +123,13 @@ def combine_group_verdicts(
             incomplete_roles.append(role)
         if bool(ch.get("integrity_broken")):
             integrity_blocks.append(role)
+        exp_int_n = int(ch.get("expired_integrity_review_count") or 0)
+        if exp_int_n > 0:
+            expired_integrity_roles.append(role)
+            warnings.append(
+                f"{role} suite has {exp_int_n} expired unreviewed integrity item{'s' if exp_int_n != 1 else ''} (>7d): "
+                "remains Incomplete until human review"
+            )
         inv_share = float(ch.get("invalid_trial_share") or 0.0)
         if inv_share > 0.10:
             warnings.append(
@@ -181,6 +189,21 @@ def combine_group_verdicts(
             )
             caveats.append(msg)
             warnings.append(msg)
+        value_expired_rate = float(val_ch.get("expired_review_rate") or 0.0)
+        if value_expired_rate > 0.05:
+            msg = (
+                f"value sample has {value_expired_rate * 100:.1f}% expired unreviewed sessions (> 5% cap): "
+                "cannot approve a value claim"
+            )
+            caveats.append(msg)
+            warnings.append(msg)
+        elif value_expired_rate > 0.0:
+            msg = (
+                f"value sample has {value_expired_rate * 100:.1f}% expired unreviewed sessions "
+                "(excluded, never defaulted to no)"
+            )
+            caveats.append(msg)
+            warnings.append(msg)
         frame = (
             f"on {v_n} proved tasks sampled from your offline-testable sessions "
             f"(seed {v_seed}; {v_draws} draw{'s' if v_draws != 1 else ''})"
@@ -199,9 +222,13 @@ def combine_group_verdicts(
             "delta_points": None if v_delta is None else round(v_delta * 100.0, 2),
             "ci_points": None if (v_lo is None or v_hi is None) else [round(v_lo * 100.0, 2), round(v_hi * 100.0, 2)],
             "planned_power": planned_power,
+            "expired_review_rate": value_expired_rate,
             "caveats": caveats,
         }
-        value_ok = (v_rung == "better") if pre_registered_claim == "better" else (v_rung in ("safe", "better"))
+        value_ok = (
+            ((v_rung == "better") if pre_registered_claim == "better" else (v_rung in ("safe", "better")))
+            and value_expired_rate <= 0.05
+        )
 
     # Line 2: Guard
     if grd_ch is None:
@@ -271,7 +298,12 @@ def combine_group_verdicts(
             "excluded_from_value_page": True,
         }
 
-    if incomplete_roles:
+    if incomplete_roles or expired_integrity_roles:
+        inc_reasons = []
+        if expired_integrity_roles:
+            inc_reasons.append(f"expired unreviewed integrity review (>7d) in suite(s): {', '.join(expired_integrity_roles)}")
+        if incomplete_roles:
+            inc_reasons.append(f"incomplete child suite(s): {', '.join(incomplete_roles)}")
         return {
             "group_status": "incomplete",
             "approved": False,
@@ -279,7 +311,7 @@ def combine_group_verdicts(
             "pre_registered_claim": pre_registered_claim,
             "launch_mode": launch_mode,
             "combination_rule": combination_rule_text,
-            "blocking_reasons": [f"incomplete child suite(s): {', '.join(incomplete_roles)}"],
+            "blocking_reasons": inc_reasons,
             "error_rates": {
                 "p_false_approve": p_false_approve,
                 "p_false_block": p_false_block,
@@ -295,9 +327,14 @@ def combine_group_verdicts(
     if not guard_ok:
         blocking_reasons.append(f"guard suite read {rungs['guard']}")
     if not value_ok:
-        blocking_reasons.append(
-            "no value suite run" if val_ch is None else f"value suite read {rungs['value']} (claim: {pre_registered_claim})"
-        )
+        if val_ch is None:
+            blocking_reasons.append("no value suite run")
+        elif float(val_ch.get("expired_review_rate") or 0.0) > 0.05:
+            blocking_reasons.append(
+                f"value sample expired unreviewed rate {float(val_ch['expired_review_rate']) * 100:.1f}% exceeds 5% cap"
+            )
+        else:
+            blocking_reasons.append(f"value suite read {rungs['value']} (claim: {pre_registered_claim})")
 
     approved = value_ok and guard_ok and not integrity_blocks
     group_status = "approve" if approved else ("blocked" if (integrity_blocks or not guard_ok) else "not_approved")
@@ -503,3 +540,134 @@ def resolve_on_change_suites(
     }
     validate_on_change_plan(plan, code_dir)
     return plan
+
+
+ROLLOUT_MAX_MISSING_RATE = 0.10
+ROLLOUT_MAX_ARM_MISSING_DIFF = 0.05
+
+
+def check_rollout_missingness(
+    *,
+    curr_sampled: int,
+    curr_reviewed: int,
+    curr_done: int,
+    cand_sampled: int,
+    cand_reviewed: int,
+    cand_done: int,
+    curr_pending: int = 0,
+    cand_pending: int = 0,
+    curr_answered_by: dict[str, int] | None = None,
+    cand_answered_by: dict[str, int] | None = None,
+    max_missing: float = ROLLOUT_MAX_MISSING_RATE,
+    max_diff: float = ROLLOUT_MAX_ARM_MISSING_DIFF,
+) -> dict[str, Any]:
+    """WP3.8-lite §4 missingness rule for live rollout arms (`current` vs `candidate`).
+
+    - Tracks per-arm `sampled`, `reviewed`, `pending`, `unreviewed_expired`, `missing_rate`, and `answered_by` counts.
+    - Stays `pending_review` while either arm has unreviewed items still within the review window (`pending > 0`).
+    - Refuses `"confirmed"` (`status = "inconclusive_missingness"`, `can_confirm = False`) when:
+      1. Either arm has `missing_rate > max_missing` (default 10%), OR
+      2. Arm missingness imbalance `|missing_rate_curr - missing_rate_cand| > max_diff` (default 5 percentage points).
+    - Computes worst-case Manski bounds `[manski_lo, manski_hi]` on `Δ = done_cand - done_curr` whenever both arms
+      have at least one reviewed session.
+    """
+    for arm_name, sampled, reviewed, done, pending in (
+        ("current", curr_sampled, curr_reviewed, curr_done, curr_pending),
+        ("candidate", cand_sampled, cand_reviewed, cand_done, cand_pending),
+    ):
+        if sampled <= 0:
+            raise ValueError(f"{arm_name} sampled count must be > 0, got {sampled}")
+        if reviewed < 0 or reviewed > sampled:
+            raise ValueError(f"{arm_name} reviewed count {reviewed} out of range [0, {sampled}]")
+        if done < 0 or done > reviewed:
+            raise ValueError(f"{arm_name} done count {done} out of range [0, {reviewed}]")
+        if pending < 0 or (reviewed + pending) > sampled:
+            raise ValueError(f"{arm_name} pending count {pending} invalid with reviewed={reviewed}, sampled={sampled}")
+    if max_missing < 0.0 or max_missing > 1.0:
+        raise ValueError(f"max_missing must be in [0, 1], got {max_missing}")
+    if max_diff < 0.0 or max_diff > 1.0:
+        raise ValueError(f"max_diff must be in [0, 1], got {max_diff}")
+
+    curr_expired = curr_sampled - curr_reviewed - curr_pending
+    cand_expired = cand_sampled - cand_reviewed - cand_pending
+    curr_missing = (curr_sampled - curr_reviewed) / curr_sampled
+    cand_missing = (cand_sampled - cand_reviewed) / cand_sampled
+    missing_diff = abs(curr_missing - cand_missing)
+
+    curr_done_rate = (curr_done / curr_reviewed) if curr_reviewed > 0 else None
+    cand_done_rate = (cand_done / cand_reviewed) if cand_reviewed > 0 else None
+    observed_delta = (
+        round(cand_done_rate - curr_done_rate, 6)
+        if curr_done_rate is not None and cand_done_rate is not None
+        else None
+    )
+
+    manski_bounds: list[float] | None = None
+    if curr_reviewed > 0 and cand_reviewed > 0:
+        cand_lo = cand_done / cand_sampled
+        cand_hi = (cand_done + (cand_sampled - cand_reviewed)) / cand_sampled
+        curr_lo = curr_done / curr_sampled
+        curr_hi = (curr_done + (curr_sampled - curr_reviewed)) / curr_sampled
+        manski_bounds = [round(cand_lo - curr_hi, 6), round(cand_hi - curr_lo, 6)]
+
+    reasons: list[str] = []
+    if curr_pending > 0 or cand_pending > 0:
+        status = "pending_review"
+        can_confirm = False
+        reasons.append(
+            f"pending review items remain (current={curr_pending}, candidate={cand_pending}); wait until reviewed or expired"
+        )
+    else:
+        if max(curr_missing, cand_missing) > max_missing + 1e-12:
+            reasons.append(
+                f"arm missingness exceeds {max_missing * 100:.0f}% cap "
+                f"(current {curr_reviewed}/{curr_sampled} reviewed [{curr_missing * 100:.1f}% missing], "
+                f"candidate {cand_reviewed}/{cand_sampled} reviewed [{cand_missing * 100:.1f}% missing])"
+            )
+        if missing_diff > max_diff + 1e-12:
+            reasons.append(
+                f"unbalanced arm missingness ({missing_diff * 100:.1f}pp > {max_diff * 100:.0f}pp cap: "
+                f"current {curr_missing * 100:.1f}% vs candidate {cand_missing * 100:.1f}%)"
+            )
+        if reasons:
+            status = "inconclusive_missingness"
+            can_confirm = False
+        else:
+            status = "eligible_for_confirmation"
+            can_confirm = True
+
+    def _arm_summary(
+        sampled: int, reviewed: int, done: int, pending: int, expired: int, missing: float,
+        done_rate: float | None, answered_by: dict[str, int] | None,
+    ) -> dict[str, Any]:
+        return {
+            "sampled": int(sampled),
+            "reviewed": int(reviewed),
+            "done": int(done),
+            "pending": int(pending),
+            "unreviewed_expired": int(expired),
+            "missing_rate": round(missing, 6),
+            "done_rate": None if done_rate is None else round(done_rate, 6),
+            "answered_by": dict(answered_by or {}),
+        }
+
+    return {
+        "status": status,
+        "can_confirm": can_confirm,
+        "reasons": reasons,
+        "thresholds": {"max_missing": max_missing, "max_diff": max_diff},
+        "max_arm_missing_rate": round(max(curr_missing, cand_missing), 6),
+        "arm_missing_diff": round(missing_diff, 6),
+        "observed_delta": observed_delta,
+        "manski_bounds": manski_bounds,
+        "arms": {
+            "current": _arm_summary(
+                curr_sampled, curr_reviewed, curr_done, curr_pending, curr_expired, curr_missing,
+                curr_done_rate, curr_answered_by,
+            ),
+            "candidate": _arm_summary(
+                cand_sampled, cand_reviewed, cand_done, cand_pending, cand_expired, cand_missing,
+                cand_done_rate, cand_answered_by,
+            ),
+        },
+    }

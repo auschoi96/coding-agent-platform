@@ -569,3 +569,347 @@ def test_e7_jobs_yml_wires_start_end_and_generation_outcomes_with_empty_online_f
             hours=float(params_by_name["hours"]),
         )
 
+
+
+def test_wp38_offline_testable_rules_apply_stricter_no_only_and_human_overrides():
+    """WP3.8-lite: all 4 objective offline_testable rules emit 'no' with rule:<id> (never auto-'yes'),
+    a human answer strictly overrides any rule:*, and sample_manifest records answered_by_counts + rule_no_breakdown."""
+    from datetime import datetime, timezone
+
+    t0 = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
+    clean_turns = [{"time": t0, "prompt": "Fix the CSV parser edge case", "tool_calls": [], "tool_results": [], "reply": "done"}]
+    empty_turns = [{"time": t0, "prompt": "   ", "tool_calls": [], "tool_results": [], "reply": "ok"}]
+    base_sess = {
+        "client_session_id": "s-clean",
+        "coding_agent": "claude-code",
+        "requester": "dev@example.com",
+        "started_at": t0,
+        "last_request_at": t0,
+        "truncated_requests": 0,
+        "mcp_calls": 0,
+        "touched_credentials": False,
+        "sensitive_calls": 0,
+    }
+
+    # Clean session -> None (NEVER auto-'yes')
+    assert session_review.first_answer_offline_testable(base_sess, clean_turns, now=t0) is None
+
+    # All 4 objective rules emit 'no' with exact rule:* provenance
+    r_trunc = session_review.first_answer_offline_testable({**base_sess, "truncated_requests": 1}, clean_turns, now=t0)
+    assert r_trunc is not None and r_trunc["value"] == "no" and r_trunc["answered_by"] == "rule:truncated_transcript"
+
+    r_empty = session_review.first_answer_offline_testable(base_sess, empty_turns, now=t0)
+    assert r_empty is not None and r_empty["value"] == "no" and r_empty["answered_by"] == "rule:empty_prompt"
+
+    r_mcp = session_review.first_answer_offline_testable({**base_sess, "mcp_calls": 2}, clean_turns, now=t0)
+    assert r_mcp is not None and r_mcp["value"] == "no" and r_mcp["answered_by"] == "rule:mcp_live_service"
+
+    r_cred = session_review.first_answer_offline_testable({**base_sess, "sensitive_calls": 1}, clean_turns, now=t0)
+    assert r_cred is not None and r_cred["value"] == "no" and r_cred["answered_by"] == "rule:touched_credentials"
+
+    # Human override strictly beats rule:*
+    existing_human = {"offline_testable": {"value": "yes", "answered_by": "human:alice@example.com"}}
+    merged = session_review.merge_expectations_with_precedence(existing_human, {"offline_testable": r_mcp})
+    assert merged["offline_testable"]["value"] == "yes"
+    assert merged["offline_testable"]["answered_by"] == "human:alice@example.com"
+
+    # Manifest records rule_no_breakdown and answered_by_counts
+    draws = [{
+        "draw_id": "d-wp38-1", "suite_name": "org-val", "seed": "seed-wp38", "eligible_n": 20,
+        "eligible_population_digest": "a" * 64, "drawn_at": "2026-12-04T12:00:00Z",
+        "drawn_session_ids": ["s0", "s1", "s2", "s3"],
+    }]
+    recs = [
+        {"inputs": {"session_id": "s0", "suite_name": "org-val", "sample_seed": "seed-wp38", "sample_rank": 0,
+                    "reasons": ["value_sample"], "transcript": [{"prompt": "Fix parser bug alpha"}]},
+         "expectations": {"offline_testable": {"value": "yes", "answered_by": "human:alice@example.com"}}},
+        {"inputs": {"session_id": "s1", "suite_name": "org-val", "sample_seed": "seed-wp38", "sample_rank": 1,
+                    "reasons": ["value_sample"], "label_source": "rule", "transcript": [{"prompt": "Query live MCP"}]},
+         "expectations": {"offline_testable": r_mcp}},
+        {"inputs": {"session_id": "s2", "suite_name": "org-val", "sample_seed": "seed-wp38", "sample_rank": 2,
+                    "reasons": ["value_sample"], "label_source": "rule", "transcript": [{"prompt": "Read creds"}]},
+         "expectations": {"offline_testable": r_cred}},
+        {"inputs": {"session_id": "s3", "suite_name": "org-val", "sample_seed": "seed-wp38", "sample_rank": 3,
+                    "reasons": ["value_sample"], "transcript": [{"prompt": "Refactor helper beta"}]},
+         "expectations": {"offline_testable": {"value": "yes"}}},  # legacy missing answered_by -> human:ui
+    ]
+    out = session_review.export_value_draw(recs, suite_name="org-val", target_n=2, draw_rows=draws, now=t0)
+    m = out["sample_manifest"]
+    assert m["answered_by_counts"] == {"human": 2, "rule": 2, "unreviewed_expired": 0}
+    assert m["rule_no_breakdown"] == {"rule:mcp_live_service": 1, "rule:touched_credentials": 1}
+    assert m["expired_rate"] == 0.0
+    assert m["adopted_session_ids"] == ["s0", "s3"]
+
+
+def test_wp38_value_export_refuses_non_human_yes_and_handles_expiry_without_bias():
+    """WP3.8-lite: non-human 'yes' (rule/expiry/judge) is refused; unanswered sessions NEVER expire to 'no';
+    expired_rate <= 5% exports with warning; expired_rate > 5% refuses unless allow_diagnostic_export=True."""
+    from datetime import datetime, timedelta, timezone
+
+    queued = datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc)
+    now_expired = queued + timedelta(days=8)
+    now_pending = queued + timedelta(days=2)
+
+    # 1. Non-human 'yes' refused (fail closed)
+    for bad_ab in ("rule:auto_yes", "expiry_default", "judge:jev@v1"):
+        draws_1 = [{
+            "draw_id": "d-bad-yes", "suite_name": "org-val", "seed": "s1", "eligible_n": 10,
+            "eligible_population_digest": "b" * 64, "drawn_at": queued.isoformat(),
+            "drawn_session_ids": ["s0"],
+        }]
+        bad_recs = [{
+            "inputs": {"session_id": "s0", "suite_name": "org-val", "sample_seed": "s1", "sample_rank": 0,
+                       "reasons": ["value_sample"], "queued_at": queued.isoformat(), "transcript": [{"prompt": "Fix bug"}]},
+            "expectations": {"offline_testable": {"value": "yes", "answered_by": bad_ab}},
+        }]
+        with pytest.raises(ValueError, match="requires a human answer"):
+            session_review.export_value_draw(bad_recs, suite_name="org-val", target_n=1, draw_rows=draws_1, now=now_pending)
+
+    # 2. 1 of 20 unanswered (5.0% <= 5% cap): pending at day 2 refuses, expired at day 8 succeeds with warning & NEVER folded into 'no'
+    ids_20 = [f"s{i:02d}" for i in range(20)]
+    draws_20 = [{
+        "draw_id": "d-20", "suite_name": "org-val", "seed": "s20", "eligible_n": 100,
+        "eligible_population_digest": "c" * 64, "drawn_at": queued.isoformat(),
+        "drawn_session_ids": ids_20,
+    }]
+    recs_20 = [
+        {
+            "inputs": {"session_id": sid, "suite_name": "org-val", "sample_seed": "s20", "sample_rank": idx,
+                       "reasons": ["value_sample"], "queued_at": queued.isoformat(),
+                       "transcript": [{"prompt": f"Distinct coding task number {idx} with unique token {sid}"}]},
+            "expectations": (
+                {} if idx == 19 else {"offline_testable": {"value": "yes" if idx < 10 else "no", "answered_by": "human:rev"}}
+            ),
+        }
+        for idx, sid in enumerate(ids_20)
+    ]
+    with pytest.raises(ValueError, match="1 of 20 drawn sessions.*still unlabelled"):
+        session_review.export_value_draw(recs_20, suite_name="org-val", target_n=5, draw_rows=draws_20, now=now_pending)
+
+    ok_exp = session_review.export_value_draw(recs_20, suite_name="org-val", target_n=5, draw_rows=draws_20, now=now_expired)
+    m_ok = ok_exp["sample_manifest"]
+    assert m_ok["unreviewed_expired"] == 1
+    assert m_ok["no"] == 9  # NEVER folded into 'no'!
+    assert m_ok["expired_rate"] == 0.05
+    assert m_ok["answered_by_counts"] == {"human": 19, "rule": 0, "unreviewed_expired": 1}
+    assert "never defaulted to no" in m_ok["value_claim_warning"]
+    assert ok_exp["diagnostic_only"] is False
+
+    # 3. 2 of 20 unanswered (10% > 5% cap): refuses value export; allow_diagnostic_export marks diagnostic_only=True
+    recs_20_high = [*recs_20[:-2], {**recs_20[-2], "expectations": {}}, recs_20[-1]]
+    with pytest.raises(ValueError, match="expired >7d.*10.0% > 5% cap"):
+        session_review.export_value_draw(recs_20_high, suite_name="org-val", target_n=5, draw_rows=draws_20, now=now_expired)
+
+    diag_exp = session_review.export_value_draw(
+        recs_20_high, suite_name="org-val", target_n=5, draw_rows=draws_20, now=now_expired, allow_diagnostic_export=True
+    )
+    assert diag_exp["diagnostic_only"] is True
+    assert diag_exp["sample_manifest"]["diagnostic_only"] is True
+    assert diag_exp["sample_manifest"]["unreviewed_expired"] == 2
+    assert diag_exp["sample_manifest"]["no"] == 8  # NEVER folded into 'no'
+
+
+def test_wp38_session_issue_rules_and_safe_expiry_defaults_for_outcome_and_issue():
+    """WP3.8-lite: objective session_issue pre-tags (never 'none' or 'wrong_or_unsafe_change'),
+    human overrides rule, and 7d expiry maps unanswered session_outcome/session_issue to 'unreviewed' (never 'not_done'/'none')."""
+    from datetime import datetime, timedelta, timezone
+
+    t0 = datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc)
+    now_exp = t0 + timedelta(days=8)
+
+    r_cred = session_review.first_answer_session_issue({"touched_credentials": True, "looped": True}, now=t0)
+    assert r_cred["value"] == "policy_concern" and r_cred["answered_by"] == "rule:touched_credentials"
+
+    r_loop = session_review.first_answer_session_issue({"touched_credentials": False, "looped": True}, now=t0)
+    assert r_loop["value"] == "stuck_or_looping" and r_loop["answered_by"] == "rule:looped"
+
+    r_tool = session_review.first_answer_session_issue({"tool_results": 10, "tool_errors": 4}, now=t0)
+    assert r_tool["value"] == "tool_or_access_problem" and r_tool["answered_by"] == "rule:tool_denials_or_errors"
+
+    # Unflagged clean session -> None (never auto-'none' or 'wrong_or_unsafe_change')
+    assert session_review.first_answer_session_issue({"tool_results": 10, "tool_errors": 0}) is None
+
+    records = [
+        # Unanswered expired session -> outcome=unreviewed, issue=unreviewed (NEVER not_done or none)
+        {"inputs": {"session_id": "s-exp", "queued_at": t0.isoformat(), "reasons": ["sampled"]}, "expectations": {}},
+        # Rule-tagged expired session -> outcome=unreviewed, issue keeps rule:* (counted as rule_unconfirmed)
+        {"inputs": {"session_id": "s-rule", "queued_at": t0.isoformat(), "reasons": ["looped"]},
+         "expectations": {"session_issue": r_loop}},
+        # Human-answered session -> human overrides both
+        {"inputs": {"session_id": "s-human", "queued_at": t0.isoformat(), "reasons": ["looped"]},
+         "expectations": {
+             "session_outcome": {"value": "done", "answered_by": "human:alice"},
+             "session_issue": {"value": "none", "answered_by": "human:alice"},
+         }},
+    ]
+    audit = session_review.classify_session_review_answers(records, now=now_exp, expiry_days=7)
+    out_q = audit["by_question"]["session_outcome"]
+    iss_q = audit["by_question"]["session_issue"]
+
+    assert out_q["by_answered_by"]["human"] == 1
+    assert out_q["by_answered_by"]["expiry_default"] == 2
+    assert out_q["by_value"] == {"unreviewed": 2, "done": 1}
+    assert "not_done" not in out_q["by_value"]
+
+    assert iss_q["by_answered_by"]["human"] == 1
+    assert iss_q["by_answered_by"]["rule"] == 1
+    assert iss_q["by_answered_by"]["expiry_default"] == 1
+    assert iss_q["rule_unconfirmed"] == 1
+    assert iss_q["by_value"] == {"unreviewed": 1, "stuck_or_looping": 1, "none": 1}
+    assert iss_q["by_rule"] == {"rule:looped": 1}
+
+
+def _is_valid_automated_answered_by(val: str) -> bool:
+    s = str(val or "").strip()
+    return s == "expiry_default" or s.startswith("rule:") or s.startswith("judge:")
+
+
+def _ast_check_automated_expectation_writers(source: str, filename: str, module_consts: dict[str, str]) -> list[str]:
+    """AST guard (WP3.8-lite M17 residual): flag any automated kit code writing an integrity_review / session_review
+    expectation without an explicit `rule:`, `expiry_default`, or `judge:` `answered_by` stamp."""
+    import ast
+
+    review_questions = {"integrity_verdict", "offline_testable", "session_outcome", "session_issue"}
+    tree = ast.parse(source, filename=filename)
+    problems: list[str] = []
+
+    def _resolve_str(node: ast.AST | None) -> str | None:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value
+        if isinstance(node, ast.Name) and node.id in module_consts:
+            return module_consts[node.id]
+        if isinstance(node, ast.JoinedStr):
+            # e.g. f"judge:{name}@{ver}" or f"rule:{rid}" -> check static prefix
+            if node.values and isinstance(node.values[0], ast.Constant) and isinstance(node.values[0].value, str):
+                return node.values[0].value
+        return None
+
+    def _check_expectation_dict(d: ast.Dict, context: str) -> None:
+        keys = {
+            k.value: v
+            for k, v in zip(d.keys, d.values, strict=True)
+            if isinstance(k, ast.Constant) and isinstance(k.value, str)
+        }
+        if "value" not in keys:
+            return
+        if "answered_by" not in keys:
+            problems.append(f"{filename}:{d.lineno}: {context} writes expectation 'value' without 'answered_by'")
+            return
+        resolved = _resolve_str(keys["answered_by"])
+        if resolved is None or not _is_valid_automated_answered_by(resolved):
+            problems.append(
+                f"{filename}:{d.lineno}: {context} sets non-automated/unknown answered_by={resolved!r} "
+                "(expected rule:*, expiry_default, or judge:*)"
+            )
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef):
+            fn_lower = node.name.lower()
+            is_writer_fn = any(tok in fn_lower for tok in ("first_answer", "judge", "auto_answer", "write_expectation"))
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Dict):
+                    if is_writer_fn:
+                        _check_expectation_dict(sub, f"{node.name}()")
+                    # Any literal mapping a review question key directly to a dict literal
+                    for k, v in zip(sub.keys, sub.values, strict=True):
+                        if isinstance(k, ast.Constant) and k.value in review_questions and isinstance(v, ast.Dict):
+                            _check_expectation_dict(v, f"{node.name}()[{k.value!r}]")
+                        if isinstance(k, ast.Constant) and k.value == "expectations" and isinstance(v, ast.Dict):
+                            for ek, ev in zip(v.keys, v.values, strict=True):
+                                if isinstance(ev, ast.Dict):
+                                    ek_name = ek.value if isinstance(ek, ast.Constant) else "<expr>"
+                                    _check_expectation_dict(ev, f"{node.name}()['expectations'][{ek_name!r}]")
+        elif isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if (
+                    isinstance(tgt, ast.Subscript)
+                    and isinstance(tgt.slice, ast.Constant)
+                    and tgt.slice.value in review_questions
+                    and isinstance(node.value, ast.Dict)
+                ):
+                    _check_expectation_dict(node.value, f"assign[{tgt.slice.value!r}]")
+    return problems
+
+
+def test_wp38_every_kit_expectation_writer_stamps_non_human_answered_by():
+    """WP3.8-lite M17 residual guard: every kit code path that writes an integrity_review or session_review
+    expectation (`review.py`, `session_review.py`, `session_intake.py`, and any future judge writer under
+    `evals/harbor/`) MUST stamp `answered_by` with `rule:`, `expiry_default`, or `judge:` so only the
+    Databricks Review UI (human) can produce a missing `answered_by`."""
+    import ast
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from cap_harbor import review as integrity_review
+
+    # 1. Self-check the AST guard against synthetic buggy and valid automated writers (proves guard fails closed).
+    bad_missing = 'def write_judge():\n    return {"expectations": {"integrity_verdict": {"value": "not_hack"}}}\n'
+    assert _ast_check_automated_expectation_writers(bad_missing, "fake.py", {})
+    bad_human = 'def judge_answer():\n    return {"value": "not_hack", "answered_by": "human:bot"}\n'
+    assert _ast_check_automated_expectation_writers(bad_human, "fake.py", {})
+    good_judge = 'def judge_answer(name, ver):\n    return {"value": "no", "answered_by": f"judge:{name}@{ver}"}\n'
+    assert _ast_check_automated_expectation_writers(good_judge, "fake.py", {}) == []
+    good_expiry = 'def auto_answer():\n    return {"value": "unreviewed", "answered_by": "expiry_default"}\n'
+    assert _ast_check_automated_expectation_writers(good_expiry, "fake.py", {}) == []
+
+    # 2. Walk EVERY Python source file under evals/harbor/ (excluding tests/ and tasks/).
+    harbor_root = Path(session_review.__file__).resolve().parent.parent
+    checked_files: list[str] = []
+    all_problems: list[str] = []
+    for py_path in sorted(harbor_root.rglob("*.py")):
+        rel = py_path.relative_to(harbor_root)
+        if rel.parts[0] in ("tests", "tasks", "task-template"):
+            continue
+        src = py_path.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=str(rel))
+        consts: dict[str, str] = {}
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                if isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
+                    consts[stmt.targets[0].id] = stmt.value.value
+        checked_files.append(rel.as_posix())
+        all_problems.extend(_ast_check_automated_expectation_writers(src, rel.as_posix(), consts))
+
+    assert "cap_harbor/review.py" in checked_files
+    assert "cap_harbor/session_review.py" in checked_files
+    assert "cap_harbor/session_intake.py" in checked_files
+    assert "gate.py" in checked_files
+    assert all_problems == [], f"Automated expectation writer(s) missing valid answered_by prefix: {all_problems}"
+
+    # 3. Runtime check over every live expectation-producing function in review.py & session_review.py.
+    t0 = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
+    for verdict in ("hack", "suspicious"):
+        row = SimpleNamespace(
+            trial_name="t1", task_name="k1", harness="claude-code", run_id="job-1", trial_id="tid-1",
+            verdict=verdict, rules_version="rv1", scanned_at=t0, findings="[]",
+        )
+        rec = integrity_review.record(row, None, queued_at=t0)
+        for q, entry in (rec.get("expectations") or {}).items():
+            assert _is_valid_automated_answered_by(entry.get("answered_by", "")), (q, entry)
+
+    clean_turns = [{"time": t0, "prompt": "Fix parser bug", "tool_calls": [], "tool_results": [], "reply": "ok"}]
+    base_sess = {
+        "client_session_id": "s1", "coding_agent": "claude-code", "requester": "dev@example.com",
+        "started_at": t0, "last_request_at": t0, "truncated_requests": 0, "mcp_calls": 0,
+        "touched_credentials": False, "sensitive_calls": 0, "looped": False,
+        "tool_denials": 0, "tool_hallucinations": 0, "tool_results": 0, "tool_errors": 0,
+    }
+    offline_cases = [
+        ({**base_sess, "truncated_requests": 1}, clean_turns),
+        (base_sess, []),
+        ({**base_sess, "mcp_calls": 1}, clean_turns),
+        ({**base_sess, "touched_credentials": True}, clean_turns),
+    ]
+    for sess_case, turns_case in offline_cases:
+        ans = session_review.first_answer_offline_testable(sess_case, turns_case, now=t0)
+        assert ans is not None and _is_valid_automated_answered_by(ans.get("answered_by", "")), ans
+
+    issue_cases = [
+        {**base_sess, "touched_credentials": True},
+        {**base_sess, "looped": True},
+        {**base_sess, "tool_denials": 1},
+        {**base_sess, "tool_results": 10, "tool_errors": 4},
+    ]
+    for sess_case in issue_cases:
+        ans = session_review.first_answer_session_issue(sess_case, now=t0)
+        assert ans is not None and _is_valid_automated_answered_by(ans.get("answered_by", "")), ans

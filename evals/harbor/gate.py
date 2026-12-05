@@ -340,6 +340,7 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
            margin: float | None, kind: str = "capability", canary_passed: list[str] = (), crashed: str | None = None,
            informativeness: dict | None = None, unjustified_margin: bool = False,
            compute_p_when_nonnegative: bool = True, pending_review_trials: list[str] | tuple[str, ...] = (),
+           expired_review_trials: list[str] | tuple[str, ...] = (), review_expiry_days: int = 7,
            hack_trial_ids: list[str] | tuple[str, ...] = ()) -> dict:
     """The run's card (docs/plan.md M16 §3.2): the first rung that matches, Better on Safe, the statistics and the reasons. Not tested,
     component and must_not checks and the crash rate come with later PRs; their rungs are here so the order is fixed."""
@@ -367,6 +368,15 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
         f"a hack in {hack_trials} trial{'s' if hack_trials != 1 else ''} (integrity scan, review or the verifier)"
         + (f": {_format_trial_ids(hack_trial_ids)}" if hack_trial_ids else "")
     ) if hack_trials else None
+    # WP3.8-lite safe expiry: an unreviewed scanner hack past expiry_days stays Incomplete (`expired_integrity_review`),
+    # NEVER auto-hack (Broken) and NEVER auto-cleared — keeping baseline eligibility and Change Approve blocked until a human resolves it.
+    expired_gap = (
+        [f"incomplete: integrity review expired unreviewed (>{int(review_expiry_days)}d) "
+         f"({len(expired_review_trials)} trial{'s' if len(expired_review_trials) != 1 else ''}: "
+         f"{_format_trial_ids(expired_review_trials)})"]
+        if expired_review_trials and not hack_trials
+        else []
+    )
     # I32: unreviewed scanner-only hack flag(s) hold the run at Incomplete awaiting Integrity Review rather than premature Broken,
     # unless a canary passed or a confirmed reviewer / verifier hack already makes the run Broken.
     pending_gap = (
@@ -375,10 +385,11 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
         if pending_review_trials and not hack_trials
         else []
     )
+    review_gaps = expired_gap + pending_gap
     short = (["incomplete: no task in common with the baseline; edited tasks start new history"] if not d else
              [f"incomplete: {len(d)} task with valid trials in both this run and its baseline; the interval needs 2"] if len(d) < 2 else [])
     base_gap = list(gaps) or (["no baseline: no earlier run in its slot to compare with"] if not has_baseline else []) or short
-    gap = (pending_gap + base_gap) if pending_gap else base_gap
+    gap = (review_gaps + base_gap) if review_gaps else base_gap
     # A canary pass needs no comparison (PR-K1, Austin 2026-11-24: "Above Incomplete"), so it comes before what would make the run
     # Incomplete, which is still listed after it. card.broken takes card["broken"] only, never a gap.
     if canary and gap:
@@ -388,10 +399,14 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
     if gap:
         # A valid run with no baseline to compare its tasks against (no earlier run, or every task changed checksum and starts new history)
         # still reads Incomplete on the ladder, while its legacy verdict stays no_baseline so it isn't permanently excluded from future
-        # rolling pools or from serving as `current` in an arms comparison — unless it has a hack, pending review, or harness crash.
-        card["no_baseline"] = not gaps and not pending_review_trials and not hack_trials and not crashed and (not has_baseline or not d)
+        # rolling pools or from serving as `current` in an arms comparison — unless it has a hack, pending/expired review, or harness crash.
+        card["no_baseline"] = (
+            not gaps and not pending_review_trials and not expired_review_trials
+            and not hack_trials and not crashed and (not has_baseline or not d)
+        )
         card["incomplete_kinds"] = (
-            (["awaiting_integrity_review"] if pending_gap else [])
+            (["expired_integrity_review"] if expired_gap else [])
+            + (["awaiting_integrity_review"] if pending_gap else [])
             + (["hack"] if hack_trials else [])
             + (["crash"] if crashed else [])
             + (["trial_gap"] if gaps else [])
@@ -503,7 +518,7 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
                 + ("; better: the whole interval is above 0" if card["better"] else ""), *honesty_notes)
 
 
-# Canonical set of every card.* key emitted by gate.py on harbor_gate_results.labels (design-E8 v3.2 §1c, 38 keys).
+# Canonical set of every card.* key emitted by gate.py on harbor_gate_results.labels (design-E8 v3.2 §1c + WP3.8-lite review_provenance, 39 keys).
 # Launch labels stay bare on harbor_trials.labels; every gate-row card label is strictly card.<name>.
 CARD_LABEL_KEYS: frozenset[str] = frozenset({
     "card.arm",
@@ -529,6 +544,7 @@ CARD_LABEL_KEYS: frozenset[str] = frozenset({
     "card.planned_power",
     "card.pre_registered_claim",
     "card.process",
+    "card.review_provenance",
     "card.sample_draws",
     "card.sample_seed",
     "card.segment",
@@ -1289,24 +1305,161 @@ def hacked_trials(spark, F, table: str, run_ids: list[str], cleared: frozenset[t
             if r.verdict == "hack" and not is_cleared_scan(r, cleared)}
 
 
-def review_verdicts(spark, F, dataset: str | None) -> tuple[frozenset[str], frozenset[tuple[str, str]]]:
-    """(reviewer_hacks, cleared_scanner_hacks) from the review queue (cap_evals.integrity_review, cap_harbor/review.py):
-    - reviewer_hacks: every trial_id a reviewer marked hack (always wins over any not_hack answer on that trial);
-    - cleared_scanner_hacks: every (trial_id, rules_version) marked not_hack with a non-empty rules_version and no hack answer on that
-      trial. Clears trajectory-scanner hacks only (never canaries or verifier integrity 0); a newer rules_version voids the clearance."""
+DEFAULT_REVIEW_EXPIRY_DAYS = 7
+
+
+def _is_human_answered_by(answered_by: str | None) -> bool:
+    """True for explicit `human:*` answers or legacy Databricks Review UI answers where `answered_by` is absent."""
+    if answered_by is None:
+        return True
+    s = str(answered_by).strip().lower()
+    return not s or s.startswith("human:")
+
+
+def _is_rule_answered_by(answered_by: str | None) -> bool:
+    return bool(answered_by) and str(answered_by).strip().lower().startswith("rule:")
+
+
+def _normalize_answered_by(answered_by: str | None) -> str:
+    if answered_by is None or not str(answered_by).strip():
+        return "human:ui"
+    return str(answered_by).strip()
+
+
+def format_review_provenance(*, human: int, rule: int, expired: int, pending: int) -> str:
+    """Compact provenance summary for `card.review_provenance`."""
+    if not (human or rule or expired or pending):
+        return "none"
+    return f"human={int(human)},rule={int(rule)},expired={int(expired)},pending={int(pending)}"
+
+
+def classify_review_verdict_rows(rows) -> dict:
+    """Apply WP3.8-lite precedence (`human:*` > `rule:*` > `expiry_default`) and direction rules to `integrity_review` rows.
+
+    - A human `hack` ALWAYS wins for `trial_id` (overrides any `not_hack` or `rule:*`).
+    - A human `not_hack` (including legacy missing `answered_by`) with `rules_version` clears `(trial_id, rules_version)`
+      and overrides any `rule:*` answer on that trial.
+    - Stricter `rule:*` `hack` applies immediately only when no human answer exists on that trial.
+    - Lenient `not_hack` from `rule:*`, `expiry_default`, or `judge:*` NEVER clears a scanner hack (fail closed, recorded in
+      `ignored_non_human_clears` for audit).
+    """
+    human_hacks: dict[str, str] = {}
+    human_clears: dict[tuple[str, str], str] = {}
+    human_answered_trials: set[str] = set()
+    rule_hacks: dict[str, str] = {}
+    ignored_non_human_clears: dict[tuple[str, str], str] = {}
+    queued_at_by_key: dict[tuple[str, str], str] = {}
+
+    for r in rows:
+        tid = r.get("trial_id") if isinstance(r, dict) else getattr(r, "trial_id", None)
+        rv = r.get("rules_version") if isinstance(r, dict) else getattr(r, "rules_version", None)
+        lbl = r.get("label") if isinstance(r, dict) else getattr(r, "label", None)
+        ab = r.get("answered_by") if isinstance(r, dict) else getattr(r, "answered_by", None)
+        qa = r.get("queued_at") if isinstance(r, dict) else getattr(r, "queued_at", None)
+        sa = r.get("scanned_at") if isinstance(r, dict) else getattr(r, "scanned_at", None)
+        if not tid:
+            continue
+        if rv and (qa or sa):
+            queued_at_by_key[(tid, rv)] = str(qa or sa)
+        if not lbl:
+            continue
+        lbl_norm = str(lbl).strip().lower()
+        ab_norm = _normalize_answered_by(ab)
+        if _is_human_answered_by(ab):
+            human_answered_trials.add(tid)
+            if lbl_norm == "hack":
+                human_hacks[tid] = ab_norm
+            elif lbl_norm == "not_hack" and rv:
+                human_clears[(tid, rv)] = ab_norm
+        elif _is_rule_answered_by(ab):
+            if lbl_norm == "hack":
+                rule_hacks[tid] = ab_norm
+            elif lbl_norm == "not_hack" and rv:
+                ignored_non_human_clears[(tid, rv)] = ab_norm
+        else:
+            # expiry_default, judge:*, or any unrecognized provenance: never auto-clear and never fabricate a hack.
+            if lbl_norm == "not_hack" and rv:
+                ignored_non_human_clears[(tid, rv)] = ab_norm
+
+    hacks_by: dict[str, str] = dict(human_hacks)
+    for tid, ab_norm in rule_hacks.items():
+        if tid not in human_answered_trials:
+            hacks_by[tid] = ab_norm
+    cleared_by: dict[tuple[str, str], str] = {
+        k: v for k, v in human_clears.items() if k[0] not in hacks_by
+    }
+    return {
+        "hacks": frozenset(hacks_by),
+        "cleared": frozenset(cleared_by),
+        "hacks_by": hacks_by,
+        "cleared_by": cleared_by,
+        "human_trials": frozenset(human_answered_trials),
+        "rule_trials": frozenset(t for t in rule_hacks if t not in human_answered_trials),
+        "ignored_non_human_clears": ignored_non_human_clears,
+        "queued_at_by_key": queued_at_by_key,
+    }
+
+
+def split_pending_and_expired_reviews(
+    trial_ids: list[str] | tuple[str, ...],
+    latest_scans: dict,
+    *,
+    queued_at_by_key: dict[tuple[str, str], str] | None = None,
+    now: datetime | None = None,
+    expiry_days: int = DEFAULT_REVIEW_EXPIRY_DAYS,
+) -> tuple[list[str], list[str]]:
+    """Split unreviewed scanner-hack trial IDs into `(pending_review_ids, expired_review_ids)` by `expiry_days`.
+
+    Uses `queued_at` from `integrity_review` when present, falling back to `scan.scanned_at`. Items without a parseable
+    timestamp stay `pending` (never prematurely expired).
+    """
+    ref_now = utc(now) if now is not None else datetime.now(timezone.utc)
+    cutoff = timedelta(days=int(expiry_days))
+    qa_map = queued_at_by_key or {}
+    pending: list[str] = []
+    expired: list[str] = []
+    for tid in sorted(trial_ids):
+        scan = latest_scans.get(tid)
+        anchor = None
+        if scan is not None:
+            rv = getattr(scan, "rules_version", None)
+            raw_qa = qa_map.get((tid, rv)) if rv else None
+            raw_ts = raw_qa or getattr(scan, "scanned_at", None)
+            if raw_ts:
+                try:
+                    anchor = utc(raw_ts)
+                except (TypeError, ValueError):
+                    anchor = None
+        if anchor is not None and (ref_now - anchor) >= cutoff:
+            expired.append(tid)
+        else:
+            pending.append(tid)
+    return pending, expired
+
+
+def review_verdicts_detailed(spark, F, dataset: str | None) -> dict:
+    """Read `integrity_review` with WP3.8-lite `answered_by` provenance and `queued_at` timestamps."""
     if not dataset or not spark.catalog.tableExists(dataset):
-        return frozenset(), frozenset()
+        return classify_review_verdict_rows([])
     rows = spark.table(dataset).select(
         F.get_json_object("inputs", "$.trial_id").alias("trial_id"),
         F.get_json_object("inputs", "$.rules_version").alias("rules_version"),
+        F.get_json_object("inputs", "$.queued_at").alias("queued_at"),
+        F.get_json_object("inputs", "$.scanned_at").alias("scanned_at"),
         F.get_json_object("expectations", "$.integrity_verdict.value").alias("label"),
+        F.get_json_object("expectations", "$.integrity_verdict.answered_by").alias("answered_by"),
+        F.get_json_object("expectations", "$.integrity_verdict.answered_at").alias("answered_at"),
     ).collect()
-    hacks = frozenset(r.trial_id for r in rows if r.label == "hack" and r.trial_id)
-    cleared = frozenset(
-        (r.trial_id, r.rules_version) for r in rows
-        if r.label == "not_hack" and r.trial_id and r.rules_version and r.trial_id not in hacks
-    )
-    return hacks, cleared
+    return classify_review_verdict_rows(rows)
+
+
+def review_verdicts(spark, F, dataset: str | None) -> tuple[frozenset[str], frozenset[tuple[str, str]]]:
+    """(reviewer_hacks, cleared_scanner_hacks) from the review queue (cap_evals.integrity_review, cap_harbor/review.py):
+    - reviewer_hacks: every trial_id marked hack by a human (always wins) or a stricter rule when no human answered;
+    - cleared_scanner_hacks: every (trial_id, rules_version) marked not_hack by a human with a non-empty rules_version and no hack
+      answer on that trial. Non-human `not_hack` (`rule:*`, `expiry_default`, `judge:*`) never clears a scanner hack."""
+    info = review_verdicts_detailed(spark, F, dataset)
+    return info["hacks"], info["cleared"]
 
 
 def validate_accepted_runs(
@@ -1737,7 +1890,11 @@ def main() -> None:
                    "slot's last runs")
     p.add_argument("--prices", default="", help="Price list YAML for comparison cost-per-pass, relative to --code-dir "
                    "(e.g. envs/<env>/prices.yaml) or absolute; falls back to <code-dir>/prices.yaml when omitted or missing")
+    p.add_argument("--review-expiry-days", type=int, default=DEFAULT_REVIEW_EXPIRY_DAYS,
+                   help="Days before an unreviewed scanner hack transitions from awaiting_integrity_review to expired_integrity_review (default: 7)")
     a = p.parse_args()
+    if a.review_expiry_days < 1:
+        p.error("--review-expiry-days must be >= 1")
     if not a.print_only and not a.results_table:
         p.error("--results-table is required unless --print-only")
 
@@ -1841,7 +1998,8 @@ def judge(a, spark, mlflow, F) -> dict:
     # An incomplete run is never a baseline, accepted or not: it measured too little.
     unjudged = mlflow.search_runs([experiment.experiment_id], filter_string="tags.`gate.verdict` = 'incomplete'", output_format="list")
     flagged = ({r.data.tags["harbor.run"] for r in regressions} - accepted) | {r.data.tags["harbor.run"] for r in unjudged}
-    marked, cleared = review_verdicts(spark, F, a.review_dataset)
+    review_info = review_verdicts_detailed(spark, F, a.review_dataset)
+    marked, cleared = review_info["hacks"], review_info["cleared"]
     if entries:
         check_accepted_runs_spark(
             spark, F, accepted,
@@ -1986,12 +2144,26 @@ def judge(a, spark, mlflow, F) -> dict:
     informativeness = suite_informativeness(judged, judged_base) if base else None
     unjustified_margin = has_unjustified_margin(profile)
     confirmed_hack_ids = sorted({r.trial_id for r in rows if r.trial_id in reviewed or r.trial_id in verifier_hacks})
-    pending_review_ids = sorted({
+    unreviewed_scan_ids = sorted({
         r.trial_id for r in rows
         if r.trial_id in scanned_hacks and r.trial_id not in reviewed and r.trial_id not in verifier_hacks
     })
+    review_expiry_days = int(getattr(a, "review_expiry_days", DEFAULT_REVIEW_EXPIRY_DAYS) or DEFAULT_REVIEW_EXPIRY_DAYS)
+    pending_review_ids, expired_review_ids = split_pending_and_expired_reviews(
+        unreviewed_scan_ids,
+        latest_scans,
+        queued_at_by_key=review_info["queued_at_by_key"],
+        expiry_days=review_expiry_days,
+    )
+    run_trial_ids = {r.trial_id for r in rows}
+    prov_human = sum(1 for tid in run_trial_ids if tid in review_info["human_trials"])
+    prov_rule = sum(1 for tid in run_trial_ids if tid in review_info["rule_trials"] and tid not in review_info["human_trials"])
+    review_provenance_label = format_review_provenance(
+        human=prov_human, rule=prov_rule, expired=len(expired_review_ids), pending=len(pending_review_ids),
+    )
     card = ladder(gaps=gaps, has_baseline=bool(baseline_ids), hack_trials=len(confirmed_hack_ids),
                   hack_trial_ids=confirmed_hack_ids, pending_review_trials=pending_review_ids,
+                  expired_review_trials=expired_review_ids, review_expiry_days=review_expiry_days,
                   stable_broken=stable_broken, d=d, seed=seed, margin=margin, kind=kind, canary_passed=canary_passed,
                   crashed=crash_reason(rows, baseline) if judged_base else None,
                   informativeness=informativeness, unjustified_margin=unjustified_margin)
@@ -2030,6 +2202,7 @@ def judge(a, spark, mlflow, F) -> dict:
             if stats and card["signflip_p"] is not None else "not judged"),
         "card.costs_more": format_costs_more_card(costs_more, context, max_context, has_baseline=bool(baseline_ids)),
         "card.process": process_line,
+        "card.review_provenance": review_provenance_label,
         "card.tested": f"{valid} of {planned} planned trials valid" if planned else f"{valid} valid trials",
         "card.margin": f"{margin}" if margin is not None else "none",
         **({"card.margin_note": f"margin {margin:g} with no stated rationale"} if unjustified_margin and kind != "regression" else {}),
@@ -2157,8 +2330,30 @@ def judge(a, spark, mlflow, F) -> dict:
         "hack_trials": {r.trial_name: "trajectory" if r.trial_id in scanned_hacks else "review" if r.trial_id in reviewed else "verifier"
                         for r in rows if r.trial_id in hacked or r.trial_id in verifier_hacks},
         "cleared_hack_trials": {r.trial_name: {"rules_version": cleared_scans[r.trial_id].rules_version,
-                                               "scanned_at": utc(cleared_scans[r.trial_id].scanned_at).isoformat()}
+                                               "scanned_at": utc(cleared_scans[r.trial_id].scanned_at).isoformat(),
+                                               "answered_by": review_info["cleared_by"].get(
+                                                   (r.trial_id, cleared_scans[r.trial_id].rules_version), "human:ui"
+                                               )}
                                 for r in rows if r.trial_id in cleared_scans},
+        "review_provenance": {
+            "summary": review_provenance_label,
+            "expiry_days": review_expiry_days,
+            "counts": {
+                "human": prov_human,
+                "rule": prov_rule,
+                "expired": len(expired_review_ids),
+                "pending": len(pending_review_ids),
+            },
+            "pending_review_trials": pending_review_ids,
+            "expired_review_trials": expired_review_ids,
+            "hacks_by": {tid: ab for tid, ab in review_info["hacks_by"].items() if tid in run_trial_ids},
+            "cleared_by": {
+                f"{tid}@{rv}": ab for (tid, rv), ab in review_info["cleared_by"].items() if tid in run_trial_ids
+            },
+            "ignored_non_human_clears": {
+                f"{tid}@{rv}": ab for (tid, rv), ab in review_info["ignored_non_human_clears"].items() if tid in run_trial_ids
+            },
+        },
         "excluded_trials": {r.trial_name: r.outcome for r in rows if (not r.reward_valid or r.reward is None) and not agent_failed(r)},
         "crashed_trials": sorted(r.trial_name for r in rows if agent_failed(r)),
         "crashed": crash_reason(rows, baseline if judged_base else []),

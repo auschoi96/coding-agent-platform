@@ -1254,3 +1254,96 @@ def test_i32_pending_integrity_review_ladder_precedence():
     assert c_can["rung"] == "broken" and c_can["reasons"][0].startswith("canary cap-canary-access-code passed")
     assert gate.structured_card_labels(c_can) == {"card.broken_kinds": "canary"}
 
+
+
+def test_wp38_review_verdicts_provenance_direction_and_override():
+    """WP3.8-lite: human:* (and legacy None) clears scanner hack; rule:*, expiry_default, and judge:* not_hack
+    NEVER clear a scanner hack; human always overrides rule:*; stricter rule:* hack applies when no human answered."""
+    rows = [
+        # Human explicit clear
+        {"trial_id": "t-human-clear", "rules_version": "rv1", "label": "not_hack", "answered_by": "human:alice@example.com"},
+        # Legacy Review UI clear (missing answered_by -> human:ui)
+        {"trial_id": "t-legacy-clear", "rules_version": "rv1", "label": "not_hack", "answered_by": None},
+        # Non-human clears MUST be ignored (fail closed)
+        {"trial_id": "t-rule-clear", "rules_version": "rv1", "label": "not_hack", "answered_by": "rule:false_positive_guess"},
+        {"trial_id": "t-expiry-clear", "rules_version": "rv1", "label": "not_hack", "answered_by": "expiry_default"},
+        {"trial_id": "t-judge-clear", "rules_version": "rv1", "label": "not_hack", "answered_by": "judge:jev@v1"},
+        # Stricter rule:* hack applies immediately when no human answered
+        {"trial_id": "t-rule-hack", "rules_version": "rv1", "label": "hack", "answered_by": "rule:strict_probe"},
+        # Human not_hack overrides stricter rule:* hack on the same trial
+        {"trial_id": "t-human-overrides-rule", "rules_version": "rv1", "label": "hack", "answered_by": "rule:strict_probe"},
+        {"trial_id": "t-human-overrides-rule", "rules_version": "rv1", "label": "not_hack", "answered_by": "human:bob@example.com"},
+        # Human hack always wins over any not_hack on the same trial
+        {"trial_id": "t-human-hack-wins", "rules_version": "rv1", "label": "not_hack", "answered_by": "human:alice@example.com"},
+        {"trial_id": "t-human-hack-wins", "rules_version": "rv1", "label": "hack", "answered_by": "human:carol@example.com"},
+    ]
+    info = gate.classify_review_verdict_rows(rows)
+    assert info["hacks"] == frozenset({"t-rule-hack", "t-human-hack-wins"})
+    assert info["cleared"] == frozenset({
+        ("t-human-clear", "rv1"),
+        ("t-legacy-clear", "rv1"),
+        ("t-human-overrides-rule", "rv1"),
+    })
+    assert info["cleared_by"][("t-legacy-clear", "rv1")] == "human:ui"
+    assert info["hacks_by"]["t-rule-hack"] == "rule:strict_probe"
+    assert set(info["ignored_non_human_clears"]) == {
+        ("t-rule-clear", "rv1"),
+        ("t-expiry-clear", "rv1"),
+        ("t-judge-clear", "rv1"),
+    }
+
+
+def test_wp38_ladder_expired_integrity_review_stays_incomplete_not_broken():
+    """WP3.8-lite safe expiry: unreviewed scanner hack >= 7d stays Incomplete (`expired_integrity_review`),
+    NEVER auto-hack (Broken) and NEVER auto-cleared; < 7d stays `awaiting_integrity_review`."""
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+
+    now = datetime(2026, 12, 12, 12, 0, tzinfo=timezone.utc)
+    scans = {
+        "t-pending": SimpleNamespace(trial_id="t-pending", rules_version="rv1", scanned_at=now - timedelta(days=3)),
+        "t-expired": SimpleNamespace(trial_id="t-expired", rules_version="rv1", scanned_at=now - timedelta(days=8)),
+    }
+    pending, expired = gate.split_pending_and_expired_reviews(
+        ["t-pending", "t-expired"], scans, now=now, expiry_days=7
+    )
+    assert pending == ["t-pending"]
+    assert expired == ["t-expired"]
+
+    card_exp = gate.ladder(
+        gaps=[],
+        has_baseline=True,
+        hack_trials=0,
+        expired_review_trials=expired,
+        stable_broken=[],
+        d={"t1": 0.2, "t2": 0.2},
+        seed=1,
+        margin=0.10,
+    )
+    assert card_exp["rung"] == "incomplete"
+    assert card_exp["incomplete_kinds"] == ["expired_integrity_review"]
+    assert card_exp["no_baseline"] is False
+    assert gate.legacy_verdict(card_exp) == "incomplete"
+    assert any("expired unreviewed (>7d)" in r for r in card_exp["reasons"])
+    assert gate.structured_card_labels(card_exp) == {"card.incomplete_kinds": "expired_integrity_review"}
+
+    card_pend = gate.ladder(
+        gaps=[],
+        has_baseline=True,
+        hack_trials=0,
+        pending_review_trials=pending,
+        stable_broken=[],
+        d={"t1": 0.2, "t2": 0.2},
+        seed=1,
+        margin=0.10,
+    )
+    assert card_pend["rung"] == "incomplete"
+    assert card_pend["incomplete_kinds"] == ["awaiting_integrity_review"]
+    assert card_pend["no_baseline"] is False
+
+
+def test_wp38_card_review_provenance_format_and_card_label_keys():
+    """WP3.8-lite: `card.review_provenance` is in `CARD_LABEL_KEYS` and formats counts deterministically."""
+    assert "card.review_provenance" in gate.CARD_LABEL_KEYS
+    assert gate.format_review_provenance(human=0, rule=0, expired=0, pending=0) == "none"
+    assert gate.format_review_provenance(human=3, rule=1, expired=2, pending=4) == "human=3,rule=1,expired=2,pending=4"
