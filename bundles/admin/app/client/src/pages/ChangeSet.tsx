@@ -60,9 +60,11 @@ function actionCounts(actions: Record<string, number>): string {
 
 class ActionError extends Error {
   readonly nextAction: string | null;
-  constructor(message: string, nextAction: string | null = null) {
+  readonly status: number | null;
+  constructor(message: string, nextAction: string | null = null, status: number | null = null) {
     super(message);
     this.nextAction = nextAction;
+    this.status = status;
   }
 }
 
@@ -96,7 +98,7 @@ async function post(id: string, action: 'plan' | 'approve' | 'apply', body: obje
   const out: unknown = await r.json().catch(() => null);
   if (!r.ok) {
     const parsed = extractErrorFields(out, `HTTP ${r.status}`);
-    throw new ActionError(parsed.error, parsed.nextAction);
+    throw new ActionError(parsed.error, parsed.nextAction, r.status);
   }
   return (out ?? {}) as ActionOut;
 }
@@ -293,6 +295,11 @@ export function ChangeSetPage() {
     envelopeSha: string | null;
     nonce: number;
   } | null>(null);
+  const [approveTransientError, setApproveTransientError] = useState<{
+    error: string;
+    nextAction: string | null;
+    nonce: number;
+  } | null>(null);
   const [run, setRun] = useState<number | null>(null);
   const [runEndedWithIssue, setRunEndedWithIssue] = useState(false);
   const [verdictId, setVerdictId] = useState('');
@@ -301,6 +308,7 @@ export function ChangeSetPage() {
   const [rawOpenManual, setRawOpenManual] = useState(false);
   const rawEnvelopeRef = useRef<HTMLDetailsElement | null>(null);
   const approveRefusalRef = useRef<HTMLDivElement | null>(null);
+  const approveTransientRef = useRef<HTMLDivElement | null>(null);
   const reload = useCallback(() => setN((x) => x + 1), []);
   const openRawEnvelope = useCallback(() => {
     setRawOpenManual(true);
@@ -325,6 +333,7 @@ export function ChangeSetPage() {
     setVerdictId('');
     setVerdictTouched(false);
     setApproveRefusal(null);
+    setApproveTransientError(null);
     setProblem(null);
   }, [id]);
 
@@ -342,6 +351,15 @@ export function ChangeSetPage() {
       el.scrollIntoView?.({ behavior: 'auto', block: 'nearest' });
     }
   }, [activeApproveRefusal]);
+
+  useEffect(() => {
+    if (!approveTransientError) return;
+    const el = approveTransientRef.current;
+    if (el) {
+      el.focus();
+      el.scrollIntoView?.({ behavior: 'auto', block: 'nearest' });
+    }
+  }, [approveTransientError]);
 
   const planSummary = useMemo(
     () =>
@@ -364,6 +382,7 @@ export function ChangeSetPage() {
   const act = async (action: 'plan' | 'approve' | 'apply', body: object) => {
     setBusy(true);
     setProblem(null);
+    setApproveTransientError(null);
     if (action === 'approve' || action === 'plan') setApproveRefusal(null);
     try {
       const out = await post(id, action, body);
@@ -378,14 +397,23 @@ export function ChangeSetPage() {
       const errorMsg = e instanceof Error ? e.message : String(e);
       const actionHint = e instanceof ActionError ? e.nextAction : null;
       if (action === 'approve') {
-        setApproveRefusal((prev) => ({
-          error: errorMsg,
-          nextAction: actionHint,
-          verdictId: verdictId.trim(),
-          planRun: plan?.run ?? null,
-          envelopeSha: plan?.envelopeSha ?? null,
-          nonce: (prev?.nonce ?? 0) + 1,
-        }));
+        const isServerRefusal = e instanceof ActionError && e.status !== null && e.status >= 400 && e.status < 500;
+        if (isServerRefusal) {
+          setApproveRefusal((prev) => ({
+            error: errorMsg,
+            nextAction: actionHint,
+            verdictId: verdictId.trim(),
+            planRun: plan?.run ?? null,
+            envelopeSha: plan?.envelopeSha ?? null,
+            nonce: (prev?.nonce ?? 0) + 1,
+          }));
+        } else {
+          setApproveTransientError((prev) => ({
+            error: errorMsg,
+            nextAction: actionHint,
+            nonce: (prev?.nonce ?? 0) + 1,
+          }));
+        }
       } else {
         setProblem({
           error: errorMsg,
@@ -395,6 +423,14 @@ export function ChangeSetPage() {
     } finally {
       setBusy(false);
     }
+  };
+  const submitApprove = () => {
+    if (!plan) return;
+    void act('approve', {
+      plan_run: String(plan.run),
+      sha256: plan.envelopeSha,
+      ...(verdictId.trim() ? { verdict_id: verdictId.trim() } : {}),
+    });
   };
   const latest = approvals.filter((a) => plan && a.envelopeSha === plan.envelopeSha);
   const onlyApprover = plan?.approvers?.length === 1;
@@ -1010,6 +1046,7 @@ export function ChangeSetPage() {
                   setVerdictTouched(true);
                   setVerdictId(e.target.value);
                   setApproveRefusal(null);
+                  setApproveTransientError(null);
                 }}
                 placeholder="job-123456"
                 disabled={busy}
@@ -1025,6 +1062,35 @@ export function ChangeSetPage() {
                 approval; leave it empty to approve without one.
               </span>
             </label>
+
+            {approveTransientError && (
+              <div
+                id="approve-transient-alert"
+                ref={approveTransientRef}
+                tabIndex={-1}
+                role="alert"
+                data-testid="approve-transient-alert"
+                className="rounded-lg border border-warning/50 bg-warning-subtle/60 p-3 space-y-2 text-xs focus:outline-none focus:ring-2 focus:ring-ring"
+              >
+                <div className="font-semibold text-foreground">Couldn&apos;t reach the server</div>
+                <div className="text-muted-foreground break-words leading-relaxed">{approveTransientError.error}</div>
+                {approveTransientError.nextAction && (
+                  <div className="text-muted-foreground break-words leading-relaxed">
+                    <span className="font-semibold text-foreground">Next step:</span> {approveTransientError.nextAction}
+                  </div>
+                )}
+                <div>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={busy || can.approve !== null || !plan?.envelopeSha}
+                    onClick={submitApprove}
+                  >
+                    Try again
+                  </Button>
+                </div>
+              </div>
+            )}
 
             {/* Single Primary CTA + Secondary outline controls (strictly <= 1 Navy button on the page) */}
             <div

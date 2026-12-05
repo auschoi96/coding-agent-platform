@@ -1724,4 +1724,177 @@ describe('ChangeSetPage full applied inputs digest', () => {
       globalThis.fetch = origFetch;
     }
   });
+
+  it('M17 nit: transient Approve errors (network failure and HTTP 5xx) show "Couldn\'t reach the server" with Try again inside Checks and leave Approve enabled', async () => {
+    type TestNode = {
+      tagName?: string;
+      childNodes?: unknown[];
+      getAttribute?: (k: string) => string | null;
+      textContent?: string;
+    };
+    const walk = (root: TestNode, pred: (n: TestNode) => boolean): TestNode[] => {
+      const hits: TestNode[] = [];
+      const stack: TestNode[] = [root];
+      while (stack.length > 0) {
+        const node = stack.shift()!;
+        if (pred(node)) hits.push(node);
+        for (const c of node.childNodes ?? []) {
+          if (c && typeof c === 'object') stack.push(c as TestNode);
+        }
+      }
+      return hits;
+    };
+    const getReactProps = (node: object): Record<string, unknown> => {
+      const key = Object.keys(node).find((k) => k.startsWith('__reactProps$'));
+      expect(key).toBeDefined();
+      const desc = Object.getOwnPropertyDescriptor(node, key!);
+      const props: unknown = desc?.value;
+      return props && typeof props === 'object' ? (props as Record<string, unknown>) : {};
+    };
+
+    const transientCases: Array<{
+      kind: 'network' | '5xx';
+      firstCall: () => Promise<Response>;
+      expectedText: string;
+    }> = [
+      {
+        kind: 'network',
+        firstCall: () => Promise.reject(new TypeError('Failed to fetch')),
+        expectedText: 'Failed to fetch',
+      },
+      {
+        kind: '5xx',
+        firstCall: () =>
+          Promise.resolve(
+            new Response(JSON.stringify({ error: 'Upstream gateway timeout' }), {
+              status: 503,
+              headers: { 'Content-Type': 'application/json' },
+            })
+          ),
+        expectedText: 'Upstream gateway timeout',
+      },
+    ];
+
+    const origFetch = globalThis.fetch;
+    try {
+      for (const tc of transientCases) {
+        const changeId = `chg-transient-${tc.kind}`;
+        jsonState.clear();
+        jsonState.set(`/api/cc/change-sets/${changeId}?n=0`, {
+          data: {
+            ...BASE_DETAIL,
+            change: { ...BASE_DETAIL.change, id: changeId, note: `Transient ${tc.kind} test` },
+          },
+          loading: false,
+          error: null,
+          nextAction: null,
+        });
+        jsonState.set(`/api/cc/change-sets/${changeId}?n=1`, {
+          data: {
+            ...BASE_DETAIL,
+            change: { ...BASE_DETAIL.change, id: changeId, status: 'approved', note: `Transient ${tc.kind} test` },
+            can: { plan: null, approve: 'approved already', apply: null },
+          },
+          loading: false,
+          error: null,
+          nextAction: null,
+        });
+        jsonState.set(`/api/cc/changes/${changeId}/files`, {
+          data: { changeId, totalBytes: 0, truncatedFileList: false, files: [] },
+          loading: false,
+          error: null,
+          nextAction: null,
+        });
+
+        let callCount = 0;
+        globalThis.fetch = vi.fn<typeof fetch>(() => {
+          callCount += 1;
+          if (callCount === 1) return tc.firstCall();
+          return Promise.resolve(
+            new Response(JSON.stringify({ verdict: null }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            })
+          );
+        });
+
+        const dom = installTestDom();
+        try {
+          const mounted = mountReact(
+            <MemoryRouter initialEntries={[`/change-sets/${changeId}`]}>
+              <Routes>
+                <Route path="/change-sets/:id" element={<ChangeSetPage />} />
+              </Routes>
+            </MemoryRouter>,
+            dom.container
+          );
+          await new Promise((r) => setTimeout(r, 15));
+
+          const approveBtn = walk(
+            dom.container,
+            (n) => n.tagName === 'BUTTON' && (n.textContent ?? '').includes('Approve plan')
+          )[0];
+          if (!approveBtn) throw new Error(`missing Approve plan button for ${tc.kind}`);
+          const onClick = getReactProps(approveBtn).onClick as (() => void) | undefined;
+          onClick?.();
+          await new Promise((r) => setTimeout(r, 25));
+
+          // 1. Rendered inside Checks card as "Couldn't reach the server" (NOT "Approve refused" and NOT "Couldn't load this")
+          const checksRail = walk(
+            dom.container,
+            (n) => n.getAttribute?.('data-testid') === 'change-set-approve-panel'
+          )[0];
+          expect(checksRail, tc.kind).toBeDefined();
+          const transientAlert = walk(
+            checksRail,
+            (n) => n.getAttribute?.('data-testid') === 'approve-transient-alert'
+          )[0];
+          expect(transientAlert, tc.kind).toBeDefined();
+          expect(transientAlert?.textContent, tc.kind).toContain("Couldn't reach the server");
+          expect(transientAlert?.textContent, tc.kind).toContain(tc.expectedText);
+          expect(
+            walk(checksRail, (n) => n.getAttribute?.('data-testid') === 'approve-refusal-alert'),
+            tc.kind
+          ).toHaveLength(0);
+          expect(dom.container.textContent, tc.kind).not.toContain('Approve refused');
+          expect(dom.container.textContent, tc.kind).not.toContain("Couldn't load this");
+          expect(dom.document.activeElement, tc.kind).toBe(transientAlert);
+
+          // 2. Approve stays enabled and navy (strictly <= 1 navy button; Try again is outline)
+          const approveAfter = walk(
+            checksRail,
+            (n) => n.tagName === 'BUTTON' && (n.textContent ?? '').includes('Approve plan')
+          )[0];
+          expect(approveAfter?.getAttribute?.('data-variant'), tc.kind).toBe('default');
+          expect(approveAfter?.getAttribute?.('disabled'), tc.kind).toBeNull();
+          const tryAgainBtn = walk(
+            transientAlert,
+            (n) => n.tagName === 'BUTTON' && (n.textContent ?? '').includes('Try again')
+          )[0];
+          expect(tryAgainBtn, tc.kind).toBeDefined();
+          expect(tryAgainBtn?.getAttribute?.('data-variant'), tc.kind).toBe('outline');
+          expect(
+            walk(dom.container, (n) => n.tagName === 'BUTTON' && n.getAttribute?.('data-variant') === 'default'),
+            tc.kind
+          ).toHaveLength(1);
+
+          // 3. Clicking "Try again" retries the Approve POST and clears the transient banner
+          const retryClick = getReactProps(tryAgainBtn).onClick as (() => void) | undefined;
+          retryClick?.();
+          await new Promise((r) => setTimeout(r, 25));
+          expect(callCount, tc.kind).toBe(2);
+          expect(
+            walk(checksRail, (n) => n.getAttribute?.('data-testid') === 'approve-transient-alert'),
+            tc.kind
+          ).toHaveLength(0);
+
+          mounted.unmount();
+        } finally {
+          dom.cleanup();
+        }
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });
