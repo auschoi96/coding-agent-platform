@@ -2289,18 +2289,21 @@ def judge(a, spark, mlflow, F) -> dict:
         answers_tbl = getattr(a, "faithfulness_answers_table", None) or None
         hmac_secret_name = str(getattr(a, "faithfulness_hmac_secret", "") or "").strip()
         hmac_key = None
+        hmac_missing = not hmac_secret_name
         if hmac_secret_name:
             try:
                 hmac_key = read_hmac_secret(hmac_secret_name)
             except Exception as e:  # noqa: BLE001 - report only: surface unavailable ONLY if HMAC records exist
                 print(f"card.faithfulness hmac secret unreadable: {type(e).__name__}: {e}")
-                try:
-                    has_hmac = has_hmac_faithfulness_records(spark, F, a.faithfulness_dataset, answers_table=answers_tbl)
-                except Exception as check_err:  # noqa: BLE001 - fail honest when table check also fails
-                    print(f"card.faithfulness hmac record check failed: {type(check_err).__name__}: {check_err}")
-                    has_hmac = True
-                if has_hmac:
-                    faithfulness = UNAVAILABLE_HMAC_LABEL
+                hmac_missing = True
+        if hmac_missing:
+            try:
+                has_hmac = has_hmac_faithfulness_records(spark, F, a.faithfulness_dataset, answers_table=answers_tbl)
+            except Exception as check_err:  # noqa: BLE001 - fail honest when table check also fails
+                print(f"card.faithfulness hmac record check failed: {type(check_err).__name__}: {check_err}")
+                has_hmac = True
+            if has_hmac:
+                faithfulness = UNAVAILABLE_HMAC_LABEL
         if faithfulness is None:
             try:
                 faithfulness = label_for_measurement(

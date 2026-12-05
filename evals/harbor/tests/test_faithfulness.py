@@ -809,6 +809,50 @@ def test_gate_emits_explicit_unavailable_card_label_only_when_hmac_records_exist
     assert report_sampled["card"]["card.faithfulness"] == fa.UNAVAILABLE_HMAC_LABEL
     assert report_sampled["card"]["card.faithfulness"] == "faithfulness=unavailable:hmac_secret_missing"
 
+    # 3. Empty --faithfulness-hmac-secret (flag omitted or empty) with HMAC records present -> explicit unavailable label!
+    report_empty_flag, _ = nightly(
+        monkeypatch, capsys, tmp_path,
+        [("job-1", 0, SAME, {}), ("job-2", 1, SAME, {})],
+        faithfulness=[{"inputs": json.dumps({"sample_key": hmac_key_sample}), "expectations": "{}"}],
+        argv=(
+            "--print-only",
+            "--faithfulness-dataset", "f",
+            "--faithfulness-hmac-secret", "",
+        ),
+    )
+    assert report_empty_flag["card"]["card.faithfulness"] == fa.UNAVAILABLE_HMAC_LABEL
+
+    # 4. Pushdown check: has_hmac_faithfulness_records pushes down startswith('h1_') + limit(1) and collects <= 1 row.
+    seen_limits: list[int] = []
+    collected_lens: list[int] = []
+
+    class _TrackedFrame(Frame):
+        def select(self, *cols):
+            return _TrackedFrame(super().select(*cols).rows)
+
+        def where(self, pred):
+            return _TrackedFrame(super().where(pred).rows)
+
+        def limit(self, n: int):
+            seen_limits.append(n)
+            return _TrackedFrame(super().limit(n).rows)
+
+        def collect(self):
+            out = super().collect()
+            collected_lens.append(len(out))
+            return out
+
+    many_rows = [{"inputs": json.dumps({"sample_key": fa.sample_key(f"legacy-{i}")})} for i in range(50)] + [
+        {"inputs": json.dumps({"sample_key": fa.sample_key(f"hmac-{i}", hmac_key=b"k")})} for i in range(50)
+    ]
+    tracked_spark = SimpleNamespace(
+        catalog=SimpleNamespace(tableExists=lambda name: name == "cat.cap_evals.faithfulness_review"),
+        table=lambda _name: _TrackedFrame(many_rows),
+    )
+    assert fa.has_hmac_faithfulness_records(tracked_spark, F, "cat.cap_evals.faithfulness_review") is True
+    assert seen_limits == [1]
+    assert collected_lens == [1]
+
 
 def test_contract_v4_scrub_boundary_catches_hyphen_and_dot_joined_terms_and_preserves_ordinary_code():
     rows = [

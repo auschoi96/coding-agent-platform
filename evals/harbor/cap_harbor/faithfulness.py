@@ -150,15 +150,27 @@ def has_hmac_faithfulness_records(
     answers_table: str | None = None,
 ) -> bool:
     """True when `dataset` (`faithfulness_review`) or `answers_table` (`faithfulness_answers`) holds at least one
-    HMAC-keyed (`h1_...`) record that cannot be joined without `cap_faithfulness_hmac`. Returns False when nothing
-    has been sampled with HMAC so unsampled runs cleanly omit `card.faithfulness`."""
+    HMAC-keyed (`h1_...`) record that cannot be joined without `cap_faithfulness_hmac`. Pushes down
+    `where(startswith(sample_key, 'h1_')).limit(1)` so Spark never collects the full table."""
     if dataset and spark.catalog.tableExists(dataset):
-        rows = spark.table(dataset).select(F.get_json_object("inputs", "$.sample_key").alias("sample_key")).collect()
+        rows = (
+            spark.table(dataset)
+            .select(F.get_json_object("inputs", "$.sample_key").alias("sample_key"))
+            .where(F.col("sample_key").startswith(HMAC_KEY_PREFIX))
+            .limit(1)
+            .collect()
+        )
         if any(is_hmac_sample_key(getattr(r, "sample_key", None)) for r in rows):
             return True
     resolved_answers = answers_table if answers_table is not None else default_answers_table(dataset)
     if resolved_answers and spark.catalog.tableExists(resolved_answers):
-        rows = spark.table(resolved_answers).select(F.col("sample_key").alias("sample_key")).collect()
+        rows = (
+            spark.table(resolved_answers)
+            .select(F.col("sample_key").alias("sample_key"))
+            .where(F.col("sample_key").startswith(HMAC_KEY_PREFIX))
+            .limit(1)
+            .collect()
+        )
         if any(is_hmac_sample_key(getattr(r, "sample_key", None)) for r in rows):
             return True
     return False

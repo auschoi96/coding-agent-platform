@@ -623,6 +623,9 @@ class Col:
     def getItem(self, key):
         return Col(key, lambda r: (self.get(r) or {}).get(key))
 
+    def startswith(self, prefix):
+        return Pred(lambda r: isinstance(v := self.get(r), str) and v.startswith(prefix))
+
     def __eq__(self, value):
         return Pred(lambda r: self.get(r) == value)
 
@@ -661,6 +664,9 @@ class Frame:
                 seen.add(key)
                 out.append(r)
         return Frame(out)
+
+    def limit(self, n: int):
+        return Frame(self.rows[:n], self.columns)
 
     def collect(self):
         return [Row(**r, asDict=lambda r=r: dict(r)) for r in self.rows]
