@@ -152,6 +152,21 @@ function isTableNotFoundError(err: unknown): boolean {
   return /TABLE_OR_VIEW_NOT_FOUND|RESOURCE_DOES_NOT_EXIST|cannot be found|does not exist/i.test(msg);
 }
 
+function isMissingGroupError(err: unknown): boolean {
+  const code =
+    typeof err === 'object' &&
+    err !== null &&
+    'errorCode' in err &&
+    typeof (err as { errorCode?: unknown }).errorCode === 'string'
+      ? (err as { errorCode: string }).errorCode
+      : '';
+  if (/RESOURCE_DOES_NOT_EXIST|GROUP_NOT_FOUND|PRINCIPAL_DOES_NOT_EXIST/i.test(code)) return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return /RESOURCE_DOES_NOT_EXIST|GROUP_NOT_FOUND|PRINCIPAL_DOES_NOT_EXIST|cannot be found|does not exist|not found/i.test(
+    msg
+  );
+}
+
 /**
  * Extracts legacy human expectations written to `cap_evals.faithfulness_review.expectations`
  * (e.g. from the Databricks Reviews UI) so dual-store conflict and eligibility checks honor them.
@@ -346,9 +361,20 @@ export class OboSqlReviewStore implements ReviewStore {
     if (!this.reviewersGroup) {
       return { viewerAnsweredBy: '', isReviewer: false };
     }
-    const rows = await this.runSql('SELECT current_user() AS viewer, is_account_group_member(:group) AS is_member', {
-      group: this.reviewersGroup,
-    });
+    let rows: (string | null)[][];
+    try {
+      rows = await this.runSql('SELECT current_user() AS viewer, is_account_group_member(:group) AS is_member', {
+        group: this.reviewersGroup,
+      });
+    } catch (err) {
+      // Hardening (4c 10:13Z): if is_account_group_member(:group) throws RESOURCE_DOES_NOT_EXIST
+      // (group does not exist yet before Release Y apply), fail closed as not_reviewer (403),
+      // never "Review tables are not initialized..." or leaking raw backend messages on answer/skip.
+      if (isMissingGroupError(err)) {
+        return { viewerAnsweredBy: '', isReviewer: false };
+      }
+      throw err;
+    }
     const rawUser = (rows[0]?.[0] ?? '').trim();
     if (!rawUser || SP_UUID_RE.test(rawUser)) {
       return { viewerAnsweredBy: '', isReviewer: false };

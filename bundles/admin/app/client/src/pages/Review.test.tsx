@@ -281,9 +281,10 @@ describe('ReviewPage (4-level scale, K1, S2, S3, S4, §4.2, §4.3, §5)', () => 
       expect(dom.container.textContent).toContain('Would you accept each change?');
       expect(dom.container.textContent).toContain('3 reviews, about 15 minutes');
       expect(dom.container.textContent).toContain('This week: 7 of 30 done (team)');
-      expect(findByTestId(dom.container, 'review-start-blinding-help')?.textContent).toContain(
-        'no workspace admins, eval readers, or review-key secret owner'
-      );
+      // 4c S1 (10:13Z): never print <...> placeholder text or admin-role blinding hints on the reviewer Start screen
+      expect(dom.container.textContent).not.toContain('<');
+      expect(dom.container.textContent).not.toContain('eval readers');
+      expect(dom.container.textContent).not.toContain('secret owner');
 
       // Start sitting
       clickNode(startBtn);
@@ -502,22 +503,19 @@ describe('ReviewPage (4-level scale, K1, S2, S3, S4, §4.2, §4.3, §5)', () => 
       expect(findByTestId(dom1.container, 'review-loading')).not.toBeNull();
       expect(dom1.container.textContent).not.toContain('0 of 5');
       await flushMicrotasks();
-      expect(findByTestId(dom1.container, 'review-not-reviewer')?.textContent).toContain(
-        "You aren't a reviewer for this kit. Ask ops-admin@example.invalid to add you."
-      );
-      expect(findByTestId(dom1.container, 'review-blinding-note')?.textContent).toContain(
-        'cap-reviewers-<workspace_id>-<env>'
-      );
-      expect(findByTestId(dom1.container, 'review-blinding-note')?.textContent).toContain(
-        'no workspace admins, eval readers, or review-key secret owner'
-      );
+      const notRevText1 = findByTestId(dom1.container, 'review-not-reviewer')?.textContent ?? '';
+      expect(notRevText1).toContain("You aren't a reviewer for this kit. Ask ops-admin@example.invalid to add you.");
+      // 4c S1 (10:13Z): show only the first sentence on not_reviewer; omit group name when server didn't send one; zero <...> placeholders
+      expect(notRevText1).not.toContain('cap-reviewers');
+      expect(notRevText1).not.toContain('<');
+      expect(notRevText1).not.toContain('eval readers');
       expect(dom1.container.textContent).not.toContain('403');
     } finally {
       m1.unmount();
       dom1.cleanup();
     }
 
-    // 1b. Not a reviewer with explicit reviewersGroup names cap-reviewers-<ws>-<env>
+    // 1b. Not a reviewer with explicit reviewersGroup names cap-reviewers-<ws>-<env> in the single sentence, with zero <...> placeholders
     globalThis.fetch = vi.fn(() =>
       Promise.resolve(
         makeJsonResponse(403, {
@@ -536,10 +534,13 @@ describe('ReviewPage (4-level scale, K1, S2, S3, S4, §4.2, §4.3, §5)', () => 
     );
     try {
       await flushMicrotasks();
-      expect(findByTestId(dom1b.container, 'review-not-reviewer')?.textContent).toContain(
+      const notRevText1b = findByTestId(dom1b.container, 'review-not-reviewer')?.textContent ?? '';
+      expect(notRevText1b).toContain(
         "You aren't a reviewer for this kit. Ask your Command Center admin to add you to cap-reviewers-123456-kit."
       );
-      expect(findByTestId(dom1b.container, 'review-blinding-note')?.textContent).toContain('cap-reviewers-123456-kit');
+      expect(notRevText1b).not.toContain('<');
+      expect(notRevText1b).not.toContain('eval readers');
+      expect(notRevText1b).not.toContain('secret owner');
     } finally {
       m1b.unmount();
       dom1b.cleanup();

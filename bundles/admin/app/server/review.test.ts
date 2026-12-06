@@ -1285,6 +1285,58 @@ describe('M3 Contract v4.1 (SP-only faithfulness_item_meta, fail-closed), S2 rev
     expect(closedSitting.body.reason).toBe('not_reviewer');
   });
 
+  it('4c hardening (10:13Z): thrown RESOURCE_DOES_NOT_EXIST from is_account_group_member maps cleanly to 403 not_reviewer on sitting/answer/skip and isReviewer: false on summary (zero raw backend message)', async () => {
+    let spCalls = 0;
+    const { app, invoke } = createMockApp();
+    registerReviewRoutes(app, passthroughAsUser, TEST_ENV, {
+      runSql: (stmt) => {
+        if (stmt.includes('is_account_group_member')) {
+          const err = new Error('RESOURCE_DOES_NOT_EXIST: Group cap-reviewers-123456-kit does not exist in account');
+          (err as Error & { errorCode?: string }).errorCode = 'RESOURCE_DOES_NOT_EXIST';
+          return Promise.reject(err);
+        }
+        throw new Error(`Unexpected OBO SQL after missing group: ${stmt}`);
+      },
+      spRunSql: () => {
+        spCalls += 1;
+        return Promise.resolve([]);
+      },
+    });
+
+    const summary = await invoke<ReviewSummaryResponse>('GET', '/api/cc/review/summary');
+    expect(summary.status).toBe(200);
+    expect(summary.body.isReviewer).toBe(false);
+    expect(summary.body.pendingForViewer).toBe(0);
+    expect(summary.body.unassignedPending).toBe(0);
+
+    const sitting = await invoke<{ reason?: string; reviewersGroup?: string; error?: string }>(
+      'GET',
+      '/api/cc/review/sitting'
+    );
+    expect(sitting.status).toBe(403);
+    expect(sitting.body.reason).toBe('not_reviewer');
+    expect(sitting.body.reviewersGroup).toBe('cap-reviewers-123456-kit');
+    expect(JSON.stringify(sitting.body)).not.toContain('RESOURCE_DOES_NOT_EXIST');
+    expect(JSON.stringify(sitting.body)).not.toContain('Review tables are not initialized');
+
+    const answer = await invoke<{ reason?: string; error?: string }>('POST', '/api/cc/review/answer', {
+      headers: VALID_ANSWER_HEADERS,
+      body: { sittingId: 'sit_1', itemId: 'item_1', value: 'as_is', secondsOnItem: 10 },
+    });
+    expect(answer.status).toBe(403);
+    expect(answer.body.reason).toBe('not_reviewer');
+    expect(JSON.stringify(answer.body)).not.toContain('RESOURCE_DOES_NOT_EXIST');
+
+    const skip = await invoke<{ reason?: string; error?: string }>('POST', '/api/cc/review/skip', {
+      headers: VALID_SKIP_HEADERS,
+      body: { sittingId: 'sit_1', itemId: 'item_1', reason: 'too_large' },
+    });
+    expect(skip.status).toBe(403);
+    expect(skip.body.reason).toBe('not_reviewer');
+    expect(JSON.stringify(skip.body)).not.toContain('RESOURCE_DOES_NOT_EXIST');
+    expect(spCalls).toBe(0);
+  });
+
   it('S3: week.done and measuredSecondsHistory count DISTINCT items (not Back-edit or second-reviewer events)', async () => {
     const nowMs = Date.parse('2026-12-05T09:00:00Z');
     const items: InternalReviewItem[] = [];

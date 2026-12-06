@@ -544,4 +544,50 @@ describe('OboSqlReviewStore dedicated cap-reviewers group enforcement', () => {
     expect(oboStmts.every((s) => s.includes('is_account_group_member'))).toBe(true);
     expect(spCalls).toBe(0);
   });
+
+  it('4c hardening: maps thrown RESOURCE_DOES_NOT_EXIST on is_account_group_member to not_reviewer across read/answer/skip', async () => {
+    const store = new OboSqlReviewStore({
+      catalog: 'prod_cat',
+      warehouse: 'wh_evals_001',
+      reviewersGroup: 'cap-reviewers-123456-kit',
+      adminContact: 'admin@example.invalid',
+      runSql: (stmt) => {
+        if (stmt.includes('is_account_group_member')) {
+          const err = new Error('RESOURCE_DOES_NOT_EXIST: Group cap-reviewers-123456-kit does not exist');
+          (err as Error & { errorCode?: string }).errorCode = 'RESOURCE_DOES_NOT_EXIST';
+          return Promise.reject(err);
+        }
+        throw new Error(`Unexpected SQL: ${stmt}`);
+      },
+      spRunSql: () => Promise.resolve([]),
+      now: () => FIXED_NOW,
+    });
+
+    const expected = {
+      ok: false,
+      reason: 'not_reviewer',
+      ask: 'admin@example.invalid',
+      reviewersGroup: 'cap-reviewers-123456-kit',
+    };
+    expect(await store.loadQueueSnapshot('faithfulness-review')).toEqual(expected);
+    expect(
+      await store.saveAnswer({
+        sittingId: 'sit_1',
+        queue: 'faithfulness-review',
+        itemId: 'sample_key_001',
+        value: 'as_is',
+        reasons: [],
+        note: null,
+        secondsOnItem: 12,
+      })
+    ).toEqual(expected);
+    expect(
+      await store.saveSkip({
+        sittingId: 'sit_1',
+        queue: 'faithfulness-review',
+        itemId: 'sample_key_001',
+        reason: 'too_large',
+      })
+    ).toEqual(expected);
+  });
 });

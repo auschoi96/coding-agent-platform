@@ -730,14 +730,6 @@ export function ReviewPage() {
             ) : null}
             .
           </p>
-          <p className="text-xs text-muted-foreground" data-testid="review-blinding-note">
-            Blind review uses the dedicated reviewers group (
-            <code className="font-mono">
-              {escapeInvisibleChars(notReviewerGroup ?? 'cap-reviewers-<workspace_id>-<env>')}
-            </code>
-            ). Strict blinding needs a reviewers group with no workspace admins, eval readers, or review-key secret
-            owner.
-          </p>
           <div>
             <Link to="/" className="text-xs font-medium text-link underline-offset-4 hover:underline">
               Back to Home
@@ -853,12 +845,6 @@ export function ReviewPage() {
 
           <p className="text-xs text-muted-foreground" data-testid="review-week-progress">
             This week: {count(sitting.week.done)} of {count(sitting.week.target)} done (team)
-          </p>
-
-          <p className="text-xs text-muted-foreground" data-testid="review-start-blinding-help">
-            Strict blinding needs a dedicated reviewers group (
-            <code className="font-mono">cap-reviewers-&lt;workspace_id&gt;-&lt;env&gt;</code>) with no workspace admins,
-            eval readers, or review-key secret owner.
           </p>
         </section>
       </div>
