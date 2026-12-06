@@ -409,7 +409,7 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
         else []
     )
     escape_unchecked_gap = (
-        ["incomplete: live-escape check not possible yet; re-gate later"]
+        ["incomplete: live-escape or calls-view check not possible yet (the gateway request logs or the calls view hadn't caught up); re-gate later"]
         if mcp_escape_unchecked
         else []
     )
@@ -2412,10 +2412,21 @@ def judge(a, spark, mlflow, F) -> dict:
             else:
                 escape_rows = None
                 escape_unchecked = True
-            # S-F: only compare against gateway-recorded trial MCP calls when M2's watermark confirms the
-            # gateway feed is fresh past window_end; otherwise leave it at `mcp_escape_unchecked` (not false divergent).
+            # S-F & SF-2: only compare against gateway-recorded trial MCP calls when M2's watermark confirms
+            # the gateway feed is fresh past window_end, scoped to each trial's replayed servers so live
+            # calls to legitimately non-replayed servers never read as divergence.
             if not escape_unchecked and getattr(a, "mcp_calls_table", "") and spark is not None:
-                gateway_multisets = fetch_gateway_trial_call_multisets(spark, a.mcp_calls_table, all_mcp_rows)
+                replay_servers_by_trial = {
+                    r.trial_id: sorted(r.replayed_servers)
+                    for r in cand_replay + base_replay
+                    if r.trial_id and r.replayed_servers
+                }
+                gateway_multisets = fetch_gateway_trial_call_multisets(
+                    spark,
+                    a.mcp_calls_table,
+                    all_mcp_rows,
+                    replay_servers_by_trial=replay_servers_by_trial,
+                )
                 cand_replay = read_run_replay_records(
                     vol_root, a.run_id, cand_rows_for_mcp, arm_name=cand_arm_name,
                     gateway_multisets=gateway_multisets, cassettes_dir=cassettes_dir,

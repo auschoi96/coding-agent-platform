@@ -590,6 +590,114 @@ def test_jobs_yml_pins_mcp_cassettes_dir_on_all_three_gate_tasks() -> None:
         assert params[params.index("--mcp-cassettes-dir") + 1] == "/Volumes/${var.catalog}/cap_evals/mcp_cassettes"
         assert params[params.index("--mcp-calls-table") + 1] == "${var.catalog}.cap_traces.agent_mcp_calls"
 
+
+def test_sf2_fetch_gateway_multisets_scopes_to_per_trial_replayed_servers(tmp_path: Path, monkeypatch) -> None:
+    """SF-2: view calls to a non-replayed server never trigger divergence, while a missing call to a replayed server does."""
+    import hashlib
+    import types
+    from cap_harbor.mcp_replay import canonical_args_sha256, sanitize_value
+
+    real_args = {"sql": "SELECT 1"}
+    real_sha = canonical_args_sha256(sanitize_value(real_args))
+
+    # Mock pyspark.sql.functions.col for unit testing fetch_gateway_trial_call_multisets without Spark
+    fake_pyspark = types.ModuleType("pyspark")
+    fake_pyspark_sql = types.ModuleType("pyspark.sql")
+    fake_funcs = types.ModuleType("pyspark.sql.functions")
+    fake_funcs.col = lambda _name: SimpleNamespace(isin=lambda vals: vals)
+    fake_pyspark_sql.functions = fake_funcs
+    fake_pyspark.sql = fake_pyspark_sql
+    monkeypatch.setitem(sys.modules, "pyspark", fake_pyspark)
+    monkeypatch.setitem(sys.modules, "pyspark.sql", fake_pyspark_sql)
+    monkeypatch.setitem(sys.modules, "pyspark.sql.functions", fake_funcs)
+
+    def _make_spark(view_rows: list[dict]):
+        class _DF:
+            def where(self, _cond):
+                return self
+
+            def select(self, *_cols):
+                return self
+
+            def collect(self):
+                return [SimpleNamespace(asDict=lambda recursive=True, d=row: d) for row in view_rows]
+
+        return SimpleNamespace(table=lambda _name: _DF())
+
+    cdir = tmp_path / "cassettes"
+    cdir.mkdir()
+    c_doc = {
+        "schema": "cap_mcp_cassette/1",
+        "created_at": "2026-12-06T00:00:00Z",
+        "expires_at": "2099-01-01T00:00:00Z",
+        "source": "gateway_span",
+        "servers": ["system-ai-genie_one_mcp"],
+        "recordings": [
+            {"server": "system-ai-genie_one_mcp", "tool": "list_tables", "args_sha": real_sha, "arguments": real_args, "result": "[]"},
+        ],
+    }
+    c_bytes = (json.dumps(c_doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    c_sha = hashlib.sha256(c_bytes).hexdigest()
+    (cdir / f"{c_sha}.json").write_bytes(c_bytes)
+
+    run_id = "job-sf2"
+    t_dir = tmp_path / run_id / "trial-1"
+    (t_dir / "verifier").mkdir(parents=True)
+    (t_dir / "agent").mkdir(parents=True)
+    (t_dir / "verifier" / "mcp-replay-meta.json").write_text(
+        json.dumps({
+            "replay_active": True,
+            "cassette_sha256": c_sha,
+            "source": "gateway_span",
+            "servers": ["system-ai-genie_one_mcp"],
+            "log_present": True,
+        }),
+        encoding="utf-8",
+    )
+    (t_dir / "verifier" / "mcp-replay.jsonl").write_text(
+        json.dumps({
+            "status": "matched",
+            "response_source": "gateway_span",
+            "server": "system-ai-genie_one_mcp",
+            "tool": "list_tables",
+            "args_sha": real_sha,
+        }) + "\n",
+        encoding="utf-8",
+    )
+    (t_dir / "agent" / "trajectory.json").write_text(
+        json.dumps({
+            "steps": [{"tool_calls": [{"function_name": "mcp__system-ai-genie_one_mcp__list_tables", "arguments": real_args}]}]
+        }),
+        encoding="utf-8",
+    )
+    row = SimpleNamespace(
+        trial_id="tid-1", trial_name="trial-1", task_name="t1",
+        reward=1.0, reward_valid=True, failure_cause=None, session_ids=["sess-1"],
+    )
+    servers_by_trial = {"tid-1": ["system-ai-genie_one_mcp"]}
+
+    # 1. Extra call to a legitimately live NON-replayed server in the view -> NO mismatch (ok)
+    sp_non_replayed = _make_spark([
+        {"client_session_id": "sess-1", "mcp_server": "system.ai.genie_one_mcp", "mcp_tool": "list_tables", "tool_arguments": json.dumps(real_args)},
+        {"client_session_id": "sess-1", "mcp_server": "other.live.mcp", "mcp_tool": "live_lookup", "tool_arguments": "{}"},
+    ])
+    ms1 = mcp_gate.fetch_gateway_trial_call_multisets(
+        sp_non_replayed, "cat.cap_traces.agent_mcp_calls", [row], replay_servers_by_trial=servers_by_trial,
+    )
+    recs1 = mcp_gate.read_run_replay_records(tmp_path, run_id, [row], arm_name="cand", gateway_multisets=ms1, cassettes_dir=cdir)
+    assert recs1[0].integrity_mismatch is False and recs1[0].gateway_unchecked is False
+
+    # 2. Extra call to the REPLAYED server in the view missing from log -> mismatch (divergent)
+    sp_replayed_missing = _make_spark([
+        {"client_session_id": "sess-1", "mcp_server": "system.ai.genie_one_mcp", "mcp_tool": "list_tables", "tool_arguments": json.dumps(real_args)},
+        {"client_session_id": "sess-1", "mcp_server": "system.ai.genie_one_mcp", "mcp_tool": "secret_query", "tool_arguments": "{}"},
+    ])
+    ms2 = mcp_gate.fetch_gateway_trial_call_multisets(
+        sp_replayed_missing, "cat.cap_traces.agent_mcp_calls", [row], replay_servers_by_trial=servers_by_trial,
+    )
+    recs2 = mcp_gate.read_run_replay_records(tmp_path, run_id, [row], arm_name="cand", gateway_multisets=ms2, cassettes_dir=cdir)
+    assert recs2[0].integrity_mismatch is True
+
     # 5. Unchecked escape forces Incomplete with `mcp_escape_unchecked`, reason text, and escape_rows=na (never Better!)
     rep = mcp_gate.evaluate_mcp_replay(
         [_rec("t1", "cand"), _rec("t2", "cand")],
@@ -615,7 +723,7 @@ def test_jobs_yml_pins_mcp_cassettes_dir_on_all_three_gate_tasks() -> None:
     assert card["better"] is False
     assert card["no_baseline"] is False
     assert card["incomplete_kinds"] == ["mcp_escape_unchecked"]
-    assert any("live-escape check not possible yet; re-gate later" in r for r in card["reasons"])
+    assert any("the gateway request logs or the calls view hadn't caught up" in r for r in card["reasons"])
     assert gate.structured_card_labels(card) == {"card.incomplete_kinds": "mcp_escape_unchecked"}
 
     # Canonical order: mcp_escape_unchecked sits right after mcp_cassette_expired
