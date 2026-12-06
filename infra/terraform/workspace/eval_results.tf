@@ -1398,7 +1398,9 @@ resource "databricks_grant" "faithfulness_answers_readers" {
 
 # WP3.2 TF-managed view of human review answers for judge evaluation (audit split fail-closed).
 # Managed by Terraform (never runtime CREATE OR REPLACE VIEW by cap-eval) so remove mode and drift
-# checks see it.
+# checks see it. Lazy MLflow evaluation datasets (integrity_review, session_review, faithfulness_review)
+# are created on first job run and cannot be referenced in static Terraform views; faithfulness.py merges
+# both stores at read time. label_split defaults fail-closed to 'audit'.
 resource "databricks_sql_table" "judge_labels" {
   catalog_name    = local.kit.catalog
   schema_name     = "cap_evals"

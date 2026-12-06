@@ -1,7 +1,3 @@
--- WP3.2 TF-managed view of human review answers for judge evaluation (audit split fail-closed).
--- Lazy MLflow evaluation datasets (integrity_review, session_review, faithfulness_review) are created on first job run
--- and cannot be referenced in static Terraform views (main.tf); faithfulness.py merges both stores at read time.
--- label_split defaults fail-closed to 'audit' so human audit labels never leak into an alignment set.
 SELECT
   'faithfulness_answers' AS source_dataset,
   sample_key AS record_ref,

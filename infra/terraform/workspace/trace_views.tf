@@ -50,6 +50,9 @@ resource "databricks_sql_table" "agent_turns" {
   depends_on      = [databricks_grant.traces_ci, databricks_sql_table.gateway_requests]
 }
 
+# Note: the primary gateway-span join is unproven live where unity_gateway_otel_spans does not yet emit MCP tool-call
+# attributes (gen_ai.tool.name, databricks.uc_service_type='mcp_service', etc.); in that case calls fall through to
+# echo_only/echo. Workspace isolation is enforced via cap_obs.gateway_requests (WHERE workspace_id = '<workspace_id>').
 resource "databricks_sql_table" "agent_mcp_calls" {
   catalog_name    = local.kit.catalog
   schema_name     = "cap_traces"
