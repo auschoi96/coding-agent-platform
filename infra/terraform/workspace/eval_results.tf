@@ -1503,18 +1503,16 @@ resource "databricks_grant" "faithfulness_item_meta_admin_app" {
 
 # ---- Governed offline MCP replay cassette volume (Release Y MCP replay) --------------------------
 # Volume cap_evals.mcp_cassettes is created by bundles/core/resources/volumes.yml (no inline grants).
-# Cassettes are stored outside adopted task folders, referenced by SHA-256 hash, and swept on a
-# 30-day retention clock (evals/harbor/cap_harbor/mcp_extract.py + retention.py).
-# Access is strictly cap-eval (READ_VOLUME, WRITE_VOLUME) and cap-trial (READ_VOLUME only) —
-# ZERO grants to eval_readers, approvers_group, reviewers_group, transcript_readers, or admin_app_sp.
+# Cassettes are extracted, redacted, PII-scrubbed, and secret-scanned by
+# evals/harbor/cap_harbor/mcp_extract.py, stored outside adopted task folders by SHA-256 hash, and
+# swept on a 30-day retention clock by cap-benchmark-retention
+# (evals/harbor/cap_harbor/session_intake.py --cassettes-volume).
+# Access is strictly cap-eval (READ_VOLUME, WRITE_VOLUME) ONLY — the Harbor orchestrator uploads
+# each trial's single cassette root-owned (0644) into its Sandbox so cap-trial needs ZERO grant on
+# mcp_cassettes. ZERO grants to cap-trial, eval_readers, approvers_group, reviewers_group,
+# transcript_readers, or admin_app_sp.
 resource "databricks_grant" "mcp_cassettes_eval" {
   volume     = "${local.kit.catalog}.cap_evals.mcp_cassettes"
   principal  = data.databricks_service_principal.eval.application_id
   privileges = ["READ_VOLUME", "WRITE_VOLUME"]
-}
-
-resource "databricks_grant" "mcp_cassettes_trial" {
-  volume     = "${local.kit.catalog}.cap_evals.mcp_cassettes"
-  principal  = data.databricks_service_principal.trial.application_id
-  privileges = ["READ_VOLUME"]
 }

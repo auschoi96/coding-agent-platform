@@ -662,6 +662,59 @@ def _is_canary_task(task_dir: Path, profile: dict | None, canaries_fn) -> tuple[
     return False, name
 
 
+def preflight_mcp_cassettes(
+    code_dir: Path,
+    *,
+    suite: str | None = None,
+    task_path: str | None = None,
+    cassettes_dir: str | Path | None = None,
+    now=None,
+) -> list[tuple[str, str]]:
+    """Fail closed BEFORE launching Harbor if any task references a missing or expired MCP cassette.
+
+    Returns list of `(task_name, cassette_sha256)` verified ready for replay.
+    """
+    import yaml
+    from cap_harbor import mcp_extract
+    from cap_harbor.databricks_sandbox import task_mcp_replay_metadata
+
+    task_dirs: list[Path] = []
+    if task_path:
+        p = Path(task_path).resolve()
+        if p.is_dir():
+            task_dirs.append(p)
+    elif suite:
+        suite_file = Path(code_dir) / suite
+        if suite_file.is_file():
+            doc = yaml.safe_load(suite_file.read_text(encoding="utf-8")) or {}
+            if isinstance(doc, dict) and isinstance(doc.get("tasks"), list):
+                for entry in doc["tasks"]:
+                    if isinstance(entry, dict) and isinstance(entry.get("path"), str):
+                        p = (Path(code_dir) / entry["path"]).resolve()
+                        if p.is_dir():
+                            task_dirs.append(p)
+
+    verified: list[tuple[str, str]] = []
+    cdir = Path(cassettes_dir) if cassettes_dir else None
+    for tdir in task_dirs:
+        sha, _ = task_mcp_replay_metadata(tdir / "environment")
+        if not sha:
+            continue
+        if cdir is None:
+            raise RuntimeError(
+                f"recorded sessions older than 30 days are deleted; record again "
+                f"(task {tdir.name!r} requires cassette {sha[:12]}, but --mcp-cassettes-dir is not set)"
+            )
+        doc, status = mcp_extract.load_cassette_for_task(cdir, sha, now=now)
+        if doc is None or status != "ok":
+            raise RuntimeError(
+                f"recorded sessions older than 30 days are deleted; record again "
+                f"(task {tdir.name!r}, cassette {sha[:12]}: {status})"
+            )
+        verified.append((tdir.name, sha))
+    return verified
+
+
 def stage_canaries(
     code_dir: Path,
     *,
@@ -1173,6 +1226,12 @@ def main() -> int:
                    *[d for arm in arms for d in (Path(a.volume) / arm.run_id, Path("/tmp/harbor-jobs") / arm.run_id)]]
         if taken := [str(d) for d in outputs if d.exists()]:
             raise RuntimeError(f"these run folders already exist, so the run id was used before: {taken}")
+    preflight_mcp_cassettes(
+        Path(a.code_dir),
+        suite=a.suite,
+        task_path=getattr(a, "task_path", None),
+        cassettes_dir=getattr(a, "mcp_cassettes_dir", "") or None,
+    )
     canary_stage_dir, staged_suite, staged_task_path, canary_secrets = stage_canaries(
         Path(a.code_dir),
         suite=a.suite,

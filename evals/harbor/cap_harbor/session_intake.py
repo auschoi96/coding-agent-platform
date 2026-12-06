@@ -1486,20 +1486,33 @@ def main(argv: list[str] | None = None) -> None:
 
     if not a.table:
         p.error("--table is required when --ingest is not set")
-    from pyspark.sql import SparkSession
+    import sys
 
-    spark = SparkSession.builder.getOrCreate()
-    spark.conf.set("spark.sql.session.timeZone", "UTC")
-    ids = purge_table_expired(spark, Path(a.volume), a.table, dry_run=a.dry_run)
     prefix = "dry-run" if a.dry_run else "purged"
-    suffix = f": {', '.join(ids)}" if ids else ""
-    print(f"{prefix}: {len(ids)} expired examples{suffix}")
-    if a.cassettes_volume:
-        from cap_harbor import mcp_extract
+    errors: list[Exception] = []
+    try:
+        from pyspark.sql import SparkSession
 
-        purged_cassettes = mcp_extract.purge_expired_cassettes(Path(a.cassettes_volume), dry_run=a.dry_run)
-        csuffix = f": {', '.join(c[:12] for c in purged_cassettes)}" if purged_cassettes else ""
-        print(f"{prefix}: {len(purged_cassettes)} expired mcp cassettes{csuffix}")
+        spark = SparkSession.builder.getOrCreate()
+        spark.conf.set("spark.sql.session.timeZone", "UTC")
+        ids = purge_table_expired(spark, Path(a.volume), a.table, dry_run=a.dry_run)
+        suffix = f": {', '.join(ids)}" if ids else ""
+        print(f"{prefix}: {len(ids)} expired examples{suffix}")
+    except Exception as exc:  # noqa: BLE001 - isolate benchmark purge failure so cassette purge still runs
+        print(f"error: benchmark example purge failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        errors.append(exc)
+    if a.cassettes_volume:
+        try:
+            from cap_harbor import mcp_extract
+
+            purged_cassettes = mcp_extract.purge_expired_cassettes(Path(a.cassettes_volume), dry_run=a.dry_run)
+            csuffix = f": {', '.join(c[:12] for c in purged_cassettes)}" if purged_cassettes else ""
+            print(f"{prefix}: {len(purged_cassettes)} expired mcp cassettes{csuffix}")
+        except Exception as exc:  # noqa: BLE001 - isolate cassette purge failure
+            print(f"error: mcp cassette purge failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+            errors.append(exc)
+    if errors:
+        raise errors[0]
 
 
 if __name__ == "__main__":

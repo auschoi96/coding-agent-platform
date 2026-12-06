@@ -3,12 +3,22 @@
 from __future__ import annotations
 
 import json
+import os
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 import pytest
+import yaml
 
-from cap_harbor import mcp_extract
+from cap_harbor import integrity, mcp_extract, mcp_replay, results, session_intake
+
+REPO = Path(__file__).resolve().parents[3]
+EVALS_DIR = Path(__file__).resolve().parents[1]
+if str(EVALS_DIR) not in sys.path:
+    sys.path.insert(0, str(EVALS_DIR))
+import harbor_job  # noqa: E402
 
 
 def _clean_scanner(_text: str) -> list[str]:
@@ -25,8 +35,10 @@ def _row(
     response_source: str = "gateway_span",
     sensitive: bool = False,
     echo_error: bool = False,
+    read_only_hint: bool | None = True,
+    annotations: dict | None = None,
 ) -> dict:
-    return {
+    row = {
         "mcp_server": server,
         "mcp_tool": tool,
         "tool_arguments": args,
@@ -36,6 +48,11 @@ def _row(
         "sensitive": sensitive,
         "echo_error": echo_error,
     }
+    if read_only_hint is not None:
+        row["read_only_hint"] = read_only_hint
+    if annotations is not None:
+        row["annotations"] = annotations
+    return row
 
 
 def test_extract_cassette_supports_gateway_span_echo_and_mixed_and_excludes_writes_and_bad_joins(tmp_path: Path) -> None:
@@ -60,7 +77,7 @@ def test_extract_cassette_supports_gateway_span_echo_and_mixed_and_excludes_writ
     )
     assert res.source == "mixed"
     assert res.kept_calls == 2
-    assert res.servers == ("local-docs-mcp", "system.ai.genie_one_mcp")
+    assert res.servers == ("local-docs-mcp", "system-ai-genie_one_mcp")
     assert res.excluded_counts["mutating_tool"] == 2
     assert res.excluded_counts["sensitive"] == 1
     assert res.excluded_counts["ambiguous"] == 1
@@ -155,3 +172,143 @@ def test_load_cassette_detects_tampering_and_purge_expired_cassettes_sweeps_30d(
     res_fresh.cassette_path.write_text('{"tampered": true}\n', encoding="utf-8")
     with pytest.raises(ValueError, match="cassette integrity mismatch"):
         mcp_extract.load_cassette_for_task(tmp_path, res_fresh.cassette_sha256, now=t_sweep)
+
+
+def test_extract_requires_read_only_hint_and_denies_camelcase_and_extra_mutating_verbs(tmp_path: Path) -> None:
+    mutating_names = [
+        "createIssue",
+        "deleteBranch",
+        "postMessage",
+        "sendMessage",
+        "addComment",
+        "updateRecord",
+        "push_files",
+        "fork_repository",
+        "close_issue",
+        "assign_issue",
+        "upload_file",
+        "import_data",
+        "commit_changes",
+        "execute_sql",
+        "run_query",
+    ]
+    for name in mutating_names:
+        assert mcp_extract.is_mutating_tool(name), f"expected {name!r} to be flagged as mutating"
+
+    rows = [
+        # Missing or False readOnlyHint -> dropped (fail closed)
+        _row(tool="get_ticket", read_only_hint=None),
+        _row(tool="list_tickets", read_only_hint=False),
+        # Mutating tools even with read_only_hint=True -> dropped by second check
+        *[_row(tool=n, read_only_hint=True) for n in mutating_names],
+        # Accepted via annotations.readOnlyHint=True
+        _row(tool="get_ticket", read_only_hint=None, annotations={"readOnlyHint": True}),
+    ]
+    res = mcp_extract.extract_cassette(
+        rows,
+        tmp_path,
+        allowed_services=["system.ai.genie_one_mcp"],
+        secret_scanner=_clean_scanner,
+    )
+    assert res.kept_calls == 1
+    assert res.excluded_counts["not_read_only"] == 2
+    assert res.excluded_counts["mutating_tool"] == len(mutating_names)
+
+
+def test_purge_sweeps_stale_json_tmp_and_jobs_yml_wires_cassettes_volume_with_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    t0 = datetime(2026, 11, 1, 0, 0, tzinfo=timezone.utc)
+    t_sweep = t0 + timedelta(days=31)
+    stale_tmp = tmp_path / ("a" * 64 + ".json.tmp")
+    fresh_tmp = tmp_path / ("b" * 64 + ".json.tmp")
+    stale_tmp.write_text("partial", encoding="utf-8")
+    fresh_tmp.write_text("partial", encoding="utf-8")
+    os.utime(stale_tmp, (t0.timestamp(), t0.timestamp()))
+    fresh_ts = (t_sweep - timedelta(days=5)).timestamp()
+    os.utime(fresh_tmp, (fresh_ts, fresh_ts))
+
+    purged = mcp_extract.purge_expired_cassettes(tmp_path, now=t_sweep, dry_run=False)
+    assert purged == [stale_tmp.name]
+    assert not stale_tmp.exists()
+    assert fresh_tmp.exists()
+
+    # jobs.yml cap_benchmark_retention pins --cassettes-volume
+    cfg = yaml.safe_load((REPO / "bundles" / "evals" / "resources" / "jobs.yml").read_text(encoding="utf-8"))
+    params = cfg["resources"]["jobs"]["cap_benchmark_retention"]["tasks"][0]["python_wheel_task"]["parameters"]
+    assert params[params.index("--cassettes-volume") + 1] == "/Volumes/${var.catalog}/cap_evals/mcp_cassettes"
+
+    # Fault isolation: benchmark purge failure MUST NOT block cassette purge
+    called = {"cassettes": 0}
+    monkeypatch.setattr(sys, "argv", [
+        "session_intake.py",
+        "--volume", str(tmp_path / "bench"),
+        "--table", "cat.cap_evals.benchmark_examples",
+        "--cassettes-volume", str(tmp_path),
+    ])
+
+    def _boom(*_a, **_kw):
+        raise RuntimeError("spark benchmark purge failed")
+
+    def _ok_cassettes(*_a, **_kw):
+        called["cassettes"] += 1
+        return []
+
+    monkeypatch.setattr(session_intake, "purge_table_expired", _boom)
+    monkeypatch.setattr(mcp_extract, "purge_expired_cassettes", _ok_cassettes)
+    import types
+
+    fake_pyspark = types.ModuleType("pyspark")
+    fake_pyspark_sql = types.ModuleType("pyspark.sql")
+    fake_spark = mock.MagicMock()
+    fake_pyspark_sql.SparkSession = mock.MagicMock()
+    fake_pyspark_sql.SparkSession.builder.getOrCreate.return_value = fake_spark
+    fake_pyspark.sql = fake_pyspark_sql
+    monkeypatch.setitem(sys.modules, "pyspark", fake_pyspark)
+    monkeypatch.setitem(sys.modules, "pyspark.sql", fake_pyspark_sql)
+    with pytest.raises(RuntimeError, match="spark benchmark purge failed"):
+        session_intake.main()
+    assert called["cassettes"] == 1
+
+
+def test_preflight_mcp_cassettes_and_failure_category_on_day_31(tmp_path: Path) -> None:
+    t0 = datetime(2026, 11, 1, 0, 0, tzinfo=timezone.utc)
+    cdir = tmp_path / "cassettes"
+    res = mcp_extract.extract_cassette(
+        [_row(tool="get_summary")],
+        cdir,
+        allowed_services=["system.ai.genie_one_mcp"],
+        now=t0,
+        secret_scanner=_clean_scanner,
+    )
+    task_dir = tmp_path / "tasks" / "mcp-task"
+    (task_dir / "environment").mkdir(parents=True)
+    (task_dir / "task.toml").write_text(
+        f'[metadata]\nmcp_cassette_sha256 = "{res.cassette_sha256}"\n',
+        encoding="utf-8",
+    )
+    suite = tmp_path / "suite.yaml"
+    suite.write_text(f"tasks:\n  - path: {task_dir.relative_to(tmp_path)}\n", encoding="utf-8")
+
+    # Unexpired succeeds
+    ok = harbor_job.preflight_mcp_cassettes(tmp_path, suite="suite.yaml", cassettes_dir=cdir, now=t0 + timedelta(days=5))
+    assert ok == [("mcp-task", res.cassette_sha256)]
+
+    # Day 31 refuses BEFORE launch with the exact plain message
+    with pytest.raises(RuntimeError, match="recorded sessions older than 30 days are deleted; record again"):
+        harbor_job.preflight_mcp_cassettes(tmp_path, suite="suite.yaml", cassettes_dir=cdir, now=t0 + timedelta(days=31))
+
+    # Runtime SandboxBuildFailedError("cassette_expired...") maps to failure_cause="cassette_expired", never infra/config
+    assert results.failure_category("SandboxBuildFailedError", "cassette_expired: MCP cassette abc is missing") == "cassette_expired"
+    assert results.failure_category("SandboxBuildFailedError", "Sandbox did not start") != "cassette_expired"
+
+
+def test_replay_redact_matches_integrity_redact() -> None:
+    fake_dapi = "".join(["dapi", "1234567890abcdef12345678"])
+    samples = [
+        f"token={fake_dapi}",
+        "Bearer abcdefghijklmnop1234",
+        "password=supersecretvalue",
+    ]
+    for sample in samples:
+        assert mcp_replay.redact_secrets(sample) == integrity.redact(sample)

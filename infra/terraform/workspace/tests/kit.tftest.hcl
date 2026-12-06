@@ -1084,17 +1084,14 @@ run "mcp_replay_views_and_cassettes_volume_grants_are_strictly_scoped" {
       databricks_grant.mcp_cassettes_eval.volume == "${local.kit.catalog}.cap_evals.mcp_cassettes" &&
       databricks_grant.mcp_cassettes_eval.principal == local.kit.eval_client_id &&
       databricks_grant.mcp_cassettes_eval.privileges == toset(["READ_VOLUME", "WRITE_VOLUME"]) &&
-      databricks_grant.mcp_cassettes_trial.volume == "${local.kit.catalog}.cap_evals.mcp_cassettes" &&
-      databricks_grant.mcp_cassettes_trial.principal == local.kit.trial_client_id &&
-      databricks_grant.mcp_cassettes_trial.privileges == toset(["READ_VOLUME"]) &&
       toset(flatten([
         for f in fileset(".", "*.tf") : [
           for m in regexall("(?m)^resource\\s+\"databricks_grant\"\\s+\"([^\"]+)\"\\s*\\{([\\s\\S]*?)^\\}", file(f)) :
           m[0]
           if strcontains(m[1], "mcp_cassettes")
         ]
-      ])) == toset(["mcp_cassettes_eval", "mcp_cassettes_trial"])
+      ])) == toset(["mcp_cassettes_eval"])
     )
-    error_message = "agent_mcp_calls (cap_traces) and agent_mcp_call_stats (cap_obs, text-free) must be planned with matching trust boundaries, and cap_evals.mcp_cassettes must be granted ONLY to cap-eval (READ_VOLUME, WRITE_VOLUME) and cap-trial (READ_VOLUME only) — zero grants to eval_readers, approvers, reviewers, or transcript_readers."
+    error_message = "agent_mcp_calls (cap_traces) and agent_mcp_call_stats (cap_obs, text-free) must be planned with matching trust boundaries, and cap_evals.mcp_cassettes must be granted ONLY to cap-eval (READ_VOLUME, WRITE_VOLUME) — zero grants to cap-trial, eval_readers, approvers, reviewers, or transcript_readers."
   }
 }

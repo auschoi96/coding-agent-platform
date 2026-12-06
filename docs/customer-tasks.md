@@ -83,3 +83,7 @@ only within the same set of tasks (the suite digest), so adding or changing a ta
   a JavaScript or TypeScript task stops with "no test runner" until one is added. The kit has proved Python tasks only: bug fixes and
   feature work, from its stand-in. For JavaScript and TypeScript, the eval Jobs' trajectory scan doesn't know the test runners' skip markers
   (`it.skip`, `describe.skip`, `test.todo`, `xit`), and the quality task counts their test files as code.
+
+## Offline MCP replay cassettes (30-day retention)
+
+Recorded MCP replay cassettes in `<catalog>.cap_evals.mcp_cassettes` expire after 30 days and are deleted automatically by the daily `cap-benchmark-retention` Job; replay runs refuse to start on an expired cassette. To re-record, run the cassette extractor on fresh sessions to generate a new cassette hash, update `mcp_cassette_sha256` in `task.toml`, and re-run the baseline against the new hash. After a cassette expires (`cassette_expired`), previously recorded gate rows and their labels remain readable; only re-running the suite needs a fresh cassette.

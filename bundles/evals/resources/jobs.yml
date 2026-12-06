@@ -1156,10 +1156,11 @@ resources:
       name: cap-benchmark-retention
       email_notifications: *on_failure_email
       description: >-
-        Enforces 30-day post-adoption retention on example sessions stored in cap_evals.benchmark_sessions and cap_evals.benchmark_examples
-        (evals/harbor/cap_harbor/session_intake.py). Runs daily and stays UNPAUSED as its own Job so pausing online session review
-        never quietly pauses retention. Deletes each expired example's volume folder first, then marks the Delta row inactive and clears
-        notes and source_session_id.
+        Enforces 30-day post-adoption retention on example sessions stored in cap_evals.benchmark_sessions and cap_evals.benchmark_examples,
+        plus 30-day retention on governed offline MCP replay cassettes in cap_evals.mcp_cassettes (evals/harbor/cap_harbor/session_intake.py).
+        Runs daily and stays UNPAUSED as its own Job so pausing online session review never quietly pauses retention. Deletes each expired
+        example's volume folder first, marks the Delta row inactive and clears notes and source_session_id, and sweeps expired cassettes and
+        stale .json.tmp leftovers independently.
       run_as:
         service_principal_name: ${var.eval_application_id}
       max_concurrent_runs: 1
@@ -1185,6 +1186,8 @@ resources:
               - /Volumes/${var.catalog}/cap_evals/benchmark_sessions
               - --table
               - ${var.catalog}.cap_evals.benchmark_examples
+              - --cassettes-volume
+              - /Volumes/${var.catalog}/cap_evals/mcp_cassettes
 
     cap_benchmark_intake:
       name: cap-benchmark-intake

@@ -28,27 +28,31 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
 
 from cap_harbor import integrity
-from cap_harbor.mcp_replay import canonical_args_sha256, canonicalize_args
+from cap_harbor.mcp_replay import (
+    canonical_args_sha256,
+    canonicalize_args,
+    normalize_mcp_server_name,
+    sanitize_text as _replay_sanitize_text,
+    sanitize_value as _replay_sanitize_value,
+    scrub_pii as scrub_pii,
+)
 
 CASSETTE_SCHEMA = "cap_mcp_cassette/1"
 CASSETTE_RETENTION_DAYS = 30
 CASSETTE_SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 
-# Hard-excluded write / mutating / administrative tool verbs (token boundary aware).
+# Defense-in-depth denylist for write / mutating / administrative tool verbs (checked AFTER
+# requiring readOnlyHint=True; camelCase boundaries are split before matching).
+_CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
 _MUTATING_TOOL_RE = re.compile(
     r"(?:^|[_./-])("
     r"create|write|update|upsert|delete|remove|drop|truncate|insert|merge|put|post|patch|alter|"
     r"grant|revoke|approve|apply|publish|deploy|submit|cancel|kill|terminate|restart|start|stop|"
-    r"set|add|send|trigger|execute_dml|run_command|mutate|modify|edit|purge|reset|rotate"
+    r"set|add|send|trigger|execute|run|mutate|modify|edit|purge|reset|rotate|"
+    r"push|fork|close|assign|upload|import|commit"
     r")(?:$|[_./-])",
     re.IGNORECASE,
 )
-
-# Deterministic PII scrub patterns (applied after integrity.redact).
-_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
-_SSN_RE = re.compile(r"\b(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}\b")
-_PHONE_RE = re.compile(r"(?<!\w)(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]\d{3}[-.\s]\d{4}(?!\w)")
-_CC_CANDIDATE_RE = re.compile(r"(?<!\d)(?:\d[ -]?){13,19}(?!\d)")
 
 
 class CassetteGovernanceError(ValueError):
@@ -64,41 +68,23 @@ def is_mutating_tool(tool_name: str) -> bool:
     name = (tool_name or "").strip()
     if not name:
         return True
-    return bool(_MUTATING_TOOL_RE.search(name))
+    split_name = _CAMEL_BOUNDARY_RE.sub(r"\1_\2", name)
+    return bool(_MUTATING_TOOL_RE.search(split_name))
 
 
-def _luhn_valid(digits: str) -> bool:
-    if not (13 <= len(digits) <= 19) or not digits.isdigit():
-        return False
-    total = 0
-    for idx, ch in enumerate(reversed(digits)):
-        d = ord(ch) - 48
-        if idx % 2 == 1:
-            d *= 2
-            if d > 9:
-                d -= 9
-        total += d
-    return total % 10 == 0
-
-
-def scrub_pii(text: str) -> str:
-    """Deterministic PII scrub (emails, SSNs, Luhn credit cards, US phone numbers)."""
-    out = _EMAIL_RE.sub("[email-redacted]", text)
-    out = _SSN_RE.sub("[ssn-redacted]", out)
-
-    def _replace_cc(match: re.Match[str]) -> str:
-        raw = match.group(0)
-        digits = re.sub(r"[^0-9]", "", raw)
-        return "[cc-redacted]" if _luhn_valid(digits) else raw
-
-    out = _CC_CANDIDATE_RE.sub(_replace_cc, out)
-    out = _PHONE_RE.sub("[phone-redacted]", out)
-    return out
+def has_read_only_hint(row: dict[str, Any]) -> bool:
+    """Allowlist check: require explicit readOnlyHint=True (fail closed when absent or False)."""
+    if row.get("read_only_hint") is True:
+        return True
+    annotations = row.get("annotations")
+    if isinstance(annotations, dict) and annotations.get("readOnlyHint") is True:
+        return True
+    return False
 
 
 def sanitize_text(text: str) -> str:
-    """Apply integrity.redact followed by deterministic PII scrubbing."""
-    return scrub_pii(integrity.redact(text))
+    """Apply integrity.redact + stdlib replay sanitizer (identical to ReplayEngine.call_tool)."""
+    return _replay_sanitize_text(integrity.redact(text))
 
 
 def _sanitize_value(value: Any) -> Any:
@@ -108,7 +94,7 @@ def _sanitize_value(value: Any) -> Any:
         return {sanitize_text(str(k)): _sanitize_value(v) for k, v in value.items()}
     if isinstance(value, list):
         return [_sanitize_value(v) for v in value]
-    return value
+    return _replay_sanitize_value(value)
 
 
 def scan_for_secrets_no_verify(payload_text: str) -> list[str]:
@@ -231,11 +217,13 @@ def extract_cassette(
         raise ValueError(f"retention_days must be between 1 and {CASSETTE_RETENTION_DAYS}, got {retention_days}")
 
     allowed = {s.strip() for s in (allowed_services or []) if s and s.strip()}
+    allowed_normalized = {normalize_mcp_server_name(s) for s in allowed}
     excluded: dict[str, int] = {
         "ambiguous": 0,
         "no_result": 0,
         "truncated": 0,
         "sensitive": 0,
+        "not_read_only": 0,
         "mutating_tool": 0,
         "echo_disallowed": 0,
     }
@@ -246,7 +234,8 @@ def extract_cassette(
     for row in rows:
         match_status = str(row.get("match_status") or "no_result").strip()
         response_source = str(row.get("response_source") or "none").strip()
-        server = str(row.get("mcp_server") or "").strip()
+        raw_server = str(row.get("mcp_server") or "").strip()
+        server = normalize_mcp_server_name(raw_server)
         tool = str(row.get("mcp_tool") or "").strip()
         sensitive = bool(row.get("sensitive", False))
         raw_result = row.get("tool_result")
@@ -264,6 +253,9 @@ def extract_cassette(
         if sensitive:
             excluded["sensitive"] += 1
             continue
+        if not has_read_only_hint(row):
+            excluded["not_read_only"] += 1
+            continue
         if is_mutating_tool(tool):
             excluded["mutating_tool"] += 1
             continue
@@ -271,9 +263,9 @@ def extract_cassette(
             excluded["echo_disallowed"] += 1
             continue
         if response_source == "gateway_span":
-            if allowed_services is not None and server not in allowed:
+            if allowed_services is not None and raw_server not in allowed and server not in allowed_normalized:
                 raise CassetteGovernanceError(
-                    f"MCP service {server!r} is not in suite owner's allowed_services; refusing cassette extraction"
+                    f"MCP service {raw_server!r} is not in suite owner's allowed_services; refusing cassette extraction"
                 )
 
         # Redact and scrub PII before hashing canonical arguments and storing result.
@@ -374,12 +366,16 @@ def purge_expired_cassettes(
     now: datetime | None = None,
     dry_run: bool = False,
 ) -> list[str]:
-    """Delete cassettes in `<cassettes_dir>` whose `expires_at <= now`. Returns purged SHA-256s."""
+    """Delete cassettes in `<cassettes_dir>` whose `expires_at <= now` and stale `*.json.tmp` leftovers >30d.
+
+    Returns purged cassette SHA-256s (and stale `.json.tmp` filenames).
+    """
     if not cassettes_dir.exists():
         return []
     if cassettes_dir.is_symlink() or not cassettes_dir.is_dir():
         raise ValueError(f"cassettes_dir must be a real directory: {cassettes_dir}")
     cutoff = _utc_now(now)
+    stale_tmp_cutoff = cutoff - timedelta(days=CASSETTE_RETENTION_DAYS)
     purged: list[str] = []
     for path in sorted(cassettes_dir.glob("*.json")):
         if path.is_symlink() or not path.is_file():
@@ -396,4 +392,12 @@ def purge_expired_cassettes(
             if not dry_run:
                 path.unlink(missing_ok=True)
             purged.append(stem)
+    for tmp in sorted(cassettes_dir.glob("*.json.tmp")):
+        if tmp.is_symlink() or not tmp.is_file():
+            continue
+        mtime = datetime.fromtimestamp(tmp.stat().st_mtime, tz=timezone.utc)
+        if mtime <= stale_tmp_cutoff:
+            if not dry_run:
+                tmp.unlink(missing_ok=True)
+            purged.append(tmp.name)
     return purged

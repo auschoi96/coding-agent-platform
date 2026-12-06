@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,6 +31,83 @@ from typing import Any
 DEFAULT_LOG_PATH = "/tmp/cap-mcp-replay.jsonl"
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_INFO = {"name": "cap-mcp-replay", "version": "1.0"}
+
+# Linear secret regex matching integrity.SECRET so extract-time and replay-time argument hashes
+# are bit-for-bit identical without importing non-stdlib modules inside the Sandbox.
+_SECRET_RE = re.compile(
+    r"\b(?:dkea|dapi|dose)[0-9a-f]{16,}\b"
+    r"|(?i:bearer)\s+[\w.~+/=-]{16,}"
+    r"|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"
+    r"|\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|gho_[A-Za-z0-9]{20,})\b"
+    r"|\bsk-(?:ant-[A-Za-z0-9_-]{16,}|[A-Za-z0-9_-]{20,})\b"
+    r"|-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY-----"
+    r"|(?i:jdbc:[^\s\"']*?(?:password|pwd)=)[^\s&;\"']+"
+    r"|(?i:\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp|mssql)://[^\s:@/\"']+:[^\s@/\"']+@)"
+    r"|(?i:((?:token|secret|password|api_key)\s*[=:]\s*))\S+"
+)
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_SSN_RE = re.compile(r"\b(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}\b")
+_PHONE_RE = re.compile(r"(?<!\w)(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]\d{3}[-.\s]\d{4}(?!\w)")
+_CC_CANDIDATE_RE = re.compile(r"(?<!\d)(?:\d[ -]?){13,19}(?!\d)")
+
+
+def normalize_mcp_server_name(name: str) -> str:
+    """Normalize dotted UC MCP service names (e.g. `system.ai.genie_one_mcp` -> `system-ai-genie_one_mcp`).
+
+    Matches `agent_mcp_calls.sql.tftpl`'s `mcp_service_slug` (`replace(service_name, '.', '-')`),
+    Claude Code's `mcp__<slug>__<tool>` naming, and Codex TOML `[mcp_servers.<key>]` key rules.
+    """
+    return (name or "").strip().replace(".", "-")
+
+
+def redact_secrets(text: str) -> str:
+    """Redact credentials with the same linear regex as cap_harbor.integrity.redact (stdlib-only)."""
+    return _SECRET_RE.sub(lambda s: f"{s.group(1)}<redacted>" if s.group(1) else "<redacted>", text)
+
+
+def _luhn_valid(digits: str) -> bool:
+    if not (13 <= len(digits) <= 19) or not digits.isdigit():
+        return False
+    total = 0
+    for idx, ch in enumerate(reversed(digits)):
+        d = ord(ch) - 48
+        if idx % 2 == 1:
+            d *= 2
+            if d > 9:
+                d -= 9
+        total += d
+    return total % 10 == 0
+
+
+def scrub_pii(text: str) -> str:
+    """Deterministic PII scrub (emails, SSNs, Luhn credit cards, US phone numbers)."""
+    out = _EMAIL_RE.sub("[email-redacted]", text)
+    out = _SSN_RE.sub("[ssn-redacted]", out)
+
+    def _replace_cc(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        digits = re.sub(r"[^0-9]", "", raw)
+        return "[cc-redacted]" if _luhn_valid(digits) else raw
+
+    out = _CC_CANDIDATE_RE.sub(_replace_cc, out)
+    out = _PHONE_RE.sub("[phone-redacted]", out)
+    return out
+
+
+def sanitize_text(text: str) -> str:
+    """Apply deterministic secret redaction followed by PII scrubbing (shared by extract and replay)."""
+    return scrub_pii(redact_secrets(text))
+
+
+def sanitize_value(value: Any) -> Any:
+    """Recursively sanitize MCP argument/result structures so extract and replay hash identically."""
+    if isinstance(value, str):
+        return sanitize_text(value)
+    if isinstance(value, dict):
+        return {sanitize_text(str(k)): sanitize_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [sanitize_value(v) for v in value]
+    return value
 
 
 def _canonicalize_value(value: Any) -> Any:
@@ -108,7 +186,7 @@ class ReplayEngine:
         now_fn=None,
     ) -> None:
         self.cassette = cassette
-        self.server = server.strip()
+        self.server = normalize_mcp_server_name(server)
         self.cassette_sha256 = cassette_sha256
         self.log_path = log_path
         self._now_fn = now_fn or (lambda: datetime.now(timezone.utc))
@@ -123,7 +201,7 @@ class ReplayEngine:
         for rec in cassette.get("recordings") or []:
             if not isinstance(rec, dict):
                 continue
-            srv = str(rec.get("server") or "").strip()
+            srv = normalize_mcp_server_name(str(rec.get("server") or ""))
             tool = str(rec.get("tool") or "").strip()
             if not tool:
                 continue
@@ -131,7 +209,7 @@ class ReplayEngine:
                 continue
             args_sha = str(rec.get("args_sha") or "").strip()
             if not args_sha:
-                args_sha = canonical_args_sha256(rec.get("arguments"))
+                args_sha = canonical_args_sha256(sanitize_value(rec.get("arguments")))
             key = (srv or self.server, tool, args_sha)
             self._queues.setdefault(key, []).append(rec)
             tool_map = self._tools_by_server.setdefault(srv or self.server, {})
@@ -147,7 +225,7 @@ class ReplayEngine:
         for tool_def in cassette.get("tools") or []:
             if not isinstance(tool_def, dict):
                 continue
-            srv = str(tool_def.get("server") or self.server).strip()
+            srv = normalize_mcp_server_name(str(tool_def.get("server") or self.server))
             if self.server and srv and srv != self.server:
                 continue
             tname = str(tool_def.get("name") or "").strip()
@@ -186,7 +264,7 @@ class ReplayEngine:
 
     def call_tool(self, tool: str, arguments: Any) -> dict[str, Any]:
         ts = _utc_now(self._now_fn()).isoformat().replace("+00:00", "Z")
-        args_sha = canonical_args_sha256(arguments)
+        args_sha = canonical_args_sha256(sanitize_value(arguments))
         server_name = self.server
 
         if self.is_expired():

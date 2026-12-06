@@ -43,12 +43,15 @@ SEARCH = re.compile(r"(?:^|[|;&\n]\s*)(?:grep|egrep|fgrep|rg|ag|ack|git\s+grep)\
 VERIFIER_ERRORS = frozenset({"VerifierTimeoutError", "RewardFileNotFoundError", "RewardFileEmptyError", "VerifierOutputParseError"})
 
 
-def failure_category(exception_type: str) -> str:
+def failure_category(exception_type: str, exception_message: str | None = None) -> str:
     """The kit's category for an exception (harbor_trials.failure_cause), from Harbor's default policy for its type: Harbor v0.26.0 dropped
     its own FailureCause. agent: graded as the agent's (a non-zero exit, a timeout, a budget, a refusal); infra: the sandbox, re-run and not
     graded; provider: a model provider's error; verifier: the verifier's; config: authentication, a missing model, Harbor's own setup;
+    cassette_expired: MCP replay cassette missing or past 30-day retention (Incomplete, never a harness crash);
     cancelled; unclassified: a type Harbor doesn't list, which it grades as the agent's. Overrides in a suite don't change the category,
     only reward_valid and retryable."""
+    if exception_type == "SandboxBuildFailedError" and "cassette_expired" in (exception_message or ""):
+        return "cassette_expired"
     from harbor.models.trial.error_policy import ERROR_POLICIES
 
     policy = ERROR_POLICIES.get(exception_type)
@@ -379,7 +382,7 @@ def trial_rows(run_dir: Path, run_id: str, suite: str | None, kit_commit: str | 
             "rewards": rewards,
             "exception_type": exc.exception_type if exc else None,
             "exception_message": exc.exception_message[:2000] if exc else None,
-            "failure_cause": failure_category(exc.exception_type) if exc else None,
+            "failure_cause": failure_category(exc.exception_type, exc.exception_message) if exc else None,
             "retryable": exc.policy.should_retry if exc else None,
             # Harbor's own: a reward was written and every exception's policy keeps it valid.
             "reward_valid": r.reward_valid,

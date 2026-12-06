@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import subprocess
 import sys
-import tomllib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
-from cap_harbor import databricks_sandbox, mcp_replay
+import pytest
+
+tomllib = pytest.importorskip("tomllib")
+
+from harbor.environments.base import ExecResult, SandboxBuildFailedError  # noqa: E402
+
+from cap_harbor import databricks_sandbox, mcp_extract, mcp_replay  # noqa: E402
 
 EVALS_DIR = Path(__file__).resolve().parents[1]
 if str(EVALS_DIR) not in sys.path:
@@ -154,25 +161,150 @@ def test_stdio_server_supports_both_jsonl_and_content_length_and_stdlib_only(tmp
 
 def test_sandbox_managed_mcp_and_codex_configs_support_stdio_replay(tmp_path: Path) -> None:
     live = [
-        {"name": "system-ai-genie-one-mcp", "url": "https://ws.invalid/api/2.0/mcp/system.ai.genie_one_mcp"},
+        {"name": "system-ai-genie_one_mcp", "url": "https://ws.invalid/api/2.0/mcp/system.ai.genie_one_mcp"},
         {"name": "other-srv", "url": "https://ws.invalid/api/2.0/mcp/other"},
     ]
-    merged = databricks_sandbox.merge_replay_mcp_servers(live, ["system-ai-genie-one-mcp"])
+    # Dotted UC service name normalizes to hyphenated slug for both Claude and Codex TOML
+    merged = databricks_sandbox.merge_replay_mcp_servers(live, ["system.ai.genie_one_mcp"])
     cfg = databricks_sandbox.managed_mcp(merged)
-    assert cfg["mcpServers"]["system-ai-genie-one-mcp"]["type"] == "stdio"
-    assert cfg["mcpServers"]["system-ai-genie-one-mcp"]["command"] == "python3"
-    assert "url" not in cfg["mcpServers"]["system-ai-genie-one-mcp"]
+    assert cfg["mcpServers"]["system-ai-genie_one_mcp"]["type"] == "stdio"
+    assert cfg["mcpServers"]["system-ai-genie_one_mcp"]["command"] == "python3"
+    assert cfg["mcpServers"]["system-ai-genie_one_mcp"]["args"][0] == "/etc/cap-mcp-replay/mcp_replay.py"
+    assert "url" not in cfg["mcpServers"]["system-ai-genie_one_mcp"]
     assert cfg["mcpServers"]["other-srv"]["type"] == "http"
 
-    # Codex managed_config.toml and requirements.toml both accept stdio replay servers cleanly
+    # Codex managed_config.toml and requirements.toml both accept normalized stdio replay servers cleanly
     codex_cfg = harbor_job.codex_managed_config("https://ws.invalid", "echo tok", merged)
     parsed_cfg = tomllib.loads(codex_cfg)
-    assert parsed_cfg["mcp_servers"]["system-ai-genie-one-mcp"]["command"] == "python3"
+    assert parsed_cfg["mcp_servers"]["system-ai-genie_one_mcp"]["command"] == "python3"
     assert parsed_cfg["mcp_servers"]["other-srv"]["url"] == "https://ws.invalid/api/2.0/mcp/other"
 
     tier = tmp_path / "requirements.toml"
     tier.write_text('allowed_sandbox_modes = ["workspace-write"]\n\n[mcp_servers.old.identity]\nurl = "https://old"\n', encoding="utf-8")
     codex_req = harbor_job.codex_trial_requirements(tier, merged)
     parsed_req = tomllib.loads(codex_req)
-    assert parsed_req["mcp_servers"]["system-ai-genie-one-mcp"] == {"identity": {"command": "python3"}}
+    assert parsed_req["mcp_servers"]["system-ai-genie_one_mcp"] == {"identity": {"command": "python3"}}
     assert parsed_req["mcp_servers"]["other-srv"] == {"identity": {"url": "https://ws.invalid/api/2.0/mcp/other"}}
+
+
+def test_extract_and_replay_hash_symmetry_with_pii_and_dotted_server(tmp_path: Path) -> None:
+    now = datetime(2026, 12, 6, 10, 0, tzinfo=timezone.utc)
+    raw_args = {"query": "find tickets for alice.lee@example.com", "phone": "415-555-0132"}
+    res = mcp_extract.extract_cassette(
+        [
+            {
+                "mcp_server": "system.ai.genie_one_mcp",
+                "mcp_tool": "search_tickets",
+                "tool_arguments": json.dumps(raw_args),
+                "tool_result": '{"tickets": ["T-101"]}',
+                "match_status": "unique",
+                "response_source": "gateway_span",
+                "sensitive": False,
+                "echo_error": False,
+                "read_only_hint": True,
+            }
+        ],
+        tmp_path,
+        allowed_services=["system.ai.genie_one_mcp"],
+        now=now,
+        secret_scanner=lambda _s: [],
+    )
+    assert res.servers == ("system-ai-genie_one_mcp",)
+    doc, status = mcp_extract.load_cassette_for_task(tmp_path, res.cassette_sha256, now=now)
+    assert status == "ok" and doc is not None
+    log_path = tmp_path / "replay.jsonl"
+    engine = mcp_replay.ReplayEngine(
+        doc,
+        server="system.ai.genie_one_mcp",
+        cassette_sha256=res.cassette_sha256,
+        log_path=log_path,
+        now_fn=lambda: now,
+    )
+    # Replaying with the raw unredacted email + phone MUST match the redacted recorded hash!
+    out = engine.call_tool("search_tickets", raw_args)
+    assert out["isError"] is False
+    assert out["content"][0]["text"] == '{"tickets": ["T-101"]}'
+    entry = json.loads(log_path.read_text(encoding="utf-8").strip())
+    assert entry["status"] == "matched"
+    assert entry["server"] == "system-ai-genie_one_mcp"
+
+
+def test_install_mcp_replay_checks_python3_and_records_fail_closed_log_meta(tmp_path: Path) -> None:
+    now = datetime(2026, 12, 6, 10, 0, tzinfo=timezone.utc)
+    cdir = tmp_path / "cassettes"
+    res = mcp_extract.extract_cassette(
+        [
+            {
+                "mcp_server": "system.ai.genie_one_mcp",
+                "mcp_tool": "list_tables",
+                "tool_arguments": "{}",
+                "tool_result": "[]",
+                "match_status": "unique",
+                "response_source": "gateway_span",
+                "sensitive": False,
+                "echo_error": False,
+                "read_only_hint": True,
+            }
+        ],
+        cdir,
+        allowed_services=["system.ai.genie_one_mcp"],
+        now=now,
+        secret_scanner=lambda _s: [],
+    )
+    task_dir = tmp_path / "task"
+    env_dir = task_dir / "environment"
+    env_dir.mkdir(parents=True)
+    (task_dir / "task.toml").write_text(
+        f'[metadata]\nmcp_cassette_sha256 = "{res.cassette_sha256}"\n',
+        encoding="utf-8",
+    )
+    verifier_dir = tmp_path / "verifier"
+
+    class _FakeEnv(databricks_sandbox.DatabricksSandboxEnvironment):
+        def __init__(self, has_python3: bool, download_fails: bool = False):
+            self.environment_dir = env_dir
+            self._mcp_cassettes_dir = cdir
+            self._mcp_servers = []
+            self._mcp_replay_active = False
+            self._mcp_replay_meta = None
+            self._sandbox_name = "sandboxes/fake"
+            self._keep_sandbox = True
+            self.trial_paths = SimpleNamespace(verifier_dir=verifier_dir)
+            self.logger = SimpleNamespace(info=lambda *_a: None, warning=lambda *_a: None, error=lambda *_a: None)
+            self._has_python3 = has_python3
+            self._download_fails = download_fails
+            self.uploads: list[tuple[Path, str]] = []
+            self.execs: list[str] = []
+
+        async def upload_file(self, source_path, target_path: str) -> None:
+            self.uploads.append((Path(source_path), target_path))
+
+        async def exec(self, command, cwd=None, env=None, timeout_sec=None, user=None) -> ExecResult:
+            self.execs.append(command)
+            if "command -v python3" in command:
+                return ExecResult(stdout="", stderr="", return_code=0 if self._has_python3 else 1)
+            return ExecResult(stdout="", stderr="", return_code=0)
+
+        async def download_file(self, source_path: str, target_path) -> None:
+            if self._download_fails:
+                raise RuntimeError("missing log")
+            Path(target_path).write_text("", encoding="utf-8")
+
+    # 1. Missing python3 fails closed with clear error
+    env_no_py = _FakeEnv(has_python3=False)
+    with pytest.raises(SandboxBuildFailedError, match="requires python3"):
+        asyncio.run(env_no_py._install_mcp_replay())
+
+    # 2. Present python3 installs into root-owned /etc/cap-mcp-replay and records log_present=False when download fails
+    env_ok = _FakeEnv(has_python3=True, download_fails=True)
+    asyncio.run(env_ok._install_mcp_replay())
+    assert [dst for _, dst in env_ok.uploads] == [
+        "/etc/cap-mcp-replay/mcp_replay.py",
+        "/etc/cap-mcp-replay/mcp_cassette.json",
+    ]
+    assert any("chown -R root:root /etc/cap-mcp-replay && chmod 0755 /etc/cap-mcp-replay" in cmd for cmd in env_ok.execs)
+    asyncio.run(env_ok.stop(delete=False))
+    meta = json.loads((verifier_dir / "mcp-replay-meta.json").read_text(encoding="utf-8"))
+    assert meta["replay_active"] is True
+    assert meta["log_present"] is False
+    assert "RuntimeError: missing log" in meta["log_error"]

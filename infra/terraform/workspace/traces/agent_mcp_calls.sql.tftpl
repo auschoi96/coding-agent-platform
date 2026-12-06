@@ -1,6 +1,8 @@
 -- Deterministic MCP call extraction view (Release Y MCP replay): pairs every coding-agent LLM MCP tool_call
 -- with either its untruncated Unity Gateway MCP span result (response_source = 'gateway_span') or, for local/external
 -- MCP servers, its untruncated raw LLM echo response (response_source = 'echo', strictly when next_turn_input_truncated = false).
+-- Note: the primary gateway-span join is unproven live where unity_gateway_otel_spans does not yet emit MCP tool-call
+-- attributes (gen_ai.tool.name, databricks.uc_service_type='mcp_service', etc.); in that case calls fall through to echo_only/echo.
 -- Trust boundary matches cap_traces.agent_turns (cap-eval and transcript_readers only).
 -- Workspace isolation is enforced via ${catalog}.cap_obs.gateway_requests (WHERE workspace_id = '<workspace_id>').
 WITH llm_spans AS (
@@ -93,7 +95,7 @@ llm_mcp_calls AS (
     coalesce(r.echo_error, false) AS echo_error
   FROM llm_turns t
   CROSS JOIN gateway_mcp_tools m
-  LATERAL VIEW explode(filter(t.output_parts, x -> x.type = 'tool_call')) e AS p
+  CROSS JOIN LATERAL explode(filter(t.output_parts, x -> x.type = 'tool_call')) e(p)
   LEFT JOIN (
     SELECT
       client_session_id,
