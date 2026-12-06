@@ -169,7 +169,7 @@ def merge_replay_mcp_servers(
         merged.append({
             "name": name,
             "transport": "stdio",
-            "command": "python3",
+            "command": "/usr/bin/python3",
             "args": [replay_script_remote, "--cassette", cassette_remote, "--server", name, "--log", log_remote],
         })
     return merged
@@ -402,11 +402,12 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
         if not servers:
             raise SandboxBuildFailedError(f"MCP cassette {sha[:12]} declares no replay servers")
 
-        # Precheck python3 inside the task container (base ubuntu:24.04 has no python3).
-        py_check = await self.exec("command -v python3 >/dev/null 2>&1", user="root")
+        # Precheck /usr/bin/python3 inside the task container (base ubuntu:24.04 has none, and an absolute
+        # path prevents PATH hijacking by an agent under test).
+        py_check = await self.exec("test -x /usr/bin/python3", user="root")
         if py_check.return_code != 0:
             raise SandboxBuildFailedError(
-                "MCP replay requires python3 inside the task container, but 'python3' was not found on PATH"
+                "MCP replay requires /usr/bin/python3 inside the task container, but '/usr/bin/python3' is not executable"
             )
 
         replay_script_src = Path(mcp_replay.__file__)

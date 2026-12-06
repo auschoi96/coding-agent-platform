@@ -103,7 +103,7 @@ ENVIRONMENT_KEYS = {"force_build"}
 PROFILE_KEYS = {
     "work_types", "anchors", "canaries", "max_context_increase", "max_initial_context_increase",
     "margin", "margin_rationale", "target_gain", "power", "pre_registration_digest",
-    "suite_role", "sample_manifest", "plan_record", "kind",
+    "suite_role", "sample_manifest", "plan_record", "kind", "mcp_read_only_tools",
 }
 # Where a suite's task paths may lead, from evals/harbor (the code folder the eval Jobs run in): the release's task folders, and the
 # overlay's own.

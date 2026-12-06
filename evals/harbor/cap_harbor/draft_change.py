@@ -330,6 +330,7 @@ EVAL_PROFILE_KEYS = frozenset({
     "sample_manifest",
     "plan_record",
     "kind",
+    "mcp_read_only_tools",
 })
 EVAL_SUITE_ROLES = frozenset({"value", "guard", "diagnostic", "targeted"})
 EVAL_WORK_TYPE_KEYS = frozenset({"weight", "tasks"})

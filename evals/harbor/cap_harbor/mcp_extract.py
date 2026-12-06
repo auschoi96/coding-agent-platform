@@ -16,6 +16,7 @@ Security invariants (all fail-closed):
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
@@ -64,7 +65,11 @@ class CassetteSecretError(ValueError):
 
 
 def is_mutating_tool(tool_name: str) -> bool:
-    """True when an MCP tool name looks mutating/write-capable and must be excluded from replay."""
+    """Advisory helper: True when an MCP tool name looks mutating/write-capable.
+
+    Note: cassette extraction uses the suite-owner-declared `mcp_read_only_tools` allowlist
+    (`parse_read_only_tools`), which explicitly overrides this name heuristic.
+    """
     name = (tool_name or "").strip()
     if not name:
         return True
@@ -72,14 +77,23 @@ def is_mutating_tool(tool_name: str) -> bool:
     return bool(_MUTATING_TOOL_RE.search(split_name))
 
 
-def has_read_only_hint(row: dict[str, Any]) -> bool:
-    """Allowlist check: require explicit readOnlyHint=True (fail closed when absent or False)."""
-    if row.get("read_only_hint") is True:
-        return True
-    annotations = row.get("annotations")
-    if isinstance(annotations, dict) and annotations.get("readOnlyHint") is True:
-        return True
-    return False
+def parse_read_only_tools(entries: Iterable[str]) -> set[tuple[str, str]]:
+    """Parse suite-owner-declared `mcp_read_only_tools` (`<service-slug>.<tool>`).
+
+    Splits on the LAST `.` so both `system-ai-genie_one_mcp.list_tables` and
+    `system.ai.genie_one_mcp.list_tables` normalize to `("system-ai-genie_one_mcp", "list_tables")`.
+    """
+    parsed: set[tuple[str, str]] = set()
+    for raw in entries:
+        if not isinstance(raw, str) or "." not in raw.strip():
+            raise ValueError(f"mcp_read_only_tools entry must be '<service-slug>.<tool>', got {raw!r}")
+        srv_raw, tool = raw.strip().rsplit(".", 1)
+        srv = normalize_mcp_server_name(srv_raw)
+        tool = tool.strip()
+        if not srv or not tool:
+            raise ValueError(f"mcp_read_only_tools entry must have non-empty service and tool, got {raw!r}")
+        parsed.add((srv, tool))
+    return parsed
 
 
 def sanitize_text(text: str) -> str:
@@ -203,7 +217,8 @@ def extract_cassette(
     rows: Sequence[dict[str, Any]],
     cassettes_dir: Path,
     *,
-    allowed_services: Iterable[str] | None = None,
+    allowed_services: Iterable[str],
+    read_only_tools: Iterable[str],
     allow_echo: bool = True,
     retention_days: int = CASSETTE_RETENTION_DAYS,
     now: datetime | None = None,
@@ -211,20 +226,30 @@ def extract_cassette(
 ) -> ExtractionResult:
     """Extract a governed, redacted, secret-scanned MCP replay cassette from `agent_mcp_calls` rows.
 
+    Governance rules (all fail-closed):
+    - `allowed_services` is REQUIRED (empty = zero gateway MCP services allowed; never skipped).
+    - `read_only_tools` is REQUIRED (from `<suite>.profile.yaml`'s `mcp_read_only_tools`, reviewed in a
+      change set). A tool qualifies ONLY if `(server_slug, tool)` is on that list — server-sent
+      `readOnlyHint` annotations never qualify on their own, and owner-listed tools override the
+      advisory `is_mutating_tool` heuristic.
     Writes `<cassettes_dir>/<sha256>.json` atomically and returns its SHA-256 reference for `task.toml`.
     """
     if retention_days < 1 or retention_days > CASSETTE_RETENTION_DAYS:
         raise ValueError(f"retention_days must be between 1 and {CASSETTE_RETENTION_DAYS}, got {retention_days}")
+    if allowed_services is None:
+        raise ValueError("allowed_services is required (pass [] for none)")
+    if read_only_tools is None:
+        raise ValueError("read_only_tools is required (from suite profile mcp_read_only_tools)")
 
-    allowed = {s.strip() for s in (allowed_services or []) if s and s.strip()}
+    allowed = {s.strip() for s in allowed_services if s and s.strip()}
     allowed_normalized = {normalize_mcp_server_name(s) for s in allowed}
+    allowed_tools = parse_read_only_tools(read_only_tools)
     excluded: dict[str, int] = {
         "ambiguous": 0,
         "no_result": 0,
         "truncated": 0,
         "sensitive": 0,
-        "not_read_only": 0,
-        "mutating_tool": 0,
+        "not_in_read_only_tools": 0,
         "echo_disallowed": 0,
     }
     recordings: list[dict[str, Any]] = []
@@ -253,17 +278,14 @@ def extract_cassette(
         if sensitive:
             excluded["sensitive"] += 1
             continue
-        if not has_read_only_hint(row):
-            excluded["not_read_only"] += 1
-            continue
-        if is_mutating_tool(tool):
-            excluded["mutating_tool"] += 1
+        if (server, tool) not in allowed_tools:
+            excluded["not_in_read_only_tools"] += 1
             continue
         if response_source == "echo" and not allow_echo:
             excluded["echo_disallowed"] += 1
             continue
         if response_source == "gateway_span":
-            if allowed_services is not None and raw_server not in allowed and server not in allowed_normalized:
+            if raw_server not in allowed and server not in allowed_normalized:
                 raise CassetteGovernanceError(
                     f"MCP service {raw_server!r} is not in suite owner's allowed_services; refusing cassette extraction"
                 )
@@ -401,3 +423,69 @@ def purge_expired_cassettes(
                 tmp.unlink(missing_ok=True)
             purged.append(tmp.name)
     return purged
+
+
+_THREE_PART_VIEW_RE = re.compile(r"^[A-Za-z0-9_]+\.[A-Za-z0-9_]+\.[A-Za-z0-9_]+$")
+
+
+def read_session_mcp_calls(spark, view: str, session_id: str) -> list[dict[str, Any]]:
+    """Read one coding-agent session's rows from `<catalog>.cap_traces.agent_mcp_calls` in turn order."""
+    if not _THREE_PART_VIEW_RE.fullmatch(view.strip()):
+        raise ValueError(f"view must be a plain three-part UC view name, got {view!r}")
+    rows = spark.sql(
+        f"SELECT mcp_server, mcp_tool, tool_arguments, tool_result, match_status, response_source, sensitive, echo_error "
+        f"FROM {view.strip()} WHERE client_session_id = :sid ORDER BY time ASC, tool_call_id ASC",
+        args={"sid": session_id},
+    ).collect()
+    return [r.asDict(recursive=True) if hasattr(r, "asDict") else dict(r) for r in rows]
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entry point to extract one governed cassette from `<catalog>.cap_traces.agent_mcp_calls`."""
+    p = argparse.ArgumentParser(description="Extract a governed MCP replay cassette from cap_traces.agent_mcp_calls.")
+    p.add_argument("--view", required=True, help="Three-part UC view name (<catalog>.cap_traces.agent_mcp_calls)")
+    p.add_argument("--session-id", required=True, help="client_session_id to record")
+    p.add_argument("--profile", required=True, help="Suite profile YAML carrying mcp_read_only_tools")
+    p.add_argument("--allowed-services", required=True, help="Comma-separated UC gateway MCP services the suite owner may read (empty string for none)")
+    p.add_argument("--cassettes-dir", required=True, help="Target volume directory (/Volumes/<catalog>/cap_evals/mcp_cassettes)")
+    p.add_argument("--no-echo", action="store_true", help="Exclude echo-tier calls (require gateway_span only)")
+    a = p.parse_args(argv)
+
+    from cap_harbor import plain_yaml
+    import yaml
+
+    prof_path = Path(a.profile)
+    prof_text = prof_path.read_text(encoding="utf-8")
+    if probs := plain_yaml.problems(prof_text):
+        raise ValueError(f"{prof_path.name}: not plain YAML: {'; '.join(probs)}")
+    profile = yaml.safe_load(prof_text) or {}
+    if not isinstance(profile, dict) or not isinstance(profile.get("mcp_read_only_tools"), list):
+        raise ValueError(f"{prof_path.name}: mcp_read_only_tools must be a list of '<service-slug>.<tool>' entries")
+    allowed = [s.strip() for s in a.allowed_services.split(",") if s.strip()]
+
+    from pyspark.sql import SparkSession
+
+    spark = SparkSession.builder.getOrCreate()
+    spark.conf.set("spark.sql.session.timeZone", "UTC")
+    rows = read_session_mcp_calls(spark, a.view, a.session_id)
+    res = extract_cassette(
+        rows,
+        Path(a.cassettes_dir),
+        allowed_services=allowed,
+        read_only_tools=profile["mcp_read_only_tools"],
+        allow_echo=not a.no_echo,
+    )
+    print(json.dumps({
+        "cassette_sha256": res.cassette_sha256,
+        "cassette_path": str(res.cassette_path),
+        "source": res.source,
+        "servers": list(res.servers),
+        "kept_calls": res.kept_calls,
+        "excluded_counts": res.excluded_counts,
+        "expires_at": res.expires_at,
+    }, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

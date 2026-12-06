@@ -14,9 +14,10 @@ Status precedence: live_escape > cassette_expired > divergent > ok.
 and emit Approve-blocking `card.incomplete_kinds` entries (`mcp_live_escape`, `mcp_cassette_expired`,
 `mcp_replay_divergent`).
 
-`card.mcp_replay` wire contract (design-E8 v3.9 §1b + owner 10:37Z pins):
-- `gap` is a FRACTION (not percentage points), e.g. `gap=0.12` means 12 percentage points (matching
-  `max_arm_gap=0.10` and `miss_rate`).
+`card.mcp_replay` wire contract (design-E8 v3.9 §1b + owner 10:37Z & 11:04Z pins):
+- `gap` is the **absolute** difference between the two arms' unmatched rates, emitted as a non-negative
+  FRACTION in `[0, 1]` (never negative, not percentage points): e.g. `gap=0.12` means an absolute
+  12-percentage-point difference (matching `max_arm_gap=0.10` and `miss_rate`).
 - `ok` and `divergent` carry all fields:
     `status=divergent;rule=v1;source=gateway_span;arms=current:0/50(0.000),skill_notes@v2:6/50(0.120);`
     `gap=0.12;p=0.0312;fail_with_miss=current:0/0,skill_notes@v2:5/6;fail_no_miss=current:10/50,skill_notes@v2:8/44;`
@@ -33,10 +34,14 @@ import json
 import math
 import random
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
+
+from cap_harbor.mcp_replay import canonical_args_sha256, normalize_mcp_server_name, sanitize_value
+
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 MCP_REPLAY_RULE_VERSION = "v1"
 DEFAULT_MCP_REPLAY_MIN_MISS_TRIALS = 5
@@ -89,10 +94,11 @@ class TrialReplayRecord:
 
 
 def _fmt_fraction(val: float) -> str:
-    """Format a rate gap as a plain fraction (e.g. 0.12 for 12pp, never 12.0)."""
-    if abs(val) < 1e-12:
+    """Format an absolute rate gap as a plain non-negative fraction in [0, 1] (e.g. 0.12 for 12pp, never negative or 12.0)."""
+    v = abs(float(val))
+    if v < 1e-12:
         return "0.00"
-    text = f"{val:.4f}".rstrip("0")
+    text = f"{v:.4f}".rstrip("0")
     if text.endswith("."):
         text += "00"
     elif len(text.split(".")[1]) == 1:
@@ -101,9 +107,10 @@ def _fmt_fraction(val: float) -> str:
 
 
 def parse_replay_log(log_path: Path) -> dict[str, Any]:
-    """Summarize one trial's `verifier/mcp-replay.jsonl` file."""
+    """Summarize one trial's `verifier/mcp-replay.jsonl` file and its `(server, tool, args_sha)` multiset."""
     total = matched = repeated = unmatched = expired = malformed = 0
     sources: set[str] = set()
+    call_multiset: Counter[tuple[str, str, str]] = Counter()
     if not log_path.is_file():
         return {
             "exists": False,
@@ -114,6 +121,7 @@ def parse_replay_log(log_path: Path) -> dict[str, Any]:
             "expired_calls": 0,
             "malformed_lines": 0,
             "sources": frozenset(),
+            "call_multiset": call_multiset,
         }
     try:
         raw_lines = log_path.read_text(encoding="utf-8").splitlines()
@@ -127,6 +135,7 @@ def parse_replay_log(log_path: Path) -> dict[str, Any]:
             "expired_calls": 0,
             "malformed_lines": 1,
             "sources": frozenset(),
+            "call_multiset": call_multiset,
         }
     for line in raw_lines:
         text = line.strip()
@@ -150,6 +159,14 @@ def parse_replay_log(log_path: Path) -> dict[str, Any]:
             unmatched += 1
         elif st == "cassette_expired":
             expired += 1
+        srv = normalize_mcp_server_name(str(entry.get("server") or ""))
+        tool = str(entry.get("tool") or "").strip()
+        args_sha = str(entry.get("args_sha") or "").strip()
+        if tool and _SHA256_RE.fullmatch(args_sha):
+            call_multiset[(srv, tool, args_sha)] += 1
+        elif tool:
+            # Missing or malformed args_sha on a log line cannot match any real gateway/trajectory call.
+            call_multiset[(srv, tool, args_sha or "<missing>")] += 1
         src = str(entry.get("response_source") or "")
         if src in ("gateway_span", "echo"):
             sources.add(src)
@@ -162,22 +179,42 @@ def parse_replay_log(log_path: Path) -> dict[str, Any]:
         "expired_calls": expired,
         "malformed_lines": malformed,
         "sources": frozenset(sources),
+        "call_multiset": call_multiset,
     }
 
 
-def count_transcript_mcp_calls(trial_dir: Path, replay_servers: Sequence[str] = ()) -> int | None:
-    """Count MCP tool calls in `agent/trajectory.json` targeting `replay_servers` (None if no trajectory file)."""
+def _parse_args_for_hash(raw_args: Any) -> Any:
+    if isinstance(raw_args, str):
+        stripped = raw_args.strip()
+        if not stripped:
+            return {}
+        try:
+            return json.loads(stripped)
+        except json.JSONDecodeError:
+            return raw_args
+    return raw_args if raw_args is not None else {}
+
+
+def extract_transcript_call_multiset(
+    trial_dir: Path,
+    replay_servers: Sequence[str] = (),
+) -> Counter[tuple[str, str, str]] | None:
+    """Build exact `(server, tool, sanitized_args_sha)` multiset from Harbor's host-side `agent/trajectory.json`.
+
+    Returns None if no trajectory file is present, or raises/returns a sentinel mismatch via None-check
+    handling when unreadable.
+    """
     traj_path = trial_dir / "agent" / "trajectory.json"
     if not traj_path.is_file():
         return None
     try:
         doc = json.loads(traj_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        return -1  # Unreadable trajectory when replay is active fails closed
+        return Counter({("<corrupt>", "<trajectory>", "<corrupt>"): 1})
     if not isinstance(doc, dict):
-        return -1
-    server_slugs = {s.strip().replace(".", "-") for s in replay_servers if s and s.strip()}
-    count = 0
+        return Counter({("<corrupt>", "<trajectory>", "<corrupt>"): 1})
+    server_slugs = {normalize_mcp_server_name(s) for s in replay_servers if s and s.strip()}
+    calls: Counter[tuple[str, str, str]] = Counter()
     for step in doc.get("steps") or []:
         if not isinstance(step, dict):
             continue
@@ -187,18 +224,82 @@ def count_transcript_mcp_calls(trial_dir: Path, replay_servers: Sequence[str] = 
             fname = str(tc.get("function_name") or tc.get("name") or "").strip()
             if not fname:
                 continue
+            srv: str | None = None
+            tool: str | None = None
             if fname.startswith("mcp__"):
                 parts = fname.split("__", 2)
                 if len(parts) == 3:
-                    srv = parts[1].replace(".", "-")
-                    if not server_slugs or srv in server_slugs:
-                        count += 1
+                    cand_srv = normalize_mcp_server_name(parts[1])
+                    if not server_slugs or cand_srv in server_slugs:
+                        srv, tool = cand_srv, parts[2]
             elif server_slugs:
-                for srv in server_slugs:
-                    if fname.startswith(f"{srv}:") or fname.startswith(f"{srv}/"):
-                        count += 1
+                for cand_srv in server_slugs:
+                    if fname.startswith(f"{cand_srv}:"):
+                        srv, tool = cand_srv, fname[len(cand_srv) + 1 :]
                         break
-    return count
+                    if fname.startswith(f"{cand_srv}/"):
+                        srv, tool = cand_srv, fname[len(cand_srv) + 1 :]
+                        break
+            if srv is not None and tool:
+                raw_args = tc.get("arguments")
+                if raw_args is None:
+                    raw_args = tc.get("input")
+                args_sha = canonical_args_sha256(sanitize_value(_parse_args_for_hash(raw_args)))
+                calls[(srv, tool, args_sha)] += 1
+    return calls
+
+
+def fetch_gateway_trial_call_multisets(
+    spark,
+    mcp_calls_table: str,
+    rows: Sequence[Any],
+    *,
+    replay_servers_by_trial: Mapping[str, Sequence[str]] | None = None,
+) -> dict[str, Counter[tuple[str, str, str]]]:
+    """Query gateway-recorded MCP tool calls (`cap_traces.agent_mcp_calls`) per trial_id via `session_ids`.
+
+    Builds the authoritative `(server_slug, tool, sanitized_args_sha)` multiset outside the Sandbox so
+    an agent that truncates `/tmp/cap-mcp-replay.jsonl` and appends invented `"matched"` lines cannot
+    evade integrity detection (4c note (b)).
+    """
+    if spark is None or not mcp_calls_table:
+        return {}
+    sid_to_trial: dict[str, str] = {}
+    for r in rows:
+        tid = str(getattr(r, "trial_id", "") or "")
+        sids = getattr(r, "session_ids", None) or []
+        if not tid or not sids:
+            continue
+        for sid in sids:
+            if sid:
+                sid_to_trial[str(sid)] = tid
+    if not sid_to_trial:
+        return {}
+
+    from pyspark.sql import functions as F  # type: ignore[import-not-found]
+
+    df = (
+        spark.table(mcp_calls_table)
+        .where(F.col("client_session_id").isin(sorted(sid_to_trial)))
+        .select("client_session_id", "mcp_server", "mcp_tool", "tool_arguments")
+    )
+    out: dict[str, Counter[tuple[str, str, str]]] = {tid: Counter() for tid in set(sid_to_trial.values())}
+    for row in df.collect():
+        d = row.asDict(recursive=True) if hasattr(row, "asDict") else dict(row)
+        tid = sid_to_trial.get(str(d.get("client_session_id") or ""))
+        if not tid:
+            continue
+        srv = normalize_mcp_server_name(str(d.get("mcp_server") or ""))
+        tool = str(d.get("mcp_tool") or "").strip()
+        if not tool:
+            continue
+        if replay_servers_by_trial and tid in replay_servers_by_trial:
+            allowed = {normalize_mcp_server_name(s) for s in replay_servers_by_trial[tid] if s and s.strip()}
+            if allowed and srv not in allowed:
+                continue
+        args_sha = canonical_args_sha256(sanitize_value(_parse_args_for_hash(d.get("tool_arguments"))))
+        out[tid][(srv, tool, args_sha)] += 1
+    return out
 
 
 def _read_replay_meta(trial_dir: Path) -> dict[str, Any] | None:
@@ -218,8 +319,9 @@ def read_run_replay_records(
     rows: Sequence[Any],
     *,
     arm_name: str,
+    gateway_multisets: Mapping[str, Counter[tuple[str, str, str]]] | None = None,
 ) -> list[TrialReplayRecord]:
-    """Read `verifier/mcp-replay.jsonl`, `mcp-replay-meta.json`, and trajectory MCP counts for trials in `run_id`."""
+    """Read `verifier/mcp-replay.jsonl`, `mcp-replay-meta.json`, and compare `(server, tool, args_sha)` multisets."""
     run_dir = (volume_root / run_id) if volume_root is not None else None
     out: list[TrialReplayRecord] = []
     for r in rows:
@@ -243,6 +345,7 @@ def read_run_replay_records(
             "expired_calls": 0,
             "malformed_lines": 0,
             "sources": frozenset(),
+            "call_multiset": Counter(),
         }
         sources = set(stats["sources"])
         if meta and not sources:
@@ -256,11 +359,18 @@ def read_run_replay_records(
         if replay_active and not expired_trial:
             if meta.get("log_present") is False or not stats["exists"] or stats["malformed_lines"] > 0:
                 integrity_mismatch = True
-            elif trial_dir is not None:
-                replay_servers = meta.get("servers") if isinstance(meta.get("servers"), list) else []
-                transcript_calls = count_transcript_mcp_calls(trial_dir, replay_servers)
-                if transcript_calls is not None and transcript_calls != stats["total_calls"]:
-                    integrity_mismatch = True
+            else:
+                log_multiset: Counter[tuple[str, str, str]] = stats["call_multiset"]
+                # Authoritative comparison against gateway-recorded trial MCP calls when available (4c note (b)).
+                if gateway_multisets is not None and trial_id in gateway_multisets:
+                    if log_multiset != gateway_multisets[trial_id]:
+                        integrity_mismatch = True
+                # Independent host-side Harbor trajectory multiset cross-check when trajectory.json exists.
+                if not integrity_mismatch and trial_dir is not None:
+                    replay_servers = meta.get("servers") if isinstance(meta.get("servers"), list) else []
+                    transcript_multiset = extract_transcript_call_multiset(trial_dir, replay_servers)
+                    if transcript_multiset is not None and log_multiset != transcript_multiset:
+                        integrity_mismatch = True
 
         out.append(
             TrialReplayRecord(
@@ -442,7 +552,7 @@ def evaluate_mcp_replay(
     shared_tasks = sorted(set(c_stats["by_task"]) & set(b_stats["by_task"])) if b_stats else []
 
     if b_stats is not None:
-        gap = c_stats["rate"] - b_stats["rate"]
+        gap = abs(c_stats["rate"] - b_stats["rate"])
         task_diffs: list[float] = []
         tasks_with_misses = 0
         clean_tasks: set[str] = set()

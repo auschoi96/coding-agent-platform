@@ -413,6 +413,8 @@ resources:
               - /Volumes/${var.catalog}/cap_evals/harbor_runs
               - --gateway-requests-table
               - ${var.catalog}.cap_obs.gateway_requests
+              - --mcp-calls-table
+              - ${var.catalog}.cap_traces.agent_mcp_calls
               - --trial-application-id
               - ${var.trial_application_id}
               - --trigger

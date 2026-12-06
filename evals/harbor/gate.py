@@ -777,7 +777,7 @@ def load_profile(path: Path) -> dict:
         raise ValueError(f"{path.name}: a profile is a mapping of work_types, anchors and thresholds")
     if unknown := sorted(set(profile) - {"work_types", "anchors", "canaries", "max_context_increase", "max_initial_context_increase",
                                          "margin", "margin_rationale", "target_gain", "power", "pre_registration_digest",
-                                         "suite_role", "sample_manifest", "plan_record", "kind"}):
+                                         "suite_role", "sample_manifest", "plan_record", "kind", "mcp_read_only_tools"}):
         raise ValueError(f"{path.name}: unknown keys {', '.join(unknown)}")
     for key in ("max_context_increase", "max_initial_context_increase"):
         value = profile.get(key, 0)
@@ -813,6 +813,16 @@ def load_profile(path: Path) -> dict:
             raise ValueError(f"{path.name}: plan_record: {'; '.join(found)}")
     if profile.get("kind", "capability") not in ("capability", "regression"):
         raise ValueError(f"{path.name}: kind is capability (the default) or regression (a run can't read Safe: No breakage at best)")
+    if "mcp_read_only_tools" in profile:
+        raw_tools = profile["mcp_read_only_tools"]
+        if not isinstance(raw_tools, list):
+            raise ValueError(f"{path.name}: mcp_read_only_tools must be a list of '<service-slug>.<tool>' strings")
+        from cap_harbor.mcp_extract import parse_read_only_tools
+
+        try:
+            parse_read_only_tools(raw_tools)
+        except ValueError as e:
+            raise ValueError(f"{path.name}: {e}") from None
     work_types_of(profile, [])
     anchors_of(profile, [])
     canaries_of(profile, [])
@@ -1976,6 +1986,8 @@ def main() -> None:
                    help="Harbor runs volume root (/Volumes/<catalog>/cap_evals/harbor_runs) for reading per-trial MCP replay logs")
     p.add_argument("--gateway-requests-table", default="",
                    help="cap_obs.gateway_requests view for detecting cap-trial live MCP_SERVICE escapes during replay trials")
+    p.add_argument("--mcp-calls-table", default="",
+                   help="cap_traces.agent_mcp_calls view for authoritative (server, tool, args_sha) multiset integrity checks")
     p.add_argument("--trial-application-id", default="",
                    help="cap-trial service principal application ID for live MCP escape detection")
     p.add_argument("--trigger", default="", help="The Job run's trigger type ({{job.trigger.type}}): periodic for the nightly canary")
@@ -2284,14 +2296,19 @@ def judge(a, spark, mlflow, F) -> dict:
     mcp_replay_report = None
     has_expired_trial = any(getattr(r, "failure_cause", None) == "cassette_expired" for r in list(rows) + list(baseline))
     if getattr(a, "volume", "") or has_expired_trial:
-        from cap_harbor.mcp_gate import count_live_mcp_escapes, evaluate_mcp_replay, read_run_replay_records
+        from cap_harbor.mcp_gate import (
+            count_live_mcp_escapes,
+            evaluate_mcp_replay,
+            fetch_gateway_trial_call_multisets,
+            read_run_replay_records,
+        )
 
         vol_root = Path(a.volume) if getattr(a, "volume", "") else None
         cand_rows_for_mcp = list(counted(rows)) + [
             r for r in rows if getattr(r, "failure_cause", None) == "cassette_expired" and not (r.reward_valid and r.reward is not None)
         ]
-        cand_replay = read_run_replay_records(vol_root, a.run_id, cand_rows_for_mcp, arm_name=cand_arm_name)
-        base_replay = []
+        base_rows_by_id: dict[str, list] = {}
+        all_mcp_rows = list(cand_rows_for_mcp)
         for bid in baseline_ids:
             b_counted = [r for r in counted(baseline) if getattr(r, "run_id", None) == bid]
             b_expired = [
@@ -2300,7 +2317,23 @@ def judge(a, spark, mlflow, F) -> dict:
                 and getattr(r, "failure_cause", None) == "cassette_expired"
                 and not (r.reward_valid and r.reward is not None)
             ]
-            base_replay.extend(read_run_replay_records(vol_root, bid, b_counted + b_expired, arm_name="current"))
+            base_rows_by_id[bid] = b_counted + b_expired
+            all_mcp_rows.extend(base_rows_by_id[bid])
+
+        gateway_multisets = None
+        if getattr(a, "mcp_calls_table", "") and spark is not None:
+            gateway_multisets = fetch_gateway_trial_call_multisets(spark, a.mcp_calls_table, all_mcp_rows)
+
+        cand_replay = read_run_replay_records(
+            vol_root, a.run_id, cand_rows_for_mcp, arm_name=cand_arm_name, gateway_multisets=gateway_multisets
+        )
+        base_replay = []
+        for bid in baseline_ids:
+            base_replay.extend(
+                read_run_replay_records(
+                    vol_root, bid, base_rows_by_id[bid], arm_name="current", gateway_multisets=gateway_multisets
+                )
+            )
         has_replay_calls = any(
             r.total_calls > 0 or r.expired_calls > 0 or r.expired_trial or r.replay_active or r.integrity_mismatch
             for r in cand_replay + base_replay

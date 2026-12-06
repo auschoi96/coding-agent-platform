@@ -694,6 +694,8 @@ def preflight_mcp_cassettes(
                         if p.is_dir():
                             task_dirs.append(p)
 
+    # Registry dataset tasks (`datasets:` with no local `path`) skip this local preflight and are
+    # verified per-trial inside DatabricksSandboxEnvironment._install_mcp_replay.
     verified: list[tuple[str, str]] = []
     cdir = Path(cassettes_dir) if cassettes_dir else None
     for tdir in task_dirs:
@@ -702,8 +704,8 @@ def preflight_mcp_cassettes(
             continue
         if cdir is None:
             raise RuntimeError(
-                f"recorded sessions older than 30 days are deleted; record again "
-                f"(task {tdir.name!r} requires cassette {sha[:12]}, but --mcp-cassettes-dir is not set)"
+                f"MCP replay cassette required for task {tdir.name!r} ({sha[:12]}), "
+                "but --mcp-cassettes-dir is not set"
             )
         doc, status = mcp_extract.load_cassette_for_task(cdir, sha, now=now)
         if doc is None or status != "ok":

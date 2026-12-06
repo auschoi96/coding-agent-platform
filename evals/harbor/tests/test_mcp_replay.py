@@ -168,7 +168,7 @@ def test_sandbox_managed_mcp_and_codex_configs_support_stdio_replay(tmp_path: Pa
     merged = databricks_sandbox.merge_replay_mcp_servers(live, ["system.ai.genie_one_mcp"])
     cfg = databricks_sandbox.managed_mcp(merged)
     assert cfg["mcpServers"]["system-ai-genie_one_mcp"]["type"] == "stdio"
-    assert cfg["mcpServers"]["system-ai-genie_one_mcp"]["command"] == "python3"
+    assert cfg["mcpServers"]["system-ai-genie_one_mcp"]["command"] == "/usr/bin/python3"
     assert cfg["mcpServers"]["system-ai-genie_one_mcp"]["args"][0] == "/etc/cap-mcp-replay/mcp_replay.py"
     assert "url" not in cfg["mcpServers"]["system-ai-genie_one_mcp"]
     assert cfg["mcpServers"]["other-srv"]["type"] == "http"
@@ -176,14 +176,14 @@ def test_sandbox_managed_mcp_and_codex_configs_support_stdio_replay(tmp_path: Pa
     # Codex managed_config.toml and requirements.toml both accept normalized stdio replay servers cleanly
     codex_cfg = harbor_job.codex_managed_config("https://ws.invalid", "echo tok", merged)
     parsed_cfg = tomllib.loads(codex_cfg)
-    assert parsed_cfg["mcp_servers"]["system-ai-genie_one_mcp"]["command"] == "python3"
+    assert parsed_cfg["mcp_servers"]["system-ai-genie_one_mcp"]["command"] == "/usr/bin/python3"
     assert parsed_cfg["mcp_servers"]["other-srv"]["url"] == "https://ws.invalid/api/2.0/mcp/other"
 
     tier = tmp_path / "requirements.toml"
     tier.write_text('allowed_sandbox_modes = ["workspace-write"]\n\n[mcp_servers.old.identity]\nurl = "https://old"\n', encoding="utf-8")
     codex_req = harbor_job.codex_trial_requirements(tier, merged)
     parsed_req = tomllib.loads(codex_req)
-    assert parsed_req["mcp_servers"]["system-ai-genie_one_mcp"] == {"identity": {"command": "python3"}}
+    assert parsed_req["mcp_servers"]["system-ai-genie_one_mcp"] == {"identity": {"command": "/usr/bin/python3"}}
     assert parsed_req["mcp_servers"]["other-srv"] == {"identity": {"url": "https://ws.invalid/api/2.0/mcp/other"}}
 
 
@@ -201,11 +201,11 @@ def test_extract_and_replay_hash_symmetry_with_pii_and_dotted_server(tmp_path: P
                 "response_source": "gateway_span",
                 "sensitive": False,
                 "echo_error": False,
-                "read_only_hint": True,
             }
         ],
         tmp_path,
         allowed_services=["system.ai.genie_one_mcp"],
+        read_only_tools=["system-ai-genie_one_mcp.search_tickets"],
         now=now,
         secret_scanner=lambda _s: [],
     )
@@ -243,11 +243,11 @@ def test_install_mcp_replay_checks_python3_and_records_fail_closed_log_meta(tmp_
                 "response_source": "gateway_span",
                 "sensitive": False,
                 "echo_error": False,
-                "read_only_hint": True,
             }
         ],
         cdir,
         allowed_services=["system.ai.genie_one_mcp"],
+        read_only_tools=["system-ai-genie_one_mcp.list_tables"],
         now=now,
         secret_scanner=lambda _s: [],
     )
@@ -281,7 +281,7 @@ def test_install_mcp_replay_checks_python3_and_records_fail_closed_log_meta(tmp_
 
         async def exec(self, command, cwd=None, env=None, timeout_sec=None, user=None) -> ExecResult:
             self.execs.append(command)
-            if "command -v python3" in command:
+            if "test -x /usr/bin/python3" in command:
                 return ExecResult(stdout="", stderr="", return_code=0 if self._has_python3 else 1)
             return ExecResult(stdout="", stderr="", return_code=0)
 
@@ -290,9 +290,9 @@ def test_install_mcp_replay_checks_python3_and_records_fail_closed_log_meta(tmp_
                 raise RuntimeError("missing log")
             Path(target_path).write_text("", encoding="utf-8")
 
-    # 1. Missing python3 fails closed with clear error
+    # 1. Missing /usr/bin/python3 fails closed with clear error
     env_no_py = _FakeEnv(has_python3=False)
-    with pytest.raises(SandboxBuildFailedError, match="requires python3"):
+    with pytest.raises(SandboxBuildFailedError, match="requires /usr/bin/python3"):
         asyncio.run(env_no_py._install_mcp_replay())
 
     # 2. Present python3 installs into root-owned /etc/cap-mcp-replay and records log_present=False when download fails

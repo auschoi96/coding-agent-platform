@@ -138,19 +138,28 @@ def test_divergence_rule_explicit_boolean_and_clean_verdict_beside_incomplete() 
     ]
 
 
-def test_gap_is_emitted_as_fraction_example_0_12() -> None:
-    # 50 trials per arm: 0 misses in baseline, 6 misses in candidate -> gap = 6/50 = 0.12 (12pp)
-    base = [_rec(f"t{i}", "current", idx=k, unmatched=0) for i in range(10) for k in range(5)]
-    cand = [
-        _rec(f"t{i}", "cand", idx=k, unmatched=(1 if (i < 6 and k == 0) else 0))
+def test_gap_is_emitted_as_absolute_fraction_example_0_12() -> None:
+    # 50 trials per arm: 0 misses vs 6 misses -> absolute gap = |6/50 - 0| = 0.12 (never negative, both directions!)
+    zero_arm = [_rec(f"t{i}", "a1", idx=k, unmatched=0) for i in range(10) for k in range(5)]
+    six_arm = [
+        _rec(f"t{i}", "a2", idx=k, unmatched=(1 if (i < 6 and k == 0) else 0))
         for i in range(10)
         for k in range(5)
     ]
-    res = mcp_gate.evaluate_mcp_replay(cand, base, cand_arm="cand", base_arm="current")
-    assert res is not None
-    assert abs(res["gap"] - 0.12) < 1e-12
-    assert ";gap=0.12;" in res["label"]
-    assert ";gap=12" not in res["label"]
+    # Direction 1: arm 1 (base) < arm 2 (cand)
+    res_pos = mcp_gate.evaluate_mcp_replay(six_arm, zero_arm, cand_arm="cand", base_arm="current")
+    assert res_pos is not None
+    assert abs(res_pos["gap"] - 0.12) < 1e-12
+    assert ";gap=0.12;" in res_pos["label"]
+    assert ";gap=-" not in res_pos["label"]
+    assert ";gap=12" not in res_pos["label"]
+
+    # Direction 2: arm 1 (base) > arm 2 (cand) -> MUST still be positive 0.12 (never negative!)
+    res_rev = mcp_gate.evaluate_mcp_replay(zero_arm, six_arm, cand_arm="cand", base_arm="current")
+    assert res_rev is not None
+    assert abs(res_rev["gap"] - 0.12) < 1e-12
+    assert ";gap=0.12;" in res_rev["label"]
+    assert ";gap=-" not in res_rev["label"]
 
 
 def test_any_arm_above_max_unmatched_or_live_escape_forces_incomplete_never_better_or_worse() -> None:
@@ -256,7 +265,15 @@ def test_missing_log_and_transcript_count_mismatch_fail_closed_to_incomplete(tmp
     rep1 = mcp_gate.evaluate_mcp_replay(recs1, cand_arm="cand")
     assert rep1 is not None and rep1["status"] == "divergent"
 
-    # Case 2: replay log exists with 1 call, but agent/trajectory.json shows 2 MCP calls -> mismatch = Incomplete
+    # Case 2: agent truncated the log and appended an invented "matched" line with the SAME total call count (1 vs 1)
+    # but different (server, tool, args_sha) -> multiset check catches it (4c note (b))!
+    from cap_harbor.mcp_replay import canonical_args_sha256, sanitize_value
+    from collections import Counter
+
+    real_args = {"sql": "SELECT 1"}
+    real_sha = canonical_args_sha256(sanitize_value(real_args))
+    forged_sha = canonical_args_sha256(sanitize_value({"sql": "SELECT 999"}))
+
     t2_dir = tmp_path / run_id / "trial-forged"
     (t2_dir / "verifier").mkdir(parents=True)
     (t2_dir / "agent").mkdir(parents=True)
@@ -264,32 +281,52 @@ def test_missing_log_and_transcript_count_mismatch_fail_closed_to_incomplete(tmp
         json.dumps({"replay_active": True, "source": "gateway_span", "servers": ["system-ai-genie_one_mcp"], "log_present": True}),
         encoding="utf-8",
     )
+    # Forged 1-line log (same count = 1 as real call, different args_sha)
     (t2_dir / "verifier" / "mcp-replay.jsonl").write_text(
-        json.dumps({"status": "matched", "response_source": "gateway_span", "tool": "list_tables"}) + "\n",
+        json.dumps({
+            "status": "matched",
+            "response_source": "gateway_span",
+            "server": "system-ai-genie_one_mcp",
+            "tool": "list_tables",
+            "args_sha": forged_sha,
+        }) + "\n",
         encoding="utf-8",
     )
     (t2_dir / "agent" / "trajectory.json").write_text(
         json.dumps({
             "steps": [
-                {"tool_calls": [{"function_name": "mcp__system-ai-genie_one_mcp__list_tables"}]},
-                {"tool_calls": [{"function_name": "mcp__system-ai-genie_one_mcp__get_schema"}]},
+                {"tool_calls": [{"function_name": "mcp__system-ai-genie_one_mcp__list_tables", "arguments": real_args}]},
             ]
         }),
         encoding="utf-8",
     )
     row2 = SimpleNamespace(trial_id="tid-2", trial_name="trial-forged", task_name="t2", reward=1.0, reward_valid=True, failure_cause=None)
+    # Caught by host-side trajectory multiset even without gateway multiset
     recs2 = mcp_gate.read_run_replay_records(tmp_path, run_id, [row2], arm_name="cand")
     assert recs2[0].integrity_mismatch is True
     rep2 = mcp_gate.evaluate_mcp_replay(recs2, cand_arm="cand")
     assert rep2 is not None and rep2["status"] == "divergent"
 
-    # Case 3: matching 2 calls in log and 2 calls in trajectory -> clean (ok)
+    # Caught by authoritative gateway-recorded multiset even if trajectory is absent
+    (t2_dir / "agent" / "trajectory.json").unlink()
+    gw_multiset = {"tid-2": Counter({("system-ai-genie_one_mcp", "list_tables", real_sha): 1})}
+    recs2_gw = mcp_gate.read_run_replay_records(tmp_path, run_id, [row2], arm_name="cand", gateway_multisets=gw_multiset)
+    assert recs2_gw[0].integrity_mismatch is True
+    rep2_gw = mcp_gate.evaluate_mcp_replay(recs2_gw, cand_arm="cand")
+    assert rep2_gw is not None and rep2_gw["status"] == "divergent"
+
+    # Case 3: matching (server, tool, args_sha) in log AND gateway multiset -> clean (ok)
     (t2_dir / "verifier" / "mcp-replay.jsonl").write_text(
-        json.dumps({"status": "matched", "response_source": "gateway_span", "tool": "list_tables"}) + "\n"
-        + json.dumps({"status": "matched", "response_source": "gateway_span", "tool": "get_schema"}) + "\n",
+        json.dumps({
+            "status": "matched",
+            "response_source": "gateway_span",
+            "server": "system-ai-genie_one_mcp",
+            "tool": "list_tables",
+            "args_sha": real_sha,
+        }) + "\n",
         encoding="utf-8",
     )
-    recs3 = mcp_gate.read_run_replay_records(tmp_path, run_id, [row2], arm_name="cand")
+    recs3 = mcp_gate.read_run_replay_records(tmp_path, run_id, [row2], arm_name="cand", gateway_multisets=gw_multiset)
     assert recs3[0].integrity_mismatch is False
     rep3 = mcp_gate.evaluate_mcp_replay(recs3, cand_arm="cand")
     assert rep3 is not None and rep3["status"] == "ok"
