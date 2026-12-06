@@ -50,7 +50,7 @@ IMMUTABLE = ("catalog", "workspace_host", "workspace_id", "account_id", "kit_fol
 # eval_application_id would make the eval Jobs run as another SP (the verifier, #242). environment, kit_commit and trial_secret are
 # derived, never kit.yaml's.
 BUNDLE_IMMUTABLE = ("catalog", "workspace_id", "kit_folder", "ci_application_id", "probe_application_id", "eval_application_id",
-                    "trial_application_id", "trial_secret", "environment", "kit_commit")
+                    "trial_application_id", "trial_secret", "reviewers_group", "environment", "kit_commit")
 # Allowed schema keys in kit.yaml (infra/terraform/workspace/kit.tf and modules/bundle-vars/main.tf, kept equal by ops/tests):
 # unknown top-level, terraform.*, grant_policies.* or bundles.* keys are refused before report() runs.
 KIT_TOP_KEYS = frozenset({
@@ -103,7 +103,7 @@ ENVIRONMENT_KEYS = {"force_build"}
 PROFILE_KEYS = {
     "work_types", "anchors", "canaries", "max_context_increase", "max_initial_context_increase",
     "margin", "margin_rationale", "target_gain", "power", "pre_registration_digest",
-    "suite_role", "sample_manifest", "plan_record", "kind",
+    "suite_role", "sample_manifest", "plan_record", "kind", "mcp_read_only_tools",
 }
 # Where a suite's task paths may lead, from evals/harbor (the code folder the eval Jobs run in): the release's task folders, and the
 # overlay's own.
@@ -609,11 +609,52 @@ def check_suite(doc, overlay: set[str], release_paths: set[str]) -> list[str]:
     return problems
 
 
+MCP_SERVICE_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+MCP_TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]*$")
+
+
 def check_profile(doc) -> list[str]:
-    """An overlaid suite profile: only gate.py load_profile's keys (the gate checks their values)."""
+    """An overlaid suite profile: only gate.py load_profile's keys, plus draft-time validation of mcp_read_only_tools."""
     if not isinstance(doc, dict):
         return ["a profile is a mapping"]
-    return [f"key {k!r} isn't a profile key" for k in sorted(set(doc) - PROFILE_KEYS, key=repr)]
+    problems = [f"key {k!r} isn't a profile key" for k in sorted(set(doc) - PROFILE_KEYS, key=repr)]
+    if "mcp_read_only_tools" in doc and doc["mcp_read_only_tools"] is not None:
+        raw_tools = doc["mcp_read_only_tools"]
+        if not isinstance(raw_tools, list):
+            problems.append("mcp_read_only_tools must be a list of '<service-slug>.<tool>' strings")
+        else:
+            seen: set[tuple[str, str]] = set()
+            for idx, entry in enumerate(raw_tools):
+                if not isinstance(entry, str) or not entry.strip():
+                    problems.append(f"mcp_read_only_tools[{idx}]: must be '<service-slug>.<tool>', got {entry!r}")
+                    continue
+                if entry != entry.strip() or any(ch.isspace() for ch in entry):
+                    problems.append(f"mcp_read_only_tools[{idx}]: must not contain whitespace, got {entry!r}")
+                    continue
+                if len(entry) > 256:
+                    problems.append(f"mcp_read_only_tools[{idx}]: exceeds 256 characters")
+                    continue
+                if "." not in entry:
+                    problems.append(f"mcp_read_only_tools[{idx}]: must be '<service-slug>.<tool>', got {entry!r}")
+                    continue
+                srv_raw, tool = entry.rsplit(".", 1)
+                if (
+                    ".." in srv_raw
+                    or srv_raw.endswith(".")
+                    or not MCP_SERVICE_SLUG_RE.fullmatch(srv_raw)
+                    or not MCP_TOOL_NAME_RE.fullmatch(tool)
+                ):
+                    problems.append(
+                        f"mcp_read_only_tools[{idx}]: must be '<service-slug>.<tool>' using plain ASCII identifiers, got {entry!r}"
+                    )
+                    continue
+                srv = srv_raw.replace(".", "-")
+                key = (srv, tool)
+                if key in seen:
+                    problems.append(f"mcp_read_only_tools[{idx}]: duplicate entry '{srv}.{tool}'")
+                else:
+                    seen.add(key)
+    return problems
 
 
 def check_eval_suite(value, env: str, overlay: set[str], release_paths: set[str]) -> list[str]:

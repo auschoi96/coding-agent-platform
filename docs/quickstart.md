@@ -48,6 +48,7 @@ production in a second pull request, after its evals (`docs/admin-playbook.md` s
 | Your developers (`KIT_DEVELOPERS`) | `USE CATALOG` (added in step 4 where it's missing, never by Terraform), `USE SCHEMA` on `cap_gateway`, `EXECUTE` on the three services, `READ VOLUME` on `cap_gateway.clients` (what their machines install, step 8), and `USE SCHEMA` and `READ VOLUME` on the skills schemas (to download published skills). The kill switch removes the `EXECUTE` grants (`docs/admin-playbook.md`). |
 | Your readers (`KIT_ADMIN_EMAIL`) | `USE CATALOG` (as for developers), plus `SELECT` on the usage and session views and the eval tables (not the transcripts: Terraform `transcript_readers`, empty by default). |
 | Your approvers (`cap-approvers-<workspace_id>-<env>`) | `USE CATALOG`, `USE SCHEMA` on `cap_obs` and `SELECT`/`MODIFY` on `cap_obs.change_approvals_v1` (change-set approvals); `USE SCHEMA` on `cap_evals`, `WRITE VOLUME` on `cap_evals.benchmark_sessions`, `SELECT` on `cap_evals.benchmark_examples`, and `SELECT` on `cap_evals.harbor_gate_results` (to check the eval run an approval links; skipped when the group is in `eval_readers`, whose grant covers it); `SELECT`/`MODIFY` on `cap_obs.app_actions_v1` (the launch audit rows); `USE SCHEMA` on `cap_gateway` and `EXECUTE` on `cap_gateway.cap_assistant` (governed by the kill switch); `USE SCHEMA` on `cap_assistant` and `SELECT`/`MODIFY` on `cap_assistant.assistant_sessions_v1` (protected by a mandatory `owner_user = current_user()` row filter). From the bootstrap notebook, not Terraform: `USE SCHEMA` on `cap_ops` and `READ VOLUME` on its `inputs` and `changes` volumes. |
+| Your blind reviewers (`cap-reviewers-<workspace_id>-<env>`) | `USE CATALOG`, `USE SCHEMA` on `cap_evals`, `SELECT` on `cap_evals.faithfulness_review` (granted by `cap-faithfulness-sample` with `REVOKE MODIFY`), and `SELECT`/`MODIFY` on `cap_evals.faithfulness_answers` (append-only OBO human review answers). Zero grants on `faithfulness_item_meta`, `harbor_trials`, or `cap_faithfulness_hmac`. Created empty (the running admin is never auto-added). For strict blinding, include **no workspace admins, no `eval_readers`, and no owner of `cap_secrets`** (an `eval_reader` can still search `harbor_trials` by diff text). Give non-admin reviewers `CAN_USE` on `cap-admin` and `cap-evals` via a workspace-assigned group in `kit.yaml`'s `command_center_group` (it cannot name the unassigned account group `cap-reviewers-<workspace_id>-<env>`, so non-admin reviewers need both memberships; `command_center_group` grants `CAN_USE` on those two resources only, never `eval_readers` or admin). Reviewers without `eval_readers` access see `/review` and Home; analytics result pages require `eval_readers` access (intended blindness). |
 
 **What it creates:**
 - In the kit catalog:
@@ -171,10 +172,11 @@ Manager role; the catalog's owner or a metastore admin for any grant you don't h
 **Changes, costs, undo:** creates the service principals `cap-ci`, `cap-probe`, `cap-eval` and `cap-trial` (plus any optional ones),
 appends their IDs to `~/cap-values.sh`, grants `cap-ci` four privileges on the kit catalog, adds it to `admins`, makes it a manager
 of `cap-eval`, keeps `cap-trial`'s secret in a schema `cap_secrets` that you own, readable by `cap-eval`, and creates the approvers
-account group `cap-approvers-$KIT_WORKSPACE_ID-$KIT_ENV` with you in it. No compute runs. Undo:
+account group `cap-approvers-$KIT_WORKSPACE_ID-$KIT_ENV` (with you in it) and the empty blind-reviewers account group
+`cap-reviewers-$KIT_WORKSPACE_ID-$KIT_ENV` (without adding you). No compute runs. Undo:
 `databricks service-principals delete <id>`, the grants with `"remove"` in place of `"add"`, `databricks secrets-uc delete-secret
 $KIT_CATALOG.cap_secrets.cap_trial_oauth`, `databricks secrets-uc delete-secret $KIT_CATALOG.cap_secrets.cap_faithfulness_hmac` and `databricks schemas delete $KIT_CATALOG.cap_secrets`, `databricks api delete
-/api/2.0/account/scim/v2/Groups/$CAP_APPROVERS_ID`, and the UI changes reversed.
+/api/2.0/account/scim/v2/Groups/$CAP_APPROVERS_ID`, `databricks api delete /api/2.0/account/scim/v2/Groups/$CAP_REVIEWERS_ID`, and the UI changes reversed.
 After step 4, `cap-eval`'s rule set belongs to Terraform, so take the Manager role back there, not in the UI.
 
 **Done when** (read-only, your profile; each line prints `true` or a value):
@@ -191,6 +193,7 @@ echo "cap-ci is a Manager of cap-eval: $(databricks api get "/api/2.0/preview/ac
 echo "cap-eval reads cap-trial's secret: $(databricks grants get secret $KIT_CATALOG.cap_secrets.cap_trial_oauth -o json | jq --arg p "$CAP_EVAL_APP_ID" '[.privilege_assignments[]? | select(.principal == $p) | .privileges[]?] | index("READ_SECRET") != null')"
 echo "cap-eval reads the blind-review HMAC secret: $(databricks grants get secret $KIT_CATALOG.cap_secrets.cap_faithfulness_hmac -o json | jq --arg p "$CAP_EVAL_APP_ID" '[.privilege_assignments[]? | select(.principal == $p) | .privileges[]?] | index("READ_SECRET") != null')"
 echo "you approve change sets: $(databricks api get "/api/2.0/account/scim/v2/Groups/$CAP_APPROVERS_ID" -o json | jq --arg n "cap-approvers-$KIT_WORKSPACE_ID-$KIT_ENV" --arg me "$(databricks current-user me -o json | jq -r .id)" '.displayName == $n and ([.members[]? | select(.["$ref"] == "Users/" + $me)] | length == 1)')"
+echo "blind reviewers group exists: $(databricks api get "/api/2.0/account/scim/v2/Groups/$CAP_REVIEWERS_ID" -o json | jq --arg n "cap-reviewers-$KIT_WORKSPACE_ID-$KIT_ENV" '.displayName == $n')"
 ```
 The last two match by ID, not name: two installs in one account can each have a `cap-ci`. The rule-set read is a GET; it works with a workspace
 profile.
@@ -320,6 +323,19 @@ their lines from the file. Then:
     `databricks api get "/api/2.0/account/scim/v2/Groups?filter=displayName%20eq%20%22cap-approvers-$KIT_WORKSPACE_ID-$KIT_ENV%22&attributes=id,displayName"`,
     put it in `~/cap-values.sh` as `CAP_APPROVERS_ID`, and check the Done when line. If not, have it renamed. Approval is single-person for now (gap 83): whoever drafts a change can
   approve it. Its creator, holders of Manage on it and account admins change who's in it.
+
+- **Create the blind-reviewers group (empty).** Its direct members answer blind human faithfulness reviews in `cap-admin` (`/review`).
+  Leave it empty at install — do **not** add yourself if you are a workspace admin, an `eval_reader`, or the owner of `cap_secrets`.
+  For strict blinding, add only non-admin human reviewers who are **not** workspace admins, **not** in `eval_readers` (an `eval_reader`
+  can still search `harbor_trials` by diff text), and **not** the owner of `cap_secrets`, and give them `CAN_USE` on `cap-admin` and the
+  `cap-evals` SQL warehouse via a workspace-assigned group in `kit.yaml`'s `command_center_group` (two memberships: the unassigned account
+  group `cap-reviewers-<workspace_id>-<env>` cannot be named in `command_center_group`). Reviewers without `eval_readers` access see
+  `/review` and Home; analytics result pages require `eval_readers` access (intended blindness):
+  ```bash
+  source ~/cap-values.sh && cd "$KIT_REPO" && export DATABRICKS_CONFIG_PROFILE=$KIT_PROFILE
+  R=$(databricks api post /api/2.0/account/scim/v2/Groups --json "{\"schemas\": [\"urn:ietf:params:scim:schemas:core:2.0:Group\"], \"displayName\": \"cap-reviewers-$KIT_WORKSPACE_ID-$KIT_ENV\"}" -o json | jq -r .id)
+  [ -n "$R" ] && [ "$R" != null ] && echo "export CAP_REVIEWERS_ID=$R" >> ~/cap-values.sh && source ~/cap-values.sh && echo $CAP_REVIEWERS_ID
+  ```
 
 **Check:** every line of Done when prints `true` (the Manager line can't be `true` until its UI step is done). A `false` names the missing
 step; the usual ones are the admins membership of the wrong `cap-ci` (compare IDs, not names) and a Manager grant made to the other one.

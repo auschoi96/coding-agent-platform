@@ -78,6 +78,8 @@ locals {
     kit_commit  = var.kit_commit
     # The UC secret the bootstrap writes cap-trial's OAuth secret to.
     trial_secret = try("${tostring(local.kit.catalog)}.cap_secrets.cap_trial_oauth", null)
+    # Dedicated account group for blind human faithfulness reviewers (Release Y).
+    reviewers_group = try("cap-reviewers-${tostring(local.kit.workspace_id)}-${var.environment}", null)
   })
   # Values that go into SQL text an alert runs as its owner, cap-ci (bundles/telemetry and bundles/evals resources/alerts.yml
   # query_text): the catalog as an unquoted identifier, these thresholds as bare numbers. Anything else could change the alert's SQL,
@@ -95,6 +97,7 @@ locals {
     environment               = "set from the environment's name, not per bundle"
     kit_commit                = "set by the deploy (the checkout's or the release's commit), not in kit.yaml"
     trial_secret              = "derived from the catalog (<catalog>.cap_secrets.cap_trial_oauth), not in kit.yaml"
+    reviewers_group           = "derived from workspace_id and environment (cap-reviewers-<workspace_id>-<env>), not in kit.yaml"
     catalog                   = local.identity
     workspace_id              = local.identity
     kit_folder                = local.identity

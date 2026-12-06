@@ -51,6 +51,10 @@ variables:
     description: >-
       Full name of the Unity Catalog secret holding cap-trial's OAuth secret, <catalog>.<schema>.<name>. The admin creates the schema and
       the secret and grants cap-eval USE_SCHEMA on the schema and READ_SECRET on the secret (docs/quickstart.md step 1).
+  reviewers_group:
+    description: >-
+      Dedicated account group for blind human faithfulness reviewers (cap-reviewers-<workspace_id>-<env>), derived from workspace_id
+      and environment by modules/bundle-vars. cap-faithfulness-sample grants it SELECT only on cap_evals.faithfulness_review.
   eval_warehouse_id:
     description: SQL warehouse cap-evals (bundles/core), which the eval dashboard and alerts query, found by name at deploy time.
     lookup:

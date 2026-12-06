@@ -33,6 +33,7 @@ export function kitEnv(env: NodeJS.ProcessEnv = process.env): KitEnv {
     probeAppId: env.CAP_PROBE_APP_ID ?? '',
     evalAppId: env.CAP_EVAL_APP_ID ?? '',
     workspaceId: (env.CAP_WORKSPACE_ID ?? env.DATABRICKS_WORKSPACE_ID ?? '').trim() || undefined,
+    reviewersGroup: (env.CAP_REVIEWERS_GROUP ?? '').trim() || undefined,
     workspaceUrl: host && !host.startsWith('http') ? `https://${host}` : host,
   };
 }

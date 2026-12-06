@@ -351,7 +351,12 @@ def attempts_of(rows: list[dict], comparison_id: str | None, *, hmac_key: bytes 
 
 
 def _ts_key(value) -> str:
-    """Normalize a timestamp (datetime or ISO string) to a lexicographically sortable UTC string."""
+    """Normalize a timestamp (datetime or ISO string) to a lexicographically sortable UTC string.
+
+    Note (T-5): string inputs are returned verbatim as text and could mis-order mixed formats
+    (`Z` vs `+00:00`, with vs without fractional seconds, Spark space form); no live mixing path
+    exists today (post-Y consolidation item with `gate.parse_utc_timestamp`).
+    """
     if value is None:
         return ""
     if isinstance(value, datetime):

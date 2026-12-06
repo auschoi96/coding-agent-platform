@@ -3,6 +3,14 @@
 # rows, one row per regression gate run (evals/harbor/gate.py) one per integrity scan of a trial (evals/harbor/cap_harbor/integrity.py) and one per quality score of a trial (evals/harbor/cap_harbor/quality.py). Bundles have no table resource, so they live here, like the T0 views. Adding a column alters the table in place; the provider
 # refuses a type change at plan time.
 
+locals {
+  # Dedicated account group for blind human faithfulness reviewers (Release Y): created empty by bootstrap
+  # (never auto-adding the running admin). Granted USE_CATALOG (via cap-deploy catalog_access), USE_SCHEMA
+  # on cap_evals, SELECT on faithfulness_review (by cap-faithfulness-sample with REVOKE MODIFY), and
+  # SELECT+MODIFY on faithfulness_answers. Zero grants on faithfulness_item_meta, harbor_trials, or secrets.
+  reviewers_group = "cap-reviewers-${local.kit.workspace_id}-${var.environment}"
+}
+
 resource "databricks_grant" "evals_ci" {
   schema     = "${local.kit.catalog}.cap_evals"
   principal  = data.databricks_service_principal.ci.application_id
@@ -1257,11 +1265,11 @@ resource "databricks_grant" "judge_scores_approvers" {
 # Governance & server-side enforcement:
 # - delta.appendOnly = "true" turns MODIFY into INSERT-only (no UPDATE/DELETE).
 # - delta.enableRowTracking = "true" lets audits cross-check Delta commit history against answered_by.
-# - OBO INSERT (SELECT, MODIFY) is granted ONLY to local.approvers_group (an account group guaranteed
-#   in every kit install; workspace-local command_center_group cannot receive UC grants).
+# - OBO INSERT (SELECT, MODIFY) is granted ONLY to local.reviewers_group (cap-reviewers-<workspace_id>-<env>,
+#   a dedicated account group created empty by bootstrap; never auto-includes workspace admins).
 # - cap-eval receives SELECT only (never MODIFY), so automated Jobs and judges can never insert a
 #   human row into this table. cap-admin's app SP receives zero grants here.
-# - Non-approver eval_readers receive SELECT only, deduplicated via setsubtract (#203).
+# - eval_readers receive SELECT only, deduplicated against local.reviewers_group via setsubtract (#203).
 # - Never write test rows to this table.
 resource "databricks_sql_table" "faithfulness_answers" {
   catalog_name       = local.kit.catalog
@@ -1363,17 +1371,26 @@ resource "databricks_grant" "faithfulness_answers_eval" {
   privileges = ["SELECT"]
 }
 
-# OBO INSERT-only (MODIFY on an appendOnly Delta table) for the reviewers group (local.approvers_group).
-resource "databricks_grant" "faithfulness_answers_approvers" {
+# Dedicated reviewers group gets USE_SCHEMA on cap_evals (deduplicated against eval_readers, #203).
+# Zero grants on harbor_trials, faithfulness_item_meta, judge_scores, judge_labels, or cap_secrets.
+resource "databricks_grant" "reviewers_evals" {
+  count      = contains(local.kit.eval_readers, local.reviewers_group) ? 0 : 1
+  schema     = "${local.kit.catalog}.cap_evals"
+  principal  = local.reviewers_group
+  privileges = ["USE_SCHEMA"]
+}
+
+# OBO INSERT-only (MODIFY on an appendOnly Delta table) for the dedicated reviewers group (local.reviewers_group).
+resource "databricks_grant" "faithfulness_answers_reviewers" {
   table      = databricks_sql_table.faithfulness_answers.id
-  principal  = local.approvers_group
+  principal  = local.reviewers_group
   privileges = ["SELECT", "MODIFY"]
 }
 
-# Non-approver eval_readers get read-only SELECT; approvers_group is subtracted so its SELECT+MODIFY
+# eval_readers get read-only SELECT; reviewers_group is subtracted so its SELECT+MODIFY
 # grant never collides with a duplicate authoritative grant (#203).
 resource "databricks_grant" "faithfulness_answers_readers" {
-  for_each   = setsubtract(toset(local.kit.eval_readers), toset([local.approvers_group]))
+  for_each   = setsubtract(toset(local.kit.eval_readers), toset([local.reviewers_group]))
   table      = databricks_sql_table.faithfulness_answers.id
   principal  = each.key
   privileges = ["SELECT"]
@@ -1482,4 +1499,20 @@ resource "databricks_grant" "faithfulness_item_meta_admin_app" {
   table      = databricks_sql_table.faithfulness_item_meta.id
   principal  = local.admin_app_sp
   privileges = ["SELECT"]
+}
+
+# ---- Governed offline MCP replay cassette volume (Release Y MCP replay) --------------------------
+# Volume cap_evals.mcp_cassettes is created by bundles/core/resources/volumes.yml (no inline grants).
+# Cassettes are extracted, redacted, PII-scrubbed, and secret-scanned by
+# evals/harbor/cap_harbor/mcp_extract.py, stored outside adopted task folders by SHA-256 hash, and
+# swept on a 30-day retention clock by cap-benchmark-retention
+# (evals/harbor/cap_harbor/session_intake.py --cassettes-volume).
+# Access is strictly cap-eval (READ_VOLUME, WRITE_VOLUME) ONLY — the Harbor orchestrator uploads
+# each trial's single cassette root-owned (0644) into its Sandbox so cap-trial needs ZERO grant on
+# mcp_cassettes. ZERO grants to cap-trial, eval_readers, approvers_group, reviewers_group,
+# transcript_readers, or admin_app_sp.
+resource "databricks_grant" "mcp_cassettes_eval" {
+  volume     = "${local.kit.catalog}.cap_evals.mcp_cassettes"
+  principal  = data.databricks_service_principal.eval.application_id
+  privileges = ["READ_VOLUME", "WRITE_VOLUME"]
 }

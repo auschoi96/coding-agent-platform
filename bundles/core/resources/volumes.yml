@@ -31,3 +31,14 @@ resources:
       name: benchmark_sessions
       volume_type: MANAGED
       comment: Normalized ATIF example sessions and generated benchmark drafts (credential-redacted; catalog admins, cap-eval, and approver staging uploads only).
+    # Governed offline MCP replay cassettes (Release Y MCP replay, 30-day retention). Cassettes live outside adopted task folders and are
+    # referenced by SHA-256 hash from task.toml, extracted/redacted/secret-scanned by evals/harbor/cap_harbor/mcp_extract.py, and
+    # swept on a 30-day clock by cap-benchmark-retention (session_intake.py --cassettes-volume). Grants are managed authoritatively in
+    # infra/terraform/workspace/eval_results.tf (not inline here): cap-eval holds READ_VOLUME + WRITE_VOLUME only; zero grants to
+    # cap-trial, eval_readers, approvers, reviewers, or transcript_readers.
+    mcp_cassettes:
+      catalog_name: ${var.catalog}
+      schema_name: ${resources.schemas.cap_evals_schema.name}
+      name: mcp_cassettes
+      volume_type: MANAGED
+      comment: Governed offline MCP replay cassettes referenced by SHA-256 hash (30-day retention via cap-benchmark-retention; redacted and secret-scanned by mcp_extract.py; cap-eval RW only).

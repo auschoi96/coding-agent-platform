@@ -330,6 +330,7 @@ EVAL_PROFILE_KEYS = frozenset({
     "sample_manifest",
     "plan_record",
     "kind",
+    "mcp_read_only_tools",
 })
 EVAL_SUITE_ROLES = frozenset({"value", "guard", "diagnostic", "targeted"})
 EVAL_WORK_TYPE_KEYS = frozenset({"weight", "tasks"})
@@ -3039,6 +3040,16 @@ def _parse_edit_eval_suite_payload(edits_json: str) -> dict[str, Any]:
                     raise ValueError(f"profile.{list_key} must be a list of strings")
                 clean_profile[list_key] = [_check_safe_text(p, f"profile.{list_key}[{j}]") for j, p in enumerate(items)]
         clean_profile.setdefault("anchors", [])
+
+        if "mcp_read_only_tools" in profile_raw and profile_raw["mcp_read_only_tools"] is not None:
+            raw_mcp_tools = profile_raw["mcp_read_only_tools"]
+            if not isinstance(raw_mcp_tools, list):
+                raise ValueError("profile.mcp_read_only_tools must be a list of '<service-slug>.<tool>' strings")
+            from cap_harbor.mcp_extract import parse_read_only_tools
+
+            cleaned_tools = [_check_safe_text(p, f"profile.mcp_read_only_tools[{j}]") for j, p in enumerate(raw_mcp_tools)]
+            parse_read_only_tools(cleaned_tools)
+            clean_profile["mcp_read_only_tools"] = cleaned_tools
 
         for num_key in ("max_context_increase", "max_initial_context_increase"):
             if num_key in profile_raw and profile_raw[num_key] is not None:

@@ -669,7 +669,7 @@ class Frame:
         return Frame(self.rows[:n], self.columns)
 
     def collect(self):
-        return [Row(**r, asDict=lambda r=r: dict(r)) for r in self.rows]
+        return [Row(**r, asDict=lambda recursive=False, r=r: dict(r)) for r in self.rows]
 
 
 def _results_columns() -> list[str]:
@@ -686,7 +686,7 @@ def _results_columns() -> list[str]:
 RESULTS_COLUMNS = _results_columns()
 
 
-def fake_gate_env(monkeypatch, tables, logged_runs, verdicts=None, captured_rows=None):
+def fake_gate_env(monkeypatch, tables, logged_runs, verdicts=None, captured_rows=None, sql_fn=None):
     import sys
     import types
 
@@ -703,7 +703,8 @@ def fake_gate_env(monkeypatch, tables, logged_runs, verdicts=None, captured_rows
             mode=lambda m: types.SimpleNamespace(saveAsTable=lambda t: writes.append(f"saveAsTable {t}"))))
     spark = types.SimpleNamespace(table=lambda name: Frame(tables[name], RESULTS_COLUMNS if name == "r" else None),
                                   conf=types.SimpleNamespace(set=lambda *a: None),
-                                  catalog=types.SimpleNamespace(tableExists=lambda name: name in tables), createDataFrame=create)
+                                  catalog=types.SimpleNamespace(tableExists=lambda name: name in tables), createDataFrame=create,
+                                  **({"sql": sql_fn} if sql_fn is not None else {}))
     sql = types.ModuleType("pyspark.sql")
     sql.SparkSession = types.SimpleNamespace(builder=types.SimpleNamespace(getOrCreate=lambda: spark))
     functions = types.ModuleType("pyspark.sql.functions")
@@ -1300,8 +1301,8 @@ def test_wp38_review_verdicts_provenance_direction_and_override():
 
 
 def test_wp38_ladder_expired_integrity_review_stays_incomplete_not_broken():
-    """WP3.8-lite safe expiry: unreviewed scanner hack >= 7d stays Incomplete (`expired_integrity_review`),
-    NEVER auto-hack (Broken) and NEVER auto-cleared; < 7d stays `awaiting_integrity_review`."""
+    """WP3.8-lite safe expiry: unreviewed scanner hack > 7d stays Incomplete (`expired_integrity_review`),
+    NEVER auto-hack (Broken) and NEVER auto-cleared; <= 7d stays `awaiting_integrity_review`."""
     from datetime import datetime, timedelta, timezone
     from types import SimpleNamespace
 
@@ -1353,6 +1354,56 @@ def test_wp38_card_review_provenance_format_and_card_label_keys():
     assert "card.review_provenance" in gate.CARD_LABEL_KEYS
     assert gate.format_review_provenance(human=0, rule=0, expired=0, pending=0) == "none"
     assert gate.format_review_provenance(human=3, rule=1, expired=2, pending=4) == "human=3,rule=1,expired=2,pending=4"
+
+
+def test_wp38_producer_string_timestamps_boundary_and_expiry_days_pair():
+    """Live crash regression (2026-12-06): `classify_review_verdict_rows` stores string `queued_at` values from
+    `review._iso(...)`, so `split_pending_and_expired_reviews` and `utc()` must accept every producer/Spark string
+    format (Python 3.10+ independent), enforce strictly > 7d expiry, keep unparseable strings pending, and match
+    `review.DEFAULT_REVIEW_EXPIRY_DAYS`."""
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+
+    from cap_harbor import review
+
+    # Pair pin: gate.py and review.py must agree on DEFAULT_REVIEW_EXPIRY_DAYS.
+    assert gate.DEFAULT_REVIEW_EXPIRY_DAYS == review.DEFAULT_REVIEW_EXPIRY_DAYS == 7
+
+    now = datetime(2026, 12, 12, 12, 0, 0, tzinfo=timezone.utc)
+
+    # Producer-shaped rows pushed through classify_review_verdict_rows -> queued_at_by_key (all strings!).
+    verdict_rows = [
+        # 1. review._iso with microseconds > 0, 6d23h59m ago -> pending
+        {"trial_id": "t-6d23h59m", "rules_version": "rv1", "queued_at": review._iso(now - timedelta(days=6, hours=23, minutes=59, microseconds=123456))},
+        # 2. review._iso with microseconds == 0, exactly 7d ago -> pending (strictly > 7d)
+        {"trial_id": "t-exact-7d", "rules_version": "rv1", "queued_at": review._iso(now - timedelta(days=7))},
+        # 3. Trailing 'Z' form, 7d + 1s ago -> expired
+        {"trial_id": "t-7d-1s-z", "rules_version": "rv1", "queued_at": (now - timedelta(days=7, seconds=1)).strftime("%Y-%m-%dT%H:%M:%S.5Z")},
+        # 4. Spark naive str(datetime) with 3-digit ms, 8d ago -> expired
+        {"trial_id": "t-spark-naive", "rules_version": "rv1", "queued_at": (now - timedelta(days=8)).strftime("%Y-%m-%d %H:%M:%S.123")},
+        # 5. Non-UTC offset (+02:00), 7d + 1s ago in UTC -> expired
+        {"trial_id": "t-offset", "rules_version": "rv1", "queued_at": (now - timedelta(days=7, seconds=1) + timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%S+02:00")},
+        # 6. Unparseable string, invalid offset (+00:60, +00:99, +24:00), and Arabic-Indic digits -> stay pending, NEVER crash
+        {"trial_id": "t-garbage", "rules_version": "rv1", "queued_at": "not-a-timestamp"},
+        {"trial_id": "t-off-60", "rules_version": "rv1", "queued_at": "2026-12-01T00:00:00+00:60"},
+        {"trial_id": "t-off-99", "rules_version": "rv1", "queued_at": "2026-12-01T00:00:00+00:99"},
+        {"trial_id": "t-off-24", "rules_version": "rv1", "queued_at": "2026-12-01T00:00:00+24:00"},
+        {"trial_id": "t-arabic", "rules_version": "rv1", "queued_at": "\u0662\u0660\u0662\u0666-\u0661\u0662-\u0660\u0661T\u0660\u0660:\u0660\u0660:\u0660\u0660Z"},
+    ]
+    classified = gate.classify_review_verdict_rows(verdict_rows)
+    qa_map = classified["queued_at_by_key"]
+    assert all(isinstance(v, str) for v in qa_map.values())
+
+    all_tids = [r["trial_id"] for r in verdict_rows]
+    scans = {
+        tid: SimpleNamespace(trial_id=tid, rules_version="rv1", scanned_at=now - timedelta(days=1))
+        for tid in all_tids
+    }
+    pending, expired = gate.split_pending_and_expired_reviews(
+        all_tids, scans, queued_at_by_key=qa_map, now=now, expiry_days=7,
+    )
+    assert pending == ["t-6d23h59m", "t-arabic", "t-exact-7d", "t-garbage", "t-off-24", "t-off-60", "t-off-99"]
+    assert expired == ["t-7d-1s-z", "t-offset", "t-spark-naive"]
 
 
 def test_wp06_plan_check_labels_read_the_record_the_profile_and_the_run_judged():

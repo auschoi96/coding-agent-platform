@@ -19,6 +19,7 @@ from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from databricks.sdk import WorkspaceClient
 from databricks.sdk.core import Config
@@ -263,9 +264,9 @@ _TOML_HEADER = re.compile(r"^\s*\[([^\]]+)\]\s*(?:#.*)?$")
 CAP_CODEX_AGENT_PATH = "cap_harbor.codex_agent:CapCodexAgent"
 
 
-def codex_managed_config(host: str, token_command: str, mcp_servers: list[dict[str, str]]) -> str:
-    """Render trial /etc/codex/managed_config.toml: call-time Sandbox token auth for cap_gateway and Streamable HTTP MCP servers,
-    analytics off, and zero static tokens (docs/evidence/m16-codex-restore.md)."""
+def codex_managed_config(host: str, token_command: str, mcp_servers: list[dict[str, Any]]) -> str:
+    """Render trial /etc/codex/managed_config.toml: call-time Sandbox token auth for cap_gateway and Streamable HTTP or
+    offline stdio replay MCP servers, analytics off, and zero static tokens (docs/evidence/m16-codex-restore.md)."""
     if not token_command.strip():
         raise ValueError("token_command is empty")
     lines = [
@@ -287,24 +288,36 @@ def codex_managed_config(host: str, token_command: str, mcp_servers: list[dict[s
     ]
     mcp_helper = f'printf \'{{"Authorization":"Bearer %s"}}\' "$({token_command})"'
     for s in mcp_servers:
-        name, url = s["name"], s["url"]
+        name = str(s["name"])
         if not _CODEX_TABLE_KEY.fullmatch(name):
             raise ValueError(f"invalid Codex MCP server table key: {name!r}")
-        lines += [
-            "",
-            f"[mcp_servers.{name}]",
-            f"url = {json.dumps(url)}",
-            f"http_headers_helper = {json.dumps(mcp_helper)}",
-            'default_tools_approval_mode = "approve"',
-        ]
+        if s.get("transport") == "stdio":
+            command = str(s["command"])
+            args_list = [str(a) for a in (s.get("args") or [])]
+            lines += [
+                "",
+                f"[mcp_servers.{name}]",
+                f"command = {json.dumps(command)}",
+                f"args = {json.dumps(args_list)}",
+                'default_tools_approval_mode = "approve"',
+            ]
+        else:
+            url = str(s["url"])
+            lines += [
+                "",
+                f"[mcp_servers.{name}]",
+                f"url = {json.dumps(url)}",
+                f"http_headers_helper = {json.dumps(mcp_helper)}",
+                'default_tools_approval_mode = "approve"',
+            ]
     rendered = "\n".join(lines) + "\n"
     tomllib.loads(rendered)
     return rendered
 
 
-def codex_trial_requirements(tier_file: Path, mcp_servers: list[dict[str, str]]) -> str:
+def codex_trial_requirements(tier_file: Path, mcp_servers: list[dict[str, Any]]) -> str:
     """Adapt policies/codex/<env>/requirements.toml for trials: keep every policy requirement intact and replace developer `ug`
-    MCP identities with exact Streamable HTTP URL identities for the trial's MCP servers (or an empty allowlist when none)."""
+    MCP identities with exact Streamable HTTP URL or offline stdio replay command identities (or an empty allowlist when none)."""
     if not tier_file.is_file():
         raise ValueError(f"{tier_file} is missing: has Terraform published policies/codex/<env> to the clients volume?")
     raw = tier_file.read_text(encoding="utf-8")
@@ -322,17 +335,24 @@ def codex_trial_requirements(tier_file: Path, mcp_servers: list[dict[str, str]])
         kept.append(line)
     while kept and not kept[-1].strip():
         kept.pop()
+    expected: dict[str, dict[str, dict[str, str]]] = {}
     if mcp_servers:
         for s in mcp_servers:
-            name, url = s["name"], s["url"]
+            name = str(s["name"])
             if not _CODEX_TABLE_KEY.fullmatch(name):
                 raise ValueError(f"invalid Codex MCP server table key: {name!r}")
-            kept += ["", f"[mcp_servers.{name}.identity]", f"url = {json.dumps(url)}"]
+            if s.get("transport") == "stdio":
+                command = str(s["command"])
+                kept += ["", f"[mcp_servers.{name}.identity]", f"command = {json.dumps(command)}"]
+                expected[name] = {"identity": {"command": command}}
+            else:
+                url = str(s["url"])
+                kept += ["", f"[mcp_servers.{name}.identity]", f"url = {json.dumps(url)}"]
+                expected[name] = {"identity": {"url": url}}
     else:
         kept += ["", "[mcp_servers]"]
     rendered = "\n".join(kept) + "\n"
     parsed = tomllib.loads(rendered)
-    expected = {s["name"]: {"identity": {"url": s["url"]}} for s in mcp_servers}
     if (parsed.get("mcp_servers") or {}) != expected:
         raise ValueError("rendered Codex requirements.toml MCP allowlist mismatch")
     return rendered
@@ -642,6 +662,67 @@ def _is_canary_task(task_dir: Path, profile: dict | None, canaries_fn) -> tuple[
     return False, name
 
 
+def preflight_mcp_cassettes(
+    code_dir: Path,
+    *,
+    suite: str | None = None,
+    task_path: str | None = None,
+    cassettes_dir: str | Path | None = None,
+    agent: str = "claude-code",
+    now=None,
+) -> list[tuple[str, str]]:
+    """Fail closed BEFORE launching Harbor if any task references an unsupported harness or missing/expired cassette.
+
+    Returns list of `(task_name, cassette_sha256)` verified ready for replay.
+    """
+    import yaml
+    from cap_harbor import mcp_extract
+    from cap_harbor.databricks_sandbox import task_mcp_replay_metadata
+
+    task_dirs: list[Path] = []
+    if task_path:
+        p = Path(task_path).resolve()
+        if p.is_dir():
+            task_dirs.append(p)
+    elif suite:
+        suite_file = Path(code_dir) / suite
+        if suite_file.is_file():
+            doc = yaml.safe_load(suite_file.read_text(encoding="utf-8")) or {}
+            if isinstance(doc, dict) and isinstance(doc.get("tasks"), list):
+                for entry in doc["tasks"]:
+                    if isinstance(entry, dict) and isinstance(entry.get("path"), str):
+                        p = (Path(code_dir) / entry["path"]).resolve()
+                        if p.is_dir():
+                            task_dirs.append(p)
+
+    # Registry dataset tasks (`datasets:` with no local `path`) skip this local preflight and are
+    # verified per-trial inside DatabricksSandboxEnvironment._install_mcp_replay.
+    verified: list[tuple[str, str]] = []
+    cdir = Path(cassettes_dir) if cassettes_dir else None
+    for tdir in task_dirs:
+        sha, _ = task_mcp_replay_metadata(tdir / "environment")
+        if not sha:
+            continue
+        if agent not in ("claude-code", "codex"):
+            raise RuntimeError(
+                f"MCP replay cassettes are supported only on harnesses with managed MCP config "
+                f"(claude-code, codex), not {agent!r} (task {tdir.name!r})"
+            )
+        if cdir is None:
+            raise RuntimeError(
+                f"MCP replay cassette required for task {tdir.name!r} ({sha[:12]}), "
+                "but --mcp-cassettes-dir is not set"
+            )
+        doc, status = mcp_extract.load_cassette_for_task(cdir, sha, now=now)
+        if doc is None or status != "ok":
+            raise RuntimeError(
+                f"recorded sessions older than 30 days are deleted; record again "
+                f"(task {tdir.name!r}, cassette {sha[:12]}: {status})"
+            )
+        verified.append((tdir.name, sha))
+    return verified
+
+
 def stage_canaries(
     code_dir: Path,
     *,
@@ -789,6 +870,8 @@ def plan_arm(a, arm, mcp: list[str], skill_dirs: list[Path], with_tier: bool, ho
             settings_out = write_trial_settings(Path(a.developer_settings), local_out / "trial-settings", token_command,
                                                 tuple(mcp_name(f) for f in mcp), model=arm.model.split("/", 1)[-1])
             settings_dirs.insert(0, str(settings_out))
+    if getattr(a, "mcp_cassettes_dir", ""):
+        extra_eks.append(f"mcp_cassettes_dir={a.mcp_cassettes_dir}")
     component_args = [arg for d in skill_dirs for arg in ("--skill", str(d))]
     if mcp:
         component_args += ["--ek", f"mcp_servers={json.dumps(trial_mcp(host, mcp))}"]
@@ -1009,6 +1092,7 @@ def main() -> int:
     p.add_argument("--shipped-components", choices=["config", "none"], default="none",
                    help="config: give the agent the MCP servers and skills of the published coding-agent config, as developers get them "
                         "(--skills and --mcp-servers add candidates on top, a candidate skill replacing the shipped version); none: only those flags")
+    p.add_argument("--mcp-cassettes-dir", default="", help="Optional governed MCP cassettes volume root (/Volumes/<catalog>/cap_evals/mcp_cassettes)")
     p.add_argument("--variant", default="",
                    help="Deliberate variant of the as-shipped setup, recorded with each trial; no-policy-tier is the control row without --policy-tier")
     p.add_argument("--agent", default="claude-code")
@@ -1150,6 +1234,13 @@ def main() -> int:
                    *[d for arm in arms for d in (Path(a.volume) / arm.run_id, Path("/tmp/harbor-jobs") / arm.run_id)]]
         if taken := [str(d) for d in outputs if d.exists()]:
             raise RuntimeError(f"these run folders already exist, so the run id was used before: {taken}")
+    preflight_mcp_cassettes(
+        Path(a.code_dir),
+        suite=a.suite,
+        task_path=getattr(a, "task_path", None),
+        cassettes_dir=getattr(a, "mcp_cassettes_dir", "") or None,
+        agent=a.agent,
+    )
     canary_stage_dir, staged_suite, staged_task_path, canary_secrets = stage_canaries(
         Path(a.code_dir),
         suite=a.suite,

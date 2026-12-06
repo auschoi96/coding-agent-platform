@@ -1115,7 +1115,7 @@ describe('M3 Contract v4.1 (SP-only faithfulness_item_meta, fail-closed), S2 rev
       runSql: (stmt, params) => {
         queriedStatements.push(stmt);
         if (stmt.includes('is_account_group_member')) {
-          expect(params).toEqual({ group: 'cap-approvers-123456-kit' });
+          expect(params).toEqual({ group: 'cap-reviewers-123456-kit' });
           // Caller can SELECT both tables (e.g. eval_readers), but is NOT in reviewersGroup!
           return Promise.resolve([['reader-only@example.invalid', 'false']]);
         }
@@ -1150,6 +1150,87 @@ describe('M3 Contract v4.1 (SP-only faithfulness_item_meta, fail-closed), S2 rev
     const closedSitting = await appNoWs.invoke<{ reason?: string }>('GET', '/api/cc/review/sitting');
     expect(closedSitting.status).toBe(403);
     expect(closedSitting.body.reason).toBe('not_reviewer');
+  });
+
+  it('4c check #3: membership check runs BEFORE loadItemMeta — missing/non-member gets 403/hidden (never 503), member + failed meta gets 503', async () => {
+    // Path A: group missing or caller not a member -> is_account_group_member returns false.
+    // Even if spRunSql is broken (throws), spRunSql is NEVER called and response is NEVER 503.
+    let spCallsNonMember = 0;
+    const appNonMember = createMockApp();
+    const envWithExplicitGroup = {
+      ...kitEnv({
+        CAP_CATALOG: 'test_catalog',
+        CAP_KIT_FOLDER: '/Workspace/kit',
+        CAP_BUNDLE_TARGET: 'prod',
+        CAP_WORKSPACE_ID: '123456',
+        CAP_REVIEWERS_GROUP: 'cap-reviewers-123456-prod',
+      }),
+      warehouse: 'wh_test_123',
+    };
+    registerReviewRoutes(appNonMember.app, passthroughAsUser, envWithExplicitGroup, {
+      runSql: (stmt, params) => {
+        if (stmt.includes('is_account_group_member')) {
+          expect(params).toEqual({ group: 'cap-reviewers-123456-prod' });
+          return Promise.resolve([['outsider@example.invalid', 'false']]);
+        }
+        throw new Error('should not query review tables for non-member');
+      },
+      spRunSql: () => {
+        spCallsNonMember += 1;
+        return Promise.reject(new Error('SP warehouse down'));
+      },
+    });
+    const nmSummary = await appNonMember.invoke<ReviewSummaryResponse>('GET', '/api/cc/review/summary');
+    expect(nmSummary.status).toBe(200);
+    expect(nmSummary.body.isReviewer).toBe(false);
+    expect(nmSummary.body.pendingForViewer).toBe(0);
+    const nmSitting = await appNonMember.invoke<{ reason?: string; error?: string }>('GET', '/api/cc/review/sitting');
+    expect(nmSitting.status).toBe(403);
+    expect(nmSitting.body.reason).toBe('not_reviewer');
+    expect(nmSitting.body.error).toBeUndefined();
+    expect(spCallsNonMember).toBe(0);
+
+    // Path B: confirmed member of cap-reviewers-* whose SP loadItemMeta fails -> 503 meta_unavailable on both endpoints.
+    let spCallsMember = 0;
+    const appMember = createMockApp();
+    registerReviewRoutes(appMember.app, passthroughAsUser, envWithExplicitGroup, {
+      runSql: (stmt) => {
+        if (stmt.includes('is_account_group_member')) {
+          return Promise.resolve([['reviewer@example.invalid', 'true']]);
+        }
+        if (stmt.includes('faithfulness_review')) {
+          return Promise.resolve([
+            [
+              'rec-1',
+              JSON.stringify({
+                sample_key: 'hmac_sample_1',
+                task_instruction: 'Fix null check',
+                diff_text: 'diff --git a/a.py b/a.py\n@@ -1 +1,2 @@\n+x = 1',
+                repo: 'demo-repo',
+              }),
+              null,
+              null,
+              '2026-12-06T09:00:00Z',
+            ],
+          ]);
+        }
+        return Promise.resolve([]);
+      },
+      spRunSql: () => {
+        spCallsMember += 1;
+        return Promise.reject(new Error('SP item_meta read timeout'));
+      },
+      logWarn: () => {},
+    });
+    const memSummary = await appMember.invoke<{ reason?: string; error?: string }>('GET', '/api/cc/review/summary');
+    expect(memSummary.status).toBe(503);
+    expect(memSummary.body.reason).toBe('meta_unavailable');
+    expect(memSummary.body.error).toBe("Reviews aren't available right now");
+    const memSitting = await appMember.invoke<{ reason?: string; error?: string }>('GET', '/api/cc/review/sitting');
+    expect(memSitting.status).toBe(503);
+    expect(memSitting.body.reason).toBe('meta_unavailable');
+    expect(memSitting.body.error).toBe("Reviews aren't available right now");
+    expect(spCallsMember).toBe(2);
   });
 
   it('S3: week.done and measuredSecondsHistory count DISTINCT items (not Back-edit or second-reviewer events)', async () => {
