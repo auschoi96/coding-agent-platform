@@ -546,6 +546,7 @@ def test_the_jobs_yml_job_and_gate_arguments_are_wired():
     assert params[params.index("--meta-table") + 1] == "${var.catalog}.cap_evals.faithfulness_item_meta"
     assert params[params.index("--hmac-secret") + 1] == "${var.catalog}.cap_secrets.cap_faithfulness_hmac"
     assert params[params.index("--reviewers") + 1] == "${var.reviewers_group}"
+    assert params[params.index("--enqueue-managed-queue") + 1] == "false"
     assert task["python_wheel_task"]["entry_point"] == "run"
 
     gates = [t for j in cfg["resources"]["jobs"].values() for t in j.get("tasks", []) if t.get("task_key") == "gate"]

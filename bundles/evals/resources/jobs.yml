@@ -1089,6 +1089,8 @@ resources:
               - ${var.kit_folder}/cap-evals
               - --reviewers
               - ${var.reviewers_group}
+              - --enqueue-managed-queue
+              - "false"
               - --per-cell
               - "{{job.parameters.per_cell}}"
               - --seed
