@@ -720,6 +720,17 @@ def test_sf2_fetch_gateway_multisets_scopes_to_per_trial_replayed_servers(tmp_pa
     assert recs3[0].gateway_unchecked is True
     assert recs3[0].integrity_mismatch is False
 
+    # N-1: direct call to read_run_replay_records where gateway_multisets DOES contain tid-1 while
+    # meta has servers=[] still pins the read-side `not replayed_servers` guard (unchecked, not divergent).
+    from collections import Counter
+
+    direct_ms = {"tid-1": Counter({("other-live-mcp", "live_lookup", real_sha): 1})}
+    recs3_direct = mcp_gate.read_run_replay_records(
+        tmp_path, run_id, [row], arm_name="cand", gateway_multisets=direct_ms, cassettes_dir=cdir,
+    )
+    assert recs3_direct[0].gateway_unchecked is True
+    assert recs3_direct[0].integrity_mismatch is False
+
     # 5. Unchecked escape forces Incomplete with `mcp_escape_unchecked`, reason text, and escape_rows=na (never Better!)
     rep = mcp_gate.evaluate_mcp_replay(
         [_rec("t1", "cand"), _rec("t2", "cand")],
