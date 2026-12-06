@@ -1521,6 +1521,9 @@ def split_pending_and_expired_reviews(
                 try:
                     anchor = utc(raw_ts)
                 except (TypeError, ValueError, AttributeError):
+                    # T-3: an unparseable queued_at intentionally stays pending rather than falling back to
+                    # scanned_at (both awaiting_integrity_review and expired_integrity_review are Incomplete and
+                    # Approve-blocking). Note: the gate's timestamp parsers across modules are a post-Y consolidation.
                     anchor = None
         # Strictly > cutoff ("past the review expiry" / "(>7d)"): exactly 7d stays pending.
         if anchor is not None and (ref_now - anchor) > cutoff:
@@ -1677,11 +1680,12 @@ def per_task(rows, hacked: frozenset[str] = frozenset()) -> dict[str, tuple[int,
 
 # Python-3.10-independent UTC timestamp parser covering every producer/Spark shape:
 # - datetime (naive -> UTC, aware -> astimezone(UTC))
-# - ISO strings with 'T' or space separator, optional 1-9 fractional digits, and 'Z', '+/-HH:MM', '+/-HHMM', or naive (UTC).
+# - ISO strings with 'T' or space separator, ASCII [0-9] digits only, optional 1-9 fractional digits,
+#   and 'Z', '+/-HH:MM', '+/-HHMM', or naive (UTC).
 _ISO_TS_RE = re.compile(
-    r"^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})"
-    r"(?:\.(\d{1,9}))?"
-    r"(?:([Zz])|([+-])(\d{2}):?(\d{2}))?$"
+    r"^([0-9]{4})-([0-9]{2})-([0-9]{2})[T ]([0-9]{2}):([0-9]{2}):([0-9]{2})"
+    r"(?:\.([0-9]{1,9}))?"
+    r"(?:([Zz])|([+-])([0-9]{2}):?([0-9]{2}))?$"
 )
 
 
@@ -1700,9 +1704,10 @@ def parse_utc_timestamp(value) -> datetime:
     microsecond = int((frac + "000000")[:6]) if frac else 0
     _, tz_sign, tz_hh, tz_mm = m.group(8), m.group(9), m.group(10), m.group(11)
     if tz_sign is not None:
-        off_min = int(tz_hh) * 60 + int(tz_mm)
-        if off_min >= 24 * 60:
+        oh, om = int(tz_hh), int(tz_mm)
+        if oh > 23 or om >= 60:
             raise ValueError(f"invalid timezone offset in timestamp: {value!r}")
+        off_min = oh * 60 + om
         if tz_sign == "-":
             off_min = -off_min
         tz = timezone(timedelta(minutes=off_min))

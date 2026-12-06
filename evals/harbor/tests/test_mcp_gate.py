@@ -698,6 +698,28 @@ def test_sf2_fetch_gateway_multisets_scopes_to_per_trial_replayed_servers(tmp_pa
     recs2 = mcp_gate.read_run_replay_records(tmp_path, run_id, [row], arm_name="cand", gateway_multisets=ms2, cassettes_dir=cdir)
     assert recs2[0].integrity_mismatch is True
 
+    # 3. SF-2 edge (12:14Z): replay-active trial with NO known replayed servers (absent from replay_servers_by_trial)
+    # MUST set gateway_unchecked=True and integrity_mismatch=False (never unscoped divergent, never clean).
+    (t_dir / "verifier" / "mcp-replay-meta.json").write_text(
+        json.dumps({
+            "replay_active": True,
+            "cassette_sha256": c_sha,
+            "source": "gateway_span",
+            "servers": [],
+            "log_present": True,
+        }),
+        encoding="utf-8",
+    )
+    (t_dir / "verifier" / "mcp-replay.jsonl").write_text("", encoding="utf-8")
+    (t_dir / "agent" / "trajectory.json").write_text(json.dumps({"steps": []}), encoding="utf-8")
+    ms3 = mcp_gate.fetch_gateway_trial_call_multisets(
+        sp_non_replayed, "cat.cap_traces.agent_mcp_calls", [row], replay_servers_by_trial={},
+    )
+    assert "tid-1" not in ms3
+    recs3 = mcp_gate.read_run_replay_records(tmp_path, run_id, [row], arm_name="cand", gateway_multisets=ms3, cassettes_dir=cdir)
+    assert recs3[0].gateway_unchecked is True
+    assert recs3[0].integrity_mismatch is False
+
     # 5. Unchecked escape forces Incomplete with `mcp_escape_unchecked`, reason text, and escape_rows=na (never Better!)
     rep = mcp_gate.evaluate_mcp_replay(
         [_rec("t1", "cand"), _rec("t2", "cand")],

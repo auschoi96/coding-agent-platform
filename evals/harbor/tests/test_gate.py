@@ -1300,8 +1300,8 @@ def test_wp38_review_verdicts_provenance_direction_and_override():
 
 
 def test_wp38_ladder_expired_integrity_review_stays_incomplete_not_broken():
-    """WP3.8-lite safe expiry: unreviewed scanner hack >= 7d stays Incomplete (`expired_integrity_review`),
-    NEVER auto-hack (Broken) and NEVER auto-cleared; < 7d stays `awaiting_integrity_review`."""
+    """WP3.8-lite safe expiry: unreviewed scanner hack > 7d stays Incomplete (`expired_integrity_review`),
+    NEVER auto-hack (Broken) and NEVER auto-cleared; <= 7d stays `awaiting_integrity_review`."""
     from datetime import datetime, timedelta, timezone
     from types import SimpleNamespace
 
@@ -1382,8 +1382,12 @@ def test_wp38_producer_string_timestamps_boundary_and_expiry_days_pair():
         {"trial_id": "t-spark-naive", "rules_version": "rv1", "queued_at": (now - timedelta(days=8)).strftime("%Y-%m-%d %H:%M:%S.123")},
         # 5. Non-UTC offset (+02:00), 7d + 1s ago in UTC -> expired
         {"trial_id": "t-offset", "rules_version": "rv1", "queued_at": (now - timedelta(days=7, seconds=1) + timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%S+02:00")},
-        # 6. Unparseable string -> stays pending, NEVER crashes
+        # 6. Unparseable string, invalid offset (+00:60, +00:99, +24:00), and Arabic-Indic digits -> stay pending, NEVER crash
         {"trial_id": "t-garbage", "rules_version": "rv1", "queued_at": "not-a-timestamp"},
+        {"trial_id": "t-off-60", "rules_version": "rv1", "queued_at": "2026-12-01T00:00:00+00:60"},
+        {"trial_id": "t-off-99", "rules_version": "rv1", "queued_at": "2026-12-01T00:00:00+00:99"},
+        {"trial_id": "t-off-24", "rules_version": "rv1", "queued_at": "2026-12-01T00:00:00+24:00"},
+        {"trial_id": "t-arabic", "rules_version": "rv1", "queued_at": "\u0662\u0660\u0662\u0666-\u0661\u0662-\u0660\u0661T\u0660\u0660:\u0660\u0660:\u0660\u0660Z"},
     ]
     classified = gate.classify_review_verdict_rows(verdict_rows)
     qa_map = classified["queued_at_by_key"]
@@ -1397,7 +1401,7 @@ def test_wp38_producer_string_timestamps_boundary_and_expiry_days_pair():
     pending, expired = gate.split_pending_and_expired_reviews(
         all_tids, scans, queued_at_by_key=qa_map, now=now, expiry_days=7,
     )
-    assert pending == ["t-6d23h59m", "t-exact-7d", "t-garbage"]
+    assert pending == ["t-6d23h59m", "t-arabic", "t-exact-7d", "t-garbage", "t-off-24", "t-off-60", "t-off-99"]
     assert expired == ["t-7d-1s-z", "t-offset", "t-spark-naive"]
 
 

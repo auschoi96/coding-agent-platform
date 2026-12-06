@@ -292,19 +292,27 @@ def fetch_gateway_trial_call_multisets(
         .where(F.col("client_session_id").isin(sorted(sid_to_trial)))
         .select("client_session_id", "mcp_server", "mcp_tool", "tool_arguments")
     )
-    out: dict[str, Counter[tuple[str, str, str]]] = {tid: Counter() for tid in set(sid_to_trial.values())}
+    out: dict[str, Counter[tuple[str, str, str]]] = {}
+    for tid in set(sid_to_trial.values()):
+        if replay_servers_by_trial is not None:
+            allowed_for_tid = {normalize_mcp_server_name(s) for s in (replay_servers_by_trial.get(tid) or ()) if s and s.strip()}
+            if not allowed_for_tid:
+                # SF-2 edge: a trial with no known replayed servers is omitted so read_run_replay_records
+                # marks it gateway_unchecked=True (never falling back to an unscoped view comparison).
+                continue
+        out[tid] = Counter()
     for row in df.collect():
         d = row.asDict(recursive=True) if hasattr(row, "asDict") else dict(row)
         tid = sid_to_trial.get(str(d.get("client_session_id") or ""))
-        if not tid:
+        if not tid or tid not in out:
             continue
         srv = normalize_mcp_server_name(str(d.get("mcp_server") or ""))
         tool = str(d.get("mcp_tool") or "").strip()
         if not tool:
             continue
-        if replay_servers_by_trial and tid in replay_servers_by_trial:
-            allowed = {normalize_mcp_server_name(s) for s in replay_servers_by_trial[tid] if s and s.strip()}
-            if allowed and srv not in allowed:
+        if replay_servers_by_trial is not None:
+            allowed = {normalize_mcp_server_name(s) for s in (replay_servers_by_trial.get(tid) or ()) if s and s.strip()}
+            if srv not in allowed:
                 continue
         args_sha = canonical_args_sha256(sanitize_value(_parse_args_for_hash(d.get("tool_arguments"))))
         out[tid][(srv, tool, args_sha)] += 1
@@ -422,12 +430,14 @@ def read_run_replay_records(
                 integrity_mismatch = True
             else:
                 log_multiset: Counter[tuple[str, str, str]] = stats["call_multiset"]
-                # SF-1: One-directional gateway view comparison (span lag can only remove rows from
+                # SF-1 & SF-2 edge: One-directional gateway view comparison (span lag can only remove rows from
                 # cap_traces.agent_mcp_calls):
+                # - No known replayed servers for this trial (or absent from gateway_multisets / empty view) ->
+                #   `gateway_unchecked=True` (`mcp_escape_unchecked`, never unscoped divergent and never clean).
                 # - A call in the view that the log lacks -> real alarm (`integrity_mismatch=True` -> divergent).
-                # - A call in the log that the view lacks, or an empty view -> `gateway_unchecked=True` (`mcp_escape_unchecked`).
+                # - A call in the log that the view lacks -> `gateway_unchecked=True` (`mcp_escape_unchecked`).
                 if gateway_multisets is not None:
-                    if not gateway_multisets or trial_id not in gateway_multisets or not any(gateway_multisets.values()):
+                    if not replayed_servers or not gateway_multisets or trial_id not in gateway_multisets or not any(gateway_multisets.values()):
                         gateway_unchecked = True
                     else:
                         gw_ms = gateway_multisets[trial_id]
