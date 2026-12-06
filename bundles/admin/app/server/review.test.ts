@@ -1337,6 +1337,48 @@ describe('M3 Contract v4.1 (SP-only faithfulness_item_meta, fail-closed), S2 rev
     expect(spCalls).toBe(0);
   });
 
+  it('4c 10:32Z should: deleted SQL warehouse RESOURCE_DOES_NOT_EXIST and transient timeouts stay 503 (never 403 not_reviewer)', async () => {
+    // 1. Deleted SQL warehouse error does NOT name the reviewers group -> MUST return 503, never 403 not_reviewer
+    const whApp = createMockApp();
+    registerReviewRoutes(whApp.app, passthroughAsUser, TEST_ENV, {
+      runSql: () => {
+        const err = new Error('[RESOURCE_DOES_NOT_EXIST] SQL warehouse wh_test_123 does not exist');
+        (err as Error & { errorCode?: string }).errorCode = 'RESOURCE_DOES_NOT_EXIST';
+        return Promise.reject(err);
+      },
+      spRunSql: () => Promise.resolve([]),
+    });
+
+    const whSitting = await whApp.invoke<{ reason?: string; error?: string }>('GET', '/api/cc/review/sitting');
+    expect(whSitting.status).toBe(503);
+    expect(whSitting.body.reason).not.toBe('not_reviewer');
+
+    const whAnswer = await whApp.invoke<{ reason?: string; error?: string }>('POST', '/api/cc/review/answer', {
+      headers: VALID_ANSWER_HEADERS,
+      body: { sittingId: 'sit_1', itemId: 'item_1', value: 'as_is', secondsOnItem: 10 },
+    });
+    expect(whAnswer.status).toBe(503);
+    expect(whAnswer.body.reason).not.toBe('not_reviewer');
+
+    const whSkip = await whApp.invoke<{ reason?: string; error?: string }>('POST', '/api/cc/review/skip', {
+      headers: VALID_SKIP_HEADERS,
+      body: { sittingId: 'sit_1', itemId: 'item_1', reason: 'too_large' },
+    });
+    expect(whSkip.status).toBe(503);
+    expect(whSkip.body.reason).not.toBe('not_reviewer');
+
+    // 2. Transient timeout on membership query stays 503 (never 403 not_reviewer)
+    const timeoutApp = createMockApp();
+    registerReviewRoutes(timeoutApp.app, passthroughAsUser, TEST_ENV, {
+      runSql: () => Promise.reject(new Error('SQL statement timed out after 30s')),
+      spRunSql: () => Promise.resolve([]),
+    });
+
+    const toSitting = await timeoutApp.invoke<{ reason?: string; error?: string }>('GET', '/api/cc/review/sitting');
+    expect(toSitting.status).toBe(503);
+    expect(toSitting.body.reason).not.toBe('not_reviewer');
+  });
+
   it('S3: week.done and measuredSecondsHistory count DISTINCT items (not Back-edit or second-reviewer events)', async () => {
     const nowMs = Date.parse('2026-12-05T09:00:00Z');
     const items: InternalReviewItem[] = [];

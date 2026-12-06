@@ -590,4 +590,27 @@ describe('OboSqlReviewStore dedicated cap-reviewers group enforcement', () => {
       })
     ).toEqual(expected);
   });
+
+  it('4c 10:32Z should: deleted SQL warehouse RESOURCE_DOES_NOT_EXIST stays unavailable (not not_reviewer)', async () => {
+    const store = new OboSqlReviewStore({
+      catalog: 'prod_cat',
+      warehouse: 'wh_evals_001',
+      reviewersGroup: 'cap-reviewers-123456-kit',
+      adminContact: 'admin@example.invalid',
+      runSql: () => {
+        const err = new Error('[RESOURCE_DOES_NOT_EXIST] SQL warehouse wh_evals_001 does not exist');
+        (err as Error & { errorCode?: string }).errorCode = 'RESOURCE_DOES_NOT_EXIST';
+        return Promise.reject(err);
+      },
+      spRunSql: () => Promise.resolve([]),
+      now: () => FIXED_NOW,
+    });
+
+    const res = await store.loadQueueSnapshot('faithfulness-review');
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.reason).toBe('unavailable');
+      expect(res.reason).not.toBe('not_reviewer');
+    }
+  });
 });

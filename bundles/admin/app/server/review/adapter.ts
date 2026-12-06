@@ -149,10 +149,17 @@ function parseSkipReason(raw: string | null | undefined): ReviewSkipReason | nul
 
 function isTableNotFoundError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
+  if (/\bwarehouse\b/i.test(msg)) return false;
   return /TABLE_OR_VIEW_NOT_FOUND|RESOURCE_DOES_NOT_EXIST|cannot be found|does not exist/i.test(msg);
 }
 
-function isMissingGroupError(err: unknown): boolean {
+function isMissingGroupError(err: unknown, reviewersGroup: string): boolean {
+  const group = reviewersGroup.trim();
+  if (!group) return false;
+  const msg = err instanceof Error ? err.message : String(err);
+  // 4c 10:32Z: require the configured group name in the error text so unrelated
+  // RESOURCE_DOES_NOT_EXIST errors (e.g. a deleted SQL warehouse) stay 503 unavailable, never 403 not_reviewer.
+  if (!msg.toLowerCase().includes(group.toLowerCase())) return false;
   const code =
     typeof err === 'object' &&
     err !== null &&
@@ -161,7 +168,6 @@ function isMissingGroupError(err: unknown): boolean {
       ? (err as { errorCode: string }).errorCode
       : '';
   if (/RESOURCE_DOES_NOT_EXIST|GROUP_NOT_FOUND|PRINCIPAL_DOES_NOT_EXIST/i.test(code)) return true;
-  const msg = err instanceof Error ? err.message : String(err);
   return /RESOURCE_DOES_NOT_EXIST|GROUP_NOT_FOUND|PRINCIPAL_DOES_NOT_EXIST|cannot be found|does not exist|not found/i.test(
     msg
   );
@@ -370,7 +376,7 @@ export class OboSqlReviewStore implements ReviewStore {
       // Hardening (4c 10:13Z): if is_account_group_member(:group) throws RESOURCE_DOES_NOT_EXIST
       // (group does not exist yet before Release Y apply), fail closed as not_reviewer (403),
       // never "Review tables are not initialized..." or leaking raw backend messages on answer/skip.
-      if (isMissingGroupError(err)) {
+      if (isMissingGroupError(err, this.reviewersGroup)) {
         return { viewerAnsweredBy: '', isReviewer: false };
       }
       throw err;
