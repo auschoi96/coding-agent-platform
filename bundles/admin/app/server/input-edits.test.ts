@@ -2290,6 +2290,84 @@ describe('edit_prices (I-6) & edit_eval_suite (I-7) validation and diff', () => 
     expect(Array.from(EVAL_PROFILE_KEYS).sort()).toEqual(pyKeys);
   });
 
+  it('4c S-G + M17 11:18Z: validates profile.mcp_read_only_tools at draft time (valid list, non-list, empty, malformed, duplicates, plain YAML)', () => {
+    const validTools = ['system-ai-genie_one_mcp.list_tables', 'system.ai.docs_mcp.get-page'];
+    const parsed = parseEditEvalSuiteJson(
+      JSON.stringify({
+        suite_name: 'mcp-suite',
+        profile: { mcp_read_only_tools: validTools },
+      })
+    );
+    expect(parsed.payload.profile?.mcp_read_only_tools).toEqual(validTools);
+    const diff = applyEditEvalSuiteAndDiff({
+      target: 'prod',
+      oldSuiteYaml: null,
+      oldProfileYaml: null,
+      payload: parsed.payload,
+      editsJson: parsed.editsJson,
+    });
+    expect(diff.newProfileYaml).toContain('mcp_read_only_tools:');
+    expect(diff.newProfileYaml).toContain('system-ai-genie_one_mcp.list_tables');
+
+    // Empty list is allowed (means zero read-only MCP tools)
+    expect(
+      parseEditEvalSuiteJson(JSON.stringify({ suite_name: 'mcp-suite', profile: { mcp_read_only_tools: [] } })).payload
+        .profile?.mcp_read_only_tools
+    ).toEqual([]);
+
+    // Non-list refused
+    for (const bad of ['system-ai-svc.list', { tool: 'a.b' }, 42]) {
+      expect(() =>
+        parseEditEvalSuiteJson(JSON.stringify({ suite_name: 'mcp-suite', profile: { mcp_read_only_tools: bad } }))
+      ).toThrow(/mcp_read_only_tools must be a list/);
+    }
+
+    // Empty / non-string entries refused
+    for (const badEntry of ['', '   ', 123, null]) {
+      expect(() =>
+        parseEditEvalSuiteJson(
+          JSON.stringify({ suite_name: 'mcp-suite', profile: { mcp_read_only_tools: [badEntry] } })
+        )
+      ).toThrow(/non-empty '<service-slug>\.<tool>'/);
+    }
+
+    // Malformed entries (missing dot, leading/trailing dot, double dot, whitespace, disallowed chars, forbidden Unicode) refused
+    for (const malformed of [
+      'no_dot_here',
+      '.list_tables',
+      'system-ai-svc.',
+      'system..ai.list_tables',
+      'system-ai-svc.list tables',
+      ' system-ai-svc.list_tables',
+      'system-ai-svc.list/tables',
+      'system-ai-svc.list\u200btables',
+    ]) {
+      expect(() =>
+        parseEditEvalSuiteJson(
+          JSON.stringify({ suite_name: 'mcp-suite', profile: { mcp_read_only_tools: [malformed] } })
+        )
+      ).toThrow(/mcp_read_only_tools/);
+    }
+
+    // Duplicate entries (exact or dotted/hyphen-normalized equivalent) refused
+    expect(() =>
+      parseEditEvalSuiteJson(
+        JSON.stringify({
+          suite_name: 'mcp-suite',
+          profile: { mcp_read_only_tools: ['svc.list', 'svc.list'] },
+        })
+      )
+    ).toThrow(/duplicates/);
+    expect(() =>
+      parseEditEvalSuiteJson(
+        JSON.stringify({
+          suite_name: 'mcp-suite',
+          profile: { mcp_read_only_tools: ['system.ai.svc.list', 'system-ai-svc.list'] },
+        })
+      )
+    ).toThrow(/duplicates/);
+  });
+
   it('refuses a legacy installed price entry with a blank source in applyEditPricesAndDiff', () => {
     const parsed = parseEditPricesJson(
       JSON.stringify([
