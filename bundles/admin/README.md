@@ -76,6 +76,15 @@ Human faithfulness reviews use the dedicated UC account group `cap-reviewers-<wo
 - **Strict blinding:** strict blinding needs a reviewers group with no workspace admins, no `eval_readers`, and no owner of the review-key secret (`cap_faithfulness_hmac`), because those roles can read the underlying eval tables or metadata directly.
 - **App and warehouse access:** reviewers need `CAN_USE` on both `cap-admin` and the `cap-evals` SQL warehouse, plus `SELECT` on `cap_evals.faithfulness_review` and `SELECT` + `MODIFY` on `cap_evals.faithfulness_answers` (and zero grants on `cap_evals.faithfulness_item_meta`).
 
+## Evals: Incomplete runs with an MCP replay reason
+
+When a suite replays recorded MCP tool calls and the replay check cannot confirm a fair, isolated run, the gate marks the run
+`Incomplete` (blocking Change Approve) and hides the baseline delta and confidence interval while keeping the plain pass rate
+and trial counts. Next steps by replay reason: for **live-escape unchecked**, wait for gateway request logs to catch up past
+the run window and re-run (repair) the gate task later; for **cassette expired**, the 30-day recordings were deleted, so
+record fresh sessions and re-run; for **replay divergence**, inspect the unmatched-call divergence between setups before
+re-running; and for **live MCP escape**, treat it as a trust failure and tell the workspace admin to fix replay isolation.
+
 ## Install and deploy
 
 Order: `bundles/core` (its warehouse) → this bundle → Terraform with `admin_app_name = "cap-admin"` (the service principal's grants) →
