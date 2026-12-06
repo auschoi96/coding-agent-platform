@@ -336,24 +336,22 @@ export interface McpReplayIncompleteInfo {
   escapeRows: number | null;
 }
 
-/**
- * Resolves the Incomplete badge & explanation when `card.mcp_replay` caused an Incomplete verdict
- * (`status=divergent`, `status=live_escape`, or `status=cassette_expired`).
- * - The Incomplete verdict badge itself keeps its own amber `'warn'` tone (never Better's `'good'` or Worse's `'bad'`).
- * - `live_escape` is a trust failure and displays as a risk (`severity: 'risk'`, `badgeTone: 'bad'`) naming `escape_rows`,
- *   never softer than `divergent`.
- * - S1: `cassette_expired` renders an amber caution badge + callout with next step.
- */
-export function resolveMcpReplayIncomplete(
-  cardMcpReplay: string | null | undefined,
-  rung?: string | null
-): McpReplayIncompleteInfo | null {
-  if (rung !== undefined && rung !== null && rung.trim().toLowerCase() !== 'incomplete') {
-    return null;
-  }
-  const parsed = parseMcpReplayLabel(cardMcpReplay);
-  if (!parsed || parsed.kind !== 'parsed') return null;
-  if (parsed.status === 'divergent') {
+export function resolveMcpReplayStatusFromKinds(
+  cardIncompleteKinds: string | null | undefined
+): 'live_escape' | 'divergent' | 'cassette_expired' | null {
+  if (typeof cardIncompleteKinds !== 'string' || !cardIncompleteKinds.trim()) return null;
+  const kinds = new Set(cardIncompleteKinds.split(',').map((k) => k.trim().toLowerCase()));
+  if (kinds.has('mcp_live_escape')) return 'live_escape';
+  if (kinds.has('mcp_replay_divergent')) return 'divergent';
+  if (kinds.has('mcp_cassette_expired')) return 'cassette_expired';
+  return null;
+}
+
+function buildIncompleteInfoForStatus(
+  status: 'divergent' | 'live_escape' | 'cassette_expired',
+  escapeRows: number | null
+): McpReplayIncompleteInfo {
+  if (status === 'divergent') {
     return {
       status: 'divergent',
       severity: 'caution',
@@ -362,10 +360,10 @@ export function resolveMcpReplayIncomplete(
       calloutTitle: MCP_REPLAY_DIVERGENCE_TITLE,
       subtitle:
         'Unmatched replayed MCP calls diverged past the frozen threshold. This run stays Incomplete — never Better or Worse — because replay coverage differed between setups.',
-      escapeRows: parsed.escapeRows,
+      escapeRows,
     };
   }
-  if (parsed.status === 'cassette_expired') {
+  if (status === 'cassette_expired') {
     return {
       status: 'cassette_expired',
       severity: 'caution',
@@ -373,27 +371,55 @@ export function resolveMcpReplayIncomplete(
       badgeTone: 'warn',
       calloutTitle: MCP_REPLAY_CASSETTE_EXPIRED_TITLE,
       subtitle: MCP_REPLAY_CASSETTE_EXPIRED_SUBTITLE,
-      escapeRows: parsed.escapeRows,
+      escapeRows,
     };
   }
-  if (parsed.status === 'live_escape') {
-    const countPart =
-      parsed.escapeRows !== null
-        ? `${parsed.escapeRows} live MCP_SERVICE gateway ${parsed.escapeRows === 1 ? 'row' : 'rows'}`
-        : 'Live MCP_SERVICE gateway traffic';
-    const badgeText =
-      parsed.escapeRows !== null
-        ? `Live MCP escape (${parsed.escapeRows} ${parsed.escapeRows === 1 ? 'row' : 'rows'})`
-        : 'Live MCP escape';
-    return {
-      status: 'live_escape',
-      severity: 'risk',
-      badgeText,
-      badgeTone: 'bad',
-      calloutTitle: MCP_REPLAY_LIVE_ESCAPE_TITLE,
-      subtitle: `Trust failure: ${countPart} ran inside a trial window during replay. Replayed results cannot be trusted, so this run stays Incomplete — never Better or Worse.`,
-      escapeRows: parsed.escapeRows,
-    };
+  const countPart =
+    escapeRows !== null
+      ? `${escapeRows} live MCP_SERVICE gateway ${escapeRows === 1 ? 'row' : 'rows'}`
+      : 'Live MCP_SERVICE gateway traffic';
+  const badgeText =
+    escapeRows !== null ? `Live MCP escape (${escapeRows} ${escapeRows === 1 ? 'row' : 'rows'})` : 'Live MCP escape';
+  return {
+    status: 'live_escape',
+    severity: 'risk',
+    badgeText,
+    badgeTone: 'bad',
+    calloutTitle: MCP_REPLAY_LIVE_ESCAPE_TITLE,
+    subtitle: `Trust failure: ${countPart} ran inside a trial window during replay. Replayed results cannot be trusted, so this run stays Incomplete — never Better or Worse.`,
+    escapeRows,
+  };
+}
+
+/**
+ * Resolves the Incomplete badge & explanation when `card.mcp_replay` OR `card.incomplete_kinds`
+ * caused an Incomplete verdict (`divergent`/`mcp_replay_divergent`, `live_escape`/`mcp_live_escape`,
+ * or `cassette_expired`/`mcp_cassette_expired`).
+ * - The Incomplete verdict badge itself keeps its own amber `'warn'` tone (never Better's `'good'` or Worse's `'bad'`).
+ * - `live_escape` is a trust failure and displays as a risk (`severity: 'risk'`, `badgeTone: 'bad'`) naming `escape_rows`,
+ *   never softer than `divergent`.
+ * - S1: `cassette_expired` renders an amber caution badge + callout with next step.
+ * - 4c 11:04Z #2: when `card.mcp_replay` is absent, falls back to `card.incomplete_kinds` using the exact same words.
+ */
+export function resolveMcpReplayIncomplete(
+  cardMcpReplay: string | null | undefined,
+  rung?: string | null,
+  cardIncompleteKinds?: string | null
+): McpReplayIncompleteInfo | null {
+  if (rung !== undefined && rung !== null && rung.trim().toLowerCase() !== 'incomplete') {
+    return null;
+  }
+  const parsed = parseMcpReplayLabel(cardMcpReplay);
+  if (
+    parsed &&
+    parsed.kind === 'parsed' &&
+    (parsed.status === 'divergent' || parsed.status === 'cassette_expired' || parsed.status === 'live_escape')
+  ) {
+    return buildIncompleteInfoForStatus(parsed.status, parsed.escapeRows);
+  }
+  const kindStatus = resolveMcpReplayStatusFromKinds(cardIncompleteKinds);
+  if (kindStatus) {
+    return buildIncompleteInfoForStatus(kindStatus, null);
   }
   return null;
 }
@@ -406,25 +432,38 @@ export interface McpReplayMismatchInfo {
 }
 
 /**
- * S2 (4c 10:37Z): Detects when `card.mcp_replay` reports a non-`ok` problem status
- * (`divergent`, `cassette_expired`, or `live_escape`) while the gate verdict does NOT read Incomplete
- * (e.g. a Better verdict paired with `status=divergent`).
+ * S2 (4c 10:37Z + 11:04Z #2): Detects when `card.mcp_replay` (or `card.incomplete_kinds` when the label is absent)
+ * reports a non-`ok` problem status (`divergent`, `cassette_expired`, or `live_escape`) while the gate verdict
+ * does NOT read Incomplete (e.g. a Better verdict paired with `status=divergent` or `mcp_replay_divergent`).
  */
 export function resolveMcpReplayMismatch(
   cardMcpReplay: string | null | undefined,
   rung: string | null | undefined,
-  verdictLabel?: string | null
+  verdictLabel?: string | null,
+  cardIncompleteKinds?: string | null
 ): McpReplayMismatchInfo | null {
   const normRung = (rung ?? '').trim().toLowerCase();
   if (!normRung || normRung === 'incomplete') return null;
   const parsed = parseMcpReplayLabel(cardMcpReplay);
-  if (!parsed || parsed.kind !== 'parsed' || parsed.status === 'ok') return null;
+  let problemStatus: 'divergent' | 'live_escape' | 'cassette_expired' | null = null;
+  let escapeRows: number | null = null;
+  if (
+    parsed &&
+    parsed.kind === 'parsed' &&
+    (parsed.status === 'divergent' || parsed.status === 'live_escape' || parsed.status === 'cassette_expired')
+  ) {
+    problemStatus = parsed.status;
+    escapeRows = parsed.escapeRows;
+  } else if (!parsed) {
+    problemStatus = resolveMcpReplayStatusFromKinds(cardIncompleteKinds);
+  }
+  if (!problemStatus) return null;
   const shownVerdict = verdictLabel?.trim() || CLEAN_VERDICT_LABELS[normRung] || normRung.replace(/_/g, ' ');
 
-  if (parsed.status === 'live_escape') {
+  if (problemStatus === 'live_escape') {
     const rowsLabel =
-      parsed.escapeRows !== null
-        ? `${parsed.escapeRows} live MCP_SERVICE gateway ${parsed.escapeRows === 1 ? 'row' : 'rows'}`
+      escapeRows !== null
+        ? `${escapeRows} live MCP_SERVICE gateway ${escapeRows === 1 ? 'row' : 'rows'}`
         : 'live MCP traffic';
     return {
       status: 'live_escape',
@@ -433,7 +472,7 @@ export function resolveMcpReplayMismatch(
       message: `This label reports ${rowsLabel} during replay, but the verdict reads ${shownVerdict}. Don't act on the verdict.`,
     };
   }
-  if (parsed.status === 'cassette_expired') {
+  if (problemStatus === 'cassette_expired') {
     return {
       status: 'cassette_expired',
       severity: 'caution',

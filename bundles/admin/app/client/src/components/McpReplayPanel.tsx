@@ -18,12 +18,14 @@ import {
  */
 export function McpReplayIncompleteBadge({
   cardMcpReplay,
+  cardIncompleteKinds,
   rung,
 }: {
   cardMcpReplay: string | null | undefined;
+  cardIncompleteKinds?: string | null;
   rung?: string | null;
 }) {
-  const info = resolveMcpReplayIncomplete(cardMcpReplay, rung);
+  const info = resolveMcpReplayIncomplete(cardMcpReplay, rung, cardIncompleteKinds);
   if (!info) return null;
   return (
     <span data-testid={`mcp-replay-${info.status}-badge`} data-mcp-replay-severity={info.severity}>
@@ -45,19 +47,24 @@ export function McpReplayIncompleteBadge({
  */
 export function McpReplayPanel({
   cardMcpReplay,
+  cardIncompleteKinds,
   rung,
   verdictLabel,
   compact = false,
 }: {
   cardMcpReplay: string | null | undefined;
+  cardIncompleteKinds?: string | null;
   rung?: string | null;
   verdictLabel?: string | null;
   compact?: boolean;
 }) {
   const parsed = parseMcpReplayLabel(cardMcpReplay);
-  if (!parsed) return null;
+  const incompleteInfo = resolveMcpReplayIncomplete(cardMcpReplay, rung, cardIncompleteKinds);
+  const mismatchInfo = resolveMcpReplayMismatch(cardMcpReplay, rung, verdictLabel, cardIncompleteKinds);
 
-  if (parsed.kind === 'unreadable') {
+  if (!parsed && !incompleteInfo && !mismatchInfo) return null;
+
+  if (parsed?.kind === 'unreadable') {
     return (
       <div
         data-testid="mcp-replay-panel"
@@ -69,15 +76,15 @@ export function McpReplayPanel({
     );
   }
 
-  const incompleteInfo = resolveMcpReplayIncomplete(cardMcpReplay, rung);
-  const mismatchInfo = resolveMcpReplayMismatch(cardMcpReplay, rung, verdictLabel);
-  const cleanVerdictSentence = formatMcpReplayCleanVerdictSentence(parsed);
-  const isLiveEscape = parsed.status === 'live_escape';
+  const resolvedStatus = parsed?.status ?? incompleteInfo?.status ?? mismatchInfo?.status ?? 'divergent';
+  const cleanVerdictSentence = parsed ? formatMcpReplayCleanVerdictSentence(parsed) : null;
+  const isLiveEscape = resolvedStatus === 'live_escape';
   const showMetricsRow =
-    parsed.gapFraction !== null || parsed.pValue !== null || parsed.cleanTasks !== null || parsed.escapeRows !== null;
+    parsed !== null &&
+    (parsed.gapFraction !== null || parsed.pValue !== null || parsed.cleanTasks !== null || parsed.escapeRows !== null);
 
   return (
-    <div data-testid="mcp-replay-panel" data-mcp-replay-status={parsed.status} className="space-y-2">
+    <div data-testid="mcp-replay-panel" data-mcp-replay-status={resolvedStatus} className="space-y-2">
       {incompleteInfo ? (
         <div
           role={incompleteInfo.severity === 'risk' ? 'alert' : 'status'}
@@ -122,103 +129,107 @@ export function McpReplayPanel({
         </div>
       ) : null}
 
-      <div
-        data-testid="mcp-replay-diagnostics"
-        className={`rounded-md border border-border bg-muted/30 text-muted-foreground space-y-1 ${
-          compact ? 'px-2.5 py-1.5 text-[11px]' : 'px-3 py-2 text-xs'
-        }`}
-      >
-        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
-          <span className="font-medium text-foreground">MCP replay (diagnostic)</span>
-          <span data-testid="mcp-replay-source">
-            <span className="font-mono text-foreground">source={parsed.source}</span> (
-            {formatMcpReplaySourceDescription(parsed.source)})
-          </span>
-        </div>
-
-        {parsed.arms.length > 0 && (
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5" data-testid="mcp-replay-arms">
-            <span>Unmatched trials:</span>
-            {parsed.arms.map((arm, idx) => (
-              <span
-                key={`${idx}:${arm.arm}`}
-                className="font-mono text-foreground"
-                data-testid={`mcp-replay-arm-${idx}`}
-              >
-                {escapeInvisibleChars(formatMcpReplayArmStat(arm))}
-              </span>
-            ))}
+      {parsed && (
+        <div
+          data-testid="mcp-replay-diagnostics"
+          className={`rounded-md border border-border bg-muted/30 text-muted-foreground space-y-1 ${
+            compact ? 'px-2.5 py-1.5 text-[11px]' : 'px-3 py-2 text-xs'
+          }`}
+        >
+          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
+            <span className="font-medium text-foreground">MCP replay (diagnostic)</span>
+            <span data-testid="mcp-replay-source">
+              <span className="font-mono text-foreground">source={parsed.source}</span> (
+              {formatMcpReplaySourceDescription(parsed.source)})
+            </span>
           </div>
-        )}
 
-        {showMetricsRow && (
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5" data-testid="mcp-replay-metrics">
-            {(parsed.gapFraction !== null || parsed.status === 'ok' || parsed.status === 'divergent') && (
-              <span>
-                Gap: <span className="font-mono text-foreground">{formatMcpReplayGap(parsed.gapFraction)}</span>
-              </span>
-            )}
-            {(parsed.pValue !== null || parsed.status === 'ok' || parsed.status === 'divergent') && (
-              <span>
-                Paired p: <span className="font-mono text-foreground">{formatMcpReplayPValue(parsed.pValue)}</span>
-              </span>
-            )}
-            {parsed.cleanTasks && (
-              <span>
-                Clean tasks:{' '}
-                <span className="font-mono text-foreground">
-                  {parsed.cleanTasks.clean}/{parsed.cleanTasks.total}
-                </span>
-              </span>
-            )}
-            {parsed.escapeRows !== null && (
-              <span data-testid="mcp-replay-escape-rows">
-                Live escape rows:{' '}
+          {parsed.arms.length > 0 && (
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5" data-testid="mcp-replay-arms">
+              <span>Unmatched trials:</span>
+              {parsed.arms.map((arm, idx) => (
                 <span
-                  className={
-                    parsed.escapeRows > 0 || isLiveEscape
-                      ? 'font-mono font-semibold text-destructive'
-                      : 'font-mono text-foreground'
-                  }
+                  key={`${idx}:${arm.arm}`}
+                  className="font-mono text-foreground"
+                  data-testid={`mcp-replay-arm-${idx}`}
                 >
-                  {parsed.escapeRows}
+                  {escapeInvisibleChars(formatMcpReplayArmStat(arm))}
                 </span>
-              </span>
-            )}
-          </div>
-        )}
+              ))}
+            </div>
+          )}
 
-        {cleanVerdictSentence && (
-          <p className="text-muted-foreground leading-relaxed" data-testid="mcp-replay-clean-verdict">
-            {escapeInvisibleChars(cleanVerdictSentence)}
+          {showMetricsRow && (
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5" data-testid="mcp-replay-metrics">
+              {(parsed.gapFraction !== null || parsed.status === 'ok' || parsed.status === 'divergent') && (
+                <span>
+                  Gap: <span className="font-mono text-foreground">{formatMcpReplayGap(parsed.gapFraction)}</span>
+                </span>
+              )}
+              {(parsed.pValue !== null || parsed.status === 'ok' || parsed.status === 'divergent') && (
+                <span>
+                  Paired p: <span className="font-mono text-foreground">{formatMcpReplayPValue(parsed.pValue)}</span>
+                </span>
+              )}
+              {parsed.cleanTasks && (
+                <span>
+                  Clean tasks:{' '}
+                  <span className="font-mono text-foreground">
+                    {parsed.cleanTasks.clean}/{parsed.cleanTasks.total}
+                  </span>
+                </span>
+              )}
+              {parsed.escapeRows !== null && (
+                <span data-testid="mcp-replay-escape-rows">
+                  Live escape rows:{' '}
+                  <span
+                    className={
+                      parsed.escapeRows > 0 || isLiveEscape
+                        ? 'font-mono font-semibold text-destructive'
+                        : 'font-mono text-foreground'
+                    }
+                  >
+                    {parsed.escapeRows}
+                  </span>
+                </span>
+              )}
+            </div>
+          )}
+
+          {cleanVerdictSentence && (
+            <p className="text-muted-foreground leading-relaxed" data-testid="mcp-replay-clean-verdict">
+              {escapeInvisibleChars(cleanVerdictSentence)}
+            </p>
+          )}
+
+          {!compact && (parsed.failWithMiss.length > 0 || parsed.failNoMiss.length > 0) && (
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5" data-testid="mcp-replay-fail-splits">
+              {parsed.failWithMiss.length > 0 && (
+                <span>
+                  Failed with miss:{' '}
+                  <span className="font-mono text-foreground">
+                    {parsed.failWithMiss
+                      .map((s) => `${escapeInvisibleChars(s.arm)}: ${s.failed}/${s.total}`)
+                      .join(', ')}
+                  </span>
+                </span>
+              )}
+              {parsed.failNoMiss.length > 0 && (
+                <span>
+                  Failed without miss:{' '}
+                  <span className="font-mono text-foreground">
+                    {parsed.failNoMiss.map((s) => `${escapeInvisibleChars(s.arm)}: ${s.failed}/${s.total}`).join(', ')}
+                  </span>
+                </span>
+              )}
+            </div>
+          )}
+
+          <p className="text-[11px] text-muted-foreground">
+            Diagnostic counts only — unmatched rates are not pass or fail.
           </p>
-        )}
-
-        {!compact && (parsed.failWithMiss.length > 0 || parsed.failNoMiss.length > 0) && (
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5" data-testid="mcp-replay-fail-splits">
-            {parsed.failWithMiss.length > 0 && (
-              <span>
-                Failed with miss:{' '}
-                <span className="font-mono text-foreground">
-                  {parsed.failWithMiss.map((s) => `${escapeInvisibleChars(s.arm)}: ${s.failed}/${s.total}`).join(', ')}
-                </span>
-              </span>
-            )}
-            {parsed.failNoMiss.length > 0 && (
-              <span>
-                Failed without miss:{' '}
-                <span className="font-mono text-foreground">
-                  {parsed.failNoMiss.map((s) => `${escapeInvisibleChars(s.arm)}: ${s.failed}/${s.total}`).join(', ')}
-                </span>
-              </span>
-            )}
-          </div>
-        )}
-
-        <p className="text-[11px] text-muted-foreground">
-          Diagnostic counts only — unmatched rates are not pass or fail.
-        </p>
-      </div>
+        </div>
+      )}
     </div>
   );
 }

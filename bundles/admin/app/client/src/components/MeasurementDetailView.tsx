@@ -451,7 +451,11 @@ export function MeasurementDetailView({
             <div className="flex flex-wrap items-center gap-2">
               <StatusBadge tone={v.tone}>{v.label}</StatusBadge>
               <IntegrityReviewIncompleteBadge cardIncompleteKinds={row.card_incomplete_kinds} rung={v.rung} />
-              <McpReplayIncompleteBadge cardMcpReplay={row.card_mcp_replay} rung={v.rung} />
+              <McpReplayIncompleteBadge
+                cardMcpReplay={row.card_mcp_replay}
+                cardIncompleteKinds={row.card_incomplete_kinds}
+                rung={v.rung}
+              />
               {v.rung === 'safe' && (
                 <Badge variant="outline" className="text-xs">
                   Not a proven gain
@@ -518,7 +522,12 @@ export function MeasurementDetailView({
                 </div>
               )}
             <IntegrityReviewIncompleteCallout cardIncompleteKinds={row.card_incomplete_kinds} rung={v.rung} />
-            <McpReplayPanel cardMcpReplay={row.card_mcp_replay} rung={v.rung} verdictLabel={v.label} />
+            <McpReplayPanel
+              cardMcpReplay={row.card_mcp_replay}
+              cardIncompleteKinds={row.card_incomplete_kinds}
+              rung={v.rung}
+              verdictLabel={v.label}
+            />
             <h3 className="text-lg font-semibold leading-snug text-foreground">{headline}</h3>
             {!suppressReplayEffect && (
               <p className="text-xs leading-relaxed text-muted-foreground break-words">{explanation}</p>
@@ -553,13 +562,17 @@ export function MeasurementDetailView({
           label="Valid trials"
           value={count(row.valid_trials)}
           comparison={
-            mixed && row.delta !== null
-              ? `Delta ${formatSignedPtsOneDecimal(row.delta)} (per-task mean)`
-              : row.pass_at_1 !== null
-                ? deltaPtsLabel !== null
-                  ? `pass@1 ${pct(row.pass_at_1)}, ${deltaPtsLabel} vs baseline`
-                  : `pass@1 ${pct(row.pass_at_1)}`
+            suppressReplayEffect
+              ? row.pass_at_1 !== null
+                ? `pass@1 ${pct(row.pass_at_1)}`
                 : undefined
+              : mixed && row.delta !== null
+                ? `Delta ${formatSignedPtsOneDecimal(row.delta)} (per-task mean)`
+                : row.pass_at_1 !== null
+                  ? deltaPtsLabel !== null
+                    ? `pass@1 ${pct(row.pass_at_1)}, ${deltaPtsLabel} vs baseline`
+                    : `pass@1 ${pct(row.pass_at_1)}`
+                  : undefined
           }
         />
         <KitStat

@@ -45,6 +45,7 @@ import { MeasurementDetailView } from '@/components/MeasurementDetailView';
 import { MeasurementGroupCard } from '@/components/MeasurementGroupCard';
 import { ValueSuiteBuilderPanel } from '@/components/ValueSuiteBuilderPanel';
 import { McpReplayIncompleteBadge, McpReplayPanel } from '@/components/McpReplayPanel';
+import { shouldSuppressReplayEffectFigure } from '../../../shared/mcp-replay';
 import {
   IntegrityReviewIncompleteBadge,
   IntegrityReviewIncompleteCallout,
@@ -656,7 +657,9 @@ export function EvalsPage() {
           )}
         </TableCell>
         <TableCell className="text-right tabular-nums">
-          {r.delta !== null && hasMixedBasis(r.pass_at_1, r.baseline_pass_at_1, r.delta) ? (
+          {shouldSuppressReplayEffectFigure(r.card_mcp_replay, r.card_incomplete_kinds) ? (
+            <span className="text-muted-foreground">—</span>
+          ) : r.delta !== null && hasMixedBasis(r.pass_at_1, r.baseline_pass_at_1, r.delta) ? (
             <>
               <div>{formatSignedPtsOneDecimal(r.delta)}</div>
               <div className="text-xs text-muted-foreground">
@@ -704,7 +707,11 @@ export function EvalsPage() {
           <div className="flex flex-wrap items-center gap-1">
             <StatusBadge tone={v.tone}>{v.label}</StatusBadge>
             <IntegrityReviewIncompleteBadge cardIncompleteKinds={r.card_incomplete_kinds} rung={v.rung} />
-            <McpReplayIncompleteBadge cardMcpReplay={r.card_mcp_replay} rung={v.rung} />
+            <McpReplayIncompleteBadge
+              cardMcpReplay={r.card_mcp_replay}
+              cardIncompleteKinds={r.card_incomplete_kinds}
+              rung={v.rung}
+            />
             {v.costsMore && (
               <span title={v.costsMore}>
                 <StatusBadge tone="warn">Costs more</StatusBadge>
@@ -942,7 +949,11 @@ export function EvalsPage() {
                       cardIncompleteKinds={latest.card_incomplete_kinds}
                       rung={latestVerdict.rung}
                     />
-                    <McpReplayIncompleteBadge cardMcpReplay={latest.card_mcp_replay} rung={latestVerdict.rung} />
+                    <McpReplayIncompleteBadge
+                      cardMcpReplay={latest.card_mcp_replay}
+                      cardIncompleteKinds={latest.card_incomplete_kinds}
+                      rung={latestVerdict.rung}
+                    />
                     {latestVerdict.costsMore && <StatusBadge tone="warn">Costs more</StatusBadge>}
                     <Badge variant="secondary" className="font-mono text-xs">
                       {latest.run_id}
@@ -990,11 +1001,15 @@ export function EvalsPage() {
                 />
                 <McpReplayPanel
                   cardMcpReplay={latest.card_mcp_replay}
+                  cardIncompleteKinds={latest.card_incomplete_kinds}
                   rung={latestVerdict.rung}
                   verdictLabel={latestVerdict.label}
                 />
                 <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5">
-                  {latest.delta !== null && hasMixedBasis(latest.pass_at_1, latest.baseline_pass_at_1, latest.delta) ? (
+                  {shouldSuppressReplayEffectFigure(latest.card_mcp_replay, latest.card_incomplete_kinds) ? (
+                    <Stat label="Single-attempt pass rate (pass@1)" value={pct(latest.pass_at_1)} />
+                  ) : latest.delta !== null &&
+                    hasMixedBasis(latest.pass_at_1, latest.baseline_pass_at_1, latest.delta) ? (
                     <>
                       <Stat label="vs baseline (per-task mean)" value={formatSignedPtsOneDecimal(latest.delta)} />
                       <Stat

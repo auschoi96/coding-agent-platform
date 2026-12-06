@@ -375,6 +375,27 @@ describe('MeasurementGroupCard (E8 v2/v3 §3 UI contract + 19:14Z D1–D8)', () 
     const expHtml = renderToStaticMarkup(<MeasurementGroupCard summary={expSummary} />);
     expect(expHtml).toContain('Cassette expired: Incomplete');
     expect(expHtml).toContain('The recorded sessions are older than 30 days and were deleted.');
+    expect(expHtml).not.toContain('Value Δ =');
     expect(expHtml).not.toContain('data-testid="mcp-replay-clean-verdict"');
+
+    // 4c 11:04Z #1 & #2: kind-only row with NO card.mcp_replay label still renders specific callout & drops Value Δ
+    const kindOnlySummary = combineGroupVerdicts({
+      groupId: 'grp-mcp-kind',
+      rows: [
+        makeChild({
+          run_id: 'job-mcp-kind-1',
+          suite_role: 'value',
+          measurement_group_roles: 'value',
+          verdict: 'incomplete',
+          card_verdict: 'incomplete',
+          card_better: 'false',
+          card_incomplete_kinds: 'mcp_replay_divergent',
+          card_mcp_replay: null,
+        }),
+      ],
+    });
+    const kindOnlyHtml = renderToStaticMarkup(<MeasurementGroupCard summary={kindOnlySummary} />);
+    expect(kindOnlyHtml).toContain('Replay divergence: Incomplete');
+    expect(kindOnlyHtml).not.toContain('Value Δ =');
   });
 });

@@ -122,4 +122,45 @@ describe('McpReplayPanel & McpReplayIncompleteBadge (design-E8 v3.9 §1b + 4c 10
     expect(malformed).toContain('border-border bg-muted/40');
     expect(malformed).not.toContain('border-warning');
   });
+
+  it('4c 11:04Z #2: renders specific Incomplete callouts and badges from card.incomplete_kinds when card.mcp_replay label is absent', () => {
+    const divHtml = renderToStaticMarkup(
+      <>
+        <McpReplayIncompleteBadge cardMcpReplay={null} cardIncompleteKinds="mcp_replay_divergent" rung="incomplete" />
+        <McpReplayPanel cardMcpReplay={null} cardIncompleteKinds="mcp_replay_divergent" rung="incomplete" />
+      </>
+    );
+    expect(divHtml).toContain('data-testid="mcp-replay-divergent-badge"');
+    expect(divHtml).toContain('Replay divergence: Incomplete');
+    expect(divHtml).toContain('Unmatched replayed MCP calls diverged past the frozen threshold.');
+    expect(divHtml).not.toContain('data-testid="mcp-replay-diagnostics"');
+
+    const escHtml = renderToStaticMarkup(
+      <>
+        <McpReplayIncompleteBadge cardMcpReplay={null} cardIncompleteKinds="mcp_live_escape" rung="incomplete" />
+        <McpReplayPanel cardMcpReplay={null} cardIncompleteKinds="mcp_live_escape" rung="incomplete" />
+      </>
+    );
+    expect(escHtml).toContain('data-testid="mcp-replay-live_escape-badge"');
+    expect(escHtml).toContain('data-mcp-replay-severity="risk"');
+    expect(escHtml).toContain('Live MCP escape: trust failure (Incomplete)');
+    expect(escHtml).toContain('Live MCP_SERVICE gateway traffic ran inside a trial window during replay.');
+    expect(escHtml).not.toContain('data-testid="mcp-replay-diagnostics"');
+
+    const expHtml = renderToStaticMarkup(
+      <>
+        <McpReplayIncompleteBadge cardMcpReplay={null} cardIncompleteKinds="mcp_cassette_expired" rung="incomplete" />
+        <McpReplayPanel cardMcpReplay={null} cardIncompleteKinds="mcp_cassette_expired" rung="incomplete" />
+      </>
+    );
+    expect(expHtml).toContain('data-testid="mcp-replay-cassette_expired-badge"');
+    expect(expHtml).toContain('Cassette expired: Incomplete');
+    expect(expHtml).toContain('The recorded sessions are older than 30 days and were deleted.');
+    expect(expHtml).not.toContain('data-testid="mcp-replay-diagnostics"');
+
+    // Non-MCP Incomplete kind with no label renders nothing
+    expect(
+      renderToStaticMarkup(<McpReplayPanel cardMcpReplay={null} cardIncompleteKinds="trial_gap" rung="incomplete" />)
+    ).toBe('');
+  });
 });

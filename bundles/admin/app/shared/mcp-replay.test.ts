@@ -187,9 +187,34 @@ describe('card.mcp_replay parser & formatters (design-E8 v3.9 §1b + 4c 10:13Z/1
       'status=bogus;rule=v1;source=echo',
       'status=cassette_expired;rule=v1;source=unknown',
       'status=ok;rule=v1;source=echo;arms=a1:1/10(0.1);gap=12.0;p=0.5;fail_with_miss=na;fail_no_miss=na;clean_tasks=na;clean_verdict=na;escape_rows=0',
+      // 4c 11:04Z #3: `gap` is the absolute difference (the producer emits `abs()` and never emits a negative gap);
+      // reject any negative `gap` as unreadable.
+      'status=ok;rule=v1;source=echo;arms=a1:1/10(0.1);gap=-0.05;p=0.5;fail_with_miss=na;fail_no_miss=na;clean_tasks=na;clean_verdict=na;escape_rows=0',
       'status=live_escape;rule=v1;source=echo;escape_rows=-1',
     ]) {
       expect(parseMcpReplayLabel(bad)).toEqual({ kind: 'unreadable', text: UNREADABLE_MCP_REPLAY_TEXT });
     }
+  });
+
+  it('4c 11:04Z #2: resolves specific Incomplete callouts from card.incomplete_kinds when card.mcp_replay label is absent', () => {
+    expect(resolveMcpReplayIncomplete(null, 'incomplete', 'mcp_replay_divergent')).toMatchObject({
+      status: 'divergent',
+      severity: 'caution',
+      calloutTitle: MCP_REPLAY_DIVERGENCE_TITLE,
+    });
+    expect(resolveMcpReplayIncomplete(null, 'incomplete', 'mcp_live_escape')).toMatchObject({
+      status: 'live_escape',
+      severity: 'risk',
+      calloutTitle: MCP_REPLAY_LIVE_ESCAPE_TITLE,
+      badgeText: 'Live MCP escape',
+    });
+    expect(resolveMcpReplayIncomplete(null, 'incomplete', 'mcp_cassette_expired')).toMatchObject({
+      status: 'cassette_expired',
+      severity: 'caution',
+      calloutTitle: MCP_REPLAY_CASSETTE_EXPIRED_TITLE,
+      subtitle: MCP_REPLAY_CASSETTE_EXPIRED_SUBTITLE,
+    });
+    // Non-MCP Incomplete kind without a label stays null
+    expect(resolveMcpReplayIncomplete(null, 'incomplete', 'trial_gap')).toBeNull();
   });
 });
