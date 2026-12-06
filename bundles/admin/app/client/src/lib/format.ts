@@ -388,7 +388,7 @@ export function gateVerdict(row: GateVerdictInput): GateVerdictDisplay {
           costsMore,
         });
       }
-      const mcpIncomplete = resolveMcpReplayIncomplete(row.card_mcp_replay, rawRung);
+      const mcpIncomplete = resolveMcpReplayIncomplete(row.card_mcp_replay, rawRung, row.card_incomplete_kinds);
       if (mcpIncomplete) {
         return attach({
           rung: 'incomplete',

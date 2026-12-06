@@ -24,7 +24,12 @@
 export type McpReplayStatus = 'ok' | 'divergent' | 'live_escape' | 'cassette_expired';
 export type McpReplaySource = 'gateway_span' | 'echo' | 'mixed';
 
-export const MCP_REPLAY_INCOMPLETE_KINDS = ['mcp_replay_divergent', 'mcp_live_escape', 'mcp_cassette_expired'] as const;
+export const MCP_REPLAY_INCOMPLETE_KINDS = [
+  'mcp_replay_divergent',
+  'mcp_live_escape',
+  'mcp_cassette_expired',
+  'mcp_escape_unchecked',
+] as const;
 export type McpReplayIncompleteKind = (typeof MCP_REPLAY_INCOMPLETE_KINDS)[number];
 const MCP_REPLAY_INCOMPLETE_KIND_SET: ReadonlySet<string> = new Set(MCP_REPLAY_INCOMPLETE_KINDS);
 
@@ -59,6 +64,8 @@ export interface ParsedMcpReplayLabel {
   /** Raw clean-task verdict token, or null when `na` / omitted. */
   cleanVerdict: string | null;
   escapeRows: number | null;
+  /** True when `escape_rows=na` was emitted (live-escape watermark hadn't caught up yet; never show as 0). */
+  escapeRowsUnchecked: boolean;
 }
 
 export interface UnreadableMcpReplayLabel {
@@ -71,11 +78,16 @@ export type McpReplayParseResult = ParsedMcpReplayLabel | UnreadableMcpReplayLab
 export const UNREADABLE_MCP_REPLAY_TEXT = 'MCP replay diagnostics: unreadable';
 export const MCP_REPLAY_DIVERGENCE_BADGE = 'Replay divergence';
 export const MCP_REPLAY_CASSETTE_EXPIRED_BADGE = 'Cassette expired';
+export const MCP_REPLAY_ESCAPE_UNCHECKED_BADGE = 'Live-escape unchecked';
 export const MCP_REPLAY_DIVERGENCE_TITLE = 'Replay divergence: Incomplete';
 export const MCP_REPLAY_LIVE_ESCAPE_TITLE = 'Live MCP escape: trust failure (Incomplete)';
 export const MCP_REPLAY_CASSETTE_EXPIRED_TITLE = 'Cassette expired: Incomplete';
 export const MCP_REPLAY_CASSETTE_EXPIRED_SUBTITLE =
   'The recorded sessions are older than 30 days and were deleted. Record again from fresh sessions, then re-run.';
+export const MCP_REPLAY_ESCAPE_UNCHECKED_TITLE = 'Live-escape check not done yet: Incomplete';
+export const MCP_REPLAY_ESCAPE_UNCHECKED_SUBTITLE =
+  'Live-escape check not possible yet; re-gate later once gateway request logs catch up.';
+export const MCP_REPLAY_ESCAPE_UNCHECKED_INLINE = 'live-escape check: not done yet';
 export const MCP_REPLAY_SUPPRESSED_FIGURE_TEXT = "Not valid: the replay can't be trusted for this run.";
 
 const VALID_STATUSES: ReadonlySet<string> = new Set(['ok', 'divergent', 'live_escape', 'cassette_expired']);
@@ -308,6 +320,8 @@ export function parseMcpReplayLabel(raw: string | null | undefined): McpReplayPa
 
   const rawCleanVerdict = (kv.get('clean_verdict') ?? '').trim();
   const cleanVerdict = !rawCleanVerdict || rawCleanVerdict.toLowerCase() === 'na' ? null : rawCleanVerdict;
+  const rawEscape = (kv.get('escape_rows') ?? '').trim().toLowerCase();
+  const escapeRowsUnchecked = rawEscape === 'na';
 
   return {
     kind: 'parsed',
@@ -322,11 +336,12 @@ export function parseMcpReplayLabel(raw: string | null | undefined): McpReplayPa
     cleanTasks: cleanTasksRes.value,
     cleanVerdict,
     escapeRows: escapeRowsRes.value,
+    escapeRowsUnchecked,
   };
 }
 
 export interface McpReplayIncompleteInfo {
-  status: 'divergent' | 'live_escape' | 'cassette_expired';
+  status: 'divergent' | 'live_escape' | 'cassette_expired' | 'escape_unchecked';
   /** Severity for the replay notice itself: `live_escape` is a trust failure (`risk`), never softer than `divergent` (`caution`). */
   severity: 'caution' | 'risk';
   badgeText: string;
@@ -338,17 +353,18 @@ export interface McpReplayIncompleteInfo {
 
 export function resolveMcpReplayStatusFromKinds(
   cardIncompleteKinds: string | null | undefined
-): 'live_escape' | 'divergent' | 'cassette_expired' | null {
+): 'live_escape' | 'divergent' | 'cassette_expired' | 'escape_unchecked' | null {
   if (typeof cardIncompleteKinds !== 'string' || !cardIncompleteKinds.trim()) return null;
   const kinds = new Set(cardIncompleteKinds.split(',').map((k) => k.trim().toLowerCase()));
   if (kinds.has('mcp_live_escape')) return 'live_escape';
   if (kinds.has('mcp_replay_divergent')) return 'divergent';
   if (kinds.has('mcp_cassette_expired')) return 'cassette_expired';
+  if (kinds.has('mcp_escape_unchecked')) return 'escape_unchecked';
   return null;
 }
 
 function buildIncompleteInfoForStatus(
-  status: 'divergent' | 'live_escape' | 'cassette_expired',
+  status: 'divergent' | 'live_escape' | 'cassette_expired' | 'escape_unchecked',
   escapeRows: number | null
 ): McpReplayIncompleteInfo {
   if (status === 'divergent') {
@@ -371,6 +387,17 @@ function buildIncompleteInfoForStatus(
       badgeTone: 'warn',
       calloutTitle: MCP_REPLAY_CASSETTE_EXPIRED_TITLE,
       subtitle: MCP_REPLAY_CASSETTE_EXPIRED_SUBTITLE,
+      escapeRows,
+    };
+  }
+  if (status === 'escape_unchecked') {
+    return {
+      status: 'escape_unchecked',
+      severity: 'caution',
+      badgeText: MCP_REPLAY_ESCAPE_UNCHECKED_BADGE,
+      badgeTone: 'warn',
+      calloutTitle: MCP_REPLAY_ESCAPE_UNCHECKED_TITLE,
+      subtitle: MCP_REPLAY_ESCAPE_UNCHECKED_SUBTITLE,
       escapeRows,
     };
   }
@@ -410,12 +437,13 @@ export function resolveMcpReplayIncomplete(
     return null;
   }
   const parsed = parseMcpReplayLabel(cardMcpReplay);
-  if (
-    parsed &&
-    parsed.kind === 'parsed' &&
-    (parsed.status === 'divergent' || parsed.status === 'cassette_expired' || parsed.status === 'live_escape')
-  ) {
-    return buildIncompleteInfoForStatus(parsed.status, parsed.escapeRows);
+  if (parsed && parsed.kind === 'parsed') {
+    if (parsed.status === 'divergent' || parsed.status === 'cassette_expired' || parsed.status === 'live_escape') {
+      return buildIncompleteInfoForStatus(parsed.status, parsed.escapeRows);
+    }
+    if (parsed.escapeRowsUnchecked) {
+      return buildIncompleteInfoForStatus('escape_unchecked', null);
+    }
   }
   const kindStatus = resolveMcpReplayStatusFromKinds(cardIncompleteKinds);
   if (kindStatus) {
@@ -425,16 +453,16 @@ export function resolveMcpReplayIncomplete(
 }
 
 export interface McpReplayMismatchInfo {
-  status: 'divergent' | 'live_escape' | 'cassette_expired';
+  status: 'divergent' | 'live_escape' | 'cassette_expired' | 'escape_unchecked';
   severity: 'caution' | 'risk';
   title: string;
   message: string;
 }
 
 /**
- * S2 (4c 10:37Z + 11:04Z #2): Detects when `card.mcp_replay` (or `card.incomplete_kinds` when the label is absent)
- * reports a non-`ok` problem status (`divergent`, `cassette_expired`, or `live_escape`) while the gate verdict
- * does NOT read Incomplete (e.g. a Better verdict paired with `status=divergent` or `mcp_replay_divergent`).
+ * S2 (4c 10:37Z + 11:04Z #2 + 11:19Z): Detects when `card.mcp_replay` (or `card.incomplete_kinds` when the label is absent or `ok`)
+ * reports a problem status (`divergent`, `cassette_expired`, `live_escape`, or `escape_unchecked`) while the gate verdict
+ * does NOT read Incomplete (e.g. a Better verdict paired with `status=divergent` or `mcp_escape_unchecked`).
  */
 export function resolveMcpReplayMismatch(
   cardMcpReplay: string | null | undefined,
@@ -445,7 +473,7 @@ export function resolveMcpReplayMismatch(
   const normRung = (rung ?? '').trim().toLowerCase();
   if (!normRung || normRung === 'incomplete') return null;
   const parsed = parseMcpReplayLabel(cardMcpReplay);
-  let problemStatus: 'divergent' | 'live_escape' | 'cassette_expired' | null = null;
+  let problemStatus: 'divergent' | 'live_escape' | 'cassette_expired' | 'escape_unchecked' | null = null;
   let escapeRows: number | null = null;
   if (
     parsed &&
@@ -454,7 +482,9 @@ export function resolveMcpReplayMismatch(
   ) {
     problemStatus = parsed.status;
     escapeRows = parsed.escapeRows;
-  } else if (!parsed) {
+  } else if (parsed && parsed.kind === 'parsed' && parsed.escapeRowsUnchecked) {
+    problemStatus = 'escape_unchecked';
+  } else if (!parsed || (parsed.kind === 'parsed' && parsed.status === 'ok')) {
     problemStatus = resolveMcpReplayStatusFromKinds(cardIncompleteKinds);
   }
   if (!problemStatus) return null;
@@ -478,6 +508,14 @@ export function resolveMcpReplayMismatch(
       severity: 'caution',
       title: 'Replay and verdict disagree',
       message: `This label reports an expired replay cassette, but the verdict reads ${shownVerdict}. Don't act on the verdict.`,
+    };
+  }
+  if (problemStatus === 'escape_unchecked') {
+    return {
+      status: 'escape_unchecked',
+      severity: 'caution',
+      title: 'Replay and verdict disagree',
+      message: `Live-escape check has not run yet, but the verdict reads ${shownVerdict}. Don't act on the verdict.`,
     };
   }
   return {
@@ -517,7 +555,10 @@ export function shouldSuppressReplayEffectFigure(
   const parsed = parseMcpReplayLabel(cardMcpReplay);
   if (
     parsed?.kind === 'parsed' &&
-    (parsed.status === 'divergent' || parsed.status === 'live_escape' || parsed.status === 'cassette_expired')
+    (parsed.status === 'divergent' ||
+      parsed.status === 'live_escape' ||
+      parsed.status === 'cassette_expired' ||
+      parsed.escapeRowsUnchecked)
   ) {
     return true;
   }
@@ -565,7 +606,7 @@ export function formatMcpReplayCleanVerdict(raw: string | null): string {
  * S1: Shown ONLY when `status === 'ok'` (hidden on `divergent`, `live_escape`, and `cassette_expired`).
  */
 export function formatMcpReplayCleanVerdictSentence(parsed: ParsedMcpReplayLabel): string | null {
-  if (parsed.status !== 'ok') return null;
+  if (parsed.status !== 'ok' || parsed.escapeRowsUnchecked) return null;
   if (!parsed.cleanVerdict) return null;
   const label = formatMcpReplayCleanVerdict(parsed.cleanVerdict);
   if (parsed.cleanTasks) {

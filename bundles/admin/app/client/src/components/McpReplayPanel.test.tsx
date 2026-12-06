@@ -158,6 +158,29 @@ describe('McpReplayPanel & McpReplayIncompleteBadge (design-E8 v3.9 §1b + 4c 10
     expect(expHtml).toContain('The recorded sessions are older than 30 days and were deleted.');
     expect(expHtml).not.toContain('data-testid="mcp-replay-diagnostics"');
 
+    // 4c 11:12Z + 11:19Z: mcp_escape_unchecked kind-only (no label) AND with status=ok;...;escape_rows=na
+    const unchkKindOnly = renderToStaticMarkup(
+      <>
+        <McpReplayIncompleteBadge cardMcpReplay={null} cardIncompleteKinds="mcp_escape_unchecked" rung="incomplete" />
+        <McpReplayPanel cardMcpReplay={null} cardIncompleteKinds="mcp_escape_unchecked" rung="incomplete" />
+      </>
+    );
+    expect(unchkKindOnly).toContain('data-testid="mcp-replay-escape_unchecked-badge"');
+    expect(unchkKindOnly).toContain('Live-escape check not done yet: Incomplete');
+    expect(unchkKindOnly).toContain('Live-escape check not possible yet; re-gate later');
+    expect(unchkKindOnly).not.toContain('data-testid="mcp-replay-diagnostics"');
+
+    const okWithEscapeNa =
+      'status=ok;rule=v1;source=gateway_span;arms=a1:1/20(0.05),a2:1/20(0.05);gap=0.0;p=1.0;fail_with_miss=na;fail_no_miss=na;clean_tasks=18/20;clean_verdict=better;escape_rows=na';
+    const unchkWithLabel = renderToStaticMarkup(
+      <McpReplayPanel cardMcpReplay={okWithEscapeNa} cardIncompleteKinds="mcp_escape_unchecked" rung="incomplete" />
+    );
+    expect(unchkWithLabel).toContain('Live-escape check not done yet: Incomplete');
+    expect(unchkWithLabel).toContain('data-testid="mcp-replay-escape-unchecked"');
+    expect(unchkWithLabel).toContain('live-escape check: not done yet');
+    expect(unchkWithLabel).not.toContain('Live escape rows: 0');
+    expect(unchkWithLabel).not.toContain('data-testid="mcp-replay-clean-verdict"');
+
     // Non-MCP Incomplete kind with no label renders nothing
     expect(
       renderToStaticMarkup(<McpReplayPanel cardMcpReplay={null} cardIncompleteKinds="trial_gap" rung="incomplete" />)

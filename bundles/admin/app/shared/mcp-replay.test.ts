@@ -5,6 +5,8 @@ import {
   MCP_REPLAY_CASSETTE_EXPIRED_TITLE,
   MCP_REPLAY_DIVERGENCE_BADGE,
   MCP_REPLAY_DIVERGENCE_TITLE,
+  MCP_REPLAY_ESCAPE_UNCHECKED_SUBTITLE,
+  MCP_REPLAY_ESCAPE_UNCHECKED_TITLE,
   MCP_REPLAY_LIVE_ESCAPE_TITLE,
   UNREADABLE_MCP_REPLAY_TEXT,
   formatMcpReplayArmStat,
@@ -214,7 +216,53 @@ describe('card.mcp_replay parser & formatters (design-E8 v3.9 §1b + 4c 10:13Z/1
       calloutTitle: MCP_REPLAY_CASSETTE_EXPIRED_TITLE,
       subtitle: MCP_REPLAY_CASSETTE_EXPIRED_SUBTITLE,
     });
+    expect(resolveMcpReplayIncomplete(null, 'incomplete', 'mcp_escape_unchecked')).toMatchObject({
+      status: 'escape_unchecked',
+      severity: 'caution',
+      calloutTitle: MCP_REPLAY_ESCAPE_UNCHECKED_TITLE,
+      subtitle: MCP_REPLAY_ESCAPE_UNCHECKED_SUBTITLE,
+    });
+    expect(shouldSuppressReplayEffectFigure(null, 'mcp_escape_unchecked')).toBe(true);
     // Non-MCP Incomplete kind without a label stays null
     expect(resolveMcpReplayIncomplete(null, 'incomplete', 'trial_gap')).toBeNull();
+  });
+
+  it('11:19Z: accepts escape_rows=na on status=ok and status=divergent (never 0), while live_escape still requires a number', () => {
+    const okUnchecked =
+      'status=ok;rule=v1;source=gateway_span;arms=a1:1/20(0.05),a2:1/20(0.05);gap=0.0;p=1.0;fail_with_miss=na;fail_no_miss=na;clean_tasks=18/20;clean_verdict=better;escape_rows=na';
+    const parsedOk = parseMcpReplayLabel(okUnchecked);
+    expect(parsedOk?.kind).toBe('parsed');
+    if (parsedOk?.kind === 'parsed') {
+      expect(parsedOk.status).toBe('ok');
+      expect(parsedOk.escapeRows).toBeNull();
+      expect(parsedOk.escapeRowsUnchecked).toBe(true);
+      expect(formatMcpReplayCleanVerdictSentence(parsedOk)).toBeNull();
+    }
+    expect(resolveMcpReplayIncomplete(okUnchecked, 'incomplete', 'mcp_escape_unchecked')).toMatchObject({
+      status: 'escape_unchecked',
+      calloutTitle: MCP_REPLAY_ESCAPE_UNCHECKED_TITLE,
+    });
+    expect(shouldSuppressReplayEffectFigure(okUnchecked, 'mcp_escape_unchecked')).toBe(true);
+    expect(shouldSuppressReplayEffectFigure(okUnchecked)).toBe(true);
+    expect(resolveMcpReplayMismatch(okUnchecked, 'better', 'Better')).toMatchObject({
+      status: 'escape_unchecked',
+      severity: 'caution',
+    });
+
+    const divUnchecked =
+      'status=divergent;rule=v1;source=echo;arms=a1:1/20(0.05),a2:7/20(0.35);gap=0.30;p=0.008;fail_with_miss=na;fail_no_miss=na;clean_tasks=12/20;clean_verdict=worse;escape_rows=na';
+    const parsedDiv = parseMcpReplayLabel(divUnchecked);
+    expect(parsedDiv?.kind).toBe('parsed');
+    if (parsedDiv?.kind === 'parsed') {
+      expect(parsedDiv.status).toBe('divergent');
+      expect(parsedDiv.escapeRows).toBeNull();
+      expect(parsedDiv.escapeRowsUnchecked).toBe(true);
+    }
+
+    // live_escape MUST carry a numeric escape_rows (na is unreadable)
+    expect(parseMcpReplayLabel('status=live_escape;rule=v1;source=echo;escape_rows=na')).toEqual({
+      kind: 'unreadable',
+      text: UNREADABLE_MCP_REPLAY_TEXT,
+    });
   });
 });

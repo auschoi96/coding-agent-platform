@@ -383,6 +383,11 @@ describe('MeasurementDetailView (Kit §9.4 board-evals-measurement)', () => {
         title: 'Cassette expired: Incomplete',
         badgeId: 'mcp-replay-cassette_expired-badge',
       },
+      {
+        kind: 'mcp_escape_unchecked',
+        title: 'Live-escape check not done yet: Incomplete',
+        badgeId: 'mcp-replay-escape_unchecked-badge',
+      },
     ];
     for (const tc of kindCases) {
       const kindHtml = renderToStaticMarkup(

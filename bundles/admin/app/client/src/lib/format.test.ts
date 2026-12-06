@@ -207,6 +207,17 @@ describe('format', () => {
       label: 'Incomplete',
       tone: 'warn',
     });
+    expect(
+      gateVerdict({
+        verdict: 'incomplete',
+        card_verdict: 'incomplete',
+        card_incomplete_kinds: 'mcp_escape_unchecked',
+      })
+    ).toMatchObject({
+      rung: 'incomplete',
+      label: 'Incomplete',
+      tone: 'warn',
+    });
     expect(gateVerdict({ verdict: 'no_baseline', card_verdict: 'incomplete' })).toMatchObject({
       rung: 'no_baseline',
       label: 'No baseline',

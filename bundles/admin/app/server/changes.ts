@@ -643,6 +643,7 @@ const V32_INCOMPLETE_KINDS = new Set([
   'mcp_replay_divergent',
   'mcp_live_escape',
   'mcp_cassette_expired',
+  'mcp_escape_unchecked',
   'hack',
   'crash',
   'trial_gap',
@@ -711,6 +712,14 @@ export function evaluateLinkedVerdictBlock(
         nextAction: 'Record fresh MCP replay sessions, re-run the eval, then retry Approve.',
       };
     }
+    // 4c 11:31Z S-L: refuse `escape_rows=na` on any verdict (including Better/Safe/absent) with its own message.
+    if (parsedMcpReplay.escapeRowsUnchecked) {
+      return {
+        message: `eval run ${runId}: live-escape check not possible yet; re-gate later (escape_rows=na).`,
+        nextAction:
+          'Wait for gateway request logs to catch up past the run window, repair the gate task to re-gate, then retry Approve.',
+      };
+    }
   }
 
   // Fail closed on legacy rows lacking structured integrity labels.
@@ -746,6 +755,13 @@ export function evaluateLinkedVerdictBlock(
     return {
       message: `eval run ${runId}'s recorded MCP sessions are older than 30 days and expired (${displayReason}), so its verdict can't be used. Record again from fresh sessions and re-run it before approving.`,
       nextAction: 'Record fresh MCP replay sessions, re-run the eval, then retry Approve.',
+    };
+  }
+  if (incompleteKinds.includes('mcp_escape_unchecked')) {
+    return {
+      message: `eval run ${runId}: live-escape check not possible yet; re-gate later (${displayReason}).`,
+      nextAction:
+        'Wait for gateway request logs to catch up past the run window, repair the gate task to re-gate, then retry Approve.',
     };
   }
 

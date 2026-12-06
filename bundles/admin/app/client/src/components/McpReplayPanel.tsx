@@ -2,6 +2,7 @@ import { AlertTriangle, ShieldAlert } from 'lucide-react';
 import { StatusBadge } from '@/components/ui';
 import { escapeInvisibleChars } from '@/lib/format';
 import {
+  MCP_REPLAY_ESCAPE_UNCHECKED_INLINE,
   formatMcpReplayArmStat,
   formatMcpReplayCleanVerdictSentence,
   formatMcpReplayGap,
@@ -81,7 +82,11 @@ export function McpReplayPanel({
   const isLiveEscape = resolvedStatus === 'live_escape';
   const showMetricsRow =
     parsed !== null &&
-    (parsed.gapFraction !== null || parsed.pValue !== null || parsed.cleanTasks !== null || parsed.escapeRows !== null);
+    (parsed.gapFraction !== null ||
+      parsed.pValue !== null ||
+      parsed.cleanTasks !== null ||
+      parsed.escapeRows !== null ||
+      parsed.escapeRowsUnchecked);
 
   return (
     <div data-testid="mcp-replay-panel" data-mcp-replay-status={resolvedStatus} className="space-y-2">
@@ -179,7 +184,7 @@ export function McpReplayPanel({
                   </span>
                 </span>
               )}
-              {parsed.escapeRows !== null && (
+              {parsed.escapeRows !== null ? (
                 <span data-testid="mcp-replay-escape-rows">
                   Live escape rows:{' '}
                   <span
@@ -192,7 +197,11 @@ export function McpReplayPanel({
                     {parsed.escapeRows}
                   </span>
                 </span>
-              )}
+              ) : parsed.escapeRowsUnchecked ? (
+                <span data-testid="mcp-replay-escape-unchecked" className="text-foreground">
+                  {MCP_REPLAY_ESCAPE_UNCHECKED_INLINE}
+                </span>
+              ) : null}
             </div>
           )}
 

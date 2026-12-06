@@ -1289,12 +1289,15 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
           const cassetteExpiredShort = 'status=cassette_expired;rule=v1;source=echo';
           const okFull =
             'status=ok;rule=v1;source=gateway_span;arms=a1:1/20(0.05),a2:1/20(0.05);gap=0.0;p=1.0;fail_with_miss=na;fail_no_miss=na;clean_tasks=18/20;clean_verdict=better;escape_rows=0';
+          const okEscapeUnchecked =
+            'status=ok;rule=v1;source=gateway_span;arms=a1:1/20(0.05),a2:1/20(0.05);gap=0.0;p=1.0;fail_with_miss=na;fail_no_miss=na;clean_tasks=18/20;clean_verdict=better;escape_rows=na';
 
           // 1. Incomplete + each new MCP kind refused with its own plain message (never "unrecognized kind")
           for (const [kind, expectedSnippet] of [
             ['mcp_replay_divergent', 'MCP replay differed between setups'],
             ['mcp_live_escape', 'live MCP traffic during replay'],
             ['mcp_cassette_expired', 'older than 30 days and expired'],
+            ['mcp_escape_unchecked', 'live-escape check not possible yet; re-gate later'],
           ] as const) {
             const incBlocked = evaluateLinkedVerdictBlock('job-mcp', {
               cardVerdict: 'incomplete',
@@ -1303,12 +1306,65 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
             expect(incBlocked?.message).toContain(expectedSnippet);
             expect(incBlocked?.message).not.toContain('unrecognized kind');
 
-            // Better label + blocking kind = blocked
-            const betterKindBlocked = evaluateLinkedVerdictBlock('job-mcp', {
-              cardVerdict: 'better',
-              cardIncompleteKinds: kind,
+            // Better and Safe label + blocking kind = blocked
+            for (const v of ['better', 'safe'] as const) {
+              const kindBlocked = evaluateLinkedVerdictBlock('job-mcp', {
+                cardVerdict: v,
+                cardIncompleteKinds: kind,
+              });
+              expect(kindBlocked?.message).toContain(expectedSnippet);
+            }
+          }
+
+          // 1b. 4c 11:12Z + 11:19Z full Approve matrix for `mcp_escape_unchecked`:
+          // Incomplete with only `mcp_escape_unchecked`, with absent/empty/none/status=ok/escape_rows=na -> refused by kind;
+          // with garbage -> refused via "MCP replay label unreadable; re-gate"
+          for (const lbl of [undefined, null, '', '   ', 'none', okFull, okEscapeUnchecked]) {
+            const blk = evaluateLinkedVerdictBlock('job-mcp', {
+              cardVerdict: 'incomplete',
+              cardIncompleteKinds: 'mcp_escape_unchecked',
+              cardMcpReplay: lbl,
             });
-            expect(betterKindBlocked?.message).toContain(expectedSnippet);
+            expect(blk?.message).toContain('live-escape check not possible yet; re-gate later');
+          }
+          expect(
+            evaluateLinkedVerdictBlock('job-mcp', {
+              cardVerdict: 'incomplete',
+              cardIncompleteKinds: 'mcp_escape_unchecked',
+              cardMcpReplay: 'garbage-label',
+            })?.message
+          ).toBe('eval run job-mcp: MCP replay label unreadable; re-gate');
+
+          // Better and Safe with `mcp_escape_unchecked` (with and without ok/escape_rows=na label) -> refused
+          for (const v of ['better', 'safe'] as const) {
+            for (const lbl of [null, okFull, okEscapeUnchecked]) {
+              const blk = evaluateLinkedVerdictBlock('job-mcp', {
+                cardVerdict: v,
+                cardIncompleteKinds: 'mcp_escape_unchecked',
+                cardMcpReplay: lbl,
+              });
+              expect(blk?.message).toContain('live-escape check not possible yet; re-gate later');
+            }
+          }
+
+          // `mcp_escape_unchecked` alongside `trial_gap` -> refused
+          expect(
+            evaluateLinkedVerdictBlock('job-mcp', {
+              cardVerdict: 'incomplete',
+              cardIncompleteKinds: 'mcp_escape_unchecked,trial_gap',
+              cardMcpReplay: okEscapeUnchecked,
+            })?.message
+          ).toContain('live-escape check not possible yet; re-gate later');
+
+          // 4c 11:31Z S-L: `status=ok;...;escape_rows=na` parses as valid (NOT "label unreadable"),
+          // AND Approve refuses `escape_rows=na` on any non-Incomplete verdict (Better, Safe, absent) with its own message
+          for (const v of ['better', 'safe', null] as const) {
+            const uncheckedLabelBlock = evaluateLinkedVerdictBlock('job-mcp', {
+              cardVerdict: v,
+              cardMcpReplay: okEscapeUnchecked,
+            });
+            expect(uncheckedLabelBlock?.message).toContain('live-escape check not possible yet; re-gate later');
+            expect(uncheckedLabelBlock?.message).not.toContain('label unreadable');
           }
 
           // 2. card.mcp_replay status = divergent / live_escape (short) / cassette_expired (short) refused
