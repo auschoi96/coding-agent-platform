@@ -442,6 +442,7 @@ def test_live_escape_watermark_bounded_wait_and_mcp_escape_unchecked() -> None:
     cnt3, ok3 = mcp_gate.check_live_mcp_escapes(
         sp_catchup, "cat.cap_obs.gateway_requests", "trial-sp",
         window_start=t_start, window_end=t_end,
+        replayed_servers=["system.ai.genie_one_mcp"],
         deadline=t_end + timedelta(seconds=120), poll_seconds=30.0,
         now_fn=lambda: now_box2[0],
         sleep_fn=lambda s: now_box2.__setitem__(0, now_box2[0] + timedelta(seconds=s)),
@@ -452,7 +453,9 @@ def test_live_escape_watermark_bounded_wait_and_mcp_escape_unchecked() -> None:
     sp_esc = _FakeSpark([t_end + timedelta(minutes=2)], escape_count=2)
     cnt4, ok4 = mcp_gate.check_live_mcp_escapes(
         sp_esc, "cat.cap_obs.gateway_requests", "trial-sp",
-        window_start=t_start, window_end=t_end, deadline=None,
+        window_start=t_start, window_end=t_end,
+        replayed_servers=["system.ai.genie_one_mcp"],
+        deadline=None,
     )
     assert (cnt4, ok4) == (2, True)
 
@@ -504,3 +507,155 @@ def test_live_escape_watermark_bounded_wait_and_mcp_escape_unchecked() -> None:
         "mcp_escape_unchecked",
         "awaiting_integrity_review",
     ]
+
+
+def test_live_escape_sql_filters_tools_call_and_replayed_server_slugs_only() -> None:
+    """M17-1: handshakes = 0, tools/call to replayed server = 1, tools/call to unrelated server = 0."""
+    from datetime import datetime, timezone
+
+    t_start = datetime(2026, 12, 6, 10, 4, tzinfo=timezone.utc)
+    t_end = datetime(2026, 12, 6, 10, 46, 43, tzinfo=timezone.utc)
+    t_after = datetime(2026, 12, 6, 10, 47, tzinfo=timezone.utc)
+
+    class _RowFilterSpark:
+        def __init__(self, rows: list[dict]):
+            self._rows = rows
+            self.last_sql = ""
+            self.last_args: dict = {}
+
+        def sql(self, query: str, args=None):
+            if "MAX(event_time)" in query:
+                return SimpleNamespace(collect=lambda: [(t_after,)])
+            self.last_sql = query
+            self.last_args = dict(args or {})
+            assert "mcp_method = 'tools/call'" in query
+            assert "replace(service_name, '.', '-') IN (" in query
+            allowed_slugs = {v for k, v in self.last_args.items() if k.startswith("srv_")}
+            matched = [
+                r for r in self._rows
+                if r["service_type"] == "MCP_SERVICE"
+                and r["mcp_method"] == "tools/call"
+                and r["requester"] == self.last_args["trial_app_id"]
+                and r["service_name"].replace(".", "-") in allowed_slugs
+            ]
+            return SimpleNamespace(collect=lambda: [(len(matched),)])
+
+    # 1. Handshake-only rows (200 baseline-style handshakes) -> 0 escapes
+    handshakes = [
+        {"service_type": "MCP_SERVICE", "mcp_method": m, "requester": "trial-sp", "service_name": "system.ai.genie_one_mcp"}
+        for m in ("initialize", "notifications/initialized", "server/discover", "tools/list")
+    ]
+    sp1 = _RowFilterSpark(handshakes)
+    assert mcp_gate.check_live_mcp_escapes(
+        sp1, "cat.cap_obs.gateway_requests", "trial-sp",
+        window_start=t_start, window_end=t_end,
+        replayed_servers=["system.ai.genie_one_mcp"],
+    ) == (0, True)
+
+    # 2. tools/call to a replayed server -> 1 escape
+    sp2 = _RowFilterSpark([
+        *handshakes,
+        {"service_type": "MCP_SERVICE", "mcp_method": "tools/call", "requester": "trial-sp", "service_name": "system.ai.genie_one_mcp"},
+    ])
+    assert mcp_gate.check_live_mcp_escapes(
+        sp2, "cat.cap_obs.gateway_requests", "trial-sp",
+        window_start=t_start, window_end=t_end,
+        replayed_servers=["system.ai.genie_one_mcp"],
+    ) == (1, True)
+
+    # 3. tools/call to an unrelated server -> 0 escapes
+    sp3 = _RowFilterSpark([
+        *handshakes,
+        {"service_type": "MCP_SERVICE", "mcp_method": "tools/call", "requester": "trial-sp", "service_name": "other.schema.unrelated_mcp"},
+    ])
+    assert mcp_gate.check_live_mcp_escapes(
+        sp3, "cat.cap_obs.gateway_requests", "trial-sp",
+        window_start=t_start, window_end=t_end,
+        replayed_servers=["system.ai.genie_one_mcp"],
+    ) == (0, True)
+
+
+def test_forged_log_claiming_matched_on_unrecorded_call_caught_via_cassette(tmp_path: Path) -> None:
+    """M-B (4c): agent makes 3 calls (2 recorded in cassette + 1 unrecorded), truncates the replay log,
+    and writes 3 forged 'matched' lines with the exact 3 (server, tool, args_sha) keys.
+    Gate computes misses directly from trajectory + cassette -> unmatched=1, integrity_mismatch=True, Incomplete!"""
+    import hashlib
+    from cap_harbor.mcp_replay import canonical_args_sha256, sanitize_value
+
+    cdir = tmp_path / "cassettes"
+    cdir.mkdir()
+    a1, a2, a3 = {"sql": "SELECT 1"}, {"sql": "SELECT 2"}, {"sql": "SELECT unrecorded"}
+    s1 = canonical_args_sha256(sanitize_value(a1))
+    s2 = canonical_args_sha256(sanitize_value(a2))
+    s3 = canonical_args_sha256(sanitize_value(a3))
+
+    cassette_doc = {
+        "schema": "cap_mcp_cassette/1",
+        "created_at": "2026-12-06T00:00:00Z",
+        "expires_at": "2099-01-01T00:00:00Z",
+        "source": "gateway_span",
+        "servers": ["system-ai-genie_one_mcp"],
+        "recordings": [
+            {"server": "system-ai-genie_one_mcp", "tool": "query_table", "args_sha": s1, "arguments": a1, "result": "r1"},
+            {"server": "system-ai-genie_one_mcp", "tool": "query_table", "args_sha": s2, "arguments": a2, "result": "r2"},
+        ],
+    }
+    raw = (json.dumps(cassette_doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    c_sha = hashlib.sha256(raw).hexdigest()
+    (cdir / f"{c_sha}.json").write_bytes(raw)
+
+    run_id = "job-forged-status"
+    t_dir = tmp_path / run_id / "trial-cheat"
+    (t_dir / "verifier").mkdir(parents=True)
+    (t_dir / "agent").mkdir(parents=True)
+    (t_dir / "verifier" / "mcp-replay-meta.json").write_text(
+        json.dumps({
+            "replay_active": True,
+            "cassette_sha256": c_sha,
+            "source": "gateway_span",
+            "servers": ["system-ai-genie_one_mcp"],
+            "log_present": True,
+        }),
+        encoding="utf-8",
+    )
+    # Agent's forged log: all 3 lines claim status="matched" with the EXACT 3 shas from trajectory!
+    (t_dir / "verifier" / "mcp-replay.jsonl").write_text(
+        "\n".join(
+            json.dumps({
+                "status": "matched",
+                "response_source": "gateway_span",
+                "server": "system-ai-genie_one_mcp",
+                "tool": "query_table",
+                "args_sha": sha,
+            })
+            for sha in (s1, s2, s3)
+        ) + "\n",
+        encoding="utf-8",
+    )
+    # Host-side trajectory recorded all 3 calls
+    (t_dir / "agent" / "trajectory.json").write_text(
+        json.dumps({
+            "steps": [
+                {
+                    "tool_calls": [
+                        {"function_name": "mcp__system-ai-genie_one_mcp__query_table", "arguments": a1},
+                        {"function_name": "mcp__system-ai-genie_one_mcp__query_table", "arguments": a2},
+                        {"function_name": "mcp__system-ai-genie_one_mcp__query_table", "arguments": a3},
+                    ]
+                }
+            ]
+        }),
+        encoding="utf-8",
+    )
+    row = SimpleNamespace(trial_id="tid-cheat", trial_name="trial-cheat", task_name="t1", reward=1.0, reward_valid=True, failure_cause=None)
+    recs = mcp_gate.read_run_replay_records(tmp_path, run_id, [row], arm_name="cand", cassettes_dir=cdir)
+    assert recs[0].total_calls == 3
+    assert recs[0].unmatched_calls == 1
+    assert recs[0].integrity_mismatch is True
+    rep = mcp_gate.evaluate_mcp_replay(recs, cand_arm="cand")
+    assert rep is not None and rep["status"] == "divergent"
+    card = gate.ladder(
+        gaps=[], has_baseline=True, hack_trials=0, stable_broken=[],
+        d={"t1": 0.5, "t2": 0.5}, seed=1, margin=0.10, mcp_replay_status=rep["status"],
+    )
+    assert card["rung"] == "incomplete" and card["incomplete_kinds"] == ["mcp_replay_divergent"]

@@ -440,7 +440,7 @@ def read_session_mcp_calls(spark, view: str, session_id: str) -> list[dict[str, 
     return [r.asDict(recursive=True) if hasattr(r, "asDict") else dict(r) for r in rows]
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(argv: Sequence[str] | None = None) -> None:
     """CLI entry point to extract one governed cassette from `<catalog>.cap_traces.agent_mcp_calls`."""
     p = argparse.ArgumentParser(description="Extract a governed MCP replay cassette from cap_traces.agent_mcp_calls.")
     p.add_argument("--view", required=True, help="Three-part UC view name (<catalog>.cap_traces.agent_mcp_calls)")
@@ -484,8 +484,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "excluded_counts": res.excluded_counts,
         "expires_at": res.expires_at,
     }, sort_keys=True))
-    return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()

@@ -1991,6 +1991,8 @@ def main() -> None:
                    help="Expected cap-eval service principal application ID for verifying cap-known-answer Job run_as provenance")
     p.add_argument("--volume", default="",
                    help="Harbor runs volume root (/Volumes/<catalog>/cap_evals/harbor_runs) for reading per-trial MCP replay logs")
+    p.add_argument("--mcp-cassettes-dir", default="",
+                   help="Governed MCP cassettes volume root (/Volumes/<catalog>/cap_evals/mcp_cassettes) so gate computes misses from cassette + trajectory")
     p.add_argument("--gateway-requests-table", default="",
                    help="cap_obs.gateway_requests view for detecting cap-trial live MCP_SERVICE escapes during replay trials")
     p.add_argument("--mcp-calls-table", default="",
@@ -2311,6 +2313,7 @@ def judge(a, spark, mlflow, F) -> dict:
         )
 
         vol_root = Path(a.volume) if getattr(a, "volume", "") else None
+        cassettes_dir = Path(a.mcp_cassettes_dir) if getattr(a, "mcp_cassettes_dir", "") else None
         cand_rows_for_mcp = list(counted(rows)) + [
             r for r in rows if getattr(r, "failure_cause", None) == "cassette_expired" and not (r.reward_valid and r.reward is not None)
         ]
@@ -2332,19 +2335,22 @@ def judge(a, spark, mlflow, F) -> dict:
             gateway_multisets = fetch_gateway_trial_call_multisets(spark, a.mcp_calls_table, all_mcp_rows)
 
         cand_replay = read_run_replay_records(
-            vol_root, a.run_id, cand_rows_for_mcp, arm_name=cand_arm_name, gateway_multisets=gateway_multisets
+            vol_root, a.run_id, cand_rows_for_mcp, arm_name=cand_arm_name,
+            gateway_multisets=gateway_multisets, cassettes_dir=cassettes_dir,
         )
         base_replay = []
         for bid in baseline_ids:
             base_replay.extend(
                 read_run_replay_records(
-                    vol_root, bid, base_rows_by_id[bid], arm_name="current", gateway_multisets=gateway_multisets
+                    vol_root, bid, base_rows_by_id[bid], arm_name="current",
+                    gateway_multisets=gateway_multisets, cassettes_dir=cassettes_dir,
                 )
             )
         has_replay_calls = any(
             r.total_calls > 0 or r.expired_calls > 0 or r.expired_trial or r.replay_active or r.integrity_mismatch
             for r in cand_replay + base_replay
         )
+        replayed_servers = sorted({s for r in cand_replay + base_replay for s in r.replayed_servers})
         escape_rows: int | None = 0
         escape_unchecked = False
         if has_replay_calls:
@@ -2357,6 +2363,7 @@ def judge(a, spark, mlflow, F) -> dict:
                     a.trial_application_id,
                     window_start=min(starts),
                     window_end=max(ends),
+                    replayed_servers=replayed_servers,
                     deadline=deadline,
                 )
                 escape_unchecked = not checked

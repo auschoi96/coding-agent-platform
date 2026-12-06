@@ -263,7 +263,8 @@ def test_mcp_extract_cli_entry_point_reads_view_and_profile(tmp_path: Path, monk
         "--allowed-services", "system.ai.genie_one_mcp",
         "--cassettes-dir", str(cdir),
     ])
-    assert rc == 0
+    assert rc is None
+    assert "raise SystemExit" not in Path(mcp_extract.__file__).read_text(encoding="utf-8")
     out = json.loads(capsys.readouterr().out)
     assert out["kept_calls"] == 1
     assert out["servers"] == ["system-ai-genie_one_mcp"]
