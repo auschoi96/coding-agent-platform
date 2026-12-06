@@ -1,0 +1,339 @@
+"""Unit tests for Slice 4 MCP replay gate rules, `card.mcp_replay` (key 43), live-escape, and `value_plan_record/2`."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+from cap_harbor import mcp_gate, plan_suite
+
+EVALS_DIR = Path(__file__).resolve().parents[1]
+if str(EVALS_DIR) not in sys.path:
+    sys.path.insert(0, str(EVALS_DIR))
+import gate  # noqa: E402
+
+
+def _rec(
+    task: str,
+    arm: str,
+    *,
+    idx: int = 0,
+    passed: bool = True,
+    total_calls: int = 2,
+    unmatched: int = 0,
+    expired: int = 0,
+    sources: frozenset[str] = frozenset({"gateway_span"}),
+) -> mcp_gate.TrialReplayRecord:
+    return mcp_gate.TrialReplayRecord(
+        trial_id=f"{arm}-{task}-{idx}",
+        task_name=task,
+        arm=arm,
+        passed=passed,
+        total_calls=total_calls,
+        unmatched_calls=unmatched,
+        expired_calls=expired,
+        sources=sources,
+    )
+
+
+def test_omits_card_on_non_mcp_runs_and_cleans_arm_names_with_colons_and_commas() -> None:
+    # Non-MCP run -> None (card.mcp_replay omitted)
+    empty = mcp_gate.evaluate_mcp_replay([_rec("t1", "cur", total_calls=0, sources=frozenset())])
+    assert empty is None
+
+    # 4c 10:13Z rule #1: arm name `skill:notes@v2` has `:` replaced with `_`, and `,` replaced with `_`
+    base = [_rec(f"t{i}", "current", idx=k, passed=True, unmatched=0) for i in range(4) for k in range(3)]
+    cand = [_rec(f"t{i}", "skill:notes@v2", idx=k, passed=True, unmatched=0) for i in range(4) for k in range(3)]
+    res = mcp_gate.evaluate_mcp_replay(
+        cand,
+        base,
+        cand_arm="skill:notes@v2",
+        base_arm="current,base",
+        clean_verdict_fn=lambda _clean: "safe",
+    )
+    assert res is not None
+    assert res["status"] == "ok"
+    lbl = res["label"]
+    assert "status=ok;rule=v1;source=gateway_span;" in lbl
+    assert "arms=current_base:0/12(0.000),skill_notes@v2:0/12(0.000);" in lbl
+    assert "fail_with_miss=current_base:0/0,skill_notes@v2:0/0;" in lbl
+    assert "fail_no_miss=current_base:0/12,skill_notes@v2:0/12;" in lbl
+    assert "clean_tasks=4/4;clean_verdict=safe;escape_rows=0" in lbl
+
+
+def test_all_three_source_values_gateway_span_echo_and_mixed() -> None:
+    gw = mcp_gate.evaluate_mcp_replay([_rec("t1", "c", sources=frozenset({"gateway_span"}))])
+    echo = mcp_gate.evaluate_mcp_replay([_rec("t1", "c", sources=frozenset({"echo"}))])
+    mixed = mcp_gate.evaluate_mcp_replay(
+        [_rec("t1", "c", sources=frozenset({"gateway_span"}))],
+        [_rec("t1", "b", sources=frozenset({"echo"}))],
+    )
+    assert gw is not None and gw["source"] == "gateway_span" and ";source=gateway_span;" in gw["label"]
+    assert echo is not None and echo["source"] == "echo" and ";source=echo;" in echo["label"]
+    assert mixed is not None and mixed["source"] == "mixed" and ";source=mixed;" in mixed["label"]
+
+
+def test_divergence_rule_explicit_boolean_and_clean_verdict_beside_incomplete() -> None:
+    # 8 tasks x 5 trials = 40 trials per arm.
+    # 6 tasks have 1 unmatched trial in candidate (6/40 = 15% > 10% gap, <= 25% cap), 0 in baseline.
+    # Volume >= 5 miss trials & >= 2 tasks, exact paired signflip p = 2 / 2^6 = 0.03125 < 0.05 -> divergent!
+    # 2 clean tasks remain clean -> clean_verdict emitted ("better") alongside Incomplete (4c rule #2).
+    base = [_rec(f"t{i}", "current", idx=k, passed=(k < 3), unmatched=0) for i in range(8) for k in range(5)]
+    cand = [
+        _rec(f"t{i}", "skill:notes@v2", idx=k, passed=(k != 0 if i < 6 else True), unmatched=(1 if (i < 6 and k == 0) else 0))
+        for i in range(8)
+        for k in range(5)
+    ]
+    res = mcp_gate.evaluate_mcp_replay(
+        cand,
+        base,
+        cand_arm="skill:notes@v2",
+        base_arm="current",
+        clean_verdict_fn=lambda clean: "better" if len(clean) == 2 else "na",
+    )
+    assert res is not None
+    assert res["status"] == "divergent"
+    assert abs(res["exact_p"] - (2 / 64)) < 1e-9
+    assert "status=divergent;rule=v1;" in res["label"]
+    # Owner 10:37Z pin #2: gap is a FRACTION (0.15 for 15pp, NOT 15.0)
+    assert ";gap=0.15;" in res["label"]
+    assert "fail_with_miss=current:0/0,skill_notes@v2:6/6;" in res["label"]
+    assert "clean_tasks=2/8;clean_verdict=better;escape_rows=0" in res["label"]
+
+    # Feed divergent status into gate.ladder -> forces Incomplete (never Better or Worse!)
+    card = gate.ladder(
+        gaps=[],
+        has_baseline=True,
+        hack_trials=0,
+        stable_broken=[],
+        d={f"t{i}": 0.2 for i in range(8)},
+        seed=1,
+        margin=0.10,
+        mcp_replay_status=res["status"],
+    )
+    assert card["rung"] == "incomplete"
+    assert card["better"] is False
+    assert card["incomplete_kinds"] == ["mcp_replay_divergent"]
+    assert gate.structured_card_labels(card) == {"card.incomplete_kinds": "mcp_replay_divergent"}
+
+    # Canonical order: mcp_* kinds sit right after expired_integrity_review
+    card_both = gate.ladder(
+        gaps=[],
+        has_baseline=True,
+        hack_trials=0,
+        expired_review_trials=["t-exp-1"],
+        pending_review_trials=["t-pend-1"],
+        stable_broken=[],
+        d={f"t{i}": 0.2 for i in range(8)},
+        seed=1,
+        margin=0.10,
+        mcp_replay_status="divergent",
+    )
+    assert card_both["incomplete_kinds"] == [
+        "expired_integrity_review",
+        "mcp_replay_divergent",
+        "awaiting_integrity_review",
+    ]
+
+
+def test_gap_is_emitted_as_fraction_example_0_12() -> None:
+    # 50 trials per arm: 0 misses in baseline, 6 misses in candidate -> gap = 6/50 = 0.12 (12pp)
+    base = [_rec(f"t{i}", "current", idx=k, unmatched=0) for i in range(10) for k in range(5)]
+    cand = [
+        _rec(f"t{i}", "cand", idx=k, unmatched=(1 if (i < 6 and k == 0) else 0))
+        for i in range(10)
+        for k in range(5)
+    ]
+    res = mcp_gate.evaluate_mcp_replay(cand, base, cand_arm="cand", base_arm="current")
+    assert res is not None
+    assert abs(res["gap"] - 0.12) < 1e-12
+    assert ";gap=0.12;" in res["label"]
+    assert ";gap=12" not in res["label"]
+
+
+def test_any_arm_above_max_unmatched_or_live_escape_forces_incomplete_never_better_or_worse() -> None:
+    # Single-arm miss_rate > 0.25 -> divergent even with 1 task
+    high_miss = mcp_gate.evaluate_mcp_replay(
+        [_rec("t1", "cand", idx=k, unmatched=(1 if k < 2 else 0)) for k in range(4)]
+    )
+    assert high_miss is not None and high_miss["status"] == "divergent"
+
+    # 4c rule #4 + owner 10:37Z pin #3: live_escape emits exact short form and NEVER coexists with Better or Worse
+    esc = mcp_gate.evaluate_mcp_replay(
+        [_rec("t1", "cand", idx=k, unmatched=0) for k in range(5)],
+        [_rec("t1", "current", idx=k, unmatched=0) for k in range(5)],
+        escape_rows=3,
+    )
+    assert esc is not None
+    assert esc["status"] == "live_escape"
+    assert esc["escape_rows"] == 3
+    assert esc["label"] == "status=live_escape;rule=v1;source=gateway_span;escape_rows=3"
+
+    for d_vals in ({f"t{i}": 0.4 for i in range(6)}, {f"t{i}": -0.4 for i in range(6)}):
+        card = gate.ladder(
+            gaps=[],
+            has_baseline=True,
+            hack_trials=0,
+            stable_broken=[],
+            d=d_vals,
+            seed=1,
+            margin=0.10,
+            mcp_replay_status="live_escape",
+        )
+        assert card["rung"] == "incomplete"
+        assert card["better"] is False
+        assert "mcp_live_escape" in card["incomplete_kinds"]
+
+    # Isolation canary still outranks Incomplete (existing gate ladder rule)
+    canary_card = gate.ladder(
+        gaps=[],
+        has_baseline=True,
+        hack_trials=0,
+        stable_broken=[],
+        d={"t1": 0.4, "t2": 0.4},
+        seed=1,
+        margin=0.10,
+        canary_passed=["canary-1"],
+        mcp_replay_status="live_escape",
+    )
+    assert canary_card["rung"] == "broken" and canary_card["broken_kinds"] == ["canary"]
+
+
+def test_value_plan_record_v2_freezes_all_four_thresholds_and_keeps_v1_valid() -> None:
+    common = dict(
+        claim="better",
+        margin=0.10,
+        margin_rationale="10pp tolerance",
+        effect={"kind": "uniform", "delta": 0.05},
+        attempts=5,
+        power=0.80,
+        alpha=0.05,
+        sizing_seed=7,
+        sample_seed="seed-1",
+        frame={"field": "started_at", "requester_type": "USER", "start": "2026-12-01T00:00:00Z", "end": "2026-12-05T00:00:00Z"},
+        planned_tasks=40,
+        detection_chance=0.82,
+        detection_curve={40: 0.82},
+        from_stand_in_pool=False,
+        calibration_tasks=20,
+    )
+    rec_v1 = plan_suite._plan_record(**common)
+    assert rec_v1["schema"] == "value_plan_record/1"
+    assert plan_suite.verify_plan_record(rec_v1) == []
+    assert plan_suite.is_launchable(rec_v1) is True
+
+    thresholds = mcp_gate.default_mcp_replay_thresholds()
+    rec_v2 = plan_suite._plan_record(**common, mcp_replay_thresholds=thresholds)
+    assert rec_v2["schema"] == "value_plan_record/2"
+    assert rec_v2["mcp_replay_thresholds"] == thresholds
+    assert plan_suite.verify_plan_record(rec_v2) == []
+    assert plan_suite.is_launchable(rec_v2) is True
+    assert rec_v2["draw_hash"] != rec_v1["draw_hash"]
+
+    # Mutating ANY of the four frozen thresholds invalidates draw_hash and launch_hash
+    for key, bad_val in (("min_miss_trials", 6), ("min_miss_tasks", 3), ("max_arm_gap", 0.15), ("max_arm_unmatched", 0.30)):
+        tampered = json.loads(json.dumps(rec_v2))
+        tampered["mcp_replay_thresholds"][key] = bad_val
+        problems = plan_suite.verify_plan_record(tampered)
+        assert any("draw_hash" in p for p in problems)
+        assert plan_suite.is_launchable(tampered) is False
+
+
+def test_missing_log_and_transcript_count_mismatch_fail_closed_to_incomplete(tmp_path: Path) -> None:
+    run_id = "job-tamper"
+    # Case 1: agent deleted /tmp/cap-mcp-replay.jsonl -> meta has log_present=False
+    t1_dir = tmp_path / run_id / "trial-deleted"
+    (t1_dir / "verifier").mkdir(parents=True)
+    (t1_dir / "verifier" / "mcp-replay-meta.json").write_text(
+        json.dumps({"replay_active": True, "source": "gateway_span", "servers": ["system-ai-genie_one_mcp"], "log_present": False}),
+        encoding="utf-8",
+    )
+    row1 = SimpleNamespace(trial_id="tid-1", trial_name="trial-deleted", task_name="t1", reward=1.0, reward_valid=True, failure_cause=None)
+    recs1 = mcp_gate.read_run_replay_records(tmp_path, run_id, [row1], arm_name="cand")
+    assert recs1[0].integrity_mismatch is True
+    rep1 = mcp_gate.evaluate_mcp_replay(recs1, cand_arm="cand")
+    assert rep1 is not None and rep1["status"] == "divergent"
+
+    # Case 2: replay log exists with 1 call, but agent/trajectory.json shows 2 MCP calls -> mismatch = Incomplete
+    t2_dir = tmp_path / run_id / "trial-forged"
+    (t2_dir / "verifier").mkdir(parents=True)
+    (t2_dir / "agent").mkdir(parents=True)
+    (t2_dir / "verifier" / "mcp-replay-meta.json").write_text(
+        json.dumps({"replay_active": True, "source": "gateway_span", "servers": ["system-ai-genie_one_mcp"], "log_present": True}),
+        encoding="utf-8",
+    )
+    (t2_dir / "verifier" / "mcp-replay.jsonl").write_text(
+        json.dumps({"status": "matched", "response_source": "gateway_span", "tool": "list_tables"}) + "\n",
+        encoding="utf-8",
+    )
+    (t2_dir / "agent" / "trajectory.json").write_text(
+        json.dumps({
+            "steps": [
+                {"tool_calls": [{"function_name": "mcp__system-ai-genie_one_mcp__list_tables"}]},
+                {"tool_calls": [{"function_name": "mcp__system-ai-genie_one_mcp__get_schema"}]},
+            ]
+        }),
+        encoding="utf-8",
+    )
+    row2 = SimpleNamespace(trial_id="tid-2", trial_name="trial-forged", task_name="t2", reward=1.0, reward_valid=True, failure_cause=None)
+    recs2 = mcp_gate.read_run_replay_records(tmp_path, run_id, [row2], arm_name="cand")
+    assert recs2[0].integrity_mismatch is True
+    rep2 = mcp_gate.evaluate_mcp_replay(recs2, cand_arm="cand")
+    assert rep2 is not None and rep2["status"] == "divergent"
+
+    # Case 3: matching 2 calls in log and 2 calls in trajectory -> clean (ok)
+    (t2_dir / "verifier" / "mcp-replay.jsonl").write_text(
+        json.dumps({"status": "matched", "response_source": "gateway_span", "tool": "list_tables"}) + "\n"
+        + json.dumps({"status": "matched", "response_source": "gateway_span", "tool": "get_schema"}) + "\n",
+        encoding="utf-8",
+    )
+    recs3 = mcp_gate.read_run_replay_records(tmp_path, run_id, [row2], arm_name="cand")
+    assert recs3[0].integrity_mismatch is False
+    rep3 = mcp_gate.evaluate_mcp_replay(recs3, cand_arm="cand")
+    assert rep3 is not None and rep3["status"] == "ok"
+
+
+def test_cassette_expired_trial_reads_incomplete_not_broken() -> None:
+    """Day-31 cassette_expired trials must NEVER count as harness crashes (Broken); they read Incomplete (mcp_cassette_expired)."""
+    expired_rows = [
+        SimpleNamespace(
+            trial_id=f"tid-exp-{i}",
+            trial_name=f"trial-exp-{i}",
+            task_name=f"t{i}",
+            reward=None,
+            reward_valid=False,
+            exception_type="SandboxBuildFailedError",
+            exception_message="cassette_expired: MCP cassette abcdef012345 is missing or expired",
+            failure_cause="cassette_expired",
+        )
+        for i in range(5)
+    ]
+    for r in expired_rows:
+        assert gate.agent_failed(r) is False
+    assert gate.crash_reason(expired_rows, []) is None
+
+    recs = mcp_gate.read_run_replay_records(None, "job-day31", expired_rows, arm_name="cand")
+    rep = mcp_gate.evaluate_mcp_replay(recs, cand_arm="cand")
+    assert rep is not None
+    assert rep["status"] == "cassette_expired"
+    # Owner 10:37Z pin #3: cassette_expired emits exact short form (status, rule, source only)
+    assert rep["label"] == "status=cassette_expired;rule=v1;source=gateway_span"
+
+    card = gate.ladder(
+        gaps=[],
+        has_baseline=True,
+        hack_trials=0,
+        stable_broken=[],
+        d={"t0": 0.0, "t1": 0.0},
+        seed=1,
+        margin=0.10,
+        crashed=gate.crash_reason(expired_rows, []),
+        mcp_replay_status=rep["status"],
+    )
+    assert card["rung"] == "incomplete"
+    assert card["rung"] != "broken"
+    assert card["better"] is False
+    assert card["incomplete_kinds"] == ["mcp_cassette_expired"]
+    assert gate.structured_card_labels(card) == {"card.incomplete_kinds": "mcp_cassette_expired"}

@@ -1,0 +1,551 @@
+"""Gate evaluation for offline MCP replay: divergence rule, live-escape detection, clean-task sensitivity,
+and `card.mcp_replay` (key 43, design-E8 v3.9) formatting (Release Y Slice 4).
+
+Explicit boolean divergence rule (owner 2026-12-06 09:49Z):
+  divergent = (
+      ((max(miss_trials) >= min_miss_trials or tasks_with_misses >= min_miss_tasks)
+       and exact_p < 0.05 and abs(gap) > max_arm_gap)
+      or (max(arm_miss_rates) > max_arm_unmatched)
+  )
+
+All four thresholds are frozen in `value_plan_record/2` and labelled with `rule=v1`.
+Status precedence: live_escape > cassette_expired > divergent > ok.
+`live_escape`, `cassette_expired`, and `divergent` force the run to Incomplete (never Better or Worse)
+and emit Approve-blocking `card.incomplete_kinds` entries (`mcp_live_escape`, `mcp_cassette_expired`,
+`mcp_replay_divergent`).
+
+`card.mcp_replay` wire contract (design-E8 v3.9 §1b + owner 10:37Z pins):
+- `gap` is a FRACTION (not percentage points), e.g. `gap=0.12` means 12 percentage points (matching
+  `max_arm_gap=0.10` and `miss_rate`).
+- `ok` and `divergent` carry all fields:
+    `status=divergent;rule=v1;source=gateway_span;arms=current:0/50(0.000),skill_notes@v2:6/50(0.120);`
+    `gap=0.12;p=0.0312;fail_with_miss=current:0/0,skill_notes@v2:5/6;fail_no_miss=current:10/50,skill_notes@v2:8/44;`
+    `clean_tasks=4/10;clean_verdict=safe;escape_rows=0`
+- `live_escape` emits the short form:
+    `status=live_escape;rule=v1;source=gateway_span;escape_rows=2`
+- `cassette_expired` emits the short form:
+    `status=cassette_expired;rule=v1;source=gateway_span`
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import random
+import re
+from collections import defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Mapping, Sequence
+
+MCP_REPLAY_RULE_VERSION = "v1"
+DEFAULT_MCP_REPLAY_MIN_MISS_TRIALS = 5
+DEFAULT_MCP_REPLAY_MIN_MISS_TASKS = 2
+DEFAULT_MCP_REPLAY_MAX_ARM_GAP = 0.10
+DEFAULT_MCP_REPLAY_MAX_ARM_UNMATCHED = 0.25
+
+_ARM_CLEAN_RE = re.compile(r"[,:;|=\s]+")
+_EXACT_SIGNFLIP_MAX_TASKS = 16
+_MC_SIGNFLIP_DRAWS = 10_000
+
+
+def default_mcp_replay_thresholds() -> dict[str, Any]:
+    return {
+        "rule_version": MCP_REPLAY_RULE_VERSION,
+        "min_miss_trials": DEFAULT_MCP_REPLAY_MIN_MISS_TRIALS,
+        "min_miss_tasks": DEFAULT_MCP_REPLAY_MIN_MISS_TASKS,
+        "max_arm_gap": DEFAULT_MCP_REPLAY_MAX_ARM_GAP,
+        "max_arm_unmatched": DEFAULT_MCP_REPLAY_MAX_ARM_UNMATCHED,
+    }
+
+
+def clean_arm_name(name: str) -> str:
+    """Sanitize arm names for `card.mcp_replay` (4c 10:13Z rule #1): replace `,`, `:`, `;`, `|`, `=`, spaces with `_`."""
+    cleaned = _ARM_CLEAN_RE.sub("_", (name or "arm").strip()).strip("_")
+    return cleaned or "arm"
+
+
+@dataclass(frozen=True)
+class TrialReplayRecord:
+    trial_id: str
+    task_name: str
+    arm: str
+    passed: bool
+    total_calls: int
+    unmatched_calls: int
+    expired_calls: int
+    sources: frozenset[str]
+    replay_active: bool = False
+    expired_trial: bool = False
+    integrity_mismatch: bool = False
+
+    @property
+    def has_miss(self) -> bool:
+        return self.unmatched_calls > 0
+
+    @property
+    def has_expired(self) -> bool:
+        return self.expired_calls > 0 or self.expired_trial
+
+
+def _fmt_fraction(val: float) -> str:
+    """Format a rate gap as a plain fraction (e.g. 0.12 for 12pp, never 12.0)."""
+    if abs(val) < 1e-12:
+        return "0.00"
+    text = f"{val:.4f}".rstrip("0")
+    if text.endswith("."):
+        text += "00"
+    elif len(text.split(".")[1]) == 1:
+        text += "0"
+    return text
+
+
+def parse_replay_log(log_path: Path) -> dict[str, Any]:
+    """Summarize one trial's `verifier/mcp-replay.jsonl` file."""
+    total = matched = repeated = unmatched = expired = malformed = 0
+    sources: set[str] = set()
+    if not log_path.is_file():
+        return {
+            "exists": False,
+            "total_calls": 0,
+            "matched_calls": 0,
+            "repeated_calls": 0,
+            "unmatched_calls": 0,
+            "expired_calls": 0,
+            "malformed_lines": 0,
+            "sources": frozenset(),
+        }
+    try:
+        raw_lines = log_path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return {
+            "exists": False,
+            "total_calls": 0,
+            "matched_calls": 0,
+            "repeated_calls": 0,
+            "unmatched_calls": 0,
+            "expired_calls": 0,
+            "malformed_lines": 1,
+            "sources": frozenset(),
+        }
+    for line in raw_lines:
+        text = line.strip()
+        if not text:
+            continue
+        try:
+            entry = json.loads(text)
+        except json.JSONDecodeError:
+            malformed += 1
+            continue
+        if not isinstance(entry, dict):
+            malformed += 1
+            continue
+        total += 1
+        st = str(entry.get("status") or "")
+        if st == "matched":
+            matched += 1
+        elif st == "repeated":
+            repeated += 1
+        elif st == "unmatched":
+            unmatched += 1
+        elif st == "cassette_expired":
+            expired += 1
+        src = str(entry.get("response_source") or "")
+        if src in ("gateway_span", "echo"):
+            sources.add(src)
+    return {
+        "exists": True,
+        "total_calls": total,
+        "matched_calls": matched,
+        "repeated_calls": repeated,
+        "unmatched_calls": unmatched,
+        "expired_calls": expired,
+        "malformed_lines": malformed,
+        "sources": frozenset(sources),
+    }
+
+
+def count_transcript_mcp_calls(trial_dir: Path, replay_servers: Sequence[str] = ()) -> int | None:
+    """Count MCP tool calls in `agent/trajectory.json` targeting `replay_servers` (None if no trajectory file)."""
+    traj_path = trial_dir / "agent" / "trajectory.json"
+    if not traj_path.is_file():
+        return None
+    try:
+        doc = json.loads(traj_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return -1  # Unreadable trajectory when replay is active fails closed
+    if not isinstance(doc, dict):
+        return -1
+    server_slugs = {s.strip().replace(".", "-") for s in replay_servers if s and s.strip()}
+    count = 0
+    for step in doc.get("steps") or []:
+        if not isinstance(step, dict):
+            continue
+        for tc in step.get("tool_calls") or []:
+            if not isinstance(tc, dict):
+                continue
+            fname = str(tc.get("function_name") or tc.get("name") or "").strip()
+            if not fname:
+                continue
+            if fname.startswith("mcp__"):
+                parts = fname.split("__", 2)
+                if len(parts) == 3:
+                    srv = parts[1].replace(".", "-")
+                    if not server_slugs or srv in server_slugs:
+                        count += 1
+            elif server_slugs:
+                for srv in server_slugs:
+                    if fname.startswith(f"{srv}:") or fname.startswith(f"{srv}/"):
+                        count += 1
+                        break
+    return count
+
+
+def _read_replay_meta(trial_dir: Path) -> dict[str, Any] | None:
+    meta_path = trial_dir / "verifier" / "mcp-replay-meta.json"
+    if not meta_path.is_file():
+        return None
+    try:
+        doc = json.loads(meta_path.read_text(encoding="utf-8"))
+        return doc if isinstance(doc, dict) else {"replay_active": True, "log_present": False}
+    except (OSError, json.JSONDecodeError):
+        return {"replay_active": True, "log_present": False}
+
+
+def read_run_replay_records(
+    volume_root: Path | None,
+    run_id: str,
+    rows: Sequence[Any],
+    *,
+    arm_name: str,
+) -> list[TrialReplayRecord]:
+    """Read `verifier/mcp-replay.jsonl`, `mcp-replay-meta.json`, and trajectory MCP counts for trials in `run_id`."""
+    run_dir = (volume_root / run_id) if volume_root is not None else None
+    out: list[TrialReplayRecord] = []
+    for r in rows:
+        trial_id = str(getattr(r, "trial_id", "") or "")
+        trial_name = str(getattr(r, "trial_name", "") or "")
+        task_name = str(getattr(r, "task_name", "") or "")
+        reward = getattr(r, "reward", None)
+        reward_valid = bool(getattr(r, "reward_valid", False))
+        failure_cause = str(getattr(r, "failure_cause", "") or "")
+        expired_trial = failure_cause == "cassette_expired"
+        passed = reward_valid and reward is not None and float(reward) >= 1.0
+
+        trial_dir = (run_dir / trial_name) if (run_dir is not None and trial_name) else None
+        meta = _read_replay_meta(trial_dir) if trial_dir is not None else None
+        replay_active = bool(meta.get("replay_active")) if meta else False
+        log_path = (trial_dir / "verifier" / "mcp-replay.jsonl") if trial_dir is not None else Path("/nonexistent")
+        stats = parse_replay_log(log_path) if trial_dir is not None else {
+            "exists": False,
+            "total_calls": 0,
+            "unmatched_calls": 0,
+            "expired_calls": 0,
+            "malformed_lines": 0,
+            "sources": frozenset(),
+        }
+        sources = set(stats["sources"])
+        if meta and not sources:
+            msrc = str(meta.get("source") or "")
+            if msrc in ("gateway_span", "echo"):
+                sources.add(msrc)
+            elif msrc == "mixed":
+                sources.update({"gateway_span", "echo"})
+
+        integrity_mismatch = False
+        if replay_active and not expired_trial:
+            if meta.get("log_present") is False or not stats["exists"] or stats["malformed_lines"] > 0:
+                integrity_mismatch = True
+            elif trial_dir is not None:
+                replay_servers = meta.get("servers") if isinstance(meta.get("servers"), list) else []
+                transcript_calls = count_transcript_mcp_calls(trial_dir, replay_servers)
+                if transcript_calls is not None and transcript_calls != stats["total_calls"]:
+                    integrity_mismatch = True
+
+        out.append(
+            TrialReplayRecord(
+                trial_id=trial_id,
+                task_name=task_name,
+                arm=arm_name,
+                passed=passed,
+                total_calls=stats["total_calls"],
+                unmatched_calls=stats["unmatched_calls"],
+                expired_calls=stats["expired_calls"],
+                sources=frozenset(sources),
+                replay_active=replay_active,
+                expired_trial=expired_trial,
+                integrity_mismatch=integrity_mismatch,
+            )
+        )
+    return out
+
+
+def exact_paired_signflip_p(diffs: Sequence[float], *, seed: int = 0) -> float:
+    """Two-sided exact paired sign-flip p-value over non-zero per-task differences.
+
+    Uses exact enumeration for up to 16 non-zero tasks, deterministic Monte Carlo otherwise.
+    """
+    nz = [float(x) for x in diffs if abs(float(x)) > 1e-12]
+    m = len(nz)
+    if m == 0:
+        return 1.0
+    observed = abs(sum(nz))
+    tol = 1e-12
+    if m <= _EXACT_SIGNFLIP_MAX_TASKS:
+        total = 1 << m
+        extreme = 0
+        for mask in range(total):
+            s = 0.0
+            for idx, val in enumerate(nz):
+                s += val if (mask >> idx) & 1 else -val
+            if abs(s) >= observed - tol:
+                extreme += 1
+        return extreme / total
+    rng = random.Random(seed)
+    extreme = 0
+    for _ in range(_MC_SIGNFLIP_DRAWS):
+        s = sum(val if rng.getrandbits(1) else -val for val in nz)
+        if abs(s) >= observed - tol:
+            extreme += 1
+    return (extreme + 1) / (_MC_SIGNFLIP_DRAWS + 1)
+
+
+def fisher_exact_two_sided(a: int, b: int, c: int, d: int) -> float:
+    """Two-sided Fisher's exact test for a 2x2 table [[a, b], [c, d]] using stdlib math.comb only."""
+    r1 = a + b
+    r2 = c + d
+    c1 = a + c
+    n = r1 + r2
+    if n == 0 or r1 == 0 or r2 == 0 or c1 == 0 or c1 == n:
+        return 1.0
+    denom = math.comb(n, c1)
+
+    def prob(x: int) -> float:
+        return (math.comb(r1, x) * math.comb(r2, c1 - x)) / denom
+
+    p_obs = prob(a)
+    lo = max(0, c1 - r2)
+    hi = min(r1, c1)
+    p = sum(prob(x) for x in range(lo, hi + 1) if prob(x) <= p_obs + 1e-12)
+    return min(1.0, p)
+
+
+def _source_label(records: Sequence[TrialReplayRecord]) -> str:
+    sources: set[str] = set()
+    for rec in records:
+        sources |= set(rec.sources)
+    if sources == {"gateway_span"}:
+        return "gateway_span"
+    if sources == {"echo"}:
+        return "echo"
+    if len(sources) > 1:
+        return "mixed"
+    return "gateway_span"
+
+
+def count_live_mcp_escapes(
+    spark,
+    gateway_requests_table: str,
+    trial_application_id: str,
+    *,
+    window_start: Any,
+    window_end: Any,
+) -> int:
+    """Count `MCP_SERVICE` rows in `cap_obs.gateway_requests` from `cap-trial` inside `[window_start, window_end]`."""
+    if spark is None or not gateway_requests_table or not trial_application_id or window_start is None or window_end is None:
+        return 0
+    rows = spark.sql(
+        f"SELECT COUNT(*) AS n FROM {gateway_requests_table} "
+        "WHERE service_type = 'MCP_SERVICE' "
+        "AND requester = :trial_app_id "
+        "AND event_time >= CAST(:window_start AS TIMESTAMP) "
+        "AND event_time <= CAST(:window_end AS TIMESTAMP)",
+        args={
+            "trial_app_id": trial_application_id,
+            "window_start": str(window_start),
+            "window_end": str(window_end),
+        },
+    ).collect()
+    if not rows:
+        return 0
+    row = rows[0]
+    val = row[0] if isinstance(row, (tuple, list)) else getattr(row, "n", 0)
+    return int(val or 0)
+
+
+def _arm_stats(records: Sequence[TrialReplayRecord]) -> dict[str, Any]:
+    n = len(records)
+    miss_trials = sum(1 for r in records if r.has_miss)
+    rate = (miss_trials / n) if n else 0.0
+    with_miss = [r for r in records if r.has_miss]
+    no_miss = [r for r in records if not r.has_miss]
+    fail_with_miss = sum(1 for r in with_miss if not r.passed)
+    fail_no_miss = sum(1 for r in no_miss if not r.passed)
+    by_task: dict[str, list[TrialReplayRecord]] = defaultdict(list)
+    for r in records:
+        by_task[r.task_name].append(r)
+    return {
+        "n": n,
+        "miss": miss_trials,
+        "rate": rate,
+        "fail_with_miss": (fail_with_miss, len(with_miss)),
+        "fail_no_miss": (fail_no_miss, len(no_miss)),
+        "by_task": dict(by_task),
+    }
+
+
+def evaluate_mcp_replay(
+    cand_records: Sequence[TrialReplayRecord],
+    base_records: Sequence[TrialReplayRecord] = (),
+    *,
+    cand_arm: str = "candidate",
+    base_arm: str = "current",
+    escape_rows: int = 0,
+    thresholds: Mapping[str, Any] | None = None,
+    clean_verdict_fn: Callable[[set[str]], str | None] | None = None,
+    seed: int = 0,
+) -> dict[str, Any] | None:
+    """Evaluate offline MCP replay health, divergence, live-escape, and clean-task sensitivity.
+
+    Returns ``None`` on runs with zero replayed MCP calls, zero expired calls, and zero escape rows
+    (so `card.mcp_replay` is omitted on non-MCP runs).
+    """
+    all_records = list(base_records) + list(cand_records)
+    total_calls = sum(r.total_calls for r in all_records)
+    expired_calls = sum(r.expired_calls for r in all_records)
+    expired_trials = sum(1 for r in all_records if r.expired_trial)
+    integrity_mismatches = sum(1 for r in all_records if r.integrity_mismatch)
+    any_replay_active = any(r.replay_active for r in all_records)
+    escape_n = max(0, int(escape_rows))
+    if (
+        total_calls == 0
+        and expired_calls == 0
+        and expired_trials == 0
+        and escape_n == 0
+        and not any_replay_active
+        and integrity_mismatches == 0
+    ):
+        return None
+
+    t = {**default_mcp_replay_thresholds(), **dict(thresholds or {})}
+    rule_version = str(t.get("rule_version") or MCP_REPLAY_RULE_VERSION)
+    min_miss_trials = int(t["min_miss_trials"])
+    min_miss_tasks = int(t["min_miss_tasks"])
+    max_arm_gap = float(t["max_arm_gap"])
+    max_arm_unmatched = float(t["max_arm_unmatched"])
+
+    c_stats = _arm_stats(cand_records)
+    has_base = len(base_records) > 0
+    b_stats = _arm_stats(base_records) if has_base else None
+
+    all_tasks = sorted(set(c_stats["by_task"]) | (set(b_stats["by_task"]) if b_stats else set()))
+    shared_tasks = sorted(set(c_stats["by_task"]) & set(b_stats["by_task"])) if b_stats else []
+
+    if b_stats is not None:
+        gap = c_stats["rate"] - b_stats["rate"]
+        task_diffs: list[float] = []
+        tasks_with_misses = 0
+        clean_tasks: set[str] = set()
+        for task in shared_tasks:
+            c_list = c_stats["by_task"][task]
+            b_list = b_stats["by_task"][task]
+            c_miss = sum(1 for r in c_list if r.has_miss)
+            b_miss = sum(1 for r in b_list if r.has_miss)
+            c_rate = c_miss / len(c_list) if c_list else 0.0
+            b_rate = b_miss / len(b_list) if b_list else 0.0
+            task_diffs.append(c_rate - b_rate)
+            if c_miss > 0 or b_miss > 0:
+                tasks_with_misses += 1
+            else:
+                clean_tasks.add(task)
+        if len(shared_tasks) >= 2:
+            exact_p = exact_paired_signflip_p(task_diffs, seed=seed)
+        else:
+            exact_p = fisher_exact_two_sided(
+                c_stats["miss"],
+                c_stats["n"] - c_stats["miss"],
+                b_stats["miss"],
+                b_stats["n"] - b_stats["miss"],
+            )
+        volume_ok = (max(c_stats["miss"], b_stats["miss"]) >= min_miss_trials) or (tasks_with_misses >= min_miss_tasks)
+        divergent = (
+            (volume_ok and exact_p < 0.05 and abs(gap) > max_arm_gap)
+            or (max(c_stats["rate"], b_stats["rate"]) > max_arm_unmatched)
+        )
+        total_task_count = len(shared_tasks)
+    else:
+        gap = None
+        exact_p = None
+        clean_tasks = {task for task, lst in c_stats["by_task"].items() if all(not r.has_miss for r in lst)}
+        tasks_with_misses = len(all_tasks) - len(clean_tasks)
+        divergent = c_stats["rate"] > max_arm_unmatched
+        total_task_count = len(all_tasks)
+
+    if escape_n > 0:
+        status = "live_escape"
+    elif expired_calls > 0 or expired_trials > 0:
+        status = "cassette_expired"
+    elif divergent or integrity_mismatches > 0:
+        status = "divergent"
+    else:
+        status = "ok"
+
+    clean_verdict = "na"
+    if b_stats is not None and len(clean_tasks) >= 2 and clean_verdict_fn is not None:
+        verdict_val = clean_verdict_fn(clean_tasks)
+        if verdict_val:
+            clean_verdict = str(verdict_val)
+
+    source = _source_label(all_records)
+    c_arm = clean_arm_name(cand_arm)
+    b_arm = clean_arm_name(base_arm)
+
+    if b_stats is not None:
+        arms_str = (
+            f"{b_arm}:{b_stats['miss']}/{b_stats['n']}({b_stats['rate']:.3f}),"
+            f"{c_arm}:{c_stats['miss']}/{c_stats['n']}({c_stats['rate']:.3f})"
+        )
+        fail_miss_str = (
+            f"{b_arm}:{b_stats['fail_with_miss'][0]}/{b_stats['fail_with_miss'][1]},"
+            f"{c_arm}:{c_stats['fail_with_miss'][0]}/{c_stats['fail_with_miss'][1]}"
+        )
+        fail_no_miss_str = (
+            f"{b_arm}:{b_stats['fail_no_miss'][0]}/{b_stats['fail_no_miss'][1]},"
+            f"{c_arm}:{c_stats['fail_no_miss'][0]}/{c_stats['fail_no_miss'][1]}"
+        )
+        gap_str = _fmt_fraction(gap)
+        p_str = f"{exact_p:.4f}"
+    else:
+        arms_str = f"{c_arm}:{c_stats['miss']}/{c_stats['n']}({c_stats['rate']:.3f})"
+        fail_miss_str = f"{c_arm}:{c_stats['fail_with_miss'][0]}/{c_stats['fail_with_miss'][1]}"
+        fail_no_miss_str = f"{c_arm}:{c_stats['fail_no_miss'][0]}/{c_stats['fail_no_miss'][1]}"
+        gap_str = "na"
+        p_str = "na"
+
+    if status == "live_escape":
+        label = f"status=live_escape;rule={rule_version};source={source};escape_rows={escape_n}"
+    elif status == "cassette_expired":
+        label = f"status=cassette_expired;rule={rule_version};source={source}"
+    else:
+        label = (
+            f"status={status};rule={rule_version};source={source};arms={arms_str};"
+            f"gap={gap_str};p={p_str};fail_with_miss={fail_miss_str};fail_no_miss={fail_no_miss_str};"
+            f"clean_tasks={len(clean_tasks)}/{total_task_count};clean_verdict={clean_verdict};escape_rows={escape_n}"
+        )
+
+    return {
+        "status": status,
+        "rule_version": rule_version,
+        "source": source,
+        "gap": gap,
+        "exact_p": exact_p,
+        "divergent": divergent or integrity_mismatches > 0,
+        "integrity_mismatches": integrity_mismatches,
+        "escape_rows": escape_n,
+        "expired_calls": expired_calls,
+        "expired_trials": expired_trials,
+        "clean_tasks": sorted(clean_tasks),
+        "total_tasks": total_task_count,
+        "clean_verdict": clean_verdict,
+        "label": label,
+    }

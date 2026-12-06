@@ -431,15 +431,23 @@ def canonical_pre_registration_digest(inputs: dict[str, Any]) -> str:
 # The plan record (WP0.6): what a value suite was pre-registered to show, kept in the suite profile as `plan_record`. Two hashes over
 # plain fields. The draw hash covers the pre-registered fields only, so it is the same before the draw and after real counts revise the
 # sizing. The launch hash adds the sizing (task count, detection chance, the curve behind it, and whether a stand-in pool gave it).
-PLAN_RECORD_SCHEMA = "value_plan_record/1"
+PLAN_RECORD_SCHEMA_V1 = "value_plan_record/1"
+PLAN_RECORD_SCHEMA_V2 = "value_plan_record/2"
+VALID_PLAN_RECORD_SCHEMAS = (PLAN_RECORD_SCHEMA_V1, PLAN_RECORD_SCHEMA_V2)
+PLAN_RECORD_SCHEMA = PLAN_RECORD_SCHEMA_V1
 PLAN_MEASURE = "pass_rate"
 PLAN_DRAW_FIELDS = (
     "schema", "measure", "claim", "margin", "margin_rationale", "effect", "attempts", "power", "alpha", "sizing_seed",
     "sample_seed", "frame", "checker_version", "judge_version",
 )
+PLAN_DRAW_FIELDS_V2 = (*PLAN_DRAW_FIELDS, "mcp_replay_thresholds")
 PLAN_SIZING_FIELDS = ("planned_tasks", "detection_chance", "detection_curve", "from_stand_in_pool", "calibration_tasks")
 # The order gate.py lists mismatched fields in its `card.plan_check` label.
 PLAN_MISMATCH_ORDER = ("measure", "claim", "margin", "attempts", "seed", "frame", "record")
+
+
+def _draw_fields_for(record: dict[str, Any]) -> tuple[str, ...]:
+    return PLAN_DRAW_FIELDS_V2 if record.get("schema") == PLAN_RECORD_SCHEMA_V2 else PLAN_DRAW_FIELDS
 
 
 def _plan_hash(record: dict[str, Any], fields: Sequence[str]) -> str:
@@ -447,11 +455,27 @@ def _plan_hash(record: dict[str, Any], fields: Sequence[str]) -> str:
 
 
 def plan_draw_hash(record: dict[str, Any]) -> str:
-    return _plan_hash(record, PLAN_DRAW_FIELDS)
+    return _plan_hash(record, _draw_fields_for(record))
 
 
 def plan_launch_hash(record: dict[str, Any]) -> str:
-    return _plan_hash(record, (*PLAN_DRAW_FIELDS, *PLAN_SIZING_FIELDS))
+    return _plan_hash(record, (*_draw_fields_for(record), *PLAN_SIZING_FIELDS))
+
+
+def _verify_mcp_replay_thresholds(value: Any) -> list[str]:
+    if not isinstance(value, dict):
+        return ["mcp_replay_thresholds must be a mapping for value_plan_record/2"]
+    problems: list[str] = []
+    if value.get("rule_version") != "v1":
+        problems.append("mcp_replay_thresholds.rule_version must be 'v1'")
+    for key in ("min_miss_trials", "min_miss_tasks"):
+        v = value.get(key)
+        if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+            problems.append(f"mcp_replay_thresholds.{key} must be a positive integer")
+    for key in ("max_arm_gap", "max_arm_unmatched"):
+        if not _is_unit_number(value.get(key)):
+            problems.append(f"mcp_replay_thresholds.{key} must be a number in (0, 1)")
+    return problems
 
 
 def _is_unit_number(value: Any) -> bool:
@@ -464,8 +488,11 @@ def verify_plan_record(record: Any) -> list[str]:
     if not isinstance(record, dict):
         return ["the plan record is not a mapping"]
     problems = []
-    if record.get("schema") != PLAN_RECORD_SCHEMA:
-        problems.append(f"schema is not {PLAN_RECORD_SCHEMA}")
+    schema = record.get("schema")
+    if schema not in VALID_PLAN_RECORD_SCHEMAS:
+        problems.append(f"schema is not one of {', '.join(VALID_PLAN_RECORD_SCHEMAS)}")
+    elif schema == PLAN_RECORD_SCHEMA_V2:
+        problems.extend(_verify_mcp_replay_thresholds(record.get("mcp_replay_thresholds")))
     if record.get("measure") != PLAN_MEASURE:
         problems.append(f"measure is not {PLAN_MEASURE}")
     if record.get("claim") not in ("better", "safe"):
@@ -643,10 +670,12 @@ def _plan_record(
     detection_curve: dict[int, float] | None = None,
     from_stand_in_pool: bool = True,
     calibration_tasks: int = 0,
+    mcp_replay_thresholds: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """A plan record with both hashes. Without sizing it is the pre-sizing record, whose draw hash the draw row stores."""
+    schema = PLAN_RECORD_SCHEMA_V2 if mcp_replay_thresholds is not None else PLAN_RECORD_SCHEMA_V1
     record: dict[str, Any] = {
-        "schema": PLAN_RECORD_SCHEMA,
+        "schema": schema,
         "measure": PLAN_MEASURE,
         "claim": claim,
         "margin": float(margin),
@@ -660,6 +689,7 @@ def _plan_record(
         "frame": frame,
         "checker_version": None,
         "judge_version": None,
+        **({"mcp_replay_thresholds": dict(mcp_replay_thresholds)} if mcp_replay_thresholds is not None else {}),
         "planned_tasks": planned_tasks,
         "detection_chance": detection_chance,
         "detection_curve": [{"tasks": n, "chance": round(v, 4)} for n, v in sorted((detection_curve or {}).items())],

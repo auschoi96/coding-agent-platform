@@ -230,6 +230,8 @@ resources:
               - "@kit"
               - --mcp-servers
               - "{{job.parameters.mcp_servers}}"
+              - --mcp-cassettes-dir
+              - /Volumes/${var.catalog}/cap_evals/mcp_cassettes
               - --shipped-components
               - "{{job.parameters.shipped_components}}"
               - --arms
@@ -407,6 +409,12 @@ resources:
               - /Volumes/${var.catalog}/cap_evals/harbor_runs/_known_answer
               - --eval-application-id
               - ${var.eval_application_id}
+              - --volume
+              - /Volumes/${var.catalog}/cap_evals/harbor_runs
+              - --gateway-requests-table
+              - ${var.catalog}.cap_obs.gateway_requests
+              - --trial-application-id
+              - ${var.trial_application_id}
               - --trigger
               - "{{job.trigger.type}}"
               - --experiment
@@ -563,6 +571,8 @@ resources:
               - "@kit"
               - --mcp-servers
               - "{{job.parameters.mcp_servers}}"
+              - --mcp-cassettes-dir
+              - /Volumes/${var.catalog}/cap_evals/mcp_cassettes
               - --shipped-components
               - "{{job.parameters.shipped_components}}"
               - --arms
